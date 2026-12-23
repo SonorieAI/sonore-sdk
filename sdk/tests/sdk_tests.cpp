@@ -118,6 +118,8 @@
 #include <sonore/gfx/concertina.h>
 #include <sonore/gfx/resizer.h>
 #include <sonore/gfx/alert.h>
+#include <sonore/gfx/document_window.h>
+#include <sonore/gfx/side_panel.h>
 #include <sonore/gfx/group.h>
 #include <sonore/gfx/value_box.h>
 #include <sonore/gfx/displays.h>
@@ -39835,6 +39837,191 @@ static void testMeterMovement() {
   }
 }
 
+/** What is destroyed while something still points at it, which an editor does all
+ *  day: a page that closes itself, a list rebuilt from its own handler. What this
+ *  can fail on is mostly the sanitized run. */
+static void testGoneWhileHeld() {
+  using namespace sonore::gfx;
+#if defined(__APPLE__)
+  using Rect = sonore::gfx::Rect;
+#endif
+  std::printf("\n[gfx what is destroyed while something holds it]\n");
+  const auto key = [](int code) { KeyPress k; k.keyCode = code; return k; };
+  { // The whole tree gone, from a button in it.
+    auto page = std::make_unique<Component>();
+    page->setBounds({0, 0, 200, 200});
+    MouseRouter own(*page);
+    Button button("Close");
+    button.setBounds({0, 0, 100, 20});
+    page->addChild(&button);
+    button.onClick = [&] { page->removeChild(&button); page.reset(); };
+    own.mouseDown({50, 10});
+    own.mouseUp({50, 10});
+    own.mouseMove({50, 10});
+    own.mouseWheel({50, 10}, 1.0f);
+    check(!page && !own.rootComponent() && !own.hovered() && !own.keyPressed(key(KeyPress::Tab)),
+          "a router outlives the tree it was for");
+  }
+  { // What a container holds, destroyed by whoever made it.
+    Viewport view;
+    TabbedComponent tabs;
+    ConcertinaPanel sections;
+    CallOutBox bubble;
+    Component area;
+    area.setBounds({0, 0, 200, 200});
+    area.addChild(&bubble);
+    Animator animator;
+    int moves = 0;
+    struct Page : Component {
+      int* moved = nullptr;
+      void resized() override { if (moved) ++*moved; }
+    };
+    for (Component* c : {(Component*) &view, (Component*) &tabs, (Component*) &sections})
+      c->setBounds({0, 0, 100, 100});
+    {
+      Page pages[5];
+      pages[0].setBounds({0, 0, 50, 900});
+      view.setViewedComponent(&pages[0]);
+      tabs.addTab("One", &pages[1]);
+      sections.addSection("One", &pages[2], 40.0f, true);
+      bubble.show(&pages[3], {10, 10, 10, 10}, 60, 40);
+      animator.animateBounds(&pages[4], {0, 0, 80, 80}, 1.0, 0.0);
+      animator.tick(0.5);
+      check(view.isVerticalBarVisible() && animator.isAnimating(), "four containers and an animation");
+      pages[4].moved = &moves;
+    }
+    view.setBounds({0, 0, 120, 120});
+    tabs.setBounds({0, 0, 120, 120});
+    tabs.setCurrentTab(0);
+    sections.setBounds({0, 0, 120, 120});
+    bubble.dismiss();
+    animator.tick(0.9);
+    animator.cancelAll(true);
+    check(!view.viewedComponent() && !view.isVerticalBarVisible() && moves == 0 &&
+              !animator.isAnimating(),
+          "...forget what has been destroyed");
+    check(tabs.numTabs() == 1 && tabs.tabName(0) == "One" && tabs.tabName(1).empty() &&
+              tabs.tabName(-1).empty(),
+          "a tab keeps its name, and one that is not there has none");
+  }
+  { // The same of a drawer, and of a window that owns what is in it.
+    SidePanel drawer("Browser", 100.0f, true);
+    int deleted = 0;
+    struct Owned : Component {
+      int* gone;
+      explicit Owned(int* g) : gone(g) {}
+      ~Owned() override { ++*gone; }
+    };
+    {
+      Component content;
+      drawer.setContent(&content);
+    }
+    drawer.setBounds({0, 0, 300, 200});
+    DocumentWindow window("Settings", Colour(30, 30, 30), 0, false);
+    window.setContentOwned(new Owned(&deleted), false);
+    window.clearContentComponent();
+    check(!drawer.content() && deleted == 1 && !window.getContentComponent(),
+          "a window deletes the content it owns, once");
+    Component* mine = new Owned(&deleted);
+    window.setContentOwned(mine, false);
+    delete mine;
+    window.setBounds({0, 0, 300, 200});
+    check(deleted == 2 && !window.getContentComponent(), "and does not delete what somebody else has");
+  }
+  { // One of its own.
+    SelectedItemSet<std::string> set;
+    set.setSelection({"the first of several", "the second of several", "the third of several"});
+    set.selectOnly(set.items()[2]);
+    check(set.size() == 1 && set.isSelected("the third of several"), "a selection can be reduced to one of its own");
+  }
+  { // Handlers that are the end of what they are called on.
+    struct Slot : Component {
+      std::function<void()> onExit, onKey;
+      bool dropped = false;
+      bool isInterestedInDrag(const DragSource&) override { return true; }
+      void itemDragExit(const DragSource&) override { if (onExit) onExit(); }
+      void itemDropped(const DragSource&, Point) override { dropped = true; }
+      bool keyPressed(const KeyPress&) override { if (onKey) onKey(); return false; }
+      bool mouseWheel(const MouseEvent&, float) override { if (onKey) onKey(); return false; }
+    };
+    Component root, source;
+    root.setBounds({0, 0, 200, 200});
+    source.setBounds({0, 0, 50, 50});
+    root.addChild(&source);
+    MouseRouter router(root);
+    auto slot = std::make_unique<Slot>();
+    slot->setBounds({100, 100, 50, 50});
+    root.addChild(slot.get());
+    slot->onExit = [&] { slot.reset(); };
+    router.mouseDown({10, 10});
+    router.startDrag("a preset", &source, {10, 10});
+    router.mouseMove({110, 110});
+    router.mouseUp({110, 110});
+    check(!slot && root.children().size() == 1, "a slot that goes as it is dropped on is dropped on no more");
+    for (const bool wheel : {false, true}) {
+      slot = std::make_unique<Slot>();
+      slot->setBounds({100, 100, 50, 50});
+      slot->setWantsKeyboardFocus(true);
+      root.addChild(slot.get());
+      slot->onKey = [&] { slot.reset(); };
+      router.setFocus(slot.get());
+      if (wheel) router.mouseWheel({110, 110}, 1.0f);
+      else router.keyPressed(key(KeyPress::Escape));
+      check(!slot && !router.focused(), wheel ? "nor is the wheel passed on by one that has gone"
+                                              : "a panel can close on a key it does not claim");
+    }
+  }
+}
+
+/** Handlers that take away what is telling them, as closing an editor does. What
+ *  this can fail on is the sanitized run: a touch afterwards is a read of memory
+ *  that has gone. */
+static void testGfxGoneWhenTold() {
+  using namespace sonore::gfx;
+  std::printf("\n[gfx a handler that is the end of the control]\n");
+  Component root;
+  root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+  int told = 0;
+
+  auto alert = std::make_unique<AlertOverlay>();
+  root.addChild(alert.get());
+  alert->show("Discard?", "", {"Discard", "Keep"}, [&](int) { ++told; alert.reset(); });
+  KeyPress escape;
+  escape.keyCode = KeyPress::Escape;
+  alert->keyPressed(escape);
+
+  auto call = std::make_unique<CallOutBox>();
+  root.addChild(call.get());
+  Component inside;
+  call->onDismissed = [&]() { ++told; call.reset(); };
+  call->show(&inside, {10.0f, 10.0f, 20.0f, 20.0f}, 100.0f, 60.0f);
+  call->dismiss();
+
+  MouseEvent e;
+  e.position = e.rootPosition = {50.0f, 10.0f};
+  auto slider = std::make_unique<Slider>(Slider::Style::LinearHorizontal);
+  slider->setBounds({0.0f, 0.0f, 100.0f, 20.0f});
+  root.addChild(slider.get());
+  slider->onDragEnd = [&]() { ++told; slider.reset(); };
+  slider->mouseDown(e);
+  slider->mouseUp(e);
+
+  auto range = std::make_unique<RangeSlider>();
+  range->setBounds({0.0f, 0.0f, 100.0f, 20.0f});
+  root.addChild(range.get());
+  range->onDragEnd = [&]() { ++told; range.reset(); };
+  range->mouseDown(e);
+  range->mouseUp(e);
+
+  auto field = std::make_unique<TextEditor>();
+  root.addChild(field.get());
+  field->onFocusLost = [&](const std::string&) { ++told; field.reset(); };
+  field->focusLost();
+
+  check(told == 5 && !alert && !call && !slider && !range && !field,
+        "an alert, a call-out, two sliders and a field can each be gone when their handler returns");
+}
+
 /** Files with one thing wrong in the header. Every one of these took the process
  *  with it, or wrote or read where it had no business to. */
 static void testDamagedOgg() {
@@ -39886,6 +40073,8 @@ int main() {
   testCircuitPedalsRecover();
   testGrainEngineBadSettings();
   testZeroSampleRates();
+  testGoneWhileHeld();
+  testGfxGoneWhenTold();
   testDamagedOgg();
   testNanDynamicsSettings();
   testFreshVaFilters();

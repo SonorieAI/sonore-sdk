@@ -66,8 +66,10 @@ public:
   /** Make `item` the whole selection. onChange fires unless it already was. */
   void selectOnly(const ItemType& item) {
     if (items_.size() == 1 && items_[0] == item) return;
+    // By value first: it may be one of items(), which clear() destroys.
+    ItemType only = item;
     items_.clear();
-    items_.push_back(item);
+    items_.push_back(std::move(only));
     changed();
   }
 

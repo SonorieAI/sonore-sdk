@@ -544,6 +544,7 @@ public:
     forgetSubtree(c);
     (*it)->parent_ = nullptr;
     children_.erase(it);
+    childRemoved(c);
     hierarchyChanged(c);
   }
 
@@ -719,6 +720,11 @@ public:
    *  where a component lays out its children. Not called for a move alone; the
    *  first setBounds that gives a size calls it. The default does nothing. */
   virtual void resized() {}
+  /** `child` is no longer inside this: taken out, moved into something else, or
+   *  destroyed. By then it may be half destroyed, so it is an address to compare
+   *  and nothing more. For whoever keeps one beside the list of children -- the
+   *  page of a tab, what a viewport scrolls. The default does nothing. */
+  virtual void childRemoved(Component* child) { (void) child; }
 
   /**
    * Paint this component and everything inside it -- all of it.
@@ -1434,9 +1440,10 @@ private:
 class MouseRouter {
 public:
   /** Dispatch input into `root`'s tree: one router per window. `root` is not
-   *  owned and must stay alive while input is delivered. Registers in
+   *  owned; once it is destroyed, by a Close button inside it for one, input
+   *  goes nowhere. Registers in
    *  liveRouters(), so destroyed components are forgotten automatically. */
-  explicit MouseRouter(Component& root) : root_(&root) {
+  explicit MouseRouter(Component& root) : root_(&root), rootWatch_(&root) {
     liveRouters().push_back(this);
     // A router is what puts a tree in a window -- the peer, in the
     // reference's terms -- so its arrival is a hierarchy change for
@@ -1445,10 +1452,11 @@ public:
     root.sendParentHierarchyChanged();
   }
 
-  /** The component this router dispatches into. Used by routerFor() below to
+  /** The component this router dispatches into, or null once it has been
+   *  destroyed. Used by routerFor() below to
    *  answer "which router owns me", which a component needs when it has to ASK
    *  for the keyboard rather than wait to be given it. */
-  Component* rootComponent() const { return root_; }
+  Component* rootComponent() const { return rootWatch_.deleted ? nullptr : root_; }
 
   /** Ends a press still in progress -- the captured component gets a mouseUp
    *  just outside itself and a drag is cancelled -- then unregisters. */
@@ -1462,13 +1470,12 @@ public:
     // keyboard never sent its note-off, a note stuck sounding with no editor
     // left to stop it. Before unregistering, so a handler that destroys a
     // component still has it forgotten here.
-    if (rootAlive_) cancelPress();
+    if (rootComponent()) cancelPress();
     std::vector<MouseRouter*>& all = liveRouters();
     all.erase(std::remove(all.begin(), all.end(), this), all.end());
     // Unregistered FIRST, so a watcher asking routerFor() hears that the
-    // window has gone. Only if the root outlived the router: forget() clears
-    // the flag when it is destroyed first.
-    if (rootAlive_) root_->sendParentHierarchyChanged();
+    // window has gone. Only if the root outlived the router.
+    if (Component* root = rootComponent()) root->sendParentHierarchyChanged();
   }
 
   /**
@@ -1503,7 +1510,7 @@ public:
    */
   void mouseDown(Point rootPos, int clickCount = 1, bool shift = false, bool ctrl = false,
                  bool alt = false, bool rightButton = false) {
-    Component* target = root_->hitTest(rootPos);
+    Component* target = underPointer(rootPos);
 
     // The right button never captures and never starts a drag. It asks the
     // component under it for a menu and stops -- see Component::contextMenu.
@@ -1563,7 +1570,7 @@ public:
       if (dragging_) updateDragTarget(rootPos);
       return;
     }
-    Component* over = root_->hitTest(rootPos);
+    Component* over = underPointer(rootPos);
     if (over != hovered_) {
       // The guarded member is updated to `over` BEFORE mouseExit runs, so if a
       // handler frees a component, forgetEverywhere nulls the member and the
@@ -1607,8 +1614,12 @@ public:
       dragTarget_ = nullptr;
       drag_ = DragSource{};
       if (target) {
+        // Either handler may be the end of the target, or of the source.
+        detail::DeletionWatch alive(target);
+        detail::DeletionWatch source(what.source);
         target->itemDragExit(what);
-        target->itemDropped(what, target->rootToLocal(rootPos));
+        if (source.deleted) what.source = nullptr;
+        if (!alive.deleted) target->itemDropped(what, target->rootToLocal(rootPos));
       }
     }
     if (captured_) {
@@ -1620,7 +1631,7 @@ public:
     captured_ = nullptr;
     // The pointer may have ended somewhere else entirely, so hover is worked
     // out again rather than assumed to be where the drag started.
-    Component* over = root_->hitTest(rootPos);
+    Component* over = underPointer(rootPos);
     if (over != hovered_) {
       // The member takes `over` BEFORE the exit runs, as in mouseMove: an exit
       // handler that destroys the control under the pointer then has its
@@ -1656,7 +1667,7 @@ public:
                   bool alt = false) {
     // To whatever is under the pointer, never to the captured component: a
     // wheel during a drag is a separate gesture and belongs where it points.
-    Component* over = root_->hitTest(rootPos);
+    Component* over = underPointer(rootPos);
     if (over && detail::mouseListenerAttachments() > 0) {
       // Once, for the component under the pointer -- not once per level of
       // the bubbling below, or a listener on an editor would count a single
@@ -1666,8 +1677,10 @@ public:
       tellListeners(over, e, [&](MouseListener& l) { l.mouseWheelMove(e, delta); });
       if (alive.deleted) return;
     }
-    for (Component* c = over; c != nullptr; c = c->parent())
-      if (c->mouseWheel(makeEvent(c, rootPos, 0, shift, ctrl, alt), delta)) break;
+    for (Component* c = over; c != nullptr; c = c->parent()) {
+      detail::DeletionWatch alive(c);
+      if (c->mouseWheel(makeEvent(c, rootPos, 0, shift, ctrl, alt), delta) || alive.deleted) break;
+    }
   }
 
   /** Called when the pointer leaves the window, so a hover highlight does not
@@ -1885,8 +1898,11 @@ public:
    * after that, onUnhandledKey gets the key.
    */
   bool keyPressed(const KeyPress& key) {
-    for (Component* c = focused_ ? focused_ : root_; c != nullptr; c = c->parent())
-      if (c->keyPressed(key)) return true;
+    for (Component* c = focused_ ? focused_ : rootComponent(); c != nullptr; c = c->parent()) {
+      // One that is gone took the key, whatever it answered.
+      detail::DeletionWatch alive(c);
+      if (c->keyPressed(key) || alive.deleted) return true;
+    }
     // Tab nobody took is traversal. Every field declines it on the grounds
     // that traversal is the router's job, and nothing here did it: Tab moved
     // focus nowhere and the keyboard could not get out of the first field.
@@ -1909,7 +1925,7 @@ public:
    */
   bool focusNext(bool backwards = false) {
     std::vector<Component*> order;
-    collectFocusable(root_, order);
+    collectFocusable(rootComponent(), order);
     if (order.empty()) return false;
 
     size_t at = 0;
@@ -1931,7 +1947,6 @@ public:
   /** Forget a component that is going away. A router still pointing at a
    *  destroyed component delivers the next drag into freed memory. */
   void forget(Component* c) {
-    if (root_ == c) rootAlive_ = false;
     if (captured_ == c) {
       captured_ = nullptr;
       down_ = false;
@@ -2014,7 +2029,7 @@ private:
 
   void updateDragTarget(Point rootPos) {
     drag_.position = rootPos;
-    Component* hit = root_->hitTest(rootPos);
+    Component* hit = underPointer(rootPos);
     // Up the tree until something is interested. A knob inside a slot panel is
     // what the pointer is over, and the SLOT is what accepts the drop -- so a
     // search that stopped at the topmost component would make every panel
@@ -2027,15 +2042,22 @@ private:
       }
 
     if (target != dragTarget_) {
+      detail::DeletionWatch alive(target);
       if (dragTarget_) dragTarget_->itemDragExit(drag_);
-      dragTarget_ = target;
+      dragTarget_ = alive.deleted ? nullptr : target;
       if (dragTarget_) dragTarget_->itemDragEnter(drag_);
     }
     if (dragTarget_) dragTarget_->itemDragMove(drag_, dragTarget_->rootToLocal(rootPos));
   }
 
+  /** What a point of the window is over: nothing, once the tree has gone. */
+  Component* underPointer(Point rootPos) const {
+    Component* root = rootComponent();
+    return root ? root->hitTest(rootPos) : nullptr;
+  }
+
   Component* findFileTarget(const std::vector<std::string>& files, Point rootPos) {
-    Component* hit = root_->hitTest(rootPos);
+    Component* hit = underPointer(rootPos);
     for (Component* c = hit; c != nullptr; c = c->parent())
       if (c->isInterestedInFileDrag(files)) return c;
     return nullptr;
@@ -2048,6 +2070,7 @@ private:
   }
 
   Component* root_;
+  detail::DeletionWatch rootWatch_;
   Component* focused_ = nullptr;
   Component* dragTarget_ = nullptr;
   Component* fileTarget_ = nullptr;
@@ -2058,7 +2081,6 @@ private:
   Point downLocal_;
   bool down_ = false;
   PointerInput input_;
-  bool rootAlive_ = true;
 };
 
 /**

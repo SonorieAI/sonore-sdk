@@ -313,6 +313,13 @@ public:
 
   void resized() override { updateBars(); }
 
+  /** Content that is destroyed, or taken elsewhere, is content no longer. */
+  void childRemoved(Component* child) override {
+    if (child != viewed_) return;
+    viewed_ = nullptr;
+    updateBars();
+  }
+
   /** Yes while there is somewhere to go -- the same test mouseWheel makes, so
    *  a control asking "would anything above me scroll?" gets the answer the
    *  wheel would actually produce rather than a different one. */

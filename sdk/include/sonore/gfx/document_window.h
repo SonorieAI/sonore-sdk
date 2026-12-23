@@ -2321,8 +2321,16 @@ public:
   /** Take the content out of the window, deleting it if the window owns
    *  it. Setting another content does this first. */
   void clearContentComponent() {
-    if (content_) removeChild(content_);
-    if (ownsContent_) delete content_;
+    Component* const content = content_;
+    const bool owned = ownsContent_;
+    content_ = nullptr; // first, or childRemoved() takes it for one that left
+    ownsContent_ = false;
+    if (content) removeChild(content);
+    if (owned) delete content;
+  }
+  /** Content that is destroyed, or taken elsewhere, is nobody's here. */
+  void childRemoved(Component* child) override {
+    if (child != content_) return;
     content_ = nullptr;
     ownsContent_ = false;
   }

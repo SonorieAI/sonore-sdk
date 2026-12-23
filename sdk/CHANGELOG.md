@@ -17,6 +17,7 @@ Everything since the last release, newest work included. Short hashes point at t
 - A project generated from the templates derives its Audio Unit subtype from a hash of the plugin id (the name's initial and three base-36 characters), so two products of one vendor no longer share one. Regenerating a project for an AU that has already shipped needs `-DAU_SUBTYPE=` with the shipped code. (42ae629)
 - `Graphics` can no longer be copied: it owns the layers `beginLayer` opens. Nothing in the SDK copied one. `SvgShape::strokeWidth` now includes the scale of the transforms above the shape, as its path always did. (21d574f, 5631ef0)
 - The 34 headers dsp.h pulls in (eq.h, tape.h, synth.h and the rest) now stop with an `#error` naming `<sonore/dsp.h>` when included on their own; they never compiled alone. (992eb61)
+- `Component` has a virtual `childRemoved(Component*)`, called once a child is no longer inside it; a class deriving from `Component` that already declares a member of that name will clash.
 - `Component` has a virtual `asWidget()`; a class deriving from `Component` that already declares a member of that name will clash. (6229d32)
 - `latencySamples()`, `tailSamples()` and `saveState()` declared without `const` are now compile errors (a `static_assert` names the signature to write). They were silently ignored before. Once you add `const`, hosts are told the latency and tail, the state is saved and `loadState()` is called. (f112e94)
 - A plugin source should now end in `#include <sonore/formats.h>`. A source that ends in `clap_wrapper.h` alone, as the old README template did, builds only a CLAP under `sonore_add_vst3/au/lv2/standalone`. The VST3 exported only `clap_entry`, the standalone had no entry point, and the LV2 generator and AU had no factory. All examples now use `formats.h`. (f112e94, bee5405)
@@ -840,6 +841,9 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- `MouseRouter` outlives its root: a Close button whose handler destroys the page it is on left the router reading the page, a use after free on the same mouse-up. `rootComponent()` is null from then on and input goes nowhere. A drop target destroyed in its own `itemDragExit`, and a component destroyed by a key or wheel it does not claim, are no longer touched either.
+- `Viewport`, `TabbedComponent`, `ConcertinaPanel`, `CallOutBox`, `SidePanel` and `ResizableWindow` forget content that is destroyed, or taken elsewhere, while they hold it. They kept the pointer and used it on the next resize.
+- `CallOutBox::dismiss()` calls `onDismissed` last, so the handler may delete the call-out. `SelectedItemSet::selectOnly()` takes one of its own `items()`, which it used to read after destroying.
 - An unactivated licensed build shows its activation overlay, the only place to enter a code, on every open of its web editor (CLAP and the standalone). The tick put it into the blank document the page's navigation replaced and marked it shown; the page's ready message now makes the next tick put it into the page. (d03f225)
 - Round 30, images and 2D rendering:
   - A grey or RGB PNG with a tRNS colour key (what oxipng and OptiPNG write) draws the key colour transparent, compared at the image's full depth; it drew it opaque. (00ee590)

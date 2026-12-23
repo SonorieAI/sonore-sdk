@@ -333,6 +333,13 @@ public:
     return tabs_[(size_t) index].name;
   }
 
+  /** The tab of a page that is destroyed, or taken elsewhere, stays, with
+   *  nothing on it. */
+  void childRemoved(Component* child) override {
+    for (Tab& tab : tabs_)
+      if (tab.page == child) tab.page = nullptr;
+  }
+
   /** Show tab `index` and hide the other pages; ignored when out of range or
    *  already current. Calls onTabChanged when `notify` is true. */
   void setCurrentTab(int index, bool notify = true) {

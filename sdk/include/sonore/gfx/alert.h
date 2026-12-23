@@ -333,6 +333,11 @@ public:
     repaint();
   }
 
+  /** Content that is destroyed, or taken elsewhere, is not shown any more. */
+  void childRemoved(Component* child) override {
+    if (child == content_) content_ = nullptr;
+  }
+
   /** Hide it and give the content back -- taken out of the bubble, not
    *  deleted -- then fire onDismissed. Does nothing while hidden. */
   void dismiss() {
@@ -344,8 +349,10 @@ public:
     }
     if (MouseRouter* r = routerFor(this))
       if (r->focused() == this) r->setFocus(nullptr);
-    if (onDismissed) onDismissed();
     repaint();
+    // Last, and a copy: closing is where this is destroyed, handler and all.
+    const std::function<void()> tell = onDismissed;
+    if (tell) tell();
   }
 
   /** After the call-out went away by any route: a click outside, Escape, or

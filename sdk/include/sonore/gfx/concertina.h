@@ -47,8 +47,8 @@ namespace gfx {
  * header -- the reference's ConcertinaPanel. The file comment says why the
  * heights animate and why several may be open by default.
  *
- * Section contents are NOT owned and must outlive the panel. The panel has no
- * clock: whoever owns it calls setInputClock(now) and tick(now) on every
+ * Section contents are NOT owned; one that is destroyed first leaves its
+ * section empty. The panel has no clock: whoever owns it calls setInputClock(now) and tick(now) on every
  * frame. Without tick an animated section never finishes opening; without
  * setInputClock a click animates from time zero and jumps. preferredHeight()
  * changes during a transition, so a panel inside a Viewport wants its size
@@ -84,6 +84,13 @@ public:
   /** Whether section `index` is open (or opening); false out of range. */
   bool isSectionOpen(int index) const {
     return index >= 0 && index < (int) sections_.size() && sections_[(size_t) index].open;
+  }
+
+  /** The section of content that is destroyed, or taken elsewhere, stays, with
+   *  nothing in it. */
+  void childRemoved(Component* child) override {
+    for (Section& section : sections_)
+      if (section.content == child) section.content = nullptr;
   }
 
   /** The height a section's content is CURRENTLY given -- mid-animation this is

@@ -84,7 +84,7 @@ private:
  * Add it as a child of the component it should cover (usually the editor's
  * root) and open it with showOrHide(true, now). The owner calls
  * setInputClock(now) and tick(now) on every frame, or the slide never moves.
- * The content is not owned and must outlive the panel or be replaced first.
+ * The content is not owned; destroyed first, it leaves the drawer empty.
  * Message thread only.
  */
 class SidePanel : public Overlay {
@@ -305,6 +305,9 @@ private:
         lf.drawSidePanelTitle(g, Rect(0.0f, 0.0f, localBounds().w, owner->titleHeight_), owner->title_, font());
     }
     void resized() override { owner->layoutBody(); }
+    void childRemoved(Component* child) override {
+      if (child == owner->content_) owner->content_ = nullptr;
+    }
 
     /** The title bar drags: back towards the edge far enough and the drawer
      *  is thrown away, short of that it springs back. */
