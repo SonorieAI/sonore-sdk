@@ -12,6 +12,8 @@ long write(int, const void*, unsigned long);
 int fsync(int);
 uid_t getuid(void);
 uid_t geteuid(void);
+int access(const char*, int);
+int fchmod(int, unsigned short); // sys/stat.h's, where there is one
 }
 // The system layer's (process.h, ipc.h, file_types.h).
 extern "C" {
@@ -25,3 +27,4 @@ long sysconf(int);
 int ftruncate(int, long);
 }
 #define _SC_PAGESIZE 29
+#define W_OK 2
