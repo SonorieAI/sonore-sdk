@@ -484,8 +484,25 @@ public:
   /** The five numbers of a section, normalised so a0 is 1. */
   struct Coefficients { double b0, b1, b2, a1, a2; };
 
-  /** Work out the way from the one filter to the other. False, and then nothing is changed, if either of the two is not a filter
-   *  that dies away. */
+  /**
+   * Whether the one is far enough from the other to be worth it.
+   *
+   * A filter swept a sample at a time, a phaser's or a modulated cutoff's,
+   * moves a ten-thousandth of itself a step, which was never heard, and
+   * carrying that over cost as much again as the design. What a step puts in
+   * the output is its size over what the filter is short of oscillating at DC,
+   * so that is the measure: a low filter is far from its neighbours.
+   */
+  template <typename Number>
+  static bool worthIt(Number b0, Number b1, Number b2, Number a1, Number a2, Number nb0, Number nb1,
+                      Number nb2, Number na1, Number na2) {
+    const Number moved = std::fabs(nb0 - b0) + std::fabs(nb1 - b1) + std::fabs(nb2 - b2) +
+                         std::fabs(na1 - a1) + std::fabs(na2 - a2);
+    return moved > Number(0.01) * std::fabs(Number(1.0) + a1 + a2);
+  }
+
+  /** Work out the way from the one filter to the other. False, and then nothing
+   *  is changed, if either of the two is not a filter that dies away. */
   bool plan(const Coefficients& from, const Coefficients& to) {
     double was[4], is[4];
     if (!heldBy(from, was) || !heldBy(to, is)) return false;
@@ -595,7 +612,7 @@ public:
    *  reinvented as named methods. What the section was playing is carried
    *  over, as a design call carries it. */
   void setCoefficients(T b0, T b1, T b2, T a1, T a2) {
-    if ((z1_ != 0 || z2_ != 0) && !(b0 == b0_ && b1 == b1_ && b2 == b2_ && a1 == a1_ && a2 == a2_)) {
+    if ((z1_ != 0 || z2_ != 0) && filterdetail::BiquadCarry::worthIt(b0_, b1_, b2_, a1_, a2_, b0, b1, b2, a1, a2)) {
       filterdetail::BiquadCarry carry;
       if (carry.plan({(double) b0_, (double) b1_, (double) b2_, (double) a1_, (double) a2_},
                      {(double) b0, (double) b1, (double) b2, (double) a1, (double) a2}))
@@ -706,7 +723,7 @@ public:
    *  so a band turned while it plays does not pop. */
   void setCoefficients(double b0, double b1, double b2, double a1, double a2) {
     if ((z1_ != 0.0 || z2_ != 0.0) &&
-        !(b0 == b0_ && b1 == b1_ && b2 == b2_ && a1 == a1_ && a2 == a2_)) {
+        filterdetail::BiquadCarry::worthIt(b0_, b1_, b2_, a1_, a2_, b0, b1, b2, a1, a2)) {
       filterdetail::BiquadCarry carry;
       if (carry.plan({b0_, b1_, b2_, a1_, a2_}, {b0, b1, b2, a1, a2})) carry.apply(z1_, z2_);
     }
