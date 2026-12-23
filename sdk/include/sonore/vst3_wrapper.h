@@ -1679,7 +1679,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       clapwrap::bypassCapture(plugin->shared.bypass, chans64, nch64, (uint32_t) frames);
       plugin->shared.spectrumIn.push(chans64, nch64, (uint32_t) frames);
       trackNotes(plugin->shared.notes, ctx64.midi);
-      clapwrap::runDspCtx64(plugin->shared.dsp, ctx64, plugin->shared.paramsBlock);
+      clapwrap::runDspCtx64(plugin->shared.dsp, ctx64, plugin->shared.paramsBlock,
+                              clapwrap::demoClockOf(plugin->shared));
       emitVst3MidiOut(plugin, data, frames);
       clapwrap::bypassApply(plugin->shared.bypass, chans64, nch64, (uint32_t) frames);
       // Before the meters, as in CLAP. The report comes from the parameter
@@ -1793,7 +1794,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
                      nullptr, // no event for a note's end
                      nullptr}; // nor for modulating one
   trackNotes(plugin->shared.notes, ctx.midi);
-  clapwrap::runDspCtx(plugin->shared.dsp, ctx, plugin->shared.paramsBlock);
+  clapwrap::runDspCtx(plugin->shared.dsp, ctx, plugin->shared.paramsBlock, clapwrap::demoClockOf(plugin->shared));
 
   emitVst3MidiOut(plugin, data, frames);
   clapwrap::bypassApply(plugin->shared.bypass, chans, nch, (uint32_t) frames);

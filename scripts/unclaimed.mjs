@@ -81,9 +81,10 @@ const NOT_A_CAPABILITY = new Set([
   //
   // "Licensing" is the row somebody looks for. These are what it is built from:
   // an arbitrary-precision integer written for one modular exponentiation, the
-  // three lines of a .lic file, and the object holding the atomic flag the
-  // audio thread reads. Nobody goes looking for any of them by name.
-  "BigInt", "LicFile", "Gate",
+  // three lines of a .lic file, the object holding the atomic flag the audio
+  // thread reads, and the place in the demo each instance keeps. Nobody goes
+  // looking for any of them by name.
+  "BigInt", "LicFile", "Gate", "DemoClock",
 
   // ── One format's plumbing ──
   //

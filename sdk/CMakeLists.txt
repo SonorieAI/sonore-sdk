@@ -1398,6 +1398,10 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # What a plugin is told of the song a MIDI file is.
   sonore_add_standalone(standalone_clock_test SOURCES tests/standalone_clock_test.cpp)
   add_test(NAME standalone_clock COMMAND standalone_clock_test)
+  # A build that asks for a licence, on a machine that has none: nothing else
+  # compiles one, and its standalone played as if it had been bought.
+  sonore_add_standalone(licensed_build_test SOURCES tests/licensed_build_test.cpp)
+  add_test(NAME licensed_build COMMAND licensed_build_test)
   add_test(NAME standalone_options
            COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:SonoreSynthApp>"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/standalone_options.cmake")

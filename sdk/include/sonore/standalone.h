@@ -405,6 +405,10 @@ struct App {
   StandaloneScratch scratch;
   /** Whether the parameters have been given their defaults yet. See prepare(). */
   bool paramsInitialised = false;
+  /** --verify, which asks about the plugin and not about its licence: a
+   *  demo's hiss is not the silence it checks for, and nothing it renders is
+   *  heard or kept. Only a licensed build reads it. */
+  bool verifying = false;
   TestSource source; ///< The built-in arpeggio, for an effect when testSignal is on.
   /** Whether the loaded file's rate is the rate the DSP is prepared at, which
    *  is the only rate it plays at. Settled by prepare(), on every open and
@@ -560,6 +564,12 @@ inline void processBlock(App& app, float* left, float* right, uint32_t frames,
   runDspStandalone(inst->dsp, block, inst->paramsBlock, inst->midi, app.midiSink,
                    (double) app.framesElapsed / app.sampleRate, app.sampleRate,
                    kDesc.supportsMpe ? &inst->mpe : nullptr, &app.scratch, inst->offline);
+#if defined(SONORE_LICENSED_BUILD)
+  // The plugin formats are degraded in clapwrap::runDspCtx, which this host
+  // does not go through: an unactivated standalone, and every file its
+  // --render wrote, played as if it had been bought.
+  if (!app.verifying) clapwrap::applyLicenceGate(block, &inst->demo);
+#endif
   app.framesElapsed += frames;
   if (monoDsp && right != left) std::memcpy(right, left, sizeof(float) * frames);
 
@@ -696,6 +706,11 @@ inline void prepare(App& app, double sampleRate, uint32_t maxBlock, bool offline
   // Each block's deadline is frames over the DEVICE's rate; unset, the load
   // meter judged everything against 48 kHz.
   app.instance.load.reset(sampleRate);
+#if defined(SONORE_LICENSED_BUILD)
+  // The demo's cadence, as every format's prepareDsp() tells it.
+  clapwrap::licenseGate().setSampleRate(sampleRate);
+  app.instance.demo.sampleRate = sampleRate;
+#endif
   app.scratch.prepare(maxBlock);
   app.source.prepare(sampleRate);
   // A file plays at its own rate or not at all (see FileSource), and the rate
@@ -909,6 +924,7 @@ inline int verify(App& app) {
   // A plugin whose output is NOTES gets rendered into a file, because that is
   // the only place its output exists. Set up before the render, not after:
   // there is nowhere to recover the notes from once the blocks are gone.
+  app.verifying = true;
   const char* kMidiPath = "sonore-verify.mid";
   std::unique_ptr<midiout::FileSink> sink;
   if (kDesc.producesMidi) {
@@ -1025,6 +1041,7 @@ inline int verify(App& app) {
     // the 8 MB Linux stack (and the 1 MB Windows one) in --verify alone,
     // which is the mode a build farm and a seller run first.
     std::unique_ptr<App> fileApp(new App);
+    fileApp->verifying = true;
     const bool loaded = fileApp->fileSource.load(kInputPath, 48000.0);
     check(loaded, "...and read back as material");
 
@@ -1069,6 +1086,7 @@ inline int verify(App& app) {
       // same audio, or --input changed nothing and this check passed for no
       // reason.
       std::unique_ptr<App> toneApp(new App); // heap, as above
+      toneApp->verifying = true;
       const std::vector<float> tone = renderOffline(*toneApp, (double) kFrames / 48000.0);
       const size_t compare = frames < tone.size() / 2 ? frames : tone.size() / 2;
       double difference = 0.0;
@@ -1086,6 +1104,7 @@ inline int verify(App& app) {
         const char* kQuietPath = "sonore-verify-silence.wav";
         if (sonore::writeWav(kQuietPath, quiet.data(), kFrames, 2, 48000)) {
           std::unique_ptr<App> silentApp(new App); // heap, as above
+          silentApp->verifying = true;
           if (silentApp->fileSource.load(kQuietPath, 48000.0)) {
             const std::vector<float> out = renderOffline(*silentApp, 0.0);
             float loudest = 0.0f;

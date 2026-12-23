@@ -251,20 +251,29 @@ inline license::Gate& licenseGate() {
  *  that also mangled a splitter's aux sends would be describing a broken
  *  plugin rather than an unactivated one. */
 template <typename Sample>
-inline void applyLicenceGate(AudioBlock<Sample>& block) {
+inline void applyLicenceGate(AudioBlock<Sample>& block, license::DemoClock* clock = nullptr) {
   license::Gate& gate = licenseGate();
   if (gate.licensed()) return;
   Sample* ptrs[kMaxAudioChannels];
   size_t n = block.getNumChannels();
   if (n > kMaxAudioChannels) n = kMaxAudioChannels;
   for (size_t i = 0; i < n; ++i) ptrs[i] = block.getChannelPointer(i);
-  gate.demoBlock(ptrs, (int) n, (int) block.getNumSamples());
+  if (clock) gate.demoBlock(ptrs, (int) n, (int) block.getNumSamples(), *clock);
+  else gate.demoBlock(ptrs, (int) n, (int) block.getNumSamples());
 }
 #endif
 
-/** Run a double-precision block through whichever double signature exists. */
+} // namespace clapwrap
+namespace license {
+struct DemoClock; // license_runtime.h, in a licensed build; otherwise never used
+}
+namespace clapwrap {
+
+/** Run a double-precision block through whichever double signature exists.
+ *  `demo` is the instance's demo clock (demoClockOf), in a licensed build. */
 template <typename T>
-inline void runDspCtx64(T& dsp, ProcessContextT<double>& ctx, const float* params) {
+inline void runDspCtx64(T& dsp, ProcessContextT<double>& ctx, const float* params,
+                        license::DemoClock* demo = nullptr) {
   // Flush-to-zero for this block. Measured at 2.82x on a filter cascade
   // decaying through silence -- see denormals.h. Every wrapper reaches the
   // DSP through one of these functions, so this is the whole surface.
@@ -279,7 +288,9 @@ inline void runDspCtx64(T& dsp, ProcessContextT<double>& ctx, const float* param
     (void) params;
   }
 #if defined(SONORE_LICENSED_BUILD)
-  applyLicenceGate(ctx.main);
+  applyLicenceGate(ctx.main, demo);
+#else
+  (void) demo;
 #endif
 }
 
@@ -316,9 +327,12 @@ inline uint32_t auxBusChannels(uint32_t index) {
   return (uint32_t) (n < 1 ? 1 : (n > (int) kMaxAudioChannels ? (int) kMaxAudioChannels : n));
 }
 
-/** The one entry point every wrapper calls. */
+/** The one entry point every wrapper calls. `demo` is the instance's demo
+ *  clock (demoClockOf), in a licensed build; without one the demo runs on a
+ *  clock all instances share. */
 template <typename T>
-inline void runDspCtx(T& dsp, ProcessContext& ctx, const float* params) {
+inline void runDspCtx(T& dsp, ProcessContext& ctx, const float* params,
+                      license::DemoClock* demo = nullptr) {
   // Flush-to-zero for this block. Measured at 2.82x on a filter cascade
   // decaying through silence -- see denormals.h. Every wrapper reaches the
   // DSP through one of these functions, so this is the whole surface.
@@ -329,10 +343,13 @@ inline void runDspCtx(T& dsp, ProcessContext& ctx, const float* params) {
     runDspSc(dsp, ctx.main, ctx.sidechain, params, ctx.midi);
   }
 #if defined(SONORE_LICENSED_BUILD)
-  // HERE rather than in each wrapper: this is the single function every format
-  // reaches the DSP through, so one line protects CLAP, VST3, AU, LV2 and the
-  // standalone at once -- and no future format can be added that forgets it.
-  applyLicenceGate(ctx.main);
+  // HERE rather than in each wrapper: this is the single function every
+  // plugin format reaches the DSP through, so one line protects CLAP, VST3,
+  // AU, LV2 and AAX at once -- and no future format can be added that forgets
+  // it. The standalone does not come this way and has a line of its own.
+  applyLicenceGate(ctx.main, demo);
+#else
+  (void) demo;
 #endif
 }
 
@@ -1026,6 +1043,8 @@ struct Instance {
    *  activation performed in ANOTHER instance -- or another host -- reaches
    *  this editor without it having to be reopened. */
   int licenseUi = -1;
+  /** This instance's place in the demo (license::DemoClock). */
+  license::DemoClock demo;
 #endif
 
   double sampleRate = 48000.0;
@@ -1938,6 +1957,17 @@ inline bool audioPortsActivationSetActive(const clap_plugin_t* plugin, bool isIn
 // ProcessContext reads ctx.offline every block; one using the simple
 // process() signature hears about it from prepare(), at its next activation.
 
+
+/** The instance's demo clock in a licensed build, for runDspCtx(); nothing in
+ *  any other, where there is no demo. */
+inline license::DemoClock* demoClockOf(Instance& inst) {
+#if defined(SONORE_LICENSED_BUILD)
+  return &inst.demo;
+#else
+  (void) inst;
+  return nullptr;
+#endif
+}
 /** Re-run prepare() with the settings the host ACTUALLY negotiated.
  *
  *  Worth having for a second reason: the reset path used to build a
@@ -1964,6 +1994,7 @@ inline void prepareDsp(Instance* inst) {
 #if defined(SONORE_LICENSED_BUILD)
   // Every format prepares through this function, so this is the whole surface.
   licenseGate().setSampleRate(inst->sampleRate);
+  inst->demo.sampleRate = inst->sampleRate;
 #endif
 }
 
@@ -3677,7 +3708,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
       bypassCapture(inst->bypass, chans64, nch64, frames);
       inst->spectrumIn.push(chans64, nch64, frames); // what the DSP is about to hear
       trackNotes(inst->notes, ctx64.midi);
-      runDspCtx64(inst->dsp, ctx64, blockParams);
+      runDspCtx64(inst->dsp, ctx64, blockParams, demoClockOf(*inst));
       bypassApply(inst->bypass, chans64, nch64, frames);
       guardOutputs(inst, chans64, nch64, auxBlocks64, nAux64, frames);
       inst->spectrumOut.push(chans64, nch64, frames);
@@ -3802,7 +3833,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
   // The spectrum feeds: nothing at all until a page asks for one.
   inst->spectrumIn.push(chans, nch, frames); // what the DSP is about to hear
   trackNotes(inst->notes, ctx.midi);
-  runDspCtx(inst->dsp, ctx, blockParams);
+  runDspCtx(inst->dsp, ctx, blockParams, demoClockOf(*inst));
   bypassApply(inst->bypass, chans, nch, frames);
   guardOutputs(inst, chans, nch, auxBlocks, nAux, frames);
   inst->spectrumOut.push(chans, nch, frames); // what the host hears

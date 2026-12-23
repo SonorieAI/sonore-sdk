@@ -389,6 +389,18 @@ enum class ActivateResult {
   saveFailed,
 };
 
+/** How far into the demo one instance is: its own, because every instance
+ *  moving one shared clock on by its own block made the gap come as many
+ *  times as often, a fraction as long -- on eight tracks, 75 milliseconds
+ *  every second and a half instead of 0.6 seconds in twelve. Kept by the
+ *  wrapper's Instance and touched only on its audio thread. */
+struct DemoClock {
+  double phase = 0.0;
+  double sampleRate = 48000.0; ///< The instance's own: set at prepare().
+  uint32_t rng = 0x9e3779b9u;
+  bool started = false; ///< Joined the others yet (see Gate::demoBlock).
+};
+
 /**
  * One plugin instance's view of the licence.
  *
@@ -423,6 +435,21 @@ class Gate {
     applyDemo(channels, numChannels, frames, rate_.load(std::memory_order_relaxed), &phase, &rng);
     phase_.store(phase, std::memory_order_relaxed);
     rng_.store(rng, std::memory_order_relaxed);
+  }
+
+  /** [audio-thread] The same on an instance's own clock, which is how the
+   *  wrappers call it. Its first block starts where the others are, so they
+   *  still mute together: this is ONE product. Each hisses its own noise, or
+   *  the hiss of eight would add up to one loud one in the middle. */
+  template <typename Sample>
+  void demoBlock(Sample* const* channels, int numChannels, int frames, DemoClock& clock) {
+    if (!clock.started) {
+      clock.phase = phase_.load(std::memory_order_relaxed);
+      clock.rng += 0x6d2b79f5u * started_.fetch_add(1, std::memory_order_relaxed);
+      clock.started = true;
+    }
+    applyDemo(channels, numChannels, frames, clock.sampleRate, &clock.phase, &clock.rng);
+    phase_.store(clock.phase, std::memory_order_relaxed);
   }
 
   /** [main-thread] Told at prepare() where a wrapper knows it. Purely the demo
@@ -509,6 +536,7 @@ class Gate {
   std::atomic<double> phase_{0.0};
   std::atomic<uint32_t> rng_{0x9e3779b9u};
   std::atomic<double> rate_{48000.0};
+  std::atomic<uint32_t> started_{0};
 
   std::string product_;
   std::string publicKey_;

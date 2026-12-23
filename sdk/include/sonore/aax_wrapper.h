@@ -822,7 +822,7 @@ private:
     trackNotes(shared.notes, pc.midi);
     if (clapwrap::WantsTransport<SonoreDsp>::value)
       clapwrap::sendTransport(shared.dsp, readTransport());
-    clapwrap::runDspCtx(shared.dsp, pc, shared.paramsBlock);
+    clapwrap::runDspCtx(shared.dsp, pc, shared.paramsBlock, clapwrap::demoClockOf(shared));
 
     // MIDI the DSP emitted, to Pro Tools' output node at its offsets.
     if (kDesc.producesMidi && ctx->midiOut) {

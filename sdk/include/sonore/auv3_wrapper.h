@@ -1026,7 +1026,8 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
     advanceTransport(transport, start, unit->sampleRate);
     clapwrap::sendTransport(unit->shared.dsp, transport);
   }
-  clapwrap::runDspCtx(unit->shared.dsp, ctx, clapwrap::dspParams(&unit->shared));
+  clapwrap::runDspCtx(unit->shared.dsp, ctx, clapwrap::dspParams(&unit->shared),
+                      clapwrap::demoClockOf(unit->shared));
 
   // Emitted MIDI, through the host's block, at its frame on the host's clock.
   if (kDesc.producesMidi && unit->midiOutput && !unit->shared.midiOut.isEmpty()) {

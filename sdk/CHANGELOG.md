@@ -458,6 +458,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A licensed build's standalone is a demo until it is activated, as its plugins are. It played clean, and so did every file its `--render` wrote; `--verify` still checks the plugin itself.
+- An unactivated licensed build mutes 0.6 seconds in every twelve on every track, however many instances are playing. Each instance moved one shared demo clock on by its own block, so with eight on a session the gap came eight times as often and an eighth as long. Each has its own clock now, and they still mute together.
 - `ChannelVocoder` keeps the range it was given across a sample rate change. A rate low enough to hold the top band down (16 kHz held 8 kHz to 7.2) kept it there when the rate went back up.
 - `LoudnessMeter::range()` picks the readings EBU Tech 3342 picks. It took each one place low: no difference over a programme, up to 2 LU over a clip of a few seconds.
 - `JavascriptEngine`: `JSON.parse(text, reviver)` calls the reviver. It was accepted and ignored, so a script that converted its data as it parsed got it unconverted. `Object.fromEntries()` of nothing is a TypeError, as in every engine, where it was an empty object.

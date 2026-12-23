@@ -932,7 +932,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
                        true,
                        self->shared.offline};
     trackNotes(self->shared.notes, ctx.midi);
-    clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock);
+    clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock, clapwrap::demoClockOf(self->shared));
     writeMidiOut(self, done, n);
     clapwrap::bypassApply(self->shared.bypass, slice, width, n);
     // NaN or infinity on any output port leaves as silence (output_guard.h),

@@ -1854,7 +1854,7 @@ inline OSStatus render(void* self, AudioUnitRenderActionFlags* flags,
   trackNotes(unit->shared.notes, ctx.midi);
   if (clapwrap::WantsTransport<SonoreDsp>::value)
     clapwrap::sendTransport(unit->shared.dsp, readHostTransport(unit));
-  clapwrap::runDspCtx(unit->shared.dsp, ctx, unit->shared.paramsBlock);
+  clapwrap::runDspCtx(unit->shared.dsp, ctx, unit->shared.paramsBlock, clapwrap::demoClockOf(unit->shared));
 
   // AU delivers emitted MIDI through a host callback taking a CoreMIDI packet
   // list. MIDIPacketList declares one packet and expects the caller to
