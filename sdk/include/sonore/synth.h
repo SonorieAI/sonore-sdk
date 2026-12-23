@@ -683,15 +683,17 @@ public:
   void setSampleRate(float sr) {
     sr_ = sr > 1.0f ? sr : 48000.0f;
     damp_.setSampleRate(sr_);
+    forget_ = std::pow(0.9995f, 48000.0f / sr_);
     setDamping(damping_);
   }
   /** Seconds to -60 dB at the fundamental. */
   void setDecay(float seconds) { decay_ = seconds > 0.01f ? seconds : 0.01f; retune(); }
-  /** 0 = bright (loop open to 20 kHz), 1 = dull (closed at 1 kHz). */
+  /** 0 = bright (loop open to 20 kHz), 1 = dull (closed at 1 kHz). As bright
+   *  at any sample rate as at 48 kHz. */
   void setDamping(float d) {
     damping_ = clampf(d, 0.0f, 1.0f);
     const float cutoff = 20000.0f * std::pow(1000.0f / 20000.0f, damping_);
-    damp_.setCutoff(clampf(cutoff, 20.0f, sr_ * 0.45f));
+    damp_.setCutoff(clampf(OnePole::asAt48k(cutoff, sr_), 20.0f, sr_ * 0.45f));
     retune();
   }
 
@@ -762,7 +764,7 @@ public:
     line_.write(flushDenormal(damp_.lp(y) * g));
     // A slow follower on the output decides when the voice is spent.
     const float a = std::fabs(y);
-    env_ = a > env_ ? a : flushDenormal(env_ * 0.9995f);
+    env_ = a > env_ ? a : flushDenormal(env_ * forget_);
     return y;
   }
 
@@ -785,6 +787,9 @@ private:
   WhiteNoise noise_;
   float sr_ = 48000.0f, hz_ = 220.0f, decay_ = 2.0f, damping_ = 0.3f;
   float delay_ = 218.0f, gain_ = 0.999f, env_ = 0.0f;
+  // Per sample, so by the rate: at 192 kHz a low string was taken for spent
+  // between one swing and the next, a tenth of a second before it was at 48.
+  float forget_ = 0.9995f;
   bool releasing_ = false;
 };
 

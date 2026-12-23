@@ -461,8 +461,11 @@ public:
     const double wRef = ((double) reference + 0.5) * dw;
     double realised = 0.0;
     for (int k = 0; k < n; ++k) realised += (double) h[k] * std::cos(wRef * (double) (k - centre));
-    if (std::fabs(realised) > 1e-12)
-      for (int k = 0; k < n; ++k) h[k] = (float) ((double) h[k] * target[reference] / realised);
+    // And only where a trim is all it is: a deep shelf narrower than the taps
+    // can draw is off by decibels there, and took everything above it along.
+    const double by = std::fabs(realised) > 1e-12 ? target[reference] / realised : 1.0;
+    if (by > 0.95 && by < 1.05)
+      for (int k = 0; k < n; ++k) h[k] = (float) ((double) h[k] * by);
     fir_.setCoefficients(h, (size_t) n);
   }
   /** Samples of latency to report: half the linear-phase kernel, or 0 while

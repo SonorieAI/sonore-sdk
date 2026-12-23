@@ -52,6 +52,7 @@ public:
   void setCircuit(float ohms, float farads) {
     r_ = ohms > 1.0f ? ohms : 1.0f;
     c_ = farads > 1e-12f ? farads : 1e-12f;
+    settle_ = true;
   }
   /** Saturation current (A), emission coefficient, diodes in series each way. */
   void setDiodes(float saturationAmps, float emission, int forward = 1, int reverse = 1) {
@@ -59,6 +60,7 @@ public:
     n_ = emission > 0.5f ? emission : 0.5f;
     nf_ = forward < 1 ? 1 : forward;
     nr_ = reverse < 1 ? 1 : reverse;
+    settle_ = true;
   }
   /** The op-amp before the clipper, as a plain gain: the input sample times
    *  `g` is the voltage driving the network. 1 by default; a negative gain is
@@ -66,7 +68,11 @@ public:
   void setInputGain(float g) { gain_ = g < 0.0f ? 0.0f : g; }
   /** Discharges the capacitor: the output and the remembered input back to
    *  0 V. */
-  void reset() { v_ = 0.0f; vin1_ = 0.0f; }
+  void reset() {
+    v_ = 0.0f;
+    vin1_ = 0.0f;
+    settle_ = false;
+  }
 
   /** One sample at this clipper's rate: `x` times the input gain, in volts,
    *  in; the capacitor's voltage, in volts, out. At most twelve Newton steps
@@ -93,18 +99,25 @@ public:
     // millivolt, the iterations ran out, and the next predictor threw further.
     // The output alternated around +/-8e10 V and stayed there through half a
     // second of silence.
-    const float f0 = rate(v_, vin1_);
-    const float k = 0.5f * dt_ / (r_ * c_);
-    const float vLin = (v_ + 0.5f * dt_ * f0 + k * vin) / (1.0f + k);
+    //
+    // The first step after the circuit has been changed is backward Euler, all
+    // of it at the new end: the charge that was there is not on the new diodes'
+    // curve, and the rate it implies can be amps. The trapezoidal rule would
+    // carry that back and forth, never smaller, for as long as it played.
+    const float f0 = settle_ ? 0.0f : rate(v_, vin1_);
+    const float h = settle_ ? dt_ : 0.5f * dt_;
+    settle_ = false;
+    const float k = h / (r_ * c_);
+    const float vLin = (v_ + h * f0 + k * vin) / (1.0f + k);
     float lo = vLin < 0.0f ? vLin : 0.0f, hi = vLin < 0.0f ? 0.0f : vLin;
     float v = clampf(v_, lo, hi);
     for (int i = 0; i < kNewton; ++i) {
       float f1, df1;
       rateAndSlope(v, vin, f1, df1);
-      const float g = v - v_ - 0.5f * dt_ * (f0 + f1);
+      const float g = v - v_ - h * (f0 + f1);
       if (g > 0.0f) hi = v;
       else lo = v;
-      const float dg = 1.0f - 0.5f * dt_ * df1;
+      const float dg = 1.0f - h * df1;
       float next = v - g / dg;
       // Converged BEFORE the bracket is consulted. At the root, g's sign is
       // rounding noise: it can make v itself the bracket's end, so a Newton
@@ -182,6 +195,7 @@ private:
   float dt_ = 1.0f / 48000.0f, r_ = 2200.0f, c_ = 10e-9f, is_ = 2.52e-9f, n_ = 1.752f, gain_ = 1.0f;
   int nf_ = 1, nr_ = 1;
   float v_ = 0.0f, vin1_ = 0.0f;
+  bool settle_ = false; // the circuit was changed under a charge
 };
 
 /**

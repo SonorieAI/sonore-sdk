@@ -168,9 +168,11 @@ public:
 
   /** Advance one sample and return the phase, 0..1. */
   inline float nextPhase() {
-    const float p = (float) phase_;
+    // In float the last hair under a turn rounds up to a whole one, and a
+    // cycle shorter than a sample goes round more than once in a step.
+    const float p = phase_ < 0.99999994 ? (float) phase_ : 0.99999994f;
     phase_ += increment_;
-    if (phase_ >= 1.0) phase_ -= 1.0;
+    if (phase_ >= 1.0) phase_ -= std::floor(phase_);
     return p;
   }
 

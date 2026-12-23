@@ -914,7 +914,7 @@ private:
   static double clampCutoff(T hz, T sampleRate) {
     const double sr = sampleRate > T(1.0) ? (double) sampleRate : 48000.0;
     double normalised = (double) hz / sr;
-    if (normalised < 1e-5) normalised = 1e-5;
+    if (!(normalised >= 1e-5)) normalised = 1e-5; // or not a number
     if (normalised > 0.4999) normalised = 0.4999;
     return normalised;
   }

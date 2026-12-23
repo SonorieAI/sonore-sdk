@@ -397,9 +397,11 @@ using WindowedSincInterpolator = Interpolator<WindowedSincKernel<HalfWidth>>;
 template <typename Kernel>
 inline float sampleAt(const float* buffer, size_t length, double position) {
   if (!buffer || length == 0) return 0.0f;
+  // Nowhere: not a number, or further than an index can say.
+  if (!(position > -1e15 && position < 1e15)) return 0.0f;
   const double base = std::floor(position);
   const float frac = (float) (position - base);
-  const long index = (long) base;
+  const int64_t index = (int64_t) base; // a long is 32 bits on Windows
 
   float history[Kernel::kPoints];
   // Derived from the stream reader rather than guessed, so a kernel behaves
@@ -411,10 +413,10 @@ inline float sampleAt(const float* buffer, size_t length, double position) {
   // The first version had `index + kPoints - latency - 1 - i`, which is the
   // same thing only when kPoints happens to be 2*latency+1 -- true for none
   // of these kernels. It read a ramp back crooked, which is what caught it.
-  const long centre = index + (long) Kernel::kLatency;
+  const int64_t centre = index + (int64_t) Kernel::kLatency;
   for (int i = 0; i < Kernel::kPoints; ++i) {
-    const long at = centre - i;
-    history[i] = (at >= 0 && at < (long) length) ? buffer[at] : 0.0f;
+    const int64_t at = centre - i;
+    history[i] = (at >= 0 && at < (int64_t) length) ? buffer[at] : 0.0f;
   }
   return Kernel::at(history, frac);
 }

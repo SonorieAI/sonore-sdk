@@ -415,6 +415,18 @@ public:
     const T g = std::tan(piT<T> * clampT<T>(hz, T(1.0), sr_ * T(0.49)) / sr_);
     G_ = g / (T(1.0) + g);
   }
+  /** For a lowpass in a loop, where what it takes off is taken off every time
+   *  round: the cutoff that at `sr` loses what `hz` does at 48 kHz, up to 8 kHz,
+   *  where it is heard. One set to 20 kHz is a gentler thing at 48 than at 192
+   *  -- the end of the band squeezes it -- by a decibel, and a string goes round
+   *  two hundred times a second. */
+  static T asAt48k(T hz, T sr) {
+    if (!(sr > T(1.0)) || sr == T(48000.0)) return hz;
+    const T heard = clampT<T>(hz, T(1.0), clampT<T>(sr * T(0.25), T(1.0), T(8000.0)));
+    const T g = std::tan(piT<T> * clampT<T>(hz, T(1.0), T(23500.0)) / T(48000.0)) *
+                std::tan(piT<T> * heard / sr) / std::tan(piT<T> * heard / T(48000.0));
+    return std::atan(g) * sr / piT<T>;
+  }
   /** One sample through the lowpass; returns it. lp() and hp() share one
    *  state, so call one of them per sample, not both. */
   inline T lp(T x) {
@@ -490,15 +502,17 @@ public:
    * A filter swept a sample at a time, a phaser's or a modulated cutoff's,
    * moves a ten-thousandth of itself a step, which was never heard, and
    * carrying that over cost as much again as the design. What a step puts in
-   * the output is its size over what the filter is short of oscillating at DC,
-   * so that is the measure: a low filter is far from its neighbours.
+   * the output is its size over how near the filter is to ringing for ever, at
+   * the bottom or the top of the band: over sin(w0), about, whose square is
+   * what is left of (1 + a2)^2 - a1^2. A hundredth of the signal is the limit.
    */
   template <typename Number>
   static bool worthIt(Number b0, Number b1, Number b2, Number a1, Number a2, Number nb0, Number nb1,
                       Number nb2, Number na1, Number na2) {
     const Number moved = std::fabs(nb0 - b0) + std::fabs(nb1 - b1) + std::fabs(nb2 - b2) +
                          std::fabs(na1 - a1) + std::fabs(na2 - a2);
-    return moved > Number(0.01) * std::fabs(Number(1.0) + a1 + a2);
+    const Number sum = Number(1.0) + a2;
+    return moved * moved > Number(0.25e-4) * std::fabs((sum + a1) * (sum - a1));
   }
 
   /** Work out the way from the one filter to the other. False, and then nothing
@@ -654,9 +668,22 @@ public:
   }
 
 private:
-  void norm(T a0, T a1, T a2, T b0, T b1, T b2) {
-    setCoefficients(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+  /** A phaser's stage is turned a hair every sample and never jumps, so it is
+   *  designed as it stands: half its time would go on asking whether it had. */
+  template <typename> friend class PhaserT;
+  void sweepAllpass(T freq, T q, BiquadT& other) {
+    rbj<false>(freq, q, 4);
+    other.b0_ = b0_; other.b1_ = b1_; other.b2_ = b2_; other.a1_ = a1_; other.a2_ = a2_;
   }
+  template <bool Carry = true>
+  void norm(T a0, T a1, T a2, T b0, T b1, T b2) {
+    if constexpr (Carry) {
+      setCoefficients(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+    } else {
+      b0_ = b0 / a0; b1_ = b1 / a0; b2_ = b2 / a0; a1_ = a1 / a0; a2_ = a2 / a0;
+    }
+  }
+  template <bool Carry = true>
   void rbj(T freq, T q, int type) {
     const T w0 = twoPiT<T> * clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr_;
     const T cw = std::cos(w0), sw = std::sin(w0);
@@ -666,7 +693,7 @@ private:
     else if (type == 1) norm(a0, a1, a2, (1 + cw) * T(0.5), -(1 + cw), (1 + cw) * T(0.5));
     else if (type == 2) norm(a0, a1, a2, alpha, 0, -alpha);
     else if (type == 3) norm(a0, a1, a2, 1, -2 * cw, 1);
-    else                norm(a0, a1, a2, 1 - alpha, -2 * cw, 1 + alpha);
+    else                norm<Carry>(a0, a1, a2, 1 - alpha, -2 * cw, 1 + alpha);
   }
   void rbjPeak(T freq, T q, T gainDb) {
     const T A = std::pow(T(10.0), gainDb / T(40.0));

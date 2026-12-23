@@ -32554,13 +32554,16 @@ static void testPitch() {
       };
       const float window = 2.0f * std::round(50.0f * 0.001f * (float) sr * 0.5f);
       const float ratio = std::pow(2.0f, 7.0f / 12.0f);
-      float phase = 0.0f;
+      // In double, as the shifter keeps it: a float one drifts from it by the
+      // rounding that made a shift of a cent 15 % short. The wrap and the sine
+      // are what is being compared.
+      double phase = 0.0;
       auto reference = [&](float x) {
-        phase += 1.0f - ratio;
-        while (phase < 0.0f) phase += window;
+        phase += 1.0 - (double) ratio;
+        while (phase < 0.0) phase += window;
         while (phase >= window) phase -= window;
-        const float dA = phase;
-        float dB = phase + window * 0.5f;
+        const float dA = (float) phase;
+        float dB = dA + window * 0.5f;
         if (dB >= window) dB -= window;
         const float a = oldRead(dA + 2.0f), b = oldRead(dB + 2.0f);
         const float ga = std::sin((float) kTestPi * dA / window);
@@ -40543,6 +40546,244 @@ static void testFilesOutOfOrder() {
   std::remove(sample.c_str());
 }
 
+/** Sound faults carried over from the last line, each as it was heard. */
+static void testHeardAndMended() {
+  using namespace sonore;
+  std::printf("\n[strings, shifters, grains and rooms]\n");
+  char msg[160];
+  auto spread = [](auto&& at) {
+    double low = 1e9, high = -1e9;
+    for (float sr : {44100.0f, 48000.0f, 96000.0f, 192000.0f}) {
+      const double db = at(sr);
+      low = std::fmin(low, db);
+      high = std::fmax(high, db);
+    }
+    return high - low;
+  };
+  // A string: what is over 3 kHz, from 0.3 to 0.6 s, and when it is over.
+  struct Rung { double top, over; };
+  auto ring = [](float sr, float hz, float damping, float seconds) {
+    auto string = std::make_unique<sonore::KarplusStrong<>>();
+    string->setSampleRate(sr);
+    string->setDecay(1.5f);
+    string->setDamping(damping);
+    string->noteOn(hz, 0.8f);
+    sonore::Biquad above, below;
+    above.setSampleRate(sr);
+    above.highpass(3000.0f, 0.7071f);
+    below.setSampleRate(sr);
+    below.lowpass(8000.0f, 0.7071f);
+    Rung out{0.0, seconds};
+    for (int i = 0; i < (int) (seconds * sr); ++i) {
+      const float y = below.process(above.process(string->render()));
+      if (i > (int) (0.3f * sr) && i < (int) (0.6f * sr)) out.top += (double) y * y / sr;
+      if (!string->isActive()) out.over = std::fmin(out.over, (double) i / sr);
+    }
+    out.top = 10.0 * std::log10(out.top);
+    return out;
+  };
+  const double bright = spread([&](float sr) { return ring(sr, 220.0f, 0.0f, 0.6f).top; });
+  std::snprintf(msg, sizeof(msg), "a bright string is as bright at any rate (%.1f dB)", bright);
+  check(bright < 3.0, msg);
+  const double long48 = ring(48000.0f, 41.0f, 1.0f, 3.0f).over, long192 = ring(192000.0f, 41.0f, 1.0f, 3.0f).over;
+  std::snprintf(msg, sizeof(msg), "and a low one is let ring as long at 192 kHz (%.2f and %.2f s)", long192, long48);
+  check(std::fabs(long192 - long48) < 0.05, msg);
+
+  {
+    const double sr = 48000.0;
+    PitchShifter<8192> ps;
+    ps.setSampleRate((float) sr);
+    ps.setWindowMs(50.0f);
+    // Up for a while and then back at nothing: one sound, and not two.
+    ps.setSemitones(3.0f);
+    for (int i = 0; i < 50300; ++i) ps.process(0.0f);
+    ps.setSemitones(0.0f);
+    for (int i = 0; i < 4800; ++i) ps.process(0.0f);
+    float copies[3] = {};
+    for (int i = 0; i < 5000; ++i) {
+      const float y = std::fabs(ps.process(i == 0 ? 1.0f : 0.0f));
+      if (y > copies[0]) copies[1] = copies[0], copies[0] = y;
+      else if (y > copies[1]) copies[1] = y;
+    }
+    check(copies[0] > 0.99f && copies[1] < 0.01f, "a shifter that is back at nothing plays one copy and not two");
+    // And nothing is heard of the going over.
+    double before = 0.0, after = 0.0, y1 = 0.0, y2 = 0.0;
+    ps.setSemitones(3.0f);
+    for (int i = 0; i < 36000; ++i) {
+      if (i == 24300) ps.setSemitones(0.0f);
+      const double y = ps.process((float) (0.5 * std::sin(2.0 * kTestPi * 200.0 * i / sr)));
+      const double bend = std::fabs(y - 2.0 * y1 + y2);
+      y2 = y1;
+      y1 = y;
+      if (i > 12000 && i < 24300) before = std::max(before, bend);
+      if (i >= 24305) after = std::max(after, bend); // the change of pitch itself is a corner
+    }
+    check(after < before * 2.0, "...without a click on the way");
+  }
+  // A shift of one cent, by how long the beat against the dry signal is.
+  PitchShifter<8192> shifter;
+  shifter.setSampleRate(48000.0f);
+  shifter.setWindowMs(160.0f);
+  shifter.setSemitones(0.01f);
+  double turned = 0.0, last = 0.0;
+  const double step = 2.0 * kTestPi * 3000.0 / 48000.0;
+  double re = 0.0, im = 0.0;
+  for (int i = 0; i < 480000; ++i) {
+    const double y = shifter.process((float) std::sin(step * i));
+    re += y * std::sin(step * i);
+    im += y * std::cos(step * i);
+    if (i % 480 != 479) continue; // ten milliseconds at a time
+    const double angle = std::atan2(im, re);
+    re = im = 0.0;
+    double moved = angle - last;
+    last = angle;
+    moved -= 2.0 * kTestPi * std::floor(moved / (2.0 * kTestPi) + 0.5);
+    if (i > 48000) turned += moved;
+  }
+  const double wanted = 3000.0 * (std::pow(2.0, 0.01 / 12.0) - 1.0) * 9.0;
+  checkNear(turned / (2.0 * kTestPi) / wanted, 1.0, 0.03, "a shift of one cent is one cent");
+
+  {
+    using Grains = GrainEngine<>;
+    static Grains grains;
+    grains.setSampleRate(48000.0f);
+    std::vector<float> ramp(48000);
+    for (size_t i = 0; i < ramp.size(); ++i) ramp[i] = (float) i / 48000.0f - 0.5f;
+    grains.load(ramp.data(), ramp.size());
+    float worst = 0.0f;
+    for (float reverse : {0.0f, 1.0f}) {
+      Grains::Parameters p;
+      p.density = 5.0f;
+      p.position = 0.92f; // where the end would come half way through one
+      p.spread = p.jitter = 0.0f;
+      p.pitch = 2.0f;
+      p.reverse = reverse;
+      grains.setParameters(p);
+      float last = 0.0f;
+      for (int i = 0; i < 48000; ++i) {
+        float l, r;
+        grains.render(l, r);
+        worst = std::fmax(worst, std::fabs(l - last));
+        last = l;
+      }
+    }
+    std::snprintf(msg, sizeof(msg), "at the end of a sample a grain does not run into its beginning (steps of %.4f)", worst);
+    check(worst < 0.01f, msg);
+  }
+  ProcessSpec spec;
+  spec.sampleRate = 48000.0;
+  spec.numChannels = 2;
+  static EarlyReflections<> room;
+  room.prepare(spec);
+  float heardLeft = 0.0f, heardRight = 0.0f;
+  bool finite = true;
+  EarlyReflections<>::Room nowhere;
+  nowhere.sourceX = std::nanf("");
+  room.setRoom(nowhere);
+  for (int i = 0; i < 4000; ++i) {
+    room.process(0.5f, heardLeft, heardRight);
+    finite = finite && std::isfinite(heardLeft) && std::isfinite(heardRight);
+  }
+  check(finite, "a room with a source nowhere in it is quiet and not broken");
+
+  EarlyReflections<>::Room middle;
+  middle.sourceX = middle.listenerX;
+  middle.sourceY = middle.listenerY;
+  middle.sourceZ = middle.listenerZ;
+  room.setRoom(middle);
+  room.reset();
+  float loudest = 0.0f;
+  for (int i = 0; i < 4000; ++i) {
+    room.process(i == 0 ? 1.0f : 0.0f, heardLeft, heardRight);
+    loudest = std::max(loudest, std::fabs(heardLeft));
+  }
+  check(loudest > 0.001f, "a source where the listener is still has a room around it");
+  {
+    const double sr = 48000.0;
+      sonore::DiodeClipper swapped;
+      swapped.setSampleRate((float) sr);
+      swapped.setDiodes(2.52e-9f, 1.752f, 2, 1);
+      for (int i = 0; i < 200; ++i) swapped.process(3.0f);
+      swapped.setDiodes(2.52e-9f, 1.752f, 1, 1);
+      float last = 0.0f, ripple = 0.0f;
+      for (int i = 0; i < 2000; ++i) {
+        const float out = swapped.process(3.0f);
+        if (i > 1000) ripple = std::max(ripple, std::fabs(out - last));
+        last = out;
+      }
+      check(last > 0.4f && last < 0.8f && ripple < 1e-3f, "a diode pulled out while it plays leaves one diode drop, and no ringing");
+  }
+  {
+    using Eq = ParametricEq<1>;
+    static Eq shelf;
+    for (float gainDb : {-60.0f, 12.0f}) {
+      Eq::Band band;
+      band.enabled = true;
+      band.shape = Eq::Shape::LowShelf;
+      band.hz = 40.0f;
+      band.gainDb = gainDb;
+      shelf.setSampleRate(48000.0f);
+      shelf.setBand(0, band, true);
+      shelf.setLinearPhase(511);
+      shelf.reset();
+      double heard = 0.0;
+      for (int i = 0; i < 9600; ++i) {
+        const double y = shelf.process((float) std::sin(2.0 * kTestPi * 8000.0 * i / 48000.0));
+        if (i >= 4800) heard += y * y / 2400.0;
+      }
+      check(std::fabs(10.0 * std::log10(heard)) < 0.1, "a linear-phase shelf at the bottom leaves the top where it was");
+    }
+  }
+
+  // What is asked for with a number that is not one.
+  FirFilter fir;
+  fir.designLowpass(std::nanf(""), 48000.0f, 31);
+  double sum = 0.0;
+  for (size_t i = 0; i < fir.coefficients().size(); ++i) sum += (double) fir.coefficients()[i];
+  checkNear(sum, 1.0, 1e-4, "a FIR at no frequency is still a filter");
+  const float in[64] = {0.5f, 0.5f, 0.5f, 0.5f};
+  check(sampleAt<CatmullRomKernel>(in, 64, std::nan("")) == 0.0f &&
+            sampleAt<CatmullRomKernel>(in, 64, 1e300) == 0.0f,
+        "reading nowhere is silence");
+  const float broken[8] = {std::nanf(""), 0.5f, -0.5f, 0.2f, HUGE_VALF, 0.1f, 0.2f, 0.3f};
+  const float* channels[1] = {broken};
+  AudioScopeBuffer scope;
+  scope.setSamplesPerColumn(8);
+  scope.push(channels, 1, 8);
+  float low = 1.0f, high = -1.0f;
+  scope.columnAt(0, &low, &high);
+  check(low == -0.5f && high == 0.5f, "a scope draws the samples that can be drawn");
+  WaveformPeaks peaks;
+  peaks.build(broken, 8, 1, 2);
+  check(peaks.toJson() == "{\"channels\":1,\"buckets\":2,\"peaks\":[[-0.5,0.5,0,0.3]]}",
+        "and so does a waveform");
+  SyncedLfo quick;
+  quick.setSampleRate(48000.0);
+  TransportInfo at;
+  quick.update(at, 1e-5);
+  float most = 0.0f;
+  for (int i = 0; i < 1000; ++i) most = std::fmax(most, std::fabs(quick.nextTriangle()));
+  at.isPlaying = at.hasBeats = true;
+  at.positionBeats = -1e-12;
+  quick.update(at, 1.0);
+  check(most <= 1.0f && quick.nextPhase() < 1.0f, "a synced LFO faster than the samples keeps its range");
+
+  // Nine volts through a resistor and a coil of nothing, onto a capacitor.
+  NodalCircuit<4, 1, 2, 2> wire;
+  const int supply = wire.addNode(), middle2 = wire.addNode(), out = wire.addNode();
+  wire.addVoltageSource(supply, 0, 9.0);
+  wire.addResistor(supply, middle2, 1000.0);
+  wire.addInductor(middle2, out, 0.0);
+  wire.addCapacitor(out, 0, 1e-7);
+  wire.setSampleRate(48000.0);
+  double volts = 0.0;
+  for (int i = 0; i < 480; ++i) {
+    wire.step();
+    volts = wire.voltage(out);
+  }
+  checkNear(volts, 9.0, 0.01, "a coil of nothing is a wire");
+}
+
 /** What is destroyed while something still points at it, which an editor does all
  *  day: a page that closes itself, a list rebuilt from its own handler. What this
  *  can fail on is mostly the sanitized run. */
@@ -40788,6 +41029,7 @@ int main() {
   testSampleKinds();
   testExportOverAnother();
   testFilesOutOfOrder();
+  testHeardAndMended();
   testGoneWhileHeld();
   testGfxGoneWhenTold();
   testDamagedOgg();

@@ -320,6 +320,10 @@ private:
 
   int addReactive(int a, int b, double value, bool inductor) {
     if (reactive_ >= MaxReactive || !isNode(a) || !isNode(b)) return -1;
+    // As a resistor of none is a very small one. A coil of none conducted without
+    // limit, which is not a number, and no capacitor in the circuit ever charged.
+    if (inductor) value = value > 1e-12 ? value : 1e-12;
+    else value = value > 0.0 ? value : 0.0;
     rx_[reactive_] = {a, b, value, 0.0, 0.0, 0.0, 0.0, inductor};
     valid_ = false;
     return reactive_++;

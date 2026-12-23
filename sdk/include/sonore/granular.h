@@ -211,7 +211,16 @@ private:
     const bool reverse = random_.nextFloat() < params_.reverse;
     float length = sizeSamples_;
     if (loaded_) {
-      start = clampf(params_.position * span + jitter, 0.0f, span - 4.0f);
+      // All of it inside the sample, if it fits. Off the end is back at the
+      // beginning, and going from the one to the other is a click in the middle
+      // of the window. A sample shorter than its grains goes round: that is a
+      // waveform, and is meant to.
+      // (A reversed grain plays the same stretch from its other end.)
+      const float reach = length * std::fabs(rate);
+      const bool fits = reach + 8.0f <= span;
+      const float first = fits && rate < 0.0f ? reach + 2.0f : 0.0f;
+      const float last = span - 4.0f - (fits && rate > 0.0f ? reach : 0.0f);
+      start = clampf(params_.position * span + jitter, first, last);
     } else {
       const float behind = clampf(params_.position, 0.0f, 1.0f) * span;
       // Furthest forward the grain will read: start + length·rate must stay

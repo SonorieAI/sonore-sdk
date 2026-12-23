@@ -388,10 +388,8 @@ public:
     // One design per stage, shared by both channels: their sweep is the same,
     // and designing each section twice was eight sin/cos pairs a sample where
     // four give the identical filter.
-    for (int s = 0; s < kStages; ++s) {
-      stage_[0][s].allpass(freq * (T(1.0) + T(0.1) * s), T(0.7));
-      stage_[1][s].copyCoefficientsFrom(stage_[0][s]);
-    }
+    for (int s = 0; s < kStages; ++s)
+      stage_[0][s].sweepAllpass(freq * (T(1.0) + T(0.1) * s), T(0.7), stage_[1][s]);
     T* io[2] = {&left, &right};
     for (int c = 0; c < 2; ++c) {
       T x = *io[c] + fbStore_[c] * feedback_;

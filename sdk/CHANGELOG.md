@@ -39,6 +39,12 @@ Everything since the last release, newest work included. Short hashes point at t
 
 #### Sound
 
+- `KarplusStrong` is as bright at any sample rate as at 48 kHz, to within 2.5 dB (the top was up to 9 dB apart), and a low string is no longer taken for spent early above it. 48 kHz is as it was.
+- `PitchShifter` turned back to no shift goes over to one read in 20 ms; its two heads stood still wherever they were, a comb filter for as long as the knob stayed there. A shift of a cent is a cent: it was 15 % short.
+- `GrainEngine`: a grain of a loaded sample starts where all of it fits. One near the end ran on into the beginning, a click in the middle of the grain.
+- `EarlyReflections` with the source on the listener has a room round it; every gain was zero.
+- `ParametricEq::setLinearPhase()`: a low shelf narrower than the taps can draw no longer shifts the level of everything above it.
+- `DiodeClipper`: diodes or circuit changed under a charge settle at once; the output rang at half the sample rate for as long as it played.
 - A filter turned while it plays carries over what it was playing: `Biquad` and `IirSection` (so every EQ, crossover and `CascadedIir`, and the `Phaser`'s sweep) and `SpringReverb`'s dispersion. The two numbers a section keeps mean something only beside the coefficients they were made with, and a preset that took a band from 8 kHz to 40 Hz popped at 16 times the level it was playing. A filter nobody turns is bit-identical.
 - `LogRamp` out of silence ramps from its floor (-120 dB) and arrives on time; it jumped to the target, a click at the start of every fade-in.
 - `ADSR` and `Dahdsr`: a sustain turned under a held note is gone to in a few milliseconds. `Tremolo::setDepth()` and `AutoPan::setDepth()` glide over 10 ms. Each stepped once a block for as long as the knob moved.
@@ -644,6 +650,9 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### DSP
 
+- A coil of 0 H in `NodalCircuit` is a wire, a FIR designed at a cutoff that is not a number is a filter, `EarlyReflections` with a position that is not a number is silent, and `sampleAt()` reads nowhere as silence and past 2^31 on Windows. Each gave NaN.
+- `SyncedLfo` with a cycle shorter than a sample stays in its range, and `nextPhase()` never answers 1.
+- `WaveformPeaks` and `AudioScopeBuffer` draw a sample that is not a number as silence; it was written into the JSON a page has to parse.
 - `DiodeLadder` and `SallenKeyFilter` hold their cutoff under the sample rate there is now. One opened to 40 kHz at 192 kHz and moved to 44.1 went to infinity. `Lfo` and `HardSyncOscillator` keep the frequency asked for through a lower rate, as the filters do.
 - `Lfo` keeps its phase in double: a fifty-second cycle was 0.3 % of a turn out after a quarter of one.
 - `ParametricEq`: a band switched back on starts empty; it finished what it was playing when it went off.
