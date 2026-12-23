@@ -1415,6 +1415,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME native_window COMMAND native_window_test)
   endif()
 
+  # Its mirror on a Mac: AppKit's own events, handed to a view in a window that
+  # is never put on the screen. It skips loudly where there is no desktop.
+  if(APPLE AND NOT IOS)
+    add_executable(cocoa_window_test tests/cocoa_window_test.cpp)
+    target_link_libraries(cocoa_window_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME cocoa_window COMMAND cocoa_window_test)
+  endif()
+
   # ── Warning-clean at the level a seller's project may build at ────────────
   #
   # The SDK is headers compiled inside the USER's translation units, under the

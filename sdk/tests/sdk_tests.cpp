@@ -73,6 +73,7 @@
 #include <sonore/midi_input.h>
 #include <sonore/ump.h>
 #include <sonore/gfx/geometry.h>
+#include <sonore/gfx/uri_list.h>
 #include <sonore/gfx/colour.h>
 #include <sonore/gfx/path.h>
 #include <sonore/gfx/bitmap.h>
@@ -14581,6 +14582,122 @@ static void testMidiQueueSysex() {
 // All of this is arithmetic on 32-bit words, so all of it is checked here
 // rather than needing a MIDI 2.0 device nobody has.
 // ---------------------------------------------------------------------------
+/** A menu longer than its window, and one with nobody at the mouse. */
+static void testLongMenus() {
+  std::printf("\n-- menus: longer than there is room for, and by the keyboard --\n");
+  using namespace sonore::gfx;
+  { // A menu with more in it than there is room for.
+    PopupMenu menu;
+    for (int i = 1; i <= 100; ++i) menu.addItem(i, "Item " + std::to_string(i), true, i == 50);
+    const float rows = PopupMenu::kItemHeight * 10.0f;
+    const auto chosenAt = [&](float wheel, float y, int strips) {
+      PopupContent content(menu, Font());
+      int chosen = -1;
+      content.onDismiss = [&](int id) { chosen = id; };
+      content.setBounds({0, 0, 120, rows});
+      MouseEvent e;
+      for (int i = 0; i < std::abs(strips) && chosen < 0; ++i) {
+        e.position = {60, strips > 0 ? rows - 6.0f : 6.0f};
+        content.mouseDown(e);
+      }
+      e.position = {60, y};
+      if (wheel != 0.0f) content.mouseWheel(e, wheel);
+      if (chosen < 0) content.mouseDown(e);
+      return chosen;
+    };
+    check(chosenAt(0, rows * 0.5f, 0) == 50, "opens on the one that is chosen now");
+    check(chosenAt(-100, rows - 6.0f, 0) == 100 && chosenAt(100, 6, 0) == 1,
+          "the wheel reaches both ends");
+    check(chosenAt(0, rows - 6.0f, 10) == 100 && chosenAt(0, 6, -10) == 1,
+          "and so do the strips that say there is more");
+    PopupMenu small;
+    small.addItem(1, "One");
+    small.addItem(2, "Two");
+    PopupContent content(small, Font());
+    content.setBounds({0, 0, 120, small.preferredHeight()});
+    content.mouseWheel({}, -5.0f);
+    check(content.overflow() == 0.0f && content.scrollPosition() == 0.0f,
+          "one that fits stays where it is");
+
+    // By the keyboard, over a knob that has it.
+    const auto typed = [&](const PopupMenu& of, std::vector<int> keys) {
+      Slider knob;
+      knob.setValue(0.5f);
+      const float before = knob.value();
+      MouseRouter router(knob);
+      router.setFocus(&knob);
+      PopupContent open(of, Font());
+      open.setBounds({0, 0, 120, std::min(rows, of.preferredHeight())});
+      int chosen = -1;
+      open.onDismiss = [&](int id) { chosen = id; };
+      router.onKeyFirst = [&](const KeyPress& key) { return open.keyPressed(key); };
+      for (int code : keys) {
+        KeyPress key;
+        if (code == ' ') key.character = ' ';
+        else key.keyCode = code;
+        router.keyPressed(key);
+      }
+      if (open.highlighted() >= 0) {
+        const float top = of.topOf(open.highlighted()) - open.scrollPosition();
+        if (top < 0.0f || top + PopupMenu::kItemHeight > open.localBounds().h) return -2;
+      }
+      return knob.value() == before ? chosen : -3;
+    };
+    PopupMenu mixed;
+    mixed.addSectionHeader("Waves");
+    mixed.addItem(1, "Sine");
+    mixed.addItem(2, "Saw", true, true);
+    mixed.addSeparator();
+    mixed.addItem(3, "Not today", false);
+    mixed.addItem(4, "Noise");
+    const int down = KeyPress::Down, up = KeyPress::Up, enter = KeyPress::Return;
+    check(typed(mixed, {KeyPress::Escape}) == 0 && typed(mixed, {KeyPress::Tab}) == 0,
+          "Escape closes a menu");
+    check(typed(mixed, {down, enter}) == 4 && typed(mixed, {up, ' '}) == 1,
+          "the arrows go from the one that is ticked, over what cannot be chosen");
+    check(typed(mixed, {KeyPress::Home, up, enter}) == 1 &&
+              typed(mixed, {KeyPress::End, down, enter}) == 4,
+          "and stop at the ends");
+    check(typed(mixed, {enter, down}) == -1, "Return chooses nothing before they have been used");
+    std::vector<int> many(30, down);
+    many.push_back(enter);
+    check(typed(menu, many) == 80 && typed(menu, {KeyPress::End, enter}) == 100 &&
+              typed(menu, {KeyPress::Home, enter}) == 1,
+          "one that does not fit goes along with them");
+  }
+}
+
+// Files dropped on a Linux window, which arrive as text another program wrote.
+static void testUriList() {
+  std::printf("\n[uri list]\n");
+  using Paths = std::vector<std::string>;
+  const auto parse = [](const std::string& text) {
+    return sonore::gfx::detail::filePathsFromUriList(text.data(), text.size(), "studio-pc");
+  };
+  check(parse("# two\r\nfile:///home/u/My%20Samples/a.wav\r\nfile:///b.wav\r\n") ==
+            Paths{"/home/u/My Samples/a.wav", "/b.wav"},
+        "a file manager's list becomes paths, decoded, its comment skipped");
+  check(parse("http://example.com/kick.wav\r\nmailto:a@b.c\r\n").empty(),
+        "a link dragged out of a browser is not a file");
+  check(parse("https://example.com/a.wav\r\nfile:///b.wav\r\n") == Paths{"/b.wav"},
+        "and does not take the file beside it along");
+  check(parse("file://studio-pc/a.wav\nfile://STUDIO-PC/b.wav\nfile://localhost/c.wav\n") ==
+            Paths{"/a.wav", "/b.wav", "/c.wav"},
+        "a file on this machine by name is a file on this machine");
+  check(parse("file://elsewhere/a.wav\nfile://localhostess/b.wav\nfile://studio-pc\n").empty(),
+        "one on another machine is not, nor is a machine with no file");
+  check(sonore::gfx::detail::filePathsFromUriList("file://x/a", 10).empty(),
+        "and with no name given, only an empty host or localhost is here");
+  check(parse("FILE:///a.wav\nfile:/b.wav\n/c.wav\n") == Paths{"/a.wav", "/b.wav", "/c.wav"},
+        "the scheme is read in either case, with one slash or three, or not at all");
+  check(parse("file:a.wav\na.wav\n").empty(), "a path relative to nothing is refused");
+  check(parse("file:///etc/passwd%00.wav").empty(),
+        "a path with a NUL in it is refused, not cut short by whoever opens it");
+  check(parse(std::string("file:///a.wav\0", 14)) == Paths{"/a.wav"},
+        "though a terminator counted into the length does no harm");
+  check(sonore::gfx::detail::filePathsFromUriList(nullptr, 4).empty(), "nothing at all is no files");
+}
+
 static void testUmp() {
   using namespace sonore::ump;
   std::printf("\n[ump]\n");
@@ -41271,6 +41388,10 @@ static void testInterruptedWidgets() {
 /** What was wrong in one place each: found on the last line, and still so here. */
 static void testWidgetsMended() {
   using namespace sonore::gfx;
+#if defined(__APPLE__)
+  using Rect = sonore::gfx::Rect; // MacTypes.h has a Rect and a Point as well
+  using Point = sonore::gfx::Point;
+#endif
   using sonore::fileExists;
   using sonore::fileExtension;
   using sonore::fileName;
@@ -42440,6 +42561,10 @@ static void testHeardAndMended() {
 static void testGoneWhileHeld() {
   using namespace sonore::gfx;
 #if defined(__APPLE__)
+  using Rect = sonore::gfx::Rect; // MacTypes.h has a Rect and a Point as well
+  using Point = sonore::gfx::Point;
+#endif
+#if defined(__APPLE__)
   using Rect = sonore::gfx::Rect;
 #endif
   std::printf("\n[gfx what is destroyed while something holds it]\n");
@@ -42886,6 +43011,8 @@ int main() {
   testGfxText();
   testGfxFontThreads();
   testUmp();
+  testUriList();
+  testLongMenus();
   testMidiQueueSysex();
   testSysexBuffer();
   testSysexAssembler();

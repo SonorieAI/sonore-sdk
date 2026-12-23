@@ -30,6 +30,7 @@
 // session genuinely has no Xlib -- and both name themselves differently.
 #pragma once
 
+#include <cmath>
 #include <memory>
 
 #include "../plugin.h"
@@ -139,7 +140,7 @@ public:
     menu_ = std::move(menu);
     onChosen_ = std::move(onChosen);
     const float w = menu_.preferredWidth(font);
-    const float h = menu_.preferredHeight();
+    float h = menu_.preferredHeight();
     // The anchor is in device pixels; so must the size be that it is fitted
     // against the screen with. The window is then opened at the editor's own
     // scale (Windows, X11), so the menu is the size of the control that
@@ -151,17 +152,21 @@ public:
     // screen it was actually on.
     (void) screenW;
     (void) screenH;
+    // One that is taller than the screen is as tall as the screen, and scrolls.
+    const float room = std::floor(Displays::containing({anchorX, anchorY}).workArea.h / s);
+    if (room > PopupMenu::kItemHeight * 3.0f && h > room) h = room;
     const Point at = PopupMenu::placeOnScreen(anchorX, anchorY, anchorHeight, w * s, h * s);
+    const int across = (int) std::ceil(w), down = (int) std::ceil(h);
 
     content_ = std::unique_ptr<PopupContent>(new PopupContent(menu_, font));
     content_->onDismiss = [this](int id) { finish(id); };
     window_.onDismissedOutside = [this]() { finish(0); };
 
 #if !defined(__APPLE__)
-    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, (int) w, (int) h,
+    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, across, down,
                                           /*grabMouse=*/true, s);
 #else
-    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, (int) w, (int) h);
+    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, across, down);
 #endif
     if (!opened) {
       content_.reset();
@@ -181,6 +186,19 @@ public:
    *  next tick() does. */
   bool isOpen() const { return open_; }
 
+  /** A key that came to the window the menu was opened from. On Windows and X11
+   *  the keyboard stays there, so that the host's does; give the menu the first
+   *  look at each, and true means that it was the menu's. */
+  bool keyPressed(const KeyPress& key) {
+#if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
+    // What it leads to may destroy this, so nothing is looked at afterwards.
+    return open_ && !done_ && content_ && content_->keyPressed(key);
+#else
+    (void) key;
+    return false;
+#endif
+  }
+
   /** Drain input, and tear the window down once something has been chosen.
    *
    *  Separate from the choice itself on purpose: finish() runs inside the
@@ -189,14 +207,18 @@ public:
   void tick() {
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
     if (!open_) return;
+    // Pumping is where the choice is made on X11, and what it leads to may
+    // destroy this.
+    const std::weak_ptr<char> still = life_;
     pump();
+    if (still.expired()) return;
     if (done_) close();
 #endif
   }
 
   /** Take the window down now and drop onChosen without calling it. Safe when
-   *  nothing is open. Not for use inside onChosen, which runs inside the
-   *  window's own event handling: tick() closes after a choice. */
+   *  nothing is open. onChosen has no need of it -- tick() closes after a
+   *  choice -- but may, or show the next menu, or destroy this object. */
   void close() {
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
     window_.close();
@@ -237,10 +259,14 @@ private:
   void finish(int id) {
     if (done_) return;
     done_ = true;
-    if (onChosen_) onChosen_(id);
+    // Last, and out of here first: it may show another menu in this same object.
+    const std::function<void(int)> chosen = std::move(onChosen_);
+    onChosen_ = nullptr;
+    if (chosen) chosen(id);
   }
 
   PlatformWindow window_;
+  std::shared_ptr<char> life_ = std::make_shared<char>();
 #endif
   PopupMenu menu_;
   std::unique_ptr<PopupContent> content_;
@@ -519,7 +545,10 @@ public:
         // frame of a still editor would be work for nothing.
         if (editor_->tickAnimations(now) && viewport_) {
           editor_->setSize(editor_->bounds().w, editor_->preferredHeight());
-          viewport_->setViewedComponent(editor_.get());
+          // Not setViewedComponent, which has nothing to do for the component it
+          // already has: the bar stayed when a section closed, and did not come
+          // when one opened, with the rows past the edge out of reach.
+          viewport_->contentResized();
         }
       }
       if (presetBar_) presetBar_->tick();
@@ -548,7 +577,10 @@ public:
       custom_.reset();
       return false;
     }
-    if (MouseRouter* router = window_.router()) router->onUnhandledKey = commandsRouterHook_;
+    if (MouseRouter* router = window_.router()) {
+      router->onUnhandledKey = commandsRouterHook_;
+      router->onKeyFirst = [this](const KeyPress& key) { return popup_.keyPressed(key); };
+    }
     return true;
 #else
     (void) parent; (void) params; (void) numParams; (void) host; (void) width; (void) height;

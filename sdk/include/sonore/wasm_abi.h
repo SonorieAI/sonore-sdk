@@ -391,7 +391,9 @@ void sonore_set_transport(double bpm, double positionBeats, int playing) {
   t.hasTempo = bpm > 1.0 && bpm < 1000.0;
   t.tempo = t.hasTempo ? bpm : 120.0;
   t.isPlaying = playing != 0;
-  t.hasBeats = positionBeats >= 0.0;
+  // A position no song reaches is none: the bar it is in does not fit its
+  // number, and in WebAssembly that conversion does not wrap, it traps.
+  t.hasBeats = positionBeats >= 0.0 && positionBeats < 1e9;
   t.positionBeats = t.hasBeats ? positionBeats : 0.0;
   t.hasSeconds = t.hasBeats && t.hasTempo;
   t.positionSeconds = t.hasSeconds ? positionBeats * 60.0 / t.tempo : 0.0;

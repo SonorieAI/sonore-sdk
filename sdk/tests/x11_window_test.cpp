@@ -23,6 +23,7 @@
 #include <sonore/gfx/window_x11.h>
 
 #include <cmath>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,7 +37,11 @@ int main() {
 #else
 
 #include <X11/Xlib.h>
+#include <poll.h>
 #include <unistd.h>
+
+#include <string>
+#include <thread>
 
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
@@ -197,6 +202,164 @@ struct FileManager {
   }
 };
 
+// â”€â”€ The clipboard, with more than one window about â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+/** Another program with something copied, that answers when it is asked to. */
+struct OtherProgram {
+  OtherProgram() : display(XOpenDisplay(nullptr)) {
+    window = XCreateSimpleWindow(display, DefaultRootWindow(display), 0, 0, 1, 1, 0, 0, 0);
+    clipboard = XInternAtom(display, "CLIPBOARD", 0);
+    utf8 = XInternAtom(display, "UTF8_STRING", 0);
+  }
+  ~OtherProgram() { XCloseDisplay(display); }
+  void copies() {
+    XSetSelectionOwner(display, clipboard, window, CurrentTime);
+    XSync(display, 0);
+  }
+  /** From another thread than the one that waits for it, as a program would. */
+  void answers(const std::string& text, Atom type, int delayMs = 0) {
+    XEvent e{};
+    for (int i = 0; i < 500; ++i) {
+      if (XCheckTypedWindowEvent(display, window, SelectionRequest, &e)) break;
+      usleep(1000);
+    }
+    if (e.type != SelectionRequest) return;
+    usleep((useconds_t) delayMs * 1000);
+    const XSelectionRequestEvent& r = e.xselectionrequest;
+    if (type == utf8) {
+      XChangeProperty(display, r.requestor, r.property, type, 8, PropModeReplace,
+                      (const unsigned char*) text.data(), (int) text.size());
+    } else {
+      const long size = (long) text.size();
+      XChangeProperty(display, r.requestor, r.property, type, 32, PropModeReplace,
+                      (const unsigned char*) &size, 1);
+    }
+    XEvent reply{};
+    reply.xselection.type = SelectionNotify;
+    reply.xselection.requestor = r.requestor;
+    reply.xselection.selection = r.selection;
+    reply.xselection.target = r.target;
+    reply.xselection.property = r.property;
+    reply.xselection.time = r.time;
+    XSendEvent(display, r.requestor, 0, 0, &reply);
+    XFlush(display);
+  }
+  ::Display* display;
+  Window window;
+  Atom clipboard, utf8;
+};
+
+static void testClipboardWindows(::Display* poster) {
+  std::printf("\n-- the clipboard, with more than one window about --\n");
+  OtherProgram other;
+  const auto owner = [&] { return XGetSelectionOwner(poster, other.clipboard); };
+  const auto idOf = [](NativeWindowX11& w) { return (Window) (uintptr_t) w.handle(); };
+
+  Component page, page2, tip;
+  TextEditor field;
+  field.setBounds({10.0f, 10.0f, 200.0f, 24.0f});
+  page.addChild(&field);
+  NativeWindowX11 editor;
+  check(editor.open(nullptr, page, 240, 60), "an editor is open");
+  {
+    TooltipWindow hint;
+    check(hint.show(tip, 300, 300, 80, 20), "a tooltip comes");
+  }
+  Clipboard::setText("after the tooltip");
+  check(owner() == idOf(editor), "and once it has gone what is copied still reaches the desktop");
+
+  std::string got;
+  other.copies();
+  {
+    std::thread them([&] { other.answers("theirs", other.utf8); });
+    check(Clipboard::getText(&got) && got == "theirs", "and what others copied is what is pasted");
+    them.join();
+  }
+
+  {
+    NativeWindowX11 second;
+    check(second.open(nullptr, page2, 100, 60), "a second editor opens");
+    editor.setClipboardText("from the first");
+    check(second.getClipboardText(&got) && got == "from the first",
+          "and can paste what the first has, which is on the same thread and cannot be waited for");
+    second.setClipboardText("from the second");
+  }
+  check(owner() == idOf(editor), "what a closed one had copied stays on the clipboard");
+  check(Clipboard::getText(&got) && got == "from the second", "and is what it was");
+
+  // Typed on while a slow program is still answering.
+  editor.router()->setFocus(&field);
+  field.setText("");
+  other.copies();
+  const auto type = [&](KeySym sym) {
+    XEvent e{};
+    e.xkey.type = x11::kKeyPressEvent;
+    e.xkey.window = idOf(editor);
+    e.xkey.root = DefaultRootWindow(poster);
+    e.xkey.time = CurrentTime;
+    e.xkey.keycode = XKeysymToKeycode(poster, sym);
+    e.xkey.same_screen = 1;
+    XSendEvent(poster, idOf(editor), 0, KeyPressMask, &e);
+    XSync(poster, 0);
+  };
+  {
+    std::thread them([&] { other.answers("pasted", other.utf8, 60); });
+    type(0x078); // x, on the wire before the answer is
+    got.clear();
+    Clipboard::getText(&got);
+    check(got == "pasted" && field.getText().empty(), "a key pressed during a paste waits its turn");
+    them.join();
+    editor.processEvents();
+    check(field.getText() == "x", "and has it");
+  }
+  other.copies();
+  {
+    std::thread them([&] { other.answers(std::string(65, 'A'), XInternAtom(other.display, "INCR", 0)); });
+    editor.getClipboardText(&got);
+    check(got.empty(), "one that says how much there is to come has not said what");
+    them.join();
+  }
+  editor.close();
+  check(*Clipboard::getter() == nullptr, "with no window left there is nobody to ask");
+  page.removeChild(&field);
+}
+
+// â”€â”€ A menu opened with the button still down â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+static void testPopupTakesTheMouse(::Display* poster) {
+  std::printf("\n-- a menu opened with the button still down --\n");
+  // Which is a grab, and the server gives nobody another. A right click opens
+  // its menu that way every time.
+  Window pressed = XCreateSimpleWindow(poster, DefaultRootWindow(poster), 0, 0, 20, 20, 0, 0, 0);
+  XMapWindow(poster, pressed);
+  XSync(poster, 0);
+  const auto grab = [&] {
+    return XGrabPointer(poster, pressed, 0, ButtonPressMask, GrabModeAsync, GrabModeAsync, 0, 0,
+                        CurrentTime);
+  };
+  int took = grab();
+  for (int i = 0; i < 50 && took == GrabNotViewable; ++i) {
+    usleep(5000);
+    took = grab();
+  }
+  check(took == GrabSuccess, "a button is held");
+  PopupMenu menu;
+  menu.addItem(1, "One");
+  PopupWindow popup;
+  check(popup.show(menu, sonore::gfx::Font(), 100.0f, 100.0f, 20.0f, 0.0f, 0.0f, [](int) {}), "a menu opens");
+  popup.tick();
+  check(popup.isOpen() && grab() == GrabSuccess, "and does not take the mouse from under it");
+  XUngrabPointer(poster, CurrentTime);
+  XSync(poster, 0);
+  popup.tick();
+  check(grab() == AlreadyGrabbed, "but has it once the button is up, to hear a click outside");
+  popup.close();
+  check(grab() == GrabSuccess, "and lets go of it");
+  XUngrabPointer(poster, CurrentTime);
+  XDestroyWindow(poster, pressed);
+  XSync(poster, 0);
+}
+
 int main() {
   std::printf("── x11 window ──\n");
 
@@ -212,7 +375,8 @@ int main() {
                 std::getenv("DISPLAY") ? std::getenv("DISPLAY") : "unset");
     return 0;
   }
-  XCloseDisplay(probe);
+  // Kept until the end. A server whose last client leaves starts itself afresh, and
+  // one in a hundred that knock just then are turned away: the window was, once.
 
   char msg[240];
 
@@ -656,6 +820,9 @@ int main() {
           "an empty menu refuses to open rather than showing an empty box");
   }
 
+  testClipboardWindows(poster);
+  testPopupTakesTheMouse(poster);
+
   // -- Keys, through a real server -------------------------------------------
   //
   // Synthesised from a KEYSYM rather than a hard-coded keycode: a keycode is
@@ -769,9 +936,210 @@ int main() {
       std::snprintf(msg, sizeof(msg), "and an unmodified letter still types (\"%s\")",
                     field.getText().c_str());
       check(field.getText() == "z", msg);
+
+      // The keypad's signs are keys of their own.
+      KeyPress last;
+      keyWindow.router()->onUnhandledKey = [&](const KeyPress& key) {
+        last = key;
+        return true;
+      };
+      postKey(0xffab, ControlMask); // XK_KP_Add
+      pumpKeys();
+      check(last.character == '+' && last.ctrlDown, "and Ctrl with the keypad's + is Ctrl and +");
+      keyWindow.router()->onUnhandledKey = nullptr;
+
+      // ── And outside Latin-1 ──
+      //
+      // The peer asked XLookupString, which answers in Latin-1 whatever the
+      // locale: a Polish, Greek or Russian keyboard typed nothing into a preset's
+      // name. A key nobody uses is given the letters for a moment, because the
+      // server this runs on has an American layout.
+      int least = 0, most = 0, per = 0;
+      XDisplayKeycodes(poster, &least, &most);
+      int spare = 0;
+      for (int code = most; code >= least && !spare; --code) {
+        KeySym* has = XGetKeyboardMapping(poster, (KeyCode) code, 1, &per);
+        bool empty = has != nullptr;
+        for (int i = 0; has && i < per; ++i) empty = empty && has[i] == 0;
+        if (has) XFree(has);
+        if (empty) spare = code;
+      }
+      if (spare) {
+        const auto typeAs = [&](KeySym sym) {
+          KeySym to[1] = {sym};
+          XChangeKeyboardMapping(poster, spare, 1, to, 1);
+          XSync(poster, 0);
+          pumpKeys(); // the news of it
+          postKey(sym, 0);
+          pumpKeys();
+        };
+        field.setText("");
+        typeAs(0x1b3);  // XK_lstroke
+        typeAs(0x6c4);  // XK_Cyrillic_de
+        typeAs(0xfe51); // XK_dead_acute, which waits for its letter
+        postKey(0x065, 0);
+        pumpKeys();
+        KeySym none[1] = {0};
+        XChangeKeyboardMapping(poster, spare, 1, none, 1);
+        XSync(poster, 0);
+        std::snprintf(msg, sizeof(msg), "a Polish, a Russian and an accented letter type \"%s\"",
+                      field.getText().c_str());
+        check(field.getText() == "\xc5\x82\xd0\xb4\xc3\xa9", msg);
+
+        // Ctrl+A with a Russian layout: one beside an American one, and one alone.
+        const auto selectedBy = [&](int code, KeySym* to, int count) {
+          XChangeKeyboardMapping(poster, code, count, to, 1);
+          XSync(poster, 0);
+          field.setText("hello");
+          pumpKeys();
+          postKey(0x6c6, ControlMask); // XK_Cyrillic_ef, where A is
+          pumpKeys();
+          return field.selectionEnd() - field.selectionStart();
+        };
+        KeySym both[4] = {0x6c6, 0x6e6, 0x061, 0x041};
+        const int beside = selectedBy(spare, both, 4);
+        XChangeKeyboardMapping(poster, spare, 1, none, 1);
+        const int home = XKeysymToKeycode(poster, 0x061);
+        KeySym* was = XGetKeyboardMapping(poster, (KeyCode) home, 1, &per);
+        const int alone = selectedBy(home, both, 2);
+        XChangeKeyboardMapping(poster, home, per, was, 1);
+        XFree(was);
+        XSync(poster, 0);
+        pumpKeys();
+        std::snprintf(msg, sizeof(msg), "Ctrl+A on a Russian layout selects %d and %d of 5 (key %d)",
+                      beside, alone, home);
+        check(beside == 5 && alone == 5, msg);
+      } else {
+        std::printf("  SKIPPED the other alphabets: this server has no key to spare\n");
+      }
     }
     keyWindow.close();
     page2.removeChild(&field);
+  }
+
+  // -- Whose keyboard it is -------------------------------------------------
+  std::printf("\n-- the keyboard, inside a host --\n");
+  {
+    XSetWindowAttributes plain{};
+    plain.override_redirect = 1; // so no window manager has a say
+    const Window hostWindow =
+        XCreateWindow(poster, DefaultRootWindow(poster), 0, 0, 300, 120, 0, CopyFromParent,
+                      InputOutput, CopyFromParent, CWOverrideRedirect, &plain);
+    XMapWindow(poster, hostWindow);
+    XSync(poster, 0);
+    XSetInputFocus(poster, hostWindow, RevertToParent, CurrentTime);
+    XSync(poster, 0);
+
+    Component page;
+    TextEditor field;
+    field.setBounds({10.0f, 10.0f, 200.0f, 24.0f});
+    Slider knob;
+    knob.setBounds({10.0f, 60.0f, 200.0f, 20.0f});
+    page.addChild(&field);
+    page.addChild(&knob);
+    NativeWindowX11 plugin;
+    check(plugin.open((void*) (uintptr_t) hostWindow, page, 240, 100), "a plugin opens in a host");
+    const Window pw = (Window) (uintptr_t) plugin.handle();
+    Time t = 400000;
+    const auto focusAfterClick = [&](int x, int y) {
+      postButton(poster, pw, ButtonPress, Button1, x, y, 0, t += 1000);
+      postButton(poster, pw, ButtonRelease, Button1, x, y, Button1Mask, t += 10);
+      XFlush(poster);
+      for (int i = 0; i < 40; ++i) {
+        plugin.processEvents();
+        usleep(2000);
+      }
+      Window has = 0;
+      int revert = 0;
+      XGetInputFocus(poster, &has, &revert);
+      return has;
+    };
+    if (focusAfterClick(-1000, -1000) == hostWindow) {
+      check(focusAfterClick(60, 70) == hostWindow, "a click on a slider leaves it with the host");
+      check(focusAfterClick(60, 20) == pw, "a click in a text field brings it here");
+      check(focusAfterClick(60, 70) == hostWindow, "a click away gives it back");
+      check(focusAfterClick(60, 20) == pw, "and brings it again");
+      plugin.close();
+      Window has = 0;
+      int revert = 0;
+      XGetInputFocus(poster, &has, &revert);
+      check(has == hostWindow, "closing in the middle of typing gives it back too");
+    } else {
+      std::printf("  SKIPPED: this desktop does not let a test have the keyboard\n");
+    }
+    plugin.close();
+    page.removeChild(&field);
+    page.removeChild(&knob);
+    XDestroyWindow(poster, hostWindow);
+    XFlush(poster);
+  }
+
+  // -- A window that goes in the middle of what it was told -----------------
+  //
+  // Under the address sanitizer this is the whole check: every one of these used
+  // to go on through a router, a tree and a window that had been destroyed.
+  std::printf("\n-- closed from inside --\n");
+  {
+    struct Editor {
+      Component page;
+      Button close;
+      NativeWindowX11 window;
+      Editor() {
+        page.addChild(&close);
+        close.setBounds({10.0f, 10.0f, 80.0f, 24.0f});
+      }
+      ~Editor() {
+        window.close();
+        page.removeChild(&close);
+      }
+    };
+    auto editor = std::unique_ptr<Editor>(new Editor());
+    check(editor->window.open(nullptr, editor->page, 200, 60), "a window with a Close button");
+    editor->close.onClick = [&]() { editor.reset(); };
+    const Window ew = (Window) (uintptr_t) editor->window.handle();
+    postButton(poster, ew, ButtonPress, Button1, 30, 20, 0, 500000);
+    postButton(poster, ew, ButtonRelease, Button1, 30, 20, Button1Mask, 500010);
+    postMotion(poster, ew, 31, 21, 0, 500020); // and one more, for nobody
+    XFlush(poster);
+    for (int i = 0; i < 200 && editor; ++i) {
+      editor->window.processEvents();
+      usleep(2000);
+    }
+    check(editor == nullptr, "which destroys the whole of it");
+
+    editor.reset(new Editor());
+    editor->window.onTick = [&]() { editor.reset(); };
+    editor->window.open(nullptr, editor->page, 200, 60);
+    editor->window.processEvents();
+    check(editor == nullptr, "and one that its own clock destroys");
+
+    // A choice that opens the next menu, in the same object.
+    auto face = systemTypeface();
+    sonore::gfx::Font font = face ? sonore::gfx::Font(face, 13.0f) : sonore::gfx::Font();
+    PopupMenu menu;
+    menu.addItem(1, "More...");
+    menu.addItem(2, "Less");
+    auto popup = std::unique_ptr<PopupWindow>(new PopupWindow());
+    std::vector<int> heard;
+    popup->show(menu, font, 200.0f, 200.0f, 24.0f, 0.0f, 0.0f, [&](int id) {
+      heard.push_back(id);
+      popup->show(menu, font, 220.0f, 220.0f, 24.0f, 0.0f, 0.0f, [&](int next) {
+        heard.push_back(next + 10);
+        popup.reset();
+      }, 2.0f);
+    }, 1.0f);
+    for (int round = 0; round < 2 && popup; ++round) {
+      const size_t before = heard.size();
+      postButton(poster, (Window) (uintptr_t) popup->handle(), ButtonPress, Button1, 20, 14, 0,
+                 510000 + 1000 * round);
+      XFlush(poster);
+      for (int i = 0; i < 200 && popup && heard.size() == before; ++i) {
+        popup->tick();
+        usleep(2000);
+      }
+    }
+    check(!popup && heard == (std::vector<int>{1, 11}),
+          "a choice opens the next menu, and that one's destroys them");
   }
 
   // -- text/uri-list, the format XDND actually delivers --------------------
@@ -914,6 +1282,20 @@ int main() {
       }
     };
 
+    // A desktop's window manager puts a new window where IT likes, a moment
+    // after it opens. The drag says where it is on the DESKTOP, so one sent
+    // just before that lands somewhere else, and the target rightly says no.
+    for (int still = 0, tries = 0, wasX = 0, wasY = 0; still < 20 && tries < 300; ++tries) {
+      int x = 0, y = 0;
+      Window child = 0;
+      dropWindow.processEvents();
+      XTranslateCoordinates(poster, dropId, DefaultRootWindow(poster), 0, 0, &x, &y, &child);
+      still = (x == wasX && y == wasY) ? still + 1 : 0;
+      wasX = x;
+      wasY = y;
+      usleep(10000);
+    }
+
     {
       FileManager from(poster, dropId, "file:///home/u/My%20Samples/kick.wav\r\n");
       from.enter();
@@ -1019,7 +1401,97 @@ int main() {
     page3.removeChild(&wavs);
   }
 
+  // -- The host's window goes first ------------------------------------------
+  //
+  // It takes ours with it, and nothing tells us but an event that may not have
+  // been read yet. Each of these ended the process before it was looked at,
+  // the first of them on the way out of an ordinary close.
+  std::printf("\n-- the host's window goes first --\n");
+  std::fflush(stdout);
+  {
+    Component page4;
+    Slider dial(Slider::Style::Rotary);
+    dial.setBounds({10.0f, 10.0f, 80.0f, 80.0f});
+    page4.addChild(&dial);
+    NativeWindowX11 child;
+    const auto hostWindow = [&] {
+      const Window w = XCreateSimpleWindow(poster, DefaultRootWindow(poster), 0, 0, 300, 200, 0, 0, 0);
+      XMapWindow(poster, w);
+      XSync(poster, 0);
+      return w;
+    };
+    const auto openIn = [&](Window w) {
+      const bool ok = child.open((void*) (uintptr_t) w, page4, 200, 100);
+      child.processEvents();
+      return ok;
+    };
+    const auto destroy = [&](Window w) {
+      XDestroyWindow(poster, w);
+      XSync(poster, 0);
+    };
+
+    Window host = hostWindow();
+    check(openIn(host), "a window opens inside a host's");
+    destroy(host);
+    child.close();
+    check(!child.isOpen(), "the host destroys its own and then says close");
+
+    host = hostWindow();
+    openIn(host);
+    destroy(host);
+    dial.setValue(0.9f, false);
+    dial.repaint();
+    child.renderIfDirty();
+    child.setLogicalSize(150.0f, 90.0f);
+    child.setVisible(false);
+    child.setClipboardText("x");
+    std::string pasted;
+    child.getClipboardText(&pasted);
+    check(true, "or paints, resizes, hides and copies in between");
+    child.processEvents();
+    check(!child.isOpen() && child.handle() == nullptr, "once it hears, it is not open");
+    dial.repaint();
+    child.processEvents();
+    pollfd wire{child.connectionFd(), POLLIN, 0};
+    check(wire.fd >= 0 && poll(&wire, 1, 20) == 0, "and leaves nothing unread for a host to spin on");
+    child.close();
+
+    host = hostWindow();
+    destroy(host);
+    check(!openIn(host), "a window that is already gone cannot be opened in");
+    host = hostWindow();
+    check(openIn(host), "and the next one can");
+    child.close();
+    destroy(host);
+    page4.removeChild(&dial);
+  }
+
+  // The handler is the host's and is only borrowed.
+  {
+    static int heard = 0;
+    const auto hosts = +[](::Display*, XErrorEvent*) { return ++heard; };
+    const XErrorHandler before = XSetErrorHandler(hosts);
+    ::Display* second = XOpenDisplay(nullptr);
+    ::Display* third = XOpenDisplay(nullptr);
+    const auto offend = [](::Display* on) { XMapWindow(on, 1); }; // no window is number 1
+    {
+      x11::ErrorTrap outer(poster);
+      x11::ErrorTrap inner(second);
+      offend(poster);
+      offend(second);
+      offend(third);
+      XSync(third, 0);
+      XSync(poster, 0);
+      check(inner.failed() && outer.failed(), "two traps at once each catch their own connection's");
+    }
+    check(heard == 1, "an error on somebody else's reaches the handler that was there");
+    check(XSetErrorHandler(before) == hosts, "which is back in its place afterwards");
+    XCloseDisplay(second);
+    XCloseDisplay(third);
+  }
+
   XCloseDisplay(poster);
+  XCloseDisplay(probe);
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE X11 WINDOW TEST PASSED\n");
   return g_failures == 0 ? 0 : 1;

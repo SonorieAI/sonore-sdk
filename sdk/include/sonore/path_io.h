@@ -266,7 +266,7 @@ inline std::string replaceable(const char* path) {
   std::free(whole);
   struct stat info {};
   if (::stat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
-      info.st_uid != geteuid() || access(file.c_str(), W_OK) != 0)
+      (uid_t) info.st_uid != geteuid() || access(file.c_str(), W_OK) != 0)
     return std::string();
   return file;
 #endif

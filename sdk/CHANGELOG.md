@@ -547,6 +547,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### VST3
 
+- A controller, pitch bend or pressure point that is not a number is passed over. It was clamped, which keeps it, and converted, which is undefined: the wheel went all the way down.
 - Round 31:
   - Every point of a MIDI controller's parameter queue reaches the DSP; only the last one did, so a sustain pedal lifted and pressed again within a block arrived as down only and held notes rang on. A block cut into pieces gives each piece its own points. (a1f0505)
   - A state stream whose last read is short still loads. A read that returned bytes with kResultFalse, as the VST3 SDK's own FileStream answers, was dropped, and every example's state failed to load in such a host. (6acb87e)
@@ -655,6 +656,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### wasm
 
+- `sonore_set_transport` with a position past a thousand million beats, or infinite, has no position. The bar number did not fit, and the conversion traps.
 - Pooled instances (`SONORE_MAX_INSTANCES > 1`) no longer overwrite handle 0's MIDI and sidechain key. (353ae14)
 
 #### DSP
@@ -879,6 +881,23 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- An editor window may be closed, or the plugin's whole editor destroyed, by anything it is told: a click, a key, a drop, its own `onTick`, a menu's choice. The router was freed in the middle of the call that did it, on every platform. A `PopupWindow` may show the next menu, or be destroyed, from `onChosen`.
+- Linux: a text field in an editor inside a host can be typed in. The window was never given the keyboard, so a click brought a caret and every key went to the host. It is taken while there is a caret and given back after.
+- Linux: a host that destroys its window before closing the editor in it does not end the process, and an editor opened in a window that is already gone fails to open.
+- Linux: a paste waits for its answer and nothing else; a letter typed after Ctrl+V went in before the text. Two editors can paste from each other, what was copied in one that closes stays on the clipboard, and the number an owner of a very long text answers with is not pasted as the text.
+- Linux: a menu opened with the button still down has the mouse once it comes up, so a click outside closes it.
+- Linux: a link dragged out of a browser, or a file on another machine, is not handed over as a file, and one named by this machine's own name is.
+- Linux: Ctrl and a letter works on a keyboard with no Latin letters, by where the key is, and Ctrl with the keypad's digits and signs is a key.
+- macOS: what is copied in an editor is on the system's clipboard, and what other programs copy can be pasted. Neither left the plugin. Command-X, -C and -V in a text field are the field's and not the host's Edit menu's, and work on a keyboard with no Latin letters.
+- macOS: Control and a click is the right button. Command and a click adds to a selection, as Control does elsewhere.
+- macOS: the pointer is an arrow again once it leaves the editor; a menu that its owner closes does not also report a click outside; an editor taken out of its window is not drawn until it is back in one; `setScale` does nothing, as documented; F13 and up type nothing.
+- A drop-down menu longer than the screen is as tall as the screen and scrolls, with the wheel, the arrows or the strips at its ends. It opens on the item that is ticked.
+- A drop-down menu can be used from the keyboard: the arrows, Home, End, Return, Space and Escape. New: `PopupWindow::keyPressed` and `MouseRouter::onKeyFirst`, for an editor that shows menus of its own.
+- The generic editor's scroll bar comes and goes as sections open and close. It never changed, and what opened below the window's edge could not be reached.
+- Windows: a menu closes when something else takes the mouse or another program comes to the front, and for a right click outside it.
+- Windows: AltGr and a letter is what it types and not also a shortcut: AltGr+V pasted. A shortcut's own character is not typed after it, nor Alt+F passed on to the host's menu bar once a plugin has used it.
+- Windows: Tab, Return, Escape and the arrows reach an editor whose host is a dialog.
+- Windows: an editor reopened with the pointer inside hears it leave, and one closed by its own `onTick` has a clock when it is opened again.
 - Tab passes over a control that is switched off, and does not walk out of an `AlertOverlay` to the knobs behind it. The question and its buttons stay on the panel in an editor there is hardly room in.
 - A press whose release was never heard ends when the next begins, and what was dragged over is told when the thing being dragged is destroyed.
 - `Slider`: Shift in the middle of a drag slows it from there; it jumped back to a quarter of the way. A key or the wheel during a drag is part of it.

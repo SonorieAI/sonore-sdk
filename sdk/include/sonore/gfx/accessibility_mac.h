@@ -192,6 +192,7 @@ inline bool viewOnScreen(id view, Rect* out) {
 
 class MacAccessibilityRoot;
 inline Class elementClass();
+inline MacAccessibilityRoot* rootOf(id element);
 
 /**
  * The bridge: the snapshot, the elements, and the announcements.
@@ -337,8 +338,9 @@ public:
   bool perform(id element, AccessibleAction action) {
     Component* c = liveComponentOf(element);
     if (!c) return false;
+    const Kept kept(element);
     const bool done = c->performAccessibleAction(action);
-    afterChange(element, done);
+    if (rootOf(element) == this) afterChange(element, done); // else it closed the window
     return done;
   }
 
@@ -347,12 +349,13 @@ public:
   bool setValue(id element, id value) {
     Component* c = liveComponentOf(element);
     if (!c || !value) return false;
+    const Kept kept(element);
     bool done = false;
     if (send<BOOL>(value, sel("isKindOfClass:"), cls("NSString")))
       done = c->setAccessibleText(utf8Of(value));
     else if (send<BOOL>(value, sel("isKindOfClass:"), cls("NSNumber")))
       done = c->setAccessibleValue(send<double>(value, sel("doubleValue")));
-    afterChange(element, done);
+    if (rootOf(element) == this) afterChange(element, done);
     return done;
   }
 
@@ -369,6 +372,16 @@ public:
   }
 
 private:
+  /** An element kept while the plugin acts on it. What a press does may close
+   *  the window, and this with it: the element is then what is left to ask. */
+  struct Kept {
+    explicit Kept(id e) : element(e) { send<id>(element, sel("retain")); }
+    ~Kept() { send<void>(element, sel("release")); }
+    Kept(const Kept&) = delete;
+    Kept& operator=(const Kept&) = delete;
+    id element;
+  };
+
   static int indexOf(id element) {
     if (!element) return -1;
     void* value = nullptr;

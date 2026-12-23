@@ -1928,6 +1928,10 @@ public:
    */
   std::function<bool(const KeyPress&)> onUnhandledKey;
 
+  /** And a first look, for what is open over all of this in a window of its own
+   *  and is not given keys there: a menu. True means that it was the menu's. */
+  std::function<bool(const KeyPress&)> onKeyFirst;
+
   /**
    * Deliver a key.
    *
@@ -1941,6 +1945,7 @@ public:
    * after that, onUnhandledKey gets the key.
    */
   bool keyPressed(const KeyPress& key) {
+    if (onKeyFirst && onKeyFirst(key)) return true;
     for (Component* c = focused_ ? focused_ : rootComponent(); c != nullptr; c = c->parent()) {
       // One that is gone took the key, whatever it answered.
       detail::DeletionWatch alive(c);

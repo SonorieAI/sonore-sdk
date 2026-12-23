@@ -88,6 +88,7 @@
 
 #include "accessibility_mac.h"
 #include "backing.h"
+#include "clipboard.h"
 #include "component.h"
 #include "displays.h"
 #include "graphics.h"
@@ -308,6 +309,7 @@ public:
   Point lastMousePosition() const { return lastMouse_; }
 
   void close() {
+    if (session_) session_->open = false;
     if (timer_) {
       cocoa::msg<void>(timer_, sel_registerName("invalidate"));
       timer_ = nullptr;
@@ -323,6 +325,26 @@ public:
     }
     keyEvent_ = nullptr;
     inputTarget_ = nullptr;
+    dropCursor();
+    if (view_) {
+      // The back-pointer FIRST. Closing sends messages the view may still
+      // handle, and one that found a live pointer here would paint into an
+      // object halfway gone -- the same ordering the Win32 peer needs around
+      // DestroyWindow.
+      object_setInstanceVariable(view_, "sonorePeer", nullptr);
+      // And the notification observer, before the view goes. NSNotificationCenter
+      // holds observers WITHOUT retaining them, so one left registered is a
+      // dangling pointer the next time any window resigns key anywhere in the
+      // host -- which is constantly. Unconditional rather than only for popups:
+      // removeObserver: on an object that never registered is defined to do
+      // nothing, and a conditional here would be one more thing to get wrong.
+      //
+      // Before the window too: ordering a menu out makes it resign key, and a
+      // menu closed by its own owner was reported as a click elsewhere.
+      id centre = cocoa::msg<id>(cocoa::cls("NSNotificationCenter"),
+                                 sel_registerName("defaultCenter"));
+      if (centre) cocoa::msg<void>(centre, sel_registerName("removeObserver:"), view_);
+    }
     if (window_) {
       cocoa::msg<void>(window_, sel_registerName("orderOut:"), (id) nullptr);
       cocoa::msg<void>(window_, sel_registerName("close"));
@@ -337,26 +359,13 @@ public:
       window_ = nullptr;
     }
     if (view_) {
-      // The back-pointer FIRST. Closing sends messages the view may still
-      // handle, and one that found a live pointer here would paint into an
-      // object halfway gone -- the same ordering the Win32 peer needs around
-      // DestroyWindow.
-      object_setInstanceVariable(view_, "sonorePeer", nullptr);
-      // And the notification observer, before the view goes. NSNotificationCenter
-      // holds observers WITHOUT retaining them, so one left registered is a
-      // dangling pointer the next time any window resigns key anywhere in the
-      // host -- which is constantly. Unconditional rather than only for popups:
-      // removeObserver: on an object that never registered is defined to do
-      // nothing, and a conditional here would be one more thing to get wrong.
-      id centre = cocoa::msg<id>(cocoa::cls("NSNotificationCenter"),
-                                 sel_registerName("defaultCenter"));
-      if (centre) cocoa::msg<void>(centre, sel_registerName("removeObserver:"), view_);
       cocoa::msg<void>(view_, sel_registerName("removeFromSuperview"));
       cocoa::msg<void>(view_, sel_registerName("release"));
       view_ = nullptr;
     }
     textDrop_.reset();
-    delete router_;
+    // Whoever is delivering something holds a share of it until they are back.
+    session_.reset();
     router_ = nullptr;
     content_ = nullptr;
     std::vector<NativeWindowCocoa*>& peers = openPeers();
@@ -373,6 +382,8 @@ public:
     // again. Nothing draws from them past here: the view went above.
     backing_.release();
     isPopup_ = false;
+    lastMouse_ = Point(); // of the window that has closed
+    preciseScroll = 0.0;
   }
 
   void* handle() const { return (void*) view_; }
@@ -393,15 +404,11 @@ public:
    * The scale, for a host that insists.
    *
    * CLAP says outright that set_scale is not used on macOS, and it is right:
-   * Cocoa applies the backing factor itself and a plugin that also applied one
-   * would square it. This exists so the wrapper has something to call rather
-   * than an #ifdef, and so a host that sets it to exactly what the window
-   * already reports changes nothing.
+   * Cocoa applies the backing factor itself, and a plugin that also applied one
+   * laid itself out in half the room it had. This exists so the wrapper has
+   * something to call rather than an #ifdef, and it changes nothing.
    */
-  void setScale(float scale) {
-    backing_.setScale(scale);
-    render();
-  }
+  void setScale(float) {}
 
   float scale() const { return backing_.scale(); }
   float logicalWidth() const { return backing_.logicalWidth(); }
@@ -413,6 +420,8 @@ public:
     setSize((int) (width + 0.5f), (int) (height + 0.5f));
   }
   MouseRouter* router() { return router_; }
+  /** What input is delivered through, for whoever delivers it to hold. */
+  const std::shared_ptr<WindowSession>& session() const { return session_; }
 
   /** No socket to poll: Cocoa's run loop is the host's, and the NSTimer set up
    *  in open() rides it. Present so a wrapper has one code path. */
@@ -532,30 +541,33 @@ public:
 
   void handleMouseDown(Point p, int clickCount, bool shift, bool ctrl, bool alt,
                        bool rightButton = false) {
-    if (!router_) return;
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
     if (isPopup_ && grabsMouse_) {
       const Rect bounds = content_ ? content_->bounds() : Rect();
       if (!bounds.contains(p)) {
-        if (onDismissedOutside) onDismissedOutside();
+        if (const std::function<void()> dismissed = onDismissedOutside) dismissed();
         return;
       }
     }
-    router_->mouseDown(p, clickCount, shift, ctrl, alt, rightButton);
-    renderIfDirty();
+    session->router.mouseDown(p, clickCount, shift, ctrl, alt, rightButton);
+    if (session->open) renderIfDirty();
   }
 
   void handleMouseUp(Point p, bool shift, bool ctrl, bool alt) {
-    if (!router_) return;
-    router_->mouseUp(p, shift, ctrl, alt);
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    session->router.mouseUp(p, shift, ctrl, alt);
+    if (session->open) renderIfDirty();
   }
 
   void handleMouseMove(Point p, bool shift, bool ctrl, bool alt) {
     lastMouse_ = p;
-    if (!router_) return;
-    router_->mouseMove(p, shift, ctrl, alt);
-    applyCursor();
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    session->router.mouseMove(p, shift, ctrl, alt);
+    if (session->open) applyCursor();
+    if (session->open) renderIfDirty();
   }
 
   /**
@@ -566,8 +578,9 @@ public:
    * boundary, so calling on every move would fight that rather than cooperate.
    */
   void applyCursor() {
-    if (!router_) return;
-    const MouseCursor wanted = router_->cursorForPointer();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    const MouseCursor wanted = session->router.cursorForPointer();
     if (wanted == currentCursor_) return;
     currentCursor_ = wanted;
 
@@ -583,8 +596,7 @@ public:
       // "resize".
       // Cocoa has no diagonal resize cursor in its public set, so the corner
       // borrows the vertical one -- the same compromise every Mac application
-      // that is not a window frame makes. Compiled on macOS, unrun like the
-      // rest of this file: no macOS test opens a window yet.
+      // that is not a window frame makes.
       case MouseCursor::ResizeCorner: selector = "resizeUpDownCursor"; break;
       case MouseCursor::ResizeLeftRight: selector = "resizeLeftRightCursor"; break;
       case MouseCursor::ResizeUpDown: selector = "resizeUpDownCursor"; break;
@@ -596,10 +608,22 @@ public:
     if (cursor) cocoa::msg<void>(cursor, sel_registerName("set"));
   }
 
+  /** Give the arrow back. The pointer's shape is the application's, and what is
+   *  outside this view is the host's: a hand or a caret bar set here stayed for
+   *  as long as nothing there set its own. */
+  void dropCursor() {
+    if (currentCursor_ == MouseCursor::Default) return;
+    currentCursor_ = MouseCursor::Default;
+    id arrow = cocoa::msg<id>(cocoa::cls("NSCursor"), sel_registerName("arrowCursor"));
+    if (arrow) cocoa::msg<void>(arrow, sel_registerName("set"));
+  }
+
   void handleMouseExit() {
-    if (!router_) return;
-    router_->mouseExitWindow();
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    dropCursor();
+    session->router.mouseExitWindow();
+    if (session->open) renderIfDirty();
   }
 
   /** Points of trackpad travel not yet worth a notch, carried between events. */
@@ -609,56 +633,74 @@ public:
   void handleFrameChange(int width, int height) { resized(width, height); }
 
   void handleWheel(Point p, float delta, bool shift, bool ctrl, bool alt) {
-    if (!router_) return;
-    router_->mouseWheel(p, delta, shift, ctrl, alt);
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    session->router.mouseWheel(p, delta, shift, ctrl, alt);
+    if (session->open) renderIfDirty();
   }
 
   bool handleFileDrag(const std::vector<std::string>& files, Point p) {
-    if (!router_) return false;
-    const bool accept = router_->fileDragMove(files, p);
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return false;
+    const bool accept = session->router.fileDragMove(files, p);
+    if (session->open) renderIfDirty();
     return accept;
   }
 
   void handleFileDragExit() {
-    if (!router_) return;
-    router_->fileDragExit();
-    if (textDrop_) textDrop_->dragExit();
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    session->router.fileDragExit();
+    if (!session->open) return;
+    if (const std::shared_ptr<TextDragDispatcher> drop = textDrop_) drop->dragExit();
+    if (session->open) renderIfDirty();
   }
 
   bool handleFilesDropped(const std::vector<std::string>& files, Point p) {
-    if (!router_) return false;
-    const bool taken = router_->filesDropped(files, p);
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return false;
+    const bool taken = session->router.filesDropped(files, p);
+    if (session->open) renderIfDirty();
     return taken;
   }
 
   /** Text dragged in from another application: see text_drag.h. */
   bool handleTextDrag(const std::string& text, Point p) {
-    if (!textDrop_) return false;
-    const bool accept = textDrop_->dragMove(text, p);
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    const std::shared_ptr<TextDragDispatcher> drop = textDrop_;
+    if (!session || !drop) return false;
+    const bool accept = drop->dragMove(text, p);
+    if (session->open) renderIfDirty();
     return accept;
   }
 
   bool handleTextDropped(const std::string& text, Point p) {
-    if (!textDrop_) return false;
-    const bool taken = textDrop_->drop(text, p);
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    const std::shared_ptr<TextDragDispatcher> drop = textDrop_;
+    if (!session || !drop) return false;
+    const bool taken = drop->drop(text, p);
+    if (session->open) renderIfDirty();
     return taken;
   }
 
   bool handleKey(const KeyPress& key) {
-    if (!router_) return false;
-    const bool handled = router_->keyPressed(key);
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return false;
+    const bool handled = session->router.keyPressed(key);
+    if (session->open) renderIfDirty();
     return handled;
   }
 
   void handleTimer() {
-    if (onTick) onTick();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    // Out of every window is out of sight. An Audio Unit is not told that its
+    // editor was closed: the view is taken out, and went on being drawn thirty
+    // times a second until the project was.
+    if (!cocoa::msg<id>(view_, sel_registerName("window"))) return;
+    // A copy: one that closes the window may take onTick with it.
+    if (const std::function<void()> tick = onTick) tick();
+    if (!session->open) return;
     renderIfDirty();
     syncTextInput();
     if (axRoot_) axRoot_->tick(cocoa::nowMs());
@@ -720,16 +762,21 @@ public:
   void noteInputHandled(bool handled) { keyHandled_ = keyHandled_ || handled; }
 
   void inputInsertText(const std::string& utf8, TextRange16 replacement) {
-    if (discardingInput_) return;
+    const std::shared_ptr<WindowSession> session = session_;
+    if (discardingInput_ || !session) return;
     if (TextInputTarget* target = textTarget()) {
-      noteInputHandled(TextInputSession::insertText(*target, utf8, replacement));
+      const bool used = TextInputSession::insertText(*target, utf8, replacement);
+      if (!session->open) return;
+      noteInputHandled(used);
     } else {
       // The focus moved off the field while the input method was busy: the
       // text goes where keys go, a character at a time.
       for (uint32_t c : detail::textInputDecode(utf8)) {
         KeyPress key;
         key.character = c;
-        noteInputHandled(handleKey(key));
+        const bool used = handleKey(key);
+        if (!session->open) return;
+        noteInputHandled(used);
       }
     }
     renderIfDirty();
@@ -852,7 +899,8 @@ public:
   void handleResignKey() {
     // The macOS answer to "the user clicked somewhere else". There is no
     // pointer grab to lose, so this notification IS the dismissal.
-    if (isPopup_ && onDismissedOutside) onDismissedOutside();
+    if (!isPopup_) return;
+    if (const std::function<void()> dismissed = onDismissedOutside) dismissed();
   }
 
 private:
@@ -876,7 +924,8 @@ private:
 
     content_ = &content;
     openPeers().push_back(this);
-    router_ = new MouseRouter(content);
+    session_ = std::make_shared<WindowSession>(content);
+    router_ = &session_->router;
     textDrop_.reset(new TextDragDispatcher(content));
     backing_.setContent(content_);
     // The accessibility bridge, with the view: a reader already running asks
@@ -945,6 +994,8 @@ private:
       resized(width, height);
     }
 
+    *Clipboard::setter() = &setPasteboardText;
+    *Clipboard::getter() = &getPasteboardText;
     refreshDisplays();
     startTimer();
     content_->repaint();
@@ -1180,6 +1231,35 @@ private:
     return 1.0;
   }
 
+  /** The Mac's clipboard, which is a place: no window has to be open for what
+   *  was copied to stay on it, and nothing here is taken down on close(). */
+  static id pasteboard() {
+    id board = cocoa::cls("NSPasteboard");
+    return board ? cocoa::msg<id>(board, sel_registerName("generalPasteboard")) : (id) nullptr;
+  }
+
+  static void setPasteboardText(const std::string& utf8) {
+    id board = pasteboard();
+    id text = nsax::string(utf8);
+    if (!board || !text) return; // null for what is not UTF-8
+    cocoa::msg<long>(board, sel_registerName("clearContents"));
+    // What NSPasteboardTypeString is the name of.
+    cocoa::msg<BOOL>(board, sel_registerName("setString:forType:"), text,
+                     nsax::string("public.utf8-plain-text"));
+  }
+
+  static bool getPasteboardText(std::string* out) {
+    out->clear();
+    id board = pasteboard();
+    id text = board ? cocoa::msg<id>(board, sel_registerName("stringForType:"),
+                                     nsax::string("public.utf8-plain-text"))
+                    : (id) nullptr;
+    const char* utf8 =
+        text ? cocoa::msg<const char*>(text, sel_registerName("UTF8String")) : nullptr;
+    if (utf8) *out = utf8;
+    return !out->empty();
+  }
+
   static Class registeredViewClass();
   static Class registeredMenuWindowClass();
 
@@ -1217,8 +1297,9 @@ private:
   id window_ = nullptr;
   id timer_ = nullptr;
   Component* content_ = nullptr;
-  MouseRouter* router_ = nullptr;
-  std::unique_ptr<TextDragDispatcher> textDrop_;
+  std::shared_ptr<WindowSession> session_;
+  MouseRouter* router_ = nullptr; // the session's, while there is one
+  std::shared_ptr<TextDragDispatcher> textDrop_; // held while it delivers
   Backing backing_;
   Point lastMouse_;
   MouseCursor currentCursor_ = MouseCursor::Default;
@@ -1282,18 +1363,21 @@ inline Point sonoreDragPoint(id self, id sender) {
   return {(float) inView.x, (float) inView.y};
 }
 
-/** NSEventModifierFlags: shift 1<<17, control 1<<18, option 1<<19. */
+/** NSEventModifierFlags: shift 1<<17, control 1<<18, option 1<<19, command
+ *  1<<20. Command counts as ctrl, for the mouse as for the keyboard: it is what
+ *  a Mac adds to a selection with. */
 inline void sonoreModifiers(id event, bool* shift, bool* ctrl, bool* alt) {
   const unsigned long flags =
       cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
   *shift = (flags & (1ul << 17)) != 0;
-  *ctrl = (flags & (1ul << 18)) != 0;
+  *ctrl = (flags & ((1ul << 18) | (1ul << 20))) != 0;
   *alt = (flags & (1ul << 19)) != 0;
 }
 
 inline void sonoreViewMouseDown(id self, SEL, id event) {
   NativeWindowCocoa* peer = peerOfView(self);
   if (!peer) return;
+  const std::shared_ptr<WindowSession> hold = peer->session(); // the event may close the window
   // A tablet's pressure and tilt ride on ordinary mouse events (mouse_input.h).
   detail::ScopedPointerInput pen(peer->router(), detail::pointerInputFromNSEvent(event));
   bool shift = false, ctrl = false, alt = false;
@@ -1304,23 +1388,25 @@ inline void sonoreViewMouseDown(id self, SEL, id event) {
   // Cocoa counts clicks for us, which is the one input job it does that the
   // other two platforms leave to the toolkit.
   const long clicks = cocoa::msg<long>(event, sel_registerName("clickCount"));
-  peer->handleMouseDown(sonorePointOf(self, event), clicks >= 2 ? 2 : 1, shift, ctrl, alt);
+  // With Control down it is the right button: see sonoreViewRightMouseDown.
+  const unsigned long flags = cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
+  const bool right = (flags & (1ul << 18)) != 0;
+  peer->handleMouseDown(sonorePointOf(self, event), clicks >= 2 && !right ? 2 : 1, shift, ctrl,
+                        alt, right);
 }
 
 /**
  * The right button, and on the Mac also Control-click.
  *
- * Cocoa routes a Control-click to rightMouseDown: itself, so honouring one
- * selector honours both -- which matters because Control-click IS the right
- * click on a Mac with a one-button mouse, and a plugin where it did nothing
- * would be a plugin whose parameters cannot be automated by the usual gesture.
- *
- * Compiled on macOS since 2026-09-01, and unrun like the rest of this file:
- * no macOS test opens a window, and there is no Mac in this loop to click one.
+ * Control-click IS the right click on a Mac with a one-button mouse, and a
+ * plugin where it did nothing would be a plugin whose parameters cannot be
+ * automated by the usual gesture. AppKit sends it to a view as mouseDown: with
+ * Control held, so that one asks for the right button itself.
  */
 inline void sonoreViewRightMouseDown(id self, SEL, id event) {
   NativeWindowCocoa* peer = peerOfView(self);
   if (!peer) return;
+  const std::shared_ptr<WindowSession> hold = peer->session(); // the event may close the window
   // A tablet's pressure and tilt ride on ordinary mouse events (mouse_input.h).
   detail::ScopedPointerInput pen(peer->router(), detail::pointerInputFromNSEvent(event));
   bool shift = false, ctrl = false, alt = false;
@@ -1331,6 +1417,7 @@ inline void sonoreViewRightMouseDown(id self, SEL, id event) {
 inline void sonoreViewMouseUp(id self, SEL, id event) {
   NativeWindowCocoa* peer = peerOfView(self);
   if (!peer) return;
+  const std::shared_ptr<WindowSession> hold = peer->session(); // the event may close the window
   // A tablet's pressure and tilt ride on ordinary mouse events (mouse_input.h).
   detail::ScopedPointerInput pen(peer->router(), detail::pointerInputFromNSEvent(event));
   bool shift = false, ctrl = false, alt = false;
@@ -1344,6 +1431,7 @@ inline void sonoreViewMouseUp(id self, SEL, id event) {
 inline void sonoreViewMouseMoved(id self, SEL, id event) {
   NativeWindowCocoa* peer = peerOfView(self);
   if (!peer) return;
+  const std::shared_ptr<WindowSession> hold = peer->session(); // the event may close the window
   // A tablet's pressure and tilt ride on ordinary mouse events (mouse_input.h).
   detail::ScopedPointerInput pen(peer->router(), detail::pointerInputFromNSEvent(event));
   bool shift = false, ctrl = false, alt = false;
@@ -1412,12 +1500,6 @@ inline BOOL sonoreViewAcceptsFirstResponder(id, SEL) { return YES; }
 inline KeyPress sonoreKeyPressOf(id event) {
   bool shift = false, ctrl = false, alt = false;
   sonoreModifiers(event, &shift, &ctrl, &alt);
-  // Command counts as ctrl for this SDK, so one branch in a widget covers
-  // Cmd-A on a Mac and Ctrl-A everywhere else. NSEventModifierFlagCommand is
-  // 1<<20.
-  const unsigned long flags = cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
-  if ((flags & (1ul << 20)) != 0) ctrl = true;
-
   id ignoring = cocoa::msg<id>(event, sel_registerName("charactersIgnoringModifiers"));
   uint32_t raw = 0;
   if (ignoring && cocoa::msg<unsigned long>(ignoring, sel_registerName("length")) > 0)
@@ -1462,6 +1544,18 @@ inline KeyPress sonoreKeyPressOf(id event) {
     // Lowercased for letters, so one comparison serves and shiftDown carries
     // the rest -- the rule the other two peers follow, so a shortcut table
     // written once behaves the same on all three.
+    //
+    // A layout with no Latin letters has none to give. With Command held, and
+    // only then, `characters` is what the key would be on one that has: that is
+    // how a Mac's own menus find Command-C on a Russian keyboard.
+    const unsigned long flags =
+        cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
+    if (raw > 0x7e && (raw < 0xf700 || raw > 0xf8ff) && (flags & (1ul << 20)) != 0) {
+      id latin = cocoa::msg<id>(event, sel_registerName("characters"));
+      if (latin && cocoa::msg<unsigned long>(latin, sel_registerName("length")) > 0)
+        raw = (uint32_t) cocoa::msg<unsigned short>(latin, sel_registerName("characterAtIndex:"),
+                                                    (unsigned long) 0);
+    }
     if (raw >= 0x20 && raw <= 0x7e)
       key.character = (raw >= 'A' && raw <= 'Z') ? (raw - 'A' + 'a') : raw;
   } else if (key.keyCode == KeyPress::None) {
@@ -1479,8 +1573,11 @@ inline KeyPress sonoreKeyPressOf(id event) {
           cocoa::msg<unsigned long>(characters, sel_registerName("length")) >= 2) {
         const uint32_t low = (uint32_t) cocoa::msg<unsigned short>(
             characters, sel_registerName("characterAtIndex:"), (unsigned long) 1);
-        key.character = 0x10000u + ((unit - 0xd800u) << 10) + (low - 0xdc00u);
-      } else {
+        if (low >= 0xdc00 && low <= 0xdfff)
+          key.character = 0x10000u + ((unit - 0xd800u) << 10) + (low - 0xdc00u);
+      } else if (unit < 0xd800 || unit > 0xf8ff || (unit > 0xdfff && unit < 0xf700)) {
+        // The private range from 0xf700 is AppKit's for keys that type nothing.
+        // F13 has a character there, and went into a preset's name as a box.
         key.character = unit;
       }
     }
@@ -1500,9 +1597,10 @@ inline void sonorePassKeyOn(id self, id event) {
   if (next) cocoa::msg<void>(next, sel_registerName("keyDown:"), event);
 }
 
-inline void sonoreViewKeyDown(id self, SEL, id event) {
+/** To whoever here wants it, and whether anybody did. */
+inline bool sonoreDeliverKey(id self, id event) {
   NativeWindowCocoa* peer = peerOfView(self);
-  if (!peer) return;
+  if (!peer) return false;
 
   // ── A text field has the focus: the input method sees the key first ──
   //
@@ -1518,14 +1616,31 @@ inline void sonoreViewKeyDown(id self, SEL, id event) {
     if (events) cocoa::msg<void>(self, sel_registerName("interpretKeyEvents:"), events);
     // Found again: a key can close the editor, and the peer with it.
     NativeWindowCocoa* after = peerOfView(self);
-    if (!after || !after->endInputKey()) sonorePassKeyOn(self, event);
-    return;
+    return after && after->endInputKey();
   }
 
   const KeyPress key = sonoreKeyPressOf(event);
-  const bool handled =
-      !(key.keyCode == KeyPress::None && key.character == 0) && peer->handleKey(key);
-  if (!handled) sonorePassKeyOn(self, event);
+  return !(key.keyCode == KeyPress::None && key.character == 0) && peer->handleKey(key);
+}
+
+inline void sonoreViewKeyDown(id self, SEL, id event) {
+  if (peerOfView(self) && !sonoreDeliverKey(self, event)) sonorePassKeyOn(self, event);
+}
+
+/**
+ * Command and a key, which is not a keyDown: until everybody has declined it.
+ *
+ * AppKit offers it down the whole window first and to the menu bar next, and
+ * every host has an Edit menu: Command-C in a field of ours copied whatever the
+ * host thought was selected. Offered to every view there is, so it is ours only
+ * while the keyboard is.
+ */
+inline BOOL sonoreViewKeyEquivalent(id self, SEL, id event) {
+  const unsigned long flags = cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
+  if ((flags & (1ul << 20)) == 0) return NO;
+  id window = cocoa::msg<id>(self, sel_registerName("window"));
+  if (!window || cocoa::msg<id>(window, sel_registerName("firstResponder")) != self) return NO;
+  return sonoreDeliverKey(self, event) ? YES : NO;
 }
 
 // ── NSTextInputClient ──────────────────────────────────────────────────────
@@ -1650,7 +1765,9 @@ inline void sonoreViewDoCommand(id self, SEL, SEL command) {
   if (id event = peer->currentInputKeyEvent()) key = sonoreKeyPressOf(event);
   else if (!sonoreKeyPressForCommand(sel_getName(command), &key)) return;
   if (key.keyCode == KeyPress::None && key.character == 0) return;
-  peer->noteInputHandled(peer->handleKey(key));
+  const std::shared_ptr<WindowSession> session = peer->session();
+  const bool used = peer->handleKey(key);
+  if (session && session->open) peer->noteInputHandled(used);
 }
 
 // ── The view as an accessibility container ─────────────────────────────────
@@ -1840,6 +1957,8 @@ inline Class NativeWindowCocoa::registeredViewClass() {
     class_addMethod(c, sel_registerName("acceptsFirstResponder"),
                     (IMP) sonoreViewAcceptsFirstResponder, "c@:");
     class_addMethod(c, sel_registerName("keyDown:"), (IMP) sonoreViewKeyDown, "v@:@");
+    class_addMethod(c, sel_registerName("performKeyEquivalent:"), (IMP) sonoreViewKeyEquivalent,
+                    "c@:@");
     class_addMethod(c, sel_registerName("draggingEntered:"), (IMP) sonoreViewDraggingEntered,
                     "L@:@");
     class_addMethod(c, sel_registerName("draggingUpdated:"), (IMP) sonoreViewDraggingUpdated,

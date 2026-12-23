@@ -31,6 +31,7 @@
 #include <sonore/sample_stream.h>
 #include <sonore/waveform.h>
 #include <sonore/gfx/bitmap.h>
+#include <sonore/gfx/uri_list.h>
 #include <sonore/gfx/graphics.h>
 #include <sonore/gfx/png.h>
 #include <sonore/gfx/svg.h>
@@ -700,6 +701,13 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
     }
     sonore::WaveformPeaks peaks;
     g_sink += peaks.buildFromFile(g_tempPath.c_str(), 64) ? (long) peaks.numBuckets() : -1;
+  } else if (target == "drop") {
+    // Every path is absolute and is all there to whoever opens it.
+    for (const std::string& path :
+         sonore::gfx::detail::filePathsFromUriList((const char*) d, n, "studio-pc")) {
+      if (path.empty() || path[0] != '/' || path.find('\0') != std::string::npos) std::abort();
+      g_sink += (long) path.size();
+    }
   } else if (target == "json") {
     std::string err;
     const sonore::JsonValue v = sonore::JsonValue::parse(std::string((const char*) d, n), &err);
@@ -1009,6 +1017,10 @@ int main(int argc, char** argv) {
   jobs.push_back({"svg", "seed 1", seedSvg(1)});
   jobs.push_back({"svg", "seed 2", seedSvg(2)});
   jobs.push_back({"json", "seed", seedJson()});
+  {
+    const std::string list = "# two\r\nfile:///home/u/My%20Samples/a.wav\r\nfile://studio-pc/b%2.wav\r\nhttp://x/c.wav\r\n";
+    jobs.push_back({"drop", "seed", {list.begin(), list.end()}});
+  }
   jobs.push_back({"osc", "seed", seedOsc()});
   jobs.push_back({"bag", "seed", seedBag()});
   jobs.push_back({"b64", "seed", seedBase64()});

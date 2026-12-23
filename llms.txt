@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 285 headers, 843 public types.
+not have. 286 headers, 844 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -363,6 +363,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [treeview.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/treeview.h): A tree you can open, close and walk
 - [truetype.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/truetype.h): A TrueType and OpenType parser: glyph outlines out of a .ttf or an .otf, as
 - [uia_win32.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/uia_win32.h): The Windows end of accessibility: handing our component tree to UI Automation
+- [uri_list.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/uri_list.h): text/uri-list into file paths: what a Linux desktop sends when files are
 - [value_box.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/value_box.h): A readout you can type into
 - [value_tree_state_attachments.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/value_tree_state_attachments.h): AudioProcessorValueTreeState's widget attachments: SliderAttachment,
 - [vblank.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/vblank.h): VBlankAttachment: a callback once per display refresh, on the UI thread

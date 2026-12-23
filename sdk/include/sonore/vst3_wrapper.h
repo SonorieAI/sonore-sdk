@@ -1324,6 +1324,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
           Steinberg_int32 offset = 0;
           Steinberg_Vst_ParamValue value = 0.0;
           if (queue->lpVtbl->getPoint(queue, p, &offset, &value) != Steinberg_kResultOk) continue;
+          if (value != value) continue; // not a position, and clamping keeps it
           const double v = value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
           plugin->midiCc.v[channel][cc].store((float) v, std::memory_order_relaxed);
           const int at = offsetInBlock(offset, frames);
@@ -2572,6 +2573,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
   }
   int channel = 0, cc = 0;
   if (midiParamSlot(id, &channel, &cc)) {
+    if (value != value) return Steinberg_kInvalidArgument;
     const double v = value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
     plugin->midiCc.v[channel][cc].store((float) v, std::memory_order_relaxed);
     return Steinberg_kResultOk;

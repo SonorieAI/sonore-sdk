@@ -501,6 +501,396 @@ static void testUiaEvents() {
   DestroyWindow(hostWindow);
 }
 
+static void holdKey(int vk, bool down) {
+  // GetKeyState is what the window asks, so a test has to make it answer.
+  BYTE state[256] = {0};
+  GetKeyboardState(state);
+  state[vk] = down ? (BYTE) 0x80 : (BYTE) 0x00;
+  SetKeyboardState(state);
+}
+
+static ComboBox* firstCombo(Component* c) {
+  if (auto* combo = dynamic_cast<ComboBox*>(c)) return combo;
+  for (Component* child : c->children())
+    if (ComboBox* found = firstCombo(child)) return found;
+  return nullptr;
+}
+
+// ── A menu, where the control is and at the size of it ───────────────────────
+
+static void testMenuOnAScaledDisplay() {
+  std::printf("\n-- a drop-down on a 200%% display --\n");
+  char msg[200];
+  static const char* const kShapes[] = {"Sine", "Saw", "Square"};
+  sonore::ParamInfo params[2] = {{"gain", "Gain", "dB", -60.0f, 6.0f, -12.0f},
+                                 {"shape", "Shape", "", 0.0f, 2.0f, 0.0f}};
+  params[1].stepCount = 3;
+  params[1].valueNames = kShapes;
+  params[1].numValueNames = 3;
+  float values[2] = {-12.0f, 0.0f};
+  EditorHost host;
+  host.getParameter = [&](int i) { return values[i]; };
+  host.setParameter = [&](int i, float v) { values[i] = v; };
+
+  NativeEditor editor;
+  check(editor.open(nullptr, params, 2, host, 380, 160), "an editor with a choice in it opens");
+  if (!editor.isOpen()) return;
+  editor.setScale(2.0f);
+  HWND hwnd = (HWND) editor.handle();
+  ComboBox* combo = firstCombo(editor.content());
+  check(combo != nullptr, "with a drop-down");
+  if (!combo) return;
+  const Point corner = combo->localToRoot({0.0f, 0.0f});
+  const int x = (int) ((corner.x + 20.0f) * 2.0f), y = (int) ((corner.y + 6.0f) * 2.0f);
+
+  SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at(x, y));
+  SendMessageW(hwnd, WM_LBUTTONUP, 0, at(x, y));
+  check(editor.popup().isOpen(), "clicking it opens a menu");
+  if (editor.popup().isOpen()) {
+    HWND menu = (HWND) editor.popup().handle();
+    POINT want{(LONG) (corner.x * 2.0f), (LONG) ((corner.y + combo->bounds().h) * 2.0f)};
+    ClientToScreen(hwnd, &want);
+    RECT got{};
+    GetWindowRect(menu, &got);
+    std::snprintf(msg, sizeof(msg), "under the control: at %ld,%ld and the control ends at %ld,%ld",
+                  got.left, got.top, want.x, want.y);
+    check(std::abs(got.left - want.x) <= 1 && std::abs(got.top - want.y) <= 1, msg);
+    const float rows = 3.0f * PopupMenu::kItemHeight + 2.0f * PopupMenu::kPaddingY;
+    std::snprintf(msg, sizeof(msg), "and drawn at the editor's scale: %ld pixels high for %.0f units",
+                  got.bottom - got.top, rows);
+    check(std::abs((float) (got.bottom - got.top) - rows * 2.0f) <= 2.0f, msg);
+
+    // The release that opened it comes after the menu took the mouse, and let go
+    // of it: the menu then never heard a click outside.
+    check(GetCapture() == menu, "the menu still holds the mouse once the click is over");
+    const int row = (int) ((PopupMenu::kPaddingY + PopupMenu::kItemHeight * 2.5f) * 2.0f);
+    SendMessageW(menu, WM_LBUTTONDOWN, MK_LBUTTON, at(30, row));
+    std::snprintf(msg, sizeof(msg), "and its third row is the third choice (%.0f)", values[1]);
+    check(values[1] == 2.0f, msg);
+  }
+  editor.popup().tick();
+
+  // The keyboard is the editor's, or it would be taken from the host, and the
+  // menu's by way of it.
+  const auto key = [&](WPARAM code) { SendMessageW(hwnd, WM_KEYDOWN, code, 0); };
+  SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at(x, y));
+  SendMessageW(hwnd, WM_LBUTTONUP, 0, at(x, y));
+  key(VK_UP);
+  check(editor.popup().isOpen() && values[1] == 2.0f, "an arrow key goes to the open menu and not the control");
+  key(VK_RETURN);
+  editor.popup().tick();
+  check(!editor.popup().isOpen() && values[1] == 1.0f, "Return takes what it got to");
+  SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at(x, y));
+  SendMessageW(hwnd, WM_LBUTTONUP, 0, at(x, y));
+  key(VK_ESCAPE);
+  editor.popup().tick();
+  check(!editor.popup().isOpen() && values[1] == 1.0f, "and Escape closes it with nothing chosen");
+  editor.close();
+}
+
+// ── A section that opens past the bottom of the window ───────────────────────
+
+static void testSectionsAndTheScrollBar() {
+  std::printf("\n-- sections and the scroll bar --\n");
+  sonore::ParamInfo params[8];
+  float values[8] = {0};
+  for (int i = 0; i < 8; ++i) {
+    params[i].id = params[i].label = "p";
+    params[i].group = i < 2 ? "Input" : "Filter";
+  }
+  EditorHost host;
+  host.getParameter = [&](int i) { return values[i]; };
+  host.setParameter = [&](int i, float v) { values[i] = v; };
+  NativeEditor editor;
+  check(editor.open(nullptr, params, 8, host, 380, 200), "an editor in two sections opens");
+  if (!editor.isOpen()) return;
+  auto* view = dynamic_cast<Viewport*>(editor.content()->parent());
+  ConcertinaPanel* sections = editor.content()->sections();
+  check(view && sections && view->isVerticalBarVisible(), "too tall for its window, with a bar");
+  if (!view || !sections) return;
+  const auto wait = [&]() {
+    for (int i = 0; i < 60; ++i) SendMessageW((HWND) editor.handle(), WM_TIMER, 1, 0);
+  };
+  sections->setSectionOpen(1, false);
+  wait();
+  check(!view->isVerticalBarVisible(), "with one closed it fits, and the bar goes");
+  sections->setSectionOpen(1, true);
+  wait();
+  check(view->isVerticalBarVisible(), "and opened again the bar is back");
+}
+
+// ── A menu that opens the next, and one the mouse was taken from ─────────────
+
+static void testMenusEndAndFollowOn() {
+  std::printf("\n-- menus that end in other ways --\n");
+  auto face = systemTypeface();
+  Font font = face ? Font(face, 13.0f) : Font();
+  PopupMenu menu;
+  menu.addItem(1, "More...");
+  menu.addItem(2, "Less");
+
+  PopupWindow popup;
+  std::vector<int> heard;
+  popup.show(menu, font, 200.0f, 200.0f, 24.0f, 0.0f, 0.0f, [&](int id) {
+    heard.push_back(id);
+    popup.show(menu, font, 220.0f, 220.0f, 24.0f, 0.0f, 0.0f,
+               [&](int next) { heard.push_back(next + 10); });
+  }, 1.0f);
+  SendMessageW((HWND) popup.handle(), WM_LBUTTONDOWN, MK_LBUTTON, at(20, 12));
+  popup.tick();
+  check(popup.isOpen() && heard == std::vector<int>{1}, "a choice can open the next menu");
+  if (popup.isOpen()) {
+    SendMessageW((HWND) popup.handle(), WM_LBUTTONDOWN, MK_LBUTTON, at(20, 12));
+    popup.tick();
+  }
+  check(!popup.isOpen() && heard == (std::vector<int>{1, 11}), "and that one answers for itself");
+
+  PopupMenu long_;
+  for (int i = 1; i <= 500; ++i) long_.addItem(i, "Item " + std::to_string(i));
+  heard.clear();
+  popup.show(long_, font, 200.0f, 200.0f, 24.0f, 0.0f, 0.0f,
+             [&](int id) { heard.push_back(id); }, 1.0f);
+  const Rect screen = Displays::containing({200.0f, 200.0f}).workArea;
+  RECT tall{};
+  GetWindowRect((HWND) popup.handle(), &tall);
+  check((float) tall.top >= screen.y && (float) tall.bottom <= screen.bottom(),
+        "a menu of 500 items stays on the screen");
+  for (int i = 0; i < 100; ++i)
+    SendMessageW((HWND) popup.handle(), WM_LBUTTONDOWN, MK_LBUTTON, at(20, tall.bottom - tall.top - 7));
+  popup.tick();
+  check(!popup.isOpen() && heard == std::vector<int>{500}, "and its last one can be chosen");
+
+  heard.clear();
+  popup.show(menu, font, 200.0f, 200.0f, 24.0f, 0.0f, 0.0f,
+             [&](int id) { heard.push_back(id); }, 1.0f);
+  ReleaseCapture(); // as a host's own dialog would
+  popup.tick();
+  check(!popup.isOpen() && heard == std::vector<int>{0}, "a menu that loses the mouse is dismissed");
+
+  heard.clear();
+  popup.show(menu, font, 200.0f, 200.0f, 24.0f, 0.0f, 0.0f,
+             [&](int id) { heard.push_back(id); }, 1.0f);
+  SendMessageW((HWND) popup.handle(), WM_RBUTTONDOWN, MK_RBUTTON, at(-50, -50));
+  popup.tick();
+  check(!popup.isOpen() && heard == std::vector<int>{0}, "and so is one right-clicked outside");
+}
+
+// ── Whose keyboard it is ─────────────────────────────────────────────────────
+
+static void testKeyboardFocusInsideAHost() {
+  std::printf("\n-- the keyboard, inside a host --\n");
+  HWND host = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"host", WS_POPUP, -4000, -4000, 300, 120,
+                              nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  check(host != nullptr, "a host window");
+  if (!host) return;
+  ShowWindow(host, SW_SHOWNOACTIVATE);
+  SetFocus(host);
+  check(GetFocus() == host, "which has the keyboard");
+
+  Component page;
+  TextEditor field;
+  auto face = systemTypeface();
+  if (face) field.setFont(Font(face, 13.0f));
+  field.setBounds({10.0f, 10.0f, 200.0f, 24.0f});
+  Slider knob;
+  knob.setBounds({10.0f, 60.0f, 200.0f, 20.0f});
+  page.addChild(&field);
+  page.addChild(&knob);
+
+  NativeWindow window;
+  check(window.open(host, page, 240, 100), "a plugin opens in it");
+  HWND hwnd = (HWND) window.handle();
+  const float s = window.scale();
+  const auto click = [&](float x, float y) {
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at((int) (x * s), (int) (y * s)));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, at((int) (x * s), (int) (y * s)));
+  };
+
+  click(60.0f, 70.0f);
+  check(GetFocus() == host, "a click on a slider leaves the keyboard with the host");
+  click(60.0f, 20.0f);
+  check(GetFocus() == hwnd, "a click in a text field brings it here");
+  check((SendMessageW(hwnd, WM_GETDLGCODE, 0, 0) & DLGC_WANTALLKEYS) != 0,
+        "and a host that is a dialog is told the keys are wanted");
+  click(60.0f, 70.0f);
+  check(GetFocus() == host, "and a click away gives it back");
+  click(60.0f, 20.0f);
+  window.close();
+  check(GetFocus() == host, "as does closing in the middle of typing");
+
+  page.removeChild(&field);
+  page.removeChild(&knob);
+  DestroyWindow(host);
+}
+
+// ── AltGr, which is Ctrl and Alt and neither ─────────────────────────────────
+
+static void testAltGrTypes() {
+  std::printf("\n-- AltGr --\n");
+  char msg[160];
+  Component page;
+  TextEditor field;
+  auto face = systemTypeface();
+  if (face) field.setFont(Font(face, 13.0f));
+  field.setBounds({10.0f, 10.0f, 200.0f, 24.0f});
+  page.addChild(&field);
+  NativeWindow window;
+  check(window.open(nullptr, page, 240, 60), "a window with a field opens");
+  HWND hwnd = (HWND) window.handle();
+  window.router()->setFocus(&field);
+  int shortcuts = 0;
+  window.router()->onUnhandledKey = [&](const KeyPress&) { ++shortcuts; return true; };
+
+  field.setText("mail"); // the caret after it
+  holdKey(VK_CONTROL, true);
+  holdKey(VK_MENU, true);
+  holdKey(VK_RMENU, true);
+  SendMessageW(hwnd, WM_KEYDOWN, 'A', 0); // selects everything, as Ctrl+A
+  SendMessageW(hwnd, WM_KEYDOWN, 'Q', 0);
+  SendMessageW(hwnd, WM_CHAR, '@', 0);
+  holdKey(VK_RMENU, false);
+  std::snprintf(msg, sizeof(msg), "AltGr+Q on a German keyboard types an @ (\"%s\")",
+                field.getText().c_str());
+  check(field.getText() == "mail@", msg);
+  check(shortcuts == 0, "and is no shortcut");
+
+  // The left-hand pair is one, and then its character is not typed as well.
+  SendMessageW(hwnd, WM_KEYDOWN, 'Q', 0);
+  SendMessageW(hwnd, WM_CHAR, '@', 0);
+  holdKey(VK_MENU, false);
+  holdKey(VK_CONTROL, false);
+  std::snprintf(msg, sizeof(msg), "Ctrl+Alt+Q is a shortcut (%d) and only that (\"%s\")", shortcuts,
+                field.getText().c_str());
+  check(shortcuts == 1 && field.getText() == "mail@", msg);
+  window.close();
+  page.removeChild(&field);
+}
+
+// ── Alt with a letter, which Windows takes for a menu's ──────────────────────
+
+static int g_menusOpened = 0;
+static LRESULT CALLBACK menuHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == WM_ENTERMENULOOP) {
+    ++g_menusOpened;
+    SetTimer(hwnd, 1, 50, nullptr); // it is in there until somebody shuts it
+  } else if (msg == WM_TIMER) {
+    KillTimer(hwnd, 1);
+    EndMenu();
+    return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void testAltLetterIsOurs() {
+  std::printf("\n-- Alt and a letter --\n");
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = menuHostProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"SonoreMenuHost";
+  RegisterClassExW(&wc);
+  HMENU bar = CreateMenu(), file = CreatePopupMenu(); // which go with the window
+  AppendMenuW(file, MF_STRING, 1, L"&Open");
+  AppendMenuW(bar, MF_POPUP, (UINT_PTR) file, L"&File");
+  HWND host = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, nullptr,
+                              bar, wc.hInstance, nullptr);
+  Component page;
+  NativeWindow window;
+  check(host && window.open(host, page, 240, 60), "an editor opens in a host");
+  HWND hwnd = (HWND) window.handle();
+  int taken = 0;
+  bool wanted = true;
+  window.router()->onUnhandledKey = [&](const KeyPress& key) {
+    if (!wanted || !key.altDown || key.character != 'f') return false;
+    ++taken;
+    return true;
+  };
+  const auto altF = [&] {
+    const LPARAM alt = (LPARAM) 1 << 29;
+    SendMessageW(hwnd, WM_SYSKEYDOWN, 'F', alt);
+    SendMessageW(hwnd, WM_SYSCHAR, 'f', alt);
+  };
+  g_menusOpened = 0;
+  holdKey(VK_MENU, true);
+  altF();
+  check(taken == 1 && g_menusOpened == 0,
+        "Alt+F, if the plugin has a use for it, does not open the host's File menu as well");
+  wanted = false;
+  altF();
+  holdKey(VK_MENU, false);
+  check(taken == 1 && g_menusOpened == 1, "and if it has none, it does");
+  window.close();
+  DestroyWindow(host);
+}
+
+// ── A window that goes in the middle of what it was told ─────────────────────
+
+static void testClosedFromInside() {
+  std::printf("\n-- closed from inside --\n");
+  struct Editor {
+    Component page;
+    Button close;
+    NativeWindow window;
+    Editor() {
+      page.addChild(&close);
+      close.setBounds({10.0f, 10.0f, 80.0f, 24.0f});
+    }
+    ~Editor() {
+      window.close();
+      page.removeChild(&close);
+    }
+  };
+  auto editor = std::unique_ptr<Editor>(new Editor());
+  check(editor->window.open(nullptr, editor->page, 200, 60), "a window with a Close button");
+  editor->close.onClick = [&]() { editor.reset(); };
+  HWND hwnd = (HWND) editor->window.handle();
+  const float s = editor->window.scale();
+  SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at((int) (30 * s), (int) (20 * s)));
+  SendMessageW(hwnd, WM_LBUTTONUP, 0, at((int) (30 * s), (int) (20 * s)));
+  check(editor == nullptr && !IsWindow(hwnd), "which destroys the whole of it");
+
+  editor.reset(new Editor());
+  editor->window.onTick = [&]() { editor.reset(); };
+  editor->window.open(nullptr, editor->page, 200, 60);
+  hwnd = (HWND) editor->window.handle();
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(editor == nullptr && !IsWindow(hwnd), "and one that its own clock destroys");
+}
+
+/** Reopened with the pointer inside, it never again asked to be told of its
+ *  leaving. */
+static void testHoverAfterReopening() {
+  std::printf("\n-- hover, the second time --\n");
+  Component page;
+  Button button;
+  button.setBounds({10.0f, 10.0f, 80.0f, 24.0f});
+  page.addChild(&button);
+  NativeWindow window;
+  bool left[2] = {false, false};
+  for (int round = 0; round < 2; ++round) {
+    window.open(nullptr, page, 200, 60);
+    HWND hwnd = (HWND) window.handle();
+    const float s = window.scale();
+    SendMessageW(hwnd, WM_MOUSEMOVE, 0, at((int) (30 * s), (int) (20 * s)));
+    const bool over = window.router()->hovered() == &button;
+    if (round == 0) {
+      left[0] = over;
+      window.close(); // with the pointer still in it
+      continue;
+    }
+    // The real pointer is nowhere near, so Windows says so as soon as it is
+    // asked to.
+    for (int i = 0; i < 100 && window.router()->hovered(); ++i) {
+      pump();
+      Sleep(5);
+    }
+    left[1] = over && window.router()->hovered() == nullptr;
+  }
+  check(left[0] && left[1], "a window opened again still hears the pointer leave");
+  window.close();
+  page.removeChild(&button);
+}
+
 int main() {
   // UNBUFFERED, deliberately. This test drives a real window through real
   // messages, and when it crashes it crashes inside the OS message loop --
@@ -1544,14 +1934,6 @@ int main() {
     field.setText("hello world");
     pump();
 
-    // GetKeyState is what the peer asks, so the test has to make it answer.
-    auto holdKey = [](int vk, bool down) {
-      BYTE state[256] = {0};
-      GetKeyboardState(state);
-      state[vk] = down ? (BYTE) 0x80 : (BYTE) 0x00;
-      SetKeyboardState(state);
-    };
-
     holdKey(VK_CONTROL, true);
     SendMessageW(hwnd, WM_KEYDOWN, 'A', 0);
     SendMessageW(hwnd, WM_CHAR, 0x01, 0); // what Ctrl+A really produces
@@ -1580,6 +1962,14 @@ int main() {
 
   testUiaProvider();
   testUiaEvents();
+  testMenuOnAScaledDisplay();
+  testSectionsAndTheScrollBar();
+  testMenusEndAndFollowOn();
+  testKeyboardFocusInsideAHost();
+  testAltGrTypes();
+  testAltLetterIsOurs();
+  testClosedFromInside();
+  testHoverAfterReopening();
 
   // ── The host closes the editor with the button still down ──
   //

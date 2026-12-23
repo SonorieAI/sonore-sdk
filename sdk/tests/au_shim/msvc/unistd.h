@@ -11,6 +11,7 @@ long read(int, void*, unsigned long);
 long write(int, const void*, unsigned long);
 int fsync(int);
 uid_t getuid(void);
+uid_t geteuid(void);
 }
 // The system layer's (process.h, ipc.h, file_types.h).
 extern "C" {

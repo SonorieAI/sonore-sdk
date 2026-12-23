@@ -55,6 +55,7 @@
 
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -488,8 +489,11 @@ class OleDropTarget : public IDropTarget {
 public:
   using ToLogical = std::function<Point(LONG, LONG)>;
 
-  OleDropTarget(MouseRouter& router, Component& root, ToLogical toLogical)
-      : router_(&router), text_(root), toLogical_(std::move(toLogical)) {}
+  /** `keep` is held through every delivery: whatever the router lives in, for
+   *  a drop whose handler closes the window that owns it. */
+  OleDropTarget(MouseRouter& router, Component& root, ToLogical toLogical,
+                std::shared_ptr<void> keep = nullptr)
+      : router_(&router), text_(root), toLogical_(std::move(toLogical)), keep_(std::move(keep)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;
@@ -527,6 +531,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE DragLeave() override {
     if (detached_) return S_OK;
+    const std::shared_ptr<void> hold = keep_;
     if (router_) router_->fileDragExit();
     text_.dragExit();
     return S_OK;
@@ -534,6 +539,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD, POINTL pt, DWORD* effect) override {
     if (detached_) return refuse(effect);
+    const std::shared_ptr<void> hold = keep_;
     // Read again: the data offered at the drop is the authority, and a source
     // may only render it now.
     std::vector<std::string> files;
@@ -545,7 +551,7 @@ public:
     if (haveFiles && router_) {
       router_->fileDragMove(files, p);
       // fileDragEnter is application code too, and may have closed it.
-      if (!detached_) taken = router_->filesDropped(files, p);
+      if (router_) taken = router_->filesDropped(files, p);
     } else if (haveText) {
       taken = text_.drop(text, p);
     }
@@ -569,6 +575,7 @@ public:
   void detach() {
     detached_ = true;
     router_ = nullptr;
+    keep_.reset();
     files_.clear();
     hasText_ = false;
   }
@@ -583,8 +590,10 @@ private:
 
   HRESULT over(POINTL pt, DWORD* effect) {
     const Point p = toLogical_ ? toLogical_(pt.x, pt.y) : Point((float) pt.x, (float) pt.y);
+    const std::shared_ptr<void> hold = keep_;
+    const std::vector<std::string> files = files_; // detach() clears ours
     bool wanted = false;
-    if (!files_.empty() && router_) wanted = router_->fileDragMove(files_, p);
+    if (!files.empty() && router_) wanted = router_->fileDragMove(files, p);
     else if (hasText_) wanted = text_.dragMove(dragged_, p);
     if (effect) *effect = wanted ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     if (!detached_ && onChanged) onChanged(); // a hover highlight may have changed
@@ -597,6 +606,7 @@ private:
   }
 
   MouseRouter* router_;
+  std::shared_ptr<void> keep_;
   bool detached_ = false;
   TextDragDispatcher text_;
   ToLogical toLogical_;
@@ -612,7 +622,8 @@ private:
  */
 inline OleDropTarget* registerOleDropTarget(HWND hwnd, MouseRouter& router, Component& root,
                                             OleDropTarget::ToLogical toLogical,
-                                            bool* oleInitialised) {
+                                            bool* oleInitialised,
+                                            std::shared_ptr<void> keep = nullptr) {
   if (oleInitialised) *oleInitialised = false;
   const Ole32Api& api = ole32();
   if (!hwnd || !api.ok() || !api.coGetApartmentType) return nullptr;
@@ -632,7 +643,7 @@ inline OleDropTarget* registerOleDropTarget(HWND hwnd, MouseRouter& router, Comp
   // S_OK or S_FALSE both owe a balancing OleUninitialize at close.
   const HRESULT init = api.oleInitialize(nullptr);
   if (FAILED(init)) return nullptr;
-  auto* target = new OleDropTarget(router, root, std::move(toLogical));
+  auto* target = new OleDropTarget(router, root, std::move(toLogical), std::move(keep));
   if (FAILED(api.registerDragDrop(hwnd, target))) {
     target->Release();
     api.oleUninitialize();
