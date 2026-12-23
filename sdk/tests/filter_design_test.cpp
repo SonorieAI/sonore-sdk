@@ -444,6 +444,29 @@ void testEquiripple() {
   }
 
   // To a specification: the shortest kernel that meets it, measured.
+  // The Kaiser design keeps its word where its formula does not hold: under
+  // 21 dB, and past 130. It came out up to 9 dB short there.
+  {
+    double shortBy = -1e9;
+    int refused = 0;
+    for (const double stop : {3.0, 10.0, 15.0, 21.0, 60.0, 120.0, 130.0, 140.0, 150.0})
+      for (const double cutoff : {900.0, 6882.0, 12196.0, 17979.0})
+        for (const double transition : {553.0, 910.0, 2486.0}) {
+          sonore::FirFilterT<double> f;
+          if (f.designLowpassToSpec(cutoff, kRate, transition, stop) == 0) {
+            ++refused;
+            continue;
+          }
+          const sonore::firdetail::DesignBand band{(cutoff + 0.5 * transition) / kRate, 0.5, 0.0, 1.0};
+          const double peak = sonore::firdetail::peakWeightedError(f.coefficients(), &band, 1);
+          shortBy = std::fmax(shortBy, 20.0 * std::log10(peak) + stop);
+        }
+    char line[160];
+    std::snprintf(line, sizeof(line), "a Kaiser lowpass rejects at least what was asked, 3 to 150 dB "
+                  "(at worst %.3f dB past it, %d refused)", shortBy, refused);
+    check(shortBy <= 0.0 && refused == 0, line);
+  }
+
   {
     FirFilter f;
     const size_t taps = f.designEquirippleLowpassToSpec(18000.0f, 20000.0f, (float) kRate, 0.1f, 80.0f);

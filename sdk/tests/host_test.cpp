@@ -303,15 +303,17 @@ int main(int argc, char** argv) {
     check(directFeatures.empty(), "…and doap:Project is not listed as what the plugin is");
   }
 
-  // An LV2 plugin with eight times the ports takes about eight times as long
-  // to read, not sixty-four. Each port's every property, and each preset's
+  // An LV2 plugin with thirty-two times the ports takes about thirty-two times
+  // as long to read, not a thousand. Each port's every property, and each preset's
   // every port, was found by reading every triple of its document: a plugin
   // of 256 parameters and 16 presets took 180 ms per instance to load, and a
   // session of fifty of them nine seconds. A bundle of 48 ports and one of
-  // 384, each with 8 presets setting every port, and no binary, so the load
-  // ends once the Turtle is read: the larger took 30-48 times as long as the
-  // smaller before, and takes 6-8 times now. Timed against each other, best
-  // of three, so a loaded machine slows both.
+  // 1536, each with 8 presets setting every port, and no binary, so the load
+  // ends once the Turtle is read: the larger took 620 times as long as the
+  // smaller before, and takes about 45 now. The sizes are that far apart, and
+  // the bound between, because the smaller fits a core's own cache and the
+  // larger does not: with another program filling the shared one, linear work
+  // on 384 ports measured 21 times that on 48, and passed for quadratic.
   {
     auto writeWide = [](const char* leaf, int ports) {
       const std::string dir = sonoretest::tempPath(leaf);
@@ -358,14 +360,14 @@ int main(int argc, char** argv) {
       return loaded ? 1e300 : spent;
     };
     const std::string smallBundle = writeWide("wide48.lv2", 48);
-    const std::string largeBundle = writeWide("wide384.lv2", 384);
+    const std::string largeBundle = writeWide("wide1536.lv2", 1536);
     double small = 1e300, large = 1e300;
     for (int k = 0; k < 5; ++k) {
       small = (std::min)(small, timeLoad(smallBundle));
       large = (std::min)(large, timeLoad(largeBundle));
     }
-    std::printf("       LV2 load on the CPU, 384 ports against 48: %.1fx\n", large / small);
-    check(small < 1e300 && large < 16.0 * small,
+    std::printf("       LV2 load on the CPU, 1536 ports against 48: %.1fx\n", large / small);
+    check(small < 1e300 && large < 250.0 * small,
           "an LV2 bundle's load grows with its size, not with its size squared");
   }
 

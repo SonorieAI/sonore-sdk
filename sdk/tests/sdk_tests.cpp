@@ -31494,6 +31494,39 @@ static void testMetering() {
     checkNear(meter.range(), 10.0, 1.5, "two passages 10 LU apart give a loudness range of ~10 LU");
   }
 
+  // Over a short clip, the readings Tech 3342 picks: number round((n - 1) p)
+  // of the sorted list. 4.9 s, 24 dB louder from 3.1 s on, gives twenty
+  // short-term readings, two of them before the step: the tenth percentile
+  // is the third reading, and taken as the second it was 9.7 LU out. The
+  // expected spread is from the same readings, kept here.
+  {
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.numChannels = 1;
+    sonore::LoudnessMeter<1> meter;
+    meter.prepare(spec);
+    std::vector<float> readings;
+    const int hop = (int) (sr * 0.1);
+    for (int block = 0; block < 49; ++block) {
+      const double level = block < 31 ? 0.001 : 0.001 * std::pow(10.0, 24.0 / 20.0);
+      for (int i = 0; i < hop; ++i) {
+        const float v = (float) (level * std::sin(2.0 * kTestPi * 997.0 * (block * hop + i) / sr));
+        meter.process(&v);
+      }
+      if (block >= 29) readings.push_back(meter.shortTerm());
+    }
+    double power = 0.0;
+    for (float r : readings) power += std::pow(10.0, r / 10.0);
+    const double gate = (std::max)(-70.0, 10.0 * std::log10(power / (double) readings.size()) - 20.0);
+    std::vector<float> kept;
+    for (float r : readings)
+      if (r >= gate) kept.push_back(r);
+    std::sort(kept.begin(), kept.end());
+    const double n = (double) kept.size() - 1.0;
+    const double expected = kept[(size_t) std::floor(n * 0.95 + 0.5)] - kept[(size_t) std::floor(n * 0.10 + 0.5)];
+    checkNear(meter.range(), expected, 0.11, "a five second clip's loudness range is the readings Tech 3342 picks");
+  }
+
   // One infinite sample in EBU 3341's first case. Its power went into the
   // 100 ms block whole: momentary read +inf LUFS for 400 ms and short-term
   // for 3 s, and each of those blocks was booked into the histograms through

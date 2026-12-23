@@ -294,8 +294,12 @@ public:
     count = 0;
     for (int i = from; i < kBins; ++i) count += rangeHist_[i];
     if (count < 2) return 0.0f;
-    // Percentiles by walking the counts.
-    const double p10 = (double) count * 0.10, p95 = (double) count * 0.95;
+    // Percentiles by walking the counts, to the reading Tech 3342's own code
+    // picks: number round((n - 1) p) of the sorted list, counted from 0. Read
+    // as the first to reach n p, it was one reading low: nothing over a
+    // programme, up to 2 LU over the twenty readings of a five second clip.
+    const double p10 = std::floor((double) (count - 1) * 0.10 + 0.5) + 1.0;
+    const double p95 = std::floor((double) (count - 1) * 0.95 + 0.5) + 1.0;
     double seen = 0.0;
     float lo = kSilence, hi = kSilence;
     bool haveLo = false;

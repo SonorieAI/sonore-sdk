@@ -5082,6 +5082,7 @@ public:
                       bool top, InspectBudget& budget);
   std::string join(const JsVar& arrayValue, const std::string& separator);
   JsVar parseJson(const std::string& text);
+  JsVar reviveJson(const JsVar& holder, const std::string& key, const JsVar& value, const JsVar& reviver);
   bool stringifyJson(const JsVar& value, const JsVar& replacer, const std::string& indent,
                      std::string& out);
   double random() {
@@ -5546,6 +5547,39 @@ private:
     return true;
   }
 };
+
+/** JSON.parse's second argument: called for every value of the parsed text,
+ *  the innermost first, for what to put in its place; undefined leaves a
+ *  member out. An element it leaves out stays, undefined: there are no holes
+ *  in these arrays. It was accepted and never called, so a script that
+ *  converted as it parsed got the unconverted data and no word of it. */
+inline JsVar Interp::reviveJson(const JsVar& holder, const std::string& key, const JsVar& value,
+                                const JsVar& reviver) {
+  checkStack();
+  if (value.isArray()) {
+    ArrayObject* a = static_cast<ArrayObject*>(Access::obj(value));
+    const size_t n = a->elements.size();
+    for (size_t i = 0; i < n; ++i) {
+      // Read each time: the reviver is handed the array and may shorten it.
+      const JsVar element = i < a->elements.size() ? a->elements[i] : JsVar();
+      const JsVar revived = reviveJson(value, std::to_string(i), element, reviver);
+      if (i < a->elements.size() || !revived.isUndefined()) setElement(a, (uint32_t) i, revived);
+    }
+  } else if (Access::kind(value) == Kind::Object) {
+    DynamicObject* o = Access::obj(value);
+    for (const std::string& k : o->keysInOrder(true)) {
+      const DynamicObject::Property* p = o->find(k);
+      const JsVar member = p ? p->value : JsVar();
+      const JsVar revived = reviveJson(value, k, member, reviver);
+      if (revived.isUndefined())
+        o->removeProperty(k);
+      else
+        o->put(k, revived, DynamicObject::kEnumerable);
+    }
+  }
+  JsVar argv[2] = {str(key), value};
+  return call(reviver, holder, argv, 2);
+}
 
 inline bool Interp::stringifyJson(const JsVar& value, const JsVar& replacer,
                                   const std::string& indent, std::string& out) {
@@ -6071,7 +6105,11 @@ inline void Interp::installGlobalBuiltins(Interp& I) {
   // JSON.
   auto json = I.newObject();
   I.method(json, "parse", 2, [](Interp& I, const JsVar&, const Args& a) {
-    return I.parseJson(I.toText(a[0]));
+    const JsVar value = I.parseJson(I.toText(a[0]));
+    if (!a[1].isFunction()) return value;
+    const JsVar holder = Access::fromObject(I.newObject());
+    Access::obj(holder)->put("", value, DynamicObject::kEnumerable);
+    return I.reviveJson(holder, "", value, a[1]);
   });
   I.method(json, "stringify", 3, [](Interp& I, const JsVar&, const Args& a) {
     std::string indent;
@@ -6161,8 +6199,8 @@ inline void Interp::installObjectBuiltins(Interp& I) {
         I.ensureRoom(key.size() + sizeof(DynamicObject::Property) + 64);
         o->setProperty(key, I.getIndex(e, JsVar(1)));
       }
-    } else if (!a[0].isVoid()) {
-      I.throwType(I.toText(a[0]) + " is not iterable");
+    } else if (!a[0].isString() || Access::str(a[0])->units > 0) {
+      I.throwType(I.toText(a[0]) + (a[0].isString() ? " has no entry objects" : " is not iterable"));
     }
     return Access::fromObject(o);
   });
