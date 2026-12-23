@@ -39,6 +39,7 @@ Everything since the last release, newest work included. Short hashes point at t
 
 #### Sound
 
+- The example reverb is the same room at every sample rate. Its convolver held half a second at 48 kHz only, so at 96 kHz the end of the room was cut off and at 192 most of it was, and the built-in room was made of noise at the session's own rate, which at the high ones is mostly above hearing. It holds the half second at 192 kHz now, and the room is made at 48 and converted, as a file is; at 48 kHz it sounds as it did. An instance is about 2.5 MB larger. A plugin copied from the example has the same cut: size a `Convolver` for the highest rate, or check what `loadImpulse()` returns.
 - `KarplusStrong` is as bright at any sample rate as at 48 kHz, to within 2.5 dB (the top was up to 9 dB apart), and a low string is no longer taken for spent early above it. 48 kHz is as it was.
 - `PitchShifter` turned back to no shift goes over to one read in 20 ms; its two heads stood still wherever they were, a comb filter for as long as the knob stayed there. A shift of a cent is a cent: it was 15 % short.
 - `GrainEngine`: a grain of a loaded sample starts where all of it fits. One near the end ran on into the beginning, a click in the middle of the grain.
@@ -157,6 +158,9 @@ Numerics
 
 #### Host-visible behaviour
 
+- How fast a key was let go reaches the DSP in CLAP and VST3, as the note-off's velocity: it was always 0 there, where LV2 and AU pass on what the keyboard sent. The hosting side sends it and hears it too. `MidiMessage::noteOff()` takes it as a third argument.
+- A CLAP host's remote-controls pages leave out what no knob can turn, a read-only parameter (a meter), and what is hidden. Each had a knob, and a group of meters a page of them.
+- A VST3 plugin is reset when its host stops it (`setProcessing(false)`), as a CLAP is by `reset()` and an AU by Reset: that is the only way VST3 has of saying it, and it was ignored, so a song played again began inside the last one's tail, with any note held at the stop still sounding. The DSP's own `reset()` is called where it has one, on whichever thread the host stops from, and `prepare()` where it has not. Only a plugin that has played since it was last made ready is reset.
 - A slider taken out of the window, or an editor closed, in the middle of a drag tells the host the drag is over. It never did, and a host keeps such a parameter latched and plays none of its automation. A key held on a `GenericEditor`'s keyboard is let go of the same way.
 - A `ValueBox` nobody typed in enters nothing. Opening one over 2304.7 Hz and leaving it wrote 2.30 kHz, and an edit into the undo history.
 - The arrow keys and the wheel move a parameter with steps by a step. A hundredth of the way to the next of five positions snapped back to where it was.
@@ -517,6 +521,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Formats and wrappers (all formats)
 
+- Bypass pressed while the DSP is in the middle of a block, which a VST3 host's main thread can do, waits for the next. The fade began there and then, into a ring no input had been put in: up to a block of whatever it last held was mixed in.
+- A note struck a hair over full velocity (1.01, by a host's own arithmetic) is played at full velocity. It wrapped round to a velocity of none, which is a note-off.
 - A factory preset never writes past the parameter arrays. A release build loads a descriptor that declares more parameters than `SONORE_NUM_PARAMS`, and loading any of its presets overflowed a stack array: in CLAP's preset discovery and the preset bar, in all three VST3 program-change paths, and in AU's preset paths. All of them go through the bounded `clapwrap::factoryPresetValues`, which refuses such a preset as a stale one is refused. (4272168, ad64150)
 - A preset loaded from the web page reaches a block whole, in VST3 and AU. The values went in one at a time and were queued again for the audio thread, so blocks ran on half of one preset and half of the other: 429,561 of 2.42 million blocks in the probe. (09fd218, ad64150)
 - The first block after activation never runs on a parameter set torn between two sessions by a state loading beside it; under load it did about once in 800,000 blocks. (71a3226)
@@ -547,6 +553,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### VST3
 
+- When more than 128 notes with ids sound at once, the oldest is the one no longer known by its id. It was the newest but one, so per-note expression stopped reaching a note a moment after it was struck. The ids are forgotten when the host stops the plugin, with the notes.
+- Text with no number in it, typed for a MIDI controller, is refused. It was taken as 0.
 - A controller, pitch bend or pressure point that is not a number is passed over. It was clamped, which keeps it, and converted, which is undefined: the wheel went all the way down.
 - Round 31:
   - Every point of a MIDI controller's parameter queue reaches the DSP; only the last one did, so a sustain pedal lifted and pressed again within a block arrived as down only and held notes rang on. A block cut into pieces gives each piece its own points. (a1f0505)
@@ -1043,6 +1051,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Host (`host.h`, graph, plugin cache)
 
+- A hosted VST3 plugin hears each controller, wheel and pressure message where it was played. They all went at the start of the block, so a pedal lifted late in a block let go of a note struck before it was lifted, and one song was another performance at another block size.
+- An LV2 plugin that reports a latency starts from rest. The silent sample run in `prepare()` to learn the latency left its filters and smoothers one sample along, so the first time through a project was not the second.
 - `HostedPlugin::setEditorSize()` lets the caller resize a plugin's editor -- its window dragged larger -- through each format's own way: CLAP's `can_resize`/`adjust_size`/`set_size`, VST3's `canResize`/`checkSizeConstraint`/`onSize`, LV2's `ui:resize`. A host could only follow an editor's own resizing before. It is a virtual with a default that answers false, so a `HostedPlugin` written outside the SDK still compiles. (1f7d244, ac72723)
 - An LV2 `reset()` or `release()` is not beside a state restore or the worker's job: deactivate and activate are LV2's instantiation class, beside nothing else on the instance. A reset is applied at the start of the next block that has the instance with no job under way, as CLAP's is, and a release waits for the worker. A test resetting every 50 blocks during 40 restores counted 37,523 overlaps; now none. (01c13dc)
 - A VST3 plugin's controller state is saved with the session: `IEditController::getState` beside the component's, given back through `setState` after it, as the reference does. An editor's tab or zoom kept in the controller came back at its defaults. The blob is framed only when the controller has something to save, so plugins without controller state, every plugin built with this SDK among them, save exactly what they did, and every session saved before still loads. (17d47de)
@@ -1129,6 +1139,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Examples
 
+- The reverb's first block plays at the Output control's level, and a reset starts the synth's vibrato over, so the same song twice is the same sound twice.
 - Round 29, the synth and the sampler:
   - A host's reset silences their voices. Neither has its own `reset()`, so the wrapper calls `prepare()`, which left every voice sounding: two seconds after a CLAP reset the synth still put out 0.13 and the sampler 0.50. (a0a4d8e)
   - The first block after `prepare()` plays at the Level control's level. `prepare()` also runs on a reset and on the switch to offline rendering, and set the level to a fixed 0.3 or 1.0 before gliding: a bounce starting on a note at -40 dB began 25 to 55 times too loud. (c5e5eb4)

@@ -1258,8 +1258,6 @@ private:
    * sends the Drop.
    */
   void handleXdnd(const ::XClientMessageEvent& msg) {
-    const x11::XlibApi& x = x11::xlib();
-
     if (msg.message_type == xdnd_.enter) {
       endDrag(); // one whose end never came
       dragSource_ = (::Window) msg.data.l[0];

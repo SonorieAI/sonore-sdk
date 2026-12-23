@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -37,9 +38,10 @@ static std::vector<double> g_blockBeats; // and the song position it started at
 static size_t g_offset = 0;              // where in the host's block this one starts
 static float g_counter = 0.0f;
 static sonore::TransportInfo g_transport;
+static int g_prepares = 0;
 
 struct SonoreDsp {
-  void prepare(const sonore::ProcessSpec&) {}
+  void prepare(const sonore::ProcessSpec&) { ++g_prepares; }
   void setTransport(const sonore::TransportInfo& t) { g_transport = t; }
   void process(sonore::ProcessContext& ctx, const float* params) {
     for (const auto& e : ctx.midi)
@@ -344,6 +346,35 @@ int main() {
     trail = controllerTrail(0xB0, 64);
     line = "...and through a 200-frame block cut into pieces, each message once (" + trail + ")";
     check(trail == "0@30 127@100 0@130 127@131", line.c_str());
+
+    // A point that is not a number is no position: clamping keeps it, and the
+    // integer it was turned into was the wheel all the way down.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    g_points = {{5, 1.0}, {6, nan}, {7, 0.0}};
+    g_queueId = sustain;
+    run(64);
+    trail = controllerTrail(0xB0, 64);
+    line = "a controller's point that is not a number is passed over (" + trail + ")";
+    check(trail == "127@5 0@7", line.c_str());
+    g_points = {{5, nan}};
+    g_queueId = sonore::vst3::midiCcParamId(0, Steinberg_Vst_ControllerNumbers_kPitchBend);
+    run(64);
+    bool bent = false;
+    for (const Received& r : g_received) bent = bent || (r.status & 0xF0) == 0xE0;
+    check(!bent, "...and the pitch wheel stays where it was");
+  }
+
+  // Stopping is VST3's only way to say "start over", and it went unheard: the
+  // next song began inside the last one's tail, with its notes still held.
+  {
+    int before = g_prepares;
+    g_processor->lpVtbl->setProcessing(g_processor, 0);
+    check(g_prepares == before + 1, "a DSP that has played is reset when the host stops it");
+    before = g_prepares;
+    g_processor->lpVtbl->setProcessing(g_processor, 1);
+    g_processor->lpVtbl->setProcessing(g_processor, 0);
+    g_processor->lpVtbl->setProcessing(g_processor, 1);
+    check(g_prepares == before, "...and not again before it has played any more");
   }
 
   // Four output channels for a stereo instrument: the two it does not write

@@ -73,6 +73,8 @@ function buildWasm(name, sourcePath, extraFlags = []) {
     // Nothing measured from the output can tell compression from a gain knob,
     // so the DSP reports it, and a DSP that does not reads 0.
     "_sonore_gain_reduction",
+    // The studio's timeline.
+    "_sonore_set_transport",
   ];
   // The pooled entry points, only when the build asked for slots. Exporting
   // them unconditionally would fail to link every ordinary plugin.
@@ -198,6 +200,20 @@ for (const [name, rel, kind] of [
   const defaults = [...source.matchAll(/\{"[\w]+",\s*"[^"]*",\s*"[^"]*",\s*([-\d.ef]+),\s*([-\d.ef]+),\s*([-\d.ef]+),/g)]
     .map((m) => parseFloat(m[3]));
   for (let i = 0; i < nParams; i++) mem[parPtr + i] = defaults[i] ?? 0;
+
+  // A timeline no song reaches: the bar such a position is in fits no number,
+  // and in WebAssembly the conversion can trap, which ends the instance.
+  let survived = true;
+  try {
+    for (const beats of [-1, NaN, Infinity, 1e300, 3e9]) {
+      ex.sonore_set_transport(120, beats, 1);
+      ex.sonore_process(frames);
+    }
+    ex.sonore_set_transport(120, 0, 1);
+  } catch {
+    survived = false;
+  }
+  check(survived, "a song position that is not one does not stop the module");
 
   if (isNoteEffect) {
     // Notes in, nothing out: an arpeggiator's product is MIDI, which the

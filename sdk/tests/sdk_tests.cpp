@@ -122,7 +122,6 @@
 #include <sonore/gfx/concertina.h>
 #include <sonore/gfx/resizer.h>
 #include <sonore/gfx/alert.h>
-#include <sonore/gfx/document_window.h>
 #include <sonore/gfx/side_panel.h>
 #include <sonore/gfx/group.h>
 #include <sonore/gfx/value_box.h>
@@ -42564,9 +42563,6 @@ static void testGoneWhileHeld() {
   using Rect = sonore::gfx::Rect; // MacTypes.h has a Rect and a Point as well
   using Point = sonore::gfx::Point;
 #endif
-#if defined(__APPLE__)
-  using Rect = sonore::gfx::Rect;
-#endif
   std::printf("\n[gfx what is destroyed while something holds it]\n");
   const auto key = [](int code) { KeyPress k; k.keyCode = code; return k; };
   { // The whole tree gone, from a button in it.
@@ -42626,29 +42622,14 @@ static void testGoneWhileHeld() {
               tabs.tabName(-1).empty(),
           "a tab keeps its name, and one that is not there has none");
   }
-  { // The same of a drawer, and of a window that owns what is in it.
+  { // The same of a drawer. (A window's own content: app_windows_test.cpp.)
     SidePanel drawer("Browser", 100.0f, true);
-    int deleted = 0;
-    struct Owned : Component {
-      int* gone;
-      explicit Owned(int* g) : gone(g) {}
-      ~Owned() override { ++*gone; }
-    };
     {
       Component content;
       drawer.setContent(&content);
     }
     drawer.setBounds({0, 0, 300, 200});
-    DocumentWindow window("Settings", Colour(30, 30, 30), 0, false);
-    window.setContentOwned(new Owned(&deleted), false);
-    window.clearContentComponent();
-    check(!drawer.content() && deleted == 1 && !window.getContentComponent(),
-          "a window deletes the content it owns, once");
-    Component* mine = new Owned(&deleted);
-    window.setContentOwned(mine, false);
-    delete mine;
-    window.setBounds({0, 0, 300, 200});
-    check(deleted == 2 && !window.getContentComponent(), "and does not delete what somebody else has");
+    check(!drawer.content(), "a drawer lets go of what is deleted under it");
   }
   { // One of its own.
     SelectedItemSet<std::string> set;

@@ -1546,12 +1546,13 @@ private:
       const auto* e = reinterpret_cast<const clap_event_note_t*>(header);
       const int channel = e->channel < 0 ? 0 : e->channel;
       if (header->type == CLAP_EVENT_NOTE_ON) {
-        int velocity = (int) (e->velocity * 127.0 + 0.5);
-        if (velocity < 1) velocity = 1;
-        self->produced_.addEvent(MidiMessage::noteOn(channel, e->key, velocity),
-                                 (int) header->time);
+        self->produced_.addEvent(
+            MidiMessage::noteOn(channel, e->key, MidiMessage::velocityFrom(e->velocity, 1)),
+            (int) header->time);
       } else {
-        self->produced_.addEvent(MidiMessage::noteOff(channel, e->key), (int) header->time);
+        self->produced_.addEvent(
+            MidiMessage::noteOff(channel, e->key, MidiMessage::velocityFrom(e->velocity)),
+            (int) header->time);
       }
       return true;
     }
@@ -2141,9 +2142,15 @@ inline void withVst3Factory(const std::string& path, OnClass&& onClass) {
  *  offsets inside it. Kept in a vector reserved before processing, so a
  *  block's automation allocates nothing. */
 struct ParamQueue {
+  struct Point {
+    Steinberg_int32 offset = 0;
+    double value = 0.0;
+  };
   Steinberg_Vst_IParamValueQueueVtbl* lpVtbl = nullptr;
   Steinberg_Vst_ParamID id = 0;
-  double value = 0.0;
+  double value = 0.0;            // the one point, at the start of the block...
+  const Point* points = nullptr; // ...or these, when there are any
+  Steinberg_int32 count = 0;
 };
 
 inline Steinberg_tresult SMTG_STDMETHODCALLTYPE hostQueryNoInterface(void*, const Steinberg_TUID,
@@ -2157,13 +2164,19 @@ inline Steinberg_uint32 SMTG_STDMETHODCALLTYPE hostReleaseStatic(void*) { return
 inline Steinberg_Vst_ParamID SMTG_STDMETHODCALLTYPE pqGetId(void* self) {
   return static_cast<ParamQueue*>(self)->id;
 }
-inline Steinberg_int32 SMTG_STDMETHODCALLTYPE pqGetPointCount(void*) { return 1; }
+inline Steinberg_int32 SMTG_STDMETHODCALLTYPE pqGetPointCount(void* self) {
+  const auto* queue = static_cast<ParamQueue*>(self);
+  return queue->points ? queue->count : 1;
+}
 inline Steinberg_tresult SMTG_STDMETHODCALLTYPE pqGetPoint(void* self, Steinberg_int32 index,
                                                            Steinberg_int32* offset,
                                                            Steinberg_Vst_ParamValue* value) {
-  if (index != 0 || !offset || !value) return Steinberg_kResultFalse;
-  *offset = 0; // block-granular, like every other automation path in this SDK
-  *value = static_cast<ParamQueue*>(self)->value;
+  const auto* queue = static_cast<ParamQueue*>(self);
+  if (index < 0 || index >= pqGetPointCount(self) || !offset || !value) return Steinberg_kResultFalse;
+  // A parameter is block-granular, like every other automation path in this
+  // SDK; a MIDI controller is a message, heard where it was played.
+  *offset = queue->points ? queue->points[index].offset : 0;
+  *value = queue->points ? queue->points[index].value : queue->value;
   return Steinberg_kResultOk;
 }
 inline Steinberg_tresult SMTG_STDMETHODCALLTYPE pqAddPoint(void*, Steinberg_int32,
@@ -2681,15 +2694,15 @@ inline Steinberg_tresult SMTG_STDMETHODCALLTYPE elAddEvent(void* self,
   const int offset = e->sampleOffset < 0 ? 0 : e->sampleOffset;
   if (e->type == Steinberg_Vst_Event_EventTypes_kNoteOnEvent) {
     const auto& on = e->Steinberg_Vst_Event_noteOn;
-    int velocity = (int) (on.velocity * 127.0f + 0.5f);
-    if (velocity < 1) velocity = 1;
-    el->produced->addEvent(
-        MidiMessage::noteOn(on.channel < 0 ? 0 : on.channel, on.pitch, velocity), offset);
+    el->produced->addEvent(MidiMessage::noteOn(on.channel < 0 ? 0 : on.channel, on.pitch,
+                                               MidiMessage::velocityFrom(on.velocity, 1)),
+                           offset);
     return Steinberg_kResultOk;
   }
   if (e->type == Steinberg_Vst_Event_EventTypes_kNoteOffEvent) {
     const auto& off = e->Steinberg_Vst_Event_noteOff;
-    el->produced->addEvent(MidiMessage::noteOff(off.channel < 0 ? 0 : off.channel, off.pitch),
+    el->produced->addEvent(MidiMessage::noteOff(off.channel < 0 ? 0 : off.channel, off.pitch,
+                                                MidiMessage::velocityFrom(off.velocity)),
                            offset);
     return Steinberg_kResultOk;
   }
@@ -3293,6 +3306,10 @@ public:
     // controller messages translated out of this block's MIDI, so it is sized
     // for both. Sizing it for one would silently drop the other's tail.
     queues_.reserve(kMaxQueuedParams + (size_t) MidiBuffer::kMaxEvents);
+    if (midiMapping_) {
+      controllerMoves_.reserve((size_t) MidiBuffer::kMaxEvents);
+      controllerPoints_.resize((size_t) MidiBuffer::kMaxEvents);
+    }
     // Room for every parameter the controller has, hidden ones included, to
     // report a change in the same block -- a preset recalled on the audio
     // thread does exactly that. A LISTED parameter's newest value always
@@ -3810,6 +3827,14 @@ private:
   std::vector<Steinberg_Vst_Event> events_;
   MpscQueue<QueuedParam, kMaxQueuedParams> queued_;
   std::vector<ParamQueue> queues_;
+  /** This block's controller messages in the order they came, each with the
+   *  queue it belongs in, and then the same points gathered queue by queue. */
+  struct ControllerMove {
+    size_t queue = 0;
+    ParamQueue::Point point;
+  };
+  std::vector<ControllerMove> controllerMoves_;
+  std::vector<ParamQueue::Point> controllerPoints_;
   /** This block's output parameter changes, and the way they travel to
    *  drainParameterEdits(): the controller belongs to the main thread. */
   std::vector<OutParamQueue> outQueues_;
@@ -4022,6 +4047,7 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
         e.type = Steinberg_Vst_Event_EventTypes_kNoteOffEvent;
         e.Steinberg_Vst_Event_noteOff.channel = (Steinberg_int16) (m.getChannel() - 1);
         e.Steinberg_Vst_Event_noteOff.pitch = (Steinberg_int16) m.getNoteNumber();
+        e.Steinberg_Vst_Event_noteOff.velocity = m.getFloatVelocity();
         e.Steinberg_Vst_Event_noteOff.noteId = -1;
       } else {
         // Everything else -- CC, pitch bend, aftertouch -- is NOT an event in
@@ -4061,8 +4087,21 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       queues_.push_back(pq);
     }
   }
-  // The controller messages that have no event form.
+  // The controller messages that have no event form: one queue for each
+  // controller, however often it moves, and each move where it was played.
+  // They all went at the start of the block, a queue apiece: a pedal lifted
+  // late in a block let go of a note struck before it was lifted, and the same
+  // song was another performance at another block size.
+  //
+  // Which of two controllers moved first is only in their offsets. One that
+  // speaks twice on one sample, with another in between (two registered
+  // parameters, one after the other), therefore has the second a sample later,
+  // and nothing after it any earlier.
   if (midi && midiMapping_) {
+    const size_t firstController = queues_.size();
+    const int lastFrame = (int) frames - 1;
+    Steinberg_int32 earliest = 0;
+    controllerMoves_.clear();
     for (const auto& entry : *midi) {
       const MidiMessage& m = entry.getMessage();
       int controller = -1;
@@ -4080,17 +4119,47 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
         controller = Steinberg_Vst_ControllerNumbers_kCtrlProgramChange;
         normalised = m.getProgramChangeNumber() / 127.0;
       }
-      if (controller < 0 || queues_.size() >= queues_.capacity()) continue;
+      if (controller < 0 || controllerMoves_.size() >= controllerMoves_.capacity()) continue;
       Steinberg_Vst_ParamID id = 0;
       if (midiMapping_->lpVtbl->getMidiControllerAssignment(
               midiMapping_, 0, (Steinberg_int16) (m.getChannel() - 1),
               (Steinberg_Vst_CtrlNumber) controller, &id) != Steinberg_kResultOk)
         continue;
-      ParamQueue pq;
-      pq.lpVtbl = paramQueueVtbl();
-      pq.id = id;
-      pq.value = normalised;
-      queues_.push_back(pq);
+      size_t slot = firstController;
+      while (slot < queues_.size() && queues_[slot].id != id) ++slot;
+      if (slot == queues_.size()) {
+        if (queues_.size() >= queues_.capacity()) continue;
+        ParamQueue pq;
+        pq.lpVtbl = paramQueueVtbl();
+        pq.id = id;
+        queues_.push_back(pq);
+      }
+      const int at = entry.samplePosition;
+      earliest = (std::max)(earliest, (Steinberg_int32) (at < 0 ? 0 : (at > lastFrame ? lastFrame : at)));
+      if (queues_[slot].count > 0) {
+        size_t previous = controllerMoves_.size();
+        while (controllerMoves_[previous - 1].queue != slot) --previous;
+        earliest = (std::max)(earliest, controllerMoves_[previous - 1].point.offset + 1);
+      }
+      earliest = (std::min)(earliest, (Steinberg_int32) lastFrame);
+      ++queues_[slot].count;
+      ControllerMove move;
+      move.queue = slot;
+      move.point.offset = earliest;
+      move.point.value = normalised;
+      controllerMoves_.push_back(move);
+    }
+    // Every queue's points side by side: count them out, then deal them in.
+    ParamQueue::Point* room = controllerPoints_.data();
+    for (size_t slot = firstController; slot < queues_.size(); ++slot) {
+      queues_[slot].points = room;
+      room += queues_[slot].count;
+      queues_[slot].count = 0;
+    }
+    for (const ControllerMove& move : controllerMoves_) {
+      ParamQueue& queue = queues_[move.queue];
+      const size_t at = (size_t) (queue.points - controllerPoints_.data()) + (size_t) queue.count++;
+      controllerPoints_[at] = move.point;
     }
   }
 
@@ -5796,6 +5865,12 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
     // that tells its interface its state on the first run after activate()
     // counts it told.
     forwardToUi();
+    // And started over, because that was a sample of a song nobody has
+    // played: with every filter and every smoother one along, the first time
+    // through a project was not the second.
+    std::lock_guard<std::mutex> alone(workRunning_);
+    if (descriptor_->deactivate) descriptor_->deactivate(handle_);
+    if (descriptor_->activate) descriptor_->activate(handle_);
   }
   return true;
 }

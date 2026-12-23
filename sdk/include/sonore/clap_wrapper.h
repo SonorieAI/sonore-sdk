@@ -741,6 +741,7 @@ struct SharedFlag {
  *  main thread; bypassCapture() and bypassApply() then run on every block. */
 struct BypassState {
   SharedFlag engaged;   // what the host asked for, from whichever thread asked
+  bool now = false;     // and what that was when this block began (bypassCapture)
   float mix = 0.0f;     // crossfade position: 0 = processing, 1 = fully dry
   float step = 0.001f;  // per-sample ramp increment (~20 ms)
   uint32_t delay = 0;   // dry-path delay = reported DSP latency
@@ -778,10 +779,11 @@ struct BypassState {
       if (c < channels && n > 0) ring[c].assign(n, RingSample());
       else ring[c].clear();
     pos = 0;
-    mix = engaged ? 1.0f : 0.0f;
+    now = engaged;
+    mix = now ? 1.0f : 0.0f;
   }
 
-  bool idle() const { return !engaged && mix <= 0.0f; }
+  bool idle() const { return !now && mix <= 0.0f; }
 
   /** [audio-thread] The DSP's latency as it is now. LV2 and AU have no
    *  restart: a host reads the new latency while the plugin runs and
@@ -805,7 +807,10 @@ struct BypassState {
   }
 };
 
-/** Stash the dry input BEFORE the DSP runs (the wrappers process in place).
+/** Stash the dry input BEFORE the DSP runs (the wrappers process in place),
+ *  and settle whether this block is bypassed: once, here. A VST3 host presses
+ *  the button on its main thread, and pressed while the DSP ran it began the
+ *  fade against a ring nothing had been stashed in, whatever that last held.
  *  With zero latency this may be skipped while idle -- the block an engage
  *  arrives in still captures in time. With latency it runs every block, or
  *  the first `delay` samples after an engage would crossfade against stale
@@ -813,6 +818,7 @@ struct BypassState {
 template <typename Sample>
 inline void bypassCapture(BypassState& b, Sample* const* chans, uint32_t numChannels,
                           uint32_t frames) {
+  b.now = b.engaged;
   if (kDesc.isInstrument || b.ring[0].empty()) return;
   if (b.idle() && b.delay == 0) return;
   const size_t size = b.ring[0].size();
@@ -863,7 +869,7 @@ inline void bypassApply(BypassState& b, Sample* const* chans, uint32_t numChanne
     if (haveRing) b.pos = (uint32_t) ((b.pos + frames) % b.ring[0].size());
     return;
   }
-  const float target = b.engaged ? 1.0f : 0.0f;
+  const float target = b.now ? 1.0f : 0.0f;
   float mix = b.mix;
   if (kDesc.isInstrument || !haveRing) {
     for (uint32_t i = 0; i < frames; ++i) {
@@ -1477,8 +1483,7 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       const auto* e = eventAs<clap_event_note_t>(hdr);
       if (!e || e->key < 0) break;
       const int ch = e->channel < 0 ? 0 : e->channel;
-      const int vel = (int) (e->velocity * 127.0 + 0.5);
-      inst->midi.addEvent(MidiMessage::noteOn(ch, e->key, vel < 1 ? 1 : vel), time);
+      inst->midi.addEvent(MidiMessage::noteOn(ch, e->key, MidiMessage::velocityFrom(e->velocity, 1)), time);
       // Every note-on, named or not, so the DSP pairs each with its own.
       inst->noteIdsIn.add(time, e->key, ch, e->note_id);
       if (e->note_id >= 0) {
@@ -1549,7 +1554,7 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
           const int cc = hdr->type == CLAP_EVENT_NOTE_CHOKE ? 120 : 123;
           inst->midi.addEvent(MidiMessage::controlChange(ch, cc, 0), time);
         } else {
-          inst->midi.addEvent(MidiMessage::noteOff(ch, key), time);
+          inst->midi.addEvent(MidiMessage::noteOff(ch, key, MidiMessage::velocityFrom(e->velocity)), time);
         }
       }
       break;
@@ -2153,6 +2158,13 @@ inline int descriptorGroupOf(int index) {
   return index >= 0 && index < (int) of.size() ? of[(size_t) index] : -1;
 }
 
+/** Is there anything for a hardware knob to do with parameter `index`? Not
+ *  with a meter, and one the plugin hides has no name to put under it. Both
+ *  had a knob each, and a page of meters was a page of dead ones. */
+inline bool turnsOnAController(int index) {
+  return !kDesc.params[index].readOnly && !kDesc.params[index].hidden;
+}
+
 /** Which parameters belong on page `pageIndex`, and what to call it.
  *  Returns false when the page does not exist. */
 inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t* page) {
@@ -2187,13 +2199,13 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
     for (int g = 0; g < groups.count; ++g) {
       int inGroup = 0;
       for (int i = 0; i < kDesc.numParams; ++i)
-        if (descriptorGroupOf(i) == g) ++inGroup;
+        if (descriptorGroupOf(i) == g && turnsOnAController(i)) ++inGroup;
       const int pagesHere = (inGroup + CLAP_REMOTE_CONTROLS_COUNT - 1) / CLAP_REMOTE_CONTROLS_COUNT;
       for (int sub = 0; sub < pagesHere; ++sub) {
         if (page_ == pageIndex) {
           int n = 0, seen = 0;
           for (int i = 0; i < kDesc.numParams && n < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
-            if (descriptorGroupOf(i) != g) continue;
+            if (descriptorGroupOf(i) != g || !turnsOnAController(i)) continue;
             if (seen++ < sub * CLAP_REMOTE_CONTROLS_COUNT) continue;
             ids[n++] = i;
           }
@@ -2207,13 +2219,13 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
     // controller simply cannot reach them.
     int ungrouped = 0;
     for (int i = 0; i < kDesc.numParams; ++i)
-      if (descriptorGroupOf(i) < 0) ++ungrouped;
+      if (descriptorGroupOf(i) < 0 && turnsOnAController(i)) ++ungrouped;
     const int extra = (ungrouped + CLAP_REMOTE_CONTROLS_COUNT - 1) / CLAP_REMOTE_CONTROLS_COUNT;
     for (int sub = 0; sub < extra; ++sub) {
       if (page_ == pageIndex) {
         int n = 0, seen = 0;
         for (int i = 0; i < kDesc.numParams && n < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
-          if (descriptorGroupOf(i) >= 0) continue;
+          if (descriptorGroupOf(i) >= 0 || !turnsOnAController(i)) continue;
           if (seen++ < sub * CLAP_REMOTE_CONTROLS_COUNT) continue;
           ids[n++] = i;
         }
@@ -2226,13 +2238,17 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
   }
 
   // No groups: plain pages of eight, in declaration order.
-  const int total = kDesc.numParams;
+  int total = 0;
+  for (int i = 0; i < kDesc.numParams; ++i)
+    if (turnsOnAController(i)) ++total;
   const int pages = (total + CLAP_REMOTE_CONTROLS_COUNT - 1) / CLAP_REMOTE_CONTROLS_COUNT;
   if ((int) pageIndex >= pages) return false;
-  int n = 0;
-  for (int i = (int) pageIndex * CLAP_REMOTE_CONTROLS_COUNT;
-       i < total && n < CLAP_REMOTE_CONTROLS_COUNT; ++i)
+  int n = 0, seen = 0;
+  for (int i = 0; i < kDesc.numParams && n < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
+    if (!turnsOnAController(i)) continue;
+    if (seen++ < (int) pageIndex * CLAP_REMOTE_CONTROLS_COUNT) continue;
     ids[n++] = i;
+  }
   page_ = pageIndex;
   emit("", (int) pageIndex, pages, ids, n);
   return true;
@@ -3359,8 +3375,10 @@ inline void pluginDeactivate(const clap_plugin_t* plugin) { self(plugin)->activa
 inline bool pluginStartProcessing(const clap_plugin_t*) { return true; }
 inline void pluginStopProcessing(const clap_plugin_t*) {}
 
-inline void pluginReset(const clap_plugin_t* plugin) {
-  Instance* inst = self(plugin);
+/** Everything the plugin remembers of what it has played, gone; everything it
+ *  has been set to, kept. CLAP's reset(), and what VST3 says by stopping the
+ *  processing. */
+inline void resetInstance(Instance* inst) {
   discardEvents(inst);
   forgetHostNotes(inst);
   requeueWideMods(inst);
@@ -3370,13 +3388,16 @@ inline void pluginReset(const clap_plugin_t* plugin) {
   // test caught the difference as telemetry that drifted by a few percent for
   // several blocks after every reset, which is the sort of wrongness that
   // never quite looks like a bug.
-  inst->bypass.mix = inst->bypass.engaged ? 1.0f : 0.0f;
+  inst->bypass.now = inst->bypass.engaged;
+  inst->bypass.mix = inst->bypass.now ? 1.0f : 0.0f;
   inst->bypass.pos = 0;
   for (uint32_t c = 0; c < kMaxAudioChannels; ++c)
     for (BypassState::RingSample& v : inst->bypass.ring[c]) v = 0;
   // On the audio thread: the DSP's reset() if it has one, prepare() if not.
   resetDsp(inst);
 }
+
+inline void pluginReset(const clap_plugin_t* plugin) { resetInstance(self(plugin)); }
 
 /** constant_mask is an OUTPUT field on an output buffer: the plugin says
  *  which channels it left constant. The main port always said 0; the aux

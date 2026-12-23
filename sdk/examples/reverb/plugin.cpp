@@ -28,11 +28,12 @@
 #include <sonore/state_bag.h>
 #include <sonore/waveform.h>
 
-// 512-sample partitions, 48 of them: half a second of impulse at 48 kHz.
-// Longer would mean more memory per instance for a tail most sources never
-// reach; the partition size is the latency, so it is the other half of the
-// same trade.
-using RoomConvolver = sonore::Convolver<512, 48>;
+// 512-sample partitions, 192 of them: half a second of impulse at 192 kHz, and
+// two seconds at 48. There were 48 of them, which was half a second at 48 kHz
+// only: at 96 the end of the room was missing, and at 192 most of it was. Those
+// not in use cost memory and no work. The partition size is the latency, so it
+// is the other half of the same trade.
+using RoomConvolver = sonore::Convolver<512, 192>;
 
 struct SonoreDsp {
   /** The two convolvers, as ONE object the audio thread can be handed whole.
@@ -55,8 +56,7 @@ struct SonoreDsp {
    *  it goes into: loadInto() lets the samples go once the convolvers hold
    *  them as spectra, and keeps only the length. Held after that, they were
    *  the instance's third-largest buffer and read by nothing -- 0.45 s of
-   *  stereo at the session's rate, 691 KB at 192 kHz, of which the room
-   *  plays the first 24576 frames. */
+   *  stereo at the session's rate, 691 KB at 192 kHz. */
   sonore::ImpulseResponse impulse;
   size_t impulseLength = 0; // of the response the room was last loaded with
   sonore::WaveformPeaks peaks;
@@ -115,7 +115,6 @@ struct SonoreDsp {
     preDelayL.reset();
     preDelayR.reset();
     outSm.setup((float) spec.sampleRate, 12.0f);
-    outSm.snap(1.0f);
     preDelaySm.setup((float) spec.sampleRate, 60.0f);
     sendSm.setup((float) spec.sampleRate, 20.0f);
     snapControls = true;
@@ -132,15 +131,19 @@ struct SonoreDsp {
     preDelayL.reset();
     preDelayR.reset();
     mixer.reset();
-    outSm.snap(1.0f);
     snapControls = true;
   }
 
   /** A synthetic room: an early reflection pattern over an exponentially
    *  decaying noise tail. Not a recording of anywhere, but a real impulse
    *  response: it has a direct hit, discrete early reflections and a diffuse
-   *  tail, which is what makes the latency and tail numbers meaningful. */
-  void buildDemoImpulse(double rate) {
+   *  tail, which is what makes the latency and tail numbers meaningful.
+   *
+   *  Made at one rate and converted to the session's, like a file. Made at the
+   *  session's, it was another room at each: noise is as wide as the rate lets
+   *  it be, and at 192 kHz most of this was above what anybody hears. */
+  void buildDemoImpulse(double sessionRate) {
+    const double rate = 48000.0;
     const size_t length = (size_t) (rate * 0.45);
     std::vector<float> ir(length * 2, 0.0f); // stereo, interleaved
     uint32_t seed = 0x9E3779B9;
@@ -171,7 +174,8 @@ struct SonoreDsp {
       level *= 0.72f;
     }
 
-    impulse.loadFromSamples(ir.data(), length, 2, rate, rate, sonore::ImpulseNormalise::Energy);
+    impulse.loadFromSamples(ir.data(), length, 2, rate, sessionRate,
+                            sonore::ImpulseNormalise::Energy);
     impulsePath.clear();
   }
 
@@ -224,7 +228,7 @@ struct SonoreDsp {
   int tailSamples() const {
     const size_t maxPreDelay = (size_t) (0.200 * hostRate); // the control's top end
     // What the convolver plays, which is less than the impulse when the
-    // impulse is longer than it holds (past half a second at 48 kHz).
+    // impulse is longer than it holds (past two seconds at 48 kHz).
     const size_t played = impulseLength < RoomConvolver::maxImpulseLength()
                               ? impulseLength
                               : RoomConvolver::maxImpulseLength();
@@ -265,16 +269,17 @@ struct SonoreDsp {
     float* R = io.getNumChannels() > 1 ? io.getChannelPointer(1) : L;
 
     const float preDelayTarget = 1.0f + (float) (p[0] * 0.001 * hostRate); // milliseconds to samples
+    // Once per block: the control is constant across it, and the smoother
+    // does the ramp, so the dB-to-gain power need not run per sample.
+    const float outTarget = sonore::dbToGain(p[3]);
     if (snapControls) {
+      outSm.snap(outTarget);
       preDelaySm.snap(preDelayTarget);
       sendSm.snap(p[2]);
       snapControls = false;
     }
     mixer.setMix(p[1] * 0.01f);
 
-    // Once per block: the control is constant across it, and the smoother
-    // does the ramp, so the dB-to-gain power need not run per sample.
-    const float outTarget = sonore::dbToGain(p[3]);
     for (size_t i = 0; i < n; ++i) {
       const float dryL = L[i], dryR = R[i];
 

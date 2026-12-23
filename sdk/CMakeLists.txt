@@ -741,6 +741,16 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(instances_test PRIVATE sonore_sdk)
   sonore_enable_hosting(instances_test)
   add_test(NAME instances COMMAND instances_test "${SONORE_PLUGIN_DIR}")
+  # A song is the same sound in any block size, in either format, played again
+  # from the top and out of a saved project, and as loud at every sample rate.
+  add_executable(same_sound_test tests/same_sound_test.cpp)
+  target_link_libraries(same_sound_test PRIVATE sonore_sdk)
+  sonore_enable_hosting(same_sound_test)
+  foreach(_plugin Saturator Ducker Splitter Reverb Trim Synth Sampler Arp Showcase)
+    add_test(NAME same_sound_${_plugin} COMMAND same_sound_test
+             "${SONORE_PLUGIN_DIR}/Sonore${_plugin}.clap"
+             "${SONORE_PLUGIN_DIR}/Sonore${_plugin}VST3.vst3")
+  endforeach()
   # Every plugin built here, in every format, walked at random through every
   # order of calls the host allows: prepare and release at any rate, block
   # size and width, blocks with MIDI, resets, parameters, state, restarts.
@@ -869,6 +879,26 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(vst3_events_test PRIVATE sonore_sdk)
   target_include_directories(vst3_events_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME vst3_events COMMAND vst3_events_test)
+  # What VST3 promises a host that no example would show to be broken.
+  add_executable(vst3_contract_test tests/vst3_contract_test.cpp)
+  target_link_libraries(vst3_contract_test PRIVATE sonore_sdk)
+  target_include_directories(vst3_contract_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME vst3_contract COMMAND vst3_contract_test)
+  # What a player does, as each host says it and as the DSP hears it.
+  add_executable(midi_in_test tests/midi_in_test.cpp)
+  target_link_libraries(midi_in_test PRIVATE sonore_sdk)
+  target_include_directories(midi_in_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME midi_in COMMAND midi_in_test)
+  # The crossfade every format bypasses through, pressed at any moment.
+  add_executable(bypass_test tests/bypass_test.cpp)
+  target_link_libraries(bypass_test PRIVATE sonore_sdk)
+  add_test(NAME bypass COMMAND bypass_test)
+  # Which knobs of a hardware controller move what.
+  add_executable(remote_controls_test tests/remote_controls_test.cpp)
+  target_link_libraries(remote_controls_test PRIVATE sonore_sdk)
+  add_test(NAME remote_controls COMMAND remote_controls_test)
+  add_test(NAME remote_controls_groups COMMAND remote_controls_test groups)
   # A DSP that reports its own state changes, in both precisions.
   add_executable(vst3_dirty_test tests/vst3_dirty_test.cpp)
   target_link_libraries(vst3_dirty_test PRIVATE sonore_sdk Threads::Threads)
@@ -1306,6 +1336,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME lv2_midi_out COMMAND lv2_host_test
                                      $<TARGET_FILE_DIR:SonoreArpLV2>/SonoreArpLV2.lv2
                                      --expect-midi-out)
+  # And the same sound as the CLAP build of it.
+  foreach(_plugin Saturator Ducker Splitter Reverb Synth Sampler Arp Showcase)
+    add_test(NAME same_sound_lv2_${_plugin} COMMAND same_sound_test
+             "${SONORE_PLUGIN_DIR}/Sonore${_plugin}.clap"
+             "$<TARGET_FILE_DIR:Sonore${_plugin}LV2>/Sonore${_plugin}LV2.lv2")
+  endforeach()
   # The LV2 interface, embedded in a real window and driven by a real message
   # loop -- the same shape as the CLAP and VST3 GUI bridge tests.
   add_executable(lv2_ui_test tests/lv2_ui_test.cpp)

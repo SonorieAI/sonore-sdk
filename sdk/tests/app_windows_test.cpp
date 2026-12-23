@@ -1491,6 +1491,26 @@ static void testConsoleClose() {
   fs::remove(marker, ec);
 }
 
+/** What a window owns is deleted once, and not at all when somebody else has. */
+static void testOwnedContent() {
+  std::printf("\n[a window's own content]\n");
+  int deleted = 0;
+  struct Owned : Component {
+    int* gone;
+    explicit Owned(int* g) : gone(g) {}
+    ~Owned() override { ++*gone; }
+  };
+  DocumentWindow window("Settings", Colour(30, 30, 30), 0, false);
+  window.setContentOwned(new Owned(&deleted), false);
+  window.clearContentComponent();
+  check(deleted == 1 && !window.getContentComponent(), "a window deletes the content it owns, once");
+  Component* mine = new Owned(&deleted);
+  window.setContentOwned(mine, false);
+  delete mine;
+  window.setBounds({0, 0, 300, 200});
+  check(deleted == 2 && !window.getContentComponent(), "and does not delete what somebody else has");
+}
+
 int main(int argc, char** argv) {
   if (argc > 3 && std::strcmp(argv[1], "--app-child") == 0) {
     gMarker = argv[2];
@@ -1503,6 +1523,7 @@ int main(int argc, char** argv) {
   const auto start = Clock::now();
   MessageManager::getInstance();
   testDocumentWindow();
+  testOwnedContent();
   testMessageBoxes();
   testProgressWindow();
   testSplash();

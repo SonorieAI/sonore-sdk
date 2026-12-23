@@ -335,6 +335,19 @@ public:
   static MidiMessage noteOff(int channel, int note) {
     return MidiMessage(0x80 | (channel & 0x0f), note, 0);
   }
+  /** A note-off that says how fast the key came up, 0 to 127. */
+  static MidiMessage noteOff(int channel, int note, int releaseVelocity) {
+    return MidiMessage(0x80 | (channel & 0x0f), note, releaseVelocity);
+  }
+  /** A velocity a plugin format gives as 0 to 1, in MIDI's 0 to 127. Held to
+   *  that range and never under `least`: 1 for a note-on, where 0 is a
+   *  note-off. A data byte keeps seven bits, so a note a hair over full
+   *  velocity was one of none at all, which let the key go. */
+  static int velocityFrom(double velocity, int least = 0) {
+    if (!(velocity > 0.0)) return least; // and one that is not a number
+    const int v = velocity >= 1.0 ? 127 : (int) (velocity * 127.0 + 0.5);
+    return v < least ? least : v;
+  }
   /** A control change. `channel` is 0 to 15; `controller` and `value` are 0
    *  to 127. Controllers 120 to 127 are the channel mode messages (all sound
    *  off, all notes off and the rest). */

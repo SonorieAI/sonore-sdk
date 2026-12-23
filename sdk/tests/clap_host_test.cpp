@@ -1558,7 +1558,17 @@ int main(int argc, char** argv) {
       check(pages > 0, "…on at least one page");
       // Enough pages to hold everything: with eight slots each, fewer than
       // ceil(n/8) means something was dropped.
-      check(pages >= (nParams + 7) / 8, "…and enough of them to hold every control");
+      // A meter turns nothing and a hidden parameter is not shown: neither
+      // is a control, and neither gets a knob.
+      const auto turns = [&](uint32_t i) {
+        clap_param_info_t info{};
+        return params->get_info(plugin, i, &info) &&
+               (info.flags & (CLAP_PARAM_IS_READONLY | CLAP_PARAM_IS_HIDDEN)) == 0;
+      };
+      uint32_t controls = 0;
+      for (uint32_t i = 0; i < nParams; ++i)
+        if (turns(i)) ++controls;
+      check(pages >= (controls + 7) / 8, "…and enough of them to hold every control");
 
       std::vector<int> seen((size_t) nParams, 0);
       bool namesOk = true, idsOk = true;
@@ -1593,7 +1603,7 @@ int main(int argc, char** argv) {
       // spending one of eight knobs on it would waste a slot and put an
       // accidental mute under the user's hand.
       int missing = 0, duplicated = 0;
-      bool bypassOnAPage = false;
+      bool bypassOnAPage = false, deadKnob = false;
       for (size_t i = 0; i < seen.size(); ++i) {
         clap_param_info_t info{};
         const bool isBypass = params->get_info(plugin, (uint32_t) i, &info) &&
@@ -1602,10 +1612,15 @@ int main(int argc, char** argv) {
           if (seen[i] > 0) bypassOnAPage = true;
           continue;
         }
+        if (!turns((uint32_t) i)) {
+          if (seen[i] > 0) deadKnob = true;
+          continue;
+        }
         if (seen[i] == 0) ++missing;
         if (seen[i] > 1) ++duplicated;
       }
       check(!bypassOnAPage, "…the host's own bypass does not take one of the eight knobs");
+      check(!deadKnob, "…and neither does a meter or a parameter the plugin hides");
       std::printf("  ---- remote controls: %u pages, %d unreachable, %d duplicated ----\n",
                   (unsigned) pages, missing, duplicated);
       check(missing == 0, "…and no control is left unreachable from the hardware");

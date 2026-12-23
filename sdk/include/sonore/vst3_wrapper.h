@@ -573,23 +573,34 @@ struct Plugin {
     Steinberg_int32 id[kSize];
     Steinberg_int16 key[kSize];
     Steinberg_int16 channel[kSize];
-    NoteIdMap() {
-      for (int i = 0; i < kSize; ++i) { id[i] = -1; key[i] = 0; channel[i] = 0; }
+    uint32_t age[kSize]; // when it was struck, by a count of strikes
+    uint32_t strikes = 0;
+    NoteIdMap() { clear(); }
+    /** Every note forgotten: the host has stopped the plugin, and no note-off
+     *  is coming for what was down. */
+    void clear() {
+      for (int i = 0; i < kSize; ++i) { id[i] = -1; key[i] = 0; channel[i] = 0; age[i] = 0; }
+      strikes = 0;
     }
     void add(Steinberg_int32 nid, Steinberg_int16 k, Steinberg_int16 ch) {
       if (nid < 0) return; // a host that assigns no id cannot express per-note
-      int freeSlot = -1;
+      int freeSlot = -1, oldest = 0;
+      const uint32_t now = ++strikes;
       for (int i = 0; i < kSize; ++i) {
-        if (id[i] == nid) { key[i] = k; channel[i] = ch; return; }
+        if (id[i] == nid) { key[i] = k; channel[i] = ch; age[i] = now; return; }
         if (id[i] < 0 && freeSlot < 0) freeSlot = i;
+        if (now - age[i] > now - age[oldest]) oldest = i;
       }
       // Out of slots means 128 notes are sounding at once. Dropping the OLDEST
       // rather than refusing the newest matches how voice stealing behaves:
       // the note the player just pressed is the one they are listening to.
-      const int slot = freeSlot >= 0 ? freeSlot : 0;
+      // It was the first slot whatever was in it, which from the 130th note
+      // on was the one struck a moment before.
+      const int slot = freeSlot >= 0 ? freeSlot : oldest;
       id[slot] = nid;
       key[slot] = k;
       channel[slot] = ch;
+      age[slot] = now;
     }
     void remove(Steinberg_int32 nid) {
       if (nid < 0) return;
@@ -613,6 +624,9 @@ struct Plugin {
   double sampleRate = 48000.0;
   int32_t maxBlock = 512;
   bool active = false;
+  /** Has it played anything since it was last made ready? What a stop has to
+   *  forget (processorSetProcessing). */
+  bool played = false;
   /** Negotiated main-bus arrangement; sidechain stays mono/stereo. */
   Steinberg_Vst_SpeakerArrangement mainArr = 0;
   Steinberg_Vst_SpeakerArrangement scArr = 0;
@@ -957,6 +971,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE componentSetActive(void* self,
     // after it.
     clapwrap::discardEvents(&plugin->shared);
     clapwrap::prepareDsp(&plugin->shared); // the one place allocation is allowed
+    plugin->noteIds.clear();
+    plugin->played = false;
     // The host reads getLatencySamples after activating, so whatever the DSP
     // says now is what the host already knows. Unseeded, the first parameter
     // poll compared it with zero and sent restartComponent(kLatencyChanged)
@@ -1085,7 +1101,19 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorSetupProcessing(
   return Steinberg_kResultOk;
 }
 
-static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorSetProcessing(void*, Steinberg_TBool) {
+/** The only word VST3 has for "forget what you were playing": a host says it by
+ *  stopping the processing and starting it again. Ignored, the song started
+ *  over inside the last one's reverb, and a note held at the stop was held.
+ *  Only what has played since it was last made ready is reset: a host also
+ *  says this right after activating, when there is nothing to forget. */
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorSetProcessing(void* self,
+                                                                       Steinberg_TBool state) {
+  Plugin* plugin = ownerOfProcessor(self);
+  if (!state && plugin->active && plugin->played) {
+    clapwrap::resetInstance(&plugin->shared);
+    plugin->noteIds.clear();
+    plugin->played = false;
+  }
   return Steinberg_kResultOk;
 }
 
@@ -1371,8 +1399,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       const int offset = offsetInBlock(e.sampleOffset, frames);
       if (e.type == Steinberg_Vst_Event_EventTypes_kNoteOnEvent) {
         const auto& on = e.Steinberg_Vst_Event_noteOn;
-        int vel = (int) (on.velocity * 127.0f + 0.5f);
-        if (vel < 1) vel = 1;
+        const int vel = MidiMessage::velocityFrom(on.velocity, 1);
         plugin->shared.midi.addEvent(
             MidiMessage::noteOn(on.channel < 0 ? 0 : on.channel, on.pitch, vel), offset);
         plugin->noteIds.add(on.noteId, on.pitch, on.channel);
@@ -1408,7 +1435,9 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       } else if (e.type == Steinberg_Vst_Event_EventTypes_kNoteOffEvent) {
         const auto& off = e.Steinberg_Vst_Event_noteOff;
         plugin->shared.midi.addEvent(
-            MidiMessage::noteOff(off.channel < 0 ? 0 : off.channel, off.pitch), offset);
+            MidiMessage::noteOff(off.channel < 0 ? 0 : off.channel, off.pitch,
+                                 MidiMessage::velocityFrom(off.velocity)),
+            offset);
         plugin->noteIds.remove(off.noteId);
       } else if (e.type == Steinberg_Vst_Event_EventTypes_kPolyPressureEvent) {
         // Per-note pressure is a TYPED event in VST3, not raw MIDI. There was
@@ -1982,6 +2011,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
   Plugin* plugin = ownerOfProcessor(self);
   if (!data) return Steinberg_kInvalidArgument;
   const Steinberg_int32 frames = data->numSamples;
+  if (frames > 0) plugin->played = true;
   const auto most = (Steinberg_int32) plugin->shared.maxFrames;
   // Sample-accurate automation, where the descriptor asks for it: the block
   // is cut where a parameter moves, by the same slicing that keeps a piece
@@ -2327,6 +2357,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerGetParamStringByValue(
     void*, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue valueNormalized,
     Steinberg_Vst_String128 string) {
   if (!string) return Steinberg_kInvalidArgument;
+  if (valueNormalized != valueNormalized) valueNormalized = 0.0; // no value: shown as the lowest
   if (id == kBypassParamId && hasBypassParam()) {
     toString128(valueNormalized >= 0.5 ? "On" : "Off", string);
     return Steinberg_kResultOk;
@@ -2382,7 +2413,10 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerGetParamValueByString(
   }
   int channel = 0, cc = 0;
   if (midiParamSlot(id, &channel, &cc)) {
-    const double v = std::atof(text) / midiSpan(cc);
+    char* end = nullptr;
+    const double typed = std::strtod(text, &end);
+    if (end == text || typed != typed) return Steinberg_kResultFalse; // no number in it
+    const double v = typed / midiSpan(cc);
     *valueNormalized = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
     return Steinberg_kResultOk;
   }
