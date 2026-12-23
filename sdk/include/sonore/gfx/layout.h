@@ -614,8 +614,8 @@ public:
       // Never negative, as in a FlexBox: margins wider than their cell are a
       // control there is no room for.
       item.component->setBounds({x + item.margin.left, y + item.margin.top,
-                                 std::max(0.0f, w - item.margin.horizontal()),
-                                 std::max(0.0f, h - item.margin.vertical())});
+                                 (std::max)(0.0f, w - item.margin.horizontal()),
+                                 (std::max)(0.0f, h - item.margin.vertical())});
     }
   }
 

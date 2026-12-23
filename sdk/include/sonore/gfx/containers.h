@@ -245,7 +245,7 @@ public:
         moveSelection(selected_ <= 0 ? 0 : selected_ - 1);
         return true;
       case KeyPress::Down:
-        moveSelection(selected_ < 0 ? 0 : std::min(count - 1, selected_ + 1));
+        moveSelection(selected_ < 0 ? 0 : (std::min)(count - 1, selected_ + 1));
         return true;
       case KeyPress::Home:
         moveSelection(0);
@@ -258,8 +258,8 @@ public:
         const int page = (int) (localBounds().h / rowHeight_);
         const int step = page > 1 ? page - 1 : 1; // one row of overlap keeps the place
         // Stopping at the first row: a row above it means none selected.
-        moveSelection(std::min(
-            count - 1, std::max(0, selected_ + (key.keyCode == KeyPress::PageUp ? -step : step))));
+        moveSelection((std::min)(
+            count - 1, (std::max)(0, selected_ + (key.keyCode == KeyPress::PageUp ? -step : step))));
         return true;
       }
       case KeyPress::Return:

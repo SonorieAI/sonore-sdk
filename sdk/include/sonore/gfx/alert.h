@@ -186,9 +186,9 @@ public:
     // Wide enough for its buttons, and no larger than the editor: a panel taller
     // than that had its buttons below the bottom edge, and a question nobody can
     // answer with the mouse keeps the editor behind it for good.
-    const float wanted = std::max(b.w * 0.8f < kMaxWidth ? b.w * 0.8f : kMaxWidth, buttonsWidth());
-    const float w = std::min(wanted, b.w);
-    const float h = std::min(panelHeight(w), b.h);
+    const float wanted = (std::max)(b.w * 0.8f < kMaxWidth ? b.w * 0.8f : kMaxWidth, buttonsWidth());
+    const float w = (std::min)(wanted, b.w);
+    const float h = (std::min)(panelHeight(w), b.h);
     return {(b.w - w) * 0.5f, (b.h - h) * 0.5f, w, h};
   }
 

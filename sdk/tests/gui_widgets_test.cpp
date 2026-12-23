@@ -1474,6 +1474,8 @@ void testHiddenFocus() {
                 name.getText().c_str(), returns);
   check(!taken && name.getText() == "Pad" && returns == 0, msg);
   press(router, KeyPress::Tab);
+  check(router.focused() == &tabs, "Tab goes on to the strip, which the arrows turn the pages from");
+  press(router, KeyPress::Tab);
   check(router.focused() == &knob, "and Tab goes on from the page that is showing");
 }
 

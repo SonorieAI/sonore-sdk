@@ -892,6 +892,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 - macOS: Control and a click is the right button. Command and a click adds to a selection, as Control does elsewhere.
 - macOS: the pointer is an arrow again once it leaves the editor; a menu that its owner closes does not also report a click outside; an editor taken out of its window is not drawn until it is back in one; `setScale` does nothing, as documented; F13 and up type nothing.
 - A drop-down menu longer than the screen is as tall as the screen and scrolls, with the wheel, the arrows or the strips at its ends. It opens on the item that is ticked.
+- A project that includes `windows.h` without `NOMINMAX` before `gfx/audio_display.h` compiles.
 - A drop-down menu can be used from the keyboard: the arrows, Home, End, Return, Space and Escape. New: `PopupWindow::keyPressed` and `MouseRouter::onKeyFirst`, for an editor that shows menus of its own.
 - The generic editor's scroll bar comes and goes as sections open and close. It never changed, and what opened below the window's edge could not be reached.
 - Windows: a menu closes when something else takes the mouse or another program comes to the front, and for a right click outside it.

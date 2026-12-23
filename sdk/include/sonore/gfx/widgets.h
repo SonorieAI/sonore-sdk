@@ -562,7 +562,7 @@ private:
     if (!nextStep || target == value_) return target;
     const bool up = target > value_;
     const float step = nextStep(value_, up);
-    return up ? std::max(target, step) : std::min(target, step);
+    return up ? (std::max)(target, step) : (std::min)(target, step);
   }
 
   float valueFromPosition(Point p) const {

@@ -317,7 +317,7 @@ public:
     }
     if (key.is(KeyPress::Up)) {
       // Stopping at the first row: a row above it means none selected.
-      moveSelection(selected_ < 0 ? numRows_ - 1 : std::max(0, selected_ - 1));
+      moveSelection(selected_ < 0 ? numRows_ - 1 : (std::max)(0, selected_ - 1));
       return true;
     }
     if (key.is(KeyPress::Home)) {
@@ -333,7 +333,7 @@ public:
       return true;
     }
     if (key.is(KeyPress::PageUp)) {
-      moveSelection(std::max(0, selected_ - rowsPerPage()));
+      moveSelection((std::max)(0, selected_ - rowsPerPage()));
       return true;
     }
     if (key.is(KeyPress::Return) && selected_ >= 0) {
@@ -398,7 +398,7 @@ private:
   /** For the keys. At either end nothing more is selected, and a table that was
    *  scrolled away from it with the wheel still has to come back to it. */
   void moveSelection(int row) {
-    row = std::min(row, numRows_ - 1);
+    row = (std::min)(row, numRows_ - 1);
     if (row != selected_) {
       setSelectedRow(row);
       return;
