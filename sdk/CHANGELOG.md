@@ -539,6 +539,9 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### CLAP
 
+- Linux: the native editor asks the host for a timer as well as for its socket. With the socket alone nothing moved until the mouse did: a knob did not follow automation, a meter did not fall.
+- Linux: an editor given a second parent window without being closed gives back what the host was watching for the first.
+- A note from the on-screen keyboard asks a host that has stopped processing to start again.
 - Round 31:
   - A key's pressure sent as a note expression reaches the DSP as poly aftertouch, as VST3's does; it was dropped unless the plugin declared MPE. (7292a2f)
   - The native editor a web editor falls back to keeps the host's scale: at 200% it was twice the size `get_size` reported. (9c7a1da)
@@ -556,6 +559,9 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### VST3
 
+- A program change or bypass that is not a number is ignored. It loaded the first preset over everything that was set.
+- Linux: the native editor works. It never asked the host for its `IRunLoop`, so a window came up that answered neither the mouse nor automation. A host that offers no run loop is told there is no editor, as in CLAP.
+- A host that lets go of the plugin before its editor no longer leaves the editor's window behind.
 - On a Mac an editor stays its size in a host that sends a content scale: windows there are in points, and the factor made it twice as large. The call is refused. So is `set_scale` in CLAP.
 - A value typed for a MIDI controller or a note expression is read with a point or a comma, whatever the host's locale, and shown with a point. Text with no number in it is refused for a note expression too.
 - When more than 128 notes with ids sound at once, the oldest is the one no longer known by its id. It was the newest but one, so per-note expression stopped reaching a note a moment after it was struck. The ids are forgotten when the host stops the plugin, with the notes.
@@ -598,6 +604,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### LV2
 
+- A plugin file with a space, a `%` or a `#` in its name makes a bundle hosts can read. A parameter that is 0 or 1 is `lv2:toggled`, which hosts draw as a button. Version 1.0.150 no longer counts as newer than 1.1.0.
 - On a Mac an LV2 plugin exports its entry points and nothing else. Some fifty of libc++'s templates went with them, for another plugin in the host to be resolved against.
 - The interface offers `ui:resize`, so a host whose plugin window is dragged larger (REAPER, Ardour, jalv) can resize the page, within the plugin's editor limits; it stayed the size it opened at. The SDK's LV2 host offers the feature to the interfaces it loads and resizes them. (ac72723)
 - Round 31:
@@ -624,6 +631,10 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Standalone
 
+- Linux, JACK: the app connects to the sound card when a MIDI interface is listed before it. It asked for any input port, took the MIDI ones and was silent.
+- Linux, ALSA: a named device that opens and then refuses the format falls back to the default, for playing and for recording, as one that is not there does.
+- Monitoring an input works with large output blocks. The cushion before the first read did not know how much the output asks for, so blocks over 512 frames (PipeWire's go to 8192) came up short and crackled. Delay that built up while the output was away is dropped after half a second instead of staying.
+- A MIDI output on Linux and macOS turns off what it left sounding when it is closed, as the Windows one did.
 - Round 30:
   - The page is told which keys are held: `sonore.notes`, `isNoteDown` and `onNotes` never moved in the standalone, from a MIDI keyboard, a file or the page. (363feb0)
   - `PluginHostType` reports the standalone whatever its plugin is called; one named "Sonar Delay" was taken for SONAR, and "Reason Compressor", "Waveform Shaper" and "Resolver" likewise. (6929170)
@@ -907,6 +918,10 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- Linux: a page works as an editor in a host that is not a GTK program, which is most of them. Nobody ran GTK's loop there, and the window was never shown, so the editor stayed blank. The host's timer now runs it.
+- Linux: starting GTK inside a host no longer changes the host's locale, ends the process on an X error or on a Wayland session, or loads GTK 3 beside another GTK. A host that destroys its window before the editor is survived.
+- Linux: a page follows the scale the host gives the editor, and is loaded again if WebKit's process for it dies.
+- Linux: a file dialog or message box opened from the native editor starts GTK first. It crashed.
 - A component sent to the back with `moveChildToBack()` is redrawn, and so is what it had covered. A resize corner and a range slider are drawn as held when they are pressed, and a component that asks for its next frame while it paints gets one.
 - A `RangeSlider` thumb taken hold of off its middle stays where it is until it is moved; it jumped to the pointer.
 - An editor window may be closed, or the plugin's whole editor destroyed, by anything it is told: a click, a key, a drop, its own `onTick`, a menu's choice. The router was freed in the middle of the call that did it, on every platform. A `PopupWindow` may show the next menu, or be destroyed, from `onChosen`.
@@ -1071,6 +1086,18 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Host (`host.h`, graph, plugin cache)
 
+- A hosted CLAP plugin that ends a note by its id alone, or every note on a channel, or chokes one, ends those and no other. Whatever was left open was read as key 127 or channel 1, and a choke was dropped, so the notes went on in the next plugin. Its SysEx is passed on too.
+- macOS: a VST3 module is given its bundle when it starts. It was given null, and Steinberg's entry code then reports success without calling the plugin's `InitModule()`. A CLAP or VST3 bundle somebody renamed is found by what its Info.plist names.
+- A second instance of a VST3 plugin does not start its module again, nor does closing one stop it for the other.
+- Windows: a plugin that brings a DLL along in its own folder loads.
+- A preset shared by several CLAP plugins is listed for each of them; which ones got it depended on the order it named them in. Plugins built against the draft names of preset loading and preset discovery are asked by those.
+- LV2: a bundle whose files have spaces in their names or are in a folder of the bundle loads, and one described as an instrument only in its manifest is one. A plugin or interface that requires a feature this host does not have is not loaded, as the specification asks.
+- LV2: a sidechain, and any input or output outside the group a plugin calls its main, is not mixed up with the track's own channels. A mono track is heard on every input of an LV2 or LADSPA plugin, as in the other formats. NaN cannot be set as a control's value, and a stepped control lands on a step.
+- A plugin's path may end in a slash, and its extension be written in capitals.
+- Hosted CLAP and VST3 plugins keep the last value a parameter was set to, however many were set before a block. CLAP refused the 65th, which is where a slider dragged in a stopped project ended up; VST3 could lose the newest value when a block ran at the same moment.
+- A parameter set just before a state or a CLAP preset is loaded no longer lands on top of it.
+- A CLAP plugin that is not being processed hears the host's own parameter changes at the next `drainParameterEdits()`, so a project saved while stopped has them.
+- Linux: the host drives the editors it opens, from `idleEditor()`. It offered CLAP plugins neither timers nor descriptors and VST3 plugins no `IRunLoop`, so the editors of most would not open or did not respond.
 - LV2 plugins have their own ranges, defaults and presets in a program that has set a comma locale: 0.5 was read as 0.
 - LV2 bundles whose Turtle has names like `ui::idle` or `ui:a\,b`, or `PREFIX` and `BASE` without the `@`, can be hosted. All 72 Guitarix bundles were refused for the first.
 - A hosted VST3 plugin hears each controller, wheel and pressure message where it was played. They all went at the start of the block, so a pedal lifted late in a block let go of a note struck before it was lifted, and one song was another performance at another block size.

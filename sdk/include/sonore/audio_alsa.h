@@ -81,30 +81,12 @@ public:
     deviceName_ = (deviceIndex_ > 0 && (size_t) deviceIndex_ < devices.size())
                       ? devices[(size_t) deviceIndex_]
                       : devices[0];
-    if (open_(&pcm_, deviceName_.c_str(), 0 /* playback */, 0) < 0 || !pcm_) {
-      // A named device that is not there falls back to "default" rather than
-      // leaving the app silent.
-      deviceName_ = devices[0];
-      if (open_(&pcm_, deviceName_.c_str(), 0, 0) < 0 || !pcm_) {
-        error_ = "no ALSA playback device (is a sound server running?)";
-        return false;
-      }
-    }
-
-    // FLOAT_LE interleaved stereo at 48 kHz with ~40 ms of buffer. 48 kHz is a
-    // request, not an assumption: set_params negotiates, and the DSP is
-    // prepared at whatever the device actually granted.
-    constexpr int kFormatFloatLe = 14; // SND_PCM_FORMAT_FLOAT_LE
-    constexpr int kAccessRwInterleaved = 3; // SND_PCM_ACCESS_RW_INTERLEAVED
-    if (setParams_(pcm_, kFormatFloatLe, kAccessRwInterleaved, channels_, (unsigned) sampleRate_,
-                   1 /* allow resample */, 40000 /* usec */) < 0) {
-      error_ = "the device refused float stereo playback";
-      close_(pcm_);
-      pcm_ = nullptr;
-      return false;
-    }
-
-    return true;
+    // A named device that is not there, or that opens and then will not play
+    // this, falls back to "default" rather than leaving the app silent.
+    if (openDevice(deviceName_)) return true;
+    if (deviceName_ == devices[0]) return false;
+    deviceName_ = devices[0];
+    return openDevice(deviceName_);
   }
 
   /** True once since the device failed in a way recovery could not mend. */
@@ -132,6 +114,29 @@ public:
   }
 
 private:
+  bool openDevice(const std::string& name) {
+    pcm_ = nullptr;
+    if (open_(&pcm_, name.c_str(), 0 /* playback */, 0) < 0 || !pcm_) {
+      pcm_ = nullptr;
+      error_ = "no ALSA playback device (is a sound server running?)";
+      return false;
+    }
+    // FLOAT_LE interleaved stereo at 48 kHz with ~40 ms of buffer. 48 kHz is a
+    // request, not an assumption: set_params negotiates, and the DSP is
+    // prepared at whatever the device actually granted.
+    constexpr int kFormatFloatLe = 14; // SND_PCM_FORMAT_FLOAT_LE
+    constexpr int kAccessRwInterleaved = 3; // SND_PCM_ACCESS_RW_INTERLEAVED
+    if (setParams_(pcm_, kFormatFloatLe, kAccessRwInterleaved, channels_, (unsigned) sampleRate_,
+                   1 /* allow resample */, 40000 /* usec */) < 0) {
+      error_ = "the device refused float stereo playback";
+      close_(pcm_);
+      pcm_ = nullptr;
+      return false;
+    }
+    error_.clear(); // of a named device that refused before this one took it
+    return true;
+  }
+
   /** Frames per write. The buffer for them is sized in run(), before the
    *  thread exists, so the loop itself never allocates. */
   static constexpr uint32_t kBlock = 256;

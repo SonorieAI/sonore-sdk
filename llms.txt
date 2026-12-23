@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 286 headers, 844 public types.
+not have. 287 headers, 848 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -154,6 +154,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [fuzz.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/fuzz.h): the Fuzz Face, as its circuit
 - [granular.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/granular.h): a granular engine
 - [graph.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/graph.h): a graph of hosted plugins
+- [gtk_start.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gtk_start.h): starting GTK inside a program that is not a GTK program
 - [gui.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gui.h): the plugin's native interface
 - [hash.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/hash.h): SHA-256, MD5 and Whirlpool
 - [hilbert.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/hilbert.h): the analytic signal, and the frequency shifter built on it

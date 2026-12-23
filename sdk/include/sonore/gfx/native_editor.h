@@ -809,6 +809,14 @@ public:
     // being asked. Calling it anyway is what lets a wrapper have one path.
   }
 
+  /** pumpEvents() without the editor's clock, for a wrapper that has a timer
+   *  keeping that. */
+  void pumpInput() {
+#if defined(__linux__) && defined(SONORE_X11_HEADERS)
+    if (isOpen()) window_.processInput();
+#endif
+  }
+
   /** Open now, for a test that wants to look at one. */
   PopupWindow& popup() { return popup_; }
 

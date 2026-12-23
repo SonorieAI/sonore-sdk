@@ -10207,6 +10207,40 @@ static void testAudioInputRing() {
           "to if not, nowhere once it is gone");
   }
 
+  // An output that asks for far more than the cushion at once, which comes in
+  // small packets on another clock: all of it, after the cushion.
+  {
+    AudioRing ring;
+    ring.reset(256 * 8 + AudioRing::kLargestRead);
+    ring.setPrime(512);
+    std::vector<float> packet(256 * 2, 0.5f), l(8192), r(8192);
+    size_t due = 0, whole = 0;
+    for (int block = 0; block < 40; ++block) {
+      // The packets come a little early or late against the blocks.
+      for (due += 8192 + (size_t) ((block % 3) - 1) * 100; due >= 256; due -= 256) ring.write(packet.data(), 256);
+      ring.read(l.data(), r.data(), 8192);
+      whole += l[8191] == 0.5f;
+    }
+    check(whole >= 38 && ring.starvedFrames() == 0, "a block of 8192 is had whole from packets of 256");
+  }
+  // And what is only waiting is let go of, once: a reader that was away for
+  // 300 ms does not leave the player hearing themselves 300 ms late.
+  {
+    AudioRing ring;
+    ring.reset(256 * 8 + AudioRing::kLargestRead);
+    ring.setPrime(512);
+    std::vector<float> packet(256 * 2, 0.5f), l(256), r(256);
+    for (int i = 0; i < 56; ++i) ring.write(packet.data(), 256);
+    size_t late = 0;
+    for (int i = 0; i < 400; ++i) {
+      ring.write(packet.data(), 256);
+      ring.read(l.data(), r.data(), 256);
+      if (i == 50) late = ring.available();
+    }
+    check(late > 14000 && ring.available() <= 512 && ring.starvedFrames() == 0 && ring.droppedFrames() > 13000,
+          "a backlog nobody needs is dropped once, and playing goes on");
+  }
+
   // What the platform actually has. Empty is a normal answer on a machine
   // with no microphone; a name that is empty is not.
   {

@@ -82,27 +82,16 @@ public:
     deviceName_ = (deviceIndex > 0 && (size_t) deviceIndex < devices.size())
                       ? devices[(size_t) deviceIndex]
                       : devices[0];
-    constexpr int kStreamCapture = 1; // SND_PCM_STREAM_CAPTURE
-    if (open_(&pcm_, deviceName_.c_str(), kStreamCapture, 0) < 0 || !pcm_) {
-      deviceName_ = devices[0];
-      if (open_(&pcm_, deviceName_.c_str(), kStreamCapture, 0) < 0 || !pcm_) {
-        error_ = "no ALSA capture device (is a sound server running?)";
-        return false;
-      }
-    }
-
     sampleRate_ = wantedRate > 0.0 ? wantedRate : 48000.0;
-    constexpr int kFormatFloatLe = 14;      // SND_PCM_FORMAT_FLOAT_LE
-    constexpr int kAccessRwInterleaved = 3; // SND_PCM_ACCESS_RW_INTERLEAVED
-    if (setParams_(pcm_, kFormatFloatLe, kAccessRwInterleaved, 2, (unsigned) sampleRate_,
-                   1 /* allow resample */, 40000 /* usec */) < 0) {
-      error_ = "the device refused float stereo capture";
-      close_(pcm_);
-      pcm_ = nullptr;
-      return false;
+    // As the output: one that is not there, or opens and then refuses, falls
+    // back to the default.
+    if (!openDevice(deviceName_)) {
+      if (deviceName_ == devices[0]) return false;
+      deviceName_ = devices[0];
+      if (!openDevice(deviceName_)) return false;
     }
 
-    ring_.reset(kBlock * 8);
+    ring_.reset(kBlock * 8 + AudioRing::kLargestRead);
     // The cushion the WASAPI input has, for the same two clocks: the reader
     // waits for two blocks before its first read, and again after a short
     // one, rather than coming up short at start-up and wherever the phases
@@ -135,6 +124,27 @@ public:
 
 private:
   static constexpr uint32_t kBlock = 256;
+
+  bool openDevice(const std::string& name) {
+    constexpr int kStreamCapture = 1;       // SND_PCM_STREAM_CAPTURE
+    constexpr int kFormatFloatLe = 14;      // SND_PCM_FORMAT_FLOAT_LE
+    constexpr int kAccessRwInterleaved = 3; // SND_PCM_ACCESS_RW_INTERLEAVED
+    pcm_ = nullptr;
+    if (open_(&pcm_, name.c_str(), kStreamCapture, 0) < 0 || !pcm_) {
+      pcm_ = nullptr;
+      error_ = "no ALSA capture device (is a sound server running?)";
+      return false;
+    }
+    if (setParams_(pcm_, kFormatFloatLe, kAccessRwInterleaved, 2, (unsigned) sampleRate_,
+                   1 /* allow resample */, 40000 /* usec */) < 0) {
+      error_ = "the device refused float stereo capture";
+      close_(pcm_);
+      pcm_ = nullptr;
+      return false;
+    }
+    error_.clear();
+    return true;
+  }
 
   using OpenFn = int (*)(void**, const char*, int, int);
   using SetParamsFn = int (*)(void*, int, int, unsigned, unsigned, int, unsigned);

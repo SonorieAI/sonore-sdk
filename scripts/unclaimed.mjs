@@ -134,9 +134,9 @@ const NOT_A_CAPABILITY = new Set([
   // framing, system common sizes -- behind the "MIDI input" row.
   "StreamParser",
   "AudioComponentPlugInInstance", "ComponentIface", "ProcessorIface", "ControllerIface",
-  "ViewIface", "ViewScaleIface", "UnitInfoIface", "MidiMappingIface", "NoteExpressionIface",
+  "ViewIface", "ViewScaleIface", "ViewEventIface", "ViewTimerIface", "UnitInfoIface", "MidiMappingIface", "NoteExpressionIface",
   "InfoListenerIface", "ContextRequirementsIface", "ComponentHandler", "ComponentHandler2Face",
-  "PlugFrame",
+  "PlugFrame", "EditorLoop", "PendingParams",
   "ParameterChanges", "ParamQueue", "OutParameterChanges", "OutParamQueue", "EventList",
   "StateHeader", "BypassState",
   "Steinberg_IPlugView", "Steinberg_ViewRect", "Steinberg_Vst_Event",

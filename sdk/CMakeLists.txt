@@ -605,6 +605,41 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   foreach(_seed 1 2)
     add_test(NAME widget_monkey_${_seed} COMMAND widget_monkey_test ${_seed} $<IF:$<CONFIG:Debug>,5000,30000>)
   endforeach()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The sound card and the MIDI port, against stand-ins for the two libraries
+    # the SDK dlopens: what a real one cannot be asked for on demand.
+    foreach(_lib jack:0 asound:2)
+      string(REPLACE ":" ";" _lib "${_lib}")
+      list(GET _lib 0 _name)
+      list(GET _lib 1 _version)
+      add_library(fake_${_name} SHARED tests/linux_audio_fakes.cpp)
+      target_compile_features(fake_${_name} PRIVATE cxx_std_17)
+      set_target_properties(fake_${_name} PROPERTIES OUTPUT_NAME ${_name} SOVERSION ${_version}
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fakes")
+    endforeach()
+    add_executable(linux_audio_test tests/linux_audio_test.cpp)
+    target_link_libraries(linux_audio_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(linux_audio_test fake_jack fake_asound)
+    add_test(NAME linux_audio COMMAND linux_audio_test)
+    set_tests_properties(linux_audio PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakes")
+
+    # A plugin's window in a host's, on a real display server: they skip where
+    # there is none. X11 is linked by the tests, which are the host; the SDK
+    # opens it by itself.
+    find_package(X11)
+    if(X11_FOUND)
+      foreach(_test clap_x11_editor vst3_x11_editor host_x11_editor)
+        add_executable(${_test}_test tests/${_test}_test.cpp)
+        target_link_libraries(${_test}_test PRIVATE sonore_sdk ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+        target_include_directories(${_test}_test PRIVATE ${X11_X11_INCLUDE_PATH}
+          "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+      endforeach()
+      add_test(NAME clap_x11_editor COMMAND clap_x11_editor_test $<TARGET_FILE:SonoreSynth>)
+      add_test(NAME vst3_x11_editor COMMAND vst3_x11_editor_test $<TARGET_FILE:SonoreSynthVST3>)
+      add_test(NAME host_x11_editor COMMAND host_x11_editor_test $<TARGET_FILE_DIR:SonoreSynth>)
+    endif()
+  endif()
   add_executable(fuzz_gui_widgets tests/fuzz_gui_widgets.cpp)
   target_link_libraries(fuzz_gui_widgets PRIVATE sonore_sdk Threads::Threads)
   add_test(NAME fuzz_gui_widgets COMMAND fuzz_gui_widgets --steps $<IF:$<CONFIG:Debug>,2000,4000>)
@@ -815,6 +850,55 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(exports_test tests/exports_test.cpp)
   target_compile_features(exports_test PRIVATE cxx_std_17)
   add_test(NAME exported_symbols COMMAND exports_test "${SONORE_PLUGIN_DIR}")
+  # It looks in every folder, the one new_plugin is building in among them.
+  if(TEST new_plugin)
+    set_tests_properties(exported_symbols PROPERTIES DEPENDS new_plugin)
+  endif()
+
+  # A hosted plugin with its audio on one thread and its knobs on another.
+  add_executable(host_threads_test tests/host_threads_test.cpp)
+  target_link_libraries(host_threads_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(host_threads_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME host_threads COMMAND host_threads_test "${SONORE_PLUGIN_DIR}")
+
+  # Hosting a plugin that is not ours: one module for all three formats, written
+  # on the raw interfaces, that does what the specifications allow and ours do
+  # not. Not in the plugin folder, where the tests above would take it for one of
+  # ours.
+  add_library(stranger_plugin MODULE tests/stranger_plugin.cpp)
+  target_compile_features(stranger_plugin PRIVATE cxx_std_17)
+  set_target_properties(stranger_plugin PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stranger"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stranger")
+  target_include_directories(stranger_plugin PRIVATE
+    "${SONORE_SDK_DIR}/third_party/clap/include" "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_executable(host_stranger_test tests/host_stranger_test.cpp)
+  target_link_libraries(host_stranger_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(host_stranger_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_dependencies(host_stranger_test stranger_plugin)
+  set(_needy)
+  if(WIN32)
+    # One that brings a library along, in a folder this test is not run from.
+    add_library(companion SHARED tests/companion.cpp)
+    target_compile_definitions(companion PRIVATE SONORE_TEST_COMPANION)
+    add_library(needy_plugin MODULE tests/companion.cpp)
+    target_link_libraries(needy_plugin PRIVATE companion)
+    set_target_properties(companion needy_plugin PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/companion"
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/companion")
+    add_dependencies(host_stranger_test needy_plugin)
+    set(_needy $<TARGET_FILE:needy_plugin>)
+  endif()
+  add_test(NAME host_strangers COMMAND host_stranger_test $<TARGET_FILE:stranger_plugin> ${_needy})
+
+  # The text of an LV2 bundle, with awkward names in it.
+  add_executable(lv2_bundle_test tests/lv2_bundle_test.cpp)
+  target_link_libraries(lv2_bundle_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(lv2_bundle_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME lv2_bundle COMMAND lv2_bundle_test)
 
   # The editor opened and closed until a leak would show. WebView2's COM
   # objects leaked on every open once, found by reading; this measures the
@@ -1403,7 +1487,21 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 
   # The GUI probe's page drives a parameter on load, so this test fails unless
   # the ENTIRE bridge works: a silently blank webview passes every contract
-  # check but not this one. Windows only for now: it is the only backend.
+  # check but not this one. Windows here, and Linux below on an X server.
+  if(SONORE_GUI AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND X11_FOUND)
+    # In a folder of its own: the tests that scan are counting examples.
+    sonore_add_clap(SonoreWebProbe SOURCES examples/guiprobe/plugin.cpp)
+    sonore_add_vst3(SonoreWebProbeVST3 SOURCES examples/guiprobe/plugin.cpp)
+    set_target_properties(SonoreWebProbe SonoreWebProbeVST3 PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web"
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web")
+    add_executable(web_editor_x11_test tests/web_editor_x11_test.cpp)
+    target_link_libraries(web_editor_x11_test PRIVATE sonore_sdk ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+    target_include_directories(web_editor_x11_test PRIVATE ${X11_X11_INCLUDE_PATH}
+      "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+    add_test(NAME web_editor_x11 COMMAND web_editor_x11_test
+             $<TARGET_FILE:SonoreWebProbe> $<TARGET_FILE:SonoreWebProbeVST3>)
+  endif()
   if(SONORE_GUI AND WIN32)
     sonore_add_clap(SonoreGuiProbe SOURCES examples/guiprobe/plugin.cpp)
     add_test(NAME clap_gui_bridge
@@ -1531,7 +1629,10 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # alone they passed every time: RUN_SERIAL keeps ctest from starting
   # anything else beside them.
   foreach(_serial audio_sources gui_infra modules editor_soak lv2_ui_bridge wasapi_lost
-                  licence_overlay webview_page webview_fallback)
+                  licence_overlay webview_page webview_fallback
+                  # These share one X screen, and a window over another is in
+                  # its picture and takes its clicks.
+                  clap_x11_editor vst3_x11_editor host_x11_editor)
     if(TEST ${_serial})
       set_tests_properties(${_serial} PROPERTIES RUN_SERIAL TRUE)
     endif()

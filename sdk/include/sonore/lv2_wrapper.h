@@ -41,6 +41,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 
 #include "audio.h"
 #include "gui.h"
@@ -1243,6 +1244,23 @@ inline void writeTurtleIri(std::FILE* out, const char* text) {
   }
 }
 
+/** A file of the bundle as a reference inside <...>: a link has no spaces in it,
+ *  and "My Plugin.so" written as it is made a bundle no host could read. */
+inline std::string turtleFileName(const char* name) {
+  std::string link;
+  for (const char* p = name; p && *p; ++p) {
+    const unsigned char c = (unsigned char) *p;
+    if (c <= 0x20 || std::strchr("<>\"{}|^`\\%#?", c)) {
+      char hex[8];
+      std::snprintf(hex, sizeof(hex), "%%%02X", (unsigned) c);
+      link += hex;
+    } else {
+      link += (char) c;
+    }
+  }
+  return link;
+}
+
 /** LV2's own unit for a parameter's unit string -- the units extension's
  *  spelling of the ones the SDK uses (the AU wrapper maps the same set) -- or
  *  null for one it has no word for, which the TTL then declares itself. */
@@ -1437,7 +1455,10 @@ inline const char* lv2ClassFor(const PluginDescriptor& d) {
  *  stable public release, 0 or odd reads as pre-release/development to every
  *  host (and lv2lint flags it). Copying the product's semver digits verbatim
  *  would brand 1.0.1 unstable, so map monotonically onto the convention:
- *  doubling keeps ordering and keeps everything even. */
+ *  doubling keeps ordering and keeps everything even.
+ *
+ *  A million patches to a minor, because a host with two copies keeps the
+ *  higher: at a hundred, 1.0.150 was newer than 1.1.0. */
 inline void lv2VersionFromProduct(const char* version, int* outMinor, int* outMicro) {
   int maj = 0, min = 0, mic = 0;
   // Parsed by hand: sscanf is the one call in this file MSVC flags (C4996),
@@ -1450,8 +1471,9 @@ inline void lv2VersionFromProduct(const char* version, int* outMinor, int* outMi
       if (end && *end == '.') mic = (int) std::strtol(end + 1, &end, 10);
     }
   }
-  *outMinor = maj * 2;
-  *outMicro = (min * 100 + mic) * 2;
+  const auto even = [](int64_t v) { return (int) (v < 0 ? 0 : (v > 1073741823 ? 1073741823 : v)) * 2; };
+  *outMinor = even(maj);
+  *outMicro = even((int64_t) min * 1000000 + mic);
 }
 
 inline void writeTtl(std::FILE* out, const char* binaryName) {
@@ -1528,7 +1550,7 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     }
     std::fprintf(out, "    ] ;\n");
   }
-  std::fprintf(out, "    lv2:binary <%s> ;\n", binaryName);
+  std::fprintf(out, "    lv2:binary <%s> ;\n", turtleFileName(binaryName).c_str());
   std::fprintf(out, "    lv2:requiredFeature urid:map ;\n");
   // The SDK's processing contract IS hard-realtime (allocation only inside
   // prepare()), so say so -- session-restore hosts prefer plugins that do.
@@ -1636,7 +1658,9 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
       if (integers && named)
         std::fprintf(out, "        lv2:portProperty lv2:integer , lv2:enumeration ;\n");
       else if (integers)
-        std::fprintf(out, "        lv2:portProperty lv2:integer ;\n");
+        // On or off, and nothing between, is a button and not a two-step knob.
+        std::fprintf(out, "        lv2:portProperty lv2:integer%s ;\n",
+                     p.stepCount == 2 && p.minValue == 0.0f && p.maxValue == 1.0f ? " , lv2:toggled" : "");
       else if (named)
         std::fprintf(out, "        lv2:portProperty lv2:enumeration ;\n");
 
@@ -1940,6 +1964,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
 
   const char* dir = argv[1];
   const char* binary = argv[2];
+  const std::string link = turtleFileName(binary);
   char uri[256], path[1024];
   pluginUri(uri, sizeof(uri));
 
@@ -1960,7 +1985,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
                // bundle rather than the line.
                "@prefix atom: <http://lv2plug.in/ns/ext/atom#> .\n"
                "<%s>\n    a lv2:Plugin ;\n    lv2:binary <%s> ;\n    rdfs:seeAlso <plugin.ttl> .\n",
-               uri, binary);
+               uri, link.c_str());
 
   // The interface.
   //
@@ -1990,7 +2015,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
                  "        ui:protocol atom:eventTransfer\n"
                  "    ] .\n"
                  "\n<%s>\n    ui:ui <%s#ui> .\n",
-                 uri, uiType, binary, uri, uri, uri);
+                 uri, uiType, link.c_str(), uri, uri, uri);
   }
 #endif
   // Presets are announced in the MANIFEST and defined in presets.ttl. That

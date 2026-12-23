@@ -2517,16 +2517,24 @@ int main(int argc, char** argv) {
         Steinberg_IPlugViewContentScaleSupport* scale = nullptr;
         if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid,
                                          (void**) &scale) == Steinberg_kResultOk && scale) {
-          scale->lpVtbl->setContentScaleFactor(scale, 2.0f);
+          // A Mac's sizes are points at any scale, and the view declines one.
+          const bool scales =
+              scale->lpVtbl->setContentScaleFactor(scale, 2.0f) == Steinberg_kResultTrue;
+#if defined(__APPLE__)
+          check(!scales, "a content scale is declined, as macOS has none");
+#else
+          check(scales, "a content scale is taken");
+#endif
+          const int times = scales ? 2 : 1;
           Steinberg_ViewRect tiny2{0, 0, 10, 10};
           view->lpVtbl->checkSizeConstraint(view, &tiny2);
           char line[200];
-          std::snprintf(line, sizeof(line), "at 2x the size-constraint floor is %dx%d device pixels, "
-                        "twice the 1x %dx%d", (int) (tiny2.right - tiny2.left),
-                        (int) (tiny2.bottom - tiny2.top), (int) (tiny.right - tiny.left),
+          std::snprintf(line, sizeof(line), "told of 2x the size-constraint floor is %dx%d, "
+                        "%d times the 1x %dx%d", (int) (tiny2.right - tiny2.left),
+                        (int) (tiny2.bottom - tiny2.top), times, (int) (tiny.right - tiny.left),
                         (int) (tiny.bottom - tiny.top));
-          check(tiny2.right - tiny2.left == 2 * (tiny.right - tiny.left) &&
-                    tiny2.bottom - tiny2.top == 2 * (tiny.bottom - tiny.top),
+          check(tiny2.right - tiny2.left == times * (tiny.right - tiny.left) &&
+                    tiny2.bottom - tiny2.top == times * (tiny.bottom - tiny.top),
                 line);
           scale->lpVtbl->setContentScaleFactor(scale, 1.0f);
           scale->lpVtbl->release(scale);

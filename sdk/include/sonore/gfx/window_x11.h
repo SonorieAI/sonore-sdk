@@ -920,27 +920,20 @@ public:
    */
   void processEvents() {
     const std::shared_ptr<WindowSession> session = session_;
-    // Read even when the window is gone, by the host's hand: an unread socket
-    // stays ready, and a host watching one would call back as fast as it could.
-    if (!display_ || !session) return;
-    takeMouse();
-    const x11::XlibApi& x = x11::xlib();
-    ::XEvent event;
-    while (x.XPending(display_) > 0) {
-      x.XNextEvent(display_, &event);
-      handleEvent(event);
-      if (!session->open) return; // whatever it was closed the window
-    }
-    if (!isOpen()) return;
+    if (!readEvents(session)) return;
     // A copy: one that destroys the window destroys onTick with it.
     if (const std::function<void()> tick = onTick) tick();
     if (!session->open) return;
-    // X11 has no display link: VBlankAttachments here run from a timer at the
-    // monitor's rate, checked on every pump (vblank.h says what that costs).
-    VBlankAttachment::pumpTimerFallback();
-    if (!session->open) return;
-    settled(this, session);
-    syncInputMethod();
+    afterEvents(session);
+  }
+
+  /** processEvents() without onTick, for a host that calls about input as it
+   *  comes and has a timer for the time. onTick counts its calls as a thirtieth
+   *  of a second each, so one per mouse movement was a clock that ran fast
+   *  under the mouse. */
+  void processInput() {
+    const std::shared_ptr<WindowSession> session = session_;
+    if (readEvents(session)) afterEvents(session);
   }
 
   /** The input method, in words: the style negotiated and with what, or why
@@ -1574,6 +1567,32 @@ private:
     hasMouse_ = x11::xlib().XGrabPointer(
                     display_, window_, 0, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
                     GrabModeAsync, GrabModeAsync, 0, 0, CurrentTime) == GrabSuccess;
+  }
+
+  /** Read whatever has arrived. False when there is no window to go on with:
+   *  there was none, or one of them closed it. */
+  bool readEvents(const std::shared_ptr<WindowSession>& session) {
+    // Read even when the window is gone, by the host's hand: an unread socket
+    // stays ready, and a host watching one would call back as fast as it could.
+    if (!display_ || !session) return false;
+    takeMouse();
+    const x11::XlibApi& x = x11::xlib();
+    ::XEvent event;
+    while (x.XPending(display_) > 0) {
+      x.XNextEvent(display_, &event);
+      handleEvent(event);
+      if (!session->open) return false; // whatever it was closed the window
+    }
+    return isOpen();
+  }
+
+  void afterEvents(const std::shared_ptr<WindowSession>& session) {
+    // X11 has no display link: VBlankAttachments here run from a timer at the
+    // monitor's rate, checked on every pump (vblank.h says what that costs).
+    VBlankAttachment::pumpTimerFallback();
+    if (!session->open) return;
+    settled(this, session);
+    syncInputMethod();
   }
 
   static void settled(NativeWindowX11* self, const std::shared_ptr<WindowSession>& session) {

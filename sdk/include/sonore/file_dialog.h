@@ -65,6 +65,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #endif
+#include "gtk_start.h"
 
 namespace sonore {
 
@@ -341,6 +342,7 @@ inline std::string runDialog(Mode mode, const std::string& title,
                              const std::vector<FileFilter>& filters,
                              const std::string& startingPath,
                              const std::string& suggestedName, void* /*parentWindow*/) {
+  if (gtk::anotherGtkIsLoaded()) return std::string();
   void* gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_GLOBAL);
   if (!gtk) return std::string();
   auto sym = [gtk](const char* name) { return dlsym(gtk, name); };
@@ -373,6 +375,9 @@ inline std::string runDialog(Mode mode, const std::string& title,
   auto pending = (PendingFn) sym("gtk_events_pending");
   auto iterate = (IterateFn) sym("gtk_main_iteration_do");
   if (!dialogNew || !run || !destroy || !filename) return std::string();
+  // Only a web page's editor had started GTK by now. From one of our own this was
+  // the first anybody heard of it, and making a window before that is a crash.
+  if (!sonore::gtk::start(gtk, false)) return std::string();
 
   // GTK_FILE_CHOOSER_ACTION_{OPEN,SAVE,SELECT_FOLDER} = 0, 1, 2.
   const int action = mode == Mode::Open ? 0 : (mode == Mode::Save ? 1 : 2);

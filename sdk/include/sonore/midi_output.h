@@ -247,6 +247,18 @@ inline std::string droppedReport(uint64_t n) {
 } // namespace detail
 
 // ── Windows: winmm ───────────────────────────────────────────────────────────
+namespace detail {
+/** Let go of everything, before a port is closed: the note-offs were going to
+ *  come through it, and what is at the other end goes on sounding without
+ *  them. winmm does this by itself. */
+inline void sendAllNotesOff(Sink& port) {
+  for (int channel = 0; channel < 16; ++channel) {
+    port.send(MidiMessage(0xB0 | channel, 64, 0), 0.0); // the pedal first, or they are held by it
+    port.send(MidiMessage(0xB0 | channel, 123, 0), 0.0);
+  }
+}
+} // namespace detail
+
 #if defined(_WIN32) && !defined(SONORE_APPLE_SYNTAX_CHECK)
 
 /**
@@ -259,8 +271,8 @@ inline std::string droppedReport(uint64_t n) {
  * open(index) takes an index into enumerate()'s list, closes whatever was
  * open first, and says why in error() when it fails (and clears it when it
  * does not: error() is about the latest open). close() -- also run by
- * the destructor -- releases the port; winmm's resets it first, so no note is
- * left sounding on the other end. Owns OS handles: do not copy one.
+ * the destructor -- releases the port, with all notes off before it if a note
+ * was ever sent, so none is left sounding on the other end. Owns OS handles: do not copy one.
  *
  * send() never waits for the port. A message the driver will not take now
  * -- winmm busy, ALSA's buffer full, CoreMIDI refusing -- is dropped and
@@ -401,6 +413,7 @@ private:
   HMIDIOUT handle_ = nullptr;
   std::string error_;
   std::atomic<uint64_t> dropped_{0}; // counted on the audio thread, read anywhere
+  std::atomic<bool> played_{false}; // a note went out since open()
   MMRESULT(WINAPI* midiOutOpen_)(HMIDIOUT*, UINT, DWORD_PTR, DWORD_PTR, DWORD) = nullptr;
   MMRESULT(WINAPI* midiOutShortMsg_)(HMIDIOUT, DWORD) = nullptr;
   MMRESULT(WINAPI* midiOutReset_)(HMIDIOUT) = nullptr;
@@ -492,6 +505,7 @@ public:
     // one more event.
     const int n = shortMessageLength(bytes[0]);
     if (n > 0) detail::writeShortMessage(write_, handle_, bytes, (size_t) n, dropped_);
+    if (message.isNoteOn()) played_.store(true, std::memory_order_relaxed);
   }
 
   bool close() override {
@@ -500,6 +514,7 @@ public:
       // waiting there is what makes the queued messages go out rather than
       // stop at the first full buffer.
       if (nonblock_) nonblock_(handle_, 0);
+      if (played_.exchange(false)) detail::sendAllNotesOff(*this);
       if (drain_) drain_(handle_);
       if (close_) close_(handle_);
       handle_ = nullptr;
@@ -526,6 +541,7 @@ private:
   void* handle_ = nullptr;
   std::string error_;
   std::atomic<uint64_t> dropped_{0}; // counted on the audio thread, read anywhere
+  std::atomic<bool> played_{false}; // a note went out since open()
   int (*open_)(void**, void**, const char*, int) = nullptr;
   int (*close_)(void*) = nullptr;
   long (*write_)(void*, const void*, size_t) = nullptr;
@@ -614,9 +630,11 @@ public:
     packet = MIDIPacketListAdd(list, sizeof(storage), packet, 0, n, bytes);
     if (!packet || MIDISend(port_, destination_, list) != noErr)
       dropped_.fetch_add(1, std::memory_order_relaxed);
+    if (message.isNoteOn()) played_.store(true, std::memory_order_relaxed);
   }
 
   bool close() override {
+    if (played_.exchange(false)) detail::sendAllNotesOff(*this);
     if (port_) {
       MIDIPortDispose(port_);
       port_ = 0;
@@ -641,6 +659,7 @@ private:
   MIDIEndpointRef destination_ = 0;
   std::string error_;
   std::atomic<uint64_t> dropped_{0}; // counted on the audio thread, read anywhere
+  std::atomic<bool> played_{false}; // a note went out since open()
 };
 
 #else

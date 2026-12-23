@@ -28,14 +28,18 @@
 
 #include <dlfcn.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
 
+#include "gtk_start.h"
 #include "gui.h"
 
 namespace sonore {
@@ -50,7 +54,15 @@ using GObjectPtr = void*;
 
 struct Api {
   // GTK
-  int (*gtk_init_check)(int*, char***) = nullptr;
+  void* library = nullptr; // what gtk::start() asks for
+  void* (*gtk_widget_get_window)(GtkWidgetPtr) = nullptr;
+  int (*gtk_widget_get_scale_factor)(GtkWidgetPtr) = nullptr;
+  void (*webkit_web_view_set_zoom_level)(GtkWidgetPtr, double) = nullptr;
+  unsigned long (*gdk_x11_window_get_xid)(void*) = nullptr;
+  void* (*gdk_x11_get_default_xdisplay)() = nullptr;
+  int (*XMapWindow)(void*, unsigned long) = nullptr;
+  int (*XResizeWindow)(void*, unsigned long, unsigned, unsigned) = nullptr;
+  int (*XFlush)(void*) = nullptr;
   GtkWidgetPtr (*gtk_plug_new)(unsigned long) = nullptr;
   unsigned long (*gtk_plug_get_id)(GtkWidgetPtr) = nullptr;
   void (*gtk_widget_show_all)(GtkWidgetPtr) = nullptr;
@@ -71,6 +83,9 @@ struct Api {
   // GLib
   unsigned (*g_timeout_add)(unsigned, int (*)(void*), void*) = nullptr;
   int (*g_source_remove)(unsigned) = nullptr;
+  int (*g_main_context_iteration)(void*, int) = nullptr;
+  void* (*g_object_ref)(GObjectPtr) = nullptr;
+  void (*g_signal_handler_disconnect)(GObjectPtr, unsigned long) = nullptr;
   unsigned long (*g_signal_connect_data)(GObjectPtr, const char*, void (*)(),
                                          void*, void*, int) = nullptr;
   void (*g_free)(void*) = nullptr;
@@ -82,6 +97,7 @@ struct Api {
   GObjectPtr (*webkit_web_view_get_user_content_manager)(GtkWidgetPtr) = nullptr;
   GObjectPtr (*webkit_user_script_new)(const char*, int, int, const char* const*,
                                        const char* const*) = nullptr;
+  void (*webkit_user_script_unref)(GObjectPtr) = nullptr;
   void (*webkit_user_content_manager_add_script)(GObjectPtr, GObjectPtr) = nullptr;
   int (*webkit_user_content_manager_register_script_message_handler)(GObjectPtr,
                                                                      const char*) = nullptr;
@@ -147,6 +163,10 @@ inline void bindOptional(void* lib, const char* name, Fn* out) {
 inline Api& api() {
   static Api a = [] {
     Api api;
+    if (anotherGtkIsLoaded()) {
+      api.error = "this program uses another version of GTK";
+      return api;
+    }
     // Versioned sonames only: the unversioned .so lives in -dev packages, which
     // a user's machine has no reason to have installed.
     void* gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_GLOBAL);
@@ -170,7 +190,9 @@ inline Api& api() {
       return api;
     }
 
-    bind(gtk, "gtk_init_check", &api.gtk_init_check, &api);
+    api.library = gtk;
+    bind(gtk, "gtk_widget_get_window", &api.gtk_widget_get_window, &api);
+    bind(gtk, "gtk_widget_get_scale_factor", &api.gtk_widget_get_scale_factor, &api);
     bind(gtk, "gtk_plug_new", &api.gtk_plug_new, &api);
     bind(gtk, "gtk_plug_get_id", &api.gtk_plug_get_id, &api);
     bind(gtk, "gtk_widget_show_all", &api.gtk_widget_show_all, &api);
@@ -189,15 +211,28 @@ inline Api& api() {
 
     bind(glib, "g_timeout_add", &api.g_timeout_add, &api);
     bind(glib, "g_source_remove", &api.g_source_remove, &api);
+    // Through GTK's own dependencies, and only an editor in a host's window needs
+    // them: a GTK built without X11 still has a standalone app to show.
+    bindOptional(gtk, "gdk_x11_window_get_xid", &api.gdk_x11_window_get_xid);
+    bindOptional(gtk, "gdk_x11_get_default_xdisplay", &api.gdk_x11_get_default_xdisplay);
+    bindOptional(gtk, "XMapWindow", &api.XMapWindow);
+    bindOptional(gtk, "XResizeWindow", &api.XResizeWindow);
+    bindOptional(gtk, "XFlush", &api.XFlush);
+    bind(glib, "g_main_context_iteration", &api.g_main_context_iteration, &api);
     bind(glib, "g_free", &api.g_free, &api);
+    bind(gobj, "g_object_ref", &api.g_object_ref, &api);
+    bind(gobj, "g_object_unref", &api.g_object_unref, &api);
+    bind(gobj, "g_signal_handler_disconnect", &api.g_signal_handler_disconnect, &api);
     bind(gobj, "g_signal_connect_data", &api.g_signal_connect_data, &api);
 
     bind(wk, "webkit_web_view_new", &api.webkit_web_view_new, &api);
     bind(wk, "webkit_web_view_load_html", &api.webkit_web_view_load_html, &api);
+    bind(wk, "webkit_web_view_set_zoom_level", &api.webkit_web_view_set_zoom_level, &api);
     bind(wk, "webkit_web_view_run_javascript", &api.webkit_web_view_run_javascript, &api);
     bind(wk, "webkit_web_view_get_user_content_manager",
          &api.webkit_web_view_get_user_content_manager, &api);
     bind(wk, "webkit_user_script_new", &api.webkit_user_script_new, &api);
+    bind(wk, "webkit_user_script_unref", &api.webkit_user_script_unref, &api);
     bind(wk, "webkit_user_content_manager_add_script",
          &api.webkit_user_content_manager_add_script, &api);
     bind(wk, "webkit_user_content_manager_register_script_message_handler",
@@ -234,7 +269,6 @@ inline Api& api() {
                  &api.webkit_uri_scheme_request_finish_with_response);
     bindOptional(wk, "webkit_settings_set_enable_webgl", &api.webkit_settings_set_enable_webgl);
     bindOptional(gio, "g_memory_input_stream_new_from_data", &api.g_memory_input_stream_new_from_data);
-    bindOptional(gobj, "g_object_unref", &api.g_object_unref);
     bindOptional(glib, "g_error_new_literal", &api.g_error_new_literal);
     bindOptional(glib, "g_error_free", &api.g_error_free);
     bindOptional(glib, "g_quark_from_static_string", &api.g_quark_from_static_string);
@@ -383,6 +417,9 @@ public:
   std::function<void()> onTick;
 
   ~WebViewHost() { destroy(); }
+  WebViewHost() = default;
+  WebViewHost(const WebViewHost&) = delete;
+  WebViewHost& operator=(const WebViewHost&) = delete;
 
   /** The folder the page is served with, for a page that is not the
    *  plugin's own (see webview_win32.h). Before create(). */
@@ -394,6 +431,7 @@ public:
     id_ = std::move(userDataName);
     width_ = width;
     height_ = height;
+    deaths_ = 0;
 
     Api& a = api();
     if (!a.ok) {
@@ -401,10 +439,10 @@ public:
       report();
       return false;
     }
-    // The host owns the main loop; gtk_init_check is safe to call again and
-    // returns false rather than aborting if the display cannot be opened.
-    if (!a.gtk_init_check(nullptr, nullptr)) {
-      status_ = "no X display available";
+    // Safe to ask again, and false rather than the end of the program where
+    // there is no display or it is not one a host's window can be on.
+    if (!start(a.library, true)) {
+      status_ = "GTK has no X display here";
       report();
       return false;
     }
@@ -465,20 +503,36 @@ private:
     // bridge posts to (window.webkit.messageHandlers.sonore).
     if (GObjectPtr manager = a.webkit_web_view_get_user_content_manager(webview_)) {
       if (GObjectPtr script = a.webkit_user_script_new(bridge.c_str(), kInjectTopFrameOnly,
-                                                       kInjectAtDocumentStart, nullptr, nullptr))
+                                                       kInjectAtDocumentStart, nullptr, nullptr)) {
         a.webkit_user_content_manager_add_script(manager, script);
+        a.webkit_user_script_unref(script); // the manager has its own
+      }
       a.webkit_user_content_manager_register_script_message_handler(manager, "sonore");
-      a.g_signal_connect_data(manager, "script-message-received::sonore",
-                              (void (*)()) &WebViewHost::onScriptMessage, this, nullptr, 0);
+      // Held, because it can outlive the view and must not go on calling this.
+      manager_ = a.g_object_ref(manager);
+      messages_ = a.g_signal_connect_data(manager, "script-message-received::sonore",
+                                          (void (*)()) &WebViewHost::onScriptMessage, this,
+                                          nullptr, 0);
     }
+    // A widget goes when the window it is in goes, and whose window that is is
+    // not for us to say. Whoever is first, the other has to hear of it.
+    viewGone_ = a.g_signal_connect_data(webview_, "destroy", (void (*)()) &WebViewHost::onGone,
+                                        this, nullptr, 0);
+    if (ownsPlug_)
+      plugGone_ = a.g_signal_connect_data(plug_, "destroy", (void (*)()) &WebViewHost::onGone,
+                                          this, nullptr, 0);
 
     // The page stays the page (webviewMayNavigate): asked before every
     // navigation, in the page and in its frames, and before every new window.
     a.g_signal_connect_data(webview_, "decide-policy", (void (*)()) &WebViewHost::onDecidePolicy,
                             this, nullptr, 0);
 
-    a.gtk_widget_set_size_request(webview_, (int) width_, (int) height_);
     a.gtk_container_add(plug_, webview_);
+    askForSize();
+    applyZoom();
+    html_ = std::move(html);
+    a.g_signal_connect_data(webview_, "web-process-terminated",
+                            (void (*)()) &WebViewHost::onPageDied, this, nullptr, 0);
     // A page with a folder is served, under the plugin's own origin, so its
     // modules and files load by relative URL; one without is loaded as the
     // string it is, as it always was.
@@ -487,19 +541,19 @@ private:
       uidetail::serveUiScheme(a.webkit_web_view_get_context(webview_));
       servedHost_ = uiOriginLabel(id_);
       uidetail::ServedPage& page = uidetail::servedPages()[servedHost_];
-      page.html = html;
+      page.html = html_;
       page.assets = assets_;
       ++page.editors;
       pageUri_ = std::string(kUiScheme) + "://" + servedHost_ + "/editor.html";
-      a.webkit_web_view_load_uri(webview_, pageUri_.c_str());
     } else {
       if (assets_) {
         status_ = "this WebKitGTK cannot serve the page's folder; showing the page alone";
         report();
       }
-      a.webkit_web_view_load_html(webview_, html.c_str(), nullptr);
     }
+    loadPage();
     a.gtk_widget_show_all(plug_);
+    showWindow();
 
     ready_ = true;
     timer_ = a.g_timeout_add(33, &WebViewHost::onTimer, this);
@@ -508,29 +562,42 @@ private:
 
 public:
   void destroy() {
-    Api& a = api();
-    if (timer_ && a.g_source_remove) {
-      a.g_source_remove(timer_);
-      timer_ = 0;
-    }
-    if (plug_ && a.gtk_widget_destroy) {
-      // Destroying the plug destroys the webview it contains. A borrowed
-      // container (the standalone's own window) is not ours to destroy;
-      // only the webview inside it is.
-      if (ownsPlug_) a.gtk_widget_destroy(plug_);
-      else if (webview_) a.gtk_widget_destroy(webview_);
-      plug_ = nullptr;
-      webview_ = nullptr;
-    }
-    if (!servedHost_.empty()) {
-      auto& pages = uidetail::servedPages();
-      const auto page = pages.find(servedHost_);
-      if (page != pages.end() && --page->second.editors <= 0) pages.erase(page);
-      servedHost_.clear();
-      pageUri_.clear();
-    }
-    ready_ = false;
+    letGo();
     captureKeys = false; // the page that asked is gone (see webview_win32.h)
+    if (!plug_ && !webview_) return;
+    Api& a = api();
+    if (webview_ && viewGone_) a.g_signal_handler_disconnect(webview_, viewGone_);
+    if (plug_ && plugGone_) a.g_signal_handler_disconnect(plug_, plugGone_);
+    viewGone_ = plugGone_ = 0;
+    // Destroying the plug destroys the webview it contains. A borrowed
+    // container (the standalone's own window) is not ours to destroy;
+    // only the webview inside it is.
+    if (ownsPlug_ && plug_) a.gtk_widget_destroy(plug_);
+    else if (webview_) a.gtk_widget_destroy(webview_);
+    plug_ = nullptr;
+    webview_ = nullptr;
+    flush();
+    // What is left of it is cleared up by the loop, and with nobody else running
+    // one this is the last chance.
+    if (ownsPlug_ && !pumping_ && !driven()) iterate(a, 20.0);
+  }
+
+  /**
+   * [main-thread] Run GTK for a moment, for a host that does not.
+   *
+   * A page is loaded, drawn and answered by GLib's main loop, which a GTK
+   * program runs and any other does not know of. In one of those the editor
+   * was a blank window that never did anything. The wrapper calls this from a
+   * timer the host gave it.
+   *
+   * Does nothing while somebody is running the loop: they do it better.
+   */
+  void pump() {
+    if (!webview_ || pumping_ || driven()) return;
+    pumping_ = true;
+    const std::weak_ptr<int> alive = alive_;
+    iterate(api(), 8.0);
+    if (!alive.expired()) pumping_ = false; // a page may have closed the plugin
   }
 
   bool ready() const { return ready_; }
@@ -542,19 +609,46 @@ public:
   const std::string& status() const { return status_; }
   void* handle() const { return plug_; }
 
+  /**
+   * How many device pixels the host says one of the page's is worth.
+   *
+   * The host makes the window that much bigger. A page not told so is laid out
+   * in all of it, with every control the size it is on an ordinary screen. May
+   * be called before create().
+   */
+  void setScale(double scale) {
+    if (!(scale > 0.0)) return;
+    scale_ = scale;
+    if (webview_) applyZoom();
+  }
+
   void setSize(uint32_t width, uint32_t height) {
     width_ = width;
     height_ = height;
+    if (!webview_) return;
+    askForSize();
+    fitWindow();
+  }
+
+  /** The X window of the plug, once it has one. 0 in a window of our own. */
+  unsigned long plugWindow() const {
     Api& a = api();
-    if (webview_ && a.gtk_widget_set_size_request)
-      a.gtk_widget_set_size_request(webview_, (int) width, (int) height);
+    if (!ownsPlug_ || !plug_ || !a.gdk_x11_window_get_xid || !a.gdk_x11_get_default_xdisplay)
+      return 0;
+    void* const window = a.gtk_widget_get_window(plug_);
+    return window ? a.gdk_x11_window_get_xid(window) : 0;
   }
 
   void setVisible(bool visible) {
     Api& a = api();
     if (!plug_) return;
-    if (visible) a.gtk_widget_show_all(plug_);
-    else a.gtk_widget_hide(plug_);
+    if (visible) {
+      a.gtk_widget_show_all(plug_);
+      showWindow();
+    } else {
+      a.gtk_widget_hide(plug_);
+      flush();
+    }
   }
 
   void eval(const std::string& js) {
@@ -564,8 +658,130 @@ public:
   }
 
 private:
+  // A GtkPlug leaves two things to the window it is in: to show it, and to size
+  // it. That is XEmbed, which both formats ask of a host and few hosts do. In
+  // the others the page ran, answered, and was never on the screen. An embedder
+  // that does its part finds it done.
+
+  void showWindow() {
+    Api& a = api();
+    fitWindow();
+    const unsigned long window = plugWindow();
+    if (window && a.XMapWindow) a.XMapWindow(a.gdk_x11_get_default_xdisplay(), window);
+    flush();
+  }
+  /** In device pixels, as the host speaks. */
+  void fitWindow() {
+    Api& a = api();
+    const unsigned long window = plugWindow();
+    if (window && a.XResizeWindow && width_ > 0 && height_ > 0)
+      a.XResizeWindow(a.gdk_x11_get_default_xdisplay(), window, width_, height_);
+    flush();
+  }
+  /** GTK counts in units of its own scale, which on a dense screen is more than
+   *  a pixel, and has drawn the page that much bigger already. */
+  int gtkUnit() const {
+    const int scale = api().gtk_widget_get_scale_factor(webview_);
+    return scale > 1 ? scale : 1;
+  }
+  void applyZoom() {
+    if (ownsPlug_) api().webkit_web_view_set_zoom_level(webview_, scale_ / gtkUnit());
+  }
+  /** What an embedder that does its part will ask the plug. */
+  void askForSize() {
+    Api& a = api();
+    const int unit = gtkUnit();
+    a.gtk_widget_set_size_request(webview_, (int) width_ / unit, (int) height_ / unit);
+  }
+  /** A request is in our own buffer until it is sent, and it is the loop that
+   *  sends it. The host may look before that comes round. */
+  void flush() {
+    Api& a = api();
+    if (ownsPlug_ && a.XFlush && a.gdk_x11_get_default_xdisplay)
+      a.XFlush(a.gdk_x11_get_default_xdisplay());
+  }
+
+  static double nowMs() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+  }
+
+  /** Has the loop been round lately without our help? */
+  bool driven() const { return drivenAtMs_ > 0.0 && nowMs() - drivenAtMs_ < 100.0; }
+
+  /** Everything that is waiting, or as much of it as fits in `ms`. */
+  static void iterate(Api& a, double ms) {
+    const double until = nowMs() + ms;
+    while (a.g_main_context_iteration(nullptr, 0) && nowMs() < until) {}
+  }
+
+  /** Everything that would call this object back. */
+  void letGo() {
+    Api& a = api();
+    if (timer_) a.g_source_remove(timer_);
+    timer_ = 0;
+    if (manager_) {
+      if (messages_) a.g_signal_handler_disconnect(manager_, messages_);
+      a.g_object_unref(manager_);
+    }
+    manager_ = nullptr;
+    messages_ = 0;
+    ready_ = false;
+    if (!servedHost_.empty()) {
+      auto& pages = uidetail::servedPages();
+      const auto page = pages.find(servedHost_);
+      if (page != pages.end() && --page->second.editors <= 0) pages.erase(page);
+      servedHost_.clear();
+      pageUri_.clear();
+    }
+  }
+
+  void loadPage() {
+    Api& a = api();
+    if (!pageUri_.empty()) a.webkit_web_view_load_uri(webview_, pageUri_.c_str());
+    else a.webkit_web_view_load_html(webview_, html_.c_str(), nullptr);
+  }
+
+  /**
+   * The process that drew the page is gone: killed, out of memory, or crashed.
+   * What it leaves is a blank window, for good.
+   *
+   * So the page is loaded again, and says so as it did the first time. A page
+   * that is what kills it must not do so for ever.
+   */
+  static void onPageDied(GtkWidgetPtr widget, int /*reason*/, void* self) {
+    auto* host = static_cast<WebViewHost*>(self);
+    if (widget != host->webview_) return; // on its way out
+    // In a row, that is. Three in a month is a computer.
+    const double t = nowMs();
+    if (t - host->diedAtMs_ > 60000.0) host->deaths_ = 0;
+    host->diedAtMs_ = t;
+    if (++host->deaths_ <= 3) return host->loadPage();
+    api().webkit_web_view_load_html(
+        widget,
+        "<!doctype html><body style='background:#16181c;color:#c8ccd2;font:14px sans-serif;"
+        "padding:24px'>This interface keeps stopping. Close the window and open it again.",
+        nullptr);
+  }
+
+  /** GTK is destroying one of the two, and not because destroy() asked. */
+  static void onGone(GtkWidgetPtr widget, void* self) {
+    auto* host = static_cast<WebViewHost*>(self);
+    host->letGo();
+    if (widget == host->webview_) {
+      host->webview_ = nullptr;
+      host->viewGone_ = 0;
+      if (!host->ownsPlug_) host->plug_ = nullptr; // borrowed, and going too
+    }
+    if (widget == host->plug_) {
+      host->plug_ = nullptr;
+      host->plugGone_ = 0;
+    }
+  }
+
   static int onTimer(void* self) {
     auto* host = static_cast<WebViewHost*>(self);
+    if (!host->pumping_) host->drivenAtMs_ = nowMs();
     if (host->onTick) host->onTick();
     return 1; // G_SOURCE_CONTINUE
   }
@@ -612,12 +828,20 @@ private:
 
   GtkWidgetPtr plug_ = nullptr;
   GtkWidgetPtr webview_ = nullptr;
+  GObjectPtr manager_ = nullptr;
   bool ownsPlug_ = true;
+  unsigned long messages_ = 0, viewGone_ = 0, plugGone_ = 0;
+  unsigned timer_ = 0;
+  double drivenAtMs_ = 0.0, diedAtMs_ = 0.0;
+  double scale_ = 1.0;
+  int deaths_ = 0;
+  std::string html_;
+  bool pumping_ = false;
+  std::shared_ptr<int> alive_ = std::make_shared<int>(0);
   /** The plugin's id, the folder, and where its page is served (empty when
    *  it is loaded as a string). */
   std::string id_, servedHost_, pageUri_;
   const UiAssets* assets_ = nullptr;
-  unsigned timer_ = 0;
   uint32_t width_ = 700, height_ = 420;
   bool ready_ = false;
   std::string status_;

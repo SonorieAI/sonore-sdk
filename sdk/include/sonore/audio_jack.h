@@ -311,8 +311,11 @@ private:
     const Api& api_ = api();
     if (!api_.get_ports || !api_.connect || !api_.port_name) return;
     // JackPortIsPhysical (0x4) | JackPortIsInput (0x1): the hardware's inputs,
-    // which are what a player connects its outputs to.
-    const char** targets = api_.get_ports(client_, nullptr, nullptr, 0x4 | 0x1);
+    // which are what a player connects its outputs to. The AUDIO ones: a MIDI
+    // interface has such ports too, and listed before the sound card it was
+    // what the first output was connected to -- refused, and silent.
+    const char** targets =
+        api_.get_ports(client_, nullptr, "32 bit float mono audio", 0x4 | 0x1);
     if (!targets) return;
     for (uint32_t c = 0; c < channels_ && targets[c]; ++c)
       if (ports_[c]) api_.connect(client_, api_.port_name(ports_[c]), targets[c]);

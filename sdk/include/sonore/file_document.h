@@ -135,9 +135,9 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
 #elif defined(__linux__)
   // GTK at run time, as file_dialog.h loads it: a hard link would stop the
   // application starting at all on a machine without GTK.
+  if (sonore::gtk::anotherGtkIsLoaded()) return -1;
   void* gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_GLOBAL);
   if (!gtk) return -1;
-  using InitCheckFn = int (*)(int*, char***);
   using MessageNewFn = void* (*) (void*, int, int, int, const char*, ...);
   using AddButtonFn = void* (*) (void*, const char*, int);
   using SetTitleFn = void (*)(void*, const char*);
@@ -145,7 +145,6 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
   using DestroyFn = void (*)(void*);
   using PendingFn = int (*)();
   using IterateFn = int (*)(int);
-  auto initCheck = (InitCheckFn) dlsym(gtk, "gtk_init_check");
   auto messageNew = (MessageNewFn) dlsym(gtk, "gtk_message_dialog_new");
   auto addButton = (AddButtonFn) dlsym(gtk, "gtk_dialog_add_button");
   auto setTitle = (SetTitleFn) dlsym(gtk, "gtk_window_set_title");
@@ -156,7 +155,7 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
   if (!messageNew || !addButton || !run || !destroy) return -1;
   // Harmless when GTK is already running; without it, the first dialog of a
   // program that never touched GTK crashes inside gtk_message_dialog_new.
-  if (initCheck && !initCheck(nullptr, nullptr)) return -1;
+  if (!sonore::gtk::start(gtk, false)) return -1;
   // GTK_DIALOG_MODAL = 1; GTK_MESSAGE_INFO 0, WARNING 1, QUESTION 2;
   // GTK_BUTTONS_NONE = 0, so the buttons are ours, with our labels.
   const int messageType = kind == Kind::information ? 0 : (kind == Kind::warning ? 1 : 2);

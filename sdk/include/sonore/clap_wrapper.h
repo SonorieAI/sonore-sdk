@@ -4061,6 +4061,12 @@ inline void requestParamFlush(Instance* inst) {
     hostParams->request_flush(inst->host);
 }
 
+/** The same for a note, which only a block can play: a host that has stopped
+ *  calling process() is asked to start again. [main-thread] */
+inline void requestProcess(Instance* inst) {
+  if (inst->host && inst->host->request_process) inst->host->request_process(inst->host);
+}
+
 // ── Presets ──────────────────────────────────────────────────────────────────
 // Factory presets are compiled in (see presets.h), so the PLUGIN-location load
 // key is simply the preset's index; user presets, and the factory presets
@@ -4262,6 +4268,7 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
       const float scaled = velocity * 127.0f;
       e.value = scaled < 1.0f ? 1.0f : (scaled > 127.0f ? 127.0f : scaled);
       inst->uiEvents.push(e);
+      requestProcess(inst);
     };
     host.noteOff = [inst](int note) {
       if (note < 0 || note > 127) return;
@@ -4269,6 +4276,7 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = note;
       inst->uiEvents.push(e);
+      requestProcess(inst);
     };
   }
 
@@ -4489,14 +4497,24 @@ inline int64_t webviewParkAfterMs() {
  *  shared code carries is cast back to the handle type this platform's
  *  backend declares -- used from set_parent, and again when a parked editor
  *  is shown. */
+#if defined(__linux__)
+inline void startEditorTimer(Instance* inst, uint32_t periodMs);
+#endif
 inline bool attachWebviewTo(Instance* inst, void* parent, uint32_t w, uint32_t h) {
 #if defined(_WIN32)
   return inst->webview.create((HWND) parent, w, h, uiHtml(), bridgeScriptFor(*inst), kDesc.id);
 #elif defined(__APPLE__) || defined(__ANDROID__)
   return inst->webview.create(parent, w, h, uiHtml(), bridgeScriptFor(*inst), kDesc.id);
 #else
-  return inst->webview.create((unsigned long) (uintptr_t) parent, w, h, uiHtml(),
-                              bridgeScriptFor(*inst), kDesc.id);
+  inst->webview.setScale(inst->guiScale);
+  if (!inst->webview.create((unsigned long) (uintptr_t) parent, w, h, uiHtml(),
+                            bridgeScriptFor(*inst), kDesc.id))
+    return false;
+  // Turned by the host where the host does not run GTK. One with no timers to
+  // give has to be one that does. There is no asking it, so there is nothing
+  // to refuse on.
+  startEditorTimer(inst, 16);
+  return true;
 #endif
 }
 #endif
@@ -4751,6 +4769,8 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
   // has to reach the host even with nothing processing.
   if (e.kind != UiEventQueue::Event::Kind::NoteOn && e.kind != UiEventQueue::Event::Kind::NoteOff)
     requestParamFlush(inst);
+  else
+    requestProcess(inst);
 }
 
 // -- Driving the editor where the SDK cannot ------------------------------
@@ -4761,8 +4781,10 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
 //
 // CLAP says so and provides both halves. posix-fd-support is the good one --
 // hand over the X socket and the host calls back the moment something arrives,
-// so a click is handled when it happens. timer-support is the fallback, at up
-// to 33 ms of lag on every click, and better than a dead window.
+// so a click is handled when it happens. timer-support is the time: a knob
+// follows automation, a meter falls and a menu opens by the clock, and with the
+// socket alone none of it moved until the mouse did. Both, then; and either
+// alone does what it can, a timer bringing clicks up to 33 ms late.
 //
 // A host may offer neither. Then the editor draws once and never responds, so
 // the wrapper does not open one at all: an editor that ignores the mouse is
@@ -4771,12 +4793,20 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
 inline void editorOnFd(const clap_plugin_t* plugin, int fd, clap_posix_fd_flags_t) {
   Instance* inst = self(plugin);
   (void) fd;
-  if (inst->guiIsNative) inst->nativeEditor.pumpEvents();
+  if (!inst->guiIsNative) return;
+  if (inst->editorTimerRunning) inst->nativeEditor.pumpInput();
+  else inst->nativeEditor.pumpEvents();
 }
 
 inline void editorOnTimer(const clap_plugin_t* plugin, clap_id timerId) {
   Instance* inst = self(plugin);
-  if (!inst->guiIsNative || timerId != inst->editorTimerId) return;
+  if (timerId != inst->editorTimerId) return;
+  if (!inst->guiIsNative) {
+#if defined(__linux__) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+    inst->webview.pump();
+#endif
+    return;
+  }
   // pumpEvents drains input AND ticks; on a platform that needs no pumping it
   // does nothing, so tick() is still called for the editor's own clock.
   inst->nativeEditor.pumpEvents();
@@ -4785,6 +4815,18 @@ inline void editorOnTimer(const clap_plugin_t* plugin, clap_id timerId) {
 
 inline const clap_plugin_posix_fd_support_t kPosixFdExt = {editorOnFd};
 inline const clap_plugin_timer_support_t kTimerExt = {editorOnTimer};
+
+inline void startEditorTimer(Instance* inst, uint32_t periodMs) {
+  if (!inst->host || inst->editorTimerRunning) return;
+  const auto* timerSupport = static_cast<const clap_host_timer_support_t*>(
+      inst->host->get_extension(inst->host, CLAP_EXT_TIMER_SUPPORT));
+  clap_id id = 0;
+  if (timerSupport && timerSupport->register_timer &&
+      timerSupport->register_timer(inst->host, periodMs, &id)) {
+    inst->editorTimerId = id;
+    inst->editorTimerRunning = true;
+  }
+}
 
 /**
  * Ask the host to drive the editor, and say whether anyone will.
@@ -4800,23 +4842,12 @@ inline bool registerEditorPump(Instance* inst) {
     const auto* fdSupport = static_cast<const clap_host_posix_fd_support_t*>(
         inst->host->get_extension(inst->host, CLAP_EXT_POSIX_FD_SUPPORT));
     if (fdSupport && fdSupport->register_fd &&
-        fdSupport->register_fd(inst->host, fd, CLAP_POSIX_FD_READ)) {
+        fdSupport->register_fd(inst->host, fd, CLAP_POSIX_FD_READ))
       inst->editorFd = fd;
-      return true;
-    }
 
-    // No fd support: a timer still gets input through, late.
-    const auto* timerSupport = static_cast<const clap_host_timer_support_t*>(
-        inst->host->get_extension(inst->host, CLAP_EXT_TIMER_SUPPORT));
-    clap_id id = 0;
-    if (timerSupport && timerSupport->register_timer &&
-        timerSupport->register_timer(inst->host, 33, &id)) {
-      inst->editorTimerId = id;
-      inst->editorTimerRunning = true;
-      return true;
-    }
+    startEditorTimer(inst, 33);
   }
-  return false;
+  return inst->editorFd >= 0 || inst->editorTimerRunning;
 }
 
 inline void unregisterEditorPump(Instance* inst) {
@@ -4928,6 +4959,9 @@ inline bool guiSetScale(const clap_plugin_t* plugin, double scale) {
     return true;
   }
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
+#if defined(__linux__)
+  inst->webview.setScale(scale); // WebView2 asks the screen, and GTK nobody
+#endif
   if (inst->webview.handle())
     inst->webview.setSize(scaledPixels(inst->guiWidth, scale),
                           scaledPixels(inst->guiHeight, scale));
@@ -5135,6 +5169,8 @@ inline bool guiSetParent(const clap_plugin_t* plugin, const clap_window_t* windo
   void* parent = parentHandle(window);
   const uint32_t w = scaledPixels(inst->guiWidth, inst->guiScale);
   const uint32_t h = scaledPixels(inst->guiHeight, inst->guiScale);
+  // Moved to another window: what the host watches belongs to the one before.
+  unregisterEditorPump(inst);
 
   if (inst->guiIsNative) {
     // LOGICAL units, and the scale separately. The peer converts, because it is
@@ -5291,7 +5327,9 @@ inline const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
   if (std::strcmp(id, CLAP_EXT_RENDER) == 0) return &kRenderExt;
   // Only where there is something to lay out. A plugin with no parameters has
   // no pages, and offering an extension that answers zero is noise.
-  if (std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS) == 0 && kDesc.numParams > 0)
+  if ((std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS) == 0 ||
+       std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) &&
+      kDesc.numParams > 0)
     return &kRemoteControlsExt;
   // Offered only by an instrument that can actually answer. An effect has no
   // voices, and a DSP that never declared a capacity would be inventing one.

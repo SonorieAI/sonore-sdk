@@ -164,7 +164,7 @@ public:
     deviceName_ = "System default input";
     // Room for several of the largest blocks, so a reader a block behind
     // does not lose the newest one.
-    ring_.reset(maxFrames * 4 > kBlock * 8 ? maxFrames * 4 : kBlock * 8);
+    ring_.reset((maxFrames * 4 > kBlock * 8 ? maxFrames * 4 : kBlock * 8) + AudioRing::kLargestRead);
     // The cushion the WASAPI input has, for the same two clocks: two of the
     // device's IO buffers before the first read, and again after a short
     // one. Two of the LARGEST slices it was -- 8192 frames, 170 ms of

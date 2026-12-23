@@ -2762,7 +2762,7 @@ inline int runInteractive(App& app, const Options& opt) {
     std::fprintf(stderr, "[sonore] no GTK: %s\n", a.error.c_str());
     return 1;
   }
-  if (!a.gtk_init_check(nullptr, nullptr)) {
+  if (!gtk::start(a.library, false)) {
     std::fprintf(stderr, "[sonore] no display\n");
     return 1;
   }

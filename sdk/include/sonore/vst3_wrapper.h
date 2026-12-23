@@ -233,10 +233,11 @@ inline bool hasPrograms() { return kDesc.presets != nullptr && kDesc.numPresets 
 inline int programIndexFromNormalised(double normalised) {
   if (!hasPrograms()) return 0;
   const double steps = kDesc.numPresets > 1 ? (double) (kDesc.numPresets - 1) : 1.0;
-  int index = (int) (normalised * steps + 0.5);
-  if (index < 0) index = 0;
-  if (index >= kDesc.numPresets) index = kDesc.numPresets - 1;
-  return index;
+  // Clamped before it is an int: what does not fit in one, or is not a number,
+  // has no defined conversion.
+  if (!(normalised > 0.0)) return 0;
+  if (normalised >= 1.0) return kDesc.numPresets - 1;
+  return (int) (normalised * steps + 0.5);
 }
 
 // ── MIDI controllers, which VST3 does not deliver as MIDI ────────────────────
@@ -477,6 +478,17 @@ struct ViewScaleIface {
   View* owner = nullptr;
 };
 
+/** What a Linux host's run loop calls: one object for the socket, one for the
+ *  time. Separate for the same reason the scale interface is. */
+struct ViewEventIface {
+  Steinberg_Linux_IEventHandlerVtbl* lpVtbl = nullptr;
+  View* owner = nullptr;
+};
+struct ViewTimerIface {
+  Steinberg_Linux_ITimerHandlerVtbl* lpVtbl = nullptr;
+  View* owner = nullptr;
+};
+
 /**
  * The editor. Its lifetime is INDEPENDENT of the plugin's: a host may create a
  * view, close the window, and release it much later, so it holds a plain
@@ -488,6 +500,8 @@ struct View {
   /** Atomic: a host adds and drops references from its audio and UI threads
    *  at once, and a lost update frees an object still in use. */
   std::atomic<Steinberg_uint32> refs{1};
+  /** How many of those are the host's run loop's, for the two objects it calls. */
+  std::atomic<Steinberg_uint32> loopRefs{0};
   Plugin* plugin = nullptr;
   Steinberg_IPlugFrame* frame = nullptr;
   /** LOGICAL size: what the page is laid out in, whatever the monitor does. */
@@ -498,6 +512,12 @@ struct View {
    *  never asks. */
   float contentScale = 1.0f;
   bool attached = false;
+  /** Linux only: the host's loop while it is driving us, holding a reference,
+   *  because the host may take its frame back before it closes the view. */
+  ViewEventIface eventIface;
+  ViewTimerIface timerIface;
+  Steinberg_Linux_IRunLoop* runLoop = nullptr;
+  bool watchingSocket = false, timing = false;
 };
 
 /** Logical pixels to device pixels, rounded rather than truncated: at 150% a
@@ -1381,6 +1401,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       Steinberg_Vst_ParamValue value = 0.0;
       if (queue->lpVtbl->getPoint(queue, points - 1, &offset, &value) != Steinberg_kResultOk)
         continue;
+      if (value != value) continue; // not a position: whatever it was stays
       if (hasPrograms() && id == kProgramParamId) {
         const int index = programIndexFromNormalised(value);
         plugin->setCurrentProgram((Steinberg_int32) index);
@@ -2578,6 +2599,8 @@ static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerGetParamNormali
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
     void* self, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue value) {
   Plugin* plugin = ownerOfController(self);
+  // Not a position. It chose the first preset, over everything that was set.
+  if (value != value) return Steinberg_kInvalidArgument;
   if (id == kBypassParamId && hasBypassParam()) {
     plugin->shared.bypass.engaged = value >= 0.5;
     return Steinberg_kResultOk;
@@ -2616,7 +2639,6 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
   }
   int channel = 0, cc = 0;
   if (midiParamSlot(id, &channel, &cc)) {
-    if (value != value) return Steinberg_kInvalidArgument;
     const double v = value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
     plugin->midiCc.v[channel][cc].store((float) v, std::memory_order_relaxed);
     return Steinberg_kResultOk;
@@ -2953,10 +2975,16 @@ inline Plugin* createPlugin() {
   return plugin;
 }
 
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewRemoved(void* self);
+
 inline void destroyPlugin(Plugin* self) {
   // A view can outlive the plugin's last reference; cut its back-pointer rather
-  // than leaving it to call into freed memory.
-  if (self->view) self->view->plugin = nullptr;
+  // than leaving it to call into freed memory. An editor cannot: what it is
+  // drawn with is in here, and so is the socket a Linux host watches for it.
+  if (self->view) {
+    if (self->view->attached) viewRemoved(&self->view->iface);
+    self->view->plugin = nullptr;
+  }
   self->~Plugin();
   std::free(self);
 }
@@ -3011,7 +3039,16 @@ static Steinberg_uint32 SMTG_STDMETHODCALLTYPE viewAddRef(void* self) {
 
 static Steinberg_uint32 SMTG_STDMETHODCALLTYPE viewRelease(void* self) {
   View* view = ownerOfView(self);
-  const Steinberg_uint32 n = --view->refs;
+  Steinberg_uint32 n = --view->refs;
+  if (view->attached && n > 0 && n == view->loopRefs) {
+    // Let go of without a removed(). What the run loop holds it holds until we
+    // ask for it back, so waiting for zero was waiting for ever: an editor
+    // nobody has, still drawn, on a socket still watched. Held meanwhile, for
+    // the loop's own letting go comes back through here.
+    ++view->refs;
+    viewRemoved(&view->iface);
+    n = --view->refs;
+  }
   if (n == 0) destroyView(view);
   return n;
 }
@@ -3295,12 +3332,98 @@ static void prepareNativeEditor(View* view, Plugin* plugin) {
   plugin->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(plugin->shared.dsp));
 }
 
+// ── Driving the editor on Linux ──────────────────────────────────────────────
+//
+// X11 calls nobody: the host owns the loop. VST3's answer is IRunLoop, which a
+// plugin asks the FRAME for, and it is what registerEditorPump asks a CLAP host
+// for in two pieces. The socket brings input when it happens; the timer brings
+// the time, without which nothing moves until the mouse does.
+
+/** Gives back whatever startEditorPump took. Safe when it took nothing. */
+static void stopEditorPump(View* view) {
+  Steinberg_Linux_IRunLoop* loop = view->runLoop;
+  if (!loop) return;
+  view->runLoop = nullptr;
+  if (view->watchingSocket)
+    loop->lpVtbl->unregisterEventHandler(loop, (Steinberg_Linux_IEventHandler*) &view->eventIface);
+  if (view->timing)
+    loop->lpVtbl->unregisterTimer(loop, (Steinberg_Linux_ITimerHandler*) &view->timerIface);
+  view->watchingSocket = view->timing = false;
+  loop->lpVtbl->release(loop);
+}
+
+/** Finds the host's loop and asks it for the time. False when it has none; a loop
+ *  that would not give a timer is found all the same. */
+static bool startEditorTimer(View* view, Steinberg_Linux_TimerInterval periodMs) {
+  if (!view->frame) return false;
+  Steinberg_Linux_IRunLoop* loop = nullptr;
+  if (view->frame->lpVtbl->queryInterface(view->frame, Steinberg_Linux_IRunLoop_iid,
+                                          (void**) &loop) != Steinberg_kResultOk ||
+      !loop)
+    return false;
+  view->runLoop = loop;
+  view->timing = loop->lpVtbl->registerTimer(
+                     loop, (Steinberg_Linux_ITimerHandler*) &view->timerIface, periodMs) ==
+                 Steinberg_kResultOk;
+  return true;
+}
+
+/** Whether anything will drive the editor. True on Windows and macOS, where the
+ *  system does. */
+static bool startEditorPump(View* view) {
+  const int fd = view->plugin->shared.nativeEditor.connectionFd();
+  if (fd < 0) return true;
+  if (!startEditorTimer(view, 33)) return false;
+  Steinberg_Linux_IRunLoop* loop = view->runLoop;
+  view->watchingSocket = loop->lpVtbl->registerEventHandler(
+                             loop, (Steinberg_Linux_IEventHandler*) &view->eventIface, fd) ==
+                         Steinberg_kResultOk;
+  if (view->timing || view->watchingSocket) return true;
+  stopEditorPump(view);
+  return false;
+}
+
+/**
+ * Open the native editor in the host's window.
+ *
+ * LOGICAL size, with the scale applied SEPARATELY -- the native editor lays its
+ * component tree out in logical units, exactly as the CLAP side does in
+ * guiSetParent. Handing it the device size (scaled) laid the tree out in device
+ * pixels: at 200% the controls stayed the same pixel count, i.e. half their
+ * physical size, and the window was right while the interface was tiny.
+ * view->width IS logical.
+ */
+static bool openNativeEditor(View* view, void* parent) {
+  Plugin* plugin = view->plugin;
+  // BEFORE open: the border is built there and reads the limits then.
+  prepareNativeEditor(view, plugin);
+  if (!gfx::NativeEditor::isAvailable() ||
+      !plugin->shared.nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams,
+                                        makeVst3EditorHost(plugin), (int) view->width,
+                                        (int) view->height))
+    return false;
+  if (view->contentScale != 1.0f) plugin->shared.nativeEditor.setScale(view->contentScale);
+  plugin->shared.guiIsNative = true;
+  if (!startEditorPump(view)) {
+    // Nothing will ever call it. No editor is a thing a host can report; a
+    // picture that ignores the mouse is not.
+    plugin->shared.nativeEditor.close();
+    plugin->shared.guiIsNative = false;
+    return false;
+  }
+  view->attached = true;
+  return true;
+}
+
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewAttached(void* self, void* parent,
                                                              Steinberg_FIDString type) {
   View* view = ownerOfView(self);
   if (!view->plugin || !parent) return Steinberg_kResultFalse;
   if (!type || std::strcmp(type, nativePlatformType()) != 0) return Steinberg_kResultFalse;
   Plugin* plugin = view->plugin;
+  // Moved to another window without being taken out of the first. What it asked
+  // the host's loop for is for the editor that is about to go.
+  if (view->attached) viewRemoved(self);
   plugin->shared.uiEchoValid = false;
 
   // The same choice the CLAP side makes, from the same function, so one
@@ -3309,24 +3432,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewAttached(void* self, void* p
   const EditorChoice choice = clapwrap::editorChoice();
   if (choice.backend == EditorBackend::None) return Steinberg_kResultFalse;
   plugin->shared.guiIsNative = choice.backend == EditorBackend::Native;
-  if (plugin->shared.guiIsNative) {
-    // BEFORE open: the border is built there and reads the limits then.
-    prepareNativeEditor(view, plugin);
-    // LOGICAL size, with the scale applied SEPARATELY -- the native editor
-    // lays its component tree out in logical units, exactly as the CLAP side
-    // does in guiSetParent. Handing it the device size (scaled) laid the tree
-    // out in device pixels: at 200% the controls stayed the same pixel count,
-    // i.e. half their physical size, and the window was right while the
-    // interface was tiny. view->width IS logical.
-    if (!plugin->shared.nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams,
-                                          makeVst3EditorHost(plugin), (int) view->width,
-                                          (int) view->height))
-      return Steinberg_kResultFalse;
-    if (view->contentScale != 1.0f)
-      plugin->shared.nativeEditor.setScale(view->contentScale);
-    view->attached = true;
-    return Steinberg_kResultOk;
-  }
+  if (plugin->shared.guiIsNative)
+    return openNativeEditor(view, parent) ? Steinberg_kResultOk : Steinberg_kResultFalse;
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
   plugin->shared.webview.onMessage = [plugin](const BridgeMessage& m) { viewOnMessage(plugin, m); };
   plugin->shared.webview.onTick = [plugin]() { viewTick(plugin); };
@@ -3345,28 +3452,25 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewAttached(void* self, void* p
                                                 clapwrap::bridgeScriptFor(plugin->shared), kDesc.id);
 #else
   // X11EmbedWindowID hands the window id THROUGH the pointer, not as one.
-  const bool ok = plugin->shared.webview.create((unsigned long) (uintptr_t) parent, view->width,
-                                                view->height, clapwrap::uiHtml(),
-                                                clapwrap::bridgeScriptFor(plugin->shared), kDesc.id);
+  // In device pixels, as on Windows, and the page is told what one is worth.
+  plugin->shared.webview.setScale(view->contentScale);
+  const bool ok = plugin->shared.webview.create(
+      (unsigned long) (uintptr_t) parent, scaled(view->width, view->contentScale),
+      scaled(view->height, view->contentScale), clapwrap::uiHtml(),
+      clapwrap::bridgeScriptFor(plugin->shared), kDesc.id);
 #endif
   if (!ok) {
     // The webview did not start -- no WebView2 runtime, no WebKitGTK. The
     // native editor needs neither, so the plugin loses its designed face and
     // keeps every control rather than the other way round. Same fallback as
     // the CLAP side, for the same reason.
-    prepareNativeEditor(view, plugin);
-    if (!gfx::NativeEditor::isAvailable() ||
-        !plugin->shared.nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams,
-                                          makeVst3EditorHost(plugin), (int) view->width,
-                                          (int) view->height)) {
-      return Steinberg_kResultFalse;
-    }
-    if (view->contentScale != 1.0f)
-      plugin->shared.nativeEditor.setScale(view->contentScale);
-    plugin->shared.guiIsNative = true;
-    view->attached = true;
-    return Steinberg_kResultOk;
+    return openNativeEditor(view, parent) ? Steinberg_kResultOk : Steinberg_kResultFalse;
   }
+#if defined(__linux__)
+  // Turned by the host where the host does not run GTK. One without a loop to
+  // give has to be one that does.
+  startEditorTimer(view, 16);
+#endif
   plugin->shared.webview.setVisible(true);
   view->attached = true;
   return Steinberg_kResultOk;
@@ -3377,6 +3481,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewAttached(void* self, void* p
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewRemoved(void* self) {
   View* view = ownerOfView(self);
+  stopEditorPump(view); // while the socket it is watching is still open
   if (view->plugin) {
     // Both, unconditionally: guiIsNative says which one was opened, and the
     // webview fallback above changes that answer after the fact.
@@ -3472,6 +3577,9 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewSetContentScaleFactor(void* 
       view->plugin->shared.nativeEditor.setScale(factor);
     } else {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
+#if defined(__linux__)
+      view->plugin->shared.webview.setScale(factor); // WebView2 asks the screen, and GTK nobody
+#endif
       view->plugin->shared.webview.setSize(scaled(view->width, factor),
                                            scaled(view->height, factor));
 #endif
@@ -3608,6 +3716,71 @@ static Steinberg_uint32 SMTG_STDMETHODCALLTYPE viewScaleRelease(void* self) {
   return viewRelease(&iface->owner->iface);
 }
 
+/** The run loop's two objects. Their references are the view's, as the scale
+ *  interface's are: a host that holds one holds the thing it calls. */
+template <typename Iface>
+static Steinberg_uint32 SMTG_STDMETHODCALLTYPE loopIfaceAddRef(void* self) {
+  View* view = ((Iface*) self)->owner;
+  ++view->loopRefs;
+  return viewAddRef(&view->iface);
+}
+template <typename Iface>
+static Steinberg_uint32 SMTG_STDMETHODCALLTYPE loopIfaceRelease(void* self) {
+  View* view = ((Iface*) self)->owner;
+  --view->loopRefs;
+  return viewRelease(&view->iface);
+}
+template <typename Iface>
+static Steinberg_tresult loopIfaceQuery(void* self, const Steinberg_TUID iid,
+                                        const Steinberg_TUID own, void** obj) {
+  if (!obj) return Steinberg_kInvalidArgument;
+  *obj = nullptr;
+  if (!sameUid(iid, own) && !sameUid(iid, Steinberg_FUnknown_iid)) return Steinberg_kNoInterface;
+  *obj = self;
+  loopIfaceAddRef<Iface>(self);
+  return Steinberg_kResultOk;
+}
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewEventQuery(void* self,
+                                                               const Steinberg_TUID iid,
+                                                               void** obj) {
+  return loopIfaceQuery<ViewEventIface>(self, iid, Steinberg_Linux_IEventHandler_iid, obj);
+}
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewTimerQuery(void* self,
+                                                               const Steinberg_TUID iid,
+                                                               void** obj) {
+  return loopIfaceQuery<ViewTimerIface>(self, iid, Steinberg_Linux_ITimerHandler_iid, obj);
+}
+
+static void SMTG_STDMETHODCALLTYPE viewOnSocket(void* self, Steinberg_Linux_FileDescriptor) {
+  View* view = ((ViewEventIface*) self)->owner;
+  if (!view->plugin || !view->plugin->shared.guiIsNative) return;
+  if (view->timing) view->plugin->shared.nativeEditor.pumpInput();
+  else view->plugin->shared.nativeEditor.pumpEvents();
+}
+static void SMTG_STDMETHODCALLTYPE viewOnTimer(void* self) {
+  View* view = ((ViewTimerIface*) self)->owner;
+  if (!view->plugin) return;
+  if (view->plugin->shared.guiIsNative) view->plugin->shared.nativeEditor.pumpEvents();
+#if defined(__linux__) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+  else view->plugin->shared.webview.pump();
+#endif
+}
+
+inline Steinberg_Linux_IEventHandlerVtbl& viewEventVtbl() {
+  static Steinberg_Linux_IEventHandlerVtbl v = {
+      viewEventQuery, loopIfaceAddRef<ViewEventIface>, loopIfaceRelease<ViewEventIface>,
+      viewOnSocket,
+  };
+  return v;
+}
+inline Steinberg_Linux_ITimerHandlerVtbl& viewTimerVtbl() {
+  static Steinberg_Linux_ITimerHandlerVtbl v = {
+      viewTimerQuery, loopIfaceAddRef<ViewTimerIface>, loopIfaceRelease<ViewTimerIface>,
+      viewOnTimer,
+  };
+  return v;
+}
+
 inline void destroyView(View* view) {
   // Released while still attached -- a host that skipped removed(). The
   // editor stayed in the host's window with nothing owning it, and its resize
@@ -3634,6 +3807,10 @@ Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE controllerCreateView(void* self,
   view->iface.owner = view;
   view->scaleIface.lpVtbl = &scaleVtbl();
   view->scaleIface.owner = view;
+  view->eventIface.lpVtbl = &viewEventVtbl();
+  view->eventIface.owner = view;
+  view->timerIface.lpVtbl = &viewTimerVtbl();
+  view->timerIface.owner = view;
   view->plugin = plugin;
   view->width = plugin->shared.guiWidth;
   view->height = plugin->shared.guiHeight;

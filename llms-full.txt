@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 286 headers, 844 public types.
+not have. 287 headers, 848 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -1462,6 +1462,14 @@ a graph of hosted plugins
 
 PluginGraph
 
+### gtk_start.h
+
+starting GTK inside a program that is not a GTK program
+
+`sdk/include/sonore/gtk_start.h`
+
+(no public types)
+
 ### gui.h
 
 the plugin's native interface
@@ -1492,7 +1500,7 @@ hosting OTHER people's plugins
 
 `sdk/include/sonore/host.h`
 
-MpscQueue, PluginDescription, HostedParam, ParamIdIndex, ParamEdit, HostedPlugin, ClapPlugin, ParamQueue, ParameterChanges, OutParamQueue, OutParameterChanges, ComponentHandler2Face, ComponentHandler, PlugFrame, Steinberg_IPlugView, Steinberg_ViewRect, MemoryStream, EventList, Steinberg_Vst_Event, Vst3Plugin, HostLv2Feature, HostLv2Option, HostLv2WorkerSchedule, HostLv2WorkerInterface, HostLv2WorkRing, HostLv2UiDescriptor, HostLv2UiIdle, HostLv2UiResize, Lv2Port, Lv2Preset, Lv2Plugin, LadspaPlugin, LADSPAPluginFormat
+MpscQueue, PendingParams, PluginDescription, HostedParam, ParamIdIndex, EditorLoop, ParamEdit, HostedPlugin, ClapPlugin, ParamQueue, ParameterChanges, OutParamQueue, OutParameterChanges, ComponentHandler2Face, ComponentHandler, PlugFrame, Steinberg_IPlugView, Steinberg_ViewRect, MemoryStream, EventList, Steinberg_Vst_Event, Vst3Plugin, HostLv2Feature, HostLv2Option, HostLv2WorkerSchedule, HostLv2WorkerInterface, HostLv2WorkRing, HostLv2UiDescriptor, HostLv2UiIdle, HostLv2UiResize, Lv2Port, Lv2Preset, Lv2Plugin, LadspaPlugin, LADSPAPluginFormat
 
 ### host_au.h
 
@@ -2300,7 +2308,7 @@ the VST3 format wrapper
 
 `sdk/include/sonore/vst3_wrapper.h`
 
-UnitInfoIface, MidiMappingIface, NoteExpressionIface, ContextRequirementsIface, InfoListenerIface, ComponentIface, ProcessorIface, ControllerIface, ViewIface, ViewScaleIface, View, Plugin, SliceEventList, SliceParamQueue, SliceParamChanges, NoteExpressionSpec, Steinberg_Vst_NoteExpressionTypeInfo, Factory
+UnitInfoIface, MidiMappingIface, NoteExpressionIface, ContextRequirementsIface, InfoListenerIface, ComponentIface, ProcessorIface, ControllerIface, ViewIface, ViewScaleIface, ViewEventIface, ViewTimerIface, View, Plugin, SliceEventList, SliceParamQueue, SliceParamChanges, NoteExpressionSpec, Steinberg_Vst_NoteExpressionTypeInfo, Factory
 
 ### wasm_abi.h
 
