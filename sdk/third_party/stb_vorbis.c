@@ -954,8 +954,9 @@ static void *make_block_array(void *mem, int count, int size)
 // SONORE LOCAL FIX: every caller multiplies a count out of the file by a size,
 // which is a size_t, and this took an int: 0x20000001 comments of 8 bytes came
 // in as 8, and the caller then wrote four gigabytes there. So it takes what the
-// callers have, and says no to a header asking for more than any has a use for.
-#define SONORE_SETUP_LIMIT (256u << 20)
+// callers have, and says no to a header asking for more than any has a use for:
+// a real one takes a few hundred kilobytes, and a 17 KB file asked for 1.36 GB.
+#define SONORE_SETUP_LIMIT (64u << 20)
 
 static void *setup_malloc(vorb *f, size_t asked)
 {

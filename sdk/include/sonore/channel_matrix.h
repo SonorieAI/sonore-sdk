@@ -72,7 +72,10 @@ public:
    * Build the matrix from what the channels MEAN.
    *
    * Every output takes its own role at unity when the input has it. What is
-   * left over is folded by the standard rules: centre and surrounds split
+   * left over is folded by the standard rules: a surround goes to the other pair
+   * of surrounds if there is one -- as it is when that is only another name for
+   * the same speakers, at -3 dB when they have a signal of their own -- and
+   * otherwise centre and surrounds split
    * across front left and right at -3 dB, sides likewise. LFE is deliberately
    * NOT folded into full-range outputs: a subwoofer channel summed into the
    * mains is 10 dB of mud and the single most common downmix mistake.
@@ -110,6 +113,30 @@ public:
         // Folding everything to a single channel: a mono output.
         if (mono >= 0) gain_[(size_t) mono][i] = minus3dB;
         continue;
+      }
+
+      // 5.1 comes with its surrounds called back or side, depending on who is
+      // asked, and 7.1 has both. Sent to the fronts, the room behind moved to
+      // the screen whenever the two ends used different names.
+      const auto toSurround = [&](uint8_t sibling) {
+        const long there = findOutput(sibling);
+        if (there < 0) return false;
+        bool taken = false;
+        for (size_t k = 0; k < inputs_; ++k) taken = taken || inputRoles[k] == sibling;
+        gain_[(size_t) there][i] = taken ? minus3dB : 1.0f;
+        return true;
+      };
+      if (role == kChannelBL && toSurround(kChannelSL)) continue;
+      if (role == kChannelBR && toSurround(kChannelSR)) continue;
+      if (role == kChannelSL && toSurround(kChannelBL)) continue;
+      if (role == kChannelSR && toSurround(kChannelBR)) continue;
+      if (role == kChannelBC) {
+        long l = findOutput(kChannelBL), r = findOutput(kChannelBR);
+        if (l < 0 || r < 0) l = findOutput(kChannelSL), r = findOutput(kChannelSR);
+        if (l >= 0 && r >= 0) {
+          gain_[(size_t) l][i] = gain_[(size_t) r][i] = minus3dB;
+          continue;
+        }
       }
 
       switch (role) {

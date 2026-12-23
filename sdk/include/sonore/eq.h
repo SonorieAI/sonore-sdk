@@ -362,6 +362,9 @@ public:
     if (!snapNow && band.shape == band_[i].shape && band.hz == band_[i].hz &&
         band.gainDb == band_[i].gainDb && band.q == band_[i].q && band.enabled == band_[i].enabled)
       return;
+    // One that was off was not run: what it was playing when it went off is not
+    // what it plays when it comes back.
+    if (band.enabled && !band_[i].enabled) filter_[i].reset();
     band_[i] = band;
     if (snapNow) {
       snap(i);

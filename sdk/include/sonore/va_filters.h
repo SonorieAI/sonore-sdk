@@ -67,7 +67,7 @@ public:
    *  (see above). Recomputes the coefficients, a tangent and a few
    *  divisions; no allocation. */
   void setCutoff(float hz) {
-    cutoff_ = clampf(hz, 20.0f, sr_ * 0.45f);
+    cutoff_ = hz;
     update();
   }
   /** 0..1. Self-oscillation arrives near the top -- with saturation on,
@@ -148,7 +148,10 @@ private:
   };
 
   void update() {
-    const float g = std::tan(kPi * cutoff_ / sr_);
+    // Held under the rate there is NOW. Held in setCutoff() alone, a filter
+    // opened to 40 kHz at 192 and moved to 44.1 had its corner past the end of
+    // the tangent, and went to infinity.
+    const float g = std::tan(kPi * clampf(cutoff_, 20.0f, sr_ * 0.45f) / sr_);
     const float G4 = 0.5f * g / (1.0f + g);
     const float G3 = 0.5f * g / (1.0f + g - 0.5f * g * G4);
     const float G2 = 0.5f * g / (1.0f + g - 0.5f * g * G3);
@@ -221,7 +224,7 @@ public:
   /** The cutoff in Hz, 1 kHz by default, clamped to 20 Hz up to 0.45 of the
    *  rate. Recomputes the coefficient, a tangent; no allocation. */
   void setCutoff(float hz) {
-    cutoff_ = clampf(hz, 20.0f, sr_ * 0.45f);
+    cutoff_ = hz;
     update();
   }
   /** 0..1 maps onto K = 0..1.99; it screams at the top. */
@@ -265,7 +268,7 @@ private:
   }
   inline float hp(float x, float& s) const { return x - lp(x, s); }
   void update() {
-    const float g = std::tan(kPi * cutoff_ / sr_);
+    const float g = std::tan(kPi * clampf(cutoff_, 20.0f, sr_ * 0.45f) / sr_);
     G_ = g / (1.0f + g);
   }
 

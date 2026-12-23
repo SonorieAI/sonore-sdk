@@ -530,6 +530,10 @@ public:
    *  get the same gain, set by the louder one, so the image holds still.
    *  No allocation; O(1) per sample. */
   inline void process(T& left, T& right) {
+    // A sample that is not audio is a gap: kept, it was infinity times a gain
+    // of nothing on its way out.
+    if (!(std::fabs(left) <= T(1e18))) left = T(0.0);
+    if (!(std::fabs(right) <= T(1e18))) right = T(0.0);
     const T peak = std::fabs(left) > std::fabs(right) ? std::fabs(left) : std::fabs(right);
     const T target = peak > ceiling_ ? ceiling_ / peak : T(1.0);
     const int window = lookahead_ + 1; // this sample and the N before it

@@ -129,6 +129,10 @@ public:
   /** [audio-thread] One stereo frame, in place, latencySamples() late, both
    *  channels at the same gain. Allocation-free. */
   inline void process(float& left, float& right) {
+    // A sample that is not audio is a gap. Kept, it was infinity times a gain
+    // of nothing on its way out, and a window of silence on either side of it.
+    if (!(std::fabs(left) <= 1e18f)) left = 0.0f;
+    if (!(std::fabs(right) <= 1e18f)) right = 0.0f;
     // The detector: the louder of the sample peak and the 8x
     // inter-sample estimate (kDetectorLag samples behind, which the longer
     // signal delay absorbs). The margin covers the estimator's bound.
@@ -162,6 +166,10 @@ public:
     // and a +12 dBFS click went through a -1 dB ceiling at +12.
     const uint64_t now = counter_++;
     targets_[now % (uint64_t) kMaxWindow] = target;
+    // What is too old goes first. After the new one, a window of the longest
+    // look-ahead that only ever rose -- a long fade -- filled the ring, and a
+    // full ring reads as an empty one.
+    while (head_ != tail_ && now - deque_[head_] >= (uint64_t) window) head_ = (head_ + 1) % kMaxWindow;
     while (head_ != tail_) {
       const uint64_t back = deque_[(tail_ + kMaxWindow - 1) % kMaxWindow];
       if (targets_[back % (uint64_t) kMaxWindow] < target) break;
@@ -169,7 +177,6 @@ public:
     }
     deque_[tail_] = now;
     tail_ = (tail_ + 1) % kMaxWindow;
-    while (head_ != tail_ && now - deque_[head_] >= (uint64_t) window) head_ = (head_ + 1) % kMaxWindow;
     const float minimum = targets_[deque_[head_] % (uint64_t) kMaxWindow];
 
     // Boxcar of the same length: the linear attack ramp.

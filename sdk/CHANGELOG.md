@@ -39,6 +39,13 @@ Everything since the last release, newest work included. Short hashes point at t
 
 #### Sound
 
+- A filter turned while it plays carries over what it was playing: `Biquad` and `IirSection` (so every EQ, crossover and `CascadedIir`, and the `Phaser`'s sweep) and `SpringReverb`'s dispersion. The two numbers a section keeps mean something only beside the coefficients they were made with, and a preset that took a band from 8 kHz to 40 Hz popped at 16 times the level it was playing. A filter nobody turns is bit-identical.
+- `LogRamp` out of silence ramps from its floor (-120 dB) and arrives on time; it jumped to the target, a click at the start of every fade-in.
+- `ADSR` and `Dahdsr`: a sustain turned under a held note is gone to in a few milliseconds. `Tremolo::setDepth()` and `AutoPan::setDepth()` glide over 10 ms. Each stepped once a block for as long as the knob moved.
+- `TapeSaturator`: the drive is taken out again inside the loop, where it was put in, so turning it down no longer plays the last 4 ms at the new gain (31 times full scale, from +36 to -24 dB). A setting left alone sounds as it did. `reset()` restarts the flutter noise, so two bounces match.
+- `ModalResonator` runs in double: a 20 Hz mode at 192 kHz rang 93 cents off. A mode retuned while it rings goes on at the level it had.
+- `HardSyncOscillator` corrects both edges when the slave wraps in the sample it is reset in, which at a whole ratio is every cycle: it was up to 1.0 out on that sample.
+- `ChannelMatrix::buildFromRoles()`: surrounds go to the other pair of surrounds when the output calls them by the other name (back or side), and 7.1 into 5.1 puts the back pair there at -3 dB; both went to the front left and right. A back centre goes between them.
 - `special::kaiser()` returns the Kaiser window's own value at its two ends, 1/I0(beta), where it returned 0. Every Kaiser-windowed kernel had its first and last taps cut: `FirFilter` with `FirWindow::Kaiser` and `designLowpassToSpec()`, and the linear-phase `ParametricEq`'s kernel window. Those kernels change in their end taps (a few thousandths of the centre tap); beta 0 is now the rectangle.
 - The scalar `Vec4f::abs()` (a build with `SONORE_NO_SIMD`, or wasm without `-msimd128`) clears the sign bit, as SSE2, NEON and wasm simd128 do. It returned -0.0 for -0.0 and kept a negative NaN negative, so the scalar preview could differ from the plugin in that bit.
 - A `DryWetMixer` gliding toward a gain of 1 stalled in float about 3e-5 short of it and stayed there, so a mix automated back to 0 % never gave back exactly the dry signal (nor 100 % exactly the wet), here and in every class built on the mixer. It lands now. Everything the glide produced before it stalled is bit-identical.
@@ -637,6 +644,10 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### DSP
 
+- `DiodeLadder` and `SallenKeyFilter` hold their cutoff under the sample rate there is now. One opened to 40 kHz at 192 kHz and moved to 44.1 went to infinity. `Lfo` and `HardSyncOscillator` keep the frequency asked for through a lower rate, as the filters do.
+- `Lfo` keeps its phase in double: a fifty-second cycle was 0.3 % of a turn out after a quarter of one.
+- `ParametricEq`: a band switched back on starts empty; it finished what it was playing when it went off.
+- `TruePeakLimiter` at its longest look-ahead held its ceiling except through a fade as long as the window. `Limiter` and `TruePeakLimiter` treat a NaN or infinite sample as a gap, and `TruePeakMeter` no longer holds one until a reset.
 - Round 30, dynamics, saturation, delays and reverbs:
   - `TapeSaturator` recovers after one NaN or infinite sample. It stuck in the record-EQ state and the hysteresis then turned every sample to zero: finite silence, which the output guard cannot catch. (1903a15)
   - `FdnReverb`: a size change fades the right channel's second tap with the lines; it jumped, a click 25 times the tone's own step. (de553a7)

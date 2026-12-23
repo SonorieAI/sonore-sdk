@@ -9682,13 +9682,19 @@ static void testLogRamp() {
     check(finite, "a fade to silence stays finite all the way down");
     check(ramp.value() == 0.0f, "…and ends at exactly zero, not near it");
 
-    // And OUT of silence, which is the direction that cannot ramp at all:
-    // multiplying zero by anything is zero for ever.
+    // And OUT of silence, where multiplying zero is zero for ever: it starts
+    // from the floor. It used to jump, a click at the start of every fade-in.
     LogRamp up;
     up.setup((float) kRate, 5.0f);
     up.snap(0.0f);
     up.setTarget(1.0f);
-    check(up.value() == 1.0f, "a ramp out of silence jumps rather than staying silent for ever");
+    const bool ramps = up.isRamping() && up.next() < 1e-5f;
+    int steps = 1;
+    while (up.isRamping()) {
+      up.next();
+      ++steps;
+    }
+    check(ramps && steps == 240 && up.value() == 1.0f, "a ramp out of silence starts out of silence, takes its time, and arrives");
   }
 }
 
@@ -10162,7 +10168,8 @@ static void testAudioInputRing() {
   // 1.36 GB of setup memory: stb_vorbis allocated and touched all of it for
   // 1.6 s before refusing the stream -- a corrupt sample in a preset bank made
   // the plugin take over a gigabyte inside the host. The setup is capped now,
-  // and the stream refused as out of memory before anything that size.
+  // and the stream refused before anything that size. (It is refused sooner
+  // still: it has a comment that says it is longer than the file.)
   {
     std::vector<uint8_t> bomb;
     const bool have = sonore::lossydetail::readFile(SONORE_TEST_DATA_DIR "/ogg_setup_bomb.ogg", &bomb);
@@ -10174,9 +10181,11 @@ static void testAudioInputRing() {
     sonore::WavData refused;
     const bool read = sonore::readAudioFile(SONORE_TEST_DATA_DIR "/ogg_setup_bomb.ogg", &refused);
     char line[200];
-    std::snprintf(line, sizeof(line), "an Ogg file whose codebooks ask for 1.36 GB is refused as out "
-                  "of memory before any of it is allocated (error %d)", error);
-    check(have && !v && error == sonore::codec::VORBIS_outofmem && !read, line);
+    std::snprintf(line, sizeof(line), "an Ogg file whose codebooks ask for 1.36 GB is refused "
+                  "before any of it is allocated (error %d)", error);
+    check(have && !v && !read &&
+              (error == sonore::codec::VORBIS_outofmem || error == sonore::codec::VORBIS_invalid_setup),
+          line);
   }
 
   // A device is found again by name. Lists are numbered by position, and an
@@ -39837,6 +39846,384 @@ static void testMeterMovement() {
   }
 }
 
+/** How far a processor set up at one rate and moved to another is from one that
+ *  was set up there to begin with. */
+template <typename Make, typename Run>
+static double movedAway(float from, float to, Make make, Run run) {
+  auto moved = make(from), fresh = make(to);
+  moved.setSampleRate(to);
+  moved.reset();
+  fresh.reset();
+  double worst = 0.0;
+  uint32_t seed = 1;
+  for (int i = 0; i < 4000; ++i) {
+    seed = seed * 1664525u + 1013904223u;
+    const float x = (float) (int32_t) seed / 4294967296.0f;
+    const double apart = std::fabs((double) run(moved, x) - (double) run(fresh, x));
+    worst = apart <= worst ? worst : apart; // and not a number is the worst of all
+  }
+  return worst;
+}
+
+static void testMovedRate() {
+  std::printf("a filter or an oscillator taken to another sample rate\n");
+  const float moves[][2] = {{192000.0f, 44100.0f}, {48000.0f, 96000.0f}, {22050.0f, 192000.0f}};
+  for (const auto& m : moves) {
+    char what[96];
+    const auto at = [&](const char* name) {
+      std::snprintf(what, sizeof(what), "%s, %.0f to %.0f Hz", name, (double) m[0], (double) m[1]);
+      return what;
+    };
+    const auto through = [](auto& f, float x) { return f.process(x); };
+    checkNear(movedAway(m[0], m[1], [](float sr) {
+      sonore::DiodeLadder f; f.setSampleRate(sr); f.setCutoff(40000.0f); f.setResonance(0.3f); return f;
+    }, through), 0.0, 1e-6, at("DiodeLadder"));
+    for (const auto mode : {sonore::SallenKeyFilter::Mode::Lowpass, sonore::SallenKeyFilter::Mode::Highpass})
+      checkNear(movedAway(m[0], m[1], [mode](float sr) {
+        sonore::SallenKeyFilter f; f.setMode(mode); f.setSampleRate(sr); f.setCutoff(40000.0f);
+        f.setResonance(0.3f); return f;
+      }, through), 0.0, 1e-6, at("SallenKeyFilter"));
+    const auto on = [](auto& o, float) { return o.next(); };
+    checkNear(movedAway(m[0], m[1], [](float sr) {
+      sonore::HardSyncOscillator o; o.setSampleRate(sr); o.setRatio(1.7f); o.setMasterFreq(12500.0f); return o;
+    }, on), 0.0, 1e-6, at("HardSyncOscillator"));
+    checkNear(movedAway(m[0], m[1], [](float sr) {
+      sonore::Lfo o; o.setSampleRate(sr); o.setRate(12500.0f); return o;
+    }, on), 0.0, 1e-6, at("Lfo"));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// A knob turned while it sounds
+// ---------------------------------------------------------------------------
+static void testLevelsAreGoneTo() {
+  std::printf("\n[a level that is turned is gone to]\n");
+  // A note held at one level and then told another, as a host's block does it.
+  const auto held = [](auto envelope, float* step, float* where, bool* steady) {
+    typename decltype(envelope)::Parameters p;
+    p.sustain = 0.8f;
+    envelope.setSampleRate(48000.0f);
+    envelope.setParameters(p);
+    envelope.noteOn();
+    float level = 0.0f;
+    for (int i = 0; i < 48000; ++i) level = envelope.getNextSample();
+    *steady = level == 0.8f;
+    p.sustain = 0.2f;
+    envelope.setParameters(p);
+    *step = 0.0f;
+    for (int i = 0; i < 4800; ++i) {
+      const float next = envelope.getNextSample();
+      *step = std::max(*step, std::fabs(next - level));
+      level = next;
+    }
+    *where = level;
+  };
+  float step = 0.0f, where = 0.0f;
+  bool steady = false;
+  held(sonore::ADSR(), &step, &where, &steady);
+  check(steady && step < 0.01f, "the sustain of a held note does not jump when it is turned");
+  check(where == 0.2f, "and is exactly there a moment later");
+  held(sonore::Dahdsr(), &step, &where, &steady);
+  check(steady && step < 0.01f && where == 0.2f, "nor that of the one with a delay and a hold");
+
+  // Depth, over a steady input: what is left is the gain.
+  sonore::Tremolo tremolo;
+  tremolo.setSampleRate(48000.0f);
+  tremolo.setRate(1.0f);
+  tremolo.setDepth(0.0f);
+  float last = tremolo.process(1.0f);
+  check(last == 1.0f, "a tremolo starts at the depth it was given");
+  for (int i = 0; i < 12000; ++i) last = tremolo.process(1.0f); // to the top of the swing
+  tremolo.setDepth(1.0f);
+  step = 0.0f;
+  float least = 1.0f;
+  for (int i = 0; i < 48000; ++i) {
+    const float next = tremolo.process(1.0f);
+    step = std::max(step, std::fabs(next - last));
+    last = next;
+    least = std::min(least, next);
+  }
+  check(step < 0.01f && least < 0.01f, "and goes to the next one without a click");
+
+  sonore::AutoPan pan;
+  pan.setSampleRate(48000.0f);
+  pan.setRate(1.0f);
+  pan.setDepth(0.0f);
+  float l = 0.0f, r = 0.0f;
+  for (int i = 0; i < 12000; ++i) pan.process(1.0f, l, r);
+  pan.setDepth(1.0f);
+  step = 0.0f;
+  float most = 0.0f;
+  for (int i = 0; i < 48000; ++i) {
+    const float before = r;
+    pan.process(1.0f, l, r);
+    step = std::max(step, std::fabs(r - before));
+    most = std::max(most, r);
+  }
+  check(step < 0.01f && most > 0.99f, "as an auto-pan does");
+}
+
+/** Low notes and slow cycles, whose steps are the last bits of a float. */
+static void testLowAndSlow() {
+  using namespace sonore;
+  std::printf("\n[low notes and slow cycles]\n");
+  double cents = 0.0;
+  for (float sr : {48000.0f, 192000.0f})
+    for (float hz : {20.0f, 40.0f}) {
+      ModalResonator<1> bell;
+      bell.setNumModes(1);
+      bell.setMode(0, hz, 4.0f, 1.0f);
+      bell.setSampleRate(sr);
+      double last = 0.0, first = -1.0, end = 0.0;
+      int turns = 0;
+      for (int i = 0; i < (int) sr * 3; ++i) {
+        const double y = (double) bell.process(i == 0 ? 1.0f : 0.0f);
+        if (last < 0.0 && y >= 0.0) {
+          end = (double) (i - 1) - last / (y - last);
+          if (first < 0.0) first = end;
+          else ++turns;
+        }
+        last = y;
+      }
+      const double got = (double) turns * (double) sr / (end - first);
+      cents = std::fmax(cents, std::fabs(1200.0 * std::log2(got / (double) hz)));
+    }
+  checkNear(cents, 0.0, 0.2, "a mode at 20 or 40 Hz rings at 20 or 40 Hz");
+  double worst = 0.0;
+  for (float rate : {48000.0f, 192000.0f})
+    for (float hz : {0.02f, 0.05f, 0.1f}) {
+      Lfo lfo;
+      lfo.setSampleRate(rate);
+      lfo.setRate(hz);
+      for (long i = 0, n = (long) (rate / hz + 0.5f) / 4; i < n; ++i) lfo.next();
+      worst = std::fmax(worst, std::fabs((double) lfo.phase() - 0.25));
+    }
+  checkNear(worst, 0.0, 1e-4, "an LFO of fifty seconds is a quarter through after twelve and a half");
+}
+
+static void testTurnedWhilePlaying() {
+  std::printf("\n[a control turned while something plays]\n");
+  // ── A control turned while something plays ──
+  //
+  // From one end to the other in one step, as a preset does it. What comes out
+  // may be as loud as either of the two settings, and a little; it was tens of
+  // times full scale, and nobody had looked.
+  {
+    const auto turned = [&](auto process, auto turn) {
+      uint32_t seed = 5;
+      float loudest = 0.0f;
+      for (int i = 0; i < 48000; ++i) {
+        if (i % 4801 == 4800) turn((i / 4801) & 1);
+        seed = seed * 1664525u + 1013904223u;
+        const float x = 0.2f * (float) std::sin(0.0072 * i) + 0.05f * (float) (int32_t) seed / 2147483648.0f;
+        loudest = std::fmax(loudest, std::fabs(process(x)));
+      }
+      return loudest;
+    };
+    char msg[200];
+    sonore::Biquad bell;
+    bell.setSampleRate(48000.0f);
+    bell.peak(40.0f, 2.0f, 12.0f);
+    float loud = turned([&](float x) { return bell.process(x); }, [&](int k) { bell.peak(k ? 40.0f : 8000.0f, 2.0f, 12.0f); });
+    std::snprintf(msg, sizeof(msg), "an EQ band turned from 8 kHz to 40 Hz does not pop (%.2f)", loud);
+    check(loud < 1.0f, msg);
+
+    sonore::Biquad shelf;
+    shelf.setSampleRate(48000.0f);
+    shelf.setCoefficients(0.5, 0.0, 0.0, -0.5, 0.0);
+    loud = turned([&](float x) { return shelf.process(x); },
+                  [&](int k) { shelf.setCoefficients(k ? 0.5 : 0.001, 0.0, 0.0, k ? -0.5 : -0.999, 0.0); });
+    std::snprintf(msg, sizeof(msg), "nor does a first-order filter, which has half as much to remember (%.2f)", loud);
+    check(loud < 0.5f, msg);
+
+    sonore::LinkwitzRiley split;
+    split.setSampleRate(48000.0f);
+    split.setCrossover(40.0f);
+    loud = turned([&](float x) { float l, h; split.process(x, l, h); return l + h; }, [&](int k) { split.setCrossover(k ? 40.0f : 8000.0f); });
+    std::snprintf(msg, sizeof(msg), "nor a crossover (%.2f)", loud);
+    check(loud < 1.0f, msg);
+
+    sonore::LinkwitzRileyN<8> steep;
+    steep.setSampleRate(48000.0f);
+    steep.setCrossover(40.0f, 8);
+    loud = turned([&](float x) { float l, h; steep.process(x, l, h); return l + h; }, [&](int k) { steep.setCrossover(k ? 40.0f : 8000.0f, 8); });
+    std::snprintf(msg, sizeof(msg), "nor one of the eighth order (%.2f)", loud);
+    check(loud < 1.0f, msg);
+
+    sonore::CascadedIir<8> cheby;
+    cheby.setSampleRate(48000.0f);
+    cheby.designChebyshev2Lowpass(8000.0f, 7, 60.0f);
+    loud = turned([&](float x) { return cheby.process(x); },
+                  [&](int k) { if (k) cheby.designChebyshev2Lowpass(8000.0f, 7, 60.0f); else cheby.designChebyshevLowpass(60.0f, 7, 1.0f); });
+    std::snprintf(msg, sizeof(msg), "nor a Chebyshev turned into another (%.2f)", loud);
+    check(loud < 1.0f, msg);
+
+    static sonore::SpringReverb<> spring;
+    spring.prepare(sonore::ProcessSpec{48000.0, 128, 2});
+    loud = turned([&](float x) { float l = x, r = x; spring.process(l, r); return l; },
+                  [&](int k) { sonore::SpringReverb<>::Parameters p; p.mix = 1.0f; p.tension = k ? 1.0f : 0.0f; p.transitionHz = k ? 300.0f : 8000.0f; spring.setParameters(p); });
+    std::snprintf(msg, sizeof(msg), "nor a spring (%.2f)", loud);
+    check(loud < 2.0f, msg);
+
+    sonore::ModalResonator<> bar;
+    bar.setSampleRate(48000.0f);
+    bar.setNumModes(1);
+    bar.setMode(0, 8000.0f, 1.0f, 1.0f);
+    bar.process(1.0f);
+    for (int i = 0; i < 100; ++i) bar.process(0.0f);
+    bar.setMode(0, 60.0f, 1.0f, 1.0f);
+    float rings = 0.0f;
+    for (int i = 0; i < 4800; ++i) rings = std::fmax(rings, std::fabs(bar.process(0.0f)));
+    std::snprintf(msg, sizeof(msg), "a ringing mode retuned goes on ringing as loud as it was (%.2f)", rings);
+    check(rings > 0.7f && rings < 1.1f, msg);
+
+    static sonore::TapeSaturator tape;
+    tape.setSampleRate(48000.0f);
+    loud = turned([&](float x) { return tape.process(x); },
+                  [&](int k) { sonore::TapeSaturator::Parameters p; p.driveDb = k ? 36.0f : -24.0f; tape.setParameters(p); });
+    std::snprintf(msg, sizeof(msg), "tape turned down from full drive does not play what it just recorded at the new gain (%.2f)", loud);
+    check(loud < 1.5f, msg);
+
+
+    static sonore::ParametricEq<1> toggled;
+    sonore::ParametricEq<1>::Band low;
+    low.enabled = true;
+    low.gainDb = 12.0f;
+    low.hz = 60.0f;
+    low.q = 8.0f;
+    toggled.setSampleRate(48000.0f);
+    toggled.setBand(0, low, true);
+    for (int i = 0; i < 9600; ++i) toggled.process((float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+    low.enabled = false;
+    toggled.setBand(0, low);
+    for (int i = 0; i < 48000; ++i) toggled.process(0.0f);
+    low.enabled = true;
+    toggled.setBand(0, low);
+    float heard = 0.0f;
+    for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(toggled.process(0.0f)));
+    check(heard < 1e-6f, "a band that is switched on does not finish what it was playing when it went off");
+  }
+  { // Synced at a whole ratio, the slave wraps in the very sample it is reset in.
+    sonore::HardSyncOscillator synced;
+    sonore::Oscillator plain;
+    synced.setSampleRate(48000.0f);
+    plain.setSampleRate(48000.0f);
+    synced.setRatio(1.0f);
+    synced.setMasterFreq(1234.5f);
+    plain.setFreq(1234.5f);
+    float apart = 0.0f;
+    for (int i = 0; i < 48000; ++i) {
+      const float a = synced.next(), b = plain.saw();
+      if (i > 0) apart = std::fmax(apart, std::fabs(a - b));
+    }
+    char msg[120];
+    std::snprintf(msg, sizeof(msg), "synced to itself it is the saw it would have been (%.4f apart)", apart);
+    check(apart < 0.02f, msg);
+  }
+}
+
+/** What a limiter lets by when it is given a sample that is not audio, or a fade
+ *  as long as its look-ahead; and which speaker the surrounds come out of. */
+static void testLimitsAndSurrounds() {
+  using namespace sonore;
+  std::printf("\n[limiters at their limits, and the speakers behind]\n");
+  ProcessSpec spec;
+  spec.sampleRate = 48000.0;
+  spec.maximumBlockSize = 512;
+  spec.numChannels = 2;
+  {
+    const auto longest = [&](auto& limiter, const char* late, const char* held) {
+      limiter.prepare(spec);
+      limiter.setCeiling(-6.0f);
+      limiter.setRelease(1.0f);
+      limiter.setLookahead(1000.0f);
+      const int behind = limiter.latencySamples();
+      int heard = -1;
+      for (int i = 0; i < behind + 100 && heard < 0; ++i) {
+        float l = i == 0 ? 0.25f : 0.0f, r = l;
+        limiter.process(l, r);
+        if (l > 0.2f) heard = i;
+      }
+      check(heard == behind, late);
+      float loudest = 0.0f;
+      for (int i = 0; i < 40000; ++i) {
+        const float level = 4.0f * std::exp(-(float) (i % 9000) / 3000.0f) * ((i & 1) ? -1.0f : 1.0f);
+        float l = level, r = level;
+        limiter.process(l, r);
+        loudest = std::fmax(loudest, std::fabs(l));
+      }
+      check(loudest <= sonore::dbToGain(-6.0f) * 1.0001f, held);
+    };
+    static sonore::Limiter<> sample;
+    static sonore::TruePeakLimiter truePeak;
+    longest(sample, "a limiter at its longest look-ahead is as late as it says", "...and holds its ceiling");
+    longest(truePeak, "so is a true-peak one", "...and holds its ceiling through a long fade");
+  }
+  // One sample that is not a number, or is infinite, in a quiet passage.
+  {
+    const auto loudest = [&](auto& limiter, float bad) {
+      limiter.prepare(spec);
+      limiter.setCeiling(-1.0f);
+      float most = 0.0f;
+      for (int i = 0; i < 4800; ++i) {
+        float l = i == 1000 ? bad : 0.1f, r = l;
+        limiter.process(l, r);
+        most = std::fmax(most, std::isfinite(l) && std::isfinite(r) ? std::fmax(std::fabs(l), std::fabs(r)) : 1e9f);
+      }
+      return most;
+    };
+    static sonore::Limiter<> sample;
+    static sonore::TruePeakLimiter truePeak;
+    bool quiet = true;
+    for (float bad : {std::nanf(""), HUGE_VALF, -HUGE_VALF})
+      quiet = quiet && loudest(sample, bad) < 0.11f && loudest(truePeak, bad) < 0.11f;
+    check(quiet, "a sample that is not audio is a gap in a limiter, not a click at the ceiling");
+    sonore::TruePeakMeter meter;
+    for (int i = 0; i < 480; ++i) meter.process(i == 100 ? HUGE_VALF : 0.25f);
+    check(meter.peakLinear() < 0.4f, "...and nothing to a true-peak meter, which holds what it saw");
+  }
+  // Surrounds stay behind, whatever the two ends call them.
+  {
+    const uint8_t back[6] = {kChannelFL, kChannelFR, kChannelFC, kChannelLFE, kChannelBL, kChannelBR};
+    const uint8_t side[6] = {kChannelFL, kChannelFR, kChannelFC, kChannelLFE, kChannelSL, kChannelSR};
+    const uint8_t seven[8] = {kChannelFL, kChannelFR, kChannelFC, kChannelLFE,
+                              kChannelBL, kChannelBR, kChannelSL, kChannelSR};
+    ChannelMatrix m;
+    const auto straight = [&] {
+      for (size_t o = 0; o < 6; ++o)
+        for (size_t i = 0; i < 6; ++i)
+          if (m.getGain(o, i) != (o == i ? 1.0f : 0.0f)) return false;
+      return true;
+    };
+    m.buildFromRoles(back, 6, side, 6);
+    const bool there = straight();
+    m.buildFromRoles(side, 6, back, 6);
+    check(there && straight(), "5.1 is 5.1 whether its surrounds are called back or side");
+    m.buildFromRoles(seven, 8, side, 6);
+    check(m.getGain(4, 6) == 1.0f && std::fabs(m.getGain(4, 4) - 0.70794578f) < 1e-5f &&
+              std::fabs(m.getGain(5, 5) - 0.70794578f) < 1e-5f && m.getGain(0, 4) == 0.0f,
+          "7.1 into 5.1 puts the back pair in the surrounds, not in the fronts");
+    const uint8_t rear[1] = {kChannelBC};
+    m.buildFromRoles(rear, 1, back, 6);
+    check(m.getGain(4, 0) > 0.7f && m.getGain(5, 0) > 0.7f && m.getGain(0, 0) == 0.0f,
+          "and a back centre is between them");
+  }
+  {
+    static sonore::TapeSaturator machine;
+    sonore::TapeSaturator::Parameters worn;
+    worn.wow = worn.flutter = 1.0f;
+    machine.setSampleRate(48000.0f);
+    machine.setParameters(worn);
+    std::vector<float> first, second;
+    for (std::vector<float>* take : {&first, &second}) {
+      machine.reset();
+      for (int i = 0; i < 24000; ++i)
+        take->push_back(machine.process(0.3f * (float) std::sin(0.13 * (double) i)));
+    }
+    check(allFinite(first) && first == second, "a worn tape bounced twice is the same file twice");
+  }
+}
+
 /** What is destroyed while something still points at it, which an editor does all
  *  day: a page that closes itself, a list rebuilt from its own handler. What this
  *  can fail on is mostly the sanitized run. */
@@ -40073,6 +40460,11 @@ int main() {
   testCircuitPedalsRecover();
   testGrainEngineBadSettings();
   testZeroSampleRates();
+  testMovedRate();
+  testLevelsAreGoneTo();
+  testLowAndSlow();
+  testTurnedWhilePlaying();
+  testLimitsAndSurrounds();
   testGoneWhileHeld();
   testGfxGoneWhenTold();
   testDamagedOgg();

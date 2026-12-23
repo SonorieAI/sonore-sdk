@@ -301,7 +301,8 @@ using Glide = GlideT<float>;
  * and it is also what makes zero impossible: no number of multiplications
  * reaches it. A target at or below the floor is treated as the floor and then
  * snapped to exactly at the end, so a fade-out really does end in silence
- * rather than in something inaudible but not zero.
+ * rather than in something inaudible but not zero. A fade-in starts from the
+ * floor for the same reason: it used to jump, a click at the start of every one.
  */
 template <typename T>
 class LogRampT {
@@ -329,20 +330,20 @@ public:
 
   /** Ramp from the current value to `target`, straight in dB, arriving in
    *  exactly the setup() length. The same target again while a ramp to it
-   *  runs changes nothing. From silence (at or below kFloor) it jumps; to a
+   *  runs, or the value it is at already, changes nothing. From silence it
+   *  starts at the floor, since nothing multiplied is nothing for ever; to a
    *  target at or below kFloor it ramps to the floor and lands on the target
    *  on the last sample. For gains: the ramp works on magnitudes and keeps
    *  the current value's sign until it lands. One pow() per call. */
   void setTarget(T target) {
-    if (target == target_ && remaining_ > 0) return;
+    if (target == target_ && (remaining_ > 0 || current_ == target)) return;
     target_ = target;
     snapTo_ = target;
 
+    if (std::fabs(current_) < kFloor) current_ = target < T(0.0) ? -kFloor : kFloor;
     const T from = magnitude(current_);
     const T to = magnitude(target);
-    if (steps_ <= 0 || from <= kFloor) {
-      // Nothing to ramp FROM: a multiplicative ramp out of silence stays
-      // silent for ever, so this is the one case that has to jump.
+    if (steps_ <= 0) { // nobody has said how long
       current_ = target;
       remaining_ = 0;
       factor_ = T(1.0);
@@ -467,6 +468,76 @@ private:
  *  uses; OnePoleT<double> is the same processor in double. */
 using OnePole = OnePoleT<float>;
 
+namespace filterdetail {
+/**
+ * What a filter was holding, for the filter it is turned into.
+ *
+ * The two numbers a direct form keeps mean something only beside the
+ * coefficients they were made with. Beside others they are a different sound: a
+ * lowpass turned from 8 kHz to 40 Hz took the last few samples for the start of
+ * a slow swing, 26 times full scale. The pair a state-variable filter keeps, the
+ * charge in its two integrators, are levels whatever it is tuned to. So: from
+ * the one to the other under the old coefficients, and back under the new.
+ */
+class BiquadCarry {
+public:
+  /** The five numbers of a section, normalised so a0 is 1. */
+  struct Coefficients { double b0, b1, b2, a1, a2; };
+
+  /** Work out the way from the one filter to the other. False, and then nothing is changed, if either of the two is not a filter
+   *  that dies away. */
+  bool plan(const Coefficients& from, const Coefficients& to) {
+    double was[4], is[4];
+    if (!heldBy(from, was) || !heldBy(to, is)) return false;
+    // The inverse of `was`. A filter that has less than two things to remember
+    // -- a first-order one, a bell at 0 dB -- has none, and the smallest charge
+    // that explains what it holds is taken.
+    double back[4] = {0.0, 0.0, 0.0, 0.0};
+    const double size = was[0] * was[0] + was[1] * was[1] + was[2] * was[2] + was[3] * was[3];
+    const double det = was[0] * was[3] - was[1] * was[2];
+    if (std::fabs(det) > 1e-9 * size) {
+      back[0] = was[3] / det; back[1] = -was[1] / det;
+      back[2] = -was[2] / det; back[3] = was[0] / det;
+    } else if (size > 0.0) {
+      back[0] = was[0] / size; back[1] = was[2] / size;
+      back[2] = was[1] / size; back[3] = was[3] / size;
+    }
+    m_[0] = is[0] * back[0] + is[1] * back[2];
+    m_[1] = is[0] * back[1] + is[1] * back[3];
+    m_[2] = is[2] * back[0] + is[3] * back[2];
+    m_[3] = is[2] * back[1] + is[3] * back[3];
+    return true;
+  }
+  /** Carry one section's two state values over, after a plan() that said yes. */
+  template <typename Number>
+  void apply(Number& z1, Number& z2) const {
+    const double a = (double) z1, b = (double) z2;
+    z1 = (Number) (m_[0] * a + m_[1] * b);
+    z2 = (Number) (m_[2] * a + m_[3] * b);
+  }
+
+private:
+  /** z1 and z2 as so much of each integrator. With nothing coming in, z1 is the
+   *  next output and z2 the one after it plus a1 times the first. */
+  static bool heldBy(const Coefficients& c, double* p) {
+    const double low = 1.0 + c.a1 + c.a2, high = 1.0 - c.a1 + c.a2;
+    if (!(low > 0.0) || !(high > 0.0) || !(c.a2 < 1.0)) return false;
+    const double g = std::sqrt(low / high), a0 = 4.0 / high;
+    // How much of the input, the bandpass and the lowpass make the output.
+    const double m0 = (c.b0 - c.b1 + c.b2) / high;
+    const double m1 = (c.b0 - c.b2 - m0 * (1.0 - c.a2)) * a0 / (2.0 * g);
+    const double m2 = (c.b0 + c.b1 + c.b2) / low - m0;
+    const double s1 = 1.0 / a0, s2 = g / a0, s3 = g * g / a0;
+    p[0] = m1 * s1 + m2 * s2;
+    p[1] = m2 * (1.0 - s3) - m1 * s2;
+    p[2] = p[0] * (2.0 * s1 - 1.0) + p[1] * 2.0 * s2 + c.a1 * p[0];
+    p[3] = p[1] * (1.0 - 2.0 * s3) - p[0] * 2.0 * s2 + c.a1 * p[1];
+    return true;
+  }
+  double m_[4] = {1.0, 0.0, 0.0, 1.0};
+};
+} // namespace filterdetail
+
 /** Transposed-Direct-Form-II biquad with RBJ cookbook coefficients. */
 template <typename T>
 class BiquadT {
@@ -490,7 +561,8 @@ public:
   /** 12 dB/oct lowpass at `freq` Hz, held to 10 Hz .. 0.49 of the sample
    *  rate, with resonance `q`, floored at 0.05 (0.7071 is Butterworth, the
    *  flattest with no peak). Every design call recomputes the coefficients
-   *  and keeps the state; for a corner that moves every few samples, SVF or
+   *  and carries over what the section was playing, so one
+   *  turned while it plays does not pop; for a corner that moves every few samples, SVF or
    *  SvfSection is the structure that stays clean. */
   void lowpass(T freq, T q) { rbj(freq, q, 0); }
   /** 12 dB/oct highpass; `freq` and `q` as lowpass(). */
@@ -520,15 +592,22 @@ public:
    *  higher-order design is not one of those shapes -- its Q comes from where
    *  its pole pair sits on the Butterworth circle -- so the design lives in
    *  filter_design.h and hands the numbers here rather than the shapes being
-   *  reinvented as named methods. */
+   *  reinvented as named methods. What the section was playing is carried
+   *  over, as a design call carries it. */
   void setCoefficients(T b0, T b1, T b2, T a1, T a2) {
+    if ((z1_ != 0 || z2_ != 0) && !(b0 == b0_ && b1 == b1_ && b2 == b2_ && a1 == a1_ && a2 == a2_)) {
+      filterdetail::BiquadCarry carry;
+      if (carry.plan({(double) b0_, (double) b1_, (double) b2_, (double) a1_, (double) a2_},
+                     {(double) b0, (double) b1, (double) b2, (double) a1, (double) a2}))
+        carry.apply(z1_, z2_);
+    }
     b0_ = b0; b1_ = b1; b2_ = b2; a1_ = a1; a2_ = a2;
   }
 
-  /** Another section's coefficients, leaving this one's state alone: two
+  /** Another section's coefficients, for what this one is playing: two
    *  channels through the same filter need one design, not two. */
   void copyCoefficientsFrom(const BiquadT& other) {
-    b0_ = other.b0_; b1_ = other.b1_; b2_ = other.b2_; a1_ = other.a1_; a2_ = other.a2_;
+    setCoefficients(other.b0_, other.b1_, other.b2_, other.a1_, other.a2_);
   }
 
   /** The five numbers, normalised so a0 is 1 -- what setCoefficients takes. */
@@ -559,7 +638,7 @@ public:
 
 private:
   void norm(T a0, T a1, T a2, T b0, T b1, T b2) {
-    b0_ = b0 / a0; b1_ = b1 / a0; b2_ = b2 / a0; a1_ = a1 / a0; a2_ = a2 / a0;
+    setCoefficients(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
   }
   void rbj(T freq, T q, int type) {
     const T w0 = twoPiT<T> * clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr_;
@@ -623,8 +702,14 @@ public:
   void reset() { z1_ = z2_ = 0.0; }
   /** Coefficients from elsewhere, normalised so a0 is 1, as
    *  Biquad::setCoefficients() takes them but in double: what the EQ and
-   *  filter designs hand each section. The state is kept. */
+   *  filter designs hand each section. What it was playing is carried over,
+   *  so a band turned while it plays does not pop. */
   void setCoefficients(double b0, double b1, double b2, double a1, double a2) {
+    if ((z1_ != 0.0 || z2_ != 0.0) &&
+        !(b0 == b0_ && b1 == b1_ && b2 == b2_ && a1 == a1_ && a2 == a2_)) {
+      filterdetail::BiquadCarry carry;
+      if (carry.plan({b0_, b1_, b2_, a1_, a2_}, {b0, b1, b2, a1, a2})) carry.apply(z1_, z2_);
+    }
     b0_ = b0;
     b1_ = b1;
     b2_ = b2;
@@ -1211,6 +1296,22 @@ private:
  *  uses; EnvFollowerT<double> is the same processor in double. */
 using EnvFollower = EnvFollowerT<float>;
 
+/** The fraction of the way still left after one sample of towardsSustain(), at
+ *  `sampleRate` Hz: a 5 ms time constant. */
+inline float sustainGlide(float sampleRate) { return std::exp(-1.0f / (0.005f * sampleRate)); }
+
+/**
+ * A held envelope's next level, on its way to a sustain somebody is turning.
+ *
+ * It was wherever the knob was from one sample to the next, and the knob is
+ * heard once a block: a click a block for as long as it moved. `keep` is
+ * sustainGlide(); it lands exactly, and stays.
+ */
+inline float towardsSustain(float level, float sustain, float keep) {
+  const float left = level - sustain;
+  return std::fabs(left) < 1e-4f ? sustain : sustain + left * keep;
+}
+
 /** ADSR in seconds, exponential-ish segments. Drives one voice's amplitude. */
 class ADSR {
 public:
@@ -1236,7 +1337,8 @@ public:
     updateCoefficients();
   }
   /** New settings, from the next sample, mid-note too: a segment already
-   *  running carries on at its new rate, toward the new sustain. Two exp()
+   *  running carries on at its new rate, toward the new sustain, and a note
+   *  already held at the old one glides there in a few milliseconds. Three exp()
    *  per call, so once per block rather than per sample. */
   void setParameters(const Parameters& p) {
     p_ = p;
@@ -1277,7 +1379,7 @@ public:
         break;
       }
       case Sustain:
-        level_ = p_.sustain;
+        level_ = towardsSustain(level_, p_.sustain, sustainK_);
         break;
       case Release: {
         level_ *= releaseK_;
@@ -1309,12 +1411,13 @@ private:
     attackStep_ = 1.0f / (p_.attack > 1e-4f ? p_.attack * sr_ : 1.0f);
     decayK_ = std::exp(-kDecay60 / (p_.decay > 1e-4f ? p_.decay * sr_ : 1.0f));
     releaseK_ = std::exp(-kDecay60 / (p_.release > 1e-4f ? p_.release * sr_ : 1.0f));
+    sustainK_ = sustainGlide(sr_);
   }
 
   Stage stage_ = Idle;
   float sr_ = 48000.0f, level_ = 0.0f;
   Parameters p_{};
-  float attackStep_ = 0.0f, decayK_ = 0.0f, releaseK_ = 0.0f;
+  float attackStep_ = 0.0f, decayK_ = 0.0f, releaseK_ = 0.0f, sustainK_ = 0.0f;
 };
 
 /** Feed-forward compressor with a peak detector, soft knee and makeup.

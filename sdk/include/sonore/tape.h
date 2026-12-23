@@ -122,6 +122,10 @@ public:
     driveWant_ = linear < 0.0f ? 0.0f : linear;
     if (glide_ <= 0.0f) drive_ = driveWant_;
   }
+  /** Divide the drive out again on the way out, so it changes the shape and not
+   *  the level; off by default. Here rather than after the oversampler, which
+   *  still holds a few samples of the old drive when the two change together. */
+  void setDriveCompensation(bool on) { compensate_ = on; }
   /** Coercivity k, in units of the anhysteretic scale: how WIDE the loop is.
    *  0..1 maps onto 0.3..2.0; 0.55 is the paper's 27/22 = 1.23. */
   void setWidth(float w) {
@@ -190,8 +194,17 @@ public:
    *  or infinite input leaves is flushed to zero rather than kept. */
   inline float process(float x) {
     if (drive_ != driveWant_) {
+      const float before = drive_;
       drive_ += (driveWant_ - drive_) * glide_;
       if (std::fabs(driveWant_ - drive_) < 1e-5f * (1.0f + driveWant_)) drive_ = driveWant_;
+      // Turned down, with the output turned up to match: what a loud passage
+      // left on the tape would be turned up with it, and it was the sound of
+      // that drive. The field that made it goes too, or falling to where it now
+      // belongs it would swing the tape right through to the other side.
+      if (compensate_ && drive_ < before) {
+        m_ *= drive_ / before;
+        h1_ *= drive_ / before;
+      }
     }
     if (kNow_ != kWant_ || hNow_ != hWant_) {
       kNow_ += (kWant_ - kNow_) * glide_;
@@ -244,7 +257,7 @@ public:
       h1_ += sub;
     }
     h1_ = h;
-    return m_ * norm_;
+    return compensate_ && drive_ > 0.0f ? m_ * norm_ / drive_ : m_ * norm_;
   }
 
 private:
@@ -351,6 +364,7 @@ private:
   Solver solver_ = Solver::RK4;
   float drive_ = 1.0f, driveWant_ = 1.0f, kWant_ = 1.235f, hWant_ = 0.3f, kNow_ = 1.235f, hNow_ = 0.3f;
   float glide_ = 0.0f;
+  bool compensate_ = false;
   float k_ = 1.235f, c_ = 0.7f, norm_ = 1.7f, m_ = 0.0f, h1_ = 0.0f;
 };
 
@@ -427,6 +441,7 @@ public:
     // that jumps is a click -- wow 0 -> 0.5 stepped the output 35 times its
     // largest natural step, makeup +6 dB twice.
     loop_.shaper().setGlide(0.02f * 2.0f * sr_);
+    loop_.shaper().setDriveCompensation(true);
     gainSmooth_.setup(sr_, 20.0f);
     wowSmooth_.setup(sr_, 20.0f);
     flutterSmooth_.setup(sr_, 20.0f);
@@ -448,9 +463,11 @@ public:
     flutterPhase_[0] = flutterPhase_[1] = 0.0f;
     noiseZ_ = 0.0f;
     dcX1_ = dcY1_ = 0.0f;
-    gainSmooth_.snap(driveComp_ * makeup_);
+    gainSmooth_.snap(makeup_);
     wowSmooth_.snap(wowDepth_);
     flutterSmooth_.snap(flutterDepth_);
+    // The noise as well, or the same song bounced twice is two different files.
+    flutterNoise_.setSeed(kDefaultSeed);
     running_ = false;
   }
 
@@ -469,7 +486,6 @@ public:
     // of it is saturation), which is what makeupDb is for.
     const float drive = dbToGain(clampf(p.driveDb, -24.0f, 36.0f));
     loop_.shaper().setDrive(drive);
-    driveComp_ = 1.0f / drive;
     loop_.shaper().setWidth(p.width);
     loop_.shaper().setHysteresis(p.hysteresis);
     loop_.shaper().setSolver(p.accurate ? JilesAtherton::Solver::NewtonRaphson : JilesAtherton::Solver::RK4);
@@ -550,7 +566,7 @@ public:
                           ? transport_.readCubic(nominal_ + wow + flutter)
                           : transport_.read(nominal_);
     transport_.write(y);
-    return out * gainSmooth_.next(driveComp_ * makeup_);
+    return out * gainSmooth_.next(makeup_);
   }
 
   /** The transport delay, the oversampler and the loss FIR, which the host
@@ -861,7 +877,7 @@ private:
   PinkNoise flutterNoise_;
   Parameters params_{};
   float sr_ = 48000.0f, nominal_ = 192.0f, noiseCoef_ = 0.002f;
-  float wowDepth_ = 0.0f, flutterDepth_ = 0.0f, makeup_ = 1.0f, driveComp_ = 1.0f;
+  float wowDepth_ = 0.0f, flutterDepth_ = 0.0f, makeup_ = 1.0f;
   /** What the head FIR and equalisers were last designed for; zero until the
    *  first design, so that one always happens. */
   float designedSr_ = 0.0f, designedIps_ = 0.0f, designedSpacing_ = -1.0f;

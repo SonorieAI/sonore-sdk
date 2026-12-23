@@ -142,8 +142,18 @@ public:
     const float r = std::exp(-kPi * bandwidthHz / sr_);
     const float fc = clampf(p.transitionHz, 200.0f, sr_ * 0.4f);
     const float theta = 2.0f * kPi * fc / sr_;
-    apA1_ = -2.0f * r * std::cos(theta);
-    apA2_ = r * r;
+    const float a1 = -2.0f * r * std::cos(theta), a2 = r * r;
+    if (a1 != apA1_ || a2 != apA2_) {
+      // Every section turned at once, still ringing: each keeps what it holds
+      // in terms of what it now is. As it was, that was full scale ten times
+      // over, going round the loop.
+      filterdetail::BiquadCarry carry;
+      if (carry.plan({apA2_, apA1_, 1.0, apA1_, apA2_}, {a2, a1, 1.0, a1, a2}))
+        for (int c = 0; c < 2; ++c)
+          for (int s = 0; s < Stages; ++s) carry.apply(ap1_[c][s], ap2_[c][s]);
+      apA1_ = a1;
+      apA2_ = a2;
+    }
     // The spring rings at its transition frequency (Välimäki, Parker & Abel,
     // "Parametric spring reverberation effect", JAES 2010, shape the spectrum
     // with a resonance there). On the OUTPUT path, not in the loop: a peak

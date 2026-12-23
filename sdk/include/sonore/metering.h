@@ -395,6 +395,8 @@ public:
    *  stretch kHalf - 1 samples behind it -- where the interpolator's points
    *  are -- and holds the maximum until reset(). [audio thread] */
   inline float process(float x) {
+    // Not audio, so not a peak: held, it was the reading until a reset.
+    if (!(std::fabs(x) <= 1e18f)) x = 0.0f;
     // Written twice, a ring's length apart, so the last kTaps samples are
     // always CONTIGUOUS starting at write_+1 -- no modulo in the inner loop,
     // which at 48 multiplies per sample is the difference between a meter
