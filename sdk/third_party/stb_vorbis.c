@@ -757,8 +757,10 @@ typedef struct
    uint16 coupling_steps;
    MappingChannel *chan;
    uint8  submaps;
-   uint8  submap_floor[15]; // varies
-   uint8  submap_residue[15]; // varies
+   // SONORE LOCAL FIX: these were [15], and four bits plus one is sixteen. The
+   // sixteenth floor landed on the first residue, after that was checked.
+   uint8  submap_floor[16]; // varies
+   uint8  submap_residue[16]; // varies
 } Mapping;
 
 typedef struct
@@ -949,21 +951,17 @@ static void *make_block_array(void *mem, int count, int size)
    return p;
 }
 
-static void *setup_malloc(vorb *f, int sz)
+// SONORE LOCAL FIX: every caller multiplies a count out of the file by a size,
+// which is a size_t, and this took an int: 0x20000001 comments of 8 bytes came
+// in as 8, and the caller then wrote four gigabytes there. So it takes what the
+// callers have, and says no to a header asking for more than any has a use for.
+#define SONORE_SETUP_LIMIT (256u << 20)
+
+static void *setup_malloc(vorb *f, size_t asked)
 {
-   // SONORE LOCAL FIX (third in this file): sizes reach here computed from
-   // the FILE, and a length near 2^32 arrives negative. Rounded and handed to
-   // malloc, a negative int is a request for sixteen exabytes -- which ASan
-   // aborts on and a plain allocator fails, by luck rather than design. Too
-   // big is an allocation failure, said here, before any arithmetic.
-   if (sz < 0 || sz > 0x7FFFFFF0) return NULL;
-   sz = (sz+7) & ~7; // round up to nearest 8 for alignment of future allocs.
-   // SONORE LOCAL FIX (sixth): a ceiling on the whole setup. The codebook
-   // sizes are the file's, up to 2^24 entries times their dimensions, and a
-   // 17 KB file found by fuzzing asked for 1.36 GB -- allocated, and touched,
-   // for 1.6 s before the stream was refused. A real stream's setup is a few
-   // hundred kilobytes; 64 MB is a refusal, not a limit anyone meets.
-   if ((long long) f->setup_memory_required + sz > 64LL * 1024 * 1024) return NULL;
+   int sz;
+   if (asked > SONORE_SETUP_LIMIT || f->setup_memory_required > SONORE_SETUP_LIMIT - (unsigned int) asked) return NULL;
+   sz = ((int) asked+7) & ~7; // round up to nearest 8 for alignment of future allocs.
    f->setup_memory_required += sz;
    if (f->alloc.alloc_buffer) {
       void *p = (char *) f->alloc.alloc_buffer + f->setup_offset;
@@ -980,13 +978,11 @@ static void setup_free(vorb *f, void *p)
    free(p);
 }
 
-static void *setup_temp_malloc(vorb *f, int sz)
+static void *setup_temp_malloc(vorb *f, size_t asked)
 {
-   // SONORE LOCAL FIX (sixth, continued): the same guard setup_malloc has,
-   // and the same ceiling. A negative size rounded and handed to malloc is a
-   // request for exabytes.
-   if (sz < 0 || sz > 64 * 1024 * 1024) return NULL;
-   sz = (sz+7) & ~7; // round up to nearest 8 for alignment of future allocs.
+   int sz;
+   if (asked > SONORE_SETUP_LIMIT) return NULL; // SONORE LOCAL FIX, as above
+   sz = ((int) asked+7) & ~7; // round up to nearest 8 for alignment of future allocs.
    if (f->alloc.alloc_buffer) {
       if (f->temp_offset - sz < f->setup_offset) return NULL;
       f->temp_offset -= sz;
@@ -1259,11 +1255,13 @@ static int vorbis_validate(uint8 *data)
 static int lookup1_values(int entries, int dim)
 {
    int r = (int) floor(exp((float) log((float) entries) / dim));
-   if ((int) floor(pow((float) r+1, dim)) <= entries)   // (int) cast for MinGW warning;
-      ++r;                                              // floor() to avoid _ftol() when non-CRT
+   // SONORE LOCAL FIX: compared as they are. More than an int holds, the cast is
+   // undefined, and negative on x86, so that 2 entries of 64 dimensions gave 2.
+   if (floor(pow((float) r+1, dim)) <= entries)
+      ++r;
    if (pow((float) r+1, dim) <= entries)
       return -1;
-   if ((int) floor(pow((float) r, dim)) > entries)
+   if (floor(pow((float) r, dim)) > entries)
       return -1;
    return r;
 }
@@ -1601,8 +1599,8 @@ static int get32_packet(vorb *f)
 {
    uint32 x;
    x = get8_packet(f);
-   x += get8_packet(f) << 8;
-   x += get8_packet(f) << 16;
+   x += (uint32) get8_packet(f) << 8; // SONORE LOCAL FIX: these two were signed, and EOP is -1
+   x += (uint32) get8_packet(f) << 16;
    x += (uint32) get8_packet(f) << 24;
    return x;
 }
@@ -1714,7 +1712,7 @@ static int codebook_decode_scalar_raw(vorb *f, Codebook *c)
    assert(!c->sparse);
    for (i=0; i < c->entries; ++i) {
       if (c->codeword_lengths[i] == NO_CODE) continue;
-      if (c->codewords[i] == (f->acc & ((1 << c->codeword_lengths[i])-1))) {
+      if (c->codewords[i] == (f->acc & ((1U << c->codeword_lengths[i])-1))) { // SONORE LOCAL FIX: 1U, for a code of 31 bits
          if (f->valid_bits >= c->codeword_lengths[i]) {
             f->acc >>= c->codeword_lengths[i];
             f->valid_bits -= c->codeword_lengths[i];
@@ -1771,7 +1769,7 @@ static int codebook_decode_scalar(vorb *f, Codebook *c)
 
 #define DECODE(var,f,c)                                       \
    DECODE_RAW(var,f,c)                                        \
-   if (c->sparse) var = c->sorted_values[var];
+   if (c->sparse) var = c->sorted_values ? c->sorted_values[var] : -1; /* SONORE LOCAL FIX: a codebook with no code in it has no table */
 
 #ifndef STB_VORBIS_DIVIDES_IN_CODEBOOK
   #define DECODE_VQ(var,f,c)   DECODE_RAW(var,f,c)
@@ -1906,7 +1904,10 @@ static int codebook_decode_deinterleave_repeat(vorb *f, Codebook *c, float **out
       // buffer (len*ch), our current offset within it (p_inter*ch)+(c_inter),
       // and the length we'll be using (effective)
       if (c_inter + p_inter*ch + effective > len * ch) {
-         effective = len*ch - (p_inter*ch - c_inter);
+         // SONORE LOCAL FIX: this added c_inter where it has to take it away,
+         // and so read past the end of the last vector.
+         effective = len*ch - (p_inter*ch + c_inter);
+         if (effective <= 0) return error(f, VORBIS_invalid_stream);
       }
 
    #ifdef STB_VORBIS_DIVIDES_IN_CODEBOOK
@@ -2126,14 +2127,27 @@ static void decode_residue(vorb *f, float *residue_buffers[], int ch, int n, int
    int rtype = f->residue_types[rn];
    int c = r->classbook;
    int classwords = f->codebooks[c].dimensions;
-   unsigned int actual_size = rtype == 2 ? n*2 : n;
+   // SONORE LOCAL FIX: this was n*2 however many channels are interleaved, so it
+   // stopped early in every 5.1 file, and what followed was read out of step.
+   unsigned int actual_size = rtype == 2 ? n*ch : n;
    unsigned int limit_r_begin = (r->begin < actual_size ? r->begin : actual_size);
    unsigned int limit_r_end   = (r->end   < actual_size ? r->end   : actual_size);
    int n_read = limit_r_end - limit_r_begin;
    int part_read = n_read / r->part_size;
    int temp_alloc_point = temp_alloc_save(f);
+   // SONORE LOCAL FIX: this is on the stack, and sixteen channels cut into
+   // partitions of one value made it a megabyte, which is all the stack a
+   // Windows thread has. Partitions of sixteen and up are what encoders write.
    #ifndef STB_VORBIS_DIVIDES_IN_RESIDUE
-   uint8 ***part_classdata = (uint8 ***) temp_block_array(f,f->channels, part_read * sizeof(**part_classdata));
+   uint8 ***part_classdata;
+   if (array_size_required(f->channels, part_read * sizeof(**part_classdata)) > (256u << 10)) {
+      for (i=0; i < ch; ++i)
+         if (!do_not_decode[i])
+            memset(residue_buffers[i], 0, sizeof(float) * n);
+      error(f, VORBIS_invalid_stream);
+      return;
+   }
+   part_classdata = (uint8 ***) temp_block_array(f,f->channels, part_read * sizeof(**part_classdata));
    #else
    int **classifications = (int **) temp_block_array(f,f->channels, part_read * sizeof(**classifications));
    #endif
@@ -3668,8 +3682,9 @@ static int start_decoder(vorb *f)
    if (!vorbis_validate(header))                    return error(f, VORBIS_invalid_setup);
    //file vendor
    len = get32_packet(f);
-   // SONORE LOCAL FIX (fourth): len + 1 below would overflow the int.
-   if (len < 0 || len > 0x7FFFFFF0)                return error(f, VORBIS_invalid_setup);
+   // SONORE LOCAL FIX: nothing in here is longer than the file it is in. Taken
+   // at its word, a file of a kilobyte has two thousand million bytes read out of it.
+   if (len < 0 || (f->stream_len && (uint32) len > f->stream_len)) return error(f, VORBIS_invalid_setup);
    f->vendor = (char*)setup_malloc(f, sizeof(char) * (len+1));
    if (f->vendor == NULL)                           return error(f, VORBIS_outofmem);
    for(i=0; i < len; ++i) {
@@ -3679,17 +3694,16 @@ static int start_decoder(vorb *f)
    //user comments
    f->comment_list_length = get32_packet(f);
    f->comment_list = NULL;
-   // SONORE LOCAL FIX (fifth): the count is the file's, and sizeof(char*)
-   // times it was computed in size_t and then truncated to setup_malloc's
-   // int -- 0x20000001 comments became an 8-byte allocation, and the memset
-   // and the loop below ran across gigabytes of heap. No packet holds a
-   // million comments; a count that large is a broken header.
-   if (f->comment_list_length > (1 << 20))         return error(f, VORBIS_invalid_setup);
+   // SONORE LOCAL FIX: and each takes four bytes to say how long it is.
+   if (f->comment_list_length < 0 || (f->stream_len && (uint32) f->comment_list_length > f->stream_len / 4)) {
+      f->comment_list_length = 0;
+      return error(f, VORBIS_invalid_setup);
+   }
    if (f->comment_list_length > 0)
    {
       f->comment_list = (char**) setup_malloc(f, sizeof(char*) * (f->comment_list_length));
       if (f->comment_list == NULL)                  return error(f, VORBIS_outofmem);
-      // SONORE LOCAL FIX (second in this file, see vorbis_deinit):
+      // SONORE LOCAL FIX (see vorbis_deinit):
       // the entries are filled one at a time below, and an entry whose
       // allocation fails returns an error with every LATER entry still
       // uninitialised -- which vorbis_deinit then handed to free(). Zeroed
@@ -3700,7 +3714,7 @@ static int start_decoder(vorb *f)
 
    for(i=0; i < f->comment_list_length; ++i) {
       len = get32_packet(f);
-      if (len < 0 || len > 0x7FFFFFF0)             return error(f, VORBIS_invalid_setup);
+      if (len < 0 || (f->stream_len && (uint32) len > f->stream_len)) return error(f, VORBIS_invalid_setup); // SONORE LOCAL FIX, as above
       f->comment_list[i] = (char*)setup_malloc(f, sizeof(char) * (len+1));
       if (f->comment_list[i] == NULL)               return error(f, VORBIS_outofmem);
 
@@ -3891,6 +3905,9 @@ static int start_decoder(vorb *f)
             if (values < 0) return error(f, VORBIS_invalid_setup);
             c->lookup_values = (uint32) values;
          } else {
+            // SONORE LOCAL FIX: 131,073 entries of 32,768 wrapped to a table of
+            // 32,768 values, and decoding then read far past it.
+            if ((double) c->entries * c->dimensions > SONORE_SETUP_LIMIT / sizeof(codetype)) return error(f, VORBIS_outofmem);
             c->lookup_values = c->entries * c->dimensions;
          }
          if (c->lookup_values == 0) return error(f, VORBIS_invalid_setup);
@@ -4244,7 +4261,7 @@ static void vorbis_deinit(stb_vorbis *p)
    int i,j;
 
    setup_free(p, p->vendor);
-   // SONORE LOCAL FIX (first in this file): start_decoder stores
+   // SONORE LOCAL FIX: start_decoder stores
    // comment_list_length BEFORE it allocates comment_list, so when that
    // allocation fails -- a corrupt header asking for an absurd count, which
    // production malloc answers with NULL -- the error path arrives here with
@@ -4691,10 +4708,10 @@ static int get_seek_page_info(stb_vorbis *f, ProbedPage *z)
    z->page_start = stb_vorbis_get_file_offset(f);
 
    // parse the header
-   getn(f, header, 27);
+   if (!getn(f, header, 27)) return 0; // SONORE LOCAL FIX: was read whether or not it was filled
    if (header[0] != 'O' || header[1] != 'g' || header[2] != 'g' || header[3] != 'S')
       return 0;
-   getn(f, lacing, header[26]);
+   if (!getn(f, lacing, header[26])) return 0; // SONORE LOCAL FIX, as above
 
    // determine the length of the payload
    len = 0;

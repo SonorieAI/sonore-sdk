@@ -720,6 +720,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### File I/O
 
+- Ogg Vorbis: a damaged file could write past the end of a heap block, read past one, or overflow the stack, in the host's process: a comment count, a codebook size or a lookup table that wrapped in 32 bits, a codebook with no codes in it, a floor or a submap out of range. Each is refused now, or decodes to something finite. A codebook of dozens of dimensions got the wrong table on x86, where the cast that sized it overflowed.
 - Round 29, recording and thumbnails:
   - `AudioRecorder::stop()` waits for a block the audio thread is still copying in. The block was lost from its own take and landed at the head of the next one behind silence, and a ring that `start()` grew was freed under the copy (a use-after-free under ASan). A take can now end and the next begin while audio runs. (500f6a3)
   - A write the disk refuses (full, unplugged) ends the take and is reported. `write()` kept returning true, `framesDropped()` stayed 0, and when the disk took writes again the rest of the file was misaligned noise. Each chunk is flushed before it is counted, and the lost frames count as dropped. (3e20d8c)

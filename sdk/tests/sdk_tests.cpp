@@ -31,6 +31,7 @@
 #include <unistd.h>
 #endif
 
+#include "ogg_craft.h"
 #include "temp_path.h"
 #include <sonore/dsp.h>
 #include <sonore/gui.h>
@@ -39834,6 +39835,44 @@ static void testMeterMovement() {
   }
 }
 
+/** Files with one thing wrong in the header. Every one of these took the process
+ *  with it, or wrote or read where it had no business to. */
+static void testDamagedOgg() {
+  std::printf("\n[Ogg files that are damaged]\n");
+  const std::string damaged = tempPath("sonore-damaged.ogg");
+  const auto read = [&](oggcraft::Flaw flaw, sonore::WavData* into) {
+    const std::vector<uint8_t> bytes = oggcraft::file(flaw);
+    if (std::FILE* f = std::fopen(damaged.c_str(), "wb")) {
+      std::fwrite(bytes.data(), 1, bytes.size(), f);
+      std::fclose(f);
+    }
+    return sonore::readOgg(damaged.c_str(), into);
+  };
+  using oggcraft::Flaw;
+  sonore::WavData w;
+  check(read(Flaw::None, &w) && w.numChannels == 2 && w.samples.size() == 320 &&
+            allFinite(w.samples),
+        "an Ogg file written by hand decodes");
+  check(!read(Flaw::CommentCount, &w), "one with half a thousand million comments is refused");
+  check(!read(Flaw::HugeCodebook, &w), "and one whose codebook wraps to a few bytes");
+  check(!read(Flaw::HugeTable, &w), "and one whose table does");
+  check(read(Flaw::EmptyCodebook, &w) && allFinite(w.samples),
+        "a codebook with no codes in it is silence and not a crash");
+  check(read(Flaw::LoudFloor, &w) && allFinite(w.samples), "a floor off the scale is finite");
+  check(read(Flaw::SixteenSubmaps, &w) && w.samples.size() == 320, "sixteen submaps all fit");
+  check(read(Flaw::TinyPartitions, &w) && allFinite(w.samples),
+        "a file that wanted a megabyte of stack does without");
+  check(read(Flaw::CrookedStep, &w) && allFinite(w.samples), "a vector is not read past its end");
+  // The most values that raised to the dimensions are no more than the entries.
+  const auto values = [](int entries, int dimensions) {
+    return sonore::codec::lookup1_values(entries, dimensions);
+  };
+  check(values(81, 4) == 3 && values(80, 4) == 2 && values(1, 1) == 1 && values(2, 64) == 1 &&
+            values(8191, 300) == 1,
+        "a codebook of many dimensions has the table the format says");
+  std::remove(damaged.c_str());
+}
+
 int main() {
   std::printf("Sonore SDK tests\n\n");
   testSdkVersion();
@@ -39847,6 +39886,7 @@ int main() {
   testCircuitPedalsRecover();
   testGrainEngineBadSettings();
   testZeroSampleRates();
+  testDamagedOgg();
   testNanDynamicsSettings();
   testFreshVaFilters();
   testFreshDetectors();
