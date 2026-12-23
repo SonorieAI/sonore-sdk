@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 287 headers, 850 public types.
+not have. 287 headers, 851 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -2364,7 +2364,7 @@ the Windows webview backend (Edge WebView2)
 
 `sdk/include/sonore/webview_win32.h`
 
-ComCallback, EnvHandler, ControllerHandler, SuspendHandler, MessageHandler, KeyHandler, NavigationHandler, NewWindowHandler, ResourceHandler, WebViewHost
+ComCallback, EnvHandler, ControllerHandler, SuspendHandler, MessageHandler, KeyHandler, NavigationHandler, NewWindowHandler, ProcessFailedHandler, ResourceHandler, WebViewHost
 
 ### win_com.h
 

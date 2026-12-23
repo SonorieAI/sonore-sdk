@@ -416,7 +416,10 @@ public:
 
   std::function<void()> onTick;
 
-  ~WebViewHost() { destroy(); }
+  ~WebViewHost() {
+    onMessage = nullptr; // whoever it told is being destroyed too
+    destroy();
+  }
   WebViewHost() = default;
   WebViewHost(const WebViewHost&) = delete;
   WebViewHost& operator=(const WebViewHost&) = delete;
@@ -562,6 +565,7 @@ private:
 
 public:
   void destroy() {
+    holds_.letGo(onMessage);
     letGo();
     captureKeys = false; // the page that asked is gone (see webview_win32.h)
     if (!plug_ && !webview_) return;
@@ -752,6 +756,8 @@ private:
   static void onPageDied(GtkWidgetPtr widget, int /*reason*/, void* self) {
     auto* host = static_cast<WebViewHost*>(self);
     if (widget != host->webview_) return; // on its way out
+    host->holds_.letGo(host->onMessage);
+    if (widget != host->webview_) return;
     // In a row, that is. Three in a month is a computer.
     const double t = nowMs();
     if (t - host->diedAtMs_ > 60000.0) host->deaths_ = 0;
@@ -818,8 +824,8 @@ private:
     char* text = a.jsc_value_to_string(value);
     if (!text) return;
     const BridgeMessage msg = parseBridgeMessage(std::string(text));
-    if (msg.kind != BridgeMessage::Kind::None) host->onMessage(msg);
     if (a.g_free) a.g_free(text);
+    host->holds_.deliver(host->onMessage, msg);
   }
 
   void report() const {
@@ -835,6 +841,8 @@ private:
   double drivenAtMs_ = 0.0, diedAtMs_ = 0.0;
   double scale_ = 1.0;
   int deaths_ = 0;
+  /** What the page holds, let go of when it goes. */
+  bridgedetail::PageHolds holds_;
   std::string html_;
   bool pumping_ = false;
   std::shared_ptr<int> alive_ = std::make_shared<int>(0);

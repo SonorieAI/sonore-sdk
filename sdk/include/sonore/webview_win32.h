@@ -213,6 +213,8 @@ using NavigationHandler = ComCallback<ICoreWebView2NavigationStartingEventHandle
                                       ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*>;
 using NewWindowHandler = ComCallback<ICoreWebView2NewWindowRequestedEventHandler,
                                      ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs*>;
+using ProcessFailedHandler = ComCallback<ICoreWebView2ProcessFailedEventHandler, ICoreWebView2*,
+                                         ICoreWebView2ProcessFailedEventArgs*>;
 using ResourceHandler = ComCallback<ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2*,
                                     ICoreWebView2WebResourceRequestedEventArgs*>;
 
@@ -266,6 +268,9 @@ public:
   static void editorOpened(ICoreWebView2Environment* env) {
     State& s = state();
     ++s.openEditors;
+    // Its browser died (crashed, or was ended): this controller holds
+    // nothing any more, and it kept a new one from being made.
+    if (s.lost) dropController();
     if (s.window && s.timing) {
       KillTimer(s.window, kTimerId);
       s.timing = false;
@@ -290,6 +295,22 @@ public:
       c->put_IsVisible(FALSE);
       st.controller = c;
       st.controller->AddRef();
+      ICoreWebView2* webview = nullptr;
+      if (SUCCEEDED(c->get_CoreWebView2(&webview)) && webview) {
+        // Only noted: nothing may be closed from inside this event.
+        auto* failed = new ProcessFailedHandler(
+            [](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+              COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+              if (args && SUCCEEDED(args->get_ProcessFailedKind(&kind)) &&
+                  kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+                state().lost = true;
+              return S_OK;
+            });
+        EventRegistrationToken token{};
+        webview->add_ProcessFailed(failed, &token);
+        failed->Release();
+        webview->Release();
+      }
       return S_OK;
     });
     if (FAILED(env->CreateCoreWebView2Controller(s.window, handler))) s.pending = false;
@@ -345,6 +366,7 @@ private:
     HWND window = nullptr;
     ICoreWebView2Controller* controller = nullptr;
     bool pending = false, timing = false;
+    bool lost = false; ///< the controller's browser process has exited
     unsigned generation = 0;
     int openEditors = 0, liveHosts = 0;
   };
@@ -353,15 +375,20 @@ private:
     return s;
   }
 
+  static void dropController() {
+    State& s = state();
+    s.lost = false;
+    if (!s.controller) return;
+    s.controller->Close();
+    s.controller->Release();
+    s.controller = nullptr;
+  }
+
   static void release() {
     State& s = state();
     ++s.generation; // a controller still being made is closed when it lands
     s.pending = false;
-    if (s.controller) {
-      s.controller->Close();
-      s.controller->Release();
-      s.controller = nullptr;
-    }
+    dropController();
     if (s.window) {
       if (s.timing) KillTimer(s.window, kTimerId);
       DestroyWindow(s.window);
@@ -404,12 +431,16 @@ public:
 #if defined(SONORE_HAS_WEBVIEW2)
   WebViewHost() { detail::BrowserKeepAlive::hostCreated(); }
   ~WebViewHost() {
+    onMessage = nullptr; // whoever it told is being destroyed too
     destroy();
     detail::BrowserKeepAlive::hostDestroyed();
   }
 #else
   WebViewHost() = default;
-  ~WebViewHost() { destroy(); }
+  ~WebViewHost() {
+    onMessage = nullptr;
+    destroy();
+  }
 #endif
   // Counted, so never copied: the window procedure holds `this` as well.
   WebViewHost(const WebViewHost&) = delete;
@@ -436,6 +467,7 @@ public:
     html_ = std::move(html);
     bridge_ = std::move(bridge);
     userDataName_ = std::move(userDataName);
+    status_.clear(); // the last editor's trouble, not this one's
 #if defined(SONORE_HAS_WEBVIEW2)
     servedPage_ = servedPageFor(userDataName_);
 #endif
@@ -482,27 +514,16 @@ public:
   }
 
   void destroy() {
+    holds_.letGo(onMessage);
     // First, before anything is released: any handler that has not run yet
     // must find out it is too late while this object is still whole.
     alive_->store(false);
     alive_ = std::make_shared<std::atomic<bool>>(true);
     if (hwnd_) KillTimer(hwnd_, kTimerId);
 #if defined(SONORE_HAS_WEBVIEW2)
-    if (controller_) {
-      controller_->Close();
-      controller_->Release();
-      controller_ = nullptr;
-    }
-    if (webview_) {
-      webview_->Release();
-      webview_ = nullptr;
-    }
-    // After the close, so the browser this editor used is still held while
-    // it lets go: the last editor out starts the keep-alive's grace.
-    if (keepAliveCounted_) {
-      keepAliveCounted_ = false;
-      detail::BrowserKeepAlive::editorClosed();
-    }
+    closeWebView();
+    deaths_ = 0;
+    waitingDeath_ = Death::None;
 #endif
     if (hwnd_) {
       DestroyWindow(hwnd_);
@@ -615,6 +636,13 @@ public:
     if (hwnd_) ShowWindow(hwnd_, visible ? SW_SHOW : SW_HIDE);
     visible_ = visible;
 #if defined(SONORE_HAS_WEBVIEW2)
+    // Died while nobody was looking: brought back now that somebody is.
+    if (visible && waitingDeath_ != Death::None) {
+      const Death death = waitingDeath_;
+      waitingDeath_ = Death::None;
+      recover(death);
+      if (death == Death::Browser) return; // a new one, on its way
+    }
     if (!ready_ || !controller_) return;
     if (visible) {
       controller_->put_IsVisible(TRUE);
@@ -827,10 +855,10 @@ private:
             ready_ = true;
             layout();
             // Inject the bridge so it exists before ANY page script, then load.
-            // WebView2 keeps its own copy and runs it on every document from
-            // here on, so ours has done its job.
+            // WebView2 runs it on every document from here on; ours is kept,
+            // as the page is, for the webview that replaces this one if its
+            // browser dies (recover), and let go in destroy().
             webview_->AddScriptToExecuteOnDocumentCreated(widen(bridge_).c_str(), nullptr);
-            std::string().swap(bridge_);
             loadPage(env);
             return S_OK;
           });
@@ -874,8 +902,8 @@ private:
                 if (HWND parent = GetParent(hwnd_))
                   PostMessageW(parent, msg.value >= 0.5 ? WM_KEYDOWN : WM_KEYUP,
                                (WPARAM) msg.index, 0);
-            } else if (msg.kind != BridgeMessage::Kind::None) {
-              onMessage(msg);
+            } else {
+              holds_.deliver(onMessage, msg);
             }
             CoTaskMemFree(raw);
           }
@@ -912,6 +940,87 @@ private:
         });
     webview_->add_NewWindowRequested(newWindowHandler, &token);
     newWindowHandler->Release();
+
+    // Posted, not done here: WebView2 allows no closing or reloading from
+    // inside this event, and a message to this editor's window dies with it.
+    auto* failedHandler = new ProcessFailedHandler(
+        [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+          COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+          if (!args || FAILED(args->get_ProcessFailedKind(&kind))) return S_OK;
+          // The rest -- GPU, utility, a frame's -- the browser replaces by
+          // itself, and a page that is only slow may yet answer.
+          if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+            PostMessageW(hwnd_, kPageDiedMessage, (WPARAM) Death::Browser, 0);
+          else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)
+            PostMessageW(hwnd_, kPageDiedMessage, (WPARAM) Death::Page, 0);
+          return S_OK;
+        });
+    webview_->add_ProcessFailed(failedHandler, &token);
+    failedHandler->Release();
+  }
+
+  static constexpr UINT kPageDiedMessage = WM_APP + 1;
+  enum class Death { None, Page, Browser };
+
+  /** The webview and its place in the keep-alive, not the window. */
+  void closeWebView() {
+    if (controller_) {
+      controller_->Close();
+      controller_->Release();
+      controller_ = nullptr;
+    }
+    if (webview_) {
+      webview_->Release();
+      webview_ = nullptr;
+    }
+    // After the close, so the browser this editor used is still held while
+    // it lets go: the last editor out starts the keep-alive's grace.
+    if (keepAliveCounted_) {
+      keepAliveCounted_ = false;
+      detail::BrowserKeepAlive::editorClosed();
+    }
+  }
+
+  /**
+   * The page's process has gone: it crashed, ran out of memory, or was
+   * ended -- and with the browser's, which every Sonore editor in the
+   * session shares, every one of them went at once. Unanswered, the editor
+   * stayed a dead rectangle until the user closed it and opened it again,
+   * with nothing on it to say so.
+   *
+   * A dead page is loaded again into the webview it had; a dead browser
+   * takes the webview with it, so that one is made anew. The page says
+   * ready as it does at every load and is told the plugin's values then.
+   * Three times within a minute of each other is a page that will not stay
+   * up, and says so instead -- as webview_gtk.h does.
+   */
+  void recover(Death death) {
+    if (!webview_) return;
+    holds_.letGo(onMessage);
+    if (!webview_) return;
+    if (!visible_) { // no work for a face nobody sees; setVisible comes back
+      if (waitingDeath_ != Death::Browser) waitingDeath_ = death;
+      return;
+    }
+    // The keyboard was the dead page's to ask for (see destroy), and its
+    // notes and gestures were let go of when it died.
+    captureKeys = false;
+    const ULONGLONG now = GetTickCount64();
+    if (now - diedAtMs_ > 60000) deaths_ = 0;
+    diedAtMs_ = now;
+    if (++deaths_ > 3) {
+      ready_ = false;
+      closeWebView();
+      setStatusText("This interface keeps stopping. Close the window and open it again.");
+      return;
+    }
+    if (death == Death::Page) {
+      if (servedPage_.empty() || FAILED(webview_->Navigate(servedPage_.c_str()))) webview_->Reload();
+      return;
+    }
+    ready_ = false;
+    closeWebView();
+    startWebView();
   }
 
   /** The address the page is served at: https://<label>.sonore.invalid/
@@ -1014,6 +1123,11 @@ private:
   ICoreWebView2* webview_ = nullptr;
   /** Whether BrowserKeepAlive counts this editor as open. */
   bool keepAliveCounted_ = false;
+  /** Deaths in a row, when the last one was, and one that waits for the
+   *  editor to be shown; see recover. */
+  int deaths_ = 0;
+  ULONGLONG diedAtMs_ = 0;
+  Death waitingDeath_ = Death::None;
 #endif // SONORE_HAS_WEBVIEW2
 
   HWND hwnd_ = nullptr;
@@ -1025,6 +1139,8 @@ private:
   /** Shared with every pending async handler; see startWebView. */
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   std::string html_, bridge_, userDataName_, status_;
+  /** What the page holds, let go of when it goes. */
+  bridgedetail::PageHolds holds_;
   /** The page's folder, served beside it; null when it has none. */
   const UiAssets* assets_ = nullptr;
   /** Where this editor's page is served (servedPageFor), set by create(). */
@@ -1058,6 +1174,11 @@ inline LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 #endif
       if (host && host->onTick) host->onTick();
       return 0;
+#if defined(SONORE_HAS_WEBVIEW2)
+    case WebViewHost::kPageDiedMessage:
+      if (host) host->recover((WebViewHost::Death) wp);
+      return 0;
+#endif
     case WM_PAINT: {
       if (host && !host->status_.empty()) {
         PAINTSTRUCT ps{};

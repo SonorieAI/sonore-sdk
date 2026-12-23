@@ -20,12 +20,17 @@
 // allocation, on the audio thread.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "plugin.h"
 #include "presets.h" // the bridge lists preset names, so it needs the full type
@@ -1280,6 +1285,72 @@ struct BridgeMessage {
    *  and set this only for the log. */
   std::string deviceName;
 };
+
+namespace bridgedetail {
+/**
+ * What the page is holding -- parameters it took hold of, keys it pressed --
+ * and letting go of it when the page cannot any more.
+ *
+ * A page says begin and end, noteOn and noteOff, and the second of each pair
+ * never came from one that was closed, reloaded or whose process died in
+ * between. The host went on treating the parameter as held, with its
+ * automation overridden, and the note rang with nothing on screen left to
+ * stop it. Every webview backend passes its page's messages through here.
+ */
+class PageHolds {
+public:
+  using Sink = std::function<void(const BridgeMessage&)>;
+
+  /** One message from the page, on to `sink`. Ready is a new document: what
+   *  the one before it held is let go of first. */
+  void deliver(const Sink& sink, const BridgeMessage& m) {
+    switch (m.kind) {
+      case BridgeMessage::Kind::None: return;
+      case BridgeMessage::Kind::Ready: letGo(sink); break;
+      case BridgeMessage::Kind::GestureBegin:
+        // A page has ten fingers; the bound is for one that invents indices.
+        if (params_.size() < 256 && std::find(params_.begin(), params_.end(), m.index) == params_.end())
+          params_.push_back(m.index);
+        break;
+      case BridgeMessage::Kind::GestureEnd:
+        params_.erase(std::remove(params_.begin(), params_.end(), m.index), params_.end());
+        break;
+      case BridgeMessage::Kind::NoteOn:
+      case BridgeMessage::Kind::NoteOff:
+        if (m.note >= 0 && m.note < 128) notes_.set((size_t) m.note, m.kind == BridgeMessage::Kind::NoteOn);
+        break;
+      default: break;
+    }
+    if (sink) sink(m); // last: the page may have closed the editor with it
+  }
+
+  /** The page has gone: its notes are released and its gestures ended. */
+  void letGo(const Sink& sink) {
+    const std::vector<int> params = std::move(params_);
+    const std::bitset<128> notes = notes_;
+    params_.clear();
+    notes_.reset();
+    if (!sink) return;
+    BridgeMessage m;
+    m.kind = BridgeMessage::Kind::NoteOff;
+    for (int n = 0; n < 128; ++n)
+      if (notes[(size_t) n]) {
+        m.note = n;
+        sink(m);
+      }
+    m = BridgeMessage();
+    m.kind = BridgeMessage::Kind::GestureEnd;
+    for (int index : params) {
+      m.index = index;
+      sink(m);
+    }
+  }
+
+private:
+  std::vector<int> params_;
+  std::bitset<128> notes_;
+};
+} // namespace bridgedetail
 
 /** Minimal JSON field readers. The bridge is the ONLY writer of these messages
  *  and its shape is fixed, so a full parser would be weight without value,

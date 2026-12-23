@@ -156,6 +156,42 @@ void testElliptic() {
   }
   check(worst <= 1.0, "five elliptic designs, low- and highpass, orders 3 to 8: scipy's response at 19 frequencies");
 
+  // Deep stopbands: the discrimination k1 is 1e-7 and less there, and its K'
+  // lost its digits. Designs were refused, or missed the rejection by up to
+  // 80 dB while claiming to be what was asked for.
+  {
+    double off = 0.0;
+    int refused = 0;
+    for (int order = 3; order <= 12; ++order)
+      for (const double stop : {80.0, 120.0, 160.0, 200.0}) {
+        const double ripple = 0.1, edge = 4000.0;
+        CascadedIir<12, double> f;
+        f.setSampleRate(kRate);
+        if (!f.designEllipticLowpass(edge, order, ripple, stop)) {
+          ++refused;
+          continue;
+        }
+        // The highest it gets once it has been into its first notch: from
+        // there on it never rises above the rejection, and touches it.
+        double peak = -1e9;
+        bool below = false;
+        for (double hz = edge; hz < kRate * 0.499; hz *= 1.0005) {
+          const double db = f.magnitudeDb(hz);
+          if (!below) {
+            below = db < -stop - 1.0; // into the first notch
+            continue;
+          }
+          peak = std::fmax(peak, db);
+        }
+        if (below && order >= 5) off = std::fmax(off, std::fabs(peak + stop));
+        if (std::fabs(f.magnitudeDb(edge) + ripple) > 1e-3) off = 1e9;
+      }
+    char line[160];
+    std::snprintf(line, sizeof(line), "80 to 200 dB of rejection, orders 3 to 12: none refused (%d), the stopband at its level (%.3f dB off)",
+                  refused, off);
+    check(refused == 0 && off < 0.05, line);
+  }
+
   // The defining properties, measured on the filter: the passband ripples
   // between 0 and -Ap and is exactly -Ap at its edge, the stopband never
   // rises above -As, and -- equiripple in BOTH bands -- an order-N lowpass

@@ -835,6 +835,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(webview_page_test PRIVATE sonore_sdk)
     add_test(NAME webview_page COMMAND webview_page_test)
 
+    # The page's process, and the browser's, ended under an open editor.
+    add_executable(webview_crash_test tests/webview_crash_test.cpp)
+    target_link_libraries(webview_crash_test PRIVATE sonore_sdk)
+    add_test(NAME webview_crash COMMAND webview_crash_test)
+
     # A licensed build that is not activated shows its activation overlay --
     # the only place to enter a code -- on every open of its web editor.
     add_executable(licence_overlay_test tests/licence_overlay_test.cpp)
@@ -1074,6 +1079,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # checks the built extensions on CI's Mac as well, across the process
   # boundary these cannot reach.
   if(APPLE)
+    # The page's process ended under an open web editor (Windows' half of the
+    # same test is built with the WebView2 ones).
+    add_executable(webview_crash_test tests/webview_crash_test.cpp)
+    target_link_libraries(webview_crash_test PRIVATE sonore_sdk
+      "-framework WebKit" "-framework Cocoa" "-framework CoreFoundation" objc)
+    add_test(NAME webview_crash COMMAND webview_crash_test)
     foreach(_ex saturator synth arp)
       add_executable(auv3_selftest_${_ex} tests/auv3_selftest.cpp examples/${_ex}/plugin.cpp)
       target_link_libraries(auv3_selftest_${_ex} PRIVATE sonore_sdk
@@ -1658,7 +1669,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # alone they passed every time: RUN_SERIAL keeps ctest from starting
   # anything else beside them.
   foreach(_serial audio_sources gui_infra modules editor_soak lv2_ui_bridge wasapi_lost
-                  licence_overlay webview_page webview_fallback
+                  licence_overlay webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.
                   clap_x11_editor vst3_x11_editor host_x11_editor)

@@ -33,10 +33,12 @@
 #include <objc/objc.h>
 #include <objc/runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <string>
+#include <utility>
 
 #include "gui.h"
 
@@ -75,6 +77,7 @@ struct CGRectStruct { CGPointStruct origin; CGSizeStruct size; };
 class WebViewHost;
 inline void handleScriptMessage(id self, SEL, id, id message);
 inline void decideNavigationPolicy(id self, SEL, id webView, id action, id decisionHandler);
+inline void pageProcessEnded(id self, SEL, id webView);
 inline void startSchemeTask(id self, SEL, id webView, id task);
 inline void stopSchemeTask(id self, SEL, id webView, id task);
 
@@ -104,6 +107,8 @@ inline Class messageHandlerClass() {
     // is looked up by selector, so no protocol needs declaring).
     class_addMethod(c, sel_registerName("webView:decidePolicyForNavigationAction:decisionHandler:"),
                     (IMP) decideNavigationPolicy, "v@:@@@?");
+    class_addMethod(c, sel_registerName("webViewWebContentProcessDidTerminate:"),
+                    (IMP) pageProcessEnded, "v@:@");
     // And the view's WKURLSchemeHandler, which serves the page's folder
     // under sonore-ui:// (ui_assets.h). The protocol is declared when the
     // runtime has it, in case a WebKit ever checks conformance rather than
@@ -143,7 +148,10 @@ public:
 
   std::function<void()> onTick;
 
-  ~WebViewHost() { destroy(); }
+  ~WebViewHost() {
+    onMessage = nullptr; // whoever it told is being destroyed too
+    destroy();
+  }
 
   /** The folder the page is served with, for a page that is not the
    *  plugin's own (see webview_win32.h). Before create(). */
@@ -156,6 +164,7 @@ public:
   bool create(void* parentNsView, uint32_t width, uint32_t height, std::string html,
               std::string bridge, std::string userDataName) {
     if (webview_) return true;
+    status_.clear(); // the last editor's trouble, not this one's
     width_ = width;
     height_ = height;
     if (!assets_) assets_ = registeredUiAssets();
@@ -198,8 +207,8 @@ public:
     if (assets_) {
       msg<void>(config, sel_registerName("setURLSchemeHandler:forURLScheme:"), handler_, nsString(kUiScheme));
       pageUri_ = std::string(kUiScheme) + "://" + uiOriginLabel(userDataName) + "/editor.html";
-      page_ = html;
     }
+    page_ = std::move(html); // kept to serve, and to load again (pageDied)
 
     msg<void>(config, sel_registerName("setUserContentController:"), controller);
     msg<void>(controller, sel_registerName("release")); // the configuration holds it now
@@ -228,13 +237,7 @@ public:
 
     id parent = (id) parentNsView;
     msg<void>(parent, sel_registerName("addSubview:"), webview_);
-    if (!pageUri_.empty()) {
-      id url = msg<id>(cls("NSURL"), sel_registerName("URLWithString:"), nsString(pageUri_));
-      id request = url ? msg<id>(cls("NSURLRequest"), sel_registerName("requestWithURL:"), url) : nullptr;
-      if (request) msg<id>(webview_, sel_registerName("loadRequest:"), request);
-    } else {
-      msg<void>(webview_, sel_registerName("loadHTMLString:baseURL:"), nsString(html), (id) nullptr);
-    }
+    loadPage(page_);
 
     // The UI clock, as an NSTimer on the main run loop.
     timer_ = msg<id>(cls("NSTimer"),
@@ -255,6 +258,7 @@ public:
   }
 
   void destroy() {
+    holds_.letGo(onMessage);
     if (timer_) {
       msg<void>(timer_, sel_registerName("invalidate"));
       timer_ = nullptr;
@@ -278,6 +282,7 @@ public:
     captureKeys = false; // the page that asked is gone (see webview_win32.h)
     pageUri_.clear();
     std::string().swap(page_);
+    deaths_ = 0;
   }
 
   bool ready() const { return ready_; }
@@ -326,14 +331,50 @@ public:
               nsString(js), (id) nullptr);
   }
 
+  /**
+   * The page's process has gone: it crashed, ran out of memory, or was
+   * ended. The view stays, blank, until it is given a page again -- so it
+   * is, as webview_gtk.h does it, and past three times within a minute of
+   * each other it says so instead. The page says ready as it does at every
+   * load and is told the plugin's values then. Called by the handler class.
+   */
+  void pageDied() {
+    holds_.letGo(onMessage);
+    if (!webview_) return;
+    captureKeys = false; // the page that asked is gone
+    const double now = nowSeconds();
+    if (now - diedAt_ > 60.0) deaths_ = 0;
+    diedAt_ = now;
+    if (++deaths_ <= 3) return loadPage(page_);
+    status_ = "the page keeps stopping";
+    std::fprintf(stderr, "[sonore:webview] %s\n", status_.c_str());
+    msg<void>(webview_, sel_registerName("loadHTMLString:baseURL:"),
+              nsString("<!doctype html><body style='background:#16181c;color:#c8ccd2;"
+                       "font:14px sans-serif;padding:24px'>This interface keeps stopping. "
+                       "Close the window and open it again."),
+              (id) nullptr);
+  }
+
   /** Called by the registered handler class. */
   void deliver(const std::string& json) {
-    if (!onMessage) return;
-    const BridgeMessage msg = parseBridgeMessage(json);
-    if (msg.kind != BridgeMessage::Kind::None) onMessage(msg);
+    if (onMessage) holds_.deliver(onMessage, parseBridgeMessage(json));
   }
 
 private:
+  void loadPage(const std::string& html) {
+    if (pageUri_.empty()) {
+      msg<void>(webview_, sel_registerName("loadHTMLString:baseURL:"), nsString(html), (id) nullptr);
+      return;
+    }
+    id url = msg<id>(cls("NSURL"), sel_registerName("URLWithString:"), nsString(pageUri_));
+    id request = url ? msg<id>(cls("NSURLRequest"), sel_registerName("requestWithURL:"), url) : nullptr;
+    if (request) msg<id>(webview_, sel_registerName("loadRequest:"), request);
+  }
+
+  static double nowSeconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
   /** An Objective-C block wrapping our tick. Blocks are a struct with a
    *  function pointer: building one by hand avoids requiring the Blocks
    *  runtime extension in a plain C++ translation unit. */
@@ -383,6 +424,11 @@ private:
   /** The folder, the page kept to serve, and where it is served. */
   const UiAssets* assets_ = nullptr;
   std::string page_, pageUri_;
+  /** What the page holds, let go of when it goes. */
+  bridgedetail::PageHolds holds_;
+  /** Times the page's process died in a row, and when it last did. */
+  int deaths_ = 0;
+  double diedAt_ = 0.0;
   BlockLiteral timerBlock_{};
   uint32_t width_ = 700, height_ = 420;
   bool ready_ = false;
@@ -406,6 +452,13 @@ inline void handleScriptMessage(id self, SEL, id, id message) {
   if (!body || !msg<BOOL>(body, sel_registerName("isKindOfClass:"), (Class) objc_getClass("NSString")))
     return;
   static_cast<WebViewHost*>(owner)->deliver(fromNsString(body));
+}
+
+/** WKNavigationDelegate's word that the page's process has ended. */
+inline void pageProcessEnded(id self, SEL, id) {
+  void* owner = nullptr;
+  object_getInstanceVariable(self, "owner", &owner);
+  if (owner) static_cast<WebViewHost*>(owner)->pageDied();
 }
 
 /** WKNavigationDelegate's policy method: allow only what webviewMayNavigate

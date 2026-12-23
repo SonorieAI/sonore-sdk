@@ -3368,6 +3368,37 @@ static void testFileBridge() {
   std::printf("the file bridge\n");
 
   // \u2500\u2500 What the page sends \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+  { // What a page holds is let go of when the page goes: closed, reloaded or dead.
+    std::string heard;
+    const sonore::bridgedetail::PageHolds::Sink sink = [&heard](const sonore::BridgeMessage& m) {
+      using Kind = sonore::BridgeMessage::Kind;
+      const char* name = m.kind == Kind::GestureBegin ? "b" : m.kind == Kind::GestureEnd ? "e"
+                         : m.kind == Kind::NoteOn     ? "n" : m.kind == Kind::NoteOff    ? "f"
+                         : m.kind == Kind::Ready      ? "R" : "?";
+      heard += name + std::to_string(m.kind == Kind::NoteOn || m.kind == Kind::NoteOff ? m.note : m.index) + " ";
+    };
+    sonore::bridgedetail::PageHolds holds;
+    const auto say = [&](const char* json) { holds.deliver(sink, sonore::parseBridgeMessage(json)); };
+    say("{\"type\":\"ready\"}");
+    say("{\"type\":\"begin\",\"index\":3}");
+    say("{\"type\":\"begin\",\"index\":5}");
+    say("{\"type\":\"end\",\"index\":3}");
+    say("{\"type\":\"noteOn\",\"note\":60,\"velocity\":90}");
+    say("{\"type\":\"noteOn\",\"note\":64,\"velocity\":90}");
+    say("{\"type\":\"noteOff\",\"note\":60}");
+    check(heard == "R0 b3 b5 e3 n60 n64 f60 ", ("a page's gestures and notes pass through as they are (" + heard + ")").c_str());
+    heard.clear();
+    say("{\"type\":\"ready\"}");
+    check(heard == "f64 e5 R0 ", ("a reloaded page's notes and gestures are ended before the new one is ready (" + heard + ")").c_str());
+    heard.clear();
+    holds.letGo(sink);
+    check(heard.empty(), ("...and only once (" + heard + ")").c_str());
+    say("{\"type\":\"noteOn\",\"note\":72,\"velocity\":90}");
+    say("{\"type\":\"noteOn\",\"note\":400,\"velocity\":90}");
+    heard.clear();
+    holds.letGo(sink);
+    check(heard == "f72 ", ("a closed page's note is released, one that is no note is not made up (" + heard + ")").c_str());
+  }
   {
     const sonore::BridgeMessage open = sonore::parseBridgeMessage(
         "{\"type\":\"file\",\"purpose\":\"sample\",\"mode\":\"open\"}");
