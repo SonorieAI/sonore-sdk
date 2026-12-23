@@ -57,8 +57,8 @@ in `include/sonore/third_party/`, licences inline as above.
 
 The vendored `stb_vorbis.c` carries local changes, each marked `SONORE LOCAL
 FIX` in the source. All but one are about damaged files, which read or wrote
-memory that was not theirs, or asked for more of it than there is: such a file
-is refused now. The other is a cast that overflowed for a codebook of dozens of
+memory that was not theirs, asked for more of it than there is, or never gave
+it back: such a file is refused now, and what it had is freed. The other is a cast that overflowed for a codebook of dozens of
 dimensions, and gave it the wrong table on x86. What any other good file decodes
 to is untouched, and so is everything that is not marked, which is upstream
 v1.22.

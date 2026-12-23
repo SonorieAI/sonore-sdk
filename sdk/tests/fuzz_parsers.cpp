@@ -932,7 +932,9 @@ int main(int argc, char** argv) {
   fromFile("mid", "roundtrip.mid");
   fromFile("flac", "ref16_c8.flac");
   fromFile("flac", "encoded24.flac");
+  fromFile("flac", "ref32.flac");
   fromFile("wav", "ref24.wav");
+  fromFile("wav", "ref32.wav");
   fromFile("aiff", "ref16be.aiff");
   fromFile("mp3", "tonal.mp3");
   fromFile("ogg", "ref.ogg");

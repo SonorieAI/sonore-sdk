@@ -93,7 +93,7 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
   uint16_t channels = 0, bits = 0;
   uint32_t frames = 0;
   double rate = 0.0;
-  bool littleEndian = false;
+  const uint8_t* encoding = nullptr;
   const uint8_t* audio = nullptr;
   size_t audioBytes = 0;
 
@@ -122,13 +122,7 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
       frames = readU32BE(body + 2);
       bits = readU16BE(body + 6);
       rate = readExtended80(body + 8);
-      if (aifc && chunkLen >= 22) {
-        // "twos" is AIFF-C's other name for big-endian PCM, which the
-        // streaming reader takes; refusing it here made the two disagree.
-        if (std::memcmp(body + 18, "sowt", 4) == 0) littleEndian = true;
-        else if (std::memcmp(body + 18, "NONE", 4) != 0 && std::memcmp(body + 18, "twos", 4) != 0)
-          return false; // compressed AIFC
-      }
+      encoding = aifc && chunkLen >= 22 ? body + 18 : nullptr;
     } else if (std::memcmp(hdr, "SSND", 4) == 0 && chunkLen >= 8) {
       const uint32_t offset = readU32BE(body);
       if ((size_t) offset + 8 > chunkLen) break;
@@ -140,10 +134,11 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
 
   // At most 32 channels, as readWav: a header claiming 65535 is a damaged
   // file, and every reader of the result sizes per-channel work from it.
+  const wavdetail::AiffSamples kind = wavdetail::aiffSamplesOf(bits, encoding);
   if (!audio || channels == 0 || channels > 32 || rate <= 0.0 || rate > 4.0e9 ||
-      (bits != 16 && bits != 24))
+      kind.kind == wavdetail::Sample::None) // compressed, as often as not
     return false;
-  const size_t bytesPer = bits / 8u;
+  const size_t bytesPer = wavdetail::bytesOf(kind.kind);
   size_t total = audioBytes / bytesPer;
   total -= total % channels; // whole frames
   const size_t wanted = (size_t) frames * channels;
@@ -153,23 +148,13 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
   out->sampleRate = (uint32_t) (rate + 0.5);
   out->numChannels = channels;
   out->samples.resize(total);
-  const uint8_t* p = audio;
-  for (size_t i = 0; i < total; ++i, p += bytesPer) {
-    int32_t v;
-    if (bits == 16) {
-      v = littleEndian ? (int16_t) (p[0] | (p[1] << 8)) : (int16_t) ((p[0] << 8) | p[1]);
-      out->samples[i] = (float) v / 32768.0f;
-    } else {
-      v = littleEndian ? ((int32_t) ((p[2] << 24) | (p[1] << 16) | (p[0] << 8)) >> 8)
-                       : ((int32_t) ((p[0] << 24) | (p[1] << 16) | (p[2] << 8)) >> 8);
-      out->samples[i] = (float) v / 8388608.0f;
-    }
-  }
+  wavdetail::toFloats(kind, audio, out->samples.data(), total);
   return true;
 }
 
-/** Read an AIFF or AIFF-C file: 16/24-bit PCM, big-endian ("NONE") or
- *  little-endian ("sowt", what modern Macs actually write). */
+/** Read an AIFF or AIFF-C file: 8 to 32-bit PCM, big-endian ("NONE") or
+ *  little-endian ("sowt", what modern Macs actually write), and the 32 and
+ *  64-bit float an editor saves its own work in ("fl32", "fl64"). */
 inline bool readAiff(const char* path, WavData* out, size_t maxSamples = kMaxDecodedSamples) {
   if (!path || !out) return false;
   std::FILE* f = ::sonore::pathio::open(path, "rb");
@@ -249,7 +234,7 @@ inline bool writeAiff(const char* path, const float* interleaved, size_t numFram
 
   std::vector<uint8_t> out;
   out.insert(out.end(), {'F', 'O', 'R', 'M'});
-  writeU32BE(out, (uint32_t) (4 + 8 + 18 + 8 + soundBytes));
+  writeU32BE(out, (uint32_t) (4 + 8 + 18 + 8 + soundBytes + (soundBytes & 1)));
   out.insert(out.end(), {'A', 'I', 'F', 'F'});
 
   out.insert(out.end(), {'C', 'O', 'M', 'M'});
@@ -272,7 +257,8 @@ inline bool writeAiff(const char* path, const float* interleaved, size_t numFram
   // Into a buffer sized once, not a push_back a byte: 69 million of those,
   // each checking the capacity, were most of a four-minute file's 0.75 s.
   const size_t headerBytes = out.size();
-  out.resize(headerBytes + total * bytesPer);
+  // A chunk of an odd length is followed by a zero its own size leaves out.
+  out.resize(headerBytes + total * bytesPer + (soundBytes & 1));
   uint8_t* p = out.data() + headerBytes;
   if (bitDepth == 16) {
     for (size_t i = 0; i < total; ++i, p += 2) {
@@ -289,11 +275,7 @@ inline bool writeAiff(const char* path, const float* interleaved, size_t numFram
     }
   }
 
-  std::FILE* f = ::sonore::pathio::open(path, "wb");
-  if (!f) return false;
-  const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-  std::fclose(f);
-  return ok;
+  return ::sonore::pathio::writeWhole(path, out.data(), out.size());
 }
 
 // ── FLAC ─────────────────────────────────────────────────────────────────────
@@ -506,6 +488,23 @@ inline void readRiceRun(BitReader& br, int param, int32_t* out, int count) {
   for (; i < count; ++i) out[i] = (int32_t) readRice(br, param);
 }
 
+/** A result put back in what holds a sample. In 32 bits it is truncated, the
+ *  same wrong sample any decoder makes of a damaged stream. */
+inline void fit(int64_t v, int32_t* out) { *out = (int32_t) v; }
+/** 32-bit audio needs 33, for the side of a pair, and is held in 64. A damaged
+ *  stream asks for any number at all, and the next sum of those would be
+ *  undefined, so 34 are kept. */
+inline void fit(int64_t v, int64_t* out) {
+  const uint64_t low = (uint64_t) v & 0x3ffffffffull, sign = 0x200000000ull;
+  *out = (int64_t) (low ^ sign) - (int64_t) sign;
+}
+
+/** The same codes for samples held in 64 bits, one at a time: 32-bit FLACs are
+ *  too rare to be worth a second fast path. */
+inline void readRiceRun(BitReader& br, int param, int64_t* out, int count) {
+  for (int i = 0; i < count; ++i) fit(readRice(br, param), out + i);
+}
+
 /** The UTF-8-style coded frame/sample number. The VALUE is irrelevant for
  *  linear decoding; the LENGTH must be walked correctly or the header CRC and
  *  everything after it shifts. */
@@ -517,7 +516,8 @@ inline void skipUtf8(BitReader& br) {
   while (follow-- > 0) br.readBits(8);
 }
 
-inline bool decodeResidual(BitReader& br, int32_t* out, int blockSize, int predOrder) {
+template <typename T>
+inline bool decodeResidual(BitReader& br, T* out, int blockSize, int predOrder) {
   const int method = (int) br.readBits(2);
   if (method > 1) return false;
   const int paramBits = method == 0 ? 4 : 5;
@@ -533,7 +533,7 @@ inline bool decodeResidual(BitReader& br, int32_t* out, int blockSize, int predO
     const int param = (int) br.readBits(paramBits);
     if (param == escape) {
       const int raw = (int) br.readBits(5);
-      for (int i = 0; i < count; ++i) out[idx++] = (int32_t) br.readSigned(raw);
+      for (int i = 0; i < count; ++i) out[idx++] = (T) br.readSigned(raw);
     } else {
       readRiceRun(br, param, out + idx, count);
       idx += count;
@@ -582,7 +582,16 @@ inline void restoreLpc(int32_t* out, int blockSize, const int32_t* coef, int ord
   }
 }
 
-inline bool decodeSubframe(BitReader& br, int32_t* out, int blockSize, int bps) {
+inline void restoreLpc(int64_t* out, int blockSize, const int32_t* coef, int order, int shift) {
+  for (int i = order; i < blockSize; ++i) {
+    int64_t acc = 0;
+    for (int j = 0; j < order; ++j) acc += (int64_t) coef[j] * out[i - 1 - j];
+    fit((acc >> shift) + out[i], out + i);
+  }
+}
+
+template <typename T>
+inline bool decodeSubframe(BitReader& br, T* out, int blockSize, int bps) {
   if (br.readBit() != 0) return false; // mandatory zero pad
   const int type = (int) br.readBits(6);
   int wasted = 0;
@@ -595,32 +604,31 @@ inline bool decodeSubframe(BitReader& br, int32_t* out, int blockSize, int bps) 
 
   if (type == 0) { // CONSTANT
     const int64_t v = br.readSigned(bps);
-    for (int i = 0; i < blockSize; ++i) out[i] = (int32_t) v;
+    for (int i = 0; i < blockSize; ++i) out[i] = (T) v;
   } else if (type == 1) { // VERBATIM
-    for (int i = 0; i < blockSize; ++i) out[i] = (int32_t) br.readSigned(bps);
+    for (int i = 0; i < blockSize; ++i) out[i] = (T) br.readSigned(bps);
   } else if (type >= 8 && type <= 12) { // FIXED, order 0..4
     const int order = type - 8;
     if (order > blockSize) return false;
-    for (int i = 0; i < order; ++i) out[i] = (int32_t) br.readSigned(bps);
+    for (int i = 0; i < order; ++i) out[i] = (T) br.readSigned(bps);
     if (!decodeResidual(br, out, blockSize, order)) return false;
     // One loop per order rather than a switch per sample. Order 0 predicts
     // zero, which leaves each residual as its sample.
     switch (order) {
       case 1:
-        for (int i = 1; i < blockSize; ++i) out[i] = (int32_t) ((int64_t) out[i - 1] + out[i]);
+        for (int i = 1; i < blockSize; ++i) fit((int64_t) out[i - 1] + out[i], out + i);
         break;
       case 2:
         for (int i = 2; i < blockSize; ++i)
-          out[i] = (int32_t) (2ll * out[i - 1] - out[i - 2] + out[i]);
+          fit(2ll * out[i - 1] - out[i - 2] + out[i], out + i);
         break;
       case 3:
         for (int i = 3; i < blockSize; ++i)
-          out[i] = (int32_t) (3ll * out[i - 1] - 3ll * out[i - 2] + out[i - 3] + out[i]);
+          fit(3ll * out[i - 1] - 3ll * out[i - 2] + out[i - 3] + out[i], out + i);
         break;
       case 4:
         for (int i = 4; i < blockSize; ++i)
-          out[i] = (int32_t) (4ll * out[i - 1] - 6ll * out[i - 2] + 4ll * out[i - 3] - out[i - 4] +
-                              out[i]);
+          fit(4ll * out[i - 1] - 6ll * out[i - 2] + 4ll * out[i - 3] - out[i - 4] + out[i], out + i);
         break;
       default:
         break;
@@ -628,7 +636,7 @@ inline bool decodeSubframe(BitReader& br, int32_t* out, int blockSize, int bps) 
   } else if (type >= 32) { // LPC, order 1..32
     const int order = type - 31;
     if (order > blockSize) return false;
-    for (int i = 0; i < order; ++i) out[i] = (int32_t) br.readSigned(bps);
+    for (int i = 0; i < order; ++i) out[i] = (T) br.readSigned(bps);
     const int precision = (int) br.readBits(4) + 1;
     if (precision > 15) return false; // 0b1111 is the spec's invalid marker
     const int shift = (int) br.readSigned(5);
@@ -642,8 +650,120 @@ inline bool decodeSubframe(BitReader& br, int32_t* out, int blockSize, int bps) 
   }
 
   if (wasted > 0)
-    for (int i = 0; i < blockSize; ++i) out[i] = (int32_t) ((uint32_t) out[i] << wasted);
+    for (int i = 0; i < blockSize; ++i) fit((int64_t) ((uint64_t) out[i] << wasted), out + i);
   return !br.failed;
+}
+
+/** Every frame of the stream into `out`, with the samples held in a T. */
+template <typename T>
+inline bool decodeFrames(BitReader& br, int channels, int bps, uint64_t totalSamples, WavData* out) {
+  const float scale = 1.0f / (float) (1ull << (bps - 1));
+  std::vector<T> chans[8];
+  std::vector<T>& ch0 = chans[0];
+  std::vector<T>& ch1 = chans[1];
+
+  while (!br.failed && br.byte < br.size) {
+    // Frame header. 14-bit sync, then the layout the spec fixes.
+    const uint32_t sync = (uint32_t) br.readBits(14);
+    if (br.failed) break; // clean EOF between frames
+    if (sync != 0x3ffe) return false;
+    br.readBit();                                     // reserved
+    br.readBit();                                     // blocking strategy
+    const int bsCode = (int) br.readBits(4);
+    const int srCode = (int) br.readBits(4);
+    const int chanAsgn = (int) br.readBits(4);
+    const int ssCode = (int) br.readBits(3);
+    br.readBit(); // reserved
+    skipUtf8(br);
+
+    int blockSize = 0;
+    switch (bsCode) {
+      case 0: return false;
+      case 1: blockSize = 192; break;
+      case 6: blockSize = (int) br.readBits(8) + 1; break;
+      case 7: blockSize = (int) br.readBits(16) + 1; break;
+      default:
+        blockSize = bsCode <= 5 ? 576 << (bsCode - 2) : 256 << (bsCode - 8);
+        break;
+    }
+    if (srCode == 12) br.readBits(8);
+    else if (srCode == 13 || srCode == 14) br.readBits(16);
+    int frameBps = bps;
+    switch (ssCode) {
+      case 0: frameBps = bps; break;
+      case 1: frameBps = 8; break;
+      case 2: frameBps = 12; break;
+      case 4: frameBps = 16; break;
+      case 5: frameBps = 20; break;
+      case 6: frameBps = 24; break;
+      case 7: frameBps = 32; break;
+      default: return false;
+    }
+    if (frameBps != bps) return false; // at another scale it would be another loudness
+    br.readBits(8); // header CRC-8 (the sample-exact test IS our integrity check)
+
+    if (chanAsgn > 10) return false; // reserved
+    const int frameChans = chanAsgn < 8 ? chanAsgn + 1 : 2;
+    if (frameChans != channels) return false;
+    for (int c = 0; c < channels; ++c) chans[c].assign((size_t) blockSize, 0);
+
+    for (int c = 0; c < frameChans; ++c) {
+      int subBps = frameBps;
+      // The SIDE channel carries one extra bit; forgetting this corrupts
+      // every stereo-decorrelated file.
+      if ((chanAsgn == 8 && c == 1) || (chanAsgn == 9 && c == 0) ||
+          (chanAsgn == 10 && c == 1))
+        ++subBps;
+      if (!decodeSubframe(br, chans[c].data(), blockSize, subBps)) return false;
+    }
+    br.alignToByte();
+    br.readBits(16); // frame CRC-16
+
+    // Undo the stereo decorrelation.
+    // In 64 bits, then put back. A valid stream never overflows a 32-bit
+    // sum, but a corrupt one puts 2^31 in a channel and the next addition is
+    // signed overflow -- undefined behaviour the fuzzer found in one flip.
+    if (chanAsgn == 8) { // left/side
+      for (int i = 0; i < blockSize; ++i) fit((int64_t) ch0[i] - ch1[i], &ch1[i]);
+    } else if (chanAsgn == 9) { // side/right
+      for (int i = 0; i < blockSize; ++i) fit((int64_t) ch0[i] + ch1[i], &ch0[i]);
+    } else if (chanAsgn == 10) { // mid/side
+      for (int i = 0; i < blockSize; ++i) {
+        const int64_t side = ch1[i];
+        T mid; // doubled, not shifted: it can be negative
+        fit((int64_t) ch0[i] * 2 + (side & 1), &mid);
+        fit((mid + side) >> 1, &ch0[i]);
+        fit((mid - side) >> 1, &ch1[i]);
+      }
+    }
+
+    // Interleaved straight into place, the vector grown once a frame: a
+    // push_back a sample checked the capacity every time and kept the
+    // conversion from being done several samples at a time.
+    const size_t at = out->samples.size();
+    out->samples.resize(at + (size_t) blockSize * (size_t) channels);
+    float* const into = out->samples.data() + at;
+    if (channels == 2) {
+      const T* const left = ch0.data();
+      const T* const right = ch1.data();
+      for (int i = 0; i < blockSize; ++i) {
+        into[2 * i] = (float) left[i] * scale;
+        into[2 * i + 1] = (float) right[i] * scale;
+      }
+    } else {
+      for (int c = 0; c < channels; ++c) {
+        const T* const from = chans[c].data();
+        for (int i = 0; i < blockSize; ++i) into[(size_t) i * channels + c] = (float) from[i] * scale;
+      }
+    }
+    if (totalSamples > 0 && out->samples.size() >= (size_t) totalSamples * channels) break;
+    // The output ceiling, enforced during growth for the totalSamples==0 case
+    // (a legal "unknown length" STREAMINFO): a file of all-CONSTANT subframes
+    // amplifies ~13 header bytes into a 65536-sample block, so the
+    // input-bounded loop alone is not a bound on OUTPUT.
+    if (out->samples.size() > kMaxDecodedSamples) return false;
+  }
+  return true;
 }
 
 /** The length of an ID3v2 tag at the start of `data`, or 0 when there is
@@ -702,9 +822,7 @@ inline bool readFlac(const void* fileData, size_t size, WavData* out) {
     pos += len;
     if (last) break;
   }
-  if (!sawStreamInfo || sampleRate == 0 || channels < 1 || channels > 8 ||
-      (bps != 16 && bps != 24))
-    return false;
+  if (!sawStreamInfo || sampleRate == 0 || channels < 1 || channels > 8 || bps < 4) return false;
 
   out->sampleRate = sampleRate;
   out->numChannels = (uint16_t) channels;
@@ -719,115 +837,12 @@ inline bool readFlac(const void* fileData, size_t size, WavData* out) {
     out->samples.reserve((size_t) declared);
   }
 
-  const float scale = bps == 16 ? 1.0f / 32768.0f : 1.0f / 8388608.0f;
-  std::vector<int32_t> chans[8];
-  std::vector<int32_t>& ch0 = chans[0];
-  std::vector<int32_t>& ch1 = chans[1];
-
+  // The side of a 32-bit pair has 33 bits. Everything else fits in 32, which
+  // is twice as quick.
   BitReader br(data + pos, size - pos);
-  while (!br.failed && br.byte < br.size) {
-    // Frame header. 14-bit sync, then the layout the spec fixes.
-    const uint32_t sync = (uint32_t) br.readBits(14);
-    if (br.failed) break; // clean EOF between frames
-    if (sync != 0x3ffe) return false;
-    br.readBit();                                     // reserved
-    br.readBit();                                     // blocking strategy
-    const int bsCode = (int) br.readBits(4);
-    const int srCode = (int) br.readBits(4);
-    const int chanAsgn = (int) br.readBits(4);
-    const int ssCode = (int) br.readBits(3);
-    br.readBit(); // reserved
-    skipUtf8(br);
-
-    int blockSize = 0;
-    switch (bsCode) {
-      case 0: return false;
-      case 1: blockSize = 192; break;
-      case 6: blockSize = (int) br.readBits(8) + 1; break;
-      case 7: blockSize = (int) br.readBits(16) + 1; break;
-      default:
-        blockSize = bsCode <= 5 ? 576 << (bsCode - 2) : 256 << (bsCode - 8);
-        break;
-    }
-    if (srCode == 12) br.readBits(8);
-    else if (srCode == 13 || srCode == 14) br.readBits(16);
-    int frameBps = bps;
-    switch (ssCode) {
-      case 0: frameBps = bps; break;
-      case 1: frameBps = 8; break;
-      case 2: frameBps = 12; break;
-      case 4: frameBps = 16; break;
-      case 5: frameBps = 20; break;
-      case 6: frameBps = 24; break;
-      default: return false;
-    }
-    br.readBits(8); // header CRC-8 (the sample-exact test IS our integrity check)
-
-    if (chanAsgn > 10) return false; // reserved
-    const int frameChans = chanAsgn < 8 ? chanAsgn + 1 : 2;
-    if (frameChans != channels) return false;
-    for (int c = 0; c < channels; ++c) chans[c].assign((size_t) blockSize, 0);
-
-    for (int c = 0; c < frameChans; ++c) {
-      int subBps = frameBps;
-      // The SIDE channel carries one extra bit; forgetting this corrupts
-      // every stereo-decorrelated file.
-      if ((chanAsgn == 8 && c == 1) || (chanAsgn == 9 && c == 0) ||
-          (chanAsgn == 10 && c == 1))
-        ++subBps;
-      if (!decodeSubframe(br, chans[c].data(), blockSize, subBps)) return false;
-    }
-    br.alignToByte();
-    br.readBits(16); // frame CRC-16
-
-    // Undo the stereo decorrelation.
-    // In 64 bits, then truncated. A valid stream never overflows a 32-bit
-    // sum, but a corrupt one puts 2^31 in a channel and the next addition is
-    // signed overflow -- undefined behaviour the fuzzer found in one flip.
-    // The truncation is the same wrong sample a valid decoder would produce;
-    // what it is not is a licence for the optimiser.
-    if (chanAsgn == 8) { // left/side
-      for (int i = 0; i < blockSize; ++i) ch1[i] = (int32_t) ((int64_t) ch0[i] - ch1[i]);
-    } else if (chanAsgn == 9) { // side/right
-      for (int i = 0; i < blockSize; ++i) ch0[i] = (int32_t) ((int64_t) ch0[i] + ch1[i]);
-    } else if (chanAsgn == 10) { // mid/side
-      for (int i = 0; i < blockSize; ++i) {
-        const int64_t side = ch1[i];
-        // Unsigned shift: mid can be negative, and shifting a negative int
-        // left is UB in C++17 -- same class as the encoder's zigzag, found by
-        // the same UBSan sweep.
-        const int64_t mid = (int32_t) (((uint32_t) ch0[i] << 1) | ((uint32_t) side & 1u));
-        ch0[i] = (int32_t) ((mid + side) >> 1);
-        ch1[i] = (int32_t) ((mid - side) >> 1);
-      }
-    }
-
-    // Interleaved straight into place, the vector grown once a frame: a
-    // push_back a sample checked the capacity every time and kept the
-    // conversion from being done several samples at a time.
-    const size_t at = out->samples.size();
-    out->samples.resize(at + (size_t) blockSize * (size_t) channels);
-    float* const into = out->samples.data() + at;
-    if (channels == 2) {
-      const int32_t* const left = ch0.data();
-      const int32_t* const right = ch1.data();
-      for (int i = 0; i < blockSize; ++i) {
-        into[2 * i] = (float) left[i] * scale;
-        into[2 * i + 1] = (float) right[i] * scale;
-      }
-    } else {
-      for (int c = 0; c < channels; ++c) {
-        const int32_t* const from = chans[c].data();
-        for (int i = 0; i < blockSize; ++i) into[(size_t) i * channels + c] = (float) from[i] * scale;
-      }
-    }
-    if (totalSamples > 0 && out->samples.size() >= (size_t) totalSamples * channels) break;
-    // The output ceiling, enforced during growth for the totalSamples==0 case
-    // (a legal "unknown length" STREAMINFO): a file of all-CONSTANT subframes
-    // amplifies ~13 header bytes into a 65536-sample block, so the
-    // input-bounded loop alone is not a bound on OUTPUT.
-    if (out->samples.size() > kMaxDecodedSamples) return false;
-  }
+  if (!(bps == 32 ? decodeFrames<int64_t>(br, channels, bps, totalSamples, out)
+                  : decodeFrames<int32_t>(br, channels, bps, totalSamples, out)))
+    return false;
 
   if (totalSamples > 0) {
     const size_t want = (size_t) totalSamples * channels;
@@ -837,7 +852,7 @@ inline bool readFlac(const void* fileData, size_t size, WavData* out) {
   return !out->samples.empty();
 }
 
-/** Read a FLAC file: our own decoder for the published format. 16/24-bit,
+/** Read a FLAC file: our own decoder for the published format. 4 to 32 bits,
  *  one to eight channels (and all four stereo decorrelation modes), any
  *  block size. It stopped at two, while writeFlac writes up to eight: the
  *  SDK could not read back its own 5.1 file. The file is read whole and
@@ -1192,7 +1207,7 @@ inline bool readAudioFile(const char* path, WavData* out) {
   std::fclose(f);
   if (got < 4) return false;
   bool ok = false;
-  if (std::memcmp(magic, "RIFF", 4) == 0) ok = readWav(path, out);
+  if (std::memcmp(magic, "RIFF", 4) == 0 || wavdetail::isWide(magic)) ok = readWav(path, out);
   else if (std::memcmp(magic, "FORM", 4) == 0) ok = readAiff(path, out);
   else if (std::memcmp(magic, "fLaC", 4) == 0) ok = readFlac(path, out);
   else if (std::memcmp(magic, "OggS", 4) == 0) ok = readOgg(path, out);
@@ -1229,7 +1244,7 @@ inline bool readAudioFile(const void* fileData, size_t size, WavData* out) {
   // An ID3v2 tag says nothing about what follows it, as in the file reader.
   const size_t tag = size >= 10 ? flacdetail::id3v2Length(magic, 10) : 0;
   const bool flacBehindTag = tag > 0 && tag <= size - 4 && std::memcmp(magic + tag, "fLaC", 4) == 0;
-  if (std::memcmp(magic, "RIFF", 4) == 0) return readWav(fileData, size, out);
+  if (std::memcmp(magic, "RIFF", 4) == 0 || wavdetail::isWide(magic)) return readWav(fileData, size, out);
   if (std::memcmp(magic, "FORM", 4) == 0) return readAiff(fileData, size, out);
   if (std::memcmp(magic, "fLaC", 4) == 0) return readFlac(fileData, size, out);
   if (std::memcmp(magic, "OggS", 4) == 0) return readOgg(fileData, size, out);

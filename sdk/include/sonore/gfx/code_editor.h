@@ -969,11 +969,7 @@ public:
   /** Writes getEncodedContent to a UTF-8 path and sets the save point. */
   bool saveToFile(const std::string& path) {
     const std::string bytes = getEncodedContent();
-    std::FILE* f = ::sonore::pathio::open(path.c_str(), "wb");
-    if (!f) return false;
-    const bool wrote = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-    const bool closed = std::fclose(f) == 0;
-    if (!wrote || !closed) return false;
+    if (!::sonore::pathio::writeWhole(path.c_str(), bytes.data(), bytes.size())) return false;
     setSavePoint();
     return true;
   }

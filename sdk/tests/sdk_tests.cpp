@@ -28,6 +28,9 @@
 #if defined(_WIN32)
 #include <direct.h>
 #else
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -40257,6 +40260,289 @@ static void testSurroundFiles() {
         "and so has a 5.1 FLAC");
 }
 
+/** Every way a file here stores a sample: read whole, read in parts, the same. */
+static void testSampleKinds() {
+  std::printf("\n[how a file stores its samples]\n");
+  const auto path = [](const char* name) { return std::string(SONORE_TEST_DATA_DIR) + "/" + name; };
+  const auto writeBytes = [](const char* name, const std::vector<uint8_t>& bytes) {
+    const std::string file = tempPath(name);
+    if (std::FILE* f = std::fopen(file.c_str(), "wb")) {
+      std::fwrite(bytes.data(), 1, bytes.size(), f);
+      std::fclose(f);
+    }
+    return file;
+  };
+  const auto put32le = [](std::vector<uint8_t>& v, uint32_t x) {
+    for (int by = 0; by < 32; by += 8) v.push_back((uint8_t) (x >> by));
+  };
+  const auto exact = [](const sonore::WavData& a, const sonore::WavData& b) {
+    return a.sampleRate == b.sampleRate && a.numChannels == b.numChannels && a.samples == b.samples;
+  };
+  sonore::WavData ref, any;
+  check(sonore::readWav(path("ref16.wav").c_str(), &ref), "the 16-bit reference WAV reads");
+  sonore::WavData ref32, flac32;
+  check(sonore::readWav(path("ref32.wav").c_str(), &ref32) &&
+            sonore::readFlac(path("ref32.flac").c_str(), &flac32) && exact(ref32, flac32),
+        "a 32-bit FLAC is SAMPLE-EXACT");
+
+  const auto bytesOf = [&](const char* name) {
+    std::vector<uint8_t> bytes;
+    if (std::FILE* f = std::fopen(path(name).c_str(), "rb")) {
+      uint8_t part[4096];
+      for (size_t n; (n = std::fread(part, 1, sizeof(part), f)) > 0;) bytes.insert(bytes.end(), part, part + n);
+      std::fclose(f);
+    }
+    return bytes;
+  };
+  for (const char* kind : {"RF64", "BW64"}) {
+    // As a recorder leaves one: the lengths are in the ds64, and a chunk follows the sound.
+    const std::vector<uint8_t> plain = bytesOf("ref16.wav");
+    const size_t sound = ref.samples.size() * 2;
+    std::vector<uint8_t> wide(kind, kind + 4);
+    put32le(wide, 0xffffffffu);
+    for (const char c : {'W', 'A', 'V', 'E', 'd', 's', '6', '4'}) wide.push_back((uint8_t) c);
+    put32le(wide, 28);
+    for (const uint32_t v : {(uint32_t) (sound + 90), 0u, (uint32_t) sound, 0u, (uint32_t) ref.numFrames(), 0u, 0u})
+      put32le(wide, v);
+    for (const char c : {'f', 'm', 't', ' '}) wide.push_back((uint8_t) c);
+    put32le(wide, 16);
+    wide.insert(wide.end(), plain.begin() + 20, plain.begin() + 36);
+    for (const char c : {'d', 'a', 't', 'a'}) wide.push_back((uint8_t) c);
+    put32le(wide, 0xffffffffu);
+    wide.insert(wide.end(), plain.end() - (std::ptrdiff_t) sound, plain.end());
+    for (const char c : {'n', 'o', 't', 'e'}) wide.push_back((uint8_t) c);
+    put32le(wide, 4);
+    put32le(wide, 0x7f7f7f7fu);
+    const std::string fp = writeBytes("wide.wav", wide);
+    any = {};
+    check(sonore::readAudioFile(fp.c_str(), &any) && exact(ref, any),
+          "a WAV with room for more than 4 GB, RF64 or BW64, is read, and only its sound");
+    sonore::AudioFileReader reader;
+    std::vector<float> streamed(ref.samples.size());
+    check(reader.open(fp.c_str()) && reader.numFrames() == ref.numFrames() &&
+              reader.read(0, streamed.data(), ref.numFrames()) == ref.numFrames() && streamed == ref.samples,
+          "...and streamed");
+    reader.close();
+    std::remove(fp.c_str());
+  }
+  // The ways a WAV stores a sample, read whole and read in parts.
+  {
+    const auto both = [&](int format, int bits, int slot, const std::vector<uint8_t>& audio,
+                          uint32_t claimed) {
+      std::vector<uint8_t> w;
+      const auto text = [&](const char* t) { while (*t) w.push_back((uint8_t) *t++); };
+      const auto u16 = [&](int v) { w.push_back((uint8_t) v); w.push_back((uint8_t) (v >> 8)); };
+      text("RIFF"); put32le(w, 0); text("WAVEfmt "); put32le(w, 16);
+      u16(format); u16(2);
+      put32le(w, 48000); put32le(w, (uint32_t) (48000 * 2 * slot));
+      u16(2 * slot); u16(bits);
+      text("data"); put32le(w, claimed ? claimed : (uint32_t) audio.size());
+      w.insert(w.end(), audio.begin(), audio.end());
+      const std::string file = writeBytes("kinds.wav", w);
+      sonore::WavData whole;
+      std::vector<float> parts(4, -9.0f);
+      const bool read = sonore::readWav(file.c_str(), &whole);
+      sonore::AudioFileReader reader;
+      const bool opened = reader.open(file.c_str());
+      const size_t got = opened ? reader.read(0, parts.data(), 2) : 0;
+      reader.close();
+      std::remove(file.c_str());
+      if (!read || !opened || got != 2 || whole.samples != parts) return std::vector<float>();
+      return parts;
+    };
+    const std::vector<float> want = {0.5f, -0.5f, 0.25f, -1.0f};
+    std::vector<uint8_t> padded, wide, eight = {192, 64, 160, 0};
+    for (float v : want) {
+      const uint32_t top = (uint32_t) (int32_t) ((double) v * 2147483648.0);
+      put32le(padded, top);
+      const double d = (double) v;
+      const uint8_t* p = (const uint8_t*) &d;
+      wide.insert(wide.end(), p, p + 8);
+    }
+    check(both(1, 24, 4, padded, 0) == want, "24 bits in four bytes read as what they are");
+    check(both(1, 32, 4, padded, 0) == want && both(1, 8, 1, eight, 0) == want,
+          "and 32 bits and 8, by both readers");
+    check(both(3, 64, 8, wide, 0) == want, "and 64-bit floats");
+    check(both(1, 32, 4, padded, 0xffffffffu) == want,
+          "audio whose length was never written is what there is of it");
+    std::vector<uint8_t> broken;
+    for (uint32_t v : {0x3f000000u, 0x7fc00000u, 0xff800000u, 0xbf800000u}) put32le(broken, v);
+    check(both(3, 32, 4, broken, 0) == (std::vector<float>{0.5f, 0.0f, 0.0f, -1.0f}),
+          "and a sample that is not a number is silence");
+  }
+  // The other depths, and float: a half, minus a half and a quarter in each.
+  const auto deep = [&](const char* encoding, int bits, std::vector<uint8_t> audio) {
+    std::vector<uint8_t> bytes = {'F', 'O', 'R', 'M', 0, 0, 0, 0, 'A', 'I', 'F',
+                                  (uint8_t) (encoding ? 'C' : 'F'), 'C', 'O', 'M', 'M', 0, 0, 0,
+                                  (uint8_t) (encoding ? 24 : 18), 0, 1, 0, 0, 0, 3, 0, (uint8_t) bits,
+                                  0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0};
+    if (encoding) {
+      bytes.insert(bytes.end(), encoding, encoding + 4);
+      bytes.insert(bytes.end(), {0, 0});
+    }
+    bytes.insert(bytes.end(), {'S', 'S', 'N', 'D', 0, 0, 0, (uint8_t) (8 + audio.size()),
+                               0, 0, 0, 0, 0, 0, 0, 0});
+    bytes.insert(bytes.end(), audio.begin(), audio.end());
+    if (audio.size() & 1) bytes.push_back(0);
+    const std::string file = writeBytes("sonore-kinds.aif", bytes);
+    const float expected[3] = {0.5f, -0.5f, 0.25f};
+    sonore::WavData whole;
+    sonore::AudioFileReader reader;
+    float streamed[3] = {};
+    const bool both = sonore::readAiff(file.c_str(), &whole) && whole.samples.size() == 3 &&
+                      reader.open(file.c_str()) && reader.read(0, streamed, 3) == 3;
+    reader.close();
+    std::remove(file.c_str());
+    if (!both) return false;
+    for (size_t i = 0; i < 3; ++i)
+      if (whole.samples[i] != expected[i] || streamed[i] != expected[i]) return false;
+    return true;
+  };
+  check(deep(nullptr, 8, {0x40, 0xc0, 0x20}), "an 8-bit AIFF, whose bytes have a sign");
+  check(deep(nullptr, 16, {0x40, 0, 0xc0, 0, 0x20, 0}) && deep("sowt", 16, {0, 0x40, 0, 0xc0, 0, 0x20}) &&
+            deep(nullptr, 24, {0x40, 0, 0, 0xc0, 0, 0, 0x20, 0, 0}) &&
+            deep(nullptr, 20, {0x40, 0, 0, 0xc0, 0, 0, 0x20, 0, 0}),
+        "the usual ones");
+  check(deep(nullptr, 32, {0x40, 0, 0, 0, 0xc0, 0, 0, 0, 0x20, 0, 0, 0}) &&
+            deep("in32", 32, {0x40, 0, 0, 0, 0xc0, 0, 0, 0, 0x20, 0, 0, 0}),
+        "a 32-bit one");
+  check(deep("fl32", 32, {0x3f, 0, 0, 0, 0xbf, 0, 0, 0, 0x3e, 0x80, 0, 0}) &&
+            deep("FL32", 32, {0x3f, 0, 0, 0, 0xbf, 0, 0, 0, 0x3e, 0x80, 0, 0}) &&
+            deep("fl64", 64, {0x3f, 0xe0, 0, 0, 0, 0, 0, 0, 0xbf, 0xe0, 0, 0, 0, 0, 0, 0,
+                              0x3f, 0xd0, 0, 0, 0, 0, 0, 0}),
+        "and float, which is what an editor saves its own work in");
+}
+
+/** An export over the last one, which a disk with no room must not cost. */
+static void testExportOverAnother() {
+  std::printf("\n[an export over the last one]\n");
+  namespace fs = std::filesystem;
+  const fs::path folder = fs::path(tempPath("exports"));
+  std::error_code ec;
+  fs::create_directories(folder, ec);
+  const std::string path = (folder / "take.wav").string();
+  const auto files = [&] {
+    int n = 0;
+    for (const auto& one : fs::directory_iterator(folder)) {
+      (void) one;
+      ++n;
+    }
+    return n;
+  };
+  const auto framesIn = [](const std::string& file) {
+    sonore::WavData wav;
+    return sonore::readWav(file.c_str(), &wav) ? (int) wav.samples.size() : -1;
+  };
+  const std::vector<float> sound(60000, 0.25f);
+
+  check(sonore::writeWav(path.c_str(), sound.data(), 1000, 1, 48000) && framesIn(path) == 1000,
+        "a file is exported");
+  check(sonore::writeWav(path.c_str(), sound.data(), 500, 1, 48000) && framesIn(path) == 500 &&
+            files() == 1,
+        "and another over it, with nothing left beside it");
+  check(sonore::writeAiff(path.c_str(), sound.data(), 100, 1, 48000) &&
+            sonore::writeFlac(path.c_str(), sound.data(), 5000, 1, 48000) && files() == 1,
+        "of any kind");
+
+  // Write protected is what somebody asked for.
+  sonore::writeWav(path.c_str(), sound.data(), 700, 1, 48000);
+  fs::permissions(path, fs::perms::owner_read, ec);
+#if !defined(_WIN32)
+  if (geteuid() != 0) // who may write to anything
+#endif
+    check(!sonore::writeWav(path.c_str(), sound.data(), 20, 1, 48000) && framesIn(path) == 700 &&
+              files() == 1,
+          "one that is write protected is left alone");
+  fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write, ec);
+
+#if !defined(_WIN32)
+  // The file somebody made: who may read it, and what else points to it.
+  chmod(path.c_str(), 0640);
+  const std::string link = (folder / "link.wav").string();
+  fs::create_symlink(path, link, ec);
+  check(sonore::writeWav(link.c_str(), sound.data(), 300, 1, 48000) && framesIn(path) == 300 &&
+            fs::is_symlink(link),
+        "through a link it is the file that is written, and the link is still one");
+  struct stat info {};
+  check(stat(path.c_str(), &info) == 0 && (info.st_mode & 0777) == 0640,
+        "and who may read it is as it was");
+  const std::string twin = (folder / "twin.wav").string();
+  fs::create_hard_link(path, twin, ec);
+  check(sonore::writeWav(path.c_str(), sound.data(), 400, 1, 48000) && framesIn(twin) == 400,
+        "a file with two names is written under both");
+  fs::remove(twin, ec);
+  check(sonore::writeWav("/dev/null", sound.data(), 100, 1, 48000) &&
+            fs::is_character_file("/dev/null"),
+        "and a device is written to, not replaced");
+
+  // No room for more than this much of a file.
+  struct rlimit before {};
+  getrlimit(RLIMIT_FSIZE, &before);
+  const auto was = std::signal(SIGXFSZ, SIG_IGN);
+  struct rlimit little = before;
+  little.rlim_cur = 100000;
+  setrlimit(RLIMIT_FSIZE, &little);
+  const bool said = sonore::writeWav(path.c_str(), sound.data(), 60000, 1, 48000);
+  setrlimit(RLIMIT_FSIZE, &before);
+  std::signal(SIGXFSZ, was);
+  char msg[160];
+  std::snprintf(msg, sizeof(msg), "one there is no room for costs nothing: %d of the 400 are there",
+                framesIn(path));
+  check(!said && framesIn(path) == 400, msg);
+  check(files() == 2, "nor leaves half of itself behind");
+#endif
+  fs::remove_all(folder, ec);
+}
+
+/** What is said in a file against what is in it. */
+static void testFilesOutOfOrder() {
+  using namespace sonore;
+  std::printf("\n[files that are not quite as they should be]\n");
+  const std::string path = tempPath("sonore-files-test.bin");
+  const auto put = [&](const std::vector<uint8_t>& bytes) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(bytes.data(), 1, bytes.size(), f);
+    return std::fclose(f) == 0;
+  };
+
+  // A clock byte between two notes, which has no business in a file.
+  MidiFileData midi;
+  check(put({'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, 1, 224, 'M', 'T', 'r', 'k', 0, 0, 0, 14,
+             0, 0x90, 60, 100, 0, 0xF8, 96, 0x80, 60, 0, 0, 0xff, 0x2f, 0}) &&
+            readMidiFile(path.c_str(), &midi) && midi.tracks[0].events.size() == 2 &&
+            midi.tracks[0].events[1].tick == 96 && midi.tracks[0].events[1].message.isNoteOff(),
+        "a stray system byte in a MIDI file does not turn the rest into other notes");
+
+  // Three 24-bit samples are nine bytes, and a chunk is an even number.
+  const float three[3] = {0.5f, std::nanf(""), -0.5f};
+  check(writeAiff(path.c_str(), three, 3, 1, 48000, 24), "an AIFF of an odd length is written");
+  if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+    uint8_t head[8] = {};
+    check(std::fread(head, 1, 8, f) == 8, "and read back");
+    std::fseek(f, 0, SEEK_END);
+    const long size = std::ftell(f);
+    std::fclose(f);
+    const long said = (long) head[4] << 24 | (long) head[5] << 16 | (long) head[6] << 8 | head[7];
+    check(size % 2 == 0 && said + 8 == size, "padded, and as long as it says");
+  }
+  std::remove(path.c_str());
+
+  // The next one the user picks is not there. What was in the window belongs
+  // to a file that is closed.
+  const std::vector<float> tone(4000, 0.5f);
+  const std::string sample = tempPath("sonore-files-test.wav");
+  static SampleStreamer streamer;
+  float one[2] = {};
+  check(writeWav(sample.c_str(), tone.data(), tone.size(), 1, 48000) && streamer.open(sample.c_str()),
+        "a sample opens for streaming");
+  streamer.seek(0);
+  check(streamer.read(0, one, 1) == 1 && !streamer.open("no-such-file-anywhere.wav") &&
+            streamer.read(0, one, 1) == 0,
+        "a file that does not open does not leave the last one playing");
+  std::remove(sample.c_str());
+}
+
 /** What is destroyed while something still points at it, which an editor does all
  *  day: a page that closes itself, a list rebuilt from its own handler. What this
  *  can fail on is mostly the sanitized run. */
@@ -40499,6 +40785,9 @@ int main() {
   testTurnedWhilePlaying();
   testLimitsAndSurrounds();
   testSurroundFiles();
+  testSampleKinds();
+  testExportOverAnother();
+  testFilesOutOfOrder();
   testGoneWhileHeld();
   testGfxGoneWhenTold();
   testDamagedOgg();

@@ -64,6 +64,7 @@ public:
    *  refuses. With no service() or read() running. */
   bool open(const char* path) {
     error_.clear(); // about the latest open(), as the reader's is
+    ready_.store(false, std::memory_order_release); // what is in the window was the last file's
     if (!reader_.open(path)) {
       error_ = reader_.error();
       return false;

@@ -176,6 +176,7 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
   while (pos < size) {
     uint32_t delta = 0;
     if (!readVarLen(data, size, pos, &delta)) return false;
+    if (delta > UINT32_MAX - tick) return false; // round to the start again, and out of order
     tick += delta;
     if (pos >= size) return false;
 
@@ -212,6 +213,16 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
     if (status == 0xf0 || status == 0xf7) { // sysex: skipped, never guessed at
       uint32_t length = 0;
       if (!readVarLen(data, size, pos, &length)) return false;
+      if (length > size - pos) return false;
+      pos += length;
+      continue;
+    }
+
+    // The rest of the system messages have no business in a file, and are
+    // stepped over by the length they have: read as a note, one took the next
+    // two bytes with it and everything after was something else.
+    if (status > 0xf0) {
+      const size_t length = status == 0xf2 ? 2 : (status == 0xf1 || status == 0xf3 ? 1 : 0);
       if (length > size - pos) return false;
       pos += length;
       continue;
@@ -394,11 +405,7 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
     out.insert(out.end(), body.begin(), body.end());
   }
 
-  std::FILE* f = ::sonore::pathio::open(path, "wb");
-  if (!f) return false;
-  const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-  std::fclose(f);
-  return ok;
+  return ::sonore::pathio::writeWhole(path, out.data(), out.size());
 }
 
 } // namespace sonore

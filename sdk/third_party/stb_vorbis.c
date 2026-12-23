@@ -795,6 +795,7 @@ struct stb_vorbis
    unsigned int setup_memory_required;
    unsigned int temp_memory_required;
    unsigned int setup_temp_memory_required;
+   void *sonore_temps[4]; // SONORE LOCAL FIX: see setup_temp_malloc
 
    char *vendor;
    int comment_list_length;
@@ -973,9 +974,22 @@ static void *setup_malloc(vorb *f, size_t asked)
    return sz ? malloc(sz) : NULL;
 }
 
+// SONORE LOCAL FIX: what setup_temp_malloc gave out and nobody has given back.
+// Reading a codebook holds up to three of them, and a damaged one returns from
+// the middle with an error: megabytes a file, never freed. vorbis_deinit frees
+// what is left. One of them is also the codebook's own codewords, which it frees
+// as those, so setup_free forgets them too.
+static void sonore_forget(vorb *f, void *p)
+{
+   int i;
+   for (i=0; p && i < 4; ++i)
+      if (f->sonore_temps[i] == p) { f->sonore_temps[i] = NULL; return; }
+}
+
 static void setup_free(vorb *f, void *p)
 {
    if (f->alloc.alloc_buffer) return; // do nothing; setup mem is a stack
+   if (p != (void *) f) sonore_forget(f, p);
    free(p);
 }
 
@@ -989,7 +1003,13 @@ static void *setup_temp_malloc(vorb *f, size_t asked)
       f->temp_offset -= sz;
       return (char *) f->alloc.alloc_buffer + f->temp_offset;
    }
-   return malloc(sz);
+   {
+      void *p = malloc(sz);
+      int i;
+      for (i=0; p && i < 4; ++i)
+         if (!f->sonore_temps[i]) { f->sonore_temps[i] = p; break; }
+      return p;
+   }
 }
 
 static void setup_temp_free(vorb *f, void *p, int sz)
@@ -998,6 +1018,7 @@ static void setup_temp_free(vorb *f, void *p, int sz)
       f->temp_offset += (sz+7)&~7;
       return;
    }
+   sonore_forget(f, p);
    free(p);
 }
 
@@ -4322,6 +4343,10 @@ static void vorbis_deinit(stb_vorbis *p)
       setup_free(p, p->C[i]);
       setup_free(p, p->window[i]);
       setup_free(p, p->bit_reverse[i]);
+   }
+   for (i=0; i < 4 && !p->alloc.alloc_buffer; ++i) {
+      free(p->sonore_temps[i]); // SONORE LOCAL FIX, as setup_temp_malloc says
+      p->sonore_temps[i] = NULL;
    }
    #ifndef STB_VORBIS_NO_STDIO
    if (p->close_on_free) fclose(p->f);

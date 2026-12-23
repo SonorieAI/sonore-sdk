@@ -118,11 +118,7 @@ inline bool writeVstPreset(const char* path, const std::string& classId,
 
   for (int i = 0; i < 8; ++i) out[listOffsetAt + (size_t) i] = (uint8_t) ((listOffset >> (i * 8)) & 0xff);
 
-  std::FILE* file = ::sonore::pathio::open(path, "wb");
-  if (!file) return false;
-  const size_t written = std::fwrite(out.data(), 1, out.size(), file);
-  std::fclose(file);
-  return written == out.size();
+  return ::sonore::pathio::writeWhole(path, out.data(), out.size());
 }
 
 /** The largest .vstpreset readVstPreset reads: the same 256 MB a preset of

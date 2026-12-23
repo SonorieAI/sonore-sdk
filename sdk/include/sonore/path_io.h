@@ -15,6 +15,7 @@
 // header that writes a WAV file should not drag the Windows API in to do it.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,8 +25,12 @@
 #include <sys/types.h>
 #if defined(_WIN32)
 #include <direct.h>
+#include <io.h>
+#include <process.h>
 #include <share.h>
 #include <wchar.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace sonore {
@@ -232,6 +237,107 @@ inline bool isDirectoryAt(const char* path) {
   struct stat st {};
   return ::stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 #endif
+}
+
+namespace detail {
+
+#if defined(_WIN32)
+/** As windows.h has them, which is not included here. */
+extern "C" __declspec(dllimport) int __stdcall MoveFileExW(const wchar_t*, const wchar_t*,
+                                                           unsigned long);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetFileAttributesW(const wchar_t*);
+#endif
+
+/**
+ * The ordinary file that is at `path` now, by its own name and not that of a
+ * link to it, or empty: for nothing there, for a device, and for one that has
+ * to stay the file it is because it goes by another name as well, or is
+ * somebody else's, or is not ours to write.
+ */
+inline std::string replaceable(const char* path) {
+#if defined(_WIN32)
+  // Not a folder (0x10), a device (0x40), a link (0x400), or read-only (0x1).
+  const unsigned long attributes = GetFileAttributesW(widenPath(path).c_str());
+  return attributes == 0xFFFFFFFFul || (attributes & 0x451ul) ? std::string() : std::string(path);
+#else
+  char* whole = realpath(path, nullptr);
+  if (!whole) return std::string();
+  const std::string file = whole;
+  std::free(whole);
+  struct stat info {};
+  if (::stat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+      info.st_uid != geteuid() || access(file.c_str(), W_OK) != 0)
+    return std::string();
+  return file;
+#endif
+}
+
+/** Both parts into `f`, which is closed. Whether all of it got there: fwrite
+ *  says yes to anything that fits in its buffer, and a disk with no room says
+ *  no when that is emptied. */
+inline bool writeParts(std::FILE* f, const void* head, size_t headSize, const void* body,
+                       size_t bodySize) {
+  bool ok = headSize == 0 || std::fwrite(head, 1, headSize, f) == headSize;
+  ok = ok && (bodySize == 0 || std::fwrite(body, 1, bodySize, f) == bodySize);
+  return std::fflush(f) == 0 && ok;
+}
+
+} // namespace detail
+
+/**
+ * `head` and then `body` as the whole file at `path`: an export, over the last
+ * one. False if not all of it was written.
+ *
+ * Opened for writing, a file is empty before the first byte of the new one is
+ * there, so a disk with no room for that cost the user the old one as well. It
+ * is written beside it and takes its place when it is whole. Where that cannot
+ * be done -- see replaceable(), a folder nobody may add to, a file another
+ * program has open -- it is written the plain way.
+ *
+ * writeFileAtomically() in user_settings.h never does the second, and makes
+ * the folder. This is for what can be exported again.
+ */
+inline bool writeWhole(const char* path, const void* head, size_t headSize,
+                       const void* body = nullptr, size_t bodySize = 0) {
+  if (!path || !*path || (!head && headSize > 0) || (!body && bodySize > 0)) return false;
+  const std::string old = detail::replaceable(path);
+  if (!old.empty()) {
+    static std::atomic<uint32_t> count{0};
+#if defined(_WIN32)
+    const long process = (long) _getpid();
+#else
+    const long process = (long) getpid();
+#endif
+    const std::string beside =
+        old + "." + std::to_string(process) + "-" + std::to_string(count.fetch_add(1)) + ".tmp";
+    if (std::FILE* f = open(beside.c_str(), "wb")) {
+      bool ok = detail::writeParts(f, head, headSize, body, bodySize);
+#if defined(_WIN32)
+      if (ok) _commit(_fileno(f));
+#else
+      struct stat info {};
+      if (::stat(old.c_str(), &info) == 0) (void) !fchmod(fileno(f), info.st_mode & 07777);
+      if (ok) (void) !fsync(fileno(f));
+#endif
+      ok = std::fclose(f) == 0 && ok;
+      if (!ok) {
+        remove(beside.c_str());
+        return false; // and the old one is as it was
+      }
+#if defined(_WIN32)
+      if (detail::MoveFileExW(widenPath(beside.c_str()).c_str(), widenPath(old.c_str()).c_str(),
+                              1 /* replace it */) != 0)
+        return true;
+#else
+      if (std::rename(beside.c_str(), old.c_str()) == 0) return true;
+#endif
+      remove(beside.c_str());
+    }
+  }
+  std::FILE* f = open(path, "wb");
+  if (!f) return false;
+  const bool ok = detail::writeParts(f, head, headSize, body, bodySize);
+  return std::fclose(f) == 0 && ok;
 }
 
 } // namespace pathio

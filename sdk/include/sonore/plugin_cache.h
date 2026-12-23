@@ -745,11 +745,7 @@ inline bool savePresetFile(const HostedPlugin& plugin, const PluginDescription& 
   if (description.format == "VST3" && description.id.size() == 32)
     return writeVstPreset(path, description.id, state);
 
-  std::FILE* file = ::sonore::pathio::open(path, "wb");
-  if (!file) return false;
-  const size_t written = std::fwrite(state.data(), 1, state.size(), file);
-  std::fclose(file);
-  return written == state.size();
+  return ::sonore::pathio::writeWhole(path, state.data(), state.size());
 }
 
 /**

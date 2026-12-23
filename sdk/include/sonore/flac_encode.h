@@ -408,11 +408,7 @@ inline bool writeFlac(const char* path, const float* interleaved, size_t numFram
     out.push_back((uint8_t) (frameCrc & 0xff));
   }
 
-  std::FILE* f = ::sonore::pathio::open(path, "wb");
-  if (!f) return false;
-  const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-  std::fclose(f);
-  return ok;
+  return ::sonore::pathio::writeWhole(path, out.data(), out.size());
 }
 
 } // namespace sonore

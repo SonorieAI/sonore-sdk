@@ -732,6 +732,14 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### File I/O
 
+- A damaged Ogg no longer leaks what its codebook was being read into, up to megabytes a file.
+- An export over an existing file is written beside it and takes its place when it is whole (new `pathio::writeWhole()`): WAV, AIFF, FLAC, MIDI, `.vstpreset`, XML and the code editor's save. The old file was emptied first, so a disk with no room for the new one cost the old one too, and AIFF, FLAC, MIDI and presets reported success. A link, a second name, a device and the file's permissions stay as they are.
+- An AIFF with an odd number of bytes of sound is padded to an even one, as its chunks have to be.
+- A stray system byte in a MIDI file is stepped over. It was read as a note, and took the next two bytes with it.
+- `SampleStreamer`: opening a file that is not there no longer leaves the last one playing.
+- One table of sample kinds for every WAV and AIFF reader, whole-file, in-memory and streaming, so what one plays they all do. New to all of them: 64-bit float and 9 to 31-bit WAV, 24 bits kept in four bytes (read three at a time, it was refused or noise), RF64 and BW64 (a WAV with room for more than 4 GB, what recorders write for long takes), and 8 to 32-bit AIFF, `fl32`, `fl64`, `in24` and `in32` AIFF-C.
+- FLAC at any depth from 4 to 32 bits; it was 16 and 24 only. A frame that says another depth than its file is refused; it would have played at another loudness.
+- A NaN or infinite sample in a float file is silence. One in a sample or an impulse response got into the filters after it.
 - A 5.1 Ogg has each speaker's sound in its own channel, in the order a WAV has them; so do 3.0, 5.0, 6.1 and 7.1. The residue decoder counted every coupled file as stereo and stopped early in the rest, which came out as noise, and the centre was in the right speaker's place. A stereo or mono file decodes as it did.
 - Ogg Vorbis: a damaged file could write past the end of a heap block, read past one, or overflow the stack, in the host's process: a comment count, a codebook size or a lookup table that wrapped in 32 bits, a codebook with no codes in it, a floor or a submap out of range. Each is refused now, or decodes to something finite. A codebook of dozens of dimensions got the wrong table on x86, where the cast that sized it overflowed.
 - Round 29, recording and thumbnails:
