@@ -1680,6 +1680,16 @@ static void pumpUntil(std::chrono::steady_clock::time_point until) {
 
 static void testVBlank() {
   section("VBlankAttachment");
+  {
+    // What a sleeping display does, which no test can ask one for.
+    sonore::gfx::detail::RefreshWaits waits;
+    const bool late = waits.isAsleep(0.00001), then = waits.isAsleep(0.0027);
+    check(!late && !then, "one short wait is a thread that came late, not a display asleep");
+    const bool first = waits.isAsleep(0.00001), second = waits.isAsleep(0.00001);
+    const bool on = waits.isAsleep(0.00001), awake = waits.isAsleep(0.001);
+    check(!first && second && on && !awake,
+          "waits that keep returning at once are a display asleep, until one does not");
+  }
   const double rate = VBlankAttachment::displayRefreshRate();
   std::printf("       display refresh rate reported: %.2f Hz\n", rate);
   check(rate >= 20.0 && rate <= 500.0, "a plausible refresh rate");
@@ -1721,7 +1731,9 @@ static void testVBlank() {
       std::printf("       backend: %s; %d callbacks in %.3f s = %.2f Hz (by timestamps %.2f Hz)\n",
                   VBlankAttachment::backendName(), fired, elapsed, measured, stampRate);
       tooFast = measured >= rate * 1.4;
-      atRate = measured > rate * 0.6 && !tooFast;
+      // A display that is asleep is paced by Sleep(), whose tick is 15.6 ms.
+      const bool paced = std::string(VBlankAttachment::backendName()) == "timer";
+      atRate = measured > (paced ? 20.0 : rate * 0.6) && !tooFast;
     }
     check(atRate && !tooFast, "callbacks arrive at the display's rate (within 40 %), never faster");
     check(firedNowhere == 0, "an attachment whose component is in no window is not called");

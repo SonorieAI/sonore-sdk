@@ -943,6 +943,34 @@ int main() {
         last = key;
         return true;
       };
+      // Shift+Tab is a keysym of its own on X, ISO_Left_Tab, and the keypad with
+      // Num Lock off sends its arrows as another set: neither was a key at all.
+      {
+        // Asked before the tree is, which would take them.
+        keyWindow.router()->onKeyFirst = [&](const KeyPress& key) {
+          last = key;
+          return true;
+        };
+        const auto keyFor = [&](KeySym sym, unsigned state) {
+          last = KeyPress();
+          postKey(sym, state);
+          pumpKeys();
+          return last.keyCode;
+        };
+        const int back = keyFor(0xff09, ShiftMask);
+        std::snprintf(msg, sizeof(msg), "Shift+Tab arrives as Tab with Shift (key %d, shift %d)", back,
+                      (int) last.shiftDown);
+        check(back == KeyPress::Tab && last.shiftDown, msg);
+        const struct { KeySym sym; int key; } pad[] = {
+            {0xff95, KeyPress::Home}, {0xff96, KeyPress::Left},   {0xff97, KeyPress::Up},
+            {0xff98, KeyPress::Right}, {0xff99, KeyPress::Down},  {0xff9a, KeyPress::PageUp},
+            {0xff9b, KeyPress::PageDown}, {0xff9c, KeyPress::End}, {0xff9f, KeyPress::Delete}};
+        int heard = 0;
+        for (const auto& k : pad) heard += keyFor(k.sym, 0) == k.key;
+        std::snprintf(msg, sizeof(msg), "the keypad without Num Lock is arrows and paging: %d of 9", heard);
+        check(heard == 9, msg);
+        keyWindow.router()->onKeyFirst = nullptr;
+      }
       postKey(0xffab, ControlMask); // XK_KP_Add
       pumpKeys();
       check(last.character == '+' && last.ctrlDown, "and Ctrl with the keypad's + is Ctrl and +");

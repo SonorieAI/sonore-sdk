@@ -522,6 +522,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Formats and wrappers (all formats)
 
+- Headers compile in any order. On Linux, `javascript.h` after an editor header, anything after `audiofile_codecs.h`, and a file starting with `resample.h`, `impulse.h` or `turtle.h` did not.
 - A web page's knob works in a host that has set a comma locale, a German, French or Spanish one. The number in the page's message was read with the C library's own point, so 0.73 was 0, and every knob turned on the page went to a whole number.
 - An editor's meter shows a click in any block. It read the last block before each screen frame, one in ten at a small buffer, and at a level that stood still it flickered by half a decibel. The keyboard drawn from the MIDI is cleared by a change to omni, mono or poly, which are all notes off too.
 - Bypass pressed while the DSP is in the middle of a block, which a VST3 host's main thread can do, waits for the next. The fade began there and then, into a ring no input had been put in: up to a block of whatever it last held was mixed in.
@@ -684,6 +685,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### wasm
 
+- A DSP that takes the full `ProcessContext` is given real, empty extra outputs and expression, and told which channel is left and which is right. The outputs and expression were null, which in WebAssembly reads whatever is at address 0 instead of stopping.
 - `sonore_set_transport` with a position past a thousand million beats, or infinite, has no position. The bar number did not fit, and the conversion traps.
 - Pooled instances (`SONORE_MAX_INSTANCES > 1`) no longer overwrite handle 0's MIDI and sidechain key. (353ae14)
 
@@ -924,6 +926,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- Windows: an animated editor left open while the display slept called back tens of thousands of times a second on the host's own thread, because waiting for a refresh returns at once then. It now runs at an ordinary pace until the display is back.
+- Linux: Shift+Tab goes back to the previous control, and the keypad moves the caret when Num Lock is off. An editor heard neither.
 - Windows: `OpenGLContext::setSharedContext()` works with a context that is already drawing. NVIDIA's driver refuses to share with one in use on another thread, so a second editor could not share the first one's textures.
 - Linux: a page works as an editor in a host that is not a GTK program, which is most of them. Nobody ran GTK's loop there, and the window was never shown, so the editor stayed blank. The host's timer now runs it.
 - Linux: starting GTK inside a host no longer changes the host's locale, ends the process on an X error or on a Wayland session, or loads GTK 3 beside another GTK. A host that destroys its window before the editor is survived.

@@ -16,6 +16,7 @@
 #error "Define SONORE_NUM_PARAMS (and struct SonoreDsp) before the ABI glue."
 #endif
 
+#include <new>
 #include <type_traits>
 #include "audio.h"
 #include "output_guard.h"
@@ -136,6 +137,35 @@ struct SonoreKeyStore {
 };
 template <bool Want>
 float SonoreKeyStore<Want>::buf[SONORE_MAX_FRAMES * SONORE_CHANNELS];
+
+/** What a context DSP is handed besides its audio and its MIDI. On a template
+ *  for the reason SonoreKeyStore is: nobody else carries it.
+ *
+ *  Empty blocks and an empty buffer, never null. ProcessContext promises a
+ *  plugin that its second output is always there, and it may loop over the
+ *  expression. Here both were null, and a null in WebAssembly is not a crash
+ *  but whatever is at address nought: zeroes, most days. */
+template <bool Want>
+struct SonoreContextStore {
+  static sonore::AudioBlock<float> aux[32]; // as many as a descriptor can declare
+  /** Made the first time it is asked for. An empty one is not all zeroes, and
+   *  as a static object it is two and a half kilobytes of every download. */
+  static const sonore::NoteExpressionBuffer* expression() {
+    if (!made) made = new (raw) sonore::NoteExpressionBuffer();
+    return made;
+  }
+
+private:
+  alignas(sonore::NoteExpressionBuffer) static unsigned char raw[sizeof(sonore::NoteExpressionBuffer)];
+  static const sonore::NoteExpressionBuffer* made;
+};
+template <bool Want>
+sonore::AudioBlock<float> SonoreContextStore<Want>::aux[32];
+template <bool Want>
+alignas(sonore::NoteExpressionBuffer) unsigned char
+    SonoreContextStore<Want>::raw[sizeof(sonore::NoteExpressionBuffer)];
+template <bool Want>
+const sonore::NoteExpressionBuffer* SonoreContextStore<Want>::made = nullptr;
 
 /** The preview's copy of clapwrap::TakesContext: true when SonoreDsp declares
  *  `process(ProcessContext&, const float*)`. Checked first, as the wrappers
@@ -279,9 +309,8 @@ static void sonore_run_dsp(T& dsp, sonore::AudioBlock<float>& block, const float
   // to compile on a call it never makes.
   if constexpr (SonoreWantsTransport<T>::value) dsp.setTransport(sonore_transport);
   if constexpr (SonoreTakesContext<T>::value) {
-    // The rich signature (aux buses, sidechain, MPE). The preview routes none of
-    // those, so main + MIDI are filled and everything else is empty/default: no
-    // aux (numAux 0), a zero-width sidechain, an empty MIDI-out, no expression.
+    // The rich signature (aux buses, sidechain, MPE). The preview has the main
+    // bus, the notes and the key; the rest is there and empty.
     sonore_decode_midi(midiInlet, midiPending, n);
     sonore_midi_out_events.clear();
     // THE KEY, from the host's own inlet. It was a zero-width block with a
@@ -291,8 +320,12 @@ static void sonore_run_dsp(T& dsp, sonore::AudioBlock<float>& block, const float
     float* keyChans[SONORE_CHANNELS];
     for (int c = 0; c < SONORE_CHANNELS; ++c) keyChans[c] = key + c * SONORE_MAX_FRAMES;
     sonore::AudioBlock<float> sidechain(keyChans, (size_t) SONORE_CHANNELS, (size_t) n);
-    sonore::ProcessContext ctx{block, nullptr, 0, sidechain,
-                               sonore_midi_events, sonore_midi_out_events};
+    static constexpr uint8_t roles[2] = {sonore::kChannelFL, sonore::kChannelFR};
+    static_assert(SONORE_CHANNELS <= 2, "name the channels past the second");
+    using Store = SonoreContextStore<true>;
+    sonore::ProcessContext ctx{block, Store::aux, 0, sidechain,
+                               sonore_midi_events, sonore_midi_out_events,
+                               roles, Store::expression()};
     dsp.process(ctx, params);
   } else if constexpr (SonoreTakesMidi<T>::value) {
     sonore_decode_midi(midiInlet, midiPending, n);

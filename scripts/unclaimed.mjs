@@ -75,7 +75,7 @@ const NOT_A_CAPABILITY = new Set([
   // sidechain signature emits neither. They are where the host writes, not a
   // capability anybody reaches for -- "sidechain input" is the row, and it is
   // claimed by the entry points, not by the arrays behind them.
-  "SonoreKeyStore", "SonoreKeyPool",
+  "SonoreKeyStore", "SonoreKeyPool", "SonoreContextStore",
 
   // ── The licence check's internals ──
   //

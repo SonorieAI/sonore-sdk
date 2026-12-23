@@ -387,6 +387,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(UNIX AND NOT APPLE)
     target_link_libraries(plugin_state_test PRIVATE dl)
   endif()
+  # One header first and the rest after it, an order at a time: building is the test.
+  foreach(order RANGE 1 5)
+    add_library(sonore_include_order_${order} OBJECT tests/include_order.cpp)
+    target_link_libraries(sonore_include_order_${order} PRIVATE sonore_sdk)
+    target_compile_definitions(sonore_include_order_${order} PRIVATE SONORE_INCLUDE_ORDER=${order})
+  endforeach()
   if(WIN32)
     # windows.h first, min and max left as macros, then the SDK.
     add_executable(windows_minmax_test tests/windows_minmax_test.cpp)

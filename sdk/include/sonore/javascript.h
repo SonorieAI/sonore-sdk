@@ -2003,8 +2003,10 @@ private:
 
 // ── The syntax tree ─────────────────────────────────────────────────────────
 
+// TrueLit and FalseLit: True and False alone are macros in Xlib.h, which the
+// editor brings in on Linux.
 enum class N : uint8_t {
-  Num, Str, Template, Ident, This, Null, True, False, ArrayLit, ObjectLit, Prop, Func,
+  Num, Str, Template, Ident, This, Null, TrueLit, FalseLit, ArrayLit, ObjectLit, Prop, Func,
   Member, Index, Call, New, Unary, Update, Binary, Logical, Conditional, Assign, Sequence,
   Spread, OptChain, Hole,
   VarDecl, Declarator, ExprStmt, Block, If, For, ForIn, ForOf, While, DoWhile, Break,
@@ -3006,7 +3008,7 @@ private:
       return n;
     }
     if (w == "true" || w == "false") {
-      auto n = node(w == "true" ? N::True : N::False, t);
+      auto n = node(w == "true" ? N::TrueLit : N::FalseLit, t);
       next();
       return n;
     }
@@ -4462,8 +4464,8 @@ public:
     switch (n->kind) {
       case N::Num: return JsVar(n->num);
       case N::Str: return n->value;
-      case N::True: return JsVar(true);
-      case N::False: return JsVar(false);
+      case N::TrueLit: return JsVar(true);
+      case N::FalseLit: return JsVar(false);
       case N::Null: return JsVar(nullptr);
       case N::Hole: return JsVar();
       case N::Ident: return evalIdent(n, s);

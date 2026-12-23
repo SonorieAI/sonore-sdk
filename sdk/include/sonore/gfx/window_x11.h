@@ -1191,7 +1191,7 @@ private:
    *
    *  The values are from keysymdef.h and are stable ABI -- they have not
    *  changed since X11R6. Written out rather than included, because pulling in
-   *  that header for thirteen constants would add another file to the list a
+   *  that header for these constants would add another file to the list a
    *  build has to have. */
   static int namedKey(::KeySym sym) {
     // XK_F1 (0xffbe) to XK_F12 (0xffc9), consecutive in keysymdef.h.
@@ -1199,6 +1199,7 @@ private:
     switch (sym) {
       case 0xff08: return KeyPress::Backspace; // XK_BackSpace
       case 0xff09: return KeyPress::Tab;       // XK_Tab
+      case 0xfe20: return KeyPress::Tab;       // XK_ISO_Left_Tab, which is Shift+Tab
       case 0xff0d: return KeyPress::Return;    // XK_Return
       case 0xff8d: return KeyPress::Return;    // XK_KP_Enter
       case 0xff1b: return KeyPress::Escape;    // XK_Escape
@@ -1211,6 +1212,16 @@ private:
       case 0xff57: return KeyPress::End;       // XK_End
       case 0xff55: return KeyPress::PageUp;    // XK_Page_Up
       case 0xff56: return KeyPress::PageDown;  // XK_Page_Down
+      // The keypad with Num Lock off: keysyms of its own for the same keys.
+      case 0xff95: return KeyPress::Home;      // XK_KP_Home
+      case 0xff96: return KeyPress::Left;      // XK_KP_Left
+      case 0xff97: return KeyPress::Up;        // XK_KP_Up
+      case 0xff98: return KeyPress::Right;     // XK_KP_Right
+      case 0xff99: return KeyPress::Down;      // XK_KP_Down
+      case 0xff9a: return KeyPress::PageUp;    // XK_KP_Page_Up
+      case 0xff9b: return KeyPress::PageDown;  // XK_KP_Page_Down
+      case 0xff9c: return KeyPress::End;       // XK_KP_End
+      case 0xff9f: return KeyPress::Delete;    // XK_KP_Delete
       default: return KeyPress::None;
     }
   }

@@ -48,6 +48,66 @@ constexpr float kPi = 3.14159265358979323846f;
  *  frequency in cycles into a phase increment in radians. */
 constexpr float kTwoPi = 6.28318530717958647692f;
 
+/** Flush denormals. Subnormal floats cost hundreds of cycles on x86 and are the
+ *  classic cause of a reverb tail that makes a DAW stutter as it fades out.
+ *
+ *  And NaN, written so the comparison that fails for NaN is the one that
+ *  keeps a value: one NaN or Inf sample used to latch into every feedback
+ *  state that passes through here -- an envelope follower stuck at NaN read
+ *  as -180 dB, so an expander sat at its full range, an upward compressor at
+ *  +20 dB and a compressor switched itself off, with FINITE output that no
+ *  NaN guard downstream would ever catch. Zero is where state recovers from.
+ *
+ *  And Inf, for the same reason. It used to pass, and a Biquad's state kept
+ *  it: a lowpass or bandpass re-read it as Inf - Inf, so one infinite sample
+ *  left every DeEsser in split mode, every MultibandDynamics, every
+ *  Linkwitz-Riley crossover and the spring reverb putting out NaN until
+ *  reset() -- and a wideband DeEsser finite, but no longer de-essing. */
+inline float flushDenormal(float x) {
+  const float a = std::fabs(x);
+  return (a >= 1e-18f && a <= 3.402823466e38f) ? x : 0.0f;
+}
+
+// ── Either precision ─────────────────────────────────────────────────────────
+//
+// The core processors below are templates over their sample type: `BiquadT<T>`,
+// `OnePoleT<T>`, `DelayLine<N, T>` and so on, with `Biquad`, `OnePole`, ...
+// naming the float forms every existing plugin uses -- unchanged, to the bit.
+// A plugin that wants 64-bit processing end to end writes its DSP as a
+// template too and instantiates the double forms; the wrappers already hand a
+// DSP double buffers when it can take them (ProcessContextT<double>).
+//
+// What changes between the two is only what the type implies: the float
+// forms call exactly the helpers they always did (flushDenormal, clampf, the
+// fastmath approximations), and the double forms the double-precision
+// equivalents -- std::tanh rather than an approximation good to 1e-7, a
+// denormal floor at 1e-30 rather than 1e-18 -- because a double processor
+// that quietly rounded through float helpers would be a float processor with
+// wider storage.
+
+/** pi and 2 pi in the precision asked for. The float values are exactly
+ *  kPi and kTwoPi. */
+template <typename T>
+constexpr T piT = T(3.14159265358979323846);
+/** 2 pi; see piT. */
+template <typename T>
+constexpr T twoPiT = T(6.28318530717958647692);
+
+/** clampf() in either precision: x held to [lo, hi], and a NaN to lo. */
+template <typename T>
+inline T clampT(T x, T lo, T hi) {
+  return x >= lo ? (x > hi ? hi : x) : lo;
+}
+
+/** flushDenormal() for a float; the same rule in double, with the floor at
+ *  1e-30 (the double sections' own) and the ceiling at double's largest. */
+inline float flushDenormalT(float x) { return flushDenormal(x); }
+/** flushDenormal() in double; see the float overload. */
+inline double flushDenormalT(double x) {
+  const double a = std::fabs(x);
+  return (a >= 1e-30 && a <= 1.7976931348623157e308) ? x : 0.0;
+}
+
 /** What prepare() learns about the host: rate, worst-case block, channels. */
 struct ProcessSpec {
   /** Samples per second, in Hz, of every block until the next prepare(). */

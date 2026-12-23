@@ -400,6 +400,28 @@ for (const [name, rel, kind] of [
   check(pool.sonore_gain_reduction_at(7) === 0, "a handle that is not a slot reads 0, not garbage");
 }
 
+// ── What the full context promises ──────────────────────────────────────────
+//
+// Null in WebAssembly is address nought, which is readable and usually zero, so
+// the test puts something there first.
+{
+  console.log("the full context");
+  const x = await instantiate(buildWasm("context", join(sdk, "tests", "wasm_context.cpp")));
+  x.sonore_init(48000);
+  new Uint8Array(x.memory.buffer).fill(0xff, 0, 64);
+  let heard = [];
+  try {
+    x.sonore_process(x.sonore_max_frames());
+    const at = x.sonore_out_ptr() / 4;
+    heard = [...new Float32Array(x.memory.buffer).slice(at, at + 4)];
+  } catch (e) {
+    heard = [e.message];
+  }
+  check(heard[0] === 0, `an output nobody has is there, with no channels (${heard[0]})`);
+  check(heard[1] === 0, `and so is the expression, with nothing in it (${heard[1]})`);
+  check(heard[2] === 0 && heard[3] === 1, `left is left and right is right (${heard[2]}, ${heard[3]})`);
+}
+
 console.log(`${checks} checks, ${failures} failure(s)`);
 if (failures === 0) console.log("SONORE SDK WASM TEST PASSED");
 process.exit(failures === 0 ? 0 : 1);
