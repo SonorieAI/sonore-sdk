@@ -432,7 +432,10 @@ public:
     // at Nyquist in the loop and the alternation cannot sustain.
     const float fb = feedback_ * 0.5f * (last1_ + last2_);
     const float turns = phase_ + (phaseModRadians + fb) * (1.0f / kTwoPi);
-    const float y = fastmath::sinTurns(turns - std::floor(turns));
+    float y = fastmath::sinTurns(turns - std::floor(turns));
+    // One modulator sample that is not a number costs this sample: kept in
+    // the feedback it silenced the operator until reset().
+    if (!std::isfinite(y)) y = 0.0f;
     last2_ = last1_;
     last1_ = y;
     phase_ += inc_;
@@ -614,7 +617,7 @@ public:
     to_ = note;
     float seconds = time_;
     if (timing_ == Timing::ConstantRate) seconds *= std::fabs(to_ - from_) / 12.0f;
-    const int samples = (int) (seconds * sr_ + 0.5f);
+    const int samples = dspdetail::heldSamples(seconds * sr_ + 0.5f, 0, 1 << 30);
     if (samples <= 0 || from_ == to_) {
       jumpTo(note);
       return;

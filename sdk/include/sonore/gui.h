@@ -176,9 +176,16 @@ public:
    *  below still exists; this one exists so a caller cannot swap them. */
   void push(const BlockLevel& level) { push(level.peak, level.rms); }
 
-  /** [audio thread] One block's peak and RMS, in linear units. */
+  /** [audio thread] One block's peak and RMS, in linear units.
+   *
+   *  tick() reads the HIGHEST peak since the last one. A screen frame is
+   *  many blocks, and with only the last of them to go by, a click in any
+   *  other never reached the meter that is there to show it. */
   void push(float peak, float rms) {
-    peak_.store(peak, std::memory_order_relaxed);
+    newest_.store(peak, std::memory_order_relaxed);
+    float highest = peak_.load(std::memory_order_relaxed);
+    while (peak > highest &&
+           !peak_.compare_exchange_weak(highest, peak, std::memory_order_relaxed)) {}
     rms_.store(rms, std::memory_order_relaxed);
   }
 
@@ -195,14 +202,24 @@ public:
     // inf, so one bad sample held the meter -- and the page's dB readout, at
     // 1.8e308 -- at the top until the editor was reopened. Held at +80 dBFS,
     // an over still reads as one, and is gone seconds after the signal is.
-    const float peakIn = peak_.load(std::memory_order_relaxed);
-    const float peak = peakIn < kPeakCeiling ? peakIn : kPeakCeiling;
+    const float newest = newest_.load(std::memory_order_relaxed);
+    const float highest = peak_.exchange(0.0f, std::memory_order_relaxed);
+    const float peak = newest < kPeakCeiling ? newest : kPeakCeiling;
+    // The highest of a gap longer than a few frames is old news by now, and
+    // has been falling: an editor shown again after ten seconds of silence
+    // does not open on the note before them.
+    const float over = highest < kPeakCeiling ? highest : kPeakCeiling;
+    const float held = dt > 0.1 ? over * (float) std::exp((0.1 - dt) / 0.6) : over;
     const float rms = rms_.load(std::memory_order_relaxed);
 
     // Peak meter: instant attack, exponential decay, the standard behaviour
     // that lets a transient show and then fall back visibly.
     const float decay = (float) std::exp(-dt / 0.6);
-    display_ = peak > display_ ? peak : display_ * decay;
+    // Never under the peak itself: falling past it and jumping back on the
+    // next tick made a steady tone flicker by half a decibel.
+    const float fallen = display_ * decay;
+    display_ = held > fallen ? held : fallen;
+    if (peak > display_) display_ = peak;
 
     // VU: a CALIBRATED analog needle: +3.0103 dB sine calibration, 0 VU at
     // -9 dBFS (below full scale and tuned to the preview's level, so a hot
@@ -298,7 +315,8 @@ private:
     }
   };
 
-  std::atomic<float> peak_{0.0f};
+  std::atomic<float> newest_{0.0f}; // the last block's peak
+  std::atomic<float> peak_{0.0f};   // the highest since tick() last read it
   std::atomic<float> rms_{0.0f};
   std::atomic<float> gr_{0.0f};
   float display_ = 0.0f;
@@ -1145,7 +1163,8 @@ inline void trackNotes(NoteState& notes, const MidiBuffer& midi) {
     if (m.isNoteOn()) notes.noteOn(m.getNoteNumber());
     else if (m.isNoteOff()) notes.noteOff(m.getNoteNumber());
     else if (m.isController() &&
-             (m.getControllerNumber() == 120 || m.getControllerNumber() == 123))
+             (m.getControllerNumber() == 120 || m.getControllerNumber() >= 123))
+      // 124 to 127, omni and mono or poly, mean all notes off as well.
       notes.allOff();
   }
 }
@@ -1270,13 +1289,16 @@ inline bool jsonField(const std::string& src, const char* key, double* out) {
   const std::string needle = std::string("\"") + key + "\":";
   const size_t at = src.find(needle);
   if (at == std::string::npos) return false;
-  const char* start = src.c_str() + at + needle.size();
-  char* end = nullptr;
-  const double v = std::strtod(start, &end);
-  if (end == start) return false;
-  *out = v;
-  return true;
+  size_t start = at + needle.size();
+  while (start < src.size() && src[start] == ' ') ++start;
+  // Not strtod: it follows the locale the host set. Under a German one it
+  // stopped at the point, and a knob the page put at 0.73 went to 0.
+  return numtext::parse(src.c_str() + start, src.size() - start, out) > 0;
 }
+
+/** A whole number out of a message, or -1 for one no int can hold: casting
+ *  1e300 to an int is undefined, and what it gave could be a real index. */
+inline int jsonInt(double v) { return v > -2147483648.0 && v < 2147483648.0 ? (int) v : -1; }
 
 /** Four hex digits at `at`, for a \\u escape. */
 inline bool jsonHex4(const std::string& src, size_t at, unsigned* out) {
@@ -1390,18 +1412,18 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
   double d = 0.0;
   if (type == "set") {
     if (!jsonField(json, "index", &d)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     if (!jsonField(json, "value", &d)) return msg;
     msg.value = d;
     msg.kind = BridgeMessage::Kind::Set;
   } else if (type == "begin" || type == "end") {
     if (!jsonField(json, "index", &d)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     msg.kind = type == "begin" ? BridgeMessage::Kind::GestureBegin
                                : BridgeMessage::Kind::GestureEnd;
   } else if (type == "preset") {
     if (!jsonField(json, "index", &d)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     msg.kind = BridgeMessage::Kind::LoadPreset;
   } else if (type == "keys") {
     double on = 0.0;
@@ -1411,7 +1433,7 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
   } else if (type == "key") {
     double down = 0.0;
     if (!jsonField(json, "code", &d) || !jsonField(json, "down", &down)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     msg.value = down;
     msg.kind = BridgeMessage::Kind::Key;
   } else if (type == "file") {
@@ -1422,12 +1444,12 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
     msg.kind = BridgeMessage::Kind::ChooseFile;
   } else if (type == "menu") {
     if (!jsonField(json, "index", &d)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     // Position is optional: a page that fires this from a keyboard shortcut
     // has no cursor to report, and a menu at the window origin is better than
     // no menu.
-    if (jsonField(json, "x", &d)) msg.x = (int) d;
-    if (jsonField(json, "y", &d)) msg.y = (int) d;
+    if (jsonField(json, "x", &d)) msg.x = jsonInt(d);
+    if (jsonField(json, "y", &d)) msg.y = jsonInt(d);
     msg.kind = BridgeMessage::Kind::ContextMenu;
   } else if (type == "ready") {
     // The bridge is up in a real document. Anything evaluated before this --

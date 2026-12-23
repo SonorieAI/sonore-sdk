@@ -3474,7 +3474,17 @@ int main(int argc, char** argv) {
       // DOUBLE on every round trip until it clamped -- and persist the
       // inflated size into the session. Set a 2x scale, echo the reported
       // size back, and require it to be STABLE.
+#if defined(__APPLE__)
+      // A window measured in points is scaled by the system, not by a plugin.
+      uint32_t before[2] = {}, after[2] = {};
+      gui->get_size(plugin, &before[0], &before[1]);
+      const bool taken = gui->set_scale && gui->set_scale(plugin, 2.0);
+      gui->get_size(plugin, &after[0], &after[1]);
+      check(!taken && after[0] == before[0] && after[1] == before[1], "a scale is refused where windows are in points");
+      if (false) {
+#else
       if (gui->set_scale) {
+#endif
         gui->set_scale(plugin, 2.0);
         uint32_t d1 = 0, e1 = 0;
         gui->get_size(plugin, &d1, &e1);

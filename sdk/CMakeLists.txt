@@ -598,6 +598,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(UNIX AND NOT APPLE)
     target_link_libraries(fuzz_user_presets PRIVATE dl)
   endif()
+  # Every widget, pressed and dragged and typed at while the plugin changes it,
+  # and the window as it was drawn a piece at a time held to all of it drawn anew.
+  add_executable(widget_monkey_test tests/widget_monkey_test.cpp)
+  target_link_libraries(widget_monkey_test PRIVATE sonore_sdk Threads::Threads)
+  foreach(_seed 1 2)
+    add_test(NAME widget_monkey_${_seed} COMMAND widget_monkey_test ${_seed} $<IF:$<CONFIG:Debug>,5000,30000>)
+  endforeach()
   add_executable(fuzz_gui_widgets tests/fuzz_gui_widgets.cpp)
   target_link_libraries(fuzz_gui_widgets PRIVATE sonore_sdk Threads::Threads)
   add_test(NAME fuzz_gui_widgets COMMAND fuzz_gui_widgets --steps $<IF:$<CONFIG:Debug>,2000,4000>)

@@ -332,14 +332,22 @@ private:
   void defaultWeights() {
     float standard[MaxChannels];
     for (int c = 0; c < MaxChannels; ++c) standard[c] = 1.0f;
-    // `if constexpr` so a meter sized for stereo never even compiles the
-    // 5.1 branch -- gcc's -Warray-bounds correctly points out that
-    // standard[5] does not exist in a LoudnessMeter<2>.
-    if constexpr (MaxChannels >= 6) {
-      if (channels_ == 6) {
-        standard[3] = 0.0f;  // LFE
-        standard[4] = 1.41f; // Ls
-        standard[5] = 1.41f; // Rs
+    // By what each channel IS in the layout this width means everywhere else
+    // in the SDK (defaultChannelMask): no LFE, and the surrounds 1.5 dB up.
+    // Those are the speakers at the side -- where a layout has none, the back
+    // pair stands there; BS.1770-4's own table puts the back pair of a 7.1 at
+    // 1.0. Only 5.1 used to be known, so a 7.1 mix was measured with its LFE
+    // in and a 5.0 one with its surrounds down.
+    if (channels_ >= 5) {
+      uint8_t roles[8] = {};
+      const uint32_t n = rolesFromMask(defaultChannelMask((uint32_t) channels_), roles, 8);
+      bool sides = false;
+      for (uint32_t c = 0; c < n; ++c) sides = sides || roles[c] == kChannelSL;
+      for (uint32_t c = 0; c < n && (int) c < channels_ && (int) c < MaxChannels; ++c) {
+        const uint8_t role = roles[c];
+        if (role == kChannelLFE) standard[c] = 0.0f;
+        else if (sides ? (role == kChannelSL || role == kChannelSR)
+                       : (role == kChannelBL || role == kChannelBR)) standard[c] = 1.41f;
       }
     }
     for (int c = 0; c < MaxChannels; ++c)

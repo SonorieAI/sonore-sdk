@@ -171,7 +171,7 @@ public:
       const float t = g.age / g.length; // 0..1 through the grain
       // Hann: 0.5 - 0.5 cos(2 pi t), with the cosine as a quarter-turn sine.
       const float w = 0.5f - 0.5f * fastmath::sinTurns(t + 0.25f);
-      const float pos = g.start + g.age * g.rate;
+      const double pos = g.start + (double) g.age * g.rate;
       const float s = readCubic(pos) * w;
       l += s * g.gainL;
       r += s * g.gainR;
@@ -189,10 +189,13 @@ private:
   struct Grain {
     /** False for a free slot. */
     bool active = false;
-    /** In samples: the read position at age 0, the samples played so far
-     *  and the length; then the read rate (negative backwards) and the two
-     *  pan gains. */
-    float start = 0.0f, age = 0.0f, length = 1.0f, rate = 1.0f, gainL = 0.7f, gainR = 0.7f;
+    /** In samples: the read position at age 0 and the read rate (negative
+     *  backwards). In double: four seconds into a buffer a float has a
+     *  sixty-fourth of a sample left, and a pitched grain read from there
+     *  hissed at -50 dB. */
+    double start = 0.0, rate = 1.0;
+    /** The samples played so far and the length; then the two pan gains. */
+    float age = 0.0f, length = 1.0f, gainL = 0.7f, gainR = 0.7f;
   };
 
   void spawn() {
@@ -254,7 +257,7 @@ private:
       while (start < 0.0f) start += span;
     }
     slot->active = true;
-    slot->start = reverse ? start + length * rate : start;
+    slot->start = reverse ? (double) start + (double) length * rate : (double) start;
     slot->rate = reverse ? -rate : rate;
     slot->age = 0.0f;
     slot->length = length > 1.0f ? length : 1.0f;
@@ -264,15 +267,15 @@ private:
     slot->gainR = std::sin(angle);
   }
 
-  inline float readCubic(float pos) const {
-    const float span = loaded_ ? (float) loadedLength_ : (float) BufferSamples;
+  inline float readCubic(double pos) const {
+    const double span = loaded_ ? (double) loadedLength_ : (double) BufferSamples;
     if (!std::isfinite(pos)) return 0.0f;
     // One wrap however far out, instead of a loop per span.
     pos -= span * std::floor(pos / span);
     int i1 = (int) pos;
     if (i1 < 0) i1 = 0;
     if (i1 >= (int) span) i1 = (int) span - 1;
-    const float frac = pos - (float) i1;
+    const float frac = (float) (pos - (double) i1);
     const int n = (int) span;
     const int i0 = (i1 + n - 1) % n, i2 = (i1 + 1) % n, i3 = (i1 + 2) % n;
     return CatmullRomKernel::at4(buffer_[i0], buffer_[i1], buffer_[i2], buffer_[i3], frac);

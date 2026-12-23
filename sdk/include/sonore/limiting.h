@@ -87,11 +87,9 @@ public:
    *  changes length mid-stream would span the wrong samples). */
   void setLookahead(float ms) {
     lookaheadMs_ = ms;
-    int n = (int) (ms * 0.001f * sampleRate_ + 0.5f);
-    if (n < 1) n = 1;
     // A window of n + 1 targets in a ring of kMaxWindow slots that reads full
     // as empty: n + 1 must stay below kMaxWindow.
-    if (n > kMaxWindow - 2) n = kMaxWindow - 2;
+    const int n = dspdetail::heldSamples(ms * 0.001f * sampleRate_ + 0.5f, 1, kMaxWindow - 2);
     // The same window: nothing to do. This cleared the state on EVERY call,
     // and a plugin applies its parameters every block: called per block at
     // the window it already had, the delay line was emptied each time and

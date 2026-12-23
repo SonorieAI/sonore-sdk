@@ -152,7 +152,19 @@ struct Parser {
     // A keyword has to end: "@prefixed" is not "@prefix".
     const size_t after = pos + n;
     if (after < text.size() && isNameChar(text[after])) return false;
+    // "a:b" is a name in the prefix a, and not the verb a.
+    if (after < text.size() && text[after] == ':' && word[0] != '@') return false;
     return true;
+  }
+
+  /** PREFIX or BASE the way SPARQL writes them, which Turtle 1.1 allows in
+   *  any case and with no full stop after. A space has to follow: a prefix
+   *  may itself be called prefix. */
+  bool sparqlAhead(const char* word) const {
+    size_t i = 0;
+    for (; word[i]; ++i)
+      if (pos + i >= text.size() || (text[pos + i] & ~0x20) != word[i]) return false;
+    return pos + i < text.size() && std::isspace((unsigned char) text[pos + i]);
   }
 
   std::string freshBlank() { return "_:sonore" + std::to_string(++blankCounter); }
@@ -248,9 +260,24 @@ struct Parser {
     prefix = text.substr(start, pos - start);
     ++pos; // ':'
     std::string local;
-    while (pos < text.size() && isNameChar(text[pos])) local += text[pos++];
+    // Only the first colon divides a name: ui::idle is ":idle" in ui. And a
+    // backslash lets in what would otherwise end it. All 72 of the Guitarix
+    // bundles write the first, and none of them could be hosted.
+    size_t afterEscape = 0;
+    while (pos < text.size()) {
+      if (text[pos] == '\\' && pos + 1 < text.size() && text[pos + 1] != '\0' &&
+          std::strchr("_~.-!$&'()*+,;=/?#@%", text[pos + 1])) {
+        local += text[pos + 1];
+        pos += 2;
+        afterEscape = local.size();
+      } else if (isNameChar(text[pos]) || text[pos] == ':') {
+        local += text[pos++];
+      } else {
+        break;
+      }
+    }
     // A trailing dot belongs to the statement, not the name.
-    while (!local.empty() && local.back() == '.') {
+    while (local.size() > afterEscape && local.back() == '.') {
       local.pop_back();
       --pos;
     }
@@ -501,8 +528,9 @@ struct Parser {
   }
 
   bool parseDirective() {
-    if (literalAhead("@prefix")) {
-      pos += 7;
+    const bool sparql = peek() != '@'; // Only Turtle's own ends with a full stop.
+    if (sparql ? sparqlAhead("PREFIX") : literalAhead("@prefix")) {
+      pos += sparql ? 6 : 7;
       skipSpace();
       std::string prefix;
       while (pos < text.size() && text[pos] != ':') prefix += text[pos++];
@@ -512,17 +540,19 @@ struct Parser {
       std::string uri;
       if (!parseUriRef(&uri)) return false;
       out->prefixes[prefix] = uri;
+      if (sparql) return true;
       skipSpace();
       if (peek() != '.') return false;
       ++pos;
       return true;
     }
-    if (literalAhead("@base")) {
-      pos += 5;
+    if (sparql ? sparqlAhead("BASE") : literalAhead("@base")) {
+      pos += sparql ? 4 : 5;
       skipSpace();
       std::string uri;
       if (!parseUriRef(&uri)) return false;
       base = uri;
+      if (sparql) return true;
       skipSpace();
       if (peek() != '.') return false;
       ++pos;
@@ -536,14 +566,11 @@ struct Parser {
       skipSpace();
       if (atEnd()) return true;
 
-      if (peek() == '@') {
+      if (peek() == '@' || sparqlAhead("PREFIX") || sparqlAhead("BASE")) {
         if (!parseDirective()) return false;
         continue;
       }
-      // SPARQL-style PREFIX/BASE, which some tools emit. Refused rather than
-      // silently ignored: a document whose prefixes were skipped parses into
-      // triples with the wrong URIs, which is worse than not parsing.
-      if (literalAhead("PREFIX") || literalAhead("BASE") || literalAhead("GRAPH")) return false;
+      if (literalAhead("GRAPH")) return false; // TriG, which this is not
 
       std::string subject, datatype;
       bool isLiteral = false;

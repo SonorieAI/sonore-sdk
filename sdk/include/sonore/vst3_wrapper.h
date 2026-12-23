@@ -284,6 +284,16 @@ inline Steinberg_Vst_ParamID midiCcParamId(int channel, int cc) {
   if (cc == kMidiProgramSlot) return kMidiProgramParamBase + (Steinberg_Vst_ParamID) channel;
   return kMidiCcParamBase + (Steinberg_Vst_ParamID) (channel * kMidiCcCount + cc);
 }
+/** The number a person typed, with '.' or ',' as its point and whatever the
+ *  host's locale is; false when the text does not start with one. */
+inline bool typedNumber(const char* text, double* out) {
+  while (*text == ' ' || *text == '\t') ++text;
+  char number[64];
+  size_t n = 0;
+  for (; n < sizeof(number) && text[n]; ++n) number[n] = text[n] == ',' ? '.' : text[n];
+  return numtext::parse(number, n, out) > 0 && std::isfinite(*out);
+}
+
 /** The (channel, controller) a hidden MIDI parameter stands for -- controller
  *  kMidiProgramSlot being program change -- or false for any other id. */
 inline bool midiParamSlot(Steinberg_Vst_ParamID id, int* channel, int* cc) {
@@ -2413,9 +2423,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerGetParamValueByString(
   }
   int channel = 0, cc = 0;
   if (midiParamSlot(id, &channel, &cc)) {
-    char* end = nullptr;
-    const double typed = std::strtod(text, &end);
-    if (end == text || typed != typed) return Steinberg_kResultFalse; // no number in it
+    double typed = 0.0;
+    if (!typedNumber(text, &typed)) return Steinberg_kResultFalse; // no number in it
     const double v = typed / midiSpan(cc);
     *valueNormalized = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
     return Steinberg_kResultOk;
@@ -2813,11 +2822,11 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE noteExpressionStringByValue(
   if (!string) return Steinberg_kInvalidArgument;
   char text[64];
   if (id == Steinberg_Vst_NoteExpressionTypeIDs_kTuningTypeID)
-    std::snprintf(text, sizeof(text), "%+.2f", (valueNormalized - 0.5) * 240.0);
+    numtext::format(text, sizeof(text), (valueNormalized - 0.5) * 240.0, "%+.2f");
   else if (id == Steinberg_Vst_NoteExpressionTypeIDs_kVolumeTypeID)
-    std::snprintf(text, sizeof(text), "%.3f", valueNormalized * 4.0);
+    numtext::format(text, sizeof(text), valueNormalized * 4.0, "%.3f");
   else
-    std::snprintf(text, sizeof(text), "%.3f", valueNormalized);
+    numtext::format(text, sizeof(text), valueNormalized, "%.3f");
   toString128(text, string);
   return Steinberg_kResultOk;
 }
@@ -2828,7 +2837,9 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE noteExpressionValueByString(
   if (!string || !valueNormalized) return Steinberg_kInvalidArgument;
   char text[64];
   fromString128(string, text, sizeof(text));
-  double v = std::atof(text);
+  double v = 0.0;
+  // Text with no number in it is refused. atof made it 0, a volume of nothing.
+  if (!typedNumber(text, &v)) return Steinberg_kResultFalse;
   if (id == Steinberg_Vst_NoteExpressionTypeIDs_kTuningTypeID) v = v / 240.0 + 0.5;
   else if (id == Steinberg_Vst_NoteExpressionTypeIDs_kVolumeTypeID) v = v / 4.0;
   *valueNormalized = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
@@ -3436,6 +3447,13 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewGetSize(void* self,
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewSetContentScaleFactor(void* self,
                                                                           float factor) {
   View* view = ownerOfView(self);
+#if defined(__APPLE__)
+  // Here a window is measured in points and the system draws it at the
+  // screen's own scale: taken, the factor made the editor twice its size.
+  (void) view;
+  (void) factor;
+  return Steinberg_kResultFalse;
+#else
   // A zero or negative scale is not a value to clamp quietly -- it is a host
   // asking for something that cannot be drawn, and the honest answer is no.
   if (!(factor > 0.0f) || factor > 8.0f) return Steinberg_kInvalidArgument;
@@ -3466,6 +3484,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewSetContentScaleFactor(void* 
     }
   }
   return Steinberg_kResultOk;
+#endif
 }
 
 

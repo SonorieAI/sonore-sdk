@@ -75,7 +75,7 @@ public:
   /** The shape, from the next sample; Sine by default. */
   void setShape(Shape s) { shape_ = s; }
   /** Phase offset in turns: 0.25 puts a second LFO in quadrature. */
-  void setPhaseOffset(float turns) { offset_ = turns - std::floor(turns); }
+  void setPhaseOffset(float turns) { offset_ = std::isfinite(turns) ? turns - std::floor(turns) : 0.0f; }
   /** Seed for the two random shapes. The sequence restarts from it now, and
    *  reset() returns to its start. */
   void setSeed(uint64_t seed) { random_.setSeed(seed); }
@@ -374,7 +374,8 @@ public:
     chorus_.prepare(spec);
     apply();
   }
-  /** Sweep rate in Hz (0.3 by default), held to 0 .. half the sample rate. */
+  /** Sweep rate in Hz (0.3 by default), held to 0 .. a sixteenth of the
+   *  sample rate, as Chorus::setRate(). */
   void setRate(float hz) { rate_ = hz; apply(); }
   /** Sweep depth in milliseconds, 0.1 .. 10. */
   void setDepth(float ms) { depth_ = clampf(ms, 0.1f, 10.0f); apply(); }

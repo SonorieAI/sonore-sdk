@@ -110,14 +110,19 @@ public:
     // left of the low thumb" instead makes the region between them dead.
     const float toLow = std::fabs(e.position.x - lowX);
     const float toHigh = std::fabs(e.position.x - highX);
-    if (toLow <= kThumb && toLow <= toHigh) dragging_ = Drag::Low;
-    else if (toHigh <= kThumb) dragging_ = Drag::High;
-    else if (at > low_ && at < high_) dragging_ = Drag::Both;
-    else dragging_ = at < low_ ? Drag::Low : Drag::High;
-
+    // One taken hold of off its middle stays where it is until it is moved; a
+    // click on the bare track brings the nearer one there.
     grabOffset_ = at;
     grabLow_ = low_;
     grabHigh_ = high_;
+    if (toLow <= kThumb && toLow <= toHigh) dragging_ = Drag::Low;
+    else if (toHigh <= kThumb) dragging_ = Drag::High;
+    else if (at > low_ && at < high_) dragging_ = Drag::Both;
+    else {
+      dragging_ = at < low_ ? Drag::Low : Drag::High;
+      (dragging_ == Drag::Low ? grabLow_ : grabHigh_) = at;
+    }
+    repaint(); // it is drawn as held, whether or not it moves
     detail::DeletionWatch alive(this);
     if (onDragStart) onDragStart();
     if (!alive.deleted) applyDrag(at);
@@ -160,10 +165,10 @@ private:
       case Drag::Low:
         // Pushed against the other end rather than through it. A range whose
         // ends can cross is the bug this control exists to prevent.
-        setRange((std::min)(at, high_ - kMinimumGap), high_);
+        setRange((std::min)(grabLow_ + (at - grabOffset_), high_ - kMinimumGap), high_);
         break;
       case Drag::High:
-        setRange(low_, (std::max)(at, low_ + kMinimumGap));
+        setRange(low_, (std::max)(grabHigh_ + (at - grabOffset_), low_ + kMinimumGap));
         break;
       case Drag::Both: {
         // The whole range moves, keeping its WIDTH -- and stops at the ends

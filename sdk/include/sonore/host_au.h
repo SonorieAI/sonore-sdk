@@ -1783,8 +1783,8 @@ inline std::string AuPlugin::parameterText(int index, double value) const {
   }
   char buffer[64];
   const char* label = detail::auUnitLabel(paramUnits_[(size_t) index]);
-  std::snprintf(buffer, sizeof(buffer), label[0] ? "%g %s" : "%g", value, label);
-  return std::string(buffer);
+  numtext::format(buffer, sizeof(buffer), value, "%g");
+  return label[0] ? std::string(buffer) + " " + label : std::string(buffer);
 }
 
 inline bool AuPlugin::saveState(std::vector<uint8_t>& out) const {

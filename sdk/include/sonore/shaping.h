@@ -617,13 +617,13 @@ public:
   /** Jumps to `v` with no glide. The value starts at 1 until this is called,
    *  so call it with the first value before the first next(). Values at or
    *  below 1e-6 are taken as 1e-6: this smooths positive quantities only. */
-  void snap(T v) { logZ_ = std::log(v > kFloor ? v : kFloor); }
+  void snap(T v) { logZ_ = logOf(v); }
 
   /** [audio-thread] One sample's step towards `target` (floored at 1e-6 like
    *  snap()), returning the new value. Calls log and exp once each; no
    *  allocation. */
   inline T next(T target) {
-    const T t = std::log(target > kFloor ? target : kFloor);
+    const T t = logOf(target);
     logZ_ = t + a_ * (logZ_ - t);
     return std::exp(logZ_);
   }
@@ -633,6 +633,9 @@ public:
 
 private:
   static constexpr T kFloor = T(1e-6); // log(0) is where this would explode
+  // And log(inf) is where it would stay: nothing glides back from infinity.
+  static constexpr T kMost = T(1e30);
+  static T logOf(T v) { return std::log(v > kFloor ? (v < kMost ? v : kMost) : kFloor); }
   T a_ = T(0.0), logZ_ = T(0.0);
 };
 

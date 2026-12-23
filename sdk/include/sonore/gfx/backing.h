@@ -257,18 +257,21 @@ public:
     if (!content_ || bitmap_.isEmpty()) return changed_;
 
     if (fullRepaintNeeded_) {
+      // Forgotten before anything paints, not after: a component that asks
+      // for its next frame while it draws this one means the next one.
+      fullRepaintNeeded_ = false;
+      content_->clearDamage();
       Graphics g(bitmap_);
       g.fillAll(ground_);
       g.addTransform(Transform::scaling(scale_, scale_));
       content_->paintTree(g);
-      fullRepaintNeeded_ = false;
-      content_->clearDamage();
       changed_.push_back(bitmap_.bounds());
       return changed_;
     }
 
     const RectangleList damage = content_->damage();
     if (damage.isEmpty()) return changed_;
+    content_->clearDamage(); // before, as above
 
     {
       Graphics g(bitmap_);
@@ -304,8 +307,6 @@ public:
         content_->paintTree(g, one);
       }
     }
-    content_->clearDamage();
-
     for (const Rect& r : damage.rects()) {
       const PixelRect device = deviceRectFor(r);
       if (!device.isEmpty()) changed_.push_back(device);

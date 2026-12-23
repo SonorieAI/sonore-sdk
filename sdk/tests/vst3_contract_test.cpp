@@ -5,6 +5,7 @@
 #include <sonore/plugin.h>
 #include <sonore/presets.h>
 
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -274,6 +275,20 @@ int main() {
     vst3::toString128("up", text);
     check(controller->lpVtbl->getParamValueByString(controller, wheel, text, &typed) != Steinberg_kResultOk && typed == -1.0,
           "...and what is typed has to be one");
+    // A German DAW, where the C library's own point is a comma.
+    const std::string locale = std::setlocale(LC_NUMERIC, nullptr);
+    if (std::setlocale(LC_NUMERIC, "de-DE") || std::setlocale(LC_NUMERIC, "de_DE.UTF-8")) {
+      double point = -1.0, comma = -1.0;
+      vst3::toString128("8191.5", text);
+      controller->lpVtbl->getParamValueByString(controller, wheel, text, &point);
+      vst3::toString128(" 8191,5", text);
+      controller->lpVtbl->getParamValueByString(controller, wheel, text, &comma);
+      check(point == comma && std::fabs(point * 16383.0 - 8191.5) < 1e-6,
+            "...with a point or a comma, in whatever locale the host is");
+      std::setlocale(LC_NUMERIC, locale.c_str());
+    } else {
+      std::printf("  ---- no comma locale on this machine: typing in one did not run ----\n");
+    }
   }
 
   const int before = plugin->shared.dsp.prepares;

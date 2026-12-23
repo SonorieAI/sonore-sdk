@@ -4906,6 +4906,12 @@ inline uint32_t scaledPixels(uint32_t logical, double factor) {
  * webview would be a plugin that is sharp in one host and clipped in another.
  */
 inline bool guiSetScale(const clap_plugin_t* plugin, double scale) {
+#if defined(__APPLE__)
+  // Not for a window measured in points, says CLAP, and the system scales it.
+  (void) plugin;
+  (void) scale;
+  return false;
+#else
   Instance* inst = self(plugin);
   if (!(scale > 0.0) || scale > 8.0) return false;
   inst->guiScale = scale;
@@ -4927,6 +4933,7 @@ inline bool guiSetScale(const clap_plugin_t* plugin, double scale) {
                           scaledPixels(inst->guiHeight, scale));
 #endif
   return true;
+#endif
 }
 
 /** In DEVICE pixels, which is what the extension asks for and what the host

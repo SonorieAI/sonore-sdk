@@ -219,6 +219,16 @@ private:
  *  uses; SmoothT<double> is the same processor in double. */
 using Smooth = SmoothT<float>;
 
+namespace dspdetail {
+/** `n` samples rounded down and held to lowest .. most, NaN the lowest.
+ *  Casting a float no int holds is undefined, and a time in ms that was not
+ *  a number came out of it as anything. */
+template <typename T>
+inline int heldSamples(T n, int lowest, int most) {
+  return n > (T) lowest ? (n < (T) most ? (int) n : most) : lowest;
+}
+} // namespace dspdetail
+
 /**
  * A control that GLIDES to a new value once audio is running, and lands at
  * once before it is (or after snap()).
@@ -238,8 +248,12 @@ struct GlideT {
     k = T(1.0) - std::exp(-T(1.0) / n);
   }
   /** A new target. Before the first next(), or after snap(), the value
-   *  lands on it at once; after that next() glides to it. */
+   *  lands on it at once; after that next() glides to it. One that is not a
+   *  finite number is no setting, and the last one stands: a makeup gain
+   *  that was NaN or infinite for one block never came back out of the
+   *  glide, and the compressor was silent until it was reset. */
   void set(T v) {
+    if (!std::isfinite(v)) return;
     target = v;
     if (!running) now = v;
   }
@@ -316,8 +330,7 @@ public:
    *  keeps the length it started with. Before setup(), setTarget() jumps. */
   void setup(T sampleRate, T milliseconds) {
     const T ms = milliseconds > T(0.01) ? milliseconds : T(0.01);
-    steps_ = (int) (T(0.001) * ms * (sampleRate > T(0.0) ? sampleRate : T(48000.0)));
-    if (steps_ < 1) steps_ = 1;
+    steps_ = dspdetail::heldSamples(T(0.001) * ms * (sampleRate > T(0.0) ? sampleRate : T(48000.0)), 1, 1 << 30);
   }
 
   /** Jump. For a state restore, where nothing is mid-flight to smooth. */

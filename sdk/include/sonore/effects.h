@@ -204,7 +204,7 @@ public:
   void prepare(const ProcessSpec& spec) {
     sampleRate_ = (T) spec.sampleRate;
     lfo_.setSampleRate(sampleRate_);
-    lfo_.setFreq(rate_);
+    setRate(rate_);
     // The delay times glide. A delay that jumps is a click -- a 6 -> 12 ms
     // depth change stepped the output 33 times its largest natural step, and
     // the Flanger, which is this, did the same on every depth change. One
@@ -226,9 +226,18 @@ public:
     running_ = false;
   }
 
-  /** LFO rate in Hz (0.6 by default), held to 0 .. half the sample rate.
-   *  The sweep carries on from its current phase. */
-  void setRate(T hz) { rate_ = hz; lfo_.setFreq(hz); }
+  /** LFO rate in Hz (0.6 by default), held to 0 .. a sixteenth of the sample
+   *  rate, 3 kHz at 48. The sweep carries on from its current phase.
+   *
+   *  A delay that moves by most of itself every few samples reads the same
+   *  loud one over and over, and with the feedback up that is energy from
+   *  nowhere: swept at half the sample rate, a flanger at 0.95 ran away to
+   *  1e18. */
+  void setRate(T hz) {
+    rate_ = hz;
+    const T most = sampleRate_ * T(0.0625);
+    lfo_.setFreq(hz > most ? most : hz);
+  }
   /** How far the delay swings, in ms peak to peak (6 by default): it moves
    *  between centre - depth/2 and centre + depth/2. Glides with a 50 ms
    *  time constant while running.
@@ -336,7 +345,7 @@ public:
   void prepare(const ProcessSpec& spec) {
     sampleRate_ = (T) spec.sampleRate;
     lfo_.setSampleRate(sampleRate_);
-    lfo_.setFreq(rate_);
+    setRate(rate_);
     for (int c = 0; c < 2; ++c)
       for (int s = 0; s < kStages; ++s) stage_[c][s].setSampleRate(sampleRate_);
     depthGlide_.setSampleRate(sampleRate_, T(20.0));
@@ -356,9 +365,16 @@ public:
     depthGlide_.snap();
   }
 
-  /** LFO rate in Hz (0.5 by default), held to 0 .. half the sample rate.
-   *  The sweep carries on from its current phase. */
-  void setRate(T hz) { rate_ = hz; lfo_.setFreq(hz); }
+  /** LFO rate in Hz (0.5 by default), held to 0 .. 100 Hz, or a 250th of
+   *  the sample rate where that is less. The sweep carries on from its
+   *  current phase. An allpass is only an allpass while it stands still:
+   *  swept a few hundred times a second these four make energy, and with
+   *  the feedback up the loop ran away to infinity. */
+  void setRate(T hz) {
+    rate_ = hz;
+    const T most = sampleRate_ * T(0.004) < T(100.0) ? sampleRate_ * T(0.004) : T(100.0);
+    lfo_.setFreq(hz > most ? most : hz);
+  }
   /** Glides over 20 ms once audio runs (see Glide). The depth sets where the
    *  sweep is, so in one sample it moved every stage's frequency at once --
    *  0 -> 1 near the top of the sweep stepped the output 3.4 times its
@@ -388,8 +404,13 @@ public:
     // One design per stage, shared by both channels: their sweep is the same,
     // and designing each section twice was eight sin/cos pairs a sample where
     // four give the identical filter.
-    for (int s = 0; s < kStages; ++s)
-      stage_[0][s].sweepAllpass(freq * (T(1.0) + T(0.1) * s), T(0.7), stage_[1][s]);
+    // The sweep tops out at 10.4 kHz, which under 23 kHz is not a frequency:
+    // parked against the band's edge the stages make energy as well.
+    const T top = sampleRate_ * T(0.45);
+    for (int s = 0; s < kStages; ++s) {
+      const T at = freq * (T(1.0) + T(0.1) * s);
+      stage_[0][s].sweepAllpass(at < top ? at : top, T(0.7), stage_[1][s]);
+    }
     T* io[2] = {&left, &right};
     for (int c = 0; c < 2; ++c) {
       T x = *io[c] + fbStore_[c] * feedback_;
@@ -488,9 +509,7 @@ public:
    *  latency and delayed 1022. */
   void setLookahead(T ms) {
     lookaheadMs_ = ms;
-    int n = (int) (ms * T(0.001) * sampleRate_ + T(0.5));
-    if (n < 1) n = 1;
-    if (n > MaxLookaheadSamples - 2) n = MaxLookaheadSamples - 2;
+    const int n = dspdetail::heldSamples(ms * T(0.001) * sampleRate_ + T(0.5), 1, MaxLookaheadSamples - 2);
     // The same window: nothing to do. This cleared the state on EVERY call,
     // and a plugin applies its parameters every block: called per block at
     // the window it already had, the delay line was emptied each time and
@@ -648,7 +667,7 @@ public:
     attackMs_ = attackMs; holdMs_ = holdMs; releaseMs_ = releaseMs;
     attack_ = T(1.0) - std::exp(-T(1.0) / (T(0.001) * (attackMs > T(0.05) ? attackMs : T(0.05)) * sampleRate_));
     release_ = std::exp(-T(1.0) / (T(0.001) * (releaseMs > T(0.05) ? releaseMs : T(0.05)) * sampleRate_));
-    holdSamples_ = (int) (T(0.001) * holdMs * sampleRate_);
+    holdSamples_ = dspdetail::heldSamples(T(0.001) * holdMs * sampleRate_, 0, 1 << 30);
   }
   /** Whether the gate is open now. The gain lags it: once closed, the
    *  output fades out over the release time. */

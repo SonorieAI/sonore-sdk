@@ -197,10 +197,13 @@ public:
   /** How long the repeats last, for the host's tail report: the time it takes
    *  the feedback to fall to `floorDb` (a further 20 below -60 by default). */
   int tailSamples(float floorDb = -80.0f) const {
-    const float longest = target_[0] > target_[1] ? target_[0] : target_[1];
+    // The wobble reads up to its depth later than the time says.
+    const float longest = (target_[0] > target_[1] ? target_[0] : target_[1]) + modDepth_;
     if (feedback_ <= 0.0f) return (int) longest + 8;
     const float perRepeatDb = 20.0f * std::log10(feedback_); // negative
-    const float repeats = floorDb / perRepeatDb;
+    // And one more: the first comes out as loud as it went in, a whole delay
+    // later, before the feedback has had anything to do with it.
+    const float repeats = floorDb / perRepeatDb + 1.0f;
     return (int) (repeats * longest) + 8;
   }
 

@@ -360,10 +360,17 @@ inline std::vector<uint8_t> encode(const Message& message) {
 /** Decode one message. Returns false on anything malformed rather than
  *  guessing: a datagram from the network is untrusted input. */
 inline bool decodeMessage(const uint8_t* data, size_t size, Message* out) {
-  if (!data || !out || size < 8) return false;
+  if (!data || !out || size < 4) return false;
   size_t pos = 0;
   if (!detail::readString(data, size, pos, &out->address)) return false;
   if (out->address.empty() || out->address[0] != '/') return false;
+  // Nothing after the address: a message with no arguments, from one of the
+  // older senders that leave the type tags out. The specification asks a
+  // receiver to be ready for them.
+  if (pos == size) {
+    out->arguments.clear();
+    return true;
+  }
 
   std::string tags;
   if (!detail::readString(data, size, pos, &tags)) return false;
@@ -465,8 +472,8 @@ const int kMaxBundleDepth = 32;
  *  above it: 1600 levels around 2700 messages, one datagram, took 190 ms --
  *  twelve seconds of the UI thread for the 64 datagrams a poll reads. */
 inline bool decodePacketAt(const uint8_t* data, size_t size, std::vector<Message>* out, int depth) {
-  if (size < 8) return false;
-  if (std::memcmp(data, "#bundle", 7) == 0) {
+  if (size < 4) return false;
+  if (size >= 8 && std::memcmp(data, "#bundle", 7) == 0) {
     if (depth >= kMaxBundleDepth) return false;
     size_t pos = 16; // "#bundle\0" plus the 8-byte time tag
     while (pos + 4 <= size) {

@@ -513,6 +513,7 @@ public:
     if (it == children_.end() || it == children_.begin()) return;
     children_.erase(it);
     children_.insert(children_.begin(), c);
+    c->repaint(); // what it covered is over it now
   }
 
   /** Declared here and defined after MouseRouter, which needs to be complete

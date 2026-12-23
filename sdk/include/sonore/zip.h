@@ -104,13 +104,16 @@ public:
     // 16 bits, so it can be 65535 bytes and no further back than that.
     const size_t searchLimit = size < (kEndRecordSize + 65535u) ? size
                                                                : (kEndRecordSize + 65535u);
+    // The comment may hold the same four bytes. The one that IS the record says
+    // how long its comment is, and the file ends there; when none does (bytes
+    // were added after it), the last one found is taken, as before.
     size_t endAt = size;
     for (size_t back = kEndRecordSize; back <= searchLimit; ++back) {
       const size_t at = size - back;
-      if (read32(data, size, at) == 0x06054b50u) {
-        endAt = at;
-        break;
-      }
+      if (read32(data, size, at) != 0x06054b50u) continue;
+      const bool ends = read16(data, size, at + 20) == back - kEndRecordSize;
+      if (ends || endAt == size) endAt = at;
+      if (ends) break;
     }
     if (endAt == size) return false;
 
@@ -278,7 +281,10 @@ public:
     for (size_t i = 0; i <= name.size(); ++i) {
       if (i == name.size() || name[i] == '/') {
         const std::string part = name.substr(start, i - start);
-        if (part == "..") return false;
+        // ".. " and ".. ." too: Windows drops trailing dots and spaces, and
+        // what is left is "..".
+        if (part.compare(0, 2, "..") == 0 && part.find_first_not_of(". ") == std::string::npos)
+          return false;
         start = i + 1;
       } else if (name[i] == '\\') {
         return false;

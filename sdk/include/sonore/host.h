@@ -4866,7 +4866,7 @@ public:
         if (p.index == (int) params_[(size_t) index].id) port = &p;
     char buffer[96];
     if (!port) {
-      std::snprintf(buffer, sizeof(buffer), "%g", value);
+      numtext::format(buffer, sizeof(buffer), value, "%g");
       return std::string(buffer);
     }
     const double tolerance = 1e-6 * (std::fabs(value) > 1.0 ? std::fabs(value) : 1.0);
@@ -4874,7 +4874,7 @@ public:
       if (std::fabs((double) point.first - value) <= tolerance) return point.second;
     if (port->toggled) return value >= 0.5 ? "On" : "Off";
     if (port->stepped) std::snprintf(buffer, sizeof(buffer), "%.0f", value);
-    else std::snprintf(buffer, sizeof(buffer), "%g", value);
+    else numtext::format(buffer, sizeof(buffer), value, "%g");
     std::string text(buffer);
     if (!port->unit.empty()) text += " " + port->unit;
     return text;
@@ -6293,9 +6293,9 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     const std::string def = allIndex.object(portNode, lv2 + "default");
     const std::string lo = allIndex.object(portNode, lv2 + "minimum");
     const std::string hi = allIndex.object(portNode, lv2 + "maximum");
-    if (!def.empty()) p.defaultValue = (float) std::atof(def.c_str());
-    if (!lo.empty()) p.minValue = (float) std::atof(lo.c_str());
-    if (!hi.empty()) p.maxValue = (float) std::atof(hi.c_str());
+    if (!def.empty()) p.defaultValue = (float) numtext::parseOr(def, 0.0);
+    if (!lo.empty()) p.minValue = (float) numtext::parseOr(lo, 0.0);
+    if (!hi.empty()) p.maxValue = (float) numtext::parseOr(hi, 0.0);
     for (const std::string& property : allIndex.objects(portNode, lv2 + "portProperty")) {
       if (property == lv2 + "integer" || property == lv2 + "enumeration") p.stepped = true;
       if (property == lv2 + "toggled") p.stepped = p.toggled = true;
@@ -6305,7 +6305,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     for (const std::string& point : allIndex.objects(portNode, lv2 + "scalePoint")) {
       const std::string label = allIndex.object(point, rdfs + "label");
       const std::string value = allIndex.object(point, "http://www.w3.org/1999/02/22-rdf-syntax-ns#value");
-      if (!label.empty() && !value.empty()) p.scalePoints.emplace_back((float) std::atof(value.c_str()), label);
+      if (!label.empty() && !value.empty()) p.scalePoints.emplace_back((float) numtext::parseOr(value, 0.0), label);
     }
     p.unit = lv2UnitSymbol(allIndex, allIndex.object(portNode, "http://lv2plug.in/ns/extensions/units#unit"));
     for (const std::string& kind : allIndex.objects(portNode, atom + "supports")) {
@@ -6453,7 +6453,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
           if (symbol.empty() || value.empty()) continue;
           auto found = bySymbol.find(symbol);
           if (found == bySymbol.end()) continue; // a port this build does not have
-          preset.values.push_back(std::make_pair(found->second, (float) std::atof(value.c_str())));
+          preset.values.push_back(std::make_pair(found->second, (float) numtext::parseOr(value, 0.0)));
         }
         if (!preset.values.empty()) break;
       }

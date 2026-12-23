@@ -89,7 +89,10 @@ public:
     // answering "redo to which future".
     if (position_ < steps_.size()) steps_.resize(position_);
 
-    if (coalesceWindow > 0 && !steps_.empty()) {
+    // Not after an undo or a redo: that ended whatever gesture was going on.
+    // Merged into the step before it, the next edit was not a step of its own,
+    // and undoing it took the older one away as well.
+    if (coalesceWindow > 0 && !steps_.empty() && gesture_) {
       Step& last = steps_.back();
       // Only forward in time. A stamp that went backwards is a caller mixing
       // clocks, and merging on it would swallow an unrelated edit.
@@ -105,6 +108,7 @@ public:
     steps_.push_back(Step{previous, label, stamp});
     if (steps_.size() > maxSteps_) steps_.erase(steps_.begin());
     position_ = steps_.size();
+    gesture_ = true;
   }
 
   /** Whether undo() has an edit to reverse. */
@@ -136,6 +140,7 @@ public:
    */
   std::string undo(const std::string& state) {
     if (!canUndo()) return std::string();
+    gesture_ = false;
     --position_;
     std::string restore = steps_[position_].state;
     // Swap: the slot now holds the future rather than the past, which is what
@@ -149,6 +154,7 @@ public:
    *  restore. An empty string, and no change, when there is nothing to redo. */
   std::string redo(const std::string& state) {
     if (!canRedo()) return std::string();
+    gesture_ = false;
     std::string restore = steps_[position_].state;
     steps_[position_].state = state;
     ++position_;
@@ -169,6 +175,7 @@ private:
 
   std::vector<Step> steps_;
   size_t position_ = 0;
+  bool gesture_ = false; ///< the last thing to happen was a push(), so the next may merge
   size_t maxSteps_;
 };
 

@@ -366,6 +366,8 @@ public:
     // what it plays when it comes back.
     if (band.enabled && !band_[i].enabled) filter_[i].reset();
     band_[i] = band;
+    // 1e38 dB is infinity as a gain, and the band played it for ever.
+    band_[i].gainDb = std::isfinite(band.gainDb) ? clampf(band.gainDb, -200.0f, 200.0f) : 0.0f;
     if (snapNow) {
       snap(i);
       design(i, band.hz, band.gainDb, band.q);
@@ -382,10 +384,20 @@ public:
     matched_ = on;
     for (int i = 0; i < Bands; ++i) moving_[i] = true;
   }
-  /** Clears every band's filter state and the linear-phase FIR's history.
-   *  The settings, and where each glide has got to, are kept. */
+  /** Clears every band's filter state and the linear-phase FIR's history,
+   *  and lands the glides on their settings, as every other effect's reset
+   *  does. Left gliding, a band set just before the reset swept in at the
+   *  start of one render and not of the next, and two bounces did not null. */
   void reset() {
-    for (int i = 0; i < Bands; ++i) filter_[i].reset();
+    for (int i = 0; i < Bands; ++i) {
+      if (moving_[i]) {
+        snap(i);
+        design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
+        moving_[i] = false;
+      }
+      filter_[i].reset();
+    }
+    counter_ = 0;
     fir_.reset();
   }
 

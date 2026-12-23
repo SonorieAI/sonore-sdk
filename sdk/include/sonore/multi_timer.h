@@ -65,7 +65,9 @@ public:
    * An interval of zero or less stops it rather than spinning.
    */
   void startTimer(int id, double intervalMs) {
-    if (intervalMs <= 0.0) {
+    // Written so that a NaN stops it too: one compared as "not zero or less",
+    // and the timer then fired on every tick for good.
+    if (!(intervalMs > 0.0)) {
       stopTimer(id);
       return;
     }

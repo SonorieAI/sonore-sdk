@@ -588,6 +588,7 @@ public:
     // Negative for a stopband under 6 dB, which any kernel meets -- and a
     // negative double cast to size_t is undefined, not small.
     const double exact = (std::max)(0.0, (a - 8.0) / (2.285 * deltaOmega));
+    if (!(exact < (double) kMaxTaps)) return 0; // before the cast, which could not hold it
     size_t taps = (size_t) std::ceil(exact) + 1;
     taps |= 1; // odd, so there is a centre tap and the phase stays linear
     if (taps < 3) taps = 3;

@@ -971,7 +971,9 @@ class Resampler {
 public:
   /** How many output samples `inputLength` will produce at this ratio. */
   static size_t outputLength(size_t inputLength, double ratio) {
-    if (ratio <= 0.0) return 0;
+    // Nor for a ratio that is no number, or past counting: converting those to
+    // a size is undefined, and the answer was what a caller allocated.
+    if (!(ratio > 0.0) || !((double) inputLength * ratio < 9.0e15)) return 0;
     // A hair above, relative: a ratio p/q is itself rounded, so n * ratio for
     // an n that IS a multiple of q lands a few ulps under the integer --
     // 49 * (1/49) is 0.99999... -- and floor() took the sample away. A true

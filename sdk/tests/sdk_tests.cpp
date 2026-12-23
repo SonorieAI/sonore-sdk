@@ -12437,8 +12437,10 @@ static void testTurtle() {
           "a statement with no terminator is refused");
     check(!parse("undeclared:a undeclared:b \"x\" .", "", &doc),
           "…and so is a prefix that was never declared");
-    check(!parse("PREFIX ex: <http://example.org/>\nex:a ex:b 1 .", "", &doc),
-          "…and SPARQL-style PREFIX, rather than being silently ignored");
+    check(parse("PREFIX ex: <http://example.org/>\nex:a ex:b \"c\" .", "", &doc) &&
+              doc.object("http://example.org/a", "http://example.org/b") == "c" &&
+              !parse("GRAPH <http://example.org/g> { }", "", &doc),
+          "…SPARQL-style PREFIX is read, rather than silently ignored, and TriG's GRAPH is not Turtle");
     check(!parse("\"a literal\" <http://example.org/b> \"c\" .", "", &doc),
           "…and a literal in subject position");
     check(!parse("@prefix ex: <http://example.org/> .\nex:a ex:b [ ex:c \"x\" .", "", &doc),
@@ -42725,6 +42727,404 @@ static void testGfxGoneWhenTold() {
         "an alert, a call-out, two sliders and a field can each be gone when their handler returns");
 }
 
+/** Numbers, ages, meters and tails: small things that were each wrong. */
+static void testSaidAndMeasured() {
+  using namespace sonore;
+  std::printf("\n[what is said, and what is measured]\n");
+
+  // A page's knob, in a host that has set a comma locale.
+  {
+    const std::string locale = std::setlocale(LC_NUMERIC, nullptr);
+    const bool german = std::setlocale(LC_NUMERIC, "de-DE") || std::setlocale(LC_NUMERIC, "de_DE.UTF-8");
+    const BridgeMessage knob = parseBridgeMessage("{\"type\":\"set\",\"index\":1,\"value\":0.73}");
+    std::setlocale(LC_NUMERIC, locale.c_str());
+    check(knob.kind == BridgeMessage::Kind::Set && knob.index == 1 && knob.value == 0.73,
+          german ? "a knob a page puts at 0.73 is at 0.73 in a German host" : "a knob a page puts at 0.73 is at 0.73");
+    if (!german) std::printf("  ---- no comma locale on this machine: the German host did not run ----\n");
+    check(parseBridgeMessage("{\"type\":\"set\",\"index\":1e300,\"value\":1}").index == -1,
+          "an index no int can hold is no index at all");
+  }
+
+  // An undo ends the gesture that was going on.
+  {
+    UndoHistory quick;
+    quick.push("before", "draw", 0, 500);
+    quick.push("drawn", "load sample", 100, 500);
+    quick.undo("loaded");
+    quick.push("drawn", "draw", 200, 500);
+    check(quick.undo("drawn again") == "drawn", "an edit made right after an undo is undone on its own");
+    quick.redo("drawn");
+    quick.push("drawn again", "draw", 300, 500);
+    check(quick.undo("and again") == "drawn again", "...and one made right after a redo");
+  }
+
+  check(formatShortDuration(0.99996) == "1.00 s" && formatShortDuration(0.0009999) == "1.0 ms",
+        "a thousand of one unit is one of the next");
+  check(describeAge(0, 3599) == "1 hour ago" && describeAge(0, 3569) == "59 minutes ago",
+        "and sixty minutes are an hour");
+
+  // One bad value for one block, and then the right one: what is heard a
+  // second later is what a processor that was never told it plays.
+  {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float bad[] = {std::nanf(""), inf, -inf, 1e38f};
+    auto comesBack = [&](auto make, auto spoil, auto mend, auto step) {
+      bool back = true;
+      for (float v : bad) {
+        auto a = make(), b = make();
+        double apart = 0.0, level = 0.0;
+        for (int i = 0; i < 60000; ++i) {
+          const float x = 0.4f * std::sin(0.05f * (float) i);
+          if (i == 6000) spoil(*a, v);
+          if (i == 6064) mend(*a), mend(*b);
+          const float ya = step(*a, x), yb = step(*b, x);
+          if (i < 58000) continue;
+          apart = std::isfinite(ya) ? std::fmax(apart, std::fabs(ya - yb)) : 1e9;
+          level = std::fmax(level, std::fabs(yb));
+        }
+        back = back && apart < 0.02 * level;
+      }
+      return back;
+    };
+    auto whole = [](auto& d, float x) { return d.process(x); };
+    check(comesBack([] { auto d = std::make_unique<OptoCompressor>(); d->setSampleRate(48000.0f); d->setMakeup(3.0f); return d; },
+                    [](auto& d, float v) { d.setMakeup(v); }, [](auto& d) { d.setMakeup(3.0f); }, whole) &&
+          comesBack([] { auto d = std::make_unique<VcaCompressor>(); d->setSampleRate(48000.0f); d->setMakeup(3.0f); return d; },
+                    [](auto& d, float v) { d.setMakeup(v); }, [](auto& d) { d.setMakeup(3.0f); }, whole),
+          "a compressor whose makeup was no number for a block plays on");
+    using Eq = ParametricEq<>;
+    auto bandOf = [](float db) { Eq::Band b; b.gainDb = db; b.enabled = true; return b; };
+    check(comesBack([&] { auto d = std::make_unique<Eq>(); d->setSampleRate(48000.0f); d->setBand(0, bandOf(6.0f), true); return d; },
+                    [&](auto& d, float v) { d.setBand(0, bandOf(v)); }, [&](auto& d) { d.setBand(0, bandOf(6.0f)); }, whole),
+          "...so does an EQ whose gain was");
+    check(comesBack([] { auto d = std::make_unique<Decimator>(); d->setSampleRate(48000.0f); d->setRate(48000.0f); return d; },
+                    [](auto& d, float v) { d.setRate(v); }, [](auto& d) { d.setRate(48000.0f); }, whole),
+          "...and a decimator whose rate was");
+    float fed = 0.0f;
+    check(comesBack([] { auto d = std::make_unique<FmOperator>(); d->setSampleRate(48000.0f); d->setFreq(0.0f); d->setFeedback(0.5f); return d; },
+                    [&](auto&, float v) { fed = v; }, [](auto&) {},
+                    [&](auto& d, float x) { const float y = d.render(x + fed); fed = 0.0f; return y; }),
+          "...and an operator handed one bad sample");
+    check(comesBack([] { auto d = std::make_unique<LogSmooth>(); d->setup(48000.0f, 8.0f); d->snap(1.0f); return d; },
+                    [](auto& d, float v) { d.next(v); }, [](auto&) {}, [](auto& d, float x) { return d.next(1.0f + x); }),
+          "...and a frequency glide sent to infinity");
+  }
+  { // The feedback up, and the sweep as fast as it can be asked for.
+    float loudest = 0.0f, after = 0.0f;
+    for (float rate : {8000.0f, 48000.0f}) {
+      Phaser p;
+      p.setRate(1000.0f); // before prepare(): held at the rate that comes
+      p.prepare(ProcessSpec{rate, 128, 2});
+      p.setDepth(1.0f);
+      p.setFeedback(0.95f);
+      p.setMix(1.0f);
+      uint32_t seed = 1;
+      for (int i = 0; i < 3 * (int) rate; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        float l = i < (int) rate ? (float) (int32_t) seed / 4294967296.0f : 0.0f, r = l;
+        p.process(l, r);
+        loudest = std::fmax(loudest, std::isfinite(l) ? std::fabs(l) : 1e9f);
+        if (i > 3 * (int) rate - 1000) after = std::fmax(after, std::fabs(l));
+      }
+    }
+    check(loudest < 50.0f && after < 1e-4f, "a phaser swept as fast as it goes dies away when the sound stops");
+  }
+  { // Two renders, a band set before each: the second starts as the first did.
+    ParametricEq<> eq;
+    eq.setSampleRate(48000.0f);
+    std::vector<float> first, second;
+    for (std::vector<float>* out : {&first, &second}) {
+      ParametricEq<>::Band b;
+      b.enabled = true;
+      b.gainDb = 9.0f;
+      eq.setBand(0, b);
+      eq.reset();
+      for (int i = 0; i < 2000; ++i) out->push_back(eq.process(std::sin(0.13f * (float) i)));
+    }
+    check(first == second, "an EQ bounced twice is the same file twice");
+  }
+
+  // What a window shows, drawn as things changed, is what drawing all of it
+  // now would show.
+  {
+    using namespace sonore::gfx;
+    struct Fill : Widget {
+      Colour colour;
+      int again = 0; // frames still to ask for, from inside paint()
+      explicit Fill(Colour c) : colour(c) {}
+      void paint(Graphics& g) override {
+        g.fillAll(colour);
+        if (again > 0) --again, repaint();
+      }
+    };
+    Fill root(Colour(10, 10, 10)), below(Colour(200, 0, 0)), above(Colour(0, 200, 0));
+    root.addChild(&below);
+    root.addChild(&above);
+    root.setBounds({0, 0, 80, 40});
+    below.setBounds({0, 0, 40, 40});
+    above.setBounds({0, 0, 40, 40});
+    Backing window;
+    window.setContent(&root);
+    window.setDeviceSize(80, 40);
+    window.render();
+    root.moveChildToBack(&above);
+    window.render();
+    check(window.bitmap().pixelAt(20, 20).r == 200, "a component sent to the back shows what it covered");
+    below.again = 3;
+    below.repaint();
+    int frames = 0;
+    while (frames < 20 && !window.render().empty()) ++frames;
+    check(frames == 4 && below.again == 0, "one that asks for its next frame while it paints gets it");
+    window.setContent(nullptr);
+  }
+  {
+    sonore::gfx::RangeSlider range;
+    range.setBounds({0.0f, 0.0f, 212.0f, 24.0f});
+    range.setRange(0.25f, 0.75f);
+    sonore::gfx::MouseEvent e;
+    e.position = {6.0f + 0.25f * 200.0f + 4.0f, 12.0f}; // four pixels off the low thumb's middle
+    range.mouseDown(e);
+    const bool stayed = range.lowValue() == 0.25f && range.highValue() == 0.75f;
+    e.position.x += 20.0f;
+    range.mouseDrag(e);
+    range.mouseUp(e);
+    check(stayed && std::fabs(range.lowValue() - 0.35f) < 1e-4f,
+          "a range's thumb goes as far as the pointer does, and not to it");
+  }
+
+  // A click in any block of a screen frame, and a level that stands still.
+  {
+    MeterState m;
+    for (int block = 0; block < 10; ++block) m.push(block == 3 ? 1.0f : 0.1f, 0.05f);
+    m.tick(1.0 / 30.0);
+    check(m.level() == 1.0f, "a click shows, whichever block of the frame it was in");
+    m.push(0.1f, 0.05f);
+    bool steady = true;
+    for (int i = 0; i < 220; ++i) {
+      m.tick(1.0 / 30.0);
+      steady = steady && (i < 200 || m.level() == 0.1f);
+    }
+    check(steady, "...once, and then what there is now does not flicker");
+    m.push(1.0f, 0.5f);
+    m.push(0.0f, 0.0f);
+    m.tick(10.0);
+    check(m.level() < 1e-3f, "...and an editor shown again after ten seconds of silence shows silence");
+  }
+
+  {
+    NoteState notes;
+    MidiBuffer midi;
+    notes.noteOn(63);
+    midi.addEvent(MidiMessage::controlChange(0, 126, 1), 0);
+    trackNotes(notes, midi);
+    check(!notes.isDown(63), "a change to mono is all notes off, on the drawn keyboard too");
+  }
+
+  // The same tone in one speaker at a time. '-' is not heard, 's' is a surround.
+  {
+    static LoudnessMeter<8> meter;
+    const char* const layouts[] = {".", "..", "...", "....", "...ss", "...-ss", "...-ss.", "...-..ss"};
+    bool right = true;
+    for (int channels = 1; channels <= 8; ++channels)
+      for (int c = 0; c < channels; ++c) {
+        ProcessSpec spec;
+        spec.sampleRate = 48000.0;
+        spec.numChannels = (uint32_t) channels;
+        meter.prepare(spec);
+        for (int i = 0; i < 48000; ++i) {
+          float frame[8] = {};
+          frame[c] = (float) std::sin(2.0 * kTestPi * 997.0 * i / 48000.0);
+          meter.process(frame);
+        }
+        const char kind = layouts[channels - 1][c];
+        const float want = kind == '-' ? -100.0f : kind == 's' ? -3.01f + 1.49f : -3.01f;
+        right = right && std::fabs(meter.integrated() - want) < 0.1f;
+      }
+    check(right, "loudness has the surrounds 1.5 dB up and no LFE in it, from mono to 7.1");
+  }
+
+  {
+    const uint8_t bare[4] = {'/', 'g', 'o', 0};
+    std::vector<osc::Message> list;
+    check(osc::decodePacket(bare, 4, &list) && list.size() == 1 && list[0].address == "/go" &&
+              list[0].arguments.empty(),
+          "an OSC address with nothing after it is a message");
+  }
+
+  // The shapes the Guitarix bundles use, and SPARQL's.
+  {
+    turtle::Document doc;
+    const std::string ui = "http://example.org/ui#";
+    check(turtle::parse("@prefix ui: <http://example.org/ui#> .\n"
+                        "ui:x ui:data ui::idle ; ui:file ui:a\\,b\\.\\. .\n", "", &doc) &&
+              doc.object(ui + "x", ui + "data") == ui + ":idle" && doc.object(ui + "x", ui + "file") == ui + "a,b..",
+          "a name in Turtle may have a second colon in it, and what a backslash lets in");
+    turtle::Document sparql;
+    check(turtle::parse("PREFIX ex: <http://example.org/>\nbase <http://example.com/>\n"
+                        "ex:a ex:b 1 .\n@prefix prefix: <http://example.net/> .\nprefix:a prefix:b <c> .\n"
+                        "@prefix a: <http://example.net/a/> . a:x a:b 2 .", "", &sparql) &&
+              sparql.object("http://example.org/a", "http://example.org/b") == "1" &&
+              sparql.object("http://example.net/a", "http://example.net/b") == "http://example.com/c" &&
+              sparql.object("http://example.net/a/x", "http://example.net/a/b") == "2",
+          "...PREFIX and BASE are written both ways, and a prefix may be called prefix, or a");
+  }
+
+  {
+    // A stored entry of nothing called "a", and a comment that looks like an end.
+    std::vector<uint8_t> zip = {'P','K',3,4,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,'a'};
+    const size_t directory = zip.size();
+    const uint8_t entry[47] = {'P','K',1,2,20,0,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+    zip.insert(zip.end(), entry, entry + 46);
+    zip.push_back('a');
+    const uint8_t end[22] = {'P','K',5,6,0,0,0,0,1,0,1,0,47,0,0,0,(uint8_t) directory,0,0,0,40,0};
+    zip.insert(zip.end(), end, end + 22);
+    zip.insert(zip.end(), {'s','e','e',' ','P','K',5,6});
+    zip.resize(directory + 47 + 22 + 40, 0);
+    ZipFile file;
+    check(file.openFromMemory(zip.data(), zip.size()) && file.numEntries() == 1 && file.entry(0).name == "a",
+          "a zip whose comment looks like the end of one opens");
+    check(!ZipFile::isSafeEntryName("a/.. ") && !ZipFile::isSafeEntryName(".. ./b") &&
+              ZipFile::isSafeEntryName("a/..b") && ZipFile::isSafeEntryName("a/.hidden"),
+          "\"..\" with what Windows drops after it is still \"..\"");
+  }
+
+  {
+    int fired = 0;
+    MultiTimer timers;
+    timers.onTimer = [&](int) { ++fired; };
+    timers.startTimer(1, std::nan(""));
+    timers.advance(33.0);
+    check(fired == 0 && !timers.isTimerRunning(1), "a timer whose interval is not a number does not run");
+  }
+  check(Resampler::outputLength(1000, std::nan("")) == 0 && Resampler::outputLength(1000, HUGE_VAL) == 0,
+        "a ratio that is not a number has no length");
+  {
+    FirFilter fir;
+    check(fir.designLowpassToSpec(1000.0f, 48000.0f, 1e-30f, 80.0f) == 0,
+          "a transition of nothing at all is refused, however many taps it would take");
+    const ParamInfo db = {"out", "Output", "dB", -24.0f, 12.0f, 3.0f, 0};
+    check(toNormalisedValue(db, std::nan("")) == toNormalisedValue(db, 3.0),
+          "a plain value that is not a number is where the default is");
+    char text[32];
+    formatParamValue(db, -0.0004f, text, sizeof(text));
+    check(std::strcmp(text, "0.000 dB") == 0, "what rounds to nothing has no sign");
+  }
+
+  // The same grain, from the start of the buffer and from far into it.
+  {
+    const auto grain = [](float position) {
+      auto engine = std::make_unique<GrainEngine<1, 192000>>();
+      engine->setSampleRate(48000.0f);
+      std::vector<float> tone(192000);
+      for (size_t i = 0; i < tone.size(); ++i) tone[i] = std::sin(6.2831853f * (float) (i % 48) * 5.0f / 48.0f);
+      engine->load(tone.data(), tone.size());
+      GrainEngine<1, 192000>::Parameters p;
+      p.position = position;
+      p.density = 1000.0f;
+      p.jitter = p.spread = 0.0f;
+      p.pitch = 1.3f;
+      engine->setParameters(p);
+      std::vector<float> out(3000);
+      float right;
+      for (float& v : out) engine->render(v, right);
+      return out;
+    };
+    const std::vector<float> early = grain(0.0f), late = grain(0.75f);
+    float worst = 0.0f;
+    for (size_t i = 0; i < early.size(); ++i) worst = std::fmax(worst, std::fabs(early[i] - late[i]));
+    checkNear((double) worst, 0.0, 1e-5, "a grain is as clean from the end of the buffer as from the start");
+  }
+
+  // How long a reverb rings, against how long it told the host it would.
+  {
+    ProcessSpec spec;
+    spec.sampleRate = 44100.0;
+    spec.numChannels = 2;
+    Random rng(11);
+    const auto overrun = [&](auto& e, bool noise) {
+      const int in = noise ? 44100 : 1, tail = e.tailSamples();
+      std::vector<float> level((size_t) (in + tail * 2 + 44100));
+      float peak = 0.0f;
+      for (size_t i = 0; i < level.size(); ++i) {
+        float l = (int) i >= in ? 0.0f : (noise ? 2.0f * rng.nextFloat() - 1.0f : 1.0f), r = l;
+        e.process(l, r);
+        level[i] = (std::max)(std::fabs(l), std::fabs(r));
+        peak = (std::max)(peak, level[i]);
+      }
+      size_t last = level.size();
+      while (last > 0 && level[last - 1] <= peak * 1e-4f) --last;
+      return ((double) last - in) / tail;
+    };
+    double worst[3] = {};
+    for (int k = 0; k < 10; ++k) {
+      const bool noise = (k & 1) != 0;
+      {
+        auto e = std::make_unique<StereoDelay<>>();
+        StereoDelay<>::Parameters p;
+        p.timeMs = 50.0f + 25.0f * (float) k;
+        p.feedback = k < 2 ? 0.02f : 0.06f * (float) k;
+        p.modDepthMs = k == 5 ? 20.0f : 0.0f;
+        p.dampingHz = 12000.0f;
+        p.lowCutHz = 40.0f;
+        p.mix = 1.0f;
+        e->setParameters(p);
+        e->prepare(spec);
+        worst[0] = (std::max)(worst[0], overrun(*e, noise));
+      }
+      {
+        auto e = std::make_unique<SpringReverb<>>();
+        SpringReverb<>::Parameters p;
+        p.decay = 0.2f * (float) (k + 1);
+        p.tension = 1.0f - 0.1f * (float) k;
+        p.damping = 0.08f * (float) k;
+        p.size = 0.1f * (float) k;
+        p.resonanceDb = 12.0f - (float) k;
+        p.mix = 1.0f;
+        e->setParameters(p);
+        e->prepare(spec);
+        worst[1] = (std::max)(worst[1], overrun(*e, noise));
+      }
+      {
+        auto e = std::make_unique<PlateReverb>();
+        PlateReverb::Parameters p;
+        p.decay = 0.08f * (float) k;
+        p.dampingHz = 18000.0f;
+        p.mix = 1.0f;
+        e->setParameters(p);
+        e->prepare(spec);
+        worst[2] = (std::max)(worst[2], overrun(*e, noise));
+      }
+    }
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "a delay, a spring and a plate are over when they said (%.2f, %.2f, %.2f)",
+                  worst[0], worst[1], worst[2]);
+    check(worst[0] <= 1.0 && worst[1] <= 1.0 && worst[2] <= 1.0, msg);
+  }
+
+  // A sweep as fast as the audio it moves put energy into its own feedback.
+  {
+    double left = 0.0;
+    for (float sr : {8000.0f, 48000.0f})
+      for (float feedback : {0.95f, -0.95f}) {
+        Flanger fl;
+        fl.prepare(ProcessSpec{sr, 128, 2});
+        fl.setRate(0.7f);
+        fl.setDepth(10.0f);
+        fl.setMinimumDelay(1.0f);
+        fl.setFeedback(feedback);
+        uint32_t seed = 1;
+        for (int i = 0; i < (int) sr * 5; ++i) {
+          seed = seed * 1664525u + 1013904223u;
+          if (i == (int) (0.31f * sr)) fl.setRate(1e6f);
+          float a = i < (int) sr ? 0.25f * (float) (int32_t) seed / 2147483648.0f : 0.0f, b = a;
+          fl.process(a, b);
+          if (i > (int) sr * 4) left = std::fmax(left, std::isfinite(a) ? std::fabs((double) a) : 1e30);
+        }
+      }
+    check(left < 1e-2, "a flanger at any rate at all dies away when the sound stops");
+  }
+}
+
 /** Files with one thing wrong in the header. Every one of these took the process
  *  with it, or wrote or read where it had no business to. */
 static void testDamagedOgg() {
@@ -42786,6 +43186,7 @@ int main() {
   testExportOverAnother();
   testFilesOutOfOrder();
   testHeardAndMended();
+  testSaidAndMeasured();
   testGlyphParts();
   testGfxTextSelection();
   testListsShowWhatIsSelected();

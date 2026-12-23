@@ -136,6 +136,7 @@ Numerics
 
 - fastSin and fastCos now meet their stated accuracy (worst error 6.9e-3, now 1.8e-7), as does fastLog (fastGainToDb was up to 0.66 dB off). (f566ae4)
 - Every SIMD backend now sums vector lanes in the same order and handles NaN in min and max the same way. Scalar, wasm and 32-bit NEON results move in their last bits to match SSE. (b5b70db, 4c80591)
+- `Phaser` above 100 Hz, and `Chorus` and `Flanger` above a sixteenth of the sample rate, sweep at that limit instead (see Fixed).
 
 #### Sessions and state
 
@@ -521,6 +522,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Formats and wrappers (all formats)
 
+- A web page's knob works in a host that has set a comma locale, a German, French or Spanish one. The number in the page's message was read with the C library's own point, so 0.73 was 0, and every knob turned on the page went to a whole number.
+- An editor's meter shows a click in any block. It read the last block before each screen frame, one in ten at a small buffer, and at a level that stood still it flickered by half a decibel. The keyboard drawn from the MIDI is cleared by a change to omni, mono or poly, which are all notes off too.
 - Bypass pressed while the DSP is in the middle of a block, which a VST3 host's main thread can do, waits for the next. The fade began there and then, into a ring no input had been put in: up to a block of whatever it last held was mixed in.
 - A note struck a hair over full velocity (1.01, by a host's own arithmetic) is played at full velocity. It wrapped round to a velocity of none, which is a note-off.
 - A factory preset never writes past the parameter arrays. A release build loads a descriptor that declares more parameters than `SONORE_NUM_PARAMS`, and loading any of its presets overflowed a stack array: in CLAP's preset discovery and the preset bar, in all three VST3 program-change paths, and in AU's preset paths. All of them go through the bounded `clapwrap::factoryPresetValues`, which refuses such a preset as a stale one is refused. (4272168, ad64150)
@@ -553,6 +556,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### VST3
 
+- On a Mac an editor stays its size in a host that sends a content scale: windows there are in points, and the factor made it twice as large. The call is refused. So is `set_scale` in CLAP.
+- A value typed for a MIDI controller or a note expression is read with a point or a comma, whatever the host's locale, and shown with a point. Text with no number in it is refused for a note expression too.
 - When more than 128 notes with ids sound at once, the oldest is the one no longer known by its id. It was the newest but one, so per-note expression stopped reaching a note a moment after it was struck. The ids are forgotten when the host stops the plugin, with the notes.
 - Text with no number in it, typed for a MIDI controller, is refused. It was taken as 0.
 - A controller, pitch bend or pressure point that is not a number is passed over. It was clamped, which keeps it, and converted, which is undefined: the wheel went all the way down.
@@ -593,6 +598,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### LV2
 
+- On a Mac an LV2 plugin exports its entry points and nothing else. Some fifty of libc++'s templates went with them, for another plugin in the host to be resolved against.
 - The interface offers `ui:resize`, so a host whose plugin window is dragged larger (REAPER, Ardour, jalv) can resize the page, within the plugin's editor limits; it stayed the size it opened at. The SDK's LV2 host offers the feature to the interfaces it loads and resizes them. (ac72723)
 - Round 31:
   - Parameter group and aux bus names are escaped in the TTL; a quote or a backslash made the file unparseable and the plugin vanished from hosts. (08d8119)
@@ -669,6 +675,14 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### DSP
 
+- `PlateReverb`, `SpringReverb` and `StereoDelay` tell the host a tail as long as the one they have. A plate with a decay of 0 gave a quarter of it, a spring up to 30 % less and a delay one repeat less, and an export ends where the tail was said to.
+- `LoudnessMeter` knows every layout from mono to 7.1: no LFE, the surrounds 1.5 dB up. It knew 5.1, so a 7.1 mix was measured with its LFE in it and a 5.0 one with its surrounds down.
+- `GrainEngine`: a pitched grain from far into a long buffer is as clean as one from its start; it was read to a sixty-fourth of a sample, which hissed.
+- `Chorus` and `Flanger` hold their rate to a sixteenth of the sample rate, 3 kHz at 48. Swept faster than that with the feedback up, a flanger ran away.
+- `Phaser` holds its rate to 100 Hz, or a 250th of the sample rate where that is less. Swept faster with the feedback up it ran away to infinity. Its stages stop at 0.45 of the sample rate too, which under 23 kHz is where the sweep is cut: at 8 kHz it ran away from 20 Hz on.
+- A value that is not a finite number is no longer for ever. A makeup gain that was NaN for one block silenced `OptoCompressor` and `VcaCompressor` until they were reset, as any `Glide` did; so did a gain of 1e38 dB `ParametricEq`, a NaN rate `Decimator`, one bad modulator sample `FmOperator` and an infinite target `LogSmooth`.
+- `ParametricEq::reset()` lands its glides, as every other effect's does. A band set before a render swept in at the start of the first and not of the second, and the two did not null.
+- `Resampler::outputLength()` and `FirFilter::designLowpassToSpec()` answer 0 for a ratio or a transition no size can hold; the conversion was undefined.
 - A coil of 0 H in `NodalCircuit` is a wire, a FIR designed at a cutoff that is not a number is a filter, `EarlyReflections` with a position that is not a number is silent, and `sampleAt()` reads nowhere as silence and past 2^31 on Windows. Each gave NaN.
 - `SyncedLfo` with a cycle shorter than a sample stays in its range, and `nextPhase()` never answers 1.
 - `WaveformPeaks` and `AudioScopeBuffer` draw a sample that is not a number as silence; it was written into the JSON a page has to parse.
@@ -826,6 +840,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### MIDI and OSC
 
+- An OSC message that is an address and nothing else, as some older senders write one with no arguments, is received.
 - Round 30, MIDI 2.0 and SysEx:
   - `Sysex7Assembler` never makes a malformed packet part of a message. A packet with a reserved status (4-F) was taken as a continue and its bytes added to the open message; one claiming more than six bytes was skipped, and the end packet closed the message over the hole. Reserved statuses are ignored, as `Sysex8Assembler` does, and an over-long packet abandons the open message and counts it in `dropped()`. (f8aa74d)
   - On Windows, a SysEx the driver saw cut short (a status byte before its F7, a cable pulled mid-dump) no longer costs the input a buffer. The callback handled only MIM_LONGDATA, so a MIM_LONGERROR buffer was never handed back; after two, the input received no SysEx at all, MIDI-CI included, until it was reopened. (164a07e)
@@ -860,6 +875,9 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Settings, logging, threads
 
+- `UndoHistory`: an edit made straight after an undo or a redo is a step of its own. With a merge window it could join the step before, and undoing it took the older edit away too.
+- `formatShortDuration()` never says "1000.0 ms", nor `describeAge()` "60 minutes ago". A `MultiTimer` interval that is not a number stops the timer; it fired on every tick.
+- `ZipFile` opens an archive whose comment holds the four bytes that end one, and `isSafeEntryName()` refuses ".. " and ".. .", which Windows takes for "..".
 - Round 29, core utilities:
   - A `ChangeBroadcaster` or a `MultiTimer` may be deleted from inside its own callback. Both kept reading their own members afterwards, a use-after-free under ASan. (0a487fe, 3d59381)
   - A stream skip by a size near INT64_MAX lands at the end instead of wrapping to the start, so a reader walking chunks past a bad header no longer loops for ever. `FileInputStream` too. (e4f4820)
@@ -889,6 +907,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- A component sent to the back with `moveChildToBack()` is redrawn, and so is what it had covered. A resize corner and a range slider are drawn as held when they are pressed, and a component that asks for its next frame while it paints gets one.
+- A `RangeSlider` thumb taken hold of off its middle stays where it is until it is moved; it jumped to the pointer.
 - An editor window may be closed, or the plugin's whole editor destroyed, by anything it is told: a click, a key, a drop, its own `onTick`, a menu's choice. The router was freed in the middle of the call that did it, on every platform. A `PopupWindow` may show the next menu, or be destroyed, from `onChosen`.
 - Linux: a text field in an editor inside a host can be typed in. The window was never given the keyboard, so a click brought a caret and every key went to the host. It is taken while there is a caret and given back after.
 - Linux: a host that destroys its window before closing the editor in it does not end the process, and an editor opened in a window that is already gone fails to open.
@@ -1051,6 +1071,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Host (`host.h`, graph, plugin cache)
 
+- LV2 plugins have their own ranges, defaults and presets in a program that has set a comma locale: 0.5 was read as 0.
+- LV2 bundles whose Turtle has names like `ui::idle` or `ui:a\,b`, or `PREFIX` and `BASE` without the `@`, can be hosted. All 72 Guitarix bundles were refused for the first.
 - A hosted VST3 plugin hears each controller, wheel and pressure message where it was played. They all went at the start of the block, so a pedal lifted late in a block let go of a note struck before it was lifted, and one song was another performance at another block size.
 - An LV2 plugin that reports a latency starts from rest. The silent sample run in `prepare()` to learn the latency left its filters and smoothers one sample along, so the first time through a project was not the second.
 - `HostedPlugin::setEditorSize()` lets the caller resize a plugin's editor -- its window dragged larger -- through each format's own way: CLAP's `can_resize`/`adjust_size`/`set_size`, VST3's `canResize`/`checkSizeConstraint`/`onSize`, LV2's `ui:resize`. A host could only follow an editor's own resizing before. It is a virtual with a default that answers false, so a `HostedPlugin` written outside the SDK still compiles. (1f7d244, ac72723)

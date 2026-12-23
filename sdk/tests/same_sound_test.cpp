@@ -12,6 +12,7 @@
 //
 //   same_sound_test <the plugin> [the plugin in another format ...]
 #include <algorithm>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -223,6 +224,35 @@ int main(int argc, char** argv) {
     if (found.empty()) continue;
     const host::PluginDescription& d = found[0];
     std::printf("-- %s, %s --\n", d.name.c_str(), d.format.c_str());
+
+    // What it says about itself, in a host that writes its numbers with a comma.
+    {
+      const std::string locale = std::setlocale(LC_NUMERIC, nullptr);
+      const auto described = [&] {
+        std::vector<std::string> said;
+        const std::vector<host::PluginDescription> again = host::describeFile(argv[file]);
+        const std::unique_ptr<host::HostedPlugin> p = again.empty() ? nullptr : open(again[0], 512);
+        for (int i = 0; p && i < p->numParameters(); ++i) {
+          const host::HostedParam& it = p->parameter(i);
+          const double middle = it.minValue + 0.37 * (it.maxValue - it.minValue);
+          said.push_back(it.name + " " + std::to_string((long long) std::llround(it.minValue * 1e5)) + " " +
+                         std::to_string((long long) std::llround(it.maxValue * 1e5)) + " " +
+                         std::to_string((long long) std::llround(it.defaultValue * 1e5)) + " " +
+                         p->parameterText(i, middle));
+        }
+        return said;
+      };
+      const std::vector<std::string> here = described();
+      if (std::setlocale(LC_NUMERIC, "de-DE") || std::setlocale(LC_NUMERIC, "de_DE.UTF-8")) {
+        const std::vector<std::string> there = described();
+        std::setlocale(LC_NUMERIC, locale.c_str());
+        check(!here.empty() && here == there, "its ranges and defaults are the same in a German host");
+        for (size_t i = 0; i < here.size() && i < there.size(); ++i)
+          if (here[i] != there[i]) std::printf("       %s is %s there\n", here[i].c_str(), there[i].c_str());
+      } else {
+        std::printf("  ---- no comma locale on this machine: the German host did not run ----\n");
+      }
+    }
 
     const Levels usual = levelsAt(d, kRate);
     for (const double rate : {44100.0, 96000.0, 192000.0}) {

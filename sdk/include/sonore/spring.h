@@ -175,15 +175,34 @@ public:
   /** One coil's transit time in samples (0 = left, 1 = right). */
   float transitSamples(int coil) const { return transit_[coil == 1 ? 1 : 0]; }
 
-  /** How long the tank rings, in samples, for the host's tail report: the
-   *  decay's time to `floorDb` (20 dB below the T60 by default) plus a whole
-   *  coil, capped at INT_MAX. */
+  /** How long the tank rings, in samples, for the host's tail report, capped
+   *  at INT_MAX: to `floorDb`, 20 dB below the T60 by default.
+   *
+   *  A trip is the coil AND what the sections hold back, which at the
+   *  transition frequency can be as long again, and it is the trips that lose
+   *  level: so the longest of them all, over the spectrum. Counted by the
+   *  decay alone it came out up to 30% short. */
   int tailSamples(float floorDb = -80.0f) const {
     // In double and capped, as the FDN's: a long enough decay ran the float
     // product past INT_MAX, which is undefined as an int.
     const double t60 = params_.decay > 0.05f ? (double) params_.decay : 0.05;
-    const double samples = t60 * (-floorDb / 60.0) * sr_ + MaxDelay;
-    return samples < 2147483647.0 ? (int) samples : 2147483647;
+    const double cutoff =
+        12000.0 * std::pow(1500.0 / 12000.0, (double) clampf(params_.damping, 0.0f, 1.0f));
+    const float centre = clampf(params_.transitionHz, 200.0f, sr_ * 0.4f);
+    // What the resonance lifts has further to fall.
+    const double fall = -(double) floorDb + clampf(params_.resonanceDb, 0.0f, 12.0f);
+    const double coil = transit_[0] > transit_[1] ? transit_[0] : transit_[1];
+    double longest = 0.0;
+    for (int i = -24; i <= 12; ++i) {
+      const float hz = centre * std::pow(2.0f, (float) i * 0.25f);
+      if (hz > sr_ * 0.45f) break;
+      const double trip = coil + chainGroupDelay(hz);
+      const double over = hz / cutoff;
+      const double lost = 60.0 * coil / (t60 * sr_) + 10.0 * std::log10(1.0 + over * over);
+      const double samples = (fall / lost + 1.0) * trip;
+      if (samples > longest) longest = samples;
+    }
+    return longest < 2147483646.0 ? (int) longest + 1 : 2147483647;
   }
 
   /** The chain's group delay at a frequency, in samples: what the

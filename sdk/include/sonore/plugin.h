@@ -278,6 +278,9 @@ inline float skewForCentre(float minValue, float maxValue, float centre) {
 inline double toNormalisedValue(const ParamInfo& p, double plain) {
   const double span = (double) p.maxValue - (double) p.minValue;
   if (span <= 0.0) return 0.0;
+  // A NaN passes both clamps below, and went to the host as one. Where the
+  // default is instead, which is what toPlainValue and clampToRange make of it.
+  if (!(plain == plain)) plain = (double) p.defaultValue;
   double n = (plain - (double) p.minValue) / span;
   if (n < 0.0) n = 0.0;
   if (n > 1.0) n = 1.0;
@@ -816,6 +819,9 @@ inline void formatParamValue(const ParamInfo& p, float value, char* out, size_t 
   char conversion[8];
   std::snprintf(conversion, sizeof(conversion), "%%.%df", decimals);
   numtext::format(number, sizeof(number), (double) v, conversion);
+  // What rounds to nothing has no sign: "-0.000 dB" is not a value.
+  if (number[0] == '-' && std::strspn(number + 1, "0.") == std::strlen(number + 1))
+    std::memmove(number, number + 1, std::strlen(number));
   if (p.unit && p.unit[0])
     std::snprintf(out, capacity, "%s %s", number, p.unit);
   else

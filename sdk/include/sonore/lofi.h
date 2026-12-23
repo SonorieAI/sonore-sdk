@@ -85,7 +85,7 @@ public:
   void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setRate(rateHz_); }
   /** The rate to hold at. At or above the host's rate this is transparent. */
   void setRate(float hz) {
-    rateHz_ = hz < 1.0f ? 1.0f : hz;
+    rateHz_ = hz > 1.0f ? hz : 1.0f; // and a NaN to 1: in the phase it held one sample for ever
     inc_ = rateHz_ / sr_;
     if (inc_ > 1.0f) inc_ = 1.0f;
   }

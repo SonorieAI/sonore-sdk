@@ -743,7 +743,13 @@ function(sonore_add_lv2 TARGET)
     PREFIX ""
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
-  if(UNIX AND NOT APPLE)
+  if(APPLE)
+    # The two it defines there, and no lv2ui_descriptor: there is no LV2
+    # window on a Mac, and a cross linker refuses a listed name that is not
+    # defined (see _sonore_plugin_exports). Without a list a Mac's LV2
+    # exported some fifty of libc++'s templates beside them.
+    _sonore_plugin_exports(${TARGET} clap_entry lv2_descriptor)
+  elseif(UNIX)
     target_link_options(${TARGET} PRIVATE -Wl,-Bsymbolic)
     _sonore_plugin_exports(${TARGET} clap_entry lv2_descriptor lv2ui_descriptor)
   endif()
