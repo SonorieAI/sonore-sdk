@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -337,6 +338,24 @@ int main(int argc, char** argv) {
   check(hookLoaded && dirtyOnce && cancelIgnored,
         "a file picked through the wrapper's loadFile hook loads, and marks the session changed once");
   check(demoShared, "two instances on the demo sample share one copy of its 52920 frames");
+  // A file this machine does not have: the demo plays, and the session keeps
+  // the file's name and note. Both were saved as the demo's, and a session
+  // opened once where the file is not had lost them.
+  {
+    std::unique_ptr<SonoreDsp> away(new SonoreDsp());
+    away->prepare(spec);
+    sonore::StateBag bag, out;
+    bag.setString("samplePath", "/not/here/piano.wav");
+    bag.setInt("rootNote", 64);
+    away->loadState(bag);
+    away->saveState(out);
+    check(out.getString("samplePath") == "/not/here/piano.wav" && out.getInt("rootNote", 0) == 64,
+          "a session whose file is missing still says which it was, and its note");
+    sonore::StateBag demo, cleared;
+    away->loadState(demo);
+    away->saveState(cleared);
+    check(cleared.getString("samplePath").empty(), "...and a session of the demo is the demo");
+  }
   if (failures == 0) std::printf("SONORE SAMPLER HANDOVER TEST PASSED\n");
   return failures == 0 ? 0 : 1;
 }

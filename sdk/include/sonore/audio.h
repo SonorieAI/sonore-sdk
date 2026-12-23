@@ -1470,62 +1470,81 @@ public:
             for (bool& key : held_[c]) key = false;
         continue;
       }
-      // A message on the MASTER channel belongs to every note in the zone, not
-      // to one of them. This is what a controller uses for a global bend or a
-      // whole-hand press, and it arrives on a channel with no note of its own
-      // -- so the old code, which looked up the note on this channel and gave
-      // up when it found nothing, discarded it.
-      if (lower_.isMaster(ch) || upper_.isMaster(ch)) {
-        const MpeZone& zone = lower_.isMaster(ch) ? lower_ : upper_;
-        NoteExpressionBuffer::Entry g;
-        g.samplePosition = ev.samplePosition;
-        if (!fillExpression(m, g, masterBendRange_)) continue;
-        for (int member = 0; member < 16; ++member) {
-          if (!zone.hasMember(member)) continue;
-          for (int key = 0; key < 128; ++key) {
-            if (!held_[member][key]) continue;
-            g.key = (int16_t) key;
-            g.channel = (int16_t) member;
-            // A zone bend moves each note from where its own bend has it:
-            // MPE ADDS the two. Sent as the zone's bend alone, it replaced
-            // the finger's -- a note slid up twelve semitones dropped to the
-            // master's one the moment the pitch wheel moved, and jumped back
-            // at the finger's next message.
-            if (g.expression == kExprTuning) g.value = tuningOf(member);
-            out.addEvent(g);
-          }
-        }
+      if (m.isController() && m.getControllerNumber() == 121) {
+        // Reset All Controllers: the channel's wheel centred and its
+        // pressure let go (RP-015), and every note it reaches told so. They
+        // were kept, and the next note on the channel started bent -- an MPE
+        // instrument played from a plain keyboard whose wheel was up when
+        // the DAW stopped, which is when it sends this.
+        bend_[ch] = 8192;
+        pressure_[ch] = -1; // none: a note started after it is not pressed
+        expressionFrom(MidiMessage::pitchBend(ch, 8192), ch, ev.samplePosition, out);
+        expressionFrom(MidiMessage::channelPressure(ch, 0), ch, ev.samplePosition, out);
         continue;
       }
-
-      NoteExpressionBuffer::Entry e;
-      e.channel = (int16_t) ch;
-      e.samplePosition = ev.samplePosition;
-      if (m.isPitchWheel()) {
-        e.expression = kExprTuning;
-        e.value = tuningOf(ch); // its own bend, and its zone's on top
-      } else if ((m.getRawStatus() & 0xf0) == 0xd0) { // channel pressure
-        e.expression = kExprPressure;
-        e.value = (float) m.getRawData1() / 127.0f;
-      } else if (m.isController() && m.getControllerNumber() == 74) {
-        e.expression = kExprBrightness;
-        e.value = (float) m.getControllerValue() / 127.0f;
-      } else {
-        continue;
-      }
-      // Every note on the channel. One slot per channel held only the LAST
-      // note-on: a plain keyboard's chord bent one note of three under the
-      // wheel, and once that key was let go the wheel bent nothing at all
-      // while the other two still sounded.
-      for (int key = 0; key < 128; ++key) {
-        if (!held_[ch][key]) continue;
-        e.key = (int16_t) key;
-        out.addEvent(e);
-      }
+      expressionFrom(m, ch, ev.samplePosition, out);
     }
   }
 
 private:
+  /** The expression message `m` on 0-based channel `ch` carries, to every
+   *  note it reaches: on a zone's master channel every note in the zone, on
+   *  any other channel every note held there. */
+  void expressionFrom(const MidiMessage& m, int ch, int samplePosition, NoteExpressionBuffer& out) const {
+    // A message on the MASTER channel belongs to every note in the zone, not
+    // to one of them. This is what a controller uses for a global bend or a
+    // whole-hand press, and it arrives on a channel with no note of its own
+    // -- so the old code, which looked up the note on this channel and gave
+    // up when it found nothing, discarded it.
+    if (lower_.isMaster(ch) || upper_.isMaster(ch)) {
+      const MpeZone& zone = lower_.isMaster(ch) ? lower_ : upper_;
+      NoteExpressionBuffer::Entry g;
+      g.samplePosition = samplePosition;
+      if (!fillExpression(m, g, masterBendRange_)) return;
+      for (int member = 0; member < 16; ++member) {
+        if (!zone.hasMember(member)) continue;
+        for (int key = 0; key < 128; ++key) {
+          if (!held_[member][key]) continue;
+          g.key = (int16_t) key;
+          g.channel = (int16_t) member;
+          // A zone bend moves each note from where its own bend has it:
+          // MPE ADDS the two. Sent as the zone's bend alone, it replaced
+          // the finger's -- a note slid up twelve semitones dropped to the
+          // master's one the moment the pitch wheel moved, and jumped back
+          // at the finger's next message.
+          if (g.expression == kExprTuning) g.value = tuningOf(member);
+          out.addEvent(g);
+        }
+      }
+      return;
+    }
+
+    NoteExpressionBuffer::Entry e;
+    e.channel = (int16_t) ch;
+    e.samplePosition = samplePosition;
+    if (m.isPitchWheel()) {
+      e.expression = kExprTuning;
+      e.value = tuningOf(ch); // its own bend, and its zone's on top
+    } else if ((m.getRawStatus() & 0xf0) == 0xd0) { // channel pressure
+      e.expression = kExprPressure;
+      e.value = (float) m.getRawData1() / 127.0f;
+    } else if (m.isController() && m.getControllerNumber() == 74) {
+      e.expression = kExprBrightness;
+      e.value = (float) m.getControllerValue() / 127.0f;
+    } else {
+      return;
+    }
+    // Every note on the channel. One slot per channel held only the LAST
+    // note-on: a plain keyboard's chord bent one note of three under the
+    // wheel, and once that key was let go the wheel bent nothing at all
+    // while the other two still sounded.
+    for (int key = 0; key < 128; ++key) {
+      if (!held_[ch][key]) continue;
+      e.key = (int16_t) key;
+      out.addEvent(e);
+    }
+  }
+
   /** Which keys sound on each channel, set by note-on and cleared by
    *  note-off. */
   bool held_[16][128] = {};

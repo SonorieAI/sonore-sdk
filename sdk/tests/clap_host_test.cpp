@@ -648,6 +648,14 @@ int main(int argc, char** argv) {
   // ── Activate + process ────────────────────────────────────────────────────
   const uint32_t blockSize = 128;
   const double sampleRate = 48000.0;
+  {
+    // Refused, and not carried into prepare(): see the VST3 test.
+    bool refused = true;
+    for (double rate : {0.0, -48000.0, std::numeric_limits<double>::infinity(), std::nan("")})
+      refused = refused && !plugin->activate(plugin, rate, 1, blockSize);
+    check(refused && !plugin->activate(plugin, sampleRate, 1, UINT32_MAX),
+          "a rate that is none is refused, and a block that fits in no memory");
+  }
   check(plugin->activate(plugin, sampleRate, 1, blockSize), "the plugin activates");
   check(plugin->start_processing(plugin), "processing starts");
 

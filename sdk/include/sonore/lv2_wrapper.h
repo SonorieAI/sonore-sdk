@@ -297,7 +297,9 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
     else if (std::strcmp(features[i]->URI, SONORE_LV2_LOG__log) == 0)
       log = (const Lv2Log*) features[i]->data;
   }
-  if (!map) return nullptr;
+  // A rate nothing can be prepared for (see clapwrap::canPrepareFor), and
+  // LV2 says no block size here: its slices are cut to 8192 frames.
+  if (!map || !clapwrap::canPrepareFor(sampleRate, 8192)) return nullptr;
 
   void* memory = std::malloc(sizeof(Plugin));
   if (!memory) return nullptr;
@@ -818,6 +820,20 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
           self->shared.midi.addEvent(MidiMessage(status, d1, d2), at);
         }
       }
+    });
+  }
+  // A key on the interface's own keyboard (lv2_ui.h's writeNote): on its atom
+  // port, because the MIDI input is the host's. Read here, before the audio,
+  // so it plays in this run, at the frame the host put it on; the rest of that
+  // port is answered after it.
+  if (self->uiControlIn && self->uiControlIn->atom.type == self->uridAtomSequence) {
+    forEachAtomEvent(self->uiControlIn, [self, sampleCount](const LV2_Atom_Event* ev) {
+      if (ev->body.type != self->uridMidiEvent || ev->body.size != 3) return;
+      const auto* bytes = (const uint8_t*) ev + sizeof(LV2_Atom_Event);
+      const int kind = bytes[0] & 0xf0;
+      if ((kind == 0x90 || kind == 0x80) && bytes[1] < 128 && bytes[2] < 128)
+        self->shared.midi.addEvent(MidiMessage(bytes[0], bytes[1], bytes[2]),
+                                   frameInRun(ev->time.frames, sampleCount));
     });
   }
 

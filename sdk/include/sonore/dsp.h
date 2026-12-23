@@ -3182,7 +3182,11 @@ private:
  *
  * The pedals are MIDI's, not any one synth's, and the numbers are easy to get
  * subtly wrong: CC 64 is down at 64 and above rather than at 127, and CC 123
- * is All Notes Off while CC 120 is All Sound Off. Written twice -- once in a
+ * is All Notes Off while CC 120 is All Sound Off. CC 121, Reset All
+ * Controllers, lets both pedals up (applyMidi() also centres the wheels), and
+ * the mode messages, CC 124 to 127, end every note as MIDI 1.0 says they do.
+ * A DAW sends 121 when it stops or loops; ignored, a pedal down at the stop
+ * held every note of the next pass. Written twice -- once in a
  * synth and once in a sampler -- those details drift apart, and the way that
  * shows up is one instrument in a project holding notes the other does not.
  *
@@ -3201,7 +3205,15 @@ inline bool applyPedals(VoiceManagerType& voices, const MidiMessage& m) {
       voices.allSoundOff();
       return true;
     case 123: // All Notes Off: released, tails and all
+    case 124: // ...and so are omni off, omni on, mono and poly (MIDI 1.0)
+    case 125:
+    case 126:
+    case 127:
       voices.allNotesOff();
+      return true;
+    case 121: // Reset All Controllers: the pedals up (RP-015)
+      voices.sustainPedal(false);
+      voices.sostenutoPedal(false);
       return true;
     default: return false;
   }
@@ -3221,8 +3233,18 @@ inline bool applyPedals(VoiceManagerType& voices, const MidiMessage& m) {
  */
 template <typename VoiceManagerType>
 inline bool applyMidi(VoiceManagerType& voices, const MidiMessage& m, int32_t noteId = -1) {
-  if (applyPedals(voices, m)) return true;
   const int channel = m.getChannel() - 1;
+  if (m.isController() && m.getControllerNumber() == 121) {
+    // Reset All Controllers, as RP-015 has it: the mod wheel down, and the
+    // channel's wheel centred and pressure let go, then the pedals up
+    // (applyPedals). A wheel left bent at a DAW's stop stayed bent.
+    voices.modWheel(0.0f);
+    if (!voices.isMpe()) {
+      voices.pitchBend(0.0f, channel);
+      voices.channelPressure(0.0f, channel);
+    }
+  }
+  if (applyPedals(voices, m)) return true;
   if (m.isNoteOn()) { // velocity 0 is a note-off, and isNoteOn() says so
     voices.noteOn(m.getNoteNumber(), m.getFloatVelocity(), channel, noteId);
     return true;

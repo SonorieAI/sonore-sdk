@@ -1119,15 +1119,19 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorSetupProcessing(
     void* self, Steinberg_Vst_ProcessSetup* setup) {
   if (!setup) return Steinberg_kInvalidArgument;
   Plugin* plugin = ownerOfProcessor(self);
+  // A host that does not know the block size says so with zero or less; one
+  // that names a rate or a block nothing can be prepared for is refused, and
+  // keeps what it had.
+  const Steinberg_int32 block = setup->maxSamplesPerBlock > 0 ? setup->maxSamplesPerBlock : 128;
+  if (!clapwrap::canPrepareFor(setup->sampleRate, (uint32_t) block))
+    return Steinberg_kInvalidArgument;
   plugin->sampleRate = setup->sampleRate;
-  plugin->maxBlock = setup->maxSamplesPerBlock;
+  plugin->maxBlock = block;
   // VST3 says which kind of render this is here rather than through an
   // extension. kPrefetch is disk streaming ahead of playback -- still driven
   // by a clock, so it counts as real time; only kOffline is a bounce.
   plugin->shared.offline = setup->processMode == Steinberg_Vst_ProcessModes_kOffline;
-  plugin->shared.maxFrames = (uint32_t) (setup->maxSamplesPerBlock > 0
-                                             ? setup->maxSamplesPerBlock
-                                             : 128);
+  plugin->shared.maxFrames = (uint32_t) block;
   return Steinberg_kResultOk;
 }
 
@@ -1360,10 +1364,35 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
   if (data->inputParameterChanges) {
     auto* changes = data->inputParameterChanges;
     const Steinberg_int32 count = changes->lpVtbl->getParameterCount(changes);
+    // A program first, whatever its place in the list: it sets every
+    // parameter, and a knob the host sent in the same block -- automation
+    // at the top of a song, a control turned as a preset loads -- was said
+    // in so many words. Listed before it, the knob was overwritten, and a
+    // flat automation lane sends nothing again to put it back.
+    if (hasPrograms()) {
+      for (Steinberg_int32 i = 0; i < count; ++i) {
+        auto* queue = changes->lpVtbl->getParameterData(changes, i);
+        if (!queue || queue->lpVtbl->getParameterId(queue) != kProgramParamId) continue;
+        const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
+        Steinberg_int32 offset = 0;
+        Steinberg_Vst_ParamValue value = 0.0;
+        if (points <= 0 || queue->lpVtbl->getPoint(queue, points - 1, &offset, &value) != Steinberg_kResultOk)
+          continue;
+        if (value != value) continue; // not a position: whatever it was stays
+        const int index = programIndexFromNormalised(value);
+        plugin->setCurrentProgram((Steinberg_int32) index);
+        float presetValues[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+        // Bounded by the array, not only by the descriptor: see
+        // clapwrap::factoryPresetValues.
+        if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS))
+          for (int p = 0; p < kDesc.numParams; ++p) plugin->shared.params[p] = presetValues[p];
+      }
+    }
     for (Steinberg_int32 i = 0; i < count; ++i) {
       auto* queue = changes->lpVtbl->getParameterData(changes, i);
       if (!queue) continue;
       const Steinberg_Vst_ParamID id = queue->lpVtbl->getParameterId(queue);
+      if (hasPrograms() && id == kProgramParamId) continue; // above
       const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
       if (points <= 0) continue;
       int channel = 0, cc = 0;
@@ -1402,16 +1431,6 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       if (queue->lpVtbl->getPoint(queue, points - 1, &offset, &value) != Steinberg_kResultOk)
         continue;
       if (value != value) continue; // not a position: whatever it was stays
-      if (hasPrograms() && id == kProgramParamId) {
-        const int index = programIndexFromNormalised(value);
-        plugin->setCurrentProgram((Steinberg_int32) index);
-        float presetValues[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
-        // Bounded by the array, not only by the descriptor: see
-        // clapwrap::factoryPresetValues.
-        if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS))
-          for (int p = 0; p < kDesc.numParams; ++p) plugin->shared.params[p] = presetValues[p];
-        continue;
-      }
       if (id == kBypassParamId) {
         if (hasBypassParam()) plugin->shared.bypass.engaged = value >= 0.5;
       } else if (id < (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) {
@@ -1428,7 +1447,13 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       Steinberg_Vst_Event e{};
       if (events->lpVtbl->getEvent(events, i, &e) != Steinberg_kResultOk) continue;
       const int offset = offsetInBlock(e.sampleOffset, frames);
-      if (e.type == Steinberg_Vst_Event_EventTypes_kNoteOnEvent) {
+      if (e.type == Steinberg_Vst_Event_EventTypes_kNoteOnEvent &&
+          (e.Steinberg_Vst_Event_noteOn.pitch < 0 || e.Steinberg_Vst_Event_noteOn.pitch > 127)) {
+        // A key no keyboard has. MIDI keeps seven bits of it, so 300 played
+        // key 44 and -1 key 127: another key's note, which the note-off meant
+        // for this one would then never end.
+        continue;
+      } else if (e.type == Steinberg_Vst_Event_EventTypes_kNoteOnEvent) {
         const auto& on = e.Steinberg_Vst_Event_noteOn;
         const int vel = MidiMessage::velocityFrom(on.velocity, 1);
         plugin->shared.midi.addEvent(
@@ -1465,10 +1490,20 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
           plugin->shared.midi.addSysex(d.bytes, (size_t) d.size, offset);
       } else if (e.type == Steinberg_Vst_Event_EventTypes_kNoteOffEvent) {
         const auto& off = e.Steinberg_Vst_Event_noteOff;
-        plugin->shared.midi.addEvent(
-            MidiMessage::noteOff(off.channel < 0 ? 0 : off.channel, off.pitch,
-                                 MidiMessage::velocityFrom(off.velocity)),
-            offset);
+        // The note the host means, which a note-off can say by its id alone:
+        // a pitch of -1 was sent as key 127, and the note it ended rang on.
+        Steinberg_int16 key = off.pitch, channel = off.channel;
+        if (key < 0 || key > 127) {
+          Steinberg_int16 k = 0, ch = 0;
+          if (plugin->noteIds.find(off.noteId, &k, &ch)) {
+            key = k;
+            channel = ch;
+          }
+        }
+        if (key >= 0 && key <= 127)
+          plugin->shared.midi.addEvent(
+              MidiMessage::noteOff(channel < 0 ? 0 : channel, key, MidiMessage::velocityFrom(off.velocity)),
+              offset);
         plugin->noteIds.remove(off.noteId);
       } else if (e.type == Steinberg_Vst_Event_EventTypes_kPolyPressureEvent) {
         // Per-note pressure is a TYPED event in VST3, not raw MIDI. There was

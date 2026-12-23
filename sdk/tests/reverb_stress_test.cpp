@@ -143,6 +143,29 @@ int main(int argc, char** argv) {
   std::snprintf(line, sizeof(line), "an impulse only ever changed at a block boundary, never "
                 "under a running block (%ld jumps inside one)", midBlockJumps.load());
   check(midBlockJumps.load() == 0, line);
+
+  // ── A file this machine does not have ──
+  // The room plays, and the session keeps the file's name: it was saved as
+  // the room, and a session opened once where the file is not had lost it.
+  {
+    std::unique_ptr<SonoreDsp> away(new SonoreDsp());
+    away->prepare(spec);
+    sonore::StateBag bag, out, again;
+    bag.setString("impulsePath", "/not/here/hall.wav");
+    away->loadState(bag);
+    away->saveState(out);
+    check(out.getString("impulsePath") == "/not/here/hall.wav",
+          "a session whose file is missing still says which it was");
+    sonore::ProcessSpec other = spec;
+    other.sampleRate = 44100.0;
+    away->prepare(other);
+    away->saveState(again);
+    check(again.getString("impulsePath") == "/not/here/hall.wav", "...at another sample rate as well");
+    sonore::StateBag room, cleared;
+    away->loadState(room); // a session of the room itself
+    away->saveState(cleared);
+    check(cleared.getString("impulsePath").empty(), "...and a session of the room is the room");
+  }
   if (failures == 0) std::printf("SONORE REVERB HANDOVER TEST PASSED\n");
   return failures == 0 ? 0 : 1;
 }

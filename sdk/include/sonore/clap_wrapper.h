@@ -1968,6 +1968,16 @@ inline license::DemoClock* demoClockOf(Instance& inst) {
   return nullptr;
 #endif
 }
+
+/** Whether anything can be made ready for this. Every format took the rate
+ *  and the block as the host gave them: a rate that is no number tunes every
+ *  filter to one for good, an infinite one sizes a delay line past memory,
+ *  and buffers for four thousand million samples are a bad_alloc that no
+ *  host expects out of a C function -- the process ends. */
+inline bool canPrepareFor(double sampleRate, uint32_t maxFrames) {
+  return sampleRate >= 1.0 && sampleRate <= 1.0e7 && maxFrames <= (1u << 22);
+}
+
 /** Re-run prepare() with the settings the host ACTUALLY negotiated.
  *
  *  Worth having for a second reason: the reset path used to build a
@@ -3374,6 +3384,7 @@ inline void pluginDestroy(const clap_plugin_t* plugin) {
 
 inline bool pluginActivate(const clap_plugin_t* plugin, double sampleRate,
                            uint32_t /*minFrames*/, uint32_t maxFrames) {
+  if (!canPrepareFor(sampleRate, maxFrames)) return false; // and nothing changed
   Instance* inst = self(plugin);
   inst->sampleRate = sampleRate;
   inst->maxFrames = maxFrames;

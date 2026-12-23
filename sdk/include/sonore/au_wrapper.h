@@ -1127,7 +1127,8 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
       // A rate of zero is not a request, it is a missing answer -- and an AU
       // that stores one then reports it back describes a format no host can
       // render. Refuse it rather than carry it.
-      if (!(format->mSampleRate > 0.0)) return kAudioUnitErr_FormatNotSupported;
+      // An infinite one, or one past ten megahertz, sizes buffers past memory.
+      if (!clapwrap::canPrepareFor(format->mSampleRate, 1)) return kAudioUnitErr_FormatNotSupported;
       // While initialised, only the format the bus already has -- which is
       // no change, and AUBase accepts it: it compares before it asks whether
       // the format is writable. This refused it, so a host re-stating the
@@ -1165,7 +1166,8 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
 
     case kAudioUnitProperty_SampleRate:
       if (!inData || size < sizeof(Float64)) return kAudioUnitErr_InvalidPropertyValue;
-      if (!(*(const Float64*) inData > 0.0)) return kAudioUnitErr_InvalidPropertyValue;
+      if (!clapwrap::canPrepareFor(*(const Float64*) inData, 1))
+        return kAudioUnitErr_InvalidPropertyValue;
       // A NEW rate only while uninitialised, as the stream format above and
       // as AUBase answers it: prepare() ran at the old one. Taken while
       // initialised, the unit reported 96 kHz to a host rendering at 96 kHz
@@ -1188,6 +1190,10 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
       // again without uninitialising first.
       if (unit->initialised)
         return *(const UInt32*) inData == unit->maxFrames ? noErr : kAudioUnitErr_Initialized;
+      // A slice nothing can be prepared for: four thousand million frames of
+      // scratch is a bad_alloc out of AudioUnitInitialize, and the host dies.
+      if (!clapwrap::canPrepareFor(unit->sampleRate, *(const UInt32*) inData))
+        return kAudioUnitErr_InvalidPropertyValue;
       unit->maxFrames = *(const UInt32*) inData;
       // A property a host can SET is a property a host can be WATCHING, and an
       // editor sizing its meters to the block length has no other way to hear
@@ -1963,8 +1969,12 @@ inline OSStatus startNote(void* self, MusicDeviceInstrumentID, MusicDeviceGroupI
                           const MusicDeviceNoteParams* params) {
   auto* unit = unitOf(self);
   if (!params) return kAudioUnitErr_InvalidParameter;
+  // A key no keyboard has is refused: MIDI keeps seven bits of it, so 200
+  // played key 72, and NaN whatever the cast made of it. A velocity past 127
+  // is 127; masked, 300 played at 44.
+  if (!(params->mPitch >= 0.0f && params->mPitch < 128.0f)) return kAudioUnitErr_InvalidParameter;
   const int note = (int) params->mPitch;
-  int velocity = (int) params->mVelocity;
+  int velocity = params->mVelocity >= 127.0f ? 127 : (int) params->mVelocity;
   if (velocity < 1) velocity = 1;
   queueHostMidi(unit, MidiMessage::noteOn(0, note, velocity), offset);
   if (outNote) *outNote = (NoteInstanceID) note;
@@ -1973,6 +1983,7 @@ inline OSStatus startNote(void* self, MusicDeviceInstrumentID, MusicDeviceGroupI
 
 inline OSStatus stopNote(void* self, MusicDeviceGroupID, NoteInstanceID note, UInt32 offset) {
   auto* unit = unitOf(self);
+  if (note > 127) return kAudioUnitErr_InvalidParameter; // no key startNote gave out
   queueHostMidi(unit, MidiMessage::noteOff(0, (int) note), offset);
   return noErr;
 }

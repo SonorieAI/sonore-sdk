@@ -381,6 +381,13 @@ int main(int argc, char** argv) {
   if (!handle) return 1;
 
   const LV2_Feature* bare[] = {nullptr};
+  {
+    LV2_Handle none = nullptr;
+    for (double rate : {0.0, -48000.0, HUGE_VAL, std::nan("")})
+      if (!none) none = descriptor->instantiate(descriptor, rate, bundle.c_str(), features);
+    check(none == nullptr, "a rate that is none is refused");
+    if (none) descriptor->cleanup(none);
+  }
   LV2_Handle without = descriptor->instantiate(descriptor, 48000.0, bundle.c_str(), bare);
   check(without == nullptr, "…and refuses to instantiate without urid:map, as declared");
   if (without) descriptor->cleanup(without);
@@ -1500,6 +1507,40 @@ int main(int argc, char** argv) {
       check((words[2] & 1u) != 0u, "\u2026in the word that key belongs to");
       check(words[0] == 0u && words[1] == 0u && words[3] == 0u,
             "\u2026and no key outside it is lit");
+
+      // A key on the interface's own keyboard. It arrives on the interface's
+      // port and not on the MIDI input, which is the host's to connect, so the
+      // plugin has to listen there as well -- it did not, and an LV2
+      // instrument's on-screen keyboard played nothing. Key 101 is word 3's.
+      noteSeq->atom.size = (uint32_t) sizeof(LV2_Atom_Sequence_Body); // the host quiet now
+      const auto keyIsDown = [&](uint8_t status, uint8_t velocity) {
+        req->body.size = 3;
+        req->body.type = UridMap::mapCb(&urids, LV2_MIDI__MidiEvent);
+        auto* bytes = (uint8_t*) req + sizeof(LV2_Atom_Event);
+        bytes[0] = status;
+        bytes[1] = 101;
+        bytes[2] = velocity;
+        controlSeq->atom.size =
+            (uint32_t) (sizeof(LV2_Atom_Sequence_Body) + sizeof(LV2_Atom_Event) + 8);
+        notifySeq->atom.size = (uint32_t) sizeof(uiNotifyBuffer) - (uint32_t) sizeof(LV2_Atom);
+        descriptor->run(handle, kFrames);
+        controlSeq->atom.size = (uint32_t) sizeof(LV2_Atom_Sequence_Body);
+        bool down = false;
+        const auto* at = (const uint8_t*) &notifySeq->body;
+        for (uint32_t o = (uint32_t) sizeof(LV2_Atom_Sequence_Body);
+             o + sizeof(LV2_Atom_Event) <= notifySeq->atom.size;) {
+          const auto* ev = (const LV2_Atom_Event*) (at + o);
+          uint32_t w[4] = {0, 0, 0, 0};
+          if (ev->body.type == uridNotes && ev->body.size == sizeof(w)) {
+            std::memcpy(w, (const uint8_t*) ev + sizeof(LV2_Atom_Event), sizeof(w));
+            down = (w[3] >> (101 - 96)) & 1u;
+          }
+          o += (uint32_t) sizeof(LV2_Atom_Event) + ((ev->body.size + 7u) & ~7u);
+        }
+        return down;
+      };
+      check(keyIsDown(0x90, 100), "a key on the interface plays the instrument");
+      check(!keyIsDown(0x80, 0), "\u2026and lets go of it");
     }
   }
 

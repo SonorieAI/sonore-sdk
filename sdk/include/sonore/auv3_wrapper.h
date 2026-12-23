@@ -1376,7 +1376,11 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
   id out = busAt(unit->outputBusArray, 0);
   const uint32_t channels = busChannels(out);
   const double rate = busRate(out);
-  bool ok = rate > 0.0 && channels >= clapwrap::minMainChannels() && channels <= clapwrap::maxMainChannels();
+  const FrameCount frames = send<FrameCount>(self, "maximumFramesToRender");
+  // A rate or a slice nothing can be prepared for (clapwrap::canPrepareFor)
+  // is refused here, as a format is, and not thrown out of prepare().
+  bool ok = clapwrap::canPrepareFor(rate, (uint32_t) frames) &&
+            channels >= clapwrap::minMainChannels() && channels <= clapwrap::maxMainChannels();
   // In = out for an effect: the only configuration channelCapabilities offers.
   if (ok && !kDesc.isInstrument) ok = busChannels(busAt(unit->inputBusArray, 0)) == channels;
   if (!ok) {
@@ -1386,7 +1390,7 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
   }
   unit->chans = channels;
   unit->sampleRate = rate;
-  unit->maxFrames = send<FrameCount>(self, "maximumFramesToRender");
+  unit->maxFrames = frames;
   if (unit->maxFrames < 1) unit->maxFrames = 512;
 
   // The host's blocks, copied now: render may not ask the object for them.
@@ -1557,7 +1561,7 @@ inline BOOL auShouldChangeToFormat(id self, SEL, id format, id bus) {
   if (!unit || !format) return NO;
   const uint32_t channels = send<uint32_t>(format, "channelCount");
   const double rate = send<double>(format, "sampleRate");
-  if (rate <= 0.0) return NO;
+  if (!clapwrap::canPrepareFor(rate, 1)) return NO;
   for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
     if (bus == busAt(unit->outputBusArray, b + 1)) return channels == clapwrap::auxBusChannels(b) ? YES : NO;
   if (clapwrap::TakesSidechain<SonoreDsp>::value && bus == busAt(unit->inputBusArray, 1))

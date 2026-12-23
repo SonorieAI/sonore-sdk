@@ -75,6 +75,11 @@ struct SonoreDsp {
   // instance the memory whether or not the control is ever moved.
   sonore::DelayLine<48000> preDelayL, preDelayR;
   std::string impulsePath; // empty means the built-in room
+  // A file the session asked for that this machine does not have. The room
+  // plays instead, and the name is saved again: it was forgotten, and a
+  // session opened once on a laptop without the file had lost it for good
+  // when it went back to the studio.
+  std::string missingPath;
 
   double hostRate = 48000.0;
 
@@ -106,8 +111,12 @@ struct SonoreDsp {
     // the response is rebuilt whenever the session rate changes.
     if (spec.sampleRate != hostRate || impulseLength == 0) {
       hostRate = spec.sampleRate;
-      if (impulsePath.empty()) buildDemoImpulse(hostRate);
-      else if (!impulse.loadFromFile(impulsePath.c_str(), hostRate)) buildDemoImpulse(hostRate);
+      if (impulsePath.empty()) {
+        buildDemoImpulse(hostRate);
+      } else if (!impulse.loadFromFile(impulsePath.c_str(), hostRate)) {
+        missingPath = impulsePath; // gone since it was loaded
+        buildDemoImpulse(hostRate);
+      }
       loadInto(*room);
     }
     room->left.reset();
@@ -235,11 +244,18 @@ struct SonoreDsp {
     return (int) (maxPreDelay + played + 2 * RoomConvolver::latency());
   }
 
-  void saveState(sonore::StateBag& bag) const { bag.setString("impulsePath", impulsePath); }
+  void saveState(sonore::StateBag& bag) const {
+    bag.setString("impulsePath", impulsePath.empty() ? missingPath : impulsePath);
+  }
 
   void loadState(const sonore::StateBag& bag) {
     const std::string path = bag.getString("impulsePath", "");
-    if (path == impulsePath) return; // nothing changed; do not rebuild
+    if (!path.empty() && path == impulsePath) return; // nothing changed; do not rebuild
+    if (path.empty() && impulsePath.empty()) { // the room already
+      missingPath.clear();
+      return;
+    }
+    missingPath.clear();
     if (!path.empty() && impulse.loadFromFile(path.c_str(), hostRate)) {
       impulsePath = path;
       publishImpulse();
@@ -249,6 +265,7 @@ struct SonoreDsp {
     // room means the plugin still reverberates, which beats a bypass the user
     // cannot diagnose.
     buildDemoImpulse(hostRate);
+    missingPath = path;
     publishImpulse();
   }
 

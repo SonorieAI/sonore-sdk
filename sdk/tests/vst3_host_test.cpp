@@ -966,6 +966,27 @@ int main(int argc, char** argv) {
   setup.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
   setup.maxSamplesPerBlock = blockSize;
   setup.sampleRate = 48000.0;
+  {
+    // A rate that is none, and a block nothing has memory for: refused, not
+    // carried into prepare(), where one tunes every filter to NaN and the
+    // other throws out of setActive and ends the host.
+    bool refused = true;
+    for (double rate : {0.0, -48000.0, std::numeric_limits<double>::infinity(), std::nan("")}) {
+      Steinberg_Vst_ProcessSetup none = setup;
+      none.sampleRate = rate;
+      refused = refused &&
+                processor->lpVtbl->setupProcessing(processor, &none) != Steinberg_kResultOk;
+    }
+    Steinberg_Vst_ProcessSetup vast = setup;
+    vast.maxSamplesPerBlock = INT32_MAX;
+    check(refused && processor->lpVtbl->setupProcessing(processor, &vast) != Steinberg_kResultOk,
+          "a rate that is none is refused, and a block that fits in no memory");
+    vast.maxSamplesPerBlock = -1; // which is not four thousand million
+    check(processor->lpVtbl->setupProcessing(processor, &vast) == Steinberg_kResultOk &&
+              component->lpVtbl->setActive(component, 1) == Steinberg_kResultOk &&
+              component->lpVtbl->setActive(component, 0) == Steinberg_kResultOk,
+          "...and one that does not know gets some");
+  }
   check(processor->lpVtbl->setupProcessing(processor, &setup) == Steinberg_kResultOk,
         "processing is set up");
   check(component->lpVtbl->setActive(component, 1) == Steinberg_kResultOk,
@@ -1578,6 +1599,27 @@ int main(int argc, char** argv) {
           for (int k = 0; k < 128 && shown[k]; ++k) narrow.push_back((char) shown[k]);
           check(!narrow.empty() && narrow != "1", "…as a name rather than a number");
 
+          // A preset and a knob in the same block, the knob listed first. The
+          // knob was said in so many words and has to win: automation at the
+          // top of a song sends both, and a flat lane never sends its value
+          // again.
+          {
+            const double knob = 0.625;
+            queues.clear();
+            ValueQueue q;
+            q.lpVtbl = &g_vqVtbl;
+            q.id = 0;
+            q.value = knob;
+            queues.push_back(q);
+            q.id = programId;
+            q.value = 1.0;
+            queues.push_back(q);
+            processor->lpVtbl->process(processor, &data);
+            queues.clear();
+            checkNear(controller->lpVtbl->getParamNormalized(controller, 0), knob, 1e-6,
+                      "a knob moved in the same block as a preset keeps its value");
+          }
+
           controller->lpVtbl->setParamNormalized(controller, programId, 0.0);
         }
       }
@@ -1834,7 +1876,37 @@ int main(int argc, char** argv) {
         off2.Steinberg_Vst_Event_noteOff.pitch = 45;
         off2.Steinberg_Vst_Event_noteOff.noteId = kNoteId + 1;
         events.push_back(off2);
-        capture(oneSecond);
+        capture(oneSecond * 2);
+
+        // Two semitones up from its first sample, by a host that has a tuning.
+        Steinberg_Vst_Event tuned = again;
+        tuned.Steinberg_Vst_Event_noteOn.tuning = 200.0f;
+        events.push_back(tuned);
+        capture(oneSecond / 4);
+        capture(oneSecond / 4);
+        checkNear(pitchOf(captured) / (plain > 0.0 ? plain : 1.0), 1.1225, 0.02,
+                  "a note that is sent out of tune is played so");
+        // Ended by its id alone, as a host may: a pitch of -1 was sent on as
+        // key 127, and this note rang on.
+        off2.Steinberg_Vst_Event_noteOff.pitch = -1;
+        events.push_back(off2);
+        capture(oneSecond * 3);
+        const auto loudest = [&] {
+          float most = 0.0f;
+          for (size_t i = captured.size() - 4800; i < captured.size(); ++i)
+            most = (std::max)(most, std::fabs(captured[i]));
+          return most;
+        };
+        check(loudest() < 1e-3f, "and a note-off that has only its id ends it");
+        // Keys no keyboard has: MIDI kept seven bits of them, so 300 played
+        // key 44 and -1 key 127.
+        for (int pitch : {-1, 128, 300}) {
+          tuned.Steinberg_Vst_Event_noteOn.pitch = (Steinberg_int16) pitch;
+          events.push_back(tuned);
+        }
+        capture(oneSecond / 4);
+        check(loudest() < 1e-3f, "a key that no keyboard has is no other key's");
+        events.clear();
       }
       ne->lpVtbl->release(ne);
     }

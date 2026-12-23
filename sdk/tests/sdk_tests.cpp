@@ -1679,6 +1679,18 @@ static void testVoiceStealingAndPedals() {
     check(voices.voiceForNote(60) >= 0, "\u2026so the note it was holding kept sounding");
     check(!sonore::applyPedals(voices, sonore::MidiMessage::controlChange(1, 7, 100)),
           "a controller that is not a pedal is left for the plugin");
+    // Reset All Controllers, which a DAW sends at its stop: the pedal up, and
+    // what it was holding let go. It was ignored, and every note of the next
+    // pass was held.
+    check(sonore::applyPedals(voices, sonore::MidiMessage::controlChange(1, 121, 0)) &&
+              !voices.isSustainDown(),
+          "CC 121 lets the pedal up");
+    for (int i = 0; i < 200; ++i) voices.render();
+    check(voices.voiceForNote(60) < 0, "\u2026and the note it held ends");
+    voices.noteOn(62, 1.0f);
+    check(sonore::applyPedals(voices, sonore::MidiMessage::controlChange(1, 126, 1)), "CC 126 is taken");
+    for (int i = 0; i < 200; ++i) voices.render();
+    check(voices.voiceForNote(62) < 0, "\u2026and a mode message ends every note, as MIDI 1.0 says");
   }
 }
 
@@ -1887,6 +1899,11 @@ static void testVoiceManagerForSynths() {
     checkNear(voices.voice(0).wheel, 1.0, 1e-6, "the mod wheel reaches the voices");
     sonore::applyMidi(voices, sonore::MidiMessage::channelPressure(0, 127));
     checkNear(voices.voice(voices.voiceForNote(64)).pressure, 1.0, 1e-6, "channel pressure reaches the voices on the channel");
+    sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 16383));
+    check(sonore::applyMidi(voices, sonore::MidiMessage::controlChange(0, 121, 0)), "applyMidi takes CC 121");
+    const auto& reset = voices.voice(voices.voiceForNote(64));
+    check(reset.bend == 0.0f && reset.wheel == 0.0f && reset.pressure == 0.0f,
+          "\u2026and centres the wheel, lets the mod wheel and pressure go");
 
     voices.setMpe(true);
     check(!sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 0)),
@@ -2659,6 +2676,32 @@ static void testMpeBendRangeAnnouncements() {
     rpn0(mpe, 0, 12); // said once, at power-on
     mpe.reset();
     checkNear(bentBy(mpe, 0), 12.0f, 0.01f, "a reset keeps the range a keyboard announced: it will not say it again");
+  }
+  {
+    // Reset All Controllers, from a plain keyboard whose wheel was up and
+    // which was pressing when the DAW stopped: the held note is told the
+    // wheel is centred and the pressure gone, and the next note starts
+    // straight. Both were kept, and every note after it started bent.
+    sonore::MpeDecoder mpe;
+    sonore::MidiBuffer in;
+    sonore::NoteExpressionBuffer out;
+    in.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), 0);
+    in.addEvent(sonore::MidiMessage::pitchBend(0, 16383), 1);
+    in.addEvent(sonore::MidiMessage::channelPressure(0, 100), 2);
+    in.addEvent(sonore::MidiMessage::controlChange(0, 121, 0), 3);
+    in.addEvent(sonore::MidiMessage::noteOn(0, 64, 100), 4);
+    mpe.process(in, out);
+    float tuning60 = -1.0f, pressure60 = -1.0f;
+    bool started64Bent = false;
+    for (const auto& e : out) {
+      if (e.samplePosition == 3 && e.key == 60 && e.expression == sonore::kExprTuning) tuning60 = e.value;
+      if (e.samplePosition == 3 && e.key == 60 && e.expression == sonore::kExprPressure) pressure60 = e.value;
+      if (e.key == 64 && e.expression == sonore::kExprTuning && e.value != 0.0f) started64Bent = true;
+      if (e.key == 64 && e.expression == sonore::kExprPressure && e.value != 0.0f) started64Bent = true;
+    }
+    check(tuning60 == 0.0f && pressure60 == 0.0f,
+          "CC 121 centres a held note's bend and lets its pressure go");
+    check(!started64Bent, "\u2026and the next note on the channel starts straight");
   }
 }
 

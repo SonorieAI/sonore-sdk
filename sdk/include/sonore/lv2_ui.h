@@ -205,6 +205,7 @@ struct UiInstance {
   LV2_URID uridStateJson = 0;
   LV2_URID uridLoadFile = 0;
   LV2_URID uridNotes = 0;
+  LV2_URID uridMidiEvent = 0;
   /** Still to ask. An interface can open long after the plugin did, so it
    *  cannot wait to be told -- it asks, and keeps asking until an answer
    *  arrives, because the first request can land in a run() the host has
@@ -326,6 +327,26 @@ inline void pageUp(UiInstance* ui) {
   if (!js.empty()) ui->webview.eval(js);
 }
 
+/** A key on the page's keyboard, velocity 0 letting go. Down the interface's
+ *  own atom port, as a file to load goes: the plugin's MIDI input is the
+ *  host's to connect. Dropped, an LV2 instrument's keyboard played nothing,
+ *  in the one format where every other key of its page worked. */
+inline void writeNote(UiInstance* ui, int note, int velocity) {
+  if (!ui->write || !ui->uridMidiEvent || !ui->uridEventTransfer || note < 0 || note > 127) return;
+  if (velocity > 127) velocity = 127;
+  struct {
+    LV2_Atom atom;
+    uint8_t bytes[3];
+  } message{};
+  message.atom.size = 3;
+  message.atom.type = ui->uridMidiEvent;
+  message.bytes[0] = (uint8_t) (velocity > 0 ? 0x90 : 0x80);
+  message.bytes[1] = (uint8_t) note;
+  message.bytes[2] = (uint8_t) (velocity > 0 ? velocity : 0);
+  ui->write(ui->controller, (uint32_t) lv2::portUiControl(),
+            (uint32_t) (sizeof(LV2_Atom) + 3), ui->uridEventTransfer, &message);
+}
+
 inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
   // Nothing an interface may not write: out of range, or a parameter the
   // plugin REPORTS (readOnly). See uiMayWrite.
@@ -364,10 +385,15 @@ inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
       e.kind = UiEventQueue::Event::Kind::GestureEnd;
       e.index = m.index;
       break;
+    case BridgeMessage::Kind::NoteOn:
+      writeNote(ui, m.note, m.velocity < 1 ? 1 : m.velocity);
+      return;
+    case BridgeMessage::Kind::NoteOff:
+      writeNote(ui, m.note, 0);
+      return;
     default:
-      // Notes and preset loads have no port to write to: LV2 carries notes on
-      // an atom port the interface has no handle for, and a preset is
-      // something the HOST applies. Dropped rather than half-delivered.
+      // A preset is something the HOST applies. Dropped rather than
+      // half-delivered.
       return;
   }
   ui->queue.push(e);
@@ -404,6 +430,7 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor*, const char* /*pluginUri*/
     ui->uridStateJson = map->map(map->handle, "urn:sonorie:ui:stateJson");
     ui->uridLoadFile = map->map(map->handle, "urn:sonorie:ui:loadFile");
     ui->uridNotes = map->map(map->handle, "urn:sonorie:ui:notes");
+    ui->uridMidiEvent = map->map(map->handle, LV2_MIDI__MidiEvent);
   } else {
     // No map, no atoms. The knobs and the meters still work, because those
     // travel on control ports that need no vocabulary.
