@@ -126,10 +126,17 @@ public:
     // A read-only parameter is SHOWN here and never set: the slider is
     // disabled, and nothing below reaches the host for it (see uiMayWrite).
     slider_.setEnabled(!info_.readOnly);
+    if (info_.stepCount > 1)
+      slider_.nextStep = [this](float value, bool up) {
+        const int at = stepIndexOf(info_, (float) toPlainValue(info_, value));
+        return (float) toNormalisedValue(info_, stepValueOf(info_, up ? at + 1 : at - 1));
+      };
     slider_.onDragStart = [this]() {
+      open_ = true;
       if (!info_.readOnly && host_.beginGesture) host_.beginGesture(index_);
     };
     slider_.onDragEnd = [this]() {
+      open_ = false;
       if (!info_.readOnly && host_.endGesture) host_.endGesture(index_);
     };
     slider_.onValueChange = [this](float normalised) {
@@ -139,6 +146,14 @@ public:
     };
     sync();
   }
+
+  /** An editor closed in the middle of a drag. A host that is never told the
+   *  drag is over keeps the parameter latched and plays none of its automation. */
+  ~SliderAttachment() {
+    if (open_ && host_.endGesture) host_.endGesture(index_);
+  }
+  SliderAttachment(const SliderAttachment&) = delete; // the slider calls this one
+  SliderAttachment& operator=(const SliderAttachment&) = delete;
 
   /** Pull the current value from the host. Called on the UI tick, so a knob
    *  follows automation and a preset load. */
@@ -193,6 +208,7 @@ public:
 private:
   Slider& slider_;
   const ParamInfo& info_;
+  bool open_ = false;
   int index_;
   EditorHost host_;
 };
@@ -366,6 +382,11 @@ public:
   static constexpr float kSwitchWidth = 96.0f;
   /** The height of the on-screen keyboard an instrument gets along the bottom. */
   static constexpr float kKeyboardHeight = 64.0f;
+
+  /** Closed with a key still down. Nobody else can end that note. */
+  ~GenericEditor() override {
+    if (keyboard_) keyboard_->allNotesOff();
+  }
 
   /**
    * [main-thread] A row for each of `numParams` parameters: a switch for two

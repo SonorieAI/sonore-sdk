@@ -305,11 +305,11 @@ public:
         // what every text field on every desktop does, and a field that moved
         // by one instead feels broken in a way people cannot name.
         if (hasSelection() && !key.shiftDown) collapseSelection(/*toStart=*/true);
-        else moveCaret((int) layout().previousStop((size_t) caret_), key.shiftDown);
+        else moveCaret(previousStop(), key.shiftDown);
         return true;
       case KeyPress::Right:
         if (hasSelection() && !key.shiftDown) collapseSelection(/*toStart=*/false);
-        else moveCaret((int) layout().nextStop((size_t) caret_), key.shiftDown);
+        else moveCaret(nextStop(), key.shiftDown);
         return true;
       case KeyPress::Home:
       case KeyPress::Up:
@@ -328,13 +328,13 @@ public:
           // second letter or a family's last member left behind would draw
           // as something else.
           int from = caret_ - 1;
-          const int start = (int) layout().previousStop((size_t) caret_);
+          const int start = previousStop();
           for (int i = start; i < caret_; ++i)
             if (detail::shaping::isEmojiPart(text_[(size_t) i])) from = start;
           text_.erase(text_.begin() + from, text_.begin() + caret_);
           caret_ = from;
           selectionAnchor_ = caret_;
-        }
+        } else return true; // nothing before the caret, so nothing changed
         changed();
         return true;
       case KeyPress::Delete:
@@ -344,7 +344,8 @@ public:
         // left behind would be drawn on a dotted circle.
         else if (caret_ < (int) text_.size())
           text_.erase(text_.begin() + caret_,
-                      text_.begin() + (long) (std::min)(layout().nextStop((size_t) caret_), text_.size()));
+                      text_.begin() + nextStop());
+        else return true;
         changed();
         return true;
       case KeyPress::Return:
@@ -377,8 +378,9 @@ public:
           return true;
         case 'x':
         case 'X':
-          if (!readOnly_) {
-            copyToClipboard();
+          // Only what got there. Another program can be holding the clipboard, and
+          // then this was a Delete.
+          if (!readOnly_ && hasSelection() && copyToClipboard()) {
             deleteSelection();
             changed();
           }
@@ -429,22 +431,27 @@ public:
     const int at = indexAt(e.position.x);
     // A double click selects everything, which for a single-line field is what
     // "select the word under the cursor" degenerates to anyway.
-    if (e.clickCount >= 2) {
+    //
+    // And the hand is never still between the press and the release, so what
+    // moves before it is not a drag: it took half the selection away again.
+    selecting_ = e.clickCount < 2;
+    if (!selecting_) {
       selectAll();
       return;
     }
     caret_ = at;
-    selectionAnchor_ = at;
+    if (!e.shiftDown) selectionAnchor_ = at; // with it, everything up to here
     repaint();
   }
 
   void mouseDrag(const MouseEvent& e) override {
-    if (!isEnabled()) return;
+    if (!isEnabled() || !selecting_) return;
     const int at = indexAt(e.position.x);
     if (at == caret_) return;
     // The anchor stays where the press was, so dragging back past it selects
     // the other way without the selection collapsing.
     caret_ = at;
+    scrollIntoView(); // past the edge is how the rest of a long text is reached
     repaint();
   }
 
@@ -547,12 +554,28 @@ private:
 
   size_t shownCaret() const { return TextInputSession::shownCaret(*this, (size_t) caret_); }
 
+  /** Where the caret goes from here, a character at a time. A field with no
+   *  font has nothing laid out to ask, and is typed in all the same. */
+  int nextStop() const {
+    const int size = (int) text_.size();
+    if (layout().size() == 0) return caret_ < size ? caret_ + 1 : size;
+    return (std::min)((int) layout().nextStop((size_t) caret_), size);
+  }
+  int previousStop() const {
+    if (layout().size() == 0) return caret_ > 0 ? caret_ - 1 : 0;
+    return (int) layout().previousStop((size_t) caret_);
+  }
+
   void insert(uint32_t c) {
-    if (hasSelection()) deleteSelectionQuiet();
-    if (maxLength_ > 0 && (int) text_.size() >= maxLength_) return;
-    text_.insert(text_.begin() + caret_, c);
-    ++caret_;
-    selectionAnchor_ = caret_;
+    const bool replaced = hasSelection();
+    deleteSelectionQuiet();
+    if (maxLength_ <= 0 || (int) text_.size() < maxLength_) {
+      text_.insert(text_.begin() + caret_, c);
+      ++caret_;
+      selectionAnchor_ = caret_;
+    } else if (!replaced) {
+      return;
+    }
     changed();
   }
 
@@ -699,6 +722,7 @@ private:
   int selectionAnchor_ = 0;
   int maxLength_ = 0;
   float scrollX_ = 0.0f;
+  bool selecting_ = false; // the press began a drag, rather than a double click
   bool readOnly_ = false;
 };
 

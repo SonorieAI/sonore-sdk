@@ -102,6 +102,7 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    if (dragging_ != Drag::None) mouseUp(e); // taken out of the window in the middle of the last one
     const float at = positionToValue(e.position.x);
     const float lowX = valueToPosition(low_), highX = valueToPosition(high_);
 
@@ -139,7 +140,7 @@ public:
 private:
   enum class Drag { None, Low, High, Both };
 
-  static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+  static float clamp01(float v) { return !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v); }
 
   float valueToPosition(float v) const {
     const Rect b = localBounds();
@@ -193,8 +194,12 @@ private:
  */
 class IconButton : public Widget {
 public:
-  /** No icon yet. Takes no keyboard focus, so Tab passes it by. */
-  IconButton() { setCursor(MouseCursor::Pointing); }
+  /** No icon yet. Takes the keyboard: Tab reaches it, and Return or Space
+   *  presses it. */
+  IconButton() {
+    setWantsKeyboardFocus(true);
+    setCursor(MouseCursor::Pointing);
+  }
 
   /** A click released inside the button -- after the state flipped, for a
    *  toggleable one -- and setToggled with `notify`. */
@@ -244,6 +249,23 @@ public:
     // default -- black -- it all but vanished on the dark plate under it.
     if (!icon_.isEmpty())
       icon_.draw(g, localBounds().reduced(inset_), lf.iconButtonColour(state, toggled_));
+    paintFocusRing(g);
+  }
+
+  /** As Button does it. */
+  bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled()) return false;
+    if (!key.is(KeyPress::Return) && key.character != (uint32_t) ' ') return false;
+    press();
+    return true;
+  }
+
+  /** A reader cannot see the picture: give it a name with setAccessibleName(). */
+  AccessibleInfo accessibleInfo() const override {
+    AccessibleInfo info =
+        baseInfo(toggleable_ ? AccessibleRole::ToggleButton : AccessibleRole::Button);
+    if (toggleable_) info.value = toggled_ ? "on" : "off";
+    return info;
   }
 
   void mouseDown(const MouseEvent&) override {
@@ -253,14 +275,13 @@ public:
   }
 
   void mouseUp(const MouseEvent& e) override {
-    if (!isEnabled() || !pressed_) return;
+    const bool wasPressed = pressed_;
     pressed_ = false;
     repaint();
+    if (!isEnabled() || !wasPressed) return;
     // Releasing OUTSIDE cancels, which is what every button on every desktop
     // does and the only way to change your mind after pressing.
-    if (!localBounds().contains(e.position)) return;
-    if (toggleable_) toggled_ = !toggled_;
-    if (onClick) onClick();
+    if (localBounds().contains(e.position)) press();
   }
 
   void mouseEnter(const MouseEvent&) override {
@@ -274,6 +295,12 @@ public:
   }
 
 private:
+  void press() {
+    if (toggleable_) toggled_ = !toggled_;
+    repaint();
+    if (onClick) onClick();
+  }
+
   WidgetState stateFor(bool pressed) const {
     WidgetState s;
     s.hovered = hovered_;
@@ -435,7 +462,7 @@ public:
 
 private:
   void follow() {
-    if (onFollow) onFollow(url_);
+    if (onFollow) onFollow(std::string(url_)); // which may give the button another
   }
 
   std::string text_, url_;

@@ -72,10 +72,13 @@ public:
     section.contentHeight = contentHeight > 0.0f ? contentHeight : 0.0f;
     section.open = open;
     section.currentHeight = open ? section.contentHeight : 0.0f;
+    if (open) section.openedAt = ++openCounter_;
     sections_.push_back(std::move(section));
     if (content) addChild(content);
+    const int index = (int) sections_.size() - 1;
+    if (open) enforceLimit(index, false, 0.0);
     resized();
-    return (int) sections_.size() - 1;
+    return index;
   }
 
   /** How many sections have been added. */
@@ -110,7 +113,9 @@ public:
    */
   void setMaximumOpen(int count) {
     maximumOpen_ = count < 0 ? 0 : count;
-    enforceLimit(-1, 0.0);
+    enforceLimit(-1, false, 0.0);
+    resized();
+    repaint();
   }
 
   /**
@@ -126,7 +131,7 @@ public:
     section.open = open;
     if (open) {
       section.openedAt = ++openCounter_;
-      enforceLimit(index, now);
+      enforceLimit(index, animated, now);
     }
     applyHeight(index, animated, now);
     resized();
@@ -199,9 +204,13 @@ public:
                            headerHeight_),
                    section.title, font(), Justify::Left, stateFor(false));
 
+      // Which one Return would open. The ring went round the whole panel, and the
+      // arrow keys moved something nobody could see.
+      if (hasKeyboardFocus() && (int) i == focusedSection_)
+        lf.drawFocusRing(g, header);
+
       y += headerHeight_ + section.currentHeight;
     }
-    paintFocusRing(g);
   }
 
   void mouseDown(const MouseEvent& e) override {
@@ -222,8 +231,14 @@ public:
    */
   void setInputClock(double now) { clockForInput_ = now; }
 
+  void focusGained() override {
+    if (focusedSection_ < 0) focusedSection_ = 0; // somewhere for the arrows to start
+  }
+
   bool keyPressed(const KeyPress& key) override {
-    if (!isEnabled() || sections_.empty()) return false;
+    // Only its own. What a knob inside has no use for comes by here on the way up,
+    // and Space, which starts the DAW, closed the section it was in.
+    if (!isEnabled() || sections_.empty() || !hasKeyboardFocus()) return false;
     if (key.is(KeyPress::Down)) {
       focusedSection_ = focusedSection_ + 1 >= (int) sections_.size() ? 0 : focusedSection_ + 1;
       repaint();
@@ -304,7 +319,7 @@ private:
 
   /** Close the least recently opened until the limit is met. `keep` is the one
    *  just opened, which must survive. */
-  void enforceLimit(int keep, double now) {
+  void enforceLimit(int keep, bool animated, double now) {
     if (maximumOpen_ <= 0) return;
     for (;;) {
       int openCount = 0, oldest = -1;
@@ -320,7 +335,7 @@ private:
       }
       if (openCount <= maximumOpen_ || oldest < 0) return;
       sections_[(size_t) oldest].open = false;
-      applyHeight(oldest, true, now);
+      applyHeight(oldest, animated, now);
       if (onSectionToggled) onSectionToggled(oldest, false);
     }
   }

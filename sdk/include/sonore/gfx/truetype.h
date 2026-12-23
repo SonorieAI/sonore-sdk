@@ -574,7 +574,7 @@ private:
         case 0x68656164: headOffset_ = off; break; // head
         case 0x6D617870: maxpOffset_ = off; break; // maxp
         case 0x68686561: hheaOffset_ = off; break; // hhea
-        case 0x686D7478: hmtxOffset_ = off; break; // hmtx
+        case 0x686D7478: hmtxOffset_ = off; hmtxLength_ = len; break; // hmtx
         case 0x636D6170: cmapOffset_ = off; break; // cmap
         case 0x6C6F6361: locaOffset_ = off; locaLength_ = len; break; // loca
         case 0x676C7966: glyfOffset_ = off; glyfLength_ = len; break; // glyf
@@ -1186,7 +1186,9 @@ private:
 
     const int16_t contours = (int16_t) readU16(at);
     if (contours < 0)
-      return appendComposite(glyph, at, at + length, out, m, location, depth, budget);
+      return appendComposite(glyph, at, at + length, out,
+                             top && !location ? Transform(1.0f, 0.0f, 0.0f, 1.0f, (float) -bearingShift(glyph), 0.0f).then(m) : m,
+                             location, depth, budget);
     if (contours == 0) return true; // a header and no outline: nothing to draw
 
     std::vector<uint8_t> flags;
@@ -1231,13 +1233,40 @@ private:
     return true;
   }
 
+  /**
+   * How far a glyph's outline lies from where its metrics put it.
+   *
+   * For a composite they may be a component's: an accented capital whose accent
+   * reaches left of the letter has an xMin left of the bearing, and takes the
+   * letter's metrics with USE_MY_METRICS. Moved by its own left side, Arial's
+   * I-grave sat 33 units right of the I-grave anyone else draws. One that
+   * borrows nobody's is placed by its own, as FreeType places it.
+   */
+  int bearingShift(uint16_t glyph, int depth = 0) const {
+    uint32_t length = 0;
+    const uint32_t at = glyphOffset(glyph, &length);
+    if (at == 0) return 0;
+    std::vector<Component> parts;
+    if ((int16_t) readU16(at) < 0 && depth < kMaxCompositeDepth && readComponents(at, at + length, parts))
+      for (size_t i = parts.size(); i-- > 0;)
+        if (parts[i].flags & 0x0200) return bearingShift(parts[i].index, depth + 1);
+    return (int16_t) readU16(at + 2) - leftSideBearing(glyph);
+  }
+
   /** hmtx's left side bearing: after the long metrics, a bearing per glyph
-   *  that shares the last advance. */
+   *  that shares the last advance. A font may stop short of giving one, and
+   *  what lies after its table is another table: the glyph is then where it
+   *  was drawn. */
   int leftSideBearing(uint16_t glyph) const {
     if (hmtxOffset_ == 0 || numHMetrics_ == 0) return 0;
-    if (glyph < numHMetrics_) return (int16_t) readU16(hmtxOffset_ + (uint32_t) glyph * 4u + 2u);
-    return (int16_t) readU16(hmtxOffset_ + (uint32_t) numHMetrics_ * 4u +
-                             (uint32_t) (glyph - numHMetrics_) * 2u);
+    const uint32_t bearing = glyph < numHMetrics_
+                                 ? (uint32_t) glyph * 4u + 2u
+                                 : (uint32_t) numHMetrics_ * 4u + (uint32_t) (glyph - numHMetrics_) * 2u;
+    if (bearing + 2u > hmtxLength_) {
+      const uint32_t at = cffOffset_ ? 0 : glyphOffset(glyph, nullptr);
+      return at == 0 ? 0 : (int16_t) readU16(at + 2);
+    }
+    return (int16_t) readU16(hmtxOffset_ + bearing);
   }
 
   /**
@@ -1379,12 +1408,7 @@ private:
     std::vector<Component> parts;
     if (!readComponents(at, end, parts)) return false;
 
-    // Placed by its components alone. A composite's own bearing is not its
-    // origin: an accented capital whose accent reaches left of the letter
-    // has an xMin left of the bearing, and the letter's metrics -- which the
-    // composite takes with USE_MY_METRICS -- place it. Moved by its own
-    // left side, Arial's I-grave sat 33 units right of the I-grave anyone
-    // else draws.
+    // Placed by its components, and by whose metrics it has: see bearingShift().
     if (location) {
       // A composite's points are its components' offsets, then the four
       // phantom points; gvar moves them like any other glyph's.
@@ -2447,7 +2471,7 @@ private:
   std::string error_;
   bool ok_ = false;
 
-  uint32_t headOffset_ = 0, maxpOffset_ = 0, hheaOffset_ = 0, hmtxOffset_ = 0;
+  uint32_t headOffset_ = 0, maxpOffset_ = 0, hheaOffset_ = 0, hmtxOffset_ = 0, hmtxLength_ = 0;
   uint32_t cmapOffset_ = 0, locaOffset_ = 0, locaLength_ = 0, glyfOffset_ = 0, glyfLength_ = 0;
   uint32_t kernOffset_ = 0, kernPairs_ = 0;
   uint16_t cmapFormat_ = 0;

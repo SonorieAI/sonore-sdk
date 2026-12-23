@@ -157,6 +157,10 @@ Numerics
 
 #### Host-visible behaviour
 
+- A slider taken out of the window, or an editor closed, in the middle of a drag tells the host the drag is over. It never did, and a host keeps such a parameter latched and plays none of its automation. A key held on a `GenericEditor`'s keyboard is let go of the same way.
+- A `ValueBox` nobody typed in enters nothing. Opening one over 2304.7 Hz and leaving it wrote 2.30 kHz, and an edit into the undo history.
+- The arrow keys and the wheel move a parameter with steps by a step. A hundredth of the way to the next of five positions snapped back to where it was.
+- An editor with a declared aspect ratio asks its host for a size of that shape when an edge is pulled, and an axis that cannot be resized has no edge to pull.
 - An Audio Unit reads `kAudioUnitProperty_AUHostIdentifier`, so the host's name and version reach `setHostInfo()` as they do in the other formats, and `PluginHostType` can tell Logic inside AUHostingService. Compiled against the AU shims only; not yet run on a Mac. (0d7d72a)
 - Round 36: a hosted CLAP plugin whose note port speaks only the CLAP dialect answers `acceptsMidi()` true, as its notes were delivered all along (3924576). On Windows the MIDI and ASIO device lists give UTF-8 names, so a non-ASCII ASIO driver name saved before must be picked again (1fe852b). A `ComboBox` in a scrolling view leaves the mouse wheel to the view, as its `WheelMode` said; `setWheelMode(WheelMode::Always)` gives the old behaviour (93f1cd7). A `UserPresetStore` with no plugin id keeps each preset's own id and refuses to save or import one with none (d1ca7c8).
 - A web editor's page on Windows is served at an address of its plugin's own, `https://<plugin id>-<hash>.sonore.invalid/editor.html`, where a page up to 1 MiB had no address (it went by NavigateToString). A page that calls `location.reload()` now reloads, where it came back blank, and `localStorage` and IndexedDB work, kept per plugin and across sessions, where they threw. A page that relied on `location.href` being `about:blank`, or on storage failing, sees the change. Linux and macOS are unchanged. (2207d5b)
@@ -190,6 +194,9 @@ Numerics
 
 #### Drawing
 
+- `FlexBox` resolves lengths as CSS does when a minimum is met: an item's neighbours give up the room, where the row ran over its edge. Items with no room between them run over the edge and not over each other, and a `Grid` cell smaller than its margins is empty.
+- An accented letter that borrows no other glyph's metrics is placed by its own bearing, as FreeType places it, and a glyph the font gives no bearing for is where it was drawn.
+- `drawImage()` under a rotation fills the box round the image; at 45 degrees nothing was drawn at all. A path goes on after `close()` from where the closed shape began. A line of no length with square caps is a square.
 - `Grid`: an `auto` track beside `fr` tracks is the largest `width` or `height` (plus margin) of an item that sits in it alone, and 0 without one, as in the reference -- `GridItem` gains `width`, `height`, `withWidth()` and `withHeight()`. It was half an even share. Grids with no auto track lay out exactly as before (6,000 random layouts compared). A layout with an auto track beside an `fr` one needs its items' sizes. (12d63e9)
 - A rotary `Slider` with `RotaryDrag::Horizontal` shows the left-right cursor, and a cursor the plugin set is no longer replaced by `setRotaryDrag()` or `setStyle()` (`setStyle()` reset it). (3c776da)
 - An SVG document that would cost far more than its size now stops at a budget and reports "drawn in part": style rules and gradient stops count against 4M units, and attributes read again on every `<use>` against 64 MB. Ordinary documents render as before (364 real and fixture files, pixel for pixel). (386c8f8, ad99da5, 4c6e61a)
@@ -201,6 +208,8 @@ Numerics
 
 ### New
 
+- Interlaced (Adam7) PNGs are read.
+- The keyboard reaches a `TabbedComponent` (arrows, Home, End), an `IconButton` (Return, Space) and what is below the fold of a `Viewport`, which scrolls to show it. `Component::takesKeyboardFocus()`, `keepsKeyboard()` and `bringIntoView()`, `Slider::nextStep`.
 - Convolution of any length at zero latency, with impulses swapped while audio runs (`convolution.h`): `Convolution` over an `ImpulseResponse`, sized when it is loaded. The first head block (`ConvolutionOptions::headBlock`, 64 by default) is a direct FIR, so there is no latency at all (or one head block of it, with `zeroLatency` off); the rest is partitioned non-uniformly after Gardner, two partitions a size doubling up to `maxBlock`, on DynamicFft's real transforms, and a long block's multiply-accumulate is spread over the block it is for rather than landing in one callback. `loadImpulseResponse()` builds on the calling thread and `loadImpulseResponseAsync()` on a background one; either hands the engine to the audio thread through one atomic pointer, and the audio thread crossfades to it (`crossfadeSeconds`) and returns the old one to be freed elsewhere. Nothing on the audio thread allocates, locks or frees. `prepare()` at a new rate rebuilds the impulse at that rate. Held to convolution computed in double by an FFT that shares no code with the SDK, within 5e-7 of the peak for impulses of 1 to 200000 samples; run under ASan, UBSan and TSan.
 - `DynamicFft` (fft.h): the FFT with its size chosen at run time, the same kernel and bits as `Fft<Size>`. Both have `realForward()`/`realInverse()`, a real signal through one complex transform of half the size. With `SONORE_FFT_ACCELERATE` on Apple platforms (link Accelerate), `DynamicFft` runs its complex transforms on vDSP: faster on a Mac, and not bit-identical to the portable transform, so opt-in; the macOS ctest `fft_accelerate` holds it to the DFT.
 - Elliptic IIR (`CascadedIir::designEllipticLowpass/Highpass`) and design to a specification for every family (`iirOrderFor`, `designLowpassToSpec/designHighpassToSpec` with `IirFamily`): the lowest order meeting two edges, a ripple and a rejection. scipy's elliptic responses and its four order estimators, matched.
@@ -870,6 +879,15 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- Tab passes over a control that is switched off, and does not walk out of an `AlertOverlay` to the knobs behind it. The question and its buttons stay on the panel in an editor there is hardly room in.
+- A press whose release was never heard ends when the next begins, and what was dragged over is told when the thing being dragged is destroyed.
+- `Slider`: Shift in the middle of a drag slows it from there; it jumped back to a quarter of the way. A key or the wheel during a drag is part of it.
+- `TextEditor`: a double click that moves a little keeps the whole text selected, a drag past the edge scrolls, Shift and a click select up to there, Cut leaves the text alone when the clipboard is held by somebody else, a key that takes nothing out reports no change, and a field with no font can be edited.
+- `ListBox`, `TableListBox` and `TreeView` show the row that was selected before they had a size, and PageUp near the top goes to the first row rather than to none. Closing a folder that holds the selection selects the folder, where it selected nothing.
+- Linux: a component that looks at the names of the files dragged over it can be dropped on. The window asked it with an empty list, and one looking for a `.wav` said no; the names are fetched on the first move now, and `isInterestedInFileDrag()` is never given an empty list on any platform.
+- Linux: a file manager that dies in the middle of a drag, or a program that pastes from the plugin and quits, no longer takes the host with it. An X error nobody handles ends the process.
+- `FileBrowser::refresh()` keeps the scroll position and closed folders, and says nothing when nothing changed.
+- `Viewport` puts content that was scrolled elsewhere at its top, and redraws its bars when only their range changed. Wrapped text stays in a box too short for it. A click on a waveform says its selection is gone.
 - `MouseRouter` outlives its root: a Close button whose handler destroys the page it is on left the router reading the page, a use after free on the same mouse-up. `rootComponent()` is null from then on and input goes nowhere. A drop target destroyed in its own `itemDragExit`, and a component destroyed by a key or wheel it does not claim, are no longer touched either.
 - `Viewport`, `TabbedComponent`, `ConcertinaPanel`, `CallOutBox`, `SidePanel` and `ResizableWindow` forget content that is destroyed, or taken elsewhere, while they hold it. They kept the pointer and used it on the next resize.
 - `CallOutBox::dismiss()` calls `onDismissed` last, so the handler may delete the call-out. `SelectedItemSet::selectOnly()` takes one of its own `items()`, which it used to read after destroying.

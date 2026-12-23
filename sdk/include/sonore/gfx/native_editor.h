@@ -478,17 +478,9 @@ public:
     border_ = std::unique_ptr<ResizableBorder>(new ResizableBorder());
     naturalWidth_ = (float) width;
     naturalHeight_ = (float) height;
-    border_->constrainer = constrainerFor(limits_, naturalWidth_, naturalHeight_);
-    // Left and top off: a plugin editor cannot move its own frame, so those
-    // two edges could only grow the window the wrong way. See resizer.h.
-    border_->setDraggableEdges(false, false, true, true);
     border_->setCurrentSize((float) width, (float) height);
     border_->setBounds({0.0f, 0.0f, (float) width, (float) height});
-    // A fixed-size plugin gets no border at all rather than a dead one, so
-    // there is no edge that shows a resize cursor and then does nothing.
-    if (!limits_.resizableHorizontally && !limits_.resizableVertically) {
-      border_->setVisible(false);
-    }
+    applyResizeLimits();
     root_->addChild(border_.get());
 
     ResizableBorder* border = border_.get();
@@ -498,7 +490,7 @@ public:
       // another. If the host agrees it calls back through setSize, and that
       // is the only thing that actually changes anything here.
       border->setCurrentSize(w, h);
-      if (onRequestResize) onRequestResize((int) w, (int) h);
+      if (onRequestResize) onRequestResize((int) (w + 0.5f), (int) (h + 0.5f));
     };
 
     // SUBSCRIBED, not merely available. The window has carried a 33 ms clock
@@ -801,7 +793,7 @@ public:
    */
   void setResizeLimits(const EditorConstraints& limits) {
     limits_ = limits;
-    if (border_) border_->constrainer = constrainerFor(limits, naturalWidth_, naturalHeight_);
+    if (border_) applyResizeLimits();
   }
 
   /**
@@ -1027,6 +1019,18 @@ private:
   std::unique_ptr<AudioProcessorEditor> custom_;
   ContentFactory contentFactory_;
   std::unique_ptr<Component> root_;
+  /** The border, told what the plugin declared. */
+  void applyResizeLimits() {
+    border_->constrainer = constrainerFor(limits_, naturalWidth_, naturalHeight_);
+    // Left and top off: a plugin editor cannot move its own frame, so those
+    // two edges could only grow the window the wrong way. See resizer.h. And an
+    // edge along a fixed axis is off with them: there must be none that shows a
+    // resize cursor and then does nothing.
+    border_->setDraggableEdges(false, false, limits_.resizableHorizontally,
+                               limits_.resizableVertically);
+    border_->setVisible(limits_.resizableHorizontally || limits_.resizableVertically);
+  }
+
   std::unique_ptr<PresetBar> presetBar_;
   std::unique_ptr<ResizableBorder> border_;
   EditorConstraints limits_;

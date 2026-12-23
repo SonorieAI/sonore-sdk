@@ -137,7 +137,9 @@ public:
   /** Whether a region of more than zero width is selected. */
   bool hasSelection() const { return selectionTo_ > selectionFrom_; }
 
-  /** Clicking scrubs, dragging selects. Fired with 0..1 positions. */
+  /** Clicking scrubs, dragging selects. Fired with 0..1 positions. A click also
+   *  takes an existing selection away, and says so with one of no width: told
+   *  nothing, a sampler went on looping a region no longer on the screen. */
   std::function<void(float position)> onClick;
   /** The new selection, 0..1, on each move of a drag. The press itself
    *  empties the selection and calls onClick instead; setSelection calls
@@ -147,7 +149,9 @@ public:
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
     dragFrom_ = positionOf(e.position.x);
+    const bool had = hasSelection();
     setSelection(dragFrom_, dragFrom_);
+    if (had && onSelectionChange) onSelectionChange(dragFrom_, dragFrom_);
     if (onClick) onClick(dragFrom_);
   }
 

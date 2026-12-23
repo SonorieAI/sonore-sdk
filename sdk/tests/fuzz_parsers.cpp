@@ -928,6 +928,7 @@ int main(int argc, char** argv) {
   fromFile("png", "png/filters5.png");
   fromFile("png", "png/grey16.png");
   fromFile("png", "png/interlaced.png");
+  fromFile("png", "png/adam7.png");
   fromFile("zip", "pack.zip");
   fromFile("mid", "roundtrip.mid");
   fromFile("flac", "ref16_c8.flac");

@@ -155,6 +155,7 @@ struct XlibApi {
   int (*XResizeWindow)(::Display*, ::Window, unsigned, unsigned) = nullptr;
   int (*XFlush)(::Display*) = nullptr;
   int (*XSync)(::Display*, Bool) = nullptr;
+  ::XErrorHandler (*XSetErrorHandler)(::XErrorHandler) = nullptr;
   int (*XPending)(::Display*) = nullptr;
   int (*XNextEvent)(::Display*, ::XEvent*) = nullptr;
   ::GC (*XCreateGC)(::Display*, ::Drawable, unsigned long, ::XGCValues*) = nullptr;
@@ -262,6 +263,7 @@ inline const XlibApi& xlib() {
     bind("XResizeWindow", &a.XResizeWindow);
     bind("XFlush", &a.XFlush);
     bind("XSync", &a.XSync);
+    bind("XSetErrorHandler", &a.XSetErrorHandler);
     bind("XPending", &a.XPending);
     bind("XNextEvent", &a.XNextEvent);
     bind("XCreateGC", &a.XCreateGC);
@@ -326,6 +328,47 @@ inline const XlibApi& xlib() {
   }();
   return api;
 }
+
+/**
+ * Survives a request about ANOTHER program's window, for as long as it lives.
+ *
+ * That window can be gone by the time the server reads the request, and an X
+ * error nobody handles is not returned from anything: Xlib prints it and calls
+ * exit(). In a plugin that is the host and the session, because a file manager
+ * crashed. XDND's specification asks for exactly this handler.
+ *
+ * The handler is one per PROCESS, so it is held for one request and a round
+ * trip, and an error on anybody else's connection goes to whoever had it.
+ */
+class ErrorTrap {
+public:
+  explicit ErrorTrap(::Display* display) : display_(display), outer_(current()) {
+    current() = this;
+    previous_ = xlib().XSetErrorHandler(&ErrorTrap::handle);
+  }
+  ~ErrorTrap() {
+    xlib().XSync(display_, 0); // the error is only here once the server has answered
+    xlib().XSetErrorHandler(previous_);
+    current() = outer_;
+  }
+  ErrorTrap(const ErrorTrap&) = delete;
+  ErrorTrap& operator=(const ErrorTrap&) = delete;
+
+private:
+  static ErrorTrap*& current() {
+    static ErrorTrap* trap = nullptr;
+    return trap;
+  }
+  static int handle(::Display* display, ::XErrorEvent* error) {
+    const ErrorTrap* trap = current();
+    if (trap && display != trap->display_ && trap->previous_) return trap->previous_(display, error);
+    return 0;
+  }
+
+  ::Display* display_;
+  ErrorTrap* outer_;
+  ::XErrorHandler previous_ = nullptr;
+};
 
 } // namespace x11
 
@@ -687,6 +730,7 @@ public:
     // call into a peer that is gone the next time a server starts.
     closeInputMethod();
     if (display_) {
+      forgetDrag(); // and not endDrag(): the tree it would tell may be gone
       if (image_) {
         // XDestroyImage would free the pixel buffer with it, and that buffer is
         // scratch_, which this object owns. Detach first.
@@ -1150,21 +1194,30 @@ private:
    * and over as the pointer moves, "will you take it HERE" -- and every one
    * must be answered with a Status or the source stalls. Drop says the user let
    * go. Leave says they went elsewhere.
+   *
+   * The names are not in any of these. They are fetched on the first Position
+   * and that Status waits for them, because a target asked about files it
+   * cannot see says no if it is looking for a .wav, and a source told no never
+   * sends the Drop.
    */
   void handleXdnd(const ::XClientMessageEvent& msg) {
     const x11::XlibApi& x = x11::xlib();
 
     if (msg.message_type == xdnd_.enter) {
+      endDrag(); // one whose end never came
       dragSource_ = (::Window) msg.data.l[0];
       // Bit 0 of data.l[1] says the source has more than three types and has
-      // put the full list in a property. Ours is simple: we take a uri-list if
-      // one is offered, and the three inline slots hold it in practice.
-      dragHasUriList_ = false;
+      // put the full list in a property. Not read: asking for a uri-list and
+      // being refused one says the same.
+      dragHasUriList_ = (msg.data.l[1] & 1) != 0;
       for (int i = 2; i <= 4; ++i)
         if ((::Atom) msg.data.l[i] == xdnd_.uriList) dragHasUriList_ = true;
-      if ((msg.data.l[1] & 1) != 0) dragHasUriList_ = true; // long list: ask at drop time
+      watchSource(StructureNotifyMask); // to hear of it dying mid-drag
       return;
     }
+
+    // Everything else belongs to a drag that has begun, and to its source.
+    if (!dragSource_ || (::Window) msg.data.l[0] != dragSource_) return;
 
     if (msg.message_type == xdnd_.position) {
       // Coordinates are ROOT-relative and the window is somewhere inside the
@@ -1176,58 +1229,78 @@ private:
       const int rootY = (int) ((unsigned long) msg.data.l[2] & 0xffff);
       dragPoint_ = pointOf(rootX - originX, rootY - originY);
 
-      bool accept = false;
-      if (dragHasUriList_ && router_) {
-        // Nothing is known about the FILES yet -- XDND does not send them until
-        // the drop -- so the question asked is "would anything here take files
-        // at all". An empty list is the honest way to ask that.
-        static const std::vector<std::string> unknown;
-        accept = router_->fileDragMove(unknown, dragPoint_);
-        renderIfDirty();
-      }
-
-      ::XEvent reply{};
-      reply.type = ClientMessage;
-      reply.xclient.display = display_;
-      reply.xclient.window = dragSource_;
-      reply.xclient.message_type = xdnd_.status;
-      reply.xclient.format = 32;
-      reply.xclient.data.l[0] = (long) window_;
-      reply.xclient.data.l[1] = accept ? 1 : 0;
-      // A zero rectangle means "ask me again on every move", which is what a
-      // component tree needs: the target changes as the pointer crosses from
-      // one component to the next, and a source told otherwise stops asking.
-      reply.xclient.data.l[2] = 0;
-      reply.xclient.data.l[3] = 0;
-      reply.xclient.data.l[4] = accept ? (long) xdnd_.actionCopy : 0;
-      x.XSendEvent(display_, dragSource_, 0, 0, &reply);
-      x.XFlush(display_);
-      return;
+      if (!dragHasUriList_ || dragList_ == DragList::Here) answerHover();
+      else if (dragList_ == DragList::NotAsked) askForFiles((::Time) msg.data.l[3]);
+      return; // or asked already, and answered when it arrives
     }
 
     if (msg.message_type == xdnd_.leave) {
-      if (router_) router_->fileDragExit();
-      renderIfDirty();
-      dragSource_ = 0;
-      dragHasUriList_ = false;
+      endDrag();
       return;
     }
 
     if (msg.message_type == xdnd_.drop) {
-      if (!dragHasUriList_) {
-        sendFinished(false);
+      if (!dragHasUriList_ || dragList_ == DragList::Here) {
+        deliverDrop();
         return;
       }
-      dropTime_ = (::Time) msg.data.l[2];
-      // Asks for the data. It arrives later as a SelectionNotify, which is why
-      // this cannot be answered here: XDND puts the payload in a selection
-      // rather than in the message, because a list of paths does not fit in
-      // twenty bytes.
-      x.XConvertSelection(display_, xdnd_.selection, xdnd_.uriList, xdnd_.property, window_,
-                          dropTime_);
-      x.XFlush(display_);
-      return;
+      dropWaiting_ = true;
+      if (dragList_ == DragList::NotAsked) askForFiles((::Time) msg.data.l[2]);
     }
+  }
+
+  /** Asks the source for the names. They arrive later, as a SelectionNotify:
+   *  XDND puts the payload in a selection rather than in a message, because a
+   *  list of paths does not fit in twenty bytes. */
+  void askForFiles(::Time when) {
+    const x11::XlibApi& x = x11::xlib();
+    dragList_ = DragList::Asked;
+    x.XConvertSelection(display_, xdnd_.selection, xdnd_.uriList, xdnd_.property, window_, when);
+    x.XFlush(display_);
+  }
+
+  void answerHover() {
+    const bool accept = !dragFiles_.empty() && router_ && router_->fileDragMove(dragFiles_, dragPoint_);
+    renderIfDirty();
+
+    ::XEvent reply{};
+    reply.type = ClientMessage;
+    reply.xclient.display = display_;
+    reply.xclient.window = dragSource_;
+    reply.xclient.message_type = xdnd_.status;
+    reply.xclient.format = 32;
+    reply.xclient.data.l[0] = (long) window_;
+    reply.xclient.data.l[1] = accept ? 1 : 0;
+    // A zero rectangle means "ask me again on every move", which is what a
+    // component tree needs: the target changes as the pointer crosses from
+    // one component to the next, and a source told otherwise stops asking.
+    reply.xclient.data.l[2] = 0;
+    reply.xclient.data.l[3] = 0;
+    reply.xclient.data.l[4] = accept ? (long) xdnd_.actionCopy : 0;
+    const x11::ErrorTrap trap(display_);
+    x11::xlib().XSendEvent(display_, dragSource_, 0, 0, &reply);
+  }
+
+  void watchSource(long events) {
+    if (!dragSource_ || dragSource_ == window_) return; // our own mask is not to be replaced
+    const x11::ErrorTrap trap(display_);
+    x11::xlib().XSelectInput(display_, dragSource_, events);
+  }
+
+  /** Forgets the drag, however it ended. */
+  void endDrag() {
+    if (!dragSource_) return;
+    watchSource(0);
+    forgetDrag();
+    if (router_) router_->fileDragExit();
+    renderIfDirty();
+  }
+
+  void forgetDrag() {
+    dragSource_ = 0;
+    dragHasUriList_ = dropWaiting_ = false;
+    dragList_ = DragList::NotAsked;
+    dragFiles_.clear();
   }
 
   void readClipboardReply() {
@@ -1246,7 +1319,12 @@ private:
     x.XFree(data);
   }
 
-  void readDroppedFiles() {
+  /** The names have come, or word that there are none. */
+  void filesArrived(bool any) {
+    if (dragList_ != DragList::Asked) return; // for a drag that has since left
+    dragList_ = DragList::Here;
+    dragFiles_.clear();
+
     const x11::XlibApi& x = x11::xlib();
     ::Atom type = 0;
     int format = 0;
@@ -1254,32 +1332,33 @@ private:
     unsigned char* data = nullptr;
     // 65536 longs is a quarter of a megabyte of paths, which is more than any
     // real drop and small enough to ask for in one go.
-    if (x.XGetWindowProperty(display_, window_, xdnd_.property, 0, 65536, 1 /*delete*/, 0 /*any*/,
-                             &type, &format, &count, &remaining, &data) != 0 ||
-        !data) {
-      sendFinished(false);
-      return;
+    if (any &&
+        x.XGetWindowProperty(display_, window_, xdnd_.property, 0, 65536, 1 /*delete*/, 0 /*any*/,
+                             &type, &format, &count, &remaining, &data) == 0 &&
+        data) {
+      dragFiles_ = parseUriList((const char*) data, (size_t) count);
+      x.XFree(data);
     }
 
-    std::vector<std::string> files = parseUriList((const char*) data, (size_t) count);
-    x.XFree(data);
+    if (dropWaiting_) deliverDrop();
+    else answerHover();
+  }
 
+  void deliverDrop() {
+    const std::vector<std::string> files = std::move(dragFiles_);
     bool accepted = false;
     if (!files.empty() && router_) {
-      router_->fileDragMove(files, dragPoint_);
+      router_->fileDragMove(files, dragPoint_); // so a drop that never hovered is still entered
       accepted = router_->filesDropped(files, dragPoint_);
-      renderIfDirty();
-    } else if (router_) {
-      router_->fileDragExit();
     }
     sendFinished(accepted);
+    endDrag();
   }
 
   /** The source is BLOCKED until this arrives. A peer that dropped the reply
    *  leaves the file manager showing a drag that never finishes. */
   void sendFinished(bool accepted) {
-    if (!dragSource_) return;
-    const x11::XlibApi& x = x11::xlib();
+    if (!dragSource_ || !isOpen()) return;
     ::XEvent reply{};
     reply.type = ClientMessage;
     reply.xclient.display = display_;
@@ -1289,10 +1368,8 @@ private:
     reply.xclient.data.l[0] = (long) window_;
     reply.xclient.data.l[1] = accepted ? 1 : 0;
     reply.xclient.data.l[2] = accepted ? (long) xdnd_.actionCopy : 0;
-    x.XSendEvent(display_, dragSource_, 0, 0, &reply);
-    x.XFlush(display_);
-    dragSource_ = 0;
-    dragHasUriList_ = false;
+    const x11::ErrorTrap trap(display_);
+    x11::xlib().XSendEvent(display_, dragSource_, 0, 0, &reply);
   }
 
   /**
@@ -1444,7 +1521,15 @@ private:
           blit(backing_.bitmap().bounds());
         return;
 
+      case DestroyNotify:
+        // The drag's source, which is watched for this: nobody is left to say
+        // that it left.
+        if (dragSource_ && event.xdestroywindow.window == dragSource_) endDrag();
+        return;
+
       case ConfigureNotify:
+        // Ours only. Watching a drag's source brings its size here too.
+        if (event.xconfigure.window != window_) return;
         resized(event.xconfigure.width, event.xconfigure.height);
         return;
 
@@ -1602,6 +1687,8 @@ private:
         reply.xselection.time = request.time;
         reply.xselection.property = 0; // refused, unless the branches below say otherwise
 
+        const x11::ErrorTrap trap(display_); // whoever asked may have quit since
+
         if (request.target == xdnd_.targets) {
           // "What formats do you have?" -- answered with a list of atoms.
           const ::Atom offered[2] = {xdnd_.targets, xdnd_.utf8String};
@@ -1616,22 +1703,20 @@ private:
           reply.xselection.property = request.property;
         }
         x.XSendEvent(display_, request.requestor, 0, 0, &reply);
-        x.XFlush(display_);
         return;
       }
 
       case SelectionNotify:
-        // Both the drop and the paste arrive here, and they are told apart by
-        // which PROPERTY the reply names. Handling either as the other reads a
-        // file list as clipboard text or the reverse.
-        if (event.xselection.property == xdnd_.clipboardProperty) {
+        // Both the drag and the paste arrive here, told apart by which SELECTION
+        // the reply names. Not by the property, which is empty when the answer
+        // is no: a refused paste was read as the file list of a drag.
+        if (event.xselection.selection == xdnd_.selection) {
+          filesArrived(event.xselection.property != 0);
+        } else if (event.xselection.property == xdnd_.clipboardProperty) {
           readClipboardReply();
-          return;
+        } else {
+          clipboardPending_ = false; // refused, so there is nothing to wait for
         }
-        // The file list we asked for has arrived. XDND transfers the data
-        // through a SELECTION, not in the message -- a path list can be longer
-        // than a client message's twenty bytes.
-        readDroppedFiles();
         return;
 
       case LeaveNotify:
@@ -2204,9 +2289,13 @@ private:
   Point lastMouse_;
   XdndAtoms xdnd_;
   ::Window dragSource_ = 0;
-  ::Time dropTime_ = 0;
   Point dragPoint_;
   bool dragHasUriList_ = false;
+  /** The names being dragged, fetched once per drag. */
+  enum class DragList { NotAsked, Asked, Here };
+  DragList dragList_ = DragList::NotAsked;
+  std::vector<std::string> dragFiles_;
+  bool dropWaiting_ = false; // let go before the names came
   ::Time lastClickTime_ = 0;
   int lastClickX_ = 0, lastClickY_ = 0;
 

@@ -1280,7 +1280,7 @@ inline Component* ToolbarItemComponent::customisationDialog() const {
   // dialog: the nearest ancestor that takes the keyboard is it.
   if (toolbar_) return toolbar_->customiser_.get();
   for (Component* c = parent(); c; c = c->parent())
-    if (c->wantsKeyboardFocus()) return c;
+    if (c->takesKeyboardFocus()) return c;
   return nullptr;
 }
 

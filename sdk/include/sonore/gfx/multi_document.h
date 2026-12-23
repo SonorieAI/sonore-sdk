@@ -692,7 +692,7 @@ private:
 
   static Component* firstFocusable(Component* c) {
     if (!c || !c->isVisible()) return nullptr;
-    if (c->wantsKeyboardFocus()) return c;
+    if (c->takesKeyboardFocus()) return c;
     for (Component* child : c->children())
       if (Component* found = firstFocusable(child)) return found;
     return nullptr;

@@ -754,7 +754,7 @@ private:
 
   static void collectFocusable(Component* c, std::vector<Component*>& out) {
     if (!c->isVisible()) return;
-    if (c->wantsKeyboardFocus()) out.push_back(c);
+    if (c->takesKeyboardFocus()) out.push_back(c);
     for (Component* child : c->children()) collectFocusable(child, out);
   }
 

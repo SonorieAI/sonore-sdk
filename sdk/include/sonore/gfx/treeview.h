@@ -206,7 +206,16 @@ public:
         node->isOpen = false;
       }
     }
+    // What was chosen inside a folder that closes is out of sight, and the
+    // folder is what is left of it: so the arrow keys go on from there, and
+    // whoever shows what is chosen is told.
+    bool inside = false;
+    if (!open)
+      for (const TreeNode* p = selected_ ? selected_->parent : nullptr; p && !inside; p = p->parent)
+        inside = p == node;
+    if (inside) selected_ = node;
     rebuild();
+    if (inside && onSelectionChange) onSelectionChange(selected_);
     return true;
   }
 
@@ -248,8 +257,12 @@ public:
   /** How far the rows are scrolled, in logical pixels. */
   float scrollPosition() const { return scroll_; }
 
-  /** Holds the scroll inside the new height. */
-  void resized() override { clampScroll(); }
+  /** Holds the scroll inside the new height, and shows the selected row if it
+   *  was chosen before there was one. */
+  void resized() override {
+    clampScroll();
+    if (showWhenSized_) scrollToShow(indexOf(selected_));
+  }
 
   /** Only the rows on screen, each indented by its depth, with a twisty on
    *  every node that might have children. */
@@ -322,8 +335,9 @@ public:
 
   bool mouseWheel(const MouseEvent&, float delta) override {
     if (rows_.empty()) return false;
+    const float before = scroll_;
     setScrollPosition(scroll_ - delta * rowHeight_ * 3.0f);
-    return true;
+    return scroll_ != before; // one that all fits, or is at its end, leaves it to the page
   }
 
   /**
@@ -437,14 +451,25 @@ private:
     if (rows_.empty()) return;
     const int clamped = index < 0 ? 0 : (index >= (int) rows_.size() ? (int) rows_.size() - 1
                                                                     : index);
-    setSelectedNode(rows_[(size_t) clamped]);
+    TreeNode* const node = rows_[(size_t) clamped];
+    if (node != selected_) {
+      setSelectedNode(node);
+      return;
+    }
+    // At either end nothing more is selected, and a tree that was scrolled away
+    // from it with the wheel still has to come back to it.
+    scrollToShow(clamped);
+    repaint();
   }
 
   /** The smallest scroll that brings a row into view. A tree that jumped to
    *  centre the selection would move the whole list under a user who pressed
    *  Down once. */
   void scrollToShow(int row) {
-    if (row < 0) return;
+    // Selected before the tree was given a size, there is nothing to work it out
+    // against yet: the row came to lie above the top.
+    showWhenSized_ = row >= 0 && localBounds().h <= 0.0f;
+    if (row < 0 || showWhenSized_) return;
     const float top = (float) row * rowHeight_;
     const float bottom = top + rowHeight_;
     if (top < scroll_) scroll_ = top;
@@ -488,6 +513,7 @@ private:
   float rowHeight_ = 20.0f;
   float indent_ = 14.0f;
   float scroll_ = 0.0f;
+  bool showWhenSized_ = false;
 };
 
 } // namespace gfx

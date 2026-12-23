@@ -286,15 +286,17 @@ public:
     // Where the boundary is in the LAYOUT, and the extent it was laid out
     // over -- both from the manager. The bar's x in its parent is that plus
     // wherever the row starts, and the parent's width is not the row's.
-    totalAtDown_ = manager_ ? manager_->laidOutTotal() : 0.0;
+    dragging_ = manager_ && isEnabled();
+    if (!dragging_) return;
+    totalAtDown_ = manager_->laidOutTotal();
     if (totalAtDown_ <= 0.0)
       if (Component* p = parent()) totalAtDown_ = vertical_ ? p->bounds().w : p->bounds().h;
-    startPosition_ = manager_ ? manager_->itemStart(index_) : 0.0;
+    startPosition_ = manager_->itemStart(index_);
     downRoot_ = vertical_ ? e.rootPosition.x : e.rootPosition.y;
   }
 
   void mouseDrag(const MouseEvent& e) override {
-    if (!manager_) return;
+    if (!dragging_) return;
     // In ROOT coordinates, which stay put while the bar moves. Measured in
     // the bar's own, each re-layout moved the origin the next move was
     // measured from, and the boundary jumped back on every other event.
@@ -331,6 +333,7 @@ private:
   double startPosition_ = 0.0;
   double totalAtDown_ = 0.0;
   float downRoot_ = 0.0f;
+  bool dragging_ = false;
 };
 
 } // namespace gfx

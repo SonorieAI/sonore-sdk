@@ -514,7 +514,8 @@ public:
       Component* comp = it->component;
       const Rect to = it->to;
       const Rect now_ = Rect(lerp(it->from.x, it->to.x, f), lerp(it->from.y, it->to.y, f),
-                             lerp(it->from.w, it->to.w, f), lerp(it->from.h, it->to.h, f));
+                             std::max(0.0f, lerp(it->from.w, it->to.w, f)),
+                             std::max(0.0f, lerp(it->from.h, it->to.h, f)));
 
       if (finished) {
         // Snapped to the exact target, not to whatever the interpolation

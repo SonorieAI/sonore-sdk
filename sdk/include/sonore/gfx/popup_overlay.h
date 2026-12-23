@@ -169,7 +169,7 @@ public:
       // owner can outlive it, and a pointer to a destroyed owner is not one
       // to call wantsKeyboardFocus on.
       const Component* top = host->root();
-      if (owner && detail::overlayTreeContains(top, owner) && owner->wantsKeyboardFocus())
+      if (owner && detail::overlayTreeContains(top, owner) && owner->takesKeyboardFocus())
         router->setFocus(owner);
       else if (before != this && detail::overlayTreeContains(top, before))
         router->setFocus(before);

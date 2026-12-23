@@ -164,7 +164,7 @@ const NOT_A_CAPABILITY = new Set([
 
   // ── Internal machinery of something that IS a row ──
   "HuffmanTable", "Inflater", "Rasteriser", "Edge", "Contour", "SysexAssembler",
-  "XlibApi", "CoreGraphicsApi", "Api", "LinearKernel", "ZeroOrderHoldKernel",
+  "XlibApi", "ErrorTrap", "CoreGraphicsApi", "Api", "LinearKernel", "ZeroOrderHoldKernel",
   "ThumbnailBucket", "WaveformBucket", "HalfBandFilter", "ChebyshevSection",
   "Chebyshev2Section", "SampleStage", "Overlay", "PopupContent", "GroupTable",
   "Sysex7Assembler", "RpnDetector", "LambdaChangeListener",

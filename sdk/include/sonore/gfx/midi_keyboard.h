@@ -113,6 +113,7 @@ public:
    *  go out silently; a note the MOUSE is holding is ended with onNoteOff,
    *  because the owner sent its note-on and is waiting for the off. */
   void allNotesOff() {
+    releaseMouseNote(); // which somebody was told had begun
     bool any = false;
     for (size_t i = 0; i < held_.size(); ++i) {
       if (held_[i]) any = true;
@@ -205,6 +206,7 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    down_ = true;
     playFrom(e.position);
   }
 
@@ -216,10 +218,15 @@ public:
     const int note = noteAt(e.position);
     if (note == mouseNote_) return;
     releaseMouseNote();
-    if (note >= 0) startNote(note, velocityAt(e.position, note));
+    // Unless being told of that took the keyboard away: the release that would
+    // end the next note has been already.
+    if (note >= 0 && down_) startNote(note, velocityAt(e.position, note));
   }
 
-  void mouseUp(const MouseEvent&) override { releaseMouseNote(); }
+  void mouseUp(const MouseEvent&) override {
+    down_ = false;
+    releaseMouseNote();
+  }
 
   /** The pointer leaving with the button down ends the note. A keyboard that
    *  kept it sounding would leave a stuck note the user has no way to stop.
@@ -278,7 +285,7 @@ private:
     const int note = noteAt(p);
     if (note < 0) return;
     releaseMouseNote();
-    startNote(note, velocityAt(p, note));
+    if (down_) startNote(note, velocityAt(p, note));
   }
 
   void startNote(int note, float velocity) {
@@ -319,6 +326,7 @@ private:
 
   int lowest_ = 48, highest_ = 84;
   int mouseNote_ = -1;
+  bool down_ = false;
   int hoverNote_ = -1;
   std::vector<bool> held_ = std::vector<bool>(128, false);
 };

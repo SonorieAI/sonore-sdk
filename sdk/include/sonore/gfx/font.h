@@ -620,6 +620,8 @@ public:
    *
    * Lines past the bottom are DROPPED rather than drawn outside, because a
    * paragraph that overflowed its panel would paint over whatever is under it.
+   * So is one that is only partly past it. The first is always drawn: a label in
+   * a box a pixel too short should say something.
    */
   void drawWrapped(Graphics& g, const std::string& utf8, const Rect& area,
                    Justify justify = Justify::Left) const {
@@ -628,7 +630,8 @@ public:
     const float step = lineHeight();
     float baseline = area.y + ascent();
     for (const std::string& line : lines) {
-      if (baseline - ascent() >= area.bottom()) break;
+      const bool first = &line == &lines.front();
+      if (!first && baseline + descent() > area.bottom() + 0.5f) break;
       float x = area.x;
       if (justify != Justify::Left) {
         const float w = stringWidth(line);

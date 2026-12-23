@@ -225,10 +225,12 @@ public:
       lines.emplace_back();
       float used = 0.0f;
       for (size_t i = 0; i < items.size(); ++i) {
-        const float outer = baseMain(items[i], horizontal) + marginMain(items[i], horizontal);
+        // At the size it can actually have.
+        const float outer = clampMain(items[i], baseMain(items[i], horizontal), horizontal) +
+                            marginMain(items[i], horizontal);
         // Never an EMPTY line: an item wider than the container would otherwise
         // start a line, not fit, start another, and so on forever.
-        if (!lines.back().empty() && used + outer > mainSize) {
+        if (!lines.back().empty() && used + outer > mainSize + 0.01f) {
           lines.emplace_back();
           used = 0.0f;
         }
@@ -243,7 +245,8 @@ public:
     for (size_t l = 0; l < lines.size(); ++l) {
       float tallest = 0.0f;
       for (size_t i : lines[l]) {
-        const float outer = baseCross(items[i], horizontal) + marginCross(items[i], horizontal);
+        const float outer = clampCross(items[i], baseCross(items[i], horizontal), horizontal) +
+                            marginCross(items[i], horizontal);
         if (outer > tallest) tallest = outer;
       }
       lineCross[l] = tallest;
@@ -317,87 +320,78 @@ private:
     const float mainStart = horizontal ? area.x : area.y;
 
     std::vector<float> sizes(line.size(), 0.0f);
-    float used = 0.0f;
+    float margins = 0.0f, hypothetical = 0.0f;
     for (size_t k = 0; k < line.size(); ++k) {
       const FlexItem& item = items[line[k]];
       // Held to its limits from the START -- CSS's hypothetical main size.
       // Clamped only while distributing, an item with nothing to flex, or a
       // row that fitted exactly, kept a size its own maximum forbade.
       sizes[k] = clampMain(item, baseMain(item, horizontal), horizontal);
-      used += sizes[k] + marginMain(item, horizontal);
+      hypothetical += sizes[k];
+      margins += marginMain(item, horizontal);
     }
 
     // ── Distribute, freezing whatever hits a limit ─────────────────────────
     //
-    // This is CSS's algorithm and not an approximation of it, because the
-    // approximation failed a case any plugin would hit. The first version ran
-    // two passes: one distribution, one to hand back what clamping took. With
-    // an item capped by maxWidth beside an uncapped one, two passes leave a
-    // third of the space unspent -- the cap absorbs its share, the second pass
-    // gives away half of what came back, and the third pass that would have
-    // finished the job never runs.
-    //
-    // Freezing costs one loop and is exactly right: an item that hits its
-    // minimum or maximum stops taking part, and everything left divides what
-    // remains. It terminates because each round freezes at least one item or
-    // spends everything.
+    // This is CSS's algorithm ("Resolving Flexible Lengths") and not an
+    // approximation of it, because two approximations failed cases any plugin
+    // would hit. Two passes left space unspent beside an item capped by its
+    // maximum. Then handing out the remainder from where each item had got to
+    // overflowed the row beside one held up by its minimum: its neighbours had
+    // taken their full share by the time it turned out to need more than its
+    // own. So every round starts again from the bases, and only the items whose
+    // limit moved the total the way it ended up moving are settled by it.
+    // It terminates because each round settles at least one.
     {
+      const bool growing = hypothetical + margins < mainSize;
       std::vector<bool> frozen(line.size(), false);
-      for (size_t k = 0; k < line.size(); ++k) {
+      std::vector<float> wanted(line.size(), 0.0f);
+      const auto factorOf = [&](size_t k) {
         const FlexItem& item = items[line[k]];
-        // An item with no flexibility in the direction needed is frozen from
-        // the start, so it never soaks up a share it cannot keep.
-        if (item.grow <= 0.0f && item.shrink <= 0.0f) frozen[k] = true;
+        return growing ? item.grow : item.shrink * baseMain(item, horizontal);
+      };
+      for (size_t k = 0; k < line.size(); ++k) {
+        const float base = baseMain(items[line[k]], horizontal);
+        // One that cannot go the way that is needed stays the size it is.
+        frozen[k] = !(factorOf(k) > 0.0f) || (growing ? base > sizes[k] : base < sizes[k]);
       }
 
-      for (size_t round = 0; round <= line.size(); ++round) {
-        float free = mainSize - used;
-        if (free > -0.01f && free < 0.01f) break;
+      for (size_t round = 0; round < line.size(); ++round) {
+        float free = mainSize - margins, weight = 0.0f;
+        for (size_t k = 0; k < line.size(); ++k) {
+          free -= frozen[k] ? sizes[k] : baseMain(items[line[k]], horizontal);
+          if (!frozen[k]) weight += factorOf(k);
+        }
+        if (!(weight > 0.0f)) break; // nothing left that can move
+        if (growing ? free < 0.0f : free > 0.0f) free = 0.0f;
 
-        const bool growing = free > 0.0f;
-        float weight = 0.0f;
+        float violation = 0.0f;
         for (size_t k = 0; k < line.size(); ++k) {
           if (frozen[k]) continue;
           const FlexItem& item = items[line[k]];
-          if (growing) weight += item.grow;
-          else weight += item.shrink * baseMain(item, horizontal);
+          wanted[k] = baseMain(item, horizontal) + free * (factorOf(k) / weight);
+          sizes[k] = clampMain(item, wanted[k], horizontal);
+          violation += sizes[k] - wanted[k];
         }
-        if (weight <= 0.0f) break; // nothing left that can move
-
-        bool anyFroze = false;
-        float moved = 0.0f;
-        for (size_t k = 0; k < line.size(); ++k) {
-          if (frozen[k]) continue;
-          const FlexItem& item = items[line[k]];
-          const float share = growing ? item.grow
-                                      : item.shrink * baseMain(item, horizontal);
-          if (share <= 0.0f) {
-            frozen[k] = true;
-            anyFroze = true;
-            continue;
-          }
-          const float wanted = sizes[k] + free * (share / weight);
-          const float got = clampMain(item, wanted, horizontal);
-          if (got != wanted) {
-            // It hit a limit. Take what it could, and let the rest be shared
-            // out among whatever is still free.
-            frozen[k] = true;
-            anyFroze = true;
-          }
-          moved += got - sizes[k];
-          sizes[k] = got;
-        }
-        used += moved;
-        if (!anyFroze) break; // everything took its full share; nothing left to do
+        if (violation == 0.0f) break; // everything has what it wanted
+        for (size_t k = 0; k < line.size(); ++k)
+          if (!frozen[k]) frozen[k] = violation > 0.0f ? sizes[k] > wanted[k] : sizes[k] < wanted[k];
       }
     }
+    float used = margins;
+    for (float size : sizes) used += size;
 
     // ── Where the line starts, and what sits between items ─────────────────
     const float free = mainSize - used;
     float cursor = mainStart;
     float between = 0.0f;
     const float n = (float) line.size();
-    switch (justifyContent) {
+    // With no room to share there is nothing to put between the items, so they
+    // run over the edge as CSS has them do, instead of over each other.
+    Justify2 justify = justifyContent;
+    if (free < 0.0f && justify != Justify2::End && justify != Justify2::Centre)
+      justify = Justify2::Start;
+    switch (justify) {
       case Justify2::Start:
         break;
       case Justify2::End:
@@ -617,8 +611,11 @@ public:
         if (r > item.row) h += rowGap;
       }
 
+      // Never negative, as in a FlexBox: margins wider than their cell are a
+      // control there is no room for.
       item.component->setBounds({x + item.margin.left, y + item.margin.top,
-                                 w - item.margin.horizontal(), h - item.margin.vertical()});
+                                 std::max(0.0f, w - item.margin.horizontal()),
+                                 std::max(0.0f, h - item.margin.vertical())});
     }
   }
 

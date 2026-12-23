@@ -95,6 +95,108 @@ static void postMotion(::Display* d, Window w, int x, int y, unsigned state, Tim
   XSendEvent(d, w, 0, PointerMotionMask, &e);
 }
 
+/** Takes WAVs, decided the way a plugin would: by looking at the names. */
+struct WavTarget : Component {
+  int asked = 0, askedBlind = 0, enters = 0, exits = 0, drops = 0;
+  std::vector<std::string> got;
+
+  void forget() {
+    asked = askedBlind = enters = exits = drops = 0;
+    got.clear();
+  }
+  bool isInterestedInFileDrag(const std::vector<std::string>& files) override {
+    ++asked;
+    if (files.empty()) ++askedBlind;
+    for (const std::string& f : files)
+      if (f.size() > 4 && f.compare(f.size() - 4, 4, ".wav") == 0) return true;
+    return false;
+  }
+  void fileDragEnter(const std::vector<std::string>&, Point) override { ++enters; }
+  void fileDragExit() override { ++exits; }
+  void filesDropped(const std::vector<std::string>& files, Point) override {
+    ++drops;
+    got = files;
+  }
+};
+
+/**
+ * The other half of a drag: a file manager, speaking XDND version 5.
+ *
+ * On its own connection and its own window, because that is what makes it a
+ * test: every message and the file list itself go through the server, as they
+ * do between two programs.
+ */
+struct FileManager {
+  ::Display* d;
+  Window target, window;
+  std::string list;
+  int statuses = 0, finishes = 0, served = 0;
+  bool willTake = false, took = false;
+  Atom selection, uriList;
+
+  FileManager(::Display* display, Window to, std::string files)
+      : d(display), target(to), list(std::move(files)) {
+    window = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 8, 8, 0, 0, 0);
+    selection = atom("XdndSelection");
+    uriList = atom("text/uri-list");
+    XSetSelectionOwner(d, selection, window, CurrentTime);
+  }
+  Atom atom(const char* name) const { return XInternAtom(d, name, 0); }
+
+  void send(const char* type, long l1, long l2, long l3, long l4) const {
+    XEvent e{};
+    e.type = ClientMessage;
+    e.xclient.display = d;
+    e.xclient.window = target;
+    e.xclient.message_type = atom(type);
+    e.xclient.format = 32;
+    const long data[5] = {(long) window, l1, l2, l3, l4};
+    for (int i = 0; i < 5; ++i) e.xclient.data.l[i] = data[i];
+    XSendEvent(d, target, 0, 0, &e);
+    XFlush(d);
+  }
+  void enter() const { send("XdndEnter", 5L << 24, (long) uriList, 0, 0); }
+  void moveTo(int x, int y) const {
+    int rx = 0, ry = 0;
+    Window child = 0;
+    XTranslateCoordinates(d, target, DefaultRootWindow(d), x, y, &rx, &ry, &child);
+    send("XdndPosition", 0, ((long) rx << 16) | ry, CurrentTime, (long) atom("XdndActionCopy"));
+  }
+  void leave() const { send("XdndLeave", 0, 0, 0, 0); }
+  void drop() const { send("XdndDrop", 0, CurrentTime, 0, 0); }
+
+  /** Answers whatever has arrived. */
+  void answer() {
+    while (XPending(d) > 0) {
+      XEvent e;
+      XNextEvent(d, &e);
+      if (e.type == SelectionRequest) {
+        const XSelectionRequestEvent& r = e.xselectionrequest;
+        XEvent reply{};
+        reply.type = SelectionNotify;
+        reply.xselection.requestor = r.requestor;
+        reply.xselection.selection = r.selection;
+        reply.xselection.target = r.target;
+        reply.xselection.time = r.time;
+        if (r.selection == selection && r.target == uriList && !list.empty()) {
+          XChangeProperty(d, r.requestor, r.property, r.target, 8, PropModeReplace,
+                          (const unsigned char*) list.data(), (int) list.size());
+          reply.xselection.property = r.property;
+          ++served;
+        }
+        XSendEvent(d, r.requestor, 0, 0, &reply);
+      } else if (e.type == ClientMessage && e.xclient.message_type == atom("XdndStatus")) {
+        ++statuses;
+        willTake = (e.xclient.data.l[1] & 1) != 0;
+      } else if (e.type == ClientMessage && e.xclient.message_type == atom("XdndFinished")) {
+        ++finishes;
+        took = (e.xclient.data.l[1] & 1) != 0;
+      }
+    }
+    XFlush(d);
+  }
+};
+
 int main() {
   std::printf("── x11 window ──\n");
 
@@ -787,6 +889,134 @@ int main() {
     editorA.close();
     check(*Clipboard::setter() == nullptr && *Clipboard::getter() == nullptr,
           "and with no editor open, nothing claims to serve");
+  }
+
+  // -- A whole drag, from another program ----------------------------------
+  //
+  // Everything above this drove the parts. The parts were right and no plugin
+  // that checked a file's extension could be dropped on, because the window
+  // asked it before it had asked the file manager for the names.
+  std::printf("\n-- dragging files --\n");
+  {
+    Component page3;
+    WavTarget wavs;
+    wavs.setBounds({0.0f, 0.0f, 100.0f, 100.0f});
+    page3.addChild(&wavs);
+    NativeWindowX11 dropWindow;
+    check(dropWindow.open(nullptr, page3, 200, 100), "a window with a target in its left half");
+    const Window dropId = (Window) (uintptr_t) dropWindow.handle();
+    const auto settle = [&](FileManager& from) {
+      XSync(poster, 0);
+      for (int i = 0; i < 30; ++i) {
+        dropWindow.processEvents();
+        usleep(1000);
+        from.answer();
+      }
+    };
+
+    {
+      FileManager from(poster, dropId, "file:///home/u/My%20Samples/kick.wav\r\n");
+      from.enter();
+      from.moveTo(50, 50);
+      settle(from);
+      check(from.statuses == 1, "hovering is answered, once");
+      check(from.willTake, "a target that looks for .wav takes a .wav while it is still in the air");
+      check(wavs.askedBlind == 0, "and was never asked about files it was not told the names of");
+      check(wavs.enters == 1 && wavs.exits == 0, "it is lit");
+      from.moveTo(150, 50);
+      settle(from);
+      check(from.statuses == 2 && !from.willTake, "over the other half there is nothing to take it");
+      check(wavs.exits == 1, "and the target is no longer lit");
+      from.moveTo(50, 50);
+      settle(from);
+      check(from.willTake && from.served == 1, "back again, and the list was only fetched once");
+      from.drop();
+      settle(from);
+      check(wavs.drops == 1 && wavs.got.size() == 1 && wavs.got[0] == "/home/u/My Samples/kick.wav",
+            "letting go delivers the path");
+      check(from.finishes == 1 && from.took, "and tells the file manager it was taken");
+      check(wavs.enters == wavs.exits, "with nothing left lit");
+      XDestroyWindow(poster, from.window);
+    }
+    {
+      wavs.forget();
+      FileManager from(poster, dropId, "file:///home/u/notes.txt\r\n");
+      from.enter();
+      from.moveTo(50, 50);
+      settle(from);
+      check(from.statuses == 1 && !from.willTake, "a text file is refused before it is let go");
+      from.leave();
+      settle(from);
+      check(wavs.enters == 0 && wavs.drops == 0, "and leaves no trace");
+      XDestroyWindow(poster, from.window);
+    }
+    {
+      // Hover, and every message of the drag, before the window reads one.
+      wavs.forget();
+      FileManager from(poster, dropId, "file:///a.wav\r\n");
+      from.enter();
+      from.moveTo(50, 50);
+      from.drop();
+      settle(from);
+      check(wavs.drops == 1 && from.finishes == 1 && from.took,
+            "a drop that overtakes the file list waits for it");
+      XDestroyWindow(poster, from.window);
+    }
+    {
+      // A program that offers a list and then has none to give.
+      wavs.forget();
+      FileManager from(poster, dropId, "");
+      from.enter();
+      from.moveTo(50, 50);
+      settle(from);
+      check(from.statuses == 1 && !from.willTake, "a list that never comes is a refusal, not a hang");
+      XDestroyWindow(poster, from.window);
+    }
+
+    // The file manager crashes while its drag is over the window. Writing to
+    // a window that is gone is an X error, and what Xlib does with an X error
+    // nobody handles is exit() -- in a plugin, taking the host and the
+    // session with it. Reaching the next line is the check.
+    std::fflush(stdout);
+    {
+      wavs.forget();
+      FileManager from(poster, dropId, "file:///a.wav\r\n");
+      from.enter();
+      from.moveTo(50, 50);
+      settle(from);
+      from.moveTo(150, 50);
+      XDestroyWindow(poster, from.window);
+      settle(from);
+      check(dropWindow.isOpen(), "the file manager dies mid-drag and the host does not");
+    }
+    {
+      wavs.forget();
+      FileManager from(poster, dropId, "file:///a.wav\r\n");
+      from.enter();
+      from.moveTo(50, 50);
+      settle(from);
+      const bool lit = wavs.enters == 1 && wavs.exits == 0;
+      XDestroyWindow(poster, from.window);
+      settle(from);
+      check(lit && wavs.exits == 1, "and a target it was hovering over goes dark");
+    }
+    {
+      // The same for the clipboard: whoever pasted may be gone before the
+      // answer is.
+      dropWindow.setClipboardText("copied");
+      const Window asker = XCreateSimpleWindow(poster, DefaultRootWindow(poster), 0, 0, 8, 8, 0, 0, 0);
+      const Atom utf8 = XInternAtom(poster, "UTF8_STRING", 0);
+      XConvertSelection(poster, XInternAtom(poster, "CLIPBOARD", 0), utf8, utf8, asker, CurrentTime);
+      XDestroyWindow(poster, asker);
+      XSync(poster, 0);
+      for (int i = 0; i < 20; ++i) {
+        dropWindow.processEvents();
+        usleep(1000);
+      }
+      check(dropWindow.isOpen(), "a program that pastes and quits does not take the host along");
+    }
+    dropWindow.close();
+    page3.removeChild(&wavs);
   }
 
   XCloseDisplay(poster);

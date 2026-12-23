@@ -410,7 +410,7 @@ private:
     if (!c || !c->isVisible()) return nullptr;
     for (Component* child : c->children()) {
       if (child == &close_ || !child->isVisible()) continue;
-      if (child->wantsKeyboardFocus()) return child;
+      if (child->takesKeyboardFocus()) return child;
       if (Component* deeper = firstFocusable(child)) return deeper;
     }
     return c == &body_ && close_.isVisible() ? &close_ : nullptr;

@@ -360,7 +360,7 @@ public:
    *  the view made first responder so the keys follow it. */
   bool focus(id element) {
     Component* c = liveComponentOf(element);
-    if (!c || !router_ || !c->wantsKeyboardFocus()) return false;
+    if (!c || !router_ || !c->takesKeyboardFocus()) return false;
     router_->setFocus(c);
     id win = window();
     if (win) send<BOOL>(win, sel("makeFirstResponder:"), view_);
