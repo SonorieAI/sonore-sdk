@@ -844,6 +844,10 @@ struct SurfaceRequest {
   OpenGLVersion version = OpenGLVersion::defaultGLVersion;
   bool multisampling = false;
   void* shareWith = nullptr;
+  /** Runs what it is given while no thread has `shareWith` current; empty where
+   *  nobody can arrange that. Windows only: a driver there may refuse to share
+   *  with a context in use, and NVIDIA's does. */
+  std::function<void(const std::function<void()>&)> withShareReleased;
 };
 
 /** Where the surface goes, in the units the platform positions children in:
@@ -1168,9 +1172,13 @@ public:
       return false;
     }
 
-    context_ = createContext(request);
+    if (request.shareWith && request.withShareReleased)
+      request.withShareReleased([&]() { context_ = createContext(request); });
+    else
+      context_ = createContext(request);
     if (!context_) {
-      error = request.version == OpenGLVersion::defaultGLVersion
+      error = request.shareWith ? "the driver cannot create an OpenGL context of this version that shares with the other"
+              : request.version == OpenGLVersion::defaultGLVersion
                   ? "wglCreateContext failed"
                   : "the driver cannot create the requested core-profile OpenGL version";
       destroy();

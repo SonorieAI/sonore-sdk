@@ -631,6 +631,9 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Standalone
 
+- A MIDI keyboard pulled out lets go of the notes it was holding, and plays again when it is plugged back in. A held note sounded for ever, and the keyboard did nothing until it was chosen again. One plugged in after the program started is found as well.
+- `--midi-in-file` tells the plugin the song's tempo, position and time signature through `setTransport()`. A synced delay ran at 120 beside notes placed by the file's own tempo.
+- A plugin that asks is told its extra outputs and its sidechain are not in use.
 - Linux, JACK: the app connects to the sound card when a MIDI interface is listed before it. It asked for any input port, took the MIDI ones and was silent.
 - Linux, ALSA: a named device that opens and then refuses the format falls back to the default, for playing and for recording, as one that is not there does.
 - Monitoring an input works with large output blocks. The cushion before the first read did not know how much the output asks for, so blocks over 512 frames (PipeWire's go to 8192) came up short and crackled. Delay that built up while the output was away is dropped after half a second instead of staying.
@@ -686,6 +689,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### DSP
 
+- `ChannelMatrix::buildFromRoles()` sends each of several channels with the same role, or with none, to its own place. The four of an ambisonic bus were all summed into the first. The top side pair and the top front and back centres fold down to the fronts like the other overhead channels; they were dropped.
+- `rolesFromMask()`, and so `ProcessContext::roleOf()`, says `kChannelUnknown` for a channel with no speaker of ours. It gave numbers from 20 up, which are no role.
 - `PlateReverb`, `SpringReverb` and `StereoDelay` tell the host a tail as long as the one they have. A plate with a decay of 0 gave a quarter of it, a spring up to 30 % less and a delay one repeat less, and an export ends where the tail was said to.
 - `LoudnessMeter` knows every layout from mono to 7.1: no LFE, the surrounds 1.5 dB up. It knew 5.1, so a 7.1 mix was measured with its LFE in it and a 5.0 one with its surrounds down.
 - `GrainEngine`: a pitched grain from far into a long buffer is as clean as one from its start; it was read to a sixty-fourth of a sample, which hissed.
@@ -851,6 +856,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### MIDI and OSC
 
+- A MIDI file's time signatures are read and written (`MidiFileData::timeSignatures`); a file read and written back lost them. `MidiSequence::transportAt()` says where the song is at a given time.
 - An OSC message that is an address and nothing else, as some older senders write one with no arguments, is received.
 - Round 30, MIDI 2.0 and SysEx:
   - `Sysex7Assembler` never makes a malformed packet part of a message. A packet with a reserved status (4-F) was taken as a continue and its bytes added to the open message; one claiming more than six bytes was skipped, and the end packet closed the message over the hole. Reserved statuses are ignored, as `Sysex8Assembler` does, and an over-long packet abandons the open message and counts it in `dropped()`. (f8aa74d)
@@ -918,6 +924,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- Windows: `OpenGLContext::setSharedContext()` works with a context that is already drawing. NVIDIA's driver refuses to share with one in use on another thread, so a second editor could not share the first one's textures.
 - Linux: a page works as an editor in a host that is not a GTK program, which is most of them. Nobody ran GTK's loop there, and the window was never shown, so the editor stayed blank. The host's timer now runs it.
 - Linux: starting GTK inside a host no longer changes the host's locale, ends the process on an X error or on a Wayland session, or loads GTK 3 beside another GTK. A host that destroys its window before the editor is survived.
 - Linux: a page follows the scale the host gives the editor, and is loaded again if WebKit's process for it dies.

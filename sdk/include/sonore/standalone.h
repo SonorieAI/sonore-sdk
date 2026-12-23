@@ -47,6 +47,7 @@
 #error "standalone.h is only meant for SONORE_BUILD_STANDALONE builds"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -233,6 +234,11 @@ inline void runDspStandalone(T& dsp, AudioBlock<float>& block, const float* para
                        scBlock,  midi,      midiOut,
                        numRoles ? roles : nullptr, &expression,
                        nullptr,  true,      offline};
+    // And nobody hears those buses or plays into that key: a DSP that asks can
+    // leave the work out.
+    static constexpr bool kNoneActive[clapwrap::kMaxAuxOutputs] = {};
+    ctx.auxActive = kNoneActive;
+    ctx.sidechainActive = false;
     dsp.process(ctx, params);
     if (sink) {
       for (const auto& entry : midiOut) {
@@ -444,6 +450,12 @@ struct App {
    *  block sends All Notes Off on every channel, or the notes it was holding
    *  sound until something else releases them. */
   std::atomic<bool> midiReleaseAll{false};
+  /** [main-thread] What followMidi() goes by: the inputs there were when it
+   *  last looked, the name of the one that is playing (empty for every one at
+   *  once), and whether it is waiting for that one, or for any, to appear. */
+  std::vector<std::string> midiSeen;
+  std::string midiListed; ///< The playing input's name, as listDevices() has it.
+  bool midiAwaited = false; ///< No input is open, and one is wanted.
 
   /** Where the plugin's OWN notes go, if anywhere. Null is the normal case
    *  and means the same thing it always did -- a synth has nothing to send
@@ -518,7 +530,12 @@ inline void processBlock(App& app, float* left, float* right, uint32_t frames,
     std::memset(right, 0, frames * sizeof(float));
   }
 
-  clapwrap::sendTransport(inst->dsp, TransportInfo{});
+  // A MIDI file being played is a song, and it says where it is: a synced delay
+  // ran at 120 beside one whose tempo had just placed its notes.
+  clapwrap::sendTransport(inst->dsp,
+                          app.midiFileLoaded
+                              ? app.midiIn.transportAt((double) app.framesElapsed / app.sampleRate)
+                              : TransportInfo{});
   // The device is stereo; a mono-only DSP processes the left channel and the
   // result is mirrored so both speakers play, and a DSP that only runs wider
   // gets silent channels past the two, whose output is not played.
@@ -1305,6 +1322,68 @@ inline void stopMidi(App& app) {
   app.midiOpen = false; // the audio thread stops draining before the device goes
   app.midiDevice.close();
   app.midiIndex = -1;
+  app.midiAwaited = false;
+}
+
+/** [main-thread] Open input `index` (-1 for whichever the platform starts
+ *  with) and note which one that is, for followMidi(). */
+inline bool openMidi(App& app, int index) {
+  app.midiOpen = app.midiDevice.open(&app.midiQueue, index);
+  app.midiAwaited = !app.midiOpen;
+  if (!app.midiOpen) {
+    // The one that was asked for is the one to wait for: another program may
+    // have it.
+    if (index >= 0) app.midiListed = detail::listedDevice(midiin::Device::listDevices(), index);
+    return false;
+  }
+  app.midiIndex = index >= 0 ? index : 0;
+  app.midiSeen = midiin::Device::listDevices();
+  app.midiListed = detail::listedDevice(app.midiSeen, app.midiIndex);
+  // A Mac with nothing chosen listens to every source there is, and says so
+  // where the name goes.
+  if (index < 0 && app.midiSeen.size() > 1 && app.midiDevice.deviceName() != app.midiListed)
+    app.midiListed.clear();
+  return true;
+}
+
+/**
+ * [main-thread] The keyboard has been pulled out, or has come back: asked now
+ * and then. True when something changed.
+ *
+ * Nothing said so. A note held when the cable came out went on for ever, since
+ * its end was going to come down that cable, and the keyboard plugged in again
+ * a moment later did nothing until somebody opened the picker. It is waited for
+ * by its name. Another one is not taken in its place: which of the others is
+ * meant to play is not ours to guess.
+ */
+inline bool followMidi(App& app) {
+  if (!app.midiOpen && !app.midiAwaited) return false;
+  std::vector<std::string> now = midiin::Device::listDevices();
+  if (app.midiOpen) {
+    if (now == app.midiSeen) return false;
+    const bool everyOne = app.midiListed.empty();
+    // Counted, since two keyboards of one make have one name.
+    const auto there = [&](const std::vector<std::string>& list) {
+      return std::count(list.begin(), list.end(), app.midiListed);
+    };
+    if (!everyOne && there(now) >= there(app.midiSeen)) {
+      app.midiIndex = detail::findListedDevice(now, app.midiIndex, app.midiListed);
+      app.midiSeen = std::move(now);
+      return true;
+    }
+    std::printf("  MIDI input: %s\n",
+                everyOne ? "what is connected has changed" : (app.midiListed + " has gone").c_str());
+    stopMidi(app);
+    app.midiAwaited = true;
+    if (!everyOne) return true;
+  }
+  if (now.empty()) return false;
+  const int index =
+      app.midiListed.empty() ? -1 : detail::findListedDevice(now, 0, app.midiListed);
+  if (index < 0 && !app.midiListed.empty()) return false;
+  if (!openMidi(app, index)) return false;
+  std::printf("  MIDI input: %s\n", app.midiDevice.deviceName().c_str());
+  return true;
 }
 
 /**
@@ -1337,9 +1416,8 @@ inline void startMidi(App& app, int deviceIndex = -1) {
   // Another keyboard in place of this one: whatever this one was holding is
   // released, since its note-offs will never come.
   if (app.midiOpen) app.midiReleaseAll.store(true, std::memory_order_release);
-  app.midiOpen = app.midiDevice.open(&app.midiQueue, chosen);
-  if (app.midiOpen) {
-    app.midiIndex = chosen >= 0 ? chosen : 0;
+  app.midiListed.clear();
+  if (openMidi(app, chosen)) {
     if (deviceIndex >= 0) rememberMidi(deviceIndex);
     const std::string& name = app.midiDevice.deviceName();
     std::printf("  MIDI input: %s\n", name.empty() ? "connected" : name.c_str());
@@ -2088,6 +2166,7 @@ inline void pollDevices(Instance* inst, DeviceHub& hub, uint64_t& nextPollTick,
   if (hub.serviceDeviceLost()) pushDevices(inst, hub);
   if (tick < nextPollTick) return;
   nextPollTick = tick + everyTicks;
+  followMidi(hub.app);
   // Only when it actually differs. Pushing an identical list every two
   // seconds would rebuild the page's <select> under whatever the user was
   // in the middle of choosing.

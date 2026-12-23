@@ -1654,6 +1654,7 @@ inline uint64_t defaultChannelMask(uint32_t width) {
 
 /** Channel order follows ASCENDING role: channel 0 is the lowest set bit.
  *  Both CLAP and VST3 order their channels this way, so one rule serves both.
+ *  A bit past the last role is a channel with none, kChannelUnknown.
  *  Writes at most `capacity` roles and returns how many it wrote. */
 inline uint32_t rolesFromMask(uint64_t mask, uint8_t* out, uint32_t capacity) {
   // The set bits only, lowest first: the wrappers rebuild this every block,
@@ -1662,7 +1663,7 @@ inline uint32_t rolesFromMask(uint64_t mask, uint8_t* out, uint32_t capacity) {
   while (mask && n < capacity) {
     uint8_t role = 0;
     for (uint64_t m = mask; !(m & 1u); m >>= 1) ++role;
-    out[n++] = role;
+    out[n++] = role <= kChannelTSR ? role : (uint8_t) kChannelUnknown;
     mask &= mask - 1; // clear the lowest set bit
   }
   return n;

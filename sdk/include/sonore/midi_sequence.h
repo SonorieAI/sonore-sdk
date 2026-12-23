@@ -25,6 +25,7 @@
 
 #include "audio.h"
 #include "midi_file.h"
+#include "transport.h"
 
 namespace sonore {
 
@@ -55,6 +56,7 @@ class MidiSequence {
 public:
   /** No events. */
   void clear() {
+    map_.clear();
     events_.clear();
     sorted_ = true;
   }
@@ -337,8 +339,49 @@ public:
     for (const MidiTrack& track : file.tracks)
       for (const MidiFileEvent& event : track.events)
         sequence.addEvent(event.message, secondsAt(event.tick));
+    sequence.buildMap(file);
     sequence.updateMatchedPairs();
     return sequence;
+  }
+
+  /**
+   * Where the song is, `seconds` in: tempo, beat, bar and signature, as a host
+   * would say it, and playing.
+   *
+   * The notes alone are not the song. A delay set to eighths or an arpeggiator
+   * locked to the bar needs to know what it is playing along with, and only the
+   * file it came from can say. A sequence that did not come from one is at 120
+   * in 4/4, which is what a file that does not say means too.
+   *
+   * [any-thread] beside other reads; allocates nothing, so an audio callback
+   * can ask every block.
+   */
+  TransportInfo transportAt(double seconds) const {
+    const auto after =
+        std::upper_bound(map_.begin(), map_.end(), seconds,
+                         [](double time, const MapPoint& p) { return time < p.seconds; });
+    const MapPoint p = after == map_.begin() ? MapPoint{} : *(after - 1);
+
+    TransportInfo t;
+    t.isPlaying = true;
+    t.hasTempo = t.hasBeats = t.hasSeconds = true;
+    t.tempo = p.bpm;
+    t.positionSeconds = seconds;
+    t.positionBeats = p.beats + (seconds - p.seconds) * p.bpm / 60.0;
+    t.timeSigNumerator = p.numerator;
+    t.timeSigDenominator = p.denominator;
+
+    // A bar line reached through seconds lands a rounding error to either side
+    // of it, and on the wrong side the whole block belongs to the bar before.
+    const double length = t.beatsPerBar();
+    const double nearest =
+        p.barBeats + std::floor((t.positionBeats - p.barBeats) / length + 0.5) * length;
+    if (std::fabs(t.positionBeats - nearest) < 1e-7) t.positionBeats = nearest;
+    const double bars = std::floor((t.positionBeats - p.barBeats) / length + 1e-9);
+    t.barStartBeats = p.barBeats + bars * length;
+    const double number = p.bar + bars;
+    t.barNumber = number > -2.0e9 && number < 2.0e9 ? (int32_t) number : 0;
+    return t;
   }
 
 private:
@@ -350,7 +393,48 @@ private:
   static bool isNoteOn(const MidiMessage& m) { return m.isNoteOn(); }
   static bool isNoteOff(const MidiMessage& m) { return m.isNoteOff(); }
 
+  /** The song from here on: a tempo or a signature began at this moment. */
+  struct MapPoint {
+    double seconds = 0.0, beats = 0.0, bpm = 120.0;
+    /** The bar line the signature counts from, and that bar's number. */
+    double barBeats = 0.0, bar = 0.0;
+    int numerator = 4, denominator = 4;
+  };
+
+  void buildMap(const MidiFileData& file) {
+    map_.clear();
+    const double ticks = file.ticksPerQuarter > 0 ? (double) file.ticksPerQuarter : 480.0;
+    MapPoint now;
+    map_.push_back(now);
+    size_t t = 0, s = 0;
+    while (t < file.tempoChanges.size() || s < file.timeSignatures.size()) {
+      const bool tempo =
+          s >= file.timeSignatures.size() ||
+          (t < file.tempoChanges.size() && file.tempoChanges[t].tick <= file.timeSignatures[s].tick);
+      const uint32_t tick = tempo ? file.tempoChanges[t].tick : file.timeSignatures[s].tick;
+      const double bpm = tempo ? file.tempoChanges[t++].bpm : 0.0;
+      const MidiTimeSignature next = tempo ? MidiTimeSignature{} : file.timeSignatures[s++];
+      const double beats = (double) tick / ticks;
+      if (beats < now.beats) continue; // out of order: tickToSeconds skips it too
+      now.seconds += (beats - now.beats) * 60.0 / now.bpm;
+      now.beats = beats;
+      if (tempo) {
+        if (bpm > 0.0) now.bpm = bpm;
+      } else if (next.numerator >= 1 && next.denominator >= 1) {
+        // A new signature starts a bar where it stands. One that arrives in the
+        // middle cuts the old bar short, and the short bar still counts.
+        const double length = 4.0 * now.numerator / now.denominator;
+        now.bar += std::ceil((beats - now.barBeats) / length - 1e-9);
+        now.barBeats = beats;
+        now.numerator = next.numerator;
+        now.denominator = next.denominator;
+      }
+      map_.push_back(now);
+    }
+  }
+
   std::vector<SequenceEvent> events_;
+  std::vector<MapPoint> map_;
   bool sorted_ = true;
 };
 

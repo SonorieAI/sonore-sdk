@@ -373,15 +373,41 @@ public:
    * Share textures, buffers and programs with another context: a raw HGLRC,
    * NSOpenGLContext* or GLXContext. Two editors of one plugin drawing the same
    * waveform texture want this; it must be set before attachTo, and the other
-   * context must outlive this one.
+   * context must outlive this one. On Windows it must also not be current on
+   * another thread while this attaches, or the driver may refuse; for one of
+   * these, setSharedContext sees to that.
    */
   void setNativeSharedContext(void* nativeContextToShareWith) {
     request_.shareWith = nativeContextToShareWith;
+    request_.withShareReleased = nullptr;
+    sharing_ = nativeContextToShareWith != nullptr;
   }
   /** The same, from another of these. It must already be attached. */
   void setSharedContext(const OpenGLContext* other) {
     request_.shareWith = other ? other->rawContext() : nullptr;
+    request_.withShareReleased = nullptr;
+    sharing_ = other != nullptr;
+    if (!other) return;
+    // On its own thread, between two of its frames. Const in the signature from
+    // when this only read it, and callers hold it so.
+    OpenGLContext* const sharer = const_cast<OpenGLContext*>(other);
+    sharer->sharing_ = true;
+    request_.withShareReleased = [sharer](const std::function<void()>& work) {
+      const bool ran = sharer->executeOnGLThread(
+          [&work](OpenGLContext& c) {
+            c.surface_->makeInactive();
+            work();
+            c.surface_->makeActive();
+          },
+          true);
+      if (!ran) work();
+    };
   }
+
+  /** Another context has this one's textures, or this one has another's. What
+   *  one makes, the other sees once the driver has it: OpenGLTexture sees to
+   *  that when it loads. After drawing into a shared framebuffer, glFinish(). */
+  bool isSharingObjects() const { return sharing_; }
 
   /** Whether the component's own paint() and children are drawn over the GL
    *  picture. On by default. */
@@ -1097,6 +1123,7 @@ private:
 
   // Configuration
   gldetail::SurfaceRequest request_;
+  std::atomic<bool> sharing_{false}; // set by the message thread, read by the GL one
   std::atomic<OpenGLRenderer*> renderer_{nullptr};
   std::atomic<bool> componentPainting_{true};
   std::atomic<bool> continuous_{false};
@@ -1502,6 +1529,9 @@ public:
     gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                     pixels);
     gl.glBindTexture(GL_TEXTURE_2D, (GLuint) previous);
+    // Not there for a sharing context until the driver has it: the other
+    // editor was told there was no such texture, and drew nothing.
+    if (c->isSharingObjects()) gl.glFinish();
     width_ = width;
     height_ = height;
     return true;

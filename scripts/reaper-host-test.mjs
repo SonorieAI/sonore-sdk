@@ -937,6 +937,9 @@ function paramChecks(s1, s2) {
         // Only where both formats map value to knob position the same way
         // (a skewed control is linear in CLAP's plain range, curved in VST3's).
         if (Math.abs(cDef.norm - vDef.norm) > 1e-6) continue;
+        // A default at either end sits there on any curve, so it cannot say
+        // whether the control is skewed (the synth's Glide). Steps never are.
+        if (!d.params[c.i].stepped && (cDef.norm < 1e-6 || cDef.norm > 1 - 1e-6)) continue;
         if (Math.abs(c.norm - v.norm) < 1e-6 && c.text !== v.text) diffs.push(`${c.name}: CLAP "${c.text}" / VST3 "${v.text}"`);
       }
       check(key, "both", "params", diffs.length === 0,

@@ -46,10 +46,17 @@ struct MidiTempoEvent {
   double bpm = 120.0; ///< Quarter notes per minute from there on.
 };
 
+/** A change of time signature: the bars from `tick` on. */
+struct MidiTimeSignature {
+  uint32_t tick = 0;   ///< Where it begins, in ticks from the start.
+  int numerator = 4;   ///< Beats in a bar as written, 1 to 255: the 6 of 6/8.
+  int denominator = 4; ///< The note value of one beat, a power of two up to 64: the 8 of 6/8.
+};
+
 /** One track of a file: its name (the 0x03 meta event) and its channel
  *  messages in tick order. Only channel messages travel either way: a read
- *  skips SysEx and every meta event but the name and tempo (tempo goes to
- *  MidiFileData::tempoChanges), and a write leaves out anything else it is
+ *  skips SysEx and every meta event but the name, tempo and time signature (the
+ *  last two go to MidiFileData), and a write leaves out anything else it is
  *  handed. */
 struct MidiTrack {
   std::string name;                  ///< The track name meta event's text; empty for none.
@@ -74,6 +81,9 @@ struct MidiFileData {
   std::vector<MidiTrack> tracks; ///< In the file's order; the first holds the tempo map when written.
   /** Every track's tempo changes, sorted by tick. */
   std::vector<MidiTempoEvent> tempoChanges;
+  /** Every track's time signatures, sorted by tick. A file with none is in 4/4.
+   *  One a file cannot spell (3/5) is left out when written. */
+  std::vector<MidiTimeSignature> timeSignatures;
 
   /** Seconds at a given tick, following the tempo map. With no tempo events
    *  the file means 120 BPM, which is what the specification says. */
@@ -168,7 +178,8 @@ inline int dataBytesFor(uint8_t status) {
 
 /** Parse one track chunk into events, following running status. */
 inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
-                       std::vector<MidiTempoEvent>* tempos) {
+                       std::vector<MidiTempoEvent>* tempos,
+                       std::vector<MidiTimeSignature>* signatures = nullptr) {
   size_t pos = 0;
   uint32_t tick = 0;
   uint8_t runningStatus = 0;
@@ -201,6 +212,11 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
             ((uint32_t) data[pos] << 16) | ((uint32_t) data[pos + 1] << 8) | data[pos + 2];
         if (microseconds > 0 && tempos)
           tempos->push_back({tick, 60000000.0 / (double) microseconds});
+      } else if (type == 0x58 && length >= 2) {
+        // The denominator is written as a power of two. Past 64ths it is damage,
+        // and a bar of no beats is no bar.
+        if (data[pos] > 0 && data[pos + 1] <= 6 && signatures)
+          signatures->push_back({tick, (int) data[pos], 1 << data[pos + 1]});
       } else if (type == 0x03 && length > 0) { // track name
         track->name.assign((const char*) data + pos, length);
       } else if (type == 0x2f) {
@@ -273,6 +289,7 @@ inline bool readMidiFile(const char* path, MidiFileData* out) {
   out->ticksPerQuarter = division ? division : 480;
   out->tracks.clear();
   out->tempoChanges.clear();
+  out->timeSignatures.clear();
 
   uint64_t pos = 8 + headerLength;
   while (pos + 8 <= data.size()) {
@@ -286,7 +303,8 @@ inline bool readMidiFile(const char* path, MidiFileData* out) {
     }
     if (next > data.size()) return false;
     MidiTrack track;
-    if (!parseTrack(data.data() + pos + 8, (size_t) chunkLength, &track, &out->tempoChanges))
+    if (!parseTrack(data.data() + pos + 8, (size_t) chunkLength, &track, &out->tempoChanges,
+                    &out->timeSignatures))
       return false;
     out->tracks.push_back(std::move(track));
     pos = next;
@@ -297,6 +315,9 @@ inline bool readMidiFile(const char* path, MidiFileData* out) {
   // 8,947,848 seconds. Stable, so changes at one tick keep their file order.
   std::stable_sort(out->tempoChanges.begin(), out->tempoChanges.end(),
                    [](const MidiTempoEvent& a, const MidiTempoEvent& b) { return a.tick < b.tick; });
+  std::stable_sort(
+      out->timeSignatures.begin(), out->timeSignatures.end(),
+      [](const MidiTimeSignature& a, const MidiTimeSignature& b) { return a.tick < b.tick; });
   return !out->tracks.empty();
 }
 
@@ -334,7 +355,12 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
     // top: the file played at 60 throughout, and a note at 6 s landed at 8 s.
     // At one tick a tempo goes before the events, which play at the new one.
     std::vector<MidiTempoEvent> tempos;
+    std::vector<MidiTimeSignature> signatures;
     if (t == 0) {
+      signatures = file.timeSignatures;
+      std::stable_sort(
+          signatures.begin(), signatures.end(),
+          [](const MidiTimeSignature& a, const MidiTimeSignature& b) { return a.tick < b.tick; });
       tempos = file.tempoChanges;
       std::stable_sort(tempos.begin(), tempos.end(),
                        [](const MidiTempoEvent& a, const MidiTempoEvent& b) { return a.tick < b.tick; });
@@ -356,10 +382,25 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
       writeVarLen(body, gap);
       last = tick > last ? tick : last;
     };
+    size_t nextSignature = 0;
+    auto signaturesUpTo = [&](uint32_t tick, bool all) {
+      while (nextSignature < signatures.size() && (all || signatures[nextSignature].tick <= tick)) {
+        const MidiTimeSignature& s = signatures[nextSignature++];
+        int power = 0;
+        while (power < 6 && (1 << power) < s.denominator) ++power;
+        // One a file cannot spell is left out rather than turned into another.
+        if ((1 << power) != s.denominator || s.numerator < 1 || s.numerator > 255) continue;
+        delta(s.tick);
+        // A click a quarter, and eight 32nds to the quarter: what everybody writes.
+        const uint8_t meta[] = {0xff, 0x58, 4, (uint8_t) s.numerator, (uint8_t) power, 24, 8};
+        body.insert(body.end(), meta, meta + sizeof(meta));
+      }
+    };
     size_t nextTempo = 0;
     auto tempoUpTo = [&](uint32_t tick, bool all) {
       while (nextTempo < tempos.size() && (all || tempos[nextTempo].tick <= tick)) {
         const MidiTempoEvent& tempo = tempos[nextTempo++];
+        signaturesUpTo(tempo.tick, false);
         delta(tempo.tick);
         body.push_back(0xff);
         body.push_back(0x51);
@@ -376,6 +417,7 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
         body.push_back((uint8_t) ((microseconds >> 8) & 0xff));
         body.push_back((uint8_t) (microseconds & 0xff));
       }
+      signaturesUpTo(tick, all);
     };
 
     for (const MidiFileEvent& e : track.events) {

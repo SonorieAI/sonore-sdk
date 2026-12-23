@@ -92,11 +92,23 @@ public:
       return -1;
     };
 
+    // The output that IS this input. Two channels can share a role -- the four
+    // of an ambisonic bus, which have none -- and then the second belongs to the
+    // second, not on top of the first. A named one with no second to go to joins
+    // the first; one without a name could be anything, and is not guessed at.
+    auto findSame = [&](size_t input) -> long {
+      size_t earlier = 0;
+      for (size_t k = 0; k < input; ++k) earlier += inputRoles[k] == inputRoles[input] ? 1 : 0;
+      for (size_t o = 0; o < outputs_; ++o)
+        if (outputRoles[o] == inputRoles[input] && earlier-- == 0) return (long) o;
+      return inputRoles[input] == kChannelUnknown ? -1 : findOutput(inputRoles[input]);
+    };
+
     const float minus3dB = 0.70794578f; // 10^(-3/20)
 
     for (size_t i = 0; i < inputs_; ++i) {
       const uint8_t role = inputRoles[i];
-      const long direct = findOutput(role);
+      const long direct = findSame(i);
       if (direct >= 0) {
         gain_[(size_t) direct][i] = 1.0f;
         continue;
@@ -143,6 +155,8 @@ public:
         case kChannelFC:
         case kChannelBC:
         case kChannelTC:
+        case kChannelTFC:
+        case kChannelTBC:
           // Centred content splits equally, at -3 dB so the sum keeps its
           // level rather than gaining 3 dB in the middle.
           if (left >= 0) gain_[(size_t) left][i] = minus3dB;
@@ -152,6 +166,7 @@ public:
         case kChannelSL:
         case kChannelTFL:
         case kChannelTBL:
+        case kChannelTSL:
         case kChannelFLC:
           if (left >= 0) gain_[(size_t) left][i] = minus3dB;
           break;
@@ -159,11 +174,12 @@ public:
         case kChannelSR:
         case kChannelTFR:
         case kChannelTBR:
+        case kChannelTSR:
         case kChannelFRC:
           if (right >= 0) gain_[(size_t) right][i] = minus3dB;
           break;
         default:
-          // An unmodelled role is dropped rather than smeared across the
+          // A channel nobody has a name for is dropped rather than smeared across the
           // fronts, where it would arrive at the wrong level and the wrong
           // place.
           break;

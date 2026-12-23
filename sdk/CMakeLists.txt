@@ -894,6 +894,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endif()
   add_test(NAME host_strangers COMMAND host_stranger_test $<TARGET_FILE:stranger_plugin> ${_needy})
 
+  # What a DSP is told each channel is, in VST3, and what the matrix does with it.
+  add_executable(vst3_layout_test tests/vst3_layout_test.cpp)
+  target_link_libraries(vst3_layout_test PRIVATE sonore_sdk ${CMAKE_DL_LIBS})
+  target_include_directories(vst3_layout_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME vst3_layouts COMMAND vst3_layout_test)
+
   # The text of an LV2 bundle, with awkward names in it.
   add_executable(lv2_bundle_test tests/lv2_bundle_test.cpp)
   target_link_libraries(lv2_bundle_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
@@ -1358,6 +1364,23 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
            COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:SonoreSaturatorApp>"
                    "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/render_seconds.wav"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/render_seconds.cmake")
+  # A keyboard that is pulled out, against a stand-in for the library that knows
+  # of it. In a folder of its own: beside the other tests they would find it too.
+  if(WIN32)
+    add_library(fake_winmm SHARED tests/fake_winmm.cpp)
+    target_compile_features(fake_winmm PRIVATE cxx_std_17)
+    sonore_add_standalone(windows_midi_test SOURCES tests/windows_midi_test.cpp)
+    add_dependencies(windows_midi_test fake_winmm)
+    set_target_properties(fake_winmm PROPERTIES PREFIX "" OUTPUT_NAME winmm)
+    set_target_properties(fake_winmm windows_midi_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/winmidi"
+      ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/winmidi")
+    add_test(NAME windows_midi COMMAND windows_midi_test)
+  endif()
+
+  # What a plugin is told of the song a MIDI file is.
+  sonore_add_standalone(standalone_clock_test SOURCES tests/standalone_clock_test.cpp)
+  add_test(NAME standalone_clock COMMAND standalone_clock_test)
   add_test(NAME standalone_options
            COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:SonoreSynthApp>"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/standalone_options.cmake")

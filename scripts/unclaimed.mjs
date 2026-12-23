@@ -52,7 +52,7 @@ const NOT_A_CAPABILITY = new Set([
   "MouseEvent", "KeyPress", "Shortcut", "StrokeStyle", "PremulColour", "Colour", "Point",
   "Rect", "PixelRect", "Transform", "Line", "ZipEntry", "FlexItem", "GridItem", "GridTrack",
   "PopupItem", "ScopeFrame", "TiledImage", "ColourStop", "Margin", "TrackSize", "SvgShape",
-  "PngImage", "WavData", "MidiFileData", "MidiFileEvent", "MidiTempoEvent", "MidiTrack",
+  "PngImage", "WavData", "MidiFileData", "MidiFileEvent", "MidiTempoEvent", "MidiTimeSignature", "MidiTrack",
   "SequenceEvent", "SampleData", "FileStamp", "FirWindowParams", "DeviceIdentity",
   "BridgeMessage", "MeterState", "BlockLevel", "HostInfo", "TrackInfo", "AuxBusInfo",
   "PluginDescriptor", "PluginDescription", "HostedParam", "ParamEdit", "FileFilter",
