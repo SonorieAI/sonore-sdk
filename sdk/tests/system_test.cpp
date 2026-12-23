@@ -1391,6 +1391,32 @@ void testProcesses() {
           "...and both in readAllProcessOutput");
   }
   {
+    // On a busy machine. The wait returned as the child exited, before the
+    // reader threads had taken what was left in its pipes: with every core
+    // kept busy, 266 of 300 waits on Linux came back with an output missing,
+    // the class comment's own example among them.
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> busy;
+    const unsigned cores = std::thread::hardware_concurrency();
+    for (unsigned i = 0; i < 2 * (cores ? cores : 4); ++i)
+      busy.emplace_back([&stop] {
+        volatile double x = 0.0;
+        while (!stop.load(std::memory_order_relaxed)) x = x + 1.0;
+      });
+    int incomplete = 0;
+    for (int i = 0; i < 40; ++i) {
+      ChildProcess p;
+      p.start({g_self, "--child", "streams"});
+      if (!(p.waitForProcessToFinish(10000) && p.getStandardOutput() == "to-out\n" && p.getStandardError() == "to-err\n"))
+        ++incomplete;
+    }
+    stop = true;
+    for (std::thread& t : busy) t.join();
+    char line[120];
+    std::snprintf(line, sizeof(line), "...and whole when the wait returns, with every core busy (%d of 40 were not)", incomplete);
+    check(incomplete == 0, line);
+  }
+  {
     ChildProcess p;
     p.start({g_self, "--child", "flood"}, ChildProcess::wantStdOut);
     const bool finished = p.waitForProcessToFinish(10000);

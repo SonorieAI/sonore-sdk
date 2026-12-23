@@ -193,13 +193,19 @@ static int g_failures = 0;
 /** Whether a check that one implementation costs less than the one it
  *  replaced is judged, or only printed. Not in Debug (above); not under a
  *  sanitizer, whose instrumentation is most of what such a timing measures;
- *  and not on a CI runner (CI is set by every CI service): each bound was
- *  measured with one compiler on a quiet machine, and on a shared runner the
- *  neighbours, another compiler's code or another libm's std::sin moved the
- *  ratios past their bounds with nothing changed. The CI run still prints
- *  every ratio, and a local run judges them. */
+ *  not on a CI runner (CI is set by every CI service), where the neighbours
+ *  move the ratios; and not with another compiler than MSVC, which every
+ *  bound was measured with: GCC and Clang vectorise the reference loops
+ *  themselves, so the same code read 1.02x and 1.14x and failed a local run
+ *  with nothing wrong. Every run still prints every ratio. */
 static bool costJudged() {
-  static const bool judged = kOptimisedBuild && SONORE_TESTS_HAVE_ALLOC_COUNTER && !std::getenv("CI");
+#if defined(_MSC_VER) && !defined(__clang__)
+  constexpr bool measuredHere = true;
+#else
+  constexpr bool measuredHere = false;
+#endif
+  static const bool judged =
+      measuredHere && kOptimisedBuild && SONORE_TESTS_HAVE_ALLOC_COUNTER && !std::getenv("CI");
   return judged;
 }
 static const char* costNote() { return costJudged() ? "" : " (cost not judged here)"; }
@@ -1356,6 +1362,50 @@ static void testResampler() {
                   "%.2f dB",
                   20.0 * std::log10(alias + 1e-12), 20.0 * std::log10(pass + 1e-12));
     check(alias < 0.001 && std::fabs(20.0 * std::log10(pass)) < 0.5, line);
+  }
+
+  // An impulse response keeps its tone across a change of rate even when it is
+  // trimmed, its peak in its first samples. The kernel's weights there were
+  // scaled up as if the response were cut out of something longer: this one
+  // read +0.5 dB at 200 Hz and +1.0 at 10 kHz.
+  {
+    const double from = 192000.0;
+    std::vector<float> h((size_t) (from * 0.05));
+    for (size_t i = 0; i < h.size(); ++i) {
+      const double t = (double) i / from;
+      h[i] = (float) (0.7 * std::exp(-t * 9000.0) +
+                      0.25 * std::exp(-t * 700.0) * std::cos(2.0 * kTestPi * 2500.0 * t) +
+                      0.03 * std::exp(-t * 120.0) * std::cos(2.0 * kTestPi * 110.0 * t));
+    }
+    sonore::ImpulseResponse ir;
+    const bool loaded = ir.loadFromSamples(h.data(), h.size(), 1, from, 48000.0, sonore::ImpulseNormalise::None);
+    auto level = [](const float* x, size_t n, double w) {
+      double re = 0.0, im = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        re += (double) x[i] * std::cos(w * (double) i);
+        im += (double) x[i] * std::sin(w * (double) i);
+      }
+      return 10.0 * std::log10(re * re + im * im);
+    };
+    double worst = 0.0;
+    if (loaded)
+      for (double f : {50.0, 200.0, 1000.0, 3000.0, 6000.0, 10000.0}) {
+        const double before = level(h.data(), h.size(), 2.0 * kTestPi * f / from);
+        const double after = level(ir.channel(0), ir.length(), 2.0 * kTestPi * f / 48000.0);
+        worst = (std::max)(worst, std::fabs(after - before));
+      }
+    char line[160];
+    std::snprintf(line, sizeof(line), "a trimmed impulse response sounds the same at 48 kHz as at "
+                  "192 kHz (worst %.2f dB to 10 kHz)", worst);
+    check(loaded && worst < 0.6, line);
+
+    // What is cut out of longer material still keeps its level to the cut.
+    std::vector<float> ones(400, 1.0f), held(200), silent(200);
+    sonore::Resampler::resample(ones.data(), ones.size(), held.data(), held.size(), 0.5);
+    sonore::Resampler::resample(ones.data(), ones.size(), silent.data(), silent.size(), 0.5, 16,
+                                sonore::Resampler::Ends::Silent);
+    check(std::fabs(held[0] - 1.0f) < 1e-6f && std::fabs(silent[0] - 0.75f) < 0.01f && silent[100] == held[100],
+          "…and Ends says which: a held level, or the edge of silence");
   }
 
   // The length is exact for a rational ratio. floor(n * ratio) in doubles put
@@ -23960,7 +24010,9 @@ static void testGfxContainers() {
     std::thread loader([&shared]() {
       for (int i = 1; i <= 2000; ++i) shared.store((double) i / 2000.0);
     });
-    while (fed.progress() < 1.0)
+    // Until it has seen the bar move as well: the loader can be done before
+    // this loop first looks.
+    while (fed.progress() < 1.0 || changed == 0)
       if (fed.tick()) ++changed;
     loader.join();
     std::snprintf(msg, sizeof(msg), "and follows a writer on another thread to the end (%.2f, %d "
@@ -32991,8 +33043,9 @@ static void testSynthesis() {
         gliding = std::min(gliding, timeOnce(glide));
       }
       char line[200];
-      std::snprintf(line, sizeof(line), "a gliding unison costs %.2fx a held one (seven voices)", gliding / held);
-      check(gliding < held * 3.0, line);
+      std::snprintf(line, sizeof(line), "a gliding unison costs %.2fx a held one (seven voices)%s",
+                    gliding / held, costNote());
+      check(gliding < held * 3.0 || !costJudged(), line);
       if (sink == 12345.0f) std::printf(" ");
     }
   }
@@ -35870,6 +35923,22 @@ static void testVocoder() {
     double residue = 0.0;
     for (int i = 0; i < 4800; ++i) residue = std::max(residue, (double) std::fabs(voc.process(0.0f, 0.5f)));
     check(residue == 0.0, "a silent modulator closes every band: the carrier does not leak");
+
+    {
+      // A host that prepares at a low rate for a moment, as some do while
+      // scanning, must not leave the range it held there.
+      sonore::ChannelVocoder<16> moved;
+      moved.setSampleRate((float) sr);
+      moved.setRange(100.0f, 8000.0f);
+      moved.setSampleRate(16000.0f);
+      const float held = moved.bandCentre(15);
+      moved.setSampleRate((float) sr);
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "a vocoder prepared at 16 kHz and back at 48 is 8 kHz wide again (top band %.0f Hz, %.0f at 16 kHz)",
+                    moved.bandCentre(15), held);
+      check(std::fabs(moved.bandCentre(15) - 8000.0f) < 1.0f && held < 7300.0f, line);
+    }
 
     // The modulator's band is imposed on the carrier: a saw carrier, a sine
     // modulator parked on one band centre, then on another.

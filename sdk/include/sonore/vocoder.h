@@ -65,7 +65,7 @@ public:
       }
       env_[b].setSampleRate(sr_);
     }
-    setRange(lowHz_, highHz_);
+    setRange(askedLowHz_, askedHighHz_);
     setTimes(attackMs_, releaseMs_);
   }
   /** The centres of the lowest and highest band, in Hz: the low one held to
@@ -74,14 +74,19 @@ public:
    *  frequency, and their Q follows from the spacing. The filters' state is
    *  kept. */
   void setRange(float lowHz, float highHz) {
-    lowHz_ = clampf(lowHz, 20.0f, sr_ * 0.4f);
-    highHz_ = clampf(highHz, lowHz_ * 2.0f, sr_ * 0.45f);
-    const float ratio = std::pow(highHz_ / lowHz_, 1.0f / (float) (Bands - 1));
+    // What was asked is kept apart from what this rate allows: a host that
+    // prepared at 16 kHz for a moment held 8 kHz to 7.2, and the vocoder
+    // stayed 7.2 kHz wide at 48 when setSampleRate() set it up again.
+    askedLowHz_ = lowHz;
+    askedHighHz_ = highHz;
+    const float lo = clampf(lowHz, 20.0f, sr_ * 0.4f);
+    const float hi = clampf(highHz, lo * 2.0f, sr_ * 0.45f);
+    const float ratio = std::pow(hi / lo, 1.0f / (float) (Bands - 1));
     // Constant Q from the spacing: a band's width is the gap to its neighbours.
     const float q = std::sqrt(ratio) / (ratio - 1.0f);
     norm_ = 1.0f / q; // unity peak per SVF stage
     for (int b = 0; b < Bands; ++b) {
-      const float f = lowHz_ * std::pow(ratio, (float) b);
+      const float f = lo * std::pow(ratio, (float) b);
       centre_[b] = f;
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].set(f, q);
@@ -140,7 +145,7 @@ private:
   SVF mod_[Bands][2], car_[Bands][2];
   EnvFollower env_[Bands];
   float centre_[Bands]{};
-  float sr_ = 48000.0f, lowHz_ = 80.0f, highHz_ = 8000.0f, attackMs_ = 5.0f, releaseMs_ = 30.0f;
+  float sr_ = 48000.0f, askedLowHz_ = 80.0f, askedHighHz_ = 8000.0f, attackMs_ = 5.0f, releaseMs_ = 30.0f;
   float gain_ = 1.0f, norm_ = 1.0f;
 };
 

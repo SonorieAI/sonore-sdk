@@ -326,7 +326,8 @@ inline bool writeFlac(const char* path, const float* interleaved, size_t numFram
       channelSamples[c].assign(count, 0);
       for (size_t i = 0; i < count; ++i) {
         double v = std::nearbyint((double) interleaved[(start + i) * numChannels + c] * scale);
-        if (!(v >= -scale)) v = -scale; // NaN too
+        if (std::isnan(v)) v = 0.0; // silence, as in the MP3 writer, not a full-scale click
+        if (v < -scale) v = -scale;
         if (v > scale - 1.0) v = scale - 1.0;
         channelSamples[c][i] = (int32_t) v;
       }

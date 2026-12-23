@@ -206,10 +206,12 @@ inline void writeExtended80(std::vector<uint8_t>& out, double rate) {
   for (int i = 7; i >= 0; --i) out.push_back((uint8_t) ((bits >> (i * 8)) & 0xff));
 }
 
-/** `v` in steps of 1/full, rounded and clipped to [-full, full - 1]. */
+/** `v` in steps of 1/full, rounded and clipped to [-full, full - 1]; a NaN
+ *  is silence. It was -full, so one bad sample was the loudest click there is. */
 inline int32_t quantise(float v, double full) {
   double q = std::nearbyint((double) v * full);
-  if (!(q >= -full)) q = -full; // NaN too
+  if (std::isnan(q)) return 0;
+  if (q < -full) q = -full;
   if (q > full - 1.0) q = full - 1.0;
   return (int32_t) q;
 }

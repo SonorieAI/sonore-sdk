@@ -44,6 +44,7 @@
 
 #include <sonore/audio_cd.h>
 #include <sonore/audiofile.h>
+#include <sonore/flac_encode.h>
 #include <sonore/lame_encoder.h>
 #include <sonore/system_audio_format.h>
 #include <sonore/system_volume.h>
@@ -961,6 +962,28 @@ void testThumbnailCache() {
       check(json == want, line.c_str());
     } else {
       std::printf("  --   no comma locale installed; the locale check is skipped\n");
+    }
+  }
+
+  section("AIFF and FLAC: a NaN in the sound written");
+  {
+    // Both have whole numbers only, and wrote it as the lowest one there is:
+    // a full-scale click in the export for one bad sample.
+    std::vector<float> bad(64, 0.25f);
+    bad[10] = std::numeric_limits<float>::quiet_NaN();
+    bad[20] = std::numeric_limits<float>::infinity();
+    bad[30] = -std::numeric_limits<float>::infinity();
+    const std::string aiffPath = sonoretest::tempPath("nan.aiff"), flacPath = sonoretest::tempPath("nan.flac");
+    for (int bits : {16, 24}) {
+      sonore::WavData a, f;
+      const bool ok = sonore::writeAiff(aiffPath.c_str(), bad.data(), bad.size(), 1, 48000, bits) &&
+                      sonore::writeFlac(flacPath.c_str(), bad.data(), bad.size(), 1, 48000, bits) &&
+                      sonore::readAudioFile(aiffPath.c_str(), &a) && sonore::readAudioFile(flacPath.c_str(), &f) &&
+                      a.samples.size() == bad.size() && f.samples.size() == bad.size();
+      check(ok && a.samples[10] == 0.0f && f.samples[10] == 0.0f, "is silence in the file");
+      check(ok && a.samples[20] > 0.999f && f.samples[20] > 0.999f && a.samples[30] == -1.0f &&
+                f.samples[30] == -1.0f && a.samples[11] == 0.25f && f.samples[11] == 0.25f,
+            "and an infinity is full scale, keeping its sign");
     }
   }
 

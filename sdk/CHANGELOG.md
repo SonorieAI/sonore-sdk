@@ -39,6 +39,7 @@ Everything since the last release, newest work included. Short hashes point at t
 
 #### Sound
 
+- `ImpulseResponse` at another rate than its file's keeps its tone from the first sample. The start of a trimmed response, where its peak is, was scaled as if cut out of longer material: a 96 kHz cabinet in a 44.1 kHz session was 0.4 dB up in the middle and up to 4 dB out at 15 kHz. `Resampler::Ends::Silent` asks for the same elsewhere.
 - The example reverb is the same room at every sample rate. Its convolver held half a second at 48 kHz only, so at 96 kHz the end of the room was cut off and at 192 most of it was, and the built-in room was made of noise at the session's own rate, which at the high ones is mostly above hearing. It holds the half second at 192 kHz now, and the room is made at 48 and converted, as a file is; at 48 kHz it sounds as it did. An instance is about 2.5 MB larger. A plugin copied from the example has the same cut: size a `Convolver` for the highest rate, or check what `loadImpulse()` returns.
 - `KarplusStrong` is as bright at any sample rate as at 48 kHz, to within 2.5 dB (the top was up to 9 dB apart), and a low string is no longer taken for spent early above it. 48 kHz is as it was.
 - `PitchShifter` turned back to no shift goes over to one read in 20 ms; its two heads stood still wherever they were, a comb filter for as long as the knob stayed there. A shift of a cent is a cent: it was 15 % short.
@@ -457,12 +458,15 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `ChannelVocoder` keeps the range it was given across a sample rate change. A rate low enough to hold the top band down (16 kHz held 8 kHz to 7.2) kept it there when the rate went back up.
+- `LoudnessMeter::range()` picks the readings EBU Tech 3342 picks. It took each one place low: no difference over a programme, up to 2 LU over a clip of a few seconds.
+- `JavascriptEngine`: `JSON.parse(text, reviver)` calls the reviver. It was accepted and ignored, so a script that converted its data as it parsed got it unconverted. `Object.fromEntries()` of nothing is a TypeError, as in every engine, where it was an empty object.
+- `ChildProcess::waitForProcessToFinish()` returns with the child's output read. It returned as the child exited, and on a busy machine `getStandardOutput()` and `getStandardError()` after it were missing what was still in the pipes: 266 of 300 times with every core in use.
+
 #### Found by the first CI runs on Linux and macOS
 
 - macOS, `NamedPipe`: a server listened with a backlog of one, and macOS refuses a connect to a full queue at once where Linux waits for room, so the hung-up probe of a second `createNewPipe()` took the only place and the real client after it was refused. The backlog is 8; clients are still served one at a time.
 - macOS, `MessageManager`: a message thread moved off the main thread (`setCurrentThreadAsMessageThread`) ran AppKit's event loop there, and AppKit aborts the process on that (creating `NSApp` or asking it for events off the main thread). Off the main thread the loop runs that thread's own run loop, where its wake source already was.
-- `LoudnessMeter::range()` picks the readings EBU Tech 3342 picks. It took each one place low: no difference over a programme, up to 2 LU over a clip of a few seconds.
-- `JavascriptEngine`: `JSON.parse(text, reviver)` calls the reviver. It was accepted and ignored, so a script that converted its data as it parsed got it unconverted. `Object.fromEntries()` of nothing is a TypeError, as in every engine, where it was an empty object.
 - `JavascriptEngine`: an error raised before a run reached its first node -- out of memory on its first allocation -- carried the line and column the PREVIOUS script had reached ("Line 3, column 54" for a one-line `1 + 1`). Each run starts at line 1.
 - macOS, tests: the exports check read no Mach-O and so examined no binary at all; it now reads every binary in a `.clap`, `.vst3` or `.component` bundle with the system's `nm`. The AUs are installed and registered before the tests, which load them through the registry. The generated-project checks accept the CTest summary without ", 0 tests failed", which newer CTest leaves out.
 - Linux and macOS, `NamedPipe`: `createNewPipe()` checks whether a name is already served by connecting to it, and that probe stayed in the live server's queue. The server accepted it as its client, saw it hang up at the first read, and the real client's bytes waited behind it. A client that has already hung up is now skipped. A write also blocked past its timeout until the whole buffer was taken; it now returns at the timeout. (5861d85)
@@ -798,6 +802,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 - A damaged Ogg no longer leaks what its codebook was being read into, up to megabytes a file.
 - An export over an existing file is written beside it and takes its place when it is whole (new `pathio::writeWhole()`): WAV, AIFF, FLAC, MIDI, `.vstpreset`, XML and the code editor's save. The old file was emptied first, so a disk with no room for the new one cost the old one too, and AIFF, FLAC, MIDI and presets reported success. A link, a second name, a device and the file's permissions stay as they are.
+- `writeAiff` and `writeFlac` write a NaN as silence, as the MP3 writer does. It was the lowest number they have: a full-scale click for one bad sample.
 - An AIFF with an odd number of bytes of sound is padded to an even one, as its chunks have to be.
 - A stray system byte in a MIDI file is stepped over. It was read as a note, and took the next two bytes with it.
 - `SampleStreamer`: opening a file that is not there no longer leaves the last one playing.

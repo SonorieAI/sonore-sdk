@@ -356,23 +356,37 @@ public:
   }
 
   /** Waits for the child to exit: true if it did within timeoutMs (negative:
-   *  wait for ever). */
+   *  wait for ever). When it has, what it wrote has been captured too, so
+   *  getStandardOutput() and getStandardError() are whole. The readers are
+   *  threads of their own and what was in the pipes when the child died is
+   *  still theirs to read: this returned as the child exited, and on a busy
+   *  machine getStandardError() came back empty from a child that had
+   *  written to it. A grandchild that inherited the pipes keeps them open;
+   *  for that the wait for the output ends at timeoutMs, or after two
+   *  seconds when waiting for ever, as the destructor's does. */
   bool waitForProcessToFinish(int timeoutMs) {
     if (!started_) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs);
 #if defined(_WIN32)
     const DWORD r = WaitForSingleObject(process_, timeoutMs < 0 ? INFINITE : (DWORD) timeoutMs);
-    std::lock_guard<std::mutex> lock(processMutex_);
-    return r == WAIT_OBJECT_0 && !pollRunning();
+    {
+      std::lock_guard<std::mutex> lock(processMutex_);
+      if (r != WAIT_OBJECT_0 || pollRunning()) return false;
+    }
 #else
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs);
     int sleepMs = 1;
     for (;;) {
-      if (!isRunning()) return true;
+      if (!isRunning()) break;
       if (timeoutMs >= 0 && std::chrono::steady_clock::now() >= deadline) return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
       if (sleepMs < 10) ++sleepMs;
     }
 #endif
+    const auto now = std::chrono::steady_clock::now();
+    const auto until = timeoutMs < 0 ? now + std::chrono::seconds(2) : (std::max)(deadline, now + std::chrono::milliseconds(20));
+    std::unique_lock<std::mutex> lock(outputMutex_);
+    outputChanged_.wait_until(lock, until, [this] { return openStreams_ == 0; });
+    return true;
   }
 
   /** The exit code once it has exited: what it returned, or 128 + the signal

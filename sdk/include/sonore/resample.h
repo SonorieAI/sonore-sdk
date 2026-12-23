@@ -982,12 +982,24 @@ public:
     return (size_t) std::floor(exact + exact * 1e-12);
   }
 
+  /** What lies before the first input sample and after the last, where part
+   *  of the kernel hangs off the input. */
+  enum class Ends {
+    /** Unknown: the weights that did meet a sample are scaled up to a whole
+     *  kernel, so a piece cut out of longer material keeps its level right
+     *  up to the cut. */
+    Rescaled,
+    /** Silence, as before and after an impulse response: the kernel keeps
+     *  its weights. */
+    Silent
+  };
+
   /**
    * `ratio` is outputRate / inputRate: 48000/44100 to bring a 44.1 kHz impulse
    * up to a 48 kHz session. Returns the number of samples written.
    */
   static size_t resample(const float* in, size_t inLength, float* out, size_t outCapacity,
-                         double ratio, int halfWidth = 16) {
+                         double ratio, int halfWidth = 16, Ends ends = Ends::Rescaled) {
     if (!in || !out || inLength == 0 || ratio <= 0.0) return 0;
     // The kernel width is a quality/cost dial, not a free variable: below 1 it
     // is meaningless, and past 64 the window is wider than any audible gain.
@@ -1015,14 +1027,16 @@ public:
       double norm = 0.0;
       for (int k = -span + 1; k <= span; ++k) {
         const long index = base + k;
-        if (index < 0 || index >= (long) inLength) continue;
+        const bool outside = index < 0 || index >= (long) inLength;
+        if (outside && ends == Ends::Rescaled) continue;
         const double distance = centre - (double) index;
         const double w = windowedSinc(distance, cutoff, halfWidth);
-        acc += (double) in[index] * w;
         norm += w;
+        if (!outside) acc += (double) in[index] * w;
       }
       // Normalising by the weights actually used keeps the gain right at the
-      // edges, where part of the kernel hangs off the end of the input.
+      // edges, where part of the kernel hangs off the end of the input; with
+      // silence out there, they were all used.
       out[o] = (float) (norm > 1e-12 ? acc / norm : 0.0);
     }
     return count;

@@ -196,7 +196,12 @@ public:
       const size_t outLength = Resampler::outputLength(channel.size(), ratio);
       if (outLength == 0) continue;
       std::vector<float> out(outLength);
-      Resampler::resample(channel.data(), channel.size(), out.data(), out.size(), ratio);
+      // Silence before it and after it. Scaled up as if cut out of longer
+      // material, the first few samples were wrong -- and a trimmed response
+      // has its peak there: a 96 kHz cabinet in a 44.1 kHz session was 0.4 dB
+      // up in the middle and up to 4 dB out at 15 kHz.
+      Resampler::resample(channel.data(), channel.size(), out.data(), out.size(), ratio, 16,
+                          Resampler::Ends::Silent);
       for (float& v : out) v *= keep;
       channel.swap(out);
     }
