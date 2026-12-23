@@ -40224,6 +40224,39 @@ static void testLimitsAndSurrounds() {
   }
 }
 
+/** A file with a tone of its own in each of its six channels. */
+static void testSurroundFiles() {
+  std::printf("\n[5.1 files]\n");
+  const auto path = [](const char* name) { return std::string(SONORE_TEST_DATA_DIR) + "/" + name; };
+  const auto tonesOf = [](const sonore::WavData& w, std::initializer_list<int> tones) {
+    std::string found;
+    for (size_t c = 0; c < w.numChannels; ++c) {
+      int which = -1, n = 0;
+      for (const int hz : tones) {
+        double s = 0.0, k = 0.0;
+        for (size_t i = 0; i < w.numFrames(); ++i) {
+          const double at = 2.0 * kTestPi * hz * (double) i / w.sampleRate, v = w.samples[i * w.numChannels + c];
+          s += v * std::sin(at);
+          k += v * std::cos(at);
+        }
+        if (2.0 * std::sqrt(s * s + k * k) / (double) w.numFrames() > 0.15) which = n;
+        ++n;
+      }
+      found += which < 0 ? "-" : std::to_string(which);
+    }
+    return found;
+  };
+  // Left, right, centre, LFE and the two behind, each with a tone of its own.
+  sonore::WavData round;
+  check(sonore::readOgg(path("surround.ogg").c_str(), &round) &&
+            tonesOf(round, {400, 500, 600, 60, 800, 900}) == "012345",
+        "a 5.1 Ogg has every speaker's sound in it, in the order of a WAV");
+  round = {};
+  check(sonore::readFlac(path("surround.flac").c_str(), &round) &&
+            tonesOf(round, {400, 500, 600, 60, 800, 900}) == "012345",
+        "and so has a 5.1 FLAC");
+}
+
 /** What is destroyed while something still points at it, which an editor does all
  *  day: a page that closes itself, a list rebuilt from its own handler. What this
  *  can fail on is mostly the sanitized run. */
@@ -40465,6 +40498,7 @@ int main() {
   testLowAndSlow();
   testTurnedWhilePlaying();
   testLimitsAndSurrounds();
+  testSurroundFiles();
   testGoneWhileHeld();
   testGfxGoneWhenTold();
   testDamagedOgg();

@@ -732,6 +732,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### File I/O
 
+- A 5.1 Ogg has each speaker's sound in its own channel, in the order a WAV has them; so do 3.0, 5.0, 6.1 and 7.1. The residue decoder counted every coupled file as stereo and stopped early in the rest, which came out as noise, and the centre was in the right speaker's place. A stereo or mono file decodes as it did.
 - Ogg Vorbis: a damaged file could write past the end of a heap block, read past one, or overflow the stack, in the host's process: a comment count, a codebook size or a lookup table that wrapped in 32 bits, a codebook with no codes in it, a floor or a submap out of range. Each is refused now, or decodes to something finite. A codebook of dozens of dimensions got the wrong table on x86, where the cast that sized it overflowed.
 - Round 29, recording and thumbnails:
   - `AudioRecorder::stop()` waits for a block the audio thread is still copying in. The block was lost from its own take and landed at the head of the next one behind silence, and a ring that `start()` grew was freed under the copy (a use-after-free under ASan). A take can now end and the next begin while audio runs. (500f6a3)

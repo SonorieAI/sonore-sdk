@@ -960,6 +960,20 @@ inline size_t mp3FramesEnd(const uint8_t* data, size_t size) {
   return size;
 }
 
+/** Vorbis has the centre second and the LFE last, and everything else here has
+ *  the order a WAV has them in, which is what a host's 5.1 or 7.1 bus has. */
+inline void vorbisToWavOrder(float* interleaved, size_t frames, int channels) {
+  static const uint8_t kFrom[9][8] = {
+      {}, {}, {}, {0, 2, 1}, {}, {0, 2, 1, 3, 4}, {0, 2, 1, 5, 3, 4}, {0, 2, 1, 6, 5, 3, 4},
+      {0, 2, 1, 7, 5, 6, 3, 4}};
+  if (channels < 3 || channels == 4 || channels > 8) return;
+  float was[8];
+  for (size_t f = 0; f < frames; ++f, interleaved += channels) {
+    std::memcpy(was, interleaved, (size_t) channels * sizeof(float));
+    for (int c = 0; c < channels; ++c) interleaved[c] = was[kFrom[channels][c]];
+  }
+}
+
 } // namespace lossydetail
 
 /** Decode an MP3 that is already in memory: `size` bytes at `fileData`, as
@@ -1107,6 +1121,7 @@ inline bool readOgg(const void* fileData, size_t size, WavData* out) {
     out->samples.insert(out->samples.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
   }
   codec::stb_vorbis_close(v);
+  lossydetail::vorbisToWavOrder(out->samples.data(), out->samples.size() / channels, info.channels);
   return !out->samples.empty();
 }
 
