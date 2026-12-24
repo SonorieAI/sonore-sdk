@@ -940,6 +940,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### MIDI and OSC
 
+- CoreMIDI: a destination with a long name is listed by it, not as nothing, and packets are read at whatever address they begin.
 - A MIDI file's time signatures are read and written (`MidiFileData::timeSignatures`); a file read and written back lost them. `MidiSequence::transportAt()` says where the song is at a given time.
 - An OSC message that is an address and nothing else, as some older senders write one with no arguments, is received.
 - Round 30, MIDI 2.0 and SysEx:
@@ -1008,6 +1009,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- "All files" in a Mac's file dialog lets every file be chosen, not only the other filters' kinds.
 - A native editor whose view the host stretches lays its controls out again. The window grew and everything in it stayed where it was, except where the format calls `setSize`: an Audio Unit's host on macOS never does. The window peers have `onResized`.
 - Windows: an animated editor left open while the display slept called back tens of thousands of times a second on the host's own thread, because waiting for a refresh returns at once then. It now runs at an ordinary pace until the display is back.
 - A web editor whose page process, or whose browser, dies comes back by itself on Windows and macOS, on the plugin's current values, as it did on Linux. It stayed a dead rectangle until it was closed and opened again, and on Windows one dead browser took every open Sonore editor along. The fourth time within a minute of each other it stays down and says so.

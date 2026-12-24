@@ -571,17 +571,21 @@ public:
     const ItemCount n = MIDIGetNumberOfDestinations();
     for (ItemCount i = 0; i < n; ++i) {
       MIDIEndpointRef endpoint = MIDIGetDestination(i);
-      if (!endpoint) continue;
+      // No name is still a place in the list: open() takes the position.
       CFStringRef name = nullptr;
-      if (MIDIObjectGetStringProperty(endpoint, kMIDIPropertyDisplayName, &name) != noErr ||
+      if (!endpoint || MIDIObjectGetStringProperty(endpoint, kMIDIPropertyDisplayName, &name) != noErr ||
           !name) {
         names.push_back("MIDI destination");
         continue;
       }
-      char buffer[128] = {};
-      CFStringGetCString(name, buffer, sizeof(buffer), kCFStringEncodingUTF8);
+      // As long as it needs: into 128 bytes a longer name did not go at all,
+      // and the port was listed as nothing.
+      const CFIndex bytes =
+          CFStringGetMaximumSizeForEncoding(CFStringGetLength(name), kCFStringEncodingUTF8) + 1;
+      std::vector<char> buffer((size_t) bytes, 0);
+      const bool ok = CFStringGetCString(name, buffer.data(), bytes, kCFStringEncodingUTF8);
       CFRelease(name);
-      names.push_back(buffer);
+      names.push_back(ok ? std::string(buffer.data()) : std::string("MIDI destination"));
     }
     return names;
   }

@@ -114,6 +114,22 @@ inline std::vector<std::string> filterExtensions(const std::string& patterns) {
 }
 
 /**
+ * What may be chosen in a panel that has one list and no menu to pick a
+ * filter in, as the Mac's: every filter's extensions, or none -- which is
+ * every file -- as soon as one of the filters means every file. "WAV" beside
+ * "All files" let nothing but WAVs be chosen there.
+ */
+inline std::vector<std::string> selectableExtensions(const std::vector<FileFilter>& filters) {
+  std::vector<std::string> out;
+  for (const FileFilter& filter : filters) {
+    const std::vector<std::string> extensions = filterExtensions(filter.patterns);
+    if (extensions.empty()) return {};
+    out.insert(out.end(), extensions.begin(), extensions.end());
+  }
+  return out;
+}
+
+/**
  * Give a filename the extension it should have, if it has none.
  *
  * A save dialog returns exactly what the user typed. Somebody who types
@@ -504,14 +520,10 @@ inline std::string runDialog(Mode mode, const std::string& title,
   if (mode != Mode::Folder && !filters.empty()) {
     id types = objcMsg<id>(objcMsg<id>(objcCls("NSMutableArray"), sel_registerName("alloc")),
                            sel_registerName("init"));
-    bool any = false;
-    for (const FileFilter& filter : filters)
-      for (const std::string& ext : filterExtensions(filter.patterns))
-        if (ext != "*") {
-          objcMsg<void>(types, sel_registerName("addObject:"), nsStr(ext));
-          any = true;
-        }
-    if (any) objcMsg<void>(panel, sel_registerName("setAllowedFileTypes:"), types);
+    const std::vector<std::string> endings = selectableExtensions(filters);
+    for (const std::string& ext : endings)
+      objcMsg<void>(types, sel_registerName("addObject:"), nsStr(ext));
+    if (!endings.empty()) objcMsg<void>(panel, sel_registerName("setAllowedFileTypes:"), types);
     objcMsg<void>(types, sel_registerName("release"));
   }
 

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "audio.h"
+#include "core_midi_packets.h"
 #include "path_io.h"
 #include "sysex.h"
 
@@ -987,11 +988,9 @@ private:
     // that continues in the next, a clock byte inside either, and a message
     // after a SysEx's F7. The parser keeps its state between packets, and
     // never reads past the bytes a packet actually holds.
-    const MIDIPacket* packet = &list->packet[0];
-    for (UInt32 p = 0; p < list->numPackets; ++p) {
-      for (UInt16 i = 0; i < packet->length; ++i) parser->feed(packet->data[i], *self->queue_);
-      packet = MIDIPacketNext(packet);
-    }
+    ::sonore::detail::forEachMidiPacket(list, [&](MIDITimeStamp, const uint8_t* data, UInt16 length) {
+      for (UInt16 i = 0; i < length; ++i) parser->feed(data[i], *self->queue_);
+    });
   }
 
   MIDIClientRef client_ = 0;

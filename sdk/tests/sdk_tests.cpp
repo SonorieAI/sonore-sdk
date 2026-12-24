@@ -3387,6 +3387,11 @@ static void testFileDialog() {
     check(sonore::filterExtensions("*.*").empty(), "a match-anything pattern yields nothing");
     check(sonore::filterExtensions("*").empty(), "\u2026and so does a bare star");
     check(sonore::filterExtensions("").empty(), "\u2026and an empty list");
+    // A Mac's panel has no menu of filters: one that means every file means it
+    // for the panel, wherever in the list it is.
+    check(sonore::selectableExtensions({{"WAV", "*.wav"}, {"AIFF", "*.aif;*.aiff"}}).size() == 3 &&
+              sonore::selectableExtensions({{"WAV", "*.wav"}, {"All files", "*.*"}}).empty(),
+          "\"All files\" beside another filter lets every file be chosen on a Mac");
 
     // What the Windows and GTK dialogs are given. Both match each pattern
     // literally, so "*.wav,*.aif" and "wav" showed no files there.

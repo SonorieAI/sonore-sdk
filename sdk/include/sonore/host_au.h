@@ -88,6 +88,7 @@
 #include <pthread.h>
 
 #include "apple_block.h"
+#include "core_midi_packets.h"
 #endif
 
 namespace sonore {
@@ -1229,12 +1230,10 @@ private:
     auto* self = static_cast<AuPlugin*>(userData);
     if (!self || !list) return noErr;
     const int last = self->blockFrames_ > 0 ? (int) self->blockFrames_ - 1 : 0;
-    const MIDIPacket* packet = &list->packet[0];
-    for (UInt32 i = 0; i < list->numPackets; ++i) {
-      const int at = packet->timeStamp > (MIDITimeStamp) last ? last : (int) packet->timeStamp;
-      detail::auParseMidiPacket(packet->data, packet->length, at, self->produced_);
-      packet = MIDIPacketNext(packet);
-    }
+    ::sonore::detail::forEachMidiPacket(list, [&](MIDITimeStamp when, const uint8_t* data, UInt16 length) {
+      detail::auParseMidiPacket(data, length, when > (MIDITimeStamp) last ? last : (int) when,
+                                self->produced_);
+    });
     return noErr;
   }
 

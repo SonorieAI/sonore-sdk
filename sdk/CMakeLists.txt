@@ -365,6 +365,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(mac_host_test PRIVATE "-framework AppKit" objc)
     # Run on a Mac, in a GUI session: what the AU host, the workgroups, the
     # accessibility bridge and the input methods find there. Never run here.
+    # MIDI in and out through the Mac's own server, between ports of its own.
+    add_executable(core_midi_test tests/core_midi_test.cpp)
+    target_link_libraries(core_midi_test PRIVATE sonore_sdk "-framework CoreMIDI" "-framework CoreAudio"
+                          "-framework AudioToolbox" "-framework CoreFoundation")
+    add_test(NAME core_midi COMMAND core_midi_test)
     add_executable(mac_host_selftest tests/mac_host_selftest.cpp)
     target_link_libraries(mac_host_selftest PRIVATE sonore_sdk "-framework AudioToolbox"
                           "-framework CoreAudio" "-framework CoreFoundation" "-framework AppKit" objc)
