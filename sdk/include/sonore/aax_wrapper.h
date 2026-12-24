@@ -1039,6 +1039,7 @@ private:
   }
 
   void openEditor(Effect* e, void* parent) {
+    clapwrap::editorOpening();
     e->shared.uiEchoValid = false;
     const EditorChoice choice = clapwrap::editorChoice();
     if (choice.backend == EditorBackend::None) return;
@@ -1115,6 +1116,12 @@ private:
     switch (message.kind) {
       case BridgeMessage::Kind::Ready:
         clapwrap::pageReady(&e->shared);
+        return;
+      case BridgeMessage::Kind::Activate:
+        clapwrap::activateFromPage(&e->shared, message.text);
+        return;
+      case BridgeMessage::Kind::Spectrum:
+        clapwrap::pageWantsSpectrum(&e->shared, message);
         return;
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
       case BridgeMessage::Kind::CaptureKeys:

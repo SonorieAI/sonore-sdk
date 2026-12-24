@@ -1661,6 +1661,12 @@ inline void editorMessage(Unit* unit, const BridgeMessage& message) {
     case BridgeMessage::Kind::Ready:
       clapwrap::pageReady(&unit->shared);
       return;
+    case BridgeMessage::Kind::Activate:
+      clapwrap::activateFromPage(&unit->shared, message.text);
+      return;
+    case BridgeMessage::Kind::Spectrum:
+      clapwrap::pageWantsSpectrum(&unit->shared, message);
+      return;
     case BridgeMessage::Kind::Set: {
       if (message.index < 0 || message.index >= SONORE_NUM_PARAMS) return;
       const float plain = clampToRange(kDesc.params[message.index], (float) message.value);
@@ -1758,6 +1764,7 @@ inline bool openEditor(Unit* unit, id container, uint32_t width, uint32_t height
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
   unit->shared.webview.destroy();
 #endif
+  clapwrap::editorOpening();
   unit->shared.uiEchoValid = false;
   unit->editorView = container;
   const EditorChoice choice = clapwrap::editorChoice();

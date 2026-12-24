@@ -3220,6 +3220,12 @@ inline void viewOnMessage(Plugin* plugin, const BridgeMessage& message) {
     case BridgeMessage::Kind::Ready:
       clapwrap::pageReady(&plugin->shared);
       return;
+    case BridgeMessage::Kind::Activate:
+      clapwrap::activateFromPage(&plugin->shared, message.text);
+      return;
+    case BridgeMessage::Kind::Spectrum:
+      clapwrap::pageWantsSpectrum(&plugin->shared, message);
+      return;
     case BridgeMessage::Kind::CaptureKeys:
       // Straight onto the webview. Nothing crosses to audio: this decides who
       // receives a keystroke, which is a question only the UI thread has.
@@ -3493,6 +3499,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewAttached(void* self, void* p
   // Moved to another window without being taken out of the first. What it asked
   // the host's loop for is for the editor that is about to go.
   if (view->attached) viewRemoved(self);
+  clapwrap::editorOpening();
   plugin->shared.uiEchoValid = false;
 
   // The same choice the CLAP side makes, from the same function, so one

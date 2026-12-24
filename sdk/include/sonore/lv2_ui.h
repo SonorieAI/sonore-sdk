@@ -240,6 +240,9 @@ struct UiInstance {
    *  dialog's caller, which would otherwise come back to freed memory. */
   int dialogsOpen = 0;
   bool cleanedUp = false;
+#if defined(SONORE_LICENSED_BUILD)
+  int licenseUi = -1; ///< See clapwrap::licenceScript.
+#endif
 };
 
 /**
@@ -358,6 +361,17 @@ inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
   switch (m.kind) {
     case BridgeMessage::Kind::Ready:
       pageUp(ui);
+#if defined(SONORE_LICENSED_BUILD)
+      ui->licenseUi = -1;
+#endif
+      return;
+    case BridgeMessage::Kind::Activate:
+      // The licence is this module's, and so the plugin's too, in a host that
+      // runs both in one process. In one that does not, the plugin finds the
+      // file the next time it is loaded.
+#if defined(SONORE_LICENSED_BUILD)
+      ui->webview.eval(clapwrap::activationAnswer(ui->licenseUi, m.text));
+#endif
       return;
     case BridgeMessage::Kind::CaptureKeys:
       // Straight onto the webview, as CLAP and VST3 do. Dropped here, the
@@ -436,6 +450,7 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor*, const char* /*pluginUri*/
     // travel on control ports that need no vocabulary.
     ui->needState = false;
   }
+  clapwrap::editorOpening();
   ui->webview.onMessage = [ui](const BridgeMessage& m) { onBridgeMessage(ui, m); };
 
   // The size every other format opens at: the plugin's own (SONORE_UI_WIDTH
@@ -655,6 +670,12 @@ inline int idle(Lv2UiHandle handle) {
     // not move instead of one that crashes.
     if (ui->write) ui->write(ui->controller, (uint32_t) e.index, sizeof(float), 0, &value);
   }
+#if defined(SONORE_LICENSED_BUILD)
+  if (ui->pageUp) {
+    const std::string licence = clapwrap::licenceScript(ui->licenseUi);
+    if (!licence.empty()) ui->webview.eval(licence);
+  }
+#endif
   return 0;
 }
 

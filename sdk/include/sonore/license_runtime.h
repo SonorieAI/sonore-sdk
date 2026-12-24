@@ -571,7 +571,7 @@ class Gate {
    *  Called when an editor opens, because THIS instance may predate an
    *  activation performed in another instance -- or another host entirely --
    *  and a plugin that stays in demo mode until it is reloaded reads as a
-   *  failed activation. */
+   *  failed activation. See clapwrap::editorOpening. */
   void refresh() {
     LicFile lic;
     bool ok = false;

@@ -115,6 +115,12 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
     case BridgeMessage::Kind::Ready:
       clapwrap::pageReady(&unit->shared);
       return;
+    case BridgeMessage::Kind::Activate:
+      clapwrap::activateFromPage(&unit->shared, message.text);
+      return;
+    case BridgeMessage::Kind::Spectrum:
+      clapwrap::pageWantsSpectrum(&unit->shared, message);
+      return;
     case BridgeMessage::Kind::Set: {
       if (message.index < 0 || message.index >= SONORE_NUM_PARAMS) return;
       const float plain = clampToRange(kDesc.params[message.index], (float) message.value);
@@ -247,6 +253,7 @@ inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruc
       container, sel_registerName("initWithFrame:"), frame);
   if (!container) return nullptr;
 
+  clapwrap::editorOpening();
   unit->shared.uiEchoValid = false;
 
   // A host asks for a NEW view each time it opens the editor and releases it

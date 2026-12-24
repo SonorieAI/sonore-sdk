@@ -246,6 +246,23 @@ inline license::Gate& licenseGate() {
   return gate;
 }
 
+/** [main-thread] What brings a page up to date about the licence, or nothing
+ *  when it already is. `shown` is what the page has: -1 nothing yet, 0 the
+ *  activation overlay, 1 neither that nor a need for it. */
+inline std::string licenceScript(int& shown) {
+  const int want = licenseGate().licensed() ? 1 : 0;
+  if (shown == want) return std::string();
+  shown = want;
+  return want ? license::overlayResultScript(true, "") : license::overlayScript(licenseGate().machine());
+}
+
+/** [main-thread] Take the code a page sent, and what to tell that page. */
+inline std::string activationAnswer(int& shown, const std::string& pasted) {
+  std::string answer = license::handleActivate(licenseGate(), pasted);
+  shown = licenseGate().licensed() ? 1 : 0;
+  return answer;
+}
+
 /** [audio-thread] Degrade the main bus while unlicensed.
  *
  *  On the MAIN bus only, deliberately: it is what a listener hears, and a demo
@@ -263,6 +280,14 @@ inline void applyLicenceGate(AudioBlock<Sample>& block, license::DemoClock* cloc
   else gate.demoBlock(ptrs, (int) n, (int) block.getNumSamples());
 }
 #endif
+
+/** [main-thread] An editor is about to open, in any format. One that did not
+ *  look again would go on asking for a code somebody has given another host. */
+inline void editorOpening() {
+#if defined(SONORE_LICENSED_BUILD)
+  if (!licenseGate().licensed()) licenseGate().refresh();
+#endif
+}
 
 } // namespace clapwrap
 namespace license {
@@ -4261,8 +4286,15 @@ inline EditorChoice editorChoice() {
 #else
   const bool webAvailable = false;
 #endif
-  return chooseEditorBackend(kDesc.editor, hasWebPage(), gfx::NativeEditor::isAvailable(),
-                             webAvailable, gfx::NativeEditor::unavailableReason());
+  EditorKind wanted = kDesc.editor;
+  bool page = hasWebPage();
+#if defined(SONORE_LICENSED_BUILD)
+  // A code is typed into a page. Until there is a licence that is what opens,
+  // whatever editor the plugin has: its own never said what the plugin wanted.
+  if (webAvailable && !licenseGate().licensed()) wanted = EditorKind::Web, page = true;
+#endif
+  return chooseEditorBackend(wanted, page, gfx::NativeEditor::isAvailable(), webAvailable,
+                             gfx::NativeEditor::unavailableReason());
 }
 
 // Defined below, next to the rest of the context-menu plumbing. Declared here
@@ -4524,6 +4556,12 @@ inline std::string uiTickScript(Instance& inst) {
     inst.uiLastLoad = cpuCall;
     js += cpuCall;
   }
+#if defined(SONORE_LICENSED_BUILD)
+  // Here, where every format's editor comes for its script. It was in CLAP's
+  // own clock: a VST3 dropped out every twelve seconds and never said what it
+  // wanted. Last, so that a page it cannot be put on loses nothing else.
+  js += licenceScript(inst.licenseUi);
+#endif
   return js;
 }
 
@@ -4595,22 +4633,6 @@ inline bool attachWebviewTo(Instance* inst, void* parent, uint32_t w, uint32_t h
 /** Push whatever the page doesn't know yet. Runs on the main thread from the
  *  backend's ~30 Hz timer. */
 inline void guiTick(Instance* inst) {
-#if defined(SONORE_LICENSED_BUILD)
-  // Asserted from the TICK, not once at create: eval() is dropped while the
-  // webview is still starting or hidden, so a one-shot call at creation would
-  // be lost exactly on the slow machines where it matters. Re-evaluated only
-  // when the answer CHANGES, so the steady state costs one comparison.
-  if (!inst->guiIsNative) {
-    const int want = licenseGate().licensed() ? 1 : 0;
-    if (inst->licenseUi != want) {
-#if defined(SONORE_HAS_WEBVIEW_BACKEND)
-      inst->webview.eval(want ? license::overlayResultScript(true, "")
-                              : license::overlayScript(licenseGate().machine()));
-#endif
-      inst->licenseUi = want;
-    }
-  }
-#endif
   // The native editor pulls its own values and repaints itself; there is no
   // page to push a script into.
   if (inst->guiIsNative) {
@@ -4744,6 +4766,27 @@ inline void pageReady(Instance* inst) {
 #endif
 }
 
+/** [main-thread] The page asked for its spectrum, or let it go. Main thread to
+ *  audio thread by one relaxed flag each: the feeds start filling their rings
+ *  on the next block, and the tick starts sending. Every format's editor calls
+ *  this; only CLAP's did, and an analyzer stood still in all the others. */
+inline void pageWantsSpectrum(Instance* inst, const BridgeMessage& msg) {
+  inst->spectrumOut.setActive(msg.value != 0.0);
+  if (msg.index) inst->spectrumIn.setActive(true);
+}
+
+/** [main-thread] The page sent an activation code. Verifying a signature and
+ *  writing one small file is this thread's work; the audio thread only ever
+ *  reads the flag that comes of it. */
+inline void activateFromPage(Instance* inst, const std::string& pasted) {
+#if defined(SONORE_LICENSED_BUILD) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+  inst->webview.eval(activationAnswer(inst->licenseUi, pasted));
+#else
+  (void) inst;
+  (void) pasted;
+#endif
+}
+
 /** A page message arriving on the main thread. It never touches audio state
  *  directly: everything crosses to the audio thread through the lock-free
  *  queue, which is what keeps a UI event out of the audio callback's way. */
@@ -4760,23 +4803,11 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
       pageReady(inst);
       return;
     case BridgeMessage::Kind::Spectrum:
-      // Main thread to audio thread by one relaxed flag each: the feeds start
-      // filling their rings on the next block, and the tick starts sending.
-      inst->spectrumOut.setActive(msg.value != 0.0);
-      if (msg.index) inst->spectrumIn.setActive(true);
+      pageWantsSpectrum(inst, msg);
       return;
-    case BridgeMessage::Kind::Activate: {
-#if defined(SONORE_LICENSED_BUILD)
-      // On this thread: verifying a signature and writing one small file is
-      // main-thread work, and the audio thread only ever reads the resulting
-      // atomic flag.
-#if defined(SONORE_HAS_WEBVIEW_BACKEND)
-      inst->webview.eval(license::handleActivate(licenseGate(), msg.text));
-#endif
-      inst->licenseUi = licenseGate().licensed() ? 1 : 0;
-#endif
+    case BridgeMessage::Kind::Activate:
+      activateFromPage(inst, msg.text);
       return;
-    }
     case BridgeMessage::Kind::CaptureKeys:
       // Straight onto the webview. Nothing crosses to audio: this decides who
       // receives a keystroke, which is a question only the UI thread has.
@@ -4947,6 +4978,7 @@ inline void unregisterEditorPump(Instance* inst) {
 inline bool guiCreate(const clap_plugin_t* plugin, const char* api, bool isFloating) {
   Instance* inst = self(plugin);
   if (isFloating || !api || std::strcmp(api, nativeWindowApi()) != 0) return false;
+  editorOpening();
   inst->uiEchoValid = false;
   inst->guiCreated = true;
   // A fresh editor is a fresh document: whatever was pushed to the last one

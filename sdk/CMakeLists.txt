@@ -1601,6 +1601,59 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME lv2_ui_bridge COMMAND lv2_ui_test
                                       $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2)
 
+  # A plugin that is paid for asks for its code in every format, with a page of
+  # its own and with a native editor. In a folder of its own: it is a demo, and
+  # the tests that scan expect the same sound twice.
+  if(SONORE_GUI AND (WIN32 OR APPLE OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND X11_FOUND)))
+    add_executable(licensed_editor_test tests/licensed_editor_test.cpp)
+    target_link_libraries(licensed_editor_test PRIVATE sonore_sdk)
+    target_include_directories(licensed_editor_test PRIVATE
+      "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+    set(_licensed_args)
+    foreach(_kind Probe Native)
+      set(_name SonoreLicensed${_kind})
+      sonore_add_clap(${_name} SOURCES tests/licensed_probe.cpp)
+      sonore_add_vst3(${_name}VST3 SOURCES tests/licensed_probe.cpp)
+      set(_targets ${_name} ${_name}VST3)
+      if(APPLE)
+        sonore_add_au(${_name}AU SUBTYPE "Lic1" MANUFACTURER "SnTs" VENDOR "Sonorie"
+          SOURCES tests/licensed_probe.cpp)
+        list(APPEND _targets ${_name}AU)
+      endif()
+      if(WIN32 AND _kind STREQUAL "Probe") # an LV2 interface is a page, and built nowhere else
+        sonore_add_lv2(${_name}LV2 SOURCES tests/licensed_probe.cpp)
+        list(APPEND _targets ${_name}LV2)
+      endif()
+      set_target_properties(${_targets} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/licensed"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/licensed")
+      if(_kind STREQUAL "Native")
+        list(APPEND _licensed_args --native)
+        foreach(_target ${_targets})
+          target_compile_definitions(${_target} PRIVATE SONORE_PROBE_NATIVE)
+        endforeach()
+      endif()
+      foreach(_target ${_targets})
+        if(APPLE) # a host is pointed at the folder, where a plugin is one
+          list(APPEND _licensed_args $<TARGET_BUNDLE_DIR:${_target}>)
+        elseif(_target MATCHES "LV2$")
+          list(APPEND _licensed_args $<TARGET_FILE_DIR:${_target}>/${_target}.lv2)
+        else()
+          list(APPEND _licensed_args $<TARGET_FILE:${_target}>)
+        endif()
+      endforeach()
+      add_dependencies(licensed_editor_test ${_targets})
+    endforeach()
+    if(APPLE)
+      target_link_libraries(licensed_editor_test PRIVATE "-framework AudioToolbox"
+        "-framework CoreFoundation" "-framework AppKit" objc)
+    elseif(UNIX)
+      target_link_libraries(licensed_editor_test PRIVATE ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+      target_include_directories(licensed_editor_test PRIVATE ${X11_X11_INCLUDE_PATH})
+    endif()
+    add_test(NAME licensed_editor COMMAND licensed_editor_test ${_licensed_args})
+  endif()
+
   add_test(NAME lv2_freewheel COMMAND lv2_host_test
                                       $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2
                                       --expect-probe)
@@ -1858,7 +1911,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # alone they passed every time: RUN_SERIAL keeps ctest from starting
   # anything else beside them.
   foreach(_serial audio_sources gui_infra modules editor_soak lv2_ui_bridge wasapi_lost
-                  licence_overlay webview_page webview_crash webview_fallback
+                  licence_overlay licensed_editor webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.
                   clap_x11_editor vst3_x11_editor host_x11_editor)
