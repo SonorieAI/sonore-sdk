@@ -147,6 +147,7 @@ Numerics
 
 #### Sessions and state
 
+- An `AudioProcessorValueTreeState` no longer writes its read-only parameters into a saved state, nor takes them from one: a meter's reading is not a setting.
 - The standalone application opens with the sound it was closed with, and at that size where the window is Windows' or shows the plugin's own editor: `session.dat` beside its settings, written when the window closes, every half minute while it is open and the sound has changed, at a log-out on Windows, and when a phone app goes to the background. `--fresh` starts from the plugin's defaults, which is what every start did. `--render`, `--verify`, `--play` and `--shot` still do.
 - The state format is version 6: it remembers which preset is loaded, so a session reopens on it. Every earlier version still loads; a session saved by this build does not load in an older one. A factory preset now loads through the state-restore path, as a user preset does. (3142887)
 - **VST3 class ids follow Steinberg's convention, so on Windows they change.** The 16 bytes were the same on every platform, which made their text -- what a DAW's session and a .vstpreset record -- differ between Windows and macOS, so a session moved between them lost the plugin. They are now stored as the VST3 SDK stores a GUID (COM order on Windows, vst3_uid.h), the same text everywhere. A VST3 session saved on Windows with a build from before this change does not find the plugin again; macOS and Linux ids are unchanged, and CLAP, AU and LV2 are not affected. The SDK's own host names VST3 classes by the same text, so a .vstpreset another host wrote matches. (791eb3a)
@@ -229,6 +230,7 @@ Numerics
 
 ### New
 
+- `AudioProcessorValueTreeState::reportValue(index, value)`: a DSP says what a read-only parameter reads, from the audio thread, and listeners and attachments hear it on the next tick. `readout()` can answer from the same atomic.
 - A plugin can say what its read-only parameters are: a DSP that declares `float readout(int index) const` is asked for each one after every block. CLAP hosts get an output event marked not to be recorded, VST3 hosts an output parameter change, LV2 hosts an output control port, AU, AUv3 and Pro Tools a value they read, the page and the native editor the same number, and the browser build `sonore_readout(index)`. Until now every such parameter sat at its default for ever. Nothing a host, a page or a preset sends moves it, and it is saved at its default. Without `readout()`, `readOnly` does what it did. The ducker reports its gain reduction this way, as its fifth parameter.
 - `HostedParam::readOnly` says which of a hosted plugin's parameters are meters, and an LV2 plugin's output controls are in the list too, after the ones that can be set.
 - The standalone application opens a plugin's own native editor (`createEditor`) under a bar whose Audio settings panel picks the output, the input, the test signal and the MIDI keyboard (`gfx/standalone_shell.h`, `StandaloneShell`). It showed a generated page of sliders instead. A plugin with a page, or with neither, still opens the webview, as does a build with a licence gate. On Linux the native window needs neither GTK nor WebKitGTK.
@@ -491,6 +493,10 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `AudioProcessorValueTreeState::updateFromHost` leaves read-only parameters alone. The host's array holds the default there, which was written over a meter's reading at the top of every block.
+- A NaN given to `setParameterValue` is ignored, and one in a session restores the default. Either put an `AudioParameterFloat` at its minimum.
+- A session loaded in the middle of a drag: undoing the drag goes back to the session that was loaded. It brought back the value from the one before.
+- `AudioParameterFloat::getNumSteps` counts the last position of a range whose interval does not divide it exactly in floats; about one range in twenty was a step short.
 - Two copies of an application that share a settings file keep each other's changes. `PropertiesFile::save()` wrote its own idea of the whole file, so the last one to save undid the other's; it now reads the file first and writes only what this copy set, removed or cleared.
 - A settings file that cannot be parsed is kept beside the new one as `<name>.damaged`. The next save wrote over it, so one typo in a file edited by hand lost every setting in it.
 - A settings file another program holds open for a moment is waited for, and one that cannot be read at all is not written over. A save after a failed read left a file with one setting in it.

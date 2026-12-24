@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -618,6 +619,120 @@ static void testValueTreeState() {
   }
 }
 
+/** A compressor's gain reduction, in a processor shaped as a ported one is. */
+struct MeteredDsp {
+  static AudioProcessorValueTreeState::ParameterLayout layout() {
+    auto made = makeLayout();
+    made.add(std::make_unique<AudioParameterFloat>(
+        "gr", "Reduction", NormalisableRange<float>(0.0f, 24.0f), 0.0f,
+        RangedAudioParameter::Attributes().withLabel("dB").withReadOnly(true)));
+    return made;
+  }
+  enum { kReduction = kCount, kAll };
+  UndoHistory history;
+  AudioProcessorValueTreeState apvts{&history, "PARAMETERS", layout()};
+  void process(const float* p, float reduction) {
+    apvts.updateFromHost(p, kAll);
+    apvts.reportValue(kReduction, reduction);
+  }
+  float readout(int i) const { return apvts.parameterAt(i)->rawValue().load(); }
+};
+
+static void testMeters() {
+  std::printf("\n-- a meter, and the edges --\n");
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  MeteredDsp dsp;
+  AudioProcessorValueTreeState& apvts = dsp.apvts;
+  Recorder heard;
+  apvts.addParameterListener("gr", &heard);
+  // As a wrapper hands them over: the meter's place holds its default.
+  float p[MeteredDsp::kAll] = {-6.0f, 8.0f, 0.0f, 1.0f, 1000.0f, 0.25f, 0.0f};
+  dsp.process(p, 6.5f);
+  check(dsp.readout(MeteredDsp::kReduction) == 6.5f, "the DSP reports its reduction, and readout() has it");
+  apvts.dispatchPendingChanges();
+  check(heard.heard.size() == 1 && heard.heard[0].second == 6.5f, "a listener hears it on the next tick");
+  apvts.updateFromHost(p, MeteredDsp::kAll);
+  check(dsp.readout(MeteredDsp::kReduction) == 6.5f, "the host's next block does not write over it");
+  apvts.dispatchPendingChanges();
+  check(heard.heard.size() == 1, "nor do listeners hear it fall and rise again");
+  float hostSays = 2.0f; // what the host was last told: a block or more behind
+  AudioProcessorValueTreeState::HostLink link;
+  link.getParameter = [&](int i) { return i == MeteredDsp::kReduction ? hostSays : p[i]; };
+  link.setParameter = [&](int i, float v) { p[i] = v; };
+  apvts.connectToHost(link);
+  apvts.syncFromHost();
+  check(dsp.readout(MeteredDsp::kReduction) == 6.5f, "nor does a tick put back what the host was last told");
+  {
+    // An editor with parameters of its own, which nothing reports to.
+    AudioProcessorValueTreeState editor(nullptr, "PARAMETERS", MeteredDsp::layout());
+    editor.connectToHost(link);
+    editor.syncFromHost();
+    check(editor.parameterAt(MeteredDsp::kReduction)->rawValue().load() == 2.0f,
+          "one that only watches the host shows what the host shows");
+  }
+  apvts.reportValue(MeteredDsp::kReduction, 99.0f);
+  check(dsp.readout(MeteredDsp::kReduction) == 24.0f, "a reading stays in its range");
+  apvts.reportValue(MeteredDsp::kReduction, nan);
+  apvts.reportValue(kGain, 3.0f);
+  apvts.reportValue(-1, 1.0f);
+  apvts.reportValue(MeteredDsp::kAll, 1.0f);
+  check(dsp.readout(MeteredDsp::kReduction) == 24.0f && dsp.readout(kGain) == -6.0f,
+        "a NaN is not one, and a knob is not the DSP's to report");
+  apvts.setParameterValue(MeteredDsp::kReduction, 1.0f);
+  check(dsp.readout(MeteredDsp::kReduction) == 24.0f, "nobody can turn it");
+  StateBag session = apvts.copyState();
+  check(!session.has("param.gr") && session.has("param.gain"), "it is not in a session");
+  session.setDouble("param.gr", 3.0);
+  apvts.replaceState(session);
+  check(dsp.readout(MeteredDsp::kReduction) == 24.0f, "and one that says it is does not move it");
+
+  // ── No number at all ──
+  apvts.setParameterValue(kGain, -12.0f);
+  apvts.setParameterValue(kGain, nan);
+  check(dsp.readout(kGain) == -12.0f, "an edit to NaN leaves a knob where it is, not at its minimum");
+  StateBag broken = apvts.copyState();
+  broken.setString("param.gain", "nan");
+  apvts.replaceState(broken);
+  check(dsp.readout(kGain) == 0.0f, "a session holding one gives the default, not the minimum");
+  {
+    AudioParameterFloat typed("t", "Typed", NormalisableRange<float>(0.0f, 10.0f), 4.0f,
+                              RangedAudioParameter::Attributes().withValueFromStringFunction(
+                                  [nan](const std::string&) { return nan; }));
+    check(std::fabs(typed.getValueForText("what?") - 0.4f) < 1e-6f, "nor does text read as one move it");
+  }
+
+  // ── Positions ──
+  bool counted = true;
+  for (int steps = 1; steps <= 2000; ++steps)
+    for (float interval : {0.1f, 0.01f, 0.05f, 0.3f, 0.7f}) {
+      AudioParameterFloat f("f", "F", NormalisableRange<float>(0.0f, interval * (float) steps, interval), 0.0f);
+      counted = counted && f.getNumSteps() == steps + 1;
+    }
+  check(counted, "every position of an interval is counted, whatever floats make of the division");
+  check(AudioParameterFloat("f", "F", NormalisableRange<float>(0.0f, 1.0e9f, 1.0e-6f), 0.0f).getNumSteps() == 0x7fffffff,
+        "and more of them than an int holds is as good as continuous");
+
+  // ── A session that arrives in the middle of a drag ──
+  {
+    UndoHistory history;
+    AudioProcessorValueTreeState tree(&history, "PARAMETERS", makeLayout());
+    tree.setParameterValue(kGain, -40.0f); // the session before
+    AudioProcessorValueTreeState other(nullptr, "PARAMETERS", makeLayout());
+    other.setParameterValue(kGain, -10.0f);
+    tree.beginGesture(kGain);
+    tree.setParameterValue(kGain, -30.0f);
+    tree.replaceState(other.copyState());
+    tree.setParameterValue(kGain, -5.0f);
+    tree.endGesture(kGain);
+    tree.undo();
+    const float back = tree.getRawParameterValue("gain")->load();
+    char line[160];
+    std::snprintf(line, sizeof(line), "undoing the drag goes back to the session that arrived (%g dB), not the one before",
+                  (double) back);
+    check(std::fabs(back + 10.0f) < 1e-4f && !tree.canUndo(), line);
+  }
+}
+
 // ── PluginHostType ──────────────────────────────────────────────────────────
 
 static void testHostType() {
@@ -1154,6 +1269,7 @@ static void testPluginList(const std::string& library) {
 int main(int argc, char** argv) {
   std::printf("plugin_state_test\n");
   testValueTreeState();
+  testMeters();
   testHostType();
   if (argc < 2) {
     check(false, "no LADSPA test library given: plugin_state_test <ladspa_gain_plugin library>");
