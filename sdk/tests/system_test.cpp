@@ -369,6 +369,30 @@ void testStreams() {
   window.setPosition(40);
   check(window.read(got.data(), 100) == 10 && window.getPosition() == 50, "...and stops at the window's end");
 
+  // To the end of the source, and a seek by a damaged file's size.
+  SubregionStream rest(source, 1000, -1);
+  rest.setPosition(INT64_MAX);
+  check(rest.isExhausted() && rest.read(got.data(), 10) == 0 && rest.getPosition() == rest.getTotalLength(),
+        "...and a seek far past the source's end stays at the end");
+
+  // A second reader of the same bytes, which outlives the first.
+  {
+    auto first = std::make_unique<MemoryInputStream>(std::vector<uint8_t>(big.begin(), big.begin() + 5000));
+    first->setPosition(100);
+    MemoryInputStream second(*first), third(nullptr, 0, false);
+    third = *first;
+    MemoryInputStream borrowed(big.data(), big.size(), false);
+    const MemoryInputStream beside(borrowed);
+    const bool apart = second.getData() != first->getData() && third.getData() != first->getData() &&
+                       beside.getData() == big.data();
+    first.reset();
+    std::vector<uint8_t> a, b;
+    second.readIntoVector(a);
+    third.readIntoVector(b);
+    check(apart && a.size() == 4900 && a == b && std::memcmp(a.data(), big.data() + 100, a.size()) == 0,
+          "a copy of a MemoryInputStream that owns its bytes has bytes of its own");
+  }
+
   // A reader walking chunks -- an id, a 64-bit size, the body -- over a file
   // whose size field is damaged. position + size wrapped negative, the
   // stream took that as 0, and the walk began again from the first chunk:

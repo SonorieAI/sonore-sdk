@@ -496,6 +496,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `RecentlyOpenedFilesList::addFile` and `removeFile` may be given one of the list's own entries. `addFile(list.getAllFilenames()[1])` lost that file and added the one after it twice.
+- A copy of a `MemoryInputStream` that owns its bytes has bytes of its own. It read the first stream's, freed or not.
+- `SubregionStream::setPosition` far past the end stays at the end. A size from a damaged file wrapped, and the reader was back at the source's beginning.
 - The word a double click selects in a `TextArea` stays selected when the hand moves before the button is let go. The least movement cut it down to where the pointer was.
 - Backspace or Delete with nothing to delete no longer fires a `TextArea`'s `onTextChange`, and a paste drops the control characters U+0080 to U+009F as every other way in does.
 - `Convolution` keeps the impulse asked for last. One still being built by `loadImpulseResponseAsync` replaced a newer one loaded meanwhile with `loadImpulseResponse`, and came back after `clearImpulseResponse`, whenever it was done.

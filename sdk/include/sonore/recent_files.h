@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -213,17 +214,20 @@ public:
   void clear() { files_.clear(); }
 
   /** Put a file at the top. Already in the list: moved, not repeated. */
-  void addFile(const std::string& path) {
+  void addFile(std::string path) {
+    // By value: `path` may be one of getAllFilenames(), and taking it out of
+    // the list left the reference on the file after it, which was added
+    // instead.
     if (path.empty()) return;
     removeFile(path);
-    files_.insert(files_.begin(), path);
+    files_.insert(files_.begin(), std::move(path));
     setMaxNumberOfItems(maxItems_);
   }
 
   /** Removes `path` if it is in the list. On Windows and macOS a spelling
    *  that differs only in ASCII case is the same file (and on Windows either
    *  separator); on Linux the path must match exactly. */
-  void removeFile(const std::string& path) {
+  void removeFile(std::string path) {
     files_.erase(std::remove_if(files_.begin(), files_.end(),
                                 [&path](const std::string& f) {
                                   return detail::recent::samePath(f, path);

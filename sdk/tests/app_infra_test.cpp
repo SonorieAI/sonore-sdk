@@ -1862,6 +1862,18 @@ static void testRecentFiles() {
   list.addFile(a);
   check(list.getNumFiles() == 3 && list.getFile(0) == a && list.getFile(1) == c,
         "re-opening a file moves it to the top instead of adding it twice");
+  {
+    // One of the list's own entries, as a menu's handler has it at hand.
+    RecentlyOpenedFilesList own;
+    for (const char* f : {"/music/one.wav", "/music/two.wav", "/music/three.wav"}) own.addFile(f);
+    own.addFile(own.getAllFilenames()[1]);
+    const bool middle = own.toString() == "/music/two.wav\n/music/three.wav\n/music/one.wav";
+    own.addFile(own.getAllFilenames()[2]);
+    check(middle && own.toString() == "/music/one.wav\n/music/two.wav\n/music/three.wav",
+          "a file given from the list itself is the one that moves to the top");
+    own.removeFile(own.getAllFilenames()[0]);
+    check(own.toString() == "/music/two.wav\n/music/three.wav", "and the one that is taken off it");
+  }
 #if defined(_WIN32)
   std::string shouty = a;
   for (char& ch : shouty) {
