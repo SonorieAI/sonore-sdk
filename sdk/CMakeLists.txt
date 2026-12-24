@@ -1125,6 +1125,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
         "-framework AppKit" "-framework WebKit" objc)
       add_test(NAME au_edits COMMAND au_edits_test)
+      # The AUv3's, its corner dragged, as a host watching its size hears it.
+      add_executable(auv3_editor_test tests/auv3_editor_test.cpp)
+      target_link_libraries(auv3_editor_test PRIVATE sonore_sdk
+        "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation" "-framework CoreAudioKit"
+        "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation" "-framework WebKit"
+        "-framework AppKit" objc)
+      target_compile_definitions(auv3_editor_test PRIVATE SONORE_BUILD_AUV3=1)
+      add_test(NAME auv3_editor COMMAND auv3_editor_test)
     endif()
     # The page's process ended under an open web editor (Windows' half of the
     # same test is built with the WebView2 ones).

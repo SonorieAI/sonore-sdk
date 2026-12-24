@@ -423,6 +423,9 @@ struct Unit {
    *  that owns it (unretained: the controller owns the editor, not this). */
   id editorView = nil;
   id viewController = nil;
+  /** The size the user dragged the native editor's corner to, which is what
+   *  the view controller prefers from then on; 0 before the first drag. */
+  uint32_t draggedWidth = 0, draggedHeight = 0;
 
   ~Unit() {
     using ::sonore::detail::releaseHeapBlock;
@@ -1731,6 +1734,21 @@ inline void editorTick(Unit* unit) {
 #endif
 }
 
+/** [main-thread] The user dragged the native editor's corner. The host sizes
+ *  the view; what a view controller can do is prefer another size, which the
+ *  host watches and answers by laying the view out again (vcViewDidLayout). */
+inline void requestEditorSize(Unit* unit, int width, int height) {
+  if (!unit->viewController) return;
+  uint32_t w = width > 0 ? (uint32_t) width : 1u;
+  uint32_t h = height > 0 ? (uint32_t) height : 1u;
+  clapwrap::clampEditorSize(&w, &h);
+  unit->draggedWidth = w;
+  unit->draggedHeight = h;
+  // The controller's own setter: it is what tells whoever observes the
+  // property, and on iOS the parent controller.
+  send<void>(unit->viewController, "setPreferredContentSize:", cocoa::CGSizeStruct{(double) w, (double) h});
+}
+
 /** [main-thread] The editor, into `container`: native or web, by the same
  *  choice every format makes. */
 inline bool openEditor(Unit* unit, id container, uint32_t width, uint32_t height) {
@@ -1744,6 +1762,8 @@ inline bool openEditor(Unit* unit, id container, uint32_t width, uint32_t height
   const EditorChoice choice = clapwrap::editorChoice();
   unit->shared.guiIsNative = choice.backend == EditorBackend::Native;
   if (unit->shared.guiIsNative) {
+    unit->shared.nativeEditor.setResizeLimits(kDesc.editorLimits);
+    unit->shared.nativeEditor.onRequestResize = [unit](int w, int h) { requestEditorSize(unit, w, h); };
     unit->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(unit->shared.dsp));
     if (unit->shared.nativeEditor.open((void*) container, kDesc.params, (int) kDesc.numParams,
                                        makeEditorHost(unit), (int) width, (int) height))
@@ -1845,9 +1865,14 @@ inline void vcLoadView(id self, SEL) {
   attachIfReady(self);
 }
 
-inline cocoa::CGSizeStruct vcPreferredContentSize(id, SEL) {
+inline cocoa::CGSizeStruct vcPreferredContentSize(id self, SEL) {
   uint32_t width = 0, height = 0;
   editorSize(&width, &height);
+  const Unit* unit = unitOf(controllerUnit(self));
+  if (unit && unit->draggedWidth > 0) {
+    width = unit->draggedWidth;
+    height = unit->draggedHeight;
+  }
   return cocoa::CGSizeStruct{(double) width, (double) height};
 }
 
