@@ -293,6 +293,53 @@ function(_sonore_adhoc_sign TARGET)
     COMMENT "Ad-hoc signing the ${TARGET} bundle")
 endfunction()
 
+# major.minor.patch as the registrar has it: a byte each for the last two. A
+# patch of 300 carried, and made 1.0.300 newer than 1.1.0: macOS went on
+# loading the old one.
+function(_sonore_au_version_int OUT VERSION)
+  string(REPLACE "." ";" _parts "${VERSION}")
+  list(GET _parts 0 _major)
+  list(GET _parts 1 _minor)
+  list(GET _parts 2 _patch)
+  foreach(_part _minor _patch)
+    if(${_part} GREATER 255)
+      message(WARNING "An Audio Unit's version has room for 255 in its minor and patch numbers, "
+                      "and ${VERSION} has ${${_part}}. It is registered as 255, so macOS cannot "
+                      "tell it from other versions past that.")
+      set(${_part} 255)
+    endif()
+  endforeach()
+  math(EXPR _int "${_major} * 65536 + ${_minor} * 256 + ${_patch}")
+  set(${OUT} ${_int} PARENT_SCOPE)
+endfunction()
+
+# major.minor.patch as Android's versionCode, three digits each for the last
+# two. They had two, so 1.0.300 was newer than 1.1.0, which Android then
+# refused to install over it. Every code is at least what it was, so an app
+# already out can still be updated.
+function(_sonore_android_version_code OUT VERSION)
+  string(REPLACE "." ";" _parts "${VERSION}")
+  list(LENGTH _parts _count)
+  set(_code 1)
+  if(_count EQUAL 3)
+    list(GET _parts 0 _major)
+    list(GET _parts 1 _minor)
+    list(GET _parts 2 _patch)
+    foreach(_part _minor _patch)
+      if(${_part} GREATER 999)
+        message(WARNING "An Android version code has room here for 999 in the minor and patch numbers, "
+                        "and ${VERSION} has ${${_part}}. It is counted as 999.")
+        set(${_part} 999)
+      endif()
+    endforeach()
+    math(EXPR _code "${_major} * 1000000 + ${_minor} * 1000 + ${_patch}")
+    if(_code LESS 1)
+      set(_code 1)
+    endif()
+  endif()
+  set(${OUT} ${_code} PARENT_SCOPE)
+endfunction()
+
 # ── sonore_add_au(<target> SOURCES a.cpp [...]) ──────────────────────────────
 # An Audio Unit is a macOS bundle whose Info.plist advertises the component in
 # an AudioComponents array; the host reads that array to find the factory
@@ -328,11 +375,7 @@ function(sonore_add_au TARGET)
   if(NOT ARG_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "sonore_add_au(${TARGET}): VERSION must be major.minor.patch, got '${ARG_VERSION}'")
   endif()
-  string(REPLACE "." ";" _ver "${ARG_VERSION}")
-  list(GET _ver 0 _vmaj)
-  list(GET _ver 1 _vmin)
-  list(GET _ver 2 _vpat)
-  math(EXPR SONORE_AU_VERSION_INT "${_vmaj} * 65536 + ${_vmin} * 256 + ${_vpat}")
+  _sonore_au_version_int(SONORE_AU_VERSION_INT "${ARG_VERSION}")
   set(SONORE_AU_VERSION "${ARG_VERSION}")
   # The identity a host registers the component under, and shows. Every
   # default is Sonorie's own, so a plugin that leaves them out is filed as one
@@ -460,18 +503,7 @@ function(_sonore_android_app TARGET)
   if(NOT ARG_BUNDLE_ID)
     string(TOLOWER "com.sonorie.${TARGET}" ARG_BUNDLE_ID)
   endif()
-  string(REPLACE "." ";" _ver "${ARG_VERSION}")
-  list(LENGTH _ver _n)
-  set(_code 1)
-  if(_n EQUAL 3)
-    list(GET _ver 0 _vmaj)
-    list(GET _ver 1 _vmin)
-    list(GET _ver 2 _vpat)
-    math(EXPR _code "${_vmaj} * 10000 + ${_vmin} * 100 + ${_vpat}")
-    if(_code LESS 1)
-      set(_code 1)
-    endif()
-  endif()
+  _sonore_android_version_code(_code "${ARG_VERSION}")
 
   # ── The Android SDK and a JDK ──
   set(_sdk "")
@@ -1186,11 +1218,7 @@ function(sonore_add_auv3 TARGET)
   if(NOT ARG_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "sonore_add_auv3(${TARGET}): VERSION must be major.minor.patch, got '${ARG_VERSION}'")
   endif()
-  string(REPLACE "." ";" _ver "${ARG_VERSION}")
-  list(GET _ver 0 _vmaj)
-  list(GET _ver 1 _vmin)
-  list(GET _ver 2 _vpat)
-  math(EXPR SONORE_AUV3_VERSION_INT "${_vmaj} * 65536 + ${_vmin} * 256 + ${_vpat}")
+  _sonore_au_version_int(SONORE_AUV3_VERSION_INT "${ARG_VERSION}")
   set(SONORE_AUV3_VERSION "${ARG_VERSION}")
   set(_missing)
   foreach(_k SUBTYPE MANUFACTURER VENDOR)
