@@ -1687,8 +1687,12 @@ private:
       if (clients_[next].due > Clock::now()) {
         // Woken early by a new client or a moveToFrontOfQueue(), or not: the
         // loop decides again either way.
-        if (clients_[next].due == (Clock::time_point::max)()) wake_.wait(lock);
-        else wake_.wait_until(lock, clients_[next].due);
+        // A copy of the time: wait_until() takes it by reference and reads it
+        // again on waking, by when a client added or removed during the wait
+        // had moved the list, and the reference was into freed memory.
+        const Clock::time_point due = clients_[next].due;
+        if (due == (Clock::time_point::max)()) wake_.wait(lock);
+        else wake_.wait_until(lock, due);
         continue;
       }
       Client* client = clients_[next].client;

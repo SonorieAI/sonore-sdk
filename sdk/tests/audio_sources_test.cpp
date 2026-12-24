@@ -1779,6 +1779,36 @@ void testHandOver() {
 
 } // namespace
 
+// Clients that come and go while the thread naps. It napped on a reference
+// into its list of them, and the list had moved by the time it woke: a read
+// of freed memory, which AddressSanitizer reports and nothing else sees.
+void testReadAheadClients() {
+  section("ReadAheadThread: clients added and removed during a nap");
+  struct Napper : ReadAheadThread::Client {
+    std::atomic<int> turns{0};
+    int useTimeSlice() override {
+      ++turns;
+      return 5;
+    }
+  };
+  ReadAheadThread thread;
+  Napper first, more[8];
+  thread.addTimeSliceClient(&first, 600000); // a nap that cannot run out before it is removed
+  std::this_thread::sleep_for(std::chrono::milliseconds(20)); // napping on the first one's time
+  for (Napper& n : more) thread.addTimeSliceClient(&n, 60);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  thread.removeTimeSliceClient(&first);
+  const auto all = [&] {
+    for (const Napper& n : more)
+      if (n.turns.load() < 2) return false;
+    return true;
+  };
+  for (int i = 0; i < 500 && !all(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  check(all() && first.turns.load() == 0, "each that stays gets its turns, and the one removed before its first gets none");
+  for (Napper& n : more) thread.removeTimeSliceClient(&n);
+  check(thread.getNumClients() == 0, "and all of them can leave");
+}
+
 int main() {
   std::printf("audio_source.h: the pull-model sources\n");
   testMemorySource();
@@ -1790,6 +1820,7 @@ int main() {
   testMixer();
   testTone();
   testResampling();
+  testReadAheadClients();
   testBuffering();
   testTransport();
   testPlayer();

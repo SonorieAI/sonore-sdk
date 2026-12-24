@@ -189,6 +189,9 @@ run sampler_asan $O/sampler_stress 5
 run reverb_asan $O/reverb_stress 3
 build $O/concurrency_asan $S/tests/concurrency_test.cpp -pthread $INC -ldl
 run concurrency_asan $O/concurrency_asan 4
+# And the read-ahead thread: it woke to a reference into a list that had moved.
+build $O/audio_sources_asan $S/tests/audio_sources_test.cpp -pthread $INC -ldl
+run audio_sources_asan $O/audio_sources_asan
 rm -f $O/concurrency_tsan $O/sampler_stress_tsan $O/reverb_stress_tsan
 g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/concurrency_tsan $S/tests/concurrency_test.cpp -ldl 2>&1 | grep -E "error" | head -5
 g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/sampler_stress_tsan $S/tests/sampler_stress_test.cpp -ldl 2>&1 | grep -E "error" | head -5
