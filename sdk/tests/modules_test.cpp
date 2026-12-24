@@ -652,6 +652,29 @@ void paintInto(VideoComponent& v, Bitmap& b) {
   v.paint(g);
 }
 
+/** An intro that goes away at its end: its own handler deletes the player,
+ *  which went on to read the next handler out of it. */
+void testVideoDeletedAtItsEnd(const std::string& file) {
+  VideoComponent* v = new VideoComponent();
+  VideoComponent* gone = v;
+  v->onPlaybackEnded = [&v] {
+    VideoComponent* p = v;
+    v = nullptr;
+    delete p;
+  };
+  if (v->load(file)) {
+    v->setPlaySpeed(16.0);
+    v->play();
+    const auto t0 = std::chrono::steady_clock::now();
+    while (v && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) {
+      gone->update();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  check(v == nullptr, "a player deleted by its onPlaybackEnded, and not touched after");
+  delete v;
+}
+
 void testVideoComponent(const std::string& file) {
   std::printf("\nVideoComponent, playing the generated file\n");
   VideoComponent v;
@@ -824,6 +847,7 @@ void testVideo() {
   }
   testVideoReader(file);
   testVideoComponent(file);
+  testVideoDeletedAtItsEnd(file);
   pathio::remove(file.c_str());
 #else
   std::printf("  SKIPPED video decoding: Windows only in this test (macOS is compiled, not run)\n");

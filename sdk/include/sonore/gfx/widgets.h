@@ -655,7 +655,9 @@ public:
   }
 
   /** A press: a click released INSIDE the button, Space, Return or a reader's
-   *  Press -- after onToggle, for a toggle. The handler may delete the button. */
+   *  Press -- after onToggle, for a toggle. The handler may delete the button,
+   *  or give it another onClick, as the last thing it does: it is stored in
+   *  the button, and what it captured goes with it. */
   std::function<void()> onClick;
   /** A toggle's new state, when a press or setToggled with `notify` flips it. */
   std::function<void(bool)> onToggle;

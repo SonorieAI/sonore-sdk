@@ -151,7 +151,11 @@ public:
     dragFrom_ = positionOf(e.position.x);
     const bool had = hasSelection();
     setSelection(dragFrom_, dragFrom_);
-    if (had && onSelectionChange) onSelectionChange(dragFrom_, dragFrom_);
+    if (had && onSelectionChange) {
+      detail::DeletionWatch alive(this); // its owner may answer by deleting this
+      onSelectionChange(dragFrom_, dragFrom_);
+      if (alive.deleted) return;
+    }
     if (onClick) onClick(dragFrom_);
   }
 

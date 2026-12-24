@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <sonore/commands.h>
+#include <sonore/gfx/audio_display.h>
 #include <sonore/gfx/bitmap.h>
 #include <sonore/gfx/colour_selector.h>
 #include <sonore/gfx/containers.h>
@@ -237,26 +238,26 @@ void testColourSelector() {
   std::printf("ColourSelector\n");
 
   // Known vectors for the conversion the square is drawn from.
-  check(detail::selectorHsvToColour(0.0f, 1.0f, 1.0f) == Colour(255, 0, 0), "hsv(0,1,1) is red");
-  check(detail::selectorHsvToColour(1.0f / 3.0f, 1.0f, 1.0f) == Colour(0, 255, 0), "hsv(120deg,1,1) is green");
-  check(detail::selectorHsvToColour(2.0f / 3.0f, 1.0f, 1.0f) == Colour(0, 0, 255), "hsv(240deg,1,1) is blue");
-  check(detail::selectorHsvToColour(0.5f, 0.5f, 1.0f) == Colour(128, 255, 255), "hsv(180deg,0.5,1) is (128,255,255)");
-  check(detail::selectorHsvToColour(0.0f, 0.0f, 0.5f) == Colour(128, 128, 128), "zero saturation is grey");
+  check(sonore::gfx::detail::selectorHsvToColour(0.0f, 1.0f, 1.0f) == Colour(255, 0, 0), "hsv(0,1,1) is red");
+  check(sonore::gfx::detail::selectorHsvToColour(1.0f / 3.0f, 1.0f, 1.0f) == Colour(0, 255, 0), "hsv(120deg,1,1) is green");
+  check(sonore::gfx::detail::selectorHsvToColour(2.0f / 3.0f, 1.0f, 1.0f) == Colour(0, 0, 255), "hsv(240deg,1,1) is blue");
+  check(sonore::gfx::detail::selectorHsvToColour(0.5f, 0.5f, 1.0f) == Colour(128, 255, 255), "hsv(180deg,0.5,1) is (128,255,255)");
+  check(sonore::gfx::detail::selectorHsvToColour(0.0f, 0.0f, 0.5f) == Colour(128, 128, 128), "zero saturation is grey");
   {
     float h = 0.9f, s = 0.0f, v = 0.0f;
-    detail::selectorColourToHsv(Colour(255, 128, 0), h, s, v);
+    sonore::gfx::detail::selectorColourToHsv(Colour(255, 128, 0), h, s, v);
     check(approx(h * 360.0f, 30.1f, 0.2f) && approx(s, 1.0f) && approx(v, 1.0f), "orange reads back as 30 degrees, full");
     float h2 = 0.42f, s2 = 0.7f, v2 = 0.3f;
-    detail::selectorColourToHsv(Colour(0, 0, 0), h2, s2, v2);
+    sonore::gfx::detail::selectorColourToHsv(Colour(0, 0, 0), h2, s2, v2);
     check(h2 == 0.42f && s2 == 0.7f && v2 == 0.0f, "black keeps the hue and saturation it had");
   }
   Colour parsed;
-  check(detail::selectorParseHex("#3366cc", parsed) && parsed == Colour(0x33, 0x66, 0xCC, 0xFF), "hex #3366cc parses opaque");
-  check(detail::selectorParseHex("80FF0000", parsed) && parsed == Colour(255, 0, 0, 0x80), "eight digits are AARRGGBB");
-  check(detail::selectorParseHex("0xf0a", parsed) && parsed == Colour(0xFF, 0x00, 0xAA), "three digits double up");
+  check(sonore::gfx::detail::selectorParseHex("#3366cc", parsed) && parsed == Colour(0x33, 0x66, 0xCC, 0xFF), "hex #3366cc parses opaque");
+  check(sonore::gfx::detail::selectorParseHex("80FF0000", parsed) && parsed == Colour(255, 0, 0, 0x80), "eight digits are AARRGGBB");
+  check(sonore::gfx::detail::selectorParseHex("0xf0a", parsed) && parsed == Colour(0xFF, 0x00, 0xAA), "three digits double up");
   Colour untouched(1, 2, 3);
-  check(!detail::selectorParseHex("12G456", untouched) && untouched == Colour(1, 2, 3), "a bad digit leaves the colour alone");
-  check(!detail::selectorParseHex("1234", untouched), "four digits is not a colour");
+  check(!sonore::gfx::detail::selectorParseHex("12G456", untouched) && untouched == Colour(1, 2, 3), "a bad digit leaves the colour alone");
+  check(!sonore::gfx::detail::selectorParseHex("1234", untouched), "four digits is not a colour");
 
   Widget root;
   root.setFont(g_font);
@@ -277,7 +278,7 @@ void testColourSelector() {
   sel.setHSV(2.0f / 3.0f, 0.2f, 0.3f, false);
   check(changes == 0, "a quiet setHSV is not reported");
   click(router, sel.localToRoot(sel.colourSpacePoint(0.75f, 0.6f)));
-  check(sameColour(sel.currentColour(), detail::selectorHsvToColour(2.0f / 3.0f, 0.75f, 0.6f), 1),
+  check(sameColour(sel.currentColour(), sonore::gfx::detail::selectorHsvToColour(2.0f / 3.0f, 0.75f, 0.6f), 1),
         "a click in the square picks the colour under it");
   check(approx(sel.saturation(), 0.75f, 0.005f) && approx(sel.brightness(), 0.6f, 0.005f), "saturation and brightness follow the click");
   check(approx(sel.hue(), 2.0f / 3.0f, 1e-4f), "the hue is not touched by the square");
@@ -293,10 +294,10 @@ void testColourSelector() {
   {
     Bitmap bmp = render(root);
     const Point probe = sel.localToRoot(sel.colourSpacePoint(0.25f, 0.9f));
-    const Colour want = detail::selectorHsvToColour(0.1f, 0.25f, 0.9f);
+    const Colour want = sonore::gfx::detail::selectorHsvToColour(0.1f, 0.25f, 0.9f);
     check(sameColour(pixel(bmp, probe), want, 10), "the drawn square at s=.25 v=.9 is that colour");
     const Point probe2 = sel.localToRoot(sel.colourSpacePoint(0.9f, 0.2f));
-    check(sameColour(pixel(bmp, probe2), detail::selectorHsvToColour(0.1f, 0.9f, 0.2f), 10),
+    check(sameColour(pixel(bmp, probe2), sonore::gfx::detail::selectorHsvToColour(0.1f, 0.9f, 0.2f), 10),
           "and at s=.9 v=.2");
     const Rect strip = sel.hueStripBounds();
     const Point mid = sel.localToRoot({strip.centre().x, strip.y + strip.h * (1.0f / 3.0f)});
@@ -310,7 +311,7 @@ void testColourSelector() {
     const Rect strip = sel.hueStripBounds();
     click(router, sel.localToRoot({strip.centre().x, strip.y + strip.h * 0.5f}));
     check(approx(sel.hue(), 0.5f, 0.01f), "a click halfway down the strip is 180 degrees");
-    check(sameColour(sel.currentColour(), detail::selectorHsvToColour(sel.hue(), 0.75f, 0.6f), 1),
+    check(sameColour(sel.currentColour(), sonore::gfx::detail::selectorHsvToColour(sel.hue(), 0.75f, 0.6f), 1),
           "and keeps the saturation and brightness");
     // The keyboard: the strip now has focus.
     const float before = sel.hue();
@@ -1523,6 +1524,29 @@ void testHandlersThatDelete() {
     check(deletedByOwnHandler<Slider>([](Slider& s, Kill k) { s.onDragEnd = [k] { k(); }; },
                                       [](MouseRouter& r, Slider& s, Component&) { click(r, centreOf(s)); }),
           "a slider deleted by its onDragEnd");
+    check(deletedByOwnHandler<WaveformView>(
+              [](WaveformView& w, Kill k) {
+                w.setSelection(0.2f, 0.4f);
+                w.onSelectionChange = [k](float, float) { k(); };
+                w.onClick = [](float) {};
+              },
+              [](MouseRouter& r, WaveformView& w, Component&) { click(r, centreOf(w)); }),
+          "a waveform deleted by its onSelectionChange, as a click clears the selection");
+    {
+      Component content;
+      SidePanel* side = new SidePanel("Settings", 200.0f, true, &content);
+      side->setBounds({0, 0, 400, 300});
+      SidePanel* gone = side;
+      side->onPanelMove = [&side] {
+        SidePanel* p = side;
+        side = nullptr;
+        delete p;
+      };
+      gone->showOrHide(true, 0.0);
+      for (int i = 1; i < 20 && side; ++i) gone->tick(i * 0.03);
+      check(side == nullptr, "a drawer deleted by its onPanelMove");
+      delete side;
+    }
     check(deletedByOwnHandler<RangeSlider>([](RangeSlider& s, Kill k) { s.onDragEnd = [k] { k(); }; },
                                            [](MouseRouter& r, RangeSlider& s, Component&) {
                                              click(r, centreOf(s));

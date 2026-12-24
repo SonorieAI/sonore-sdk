@@ -2417,11 +2417,14 @@ public:
     const std::string error = backend_->takeError();
     const bool ended = backend_->takeEnded();
     // Callbacks LAST, after everything was read: one of them may well close
-    // the video, and nothing after it may touch the backend.
+    // the video, and nothing after it may touch the backend. Or delete the
+    // player -- an intro that goes away at its end -- so the next is read
+    // only from one that survived it.
+    detail::DeletionWatch alive(this);
     if (!error.empty() && onErrorOccurred) onErrorOccurred(error);
     if (ended) {
-      if (onPlaybackEnded) onPlaybackEnded();
-      if (onPlaybackStopped) onPlaybackStopped();
+      if (!alive.deleted && onPlaybackEnded) onPlaybackEnded();
+      if (!alive.deleted && onPlaybackStopped) onPlaybackStopped();
     }
     return fresh;
   }
@@ -2454,7 +2457,8 @@ public:
   /** After pause(), stop() while playing, and reaching the end. */
   std::function<void()> onPlaybackStopped;
   /** From the update() that sees playback reach the end of the file,
-   *  before onPlaybackStopped. Message thread; it may close the video. */
+   *  before onPlaybackStopped. Message thread; it may close the video, or
+   *  delete this. */
   std::function<void()> onPlaybackEnded;
   /** With the reason, in words for a log: from a load() that failed, or
    *  from the update() after the playback side hit an error. Message

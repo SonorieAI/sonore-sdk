@@ -83,12 +83,22 @@ namespace {
 // The limit is CPU time, which a parser that loops spends and a process the
 // machine has starved does not: by the wall clock alone, a two-byte file was
 // a "hang" while sanitizer builds shared the machine. The wall clock stays as
-// the backstop for a case that blocks. (MSVC's std::clock is the wall clock,
-// so there both are.)
+// the backstop for a case that blocks. Windows is asked for it by name:
+// MSVC's std::clock is the wall clock, and on a busy PC a 4 KB FLAC file that
+// decodes at once was a hang.
 
 std::atomic<long long> g_deadlineMs{0};
 std::atomic<long long> g_armedCpuMs{-1};
-long long cpuMs() { return (long long) ((double) std::clock() * 1000.0 / CLOCKS_PER_SEC); }
+long long cpuMs() {
+#if defined(_WIN32)
+  FILETIME created, exited, kernel, user;
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return -1;
+  const auto ticks = [](const FILETIME& t) { return (long long) t.dwHighDateTime * 4294967296LL + t.dwLowDateTime; };
+  return (ticks(kernel) + ticks(user)) / 10000; // of 100 ns
+#else
+  return (long long) ((double) std::clock() * 1000.0 / CLOCKS_PER_SEC);
+#endif
+}
 std::string g_target;
 const char* g_phase = "";
 size_t g_case = 0;

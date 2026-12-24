@@ -223,7 +223,11 @@ public:
     const bool moved = animator_.tick(now);
     if (moved) {
       repaint();
-      if (onPanelMove) onPanelMove();
+      if (onPanelMove) {
+        detail::DeletionWatch alive(this); // its owner may answer by deleting this
+        onPanelMove();
+        if (alive.deleted) return true;
+      }
     }
     finishIfClosed();
     return moved;
