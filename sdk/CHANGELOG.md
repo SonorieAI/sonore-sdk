@@ -167,6 +167,9 @@ Numerics
 
 #### Host-visible behaviour
 
+- Audio Units and AUv3: automation a host sends as a ramp is followed along its length, a block at a time. Every ramp was taken at its end value, so a fade over a bar was a jump at its first block. A project with such automation sounds as it was drawn.
+- Audio Units and AUv3: an on/off parameter with no unit and no names is a switch in the host's own controls (`kAudioUnitParameterUnit_Boolean`).
+- Audio Units: a factory preset number past the list is refused; the unit said it was on it and had loaded nothing. An input the unit does not have is refused too; its signal became the main one.
 - `applyPedals()` and `applyMidi()` take MIDI's Reset All Controllers (CC 121) and its mode messages (CC 124 to 127). 121 lets the damper and sostenuto pedals up, and through `applyMidi()` centres that channel's pitch wheel and lets its pressure and the mod wheel go, as RP-015 has it; a mode message ends every note, as MIDI 1.0 says. Both went to the plugin as ordinary controllers, so a pedal or a wheel left down when a DAW stopped (which is when it sends 121) held every note of the next pass, or played it bent. `MpeDecoder` (an MPE plugin's wheel and pressure) takes 121 too: the channel's notes are told the wheel is centred and the pressure gone, and the next note on it starts straight; it started bent. A plugin that read CC 121 or 124 to 127 itself after `applyPedals()` no longer sees them.
 - Every format refuses a sample rate that is not a number, is below 1 Hz or above 10 MHz, and a block of more than 4,194,304 frames: CLAP's `activate()` returns false, VST3's `setupProcessing()` `kInvalidArgument`, LV2's `instantiate()` null, and an AU or AUv3 refuses the format, the rate or the slice. They were carried into `prepare()`, where a NaN rate tuned every filter to NaN for good and a block of four thousand million frames threw out of a C function and ended the host. `clapwrap::canPrepareFor()` is the test.
 - How fast a key was let go reaches the DSP in CLAP and VST3, as the note-off's velocity: it was always 0 there, where LV2 and AU pass on what the keyboard sent. The hosting side sends it and hears it too. `MidiMessage::noteOff()` takes it as a third argument.
@@ -484,6 +487,17 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Audio Units and AUv3: a host that resets the plugin while another thread renders it no longer has `prepare()` free the buffers the block is reading, which could crash it. The reset waits for the block; a block that comes meanwhile is silence.
+- Audio Units and AUv3: a second output asked for before the main one is that block's audio. It was silence, and in an AUv3 the block's notes and automation were lost with it.
+- Audio Units and AUv3: a buffer too small for the block is refused, not written past.
+- Audio Units: a latency that moved, a tail that moved or a file that was loaded reaches the host with no editor open. A look-ahead switched on by automation left every parallel track early until the editor was opened.
+- Audio Units: what a host schedules for another scope no longer moves the global parameter with the same number, and of two changes in one block the later one stays whichever is listed first.
+- Audio Units: a source that answers with buffers of its own is heard; the DSP ran on what the host's buffer held before. A key that fails is silence, and a second output has a buffer for a host that brings none.
+- Audio Units: `MusicDeviceStartNote` plays the nearest key on its group's channel, tuned the rest of the way for a DSP that takes per-note expression (`supportsMpe`). 59.75 played 59, always on the first channel. Each note's id is its own.
+- Audio Units: a block of no samples no longer loses the notes waiting for the next one.
+- Audio Units: `setTrackInfo()` hears the track's name (`kAudioUnitProperty_ContextName`), as in CLAP, AUv3 and AAX.
+- Audio Units: a preset chosen by number alone has its name; a parameter, unit or preset name that is not UTF-8 is read as Latin-1, where the host was handed a null string to release; whoever watches renders is told of one that failed; big-endian formats are refused; a listener may close the unit it is told about; the host's callbacks can be changed while it renders.
+- AUv3: `sidechainActive` is false when nothing answers for the key, and a mono key is asked for in mono and heard on both sides.
 - Data races ThreadSanitizer found, now clean in every test it was run on:
   - `InterprocessConnection`, `InterprocessConnectionServer` and `MountedVolumeListChangeDetector` start their thread and THEN store it, and a callback on that thread that disconnected, stopped or destroyed the object read the `std::thread` while it was being written. It could see the old, empty one and act as if it were not inside a callback: a connection releasing its socket from under its own read. The new thread now waits until it is stored.
   - The LV2 host wrote a control port from whatever thread set a parameter, bypassed, loaded a preset or a state, or heard from the plugin's interface, while `run()` read it on the audio thread; a plugin that reads its port twice in a block could see two values. Each writer now sets an atomic copy that the audio thread puts into the ports before `run()`, as the LADSPA host already did.

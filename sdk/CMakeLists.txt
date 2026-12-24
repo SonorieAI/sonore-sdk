@@ -1148,6 +1148,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
         "-framework AppKit" "-framework WebKit" objc)
       add_test(NAME au_edits COMMAND au_edits_test)
+      # What it is fed, told and asked, by Apple's own dispatcher.
+      add_executable(au_host_test tests/au_host_test.cpp)
+      target_link_libraries(au_host_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_host COMMAND au_host_test)
       # And what it plays, SysEx included.
       add_executable(au_midi_out_test tests/au_midi_out_test.cpp)
       target_link_libraries(au_midi_out_test PRIVATE sonore_sdk
@@ -1198,6 +1204,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "-framework AppKit" objc)
       target_compile_definitions(auv3_editor_test PRIVATE SONORE_BUILD_AUV3=1)
       add_test(NAME auv3_editor COMMAND auv3_editor_test)
+      # Its second output, its key and its ramps, and a reset while it plays.
+      add_executable(auv3_host_test tests/auv3_host_test.cpp)
+      target_link_libraries(auv3_host_test PRIVATE sonore_sdk
+        "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation" "-framework CoreAudioKit"
+        "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation" "-framework WebKit"
+        "-framework AppKit" objc)
+      target_compile_definitions(auv3_host_test PRIVATE SONORE_BUILD_AUV3=1)
+      add_test(NAME auv3_host COMMAND auv3_host_test)
     endif()
     # The page's process ended under an open web editor (Windows' half of the
     # same test is built with the WebView2 ones).

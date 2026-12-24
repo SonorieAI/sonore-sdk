@@ -157,7 +157,7 @@ const AREAS = [
       "audio_coreaudio.h", "audio_coreaudio_input.h", "audio_aaudio.h", "audio_ios.h", "audio_jack.h", "audio_asio.h", "asio_format.h",
       "audio_input.h", "audio_linux.h", "audio_ring.h", "audio_workgroup.h", "audio_cd.h",
       "system_volume.h", "net.h", "process.h", "ipc.h", "thread_pool.h", "system_stats.h",
-      "apple_block.h", "apple_platform.h", "win_com.h",
+      "apple_block.h", "apple_platform.h", "render_gate.h", "win_com.h",
     ],
   },
   {

@@ -62,6 +62,7 @@ struct AudioStreamBasicDescription {
 enum {
   kAudioFormatLinearPCM = 0x6C70636D,
   kAudioFormatFlagIsFloat = 1u << 0,
+  kAudioFormatFlagIsBigEndian = 1u << 1,
   kAudioFormatFlagIsPacked = 1u << 3,
   kAudioFormatFlagIsNonInterleaved = 1u << 5,
   kAudioFormatFlagsNativeFloatPacked = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
@@ -75,6 +76,8 @@ enum {
   kAudioUnitScope_Group = 3,
   kAudioUnitScope_Part = 4,
 };
+
+enum { kAudio_ParamError = -50 };
 
 enum {
   kAudioUnitErr_InvalidProperty = -10879,
@@ -125,6 +128,7 @@ enum {
   kAudioUnitProperty_FactoryPresets = 24,
   kAudioUnitProperty_PresentPreset = 36,
   kAudioUnitProperty_OfflineRender = 37,
+  kAudioUnitProperty_ContextName = 25,
   kAudioUnitProperty_HostCallbacks = 27,
   kAudioUnitProperty_TailTime = 20,
   kAudioUnitProperty_BypassEffect = 21,
@@ -223,7 +227,8 @@ enum { kAudioUnitParameterName_Full = -1 };
 enum {
   kAudioUnitRenderAction_PreRender = 1u << 2,
   kAudioUnitRenderAction_PostRender = 1u << 3,
-  kAudioUnitRenderAction_OutputIsSilence = 1u << 4
+  kAudioUnitRenderAction_OutputIsSilence = 1u << 4,
+  kAudioUnitRenderAction_PostRenderError = 1u << 8
 };
 
 enum {

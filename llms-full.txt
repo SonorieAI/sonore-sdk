@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 287 headers, 853 public types.
+not have. 291 headers, 860 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -101,6 +101,14 @@ the AAX format wrapper (AAX Native), for Pro Tools
 `sdk/include/sonore/aax_wrapper.h`
 
 Taper, Display, PrivateData, RenderContext, Effect, Gui
+
+### aligned_block.h
+
+sonore/aligned_block.h — memory for a plugin instance, aligned as its DSP
+
+`sdk/include/sonore/aligned_block.h`
+
+(no public types)
 
 ### analytics.h
 
@@ -429,6 +437,14 @@ convolution of any length, at zero latency, with impulse
 `sdk/include/sonore/convolution.h`
 
 ConvolutionOptions, ConvolutionEngine, Convolution
+
+### core_midi_packets.h
+
+sonore/core_midi_packets.h — the packets of a CoreMIDI list, one at a time
+
+`sdk/include/sonore/core_midi_packets.h`
+
+(no public types)
 
 ### crossover.h
 
@@ -1222,6 +1238,14 @@ Panes the user can resize, and the bar between them
 
 StretchableLayoutManager, StretchableLayoutResizerBar
 
+### standalone_shell.h
+
+what a standalone puts round a plugin's own native editor
+
+`sdk/include/sonore/gfx/standalone_shell.h`
+
+StandaloneDevices, StandaloneShell
+
 ### stroke.h
 
 Stroking: turning a path into the outline of a pen drawn along it
@@ -1500,7 +1524,7 @@ hosting OTHER people's plugins
 
 `sdk/include/sonore/host.h`
 
-MpscQueue, PendingParams, PluginDescription, HostedParam, ParamIdIndex, EditorLoop, ParamEdit, HostedPlugin, ClapPlugin, ParamQueue, ParameterChanges, OutParamQueue, OutParameterChanges, ComponentHandler2Face, ComponentHandler, PlugFrame, Steinberg_IPlugView, Steinberg_ViewRect, MemoryStream, EventList, Steinberg_Vst_Event, Vst3Plugin, HostLv2Feature, HostLv2Option, HostLv2WorkerSchedule, HostLv2WorkerInterface, HostLv2WorkRing, HostLv2UiDescriptor, HostLv2UiIdle, HostLv2UiResize, Lv2Port, Lv2Preset, Lv2Plugin, LadspaPlugin, LADSPAPluginFormat
+MpscQueue, PendingParams, PluginDescription, HostedParam, ParamIdIndex, EditorLoop, ParamEdit, HostedBus, HostedPlugin, ClapPlugin, ParamQueue, ParameterChanges, OutParamQueue, OutParameterChanges, ComponentHandler2Face, ComponentHandler, PlugFrame, Steinberg_IPlugView, Steinberg_ViewRect, MemoryStream, EventList, Steinberg_Vst_Event, Vst3Plugin, HostLv2Feature, HostLv2Option, HostLv2WorkerSchedule, HostLv2WorkerInterface, HostLv2WorkRing, HostLv2UiDescriptor, HostLv2UiIdle, HostLv2UiResize, Lv2Port, Lv2Preset, Lv2Plugin, LadspaPlugin, LADSPAPluginFormat
 
 ### host_au.h
 
@@ -1652,7 +1676,7 @@ the LV2 user interface
 
 `sdk/include/sonore/lv2_ui.h`
 
-Lv2Feature, Lv2UiDescriptor, Lv2UiIdleInterface, Lv2UiResize, UiInstance
+Lv2Feature, Lv2UiDescriptor, Lv2UiIdleInterface, Lv2UiResize, Lv2UiTouch, UiInstance, OpenUi
 
 ### lv2_wrapper.h
 
@@ -1716,7 +1740,7 @@ Standard MIDI Files
 
 `sdk/include/sonore/midi_file.h`
 
-MidiFileEvent, MidiTempoEvent, MidiTimeSignature, MidiTrack, MidiFileData
+MidiFileEvent, MidiTempoEvent, MidiTimeSignature, MidiFileSysex, MidiTrack, MidiFileData
 
 ### midi_input.h
 
@@ -1942,6 +1966,14 @@ early reflections from a room, by the image-source method
 
 EarlyReflections
 
+### render_gate.h
+
+render_gate.h -- keeping a block and what remakes its buffers apart
+
+`sdk/include/sonore/render_gate.h`
+
+(no public types)
+
 ### resample.h
 
 rate conversion
@@ -2028,7 +2060,7 @@ the standalone application
 
 `sdk/include/sonore/standalone.h`
 
-StandaloneScratch, FileSource, TestSource, App, Options, DeviceHub
+StandaloneScratch, FileSource, TestSource, App, Options, DeviceHub, AppWindowX11
 
 ### standalone_android.h
 

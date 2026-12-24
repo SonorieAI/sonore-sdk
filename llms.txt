@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 287 headers, 853 public types.
+not have. 291 headers, 860 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -88,6 +88,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 ## Headers
 
 - [aax_wrapper.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/aax_wrapper.h): the AAX format wrapper (AAX Native), for Pro Tools
+- [aligned_block.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/aligned_block.h): sonore/aligned_block.h — memory for a plugin instance, aligned as its DSP
 - [analytics.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/analytics.h): Analytics: events a plugin decides to record, and the destinations it
 - [android_app.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/android_app.h): an Android app's activity, in C++
 - [android_jni.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/android_jni.h): the JNI an Android app's C++ uses -- the activity, its thread's
@@ -129,6 +130,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [commands.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/commands.h): Named actions, and the keys that reach them
 - [compressors.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/compressors.h): The hardware compressors: opto, FET, VCA
 - [convolution.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/convolution.h): convolution of any length, at zero latency, with impulse
+- [core_midi_packets.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/core_midi_packets.h): sonore/core_midi_packets.h — the packets of a CoreMIDI list, one at a time
 - [crossover.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/crossover.h): a crossover into any number of bands that still sums flat
 - [crypto.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/crypto.h): BlowFish, RSAKey and Primes -- the reference's cryptography -- and the
 - [delay.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/delay.h): the delay as a finished machine
@@ -214,6 +216,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [recent_files.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/recent_files.h): The "Open Recent" list: most recent first, a fixed length, and the OS told
 - [record.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/record.h): recording audio to disk from a plugin, without stalling it
 - [reflections.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/reflections.h): early reflections from a room, by the image-source method
+- [render_gate.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/render_gate.h): render_gate.h -- keeping a block and what remakes its buffers apart
 - [resample.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/resample.h): rate conversion
 - [sample_stream.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/sample_stream.h): playing a file from disk instead of from memory
 - [sampler.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/sampler.h): sample playback
@@ -349,6 +352,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [side_panel.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/side_panel.h): SidePanel: a drawer that slides in over the editor from one edge
 - [splash_screen.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/splash_screen.h): SplashScreen: a borderless window that shows an image while an application
 - [splitter.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/splitter.h): Panes the user can resize, and the bar between them
+- [standalone_shell.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/standalone_shell.h): what a standalone puts round a plugin's own native editor
 - [stroke.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/stroke.h): Stroking: turning a path into the outline of a pen drawn along it
 - [svg.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/svg.h): SVG, into Paths this rasteriser already knows how to draw
 - [system_font.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/system_font.h): Finding a typeface on the machine the plugin is running on
