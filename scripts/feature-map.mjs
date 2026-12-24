@@ -1045,7 +1045,9 @@ const MAP = [
   // ── audio_utils ─────────────────────────────────────────────────────
   ["utils", "MidiKeyboardComponent", "sonore.notes + the page's own keys", "api.__notes"],
   ["utils", "AudioVisualiserComponent", "sonore.level / db / vu", "api.__meter"],
-  ["utils", "AudioDeviceSelectorComponent", "the in-window picker", "inline void installDeviceBridge"],
+  ["utils", "AudioDeviceSelectorComponent",
+   "the in-window picker: in the page, or gfx/standalone_shell.h's panel over a " +
+   "plugin's own native editor (on Linux in an AppWindowX11, with no GTK)", "class StandaloneShell"],
   ["utils", "AudioAppComponent", "standalone App + processBlock", "inline void processBlock"],
   ["utils", "AudioThumbnail", "peak envelopes for a waveform display", "class AudioThumbnail"],
 

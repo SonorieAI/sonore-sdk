@@ -246,7 +246,12 @@ An editor with an undo history can make each load one undo step through
 ## Where it appears
 
 - **CLAP, VST3 and AU** open the editor inside the host's window.
-- **The standalone application** shows the webview instead.
+- **The standalone application** opens it under a bar
+  whose Audio settings panel picks the output, the input and the MIDI keyboard
+  (`gfx/standalone_shell.h`). The editor keeps its own size and limits; the
+  window is the bar's height taller. On Linux it needs X11 (or XWayland) and
+  neither GTK nor WebKitGTK. A build with a licence gate shows the webview
+  instead.
 - **LV2** shows the webview on Windows. On Linux and macOS an LV2 build
   promises no interface of its own, and the host shows its generic controls.
 

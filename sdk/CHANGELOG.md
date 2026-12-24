@@ -222,6 +222,7 @@ Numerics
 
 ### New
 
+- The standalone application opens a plugin's own native editor (`createEditor`) under a bar whose Audio settings panel picks the output, the input, the test signal and the MIDI keyboard (`gfx/standalone_shell.h`, `StandaloneShell`). It showed a generated page of sliders instead. A plugin with a page, or with neither, still opens the webview, as does a build with a licence gate. On Linux the native window needs neither GTK nor WebKitGTK.
 - `BiquadT::setCoefficientsDouble()`: coefficients in double whatever the sample type, for a design worked out in double. `setCoefficients()` still takes them as `T`.
 - Interlaced (Adam7) PNGs are read.
 - The keyboard reaches a `TabbedComponent` (arrows, Home, End), an `IconButton` (Return, Space) and what is below the fold of a `Viewport`, which scrolls to show it. `Component::takesKeyboardFocus()`, `keepsKeyboard()` and `bringIntoView()`, `Slider::nextStep`.

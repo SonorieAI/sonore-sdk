@@ -466,7 +466,8 @@ the DAW:
 `PluginDescriptor::editor` overrides the choice (`EditorKind::Native` for a
 page you want to skip, `EditorKind::Web` for a webview without a page, which
 shows a generated panel), and `editorLimits` sets the size range. The
-standalone application always shows the webview, generated panel included.
+standalone application shows a plugin's own native editor (`createEditor`), and
+the webview otherwise, generated panel included.
 
 What the page gets:
 
@@ -590,8 +591,8 @@ executable built from the same source**: hosts read the TTL to learn the port
 layout before loading code, so metadata that disagrees with `connect_port()` is
 a crash, and generating both from one descriptor makes disagreement impossible.
 
-The standalone opens the plugin's webview face in its own window with live OS
-audio. An effect opens on silence and says how to feed it: `--input <file>`
+The standalone opens the plugin's face in its own window with live OS audio: its
+webview page, or the native editor it draws itself, under a bar that picks the output, the input and the MIDI keyboard. An effect opens on silence and says how to feed it: `--input <file>`
 plays a file through it (at the file's own rate, which must be the device's --
 48 kHz in the offline modes), `--input-device <n>` takes a live input (`--inputs`
 lists them), and `--test-signal` plays a built-in source (a saw arpeggio,

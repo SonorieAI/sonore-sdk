@@ -47,7 +47,7 @@ const NOT_A_CAPABILITY = new Set([
   // A row describes something a plugin author looks for BY NAME. Nobody goes
   // looking for the struct a function takes; they go looking for the function.
   "ProcessSpec", "ParamInfo", "TransportInfo", "MidiMessage", "RpnMessage", "MpeZone",
-  "EditorHost", "EditorChoice", "CommandInfo", "FileEntry", "DateTime", "Uuid", "TreeNode",
+  "EditorHost", "StandaloneDevices", "EditorChoice", "CommandInfo", "FileEntry", "DateTime", "Uuid", "TreeNode",
   "TableColumn", "AccessibleInfo", "AccessibleNode", "CpuFeatures", "Display", "WidgetState",
   "MouseEvent", "KeyPress", "Shortcut", "StrokeStyle", "PremulColour", "Colour", "Point",
   "Rect", "PixelRect", "Transform", "Line", "ZipEntry", "FlexItem", "GridItem", "GridTrack",

@@ -200,6 +200,27 @@ int main() {
                 told.substr(told.find("current:")).c_str());
     check(!switched && !hub.open && claimsNothing,
           "a refused switch leaves the picker saying nothing plays, not the old device");
+
+    // The native bar's picker, over a plugin's own editor. A program that never
+    // chose is on the system default, with no number of its own: shown as
+    // "None (no output open)" it denied the sound that was playing.
+    const sonore::gfx::StandaloneDevices refused = shellDevices(hub);
+    hub.open = true;
+    hub.backend = "system";
+    hub.index = -1;
+    const sonore::gfx::StandaloneDevices unchosen = shellDevices(hub);
+    check(refused.output == -1 && refused.status == "No audio output is open" && unchosen.output == 0,
+          "the native picker says the same, and shows the default as the default");
+    sonore::gfx::StandaloneShell shell(nullptr, true);
+    hub.shell = &shell;
+    hub.index = 0;
+    pushDevices(&app.instance, hub);
+    const bool playing = shell.outputBox().selectedIndex() == 0 && shell.testButton().isToggled() == app.testSignal;
+    hub.open = false;
+    pushDevices(&app.instance, hub);
+    check(playing && shell.outputBox().selectedText() == "None (no output open)",
+          "...and is told of a change where the page would be");
+    hub.shell = nullptr;
   }
 #if defined(_WIN32)
   // The window is the editor's size times the display's scale. Windows asks

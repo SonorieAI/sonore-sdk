@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// The standalone's window with a plugin's own native editor in it, on macOS and
+// Linux: the showcase under the audio bar, in a real NSWindow kept off the
+// screen or a real X11 window on whatever display there is, with no device open.
+#define SONORE_BUILD_STANDALONE 1
+#define SONORE_STANDALONE_NO_MAIN 1
+#include "../examples/showcase/plugin.cpp"
+
+#include <cmath>
+#include <cstdio>
+
+namespace {
+int g_failures = 0;
+[[maybe_unused]] void check(bool ok, const char* what) {
+  std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
+  if (!ok) ++g_failures;
+}
+} // namespace
+
+int main() {
+  using namespace sonore::standalone;
+  std::printf("A standalone showing the plugin's own editor\n");
+#if defined(__APPLE__)
+  using sonore::cocoa::cls;
+  using sonore::cocoa::msg;
+  id pool = msg<id>(msg<id>(cls("NSAutoreleasePool"), sel_registerName("alloc")), sel_registerName("init"));
+  msg<id>(cls("NSApplication"), sel_registerName("sharedApplication"));
+#elif !defined(SONORE_X11_HEADERS)
+  std::printf("SKIP: built without X11's headers\n");
+  return 0;
+#else
+  const auto& x = sonore::gfx::x11::xlib();
+  ::Display* display = x.ok ? x.XOpenDisplay(nullptr) : nullptr;
+  if (!display) {
+    std::printf("SKIP: no X display\n");
+    return 0;
+  }
+#endif
+
+#if defined(__APPLE__) || defined(SONORE_X11_HEADERS)
+  static App app;
+  prepare(app, 48000.0, 256);
+  PlatformAudio audio; // never opened
+  DeviceHub hub{app, audio};
+  Instance* inst = &app.instance;
+  check(showsOwnEditor(), "this plugin draws its own editor");
+  const double w = (double) inst->guiWidth, h = (double) (inst->guiHeight + shellHeight());
+  uint64_t uiTick = 0, nextPoll = 0;
+#if defined(__APPLE__)
+  using NewWindow = id (*)(id, SEL, sonore::cocoa::CGRectStruct, unsigned long, long, BOOL);
+  id window = reinterpret_cast<NewWindow>(objc_msgSend)(
+      msg<id>(cls("NSWindow"), sel_registerName("alloc")),
+      sel_registerName("initWithContentRect:styleMask:backing:defer:"),
+      sonore::cocoa::CGRectStruct{{-20000.0, -20000.0}, {w, h}}, 0ul, 2l, NO);
+  id content = msg<id>(window, sel_registerName("contentView"));
+
+  const bool opened = openShell(inst, hub, content, uiTick, nextPoll);
+  const auto wait = [] {
+    for (int i = 0; i < 20; ++i) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+  };
+#else
+  AppWindowX11 frame;
+  const bool opened = frame.create(kDesc.name, (int) w, (int) h) &&
+                      openShell(inst, hub, frame.handle(), uiTick, nextPoll);
+  if (opened) frame.show(inst);
+  const ::Window window = (::Window) (uintptr_t) frame.handle();
+  bool stillOpen = true;
+  const auto wait = [&] {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    while (stillOpen && std::chrono::steady_clock::now() < until) stillOpen = frame.step(inst);
+  };
+#endif
+  check(opened && hub.shell && hub.shell->editor(), "it opens in the window, under the bar");
+  if (!opened) return 1;
+  wait();
+  check(uiTick > 0, "its clock runs, which is what watches the devices");
+  const auto fills = [&](double wide, double high) {
+    const sonore::gfx::Rect all = hub.shell->bounds(), own = hub.shell->editor()->bounds();
+    std::printf("       bar and editor %.0fx%.0f, editor %.0fx%.0f at %.0f\n", all.w, all.h, own.w, own.h, own.y);
+    return std::fabs(all.w - wide) < 1.0 && std::fabs(all.h - high) < 1.0 &&
+           std::fabs(own.h - (high - (double) shellHeight())) < 1.0 && own.y == (float) shellHeight();
+  };
+  check(fills(w, h), "the editor has the size a host would give it");
+
+#if defined(__APPLE__)
+  using SetSize = void (*)(id, SEL, sonore::cocoa::CGSizeStruct);
+  reinterpret_cast<SetSize>(objc_msgSend)(window, sel_registerName("setContentSize:"),
+                                          sonore::cocoa::CGSizeStruct{1000.0, 700.0});
+#else
+  // Another program's request, as a window manager's is.
+  const double s = (double) inst->nativeEditor.scale();
+  x.XResizeWindow(display, window, (unsigned) std::lround(1000.0 * s), (unsigned) std::lround(700.0 * s));
+  x.XFlush(display);
+#endif
+  wait();
+  check(fills(1000.0, 700.0), "and follows the window's edge");
+
+  hub.shell->settingsButton().setToggled(true);
+  check(hub.shell->settingsOpen() && hub.shell->outputBox().selectedText() == "None (no output open)",
+        "the panel opens, and says nothing is playing");
+
+#if defined(SONORE_X11_HEADERS)
+  // The window manager gives the keyboard to the window; the typing goes to
+  // the editor inside it.
+  x.XSetInputFocus(display, window, 1 /*RevertToPointerRoot*/, CurrentTime);
+  x.XSync(display, 0);
+  wait();
+  ::Window focused = 0;
+  int revert = 0;
+  x.XGetInputFocus(display, &focused, &revert);
+  check(focused == (::Window) (uintptr_t) inst->nativeEditor.handle(), "the window's keyboard goes to the editor");
+  check(stillOpen, "it stays open until it is closed");
+  ::XEvent event{};
+  event.xclient.type = ClientMessage;
+  event.xclient.window = window;
+  event.xclient.message_type = x.XInternAtom(display, "WM_PROTOCOLS", 0);
+  event.xclient.format = 32;
+  event.xclient.data.l[0] = (long) x.XInternAtom(display, "WM_DELETE_WINDOW", 0);
+  x.XSendEvent(display, window, 0, 0, &event);
+  x.XFlush(display);
+  wait();
+  check(!stillOpen, "and its close button ends it");
+#endif
+
+  closeShell(inst, hub);
+  const uint64_t stopped = uiTick;
+  wait();
+  check(!inst->nativeEditor.isOpen() && uiTick == stopped, "closed, its clock stops");
+#if defined(__APPLE__)
+  msg<void>(window, sel_registerName("close"));
+  msg<void>(pool, sel_registerName("drain"));
+#else
+  frame.close();
+  x.XCloseDisplay(display);
+#endif
+  std::printf("%d failure(s)\n", g_failures);
+  return g_failures ? 1 : 0;
+#endif
+}

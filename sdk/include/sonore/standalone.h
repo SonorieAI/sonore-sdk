@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sonore SDK: the standalone application.
 //
-// The standalone stays on the webview deliberately, where the plugin formats
-// now default to the native editor. Two reasons, both specific to this
-// program: it is ONE instance in ONE process, so the browser's 100-300 MB is
-// paid once rather than thirty times; and its page carries the audio and MIDI
-// device pickers, which are not plugin parameters and have no native widget
-// behind them. A native standalone shell is worth building, and building it
-// means building those pickers first.
+// A plugin that draws its own native editor -- its DSP has createEditor() and
+// its descriptor does not ask for the web one -- shows that editor here too,
+// under a bar with the audio and MIDI device pickers (gfx/standalone_shell.h).
+// It got a generated page of sliders before, which was not the plugin anybody
+// had designed. On Linux that window is X11's alone: neither GTK nor WebKitGTK
+// has to be installed.
+//
+// Everything else stays on the webview, where the plugin formats default to
+// the generic native editor: this is ONE instance in ONE process, so the
+// browser's 100-300 MB is paid once rather than thirty times.
 //
 // The same plugin, runnable without a DAW: a window showing the SAME webview
 // faceplate, audio through the OS, and the same Instance/bridge machinery the
@@ -63,6 +66,7 @@
 #include <memory>
 
 #include "denormals.h"
+#include "gfx/standalone_shell.h"
 #include "midi_input.h"
 #include <chrono>
 
@@ -1887,6 +1891,9 @@ struct DeviceHub {
   std::string inputEntry{};
   /** The last list handed to the page, so a poll can tell new from same. */
   std::string lastPushed_{};
+  /** The bar over the plugin's own editor while that is what the window
+   *  shows, else null and the page is told. The window owns it. */
+  gfx::StandaloneShell* shell = nullptr;
 
   double sampleRate() const {
 #if defined(_WIN32)
@@ -2158,10 +2165,47 @@ struct DeviceHub {
   }
 };
 
+/** The names an ASIO driver goes by in the one list of outputs a native
+ *  picker has, after the system's own. */
+constexpr const char* kAsioPrefix = "ASIO: ";
+
+/** The same lists the page is given, for the native bar. */
+inline gfx::StandaloneDevices shellDevices(const DeviceHub& hub) {
+  gfx::StandaloneDevices d;
+  d.outputs = PlatformAudio::listDevices();
+  // No number, or one past the list, opened the default, which every backend
+  // lists first. As "none" it said nothing was open over a device playing.
+  if (hub.open && hub.backend == "system")
+    d.output = hub.index >= 0 && hub.index < (int) d.outputs.size() ? hub.index : 0;
+#if defined(_WIN32)
+  for (const auto& driver : sonore::asio::listDrivers()) {
+    if (hub.open && hub.backend == "asio" && hub.name == driver.name) d.output = (int) d.outputs.size();
+    d.outputs.push_back(kAsioPrefix + driver.name);
+  }
+#endif
+  d.inputs = PlatformAudioInput::listDevices();
+  d.input = hub.app.inputOpen ? hub.inputIndex : -1;
+  d.midi = sonore::midiin::Device::listDevices();
+  d.midiInput = hub.app.midiIndex;
+  d.testSignal = hub.app.testSignal;
+  if (hub.open) {
+    char rate[48];
+    std::snprintf(rate, sizeof(rate), ", %.0f Hz, %u samples", hub.sampleRate(), hub.bufferFrames());
+    d.status = hub.name + rate;
+  } else {
+    d.status = "No audio output is open";
+  }
+  return d;
+}
+
 /** Push the current device list into the page. Called once the interface is
  *  up, and again after every switch -- a picker showing the device that was
  *  selected two switches ago is worse than one showing nothing. */
 inline void pushDevices(Instance* inst, const DeviceHub& hub) {
+  if (hub.shell) {
+    hub.shell->setDevices(shellDevices(hub));
+    return;
+  }
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
   inst->webview.eval("if(window.sonore&&window.sonore.__devices)window.sonore.__devices(" +
                      hub.json() + ");");
@@ -2301,6 +2345,96 @@ inline std::string standaloneBridge() {
  * devices. This was the same eleven lines in three places, and eleven lines in
  * three places is where the next platform-only bug lives.
  */
+/** With no device open, no audio thread reads the editor's events, and the
+ *  first block after one opened replayed every edit made meanwhile, oldest
+ *  first: Drive dragged to 20 came back as 13.1. Emptied instead, and not
+ *  applied: a knob, the native editor and a preset all write the parameter as
+ *  well as queueing it, so the parameters already hold the latest values and
+ *  the queue only older ones; gestures have no host to tell; and notes,
+ *  sounded all at once when audio started, were the other half of the bug.
+ *  While nothing plays, this is the queue's only reader. */
+inline void dropUnplayedEvents(Instance* inst, const DeviceHub& hub) {
+  if (hub.open) return;
+  UiEventQueue::Event stale;
+  while (inst->uiEvents.pop(&stale)) {
+  }
+}
+
+/** Whether the window shows the plugin's own native editor. A build with a
+ *  licence gate keeps the page, which is where its overlay is. */
+inline bool showsOwnEditor() {
+#if (defined(_WIN32) || (defined(__APPLE__) && !defined(SONORE_IOS)) || \
+     (defined(SONORE_X11_HEADERS) && !defined(__ANDROID__))) && !defined(SONORE_LICENSED_BUILD)
+  return clapwrap::editordetail::HasOwnEditor<SonoreDsp>::value && kDesc.editor != EditorKind::Web &&
+         clapwrap::editorChoice().backend == EditorBackend::Native;
+#else
+  return false;
+#endif
+}
+
+/** What the bar adds to the window's height, logical pixels. */
+inline uint32_t shellHeight() {
+  return showsOwnEditor() ? (uint32_t) gfx::StandaloneShell::kBarHeight : 0u;
+}
+
+/** Open the plugin's own editor in `parent`, under the bar, with the pickers
+ *  driving `hub`. False when there is none, or it would not open. The shell
+ *  goes with the window: closeShell() before `hub` does. */
+inline bool openShell(Instance* inst, DeviceHub& hub, void* parent, uint64_t& uiTick, uint64_t& nextPoll) {
+  if (!showsOwnEditor()) return false;
+  auto plugins = clapwrap::customEditorFactory(inst->dsp);
+  inst->nativeEditor.setContentFactory([inst, &hub, plugins](const gfx::EditorHost& host) {
+    std::unique_ptr<gfx::StandaloneShell> shell(
+        new gfx::StandaloneShell(plugins ? plugins(host) : nullptr, !kDesc.isInstrument));
+    hub.shell = shell.get();
+    // Either way, as for the page: a pick that did not open must not go on
+    // showing as the device in use.
+    const auto pick = [inst, &hub](const char* backend, int index, const std::string& name) {
+      if (!hub.select(backend, index, name))
+        std::fprintf(stderr, "[sonore] could not switch to that device\n");
+      pushDevices(inst, hub);
+    };
+    shell->onOutput = [pick](int index) {
+      const std::vector<std::string> system = PlatformAudio::listDevices();
+      if (index < (int) system.size()) {
+        pick("system", index, std::string());
+        return;
+      }
+#if defined(_WIN32)
+      const auto drivers = sonore::asio::listDrivers();
+      const size_t driver = (size_t) index - system.size();
+      if (driver < drivers.size()) pick("asio", -1, drivers[driver].name);
+#endif
+    };
+    shell->onInput = [pick](int index) { pick("input", index, std::string()); };
+    shell->onMidiInput = [pick](int index) { pick("midi", index, std::string()); };
+    shell->onTestSignal = [pick](bool on) { pick("test", on ? 1 : 0, std::string()); };
+    shell->setDevices(shellDevices(hub));
+    return std::unique_ptr<gfx::AudioProcessorEditor>(std::move(shell));
+  });
+  // The window's own frame is what is dragged here, not the editor's edge.
+  EditorConstraints fixed;
+  fixed.resizableHorizontally = fixed.resizableVertically = false;
+  inst->nativeEditor.setResizeLimits(fixed);
+  inst->nativeEditor.onClock = [inst, &hub, &uiTick, &nextPoll] {
+    clapwrap::reportOutputGuard(inst);
+    dropUnplayedEvents(inst, hub);
+    pollDevices(inst, hub, nextPoll, ++uiTick, 30);
+  };
+  inst->guiIsNative = inst->nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams,
+                                              clapwrap::makeEditorHost(inst), (int) inst->guiWidth,
+                                              (int) (inst->guiHeight + shellHeight()));
+  if (!inst->guiIsNative) hub.shell = nullptr;
+  return inst->guiIsNative;
+}
+
+/** Take the editor and its bar down. */
+inline void closeShell(Instance* inst, DeviceHub& hub) {
+  hub.shell = nullptr;
+  inst->nativeEditor.close();
+  inst->nativeEditor.onClock = nullptr;
+}
+
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
 inline void attachPicker(Instance* inst, DeviceHub& hub, uint64_t& uiTick, uint64_t& nextPoll) {
   installDeviceBridge(inst, hub);
@@ -2309,21 +2443,7 @@ inline void attachPicker(Instance* inst, DeviceHub& hub, uint64_t& uiTick, uint6
     // The main thread's clock: where the output guard's report is made, once,
     // after the device callback had to silence a block.
     clapwrap::reportOutputGuard(inst);
-    // With no device open, no audio thread reads the page's events, and the
-    // first block after one opened replayed every edit made meanwhile, oldest
-    // first -- from a queue that, full, had dropped the NEWEST: Drive dragged
-    // to 20 came back as 13.1, and the knob snapped to it. Emptied here
-    // instead, and not applied: a knob, the native editor and a preset all
-    // write the parameter as well as queueing it, so the parameters already
-    // hold the latest values and the queue holds only older ones; gestures
-    // have no host to tell; notes have nothing to play them, and sounding them
-    // all at once when audio started was the other half of the bug. While
-    // nothing plays, this is the queue's only reader.
-    if (!hub.open) {
-      UiEventQueue::Event stale;
-      while (inst->uiEvents.pop(&stale)) {
-      }
-    }
+    dropUnplayedEvents(inst, hub);
     pollDevices(inst, hub, nextPoll, ++uiTick, 30);
   };
 }
@@ -2418,9 +2538,15 @@ inline LRESULT CALLBACK appWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     const RECT* r = (const RECT*) lp;
     SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
+    if (inst->guiIsNative) inst->nativeEditor.setScale((float) inst->guiScale);
     return 0;
   }
   if (msg == WM_SIZE && inst && wp != SIZE_MINIMIZED) {
+    if (inst->guiIsNative) {
+      inst->nativeEditor.setSize((int) ((double) LOWORD(lp) / inst->guiScale + 0.5),
+                                 (int) ((double) HIWORD(lp) / inst->guiScale + 0.5));
+      return 0;
+    }
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
     inst->webview.setSize(LOWORD(lp), HIWORD(lp));
 #endif
@@ -2441,6 +2567,8 @@ inline LRESULT CALLBACK appWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // gets corrected against are the ones every other format applies.
     applyEditorConstraints(limits, SONORE_UI_WIDTH, SONORE_UI_HEIGHT, &minW, &minH);
     applyEditorConstraints(limits, SONORE_UI_WIDTH, SONORE_UI_HEIGHT, &maxW, &maxH);
+    minH += shellHeight(); // the limits are the editor's; the bar is over it
+    maxH += shellHeight();
     // The limits are logical; the frame is device pixels.
     const double s = inst ? inst->guiScale : 1.0;
     minW = clapwrap::scaledPixels(minW, s);
@@ -2543,7 +2671,7 @@ inline HWND createAppWindow(App& app, double dpiScale) {
   // The window is the LOGICAL size times the scale, in device pixels; the
   // page inside lays out in logical pixels and the webview renders it sharp.
   RECT want{0, 0, (LONG) clapwrap::scaledPixels(app.instance.guiWidth, dpiScale),
-            (LONG) clapwrap::scaledPixels(app.instance.guiHeight, dpiScale)};
+            (LONG) clapwrap::scaledPixels(app.instance.guiHeight + shellHeight(), dpiScale)};
   AdjustWindowRect(&want, kStyle, FALSE);
   const std::wstring title = win32::widen(kDesc.name);
   HWND hwnd = CreateWindowExW(0, L"SonoreStandalone", title.c_str(), kStyle,
@@ -2740,7 +2868,9 @@ inline int runInteractive(App& app, const Options& opt) {
   hub.learnNames();
   uint64_t uiTick = 0, nextDevicePoll = 0;
   attachPicker(inst, hub, uiTick, nextDevicePoll);
-  if (inst->webview.create(hwnd, clapwrap::scaledPixels(inst->guiWidth, dpiScale),
+  if (openShell(inst, hub, hwnd, uiTick, nextDevicePoll)) {
+    inst->nativeEditor.setScale((float) dpiScale); // the window was sized by it
+  } else if (inst->webview.create(hwnd, clapwrap::scaledPixels(inst->guiWidth, dpiScale),
                            clapwrap::scaledPixels(inst->guiHeight, dpiScale), clapwrap::uiHtml(),
                            standaloneBridge(), kDesc.id)) {
     inst->webview.setVisible(true);
@@ -2779,6 +2909,7 @@ inline int runInteractive(App& app, const Options& opt) {
     Sleep(5);
   }
 done:
+  closeShell(inst, hub);
   inst->webview.destroy();
   audio.stop();
   DestroyWindow(hwnd);
@@ -2833,8 +2964,142 @@ inline int runInteractive(App& app, const Options& opt) {
 
 #elif defined(__linux__)
 
+#include <clocale>
+#include <poll.h>
+
 namespace sonore {
 namespace standalone {
+
+#if defined(SONORE_X11_HEADERS)
+/**
+ * [main-thread] The window round a plugin's own editor on Linux: a top-level
+ * X11 window on a connection of its own, and the loop that waits on it and on
+ * the editor's.
+ *
+ * The editor is a child window, as it is in a host, so this one has the three
+ * things a host has: it says how big the editor is, gives it the keyboard, and
+ * calls it thirty times a second, X having no clock to give anybody.
+ */
+class AppWindowX11 {
+public:
+  AppWindowX11() = default;
+  ~AppWindowX11() { close(); }
+  AppWindowX11(const AppWindowX11&) = delete;
+  AppWindowX11& operator=(const AppWindowX11&) = delete;
+
+  /** Make it, unseen, `width` by `height` device pixels. */
+  bool create(const char* title, int width, int height) {
+    close();
+    const gfx::x11::XlibApi& x = gfx::x11::xlib();
+    if (!x.ok) return false;
+    display_ = x.XOpenDisplay(nullptr);
+    if (!display_) return false;
+    const int screen = x.XDefaultScreen(display_);
+    ::XSetWindowAttributes attrs{};
+    attrs.event_mask = StructureNotifyMask | FocusChangeMask;
+    window_ = x.XCreateWindow(display_, RootWindow(display_, screen), 0, 0, (unsigned) width, (unsigned) height,
+                              0, x.XDefaultDepth(display_, screen), InputOutput,
+                              x.XDefaultVisual(display_, screen), CWEventMask, &attrs);
+    protocols_ = x.XInternAtom(display_, "WM_PROTOCOLS", 0);
+    delete_ = x.XInternAtom(display_, "WM_DELETE_WINDOW", 0);
+    property(protocols_, 4 /*XA_ATOM*/, 32, &delete_, 1);
+    const int length = (int) std::strlen(title);
+    property(x.XInternAtom(display_, "_NET_WM_NAME", 0), x.XInternAtom(display_, "UTF8_STRING", 0), 8, title, length);
+    property(39 /*XA_WM_NAME*/, 31 /*XA_STRING*/, 8, title, length);
+    x.XFlush(display_);
+    return true;
+  }
+
+  /** The X window id in a pointer, as every host hands one over. */
+  void* handle() const { return (void*) (uintptr_t) window_; }
+
+  /** The editor is open in it: size it for that editor's scale, hold it to the
+   *  plugin's limits, and show it. */
+  void show(Instance* inst) {
+    if (!display_) return;
+    const double s = (double) inst->nativeEditor.scale();
+    const auto device = [s](uint32_t logical) { return (long) ((double) logical * s + 0.5); };
+    uint32_t minW = 1, minH = 1, maxW = 1u << 20, maxH = 1u << 20;
+    clapwrap::clampEditorSize(&minW, &minH);
+    clapwrap::clampEditorSize(&maxW, &maxH);
+    // XSizeHints as it goes over the wire: PMinSize and PMaxSize, and the four.
+    long hints[18] = {16 | 32};
+    hints[5] = device(minW);
+    hints[6] = device(minH + shellHeight());
+    hints[7] = device(maxW);
+    hints[8] = device(maxH + shellHeight());
+    property(40 /*XA_WM_NORMAL_HINTS*/, 41 /*XA_WM_SIZE_HINTS*/, 32, hints, 18);
+    const gfx::x11::XlibApi& x = gfx::x11::xlib();
+    x.XResizeWindow(display_, window_, (unsigned) device(inst->guiWidth),
+                    (unsigned) device(inst->guiHeight + shellHeight()));
+    x.XMapWindow(display_, window_);
+    x.XFlush(display_);
+  }
+
+  /** Wait for input or the next frame, and handle it. False once the user has
+   *  closed the window. */
+  bool step(Instance* inst) {
+    if (!display_ || !inst->nativeEditor.isOpen()) return false;
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    if (now >= frame_) {
+      // From now, not from the frame that was due: a stall is not made up for
+      // by a burst of frames.
+      frame_ = now + std::chrono::milliseconds(33);
+      inst->nativeEditor.pumpEvents();
+    } else {
+      ::pollfd fds[2] = {{gfx::x11::xlib().XConnectionNumber(display_), POLLIN, 0},
+                         {inst->nativeEditor.connectionFd(), POLLIN, 0}};
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(frame_ - now).count();
+      if (::poll(fds, 2, (int) left + 1) > 0 && fds[1].revents) inst->nativeEditor.pumpInput();
+    }
+    return drain(inst);
+  }
+
+  void close() {
+    if (!display_) return;
+    const gfx::x11::XlibApi& x = gfx::x11::xlib();
+    if (window_) x.XDestroyWindow(display_, window_);
+    x.XCloseDisplay(display_);
+    window_ = 0;
+    display_ = nullptr;
+  }
+
+private:
+  void property(::Atom name, ::Atom type, int bits, const void* data, int count) {
+    gfx::x11::xlib().XChangeProperty(display_, window_, name, type, bits, PropModeReplace,
+                                     (const unsigned char*) data, count);
+  }
+
+  bool drain(Instance* inst) {
+    const gfx::x11::XlibApi& x = gfx::x11::xlib();
+    while (x.XPending(display_) > 0) {
+      ::XEvent event;
+      x.XNextEvent(display_, &event);
+      if (event.type == ConfigureNotify && event.xconfigure.window == window_) {
+        const double s = (double) inst->nativeEditor.scale();
+        inst->nativeEditor.setSize((int) ((double) event.xconfigure.width / s + 0.5),
+                                   (int) ((double) event.xconfigure.height / s + 0.5));
+      } else if (event.type == FocusIn && event.xfocus.detail != NotifyInferior) {
+        // The keyboard to the editor, where the typing goes. It may be gone
+        // from the screen again by the time the server reads this.
+        gfx::x11::ErrorTrap trap(display_);
+        x.XSetInputFocus(display_, (::Window) (uintptr_t) inst->nativeEditor.handle(), 1 /*RevertToPointerRoot*/,
+                         CurrentTime);
+      } else if (event.type == ClientMessage && event.xclient.message_type == protocols_ &&
+                 (::Atom) event.xclient.data.l[0] == delete_) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  ::Display* display_ = nullptr;
+  ::Window window_ = 0;
+  ::Atom protocols_ = 0, delete_ = 0;
+  std::chrono::steady_clock::time_point frame_{};
+};
+#endif
 
 inline int runInteractive(App& app, const Options& opt) {
   PlatformAudio audio;
@@ -2855,6 +3120,37 @@ inline int runInteractive(App& app, const Options& opt) {
     return 0;
   }
 
+  Instance* inst = &app.instance;
+  // The device picker. Constructed HERE and not earlier because it holds
+  // references to the two outputs this scope owns, and a hub that outlived
+  // them would be a picker pointing at closed devices.
+  DeviceHub hub{app, audio};
+  hub.index = app.outputDevice;
+  hub.name = audio.deviceName();
+  hub.open = audioOk;
+  hub.inputIndex = app.inputOpen ? opt.inputDeviceIndex : -1;
+  hub.learnNames();
+  uint64_t uiTick = 0, nextDevicePoll = 0;
+
+#if defined(SONORE_X11_HEADERS)
+  if (showsOwnEditor()) {
+    // An input method needs to know the user's alphabet, and a program starts
+    // in "C". The characters only: numbers go on being written with a point.
+    std::setlocale(LC_CTYPE, "");
+    AppWindowX11 frame;
+    if (frame.create(kDesc.name, (int) inst->guiWidth, (int) (inst->guiHeight + shellHeight())) &&
+        openShell(inst, hub, frame.handle(), uiTick, nextDevicePoll)) {
+      frame.show(inst);
+      while (frame.step(inst)) {
+      }
+      closeShell(inst, hub);
+      audio.stop();
+      return 0;
+    }
+    closeShell(inst, hub); // no X server to be had: the page, on whatever GTK finds
+  }
+#endif
+
   gtk::Api& a = gtk::api();
   if (!a.ok || !a.gtk_window_new) {
     std::fprintf(stderr, "[sonore] no GTK: %s\n", a.error.c_str());
@@ -2872,17 +3168,6 @@ inline int runInteractive(App& app, const Options& opt) {
   // Closing the window ends the app; gtk_main_quit is the canonical handler.
   a.g_signal_connect_data(window, "destroy", (void (*)()) a.gtk_main_quit, nullptr, nullptr, 0);
 
-  Instance* inst = &app.instance;
-  // The device picker. Constructed HERE and not earlier because it holds
-  // references to the two outputs this scope owns, and a hub that outlived
-  // them would be a picker pointing at closed devices.
-  DeviceHub hub{app, audio};
-  hub.index = app.outputDevice;
-  hub.name = audio.deviceName();
-  hub.open = audioOk;
-  hub.inputIndex = app.inputOpen ? opt.inputDeviceIndex : -1;
-  hub.learnNames();
-  uint64_t uiTick = 0, nextDevicePoll = 0;
   attachPicker(inst, hub, uiTick, nextDevicePoll);
   inst->webview.createInContainer(window, inst->guiWidth, inst->guiHeight, clapwrap::uiHtml(),
                                   standaloneBridge(), kDesc.id);
@@ -2933,7 +3218,7 @@ inline int runInteractive(App& app, const Options& opt) {
 
   const cocoa::CGRectStruct frame{{100.0, 100.0},
                                   {(double) app.instance.guiWidth,
-                                   (double) app.instance.guiHeight}};
+                                   (double) (app.instance.guiHeight + shellHeight())}};
   // Titled | closable | miniaturizable | resizable = 15.
   using NewWindow = id (*)(id, SEL, cocoa::CGRectStruct, unsigned long, long, BOOL);
   id window = reinterpret_cast<NewWindow>(objc_msgSend)(
@@ -2954,13 +3239,28 @@ inline int runInteractive(App& app, const Options& opt) {
   hub.learnNames();
   uint64_t uiTick = 0, nextDevicePoll = 0;
   attachPicker(inst, hub, uiTick, nextDevicePoll);
-  inst->webview.create(content, inst->guiWidth, inst->guiHeight, clapwrap::uiHtml(),
-                       standaloneBridge(), kDesc.id);
+  if (openShell(inst, hub, content, uiTick, nextDevicePoll)) {
+    // The editor's own limits, with the bar over it.
+    uint32_t minW = 1, minH = 1, maxW = 1u << 20, maxH = 1u << 20;
+    clapwrap::clampEditorSize(&minW, &minH);
+    clapwrap::clampEditorSize(&maxW, &maxH);
+    using SetSize = void (*)(id, SEL, cocoa::CGSizeStruct);
+    const auto limit = [window](const char* selector, uint32_t w, uint32_t h) {
+      reinterpret_cast<SetSize>(objc_msgSend)(window, sel_registerName(selector),
+                                              cocoa::CGSizeStruct{(double) w, (double) (h + shellHeight())});
+    };
+    limit("setContentMinSize:", minW, minH);
+    limit("setContentMaxSize:", maxW, maxH);
+  } else {
+    inst->webview.create(content, inst->guiWidth, inst->guiHeight, clapwrap::uiHtml(),
+                         standaloneBridge(), kDesc.id);
+  }
 
   msg<void>(window, sel_registerName("makeKeyAndOrderFront:"), (id) nullptr);
   msg<void>(nsapp, sel_registerName("activateIgnoringOtherApps:"), (BOOL) YES);
   msg<void>(nsapp, sel_registerName("run"));
 
+  closeShell(inst, hub);
   inst->webview.destroy();
   audio.stop();
   return 0;

@@ -318,7 +318,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # start threads and processes, or talk to the OS, so they stay out of
   # sdk_tests. Each prints its checks and fails on any.
   find_package(Threads REQUIRED)
-  foreach(_area dsp_maths dsp_options filter_design simd_types fft convolution precision spectrum midi_osc core_crypto audio_io core_data gui_widgets audio_sources gui_infra system modules opengl mac_input javascript app_infra app_windows mac_host)
+  foreach(_area dsp_maths dsp_options filter_design simd_types fft convolution precision spectrum midi_osc core_crypto audio_io core_data gui_widgets audio_sources gui_infra system modules opengl mac_input javascript app_infra app_windows mac_host standalone_shell)
     add_executable(${_area}_test tests/${_area}_test.cpp)
     target_link_libraries(${_area}_test PRIVATE sonore_sdk Threads::Threads)
     add_test(NAME ${_area} COMMAND ${_area}_test)
@@ -1409,6 +1409,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME standalone_instrument COMMAND SonoreSynthApp --verify)
   add_test(NAME standalone_midi_out COMMAND SonoreArpApp --verify)
   sonore_add_standalone(SonoreShowcaseApp SOURCES examples/showcase/plugin.cpp)
+  if(UNIX)
+    # The standalone's window round a plugin's own editor; Windows' is driven
+    # by hand. On Linux it wants a display, and says SKIP without one.
+    sonore_add_standalone(standalone_editor_test SOURCES tests/standalone_editor_test.cpp)
+    add_test(NAME standalone_editor COMMAND standalone_editor_test)
+  endif()
   add_test(NAME standalone_showcase COMMAND SonoreShowcaseApp --verify)
   # The showcase compiled into a test, as rt_safety does it: its DSP, its curve
   # compiler, and its editor rendered into a Bitmap and driven -- menus, the
