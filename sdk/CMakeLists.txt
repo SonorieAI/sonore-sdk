@@ -677,7 +677,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # opens it by itself.
     find_package(X11)
     if(X11_FOUND)
-      foreach(_test clap_x11_editor vst3_x11_editor host_x11_editor lv2_x11_ui)
+      foreach(_test clap_x11_editor vst3_x11_editor host_x11_editor lv2_x11_ui xembed)
         add_executable(${_test}_test tests/${_test}_test.cpp)
         target_link_libraries(${_test}_test PRIVATE sonore_sdk ${X11_X11_LIB} ${CMAKE_DL_LIBS})
         target_include_directories(${_test}_test PRIVATE ${X11_X11_INCLUDE_PATH}
@@ -689,6 +689,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                "$<TARGET_FILE_DIR:SonoreSynthLV2>/SonoreSynthLV2.lv2" $<TARGET_FILE:SonoreSynthLV2>
                --expect-keys)
       add_test(NAME host_x11_editor COMMAND host_x11_editor_test $<TARGET_FILE_DIR:SonoreSynth>)
+      add_test(NAME xembed COMMAND xembed_test)
     endif()
   endif()
   add_executable(fuzz_gui_widgets tests/fuzz_gui_widgets.cpp)
@@ -1962,7 +1963,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                   licence_overlay licensed_editor webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.
-                  clap_x11_editor vst3_x11_editor host_x11_editor lv2_x11_ui)
+                  clap_x11_editor vst3_x11_editor host_x11_editor lv2_x11_ui xembed)
     if(TEST ${_serial})
       set_tests_properties(${_serial} PROPERTIES RUN_SERIAL TRUE)
     endif()

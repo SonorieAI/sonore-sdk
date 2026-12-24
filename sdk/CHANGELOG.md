@@ -496,6 +496,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Linux: a program embedded in an `XEmbedComponent` that quits no longer takes ours with it. A request about its window was an X error nobody handled, and Xlib exits on those. The same happened when the component moved to another window, which also destroyed the client's.
+- Linux: an `XEmbedComponent` passes the keys on to its client while it has the focus, and a client that tabs past its last field gives it back. Nothing could be typed into one.
+- Linux: a client of an `XEmbedComponent` that sets `XEMBED_MAPPED` after it was embedded is shown then, and hidden when it clears it. One that `removeClient()` let go of straight away stays out.
 - `PluginHostType::getPluginLoadedAs()` knows an AAX plugin, as `PluginFormat::Aax`. In Pro Tools it answered `Undefined`.
 - What is queued behind a message whose callback runs a loop of its own -- a modal dialog -- runs in that loop. It waited until the dialog closed or somebody posted again, and so did a thread in `callFunctionOnMessageThread` or waiting for a `MessageManagerLock`.
 - The hiss of an unlicensed plugin is a hiss. Every block repeated the one before a sample later, which is a buzz at the block rate.

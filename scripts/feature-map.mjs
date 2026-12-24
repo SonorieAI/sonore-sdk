@@ -3142,15 +3142,18 @@ const MAP = [
    "NSViewComponent adds an NSView to the peer's flipped view " +
    "(NSViewComponentWithParent, the reverse, is another row's). XEmbedComponent " +
    "speaks XEmbed as the embedder: a socket window, the client reparented in " +
-   "and told XEMBED_EMBEDDED_NOTIFY, activation and focus, kept to the socket's " +
-   "size -- or a socket id handed to another process to embed into. " +
+   "and told XEMBED_EMBEDDED_NOTIFY, activation and focus, given the keys, kept " +
+   "to the socket's size -- or a socket id handed to another process to embed into. " +
    "UIViewComponent and AndroidViewComponent are not built: this SDK has no iOS " +
    "or Android target.\n" +
    "      RUN on Windows: a foreign HWND parented, moved, sized, hidden with an " +
    "ancestor and released; the WebBrowser control created, in-place active, " +
    "reached through IWebBrowser2, moved, mouse-disabled and deleted, and a " +
-   "CLSID naming nothing failing cleanly. NSViewComponent and XEmbedComponent " +
-   "are compiled only",
+   "CLSID naming nothing failing cleanly. RUN on Linux against an X server, " +
+   "with a second connection as the client: handed over and coming by itself, " +
+   "shown as its _XEMBED_INFO says, typed into, taken along to another window, " +
+   "kept when the window closes, and gone at any moment. NSViewComponent is " +
+   "compiled only",
    "class HWNDComponent"],
   ["extras", "CodeEditorComponent / CodeDocument / CPlusPlusCodeTokeniser / LuaTokeniser / " +
              "XmlTokeniser",

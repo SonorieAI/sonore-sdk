@@ -88,6 +88,8 @@ class Embedded {
 public:
   virtual ~Embedded() { unlist(); }
   virtual void updateBounds() = 0;
+  /** Once per tick of the window's. */
+  virtual void tick() { updateBounds(); }
   virtual Component& asComponent() = 0;
   /** `host` -- a TopLevelWindow's peer window -- is about to be destroyed:
    *  take the native window out of it if it is in it. Hidden and parked, not
@@ -105,7 +107,7 @@ public:
     const std::vector<Embedded*> copy = all();
     for (Embedded* e : copy) {
       if (std::find(all().begin(), all().end(), e) == all().end()) continue;
-      if (e->asComponent().root() == &root) e->updateBounds();
+      if (e->asComponent().root() == &root) e->tick();
     }
   }
 
@@ -711,8 +713,15 @@ private:
  * either handed over by id (the constructor taking one) and reparented into
  * the socket, or arrives by reparenting itself into getHostWindowID() -- the
  * id a socket gives another process. Either way it is told
- * XEMBED_EMBEDDED_NOTIFY, mapped when its _XEMBED_INFO says so, kept to the
- * socket's size, and told of activation and focus.
+ * XEMBED_EMBEDDED_NOTIFY, mapped while its _XEMBED_INFO says so, kept to the
+ * socket's size, and told of activation and focus. While this component has
+ * the focus, the keys pressed in our window are passed on to it, each with its
+ * release straight after: the peer is not told of the real one. A client that
+ * tabs past its last field gives the focus back.
+ *
+ * The client is somebody else's and can be gone at any moment, which costs
+ * this component its client and nothing more. Moved to another window, or its
+ * window closed, the component keeps the client and takes it along.
  */
 class XEmbedComponent : public Component, private detail::embed::Embedded {
 public:
@@ -742,13 +751,19 @@ public:
     return (unsigned long) socket_;
   }
 
-  /** Let the client go: unmapped and given back to the root window. */
+  /** Let the client go: unmapped and given back to the root window. One that
+   *  was handed over and is not in yet is forgotten. */
   void removeClient() {
+    pendingClient_ = 0;
     if (!display_ || !client_) return;
+    // The trap waits for the server, so the client is out before anything
+    // another connection does to the window it was in.
+    const x11::ErrorTrap trap(display_);
     const x11::XlibApi& x = x11::xlib();
     x.XUnmapWindow(display_, client_);
+    removed_ = client_;
+    removedAt_ = x.XNextRequest(display_);
     detail::tlw::x11Frame().XReparentWindow(display_, client_, root_, 0, 0);
-    x.XFlush(display_);
     client_ = 0;
   }
 
@@ -758,13 +773,14 @@ public:
     detail::embed::Placement p = detail::embed::placementOf(*this, scale);
     if (!host) p.visible = false;
     if (host && (::Window) (uintptr_t) host != hostWindow_) {
-      closeSocket();
+      leaveHost();
       openSocket((::Window) (uintptr_t) host);
       last_ = detail::embed::Placement();
       last_.visible = !p.visible;
     }
     if (!display_ || p == last_) return;
     last_ = p;
+    const x11::ErrorTrap trap(display_);
     const x11::XlibApi& x = x11::xlib();
     detail::tlw::x11Frame().XMoveResizeWindow(display_, socket_, p.x, p.y,
                                               (unsigned) (std::max)(1, p.w),
@@ -773,7 +789,6 @@ public:
     else x.XUnmapWindow(display_, socket_);
     if (client_)
       x.XResizeWindow(display_, client_, (unsigned) (std::max)(1, p.w), (unsigned) (std::max)(1, p.h));
-    x.XFlush(display_);
   }
 
   void resized() override { updateBounds(); }
@@ -782,10 +797,27 @@ public:
   void focusGained() override { sendXEmbed(kFocusIn, kFocusCurrent, 0, 0); }
   void focusLost() override { sendXEmbed(kFocusOut, 0, 0, 0); }
 
+  /** The client's, all of them, for as long as there is one. */
+  bool keyPressed(const KeyPress&) override {
+    const ::XKeyEvent* pressed = x11::currentKeyEvent();
+    if (!display_ || !client_ || !pressed) return false;
+    const x11::ErrorTrap trap(display_);
+    ::XEvent event{};
+    event.xkey = *pressed;
+    event.xkey.display = display_;
+    event.xkey.window = client_;
+    event.xkey.subwindow = 0;
+    x11::xlib().XSendEvent(display_, client_, 0, 0 /*NoEventMask*/, &event);
+    event.xkey.type = x11::kKeyReleaseEvent;
+    x11::xlib().XSendEvent(display_, client_, 0, 0 /*NoEventMask*/, &event);
+    return true;
+  }
+
 private:
   // The protocol's message numbers (XEmbed specification 0.5).
   static constexpr long kEmbeddedNotify = 0, kWindowActivate = 1, kRequestFocus = 3,
-                        kFocusIn = 4, kFocusOut = 5, kFocusCurrent = 0;
+                        kFocusIn = 4, kFocusOut = 5, kFocusNext = 6, kFocusPrev = 7,
+                        kFocusCurrent = 0;
   static constexpr long kMapped = 1; // _XEMBED_INFO flags
 
   Component& asComponent() override { return *this; }
@@ -796,13 +828,24 @@ private:
    *  opens. */
   void detachFromHost(void* host) override {
     if (!display_ || (::Window) (uintptr_t) host != hostWindow_) return;
+    leaveHost();
+    last_ = detail::embed::Placement();
+  }
+
+  void leaveHost() {
     if (client_) {
       const ::Window client = client_;
       removeClient();
       pendingClient_ = (unsigned long) client;
     }
     closeSocket();
-    last_ = detail::embed::Placement();
+  }
+
+  /** What another request's answer brought in with it is in Xlib's queue, and
+   *  the descriptor does not say so. */
+  void tick() override {
+    updateBounds();
+    pump();
   }
 
   void openSocket(::Window host) {
@@ -815,9 +858,15 @@ private:
     ::XSetWindowAttributes attrs{};
     // SubstructureNotify: a client reparenting itself in, mapping, resizing.
     attrs.event_mask = SubstructureNotifyMask | StructureNotifyMask;
-    socket_ = x.XCreateWindow(display_, host, 0, 0, 1, 1, 0, 0 /*CopyFromParent*/,
-                              1 /*InputOutput*/, nullptr, CWEventMask, &attrs);
-    if (!socket_) {
+    bool made = false;
+    {
+      x11::ErrorTrap trap(display_);
+      socket_ = x.XCreateWindow(display_, host, 0, 0, 1, 1, 0, 0 /*CopyFromParent*/,
+                                1 /*InputOutput*/, nullptr, CWEventMask, &attrs);
+      made = socket_ && !trap.failed();
+    }
+    if (!made) {
+      socket_ = 0;
       x.XCloseDisplay(display_);
       display_ = nullptr;
       return;
@@ -848,8 +897,12 @@ private:
     fd_ = -1;
     if (!display_) return;
     const x11::XlibApi& x = x11::xlib();
-    if (socket_) x.XDestroyWindow(display_, socket_);
+    if (socket_) {
+      const x11::ErrorTrap trap(display_); // it went with its parent, if that went first
+      x.XDestroyWindow(display_, socket_);
+    }
     socket_ = 0;
+    removed_ = 0;
     x.XCloseDisplay(display_);
     display_ = nullptr;
     hostWindow_ = 0;
@@ -857,11 +910,32 @@ private:
 
   void embed(::Window client) {
     if (!display_ || !client) return;
+    x11::ErrorTrap trap(display_);
     client_ = client;
     const x11::XlibApi& x = x11::xlib();
     x.XSelectInput(display_, client_, PropertyChangeMask | StructureNotifyMask);
     detail::tlw::x11Frame().XReparentWindow(display_, client_, socket_, 0, 0);
-    // _XEMBED_INFO: version, flags. Mapped only if the client says so.
+    if (trap.failed()) { // not there any more
+      client_ = 0;
+      return;
+    }
+    // Version 0 of the protocol is what this embedder speaks.
+    sendXEmbed(kEmbeddedNotify, 0, (long) socket_, 0);
+    sendXEmbed(kWindowActivate, 0, 0, 0);
+    if (hasKeyboardFocus()) focusGained();
+    const Rect b = bounds();
+    if (!allowResize_ || b.w <= 0.0f)
+      x.XResizeWindow(display_, client_, (unsigned) (std::max)(1, last_.w), (unsigned) (std::max)(1, last_.h));
+    showAsClientSays();
+  }
+
+  /** _XEMBED_INFO: version, flags. A client is shown only while its flags say
+   *  XEMBED_MAPPED -- one still building its window sets that when it is done
+   *  -- and one without the property always. */
+  void showAsClientSays() {
+    if (!display_ || !client_) return;
+    const x11::ErrorTrap trap(display_);
+    const x11::XlibApi& x = x11::xlib();
     long flags = kMapped;
     ::Atom type = 0;
     int format = 0;
@@ -873,18 +947,13 @@ private:
       if (count >= 2 && format == 32) flags = reinterpret_cast<const long*>(data)[1];
       x.XFree(data);
     }
-    // Version 0 of the protocol is what this embedder speaks.
-    sendXEmbed(kEmbeddedNotify, 0, (long) socket_, 0);
-    sendXEmbed(kWindowActivate, 0, 0, 0);
-    const Rect b = bounds();
-    if (!allowResize_ || b.w <= 0.0f)
-      x.XResizeWindow(display_, client_, (unsigned) (std::max)(1, last_.w), (unsigned) (std::max)(1, last_.h));
     if (flags & kMapped) x.XMapWindow(display_, client_);
-    x.XFlush(display_);
+    else x.XUnmapWindow(display_, client_);
   }
 
   void sendXEmbed(long message, long messageDetail, long data1, long data2) {
     if (!display_ || !client_) return;
+    const x11::ErrorTrap trap(display_);
     ::XEvent event{};
     event.xclient.type = ClientMessage;
     event.xclient.window = client_;
@@ -896,20 +965,23 @@ private:
     event.xclient.data.l[3] = data1;
     event.xclient.data.l[4] = data2;
     x11::xlib().XSendEvent(display_, client_, 0, 0 /*NoEventMask*/, &event);
-    x11::xlib().XFlush(display_);
   }
 
   void pump() {
     if (!display_) return;
     const x11::XlibApi& x = x11::xlib();
-    while (display_ && x.XPending(display_) > 0) {
+    detail::DeletionWatch alive(this); // sizing it and focusing it call application code
+    while (!alive.deleted && display_ && x.XPending(display_) > 0) {
       ::XEvent event;
       x.XNextEvent(display_, &event);
       switch (event.type) {
         case ReparentNotify:
-          // A client that put itself into our socket (the plug side).
-          if (event.xreparent.parent == socket_ && event.xreparent.window != client_)
-            embed(event.xreparent.window);
+          // A client that put itself into our socket (the plug side) -- and
+          // not the word of one going in that was let go of since.
+          if (event.xreparent.parent == socket_ && event.xreparent.window != client_) {
+            if (event.xreparent.window != removed_ || event.xany.serial >= removedAt_)
+              embed(event.xreparent.window);
+          }
           else if (event.xreparent.window == client_ && event.xreparent.parent != socket_)
             client_ = 0;
           break;
@@ -922,9 +994,18 @@ private:
         case DestroyNotify:
           if (event.xdestroywindow.window == client_) client_ = 0;
           break;
+        case PropertyNotify:
+          if (event.xproperty.window == client_ && event.xproperty.atom == xembedInfo_)
+            showAsClientSays();
+          break;
         case ClientMessage:
-          if (event.xclient.message_type == xembed_ && event.xclient.data.l[1] == kRequestFocus)
-            if (MouseRouter* router = routerFor(this)) router->setFocus(this);
+          if (event.xclient.message_type != xembed_) break;
+          if (MouseRouter* router = routerFor(this)) {
+            const long message = event.xclient.data.l[1];
+            if (message == kRequestFocus) router->setFocus(this);
+            else if ((message == kFocusNext || message == kFocusPrev) && router->focused() == this)
+              router->focusNext(message == kFocusPrev);
+          }
           break;
         default:
           break;
@@ -936,6 +1017,8 @@ private:
   ::Window root_ = 0, socket_ = 0, client_ = 0, hostWindow_ = 0;
   ::Atom xembed_ = 0, xembedInfo_ = 0;
   unsigned long pendingClient_ = 0;
+  ::Window removed_ = 0;        // let go of last, by the request with this
+  unsigned long removedAt_ = 0; // serial: older news of it is old news
   int fd_ = -1;
   bool allowResize_ = false;
   detail::embed::Placement last_;

@@ -400,6 +400,14 @@ private:
   bool failed_ = false;
 };
 
+/** The key event a window is delivering to its tree, while it does: for a
+ *  component that passes it on whole, as XEmbed asks. Null at any other time,
+ *  and for a key that did not come from the server. */
+inline const ::XKeyEvent*& currentKeyEvent() {
+  static const ::XKeyEvent* event = nullptr;
+  return event;
+}
+
 } // namespace x11
 
 /**
@@ -1813,7 +1821,10 @@ private:
           }
         }
         if (key.keyCode != KeyPress::None || key.character != 0) {
+          const ::XKeyEvent* outer = x11::currentKeyEvent();
+          x11::currentKeyEvent() = &event.xkey;
           router.keyPressed(key);
+          x11::currentKeyEvent() = outer;
           settled(this, session);
         }
         return;
