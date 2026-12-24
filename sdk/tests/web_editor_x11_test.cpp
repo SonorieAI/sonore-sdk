@@ -211,6 +211,27 @@ static void anEditor(const std::string& path, bool glib) {
   check(true, "the plugin goes, and nothing calls it afterwards");
 }
 
+/** Closed and unloaded at every stage of a page's start, by a host that goes
+ *  on running the loop the page's messages come from. What arrives late must
+ *  not be delivered to code that is gone. */
+static void unloadedEarly(const std::string& path, bool glib) {
+  static const auto iterate =
+      (int (*)(void*, int)) dlsym(dlopen("libglib-2.0.so.0", RTLD_NOW), "g_main_context_iteration");
+  for (const double wait : {0.0, 0.02, 0.06, 0.12, 0.25, 0.5, 1.0}) {
+    Host h;
+    h.runsGlib = glib;
+    if (!h.load(path) || !h.open()) return check(false, "the editor opens");
+    if (wait > 0.0) h.until(wait, nullptr);
+    h.plugin->closeEditor();
+    h.plugin.reset();
+    for (const double end = now() + 0.7; glib && now() < end;) {
+      for (int i = 0; i < 50 && iterate(nullptr, 0); ++i) {}
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+  }
+  check(true, "closed and unloaded at any moment, the host lives");
+}
+
 static void onADenseScreen(const std::string& path) {
   Host h;
   if (!h.load(path)) return check(false, "the plugin loads");
@@ -389,6 +410,9 @@ int main(int argc, char** argv) {
     inItsOwn((kind + ", whose window goes first").c_str(), [&] { theParentGoesFirst(path, false); });
     inItsOwn((kind + ", whose window goes first, under GLib").c_str(),
              [&] { theParentGoesFirst(path, true); });
+    inItsOwn((kind + ", unloaded while its page starts").c_str(), [&] { unloadedEarly(path, false); });
+    inItsOwn((kind + ", unloaded while its page starts, under GLib").c_str(),
+             [&] { unloadedEarly(path, true); });
     inItsOwn((kind + ", on a dense screen").c_str(), [&] { onADenseScreen(path); });
     inItsOwn((kind + ", whose page dies").c_str(), [&] { thePageDies(path); });
   }
