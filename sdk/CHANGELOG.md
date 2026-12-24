@@ -464,6 +464,12 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Data races ThreadSanitizer found, now clean in every test it was run on:
+  - `InterprocessConnection`, `InterprocessConnectionServer` and `MountedVolumeListChangeDetector` start their thread and THEN store it, and a callback on that thread that disconnected, stopped or destroyed the object read the `std::thread` while it was being written. It could see the old, empty one and act as if it were not inside a callback: a connection releasing its socket from under its own read. The new thread now waits until it is stored.
+  - The LV2 host wrote a control port from whatever thread set a parameter, bypassed, loaded a preset or a state, or heard from the plugin's interface, while `run()` read it on the audio thread; a plugin that reads its port twice in a block could see two values. Each writer now sets an atomic copy that the audio thread puts into the ports before `run()`, as the LADSPA host already did.
+  - `AudioSourcePlayer` wrote its last gain from a callback that arrived while `audioDeviceAboutToStart()` was writing it too.
+  - `npm run verify:sanitize` runs the system and audio-source tests under ThreadSanitizer as well, so the first two stay found.
+- `bad_audio_test` (ctest `bad_audio_0` to `bad_audio_3`): 74 processors each handed NaN, both infinities and 1e38 as one sample and as every setting, against an unspoilt twin a second later, and a reset that leaves nothing behind.
 - `midiout::FileSink` takes a time stamp that is not a number as the start and holds one past what a track counts (25 days in at 120 bpm) to its last tick, and an infinite tempo as 120: each went into a cast to `uint32_t` that is undefined past its range. The VST3 host's poly pressure from a plugin, and the AU host's value names, range-check before the cast the same way: a pressure far past 1 came out as none.
 - `LookupTable` reads NaN as its bottom: it passed both end tests and indexed the table at `(size_t) NaN`, a read far past it, from one bad sample through a curve. `fastExp` (and `fastDbToGain`) of NaN is 0, where it built a power of two from `(int32_t) NaN`; a wavetable read at a phase that is not a number no longer casts it to an index.
 - `ZipFile` opens an archive with bytes in front of it -- a self-extracting program, or a file it was appended to -- moving every offset by the gap between where the directory says it ends and where the end record is, as unzip does. Such an archive was refused.

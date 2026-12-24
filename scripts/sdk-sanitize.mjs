@@ -183,7 +183,7 @@ for fz in fuzz_core_data fuzz_javascript fuzz_core_crypto fuzz_midi_osc fuzz_sys
 done
 run fuzz_images $O/fuzz_images --iterations 100
 
-echo "== the sampler and reverb handovers and the two-thread plugin probe: ASan, then ThreadSanitizer"
+echo "== the sampler and reverb handovers, the two-thread plugin probe, and the threads of the system and audio-source tests: ASan, then ThreadSanitizer"
 run sampler_asan $O/sampler_stress 5
 run reverb_asan $O/reverb_stress 3
 build $O/concurrency_asan $S/tests/concurrency_test.cpp -pthread $INC -ldl
@@ -192,6 +192,15 @@ rm -f $O/concurrency_tsan $O/sampler_stress_tsan $O/reverb_stress_tsan
 g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/concurrency_tsan $S/tests/concurrency_test.cpp -ldl 2>&1 | grep -E "error" | head -5
 g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/sampler_stress_tsan $S/tests/sampler_stress_test.cpp -ldl 2>&1 | grep -E "error" | head -5
 g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/reverb_stress_tsan $S/tests/reverb_stress_test.cpp -ldl 2>&1 | grep -E "error" | head -5
+# IPC connections, the volume watcher and the audio-source player each start
+# threads that call back into objects being made or destroyed; the first
+# ThreadSanitizer run found a race in each. Under their own names, which the
+# system test checks its executable by.
+mkdir -p $O/tsan
+rm -f $O/tsan/system_test $O/tsan/audio_sources_test
+for t in system audio_sources; do
+  g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/tsan/\${t}_test $S/tests/\${t}_test.cpp -ldl 2>&1 | grep -E "error" | head -5
+done
 if [ -f $O/sampler_stress_tsan ]; then
   # ThreadSanitizer refuses to start under the address-space randomisation
   # of a recent kernel ("unexpected memory mapping"); setarch -R turns it off
@@ -200,13 +209,20 @@ if [ -f $O/sampler_stress_tsan ]; then
     TSAN_OPTIONS=halt_on_error=0 run sampler_tsan setarch $(uname -m) -R $O/sampler_stress_tsan 5
     [ -f $O/reverb_stress_tsan ] && TSAN_OPTIONS=halt_on_error=0 run reverb_tsan setarch $(uname -m) -R $O/reverb_stress_tsan 3
     [ -f $O/concurrency_tsan ] && TSAN_OPTIONS=halt_on_error=0 run concurrency_tsan setarch $(uname -m) -R $O/concurrency_tsan 4
+    for t in system audio_sources; do
+      [ -f $O/tsan/\${t}_test ] && TSAN_OPTIONS=halt_on_error=0 run \${t}_tsan setarch $(uname -m) -R $O/tsan/\${t}_test
+    done
   else
     TSAN_OPTIONS=halt_on_error=0 run sampler_tsan $O/sampler_stress_tsan 5
     [ -f $O/reverb_stress_tsan ] && TSAN_OPTIONS=halt_on_error=0 run reverb_tsan $O/reverb_stress_tsan 3
     [ -f $O/concurrency_tsan ] && TSAN_OPTIONS=halt_on_error=0 run concurrency_tsan $O/concurrency_tsan 4
+    for t in system audio_sources; do
+      [ -f $O/tsan/\${t}_test ] && TSAN_OPTIONS=halt_on_error=0 run \${t}_tsan $O/tsan/\${t}_test
+    done
   fi
   [ -f $O/concurrency_tsan ] || fail "build: concurrency_tsan"
   [ -f $O/reverb_stress_tsan ] || fail "build: reverb_stress_tsan"
+  for t in system audio_sources; do [ -f $O/tsan/\${t}_test ] || fail "build: \${t}_tsan"; done
 else
   fail "build: sampler_stress_tsan"
 fi

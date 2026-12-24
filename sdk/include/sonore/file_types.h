@@ -1005,7 +1005,15 @@ public:
     signal_ = std::make_shared<StopSignal>();
     // The thread holds its own reference to the signal: it is what the
     // thread reads after a callback, when the detector may be gone.
-    thread_ = std::thread([this, signal = signal_, interval = interval_] { run(*signal, interval); });
+    // Held until thread_ holds it: a callback that stopped or destroyed the
+    // detector read thread_ while this thread was still moving the new one
+    // into it.
+    assigned_.store(false, std::memory_order_relaxed);
+    thread_ = std::thread([this, signal = signal_, interval = interval_] {
+      while (!assigned_.load(std::memory_order_acquire)) std::this_thread::yield();
+      run(*signal, interval);
+    });
+    assigned_.store(true, std::memory_order_release);
   }
 
   /** Stops watching and waits for the thread to end: at most the poll and
@@ -1078,6 +1086,7 @@ private:
 
   mutable std::mutex mutex_; // last_
   std::thread thread_;
+  std::atomic<bool> assigned_{false}; // thread_ holds the running thread (see start)
   std::shared_ptr<StopSignal> signal_; // the running thread's; null when stopped
   std::vector<std::string> last_;
   int interval_ = 1000;

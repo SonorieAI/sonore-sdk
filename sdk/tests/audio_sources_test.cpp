@@ -1614,7 +1614,9 @@ struct HandOver : PositionableAudioSource {
   std::atomic<int> prepares{0}, releases{0}, pulledReleased{0};
   int blocks = 0;
   int every = 3;
-  int64_t position = 0;
+  // Atomic as every source here is: the transport asks where it is from the
+  // control thread while a block reads it, which the test is not testing.
+  std::atomic<int64_t> position{0};
   void (*handOver)(HandOver* self, void* context) = nullptr;
   void* context = nullptr;
   HandOver* other = nullptr;

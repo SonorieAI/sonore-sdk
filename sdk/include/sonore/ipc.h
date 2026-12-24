@@ -1000,10 +1000,18 @@ private:
     abandoned_ = false;
     lostNotified_ = false;
     madeNotified_ = false;
+    // The new thread waits until thread_ holds it. A connectionMade() that
+    // disconnected at once read thread_ -- joinable()? -- while this thread
+    // was still moving the new one into it: a data race, and the callback
+    // could see the old, empty thread, decide it was not inside one, and
+    // release the socket from under its own read.
+    assigned_.store(false, std::memory_order_relaxed);
     thread_ = std::thread([this] {
+      while (!assigned_.load(std::memory_order_acquire)) std::this_thread::yield();
       threadId_ = std::this_thread::get_id();
       run();
     });
+    assigned_.store(true, std::memory_order_release);
   }
 
   void notifyLost() {
@@ -1068,6 +1076,7 @@ private:
   std::unique_ptr<StreamingSocket> socket_;
   std::unique_ptr<NamedPipe> pipe_;
   std::thread thread_;
+  std::atomic<bool> assigned_{false}; // thread_ holds the running thread (see start)
   std::atomic<std::thread::id> threadId_{std::thread::id()};
   std::atomic<std::thread::id> losingOn_{std::thread::id()}; // the thread inside connectionLost
   std::atomic<bool> stop_{false};
@@ -1106,7 +1115,12 @@ public:
     if (!socket_.createListener(portNumber, bindAddress)) return false;
     stop_ = false;
     threadId_ = std::thread::id(); // not the last thread's, until the new one says
+    // Held until thread_ holds it, as InterprocessConnection::start(): a
+    // createConnectionObject() that stopped the server read thread_ while
+    // this thread was still writing it.
+    assigned_.store(false, std::memory_order_relaxed);
     thread_ = std::thread([this] {
+      while (!assigned_.load(std::memory_order_acquire)) std::this_thread::yield();
       threadId_ = std::this_thread::get_id();
       while (!stop_.load()) {
         std::unique_ptr<StreamingSocket> client = socket_.waitForNextConnection(100);
@@ -1115,6 +1129,7 @@ public:
           connection->initialiseWithSocket(std::move(client));
       }
     });
+    assigned_.store(true, std::memory_order_release);
     return true;
   }
 
@@ -1145,6 +1160,7 @@ private:
 
   StreamingSocket socket_;
   std::thread thread_;
+  std::atomic<bool> assigned_{false}; // thread_ holds the running thread
   std::atomic<std::thread::id> threadId_{std::thread::id()};
   std::atomic<bool> stop_{false};
 };

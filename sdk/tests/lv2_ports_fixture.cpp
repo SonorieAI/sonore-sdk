@@ -545,7 +545,10 @@ struct WorkerPlugin {
   float* out = nullptr;
   uint32_t scheduled = 0, answered = 0;
   int endRuns = 0;
-  std::thread::id runThread;
+  // Atomic: written by every run() while the worker reads it for the job
+  // before, which is a race the fixture would otherwise bring to every
+  // ThreadSanitizer run of the host.
+  std::atomic<std::thread::id> runThread{std::thread::id()};
 };
 
 LV2_Handle instantiateWorker(const LV2_Descriptor*, double, const char*, const LV2_Feature* const* features) {
@@ -587,7 +590,7 @@ void runWorker(LV2_Handle h, uint32_t frames) {
 
 WorkStatus workWorker(LV2_Handle h, WorkRespond respond, void* handle, uint32_t size, const void* data) {
   auto* p = static_cast<WorkerPlugin*>(h);
-  if (std::this_thread::get_id() != p->runThread) setVar("SONORE_LV2_WORKER_OFF_THREAD", "1");
+  if (std::this_thread::get_id() != p->runThread.load()) setVar("SONORE_LV2_WORKER_OFF_THREAD", "1");
   uint32_t job = 0;
   if (size == sizeof(job)) std::memcpy(&job, data, sizeof(job));
   const uint32_t answer = job + 1000;

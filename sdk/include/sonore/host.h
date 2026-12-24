@@ -5368,7 +5368,7 @@ public:
     const size_t at = (size_t) latencyPort_;
     const float value = at < outputControl_.size() && outputControl_[at]
                             ? reported_[at].load(std::memory_order_relaxed)
-                            : controls_[at];
+                            : wanted_[at].load(std::memory_order_relaxed);
     return value > 0.0f && value < 1.0e9f ? (uint32_t) (value + 0.5f) : 0u;
   }
   uint32_t tailSamples() const override { return 0; } // LV2 core has no tail
@@ -5380,7 +5380,7 @@ public:
 
   double parameterValue(int index) const override {
     if (index < 0 || index >= numParameters()) return 0.0;
-    return controls_[(size_t) params_[(size_t) index].id];
+    return wanted_[(size_t) params_[(size_t) index].id].load(std::memory_order_relaxed);
   }
 
   bool setParameterValue(int index, double value) override {
@@ -5389,11 +5389,11 @@ public:
     if (value != value) return false; // clamping keeps it, and the plugin would read it
     double clamped = value < p.minValue ? p.minValue : (value > p.maxValue ? p.maxValue : value);
     if (p.stepped) clamped = std::floor(clamped + 0.5); // there is nothing between two choices
-    // Written straight in, and that is correct HERE where it is a race
-    // everywhere else: an LV2 control port IS a float the host owns and the
-    // plugin reads once a block. There is no event list to go through because
-    // the format does not have one.
-    controls_[(size_t) p.id] = (float) clamped;
+    // Into the port at the next block (see want()): the format has no event
+    // list, but the port is read by run() on the audio thread, and written
+    // here while it ran it was a data race -- and a plugin that reads its
+    // port more than once a block saw two values in one.
+    want((size_t) p.id, (float) clamped);
     return true;
   }
 
@@ -5643,8 +5643,8 @@ public:
     // Nothing to call: an LV2 preset IS a set of port values, and the ports
     // are floats this host owns. Writing them is the whole operation.
     for (const auto& pv : presets_[(size_t) index].values)
-      if (pv.first >= 0 && (size_t) pv.first < controls_.size())
-        controls_[(size_t) pv.first] = pv.second;
+      if (pv.first >= 0 && (size_t) pv.first < controls_.size() && !outputControl_[(size_t) pv.first])
+        want((size_t) pv.first, pv.second);
     return true;
   }
 
@@ -5653,14 +5653,12 @@ public:
    *  a host that copied the value across formats would bypass every plugin it
    *  meant to leave alone. */
   bool isBypassed() const override {
-    return enabledPort_ >= 0 && controls_[(size_t) enabledPort_] < 0.5f;
+    return enabledPort_ >= 0 && wanted_[(size_t) enabledPort_].load(std::memory_order_relaxed) < 0.5f;
   }
   bool setBypassed(bool bypassed) override {
     if (enabledPort_ < 0) return false;
-    // Written straight in, which is safe here for the reason it is not
-    // elsewhere: an LV2 control port IS a float the host owns and the plugin
-    // reads once a block. The format has no event list to go through.
-    controls_[(size_t) enabledPort_] = bypassed ? 0.0f : 1.0f;
+    // Into the port at the next block, as setParameterValue.
+    want((size_t) enabledPort_, bypassed ? 0.0f : 1.0f);
     return true;
   }
 
@@ -5682,9 +5680,9 @@ private:
       return;
     }
     if (!self || bufferSize != sizeof(float) || !buffer) return;
-    if (portIndex >= self->controls_.size()) return;
+    if (portIndex >= self->controls_.size() || self->outputControl_[portIndex]) return;
     const float value = *static_cast<const float*>(buffer);
-    self->controls_[portIndex] = value;
+    self->want(portIndex, value);
     if (portIndex < self->uiEchoed_.size()) self->uiEchoed_[portIndex] = value;
 
     const int index = self->paramIndex_.find(portIndex);
@@ -5706,7 +5704,7 @@ private:
     const size_t at = (size_t) index;
     const float value = at < outputControl_.size() && outputControl_[at]
                             ? reported_[at].load(std::memory_order_relaxed)
-                            : controls_[at];
+                            : wanted_[at].load(std::memory_order_relaxed);
     if (!force && uiEchoed_[(size_t) index] == value) return;
     uiEchoed_[(size_t) index] = value;
     uiDesc_->port_event(uiHandle_, (uint32_t) index, sizeof(float), 0, &value);
@@ -5745,6 +5743,23 @@ private:
   void publishOutputs() {
     for (size_t i = 0; i < outputControl_.size(); ++i)
       if (outputControl_[i]) reported_[i].store(controls_[i], std::memory_order_relaxed);
+  }
+  /** And the other way: every INPUT control as any thread last set it --
+   *  a parameter, the bypass, a preset, the interface -- copied into the
+   *  port by the audio thread before run(), when something moved. The ports
+   *  are the plugin's to read during run(), and nobody else writes them. */
+  std::unique_ptr<std::atomic<float>[]> wanted_;
+  std::atomic<bool> wantedMoved_{false};
+  /** [any thread] Input control `port` to `value`, from the next block. */
+  void want(size_t port, float value) {
+    wanted_[port].store(value, std::memory_order_relaxed);
+    wantedMoved_.store(true, std::memory_order_release);
+  }
+  /** [audio-thread] What want() set, into the ports. */
+  void takeWanted() {
+    if (!wantedMoved_.exchange(false, std::memory_order_acquire)) return;
+    for (size_t i = 0; i < outputControl_.size(); ++i)
+      if (!outputControl_[i]) controls_[i] = wanted_[i].load(std::memory_order_relaxed);
   }
 
   // ── Atoms between the plugin and its interface ──────────────────────────
@@ -6453,6 +6468,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       !gate_.compare_exchange_strong(expected, kGateRunning, std::memory_order_acquire,
                                      std::memory_order_relaxed))
     return;
+  takeWanted();
   // A reset asked for (reset()), now that the block has the instance: with
   // the worker held off too, or at the next block if a work() is under way.
   // Tried, never waited for, on this thread.
@@ -6583,7 +6599,7 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
   // would eventually appear inside one.
   detail::appendU32(out, (uint32_t) params_.size());
   for (const HostedParam& p : params_) {
-    const float v = controls_[(size_t) p.id];
+    const float v = wanted_[(size_t) p.id].load(std::memory_order_relaxed);
     const auto* bytes = reinterpret_cast<const uint8_t*>(&v);
     out.insert(out.end(), bytes, bytes + sizeof(float));
   }
@@ -6667,7 +6683,9 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     const HostedParam& p = params_[i];
     const double v = values[i];
     const double held = v < p.minValue ? p.minValue : (v > p.maxValue ? p.maxValue : v);
-    controls_[(size_t) p.id] = (float) held;
+    // Into the port at the next block, as every other writer: a block may
+    // be running now, and the port is the plugin's to read while it does.
+    want((size_t) p.id, (float) held);
   }
   if (!hasProperties) return true;
 
@@ -6915,7 +6933,11 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   hosted->controls_.assign((size_t) highest + 1, 0.0f);
   hosted->outputControl_.assign(hosted->controls_.size(), 0);
   hosted->reported_.reset(new std::atomic<float>[hosted->controls_.size()]);
-  for (size_t i = 0; i < hosted->controls_.size(); ++i) hosted->reported_[i].store(0.0f);
+  hosted->wanted_.reset(new std::atomic<float>[hosted->controls_.size()]);
+  for (size_t i = 0; i < hosted->controls_.size(); ++i) {
+    hosted->reported_[i].store(0.0f);
+    hosted->wanted_[i].store(0.0f);
+  }
   for (const Lv2Port& p : hosted->ports_)
     if (p.isControl && p.isOutput && !p.isInput) hosted->outputControl_[(size_t) p.index] = 1;
 
@@ -6946,7 +6968,10 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   hosted->enabledPort_ = enabledPort;
 
   for (const Lv2Port& p : hosted->ports_) {
-    if (p.isControl) hosted->controls_[(size_t) p.index] = p.defaultValue;
+    if (p.isControl) {
+      hosted->controls_[(size_t) p.index] = p.defaultValue;
+      hosted->wanted_[(size_t) p.index].store(p.defaultValue);
+    }
     if (p.isAudio && p.isInput) hosted->audioIn_.push_back(p.index);
     if (p.isAudio && p.isOutput) hosted->audioOut_.push_back(p.index);
     if (p.isAudio && p.isOutput && !p.isSidechain) ++hosted->mainOuts_;

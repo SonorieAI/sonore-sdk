@@ -556,6 +556,16 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     add_test(NAME fuzz_calls_${fx} COMMAND fuzz_calls_${fx} --steps $<IF:$<CONFIG:Debug>,2000,20000>)
   endforeach()
+  # Every processor handed one sample that is not audio -- NaN, either
+  # infinity, and 1e38 -- and one setting that is not a number, against an
+  # unspoilt twin a second later; and a reset that leaves nothing behind. In
+  # parts because a fuzz pedal solved four times a sample is not quick, and
+  # ctest -j is.
+  add_executable(bad_audio_test tests/bad_audio_test.cpp)
+  target_link_libraries(bad_audio_test PRIVATE sonore_sdk)
+  foreach(_part 0 1 2 3)
+    add_test(NAME bad_audio_${_part} COMMAND bad_audio_test ${_part} 4)
+  endforeach()
   # The native generic editor under random hands: mouse, wheel, keys and
   # resizes through the MouseRouter a window uses, every kind of row.
   add_executable(fuzz_ui tests/fuzz_ui.cpp)

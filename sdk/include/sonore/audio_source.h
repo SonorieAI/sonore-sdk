@@ -2603,9 +2603,10 @@ public:
     }
     const float gain = gain_.load(std::memory_order_relaxed);
     AudioSource* source = source_.load(std::memory_order_seq_cst);
-    if (!source || !ready_.load(std::memory_order_seq_cst)) {
+    const bool ready = ready_.load(std::memory_order_seq_cst);
+    if (!source || !ready) {
       for (int c = 0; c < active; ++c) std::memset(outputs[c], 0, (size_t) numSamples * sizeof(float));
-      lastGain_ = gain;
+      if (ready) lastGain_ = gain; // see renderInterleaved
       return;
     }
     int copied = 0;
@@ -2655,9 +2656,12 @@ private:
     const float gain = gain_.load(std::memory_order_relaxed);
     AudioSource* source = source_.load(std::memory_order_seq_cst);
     // ready_ first: while it is false the scratch is being resized.
-    if (!source || !ready_.load(std::memory_order_seq_cst) || scratch_.numFrames() == 0) {
+    const bool ready = ready_.load(std::memory_order_seq_cst);
+    if (!source || !ready || scratch_.numFrames() == 0) {
       std::memset(output, 0, (size_t) n * (size_t) stride * sizeof(float));
-      lastGain_ = gain;
+      // Not while not ready: audioDeviceAboutToStart() is setting it then,
+      // and both writing it was a data race.
+      if (ready) lastGain_ = gain;
       return;
     }
     const int chunk = scratch_.numFrames();
