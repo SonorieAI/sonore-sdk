@@ -149,6 +149,9 @@ struct Plugin {
 
   /** Host-connected port locations. Controls may be null until connected. */
   const float* controls[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+  /** The ports of the parameters the DSP reports (clapwrap::isReadout), which
+   *  are outputs: written after the block, never read. */
+  float* readouts[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   /** One per channel of the main bus, which is lv2Width() wide -- up to
    *  kMaxAudioChannels, not two. These were two-wide, so a quad-only effect's
    *  third and fourth channels were read through slots that did not exist. */
@@ -364,7 +367,8 @@ inline void connectPort(LV2_Handle handle, uint32_t port, void* data) {
   auto* self = (Plugin*) handle;
   const uint32_t controls = (uint32_t) numControlPorts();
   if (port < controls) {
-    self->controls[port] = (const float*) data;
+    if (clapwrap::isReadout((int) port)) self->readouts[port] = (float*) data;
+    else self->controls[port] = (const float*) data;
     return;
   }
   if (midiOutPorts() && port == (uint32_t) portMidiOut()) {
@@ -968,6 +972,12 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
   // last block has no next one.
   if (self->latencyOut) *self->latencyOut = (float) clapwrap::dspLatency(self->shared.dsp);
 
+  // The readings the DSP ended on. In every run, moved or not: an output port
+  // is a buffer the host may use for something else in between.
+  clapwrap::publishReadouts(&self->shared);
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i)
+    if (self->readouts[i]) *self->readouts[i] = clapwrap::shownValue(self->shared, i);
+
   // ── The interface's atom ports ────────────────────────────────
   //
   // Read the request, then answer it. Nothing here allocates: the answer was
@@ -1414,16 +1424,21 @@ inline void writePresetsTtl(std::FILE* out, const char* uri) {
     // host leaves it wherever it was -- which is what LV2 does with any port
     // a preset omits.
     const int n = preset.numValues < kDesc.numParams ? preset.numValues : kDesc.numParams;
-    if (n <= 0) {
+    int settings = 0;
+    for (int v = 0; v < n; ++v) settings += clapwrap::isReadout(v) ? 0 : 1;
+    if (settings <= 0) {
       std::fprintf(out, "    rdfs:comment \"no values\" .\n");
       continue;
     }
     std::fprintf(out, "    lv2:port ");
+    bool firstPort = true;
     for (int v = 0; v < n; ++v) {
+      if (clapwrap::isReadout(v)) continue; // an output port: nothing to set
       char value[32];
       ttlNumber(value, sizeof(value), preset.values[v]);
       std::fprintf(out, "%s[\n        lv2:symbol \"%s\" ;\n        pset:value %s\n    ]",
-                   v == 0 ? "" : " ,\n             ", symbols[(size_t) v].c_str(), value);
+                   firstPort ? "" : " ,\n             ", symbols[(size_t) v].c_str(), value);
+      firstPort = false;
     }
     std::fprintf(out, " .\n");
   }
@@ -1597,11 +1612,11 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     separator();
     const char* symbol = paramSymbols[(size_t) i].c_str();
     std::fprintf(out,
-                 "        a lv2:InputPort , lv2:ControlPort ;\n"
+                 "        a %s , lv2:ControlPort ;\n"
                  "        lv2:index %d ;\n"
                  "        lv2:symbol \"%s\" ;\n"
                  "        lv2:name \"",
-                 i, symbol);
+                 clapwrap::isReadout(i) ? "lv2:OutputPort" : "lv2:InputPort", i, symbol);
     writeTurtleString(out, p.label);
     char def[32], lo[32], hi[32];
     ttlNumber(def, sizeof(def), p.defaultValue);
@@ -1652,12 +1667,13 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     //                bundle to that host.
     //   readOnly     LV2's honest equivalent is an OUTPUT control port, which
     //                is a different port with a different direction -- not a
-    //                property on this one. Changing direction would move the
-    //                parameter out of the state a host saves, so the value
-    //                stays writable here and the flag is dropped.
+    //                property on this one. One the DSP reports with readout()
+    //                is that: it is a reading, and no part of the state a host
+    //                saves. One it does not report has nothing to put out, so
+    //                it stays an ordinary control and the flag is dropped.
     //
-    // Both degrade to an ordinary control port, which is what they were
-    // before this existed.
+    // Without readout() both degrade to an ordinary control port, which is
+    // what they were before this existed.
     if (p.hidden)
       std::fprintf(out, "        lv2:portProperty pprops:notOnGUI ;\n");
     // A HINT, which is all LV2 has. pprops:logarithmic tells a host to spread

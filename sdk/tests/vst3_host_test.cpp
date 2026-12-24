@@ -1355,6 +1355,35 @@ int main(int argc, char** argv) {
     check(quietKey.energy > 0.0, "with a silent key the main signal passes");
     check(hotKey.energy < quietKey.energy * 0.5,
           "a hot key ducks the main signal (the sidechain reaches the DSP)");
+
+    // How far, in a parameter the plugin owns. (host_test reads the value it
+    // sends out; this is a host trying to write one, by both roads.)
+    Steinberg_Vst_ParameterInfo reading{};
+    for (Steinberg_int32 i = 0; i < controller->lpVtbl->getParameterCount(controller); ++i) {
+      Steinberg_Vst_ParameterInfo info{};
+      if (controller->lpVtbl->getParameterInfo(controller, i, &info) == Steinberg_kResultOk &&
+          (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly))
+        reading = info;
+    }
+    check(reading.title[0] != 0 && !(reading.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate),
+          "the ducker publishes a read-only parameter, which cannot be automated");
+    const double now = controller->lpVtbl->getParamNormalized(controller, reading.id);
+    check(now > 0.05, "which says how far it is ducking");
+    check(controller->lpVtbl->setParamNormalized(controller, reading.id, 0.9) == Steinberg_kResultOk &&
+              controller->lpVtbl->getParamNormalized(controller, reading.id) == now,
+          "a host handing the reading back late does not overwrite a newer one");
+    ValueQueue written;
+    written.lpVtbl = &g_vqVtbl;
+    written.id = reading.id;
+    written.value = 0.9;
+    queues.push_back(written);
+    const Steinberg_int32 samples = data.numSamples;
+    data.numSamples = 0; // a parameter flush: no block runs, so nothing hides a write
+    processor->lpVtbl->process(processor, &data);
+    data.numSamples = samples;
+    queues.clear();
+    check(controller->lpVtbl->getParamNormalized(controller, reading.id) == now,
+          "and one that automates it changes nothing");
   }
 
   if (accepts64) {

@@ -404,6 +404,7 @@ inline HostedParam auHostedParam(const AuParamFacts& facts) {
   if (def > hi) def = hi;
   p.defaultValue = def;
   p.stepped = auUnitIsStepped(facts.unit);
+  p.readOnly = !auParamIsSettable(facts.flags);
   return p;
 }
 

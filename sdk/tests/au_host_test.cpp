@@ -35,6 +35,8 @@ struct SonoreDsp {
   int late = 0, rings = 0, blocks = 0;
   bool loaded = false;
 
+  float reading = 0.0f;
+  float readout(int) const { return reading; }
   int latencySamples() const { return late; }
   int tailSamples() const { return rings; }
   bool consumeStateDirty() { return std::exchange(loaded, false); }
@@ -76,7 +78,7 @@ struct SonoreDsp {
   }
 };
 
-#define SONORE_NUM_PARAMS 5
+#define SONORE_NUM_PARAMS 6
 static const char* const kShapes[] = {"Lowpass", "Bandpass", "Highpass"};
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"gain", "Gain", "", 0.0f, 4.0f, 1.0f, 0},
@@ -84,6 +86,7 @@ static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"on", "On", "", 0.0f, 1.0f, 1.0f, 2},
     {"poles", "P\xF4les", "", 2.0f, 8.0f, 4.0f, 4},
     {"cutoff", "Cutoff", "Hz", 20.0f, 20000.0f, 1000.0f, 0},
+    {"level", "Level", "dB", 0.0f, 60.0f, 3.0f, 0, nullptr, nullptr, 0, false, false, true},
 };
 static const sonore::AuxBusInfo kAuxOutputs[] = {{"Key", 2}};
 static const float kSoft[SONORE_NUM_PARAMS] = {0.5f, 1.0f, 1.0f, 4.0f, 300.0f};
@@ -765,6 +768,39 @@ int main() {
           "the next block knows, and nothing was prepared under it");
     host.reset();
     check(host.dsp().spec.offline, "and prepare() does from the next reset");
+  }
+
+  std::printf("\n── a value the plugin owns ──\n");
+  {
+    Host host;
+    Buffers io;
+    const auto level = [&] {
+      Float32 value = -1.0f;
+      return AudioUnitGetParameter(host.unit, 5, kGlobal, 0, &value) == noErr ? value : -1.0f;
+    };
+    auto info = host.get<AudioUnitParameterInfo>(kAudioUnitProperty_ParameterInfo, kGlobal, 5);
+    CFRelease(info.cfNameString);
+    check((info.flags & kAudioUnitParameterFlag_MeterReadOnly) && !(info.flags & kAudioUnitParameterFlag_IsWritable),
+          "it is a meter to the host, and not writable");
+    // An input with no source is refused, and a block that is refused reads
+    // nothing.
+    AURenderCallbackStruct source{&fills, nullptr};
+    check(host.set(kAudioUnitProperty_SetRenderCallback, source, kAudioUnitScope_Input) == noErr &&
+              AudioUnitInitialize(host.unit) == noErr && level() == 3.0f,
+          "at its default until a block has run");
+    host.dsp().reading = 12.0f;
+    render(host, io, 0, 64);
+    check(level() == 12.0f, "it is what the DSP says after a block");
+    CFPropertyListRef one = host.get<CFPropertyListRef>(kAudioUnitProperty_ClassInfo);
+    AudioUnitSetParameter(host.unit, 5, kGlobal, 0, 40.0f, 0);
+    check(level() == 12.0f, "a host that writes to it changes nothing");
+    host.dsp().reading = std::nanf("");
+    render(host, io, 64, 64);
+    check(level() == 3.0f, "a NaN is not a reading");
+    CFPropertyListRef two = host.get<CFPropertyListRef>(kAudioUnitProperty_ClassInfo);
+    check(one && two && CFEqual(one, two), "and none of it is in the session");
+    CFRelease(one);
+    CFRelease(two);
   }
 
   std::printf("\n── what things are called ──\n");

@@ -140,8 +140,10 @@ int main(int argc, char** argv) {
 
     // Let go of everything, and see where it all ends up.
     // All but the preset, which a VST3 lists as a parameter: setting it moves
-    // the others, as it should.
-    const auto isKnob = [&](int i) { return plugin->parameter(i).name != "Preset"; };
+    // the others, as it should. And a meter, which is nobody's to set.
+    const auto isKnob = [&](int i) {
+      return plugin->parameter(i).name != "Preset" && !plugin->parameter(i).readOnly;
+    };
     int astray = 0;
     for (int round = 0; round < 20; ++round) {
       for (int i = 0; i < count; ++i) {

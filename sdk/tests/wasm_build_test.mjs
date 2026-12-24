@@ -73,6 +73,8 @@ function buildWasm(name, sourcePath, extraFlags = []) {
     // Nothing measured from the output can tell compression from a gain knob,
     // so the DSP reports it, and a DSP that does not reads 0.
     "_sonore_gain_reduction",
+    // What it says of its read-only parameters, by index.
+    "_sonore_readout",
     // The studio's timeline.
     "_sonore_set_transport",
   ];
@@ -80,6 +82,7 @@ function buildWasm(name, sourcePath, extraFlags = []) {
   // them unconditionally would fail to link every ordinary plugin.
   if (extraFlags.some((f) => String(f).includes("SONORE_MAX_INSTANCES")))
     exports.push("_sonore_latency_at", "_sonore_output_guard_trips_at", "_sonore_gain_reduction_at",
+                 "_sonore_readout_at",
                  "_sonore_new", "_sonore_delete", "_sonore_max_instances",
                  "_sonore_init_at", "_sonore_process_at", "_sonore_in_ptr_at",
                  "_sonore_out_ptr_at", "_sonore_params_ptr_at",
@@ -388,6 +391,8 @@ for (const [name, rel, kind] of [
   check(one.sonore_gain_reduction() === 0, "a compressor fed silence reports no reduction");
   drive(one, undefined, hot, 40);
   near(one.sonore_gain_reduction(), 9.0, 0.5, "a 4:1 compressor 12 dB over reports 9 dB, positive");
+  check(one.sonore_readout(0) === one.sonore_gain_reduction(), "a read-only parameter says what the DSP says");
+  check(one.sonore_readout(1) === 0 && one.sonore_readout(-1) === 0, "a parameter that is not there reads 0");
 
   const pool = await instantiate(buildWasm("gr_fixture_pooled", fixture, ["-DSONORE_MAX_INSTANCES=2"]));
   const a = pool.sonore_new(), b = pool.sonore_new();
@@ -398,6 +403,8 @@ for (const [name, rel, kind] of [
   near(pool.sonore_gain_reduction_at(a), 9.0, 0.5, "the slot driven hot reads its own reduction");
   check(pool.sonore_gain_reduction_at(b) === 0, "...and the silent slot beside it reads none");
   check(pool.sonore_gain_reduction_at(7) === 0, "a handle that is not a slot reads 0, not garbage");
+  near(pool.sonore_readout_at(a, 0), 9.0, 0.5, "readings are each slot's own too");
+  check(pool.sonore_readout_at(b, 0) === 0 && pool.sonore_readout_at(7, 0) === 0, "...the silent one, and none");
 }
 
 // ── What the full context promises ──────────────────────────────────────────

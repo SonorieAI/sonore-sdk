@@ -1330,6 +1330,23 @@ static void emitVst3MidiOut(Plugin* plugin, struct Steinberg_Vst_ProcessData* da
  *  to be silent, and a state change the DSP reported marks the session dirty.
  *  One function because the 64-bit path returned before reaching the lines
  *  the float path ended with, and a 64-bit host's session was never marked. */
+/** The readings this block ended on (see clapwrap::HasReadout), through the
+ *  host although the controller is this same object and could be asked:
+ *  outputParameterChanges is how a VST3 host learns that a read-only parameter
+ *  moved at all. */
+static void emitVst3Readouts(Plugin* plugin, struct Steinberg_Vst_ProcessData* data,
+                             Steinberg_int32 frames) {
+  Steinberg_Vst_IParameterChanges* const changes = data->outputParameterChanges;
+  clapwrap::publishReadouts(&plugin->shared, [changes, frames](int index, float value) {
+    if (!changes) return false; // offered again next block
+    const auto id = (Steinberg_Vst_ParamID) index;
+    Steinberg_int32 at = 0;
+    Steinberg_Vst_IParamValueQueue* const queue = changes->lpVtbl->addParameterData(changes, &id, &at);
+    return queue && queue->lpVtbl->addPoint(queue, frames - 1, toNormalised(kDesc.params[index], value),
+                                            &at) == Steinberg_kResultOk;
+  });
+}
+
 static inline void finishVst3Block(Plugin* plugin, Steinberg_Vst_ProcessData* data, uint32_t nAux) {
   // The DSP has had this block's events.
   clapwrap::discardEvents(&plugin->shared);
@@ -1736,6 +1753,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       trackNotes(plugin->shared.notes, ctx64.midi);
       clapwrap::runDspCtx64(plugin->shared.dsp, ctx64, plugin->shared.paramsBlock,
                               clapwrap::demoClockOf(plugin->shared));
+      emitVst3Readouts(plugin, data, frames);
       emitVst3MidiOut(plugin, data, frames);
       clapwrap::bypassApply(plugin->shared.bypass, chans64, nch64, (uint32_t) frames);
       // Before the meters, as in CLAP. The report comes from the parameter
@@ -1851,6 +1869,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
   trackNotes(plugin->shared.notes, ctx.midi);
   clapwrap::runDspCtx(plugin->shared.dsp, ctx, plugin->shared.paramsBlock, clapwrap::demoClockOf(plugin->shared));
 
+  emitVst3Readouts(plugin, data, frames);
   emitVst3MidiOut(plugin, data, frames);
   clapwrap::bypassApply(plugin->shared.bypass, chans, nch, (uint32_t) frames);
   // NaN or infinity on any port leaves as silence (output_guard.h). A block
@@ -2176,6 +2195,10 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
       sliceBus(data->inputs[b], start, doubles, ins[b], in32[b], in64[b]);
     for (Steinberg_int32 b = 0; b < nOuts; ++b)
       sliceBus(data->outputs[b], start, doubles, outs[b], out32[b], out64[b]);
+    // A reading is where the whole block ended, so the last piece alone gives
+    // it: each piece ends at a different frame of its own, and points in a
+    // host's queue may not go back in time.
+    piece.outputParameterChanges = last ? data->outputParameterChanges : nullptr;
     piece.numSamples = len;
     if (data->processContext) {
       context = *data->processContext;
@@ -2660,7 +2683,7 @@ static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerGetParamNormali
   if (midiParamSlot(id, &channel, &cc))
     return plugin->midiCc.v[channel][cc].load(std::memory_order_relaxed);
   if (id >= (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) return 0.0;
-  return toNormalised(kDesc.params[id], plugin->shared.params[id]);
+  return toNormalised(kDesc.params[id], clapwrap::shownValue(plugin->shared, (int) id));
 }
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(

@@ -170,15 +170,12 @@ int main(int argc, char** argv) {
   check(meter >= 0, "the processor's read-only meter is listed");
   std::vector<sonore::host::ParamEdit> edits;
   plugin->drainParameterEdits(edits);
-  double reported = -1.0;
-  for (const auto& e : edits)
-    if (e.kind == sonore::host::ParamEdit::Kind::kValue && e.index == meter) reported = e.value;
-  std::snprintf(line, sizeof(line), "a value the processor reports reaches the caller as an edit, "
-                "at the block's last point (%.3f)", reported);
-  check(meter >= 0 && std::fabs(reported - 0.625) < 1e-9, line);
+  int asEdits = 0;
+  for (const auto& e : edits) asEdits += e.index == meter;
+  check(asEdits == 0, "a value the processor reports of a meter is nobody's edit");
   const double shown = meter >= 0 ? plugin->parameterValue(meter) : -1.0;
-  std::snprintf(line, sizeof(line), "...and the controller, where the plugin's editor reads it "
-                "(%.3f)", shown);
+  std::snprintf(line, sizeof(line), "...and is told to the controller, where the plugin's editor reads it, "
+                "as the block left it (%.3f)", shown);
   check(std::fabs(shown - 0.625) < 1e-9, line);
 
   // Two hundred changes with no block between them -- a knob dragged while
@@ -201,16 +198,11 @@ int main(int argc, char** argv) {
   for (int i = 0; i < 1200; ++i) plugin->process(io, nullptr);
   edits.clear();
   plugin->drainParameterEdits(edits);
-  reported = -1.0;
-  for (const auto& e : edits)
-    if (e.kind == sonore::host::ParamEdit::Kind::kValue && e.index == meter) reported = e.value;
+  const double reported = meter >= 0 ? plugin->parameterValue(meter) : -1.0;
   const double expected = (double) (1202 % 997) / 1000.0; // the 1,202nd block in all
   std::snprintf(line, sizeof(line), "after 1,200 undrained blocks the newest meter value arrives "
-                "(%.3f, expected %.3f; controller %.3f)", reported, expected,
-                meter >= 0 ? plugin->parameterValue(meter) : -1.0);
-  check(meter >= 0 && std::fabs(reported - expected) < 1e-9 &&
-            std::fabs(plugin->parameterValue(meter) - expected) < 1e-9,
-        line);
+                "(%.3f, expected %.3f)", reported, expected);
+  check(std::fabs(reported - expected) < 1e-9, line);
 
   // A processor sending from process(): the controller's notify() is UI
   // code -- it allocates, locks, redraws -- and must not run on the audio

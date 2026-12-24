@@ -261,6 +261,32 @@ static float sonore_gain_reduction_of(const T& dsp) {
   }
 }
 
+/** Whether the DSP reports its read-only parameters: the native wrappers'
+ *  HasReadout (see ParamInfo::readOnly), here because this file does not
+ *  include them. */
+template <typename T, typename = void>
+struct SonoreHasReadout : std::false_type {};
+/** The match for SonoreHasReadout: T declares `readout(int) const`. */
+template <typename T>
+struct SonoreHasReadout<T, std::void_t<decltype(std::declval<const T&>().readout(0))>>
+    : std::true_type {};
+
+/** The DSP's own number for parameter `index`. This file does not see the
+ *  parameter table, so which are read-only, and their ranges, are the page's
+ *  to know; a NaN or an infinity is not a reading and reads 0. */
+template <typename T>
+static float sonore_readout_of(const T& dsp, int index) {
+  if constexpr (SonoreHasReadout<T>::value) {
+    if (index < 0 || index >= SONORE_NUM_PARAMS) return 0.0f;
+    const float value = (float) dsp.readout(index);
+    return (value > -3.0e38f && value < 3.0e38f) ? value : 0.0f;
+  } else {
+    (void) dsp;
+    (void) index;
+    return 0.0f;
+  }
+}
+
 // Turn a host's inlet into sonore_midi_events. Shared by the instrument and
 // the context paths; consuming it (count -> 0) means a stale block can't replay.
 // The inlet is a parameter, not the module's: in a pooled module each handle
@@ -487,6 +513,11 @@ int sonore_latency() { return sonore_latency_of(sonore_dsp_instance); }
  *  can always link it. */
 float sonore_gain_reduction() { return sonore_gain_reduction_of(sonore_dsp_instance); }
 
+/** What the DSP reports for read-only parameter `index`, in its own units, as
+ *  of the last processed block. 0 for a DSP that declares no readout(), and
+ *  exported unconditionally, like the gain reduction. */
+float sonore_readout(int index) { return sonore_readout_of(sonore_dsp_instance, index); }
+
 /** 1 = this build consumes MIDI (an instrument/midi-aware effect). A context
  *  DSP reads MIDI through ctx.midi, so it counts too -- without a descriptor
  *  here the preview cannot tell a context instrument from a context effect, and
@@ -673,6 +704,12 @@ int sonore_latency_at(int h) {
 float sonore_gain_reduction_at(int h) {
   if (!sonore_handle_ok(h)) return 0.0f;
   return sonore_gain_reduction_of(sonore_dsp_at(h));
+}
+
+/** One pooled instance's reading for parameter `index`. */
+float sonore_readout_at(int h, int index) {
+  if (!sonore_handle_ok(h)) return 0.0f;
+  return sonore_readout_of(sonore_dsp_at(h), index);
 }
 
 void sonore_midi_count_at(int h, int n) {

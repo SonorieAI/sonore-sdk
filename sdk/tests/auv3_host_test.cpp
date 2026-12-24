@@ -18,6 +18,8 @@ struct SonoreDsp {
   int note = -1;
   bool keyed = false;
   float key[2] = {};
+  float reading = 0.0f;
+  float readout(int) const { return reading; }
   void prepare(const sonore::ProcessSpec&) {
     ++prepares;
     room = std::vector<float>(4096 + (size_t) (prepares % 7) * 512, 0.0f);
@@ -41,9 +43,10 @@ struct SonoreDsp {
   }
 };
 
-#define SONORE_NUM_PARAMS 2
+#define SONORE_NUM_PARAMS 3
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
-    {"gain", "Gain", "", 0.0f, 4.0f, 2.0f, 0}, {"on", "On", "", 0.0f, 1.0f, 1.0f, 2}};
+    {"gain", "Gain", "", 0.0f, 4.0f, 2.0f, 0}, {"on", "On", "", 0.0f, 1.0f, 1.0f, 2},
+    {"level", "Level", "dB", 0.0f, 60.0f, 3.0f, 0, nullptr, nullptr, 0, false, false, true}};
 static const sonore::AuxBusInfo kAuxOutputs[] = {{"Dry", 2}};
 static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
@@ -175,6 +178,16 @@ int main() {
   check(host.render(main, at) == noErr && main.all(0.5f) && host.render(dry, at, 1) == noErr && dry.all(0.25f),
         "the main output, and then the other");
   at += kFrames;
+
+  id level = auv3::send<id>(auv3::send<id>(host.unit, "parameterTree"), "parameterWithAddress:", (uint64_t) 2);
+  host.dsp().reading = 12.0f;
+  host.render(main, at);
+  at += kFrames;
+  check(level && auv3::send<float>(level, "value") == 12.0f, "a value the plugin owns is what the DSP says");
+  auv3::send<void>(level, "setValue:", 40.0f);
+  host.render(main, at);
+  at += kFrames;
+  check(auv3::send<float>(level, "value") == 12.0f, "and a host that writes to it changes nothing");
   void* midi = auv3::send<void*>(host.unit, "scheduleMIDIEventBlock");
   const uint8_t noteOn[3] = {0x90, 61, 100};
   if (midi) auv3::callBlock<void>(midi, kImmediate, (uint8_t) 0, (long) 3, (const uint8_t*) noteOn);

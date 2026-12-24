@@ -760,6 +760,67 @@ int main(int argc, char** argv) {
     break;
   }
 
+  // ── A value the plugin owns ───────────────────────────────────────────────
+  //
+  // The ducker says how far it is ducking, in a read-only parameter. The same
+  // readout() reaches a host as an output event in CLAP, as an output parameter
+  // change in VST3 and as an output port in LV2, and has to arrive as the same
+  // number from all three -- the one measured on the audio, not just a number.
+  for (const char* format : {"CLAP", "VST3", "LV2"}) {
+    for (const auto& description : found) {
+      if (description.format != format || description.name.find("Ducker") == std::string::npos) continue;
+      auto plugin = sonore::host::loadPlugin(description);
+      if (!plugin || !plugin->setBusActive(true, 1, true) || !plugin->prepare(48000.0, 256, 2)) {
+        check(false, "the ducker prepares with its key");
+        break;
+      }
+      std::printf("  ---- %s ----\n", format);
+      int reading = -1;
+      for (int i = 0; i < plugin->numParameters(); ++i)
+        if (plugin->parameter(i).name == "Reduction") reading = i;
+      check(reading >= 0 && plugin->parameter(reading).readOnly, "a reading is there, and is read-only");
+      if (reading < 0) break;
+
+      // A steady level either side, so the block's deepest is also its average.
+      std::vector<float> l(256), r(256), k(256);
+      float *channels[2] = {l.data(), r.data()}, *keys[1] = {k.data()};
+      double level = 0.0;
+      std::vector<sonore::host::ParamEdit> edits;
+      const auto duck = [&](float key) {
+        for (int b = 0; b < 200; ++b) {
+          for (size_t i = 0; i < 256; ++i) l[i] = r[i] = 0.5f, k[i] = key;
+          sonore::AudioBlock<float> io(channels, 2, 256), side(keys, 1, 256);
+          plugin->feedBus(1, side);
+          plugin->process(io);
+        }
+        level = std::fabs((double) l[255]);
+        plugin->drainParameterEdits(edits); // which is when a VST3's controller hears
+        return plugin->parameterValue(reading);
+      };
+      check(std::fabs(duck(0.0f)) < 1e-6, "with no key it reads nothing");
+      const double quiet = level;
+      edits.clear();
+      const double reads = duck(0.2f);
+      const double measured = 20.0 * std::log10(quiet / level);
+      char line[120];
+      std::snprintf(line, sizeof(line), "with one it reads %.2f dB, and the audio is %.2f dB down", reads,
+                    measured);
+      check(measured > 1.0 && std::fabs(reads - measured) < 0.1, line);
+      bool taken = false;
+      for (const auto& e : edits) taken = taken || e.index == reading;
+      check(!taken, "it moved without looking like somebody's edit");
+      check(!plugin->setParameterValue(reading, 30.0) && plugin->parameterValue(reading) == reads,
+            "and cannot be set");
+
+      // Two saves of one untouched plugin, with the meter somewhere else.
+      std::vector<uint8_t> loud, still;
+      check(plugin->saveState(loud), "it saves while reading something");
+      duck(0.0f);
+      check(plugin->saveState(still) && loud == still, "and the reading is not part of the session");
+      break;
+    }
+  }
+
   // ── An LV2 plugin's state survives the order a host restores in ─────────
   //
   // A session restores state and THEN prepares, and LV2 fixes the rate at
@@ -2028,8 +2089,10 @@ int main(int argc, char** argv) {
       }
       // The layout: a count of ports, their floats, then a count of
       // properties. Anything past that is the extension having stored
-      // something.
-      const size_t portBytes = 4 + (size_t) plugin->numParameters() * sizeof(float) + 4;
+      // something. Only the ports that are set: a meter is not state.
+      size_t settable = 0;
+      for (int i = 0; i < plugin->numParameters(); ++i) settable += plugin->parameter(i).readOnly ? 0 : 1;
+      const size_t portBytes = 4 + settable * sizeof(float) + 4;
       if (saved.size() > portBytes) ++withExtension;
 
       if (roundTripped) continue; // one full round trip is enough

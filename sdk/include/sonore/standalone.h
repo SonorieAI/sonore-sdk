@@ -573,6 +573,7 @@ inline void processBlock(App& app, float* left, float* right, uint32_t frames,
   runDspStandalone(inst->dsp, block, inst->paramsBlock, inst->midi, app.midiSink,
                    (double) app.framesElapsed / app.sampleRate, app.sampleRate,
                    kDesc.supportsMpe ? &inst->mpe : nullptr, &app.scratch, inst->offline);
+  clapwrap::publishReadouts(inst); // the window is the only one looking
 #if defined(SONORE_LICENSED_BUILD)
   // The plugin formats are degraded in clapwrap::runDspCtx, which this host
   // does not go through: an unactivated standalone, and every file its

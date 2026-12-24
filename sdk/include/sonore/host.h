@@ -564,6 +564,12 @@ struct HostedParam {
   double maxValue = 1.0;     ///< The highest PLAIN value.
   double defaultValue = 0.0; ///< The PLAIN value the plugin starts at.
   bool stepped = false; ///< True for a parameter that takes whole steps only: a switch, a choice.
+  /** A meter: the plugin moves it and nobody else can. Read it with
+   *  parameterValue(). It is never reported by drainParameterEdits(), which
+   *  would have it recorded as if somebody had turned it -- but that call is
+   *  where a VST3's own controller is handed the newest reading, so a host
+   *  that draws meters drains first, as it does on every tick anyway. */
+  bool readOnly = false;
 };
 
 /** A parameter's position, given the plugin's id for it.
@@ -1489,7 +1495,7 @@ public:
    *  CLAP delivers parameters as events is to avoid one. Nothing here
    *  allocates, so this is safe to call from the audio thread too. */
   bool setParameterValue(int index, double value) override {
-    if (index < 0 || index >= numParameters()) return false;
+    if (index < 0 || index >= numParameters() || params_[(size_t) index].readOnly) return false;
     // From ANY thread, while the plugin processes: process() takes what is
     // waiting at the start of the block. It was a vector, cleared at the END of
     // the block, so a change pushed from the UI while the plugin was inside
@@ -2081,6 +2087,9 @@ private:
       edit.index = self->indexOfParamId(e->param_id);
       edit.value = e->value;
       if (edit.index < 0) return false; // a parameter this host never saw
+      // A meter moves in every block. Nobody turned it, and it would crowd the
+      // edits somebody did make out of the queue.
+      if (self->params_[(size_t) edit.index].readOnly) return true;
       return self->edits_.push(edit);   // false when full: bounded, never grown
     }
     if (header->type == CLAP_EVENT_PARAM_GESTURE_BEGIN ||
@@ -2577,6 +2586,7 @@ private:
         p.maxValue = info.max_value;
         p.defaultValue = info.default_value;
         p.stepped = (info.flags & CLAP_PARAM_IS_STEPPED) != 0;
+        p.readOnly = (info.flags & CLAP_PARAM_IS_READONLY) != 0;
         // Found by its FLAG. Which index carries the bypass is the plugin's
         // business, and looking for a parameter NAMED "Bypass" would find a
         // knob that merely happens to be called that.
@@ -4180,6 +4190,7 @@ public:
 
   bool setParameterValue(int index, double value) override {
     if (!controller_ || index < 0 || index >= numParameters()) return false;
+    if (params_[(size_t) index].readOnly) return false;
     const auto id = (Steinberg_Vst_ParamID) params_[(size_t) index].id;
     double norm = controller_->lpVtbl->plainParamToNormalized(controller_, id, value);
     norm = norm < 0.0 ? 0.0 : (norm > 1.0 ? 1.0 : norm);
@@ -4345,7 +4356,8 @@ public:
     // What the processor reported from its blocks. The controller is told
     // here, on its own thread, or a plugin whose DSP moves a value -- or
     // publishes a meter as a read-only parameter -- shows the old one in its
-    // own editor for ever; and the caller hears it as an edit like any other.
+    // own editor for ever; and the caller hears it as an edit like any other,
+    // unless it is a meter, which is nobody's edit.
     //
     // The newest value of each listed parameter, from its own mailbox. They
     // came through one queue of 1,024 before, and the NEWEST were the ones a
@@ -4359,6 +4371,7 @@ public:
         const double value = box.value.load(std::memory_order_acquire);
         const auto id = (Steinberg_Vst_ParamID) params_[i].id;
         controller_->lpVtbl->setParamNormalized(controller_, id, value);
+        if (params_[i].readOnly) continue;
         out.push_back({ParamEdit::Kind::kValue, (int) i,
                        controller_->lpVtbl->normalizedParamToPlain(controller_, id, value)});
       }
@@ -4787,6 +4800,7 @@ inline void Vst3Plugin::readCapabilities() {
     p.defaultValue = controller_->lpVtbl->normalizedParamToPlain(controller_, info.id,
                                                                  info.defaultNormalizedValue);
     p.stepped = info.stepCount > 0;
+    p.readOnly = (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly) != 0;
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsBypass)
       bypassParam_ = (int) params_.size();
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsProgramChange)
@@ -5704,12 +5718,15 @@ public:
 
   double parameterValue(int index) const override {
     if (index < 0 || index >= numParameters()) return 0.0;
-    return wanted_[(size_t) params_[(size_t) index].id].load(std::memory_order_relaxed);
+    const HostedParam& p = params_[(size_t) index];
+    // A meter as the last block left it, from the copy the interface reads.
+    return (p.readOnly ? reported_ : wanted_)[(size_t) p.id].load(std::memory_order_relaxed);
   }
 
   bool setParameterValue(int index, double value) override {
     if (index < 0 || index >= numParameters()) return false;
     const HostedParam& p = params_[(size_t) index];
+    if (p.readOnly) return false;
     if (value != value) return false; // clamping keeps it, and the plugin would read it
     double clamped = value < p.minValue ? p.minValue : (value > p.maxValue ? p.maxValue : value);
     if (p.stepped) clamped = std::floor(clamped + 0.5); // there is nothing between two choices
@@ -6317,6 +6334,7 @@ private:
   LV2_Handle handle_ = nullptr;
   PluginDescription desc_;
   std::vector<HostedParam> params_;
+  size_t settable_ = 0; // of params_, the first so many: the rest are meters
   ParamIdIndex paramIndex_;
   std::vector<Lv2Port> ports_;
   std::map<std::string, LV2_URID> urids_;
@@ -7070,8 +7088,9 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
   // Ports first, then the extension's properties. Length-prefixed rather than
   // terminated, because a stored value is arbitrary bytes and any terminator
   // would eventually appear inside one.
-  detail::appendU32(out, (uint32_t) params_.size());
-  for (const HostedParam& p : params_) {
+  detail::appendU32(out, (uint32_t) settable_); // a meter is not state
+  for (size_t i = 0; i < settable_; ++i) {
+    const HostedParam& p = params_[i];
     const float v = wanted_[(size_t) p.id].load(std::memory_order_relaxed);
     const auto* bytes = reinterpret_cast<const uint8_t*>(&v);
     out.insert(out.end(), bytes, bytes + sizeof(float));
@@ -7115,7 +7134,7 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
   size_t pos = 0;
   uint32_t count = 0;
   if (!detail::readU32(data, size, &pos, &count)) return false;
-  if (count != params_.size()) return false; // a blob for a different plugin
+  if (count != settable_) return false; // a blob for a different plugin
   std::vector<float> values(count);
   for (uint32_t i = 0; i < count; ++i) {
     if (pos + sizeof(float) > size) return false;
@@ -7475,6 +7494,22 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       hp.stepped = p.stepped;
       hosted->params_.push_back(hp);
     }
+  }
+  hosted->settable_ = hosted->params_.size();
+  // Its output controls -- a gain reduction, a tuner -- are parameters too:
+  // the read-only kind. After the ones that can be set, whose places a saved
+  // state goes by. Not the latency, which latencySamples() answers.
+  for (const Lv2Port& p : hosted->ports_) {
+    if (!p.isControl || !p.isOutput || p.isInput || p.index == latencyPort) continue;
+    HostedParam hp;
+    hp.id = (uint32_t) p.index;
+    hp.name = p.name.empty() ? p.symbol : p.name;
+    hp.minValue = p.minValue;
+    hp.maxValue = p.maxValue;
+    hp.defaultValue = p.defaultValue;
+    hp.stepped = p.stepped;
+    hp.readOnly = true;
+    hosted->params_.push_back(hp);
   }
   hosted->paramIndex_.build(hosted->params_);
 

@@ -347,7 +347,7 @@ public:
 
   Effect() {
     for (int i = 0; i < SONORE_NUM_PARAMS && i < kDesc.numParams; ++i)
-      shared.params[i] = kDesc.params[i].defaultValue;
+      readingShown[i] = shared.params[i] = kDesc.params[i].defaultValue;
     // A preset loaded from the editor reaches the host through this object's
     // parameters, not through a clap host -- the shared instance has none.
     shared.formatContext = this;
@@ -470,7 +470,7 @@ public:
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
       const ParamInfo& p = kDesc.params[i];
       AAX_CEffectParameters::UpdateParameterNormalizedValue(
-          paramId(i), toNormalisedValue(p, (float) shared.params[i]), AAX_eUpdateSource_Chunk);
+          paramId(i), toNormalisedValue(p, clapwrap::shownValue(shared, i)), AAX_eUpdateSource_Chunk);
     }
     ++mNumPlugInChanges;
   }
@@ -567,6 +567,16 @@ public:
     // the session is offered for saving.
     if (stateDirtyPending.exchange(false, std::memory_order_acq_rel)) ++mNumPlugInChanges;
     clapwrap::reportOutputGuard(&shared);
+    // The readings that moved, as current values and not edits (see
+    // syncHostParams).
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+      if (!clapwrap::isReadout(i)) continue;
+      const float reading = clapwrap::shownValue(shared, i);
+      if (readingShown[i] == reading) continue;
+      readingShown[i] = reading;
+      AAX_CEffectParameters::UpdateParameterNormalizedValue(
+          paramId(i), toNormalisedValue(kDesc.params[i], reading), AAX_eUpdateSource_Chunk);
+    }
     return AAX_CEffectParameters::TimerWakeup();
   }
 
@@ -826,6 +836,7 @@ private:
     if (clapwrap::WantsTransport<SonoreDsp>::value)
       clapwrap::sendTransport(shared.dsp, readTransport());
     clapwrap::runDspCtx(shared.dsp, pc, shared.paramsBlock, clapwrap::demoClockOf(shared));
+    clapwrap::publishReadouts(&shared); // the host is told from TimerWakeup
 
     // MIDI the DSP emitted, to Pro Tools' output node at its offsets.
     if (kDesc.producesMidi && ctx->midiOut) {
@@ -868,6 +879,7 @@ private:
 
   std::atomic<bool> prepared{false};
   std::atomic<bool> stateDirtyPending{false};
+  float readingShown[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{}; // [main thread] to the host
   // Assumed connected until Pro Tools says otherwise: it announces a key
   // input being disconnected, and an index into the inputs is only given
   // while there is one.

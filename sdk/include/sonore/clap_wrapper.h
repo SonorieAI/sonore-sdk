@@ -1002,6 +1002,14 @@ struct Instance {
    *  preset loaded on the main thread while audio runs. */
   std::atomic<uint32_t> paramsSeq{0};
   bool paramsSnapped = false; // paramsBlock has been filled at least once
+  /** What the DSP last reported for each parameter it owns (see HasReadout),
+   *  kept apart from `params`: a meter that moves is not a setting that
+   *  changed, for a session, a preset or an undo step. */
+  SharedParam readings[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+  std::atomic<bool> readingsTaken{false};
+  /** [audio-thread] What the host has been told of them. */
+  float readingTold[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+  bool readingKnown[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   MidiBuffer midi;
   /** Which key and channel each recent note_id was played on, so a note-off,
    *  a choke, an expression or a modulation that names only the id reaches
@@ -1263,6 +1271,84 @@ struct Instance {
   void* formatContext = nullptr;
 };
 
+// ── Readouts ─────────────────────────────────────────────────────────────────
+//
+// A read-only parameter is a value the DSP owns: a gain reduction, a detected
+// pitch. The flag told a host not to write it and gave the DSP no way to say
+// what it was, so every one of them sat at its default for ever. See
+// ParamInfo::readOnly.
+
+/** Whether T reports its read-only parameters: true when it declares
+ *
+ *      float readout(int index) const { return index == kReduction ? gr : 0.0f; }
+ *
+ *  Asked for each read-only parameter after every block, on the audio thread.
+ *  Without the const it is not seen, which a static_assert below reports. */
+template <typename T, typename = void>
+struct HasReadout : std::false_type {};
+/** The match for HasReadout: T declares `readout(int) const`. */
+template <typename T>
+struct HasReadout<T, std::void_t<decltype(std::declval<const T&>().readout(0))>> : std::true_type {};
+
+/** The DSP's reading for parameter `index`, 0 when it declares none. */
+template <typename T>
+inline float dspReadout(const T& dsp, int index) {
+  if constexpr (HasReadout<T>::value) {
+    return (float) dsp.readout(index);
+  } else {
+    (void) dsp;
+    (void) index;
+    return 0.0f;
+  }
+}
+
+/** Is parameter `index` the DSP's to move? Both halves: a plugin that sets the
+ *  flag and declares no readout() keeps the behaviour it always had. */
+inline bool isReadout(int index) {
+  return HasReadout<SonoreDsp>::value && index >= 0 && index < SONORE_NUM_PARAMS &&
+         index < kDesc.numParams && kDesc.params[index].readOnly;
+}
+
+/** [any thread] What parameter `index` SHOWS, to a host, a page or the native
+ *  editor: the DSP's reading for one it owns, the setting for any other. */
+inline float shownValue(const Instance& inst, int index) {
+  if (!isReadout(index)) return inst.params[index];
+  return inst.readingsTaken.load(std::memory_order_acquire) ? (float) inst.readings[index]
+                                                            : kDesc.params[index].defaultValue;
+}
+
+/** [any thread] What parameter `index` is SET to, for the DSP, a session and a
+ *  preset. One the DSP owns is not set to anything: always its default,
+ *  whatever a host wrote -- a VST3 host hands a reading back through
+ *  setParamNormalized -- so an untouched project saves the same bytes twice. */
+inline float settingOf(const Instance& inst, int index) {
+  return isReadout(index) ? kDesc.params[index].defaultValue : (float) inst.params[index];
+}
+
+/** [audio-thread] After the DSP has run: take its readings, and hand the ones
+ *  that moved to `tell(index, value)`. False from `tell` means the host did
+ *  not take it, and it is offered again next block. */
+template <typename Tell>
+inline void publishReadouts(Instance* inst, Tell&& tell) {
+  if (!HasReadout<SonoreDsp>::value) return;
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    if (!isReadout(i)) continue;
+    // The clamp a host's value goes through: a NaN is not a reading either.
+    const float value = clampToRange(kDesc.params[i], dspReadout(inst->dsp, i));
+    inst->readings[i] = value;
+    if (inst->readingKnown[i] && inst->readingTold[i] == value) continue;
+    if (!tell(i, value)) continue;
+    inst->readingTold[i] = value;
+    inst->readingKnown[i] = true;
+  }
+  inst->readingsTaken.store(true, std::memory_order_release);
+}
+
+/** The same for a format whose host comes and reads the value. */
+inline void publishReadouts(Instance* inst) {
+  publishReadouts(inst, [](int, float) { return true; });
+}
+
 /** [audio-thread] Copy the shared parameters into the block's own array.
  *  One relaxed load per parameter, once per block; the DSP then reads plain
  *  floats that cannot move under it for the rest of the call.
@@ -1276,7 +1362,7 @@ struct Instance {
 inline void snapshotParams(Instance* inst) {
   const uint32_t before = inst->paramsSeq.load(std::memory_order_acquire);
   float fresh[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) fresh[i] = inst->params[i];
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) fresh[i] = settingOf(*inst, i);
   std::atomic_thread_fence(std::memory_order_acquire);
   const uint32_t after = inst->paramsSeq.load(std::memory_order_relaxed);
   if (((before & 1u) != 0 || before != after) && inst->paramsSnapped) return;
@@ -1293,7 +1379,7 @@ inline void snapshotParams(Instance* inst) {
  *  is, on the main thread, where a state load cannot be half-way through. */
 inline void primeParamsBlock(Instance* inst) {
   if (inst->paramsSnapped) return;
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->paramsBlock[i] = inst->params[i];
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->paramsBlock[i] = settingOf(*inst, i);
   inst->paramsSnapped = true;
 }
 
@@ -1409,7 +1495,7 @@ inline bool paramsGetValue(const clap_plugin_t* plugin, clap_id id, double* out)
     return true;
   }
   if (id >= (uint32_t) SONORE_NUM_PARAMS) return false;
-  *out = (double) self(plugin)->params[id];
+  *out = (double) shownValue(*self(plugin), (int) id);
   return true;
 }
 
@@ -2557,7 +2643,7 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
 template <typename Put>
 inline bool saveStateBody(const Instance* inst, Put&& put) {
   float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = inst->params[i];
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = settingOf(*inst, i);
   StateBag bag;
   saveDspState(inst->dsp, bag);
   std::vector<uint8_t> bagBytes;
@@ -2849,7 +2935,7 @@ inline uint64_t presetSoundHash(const Instance* inst, int numParams) {
     for (size_t i = 0; i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
   };
   for (int i = 0; i < SONORE_NUM_PARAMS && i < numParams; ++i) {
-    const float v = inst->params[i];
+    const float v = settingOf(*inst, i);
     mix(&v, sizeof(v));
   }
   StateBag bag;
@@ -3282,6 +3368,10 @@ template <typename T, typename = void>
 struct AnyGainReduction : std::false_type {};
 template <typename T>
 struct AnyGainReduction<T, std::void_t<decltype(std::declval<T&>().gainReduction())>> : std::true_type {};
+template <typename T, typename = void>
+struct AnyReadout : std::false_type {};
+template <typename T>
+struct AnyReadout<T, std::void_t<decltype(std::declval<T&>().readout(0))>> : std::true_type {};
 } // namespace hookdetail
 static_assert(HasLatency<SonoreDsp>::value || !hookdetail::AnyLatency<SonoreDsp>::value,
               "SonoreDsp::latencySamples() must be const -- `int latencySamples() const` -- or no "
@@ -3295,6 +3385,9 @@ static_assert(HasStateBag<SonoreDsp>::value || !hookdetail::AnySaveState<SonoreD
 static_assert(HasGainReduction<SonoreDsp>::value || !hookdetail::AnyGainReduction<SonoreDsp>::value,
               "SonoreDsp::gainReduction() must be const -- `float gainReduction() const` -- or no "
               "wrapper sees it and the meter reads no reduction");
+static_assert(HasReadout<SonoreDsp>::value || !hookdetail::AnyReadout<SonoreDsp>::value,
+              "SonoreDsp::readout() must be const -- `float readout(int index) const` -- or no "
+              "wrapper sees it and every read-only parameter stays at its default");
 
 template <typename T>
 inline uint32_t dspTail(const T& dsp) {
@@ -3584,6 +3677,26 @@ inline void finishProcess(Instance* inst, const clap_process_t* process, uint32_
       if (slot.released) slot.id = -1;
     }
   }
+
+  // The readings this block ended on, last in the list because they are last in
+  // time. Marked not to be recorded: a meter that moved is nobody's edit, and a
+  // host that wrote it down would play a gain reduction back at the plugin.
+  publishReadouts(inst, [process, frames](int index, float value) {
+    if (!process->out_events) return false;
+    clap_event_param_value_t ev{};
+    ev.header.size = sizeof(ev);
+    ev.header.time = frames - 1;
+    ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    ev.header.type = CLAP_EVENT_PARAM_VALUE;
+    ev.header.flags = CLAP_EVENT_DONT_RECORD;
+    ev.param_id = (clap_id) index;
+    ev.note_id = -1;
+    ev.port_index = -1;
+    ev.channel = -1;
+    ev.key = -1;
+    ev.value = value;
+    return process->out_events->try_push(process->out_events, &ev.header);
+  });
 
   // The latency may have moved this block. A plugin cannot announce that from
   // here -- it asks to be restarted, which is thread-safe and therefore legal
@@ -4266,7 +4379,7 @@ inline const std::string& uiHtml() {
 inline std::string bridgeScriptFor(const Instance& inst) {
   std::vector<float> now(kDesc.numParams > 0 ? (size_t) kDesc.numParams : 0u);
   for (int i = 0; i < kDesc.numParams; ++i)
-    now[(size_t) i] = i < SONORE_NUM_PARAMS ? (float) inst.params[i] : kDesc.params[i].defaultValue;
+    now[(size_t) i] = i < SONORE_NUM_PARAMS ? shownValue(inst, i) : kDesc.params[i].defaultValue;
   return bridgeScript(kDesc, now.empty() ? nullptr : now.data());
 }
 
@@ -4311,7 +4424,7 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
   gfx::EditorHost host;
   host.getParameter = [inst](int index) -> float {
     if (index < 0 || index >= SONORE_NUM_PARAMS) return 0.0f;
-    return inst->params[index];
+    return shownValue(*inst, index);
   };
   // uiMayWrite bounds by kDesc.numParams; params[] and uiEcho[] are sized
   // SONORE_NUM_PARAMS, and a release build loads a descriptor where the two
@@ -4452,12 +4565,13 @@ inline bool guiGetPreferredApi(const clap_plugin_t*, const char** api, bool* isF
 inline std::string uiTickScript(Instance& inst) {
   std::string js;
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
-    if (inst.uiEchoValid && inst.uiEcho[i] == inst.params[i]) continue;
-    inst.uiEcho[i] = inst.params[i];
+    const float shown = shownValue(inst, i);
+    if (inst.uiEchoValid && inst.uiEcho[i] == shown) continue;
+    inst.uiEcho[i] = shown;
     // jsNumber, not %g: hosts call setlocale(), and a locale that prints
     // "0,5" turns this call into a JS syntax error (see gui.h).
     char value[40], call[96];
-    jsNumber(value, sizeof(value), (double) inst.params[i]);
+    jsNumber(value, sizeof(value), (double) shown);
     std::snprintf(call, sizeof(call), "window.sonore.__update(%d,%s);", i, value);
     js += call;
   }

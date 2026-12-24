@@ -348,11 +348,12 @@ void setTransport(const sonore::TransportInfo& t);
 The rest of the optional hooks work the same way: declare one and the
 wrappers find it at compile time; leave it out and nothing is paid. The
 `const` matters -- the wrappers look for these on a const DSP, and a
-non-const `latencySamples()`, `tailSamples()`, `saveState()` or
+non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 `gainReduction()` is a compile error that says so.
 
 | Declare | and |
 | --- | --- |
+| `float readout(int index) const` | what a parameter marked `readOnly` shows: asked after every block, in its own units. Hosts and the editor follow it, nobody can write to it, and no session or preset keeps it. The ducker example has one |
 | `int latencySamples() const` | the host is told the delay, and told again when it changes |
 | `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render; `INT_MAX` for one that never ends |
 | `float gainReduction() const` | the page's `sonore.gr` / `onGR(cb)` shows it, in positive dB: forward a dynamics class's own (`return comp.gainReduction();`) and a gain-reduction meter has something to read |

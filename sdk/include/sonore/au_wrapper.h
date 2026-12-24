@@ -617,7 +617,7 @@ inline OSStatus getParameter(void* self, AudioUnitParameterID id, AudioUnitScope
   auto* unit = unitOf(self);
   if (scope != kAudioUnitScope_Global || element != 0 || !value) return kAudioUnitErr_InvalidScope;
   if (id >= (AudioUnitParameterID) SONORE_NUM_PARAMS) return kAudioUnitErr_InvalidParameter;
-  *value = unit->shared.params[id];
+  *value = clapwrap::shownValue(unit->shared, (int) id);
   return noErr;
 }
 
@@ -1135,7 +1135,9 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       // AU has one flag where CLAP and VST3 have two: writable or not.
       //
       //   readOnly     maps exactly -- drop IsWritable and the host displays
-      //                the value without offering to set it.
+      //                the value without offering to set it, and MeterReadOnly
+      //                has it read again as it draws, which is how a reading
+      //                moves in a format whose hosts come and ask.
       //   automatable  has no equivalent. AU hosts automate anything
       //                writable, so a parameter that says it should not be
       //                automated stays writable and is automated anyway.
@@ -1143,7 +1145,7 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       //                could no longer change it either.
       //   hidden       has no equivalent either; AU's parameter list is the
       //                whole list.
-      if (!p.readOnly) info->flags |= kAudioUnitParameterFlag_IsWritable;
+      info->flags |= p.readOnly ? kAudioUnitParameterFlag_MeterReadOnly : kAudioUnitParameterFlag_IsWritable;
       // Every value has text, from ParameterStringFromValue: the same text
       // the other formats show.
       info->flags |= kAudioUnitParameterFlag_ValuesHaveStrings;
@@ -1186,7 +1188,8 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
         return kAudioUnitErr_InvalidParameter;
       // No value given means the current one.
       const float value =
-          request->inValue ? (float) *request->inValue : (float) unit->shared.params[request->inParamID];
+          request->inValue ? (float) *request->inValue
+                           : clapwrap::shownValue(unit->shared, (int) request->inParamID);
       char text[96];
       formatParamValue(kDesc.params[request->inParamID], value, text, sizeof(text));
       request->outString = newString(text);
@@ -2199,6 +2202,7 @@ inline OSStatus renderMain(Unit* unit, const AudioTimeStamp* timestamp, UInt32 f
   if (clapwrap::WantsTransport<SonoreDsp>::value)
     clapwrap::sendTransport(unit->shared.dsp, readHostTransport(unit));
   clapwrap::runDspCtx(unit->shared.dsp, ctx, unit->shared.paramsBlock, clapwrap::demoClockOf(unit->shared));
+  clapwrap::publishReadouts(&unit->shared); // AU hosts read a meter when they draw it
 
   // AU delivers emitted MIDI through a host callback taking a CoreMIDI packet
   // list. MIDIPacketList declares one packet and expects the caller to

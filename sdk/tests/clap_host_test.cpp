@@ -339,7 +339,12 @@ static bool paramTryPush(const clap_output_events_t*, const clap_event_header_t*
   return true;
 }
 
+/** Every parameter value pushed. */
+static std::vector<clap_event_param_value_t> g_emittedValues;
+
 static bool outTryPush(const clap_output_events_t*, const clap_event_header_t* h) {
+  if (h && h->type == CLAP_EVENT_PARAM_VALUE && h->space_id == CLAP_CORE_EVENT_SPACE_ID)
+    g_emittedValues.push_back(*reinterpret_cast<const clap_event_param_value_t*>(h));
   if (h && h->type == CLAP_EVENT_NOTE_END && h->space_id == CLAP_CORE_EVENT_SPACE_ID) {
     g_noteEnds.push_back(*reinterpret_cast<const clap_event_note_t*>(h));
   } else if (h && h->type == CLAP_EVENT_MIDI && h->space_id == CLAP_CORE_EVENT_SPACE_ID) {
@@ -1198,6 +1203,7 @@ int main(int argc, char** argv) {
     params->get_info(plugin, i, &info);
     double v = 0.0;
     params->get_value(plugin, info.id, &v);
+    if (info.flags & CLAP_PARAM_IS_READONLY) continue; // not a host's to move
     if (std::fabs(v - info.max_value) > 1e-4) tookMax = false;
   }
   check(tookMax, "parameter events land on the plugin's state");
@@ -2859,6 +2865,54 @@ int main(int argc, char** argv) {
     check(quietKey.energy > 0.0, "with a silent key the main signal passes");
     check(hotKey.energy < quietKey.energy * 0.5,
           "a hot key ducks the main signal (the sidechain reaches the DSP)");
+
+    // ── And it says by how much ───────────────────────────────────
+    //
+    // A read-only parameter is the plugin's to move. The host is told when it
+    // does, is told not to record it, and gets nowhere by writing to it.
+    clap_param_info_t reading{};
+    for (uint32_t i = 0; i < nParams; ++i) {
+      clap_param_info_t info{};
+      if (params->get_info(plugin, i, &info) && (info.flags & CLAP_PARAM_IS_READONLY)) reading = info;
+    }
+    check(reading.name[0] != 0 && !(reading.flags & CLAP_PARAM_IS_AUTOMATABLE),
+          "the ducker publishes a read-only parameter, which cannot be automated");
+    // The key is silent again: let go, with the shortest release rather than
+    // the longest, which is where the automation above left it.
+    events.storage.clear();
+    for (uint32_t i = 0; i < nParams; ++i) {
+      clap_param_info_t info{};
+      if (params->get_info(plugin, i, &info) && std::strcmp(info.name, "Release") == 0)
+        events.addParam(info.id, info.min_value, 0);
+    }
+    run(200, false);
+    events.storage.clear();
+    g_emittedValues.clear();
+    run(4, false);
+    check(g_emittedValues.empty(), "a reading that stands still is not repeated");
+    for (uint32_t i = 0; i < blockSize; ++i) scL[i] = scR[i] = 0.9f;
+    run(20, false);
+    std::fill(scL.begin(), scL.end(), 0.0f);
+    std::fill(scR.begin(), scR.end(), 0.0f);
+    bool wellMade = !g_emittedValues.empty();
+    for (const auto& e : g_emittedValues)
+      wellMade = wellMade && e.param_id == reading.id && e.header.time < blockSize &&
+                 (e.header.flags & CLAP_EVENT_DONT_RECORD) && !(e.header.flags & CLAP_EVENT_IS_LIVE) &&
+                 e.value >= reading.min_value && e.value <= reading.max_value;
+    check(wellMade, "one that moves is sent, in range, marked not to be recorded");
+    double now = -1.0;
+    params->get_value(plugin, reading.id, &now);
+    check(!g_emittedValues.empty() && now == g_emittedValues.back().value && now > 3.0,
+          "and asking gives the value last sent");
+
+    events.addParam(reading.id, 33.0, 0);
+    clap_output_events_t sink{};
+    sink.try_push = outTryPush;
+    params->flush(plugin, events.events(), &sink); // no block runs, so nothing hides a write
+    events.storage.clear();
+    double after = -1.0;
+    params->get_value(plugin, reading.id, &after);
+    check(after == now, "a host that writes to it changes nothing");
   }
 
   // ── State round-trip ──────────────────────────────────────────────────────
@@ -3564,8 +3618,9 @@ int main(int argc, char** argv) {
       params->get_info(plugin, nParamsNow - 1, &last);
       double lastValue = 0.0;
       params->get_value(plugin, last.id, &lastValue);
-      checkNear(lastValue, last.default_value, 1e-3,
-                "…and the one it never heard of sits at its default");
+      if (!(last.flags & CLAP_PARAM_IS_READONLY)) // which no session sets
+        checkNear(lastValue, last.default_value, 1e-3,
+                  "…and the one it never heard of sits at its default");
     }
 
     // ── And from a plugin that had MORE ────────────────────────────────────

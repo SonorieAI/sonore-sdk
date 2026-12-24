@@ -1276,6 +1276,10 @@ int main(int argc, char** argv) {
     check(quietKey > 0.0, "with a silent key the main signal passes");
     check(hotKey < quietKey * 0.5,
           "a hot key ducks the main signal (the sidechain reaches the DSP)");
+    bool declared = false;
+    for (const PortInfo& p : ports)
+      if (p.symbol == "reduction") declared = p.control && p.output && !p.input;
+    check(declared, "a parameter the plugin owns is an OUTPUT control port");
   }
 
   // ── State round-trip through the declared interface ───────────────────────

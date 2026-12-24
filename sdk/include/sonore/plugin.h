@@ -191,9 +191,20 @@ struct ParamInfo {
    * never automatable regardless of the flag above, because there is nothing
    * to record.
    *
-   * Not every format has this. Where it does not, the flag degrades to an
-   * ordinary parameter rather than disappearing -- the value still reaches
-   * the host, it is just not protected from being written back.
+   * The DSP says what it is, by declaring
+   *
+   *     float readout(int index) const;
+   *
+   * which is asked for every read-only parameter after each block, on the
+   * audio thread, in the parameter's own units. Hosts and the plugin's own
+   * editor then show it as it moves, nothing a host, a page or a preset sends
+   * can change it, and a session or a preset does not keep it: it is a
+   * reading, not a setting, and process() is always handed its default. In LV2
+   * it is an OUTPUT control port, that format's word for the same thing.
+   *
+   * Without readout() the flag is only the label: the parameter stays at
+   * whatever it was last given, and LV2, which has no such label, shows an
+   * ordinary control.
    */
   bool readOnly = false;
 

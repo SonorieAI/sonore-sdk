@@ -167,6 +167,8 @@ Numerics
 
 #### Host-visible behaviour
 
+- Hosting: a plugin's meter is no longer reported by `drainParameterEdits()`, and `setParameterValue()` refuses one. A compressor's gain reduction arrived as an edit in every block, which a host would have recorded as automation. Read it with `parameterValue()`; a VST3's moves when the edits are drained, as before.
+- Audio Units: a read-only parameter is flagged `MeterReadOnly`, as AUv3's are, so a host reads it again as it draws.
 - Audio Units and AUv3: automation a host sends as a ramp is followed along its length, a block at a time. Every ramp was taken at its end value, so a fade over a bar was a jump at its first block. A project with such automation sounds as it was drawn.
 - Audio Units and AUv3: an on/off parameter with no unit and no names is a switch in the host's own controls (`kAudioUnitParameterUnit_Boolean`).
 - Audio Units: a factory preset number past the list is refused; the unit said it was on it and had loaded nothing. An input the unit does not have is refused too; its signal became the main one.
@@ -227,6 +229,8 @@ Numerics
 
 ### New
 
+- A plugin can say what its read-only parameters are: a DSP that declares `float readout(int index) const` is asked for each one after every block. CLAP hosts get an output event marked not to be recorded, VST3 hosts an output parameter change, LV2 hosts an output control port, AU, AUv3 and Pro Tools a value they read, the page and the native editor the same number, and the browser build `sonore_readout(index)`. Until now every such parameter sat at its default for ever. Nothing a host, a page or a preset sends moves it, and it is saved at its default. Without `readout()`, `readOnly` does what it did. The ducker reports its gain reduction this way, as its fifth parameter.
+- `HostedParam::readOnly` says which of a hosted plugin's parameters are meters, and an LV2 plugin's output controls are in the list too, after the ones that can be set.
 - The standalone application opens a plugin's own native editor (`createEditor`) under a bar whose Audio settings panel picks the output, the input, the test signal and the MIDI keyboard (`gfx/standalone_shell.h`, `StandaloneShell`). It showed a generated page of sliders instead. A plugin with a page, or with neither, still opens the webview, as does a build with a licence gate. On Linux the native window needs neither GTK nor WebKitGTK.
 - `BiquadT::setCoefficientsDouble()`: coefficients in double whatever the sample type, for a design worked out in double. `setCoefficients()` still takes them as `T`.
 - Interlaced (Adam7) PNGs are read.

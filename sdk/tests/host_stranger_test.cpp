@@ -332,7 +332,10 @@ int main(int argc, char** argv) {
       check(knobs == 1 && plugin->parameterValue(knob) == 0.25, "and the knob it turned itself, once");
     }
     if (description.format == "LV2") {
-      check(plugin->numParameters() == 2, "its meter is not a knob");
+      check(plugin->numParameters() == 3 && !plugin->parameter(0).readOnly && !plugin->parameter(1).readOnly &&
+                plugin->parameter(2).readOnly && !plugin->setParameterValue(2, 0.1) &&
+                plugin->parameterValue(2) > 0.0,
+            "its meter can be read, and is not a knob");
       check(!plugin->parameter(0).stepped && plugin->parameterText(0, -6.0) == "-6 dB" &&
                 plugin->parameter(1).stepped && plugin->parameterText(1, 1.0) == "Band",
             "its numbers are shown as what they mean");

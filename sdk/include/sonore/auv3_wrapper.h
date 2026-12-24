@@ -529,7 +529,7 @@ inline Value provideValue(void* block, id parameter) {
   Unit* unit = ::sonore::detail::blockCapture<Unit*, ValueProviderInvoke>(block);
   const uint32_t i = parameterIndex(parameter);
   if (!unit || !validIndex(i)) return 0.0f;
-  return unit->shared.params[i];
+  return clapwrap::shownValue(unit->shared, (int) i);
 }
 
 /** [any thread] The text a host shows: the same text every format shows. */
@@ -537,7 +537,7 @@ inline id stringFromValue(void* block, id parameter, const Value* value) {
   Unit* unit = ::sonore::detail::blockCapture<Unit*, StringFromValueInvoke>(block);
   const uint32_t i = parameterIndex(parameter);
   if (!unit || !validIndex(i)) return nil;
-  const float v = value ? *value : (float) unit->shared.params[i];
+  const float v = value ? *value : clapwrap::shownValue(unit->shared, (int) i);
   char text[96];
   formatParamValue(kDesc.params[i], v, text, sizeof(text));
   return string(text);
@@ -634,7 +634,7 @@ inline void publishParameters(Unit* unit) {
   publishingHere() = true;
   for (int i = 0; i < kDesc.numParams && i < SONORE_NUM_PARAMS; ++i) {
     if (!unit->parameters[i]) continue;
-    const float v = unit->shared.params[i];
+    const float v = clapwrap::shownValue(unit->shared, i);
     if (unit->published[i].load(std::memory_order_relaxed) == v) continue;
     unit->published[i].store(v, std::memory_order_relaxed);
     send<void>(unit->parameters[i], "setValue:originator:", (Value) v, (void*) nullptr);
@@ -1092,6 +1092,7 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
   }
   clapwrap::runDspCtx(unit->shared.dsp, ctx, clapwrap::dspParams(&unit->shared),
                       clapwrap::demoClockOf(unit->shared));
+  clapwrap::publishReadouts(&unit->shared); // read when the host draws it, and pushed by publishParameters()
 
   // Emitted MIDI, through the host's block, at its frame on the host's clock.
   if (kDesc.producesMidi && unit->midiOutput && !unit->shared.midiOut.isEmpty()) {
