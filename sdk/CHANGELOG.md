@@ -597,6 +597,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Formats and wrappers (all formats)
 
+- A `tailSamples()` that returns the largest unsigned number is a tail that never ends, as `INT_MAX` is, and not no tail. A VST3 host is told `kInfiniteTail` for either.
+- A DSP is placed at the alignment its members ask for, in every format. The instance came from `malloc()`, which promises sixteen bytes: with an `alignas(32)` or `alignas(64)` member, three in four were misplaced on Windows and Linux, and an aligned AVX load ended the host.
 - Headers compile in any order. On Linux, `javascript.h` after an editor header, anything after `audiofile_codecs.h`, and a file starting with `resample.h`, `impulse.h` or `turtle.h` did not.
 - A web page's knob works in a host that has set a comma locale, a German, French or Spanish one. The number in the page's message was read with the C library's own point, so 0.73 was 0, and every knob turned on the page went to a whole number.
 - An editor's meter shows a click in any block. It read the last block before each screen frame, one in ten at a small buffer, and at a level that stood still it flickered by half a decibel. The keyboard drawn from the MIDI is cleared by a change to omni, mono or poly, which are all notes off too.

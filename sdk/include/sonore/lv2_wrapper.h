@@ -301,7 +301,7 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
   // LV2 says no block size here: its slices are cut to 8192 frames.
   if (!map || !clapwrap::canPrepareFor(sampleRate, 8192)) return nullptr;
 
-  void* memory = std::malloc(sizeof(Plugin));
+  void* memory = ::sonore::detail::allocateAlignedBlock(sizeof(Plugin), alignof(Plugin));
   if (!memory) return nullptr;
   Plugin* self = new (memory) Plugin();
   self->worker = worker;
@@ -1126,7 +1126,7 @@ inline void cleanup(LV2_Handle handle) {
     delete t;
   }
   self->~Plugin();
-  std::free(self);
+  ::sonore::detail::freeAlignedBlock(self);
 }
 
 // ── State: the same versioned SNRS blob as every other format ────────────────

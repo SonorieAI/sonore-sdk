@@ -354,7 +354,7 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()` or
 | Declare | and |
 | --- | --- |
 | `int latencySamples() const` | the host is told the delay, and told again when it changes |
-| `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render |
+| `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render; `INT_MAX` for one that never ends |
 | `float gainReduction() const` | the page's `sonore.gr` / `onGR(cb)` shows it, in positive dB: forward a dynamics class's own (`return comp.gainReduction();`) and a gain-reduction meter has something to read |
 | `void reset()` | a host's "start over" calls it instead of `prepare()` (see below) |
 | `void saveState(sonore::StateBag&) const` / `void loadState(const sonore::StateBag&)` | extra state (a file path, a learned value) is saved with the session; include `<sonore/state_bag.h>` before the struct |

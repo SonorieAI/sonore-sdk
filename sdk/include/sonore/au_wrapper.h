@@ -2042,11 +2042,11 @@ inline OSStatus componentClose(void* self) {
   auto* unit = unitOf(self);
   if (unit->currentPreset.presetName) CFRelease(unit->currentPreset.presetName);
   unit->~Unit();
-  // The block is OURS: the factory calloc'd it, so Close is the only place it
+  // The block is OURS: the factory allocated it, so Close is the only place it
   // can be given back. Destroying the Unit and leaving the allocation behind
   // leaked an entire instance -- DSP state included, which for a reverb is a
   // third of a megabyte -- every time a host scanned or closed the plugin.
-  std::free(self);
+  ::sonore::detail::freeAlignedBlock(self);
   return noErr;
 }
 
@@ -2105,9 +2105,14 @@ SonoreAUFactory(const AudioComponentDescription*) {
   // successful parse of this file, which is also the first time any compiler
   // had read it.
   using Block = sonore::au::AudioComponentPlugInInstance;
+  // The Unit begins at the storage, not at the block, and it is the Unit whose
+  // alignment counts.
+  constexpr size_t kStorage = offsetof(Block, mInstanceStorage);
+  constexpr size_t kBytes = kStorage + sizeof(sonore::au::Unit);
   auto* instance =
-      (Block*) std::calloc(1, offsetof(Block, mInstanceStorage) + sizeof(sonore::au::Unit));
+      (Block*) sonore::detail::allocateAlignedBlock(kBytes, alignof(sonore::au::Unit), kStorage);
   if (!instance) return nullptr;
+  std::memset((void*) instance, 0, kBytes);
   instance->PlugInInterface.Open = sonore::au::componentOpen;
   instance->PlugInInterface.Close = sonore::au::componentClose;
   instance->PlugInInterface.Lookup = sonore::au::componentLookup;

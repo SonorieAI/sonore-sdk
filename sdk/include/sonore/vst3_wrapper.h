@@ -1152,7 +1152,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorSetProcessing(void* sel
 }
 
 static Steinberg_uint32 SMTG_STDMETHODCALLTYPE processorGetTailSamples(void* self) {
-  return clapwrap::dspTail(ownerOfProcessor(self)->shared.dsp);
+  const uint32_t tail = clapwrap::dspTail(ownerOfProcessor(self)->shared.dsp);
+  return tail >= 2147483647u ? 0xFFFFFFFFu : tail; // Vst::kInfiniteTail
 }
 
 /** Musical time, VST3's spelling of it. Unlike CLAP's fixed-point beats these
@@ -3002,7 +3003,7 @@ inline Steinberg_Vst_IEditControllerVtbl& controllerVtbl() {
 }
 
 inline Plugin* createPlugin() {
-  void* memory = std::malloc(sizeof(Plugin));
+  void* memory = ::sonore::detail::allocateAlignedBlock(sizeof(Plugin), alignof(Plugin));
   if (!memory) return nullptr;
   Plugin* plugin = new (memory) Plugin();
   plugin->component.lpVtbl = &componentVtbl();
@@ -3041,7 +3042,7 @@ inline void destroyPlugin(Plugin* self) {
     self->view->plugin = nullptr;
   }
   self->~Plugin();
-  std::free(self);
+  ::sonore::detail::freeAlignedBlock(self);
 }
 
 } // namespace vst3

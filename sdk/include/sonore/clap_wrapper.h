@@ -47,6 +47,7 @@
 #include <type_traits>
 
 #include "denormals.h"
+#include "aligned_block.h"
 #include "load.h"
 #include "audio.h"
 #include "output_guard.h"
@@ -3273,8 +3274,13 @@ static_assert(HasGainReduction<SonoreDsp>::value || !hookdetail::AnyGainReductio
 template <typename T>
 inline uint32_t dspTail(const T& dsp) {
   if constexpr (HasTail<T>::value) {
-    const int n = dsp.tailSamples();
-    return n > 0 ? (uint32_t) n : 0u;
+    // In the DSP's own type. Through an int, the largest uint32_t -- how a
+    // tail that never ends is usually said -- was -1, and told to the host as
+    // none at all: a drone was cut off where the song stopped. INT32_MAX and
+    // more is "infinite" to a CLAP host.
+    const auto n = dsp.tailSamples();
+    if (!(n > 0)) return 0u;
+    return (double) n >= 2147483647.0 ? 2147483647u : (uint32_t) n;
   } else {
     (void) dsp;
     return 0;
@@ -3392,7 +3398,7 @@ inline bool pluginInit(const clap_plugin_t* plugin) {
 inline void pluginDestroy(const clap_plugin_t* plugin) {
   Instance* inst = self(plugin);
   inst->~Instance();
-  std::free(inst);
+  ::sonore::detail::freeAlignedBlock(inst);
 }
 
 inline bool pluginActivate(const clap_plugin_t* plugin, double sampleRate,
@@ -5474,7 +5480,7 @@ inline const clap_plugin_descriptor_t* factoryGetDescriptor(const clap_plugin_fa
 inline const clap_plugin_t* factoryCreate(const clap_plugin_factory*, const clap_host_t* host,
                                           const char* pluginId) {
   if (!pluginId || std::strcmp(pluginId, kDesc.id) != 0) return nullptr;
-  void* mem = std::malloc(sizeof(Instance));
+  void* mem = ::sonore::detail::allocateAlignedBlock(sizeof(Instance), alignof(Instance));
   if (!mem) return nullptr;
   Instance* inst = new (mem) Instance();
   inst->host = host;
