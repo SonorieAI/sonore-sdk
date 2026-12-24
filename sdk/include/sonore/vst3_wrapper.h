@@ -1449,10 +1449,12 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       if (events->lpVtbl->getEvent(events, i, &e) != Steinberg_kResultOk) continue;
       const int offset = offsetInBlock(e.sampleOffset, frames);
       if (e.type == Steinberg_Vst_Event_EventTypes_kNoteOnEvent &&
-          (e.Steinberg_Vst_Event_noteOn.pitch < 0 || e.Steinberg_Vst_Event_noteOn.pitch > 127)) {
-        // A key no keyboard has. MIDI keeps seven bits of it, so 300 played
-        // key 44 and -1 key 127: another key's note, which the note-off meant
-        // for this one would then never end.
+          (e.Steinberg_Vst_Event_noteOn.pitch < 0 || e.Steinberg_Vst_Event_noteOn.pitch > 127 ||
+           e.Steinberg_Vst_Event_noteOn.channel > 15)) {
+        // A key no keyboard has, or a channel no port has. MIDI keeps seven
+        // and four bits of them, so key 300 played key 44, -1 key 127 and
+        // channel 40 channel 8: another note, which the note-off meant for
+        // this one would then never end.
         continue;
       } else if (e.type == Steinberg_Vst_Event_EventTypes_kNoteOnEvent) {
         const auto& on = e.Steinberg_Vst_Event_noteOn;
@@ -1493,15 +1495,17 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         const auto& off = e.Steinberg_Vst_Event_noteOff;
         // The note the host means, which a note-off can say by its id alone:
         // a pitch of -1 was sent as key 127, and the note it ended rang on.
+        // A channel past 15 is no channel either: masked to four bits, a
+        // note-off on channel 40 ended the note held on channel 8.
         Steinberg_int16 key = off.pitch, channel = off.channel;
-        if (key < 0 || key > 127) {
+        if (key < 0 || key > 127 || channel > 15) {
           Steinberg_int16 k = 0, ch = 0;
           if (plugin->noteIds.find(off.noteId, &k, &ch)) {
             key = k;
             channel = ch;
           }
         }
-        if (key >= 0 && key <= 127)
+        if (key >= 0 && key <= 127 && channel <= 15)
           plugin->shared.midi.addEvent(
               MidiMessage::noteOff(channel < 0 ? 0 : channel, key, MidiMessage::velocityFrom(off.velocity)),
               offset);

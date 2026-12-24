@@ -6,11 +6,13 @@
 // are here, never a private key. The scheme is raw RSA (sig^e mod n == SHA256),
 // so a signature made there verifies here byte for byte; if this test fails, the
 // two sides have drifted and every licensed plugin would reject valid keys.
+#include <sonore/bigint.h>
 #include <sonore/license.h>
 #include <sonore/license_runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -65,6 +67,21 @@ static const char* kToken =
     "NjI4YjA2ZTkzY2IyNzA2ZWZlOGYyNzJhYjcxNjUwYWQxNjFhYjlhZTE1NTU0NDI2NmEwZGYzNjdi"
     "NTEwYzFiZGI5MjM2YzU3NTFkYjliMWJmNTdkMzE3NjliOCJ9";
 
+static std::string base64(const std::string& in) {
+  static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  for (size_t i = 0; i < in.size(); i += 3) {
+    const uint32_t n = ((uint32_t) (uint8_t) in[i] << 16) |
+                       (i + 1 < in.size() ? (uint32_t) (uint8_t) in[i + 1] << 8 : 0u) |
+                       (i + 2 < in.size() ? (uint32_t) (uint8_t) in[i + 2] : 0u);
+    out += abc[(n >> 18) & 63];
+    out += abc[(n >> 12) & 63];
+    out += i + 1 < in.size() ? abc[(n >> 6) & 63] : '=';
+    out += i + 2 < in.size() ? abc[n & 63] : '=';
+  }
+  return out;
+}
+
 int main() {
   std::printf("Sonore SDK licence test\n\n");
 
@@ -104,6 +121,41 @@ int main() {
         "...FAILS once expired (time-bound)");
   check(!verifyToken(kKey, kProduct, kMachine, now, kPubKey),
         "...a KEY is not a TOKEN (domain separation by the SNRA1: prefix)");
+
+  // The same key with its signature plus the modulus. sig + n is sig, mod n,
+  // so it verified: a second key string for every key sold, which a server
+  // counting keys by their text would take for another purchase.
+  {
+    std::string json;
+    base64Decode(std::string(kKey).substr(6), json);
+    std::string sig;
+    jsonString(json, "sig", sig);
+    sonore::BigInteger s, n;
+    const std::string pub = kPubKey;
+    s.parseString(sig, 16);
+    n.parseString(pub.substr(pub.find(',') + 1), 16);
+    std::string forged = json;
+    forged.replace(forged.find(sig), sig.size(), (s + n).toString(16));
+    check(verifyKey("SNRE1-" + base64(json), kProduct, kEmail, kPubKey),
+          "a key re-encoded here still verifies (the encoder below is right)");
+    check(!verifyKey("SNRE1-" + base64(forged), kProduct, kEmail, kPubKey),
+          "...but not with its signature plus the modulus: a signature is below n");
+    std::string huge = json;
+    huge.replace(huge.find(sig), sig.size(), std::string(200000, 'f'));
+    const auto began = std::chrono::steady_clock::now();
+    const bool took = verifyKey("SNRE1-" + base64(huge), kProduct, kEmail, kPubKey);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    char line[160];
+    std::snprintf(line, sizeof line, "...and a pasted key with 200,000 hex digits of signature is refused at once (%.0f ms)", ms);
+    check(!took && ms < 500.0, line);
+    std::string longTime = json;
+    const size_t at = longTime.find("\"iat\":") + 6;
+    longTime.insert(at, "99999999999999999999");
+    long long iat = 0;
+    check(!jsonNumber(longTime, "iat", iat) && !verifyKey("SNRE1-" + base64(longTime), kProduct, kEmail, kPubKey),
+          "...and a time of twenty-odd digits is refused, not overflowed");
+  }
 
 
   // ── The RUNTIME half: identity, storage, degradation, activation ─────────

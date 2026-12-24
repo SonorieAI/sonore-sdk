@@ -191,6 +191,14 @@ int main(int argc, char** argv) {
     e.channel = (int16_t) pick(16);
     e.key = (int16_t) key;
     e.velocity = (double) pick(101) / 100.0;
+    if (chance(2)) {
+      // A key or channel past MIDI's, which a host's own bug can send: the
+      // plugin is to play nothing for it, so it is no note this host holds.
+      if (chance(50)) e.key = (int16_t) (128 + pick(400));
+      else e.channel = (int16_t) (16 + pick(100));
+      list.add(e);
+      return;
+    }
     heldNote[key] = on;
     list.add(e);
   };

@@ -403,6 +403,20 @@ int main() {
   // 200 frames after setting up for at most 64, with notes, automation and a
   // playing transport (120 bpm: 48000 frames a 2-beat second, so 64 frames
   // are 1/375 of a beat).
+  // A key or channel past MIDI's reaches the DSP as nothing. Masked to seven
+  // and four bits, a note-off on channel 40 ended the note held on channel 8,
+  // and a note-on there played one no note-off would end.
+  {
+    Steinberg_Vst_Event on = noteEvent(true, 0, 60), off = noteEvent(false, 5, 60);
+    on.Steinberg_Vst_Event_noteOn.channel = 40;
+    off.Steinberg_Vst_Event_noteOff.channel = 40;
+    g_input = {on, off, noteEvent(true, 10, 300), noteEvent(false, 15, 300)};
+    g_input.push_back(noteEvent(true, 20, 61)); // and a real one beside them, which does
+    run(64);
+    check(g_received.size() == 1 && receivedAt(0x90, 61) == 20,
+          "a note on channel 40, or for key 300, reaches the DSP as nothing");
+  }
+
   g_input = {noteEvent(true, 10, 70), noteEvent(false, 130, 70), noteEvent(true, 199, 71)};
   g_points = {{10, 0.2}, {100, 0.6}, {190, 0.9}};
   Steinberg_Vst_ProcessContext context{};

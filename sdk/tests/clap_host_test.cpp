@@ -891,6 +891,32 @@ int main(int argc, char** argv) {
     const Result released = run(oneSecond / 4, true);
     check(released.peak < 1e-3, "note-off releases back to silence");
 
+    // A key or channel past MIDI's. The wrapper kept seven and four bits of
+    // them, so a note-on for key 300 played key 44, and a note-off for key 300
+    // ended key 44 while the player still held it. The VST3 build refused
+    // such a note-on already. Measured against the same key held with no
+    // note-off at all, so an instrument whose notes die away by themselves is
+    // not failed for it.
+    if (!expectMidiOut) {
+      events.storage.clear();
+      events.addNote(CLAP_EVENT_NOTE_ON, 300, 1.0, 0);
+      events.addNote(CLAP_EVENT_NOTE_ON, 60, 1.0, 0, 40);
+      const Result wild = run(oneSecond / 4, true);
+      check(wild.finite && wild.peak < 1e-4, "a note-on for key 300, or on channel 40, plays nothing");
+      events.addNote(CLAP_EVENT_NOTE_ON, 44, 1.0, 0);
+      run(oneSecond * 3, true);
+      const Result held = run(oneSecond / 4, true);
+      events.addNote(CLAP_EVENT_NOTE_OFF, 300, 0.0, 0);
+      events.addNote(CLAP_EVENT_NOTE_OFF, 44, 0.0, 0, 40);
+      run(oneSecond * 3, true);
+      const Result after = run(oneSecond / 4, true);
+      if (held.peak > 1e-3)
+        check(after.peak > held.peak * 0.5, "...and a note-off for key 300, or on channel 40, ends no note held");
+      events.addNote(CLAP_EVENT_NOTE_OFF, 44, 0.0, 0);
+      run(oneSecond * 3, true);
+      check(run(oneSecond / 4, true).peak < 1e-3, "...while the note's own note-off still ends it");
+    }
+
     // ── The damper pedal ────────────────────────────────────────
     //
     // Without it a piano-style patch is unplayable: the player holds the

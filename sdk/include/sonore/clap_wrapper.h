@@ -1501,7 +1501,11 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
     }
     case CLAP_EVENT_NOTE_ON: {
       const auto* e = eventAs<clap_event_note_t>(hdr);
-      if (!e || e->key < 0) break;
+      // A key or channel no port has, as the VST3 build refuses one. MIDI
+      // keeps seven and four bits of them, so key 300 played key 44 and
+      // channel 40 channel 8: another note, which this note's own note-off
+      // would then never end.
+      if (!e || e->key < 0 || e->key > 127 || e->channel > 15) break;
       const int ch = e->channel < 0 ? 0 : e->channel;
       inst->midi.addEvent(MidiMessage::noteOn(ch, e->key, MidiMessage::velocityFrom(e->velocity, 1)), time);
       // Every note-on, named or not, so the DSP pairs each with its own.
@@ -1533,6 +1537,14 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       const auto* e = eventAs<clap_event_note_t>(hdr);
       if (!e) break;
       int key = e->key, channel = e->channel;
+      // A key or channel past MIDI's is not the wildcard -1. Masked to seven
+      // and four bits, key 300 ended key 44, a note the player still held.
+      // Found by the note's id where it names one; dropped where not.
+      if (key > 127 || channel > 15) {
+        if (e->note_id < 0) break;
+        if (key > 127) key = -1;
+        if (channel > 15) channel = -1;
+      }
       // A note_id names ONE voice. With the key or channel left open it was
       // read as the wildcard it is without one, and a choke meant for a single
       // note silenced the whole chord. Resolved through the ids the note-ons

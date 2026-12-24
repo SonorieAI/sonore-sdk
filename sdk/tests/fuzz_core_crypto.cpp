@@ -22,12 +22,16 @@
 //   rsakey         a mutated key string is either invalid or a key whose own
 //                  toString reads back as itself, and applying it does not
 //                  fault
+//   license        a purchase key signed here, its text and its JSON
+//                  mutated: one that still verifies names the same licence,
+//                  time and signature, so no edit makes a second valid key
 //
 //   fuzz_core_crypto                     a quick pass (ctest)
 //   fuzz_core_crypto --iterations 5000   the deep pass, under ASan
 //   fuzz_core_crypto --target blowfish   one target
 #include <sonore/bigint.h>
 #include <sonore/crypto.h>
+#include <sonore/license.h>
 
 #include <atomic>
 #include <chrono>
@@ -35,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <random>
 #include <string>
 #include <thread>
@@ -364,6 +369,68 @@ void fuzzRsa(size_t iterations) {
   std::printf("  rsakey         %zu cases, %zu parsed as valid keys\n", iterations, valid);
 }
 
+std::string base64(const std::string& in) {
+  static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  for (size_t i = 0; i < in.size(); i += 3) {
+    const uint32_t n = ((uint32_t) (uint8_t) in[i] << 16) |
+                       (i + 1 < in.size() ? (uint32_t) (uint8_t) in[i + 1] << 8 : 0u) |
+                       (i + 2 < in.size() ? (uint32_t) (uint8_t) in[i + 2] : 0u);
+    out += abc[(n >> 18) & 63];
+    out += abc[(n >> 12) & 63];
+    out += i + 1 < in.size() ? abc[(n >> 6) & 63] : '=';
+    out += i + 2 < in.size() ? abc[n & 63] : '=';
+  }
+  return out;
+}
+
+void fuzzLicense(size_t iterations) {
+  namespace lic = sonore::license;
+  // A throwaway keypair, big enough that every SHA-256 is below its modulus.
+  RSAKey pub, priv;
+  const int seed[] = {512, 13, 17};
+  RSAKey::createKeyPair(pub, priv, 512, seed, 3);
+  const std::string publicKey = pub.toString();
+  const std::string product = "SNRE-FUZZ0001", email = "buyer@example.com";
+  const std::string lid = "lic_fuzz_1";
+  const long long iat = 1735000000;
+  uint8_t digest[32];
+  lic::sha256(product + ":" + lid + ":" + email + ":" + std::to_string(iat), digest);
+  // The digest as the verifier reads it: big-endian. (loadFromMemoryBlock is
+  // little-endian, so the bytes go in reversed.)
+  BigInteger sig;
+  sig.loadFromMemoryBlock(std::vector<uint8_t>(std::rbegin(digest), std::rend(digest)));
+  priv.applyToValue(sig);
+  const std::string sigHex = sig.toString(16);
+  const std::string json =
+      "{\"lid\":\"" + lid + "\",\"iat\":" + std::to_string(iat) + ",\"sig\":\"" + sigHex + "\"}";
+  const std::string key = "SNRE1-" + base64(json);
+  arm("license", 0, key);
+  if (!lic::verifyKey(key, product, email, publicKey)) {
+    fail("the key signed here does not verify, so the target proves nothing");
+    return;
+  }
+  size_t verified = 0;
+  for (size_t i = 0; i < iterations; ++i) {
+    // Half the cases edit the text a user pastes, half the JSON inside it.
+    const std::string text = below(2) ? mutate(key) : "SNRE1-" + base64(mutate(json));
+    arm("license", i, text);
+    if (!lic::verifyKey(text, product, email, publicKey)) continue;
+    ++verified;
+    std::string inner, gotLid, gotSig;
+    long long gotIat = 0;
+    const std::string stripped = lic::stripWhitespace(text);
+    BigInteger gotSigValue;
+    if (!lic::base64Decode(stripped.substr(6), inner) || !lic::jsonString(inner, "lid", gotLid) ||
+        !lic::jsonString(inner, "sig", gotSig) || !lic::jsonNumber(inner, "iat", gotIat) ||
+        !gotSigValue.parseString(gotSig, 16))
+      fail("a key verified that its own fields do not read from");
+    else if (gotLid != lid || gotIat != iat || gotSigValue != sig)
+      fail("an edited key verified with another licence, time or signature");
+  }
+  std::printf("  license        %zu cases, %zu still verified (each the same licence)\n", iterations, verified);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -391,7 +458,8 @@ int main(int argc, char** argv) {
                             {"bigint-bytes", fuzzBytes},
                             {"bigint-arith", fuzzArith},
                             {"blowfish", fuzzBlowfish},
-                            {"rsakey", fuzzRsa}};
+                            {"rsakey", fuzzRsa},
+                            {"license", fuzzLicense}};
   size_t total = 0;
   for (const Target& t : targets) {
     if (!only.empty() && only != t.name) continue;
