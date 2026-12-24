@@ -566,6 +566,25 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   foreach(_part 0 1 2 3)
     add_test(NAME bad_audio_${_part} COMMAND bad_audio_test ${_part} 4)
   endforeach()
+  # The README's plugin, cut out of README.md: the first C++ block. It is what
+  # people copy, so it is built and listened to like the examples. (The
+  # guides' blocks are tests/doc_snippets.cmake's; the README is not a guide,
+  # and its block is checked for what it does, not only that it compiles.)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS README.md)
+  file(READ README.md _readme)
+  string(FIND "${_readme}" "```cpp" _begin)
+  math(EXPR _begin "${_begin} + 6")
+  string(SUBSTRING "${_readme}" ${_begin} -1 _readme)
+  string(FIND "${_readme}" "```" _length)
+  string(SUBSTRING "${_readme}" 0 ${_length} _readme)
+  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/readme/readme_example.cpp" CONTENT "${_readme}")
+  add_executable(readme_example_test tests/readme_example_test.cpp)
+  target_include_directories(readme_example_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/readme")
+  target_link_libraries(readme_example_test PRIVATE sonore_sdk)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(readme_example_test PRIVATE dl Threads::Threads)
+  endif()
+  add_test(NAME readme_example COMMAND readme_example_test)
   # The native generic editor under random hands: mouse, wheel, keys and
   # resizes through the MouseRouter a window uses, every kind of row.
   add_executable(fuzz_ui tests/fuzz_ui.cpp)

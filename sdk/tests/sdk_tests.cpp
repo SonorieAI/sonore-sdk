@@ -15734,6 +15734,20 @@ static void testGfxPath() {
   const Rect b = p.controlPointBounds();
   check(b.x == 10.0f && b.y == 20.0f && b.w == 30.0f && b.h == 40.0f,
         "a rectangle's bounds are the rectangle");
+  {
+    // Appended to itself, a path holds its shape twice: the insert is from a
+    // copy, where from its own elements it was undefined.
+    Path twice;
+    twice.addRect(Rect(1.0f, 2.0f, 3.0f, 4.0f));
+    const std::vector<Point> once = twice.points();
+    twice.append(twice);
+    bool same = twice.points().size() == 2 * once.size();
+    for (size_t i = 0; same && i < once.size(); ++i)
+      same = twice.points()[i].x == once[i].x && twice.points()[i].y == once[i].y &&
+             twice.points()[once.size() + i].x == once[i].x &&
+             twice.points()[once.size() + i].y == once[i].y;
+    check(same, "a path appended to itself holds its shape twice");
+  }
 
   // A rounded rect's radius is clamped to half the shorter side. Larger than
   // that is not rounder -- the corners cross their own outline, and under
