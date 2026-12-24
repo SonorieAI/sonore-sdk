@@ -1790,6 +1790,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME web_editor_x11 COMMAND web_editor_x11_test
              $<TARGET_FILE:SonoreWebProbe> $<TARGET_FILE:SonoreWebProbeVST3>
              $<TARGET_FILE_DIR:SonoreWebProbeLV2>/SonoreWebProbeLV2.lv2)
+    # And the page a program of its own shows.
+    sonore_add_standalone(standalone_page_x11_test SOURCES tests/standalone_page_x11_test.cpp)
+    target_link_libraries(standalone_page_x11_test PRIVATE ${X11_X11_LIB})
+    target_include_directories(standalone_page_x11_test PRIVATE ${X11_X11_INCLUDE_PATH})
+    add_test(NAME standalone_page COMMAND standalone_page_x11_test)
   endif()
   if(SONORE_GUI AND WIN32)
     sonore_add_clap(SonoreGuiProbe SOURCES examples/guiprobe/plugin.cpp)

@@ -925,6 +925,10 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // looks like and what a deliberately narrow 700px panel in a wide window
   // does not -- that one is a design, and designs are left alone.
   //
+  // Kept at its opening width, it has to be the page's only box that wide. A
+  // header, controls and a footer are one page in three, and with the biggest
+  // of them held still the other two went on without it.
+  //
   // Overflow is hidden because no host shows scrollbars in a plugin editor:
   // if a page ends up a few pixels over, clipping the edge of a mat is the
   // lesser wrong.
@@ -933,10 +937,10 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "s.textContent='html,body{margin:0!important;padding:0!important;'"
         "+'overflow:hidden!important;width:100%!important;height:100%!important}';"
         "(document.head||document.documentElement).appendChild(s);"
-        "var w=document.documentElement.clientWidth,w0=w,best=null,ba=0;"
+        "var w=document.documentElement.clientWidth,w0=w,best=null,ba=0,wide=0;"
         "var ch=document.body?document.body.children:[];"
         "for(var i=0;i<ch.length;i++){var r=ch[i].getBoundingClientRect();"
-        "var a=r.width*r.height;if(a>ba){ba=a;best=ch[i];}}"
+        "var a=r.width*r.height;if(a>0&&r.width>=w*0.88)wide++;if(a>ba){ba=a;best=ch[i];}}"
         "if(best){var bw=best.getBoundingClientRect().width;"
         "if(bw>=w*0.88&&bw<=w*1.02){"
         "best.style.setProperty('box-sizing','border-box','important');"
@@ -945,7 +949,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         // a user who dragged the window wider stretch the panel with it --
         // knobs drifting apart, a title lost in its own header. Filling the
         // window is the point at its own size; past that it should sit still.
-        "best.style.setProperty('max-width',w0+'px','important');"
+        "if(wide<2)best.style.setProperty('max-width',w0+'px','important');"
         "best.style.setProperty('width','100%','important');"
         "best.style.setProperty('margin','0','important');}}"
         "}catch(e){}}"
@@ -1631,7 +1635,8 @@ inline std::string fallbackHtml(const PluginDescriptor& desc) {
   html += ".row label{flex:0 0 120px;color:#9fb0c3}";
   html += ".row input{flex:1}";
   html += ".row output{flex:0 0 90px;text-align:right;font-variant-numeric:tabular-nums}";
-  html += "footer{padding:8px 18px 12px;border-top:1px solid #1e2733;display:none;"
+  // Clear of the standalone's own button, in the corner.
+  html += "footer{padding:8px 56px 12px 18px;border-top:1px solid #1e2733;display:none;"
           "align-items:center;gap:10px;flex-wrap:wrap}";
   html += "footer label{color:#7d8b9c;font-size:11px;text-transform:uppercase;"
           "letter-spacing:.06em}";
@@ -1681,19 +1686,24 @@ inline std::string fallbackHtml(const PluginDescriptor& desc) {
   html += "var opts=[];";
   html += "(d.system||[]).forEach(function(n,i){opts.push({b:'system',w:i,t:n});});";
   html += "(d.asio||[]).forEach(function(n){opts.push({b:'asio',w:n,t:n+'  (ASIO)'});});";
-  // Nothing to choose between is not a picker worth drawing.
-  html += "if(opts.length<2){foot.style.display='none';return;}";
+  // Nothing to choose between is not a picker worth drawing, unless the one
+  // there is has yet to be chosen.
+  html += "if(opts.length<(d.sampleRate?2:1)){foot.style.display='none';return;}";
   html += "foot.style.display='flex';";
+  // Playing with no number is the default, which every backend lists first.
+  html += "var cur=d.current||{},at=cur.index<0?0:cur.index,playing=false;";
   html += "sel.innerHTML='';";
   html += "opts.forEach(function(o,i){var e=document.createElement('option');";
   html += "e.value=String(i);e.textContent=o.t;";
   // Which one is playing, by the same identity each backend is chosen by: an
   // index for a system device, a name for a driver.
-  html += "if(d.current&&d.current.backend===o.b&&"
-          "(o.b==='asio'?d.current.name===o.w:d.current.index===o.w))e.selected=true;";
+  html += "if(cur.backend===o.b&&(o.b==='asio'?cur.name===o.w:at===o.w))e.selected=playing=true;";
   html += "sel.appendChild(e);});";
+  // A menu shows its first entry when none is chosen, and choosing what is
+  // already shown does nothing.
+  html += "if(!playing)sel.selectedIndex=-1;";
   html += "info.textContent=d.sampleRate?(d.sampleRate+' Hz'+"
-          "(d.bufferFrames?', '+d.bufferFrames+' frames':'')):'';";
+          "(d.bufferFrames?', '+d.bufferFrames+' frames':'')):'no audio device';";
   html += "sel.onchange=function(){var o=opts[sel.value|0];";
   html += "if(o)sonore.selectAudioDevice(o.b,o.w);};";
   // The MIDI input, in the same row. A machine with no MIDI hardware -- which
@@ -1703,7 +1713,7 @@ inline std::string fallbackHtml(const PluginDescriptor& desc) {
   html += "var show=ins.length>0?'':'none';";
   html += "ml.style.display=show;ms.style.display=show;";
   html += "if(ins.length){ms.innerHTML='';";
-  html += "ins.forEach(function(n,i){var e=document.createElement('option');";
+  html += "['None'].concat(ins).forEach(function(n,k){var i=k-1,e=document.createElement('option');";
   html += "e.value=String(i);e.textContent=n;";
   html += "if(d.currentMidi===i)e.selected=true;ms.appendChild(e);});";
   html += "ms.onchange=function(){sonore.selectMidiDevice(ms.value|0);};}";
