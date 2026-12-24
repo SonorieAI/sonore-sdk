@@ -759,10 +759,13 @@ public:
   bool isEmpty() const { return count_ == 0; }
 
   /** Insert `e` keeping frame order; an event at the same frame as others
-   *  goes after them. Past kMaxEvents it is dropped without a count. No
-   *  allocation. */
+   *  goes after them. Past kMaxEvents it is dropped without a count, and so
+   *  is one whose value is not a finite number. No allocation. */
   void addEvent(const Entry& e) {
-    if (count_ >= kMaxEvents) return;
+    // A value that is not a finite number is no expression, from any format:
+    // a NaN tuning reached the voice as its bend, and a sampler stopped where
+    // it was, holding one frame as a constant level.
+    if (count_ >= kMaxEvents || !std::isfinite(e.value)) return;
     int i = count_;
     while (i > 0 && events_[i - 1].samplePosition > e.samplePosition) {
       events_[i] = events_[i - 1];

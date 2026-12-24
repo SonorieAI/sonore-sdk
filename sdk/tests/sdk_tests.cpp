@@ -6890,6 +6890,20 @@ static void testOsc() {
   }
 
   {
+    // An array, as liblo and Max send one: its brackets carry no data, and
+    // what is between them is read as arguments. The whole message was refused.
+    const uint8_t wire[] = {'/', 'a', 0, 0, ',', 'i', '[', 'i', 'f', ']', 0, 0,
+                            0, 0, 0, 1, 0, 0, 0, 2, 0x3f, 0x00, 0, 0};
+    Message m;
+    check(decodeMessage(wire, sizeof(wire), &m) && m.arguments.size() == 3 && m.arguments[0].intValue == 1 &&
+              m.arguments[1].intValue == 2 && m.arguments[2].type == Type::Float32 &&
+              m.arguments[2].floatValue == 0.5f,
+          "a message with an array in it decodes, the array's arguments in order");
+    const uint8_t open[] = {'/', 'a', 0, 0, ',', '[', 'f', 0};
+    check(!decodeMessage(open, sizeof(open), &m), "...and one whose array promises a float it never sends does not");
+  }
+
+  {
     // The tags controllers send beyond i/f/s/b. Only those four were
     // understood, so a TouchOSC toggle (",T") was refused -- and a bundle is
     // all or nothing, so it took every message beside it down too.
@@ -11658,6 +11672,40 @@ static void testSampler() {
     }
     check(sane, "a NaN, infinite or absurd pitch offset leaves a looping voice finite and inside its "
                 "loop, without crashing or hanging");
+  }
+  // ...and keeps a voice that does not loop playing to its end, at the pitch
+  // it had: stopped where it was, it held a frame as a constant level.
+  {
+    bool ended = true;
+    for (float offset : {std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::infinity()}) {
+      SampleVoice voice;
+      voice.setSampleRate(44100.0);
+      voice.setSample(&data);
+      voice.setPitchOffset(2.0f);
+      voice.noteOn(69);
+      voice.setPitchOffset(offset);
+      size_t steps = 0;
+      for (; steps < data.numFrames * 2 && voice.isActive(); ++steps) voice.advance();
+      const size_t expect = (size_t) std::ceil((double) data.numFrames / std::pow(2.0, 2.0 / 12.0));
+      ended = ended && !voice.isActive() && steps + 2 >= expect && steps <= expect + 2;
+    }
+    check(ended, "a NaN or minus-infinite pitch offset leaves a voice that does not loop at its pitch, "
+                 "and it ends");
+  }
+  // Nor does one reach a voice from a host: an expression whose value is not
+  // finite is dropped where every format puts it.
+  {
+    sonore::NoteExpressionBuffer expression;
+    sonore::NoteExpressionBuffer::Entry e;
+    e.key = 60;
+    e.value = std::numeric_limits<float>::quiet_NaN();
+    expression.addEvent(e);
+    e.value = std::numeric_limits<float>::infinity();
+    expression.addEvent(e);
+    e.value = 0.5f;
+    expression.addEvent(e);
+    check(expression.getNumEvents() == 1 && expression.begin()[0].value == 0.5f,
+          "a host's NaN or infinite note expression is dropped, a finite one kept");
   }
 }
 
@@ -28152,6 +28200,22 @@ static void testZip() {
     check(zip.indexOf("presets/nothing.json") < 0, "a name that is not in it is not found");
     check(!zip.extract("presets/nothing.json", &out), "and extracting it fails");
     check(!zip.extract(-1, &out) && !zip.extract(9999, &out), "as does an index out of range");
+  }
+
+  // -- With something in front of it --
+  //
+  // A self-extracting program, or a file the archive was appended to. Every
+  // offset in the zip counts from its own start, so each is off by what is
+  // in front; taken as they stood, the archive was refused.
+  {
+    std::vector<uint8_t> wrapped(777, (uint8_t) '#');
+    wrapped.insert(wrapped.end(), raw.begin(), raw.end());
+    ZipFile other;
+    std::vector<uint8_t> ours, theirs;
+    check(other.openFromMemory(wrapped.data(), wrapped.size()) && other.numEntries() == 5 &&
+              other.extract("presets/warm glue.json", &ours) &&
+              zip.extract("presets/warm glue.json", &theirs) && ours == theirs && !ours.empty(),
+          "one with a program in front of it opens, and every entry is where it was");
   }
 
   // -- An archive that is lying --

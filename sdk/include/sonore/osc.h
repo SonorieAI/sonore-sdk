@@ -378,6 +378,10 @@ inline bool decodeMessage(const uint8_t* data, size_t size, Message* out) {
 
   out->arguments.clear();
   for (size_t i = 1; i < tags.size(); ++i) {
+    // An array's brackets carry no data: what is between them is read as
+    // arguments in order. A message with one, which liblo and Max send, was
+    // refused whole.
+    if (tags[i] == '[' || tags[i] == ']') continue;
     Argument a;
     switch (tags[i]) {
       case 'i': {

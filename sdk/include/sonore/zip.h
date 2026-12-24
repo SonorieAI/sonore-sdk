@@ -125,11 +125,20 @@ public:
     // half-read: a 4GB preset pack does not exist, and pretending to support
     // one would mean reading a directory that is not where this says it is.
     if (directoryOffset == 0xFFFFFFFFu || entriesOnDisk == 0xFFFFu) return false;
-    if ((uint64_t) directoryOffset + directorySize > size) return false;
+    if ((uint64_t) directoryOffset + directorySize > endAt) return false;
+
+    // Bytes in front of the archive -- a self-extracting program, or a file
+    // the zip was appended to -- move every offset in it by the same amount.
+    // The directory ends where the end record begins, so the gap between the
+    // two is that amount, as unzip reckons it. Offsets taken as they stood,
+    // such an archive was refused.
+    size_t shift = 0;
+    if (read32(data, size, directoryOffset) != 0x02014b50u)
+      shift = endAt - ((size_t) directoryOffset + directorySize);
 
     // ── Walk the central directory ──
-    size_t at = directoryOffset;
-    const size_t directoryEnd = (size_t) directoryOffset + directorySize;
+    size_t at = (size_t) directoryOffset + shift;
+    const size_t directoryEnd = at + directorySize;
     for (uint16_t i = 0; i < entriesOnDisk; ++i) {
       if (at + kCentralHeaderSize > directoryEnd) return false;
       if (read32(data, size, at) != 0x02014b50u) return false;
@@ -143,7 +152,7 @@ public:
       const uint16_t nameLength = read16(data, size, at + 28);
       const uint16_t extraLength = read16(data, size, at + 30);
       const uint16_t commentLength = read16(data, size, at + 32);
-      entry.localHeaderOffset = read32(data, size, at + 42);
+      entry.localHeaderOffset = (uint64_t) read32(data, size, at + 42) + shift;
 
       const size_t nameAt = at + kCentralHeaderSize;
       if (nameAt + nameLength > directoryEnd) return false;
