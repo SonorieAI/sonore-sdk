@@ -12,6 +12,7 @@
 // And its third, with an interface, talks to that interface in atoms both
 // ways, through the host.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -848,12 +849,12 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
       });
       setVar("SONORE_LV2_STATE_ACTIVATIONS", "0");
       int loaded = 0;
-      double longest = 0.0;
+      std::vector<double> waits;
       for (int i = 0; i < 40; ++i) {
         const auto start = std::chrono::steady_clock::now();
         if (plugin->loadState(blob.data(), blob.size())) ++loaded;
         const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - start;
-        if (took.count() > longest) longest = took.count();
+        waits.push_back(took.count());
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
       const int before = blocks.load();
@@ -877,10 +878,14 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
       // audio thread that never pauses -- an offline render -- and a worker
       // always busy. Waiting its turn for the instance and the worker's lock,
       // a restore lost every race to a thread that took them straight back:
-      // seconds a load, 168 s for these 40 on a busy machine.
+      // seconds a load, 168 s for these 40 on a busy machine. That was every
+      // one of them, so it is the middle one that is judged: the longest of 40
+      // is whatever else the machine was doing, 180 ms once with nothing wrong.
+      std::sort(waits.begin(), waits.end());
       std::snprintf(line, sizeof(line), "...and none of them waits on the audio thread or the "
-                    "worker (the longest took %.1f ms; its own restore() takes 2)", longest);
-      check(longest < 100.0, line);
+                    "worker (half took %.1f ms or less, the longest %.1f; its own restore() takes 2)",
+                    waits[waits.size() / 2], waits.back());
+      check(waits[waits.size() / 2] < 100.0, line);
       std::snprintf(line, sizeof(line), "...and the audio went on, before and after them (%d blocks, "
                     "%d after the last; %s run by the plugin)", after, after - before,
                     var("SONORE_LV2_STATE_RUNS").c_str());
