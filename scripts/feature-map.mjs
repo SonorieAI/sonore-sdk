@@ -104,7 +104,7 @@ const MODULES = [
   // Was out of scope as "not an audio plugin concern; a page can carry a
   // <video> if it must" -- true only of the webview editor, the same rot the
   // opengl and animation notes had once the native toolkit became the default.
-  ["video", "video", "frames as Bitmaps through Graphics; Windows run, macOS compiled"],
+  ["video", "video", "frames as Bitmaps through Graphics; Windows and macOS run"],
 ];
 
 // module, the reference's name for the capability, ours, and the symbol that proves it.
@@ -4861,8 +4861,9 @@ const MAP = [
    "webcam is listed, opened and delivers frames and a still. fuzz_modules decodes 300 mutated " +
    "files under ASan. macOS (AVPlayer + AVPlayerItemVideoOutput, AVAssetReader, " +
    "AVCaptureSession -- through the Objective-C runtime, every C function by dlsym, and a " +
-   "refusal rather than a TCC kill when the host declares no camera use) COMPILED against " +
-   "tests/au_shim by MSVC and clang, never run. Linux: every entry point reports \"not " +
+   "refusal rather than a TCC kill when the host declares no camera use) RUN by the same test on " +
+   "a file AVFoundation wrote, on Intel; no camera frame has come through it. Faster than 2x " +
+   "AVPlayer shows key frames alone. Linux: every entry point reports \"not " +
    "available on this platform\" (compiled)",
    "class VideoComponent"],
 
