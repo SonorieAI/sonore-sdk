@@ -522,6 +522,33 @@ int main() {
     if (controller) controller->lpVtbl->release(controller);
   }
 
+  // A knob turned while the host is stopped, then undone in the host, before
+  // the audio thread has taken the editor's edit: the next block applied that
+  // edit over what the host had set.
+  {
+    Steinberg_Vst_IEditController* controller = nullptr;
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);
+    if (controller) {
+      sonore::vst3::Plugin* plugin = sonore::vst3::ownerOfController(controller);
+      const sonore::gfx::EditorHost editor = sonore::vst3::makeVst3EditorHost(plugin);
+      editor.setParameter(0, 0.9f);
+      run(64);
+      const bool heard = !g_blockParam.empty() && std::fabs(g_blockParam[0] - 0.9f) < 1e-6f;
+      editor.setParameter(0, 0.7f);
+      controller->lpVtbl->setParamNormalized(controller, 0, 0.2);
+      run(64);
+      const float after = g_blockParam.empty() ? -1.0f : g_blockParam[0];
+      char line[160];
+      std::snprintf(line, sizeof(line), "an edit the host undoes while stopped stays undone at the next block (%.2f)",
+                    (double) after);
+      check(heard, "an edit from the native editor reaches the DSP");
+      check(std::fabs(after - 0.2f) < 1e-6f, line);
+      controller->lpVtbl->release(controller);
+    } else {
+      check(false, "the controller is there to undo with");
+    }
+  }
+
   g_processor->lpVtbl->setProcessing(g_processor, 0);
   component->lpVtbl->setActive(component, 0);
   g_processor->lpVtbl->release(g_processor);

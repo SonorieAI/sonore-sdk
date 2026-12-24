@@ -358,6 +358,18 @@ int main() {
     queue.push(begin);
     for (int i = 0; i < 400; ++i) queue.push(edit);
     check(queue.push(end), "and so does a gesture's end");
+
+    // The drag itself, longer than the ring: it stopped taking edits at 191,
+    // and the drain then set the parameter back to the last one it had.
+    sonore::UiEventQueue drag;
+    for (int i = 1; i <= 1000; ++i) {
+      edit.value = (float) i;
+      drag.push(edit);
+    }
+    sonore::UiEventQueue::Event taken{};
+    float last = 0.0f;
+    while (drag.pop(&taken)) last = taken.value;
+    check(last == 1000.0f, "a drag longer than the queue ends where the user left the knob");
   }
 
   // Four output channels for a stereo instrument: the two it does not write

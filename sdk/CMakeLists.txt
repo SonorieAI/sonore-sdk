@@ -1119,6 +1119,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       target_link_libraries(au_calls_test PRIVATE sonore_sdk
         "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreFoundation" "-framework AppKit" objc)
       add_test(NAME au_calls COMMAND au_calls_test)
+      # Its editors, as a host's AUEventListener hears them.
+      add_executable(au_edits_test tests/au_edits_test.cpp)
+      target_link_libraries(au_edits_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_edits COMMAND au_edits_test)
     endif()
     # The page's process ended under an open web editor (Windows' half of the
     # same test is built with the WebView2 ones).

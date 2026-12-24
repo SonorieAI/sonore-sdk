@@ -484,6 +484,8 @@ OSStatus AUEventListenerCreate(AUEventListenerProc inProc, void* inCallbackRefCo
                                AUEventListenerRef* outListener);
 OSStatus AUEventListenerAddEventType(AUEventListenerRef inListener, void* inObject,
                                      const AudioUnitEvent* inEvent);
+OSStatus AUEventListenerNotify(AUEventListenerRef inSendingListener, void* inSendingObject,
+                               const AudioUnitEvent* inEvent);
 OSStatus AUListenerDispose(AUParameterListenerRef inListener);
 
 // The render context kAudioUnitProperty_RenderContextObserver delivers

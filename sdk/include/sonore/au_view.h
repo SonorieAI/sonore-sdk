@@ -46,25 +46,63 @@ inline Unit* unitFromAudioUnit(void* audioUnit) {
   return unit;
 }
 
-/**
- * A UI edit, on the main thread.
- *
- * AU's equivalent of VST3's IComponentHandler is AUParameterSet, which both
- * applies the value and posts the notification hosts listen to for automation
- * and undo. Sending only the queue message would move the sound without the
- * host ever knowing.
- */
+/** [main-thread] One parameter of this unit, as its host knows it: by the
+ *  HOST's handle, never our pointer. */
+inline AudioUnitParameter hostParameter(Unit* unit, int index) {
+  AudioUnitParameter p{};
+  p.mAudioUnit = unit->hostInstance;
+  p.mParameterID = (AudioUnitParameterID) index;
+  p.mScope = kAudioUnitScope_Global;
+  p.mElement = 0;
+  return p;
+}
+
+/** [main-thread] The user set `index` to `plain`. AU's equivalent of VST3's
+ *  IComponentHandler is AUParameterSet, which both applies the value and
+ *  posts the notification hosts listen to for automation and undo. Sending
+ *  only the queue message would move the sound without the host ever
+ *  knowing. */
+inline void tellHostValue(Unit* unit, int index, float plain) {
+  const AudioUnitParameter p = hostParameter(unit, index);
+  AUParameterSet(nullptr, nullptr, &p, plain, 0);
+}
+
+/** [main-thread] The user took hold of `index`, or let it go: what a host
+ *  writes touch automation by, and folds a drag into one undo step with. AU
+ *  spells it as an event rather than a parameter call. */
+inline void tellHostGesture(Unit* unit, int index, bool begin) {
+  AudioUnitEvent event{};
+  event.mEventType = begin ? kAudioUnitEvent_BeginParameterChangeGesture
+                           : kAudioUnitEvent_EndParameterChangeGesture;
+  event.mArgument.mParameter = hostParameter(unit, index);
+  AUEventListenerNotify(nullptr, nullptr, &event);
+}
+
+/** The native editor's host: every edit to the AU host as well as the DSP.
+ *  The shared one only queues, which is the whole job in CLAP; here a knob on
+ *  the native editor moved the sound and recorded no automation, made no undo
+ *  step and never marked the project changed. */
+inline gfx::EditorHost makeAuEditorHost(Unit* unit) {
+  gfx::EditorHost host = clapwrap::makeEditorHost(&unit->shared);
+  host.setParameter = [unit, set = host.setParameter](int index, float plain) {
+    set(index, plain);
+    if (index < SONORE_NUM_PARAMS && uiMayWrite(kDesc, index))
+      tellHostValue(unit, index, clampToRange(kDesc.params[index], plain));
+  };
+  host.beginGesture = [unit, begin = host.beginGesture](int index) {
+    begin(index);
+    if (index < SONORE_NUM_PARAMS && uiMayWrite(kDesc, index)) tellHostGesture(unit, index, true);
+  };
+  host.endGesture = [unit, end = host.endGesture](int index) {
+    end(index);
+    if (index < SONORE_NUM_PARAMS && uiMayWrite(kDesc, index)) tellHostGesture(unit, index, false);
+  };
+  return host;
+}
+
+/** A message from the page, on the main thread. */
 inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
   if (!unit) return;
-
-  auto notify = [unit](int index, float plain) {
-    AudioUnitParameter p{};
-    p.mAudioUnit = unit->hostInstance; // the HOST's handle, never our pointer
-    p.mParameterID = (AudioUnitParameterID) index;
-    p.mScope = kAudioUnitScope_Global;
-    p.mElement = 0;
-    AUParameterSet(nullptr, nullptr, &p, plain, 0);
-  };
 
   // Nothing an interface may not write: out of range, or a parameter the
   // plugin REPORTS (readOnly). See uiMayWrite.
@@ -83,14 +121,15 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
       e.kind = UiEventQueue::Event::Kind::ParamSet;
       e.index = message.index;
       e.value = plain;
+      unit->shared.params[message.index] = plain;
       unit->shared.uiEcho[message.index] = plain;
-      notify(message.index, plain);
+      tellHostValue(unit, message.index, plain);
       break;
     }
     case BridgeMessage::Kind::GestureBegin:
     case BridgeMessage::Kind::GestureEnd: {
-      // AU has no begin/end pair; hosts infer a gesture from the notification
-      // stream, so there is nothing to send and nothing to queue.
+      if (message.index >= SONORE_NUM_PARAMS) return;
+      tellHostGesture(unit, message.index, message.kind == BridgeMessage::Kind::GestureBegin);
       return;
     }
     case BridgeMessage::Kind::LoadPreset: {
@@ -108,7 +147,7 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
       });
       for (int i = 0; i < kDesc.numParams; ++i) {
         unit->shared.uiEcho[i] = values[i];
-        notify(i, values[i]);
+        tellHostValue(unit, i, values[i]);
       }
       clapwrap::presetsOf(&unit->shared).noteFactoryPresetApplied(message.index);
       return;
@@ -194,18 +233,15 @@ inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruc
   unit->shared.nativeEditor.close();
   unit->shared.webview.destroy();
 
-  // The same choice CLAP and VST3 make, from the same function. On macOS
-  // today it always answers Web, because there is no Cocoa window backend and
-  // chooseEditorBackend says exactly that rather than leaving a blank view --
-  // but the branch is here so the day one lands, AU is not the format that
-  // forgot.
+  // The same choice CLAP and VST3 make, from the same function.
   const EditorChoice choice = clapwrap::editorChoice();
   unit->shared.guiIsNative = choice.backend == EditorBackend::Native;
   if (unit->shared.guiIsNative) {
     unit->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(unit->shared.dsp));
+    // The page's clock delivers these from viewTick(); this editor has its own.
+    unit->shared.nativeEditor.onClock = [unit] { notifyHostOfChanges(unit); };
     if (unit->shared.nativeEditor.open(container, kDesc.params, (int) kDesc.numParams,
-                                       clapwrap::makeEditorHost(&unit->shared), (int) width,
-                                       (int) height))
+                                       makeAuEditorHost(unit), (int) width, (int) height))
       return container;
     unit->shared.guiIsNative = false; // fall through to the page
   }

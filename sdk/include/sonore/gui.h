@@ -970,9 +970,12 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
  * would put the UI thread's scheduling in the audio callback's critical path,
  * which is the classic way a plugin makes a DAW crackle.
  *
- * Overflow DROPS the newest event rather than blocking or growing. 256 slots is
- * dozens of frames of continuous knob dragging; if a host ever stalls
- * processing for that long, a stale gesture is worth less than a glitch.
+ * It never blocks and never grows. 256 slots is a few seconds of continuous
+ * knob dragging, and a host that is not draining -- a stopped transport, a
+ * suspended track -- outlasts that easily. An edit that finds the ring full
+ * takes the place of the last one waiting for the SAME parameter: it was
+ * refused, and once the host drained, the edits before it were applied over
+ * the value the user had left the knob at.
  *
  * But not every event: parameter edits stop short of the last kReserved
  * slots, which only gestures and notes may take. Those come in pairs, and
@@ -980,8 +983,9 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
  * while a knob was turned on a host that was not draining -- a track whose
  * processing it suspended -- lost its note-off to the knob's edits and
  * sounded for ever once the host drained, and a gesture lost its end and
- * stayed open. A refused edit loses only the host's report of it: every
- * wrapper writes the parameter on the main thread as well as queueing it.
+ * stayed open. An edit of a parameter with none waiting is refused, which
+ * loses only the host's report of it: every wrapper writes the parameter on
+ * the main thread as well as queueing it.
  */
 class UiEventQueue {
 public:
@@ -1002,15 +1006,24 @@ public:
     float value = 0.0f; ///< plain param value, or velocity 1..127
   };
 
-  /** [main thread] */
+  /** [main thread] False when the ring is full for this kind and, for a
+   *  parameter edit, none for the same parameter is waiting in it. */
   bool push(const Event& e) {
     const size_t w = write_.load(std::memory_order_relaxed);
     const size_t next = (w + 1) % kCapacity;
     const size_t used = (w + kCapacity - read_.load(std::memory_order_acquire)) % kCapacity;
     const size_t room = e.kind == Event::Kind::ParamSet ? kCapacity - 1 - kReserved : kCapacity - 1;
-    if (used >= room) return false; // full, for this kind
+    if (used >= room) {
+      if (e.kind != Event::Kind::ParamSet) return false;
+      const Replaced done = replaceLast(e, w, used);
+      if (done != Replaced::TooLate) return done == Replaced::Yes;
+      // The audio thread took that very slot as it was written, so it is
+      // draining. Queued as well, in the reserve if need be.
+      if (used >= kCapacity - 1) return false;
+    }
     const uint64_t serial = pushed_.load(std::memory_order_relaxed);
     slots_[w].event = e;
+    slots_[w].value.store(e.value, std::memory_order_relaxed);
     slots_[w].serial = serial;
     pushed_.store(serial + 1, std::memory_order_relaxed);
     write_.store(next, std::memory_order_release);
@@ -1024,12 +1037,17 @@ public:
     for (;;) {
       const size_t r = read_.load(std::memory_order_relaxed);
       if (r == write_.load(std::memory_order_acquire)) return false; // empty
-      const Slot slot = slots_[r];
+      const Slot& slot = slots_[r];
+      const uint64_t serial = slot.serial;
+      // Said BEFORE the value is read: see replaceLast().
+      taken_.store(serial + 1, std::memory_order_seq_cst);
+      Event event = slot.event;
+      event.value = slot.value.load(std::memory_order_seq_cst);
       read_.store((r + 1) % kCapacity, std::memory_order_release);
-      if (slot.event.kind == Event::Kind::ParamSet &&
-          slot.serial < staleBefore_.load(std::memory_order_acquire))
+      if (event.kind == Event::Kind::ParamSet &&
+          serial < staleBefore_.load(std::memory_order_acquire))
         continue;
-      *out = slot.event;
+      *out = event;
       return true;
     }
   }
@@ -1055,9 +1073,31 @@ private:
   /** An event and its place in the order of pushes, which is what
    *  supersedeParamEdits() is measured against. */
   struct Slot {
-    Event event;         ///< the event as pushed
-    uint64_t serial = 0; ///< how many pushes came before this one
+    Event event;                   ///< the event as pushed
+    std::atomic<float> value{0.0f}; ///< its value, which a later edit may replace
+    uint64_t serial = 0;           ///< how many pushes came before this one
   };
+
+  enum class Replaced { Yes, No, TooLate };
+  /**
+   * [main thread] Put `e`'s value in the last edit still waiting for its
+   * parameter. The slot may be the one the audio thread is taking: it says
+   * which it takes and then reads the value, this writes the value and then
+   * asks which was taken, all in one total order, so either it read the new
+   * value or this hears that it may not have.
+   */
+  Replaced replaceLast(const Event& e, size_t w, size_t used) {
+    const uint64_t stale = staleBefore_.load(std::memory_order_relaxed);
+    for (size_t back = 1; back <= used; ++back) {
+      Slot& slot = slots_[(w + kCapacity - back) % kCapacity];
+      if (slot.event.kind != Event::Kind::ParamSet || slot.event.index != e.index) continue;
+      if (slot.serial < stale) return Replaced::No; // it will be skipped, and so would this
+      slot.value.store(e.value, std::memory_order_seq_cst);
+      return taken_.load(std::memory_order_seq_cst) <= slot.serial ? Replaced::Yes : Replaced::TooLate;
+    }
+    return Replaced::No;
+  }
+
   static constexpr size_t kCapacity = 256;
   /** Slots only gestures and notes may fill: see the class comment. */
   static constexpr size_t kReserved = 64;
@@ -1068,6 +1108,8 @@ private:
    *  a VST3 host may change the program -- a whole-set write, which
    *  supersedes -- from a thread of its own. */
   std::atomic<uint64_t> pushed_{0};
+  /** Every event with a serial below this has been taken by pop(). */
+  std::atomic<uint64_t> taken_{0};
   std::atomic<uint64_t> staleBefore_{0};
 };
 

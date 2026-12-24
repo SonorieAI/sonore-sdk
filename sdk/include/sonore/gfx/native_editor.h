@@ -557,6 +557,7 @@ public:
       // separate window with separate input, and something has to pump it or a
       // drop-down opens and then ignores the mouse.
       popup_.tick();
+      if (onClock) onClock();
     };
 
     // A stepped parameter drops down a real menu, ticked at the current
@@ -845,6 +846,11 @@ public:
    * the correct behaviour for a format with no way to ask.
    */
   std::function<void(int width, int height)> onRequestResize;
+
+  /** After each tick of the open editor's clock, about 30 a second, on the
+   *  main thread. For the wrapper of a format that gives a plugin no other
+   *  main-thread call to report to its host from: Audio Units. */
+  std::function<void()> onClock;
 
   /** For tests and for the standalone, which drive components without a host.
    *  Null while a plugin's own editor is showing -- see customContent(). */

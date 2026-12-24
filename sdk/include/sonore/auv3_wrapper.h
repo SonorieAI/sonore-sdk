@@ -959,8 +959,10 @@ inline void drainUiEvents(Unit* unit) {
   while (unit->shared.uiEvents.pop(&e)) {
     switch (e.kind) {
       case UiEventQueue::Event::Kind::ParamSet:
-        if (e.index >= 0 && e.index < SONORE_NUM_PARAMS)
-          unit->shared.params[e.index] = clampToRange(kDesc.params[e.index], e.value);
+        // Written on the main thread already, before it was queued. Written
+        // again here it went over whatever the host had set since: a knob
+        // turned while stopped, undone in the host, came back at the next
+        // block.
         break;
       case UiEventQueue::Event::Kind::NoteOn: {
         const int velocity = (int) e.value;
