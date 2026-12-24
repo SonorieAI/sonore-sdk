@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <new>
 #include <thread>
 #include <vector>
@@ -273,6 +274,50 @@ int main() {
     std::snprintf(text, sizeof(text), "choosing no keyboard opens none, now or at the next launch "
                   "(%d open attempt(s))", app.midiOpens - before);
     check(closedAndRemembered && app.midiOpens == before && !app.midiOpen, text);
+
+    // The sound. A program with no project to keep it in opened on the
+    // defaults every time, whatever had been dialled in.
+    {
+      const auto fresh = [] { return std::unique_ptr<App>(new App()); };
+      const float was = kDesc.params[0].defaultValue;
+      const float left = was == kDesc.params[0].minValue ? kDesc.params[0].maxValue : kDesc.params[0].minValue;
+      std::error_code gone;
+      std::filesystem::remove(sessionPath(), gone);
+      auto first = fresh();
+      const bool nothingYet = !beginSession(*first, false) && first->instance.params[0] == was;
+      first->instance.params[0] = left;
+      const uint32_t wide = first->instance.guiWidth + 40;
+      first->instance.guiWidth = wide;
+      endSession();
+      const bool ended = !saveSession(); // no session, nothing written
+      auto second = fresh();
+      const bool back = beginSession(*second, false) && second->instance.params[0] == left &&
+                        second->instance.guiWidth == wide;
+      check(nothingYet && ended && back, "the sound and the window's size it was closed with are what it opens with");
+      prepare(*second, 44100.0, 256);
+      check(second->instance.params[0] == left, "...and opening a device does not put the defaults back");
+
+      const auto stamp = std::filesystem::last_write_time(sessionPath());
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      const bool unchanged = saveSession() && std::filesystem::last_write_time(sessionPath()) == stamp;
+      endSession();
+      auto third = fresh();
+      check(unchanged && !beginSession(*third, true) && third->instance.params[0] == was,
+            "an unchanged sound is not written again, and --fresh starts from the defaults");
+      sessionOwner() = nullptr;
+
+      // Half a file, as a full disk or a failing one leaves.
+      std::filesystem::resize_file(sessionPath(), std::filesystem::file_size(sessionPath()) / 2);
+      auto fourth = fresh();
+      const bool refused = !beginSession(*fourth, false) && fourth->instance.params[0] == was;
+      sessionOwner() = nullptr;
+      std::filesystem::remove(sessionPath(), gone);
+      auto offline = fresh();
+      prepare(*offline, 48000.0, 256, true);
+      saveSession();
+      check(refused && !std::filesystem::exists(sessionPath()),
+            "a damaged one opens on the defaults, and a render leaves none behind");
+    }
     std::error_code ec;
     std::filesystem::remove_all(scratch, ec);
   }

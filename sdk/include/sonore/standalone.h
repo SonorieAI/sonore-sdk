@@ -409,6 +409,8 @@ struct App {
   StandaloneScratch scratch;
   /** Whether the parameters have been given their defaults yet. See prepare(). */
   bool paramsInitialised = false;
+  /** What the session's file holds, so an unchanged sound is not written. */
+  std::vector<uint8_t> savedSession;
   /** --verify, which asks about the plugin and not about its licence: a
    *  demo's hiss is not the silence it checks for, and nothing it renders is
    *  heard or kept. Only a licensed build reads it. */
@@ -682,6 +684,66 @@ inline void initialiseParams(App& app) {
   for (int i = 0; i < SONORE_NUM_PARAMS && i < kDesc.numParams; ++i)
     app.instance.params[i] = kDesc.params[i].defaultValue;
   app.paramsInitialised = true;
+}
+
+// ── The sound the user left ──────────────────────────────────────────────────
+//
+// In a host the project keeps a plugin's state. A standalone has no project:
+// it opened on the plugin's defaults every time, and whatever had been dialled
+// in was gone with the window. It is kept in a file beside the settings, as
+// the blob every host is given -- parameters, the DSP's own state, the
+// editor's size -- when the window closes, and now and then before that,
+// because a program is not always closed by its window.
+
+/** The file, or empty when there is no user folder to keep one in. */
+inline std::string sessionPath() { return userSettingsPath(kDesc.id, "session"); }
+
+/** The program whose sound saveSession() keeps, or null: only a window's. A
+ *  render, a test and --play start from the defaults and leave no trace. */
+inline App*& sessionOwner() {
+  static App* app = nullptr;
+  return app;
+}
+
+/** [main-thread] Write the sound to its file if it is not what is there.
+ *  Nothing without a session. True when the file holds it. */
+inline bool saveSession() {
+  App* app = sessionOwner();
+  if (!app) return false;
+  std::vector<uint8_t> blob;
+  if (!clapwrap::captureStateBlob(&app->instance, blob)) return false;
+  if (blob == app->savedSession) return true;
+  if (!::sonore::detail::writeFileAtomically(sessionPath(), blob)) return false;
+  app->savedSession = std::move(blob);
+  return true;
+}
+
+/** [main-thread] Begin a session, before any device opens: the sound the last
+ *  one ended with, or the plugin's defaults when there is none, when it cannot
+ *  be read, or when `fresh` asks for them. True when a sound came back. */
+inline bool beginSession(App& app, bool fresh) {
+  initialiseParams(app);
+  sessionOwner() = &app;
+  if (fresh) return false;
+  std::FILE* f = ::sonore::pathio::open(sessionPath().c_str(), "rb");
+  if (!f) return false;
+  // A blob that is cut short or damaged is refused whole, with nothing applied.
+  const bool loaded = clapwrap::loadStateBody(
+      &app.instance, [f](void* data, size_t size) -> size_t { return std::fread(data, 1, size, f); });
+  std::fclose(f);
+  if (!loaded) {
+    std::fprintf(stderr, "[sonore] the last session could not be read; starting from the defaults\n");
+    return false;
+  }
+  clapwrap::captureStateBlob(&app.instance, app.savedSession);
+  return true;
+}
+
+/** [main-thread] The window has closed: keep the sound, and end the session. */
+inline void endSession() {
+  if (sessionOwner() && !saveSession())
+    std::fprintf(stderr, "[sonore] the session could not be saved\n");
+  sessionOwner() = nullptr;
 }
 
 /** `offline` is a render no device is waiting for (--render, --verify): the
@@ -1547,6 +1609,7 @@ struct Options {
   const char* renderPath = nullptr; ///< --render: the WAV an offline render writes.
   const char* shotPath = nullptr;   ///< --shot: the screenshot to save (Windows).
   bool playOnly = false;            ///< --play: live audio without a window.
+  bool fresh = false;               ///< --fresh: the plugin's defaults, not the sound the last run ended with.
   double seconds = 2.0;             ///< How long --render, --play, --shot and --capture run; main() takes 0 to 3600.
   /** Material to feed an effect, instead of the built-in test tone. */
   const char* inputPath = nullptr;
@@ -1604,6 +1667,9 @@ inline void printUsage(const char* program) {
       "  --capture <out.wav>      record the live input through the plugin for --seconds\n"
       "  --seconds <s>            length for --render, --shot and --capture (at most 3600)\n"
       "  --switch-devices         (Windows) open and play every output device in turn, then exit\n"
+      "\n"
+      "The sound (kept when the window closes, and opened with the next time):\n"
+      "  --fresh                  start from the plugin's defaults instead\n"
       "\n"
       "Audio devices (a chosen device is remembered for the next run):\n"
       "  --devices                list the output devices (* = current)\n"
@@ -1680,6 +1746,7 @@ inline Options parseOptions(int argc, char** argv) {
     else if (std::strcmp(arg, "--device") == 0) opt.deviceIndex = index();
     else if (std::strcmp(arg, "--verify") == 0) opt.verifyMode = true;
     else if (std::strcmp(arg, "--test-signal") == 0) opt.testSignal = true;
+    else if (std::strcmp(arg, "--fresh") == 0) opt.fresh = true;
     // The optional seconds after the path, as the usage at the top of this
     // file and the README both show. Only the path used to be read, so
     // `--render out.wav 10` rendered the default two seconds and left "10"
@@ -1891,6 +1958,8 @@ struct DeviceHub {
   std::string inputEntry{};
   /** The last list handed to the page, so a poll can tell new from same. */
   std::string lastPushed_{};
+  /** When the sound is next written down while the window is open. */
+  std::chrono::steady_clock::time_point nextSave_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
   /** The bar over the plugin's own editor while that is what the window
    *  shows, else null and the page is told. The window owns it. */
   gfx::StandaloneShell* shell = nullptr;
@@ -2229,6 +2298,11 @@ inline void pollDevices(Instance* inst, DeviceHub& hub, uint64_t& nextPollTick,
   if (hub.serviceDeviceLost()) pushDevices(inst, hub);
   if (tick < nextPollTick) return;
   nextPollTick = tick + everyTicks;
+  // A crash, a power cut or a log-out costs half a minute of knobs, not all.
+  if (std::chrono::steady_clock::now() >= hub.nextSave_) {
+    hub.nextSave_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    saveSession();
+  }
   followMidi(hub.app);
   // Only when it actually differs. Pushing an identical list every two
   // seconds would rebuild the page's <select> under whatever the user was
@@ -2377,6 +2451,15 @@ inline uint32_t shellHeight() {
   return showsOwnEditor() ? (uint32_t) gfx::StandaloneShell::kBarHeight : 0u;
 }
 
+/** The window's client is `width` by `height` logical pixels: what the session
+ *  keeps is the editor's share of it. */
+inline void noteWindowSize(Instance* inst, double width, double height) {
+  const double editor = height - (double) shellHeight();
+  if (width < 1.0 || editor < 1.0) return;
+  inst->guiWidth = (uint32_t) (width + 0.5);
+  inst->guiHeight = (uint32_t) (editor + 0.5);
+}
+
 /** Open the plugin's own editor in `parent`, under the bar, with the pickers
  *  driving `hub`. False when there is none, or it would not open. The shell
  *  goes with the window: closeShell() before `hub` does. */
@@ -2419,6 +2502,9 @@ inline bool openShell(Instance* inst, DeviceHub& hub, void* parent, uint64_t& ui
   inst->nativeEditor.onClock = [inst, &hub, &uiTick, &nextPoll] {
     clapwrap::reportOutputGuard(inst);
     dropUnplayedEvents(inst, hub);
+#if !defined(_WIN32) // whose window says when it is maximised, which is not a size to come back at
+    if (hub.shell) noteWindowSize(inst, (double) hub.shell->bounds().w, (double) hub.shell->bounds().h);
+#endif
     pollDevices(inst, hub, nextPoll, ++uiTick, 30);
   };
   inst->guiIsNative = inst->nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams,
@@ -2531,6 +2617,12 @@ inline LRESULT CALLBACK appWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     PostQuitMessage(0);
     return 0;
   }
+  // Logging out or shutting down: the program may be gone as soon as this
+  // returns, and its window is never closed.
+  if (msg == WM_ENDSESSION) {
+    if (wp) saveSession();
+    return 0;
+  }
   // The window moved to a monitor with a different scale: Windows says where
   // it should now sit, in device pixels, and the webview follows the client.
   if (msg == 0x02E0 /* WM_DPICHANGED */ && inst) {
@@ -2542,6 +2634,8 @@ inline LRESULT CALLBACK appWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
   }
   if (msg == WM_SIZE && inst && wp != SIZE_MINIMIZED) {
+    if (wp == SIZE_RESTORED)
+      noteWindowSize(inst, (double) LOWORD(lp) / inst->guiScale, (double) HIWORD(lp) / inst->guiScale);
     if (inst->guiIsNative) {
       inst->nativeEditor.setSize((int) ((double) LOWORD(lp) / inst->guiScale + 0.5),
                                  (int) ((double) HIWORD(lp) / inst->guiScale + 0.5));
@@ -2698,6 +2792,7 @@ inline HWND createAppWindow(App& app, double dpiScale) {
  *  the process's exit code: 0 when it ran, 1 when the audio could not start
  *  or a test mode (--switch-devices, --shot) failed. */
 inline int runInteractive(App& app, const Options& opt) {
+  if (!opt.playOnly && !opt.shotPath) beginSession(app, opt.fresh);
   PlatformAudio audio;
   // ASIO instead of the system output, when a driver was named -- or when one
   // was named LAST time and nothing has said otherwise since. Choosing a
@@ -2845,6 +2940,20 @@ inline int runInteractive(App& app, const Options& opt) {
     if (auto getDpi = (DpiFn) (void*) GetProcAddress(user32, "GetDpiForSystem"))
       dpiScale = (double) getDpi() / 96.0;
   }
+  // The size kept from the last run may be from a larger screen: no larger than
+  // this one leaves free, title bar and all, while the plugin allows it.
+  RECT work{}, frame{};
+  AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE);
+  if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
+    const auto fit = [dpiScale](uint32_t& logical, LONG room) {
+      const double most = (double) room / dpiScale;
+      if (most >= 1.0 && (double) logical > most) logical = (uint32_t) most;
+    };
+    fit(app.instance.guiWidth, (work.right - work.left) - (frame.right - frame.left));
+    fit(app.instance.guiHeight, (work.bottom - work.top) - (frame.bottom - frame.top) -
+                                    (LONG) clapwrap::scaledPixels(shellHeight(), dpiScale));
+    clapwrap::clampEditorSize(&app.instance.guiWidth, &app.instance.guiHeight);
+  }
   HWND hwnd = createAppWindow(app, dpiScale);
   if (!hwnd) {
     std::fprintf(stderr, "[sonore] no window\n");
@@ -2909,6 +3018,7 @@ inline int runInteractive(App& app, const Options& opt) {
     Sleep(5);
   }
 done:
+  endSession();
   closeShell(inst, hub);
   inst->webview.destroy();
   audio.stop();
@@ -3102,6 +3212,7 @@ private:
 #endif
 
 inline int runInteractive(App& app, const Options& opt) {
+  if (!opt.playOnly && !opt.shotPath) beginSession(app, opt.fresh);
   PlatformAudio audio;
   const bool audioOk = startLiveAudio(app, audio, opt.deviceIndex);
   // Once, whichever backend just opened. A keyboard belongs to the program,
@@ -3143,6 +3254,7 @@ inline int runInteractive(App& app, const Options& opt) {
       frame.show(inst);
       while (frame.step(inst)) {
       }
+      endSession();
       closeShell(inst, hub);
       audio.stop();
       return 0;
@@ -3174,6 +3286,7 @@ inline int runInteractive(App& app, const Options& opt) {
   a.gtk_widget_show_all(window);
 
   a.gtk_main();
+  endSession();
   inst->webview.destroy();
   audio.stop();
   return 0;
@@ -3188,10 +3301,99 @@ inline int runInteractive(App& app, const Options& opt) {
 namespace sonore {
 namespace standalone {
 
-// Compiled on macOS since 2026-09-01, and the offline modes run there under
-// ctest; this interactive path (a real device, a real window) has not, because
-// no macOS test opens either.
+/**
+ * What makes a program with a window into a Mac application.
+ *
+ * Two things every other platform does without being asked. A program here goes
+ * on when its last window has closed, so the red button left one with no window
+ * at all, still playing, that only the Dock could stop. And Command-V is a MENU
+ * ITEM: with no Edit menu there is no paste, nor Command-Q, and a licence code
+ * had to be typed in by hand.
+ */
+namespace mac {
+
+/** What has to be finished before the process ends. Quitting does not come back
+ *  out of -[NSApplication run]: it calls exit(), which takes the plugin apart
+ *  while the device is still asking it for sound. */
+inline std::function<void()>& atQuit() {
+  static std::function<void()> finish;
+  return finish;
+}
+
+inline void willTerminate(id, SEL, id) {
+  std::function<void()> finish;
+  finish.swap(atQuit()); // once
+  if (finish) finish();
+}
+inline BOOL quitsWithItsWindow(id, SEL, id) { return YES; }
+
+inline id menu(const char* title) {
+  using cocoa::msg;
+  return msg<id>(msg<id>(cocoa::cls("NSMenu"), sel_registerName("alloc")),
+                 sel_registerName("initWithTitle:"), cocoa::nsString(title));
+}
+
+inline void addItem(id menu, const std::string& title, const char* action, const char* key) {
+  cocoa::msg<id>(menu, sel_registerName("addItemWithTitle:action:keyEquivalent:"),
+                 cocoa::nsString(title), sel_registerName(action), cocoa::nsString(key));
+}
+
+inline void addMenu(id bar, id menu) {
+  using cocoa::msg;
+  id item = msg<id>(msg<id>(cocoa::cls("NSMenuItem"), sel_registerName("alloc")),
+                    sel_registerName("init"));
+  msg<void>(item, sel_registerName("setSubmenu:"), menu);
+  msg<void>(bar, sel_registerName("addItem:"), item);
+  msg<void>(item, sel_registerName("release"));
+  msg<void>(menu, sel_registerName("release")); // the bar has them both now
+}
+
+/** Menus and a delegate, before `run`. */
+inline void prepareApplication(id nsapp, const char* name) {
+  using cocoa::msg;
+  // Named after an address of ours: two SDK builds in a process each get one.
+  char className[96];
+  std::snprintf(className, sizeof(className), "SonoreAppDelegate_%llx",
+                (unsigned long long) (uintptr_t) (void*) &willTerminate);
+  Class c = objc_getClass(className);
+  if (!c && (c = objc_allocateClassPair((Class) cocoa::cls("NSObject"), className, 0)) != nullptr) {
+    class_addMethod(c, sel_registerName("applicationWillTerminate:"), (IMP) willTerminate, "v@:@");
+    class_addMethod(c, sel_registerName("applicationShouldTerminateAfterLastWindowClosed:"),
+                    (IMP) quitsWithItsWindow, "c@:@");
+    objc_registerClassPair(c);
+  }
+  // Never released: an application does not keep its delegate, and lasts as
+  // long as the process does.
+  if (c)
+    msg<void>(nsapp, sel_registerName("setDelegate:"),
+              msg<id>(msg<id>((id) c, sel_registerName("alloc")), sel_registerName("init")));
+
+  id bar = menu("");
+  id app = menu(name);
+  addItem(app, std::string("Hide ") + name, "hide:", "h");
+  addItem(app, std::string("Quit ") + name, "terminate:", "q");
+  addMenu(bar, app);
+  // To whoever has the keyboard: the page, or the plugin's own editor.
+  id edit = menu("Edit");
+  addItem(edit, "Undo", "undo:", "z");
+  addItem(edit, "Redo", "redo:", "Z");
+  addItem(edit, "Cut", "cut:", "x");
+  addItem(edit, "Copy", "copy:", "c");
+  addItem(edit, "Paste", "paste:", "v");
+  addItem(edit, "Select All", "selectAll:", "a");
+  addMenu(bar, edit);
+  id window = menu("Window");
+  addItem(window, "Minimize", "performMiniaturize:", "m");
+  addItem(window, "Close", "performClose:", "w");
+  addMenu(bar, window);
+  msg<void>(nsapp, sel_registerName("setMainMenu:"), bar);
+  msg<void>(bar, sel_registerName("release"));
+}
+
+} // namespace mac
+
 inline int runInteractive(App& app, const Options& opt) {
+  if (!opt.playOnly && !opt.shotPath) beginSession(app, opt.fresh);
   PlatformAudio audio;
   const bool audioOk = startLiveAudio(app, audio, opt.deviceIndex);
   // Once, whichever backend just opened. A keyboard belongs to the program,
@@ -3215,6 +3417,7 @@ inline int runInteractive(App& app, const Options& opt) {
   id nsapp = msg<id>(cls("NSApplication"), sel_registerName("sharedApplication"));
   // NSApplicationActivationPolicyRegular = 0: a normal app with a Dock icon.
   msg<void>(nsapp, sel_registerName("setActivationPolicy:"), (long) 0);
+  mac::prepareApplication(nsapp, kDesc.name);
 
   const cocoa::CGRectStruct frame{{100.0, 100.0},
                                   {(double) app.instance.guiWidth,
@@ -3258,11 +3461,15 @@ inline int runInteractive(App& app, const Options& opt) {
 
   msg<void>(window, sel_registerName("makeKeyAndOrderFront:"), (id) nullptr);
   msg<void>(nsapp, sel_registerName("activateIgnoringOtherApps:"), (BOOL) YES);
+  // Set before `run`, which quitting does not return from.
+  mac::atQuit() = [inst, &hub, &audio] {
+    endSession();
+    closeShell(inst, hub);
+    inst->webview.destroy();
+    audio.stop();
+  };
   msg<void>(nsapp, sel_registerName("run"));
-
-  closeShell(inst, hub);
-  inst->webview.destroy();
-  audio.stop();
+  mac::willTerminate(nullptr, nullptr, nullptr); // stopped some other way: the same end
   return 0;
 }
 

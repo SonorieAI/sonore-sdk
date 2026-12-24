@@ -147,6 +147,7 @@ Numerics
 
 #### Sessions and state
 
+- The standalone application opens with the sound it was closed with, and at that size where the window is Windows' or shows the plugin's own editor: `session.dat` beside its settings, written when the window closes, every half minute while it is open and the sound has changed, at a log-out on Windows, and when a phone app goes to the background. `--fresh` starts from the plugin's defaults, which is what every start did. `--render`, `--verify`, `--play` and `--shot` still do.
 - The state format is version 6: it remembers which preset is loaded, so a session reopens on it. Every earlier version still loads; a session saved by this build does not load in an older one. A factory preset now loads through the state-restore path, as a user preset does. (3142887)
 - **VST3 class ids follow Steinberg's convention, so on Windows they change.** The 16 bytes were the same on every platform, which made their text -- what a DAW's session and a .vstpreset record -- differ between Windows and macOS, so a session moved between them lost the plugin. They are now stored as the VST3 SDK stores a GUID (COM order on Windows, vst3_uid.h), the same text everywhere. A VST3 session saved on Windows with a build from before this change does not find the plugin again; macOS and Linux ids are unchanged, and CLAP, AU and LV2 are not affected. The SDK's own host names VST3 classes by the same text, so a .vstpreset another host wrote matches. (791eb3a)
 - `sha256File` returns an empty string when the file cannot be read to its end. It returned the digest of the bytes read before the error, which compares unequal to the real one without saying why. (3434965)
@@ -208,6 +209,7 @@ Numerics
 
 #### Drawing
 
+- A choice longer than its drop-down ends in an ellipsis, in every look; it ran on over the arrow and was cut off. `Font::fitted()` does it for any text.
 - `FlexBox` resolves lengths as CSS does when a minimum is met: an item's neighbours give up the room, where the row ran over its edge. Items with no room between them run over the edge and not over each other, and a `Grid` cell smaller than its margins is empty.
 - An accented letter that borrows no other glyph's metrics is placed by its own bearing, as FreeType places it, and a glyph the font gives no bearing for is where it was drawn.
 - `drawImage()` under a rotation fills the box round the image; at 45 degrees nothing was drawn at all. A path goes on after `close()` from where the closed shape began. A line of no length with square caps is a square.
@@ -705,6 +707,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Standalone
 
+- On macOS, closing the window ends the program, which went on playing with no window; Command-Q quits, and Command-V, C, X, A and Z reach the page or the editor. It had no menu bar, and those are menu items there.
 - A MIDI keyboard pulled out lets go of the notes it was holding, and plays again when it is plugged back in. A held note sounded for ever, and the keyboard did nothing until it was chosen again. One plugged in after the program started is found as well.
 - `--midi-in-file` tells the plugin the song's tempo, position and time signature through `setTransport()`. A synced delay ran at 120 beside notes placed by the file's own tempo.
 - A plugin that asks is told its extra outputs and its sidechain are not in use.

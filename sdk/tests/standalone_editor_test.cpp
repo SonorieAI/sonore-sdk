@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 namespace {
 int g_failures = 0;
@@ -94,6 +95,7 @@ int main() {
 #endif
   wait();
   check(fills(1000.0, 700.0), "and follows the window's edge");
+  check(inst->guiWidth == 1000 && inst->guiHeight == 700 - shellHeight(), "which is the size the session keeps");
 
   hub.shell->settingsButton().setToggled(true);
   check(hub.shell->settingsOpen() && hub.shell->outputBox().selectedText() == "None (no output open)",
@@ -132,6 +134,33 @@ int main() {
 #else
   frame.close();
   x.XCloseDisplay(display);
+#endif
+#if defined(__APPLE__)
+  // The menus and the delegate, without which the red button left a program
+  // with no window, and Command-Q, Command-V did nothing. Last: quitting does
+  // not come back.
+  id nsapp = msg<id>(cls("NSApplication"), sel_registerName("sharedApplication"));
+  mac::prepareApplication(nsapp, kDesc.name);
+  const auto actionFor = [&](long menu, const char* title) {
+    id item = msg<id>(msg<id>(nsapp, sel_registerName("mainMenu")), sel_registerName("itemAtIndex:"), menu);
+    item = msg<id>(msg<id>(item, sel_registerName("submenu")), sel_registerName("itemWithTitle:"),
+                   sonore::cocoa::nsString(title));
+    return item ? msg<SEL>(item, sel_registerName("action")) : (SEL) nullptr;
+  };
+  check(actionFor(0, (std::string("Quit ") + kDesc.name).c_str()) == sel_registerName("terminate:") &&
+            actionFor(1, "Paste") == sel_registerName("paste:"),
+        "there is a menu to quit with, and one to paste with");
+  check(msg<BOOL>(msg<id>(nsapp, sel_registerName("delegate")),
+                  sel_registerName("applicationShouldTerminateAfterLastWindowClosed:"), nsapp) == YES,
+        "closing the window ends the program");
+  mac::atQuit() = [] {
+    check(true, "and what has to be finished first is");
+    std::printf("%d failure(s)\n", g_failures);
+    std::fflush(stdout);
+    std::_Exit(g_failures ? 1 : 0);
+  };
+  msg<void>(nsapp, sel_registerName("terminate:"), (id) nullptr);
+  check(false, "quitting ends the program");
 #endif
   std::printf("%d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;

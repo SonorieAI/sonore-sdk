@@ -592,11 +592,15 @@ layout before loading code, so metadata that disagrees with `connect_port()` is
 a crash, and generating both from one descriptor makes disagreement impossible.
 
 The standalone opens the plugin's face in its own window with live OS audio: its
-webview page, or the native editor it draws itself, under a bar that picks the output, the input and the MIDI keyboard. An effect opens on silence and says how to feed it: `--input <file>`
+webview page, or the native editor it draws itself, under a bar that picks the
+output, the input and the MIDI keyboard. An effect opens on silence and says how
+to feed it: `--input <file>`
 plays a file through it (at the file's own rate, which must be the device's --
 48 kHz in the offline modes), `--input-device <n>` takes a live input (`--inputs`
 lists them), and `--test-signal` plays a built-in source (a saw arpeggio,
-harmonically rich enough that filters and drive are audible). `--help` lists
+harmonically rich enough that filters and drive are audible). The sound is
+kept when the window closes and opened with the next time; `--fresh` starts from
+the plugin's defaults. `--help` lists
 every option: devices, ASIO, MIDI ports and files, capture, and the track the
 plugin is told it is on. Instruments are played from the
 on-screen keyboard the generated page grows for them. And because an app

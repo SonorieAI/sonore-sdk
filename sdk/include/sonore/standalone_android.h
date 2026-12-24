@@ -42,8 +42,9 @@ public:
     android::keepScreenOn(activity);
     tellHostInfo(app_);
     // The parameters' defaults before anything reads them: the editor opens
-    // before the audio does, and prepare() is what sets them otherwise.
-    initialiseParams(app_);
+    // before the audio does, and prepare() is what sets them otherwise. Then
+    // the sound the app was left with.
+    beginSession(app_, false);
     clapwrap::primeParamsBlock(&app_.instance);
     if (!kDesc.isInstrument && !android::hasPermission(kRecordAudio))
       android::requestPermission(kRecordAudio);
@@ -51,7 +52,11 @@ public:
   }
 
   void started() override { startSound(); }
-  void stopped() override { stopSound(); }
+  /** The sound is kept here: an app nobody sees is ended without a word. */
+  void stopped() override {
+    stopSound();
+    saveSession();
+  }
 
   /** Back from the permission dialog, among other things: the input opens now
    *  if it may. */

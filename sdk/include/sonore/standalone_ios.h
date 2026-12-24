@@ -254,7 +254,11 @@ inline BOOL didFinishLaunching(id, SEL, id, id) {
 }
 
 inline void didBecomeActive(id, SEL, id) { startSound(); }
-inline void didEnterBackground(id, SEL, id) { stopSound(); }
+/** The sound is kept here: an app in the background is ended without a word. */
+inline void didEnterBackground(id, SEL, id) {
+  stopSound();
+  saveSession();
+}
 
 inline Class delegateClass() {
   static Class klass = [] {
@@ -287,7 +291,7 @@ inline int runApp(App& app, const Options& opt) {
     return 0;
   }
   rt().app = &app;
-  initialiseParams(app);
+  beginSession(app, opt.fresh);
   clapwrap::primeParamsBlock(&app.instance);
   Class delegate = delegateClass();
   if (!delegate) {
