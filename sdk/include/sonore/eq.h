@@ -259,7 +259,13 @@ inline void worstMisses(Shape shape, double w0, double q, double gain, const dou
 inline void designCoefficients(Shape shape, float hz, float q, float gainDb, float sr, bool useMatched,
                                double c[5]) {
   const double f = (double) clampf(hz, 10.0f, sr * 0.45f);
-  const double qq = q < 0.05f ? 0.05 : (double) q;
+  // A Q that is not a number to the least, as clampf sends a NaN frequency,
+  // and a gain that is not one to 0 dB; a finite one held to +-200 dB. Past
+  // about 6000 dB the linear gain is no double, and a NaN or infinite gain or
+  // a NaN Q put NaN in every coefficient -- the band silent until set again.
+  const double qq = q >= 0.05f ? (double) q : 0.05;
+  if (!std::isfinite(gainDb)) gainDb = 0.0f;
+  gainDb = clampf(gainDb, -200.0f, 200.0f);
   double m[5];
   if (useMatched && matchedCoefficients(shape, f, qq, gainDb, sr, m)) {
     if (shape == Shape::Bell || shape == Shape::LowShelf || shape == Shape::HighShelf) {
@@ -290,12 +296,13 @@ inline void designBand(IirSection& filter, Shape shape, float hz, float q, float
   filter.setCoefficients(c[0], c[1], c[2], c[3], c[4]);
 }
 
-/** ...and into a float Biquad, for a caller that holds one. */
+/** ...and into a Biquad, for a caller that holds one: in double, which is
+ *  how a Biquad keeps them. */
 inline void designBand(Biquad& filter, Shape shape, float hz, float q, float gainDb, float sr,
                        bool useMatched = true) {
   double c[5];
   designCoefficients(shape, hz, q, gainDb, sr, useMatched, c);
-  filter.setCoefficients((float) c[0], (float) c[1], (float) c[2], (float) c[3], (float) c[4]);
+  filter.setCoefficientsDouble(c[0], c[1], c[2], c[3], c[4]);
 }
 
 } // namespace eqdetail

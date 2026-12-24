@@ -872,7 +872,7 @@ int main(int argc, char** argv) {
   // become the INPUT, aligned to the latency the plugin itself publishes on
   // its designated output port.
   if (!instrument && !expectMidiOut) {
-    int enabledIdx = -1, latencyIdx = -1;
+    int enabledIdx = -1, latencyIdx = -1, switchIdx = -1;
     for (const PortInfo& p : ports) {
       // By SYMBOL, not by position. This used to take "the last control input
       // port", which was lv2:enabled right up until lv2:freeWheeling was added
@@ -881,6 +881,21 @@ int main(int argc, char** argv) {
       // this now.
       if (p.control && p.input && p.symbol == "enabled") enabledIdx = p.index;
       if (p.control && p.output && p.symbol == "latency") latencyIdx = p.index;
+      if (p.control && p.input && p.symbol == "biglatency") switchIdx = p.index;
+    }
+    // A latency that moves, moves on the port in the SAME run(). A host reads
+    // it when run() returns, and a bounce may have no next one: the port was
+    // written before the DSP ran, so it told the host a block late.
+    if (switchIdx >= 0 && latencyIdx >= 0) {
+      descriptor->run(handle, kFrames);
+      const float before = controlValues[(size_t) latencyIdx];
+      controlValues[(size_t) switchIdx] = 1.0f;
+      descriptor->run(handle, kFrames);
+      check(controlValues[(size_t) latencyIdx] > before,
+            "a latency behind a switch is on its port when the block returns");
+      controlValues[(size_t) switchIdx] = 0.0f;
+      descriptor->run(handle, kFrames);
+      check(controlValues[(size_t) latencyIdx] == before, "and again when it is switched back");
     }
     check(enabledIdx >= 0, "an lv2:enabled control port exists");
     // Only a DSP that declares latencySamples() grows the lv2:latency port --
@@ -1173,6 +1188,33 @@ int main(int argc, char** argv) {
       check(secondBack, "…the seven-byte SysEx in front of it survives too");
       check(ordered, "…and the sequence is in time order, SysEx and notes interleaved");
       check(shortLengths, "…every short message exactly as long as its status says");
+
+      // Out of room, it is the SysEx that gives way. Room here for the
+      // seven-byte SysEx and both short messages, and not for the discovery
+      // as well: the writer stopped at the first event that did not fit, so
+      // the discovery took the controller and the program change with it --
+      // and where those are a note-off, a note that never ends.
+      const uint32_t shortEvent = (uint32_t) sizeof(LV2_Atom_Event) + 8u;
+      const uint32_t capacity = (uint32_t) sizeof(LV2_Atom_Sequence_Body) + shortEvent * 3u +
+                                (uint32_t) sizeof(LV2_Atom_Event) + 24u;
+      descriptor->connect_port(handle, (uint32_t) portMidiIn, inSeq);
+      outSeq->atom.size = capacity;
+      outSeq->atom.type = UridMap::mapCb(&urids, LV2_ATOM__Sequence);
+      descriptor->run(handle, kFrames);
+      descriptor->connect_port(handle, (uint32_t) portMidiIn, seq);
+      bool controllerKept = false, programKept = false;
+      const auto* tightEnd = (const uint8_t*) &outSeq->body + outSeq->atom.size;
+      for (const uint8_t* q = begin; q + sizeof(LV2_Atom_Event) <= tightEnd;) {
+        const auto* ev = (const LV2_Atom_Event*) q;
+        const uint8_t* body = q + sizeof(LV2_Atom_Event);
+        if (body + ev->body.size > tightEnd) break;
+        if (body[0] == 0xB0) controllerKept = true;
+        if (body[0] == 0xC0) programKept = true;
+        q += sizeof(LV2_Atom_Event) + ((ev->body.size + 7u) & ~7u);
+      }
+      check(outSeq->atom.size <= capacity, "…a sequence with too little room is not overrun");
+      check(controllerKept && programKept,
+            "…and what does not fit is the SysEx, not the short messages after it");
     }
   }
 

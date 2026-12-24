@@ -3700,17 +3700,19 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewCheckSizeConstraint(void* se
   // In LOGICAL units, as onSize clamps: the rect is device pixels and the
   // limits are not. Clamping the device numbers halved the effective limits
   // at 200% -- the maximum allowed half the size, and a drag to the minimum
-  // left the host's window smaller than the editor onSize then produced. A
-  // dimension the clamp did not move comes back exactly as asked.
+  // left the host's window smaller than the editor onSize then produced.
+  //
+  // What comes back is the size onSize will make it: the editor is a whole
+  // number of LOGICAL pixels, so at 2x an odd width handed back as asked was
+  // agreed to and then given one pixel more.
   View* view = ownerOfView(self);
   const double sc = view && view->contentScale > 0.0f ? (double) view->contentScale : 1.0;
   const Steinberg_int32 askedW = rect->right - rect->left, askedH = rect->bottom - rect->top;
-  const uint32_t logicalW = (uint32_t) ((double) (askedW > 0 ? askedW : 0) / sc + 0.5);
-  const uint32_t logicalH = (uint32_t) ((double) (askedH > 0 ? askedH : 0) / sc + 0.5);
-  uint32_t w = logicalW, h = logicalH;
+  uint32_t w = (uint32_t) ((double) (askedW > 0 ? askedW : 0) / sc + 0.5);
+  uint32_t h = (uint32_t) ((double) (askedH > 0 ? askedH : 0) / sc + 0.5);
   clapwrap::clampEditorSize(&w, &h);
-  if (w != logicalW) rect->right = rect->left + (Steinberg_int32) scaled(w, (float) sc);
-  if (h != logicalH) rect->bottom = rect->top + (Steinberg_int32) scaled(h, (float) sc);
+  rect->right = rect->left + (Steinberg_int32) scaled(w, (float) sc);
+  rect->bottom = rect->top + (Steinberg_int32) scaled(h, (float) sc);
   return Steinberg_kResultTrue;
 }
 

@@ -69,7 +69,7 @@ public:
     float kneeDb = 6.0f;         ///< soft-knee width in dB around the threshold; 0 is a hard knee
     float attackMs = 5.0f;       ///< ms to 63% of a move toward more gain change, at least 0.05
     float releaseMs = 80.0f;     ///< ms to 63% of the way back, at least 1
-    float rangeDb = 12.0f;       ///< the dynamic movement never exceeds this; keep it 0 or more
+    float rangeDb = 12.0f;       ///< the dynamic movement never exceeds this; under 0, or NaN, is 0
     bool upward = false;         ///< lift when quiet instead of cut when loud
     bool enabled = false;        ///< false: the band is skipped entirely, its filter not run
   };
@@ -92,6 +92,10 @@ public:
   void setBand(int i, const Band& b) {
     if (i < 0 || i >= Bands) return;
     band_[i] = b;
+    // A range under 0 (or not a number) is 0: the cap is on how far the band
+    // moves, and a negative one moved it the other way by that much. At
+    // -1e30 the band's gain was 1e30 dB, and the band NaN for good.
+    if (!(band_[i].rangeDb >= 0.0f)) band_[i].rangeDb = 0.0f;
     configure(i);
   }
   /** Silence: filter and detector state, envelopes and dynamic gains to

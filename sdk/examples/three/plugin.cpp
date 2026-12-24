@@ -24,6 +24,10 @@ struct SonoreDsp {
   sonore::TiltEq tilt[2];
   sonore::Smooth outSm;
   float lastTilt = 1000.0f;
+  // Put on the controls in the first block after a (re)start, rather than
+  // gliding to them from unity: a host prepares or resets at every start of
+  // play, and a track turned down was heard at full level for that glide.
+  bool arrived = false;
 
   void prepare(const sonore::ProcessSpec& spec) {
     for (auto& t : tilt) {
@@ -34,6 +38,7 @@ struct SonoreDsp {
     lastTilt = 1000.0f;
     outSm.setup((float) spec.sampleRate, 20.0f);
     outSm.snap(1.0f);
+    arrived = false;
   }
 
   void process(sonore::AudioBlock<float>& io, const float* p) {
@@ -43,6 +48,10 @@ struct SonoreDsp {
       lastTilt = p[0];
     }
     const float out = sonore::dbToGain(p[1]);
+    if (!arrived) {
+      outSm.snap(out);
+      arrived = true;
+    }
     const size_t nch = io.getNumChannels() < 2 ? io.getNumChannels() : 2;
     for (size_t i = 0; i < io.getNumSamples(); ++i) {
       const float g = outSm.next(out);

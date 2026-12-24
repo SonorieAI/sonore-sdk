@@ -16,6 +16,10 @@ struct SonoreDsp {
   sonore::EnvFollower env;
   sonore::Smooth duckSm, outSm;
   float lastAttack = -1.0f, lastRelease = -1.0f;
+  // Put on the controls in the first block after a (re)start, rather than
+  // gliding to them from unity: a host prepares or resets at every start of
+  // play, and a track turned down was heard at full level for that glide.
+  bool arrived = false;
 
   void prepare(const sonore::ProcessSpec& spec) {
     const float sr = (float) spec.sampleRate;
@@ -27,6 +31,7 @@ struct SonoreDsp {
     outSm.setup(sr, 12.0f);
     outSm.snap(1.0f);
     lastAttack = lastRelease = -1.0f;
+    arrived = false;
   }
 
   /** State this DSP owns beyond its parameters. A ducker barely needs one,
@@ -66,6 +71,11 @@ struct SonoreDsp {
     // Once per block: the control is constant across it, and the smoother
     // does the ramp, so the dB-to-gain power need not run per sample.
     const float outTarget = sonore::dbToGain(p[3]);
+    if (!arrived) {
+      duckSm.snap(p[0] * 0.01f);
+      outSm.snap(outTarget);
+      arrived = true;
+    }
     for (size_t i = 0; i < n; ++i) {
       const float amount = duckSm.next(p[0] * 0.01f); // percentage control
       const float outGain = outSm.next(outTarget);

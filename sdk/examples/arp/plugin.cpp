@@ -23,12 +23,17 @@ struct SonoreDsp {
   double phase = 1.0;
   double sr = 48000.0;
   int soundingNote = -1;
+  // A note that was sounding when the host restarted the plugin. prepare()
+  // has no MIDI to write into, so its note-off goes out at the top of the
+  // next block; forgotten, the instrument after this held it for ever.
+  int owedNoteOff = -1;
 
   void prepare(const sonore::ProcessSpec& spec) {
     sr = spec.sampleRate > 0.0 ? spec.sampleRate : 48000.0;
     numHeld = 0;
     step = 0;
     phase = 1.0;
+    if (soundingNote >= 0) owedNoteOff = soundingNote;
     soundingNote = -1;
   }
 
@@ -73,6 +78,11 @@ struct SonoreDsp {
     // other side intact.
     sonore::forwardSysex(ctx.midi, ctx.midiOut);
 
+    if (owedNoteOff >= 0) {
+      ctx.midiOut.addEvent(sonore::MidiMessage::noteOff(0, owedNoteOff), 0);
+      owedNoteOff = -1;
+    }
+
     for (size_t i = 0; i < n; ++i) {
       while (nextEvent < numEvents && (size_t) events[nextEvent].samplePosition <= i) {
         const sonore::MidiMessage& m = events[nextEvent].message;
@@ -80,6 +90,14 @@ struct SonoreDsp {
           hold(m.getNoteNumber());
         } else if (m.isNoteOff()) {
           release(m.getNoteNumber());
+        } else if (m.isController() && m.getControllerNumber() >= 120 &&
+                   m.getControllerNumber() != 121 && m.getControllerNumber() != 122) {
+          // All Sound Off, All Notes Off and the mode messages: every key is
+          // up, so the arpeggio stops and its note ends (below). Passed on as
+          // well, for what is downstream. Passed on alone, the arpeggio went
+          // on playing after a DAW's stop, with nobody's hands on the keys.
+          numHeld = 0;
+          ctx.midiOut.addEvent(m, (int) i);
         } else {
           // Everything this arpeggiator does NOT understand is passed on.
           //

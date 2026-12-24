@@ -525,7 +525,14 @@ private:
 };
 } // namespace filterdetail
 
-/** Transposed-Direct-Form-II biquad with RBJ cookbook coefficients. */
+/** Transposed-Direct-Form-II biquad with RBJ cookbook coefficients.
+ *
+ *  Samples in and out are T; inside, coefficients and state are double.
+ *  What this form does at a low corner is in the difference between a1 + a2
+ *  and -1, which is the square of the frequency over the rate: at 20 Hz and
+ *  192 kHz, four parts in ten million, where a float has room for one. Kept
+ *  in float, a 20 Hz lowpass let 5 Hz through 3.6 dB down at 384 kHz and
+ *  1.4 dB up at 192, and a 60 Hz shelf missed its gain by most of a decibel. */
 template <typename T>
 class BiquadT {
 public:
@@ -540,10 +547,11 @@ public:
    *  through flushDenormal(), so a NaN or Inf sample does not stay in it.
    *  Until a design call the section passes its input unchanged. */
   inline T process(T x) {
-    const T y = b0_ * x + z1_;
-    z1_ = flushDenormalT(b1_ * x - a1_ * y + z2_);
-    z2_ = flushDenormalT(b2_ * x - a2_ * y);
-    return y;
+    const double in = (double) x;
+    const double y = b0_ * in + z1_;
+    z1_ = held(b1_ * in - a1_ * y + z2_);
+    z2_ = held(b2_ * in - a2_ * y);
+    return (T) y;
   }
   /** 12 dB/oct lowpass at `freq` Hz, held to 10 Hz .. 0.49 of the sample
    *  rate, with resonance `q`, floored at 0.05 (0.7071 is Butterworth, the
@@ -582,24 +590,26 @@ public:
    *  reinvented as named methods. What the section was playing is carried
    *  over, as a design call carries it. */
   void setCoefficients(T b0, T b1, T b2, T a1, T a2) {
-    if ((z1_ != 0 || z2_ != 0) && filterdetail::BiquadCarry::worthIt(b0_, b1_, b2_, a1_, a2_, b0, b1, b2, a1, a2)) {
-      filterdetail::BiquadCarry carry;
-      if (carry.plan({(double) b0_, (double) b1_, (double) b2_, (double) a1_, (double) a2_},
-                     {(double) b0, (double) b1, (double) b2, (double) a1, (double) a2}))
-        carry.apply(z1_, z2_);
-    }
-    b0_ = b0; b1_ = b1; b2_ = b2; a1_ = a1; a2_ = a2;
+    take((double) b0, (double) b1, (double) b2, (double) a1, (double) a2);
+  }
+
+  /** setCoefficients() with the numbers in double, whatever T is. A design
+   *  worked out in double keeps its digits: rounded to float on the way in,
+   *  a 20 Hz lowpass at 384 kHz was 4.3 dB out at 5 Hz, however the section
+   *  ran it afterwards. */
+  void setCoefficientsDouble(double b0, double b1, double b2, double a1, double a2) {
+    take(b0, b1, b2, a1, a2);
   }
 
   /** Another section's coefficients, for what this one is playing: two
    *  channels through the same filter need one design, not two. */
   void copyCoefficientsFrom(const BiquadT& other) {
-    setCoefficients(other.b0_, other.b1_, other.b2_, other.a1_, other.a2_);
+    take(other.b0_, other.b1_, other.b2_, other.a1_, other.a2_);
   }
 
   /** The five numbers, normalised so a0 is 1 -- what setCoefficients takes. */
   void getCoefficients(T& b0, T& b1, T& b2, T& a1, T& a2) const {
-    b0 = b0_; b1 = b1_; b2 = b2_; a1 = a1_; a2 = a2_;
+    b0 = (T) b0_; b1 = (T) b1_; b2 = (T) b2_; a1 = (T) a1_; a2 = (T) a2_;
   }
 
   /** The section's gain at a frequency, in dB, from its own coefficients.
@@ -612,10 +622,10 @@ public:
     const double w = twoPiT<T> * (double) freq / (double) sr_;
     const double cw = std::cos(w), sw = std::sin(w);
     const double c2 = std::cos(2.0 * w), s2 = std::sin(2.0 * w);
-    const double nr = (double) b0_ + (double) b1_ * cw + (double) b2_ * c2;
-    const double ni = -((double) b1_ * sw + (double) b2_ * s2);
-    const double dr = 1.0 + (double) a1_ * cw + (double) a2_ * c2;
-    const double di = -((double) a1_ * sw + (double) a2_ * s2);
+    const double nr = b0_ + b1_ * cw + b2_ * c2;
+    const double ni = -(b1_ * sw + b2_ * s2);
+    const double dr = 1.0 + a1_ * cw + a2_ * c2;
+    const double di = -(a1_ * sw + a2_ * s2);
     const double num = std::sqrt(nr * nr + ni * ni);
     const double den = std::sqrt(dr * dr + di * di);
     if (den < 1e-30) return -T(300.0);
@@ -631,39 +641,64 @@ private:
     rbj<false>(freq, q, 4);
     other.b0_ = b0_; other.b1_ = b1_; other.b2_ = b2_; other.a1_ = a1_; other.a2_ = a2_;
   }
+  /** The state, flushed as flushDenormalT() flushes a T: what is below its
+   *  floor or a NaN to zero, and so is anything past what a T can hold.
+   *  Held to double's range alone, a float section that had run away grew
+   *  to 1e308 before it was cleared, every sample of the way out infinity. */
+  static double held(double v) {
+    constexpr bool narrow = sizeof(T) < sizeof(double);
+    constexpr double bottom = narrow ? 1e-18 : 1e-30;
+    constexpr double top = narrow ? 3.4028234663852886e38 : 1.7976931348623157e308;
+    const double a = std::fabs(v);
+    return (a >= bottom && a <= top) ? v : 0.0;
+  }
+  /** New coefficients, carrying over what the section was playing. */
+  void take(double b0, double b1, double b2, double a1, double a2) {
+    if ((z1_ != 0.0 || z2_ != 0.0) && filterdetail::BiquadCarry::worthIt(b0_, b1_, b2_, a1_, a2_, b0, b1, b2, a1, a2)) {
+      filterdetail::BiquadCarry carry;
+      if (carry.plan({b0_, b1_, b2_, a1_, a2_}, {b0, b1, b2, a1, a2})) carry.apply(z1_, z2_);
+    }
+    b0_ = b0; b1_ = b1; b2_ = b2; a1_ = a1; a2_ = a2;
+  }
+  /** The angle a design begins from, in double: the corner held to 10 Hz ..
+   *  0.49 of the rate. */
+  double angle(T freq) const {
+    const double sr = (double) sr_;
+    return 6.283185307179586 * (double) clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr;
+  }
   template <bool Carry = true>
-  void norm(T a0, T a1, T a2, T b0, T b1, T b2) {
+  void norm(double a0, double a1, double a2, double b0, double b1, double b2) {
     if constexpr (Carry) {
-      setCoefficients(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+      take(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
     } else {
       b0_ = b0 / a0; b1_ = b1 / a0; b2_ = b2 / a0; a1_ = a1 / a0; a2_ = a2 / a0;
     }
   }
   template <bool Carry = true>
   void rbj(T freq, T q, int type) {
-    const T w0 = twoPiT<T> * clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr_;
-    const T cw = std::cos(w0), sw = std::sin(w0);
-    const T alpha = sw / (T(2.0) * (q < T(0.05) ? T(0.05) : q));
-    const T a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
-    if (type == 0)      norm(a0, a1, a2, (1 - cw) * T(0.5), 1 - cw, (1 - cw) * T(0.5));
-    else if (type == 1) norm(a0, a1, a2, (1 + cw) * T(0.5), -(1 + cw), (1 + cw) * T(0.5));
-    else if (type == 2) norm(a0, a1, a2, alpha, 0, -alpha);
-    else if (type == 3) norm(a0, a1, a2, 1, -2 * cw, 1);
+    const double w0 = angle(freq);
+    const double cw = std::cos(w0), sw = std::sin(w0);
+    const double alpha = sw / (2.0 * (double) (q < T(0.05) ? T(0.05) : q));
+    const double a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
+    if (type == 0)      norm<Carry>(a0, a1, a2, (1 - cw) * 0.5, 1 - cw, (1 - cw) * 0.5);
+    else if (type == 1) norm<Carry>(a0, a1, a2, (1 + cw) * 0.5, -(1 + cw), (1 + cw) * 0.5);
+    else if (type == 2) norm<Carry>(a0, a1, a2, alpha, 0, -alpha);
+    else if (type == 3) norm<Carry>(a0, a1, a2, 1, -2 * cw, 1);
     else                norm<Carry>(a0, a1, a2, 1 - alpha, -2 * cw, 1 + alpha);
   }
   void rbjPeak(T freq, T q, T gainDb) {
-    const T A = std::pow(T(10.0), gainDb / T(40.0));
-    const T w0 = twoPiT<T> * clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr_;
-    const T cw = std::cos(w0), sw = std::sin(w0);
-    const T alpha = sw / (T(2.0) * (q < T(0.05) ? T(0.05) : q));
+    const double A = std::pow(10.0, (double) gainDb / 40.0);
+    const double w0 = angle(freq);
+    const double cw = std::cos(w0), sw = std::sin(w0);
+    const double alpha = sw / (2.0 * (double) (q < T(0.05) ? T(0.05) : q));
     norm(1 + alpha / A, -2 * cw, 1 - alpha / A, 1 + alpha * A, -2 * cw, 1 - alpha * A);
   }
   void rbjShelf(T freq, T q, T gainDb, bool high) {
-    const T A = std::pow(T(10.0), gainDb / T(40.0));
-    const T w0 = twoPiT<T> * clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr_;
-    const T cw = std::cos(w0), sw = std::sin(w0);
-    const T alpha = sw / (T(2.0) * (q < T(0.05) ? T(0.05) : q));
-    const T tsa = T(2.0) * std::sqrt(A) * alpha, Ap1 = A + T(1.0), Am1 = A - T(1.0);
+    const double A = std::pow(10.0, (double) gainDb / 40.0);
+    const double w0 = angle(freq);
+    const double cw = std::cos(w0), sw = std::sin(w0);
+    const double alpha = sw / (2.0 * (double) (q < T(0.05) ? T(0.05) : q));
+    const double tsa = 2.0 * std::sqrt(A) * alpha, Ap1 = A + 1.0, Am1 = A - 1.0;
     if (!high)
       norm(Ap1 + Am1 * cw + tsa, -2 * (Am1 + Ap1 * cw), Ap1 + Am1 * cw - tsa,
            A * (Ap1 - Am1 * cw + tsa), 2 * A * (Am1 - Ap1 * cw), A * (Ap1 - Am1 * cw - tsa));
@@ -672,19 +707,20 @@ private:
            A * (Ap1 + Am1 * cw + tsa), -2 * A * (Am1 + Ap1 * cw), A * (Ap1 + Am1 * cw - tsa));
   }
   T sr_ = T(48000.0);
-  T b0_ = 1, b1_ = 0, b2_ = 0, a1_ = 0, a2_ = 0, z1_ = 0, z2_ = 0;
+  double b0_ = 1, b1_ = 0, b2_ = 0, a1_ = 0, a2_ = 0, z1_ = 0, z2_ = 0;
 };
 
-/** Biquad in float, the form every plugin written before the templates
- *  uses; BiquadT<double> is the same processor in double. */
+/** Biquad on float samples, the form every plugin written before the
+ *  templates uses (its arithmetic is in double either way); BiquadT<double>
+ *  takes double samples. */
 using Biquad = BiquadT<float>;
 
 /**
  * One second-order section in DOUBLE precision -- coefficients, state and
  * response all.
  *
- * A float biquad is fine for a corner a few hundred hertz up and falls apart
- * as the corner nears DC. At 2 Hz in a 48 kHz session the poles sit 2.6e-4
+ * A float biquad was fine for a corner a few hundred hertz up and fell apart
+ * as the corner neared DC (Biquad works in double inside now, as these do). At 2 Hz in a 48 kHz session the poles sit 2.6e-4
  * inside the unit circle, which float coefficients barely resolve, and the
  * TDF-II state loses what is left: an order-6 Butterworth lowpass there
  * measured -19 dB at its own corner instead of -3, and a Chebyshev order 8 at
@@ -717,8 +753,8 @@ public:
     a2_ = a2;
   }
   /** The cookbook lowpass, highpass and allpass, designed in double: the
-   *  crossovers need them, and Biquad's float cosine of a 40 Hz corner at
-   *  192 kHz has too few digits left to put the corner where it was asked.
+   *  crossovers need them, and a float cosine of a 40 Hz corner at 192 kHz
+   *  has too few digits left to put the corner where it was asked.
    *  The corner is held to 10 Hz .. 0.49 fs, as Biquad holds it. */
   void lowpass(double hz, double q) { design(hz, q, 0); }
   /** The cookbook highpass in double; `hz` and `q` as lowpass(). */
@@ -1455,9 +1491,10 @@ public:
    *  infinite setting: a very large ratio is a limiter's curve. */
   void setRatio(T ratio) { ratio_ = ratio >= T(1.0) ? ratio : T(1.0); }
   /** Knee width in dB, centred on the threshold (half below, half above);
-   *  0 is a hard knee, a negative width is taken as 0. */
+   *  0 is a hard knee, a negative width is taken as 0, and so is one that is
+   *  not a finite number: an infinite knee put NaN on every sample. */
   void setKnee(T db) {
-    kneeDb_ = db < T(0.0) ? T(0.0) : db;
+    kneeDb_ = db > T(0.0) && std::isfinite(db) ? db : T(0.0);
     refreshQuiet();
   }
   /** The detector's attack time constant in ms (floored at 0.01). Two exp()

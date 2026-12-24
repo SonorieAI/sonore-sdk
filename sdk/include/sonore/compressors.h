@@ -83,7 +83,9 @@ inline float tau(float seconds, float sr) {
  *  `knee`. */
 inline float kneeGainDb(float over, float slope, float knee) {
   const float half = 0.5f * knee;
-  if (knee > 0.0f && over > -half && over < half) {
+  // A knee too wide to square in float (or infinite) is a hard knee: inside
+  // it, t * t overflowed and infinity over infinity put NaN on the gain.
+  if (knee > 0.0f && knee < 1e15f && over > -half && over < half) {
     const float t = over + half;
     return slope * t * t / (2.0f * knee);
   }

@@ -34491,6 +34491,142 @@ static void testDiodeLadderOscillates() {
   check(finite && late > 0.01 && late < 4.0, l);
 }
 
+/** A low Biquad at a high rate. What the section does there is in the digits
+ *  between a1 + a2 and -1, and it kept them in float: at 384 kHz DC through a
+ *  20 Hz lowpass came out at half its level, 5 Hz was 4.5 dB down, and a
+ *  40 Hz bell was 1.4 dB short of its gain. */
+// Settings past what the maths can hold. A knee too wide to square in float,
+// a Q or gain that is not a number, a range of -1e30 dB: each put NaN on the
+// output, and the dynamic EQ's range on it for good.
+static void testSettingsPastTheMaths() {
+  std::printf("settings past what the maths holds\n");
+  const float sr = 48000.0f;
+  uint32_t seed = 7;
+  const auto noise = [&] {
+    seed = seed * 1664525u + 1013904223u;
+    return (float) ((int32_t) (seed >> 8) % 20001 - 10000) / 20000.0f;
+  };
+  {
+    sonore::Compressor c;
+    c.setSampleRate(sr);
+    c.setThreshold(-30.0f);
+    c.setRatio(4.0f);
+    sonore::Expander x;
+    x.setSampleRate(sr);
+    sonore::UpwardCompressor u;
+    u.setSampleRate(sr);
+    sonore::MultibandDynamics<3> mb;
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.maximumBlockSize = 512;
+    spec.numChannels = 2;
+    mb.prepare(spec);
+    sonore::MultibandDynamics<3>::BandSettings band;
+    band.ratio = 3.0f;
+    bool finite = true;
+    for (float knee : {INFINITY, 1e30f, NAN}) {
+      c.setKnee(knee);
+      x.setKnee(knee);
+      u.setKnee(knee);
+      band.kneeDb = knee;
+      mb.setBand(0, band);
+      for (int i = 0; i < 4800; ++i) {
+        float l = noise(), r = l;
+        mb.process(l, r);
+        finite = finite && std::isfinite(c.process(r)) && std::isfinite(x.process(r)) &&
+                 std::isfinite(u.process(r)) && std::isfinite(l);
+      }
+    }
+    check(finite, "a knee infinite or too wide to square leaves every compressor finite");
+  }
+  {
+    sonore::DynamicEq<4> eq;
+    eq.setSampleRate(sr);
+    sonore::DynamicEq<4>::Band good;
+    good.enabled = true;
+    good.ratio = 3.0f;
+    good.staticGainDb = 3.0f;
+    bool finite = true;
+    const auto run = [&](int n) {
+      for (int i = 0; i < n; ++i) finite = finite && std::isfinite(eq.process(noise()));
+    };
+    for (int field = 0; field < 3; ++field)
+      for (float v : {NAN, INFINITY, -1e30f}) {
+        sonore::DynamicEq<4>::Band bad = good;
+        (field == 0 ? bad.q : field == 1 ? bad.staticGainDb : bad.rangeDb) = v;
+        eq.setBand(0, bad);
+        run(4800);
+      }
+    check(finite, "a Q, gain or range past the maths leaves the dynamic EQ finite");
+    eq.setBand(0, good);
+    double energy = 0.0;
+    finite = true;
+    for (int i = 0; i < 96000; ++i) {
+      const float y = eq.process(noise());
+      finite = finite && std::isfinite(y);
+      if (i >= 48000) energy += (double) y * y;
+    }
+    check(finite && energy > 1.0, "and set right again it plays: a range of -1e30 dB had left it NaN for good");
+  }
+}
+
+static void testLowBiquadsAtHighRates() {
+  using namespace sonore;
+  std::printf("low biquads at high rates\n");
+  // The gain of what came out, from audio once it has settled, against the
+  // sine that went in: whole cycles, so hz is an integer.
+  const auto gainAt = [](Biquad& filter, double hz, double sr) {
+    const int settle = (int) (sr * 2.0), whole = (int) sr;
+    double c = 0.0, s = 0.0;
+    for (int i = 0; i < settle + whole; ++i) {
+      const double p = 6.283185307179586 * hz * (double) i / sr;
+      const double y = (double) filter.process((float) (0.5 * std::sin(p)));
+      if (i >= settle) c += y * std::cos(p), s += y * std::sin(p);
+    }
+    return 20.0 * std::log10(2.0 * std::sqrt(c * c + s * s) / (double) whole / 0.5);
+  };
+  double lowpass = 0.0, dc = 0.0, shelf = 0.0, bell = 0.0;
+  for (float sr : {48000.0f, 96000.0f, 192000.0f, 384000.0f}) {
+    Biquad f;
+    f.setSampleRate(sr);
+    f.lowpass(20.0f, 0.7071f);
+    // A Butterworth an octave and a half below its corner: -0.017 dB.
+    lowpass = std::fmax(lowpass, std::fabs(gainAt(f, 5.0, sr) + 0.017));
+    f.reset();
+    double y = 0.0;
+    for (int i = 0; i < (int) sr * 2; ++i) y = f.process(0.5f);
+    dc = std::fmax(dc, std::fabs(y - 0.5));
+    f.reset();
+    f.lowShelf(60.0f, 0.7071f, 6.0f);
+    shelf = std::fmax(shelf, std::fabs(gainAt(f, 10.0, sr) - 5.99));
+    f.reset();
+    f.peak(40.0f, 4.0f, 6.0f);
+    bell = std::fmax(bell, std::fabs(gainAt(f, 40.0, sr) - 6.0));
+  }
+  checkNear(lowpass, 0.0, 0.02, "a 20 Hz lowpass lets 5 Hz by, from 48 to 384 kHz");
+  checkNear(dc, 0.0, 1e-3, "...and what does not move comes through at its own level");
+  checkNear(shelf, 0.0, 0.03, "a 60 Hz shelf of 6 dB is 6 dB at every rate");
+  checkNear(bell, 0.0, 0.03, "so is a 40 Hz bell");
+
+  // And a design worked out in double reaches it whole. designBand() and
+  // bilinearSection() rounded theirs to float on the way in, which alone put
+  // a 20 Hz Butterworth 4.3 dB out at 5 Hz at 384 kHz.
+  double designed = 0.0, bilinear = 0.0;
+  for (float sr : {48000.0f, 192000.0f, 384000.0f}) {
+    Biquad f;
+    f.setSampleRate(sr);
+    eqdetail::designBand(f, eqdetail::Shape::Bell, 40.0f, 4.0f, 6.0f, sr);
+    designed = std::fmax(designed, std::fabs(gainAt(f, 40.0, sr) - 6.0));
+    Biquad g;
+    g.setSampleRate(sr);
+    // The Butterworth prototype: 1 / (S^2 + sqrt(2) S + 1).
+    bilinearSection(0.0, 0.0, 1.0, 1.0, 1.4142135623730951, 1.0, 20.0, sr, g);
+    bilinear = std::fmax(bilinear, std::fabs(gainAt(g, 5.0, sr) + 0.017));
+  }
+  checkNear(designed, 0.0, 0.03, "a 40 Hz bell from designBand() is 6 dB at every rate");
+  checkNear(bilinear, 0.0, 0.02, "and a 20 Hz lowpass from bilinearSection() lets 5 Hz by");
+}
+
 static void testMultibandSplitter() {
   std::printf("multiband splitter\n");
   const double sr = 48000.0;
@@ -36043,6 +36179,26 @@ static void testVocoder() {
     checkNear(r2ToneDb(r2Slice(y, 24000, 24000), 800.0, sr, 0.5), 0.0, 1.5, "the first formant passes its frequency at unity: the table's decibels are the output's decibels");
     ff.setVowel(1.5f);
     check(ff.formantHz(0) > 270.0f && ff.formantHz(0) < 350.0f, "halfway between E and I the first formant sits between theirs");
+  }
+
+  // A gain that is not a number is no setting: taken as it was, the vocoder
+  // and the triode stage put out NaN for as long as it stood.
+  {
+    sonore::ChannelVocoder<16> voc;
+    voc.setSampleRate((float) sr);
+    sonore::TubeStage tube;
+    tube.setSampleRate((float) sr);
+    bool finite = true;
+    for (float bad : {NAN, INFINITY, -INFINITY}) {
+      voc.setOutputGain(bad);
+      tube.setOutputGain(bad);
+      tube.setInputGain(bad);
+      for (int i = 0; i < 4800; ++i) {
+        const float x = 0.3f * (float) std::sin(2.0 * kTestPi * 220.0 * i / sr);
+        finite = finite && std::isfinite(voc.process(x, x)) && std::isfinite(tube.process(x));
+      }
+    }
+    check(finite, "an output or input gain that is not a number leaves the vocoder and the triode stage finite");
   }
 }
 
@@ -43492,6 +43648,8 @@ int main() {
   testStereoDelay();
   testTape();
   testTube();
+  testLowBiquadsAtHighRates();
+  testSettingsPastTheMaths();
   testMultibandSplitter();
   testDiodeLadderOscillates();
   testVaFilters();

@@ -10,8 +10,12 @@
 #include <sonore/license_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace sonore::license;
@@ -240,6 +244,62 @@ int main() {
     for (char c : first)
       if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) hex = false;
     check(hex, "...and is hex, so it survives the server's lowercasing");
+  }
+
+  // A session opens with eight of a plugin in it, on a machine that has no id
+  // yet: each wrote its own over the others', and they activated as eight
+  // machines. In a home of its own, so that nobody's is touched.
+  {
+    namespace fs = std::filesystem;
+#if defined(_WIN32)
+    const char* const variable = "APPDATA";
+    const auto set = [&](const std::string& to) { _putenv_s(variable, to.c_str()); };
+#else
+    const char* const variable = "HOME";
+    const auto set = [&](const std::string& to) { ::setenv(variable, to.c_str(), 1); };
+#endif
+    const fs::path home = fs::temp_directory_path() / ("sonore-device-test-" + std::to_string(std::rand()));
+    const std::string before = sonore::pathio::environment(variable);
+    std::error_code ec;
+    fs::create_directories(home / "Library", ec);
+    set(home.string());
+    const std::string file = licDir() + "/device-id";
+    bool agreed = true;
+    for (int round = 0; round < 40; ++round) {
+      sonore::pathio::remove(file.c_str());
+      std::atomic<bool> go{false};
+      std::string ids[8];
+      std::vector<std::thread> plugins;
+      for (std::string& id : ids)
+        plugins.emplace_back([&go, &id] {
+          while (!go.load()) std::this_thread::yield();
+          id = persistedDeviceId();
+        });
+      go = true;
+      for (std::thread& t : plugins) t.join();
+      for (const std::string& id : ids) agreed = agreed && id == persistedDeviceId();
+    }
+    check(agreed, "eight that ask at once for the first time are told the same id");
+    if (FILE* f = sonore::pathio::open(file.c_str(), "wb")) {
+      std::fputs("0123", f); // cut short by a crash
+      std::fclose(f);
+    }
+    const std::string whole = persistedDeviceId();
+    check(whole.size() == 32 && whole == persistedDeviceId(), "and half of one is replaced by one that stays");
+    size_t left = 0;
+    for (const auto& entry : fs::directory_iterator(fs::path(licDir()), ec)) {
+      (void) entry;
+      ++left;
+    }
+    check(left == 1, "with nothing left lying beside it");
+    // A licence written over one that is there is whole, and nothing is left
+    // beside it.
+    LicFile first{"token-one", "a@b.c", "KEY"}, second{"token-two", "a@b.c", "KEY"}, back;
+    check(writeLic("SNRE-DEVTEST", first) && writeLic("SNRE-DEVTEST", second) &&
+              readLic("SNRE-DEVTEST", &back) && back.token == "token-two",
+          "a licence renewed over the last one is the new one");
+    fs::remove_all(home, ec);
+    set(before);
   }
 
   // Stability is the whole contract: an id that drifts silently ends a licence

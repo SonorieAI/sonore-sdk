@@ -723,7 +723,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # rejects wrong email/product/machine/expired. If it fails, the plugin and the
   # server have drifted and licensed plugins would reject valid keys.
   add_executable(license_test tests/license_test.cpp)
-  target_link_libraries(license_test PRIVATE sonore_sdk)
+  target_link_libraries(license_test PRIVATE sonore_sdk Threads::Threads) # eight at once
   add_test(NAME license COMMAND license_test)
 
   # Loads a BUILT .clap the way a DAW does, so what is tested is the shipped

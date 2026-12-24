@@ -813,11 +813,21 @@ int main(int argc, char** argv) {
     // Note on -> it must sound.
     events.storage.clear();
     events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0); // A4
+    // Notes on minus notes off, over what the plugin emitted: how many it has
+    // left sounding.
+    const auto sounding = [&] {
+      int up = 0;
+      for (const auto& e : g_emitted.events)
+        up += (e.data[0] & 0xF0) == 0x90 ? 1 : ((e.data[0] & 0xF0) == 0x80 ? -1 : 0);
+      return up;
+    };
+    int soundingBefore = 0; // from the block below, which the run after it goes on from
     if (expectMidiOut) {
       // The first step lands ON the key, not one step after it. The step
       // clock started from zero, so the first note came a whole step late --
       // two seconds at the slowest rate, which a player reads as a dead key.
       run(1, true);
+      soundingBefore = sounding();
       int firstOnAt = -1;
       for (const auto& e : g_emitted.events)
         if ((e.data[0] & 0xf0) == 0x90 && e.data[2] > 0) {
@@ -845,6 +855,29 @@ int main(int argc, char** argv) {
       }
       check(pitchesInRange, "…with data bytes inside MIDI's 7-bit range");
       check(offsetsInBlock, "…and frame offsets inside the block the host gave");
+
+      // What is on its way out has an end, however it is stopped. A panic (a
+      // choke of every key, which the wrapper turns into All Sound Off) was
+      // passed on and the keys stayed held: the arpeggio went on after a
+      // DAW's stop. And a reset forgot the note that was sounding without
+      // ending it, so the instrument after this held it. An arpeggiator's
+      // rules: a fixture that plays a note of its own every block has none.
+      const bool arpeggiator = desc->name && std::strstr(desc->name, "Arp") != nullptr;
+      int left = soundingBefore + sounding(); // from the two runs above
+      events.storage.clear();
+      events.addNote(CLAP_EVENT_NOTE_CHOKE, -1, 0.0, 0);
+      run(oneSecond / 2, true);
+      left += sounding();
+      if (arpeggiator)
+        check(left == 0 && g_emitted.countStatus(0x90) == 0, "a panic ends the arpeggio, and not only the synth");
+      events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0);
+      run(1, true);
+      if (arpeggiator) check(sounding() == 1, "the first note is played as the key goes down, not a step later");
+      plugin->reset(plugin);
+      run(1, true);
+      if (arpeggiator) check(sounding() == -1, "and a reset ends the note that was sounding");
+      events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0); // held again, as the note-off below expects
+      run(1, true);
     } else {
       check(playing.energy > 0.0, "note-on makes the instrument sound");
     }
@@ -1175,6 +1208,36 @@ int main(int argc, char** argv) {
   plugin->process(plugin, &process);
   events.storage.clear();
   plugin->reset(plugin);
+
+
+  // ── Turned down, and started ──────────────────────────────────────────────
+  // A host resets a plugin each time it starts to play. One whose gain begins
+  // at a guess and glides to where the control is lets a track that has been
+  // turned down be heard for a moment every time: five of the examples began
+  // at unity, and one at -24 dB played its first moments 19 dB too loud.
+  if (!isInstrument) {
+    for (uint32_t i = 0; i < nParams; ++i) {
+      clap_param_info_t info{};
+      if (!params->get_info(plugin, i, &info)) continue;
+      if ((std::strcmp(info.name, "Output") != 0 && std::strcmp(info.name, "Gain") != 0) ||
+          info.min_value > -20.0 || info.default_value != 0.0)
+        continue;
+      events.addParam(info.id, info.min_value, 0);
+      run(oneSecond / 2, false);
+      const double quiet = run(oneSecond / 4, false).peak;
+      plugin->reset(plugin);
+      const double starting = run(4, false).peak;
+      std::printf("  ---- %s at %.0f dB: %.5f, and %.5f from a reset ----\n", info.name,
+                  info.min_value, quiet, starting);
+      // Or as the input would be at that gain, for one that is mostly a filter.
+      const double least = 0.25 * std::pow(10.0, info.min_value / 20.0);
+      check(starting < (quiet + least) * 2.0, "turned down, it is as quiet when it starts as later");
+      events.addParam(info.id, info.default_value, 0);
+      run(oneSecond / 4, false);
+      plugin->reset(plugin);
+      break;
+    }
+  }
 
   // ── Latency ───────────────────────────────────────────────────────────────
   // A DSP that delays its signal has to say so, or the host cannot time-align
@@ -3504,6 +3567,17 @@ int main(int argc, char** argv) {
                       "at 2x scale the size survives a set/get round trip: %ux%u -> %ux%u, "
                       "not doubled", d1, e1, d2, e2);
         check(d2 == d1 && e2 == e1, note);
+        // What a host may ask for is what it then gets, at this scale too: the
+        // editor is a whole number of logical pixels, and an odd width was
+        // agreed to and then reported one pixel wider.
+        bool agreed = true;
+        for (const uint32_t asked : {1u, 777u, 1501u, 100000u}) {
+          uint32_t w = asked, h = asked;
+          agreed = agreed && gui->adjust_size(plugin, &w, &h) && gui->set_size(plugin, w, h) &&
+                   gui->get_size(plugin, &d2, &e2) && d2 == w && e2 == h;
+        }
+        check(agreed, "...and the size it is allowed is the size it gets");
+        gui->set_size(plugin, d1, e1);
         // And the floor adjust_size enforces, in DEVICE pixels, is twice the
         // 1x one. It clamped the host's device numbers against the logical
         // limits, approving half the size set_size then produced.

@@ -5057,17 +5057,20 @@ inline bool guiAdjustSize(const clap_plugin_t* plugin, uint32_t* width, uint32_t
   // LOGICAL -- so convert, clamp, convert back. Clamping the device numbers
   // directly approved 320x200 device pixels at 2x for a 320x200 minimum;
   // set_size then turned that into 160x100 logical, clamped it up to
-  // 320x200, and the editor was 640x400 in a 320x200 window: clipped. A
-  // dimension the clamp did not move is handed back exactly as asked, so a
-  // size already in range never drifts by a rounding.
+  // 320x200, and the editor was 640x400 in a 320x200 window: clipped.
+  //
+  // What comes back is the size set_size will make it, which get_size then
+  // reports. A dimension the clamp did not move was handed back as asked,
+  // and at 2x the editor is a whole number of LOGICAL pixels: 777 was agreed
+  // to, set, and reported as 778, and a host that sizes its window to what
+  // it is told and asks again chases the odd pixel.
   Instance* inst = self(plugin);
   const double s = inst && inst->guiScale > 0.0 ? inst->guiScale : 1.0;
-  const uint32_t logicalW = (uint32_t) ((double) *width / s + 0.5);
-  const uint32_t logicalH = (uint32_t) ((double) *height / s + 0.5);
-  uint32_t w = logicalW, h = logicalH;
+  uint32_t w = (uint32_t) ((double) *width / s + 0.5);
+  uint32_t h = (uint32_t) ((double) *height / s + 0.5);
   clampEditorSize(&w, &h);
-  if (w != logicalW) *width = (uint32_t) ((double) w * s + 0.5);
-  if (h != logicalH) *height = (uint32_t) ((double) h * s + 0.5);
+  *width = scaledPixels(w, s);
+  *height = scaledPixels(h, s);
   return true;
 }
 

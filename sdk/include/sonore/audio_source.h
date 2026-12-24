@@ -908,18 +908,14 @@ public:
   /** Copy `design`'s coefficients into every channel's section. */
   void setCoefficients(const Biquad& design) {
     Coefficients next;
-    design.getCoefficients(next.b0, next.b1, next.b2, next.a1, next.a2);
+    next.design.copyCoefficientsFrom(design);
     next.active = true;
     publish(next);
   }
   /** Coefficients normalised so a0 is 1, as Biquad::setCoefficients takes. */
   void setCoefficients(float b0, float b1, float b2, float a1, float a2) {
     Coefficients next;
-    next.b0 = b0;
-    next.b1 = b1;
-    next.b2 = b2;
-    next.a1 = a1;
-    next.a2 = a2;
+    next.design.setCoefficients(b0, b1, b2, a1, a2);
     next.active = true;
     publish(next);
   }
@@ -948,7 +944,7 @@ public:
       applied_ = version;
       active_ = latest.active;
       if (active_)
-        for (Biquad& f : filters_) f.setCoefficients(latest.b0, latest.b1, latest.b2, latest.a1, latest.a2);
+        for (Biquad& f : filters_) f.copyCoefficientsFrom(latest.design);
     }
     if (!active_) return;
     const int channels = info.numChannels() < AudioSource::kMaxChannels ? info.numChannels() : AudioSource::kMaxChannels;
@@ -960,10 +956,12 @@ public:
   }
 
 private:
-  /** One biquad's coefficients, normalised (a0 = 1), published whole; an
-   *  inactive set passes the input through. */
+  /** One biquad's coefficients, published whole; an inactive set passes the
+   *  input through. Carried as a Biquad, silent and unplayed, rather than as
+   *  five floats: a Biquad works in double, and a low corner at a high rate
+   *  is in the digits a float copy would drop. */
   struct Coefficients {
-    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    Biquad design;
     bool active = false;
   };
   void publish(const Coefficients& next) {

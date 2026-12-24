@@ -30,6 +30,7 @@
 #include "path_io.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +79,42 @@ inline std::string licDir();
  *  It is not a secret and does not need to be unpredictable: the server treats
  *  a machine id as opaque and anyone can send it any string. It only has to be
  *  unique and to stay put. */
+/** The id in the file at `path`, or empty when there is none of 16 or more
+ *  characters there. */
+inline std::string readDeviceId(const std::string& path) {
+  std::string id;
+  if (FILE* f = ::sonore::pathio::open(path.c_str(), "rb")) {
+    char buf[80];
+    const size_t n = std::fread(buf, 1, sizeof(buf), f);
+    std::fclose(f);
+    for (size_t i = 0; i < n; ++i)
+      if (buf[i] > ' ') id.push_back(buf[i]);
+  }
+  return id.size() >= 16 ? id : std::string();
+}
+
+/** `from`, a whole file, put at `to` only if nothing is there: false when
+ *  something was (or it could not be done), and `from` is gone either way.
+ *  Never a moment in which `to` is there and not whole. */
+inline bool placeIfAbsent(const std::string& from, const std::string& to) {
+#if defined(_WIN32)
+  // Without MOVEFILE_REPLACE_EXISTING it fails if `to` exists, and in one step.
+  const bool placed = MoveFileExW(::sonore::pathio::widenPath(from.c_str()).c_str(),
+                                  ::sonore::pathio::widenPath(to.c_str()).c_str(), 0) != 0;
+#else
+  // A hard link is made only where there is no name yet, and in one step; a
+  // file system without them (FAT on a stick) is left the rename, which is
+  // the old behaviour.
+  bool placed = ::link(from.c_str(), to.c_str()) == 0;
+  if (!placed && errno != EEXIST) {
+    struct stat st {};
+    placed = ::stat(to.c_str(), &st) != 0 && ::sonore::pathio::rename(from.c_str(), to.c_str()) == 0;
+  }
+#endif
+  ::sonore::pathio::remove(from.c_str());
+  return placed;
+}
+
 inline std::string persistedDeviceId() {
   const std::string dir = licDir();
   if (dir.empty()) return std::string();
@@ -86,14 +123,9 @@ inline std::string persistedDeviceId() {
 #else
   const std::string path = dir + "/device-id";
 #endif
-  if (FILE* f = ::sonore::pathio::open(path.c_str(), "rb")) {
-    char buf[80];
-    const size_t n = std::fread(buf, 1, sizeof(buf), f);
-    std::fclose(f);
-    std::string id;
-    for (size_t i = 0; i < n; ++i)
-      if (buf[i] > ' ') id.push_back(buf[i]);
-    if (id.size() >= 16) return id;
+  {
+    const std::string id = readDeviceId(path);
+    if (!id.empty()) return id;
   }
   // Mint one. random_device is seeded by the OS everywhere we ship; the clock
   // and an address are mixed in so a platform whose random_device is a weak
@@ -109,10 +141,33 @@ inline std::string persistedDeviceId() {
     for (int i = 15; i >= 0; --i) id.push_back(kHex[(a >> (i * 4)) & 0xF]);
     for (int i = 15; i >= 0; --i) id.push_back(kHex[(b >> (i * 4)) & 0xF]);
   }
-  if (FILE* f = ::sonore::pathio::open(path.c_str(), "wb")) {
-    std::fwrite(id.data(), 1, id.size(), f);
-    std::fclose(f);
+  // Written beside the file and put in place only where there is none: the
+  // first time a session opens with eight instances, eight of them get here
+  // at once. Each wrote its own id over the others', so they activated as
+  // eight machines -- and a reader between the open and the write read an
+  // empty file and minted a ninth. The one that is there is everybody's.
+  static std::atomic<uint32_t> minted{0};
+#if defined(_WIN32)
+  const long process = (long) _getpid();
+#else
+  const long process = (long) getpid();
+#endif
+  const std::string beside =
+      path + "." + std::to_string(process) + "-" + std::to_string(minted.fetch_add(1)) + ".tmp";
+  bool written = false;
+  if (FILE* f = ::sonore::pathio::open(beside.c_str(), "wb")) {
+    written = std::fwrite(id.data(), 1, id.size(), f) == id.size();
+    written = std::fclose(f) == 0 && written;
   }
+  if (written && placeIfAbsent(beside, path)) return id;
+  if (!written) ::sonore::pathio::remove(beside.c_str());
+  {
+    const std::string theirs = readDeviceId(path);
+    if (!theirs.empty()) return theirs;
+  }
+  // Something is there that is no id (a file cut short by a crash): this one
+  // takes its place.
+  ::sonore::pathio::writeWhole(path.c_str(), id.data(), id.size());
   // Returned even if it could not be written: a read-only profile then gets a
   // per-session id, which means activation will not stick -- and the user is
   // told that by `saveFailed` when the .lic write fails for the same reason,
@@ -326,12 +381,12 @@ inline bool readLic(const std::string& productCode, LicFile* out) {
 inline bool writeLic(const std::string& productCode, const LicFile& in) {
   const std::string path = licPath(productCode);
   if (path.empty()) return false;
-  FILE* f = ::sonore::pathio::open(path.c_str(), "wb");
-  if (!f) return false;
   const std::string body = in.token + "\n" + in.email + "\n" + in.key + "\n";
-  const size_t wrote = std::fwrite(body.data(), 1, body.size(), f);
-  std::fclose(f);
-  return wrote == body.size();
+  // Beside the old one and then in its place (pathio::writeWhole). Written
+  // over it, a renewal on a full disk emptied the file before it failed, and
+  // the activation that was working was gone; and a failure fclose reports,
+  // which is where a buffered write's is, was not looked at.
+  return ::sonore::pathio::writeWhole(path.c_str(), body.data(), body.size());
 }
 
 // ── Demo degradation ────────────────────────────────────────────────────────

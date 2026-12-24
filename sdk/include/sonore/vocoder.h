@@ -102,8 +102,11 @@ public:
     releaseMs_ = releaseMs;
     for (int b = 0; b < Bands; ++b) env_[b].setTimes(attackMs, releaseMs);
   }
-  /** A linear gain on the summed output, 1 by default; not clamped. */
-  void setOutputGain(float g) { gain_ = g; }
+  /** A linear gain on the summed output, 1 by default; not clamped. One that
+   *  is not a finite number is no setting, and the last one stands. */
+  void setOutputGain(float g) {
+    if (std::isfinite(g)) gain_ = g;
+  }
   /** Silence: every band's filters and envelope cleared, the settings kept. */
   void reset() {
     for (int b = 0; b < Bands; ++b) {

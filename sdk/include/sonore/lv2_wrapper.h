@@ -522,11 +522,16 @@ inline void writeMidiOut(Plugin* self, uint32_t frameOffset, uint32_t frames) {
   auto* base = (uint8_t*) &seq->body;
   // One event: the body padded to eight, which is part of what the next
   // event's offset is measured from -- wrong, it does not truncate a message,
-  // it misaligns everything after it. False when the buffer is full: drop,
+  // it misaligns everything after it. False when it does not fit: drop,
   // never overrun.
-  auto put = [&](int position, const uint8_t* data, uint32_t size) {
+  //
+  // `keep` is room to leave behind. Out of room, it is the SysEx that gives
+  // way: the writer stopped at the first event that did not fit, so a SysEx
+  // early in the block took the room and every note-off after it was lost --
+  // and the notes they were for never ended.
+  auto put = [&](int position, const uint8_t* data, uint32_t size, uint32_t keep) {
     const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + ((size + 7u) & ~7u);
-    if (seq->atom.size + need > self->midiOutCapacity) return false;
+    if (seq->atom.size + need + keep > self->midiOutCapacity) return false;
     auto* ev = (LV2_Atom_Event*) (base + seq->atom.size);
     int64_t t = position < 0 ? 0 : position;
     if (t >= (int64_t) frames) t = (int64_t) frames - 1;
@@ -545,6 +550,8 @@ inline void writeMidiOut(Plugin* self, uint32_t frameOffset, uint32_t frames) {
   // change two -- not padded out to three, which a receiver using running
   // status reads as extra events.
   const MidiBuffer& out = self->shared.midiOut;
+  constexpr uint32_t kShortEvent = (uint32_t) sizeof(LV2_Atom_Event) + 8u;
+  uint32_t shortsLeft = (uint32_t) out.getNumEvents();
   const auto* e = out.begin();
   const auto* x = out.sysexBegin();
   while (e != out.end() || x != out.sysexEnd()) {
@@ -555,10 +562,11 @@ inline void writeMidiOut(Plugin* self, uint32_t frameOffset, uint32_t frames) {
       const int length = shortMessageLength(status);
       const uint8_t bytes[3] = {(uint8_t) status, (uint8_t) e->message.getRawData1(),
                                 (uint8_t) e->message.getRawData2()};
-      if (length > 0 && !put(e->samplePosition, bytes, (uint32_t) length)) break;
+      if (length > 0) put(e->samplePosition, bytes, (uint32_t) length, 0);
       ++e;
+      --shortsLeft;
     } else {
-      if (!put(x->samplePosition, out.sysexData(*x), x->length)) break;
+      put(x->samplePosition, out.sysexData(*x), x->length, shortsLeft * kShortEvent);
       ++x;
     }
   }
@@ -963,6 +971,12 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     self->shared.midi.clear(); // this slice's events are spent
     done += n;
   }
+
+  // And again now that the DSP has run: a latency behind a switch moves in
+  // process(), and a host reads the port when run() returns. Written only
+  // before it, the change reached the host a block late -- and a bounce's
+  // last block has no next one.
+  if (self->latencyOut) *self->latencyOut = (float) clapwrap::dspLatency(self->shared.dsp);
 
   // ── The interface's atom ports ────────────────────────────────
   //

@@ -113,11 +113,17 @@ public:
     updateSteps();
     if (!built_) build();
   }
-  /** Volume before the grid, linear. */
-  void setInputGain(float g) { inputGain_ = g < 0.0f ? 0.0f : g; }
+  /** Volume before the grid, linear. One that is not a finite number is no
+   *  setting, and the last one stands. */
+  void setInputGain(float g) {
+    if (std::isfinite(g)) inputGain_ = g < 0.0f ? 0.0f : g;
+  }
   /** A plain multiplier on the unity-normalised output. Negative keeps the
-   *  stage's own inversion. */
-  void setOutputGain(float g) { outputGain_ = g; }
+   *  stage's own inversion. One that is not a finite number is no setting,
+   *  and the last one stands: taken as it was, every sample came out NaN. */
+  void setOutputGain(float g) {
+    if (std::isfinite(g)) outputGain_ = g;
+  }
   /** Both rebuild the plate curve, 2048 solves, about 3.7 ms -- so the same
    *  values again are no work at all. A plugin applies its parameters every
    *  block, and every call rebuilt and RESET the stage: a third of a 512-sample
