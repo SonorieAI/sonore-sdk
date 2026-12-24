@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -221,6 +222,25 @@ int main() {
     for (float v : buf)
       if (v > 0.01f) silent = false;
     check(silent, "...and mutes inside the periodic demo gap");
+
+    // Hiss, in small blocks: no shift of one block looks like the next.
+    const int block = 128;
+    std::vector<float> run((size_t) block * 64, 0.0f);
+    phase = 0.0;
+    rng = 0x9e3779b9u;
+    for (int b = 0; b < 64; ++b) {
+      float* at[1] = {run.data() + b * block};
+      applyDemo(at, 1, block, sr, &phase, &rng);
+    }
+    double power = 0.0, worst = 0.0;
+    for (float v : run) power += (double) v * v;
+    for (size_t lag = (size_t) block / 2; lag < (size_t) block * 2; ++lag) {
+      double sum = 0.0;
+      for (size_t i = 0; i + lag < run.size(); ++i) sum += (double) run[i] * run[i + lag];
+      worst = std::fmax(worst, std::fabs(sum) / power);
+    }
+    std::printf("       the hiss against itself a block later: %.2f\n", worst);
+    check(power > 0.0 && worst < 0.1, "...and the hiss does not repeat from block to block");
   }
 
   // The gate's answers. Each one sends the user somewhere different, so a

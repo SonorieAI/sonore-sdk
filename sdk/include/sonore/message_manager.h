@@ -44,7 +44,8 @@
 //
 // Messages are taken ONE at a time from the front, so a callback that runs a
 // nested loop (a modal dialog pumping messages) carries on in the right order
-// rather than overtaking the rest of a batch it had already taken. And a
+// rather than overtaking the rest of a batch it had already taken -- and what
+// was queued behind it runs in that loop, not after it. And a
 // wake-up drains at most a few hundred, or 20 ms, before it re-arms itself and
 // gives the OS loop a turn: a worker posting faster than the message thread
 // can run would otherwise freeze input and painting for as long as it posted.
@@ -700,6 +701,14 @@ private:
         }
         next = std::move(queue_.front());
         queue_.pop_front();
+        // The wake-up that brought us here is spent. If this callback runs a
+        // loop of its own -- a modal dialog -- what is still queued needs one
+        // for that loop to find it: it waited until the dialog closed, and so
+        // did a thread blocked on it. One at most, however long the batch.
+        if (!queue_.empty() && !wakePending_) {
+          wakePending_ = true;
+          if (!platformWake()) wakePending_ = false;
+        }
       }
       deliver(*next);
       next.reset(); // its destructor, outside the lock

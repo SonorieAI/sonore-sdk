@@ -451,6 +451,7 @@ inline void applyDemo(Sample* const* channels, int numChannels, int frames,
   if (!channels || numChannels <= 0 || frames <= 0 || sampleRate <= 0.0 || !phase || !rng)
     return;
   const double period = 12.0, mute = 0.6;
+  uint32_t next = *rng;
   for (int ch = 0; ch < numChannels; ++ch) {
     Sample* d = channels[ch];
     if (!d) continue;
@@ -463,8 +464,12 @@ inline void applyDemo(Sample* const* channels, int numChannels, int frames,
       const Sample hiss = (Sample) ((((float) (r >> 8) / 8388608.0f) - 1.0f) * 0.0022f);
       d[i] = d[i] * gain + hiss;
     }
+    // The next block goes on where this one ends. It used to start one step
+    // on from where this one STARTED, so each block was the last one moved by
+    // a sample: a buzz at the block rate, not a hiss.
+    if (ch == 0) next = r;
   }
-  *rng = *rng * 1664525u + 1013904223u;
+  *rng = next == *rng ? next * 1664525u + 1013904223u : next;
   *phase += (double) frames / sampleRate;
   if (*phase > 1.0e6) *phase = 0.0; // never let the accumulator lose precision
 }

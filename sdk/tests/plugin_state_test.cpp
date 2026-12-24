@@ -879,6 +879,17 @@ static void testHostType() {
     }
   check(formatWrong == 0, "VST3, CLAP (file and bundle), AU, AUv3, LV2, standalone and none, from the module path");
 
+  // Pro Tools' own: a bundle whose Windows binary carries the extension too.
+  const char* const aax[] = {
+      "C:\\Program Files\\Common Files\\Avid\\Audio\\Plug-Ins\\Gain.aaxplugin\\Contents\\x64\\Gain.aaxplugin",
+      "/Library/Application Support/Avid/Audio/Plug-Ins/Gain.aaxplugin/Contents/MacOS/Gain",
+  };
+  for (const char* module : aax) {
+    const char* name = H::getPluginFormatName(H::pluginFormatFromModulePath(module, "/x"));
+    std::snprintf(msg, sizeof(msg), "%s is an AAX plugin (%s)", module, name);
+    check(std::string(name) == "AAX", msg);
+  }
+
   // This process: an executable that is no host anybody named.
   const H self;
   std::snprintf(msg, sizeof(msg), "this process is \"%s\" at %s, loaded as %s", self.getHostDescription(),

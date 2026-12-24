@@ -270,6 +270,40 @@ static void testPumpDeadline() {
 #endif
 }
 
+/** A callback that runs a loop of its own, as a modal dialog does, with more
+ *  already queued behind it and nobody posting again. */
+static void testNestedLoop() {
+  std::printf("\n-- A nested loop, with messages queued behind it --\n");
+  MessageManager* mm = MessageManager::getInstance();
+  std::string order;
+  bool behindRanInside = false, workerRanInside = false, workerBack = false;
+  std::thread worker;
+  std::atomic<bool> workerQueued{false};
+  MessageManager::callAsync([&]() {
+    order += "(";
+    mm->runDispatchLoopUntil(300);
+    behindRanInside = order == "(ab";
+    workerRanInside = workerBack;
+    order += ")";
+  });
+  MessageManager::callAsync([&]() { order += "a"; });
+  MessageManager::callAsync([&]() { order += "b"; });
+  std::atomic<bool> returned{false};
+  worker = std::thread([&]() {
+    workerQueued = true;
+    MessageManager::getInstance()->callFunctionOnMessageThread([&]() { workerBack = true; });
+    returned = true;
+  });
+  // The worker's call is in the queue before the loop starts.
+  while (!workerQueued || mm->numPendingMessages() < 4) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  mm->runDispatchLoopUntil(600);
+  if (!returned) mm->runDispatchLoopUntil(2000);
+  worker.join();
+  check(behindRanInside, "what was queued behind the callback runs in its loop, in order");
+  check(workerRanInside, "and a thread waiting for the message thread is not held until the loop ends");
+  check(order == "(ab)", "each once");
+}
+
 // ── callFunctionOnMessageThread ─────────────────────────────────────────────
 
 static void* doubler(void* data) {
@@ -1984,6 +2018,7 @@ int main(int argc, char** argv) {
   testCallAsync();
   testFlood();
   testPumpDeadline();
+  testNestedLoop();
   testCallFunctionOnMessageThread();
   testLockStress();
   testLockAbort();

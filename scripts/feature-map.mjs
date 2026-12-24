@@ -2563,7 +2563,7 @@ const MAP = [
    "loaded at run time, so nobody links version.lib), from " +
    "CFBundleShortVersionString on macOS, else from what the host reported. " +
    "getPluginLoadedAs() reads the format from the MODULE's own path (.clap, " +
-   ".vst3, .component, .appex, .lv2, or the executable itself for the " +
+   ".vst3, .component, .appex, .lv2, .aaxplugin, or the executable itself for the " +
    "standalone), because one binary of this SDK carries several entry points.\n" +
    "      Logic's AUHostingService process is not Logic and is not called " +
    "Logic: the AU wrapper reads kAudioUnitProperty_AUHostIdentifier, the name " +

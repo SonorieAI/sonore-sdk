@@ -496,6 +496,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `PluginHostType::getPluginLoadedAs()` knows an AAX plugin, as `PluginFormat::Aax`. In Pro Tools it answered `Undefined`.
+- What is queued behind a message whose callback runs a loop of its own -- a modal dialog -- runs in that loop. It waited until the dialog closed or somebody posted again, and so did a thread in `callFunctionOnMessageThread` or waiting for a `MessageManagerLock`.
+- The hiss of an unlicensed plugin is a hiss. Every block repeated the one before a sample later, which is a buzz at the block rate.
 - Windows: a tray icon that was refused because the taskbar was not there yet -- an application started with the session -- goes in when the taskbar arrives. It never appeared.
 - Windows: a balloon or notification with a title and no text is shown. The shell takes a balloon without a text for a request to remove it. A long tooltip is no longer cut through the middle of a character.
 - Linux: a notification whose title begins with a dash is posted; notify-send read it as an option.
