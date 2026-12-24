@@ -1792,9 +1792,13 @@ public:
         case FocusIn:
           active_ = true;
           // The keyboard to the peer's window, where the tree's focus is.
-          if (peer_ && peer_->isOpen())
+          // It may be off the screen again by the time the server reads this:
+          // minimised at once, it is an X error, and Xlib exits on those.
+          if (peer_ && peer_->isOpen()) {
+            x11::ErrorTrap trap(display_);
             x11Frame().XSetInputFocus(display_, (::Window) (uintptr_t) peer_->handle(),
                                       1 /*RevertToPointerRoot*/, CurrentTime);
+          }
           owner_->frameActiveChanged(true);
           if (gone()) return;
           break;

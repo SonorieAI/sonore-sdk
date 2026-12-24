@@ -519,6 +519,11 @@ public:
       if (onRequestResize) onRequestResize((int) (w + 0.5f), (int) (h + 0.5f));
     };
 
+    // A window resized from outside -- a host stretching its view, an AU's or a
+    // standalone's on macOS -- grew the picture and left every control where it
+    // was: only setSize laid out, and those hosts do not call it.
+    window_.onResized = [this] { layOutContent(); };
+
     // SUBSCRIBED, not merely available. The window has carried a 33 ms clock
     // since it was written and nothing was listening to it: tick() existed and
     // was only ever called from the webview's callback, which a native editor

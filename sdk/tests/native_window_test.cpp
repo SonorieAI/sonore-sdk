@@ -2071,6 +2071,12 @@ int main() {
       editor.setSize(420, 260);
       check(made->bounds().w == 420.0f && made->bounds().h == 260.0f,
             "a host's resize reaches the plugin's editor");
+      SetWindowPos((HWND) editor.handle(), nullptr, 0, 0, 390, 240, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+      RECT client{};
+      GetClientRect((HWND) editor.handle(), &client);
+      check(client.right != 420 && std::fabs(made->bounds().w - (float) client.right / editor.scale()) < 1.0f &&
+                std::fabs(made->bounds().h - (float) client.bottom / editor.scale()) < 1.0f,
+            "and so does a window resized with nobody told");
       made->box.onOpenMenu(made->box);
       check(editor.popup().isOpen(), "its ComboBox drops down the window's real menu");
       editor.popup().close();

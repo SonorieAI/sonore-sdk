@@ -349,6 +349,11 @@ public:
    */
   std::function<void()> onTick;
 
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
+
   /** The HWND, or null while closed. */
   void* handle() const { return hwnd_; }
   /** open() or openPopup() succeeded and close() has not run since. */
@@ -531,6 +536,8 @@ private:
   void resized(int width, int height) {
     if (!content_ || width <= 0 || height <= 0) return;
     backing_.setDeviceSize(width, height);
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 

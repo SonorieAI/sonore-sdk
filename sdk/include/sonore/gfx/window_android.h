@@ -187,6 +187,11 @@ public:
 
   /** Called once a frame by the surface's clock. */
   std::function<void()> onTick;
+
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
   /** A touch landed outside this popup while it grabs the pointer. */
   std::function<void()> onDismissedOutside;
 
@@ -287,6 +292,8 @@ public:
     if (!open_) return;
     backing_.setDeviceSize(width, height);
     AndroidSurface::instance().invalidate();
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 

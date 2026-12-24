@@ -170,6 +170,11 @@ public:
 
   /** Called once a frame, by the screen's display link. */
   std::function<void()> onTick;
+
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
   /** A touch landed outside this popup while it grabs the pointer. */
   std::function<void()> onDismissedOutside;
 
@@ -319,6 +324,8 @@ public:
     uikit::CGRect2 frame = uikit::sendRect<uikit::CGRect2>(view_, "frame");
     frame.size = uikit::CGSize2{width / s, height / s};
     setFrame(view_, frame);
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 

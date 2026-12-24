@@ -999,6 +999,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### GUI, webview and native editor
 
+- A native editor whose view the host stretches lays its controls out again. The window grew and everything in it stayed where it was, except where the format calls `setSize`: an Audio Unit's host on macOS never does. The window peers have `onResized`.
 - Windows: an animated editor left open while the display slept called back tens of thousands of times a second on the host's own thread, because waiting for a refresh returns at once then. It now runs at an ordinary pace until the display is back.
 - A web editor whose page process, or whose browser, dies comes back by itself on Windows and macOS, on the plugin's current values, as it did on Linux. It stayed a dead rectangle until it was closed and opened again, and on Windows one dead browser took every open Sonore editor along. The fourth time within a minute of each other it stays down and says so.
 - A web page that is closed, reloaded or dies while it holds a parameter or a key lets go of both: the gesture is ended and the note released. The host went on treating the parameter as held, and the note rang with nothing on screen left to stop it. A page that latches a note on purpose now loses it when its editor closes.

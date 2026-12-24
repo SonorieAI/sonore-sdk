@@ -464,6 +464,11 @@ public:
    *  on processEvents(): X gives a plugin no clock of its own. */
   std::function<void()> onTick;
 
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
+
   /**
    * Open as a POPUP: an override-redirect window at desktop coordinates,
    * above everything, holding the pointer until it is dismissed.
@@ -1119,6 +1124,8 @@ private:
     backing_.setDeviceSize(width, height);
     // The XImage wraps the old buffer, which the resize has just replaced.
     dropImage();
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 

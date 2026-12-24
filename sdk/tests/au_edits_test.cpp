@@ -158,6 +158,11 @@ int main() {
       check(sizeIs(view, 600, 400), "...at the size the host asked for");
       drag(800, 650);
       check(sizeIs(view, 800, 650) && sizeIs(editor, 800, 650), "its corner dragged, the host's view and the editor both follow");
+      // The view is not the controls. It grew, and they stayed laid out for
+      // the size before: an AU host stretches the view and tells nobody.
+      const gfx::GenericEditor* rows = unit->shared.nativeEditor.content();
+      std::printf("  ---- the controls are laid out %.0f wide ----\n", rows ? rows->bounds().w : 0.0f);
+      check(rows && rows->bounds().w > 760.0f && rows->bounds().w <= 800.0f, "...and its controls are laid out to it");
       drag(5000, 5000);
       check(sizeIs(view, 900, 700) && sizeIs(editor, 900, 700), "...up to the most the plugin allows");
       drag(10, 10);
