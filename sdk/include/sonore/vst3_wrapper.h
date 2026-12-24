@@ -2613,6 +2613,17 @@ inline void announceOwnStateLoad(Plugin* plugin) {
   notifyLatencyIfChanged(plugin);
 }
 
+/** [main-thread] What the audio thread could only record: the latency, a
+ *  change to save, and the output guard's report -- to stderr, VST3 having no
+ *  host log. From the host's own poll of a parameter, and from the open
+ *  editor's clock for a host that does not poll: a look-ahead turned on the
+ *  plugin's own face otherwise waited for one. */
+inline void tellHostWhatMoved(Plugin* plugin) {
+  notifyLatencyIfChanged(plugin);
+  markDirtyIfNeeded(plugin);
+  clapwrap::reportOutputGuard(&plugin->shared);
+}
+
 static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerGetParamNormalized(
     void* self, Steinberg_Vst_ParamID id) {
   Plugin* plugin = ownerOfController(self);
@@ -2627,12 +2638,7 @@ static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerGetParamNormali
   //
   // The comparison is two integers and the notification only fires when they
   // differ, so a host polling sixty times a second pays nothing for it.
-  notifyLatencyIfChanged(plugin);
-  // Same hook, same reason: VST3 gives a plugin no way to ask to be called on
-  // the main thread, and setDirty must not be called from process(). The
-  // output guard's report too; VST3 has no host log, so it goes to stderr.
-  markDirtyIfNeeded(plugin);
-  clapwrap::reportOutputGuard(&plugin->shared);
+  tellHostWhatMoved(plugin);
   if (hasPrograms() && id == kProgramParamId) {
     const double steps = kDesc.numPresets > 1 ? (double) (kDesc.numPresets - 1) : 1.0;
     return (double) plugin->currentProgram() / steps;
@@ -3284,6 +3290,7 @@ inline void viewOnMessage(Plugin* plugin, const BridgeMessage& message) {
 /** The ~30 Hz editor clock: push whatever the page does not know yet. */
 inline void viewTick(Plugin* plugin) {
   if (!plugin) return;
+  tellHostWhatMoved(plugin);
   // The native editor runs its own clock and pulls its own values; there is
   // no page to push a script into.
   if (plugin->shared.guiIsNative) {
@@ -3375,6 +3382,7 @@ static gfx::EditorHost makeVst3EditorHost(Plugin* plugin) {
 /** What a native editor needs told before it opens, at both call sites. */
 static void prepareNativeEditor(View* view, Plugin* plugin) {
   plugin->shared.nativeEditor.setResizeLimits(kDesc.editorLimits);
+  plugin->shared.nativeEditor.onClock = [plugin] { tellHostWhatMoved(plugin); };
   plugin->shared.nativeEditor.onRequestResize = [view](int w, int h) {
     requestViewResize(view, w, h);
   };

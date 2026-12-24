@@ -200,6 +200,27 @@ inline void viewTick(Unit* unit) {
   unit->shared.webview.eval(clapwrap::uiTickScript(unit->shared));
 }
 
+/**
+ * [main-thread] The user dragged the native editor's corner. AU has no call to
+ * ask its host by: a view that wants another size takes it, and the host, which
+ * watches the frame of the view it was given, fits its window round it. The
+ * editor fills that view, so it follows.
+ *
+ * The view is found from the editor's own, not kept: the host owns it and may
+ * have let it go.
+ */
+inline void requestViewResize(Unit* unit, int width, int height) {
+  id editor = (id) unit->shared.nativeEditor.handle();
+  id container = editor ? cocoa::msg<id>(editor, sel_registerName("superview")) : nullptr;
+  if (!container) return;
+  uint32_t w = width > 0 ? (uint32_t) width : 1u;
+  uint32_t h = height > 0 ? (uint32_t) height : 1u;
+  clapwrap::clampEditorSize(&w, &h);
+  const cocoa::CGSizeStruct size{(double) w, (double) h};
+  using SetSize = void (*)(id, SEL, cocoa::CGSizeStruct);
+  reinterpret_cast<SetSize>(objc_msgSend)(container, sel_registerName("setFrameSize:"), size);
+}
+
 /** `uiViewForAudioUnit:withSize:`, the one method AUCocoaUIBase requires. */
 inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruct size) {
   Unit* unit = unitFromAudioUnit(audioUnit);
@@ -237,6 +258,8 @@ inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruc
   const EditorChoice choice = clapwrap::editorChoice();
   unit->shared.guiIsNative = choice.backend == EditorBackend::Native;
   if (unit->shared.guiIsNative) {
+    unit->shared.nativeEditor.setResizeLimits(kDesc.editorLimits);
+    unit->shared.nativeEditor.onRequestResize = [unit](int w, int h) { requestViewResize(unit, w, h); };
     unit->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(unit->shared.dsp));
     // The page's clock delivers these from viewTick(); this editor has its own.
     unit->shared.nativeEditor.onClock = [unit] { notifyHostOfChanges(unit); };

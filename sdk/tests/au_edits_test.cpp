@@ -20,10 +20,21 @@ static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"gain", "Gain", "dB", -60.0f, 6.0f, 0.0f, 0},
     {"tone", "Tone", "", 0.0f, 1.0f, 0.5f, 0},
 };
-static const sonore::PluginDescriptor kDesc = {
-    "com.sonorie.test.auedits", "AU Edits", "Sonorie", "1.0.0",
-    "An Audio Unit whose editors are listened to.", "https://sonorie.com", false, kParamTable, SONORE_NUM_PARAMS,
-};
+static sonore::PluginDescriptor describe() {
+  sonore::PluginDescriptor d;
+  d.id = "com.sonorie.test.auedits";
+  d.name = "AU Edits";
+  d.vendor = "Sonorie";
+  d.params = kParamTable;
+  d.numParams = SONORE_NUM_PARAMS;
+  d.editor = sonore::EditorKind::Native;
+  d.editorLimits.minWidth = 400;
+  d.editorLimits.minHeight = 300;
+  d.editorLimits.maxWidth = 900;
+  d.editorLimits.maxHeight = 700;
+  return d;
+}
+static const sonore::PluginDescriptor kDesc = describe();
 
 #include <sonore/clap_wrapper.h>
 #include <sonore/au_wrapper.h>
@@ -126,6 +137,39 @@ int main() {
   AudioUnitSetParameter(handle, 0, kAudioUnitScope_Global, 0, 0.0f, 0);
   au::drainUiEvents(unit);
   check(valueOf(0) == 0.0f, "an edit the host undoes while stopped stays undone at the next block");
+
+  // The editor's corner dragged. The host watches the view it was given, so
+  // that view is what has to change size, and the editor with it.
+  {
+    cocoa::msg<id>(cocoa::cls("NSApplication"), sel_registerName("sharedApplication"));
+    id pool = cocoa::msg<id>(cocoa::msg<id>(cocoa::cls("NSAutoreleasePool"), sel_registerName("alloc")), sel_registerName("init"));
+    id view = au::viewForAudioUnit(nullptr, nullptr, handle, {600.0, 400.0});
+    check(view && unit->shared.nativeEditor.isOpen(), "the native editor opens in a view for the host");
+    const auto sizeIs = [](id of, double w, double h) {
+      const auto f = gfx::cocoa::msgRect<gfx::cocoa::CGRect2>(of, sel_registerName("frame"));
+      std::printf("  ---- %.0f x %.0f ----\n", f.size.width, f.size.height);
+      return f.size.width == w && f.size.height == h;
+    };
+    const auto drag = [&](int w, int h) {
+      if (unit->shared.nativeEditor.onRequestResize) unit->shared.nativeEditor.onRequestResize(w, h);
+    };
+    id editor = (id) unit->shared.nativeEditor.handle();
+    if (view && editor) {
+      check(sizeIs(view, 600, 400), "...at the size the host asked for");
+      drag(800, 650);
+      check(sizeIs(view, 800, 650) && sizeIs(editor, 800, 650), "its corner dragged, the host's view and the editor both follow");
+      drag(5000, 5000);
+      check(sizeIs(view, 900, 700) && sizeIs(editor, 900, 700), "...up to the most the plugin allows");
+      drag(10, 10);
+      check(sizeIs(view, 400, 300) && sizeIs(editor, 400, 300), "...and down to the least");
+      cocoa::msg<void>(editor, sel_registerName("removeFromSuperview"));
+      drag(800, 650);
+      check(sizeIs(view, 400, 300), "...and not once the editor has left that view");
+    }
+    unit->shared.nativeEditor.close();
+    if (view) cocoa::msg<void>(view, sel_registerName("release"));
+    cocoa::msg<void>(pool, sel_registerName("drain"));
+  }
 
   AUListenerDispose(listener);
   AudioComponentInstanceDispose(handle);

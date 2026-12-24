@@ -15,6 +15,8 @@ struct SonoreDsp {
   std::vector<int> tuned; // the keys that were
   int prepares = 0;
   std::vector<int> bends; // where the wheel was, 0 to 16383
+  int latency = 0;
+  int latencySamples() const { return latency; }
   void prepare(const sonore::ProcessSpec&) { ++prepares; }
   void process(sonore::ProcessContext& ctx, const float*) {
     for (const auto& e : ctx.midi)
@@ -67,6 +69,7 @@ static void check(bool ok, const std::string& what) {
 struct Handler {
   Steinberg_Vst_IComponentHandlerVtbl* lpVtbl;
   int refs = 1;
+  int latencyRestarts = 0;
 };
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE noInterface(void*, const Steinberg_TUID, void** o) {
   if (o) *o = nullptr;
@@ -82,7 +85,10 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE edit(void*, Steinberg_Vst_ParamI
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE perform(void*, Steinberg_Vst_ParamID, Steinberg_Vst_ParamValue) {
   return Steinberg_kResultOk;
 }
-static Steinberg_tresult SMTG_STDMETHODCALLTYPE restart(void*, Steinberg_int32) { return Steinberg_kResultOk; }
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE restart(void* self, Steinberg_int32 flags) {
+  if (flags & Steinberg_Vst_RestartFlags_kLatencyChanged) ++((Handler*) self)->latencyRestarts;
+  return Steinberg_kResultOk;
+}
 static Steinberg_Vst_IComponentHandlerVtbl g_handler = {noInterface, hold, letGo, edit, perform, edit, restart};
 
 struct EventList {
@@ -290,6 +296,18 @@ int main() {
       std::printf("  ---- no comma locale on this machine: typing in one did not run ----\n");
     }
   }
+
+  // A look-ahead turned on the plugin's own face, in a host that does not poll
+  // its parameters: the open editor's clock is the only main-thread call left.
+  second.latencyRestarts = 0;
+  plugin->shared.dsp.latency = 64;
+  vst3::viewTick(plugin);
+  vst3::viewTick(plugin);
+  check(second.latencyRestarts == 1, "a latency that moved is told to the host from the page's clock, once");
+  vst3::prepareNativeEditor(nullptr, plugin);
+  plugin->shared.dsp.latency = 0;
+  if (plugin->shared.nativeEditor.onClock) plugin->shared.nativeEditor.onClock();
+  check(second.latencyRestarts == 2, "...and from the native editor's");
 
   const int before = plugin->shared.dsp.prepares;
   processor->lpVtbl->setProcessing(processor, 0);
