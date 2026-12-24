@@ -33968,6 +33968,35 @@ static void testTape() {
     const int lag = r2BestLag(noise, out, 600);
     std::printf("  ---- measured delay %d, reported %d ----\n", lag, tape.latencySamples());
     check(lag == tape.latencySamples(), "the reported latency is the measured one (transport + oversampler + loss FIR)");
+    // ...and at a rate past what the transport's delay line held: at 768 kHz
+    // the 4 ms read was clamped to 2046 samples and the latency reported was
+    // the unclamped one, 1000 samples long.
+    {
+      auto fast = std::make_unique<sonore::TapeSaturator>();
+      fast->setSampleRate(768000.0f);
+      sonore::TapeSaturator::Parameters q = p;
+      q.wow = 1.0f;
+      q.flutter = 1.0f;
+      fast->setParameters(q);
+      q.wow = q.flutter = 0.0f; // the depths sized, then off, so the delay is still
+      fast->setParameters(q);
+      fast->reset();
+      std::vector<float> in(48000), heard(48000);
+      for (auto& x : in) x = 0.05f * rng.nextBipolar();
+      for (size_t i = 0; i < in.size(); ++i) heard[i] = fast->process(in[i]);
+      const int fastLag = r2BestLag(in, heard, 6000);
+      char line[160];
+      std::snprintf(line, sizeof line, "and at 768 kHz too: measured %d, reported %d", fastLag, fast->latencySamples());
+      check(fastLag == fast->latencySamples(), line);
+      fast->setSampleRate(INFINITY);
+      bool finite = true;
+      for (int i = 0; i < 4800; ++i) finite = finite && std::isfinite(fast->process(in[(size_t) i]));
+      check(finite, "an infinite rate is held, not cast to an index: it crashed");
+      fast->setSampleRate(100.0f);
+      double loudest = 0.0;
+      for (int i = 0; i < 9600; ++i) loudest = std::max(loudest, (double) std::fabs(fast->process(5.0f * in[(size_t) i])));
+      check(loudest < 2.0, "and at a 100 Hz rate the NAB 50 Hz corner, at Nyquist, does not run away (it reached 1e7)");
+    }
 
     // Head loss: the FIR tracks the closed form, and the speed law holds.
     auto lossAt = [&](float ips, double hz) {
@@ -34567,6 +34596,76 @@ static void testSettingsPastTheMaths() {
       if (i >= 48000) energy += (double) y * y;
     }
     check(finite && energy > 1.0, "and set right again it plays: a range of -1e30 dB had left it NaN for good");
+  }
+}
+
+// A crossover moved in one sample released what its sections had built near
+// Nyquist through the new corner: 16 kHz to 40 Hz put out 5 times the input
+// on the high band at 48 kHz, 26 times at 22.05 kHz, and the splitter
+// example's High output reached 110 under the host-call fuzzer.
+static void testCrossoverJumps() {
+  std::printf("a crossover that jumps\n");
+  for (float sr : {22050.0f, 48000.0f}) {
+    uint32_t seed = 11;
+    const auto noise = [&] {
+      seed = seed * 1664525u + 1013904223u;
+      return (float) ((int32_t) ((seed >> 8) % 20001u) - 10000) / 5000.0f; // +-2
+    };
+    // What a crossover standing still puts out on this noise, for scale.
+    double still = 0.0;
+    {
+      sonore::LinkwitzRiley x;
+      x.setSampleRate(sr);
+      x.setCrossover(500.0f);
+      for (int i = 0; i < 200000; ++i) {
+        float l, h;
+        x.process(noise(), l, h);
+        still = std::max(still, (double) std::max(std::fabs(l), std::fabs(h)));
+      }
+    }
+    double worst = 0.0;
+    for (int trial = 0; trial < 200; ++trial) {
+      sonore::LinkwitzRiley x;
+      x.setSampleRate(sr);
+      x.setCrossover(16000.0f);
+      float l, h;
+      for (int i = 0; i < 2000; ++i) x.process(noise(), l, h);
+      x.setCrossover(40.0f);
+      for (int i = 0; i < 4000; ++i) {
+        x.process(noise(), l, h);
+        worst = std::max(worst, (double) std::max(std::fabs(l), std::fabs(h)));
+      }
+    }
+    char line[200];
+    std::snprintf(line, sizeof line, "at %g Hz a crossover moved 16 kHz -> 40 Hz in one call stays near what one "
+                  "standing still puts out (%.2f against %.2f)", sr, worst, still);
+    check(worst < 1.6 * still, line);
+  }
+  {
+    // A crossover set before audio runs, and after reset(), is there at once.
+    sonore::LinkwitzRiley x;
+    x.setSampleRate(48000.0f);
+    x.setCrossover(250.0f);
+    check(x.crossover() == 250.0f, "a crossover set before audio runs is there at once");
+    float l, h;
+    x.process(0.0f, l, h);
+    x.setCrossover(4000.0f);
+    check(x.crossover() == 250.0f, "once audio runs a new crossover glides rather than jumps");
+    for (int i = 0; i < 4800; ++i) x.process(0.0f, l, h);
+    check(x.crossover() == 4000.0f, "and lands on it, exactly, within 100 ms");
+    x.setCrossover(100.0f);
+    x.reset();
+    check(x.crossover() == 100.0f, "reset() lands a crossover still on its way");
+    x.setCrossover(NAN);
+    x.process(0.5f, l, h);
+    check(std::isfinite(l) && std::isfinite(h), "a crossover that is not a number is the lowest, not NaN out");
+  }
+  {
+    sonore::KWeighting k;
+    k.setSampleRate(100.0f);
+    bool finite = true;
+    for (int i = 0; i < 48000; ++i) finite = finite && std::isfinite(k.process(i % 2 ? 0.5f : -0.5f));
+    check(finite, "K-weighting at a 100 Hz rate stays finite: its shelf sat past Nyquist and ran away");
   }
 }
 
@@ -43649,6 +43748,7 @@ int main() {
   testTape();
   testTube();
   testLowBiquadsAtHighRates();
+  testCrossoverJumps();
   testSettingsPastTheMaths();
   testMultibandSplitter();
   testDiodeLadderOscillates();

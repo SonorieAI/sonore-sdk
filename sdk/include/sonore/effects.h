@@ -726,18 +726,30 @@ public:
       lp_[i].setSampleRate(sr);
       hp_[i].setSampleRate(sr);
     }
-    setCrossover(freq_);
+    // The glide's step: about 5 ms to cover two thirds of the way, in steps
+    // of kGlideEvery samples.
+    glideK_ = 1.0 - std::exp(-(double) kGlideEvery / (0.005 * (double) rate()));
+    target_ = held(asked_);
+    land();
   }
   /** Crossover frequency in Hz (1 kHz by default), held to 10 Hz .. 0.49 x
-   *  the sample rate. Safe to move every sample: the state-variable
-   *  sections stay stable while swept. */
+   *  the sample rate (one that is not a number to 10 Hz). Before audio runs,
+   *  and after reset() or setSampleRate(), it lands at once; once process()
+   *  has run it GLIDES there, in log frequency over about 5 ms, the sections
+   *  designed again every 16 samples while it moves. Moved in one sample it
+   *  was a burst: 16 kHz to 40 Hz at 48 kHz put out 5 times the input on the
+   *  high band, the state the sections had built near Nyquist released
+   *  through the low corner -- 26 times at 22.05 kHz. Safe to call every
+   *  sample: a setting that has not changed costs a comparison. */
   void setCrossover(T hz) {
-    freq_ = hz;
-    for (int i = 0; i < 2; ++i) {
-      lp_[i].lowpass(hz, 0.70710678);
-      hp_[i].highpass(hz, 0.70710678);
-    }
+    asked_ = hz;
+    target_ = held(hz);
+    if (!running_) land();
   }
+  /** The frequency the sections are designed at now: the setting, or a
+   *  point on the glide toward it. What a filter that must stay in step
+   *  with this one (MultibandSplitter's allpasses) is designed from. */
+  T crossover() const { return freq_; }
 
   /** How many samples a full-scale transient takes to decay below `floorDb`.
    *
@@ -788,12 +800,16 @@ public:
     // user the end of their sound.
     return (int) std::ceil(T(1.1) * x / sigma * sr);
   }
-  /** Clears both bands' filter state. */
+  /** Clears both bands' filter state, and lands a crossover still gliding
+   *  on its setting. */
   void reset() {
     for (int i = 0; i < 2; ++i) { lp_[i].reset(); hp_[i].reset(); }
+    land();
   }
   /** Split one sample into a low and a high band that sum back to it. */
   inline void process(T x, T& low, T& high) {
+    running_ = true;
+    if (freq_ != target_ && ++tick_ >= kGlideEvery) glide();
     low = lp_[1].process(lp_[0].process(x));
     high = hp_[1].process(hp_[0].process(x));
   }
@@ -807,7 +823,49 @@ private:
   // control a user turns and a host automates, and swept every sample the
   // direct-form sections diverged (see SvfSection).
   SvfSection lp_[2], hp_[2];
-  T sr_ = T(48000.0), freq_ = T(1000.0);
+
+  static constexpr int kGlideEvery = 16;
+  T rate() const { return sr_ > T(1.0) ? sr_ : T(48000.0); }
+  /** What the sections can be designed at: 10 Hz .. 0.49 of the rate, as
+   *  SvfSection holds it, and a NaN at the bottom. */
+  T held(T hz) const {
+    const T top = T(0.49) * rate();
+    return hz >= T(10.0) ? (hz < top ? hz : top) : T(10.0);
+  }
+  void design(T hz) {
+    for (int i = 0; i < 2; ++i) {
+      lp_[i].lowpass((double) hz, 0.70710678);
+      hp_[i].highpass((double) hz, 0.70710678);
+    }
+  }
+  /** On the setting now, and the next setCrossover() a setting again. */
+  void land() {
+    freq_ = target_;
+    design(freq_);
+    running_ = false;
+    tick_ = 0;
+  }
+  /** One step of the glide: a share of the remaining distance in log
+   *  frequency, landing within 0.1%. */
+  void glide() {
+    tick_ = 0;
+    // In the warped frequency, tan(pi f / fs), which is what the sections'
+    // coefficients are made of: near Nyquist a small step in hertz is a
+    // large one there.
+    const double w = 3.14159265358979323846 / (double) rate();
+    const double g0 = std::tan(w * (double) freq_), g1 = std::tan(w * (double) target_);
+    const double r = std::log(g1 / g0);
+    freq_ = std::fabs(r) < 1e-3 ? target_ : (T) (std::atan(g0 * std::exp(r * glideK_)) / w);
+    design(freq_);
+  }
+
+  T sr_ = T(48000.0);
+  T asked_ = T(1000.0);  ///< as set; held() against the rate when it is designed
+  T target_ = T(1000.0); ///< asked_, held
+  T freq_ = T(1000.0);   ///< what the sections are designed at
+  double glideK_ = 0.0645; ///< 16 samples of 5 ms at 48 kHz
+  int tick_ = 0;
+  bool running_ = false;
 };
 
 /** LinkwitzRiley in float, the form every plugin written before the templates

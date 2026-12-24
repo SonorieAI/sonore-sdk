@@ -170,6 +170,11 @@ template <typename T>
 inline int heldSamples(T n, int lowest, int most) {
   return n > (T) lowest ? (n < (T) most ? (int) n : most) : lowest;
 }
+/** A sample rate as a processor that counts or sizes in samples takes it:
+ *  1 or less, or not a number, is 48 kHz, and past 10 MHz -- infinity too --
+ *  is 10 MHz. Infinity cast to an int indexed a table at INT_MIN, and sized
+ *  a buffer that never finished allocating. */
+inline float heldRate(float sr) { return sr > 1.0f ? (sr < 1e7f ? sr : 1e7f) : 48000.0f; }
 } // namespace dspdetail
 
 /**
@@ -933,9 +938,12 @@ private:
    *  in units of k. */
   void design(double hz, double q, double low, double bandPerK, double input) {
     const double fs = (double) sr_;
-    const double f = hz < 10.0 ? 10.0 : (hz > 0.49 * fs ? 0.49 * fs : hz);
+    // A frequency or Q that is not a number to the bottom, as clampf sends
+    // one: compared the other way round it passed, and every coefficient
+    // was NaN.
+    const double f = hz >= 10.0 ? (hz > 0.49 * fs ? 0.49 * fs : hz) : 10.0;
     const double g = std::tan(kPi * f / fs);
-    const double k = 1.0 / (q < 0.05 ? 0.05 : q);
+    const double k = 1.0 / (q >= 0.05 ? q : 0.05);
     a1_ = 1.0 / (1.0 + g * (g + k));
     a2_ = g * a1_;
     a3_ = g * a2_;

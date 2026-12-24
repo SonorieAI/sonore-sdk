@@ -420,18 +420,26 @@ public:
     TapeEq eq = TapeEq::NAB;    ///< record/playback equalisation around the loop
   };
 
-  /** Prepare for a sample rate in Hz (1 or less means 48000): sets the
-   *  transport delay to 4 ms in whole samples and the 20 ms glides,
+  /** Prepare for a sample rate in Hz (1 or less means 48000, past 10 MHz
+   *  10 MHz): sets the transport delay to 4 ms in whole samples and the 20 ms glides,
    *  redesigns the head FIR and the equalisers for the current parameters,
    *  and reset()s. Call it before the first process() and again on a rate
    *  change: a machine that has had neither this nor setParameters() has no
    *  head-filter taps yet and plays silence. No allocation, but the designs
    *  cost thousands of transcendentals: call it from prepare, not per block. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = dspdetail::heldRate(sr);
+    // The transport's reach -- 4 ms plus the deepest wow and flutter -- must
+    // fit its delay line, or the read was clamped: at 384 kHz the wow
+    // flattened at its peaks, and past 512 kHz the 4 ms itself did not fit
+    // and the latency reported was longer than the delay. Past where it fits
+    // (about 650 kHz) the machine's times shrink together, so what is
+    // reported is still what is heard.
+    const float reach = (kNominalSeconds + kWowSeconds + kFlutterSeconds) * sr_;
+    fit_ = reach > (float) (kTransportSamples - 3) ? (float) (kTransportSamples - 3) / reach : 1.0f;
     // 4 ms, rounded to a whole sample so the unmodulated read is exact and
     // the reported latency is the real one.
-    nominal_ = (float) (int) (0.004f * sr_ + 0.5f);
+    nominal_ = (float) (int) (kNominalSeconds * sr_ * fit_ + 0.5f);
     if (nominal_ < 8.0f) nominal_ = 8.0f;
     // The flutter's noise component: pink noise smoothed to ~15 Hz.
     noiseCoef_ = 1.0f - std::exp(-2.0f * kPi * 15.0f / sr_);
@@ -511,8 +519,8 @@ public:
     }
     designedSr_ = sr_;
     designedIps_ = ips;
-    wowDepth_ = clampf(p.wow, 0.0f, 1.0f) * 0.002f * sr_;
-    flutterDepth_ = clampf(p.flutter, 0.0f, 1.0f) * 0.0003f * sr_;
+    wowDepth_ = clampf(p.wow, 0.0f, 1.0f) * kWowSeconds * sr_ * fit_;
+    flutterDepth_ = clampf(p.flutter, 0.0f, 1.0f) * kFlutterSeconds * sr_ * fit_;
     makeup_ = dbToGain(clampf(p.makeupDb, -24.0f, 24.0f));
     // Until the first process() these are settings, and they land: set after
     // setSampleRate() -- the plugin flow -- +18 dB of drive glided in from
@@ -591,7 +599,10 @@ public:
   const JilesAtherton& loop() const { return loop_.shaper(); }
 
 private:
-  static constexpr int kTransportSamples = 2048; // 4 ms + 2.3 ms of wobble at 192 kHz
+  // 4 ms + 2.3 ms of wobble at 384 kHz (2419 samples), the highest rate the
+  // SDK is tested at; it held 2048, enough for 192 kHz only.
+  static constexpr int kTransportSamples = 4096;
+  static constexpr float kNominalSeconds = 0.004f, kWowSeconds = 0.002f, kFlutterSeconds = 0.0003f;
   static constexpr float kDcCornerHz = 5.0f;
 
   /** Spacing, thickness and gap losses as one linear-phase FIR. */
@@ -797,9 +808,14 @@ private:
       t1_ = t2_ = 0.0;
       if (eq != TapeEq::Off) timeConstants(eq, ips, t1_, t2_);
       const double pi = 3.14159265358979323846;
+      // The corner held under 0.45 of the rate, which moves nothing above
+      // 112 Hz: at Nyquist tan() passes pi/2 and turns negative, and at a
+      // 100 Hz rate the NAB 50 Hz corner put the playback poles outside the
+      // unit circle -- the output ran to 1e7.
       auto warp = [&](double tau) {
         const double w = 1.0 / tau;
-        return w / std::tan(w / (2.0 * (double) sr));
+        const double half = w / (2.0 * (double) sr);
+        return w / std::tan(half < 0.45 * pi ? half : 0.45 * pi);
       };
       fs_ = (double) sr;
       if (t2_ > 0.0) {
@@ -877,6 +893,7 @@ private:
   PinkNoise flutterNoise_;
   Parameters params_{};
   float sr_ = 48000.0f, nominal_ = 192.0f, noiseCoef_ = 0.002f;
+  float fit_ = 1.0f; ///< the transport's times against what its delay line holds (setSampleRate)
   float wowDepth_ = 0.0f, flutterDepth_ = 0.0f, makeup_ = 1.0f;
   /** What the head FIR and equalisers were last designed for; zero until the
    *  first design, so that one always happens. */

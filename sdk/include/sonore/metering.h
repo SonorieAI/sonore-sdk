@@ -74,9 +74,13 @@ private:
     // fit implies, not 0.5). Reproduces the published 48 kHz coefficients
     // 1.53512485958697, -2.69169618940638, 1.19839281085285 /
     // -1.69065929318241, 0.73248077421585.
+    // Each corner held under 0.45 of the rate, which moves nothing above
+    // 3.8 kHz: past Nyquist tan() wraps, and at 100 Hz the shelf's poles sat
+    // outside the unit circle and the meter read infinity.
+    const auto warped = [fs](double f0) { return std::tan((double) kPi * (f0 < 0.45 * fs ? f0 : 0.45 * fs) / fs); };
     {
       const double f0 = 1681.974450955533, G = 3.999843853973347, Q = 0.7071752369554196;
-      const double K = std::tan((double) kPi * f0 / fs);
+      const double K = warped(f0);
       const double Vh = std::pow(10.0, G / 20.0);
       const double Vb = std::pow(Vh, 0.4996667741545416);
       const double a0 = 1.0 + K / Q + K * K;
@@ -89,7 +93,7 @@ private:
     // passband gain that leaves is part of the calibration.
     {
       const double f0 = 38.13547087602444, Q = 0.5003270373238773;
-      const double K = std::tan((double) kPi * f0 / fs);
+      const double K = warped(f0);
       const double a0 = 1.0 + K / Q + K * K;
       highpass_.setCoefficients(1.0, -2.0, 1.0, 2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0);
     }

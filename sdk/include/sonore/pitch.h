@@ -263,11 +263,11 @@ private:
 template <int MaxWindow = 8192>
 class PitchShifter {
 public:
-  /** The rate in Hz (1 or less means 48 kHz). The window is worked out again
-   *  from the milliseconds last asked for, so latencySamples() changes with
-   *  the rate. No allocation: the delay line is MaxWindow samples. */
+  /** The rate in Hz (1 or less means 48 kHz, past 10 MHz 10 MHz). The
+   *  window is worked out again from the milliseconds last asked for, so
+   *  latencySamples() changes with the rate. No allocation: the delay line is MaxWindow samples. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = dspdetail::heldRate(sr); // an infinite one put out NaN
     // From what was ASKED for, not from what the last rate allowed: a visit
     // to 192 kHz clamped a 50 ms window to 42.6 and kept it, so back at 48 kHz
     // the shifter ran at the clamp's latency for good.
