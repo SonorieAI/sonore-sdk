@@ -503,7 +503,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - macOS: `VideoReader::setAudioFormat` refuses a sample rate outside 8000 to 192000 Hz. AVFoundation threw an exception, which ended the host.
 - macOS: a `VideoReader` that cannot decode the rest of a file says so in `lastError()`. It looked like a clean end.
 - macOS: `VideoReader` and `VideoComponent` give the size of the frames of an anamorphic file, not the size it is shown at.
-- macOS: `gfx/video.h` compiles when it is included on its own.
+- `gfx/video.h` and `audio_coreaudio_input.h` on macOS, and `audio_alsa_input.h` on Linux, compile when they are included on their own.
 - Linux: an `OpenGLContext` with its render thread on, which is the default, draws. Its context stayed current on the message thread, so the render thread could never take it and no frame appeared.
 - macOS: an `OpenGLContext` closes its renderer when the host closes the editor window. The render thread went on drawing into a view that was in no window until `detach()`.
 - Linux and macOS: an `OpenGLContext`'s surface is cut to the part of its component that shows. One scrolled half out of a viewport was drawn whole, over whatever was next to it.

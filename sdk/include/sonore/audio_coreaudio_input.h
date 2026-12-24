@@ -34,6 +34,8 @@
 #include <thread>
 #include <vector>
 
+#include "audio_ring.h"
+
 namespace sonore {
 namespace standalone {
 
