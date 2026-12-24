@@ -1208,13 +1208,17 @@ private:
         const GlyphCoverage& c = *p.glyph;
         const int top = (std::max)(0, y0 - p.y), bottom = (std::min)(c.height, y1 - p.y);
         const int left = (std::max)(0, x0 - p.x), right = (std::min)(c.width, x1 - p.x);
+        if (right <= left) continue;
+        // From the first column that is inside: a glyph hanging over the left
+        // edge had a pointer to before the buffer, which is undefined even
+        // though nothing was written there.
         for (int row = top; row < bottom; ++row) {
-          uint8_t* to = line.data() + (size_t) (p.y - y0 + row) * (size_t) w + (size_t) (p.x - x0);
-          const uint8_t* from = c.coverage.data() + (size_t) row * (size_t) c.width;
+          uint8_t* to = line.data() + (size_t) (p.y - y0 + row) * (size_t) w + (size_t) (p.x - x0 + left);
+          const uint8_t* from = c.coverage.data() + (size_t) row * (size_t) c.width + (size_t) left;
           // Over, as drawing one glyph after the other gives: where a joined
           // Arabic stroke or a mark overlaps its neighbour's edge, a sum
           // made those pixels heavy.
-          for (int col = left; col < right; ++col) {
+          for (int col = 0; col < right - left; ++col) {
             const unsigned a = to[col], b = from[col];
             to[col] = (uint8_t) (a + b - (a * b + 127u) / 255u);
           }

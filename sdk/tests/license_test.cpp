@@ -310,7 +310,10 @@ int main() {
     const char* const variable = "HOME";
     const auto set = [&](const std::string& to) { ::setenv(variable, to.c_str(), 1); };
 #endif
-    const fs::path home = fs::temp_directory_path() / ("sonore-device-test-" + std::to_string(std::rand()));
+    const fs::path home = fs::temp_directory_path() /
+        // Not std::rand(), which unseeded names the same folder in every run:
+        // two at once deleted each other's.
+        ("sonore-device-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     const std::string before = sonore::pathio::environment(variable);
     std::error_code ec;
     fs::create_directories(home / "Library", ec);

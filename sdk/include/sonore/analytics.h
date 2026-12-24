@@ -630,30 +630,14 @@ protected:
       pathio::remove(path.c_str());
       return true;
     }
+    // Written beside and swapped in, waiting out a reader on Windows. This
+    // removed the old file and renamed a .tmp over its name: with the old one
+    // open elsewhere neither worked there, and the session's events were lost.
     const std::string text = serialiseEvents(events);
-    const std::string temp = path + ".tmp";
-    std::FILE* f = pathio::open(temp.c_str(), "wb");
-    if (!f) return false;
-    bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    wrote = std::fflush(f) == 0 && wrote;
-    wrote = std::fclose(f) == 0 && wrote;
-    if (!wrote) {
-      pathio::remove(temp.c_str());
-      return false;
-    }
-    // Remove, then rename: rename does not replace on Windows. A crash in
-    // between leaves only the .tmp, which restore also looks for -- these
-    // are usage events, and the cost of the window is at worst a session's
-    // worth sent twice or not at all, not a corrupted file.
-    pathio::remove(path.c_str());
-    if (pathio::rename(temp.c_str(), path.c_str()) != 0) {
-      pathio::remove(temp.c_str());
-      return false;
-    }
-    return true;
+    return pathio::writeWhole(path.c_str(), text.data(), text.size());
   }
 
-  /** The default reads Settings::unsentEventsFile (or the .tmp a crash left)
+  /** The default reads Settings::unsentEventsFile (or the .tmp an earlier version left in a crash)
    *  and deletes it: events are restored once, then they are the queue's. */
   virtual void restoreUnloggedEvents(std::deque<AnalyticsEvent>& into) {
     const std::string& path = settings_.unsentEventsFile;

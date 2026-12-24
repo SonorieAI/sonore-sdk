@@ -318,6 +318,33 @@ void testPersistence() {
     d.stopAnalyticsThread();
     check(fileExists(file), "and saved again when it still could not be sent");
   }
+  // Saved while something else has the last session's file open. Windows would
+  // neither delete it nor rename over it, and the events were dropped.
+  {
+    std::FILE* reader = pathio::open(file.c_str(), "rb");
+    std::thread other([reader] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (reader) std::fclose(reader);
+    });
+    ThreadedAnalyticsDestination::Settings s;
+    s.unsentEventsFile = file;
+    FakeSender d(s);
+    d.fail = true;
+    d.logEvent(makeEvent("while-read"));
+    d.stopAnalyticsThread();
+    other.join();
+    std::string kept;
+    if (std::FILE* f = pathio::open(file.c_str(), "rb")) {
+      char buf[4096];
+      kept.assign(buf, std::fread(buf, 1, sizeof buf, f));
+      std::fclose(f);
+    }
+    std::deque<AnalyticsEvent> back;
+    ThreadedAnalyticsDestination::parseEvents(kept, back, 100);
+    check(reader && d.counters().saved == 2 && back.size() == 2 && back[0].name == "from-the-crash" &&
+              back[1].name == "while-read",
+          "events are kept, after the last session's, when its file is open elsewhere");
+  }
   pathio::remove(file.c_str());
 
   // The parser, on what it must refuse and what it must keep.
