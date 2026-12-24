@@ -1514,7 +1514,7 @@ inline TransportInfo readHostTransport(const Unit* unit) {
     info.barStartBeats = downBeat;
     // Which bar that is, which AU does not say: counted from the song's
     // start in bars of the current signature. It was left at 0.
-    info.barNumber = (int32_t) std::floor(downBeat / info.beatsPerBar() + 0.5);
+    info.barNumber = transportdetail::barAt(downBeat, info.beatsPerBar());
   }
   Boolean playing = 0, recording = 0, changed = 0, cycling = 0;
   Float64 sample = 0.0, cycleStart = 0.0, cycleEnd = 0.0;
@@ -1540,6 +1540,7 @@ inline TransportInfo readHostTransport(const Unit* unit) {
       info.hasSeconds = true;
     }
   }
+  transportdetail::keepFinite(info); // a number that is not finite is not sent
   return info;
 }
 

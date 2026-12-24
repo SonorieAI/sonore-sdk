@@ -63,7 +63,9 @@ struct TransportInfo {
    *  nothing, so a synced effect still produces a musical result rather than a
    *  division by zero. */
   double secondsPerBeat() const {
-    const double bpm = (hasTempo && tempo > 1.0) ? tempo : 120.0;
+    // An infinite tempo is no tempo either: it was 0 seconds a beat, and an
+    // LFO synced to it ran at an infinite rate into a NaN phase.
+    const double bpm = (hasTempo && tempo > 1.0 && std::isfinite(tempo)) ? tempo : 120.0;
     return 60.0 / bpm;
   }
 
@@ -93,6 +95,43 @@ struct TransportInfo {
     return phase - std::floor(phase);
   }
 };
+
+namespace transportdetail {
+/** A host's transport with every number that is not finite taken as not
+ *  sent: its flag cleared and the value back at its default. Each format's
+ *  reader ends with it. An infinite tempo was 0 seconds a beat, and a NaN
+ *  position a NaN phase in whatever counted from it -- SyncedLfo stood still
+ *  for good once the transport stopped. A bar start that is not finite is 0;
+ *  it has no flag of its own. */
+inline void keepFinite(TransportInfo& t) {
+  if (!std::isfinite(t.tempo)) {
+    t.tempo = 120.0;
+    t.hasTempo = false;
+  }
+  if (!std::isfinite(t.positionBeats)) {
+    t.positionBeats = 0.0;
+    t.hasBeats = false;
+  }
+  if (!std::isfinite(t.barStartBeats)) t.barStartBeats = 0.0;
+  if (!std::isfinite(t.positionSeconds)) {
+    t.positionSeconds = 0.0;
+    t.hasSeconds = false;
+  }
+  if (!std::isfinite(t.loopStartBeats) || !std::isfinite(t.loopEndBeats)) {
+    t.loopStartBeats = t.loopEndBeats = 0.0;
+    t.hasLoop = false;
+  }
+}
+
+/** The bar a downbeat `beats` into the song begins, counted from 0 in bars of
+ *  `perBar` beats, for a host that gives the downbeat but not its number. 0
+ *  where that is no int: a NaN, infinite or far-off downbeat cast to an int
+ *  was undefined. */
+inline int32_t barAt(double beats, double perBar) {
+  const double bar = perBar > 0.0 ? std::floor(beats / perBar + 0.5) : 0.0;
+  return bar > -2.0e9 && bar < 2.0e9 ? (int32_t) bar : 0;
+}
+} // namespace transportdetail
 
 /** A musical division. `Straight` is the plain note, `Dotted` is 1.5x,
  *  `Triplet` is 2/3: the three every synced control offers. */
@@ -159,11 +198,15 @@ public:
     beatsPerCycle_ = beatsPerCycle > 1e-6 ? beatsPerCycle : 1.0;
     locked_ = t.hasBeats && t.isPlaying;
     if (locked_) {
+      // A position that is not a finite number is no position: the phase
+      // runs on from where it was. Taken, it was NaN, and the LFO stood
+      // still at 0 for good once the transport stopped.
       const double cycles = t.positionBeats / beatsPerCycle_;
-      phase_ = cycles - std::floor(cycles);
+      if (std::isfinite(cycles)) phase_ = cycles - std::floor(cycles);
     }
     const double hz = 1.0 / (beatsPerCycle_ * t.secondsPerBeat());
     increment_ = hz / sampleRate_;
+    if (!std::isfinite(increment_)) increment_ = 0.0;
   }
 
   /** Advance one sample and return the phase, 0..1. */

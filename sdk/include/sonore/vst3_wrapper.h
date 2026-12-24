@@ -1193,6 +1193,7 @@ inline TransportInfo readTransport(const Steinberg_Vst_ProcessContext* ctx) {
     info.loopEndBeats = ctx->cycleEndMusic;
     info.hasLoop = info.loopEndBeats > info.loopStartBeats;
   }
+  transportdetail::keepFinite(info); // a number that is not finite is not sent
   return info;
 }
 
@@ -2028,12 +2029,17 @@ static void advanceContext(Steinberg_Vst_ProcessContext& ctx, Steinberg_int32 fr
   ctx.projectTimeSamples += frames;
   if ((ctx.state & Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid) &&
       (ctx.state & Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid)) {
-    ctx.projectTimeMusic += seconds * ctx.tempo / 60.0;
+    const double beats = seconds * ctx.tempo / 60.0;
+    if (std::isfinite(beats)) ctx.projectTimeMusic += beats;
     if ((ctx.state & Steinberg_Vst_ProcessContext_StatesAndFlags_kBarPositionValid) &&
         (ctx.state & Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid) &&
         ctx.timeSigNumerator > 0 && ctx.timeSigDenominator > 0) {
+      // Whole bars passed, by one division. A loop of one bar a turn hung
+      // the audio thread: at an infinite tempo it never ended, nor past 1e17
+      // quarter notes, where a bar added to a double changes nothing.
       const double bar = ctx.timeSigNumerator * 4.0 / ctx.timeSigDenominator;
-      while (ctx.projectTimeMusic >= ctx.barPositionMusic + bar) ctx.barPositionMusic += bar;
+      const double bars = std::floor((ctx.projectTimeMusic - ctx.barPositionMusic) / bar);
+      if (bars > 0.0 && std::isfinite(bars)) ctx.barPositionMusic += bars * bar;
     }
   }
 }

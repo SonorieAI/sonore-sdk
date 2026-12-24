@@ -478,6 +478,7 @@ inline TransportInfo readTransport(const clap_event_transport_t* t) {
     info.loopEndBeats = (double) t->loop_end_beats / (double) CLAP_BEATTIME_FACTOR;
     info.hasLoop = info.loopEndBeats > info.loopStartBeats;
   }
+  transportdetail::keepFinite(info); // a number that is not finite is not sent
   return info;
 }
 
@@ -3952,18 +3953,30 @@ inline void sliceBuffer(const clap_audio_buffer_t& from, uint32_t offset, clap_a
 inline void advanceTransport(clap_event_transport_t& t, uint32_t frames, double sampleRate) {
   if (!(t.flags & CLAP_TRANSPORT_IS_PLAYING) || sampleRate <= 0.0) return;
   const double seconds = (double) frames / sampleRate;
-  if (t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
-    t.song_pos_seconds += (clap_sectime) (seconds * (double) CLAP_SECTIME_FACTOR + 0.5);
+  // A step is added only when it is a number a position can take, and only
+  // where the sum stays one: an infinite tempo cast to an int64 was
+  // undefined, and a position at the top of the range overflowed.
+  const auto step = [](int64_t& pos, double ticks) {
+    if (!(ticks >= 0.0 && ticks < 9.0e15)) return;
+    const int64_t add = (int64_t) (ticks + 0.5);
+    if (pos <= INT64_MAX - add) pos += add;
+  };
+  if (t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE) step(t.song_pos_seconds, seconds * (double) CLAP_SECTIME_FACTOR);
   if ((t.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) && (t.flags & CLAP_TRANSPORT_HAS_TEMPO)) {
-    t.song_pos_beats +=
-        (clap_beattime) (seconds * t.tempo / 60.0 * (double) CLAP_BEATTIME_FACTOR + 0.5);
-    if ((t.flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) && t.tsig_num > 0 && t.tsig_denom > 0) {
+    step(t.song_pos_beats, seconds * t.tempo / 60.0 * (double) CLAP_BEATTIME_FACTOR);
+    if ((t.flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) && t.tsig_num > 0 && t.tsig_denom > 0 &&
+        t.song_pos_beats > t.bar_start) {
       const clap_beattime bar =
           (clap_beattime) ((double) t.tsig_num * 4.0 / (double) t.tsig_denom *
                            (double) CLAP_BEATTIME_FACTOR);
-      while (bar > 0 && t.song_pos_beats >= t.bar_start + bar) {
-        t.bar_start += bar;
-        ++t.bar_number;
+      // Whole bars passed, by one division. A loop of one bar a turn hung
+      // the audio thread: an infinite tempo, or a host's bar start far
+      // behind its position, was billions of turns.
+      if (bar > 0) {
+        const uint64_t ahead = (uint64_t) t.song_pos_beats - (uint64_t) t.bar_start;
+        const uint64_t bars = ahead / (uint64_t) bar;
+        t.bar_start = (clap_beattime) ((uint64_t) t.bar_start + bars * (uint64_t) bar);
+        t.bar_number = (int32_t) (uint32_t) ((uint32_t) t.bar_number + (uint32_t) bars);
       }
     }
   }

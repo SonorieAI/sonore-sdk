@@ -694,7 +694,9 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     self->transportSpeed = speed;
     t.isPlaying = speed != 0.0;
   }
-  if (beatsPerBar > 0.0 && beatUnit >= 1.0) {
+  // Finite is not enough for a cast to int: a bar of 1e30 beats, or bar
+  // 1e30, was undefined behaviour. No meter or song is that long.
+  if (beatsPerBar > 0.0 && beatsPerBar < 1e6 && beatUnit >= 1.0 && beatUnit < 1e6) {
     t.timeSigNumerator = (int) (beatsPerBar + 0.5);
     t.timeSigDenominator = (int) (beatUnit + 0.5);
   }
@@ -707,7 +709,7 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     t.positionSeconds = frame / self->sampleRate;
     t.hasSeconds = true;
   }
-  if (bar >= 0.0 && barBeat >= 0.0) {
+  if (bar >= 0.0 && bar < 2e9 && barBeat >= 0.0) {
     const double barLength = beatsPerBar > 0.0 ? beatsPerBar : (double) t.timeSigNumerator;
     t.barNumber = (int32_t) bar;
     t.barStartBeats = bar * barLength * quarter;
@@ -732,7 +734,7 @@ inline void advanceTransport(Plugin* self, uint32_t frames) {
     const double barLength = t.beatsPerBar();
     if (barLength > 0.0) {
       const double bars = std::floor((t.positionBeats - t.barStartBeats) / barLength);
-      if (bars != 0.0 && std::isfinite(bars)) {
+      if (bars != 0.0 && bars > -2e9 && bars < 2e9) { // an int's worth, and NaN out
         t.barStartBeats += bars * barLength;
         t.barNumber += (int32_t) bars;
       }

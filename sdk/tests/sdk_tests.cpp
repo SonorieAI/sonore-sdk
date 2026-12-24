@@ -3297,6 +3297,45 @@ static void testUncalledDsp() {
     check(sonore::SyncedLfo::unipolar(1.0f) == 1.0f, "\u2026and +1 to 1");
     checkNear(sonore::SyncedLfo::unipolar(0.0f), 0.5, 1e-6, "\u2026with zero in the middle");
   }
+
+  // A host's transport with a number that is not finite in it. An infinite
+  // tempo was 0 seconds a beat, a NaN position a NaN phase, and the synced
+  // LFO stood still for good once the transport stopped.
+  {
+    for (int which = 0; which < 3; ++which) {
+      sonore::TransportInfo bad;
+      bad.isPlaying = bad.hasTempo = bad.hasBeats = true;
+      bad.tempo = which == 0 ? INFINITY : 120.0;
+      bad.positionBeats = which == 1 ? NAN : (which == 2 ? INFINITY : 0.0);
+      sonore::SyncedLfo lfo;
+      lfo.setSampleRate(48000.0);
+      lfo.update(bad, 1.0);
+      for (int i = 0; i < 512; ++i) lfo.nextSine();
+      sonore::TransportInfo stopped;
+      lfo.update(stopped, 1.0);
+      float lo = 2.0f, hi = -2.0f;
+      for (int i = 0; i < 48000; ++i) {
+        const float v = lfo.nextSine();
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+      }
+      check(lo < -0.99f && hi > 0.99f, which == 0 ? "an infinite tempo does not stop a synced LFO for good"
+                                       : which == 1 ? "nor does a song position that is not a number"
+                                                    : "nor an infinite one");
+      sonore::transportdetail::keepFinite(bad);
+      check(std::isfinite(bad.tempo) && std::isfinite(bad.positionBeats) && std::isfinite(bad.secondsPerBeat()),
+            which == 0 ? "the format readers take an infinite tempo as none sent"
+                       : "and a position that is not finite as none sent");
+    }
+    // The bar an AU downbeat is in: counted where it is a number an int holds,
+    // 0 where casting it was undefined.
+    using sonore::transportdetail::barAt;
+    check(barAt(8.0, 4.0) == 2 && barAt(-4.0, 4.0) == -1 && barAt(7.9, 4.0) == 2,
+          "an AU downbeat is counted in bars of the signature");
+    check(barAt(std::nan(""), 4.0) == 0 && barAt(HUGE_VAL, 4.0) == 0 && barAt(-1e300, 4.0) == 0 &&
+              barAt(1e12, 4.0) == 0 && barAt(8.0, 0.0) == 0,
+          "...and one that is NaN, infinite or past an int's bars is bar 0, not an undefined cast");
+  }
 }
 
 /**

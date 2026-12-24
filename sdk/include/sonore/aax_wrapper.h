@@ -721,6 +721,7 @@ private:
         }
       }
     }
+    transportdetail::keepFinite(info); // a number that is not finite is not sent
     return info;
   }
 

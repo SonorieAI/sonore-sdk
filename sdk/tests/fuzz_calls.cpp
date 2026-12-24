@@ -291,6 +291,12 @@ int main(int argc, char** argv) {
                           CLAP_TRANSPORT_HAS_TIME_SIGNATURE | (playing ? CLAP_TRANSPORT_IS_PLAYING : 0) |
                           (looping ? CLAP_TRANSPORT_IS_LOOP_ACTIVE : 0);
         transport.tempo = 40.0 + (double) pick(200);
+        // Now and then a tempo that is not a number at all, which a host with
+        // a bug in its tempo map does send: every reader must take it as none.
+        if (chance(2)) {
+          const bool infinite = chance(50);
+          transport.tempo = infinite ? HUGE_VAL : std::nan("");
+        }
         transport.song_pos_beats = (clap_beattime) std::llround(beats * (double) CLAP_BEATTIME_FACTOR);
         transport.loop_start_beats = 0;
         transport.loop_end_beats = (clap_beattime) (8 * CLAP_BEATTIME_FACTOR);

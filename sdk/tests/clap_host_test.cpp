@@ -15,6 +15,7 @@
 #include <clap/clap.h>
 #include <clap/factory/preset-discovery.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2371,6 +2372,54 @@ int main(int argc, char** argv) {
     plugin->process(plugin, &process);
     checkNear(outR[0], 0.10, 1e-3, "…and a stopped transport reads as stopped");
     process.transport = nullptr;
+  }
+
+  // ── A transport no host should send ───────────────────────────────────────
+  // An infinite tempo with a time signature, in a block that automation cuts
+  // into pieces, four beats into a count-in. Carrying the bar across the
+  // pieces was a loop of a bar a turn; the infinite tempo, cast to a beat
+  // count, wrapped the negative position round to 9e18, a billion turns a
+  // piece, and the audio thread spent seconds a block in process(). Then a
+  // bar start far behind the position, which a host's own bug can send.
+  {
+    clap_event_transport_t tp{};
+    tp.header.size = sizeof(tp);
+    tp.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    tp.header.type = CLAP_EVENT_TRANSPORT;
+    tp.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE |
+               CLAP_TRANSPORT_HAS_TIME_SIGNATURE | CLAP_TRANSPORT_IS_PLAYING;
+    tp.tempo = HUGE_VAL;
+    tp.song_pos_beats = tp.bar_start = (clap_beattime) (-4 * CLAP_BEATTIME_FACTOR);
+    tp.tsig_num = 4;
+    tp.tsig_denom = 4;
+    process.transport = &tp;
+    bool finite = true;
+    double slowest = 0.0;
+    for (int pass = 0; pass < 2; ++pass) {
+      events.storage.clear();
+      // Every control moved at three frames: a plugin that asks for
+      // sample-accurate automation is cut there (one modulated per note is
+      // not, so all of them, not the first).
+      for (uint32_t at : {16u, 48u, 96u})
+        for (uint32_t i = 0; i < nParams; ++i) {
+          clap_param_info_t info{};
+          if (params->get_info(plugin, i, &info) && !(info.flags & CLAP_PARAM_IS_READONLY))
+            events.addParam(info.id, info.default_value, at);
+        }
+      for (uint32_t i = 0; i < blockSize; ++i) { inL[i] = inR[i] = 0.1f; }
+      const auto began = std::chrono::steady_clock::now();
+      plugin->process(plugin, &process);
+      slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+      for (uint32_t i = 0; i < blockSize; ++i) finite = finite && std::isfinite(outL[i]) && std::isfinite(outR[i]);
+      tp.tempo = 120.0;
+      tp.song_pos_beats = (clap_beattime) 4000000000000000000LL; // far past the bar start of 8
+    }
+    events.storage.clear();
+    process.transport = nullptr;
+    char line[200];
+    std::snprintf(line, sizeof line, "a block at an infinite tempo, or with its bar start far behind, is played "
+                  "through finite and in time (the slower took %.1f ms)", slowest * 1000.0);
+    check(finite && slowest < 0.25, line);
   }
 
   // ── Aux output buses ──────────────────────────────────────────────────────

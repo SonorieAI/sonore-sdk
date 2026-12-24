@@ -448,6 +448,34 @@ int main() {
     check(moved, line);
   }
 
+  // A transport no host should send, split the same way: an infinite tempo,
+  // and a position so far into the song that a bar added to it changes
+  // nothing. The loop that carried the bar across the pieces, a bar a turn,
+  // never ended at either, and the audio thread hung in process().
+  {
+    g_input.clear();
+    g_points.clear();
+    Steinberg_Vst_ProcessContext wild{};
+    wild.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying |
+                 Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid |
+                 Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid |
+                 Steinberg_Vst_ProcessContext_StatesAndFlags_kBarPositionValid |
+                 Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid;
+    wild.sampleRate = 48000.0;
+    wild.timeSigNumerator = wild.timeSigDenominator = 4;
+    wild.tempo = HUGE_VAL;
+    wild.projectTimeMusic = wild.barPositionMusic = 8.0;
+    run(200, true, &wild);
+    size_t total = 0;
+    for (size_t n : g_blockSizes) total += n;
+    wild.tempo = 120.0;
+    wild.projectTimeMusic = 1e18;
+    wild.barPositionMusic = 0.0;
+    run(200, true, &wild);
+    for (size_t n : g_blockSizes) total += n;
+    check(total == 400, "a block at an infinite tempo, or 1e18 quarter notes in, is played through, not hung on");
+  }
+
   // A value's text read back as the value: what a host does with what a user
   // types into its own box, and with the strings this plugin printed. The
   // text came in as UTF-16 and was narrowed to ASCII, everything else to

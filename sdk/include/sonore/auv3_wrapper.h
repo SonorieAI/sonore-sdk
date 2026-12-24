@@ -833,7 +833,7 @@ inline TransportInfo readTransport(const Unit* unit) {
         info.timeSigDenominator = (int) denominator;
       }
       info.barStartBeats = downbeat;
-      info.barNumber = (int32_t) std::floor(downbeat / info.beatsPerBar() + 0.5);
+      info.barNumber = transportdetail::barAt(downbeat, info.beatsPerBar());
     }
   }
   if (unit->transportState) {
@@ -854,6 +854,7 @@ inline TransportInfo readTransport(const Unit* unit) {
       }
     }
   }
+  transportdetail::keepFinite(info); // a number that is not finite is not sent
   return info;
 }
 
