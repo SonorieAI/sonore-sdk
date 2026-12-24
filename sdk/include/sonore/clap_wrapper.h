@@ -3837,7 +3837,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
         scChans64[0] = sc->data64[0];
         scChans64[1] = sc->data64[sc->channel_count > 1 ? 1 : 0];
       }
-      AudioBlock<double> scBlock64(scChans64, 2, scChans64[0] ? frames : 0);
+      AudioBlock<double> scBlock64(scChans64, scChans64[0] ? 2 : 0, scChans64[0] ? frames : 0);
 
       AudioBlock<double>* const auxBlocks64 = inst->aux64.blocks;
       const uint32_t nAux64 = numAuxOutputs();
@@ -3943,7 +3943,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
     scChans[0] = sc->data32[0];
     scChans[1] = sc->data32[sc->channel_count > 1 ? 1 : 0];
   }
-  AudioBlock<float> scBlock(scChans, 2, scChans[0] ? frames : 0);
+  AudioBlock<float> scBlock(scChans, scChans[0] ? 2 : 0, scChans[0] ? frames : 0);
 
   AudioBlock<float> block(chans, nch, frames);
 

@@ -20,9 +20,13 @@ static Bytes dumpOf(int count, int first) {
 
 static int g_play = 0; // which of the two blocks below it plays
 
+/** Channels of a key nobody declared that the DSP could see. */
+static size_t g_undeclaredKey = 0;
+
 struct SonoreDsp {
   void prepare(const sonore::ProcessSpec&) {}
   void process(sonore::ProcessContext& ctx, const float*) {
+    g_undeclaredKey += ctx.sidechain.getNumChannels();
     ctx.main.clear();
     if (g_play == 1) {
       const Bytes longer = dumpOf(600, 1), brief = dumpOf(3, 9);
@@ -151,6 +155,7 @@ int main() {
   check(shorts == (size_t) sonore::MidiBuffer::kMaxEvents && whole == (size_t) sonore::MidiBuffer::kMaxSysex && ordered,
         "and all of it arrives");
 
+  check(g_undeclaredKey == 0, "a DSP that declares no key input sees one with no channels, not two of nothing");
   AudioUnitUninitialize(unit);
   AudioComponentInstanceDispose(unit);
   std::printf(g_failures ? "%d failure(s)\n" : "AU MIDI OUT TEST PASSED\n", g_failures);

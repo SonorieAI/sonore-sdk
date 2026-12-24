@@ -491,6 +491,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `ctx.sidechain` has no channels when the DSP never declared a sidechain, as its comment promised. In every plugin format it had two, both null, with no samples: a DSP that checked the channel count and then read a block's worth crashed the host.
 - Audio Units and AUv3: a host that resets the plugin while another thread renders it no longer has `prepare()` free the buffers the block is reading, which could crash it. The reset waits for the block; a block that comes meanwhile is silence.
 - Audio Units and AUv3: a second output asked for before the main one is that block's audio. It was silence, and in an AUv3 the block's notes and automation were lost with it.
 - Audio Units and AUv3: a buffer too small for the block is refused, not written past.

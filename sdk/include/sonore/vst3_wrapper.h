@@ -1706,7 +1706,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         scChans64[0] = sc.Steinberg_Vst_AudioBusBuffers_channelBuffers64[0];
         scChans64[1] = sc.Steinberg_Vst_AudioBusBuffers_channelBuffers64[sc.numChannels > 1 ? 1 : 0];
       }
-      AudioBlock<double> scBlock64(scChans64, 2, scChans64[0] ? (size_t) frames : 0);
+      AudioBlock<double> scBlock64(scChans64, scChans64[0] ? 2 : 0, scChans64[0] ? (size_t) frames : 0);
 
       // Held in the instance (clapwrap::processdetail::AuxScratch).
       AudioBlock<double>* const auxBlocks64 = plugin->shared.aux64.blocks;
@@ -1821,7 +1821,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
     scChans[0] = sc.Steinberg_Vst_AudioBusBuffers_channelBuffers32[0];
     scChans[1] = sc.Steinberg_Vst_AudioBusBuffers_channelBuffers32[sc.numChannels > 1 ? 1 : 0];
   }
-  AudioBlock<float> scBlock(scChans, 2, scChans[0] ? (size_t) frames : 0);
+  AudioBlock<float> scBlock(scChans, scChans[0] ? 2 : 0, scChans[0] ? (size_t) frames : 0);
 
   // Aux output buses; a bus the host left unconnected arrives zero-width.
   // Held in the instance (clapwrap::processdetail::AuxScratch).

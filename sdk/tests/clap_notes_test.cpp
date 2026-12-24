@@ -51,11 +51,15 @@ static sonore::TransportInfo g_transport;
 
 static int g_prepares = 0, g_resets = 0;
 
+/** Channels of a key nobody declared that the DSP could see. */
+static size_t g_undeclaredKey = 0;
+
 struct SonoreDsp {
   void prepare(const sonore::ProcessSpec&) { ++g_prepares; }
   void reset() { ++g_resets; }
   void setTransport(const sonore::TransportInfo& t) { g_transport = t; }
   void process(sonore::ProcessContext& ctx, const float*) {
+    g_undeclaredKey += ctx.sidechain.getNumChannels();
     sonore::AudioBlock<float>& io = ctx.main;
     const sonore::MidiBuffer& midi = ctx.midi;
     if (ctx.expression)
@@ -466,6 +470,7 @@ int main() {
           line);
   }
 
+  check(g_undeclaredKey == 0, "a DSP that declares no key input sees one with no channels, not two of nothing");
   plugin->stop_processing(plugin);
   plugin->deactivate(plugin);
   plugin->destroy(plugin);

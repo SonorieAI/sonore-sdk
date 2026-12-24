@@ -1056,7 +1056,7 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
   clapwrap::bypassCapture(unit->shared.bypass, pc, nch, len);
   unit->shared.spectrumIn.push(pc, nch, len);
   AudioBlock<float> block(pc, nch, (size_t) len);
-  AudioBlock<float> scBlock(ps, 2, ps[0] ? (size_t) len : 0);
+  AudioBlock<float> scBlock(ps, ps[0] ? 2 : 0, ps[0] ? (size_t) len : 0);
 
   AudioBlock<float> auxBlocks[clapwrap::kMaxAuxOutputs] = {};
   float* auxPtrs[clapwrap::kMaxAuxOutputs][clapwrap::kMaxAudioChannels] = {};

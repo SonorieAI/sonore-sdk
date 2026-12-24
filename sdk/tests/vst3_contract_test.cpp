@@ -11,6 +11,9 @@
 #include <string>
 #include <vector>
 
+/** Channels of a key nobody declared that the DSP could see. */
+static size_t g_undeclaredKey = 0;
+
 struct SonoreDsp {
   std::vector<int> tuned; // the keys that were
   int prepares = 0;
@@ -19,6 +22,7 @@ struct SonoreDsp {
   int latencySamples() const { return latency; }
   void prepare(const sonore::ProcessSpec&) { ++prepares; }
   void process(sonore::ProcessContext& ctx, const float*) {
+    g_undeclaredKey += ctx.sidechain.getNumChannels();
     for (const auto& e : ctx.midi)
       if (e.message.isPitchWheel()) bends.push_back(e.message.getPitchWheelValue());
     if (ctx.expression)
@@ -320,6 +324,7 @@ int main() {
   component->lpVtbl->setActive(component, 0);
   component->lpVtbl->terminate(component);
   check(second.refs == 1, "nothing of the host's is held at the end");
+  check(g_undeclaredKey == 0, "a DSP that declares no key input sees one with no channels, not two of nothing");
   component->lpVtbl->release(component);
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

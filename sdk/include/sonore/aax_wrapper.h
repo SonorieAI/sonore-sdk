@@ -777,7 +777,7 @@ private:
     clapwrap::bypassCapture(shared.bypass, chans, nch, frames);
     shared.spectrumIn.push(chans, nch, frames);
     AudioBlock<float> block(chans, nch, (size_t) frames);
-    AudioBlock<float> scBlock(scChans, 2, scChans[0] ? (size_t) frames : 0);
+    AudioBlock<float> scBlock(scChans, scChans[0] ? 2 : 0, scChans[0] ? (size_t) frames : 0);
 
     // Aux stems write straight into the host's buffers, after the main ones.
     // A host that described them and then gave no buffer gets none written:

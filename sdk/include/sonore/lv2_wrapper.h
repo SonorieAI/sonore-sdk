@@ -906,7 +906,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
       scSlice[0] = (float*) self->scIn[0] + done;
       scSlice[1] = (float*) (self->scIn[1] ? self->scIn[1] : self->scIn[0]) + done;
     }
-    AudioBlock<float> scBlock(scSlice, 2, scSlice[0] ? n : 0);
+    AudioBlock<float> scBlock(scSlice, scSlice[0] ? 2 : 0, scSlice[0] ? n : 0);
     if (clapwrap::HasLatency<SonoreDsp>::value)
       self->shared.bypass.follow(clapwrap::dspLatency(self->shared.dsp));
     clapwrap::bypassCapture(self->shared.bypass, slice, width, n);
