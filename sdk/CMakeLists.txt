@@ -1145,6 +1145,15 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
         "-framework AppKit" "-framework WebKit" objc)
       add_test(NAME au_edits COMMAND au_edits_test)
+      # Where the song is, told to an Audio Unit by host_au.h.
+      add_executable(au_transport_test tests/host_transport_test.cpp)
+      target_compile_definitions(au_transport_test PRIVATE SONORE_BUILD_AU)
+      target_link_libraries(au_transport_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      target_include_directories(au_transport_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_test(NAME au_transport COMMAND au_transport_test)
       # The AUv3's, its corner dragged, as a host watching its size hears it.
       add_executable(auv3_editor_test tests/auv3_editor_test.cpp)
       target_link_libraries(auv3_editor_test PRIVATE sonore_sdk
@@ -1592,6 +1601,54 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(lv2_worker_test PRIVATE Threads::Threads)
   endif()
   add_test(NAME lv2_worker COMMAND lv2_worker_test)
+  # The same the other way round: host.h telling a plugin where the song is,
+  # in each format, and an LV2 plugin that is not ours.
+  sonore_add_clap(SonoreTransportFixture SOURCES tests/transport_fixture.cpp)
+  sonore_add_vst3(SonoreTransportFixtureVST3 SOURCES tests/transport_fixture.cpp)
+  sonore_add_lv2(SonoreTransportFixtureLV2 SOURCES tests/transport_fixture.cpp)
+  # Out of the folder fuzz_hosted scans: what it puts out is numbers, not sound.
+  set_target_properties(SonoreTransportFixture SonoreTransportFixtureVST3 SonoreTransportFixtureLV2 PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+  set(_lv2_time_bundle "${CMAKE_CURRENT_BINARY_DIR}/fixtures/SonoreTimeFixture.lv2")
+  add_library(SonoreTimeFixture MODULE tests/lv2_time_fixture.cpp)
+  target_compile_features(SonoreTimeFixture PRIVATE cxx_std_17)
+  target_include_directories(SonoreTimeFixture PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  set_target_properties(SonoreTimeFixture PROPERTIES
+    PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY "$<1:${_lv2_time_bundle}>")
+  _sonore_plugin_exports(SonoreTimeFixture lv2_descriptor)
+  file(GENERATE OUTPUT "${_lv2_time_bundle}/manifest.ttl" CONTENT
+"@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<urn:sonore:test:lv2-time> a lv2:Plugin ;
+  lv2:binary <$<TARGET_FILE_NAME:SonoreTimeFixture>> ;
+  rdfs:seeAlso <time.ttl> .
+")
+  file(WRITE "${_lv2_time_bundle}/time.ttl"
+"@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<urn:sonore:test:lv2-time> a lv2:Plugin ;
+  doap:name \"Sonore LV2 Time Fixture\" ;
+  lv2:port [ a atom:AtomPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol \"events\" ; lv2:name \"Events\" ;
+      atom:bufferType atom:Sequence ;
+      atom:supports <http://lv2plug.in/ns/ext/midi#MidiEvent> , <http://lv2plug.in/ns/ext/time#Position> ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 1 ; lv2:symbol \"out\" ; lv2:name \"Out\" ] .
+")
+  add_executable(host_transport_test tests/host_transport_test.cpp)
+  target_link_libraries(host_transport_test PRIVATE sonore_sdk)
+  target_include_directories(host_transport_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(host_transport_test PRIVATE dl)
+  endif()
+  add_dependencies(host_transport_test SonoreTransportFixture SonoreTransportFixtureVST3
+    SonoreTransportFixtureLV2 SonoreTimeFixture)
+  add_test(NAME host_transport COMMAND host_transport_test
+           "$<TARGET_FILE:SonoreTransportFixture>" "$<TARGET_FILE:SonoreTransportFixtureVST3>"
+           "$<TARGET_FILE_DIR:SonoreTransportFixtureLV2>/SonoreTransportFixtureLV2.lv2"
+           "${_lv2_time_bundle}")
   # The host's timeline into a DSP that takes the transport: time:Position.
   add_executable(lv2_transport_test tests/lv2_transport_test.cpp)
   target_link_libraries(lv2_transport_test PRIVATE sonore_sdk)

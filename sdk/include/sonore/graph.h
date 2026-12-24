@@ -181,6 +181,7 @@ public:
     // channels in a buffer allocated for two of 512, past the end even at the
     // old block size.
     prepared_ = false;
+    sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
     channels_ = numChannels > 0 ? (numChannels > 8 ? 8 : numChannels) : 1;
 
@@ -273,10 +274,26 @@ public:
     }
   }
 
+  /** [audio-thread, or with audio stopped] Where the song is at the start of
+   *  the NEXT process() call, for every plugin in the graph, on the terms of
+   *  HostedPlugin::setTransport(). One behind a plugin with latency is told
+   *  the time of the music that reaches it, which is that much earlier than
+   *  the music going in. Never called, the plugins are left as they are. */
+  void setTransport(const TransportInfo& transport) {
+    transport_ = transport;
+    transportdetail::complete(transport_);
+    hasTransport_ = true;
+  }
+
 private:
   void processSlice(AudioBlock<float>& io, const MidiBuffer* midi) {
     const uint32_t frames = (uint32_t) io.getNumSamples();
     if (frames == 0) return;
+    TransportInfo song;
+    if (hasTransport_) {
+      song = transport_;
+      transportdetail::advance(transport_, (double) frames / sampleRate_);
+    }
 
     // The graph's input, copied once so a node that rewrites its buffer in
     // place cannot corrupt what a sibling branch has yet to read.
@@ -317,6 +334,11 @@ private:
         notes = &in;
       }
 
+      if (hasTransport_) {
+        TransportInfo here = song;
+        if (n.latencyIn > 0) transportdetail::advance(here, -(double) n.latencyIn / sampleRate_);
+        n.plugin->setTransport(here);
+      }
       AudioBlock<float> block(pointers, channels_, frames);
       n.plugin->process(block, notes);
     }
@@ -596,6 +618,9 @@ private:
   /** The caller's MIDI for one slice of an over-long block. */
   MidiBuffer sliceMidi_;
   uint32_t maxBlock_ = 0, channels_ = 2, outputLatency_ = 0;
+  double sampleRate_ = 48000.0;
+  TransportInfo transport_;
+  bool hasTransport_ = false;
   bool prepared_ = false;
   bool restartPending_ = false;
 };

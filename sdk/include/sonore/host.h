@@ -82,6 +82,7 @@
 #include "audio.h"
 #include "ladspa_abi.h"
 #include "number_text.h"
+#include "transport.h"
 #include "turtle.h"
 #include "path_io.h"
 #include "files.h"
@@ -818,6 +819,22 @@ public:
    *  gives a state restore the instance to itself. */
   virtual void process(AudioBlock<float>& io, const MidiBuffer* midi = nullptr) = 0;
 
+  /** [audio-thread, or with audio stopped] Where the song is at the start of
+   *  the NEXT process() call: tempo, position, signature, loop. Each format is
+   *  told in its own way, and only of what the flags say is known. LADSPA has
+   *  no way to be told.
+   *
+   *  Call it before every block. A block with no call of its own carries on
+   *  from the last one at that tempo, so a song that neither jumps nor changes
+   *  can be given once; the end of a loop is a jump, and yours to give. Never
+   *  called, a plugin is told nothing -- except a VST3 one, which hears that
+   *  it is playing at 120 in 4/4, as it always did here. */
+  void setTransport(const TransportInfo& transport) {
+    transport_ = transport;
+    transportdetail::complete(transport_);
+    hasTransport_ = true;
+  }
+
   /** [main-thread] How late the output is, in samples at the prepared rate:
    *  what a host delays its other paths by. 0 when the plugin reports none.
    *  It can change after a restart request; see takeRestartRequest(). */
@@ -1010,6 +1027,20 @@ public:
    *  normal answer and not a failure -- the caller then sizes its window from
    *  editorSize() as before. */
   virtual bool setEditorScale(double scale) = 0;
+
+protected:
+  /** [audio-thread] The transport of a block of `frames`, null when none was
+   *  ever given; the next block's is `frames` further on. */
+  const TransportInfo* takeTransport(uint32_t frames, double sampleRate) {
+    if (!hasTransport_) return nullptr;
+    blockTransport_ = transport_;
+    if (sampleRate > 0.0) transportdetail::advance(transport_, (double) frames / sampleRate);
+    return &blockTransport_;
+  }
+
+private:
+  TransportInfo transport_, blockTransport_;
+  bool hasTransport_ = false;
 };
 
 /** The CLAP side of it. */
@@ -1103,6 +1134,7 @@ public:
    */
   void process(AudioBlock<float>& io, const MidiBuffer* midi = nullptr) override {
     if (!plugin_) return;
+    const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
 
     // The plugin is never in process() and flush() at once. Only a
     // main-thread flush holds this against us, and drainParameterEdits()
@@ -1160,7 +1192,12 @@ public:
     clap_process_t p{};
     p.steady_time = steadyTime_;
     p.frames_count = frames;
+    clap_event_transport_t transport;
     p.transport = nullptr;
+    if (song) {
+      transport = clapTransport(*song);
+      p.transport = &transport;
+    }
     p.audio_inputs = inBuses_.data();
     p.audio_outputs = outBuses_.data();
     p.audio_inputs_count = (uint32_t) inBuses_.size();
@@ -1189,6 +1226,43 @@ public:
     }
     lastProcessNs_.store(steadyNs(), std::memory_order_relaxed);
     gate_.store(kGateFree, std::memory_order_release);
+  }
+
+  /** The song's position as CLAP's transport event. */
+  static clap_event_transport_t clapTransport(const TransportInfo& t) {
+    // Fixed point. No song is a billion beats long, and past four times that
+    // the number no longer fits.
+    const auto fixed = [](double v, int64_t factor) {
+      v = v > 1.0e9 ? 1.0e9 : (v < -1.0e9 ? -1.0e9 : v);
+      return (int64_t) std::floor(v * (double) factor + 0.5);
+    };
+    clap_event_transport_t e{};
+    e.header.size = sizeof(e);
+    e.header.type = CLAP_EVENT_TRANSPORT;
+    e.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    e.flags = CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
+    if (t.isPlaying) e.flags |= CLAP_TRANSPORT_IS_PLAYING;
+    if (t.isRecording) e.flags |= CLAP_TRANSPORT_IS_RECORDING;
+    if (t.isLooping) e.flags |= CLAP_TRANSPORT_IS_LOOP_ACTIVE;
+    e.tempo = t.tempo;
+    if (t.hasTempo) e.flags |= CLAP_TRANSPORT_HAS_TEMPO;
+    if (t.hasBeats) {
+      e.flags |= CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
+      e.bar_number = t.barNumber;
+      e.bar_start = fixed(t.barStartBeats, CLAP_BEATTIME_FACTOR);
+      e.song_pos_beats = fixed(t.positionBeats, CLAP_BEATTIME_FACTOR);
+    }
+    if (t.hasSeconds) {
+      e.flags |= CLAP_TRANSPORT_HAS_SECONDS_TIMELINE;
+      e.song_pos_seconds = fixed(t.positionSeconds, CLAP_SECTIME_FACTOR);
+    }
+    if (t.hasLoop) {
+      e.loop_start_beats = fixed(t.loopStartBeats, CLAP_BEATTIME_FACTOR);
+      e.loop_end_beats = fixed(t.loopEndBeats, CLAP_BEATTIME_FACTOR);
+    }
+    e.tsig_num = (uint16_t) t.timeSigNumerator;
+    e.tsig_denom = (uint16_t) t.timeSigDenominator;
+    return e;
   }
 
   /** What the host must compensate for, in samples. */
@@ -4528,6 +4602,7 @@ inline void Vst3Plugin::readCapabilities() {
 
 inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   produced_.clear(); // this block's emissions only, whether or not it is processed
+  const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
   if (!processor_ || !processing_) return;
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
@@ -4691,8 +4766,8 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   // 48 kHz whatever the plugin was prepared at, and flagged a project time in
   // beats as valid while leaving it at zero -- so a tempo-synced LFO or an
   // arpeggiator hosted here saw a song frozen on its first beat. Still the
-  // fixed 120 BPM in 4/4 this host has always reported: it has no transport
-  // of its own to follow.
+  // fixed 120 BPM in 4/4 this host has always reported, until setTransport()
+  // says where the song is.
   context.sampleRate = sampleRate_;
   context.projectTimeSamples = projectTime_;
   context.tempo = 120.0;
@@ -4701,6 +4776,35 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   context.projectTimeMusic = (double) projectTime_ / sampleRate_ * (context.tempo / 60.0);
   context.barPositionMusic = std::floor(context.projectTimeMusic / 4.0) * 4.0;
   context.state |= Steinberg_Vst_ProcessContext_StatesAndFlags_kBarPositionValid;
+  if (song) {
+    // The numbers are filled in even where the flags say that nobody gave
+    // them: there are plugins that do not look at the flags.
+    context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kContTimeValid |
+                    Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid;
+    const auto flag = [&context](bool on, Steinberg_uint32 bit) {
+      if (on) context.state |= bit;
+    };
+    flag(song->isPlaying, Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying);
+    flag(song->isRecording, Steinberg_Vst_ProcessContext_StatesAndFlags_kRecording);
+    flag(song->isLooping, Steinberg_Vst_ProcessContext_StatesAndFlags_kCycleActive);
+    flag(song->hasLoop, Steinberg_Vst_ProcessContext_StatesAndFlags_kCycleValid);
+    flag(song->hasTempo, Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid);
+    flag(song->hasBeats, Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid);
+    flag(song->hasBeats, Steinberg_Vst_ProcessContext_StatesAndFlags_kBarPositionValid);
+    context.continousTimeSamples = projectTime_;
+    // VST3 has no flag for this one. Without a position in seconds it is the
+    // running count it always was.
+    const double samples = std::floor(song->positionSeconds * sampleRate_ + 0.5);
+    if (song->hasSeconds && samples > -9.0e18 && samples < 9.0e18)
+      context.projectTimeSamples = (Steinberg_Vst_TSamples) samples;
+    context.projectTimeMusic = song->positionBeats;
+    context.barPositionMusic = song->barStartBeats;
+    context.cycleStartMusic = song->hasLoop ? song->loopStartBeats : 0.0;
+    context.cycleEndMusic = song->hasLoop ? song->loopEndBeats : 0.0;
+    context.tempo = song->tempo;
+    context.timeSigNumerator = song->timeSigNumerator;
+    context.timeSigDenominator = song->timeSigDenominator;
+  }
 
   Steinberg_Vst_ProcessData data{};
   data.processMode = Steinberg_Vst_ProcessModes_kRealtime;
@@ -4892,6 +4996,7 @@ struct HostLv2Feature {
 // the LV2 plugins there are -- will not instantiate without options:options,
 // and reads its block size and rate from it.
 
+#define SONORE_HOST_LV2_TIME "http://lv2plug.in/ns/ext/time#"
 #define SONORE_HOST_LV2_OPTIONS__options "http://lv2plug.in/ns/ext/options#options"
 #define SONORE_HOST_LV2_BUF_SIZE_URI "http://lv2plug.in/ns/ext/buf-size"
 #define SONORE_HOST_LV2_BUF_SIZE__boundedBlockLength SONORE_HOST_LV2_BUF_SIZE_URI "#boundedBlockLength"
@@ -5095,6 +5200,9 @@ struct Lv2Port {
   // whether it names anything at all -- a port that says it carries patch
   // messages is not where MIDI goes.
   bool supportsMidi = false, declaresSupport = false;
+  /** An atom port that takes time:Position, which is how the song's position
+   *  reaches an LV2 plugin. It may well be the MIDI one. */
+  bool supportsTime = false;
   // What the port is FOR, when it is the host's rather than the user's: its
   // lv2:designation (lv2:latency, lv2:enabled, lv2:freeWheeling), and whether
   // it carries lv2:reportsLatency, the older way to say the first.
@@ -6027,6 +6135,22 @@ private:
   /** The MIDI input's and output's buffers inside atomStorage_, or null. */
   uint8_t* midiIn_ = nullptr;
   uint8_t* midiOut_ = nullptr;
+  /** The port that takes time:Position, or -1, and its buffer. It may be the
+   *  MIDI input's. */
+  int timePort_ = -1;
+  uint8_t* timeIn_ = nullptr;
+  /** What the plugin was last told of the song, carried on as it carries it
+   *  on itself. LV2 says to send a position when it CHANGES, and to some
+   *  plugins one means that the song has jumped. */
+  TransportInfo told_;
+  bool toldKnown_ = false;
+  double sampleRate_ = 48000.0;
+  struct TimeUrids {
+    LV2_URID object = 0, position = 0, atomLong = 0, atomInt = 0, atomFloat = 0, atomDouble = 0;
+    LV2_URID frame = 0, speed = 0, bar = 0, barBeat = 0, beat = 0, beatUnit = 0, beatsPerBar = 0,
+             beatsPerMinute = 0;
+  } time_;
+  void sendTransport(const TransportInfo& t);
   /** [audio-thread] Every atom input an empty sequence, and every output an
    *  atom:Chunk as long as its buffer, as LV2 has a host leave them before
    *  run(): the plugin writes its own atom over the chunk, and one still
@@ -6337,6 +6461,21 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   uridSequence_ = mapUri(this, LV2_ATOM__Sequence);
   uridChunk_ = mapUri(this, LV2_ATOM__Chunk);
   uridMidiEvent_ = mapUri(this, LV2_MIDI__MidiEvent);
+  sampleRate_ = sampleRate;
+  time_.object = mapUri(this, LV2_ATOM__Object);
+  time_.position = mapUri(this, SONORE_HOST_LV2_TIME "Position");
+  time_.atomLong = mapUri(this, LV2_ATOM__Long);
+  time_.atomInt = mapUri(this, LV2_ATOM__Int);
+  time_.atomFloat = mapUri(this, LV2_ATOM__Float);
+  time_.atomDouble = mapUri(this, LV2_ATOM__Double);
+  time_.frame = mapUri(this, SONORE_HOST_LV2_TIME "frame");
+  time_.speed = mapUri(this, SONORE_HOST_LV2_TIME "speed");
+  time_.bar = mapUri(this, SONORE_HOST_LV2_TIME "bar");
+  time_.barBeat = mapUri(this, SONORE_HOST_LV2_TIME "barBeat");
+  time_.beat = mapUri(this, SONORE_HOST_LV2_TIME "beat");
+  time_.beatUnit = mapUri(this, SONORE_HOST_LV2_TIME "beatUnit");
+  time_.beatsPerBar = mapUri(this, SONORE_HOST_LV2_TIME "beatsPerBar");
+  time_.beatsPerMinute = mapUri(this, SONORE_HOST_LV2_TIME "beatsPerMinute");
 
   storage_.assign((size_t) channels_ * maxBlock_ * 2, 0.0f);
   inPtrs_.assign(channels_, nullptr);
@@ -6358,6 +6497,8 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   };
   midiIn_ = atomInPort_ >= 0 ? atomBuffer(atomInPort_) : nullptr;
   midiOut_ = atomOutPort_ >= 0 ? atomBuffer(atomOutPort_) : nullptr;
+  timeIn_ = timePort_ >= 0 ? atomBuffer(timePort_) : nullptr;
+  toldKnown_ = false; // a new instance has been told nothing
   // Audio ports past the main channels -- a splitter's aux outputs, a
   // ducker's key input -- each get a buffer of their own: silence in, and
   // somewhere harmless out. They were all connected to the FIRST main
@@ -6456,8 +6597,79 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   return true;
 }
 
+/** [audio-thread] The song's position on the port that takes it, if what the
+ *  plugin works out for itself is no longer so. */
+inline void Lv2Plugin::sendTransport(const TransportInfo& t) {
+  if (!timeIn_) return;
+  if (toldKnown_) {
+    // Bar and beat together: at a barline, one of the two may have rounded
+    // into the next bar and the other not.
+    const double beats = ((double) told_.barNumber - (double) t.barNumber) * t.beatsPerBar() +
+                         (told_.positionBeats - told_.barStartBeats) -
+                         (t.positionBeats - t.barStartBeats);
+    if (told_.isPlaying == t.isPlaying && told_.hasTempo == t.hasTempo &&
+        std::fabs(told_.tempo - t.tempo) < 1e-3 && told_.hasBeats == t.hasBeats &&
+        told_.timeSigNumerator == t.timeSigNumerator &&
+        told_.timeSigDenominator == t.timeSigDenominator &&
+        (!t.hasBeats || (std::fabs(beats) < 1e-3 &&
+                         std::fabs(told_.positionBeats - t.positionBeats) < 1e-3)) &&
+        told_.hasSeconds == t.hasSeconds &&
+        (!t.hasSeconds || std::fabs(told_.positionSeconds - t.positionSeconds) < 1e-3))
+      return;
+  }
+
+  // An atom:Object of time:Position. LV2 counts in the signature's own beat,
+  // an eighth in 6/8 and so many of those a minute; TransportInfo in quarters.
+  const double perQuarter = (double) t.timeSigDenominator / 4.0;
+  alignas(8) uint8_t object[256];
+  uint32_t size = 0;
+  const auto put = [&](const void* from, uint32_t bytes) {
+    std::memcpy(object + size, from, bytes);
+    size += bytes;
+  };
+  const auto property = [&](LV2_URID key, LV2_URID type, const auto& value) {
+    const uint32_t head[4] = {key, 0, (uint32_t) sizeof(value), type}; // context 0
+    put(head, sizeof(head));
+    put(&value, sizeof(value));
+    const uint8_t pad[8] = {};
+    if (size % 8) put(pad, 8 - size % 8);
+  };
+  const uint32_t body[2] = {0, time_.position}; // no id
+  put(body, sizeof(body));
+  property(time_.speed, time_.atomFloat, t.isPlaying ? 1.0f : 0.0f);
+  const float bpm = (float) (t.tempo * perQuarter);
+  if (t.hasSeconds) {
+    const double frame = std::floor(t.positionSeconds * sampleRate_ + 0.5);
+    if (frame > -9.0e18 && frame < 9.0e18) property(time_.frame, time_.atomLong, (int64_t) frame);
+  }
+  if (t.hasBeats) {
+    property(time_.bar, time_.atomLong, (int64_t) t.barNumber);
+    property(time_.barBeat, time_.atomFloat,
+             (float) ((t.positionBeats - t.barStartBeats) * perQuarter));
+    property(time_.beat, time_.atomDouble, t.positionBeats * perQuarter);
+  }
+  property(time_.beatUnit, time_.atomInt, (int32_t) t.timeSigDenominator);
+  property(time_.beatsPerBar, time_.atomFloat, (float) t.timeSigNumerator);
+  if (t.hasTempo) property(time_.beatsPerMinute, time_.atomFloat, bpm);
+
+  auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(timeIn_);
+  const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + size;
+  if (sizeof(LV2_Atom) + seq->atom.size + need > atomBytes_) return;
+  auto* ev = reinterpret_cast<LV2_Atom_Event*>(reinterpret_cast<uint8_t*>(&seq->body) +
+                                               seq->atom.size);
+  ev->time.frames = 0;
+  ev->body.size = size;
+  ev->body.type = time_.object;
+  std::memcpy(reinterpret_cast<uint8_t*>(ev) + sizeof(LV2_Atom_Event), object, size);
+  seq->atom.size += need;
+  told_ = t;
+  if (t.hasTempo) told_.tempo = (double) bpm / perQuarter; // as the plugin has it, a float
+  toldKnown_ = true;
+}
+
 inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   produced_.clear(); // this block's emissions only, whether or not it is processed
+  const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
   if (!handle_ || !descriptor_ || !active_) return;
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
@@ -6479,6 +6691,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       resetPending_.store(false, std::memory_order_relaxed);
       if (descriptor_->deactivate) descriptor_->deactivate(handle_);
       if (descriptor_->activate) descriptor_->activate(handle_);
+      toldKnown_ = false; // it may have forgotten: told again
     }
   }
 
@@ -6497,6 +6710,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   // fixed -- a header, then one aligned event per message. What the
   // interface wrote goes first, at frame 0, so the sequence stays in order.
   primeAtomPorts();
+  if (song) sendTransport(*song); // first, being about the start of the block
   deliverFromUi();
   if (midiIn_) {
     auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(midiIn_);
@@ -6528,6 +6742,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   }
 
   descriptor_->run(handle_, frames);
+  if (toldKnown_) transportdetail::advance(told_, (double) frames / sampleRate_);
   deliverWorkResponses();
   publishOutputs();
 
@@ -6912,6 +7127,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     for (const std::string& kind : allIndex.objects(portNode, atom + "supports")) {
       p.declaresSupport = true;
       if (kind == LV2_MIDI__MidiEvent) p.supportsMidi = true;
+      if (kind == SONORE_HOST_LV2_TIME "Position") p.supportsTime = true;
     }
     if (p.index > highest) highest = p.index;
     hosted->ports_.push_back(p);
@@ -7007,6 +7223,8 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     return unspoken;
   };
   hosted->atomInPort_ = midiPort(true);
+  for (const Lv2Port& p : hosted->ports_)
+    if (p.isAtom && p.isInput && p.supportsTime && hosted->timePort_ < 0) hosted->timePort_ = p.index;
   hosted->atomOutPort_ = midiPort(false);
 
   // ── Factory presets, which LV2 keeps in the RDF rather than in the code ──

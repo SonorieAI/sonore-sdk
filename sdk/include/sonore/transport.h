@@ -140,6 +140,48 @@ inline void setSignature(TransportInfo& t, double numerator, double denominator)
   t.timeSigNumerator = (int) (numerator + 0.5);
   t.timeSigDenominator = (int) (denominator + 0.5);
 }
+
+/** `t` as it will be `seconds` later at an even tempo: the position, and the
+ *  bar it is in. Stopped, it stays where it is. Backwards for a negative
+ *  `seconds`. It does not wrap at the end of a loop. */
+inline void advance(TransportInfo& t, double seconds) {
+  if (!t.isPlaying) return;
+  if (t.hasSeconds) t.positionSeconds += seconds;
+  if (!t.hasBeats || !t.hasTempo) return;
+  t.positionBeats += seconds * t.tempo / 60.0;
+  const double perBar = t.beatsPerBar();
+  const double bars = std::floor((t.positionBeats - t.barStartBeats) / perBar);
+  if (bars != 0.0 && bars > -2e9 && bars < 2e9) { // an int's worth, and NaN out
+    t.barStartBeats += bars * perBar;
+    const double number = (double) t.barNumber + bars;
+    t.barNumber = number > -2.0e9 && number < 2.0e9 ? (int32_t) number : 0;
+  }
+}
+
+/** A transport fit to hand to a plugin: finite, a tempo above zero, a
+ *  signature and a loop that are one, and the bar worked out from the
+ *  position where the one given does not hold it -- a caller that knows only
+ *  how far in the song is leaves bar 0 there, 17 beats in. */
+inline void complete(TransportInfo& t) {
+  keepFinite(t);
+  if (!(t.tempo > 0.0)) {
+    t.tempo = 120.0;
+    t.hasTempo = false;
+  }
+  if (t.timeSigNumerator < 1 || t.timeSigNumerator > 65535 || t.timeSigDenominator < 1 ||
+      t.timeSigDenominator > 65535)
+    t.timeSigNumerator = t.timeSigDenominator = 4;
+  if (t.hasLoop && !(t.loopEndBeats > t.loopStartBeats)) t.hasLoop = false;
+  if (!t.hasBeats) return;
+  const double perBar = t.beatsPerBar();
+  const double into = t.positionBeats - t.barStartBeats;
+  if (!(into >= 0.0 && into < perBar)) {
+    t.barStartBeats = std::floor(t.positionBeats / perBar) * perBar;
+    t.barNumber = barAt(t.barStartBeats, perBar);
+  } else if (t.barNumber == 0 && t.barStartBeats != 0.0) {
+    t.barNumber = barAt(t.barStartBeats, perBar);
+  }
+}
 } // namespace transportdetail
 
 /** A musical division. `Straight` is the plain note, `Dotted` is 1.5x,

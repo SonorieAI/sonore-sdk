@@ -1225,6 +1225,54 @@ private:
   /** What the unit emits, during AudioUnitRender, on the audio thread. Each
    *  packet's timestamp is its sample offset in the block -- what
    *  au_wrapper.h writes, and what AU hosts read. */
+  // The song, for a unit that asks. AU's hosts do not send it: the unit calls
+  // back from its render. Any pointer may be null.
+  const TransportInfo* songNow() const {
+    return renderThread_.load(std::memory_order_acquire) == std::this_thread::get_id() ? song_
+                                                                                       : nullptr;
+  }
+  static OSStatus beatAndTempo(void* user, Float64* beat, Float64* tempo) {
+    const TransportInfo* t = static_cast<AuPlugin*>(user)->songNow();
+    if (!t || (!t->hasBeats && !t->hasTempo)) return kAudioUnitErr_CannotDoInCurrentContext;
+    if (beat) *beat = t->positionBeats;
+    if (tempo) *tempo = t->tempo;
+    return noErr;
+  }
+  static OSStatus musicalTime(void* user, UInt32* toNextBeat, Float32* numerator,
+                              UInt32* denominator, Float64* downBeat) {
+    auto* self = static_cast<AuPlugin*>(user);
+    const TransportInfo* t = self->songNow();
+    if (!t) return kAudioUnitErr_CannotDoInCurrentContext;
+    if (toNextBeat) {
+      const double left = std::ceil(t->positionBeats) - t->positionBeats;
+      const double samples = left * t->secondsPerBeat() * self->sampleRate_;
+      *toNextBeat = samples > 0.0 && samples < 4.0e9 ? (UInt32) samples : 0;
+    }
+    if (numerator) *numerator = (Float32) t->timeSigNumerator;
+    if (denominator) *denominator = (UInt32) t->timeSigDenominator;
+    if (downBeat) *downBeat = t->barStartBeats;
+    return noErr;
+  }
+  static OSStatus transportState2(void* user, Boolean* playing, Boolean* recording,
+                                  Boolean* changed, Float64* sample, Boolean* cycling,
+                                  Float64* cycleStart, Float64* cycleEnd) {
+    auto* self = static_cast<AuPlugin*>(user);
+    const TransportInfo* t = self->songNow();
+    if (!t) return kAudioUnitErr_CannotDoInCurrentContext;
+    if (playing) *playing = t->isPlaying ? 1 : 0;
+    if (recording) *recording = t->isRecording ? 1 : 0;
+    if (changed) *changed = self->playChanged_ ? 1 : 0;
+    if (sample)
+      *sample = t->hasSeconds ? t->positionSeconds * self->sampleRate_ : self->sampleTime_;
+    if (cycling) *cycling = t->isLooping ? 1 : 0;
+    if (cycleStart) *cycleStart = t->hasLoop ? t->loopStartBeats : 0.0;
+    if (cycleEnd) *cycleEnd = t->hasLoop ? t->loopEndBeats : 0.0;
+    return noErr;
+  }
+  static OSStatus transportState(void* user, Boolean* playing, Boolean* changed, Float64* sample,
+                                 Boolean* cycling, Float64* cycleStart, Float64* cycleEnd) {
+    return transportState2(user, playing, nullptr, changed, sample, cycling, cycleStart, cycleEnd);
+  }
   static OSStatus midiOutput(void* userData, const AudioTimeStamp*, UInt32,
                              const MIDIPacketList* list) {
     auto* self = static_cast<AuPlugin*>(userData);
@@ -1344,6 +1392,11 @@ private:
 
   // process()'s state, touched only on the audio thread
   const AudioBlock<float>* currentInput_ = nullptr;
+  /** The block's transport, while it renders and on the thread that renders
+   *  it: a unit that asks at any other time is told that nobody knows. */
+  const TransportInfo* song_ = nullptr;
+  std::atomic<std::thread::id> renderThread_{std::thread::id()};
+  bool wasPlaying_ = false, playChanged_ = false;
   uint32_t blockFrames_ = 0;
   Float64 sampleTime_ = 0.0;
   MidiBuffer produced_;
@@ -1668,6 +1721,16 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
     if (status != noErr) note("set kAudioUnitProperty_MIDIOutputCallback", status);
   }
 
+  // Where the song is, for a unit that wants to know; most do not take it.
+  HostCallbackInfo song;
+  std::memset(&song, 0, sizeof(song));
+  song.hostUserData = this;
+  song.beatAndTempoProc = &AuPlugin::beatAndTempo;
+  song.musicalTimeLocationProc = &AuPlugin::musicalTime;
+  song.transportStateProc = &AuPlugin::transportState;
+  song.transportStateProc2 = &AuPlugin::transportState2;
+  (void) setValue(kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global, 0, song);
+
   status = api.initialize(unit_);
   if (status != noErr) {
     note("AudioUnitInitialize", status);
@@ -1693,6 +1756,7 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
 
 inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   produced_.clear(); // this block's emissions only, whether or not it renders
+  const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
   if (!prepared_ || !unit_) return;
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
@@ -1734,7 +1798,13 @@ inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   AudioUnitRenderActionFlags flags = 0;
   currentInput_ = &io;
   blockFrames_ = frames;
+  song_ = song;
+  playChanged_ = song && song->isPlaying != wasPlaying_;
+  if (song) wasPlaying_ = song->isPlaying;
+  renderThread_.store(std::this_thread::get_id(), std::memory_order_release);
   const OSStatus status = api.render(unit_, &flags, &stamp, 0, frames, list);
+  renderThread_.store(std::thread::id(), std::memory_order_release);
+  song_ = nullptr;
   currentInput_ = nullptr;
   sampleTime_ += frames;
   if (status != noErr) {

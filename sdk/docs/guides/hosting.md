@@ -81,12 +81,19 @@ int main(int argc, char** argv) {
   `parameterText`;
 - state: `saveState`, `loadState`;
 - presets, latency and tail, MIDI in and out, and bypass;
+- the song: `setTransport` takes the tempo, position, time signature and loop as a
+  `sonore::TransportInfo`, and tells the plugin in its format's own way;
 - the plugin's editor: `hasEditor`, and `openEditor` into a native parent
   window.
 
 The threading follows the plugin side's rules. Scanning, loading, `prepare()`,
 state and parameter reads run on the main thread; `process()` runs on the audio
 thread.
+
+Call `setTransport()` on the audio thread before each `process()`, or once, for a
+song that neither jumps nor changes tempo: a block with no call of its own carries
+on from the last. A plugin that is never told where the song is runs a synced delay
+at a tempo of its own.
 
 ## More than one plugin
 
@@ -95,7 +102,9 @@ thread.
 - `addNode()` takes a loaded plugin;
 - `connect()` routes audio, and `connectMidi()` routes the notes one plugin
   emits into another;
-- `process()` runs the graph in dependency order.
+- `process()` runs the graph in dependency order;
+- `setTransport()` tells every plugin in it, one behind a latency the time of the
+  music that reaches it.
 
 `gfx/plugin_list.h` is the table a host shows of the plugins it knows about.
 

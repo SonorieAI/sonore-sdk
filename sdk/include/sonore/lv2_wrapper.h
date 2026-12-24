@@ -725,21 +725,9 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
 /** [audio-thread] Carry the transport over `frames` at the host's speed, so
  *  the next run() starts where this one ended. */
 inline void advanceTransport(Plugin* self, uint32_t frames) {
-  TransportInfo& t = self->transport;
-  if (!t.isPlaying || !(self->sampleRate > 0.0)) return;
-  const double seconds = (double) frames / self->sampleRate * self->transportSpeed;
-  if (t.hasSeconds) t.positionSeconds += seconds;
-  if (t.hasBeats && t.hasTempo) {
-    t.positionBeats += seconds * t.tempo / 60.0;
-    const double barLength = t.beatsPerBar();
-    if (barLength > 0.0) {
-      const double bars = std::floor((t.positionBeats - t.barStartBeats) / barLength);
-      if (bars != 0.0 && bars > -2e9 && bars < 2e9) { // an int's worth, and NaN out
-        t.barStartBeats += bars * barLength;
-        t.barNumber += (int32_t) bars;
-      }
-    }
-  }
+  if (!(self->sampleRate > 0.0)) return;
+  transportdetail::advance(self->transport,
+                           (double) frames / self->sampleRate * self->transportSpeed);
 }
 
 /** A float as Turtle: the fewest significant digits that read back as the

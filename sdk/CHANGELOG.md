@@ -389,6 +389,7 @@ Numerics
 - `isNamedChoice()` and `parseSwitchText()` in `plugin.h`. (584175d, 0526674)
 - `webviewMayNavigate()` in `gui.h`. WebView2 now serves pages over 1 MiB from memory. (10f7c55, d36e952)
 - GUI: `TextEditor::scrollOffset()`, `ListBox::updateContent()`, a free function `easeCurve()`, and `constrainerFor()` taking the editor's natural size. (dbae49c, 7f03301, 28fc6dd, 053494a)
+- host.h: `HostedPlugin::setTransport()` and `PluginGraph::setTransport()` tell a hosted plugin the tempo, position, time signature and loop, in CLAP, VST3, LV2 and AU. Until it is called nothing changes: a VST3 plugin hears that it is playing at 120 in 4/4, and the others are told nothing.
 - host.h: `HostedPlugin::takeRestartRequest()` and `PluginGraph::needsPrepare()`. (70dbef8)
 - host.h: `HostedPlugin::takeStateDirty()`, true once after a plugin said its state changed in a way no parameter shows; the host now offers CLAP's state extension. (283624d)
 - `sonore_add_au` takes `NAME`, `VENDOR` and `BUNDLE_ID`; `sonore_add_plugin` passes `AU_NAME`, `AU_VENDOR` and `AU_BUNDLE_ID`. (e1e2ccf)
