@@ -59,6 +59,7 @@
 
 #include "broadcaster.h"
 #include "file_dialog.h"
+#include "path_io.h"
 #include "recent_files.h"
 
 #if defined(_WIN32)
@@ -118,7 +119,7 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
   Class stringClass = objc_getClass("NSString");
   if (!alertClass || !stringClass) return -1;
   auto ns = [stringClass](const std::string& s) {
-    return objcCall<id>((id) stringClass, "stringWithUTF8String:", s.c_str());
+    return objcCall<id>((id) stringClass, "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
   };
   id alert = objcCall<id>(objcCall<id>((id) alertClass, "alloc"), "init");
   if (!alert) return -1;

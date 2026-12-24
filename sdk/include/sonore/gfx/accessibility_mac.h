@@ -64,6 +64,7 @@
 #include <vector>
 
 #include "../apple_platform.h"
+#include "../path_io.h"
 #include "accessibility.h"
 
 // Method type encodings. BOOL is `bool` ("B") on arm64 and `signed char` ("c")
@@ -121,7 +122,7 @@ struct AxRect {
 };
 
 inline id string(const std::string& utf8) {
-  return send<id>(cls("NSString"), sel("stringWithUTF8String:"), utf8.c_str());
+  return send<id>(cls("NSString"), sel("stringWithUTF8String:"), pathio::wellFormedUtf8(utf8).c_str());
 }
 
 /** An NSString's UTF-8, or empty for nil or anything that is not one. */

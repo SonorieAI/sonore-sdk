@@ -562,9 +562,9 @@ public:
     float scale = 1.0f;
     HWND host = (HWND) detail::embed::hostWindowFor(*this, explicitParent_, &scale);
     detail::embed::Placement p = detail::embed::placementOf(*this, scale);
-    if (host && !host_) {
-      // Parked by detachFromHost while its window was remade: into the
-      // window it is in now.
+    if (host && host != host_) {
+      // Moved to another window, or parked by detachFromHost while its own
+      // was remade: into the window it is in now.
       SetParent(site_, host);
       host_ = host;
       last_ = detail::embed::Placement();

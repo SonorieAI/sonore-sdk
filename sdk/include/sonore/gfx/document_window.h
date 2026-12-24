@@ -69,6 +69,7 @@
 #include <vector>
 
 #include "../message_manager.h"
+#include "../path_io.h"
 #include "component.h"
 #include "displays.h"
 #include "graphics.h"
@@ -80,7 +81,6 @@
 
 #if defined(_WIN32)
 #include "window_win32.h"
-#include "../path_io.h"
 #define SONORE_TOP_LEVEL_BACKEND 1
 #elif defined(__APPLE__)
 #include "window_cocoa.h"
@@ -1184,7 +1184,7 @@ private:
 
 inline id nsString(const std::string& text) {
   return cocoa::msg<id>(cocoa::cls("NSString"), sel_registerName("stringWithUTF8String:"),
-                        text.c_str());
+                        pathio::wellFormedUtf8(text).c_str());
 }
 
 inline Frame* frameOfDelegate(id self) {

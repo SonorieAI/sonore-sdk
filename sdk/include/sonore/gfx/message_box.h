@@ -57,6 +57,7 @@
 #include <vector>
 
 #include "../message_manager.h"
+#include "../path_io.h"
 #include "alert.h"
 #include "document_window.h"
 
@@ -619,27 +620,42 @@ Ret objc(id target, const char* selector, Args... args) {
   return reinterpret_cast<Fn>(objc_msgSend)(target, sel_registerName(selector), args...);
 }
 
-/** NSAlert, run modally on the main thread. -1 if AppKit is not there. */
-inline int runAlert(const MessageBoxOptions& options, Session* session) {
+/** The NSAlert for a box, not yet shown; the caller releases it. Null if
+ *  AppKit is not there. */
+inline id makeAlert(const MessageBoxOptions& options) {
   Class alertClass = objc_getClass("NSAlert");
   Class stringClass = objc_getClass("NSString");
-  if (!alertClass || !stringClass) return -1;
-  id pool = objc<id>(objc<id>((id) objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+  if (!alertClass || !stringClass) return nullptr;
   auto ns = [stringClass](const std::string& s) {
-    return objc<id>((id) stringClass, "stringWithUTF8String:", s.c_str());
+    return objc<id>((id) stringClass, "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
   };
   id alert = objc<id>(objc<id>((id) alertClass, "alloc"), "init");
+  if (!alert) return nullptr;
+  // NSAlertStyleWarning 0, Informational 1, Critical 2.
+  objc<void>(alert, "setAlertStyle:",
+             (unsigned long) (options.getIconType() == MessageBoxIconType::WarningIcon ? 0 : 1));
+  objc<void>(alert, "setMessageText:", ns(options.getTitle()));
+  objc<void>(alert, "setInformativeText:", ns(options.getMessage()));
+  const int count = (std::max)(1, options.getNumButtons());
+  for (int i = 0; i < count; ++i) {
+    id button = objc<id>(alert, "addButtonWithTitle:",
+                         ns(options.getNumButtons() ? options.getButtonText(i) : std::string("OK")));
+    // The first is Return's and the last Escape's, whatever they are called:
+    // AppKit gives Escape to a button named "Cancel" and to no other, so a
+    // Yes/No box could not be left from the keyboard.
+    if (count > 1 && button && (i == 0 || i == count - 1))
+      objc<void>(button, "setKeyEquivalent:", ns(i == 0 ? "\r" : "\x1b"));
+  }
+  return alert;
+}
+
+/** NSAlert, run modally on the main thread. -1 if AppKit is not there. */
+inline int runAlert(const MessageBoxOptions& options, Session* session) {
+  id pool = objc<id>(objc<id>((id) objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+  id alert = makeAlert(options);
   int result = -1;
   if (alert) {
-    // NSAlertStyleWarning 0, Informational 1, Critical 2.
-    objc<void>(alert, "setAlertStyle:",
-               (unsigned long) (options.getIconType() == MessageBoxIconType::WarningIcon ? 0 : 1));
-    objc<void>(alert, "setMessageText:", ns(options.getTitle()));
-    objc<void>(alert, "setInformativeText:", ns(options.getMessage()));
     const int count = (std::max)(1, options.getNumButtons());
-    for (int i = 0; i < count; ++i)
-      objc<id>(alert, "addButtonWithTitle:",
-               ns(options.getNumButtons() ? options.getButtonText(i) : std::string("OK")));
     if (session) {
       std::lock_guard<std::mutex> lock(session->mutex);
       session->running = true;
@@ -680,11 +696,25 @@ inline std::string findOnPath(const char* program) {
   return std::string();
 }
 
+/** Text for kdialog, which reads "\\n" in a message as a line break and
+ *  "\\\\" as one backslash. */
+inline std::string kdialogText(const std::string& text) {
+  std::string out;
+  for (char c : text) {
+    if (c == '\\') out += c;
+    out += c;
+  }
+  return out;
+}
+
 /** Run a dialog program, recording its pid so close() can end it; returns
  *  the exit status (or -1) and what it printed. */
 inline int runProcess(const std::vector<std::string>& args, Session* session, std::string* out) {
   std::vector<char*> argv;
-  for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+  // Both programs refuse to start on an argument that is not UTF-8.
+  std::vector<std::string> texts;
+  for (const std::string& a : args) texts.push_back(pathio::wellFormedUtf8(a));
+  for (const std::string& a : texts) argv.push_back(const_cast<char*>(a.c_str()));
   argv.push_back(nullptr);
   int pipeFds[2] = {-1, -1};
   if (pipe(pipeFds) != 0) return -1;
@@ -754,7 +784,9 @@ inline int runDesktopDialog(const MessageBoxOptions& options, Session* session) 
     for (int i = 1; i < count - 1; ++i) args.push_back("--extra-button=" + label(i));
     std::string printed;
     const int status = runProcess(args, session, &printed);
-    if (status < 0) return -1;
+    // 1 is every button but the first; more is zenity's own failure (255: it
+    // would not take the arguments), and nobody has answered.
+    if (status < 0 || status > 1) return -1;
     if (status == 0) return 0;
     while (!printed.empty() && (printed.back() == '\n' || printed.back() == '\r')) printed.pop_back();
     for (int i = 1; i < count - 1; ++i)
@@ -766,10 +798,14 @@ inline int runDesktopDialog(const MessageBoxOptions& options, Session* session) 
     std::vector<std::string> args{kdialog, "--title", options.getTitle()};
     if (count == 1) {
       args.push_back(options.getIconType() == MessageBoxIconType::WarningIcon ? "--sorry" : "--msgbox");
-      args.push_back(options.getMessage());
+      args.push_back(kdialogText(options.getMessage()));
+      if (label(0) != "OK") { // an old kdialog has no such option
+        args.push_back("--ok-label");
+        args.push_back(label(0));
+      }
     } else {
       args.push_back(count == 2 ? "--yesno" : "--yesnocancel");
-      args.push_back(options.getMessage());
+      args.push_back(kdialogText(options.getMessage()));
       args.push_back("--yes-label");
       args.push_back(label(0));
       args.push_back("--no-label");
@@ -780,8 +816,8 @@ inline int runDesktopDialog(const MessageBoxOptions& options, Session* session) 
       }
     }
     const int status = runProcess(args, session, nullptr);
-    if (status < 0) return -1;
-    return count == 1 ? 0 : (status >= 0 && status < count ? status : count - 1);
+    if (status < 0 || status > 2) return -1;
+    return count == 1 ? 0 : (std::min)(status, count - 1);
   }
   return -2;
 }

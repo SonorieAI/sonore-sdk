@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "../message_manager.h"
+#include "../path_io.h"
 #include "bitmap.h"
 #include "component.h"
 #include "document_window.h"
@@ -109,7 +110,7 @@ Ret objc(id target, const char* selector, Args... args) {
 }
 
 inline id nsString(const std::string& s) {
-  return objc<id>((id) objc_getClass("NSString"), "stringWithUTF8String:", s.c_str());
+  return objc<id>((id) objc_getClass("NSString"), "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
 }
 
 /** An NSImage (autoreleased) from a Bitmap: an NSBitmapImageRep the pixels
@@ -379,7 +380,8 @@ private:
       // Too long: as much as fits, ended.
       std::wstring wide((size_t) MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0), L'\0');
       if (!wide.empty()) MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, &wide[0], (int) wide.size());
-      const size_t count = (std::min)(capacity - 1, std::wcslen(wide.c_str()));
+      size_t count = (std::min)(capacity - 1, std::wcslen(wide.c_str()));
+      if (count > 0 && wide[count - 1] >= 0xD800 && wide[count - 1] <= 0xDBFF) --count; // half a character
       std::wmemcpy(to, wide.c_str(), count);
       to[count] = 0;
     }
@@ -430,8 +432,12 @@ private:
     data.hIcon = icon_;
     copyText(data.szTip, sizeof(data.szTip) / sizeof(data.szTip[0]), tooltip_);
     if (flags & NIF_INFO) {
-      copyText(data.szInfoTitle, sizeof(data.szInfoTitle) / sizeof(data.szInfoTitle[0]), infoTitle_);
-      copyText(data.szInfo, sizeof(data.szInfo) / sizeof(data.szInfo[0]), infoText_);
+      // Without a text the shell takes the balloon away, whatever the title:
+      // a title alone is shown as the text.
+      const bool titleOnly = infoText_.empty();
+      copyText(data.szInfoTitle, sizeof(data.szInfoTitle) / sizeof(data.szInfoTitle[0]),
+               titleOnly ? std::string() : infoTitle_);
+      copyText(data.szInfo, sizeof(data.szInfo) / sizeof(data.szInfo[0]), titleOnly ? infoTitle_ : infoText_);
       data.dwInfoFlags = NIIF_INFO;
     }
     record(Shell_NotifyIconW(NIM_MODIFY, &data), detail::tray::stats().modifies);
@@ -442,8 +448,10 @@ private:
     if (self && message == taskbarCreatedMessage()) {
       // Explorer restarted and forgot every icon -- or the taskbar was
       // remade for a DPI change and kept them. Deleted first (quietly: it
-      // fails in the first case), so the add succeeds in both.
-      if (self->added_) {
+      // fails in the first case), so the add succeeds in both. An icon that
+      // was refused goes in now too: an application that starts with the
+      // session is often there before the taskbar is.
+      if (self->icon_) {
         NOTIFYICONDATAW data = self->baseData();
         Shell_NotifyIconW(NIM_DELETE, &data);
         self->added_ = false;
@@ -831,7 +839,10 @@ inline bool PushNotifications::sendLocalNotification(const Notification& n) {
 #else
   const std::string program = findNotifySend();
   if (program.empty()) return false;
-  std::vector<std::string> args{program, "--app-name=Sonore", n.title, n.body};
+  // "--", or a title that starts with a dash is read as an option; and
+  // notify-send refuses to start on text that is not UTF-8.
+  std::vector<std::string> args{program, "--app-name=Sonore", "--", pathio::wellFormedUtf8(n.title),
+                                pathio::wellFormedUtf8(n.body)};
   std::vector<char*> argv;
   for (std::string& a : args) argv.push_back(&a[0]);
   argv.push_back(nullptr);

@@ -66,6 +66,7 @@
 #include <sys/stat.h>
 #endif
 #include "gtk_start.h"
+#include "path_io.h"
 
 namespace sonore {
 
@@ -470,7 +471,8 @@ inline Ret objcMsg(id target, SEL selector, Args... args) {
 }
 inline id objcCls(const char* name) { return (id) objc_getClass(name); }
 inline id nsStr(const std::string& s) {
-  return objcMsg<id>(objcCls("NSString"), sel_registerName("stringWithUTF8String:"), s.c_str());
+  return objcMsg<id>(objcCls("NSString"), sel_registerName("stringWithUTF8String:"),
+                     pathio::wellFormedUtf8(s).c_str());
 }
 inline std::string fromNsStr(id str) {
   if (!str) return std::string();

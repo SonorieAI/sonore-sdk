@@ -29,6 +29,11 @@
 //   5. initialise(), the dispatch loop until quit(), shutdown(), and the
 //      return value.
 //
+// When the SESSION ends -- log-out, restart -- shutdown() runs inside the
+// system's own notice of it, on Windows and macOS: once that is answered the
+// process may be ended at any moment, and on macOS it is ended by AppKit, with
+// the loop never returning. So save in shutdown(), not in the destructor.
+//
 // ── The single-instance lock and its message ───────────────────────────────
 //
 // Windows: a named mutex in the session's namespace -- the kernel drops it
@@ -54,9 +59,9 @@
 // unhandledException() and the program carries on (the loop is re-entered);
 // the default prints it to stderr. Nothing unwinds into the OS's loop.
 //
-// RUN on Windows: the whole lifecycle in a child process, the lock and the
-// forwarded command line between two processes, the end-of-session query,
-// the exception hook. macOS and Linux are compiled only.
+// RUN in child processes on all three: the lifecycle, the lock and the
+// forwarded command line between two processes, and each system's way of
+// asking for the end.
 #pragma once
 
 #include <atomic>
@@ -363,7 +368,9 @@ public:
    *  getCommandLineParameterArray() has them already split. */
   virtual void initialise(const std::string& commandLineParameters) = 0;
 
-  /** The loop has ended: close windows and release everything here. */
+  /** The end: close windows, save, and release everything here. Called once,
+   *  after the loop or, when the user's session is ending, before the system
+   *  is told that it may go on -- and then the destructor may not run. */
   virtual void shutdown() = 0;
 
   /** The OS asked the application to quit -- the session is ending, Cmd-Q,
@@ -491,6 +498,27 @@ inline void forwardException(const std::exception* e) {
   if (Application* a = current()) a->unhandledException(e, std::string(), 0);
 }
 
+/** What the end of the session calls: the application's shutdown(), once.
+ *  run()'s, while its loop runs. */
+inline std::function<void()>& sessionEnd() {
+  static std::function<void()> shutDown;
+  return shutDown;
+}
+
+/** systemRequestedQuit(), from a callback of the system's that no exception
+ *  may leave. Whether the application is quitting now. */
+inline bool askToQuit() {
+  try {
+    if (Application* a = current()) a->systemRequestedQuit();
+  } catch (const std::exception& e) {
+    forwardException(&e);
+  } catch (...) {
+    forwardException(nullptr);
+  }
+  MessageManager* mm = MessageManager::getInstanceWithoutCreating();
+  return mm && mm->hasStopMessageBeenSent();
+}
+
 /** Hears the forwarded command lines (Windows and macOS). */
 class ForwardListener : public MessageManager::BroadcastListener {
 public:
@@ -580,15 +608,13 @@ private:
     if (message == WM_QUERYENDSESSION) {
       // The reference's answer: ask the application, and agree to end only
       // if it has decided to quit.
-      try {
-        if (Application* a = current()) a->systemRequestedQuit();
-      } catch (const std::exception& e) {
-        forwardException(&e);
-      } catch (...) {
-        forwardException(nullptr);
-      }
-      MessageManager* mm = MessageManager::getInstanceWithoutCreating();
-      return (mm && mm->hasStopMessageBeenSent()) ? TRUE : FALSE;
+      return askToQuit() ? TRUE : FALSE;
+    }
+    if (message == WM_ENDSESSION) {
+      // It is ending. Windows may end the process as soon as every window has
+      // answered this, which was before the loop had got to shutdown().
+      if (wp && sessionEnd()) sessionEnd()();
+      return 0;
     }
     return DefWindowProcW(hwnd, message, wp, lp);
   }
@@ -693,12 +719,28 @@ Ret objc(id target, const char* selector, Args... args) {
   return reinterpret_cast<Fn>(objc_msgSend)(target, sel_registerName(selector), args...);
 }
 
+/** Whether AppKit is being asked to quit because the session ends: that
+ *  request is an Apple event with a reason, which nothing else's has. */
+inline bool sessionIsEnding() {
+  id manager = objc<id>((id) objc_getClass("NSAppleEventManager"), "sharedAppleEventManager");
+  id event = manager ? objc<id>(manager, "currentAppleEvent") : nullptr;
+  const unsigned int kQuitReason = 0x7768793fu; // kAEQuitReason, 'why?'
+  return event && objc<id>(event, "attributeDescriptorForKeyword:", kQuitReason);
+}
+
 /** applicationShouldTerminate: -- Cmd-Q, the Dock's Quit, log-out. The
- *  application decides (systemRequestedQuit); AppKit is told to cancel, and
- *  the loop ends through quit() as everywhere else. NSTerminateCancel is 0. */
+ *  application decides (systemRequestedQuit). AppKit is told to cancel
+ *  (NSTerminateCancel, 0) and the loop ends through quit() as everywhere
+ *  else -- but not when the session is ending: the system took that for a
+ *  refusal, and every log-out and restart stopped at this application. Then
+ *  it is NSTerminateNow, 1, and AppKit ends the process after
+ *  applicationWillTerminate:. */
 inline unsigned long appDelegateShouldTerminate(id, SEL, id) {
-  if (Application* a = current()) a->systemRequestedQuit();
-  return 0ul;
+  return askToQuit() && sessionIsEnding() ? 1ul : 0ul;
+}
+
+inline void appDelegateWillTerminate(id, SEL, id) {
+  if (sessionEnd()) sessionEnd()();
 }
 
 /** application:openFile: -- a document opened from the Finder. As a command
@@ -726,6 +768,8 @@ inline Class appDelegateClass() {
     if (!c) return objc_getClass(name);
     class_addMethod(c, sel_registerName("applicationShouldTerminate:"),
                     (IMP) appDelegateShouldTerminate, "L@:@");
+    class_addMethod(c, sel_registerName("applicationWillTerminate:"),
+                    (IMP) appDelegateWillTerminate, "v@:@");
     class_addMethod(c, sel_registerName("application:openFile:"), (IMP) appDelegateOpenFile,
                     "c@:@@");
     objc_registerClassPair(c);
@@ -881,7 +925,16 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
     delegate = detail::app::objc<id>(
         detail::app::objc<id>((id) detail::app::appDelegateClass(), "alloc"), "init");
     if (delegate) detail::app::objc<void>(nsApp, "setDelegate:", delegate);
-    detail::app::objc<void>(nsApp, "finishLaunching");
+    // The arguments are initialise()'s. AppKit takes each for a document as
+    // well, and the file an application was started with was opened twice.
+    using detail::app::objc;
+    const auto text = [](const char* utf8) {
+      return objc<id>((id) objc_getClass("NSString"), "stringWithUTF8String:", utf8);
+    };
+    id off = objc<id>((id) objc_getClass("NSDictionary"), "dictionaryWithObject:forKey:", text("NO"),
+                      text("NSTreatUnknownArgumentsAsOpen"));
+    objc<void>(objc<id>((id) objc_getClass("NSUserDefaults"), "standardUserDefaults"), "registerDefaults:", off);
+    objc<void>(nsApp, "finishLaunching");
   }
 #else
   int signalPipe[2] = {-1, -1};
@@ -912,6 +965,20 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
   }
   app->initialising_ = false;
 
+  bool over = false;
+  const auto shutDown = [&app, &over]() {
+    if (over) return;
+    over = true;
+    try {
+      app->shutdown();
+    } catch (const std::exception& e) {
+      app->unhandledException(&e, __FILE__, __LINE__);
+    } catch (...) {
+      app->unhandledException(nullptr, __FILE__, __LINE__);
+    }
+  };
+  detail::app::sessionEnd() = shutDown;
+
   // Re-entered after anything that escapes it: the program carries on, as
   // the header promises, until quit().
   for (;;) {
@@ -925,13 +992,8 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
     }
   }
 
-  try {
-    app->shutdown();
-  } catch (const std::exception& e) {
-    app->unhandledException(&e, __FILE__, __LINE__);
-  } catch (...) {
-    app->unhandledException(nullptr, __FILE__, __LINE__);
-  }
+  shutDown();
+  detail::app::sessionEnd() = nullptr;
   const int code = app->getApplicationReturnValue();
 
 #if defined(_WIN32)

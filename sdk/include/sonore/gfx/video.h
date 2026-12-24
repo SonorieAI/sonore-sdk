@@ -534,7 +534,7 @@ inline Ret sendForStruct(id target, const char* selector, Args... args) {
 inline id classNamed(const char* name) { return (id) objc_getClass(name); }
 
 inline id nsString(const std::string& s) {
-  return send<id>(classNamed("NSString"), "stringWithUTF8String:", s.c_str());
+  return send<id>(classNamed("NSString"), "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
 }
 
 inline std::string fromNSString(id s) {

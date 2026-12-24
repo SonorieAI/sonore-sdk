@@ -87,6 +87,7 @@
 #include <vector>
 
 #include "../apple_platform.h"
+#include "../path_io.h"
 #include "accessibility_mac.h"
 #include "backing.h"
 #include "clipboard.h"
@@ -1698,7 +1699,7 @@ inline id sonoreViewAttributedSubstring(id self, SEL, cocoa::NSRange2 range, coc
   if (actual) *actual = cocoa::rangeToNS(got);
   if (got.isNotFound()) return nullptr;
   id string = cocoa::msg<id>(cocoa::cls("NSString"), sel_registerName("stringWithUTF8String:"),
-                             text.c_str());
+                             pathio::wellFormedUtf8(text).c_str());
   id made = cocoa::msg<id>(cocoa::cls("NSAttributedString"), sel_registerName("alloc"));
   made = made ? cocoa::msg<id>(made, sel_registerName("initWithString:"), string) : nullptr;
   return made ? cocoa::msg<id>(made, sel_registerName("autorelease")) : nullptr;

@@ -38,6 +38,36 @@
 namespace sonore {
 namespace pathio {
 
+/** `text` with every malformed sequence replaced by U+FFFD, and unchanged
+ *  when it has none. For handing text of any origin -- a tag in a file, a
+ *  name from another program -- to a system that refuses what is not UTF-8:
+ *  Cocoa makes no string of it at all, and a nil title or message is an
+ *  exception that ends the process. */
+inline std::string wellFormedUtf8(const std::string& text) {
+  std::string out;
+  size_t copied = 0; // everything before it is in `out`, or needs no change
+  size_t i = 0;
+  while (i < text.size()) {
+    const unsigned char lead = (unsigned char) text[i];
+    size_t length = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : (lead & 0xF8) == 0xF0 ? 4 : 0;
+    uint32_t cp = length == 1 ? lead : length ? (uint32_t) (lead & (0x7F >> length)) : 0;
+    size_t used = 1;
+    while (used < length && i + used < text.size() && ((unsigned char) text[i + used] & 0xC0) == 0x80)
+      cp = (cp << 6) | ((unsigned char) text[i + used++] & 0x3F);
+    static const uint32_t least[] = {0, 0, 0x80, 0x800, 0x10000};
+    const bool good =
+        length && used == length && cp >= least[length] && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF);
+    if (!good) {
+      out.append(text, copied, i - copied);
+      out += "\xEF\xBF\xBD";
+      copied = i + used;
+    }
+    i += used;
+  }
+  if (copied == 0) return text;
+  return out.append(text, copied, std::string::npos);
+}
+
 #if defined(_WIN32)
 /** UTF-8 to UTF-16, by hand so this header needs no Windows API. A malformed
  *  sequence becomes U+FFFD, which names no file -- an open that fails rather

@@ -496,6 +496,17 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Windows: a tray icon that was refused because the taskbar was not there yet -- an application started with the session -- goes in when the taskbar arrives. It never appeared.
+- Windows: a balloon or notification with a title and no text is shown. The shell takes a balloon without a text for a request to remove it. A long tooltip is no longer cut through the middle of a character.
+- Linux: a notification whose title begins with a dash is posted; notify-send read it as an option.
+- An `ActiveXControlComponent` moved to another open window goes with its component. The control stayed hidden in the first.
+- A `MarkerList` whose markers each use the one before twice resolves at once. Every use was evaluated afresh, so the time doubled with each marker.
+- macOS: an `Application` no longer stops a log-out or a restart. It answered the system's request with "cancel" and quit by itself afterwards, which the system takes for a refusal.
+- When the user's session ends, `Application::shutdown()` has run before the system is told that it may go on, on Windows and macOS. Windows may end a process from that moment, and settings saved in `shutdown()` could be lost.
+- macOS: the command line's arguments reach `initialise()` only. AppKit announced each as a document to open too, so a file an application was started with was opened twice.
+- macOS: text that is not UTF-8 -- a tag from a file, a name from another program -- is shown with U+FFFD in place of what is malformed, in message boxes, file panels, window titles, notifications, the accessibility tree and what is sent to a web page. Cocoa makes no string of such text, and a nil title or message is an exception that ended the program. `pathio::wellFormedUtf8()` is the repair.
+- macOS: Return is the first button's and Escape the last's in every message box. AppKit gives Escape to a button named "Cancel" only, so Yes/No could not be answered with it.
+- Linux: a zenity or kdialog that failed answers -1. It was taken for the user pressing the last button. With kdialog a backslash in the message is shown as one, and a single button keeps its label.
 - `PluginListComponent` keeps its selection on the plugin, not on the row number. After a click on a column's header or a scan another plugin was selected, and Remove took that one off the list. It is also safe to paint when the cache has shrunk since the last `refresh()`.
 - A single-instance `Application` starts on Linux and macOS where `TMPDIR` is missing or cannot be written to. It took the failure for another instance and quit, every time.
 - macOS: a file opened from the Finder reaches `anotherInstanceStarted` quoted as a command line, so a path with a space in it is one argument, and never before `initialise()`.

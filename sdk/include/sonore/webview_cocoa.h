@@ -42,6 +42,7 @@
 
 #include "apple_platform.h"
 #include "gui.h"
+#include "path_io.h"
 
 namespace sonore {
 namespace cocoa {
@@ -59,7 +60,8 @@ inline id cls(const char* name) { return (id) objc_getClass(name); }
 
 /** An autoreleased NSString from UTF-8. */
 inline id nsString(const std::string& s) {
-  id str = msg<id>(cls("NSString"), sel_registerName("stringWithUTF8String:"), s.c_str());
+  id str = msg<id>(cls("NSString"), sel_registerName("stringWithUTF8String:"),
+                   pathio::wellFormedUtf8(s).c_str());
   return str;
 }
 

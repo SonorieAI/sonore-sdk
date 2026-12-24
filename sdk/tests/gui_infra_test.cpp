@@ -1207,6 +1207,19 @@ static void testRelative() {
   RelativeCoordinate("m1").resolve(loopScope, &why);
   check(why.find("circular") != std::string::npos && why.find("m1 -> m2 -> m3 -> m1") != std::string::npos,
         "a marker cycle is detected and named");
+  // Each marker uses the one before it twice: evaluated afresh every time,
+  // the last was 2^40 evaluations of the first.
+  MarkerList doubling;
+  doubling.setMarker("d0", RelativeCoordinate(1.0));
+  for (int i = 1; i <= 40; ++i) {
+    const std::string before = "d" + std::to_string(i - 1);
+    doubling.setMarker("d" + std::to_string(i), RelativeCoordinate(before + " + " + before));
+  }
+  RelativeScope doublingScope;
+  doublingScope.parent = &parent;
+  doublingScope.markers = {&doubling};
+  check(RelativeCoordinate("d40").resolve(doublingScope, &why) == std::ldexp(1.0, 40) && why.empty(),
+        "markers that each use the one before twice are worked out once each");
 
   // Two components each positioned against the other's x: a real cycle.
   x.setComponentID("x");

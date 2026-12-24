@@ -511,8 +511,15 @@ public:
 private:
   friend class MarkerList;
   /** With a chain of markers already being evaluated, for cycle detection. */
-  double resolveWithin(const RelativeScope& scope, std::vector<std::string>& evaluating,
-                       std::string* error) const;
+  struct Chain {
+    std::vector<std::string> evaluating;
+    /** Markers already worked out for this answer. Without them a marker
+     *  used twice is evaluated twice, and a row of markers that each use the
+     *  one before twice -- b = a + a, c = b + b -- doubles at every step:
+     *  forty of them never finished. */
+    std::vector<std::pair<std::string, double>> known;
+  };
+  double resolveWithin(const RelativeScope& scope, Chain& chain, std::string* error) const;
 
   // error_ FIRST: the parsing constructor writes it from expr_'s
   // initialiser, and a member is constructed in declaration order -- the
@@ -635,13 +642,13 @@ private:
 };
 
 inline double RelativeCoordinate::resolve(const RelativeScope& scope, std::string* error) const {
-  std::vector<std::string> evaluating;
-  return resolveWithin(scope, evaluating, error);
+  Chain chain;
+  return resolveWithin(scope, chain, error);
 }
 
 inline double RelativeCoordinate::resolveWithin(const RelativeScope& scope,
-                                                std::vector<std::string>& evaluating,
-                                                std::string* error) const {
+                                                Chain& links, std::string* error) const {
+  std::vector<std::string>& evaluating = links.evaluating;
   if (!error_.empty()) {
     if (error) *error = error_;
     return 0.0;
@@ -668,6 +675,11 @@ inline double RelativeCoordinate::resolveWithin(const RelativeScope& scope,
         if (!list) continue;
         const MarkerList::Marker* m = list->getMarker(member);
         if (!m) continue;
+        for (const auto& k : links.known)
+          if (k.first == member) {
+            *value = k.second;
+            return true;
+          }
         if (std::find(evaluating.begin(), evaluating.end(), member) != evaluating.end()) {
           std::string chain;
           for (const std::string& n : evaluating) chain += n + " -> ";
@@ -679,8 +691,9 @@ inline double RelativeCoordinate::resolveWithin(const RelativeScope& scope,
           return false;
         }
         evaluating.push_back(member);
-        *value = m->position.resolveWithin(scope, evaluating, why);
+        *value = m->position.resolveWithin(scope, links, why);
         evaluating.pop_back();
+        if (why->empty()) links.known.push_back({member, *value});
         return why->empty();
       }
       *why = "unknown marker '" + member + "'";
