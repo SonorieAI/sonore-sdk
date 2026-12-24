@@ -503,6 +503,9 @@ struct AudioUnitRenderContext {
 };
 
 AudioComponent AudioComponentFindNext(AudioComponent, const AudioComponentDescription*);
+typedef AudioComponentPlugInInterface* (*AudioComponentFactoryFunction)(const AudioComponentDescription*);
+AudioComponent AudioComponentRegister(const AudioComponentDescription*, CFStringRef, UInt32,
+                                      AudioComponentFactoryFunction);
 OSStatus AudioComponentInstanceNew(AudioComponent, AudioComponentInstance*);
 OSStatus AudioComponentInstanceDispose(AudioComponentInstance);
 AudioComponent AudioComponentInstanceGetComponent(AudioComponentInstance);

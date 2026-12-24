@@ -169,6 +169,7 @@ CFPropertyListRef CFPropertyListCreateWithData(CFAllocatorRef, CFDataRef, CFOpti
 
 CFBundleRef CFBundleCreate(CFAllocatorRef, CFURLRef);
 CFTypeRef CFBundleGetValueForInfoDictionaryKey(CFBundleRef, CFStringRef);
+void* CFBundleGetFunctionPointerForName(CFBundleRef, CFStringRef);
 
 typedef SInt32 CFRunLoopRunResult;
 enum {

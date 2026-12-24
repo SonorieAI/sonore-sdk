@@ -765,8 +765,9 @@ int main(int argc, char** argv) {
   // The ducker says how far it is ducking, in a read-only parameter. The same
   // readout() reaches a host as an output event in CLAP, as an output parameter
   // change in VST3 and as an output port in LV2, and has to arrive as the same
-  // number from all three -- the one measured on the audio, not just a number.
-  for (const char* format : {"CLAP", "VST3", "LV2"}) {
+  // number from all of them -- the one measured on the audio, not just a number.
+  // An Audio Unit's host reads it when it draws.
+  for (const char* format : {"CLAP", "VST3", "LV2", "AU"}) {
     for (const auto& description : found) {
       if (description.format != format || description.name.find("Ducker") == std::string::npos) continue;
       auto plugin = sonore::host::loadPlugin(description);

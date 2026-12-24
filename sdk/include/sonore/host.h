@@ -8323,13 +8323,15 @@ inline std::unique_ptr<HostedPlugin> loadLadspa(const PluginDescription& descrip
 
 /** The units a .component bundle at `path` declares, read from its
  *  Info.plist without running its code. A unit the system registry does not
- *  know is listed with the feature word "unregistered". Off macOS: empty,
+ *  know is listed with the feature word "unregistered"; loading it opens it
+ *  from `path`, for this process alone. Off macOS: empty,
  *  and `error`, when given, says why. */
 inline std::vector<PluginDescription> describeAudioUnitBundle(const std::string& path,
                                                               std::string* error = nullptr);
 /** [main-thread] Instantiate the Audio Unit `description.id` names
- *  ("type:subtype:manufacturer"), from the system registry; the path is not
- *  used. Null on failure, with the reason in `error` when it is given; on
+ *  ("type:subtype:manufacturer"), from the system registry -- or, for one the
+ *  registry does not have, from the .component its path names, whose code this
+ *  runs. Null on failure, with the reason in `error` when it is given; on
  *  success `error` holds anything noted on the way, or is empty. An AUv3 is
  *  created asynchronously, the main run loop running while it waits. Off
  *  macOS always null. loadPlugin() calls this for a format of "AU". */

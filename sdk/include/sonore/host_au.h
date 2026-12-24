@@ -9,17 +9,16 @@
 // file at its end; a host that wants AU need include nothing else, and
 // loadPlugin() takes a description whose format is "AU".
 //
-// ── Written blind, and built to be checked ──────────────────────────────────
+// ── Written blind first, and built to be checked ────────────────────────────
 //
-// There is no Mac in this loop and macOS CI is not running, so NOT ONE LINE of
-// the Apple half has executed. It is compiled -- by MSVC, for macOS, against
-// the declarations in tests/au_shim (tests/mac_syntax_mac_host.cpp) -- which
-// proves every name exists and every call fits its declaration, and proves
-// nothing about whether Apple's runtime agrees. Every Apple call's status is
-// checked and every failure lands in lastError() or the error string a
-// loader is handed, so a run on a Mac says what went wrong instead of quietly
-// hosting nothing. tests/mac_host_selftest.cpp is that run: it loads Apple's
-// own AUDelay and DLSMusicDevice and prints what each step returned.
+// The Apple half was compiled for a long time before a Mac ran it -- by MSVC,
+// for macOS, against the declarations in tests/au_shim
+// (tests/mac_syntax_mac_host.cpp), as it still is where there is no Mac. So
+// every Apple call's status is checked and every failure lands in lastError()
+// or the error string a loader is handed: a run on a Mac says what went wrong
+// instead of quietly hosting nothing. On a Mac tests/mac_host_selftest.cpp
+// loads Apple's own AUDelay and DLSMusicDevice, and tests/host_test.cpp the
+// example plugins beside their CLAP, VST3 and LV2 builds.
 //
 // The parts that need no Mac -- the ids, the parameter mapping, the channel
 // negotiation, the MIDI a unit emits, the error names -- are portable
@@ -37,7 +36,8 @@
 // "type:subtype:manufacturer" ("aufx:dely:appl"). A .component in a folder
 // host.h's scanDirectory walks is described too, from its Info.plist's
 // AudioComponents list, so a folder scan and the plugin cache see AUs as they
-// see everything else.
+// see everything else. One the registry does not have is opened from its
+// bundle, for this process alone (detail::auRegisterFromBundle).
 //
 // ── Why the frameworks are opened, not linked ───────────────────────────────
 //
@@ -597,6 +597,7 @@ struct AuApi {
   decltype(&::AudioComponentInstanceNew) instanceNew = nullptr;
   AuInstantiateFn instantiate = nullptr;
   decltype(&::AudioComponentInstanceDispose) instanceDispose = nullptr;
+  decltype(&::AudioComponentRegister) registerComponent = nullptr; // may be null: see auRegisterFromBundle
   decltype(&::AudioUnitInitialize) initialize = nullptr;
   decltype(&::AudioUnitUninitialize) uninitialize = nullptr;
   decltype(&::AudioUnitGetPropertyInfo) getPropertyInfo = nullptr;
@@ -636,6 +637,7 @@ struct AuApi {
   decltype(&::CFURLGetFileSystemRepresentation) urlGetPath = nullptr;
   decltype(&::CFBundleCreate) bundleCreate = nullptr;
   decltype(&::CFBundleGetValueForInfoDictionaryKey) bundleInfoValue = nullptr;
+  decltype(&::CFBundleGetFunctionPointerForName) bundleFunction = nullptr; // may be null, as above
   decltype(&::CFRunLoopGetMain) runLoopGetMain = nullptr;
   decltype(&::CFRunLoopRunInMode) runLoopRunInMode = nullptr;
 
@@ -678,6 +680,7 @@ inline const AuApi& auApi() {
     find(toolbox, audioUnit, "AudioComponentInstanceNew", &a.instanceNew, &missing);
     find(toolbox, audioUnit, "AudioComponentInstantiate", &a.instantiate, nullptr);
     find(toolbox, audioUnit, "AudioComponentInstanceDispose", &a.instanceDispose, &missing);
+    find(toolbox, audioUnit, "AudioComponentRegister", &a.registerComponent, nullptr);
     find(toolbox, audioUnit, "AudioUnitInitialize", &a.initialize, &missing);
     find(toolbox, audioUnit, "AudioUnitUninitialize", &a.uninitialize, &missing);
     find(toolbox, audioUnit, "AudioUnitGetPropertyInfo", &a.getPropertyInfo, &missing);
@@ -716,6 +719,7 @@ inline const AuApi& auApi() {
     find(cf, nullptr, "CFURLGetFileSystemRepresentation", &a.urlGetPath, &missing);
     find(cf, nullptr, "CFBundleCreate", &a.bundleCreate, &missing);
     find(cf, nullptr, "CFBundleGetValueForInfoDictionaryKey", &a.bundleInfoValue, &missing);
+    find(cf, nullptr, "CFBundleGetFunctionPointerForName", &a.bundleFunction, nullptr);
     find(cf, nullptr, "CFRunLoopGetMain", &a.runLoopGetMain, &missing);
     find(cf, nullptr, "CFRunLoopRunInMode", &a.runLoopRunInMode, &missing);
 
@@ -2182,6 +2186,86 @@ inline void AuPlugin::closeEditor() {
   }
 }
 
+namespace detail {
+
+/**
+ * [main-thread] The unit `wanted` names out of the .component at `path`, made
+ * known to this process and to nobody else. Null when it cannot be, with why.
+ *
+ * What a folder scan describes and the registry has never heard of: a plugin
+ * a host keeps in a folder of its own, one just built, one the registrar has
+ * not looked at yet. The scan listed it and loading it always failed. The
+ * bundle says which function makes its units (factoryFunction), and
+ * AudioComponentRegister() is Apple's call for registering one.
+ *
+ * The bundle is never let go: a registration cannot be taken back, and its
+ * function is in the bundle's code.
+ */
+inline AudioComponent auRegisterFromBundle(const AuApi& api, const std::string& path,
+                                           const AudioComponentDescription& wanted, std::string* why) {
+  if (!api.registerComponent || !api.bundleFunction) {
+    *why = "this macOS has no way to register a unit from a file";
+    return nullptr;
+  }
+  CFURLRef url = api.urlCreateFromPath(nullptr, (const UInt8*) path.c_str(), (CFIndex) path.size(), true);
+  CFBundleRef bundle = url ? api.bundleCreate(nullptr, url) : nullptr;
+  if (url) api.release(url);
+  if (!bundle) {
+    *why = "not a bundle: " + path;
+    return nullptr;
+  }
+  const auto lookUp = [&](CFDictionaryRef entry, const char* name) {
+    CFStringRef key = auCfString(api, name);
+    CFTypeRef value = key ? api.dictionaryGetValue(entry, key) : nullptr; // the Get rule: not ours
+    if (key) api.release(key);
+    return value;
+  };
+  const auto isCode = [&](CFDictionaryRef entry, const char* name, uint32_t code) {
+    const std::string text = auCfText(api, lookUp(entry, name));
+    return text.size() == 4 && aucode::fourCC(text[0], text[1], text[2], text[3]) == code;
+  };
+  *why = path + " does not declare it";
+  AudioComponent component = nullptr;
+  CFStringRef key = auCfString(api, "AudioComponents");
+  CFTypeRef list = key ? api.bundleInfoValue(bundle, key) : nullptr;
+  if (key) api.release(key);
+  const CFIndex count =
+      list && api.getTypeID(list) == api.arrayTypeID() ? api.arrayGetCount((CFArrayRef) list) : 0;
+  for (CFIndex i = 0; i < count && !component; ++i) {
+    CFTypeRef item = api.arrayGetValueAtIndex((CFArrayRef) list, i);
+    if (!item || api.getTypeID(item) != api.dictionaryTypeID()) continue;
+    const auto entry = (CFDictionaryRef) item;
+    if (!isCode(entry, "type", wanted.componentType) || !isCode(entry, "subtype", wanted.componentSubType) ||
+        !isCode(entry, "manufacturer", wanted.componentManufacturer))
+      continue;
+    CFTypeRef name = lookUp(entry, "name");
+    CFTypeRef factory = lookUp(entry, "factoryFunction");
+    if (!name || api.getTypeID(name) != api.stringTypeID() || auCfText(api, factory).empty()) {
+      *why = path + " names no factoryFunction for it";
+      continue;
+    }
+    // This is what runs the plugin's code: the bundle is loaded to find it.
+    void* const function = api.bundleFunction(bundle, (CFStringRef) factory);
+    if (!function) {
+      *why = path + " could not be loaded, or has no " + auCfText(api, factory);
+      continue;
+    }
+    AudioComponentFactoryFunction make = nullptr;
+    std::memcpy(&make, &function, sizeof(make));
+    CFTypeRef version = lookUp(entry, "version");
+    SInt64 number = 0;
+    if (!version || api.getTypeID(version) != api.numberTypeID() ||
+        !api.numberGetValue((CFNumberRef) version, kCFNumberSInt64Type, &number))
+      number = 0;
+    component = api.registerComponent(&wanted, (CFStringRef) name, (UInt32) number, make);
+    if (!component) *why = "AudioComponentRegister refused " + path;
+  }
+  if (!component) api.release(bundle);
+  return component;
+}
+
+} // namespace detail
+
 /** Instantiate an Audio Unit from its description. See host.h's loadPlugin,
  *  which calls this for format "AU". */
 inline std::unique_ptr<HostedPlugin> loadAudioUnit(const PluginDescription& description,
@@ -2202,10 +2286,15 @@ inline std::unique_ptr<HostedPlugin> loadAudioUnit(const PluginDescription& desc
   wanted.componentSubType = subtype;
   wanted.componentManufacturer = manufacturer;
   AudioComponent component = api.findNext(nullptr, &wanted);
-  if (!component)
-    return fail("no Audio Unit is registered as " + description.id +
-                ": not installed, or not registered yet (a new .component is seen after the "
-                "next login, or once AudioComponentRegistrar is restarted)");
+  if (!component) {
+    // Not installed, or not registered yet (a new .component is seen after the
+    // next login, or once AudioComponentRegistrar is restarted). Described from
+    // a folder, it is opened from there.
+    std::string why = "and its description has no path to open it from";
+    if (!description.path.empty())
+      component = detail::auRegisterFromBundle(api, description.path, wanted, &why);
+    if (!component) return fail("no Audio Unit is registered as " + description.id + ": " + why);
+  }
   AudioComponentDescription actual;
   std::memset(&actual, 0, sizeof(actual));
   OSStatus status = api.getDescription(component, &actual);
@@ -2259,7 +2348,7 @@ inline std::unique_ptr<HostedPlugin> loadAudioUnit(const PluginDescription& desc
 /** The units a .component bundle declares, from its Info.plist's
  *  AudioComponents list -- the bundle's code is not run. A unit the
  *  registry does not know (yet) is listed with the feature word
- *  "unregistered", which is why loading it would fail. */
+ *  "unregistered"; loadAudioUnit() opens that one from the bundle. */
 inline std::vector<PluginDescription> describeAudioUnitBundle(const std::string& path,
                                                               std::string* error) {
   std::vector<PluginDescription> found;
