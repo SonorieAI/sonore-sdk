@@ -4869,7 +4869,7 @@ inline void editorOnTimer(const clap_plugin_t* plugin, clap_id timerId) {
   Instance* inst = self(plugin);
   if (timerId != inst->editorTimerId) return;
   if (!inst->guiIsNative) {
-#if defined(__linux__) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SONORE_HAS_WEBVIEW_BACKEND)
     inst->webview.pump();
 #endif
     return;
@@ -5026,7 +5026,7 @@ inline bool guiSetScale(const clap_plugin_t* plugin, double scale) {
     return true;
   }
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
   inst->webview.setScale(scale); // WebView2 asks the screen, and GTK nobody
 #endif
   if (inst->webview.handle())
