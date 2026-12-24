@@ -88,7 +88,18 @@ EXPORT int snd_pcm_set_params(void*, int format, int, unsigned, unsigned, int, u
   if (format == 14 && std::strncmp(g_opened, "hw:", 3) == 0) return -22;
   return g_refuseAll || std::strcmp(g_opened, "pulse") == 0 ? -22 : 0;
 }
-EXPORT long snd_pcm_writei(void*, const void*, unsigned long frames) { return (long) frames; }
+static std::atomic<bool> g_unplugged{false};
+/** The card out of its socket: what plays ends, and nothing opens. */
+EXPORT void fake_alsa_unplug(int gone) {
+  g_unplugged = gone != 0;
+  g_refuseAll = gone != 0;
+}
+EXPORT long snd_pcm_writei(void*, const void*, unsigned long frames) {
+  if (g_unplugged) return -19;
+  timespec aWhile{0, 200000};
+  nanosleep(&aWhile, nullptr);
+  return (long) frames;
+}
 EXPORT long snd_pcm_readi(void*, void* out, unsigned long frames) {
   if (g_noMicrophone) return -19;
   for (unsigned long i = 0; i < frames * 2; ++i) ((float*) out)[i] = i % 2 ? -0.25f : 0.25f;

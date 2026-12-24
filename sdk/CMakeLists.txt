@@ -659,7 +659,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(linux_audio_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
     add_dependencies(linux_audio_test fake_jack fake_asound)
     add_test(NAME linux_audio COMMAND linux_audio_test)
-    set_tests_properties(linux_audio PROPERTIES
+    # And the standalone, on a machine whose sound card comes and goes.
+    add_executable(standalone_device_test tests/standalone_device_test.cpp)
+    target_link_libraries(standalone_device_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(standalone_device_test fake_jack fake_asound)
+    add_test(NAME standalone_device COMMAND standalone_device_test)
+    set_tests_properties(linux_audio standalone_device PROPERTIES
       ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakes")
 
     # A plugin's window in a host's, on a real display server: they skip where

@@ -709,6 +709,9 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### Standalone
 
+- `--capture` through a plugin with latency records the performance from its beginning to its end; the file began with the plugin's wait and lost as much from the end.
+- The standalone's menus can be read in WebKitGTK, which drew them pale on pale.
+- Started before the headphones went in, or left with no output at all, the standalone looks for one and plays through it when it comes; it stayed silent until a device was picked by hand. A device that refuses to open when it is picked still leaves silence.
 - On macOS, closing the window ends the program, which went on playing with no window; Command-Q quits, and Command-V, C, X, A and Z reach the page or the editor. It had no menu bar, and those are menu items there.
 - A MIDI keyboard pulled out lets go of the notes it was holding, and plays again when it is plugged back in. A held note sounded for ever, and the keyboard did nothing until it was chosen again. One plugged in after the program started is found as well.
 - `--midi-in-file` tells the plugin the song's tempo, position and time signature through `setTransport()`. A synced delay ran at 120 beside notes placed by the file's own tempo.

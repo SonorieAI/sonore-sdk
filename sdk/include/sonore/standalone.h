@@ -939,7 +939,11 @@ inline uint64_t captureLive(App& app, double seconds, const char* path) {
   WavRecorder recorder;
   if (!recorder.start(path, rate, 2)) return 0;
 
-  const uint64_t total = (uint64_t) (seconds * rate);
+  // A plugin that looks ahead puts everything out that much later: what comes
+  // out before is its wait and not the performance, and the last of that is
+  // still inside when the time is up. As renderOffline() does.
+  const uint64_t latency = offlineTailFrames(clapwrap::dspLatency(app.instance.dsp), rate);
+  const uint64_t total = (uint64_t) (seconds * rate) + latency;
   float left[kBlock], right[kBlock];
   float block[kBlock * 2];
   uint64_t done = 0;
@@ -957,7 +961,7 @@ inline uint64_t captureLive(App& app, double seconds, const char* path) {
       // hanging it.
       if (std::chrono::steady_clock::now() - lastDelivery > std::chrono::seconds(2)) {
         std::printf("[sonore] the input stopped delivering; the recording ends at %.1fs\n",
-                    (double) done / rate);
+                    (double) (done > latency ? done - latency : 0) / rate);
         break;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -965,11 +969,14 @@ inline uint64_t captureLive(App& app, double seconds, const char* path) {
     }
     lastDelivery = std::chrono::steady_clock::now();
     processBlock(app, left, right, frames);
+    uint32_t kept = 0;
     for (uint32_t i = 0; i < frames; ++i) {
-      block[i * 2] = left[i];
-      block[i * 2 + 1] = right[i];
+      if (done + i < latency) continue;
+      block[kept * 2] = left[i];
+      block[kept * 2 + 1] = right[i];
+      ++kept;
     }
-    recorder.write(block, frames);
+    recorder.write(block, kept);
     done += frames;
   }
   recorder.stop();
@@ -1971,6 +1978,57 @@ struct DeviceHub {
     return system.sampleRate();
   }
 
+  /** Nothing plays and nobody chose that: the program started before the
+   *  headphones went in, or the last output went away. It looks for one until
+   *  one opens or somebody picks. A device that REFUSED somebody's pick is
+   *  not this: another in its place would answer a different question. */
+  bool wantsOutput = false;
+  /** The input the command line asked for, while there is no output whose
+   *  rate it could be opened at, or -1. */
+  int wantedInput = -1;
+  unsigned looked_ = 0;
+
+  /** How the program started: `asked` when a particular output was named on
+   *  the command line, and what was to be recorded from. */
+  void begin(bool asked, int input) {
+    learnNames();
+    wantsOutput = !open && !asked && backend == "system";
+    wantedInput = wantsOutput && !kDesc.isInstrument ? input : -1;
+  }
+
+  /**
+   * Look for an output while there is none. Polled on the slow tick.
+   *
+   * One that was playing and went away was replaced by the default; with
+   * nothing to replace it, and for a program started before anything was
+   * plugged in, that was the end: silent until somebody opened a menu.
+   * Every poll at first, then one in ten -- a machine with no sound at all
+   * should not spend its day being asked. Returns true once one plays.
+   */
+  bool serviceNoOutput() {
+    if (open || !wantsOutput || backend != "system") return false;
+    if (++looked_ > 10 && looked_ % 10 != 0) return false;
+    // Not startLiveAudio(), which says why each time. The device it had, by
+    // name, else the one remembered, else the default.
+    const int at = detail::findListedDevice(PlatformAudio::listDevices(), index, entry);
+    if (!startAudio(app, system, at, /*remember=*/false)) {
+      system.stop();
+      return false;
+    }
+    looked_ = 0;
+    wantsOutput = false;
+    index = app.outputDevice;
+    entry = detail::listedDevice(PlatformAudio::listDevices(), index);
+    name = system.deviceName();
+    open = true;
+    if (wantedInput >= 0 && !app.inputOpen && startLiveInput(app, wantedInput, sampleRate())) {
+      inputIndex = wantedInput;
+      inputEntry = detail::listedDevice(PlatformAudioInput::listDevices(), inputIndex);
+    }
+    wantedInput = -1;
+    return true;
+  }
+
   /** The names of what the program opened at start, before anything can
    *  have moved. */
   void learnNames() {
@@ -2102,7 +2160,8 @@ struct DeviceHub {
     const int reopen = detail::findListedDevice(PlatformAudio::listDevices(), index, entry);
     stopAll();
     if (!startLiveAudio(app, system, reopen, /*remember=*/false)) {
-      std::fprintf(stderr, "[sonore] no audio device could be opened; audio is stopped\n");
+      std::fprintf(stderr, "[sonore] no audio device could be opened; waiting for one\n");
+      wantsOutput = true;
       return true; // silent, and the picker says so
     }
     index = app.outputDevice;
@@ -2203,6 +2262,8 @@ struct DeviceHub {
       return true;
     }
     stopAll();
+    wantsOutput = false; // somebody has chosen, whatever comes of it
+    wantedInput = -1;
 
 #if defined(_WIN32)
     if (wantBackend == "asio") {
@@ -2298,6 +2359,7 @@ inline void pollDevices(Instance* inst, DeviceHub& hub, uint64_t& nextPollTick,
   if (hub.serviceDeviceLost()) pushDevices(inst, hub);
   if (tick < nextPollTick) return;
   nextPollTick = tick + everyTicks;
+  hub.serviceNoOutput(); // the lists below then say what it found
   // A crash, a power cut or a log-out costs half a minute of knobs, not all.
   if (std::chrono::steady_clock::now() >= hub.nextSave_) {
     hub.nextSave_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -2369,6 +2431,7 @@ inline std::string standaloneChromeScript() {
         "#sonore-host .p{display:none;position:absolute;right:0;bottom:36px;width:260px;padding:10px 12px;border-radius:10px;border:1px solid #3a4250;background:#151a21;box-shadow:0 12px 30px rgba(0,0,0,.5)}"
         "#sonore-host.open .p{display:block}"
         "#sonore-host label{display:block;margin:6px 0 2px;font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:#8a96a6}"
+        "#sonore-host{color-scheme:dark}"
         "#sonore-host select{width:100%;padding:4px 6px;border-radius:6px;border:1px solid #3a4250;background:#0d1014;color:#dce5ee;font-size:12px}"
         "#sonore-host .t{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12px;color:#dce5ee}"
         "#sonore-host .t input{margin:0}"
@@ -2974,7 +3037,7 @@ inline int runInteractive(App& app, const Options& opt) {
   hub.name = useAsio ? asioOut.driverName() : audio.deviceName();
   hub.open = audioOk;
   hub.inputIndex = app.inputOpen ? opt.inputDeviceIndex : -1;
-  hub.learnNames();
+  hub.begin(/*asked=*/opt.deviceIndex >= 0, opt.inputDeviceIndex);
   uint64_t uiTick = 0, nextDevicePoll = 0;
   attachPicker(inst, hub, uiTick, nextDevicePoll);
   if (openShell(inst, hub, hwnd, uiTick, nextDevicePoll)) {
@@ -3240,7 +3303,7 @@ inline int runInteractive(App& app, const Options& opt) {
   hub.name = audio.deviceName();
   hub.open = audioOk;
   hub.inputIndex = app.inputOpen ? opt.inputDeviceIndex : -1;
-  hub.learnNames();
+  hub.begin(/*asked=*/opt.deviceIndex >= 0, opt.inputDeviceIndex);
   uint64_t uiTick = 0, nextDevicePoll = 0;
 
 #if defined(SONORE_X11_HEADERS)
@@ -3439,7 +3502,7 @@ inline int runInteractive(App& app, const Options& opt) {
   hub.name = audio.deviceName();
   hub.open = audioOk;
   hub.inputIndex = app.inputOpen ? opt.inputDeviceIndex : -1;
-  hub.learnNames();
+  hub.begin(/*asked=*/opt.deviceIndex >= 0, opt.inputDeviceIndex);
   uint64_t uiTick = 0, nextDevicePoll = 0;
   attachPicker(inst, hub, uiTick, nextDevicePoll);
   if (openShell(inst, hub, content, uiTick, nextDevicePoll)) {

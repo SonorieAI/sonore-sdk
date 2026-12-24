@@ -1618,6 +1618,9 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
 inline std::string fallbackHtml(const PluginDescriptor& desc) {
   std::string html;
   html += "<!doctype html><html><head><meta charset='utf-8'><style>";
+  // GTK draws a menu in its own light colours unless a page says that it is a
+  // dark one: pale words on a pale ground.
+  html += ":root{color-scheme:dark}";
   html += "body{margin:0;background:#0d1014;color:#dce5ee;font:13px system-ui,sans-serif;"
           "display:flex;flex-direction:column;height:100vh}";
   html += "header{padding:14px 18px;border-bottom:1px solid #1e2733}";
