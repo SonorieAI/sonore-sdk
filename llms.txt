@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 291 headers, 861 public types.
+not have. 293 headers, 864 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -296,6 +296,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [component.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/component.h): Component: the tree, and the mouse
 - [component_builder.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/component_builder.h): ComponentBuilder: a component tree built from a data tree, and kept in step
 - [component_listeners.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/component_listeners.h): The hooks a component offers to things that are not it: listeners for its
+- [component_surface.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/component_surface.h): What a GPU surface over a component needs whatever draws into it: where the
 - [concertina.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/concertina.h): Stacked sections that open and close
 - [containers.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/containers.h): A list, a set of tabs, and a progress bar
 - [displays.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/displays.h): The screens, and which one something is on
@@ -323,6 +324,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [maths3d.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/maths3d.h): Three-dimensional vectors, 4x4 matrices, quaternions, and an arcball that
 - [menu_bar.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/menu_bar.h): A menu bar, and the same menus as a list for a narrow editor
 - [message_box.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/message_box.h): The operating system's own message boxes, for an application: a message,
+- [metal.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/metal.h): Metal in a native editor on macOS: a surface over a component that a
 - [midi_keyboard.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/midi_keyboard.h): An on-screen keyboard
 - [mouse_input.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/mouse_input.h): MouseInputSource: the mouse, every finger and the pen, as separate pointers
 - [movement_watcher.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/movement_watcher.h): ComponentMovementWatcher: told when a component moves on screen -- because it

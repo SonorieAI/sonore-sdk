@@ -230,6 +230,7 @@ Numerics
 
 ### New
 
+- `MetalContext` (`gfx/metal.h`): Metal over a component in a native editor on macOS. A `MetalRenderer` gets an open encoder each frame on a thread of the context's own, and the component's painting goes on top; with a depth buffer, multisampling, `newLibrary()` and `newTexture()`. On other platforms `attachTo` returns false and says so.
 - `TextEditor` and `TextArea` undo and redo what is typed into them, a word at a time: Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y, `undo()`, `redo()`, `canUndo()` and `canRedo()`. A field nobody has edited since its text was set leaves the keys to the editor or the host, as before.
 - Ctrl with Left, Right, Backspace or Delete moves or deletes by words in both. On a Mac that is Option's, and Command with an arrow goes to the ends of the line or the text; the code editor follows the same keys there.
 - After a double click a drag in a `TextArea` selects by words, and after a triple click by paragraphs.

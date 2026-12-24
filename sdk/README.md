@@ -140,7 +140,7 @@ sdk/
     analytics.h, audio_workgroup.h, unit_test.h, leak_detector.h
     gfx/              the native GUI: widgets, menus, toolbars, colour selector, code editor,
                       text areas with bidi and complex-script shaping, JPEG/GIF/PNG/SVG,
-                      desktop windows and message boxes, OpenGL, video, accessibility
+                      desktop windows and message boxes, OpenGL, Metal, video, accessibility
   third_party/clap/   the CLAP headers (MIT, vendored)
   third_party/vst3/   Steinberg's C ABI header (BSD-3, vendored)
   third_party/lv2/    the LV2 headers (ISC, vendored)

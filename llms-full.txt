@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 291 headers, 861 public types.
+not have. 293 headers, 864 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -790,6 +790,14 @@ The hooks a component offers to things that are not it: listeners for its
 
 ComponentListener, MouseListener, CachedComponentImage, TextDragAndDropTarget, ComponentPaintObserver
 
+### component_surface.h
+
+What a GPU surface over a component needs whatever draws into it: where the
+
+`sdk/include/sonore/gfx/component_surface.h`
+
+(no public types)
+
 ### concertina.h
 
 Stacked sections that open and close
@@ -1005,6 +1013,14 @@ The operating system's own message boxes, for an application: a message,
 `sdk/include/sonore/gfx/message_box.h`
 
 MessageBoxOptions, ScopedMessageBox, NativeMessageBox
+
+### metal.h
+
+Metal in a native editor on macOS: a surface over a component that a
+
+`sdk/include/sonore/gfx/metal.h`
+
+MetalFrame, MetalRenderer, MetalContext
 
 ### midi_keyboard.h
 

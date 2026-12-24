@@ -315,13 +315,6 @@ struct SavedDrawState {
 
 /** Whether every pixel of a premultiplied image is fully transparent -- an
  *  image there is no point compositing at all. */
-inline bool isFullyTransparent(const Bitmap& b) {
-  const uint8_t* p = b.data();
-  for (size_t i = 3, n = b.sizeInBytes(); i < n; i += 4)
-    if (p[i] != 0) return false;
-  return true;
-}
-
 } // namespace gldetail
 
 /**
@@ -549,11 +542,7 @@ public:
     component_ = nullptr;
     surfaceGone_ = false;
     functions_ = OpenGLFunctions();
-    std::lock_guard<std::mutex> lock(imageLock_);
-    pendingImage_ = Bitmap();
-    imagePending_ = false;
-    staging_ = Bitmap();
-    lastPainted_ = Bitmap();
+    painted_.clear();
     uploadImage_ = Bitmap();
   }
 
@@ -786,65 +775,27 @@ private:
 
   // ── Following the component ──────────────────────────────────────────────
 
-  static int roundToInt(float v) { return (int) std::floor(v + 0.5f); }
-
   void followComponent() {
     if (!component_ || !surface_) return;
-    Component* root = component_->root();
-    const float s = surface_->scaleFor(*root);
-    const Point origin = component_->localToRoot({0.0f, 0.0f});
-    const Rect r(origin.x, origin.y, component_->bounds().w, component_->bounds().h);
-    // The visible part: the component's rectangle cut down by every ancestor,
-    // since a component scrolled half out of a viewport is drawn clipped by
-    // the software painter and the GL surface must agree.
-    Rect visible = r;
-    for (Component* p = component_->parent(); p != nullptr; p = p->parent()) {
-      const Point o = p->localToRoot({0.0f, 0.0f});
-      visible = visible.intersection(Rect(o.x, o.y, p->bounds().w, p->bounds().h));
-    }
-    const bool showing = component_->isShowing() && !r.isEmpty() && !visible.isEmpty();
-
-    // Edges rounded, not origin-and-size: a component at 10.4 with width 20.4
-    // ends at 30.8, and rounding the width separately would leave the surface
-    // a pixel short of where the software painter stopped.
-    const int left = roundToInt(r.x * s), top = roundToInt(r.y * s);
-    const int deviceW = roundToInt(r.right() * s) - left;
-    const int deviceH = roundToInt(r.bottom() * s) - top;
-
-    gldetail::SurfaceBounds b;
+    const float s = surface_->scaleFor(*component_->root());
 #if defined(__APPLE__)
-    // Points: AppKit positions subviews in the same units the tree is in.
-    b.x = roundToInt(r.x);
-    b.y = roundToInt(r.y);
-    b.w = roundToInt(r.right()) - b.x;
-    b.h = roundToInt(r.bottom()) - b.y;
-    const float perUnit = 1.0f;
+    const bool inPoints = true; // as AppKit positions subviews
 #else
-    b.x = left;
-    b.y = top;
-    b.w = deviceW;
-    b.h = deviceH;
-    const float perUnit = s;
+    const bool inPoints = false;
 #endif
-    if (showing && (visible.x != r.x || visible.y != r.y || visible.w != r.w || visible.h != r.h)) {
-      b.clipped = true;
-      const int cl = roundToInt(visible.x * perUnit) - b.x, ct = roundToInt(visible.y * perUnit) - b.y;
-      b.clip = PixelRect(cl, ct, roundToInt(visible.right() * perUnit) - b.x - cl,
-                         roundToInt(visible.bottom() * perUnit) - b.y - ct);
-    }
-    b.visible = showing;
-    surface_->setBounds(b);
-
-    const bool changed = deviceW != deviceWidth_ || deviceH != deviceHeight_ ||
+    const surfacedetail::Placement p = surfacedetail::placementOf(*component_, s, inPoints);
+    surface_->setBounds(p.bounds);
+    const bool showing = p.bounds.visible;
+    const bool changed = p.deviceWidth != deviceWidth_ || p.deviceHeight != deviceHeight_ ||
                          showing != visible_ || s != scale_;
     scale_ = s;
-    logicalWidth_ = r.w;
-    logicalHeight_ = r.h;
-    deviceWidth_ = deviceW;
-    deviceHeight_ = deviceH;
+    logicalWidth_ = p.logicalWidth;
+    logicalHeight_ = p.logicalHeight;
+    deviceWidth_ = p.deviceWidth;
+    deviceHeight_ = p.deviceHeight;
     visible_ = showing;
     if (changed) {
-      lastComponentPaint_ = std::chrono::steady_clock::time_point();
+      painted_.paintSoon();
       triggerRepaint();
     }
   }
@@ -853,46 +804,12 @@ private:
 
   void paintComponentImageIfDue() {
     if (!componentPainting_ || !component_ || !visible_) return;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - lastComponentPaint_ < std::chrono::milliseconds(30)) return;
-    lastComponentPaint_ = now;
-    const int w = deviceWidth_, h = deviceHeight_;
-    if (w <= 0 || h <= 0) return;
-    if (staging_.width() != w || staging_.height() != h)
-      staging_.resize(w, h);
-    else
-      std::memset(staging_.data(), 0, staging_.sizeInBytes());
-    {
-      Graphics g(staging_);
-      g.addTransform(Transform::scaling(scale_, scale_));
-      component_->paintTree(g);
-    }
-    if (staging_.width() == lastPainted_.width() && staging_.height() == lastPainted_.height() &&
-        std::memcmp(staging_.data(), lastPainted_.data(), staging_.sizeInBytes()) == 0)
-      return;
-    std::swap(staging_, lastPainted_);
-    {
-      std::lock_guard<std::mutex> lock(imageLock_);
-      pendingImage_ = lastPainted_;
-      pendingImageEmpty_ = gldetail::isFullyTransparent(lastPainted_);
-      imagePending_ = true;
-    }
-    triggerRepaint();
+    if (painted_.paintIfDue(*component_, deviceWidth_, deviceHeight_, scale_)) triggerRepaint();
   }
 
   /** GL thread: the newest painted image, into the component texture. */
   void uploadPendingComponentImage() {
-    bool fresh = false;
-    {
-      std::lock_guard<std::mutex> lock(imageLock_);
-      if (imagePending_) {
-        std::swap(uploadImage_, pendingImage_);
-        componentImageEmpty_ = pendingImageEmpty_;
-        imagePending_ = false;
-        fresh = true;
-      }
-    }
-    if (!fresh || uploadImage_.isEmpty()) return;
+    if (!painted_.take(uploadImage_, componentImageEmpty_) || uploadImage_.isEmpty()) return;
     const OpenGLFunctions& gl = functions_;
     GLint previous = 0;
     gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
@@ -1161,10 +1078,8 @@ private:
   gldetail::TextureQuad quad_;
 
   // The component image: painted on the message thread, uploaded on the GL one
-  std::chrono::steady_clock::time_point lastComponentPaint_;
-  Bitmap staging_, lastPainted_, pendingImage_, uploadImage_;
-  std::mutex imageLock_;
-  bool imagePending_ = false, pendingImageEmpty_ = true;
+  surfacedetail::PaintedComponent painted_;
+  Bitmap uploadImage_;
   bool componentImageEmpty_ = true;
   GLuint componentTexture_ = 0;
   int componentTextureWidth_ = 0, componentTextureHeight_ = 0;

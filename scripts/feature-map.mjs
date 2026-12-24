@@ -4374,6 +4374,17 @@ const MAP = [
    "      Tested on Windows: a custom shader's ramp read back pixel by pixel, a GPU image " +
    "painted with Graphics, an OpenGLAppComponent initialised and shut down exactly once",
    "class OpenGLGraphicsContextCustomShader"],
+  ["opengl", "MetalContext / MetalRenderer / MetalFrame",
+   "gfx/metal.h, macOS: a CAMetalLayer over a component in a native editor, with a render " +
+   "thread of its own. A renderer gets a frame with the command buffer and an open, cleared " +
+   "encoder; the component's painting goes over it. Depth buffer, multisampling, vsync, " +
+   "newLibrary() from source, newTexture() from a Bitmap, and a slot per frame in flight whose " +
+   "last use the GPU has finished. It follows the component's position, size, clip and " +
+   "visibility, and closes the renderer when the host closes the window first.\n" +
+   "      RUN on macOS (sdk/tests/metal_test.cpp, Intel): pixels read back from the drawable " +
+   "and from the window server, and 120 opens and closes with memory flat. Elsewhere attachTo " +
+   "returns false with the reason; OpenGLContext is the one for every platform",
+   "class MetalContext"],
   ["opengl", "Matrix3D / Quaternion / Vector3D / Draggable3DOrientation",
    "gfx/maths3d.h, no GL needed. Vector3D (dot, cross, and the reference's * and ^), " +
    "Matrix3D column-major with frustum, perspective, orthographic, lookAt, axis-angle and " +

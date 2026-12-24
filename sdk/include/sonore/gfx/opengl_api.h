@@ -62,6 +62,7 @@
 #include <vector>
 
 #include "component.h"
+#include "component_surface.h"
 #include "geometry.h"
 
 #if defined(_WIN32)
@@ -850,23 +851,7 @@ struct SurfaceRequest {
   std::function<void(const std::function<void()>&)> withShareReleased;
 };
 
-/** Where the surface goes, in the units the platform positions children in:
- *  device pixels on Windows and X11, points on macOS. */
-struct SurfaceBounds {
-  int x = 0, y = 0, w = 0, h = 0;
-  bool visible = false;
-  /** The visible part, in the surface's OWN coordinates, when an ancestor
-   *  clips it -- a GL view scrolled half out of a viewport. Empty = whole. */
-  PixelRect clip;
-  bool clipped = false;
-
-  bool operator==(const SurfaceBounds& o) const {
-    return x == o.x && y == o.y && w == o.w && h == o.h && visible == o.visible &&
-           clipped == o.clipped && clip.x == o.clip.x && clip.y == o.clip.y &&
-           clip.w == o.clip.w && clip.h == o.clip.h;
-  }
-  bool operator!=(const SurfaceBounds& o) const { return !(*this == o); }
-};
+using SurfaceBounds = surfacedetail::SurfaceBounds;
 
 #if defined(_WIN32)
 // ═══ Windows: WGL ═══════════════════════════════════════════════════════════
