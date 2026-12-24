@@ -1420,6 +1420,7 @@ private:
       std::snprintf(name, sizeof(name), "SonoreTopLevelWindow_%llx",
                     (unsigned long long) (uintptr_t) (void*) &frameWindowCanBecomeKey);
       if (Class existing = objc_getClass(name)) return existing;
+      apple::stayLoaded((const void*) &frameWindowCanBecomeKey); // its methods are our code
       Class c = objc_allocateClassPair((Class) cocoa::cls("NSWindow"), name, 0);
       if (!c) return (Class) objc_getClass(name);
       class_addMethod(c, sel_registerName("canBecomeKeyWindow"), (IMP) frameWindowCanBecomeKey, "c@:");
@@ -1437,6 +1438,7 @@ private:
       std::snprintf(name, sizeof(name), "SonoreTopLevelDelegate_%llx",
                     (unsigned long long) (uintptr_t) (void*) &frameDelegateResized);
       if (Class existing = objc_getClass(name)) return existing;
+      apple::stayLoaded((const void*) &frameDelegateResized); // its methods are our code
       Class c = objc_allocateClassPair((Class) cocoa::cls("NSObject"), name, 0);
       if (!c) return (Class) objc_getClass(name);
       class_addIvar(c, "sonoreFrame", sizeof(void*), 3, "^v");

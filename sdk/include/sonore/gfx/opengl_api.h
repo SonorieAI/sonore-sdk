@@ -1499,6 +1499,7 @@ inline Class registeredGLViewClass() {
     std::snprintf(name, sizeof(name), "SonoreGLView_%llx",
                   (unsigned long long) (uintptr_t) (void*) &sonoreGLViewIsFlipped);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &sonoreGLViewIsFlipped); // its methods are our code
     Class c = objc_allocateClassPair((Class) cocoa::cls("NSView"), name, 0);
     if (!c) return (Class) objc_getClass(name);
     class_addIvar(c, "sonoreGLSurface", sizeof(void*), 3, "^v");

@@ -89,6 +89,7 @@
 #include <utility>
 #include <vector>
 
+#include "apple_platform.h"
 #include "file_types.h"
 #include "streams.h"
 
@@ -3190,6 +3191,7 @@ inline Class nsDelegateClass() {
     std::snprintf(name, sizeof(name), "SonoreURLSessionDelegate_%llx",
                   (unsigned long long) (uintptr_t) (void*) &nsDidReceiveData);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &nsDidReceiveData); // its methods are our code
     Class c = objc_allocateClassPair((Class) nsClass("NSObject"), name, 0);
     if (!c) return (Class) objc_getClass(name);
     class_addIvar(c, "sonoreState", sizeof(void*), (uint8_t) (sizeof(void*) == 8 ? 3 : 2), "^v");

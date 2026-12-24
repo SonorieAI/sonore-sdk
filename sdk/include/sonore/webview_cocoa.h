@@ -40,6 +40,7 @@
 #include <string>
 #include <utility>
 
+#include "apple_platform.h"
 #include "gui.h"
 
 namespace sonore {
@@ -99,6 +100,7 @@ inline Class messageHandlerClass() {
   static Class klass = [] {
     char name[96];
     uniqueClassName("SonoreScriptHandler", (void*) &handleScriptMessage, name, sizeof(name));
+    apple::stayLoaded((const void*) &handleScriptMessage); // its methods are our code
     Class c = objc_allocateClassPair((Class) cls("NSObject"), name, 0);
     if (!c) return (Class) objc_getClass(name); // already registered by this image
     class_addMethod(c, sel_registerName("userContentController:didReceiveScriptMessage:"),

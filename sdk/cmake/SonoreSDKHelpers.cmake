@@ -381,6 +381,14 @@ function(sonore_add_au TARGET)
     "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio"
     "-framework CoreFoundation" "-framework CoreMIDI")
   target_compile_definitions(${TARGET} PRIVATE SONORE_BUILD_AU=1)
+  # The class that makes the view, compiled in so that a host can find it in
+  # the bundle. Named for this plugin and this version, because every plugin in
+  # a DAW shares one set of names.
+  string(MAKE_C_IDENTIFIER
+    "SonoreAUView_${TARGET}_${ARG_MANUFACTURER}_${ARG_SUBTYPE}_${ARG_VERSION}" _view_class)
+  target_sources(${TARGET} PRIVATE "${SONORE_SDK_DIR}/cmake/au_view_factory.mm")
+  target_compile_definitions(${TARGET} PRIVATE SONORE_AU_VIEW_CLASS=${_view_class})
+  target_link_libraries(${TARGET} PRIVATE "-framework Cocoa")
   set_target_properties(${TARGET} PROPERTIES
     BUNDLE TRUE
     BUNDLE_EXTENSION "component"

@@ -1154,6 +1154,24 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       target_include_directories(au_transport_test PRIVATE
         "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
       add_test(NAME au_transport COMMAND au_transport_test)
+      # The built plugins' editors, opened the way a DAW opens them and by
+      # Apple's own hosting, and the units from three threads at once.
+      add_executable(mac_editor_test tests/mac_editor_test.cpp)
+      target_link_libraries(mac_editor_test PRIVATE sonore_sdk "-framework AudioToolbox" "-framework CoreFoundation" objc)
+      target_include_directories(mac_editor_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_dependencies(mac_editor_test SonoreSynth SonoreSynthVST3 SonoreSynthAU
+        SonoreSaturator SonoreSaturatorVST3 SonoreSaturatorAU)
+      add_test(NAME mac_editors COMMAND mac_editor_test "${SONORE_PLUGIN_DIR}")
+      add_executable(mac_threads_test tests/mac_threads_test.cpp)
+      target_link_libraries(mac_threads_test PRIVATE sonore_sdk "-framework AudioToolbox" "-framework CoreFoundation")
+      add_dependencies(mac_threads_test SonoreSynthAU SonoreSaturatorAU)
+      add_test(NAME mac_threads COMMAND mac_threads_test "${SONORE_PLUGIN_DIR}")
+      # The default device, opened and run: silence, in real time.
+      add_executable(core_audio_test tests/core_audio_test.cpp)
+      target_link_libraries(core_audio_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio" "-framework CoreFoundation")
+      add_test(NAME core_audio COMMAND core_audio_test)
       # And its sidechain and extra outputs.
       add_executable(au_side_bus_test tests/host_side_bus_test.cpp)
       target_compile_definitions(au_side_bus_test PRIVATE SONORE_BUILD_AU)

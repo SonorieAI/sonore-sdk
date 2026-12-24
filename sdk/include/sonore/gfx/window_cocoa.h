@@ -86,6 +86,7 @@
 #include <string>
 #include <vector>
 
+#include "../apple_platform.h"
 #include "accessibility_mac.h"
 #include "backing.h"
 #include "clipboard.h"
@@ -1918,6 +1919,7 @@ inline Class NativeWindowCocoa::registeredMenuWindowClass() {
     std::snprintf(name, sizeof(name), "SonoreMenuWindow_%llx",
                   (unsigned long long) (uintptr_t) (void*) &sonoreMenuWindowCanBecomeKey);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &sonoreMenuWindowCanBecomeKey); // its methods are our code
     Class c = objc_allocateClassPair((Class) cocoa::cls("NSWindow"), name, 0);
     if (!c) return (Class) objc_getClass(name);
     class_addMethod(c, sel_registerName("canBecomeKeyWindow"), (IMP) sonoreMenuWindowCanBecomeKey,
@@ -1941,6 +1943,7 @@ inline Class NativeWindowCocoa::registeredViewClass() {
     std::snprintf(name, sizeof(name), "SonoreNativeView_%llx",
                   (unsigned long long) (uintptr_t) (void*) &sonoreViewIsFlipped);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &sonoreViewIsFlipped); // its methods are our code
     Class c = objc_allocateClassPair((Class) cocoa::cls("NSView"), name, 0);
     if (!c) return (Class) objc_getClass(name);
 

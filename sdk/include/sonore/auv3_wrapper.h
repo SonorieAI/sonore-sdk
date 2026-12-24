@@ -1596,6 +1596,7 @@ inline Class audioUnitClass() {
     char name[96];
     cocoa::uniqueClassName("SonoreAUv3Unit", (void*) &auInit, name, sizeof(name));
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &auInit); // its methods are our code
     Class c = objc_allocateClassPair(base, name, 0);
     if (!c) return (Class) nullptr;
     class_addIvar(c, kUnitIvar, sizeof(void*), (uint8_t) (sizeof(void*) == 8 ? 3 : 2), "^v");

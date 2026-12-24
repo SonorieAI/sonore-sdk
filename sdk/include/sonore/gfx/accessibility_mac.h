@@ -63,6 +63,7 @@
 #include <string>
 #include <vector>
 
+#include "../apple_platform.h"
 #include "accessibility.h"
 
 // Method type encodings. BOOL is `bool` ("B") on arm64 and `signed char` ("c")
@@ -698,6 +699,7 @@ inline Class elementClass() {
     std::snprintf(name, sizeof(name), "SonoreAXElement_%llx",
                   (unsigned long long) (uintptr_t) (void*) &axRole);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &axRole); // its methods are our code
     Class c = objc_allocateClassPair(base, name, 0);
     if (!c) return objc_getClass(name);
     class_addIvar(c, "sonoreAxRoot", sizeof(void*), 3, "^v");

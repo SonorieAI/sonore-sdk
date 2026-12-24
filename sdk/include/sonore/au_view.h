@@ -153,11 +153,16 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
       return;
     }
     case BridgeMessage::Kind::ChooseFile: {
-      // The dialog exists on every platform except the one this file is for.
-      // file_dialog.h declares a Cocoa backend and does not yet define it --
-      // there is no macOS in this loop to write it against, the same reason
-      // the AU wrapper itself is unverified. A page asking for a file here
-      // gets nothing rather than a wrong answer.
+      const std::string path = FileDialog::byMode(message.mode, unit->shared.webview.nativeWindow());
+      clapwrap::sendFile(unit->shared.dsp, message.purpose.c_str(), path.c_str());
+      unit->shared.uiStateDirty = true;
+      // It moved no parameter, so the host is told that there is something to
+      // save. An answer of no path is somebody who changed their mind.
+      if (!path.empty()) {
+        unit->stateDirtyPending.store(true, std::memory_order_release);
+        notifyHostOfChanges(unit);
+      }
+      unit->shared.webview.eval(fileAnswerScript(message.purpose, path));
       return;
     }
     case BridgeMessage::Kind::ContextMenu: {
@@ -283,6 +288,7 @@ inline Class registerViewFactory() {
   static Class klass = [] {
     const char* name = auViewFactoryClassName(); // the same string the property returns
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &viewForAudioUnit); // its methods are our code
     Class c = objc_allocateClassPair((Class) cocoa::cls("NSObject"), name, 0);
     if (!c) return (Class) nullptr;
     // Signature: id (id self, SEL _cmd, void* au, NSSize size)
@@ -300,7 +306,12 @@ inline Class registerViewFactory() {
 /** Registered from a static initialiser, so the class exists before any host
  *  can ask for it: a lazily-registered class loses the race with a fast host. */
 struct ViewFactoryRegistrar {
-  ViewFactoryRegistrar() { registerViewFactory(); }
+  ViewFactoryRegistrar() {
+    registerViewFactory();
+    viewMaker() = [](void* audioUnit, double width, double height) -> void* {
+      return (void*) viewForAudioUnit(nullptr, nullptr, audioUnit, cocoa::CGSizeStruct{width, height});
+    };
+  }
 };
 static ViewFactoryRegistrar g_sonoreViewFactoryRegistrar;
 

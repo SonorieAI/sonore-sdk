@@ -188,6 +188,7 @@ inline Class nsViewParentClass() {
     std::snprintf(name, sizeof(name), "SonoreNSViewParent_%llx",
                   (unsigned long long) (uintptr_t) (void*) &nsViewParentIsFlipped);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &nsViewParentIsFlipped); // its methods are our code
     Class c = objc_allocateClassPair((Class) cocoa::cls("NSView"), name, 0);
     if (!c) return (Class) objc_getClass(name);
     class_addIvar(c, "sonoreOwner", sizeof(void*), 3, "^v");

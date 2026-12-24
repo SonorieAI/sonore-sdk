@@ -495,6 +495,21 @@ inline const char* auViewFactoryClassName() {
   return name;
 }
 
+/** What makes the view: au_view.h, when the plugin includes it. */
+using ViewMaker = void* (*)(void* audioUnit, double width, double height);
+inline ViewMaker& viewMaker() {
+  static ViewMaker maker = nullptr;
+  return maker;
+}
+
+/** The class cmake/au_view_factory.mm compiled in, which a host can find in the
+ *  bundle as well as by name. Null in a plugin built without sonore_add_au(),
+ *  and then the one au_view.h registers is the best there is. */
+inline const char*& compiledViewClass() {
+  static const char* name = nullptr;
+  return name;
+}
+
 // ── Properties ───────────────────────────────────────────────────────────────
 
 inline void fillStreamFormat(AudioStreamBasicDescription* format, double sampleRate,
@@ -665,6 +680,7 @@ inline OSStatus getPropertyInfo(void* self, AudioUnitPropertyID property, AudioU
       break;
     case kAudioUnitProperty_CocoaUI:
       if (!globalOnly(scope, element)) return kAudioUnitErr_InvalidScope;
+      if (!viewMaker()) return kAudioUnitErr_InvalidProperty; // no view is no answer
       size = sizeof(AudioUnitCocoaViewInfo);
       break;
     case kRenderContextObserver:
@@ -1061,8 +1077,9 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       return noErr;
 
     case kAudioUnitProperty_CocoaUI: {
-      // The editor is an NSView factory class registered at runtime by
-      // au_view.h; naming it here is what makes a host open our webview.
+      // The editor's factory class, compiled in by sonore_add_au() or
+      // registered at runtime by au_view.h; naming it here is what makes a
+      // host open our editor.
       // The bundle URL must be REAL (hosts CFRetain and resolve it, and a
       // null crashes them), so it is recovered from this module's own path:
       // .../Foo.component/Contents/MacOS/Foo, three levels above the binary.
@@ -1080,7 +1097,8 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       auto* info = (AudioUnitCocoaViewInfo*) outData;
       info->mCocoaAUViewBundleLocation = url; // the host releases it
       info->mCocoaAUViewClass[0] =
-          CFStringCreateWithCString(nullptr, auViewFactoryClassName(), kCFStringEncodingUTF8);
+          CFStringCreateWithCString(nullptr, compiledViewClass() ? compiledViewClass() : auViewFactoryClassName(),
+                                    kCFStringEncodingUTF8);
       return noErr;
     }
 
@@ -2114,6 +2132,16 @@ inline AudioComponentMethod componentLookup(SInt16 selector) {
 
 } // namespace au
 } // namespace sonore
+
+// For cmake/au_view_factory.mm, which is compiled without these headers.
+extern "C" __attribute__((visibility("hidden"))) void sonoreAuCompiledViewIs(const char* name) {
+  sonore::au::compiledViewClass() = name;
+}
+extern "C" __attribute__((visibility("hidden"))) void* sonoreAuMakeView(void* audioUnit, double width,
+                                                                        double height) {
+  const sonore::au::ViewMaker make = sonore::au::viewMaker();
+  return make ? make(audioUnit, width, height) : nullptr;
+}
 
 /** The factory the bundle's Info.plist names. One per product. */
 extern "C" __attribute__((visibility("default"))) AudioComponentPlugInInterface*
