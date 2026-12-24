@@ -975,11 +975,22 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE componentGetRoutingInfo(
   return Steinberg_kResultFalse;
 }
 
-static Steinberg_tresult SMTG_STDMETHODCALLTYPE componentActivateBus(void*,
-                                                                     Steinberg_Vst_MediaType,
-                                                                     Steinberg_Vst_BusDirection,
-                                                                     Steinberg_int32,
-                                                                     Steinberg_TBool) {
+/** Which buses the host uses, for ctx.sidechainActive and ctx.isAuxActive().
+ *  The answer was dropped, so a compressor never heard that nothing was
+ *  plugged into its key. One the host never mentions counts as in use. */
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE componentActivateBus(void* self,
+                                                                     Steinberg_Vst_MediaType type,
+                                                                     Steinberg_Vst_BusDirection dir,
+                                                                     Steinberg_int32 index,
+                                                                     Steinberg_TBool state) {
+  if (type != Steinberg_Vst_MediaTypes_kAudio || index < 0 ||
+      (uint32_t) index > clapwrap::kMaxAuxOutputs)
+    return Steinberg_kResultOk;
+  Plugin* plugin = ownerOfComponent(self);
+  if (dir == Steinberg_Vst_BusDirections_kInput)
+    plugin->shared.inputPortActive[(uint32_t) index] = state != 0;
+  else
+    plugin->shared.outputPortActive[(uint32_t) index] = state != 0;
   return Steinberg_kResultOk;
 }
 
@@ -1714,8 +1725,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
                                     plugin->shared.midiOut,
                                     numRoles64 ? roles64 : nullptr,
                                     &plugin->shared.expression,
-                                    nullptr, // VST3 has no per-port activation
-                                    true,
+                                    &plugin->shared.outputPortActive.flags[1],
+                                    plugin->shared.inputPortActive[1],
                                     plugin->shared.offline,
                                     &plugin->shared.noteIdsIn,
                                     nullptr, // no event for a note's end
@@ -1831,8 +1842,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
                      plugin->shared.midiOut,
                      numRoles ? roles : nullptr,
                      &plugin->shared.expression,
-                     nullptr, // VST3 has no per-port activation; every bus is live
-                     true,
+                     &plugin->shared.outputPortActive.flags[1],
+                     plugin->shared.inputPortActive[1],
                      plugin->shared.offline,
                      &plugin->shared.noteIdsIn,
                      nullptr, // no event for a note's end

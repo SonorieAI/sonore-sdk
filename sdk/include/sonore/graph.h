@@ -35,7 +35,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <vector>
 
@@ -129,16 +128,34 @@ public:
    *  Refused if it would close a cycle. A graph that ate its own tail would
    *  either hang or, worse, produce whatever the previous block left in the
    *  buffers -- feedback nobody asked for and nobody can find. */
-  bool connect(NodeId from, NodeId to) {
+  bool connect(NodeId from, NodeId to) { return connect(from, 0, to, 0); }
+
+  /** The same between any two buses, numbered as HostedPlugin::buses() has
+   *  them: input bus 1 of a compressor is, as a rule, its sidechain.
+   *
+   *  The plugins hear at the next prepare() that these are in use. What
+   *  reaches a sidechain is lined up with what reaches the main input, as any
+   *  two branches are. Refused also when there is no such bus; kInput and
+   *  kOutput have the main one only. */
+  bool connect(NodeId from, uint32_t fromBus, NodeId to, uint32_t toBus) {
     if (!endpointOrNode(from) || !endpointOrNode(to)) return false;
     if (from == to) return false;
     if (to == kInput || from == kOutput) return false; // the endpoints have a direction
     if (wouldCycle(from, to)) return false;
 
-    std::vector<NodeId>& sources = (to == kOutput) ? outputSources_ : nodes_[(size_t) to].sources;
-    for (NodeId existing : sources)
-      if (existing == from) return true; // already there; connecting twice is not an error
-    sources.push_back(from);
+    // Bus 0 is not asked about: a plugin without so much as an input may be
+    // connected to, and hears nothing.
+    if (fromBus > 0 && (!valid(from) || !node(from)->setBusActive(false, fromBus, true))) return false;
+    if (toBus > 0 && (!valid(to) || !node(to)->setBusActive(true, toBus, true))) return false;
+
+    std::vector<Edge>& sources = (to == kOutput) ? outputSources_ : nodes_[(size_t) to].sources;
+    for (const Edge& e : sources) // already there; connecting twice is not an error
+      if (e.from == from && e.fromBus == fromBus && e.toBus == toBus) return true;
+    Edge edge;
+    edge.from = from;
+    edge.fromBus = fromBus;
+    edge.toBus = toBus;
+    sources.push_back(std::move(edge));
     prepared_ = false;
     return true;
   }
@@ -212,9 +229,14 @@ public:
    *  as HostedPlugin::reset() asks. */
   void reset() {
     for (Node& n : nodes_) n.plugin->reset();
-    for (auto& line : delays_)
-      for (auto& channel : line.buffer) std::fill(channel.begin(), channel.end(), 0.0f);
-    for (auto& line : delays_) line.write = 0;
+    const auto clear = [](std::vector<Edge>& edges) {
+      for (Edge& e : edges) {
+        for (auto& channel : e.held) std::fill(channel.begin(), channel.end(), 0.0f);
+        e.write = 0;
+      }
+    };
+    for (Node& n : nodes_) clear(n.sources);
+    clear(outputSources_);
   }
 
   /**
@@ -310,7 +332,13 @@ private:
       for (uint32_t c = 0; c < channels_; ++c) pointers[c] = channelOf(n.buffer, c);
       // Straight into the node's own buffer, which no source of its own can
       // be: it was gathered into the mix buffer and copied across.
-      gather(n.sources, n.sourceDelays, pointers, frames);
+      gather(n.sources, 0, pointers, frames);
+      for (const uint32_t bus : n.sideInputs) {
+        float* side[8];
+        for (uint32_t c = 0; c < channels_; ++c) side[c] = channelOf(mixBuffer_, c);
+        gather(n.sources, bus, side, frames);
+        n.plugin->feedBus(bus, AudioBlock<float>(side, channels_, frames));
+      }
 
       // Notes: from upstream nodes where they were wired, and from the caller
       // where they were not. A node wired to a note source must NOT also hear
@@ -341,11 +369,12 @@ private:
       }
       AudioBlock<float> block(pointers, channels_, frames);
       n.plugin->process(block, notes);
+      for (SideOutput& side : n.sideOutputs) keep(n.plugin->busOutput(side.bus), side, frames);
     }
 
     float* summed[8];
     for (uint32_t c = 0; c < channels_; ++c) summed[c] = channelOf(mixBuffer_, c);
-    gather(outputSources_, outputSourceDelays_, summed, frames);
+    gather(outputSources_, 0, summed, frames);
     for (uint32_t c = 0; c < ioChannels; ++c) {
       float* dst = io.getChannelPointer(c);
       if (c < channels_) std::memcpy(dst, summed[c], frames * sizeof(float));
@@ -353,17 +382,33 @@ private:
     }
   }
 
+  /** Where some audio comes from and which bus it goes to, with the delay that
+   *  lines it up. The delay is the edge's own: two readers of one line would
+   *  each move its cursor. Sized at prepare(), never reallocated. */
+  struct Edge {
+    NodeId from = kInvalid;             ///< A node, or kInput.
+    uint32_t fromBus = 0, toBus = 0;    ///< The output it leaves and the input it reaches.
+    uint32_t samples = 0;               ///< How long it is held back.
+    uint32_t write = 0;                 ///< Where the next sample goes in each ring.
+    std::vector<std::vector<float>> held; ///< One ring per channel.
+    const std::vector<float>* source = nullptr; ///< The buffer it reads, as allocate() found it.
+  };
+
+  /** What one of a node's other outputs put out, at the graph's width. */
+  struct SideOutput {
+    uint32_t bus = 0;
+    std::vector<float> buffer;
+  };
+
   /** One plugin in the graph and its edges: the plugin it owns, the nodes
    *  that feed it audio and notes, its delay-compensation figures in samples,
    *  and its own output buffer, sized at prepare() so process() allocates
    *  nothing. Private: callers reach a node through its NodeId. */
   struct Node {
     std::unique_ptr<HostedPlugin> plugin; ///< The plugin, owned here.
-    std::vector<NodeId> sources;          ///< The nodes, or kInput, whose audio is summed into it.
-    /** Each source's alignment delay, as an index into delays_, or -1 for
-     *  none. Worked out in allocate(), beside the lines themselves: process()
-     *  looked every edge up in edgeIndex_, a map, per source per block. */
-    std::vector<int> sourceDelays;
+    std::vector<Edge> sources;            ///< The audio that is summed into its inputs.
+    std::vector<uint32_t> sideInputs;     ///< The inputs besides the main one that have any.
+    std::vector<SideOutput> sideOutputs;  ///< The outputs besides the main one that are read.
     /** Nodes whose emitted notes feed this one. Empty means "whatever the
      *  caller passed to process()", which is what a plain effect rack wants. */
     std::vector<NodeId> midiSources;
@@ -377,15 +422,6 @@ private:
     uint32_t latencyOut = 0; ///< ...and its output, after the plugin's own delay.
     uint32_t ownLatency = 0; ///< The plugin's own, as aligned for at prepare().
     std::vector<float> buffer; ///< Its channels, maxBlock samples each, end to end.
-  };
-
-  /** One edge's alignment delay. Sized at prepare, never reallocated. */
-  struct DelayLine {
-    NodeId from = kInvalid; ///< The edge's source.
-    NodeId to = kInvalid;   ///< Its destination, or kOutput.
-    uint32_t samples = 0;   ///< The delay, in samples.
-    uint32_t write = 0;     ///< Where the next sample goes in each channel's ring.
-    std::vector<std::vector<float>> buffer; ///< One ring per channel.
   };
 
   bool valid(NodeId id) const { return id >= 0 && (size_t) id < nodes_.size(); }
@@ -407,18 +443,9 @@ private:
       if (id == to) return true;
       if (!valid(id) || seen[(size_t) id]) continue;
       seen[(size_t) id] = 1;
-      for (NodeId s : nodes_[(size_t) id].sources) stack.push_back(s);
+      for (const Edge& e : nodes_[(size_t) id].sources) stack.push_back(e.from);
       for (NodeId s : nodes_[(size_t) id].midiSources) stack.push_back(s);
     }
-    return false;
-  }
-
-  /** Every incoming edge of a node, audio and MIDI alike. */
-  static bool dependsOn(const Node& n, NodeId source) {
-    for (NodeId s : n.sources)
-      if (s == source) return true;
-    for (NodeId s : n.midiSources)
-      if (s == source) return true;
     return false;
   }
 
@@ -437,8 +464,8 @@ private:
     // samples go.
     std::vector<int> remaining(nodes_.size(), 0);
     for (size_t i = 0; i < nodes_.size(); ++i) {
-      for (NodeId s : nodes_[i].sources)
-        if (valid(s)) ++remaining[i];
+      for (const Edge& e : nodes_[i].sources)
+        if (valid(e.from)) ++remaining[i];
       for (NodeId s : nodes_[i].midiSources)
         if (valid(s)) ++remaining[i];
     }
@@ -452,8 +479,8 @@ private:
       ready.pop_back();
       order_.push_back(id);
       for (size_t i = 0; i < nodes_.size(); ++i) {
-        for (NodeId s : nodes_[i].sources)
-          if (s == id && --remaining[i] == 0) ready.push_back((NodeId) i);
+        for (const Edge& e : nodes_[i].sources)
+          if (e.from == id && --remaining[i] == 0) ready.push_back((NodeId) i);
         for (NodeId s : nodes_[i].midiSources)
           if (s == id && --remaining[i] == 0) ready.push_back((NodeId) i);
       }
@@ -471,14 +498,15 @@ private:
     for (NodeId id : order_) {
       Node& n = nodes_[(size_t) id];
       uint32_t latest = 0;
-      for (NodeId s : n.sources) latest = (std::max)(latest, latencyOf(s));
+      for (const Edge& e : n.sources) latest = (std::max)(latest, latencyOf(e.from));
       n.latencyIn = latest;
       n.ownLatency = heldLatency(*n.plugin);
       // Summed wide: a chain of nodes each at the limit must not wrap.
       n.latencyOut = (uint32_t) (std::min)((uint64_t) latest + n.ownLatency, (uint64_t) kMaxLatency);
     }
     outputLatency_ = 0;
-    for (NodeId s : outputSources_) outputLatency_ = (std::max)(outputLatency_, latencyOf(s));
+    for (const Edge& e : outputSources_)
+      outputLatency_ = (std::max)(outputLatency_, latencyOf(e.from));
   }
 
   uint32_t latencyOf(NodeId id) const {
@@ -503,49 +531,69 @@ private:
       if (!n.midiSources.empty() && !n.midiIn) n.midiIn.reset(new MidiBuffer());
     }
 
-    delays_.clear();
-    auto addEdges = [&](NodeId dest, const std::vector<NodeId>& sources, uint32_t target) {
-      for (NodeId s : sources) {
-        const uint32_t have = latencyOf(s);
-        if (have >= target) continue; // already the latest; nothing to hold back
-        DelayLine line;
-        line.from = s;
-        line.to = dest;
-        line.samples = target - have;
-        line.buffer.assign(channels_, std::vector<float>(line.samples, 0.0f));
-        delays_.push_back(std::move(line));
-        edgeIndex_[key(s, dest)] = delays_.size() - 1;
+    // Which buses besides the main ones are used, on both sides of an edge.
+    const auto need = [this](const std::vector<Edge>& edges, Node* to) {
+      for (const Edge& e : edges) {
+        if (to && e.toBus > 0 &&
+            std::find(to->sideInputs.begin(), to->sideInputs.end(), e.toBus) == to->sideInputs.end())
+          to->sideInputs.push_back(e.toBus);
+        if (e.fromBus == 0) continue;
+        std::vector<SideOutput>& outs = nodes_[(size_t) e.from].sideOutputs;
+        if (std::none_of(outs.begin(), outs.end(),
+                         [&e](const SideOutput& o) { return o.bus == e.fromBus; })) {
+          outs.emplace_back();
+          outs.back().bus = e.fromBus;
+          outs.back().buffer.assign((size_t) channels_ * maxBlock_, 0.0f);
+        }
       }
     };
-    edgeIndex_.clear();
-    for (NodeId id : order_)
-      addEdges(id, nodes_[(size_t) id].sources, nodes_[(size_t) id].latencyIn);
-    addEdges(kOutput, outputSources_, outputLatency_);
+    for (Node& n : nodes_) {
+      n.sideInputs.clear();
+      n.sideOutputs.clear();
+    }
+    for (Node& n : nodes_) need(n.sources, &n);
+    need(outputSources_, nullptr);
 
-    auto resolve = [&](NodeId dest, const std::vector<NodeId>& sources, std::vector<int>& lines) {
-      lines.assign(sources.size(), -1);
-      for (size_t i = 0; i < sources.size(); ++i) {
-        const auto found = edgeIndex_.find(key(sources[i], dest));
-        if (found != edgeIndex_.end()) lines[i] = (int) found->second;
+    // Now that every buffer is where it stays: each edge's own, and its delay.
+    const auto lineUp = [this](std::vector<Edge>& edges, uint32_t target) {
+      for (Edge& e : edges) {
+        e.source = nullptr;
+        if (e.from == kInput) e.source = &inputBuffer_;
+        else if (valid(e.from) && e.fromBus == 0) e.source = &nodes_[(size_t) e.from].buffer;
+        else if (valid(e.from))
+          for (const SideOutput& o : nodes_[(size_t) e.from].sideOutputs)
+            if (o.bus == e.fromBus) e.source = &o.buffer;
+        const uint32_t have = latencyOf(e.from);
+        e.samples = have < target ? target - have : 0; // none for the latest
+        e.write = 0;
+        e.held.clear();
+        if (e.samples > 0) e.held.assign(channels_, std::vector<float>(e.samples, 0.0f));
       }
     };
-    for (NodeId id : order_) resolve(id, nodes_[(size_t) id].sources, nodes_[(size_t) id].sourceDelays);
-    resolve(kOutput, outputSources_, outputSourceDelays_);
+    for (Node& n : nodes_) lineUp(n.sources, n.latencyIn);
+    lineUp(outputSources_, outputLatency_);
   }
 
-  /** Keyed by the EDGE, not by (source, delay).
-   *
-   *  Two destinations can want the same source delayed by the same amount --
-   *  a diamond where both branches are equally late. Sharing one line between
-   *  them would advance its write cursor twice per block, so the second reader
-   *  would get samples from half a block ago and the delay would be wrong for
-   *  both. */
-  static uint64_t key(NodeId from, NodeId to) {
-    return ((uint64_t) (uint32_t) from << 32) | (uint32_t) to;
+  /** A plugin's other output at the graph's width: one channel is on every
+   *  side, and two in a mono graph are averaged. Silence if there is none. */
+  void keep(const AudioBlock<float>& from, SideOutput& to, uint32_t frames) {
+    const size_t have = from.getNumSamples() >= frames ? from.getNumChannels() : 0;
+    for (uint32_t c = 0; c < channels_; ++c) {
+      float* dst = channelOf(to.buffer, c);
+      if (have == 1 || c < have)
+        std::memcpy(dst, from.getChannelPointer(have == 1 ? 0 : c), frames * sizeof(float));
+      else
+        std::memset(dst, 0, frames * sizeof(float));
+    }
+    if (channels_ == 1 && have == 2) {
+      float* dst = channelOf(to.buffer, 0);
+      const float* right = from.getChannelPointer(1);
+      for (uint32_t i = 0; i < frames; ++i) dst[i] = 0.5f * (dst[i] + right[i]);
+    }
   }
 
-  /** Sum every source into `out`, delaying the early ones. `delays` is the
-   *  sources' lines, as allocate() resolved them.
+  /** Sum everything that goes to one input bus into `out`, delaying what is
+   *  early.
    *
    *  The first source is WRITTEN, as 0 + x, and the rest added: the same sums
    *  in the same order as zeroing the buffer and adding every source, which
@@ -555,29 +603,23 @@ private:
    *  another: three passes where one does, 200 ns of each node of a chain at
    *  512 frames. A delay line runs in straight stretches up to its wrap
    *  instead of testing for it every sample. */
-  void gather(const std::vector<NodeId>& sources, const std::vector<int>& delays, float** out,
-              uint32_t frames) {
+  void gather(std::vector<Edge>& sources, uint32_t toBus, float** out, uint32_t frames) {
     bool written = false;
-    for (size_t k = 0; k < sources.size(); ++k) {
-      const NodeId s = sources[k];
-      std::vector<float>* storage =
-          (s == kInput) ? &inputBuffer_ : (valid(s) ? &nodes_[(size_t) s].buffer : nullptr);
-      if (!storage) continue;
-
-      DelayLine* line = k < delays.size() && delays[k] >= 0 ? &delays_[(size_t) delays[k]] : nullptr;
+    for (Edge& e : sources) {
+      if (e.toBus != toBus || !e.source) continue;
       for (uint32_t c = 0; c < channels_; ++c) {
-        const float* src = storage->data() + (size_t) c * maxBlock_;
+        const float* src = e.source->data() + (size_t) c * maxBlock_;
         float* dst = out[c];
-        if (!line || line->samples == 0) {
+        if (e.samples == 0) {
           if (!written) {
             for (uint32_t i = 0; i < frames; ++i) dst[i] = 0.0f + src[i];
           } else {
             for (uint32_t i = 0; i < frames; ++i) dst[i] += src[i];
           }
         } else {
-          float* ring = line->buffer[c].data();
-          const uint32_t size = line->samples;
-          uint32_t w = line->write;
+          float* ring = e.held[c].data();
+          const uint32_t size = e.samples;
+          uint32_t w = e.write;
           for (uint32_t i = 0; i < frames;) {
             const uint32_t run = (std::min)(frames - i, size - w);
             float* const at = ring + w;
@@ -598,7 +640,7 @@ private:
             w += run;
             if (w >= size) w = 0;
           }
-          if (c + 1 == channels_) line->write = w; // advance once per block
+          if (c + 1 == channels_) e.write = w; // advance once per block
         }
       }
       written = true;
@@ -608,11 +650,8 @@ private:
   }
 
   std::vector<Node> nodes_;
-  std::vector<NodeId> outputSources_;
-  std::vector<int> outputSourceDelays_; // as Node::sourceDelays, for kOutput
+  std::vector<Edge> outputSources_;
   std::vector<NodeId> order_;
-  std::vector<DelayLine> delays_;
-  std::map<uint64_t, size_t> edgeIndex_;
 
   std::vector<float> inputBuffer_, mixBuffer_;
   /** The caller's MIDI for one slice of an over-long block. */

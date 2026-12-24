@@ -1150,6 +1150,31 @@ private:
     return samples >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t) (samples + 0.5);
   }
 
+  std::vector<HostedBus> buses(bool input) const override {
+    std::vector<HostedBus> all;
+    if (!unit_) return all;
+    const AudioUnitScope scope = input ? kAudioUnitScope_Input : kAudioUnitScope_Output;
+    const UInt32 n = (std::min)(elementCount(scope), (UInt32) kMaxSideBuses);
+    for (UInt32 b = 0; b < n; ++b) {
+      HostedBus bus;
+      bus.channels = busWidth(scope, b);
+      CFStringRef name = nullptr;
+      if (getValue(kAudioUnitProperty_ElementName, scope, b, name) == noErr && name) {
+        bus.name = detail::auCfText(detail::auApi(), name);
+        detail::auApi().release(name);
+      }
+      all.push_back(bus);
+    }
+    return all;
+  }
+  static constexpr UInt32 kMaxSideBuses = 64, kMaxSideChannels = 64;
+  uint32_t busWidth(AudioUnitScope scope, UInt32 bus) const {
+    AudioStreamBasicDescription format;
+    std::memset(&format, 0, sizeof(format));
+    if (getValue(kAudioUnitProperty_StreamFormat, scope, bus, format) != noErr) return 0;
+    return (std::min)(format.mChannelsPerFrame, (UInt32) kMaxSideChannels);
+  }
+
   UInt32 elementCount(AudioUnitScope scope) const {
     UInt32 count = 0;
     return getValue(kAudioUnitProperty_ElementCount, scope, 0, count) == noErr ? count : 0;
@@ -1189,7 +1214,14 @@ private:
                               AudioBufferList* data) {
     auto* self = static_cast<AuPlugin*>(refCon);
     if (!self || !data) return noErr;
+    // The main bus has the caller's block, another what feedBus() gave it.
+    AudioBlock<float> fed;
     const AudioBlock<float>* source = bus == 0 ? self->currentInput_ : nullptr;
+    if (bus > 0 && bus < self->side_[0].size() && self->side_[0][bus].connected) {
+      const SideBus& side = self->side_[0][bus];
+      fed = AudioBlock<float>(side.channels.data(), side.channels.size(), self->blockFrames_);
+      source = &fed;
+    }
     const size_t sourceChannels = source ? source->getNumChannels() : 0;
     const size_t sourceFrames = source ? source->getNumSamples() : 0;
     for (UInt32 b = 0; b < data->mNumberBuffers; ++b) {
@@ -1389,6 +1421,10 @@ private:
   /** The output AudioBufferList: a header and outChannels_ buffers, in
    *  64-bit words so the list is aligned as Apple's struct is. */
   std::vector<uint64_t> outList_;
+  /** The buses besides the main ones that are in use, and the list the
+   *  outputs among them are rendered into. */
+  std::vector<float> sideStore_;
+  std::vector<uint64_t> sideList_;
 
   // process()'s state, touched only on the audio thread
   const AudioBlock<float>* currentInput_ = nullptr;
@@ -1746,6 +1782,32 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
   const size_t listBytes = offsetof(AudioBufferList, mBuffers) + (size_t) outChannels_ * sizeof(AudioBuffer);
   outList_.assign((listBytes + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
 
+  // The other buses that are going to be used, and a list as long as the
+  // widest of them.
+  size_t sideChannels = 0;
+  size_t widest = 0;
+  for (const bool input : {true, false}) {
+    const UInt32 buses = (std::min)(input ? inputBuses_ : outputBuses_, (UInt32) kMaxSideBuses);
+    laySideBuses(input, buses, maxBlock_);
+    for (UInt32 b = 1; b < buses; ++b) {
+      SideBus& side = side_[input ? 0 : 1][b];
+      if (!side.active) continue;
+      side.channels.assign(busWidth(input ? kAudioUnitScope_Input : kAudioUnitScope_Output, b), nullptr);
+      sideChannels += side.channels.size();
+      if (!input && side.channels.size() > widest) widest = side.channels.size();
+    }
+  }
+  sideStore_.assign(sideChannels * maxBlock_, 0.0f);
+  float* room = sideStore_.data();
+  for (std::vector<SideBus>& direction : side_)
+    for (SideBus& side : direction)
+      for (float*& channel : side.channels) {
+        channel = room;
+        room += maxBlock_;
+      }
+  sideList_.assign((offsetof(AudioBufferList, mBuffers) + widest * sizeof(AudioBuffer) +
+                    sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
+
   sampleTime_ = 0.0;
   renderFailures_.store(0);
   midiFailures_.store(0);
@@ -1757,6 +1819,7 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
 inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   produced_.clear(); // this block's emissions only, whether or not it renders
   const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
+  beginSideBuses((uint32_t) io.getNumSamples());
   if (!prepared_ || !unit_) return;
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
@@ -1803,6 +1866,32 @@ inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   if (song) wasPlaying_ = song->isPlaying;
   renderThread_.store(std::this_thread::get_id(), std::memory_order_release);
   const OSStatus status = api.render(unit_, &flags, &stamp, 0, frames, list);
+  // The other outputs in use, each its own render at the same time stamp: the
+  // unit works a block out once and hands each bus its part. Into a list of
+  // their own, and before `io` is written: a unit may pull its input again.
+  if (status == noErr) {
+    auto* sideList = reinterpret_cast<AudioBufferList*>(sideList_.data());
+    for (UInt32 b = 1; b < (UInt32) side_[1].size(); ++b) {
+      SideBus& side = side_[1][b];
+      const UInt32 width = (UInt32) side.channels.size();
+      if (!side.active || width == 0) continue;
+      sideList->mNumberBuffers = width;
+      for (UInt32 c = 0; c < width; ++c) {
+        sideList->mBuffers[c].mNumberChannels = 1;
+        sideList->mBuffers[c].mDataByteSize = frames * (UInt32) sizeof(float);
+        sideList->mBuffers[c].mData = side.channels[c];
+      }
+      AudioUnitRenderActionFlags sideFlags = 0;
+      const bool rendered = api.render(unit_, &sideFlags, &stamp, b, frames, sideList) == noErr;
+      for (UInt32 c = 0; c < width; ++c) {
+        const void* from = sideList->mBuffers[c].mData;
+        if (!rendered || !from) std::memset(side.channels[c], 0, frames * sizeof(float));
+        else if (from != side.channels[c])
+          std::memcpy(side.channels[c], from, frames * sizeof(float));
+      }
+    }
+    endSideBuses(frames);
+  }
   renderThread_.store(std::thread::id(), std::memory_order_release);
   song_ = nullptr;
   currentInput_ = nullptr;

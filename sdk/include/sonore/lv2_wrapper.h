@@ -943,7 +943,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
                        numRoles ? roles : nullptr,
                        &self->shared.expression,
                        nullptr,
-                       true,
+                       self->scIn[0] != nullptr, // LV2's way to say it: no buffer
                        self->shared.offline};
     trackNotes(self->shared.notes, ctx.midi);
     clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock, clapwrap::demoClockOf(self->shared));
@@ -1918,7 +1918,8 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
         // closed the literal early, and a bundle with one line of broken
         // Turtle is a bundle a host skips whole.
         writeTurtleString(out, label);
-        std::fprintf(out, "\" ;\n");
+        // Which of them belong together, for a host that does have buses.
+        std::fprintf(out, "\" ;\n        pg:group <%s#aux%u> ;\n", uri, (unsigned) b);
       }
     }
   }
@@ -1967,6 +1968,14 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
       writeTurtleString(out, name);
       std::fprintf(out, "\" .\n");
     }
+  }
+  for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b) {
+    const char* name = kDesc.auxOutputs[b].name;
+    std::fprintf(out, "\n<%s#aux%u>\n    a pg:OutputGroup ;\n    lv2:name \"", uri, (unsigned) b);
+    writeTurtleString(out, name);
+    std::fprintf(out, "\" ;\n    lv2:symbol \"aux%u\" ;\n    rdfs:label \"", (unsigned) b);
+    writeTurtleString(out, name);
+    std::fprintf(out, "\" .\n");
   }
 }
 

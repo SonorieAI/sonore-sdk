@@ -116,6 +116,30 @@ struct DelayNode : HostedPlugin {
   bool setEditorScale(double) override { return false; }
 };
 
+/** Its input plus ten times its sidechain, neither late. */
+struct SideNode : DelayNode {
+  std::vector<float> store;
+  SideNode() : DelayNode(0) {}
+  std::vector<HostedBus> buses(bool input) const override {
+    std::vector<HostedBus> all(1, HostedBus{"Main", 2});
+    if (input) all.push_back(HostedBus{"Key", 2});
+    return all;
+  }
+  bool prepare(double, uint32_t most, uint32_t) override {
+    laySideBuses(true, 2, most);
+    store.assign(2 * (size_t) most, 0.0f);
+    side_[0][1].channels = {store.data(), store.data() + most};
+    return true;
+  }
+  void process(AudioBlock<float>& io, const MidiBuffer*) override {
+    beginSideBuses((uint32_t) io.getNumSamples());
+    for (size_t c = 0; c < io.getNumChannels(); ++c)
+      for (size_t i = 0; i < io.getNumSamples(); ++i)
+        io.setSample(c, i, io.getSample(c, i) + 10.0f * side_[0][1].channels[c][i]);
+    endSideBuses((uint32_t) io.getNumSamples());
+  }
+};
+
 /** An impulse through the graph in blocks of `block`: where the output is
  *  non-zero, as (sample, value) pairs. */
 static std::vector<std::pair<int, float>> impulse(PluginGraph& g, uint32_t block, int blocks) {
@@ -143,6 +167,20 @@ static void printHits(const char* label, const std::vector<std::pair<int, float>
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("graph_unit_test\n");
+
+  // A key taken before a late plugin, and the audio after it.
+  {
+    PluginGraph g;
+    const auto late = g.addNode(std::unique_ptr<HostedPlugin>(new DelayNode(100)));
+    const auto comp = g.addNode(std::unique_ptr<HostedPlugin>(new SideNode()));
+    const bool wired = g.connect(PluginGraph::kInput, late) && g.connect(late, comp) &&
+                       g.connect(PluginGraph::kInput, 0, comp, 1) &&
+                       g.connect(comp, PluginGraph::kOutput) && g.prepare(48000.0, 64, 2);
+    const auto hits = impulse(g, 64, 4);
+    printHits("key", hits);
+    check(wired && hits.size() == 1 && hits[0].first == 100 && hits[0].second == 11.0f,
+          "a sidechain is lined up with the main input");
+  }
 
   // ── A diamond: In -> A(10) -> Out, In -> B(0) -> Out ────────────────────
   PluginGraph g;

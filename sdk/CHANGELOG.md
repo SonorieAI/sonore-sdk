@@ -389,6 +389,9 @@ Numerics
 - `isNamedChoice()` and `parseSwitchText()` in `plugin.h`. (584175d, 0526674)
 - `webviewMayNavigate()` in `gui.h`. WebView2 now serves pages over 1 MiB from memory. (10f7c55, d36e952)
 - GUI: `TextEditor::scrollOffset()`, `ListBox::updateContent()`, a free function `easeCurve()`, and `constrainerFor()` taking the editor's natural size. (dbae49c, 7f03301, 28fc6dd, 053494a)
+- host.h: a hosted plugin's sidechain and extra outputs. `HostedPlugin::buses()` lists them, `setBusActive()` asks for one, `feedBus()` and `busOutput()` carry its audio, and `PluginGraph::connect(from, fromBus, to, toBus)` wires any output to any input, lined up as the main ones are. In CLAP, VST3, LV2 and AU. A sidechain was always silent and an extra output was dropped. A hosted VST3 or CLAP plugin now hears that a bus nobody asked for is off; a VST3 one was told that every bus was in use.
+- `ProcessContext::sidechainActive` is false in VST3 when the host turned the bus off, and in LV2 and Audio Units (v2) when nothing is connected; `isAuxActive()` answers in VST3 too. Only CLAP told a DSP so far, and the others always said "in use".
+- An Audio Unit (v2) names its buses (`kAudioUnitProperty_ElementName`): "Sidechain", and each extra output by its own name.
 - host.h: `HostedPlugin::setTransport()` and `PluginGraph::setTransport()` tell a hosted plugin the tempo, position, time signature and loop, in CLAP, VST3, LV2 and AU. Until it is called nothing changes: a VST3 plugin hears that it is playing at 120 in 4/4, and the others are told nothing.
 - host.h: `HostedPlugin::takeRestartRequest()` and `PluginGraph::needsPrepare()`. (70dbef8)
 - host.h: `HostedPlugin::takeStateDirty()`, true once after a plugin said its state changed in a way no parameter shows; the host now offers CLAP's state extension. (283624d)

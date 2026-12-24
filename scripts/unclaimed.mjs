@@ -55,7 +55,7 @@ const NOT_A_CAPABILITY = new Set([
   "PngImage", "WavData", "MidiFileData", "MidiFileEvent", "MidiTempoEvent", "MidiTimeSignature", "MidiTrack",
   "SequenceEvent", "SampleData", "FileStamp", "FirWindowParams", "DeviceIdentity",
   "BridgeMessage", "MeterState", "BlockLevel", "HostInfo", "TrackInfo", "AuxBusInfo",
-  "PluginDescriptor", "PluginDescription", "HostedParam", "ParamEdit", "FileFilter",
+  "PluginDescriptor", "PluginDescription", "HostedParam", "HostedBus", "ParamEdit", "FileFilter",
   "NoteExpressionSpec", "Options", "Triple", "Preset",
 
   // ── Compile-time detectors ──

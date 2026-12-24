@@ -766,6 +766,13 @@ struct ParamEdit {
   double value = 0.0;
 };
 
+/** One of a plugin's audio connections: its main input, a sidechain, a drum on
+ *  an output of its own. See HostedPlugin::buses(). */
+struct HostedBus {
+  std::string name;      ///< What the plugin calls it, in UTF-8; may be empty.
+  uint32_t channels = 0; ///< How wide it is.
+};
+
 /**
  * One instantiated plugin, driven the way a host drives one.
  *
@@ -818,6 +825,47 @@ public:
    *  is an LV2 plugin during a loadState() on another thread: its format
    *  gives a state restore the instance to itself. */
   virtual void process(AudioBlock<float>& io, const MidiBuffer* midi = nullptr) = 0;
+
+  // ── Buses besides the main one ────────────────────────────────────────────
+  //
+  // A compressor's sidechain, a drum machine's outputs. process() carries the
+  // main bus each way; these carry the others.
+
+  /** [main-thread] The plugin's audio buses in one direction, the main one
+   *  first: what feedBus() and busOutput() number. prepare() may change how
+   *  wide they are. */
+  virtual std::vector<HostedBus> buses(bool input) const {
+    (void) input;
+    return {};
+  }
+  /** [main-thread] Say that a bus other than the main one is going to be used,
+   *  or no longer is. It holds from the next prepare() on.
+   *
+   *  None is used to begin with, and a plugin is told so where its format has
+   *  a way. That matters: a compressor that hears its sidechain is connected
+   *  listens to it, and with nothing there it does not compress.
+   *
+   *  False when there is no such bus. */
+  bool setBusActive(bool input, uint32_t bus, bool active) {
+    if (bus == 0 || bus >= buses(input).size()) return false;
+    std::vector<char>& wanted = wantedBuses_[input ? 0 : 1];
+    if (wanted.size() <= bus) wanted.resize((size_t) bus + 1, 0);
+    wanted[bus] = active ? 1 : 0;
+    return true;
+  }
+  /** [audio-thread] Audio for one of the other inputs, for the NEXT process()
+   *  call and that one only: a bus not fed again is silent again. It is
+   *  copied. One channel is heard on every channel of the bus, two are
+   *  averaged into a mono one, and where `audio` is shorter than the block the
+   *  rest is silence.
+   *
+   *  False, and nothing kept, unless setBusActive() came before prepare(). */
+  bool feedBus(uint32_t bus, const AudioBlock<float>& audio);
+  /** [audio-thread] What the last process() put out on one of the other
+   *  outputs, as wide as the plugin has it; good until the next process().
+   *  Empty when that block was not processed, and unless setBusActive() came
+   *  before prepare(). */
+  AudioBlock<float> busOutput(uint32_t bus) const;
 
   /** [audio-thread, or with audio stopped] Where the song is at the start of
    *  the NEXT process() call: tempo, position, signature, loop. Each format is
@@ -1029,6 +1077,43 @@ public:
   virtual bool setEditorScale(double scale) = 0;
 
 protected:
+  /** A bus besides the main one, as process() sees it: where its channels are
+   *  and, for an input, how much of the next block it has been given. */
+  struct SideBus {
+    std::vector<float*> channels;
+    bool active = false, connected = false;
+    uint32_t fed = 0;
+  };
+  bool busWanted(bool input, size_t bus) const {
+    const std::vector<char>& wanted = wantedBuses_[input ? 0 : 1];
+    return bus < wanted.size() && wanted[bus] != 0;
+  }
+  /** [main-thread, audio stopped] `count` buses, the main one included, whose
+   *  channels the format then fills in. */
+  void laySideBuses(bool input, size_t count, uint32_t maxBlock) {
+    std::vector<SideBus>& side = side_[input ? 0 : 1];
+    side.assign(count, SideBus());
+    for (size_t b = 1; b < count; ++b) side[b].active = busWanted(input, b);
+    sideMax_ = maxBlock;
+    sideFrames_ = 0;
+  }
+  /** [audio-thread] At the start of process(), whether or not the block goes
+   *  ahead: what was fed is this block's, and silence follows it. */
+  void beginSideBuses(uint32_t frames) {
+    sideFrames_ = 0;
+    for (size_t b = 1; b < side_[0].size(); ++b) {
+      SideBus& bus = side_[0][b];
+      bus.connected = bus.fed > 0;
+      if (frames <= sideMax_ && bus.fed < frames)
+        for (float* channel : bus.channels)
+          std::memset(channel + bus.fed, 0, (frames - bus.fed) * sizeof(float));
+      bus.fed = 0;
+    }
+  }
+  /** [audio-thread] The plugin has run: its other outputs can be read. */
+  void endSideBuses(uint32_t frames) { sideFrames_ = frames; }
+  std::vector<SideBus> side_[2]; // inputs, outputs; the main ones empty
+
   /** [audio-thread] The transport of a block of `frames`, null when none was
    *  ever given; the next block's is `frames` further on. */
   const TransportInfo* takeTransport(uint32_t frames, double sampleRate) {
@@ -1041,7 +1126,38 @@ protected:
 private:
   TransportInfo transport_, blockTransport_;
   bool hasTransport_ = false;
+  std::vector<char> wantedBuses_[2]; // inputs, outputs
+  uint32_t sideMax_ = 0, sideFrames_ = 0;
 };
+
+inline bool HostedPlugin::feedBus(uint32_t bus, const AudioBlock<float>& audio) {
+  if (bus == 0 || bus >= side_[0].size() || !side_[0][bus].active) return false;
+  SideBus& side = side_[0][bus];
+  const size_t have = audio.getNumChannels(), want = side.channels.size();
+  const uint32_t frames = (uint32_t) (std::min)(audio.getNumSamples(), (size_t) sideMax_);
+  side.fed = have > 0 ? frames : 0;
+  if (side.fed == 0) return true;
+  for (size_t c = 0; c < want; ++c) {
+    float* to = side.channels[c];
+    if (have == 1 || c < have)
+      std::memcpy(to, audio.getChannelPointer(have == 1 ? 0 : c), frames * sizeof(float));
+    else
+      std::memset(to, 0, frames * sizeof(float));
+  }
+  if (want == 1 && have == 2) {
+    const float* right = audio.getChannelPointer(1);
+    float* to = side.channels[0];
+    for (uint32_t i = 0; i < frames; ++i) to[i] = 0.5f * (to[i] + right[i]);
+  }
+  return true;
+}
+
+inline AudioBlock<float> HostedPlugin::busOutput(uint32_t bus) const {
+  if (bus == 0 || bus >= side_[1].size() || !side_[1][bus].active || sideFrames_ == 0)
+    return AudioBlock<float>();
+  const SideBus& side = side_[1][bus];
+  return AudioBlock<float>(side.channels.data(), side.channels.size(), sideFrames_);
+}
 
 /** The CLAP side of it. */
 class ClapPlugin final : public HostedPlugin {
@@ -1065,6 +1181,7 @@ public:
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
     channels_ = numChannels > 0 ? (numChannels > 8 ? 8 : numChannels) : 1;
 
+    sayWhichPorts();
     activating_ = true;
     const bool activated = plugin_->activate(plugin_, sampleRate_, 1, maxBlock_);
     activating_ = false;
@@ -1085,6 +1202,14 @@ public:
       const std::vector<uint32_t> one(1, channels_);
       layoutPorts(one, inStorage_, inPtrs_, inBuses_);
       layoutPorts(one, outStorage_, outPtrs_, outBuses_);
+    }
+    for (const bool input : {true, false}) {
+      std::vector<clap_audio_buffer_t>& ports = input ? inBuses_ : outBuses_;
+      laySideBuses(input, ports.size(), maxBlock_);
+      for (size_t b = 1; b < ports.size(); ++b) {
+        const clap_audio_buffer_t& port = ports[portOf(input, b)];
+        side_[input ? 0 : 1][b].channels.assign(port.data32, port.data32 + port.channel_count);
+      }
     }
     // The event buffers were sized at load, for every flush and block alike:
     // see reserveEvents().
@@ -1135,6 +1260,7 @@ public:
   void process(AudioBlock<float>& io, const MidiBuffer* midi = nullptr) override {
     if (!plugin_) return;
     const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
+    beginSideBuses((uint32_t) io.getNumSamples());
 
     // The plugin is never in process() and flush() at once. Only a
     // main-thread flush holds this against us, and drainParameterEdits()
@@ -1171,16 +1297,18 @@ public:
     }
     if (resetPending_.exchange(false, std::memory_order_acquire)) plugin_->reset(plugin_);
 
-    // The caller's channels meet the MAIN input; every other input is
-    // silent. A mono caller is heard on every channel of a wider port, and a
+    // The caller's channels meet the MAIN input; every other input has what
+    // feedBus() gave it, or silence, and says which. A mono caller is heard on every channel of a wider port, and a
     // narrower port takes the caller's first channels.
     const uint32_t chans = (uint32_t) io.getNumChannels();
+    for (size_t b = 1; b < side_[0].size(); ++b)
+      inBuses_[portOf(true, b)].constant_mask = side_[0][b].connected ? 0 : ~(uint64_t) 0;
     for (size_t port = 0; port < inBuses_.size(); ++port) {
+      if ((int) port != mainIn_) continue;
       const clap_audio_buffer_t& bus = inBuses_[port];
       for (uint32_t c = 0; c < bus.channel_count; ++c) {
         const uint32_t from = chans == 1 ? 0 : c;
-        const float* src = (int) port == mainIn_ && from < chans ? io.getChannelPointer(from)
-                                                                 : nullptr;
+        const float* src = from < chans ? io.getChannelPointer(from) : nullptr;
         if (src) std::memcpy(bus.data32[c], src, frames * sizeof(float));
         else std::memset(bus.data32[c], 0, frames * sizeof(float));
       }
@@ -1206,8 +1334,9 @@ public:
     p.out_events = &outEvents_;
     plugin_->process(plugin_, &p);
     steadyTime_ += frames;
+    endSideBuses(frames);
 
-    // Back from the MAIN output only; aux outputs are the plugin's own. A
+    // Back from the MAIN output only; busOutput() has the others. A
     // caller wider than the port gets its last channel repeated -- so a mono
     // output fills every channel -- and a plugin with no output port at all
     // leaves silence.
@@ -1226,6 +1355,50 @@ public:
     }
     lastProcessNs_.store(steadyNs(), std::memory_order_relaxed);
     gate_.store(kGateFree, std::memory_order_release);
+  }
+
+  std::vector<HostedBus> buses(bool input) const override {
+    std::vector<HostedBus> all;
+    const auto* ports = plugin_ && portsDeclared_
+                            ? static_cast<const clap_plugin_audio_ports_t*>(
+                                  plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS))
+                            : nullptr;
+    if (!ports) {
+      all.resize(plugin_ ? 1 : 0);
+      if (plugin_) all[0].channels = channels_;
+      return all;
+    }
+    const std::vector<uint32_t>& widths = input ? inPortWidth_ : outPortWidth_;
+    for (size_t b = 0; b < widths.size(); ++b) {
+      clap_audio_port_info_t info{};
+      HostedBus bus;
+      bus.channels = widths[portOf(input, b)];
+      if (ports->get(plugin_, (uint32_t) portOf(input, b), input, &info))
+        bus.name = detail::fixedString(info.name);
+      all.push_back(bus);
+    }
+    return all;
+  }
+
+  /** The port a bus is: the main one first, wherever the plugin has it, and
+   *  the others in their order. */
+  size_t portOf(bool input, size_t bus) const {
+    const size_t main = (size_t) (std::max)(input ? mainIn_ : mainOut_, 0);
+    return bus == 0 ? main : (bus <= main ? bus - 1 : bus);
+  }
+
+  /** [main-thread, not active] Which ports are in use, to a plugin that wants
+   *  to know: without this it has to take it that all of them are. */
+  void sayWhichPorts() {
+    const auto* ext = static_cast<const clap_plugin_audio_ports_activation_t*>(
+        plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS_ACTIVATION));
+    if (!ext)
+      ext = static_cast<const clap_plugin_audio_ports_activation_t*>(
+          plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS_ACTIVATION_COMPAT));
+    if (!ext || !ext->set_active || !portsDeclared_) return;
+    for (const bool input : {true, false})
+      for (size_t b = 1; b < (input ? inPortWidth_ : outPortWidth_).size(); ++b)
+        ext->set_active(plugin_, input, (uint32_t) portOf(input, b), busWanted(input, b), 32);
   }
 
   /** The song's position as CLAP's transport event. */
@@ -3890,14 +4063,18 @@ public:
     if (processor_->lpVtbl->setupProcessing(processor_, &setup) != Steinberg_kResultOk)
       return false;
 
-    // Every bus on, or a host gets silence out of a plugin that is working.
+    // The main buses on, or a host gets silence out of a plugin that is
+    // working, and of the others the ones that were asked for. All of them
+    // were, and a compressor told that its sidechain is connected listens to
+    // it: to silence, here, and it did not compress.
     for (Steinberg_int32 dir = 0; dir < 2; ++dir) {
       const Steinberg_Vst_BusDirection d =
           dir == 0 ? Steinberg_Vst_BusDirections_kInput : Steinberg_Vst_BusDirections_kOutput;
       const Steinberg_int32 n =
           component_->lpVtbl->getBusCount(component_, Steinberg_Vst_MediaTypes_kAudio, d);
       for (Steinberg_int32 i = 0; i < n; ++i)
-        component_->lpVtbl->activateBus(component_, Steinberg_Vst_MediaTypes_kAudio, d, i, 1);
+        component_->lpVtbl->activateBus(component_, Steinberg_Vst_MediaTypes_kAudio, d, i,
+                                        i == 0 || busWanted(dir == 0, (size_t) i) ? 1 : 0);
       const Steinberg_int32 e =
           component_->lpVtbl->getBusCount(component_, Steinberg_Vst_MediaTypes_kEvent, d);
       for (Steinberg_int32 i = 0; i < e; ++i)
@@ -3911,6 +4088,14 @@ public:
     // sidechain and its second channel from these whatever the caller has.
     layoutBuses(inWidth_, inStorage_, inPtrs_, inBuses_);
     layoutBuses(outWidth_, outStorage_, outPtrs_, outBuses_);
+    for (const bool input : {true, false}) {
+      const std::vector<Steinberg_Vst_AudioBusBuffers>& all = input ? inBuses_ : outBuses_;
+      laySideBuses(input, all.size(), maxBlock_);
+      for (size_t b = 1; b < all.size(); ++b) {
+        float* const* channels = all[b].Steinberg_Vst_AudioBusBuffers_channelBuffers32;
+        side_[input ? 0 : 1][b].channels.assign(channels, channels + all[b].numChannels);
+      }
+    }
     // Room for a full MidiBuffer of notes, for a plugin with an event input
     // to hear them on. process() lists none for any other, and the 48 KB was
     // held by every effect for nothing.
@@ -4018,6 +4203,28 @@ public:
   }
 
   const MidiBuffer& producedMidi() const override { return produced_; }
+
+  std::vector<HostedBus> buses(bool input) const override {
+    std::vector<HostedBus> all;
+    if (!component_) return all;
+    const Steinberg_Vst_BusDirection dir =
+        input ? Steinberg_Vst_BusDirections_kInput : Steinberg_Vst_BusDirections_kOutput;
+    const Steinberg_int32 n = (std::min)(
+        component_->lpVtbl->getBusCount(component_, Steinberg_Vst_MediaTypes_kAudio, dir),
+        (Steinberg_int32) kMaxBuses);
+    for (Steinberg_int32 i = 0; i < n; ++i) {
+      Steinberg_Vst_BusInfo info{};
+      HostedBus bus;
+      if (component_->lpVtbl->getBusInfo(component_, Steinberg_Vst_MediaTypes_kAudio, dir, i,
+                                         &info) == Steinberg_kResultOk) {
+        bus.name = utf8FromVst3(info.name);
+        if (info.channelCount > 0)
+          bus.channels = (std::min)((uint32_t) info.channelCount, (uint32_t) kMaxBusChannels);
+      }
+      all.push_back(bus);
+    }
+    return all;
+  }
 
   bool hasBypass() const override { return bypassParam_ >= 0; }
   bool isBypassed() const override {
@@ -4603,18 +4810,22 @@ inline void Vst3Plugin::readCapabilities() {
 inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   produced_.clear(); // this block's emissions only, whether or not it is processed
   const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
+  beginSideBuses((uint32_t) io.getNumSamples());
   if (!processor_ || !processing_) return;
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
 
   // The caller's channels meet the MAIN input bus, the first; every other
-  // input is silent. A mono caller is heard on every channel of a wider bus.
+  // input has what feedBus() gave it, or silence, and says which. A mono
+  // caller is heard on every channel of a wider bus.
   const uint32_t chans = (uint32_t) io.getNumChannels();
-  for (size_t bus = 0; bus < inBuses_.size(); ++bus) {
-    const Steinberg_Vst_AudioBusBuffers& b = inBuses_[bus];
+  for (size_t bus = 1; bus < inBuses_.size(); ++bus)
+    inBuses_[bus].silenceFlags = side_[0][bus].connected ? 0 : ~(Steinberg_uint64) 0;
+  if (!inBuses_.empty()) {
+    const Steinberg_Vst_AudioBusBuffers& b = inBuses_[0];
     for (Steinberg_int32 c = 0; c < b.numChannels; ++c) {
       const uint32_t from = chans == 1 ? 0u : (uint32_t) c;
-      const float* src = bus == 0 && from < chans ? io.getChannelPointer(from) : nullptr;
+      const float* src = from < chans ? io.getChannelPointer(from) : nullptr;
       float* dst = b.Steinberg_Vst_AudioBusBuffers_channelBuffers32[c];
       if (src) std::memcpy(dst, src, frames * sizeof(float));
       else std::memset(dst, 0, frames * sizeof(float));
@@ -4832,6 +5043,7 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
 
   processThread_.store(std::this_thread::get_id(), std::memory_order_release);
   processor_->lpVtbl->process(processor_, &data);
+  endSideBuses(frames);
   processThread_.store(std::thread::id(), std::memory_order_release);
   projectTime_ += frames;
   bool reported = false;
@@ -5212,7 +5424,9 @@ struct Lv2Port {
    *  other than the one the plugin calls its main. The caller has nothing for
    *  such an input, which is silent, and hears nothing of such an output. */
   bool isSidechain = false;
-  std::string group;
+  std::string group, groupName; ///< The port group it is in and what that is called, or empty.
+  /** Which of the plugin's buses it is in, and which channel of that. */
+  uint32_t bus = 0, channel = 0;
 };
 
 namespace detail {
@@ -5482,6 +5696,7 @@ public:
   }
   uint32_t tailSamples() const override { return 0; } // LV2 core has no tail
   bool acceptsMidi() const override { return atomInPort_ >= 0; }
+  std::vector<HostedBus> buses(bool input) const override { return portBuses_[input ? 0 : 1]; }
   bool hasAudioInput() const override { return !audioIn_.empty(); }
 
   int numParameters() const override { return (int) params_.size(); }
@@ -6151,6 +6366,44 @@ private:
              beatsPerMinute = 0;
   } time_;
   void sendTransport(const TransportInfo& t);
+  /** LV2 has ports and not buses. The main bus is the first `widest` ports
+   *  that are not marked as something else. The rest go by the port group they
+   *  are in; those in none are one bus together if they are a sidechain, and
+   *  each a bus of its own if not. */
+  void layOut(uint32_t widest) {
+    for (const bool input : {true, false}) {
+      std::vector<HostedBus>& all = portBuses_[input ? 0 : 1];
+      all.clear();
+      std::vector<std::string> groups;
+      for (Lv2Port& p : ports_) {
+        if (!p.isAudio || p.isInput != input) continue;
+        if (all.empty()) {
+          all.resize(1);
+          all[0].name = "Main";
+          groups.resize(1);
+        }
+        size_t bus = 0;
+        if (p.isSidechain || all[0].channels >= widest) {
+          const std::string group =
+              !p.group.empty() ? p.group : (p.isSidechain && input ? "sidechain" : "");
+          bus = all.size();
+          for (size_t b = 1; b < all.size() && !group.empty(); ++b)
+            if (groups[b] == group) bus = b;
+          if (bus == all.size()) {
+            all.emplace_back();
+            all.back().name = !p.groupName.empty()   ? p.groupName
+                              : group == "sidechain" ? std::string("Sidechain")
+                              : p.name.empty()       ? p.symbol
+                                                     : p.name;
+            groups.push_back(group);
+          }
+        }
+        p.bus = (uint32_t) bus;
+        p.channel = all[bus].channels++;
+      }
+    }
+  }
+  std::vector<HostedBus> portBuses_[2]; // inputs, outputs
   /** [audio-thread] Every atom input an empty sequence, and every output an
    *  atom:Chunk as long as its buffer, as LV2 has a host leave them before
    *  run(): the plugin writes its own atom over the chunk, and one still
@@ -6500,18 +6753,23 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   timeIn_ = timePort_ >= 0 ? atomBuffer(timePort_) : nullptr;
   toldKnown_ = false; // a new instance has been told nothing
   // Audio ports past the main channels -- a splitter's aux outputs, a
-  // ducker's key input -- each get a buffer of their own: silence in, and
-  // somewhere harmless out. They were all connected to the FIRST main
+  // ducker's key input -- each get a buffer of their own: what feedBus() gave
+  // or silence in, and what busOutput() reads out. They were all connected to the FIRST main
   // channel, so every aux output wrote over the main left channel and a key
   // input heard the signal it was meant to duck.
-  int extraIns = 0, extraOuts = 0, seenIns = 0, seenOuts = 0;
-  for (const Lv2Port& p : ports_) {
-    if (!p.isAudio) continue;
-    if (p.isInput && (p.isSidechain || seenIns++ >= (int) channels_)) ++extraIns;
-    if (p.isOutput && (p.isSidechain || seenOuts++ >= (int) channels_)) ++extraOuts;
-  }
+  int extraIns = 0, extraOuts = 0;
+  layOut(channels_ > 2 ? channels_ : 2);
+  const auto isMain = [this](const Lv2Port& p) { return p.bus == 0 && p.channel < channels_; };
+  for (const Lv2Port& p : ports_)
+    if (p.isAudio && !isMain(p)) ++(p.isInput ? extraIns : extraOuts);
   spareIn_.assign((size_t) extraIns * maxBlock_, 0.0f);
   spareOut_.assign((size_t) extraOuts * maxBlock_, 0.0f);
+  for (const bool input : {true, false}) {
+    const std::vector<HostedBus>& all = portBuses_[input ? 0 : 1];
+    laySideBuses(input, all.size(), maxBlock_);
+    for (size_t b = 1; b < all.size(); ++b)
+      side_[input ? 0 : 1][b].channels.assign(all[b].channels, nullptr);
+  }
   // CV ports are audio-rate control signals: a block of floats each, silent
   // going in. They, and any port of a class this host does not know, were
   // left unconnected -- null, which the spec forbids for any port not
@@ -6526,23 +6784,20 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // Every port gets a pointer, including the ones this host does not use. A
   // plugin is entitled to dereference anything it declared, and connecting
   // only what we care about is how a host crashes a plugin that did nothing
-  // wrong.
-  int audioInSeen = 0, spareInSeen = 0, audioOutSeen = 0, spareOutSeen = 0, cvInSeen = 0, cvOutSeen = 0;
+  // wrong. Also the ones that say they may go without: LV2 lets a host leave
+  // those null, to say that nothing is connected, and a plugin that declares
+  // it and reads the port all the same takes the host with it.
+  int spareInSeen = 0, spareOutSeen = 0, cvInSeen = 0, cvOutSeen = 0;
   for (const Lv2Port& p : ports_) {
     if (p.isControl) {
       descriptor_->connect_port(handle_, (uint32_t) p.index, &controls_[(size_t) p.index]);
-    } else if (p.isAudio && p.isInput) {
-      const int k = p.isSidechain ? (int) channels_ : audioInSeen++;
-      descriptor_->connect_port(handle_, (uint32_t) p.index,
-                                k < (int) channels_
-                                    ? inPtrs_[(size_t) k]
-                                    : spareIn_.data() + (size_t) spareInSeen++ * maxBlock_);
-    } else if (p.isAudio && p.isOutput) {
-      const int k = p.isSidechain ? (int) channels_ : audioOutSeen++;
-      descriptor_->connect_port(handle_, (uint32_t) p.index,
-                                k < (int) channels_
-                                    ? outPtrs_[(size_t) k]
-                                    : spareOut_.data() + (size_t) spareOutSeen++ * maxBlock_);
+    } else if (p.isAudio) {
+      float* block = nullptr;
+      if (isMain(p)) block = (p.isInput ? inPtrs_ : outPtrs_)[(size_t) p.channel];
+      else if (p.isInput) block = spareIn_.data() + (size_t) spareInSeen++ * maxBlock_;
+      else block = spareOut_.data() + (size_t) spareOutSeen++ * maxBlock_;
+      if (p.bus > 0) side_[p.isInput ? 0 : 1][p.bus].channels[p.channel] = block;
+      descriptor_->connect_port(handle_, (uint32_t) p.index, block);
     } else if (p.isAtom && (p.isInput || p.isOutput)) {
       descriptor_->connect_port(handle_, (uint32_t) p.index, atomBuffer(p.index));
     } else if (p.isCv) {
@@ -6670,6 +6925,7 @@ inline void Lv2Plugin::sendTransport(const TransportInfo& t) {
 inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   produced_.clear(); // this block's emissions only, whether or not it is processed
   const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
+  beginSideBuses((uint32_t) io.getNumSamples());
   if (!handle_ || !descriptor_ || !active_) return;
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
@@ -6742,6 +6998,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   }
 
   descriptor_->run(handle_, frames);
+  endSideBuses(frames);
   if (toldKnown_) transportdetail::advance(told_, (double) frames / sampleRate_);
   deliverWorkResponses();
   publishOutputs();
@@ -7118,6 +7375,10 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     p.group = allIndex.object(portNode, groups + "group");
     if (!p.group.empty() && !allIndex.object(p.group, groups + "sideChainOf").empty())
       p.isSidechain = true;
+    if (!p.group.empty()) {
+      p.groupName = allIndex.object(p.group, lv2 + "name");
+      if (p.groupName.empty()) p.groupName = allIndex.object(p.group, rdfs + "label");
+    }
     for (const std::string& point : allIndex.objects(portNode, lv2 + "scalePoint")) {
       const std::string label = allIndex.object(point, rdfs + "label");
       const std::string value = allIndex.object(point, "http://www.w3.org/1999/02/22-rdf-syntax-ns#value");
@@ -7145,7 +7406,16 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       if (p.isAudio && p.isInput == input && !main.empty() && p.group == main) named = true;
     for (Lv2Port& p : hosted->ports_)
       if (named && p.isAudio && p.isInput == input && p.group != main) p.isSidechain = true;
+    // And where it names none, a group other than the first port's is not it
+    // either: the right channel of a mono plugin was its first extra output.
+    const Lv2Port* first = nullptr;
+    for (Lv2Port& p : hosted->ports_) {
+      if (!p.isAudio || p.isInput != input || p.isSidechain) continue;
+      if (!first) first = &p;
+      else if (!p.group.empty() && p.group != first->group) p.isSidechain = true;
+    }
   }
+  hosted->layOut(2);
 
   hosted->controls_.assign((size_t) highest + 1, 0.0f);
   hosted->outputControl_.assign(hosted->controls_.size(), 0);

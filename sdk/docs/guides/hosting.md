@@ -83,6 +83,8 @@ int main(int argc, char** argv) {
 - presets, latency and tail, MIDI in and out, and bypass;
 - the song: `setTransport` takes the tempo, position, time signature and loop as a
   `sonore::TransportInfo`, and tells the plugin in its format's own way;
+- the other buses: `buses` lists them, `setBusActive` asks for one, `feedBus` gives
+  a sidechain its audio and `busOutput` reads an extra output;
 - the plugin's editor: `hasEditor`, and `openEditor` into a native parent
   window.
 
@@ -95,13 +97,20 @@ song that neither jumps nor changes tempo: a block with no call of its own carri
 on from the last. A plugin that is never told where the song is runs a synced delay
 at a tempo of its own.
 
+A sidechain or an extra output is off until it is asked for, and a plugin that can
+be told so knows that nothing is connected. Ask with `setBusActive()` before
+`prepare()`; then, on the audio thread, call `feedBus()` before each `process()` and
+`busOutput()` after it. Bus 0 is the main one, which `process()` itself takes. A
+sidechain that is not fed for a block hears silence.
+
 ## More than one plugin
 
 `sonore::host::PluginGraph` (`graph.h`) runs hosted plugins as a graph:
 
 - `addNode()` takes a loaded plugin;
-- `connect()` routes audio, and `connectMidi()` routes the notes one plugin
-  emits into another;
+- `connect()` routes audio, from any output bus to any input bus: a kick into a
+  compressor's sidechain is `connect(kick, 0, compressor, 1)`;
+- `connectMidi()` routes the notes one plugin emits into another;
 - `process()` runs the graph in dependency order;
 - `setTransport()` tells every plugin in it, one behind a latency the time of the
   music that reaches it.

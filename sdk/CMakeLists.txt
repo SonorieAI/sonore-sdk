@@ -1154,6 +1154,15 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       target_include_directories(au_transport_test PRIVATE
         "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
       add_test(NAME au_transport COMMAND au_transport_test)
+      # And its sidechain and extra outputs.
+      add_executable(au_side_bus_test tests/host_side_bus_test.cpp)
+      target_compile_definitions(au_side_bus_test PRIVATE SONORE_BUILD_AU)
+      target_link_libraries(au_side_bus_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      target_include_directories(au_side_bus_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_test(NAME au_side_bus COMMAND au_side_bus_test)
       # The AUv3's, its corner dragged, as a host watching its size hears it.
       add_executable(auv3_editor_test tests/auv3_editor_test.cpp)
       target_link_libraries(auv3_editor_test PRIVATE sonore_sdk
@@ -1649,6 +1658,26 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
            "$<TARGET_FILE:SonoreTransportFixture>" "$<TARGET_FILE:SonoreTransportFixtureVST3>"
            "$<TARGET_FILE_DIR:SonoreTransportFixtureLV2>/SonoreTransportFixtureLV2.lv2"
            "${_lv2_time_bundle}")
+  # A hosted plugin's sidechain and its extra outputs, in each format.
+  sonore_add_clap(SonoreBusEchoFixture SOURCES tests/bus_echo_fixture.cpp)
+  sonore_add_vst3(SonoreBusEchoFixtureVST3 SOURCES tests/bus_echo_fixture.cpp)
+  sonore_add_lv2(SonoreBusEchoFixtureLV2 SOURCES tests/bus_echo_fixture.cpp)
+  # Out of the folder fuzz_hosted scans: what it puts out is numbers, not sound.
+  set_target_properties(SonoreBusEchoFixture SonoreBusEchoFixtureVST3 SonoreBusEchoFixtureLV2 PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+  add_executable(host_side_bus_test tests/host_side_bus_test.cpp)
+  target_link_libraries(host_side_bus_test PRIVATE sonore_sdk)
+  target_include_directories(host_side_bus_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(host_side_bus_test PRIVATE dl)
+  endif()
+  add_dependencies(host_side_bus_test SonoreBusEchoFixture SonoreBusEchoFixtureVST3
+    SonoreBusEchoFixtureLV2)
+  add_test(NAME host_side_bus COMMAND host_side_bus_test
+           "$<TARGET_FILE:SonoreBusEchoFixture>" "$<TARGET_FILE:SonoreBusEchoFixtureVST3>"
+           "$<TARGET_FILE_DIR:SonoreBusEchoFixtureLV2>/SonoreBusEchoFixtureLV2.lv2")
   # The host's timeline into a DSP that takes the transport: time:Position.
   add_executable(lv2_transport_test tests/lv2_transport_test.cpp)
   target_link_libraries(lv2_transport_test PRIVATE sonore_sdk)

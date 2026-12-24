@@ -112,6 +112,7 @@ enum {
 enum {
   kAudioUnitProperty_ClassInfo = 0,
   kAudioUnitProperty_ElementCount = 11,
+  kAudioUnitProperty_ElementName = 30,
   kAudioUnitProperty_Latency = 12,
   kAudioUnitProperty_SupportedNumChannels = 13,
   kAudioUnitProperty_MaximumFramesPerSlice = 14,

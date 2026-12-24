@@ -576,6 +576,14 @@ inline OSStatus getPropertyInfo(void* self, AudioUnitPropertyID property, AudioU
     case kAudioUnitProperty_ElementCount:
       size = sizeof(UInt32);
       break;
+    case kAudioUnitProperty_ElementName:
+      // What a host writes beside a bus. It was refused, so the outputs of a
+      // plugin with several had numbers where every other format had names.
+      if ((scope != kAudioUnitScope_Input && scope != kAudioUnitScope_Output) ||
+          !validScope(scope, element))
+        return kAudioUnitErr_InvalidScope;
+      size = sizeof(CFStringRef);
+      break;
     case kAudioUnitProperty_Latency:
       if (!globalOnly(scope, element)) return kAudioUnitErr_InvalidScope;
       size = sizeof(Float64);
@@ -828,6 +836,21 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
     case kAudioUnitProperty_ElementCount:
       *(UInt32*) outData = elementCountFor(scope);
       return noErr;
+
+    case kAudioUnitProperty_ElementName: {
+      if ((scope != kAudioUnitScope_Input && scope != kAudioUnitScope_Output) ||
+          !validScope(scope, element))
+        return kAudioUnitErr_InvalidScope;
+      const bool input = scope == kAudioUnitScope_Input;
+      const char* name = element == 0 ? (input ? "Input" : "Output")
+                         : input      ? "Sidechain"
+                                      : kDesc.auxOutputs[element - 1].name;
+      // The host's to release, as every CFString a unit hands out is.
+      CFStringRef text = CFStringCreateWithCString(nullptr, name, kCFStringEncodingUTF8);
+      if (!text) return kAudioUnitErr_InvalidPropertyValue;
+      *(CFStringRef*) outData = text;
+      return noErr;
+    }
 
     case kAudioUnitProperty_ParameterList: {
       if (!globalOnly(scope, element)) return noErr; // an empty list, as promised
@@ -1862,7 +1885,7 @@ inline OSStatus render(void* self, AudioUnitRenderActionFlags* flags,
                      numRoles ? roles : nullptr,
                      &unit->shared.expression,
                      nullptr, // AU has no port activation: every aux is in use
-                     true,
+                     unit->hasInputCallback[1] || unit->hasInputConnection[1],
                      unit->shared.offline};
   trackNotes(unit->shared.notes, ctx.midi);
   if (clapwrap::WantsTransport<SonoreDsp>::value)
