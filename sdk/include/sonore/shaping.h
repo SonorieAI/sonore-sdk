@@ -423,7 +423,10 @@ public:
   /** Sizes the ramp to 10 ms at spec.sampleRate (at least one sample) and
    *  jumps to the target, as reset() does. */
   void prepare(const ProcessSpec& spec) {
-    rampLength_ = (int) (spec.sampleRate * 0.010);
+    // A rate that is not a number, or past any int's worth of 10 ms, was
+    // cast to the int as it was, which is undefined: one sample instead.
+    const double rate = spec.sampleRate;
+    rampLength_ = rate > 0.0 && rate < 1.0e11 ? (int) (rate * 0.010) : 1;
     if (rampLength_ < 1) rampLength_ = 1;
     reset();
   }

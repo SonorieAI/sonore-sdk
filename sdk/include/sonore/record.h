@@ -64,7 +64,10 @@ public:
   bool start(const char* path, double sampleRate, int channels,
              size_t bufferFrames = 65536) {
     stop();
-    if (!path || !*path || channels < 1 || !(sampleRate > 0.0)) return false;
+    // The header's rate field is 32 bits: a rate past it, or an infinite
+    // one, was cast to it, which is undefined.
+    if (!path || !*path || channels < 1 || !(sampleRate > 0.0 && sampleRate < 4294967295.0))
+      return false;
 
     file_ = ::sonore::pathio::open(path, "wb");
     if (!file_) return false;

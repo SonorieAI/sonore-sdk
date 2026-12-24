@@ -3788,6 +3788,9 @@ static void testWavRecorder() {
     sonore::WavRecorder bad;
     check(!bad.start("", 48000.0, 2), "an empty path is refused");
     check(!bad.start(tempPath("sonore-recorder-test.wav"), 48000.0, 0), "\u2026and so is no channels");
+    check(!bad.start(tempPath("sonore-recorder-test.wav"), 1.0e10, 2) &&
+              !bad.start(tempPath("sonore-recorder-test.wav"), HUGE_VAL, 2),
+          "\u2026and a rate past the header's 32 bits");
   }
   std::remove(kPath);
 
@@ -7489,10 +7492,20 @@ static void testStockStages() {
   {
     sonore::Gain gain;
     sonore::ProcessSpec spec;
-    spec.sampleRate = 48000.0;
     spec.maximumBlockSize = 8;
     spec.numChannels = 1;
     gain.setGainLinear(1.0f);
+    {
+      // A rate that is not a number was cast to the ramp's int: undefined.
+      spec.sampleRate = std::nan("");
+      gain.prepare(spec);
+      float one[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+      float* ch1[1] = {one};
+      sonore::AudioBlock<float> b1(ch1, 1, 8);
+      gain.process(b1);
+      check(one[7] == 1.0f, "a Gain prepared at a rate that is not a number still plays");
+    }
+    spec.sampleRate = 48000.0;
     gain.prepare(spec);
 
     float data[8];
