@@ -677,7 +677,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # opens it by itself.
     find_package(X11)
     if(X11_FOUND)
-      foreach(_test clap_x11_editor vst3_x11_editor host_x11_editor)
+      foreach(_test clap_x11_editor vst3_x11_editor host_x11_editor lv2_x11_ui)
         add_executable(${_test}_test tests/${_test}_test.cpp)
         target_link_libraries(${_test}_test PRIVATE sonore_sdk ${X11_X11_LIB} ${CMAKE_DL_LIBS})
         target_include_directories(${_test}_test PRIVATE ${X11_X11_INCLUDE_PATH}
@@ -685,6 +685,9 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       endforeach()
       add_test(NAME clap_x11_editor COMMAND clap_x11_editor_test $<TARGET_FILE:SonoreSynth>)
       add_test(NAME vst3_x11_editor COMMAND vst3_x11_editor_test $<TARGET_FILE:SonoreSynthVST3>)
+      add_test(NAME lv2_x11_ui COMMAND lv2_x11_ui_test
+               "$<TARGET_FILE_DIR:SonoreSynthLV2>/SonoreSynthLV2.lv2" $<TARGET_FILE:SonoreSynthLV2>
+               --expect-keys)
       add_test(NAME host_x11_editor COMMAND host_x11_editor_test $<TARGET_FILE_DIR:SonoreSynth>)
     endif()
   endif()
@@ -1620,7 +1623,9 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
           SOURCES tests/licensed_probe.cpp)
         list(APPEND _targets ${_name}AU)
       endif()
-      if(WIN32 AND _kind STREQUAL "Probe") # an LV2 interface is a page, and built nowhere else
+      # An LV2 interface is a page on Windows, whatever the plugin asked for,
+      # and there is none on a Mac.
+      if(NOT APPLE AND NOT (WIN32 AND _kind STREQUAL "Native"))
         sonore_add_lv2(${_name}LV2 SOURCES tests/licensed_probe.cpp)
         list(APPEND _targets ${_name}LV2)
       endif()
@@ -1774,7 +1779,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # In a folder of its own: the tests that scan are counting examples.
     sonore_add_clap(SonoreWebProbe SOURCES examples/guiprobe/plugin.cpp)
     sonore_add_vst3(SonoreWebProbeVST3 SOURCES examples/guiprobe/plugin.cpp)
-    set_target_properties(SonoreWebProbe SonoreWebProbeVST3 PROPERTIES
+    sonore_add_lv2(SonoreWebProbeLV2 SOURCES examples/guiprobe/plugin.cpp)
+    set_target_properties(SonoreWebProbe SonoreWebProbeVST3 SonoreWebProbeLV2 PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web"
       LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web")
     add_executable(web_editor_x11_test tests/web_editor_x11_test.cpp)
@@ -1782,7 +1788,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(web_editor_x11_test PRIVATE ${X11_X11_INCLUDE_PATH}
       "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
     add_test(NAME web_editor_x11 COMMAND web_editor_x11_test
-             $<TARGET_FILE:SonoreWebProbe> $<TARGET_FILE:SonoreWebProbeVST3>)
+             $<TARGET_FILE:SonoreWebProbe> $<TARGET_FILE:SonoreWebProbeVST3>
+             $<TARGET_FILE_DIR:SonoreWebProbeLV2>/SonoreWebProbeLV2.lv2)
   endif()
   if(SONORE_GUI AND WIN32)
     sonore_add_clap(SonoreGuiProbe SOURCES examples/guiprobe/plugin.cpp)
@@ -1914,7 +1921,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                   licence_overlay licensed_editor webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.
-                  clap_x11_editor vst3_x11_editor host_x11_editor)
+                  clap_x11_editor vst3_x11_editor host_x11_editor lv2_x11_ui)
     if(TEST ${_serial})
       set_tests_properties(${_serial} PROPERTIES RUN_SERIAL TRUE)
     endif()

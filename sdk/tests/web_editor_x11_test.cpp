@@ -8,7 +8,7 @@
 // the end of the DAW, so each is a program of its own here: what goes wrong
 // goes wrong in the child, and is counted.
 //
-//   web_editor_x11_test <GuiProbe.clap> <GuiProbe.vst3>
+//   web_editor_x11_test <GuiProbe.clap> <GuiProbe.vst3> <GuiProbe.lv2>
 //
 // Skips loudly without X11's headers, a display, or WebKitGTK.
 #include <cstdio>
@@ -113,12 +113,13 @@ static unsigned long pixel(::Display* d, Window w, int x, int y) {
 
 /** What the page the probe carries does as soon as it is running, and nothing
  *  else does: it puts its first parameter at 1.25 when told whose host it is
- *  in. */
+ *  in, and at 0.75 when the state came and no name was in it, which is how LV2
+ *  has it. */
 struct Sign {
   int parameter;
   double value;
 };
-constexpr Sign kNamed = {0, 1.25};
+constexpr Sign kNamed = {0, 1.25}, kUnnamed = {0, 0.75};
 constexpr unsigned long kPageColour = 0x0d1014, kParentColour = 0x203040;
 
 /** A host: blocks of audio, its own timers, and GLib only if it says so. */
@@ -132,6 +133,7 @@ struct Host {
   bool load(const std::string& path) {
     const auto found = sonore::host::describeFile(path);
     if (found.empty()) return false;
+    if (found[0].format == "LV2") sign = kUnnamed;
     plugin = sonore::host::loadPlugin(found[0]);
     return plugin && plugin->prepare(48000.0, 256);
   }
@@ -387,7 +389,8 @@ static void besideAnotherGtk(const std::string& path) {
 
 int main(int argc, char** argv) {
   std::printf("── web editors on x11 ──\n");
-  if (argc < 3) return std::printf("usage: web_editor_x11_test <plugin.clap> <plugin.vst3>\n"), 2;
+  if (argc < 4)
+    return std::printf("usage: web_editor_x11_test <plugin.clap> <plugin.vst3> <plugin.lv2>\n"), 2;
   // Held to the end. Xvfb starts itself afresh when its last client goes, and
   // each of the programs below would be the last: the next then found no server.
   if (!XOpenDisplay(nullptr)) return std::printf("  ---- SKIPPED: no display ----\n"), 0;
@@ -402,9 +405,9 @@ int main(int argc, char** argv) {
   }
   if (!here) return std::printf("  ---- SKIPPED: WebKitGTK is not installed ----\n"), 0;
 
-  for (int i = 1; i <= 2; ++i) {
+  for (int i = 1; i <= 3; ++i) {
     const std::string path = argv[i];
-    const std::string kind = i == 1 ? "CLAP" : "VST3";
+    const std::string kind = i == 1 ? "CLAP" : i == 2 ? "VST3" : "LV2";
     inItsOwn((kind + ", in a host with no GLib loop").c_str(), [&] { anEditor(path, false); });
     inItsOwn((kind + ", in a host that runs one").c_str(), [&] { anEditor(path, true); });
     inItsOwn((kind + ", whose window goes first").c_str(), [&] { theParentGoesFirst(path, false); });
@@ -413,7 +416,9 @@ int main(int argc, char** argv) {
     inItsOwn((kind + ", unloaded while its page starts").c_str(), [&] { unloadedEarly(path, false); });
     inItsOwn((kind + ", unloaded while its page starts, under GLib").c_str(),
              [&] { unloadedEarly(path, true); });
-    inItsOwn((kind + ", on a dense screen").c_str(), [&] { onADenseScreen(path); });
+    // An LV2 host says the scale as it opens the interface, which
+    // lv2_x11_ui_test does; ours has no say in it afterwards.
+    if (i != 3) inItsOwn((kind + ", on a dense screen").c_str(), [&] { onADenseScreen(path); });
     inItsOwn((kind + ", whose page dies").c_str(), [&] { thePageDies(path); });
   }
   inItsOwn("the view by itself", theViewAlone);

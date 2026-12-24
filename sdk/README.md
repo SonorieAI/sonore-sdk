@@ -509,8 +509,9 @@ Per platform:
   plugin refuse to load on half the distributions. It also means the SDK builds
   with no GTK dev packages installed.
 - **macOS**: WKWebView, driven through the Objective-C **runtime** rather than
-  written in Objective-C, so a generated project stays plain C++ with no `.mm`
-  file and no mixed-language build.
+  written in Objective-C, so a generated project stays plain C++. The one `.mm`
+  file is the SDK's own (`cmake/au_view_factory.mm`), which `sonore_add_au()`
+  compiles into an Audio Unit so that a host can find its editor.
 
 Only *embedded* windows are supported (floating is refused): it is what every
 host implements, and a second window lifetime is a second one to get wrong.

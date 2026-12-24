@@ -252,8 +252,11 @@ An editor with an undo history can make each load one undo step through
   window is the bar's height taller. On Linux it needs X11 (or XWayland) and
   neither GTK nor WebKitGTK. A build with a licence gate shows the webview
   instead.
-- **LV2** shows the webview on Windows. On Linux and macOS an LV2 build
-  promises no interface of its own, and the host shows its generic controls.
+- **LV2** shows the webview on Windows. On Linux it shows the webview or the
+  native editor, chosen as in CLAP and VST3 -- though never an editor of the
+  plugin's own (`createEditor`), which its DSP would have to make and an LV2
+  interface may not reach. On macOS an LV2 build promises no interface, and the
+  host shows its generic controls.
 
 The showcase example (`sdk/examples/showcase/`) is a larger editor: menus, a
 code editor, an SVG logo, a colour selector and the APVTS attachments.

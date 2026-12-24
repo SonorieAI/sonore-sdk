@@ -2027,7 +2027,11 @@ inline int ttlGeneratorMain(int argc, char** argv) {
   // host that believes it opens nothing and blames the plugin.
 #if defined(SONORE_LV2_UI)
   {
+#if defined(SONORE_LV2_UI_X11)
+    const char* uiType = "ui:X11UI";
+#else
     const char* uiType = "ui:WindowsUI";
+#endif
     // portNotification is what makes a host FORWARD the notify port to the
     // interface. Without it the plugin writes atoms nobody reads: the port
     // exists, the host runs it, and the UI is simply never told. That is the
@@ -2038,6 +2042,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
                  "    ui:binary <%s> ;\n"
                  "    lv2:extensionData ui:idleInterface , ui:resize ;\n"
                  "    lv2:requiredFeature ui:idleInterface , ui:parent ;\n"
+                 "    lv2:optionalFeature ui:touch , ui:resize , <http://lv2plug.in/ns/ext/options#options> ;\n"
                  "    ui:portNotification [\n"
                  "        ui:plugin <%s> ;\n"
                  "        lv2:symbol \"uiNotify\" ;\n"

@@ -19,14 +19,12 @@
 //   Windows (ui:WindowsUI): complete, and tested by embedding it in a real
 //       window and driving a real message loop, exactly as the CLAP and VST3
 //       GUI tests do.
-//   X11 (ui:X11UI): NOT built, and the reason is worth stating rather than
-//       leaving as an absence. The GTK backend this SDK carries embeds a
-//       GtkPlug INTO a parent window and never exposes an id of its own;
-//       LV2's X11 UI works the other way round, handing the host a window it
-//       will reparent. Bridging the two is a small change and an untestable
-//       one: WSL has no display, so it would ship having never been opened.
-//       The rest of this SDK does not claim what it has not run, and neither
-//       does this.
+//   X11 (ui:X11UI): the page or the native editor, chosen as in every other
+//       format when the interface opens. Both are run from idle(), which is
+//       all an LV2 host promises; without WebKitGTK a plugin with a page gets
+//       the native editor. Tested on an X server by lv2_x11_ui_test and
+//       web_editor_x11_test. Needs the X11 headers when the plugin is built,
+//       as the native editor does everywhere.
 //   Cocoa (ui:CocoaUI): macOS, same argument, and macOS is unverified here
 //       for the separate reason that CI cannot run at all.
 //
@@ -38,6 +36,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 
 // clap_wrapper.h is where the shared GUI machinery lives -- the per-platform
@@ -51,15 +50,15 @@
 
 #if defined(SONORE_HAS_WEBVIEW_BACKEND) && defined(_WIN32)
 #define SONORE_LV2_UI 1
+#elif defined(__linux__) && !defined(__ANDROID__) && defined(SONORE_X11_HEADERS)
+#define SONORE_LV2_UI 1
+#define SONORE_LV2_UI_X11 1
 #endif
 
 #if defined(SONORE_LV2_UI)
 
 namespace sonore {
 namespace lv2ui {
-
-using clapwrap::PlatformWebView;
-using clapwrap::uiHtml;
 
 // ── The LV2 UI ABI ───────────────────────────────────────────────────────────
 //
@@ -72,6 +71,7 @@ using clapwrap::uiHtml;
 #define SONORE_LV2_UI__parent SONORE_LV2_UI_URI "#parent"
 #define SONORE_LV2_UI__idleInterface SONORE_LV2_UI_URI "#idleInterface"
 #define SONORE_LV2_UI__resize SONORE_LV2_UI_URI "#resize"
+#define SONORE_LV2_UI__touch SONORE_LV2_UI_URI "#touch"
 
 using Lv2UiWidget = void*;
 using Lv2UiHandle = void*;
@@ -122,6 +122,14 @@ struct Lv2UiResize {
   int (*ui_resize)(void* handle, int width, int height);
 };
 
+/** LV2UI_Touch, transcribed: the optional ui:touch feature. A control has been
+ *  taken hold of, or let go: what lets a host stop playing automation on a
+ *  port while the user moves it. */
+struct Lv2UiTouch {
+  void* handle;
+  void (*touch)(void* handle, uint32_t portIndex, bool grabbed);
+};
+
 #define SONORE_LV2_OPTIONS__options "http://lv2plug.in/ns/ext/options#options"
 #define SONORE_LV2_UI__scaleFactor SONORE_LV2_UI_URI "#scaleFactor"
 
@@ -139,10 +147,11 @@ struct Lv2Option {
 };
 
 /** The host's ui:scaleFactor -- device pixels per logical pixel -- from the
- *  options it handed instantiate(), or 1 when it gave none. It is how LV2
- *  says what CLAP's set_scale and VST3's setContentScaleFactor say. */
-inline double hostScaleFactor(const Lv2Feature* const* features, LV2_URID_Map* map) {
-  if (!map || !map->map) return 1.0;
+ *  options it handed instantiate(), or `unsaid` when it gave none. It is how
+ *  LV2 says what CLAP's set_scale and VST3's setContentScaleFactor say. */
+inline double hostScaleFactor(const Lv2Feature* const* features, LV2_URID_Map* map,
+                              double unsaid = 1.0) {
+  if (!map || !map->map) return unsaid;
   const LV2_URID key = map->map(map->handle, SONORE_LV2_UI__scaleFactor);
   const LV2_URID atomFloat = map->map(map->handle, LV2_ATOM__Float);
   const LV2_URID atomDouble = map->map(map->handle, LV2_ATOM__Double);
@@ -158,9 +167,184 @@ inline double hostScaleFactor(const Lv2Feature* const* features, LV2_URID_Map* m
       if (v > 0.0 && v <= 8.0) return v; // the range guiSetScale accepts
     }
   }
-  return 1.0;
+  return unsaid;
+}
+
+/** The data of one of the host's features, or null when it has none by it. */
+inline void* featureData(const Lv2Feature* const* features, const char* uri) {
+  for (const Lv2Feature* const* f = features; f && *f; ++f)
+    if (std::strcmp((*f)->URI, uri) == 0) return (*f)->data;
+  return nullptr;
+}
+
+/** Ask the host for a size, in device pixels. False when it offers no way to,
+ *  or says no: it is then left to size the widget itself, which is legal. */
+inline bool requestSize(const Lv2UiResize* resize, int width, int height) {
+  return resize && resize->ui_resize && resize->ui_resize(resize->handle, width, height) == 0;
+}
+
+/** ui:touch, for a control that is a port. */
+inline void grab(const Lv2UiTouch* touch, int index, bool grabbed) {
+  if (touch && touch->touch && index >= 0 && index < kDesc.numParams)
+    touch->touch(touch->handle, (uint32_t) index, grabbed);
+}
+
+/** A key on the interface's keyboard, velocity 0 letting go. Down the
+ *  interface's own atom port, as a file to load goes: the plugin's MIDI input
+ *  is the host's to connect. Dropped, an LV2 instrument's keyboard played
+ *  nothing, in the one format where every other key of its page worked. */
+template <typename Ui>
+inline void writeNote(Ui* ui, int note, int velocity) {
+  if (!ui->write || !ui->uridMidiEvent || !ui->uridEventTransfer || note < 0 || note > 127) return;
+  if (velocity > 127) velocity = 127;
+  struct {
+    LV2_Atom atom;
+    uint8_t bytes[3];
+  } message{};
+  message.atom.size = 3;
+  message.atom.type = ui->uridMidiEvent;
+  message.bytes[0] = (uint8_t) (velocity > 0 ? 0x90 : 0x80);
+  message.bytes[1] = (uint8_t) note;
+  message.bytes[2] = (uint8_t) (velocity > 0 ? velocity : 0);
+  ui->write(ui->controller, (uint32_t) lv2::portUiControl(),
+            (uint32_t) (sizeof(LV2_Atom) + 3), ui->uridEventTransfer, &message);
 }
 } // namespace detail
+
+#if defined(SONORE_LV2_UI_X11)
+namespace native {
+
+// ── One open interface: the native editor ────────────────────────────────────
+
+/**
+ * The native editor as an LV2 interface. The host's thread calls everything
+ * here, idle() included, and idle() is where X is read -- so an edit is
+ * written straight to the host, with no queue in between, from inside a call
+ * the host made. The plugin may be in another process: an editor of the
+ * plugin's own, which its DSP makes, cannot be had here, and the one built
+ * from its parameters is shown.
+ */
+struct UiInstance {
+  Lv2UiWriteFunction write = nullptr;
+  Lv2UiController controller = nullptr;
+  const Lv2UiTouch* touch = nullptr;
+  LV2_URID uridEventTransfer = 0;
+  LV2_URID uridMidiEvent = 0;
+  gfx::NativeEditor editor;
+  /** What each control is at: what the host said or the user did, whichever
+   *  was last. */
+  float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+};
+
+inline gfx::EditorHost makeEditorHost(UiInstance* ui) {
+  const auto known = [](int index) { return index >= 0 && index < SONORE_NUM_PARAMS; };
+  gfx::EditorHost host;
+  host.getParameter = [ui, known](int index) { return known(index) ? ui->values[index] : 0.0f; };
+  host.setParameter = [ui, known](int index, float value) {
+    if (!known(index) || !uiMayWrite(kDesc, index)) return;
+    ui->values[index] = clampToRange(kDesc.params[index], value);
+    ui->write(ui->controller, (uint32_t) index, sizeof(float), 0, &ui->values[index]);
+  };
+  host.beginGesture = [ui](int index) {
+    if (uiMayWrite(kDesc, index)) detail::grab(ui->touch, index, true);
+  };
+  host.endGesture = [ui](int index) {
+    if (uiMayWrite(kDesc, index)) detail::grab(ui->touch, index, false);
+  };
+  // No keyboard where there is no way to send a note, which without urid:map
+  // there is not.
+  if (kDesc.isInstrument && ui->uridMidiEvent) {
+    host.noteOn = [ui](int note, float velocity) {
+      const int v = (int) (velocity * 127.0f);
+      detail::writeNote(ui, note, v < 1 ? 1 : v);
+    };
+    host.noteOff = [ui](int note) { detail::writeNote(ui, note, 0); };
+  }
+  return host;
+}
+
+inline Lv2UiHandle instantiate(Lv2UiWriteFunction writeFunction, Lv2UiController controller,
+                               Lv2UiWidget* widget, const Lv2Feature* const* features) {
+  void* const parent = detail::featureData(features, SONORE_LV2_UI__parent);
+  if (!parent || !gfx::NativeEditor::isAvailable()) return nullptr;
+  auto* ui = new UiInstance();
+  ui->write = writeFunction;
+  ui->controller = controller;
+  ui->touch = (const Lv2UiTouch*) detail::featureData(features, SONORE_LV2_UI__touch);
+  auto* const map = (LV2_URID_Map*) detail::featureData(features, LV2_URID__map);
+  if (map && map->map) {
+    ui->uridEventTransfer = map->map(map->handle, LV2_ATOM__eventTransfer);
+    ui->uridMidiEvent = map->map(map->handle, LV2_MIDI__MidiEvent);
+  }
+  for (int i = 0; i < SONORE_NUM_PARAMS && i < kDesc.numParams; ++i)
+    ui->values[i] = kDesc.params[i].defaultValue;
+
+  uint32_t width = SONORE_UI_WIDTH, height = SONORE_UI_HEIGHT;
+  clapwrap::clampEditorSize(&width, &height);
+  const auto* const resize = (const Lv2UiResize*) detail::featureData(features, SONORE_LV2_UI__resize);
+  // BEFORE open: the border is built there and reads the limits then. No edge
+  // to drag where the host has given no way to ask for another size.
+  auto limits = kDesc.editorLimits;
+  if (!resize) limits.resizableHorizontally = limits.resizableVertically = false;
+  ui->editor.setResizeLimits(limits);
+  ui->editor.onRequestResize = [ui, resize](int w, int h) {
+    const float scale = ui->editor.scale();
+    if (detail::requestSize(resize, (int) ((float) w * scale + 0.5f), (int) ((float) h * scale + 0.5f)))
+      ui->editor.setSize(w, h);
+  };
+  if (!ui->editor.open(parent, kDesc.params, (int) kDesc.numParams, makeEditorHost(ui), (int) width,
+                       (int) height)) {
+    delete ui;
+    return nullptr;
+  }
+  const double said = detail::hostScaleFactor(features, map, 0.0);
+  if (said > 0.0) ui->editor.setScale((float) said);
+  const float scale = ui->editor.scale();
+  detail::requestSize(resize, (int) ((float) width * scale + 0.5f), (int) ((float) height * scale + 0.5f));
+  *widget = (Lv2UiWidget) ui->editor.handle();
+  return (Lv2UiHandle) ui;
+}
+
+inline void cleanup(Lv2UiHandle handle) { delete (UiInstance*) handle; }
+
+/** The host telling the interface a control moved. The editor reads it on its
+ *  next tick, so there is nothing here to push and nothing to echo. */
+inline void portEvent(Lv2UiHandle handle, uint32_t portIndex, uint32_t bufferSize, uint32_t format,
+                      const void* buffer) {
+  auto* ui = (UiInstance*) handle;
+  if (!ui || !buffer || format != 0 || bufferSize != sizeof(float)) return;
+  if (portIndex >= (uint32_t) SONORE_NUM_PARAMS) return; // a meter, or not ours
+  float value = 0.0f;
+  std::memcpy(&value, buffer, sizeof(value));
+  ui->values[portIndex] = clampToRange(kDesc.params[portIndex], value);
+}
+
+/** The only clock and the only chance to read X that LV2 gives. Non-zero says
+ *  the interface is gone, which it is once somebody has destroyed its window. */
+inline int idle(Lv2UiHandle handle) {
+  auto* ui = (UiInstance*) handle;
+  if (!ui) return 0;
+  ui->editor.pumpEvents();
+  return ui->editor.isOpen() ? 0 : 1;
+}
+
+inline int resized(Lv2UiHandle handle, int width, int height) {
+  auto* ui = (UiInstance*) handle;
+  const float scale = ui->editor.scale() > 0.0f ? ui->editor.scale() : 1.0f;
+  uint32_t w = (uint32_t) ((float) width / scale + 0.5f), h = (uint32_t) ((float) height / scale + 0.5f);
+  clapwrap::clampEditorSize(&w, &h);
+  ui->editor.setSize((int) w, (int) h);
+  return 0;
+}
+
+} // namespace native
+#endif // SONORE_LV2_UI_X11
+
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+namespace page {
+
+using clapwrap::PlatformWebView;
+using clapwrap::uiHtml;
 
 // ── One open interface ───────────────────────────────────────────────────────
 
@@ -179,6 +363,7 @@ struct UiInstance {
   PlatformWebView webview;
   Lv2UiWriteFunction write = nullptr;
   Lv2UiController controller = nullptr;
+  const Lv2UiTouch* touch = nullptr;
   /** What the page said, waiting to be handed to the host on the next idle().
    *  The WebView delivers its messages on its own callback and the host owns
    *  the thread that may call write_function, so the two are kept apart by
@@ -240,6 +425,9 @@ struct UiInstance {
    *  dialog's caller, which would otherwise come back to freed memory. */
   int dialogsOpen = 0;
   bool cleanedUp = false;
+  /** Gone when this is: idle() may find so, coming back from a page's message
+   *  that had the host close the interface. */
+  std::shared_ptr<int> alive = std::make_shared<int>(0);
 #if defined(SONORE_LICENSED_BUILD)
   int licenseUi = -1; ///< See clapwrap::licenceScript.
 #endif
@@ -330,26 +518,6 @@ inline void pageUp(UiInstance* ui) {
   if (!js.empty()) ui->webview.eval(js);
 }
 
-/** A key on the page's keyboard, velocity 0 letting go. Down the interface's
- *  own atom port, as a file to load goes: the plugin's MIDI input is the
- *  host's to connect. Dropped, an LV2 instrument's keyboard played nothing,
- *  in the one format where every other key of its page worked. */
-inline void writeNote(UiInstance* ui, int note, int velocity) {
-  if (!ui->write || !ui->uridMidiEvent || !ui->uridEventTransfer || note < 0 || note > 127) return;
-  if (velocity > 127) velocity = 127;
-  struct {
-    LV2_Atom atom;
-    uint8_t bytes[3];
-  } message{};
-  message.atom.size = 3;
-  message.atom.type = ui->uridMidiEvent;
-  message.bytes[0] = (uint8_t) (velocity > 0 ? 0x90 : 0x80);
-  message.bytes[1] = (uint8_t) note;
-  message.bytes[2] = (uint8_t) (velocity > 0 ? velocity : 0);
-  ui->write(ui->controller, (uint32_t) lv2::portUiControl(),
-            (uint32_t) (sizeof(LV2_Atom) + 3), ui->uridEventTransfer, &message);
-}
-
 inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
   // Nothing an interface may not write: out of range, or a parameter the
   // plugin REPORTS (readOnly). See uiMayWrite.
@@ -400,10 +568,10 @@ inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
       e.index = m.index;
       break;
     case BridgeMessage::Kind::NoteOn:
-      writeNote(ui, m.note, m.velocity < 1 ? 1 : m.velocity);
+      detail::writeNote(ui, m.note, m.velocity < 1 ? 1 : m.velocity);
       return;
     case BridgeMessage::Kind::NoteOff:
-      writeNote(ui, m.note, 0);
+      detail::writeNote(ui, m.note, 0);
       return;
     default:
       // A preset is something the HOST applies. Dropped rather than
@@ -437,6 +605,7 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor*, const char* /*pluginUri*/
   auto* ui = new UiInstance();
   ui->write = writeFunction;
   ui->controller = controller;
+  ui->touch = (const Lv2UiTouch*) detail::featureData(features, SONORE_LV2_UI__touch);
   if (map && map->map) {
     ui->uridAtomSequence = map->map(map->handle, LV2_ATOM__Sequence);
     ui->uridEventTransfer = map->map(map->handle, LV2_ATOM__eventTransfer);
@@ -465,8 +634,14 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor*, const char* /*pluginUri*/
   const double scale = detail::hostScaleFactor(features, map);
   width = (uint32_t) ((double) width * scale + 0.5);
   height = (uint32_t) ((double) height * scale + 0.5);
+#if defined(_WIN32)
   const bool created =
       ui->webview.create((HWND) parent, width, height, uiHtml(), bridgeScript(kDesc), kDesc.id);
+#else
+  ui->webview.setScale(scale);
+  const bool created = ui->webview.create((unsigned long) (uintptr_t) parent, width, height, uiHtml(),
+                                          bridgeScript(kDesc), kDesc.id);
+#endif
   if (!created) {
     delete ui;
     return nullptr;
@@ -481,7 +656,12 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor*, const char* /*pluginUri*/
     }
   }
 
+#if defined(_WIN32)
   *widget = (Lv2UiWidget) ui->webview.hwnd();
+#else
+  ui->webview.setVisible(true);
+  *widget = (Lv2UiWidget) (uintptr_t) ui->webview.plugWindow();
+#endif
   return (Lv2UiHandle) ui;
 }
 
@@ -605,6 +785,16 @@ inline void portEvent(Lv2UiHandle handle, uint32_t portIndex, uint32_t bufferSiz
 inline int idle(Lv2UiHandle handle) {
   auto* ui = (UiInstance*) handle;
   if (!ui) return 0;
+#if !defined(_WIN32)
+  // GTK is run from here where the host does not run it itself, and what the
+  // page says arrives inside.
+  {
+    const std::weak_ptr<int> alive = ui->alive;
+    ui->webview.pump();
+    if (alive.expired()) return 0;
+  }
+  if (!ui->webview.handle()) return 1; // somebody destroyed the window around it
+#endif
 
   // Ask what the plugin has, until it says. An interface opened after the
   // plugin has missed every change, so being told is not enough on its own --
@@ -648,15 +838,15 @@ inline int idle(Lv2UiHandle handle) {
       ui->webview.eval(call);
     }
   }
-  // Nothing is pumped here. The WebView's messages are dispatched by the
+  // Nothing is pumped here on Windows. The WebView's messages are dispatched by the
   // host's own message loop -- the same loop that calls idle() -- and a
   // second loop inside a callback is how a plugin deadlocks a DAW.
   UiEventQueue::Event e{};
   while (ui->queue.pop(&e)) {
     if (e.kind != UiEventQueue::Event::Kind::ParamSet) {
-      // Gestures have no LV2 spelling on an ordinary control port: touch is a
-      // separate extension a host may not implement. Dropped rather than sent
-      // as a value the host would apply.
+      // ui:touch, for a host that offers it; there is no other way to say so.
+      if (e.kind == UiEventQueue::Event::Kind::GestureBegin) detail::grab(ui->touch, e.index, true);
+      if (e.kind == UiEventQueue::Event::Kind::GestureEnd) detail::grab(ui->touch, e.index, false);
       continue;
     }
     if (e.index < 0 || e.index >= kDesc.numParams) continue;
@@ -679,20 +869,103 @@ inline int idle(Lv2UiHandle handle) {
   return 0;
 }
 
+inline int resized(Lv2UiHandle handle, int width, int height) {
+  uint32_t w = (uint32_t) width, h = (uint32_t) height;
+  clapwrap::clampEditorSize(&w, &h);
+  ((UiInstance*) handle)->webview.setSize(w, h);
+  return 0;
+}
+
+} // namespace page
+#endif // SONORE_HAS_WEBVIEW_BACKEND
+
+#if defined(SONORE_LV2_UI_X11)
+
+// ── Either, behind one descriptor ────────────────────────────────────────────
+
+/** The handle a host on X11 is given: which of the two opened, and it. */
+struct OpenUi {
+  bool isPage = false;
+  Lv2UiHandle ui = nullptr;
+};
+
+inline Lv2UiHandle instantiate(const Lv2UiDescriptor* d, const char* pluginUri,
+                               const char* bundlePath, Lv2UiWriteFunction writeFunction,
+                               Lv2UiController controller, Lv2UiWidget* widget,
+                               const Lv2Feature* const* features) {
+  if (!widget || !writeFunction) return nullptr;
+  *widget = nullptr;
+  clapwrap::editorOpening(); // a licence found now is one less page to show
+  OpenUi open;
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  open.isPage = clapwrap::editorChoice().backend == EditorBackend::Web;
+  if (open.isPage)
+    open.ui = page::instantiate(d, pluginUri, bundlePath, writeFunction, controller, widget, features);
+#else
+  (void) d, (void) pluginUri, (void) bundlePath;
+#endif
+  if (!open.ui) {
+    open.isPage = false;
+    open.ui = native::instantiate(writeFunction, controller, widget, features);
+  }
+  return open.ui ? new OpenUi(open) : nullptr;
+}
+
+// Each lets go of the OpenUi before it goes in: what is inside may have the
+// host close the interface, which deletes it.
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+#define SONORE_LV2_EITHER(call) (open.isPage ? page::call : native::call)
+#else
+#define SONORE_LV2_EITHER(call) native::call
+#endif
+
+inline void cleanup(Lv2UiHandle handle) {
+  if (!handle) return;
+  const OpenUi open = *(OpenUi*) handle;
+  delete (OpenUi*) handle;
+  SONORE_LV2_EITHER(cleanup(open.ui));
+}
+
+inline void portEvent(Lv2UiHandle handle, uint32_t portIndex, uint32_t bufferSize, uint32_t format,
+                      const void* buffer) {
+  if (!handle) return;
+  const OpenUi open = *(OpenUi*) handle;
+  SONORE_LV2_EITHER(portEvent(open.ui, portIndex, bufferSize, format, buffer));
+}
+
+inline int idle(Lv2UiHandle handle) {
+  if (!handle) return 0;
+  const OpenUi open = *(OpenUi*) handle;
+  return SONORE_LV2_EITHER(idle(open.ui));
+}
+
+inline int resized(Lv2UiHandle handle, int width, int height) {
+  const OpenUi open = *(OpenUi*) handle;
+  return SONORE_LV2_EITHER(resized(open.ui, width, height));
+}
+
+#undef SONORE_LV2_EITHER
+
+#else
+
+using page::cleanup;
+using page::idle;
+using page::instantiate;
+using page::portEvent;
+using page::resized;
+
+#endif
+
 /** ui:resize as the interface's own: the host tells it the size its window
- *  now is -- a plugin window dragged larger -- and the page follows, within
+ *  now is -- a plugin window dragged larger -- and the editor follows, within
  *  the plugin's editor limits. A plugin whose editor resizes on neither axis
  *  refuses. Without it the page stayed the size it opened at inside a host
  *  window of any size. The handle field is the host's to ignore here: the
  *  interface's own handle is the first argument. */
 inline int uiResize(void* handle, int width, int height) {
-  auto* ui = (UiInstance*) handle;
-  if (!ui || width <= 0 || height <= 0) return 1;
+  if (!handle || width <= 0 || height <= 0) return 1;
   if (!kDesc.editorLimits.resizableHorizontally && !kDesc.editorLimits.resizableVertically) return 1;
-  uint32_t w = (uint32_t) width, h = (uint32_t) height;
-  clapwrap::clampEditorSize(&w, &h);
-  ui->webview.setSize(w, h);
-  return 0;
+  return resized((Lv2UiHandle) handle, width, height);
 }
 
 inline const void* extensionData(const char* uri) {
