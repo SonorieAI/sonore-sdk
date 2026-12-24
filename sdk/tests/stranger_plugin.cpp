@@ -863,7 +863,8 @@ bool lv2Echo(Lv2* self) {
   out->atom.type = self->sequence;
   out->atom.size = used;
   out->body.unit = out->body.pad = 0;
-  if (auto* meter = static_cast<float*>(self->port[10])) *meter = (float) self->heard;
+  // A half before any note, which is what the meter of the other formats reads.
+  if (auto* meter = static_cast<float*>(self->port[10])) *meter = 0.5f + (float) self->heard;
   return room >= 20000 - sizeof(LV2_Atom);
 }
 void lv2Run(LV2_Handle self, uint32_t frames) {
