@@ -1807,6 +1807,26 @@ void testReadAheadClients() {
   check(all() && first.turns.load() == 0, "each that stays gets its turns, and the one removed before its first gets none");
   for (Napper& n : more) thread.removeTimeSliceClient(&n);
   check(thread.getNumClients() == 0, "and all of them can leave");
+
+  // Asked for in the middle of its own turn, by whoever just gave it work.
+  // The turn's "not until I am asked" was written over the asking.
+  struct Sleeper : ReadAheadThread::Client {
+    std::atomic<int> turns{0};
+    std::atomic<bool> go{false};
+    int useTimeSlice() override {
+      ++turns;
+      while (!go.load()) std::this_thread::yield();
+      return -1;
+    }
+  } sleeper;
+  thread.addTimeSliceClient(&sleeper);
+  while (sleeper.turns.load() == 0) std::this_thread::yield();
+  thread.moveToFrontOfQueue(&sleeper);
+  sleeper.go = true;
+  for (int i = 0; i < 300 && sleeper.turns.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  check(sleeper.turns.load() == 2, "a turn asked for during a turn follows it, and only the one");
+  thread.removeTimeSliceClient(&sleeper);
 }
 
 int main() {

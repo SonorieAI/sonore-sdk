@@ -1650,12 +1650,14 @@ public:
     serviced_.wait(lock, [&] { return current_ != client; });
   }
 
-  /** [not the audio thread] Give `client` the next turn, now. */
+  /** [not the audio thread] Give `client` the next turn, now. Asked while the
+   *  client is in the middle of one, it gets another straight after,
+   *  whatever that one returns. */
   void moveToFrontOfQueue(Client* client) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       for (Entry& e : clients_)
-        if (e.client == client) e.due = Clock::now();
+        if (e.client == client) e.due = Clock::now(), e.asked = true;
     }
     wake_.notify_all();
   }
@@ -1672,6 +1674,7 @@ private:
   struct Entry {
     Client* client;
     Clock::time_point due;
+    bool asked = false; ///< by moveToFrontOfQueue(), since its last turn began
   };
 
   void run() {
@@ -1697,6 +1700,7 @@ private:
       }
       Client* client = clients_[next].client;
       current_ = client;
+      clients_[next].asked = false;
       lock.unlock();
       int wait = 0;
       try {
@@ -1706,8 +1710,10 @@ private:
       }
       lock.lock();
       current_ = nullptr;
+      // Not over a turn asked for during this one: it was, and a client that
+      // returned "until asked" had been, and slept for good.
       for (Entry& e : clients_)
-        if (e.client == client)
+        if (e.client == client && !e.asked)
           e.due = wait < 0 ? (Clock::time_point::max)() : Clock::now() + std::chrono::milliseconds(wait);
       serviced_.notify_all();
     }
