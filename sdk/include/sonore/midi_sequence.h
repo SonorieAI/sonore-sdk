@@ -72,11 +72,16 @@ public:
    *  the next change. */
   const std::vector<SequenceEvent>& events() const { return events_; }
 
-  /** Add `message` at `time` seconds, a negative time taken as 0. It goes at
-   *  the end, unpaired: sort() and updateMatchedPairs() put it in its place. */
+  /** Add `message` at `time` seconds, a negative time -- or one that is not
+   *  a number -- taken as 0. It goes at the end, unpaired: sort() and
+   *  updateMatchedPairs() put it in its place. */
   void addEvent(const MidiMessage& message, double time) {
     SequenceEvent event;
-    event.time = time < 0.0 ? 0.0 : time;
+    // A NaN passed `time < 0`, and is neither before nor after any time: in
+    // the sort it was "the same instant" as everything, which is not an
+    // order, and the timeline came out of it with later events before
+    // earlier ones and a search that skipped them.
+    event.time = time >= 0.0 ? time : 0.0;
     event.message = message;
     events_.push_back(event);
     sorted_ = false;

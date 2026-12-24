@@ -10595,6 +10595,23 @@ static void testMidiSequence() {
     checkNear(sequence.noteLength(0), 1.0, 1e-9, "a note knows how long it lasts");
     checkNear(sequence.noteLength(1), 2.0, 1e-9, "…and so does the one that overlaps it");
   }
+  {
+    // A time that is not a number is the start, as a negative one is: it
+    // was kept, and sorted as the same instant as everything else.
+    MidiSequence sequence;
+    for (int i = 0; i < 40; ++i) {
+      sequence.addEvent(MidiMessage::controlChange(0, 1, i), 1.0 + 0.1 * (39 - i));
+      if (i % 7 == 3) sequence.addEvent(MidiMessage::controlChange(0, 2, i), std::nan(""));
+    }
+    sequence.sort();
+    bool ordered = true, nanKept = false;
+    for (size_t i = 0; i < sequence.size(); ++i) {
+      if (sequence[i].time != sequence[i].time) nanKept = true;
+      if (i > 0 && !(sequence[i - 1].time <= sequence[i].time)) ordered = false;
+    }
+    check(!nanKept && ordered && sequence[0].time == 0.0,
+          "a MIDI sequence takes a NaN time as 0, and sorts into order around it");
+  }
 
   // TWO NOTES OF THE SAME PITCH, OVERLAPPING. The case that breaks the
   // obvious implementation: "find the next note-off for this pitch" gives the
