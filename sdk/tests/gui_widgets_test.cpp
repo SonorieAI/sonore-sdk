@@ -26,6 +26,7 @@
 #include <sonore/gfx/file_chooser.h>
 #include <sonore/gfx/graphics.h>
 #include <sonore/gfx/key_mapping_editor.h>
+#include <sonore/gfx/lookandfeel_versions.h>
 #include <sonore/gfx/menu_bar.h>
 #include <sonore/gfx/multi_document.h>
 #include <sonore/gfx/side_panel.h>
@@ -1714,6 +1715,60 @@ void testHandlersThatDelete() {
   }
 }
 
+// A choice longer than its box ran on over the arrow and was cut off by the
+// next control: "24G1WG4 (NVIDIA High Definition A" in a device list.
+void testLongChoice() {
+  if (!g_font.isValid()) return;
+  const std::string name = "24G1WG4 (NVIDIA High Definition Audio)";
+  const std::string dots = "\xE2\x80\xA6";
+  check(g_font.fitted(name, 1000.0f) == name && g_font.fitted("", 5.0f).empty() && g_font.fitted(name, 1.0f).empty(),
+        "text that fits is left alone, and none is drawn where nothing fits");
+  bool within = true, whole = true;
+  size_t longest = 0;
+  // An e with a separate acute after every one: never an e without its accent.
+  std::string accents;
+  for (int i = 0; i < 20; ++i) accents += "e\xCC\x81";
+  for (float w = 32.0f; w < 200.0f; w += 3.0f) {
+    const std::string cut = g_font.fitted(name, w), marked = g_font.fitted(accents, w);
+    const size_t shown = cut == name ? cut.size() : cut.size() - 2; // the ellipsis is one character
+    within = within && g_font.stringWidth(cut) <= w && shown >= longest &&
+             (cut == name || (cut.size() > 3 && cut.substr(cut.size() - 3) == dots && cut[cut.size() - 4] != ' '));
+    longest = shown;
+    if (marked != accents) whole = whole && marked.size() >= 3 && (marked.size() - 3) % 3 == 0;
+  }
+  check(within, "a longer name ends in an ellipsis, inside the width, with more of it the wider it gets");
+  check(whole, "...and is never cut between a letter and its accent");
+
+  LookAndFeel plain;
+  LookAndFeel_V1 v1;
+  LookAndFeel_V2 v2;
+  LookAndFeel_V3 v3;
+  LookAndFeel_V4 v4;
+  int over = 0;
+  for (LookAndFeel* look : {(LookAndFeel*) &plain, (LookAndFeel*) &v1, (LookAndFeel*) &v2, (LookAndFeel*) &v3, (LookAndFeel*) &v4}) {
+    Bitmap longOne(200, 24), shortOne(200, 24);
+    const Rect box(0.0f, 0.0f, 140.0f, 24.0f);
+    {
+      Graphics g(longOne);
+      look->drawComboBox(g, box, name, g_font, WidgetState{});
+    }
+    {
+      Graphics g(shortOne);
+      look->drawComboBox(g, box, "A", g_font, WidgetState{});
+    }
+    bool same = true;
+    for (int y = 0; y < 24; ++y)
+      for (int px = 124; px < 200; ++px) {
+        const PremulColour a = longOne.pixelAt(px, y), b = shortOne.pixelAt(px, y);
+        same = same && a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+      }
+    if (!same) ++over;
+  }
+  char text[120];
+  std::snprintf(text, sizeof(text), "a drop-down's arrow is clear of a long choice in every look (%d of 5 drawn over)", over);
+  check(over == 0, text);
+}
+
 } // namespace
 
 int main() {
@@ -1730,6 +1785,7 @@ int main() {
   testFileComponents();
   testHandlersThatDelete();
   testHiddenFocus();
+  testLongChoice();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   std::printf(g_failures == 0 ? "GUI WIDGETS TESTS PASSED\n" : "GUI WIDGETS TESTS FAILED\n");
   return g_failures == 0 ? 0 : 1;

@@ -432,6 +432,44 @@ public:
     draw(g, utf8, x, baseline);
   }
 
+  /**
+   * `utf8`, or as much of its beginning as fits `maxWidth` with "…" after it;
+   * empty when not even that fits. Cut only where a caret could stand: never
+   * between a letter and its marks, or inside a conjunct.
+   */
+  std::string fitted(const std::string& utf8, float maxWidth) const {
+    if (!isValid() || stringWidth(utf8) <= maxWidth) return utf8;
+    std::vector<size_t> cuts; // the first byte of each character a cut may come before
+    {
+      const CharacterLayout layout = layoutCharacters(utf8);
+      size_t k = 0;
+      for (size_t i = 0; i < utf8.size(); ++k) {
+        if (k < layout.stop.size() && layout.stop[k]) cuts.push_back(i);
+        nextCodepoint(utf8, i);
+      }
+    }
+    const auto upTo = [&](size_t cut) {
+      size_t end = cut;
+      while (end > 0 && utf8[end - 1] == ' ') --end; // "High…", not "High …"
+      return utf8.substr(0, end) + "\xE2\x80\xA6";
+    };
+    // The most that fits. Shaped text need not grow evenly, so what the search
+    // settles on is measured itself, not inferred.
+    size_t low = 0, high = cuts.size();
+    std::string best;
+    while (low < high) {
+      const size_t mid = low + (high - low) / 2;
+      std::string text = upTo(cuts[mid]);
+      if (stringWidth(text) <= maxWidth) {
+        best = std::move(text);
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return best;
+  }
+
   // ── More than one line ───────────────────────────────────────────────────
 
   /**

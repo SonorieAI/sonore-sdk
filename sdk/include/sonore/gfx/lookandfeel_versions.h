@@ -301,7 +301,8 @@ public:
     g.setColour(st.enabled ? text() : dimText());
     g.fillPath(detail::lafDownTriangle(button));
     g.setColour(st.enabled ? text() : dimText());
-    font.drawIn(g, label, Rect(area.x + 5.0f, area.y, area.w - b - 10.0f, area.h), Justify::Left);
+    font.drawIn(g, font.fitted(label, area.w - b - 10.0f), Rect(area.x + 5.0f, area.y, area.w - b - 10.0f, area.h),
+                Justify::Left);
   }
 
   void drawScrollBar(Graphics& g, const Rect& track, const Rect& thumb, bool vertical,
@@ -544,7 +545,8 @@ public:
     g.setColour(Colour(0, 0, 0, st.enabled ? 0xCC : 0x55));
     g.fillPath(detail::lafDownTriangle(button));
     g.setColour(st.enabled ? text() : dimText());
-    font.drawIn(g, label, Rect(area.x + 5.0f, area.y, area.w - b - 10.0f, area.h), Justify::Left);
+    font.drawIn(g, font.fitted(label, area.w - b - 10.0f), Rect(area.x + 5.0f, area.y, area.w - b - 10.0f, area.h),
+                Justify::Left);
   }
 
   void drawScrollBar(Graphics& g, const Rect& track, const Rect& thumb, bool vertical,
@@ -826,7 +828,8 @@ public:
     g.setColour(Colour(0, 0, 0, st.enabled ? 0xA0 : 0x50));
     g.fillPath(detail::lafDownTriangle(Rect(area.right() - b, area.y, b, b)));
     g.setColour(st.enabled ? text() : dimText());
-    font.drawIn(g, label, Rect(area.x + 5.0f, area.y, area.w - b - 10.0f, area.h), Justify::Left);
+    font.drawIn(g, font.fitted(label, area.w - b - 10.0f), Rect(area.x + 5.0f, area.y, area.w - b - 10.0f, area.h),
+                Justify::Left);
   }
 
   void drawScrollBar(Graphics& g, const Rect& track, const Rect& thumb, bool vertical,
@@ -1163,7 +1166,8 @@ public:
     g.setColour(ui(ColourScheme::defaultText).withMultipliedAlpha(st.enabled ? 0.9f : 0.3f));
     g.strokePath(arrow, StrokeStyle{2.0f, LineJoin::Round, LineCap::Round});
     g.setColour(st.enabled ? text() : dimText());
-    font.drawIn(g, label, Rect(area.x + 6.0f, area.y, area.w - 32.0f, area.h), Justify::Left);
+    font.drawIn(g, font.fitted(label, area.w - 32.0f), Rect(area.x + 6.0f, area.y, area.w - 32.0f, area.h),
+                Justify::Left);
   }
 
   void drawScrollBar(Graphics& g, const Rect& track, const Rect& thumb, bool vertical,
