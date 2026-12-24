@@ -491,6 +491,10 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Two copies of an application that share a settings file keep each other's changes. `PropertiesFile::save()` wrote its own idea of the whole file, so the last one to save undid the other's; it now reads the file first and writes only what this copy set, removed or cleared.
+- A settings file that cannot be parsed is kept beside the new one as `<name>.damaged`. The next save wrote over it, so one typo in a file edited by hand lost every setting in it.
+- A settings file another program holds open for a moment is waited for, and one that cannot be read at all is not written over. A save after a failed read left a file with one setting in it.
+- `PropertiesFile::getIntValue` of a number too large for an `int` is the nearest one that fits, on every platform. It depended on the platform's `long`.
 - A preset loaded from outside the user's folder is no longer taken for the preset of the same name in it: Save, Rename and Delete in the preset bar acted on the user's own one.
 - Two instances of a plugin share a preset folder, and a name one had just saved was given out again by the other, which left two presets of one name. Saving, renaming, duplicating and importing read the folder first.
 - A state too large for a preset file (256 MB) is refused when it is saved, not when it is next loaded, and the preset already there is kept. One with 64 tags of the full length reads back.

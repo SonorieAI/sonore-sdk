@@ -1171,6 +1171,121 @@ static void testApplicationProperties() {
           "and succeeds once the other holder lets go");
   }
 
+  // Two copies of an application, one file. Each read it at its start, and
+  // each save wrote every value back as it had been then.
+  for (const bool lock : {false, true}) {
+    const std::string path = u8(gTempRoot / (lock ? "shared-locked.settings" : "shared.settings"));
+    PropertiesFile::Options o;
+    o.useProcessLock = lock;
+    o.millisecondsBeforeSaving = -1;
+    PropertiesFile first(path, o);
+    first.setValue("theme", "dark");
+    first.setValue("old", "1");
+    first.setValue("both", "0");
+    check(first.save(), lock ? "the same under the process lock: one copy saves" : "one copy of an application saves");
+    PropertiesFile second(path, o);
+    first.setValue("folder", "C:\\Samples");
+    first.removeValue("old");
+    first.setValue("both", "first");
+    check(first.save(), "it saves again with another open, which has what it had");
+    second.setValue("theme", "light");
+    second.setValue("both", "second");
+    check(second.save(), "and that one saves a change of its own");
+    PropertiesFile back(path, o);
+    check(back.getValue("folder") == "C:\\Samples" && !back.containsKey("old"),
+          "what the first saved, and removed, is still so");
+    check(back.getValue("theme") == "light" && back.getValue("both") == "second",
+          "beside what the second changed; of a key both changed, the later save");
+    check(second.getValue("folder") == "C:\\Samples" && second.hasPendingChange(),
+          "and the second shows it, as a change");
+    second.clear();
+    second.setValue("only", "this");
+    check(second.save() && PropertiesFile(path, o).getAllKeys() == std::vector<std::string>{"only"},
+          "a clear() clears what is on the disk, not only what was read");
+    pathio::remove(path.c_str());
+    check(second.save() && PropertiesFile(path, o).getValue("only") == "this",
+          "and a file deleted meanwhile is written whole");
+  }
+
+  // A typo made by hand. It loaded as nothing, and nothing was saved over it.
+  {
+    const std::string path = u8(gTempRoot / "typo.settings");
+    const std::string typo =
+        "<PROPERTIES>\n  <VALUE name=\"licence\" val=\"LIC-9\"/>\n  <VALUE name=\"x\" val=oops/>\n</PROPERTIES>\n";
+    PropertiesFile::Options o;
+    o.millisecondsBeforeSaving = -1;
+    for (const char* kept : {".damaged", ".damaged-2"}) {
+      writeText(path, typo);
+      PropertiesFile file(path, o);
+      check(!file.isValidFile(), "a file with a typo in it does not load");
+      file.setValue("window", "10 20");
+      check(file.save() && file.isValidFile() && PropertiesFile(path, o).getValue("window") == "10 20",
+            "a save makes a good one");
+      check(readText(path + kept) == typo, std::string("and the one with the typo is kept, as " + std::string(kept)).c_str());
+    }
+  }
+
+  // A file that is there and cannot be opened is not a first run.
+  {
+    const std::string path = u8(gTempRoot / "held.settings");
+    PropertiesFile::Options o;
+    o.millisecondsBeforeSaving = -1;
+    {
+      PropertiesFile file(path, o);
+      file.setValue("theme", "dark");
+      file.save();
+    }
+    const char* const kId = "com.sonorie.test.held";
+    check(UserSettings::writeString(kId, "folder", "D:/Kicks"), "a plugin's setting saves");
+    const std::string settings = userSettingsPath(kId);
+#if defined(_WIN32)
+    const auto hold = [](const std::string& p) {
+      return CreateFileW(pathio::widen(p.c_str()).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+    const HANDLE a = hold(path), b = hold(settings);
+    const bool held = a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE;
+#else
+    ::chmod(path.c_str(), 0);
+    ::chmod(settings.c_str(), 0);
+    std::FILE* probe = std::fopen(path.c_str(), "rb"); // an administrator reads it all the same
+    const bool held = probe == nullptr;
+    if (probe) std::fclose(probe);
+#endif
+    if (held) {
+      PropertiesFile file(path, o);
+      file.setValue("window", "10 20");
+      check(!file.isValidFile() && !file.save() && file.needsToBeSaved(),
+            "one that cannot be opened is not saved over, and the change waits");
+      check(!UserSettings::writeString(kId, "other", "x"), "nor is a plugin's");
+#if defined(_WIN32)
+      CloseHandle(a);
+      CloseHandle(b);
+#else
+      ::chmod(path.c_str(), 0644);
+      ::chmod(settings.c_str(), 0644);
+#endif
+      check(file.save() && PropertiesFile(path, o).getValue("theme") == "dark" &&
+                PropertiesFile(path, o).getValue("window") == "10 20",
+            "it saves once it can be, beside what was in it");
+      check(UserSettings::writeString(kId, "other", "x") &&
+                UserSettings::readString(kId, "folder") == "D:/Kicks",
+            "and so does the plugin's");
+    } else {
+      std::printf("  ---- run as somebody who can open anything: not checked ----\n");
+    }
+  }
+
+  {
+    PropertiesFile::Options o;
+    o.millisecondsBeforeSaving = -1;
+    o.doNotSave = true;
+    PropertiesFile file(u8(gTempRoot / "numbers.settings"), o);
+    file.setValue("big", "4294967296");
+    file.setValue("small", "-99999999999999999999999");
+    check(file.getIntValue("big") == 2147483647 && file.getIntValue("small") == -2147483647 - 1,
+          "a number an int cannot hold is the nearest it can, not its low half");
+  }
+
   // The machine-wide file could not be read -- another process held its lock
   // for longer than a read waits. Asking whether it is writable must not
   // answer by saving the empty copy over it. (It writes the machine-wide
