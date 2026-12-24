@@ -563,6 +563,148 @@ void testStore(const std::string& root) {
   }
 }
 
+/**
+ * Two instances of one plugin, and a folder both write in: the second one's
+ * list is always a little old. And what a manager takes for "the preset you
+ * are on" when that came from somewhere else, because Save writes over it.
+ */
+void testTwoInstances(const std::string& root) {
+  std::printf("two instances, one folder\n");
+  const std::string folder = joinPath(root, "shared");
+  std::string why, path;
+  UserPresetStore one, two;
+  for (UserPresetStore* s : {&one, &two}) {
+    s->setFolder(folder);
+    s->setPluginId("com.test.shared");
+    s->rescan();
+  }
+  using IfExists = UserPresetStore::IfExists;
+  check(one.save("Bass", fakeState(1), IfExists::Fail, nullptr, &why), "the first saves \"Bass\"");
+  why.clear();
+  const bool taken = !two.save("Bass", fakeState(2), IfExists::Fail, nullptr, &why);
+  check(taken && why.find("already exists") != std::string::npos,
+        "the second, which had not seen it, is told the name is taken: \"" + why + "\"");
+  one.rescan();
+  check(one.entries().size() == 1, "and there is one \"Bass\", not two");
+  check(two.save("Lead", fakeState(3), IfExists::Fail, nullptr, &why), "the second saves \"Lead\"");
+  why.clear();
+  check(!one.rename(one.indexOfName("Bass"), "Lead", nullptr, &why) && why.find("already exists") != std::string::npos,
+        "renaming \"Bass\" to it in the first is refused: \"" + why + "\"");
+  check(two.save("Bass copy", fakeState(4), IfExists::Fail, nullptr, &why) &&
+            one.duplicate(one.indexOfName("Bass"), &path, &why) && one.indexOfName("Bass copy (2)") >= 0,
+        "and a duplicate made there is named apart from one the second made");
+  // The place in a list is of the list it was read from.
+  const int lead = one.indexOfName("Lead");
+  check(two.save("Aaa", fakeState(5), IfExists::Fail, nullptr, &why) && one.rename(lead, "Zzz", &path, &why) &&
+            one.indexOfName("Zzz") >= 0 && one.indexOfName("Aaa") >= 0 && one.indexOfName("Lead") < 0,
+        "a rename lands on the preset it was asked for when the list has moved under it");
+  why.clear();
+  const int zzz = one.indexOfName("Zzz");
+  pathio::remove(joinPath(folder, "Zzz.sonorepreset").c_str());
+  check(!one.rename(zzz, "Yyy", nullptr, &why) && why.find("no longer") != std::string::npos,
+        "and one that has gone is said to have gone: \"" + why + "\"");
+
+  // One with no name of its own is copied under the name the list gives it.
+  PresetMetadata nameless;
+  nameless.pluginId = "com.test.shared";
+  writePresetFile(joinPath(folder, "Quiet.sonorepreset"), nameless, fakeState(6));
+  one.rescan();
+  check(one.duplicate(one.indexOfName("Quiet"), nullptr, &why) && one.indexOfName("Quiet copy") >= 0,
+        "a duplicate of a preset with no name of its own is \"Quiet copy\"");
+
+  // As many tags as a preset may have, each as long as one may be.
+  PresetMetadata tagged = nameless;
+  tagged.name = "Tagged";
+  for (size_t i = 0; i < dp::kMaxTags; ++i)
+    tagged.tags.push_back(std::to_string(100 + i) + std::string(dp::kMaxShortTextBytes - 3, 't'));
+  PresetFileContents back;
+  const std::vector<uint8_t> bytes = encodePresetFile(tagged, fakeState(7));
+  check(decodePresetFile(bytes.data(), bytes.size(), &back, &why) && back.metadata.tags == tagged.tags,
+        "a preset with every tag it may have reads back");
+
+  // More state than the reader takes.
+  {
+    const std::string big = joinPath(folder, "Big.sonorepreset");
+    PresetMetadata m = nameless;
+    m.name = "Big";
+    check(writePresetFile(big, m, fakeState(8)), "a preset saves");
+    why.clear();
+    const std::vector<uint8_t> tooMuch((size_t) dp::kMaxFileBytes, 0);
+    const bool refused = !writePresetFile(big, m, tooMuch, &why);
+    check(refused && !why.empty() && readPresetFile(big, &back) && back.state == fakeState(8),
+          "a state no preset can hold is refused, and the one there still loads: \"" + why + "\"");
+    pathio::remove(big.c_str());
+  }
+
+  // The preset you are on.
+  std::vector<uint8_t> sound = fakeState(20);
+  PresetManager manager;
+  PresetManager::Identity identity;
+  identity.pluginId = "com.test.shared";
+  identity.pluginName = "Shared";
+  identity.userFolder = folder;
+  manager.configure(identity);
+  PresetManager::Hooks hooks;
+  hooks.saveState = [&](std::vector<uint8_t>& out) { out = sound; return true; };
+  hooks.loadState = [&](const std::vector<uint8_t>& s, PresetManager::LoadScope, std::string*) { sound = s; return true; };
+  manager.setHooks(std::move(hooks));
+  const std::string elsewhere = joinPath(root, "downloads");
+  ensureDirectory(elsewhere);
+  PresetMetadata theirs = nameless;
+  theirs.name = "Bass";
+  const std::string download = joinPath(elsewhere, "Bass.sonorepreset");
+  writePresetFile(download, theirs, fakeState(21));
+  check(manager.loadFile(download, false, &why) && sound == fakeState(21) && manager.currentName() == "Bass",
+        "somebody else's \"Bass\" loads from another folder");
+  check(!manager.currentIsUser() && manager.currentIndex() < 0, "it is not the user's own \"Bass\"");
+  const bool saved = manager.saveCurrent(&why);
+  check(!saved && readPresetFile(joinPath(folder, "Bass.sonorepreset"), &back) && back.state == fakeState(1),
+        "so Save does not write over that one");
+  check(!manager.rename(manager.currentIndex(), "Mine", &why) &&
+            !manager.remove(manager.currentIndex(), UserPresetStore::Removal::Permanently, &why) &&
+            fileExists(joinPath(folder, "Bass.sonorepreset")),
+        "nor does Rename or Delete reach it");
+  // The same preset by another spelling of the same place.
+  const std::string roundabout = joinPath(joinPath(joinPath(folder, ".."), "shared"), "Bass.sonorepreset");
+  check(manager.loadFile(roundabout, false, &why) && manager.currentIsUser(),
+        "the user's own, by another spelling of its folder, is still theirs");
+
+  // An export says what the preset says.
+  PresetMetadata details;
+  details.author = "Ana";
+  details.comment = "Soft\nand low";
+  details.category = "Bass";
+  details.tags = {"warm", "sub"};
+  const std::string out = joinPath(elsewhere, "sent.sonorepreset");
+  check(manager.saveAs("Detailed", IfExists::Fail, &why, &details) && manager.exportCurrent(out, &why) &&
+            readPresetFile(out, &back, &why) && back.metadata.name == "Detailed" && back.metadata.author == "Ana" &&
+            back.metadata.comment == details.comment && back.metadata.category == "Bass" &&
+            back.metadata.tags == details.tags,
+        "an exported preset keeps its author, comment, category and tags");
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+  // A Trash with somebody's file in it and no note beside it.
+  {
+    const std::string before = pathio::environment("XDG_DATA_HOME");
+    const std::string data = joinPath(root, "data home");
+    setEnv("XDG_DATA_HOME", data);
+    const std::string bin = joinPath(joinPath(data, "Trash"), "files");
+    ensureDirectory(bin);
+    writeBytes(joinPath(bin, "Bass.sonorepreset"), {'o', 'l', 'd'});
+    std::vector<uint8_t> kept;
+    const bool moved = moveFileToTrash(joinPath(folder, "Bass.sonorepreset"), &why);
+    dp::readWholeFile(joinPath(bin, "Bass.sonorepreset"), kept, 1000, nullptr);
+    check(moved && kept == std::vector<uint8_t>({'o', 'l', 'd'}) &&
+              fileExists(joinPath(bin, "Bass.sonorepreset.2")) &&
+              fileExists(joinPath(joinPath(joinPath(data, "Trash"), "info"), "Bass.sonorepreset.2.trashinfo")) &&
+              !fileExists(joinPath(joinPath(joinPath(data, "Trash"), "info"), "Bass.sonorepreset.trashinfo")),
+          "a file already in the Trash is not written over");
+    if (before.empty()) unsetenv("XDG_DATA_HOME");
+    else setEnv("XDG_DATA_HOME", before);
+  }
+#endif
+}
+
 // ── A host, for the plugin ───────────────────────────────────────────────────
 
 struct HostLog {
@@ -1567,6 +1709,7 @@ int main() {
   clap_entry.init("");
   testFormat();
   testStore(root);
+  testTwoInstances(root);
   testPlugin(root);
   testQueuedEdits();
   testDiscovery(root);

@@ -532,6 +532,9 @@ public:
         [this](bool ok, const std::string& text) {
           if (!ok) return;
           const std::string name = cleanPresetName(text);
+          // The folder as it is now: it is not re-read while a prompt is up,
+          // and another instance may have taken the name meanwhile.
+          manager_->rescan();
           if (!manager_->store().nameExists(name)) {
             finishSaveAs(name, UserPresetStore::IfExists::Fail);
             return;

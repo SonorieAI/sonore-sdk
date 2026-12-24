@@ -491,6 +491,11 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A preset loaded from outside the user's folder is no longer taken for the preset of the same name in it: Save, Rename and Delete in the preset bar acted on the user's own one.
+- Two instances of a plugin share a preset folder, and a name one had just saved was given out again by the other, which left two presets of one name. Saving, renaming, duplicating and importing read the folder first.
+- A state too large for a preset file (256 MB) is refused when it is saved, not when it is next loaded, and the preset already there is kept. One with 64 tags of the full length reads back.
+- An exported preset keeps its author, comment, category and tags, and a duplicate of a preset with no name of its own is named after the one the list shows.
+- On Linux, moving a preset to the Trash does not write over a file already there that has no record beside it.
 - An Audio Unit found by scanning a folder loads. It was listed, and then refused unless macOS had it registered already, so one just built, or kept in a folder of a host's own, never opened. It is registered for the process that loads it and for nothing else.
 - `ctx.sidechain` has no channels when the DSP never declared a sidechain, as its comment promised. In every plugin format it had two, both null, with no samples: a DSP that checked the channel count and then read a block's worth crashed the host.
 - Audio Units and AUv3: a host that resets the plugin while another thread renders it no longer has `prepare()` free the buffers the block is reading, which could crash it. The reset waits for the block; a block that comes meanwhile is silence.
