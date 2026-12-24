@@ -168,7 +168,12 @@ public:
   /** The gain for this sample from a detector input (the signal, or a key). */
   inline float computeGain(float detector) {
     // The panel's light follows the rectified, emphasised sidechain.
-    const float sc = std::fabs(emphasis_.process(detector));
+    // The panel has a brightest, 40 dB over full scale: no audio reaches it,
+    // and without one a single sample from a neighbour's bug lit it for a
+    // third of a second -- 1e17 took 330 ms to fade -- long enough to charge
+    // the cell's memory to 25 dB of reduction that then took seconds to
+    // drain.
+    const float sc = (std::min)(std::fabs(emphasis_.process(detector)), 100.0f);
     light_ = flushDenormal(sc + panel_ * (light_ - sc));
     // What the T4's curve asks for at this brightness: a soft knee, 3:1 in
     // Compress and steep in Limit. Peak Reduction is the sidechain gain: at

@@ -647,15 +647,14 @@ private:
     other.b0_ = b0_; other.b1_ = b1_; other.b2_ = b2_; other.a1_ = a1_; other.a2_ = a2_;
   }
   /** The state, flushed as flushDenormalT() flushes a T: what is below its
-   *  floor or a NaN to zero, and so is anything past what a T can hold.
+   *  floor or a NaN to zero, and so is anything past its ceiling, 1e18.
    *  Held to double's range alone, a float section that had run away grew
    *  to 1e308 before it was cleared, every sample of the way out infinity. */
   static double held(double v) {
     constexpr bool narrow = sizeof(T) < sizeof(double);
     constexpr double bottom = narrow ? 1e-18 : 1e-30;
-    constexpr double top = narrow ? 3.4028234663852886e38 : 1.7976931348623157e308;
     const double a = std::fabs(v);
-    return (a >= bottom && a <= top) ? v : 0.0;
+    return (a >= bottom && a <= 1e18) ? v : 0.0;
   }
   /** New coefficients, carrying over what the section was playing. */
   void take(double b0, double b1, double b2, double a1, double a2) {

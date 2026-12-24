@@ -62,10 +62,17 @@ constexpr float kTwoPi = 6.28318530717958647692f;
  *  it: a lowpass or bandpass re-read it as Inf - Inf, so one infinite sample
  *  left every DeEsser in split mode, every MultibandDynamics, every
  *  Linkwitz-Riley crossover and the spring reverb putting out NaN until
- *  reset() -- and a wideband DeEsser finite, but no longer de-essing. */
+ *  reset() -- and a wideband DeEsser finite, but no longer de-essing.
+ *
+ *  And anything past 1e18, which is 360 dB over full scale: no filter that
+ *  is playing audio holds it, and one finite sample of 1e38 from a
+ *  neighbour's bug, kept, was a reverb blasting at full scale for half a
+ *  minute while its tail decayed, a compressor shut for nine seconds while
+ *  its envelope released, and a DC blocker a hundred million times too
+ *  loud a second later. */
 inline float flushDenormal(float x) {
   const float a = std::fabs(x);
-  return (a >= 1e-18f && a <= 3.402823466e38f) ? x : 0.0f;
+  return (a >= 1e-18f && a <= 1e18f) ? x : 0.0f;
 }
 
 // ── Either precision ─────────────────────────────────────────────────────────
@@ -100,12 +107,12 @@ inline T clampT(T x, T lo, T hi) {
 }
 
 /** flushDenormal() for a float; the same rule in double, with the floor at
- *  1e-30 (the double sections' own) and the ceiling at double's largest. */
+ *  1e-30 (the double sections' own) and the same ceiling, 1e18. */
 inline float flushDenormalT(float x) { return flushDenormal(x); }
 /** flushDenormal() in double; see the float overload. */
 inline double flushDenormalT(double x) {
   const double a = std::fabs(x);
-  return (a >= 1e-30 && a <= 1.7976931348623157e308) ? x : 0.0;
+  return (a >= 1e-30 && a <= 1e18) ? x : 0.0;
 }
 
 /** What prepare() learns about the host: rate, worst-case block, channels. */

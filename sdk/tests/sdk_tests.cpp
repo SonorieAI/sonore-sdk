@@ -31921,6 +31921,58 @@ static void testDynamicsFamily() {
   std::printf("dynamics family (expander, upward, transient, de-esser)\n");
   const double sr = 48000.0;
 
+  // One FINITE sample no audio has -- 1e38, from a neighbour's bug -- is
+  // forgotten by a second later. flushDenormal kept anything a float holds,
+  // so the reverb's tail blasted at full scale for half a minute, the
+  // compressor's envelope held it shut for nine seconds, and the DC blocker
+  // was a hundred million times too loud.
+  {
+    check(sonore::flushDenormal(1e19f) == 0.0f && sonore::flushDenormal(-1e30f) == 0.0f &&
+              sonore::flushDenormal(1e17f) == 1e17f && sonore::flushDenormalT(1e19) == 0.0,
+          "flushDenormal forgets what is past 1e18, 360 dB over full scale, in either precision");
+    const auto heals = [](auto& spoilt, auto& twin, auto step) {
+      uint32_t seed = 3;
+      double wrong = 0.0, right = 0.0;
+      for (int i = 0; i < 6000 + 48000 + 4000; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const float x = 0.25f * (float) (int32_t) seed / 2147483648.0f;
+        const float ya = step(spoilt, i == 6000 ? 1e38f : x), yb = step(twin, x);
+        if (i < 6000 + 48000) continue;
+        wrong += (double) ya * ya;
+        right += (double) yb * yb;
+      }
+      const double ratio = std::sqrt((wrong + 1e-12) / (right + 1e-12));
+      return std::isfinite(ratio) && ratio > 0.7 && ratio < 1.4;
+    };
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.maximumBlockSize = 512;
+    spec.numChannels = 2;
+    auto reverbA = std::make_unique<sonore::Reverb>(), reverbB = std::make_unique<sonore::Reverb>();
+    reverbA->prepare(spec);
+    reverbB->prepare(spec);
+    const bool reverb = heals(*reverbA, *reverbB, [](sonore::Reverb& d, float x) {
+      float l = x, r = -0.7f * x;
+      d.process(l, r);
+      return l + 0.5f * r;
+    });
+    sonore::DcBlocker dcA, dcB;
+    dcA.setSampleRate((float) sr);
+    dcB.setSampleRate((float) sr);
+    const bool dc = heals(dcA, dcB, [](sonore::DcBlocker& d, float x) { return d.process(x); });
+    sonore::OptoCompressor optoA, optoB;
+    for (sonore::OptoCompressor* o : {&optoA, &optoB}) {
+      o->setSampleRate((float) sr);
+      o->setPeakReduction(0.6f);
+      o->setMakeup(3.0f);
+      o->setEmphasis(0.3f);
+    }
+    const bool opto = heals(optoA, optoB, [](sonore::OptoCompressor& d, float x) { return d.process(x); });
+    check(reverb && dc && opto,
+          "a reverb, a DC blocker and an optical compressor play as an unspoilt twin a second "
+          "after one sample of 1e38");
+  }
+
   // One NaN or Inf sample must not latch into a feedback state. flushDenormal
   // let NaN through, so an envelope follower stuck at NaN read as -180 dB:
   // an expander sat at its full range for good, with FINITE output that no
