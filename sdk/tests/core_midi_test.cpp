@@ -181,6 +181,15 @@ int main() {
     check(wait([] { return sent().size() >= 3; }) && sent() == Bytes{0x90, 60, 100},
           "and a note goes out of it");
     { const std::lock_guard<std::mutex> hold(g_lock); g_sent.clear(); }
+    Bytes dump{0xF0, 0x7D};
+    for (int i = 0; i < 400; ++i) dump.push_back((uint8_t) (i & 0x7f));
+    dump.push_back(0xF7);
+    check(out.sendSysex(dump.data(), dump.size(), 0.0) &&
+              wait([&] { return sent().size() >= dump.size(); }) && sent() == dump,
+          "a dump longer than a packet says it is goes out whole");
+    check(!out.sendSysex(dump.data(), dump.size() - 1, 0.0) && out.droppedEvents() == 0,
+          "and one without its end does not");
+    { const std::lock_guard<std::mutex> hold(g_lock); g_sent.clear(); }
     out.send(sonore::MidiMessage::noteOn(0, 72, 100), 0.0);
   }
   // Whatever was held is let go of, and the port is not gone before it is.

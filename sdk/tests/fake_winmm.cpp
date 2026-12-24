@@ -21,7 +21,7 @@
 #include "fake_winmm.h"
 
 static FakeWinmm g;
-static std::vector<MIDIHDR*> g_lent;
+static std::vector<MIDIHDR*> g_lent, g_queued;
 using Callback = void(CALLBACK*)(HMIDIIN, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
 static Callback g_callback = nullptr;
 static DWORD_PTR g_instance = 0;
@@ -96,6 +96,16 @@ __declspec(dllexport) MMRESULT WINAPI midiInAddBuffer(HMIDIIN, LPMIDIHDR h, UINT
   return MMSYSERR_NOERROR;
 }
 
+/** Everything queued reaches the other end, read now, as a driver reads it. */
+__declspec(dllexport) void fakeSent() {
+  for (MIDIHDR* h : g_queued) {
+    ++g.longSent;
+    const uint8_t* bytes = (const uint8_t*) h->lpData;
+    g.longBytes.assign(bytes, bytes + h->dwBufferLength);
+    h->dwFlags |= MHDR_DONE;
+  }
+  g_queued.clear();
+}
 __declspec(dllexport) UINT WINAPI midiOutGetNumDevs() { return 1; }
 __declspec(dllexport) MMRESULT WINAPI midiOutGetDevCapsW(UINT_PTR, LPMIDIOUTCAPSW caps, UINT) {
   std::memset(caps, 0, sizeof(*caps));
@@ -116,17 +126,24 @@ __declspec(dllexport) MMRESULT WINAPI midiOutPrepareHeader(HMIDIOUT, LPMIDIHDR h
   return MMSYSERR_NOERROR;
 }
 __declspec(dllexport) MMRESULT WINAPI midiOutUnprepareHeader(HMIDIOUT, LPMIDIHDR h, UINT) {
+  for (MIDIHDR* queued : g_queued)
+    if (queued == h) {
+      ++g.touched;
+      return MIDIERR_STILLPLAYING;
+    }
   h->dwFlags &= ~(DWORD) MHDR_PREPARED;
   return MMSYSERR_NOERROR;
 }
 __declspec(dllexport) MMRESULT WINAPI midiOutLongMsg(HMIDIOUT, LPMIDIHDR h, UINT) {
-  ++g.longSent;
-  g.longBytes = (int) h->dwBufferLength;
-  h->dwFlags |= MHDR_DONE; // a cable that is never behind
+  if (!(h->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
+  g_queued.push_back(h);
+  if (!g.slowCable) fakeSent();
   return MMSYSERR_NOERROR;
 }
 __declspec(dllexport) MMRESULT WINAPI midiOutReset(HMIDIOUT) {
   ++g.outputResets;
+  for (MIDIHDR* h : g_queued) h->dwFlags |= MHDR_DONE; // handed back unsent
+  g_queued.clear();
   return MMSYSERR_NOERROR;
 }
 __declspec(dllexport) MMRESULT WINAPI midiOutClose(HMIDIOUT) { return MMSYSERR_NOERROR; }

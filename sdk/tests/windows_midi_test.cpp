@@ -14,7 +14,19 @@
 
 struct SonoreDsp {
   void prepare(const sonore::ProcessSpec&) {}
-  void process(sonore::ProcessContext& ctx, const float*) { ctx.main.clear(); }
+  /** A dump at frame 10 between two notes, when a test asks for it. */
+  static bool& speaks() {
+    static bool on = false;
+    return on;
+  }
+  void process(sonore::ProcessContext& ctx, const float*) {
+    ctx.main.clear();
+    if (!speaks()) return;
+    const uint8_t dump[] = {0xF0, 0x7D, 0x05, 0xF7};
+    ctx.midiOut.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), 0);
+    ctx.midiOut.addEvent(sonore::MidiMessage::noteOn(0, 64, 100), 20);
+    ctx.midiOut.addSysex(dump, sizeof(dump), 10);
+  }
 };
 
 #define SONORE_NUM_PARAMS 1
@@ -43,6 +55,7 @@ static FakeWinmm* g_fake = nullptr;
 static void (*g_short)(uint32_t) = nullptr;
 static void (*g_long)(int, const uint8_t*, size_t) = nullptr;
 static int (*g_lent)() = nullptr;
+static void (*g_sent)() = nullptr;
 
 static void plugIn(std::vector<const wchar_t*> names) {
   g_fake->numInputs = (int) names.size();
@@ -91,8 +104,51 @@ static void ports() {
   check(out.open(0), "an output opens");
   out.send(sonore::MidiMessage::noteOn(2, 60, 100), 0.0);
   check(g_fake->lastShort == 0x00643C92, "a note goes out as it is");
+  const std::vector<uint8_t> dump = {0xF0, 0x7D, 0x01, 0x02, 0xF7};
+  check(out.sendSysex(dump.data(), dump.size(), 0.0) && g_fake->longSent == 1 && g_fake->longBytes == dump,
+        "SysEx goes out as it is");
+  check(!out.sendSysex(dump.data(), dump.size() - 1, 0.0) && g_fake->longSent == 1 && out.droppedEvents() == 0,
+        "and one without its end does not");
+  // A driver reads a long message after the call that sent it: what is still
+  // queued keeps its bytes, and when there is no room left the next is refused.
+  g_fake->slowCable = true;
+  std::vector<uint8_t> each = dump;
+  int queued = 0;
+  while (queued < 100 && out.sendSysex(each.data(), each.size(), 0.0)) each[2] = (uint8_t) ++queued;
+  check(queued == 32 && out.droppedEvents() == 1, "a cable that is behind holds so many, and the next is counted");
+  g_sent();
+  check(g_fake->longSent == 33 && g_fake->longBytes[2] == 31, "each with its own bytes when it gets there");
+  check(out.sendSysex(dump.data(), dump.size(), 0.0), "and then there is room again");
   out.close();
+  check(g_fake->touched == 0 && !out.error().empty(), "closed with one queued, it is taken back first, and the loss is said");
+  g_fake->slowCable = false;
   check(g_fake->outputResets == 1, "and what was sounding is let go of");
+}
+
+/** What the plugin plays, in the order the standalone sends it on. */
+static void played() {
+  struct Listener final : sonore::midiout::Sink {
+    std::string heard, none;
+    void send(const sonore::MidiMessage& m, double t) override {
+      heard += "n" + std::to_string(m.getNoteNumber()) + "@" + std::to_string((int) (t * 48000.0 + 0.5)) + " ";
+    }
+    bool sendSysex(const uint8_t* b, size_t n, double t) override {
+      heard += "x" + std::to_string(n) + ":" + std::to_string(b[2]) + "@" + std::to_string((int) (t * 48000.0 + 0.5)) + " ";
+      return true;
+    }
+    bool close() override { return true; }
+    const std::string& error() const override { return none; }
+  } listener;
+  float left[64] = {}, right[64] = {};
+  float* channels[2] = {left, right};
+  sonore::AudioBlock<float> block(channels, 2, 64);
+  sonore::MidiBuffer midi;
+  SonoreDsp dsp;
+  const float params[SONORE_NUM_PARAMS] = {0.0f};
+  SonoreDsp::speaks() = true;
+  sonore::standalone::runDspStandalone(dsp, block, params, midi, &listener, 1.0, 48000.0);
+  SonoreDsp::speaks() = false;
+  check(listener.heard == "n60@48000 x4:5@48010 n64@48020 ", "what the plugin plays goes out in order, SysEx with it");
 }
 
 /** Whether a block has everything let go in it. */
@@ -185,7 +241,9 @@ int main() {
   g_short = (void (*)(uint32_t)) GetProcAddress(lib, "fakeShort");
   g_long = (void (*)(int, const uint8_t*, size_t)) GetProcAddress(lib, "fakeLong");
   g_lent = (int (*)()) GetProcAddress(lib, "fakeLent");
+  g_sent = (void (*)()) GetProcAddress(lib, "fakeSent");
   ports();
+  played();
   unplugged();
   driverNames();
   std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);

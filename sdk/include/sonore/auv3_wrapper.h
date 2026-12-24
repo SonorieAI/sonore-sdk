@@ -1035,15 +1035,19 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
   // Emitted MIDI, through the host's block, at its frame on the host's clock.
   if (kDesc.producesMidi && unit->midiOutput && !unit->shared.midiOut.isEmpty()) {
     const double base = timestamp ? timestamp->mSampleTime : 0.0;
-    for (const auto& e : unit->shared.midiOut) {
+    const auto give = [&](int position, const uint8_t* bytes, int length) {
+      const EventSampleTime when =
+          (EventSampleTime) base + (EventSampleTime) start + (EventSampleTime) (position < 0 ? 0 : position);
+      callBlock<OSStatus>(unit->midiOutput, when, (uint8_t) 0, (ObjcInteger) length, bytes);
+    };
+    forEachInOrder(unit->shared.midiOut, [&](const MidiBuffer::Entry& e) {
       const uint8_t bytes[3] = {(uint8_t) e.message.getRawStatus(), (uint8_t) e.message.getRawData1(),
                                 (uint8_t) e.message.getRawData2()};
       const int length = shortMessageLength(bytes[0]);
-      if (length <= 0) continue;
-      const EventSampleTime when =
-          (EventSampleTime) base + (EventSampleTime) start + (EventSampleTime) (e.samplePosition < 0 ? 0 : e.samplePosition);
-      callBlock<OSStatus>(unit->midiOutput, when, (uint8_t) 0, (ObjcInteger) length, (const uint8_t*) bytes);
-    }
+      if (length > 0) give(e.samplePosition, bytes, length);
+    }, [&](const MidiBuffer::SysexEntry& e) {
+      give(e.samplePosition, unit->shared.midiOut.sysexData(e), (int) e.length); // alone in its call, as Apple asks
+    });
   }
   if (clapwrap::dspConsumeStateDirty(unit->shared.dsp))
     unit->stateDirtyPending.store(true, std::memory_order_release);

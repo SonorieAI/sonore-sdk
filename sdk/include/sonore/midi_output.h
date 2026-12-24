@@ -24,6 +24,7 @@
 // is what a file is for.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -78,6 +79,17 @@ public:
    *  epoch: a file written on Tuesday and one written on Wednesday have to
    *  contain the same ticks. */
   virtual void send(const MidiMessage& message, double timeSeconds) = 0;
+  /** One WHOLE SysEx message, 0xF0 to 0xF7, on the same thread as send().
+   *  False when it did not go: not whole, longer than the sink takes
+   *  (MidiBuffer::kSysexCapacity is always taken), no room for it now, or a
+   *  sink with nowhere to put one, which is what this one says. Never cut
+   *  short to fit. */
+  virtual bool sendSysex(const uint8_t* data, size_t bytes, double timeSeconds) {
+    (void) data;
+    (void) bytes;
+    (void) timeSeconds;
+    return false;
+  }
   /** Flush and release. Safe to call twice; the second does nothing. */
   virtual bool close() = 0;
   /** Empty while healthy. A caller that prints this gets a reason rather than
@@ -108,12 +120,17 @@ public:
 
   /** [main thread, before the first live send] Make send() allocation-free.
    *  The ring holds `capacity` events, which a drain every 5 ms makes about
-   *  1.6 million events a second -- far past anything MIDI carries. */
+   *  1.6 million events a second -- far past anything MIDI carries. SysEx
+   *  has a ring of its own, 32 messages of up to MidiBuffer::kSysexCapacity
+   *  bytes. */
   void startLive(size_t capacity = 8192) {
     if (live_ || closed_) return;
     size_t size = 64;
     while (size < capacity) size <<= 1;
     ring_.assign(size, MidiFileEvent{});
+    sysexRing_.assign(kLiveSysex, LiveSysex{});
+    sysexHead_.store(0, std::memory_order_relaxed);
+    sysexTail_.store(0, std::memory_order_relaxed);
     mask_ = size - 1;
     head_.store(0, std::memory_order_relaxed);
     tail_.store(0, std::memory_order_relaxed);
@@ -129,15 +146,8 @@ public:
 
   void send(const MidiMessage& message, double timeSeconds) override {
     if (closed_) return;
-    // Asked so that NaN is the start, and the tick held to what a track can
-    // count: both went straight into a cast to uint32_t, which is undefined
-    // past its range (25 days in at 120 bpm) -- in practice a tick that wraps
-    // to the start, or one bad time stamp landing anywhere.
-    if (!(timeSeconds >= 0.0)) timeSeconds = 0.0;
-    const double quarters = timeSeconds * bpm_ / 60.0;
-    const double tick = quarters * (double) kTicksPerQuarter + 0.5;
     MidiFileEvent event;
-    event.tick = tick < 4294967295.0 ? (uint32_t) tick : 4294967295u;
+    event.tick = tickAt(timeSeconds);
     event.message = message;
     if (live_) {
       // The audio thread's half: one slot written, one index published.
@@ -155,6 +165,31 @@ public:
     // that shares a tick with the note-on after it.
     events_.push_back(event);
     kept_.store(events_.size(), std::memory_order_release);
+  }
+
+  /** Into the file beside the notes. Live, a message past kSysexCapacity or
+   *  one the ring has no room for is refused, and counted as dropped. */
+  bool sendSysex(const uint8_t* data, size_t bytes, double timeSeconds) override {
+    if (closed_ || !midifile::isWholeSysex(data, bytes)) return false;
+    if (live_) {
+      const size_t head = sysexHead_.load(std::memory_order_relaxed);
+      if (bytes > sizeof(LiveSysex::bytes) ||
+          head - sysexTail_.load(std::memory_order_acquire) >= kLiveSysex) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+      LiveSysex& slot = sysexRing_[head % kLiveSysex];
+      slot.tick = tickAt(timeSeconds);
+      slot.length = bytes;
+      std::copy(data, data + bytes, slot.bytes);
+      sysexHead_.store(head + 1, std::memory_order_release);
+      return true;
+    }
+    MidiFileSysex message;
+    message.tick = tickAt(timeSeconds);
+    message.bytes.assign(data, data + bytes);
+    sysex_.push_back(std::move(message));
+    return true;
   }
 
   bool close() override {
@@ -176,6 +211,7 @@ public:
     MidiTrack track;
     track.name = "Sonore";
     track.events = events_;
+    track.sysex = sysex_;
     file.tracks.push_back(track);
 
     written_ = writeMidiFile(path_.c_str(), file);
@@ -186,18 +222,36 @@ public:
     return written_;
   }
 
-  /** Events kept so far. Live, those the drain has reached -- and safe to ask
+  /** Events kept so far, SysEx not among them. Live, those the drain has reached -- and safe to ask
    *  from any thread while it runs. It read events_.size() while the drain
    *  thread was growing the vector: a torn read of its two pointers, and a
    *  count of 18446744073709360294 events mid-run. The count is published
    *  beside the vector instead, once the events it counts are in it. */
   size_t numEvents() const { return kept_.load(std::memory_order_acquire); }
-  /** Live events the ring had no room for. */
+  /** Live events, SysEx among them, there was no room for. */
   uint64_t droppedEvents() const { return dropped_.load(std::memory_order_relaxed); }
   const std::string& error() const override { return error_; }
 
 private:
   static constexpr uint16_t kTicksPerQuarter = 960;
+  static constexpr size_t kLiveSysex = 32;
+  /** One SysEx message on its way from the audio thread to the drain. */
+  struct LiveSysex {
+    uint32_t tick = 0;
+    size_t length = 0;
+    uint8_t bytes[MidiBuffer::kSysexCapacity] = {0};
+  };
+
+  uint32_t tickAt(double timeSeconds) const {
+    // Asked so that NaN is the start, and the tick held to what a track can
+    // count: both went straight into a cast to uint32_t, which is undefined
+    // past its range (25 days in at 120 bpm) -- in practice a tick that wraps
+    // to the start, or one bad time stamp landing anywhere.
+    if (!(timeSeconds >= 0.0)) timeSeconds = 0.0;
+    const double quarters = timeSeconds * bpm_ / 60.0;
+    const double tick = quarters * (double) kTicksPerQuarter + 0.5;
+    return tick < 4294967295.0 ? (uint32_t) tick : 4294967295u;
+  }
 
   /** The drain's half: everything published so far, into the track. */
   void drain() {
@@ -209,17 +263,31 @@ private:
     }
     tail_.store(tail, std::memory_order_release);
     kept_.store(events_.size(), std::memory_order_release);
+
+    const size_t sysexHead = sysexHead_.load(std::memory_order_acquire);
+    size_t sysexTail = sysexTail_.load(std::memory_order_relaxed);
+    for (; sysexTail != sysexHead; ++sysexTail) {
+      const LiveSysex& slot = sysexRing_[sysexTail % kLiveSysex];
+      MidiFileSysex message;
+      message.tick = slot.tick;
+      message.bytes.assign(slot.bytes, slot.bytes + slot.length);
+      sysex_.push_back(std::move(message));
+    }
+    sysexTail_.store(sysexTail, std::memory_order_release);
   }
 
   std::string path_;
   double bpm_ = 120.0;
   std::vector<MidiFileEvent> events_; // the drain's alone while live; see numEvents()
+  std::vector<MidiFileSysex> sysex_;  // the drain's alone while live, too
   std::atomic<size_t> kept_{0};       // events_.size(), for any thread to read
   std::string error_;
   bool closed_ = false, written_ = false;
   // Live mode: a single-producer, single-consumer ring and its drain thread.
   bool live_ = false;
   std::vector<MidiFileEvent> ring_;
+  std::vector<LiveSysex> sysexRing_;
+  std::atomic<size_t> sysexHead_{0}, sysexTail_{0};
   size_t mask_ = 0;
   std::atomic<size_t> head_{0}, tail_{0};
   std::atomic<uint64_t> dropped_{0};
@@ -229,7 +297,7 @@ private:
 
 namespace detail {
 
-/** [audio-thread] One short message through a NON-blocking writer -- ALSA's
+/** [audio-thread] One message through a NON-blocking writer -- ALSA's
  *  snd_rawmidi_write on a handle opened SND_RAWMIDI_NONBLOCK -- counted in
  *  `dropped` unless all of it went. `write` returns the bytes it took, or a
  *  negative errno: -EAGAIN when the port's buffer is full, the case this is
@@ -272,16 +340,17 @@ inline void sendAllNotesOff(Sink& port) {
  * A MIDI output port as a Sink: winmm here, ALSA's virtual rawmidi port on
  * Linux, a CoreMIDI destination on macOS, with the same calls on each.
  *
- * enumerate(), open() and close() belong to the main thread. send() is the
- * one call made from the audio thread: it sends at once, ignores the
- * timestamp, and takes short messages only (SysEx has no path out here).
+ * enumerate(), open() and close() belong to the main thread. send() and
+ * sendSysex() are the calls made from the audio thread: they send at once and
+ * ignore the timestamp. A SysEx message may be up to
+ * MidiBuffer::kSysexCapacity bytes.
  * open(index) takes an index into enumerate()'s list, closes whatever was
  * open first, and says why in error() when it fails (and clears it when it
  * does not: error() is about the latest open). close() -- also run by
  * the destructor -- releases the port, with all notes off before it if a note
  * was ever sent, so none is left sounding on the other end. Owns OS handles: do not copy one.
  *
- * send() never waits for the port. A message the driver will not take now
+ * Neither waits for the port. A message the driver will not take now
  * -- winmm busy, ALSA's buffer full, CoreMIDI refusing -- is dropped and
  * counted: droppedEvents() says how many since open(), and error() says so
  * after close(), as FileSink does for its ring.
@@ -348,6 +417,10 @@ public:
         (void*) GetProcAddress(lib_, "midiOutOpen");
     midiOutShortMsg_ =
         (MMRESULT(WINAPI*)(HMIDIOUT, DWORD)) (void*) GetProcAddress(lib_, "midiOutShortMsg");
+    using LongCall = MMRESULT(WINAPI*)(HMIDIOUT, LPMIDIHDR, UINT);
+    midiOutLongMsg_ = (LongCall) (void*) GetProcAddress(lib_, "midiOutLongMsg");
+    midiOutPrepareHeader_ = (LongCall) (void*) GetProcAddress(lib_, "midiOutPrepareHeader");
+    midiOutUnprepareHeader_ = (LongCall) (void*) GetProcAddress(lib_, "midiOutUnprepareHeader");
     midiOutReset_ = (MMRESULT(WINAPI*)(HMIDIOUT)) (void*) GetProcAddress(lib_, "midiOutReset");
     midiOutClose_ = (MMRESULT(WINAPI*)(HMIDIOUT)) (void*) GetProcAddress(lib_, "midiOutClose");
     if (!getNumDevs || !midiOutOpen_ || !midiOutShortMsg_) {
@@ -374,6 +447,7 @@ public:
       release();
       return false;
     }
+    longs_.assign(kLongMessages, LongMessage()); // here, so that sending never allocates
     return true;
   }
 
@@ -389,12 +463,24 @@ public:
       dropped_.fetch_add(1, std::memory_order_relaxed);
   }
 
+  /** The driver reads the bytes AFTER this returns, so they are copied into a
+   *  buffer that is not touched again until it says it is done with it. */
+  bool sendSysex(const uint8_t* data, size_t bytes, double) override {
+    if (!handle_ || !midifile::isWholeSysex(data, bytes)) return false;
+    if (queueLong(data, bytes)) return true;
+    dropped_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+
   bool close() override {
     if (handle_) {
       // Reset first: it sends all-notes-off on every channel. Closing a port
       // mid-chord without it leaves the notes sounding on the synth at the
       // other end until something else happens to stop them.
       if (midiOutReset_) midiOutReset_(handle_);
+      // Reset hands back every long message still queued, and a header has to
+      // be unprepared before the port it was prepared for goes away.
+      for (LongMessage& slot : longs_) giveBack(slot);
       if (midiOutClose_) midiOutClose_(handle_);
       handle_ = nullptr;
     }
@@ -409,6 +495,47 @@ public:
   uint64_t droppedEvents() const { return dropped_.load(std::memory_order_relaxed); }
 
 private:
+  /** Four seconds of cable is 12 KB, and a tuning dump is 408 bytes. */
+  static constexpr size_t kLongMessages = 32;
+  struct LongMessage {
+    MIDIHDR header{};
+    bool prepared = false;
+    uint8_t bytes[MidiBuffer::kSysexCapacity] = {0};
+  };
+
+  bool queueLong(const uint8_t* data, size_t bytes) {
+    if (!midiOutLongMsg_ || !midiOutPrepareHeader_ || !midiOutUnprepareHeader_ ||
+        bytes > sizeof(LongMessage::bytes))
+      return false;
+    for (LongMessage& slot : longs_) {
+      if (!giveBack(slot)) continue;
+      for (size_t i = 0; i < bytes; ++i) slot.bytes[i] = data[i];
+      slot.header = MIDIHDR{};
+      slot.header.lpData = (LPSTR) slot.bytes;
+      slot.header.dwBufferLength = (DWORD) bytes;
+      slot.header.dwBytesRecorded = (DWORD) bytes;
+      if (midiOutPrepareHeader_(handle_, &slot.header, sizeof(MIDIHDR)) != MMSYSERR_NOERROR)
+        return false;
+      slot.prepared = true;
+      if (midiOutLongMsg_(handle_, &slot.header, sizeof(MIDIHDR)) == MMSYSERR_NOERROR) return true;
+      // Never queued, so nothing will ever mark it done.
+      midiOutUnprepareHeader_(handle_, &slot.header, sizeof(MIDIHDR));
+      slot.prepared = false;
+      return false;
+    }
+    return false; // every buffer is still on its way down the cable
+  }
+
+  /** True when the slot is free, taking it back from the driver if it can. */
+  bool giveBack(LongMessage& slot) {
+    if (!slot.prepared) return true;
+    if (!(slot.header.dwFlags & MHDR_DONE)) return false;
+    if (midiOutUnprepareHeader_(handle_, &slot.header, sizeof(MIDIHDR)) != MMSYSERR_NOERROR)
+      return false;
+    slot.prepared = false;
+    return true;
+  }
+
   void release() {
     if (lib_) {
       FreeLibrary(lib_);
@@ -418,11 +545,15 @@ private:
 
   HMODULE lib_ = nullptr;
   HMIDIOUT handle_ = nullptr;
+  std::vector<LongMessage> longs_;
   std::string error_;
   std::atomic<uint64_t> dropped_{0}; // counted on the audio thread, read anywhere
   std::atomic<bool> played_{false}; // a note went out since open()
   MMRESULT(WINAPI* midiOutOpen_)(HMIDIOUT*, UINT, DWORD_PTR, DWORD_PTR, DWORD) = nullptr;
   MMRESULT(WINAPI* midiOutShortMsg_)(HMIDIOUT, DWORD) = nullptr;
+  MMRESULT(WINAPI* midiOutLongMsg_)(HMIDIOUT, LPMIDIHDR, UINT) = nullptr;
+  MMRESULT(WINAPI* midiOutPrepareHeader_)(HMIDIOUT, LPMIDIHDR, UINT) = nullptr;
+  MMRESULT(WINAPI* midiOutUnprepareHeader_)(HMIDIOUT, LPMIDIHDR, UINT) = nullptr;
   MMRESULT(WINAPI* midiOutReset_)(HMIDIOUT) = nullptr;
   MMRESULT(WINAPI* midiOutClose_)(HMIDIOUT) = nullptr;
 };
@@ -513,6 +644,12 @@ public:
     const int n = shortMessageLength(bytes[0]);
     if (n > 0) detail::writeShortMessage(write_, handle_, bytes, (size_t) n, dropped_);
     if (message.isNoteOn()) played_.store(true, std::memory_order_relaxed);
+  }
+
+  /** The same stream of bytes, only longer. */
+  bool sendSysex(const uint8_t* data, size_t bytes, double) override {
+    if (!handle_ || !write_ || !midifile::isWholeSysex(data, bytes)) return false;
+    return detail::writeShortMessage(write_, handle_, data, bytes, dropped_);
   }
 
   bool close() override {
@@ -635,13 +772,28 @@ public:
     const int length = shortMessageLength(bytes[0]); // see the ALSA output
     if (length <= 0) return;
     const ByteCount n = (ByteCount) length;
-    Byte storage[256];
+    alignas(8) Byte storage[256];
     MIDIPacketList* list = (MIDIPacketList*) storage;
     MIDIPacket* packet = MIDIPacketListInit(list);
     packet = MIDIPacketListAdd(list, sizeof(storage), packet, 0, n, bytes);
     if (!packet || MIDISend(port_, destination_, list) != noErr)
       dropped_.fetch_add(1, std::memory_order_relaxed);
     if (message.isNoteOn()) played_.store(true, std::memory_order_relaxed);
+  }
+
+  /** In one packet, which may be longer than the 256 bytes MIDIPacket
+   *  declares. MIDISend copies, so the stack lasts long enough. */
+  bool sendSysex(const uint8_t* data, size_t bytes, double) override {
+    if (!port_ || !destination_ || !midifile::isWholeSysex(data, bytes)) return false;
+    alignas(8) Byte storage[MidiBuffer::kSysexCapacity + 64];
+    MIDIPacketList* list = (MIDIPacketList*) storage;
+    MIDIPacket* packet = MIDIPacketListInit(list);
+    if (bytes <= (size_t) MidiBuffer::kSysexCapacity)
+      packet = MIDIPacketListAdd(list, sizeof(storage), packet, 0, (ByteCount) bytes, data);
+    else packet = nullptr;
+    if (packet && MIDISend(port_, destination_, list) == noErr) return true;
+    dropped_.fetch_add(1, std::memory_order_relaxed);
+    return false;
   }
 
   bool close() override {

@@ -1148,6 +1148,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
         "-framework AppKit" "-framework WebKit" objc)
       add_test(NAME au_edits COMMAND au_edits_test)
+      # And what it plays, SysEx included.
+      add_executable(au_midi_out_test tests/au_midi_out_test.cpp)
+      target_link_libraries(au_midi_out_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_midi_out COMMAND au_midi_out_test)
       # Where the song is, told to an Audio Unit by host_au.h.
       add_executable(au_transport_test tests/host_transport_test.cpp)
       target_compile_definitions(au_transport_test PRIVATE SONORE_BUILD_AU)

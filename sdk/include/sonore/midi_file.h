@@ -53,14 +53,24 @@ struct MidiTimeSignature {
   int denominator = 4; ///< The note value of one beat, a power of two up to 64: the 8 of 6/8.
 };
 
-/** One track of a file: its name (the 0x03 meta event) and its channel
- *  messages in tick order. Only channel messages travel either way: a read
- *  skips SysEx and every meta event but the name, tempo and time signature (the
- *  last two go to MidiFileData), and a write leaves out anything else it is
- *  handed. */
+/** One whole SysEx message at an absolute position, its 0xF0 and its 0xF7
+ *  included. */
+struct MidiFileSysex {
+  uint32_t tick = 0;          ///< Ticks from the start of the track.
+  std::vector<uint8_t> bytes; ///< 0xF0, data bytes under 0x80, 0xF7.
+};
+
+/** One track of a file: its name (the 0x03 meta event), its channel messages
+ *  and its SysEx, each in tick order. Nothing else travels either way: a read
+ *  skips every meta event but the name, tempo and time signature (the last two
+ *  go to MidiFileData), and a write leaves out anything else it is handed. */
 struct MidiTrack {
   std::string name;                  ///< The track name meta event's text; empty for none.
   std::vector<MidiFileEvent> events; ///< Sorted by tick.
+  /** Sorted by tick, and apart from the events as in MidiBuffer; written ahead
+   *  of the events at the same tick. One the file splits into packets, or that
+   *  is not whole, is skipped. */
+  std::vector<MidiFileSysex> sysex;
 };
 
 /**
@@ -107,6 +117,14 @@ struct MidiFileData {
 };
 
 namespace midifile {
+
+/** 0xF0, data bytes only, 0xF7: a SysEx message that is all there. */
+inline bool isWholeSysex(const uint8_t* bytes, size_t count) {
+  if (!bytes || count < 2 || bytes[0] != 0xF0 || bytes[count - 1] != 0xF7) return false;
+  for (size_t i = 1; i + 1 < count; ++i)
+    if (bytes[i] & 0x80) return false;
+  return true;
+}
 
 // ── Variable-length quantities ───────────────────────────────────────────────
 
@@ -226,10 +244,20 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
       continue;
     }
 
-    if (status == 0xf0 || status == 0xf7) { // sysex: skipped, never guessed at
+    if (status == 0xf0 || status == 0xf7) { // sysex, or an escape: skipped
       uint32_t length = 0;
       if (!readVarLen(data, size, pos, &length)) return false;
       if (length > size - pos) return false;
+      // The length counts what follows the F0, the F7 included.
+      if (status == 0xf0) {
+        MidiFileSysex message;
+        message.tick = tick;
+        message.bytes.reserve((size_t) length + 1);
+        message.bytes.push_back(0xf0);
+        message.bytes.insert(message.bytes.end(), data + pos, data + pos + length);
+        if (isWholeSysex(message.bytes.data(), message.bytes.size()))
+          track->sysex.push_back(std::move(message));
+      }
       pos += length;
       continue;
     }
@@ -420,6 +448,19 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
       signaturesUpTo(tick, all);
     };
 
+    size_t nextSysex = 0;
+    auto sysexUpTo = [&](uint32_t tick) {
+      for (; nextSysex < track.sysex.size() && track.sysex[nextSysex].tick <= tick; ++nextSysex) {
+        const MidiFileSysex& message = track.sysex[nextSysex];
+        if (!isWholeSysex(message.bytes.data(), message.bytes.size())) continue;
+        tempoUpTo(message.tick, false);
+        delta(message.tick);
+        body.push_back(0xf0);
+        writeVarLen(body, (uint32_t) (message.bytes.size() - 1));
+        body.insert(body.end(), message.bytes.begin() + 1, message.bytes.end());
+      }
+    };
+
     for (const MidiFileEvent& e : track.events) {
       const uint8_t status = (uint8_t) e.message.getRawStatus();
       // Channel messages only. A clock written as F8 00 00 is not an SMF
@@ -427,6 +468,7 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
       // the reset vanished and its two zeros were taken for a meta length.
       // Realtime and system common bytes have no place in a file.
       if (status < 0x80 || status >= 0xF0) continue;
+      sysexUpTo(e.tick);
       tempoUpTo(e.tick, false);
       delta(e.tick);
       body.push_back(status);
@@ -435,6 +477,7 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
       // a whole class of compatibility bug for a file nobody measures.
       if (dataBytesFor(status) == 2) body.push_back((uint8_t) e.message.getRawData2());
     }
+    sysexUpTo(UINT32_MAX);
     tempoUpTo(0, true); // changes after the last event still belong in the map
 
     writeVarLen(body, 0);

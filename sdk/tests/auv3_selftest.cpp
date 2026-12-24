@@ -122,6 +122,7 @@ int32_t pullSine(void* block, AudioUnitRenderActionFlags*, const AudioTimeStamp*
 struct MidiCounter {
   int events = 0;
   int noteOns = 0;
+  std::vector<uint8_t> sysex; ///< the last message that came alone and began with 0xF0
 };
 
 using MidiOutInvoke = int32_t (*)(void* block, int64_t time, uint8_t cable, long length, const uint8_t* bytes);
@@ -130,6 +131,7 @@ int32_t countMidi(void* block, int64_t, uint8_t, long length, const uint8_t* byt
   MidiCounter* counter = sonore::detail::blockCapture<MidiCounter*, MidiOutInvoke>(block);
   ++counter->events;
   if (length >= 3 && bytes && (bytes[0] & 0xF0) == 0x90 && bytes[2] > 0) ++counter->noteOns;
+  if (length >= 2 && bytes && bytes[0] == 0xF0) counter->sysex.assign(bytes, bytes + length);
   return 0;
 }
 
@@ -304,6 +306,14 @@ int main(int argc, char** argv) {
     check(ok, "the note effect renders without an error");
     checkf(midiCounter.noteOns >= 2, "a held chord comes out of the MIDI output (%d note-ons, %d events)",
            midiCounter.noteOns, midiCounter.events);
+    // And a SysEx message it has no use for goes through it.
+    std::vector<uint8_t> dump{0xF0, 0x7D};
+    for (int i = 0; i < 300; ++i) dump.push_back((uint8_t) (i & 0x7F));
+    dump.push_back(0xF7);
+    if (midi) callBlock<void>(midi, kImmediate, (uint8_t) 0, (long) dump.size(), (const uint8_t*) dump.data());
+    for (int b = 0; b < 4 && midiCounter.sysex.empty(); ++b) h.render();
+    checkf(midiCounter.sysex == dump, "SysEx comes out of the MIDI output whole (%zu of %zu bytes)",
+           midiCounter.sysex.size(), dump.size());
   } else {
     void* midi = send<void*>(h.unit, "scheduleMIDIEventBlock");
     check(midi != nullptr, "the unit hands out a MIDI schedule block");

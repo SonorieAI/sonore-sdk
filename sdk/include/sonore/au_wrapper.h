@@ -216,12 +216,14 @@ struct Unit {
   /** Where a host wants emitted MIDI delivered, if it asked for any. */
   AUMIDIOutputCallbackStruct midiOutCallback{};
   bool hasMidiOutCallback = false;
-  /** The packet list the emitted MIDI goes out in, room for 64 full packets
-   *  (and so for a whole MidiBuffer of short messages), in 32-bit words for
+  /** The packet list the emitted MIDI goes out in, room for a whole
+   *  MidiBuffer: 64 full packets of short messages, and the SysEx with a
+   *  packet's header to each message. In 32-bit words for
    *  the list's alignment. Here, not in
    *  render(): on the stack it made render's frame 21 KB, on every block of
    *  every instance, on a thread whose stack is the host's. [audio-thread] */
-  uint32_t midiOutStorage[(sizeof(MIDIPacketList) + 64 * sizeof(MIDIPacket) + 3) / 4];
+  uint32_t midiOutStorage[(sizeof(MIDIPacketList) + 64 * sizeof(MIDIPacket) +
+                           MidiBuffer::kSysexCapacity + MidiBuffer::kMaxSysex * 16 + 3) / 4];
 
   /** Property listeners the host registered, so parameter and preset changes
    *  can be announced. As many as it likes, as AUBase has it: sixteen was
@@ -1917,7 +1919,12 @@ inline OSStatus render(void* self, AudioUnitRenderActionFlags* flags,
   if (kDesc.producesMidi && unit->hasMidiOutCallback && !unit->shared.midiOut.isEmpty()) {
     auto* list = (MIDIPacketList*) unit->midiOutStorage; // 4-aligned, as the list needs
     MIDIPacket* packet = MIDIPacketListInit(list);
-    for (const auto& e : unit->shared.midiOut) {
+    const auto add = [&](int position, const uint8_t* bytes, size_t length) {
+      if (!packet) return; // full: deliver what fits rather than overrun
+      packet = MIDIPacketListAdd(list, sizeof(unit->midiOutStorage), packet,
+                                 (MIDITimeStamp) (position < 0 ? 0 : position), (ByteCount) length, bytes);
+    };
+    forEachInOrder(unit->shared.midiOut, [&](const MidiBuffer::Entry& e) {
       const uint8_t bytes[3] = {(uint8_t) e.message.getRawStatus(),
                                 (uint8_t) e.message.getRawData1(),
                                 (uint8_t) e.message.getRawData2()};
@@ -1925,13 +1932,10 @@ inline OSStatus render(void* self, AudioUnitRenderActionFlags* flags,
       // bytes and a clock one. Three each gave a receiver using running
       // status extra events to read.
       const int length = shortMessageLength(bytes[0]);
-      if (length <= 0) continue;
-      const MIDITimeStamp when =
-          (MIDITimeStamp) (e.samplePosition < 0 ? 0 : e.samplePosition);
-      packet = MIDIPacketListAdd(list, sizeof(unit->midiOutStorage), packet, when,
-                                 (ByteCount) length, bytes);
-      if (!packet) break; // full: deliver what fits rather than overrun
-    }
+      if (length > 0) add(e.samplePosition, bytes, (size_t) length);
+    }, [&](const MidiBuffer::SysexEntry& e) {
+      add(e.samplePosition, unit->shared.midiOut.sysexData(e), e.length);
+    });
     unit->midiOutCallback.midiOutputCallback(unit->midiOutCallback.userData, timestamp, 0,
                                              list);
   }

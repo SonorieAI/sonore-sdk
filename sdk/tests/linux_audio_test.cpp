@@ -66,6 +66,14 @@ static void testMidiOut(void* alsa) {
   const uint8_t* bytes = nullptr;
   const int before = written(&bytes);
   out.send(sonore::MidiMessage::noteOn(3, 60, 100), 0.0);
+  uint8_t dump[300] = {0xF0};
+  for (int i = 1; i < 299; ++i) dump[i] = (uint8_t) (i & 0x7F);
+  dump[299] = 0xF7;
+  check(out.sendSysex(dump, sizeof(dump), 0.0) && written(&bytes) == before + 303 &&
+            std::memcmp(bytes + before + 3, dump, sizeof(dump)) == 0,
+        "SysEx goes out whole");
+  check(!out.sendSysex(dump, 299, 0.0) && written(&bytes) == before + 303 && out.droppedEvents() == 0,
+        "and one that is not whole does not");
   out.close();
   bool quiet = false;
   for (int i = before + 3; i + 2 < written(&bytes); i += 3)

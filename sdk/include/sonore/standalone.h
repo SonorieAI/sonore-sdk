@@ -245,10 +245,13 @@ inline void runDspStandalone(T& dsp, AudioBlock<float>& block, const float* para
     ctx.sidechainActive = false;
     dsp.process(ctx, params);
     if (sink) {
-      for (const auto& entry : midiOut) {
-        const int at = entry.samplePosition < 0 ? 0 : entry.samplePosition;
-        sink->send(entry.getMessage(), timeSeconds + (double) at / sampleRate);
-      }
+      const auto when = [&](int at) { return timeSeconds + (double) (at < 0 ? 0 : at) / sampleRate; };
+      forEachInOrder(
+          midiOut,
+          [&](const MidiBuffer::Entry& e) { sink->send(e.getMessage(), when(e.samplePosition)); },
+          [&](const MidiBuffer::SysexEntry& e) {
+            sink->sendSysex(midiOut.sysexData(e), e.length, when(e.samplePosition));
+          });
     }
   } else if constexpr (clapwrap::TakesSidechain<T>::value) {
     std::vector<float>& silence = work.silence;

@@ -782,6 +782,23 @@ inline void forwardSysex(const MidiBuffer& in, MidiBuffer& out) {
     out.addSysex(in.sysexData(*it), it->length, it->samplePosition);
 }
 
+/**
+ * [audio-thread] One block's MIDI in time order, the short messages and the
+ * SysEx together: `onShort(const MidiBuffer::Entry&)` or
+ * `onSysex(const MidiBuffer::SysexEntry&)` for each. The buffer keeps the two
+ * apart, each in the order it was added; at one frame the short message goes
+ * first, as every plugin format sends them.
+ */
+template <typename OnShort, typename OnSysex>
+inline void forEachInOrder(const MidiBuffer& midi, OnShort&& onShort, OnSysex&& onSysex) {
+  const auto* x = midi.sysexBegin();
+  for (const auto& e : midi) {
+    for (; x != midi.sysexEnd() && x->samplePosition < e.samplePosition; ++x) onSysex(*x);
+    onShort(e);
+  }
+  for (; x != midi.sysexEnd(); ++x) onSysex(*x);
+}
+
 
 /** Per-NOTE expression. A keyboard sends one pitch bend for the whole
  *  instrument; an MPE controller (Osmose, LinnStrument, Seaboard) bends,
