@@ -1186,7 +1186,7 @@ inline TransportInfo readTransport(const Steinberg_Vst_ProcessContext* ctx) {
   // song's start in bars of the current signature. It was left at 0, so a
   // DSP counting bars saw the first bar for ever.
   if (ctx->state & Steinberg_Vst_ProcessContext_StatesAndFlags_kBarPositionValid)
-    info.barNumber = (int32_t) std::floor(ctx->barPositionMusic / info.beatsPerBar() + 0.5);
+    info.barNumber = transportdetail::barAt(ctx->barPositionMusic, info.beatsPerBar());
   // The cycle's ends, which a DSP never saw.
   if (ctx->state & Steinberg_Vst_ProcessContext_StatesAndFlags_kCycleValid) {
     info.loopStartBeats = ctx->cycleStartMusic;
@@ -1521,7 +1521,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         // per-note expression -- keyed by the event's own key and channel.
         const auto& pp = e.Steinberg_Vst_Event_polyPressure;
         const int ch = pp.channel < 0 ? 0 : (pp.channel > 15 ? 15 : pp.channel);
-        const float pressure = pp.pressure < 0.0f ? 0.0f : (pp.pressure > 1.0f ? 1.0f : pp.pressure);
+        // NaN is 0, as the CLAP wrapper has it: it was cast to an int.
+        const float pressure = pp.pressure > 0.0f ? (pp.pressure < 1.0f ? pp.pressure : 1.0f) : 0.0f;
         plugin->shared.midi.addEvent(
             MidiMessage::polyPressure(ch, pp.pitch, (int) (pressure * 127.0f + 0.5f)), offset);
         if (kDesc.supportsMpe) {
@@ -1531,7 +1532,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
           entry.channel = (int16_t) ch;
           entry.samplePosition = offset;
           entry.expression = kExprPressure;
-          entry.value = pressure;
+          entry.value = std::isnan(pp.pressure) ? pp.pressure : pressure; // which addEvent() drops, as CLAP's
           plugin->shared.expression.addEvent(entry);
         }
       } else if (kDesc.supportsMpe &&

@@ -828,10 +828,7 @@ inline TransportInfo readTransport(const Unit* unit) {
       }
       info.positionBeats = beat;
       info.hasBeats = true;
-      if (numerator > 0.0 && denominator > 0) {
-        info.timeSigNumerator = (int) (numerator + 0.5);
-        info.timeSigDenominator = (int) denominator;
-      }
+      transportdetail::setSignature(info, (double) numerator, (double) denominator);
       info.barStartBeats = downbeat;
       info.barNumber = transportdetail::barAt(downbeat, info.beatsPerBar());
     }

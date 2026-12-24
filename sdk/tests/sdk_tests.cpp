@@ -5533,6 +5533,13 @@ static void testTransport() {
     b.timeSigNumerator = 5; b.timeSigDenominator = 4;
     b.positionBeats = 2.5; b.barStartBeats = 0.0;
     checkNear(b.barPhase(), 0.5, 1e-12, "...and half of a five four bar is two and a half beats in");
+    sonore::transportdetail::setSignature(b, 7.0, 8.0);
+    const bool taken = b.timeSigNumerator == 7 && b.timeSigDenominator == 8;
+    sonore::transportdetail::setSignature(b, 3.0e9, 4.0);
+    sonore::transportdetail::setSignature(b, std::nan(""), 4.0);
+    sonore::transportdetail::setSignature(b, 4.0, 4294967295.0);
+    check(taken && b.timeSigNumerator == 7 && b.timeSigDenominator == 8,
+          "...a host's own signature is taken, and one that is none leaves the last");
   }
 
   // A synced LFO must take its phase from the timeline, not free-run.
@@ -27482,7 +27489,8 @@ static void testGfxBrowsers() {
   // and returning the folder itself still closed.
   {
     namespace fs = std::filesystem;
-    const fs::path scratch = fs::temp_directory_path() / "sonore_file_browser_test";
+    const fs::path scratch = fs::temp_directory_path() /
+        ("sonore_file_browser_test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
     fs::remove_all(scratch, ec);
     fs::create_directories(scratch / "empty", ec);

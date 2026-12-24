@@ -1507,10 +1507,7 @@ inline TransportInfo readHostTransport(const Unit* unit) {
   if (h.musicalTimeLocationProc &&
       h.musicalTimeLocationProc(h.hostUserData, &toNextBeat, &numerator, &denominator,
                                 &downBeat) == noErr) {
-    if (numerator > 0.0f && denominator > 0) {
-      info.timeSigNumerator = (int) (numerator + 0.5f);
-      info.timeSigDenominator = (int) denominator;
-    }
+    transportdetail::setSignature(info, (double) numerator, (double) denominator);
     info.barStartBeats = downBeat;
     // Which bar that is, which AU does not say: counted from the song's
     // start in bars of the current signature. It was left at 0.

@@ -437,7 +437,7 @@ void sonore_set_transport(double bpm, double positionBeats, int playing) {
   // copy here is how the two would come to disagree.
   const double perBar = t.beatsPerBar();
   const double bar = t.hasBeats && perBar > 0.0 ? positionBeats / perBar : 0.0;
-  t.barNumber = (int32_t) bar;
+  t.barNumber = bar < 2.0e9 ? (int32_t) bar : 0; // a signature of 1/1000000 gets there
   t.barStartBeats = (double) t.barNumber * perBar;
 }
 

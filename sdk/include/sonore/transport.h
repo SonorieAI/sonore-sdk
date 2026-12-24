@@ -131,6 +131,15 @@ inline int32_t barAt(double beats, double perBar) {
   const double bar = perBar > 0.0 ? std::floor(beats / perBar + 0.5) : 0.0;
   return bar > -2.0e9 && bar < 2.0e9 ? (int32_t) bar : 0;
 }
+
+/** The time signature a host gave as numbers of its own kind, into `t`. Only
+ *  one that is a signature: 3e9 beats to the bar, cast to an int, was
+ *  undefined, and a NaN too. Otherwise what `t` has stays. */
+inline void setSignature(TransportInfo& t, double numerator, double denominator) {
+  if (!(numerator > 0.0 && numerator < 1e6 && denominator >= 1.0 && denominator < 1e6)) return;
+  t.timeSigNumerator = (int) (numerator + 0.5);
+  t.timeSigDenominator = (int) (denominator + 0.5);
+}
 } // namespace transportdetail
 
 /** A musical division. `Straight` is the plain note, `Dotted` is 1.5x,

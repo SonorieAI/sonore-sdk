@@ -488,6 +488,10 @@ int main() {
     run(200, true, &wild);
     for (size_t n : g_blockSizes) total += n;
     check(total == 400, "a block at an infinite tempo, or 1e18 quarter notes in, is played through, not hung on");
+    // ...and a bar that far in has no number an int holds: it was cast to one.
+    wild.barPositionMusic = 1e18;
+    run(64, true, &wild);
+    check(g_transport.barNumber == 0, "a bar 1e18 quarter notes in is not cast to a bar number");
   }
 
   // A value's text read back as the value: what a host does with what a user

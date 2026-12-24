@@ -86,6 +86,8 @@ static void ask(const SonoreDsp& dsp, const std::string& format) {
   if (kDesc.supportsMpe) check(pressure(dsp, 2, 60) > 0.49 && pressure(dsp, 2, 60) < 0.51,
                                format + ": how hard a key is held is its note's expression");
   else check(heard(dsp, 0xA2, 60, 64), format + ": how hard a key is held is heard");
+  check(heard(dsp, 0xA2, 61, 0) && pressure(dsp, 2, 61) == -1.0,
+        format + ": a pressure that is no number is none in MIDI, and no expression");
 }
 
 static void inClap() {
@@ -118,10 +120,13 @@ static void inClap() {
   press.channel = -1; // by the note's id alone, as a host may
   press.key = -1;
   press.value = 0.5;
-  static const clap_event_header_t* list[4];
-  list[0] = &on.header, list[1] = &hard.header, list[2] = &press.header, list[3] = &off.header;
+  clap_event_note_expression_t none = press;
+  none.note_id = 61;
+  none.value = std::nan("");
+  static const clap_event_header_t* list[5];
+  list[0] = &on.header, list[1] = &hard.header, list[2] = &press.header, list[3] = &none.header, list[4] = &off.header;
   const clap_input_events_t events = {
-      nullptr, [](const clap_input_events_t*) -> uint32_t { return 4; },
+      nullptr, [](const clap_input_events_t*) -> uint32_t { return 5; },
       [](const clap_input_events_t*, uint32_t i) { return list[i]; }};
   clap_audio_buffer_t out{};
   out.channel_count = 2;
@@ -188,6 +193,10 @@ static void inVst3() {
   press.Steinberg_Vst_Event_polyPressure.pitch = 60;
   press.Steinberg_Vst_Event_polyPressure.pressure = 0.5f;
   press.Steinberg_Vst_Event_polyPressure.noteId = 60;
+  list.events.push_back(press);
+  press.Steinberg_Vst_Event_polyPressure.pitch = 61;
+  press.Steinberg_Vst_Event_polyPressure.pressure = std::nanf("");
+  press.Steinberg_Vst_Event_polyPressure.noteId = 61;
   list.events.push_back(press);
   Steinberg_Vst_Event off{};
   off.type = Steinberg_Vst_Event_EventTypes_kNoteOffEvent;
