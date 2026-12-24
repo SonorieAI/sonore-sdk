@@ -48,6 +48,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <thread>
 #include <map>
 #include <memory>
@@ -7192,6 +7193,10 @@ public:
     if (!descriptor_ || !descriptor_->instantiate || !descriptor_->connect_port ||
         !descriptor_->run)
       return false;
+    // LADSPA takes the rate as an unsigned long, 32 bits on Windows: a rate
+    // past it, or an infinite one, was cast to it, which is undefined. It is
+    // refused before the instance there is goes, as nothing can run at it.
+    if (sampleRate >= (double) (std::numeric_limits<unsigned long>::max)()) return false;
     destroyInstance();
     (void) numChannels; // every audio port gets a buffer of its own; see process()
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;

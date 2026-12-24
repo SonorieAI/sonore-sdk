@@ -835,6 +835,8 @@ static void testLadspa(const std::string& library) {
     check(gain->hasAudioInput() && !gain->acceptsMidi() && !gain->hasEditor() && !gain->hasBypass() &&
               gain->numPresets() == 0,
           "audio in, and none of what LADSPA does not have");
+    check(!gain->prepare(1.0e20, 256, 2) && !gain->prepare(HUGE_VAL, 256, 2),
+          "a rate past LADSPA's unsigned long is refused, not cast");
     check(gain->prepare(48000.0, 256, 2), "prepare instantiates and activates");
     gain->setParameterValue(0, -6.0);
     std::vector<float> l(256), r(256);
