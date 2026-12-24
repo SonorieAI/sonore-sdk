@@ -332,6 +332,25 @@ int main() {
       for (const std::string& id : ids) agreed = agreed && id == persistedDeviceId();
     }
     check(agreed, "eight that ask at once for the first time are told the same id");
+#if defined(_WIN32)
+    // A machine that has an id, and a scanner holding the file the moment a
+    // plugin asks: it could not be opened, so it was "no id", and the plugin
+    // minted another -- told a different machine than the licence was bound
+    // to, and with the file free a moment later, wrote it over the real one.
+    {
+      const std::string had = persistedDeviceId();
+      HANDLE held = CreateFileW(sonore::pathio::widenPath(file.c_str()).c_str(), GENERIC_READ, 0, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      std::thread scanner([held] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CloseHandle(held);
+      });
+      const std::string asked = persistedDeviceId();
+      scanner.join();
+      check(held != INVALID_HANDLE_VALUE && asked == had && persistedDeviceId() == had,
+            "a file held shut for a moment is waited for, and its id is neither replaced nor forgotten");
+    }
+#endif
     if (FILE* f = sonore::pathio::open(file.c_str(), "wb")) {
       std::fputs("0123", f); // cut short by a crash
       std::fclose(f);

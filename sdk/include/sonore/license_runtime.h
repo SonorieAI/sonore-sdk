@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +39,7 @@
 #include <ctime>
 #include <random>
 #include <string>
+#include <thread>
 
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
@@ -79,18 +81,62 @@ inline std::string licDir();
  *  It is not a secret and does not need to be unpredictable: the server treats
  *  a machine id as opaque and anyone can send it any string. It only has to be
  *  unique and to stay put. */
+/** What peekDeviceId() found at a path. */
+enum class DeviceIdFile {
+  Id,      ///< an id of 16 or more characters
+  Missing, ///< no file
+  Busy,    ///< (Windows) a file there that could not be opened just now
+  Short    ///< a file with no whole id in it: cut short by a crash
+};
+
+/** The id in the file at `path`, into `id`, and what was there.
+ *
+ *  Busy is its own answer because on Windows a file that is there can refuse
+ *  to open for a moment: while another instance replaces it, while it is
+ *  being deleted, while a virus scanner has it. That was taken as "no id
+ *  here" -- and an instance that found no id wrote its own over the one that
+ *  was there, so eight instances opening at once came out as two or three
+ *  machines (license_test failed one run in ten), and on a machine that had
+ *  activated, a scanner at the wrong moment replaced the id the licence was
+ *  bound to. */
+inline DeviceIdFile peekDeviceId(const std::string& path, std::string& id) {
+  id.clear();
+  errno = 0;
+  FILE* f = ::sonore::pathio::open(path.c_str(), "rb");
+  if (!f) {
+    if (errno == ENOENT) return DeviceIdFile::Missing;
+#if defined(_WIN32)
+    return DeviceIdFile::Busy;
+#else
+    return DeviceIdFile::Short; // unreadable for good: replaced, as before
+#endif
+  }
+  char buf[80];
+  const size_t n = std::fread(buf, 1, sizeof(buf), f);
+  std::fclose(f);
+  for (size_t i = 0; i < n; ++i)
+    if (buf[i] > ' ') id.push_back(buf[i]);
+  if (id.size() >= 16) return DeviceIdFile::Id;
+  id.clear();
+  return DeviceIdFile::Short;
+}
+
+/** peekDeviceId(), asked again while the file is Busy, for up to half a
+ *  second: it is a moment, and the id behind it is the one that counts. */
+inline DeviceIdFile settledDeviceId(const std::string& path, std::string& id) {
+  for (int tries = 0;; ++tries) {
+    const DeviceIdFile there = peekDeviceId(path, id);
+    if (there != DeviceIdFile::Busy || tries == 50) return there;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
 /** The id in the file at `path`, or empty when there is none of 16 or more
  *  characters there. */
 inline std::string readDeviceId(const std::string& path) {
   std::string id;
-  if (FILE* f = ::sonore::pathio::open(path.c_str(), "rb")) {
-    char buf[80];
-    const size_t n = std::fread(buf, 1, sizeof(buf), f);
-    std::fclose(f);
-    for (size_t i = 0; i < n; ++i)
-      if (buf[i] > ' ') id.push_back(buf[i]);
-  }
-  return id.size() >= 16 ? id : std::string();
+  peekDeviceId(path, id);
+  return id;
 }
 
 /** `from`, a whole file, put at `to` only if nothing is there: false when
@@ -124,8 +170,8 @@ inline std::string persistedDeviceId() {
   const std::string path = dir + "/device-id";
 #endif
   {
-    const std::string id = readDeviceId(path);
-    if (!id.empty()) return id;
+    std::string id;
+    if (settledDeviceId(path, id) == DeviceIdFile::Id) return id;
   }
   // Mint one. random_device is seeded by the OS everywhere we ship; the clock
   // and an address are mixed in so a platform whose random_device is a weak
@@ -161,13 +207,13 @@ inline std::string persistedDeviceId() {
   }
   if (written && placeIfAbsent(beside, path)) return id;
   if (!written) ::sonore::pathio::remove(beside.c_str());
-  {
-    const std::string theirs = readDeviceId(path);
-    if (!theirs.empty()) return theirs;
-  }
+  std::string theirs;
+  const DeviceIdFile there = settledDeviceId(path, theirs);
+  if (there == DeviceIdFile::Id) return theirs;
   // Something is there that is no id (a file cut short by a crash): this one
-  // takes its place.
-  ::sonore::pathio::writeWhole(path.c_str(), id.data(), id.size());
+  // takes its place. One that has stayed Busy for half a second is left as it
+  // is: it may well hold the id a licence is bound to.
+  if (there != DeviceIdFile::Busy) ::sonore::pathio::writeWhole(path.c_str(), id.data(), id.size());
   // Returned even if it could not be written: a read-only profile then gets a
   // per-session id, which means activation will not stick -- and the user is
   // told that by `saveFailed` when the .lic write fails for the same reason,
