@@ -1219,6 +1219,16 @@ static void testEmbedding() {
   }
   check(GetParent(foreign) == nullptr && IsWindow(foreign),
         "a destroyed HWNDComponent releases the window and does not destroy it");
+  SetWindowPos(foreign, nullptr, 0, 0, 80, 45, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+  {
+    HWNDComponent hc;
+    panel.addChild(&hc);
+    hc.setHWND(foreign); // before the component has any size
+    hc.resizeToFit();
+    check(std::fabs(hc.bounds().w * s - 80.0f) < 0.01f && std::fabs(hc.bounds().h * s - 45.0f) < 0.01f,
+          "resizeToFit() straight after setHWND() takes the window's own size");
+    check((GetWindowLongPtrW(foreign, GWL_STYLE) & WS_VISIBLE) != 0, "and it shows");
+  }
   DestroyWindow(foreign);
 
   {

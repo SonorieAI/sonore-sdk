@@ -496,6 +496,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `HWNDComponent::resizeToFit()` and `NSViewComponent::resizeToFitView()` take the control's own size when they are called straight after it was given. A component with no size yet had already made the control as small as itself.
+- macOS: an `NSViewComponent` in a view given with `setParentView()` is at its place in one that counts from the bottom, as a plain `NSView` does. It was mirrored top to bottom.
 - Linux: a program embedded in an `XEmbedComponent` that quits no longer takes ours with it. A request about its window was an X error nobody handled, and Xlib exits on those. The same happened when the component moved to another window, which also destroyed the client's.
 - Linux: an `XEmbedComponent` passes the keys on to its client while it has the focus, and a client that tabs past its last field gives it back. Nothing could be typed into one.
 - Linux: a client of an `XEmbedComponent` that sets `XEMBED_MAPPED` after it was embedded is shown then, and hidden when it clears it. One that `removeClient()` let go of straight away stays out.

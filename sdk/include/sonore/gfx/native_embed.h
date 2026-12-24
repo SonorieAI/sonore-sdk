@@ -221,7 +221,8 @@ public:
     updateBounds();
   }
 
-  /** Make this component the HWND's current size. */
+  /** Make this component the HWND's current size: its own, while this has
+   *  none. */
   void resizeToFit() {
     if (!hwnd_) return;
     RECT r{};
@@ -249,8 +250,11 @@ public:
     }
     if (p == last_) return;
     last_ = p;
-    SetWindowPos(hwnd_, HWND_TOP, p.x, p.y, (std::max)(1, p.w), (std::max)(1, p.h),
-                 SWP_NOACTIVATE | SWP_FRAMECHANGED | (p.visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    // With no size yet it hides the HWND and leaves it the one it has, which
+    // resizeToFit() may be about to ask for.
+    const UINT keep = p.w > 0 && p.h > 0 ? 0 : SWP_NOSIZE;
+    SetWindowPos(hwnd_, HWND_TOP, p.x, p.y, p.w, p.h,
+                 SWP_NOACTIVATE | SWP_FRAMECHANGED | keep | (p.visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
   }
 
   /** Brings the HWND into line with the new size. */
@@ -619,7 +623,8 @@ private:
 
 /**
  * An NSView inside the tree, added to the peer's view (which is flipped, so
- * a frame's origin is its top-left as in the tree). Retained while set.
+ * a frame's origin is its top-left as in the tree) or to the one given with
+ * setParentView(), flipped or not. Retained while set.
  * NSViewComponentWithParent -- the reverse, a tree inside a host's view -- is
  * a different class elsewhere.
  */
@@ -647,12 +652,16 @@ public:
   }
   void* getView() const { return (void*) view_; }
 
+  /** Where the view goes when this is not in a TopLevelWindow: a plugin
+   *  editor's view. Null returns to finding it. One that counts from the
+   *  bottom moves its subviews when its height changes: call updateBounds()
+   *  then. */
   void setParentView(void* parent) {
     explicitParent_ = parent;
     updateBounds();
   }
 
-  /** This component to the view's frame size. */
+  /** This component to the view's frame size: its own, while this has none. */
   void resizeToFitView() {
     if (!view_) return;
     const cocoa::CGRect2 frame = cocoa::msgRect<cocoa::CGRect2>(view_, sel_registerName("frame"));
@@ -672,11 +681,18 @@ public:
       last_ = detail::embed::Placement();
       last_.visible = !p.visible;
     }
+    if (host && !cocoa::msg<BOOL>(host, sel_registerName("isFlipped"))) {
+      const cocoa::CGRect2 in = cocoa::msgRect<cocoa::CGRect2>(host, sel_registerName("bounds"));
+      p.y = (int) std::lround(in.size.height) - p.y - p.h;
+    }
     if (p == last_) return;
     last_ = p;
-    const cocoa::CGRect2 frame{{(double) p.x, (double) p.y}, {(double) p.w, (double) p.h}};
-    using SetFrame = void (*)(id, SEL, cocoa::CGRect2);
-    reinterpret_cast<SetFrame>(objc_msgSend)(view_, sel_registerName("setFrame:"), frame);
+    // With no size yet the view keeps its own, for resizeToFitView().
+    if (p.w > 0 && p.h > 0) {
+      const cocoa::CGRect2 frame{{(double) p.x, (double) p.y}, {(double) p.w, (double) p.h}};
+      using SetFrame = void (*)(id, SEL, cocoa::CGRect2);
+      reinterpret_cast<SetFrame>(objc_msgSend)(view_, sel_registerName("setFrame:"), frame);
+    }
     cocoa::msg<void>(view_, sel_registerName("setHidden:"), (BOOL) (p.visible ? NO : YES));
   }
 

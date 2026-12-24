@@ -1894,6 +1894,9 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(cocoa_window_test tests/cocoa_window_test.cpp)
     target_link_libraries(cocoa_window_test PRIVATE sonore_sdk "-framework Cocoa")
     add_test(NAME cocoa_window COMMAND cocoa_window_test)
+    add_executable(nsview_embed_test tests/nsview_embed_test.cpp)
+    target_link_libraries(nsview_embed_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME nsview_embed COMMAND nsview_embed_test)
   endif()
 
   # ── Warning-clean at the level a seller's project may build at ────────────

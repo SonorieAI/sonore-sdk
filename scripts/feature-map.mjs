@@ -3152,8 +3152,9 @@ const MAP = [
    "CLSID naming nothing failing cleanly. RUN on Linux against an X server, " +
    "with a second connection as the client: handed over and coming by itself, " +
    "shown as its _XEMBED_INFO says, typed into, taken along to another window, " +
-   "kept when the window closes, and gone at any moment. NSViewComponent is " +
-   "compiled only",
+   "kept when the window closes, and gone at any moment. RUN on macOS: an " +
+   "NSView placed, hidden with an ancestor, taken along to another window, out " +
+   "of one that closes, sized to fit, and in a parent of either orientation",
    "class HWNDComponent"],
   ["extras", "CodeEditorComponent / CodeDocument / CPlusPlusCodeTokeniser / LuaTokeniser / " +
              "XmlTokeniser",
