@@ -6292,6 +6292,36 @@ static void testWav() {
 
   std::remove(path);
 
+  // Saved while another instance is reading the same file. Windows will not
+  // replace a file that is open, and writeWhole() wrote in place instead: the
+  // reader read the new bytes, or half of them, and a crash in the middle
+  // left the file torn. The reader is waited out, and reads what it opened.
+  {
+    const char* shared = "sonore_whole_while_read.tmp";
+    const std::string before = "the preset as it was, a whole one", after = "RENEWED";
+    sonore::pathio::writeWhole(shared, before.data(), before.size());
+    std::FILE* reader = sonore::pathio::open(shared, "rb");
+    std::string got;
+    std::thread other([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      char buf[80];
+      got.assign(buf, std::fread(buf, 1, sizeof buf, reader));
+      std::fclose(reader);
+    });
+    const bool saved = sonore::pathio::writeWhole(shared, after.data(), after.size());
+    other.join();
+    std::string now;
+    if (std::FILE* f = sonore::pathio::open(shared, "rb")) {
+      char buf[80];
+      now.assign(buf, std::fread(buf, 1, sizeof buf, f));
+      std::fclose(f);
+    }
+    check(reader && saved && got == before && now == after,
+          ("a file saved while another reads it is replaced, and the reader reads what it opened (\"" + got +
+           "\")").c_str());
+    std::remove(shared);
+  }
+
   sonore::WavData nope;
   check(!sonore::readWav("definitely-not-a-file.wav", &nope), "a missing file is refused");
   check(!sonore::readWav(nullptr, &nope), "a null path is refused");

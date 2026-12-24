@@ -16,10 +16,12 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -246,6 +248,7 @@ namespace detail {
 extern "C" __declspec(dllimport) int __stdcall MoveFileExW(const wchar_t*, const wchar_t*,
                                                            unsigned long);
 extern "C" __declspec(dllimport) unsigned long __stdcall GetFileAttributesW(const wchar_t*);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetLastError(void);
 #endif
 
 /**
@@ -325,9 +328,20 @@ inline bool writeWhole(const char* path, const void* head, size_t headSize,
         return false; // and the old one is as it was
       }
 #if defined(_WIN32)
-      if (detail::MoveFileExW(widenPath(beside.c_str()).c_str(), widenPath(old.c_str()).c_str(),
-                              1 /* replace it */) != 0)
-        return true;
+      // Windows will not replace a file that anyone has open, even only to
+      // read it: another instance loading the same preset or licence.
+      // That was the end of it, and the save went on below and wrote in
+      // place -- so the reader read the new bytes or half of them, and a
+      // crash in the middle left the file torn, the one thing this function
+      // is for. A reader has the file for a moment; it is waited out, for up
+      // to half a second, before the in-place write is the last resort.
+      const std::wstring from = widenPath(beside.c_str()), to = widenPath(old.c_str());
+      for (int tries = 0; tries <= 50; ++tries) {
+        if (detail::MoveFileExW(from.c_str(), to.c_str(), 1 /* replace it */) != 0) return true;
+        const unsigned long error = detail::GetLastError();
+        if (error != 5 /* access denied */ && error != 32 /* sharing violation */) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
 #else
       if (std::rename(beside.c_str(), old.c_str()) == 0) return true;
 #endif
