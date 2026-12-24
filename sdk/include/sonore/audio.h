@@ -609,23 +609,19 @@ public:
   /**
    * Insert keeping sample order (stable for equal offsets).
    *
-   * Past capacity the event is dropped and counted -- with one exception: a
-   * NOTE-OFF evicts the latest continuous event (a controller, a bend, a
-   * pressure value) to make room. Losing one step of a pitch bend is
-   * inaudible; losing a note-off leaves a note sounding until the transport
-   * stops, which is the failure a full buffer actually produced.
+   * Past capacity one event is dropped and counted, and it is a step of a
+   * continuous one -- a bend, a pressure, a controller -- that a later value
+   * of the same kind replaces: inaudible, where losing the LAST value left a
+   * finger's bend where it was some way into the block. What cannot be
+   * thinned -- notes, pedals, All Notes Off, bank, program and (N)RPN
+   * messages -- takes the place of such a step, or failing one, of any
+   * continuous event: a lost note-off or pedal release is a note that hangs.
+   * With nothing of the kind to give, the new event is what goes.
    */
   void addEvent(const MidiMessage& m, int samplePosition) {
     if (count_ >= kMaxEvents) {
       ++dropped_;
-      if (!m.isNoteOff()) return;
-      int victim = count_ - 1;
-      while (victim >= 0 && (events_[victim].message.isNoteOn() ||
-                             events_[victim].message.isNoteOff()))
-        --victim;
-      if (victim < 0) return; // nothing but notes: the newest one is what gives
-      for (int k = victim; k < count_ - 1; ++k) events_[k] = events_[k + 1];
-      --count_;
+      if (!makeRoomFor(m, samplePosition)) return;
     }
     int i = count_;
     while (i > 0 && events_[i - 1].samplePosition > samplePosition) {
@@ -703,6 +699,60 @@ public:
   int sysexBytesUsed() const { return sysexUsed_; }
 
 private:
+  /** Which stream of values `m` is one step of: a channel's bend, its
+   *  pressure, one key's pressure or one controller. -1 for what is not a
+   *  step of anything, controllers whose every message matters among them. */
+  static int streamOf(const MidiMessage& m) {
+    const int ch = m.getRawStatus() & 0x0f;
+    if (m.isPitchWheel()) return ch;
+    if (m.isChannelPressure()) return 16 + ch;
+    if (m.isPolyPressure()) return 32 + ch * 128 + m.getNoteNumber();
+    if (!m.isController()) return -1;
+    const int cc = m.getControllerNumber();
+    const bool matters = cc == 0 || cc == 32 ||    // bank select
+                         cc == 6 || cc == 38 ||    // data entry
+                         (cc >= 64 && cc <= 69) || // the pedals
+                         (cc >= 96 && cc <= 101) || cc >= 120; // (N)RPN; channel mode
+    return matters ? -1 : 32 + 2048 + ch * 128 + cc;
+  }
+  static constexpr int kNumStreams = 32 + 2048 + 2048;
+
+  /** Take one event out of a full buffer for `m`, or say that `m` is the one
+   *  to go. Backwards through the block with `m` in its place: the first
+   *  value met whose stream has a later one is the one to lose. */
+  bool makeRoomFor(const MidiMessage& m, int samplePosition) {
+    uint32_t later[(kNumStreams + 31) / 32] = {};
+    const auto seen = [&later](int stream) {
+      const uint32_t bit = 1u << (stream & 31);
+      const bool was = (later[stream >> 5] & bit) != 0;
+      later[stream >> 5] |= bit;
+      return was;
+    };
+    const int mine = streamOf(m);
+    bool placed = mine < 0;
+    int victim = -1;
+    for (int i = count_ - 1; i >= 0; --i) {
+      if (!placed && events_[i].samplePosition <= samplePosition) {
+        placed = true;
+        if (seen(mine)) return false;
+      }
+      const int stream = streamOf(events_[i].message);
+      if (stream < 0) continue;
+      if (seen(stream)) {
+        remove(i);
+        return true;
+      }
+      if (victim < 0) victim = i;
+    }
+    if (mine >= 0 || victim < 0) return false;
+    remove(victim);
+    return true;
+  }
+  void remove(int at) {
+    for (int i = at; i < count_ - 1; ++i) events_[i] = events_[i + 1];
+    --count_;
+  }
+
   Entry events_[kMaxEvents];
   int count_ = 0;
   int dropped_ = 0;
@@ -753,15 +803,16 @@ enum NoteExpression : uint8_t {
  *  they also carry a note id. Matching on the pair is what works everywhere. */
 class NoteExpressionBuffer {
 public:
-  /** The most expression events one block holds; addEvent() drops the
-   *  newest past it, without a count. */
-  static constexpr int kMaxEvents = 128;
+  /** The most expression events one block holds; see addEvent() for one more.
+   *  Each is 20 bytes in every instance of every plugin, so a very busy block
+   *  -- ten fingers of MPE at 500 Hz are 320 in 1024 frames -- is thinned
+   *  rather than held whole. */
+  static constexpr int kMaxEvents = 192;
 
   /** One expression change for one note, at a frame within the block: which
    *  note (host id, key and channel -- match on key and channel, as the class
    *  comment says), which expression (a NoteExpression id), and the new value
-   *  in that expression's own range, which is not always 0..1. Past
-   *  kMaxEvents in a block, addEvent drops the newest without a count. */
+   *  in that expression's own range, which is not always 0..1. */
   struct Entry {
     int32_t noteId = -1; ///< host's note id, or -1 when the format has none
     int16_t key = -1;    ///< MIDI note number, -1 = every note
@@ -780,13 +831,25 @@ public:
   bool isEmpty() const { return count_ == 0; }
 
   /** Insert `e` keeping frame order; an event at the same frame as others
-   *  goes after them. Past kMaxEvents it is dropped without a count, and so
-   *  is one whose value is not a finite number. No allocation. */
+   *  goes after them. A full buffer keeps the LATEST value, as a
+   *  ParamModBuffer does: `e` replaces the last entry for the same note and
+   *  expression, a little early, and is dropped only when there is none. One
+   *  whose value is not a finite number is dropped. No allocation. */
   void addEvent(const Entry& e) {
     // A value that is not a finite number is no expression, from any format:
     // a NaN tuning reached the voice as its bend, and a sampler stopped where
     // it was, holding one frame as a constant level.
-    if (count_ >= kMaxEvents || !std::isfinite(e.value)) return;
+    if (!std::isfinite(e.value)) return;
+    if (count_ >= kMaxEvents) {
+      for (int i = count_ - 1; i >= 0; --i) {
+        Entry& was = events_[i];
+        if (was.expression == e.expression && was.noteId == e.noteId && was.key == e.key && was.channel == e.channel) {
+          was.value = e.value;
+          return;
+        }
+      }
+      return;
+    }
     int i = count_;
     while (i > 0 && events_[i - 1].samplePosition > e.samplePosition) {
       events_[i] = events_[i - 1];

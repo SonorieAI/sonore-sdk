@@ -301,6 +301,12 @@ int g_heard = 0;
 void heardIt(void*, AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement) {
   ++g_heard;
 }
+/** A listener that is told once: it takes itself away. */
+void* g_self = nullptr;
+void heardOnce(void* user, AudioUnit, AudioUnitPropertyID property, AudioUnitScope, AudioUnitElement) {
+  ++g_heard;
+  sonore::au::removePropertyListenerWithUserData(g_self, property, &heardOnce, user);
+}
 } // namespace
 
 /** A host taking its property listeners away. AUBase's
@@ -333,13 +339,27 @@ static int listenersRemoved() {
   addPropertyListener(self, slice, &heardIt, (void*) 0xB);
   removePropertyListenerWithUserData(self, slice, &heardIt, (void*) 0xA);
   const int afterRemoveA = heardAfterSet();
+  removePropertyListener(self, slice, &heardIt);
+  // Taking itself away as it is told: the one after it moved into its place
+  // and was passed over. And a seventeenth listener was refused.
+  g_self = self;
+  addPropertyListener(self, slice, &heardOnce, (void*) 0xA);
+  addPropertyListener(self, slice, &heardIt, (void*) 0xB);
+  const int bothTold = heardAfterSet(), oneLeft = heardAfterSet();
+  bool all = true;
+  for (int i = 0; i < 40; ++i) all = addPropertyListener(self, slice, &heardIt, (void*) (size_t) (100 + i)) == noErr && all;
+  const int crowd = heardAfterSet();
   plugin->Close(self);
+  const bool told = bothTold == 2 && oneLeft == 1 && all && crowd == 41;
+  std::printf("  %s a listener that takes itself away hides no other: %d told (want 2), then %d "
+              "(want 1); 40 more taken, %d told (want 41)\n",
+              told ? "ok  " : "FAIL", bothTold, oneLeft, crowd);
   const bool ok = registered == 2 && afterOldRemove == 0 && afterRemoveA == 1;
   std::printf("  %s listeners removed as AUBase removes them: two registered heard %d time(s); "
               "after the call without user data %d (want 0); after removing 0xA, registered "
               "twice beside 0xB, %d (want 1)\n",
               ok ? "ok  " : "FAIL", registered, afterOldRemove, afterRemoveA);
-  return ok ? 0 : 1;
+  return (ok ? 0 : 1) + (told ? 0 : 1);
 }
 
 int main() {

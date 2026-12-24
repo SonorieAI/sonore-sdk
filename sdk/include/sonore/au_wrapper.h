@@ -44,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <vector>
 
 #include "apple_block.h"
 #include "audio.h"
@@ -223,22 +224,22 @@ struct Unit {
   uint32_t midiOutStorage[(sizeof(MIDIPacketList) + 64 * sizeof(MIDIPacket) + 3) / 4];
 
   /** Property listeners the host registered, so parameter and preset changes
-   *  can be announced. */
+   *  can be announced. As many as it likes, as AUBase has it: sixteen was
+   *  the most, and the host learned of the seventeenth from an error about
+   *  frames. Main thread only. */
   struct Listener {
     AudioUnitPropertyID property = 0;
     AudioUnitPropertyListenerProc proc = nullptr;
     void* userData = nullptr;
   };
-  static constexpr int kMaxListeners = 16;
-  Listener listeners[kMaxListeners]{};
-  int numListeners = 0;
+  std::vector<Listener> listeners;
 
   /** RENDER notifications: a host watching every block go past, before and
    *  after. Metering strips, tap points and auval all use them, and the two
    *  selectors were simply missing from the dispatch table -- so the framework
    *  answered -4 (unimpErr) on behalf of a plugin that had never been asked.
-   *  Fixed capacity for the same reason the property listeners have one: this
-   *  list is READ on the audio thread. */
+   *  Fixed capacity, which the property listeners do not need: this list is
+   *  READ on the audio thread. */
   struct RenderNotify {
     AURenderCallback proc = nullptr;
     void* userData = nullptr;
@@ -333,11 +334,18 @@ inline void renderContextChanged(void* block, const void* context) {
 constexpr AudioUnitPropertyID kRenderContextObserver =
     (AudioUnitPropertyID) ::sonore::detail::kRenderContextObserverProperty;
 
+/** Over a COPY of the list. A listener may take itself away while it is told,
+ *  which moved the next one into its place: that one was passed over, and
+ *  never heard of the change. One an earlier listener took away is not
+ *  called. */
 inline void notifyListeners(Unit* unit, AudioUnitPropertyID property) {
-  for (int i = 0; i < unit->numListeners; ++i) {
-    const auto& l = unit->listeners[i];
-    if (l.property == property && l.proc)
-      l.proc(l.userData, unit->hostInstance, property, kAudioUnitScope_Global, 0);
+  const std::vector<Unit::Listener> told = unit->listeners;
+  for (const Unit::Listener& l : told) {
+    if (l.property != property || !l.proc) continue;
+    bool still = false;
+    for (const Unit::Listener& now : unit->listeners)
+      still = still || (now.property == l.property && now.proc == l.proc && now.userData == l.userData);
+    if (still) l.proc(l.userData, unit->hostInstance, property, kAudioUnitScope_Global, 0);
   }
 }
 
@@ -1349,8 +1357,7 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
 inline OSStatus addPropertyListener(void* self, AudioUnitPropertyID property,
                                     AudioUnitPropertyListenerProc proc, void* userData) {
   auto* unit = unitOf(self);
-  if (unit->numListeners >= Unit::kMaxListeners) return kAudioUnitErr_TooManyFramesToProcess;
-  unit->listeners[unit->numListeners++] = {property, proc, userData};
+  unit->listeners.push_back({property, proc, userData});
   return noErr;
 }
 
@@ -1363,14 +1370,14 @@ inline OSStatus addPropertyListener(void* self, AudioUnitPropertyID property,
 inline OSStatus removeListeners(Unit* unit, AudioUnitPropertyID property,
                                 AudioUnitPropertyListenerProc proc, void* userData,
                                 bool userDataGiven) {
-  int kept = 0;
-  for (int i = 0; i < unit->numListeners; ++i) {
-    const Unit::Listener& l = unit->listeners[i];
+  size_t kept = 0;
+  for (size_t i = 0; i < unit->listeners.size(); ++i) {
+    const Unit::Listener l = unit->listeners[i];
     const bool match = l.property == property && l.proc == proc &&
                        (!userDataGiven || l.userData == userData);
     if (!match) unit->listeners[kept++] = l;
   }
-  unit->numListeners = kept;
+  unit->listeners.resize(kept);
   return noErr;
 }
 

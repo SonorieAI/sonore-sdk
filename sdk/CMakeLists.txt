@@ -1112,6 +1112,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # checks the built extensions on CI's Mac as well, across the process
   # boundary these cannot reach.
   if(APPLE)
+    # The Audio Unit wrapper called as a host calls it, against Apple's own
+    # frameworks; elsewhere sdk-verify only parses the file.
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+      add_executable(au_calls_test tests/au_syntax.cpp)
+      target_link_libraries(au_calls_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreFoundation" "-framework AppKit" objc)
+      add_test(NAME au_calls COMMAND au_calls_test)
+    endif()
     # The page's process ended under an open web editor (Windows' half of the
     # same test is built with the WebView2 ones).
     add_executable(webview_crash_test tests/webview_crash_test.cpp)

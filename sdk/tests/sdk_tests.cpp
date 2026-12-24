@@ -5199,6 +5199,34 @@ static void testMidiBuffer() {
     check(busy.getNumEvents() == 0 && busy.getNumDropped() == 0,
           "clear() empties it and resets the count");
   }
+
+  // Full of bends, it takes what cannot be thinned -- a pedal coming up, All
+  // Notes Off, a note -- and every finger ends on the last bend it sent.
+  {
+    sonore::MidiBuffer busy;
+    for (int i = 0; i < kCap; ++i) busy.addEvent(sonore::MidiMessage(0xE0 | (i % 10), i % 128, 64), i);
+    busy.addEvent(sonore::MidiMessage::controlChange(0, 64, 0), kCap);
+    busy.addEvent(sonore::MidiMessage::controlChange(0, 123, 0), kCap);
+    busy.addEvent(sonore::MidiMessage::noteOn(1, 61, 100), kCap);
+    for (int i = 0; i < 10; ++i) busy.addEvent(sonore::MidiMessage(0xE0 | i, 5, 99), kCap + 1);
+    bool pedal = false, allOff = false, on = false;
+    int lastBends = 0;
+    for (const auto& e : busy) {
+      if (e.message.isController() && e.message.getControllerNumber() == 64) pedal = true;
+      if (e.message.isController() && e.message.getControllerNumber() == 123) allOff = true;
+      if (e.message.isNoteOn()) on = true;
+      if (e.message.isPitchWheel() && e.samplePosition == kCap + 1) ++lastBends;
+    }
+    check(pedal && allOff && on, "a buffer full of bends takes a pedal release, All Notes Off and a note");
+    check(lastBends == 10 && busy.getNumEvents() == kCap && busy.getNumDropped() == 13,
+          "...and every channel's last bend, giving up earlier ones, each counted");
+    // One that belongs before the last value of its own stream is what goes.
+    busy.addEvent(sonore::MidiMessage(0xE3, 9, 9), 0);
+    lastBends = 0;
+    for (const auto& e : busy)
+      if (e.message.isPitchWheel() && e.samplePosition == kCap + 1) ++lastBends;
+    check(lastBends == 10, "...nor does an earlier one arriving late take the last one's place");
+  }
 }
 
 // ── Frequency domain ─────────────────────────────────────────────────────────
@@ -11804,6 +11832,33 @@ static void testSampler() {
     expression.addEvent(e);
     check(expression.getNumEvents() == 1 && expression.begin()[0].value == 0.5f,
           "a host's NaN or infinite note expression is dropped, a finite one kept");
+  }
+  // Ten fingers of MPE in one block, bend and pressure, more than there is
+  // room for. The newest were dropped: every finger stayed where it was some
+  // way into the block, and moved on at the next.
+  {
+    sonore::MidiBuffer in;
+    sonore::MpeDecoder mpe;
+    sonore::NoteExpressionBuffer out;
+    for (int cc : {101, 100, 6}) in.addEvent(sonore::MidiMessage::controlChange(0, cc, cc == 101 ? 0 : cc == 100 ? 6 : 15), 0);
+    mpe.process(in, out);
+    in.clear();
+    out.clear();
+    for (int f = 0; f < 10; ++f) in.addEvent(sonore::MidiMessage::noteOn(1 + f, 60 + f, 100), 0);
+    for (int i = 0; i < 800; ++i) {
+      const int ch = 1 + i / 2 % 10;
+      in.addEvent(i % 2 ? sonore::MidiMessage(0xD0 | ch, i / 8, 0) : sonore::MidiMessage(0xE0 | ch, 0, i / 8), i);
+    }
+    mpe.process(in, out);
+    float last[16] = {};
+    for (const auto& e : out)
+      if (e.expression == sonore::kExprPressure && e.channel >= 0 && e.channel < 16) last[e.channel] = e.value;
+    float low = 1.0f;
+    for (int ch = 1; ch <= 10; ++ch) low = (std::min)(low, last[ch]);
+    char line[160];
+    std::snprintf(line, sizeof(line), "ten fingers end a crowded block on the pressure they last sent (%.3f of 0.76 at least, %d events)",
+                  low, out.getNumEvents());
+    check(low > 0.75f && out.getNumEvents() == sonore::NoteExpressionBuffer::kMaxEvents, line);
   }
 }
 
@@ -29955,6 +30010,25 @@ static void testGfxValueAnimator() {
     anim.tick(0.5);
     anim.tick(2.0); // finish everything, running each setter again
     check(reentries >= 1, "a setter that starts animations mid-tick does not corrupt the loop");
+
+    // A panel that fades and slides away, its animator with it: both land in
+    // one tick, and the first to say so deletes it. The second onFinished, or
+    // the next setter, was then read out of the deleted animator.
+    for (int how = 0; how < 2; ++how) {
+      auto gone = std::make_unique<ValueAnimator>();
+      ValueAnimator* raw = gone.get();
+      int calls = 0;
+      auto kill = [&gone, &calls] {
+        ++calls;
+        gone.reset();
+      };
+      if (how == 0) raw->onFinished = [kill](int) { kill(); };
+      raw->animate([kill, how](double) { if (how == 1) kill(); }, 0.0, 1.0, 0.1, 0.0);
+      raw->animate([kill, how](double) { if (how == 1) kill(); }, 0.0, 1.0, 0.1, 0.0);
+      const bool moved = raw->tick(0.5);
+      check(moved && calls == 1 && !gone,
+            how == 0 ? "an animator deleted by its onFinished stops there" : "...and by a setter");
+    }
 
     // A setter that cancels ALL animations while the loop is walking them.
     ValueAnimator anim2;
