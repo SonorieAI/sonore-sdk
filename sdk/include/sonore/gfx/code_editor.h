@@ -79,6 +79,7 @@
 #include "../path_io.h"
 #include "clipboard.h"
 #include "system_font.h"
+#include "text_input.h"
 #include "viewport.h"
 #include "widgets.h"
 
@@ -3392,8 +3393,11 @@ public:
 
   // ── Keyboard ─────────────────────────────────────────────────────────────
 
-  bool keyPressed(const KeyPress& key) override {
+  bool keyPressed(const KeyPress& pressed) override {
     if (!isEnabled()) return false;
+    // Ctrl and an arrow is a word; on a Mac that is Option's, and Command and
+    // an arrow the ends of the line and the text, as in the text fields.
+    const KeyPress key = detail::textFieldKey(pressed);
     const bool shift = key.shiftDown, ctrl = key.ctrlDown;
     switch (key.keyCode) {
       case KeyPress::Left:

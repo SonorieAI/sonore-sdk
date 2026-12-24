@@ -1771,6 +1771,237 @@ void testLongChoice() {
 
 } // namespace
 
+namespace {
+
+/** What the single-line field and the one of several lines both do. */
+template <typename Field>
+void testTyping(const char* kind) {
+  std::printf("%s: words and undo\n", kind);
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 500.0f, 300.0f});
+  Field field;
+  root.addChild(&field);
+  field.setBounds({10.0f, 10.0f, 400.0f, 100.0f});
+  MouseRouter router(root);
+  router.setFocus(&field);
+  int unhandled = 0, changes = 0;
+  router.onUnhandledKey = [&](const KeyPress&) {
+    ++unhandled;
+    return false;
+  };
+  field.onTextChange = [&](const std::string&) { ++changes; };
+#if defined(__APPLE__)
+  const bool mac = true;
+#else
+  const bool mac = false;
+#endif
+  const auto word = [&](int code, bool shift = false) { press(router, code, !mac, shift, mac); };
+  const auto write = [&](const char* text) {
+    for (const char* c = text; *c; ++c) type(router, (uint32_t) (unsigned char) *c);
+  };
+
+  // ── Nothing there ──
+  press(router, KeyPress::Backspace);
+  press(router, KeyPress::Delete);
+  check(changes == 0, "Backspace and Delete with nothing to take are no change");
+  type(router, 'z', true);
+  type(router, 'y', true);
+  check(unhandled == 2, "with nothing typed Ctrl+Z and Ctrl+Y are the editor's or the host's");
+
+  // ── Words ──
+  field.setText("one two, three_4  end");
+  std::vector<int> stops;
+  for (int i = 0; i < 5; ++i) {
+    word(KeyPress::Left);
+    stops.push_back(field.caretPosition());
+  }
+  check(stops == std::vector<int>({18, 9, 7, 4, 0}), "back a word at a time: to where each begins");
+  stops.clear();
+  for (int i = 0; i < 5; ++i) {
+    word(KeyPress::Right);
+    stops.push_back(field.caretPosition());
+  }
+  check(stops == (mac ? std::vector<int>({3, 7, 8, 16, 21}) : std::vector<int>({4, 7, 9, 18, 21})),
+        "and on, as the platform has it");
+  word(KeyPress::Left, true);
+  check(field.selectedText() == "end", "with Shift it selects");
+  press(router, KeyPress::End);
+  word(KeyPress::Backspace);
+  check(field.getText() == "one two, three_4  ", "a word deleted backwards");
+  press(router, KeyPress::Home);
+  word(KeyPress::Delete);
+  check(field.getText() == (mac ? " two, three_4  " : "two, three_4  "), "and forwards");
+  type(router, 'z', true);
+  type(router, 'z', true);
+  check(field.getText() == "one two, three_4  end" && !field.canUndo(), "both come back with Ctrl+Z");
+
+  // ── Typing ──
+  field.setText("");
+  check(!field.canUndo() && !field.canRedo(), "a text set by the owner starts afresh");
+  changes = 0;
+  write("low pass at");
+  type(router, 'z', true);
+  const std::string first = field.getText();
+  type(router, 'z', true);
+  const std::string second = field.getText();
+  type(router, 'z', true);
+  check(first == "low pass " && second == "low " && field.isEmpty(), "typing comes back a word at a time");
+  check(changes == 14, "each step reported as a change");
+  unhandled = 0;
+  type(router, 'z', true);
+  check(unhandled == 0 && field.isEmpty(), "one press too many is still the field's, not the editor's");
+  type(router, 'Z', true, true);
+  type(router, 'y', true);
+  check(field.getText() == "low pass " && field.caretPosition() == 9, "Ctrl+Shift+Z and Ctrl+Y put it back");
+  write("x");
+  check(!field.canRedo() && !field.redo(), "a new edit ends what could be put back");
+
+  // ── A selection typed over, and the caret moved between ──
+  field.setText("saw lead");
+  field.selectAll();
+  write("pad");
+  field.undo();
+  check(field.getText() == "saw lead" && !field.canUndo(), "typing over a selection is one step, and brings it back");
+  field.redo();
+  press(router, KeyPress::Left);
+  write("in");
+  field.undo();
+  check(field.getText() == "pad", "what is typed after the caret moved is a step of its own");
+  const std::string same = field.getText();
+  field.setText(same);
+  check(field.canUndo(), "the same text set again, as a model does, keeps what can be undone");
+  press(router, KeyPress::End);
+  for (int i = 0; i < 3; ++i) press(router, KeyPress::Backspace);
+  field.undo();
+  check(field.getText() == "pad", "characters deleted one after another come back together");
+  field.setReadOnly(true);
+  check(!field.undo() && field.getText() == "pad", "nothing is undone in a read-only field");
+  field.setReadOnly(false);
+
+  // ── An emoji is one character to all of it ──
+  const std::string family = u8"\U0001F468\u200D\U0001F469\u200D\U0001F467";
+  field.setText("a " + family);
+  word(KeyPress::Backspace);
+  check(field.getText() == "a ", "a word deleted never leaves half an emoji");
+  field.undo();
+  check(field.getText() == "a " + family, "and it comes back whole");
+
+  // ── Against a plain record of every text ──
+  uint32_t seed = 99;
+  const auto random = [&](uint32_t n) { return (seed = seed * 1664525u + 1013904223u) >> 8, (seed >> 8) % n; };
+  field.setText("start");
+  bool sound = true;
+  for (int round = 0; round < 60 && sound; ++round) {
+    for (int k = 0; k < 40; ++k) {
+      switch (random(9)) {
+        case 0: press(router, KeyPress::Backspace); break;
+        case 1: press(router, KeyPress::Delete); break;
+        case 2: press(router, KeyPress::Left, false, random(2) != 0); break;
+        case 3: press(router, KeyPress::Right, false, random(2) != 0); break;
+        case 4: word(random(2) ? KeyPress::Backspace : KeyPress::Left); break;
+        case 5: type(router, ' '); break;
+        default: type(router, 'a' + random(2)); break;
+      }
+    }
+    const std::string end = field.getText();
+    int back = 0;
+    while (field.undo()) ++back;
+    sound = sound && field.getText() == "start";
+    for (int k = 0; k < back; ++k) sound = field.redo() && sound;
+    sound = sound && !field.redo() && field.getText() == end;
+    field.setText("");
+    field.setText("start");
+  }
+  check(sound, "2400 random edits: all undone is the text there was, all redone the one there is");
+}
+
+void testTextFields() {
+  testTyping<TextEditor>("TextEditor");
+  testTyping<TextArea>("TextArea");
+
+  std::printf("TextArea: selecting by words and paragraphs\n");
+  TextArea notes;
+  notes.setFont(g_font);
+  notes.setBounds({0.0f, 0.0f, 600.0f, 200.0f});
+  const std::string text = "first second third\nanother line\nlast";
+  notes.setText(text);
+  const auto at = [&](int index) {
+    const Rect box = notes.inputCharacterBounds((size_t) index);
+    MouseEvent e;
+    e.position = {box.x + 0.5f, box.centre().y};
+    return e;
+  };
+  if (g_font.typeface()) {
+    MouseEvent e = at(8);
+    e.clickCount = 2;
+    notes.mouseDown(e);
+    e = at(9);
+    notes.mouseDrag(e);
+    check(notes.selectedText() == "second", "a hand that is not still after a double click keeps the word");
+    notes.mouseDrag(at(15));
+    check(notes.selectedText() == "second third", "dragged on, it selects by words");
+    notes.mouseDrag(at(2));
+    check(notes.selectedText() == "first second", "and back past the word it began with");
+    e = at(22);
+    e.clickCount = 3;
+    notes.mouseDown(e);
+    notes.mouseDrag(at(23));
+    check(notes.selectedText() == "another line", "after a triple click it keeps the paragraph");
+    notes.mouseDrag(at(3));
+    check(notes.selectedText() == "first second third\nanother line", "and selects by paragraphs");
+    notes.setText("ab");
+    notes.mouseDrag(at(1));
+    check(notes.caretPosition() <= 2 && notes.selectionStart() >= 0, "a text set in the middle of a drag is safe");
+  }
+
+  // What it takes of a text put into it.
+  notes.setText("");
+  notes.setAccessibleText(u8"a\u0090b\tc\r\nd\u2028e");
+  check(notes.getText() == "ab c\nd\ne", "control characters go, breaks are kept as LF");
+  notes.setInputSelection(0, 0);
+  notes.setMaxLength(12);
+  notes.replaceInputRange(0, 0, std::vector<uint32_t>(50, 'x'));
+  check(notes.getText() == "xxxxab c\nd\ne", "and no more than the limit has room for");
+}
+
+/** The Mac's habits, whichever machine this is. */
+void testFieldKeys() {
+  std::printf("the keys of a text field\n");
+  const auto key = [](int code, bool ctrl, bool alt) {
+    KeyPress k;
+    k.keyCode = code;
+    k.ctrlDown = ctrl;
+    k.altDown = alt;
+    return k;
+  };
+  const auto same = [](const KeyPress& a, const KeyPress& b) {
+    return a.keyCode == b.keyCode && a.ctrlDown == b.ctrlDown && a.altDown == b.altDown;
+  };
+  using sonore::gfx::detail::textFieldKey;
+  check(same(textFieldKey(key(KeyPress::Left, false, true), true), key(KeyPress::Left, true, false)) &&
+            same(textFieldKey(key(KeyPress::Backspace, false, true), true), key(KeyPress::Backspace, true, false)),
+        "on a Mac Option and an arrow or Backspace is a word");
+  check(same(textFieldKey(key(KeyPress::Left, true, false), true), key(KeyPress::Home, false, false)) &&
+            same(textFieldKey(key(KeyPress::Right, true, false), true), key(KeyPress::End, false, false)),
+        "Command and Left or Right the ends of the line");
+  check(same(textFieldKey(key(KeyPress::Up, true, false), true), key(KeyPress::Home, true, false)) &&
+            same(textFieldKey(key(KeyPress::Down, true, false), true), key(KeyPress::End, true, false)),
+        "and Up or Down of the text");
+  check(same(textFieldKey(key(KeyPress::Left, true, false), false), key(KeyPress::Left, true, false)) &&
+            same(textFieldKey(key(KeyPress::Left, false, true), false), key(KeyPress::Left, false, true)),
+        "elsewhere a key is what it is");
+  const std::vector<uint32_t> text{'a', 'b', ' ', 'c', 'd', ',', ' ', '\n', 'e'};
+  const auto next = [](size_t i) { return i + 1; };
+  std::vector<size_t> mac, other;
+  for (size_t i = 0; i < text.size(); mac.push_back(i)) i = sonore::gfx::detail::nextWordStop(text, i, next, true);
+  for (size_t i = 0; i < text.size(); other.push_back(i)) i = sonore::gfx::detail::nextWordStop(text, i, next, false);
+  check(mac == std::vector<size_t>({2, 5, 6, 7, 8, 9}) && other == std::vector<size_t>({3, 5, 7, 8, 9}),
+        "a word on: its end on a Mac, the next one's start elsewhere, and a line break alone");
+}
+
+} // namespace
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   auto face = loadAnyTypeface();
@@ -1786,6 +2017,8 @@ int main() {
   testHandlersThatDelete();
   testHiddenFocus();
   testLongChoice();
+  testTextFields();
+  testFieldKeys();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   std::printf(g_failures == 0 ? "GUI WIDGETS TESTS PASSED\n" : "GUI WIDGETS TESTS FAILED\n");
   return g_failures == 0 ? 0 : 1;

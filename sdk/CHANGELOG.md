@@ -230,6 +230,9 @@ Numerics
 
 ### New
 
+- `TextEditor` and `TextArea` undo and redo what is typed into them, a word at a time: Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y, `undo()`, `redo()`, `canUndo()` and `canRedo()`. A field nobody has edited since its text was set leaves the keys to the editor or the host, as before.
+- Ctrl with Left, Right, Backspace or Delete moves or deletes by words in both. On a Mac that is Option's, and Command with an arrow goes to the ends of the line or the text; the code editor follows the same keys there.
+- After a double click a drag in a `TextArea` selects by words, and after a triple click by paragraphs.
 - `AudioProcessorValueTreeState::reportValue(index, value)`: a DSP says what a read-only parameter reads, from the audio thread, and listeners and attachments hear it on the next tick. `readout()` can answer from the same atomic.
 - A plugin can say what its read-only parameters are: a DSP that declares `float readout(int index) const` is asked for each one after every block. CLAP hosts get an output event marked not to be recorded, VST3 hosts an output parameter change, LV2 hosts an output control port, AU, AUv3 and Pro Tools a value they read, the page and the native editor the same number, and the browser build `sonore_readout(index)`. Until now every such parameter sat at its default for ever. Nothing a host, a page or a preset sends moves it, and it is saved at its default. Without `readout()`, `readOnly` does what it did. The ducker reports its gain reduction this way, as its fifth parameter.
 - `HostedParam::readOnly` says which of a hosted plugin's parameters are meters, and an LV2 plugin's output controls are in the list too, after the ones that can be set.
@@ -493,6 +496,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- The word a double click selects in a `TextArea` stays selected when the hand moves before the button is let go. The least movement cut it down to where the pointer was.
+- Backspace or Delete with nothing to delete no longer fires a `TextArea`'s `onTextChange`, and a paste drops the control characters U+0080 to U+009F as every other way in does.
 - `Convolution` keeps the impulse asked for last. One still being built by `loadImpulseResponseAsync` replaced a newer one loaded meanwhile with `loadImpulseResponse`, and came back after `clearImpulseResponse`, whenever it was done.
 - `loadImpulseResponseAsync` of an empty response is `clearImpulseResponse`, as documented now, also where there are no threads.
 - A `Convolution` crossfade given as a negative number or a NaN is none, and one over 60 seconds is 60. The engine was built with the corrected value but the fade ran on the raw one, so the new impulse was never heard.
