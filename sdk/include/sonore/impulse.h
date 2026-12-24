@@ -82,8 +82,12 @@ public:
     for (uint16_t c = 0; c < numChannels; ++c) {
       std::vector<float>& out = channels_[c];
       out.resize(numFrames);
-      for (size_t i = 0; i < numFrames; ++i)
-        out[i] = interleaved[i * (size_t) numChannels + (size_t) c];
+      // One NaN or infinity in a damaged file went into the energy, from there
+      // into the gain, and so into every sample: silence is what it is.
+      for (size_t i = 0; i < numFrames; ++i) {
+        const float v = interleaved[i * (size_t) numChannels + (size_t) c];
+        out[i] = std::isfinite(v) ? v : 0.0f;
+      }
     }
 
     sampleRate_ = source;

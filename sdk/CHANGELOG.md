@@ -493,6 +493,10 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `Convolution` keeps the impulse asked for last. One still being built by `loadImpulseResponseAsync` replaced a newer one loaded meanwhile with `loadImpulseResponse`, and came back after `clearImpulseResponse`, whenever it was done.
+- `loadImpulseResponseAsync` of an empty response is `clearImpulseResponse`, as documented now, also where there are no threads.
+- A `Convolution` crossfade given as a negative number or a NaN is none, and one over 60 seconds is 60. The engine was built with the corrected value but the fade ran on the raw one, so the new impulse was never heard.
+- A NaN or an infinity in an impulse response file is silence. One such sample went through the normalisation into every other, and the reverb put out nothing but NaN.
 - `AudioProcessorValueTreeState::updateFromHost` leaves read-only parameters alone. The host's array holds the default there, which was written over a meter's reading at the top of every block.
 - A NaN given to `setParameterValue` is ignored, and one in a session restores the default. Either put an `AudioParameterFloat` at its minimum.
 - A session loaded in the middle of a drag: undoing the drag goes back to the session that was loaded. It brought back the value from the one before.

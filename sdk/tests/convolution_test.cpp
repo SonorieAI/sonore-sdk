@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <thread>
 #include <vector>
@@ -518,6 +519,87 @@ void testRateChange() {
   check(at48 == 48000 && at96 >= 95990 && at96 <= 96010, what);
 }
 
+/** Which impulse answers: the output at `lag` to a click, once any crossfade
+ *  is over. */
+float answerAt(Convolution& conv, size_t lag) {
+  std::vector<float> settle(9600, 0.0f), x(4096, 0.0f);
+  run(conv, settle);
+  x[0] = 1.0f;
+  run(conv, x);
+  return x[lag];
+}
+
+#if defined(SONORE_CONVOLUTION_THREADS)
+/** One impulse still building in the background when the user picks another,
+ *  or none. */
+void testLastAskedWins() {
+  std::printf("the last impulse asked for\n");
+  std::vector<float> slow(48000 * 20, 0.0f), quick(16, 0.0f);
+  slow[100] = 1.0f;
+  quick[5] = 1.0f;
+  int stayed = 0, cleared = 0, rebuilt = 0;
+  const int rounds = 12;
+  for (int round = 0; round < rounds; ++round) {
+    ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.numChannels = 1;
+    Convolution conv;
+    conv.prepare(spec);
+    conv.loadImpulseResponseAsync(asImpulse(slow));
+    if (round % 3) std::this_thread::sleep_for(std::chrono::milliseconds(round)); // started, or not
+    conv.loadImpulseResponse(asImpulse(quick));
+    conv.waitForAsyncLoads();
+    stayed += conv.tailSamples() == quick.size() && answerAt(conv, 5) > 0.9f;
+    conv.prepare(spec);
+    rebuilt += answerAt(conv, 5) > 0.9f;
+    conv.loadImpulseResponseAsync(asImpulse(slow));
+    if (round % 3) std::this_thread::sleep_for(std::chrono::milliseconds(round));
+    conv.clearImpulseResponse();
+    conv.waitForAsyncLoads();
+    cleared += conv.tailSamples() == 0 && answerAt(conv, 0) > 0.9f;
+  }
+  char what[160];
+  std::snprintf(what, sizeof what, "one loaded while another still builds stays (%d of %d), over a prepare() too (%d)",
+                stayed, rounds, rebuilt);
+  check(stayed == rounds && rebuilt == rounds, what);
+  std::snprintf(what, sizeof what, "and one cleared stays cleared (%d of %d)", cleared, rounds);
+  check(cleared == rounds, what);
+}
+#endif
+
+/** A crossfade no clock can count, and an impulse that is not all numbers. */
+void testNonsense() {
+  std::printf("no numbers\n");
+  const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+  std::vector<float> first(16, 0.0f), second(16, 0.0f);
+  first[3] = 1.0f;
+  second[5] = 1.0f;
+  bool swapped = true;
+  for (float seconds : {-1.0f, nan, -inf}) {
+    Convolution conv;
+    ConvolutionOptions options;
+    options.crossfadeSeconds = seconds;
+    conv.setOptions(options);
+    ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.numChannels = 1;
+    conv.prepare(spec);
+    conv.loadImpulseResponse(asImpulse(first));
+    answerAt(conv, 3);
+    conv.loadImpulseResponse(asImpulse(second));
+    swapped = swapped && answerAt(conv, 5) > 0.9f;
+  }
+  check(swapped, "a crossfade shorter than none, or of no number, is no crossfade");
+  std::vector<float> damaged = roomImpulse(4800, 5u);
+  damaged[700] = nan;
+  damaged[900] = -inf;
+  ImpulseResponse ir;
+  ir.loadFromSamples(damaged.data(), damaged.size(), 1, 48000.0, 48000.0);
+  bool finite = ir.energy() > 0.5 && ir.energy() < 2.0;
+  for (size_t i = 0; i < ir.length(); ++i) finite = finite && std::isfinite(ir.channel(0)[i]);
+  check(finite && ir.channel(0)[700] == 0.0f, "two damaged samples in an impulse are silent, and the rest is as it was");
+}
+
 } // namespace
 
 int main() {
@@ -529,9 +611,11 @@ int main() {
   testSpreadWork();
 #if defined(SONORE_CONVOLUTION_THREADS)
   testSwapUnderLoad();
+  testLastAskedWins();
 #endif
   testCrossfade();
   testRateChange();
+  testNonsense();
   std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
