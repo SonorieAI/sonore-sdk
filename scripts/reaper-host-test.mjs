@@ -499,6 +499,9 @@ const benignWindow = (line) => {
   // to rest over REAPER's window while the session runs -- the machine's
   // user at work, not something waiting for an answer.
   if (cls === "tooltips_class32" || cls === "SysShadow") return true;
+  // Windows' own keyboard-language indicator (InputSwitch.dll), which it puts
+  // up in whichever process has the focus.
+  if (cls === "UAC_InputIndicatorOverlayWnd" || cls === "UAC Input Indicator") return true;
   return false;
 };
 function sessionSanity(s) {
