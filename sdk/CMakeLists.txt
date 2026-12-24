@@ -337,7 +337,18 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME code_editor COMMAND code_editor_test)
   set_tests_properties(opengl PROPERTIES TIMEOUT 300)
   if(UNIX AND NOT APPLE)
+    # Mesa's software renderer: the same picture on every machine, and a test
+    # run leaves whatever GPU there is alone.
+    set_tests_properties(opengl PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+  if(UNIX AND NOT APPLE)
     target_link_libraries(opengl_test PRIVATE dl)
+    find_package(X11)
+    if(X11_FOUND) # without it the GL half is skipped
+      target_link_libraries(opengl_test PRIVATE ${X11_X11_LIB})
+      target_include_directories(opengl_test PRIVATE ${X11_X11_INCLUDE_PATH})
+      target_compile_definitions(opengl_test PRIVATE TEST_LINKS_X11=1)
+    endif()
   endif()
   # Box2DRenderer against a Box2D the user points at: nothing is vendored.
   set(SONORE_BOX2D_DIR "" CACHE PATH "A Box2D source tree (3.1+ or 2.4) for box2d_renderer_test")

@@ -4342,11 +4342,10 @@ const MAP = [
    "after. A context that cannot be created -- no driver, or the GDI 1.1 renderer over " +
    "remote desktop -- makes attachTo return false with the reason, and the component keeps " +
    "its software painting.\n" +
-   "      RUN on Windows (sdk/tests/opengl_test.cpp, AMD Radeon, GL 4.6 compatibility and 3.2 " +
-   "core, 4x MSAA): pixels read back from shaders, textures and the composited component, " +
-   "and 200 attach/detach cycles with GDI, USER and kernel handles flat. macOS and X11 are " +
-   "COMPILED ONLY -- against tests/au_shim (tests/mac_syntax_opengl.cpp) and real Xlib " +
-   "headers, by MSVC and clang -- and have not run on any machine. X11 has no surface clock: " +
+   "      RUN on Windows (sdk/tests/opengl_test.cpp, AMD Radeon and NVIDIA, GL 4.6 compatibility " +
+   "and 3.2 core, 4x MSAA), on macOS (Intel, GL 2.1 and 4.1 core, 4x MSAA) and on X11 (Mesa's " +
+   "software renderer, GL 4.5): pixels read back from shaders, textures and the composited " +
+   "component, and 200 attach/detach cycles with handles and descriptors flat. X11 has no surface clock: " +
    "the editor's own tick must call OpenGLContext::tick()",
    "class OpenGLContext"],
   ["opengl", "OpenGLShaderProgram / OpenGLTexture / OpenGLFrameBuffer / OpenGLHelpers",

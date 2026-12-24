@@ -585,7 +585,7 @@ public:
    * starts one. False otherwise -- a context is current on one thread at most.
    */
   bool makeActive() {
-    if (!surface_ || !surface_->isAlive() || !surface_->makeActive()) return false;
+    if (!surface_ || surfaceGone_ || !surface_->isAlive() || !surface_->makeActive()) return false;
     gldetail::currentContextSlot() = this;
     return true;
   }
@@ -651,7 +651,7 @@ public:
    * shut down before it ran.
    */
   bool executeOnGLThread(std::function<void(OpenGLContext&)> work, bool blockUntilFinished) {
-    if (!work || !surface_ || !surface_->isAlive()) return false;
+    if (!work || !surface_ || surfaceGone_ || !surface_->isAlive()) return false;
     if (isActive()) {
       work(*this);
       return true;
@@ -818,18 +818,20 @@ private:
     b.y = roundToInt(r.y);
     b.w = roundToInt(r.right()) - b.x;
     b.h = roundToInt(r.bottom()) - b.y;
+    const float perUnit = 1.0f;
 #else
     b.x = left;
     b.y = top;
     b.w = deviceW;
     b.h = deviceH;
+    const float perUnit = s;
+#endif
     if (showing && (visible.x != r.x || visible.y != r.y || visible.w != r.w || visible.h != r.h)) {
       b.clipped = true;
-      const int cl = roundToInt(visible.x * s) - left, ct = roundToInt(visible.y * s) - top;
-      b.clip = PixelRect(cl, ct, roundToInt(visible.right() * s) - left - cl,
-                         roundToInt(visible.bottom() * s) - top - ct);
+      const int cl = roundToInt(visible.x * perUnit) - b.x, ct = roundToInt(visible.y * perUnit) - b.y;
+      b.clip = PixelRect(cl, ct, roundToInt(visible.right() * perUnit) - b.x - cl,
+                         roundToInt(visible.bottom() * perUnit) - b.y - ct);
     }
-#endif
     b.visible = showing;
     surface_->setBounds(b);
 
@@ -964,7 +966,7 @@ private:
   }
 
   void renderOnMessageThread() {
-    if (!surface_ || !surface_->isAlive() || inMessageThreadFrame_) return;
+    if (!surface_ || surfaceGone_ || !surface_->isAlive() || inMessageThreadFrame_) return;
     repaintRequested_ = false;
     inMessageThreadFrame_ = true;
     const gldetail::SavedCurrent saved = gldetail::saveCurrentGLContext();
