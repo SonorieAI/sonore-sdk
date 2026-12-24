@@ -86,7 +86,9 @@ public:
     table_.onSortChanged = [this](int column, bool forwards) {
       sortColumn_ = column;
       sortForwards_ = forwards;
+      const Row selected = selectedEntry();
       sortRows();
+      select(selected);
       table_.updateContent();
     };
     table_.onRowChosen = [this](int row) {
@@ -119,14 +121,18 @@ public:
    *  nothing until it is called. */
   const std::vector<std::string>& scanDirectories() const { return scanDirectories_; }
 
-  /** Rebuild the rows from the cache, keeping the sort. Call it after
+  /** Rebuild the rows from the cache, keeping the sort, and the selection on
+   *  the plugin it is on -- on none when that one has gone. Call it after
    *  changing the cache from elsewhere. */
   void refresh() {
+    const Row selected = selectedEntry();
     rows_.clear();
-    for (size_t i = 0; i < list_.plugins().size(); ++i) rows_.push_back(Row{(int) i, std::string()});
-    for (const std::string& path : list_.blacklist()) rows_.push_back(Row{-1, path});
+    const auto& plugins = list_.plugins();
+    for (size_t i = 0; i < plugins.size(); ++i) rows_.push_back(Row{(int) i, plugins[i].path, plugins[i].id});
+    for (const std::string& path : list_.blacklist()) rows_.push_back(Row{-1, path, std::string()});
     sortRows();
     table_.setNumRows((int) rows_.size());
+    select(selected);
     table_.updateContent();
   }
 
@@ -156,10 +162,13 @@ public:
     if (row < 0 || row >= (int) rows_.size()) return std::string();
     const Row& r = rows_[(size_t) row];
     if (r.plugin < 0) {
-      if (column == kNameColumn) return fileNameOf(r.blacklisted);
+      if (column == kNameColumn) return fileNameOf(r.path);
       if (column == kCategoryColumn) return "Blacklisted";
       return std::string();
     }
+    // The cache may have shrunk since the last refresh(), and this is asked
+    // whenever the table is painted.
+    if ((size_t) r.plugin >= list_.plugins().size()) return std::string();
     const host::PluginDescription& d = list_.plugins()[(size_t) r.plugin];
     switch (column) {
       case kNameColumn: return d.name;
@@ -209,7 +218,7 @@ public:
     const Row r = rows_[(size_t) row];
     bool removed = false;
     if (r.plugin < 0) {
-      removed = list_.forgive(r.blacklisted);
+      removed = list_.forgive(r.path);
     } else if (r.plugin < (int) list_.plugins().size()) {
       const host::PluginDescription d = list_.plugins()[(size_t) r.plugin];
       removed = list_.removePlugin(d.path, d.id);
@@ -223,11 +232,14 @@ public:
    *  was removed. */
   bool removeSelected() {
     const int row = table_.selectedRow();
-    const bool removed = removeRow(row);
+    if (row < 0) return false;
     // The selection stays on the same POSITION, which is now the next row --
     // so pressing Remove repeatedly walks down the list, as it does in every
-    // list a person has ever pruned.
-    if (removed && numRows() > 0) table_.setSelectedRow((std::min)(row, numRows() - 1), false);
+    // list a person has ever pruned. Put there by the refresh inside, before
+    // onListChanged: that is the owner's code, and may close this list.
+    next_ = row;
+    const bool removed = removeRow(row);
+    if (!removed) next_ = -1;
     return removed;
   }
 
@@ -328,9 +340,31 @@ private:
    *  list, or a blacklisted file. Indices, so a re-sort moves nothing but
    *  these. */
   struct Row {
-    int plugin;              // index into the cache's list, or -1
-    std::string blacklisted; // the file, when plugin is -1
+    int plugin;       // index into the cache's list, or -1 for a blacklisted file
+    std::string path; // with the id, which plugin it is: the index is another's after a change
+    std::string id;
   };
+
+  /** What the table's selection is on; no path when it is on nothing. */
+  Row selectedEntry() const {
+    const int row = table_.selectedRow();
+    return row >= 0 && row < (int) rows_.size() ? rows_[(size_t) row] : Row{-1, std::string(), std::string()};
+  }
+
+  /** Put the selection back on `entry`, wherever its row now is. It was left
+   *  on the row NUMBER, so a click on a column's header, or a scan, put
+   *  another plugin under it -- and Remove took that one. */
+  void select(const Row& entry) {
+    int found = -1;
+    for (size_t i = 0; i < rows_.size() && !entry.path.empty(); ++i)
+      if (rows_[i].path == entry.path && rows_[i].id == entry.id && (rows_[i].plugin < 0) == (entry.plugin < 0)) {
+        found = (int) i;
+        break;
+      }
+    if (found < 0 && next_ >= 0) found = (std::min)(next_, (int) rows_.size() - 1);
+    next_ = -1;
+    table_.setSelectedRow(found, false);
+  }
 
   void changed() {
     if (!cachePath_.empty()) list_.save(cachePath_.c_str());
@@ -365,7 +399,7 @@ private:
     // it was changing under the user.
     std::stable_sort(rows_.begin(), rows_.end(), [&](const Row& a, const Row& b) {
       if ((a.plugin < 0) != (b.plugin < 0)) return a.plugin >= 0; // plugins first
-      if (a.plugin < 0) return compareText(a.blacklisted, b.blacklisted) < 0;
+      if (a.plugin < 0) return compareText(a.path, b.path) < 0;
       const host::PluginDescription& x = list_.plugins()[(size_t) a.plugin];
       const host::PluginDescription& y = list_.plugins()[(size_t) b.plugin];
       int c = compareText(textFor(x, column), textFor(y, column));
@@ -389,6 +423,7 @@ private:
   std::string cachePath_;
   std::vector<std::string> scanDirectories_;
   std::vector<Row> rows_;
+  int next_ = -1; // the row to select when the selected one has been removed
   int sortColumn_ = -1;
   bool sortForwards_ = true;
   TableListBox table_;

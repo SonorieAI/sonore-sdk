@@ -1091,6 +1091,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(midi_stack_test PRIVATE winmm)
   endif()
   add_test(NAME midi_stack COMMAND midi_stack_test)
+  # Application as real processes: one instance, its lock, its signals.
+  if(UNIX AND NOT APPLE)
+    add_executable(application_linux_test tests/application_linux_test.cpp)
+    target_link_libraries(application_linux_test PRIVATE sonore_sdk dl Threads::Threads)
+    add_test(NAME application_linux COMMAND application_linux_test)
+  endif()
   # PluginGraph against in-memory nodes whose latency the test moves.
   add_executable(graph_unit_test tests/graph_unit_test.cpp)
   target_link_libraries(graph_unit_test PRIVATE sonore_sdk)

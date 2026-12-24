@@ -496,6 +496,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `PluginListComponent` keeps its selection on the plugin, not on the row number. After a click on a column's header or a scan another plugin was selected, and Remove took that one off the list. It is also safe to paint when the cache has shrunk since the last `refresh()`.
+- A single-instance `Application` starts on Linux and macOS where `TMPDIR` is missing or cannot be written to. It took the failure for another instance and quit, every time.
+- macOS: a file opened from the Finder reaches `anotherInstanceStarted` quoted as a command line, so a path with a space in it is one argument, and never before `initialise()`.
 - `RecentlyOpenedFilesList::addFile` and `removeFile` may be given one of the list's own entries. `addFile(list.getAllFilenames()[1])` lost that file and added the one after it twice.
 - A copy of a `MemoryInputStream` that owns its bytes has bytes of its own. It read the first stream's, freed or not.
 - `SubregionStream::setPosition` far past the end stays at the end. A size from a damaged file wrapped, and the reader was back at the source's beginning.

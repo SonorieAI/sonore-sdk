@@ -1227,6 +1227,45 @@ static void testPluginList(const std::string& library) {
     check(buttonInk > 0, "the Scan and Remove buttons are drawn below the table");
   }
 
+  // ── The selection is a plugin, not a row number ──
+  {
+    auto chosen = [&]() {
+      const PluginDescription* d = list.pluginForRow(list.table().selectedRow());
+      return d ? d->name : std::string("none");
+    };
+    list.table().setSelectedRow(3);
+    const std::string before = chosen();
+    list.sortBy(gfx::PluginListComponent::kNameColumn, true);
+    const std::string byName = chosen();
+    const int moved = list.table().selectedRow();
+    list.sortBy(gfx::PluginListComponent::kManufacturerColumn, false);
+    std::snprintf(msg, sizeof(msg), "%s stays selected when a header is clicked (%s, row %d, then %s)", before.c_str(),
+                  byName.c_str(), moved, chosen().c_str());
+    check(before != "none" && byName == before && chosen() == before && moved != 3, msg);
+    PluginDescription added = mid;
+    added.name = "Aaa First";
+    added.vendor = "Zzz";
+    added.path = (dir / "added.lv2").string();
+    added.id = "added";
+    reread.remember(added.path, {added});
+    list.refresh();
+    const std::string withOneMore = chosen();
+    reread.removePlugin(added.path, added.id);
+    // Painted before anybody says refresh().
+    check(list.cellText(list.numRows() - 1, 0) == "crasher" + std::string(ext) && !list.cellText(4, 0).empty(),
+          "a list that shrank underneath is still safe to paint");
+    for (int r = 0; r < list.numRows(); ++r) list.cellText(r, 3);
+    list.refresh();
+    check(withOneMore == before && chosen() == before, "and when a plugin comes or goes above it");
+    list.table().setSelectedRow(0);
+    const PluginDescription first = *list.pluginForRow(0);
+    reread.removePlugin(first.path, first.id);
+    list.refresh();
+    check(list.table().selectedRow() == -1, "one that has gone leaves nothing selected, not its neighbour");
+    reread.remember(first.path, {first});
+    list.refresh();
+  }
+
   // ── Remove, forgive, rescan ──
   list.table().setSelectedRow(4); // in reverse-manufacturer order: Acme's Zeta Verb is last of the plugins
   check(list.pluginForRow(4) && list.pluginForRow(4)->name == "Zeta Verb", "row 4 is Zeta Verb");

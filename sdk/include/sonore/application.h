@@ -91,6 +91,7 @@
 #pragma comment(lib, "shell32.lib")
 #endif
 #elif defined(__APPLE__)
+#include <cerrno>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -242,7 +243,8 @@ public:
   InstanceLock(const InstanceLock&) = delete;
   InstanceLock& operator=(const InstanceLock&) = delete;
 
-  /** True when this process now holds it; false when another one does. */
+  /** True when this process may run: it now holds the lock, or there is
+   *  nowhere to keep one. False when another process holds it. */
   bool acquire() {
     if (held_) return true;
 #if defined(_WIN32)
@@ -261,13 +263,18 @@ public:
     const char* tmp = std::getenv("TMPDIR");
     std::string dir = tmp && *tmp ? tmp : "/tmp";
     if (dir.back() != '/') dir += '/';
-    path_ = dir + ".sonore-app-" + name_ + "-" + std::to_string((long) getuid()) + ".lock";
-    fd_ = open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd_ < 0) return false;
+    const std::string file = ".sonore-app-" + name_ + "-" + std::to_string((long) getuid()) + ".lock";
+    fd_ = open((dir + file).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd_ < 0) fd_ = open(("/tmp/" + file).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    // Only a lock somebody HOLDS means another instance. With a TMPDIR that is
+    // gone or cannot be written to, this said so too, and the application
+    // handed its command line to nobody and quit, every time it was started.
+    if (fd_ < 0) return true;
     if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+      const bool taken = errno == EWOULDBLOCK || errno == EINTR;
       close(fd_);
       fd_ = -1;
-      return false;
+      return !taken;
     }
 #endif
     held_ = true;
@@ -300,7 +307,6 @@ private:
   }
   HANDLE mutex_ = nullptr;
 #else
-  std::string path_;
   int fd_ = -1;
 #endif
   std::string name_;
@@ -695,11 +701,18 @@ inline unsigned long appDelegateShouldTerminate(id, SEL, id) {
   return 0ul;
 }
 
-/** application:openFile: -- a document opened from the Finder while running. */
+/** application:openFile: -- a document opened from the Finder. As a command
+ *  line, quoted where the path has a space in it, like the one a second
+ *  instance sends; and queued, as that one is: the file an application is
+ *  started with can be announced before initialise() has run. */
 inline BOOL appDelegateOpenFile(id, SEL, id, id file) {
   if (!file) return NO;
   const char* utf8 = objc<const char*>(file, "UTF8String");
-  if (Application* a = current()) a->anotherInstanceStarted(utf8 ? utf8 : "");
+  if (!utf8) return NO;
+  const std::string line = joinArguments({std::string(utf8)});
+  MessageManager::callAsync([line]() {
+    if (Application* a = current()) a->anotherInstanceStarted(line);
+  });
   return YES;
 }
 
