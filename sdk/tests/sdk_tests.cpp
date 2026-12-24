@@ -4294,6 +4294,11 @@ static void testFastSine() {
     });
     std::snprintf(line, sizeof(line), "fastExp is within 2e-5 relative over [-8, 8] (measured %.2e)", expErr);
     check(expErr <= 2e-5, line);
+    // NaN passed both range tests and built its power of two from
+    // (int32_t) NaN, undefined: a stray power in practice.
+    check(sonore::fastExp(std::numeric_limits<float>::quiet_NaN()) == 0.0f &&
+              sonore::fastDbToGain(std::numeric_limits<float>::quiet_NaN()) == 0.0f,
+          "fastExp of a number that is not one is 0, as an underflow is");
 
     const double pi = 3.14159265358979323846;
     const double sinErr = worstOver(-pi, pi, 2000000, [](float x) {
@@ -7183,6 +7188,10 @@ static void testShapingAndFir() {
     check(std::isfinite(table(3.14159f)) && std::isfinite(table(100.0f)) &&
               std::isfinite(table(-100.0f)),
           "...and reads at and beyond both ends stay in bounds");
+    // A NaN passed both end tests, and the read was at (size_t) NaN: past the
+    // table, from one bad sample through a curve.
+    check(table(std::numeric_limits<float>::quiet_NaN()) == table(-100.0f),
+          "...and what is not a number reads as the bottom, not past the table");
   }
 
   // Waveshaper: drive changes TONE, and the bias path leaves no DC behind.

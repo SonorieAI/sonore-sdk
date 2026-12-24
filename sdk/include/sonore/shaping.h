@@ -66,7 +66,10 @@ public:
    *  0 before prepare(). No allocation, no lock. */
   inline T operator()(T x) const {
     if (table_.empty()) return T(0.0);
-    if (x <= min_) return table_.front();
+    // Asked so that NaN is the bottom: it passed both tests, and the index
+    // below was (size_t) NaN -- undefined, and in practice a read far past
+    // the table, from one bad sample through a curve.
+    if (!(x > min_)) return table_.front();
     if (x >= max_) return table_[table_.size() - 2];
     const T pos = (x - min_) * scale_;
     const size_t index = (size_t) pos;

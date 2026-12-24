@@ -129,7 +129,9 @@ public:
    *  mip altogether. The same rounding DelayLine documents having fixed. */
   inline float read(int mip, float phase) const {
     const float p = (phase - std::floor(phase)) * (float) Size;
-    const size_t whole = (size_t) p;
+    // A phase that is not a number reads as 0 here (and stays NaN through
+    // frac): (size_t) NaN is undefined.
+    const size_t whole = p >= 0.0f ? (size_t) p : 0u;
     const float frac = p - (float) whole;
     const size_t i0 = whole & (Size - 1);
     const size_t i1 = (i0 + 1) & (Size - 1);

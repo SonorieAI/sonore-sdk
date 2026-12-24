@@ -463,6 +463,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `LookupTable` reads NaN as its bottom: it passed both end tests and indexed the table at `(size_t) NaN`, a read far past it, from one bad sample through a curve. `fastExp` (and `fastDbToGain`) of NaN is 0, where it built a power of two from `(int32_t) NaN`; a wavetable read at a phase that is not a number no longer casts it to an index.
 - `ZipFile` opens an archive with bytes in front of it -- a self-extracting program, or a file it was appended to -- moving every offset by the gap between where the directory says it ends and where the end record is, as unzip does. Such an archive was refused.
 - `osc::decodeMessage` reads an array's arguments in order, its brackets carrying no data. A message holding one, as liblo and Max send, was refused whole.
 - `SampleVoice::setPitchOffset` takes an offset that is not a finite number as no setting, and `NoteExpressionBuffer::addEvent` drops an expression whose value is not one, whichever format it came from. A NaN or minus-infinite offset stopped a voice where it was: a sample that does not loop held one frame as a constant level for as long as the key was down, and never reached its end.

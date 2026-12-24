@@ -59,6 +59,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -78,8 +79,16 @@ namespace {
 // deadline; a thread watches it and, if it passes, names the case and leaves
 // with a distinct exit code. The offending bytes are written beside the
 // process so the case can be replayed.
+//
+// The limit is CPU time, which a parser that loops spends and a process the
+// machine has starved does not: by the wall clock alone, a two-byte file was
+// a "hang" while sanitizer builds shared the machine. The wall clock stays as
+// the backstop for a case that blocks. (MSVC's std::clock is the wall clock,
+// so there both are.)
 
 std::atomic<long long> g_deadlineMs{0};
+std::atomic<long long> g_armedCpuMs{-1};
+long long cpuMs() { return (long long) ((double) std::clock() * 1000.0 / CLOCKS_PER_SEC); }
 std::string g_target;
 const char* g_phase = "";
 size_t g_case = 0;
@@ -140,8 +149,8 @@ void watchCrashes() {
 void watchdog() {
   while (!g_done.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    const long long deadline = g_deadlineMs.load();
-    if (deadline != 0 && nowMs() > deadline) {
+    const long long deadline = g_deadlineMs.load(), armed = g_armedCpuMs.load();
+    if (deadline != 0 && (nowMs() > deadline || (armed >= 0 && cpuMs() - armed > 8000))) {
       std::fprintf(stderr, "  HANG %s phase=%s case=%zu size=%zu -- the input is in "
                            "fuzz_parsers_hang.bin\n",
                    g_target.c_str(), g_phase, g_case, g_current.size());
@@ -821,9 +830,11 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
 
 void guarded(const std::string& target, const std::vector<uint8_t>& b) {
   g_current = b;
-  g_deadlineMs.store(nowMs() + 8000);
+  g_armedCpuMs.store(cpuMs());
+  g_deadlineMs.store(nowMs() + 120000);
   runOnce(target, b);
   g_deadlineMs.store(0);
+  g_armedCpuMs.store(-1);
 }
 
 size_t fuzzOne(const std::string& target, const std::vector<uint8_t>& seed, size_t iterations,
