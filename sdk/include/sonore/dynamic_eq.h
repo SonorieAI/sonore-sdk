@@ -78,7 +78,7 @@ public:
    *  band's filter, detector and ballistics are designed again for it; the
    *  filters' state and the dynamic gains are kept (reset() clears them). */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < Bands; ++i) {
       filter_[i].setSampleRate(sr_);
       det_[i].setSampleRate(sr_);

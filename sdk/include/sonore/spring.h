@@ -80,7 +80,7 @@ public:
    *  tank as reset() does. Nothing is allocated: the coils are fixed arrays.
    *  The channel count is not read: the tank is always stereo. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     for (int c = 0; c < 2; ++c) {
       damp_[c].setSampleRate(sr_);
       wireDamp_[c].setSampleRate(sr_);

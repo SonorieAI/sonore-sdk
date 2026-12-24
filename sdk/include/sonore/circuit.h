@@ -192,7 +192,7 @@ public:
    *  the linear part for re-factorisation; call reset() after it to settle
    *  the circuit at the new rate. */
   void setSampleRate(double sr) {
-    sr_ = sr > 1.0 ? sr : 48000.0;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     valid_ = false;
   }
   /** Solve the operating point and settle every reactive element there. */

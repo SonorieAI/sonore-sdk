@@ -71,7 +71,7 @@ public:
    *  less low than the range asks (see lowestHz()). No allocation: the
    *  buffers are sized by Window. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setRange(minHz_, maxHz_);
   }
   /** Lags outside this band are never examined. */

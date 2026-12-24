@@ -108,7 +108,7 @@ public:
    *  the first process() and again on a rate change; a later call keeps the
    *  capacitors' charge. No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     blocker_.setSampleRate(sr_);
     updateSteps();
     if (!built_) build();
@@ -430,7 +430,7 @@ public:
    *  and keeps its state. Until this or another setter has run, the stack
    *  passes the signal unchanged. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     update();
   }
   /** New component values; recomputes the filter (a few hundred

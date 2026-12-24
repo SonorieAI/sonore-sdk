@@ -191,7 +191,7 @@ class SyncedLfo {
 public:
   /** The rate nextPhase() advances at, in Hz. A rate of 1 or less is taken
    *  as 48000. Takes effect at the next update(). */
-  void setSampleRate(double sr) { sampleRate_ = sr > 1.0 ? sr : 48000.0; }
+  void setSampleRate(double sr) { sampleRate_ = ::sonore::detail::usableSampleRate(sr); }
 
   /** Call once per block. `beatsPerCycle` comes from noteLengthInBeats(). */
   void update(const TransportInfo& t, double beatsPerCycle) {

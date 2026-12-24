@@ -86,7 +86,7 @@ public:
    *  glide are set up for it, the tone held under 0.45 x the rate. Call it
    *  in prepare(). */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     blocker_.setSampleRate(sr_);
     tone_.setSampleRate(sr_);
     driveGlide_.setSampleRate(sr_);

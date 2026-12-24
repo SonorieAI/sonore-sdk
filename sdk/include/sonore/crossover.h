@@ -66,7 +66,7 @@ public:
    *  again at its frequency, clamped afresh to 0.45 of the new rate. The
    *  filters' state is kept; no allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int k = 0; k < kCrossovers; ++k) {
       split_[k].setSampleRate(sr_);
       for (int j = 0; j < kCrossovers; ++j) comp_[k][j].setSampleRate(sr_);  // SvfSection

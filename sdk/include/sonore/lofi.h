@@ -82,7 +82,7 @@ public:
   /** The host's rate in Hz; one of 1 or less, or NaN, is taken as 48000.
    *  The hold rate is kept -- 48 kHz until setRate() says otherwise, which
    *  at a 96 kHz host already holds every second sample. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setRate(rateHz_); }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); setRate(rateHz_); }
   /** The rate to hold at. At or above the host's rate this is transparent. */
   void setRate(float hz) {
     rateHz_ = hz > 1.0f ? hz : 1.0f; // and a NaN to 1: in the phase it held one sample for ever

@@ -49,7 +49,7 @@ public:
    *  hold, about 199 kHz; above that every delay shrinks by the same factor.
    *  Allocation-free: the lines are fixed arrays. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (float) spec.sampleRate;
+    sampleRate_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     feedbackGlide_.setSampleRate(sampleRate_, 20.0f);
     widthGlide_.setSampleRate(sampleRate_, 20.0f);
     for (DryWetMixer& m : mixer_) m.setSampleRate(sampleRate_);
@@ -202,7 +202,7 @@ public:
    *  Allocation-free. The line holds 8192 samples, so the 45 ms longest
    *  delay fits up to about 180 kHz and is about 42 ms at 192 kHz. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (T) spec.sampleRate;
+    sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
     lfo_.setSampleRate(sampleRate_);
     setRate(rate_);
     // The delay times glide. A delay that jumps is a click -- a 6 -> 12 ms
@@ -343,7 +343,7 @@ public:
    *  resets (see reset()). Only the rate is read: the phaser is always
    *  stereo. Allocation-free. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (T) spec.sampleRate;
+    sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
     lfo_.setSampleRate(sampleRate_);
     setRate(rate_);
     for (int c = 0; c < 2; ++c)
@@ -477,7 +477,7 @@ public:
    *  `spec.sampleRate` and resets. Only the rate is read: the limiter is
    *  two channels, linked. latencySamples() is what to report afterwards. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (T) spec.sampleRate;
+    sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
     setRelease(releaseMs_);
     setLookahead(lookaheadMs_);
     reset();
@@ -627,7 +627,7 @@ public:
    *  times for `spec.sampleRate`, empties the detector and closes the gate.
    *  Only the rate is read. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (T) spec.sampleRate;
+    sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
     env_.setSampleRate(sampleRate_);
     env_.setTimes(T(1.0), T(50.0));
     // The detector too. Kept, the level of the audio before a re-prepare held
@@ -825,7 +825,7 @@ private:
   SvfSection lp_[2], hp_[2];
 
   static constexpr int kGlideEvery = 16;
-  T rate() const { return sr_ > T(1.0) ? sr_ : T(48000.0); }
+  T rate() const { return ::sonore::detail::usableSampleRate(sr_); }
   /** What the sections can be designed at: 10 Hz .. 0.49 of the rate, as
    *  SvfSection holds it, and a NaN at the bottom. */
   T held(T hz) const {

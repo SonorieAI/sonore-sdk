@@ -343,7 +343,7 @@ public:
    *  every band at the wrong frequency: a 1 kHz bell designed at 48 kHz sat
    *  at 2 kHz at 96. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < Bands; ++i) {
       filter_[i].setSampleRate(sr_);
       // The smoothers step once per coefficient update, not once per sample,

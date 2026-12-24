@@ -57,7 +57,7 @@ public:
    *  times (80 Hz .. 8 kHz, 5 ms and 30 ms until told otherwise). Call it
    *  before setRange(), whose limits depend on the rate. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int b = 0; b < Bands; ++b) {
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].setSampleRate(sr_);
@@ -174,7 +174,7 @@ public:
   /** The rate in Hz; one of 1 or less, or NaN, is taken as 48000. The
    *  current vowel is installed again for it. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (auto& f : filter_) f.setSampleRate(sr_);
     setVowel(position_);
   }

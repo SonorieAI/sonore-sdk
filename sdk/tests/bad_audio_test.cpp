@@ -64,9 +64,41 @@ struct HasSpec<T, std::void_t<decltype(std::declval<T&>().prepare(ProcessSpec{})
  *  is not said again. */
 static bool g_first = true;
 
+/** A rate that is no rate -- NaN, infinite, 0, negative, past 10 MHz -- given
+ *  to setSampleRate() or prepare() is 48 kHz, so what is set up at it plays.
+ *  Before, "> 1" was the only test, and an infinite rate passed it: five of
+ *  these played NaN for good, and in five more the rate became a delay
+ *  length through an int conversion that is undefined behaviour (which
+ *  verify:sanitize's float-cast-overflow reports). */
+template <typename D, typename Setup, typename Step>
+static void badRate(const char* name, Setup setup, Step step) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float rates[] = {std::nanf(""), inf, -inf, 0.0f, -48000.0f, 1e20f};
+  const char* const what[] = {"NaN", "inf", "-inf", "0", "-48000", "1e20"};
+  const float good = kRate;
+  std::string failed;
+  for (int k = 0; k < 6; ++k) {
+    kRate = rates[k];
+    g_first = true;
+    auto d = std::make_unique<D>();
+    setup(*d);
+    uint32_t seed = 3;
+    bool finite = true;
+    for (int i = 0; i < 2048; ++i)
+      if (!std::isfinite(step(*d, 0.3f * noise(seed)))) finite = false;
+    if (!finite) failed += std::string(" ") + what[k];
+  }
+  kRate = good;
+  g_first = true;
+  ++g_checks;
+  if (!failed.empty()) ++g_failures;
+  std::printf("  %s %-24s a rate that is no rate%s\n", failed.empty() ? "ok  " : "FAIL", name, failed.c_str());
+}
+
 template <typename D, typename Setup, typename Step>
 static void sample(const char* name, Setup setup, Step step, std::function<void(D&, float)> spoil = {}) {
   if (g_next++ % g_parts != g_part) return; // the test in parts, to run beside each other
+  badRate<D>(name, setup, step);
   const float inf = std::numeric_limits<float>::infinity();
   const float bad[] = {std::nanf(""), inf, -inf, 1e38f};
   const char* const what[] = {"NaN", "inf", "-inf", "1e38"};

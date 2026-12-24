@@ -59,7 +59,7 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); the rate in hertz is kept
    *  and worked out again for it. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setRate(rateHz_);
   }
   /** Rate in Hz (1 by default), clamped to 0 .. 0.45 x the sample rate.
@@ -239,7 +239,7 @@ public:
    *  works the swing and the centre out again, so latencySamples() can
    *  change. The two glide over 20 ms once audio runs. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     lfo_.setSampleRate(sr_);
     // The rate too. Only setRate() pushed it, so a vibrato set up with
     // setSampleRate and setDepthCents ran its LFO at the Lfo's own 1 Hz while

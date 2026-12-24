@@ -67,7 +67,7 @@ public:
    *  that rate and clear the line. Nothing is allocated: the line and the
    *  taps are the fixed arrays the template sized. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     for (int c = 0; c < 2; ++c) damp_[c].setSampleRate(sr_);
     setRoom(room_);
     reset();

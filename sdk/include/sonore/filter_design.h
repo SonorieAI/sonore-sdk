@@ -421,11 +421,11 @@ public:
    *  pair of the highest order. An odd order's real pole has its own. */
   static constexpr int kMaxSections = (MaxOrder + 1) / 2;
 
-  /** The rate in Hz; 0 or less means 48 kHz. Set it before designing: a
+  /** The rate in Hz; 1 or less, or not a number, means 48 kHz. Set it before designing: a
    *  design is made for the rate set at the time, and a later change does
    *  not redesign, so design again after it. */
   void setSampleRate(T sr) {
-    sr_ = sr > T(0.0) ? sr : T(48000.0);
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < kMaxSections; ++i) sections_[i].setSampleRate(sr_);
     onePole_.setSampleRate(sr_);
   }

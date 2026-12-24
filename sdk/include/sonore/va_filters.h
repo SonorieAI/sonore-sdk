@@ -59,7 +59,7 @@ public:
    *  out again for the current cutoff. Call it in prepare(). No
    *  allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     update();
   }
   /** The sections' corner in Hz, 1 kHz by default, clamped to 20 Hz up to
@@ -216,7 +216,7 @@ public:
   /** The rate in Hz (1 or less means 48 kHz), and the coefficient worked out
    *  again for the current cutoff. Call it in prepare(). No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     update();
   }
   /** Lowpass or Highpass, from the next sample; the state is not cleared. */

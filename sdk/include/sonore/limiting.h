@@ -60,7 +60,7 @@ public:
    *  and clear the state. Nothing is allocated. latencySamples() can change
    *  here, with the rate. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (float) spec.sampleRate;
+    sampleRate_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     setRelease(releaseMs_);
     setLookahead(lookaheadMs_);
     reset();

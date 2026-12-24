@@ -65,7 +65,7 @@ public:
   /** Take spec.sampleRate, apply every band's settings for it and clear the
    *  state (reset()). Nothing is allocated. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     splitL_.setSampleRate(sr_);
     splitR_.setSampleRate(sr_);
     for (int b = 0; b < Bands; ++b) {

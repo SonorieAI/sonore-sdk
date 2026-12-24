@@ -121,7 +121,7 @@ public:
    *  time constants, the emphasis filter and the glides are worked out for
    *  it. Call it in prepare(), before any audio. No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     // The electroluminescent panel: the light follows the sidechain in ~10 ms.
     panel_ = compdetail::tau(0.010f, sr_);
     // The photocell: fast recovery to half in 60 ms (tau 87 ms), a slow
@@ -234,7 +234,7 @@ public:
    *  again from the times set, and the glides sized. Call it in prepare().
    *  No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setAttack(attackUs_);
     setRelease(releaseMs_);
     inputGlide_.setSampleRate(sr_);
@@ -386,7 +386,7 @@ public:
    *  again from the times set, and the glides sized. Call it in prepare().
    *  No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setAttack(attackMs_);
     setRelease(releaseMs_);
     rms_ = compdetail::tau(rmsMs_ * 1e-3f, sr_);

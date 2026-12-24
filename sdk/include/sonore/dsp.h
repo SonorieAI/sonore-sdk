@@ -136,7 +136,7 @@ public:
    *  after `ms`, 99% after 4.6 times it. Before setup() there is no lag at
    *  all: next() returns its target. */
   void setup(T sampleRate, T ms = T(8.0)) {
-    const T sr = sampleRate > T(1.0) ? sampleRate : T(48000.0);
+    const T sr = ::sonore::detail::usableSampleRate(sampleRate);
     a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * sr));
   }
   /** Jump to `v` with no glide. The value starts at 0, so a control that is
@@ -192,7 +192,7 @@ template <typename T>
 struct GlideT {
   /** The glide's length against the rate it runs at; 10 ms by default. */
   void setSampleRate(T sr, T ms = T(10.0)) {
-    const T n = T(0.001) * (ms > T(0.1) ? ms : T(0.1)) * (sr > T(1.0) ? sr : T(48000.0));
+    const T n = T(0.001) * (ms > T(0.1) ? ms : T(0.1)) * ::sonore::detail::usableSampleRate(sr);
     k = T(1.0) - std::exp(-T(1.0) / n);
   }
   /** A new target. Before the first next(), or after snap(), the value
@@ -368,7 +368,7 @@ class OnePoleT {
 public:
   /** Sample rate in Hz (48 kHz if not above 1). Call setCutoff() after it:
    *  the coefficient is worked out there, not here. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** The corner in Hz, held to 1 Hz .. 0.49 of the sample rate: -3 dB there,
    *  exactly. One tan() per call; the state is kept, so it may move while
    *  audio runs. */
@@ -545,7 +545,7 @@ public:
    *  divides by it, and a rate of 0 made every coefficient NaN). Set it
    *  before a design call, which reads it; changing it does not redesign
    *  the section. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Clear the two state values, as after silence; the coefficients stay. */
   void reset() { z1_ = z2_ = T(0.0); }
   /** One sample through the section; returns it. The state is passed
@@ -737,7 +737,7 @@ public:
   /** Sample rate in Hz (48 kHz until set, and if not above 1, as Biquad
    *  takes it). Set it before a design call, which reads it; changing it
    *  does not redesign the section. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Clear the state, as after silence; the coefficients stay. */
   void reset() { z1_ = z2_ = 0.0; }
   /** Coefficients from elsewhere, normalised so a0 is 1, as
@@ -891,7 +891,7 @@ class SvfSection {
 public:
   /** Sample rate in Hz (48 kHz if not above 1). Set it before a design call,
    *  which reads it; changing it does not redesign the section. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Clear the two integrator states, as after silence; the response stays. */
   void reset() { ic1_ = ic2_ = 0.0; }
   /** 12 dB/oct lowpass at `hz`, resonance `q` (floored at 0.05; 0.7071 is
@@ -964,7 +964,7 @@ class SVFT {
 public:
   /** Sample rate in Hz (48 kHz until set, and if not above 1, as Biquad
    *  takes it). Call set() after it, which reads it. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Corner (or centre) in Hz, held to 10 Hz .. 0.49 of the sample rate,
    *  and resonance `q`, floored at 0.05 (0.7071 is Butterworth). One tan()
    *  per call, and safe to call every sample: that is what the structure is
@@ -1056,7 +1056,7 @@ class LadderFilterT {
 public:
   /** Sample rate in Hz (48 kHz if not above 1). Call set() after it, which
    *  reads it; until set() has run the filter puts out silence. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Clear the four stage states and the loop's last output, as after
    *  silence; the settings stay. */
   void reset() {
@@ -1160,7 +1160,7 @@ public:
   /** Sample rate in Hz (48 kHz if not above 1: at 0 the pole was minus
    *  infinity): puts the corner at kCornerHz. Until it is called the pole is
    *  0.999, about 7.6 Hz at 48 kHz. */
-  void setSampleRate(T sr) { r_ = T(1.0) - (twoPiT<T> * kCornerHz / (sr > T(1.0) ? sr : T(48000.0))); }
+  void setSampleRate(T sr) { r_ = T(1.0) - (twoPiT<T> * kCornerHz / ::sonore::detail::usableSampleRate(sr)); }
 
   /** How many samples a full-scale transient takes to decay below `floorDb`.
    *
@@ -1208,7 +1208,7 @@ public:
   /** Sample rate in Hz (48 kHz until set, and if not above 1: at 0 the
    *  phase increment was 0 / 0 and every shape NaN for good). Call setFreq()
    *  after it: the phase increment is worked out there. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Frequency in Hz, held to 0 .. half the sample rate; 0 (the default)
    *  holds the phase still. Takes effect on the next sample with no phase
    *  jump, so it may be called every sample for vibrato or FM. */
@@ -1309,7 +1309,7 @@ public:
    *  rate made both coefficients above 1, and the envelope grew without
    *  bound). Call setTimes() after it: the coefficients are worked out
    *  there, from this rate. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Attack and release time constants in ms, each floored at 0.01. Until
    *  this is called both are instant and process() returns |x|. Two exp()
    *  per call. */
@@ -1376,7 +1376,7 @@ public:
   /** Sample rate in Hz (48 kHz if not above 1). The segments are worked out
    *  again, so this may come before or after setParameters(). */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     updateCoefficients();
   }
   /** New settings, from the next sample, mid-note too: a segment already
@@ -1483,7 +1483,7 @@ public:
    *  works the detector's attack and release out again for it (10 ms and
    *  100 ms unless set). */
   void setSampleRate(T sr) {
-    sr_ = sr > T(1.0) ? sr : T(48000.0);
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     env_.setSampleRate(sr_);
     env_.setTimes(attackMs_, releaseMs_);
   }
@@ -1967,7 +1967,7 @@ public:
   /** The glide's length against the rate it runs at. Left alone it is 960
    *  calls: 20 ms at 48 kHz, 5 at 192 -- smoothing either way. */
   void setSampleRate(T sr, T ms = T(20.0)) {
-    const T n = T(0.001) * (ms > T(0.1) ? ms : T(0.1)) * (sr > T(1.0) ? sr : T(48000.0));
+    const T n = T(0.001) * (ms > T(0.1) ? ms : T(0.1)) * ::sonore::detail::usableSampleRate(sr);
     k_ = T(1.0) - std::exp(-T(1.0) / n);
   }
   /** A new mix GLIDES in once audio is running. It used to land in one

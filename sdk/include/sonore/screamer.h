@@ -52,7 +52,7 @@ public:
    *  factor() times it. Ends with reset(), so the circuit starts settled.
    *  Nothing is allocated. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     os_.shaper().ckt.setSampleRate((double) sr_ * (double) factor());
     tone_.setSampleRate(sr_);
     tone_.setCutoff(723.0f);

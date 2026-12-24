@@ -314,7 +314,7 @@ public:
    *  reset(). Call it before processing and whenever the rate changes. No
    *  allocation. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     detector_.setSampleRate(sr_);
     split_.setSampleRate(sr_);
     comp_.setSampleRate(sr_);

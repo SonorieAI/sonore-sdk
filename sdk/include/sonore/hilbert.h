@@ -146,7 +146,7 @@ public:
    *  state; the shift is kept in Hz. Without a call the shifter runs as at
    *  48 kHz. No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     // The pair's band in hertz, not as a fraction of the rate: a fixed
     // 0.005 of fs is 240 Hz at 48 kHz but 960 Hz at 192, where the image of
     // a 500 Hz tone came back at -19 dB. At a 240 Hz edge twelve sections

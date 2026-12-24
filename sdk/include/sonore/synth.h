@@ -156,7 +156,7 @@ public:
   void setTable(const Table* table) { table_ = table; }
   /** Sample rate in Hz; 1 or less means 48 kHz. Does not recompute the
    *  increment: call setFreq() after it. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Pitch in Hz, held to 0 .. half the sample rate (NaN reads as 0), and
    *  the mip that keeps it alias-free. Cheap enough to call every sample. */
   inline void setFreq(float hz) {
@@ -212,7 +212,7 @@ public:
    *  it before the first render(): until it, setVoices(), setDetune() or
    *  setSpread() has run, the pan gains are zero and the output is silent. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < MaxVoices; ++i) osc_[i].setSampleRate(sr_);
     update();
   }
@@ -303,7 +303,7 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); re-applies the master
    *  frequency. Call it, or setMasterFreq(), before the first next(): until
    *  then nothing advances and the output is a constant -1. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setMasterFreq(masterHz_); }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); setMasterFreq(masterHz_); }
   /** The pitch heard, in Hz (220 by default), held to 0 .. half the sample
    *  rate; the slave runs at this times the ratio, held there too. */
   void setMasterFreq(float hz) {
@@ -405,7 +405,7 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); re-applies the frequency.
    *  Call it, or setFreq(), before the first render(): until then the phase
    *  does not move. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setFreq(hz_); }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); setFreq(hz_); }
   /** Frequency in Hz (440 by default), held to 0 .. half the sample rate.
    *  The request is kept and fitted again when the rate changes. */
   void setFreq(float hz) { hz_ = hz; inc_ = clampf(hz, 0.0f, sr_ * 0.5f) / sr_; }
@@ -476,7 +476,7 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz). The times are converted
    *  at the new rate from the next sample, mid-note too. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     updateCoefficients();
   }
   /** Takes a copy; a sustain that is not finite becomes 0. Applies from the
@@ -598,9 +598,9 @@ public:
     ConstantRate  ///< the time is per octave: a fifth takes 7/12 of it
   };
 
-  /** The rate next() is called at, in Hz; 0 or less means 48 kHz. Glides
+  /** The rate next() is called at, in Hz; 1 or less, or not a number, means 48 kHz. Glides
    *  started after it are timed against it. */
-  void setSampleRate(float sampleRate) { sr_ = sampleRate > 0.0f ? sampleRate : 48000.0f; }
+  void setSampleRate(float sampleRate) { sr_ = ::sonore::detail::usableSampleRate(sampleRate); }
   /** The glide's time: its whole length, or its length per octave (see
    *  Timing). 0 is no glide: every move lands at once. */
   void setTime(float seconds) { time_ = seconds > 0.0f ? seconds : 0.0f; }
@@ -686,7 +686,7 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); re-designs the damping
    *  filter and retunes the string. lowestHz() moves with it. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     damp_.setSampleRate(sr_);
     forget_ = std::pow(0.9995f, 48000.0f / sr_);
     setDamping(damping_);
@@ -816,7 +816,7 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); redesigns every mode from
    *  the frequencies and decays it was given. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < MaxModes; ++i) design(i);
   }
   /** How many modes sound, from index 0: clamped to 0..MaxModes. It is 0

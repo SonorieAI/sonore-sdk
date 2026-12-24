@@ -61,7 +61,7 @@ public:
    *  below is taken as 48 kHz. Resets the state (see reset()). From
    *  prepare(), not per block. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     os_.shaper().ckt.setSampleRate((double) sr_ * (double) factor());
     reset();
   }

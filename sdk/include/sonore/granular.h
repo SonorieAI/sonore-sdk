@@ -69,7 +69,7 @@ public:
    *  the buffer, a loaded sample and the sounding grains are kept. Call it
    *  before the first render() and on every rate change. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setParameters(params_);
   }
   /** New cloud settings, cleaned up as Parameters describes. They apply to

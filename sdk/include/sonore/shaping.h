@@ -161,7 +161,7 @@ public:
    *  setter runs, both coefficients are 0 and the output follows the input
    *  with no smoothing. */
   void setSampleRate(T sr) {
-    sr_ = sr > T(1.0) ? sr : T(48000.0);
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setAttack(attackMs_);
     setRelease(releaseMs_);
   }
@@ -616,9 +616,11 @@ class LogSmoothT {
 public:
   /** The rate in Hz and the time constant in milliseconds: the time to cover
    *  63% of the way to a new target, as a ratio. Below 0.01 ms is taken as
-   *  0.01. Before setup() the output jumps straight to each target. */
+   *  0.01, and a rate of 1 Hz or less, or not a number, as 48 kHz. Before
+   *  setup() the output jumps straight to each target. */
   void setup(T sampleRate, T ms = T(20.0)) {
-    a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * sampleRate));
+    const T rate = ::sonore::detail::usableSampleRate(sampleRate);
+    a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * rate));
   }
   /** Jumps to `v` with no glide. The value starts at 1 until this is called,
    *  so call it with the first value before the first next(). Values at or

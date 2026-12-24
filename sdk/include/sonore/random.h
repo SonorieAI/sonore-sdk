@@ -308,7 +308,10 @@ public:
   void setSeed(uint64_t seed) { random_.setSeed(seed); }
   /** The rate in Hz (1 or less is taken as 48000). A new rate works the grid
    *  out again for the current density and starts a new cell. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setDensity(density_); }
+  // An infinite or huge rate passed "> 1" too: a grid past any int, cast to
+  // one. The ceiling is audio.h's usableSampleRate's, the formats' 10 MHz;
+  // this header stands alone without it.
+  void setSampleRate(float sr) { sr_ = sr > 1.0f && sr <= 1.0e7f ? sr : 48000.0f; setDensity(density_); }
   /** Pulses per second. 1000-4000 is the reverb range. */
   void setDensity(float pulsesPerSecond) {
     const float density = pulsesPerSecond > 1.0f ? pulsesPerSecond : 1.0f;

@@ -85,7 +85,7 @@ public:
    *  lines are fixed arrays, so nothing is allocated. The channel count is
    *  not read: the machine is always stereo. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     for (int c = 0; c < 2; ++c) {
       damp_[c].setSampleRate(sr_);
       cut_[c].setSampleRate(sr_);

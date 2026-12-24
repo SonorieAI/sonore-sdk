@@ -97,7 +97,7 @@ public:
   /** The rate in Hz; one of 1 or less, or NaN, is taken as 48000. The two
    *  shelves are designed again for it, pivot and tilt kept. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     low_.setSampleRate(sr_);
     high_.setSampleRate(sr_);
     update();
@@ -150,7 +150,7 @@ public:
    *  response at the rate of the time: set the rate first, or call those
    *  again after it, for the readings they promise. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     update();
   }
   /** Other parts: a different flavour of the same network. Nothing checks

@@ -368,7 +368,7 @@ public:
   /** Start the arpeggio from its first note at `sampleRate` Hz; 48000 for a
    *  rate that is not above 1. */
   void prepare(double sampleRate) {
-    sampleRate_ = sampleRate > 1.0 ? sampleRate : 48000.0;
+    sampleRate_ = ::sonore::detail::usableSampleRate(sampleRate);
     phase_ = 0.0;
     position_ = 0;
   }

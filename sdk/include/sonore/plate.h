@@ -79,7 +79,7 @@ public:
    *  clears the tank as reset() does. No allocation: every line is a fixed
    *  array. The channel count is not read: the plate is always stereo. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     scale_ = sr_ / kPaperRate;
     if (scale_ > kMaxScale) scale_ = kMaxScale; // sized for 384 kHz
     scaleTaps();

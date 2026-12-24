@@ -106,6 +106,20 @@ inline T clampT(T x, T lo, T hi) {
   return x >= lo ? (x > hi ? hi : x) : lo;
 }
 
+namespace detail {
+/** A sample rate a DSP can be built for: above 1 Hz and at most 10 MHz, the
+ *  range the plugin formats accept (clapwrap::canPrepareFor). Anything else
+ *  -- 0, negative, NaN, infinity, 1e20 -- is 48 kHz, as "1 or less" always
+ *  was. The formats never pass one; a program calling setSampleRate() or
+ *  prepare() itself can, and the old "> 1" test let an infinite or huge rate
+ *  through: divided into or turned into a delay length, it is a NaN
+ *  coefficient for good, or an int conversion that is undefined behaviour. */
+template <typename T>
+inline T usableSampleRate(T sr) {
+  return sr > T(1) && sr <= T(1.0e7) ? sr : T(48000);
+}
+} // namespace detail
+
 /** flushDenormal() for a float; the same rule in double, with the floor at
  *  1e-30 (the double sections' own) and the same ceiling, 1e18. */
 inline float flushDenormalT(float x) { return flushDenormal(x); }

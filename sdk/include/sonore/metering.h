@@ -54,7 +54,7 @@ public:
    *  clears their state. No allocation, but it calls tan and pow: once per
    *  rate change, not per block. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     design();
     reset();
   }
@@ -149,7 +149,7 @@ public:
    *  setChannelWeight() overrode. Allocates nothing: every buffer is a
    *  fixed-size member. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     channels_ = (int) spec.numChannels;
     if (channels_ > MaxChannels) channels_ = MaxChannels;
     if (channels_ < 1) channels_ = 1;
@@ -501,7 +501,7 @@ class CorrelationMeter {
 public:
   /** The rate in Hz (1 or less is taken as 48000); recomputes the averaging
    *  coefficient for the current setTime(). Keeps the averages. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setTime(windowMs_); }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); setTime(windowMs_); }
   /** Averaging time. 300 ms is what hardware meters use. */
   void setTime(float ms) {
     windowMs_ = ms > 1.0f ? ms : 1.0f;

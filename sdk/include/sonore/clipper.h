@@ -47,7 +47,7 @@ public:
   /** The rate this clipper runs at, in Hz: the OVERSAMPLED rate when it sits
    *  inside Oversampled<> (1 or less is taken as 48000). It sets only the
    *  integration step; the capacitor's state is kept. */
-  void setSampleRate(float sr) { dt_ = 1.0f / (sr > 1.0f ? sr : 48000.0f); }
+  void setSampleRate(float sr) { dt_ = 1.0f / ::sonore::detail::usableSampleRate(sr); }
   /** Series resistance in ohms, shunt capacitance in farads. */
   void setCircuit(float ohms, float farads) {
     r_ = ohms > 1.0f ? ohms : 1.0f;
