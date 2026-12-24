@@ -48,11 +48,14 @@ LINC="-I$S/third_party/lv2/include"
 O=$HOME/sonore-sanitize
 mkdir -p $O; cd $O
 # -O1 keeps the sanitizer's stacks readable; recover=all lets one report not
-# hide the next. The visibility flags are the ones CMake gives every plugin
+# hide the next. float-cast-overflow is not part of -fsanitize=undefined in
+# GCC, and a NaN or a 1e30 converted to an int -- a rate, a length, a pixel --
+# is undefined behaviour no other check here sees: on every build, not only
+# the graphics fuzz. The visibility flags are the ones CMake gives every plugin
 # target -- without them several plugins in one process bind each other's
 # inline descriptors, which is a build mistake that looks exactly like a host
 # bug (every plugin scans under the first one's name).
-SAN="-std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-recover=all"
+SAN="-std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined,float-cast-overflow -fsanitize-recover=all"
 printf '%s' "{ global: clap_entry; GetPluginFactory; ModuleEntry; ModuleExit; bundleEntry; bundleExit; lv2_descriptor; lv2ui_descriptor; lv2_lib_descriptor; local: *; };" > "$O/sonore_exports.map"
 VIS="-fvisibility=hidden -fvisibility-inlines-hidden -Wl,-Bsymbolic -Wl,--version-script=$O/sonore_exports.map"
 export ASAN_OPTIONS=detect_leaks=0:halt_on_error=0
@@ -110,9 +113,7 @@ build $O/fuzz_state $S/tests/fuzz_state.cpp -pthread $INC -ldl
 for fx in synth ducker splitter arp sampler trim reverb; do
   build $O/fuzz_calls_$fx $S/tests/fuzz_calls.cpp -pthread -DSONORE_FUZZ_PLUGIN="\\"$S/examples/$fx/plugin.cpp\\"" $INC -ldl
 done
-# float-cast-overflow is not part of -fsanitize=undefined in GCC, and a NaN
-# or a 1e30 converted to int is exactly what this one hunts for.
-build $O/fuzz_graphics $S/tests/fuzz_graphics.cpp -pthread -fsanitize=float-cast-overflow $INC
+build $O/fuzz_graphics $S/tests/fuzz_graphics.cpp -pthread $INC
 build $O/sampler_stress $S/tests/sampler_stress_test.cpp -pthread $INC -ldl
 build $O/reverb_stress $S/tests/reverb_stress_test.cpp -pthread $INC -ldl
 build $O/SaturatorApp $S/examples/saturator/plugin.cpp -DSONORE_BUILD_STANDALONE $INC -ldl -lpthread
