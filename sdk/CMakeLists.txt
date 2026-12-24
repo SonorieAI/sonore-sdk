@@ -541,9 +541,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME fuzz_state COMMAND fuzz_state)
   # Every order of calls the CLAP specification allows, walked at random --
   # rates, block sizes down to zero, resets, flushes and state loads at any
-  # point -- against three examples that between them have notes, a sidechain
-  # and aux outputs.
-  foreach(fx synth ducker splitter)
+  # point -- against the examples that between them have notes, a sidechain,
+  # aux outputs, MIDI out (arp), sample voices (sampler), a channel count the
+  # host picks (trim) and a convolver's latency (reverb). Only the first
+  # three were walked here; the rest were walked by hand, and a regression in
+  # what only they do would have shipped.
+  foreach(fx synth ducker splitter arp sampler trim reverb)
     add_executable(fuzz_calls_${fx} tests/fuzz_calls.cpp)
     target_link_libraries(fuzz_calls_${fx} PRIVATE sonore_sdk)
     target_compile_definitions(fuzz_calls_${fx} PRIVATE
@@ -807,6 +810,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   sonore_enable_hosting(fuzz_hosted)
   add_test(NAME fuzz_hosted COMMAND fuzz_hosted "${SONORE_PLUGIN_DIR}" --steps $<IF:$<CONFIG:Debug>,300,3000>)
   set_tests_properties(fuzz_parsers fuzz_state fuzz_calls_synth fuzz_calls_ducker fuzz_calls_splitter
+                       fuzz_calls_arp fuzz_calls_sampler fuzz_calls_trim fuzz_calls_reverb
                        fuzz_ui fuzz_widgets fuzz_graphics fuzz_hosted fuzz_midi_osc
                        fuzz_core_crypto fuzz_audio_io fuzz_core_data fuzz_plugin_state fuzz_user_presets
                        fuzz_gui_widgets fuzz_images fuzz_gui_infra fuzz_code_editor fuzz_system fuzz_modules

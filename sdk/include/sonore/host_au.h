@@ -1762,8 +1762,10 @@ inline std::string AuPlugin::parameterText(int index, double value) const {
   // An indexed parameter's own names first: what its menu says.
   const std::vector<std::string>& names = valueStrings_[(size_t) index];
   if (!names.empty()) {
-    const long k = (long) (value - p.minValue + 0.5);
-    if (k >= 0 && (size_t) k < names.size()) return names[(size_t) k];
+    // Range-checked before the cast, which is undefined for NaN or a value
+    // far out.
+    const double at = value - p.minValue + 0.5;
+    if (at >= 0.0 && at < (double) names.size()) return names[(size_t) at];
   }
   // Then the unit's text for the value, which AU hosts show.
   if (unit_) {

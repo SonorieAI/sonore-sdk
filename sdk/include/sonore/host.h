@@ -3263,8 +3263,11 @@ inline Steinberg_tresult SMTG_STDMETHODCALLTYPE elAddEvent(void* self,
   }
   if (e->type == Steinberg_Vst_Event_EventTypes_kPolyPressureEvent) {
     const auto& pp = e->Steinberg_Vst_Event_polyPressure;
-    int pressure = (int) (pp.pressure * 127.0f + 0.5f);
-    pressure = pressure < 0 ? 0 : (pressure > 127 ? 127 : pressure);
+    // Held while still a float: a pressure far past 1 cast to int is
+    // undefined, and came out as the most negative int, so no pressure at
+    // all. NaN is none.
+    const float scaled = pp.pressure * 127.0f + 0.5f;
+    const int pressure = scaled >= 127.0f ? 127 : (scaled > 0.0f ? (int) scaled : 0);
     el->produced->addEvent(
         MidiMessage(0xA0 | (pp.channel < 0 ? 0 : (pp.channel & 0x0F)), pp.pitch & 0x7F, pressure),
         offset);

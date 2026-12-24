@@ -26,6 +26,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <thread>
@@ -100,7 +101,8 @@ public:
   /** `bpm` fixes the seconds-to-ticks conversion and is written into the file
    *  as a tempo event, so a reader converts back to the same seconds instead
    *  of assuming 120 and being wrong by a factor. */
-  FileSink(std::string path, double bpm = 120.0) : path_(std::move(path)), bpm_(bpm > 0 ? bpm : 120.0) {}
+  FileSink(std::string path, double bpm = 120.0)
+      : path_(std::move(path)), bpm_(std::isfinite(bpm) && bpm > 0 ? bpm : 120.0) {}
   /** close(): the file is written now if it was not already. */
   ~FileSink() override { close(); }
 
@@ -127,10 +129,15 @@ public:
 
   void send(const MidiMessage& message, double timeSeconds) override {
     if (closed_) return;
-    if (timeSeconds < 0.0) timeSeconds = 0.0;
+    // Asked so that NaN is the start, and the tick held to what a track can
+    // count: both went straight into a cast to uint32_t, which is undefined
+    // past its range (25 days in at 120 bpm) -- in practice a tick that wraps
+    // to the start, or one bad time stamp landing anywhere.
+    if (!(timeSeconds >= 0.0)) timeSeconds = 0.0;
     const double quarters = timeSeconds * bpm_ / 60.0;
+    const double tick = quarters * (double) kTicksPerQuarter + 0.5;
     MidiFileEvent event;
-    event.tick = (uint32_t) (quarters * (double) kTicksPerQuarter + 0.5);
+    event.tick = tick < 4294967295.0 ? (uint32_t) tick : 4294967295u;
     event.message = message;
     if (live_) {
       // The audio thread's half: one slot written, one index published.

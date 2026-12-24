@@ -10520,6 +10520,28 @@ static void testMidiOutputSink() {
     std::remove(path);
   }
 
+  // Times no run has, and a tempo that is not one: each went into a cast to
+  // uint32_t that is undefined past its range.
+  {
+    const char* path = tempPath("sonore-sink-far.mid");
+    {
+      midiout::FileSink sink(path, std::numeric_limits<double>::infinity());
+      sink.send(MidiMessage::noteOn(0, 61, 100), std::numeric_limits<double>::quiet_NaN());
+      sink.send(MidiMessage::noteOn(0, 60, 100), 1.0);
+      sink.send(MidiMessage::noteOn(0, 62, 100), 1e12);
+      sink.close();
+    }
+    MidiFileData file;
+    std::vector<uint32_t> ticks;
+    if (readMidiFile(path, &file) && !file.tracks.empty())
+      for (const auto& e : file.tracks[0].events)
+        if (e.message.isNoteOn()) ticks.push_back(e.tick);
+    check(ticks.size() == 3 && ticks[0] == 0 && ticks[1] == 1920 && ticks[2] == 4294967295u,
+          "a file sink takes an infinite tempo as 120, a time that is not a number as the start, "
+          "and one past what a track counts as its last tick");
+    std::remove(path);
+  }
+
   // A sink that cannot write says so rather than reporting success. A path
   // into a directory that does not exist is the everyday version of this.
   {

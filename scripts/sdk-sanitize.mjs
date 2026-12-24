@@ -107,7 +107,7 @@ build $O/lv2_host_test $S/tests/lv2_host_test.cpp $INC $LINC -ldl
 build $O/sdk_tests $S/tests/sdk_tests.cpp -pthread -DSONORE_TEST_DATA_DIR="\\"$S/tests/data\\"" -DSONORE_TEST_PROJECT_VERSION="\\"${projectVersion}\\"" $INC $VINC
 build $O/fuzz_parsers $S/tests/fuzz_parsers.cpp -pthread -DSONORE_TEST_DATA_DIR="\\"$S/tests/data\\"" $INC $VINC $LINC -ldl
 build $O/fuzz_state $S/tests/fuzz_state.cpp -pthread $INC -ldl
-for fx in synth ducker splitter; do
+for fx in synth ducker splitter arp sampler trim reverb; do
   build $O/fuzz_calls_$fx $S/tests/fuzz_calls.cpp -pthread -DSONORE_FUZZ_PLUGIN="\\"$S/examples/$fx/plugin.cpp\\"" $INC -ldl
 done
 # float-cast-overflow is not part of -fsanitize=undefined in GCC, and a NaN
@@ -172,7 +172,7 @@ ASAN_OPTIONS=detect_leaks=0:halt_on_error=0 \\
 run fuzz_state $O/fuzz_state --iterations 50000
 # Every order of calls CLAP allows, at random, with notes, a sidechain and
 # aux outputs between the three plugins.
-for fx in synth ducker splitter; do
+for fx in synth ducker splitter arp sampler trim reverb; do
   run fuzz_calls_$fx $O/fuzz_calls_$fx --steps 100000
 done
 # The drawing API under the numbers broken paint code computes.
