@@ -803,6 +803,79 @@ int main() {
     }
   }
 
+  // ── Automation as late as the audio it was drawn over ───────────────────
+  {
+    struct Knob : DelayNode {
+      HostedParam level;
+      std::vector<std::pair<long, double>> heard;
+      long t = 0;
+      Knob() : DelayNode(0) { level.maxValue = 10.0; }
+      int numParameters() const override { return 1; }
+      const HostedParam& parameter(int) const override { return level; }
+      bool prepare(double rate, uint32_t block, uint32_t channels) override {
+        const bool ready = DelayNode::prepare(rate, block, channels);
+        layAutomation();
+        return ready;
+      }
+      void process(AudioBlock<float>& io, const MidiBuffer*) override {
+        const MovesOver over{moves_};
+        for (const Move& m : moves_) heard.push_back({t + (long) m.frame, spans_[0].plain(m.value)});
+        t += (long) io.getNumSamples();
+      }
+    };
+    struct Quiet : DelayNode { // late, and takes no memory for it as it runs
+      Quiet() : DelayNode(100) {}
+      void process(AudioBlock<float>&, const MidiBuffer*) override {}
+    };
+    using Heard = std::vector<std::pair<long, double>>;
+    PluginGraph r;
+    r.setAutomationRoom(4);
+    Knob* knob = new Knob;
+    const auto ahead = r.addNode(std::unique_ptr<HostedPlugin>(new Quiet));
+    const auto id = r.addNode(std::unique_ptr<HostedPlugin>(knob));
+    r.connect(PluginGraph::kInput, ahead);
+    r.connect(ahead, id);
+    r.connect(id, PluginGraph::kOutput);
+    r.prepare(48000.0, 64, 2);
+    std::vector<float> l(64), q(64);
+    float* ch[2] = {l.data(), q.data()};
+    AudioBlock<float> io(ch, 2, 64);
+    const auto run = [&](int blocks) { while (blocks-- > 0) r.process(io); };
+    r.automate(id, 0, 0.5, 10);
+    r.automate(id, 0, 0.2, 5);
+    run(4);
+    check(knob->heard == Heard{{105, 2.0}, {110, 5.0}}, "a move meets the audio it was drawn over, 100 samples later");
+    knob->heard.clear();
+    r.automate(id, 0, 0.3, 0);
+    r.reset();
+    run(1);
+    check(knob->heard == Heard{{256, 3.0}}, "one on its way at a jump is there after it");
+    // A full load for every block, and what is on its way when they stop.
+    knob->heard.clear();
+    const long long made = g_blocksMade.load();
+    knob->heard.reserve(4000);
+    const long long reserved = g_blocksMade.load();
+    for (int b = 0; b < 500; ++b) {
+      for (int i = 0; i < 4; ++i) r.automate(id, 0, (b * 4 + i) / 2000.0, (uint32_t) i * 16);
+      r.process(io);
+    }
+    run(3);
+    bool each = knob->heard.size() == 2000 && reserved == made + 1 && g_blocksMade.load() == reserved;
+    for (size_t i = 0; each && i < 2000; ++i)
+      each = knob->heard[i].first == 320 + (long) i * 16 + 100 && std::fabs(knob->heard[i].second - (double) i / 200.0) < 1e-9;
+    check(each, "2000 of them, each on its sample, and no memory asked for");
+    // Smaller blocks than were prepared for, so more at once than there is
+    // room to hold: some are early, and the last still counts.
+    knob->heard.clear();
+    AudioBlock<float> tiny(ch, 2, 4);
+    for (int b = 0; b < 100; ++b) {
+      for (int i = 0; i < 4; ++i) r.automate(id, 0, (b * 4 + i + 1) / 400.0, (uint32_t) i);
+      r.process(tiny);
+    }
+    run(40);
+    check(!knob->heard.empty() && std::fabs(knob->heard.back().second - 10.0) < 1e-9, "more than it can hold, and it ends where it was sent");
+  }
+
   // ── Taken out during an export ──────────────────────────────────────────
   {
     PluginGraph r;

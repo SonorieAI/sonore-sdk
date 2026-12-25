@@ -143,6 +143,17 @@ sidechain that is not fed for a block hears silence.
 
   `restored.missing` names the plugins that are not installed. They stay in the session,
   settings and connections, when it is saved again;
+- `automate()` moves a parameter on a given sample of the next block, later by as much as
+  the audio reaching that plugin is. Ask for room with `setAutomationRoom()` before
+  `prepare()`:
+
+  ```cpp
+  graph.setAutomationRoom(256);
+  graph.prepare(48000.0, 512, 2);
+  // On the audio thread, before process():
+  graph.automate(filter, cutoffIndex, 0.8, 137);
+  ```
+
 - `setBypassed()` switches one plugin off while audio runs, whether or not it has a bypass
   of its own: its input comes out instead, as late as the plugin is, with a short fade.
   The plugin goes on running, so this saves no processor time;

@@ -558,6 +558,44 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ── Automation, as a plugin that joins the points hears it ───────────────
+  //
+  // VST3 has a plugin draw a straight line from point to point, so a step is
+  // two of them: the old value on the sample before, and the new one.
+  {
+    auto moved = sonore::host::loadPlugin(found.front());
+    moved->setAutomationRoom(16);
+    std::vector<float> l(256, 0.0f), r(256, 0.0f);
+    float* ch[2] = {l.data(), r.data()};
+    sonore::AudioBlock<float> io(ch, 2, 256);
+    const bool ready = moved->prepare(48000.0, 256, 2);
+    moved->process(io, nullptr);
+    const auto points = [&](std::initializer_list<int> want) {
+      setEnv("SONORE_SPLIT_QUEUES", "0");
+      setEnv("SONORE_SPLIT_POINTS", "0");
+      moved->process(io, nullptr);
+      bool same = readEnv("SONORE_SPLIT_QUEUES") == 1 && readEnv("SONORE_SPLIT_POINTS") == (int) want.size();
+      int k = 0;
+      for (const int w : want) same = same && readEnv(("SONORE_SPLIT_POINT" + std::to_string(k++)).c_str()) == w;
+      if (!same)
+        for (int i = 0; i < readEnv("SONORE_SPLIT_POINTS") && i < 8; ++i)
+          std::printf("       %d\n", readEnv(("SONORE_SPLIT_POINT" + std::to_string(i)).c_str()));
+      return same;
+    };
+    moved->automate(0, 0.25, 0);
+    const bool start = points({25});
+    moved->automate(0, 0.5, 100);
+    moved->automate(0, 0.75, 101);
+    moved->automate(0, 0.75, 200); // no step, and no point before it
+    check(ready && start && points({99025, 100050, 101075, 200075}), "a step is the old value on the sample before, and the new one");
+    moved->setParameterValue(0, moved->fromNormalised(0, 0.1));
+    moved->automate(0, 0.9, 50);
+    check(points({10, 49010, 50090}), "with one set by hand it is one queue, from the start of the block");
+    std::vector<sonore::host::ParamEdit> edits;
+    moved->drainParameterEdits(edits);
+    check(std::fabs(moved->toNormalised(0, moved->parameterValue(0)) - 0.9) < 1e-6, "and the plugin's own window hears where it went");
+  }
+
   // ── The controller's own state ───────────────────────────────────────────
   //
   // A plugin keeps some state in its controller alone -- an editor's open

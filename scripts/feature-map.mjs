@@ -990,6 +990,11 @@ const MAP = [
    "graph.h: PluginGraph::setBypassed(), its input in its place at the same " +
    "latency, faded, notes let go. tests/graph_unit_test.cpp",
    "bool setBypassed(NodeId"],
+  ["client", "a hosted plugin's parameter moved on a given sample",
+   "host.h: HostedPlugin::automate(), and PluginGraph::automate(), as late as " +
+   "the audio is. tests/host_automation_test.cpp, vst3_split_test.cpp, " +
+   "graph_unit_test.cpp",
+   "bool automate(int index"],
   ["client", "a hosted plugin's parameters renamed while it runs",
    "host.h: takeParameterInfoChanged(), from CLAP_PARAM_RESCAN_INFO, VST3's " +
    "kParamTitlesChanged and an AU's ParameterInfo. tests/host_params_test.cpp, " +

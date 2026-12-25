@@ -93,6 +93,7 @@ public:
     nodes_.back().plugin = std::move(plugin);
     nodes_.back().dry.reset(new Dry());
     if (offline_) nodes_.back().plugin->setOffline(true);
+    if (automationRoom_ > 0) nodes_.back().plugin->setAutomationRoom(automationRoom_);
     prepared_ = false;
     return (NodeId) (nodes_.size() - 1);
   }
@@ -145,6 +146,38 @@ public:
    *  and editor; null for an endpoint, an id out of range or one taken out. */
   HostedPlugin* node(NodeId id) {
     return valid(id) ? nodes_[(size_t) id].plugin.get() : nullptr;
+  }
+
+  /** [main-thread] HostedPlugin::setAutomationRoom(), for every plugin in the
+   *  graph and every one added later: this many calls of automate() to each,
+   *  before each block. Holds from the next prepare() on. */
+  void setAutomationRoom(uint32_t points) {
+    automationRoom_ = points < 65536u ? points : 65536u;
+    for (Node& n : nodes_)
+      if (n.plugin) n.plugin->setAutomationRoom(automationRoom_);
+  }
+  /** [audio-thread] HostedPlugin::automate(), by the graph's own clock: from
+   *  sample `frame` of the NEXT process() call's block. Behind a plugin that
+   *  is late the move waits as long, and meets the audio it was drawn over.
+   *  None is dropped by a prepare() or a reset() in between: the parameter is
+   *  there by the first block after it.
+   *
+   *  False for an id that has no plugin, one that will not take it (see
+   *  HostedPlugin::acceptsAutomation()), a number that is none, or a graph
+   *  that is not prepared. */
+  bool automate(NodeId id, int index, double normalised, uint32_t frame) {
+    if (!prepared_ || !valid(id) || !(normalised == normalised)) return false;
+    Node& n = nodes_[(size_t) id];
+    if (!n.plugin->acceptsAutomation(index)) return false;
+    if (n.moves.size() >= n.moves.capacity()) { // the oldest goes early
+      n.plugin->automate(n.moves.front().index, n.moves.front().value, 0);
+      n.moves.erase(n.moves.begin());
+    }
+    const uint64_t at = clock_ + frame + n.latencyIn;
+    auto before = n.moves.end();
+    while (before != n.moves.begin() && (before - 1)->at > at) --before;
+    n.moves.insert(before, Automated{at, index, normalised});
+    return true;
   }
 
   /** [any thread] Switch a plugin off, or on again, while audio runs. False
@@ -374,6 +407,7 @@ public:
         continue;
       }
       if (offline_) n.plugin->setOffline(true);
+      if (automationRoom_ > 0) n.plugin->setAutomationRoom(automationRoom_);
       if (n.lost->hasState && !n.plugin->loadState(n.lost->state.data(), n.lost->state.size()))
         report.refused.push_back((NodeId) i);
       n.lost.reset();
@@ -515,6 +549,7 @@ public:
     for (Node& n : nodes_) {
       if (n.plugin) n.dry->clear();
       if (n.lateNotes) n.lateNotes->clear();
+      for (Automated& m : n.moves) m.at = clock_;
     }
   }
 
@@ -649,6 +684,15 @@ private:
       // The sidechains have taken what was in the mix buffer.
       const bool heard = off || dry.mix > 0.0f;
       if (heard || dry.samples > 0) holdBack(dry, pointers, frames);
+      // One it has no room for waits, and those behind it.
+      size_t moved = 0;
+      for (; moved < n.moves.size() && n.moves[moved].at < clock_ + frames; ++moved) {
+        const Automated& m = n.moves[moved];
+        if (!n.plugin->automate(m.index, m.value, m.at > clock_ ? (uint32_t) (m.at - clock_) : 0) &&
+            n.plugin->acceptsAutomation(m.index))
+          break;
+      }
+      if (moved > 0) n.moves.erase(n.moves.begin(), n.moves.begin() + (ptrdiff_t) moved);
       AudioBlock<float> block(pointers, channels_, frames);
       n.plugin->process(block, notes);
       for (SideOutput& side : n.sideOutputs) keep(n.plugin->busOutput(side.bus), side, frames);
@@ -661,6 +705,8 @@ private:
       }
       if (dry.notesOut) passNotes(dry, off, notes, n.plugin->producedMidi());
     }
+
+    clock_ += frames;
 
     float* summed[8];
     for (uint32_t c = 0; c < channels_; ++c) summed[c] = channelOf(mixBuffer_, c);
@@ -885,6 +931,12 @@ private:
     std::vector<float> buffer;
   };
 
+  /** A move of automate()'s, on its way to its plugin. */
+  struct Automated {
+    uint64_t at = 0; ///< By clock_, the plugin's lateness in it.
+    int index = 0;
+    double value = 0.0;
+  };
   /** A plugin a session has and this machine has not, as it was saved. */
   struct Lost {
     PluginDescription description;
@@ -912,6 +964,7 @@ private:
      *  room included, and copied every one each time the vector grew. */
     std::unique_ptr<MidiBuffer> midiIn;
     std::unique_ptr<NoteLine> lateNotes; ///< Null where notes and audio arrive together.
+    std::vector<Automated> moves;        ///< By time. Its capacity is its room.
     uint32_t latencyIn = 0;  ///< How late this node's INPUT is, once aligned.
     uint32_t latencyOut = 0; ///< ...and its output, after the plugin's own delay.
     uint32_t ownLatency = 0; ///< The plugin's own, as aligned for at prepare().
@@ -1163,6 +1216,9 @@ private:
         if (from == kInput || valid(from)) // from its input on, which is where they come from while it is off
           late = late || (from == kInput ? 0 : nodes_[(size_t) from].latencyIn) < n.latencyIn;
       n.lateNotes.reset(late ? new NoteLine() : nullptr);
+      // As many blocks' worth as are on their way at once, and one more.
+      for (Automated& m : n.moves) m.at = clock_;
+      n.moves.reserve((size_t) (std::min)((uint64_t) automationRoom_ * (n.latencyIn / maxBlock_ + 2), (uint64_t) 1 << 18));
       // Made once and kept: a node whose last source is taken away has it
       // over, which is less than making it again.
       if ((late || !n.midiSources.empty()) && !n.midiIn) n.midiIn.reset(new MidiBuffer());
@@ -1306,6 +1362,8 @@ private:
 
   std::vector<float> inputBuffer_, mixBuffer_;
   float fadeStep_ = 1.0f; // a sample's part of setBypassed()'s fade
+  uint32_t automationRoom_ = 0;
+  uint64_t clock_ = 0; // samples run since the graph was made
   /** The caller's MIDI for one slice of an over-long block. */
   MidiBuffer sliceMidi_;
   uint32_t maxBlock_ = 0, channels_ = 2, outputLatency_ = 0;

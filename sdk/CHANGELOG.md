@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- `HostedPlugin::automate()`: a hosted plugin's parameter moved on a given sample of the next block, where `setParameterValue()` is for the block as a whole. CLAP and VST3 plugins, and the Audio Units that go by it, have it on that sample; LV2 and LADSPA have the last of a block's. `PluginGraph::automate()` holds each move back by as much as the audio reaching that plugin is late. Room for it is asked for with `setAutomationRoom()`, and there is none without. `toNormalised()` and `fromNormalised()` turn a value in a parameter's own units into the 0 to 1 it takes, and back.
 - `PluginGraph::setBypassed()` and `isBypassed()`: any plugin of a graph switched off and on while audio runs, one with no bypass of its own too. Its input comes out in its place, as late as the plugin is, so the rest of the graph keeps its timing; the change is faded over ten milliseconds, and no note is left hanging by it. Saved with the graph.
 - `PluginGraph::saveState()` and `loadState()`: a whole graph with a session, its plugins, their states and what is connected to what. A plugin that is not installed keeps its place and its state, and is saved again. The application finds each plugin itself, with `findPlugin()` among those it scanned: the file a session names is not loaded for being named.
 - `PluginGraph::removeNode()`, `disconnect()` and `disconnectMidi()`: a plugin comes out of a graph and back to the caller, two change places, and a connection is undone, without loading anything again. A node's id stays its own.

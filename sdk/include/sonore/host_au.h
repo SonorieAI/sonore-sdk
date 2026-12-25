@@ -606,6 +606,7 @@ struct AuApi {
   decltype(&::AudioUnitSetProperty) setProperty = nullptr;
   decltype(&::AudioUnitGetParameter) getParameter = nullptr;
   decltype(&::AudioUnitSetParameter) setParameter = nullptr;
+  decltype(&::AudioUnitScheduleParameters) scheduleParameters = nullptr; // may be null
   decltype(&::AudioUnitRender) render = nullptr;
   decltype(&::AudioUnitReset) reset = nullptr;
   decltype(&::MusicDeviceMIDIEvent) midiEvent = nullptr;
@@ -689,6 +690,7 @@ inline const AuApi& auApi() {
     find(toolbox, audioUnit, "AudioUnitSetProperty", &a.setProperty, &missing);
     find(toolbox, audioUnit, "AudioUnitGetParameter", &a.getParameter, &missing);
     find(toolbox, audioUnit, "AudioUnitSetParameter", &a.setParameter, &missing);
+    find(toolbox, audioUnit, "AudioUnitScheduleParameters", &a.scheduleParameters, nullptr);
     find(toolbox, audioUnit, "AudioUnitRender", &a.render, &missing);
     find(toolbox, audioUnit, "AudioUnitReset", &a.reset, &missing);
     find(toolbox, audioUnit, "MusicDeviceMIDIEvent", &a.midiEvent, &missing);
@@ -1910,11 +1912,13 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
   renderFailures_.store(0);
   midiFailures_.store(0);
   lastRenderStatus_.store(0);
+  layAutomation();
   prepared_ = true;
   return true;
 }
 
 inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
+  const MovesOver over{moves_};
   produced_.clear(); // this block's emissions only, whether or not it renders
   const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
   beginSideBuses((uint32_t) io.getNumSamples());
@@ -1922,6 +1926,22 @@ inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
   const detail::AuApi& api = detail::auApi();
+
+  for (const Move& m : moves_) {
+    // Scheduled, for a unit that works them out by the sample; one that does
+    // not takes them as they come, and one without the call is set.
+    const Span& span = spans_[(size_t) m.index];
+    AudioUnitParameterEvent event;
+    std::memset(&event, 0, sizeof(event));
+    event.scope = kAudioUnitScope_Global;
+    event.parameter = (AudioUnitParameterID) span.id;
+    event.eventType = kParameterEvent_Immediate;
+    event.eventValues.immediate.bufferOffset = (UInt32) (std::min)(m.frame, frames - 1);
+    event.eventValues.immediate.value = (AudioUnitParameterValue) span.plain(m.value);
+    if (!api.scheduleParameters || api.scheduleParameters(unit_, &event, 1) != noErr)
+      api.setParameter(unit_, event.parameter, kAudioUnitScope_Global, 0, event.eventValues.immediate.value,
+                       event.eventValues.immediate.bufferOffset);
+  }
 
   if (midi && acceptsMidi_) {
     // Ahead of the render, each at its offset: MusicDeviceMIDIEvent is how

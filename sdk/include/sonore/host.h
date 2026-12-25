@@ -1004,6 +1004,68 @@ public:
     hasTransport_ = true;
   }
 
+  // ── Automation ────────────────────────────────────────────────────────────
+
+  /** [main-thread] Room for this many calls of automate() before each block:
+   *  none to begin with, 65,536 at the most. It holds from the next prepare()
+   *  on, which is where the memory is taken. */
+  void setAutomationRoom(uint32_t points) { movesWanted_ = points < 65536u ? points : 65536u; }
+  /** [any thread, once prepared] Will automate() take this parameter? Not one
+   *  out of range, nor a meter, and none without setAutomationRoom(). */
+  bool acceptsAutomation(int index) const {
+    return movesRoom_ > 0 && index >= 0 && (size_t) index < spans_.size() && spans_[(size_t) index].open;
+  }
+  /** [audio-thread] Move a parameter within the NEXT process() call: to
+   *  `normalised`, 0 to 1 of its range (see toNormalised()), from sample
+   *  `frame` of that block on. A step and not a ramp: a curve is as many
+   *  points as it takes. In any order; the later of two for one sample
+   *  counts, and one past the block's end is on its last sample.
+   *
+   *  CLAP, VST3 and Audio Units are told the sample, and it is the plugin's
+   *  to go by it or not: Apple's own effects take the last of a block's from
+   *  its start. LV2 and LADSPA have one value for a block, and it is that one
+   *  too. Where the sample matters with these, give them shorter blocks.
+   *
+   *  It is not heard back from drainParameterEdits(). A VST3 plugin's window
+   *  and parameterValue() follow at the next call of that.
+   *
+   *  False, and nothing kept, unless acceptsAutomation(), for a number that is
+   *  none, and with the room used up. */
+  bool automate(int index, double normalised, uint32_t frame) {
+    if (!acceptsAutomation(index) || !(normalised == normalised)) return false;
+    Move move;
+    move.frame = frame;
+    move.index = index;
+    move.value = normalised < 0.0 ? 0.0 : (normalised > 1.0 ? 1.0 : normalised);
+    size_t at = moves_.size();
+    while (at > 0 && moves_[at - 1].frame > frame) --at;
+    for (size_t same = at; same > 0 && moves_[same - 1].frame == frame; --same)
+      if (moves_[same - 1].index == index) {
+        moves_[same - 1].value = move.value;
+        return true;
+      }
+    if (moves_.size() >= movesRoom_) return false;
+    moves_.insert(moves_.begin() + (ptrdiff_t) at, move);
+    return true;
+  }
+  /** [main-thread] A plain value, in the parameter's own units, as automate()
+   *  takes it: 0 to 1. A VST3 plugin is asked, as it may have a curve of its
+   *  own; for the rest it is where the value lies between minValue and
+   *  maxValue. */
+  virtual double toNormalised(int index, double plain) const {
+    if (index < 0 || index >= numParameters()) return 0.0;
+    const HostedParam& p = parameter(index);
+    if (!(p.maxValue > p.minValue)) return 0.0;
+    const double n = (plain - p.minValue) / (p.maxValue - p.minValue);
+    return n >= 0.0 ? (n > 1.0 ? 1.0 : n) : 0.0; // and 0 for one that is no number
+  }
+  /** [main-thread] The other way about: what parameterValue() would say. */
+  virtual double fromNormalised(int index, double normalised) const {
+    if (index < 0 || index >= numParameters()) return 0.0;
+    const HostedParam& p = parameter(index);
+    return Span{p.id, p.minValue, p.maxValue, p.stepped, true}.plain(normalised);
+  }
+
   /** [main-thread] Say that what follows is rendered faster than it plays --
    *  an export, a bounce -- or that it plays again. It holds from the next
    *  prepare() on.
@@ -1329,6 +1391,46 @@ protected:
   }
   /** [audio-thread] The plugin has run: its other outputs can be read. */
   void endSideBuses(uint32_t frames) { sideFrames_ = frames; }
+
+  /** One automate(), and what it takes to turn it into the plugin's units
+   *  without a look at the parameter list, which the main thread may be
+   *  reading again. */
+  struct Move {
+    uint32_t frame = 0;
+    int index = 0;
+    double value = 0.0;
+  };
+  struct Span {
+    uint32_t id = 0;
+    double min = 0.0, max = 1.0;
+    bool stepped = false, open = false;
+    double plain(double normalised) const {
+      const double v = min + (normalised >= 0.0 ? (normalised > 1.0 ? 1.0 : normalised) : 0.0) * (max - min);
+      return stepped ? std::floor(v + 0.5) : v;
+    }
+  };
+  std::vector<Move> moves_; ///< This block's, by sample.
+  std::vector<Span> spans_; ///< One for each parameter; none without room.
+  uint32_t movesRoom_ = 0;
+  /** [main-thread, audio stopped] At the end of prepare(), with the parameter
+   *  list as it will be. */
+  void layAutomation() {
+    movesRoom_ = movesWanted_;
+    std::vector<Move>().swap(moves_);
+    std::vector<Span>().swap(spans_);
+    if (movesRoom_ == 0) return;
+    moves_.reserve(movesRoom_);
+    for (int i = 0; i < numParameters(); ++i) {
+      const HostedParam& p = parameter(i);
+      spans_.push_back({p.id, p.minValue, p.maxValue, p.stepped, !p.readOnly});
+    }
+  }
+  /** At the start of process(): the moves were for this block, whether or not
+   *  it goes ahead. */
+  struct MovesOver {
+    std::vector<Move>& moves;
+    ~MovesOver() { moves.clear(); }
+  };
   std::vector<SideBus> side_[2]; // inputs, outputs; the main ones empty
 
   /** [audio-thread] The transport of a block of `frames`, null when none was
@@ -1344,6 +1446,7 @@ private:
   TransportInfo transport_, blockTransport_;
   bool hasTransport_ = false;
   std::vector<char> wantedBuses_[2]; // inputs, outputs
+  uint32_t movesWanted_ = 0;
   uint32_t sideMax_ = 0, sideFrames_ = 0;
 };
 
@@ -1434,7 +1537,10 @@ public:
       }
     }
     // The event buffers were sized at load, for every flush and block alike:
-    // see reserveEvents().
+    // see reserveEvents(). Again here only for automation.
+    const uint32_t had = movesRoom_;
+    layAutomation();
+    if (movesRoom_ != had) reserveEvents();
 
     // Not started here: start_processing() is the audio thread's, and the
     // first process() makes the call. A plugin may set that thread up in it
@@ -1487,6 +1593,7 @@ public:
    * what makes it legal to call from an audio callback.
    */
   void process(AudioBlock<float>& io, const MidiBuffer* midi = nullptr) override {
+    const MovesOver over{moves_};
     if (!plugin_) return;
     const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
     beginSideBuses((uint32_t) io.getNumSamples());
@@ -2156,9 +2263,9 @@ private:
    *  held by every effect for nothing. */
   void reserveEvents() {
     const bool notes = acceptsMidi_ || notesAsClap_;
-    eventStorage_.assign((notes ? kMaxNoteBytes : 0) + params_.size() * sizeof(clap_event_param_value_t), 0);
-    const size_t maxEvents =
-        (notes ? (size_t) MidiBuffer::kMaxEvents + MidiBuffer::kMaxSysex : 0) + params_.size();
+    const size_t changes = params_.size() + movesRoom_;
+    eventStorage_.assign((notes ? kMaxNoteBytes : 0) + changes * sizeof(clap_event_param_value_t), 0);
+    const size_t maxEvents = (notes ? (size_t) MidiBuffer::kMaxEvents + MidiBuffer::kMaxSysex : 0) + changes;
     eventOffsets_.reserve(maxEvents);
     eventPtrs_.reserve(maxEvents);
   }
@@ -2177,20 +2284,34 @@ private:
       used += bytes;
     };
 
-    pending_.take([&](size_t index, double value) {
+    const auto change = [&](uint32_t id, double value, uint32_t at) {
       clap_event_param_value_t e{};
       e.header.size = sizeof(e);
       e.header.type = CLAP_EVENT_PARAM_VALUE;
-      e.header.time = 0;
+      e.header.time = at;
       e.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-      e.param_id = (clap_id) params_[index].id;
+      e.param_id = (clap_id) id;
       e.port_index = -1;
       e.key = -1;
       e.channel = -1;
       e.note_id = -1;
       e.value = value;
       append(&e, sizeof(e));
-    });
+    };
+    pending_.take([&](size_t index, double value) { change(params_[index].id, value, 0); });
+    // Automation in among the notes, by time as CLAP has the list, and ahead
+    // of a note on the same sample, which is to sound as it says. A flush has
+    // no block for it to be in.
+    size_t moved = 0;
+    const auto movesUntil = [&](uint32_t end) {
+      for (; frames > 0 && moved < moves_.size(); ++moved) {
+        const Move& m = moves_[moved];
+        const uint32_t at = m.frame < frames ? m.frame : frames - 1;
+        if (at > end) return;
+        const Span& span = spans_[(size_t) m.index];
+        change(span.id, span.plain(m.value), at);
+      }
+    };
 
     if (midi && (acceptsMidi_ || notesAsClap_)) {
       const int last = frames > 0 ? (int) frames - 1 : 0;
@@ -2198,6 +2319,7 @@ private:
       const auto shortMessage = [&](const MidiBuffer::Entry& entry) {
         const MidiMessage& m = entry.getMessage();
         at = (std::max)(at, (std::min)(entry.samplePosition, last));
+        movesUntil((uint32_t) at);
         // A note port that speaks only CLAP's own dialect is given its notes
         // as CLAP note events; whatever has no CLAP spelling (a controller, a
         // bend) has nowhere to go on such a port and is left out.
@@ -2236,6 +2358,7 @@ private:
       const auto sysex = [&](const MidiBuffer::SysexEntry& entry) {
         if (notesAsClap_) return;
         at = (std::max)(at, (std::min)(entry.samplePosition, last));
+        movesUntil((uint32_t) at);
         clap_event_midi_sysex_t e{};
         e.header.size = sizeof(e);
         e.header.type = CLAP_EVENT_MIDI_SYSEX;
@@ -2248,6 +2371,7 @@ private:
       };
       forEachInOrder(*midi, shortMessage, sysex);
     }
+    movesUntil(frames);
 
     for (size_t off : eventOffsets_)
       eventPtrs_.push_back(reinterpret_cast<const clap_event_header_t*>(eventStorage_.data() + off));
@@ -4749,7 +4873,15 @@ public:
     // queues_ carries BOTH the caller's queued parameter changes and the
     // controller messages translated out of this block's MIDI, so it is sized
     // for both. Sizing it for one would silently drop the other's tail.
-    queues_.reserve(params_.size() + kMaxQueuedParams + (size_t) MidiBuffer::kMaxEvents);
+    layAutomation();
+    movePoints_.clear();
+    movePoints_.reserve((size_t) movesRoom_ * 3); // the step, the sample before it, and the block's start
+    held_.clear();
+    for (const Span& span : spans_)
+      held_.push_back(controller_->lpVtbl->getParamNormalized(controller_, (Steinberg_Vst_ParamID) span.id));
+    heard_.reset(spans_.empty() ? nullptr : new Mailbox[spans_.size()]);
+    heardCount_ = spans_.size();
+    queues_.reserve(params_.size() + kMaxQueuedParams + (size_t) MidiBuffer::kMaxEvents + movesRoom_);
     if (midiMapping_) {
       controllerMoves_.reserve((size_t) MidiBuffer::kMaxEvents);
       controllerPoints_.resize((size_t) MidiBuffer::kMaxEvents);
@@ -4867,6 +4999,19 @@ public:
     if (!postToProcessor(id, norm)) return false;
     controller_->lpVtbl->setParamNormalized(controller_, id, norm);
     return true;
+  }
+
+  double toNormalised(int index, double plain) const override {
+    if (!controller_ || index < 0 || index >= numParameters()) return 0.0;
+    const double n = controller_->lpVtbl->plainParamToNormalized(
+        controller_, (Steinberg_Vst_ParamID) params_[(size_t) index].id, plain);
+    return n >= 0.0 ? (n > 1.0 ? 1.0 : n) : 0.0;
+  }
+  double fromNormalised(int index, double normalised) const override {
+    if (!controller_ || index < 0 || index >= numParameters()) return 0.0;
+    return controller_->lpVtbl->normalizedParamToPlain(
+        controller_, (Steinberg_Vst_ParamID) params_[(size_t) index].id,
+        normalised >= 0.0 ? (normalised > 1.0 ? 1.0 : normalised) : 0.0);
   }
 
   std::string parameterText(int index, double value) const override {
@@ -5050,6 +5195,13 @@ public:
     // full queue refused: a meter reporting every block filled it between
     // two drains, and anything else the DSP moved in that time was lost --
     // the editor and the caller kept the old value for good.
+    // What automate() moved, which the caller knows of: for the controller
+    // alone, and before anything the plugin made of it.
+    if (heardAny_.exchange(false, std::memory_order_acq_rel) && controller_)
+      for (size_t i = 0; i < heardCount_; ++i)
+        if (heard_[i].dirty.exchange(false, std::memory_order_acq_rel))
+          controller_->lpVtbl->setParamNormalized(controller_, spans_[i].id,
+                                                  heard_[i].value.load(std::memory_order_acquire));
     if (outAny_.exchange(false, std::memory_order_acq_rel) && controller_) {
       for (size_t i = 0; i < outBoxCount_; ++i) {
         Mailbox& box = outBoxes_[i];
@@ -5198,6 +5350,16 @@ private:
   /** The other direction: the newest value the processor reported for each
    *  listed parameter, until drainParameterEdits() takes it. */
   std::unique_ptr<Mailbox[]> outBoxes_;
+  /** Automation: this block's points; the value each parameter was left at,
+   *  or NaN for one nobody here has moved since the plugin may have; and the
+   *  newest of each for the controller, until drainParameterEdits(). As many
+   *  as spans_, and nothing without room for automation. */
+  std::vector<ParamQueue::Point> movePoints_;
+  std::vector<double> held_;
+  std::unique_ptr<Mailbox[]> heard_;
+  size_t heardCount_ = 0;
+  std::atomic<bool> heardAny_{false}, heldStale_{false};
+  void addMoves(uint32_t frames);
   size_t outBoxCount_ = 0;
   std::atomic<bool> outAny_{false};
   /** Each listed parameter's queue in the block under way, or -1. */
@@ -5733,7 +5895,60 @@ inline void Vst3Plugin::takeHostChanges() {
   queuedAny_.store(false, std::memory_order_relaxed); // and then the queue: a later one says so again
   QueuedParam q;
   while (queues_.size() < kMaxQueuedParams && queued_.pop(q)) deliver(q.id, q.value);
-  pending_.take([&](size_t i, double value) { deliver((Steinberg_Vst_ParamID) params_[i].id, value); });
+  if (heldStale_.exchange(false, std::memory_order_acquire))
+    std::fill(held_.begin(), held_.end(), std::numeric_limits<double>::quiet_NaN());
+  pending_.take([&](size_t i, double value) {
+    deliver((Steinberg_Vst_ParamID) params_[i].id, value);
+    if (i < held_.size()) held_[i] = value;
+  });
+}
+
+/** [audio-thread] automate()'s moves as VST3 has them: a queue for each
+ *  parameter, whose points a plugin may join with straight lines. A step is
+ *  therefore two of them, the old value on the sample before and the new one;
+ *  where the old is not known the plugin goes there from its own. */
+inline void Vst3Plugin::addMoves(uint32_t frames) {
+  movePoints_.clear();
+  if (moves_.empty()) return;
+  // By parameter. No two are the same parameter on the same sample.
+  std::sort(moves_.begin(), moves_.end(), [](const Move& a, const Move& b) {
+    return a.index != b.index ? a.index < b.index : a.frame < b.frame;
+  });
+  const size_t delivered = queues_.size();
+  for (size_t i = 0; i < moves_.size();) {
+    const int index = moves_[i].index;
+    const auto id = (Steinberg_Vst_ParamID) spans_[(size_t) index].id;
+    // One set as well, for the start of the block, has its queue already.
+    size_t slot = 0;
+    while (slot < delivered && queues_[slot].id != id) ++slot;
+    const size_t first = movePoints_.size();
+    if (slot < delivered) {
+      movePoints_.push_back({0, queues_[slot].value});
+    } else {
+      slot = queues_.size();
+      ParamQueue pq;
+      pq.lpVtbl = paramQueueVtbl();
+      pq.id = id;
+      queues_.push_back(pq);
+    }
+    double held = held_[(size_t) index];
+    for (; i < moves_.size() && moves_[i].index == index; ++i) {
+      const auto at = (Steinberg_int32) (std::min)(moves_[i].frame, frames - 1);
+      const double value = moves_[i].value;
+      const bool any = movePoints_.size() > first;
+      if (at > 0 && held == held && held != value && (!any || movePoints_.back().offset < at - 1))
+        movePoints_.push_back({at - 1, held});
+      if (any && movePoints_.back().offset == at) movePoints_.back().value = value;
+      else movePoints_.push_back({at, value});
+      held = value;
+    }
+    queues_[slot].points = movePoints_.data() + first;
+    queues_[slot].count = (Steinberg_int32) (movePoints_.size() - first);
+    held_[(size_t) index] = held;
+    heard_[(size_t) index].value.store(held, std::memory_order_relaxed);
+    heard_[(size_t) index].dirty.store(true, std::memory_order_release);
+  }
+  heardAny_.store(true, std::memory_order_release);
 }
 
 inline void Vst3Plugin::callProcessor(Steinberg_Vst_ProcessData& data) {
@@ -5765,6 +5980,7 @@ inline void Vst3Plugin::callProcessor(Steinberg_Vst_ProcessData& data) {
       Mailbox& box = outBoxes_[(size_t) queue.listed];
       box.value.store(queue.value, std::memory_order_relaxed);
       box.dirty.store(true, std::memory_order_release);
+      if ((size_t) queue.listed < held_.size()) held_[(size_t) queue.listed] = queue.value;
       reported = true;
     } else {
       outChanges_.push({queue.id, queue.value}); // false when full: bounded, never grown
@@ -5807,6 +6023,7 @@ inline void Vst3Plugin::flushWhileIdle() {
 }
 
 inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
+  const MovesOver over{moves_};
   produced_.clear(); // this block's emissions only, whether or not it is processed
   const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
   beginSideBuses((uint32_t) io.getNumSamples());
@@ -5906,6 +6123,7 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
 
   queues_.clear();
   takeHostChanges();
+  addMoves(frames);
   // The controller messages that have no event form: one queue for each
   // controller, however often it moves, and each move where it was played.
   // They all went at the start of the block, a queue apiece: a pedal lifted
@@ -6100,6 +6318,7 @@ inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
 }
 
 inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
+  heldStale_.store(true, std::memory_order_release); // the values are the state's from here
   if (!component_ || (!data && size > 0)) return false;
   std::vector<uint8_t> component, controller;
   const bool framed = detail::splitVst3State(data, size, component, controller);
@@ -7311,6 +7530,13 @@ private:
     if (!(rate > 0.0)) return;
     for (Lv2Port& port : ports_) {
       if (!port.ofRate || !port.isControl) continue;
+      if (port.isInput) { // automation moved it since: that is what it was last asked to be
+        float& last = asked_[(size_t) port.index];
+        const float then = last == last ? (std::max)(port.minValue, (std::min)(port.maxValue, last))
+                                        : port.defaultValue;
+        const float now = wanted_[(size_t) port.index].load(std::memory_order_relaxed);
+        if (now != then) last = now;
+      }
       port.resolveRange(rate);
       const int at = paramIndex_.find((uint32_t) port.index);
       if (at >= 0) {
@@ -8435,6 +8661,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
     if (descriptor_->deactivate) descriptor_->deactivate(handle_);
     if (descriptor_->activate) descriptor_->activate(handle_);
   }
+  layAutomation();
   return true;
 }
 
@@ -8509,6 +8736,7 @@ inline void Lv2Plugin::sendTransport(const TransportInfo& t) {
 }
 
 inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
+  const MovesOver over{moves_};
   produced_.clear(); // this block's emissions only, whether or not it is processed
   const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
   beginSideBuses((uint32_t) io.getNumSamples());
@@ -8523,6 +8751,11 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       !gate_.compare_exchange_strong(expected, kGateRunning, std::memory_order_acquire,
                                      std::memory_order_relaxed))
     return;
+  for (const Move& m : moves_) {
+    const Span& span = spans_[(size_t) m.index];
+    wanted_[(size_t) span.id].store((float) span.plain(m.value), std::memory_order_relaxed);
+    wantedMoved_.store(true, std::memory_order_release);
+  }
   takeWanted();
   // A reset asked for (reset()), now that the block has the instance: with
   // the worker held off too, or at the next block if a work() is under way.
@@ -9423,6 +9656,10 @@ public:
     // refused before the instance there is goes, as nothing can run at it.
     if (sampleRate >= (double) (std::numeric_limits<unsigned long>::max)()) return false;
     const bool first = !handle_;
+    for (size_t i = 0; handle_ && i < params_.size(); ++i) { // automation moved it since
+      const float now = values_[i].load(std::memory_order_relaxed);
+      if (now != (float) clampParam(params_[i], asked_[i])) asked_[i] = now;
+    }
     destroyInstance();
     (void) numChannels; // every audio port gets a buffer of its own; see process()
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
@@ -9466,6 +9703,7 @@ public:
       descriptor_->run(handle_, 1);
       publishLatency();
     }
+    layAutomation();
     return true;
   }
 
@@ -9497,11 +9735,14 @@ public:
    */
   void process(AudioBlock<float>& io, const MidiBuffer* midi = nullptr) override {
     (void) midi; // LADSPA has no event input of any kind
+    const MovesOver over{moves_};
     if (!handle_ || !active_) return;
     const size_t frames = io.getNumSamples();
     if (frames == 0 || frames > maxBlock_) return;
     const size_t chans = io.getNumChannels();
 
+    for (const Move& m : moves_)
+      values_[(size_t) m.index].store((float) spans_[(size_t) m.index].plain(m.value), std::memory_order_relaxed);
     copyControlsIn();
     for (size_t k = 0; k < audioIn_.size(); ++k) {
       float* dst = audio_.data() + k * maxBlock_;

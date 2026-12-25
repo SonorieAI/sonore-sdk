@@ -439,6 +439,15 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
       char name[48];
       std::snprintf(name, sizeof(name), "SONORE_SPLIT_P%u", (unsigned) queue->lpVtbl->getParameterId(queue));
       writeEnv(name, (int) (value * 1000.0 + 0.5));
+      // Every point of the visible one, two numbers under 1000 to a point.
+      if (queue->lpVtbl->getParameterId(queue) != 100) continue;
+      writeEnv("SONORE_SPLIT_QUEUES", readEnv("SONORE_SPLIT_QUEUES") + 1);
+      writeEnv("SONORE_SPLIT_POINTS", (int) points);
+      for (Steinberg_int32 k = 0; k < points && k < 8; ++k) {
+        queue->lpVtbl->getPoint(queue, k, &offset, &value);
+        std::snprintf(name, sizeof(name), "SONORE_SPLIT_POINT%d", (int) k);
+        writeEnv(name, (int) offset * 1000 + (int) (value * 100.0 + 0.5));
+      }
     }
   }
   if (Steinberg_Vst_IParameterChanges* out = data->outputParameterChanges) {
