@@ -518,6 +518,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A hosted VST3 plugin that gained its note input after it was loaded was never sent a note.
 - Hosting a CLAP plugin whose audio or note ports change after it is loaded (a session with a sidechain in it) handed it the buffers of the ports it had before, too few or too narrow. The ports are read again when the plugin says so, and one that changes them while it runs asks for a restart.
 - A hosted CLAP plugin that changed its parameters or ports inside `deactivate()`, where CLAP has it do so, was not heard. A value set of a parameter it had gained never arrived, and one waiting for a parameter it had lost could be read past the end of the list.
 - `AudioCDReader::readTrack()` failed on the last song of an Enhanced CD, music with a data track after it: it read on into the 11,400 sectors between the two sessions, which are not audio. New `getTrackLength()` and `CDToc::trackLengthInSamples()` say how much of a track there is.

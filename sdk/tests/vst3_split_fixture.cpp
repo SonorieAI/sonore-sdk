@@ -253,7 +253,10 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE cIoMode(void*, Steinberg_Vst_IoMode) { 
 Steinberg_int32 SMTG_STDMETHODCALLTYPE cBusCount(void*, Steinberg_Vst_MediaType type,
                                                  Steinberg_Vst_BusDirection dir) {
   if (type == Steinberg_Vst_MediaTypes_kAudio) return 1;
-  return type == Steinberg_Vst_MediaTypes_kEvent && dir == Steinberg_Vst_BusDirections_kInput ? 1 : 0;
+  return type == Steinberg_Vst_MediaTypes_kEvent && dir == Steinberg_Vst_BusDirections_kInput &&
+                 !readEnv("SONORE_SPLIT_NO_NOTES")
+             ? 1
+             : 0;
 }
 Steinberg_tresult SMTG_STDMETHODCALLTYPE cBusInfo(void*, Steinberg_Vst_MediaType type,
                                                   Steinberg_Vst_BusDirection dir, Steinberg_int32 index,
@@ -394,6 +397,7 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
     for (Steinberg_int32 i = 0; i < n; ++i) {
       Steinberg_Vst_Event e{};
       if (events->lpVtbl->getEvent(events, i, &e) != Steinberg_kResultOk) continue;
+      writeEnv("SONORE_SPLIT_EVENTS", readEnv("SONORE_SPLIT_EVENTS") + 1);
       if (e.sampleOffset < 0 || e.sampleOffset >= data->numSamples)
         writeEnv("SONORE_SPLIT_LATE_EVENTS", readEnv("SONORE_SPLIT_LATE_EVENTS") + 1);
     }

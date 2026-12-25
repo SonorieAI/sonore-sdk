@@ -4384,6 +4384,7 @@ public:
     // that reads them.
     if (handler_.infoStale.load(std::memory_order_acquire)) refreshParameterInfo();
     if (listStale_) readParameters();
+    readBusKinds();
 
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
     channels_ = numChannels > 0 ? (numChannels > 8 ? 8 : numChannels) : 1;
@@ -4809,6 +4810,16 @@ private:
     static_cast<Vst3Plugin*>(owner)->postToProcessor(id, normalized);
   }
 
+  /** [main-thread, not active] Whether it has an audio input and takes notes.
+   *  By every prepare() as well as at load: a plugin may change its buses
+   *  (kIoChanged), and one that gained its note input then was never played. */
+  void readBusKinds() {
+    const auto inputs = [&](Steinberg_Vst_MediaType type) {
+      return component_->lpVtbl->getBusCount(component_, type, Steinberg_Vst_BusDirections_kInput) > 0;
+    };
+    hasAudioInput_ = inputs(Steinberg_Vst_MediaTypes_kAudio);
+    acceptsMidi_ = inputs(Steinberg_Vst_MediaTypes_kEvent);
+  }
   /** [main-thread] One listed parameter, as the plugin describes it now. */
   HostedParam describe(const Steinberg_Vst_ParameterInfo& info) const;
   /** [main-thread, not processing] The parameter list, read from scratch,
@@ -5094,10 +5105,7 @@ inline void Vst3Plugin::readCapabilities() {
     }
   }
 
-  hasAudioInput_ = component_->lpVtbl->getBusCount(component_, Steinberg_Vst_MediaTypes_kAudio,
-                                                   Steinberg_Vst_BusDirections_kInput) > 0;
-  acceptsMidi_ = component_->lpVtbl->getBusCount(component_, Steinberg_Vst_MediaTypes_kEvent,
-                                                 Steinberg_Vst_BusDirections_kInput) > 0;
+  readBusKinds();
   if (!controller_) return;
 
   // The program list, which lives on a UNIT rather than on the plugin: a host

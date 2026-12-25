@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
         "SONORE_SPLIT_SUPPORT", "SONORE_SPLIT_HELLO_SENT", "SONORE_SPLIT_HELLO_HEARD",
         "SONORE_SPLIT_HELLO_INTACT", "SONORE_SPLIT_CTRL_HEARD", "SONORE_SPLIT_RT_HEARD",
         "SONORE_SPLIT_RT_DELIVERED", "SONORE_SPLIT_TERMINATED_UNINIT", "SONORE_SPLIT_RENAMED",
-        "SONORE_SPLIT_UNHIDDEN", "SONORE_SPLIT_RESTART"})
+        "SONORE_SPLIT_UNHIDDEN", "SONORE_SPLIT_RESTART", "SONORE_SPLIT_NO_NOTES", "SONORE_SPLIT_EVENTS"})
     clearEnv(name);
   setEnv("SONORE_SPLIT_HELLO_LEFT", "-1");
   setEnv("SONORE_SPLIT_HOST_NAME", "(unset)");
@@ -333,6 +333,23 @@ int main(int argc, char** argv) {
                   plugin->parameterValue(2));
     check(readEnv("SONORE_SPLIT_P200") == 321 && plugin->parameter(2).name == "Meter" &&
               plugin->parameterValue(2) > 0.0, line);
+
+    // Its note input there, gone and back. It was asked about at load only.
+    setEnv("SONORE_SPLIT_NO_NOTES", "1");
+    say(Steinberg_Vst_RestartFlags_kIoChanged);
+    const bool askedAgain = plugin->takeRestartRequest() && plugin->prepare(48000.0, 64, 2);
+    const bool without = !plugin->acceptsMidi();
+    clearEnv("SONORE_SPLIT_NO_NOTES");
+    say(Steinberg_Vst_RestartFlags_kIoChanged);
+    plugin->prepare(48000.0, 64, 2);
+    plugin->takeRestartRequest();
+    clearEnv("SONORE_SPLIT_EVENTS");
+    sonore::MidiBuffer note;
+    note.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), 0);
+    plugin->process(io, &note);
+    std::snprintf(line, sizeof(line), "a note input that goes and comes back is played again once it is "
+                  "prepared (%d event heard)", readEnv("SONORE_SPLIT_EVENTS"));
+    check(askedAgain && without && plugin->acceptsMidi() && readEnv("SONORE_SPLIT_EVENTS") == 1, line);
 
     say(Steinberg_Vst_RestartFlags_kReloadComponent);
     check(plugin->takeRestartRequest(), "a plugin that asks to be reloaded asks for a restart");
