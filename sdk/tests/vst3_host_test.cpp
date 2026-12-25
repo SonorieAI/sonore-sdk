@@ -21,6 +21,7 @@
 #include <cstring>
 #include <string>
 #include <array>
+#include <chrono>
 #include <utility>
 #include <thread>
 #include <vector>
@@ -1647,6 +1648,36 @@ int main(int argc, char** argv) {
             queues.clear();
             checkNear(controller->lpVtbl->getParamNormalized(controller, 0), knob, 1e-6,
                       "a knob moved in the same block as a preset keeps its value");
+          }
+
+          // Both automated, and the host's interface saying so a little later,
+          // as they do: the program again, to the controller, once the knob
+          // has moved on. Two programs in a row, the first told last.
+          {
+            const auto play = [&](Steinberg_Vst_ParamID id, double value) {
+              queues.clear();
+              ValueQueue q;
+              q.lpVtbl = &g_vqVtbl;
+              q.id = id;
+              q.value = value;
+              queues.push_back(q);
+              processor->lpVtbl->process(processor, &data);
+              queues.clear();
+            };
+            play(programId, 0.0);
+            play(programId, 1.0);
+            play(0, 0.375);
+            controller->lpVtbl->setParamNormalized(controller, programId, 0.0);
+            controller->lpVtbl->setParamNormalized(controller, programId, 1.0);
+            checkNear(controller->lpVtbl->getParamNormalized(controller, 0), 0.375, 1e-6,
+                      "a knob automated after a preset stays when the host tells its window of the preset");
+            checkNear(controller->lpVtbl->getParamNormalized(controller, programId), 1.0, 1e-6,
+                      "…which is the one that played last");
+            // Chosen again by hand, it is the preset.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            controller->lpVtbl->setParamNormalized(controller, programId, 1.0);
+            check(std::fabs(controller->lpVtbl->getParamNormalized(controller, 0) - 0.375) > 1e-6,
+                  "…and chosen again a second later, it is that preset");
           }
 
           controller->lpVtbl->setParamNormalized(controller, programId, 0.0);

@@ -26,6 +26,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <vst3_c_api.h>
 
 #include <cmath>
@@ -566,6 +567,37 @@ struct Plugin {
   }
   void setCurrentProgram(Steinberg_int32 index) {
     shared.selectedPreset.store((int32_t) index, std::memory_order_relaxed);
+  }
+  /** The programs process() was last given, and when: see programIsEcho().
+   *  Each is the time in milliseconds over the index plus one; 0 is none. */
+  std::atomic<uint64_t> recentPrograms[4]{};
+  uint32_t recentNext = 0;
+  static uint64_t nowMs() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+  /** [audio-thread] process() has set the parameters to this program's. */
+  void programPlayed(int index) {
+    if (index < 0 || index > 0xfffe) return;
+    recentPrograms[recentNext++ % 4].store(nowMs() << 16 | (uint64_t) (index + 1), std::memory_order_relaxed);
+  }
+  /**
+   * [main-thread] Is a program the controller is given one process() has set?
+   *
+   * A host playing an automated program tells both, the controller from its
+   * interface's own clock, which is later. This is one object, so the
+   * controller's program set every parameter again: whatever was automated
+   * after the program went back to where the preset has it, and a flat lane
+   * says nothing more to put it right. Within a second it is the same news;
+   * past that somebody chose it, and process() is given it as well.
+   */
+  bool programIsEcho(int index) const {
+    const uint64_t now = nowMs();
+    for (const auto& at : recentPrograms) {
+      const uint64_t v = at.load(std::memory_order_relaxed);
+      if (v != 0 && (int) (v & 0xffff) == index + 1 && ((now - (v >> 16)) & 0xffffffffffffull) < 1000) return true;
+    }
+    return false;
   }
   /** Atomic: a host adds and drops references from its audio and UI threads
    *  at once, and a lost update frees an object still in use. */
@@ -1464,6 +1496,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         // clapwrap::factoryPresetValues.
         if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS))
           for (int p = 0; p < kDesc.numParams; ++p) plugin->shared.params[p] = presetValues[p];
+        plugin->programPlayed(index);
       }
     }
     for (Steinberg_int32 i = 0; i < count; ++i) {
@@ -2780,17 +2813,20 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
   }
   if (hasPrograms() && id == kProgramParamId) {
     const int index = programIndexFromNormalised(value);
-    plugin->setCurrentProgram((Steinberg_int32) index);
+    const bool echo = plugin->programIsEcho(index);
+    if (!echo) plugin->setCurrentProgram((Steinberg_int32) index);
     // Through applyPreset, like every other path that loads one: the rule
     // about a stale preset lives in one place and this is not a second copy.
     float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
     // Bounded by the array as well: see clapwrap::factoryPresetValues.
     if (clapwrap::factoryPresetValues(kDesc, index, values, SONORE_NUM_PARAMS)) {
-      clapwrap::writeParamsTogether(&plugin->shared, [&] {
-        for (int i = 0; i < kDesc.numParams; ++i) plugin->shared.params[i] = values[i];
-      });
+      if (!echo)
+        clapwrap::writeParamsTogether(&plugin->shared, [&] {
+          for (int i = 0; i < kDesc.numParams; ++i) plugin->shared.params[i] = values[i];
+        });
       // The editor's preset bar names what the host chose.
-      clapwrap::presetsOf(&plugin->shared).noteFactoryPresetApplied(index);
+      if (index == (int) plugin->currentProgram())
+        clapwrap::presetsOf(&plugin->shared).noteFactoryPresetApplied(index);
     }
     // Every other parameter just moved, and the host did not write any of
     // them. kParamValuesChanged is the only way VST3 has of saying so, and
