@@ -1008,7 +1008,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # and the delay compensation that is the whole reason it is a graph.
   add_executable(graph_test tests/graph_test.cpp)
   target_link_libraries(graph_test PRIVATE sonore_sdk)
-  target_include_directories(graph_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  target_include_directories(graph_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include"
+                                                "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME graph COMMAND graph_test "${SONORE_PLUGIN_DIR}")
   set_tests_properties(hosting PROPERTIES DEPENDS "clap_effect")
 
@@ -1396,9 +1397,17 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(UNIX AND NOT APPLE)
     target_link_libraries(host_flush_test PRIVATE dl Threads::Threads)
   endif()
+  # On a Mac a plugin is its bundle: the file inside is nothing a host opens.
+  set(_double_fixture)
+  if(TARGET SonoreDoubleFixture)
+    if(APPLE)
+      set(_double_fixture "$<TARGET_BUNDLE_DIR:SonoreDoubleFixture>")
+    else()
+      set(_double_fixture "$<TARGET_FILE:SonoreDoubleFixture>")
+    endif()
+  endif()
   add_test(NAME host_flush
-           COMMAND host_flush_test "$<TARGET_FILE:SonoreFlushFixture>"
-                   $<$<TARGET_EXISTS:SonoreDoubleFixture>:$<TARGET_FILE:SonoreDoubleFixture>>)
+           COMMAND host_flush_test "$<TARGET_FILE:SonoreFlushFixture>" ${_double_fixture})
 
   # Two CLAP plugins in one file, 250 and 4000 parameters, each reporting
   # every parameter every block: the host's id-to-position lookup must not

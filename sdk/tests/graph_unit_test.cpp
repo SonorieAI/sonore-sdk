@@ -651,6 +651,22 @@ int main() {
     check(prepared > before && g_blocksMade.load() == prepared, "and switching takes no memory while audio runs");
   }
 
+  // ── Taken out during an export ──────────────────────────────────────────
+  {
+    PluginGraph r;
+    const auto id = r.addNode(std::unique_ptr<HostedPlugin>(new DelayNode(0)));
+    r.setOffline(true);
+    std::unique_ptr<HostedPlugin> out = r.removeNode(id);
+    const bool left = out && !out->isOffline();
+    r.setOffline(false);
+    const auto back = r.addNode(std::move(out));
+    std::unique_ptr<HostedPlugin> own(new DelayNode(0));
+    own->setOffline(true); // by the application, which the graph has no say in
+    const auto kept = r.addNode(std::move(own));
+    check(left && !r.node(back)->isOffline() && r.node(kept)->isOffline(),
+          "one taken out during an export and put back after it plays live again");
+  }
+
   // ── A sidechain nothing feeds any more ──────────────────────────────────
   {
     struct Keyed : SideNode {

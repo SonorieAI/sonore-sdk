@@ -106,7 +106,8 @@ public:
    *
    *  Nothing is joined up in its place, since only the caller knows what was
    *  meant to go round it: in a chain, connect() its neighbours. The other ids
-   *  stay as they are. Then prepare(), as after any change of the wiring. */
+   *  stay as they are. Then prepare(), as after any change of the wiring. What
+   *  setOffline() gave the plugin does not go with it. */
   std::unique_ptr<HostedPlugin> removeNode(NodeId id) {
     if (!known(id)) return nullptr;
     // One connection at a time, so that a sidechain it fed is let go of.
@@ -122,6 +123,9 @@ public:
     std::unique_ptr<HostedPlugin> plugin = std::move(nodes_[(size_t) id].plugin);
     nodes_[(size_t) id] = Node();
     prepared_ = false;
+    // The graph's export is not the plugin's: taken out during one and put
+    // back after it, by an undo, it went on playing live as if offline.
+    if (plugin && offline_) plugin->setOffline(false);
     return plugin;
   }
 
@@ -369,7 +373,7 @@ public:
         report.missing.push_back({(NodeId) i, n.lost->description});
         continue;
       }
-      n.plugin->setOffline(offline_);
+      if (offline_) n.plugin->setOffline(true);
       if (n.lost->hasState && !n.plugin->loadState(n.lost->state.data(), n.lost->state.size()))
         report.refused.push_back((NodeId) i);
       n.lost.reset();

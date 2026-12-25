@@ -227,6 +227,68 @@ int main(int argc, char** argv) {
     check(after.size() == turned.size() && moved > 0.01f && apart < 1e-4f, "it sounds as it did, not as it was made");
   }
 
+  // ── Every plugin there is, switched off and on ────────────────────────────
+  // Beside a second one that is never touched. Off, an effect is its input as
+  // late as it said and an instrument is silent; on again it is the other one
+  // to the sample, having run all along.
+#if defined(SONORE_HOST_VST3)
+  check(std::any_of(found.begin(), found.end(), [](const auto& d) { return d.format == "VST3"; }),
+        "there are VST3 plugins among them, which this test was long built without");
+#endif
+  for (const auto& d : found) {
+    PluginGraph graph, untouched;
+    const auto id = graph.addNode(sonore::host::loadPlugin(d));
+    const auto same = untouched.addNode(sonore::host::loadPlugin(d));
+    const std::string who = d.name + " (" + d.format + ")";
+    if (!graph.node(id) || !untouched.node(same)) {
+      check(false, (who + " loads into two graphs").c_str());
+      continue;
+    }
+    const bool takesAudio = graph.node(id)->hasAudioInput();
+    for (auto* g : {&graph, &untouched}) {
+      if (takesAudio) g->connect(PluginGraph::kInput, 0);
+      g->connect(0, PluginGraph::kOutput);
+    }
+    if (!graph.prepare(48000.0, block, 2) || !untouched.prepare(48000.0, block, 2)) {
+      check(false, (who + " prepares in both").c_str());
+      continue;
+    }
+    const uint32_t late = graph.latencySamples();
+    std::vector<float> sent, got, reference;
+    const auto play = [&](PluginGraph& g, std::vector<float>& out, uint32_t b, bool record) {
+      fill(b + 1);
+      if (record) sent.insert(sent.end(), l.begin(), l.end());
+      sonore::MidiBuffer keys;
+      if (b % 16 == 0) keys.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), 3);
+      if (b % 16 == 12) keys.addEvent(sonore::MidiMessage::noteOff(0, 60), 3);
+      sonore::AudioBlock<float> io(channels, 2, block);
+      g.process(io, &keys);
+      out.insert(out.end(), l.begin(), l.end());
+    };
+    const uint32_t offAt = 40, onAt = 80, all = 120, fade = 2; // blocks; the fade is 480 samples
+    for (uint32_t b = 0; b < all; ++b) {
+      if (b == offAt) graph.setBypassed(id, true);
+      if (b == onAt) graph.setBypassed(id, false);
+      play(graph, got, b, true);
+      play(untouched, reference, b, false);
+    }
+    float whileOff = 0.0f, whileOn = 0.0f, differs = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+      const size_t b = i / block;
+      const float dry = takesAudio && i >= late ? sent[i - late] : 0.0f;
+      if (b >= offAt + fade && b < onAt) {
+        whileOff = (std::max)(whileOff, std::fabs(got[i] - dry));
+        differs = (std::max)(differs, std::fabs(got[i] - reference[i]));
+      } else if (b < offAt || b >= onAt + fade) {
+        whileOn = (std::max)(whileOn, std::fabs(got[i] - reference[i]));
+      }
+    }
+    char line[256];
+    std::snprintf(line, sizeof(line), "%s: off by %.2g from its input %u late, on by %.2g from one never switched (%.2g apart when off)",
+                  who.c_str(), (double) whileOff, late, (double) whileOn, (double) differs);
+    check(whileOff == 0.0f && whileOn == 0.0f, line);
+  }
+
   // ── The one that matters: a parallel split stays aligned ──────────────────
   //
   // Two branches from the same input, summed at the output. One branch has a
