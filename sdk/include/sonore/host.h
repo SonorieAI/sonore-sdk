@@ -1221,7 +1221,9 @@ public:
    *  range. */
   virtual std::string presetName(int index) const = 0;
   /** [main-thread] Recall preset `index`. False out of range, or when the
-   *  plugin refuses or has no way to load one. Not every format reports the
+   *  plugin refuses or has no way to load one. What was set before it is
+   *  under it, and what the preset says nothing of, as a bypass, stays: for
+   *  that a change still waiting is waited for as in saveState(). Not every format reports the
    *  values that moved, so a caller showing them reads them again with
    *  parameterValue(). */
   virtual bool loadPreset(int index) = 0;
@@ -2139,6 +2141,7 @@ public:
       ext = static_cast<const clap_plugin_preset_load_t*>(
           plugin_->get_extension(plugin_, CLAP_EXT_PRESET_LOAD_COMPAT));
     if (!ext) return false;
+    settle(); // what was set before it: a preset leaves the bypass, say, as it was
     const Preset& p = presets_[(size_t) index];
     // The load key is opaque: it means something to the plugin and nothing to
     // a host, which is exactly why it goes back untouched -- and a preset
@@ -2147,7 +2150,7 @@ public:
                             p.location.empty() ? nullptr : p.location.c_str(),
                             p.loadKey.empty() ? nullptr : p.loadKey.c_str()))
       return false;
-    pending_.clear(); // as with a state: what was set before it is not set after it
+    pending_.clear(); // as with a state, for what no block or flush would take
     presetAt_ = index; // said here for a plugin that does not say so
     return true;
   }
@@ -5282,6 +5285,10 @@ public:
     // sound says another. In a separate-component plugin that is the whole
     // failure; in a single-component one it happens to work, which is worse,
     // because it works until the first plugin that is not built like ours.
+    //
+    // What was set before it first: in the same block as the program, a knob
+    // turned before it was heard after it, and was not where the preset has it.
+    settle();
     const double norm = (std::min)((double) index / presetSteps(), 1.0);
     const Steinberg_Vst_ParamID id = programParam_;
     if (!postToProcessor(id, norm)) return false;
@@ -8130,6 +8137,7 @@ private:
   size_t settable_ = 0; // of params_, the first so many: the rest are meters
   bool settableSymbols(std::vector<std::string>* out) const;
   static constexpr char kStateSymbols[] = "SYMB"; // ahead of the names in a saved state
+  static constexpr char kStateBypass[] = "BYPS";  // and of the bypass, after them
   ParamIdIndex paramIndex_;
   std::vector<Lv2Port> ports_;
   std::map<std::string, LV2_URID> urids_;
@@ -9109,6 +9117,12 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
       out.insert(out.end(), symbol.begin(), symbol.end());
     }
   }
+  // lv2:enabled is no parameter here, and a session that left it out came back
+  // with the plugin switched on.
+  if (hasBypass()) {
+    out.insert(out.end(), kStateBypass, kStateBypass + 4);
+    detail::appendU32(out, isBypassed() ? 1u : 0u);
+  }
   return true;
 }
 
@@ -9187,8 +9201,17 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
   } else if (count != settable_) {
     return false; // a blob for a different plugin, or for another version of it
   }
+  // Not in a session from before it was saved, which leaves it as it is.
+  uint32_t bypassed = 0;
+  bool knowsBypass = false;
+  if (hasProperties && size - pos >= 4 && std::memcmp(data + pos, kStateBypass, 4) == 0) {
+    pos += 4;
+    if (!detail::readU32(data, size, &pos, &bypassed) || bypassed > 1) return false;
+    knowsBypass = true;
+  }
 
   presetAt_ = -1;
+  if (knowsBypass) setBypassed(bypassed != 0);
   for (size_t i = 0; i < settable_; ++i) {
     const HostedParam& p = params_[i];
     const double v = values[i];

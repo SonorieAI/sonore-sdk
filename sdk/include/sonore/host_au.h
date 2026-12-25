@@ -633,6 +633,8 @@ struct AuApi {
   decltype(&::CFArrayGetCount) arrayGetCount = nullptr;
   decltype(&::CFArrayGetValueAtIndex) arrayGetValueAtIndex = nullptr;
   decltype(&::CFDictionaryGetValue) dictionaryGetValue = nullptr;
+  decltype(&::CFDictionaryCreateMutableCopy) dictionaryCopy = nullptr;
+  decltype(&::CFDictionarySetValue) dictionarySetValue = nullptr;
   decltype(&::CFNumberGetValue) numberGetValue = nullptr;
   decltype(&::CFURLCreateFromFileSystemRepresentation) urlCreateFromPath = nullptr;
   decltype(&::CFURLGetFileSystemRepresentation) urlGetPath = nullptr;
@@ -715,6 +717,8 @@ inline const AuApi& auApi() {
     find(cf, nullptr, "CFArrayGetCount", &a.arrayGetCount, &missing);
     find(cf, nullptr, "CFArrayGetValueAtIndex", &a.arrayGetValueAtIndex, &missing);
     find(cf, nullptr, "CFDictionaryGetValue", &a.dictionaryGetValue, &missing);
+    find(cf, nullptr, "CFDictionaryCreateMutableCopy", &a.dictionaryCopy, &missing);
+    find(cf, nullptr, "CFDictionarySetValue", &a.dictionarySetValue, &missing);
     find(cf, nullptr, "CFNumberGetValue", &a.numberGetValue, &missing);
     find(cf, nullptr, "CFURLCreateFromFileSystemRepresentation", &a.urlCreateFromPath, &missing);
     find(cf, nullptr, "CFURLGetFileSystemRepresentation", &a.urlGetPath, &missing);
@@ -1475,6 +1479,7 @@ private:
 
   bool acceptsMidi_ = false;
   bool hasBypass_ = false;
+  static constexpr const char* kBypassKey = "com.sonorie.host.bypass";
   bool cocoaView_ = false;
   bool viewController_ = false;
   bool emitsMidi_ = false;
@@ -2096,6 +2101,19 @@ inline bool AuPlugin::saveState(std::vector<uint8_t>& out) const {
     note("get kAudioUnitProperty_ClassInfo", status);
     return false;
   }
+  // A unit's bypass is a property of its own and in no ClassInfo: a session
+  // had it switched on again. Under a name no unit looks for.
+  if (hasBypass_ && api.getTypeID(plist) == api.dictionaryTypeID()) {
+    if (CFMutableDictionaryRef with = api.dictionaryCopy(nullptr, 0, (CFDictionaryRef) plist)) {
+      const CFStringRef key = detail::auCfString(api, kBypassKey);
+      const CFStringRef value = detail::auCfString(api, isBypassed() ? "1" : "0");
+      if (key && value) api.dictionarySetValue(with, key, value);
+      if (key) api.release(key);
+      if (value) api.release(value);
+      api.release(plist);
+      plist = with;
+    }
+  }
   CFErrorRef error = nullptr;
   CFDataRef data = api.plistCreateData(nullptr, plist, kCFPropertyListXMLFormat_v1_0, 0, &error);
   api.release(plist);
@@ -2129,12 +2147,19 @@ inline bool AuPlugin::loadState(const uint8_t* data, size_t size) {
     lastError_ = "the state is not a property list (CFPropertyListCreateWithData refused it)";
     return false;
   }
+  std::string bypassed; // empty in a session from before it was saved, which leaves it as it is
+  if (api.getTypeID(plist) == api.dictionaryTypeID())
+    if (const CFStringRef key = detail::auCfString(api, kBypassKey)) {
+      bypassed = detail::auCfText(api, api.dictionaryGetValue((CFDictionaryRef) plist, key));
+      api.release(key);
+    }
   const OSStatus status = setValue(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, plist);
   api.release(plist);
   if (status != noErr) {
     note("set kAudioUnitProperty_ClassInfo", status);
     return false;
   }
+  if (!bypassed.empty()) setBypassed(bypassed == "1");
   return true;
 }
 

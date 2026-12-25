@@ -7,6 +7,11 @@
 // life and saved at once, and another instance is given what was saved. The
 // fixture puts its parameter into the audio.
 //
+// And a plugin with presets is left with what was done last: a preset over a
+// knob turned before it, a knob over the preset, and a bypass, which no preset
+// speaks of, as it was. In VST3 the knob came after the preset, and in CLAP the
+// bypass was forgotten.
+//
 //   host_state_test <plugin or bundle>...
 //
 // Built with SONORE_BUILD_AU on a Mac, it registers the same fixture as an
@@ -88,6 +93,22 @@ static void one(const PluginDescription& d) {
     check(loaded && same(p->parameterValue(0), 7.0) && same(block(*p), 7.0) && same(p->parameterValue(0), 7.0),
           n + "loaded over one just set, and it is what was loaded");
   }
+  if (loadPlugin(d)->hasBypass()) {
+    auto p = loadPlugin(d);
+    p->prepare(48000.0, kBlock, 2);
+    block(*p);
+    std::vector<uint8_t> off, on;
+    p->saveState(off);
+    p->setBypassed(true);
+    p->saveState(on);
+    auto q = loadPlugin(d);
+    const bool loaded = q->loadState(on.data(), on.size()) && q->prepare(48000.0, kBlock, 2);
+    block(*q);
+    const bool kept = q->isBypassed();
+    q->loadState(off.data(), off.size());
+    block(*q);
+    check(loaded && kept && !q->isBypassed(), n + "its bypass is saved, on and off");
+  }
   {
     // While audio runs, on its own thread.
     auto p = loadPlugin(d);
@@ -111,6 +132,121 @@ static void one(const PluginDescription& d) {
   }
 }
 
+/** The values another instance has after this one is saved, but for meters, and
+ *  then whether it is bypassed. */
+static std::vector<double> kept(const PluginDescription& d, const HostedPlugin& p) {
+  std::vector<double> values;
+  std::vector<uint8_t> state;
+  auto q = loadPlugin(d);
+  if (!p.saveState(state) || !q || !q->loadState(state.data(), state.size())) return values;
+  q->prepare(48000.0, kBlock, 2);
+  block(*q);
+  std::vector<ParamEdit> edits;
+  q->drainParameterEdits(edits);
+  for (int i = 0; i < q->numParameters(); ++i)
+    if (!q->parameter(i).readOnly) values.push_back(q->parameterValue(i));
+  values.push_back(q->isBypassed() ? 1.0 : 0.0); // no parameter of an LV2 plugin
+  return values;
+}
+static bool alike(const std::vector<double>& a, const std::vector<double>& b) {
+  if (a.empty() || a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (std::fabs(a[i] - b[i]) > 1e-3 * (1.0 + std::fabs(a[i]))) {
+      std::printf("       parameter %d is %g and not %g\n", (int) i, b[i], a[i]);
+      return false;
+    }
+  return true;
+}
+
+/** `kKnob` is one its presets set. */
+static void presets(const PluginDescription& d) {
+  const std::string n = d.format + ", presets: ";
+  constexpr int kKnob = 0;
+  const auto fresh = [&] {
+    auto p = loadPlugin(d);
+    if (p && p->prepare(48000.0, kBlock, 2)) block(*p);
+    return p;
+  };
+  auto p = fresh();
+  check(p && p->numPresets() > 1 && p->hasBypass(), n + "it has some, and a bypass");
+  if (!p || p->numPresets() < 2) return;
+  const int last = p->numPresets() - 1;
+  const double odd = p->fromNormalised(kKnob, 0.37);
+  // One thing at a time, each heard before the next.
+  p->loadPreset(last);
+  block(*p);
+  const auto preset = kept(d, *p);
+  p->setBypassed(true);
+  block(*p);
+  const auto bypassed = kept(d, *p);
+  p->setBypassed(false);
+  p->setParameterValue(kKnob, odd);
+  block(*p);
+  const auto turned = kept(d, *p);
+  check(!preset.empty() && preset != bypassed && preset != turned, n + "a preset, a bypass and a knob are told apart");
+
+  p = fresh();
+  p->loadPreset(last);
+  check(alike(preset, kept(d, *p)), n + "saved at once");
+  p = fresh();
+  p->setParameterValue(kKnob, odd);
+  p->loadPreset(last);
+  check(alike(preset, kept(d, *p)), n + "over a knob turned before it");
+  p = fresh();
+  p->loadPreset(last);
+  p->setParameterValue(kKnob, odd);
+  check(alike(turned, kept(d, *p)), n + "under a knob turned after it");
+  p = fresh();
+  p->loadPreset(0);
+  p->loadPreset(last);
+  check(alike(preset, kept(d, *p)) && p->currentPreset() == last, n + "two, and it is the second");
+  p = fresh();
+  p->setBypassed(true);
+  p->loadPreset(last);
+  check(alike(bypassed, kept(d, *p)) && p->isBypassed(), n + "a bypass stays");
+  if (d.format == "LV2") {
+    // As it was written before the bypass was, which is without the last of it.
+    std::vector<uint8_t> state;
+    p->saveState(state);
+    state.resize(state.size() - 8);
+    check(p->loadState(state.data(), state.size()) && p->isBypassed(), n + "a session from before it was saved opens, and leaves it");
+  }
+
+  // Undone, and done again.
+  p = fresh();
+  p->loadPreset(last);
+  std::vector<uint8_t> before, after, again;
+  p->saveState(before);
+  p->setParameterValue(kKnob, odd);
+  p->saveState(after);
+  p->loadState(before.data(), before.size());
+  const bool undone = alike(preset, kept(d, *p)) && p->saveState(again) && again == before;
+  p->loadState(after.data(), after.size());
+  check(undone && alike(turned, kept(d, *p)), n + "a knob undone, to the byte, and done again");
+
+  // The same with audio running beside it.
+  std::atomic<bool> done{false};
+  std::thread audio([&] {
+    while (!done.load()) {
+      block(*p);
+      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+  });
+  int right = 0;
+  for (int i = 0; i < 10; ++i) {
+    p->setBypassed(true);
+    p->setParameterValue(kKnob, odd);
+    p->loadPreset(last);
+    right += alike(bypassed, kept(d, *p));
+    p->setBypassed(false);
+    p->setParameterValue(kKnob, odd);
+    right += alike(turned, kept(d, *p));
+  }
+  done.store(true);
+  audio.join();
+  check(right == 20, n + "and while audio runs, " + std::to_string(right) + " of 20");
+}
+
 int main(int argc, char** argv) {
 #if defined(SONORE_BUILD_AU)
   AudioComponentDescription unit{};
@@ -127,7 +263,11 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const auto found = describeFile(argv[i]);
     check(!found.empty(), std::string("finds ") + argv[i]);
-    if (!found.empty()) one(found[0]);
+    if (found.empty()) continue;
+    if (found[0].id.find("com.sonorie.test.") == std::string::npos && loadPlugin(found[0])->numPresets() > 0)
+      presets(found[0]);
+    else
+      one(found[0]);
   }
   std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_checks > 0 && g_failures == 0 ? 0 : 1;

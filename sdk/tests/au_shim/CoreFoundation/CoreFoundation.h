@@ -121,6 +121,7 @@ CFTypeID CFArrayGetTypeID(void);
 
 const void* CFDictionaryGetValue(CFDictionaryRef, const void*);
 void CFDictionarySetValue(CFMutableDictionaryRef, const void*, const void*);
+CFMutableDictionaryRef CFDictionaryCreateMutableCopy(CFAllocatorRef, CFIndex, CFDictionaryRef);
 CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef, CFIndex, const void*,
                                                  const void*);
 extern const void* kCFTypeDictionaryKeyCallBacks;

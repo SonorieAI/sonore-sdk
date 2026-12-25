@@ -527,6 +527,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- The bypass of a hosted LV2 plugin or Audio Unit was not in `saveState()`, so a session opened again had it switched on. Sessions saved before this still open, and leave the bypass as it is.
+- `loadPreset()` and what was set just before it: a hosted CLAP plugin forgot it, a bypass included, and a VST3 plugin heard it after the preset, so the knob was not where the preset has it. The preset now goes on top, and what it says nothing of stays.
 - A hosted CLAP or VST3 plugin's `saveState()` left out a parameter set since the last block unless audio had been idle for a tenth of a second, so a session saved while the song played could have the knob where it was before. It now waits for the next block to take the change, or gives it to the plugin when none comes. A VST3 plugin with a processor of its own lost what was set before its first `prepare()` or after `release()` too.
 - What a VST3 plugin's controller sent before `loadState()`, as it was loaded or for a parameter it hides, was heard after it and changed what had been loaded.
 - `PluginGraph` delays notes with the audio they belong to. It lined up the audio and told each plugin where the song was for it, and handed on the notes at once: behind a lookahead limiter, a vocoder or a gate had its notes early by the limiter's latency. A plugin that gives its notes late is counted in the graph's latency too, which can make `latencySamples()` more than it was.
