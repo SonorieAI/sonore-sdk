@@ -77,6 +77,7 @@
 #include <lv2/midi/midi.h>
 #include <lv2/state/state.h>
 #include <lv2/urid/urid.h>
+#include "lv2_atom.h"
 #endif
 #endif
 
@@ -827,6 +828,39 @@ struct ParamEdit {
   double value = 0.0;
 };
 
+/** A setting of a plugin's that is not a parameter: the file a sampler plays,
+ *  a line of text, a number no automation lane is meant for. LV2's
+ *  patch:writable and patch:readable, which travel as messages and not
+ *  through a control port; the other formats have no such thing. */
+struct HostedProperty {
+  /** What its value is. The last three are HostedPropertyValue::text. */
+  enum class Type {
+    kBool,   ///< Off or on: 0 or 1.
+    kInt,    ///< A 32-bit whole number.
+    kLong,   ///< A 64-bit one; past 2^53 a double rounds it.
+    kFloat,  ///< A float.
+    kDouble, ///< A double.
+    kText,   ///< Text, in UTF-8.
+    kPath,   ///< The full path of a file, in UTF-8.
+    kUri     ///< A URI.
+  };
+  std::string uri;         ///< What the plugin knows it by, the same in every session.
+  std::string name;        ///< What to call it in front of a user.
+  std::string description; ///< What it does, where the plugin says.
+  Type type = Type::kFloat; ///< Which of the above.
+  bool readOnly = false;   ///< The plugin changes it, and nobody else.
+  bool hasMin = false;     ///< Is there a `minValue`?
+  bool hasMax = false;     ///< Is there a `maxValue`?
+  double minValue = 0.0;   ///< The lowest value of a number, if hasMin.
+  double maxValue = 0.0;   ///< The highest, if hasMax.
+};
+
+/** The value of a HostedProperty: `number` or `text`, by its type. */
+struct HostedPropertyValue {
+  double number = 0.0; ///< The value of a number, or 0 and 1 of a switch.
+  std::string text;    ///< The value of a text, a path or a URI.
+};
+
 /** One of a plugin's audio connections: its main input, a sidechain, a drum on
  *  an output of its own. See HostedPlugin::buses(). */
 struct HostedBus {
@@ -1091,6 +1125,44 @@ public:
    *  added, so a caller that only wants to know WHETHER anything moved does
    *  not have to diff a parameter list to find out. */
   virtual size_t drainParameterEdits(std::vector<ParamEdit>& out) = 0;
+
+  /** How many settings the plugin has that are not parameters: LV2's
+   *  patch:writable and patch:readable. 0 in the other formats, whose plugins
+   *  ask for a file in their own window or not at all. */
+  virtual int numProperties() const { return 0; }
+  /** The setting at `index`, which must be in range: it is not checked. The
+   *  list is the same for as long as the plugin is loaded. */
+  virtual const HostedProperty& property(int index) const {
+    static const HostedProperty none;
+    (void) index;
+    return none;
+  }
+  /** [main-thread] The value of setting `index`: what it was last set to here,
+   *  or what the plugin has said since, as of the last drainPropertyChanges().
+   *  0 and empty until either; a plugin is asked for them all by prepare(),
+   *  and answers from its first block. */
+  virtual HostedPropertyValue propertyValue(int index) const {
+    (void) index;
+    return HostedPropertyValue();
+  }
+  /** [main-thread] Set setting `index`. A number is held to its range. The
+   *  plugin has it at its next block, after any set before it, and
+   *  saveState() has it at once where the plugin keeps it under the same
+   *  name. False out of range, for a read-only one, a number that is not one,
+   *  text past 4000 bytes, or with more waiting than fits: then run a block. */
+  virtual bool setPropertyValue(int index, const HostedPropertyValue& value) {
+    (void) index;
+    (void) value;
+    return false;
+  }
+  /** [main-thread] The settings that changed other than by setPropertyValue()
+   *  -- by the plugin itself, in its window, by loadState() -- since the last
+   *  call: each index once, appended to `out`. Returns how many. Poll it
+   *  beside drainParameterEdits(). */
+  virtual size_t drainPropertyChanges(std::vector<int>& out) {
+    (void) out;
+    return 0;
+  }
 
   /** The plugin's own face, embedded in a window the CALLER owns.
    *
@@ -5796,6 +5868,7 @@ struct Lv2Port {
   bool isControl = false, isAudio = false, isAtom = false, isCv = false;
   bool isInput = false, isOutput = false;
   float defaultValue = 0.0f, minValue = 0.0f, maxValue = 1.0f;
+  size_t atomBytes = 0; // what rsz:minimumSize says an atom port needs
   /** The three as the bundle has them, and which it has. lv2:sampleRate makes
    *  the bounds fractions of the rate: "0 to 0.5" is up to Nyquist. */
   float statedDefault = 0.0f, statedMin = 0.0f, statedMax = 1.0f;
@@ -5829,6 +5902,7 @@ struct Lv2Port {
   // whether it names anything at all -- a port that says it carries patch
   // messages is not where MIDI goes.
   bool supportsMidi = false, declaresSupport = false;
+  bool supportsPatch = false; // patch:Message: the settings that are no port
   /** An atom port that takes time:Position, which is how the song's position
    *  reaches an LV2 plugin. It may well be the MIDI one. */
   bool supportsTime = false;
@@ -6023,6 +6097,8 @@ public:
     tail_.store(tail_.load(std::memory_order_relaxed) + kHeader + padded(size),
                 std::memory_order_release);
   }
+  /** Has the consumer taken all there is? */
+  bool empty() const { return tail_.load(std::memory_order_acquire) == head_.load(std::memory_order_acquire); }
   /** [consumer] Everything written so far, dropped. */
   void clear() { tail_.store(head_.load(std::memory_order_acquire), std::memory_order_release); }
 
@@ -6191,6 +6267,49 @@ public:
     const size_t added = edits_.size();
     out.insert(out.end(), edits_.begin(), edits_.end());
     edits_.clear();
+    return added;
+  }
+
+  int numProperties() const override { return (int) properties_.size(); }
+  const HostedProperty& property(int index) const override { return properties_[(size_t) index].info; }
+  HostedPropertyValue propertyValue(int index) const override {
+    return index >= 0 && index < numProperties() ? properties_[(size_t) index].value : HostedPropertyValue();
+  }
+  bool setPropertyValue(int index, const HostedPropertyValue& value) override {
+    if (index < 0 || index >= numProperties()) return false;
+    Property& p = properties_[(size_t) index];
+    if (p.info.readOnly) return false;
+    HostedPropertyValue v = value;
+    const bool isText = p.info.type >= HostedProperty::Type::kText;
+    if (isText) {
+      v.number = 0.0;
+      if (v.text.size() > 4000 || v.text.find('\0') != std::string::npos) return false;
+    } else {
+      v.text.clear();
+      if (!(v.number == v.number)) return false;
+      if (p.info.hasMin) v.number = (std::max)(v.number, p.info.minValue);
+      if (p.info.hasMax) v.number = (std::min)(v.number, p.info.maxValue);
+    }
+    std::vector<uint8_t> bytes;
+    atomBody(p, v, bytes);
+    // What was told before has all been heard: only what follows is waiting.
+    if (propertyIn_.empty())
+      for (Property& q : properties_) q.waiting = false;
+    if (!tellProperty(patch_.set, p.key, p.atomType, bytes)) return false;
+    readAtomBody(p.atomType, bytes.data(), bytes.size(), v); // as the plugin has it: a whole number is one
+    p.value = v;
+    p.waiting = true;
+    return true;
+  }
+  size_t drainPropertyChanges(std::vector<int>& out) override {
+    hearProperties();
+    size_t added = 0;
+    for (size_t i = 0; i < properties_.size(); ++i) {
+      if (!properties_[i].changed) continue;
+      properties_[i].changed = false;
+      out.push_back((int) i);
+      ++added;
+    }
     return added;
   }
 
@@ -6542,7 +6661,6 @@ private:
    *  for one left at its default. [main-thread] */
   std::vector<float> asked_;
   bool infoChanged_ = false;
-  size_t minAtomBytes_ = 0; // the most any port says it needs
 
   /** [audio-thread] What want() set, into the ports. */
   void takeWanted() {
@@ -6575,6 +6693,7 @@ private:
     for (const Lv2Port& p : ports_)
       if (p.index == (int) port && p.isAtom && p.isInput) atomInput = true;
     if (!atomInput) return;
+    hearPatch(atom); // a file chosen in the plugin's own window
     if (!fromUi_.push(port, buffer, (uint32_t) (sizeof(LV2_Atom) + atom->size)))
       droppedFromUi_.fetch_add(1, std::memory_order_relaxed);
   }
@@ -6586,25 +6705,29 @@ private:
    *  with it, so nothing overtakes; one no buffer could hold is dropped and
    *  counted. */
   void deliverFromUi() {
-    if (!uiRings_.load(std::memory_order_acquire)) return; // no interface opened yet
+    if (uiRings_.load(std::memory_order_acquire)) deliverAtoms(fromUi_); // an interface was opened
+    if (!properties_.empty()) deliverAtoms(propertyIn_);
+  }
+  void deliverAtoms(detail::AtomRing& from) {
     uint32_t port = 0, size = 0;
-    while (fromUi_.peek(port, size)) {
+    while (from.peek(port, size)) {
       uint8_t* buffer = nullptr;
       for (const AtomSlot& slot : atomSlots_)
         if (slot.input && slot.port == (int) port) buffer = atomStorage_.data() + slot.offset;
       // The frame number, then the atom as written, padded to 8.
       const uint64_t need = sizeof(int64_t) + (((uint64_t) size + 7u) & ~(uint64_t) 7u);
-      if (!buffer || sizeof(LV2_Atom_Sequence) + need > atomBytes_) {
-        fromUi_.skip();
+      const size_t room = buffer ? atomRoom(buffer) : 0;
+      if (sizeof(LV2_Atom_Sequence) + need > room) {
+        from.skip();
         droppedFromUi_.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
       auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(buffer);
-      if (sizeof(LV2_Atom) + seq->atom.size + need > atomBytes_) break;
+      if (sizeof(LV2_Atom) + seq->atom.size + need > room) break;
       auto* ev = reinterpret_cast<LV2_Atom_Event*>(reinterpret_cast<uint8_t*>(&seq->body) +
                                                    seq->atom.size);
       ev->time.frames = 0;
-      fromUi_.take(&ev->body);
+      from.take(&ev->body);
       seq->atom.size += (uint32_t) need;
     }
   }
@@ -6619,7 +6742,7 @@ private:
   template <typename Fn>
   void forEachOutputEvent(const uint8_t* buffer, Fn&& fn) const {
     const auto* seq = reinterpret_cast<const LV2_Atom_Sequence*>(buffer);
-    const uint64_t capacity = atomBytes_ - sizeof(LV2_Atom);
+    const uint64_t capacity = atomRoom(buffer) - sizeof(LV2_Atom);
     if (seq->atom.type != uridSequence_ || seq->atom.size > capacity) return;
     const uint64_t size = seq->atom.size;
     const uint8_t* base = reinterpret_cast<const uint8_t*>(&seq->body);
@@ -6643,6 +6766,260 @@ private:
         if (ev->body.type != time_.object || ev->body.size < sizeof(object)) return;
         std::memcpy(&object, reinterpret_cast<const uint8_t*>(ev) + sizeof(LV2_Atom_Event), sizeof(object));
         if (object.otype == uridStateChanged_) stateDirty_.store(true, std::memory_order_release);
+      });
+    }
+  }
+
+  // ── The settings that are no port (HostedProperty) ─────────────────────
+
+  struct Property {
+    HostedProperty info;
+    LV2_URID key = 0, atomType = 0;
+    HostedPropertyValue value;
+    bool waiting = false; // set, and maybe not heard yet
+    bool changed = false; // for drainPropertyChanges()
+  };
+  /** The URIDs of the messages, mapped at load. */
+  struct PatchUrids {
+    LV2_URID object = 0, get = 0, put = 0, set = 0, property = 0, value = 0, body = 0;
+    LV2_URID urid = 0, uri = 0, path = 0, string = 0;
+    LV2_URID boolean = 0, integer = 0, longer = 0, single = 0, twice = 0;
+  };
+  std::vector<Property> properties_; // the list is made at load, the values are the main thread's
+  PatchUrids patch_;
+  int patchPort_ = -1;
+  /** Messages to the plugin and from it, each with one end on the audio
+   *  thread. Made at load, for a plugin that has settings. */
+  detail::AtomRing propertyIn_, propertyOut_;
+  /** An answer found no room: they are all asked for again. */
+  std::atomic<bool> propertyMissed_{false};
+  std::vector<uint64_t> propertyScratch_; // of whole words: an atom is aligned to 8
+
+  /** [main-thread, at load] What the bundle says of its settings. */
+  void readProperties(const detail::TripleIndex& index) {
+    const std::string lv2 = "http://lv2plug.in/ns/lv2core#", patch = "http://lv2plug.in/ns/ext/patch#";
+    const std::string rdfs = "http://www.w3.org/2000/01/rdf-schema#", atom = LV2_ATOM_PREFIX;
+    // The port they travel by: one that says it takes them, the plugin's
+    // control port before another; else that port, if it says nothing.
+    int control = -1, any = -1;
+    for (const Lv2Port& p : ports_) {
+      if (!p.isAtom || !p.isInput || (p.declaresSupport && !p.supportsPatch)) continue;
+      if (p.designation == lv2 + "control" && (control < 0 || p.supportsPatch)) control = p.index;
+      if (p.supportsPatch && any < 0) any = p.index;
+    }
+    patchPort_ = control >= 0 ? control : any;
+    if (patchPort_ < 0) return;
+    using Type = HostedProperty::Type;
+    const struct {
+      const char* range;
+      Type type;
+    } kinds[] = {{"Bool", Type::kBool},     {"Int", Type::kInt},     {"Long", Type::kLong},
+                 {"Float", Type::kFloat},   {"Double", Type::kDouble}, {"String", Type::kText},
+                 {"Path", Type::kPath},     {"URI", Type::kUri},     {"URID", Type::kUri}};
+    std::set<std::string> seen;
+    for (const bool writable : {true, false}) {
+      for (const std::string& uri : index.objects(desc_.id, patch + (writable ? "writable" : "readable"))) {
+        if (!seen.insert(uri).second) continue; // writable first: one in both lists can be set
+        Property p;
+        std::string kind;
+        for (const std::string& range : index.objects(uri, rdfs + "range"))
+          for (const auto& k : kinds)
+            if (kind.empty() && range == atom + k.range) {
+              kind = range;
+              p.info.type = k.type;
+            }
+        if (kind.empty()) {
+          // LV2's own list of parameters is not in the bundle, and is of
+          // floats but for a few. Any other type is one nobody here can write.
+          if (uri.rfind("http://lv2plug.in/ns/ext/parameters#", 0) != 0) continue;
+          kind = LV2_ATOM__Float;
+        }
+        p.info.uri = uri;
+        p.info.name = index.object(uri, rdfs + "label");
+        if (p.info.name.empty()) p.info.name = index.object(uri, lv2 + "name");
+        if (p.info.name.empty()) p.info.name = uri.substr(uri.find_last_of("#/:") + 1);
+        p.info.description = index.object(uri, rdfs + "comment");
+        p.info.readOnly = !writable;
+        const std::string low = index.object(uri, lv2 + "minimum"), high = index.object(uri, lv2 + "maximum");
+        const auto bound = [](const std::string& text, double* to) {
+          return !text.empty() && numtext::parse(text.c_str(), text.size(), to) == text.size() && std::isfinite(*to);
+        };
+        p.info.hasMin = bound(low, &p.info.minValue);
+        p.info.hasMax = bound(high, &p.info.maxValue);
+        if (p.info.hasMin && p.info.hasMax && p.info.minValue > p.info.maxValue)
+          p.info.hasMin = p.info.hasMax = false;
+        p.key = mapUri(this, uri.c_str());
+        p.atomType = mapUri(this, kind.c_str());
+        properties_.push_back(std::move(p));
+      }
+    }
+    if (properties_.empty()) return;
+    patch_.object = mapUri(this, LV2_ATOM__Object);
+    patch_.get = mapUri(this, (patch + "Get").c_str());
+    patch_.put = mapUri(this, (patch + "Put").c_str());
+    patch_.set = mapUri(this, (patch + "Set").c_str());
+    patch_.property = mapUri(this, (patch + "property").c_str());
+    patch_.value = mapUri(this, (patch + "value").c_str());
+    patch_.body = mapUri(this, (patch + "body").c_str());
+    patch_.urid = mapUri(this, LV2_ATOM__URID);
+    patch_.uri = mapUri(this, LV2_ATOM__URI);
+    patch_.path = mapUri(this, LV2_ATOM__Path);
+    patch_.string = mapUri(this, LV2_ATOM__String);
+    patch_.boolean = mapUri(this, LV2_ATOM__Bool);
+    patch_.integer = mapUri(this, LV2_ATOM__Int);
+    patch_.longer = mapUri(this, LV2_ATOM__Long);
+    patch_.single = mapUri(this, LV2_ATOM__Float);
+    patch_.twice = mapUri(this, LV2_ATOM__Double);
+    propertyIn_.allocate((size_t) 1 << 16);
+    propertyOut_.allocate((size_t) 1 << 16);
+  }
+
+  /** A value as the body of the atom the plugin declared, and back. */
+  void atomBody(const Property& p, const HostedPropertyValue& v, std::vector<uint8_t>& out) {
+    const auto put = [&out](const auto& x) {
+      const auto* at = reinterpret_cast<const uint8_t*>(&x);
+      out.assign(at, at + sizeof(x));
+    };
+    const auto whole = [&v](double limit) { return (std::max)(-limit, (std::min)(limit, std::nearbyint(v.number))); };
+    switch (p.info.type) {
+      case HostedProperty::Type::kBool: put((int32_t) (v.number != 0.0)); break;
+      case HostedProperty::Type::kInt: put((int32_t) whole(2147483647.0)); break;
+      case HostedProperty::Type::kLong: put((int64_t) whole(9007199254740992.0)); break;
+      case HostedProperty::Type::kFloat: put((float) v.number); break;
+      case HostedProperty::Type::kDouble: put(v.number); break;
+      default:
+        if (p.atomType == patch_.urid) {
+          put(mapUri(this, v.text.c_str()));
+        } else {
+          out.assign(v.text.begin(), v.text.end());
+          out.push_back(0); // its size counts the end of the string
+        }
+    }
+  }
+  bool readAtomBody(LV2_URID type, const void* data, size_t size, HostedPropertyValue& v) const {
+    HostedPropertyValue read;
+    const auto number = [&](auto x) {
+      if (size < sizeof(x)) return false;
+      std::memcpy(&x, data, sizeof(x));
+      read.number = (double) x;
+      return read.number == read.number;
+    };
+    bool ok = false;
+    if (type == patch_.boolean || type == patch_.integer) ok = number(int32_t());
+    else if (type == patch_.longer) ok = number(int64_t());
+    else if (type == patch_.single) ok = number(float());
+    else if (type == patch_.twice) ok = number(double());
+    else if (type == patch_.urid) {
+      uint32_t id = 0;
+      if (size >= sizeof(id)) {
+        std::memcpy(&id, data, sizeof(id));
+        read.text = uriFor(id);
+        ok = !read.text.empty();
+      }
+    } else if (type == patch_.string || type == patch_.path || type == patch_.uri) {
+      const char* text = static_cast<const char*>(data);
+      size_t length = 0;
+      while (length < size && text[length] != '\0') ++length;
+      if (length > 0) read.text.assign(text, length);
+      ok = true;
+    }
+    if (ok) v = std::move(read);
+    return ok;
+  }
+
+  /** [main-thread] A patch:Set of `key`, or with no key a patch:Get of all
+   *  there is, into the queue for the next block. */
+  bool tellProperty(LV2_URID kind, LV2_URID key, LV2_URID type, const std::vector<uint8_t>& value) {
+    const auto words = [](size_t bytes) { return (bytes + 7u) / 8u; };
+    LV2_Atom_Object message{};
+    LV2_Atom_Property_Body which{}, what{};
+    message.atom.type = patch_.object;
+    message.body.otype = kind;
+    which.key = patch_.property;
+    which.value.size = sizeof(LV2_URID);
+    which.value.type = patch_.urid;
+    what.key = patch_.value;
+    what.value.size = (uint32_t) value.size();
+    what.value.type = type;
+    size_t total = sizeof(message);
+    if (key) total += sizeof(which) + 8 + sizeof(what) + words(value.size()) * 8;
+    std::vector<uint64_t> bytes(words(total), 0);
+    message.atom.size = (uint32_t) (total - sizeof(LV2_Atom));
+    auto* at = reinterpret_cast<uint8_t*>(bytes.data());
+    std::memcpy(at, &message, sizeof(message));
+    if (key) {
+      at += sizeof(message);
+      std::memcpy(at, &which, sizeof(which));
+      std::memcpy(at + sizeof(which), &key, sizeof(key));
+      at += sizeof(which) + 8;
+      std::memcpy(at, &what, sizeof(what));
+      if (!value.empty()) std::memcpy(at + sizeof(what), value.data(), value.size());
+    }
+    return propertyIn_.push((uint32_t) patchPort_, bytes.data(), (uint32_t) total);
+  }
+  void askProperties() {
+    if (!properties_.empty()) tellProperty(patch_.get, 0, 0, {});
+  }
+
+  /** [main-thread] The plugin's word, or its window's, on one of them. */
+  void noteProperty(LV2_URID key, LV2_URID type, size_t size, const void* data) {
+    for (Property& p : properties_) {
+      if (p.key != key) continue;
+      HostedPropertyValue v;
+      if (!readAtomBody(type, data, size, v)) return;
+      const bool isText = p.info.type >= HostedProperty::Type::kText;
+      if (isText ? v.text == p.value.text : v.number == p.value.number) return;
+      p.value = std::move(v);
+      p.changed = true;
+      return;
+    }
+  }
+  /** [main-thread] A patch:Set or a patch:Put, whole and aligned to 8. */
+  void hearPatch(const LV2_Atom* atom) {
+    if (properties_.empty() || atom->type != patch_.object || atom->size < sizeof(LV2_Atom_Object_Body)) return;
+    const LV2_URID kind = reinterpret_cast<const LV2_Atom_Object*>(atom)->body.otype;
+    if (kind == patch_.set) {
+      LV2_URID key = 0;
+      const LV2_Atom* value = nullptr;
+      ::sonore::lv2::forEachAtomProperty(atom, [&](const LV2_Atom_Property_Body* p) {
+        if (p->key == patch_.property && p->value.type == patch_.urid && p->value.size >= sizeof(key))
+          std::memcpy(&key, p + 1, sizeof(key));
+        if (p->key == patch_.value) value = &p->value;
+      });
+      if (key && value) noteProperty(key, value->type, value->size, value + 1);
+    } else if (kind == patch_.put) {
+      ::sonore::lv2::forEachAtomProperty(atom, [&](const LV2_Atom_Property_Body* p) {
+        if (p->key != patch_.body || p->value.type != patch_.object) return;
+        ::sonore::lv2::forEachAtomProperty(&p->value, [&](const LV2_Atom_Property_Body* q) {
+          noteProperty(q->key, q->value.type, q->value.size, q + 1);
+        });
+      });
+    }
+  }
+  /** [main-thread] All the plugin has said by now. */
+  void hearProperties() {
+    if (properties_.empty()) return;
+    uint32_t port = 0, size = 0;
+    while (propertyOut_.peek(port, size)) {
+      propertyScratch_.resize((std::max)(propertyScratch_.size(), ((size_t) size + 7u) / 8u));
+      propertyOut_.take(propertyScratch_.data());
+      if (size >= sizeof(LV2_Atom)) hearPatch(reinterpret_cast<const LV2_Atom*>(propertyScratch_.data()));
+    }
+    if (propertyMissed_.exchange(false, std::memory_order_acq_rel)) askProperties();
+  }
+  /** [audio-thread] After run(): what the plugin said of its settings, on any
+   *  atom output, kept for the main thread. */
+  void keepProperties() {
+    if (properties_.empty()) return;
+    for (const AtomSlot& slot : atomSlots_) {
+      if (slot.input) continue;
+      forEachOutputEvent(atomStorage_.data() + slot.offset, [&](const LV2_Atom_Event* ev) {
+        LV2_Atom_Object_Body object;
+        if (ev->body.type != patch_.object || ev->body.size < sizeof(object)) return;
+        std::memcpy(&object, reinterpret_cast<const uint8_t*>(ev) + sizeof(LV2_Atom_Event), sizeof(object));
+        if (object.otype != patch_.set && object.otype != patch_.put) return;
+        if (!propertyOut_.push((uint32_t) slot.port, &ev->body, (uint32_t) (sizeof(LV2_Atom) + ev->body.size)))
+          propertyMissed_.store(true, std::memory_order_release);
       });
     }
   }
@@ -6828,8 +7205,14 @@ private:
   struct AtomSlot {
     int port;
     bool input;
-    size_t offset;
+    size_t offset, bytes;
   };
+  /** How long the buffer at `buffer` is: one of the slots'. */
+  size_t atomRoom(const uint8_t* buffer) const {
+    for (const AtomSlot& slot : atomSlots_)
+      if (atomStorage_.data() + slot.offset == buffer) return slot.bytes;
+    return 0;
+  }
   std::vector<AtomSlot> atomSlots_;
   std::vector<uint8_t> atomStorage_;
   size_t atomBytes_ = 0;
@@ -6899,7 +7282,7 @@ private:
       auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(atomStorage_.data() + slot.offset);
       seq->atom.type = slot.input ? uridSequence_ : uridChunk_;
       seq->atom.size = slot.input ? (uint32_t) sizeof(LV2_Atom_Sequence_Body)
-                                  : (uint32_t) (atomBytes_ - sizeof(LV2_Atom));
+                                  : (uint32_t) (slot.bytes - sizeof(LV2_Atom));
       seq->body.unit = 0;
       seq->body.pad = 0;
     }
@@ -7088,7 +7471,8 @@ private:
    * however long a plugin's restore() takes. This waits for at most the
    * block or the job under way.
    */
-  void restoreAlone(const LV2_State_Interface* state, std::vector<StateProperty>* properties) {
+  void restoreAlone(const LV2_State_Interface* state, std::vector<StateProperty>* properties,
+                    bool overSettings = false) {
     // Announced first, so neither the worker nor the audio thread takes
     // its turn again: each had only to come straight back to win every
     // race, and an audio thread that never pauses -- an offline render --
@@ -7101,6 +7485,7 @@ private:
       expected = kGateFree;
       std::this_thread::yield();
     }
+    if (overSettings) propertyIn_.clear(); // set before the session was: it has the last word
     const LV2_Feature* const none[] = {nullptr};
     state->restore(handle_, retrieveProperty, properties, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE,
                    none);
@@ -7174,8 +7559,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // Sized here, before the instance: options:options states it.
   const size_t atomBytes = sizeof(LV2_Atom_Sequence) +
                            (size_t) MidiBuffer::kMaxEvents * (sizeof(LV2_Atom_Event) + 8);
-  // And what a port says it needs, where that is more (rsz:minimumSize).
-  atomBytes_ = (std::max)({atomBytes, (size_t) 8192, minAtomBytes_}); // a multiple of 8: each slot stays aligned
+  atomBytes_ = (std::max)(atomBytes, (size_t) 8192); // a multiple of 8: each slot stays aligned
 
   // The rest of what a plugin may need before it exists. A plugin built with
   // the DPF framework refused to instantiate without options:options, and
@@ -7272,10 +7656,16 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   }
   // atomBytes_ was sized before the instance, for options:options.
   atomSlots_.clear();
-  for (const Lv2Port& p : ports_)
-    if (p.isAtom && (p.isInput || p.isOutput))
-      atomSlots_.push_back({p.index, p.isInput, atomSlots_.size() * atomBytes_});
-  atomStorage_.assign(atomSlots_.size() * atomBytes_, 0);
+  // More for a port that says it needs more (rsz:minimumSize), and for that
+  // one alone: a notify port asks for 64 KB, and the notes go by another.
+  size_t atomsEnd = 0;
+  for (const Lv2Port& p : ports_) {
+    if (!p.isAtom || !(p.isInput || p.isOutput)) continue;
+    const size_t bytes = (std::max)(atomBytes_, p.atomBytes);
+    atomSlots_.push_back({p.index, p.isInput, atomsEnd, bytes});
+    atomsEnd += bytes;
+  }
+  atomStorage_.assign(atomsEnd, 0);
   auto atomBuffer = [&](int port) -> uint8_t* {
     for (const AtomSlot& slot : atomSlots_)
       if (slot.port == port) return atomStorage_.data() + slot.offset;
@@ -7347,6 +7737,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // Restored before activate(): restore() is in the instantiation class, and
   // a plugin may size what it activates from what it holds.
   if (!carried.empty() && state && state->restore) restoreAlone(state, &carried);
+  askProperties(); // after what was set before this, which it still has to hear
 
   if (descriptor_->activate) descriptor_->activate(handle_);
   active_ = true;
@@ -7442,7 +7833,7 @@ inline void Lv2Plugin::sendTransport(const TransportInfo& t) {
 
   auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(timeIn_);
   const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + size;
-  if (sizeof(LV2_Atom) + seq->atom.size + need > atomBytes_) return;
+  if (sizeof(LV2_Atom) + seq->atom.size + need > atomRoom(timeIn_)) return;
   auto* ev = reinterpret_cast<LV2_Atom_Event*>(reinterpret_cast<uint8_t*>(&seq->body) +
                                                seq->atom.size);
   ev->time.frames = 0;
@@ -7504,6 +7895,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   if (midiIn_) {
     auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(midiIn_);
     if (midi) {
+      const size_t room = atomRoom(midiIn_);
       const LV2_URID midiEvent = uridMidiEvent_;
       uint8_t* base = reinterpret_cast<uint8_t*>(&seq->body);
       // Inside the frames run() is given, as the CLAP side keeps them: a
@@ -7514,7 +7906,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
         const uint32_t need = (uint32_t) (sizeof(LV2_Atom_Event) + 8u);
         // Summed on the left, so an atom buffer shorter than a header can
         // never underflow the subtraction into a bound that admits anything.
-        if (sizeof(LV2_Atom) + seq->atom.size + need > atomBytes_) break;
+        if (sizeof(LV2_Atom) + seq->atom.size + need > room) break;
         auto* ev = reinterpret_cast<LV2_Atom_Event*>(base + seq->atom.size);
         const int at = entry.samplePosition;
         ev->time.frames = at < 0 ? 0 : (at > last ? last : at);
@@ -7547,6 +7939,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     });
   }
   hearStateChanged();
+  keepProperties();
   forwardToUi();
 
   // Back from the plugin's outputs, and a channel past its last one repeats
@@ -7634,6 +8027,21 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
                 features);
   } else if (!handle_) {
     properties = heldState_; // loaded, not yet given to an instance
+  }
+  // A setting on its way to the plugin, which knows only the one before. LV2
+  // has a plugin keep each under the name it is set by.
+  if (!propertyIn_.empty()) {
+    for (const Property& p : properties_) {
+      if (!p.waiting) continue;
+      StateProperty now;
+      now.key = p.key;
+      now.type = p.atomType;
+      const_cast<Lv2Plugin*>(this)->atomBody(p, p.value, now.value);
+      const auto kept = std::find_if(properties.begin(), properties.end(),
+                                     [&](const StateProperty& s) { return s.key == p.key; });
+      if (kept != properties.end()) *kept = std::move(now);
+      else if (!handle_) properties.push_back(std::move(now));
+    }
   }
 
   detail::appendU32(out, (uint32_t) properties.size());
@@ -7766,16 +8174,21 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     sp.value.assign(data + p.at, data + p.at + p.length);
     restored.push_back(std::move(sp));
   }
+  // Shown at once, also by a plugin that is not running to be asked.
+  hearProperties();
+  for (const StateProperty& sp : restored) noteProperty(sp.key, sp.type, sp.value.size(), sp.value.data());
 
   const LV2_State_Interface* state = stateInterface();
   if (!handle_) {
     // No instance until prepare(), which restores this into the one it makes.
     heldState_ = std::move(restored);
+    propertyIn_.clear();
     return true;
   }
   heldState_.clear();
   // With the instance to itself: the audio thread may be running it.
-  if (state && state->restore) restoreAlone(state, &restored);
+  if (state && state->restore) restoreAlone(state, &restored, /*overSettings=*/true);
+  askProperties();
   return true;
 }
 
@@ -7975,7 +8388,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       const double wants = numtext::parseOr(
           allIndex.object(portNode, "http://lv2plug.in/ns/ext/resize-port#minimumSize"), 0.0);
       if (wants > 0.0 && wants <= 16777216.0)
-        hosted->minAtomBytes_ = (std::max)(hosted->minAtomBytes_, ((size_t) wants + 7) & ~(size_t) 7);
+        p.atomBytes = ((size_t) wants + 7) & ~(size_t) 7;
     }
     p.designation = allIndex.object(portNode, lv2 + "designation");
     p.group = allIndex.object(portNode, groups + "group");
@@ -7994,6 +8407,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     for (const std::string& kind : allIndex.objects(portNode, atom + "supports")) {
       p.declaresSupport = true;
       if (kind == LV2_MIDI__MidiEvent) p.supportsMidi = true;
+      if (kind == "http://lv2plug.in/ns/ext/patch#Message") p.supportsPatch = true;
       if (kind == SONORE_HOST_LV2_TIME "Position") p.supportsTime = true;
     }
     if (p.index > highest) highest = p.index;
@@ -8103,6 +8517,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     hosted->params_.push_back(hp);
   }
   hosted->paramIndex_.build(hosted->params_);
+  hosted->readProperties(allIndex);
 
   // Which atom port MIDI goes in and comes out of: the one that says it
   // carries midi:MidiEvent, else the first that says nothing of what it

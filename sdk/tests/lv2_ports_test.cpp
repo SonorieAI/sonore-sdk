@@ -1089,6 +1089,159 @@ static void checkRanges(const std::string& fixtureBundle) {
   sonore::host::setPluginLog(nullptr);
 }
 
+/** The settings that are no port: patch:writable and patch:readable. */
+static void checkSettings(const std::string& fixtureBundle) {
+  std::printf("── LV2 settings that are not ports ──\n");
+  const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-settings", R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix patch: <http://lv2plug.in/ns/ext/patch#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix s: <urn:sonore:test:lv2-settings#> .
+s:sample a lv2:Parameter ; rdfs:label "Sample" ; rdfs:comment "The file it plays" ; rdfs:range atom:Path .
+s:depth a lv2:Parameter ; rdfs:label "Depth" ; rdfs:range atom:Float ; lv2:minimum 0.0 ; lv2:maximum 1.0 .
+s:blocks a lv2:Parameter ; rdfs:range atom:Int .
+s:shape a lv2:Parameter ; rdfs:label "Shape" ; rdfs:range atom:Vector .
+<urn:sonore:test:lv2-settings> a lv2:Plugin ;
+  doap:name "Sonore LV2 Settings Fixture" ;
+  lv2:binary <BINARY> ;
+  patch:writable s:sample , s:depth , s:shape ;
+  patch:readable s:sample , s:blocks ;
+  lv2:port [ a lv2:InputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; atom:supports patch:Message ;
+             lv2:designation lv2:control ; lv2:index 0 ; lv2:symbol "in" ; lv2:name "In" ] ,
+    [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; atom:supports patch:Message ;
+      lv2:designation lv2:control ; lv2:index 1 ; lv2:symbol "out" ; lv2:name "Out" ] .
+)TTL");
+  using Type = sonore::host::HostedProperty::Type;
+  using Value = sonore::host::HostedPropertyValue;
+  char line[300];
+  std::vector<float> l(64, 0.0f), r(64, 0.0f);
+  float* ch[2] = {l.data(), r.data()};
+  sonore::AudioBlock<float> io(ch, 2, 64);
+  const auto load = [&] {
+    const auto found = sonore::host::describeFile(bundle);
+    return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  };
+  const auto file = [](const char* path) {
+    Value v;
+    v.text = path;
+    return v;
+  };
+  const auto number = [](double x) {
+    Value v;
+    v.number = x;
+    return v;
+  };
+  setVar("SONORE_LV2_SETTINGS_FILE", "");
+  clearVar("SONORE_LV2_SETTINGS_PICK");
+  {
+    auto plugin = load();
+    const int count = plugin ? plugin->numProperties() : -1;
+    std::snprintf(line, sizeof(line), "three settings of a type a host can show, of four (%d)", count);
+    check(count == 3, line);
+    if (count != 3) {
+      removeBundle(bundle);
+      return;
+    }
+    const auto &sample = plugin->property(0), &depth = plugin->property(1), &blocks = plugin->property(2);
+    check(sample.name == "Sample" && sample.type == Type::kPath && !sample.readOnly &&
+              sample.description == "The file it plays" && sample.uri == "urn:sonore:test:lv2-settings#sample",
+          "a file: its name, what it is for, and that it can be set");
+    check(depth.type == Type::kFloat && depth.hasMin && depth.hasMax && depth.maxValue == 1.0 &&
+              blocks.type == Type::kInt && blocks.readOnly && blocks.name == "blocks",
+          "a number with its range, and one only the plugin changes");
+
+    plugin->prepare(48000.0, 64, 2);
+    plugin->process(io, nullptr);
+    std::vector<int> changed;
+    plugin->drainPropertyChanges(changed);
+    std::snprintf(line, sizeof(line), "asked by prepare(), it says what they are: depth %.2f, %.0f block",
+                  plugin->propertyValue(1).number, plugin->propertyValue(2).number);
+    check(changed == std::vector<int>({1, 2}) && plugin->propertyValue(1).number == 0.25 &&
+              plugin->propertyValue(2).number == 1.0,
+          line);
+
+    const char* path = "/samples/caf\xc3\xa9 one.wav";
+    const bool set = plugin->setPropertyValue(0, file(path)) && plugin->setPropertyValue(1, number(7.0));
+    std::vector<uint8_t> early;
+    plugin->saveState(early);
+    plugin->process(io, nullptr);
+    changed.clear();
+    const size_t mine = plugin->drainPropertyChanges(changed);
+    std::snprintf(line, sizeof(line), "a file set is the plugin's at the next block (%s), and no news",
+                  var("SONORE_LV2_SETTINGS_FILE").c_str());
+    check(set && var("SONORE_LV2_SETTINGS_FILE") == path && mine == 0, line);
+    check(plugin->propertyValue(1).number == 1.0, "a number past its range is held to it");
+    check(!plugin->setPropertyValue(2, number(3.0)) && !plugin->setPropertyValue(3, number(3.0)) &&
+              !plugin->setPropertyValue(1, number(std::nan(""))) &&
+              !plugin->setPropertyValue(0, file(std::string(5000, 'x').c_str())),
+          "refused: a read-only one, one there is not, a number that is none, a path past 4000 bytes");
+
+    setVar("SONORE_LV2_SETTINGS_PICK", "1");
+    plugin->process(io, nullptr);
+    changed.clear();
+    plugin->drainPropertyChanges(changed);
+    check(changed == std::vector<int>({0}) && plugin->propertyValue(0).text == "/picked/in the window.wav",
+          "one the plugin changes itself is heard, once");
+
+    // Prepared again, which is a new instance, with one more set just before.
+    plugin->setPropertyValue(1, number(0.5));
+    plugin->prepare(96000.0, 64, 2);
+    plugin->process(io, nullptr);
+    changed.clear();
+    plugin->drainPropertyChanges(changed);
+    check(plugin->propertyValue(0).text == "/picked/in the window.wav" && plugin->propertyValue(1).number == 0.5,
+          "both survive a prepare() at another rate");
+
+    // The session saved between setting the file and the block that took it.
+    plugin->setPropertyValue(0, file("/overruled.wav"));
+    const bool loaded = plugin->loadState(early.data(), early.size());
+    const std::string shown = plugin->propertyValue(0).text;
+    plugin->process(io, nullptr);
+    plugin->process(io, nullptr);
+    changed.clear();
+    plugin->drainPropertyChanges(changed);
+    std::snprintf(line, sizeof(line), "a session saved before the block that took the file has it (%s)",
+                  shown.c_str());
+    check(loaded && shown == path && plugin->propertyValue(0).text == path && plugin->propertyValue(1).number == 1.0,
+          line);
+
+    auto again = load();
+    changed.clear();
+    const bool held = again && again->loadState(early.data(), early.size());
+    const size_t news = again ? again->drainPropertyChanges(changed) : 0;
+    const std::string before = again ? again->propertyValue(0).text : std::string();
+    if (again) {
+      again->setPropertyValue(1, number(0.75));
+      again->prepare(48000.0, 64, 2);
+      again->process(io, nullptr);
+      changed.clear();
+      again->drainPropertyChanges(changed);
+    }
+    check(held && news == 2 && before == path && again->propertyValue(0).text == path &&
+              again->propertyValue(1).number == 0.75,
+          "loaded before prepare(), it shows at once, and a change after it holds");
+
+    // Nobody takes the news for a long while: the queue fills, and then the
+    // plugin is asked again.
+    if (again) {
+      for (int i = 0; i < 2000; ++i) {
+        setVar("SONORE_LV2_SETTINGS_PICK", "1");
+        again->process(io, nullptr);
+      }
+      again->setPropertyValue(0, file("/last.wav"));
+      again->process(io, nullptr);
+      changed.clear();
+      again->drainPropertyChanges(changed);
+      again->process(io, nullptr);
+      again->drainPropertyChanges(changed);
+      check(again->propertyValue(0).text == "/last.wav", "news that found no room is asked for again");
+    }
+  }
+  removeBundle(bundle);
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -1184,6 +1337,7 @@ int main(int argc, char** argv) {
 
   checkStateAcrossVersions(argv[1]);
   checkRanges(argv[1]);
+  checkSettings(argv[1]);
   checkAtomOutput(argv[1]);
   checkPortIndices(argv[1]);
   checkEditorHearsOutputs(argv[1]);

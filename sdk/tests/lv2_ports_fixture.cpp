@@ -791,6 +791,160 @@ const LV2_Descriptor kStateDescriptor = {
     deactivateState, cleanupState, stateExtension,
 };
 
+// ── urn:sonore:test:lv2-settings ────────────────────────────────────────────
+//
+// A plugin with settings that are no port, as a sampler has: a path, a number
+// and a counter it moves itself, by patch:Set and patch:Get on port 0 and
+// patch:Put on port 1. It answers a Get with all of them, keeps the path and
+// the number in its state, and with SONORE_LV2_SETTINGS_PICK set takes a path
+// of its own choosing at the next block and says so with a patch:Set.
+
+struct Settings {
+  const LV2_Atom_Sequence* in = nullptr;
+  LV2_Atom_Sequence* out = nullptr;
+  LV2_URID object, sequence, get, put, set, property, value, body, urid, path, single, integer;
+  LV2_URID sample, depth, blocks;
+  char file[4100] = {0};
+  float level = 0.25f;
+  int32_t count = 0;
+};
+
+LV2_Handle instantiateSettings(const LV2_Descriptor*, double, const char*, const LV2_Feature* const* features) {
+  const LV2_URID_Map* map = findMap(features);
+  if (!map) return nullptr;
+  auto* s = new Settings();
+  const auto id = [map](const char* uri) { return map->map(map->handle, uri); };
+  s->object = id(LV2_ATOM__Object);
+  s->sequence = id(LV2_ATOM__Sequence);
+  s->urid = id(LV2_ATOM__URID);
+  s->path = id(LV2_ATOM__Path);
+  s->single = id(LV2_ATOM__Float);
+  s->integer = id(LV2_ATOM__Int);
+  s->get = id("http://lv2plug.in/ns/ext/patch#Get");
+  s->put = id("http://lv2plug.in/ns/ext/patch#Put");
+  s->set = id("http://lv2plug.in/ns/ext/patch#Set");
+  s->property = id("http://lv2plug.in/ns/ext/patch#property");
+  s->value = id("http://lv2plug.in/ns/ext/patch#value");
+  s->body = id("http://lv2plug.in/ns/ext/patch#body");
+  s->sample = id("urn:sonore:test:lv2-settings#sample");
+  s->depth = id("urn:sonore:test:lv2-settings#depth");
+  s->blocks = id("urn:sonore:test:lv2-settings#blocks");
+  return s;
+}
+
+void connectSettings(LV2_Handle h, uint32_t port, void* data) {
+  auto* s = static_cast<Settings*>(h);
+  if (port == 0) s->in = static_cast<const LV2_Atom_Sequence*>(data);
+  if (port == 1) s->out = static_cast<LV2_Atom_Sequence*>(data);
+}
+
+/** One property of an object, padded to 8, at `at`. */
+uint8_t* putProperty(uint8_t* at, LV2_URID key, LV2_URID type, const void* data, uint32_t size) {
+  LV2_Atom_Property_Body p{};
+  p.key = key;
+  p.value.size = size;
+  p.value.type = type;
+  std::memcpy(at, &p, sizeof(p));
+  std::memset(at + sizeof(p), 0, (size + 7u) & ~7u);
+  std::memcpy(at + sizeof(p), data, size);
+  return at + sizeof(p) + ((size + 7u) & ~7u);
+}
+
+void runSettings(LV2_Handle h, uint32_t) {
+  auto* s = static_cast<Settings*>(h);
+  bool asked = false, said = false;
+  const auto* body = reinterpret_cast<const uint8_t*>(&s->in->body);
+  for (uint32_t at = sizeof(LV2_Atom_Sequence_Body); at + sizeof(LV2_Atom_Event) <= s->in->atom.size;) {
+    const auto* ev = reinterpret_cast<const LV2_Atom_Event*>(body + at);
+    at += (uint32_t) sizeof(LV2_Atom_Event) + ((ev->body.size + 7u) & ~7u);
+    if (ev->body.type != s->object) continue;
+    const auto* object = reinterpret_cast<const uint8_t*>(ev + 1);
+    const LV2_URID kind = reinterpret_cast<const LV2_Atom_Object_Body*>(object)->otype;
+    if (kind == s->get) asked = true;
+    if (kind != s->set) continue;
+    LV2_URID key = 0;
+    for (uint32_t p = sizeof(LV2_Atom_Object_Body); p < ev->body.size;) {
+      const auto* prop = reinterpret_cast<const LV2_Atom_Property_Body*>(object + p);
+      const uint32_t size = prop->value.size;
+      p += (uint32_t) sizeof(LV2_Atom_Property_Body) + ((size + 7u) & ~7u);
+      if (prop->key == s->property && prop->value.type == s->urid) std::memcpy(&key, prop + 1, sizeof(key));
+      if (prop->key != s->value) continue;
+      if (key == s->sample && prop->value.type == s->path && size <= sizeof(s->file)) {
+        std::memcpy(s->file, prop + 1, size);
+        setVar("SONORE_LV2_SETTINGS_FILE", s->file);
+      }
+      if (key == s->depth && prop->value.type == s->single) std::memcpy(&s->level, prop + 1, sizeof(float));
+    }
+  }
+  ++s->count;
+  if (readVar("SONORE_LV2_SETTINGS_PICK")) {
+    setVar("SONORE_LV2_SETTINGS_PICK", "0");
+    std::snprintf(s->file, sizeof(s->file), "/picked/in the window.wav");
+    said = true;
+  }
+  s->out->atom.type = s->sequence;
+  s->out->atom.size = sizeof(LV2_Atom_Sequence_Body);
+  if (!asked && !said) return;
+  auto* ev = reinterpret_cast<LV2_Atom_Event*>(reinterpret_cast<uint8_t*>(&s->out->body) +
+                                               sizeof(LV2_Atom_Sequence_Body));
+  ev->time.frames = 0;
+  ev->body.type = s->object;
+  auto* object = reinterpret_cast<uint8_t*>(ev + 1);
+  LV2_Atom_Object_Body header{};
+  header.otype = asked ? s->put : s->set;
+  std::memcpy(object, &header, sizeof(header));
+  uint8_t* at = object + sizeof(header);
+  const uint32_t length = (uint32_t) std::strlen(s->file) + 1;
+  if (asked) {
+    auto* whole = at; // patch:body, itself an object
+    at += sizeof(LV2_Atom_Property_Body);
+    LV2_Atom_Object_Body inner{};
+    std::memcpy(at, &inner, sizeof(inner));
+    at += sizeof(inner);
+    at = putProperty(at, s->sample, s->path, s->file, length);
+    at = putProperty(at, s->depth, s->single, &s->level, sizeof(float));
+    at = putProperty(at, s->blocks, s->integer, &s->count, sizeof(int32_t));
+    LV2_Atom_Property_Body p{};
+    p.key = s->body;
+    p.value.type = s->object;
+    p.value.size = (uint32_t) (at - whole - sizeof(p));
+    std::memcpy(whole, &p, sizeof(p));
+  } else {
+    at = putProperty(at, s->property, s->urid, &s->sample, sizeof(LV2_URID));
+    at = putProperty(at, s->value, s->path, s->file, length);
+  }
+  ev->body.size = (uint32_t) (at - object);
+  s->out->atom.size += (uint32_t) (sizeof(LV2_Atom_Event) + ev->body.size);
+}
+
+LV2_State_Status saveSettings(LV2_Handle h, LV2_State_Store_Function store, LV2_State_Handle handle, uint32_t,
+                              const LV2_Feature* const*) {
+  auto* s = static_cast<Settings*>(h);
+  store(handle, s->sample, s->file, std::strlen(s->file) + 1, s->path, LV2_STATE_IS_POD);
+  return store(handle, s->depth, &s->level, sizeof(float), s->single, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
+}
+LV2_State_Status restoreSettings(LV2_Handle h, LV2_State_Retrieve_Function retrieve, LV2_State_Handle handle,
+                                 uint32_t, const LV2_Feature* const*) {
+  auto* s = static_cast<Settings*>(h);
+  size_t size = 0;
+  uint32_t type = 0, flags = 0;
+  const void* file = retrieve(handle, s->sample, &size, &type, &flags);
+  if (file && type == s->path && size <= sizeof(s->file)) std::memcpy(s->file, file, size);
+  const void* level = retrieve(handle, s->depth, &size, &type, &flags);
+  if (level && type == s->single && size == sizeof(float)) std::memcpy(&s->level, level, size);
+  return LV2_STATE_SUCCESS;
+}
+const LV2_State_Interface kSettingsState = {saveSettings, restoreSettings};
+const void* settingsExtension(const char* uri) {
+  return std::strcmp(uri, LV2_STATE__interface) == 0 ? &kSettingsState : nullptr;
+}
+void cleanupSettings(LV2_Handle h) { delete static_cast<Settings*>(h); }
+
+const LV2_Descriptor kSettingsDescriptor = {
+    "urn:sonore:test:lv2-settings", instantiateSettings, connectSettings, nullptr, runSettings, nullptr,
+    cleanupSettings, settingsExtension,
+};
+
 // ── urn:sonore:test:lv2-echo#ui ─────────────────────────────────────────────
 
 using UiWrite = void (*)(void*, uint32_t, uint32_t, uint32_t, const void*);
@@ -911,6 +1065,7 @@ LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index) {
     case 3: return &kOptionsDescriptor;
     case 4: return &kWorkerDescriptor;
     case 5: return &kStateDescriptor;
+    case 6: return &kSettingsDescriptor;
     default: return nullptr;
   }
 }

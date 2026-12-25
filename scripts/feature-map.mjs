@@ -980,6 +980,10 @@ const MAP = [
    "host.h: ports that change after loading are read again, at once or in the " +
    "restart the plugin asks for. tests/host_bus_test.cpp",
    "hostPortsRescan"],
+  ["client", "LV2 patch:writable and patch:readable, for hosted plugins",
+   "host.h: HostedProperty, HostedPropertyValue, numProperties(), " +
+   "setPropertyValue(). tests/lv2_ports_test.cpp",
+   "setPropertyValue"],
   ["client", "clap.log and lv2 log:log, for hosted plugins",
    "host.h: setPluginLog(), with PluginLogLevel. tests/host_bus_test.cpp, " +
    "lv2_ports_test.cpp",

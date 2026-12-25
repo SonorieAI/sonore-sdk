@@ -81,6 +81,10 @@ int main(int argc, char** argv) {
   `parameterText`. A plugin may rename them while it runs: poll
   `takeParameterInfoChanged()` where you poll `drainParameterEdits()`, and draw
   the names again when it is true, starting from `numParameters()`;
+- settings that are no parameter, such as the file a sampler plays: `numProperties`,
+  `property` for the name and type, `propertyValue`, `setPropertyValue`, and
+  `drainPropertyChanges` for the ones the plugin changed. LV2 plugins have them; in
+  the other formats the list is empty;
 - state: `saveState`, `loadState`;
 - presets, latency and tail, MIDI in and out, and bypass;
 - the song: `setTransport` takes the tempo, position, time signature and loop as a
