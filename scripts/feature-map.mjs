@@ -3244,7 +3244,8 @@ const MAP = [
    "StatusNotifierItem over D-Bus, a bus connection and object this SDK does " +
    "not carry (isAvailable says so). PushNotifications, the LOCAL half: Windows " +
    "through the tray balloon (a toast on 10 and 11), macOS " +
-   "UNUserNotificationCenter, Linux notify-send; REMOTE push is not here -- it " +
+   "UNUserNotificationCenter (a click heard through its delegate, set only " +
+   "where there is none), Linux notify-send; REMOTE push is not here -- it " +
    "needs APNs or FCM servers and credentials -- and getDeviceToken is empty.\n" +
    "      gfx/splash_screen.h: SplashScreen -- borderless, centred, topmost, off " +
    "the taskbar; deleteAfterDelay(minimum, removeOnMouseClick) fades it out " +
@@ -3274,8 +3275,10 @@ const MAP = [
    "clicks and the balloon's click as the shell sends them, Explorer's restart, " +
    "a notification and its click reaching the listener; the splash's style, " +
    "placement, timing at its edges, alpha read back from the window, the click " +
-   "and the self-deletion. NSStatusItem and UNUserNotificationCenter are " +
-   "compiled only",
+   "and the self-deletion. RUN on macOS (tests/tray_cocoa_test): the status " +
+   "item's image, mask, tooltip and removal, clicks by either button, twice, " +
+   "with Control and from the keyboard, and a notification's click from the " +
+   "message the system sends; none is posted there",
    "class SystemTrayIconComponent : public Component"],
   ["extras", "BubbleMessageComponent",
    "gfx/alert.h: CallOutBox with a caption, and TooltipManager for the fading " +

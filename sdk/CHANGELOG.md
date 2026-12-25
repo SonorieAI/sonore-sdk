@@ -499,6 +499,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- macOS: a menu bar item pressed from the keyboard or by VoiceOver no longer takes the application down, nor does an `onClick` that throws. An icon that is not square keeps its shape.
+- macOS: `PushNotifications` hears its notifications clicked, and `SystemTrayIconComponent::onBalloonClicked` its bubble; neither was ever called. A notification is shown with the application in front too.
 - On Linux a program that asked an editor for the contents of a drag when there was none was given the clipboard.
 - `HWNDComponent::resizeToFit()` and `NSViewComponent::resizeToFitView()` take the control's own size when they are called straight after it was given. A component with no size yet had already made the control as small as itself.
 - macOS: an `NSViewComponent` in a view given with `setParentView()` is at its place in one that counts from the bottom, as a plain `NSView` does. It was mirrored top to bottom.

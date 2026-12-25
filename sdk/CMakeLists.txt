@@ -1781,8 +1781,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endif()
   add_dependencies(host_transport_test SonoreTransportFixture SonoreTransportFixtureVST3
     SonoreTransportFixtureLV2 SonoreTimeFixture)
+  # On a Mac a plugin is its bundle, and TARGET_FILE is the binary inside it.
+  set(_as_hosted FILE)
+  if(APPLE)
+    set(_as_hosted BUNDLE_DIR)
+  endif()
   add_test(NAME host_transport COMMAND host_transport_test
-           "$<TARGET_FILE:SonoreTransportFixture>" "$<TARGET_FILE:SonoreTransportFixtureVST3>"
+           "$<TARGET_${_as_hosted}:SonoreTransportFixture>" "$<TARGET_${_as_hosted}:SonoreTransportFixtureVST3>"
            "$<TARGET_FILE_DIR:SonoreTransportFixtureLV2>/SonoreTransportFixtureLV2.lv2"
            "${_lv2_time_bundle}")
   # A hosted plugin's sidechain and its extra outputs, in each format.
@@ -1803,7 +1808,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_dependencies(host_side_bus_test SonoreBusEchoFixture SonoreBusEchoFixtureVST3
     SonoreBusEchoFixtureLV2)
   add_test(NAME host_side_bus COMMAND host_side_bus_test
-           "$<TARGET_FILE:SonoreBusEchoFixture>" "$<TARGET_FILE:SonoreBusEchoFixtureVST3>"
+           "$<TARGET_${_as_hosted}:SonoreBusEchoFixture>" "$<TARGET_${_as_hosted}:SonoreBusEchoFixtureVST3>"
            "$<TARGET_FILE_DIR:SonoreBusEchoFixtureLV2>/SonoreBusEchoFixtureLV2.lv2")
   # The host's timeline into a DSP that takes the transport: time:Position.
   add_executable(lv2_transport_test tests/lv2_transport_test.cpp)
@@ -1913,6 +1918,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(desktop_window_cocoa_test tests/desktop_window_cocoa_test.cpp)
     target_link_libraries(desktop_window_cocoa_test PRIVATE sonore_sdk "-framework Cocoa")
     add_test(NAME desktop_window_cocoa COMMAND desktop_window_cocoa_test)
+    # A bundle, since only one has notifications.
+    add_executable(tray_cocoa_test MACOSX_BUNDLE tests/tray_cocoa_test.cpp)
+    set_target_properties(tray_cocoa_test PROPERTIES
+      MACOSX_BUNDLE_GUI_IDENTIFIER com.sonore.test.tray MACOSX_BUNDLE_BUNDLE_NAME SonoreTrayTest)
+    target_link_libraries(tray_cocoa_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME tray_cocoa COMMAND tray_cocoa_test)
   endif()
 
   # ── Warning-clean at the level a seller's project may build at ────────────
