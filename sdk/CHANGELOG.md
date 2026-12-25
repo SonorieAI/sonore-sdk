@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- `HostedPlugin::setTrackInfo()`: a hosted plugin is told the track it is on. CLAP hears all of a `TrackInfo`, VST3 the name and colour, an Audio Unit the name; LV2 and LADSPA have no way to be told.
 - A hosted LV2 plugin that asks for it (`state:loadDefaultState`) starts from the state its bundle lists; one that required it was refused.
 - The settings of a hosted LV2 plugin that are not knobs, such as the file a sampler plays (`patch:writable` and `patch:readable`): `HostedPlugin::numProperties()`, `property()`, `propertyValue()`, `setPropertyValue()` and `drainPropertyChanges()`.
 - `setPluginLog()`: the log messages of hosted CLAP and LV2 plugins, given to the application. An LV2 plugin that requires `log:log` can be loaded.
@@ -520,6 +521,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A hosted VST3 plugin that moves its own knob from inside `process()` was given a `process()` of no samples at every `drainParameterEdits()` while audio stood still, each one asking for the next.
 - VST3: a value's text has its unit in it, and `ParameterInfo::units` is empty. It named the unit as well, so a host that puts it after the text would say "-6.0 dB dB", or "2.30 kHz Hz".
 - Hosted VST3 plugins: `parameterText()` has the unit the plugin names beside its text ("-6.0 dB", which was "-6.0"); `HostedParam::module` is the group a parameter is in; the presets are the ones of the part `loadPreset()` changes, in a plugin of several, and one without a name keeps its place; a program control the plugin hides works; presets renamed in the plugin's editor are read again (`IUnitHandler`); and a change waiting while the parameter list is read again is no longer lost.
 - A knob of a hosted VST3 plugin moved while no audio runs reaches its processor at once, in a `process()` of no samples, from `drainParameterEdits()` and `saveState()`. It waited for the next block, and a project saved before that had the old value. `saveState()` of a hosted CLAP plugin does the same; before, only the drain did.

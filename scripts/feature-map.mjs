@@ -971,6 +971,11 @@ const MAP = [
    "lv2:freeWheeling and kAudioUnitProperty_OfflineRender, and to a whole " +
    "PluginGraph. tests/host_transport_test.cpp",
    "void setOffline"],
+  ["client", "a hosted plugin told of the track it is on",
+   "host.h: HostedPlugin::setTrackInfo(), as clap.track-info, VST3's " +
+   "IInfoListener and kAudioUnitProperty_ContextName. " +
+   "tests/host_transport_test.cpp",
+   "bool setTrackInfo"],
   ["client", "a hosted plugin's parameters renamed while it runs",
    "host.h: takeParameterInfoChanged(), from CLAP_PARAM_RESCAN_INFO, VST3's " +
    "kParamTitlesChanged and an AU's ParameterInfo. tests/host_params_test.cpp, " +

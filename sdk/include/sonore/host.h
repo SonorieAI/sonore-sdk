@@ -997,6 +997,20 @@ public:
   /** What setOffline() was last given; false to begin with. */
   bool isOffline() const { return offline_; }
 
+  /** [main-thread] The track the plugin is on: its name and colour, and for
+   *  CLAP its channels and whether it is a return, a bus or the master. Call
+   *  it once the plugin is loaded, and again when any of it changes, with all
+   *  of it: a colour left out is one the track has no more.
+   *
+   *  A plugin shows it in its own window, or starts out as a return track
+   *  wants it. False when it has no way to be told: CLAP, VST3 and Audio Units
+   *  have one, for the plugins that ask, and LV2 and LADSPA have none. An
+   *  Audio Unit is told the name alone. */
+  virtual bool setTrackInfo(const TrackInfo& track) {
+    (void) track;
+    return false;
+  }
+
   /** [main-thread] How late the output is, in samples at the prepared rate:
    *  what a host delays its other paths by. 0 when the plugin reports none.
    *  It can change after a restart request; see takeRestartRequest(). */
@@ -1858,6 +1872,20 @@ public:
     return guiExt_->set_size(plugin_, width, height);
   }
 
+  bool setTrackInfo(const TrackInfo& track) override {
+    if (!plugin_) return false;
+    track_ = track;
+    hasTrack_ = true;
+    const auto* ext =
+        static_cast<const clap_plugin_track_info_t*>(plugin_->get_extension(plugin_, CLAP_EXT_TRACK_INFO));
+    if (!ext)
+      ext = static_cast<const clap_plugin_track_info_t*>(
+          plugin_->get_extension(plugin_, CLAP_EXT_TRACK_INFO_COMPAT));
+    if (!ext || !ext->changed) return false;
+    ext->changed(plugin_);
+    return true;
+  }
+
   /** [main-thread] The changes no block has come to take, given to the plugin
    *  with none. By drainParameterEdits(), and by saveState(). */
   void flushWhileIdle() {
@@ -2194,6 +2222,9 @@ private:
    *  thread by drainParameterEdits(). A vector shared that way was a race. */
   MpscQueue<ParamEdit, kMaxEdits> edits_;
   bool valuesStale_ = false;
+  /** [main-thread] The track it is on, once the caller has said. */
+  TrackInfo track_;
+  bool hasTrack_ = false;
   /** [main-thread] The names are to be read again; and the caller is owed the
    *  news that something about the list reads differently. */
   bool infoStale_ = false, infoChanged_ = false;
@@ -2596,7 +2627,46 @@ private:
   }
 #endif
 
+  /** [main-thread] What setTrackInfo() was last given; false before it was,
+   *  which is when a plugin asks first, as it is loaded. */
+  static bool hostGetTrackInfo(const clap_host_t* host, clap_track_info_t* info) {
+    const auto* self = static_cast<const ClapPlugin*>(host->host_data);
+    if (!info || !self->hasTrack_) return false;
+    const TrackInfo& track = self->track_;
+    *info = clap_track_info_t{};
+    if (track.hasName) {
+      info->flags |= CLAP_TRACK_INFO_HAS_TRACK_NAME;
+      // Cut to the room there is, between two characters and not inside one.
+      size_t n = (std::min)(track.name.size(), (size_t) CLAP_NAME_SIZE - 1);
+      if (n < track.name.size())
+        while (n > 0 && ((unsigned char) track.name[n] & 0xC0u) == 0x80u) --n;
+      std::memcpy(info->name, track.name.data(), n);
+    }
+    if (track.hasColour) {
+      info->flags |= CLAP_TRACK_INFO_HAS_TRACK_COLOR;
+      info->color.alpha = track.alpha;
+      info->color.red = track.red;
+      info->color.green = track.green;
+      info->color.blue = track.blue;
+    }
+    if (track.audioChannelCount >= 0) {
+      info->flags |= CLAP_TRACK_INFO_HAS_AUDIO_CHANNEL;
+      info->audio_channel_count = track.audioChannelCount;
+      info->audio_port_type = track.audioChannelCount == 1   ? CLAP_PORT_MONO
+                              : track.audioChannelCount == 2 ? CLAP_PORT_STEREO
+                                                             : nullptr;
+    }
+    if (track.isReturnTrack) info->flags |= CLAP_TRACK_INFO_IS_FOR_RETURN_TRACK;
+    if (track.isBus) info->flags |= CLAP_TRACK_INFO_IS_FOR_BUS;
+    if (track.isMaster) info->flags |= CLAP_TRACK_INFO_IS_FOR_MASTER;
+    return true;
+  }
+
   static const void* hostGetExtension(const clap_host_t*, const char* id) {
+    if (id && (std::strcmp(id, CLAP_EXT_TRACK_INFO) == 0 || std::strcmp(id, CLAP_EXT_TRACK_INFO_COMPAT) == 0)) {
+      static const clap_host_track_info_t ext = {hostGetTrackInfo};
+      return &ext;
+    }
 #if defined(__linux__)
     if (id && std::strcmp(id, CLAP_EXT_POSIX_FD_SUPPORT) == 0) {
       static const clap_host_posix_fd_support_t ext = {hostRegisterFd, hostModifyFd,
@@ -4321,11 +4391,46 @@ inline Steinberg_tresult SMTG_STDMETHODCALLTYPE supportIsSupported(void*,
       Steinberg_Vst_IComponent_iid,      Steinberg_Vst_IAudioProcessor_iid,
       Steinberg_Vst_IEditController_iid, Steinberg_Vst_IConnectionPoint_iid,
       Steinberg_Vst_IUnitInfo_iid,       Steinberg_Vst_IMidiMapping_iid,
-      Steinberg_IPlugViewContentScaleSupport_iid,
+      Steinberg_IPlugViewContentScaleSupport_iid, Steinberg_Vst_ChannelContext_IInfoListener_iid,
   };
   for (const char* known : used)
     if (std::memcmp(iid, known, sizeof(Steinberg_TUID)) == 0) return Steinberg_kResultOk;
   return Steinberg_kResultFalse;
+}
+
+/** UTF-8 to UTF-16 by hand: the one place this file goes that way. At most
+ *  `room` units, no terminator and never half a pair; a byte that starts no
+ *  character, or a sequence cut short, is U+FFFD. */
+inline std::vector<Steinberg_Vst_TChar> vst3Utf16(const std::string& utf8, size_t room) {
+  std::vector<Steinberg_Vst_TChar> out;
+  for (size_t i = 0; i < utf8.size();) {
+    const auto lead = (unsigned char) utf8[i];
+    const int extra = lead < 0x80                    ? 0
+                      : lead >= 0xF0 && lead < 0xF5 ? 3
+                      : lead >= 0xE0 && lead < 0xF0 ? 2
+                      : lead >= 0xC2 && lead < 0xE0 ? 1
+                                                    : -1;
+    uint32_t cp = extra == 0   ? lead
+                  : extra == 1 ? (lead & 0x1Fu)
+                  : extra == 2 ? (lead & 0x0Fu)
+                               : (lead & 0x07u);
+    bool good = extra >= 0 && i + (size_t) extra < utf8.size();
+    for (int k = 1; good && k <= extra; ++k) {
+      const auto next = (unsigned char) utf8[i + (size_t) k];
+      if ((next & 0xC0u) != 0x80u) good = false;
+      cp = (cp << 6) | (next & 0x3Fu);
+    }
+    if (!good || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+    i += good ? (size_t) extra + 1 : 1;
+    if (out.size() + (cp >= 0x10000 ? 2 : 1) > room) break;
+    if (cp >= 0x10000) {
+      out.push_back((Steinberg_Vst_TChar) (0xD800 + ((cp - 0x10000) >> 10)));
+      out.push_back((Steinberg_Vst_TChar) (0xDC00 + ((cp - 0x10000) & 0x3FF)));
+    } else {
+      out.push_back((Steinberg_Vst_TChar) cp);
+    }
+  }
+  return out;
 }
 
 /** [main-thread] A context going by `utf8Name`, which is cut to the 127
@@ -4339,38 +4444,9 @@ inline Vst3HostContext* makeVst3HostContext(const std::string& utf8Name) {
   ctx->lpVtbl = &app;
   ctx->support.lpVtbl = &support;
   ctx->support.self = ctx;
-  // UTF-8 to UTF-16 by hand: the one place this file goes that way. A byte
-  // that starts no character, or a sequence cut short, is U+FFFD.
-  size_t n = 0;
-  for (size_t i = 0; i < utf8Name.size();) {
-    const auto lead = (unsigned char) utf8Name[i];
-    const int extra = lead < 0x80                    ? 0
-                      : lead >= 0xF0 && lead < 0xF5 ? 3
-                      : lead >= 0xE0 && lead < 0xF0 ? 2
-                      : lead >= 0xC2 && lead < 0xE0 ? 1
-                                                    : -1;
-    uint32_t cp = extra == 0   ? lead
-                  : extra == 1 ? (lead & 0x1Fu)
-                  : extra == 2 ? (lead & 0x0Fu)
-                               : (lead & 0x07u);
-    bool good = extra >= 0 && i + (size_t) extra < utf8Name.size();
-    for (int k = 1; good && k <= extra; ++k) {
-      const auto next = (unsigned char) utf8Name[i + (size_t) k];
-      if ((next & 0xC0u) != 0x80u) good = false;
-      cp = (cp << 6) | (next & 0x3Fu);
-    }
-    if (!good || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
-    i += good ? (size_t) extra + 1 : 1;
-    const size_t units = cp >= 0x10000 ? 2 : 1;
-    if (n + units > 127) break; // a String128 and its terminator, never half a pair
-    if (units == 2) {
-      ctx->name[n++] = (Steinberg_Vst_TChar) (0xD800 + ((cp - 0x10000) >> 10));
-      ctx->name[n++] = (Steinberg_Vst_TChar) (0xDC00 + ((cp - 0x10000) & 0x3FF));
-    } else {
-      ctx->name[n++] = (Steinberg_Vst_TChar) cp;
-    }
-  }
-  ctx->name[n] = 0;
+  const std::vector<Steinberg_Vst_TChar> name = vst3Utf16(utf8Name, 127); // a String128 and its terminator
+  std::copy(name.begin(), name.end(), ctx->name);
+  ctx->name[name.size()] = 0;
   return ctx;
 }
 
@@ -4636,6 +4712,31 @@ public:
   }
   bool takeStateDirty() override {
     return handler_.stateDirty.exchange(false, std::memory_order_acq_rel);
+  }
+  /** ChannelContext::IInfoListener, on the controller. The colour is ARGB. */
+  bool setTrackInfo(const TrackInfo& track) override {
+    if (!controller_) return false;
+    Steinberg_Vst_ChannelContext_IInfoListener* listener = nullptr;
+    if (controller_->lpVtbl->queryInterface(controller_, Steinberg_Vst_ChannelContext_IInfoListener_iid,
+                                            (void**) &listener) != Steinberg_kResultOk ||
+        !listener)
+      return false;
+    detail::Vst3AttributeList* list = detail::makeVst3AttributeList();
+    if (track.hasName) {
+      std::vector<Steinberg_Vst_TChar> name = detail::vst3Utf16(track.name, 4095);
+      detail::alSetInt(list, Steinberg_Vst_ChannelContext_kChannelNameLengthKey, (Steinberg_int64) name.size());
+      name.push_back(0);
+      detail::alSetString(list, Steinberg_Vst_ChannelContext_kChannelNameKey, name.data());
+    }
+    if (track.hasColour)
+      detail::alSetInt(list, Steinberg_Vst_ChannelContext_kChannelColorKey,
+                       (Steinberg_int64) (((uint32_t) track.alpha << 24) | ((uint32_t) track.red << 16) |
+                                          ((uint32_t) track.green << 8) | (uint32_t) track.blue));
+    const Steinberg_tresult heard = listener->lpVtbl->setChannelContextInfos(
+        listener, reinterpret_cast<Steinberg_Vst_IAttributeList*>(list));
+    detail::alRelease(list);
+    listener->lpVtbl->release(listener);
+    return heard == Steinberg_kResultOk;
   }
   bool takeParameterInfoChanged() override {
     if (handler_.infoStale.load(std::memory_order_acquire)) refreshParameterInfo();
@@ -5018,9 +5119,14 @@ private:
     if (index < 0 || (size_t) index >= params_.size()) {
       if (!queued_.push({id, normalized})) return false;
       queuedAny_.store(true, std::memory_order_release);
-      return true;
+    } else {
+      pending_.post((size_t) index, normalized);
     }
-    pending_.post((size_t) index, normalized);
+    // One the plugin makes in a flush is no reason for another: that would
+    // make it again, and so on until audio runs. It waits for a block.
+    if (!flushing_.load(std::memory_order_relaxed) ||
+        processThread_.load(std::memory_order_acquire) != std::this_thread::get_id())
+      flushOwed_.store(true, std::memory_order_release);
     return true;
   }
   /** [main-thread] The changes no block has come to take, given to the
@@ -5047,6 +5153,9 @@ private:
   /** Inside process(), on whichever thread. */
   std::atomic<bool> gate_{false};
   std::atomic<int64_t> lastProcessNs_{0};
+  /** Something is waiting that a flush is to deliver if no block does; and
+   *  one is under way, on the thread processThread_ names. */
+  std::atomic<bool> flushOwed_{false}, flushing_{false};
   /** A hidden parameter's change is waiting in queued_. */
   std::atomic<bool> queuedAny_{false};
 
@@ -5568,10 +5677,12 @@ inline void Vst3Plugin::callProcessor(Steinberg_Vst_ProcessData& data) {
 
 inline void Vst3Plugin::flushWhileIdle() {
   if (!processor_ || !processing_) return;
+  if (!flushOwed_.load(std::memory_order_acquire)) return;
   if (!pending_.any() && !queuedAny_.load(std::memory_order_acquire)) return;
   if (steadyNs() - lastProcessNs_.load(std::memory_order_relaxed) <= kIdleNs) return;
   bool expected = false;
   if (!gate_.compare_exchange_strong(expected, true, std::memory_order_acquire)) return;
+  flushOwed_.store(false, std::memory_order_relaxed); // and then what waits: a later one says so again
   queues_.clear();
   takeHostChanges();
   // Where the song stands, for a plugin that reads it without asking whether
@@ -5591,7 +5702,9 @@ inline void Vst3Plugin::flushWhileIdle() {
   data.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
   data.outputEvents = (Steinberg_Vst_IEventList*) &outEvents;
   data.processContext = &context;
+  flushing_.store(true, std::memory_order_relaxed);
   callProcessor(data);
+  flushing_.store(false, std::memory_order_relaxed);
   gate_.store(false, std::memory_order_release);
 }
 

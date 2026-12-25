@@ -323,6 +323,23 @@ int main(int argc, char** argv) {
   // runs 20,000 blocks while the main thread drains.
   {
     setEnv("SONORE_SPLIT_RT_EDITS", "1");
+    size_t begins = 0, ends = 0, values = 0, misplaced = 0, reread = 0;
+    std::vector<sonore::host::ParamEdit> got;
+    // A change made with audio stopped goes in a process() of no samples, and
+    // the plugin moves its knob in that one too: a gesture more for each. One
+    // here, and as many as the audio thread below is held up for.
+    const int flushed = readEnv("SONORE_SPLIT_FLUSHES");
+    plugin->setParameterValue(0, 0.321);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    // What it moves in there waits for a block. It was sent on in a process()
+    // of no samples again, which moved it again: one for every drain, for as
+    // long as audio stood still.
+    for (int i = 0; i < 50; ++i) plugin->drainParameterEdits(got);
+    for (const auto& e : got) {
+      if (e.kind == sonore::host::ParamEdit::Kind::kGestureBegin) ++begins;
+      if (e.kind == sonore::host::ParamEdit::Kind::kGestureEnd) ++ends;
+    }
+    const size_t early = begins;
     std::atomic<bool> done{false};
     std::thread audio([&] {
       std::vector<float> al(64, 0.0f), ar(64, 0.0f);
@@ -333,9 +350,7 @@ int main(int argc, char** argv) {
       }
       done.store(true);
     });
-    // One gesture a block: more than 20,000 is an edit read twice.
-    size_t begins = 0, ends = 0, values = 0, misplaced = 0, reread = 0;
-    std::vector<sonore::host::ParamEdit> got;
+    // One gesture a block: more is an edit read twice.
     for (bool last = false; !last;) {
       last = done.load();
       got.clear();
@@ -350,10 +365,11 @@ int main(int argc, char** argv) {
     }
     audio.join();
     clearEnv("SONORE_SPLIT_RT_EDITS");
+    const size_t blocks = 20000 + (size_t) (readEnv("SONORE_SPLIT_FLUSHES") - flushed);
     std::snprintf(line, sizeof(line), "edits a plugin makes from inside process() reach the main "
-                  "thread's drain, each once (%zu gestures begun, %zu ended, %zu values, %zu "
-                  "misplaced, in 20000 blocks)", begins, ends, values, misplaced);
-    check(begins > 0 && values > 0 && begins <= 20000 && ends <= 20000 && misplaced == 0, line);
+                  "thread's drain, each once (%zu gestures begun, %zu before audio, %zu ended, %zu "
+                  "values, %zu misplaced, in %zu blocks)", begins, early, ends, values, misplaced, blocks);
+    check(early == 1 && begins > early && values > 0 && begins <= blocks && ends <= blocks && misplaced == 0, line);
     std::snprintf(line, sizeof(line), "...and names re-read beside it (%zu times) leave its list alone",
                   reread);
     check(reread > 0 && plugin->parameter(0).name == "Gain", line);
@@ -428,6 +444,21 @@ int main(int argc, char** argv) {
     plugin->prepare(48000.0, 64, 2);
     check(plugin->numParameters() == listed && plugin->parameter(0).name == "Gain",
           "...and is read again as it is set up");
+  }
+
+  // The track it is on, which the host had no way to say.
+  {
+    sonore::TrackInfo track;
+    track.hasName = track.hasColour = true;
+    track.name = "Gitarr \xF0\x9F\x8E\xB8"; // a guitar, two units of UTF-16
+    track.red = 0x12, track.green = 0x34, track.blue = 0x56, track.alpha = 0xFE;
+    const bool heard = plugin->setTrackInfo(track);
+    const std::string named = envText("SONORE_SPLIT_TRACK");
+    plugin->setTrackInfo(sonore::TrackInfo());
+    const std::string plain = envText("SONORE_SPLIT_TRACK");
+    std::snprintf(line, sizeof(line), "the plugin hears its track's name and colour (%s), and that it has neither "
+                  "(%s)", named.c_str(), plain.c_str());
+    check(heard && named == "9 9 0047 dfb8 fe123456" && plain == "0 -1 0000 0000 ffffffffffffffff", line);
   }
 
   // An editor that resizes itself -- its corner dragged, its zoom changed --

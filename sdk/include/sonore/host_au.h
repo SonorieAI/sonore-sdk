@@ -1060,6 +1060,15 @@ public:
     return hasBypass_ && getValue(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0, on) ==
                              noErr && on != 0;
   }
+  /** The name is all an AUv2 is told. */
+  bool setTrackInfo(const TrackInfo& track) override {
+    if (!unit_) return false;
+    const detail::AuApi& api = detail::auApi();
+    CFStringRef name = track.hasName ? detail::auCfString(api, track.name.c_str()) : nullptr;
+    const OSStatus heard = setValue(kAudioUnitProperty_ContextName, kAudioUnitScope_Global, 0, name);
+    if (name) api.release(name);
+    return heard == noErr;
+  }
   bool setBypassed(bool bypassed) override {
     if (!hasBypass_) return false;
     const UInt32 on = bypassed ? 1 : 0;

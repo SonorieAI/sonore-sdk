@@ -501,6 +501,7 @@ struct Controller {
   CtrlFace<Steinberg_Vst_IEditControllerVtbl> edit;
   CtrlFace<Steinberg_Vst_IConnectionPointVtbl> connection;
   CtrlFace<Steinberg_Vst_IUnitInfoVtbl> units;
+  CtrlFace<Steinberg_Vst_ChannelContext_IInfoListenerVtbl> track;
   /** With SONORE_SPLIT_UNITS set as it is made: three units, two lists of
    *  programs and a parameter to choose from each, the first one hidden. */
   bool parts = readEnv("SONORE_SPLIT_UNITS") != 0;
@@ -528,6 +529,8 @@ Steinberg_tresult queryController(Controller* c, const Steinberg_TUID iid, void*
     *obj = &c->edit;
   else if (sameIid(iid, Steinberg_Vst_IConnectionPoint_iid))
     *obj = &c->connection;
+  else if (sameIid(iid, Steinberg_Vst_ChannelContext_IInfoListener_iid))
+    *obj = &c->track;
   else if (c->parts && sameIid(iid, Steinberg_Vst_IUnitInfo_iid))
     *obj = &c->units;
   else {
@@ -889,6 +892,34 @@ Steinberg_Vst_IUnitInfoVtbl kUnitVtbl = {uQuery,       uAddRef,      uRelease,  
                                          uListCount,   uListInfo,    uProgramName,   uProgramInfo,
                                          uHasPitchNames, uPitchName, uSelected,      uSelect,    uByBus, uSetData};
 
+// ── Its track ───────────────────────────────────────────────────────────────
+
+using TFace = CtrlFace<Steinberg_Vst_ChannelContext_IInfoListenerVtbl>;
+Steinberg_tresult SMTG_STDMETHODCALLTYPE tQuery(void* p, const Steinberg_TUID iid, void** o) {
+  return queryController(ctrl<TFace>(p), iid, o);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE tAddRef(void* p) {
+  return (Steinberg_uint32) (ctrl<TFace>(p)->refs.fetch_add(1) + 1);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE tRelease(void* p) { return releaseController(ctrl<TFace>(p)); }
+/** What it was told, as "name length first-unit last-unit colour". */
+Steinberg_tresult SMTG_STDMETHODCALLTYPE tInfos(void*, struct Steinberg_Vst_IAttributeList* list) {
+  if (!list) return Steinberg_kInvalidArgument;
+  Steinberg_int64 length = -1, colour = -1;
+  Steinberg_Vst_String128 name{};
+  list->lpVtbl->getInt(list, Steinberg_Vst_ChannelContext_kChannelNameLengthKey, &length);
+  list->lpVtbl->getInt(list, Steinberg_Vst_ChannelContext_kChannelColorKey, &colour);
+  list->lpVtbl->getString(list, Steinberg_Vst_ChannelContext_kChannelNameKey, name, (Steinberg_uint32) sizeof(name));
+  int n = 0;
+  while (n < 127 && name[n]) ++n;
+  char text[96];
+  std::snprintf(text, sizeof(text), "%d %d %04x %04x %llx", n, (int) length, (unsigned) name[0],
+                (unsigned) (n ? name[n - 1] : 0), (unsigned long long) colour);
+  writeEnvText("SONORE_SPLIT_TRACK", text);
+  return Steinberg_kResultOk;
+}
+Steinberg_Vst_ChannelContext_IInfoListenerVtbl kTrackVtbl = {tQuery, tAddRef, tRelease, tInfos};
+
 // ── The factory ─────────────────────────────────────────────────────────────
 
 Steinberg_tresult SMTG_STDMETHODCALLTYPE fQuery(void* self, const Steinberg_TUID iid, void** obj) {
@@ -935,6 +966,7 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE fCreate(void*, Steinberg_FIDString cid,
     c->edit = {&kEditVtbl, c};
     c->connection = {&kControllerConnectionVtbl, c};
     c->units = {&kUnitVtbl, c};
+    c->track = {&kTrackVtbl, c};
     const Steinberg_tresult r = queryController(c, iid, obj);
     releaseController(c);
     return r;

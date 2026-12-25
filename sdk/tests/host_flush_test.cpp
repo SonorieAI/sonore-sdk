@@ -81,6 +81,28 @@ int main(int argc, char** argv) {
                 "change arrives (value %.3f)", plugin->parameterValue(0));
   check(std::fabs(plugin->parameterValue(0) - 0.7) < 1e-9, line);
 
+  // The track it is on. The host had no way to say, and a plugin that shows
+  // its track's name or colour showed nothing.
+  {
+    sonore::TrackInfo track;
+    track.hasName = track.hasColour = true;
+    track.name = "Gitarr \xC3\xA5";
+    track.red = 255, track.green = 128, track.blue = 1, track.alpha = 254;
+    track.audioChannelCount = 2;
+    track.isReturnTrack = true;
+    const bool heard = plugin->setTrackInfo(track);
+    const double first = plugin->parameterValue(0);
+    track.name.clear();
+    for (int i = 0; i < 150; ++i) track.name += "\xC3\xA5";
+    plugin->setTrackInfo(track);
+    const double longer = plugin->parameterValue(0);
+    plugin->setTrackInfo(sonore::TrackInfo());
+    std::snprintf(line, sizeof(line), "a plugin hears its track's name, colour, channels and kind (%.0f of 4), a long "
+                  "name cut between two characters (%.0f), and that none of it is so any more (%.0f)", first * 4.0,
+                  longer * 4.0, plugin->parameterValue(0) * 4.0);
+    check(heard && first == 1.0 && longer == 1.0 && plugin->parameterValue(0) == 0.0, line);
+  }
+
   plugin->release();
   plugin.reset();
 

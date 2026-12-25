@@ -261,7 +261,33 @@ clap_process_status pluginProcess(const clap_plugin_t* p, const clap_process_t* 
   f->inProcess.fetch_sub(1);
   return CLAP_PROCESS_CONTINUE;
 }
+/** Told of its track, it asks the host and grades the answer: "Gitarr å"
+ *  (or 300 bytes of å, cut to 254), orange, a stereo return. Its value is how
+ *  many of the four are right, in quarters. */
+void trackChanged(const clap_plugin_t* p) {
+  Fixture* f = self(p);
+  const auto* host = static_cast<const clap_host_track_info_t*>(f->host->get_extension(f->host, CLAP_EXT_TRACK_INFO));
+  clap_track_info_t t;
+  std::memset(&t, 0x55, sizeof(t));
+  if (!host || !host->get(f->host, &t)) return;
+  double right = 0.0;
+  const size_t length = strnlen(t.name, sizeof(t.name));
+  if ((t.flags & CLAP_TRACK_INFO_HAS_TRACK_NAME) &&
+      (std::strcmp(t.name, "Gitarr \xC3\xA5") == 0 || (length == 254 && (unsigned char) t.name[253] == 0xA5)))
+    right += 0.25;
+  if ((t.flags & CLAP_TRACK_INFO_HAS_TRACK_COLOR) && t.color.red == 255 && t.color.green == 128 &&
+      t.color.blue == 1 && t.color.alpha == 254)
+    right += 0.25;
+  if ((t.flags & CLAP_TRACK_INFO_HAS_AUDIO_CHANNEL) && t.audio_channel_count == 2 && t.audio_port_type &&
+      std::strcmp(t.audio_port_type, CLAP_PORT_STEREO) == 0)
+    right += 0.25;
+  const auto kinds = CLAP_TRACK_INFO_IS_FOR_RETURN_TRACK | CLAP_TRACK_INFO_IS_FOR_BUS | CLAP_TRACK_INFO_IS_FOR_MASTER;
+  if ((t.flags & kinds) == CLAP_TRACK_INFO_IS_FOR_RETURN_TRACK) right += 0.25;
+  f->value.store(right);
+}
+const clap_plugin_track_info_t kTrack = {trackChanged};
 const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
+  if (std::strcmp(id, CLAP_EXT_TRACK_INFO) == 0) return &kTrack;
   return std::strcmp(id, CLAP_EXT_PARAMS) == 0 ? &kParams : nullptr;
 }
 clap_process_status notesProcess(const clap_plugin_t* p, const clap_process_t* process) {

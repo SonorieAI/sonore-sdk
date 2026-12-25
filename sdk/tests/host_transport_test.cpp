@@ -52,7 +52,8 @@ static std::vector<float> run(P& p, uint32_t frames = kBlock, const MidiBuffer* 
 static bool closeTo(double a, double b, double by = 2e-3) { return std::fabs(a - b) < by; }
 
 enum { Playing, Recording, Looping, HasTempo, HasBeats, HasSeconds, HasLoop, Tempo, Beats, Seconds,
-       BarStart, Bar, Num, Den, LoopStart, LoopEnd, Offline };
+       BarStart, Bar, Num, Den, LoopStart, LoopEnd, Offline,
+       NameBytes, NameEnd, HasColour, Red, Green, Blue, Alpha, TrackChannels, Return, Bus, Master };
 
 static TransportInfo sixEight() {
   TransportInfo t;
@@ -136,6 +137,33 @@ static void ours(const PluginDescription& d) {
   check(exported, n + "and then renders for one, at any rate");
   p->setOffline(false);
   check(p->prepare(kRate, kBlock, 2) && run(*p)[Offline] == 0.0f, n + "until it plays again");
+
+  // The track it is on, as far as each format has words for one: all of it in
+  // CLAP, the name and colour in VST3, the name in an Audio Unit, none in LV2.
+  o = run(*p);
+  check(o[NameBytes] == -1.0f && o[HasColour] == 0.0f && o[TrackChannels] == -1.0f,
+        n + "never told of its track, it knows none");
+  TrackInfo track;
+  track.hasName = track.hasColour = true;
+  track.name = "Gitarr \xC3\xA5";
+  track.red = 255, track.green = 128, track.blue = 1, track.alpha = 254;
+  track.audioChannelCount = 6;
+  track.isReturnTrack = track.isBus = track.isMaster = true;
+  const bool told = p->setTrackInfo(track);
+  o = run(*p);
+  const bool clap = d.format == "CLAP", vst3 = d.format == "VST3";
+  check(told == (d.format != "LV2"), n + "it says whether it can be told of its track");
+  check(!told || (o[NameBytes] == 9.0f && o[NameEnd] == (float) 0xA5), n + "the track's name");
+  check(clap || vst3 ? o[HasColour] == 1.0f && o[Red] == 255.0f && o[Green] == 128.0f && o[Blue] == 1.0f &&
+                           o[Alpha] == 254.0f
+                     : o[HasColour] == 0.0f,
+        n + "its colour");
+  check(clap ? o[TrackChannels] == 6.0f && o[Return] == 1.0f && o[Bus] == 1.0f && o[Master] == 1.0f
+             : o[TrackChannels] == -1.0f && o[Return] == 0.0f,
+        n + "its channels and what kind it is");
+  p->setTrackInfo(TrackInfo());
+  o = run(*p);
+  check(o[NameBytes] == -1.0f && o[HasColour] == 0.0f && o[Return] == 0.0f, n + "and that it is so no more");
 }
 
 static void theirs(const PluginDescription& d) {

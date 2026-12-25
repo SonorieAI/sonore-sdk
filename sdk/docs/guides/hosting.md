@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
   its buses or its parameter list changes;
 - an export: `setOffline(true)` before `prepare()` says it is not in real time, and
   `setOffline(false)` that it plays again;
+- its track: `setTrackInfo()` with the name and colour, again whenever they change;
 - the other buses: `buses` lists them, `setBusActive` asks for one, `feedBus` gives
   a sidechain its audio and `busOutput` reads an extra output;
 - the plugin's editor: `hasEditor`, and `openEditor` into a native parent
