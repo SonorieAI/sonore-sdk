@@ -4859,12 +4859,13 @@ private:
       it.ignorable = isIgnorable(cp);
       out.push_back(it);
     };
+    size_t plainTo = 0; // no selector among the marks before here: looked once, not from every mark again
     for (size_t i = 0; i < items_.size(); ++i) {
       // A character and the marks after it, among them a variation
       // selector, are not normalised, as HarfBuzz has it: a character a
       // selector follows becomes the font's glyph for the pair, where the
       // font lists one, and the selector goes.
-      if (i + 1 < items_.size() && isMark(items_[i + 1].codepoint)) {
+      if (i + 1 < items_.size() && i + 1 >= plainTo && isMark(items_[i + 1].codepoint)) {
         size_t end = i + 1;
         bool selector = false;
         for (; end < items_.size() && isMark(items_[end].codepoint); ++end)
@@ -4885,6 +4886,7 @@ private:
           i = end - 1;
           continue;
         }
+        plainTo = end;
       }
       // A base followed by marks is decomposed in full; anything else only
       // when the font lacks it.
@@ -5074,6 +5076,27 @@ private:
     return (size_t) -1;
   }
 
+  /** The nearest glyph before `from` a mark can sit on, or (size_t) -1.
+   *  Remembered for the mark after it, as HarfBuzz does: sought by each mark
+   *  through all the marks before it, a letter with thirty thousand accents
+   *  took fifteen seconds to lay out. Positioning moves no glyph, so what was
+   *  found holds for the lookup (applyLookup). */
+  size_t baseBefore(size_t from, const Context& c) const {
+    LastBase& last = lastBase_;
+    const bool known = last.set && last.lookup == c.lookup && last.mask == c.mask &&
+                       last.autoZwj == c.autoZwj && last.until <= from;
+    size_t found = known ? last.found : (size_t) -1;
+    for (size_t k = from; k > (known ? last.until : 0);) {
+      if (!spend()) return (size_t) -1;
+      if (step(items_[--k], c, false, 0, 2) == StepMatch) {
+        found = k;
+        break;
+      }
+    }
+    last = LastBase{true, c.autoZwj, c.lookup, c.mask, from, found};
+    return found;
+  }
+
   /**
    * HarfBuzz's rule for every input sequence, ligatures' and contexts'
    * alike: a sequence that starts on a mark sitting on a ligature's
@@ -5116,6 +5139,7 @@ private:
               gpos,         planned.autoZwj,  planned.mask,
               planned.autoZwnj, planned.perSyllable, planned.value};
     const uint16_t type = lookupType(t, lookup);
+    lastBase_.set = false;
     if (!gpos && type == 8) {
       // Reverse chaining: from the end, one glyph at a time.
       for (size_t i = items_.size(); i-- > 0;)
@@ -5739,12 +5763,7 @@ private:
           Context seeing = c;
           seeing.props = 0x08; // IgnoreMarks, and nothing else of the lookup's
           for (size_t from = i;;) {
-            j = (size_t) -1;
-            for (size_t k = from; k-- > 0 && spend();)
-              if (step(items_[k], seeing, false, 0, 2) == StepMatch) {
-                j = k;
-                break;
-              }
+            j = baseBefore(from, seeing);
             if (j == (size_t) -1) return false;
             if (type == 5) break;
             const Item& b = items_[j];
@@ -7084,6 +7103,12 @@ private:
   static constexpr size_t kMovedPerStep = 8; // glyphs moved along by an insertion, for one step of work
   size_t maxItems_ = 0;
   mutable size_t operations_ = 0, work_ = 0; // spent by the searches too
+  struct LastBase {
+    bool set = false, autoZwj = false;
+    uint32_t lookup = 0, mask = 0;
+    size_t until = 0, found = (size_t) -1;
+  };
+  mutable LastBase lastBase_; // see baseBefore()
   std::vector<Item> items_;
   std::vector<Pos> pos_;
 };

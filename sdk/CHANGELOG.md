@@ -530,6 +530,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Text with thousands of accents, vowel signs or other marks on one letter is laid out at once. Each mark looked through all the others for the letter it sits on, and 60 KB of them, which the name of a downloaded preset may hold, froze an editor for a quarter of a minute. No glyph has moved: compared over 305 fonts.
 - The time limit of a `JavascriptEngine`, and its `stop()`, hold for a script that declares very many names. Each was compared with all those before it, which neither the limit nor `stop()` saw: one megabyte of `let`s, functions or parameters froze the host for most of a minute under a limit of one second.
 - A MIDI file with very many notes begun on one key before the first of them ends opens at once. `MidiSequence::updateMatchedPairs()` moved all the waiting ones up for each that ended, and 10 MB of them took over a minute.
 - VST3: a plugin with `automationGranularity` follows the straight line between two automation points. A host sends a fade as its two ends, and the plugin moved at the points alone, so a fade was one step a block: 85 ms apart in a bounce of 4096 frames, and not the sound heard at 64. A step stays a step, from a host that names only the old value at the start of the block (REAPER) too, and a value said again where it stands no longer cuts the block a sample early.
