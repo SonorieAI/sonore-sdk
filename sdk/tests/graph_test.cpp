@@ -139,6 +139,61 @@ int main(int argc, char** argv) {
     }
   };
 
+  // ── Wired differently while a note sounds ─────────────────────────────────
+  // A synth into a reverb, twice. In one an effect is put on the synth, heard
+  // by nobody at first: the rest has to go on to the last bit.
+  for (const char* format : {"CLAP", "VST3", "LV2"}) {
+    const auto named = [&](const char* name) {
+      for (const auto& d : found)
+        if (d.format == format && d.name == name) return sonore::host::loadPlugin(d);
+      return std::unique_ptr<sonore::host::HostedPlugin>();
+    };
+    auto effect = named("Sonore Saturator");
+    if (!effect) continue; // not built in this format
+    PluginGraph left, right;
+    PluginGraph::NodeId synth = 0, reverb = 0;
+    for (PluginGraph* g : {&left, &right}) {
+      synth = g->addNode(named("Sonore Synth"));
+      reverb = g->addNode(named("Sonore Reverb"));
+      g->connect(synth, reverb);
+      g->connect(reverb, PluginGraph::kOutput);
+      g->prepare(48000.0, block, 2);
+    }
+    const auto next = [&](PluginGraph& g, const sonore::MidiBuffer* notes = nullptr) {
+      std::vector<float> out(2 * (size_t) block, 0.0f);
+      float* side[2] = {out.data(), out.data() + block};
+      sonore::AudioBlock<float> io(side, 2, block);
+      g.process(io, notes);
+      return out;
+    };
+    const auto loudest = [](const std::vector<float>& x) {
+      float most = 0.0f;
+      for (const float v : x) most = (std::max)(most, std::fabs(v));
+      return most;
+    };
+    sonore::MidiBuffer on;
+    on.addEvent(sonore::MidiMessage::noteOn(0, 57, 100), 0);
+    bool same = true;
+    float before = 0.0f, after = 1.0f;
+    for (int b = 0; b < 40; ++b) {
+      same = next(left, b == 0 ? &on : nullptr) == next(right, b == 0 ? &on : nullptr) && same;
+      if (b != 20) continue;
+      before = loudest(next(left));
+      next(right);
+      const auto e = left.addNode(std::move(effect));
+      same = left.connect(synth, e) && left.update() && same;
+    }
+    left.disconnect(synth, reverb);
+    left.connect(synth, 2);
+    left.connect(2, reverb);
+    const bool in = left.update();
+    for (int b = 0; b < 20; ++b) after = (std::min)(after, loudest(next(left)));
+    char line[200];
+    std::snprintf(line, sizeof(line), "%s: with update() a held note and its reverb go on to the bit, %.3f, and through an effect put between them, %.3f at the least",
+                  format, before, after);
+    check(same && in && before > 0.02f && after > 0.02f, line);
+  }
+
   // ── A cycle is refused ────────────────────────────────────────────────────
   {
     PluginGraph graph;

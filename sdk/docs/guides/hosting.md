@@ -127,7 +127,23 @@ sidechain that is not fed for a block hears silence.
   compressor's sidechain is `connect(kick, 0, compressor, 1)`;
 - `connectMidi()` routes the notes one plugin emits into another;
 - `disconnect()`, `disconnectMidi()` and `removeNode()` undo those, and hand the plugin
-  back; with audio stopped, and `prepare()` after;
+  back; with audio stopped, and `update()` after;
+- `update()` takes up what was rewired, with audio stopped, and prepares only the plugins
+  that need it, so held notes and reverb tails in the others go on. `prepare()` starts
+  them all from silence. To put an effect into a chain that is playing:
+
+  ```cpp
+  graph.prepareFor(*effect); // audio still runs: this is the slow part
+  // Audio stopped, for a moment:
+  const auto id = graph.addNode(std::move(effect));
+  graph.disconnect(synth, reverb);
+  graph.connect(synth, id);
+  graph.connect(id, reverb);
+  graph.setBypassed(id, true);
+  graph.update();
+  // Audio runs again:
+  graph.setBypassed(id, false); // it fades in
+  ```
 - `process()` runs the graph in dependency order;
 - `latencySamples()` is how late the graph is and `tailSamples()` how long it rings on,
   which is what an export renders past the end;

@@ -992,6 +992,7 @@ public:
     if (bus == 0 || bus >= buses(input).size()) return false;
     std::vector<char>& wanted = wantedBuses_[input ? 0 : 1];
     if (wanted.size() <= bus) wanted.resize((size_t) bus + 1, 0);
+    if ((wanted[bus] != 0) != active) readyFor_ = 0;
     wanted[bus] = active ? 1 : 0;
     return true;
   }
@@ -1030,7 +1031,11 @@ public:
   /** [main-thread] Room for this many calls of automate() before each block:
    *  none to begin with, 65,536 at the most. It holds from the next prepare()
    *  on, which is where the memory is taken. */
-  void setAutomationRoom(uint32_t points) { movesWanted_ = points < 65536u ? points : 65536u; }
+  void setAutomationRoom(uint32_t points) {
+    points = points < 65536u ? points : 65536u;
+    if (points != movesWanted_) readyFor_ = 0;
+    movesWanted_ = points;
+  }
   /** [any thread, once prepared] Will automate() take this parameter? Not one
    *  out of range, nor a meter, and none without setAutomationRoom(). */
   bool acceptsAutomation(int index) const {
@@ -1097,7 +1102,10 @@ public:
    *  from disk waits for the disk instead of leaving a hole. Each format has a
    *  way to say it but LADSPA. A CLAP plugin that can only run in real time, one
    *  in front of a piece of hardware, is not told. */
-  void setOffline(bool offline) { offline_ = offline; }
+  void setOffline(bool offline) {
+    if (offline != offline_) readyFor_ = 0;
+    offline_ = offline;
+  }
   /** What setOffline() was last given; false to begin with. */
   bool isOffline() const { return offline_; }
 
@@ -1486,6 +1494,11 @@ private:
   TransportInfo transport_, blockTransport_;
   bool hasTransport_ = false;
   std::vector<char> wantedBuses_[2]; // inputs, outputs
+
+  friend class PluginGraph;
+  /** Which prepare() of which graph this is prepared as, and nothing has
+   *  changed since that needs another: 0 for none. */
+  uint64_t readyFor_ = 0;
   uint32_t movesWanted_ = 0;
   uint32_t sideMax_ = 0, sideFrames_ = 0;
 };

@@ -986,6 +986,11 @@ const MAP = [
    "kept, and findPlugin() among those scanned. tests/graph_unit_test.cpp, " +
    "graph_test.cpp",
    "using Loader"],
+  ["client", "a graph rewired with its notes and tails going on",
+   "graph.h: PluginGraph::update() prepares only the plugins that need it, " +
+   "prepareFor() one that is still to be added. tests/graph_unit_test.cpp, " +
+   "graph_test.cpp",
+   "bool update()"],
   ["client", "any plugin of a graph switched off while audio runs",
    "graph.h: PluginGraph::setBypassed(), its input in its place at the same " +
    "latency, faded, notes let go. tests/graph_unit_test.cpp",

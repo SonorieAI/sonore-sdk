@@ -24,6 +24,8 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <random>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -187,6 +189,62 @@ struct SideNode : DelayNode {
     endSideBuses((uint32_t) io.getNumSamples());
   }
 };
+
+/** Late by `latency`, notes and audio both; puts out its input and 1 for each
+ *  key that is down, and hands its notes on. */
+struct NoteNode : DelayNode {
+  struct Waiting {
+    uint64_t at;
+    MidiMessage message;
+  };
+  int prepared = 0;
+  bool refuses = false;
+  std::set<int> down;
+  std::deque<Waiting> late;
+  uint64_t now = 0;
+  explicit NoteNode(uint32_t lat = 0) : DelayNode(lat) {}
+  std::vector<HostedBus> buses(bool) const override { return std::vector<HostedBus>(2, HostedBus{"Bus", 2}); }
+  bool prepare(double rate, uint32_t most, uint32_t ch) override {
+    ++prepared;
+    down.clear();
+    late.clear();
+    produced.clear();
+    now = 0;
+    return !refuses && DelayNode::prepare(rate, most, ch);
+  }
+  void process(AudioBlock<float>& io, const MidiBuffer* midi) override {
+    const uint32_t frames = (uint32_t) io.getNumSamples();
+    DelayNode::process(io, nullptr);
+    if (midi)
+      for (const auto& e : *midi) late.push_back({now + (uint64_t) e.samplePosition + latency, e.getMessage()});
+    produced.clear();
+    for (uint32_t i = 0; i < frames; ++i) {
+      for (; !late.empty() && late.front().at <= now + i; late.pop_front()) {
+        const MidiMessage& m = late.front().message;
+        produced.addEvent(m, (int) i);
+        if (m.isNoteOn()) down.insert(m.getNoteNumber());
+        if (m.isNoteOff()) down.erase(m.getNoteNumber());
+      }
+      for (size_t c = 0; c < io.getNumChannels(); ++c) io.getChannelPointer(c)[i] += (float) down.size();
+    }
+    now += frames;
+  }
+};
+
+/** `blocks` of 64 through the graph, silent but for `first` on the first
+ *  sample, with `notes` in the first: the left channel. */
+static std::vector<float> played(PluginGraph& g, int blocks, const MidiBuffer* notes = nullptr, float first = 0.0f) {
+  std::vector<float> all;
+  for (int b = 0; b < blocks; ++b) {
+    float left[64] = {}, right[64] = {};
+    if (b == 0) left[0] = right[0] = first;
+    float* channels[2] = {left, right};
+    AudioBlock<float> io(channels, 2, 64);
+    g.process(io, b == 0 ? notes : nullptr);
+    all.insert(all.end(), left, left + 64);
+  }
+  return all;
+}
 
 /** An impulse through the graph in blocks of `block`: where the output is
  *  non-zero, as (sample, value) pairs. */
@@ -1040,6 +1098,233 @@ int main() {
                   "its edges included (%d on, %d off, of 2 and 2; %d outside their slice)",
                   counter->notesOn, counter->notesOff, counter->outside);
     check(counter->notesOn == 2 && counter->notesOff == 2 && counter->outside == 0, line);
+  }
+
+  // ── update(): the wiring changed, and what need not stop goes on ─────────
+  {
+    constexpr PluginGraph::NodeId kIn = PluginGraph::kInput, kOut = PluginGraph::kOutput;
+    const auto add = [](PluginGraph& g, uint32_t latency, NoteNode** made) {
+      *made = new NoteNode(latency);
+      return g.addNode(std::unique_ptr<HostedPlugin>(*made));
+    };
+    const auto all = [](const std::vector<float>& x, float v) {
+      return std::all_of(x.begin(), x.end(), [v](float s) { return s == v; });
+    };
+    MidiBuffer on, off;
+    on.addEvent(MidiMessage::noteOn(0, 60, 100), 0);
+    off.addEvent(MidiMessage::noteOff(0, 60), 0);
+    {
+      PluginGraph g;
+      NoteNode *synth, *effect, *arp;
+      const auto s = add(g, 0, &synth);
+      g.connect(s, kOut);
+      check(!g.update(), "update() before the first prepare() is refused");
+      g.prepare(48000.0, 64, 2);
+      played(g, 1, &on);
+      const auto e = add(g, 0, &effect);
+      g.disconnect(s, kOut);
+      g.connect(s, e);
+      g.connect(e, kOut);
+      const bool silent = all(played(g, 1), 0.0f);
+      const bool took = g.needsPrepare() && g.update() && !g.needsPrepare();
+      check(silent && took && all(played(g, 2), 1.0f) && synth->prepared == 1 && effect->prepared == 1,
+            "an effect added to a chain with update(): the note held through it sounds on, and only the effect is prepared");
+      played(g, 1, &off);
+      check(all(played(g, 1), 0.0f), "...and ends when it is let go");
+
+      played(g, 1, &on);
+      const auto a = add(g, 0, &arp);
+      g.connectMidi(a, s);
+      check(synth->down.size() == 1 && g.update() && synth->down.empty() && synth->prepared == 2 && effect->prepared == 1,
+            "an arpeggiator put before a synth: the note it held from the keyboard, whose end now goes elsewhere, is over");
+      played(g, 1, &on);
+      check(synth->down.size() == 1, "...and it plays what the arpeggiator gives it");
+      g.removeNode(a);
+      check(g.update() && synth->down.empty() && synth->prepared == 3 && effect->prepared == 1, "...and taken out again, the same");
+
+      played(g, 1, &on);
+      effect->restart = true;
+      check(g.needsPrepare() && g.update() && !g.needsPrepare() && effect->prepared == 2 && synth->prepared == 3 && synth->down.size() == 1,
+            "one that asked for a restart is prepared, and the others are not");
+      effect->restart = true;
+      check(g.update() && effect->prepared == 3, "...asked for since needsPrepare() was called, too");
+      effect->refuses = true;
+      effect->restart = true;
+      const bool refused = !g.update() && all(played(g, 1), 0.0f);
+      g.removeNode(e);
+      g.connect(s, kOut);
+      check(refused && g.update() && all(played(g, 1), 1.0f) && synth->prepared == 3,
+            "one that refuses: silence, and with it taken out the rest goes on");
+      g.setOffline(true);
+      check(g.update() && synth->prepared == 4, "told of an export, all are prepared");
+      g.release();
+      check(g.update() && synth->prepared == 5, "...and after release()");
+      synth->refuses = true;
+      const bool wide = g.prepare(48000.0, 64, 4);
+      synth->refuses = false;
+      check(!wide && g.update() && synth->prepared == 7 && all(played(g, 1), 0.0f), "...and after a prepare() that was refused, as that was asked");
+    }
+    {
+      // Two ways to the output, one 100 late: an impulse on its way through
+      // both while something else is wired in.
+      PluginGraph g;
+      NoteNode *slow, *other;
+      const auto s = add(g, 100, &slow);
+      g.connect(kIn, s);
+      g.connect(s, kOut);
+      g.connect(kIn, kOut);
+      g.prepare(48000.0, 64, 2);
+      played(g, 1, nullptr, 1.0f);
+      add(g, 7, &other);
+      g.update();
+      const auto rest = played(g, 2);
+      check(rest[36] == 2.0f && std::count(rest.begin(), rest.end(), 0.0f) == 127, "what waits in a delay line is still in it");
+      played(g, 1, nullptr, 1.0f);
+      slow->latency = 130;
+      slow->lines.assign(2, std::deque<float>(130, 0.0f));
+      const bool noticed = g.needsPrepare() && g.update();
+      const auto later = played(g, 2);
+      check(noticed && slow->prepared == 1 && later[66] == 1.0f && std::count(later.begin(), later.end(), 0.0f) == 127,
+            "a latency that moved with no restart asked for is lined up again, with none prepared");
+      played(g, 1, nullptr, 1.0f);
+      check(played(g, 2)[66] == 2.0f, "...and both ways meet");
+    }
+    {
+      // A key's end on its way to a synth behind 200 samples, and then behind
+      // none: it may not overtake the beginning.
+      PluginGraph g;
+      NoteNode *late, *synth;
+      const auto l = add(g, 200, &late);
+      const auto s = add(g, 0, &synth);
+      g.connect(kIn, l);
+      g.connect(l, s);
+      g.connect(s, kOut);
+      g.prepare(48000.0, 64, 2);
+      played(g, 1, &on);
+      g.disconnect(l, s);
+      g.connect(kIn, s);
+      g.update();
+      played(g, 1, &off);
+      played(g, 6);
+      check(synth->down.empty() && synth->prepared == 1, "a note on its way when the delay before it goes is let go of too");
+      played(g, 1, &on);
+      g.connect(l, s);
+      g.update();
+      played(g, 1, &off);
+      const bool held = synth->down.size() == 1;
+      played(g, 6);
+      check(held && synth->down.empty(), "...and when the delay comes back");
+    }
+    {
+      PluginGraph g;
+      NoteNode *synth, *ready = new NoteNode(3), *side = new NoteNode(0);
+      const auto s = add(g, 0, &synth);
+      g.connect(s, kOut);
+      std::unique_ptr<HostedPlugin> held(ready), sided(side);
+      check(!g.prepareFor(*held), "prepareFor() before the first prepare() is refused");
+      g.prepare(48000.0, 64, 2);
+      const bool did = g.prepareFor(*held) && g.prepareFor(*sided);
+      const auto r = g.addNode(std::move(held));
+      g.connect(s, r);
+      g.connectMidi(s, r);
+      g.connect(r, kOut);
+      const auto k = g.addNode(std::move(sided));
+      g.connect(s, 0, k, 1);
+      check(did && g.update() && ready->prepared == 1 && g.latencySamples() == 3, "one prepared beforehand is not prepared again");
+      check(side->prepared == 2, "...but for a sidechain switched on since");
+      auto out = g.removeNode(r);
+      g.update();
+      const auto back = g.addNode(std::move(out));
+      check(g.update() && ready->prepared == 2 && g.node(back) == ready, "one taken out and put back starts afresh");
+    }
+    {
+      // In and out without a click: switched off around it.
+      PluginGraph g;
+      NoteNode *synth, *loud;
+      const auto s = add(g, 0, &synth);
+      g.connect(s, kOut);
+      g.prepare(48000.0, 64, 2);
+      played(g, 1, &on);
+      const auto n = add(g, 0, &loud); // it holds nothing: let it add a key of its own
+      g.connectMidi(s, n);
+      g.disconnect(s, kOut);
+      g.connect(s, n);
+      g.connect(n, kOut);
+      g.setBypassed(n, true);
+      g.update();
+      loud->down.insert(1);
+      std::vector<float> x = played(g, 1);
+      g.setBypassed(n, false);
+      for (const float v : played(g, 10)) x.push_back(v);
+      g.setBypassed(n, true);
+      for (const float v : played(g, 10)) x.push_back(v);
+      g.removeNode(n);
+      g.connect(s, kOut);
+      g.update();
+      for (const float v : played(g, 1)) x.push_back(v);
+      float step = 0.0f, most = 0.0f;
+      for (size_t i = 1; i < x.size(); ++i) {
+        step = (std::max)(step, std::fabs(x[i] - x[i - 1]));
+        most = (std::max)(most, x[i]);
+      }
+      check(step < 0.01f && most == 2.0f && x.front() == 1.0f && x.back() == 1.0f, "put in and taken out with setBypassed() around it, there is no step");
+    }
+
+    // Any change after any other, notes playing: none is left on, only what
+    // must be is prepared, and it sounds as one wired like it from the start.
+    int stuck = 0, apart = 0, refused = 0, needless = 0;
+    for (unsigned seed = 1; seed <= 400; ++seed) {
+      std::mt19937 rng(seed);
+      const auto pick = [&rng](int n) { return (int) (rng() % (unsigned) n); };
+      PluginGraph g;
+      std::vector<NoteNode*> here;
+      std::set<int> keys;
+      const auto grow = [&]() {
+        NoteNode* made;
+        add(g, pick(3) ? 0 : (uint32_t) pick(150), &made);
+        here.push_back(made);
+      };
+      for (int i = 0; i < 3; ++i) grow();
+      g.connect(kIn, 0);
+      g.connect(0, kOut);
+      g.prepare(48000.0, 64, 2);
+      for (int step = 0; step < 40; ++step) {
+        MidiBuffer notes;
+        const int key = pick(12);
+        if (keys.erase(key)) notes.addEvent(MidiMessage::noteOff(0, key), pick(64));
+        else if (keys.insert(key).second) notes.addEvent(MidiMessage::noteOn(0, key, 100), pick(64));
+        played(g, 1 + pick(2), &notes);
+        const int from = pick((int) here.size() + 1) - 1, to = pick((int) here.size() + 1) - 1;
+        const auto target = to < 0 ? kOut : (PluginGraph::NodeId) to;
+        const int what = pick(8);
+        std::vector<int> before;
+        for (NoteNode* n : here) before.push_back(n ? n->prepared : 0);
+        bool wiredOnly = false;
+        if (what < 2) g.connect((PluginGraph::NodeId) from, target), wiredOnly = true;
+        else if (what == 2) g.disconnect((PluginGraph::NodeId) from, target), wiredOnly = true;
+        else if (what == 3) g.connectMidi((PluginGraph::NodeId) from, target);
+        else if (what == 4) g.disconnectMidi((PluginGraph::NodeId) from, target);
+        else if (what == 5 && here.size() < 9) grow();
+        else if (what == 6 && from >= 0 && here[(size_t) from]) g.removeNode((PluginGraph::NodeId) from), here[(size_t) from] = nullptr;
+        else if (what == 7 && from >= 0) g.setBypassed((PluginGraph::NodeId) from, pick(2) == 0);
+        if (g.needsPrepare() && !g.update()) ++refused;
+        for (size_t i = 0; wiredOnly && i < before.size(); ++i) needless += here[i] && here[i]->prepared != before[i];
+      }
+      MidiBuffer end;
+      for (const int key : keys) end.addEvent(MidiMessage::noteOff(0, key), 0);
+      played(g, 1, &end);
+      played(g, 60);
+      for (NoteNode* n : here) stuck += n && !n->down.empty();
+      const auto ours = played(g, 60, &on, 1.0f);
+      g.prepare(48000.0, 64, 2);
+      played(g, 60);
+      const auto anew = played(g, 60, &on, 1.0f);
+      apart += ours != anew;
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "400 graphs changed 40 times each as they play: %d refused, %d keys stuck, %d plugins prepared for audio wiring alone, %d not as prepare() has them",
+                  refused, stuck, needless, apart);
+    check(refused == 0 && stuck == 0 && needless == 0 && apart == 0, line);
   }
 
   // ── What the graph itself holds per node ────────────────────────────────

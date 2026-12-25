@@ -107,7 +107,8 @@ public:
    *
    *  Nothing is joined up in its place, since only the caller knows what was
    *  meant to go round it: in a chain, connect() its neighbours. The other ids
-   *  stay as they are. Then prepare(), as after any change of the wiring. What
+   *  stay as they are. Then update() or prepare(), as after any change of the
+   *  wiring. What
    *  setOffline() gave the plugin does not go with it. */
   std::unique_ptr<HostedPlugin> removeNode(NodeId id) {
     if (!known(id)) return nullptr;
@@ -119,14 +120,19 @@ public:
         if (sources[e].from == id || target == id)
           disconnect(sources[e].from, sources[e].fromBus, target, sources[e].toBus);
     }
-    for (Node& n : nodes_)
-      n.midiSources.erase(std::remove(n.midiSources.begin(), n.midiSources.end(), id), n.midiSources.end());
+    for (Node& n : nodes_) {
+      const auto gone = std::remove(n.midiSources.begin(), n.midiSources.end(), id);
+      if (gone == n.midiSources.end()) continue;
+      n.midiSources.erase(gone, n.midiSources.end());
+      otherNotes(n);
+    }
     std::unique_ptr<HostedPlugin> plugin = std::move(nodes_[(size_t) id].plugin);
     nodes_[(size_t) id] = Node();
     prepared_ = false;
     // The graph's export is not the plugin's: taken out during one and put
     // back after it, by an undo, it went on playing live as if offline.
     if (plugin && offline_) plugin->setOffline(false);
+    if (plugin) plugin->readyFor_ = 0; // it still holds the notes it was playing
     return plugin;
   }
 
@@ -225,6 +231,7 @@ public:
     for (NodeId existing : sources)
       if (existing == from) return true;
     sources.push_back(from);
+    otherNotes(nodes_[(size_t) to]);
     prepared_ = false;
     return true;
   }
@@ -268,7 +275,7 @@ public:
 
   /** [main-thread, audio stopped] Undo connect(): the main output of `from`
    *  no longer goes to the main input of `to`. False when it did not. Then
-   *  prepare(). Two plugins change places by undoing what is around them and
+   *  update() or prepare(). Two plugins change places by undoing what is around them and
    *  connecting it the other way: a loop is only what is connected now. */
   bool disconnect(NodeId from, NodeId to) { return disconnect(from, 0, to, 0); }
   /** The same between any two buses. A plugin whose sidechain or extra output
@@ -304,6 +311,7 @@ public:
     const auto at = std::find(sources.begin(), sources.end(), from);
     if (at == sources.end()) return false;
     sources.erase(at);
+    otherNotes(nodes_[(size_t) to]);
     prepared_ = false;
     return true;
   }
@@ -479,13 +487,16 @@ public:
    * oversampling switch moved it left a diamond misaligned -- a comb filter --
    * with latencySamples() still reporting the old total. Nothing here can
    * realign while audio runs (the delay lines are sized for the old answer),
-   * so the owner is told, and prepares again with the audio stopped, as a
-   * host restarts a plugin. Sticky until that prepare().
+   * so the owner is told, and calls update() or prepare() with the audio
+   * stopped, as a host restarts a plugin. Sticky until then.
    */
   bool needsPrepare() {
     for (Node& n : nodes_) {
       if (!n.plugin) continue;
-      if (n.plugin->takeRestartRequest()) restartPending_ = true;
+      if (n.plugin->takeRestartRequest()) {
+        n.plugin->readyFor_ = 0;
+        restartPending_ = true;
+      }
       if (prepared_ && heldLatency(*n.plugin) != n.ownLatency) restartPending_ = true;
     }
     return !prepared_ || restartPending_;
@@ -514,21 +525,74 @@ public:
     // are.
     if (!topologicalOrder()) return false;
 
-    for (Node& n : nodes_)
-      if (n.plugin && !n.plugin->prepare(sampleRate, maxBlock_, channels_)) return false;
-
-    computeLatencies();
-    allocate();
-    restartPending_ = false;
-    prepared_ = true;
+    // One number for each prepare() of any graph, so that a plugin from
+    // another graph is not taken for one of this one's.
+    static std::atomic<uint64_t> made{0};
+    generation_ = made.fetch_add(1, std::memory_order_relaxed) + 1;
+    emptyLines();
+    for (Node& n : nodes_) {
+      n.fresh = true;
+      if (n.plugin && !prepareOne(*n.plugin, sampleRate)) return false;
+    }
+    settle();
     return true;
+  }
+
+  /** [main-thread, audio stopped] Take up a change of the wiring, a restart a
+   *  plugin asked for or a latency that moved, as prepare() does and at what
+   *  that was last given, with every plugin that need not be prepared again
+   *  left as it is: an effect added to a chain, and the notes held through it
+   *  sound on and the reverb behind it rings out. prepare() silences them all.
+   *
+   *  Prepared are those that are new, asked for it or had a bus switched on or
+   *  off; and those whose notes come from elsewhere now, or from one that is
+   *  prepared, since the end of a note they hold would not reach them.
+   *
+   *  Where the change makes something later the audio waits, silent, for as
+   *  long; where earlier, it skips. A plugin goes in without a click when it is
+   *  switched off with setBypassed() before this and on after it, and comes
+   *  out without one when it was switched off ten milliseconds before.
+   *
+   *  False before the first prepare(), or when a plugin refuses, with silence
+   *  until one of the two succeeds. */
+  bool update() {
+    if (generation_ == 0) return false;
+    prepared_ = false;
+    if (!topologicalOrder()) return false;
+    for (const NodeId id : order_) {
+      Node& n = nodes_[(size_t) id];
+      if (n.plugin->takeRestartRequest()) n.plugin->readyFor_ = 0;
+      for (const NodeId from : n.midiSources)
+        if (valid(from) && nodes_[(size_t) from].fresh) otherNotes(n);
+      if (n.plugin->readyFor_ == generation_) continue;
+      n.fresh = true;
+      if (!prepareOne(*n.plugin, sampleRate_)) return false;
+    }
+    settle();
+    return true;
+  }
+
+  /** [main-thread, while audio runs too] Prepare a plugin that is not in the
+   *  graph yet as update() would, which then finds it done: the audio stands
+   *  still for the wiring and not for the plugin's loading of its samples.
+   *  Switch on the buses it will use first, with HostedPlugin::setBusActive().
+   *  False before the first prepare(), or when the plugin refuses. */
+  bool prepareFor(HostedPlugin& plugin) const {
+    if (generation_ == 0) return false;
+    plugin.setOffline(offline_);
+    if (automationRoom_ > 0) plugin.setAutomationRoom(automationRoom_);
+    return prepareOne(plugin, sampleRate_);
   }
 
   /** [main-thread, audio stopped] Release every plugin. The graph is
    *  unprepared afterwards, and outputs silence until prepare(). */
   void release() {
-    for (Node& n : nodes_)
-      if (n.plugin) n.plugin->release();
+    for (Node& n : nodes_) {
+      if (!n.plugin) continue;
+      n.plugin->release();
+      n.plugin->readyFor_ = 0;
+    }
+    emptyLines();
     prepared_ = false;
   }
 
@@ -848,6 +912,13 @@ private:
       sysex.clear();
       bytes.clear();
     }
+    bool empty() const { return events.empty() && sysex.empty(); }
+    /** What is on its way is this much later, or earlier but not past. All of
+     *  it alike, or a note's end could overtake its beginning. */
+    void shift(int64_t by) {
+      for (Event& e : events) e.at = shifted(e.at, by, now);
+      for (Sysex& s : sysex) s.at = shifted(s.at, by, now);
+    }
     void add(const MidiMessage& m, uint64_t at, MidiBuffer& out) {
       if (events.size() == kEvents) {
         out.addEvent(events.front().message, 0);
@@ -884,6 +955,11 @@ private:
       now = end;
     }
   };
+
+  static uint64_t shifted(uint64_t at, int64_t by, uint64_t now) {
+    const int64_t left = (int64_t) (at - now) + by;
+    return at > now && left > 0 ? now + (uint64_t) left : now;
+  }
 
   struct Node;
   /** A node's notes, each as late as the audio it belongs to. */
@@ -968,6 +1044,8 @@ private:
     uint32_t latencyIn = 0;  ///< How late this node's INPUT is, once aligned.
     uint32_t latencyOut = 0; ///< ...and its output, after the plugin's own delay.
     uint32_t ownLatency = 0; ///< The plugin's own, as aligned for at prepare().
+    uint32_t wasIn = 0, wasOut = 0; ///< latencyIn and latencyOut before this update().
+    bool fresh = true;              ///< Prepared since the graph last ran, or to be: it holds nothing.
     std::vector<float> buffer; ///< Its channels, maxBlock samples each, end to end.
   };
 
@@ -1100,6 +1178,51 @@ private:
     return reached == nodes_.size();
   }
 
+  bool prepareOne(HostedPlugin& plugin, double sampleRate) const {
+    plugin.takeRestartRequest(); // this is it
+    plugin.readyFor_ = 0;
+    if (!plugin.prepare(sampleRate, maxBlock_, channels_)) return false;
+    plugin.readyFor_ = generation_;
+    return true;
+  }
+
+  /** Its notes come from elsewhere: what it holds has to go. */
+  void otherNotes(Node& n) {
+    if (n.plugin && !n.fresh) n.plugin->readyFor_ = 0;
+  }
+
+  /** With every plugin prepared: line them up, and make what they run in. */
+  void settle() {
+    computeLatencies();
+    allocate();
+    for (Node& n : nodes_) n.fresh = false;
+    restartPending_ = false;
+    prepared_ = true;
+  }
+
+  void emptyLines() {
+    const auto empty = [](std::vector<Edge>& edges) {
+      for (Edge& e : edges) {
+        e.write = e.samples = 0;
+        e.held.clear();
+      }
+    };
+    for (Node& n : nodes_) empty(n.sources);
+    empty(outputSources_);
+  }
+
+  /** A delay of `from` samples made one of `to`, with what is in it. */
+  void stretch(std::vector<std::vector<float>>& held, uint32_t& write, uint32_t from, uint32_t to) const {
+    if (from == to) return;
+    held.resize(to > 0 ? channels_ : 0);
+    for (std::vector<float>& ring : held) {
+      std::vector<float> made(to, 0.0f);
+      for (uint32_t i = 1; i <= (std::min)(from, to); ++i) made[to - i] = ring[(write + from - i) % from];
+      ring.swap(made);
+    }
+    write = 0;
+  }
+
   bool endpointOrNode(NodeId id) const { return id == kInput || id == kOutput || valid(id); }
 
   float* channelOf(std::vector<float>& storage, uint32_t c) {
@@ -1179,6 +1302,8 @@ private:
   void computeLatencies() {
     for (NodeId id : order_) {
       Node& n = nodes_[(size_t) id];
+      n.wasIn = n.latencyIn;
+      n.wasOut = n.latencyOut;
       uint32_t latest = 0;
       for (const Edge& e : n.sources) latest = (std::max)(latest, latencyOf(e.from));
       for (const NodeId from : n.midiSources) latest = (std::max)(latest, latencyOf(from));
@@ -1205,6 +1330,8 @@ private:
     return reported < kMaxLatency ? reported : kMaxLatency;
   }
 
+  /** What a plugin that was not prepared again has on its way to it is kept,
+   *  and what waits between two of them. */
   void allocate() {
     inputBuffer_.assign((size_t) channels_ * maxBlock_, 0.0f);
     mixBuffer_.assign((size_t) channels_ * maxBlock_, 0.0f);
@@ -1215,27 +1342,47 @@ private:
       for (const NodeId from : n.midiSources)
         if (from == kInput || valid(from)) // from its input on, which is where they come from while it is off
           late = late || (from == kInput ? 0 : nodes_[(size_t) from].latencyIn) < n.latencyIn;
-      n.lateNotes.reset(late ? new NoteLine() : nullptr);
+      const int64_t later = (int64_t) n.latencyIn - (int64_t) n.wasIn;
+      if (n.fresh || !n.lateNotes) {
+        n.lateNotes.reset(late ? new NoteLine() : nullptr);
+      } else {
+        // Each source has a lateness of its own, so where one has moved those
+        // notes go at once, in their order.
+        bool moved = later != 0;
+        for (const NodeId from : n.midiSources)
+          if (valid(from)) {
+            const Node& s = nodes_[(size_t) from];
+            moved = moved || s.latencyIn != s.wasIn || s.latencyOut != s.wasOut;
+          }
+        if (moved) n.lateNotes->shift(n.midiSources.empty() ? later : -(int64_t) (kMaxLatency) * 2);
+        if (!late && n.lateNotes->empty()) n.lateNotes.reset();
+      }
       // As many blocks' worth as are on their way at once, and one more.
-      for (Automated& m : n.moves) m.at = clock_;
+      for (Automated& m : n.moves) m.at = n.fresh ? clock_ : shifted(m.at, later, clock_);
       n.moves.reserve((size_t) (std::min)((uint64_t) automationRoom_ * (n.latencyIn / maxBlock_ + 2), (uint64_t) 1 << 18));
       // Made once and kept: a node whose last source is taken away has it
       // over, which is less than making it again.
       if ((late || !n.midiSources.empty()) && !n.midiIn) n.midiIn.reset(new MidiBuffer());
       Dry& dry = *n.dry;
       dry.hasInput = n.plugin->hasAudioInput();
-      dry.samples = n.ownLatency;
-      dry.held.assign(dry.samples > 0 ? channels_ : 0, std::vector<float>(dry.samples, 0.0f));
-      dry.notesOut.reset();
+      if (n.fresh) {
+        dry.samples = n.ownLatency;
+        dry.held.assign(dry.samples > 0 ? channels_ : 0, std::vector<float>(dry.samples, 0.0f));
+        dry.clear();
+      } else {
+        stretch(dry.held, dry.write, dry.samples, n.ownLatency);
+        dry.samples = n.ownLatency;
+      }
+      bool read = false; // anybody to hear its notes
+      for (const Node& to : nodes_)
+        read = read || (to.plugin && std::any_of(to.midiSources.begin(), to.midiSources.end(),
+                                                 [&](NodeId from) { return valid(from) && &nodes_[(size_t) from] == &n; }));
+      if (read && dry.notesOut && !n.fresh) continue;
+      dry.notesOut.reset(read ? new MidiBuffer() : nullptr);
       dry.keys.reset();
       dry.pedals.reset();
       dry.notesDry = dry.wanted.load(std::memory_order_relaxed);
-      dry.clear();
     }
-    for (const Node& n : nodes_)
-      for (const NodeId from : n.midiSources)
-        if (n.plugin && valid(from) && !nodes_[(size_t) from].dry->notesOut)
-          nodes_[(size_t) from].dry->notesOut.reset(new MidiBuffer());
     fadeStep_ = (float) (1.0 / (std::max)(1.0, 0.01 * sampleRate_));
 
     // Which buses besides the main ones are used, on both sides of an edge.
@@ -1271,10 +1418,9 @@ private:
           for (const SideOutput& o : nodes_[(size_t) e.from].sideOutputs)
             if (o.bus == e.fromBus) e.source = &o.buffer;
         const uint32_t have = latencyOf(e.from);
-        e.samples = have < target ? target - have : 0; // none for the latest
-        e.write = 0;
-        e.held.clear();
-        if (e.samples > 0) e.held.assign(channels_, std::vector<float>(e.samples, 0.0f));
+        const uint32_t samples = have < target ? target - have : 0; // none for the latest
+        stretch(e.held, e.write, e.samples, samples);
+        e.samples = samples;
       }
     };
     for (Node& n : nodes_) lineUp(n.sources, n.latencyIn);
@@ -1364,6 +1510,7 @@ private:
   float fadeStep_ = 1.0f; // a sample's part of setBypassed()'s fade
   uint32_t automationRoom_ = 0;
   uint64_t clock_ = 0; // samples run since the graph was made
+  uint64_t generation_ = 0; // which prepare() this is, 0 before the first
   /** The caller's MIDI for one slice of an over-long block. */
   MidiBuffer sliceMidi_;
   uint32_t maxBlock_ = 0, channels_ = 2, outputLatency_ = 0;
