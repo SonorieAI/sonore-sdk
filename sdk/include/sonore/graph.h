@@ -34,6 +34,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bitset>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -89,6 +91,7 @@ public:
     // something different every time one is added.
     nodes_.emplace_back();
     nodes_.back().plugin = std::move(plugin);
+    nodes_.back().dry.reset(new Dry());
     if (offline_) nodes_.back().plugin->setOffline(true);
     prepared_ = false;
     return (NodeId) (nodes_.size() - 1);
@@ -138,6 +141,28 @@ public:
    *  and editor; null for an endpoint, an id out of range or one taken out. */
   HostedPlugin* node(NodeId id) {
     return valid(id) ? nodes_[(size_t) id].plugin.get() : nullptr;
+  }
+
+  /** [any thread] Switch a plugin off, or on again, while audio runs. False
+   *  for an id that has none.
+   *
+   *  It is the graph's own switch and any plugin has it, one with no bypass of
+   *  its own too. What goes into the plugin's main input comes out instead, as
+   *  late as the plugin is, so nothing in the graph moves; one way fades into
+   *  the other over ten milliseconds. An instrument is silent, and so are its
+   *  other outputs and an effect's. Notes wired out of it are those wired in,
+   *  and any it was holding are let go.
+   *
+   *  The plugin goes on running, unheard: it is in step with the song when it
+   *  comes back, and costs what it did. */
+  bool setBypassed(NodeId id, bool bypassed) {
+    if (!known(id)) return false;
+    nodes_[(size_t) id].dry->wanted.store(bypassed, std::memory_order_relaxed);
+    return true;
+  }
+  /** [any thread] What setBypassed() was last given; false to begin with. */
+  bool isBypassed(NodeId id) const {
+    return known(id) && nodes_[(size_t) id].dry->wanted.load(std::memory_order_relaxed);
   }
 
   /** Route one node's emitted NOTES into another's input.
@@ -270,7 +295,8 @@ public:
   };
 
   /** [main-thread] The whole graph into `out`, which is cleared first: which
-   *  plugins, how they are connected, and each one's saveState(). False when a
+   *  plugins, how they are connected, which are switched off, and each one's
+   *  saveState(). False when a
    *  plugin had no state to give; the rest is written all the same. The rate,
    *  the block size and what setOffline() was given are not in it. */
   bool saveState(std::vector<uint8_t>& out) const {
@@ -295,6 +321,7 @@ public:
       if (!has && n.plugin) all = false;
       put(out, has ? 1u : 0u);
       put(out, state.data(), state.size());
+      put(out, isBypassed((NodeId) i) ? 1u : 0u);
     }
     const auto putEdges = [&out](const std::vector<Edge>& edges) {
       put(out, (uint32_t) edges.size());
@@ -380,7 +407,8 @@ public:
    *  in samples, on top of latencySamples(): what an export renders past the
    *  end. An echo into a reverb rings for the two together, since the reverb
    *  hears the echo out, and of several ways to the output it is the longest.
-   *  kEndlessTail when one never stops, so cap it; 0 before prepare().
+   *  kEndlessTail when one never stops, so cap it; 0 before prepare(). One
+   *  that is switched off adds nothing.
    *
    *  The plugins are asked each time, so a decay turned up is in it. */
   uint32_t tailSamples() const {
@@ -398,8 +426,8 @@ public:
       // The last note of an arpeggiator is as late as its last echo.
       for (NodeId s : n.midiSources)
         if (valid(s)) before = (std::max)(before, tails[(size_t) s]);
-      tails[(size_t) id] =
-          (uint32_t) (std::min)((uint64_t) before + n.plugin->tailSamples(), (uint64_t) kEndlessTail);
+      const uint32_t own = isBypassed(id) ? 0 : n.plugin->tailSamples();
+      tails[(size_t) id] = (uint32_t) (std::min)((uint64_t) before + own, (uint64_t) kEndlessTail);
     }
     return longest(outputSources_);
   }
@@ -480,6 +508,8 @@ public:
     };
     for (Node& n : nodes_) clear(n.sources);
     clear(outputSources_);
+    for (Node& n : nodes_)
+      if (n.plugin) n.dry->clear();
   }
 
   /**
@@ -592,15 +622,10 @@ private:
         MidiBuffer& in = *n.midiIn; // made by allocate() for every node with a source
         in.clear();
         for (NodeId src : n.midiSources) {
+          // Made by allocate() for every node a wire leaves.
           const MidiBuffer* from =
-              (src == kInput) ? midi : (valid(src) ? &nodes_[(size_t) src].plugin->producedMidi()
-                                                   : nullptr);
-          if (!from) continue;
-          for (const auto& e : *from) in.addEvent(e.getMessage(), e.samplePosition);
-          // SysEx too: an explicitly wired node lost every SysEx message the
-          // same source gave an unwired one.
-          for (const auto* s = from->sysexBegin(); s != from->sysexEnd(); ++s)
-            in.addSysex(from->sysexData(*s), s->length, s->samplePosition);
+              (src == kInput) ? midi : (valid(src) ? nodes_[(size_t) src].dry->notesOut.get() : nullptr);
+          if (from) addAll(in, *from);
         }
         notes = &in;
       }
@@ -610,9 +635,22 @@ private:
         if (n.latencyIn > 0) transportdetail::advance(here, -(double) n.latencyIn / sampleRate_);
         n.plugin->setTransport(here);
       }
+      Dry& dry = *n.dry;
+      const bool off = dry.wanted.load(std::memory_order_relaxed);
+      // The sidechains have taken what was in the mix buffer.
+      const bool heard = off || dry.mix > 0.0f;
+      if (heard || dry.samples > 0) holdBack(dry, pointers, frames);
       AudioBlock<float> block(pointers, channels_, frames);
       n.plugin->process(block, notes);
       for (SideOutput& side : n.sideOutputs) keep(n.plugin->busOutput(side.bus), side, frames);
+      if (heard) {
+        const float from = dry.mix;
+        for (uint32_t c = 0; c < channels_; ++c)
+          dry.mix = blend(pointers[c], dry.hasInput ? channelOf(mixBuffer_, c) : nullptr, from, off, frames);
+        for (SideOutput& side : n.sideOutputs)
+          for (uint32_t c = 0; c < channels_; ++c) blend(channelOf(side.buffer, c), nullptr, from, off, frames);
+      }
+      if (dry.notesOut) passNotes(dry, off, notes, n.plugin->producedMidi());
     }
 
     float* summed[8];
@@ -622,6 +660,105 @@ private:
       float* dst = io.getChannelPointer(c);
       if (c < channels_) std::memcpy(dst, summed[c], frames * sizeof(float));
       else std::memset(dst, 0, frames * sizeof(float));
+    }
+  }
+
+  /** What a node gives while it is switched off, and how far it is. */
+  struct Dry {
+    std::atomic<bool> wanted{false};
+    bool hasInput = false;  ///< Its dry signal is its input; an instrument's is silence.
+    float mix = 0.0f;       ///< 0 the plugin, 1 the dry signal, and what is between in a fade.
+    uint32_t samples = 0;   ///< The plugin's latency, which the dry signal has as well.
+    uint32_t write = 0;     ///< Where the next sample goes in each ring.
+    std::vector<std::vector<float>> held; ///< One ring per channel, kept up while it is on too.
+    /** For a node whose notes go somewhere: this block's, the keys that are
+     *  down after it, the channels whose pedal is, and whose notes they are. */
+    std::unique_ptr<MidiBuffer> notesOut;
+    std::bitset<16 * 128> keys;
+    std::bitset<16> pedals;
+    bool notesDry = false;
+
+    /** From nothing: after prepare(), or a jump. No fade from what was. */
+    void clear() {
+      for (auto& channel : held) std::fill(channel.begin(), channel.end(), 0.0f);
+      write = 0;
+      mix = wanted.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+    }
+  };
+
+  /** What goes into a node, into the mix buffer as late as the plugin is. */
+  void holdBack(Dry& dry, float* const* in, uint32_t frames) {
+    uint32_t w = dry.write;
+    for (uint32_t c = 0; c < channels_; ++c) {
+      float* out = channelOf(mixBuffer_, c);
+      if (dry.samples == 0) {
+        std::memcpy(out, in[c], frames * sizeof(float));
+        continue;
+      }
+      float* ring = dry.held[c].data();
+      w = dry.write;
+      for (uint32_t i = 0; i < frames;) {
+        const uint32_t run = (std::min)(frames - i, dry.samples - w);
+        std::memcpy(out + i, ring + w, run * sizeof(float));
+        std::memcpy(ring + w, in[c] + i, run * sizeof(float));
+        i += run;
+        w = w + run == dry.samples ? 0 : w + run;
+      }
+    }
+    dry.write = w;
+  }
+
+  /** `wet` on its way to `dry`, null for silence, or back, from `mix`. Returns
+   *  where that is after the block. */
+  float blend(float* wet, const float* dry, float mix, bool toDry, uint32_t frames) const {
+    const float end = toDry ? 1.0f : 0.0f;
+    uint32_t i = 0;
+    for (; i < frames && mix != end; ++i) {
+      mix = toDry ? (std::min)(mix + fadeStep_, 1.0f) : (std::max)(mix - fadeStep_, 0.0f);
+      wet[i] += mix * ((dry ? dry[i] : 0.0f) - wet[i]);
+    }
+    if (!toDry || i == frames) return mix;
+    // Copied rather than mixed: what the plugin puts out is not there at all,
+    // and need not be a number.
+    if (dry) std::memcpy(wet + i, dry + i, (frames - i) * sizeof(float));
+    else std::memset(wet + i, 0, (frames - i) * sizeof(float));
+    return mix;
+  }
+
+  static void addAll(MidiBuffer& to, const MidiBuffer& from) {
+    for (const auto& e : from) to.addEvent(e.getMessage(), e.samplePosition);
+    // SysEx too: an explicitly wired node lost every SysEx message the
+    // same source gave an unwired one.
+    for (const auto* s = from.sysexBegin(); s != from.sysexEnd(); ++s)
+      to.addSysex(from.sysexData(*s), s->length, s->samplePosition);
+  }
+
+  /** The notes a node gives this block: the plugin's, or those it was given.
+   *  Whoever hears them hears of only one of the two, so on a change what the
+   *  other was holding is let go. It would never have been. */
+  static void passNotes(Dry& dry, bool off, const MidiBuffer* in, const MidiBuffer& made) {
+    MidiBuffer& out = *dry.notesOut;
+    out.clear();
+    if (off != dry.notesDry) {
+      dry.notesDry = off;
+      for (int channel = 0; channel < 16; ++channel)
+        if (dry.pedals[(size_t) channel]) out.addEvent(MidiMessage::controlChange(channel, 64, 0), 0);
+      for (size_t k = 0; dry.keys.any() && k < dry.keys.size(); ++k)
+        if (dry.keys[k]) out.addEvent(MidiMessage::noteOff((int) (k / 128), (int) (k % 128)), 0);
+      dry.keys.reset();
+      dry.pedals.reset();
+    }
+    const MidiBuffer* const heard = off ? in : &made;
+    if (!heard) return;
+    addAll(out, *heard);
+    for (const auto& e : *heard) {
+      const MidiMessage m = e.getMessage();
+      const size_t channel = (size_t) m.getChannel() & 15;
+      if (m.isNoteOn()) dry.keys.set(channel * 128 + (size_t) m.getNoteNumber());
+      else if (m.isNoteOff()) dry.keys.reset(channel * 128 + (size_t) m.getNoteNumber());
+      else if (m.isController() && m.getControllerNumber() == 64) dry.pedals[channel] = m.getControllerValue() >= 64;
+      else if (m.isController() && (m.getControllerNumber() == 120 || m.getControllerNumber() >= 123))
+        for (size_t k = 0; k < 128; ++k) dry.keys.reset(channel * 128 + k);
     }
   }
 
@@ -656,6 +793,7 @@ private:
   struct Node {
     std::unique_ptr<HostedPlugin> plugin; ///< The plugin, owned here; null once it is taken out.
     std::unique_ptr<Lost> lost;           ///< What a session says of one that is not here.
+    std::unique_ptr<Dry> dry;             ///< Its switch; null only in a place given up.
     std::vector<Edge> sources;            ///< The audio that is summed into its inputs.
     std::vector<uint32_t> sideInputs;     ///< The inputs besides the main one that have any.
     std::vector<SideOutput> sideOutputs;  ///< The outputs besides the main one that are read.
@@ -735,8 +873,12 @@ private:
       PluginDescription& d = lost->description;
       for (std::string* s : {&d.format, &d.id, &d.path, &d.name, &d.vendor, &d.version, &d.features})
         if (!in.bytes(*s)) return false;
-      if (!in.flag(d.isInstrument) || !in.flag(lost->hasState) || !in.bytes(lost->state)) return false;
+      bool bypassed = false;
+      if (!in.flag(d.isInstrument) || !in.flag(lost->hasState) || !in.bytes(lost->state) || !in.flag(bypassed))
+        return false;
       nodes_.back().lost = std::move(lost);
+      nodes_.back().dry.reset(new Dry());
+      nodes_.back().dry->wanted.store(bypassed, std::memory_order_relaxed);
     }
     const auto readEdges = [&](std::vector<Edge>& edges, NodeId to) {
       uint32_t n = 0;
@@ -910,7 +1052,21 @@ private:
       // Made once and kept: a node whose last source is taken away has it
       // over, which is less than making it again.
       if (!n.midiSources.empty() && !n.midiIn) n.midiIn.reset(new MidiBuffer());
+      Dry& dry = *n.dry;
+      dry.hasInput = n.plugin->hasAudioInput();
+      dry.samples = n.ownLatency;
+      dry.held.assign(dry.samples > 0 ? channels_ : 0, std::vector<float>(dry.samples, 0.0f));
+      dry.notesOut.reset();
+      dry.keys.reset();
+      dry.pedals.reset();
+      dry.notesDry = dry.wanted.load(std::memory_order_relaxed);
+      dry.clear();
     }
+    for (const Node& n : nodes_)
+      for (const NodeId from : n.midiSources)
+        if (n.plugin && valid(from) && !nodes_[(size_t) from].dry->notesOut)
+          nodes_[(size_t) from].dry->notesOut.reset(new MidiBuffer());
+    fadeStep_ = (float) (1.0 / (std::max)(1.0, 0.01 * sampleRate_));
 
     // Which buses besides the main ones are used, on both sides of an edge.
     const auto need = [this](const std::vector<Edge>& edges, Node* to) {
@@ -1035,6 +1191,7 @@ private:
   std::vector<NodeId> order_;
 
   std::vector<float> inputBuffer_, mixBuffer_;
+  float fadeStep_ = 1.0f; // a sample's part of setBypassed()'s fade
   /** The caller's MIDI for one slice of an over-long block. */
   MidiBuffer sliceMidi_;
   uint32_t maxBlock_ = 0, channels_ = 2, outputLatency_ = 0;

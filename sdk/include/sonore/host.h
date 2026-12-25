@@ -1128,8 +1128,9 @@ public:
    *
    *  Returns false when the plugin exposes none, which is legal: an
    *  instrument has no dry signal to pass through, so bypassing it means
-   *  nothing. A caller that gets false should route around the plugin itself
-   *  rather than assume it worked. */
+   *  nothing. A caller that gets false should route around the plugin itself,
+   *  which PluginGraph::setBypassed() does for any plugin, rather than assume
+   *  it worked. */
   virtual bool setBypassed(bool bypassed) = 0;
   /** [main-thread] True when the plugin's own bypass is on. False when it is
    *  off or the plugin has none (see hasBypass()). */

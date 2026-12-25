@@ -986,6 +986,10 @@ const MAP = [
    "kept, and findPlugin() among those scanned. tests/graph_unit_test.cpp, " +
    "graph_test.cpp",
    "using Loader"],
+  ["client", "any plugin of a graph switched off while audio runs",
+   "graph.h: PluginGraph::setBypassed(), its input in its place at the same " +
+   "latency, faded, notes let go. tests/graph_unit_test.cpp",
+   "bool setBypassed(NodeId"],
   ["client", "a hosted plugin's parameters renamed while it runs",
    "host.h: takeParameterInfoChanged(), from CLAP_PARAM_RESCAN_INFO, VST3's " +
    "kParamTitlesChanged and an AU's ParameterInfo. tests/host_params_test.cpp, " +

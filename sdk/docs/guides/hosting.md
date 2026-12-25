@@ -143,6 +143,9 @@ sidechain that is not fed for a block hears silence.
 
   `restored.missing` names the plugins that are not installed. They stay in the session,
   settings and connections, when it is saved again;
+- `setBypassed()` switches one plugin off while audio runs, whether or not it has a bypass
+  of its own: its input comes out instead, as late as the plugin is, with a short fade.
+  The plugin goes on running, so this saves no processor time;
 - `setOffline()` tells every plugin in it of an export;
 - `setTransport()` tells every plugin in it, one behind a latency the time of the
   music that reaches it.

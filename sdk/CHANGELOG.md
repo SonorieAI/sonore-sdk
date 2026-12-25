@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- `PluginGraph::setBypassed()` and `isBypassed()`: any plugin of a graph switched off and on while audio runs, one with no bypass of its own too. Its input comes out in its place, as late as the plugin is, so the rest of the graph keeps its timing; the change is faded over ten milliseconds, and no note is left hanging by it. Saved with the graph.
 - `PluginGraph::saveState()` and `loadState()`: a whole graph with a session, its plugins, their states and what is connected to what. A plugin that is not installed keeps its place and its state, and is saved again. The application finds each plugin itself, with `findPlugin()` among those it scanned: the file a session names is not loaded for being named.
 - `PluginGraph::removeNode()`, `disconnect()` and `disconnectMidi()`: a plugin comes out of a graph and back to the caller, two change places, and a connection is undone, without loading anything again. A node's id stays its own.
 - `PluginGraph::tailSamples()`: how long a graph rings on after its input stops, the longest way through it, for an export to render past the end.

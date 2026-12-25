@@ -14,12 +14,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <exception>
+#include <initializer_list>
+#include <limits>
 #include <memory>
 #include <new>
+#include <string>
 #include <vector>
 
 using namespace sonore;
@@ -28,7 +32,9 @@ using namespace sonore::host;
 // The heap bytes handed out and not yet given back, for what the graph holds
 // per node. Each block carries its size in front of it.
 static std::atomic<long long> g_liveBytes{0};
+static std::atomic<long long> g_blocksMade{0}; // and how many there ever were
 void* operator new(std::size_t n) {
+  g_blocksMade.fetch_add(1, std::memory_order_relaxed);
   void* p = std::malloc(n + 16);
   if (!p) throw std::bad_alloc();
   *static_cast<std::size_t*>(p) = n;
@@ -361,6 +367,7 @@ int main() {
     r.connect(middle, end);
     r.connectMidi(first, end);
     r.connect(end, PluginGraph::kOutput);
+    r.setBypassed(end, true);
     std::vector<uint8_t> saved, again;
     check(r.saveState(saved) && r.saveState(again) && saved == again, "a graph is saved, and twice the same");
 
@@ -376,7 +383,8 @@ int main() {
     PluginGraph s;
     s.addNode(kept(77, "before"));
     check(s.loadState(saved.data(), saved.size(), load, &restored) && restored.whole() && asked == 3 && s.size() == 4 &&
-              !s.node(gone) && s.node(middle)->description().id == "b" && s.needsPrepare(),
+              !s.node(gone) && s.node(middle)->description().id == "b" && s.needsPrepare() && s.isBypassed(end) &&
+              !s.isBypassed(middle),
           "it comes back, every node with its id, in place of what was there");
     check(s.prepare(48000.0, 64, 2) && s.latencySamples() == 315, "connected as it was, with each one's state");
     hits = impulse(s, 64, 6);
@@ -467,7 +475,7 @@ int main() {
     const auto ring = [&](bool closed) {
       big.resize(4);
       u32(1), u32(many);
-      for (uint32_t i = 0; i < many; ++i) for (int k = 0; k < 11; ++k) u32(k == 0 ? 1 : 0);
+      for (uint32_t i = 0; i < many; ++i) for (int k = 0; k < 12; ++k) u32(k == 0 ? 1 : 0);
       for (uint32_t i = 0; i < many; ++i)
         u32(1), u32(i > 0 ? i - 1 : closed ? many - 1 : (uint32_t) PluginGraph::kInput), u32(0), u32(0), u32(0);
       u32(0);
@@ -480,6 +488,167 @@ int main() {
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     std::snprintf(line, sizeof(line), "a loop through %u of them is found, and soon (%.3f s)", many, took);
     check(open && !looped && took < 2.0, line);
+  }
+
+  // ── Switched off, while it plays ────────────────────────────────────────
+  {
+    // Turns its input over, 100 samples late, so that wet, dry and out of step
+    // can each be told by ear.
+    struct Inverter : DelayNode {
+      Inverter() : DelayNode(100) {}
+      void process(AudioBlock<float>& io, const MidiBuffer* midi) override {
+        DelayNode::process(io, midi);
+        for (size_t c = 0; c < io.getNumChannels(); ++c)
+          for (size_t i = 0; i < io.getNumSamples(); ++i) io.getChannelPointer(c)[i] *= gain;
+      }
+      float gain = -1.0f;
+    };
+    PluginGraph r;
+    Inverter* plugin = new Inverter;
+    const auto id = r.addNode(std::unique_ptr<HostedPlugin>(plugin));
+    r.connect(PluginGraph::kInput, id);
+    r.connect(id, PluginGraph::kOutput);
+    r.prepare(48000.0, 64, 2);
+    long t = 0;
+    const auto in = [](long at) { return at < 0 ? 0.0f : (float) std::sin(at * 0.013) * 0.5f; };
+    // As far from the wet and from the dry as any sample is, and the steepest step.
+    float fromWet = 0.0f, fromDry = 0.0f, step = 0.0f, last = 0.0f;
+    const auto play = [&](int blocks) {
+      fromWet = fromDry = step = 0.0f;
+      for (int b = 0; b < blocks; ++b) {
+        float l[64], q[64];
+        for (int i = 0; i < 64; ++i) l[i] = q[i] = in(t + i);
+        float* ch[2] = {l, q};
+        AudioBlock<float> io(ch, 2, 64);
+        r.process(io);
+        for (int i = 0; i < 64; ++i, ++t) {
+          fromWet = (std::max)(fromWet, std::fabs(l[i] + in(t - 100)));
+          fromDry = (std::max)(fromDry, std::fabs(l[i] - in(t - 100)));
+          step = (std::max)(step, std::fabs(l[i] - last));
+          last = l[i];
+        }
+      }
+    };
+    play(20);
+    const bool wet = fromWet == 0.0f && !r.isBypassed(id);
+    check(r.setBypassed(id, true) && r.isBypassed(id) && !r.needsPrepare() && r.latencySamples() == 100,
+          "a plugin with no bypass of its own is switched off as audio runs");
+    play(8); // 480 samples of fade are done in these 512
+    const float down = step;
+    play(20);
+    const bool dry = fromDry == 0.0f;
+    r.setBypassed(id, false);
+    play(8);
+    const float up = step;
+    play(20);
+    char line[200];
+    std::snprintf(line, sizeof(line), "what goes in comes out, to the sample, as late as the plugin is; and the plugin "
+                  "again after (steepest step %.4f and %.4f, the sine's own 0.0065)", (double) down, (double) up);
+    check(wet && dry && fromWet == 0.0f && down < 0.01f && up < 0.01f, line);
+    r.setBypassed(id, true);
+    play(3); // and back, halfway through the fade
+    r.setBypassed(id, false);
+    play(8); // the way back is as long as the way there was
+    const float back = step;
+    play(20);
+    std::snprintf(line, sizeof(line), "a change of mind halfway makes no step either (%.4f)", (double) back);
+    check(back < 0.01f && fromWet == 0.0f, line);
+    plugin->gain = std::numeric_limits<float>::quiet_NaN();
+    r.setBypassed(id, true);
+    r.reset(); // which does not fade
+    play(20);
+    check(std::isfinite(last) && r.prepare(48000.0, 64, 2), "one that puts out no numbers is kept out altogether");
+    r.setBypassed(id, false);
+    plugin->gain = 1.0f;
+    check(!r.setBypassed(99, true) && !r.isBypassed(99) && !r.setBypassed(PluginGraph::kInput, true), "nobody else has the switch");
+  }
+  {
+    // Notes: an octave up, held until told otherwise, and a tail nobody hears.
+    struct Octave : RingNode {
+      Octave() : RingNode(500) {}
+      bool hasAudioInput() const override { return false; } // an instrument besides
+      void process(AudioBlock<float>& io, const MidiBuffer* midi) override {
+        for (size_t c = 0; c < io.getNumChannels(); ++c)
+          for (size_t i = 0; i < io.getNumSamples(); ++i) io.getChannelPointer(c)[i] = 0.25f;
+        produced.clear();
+        if (!midi) return;
+        for (const auto& e : *midi) {
+          const MidiMessage m = e.getMessage();
+          produced.addEvent(m.isNoteOn() ? MidiMessage::noteOn(m.getChannel(), m.getNoteNumber() + 12, 90)
+                                         : MidiMessage::noteOff(m.getChannel(), m.getNoteNumber() + 12), e.samplePosition);
+        }
+      }
+    };
+    struct Ear : DelayNode {
+      std::string heard;
+      Ear() : DelayNode(0) {}
+      void process(AudioBlock<float>&, const MidiBuffer* midi) override {
+        heard.clear();
+        char text[32];
+        for (const auto& e : *midi) {
+          const MidiMessage m = e.getMessage();
+          std::snprintf(text, sizeof(text), "%s%d ", m.isNoteOn() ? "+" : "-", m.getNoteNumber());
+          heard += text;
+        }
+      }
+    };
+    PluginGraph r;
+    Ear* ear = new Ear;
+    const auto up = r.addNode(std::unique_ptr<HostedPlugin>(new Octave));
+    const auto listener = r.addNode(std::unique_ptr<HostedPlugin>(ear));
+    r.connectMidi(PluginGraph::kInput, up);
+    r.connectMidi(up, listener);
+    r.connect(up, PluginGraph::kOutput);
+    r.prepare(48000.0, 64, 2);
+    float level = 0.0f;
+    const auto send = [&](std::initializer_list<int> keys) { // below zero, let go
+      MidiBuffer midi;
+      for (const int k : keys) midi.addEvent(k > 0 ? MidiMessage::noteOn(0, k, 100) : MidiMessage::noteOff(0, -k), 5);
+      std::vector<float> l(64, 0.5f), q(64, 0.5f);
+      float* ch[2] = {l.data(), q.data()};
+      AudioBlock<float> io(ch, 2, 64);
+      r.process(io, &midi);
+      level = l[63];
+      return ear->heard;
+    };
+    const bool on = send({60, 64}) == "+72 +76 " && send({-64}) == "-76 " && level == 0.25f && r.tailSamples() == 500;
+    r.setBypassed(up, true);
+    const bool off = send({67}) == "-72 +67 " && r.tailSamples() == 0;
+    for (int b = 0; b < 8; ++b) send({});
+    const bool silent = level == 0.0f;
+    r.setBypassed(up, false);
+    const bool again = send({-60}) == "-67 -72 " && send({62}) == "+74 ";
+    check(on && off && again, "notes go past one that is off, and none is left hanging either way");
+    check(silent, "and an instrument that is off is silent, and has no tail");
+  }
+
+  {
+    // Nothing is made while audio runs, whichever way the switch goes.
+    struct Still : DelayNode {
+      Still() : DelayNode(100) {}
+      void process(AudioBlock<float>&, const MidiBuffer*) override {}
+    };
+    PluginGraph r;
+    const long long before = g_blocksMade.load();
+    const auto a = r.addNode(std::unique_ptr<HostedPlugin>(new Still)), b = r.addNode(std::unique_ptr<HostedPlugin>(new Still));
+    r.connect(PluginGraph::kInput, a);
+    r.connect(a, b);
+    r.connectMidi(PluginGraph::kInput, a);
+    r.connectMidi(a, b);
+    r.connect(b, PluginGraph::kOutput);
+    r.prepare(48000.0, 64, 2);
+    const long long prepared = g_blocksMade.load();
+    static MidiBuffer keys;
+    float l[64] = {}, q[64] = {};
+    float* ch[2] = {l, q};
+    AudioBlock<float> io(ch, 2, 64);
+    for (int i = 0; i < 400; ++i) {
+      if (i % 11 == 0) r.setBypassed(i % 2 ? a : b, i % 3 == 0);
+      keys.clear();
+      keys.addEvent(MidiMessage::noteOn(i % 16, i % 128, 100), i % 64);
+      r.process(io, &keys);
+    }
+    check(prepared > before && g_blocksMade.load() == prepared, "and switching takes no memory while audio runs");
   }
 
   // ── A sidechain nothing feeds any more ──────────────────────────────────
