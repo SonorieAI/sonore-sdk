@@ -86,7 +86,8 @@ int main(int argc, char** argv) {
   `drainPropertyChanges` for the ones the plugin changed. LV2 plugins have them; in
   the other formats the list is empty;
 - state: `saveState`, `loadState`. With audio stopped, the state has what was just set;
-- presets, latency and tail, MIDI in and out, and bypass;
+- presets, and which one it is on (`currentPreset()`); latency and tail, MIDI in and
+  out, and bypass;
 - the song: `setTransport` takes the tempo, position, time signature and loop as a
   `sonore::TransportInfo`, and tells the plugin in its format's own way;
 - what a plugin logs: `sonore::host::setPluginLog()`, called before loading, gets the

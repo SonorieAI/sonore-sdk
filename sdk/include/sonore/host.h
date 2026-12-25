@@ -50,6 +50,7 @@
 #include <functional>
 #include <limits>
 #include <thread>
+#include <utility>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1135,6 +1136,19 @@ public:
    *  values that moved, so a caller showing them reads them again with
    *  parameterValue(). */
   virtual bool loadPreset(int index) = 0;
+  /** [main-thread] The preset the plugin is on, 0 to numPresets() minus one:
+   *  the one chosen last, here or in its own window, whatever has been turned
+   *  since. -1 when it is on none of these or has not said. A menu asks as it
+   *  is drawn; there is no call for a change.
+   *
+   *  VST3 and Audio Units are asked. A CLAP plugin says so itself, and an LV2
+   *  one never does: it is on the one loadPreset() gave it, until a state is
+   *  loaded. */
+  virtual int currentPreset() const { return -1; }
+  /** [main-thread] What that preset is called, and what one of the user's own
+   *  is, which has no index here: a CLAP plugin's goes by its file's name, an
+   *  Audio Unit's by the name it gives. Empty when there is nothing to say. */
+  virtual std::string currentPresetName() const { return presetName(currentPreset()); }
 
   /** Take everything the plugin has said about its own parameters since the
    *  last call, and forget it.
@@ -1973,7 +1987,12 @@ public:
                             p.loadKey.empty() ? nullptr : p.loadKey.c_str()))
       return false;
     pending_.clear(); // as with a state: what was set before it is not set after it
+    presetAt_ = index; // said here for a plugin that does not say so
     return true;
+  }
+  int currentPreset() const override { return presetAt_; }
+  std::string currentPresetName() const override {
+    return presetAt_ >= 0 ? presetName(presetAt_) : userPreset_;
   }
 
   bool hasBypass() const override { return bypassParam_ >= 0; }
@@ -1992,6 +2011,8 @@ public:
     const auto* ext =
         static_cast<const clap_plugin_state_t*>(plugin_->get_extension(plugin_, CLAP_EXT_STATE));
     if (!ext || (!data && size > 0)) return false;
+    const int presetWas = std::exchange(presetAt_, -1); // unless it says as it loads
+    const std::string userPresetWas = std::exchange(userPreset_, std::string());
     struct Reader {
       const uint8_t* data;
       size_t size, pos;
@@ -2006,7 +2027,11 @@ public:
       r->pos += take;
       return (int64_t) take;
     };
-    if (!ext->load(plugin_, &stream)) return false;
+    if (!ext->load(plugin_, &stream)) {
+      presetAt_ = presetWas;
+      userPreset_ = userPresetWas;
+      return false;
+    }
     pending_.clear(); // set before this, and it would land on top of it
     return true;
   }
@@ -2335,6 +2360,10 @@ private:
     uint32_t locationKind = 0;
   };
   std::vector<Preset> presets_;
+  /** [main-thread] Which of them it is on, or -1; and then what the one of the
+   *  user's is called that it said it was on. */
+  int presetAt_ = -1;
+  std::string userPreset_;
 
   PendingParams pending_;
   /** Who is running the plugin: nobody, process() or a main-thread flush. */
@@ -2528,6 +2557,43 @@ private:
     to->handler(to->context, static_cast<ClapPlugin*>(host->host_data)->desc_.id.c_str(), level, message);
   }
 
+  /** [main-thread] A preset chosen in the plugin's own window, or by
+   *  loadPreset(). One of the user's is a file that is in no list here. */
+  static void hostPresetLoaded(const clap_host_t* host, uint32_t kind, const char* location, const char* key) {
+    auto* self = static_cast<ClapPlugin*>(host->host_data);
+    if (self->mainThread_.load(std::memory_order_acquire) != std::this_thread::get_id()) return;
+    const std::string where = location ? location : "", which = key ? key : "";
+    const auto same = [](const std::string& a, const std::string& b) {
+      return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+#if defined(_WIN32)
+        if ((x == '/' || x == '\\') && (y == '/' || y == '\\')) return true;
+#endif
+        return x == y;
+      });
+    };
+    self->presetAt_ = -1;
+    self->userPreset_.clear();
+    for (size_t i = 0; i < self->presets_.size(); ++i) {
+      const Preset& p = self->presets_[i];
+      if (p.locationKind == kind && p.loadKey == which && same(p.location, where)) {
+        self->presetAt_ = (int) i;
+        return;
+      }
+    }
+    if (kind != CLAP_PRESET_DISCOVERY_LOCATION_FILE) return;
+    const size_t slash = where.find_last_of("/\\");
+    std::string name = slash == std::string::npos ? where : where.substr(slash + 1);
+    const size_t dot = name.rfind('.');
+    self->userPreset_ = dot == std::string::npos || dot == 0 ? name : name.substr(0, dot);
+  }
+  /** [main-thread] Why one did not load, which goes with what else it logs. */
+  static void hostPresetError(const clap_host_t* host, uint32_t, const char* location, const char*, int32_t,
+                              const char* message) {
+    std::string text = message && *message ? message : "a preset did not load";
+    if (location && *location) text += std::string(" (") + location + ")";
+    hostLog(host, CLAP_LOG_ERROR, text.c_str());
+  }
+
   static void hostParamsClear(const clap_host_t*, clap_id, clap_param_clear_flags) {}
   /** [thread-safe] The plugin has parameter events waiting and is not being
    *  processed. Honoured on the next drain by calling params.flush(), which is
@@ -2699,6 +2765,10 @@ private:
     if (id && std::strcmp(id, CLAP_EXT_LOG) == 0) {
       static const clap_host_log_t ext = {hostLog};
       return detail::pluginLogTarget().load(std::memory_order_acquire) ? &ext : nullptr;
+    }
+    if (id && (std::strcmp(id, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp(id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0)) {
+      static const clap_host_preset_load_t ext = {hostPresetError, hostPresetLoaded};
+      return &ext;
     }
     if (id && std::strcmp(id, CLAP_EXT_THREAD_CHECK) == 0) {
       static const clap_host_thread_check_t ext = {hostIsMainThread, hostIsAudioThread};
@@ -5005,14 +5075,17 @@ public:
     // sound says another. In a separate-component plugin that is the whole
     // failure; in a single-component one it happens to work, which is worse,
     // because it works until the first plugin that is not built like ours.
-    const double steps = programSteps_ > 0    ? (double) programSteps_
-                         : numPresets() > 1 ? (double) (numPresets() - 1)
-                                            : 1.0;
-    const double norm = (std::min)((double) index / steps, 1.0);
+    const double norm = (std::min)((double) index / presetSteps(), 1.0);
     const Steinberg_Vst_ParamID id = programParam_;
     if (!postToProcessor(id, norm)) return false;
     controller_->lpVtbl->setParamNormalized(controller_, id, norm);
     return true;
+  }
+  /** What the program control stands at, which its window moves too. */
+  int currentPreset() const override {
+    if (!hasProgramParam_ || !controller_ || numPresets() == 0) return -1;
+    const double at = controller_->lpVtbl->getParamNormalized(controller_, programParam_) * presetSteps();
+    return at >= 0.0 && at < (double) numPresets() - 0.5 ? (int) (at + 0.5) : -1;
   }
 
   bool saveState(std::vector<uint8_t>& out) const override;
@@ -5170,6 +5243,9 @@ private:
   /** The plugin's program-change control, which may be one it hides, and the
    *  steps it counts. The presets themselves are named by the program list of
    *  the unit it is in, not by the parameter. */
+  double presetSteps() const {
+    return programSteps_ > 0 ? (double) programSteps_ : numPresets() > 1 ? (double) (numPresets() - 1) : 1.0;
+  }
   Steinberg_Vst_ParamID programParam_ = 0;
   Steinberg_int32 programSteps_ = 0;
   Steinberg_Vst_UnitID programUnit_ = 0;
@@ -6924,8 +7000,10 @@ public:
     for (const auto& pv : presets_[(size_t) index].values)
       if (pv.first >= 0 && (size_t) pv.first < controls_.size() && !outputControl_[(size_t) pv.first])
         want((size_t) pv.first, pv.second);
+    presetAt_ = index;
     return true;
   }
+  int currentPreset() const override { return presetAt_; }
 
   bool hasBypass() const override { return enabledPort_ >= 0; }
   /** INVERTED. lv2:enabled is not a bypass switch, it is the opposite one, and
@@ -6990,6 +7068,7 @@ private:
   }
 
   std::vector<Lv2Preset> presets_;
+  int presetAt_ = -1; // the one loadPreset() gave it: no plugin says
   /** One property from the state: extension.
    *
    *  A control port is a float and nothing else. Everything a plugin knows
@@ -8736,6 +8815,7 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     return false; // a blob for a different plugin, or for another version of it
   }
 
+  presetAt_ = -1;
   for (size_t i = 0; i < settable_; ++i) {
     const HostedParam& p = params_[i];
     const double v = values[i];

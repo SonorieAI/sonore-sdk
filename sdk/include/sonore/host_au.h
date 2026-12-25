@@ -1083,6 +1083,21 @@ public:
     return presets_[(size_t) index].name;
   }
   bool loadPreset(int index) override;
+  int currentPreset() const override {
+    std::string name;
+    SInt32 number = -1;
+    if (!presentPreset(number, name) || number < 0) return -1;
+    for (size_t i = 0; i < presets_.size(); ++i)
+      if (presets_[i].number == number) return (int) i;
+    return -1;
+  }
+  std::string currentPresetName() const override {
+    const int at = currentPreset();
+    std::string name;
+    SInt32 number = -1;
+    if (at < 0) presentPreset(number, name);
+    return at >= 0 ? presetName(at) : name;
+  }
 
   size_t drainParameterEdits(std::vector<ParamEdit>& out) override {
     std::lock_guard<std::mutex> lock(editLock_);
@@ -1145,6 +1160,17 @@ private:
    *  many channels, a block each. Past it, a render fails and says so. */
   static constexpr UInt32 kScratchBuses = 4;
   static constexpr UInt32 kScratchChannels = 8;
+
+  /** kAudioUnitProperty_PresentPreset, whose name is a reference of ours to
+   *  let go of. A number below zero is one of the user's. */
+  bool presentPreset(SInt32& number, std::string& name) const {
+    AUPreset now{};
+    if (!unit_ || getValue(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, now) != noErr) return false;
+    number = now.presetNumber;
+    name = detail::auCfText(detail::auApi(), now.presetName);
+    if (now.presetName) detail::auApi().release(now.presetName);
+    return true;
+  }
 
   // ── Small helpers, each one status-checked ─────────────────────────────
 

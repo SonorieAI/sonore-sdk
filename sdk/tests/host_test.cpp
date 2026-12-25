@@ -1080,6 +1080,8 @@ int main(int argc, char** argv) {
 
       for (int i = 0; i < n; ++i) {
         check(plugin->loadPreset(i), "every published preset loads");
+        check(plugin->currentPreset() == i && plugin->currentPresetName() == plugin->presetName(i),
+              "…and is the one it is on");
 
         // Long enough that any parameter smoothing has arrived: what is being
         // compared is the settled sound of the preset, not the ramp into it.

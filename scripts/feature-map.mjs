@@ -976,6 +976,11 @@ const MAP = [
    "IInfoListener and kAudioUnitProperty_ContextName. " +
    "tests/host_transport_test.cpp",
    "bool setTrackInfo"],
+  ["client", "the preset a hosted plugin is on",
+   "host.h: HostedPlugin::currentPreset(), from clap.preset-load, VST3's program " +
+   "control and kAudioUnitProperty_PresentPreset. tests/host_stranger_test.cpp, " +
+   "host_test.cpp; RUN on a Mac by mac_host_selftest.cpp",
+   "int currentPreset"],
   ["client", "a hosted plugin's parameters renamed while it runs",
    "host.h: takeParameterInfoChanged(), from CLAP_PARAM_RESCAN_INFO, VST3's " +
    "kParamTitlesChanged and an AU's ParameterInfo. tests/host_params_test.cpp, " +

@@ -505,6 +505,27 @@ int main(int argc, char** argv) {
                 count("stranger_preset_loaded") == 4 && at("Lonely One") >= 0 &&
                 other->loadPreset(at("Lonely One")) && count("stranger_preset_loaded") == 100,
             "and they load, with a key and without");
+      // Which one it is on, as its own window has it. Nobody was listening.
+      if (other) {
+        const auto said = (void (*)(int)) sonore::host::libSymbol(held, "stranger_preset_said");
+        check(other->currentPreset() == at("Lonely One") && other->currentPresetName() == "Lonely One",
+              "it is on the one it was given");
+        said(0);
+        check(other->currentPreset() == at("Ours") && other->currentPresetName() == "Ours",
+              "one chosen in its own window is the one it is on");
+        said(1);
+        check(other->currentPreset() == -1 && other->currentPresetName() == "My Lead v1.2",
+              "one of the user's goes by its file's name");
+        std::string why;
+        sonore::host::setPluginLog(
+            [](void* to, const char*, sonore::host::PluginLogLevel level, const char* text) {
+              if (level == sonore::host::PluginLogLevel::kError) *static_cast<std::string*>(to) = text;
+            }, &why);
+        said(2);
+        sonore::host::setPluginLog(nullptr);
+        check(why == "no such file (/gone.strange)" && other->currentPreset() == -1,
+              "and why one did not load is logged");
+      }
       std::printf("  ---- %d presets out of %d files ----\n", (int) names.size(),
                   count("stranger_preset_read"));
     }

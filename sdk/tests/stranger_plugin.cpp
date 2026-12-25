@@ -271,11 +271,24 @@ const Provider* providerCreate(const clap_preset_discovery_factory_t*,
                       providerInit, providerDestroy, providerRead, providerExtension};
 }
 const clap_preset_discovery_factory_t kProviders = {providerCount, providerIs, providerCreate};
+std::string g_bank; // where "Ours" is, once it has been loaded
+/** What its own window would do: 0, "Ours" chosen in it; 1, one of the user's;
+ *  2, one that will not load. */
+void presetSaid(int what) {
+  const auto* host = static_cast<const clap_host_preset_load_t*>(
+      g_clapHost->get_extension(g_clapHost, CLAP_EXT_PRESET_LOAD));
+  if (!host) return;
+  const uint32_t file = CLAP_PRESET_DISCOVERY_LOCATION_FILE;
+  if (what == 0) host->loaded(g_clapHost, file, g_bank.c_str(), "4");
+  if (what == 1) host->loaded(g_clapHost, file, "/home/me/My Lead v1.2.strange", nullptr);
+  if (what == 2) host->on_error(g_clapHost, file, "/gone.strange", nullptr, 2, "no such file");
+}
 bool presetLoad(const clap_plugin_t*, uint32_t kind, const char* path, const char* key) {
   const bool bank = endsWith(path, "bank.strange");
   if (kind != CLAP_PRESET_DISCOVERY_LOCATION_FILE || !endsWith(path, ".strange") || bank != !!key)
     return false;
   g_presetLoaded = key ? key[0] - '0' : 100;
+  if (bank) g_bank = path;
   return true;
 }
 const clap_plugin_preset_load_t kPresetLoad = {presetLoad};
@@ -1062,6 +1075,7 @@ STRANGER_EXPORT void stranger_presets(const char* folder) { g_presetFolder = fol
 STRANGER_EXPORT int stranger_misread() { return g_misread; }
 STRANGER_EXPORT int stranger_preset_read() { return g_presetRead; }
 STRANGER_EXPORT int stranger_preset_loaded() { return g_presetLoaded; }
+STRANGER_EXPORT void stranger_preset_said(int what) { presetSaid(what); }
 STRANGER_EXPORT int stranger_faces() { return g_faces; }
 STRANGER_EXPORT int stranger_face_wrong() { return g_faceWrong; }
 STRANGER_EXPORT void stranger_note(int type, int channel, int key, int id) {
