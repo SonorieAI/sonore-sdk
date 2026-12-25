@@ -331,6 +331,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(images_test PRIVATE sonore_sdk Threads::Threads)
   target_compile_definitions(images_test PRIVATE SONORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   add_test(NAME images COMMAND images_test)
+
+  # Every file reader, with each of its allocations failing in turn.
+  add_executable(low_memory_test tests/low_memory_test.cpp)
+  target_link_libraries(low_memory_test PRIVATE sonore_sdk)
+  target_compile_definitions(low_memory_test PRIVATE SONORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+  add_test(NAME low_memory COMMAND low_memory_test)
   add_executable(code_editor_test tests/code_editor_test.cpp)
   target_link_libraries(code_editor_test PRIVATE sonore_sdk Threads::Threads)
   target_include_directories(code_editor_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")

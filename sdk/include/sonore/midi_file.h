@@ -281,27 +281,8 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
   return true;
 }
 
-} // namespace midifile
-
-/** Read a Standard MIDI File. Returns false on anything malformed rather than
- *  producing a half-parsed sequence. */
-inline bool readMidiFile(const char* path, MidiFileData* out) {
-  if (!path || !out) return false;
-  std::FILE* f = ::sonore::pathio::open(path, "rb");
-  if (!f) return false;
-  std::fseek(f, 0, SEEK_END);
-  const long size = std::ftell(f);
-  std::fseek(f, 0, SEEK_SET);
-  if (size < 14) {
-    std::fclose(f);
-    return false;
-  }
-  std::vector<uint8_t> data((size_t) size);
-  const bool ok = std::fread(data.data(), 1, (size_t) size, f) == (size_t) size;
-  std::fclose(f);
-  if (!ok || std::memcmp(data.data(), "MThd", 4) != 0) return false;
-
-  using namespace midifile;
+/** The file's bytes, "MThd" and all, into `out`. False on anything malformed. */
+inline bool parseFile(const std::vector<uint8_t>& data, MidiFileData* out) {
   // Lengths are the FILE's, and every sum with one is taken in 64 bits:
   // `8 + length` in 32 wraps to 0 at 0xFFFFFFF8, and a chunk that size made
   // the walk below add nothing to its position and spin for ever -- a hang
@@ -347,6 +328,24 @@ inline bool readMidiFile(const char* path, MidiFileData* out) {
       out->timeSignatures.begin(), out->timeSignatures.end(),
       [](const MidiTimeSignature& a, const MidiTimeSignature& b) { return a.tick < b.tick; });
   return !out->tracks.empty();
+}
+
+} // namespace midifile
+
+/** Read a Standard MIDI File. Returns false on anything malformed rather than
+ *  producing a half-parsed sequence. */
+inline bool readMidiFile(const char* path, MidiFileData* out) {
+  if (!path || !out) return false;
+  // The bound the audio readers hold: a file of any size at all was read into
+  // memory before its first four bytes were looked at.
+  std::vector<uint8_t> data;
+  if (!::sonore::pathio::readWhole(path, &data, 14, 1L << 30)) return false;
+  if (std::memcmp(data.data(), "MThd", 4) != 0) return false;
+
+  // Parsed, a file is several times its size.
+  if (::sonore::pathio::ifMemoryAllows([&] { return midifile::parseFile(data, out); })) return true;
+  *out = MidiFileData();
+  return false;
 }
 
 /** Write a Standard MIDI File: format 0 for one track, format 1 for several.

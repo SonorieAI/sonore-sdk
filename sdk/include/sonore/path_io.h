@@ -21,8 +21,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -250,7 +253,10 @@ inline std::FILE* open(const char* path, const char* mode) {
 inline std::FILE* openSettled(const char* path, bool* exists = nullptr) {
   if (exists) *exists = false;
   if (!path) return nullptr;
-  for (int tries = 0;; ++tries) {
+#if defined(_WIN32)
+  int waits = 0;
+#endif
+  for (;;) {
     errno = 0;
     std::FILE* f = open(path, "rb");
     const int why = errno;
@@ -259,7 +265,7 @@ inline std::FILE* openSettled(const char* path, bool* exists = nullptr) {
       return f;
     }
 #if defined(_WIN32)
-    if (tries < 50) {
+    if (++waits <= 50) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
@@ -267,6 +273,49 @@ inline std::FILE* openSettled(const char* path, bool* exists = nullptr) {
     if (exists) *exists = true;
     return nullptr;
   }
+}
+
+/**
+ * What `work` returns, or false where there is not the memory for it.
+ *
+ * For work whose size is a file's to say. A long recording is a gigabyte of
+ * samples, which a 32-bit host with a session open does not have in one
+ * piece, and a std::bad_alloc nobody caught ended the host. In a build
+ * without exceptions a failed allocation ends the program, here as anywhere.
+ */
+template <typename Work>
+inline bool ifMemoryAllows(Work&& work) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+    return work();
+  } catch (const std::bad_alloc&) {
+    return false;
+  } catch (const std::length_error&) { // more than a vector can hold
+    return false;
+  }
+#else
+  return work();
+#endif
+}
+
+/** The file at `path`, whole, into `out`. False, with `out` empty, when it
+ *  will not open or read, is not of `least` to `most` bytes -- asked before
+ *  one is read -- or is more than there is memory for. */
+inline bool readWhole(const char* path, std::vector<uint8_t>* out, long least, long most) {
+  if (!path || !out) return false;
+  out->clear();
+  std::FILE* f = open(path, "rb");
+  if (!f) return false;
+  std::fseek(f, 0, SEEK_END);
+  const long size = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  const bool ok = size >= least && size <= most && ifMemoryAllows([&] {
+    out->resize((size_t) size);
+    return std::fread(out->data(), 1, (size_t) size, f) == (size_t) size;
+  });
+  std::fclose(f); // whatever happened: on Windows an open file is a locked one
+  if (!ok) std::vector<uint8_t>().swap(*out);
+  return ok;
 }
 
 /** remove, by UTF-8 path. Zero on success, as remove returns. */

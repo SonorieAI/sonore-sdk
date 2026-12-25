@@ -147,7 +147,8 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
 
   out->sampleRate = (uint32_t) (rate + 0.5);
   out->numChannels = channels;
-  out->samples.resize(total);
+  if (!::sonore::pathio::ifMemoryAllows([&] { out->samples.resize(total); return true; }))
+    return wavdetail::nothing(out);
   wavdetail::toFloats(kind, audio, out->samples.data(), total);
   return true;
 }
@@ -157,18 +158,10 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
  *  64-bit float an editor saves its own work in ("fl32", "fl64"). */
 inline bool readAiff(const char* path, WavData* out, size_t maxSamples = kMaxDecodedSamples) {
   if (!path || !out) return false;
-  std::FILE* f = ::sonore::pathio::open(path, "rb");
-  if (!f) return false;
-  std::fseek(f, 0, SEEK_END);
-  const long size = std::ftell(f);
-  std::fseek(f, 0, SEEK_SET);
   // The whole file is read into memory, as readWav does -- and capped as it
   // is. This reader had no cap at all.
-  if (size < 12 || size > (long) (1u << 30)) { std::fclose(f); return false; }
-  std::vector<uint8_t> data((size_t) size);
-  const bool okRead = std::fread(data.data(), 1, (size_t) size, f) == (size_t) size;
-  std::fclose(f);
-  if (!okRead) return false;
+  std::vector<uint8_t> data;
+  if (!::sonore::pathio::readWhole(path, &data, 12, 1L << 30)) return false;
   return readAiff(data.data(), data.size(), out, maxSamples);
 }
 
@@ -836,15 +829,17 @@ inline bool readFlac(const void* fileData, size_t size, WavData* out) {
   if (totalSamples > 0) {
     const uint64_t declared = (uint64_t) totalSamples * (uint64_t) channels;
     if (declared > kMaxDecodedSamples) return false;
-    out->samples.reserve((size_t) declared);
   }
 
   // The side of a 32-bit pair has 33 bits. Everything else fits in 32, which
   // is twice as quick.
   BitReader br(data + pos, size - pos);
-  if (!(bps == 32 ? decodeFrames<int64_t>(br, channels, bps, totalSamples, out)
-                  : decodeFrames<int32_t>(br, channels, bps, totalSamples, out)))
-    return false;
+  if (!::sonore::pathio::ifMemoryAllows([&] {
+        out->samples.reserve((size_t) (totalSamples * (uint64_t) channels));
+        return bps == 32 ? decodeFrames<int64_t>(br, channels, bps, totalSamples, out)
+                         : decodeFrames<int32_t>(br, channels, bps, totalSamples, out);
+      }))
+    return wavdetail::nothing(out);
 
   if (totalSamples > 0) {
     const size_t want = (size_t) totalSamples * channels;
@@ -861,19 +856,11 @@ inline bool readFlac(const void* fileData, size_t size, WavData* out) {
  *  handed to the in-memory readFlac() above. */
 inline bool readFlac(const char* path, WavData* out) {
   if (!path || !out) return false;
-  std::FILE* f = ::sonore::pathio::open(path, "rb");
-  if (!f) return false;
-  std::fseek(f, 0, SEEK_END);
-  const long size = std::ftell(f);
-  std::fseek(f, 0, SEEK_SET);
   // Bounded as readWav and readAiff are: 1 GB is far past any FLAC a plugin
   // loads whole, and past it -- on a platform whose long is 64 bits -- the
   // whole file went into memory before a byte of it was checked.
-  if (size < 42 || size > (long) (1u << 30)) { std::fclose(f); return false; }
-  std::vector<uint8_t> data((size_t) size);
-  const bool okRead = std::fread(data.data(), 1, (size_t) size, f) == (size_t) size;
-  std::fclose(f);
-  if (!okRead) return false;
+  std::vector<uint8_t> data;
+  if (!::sonore::pathio::readWhole(path, &data, 42, 1L << 30)) return false;
   return readFlac(data.data(), data.size(), out);
 }
 
@@ -885,22 +872,10 @@ namespace lossydetail {
  *  sample or impulse response is small enough that streaming would be
  *  complexity without a payer. */
 inline bool readFile(const char* path, std::vector<uint8_t>* out) {
-  std::FILE* f = ::sonore::pathio::open(path, "rb");
-  if (!f) return false;
-  std::fseek(f, 0, SEEK_END);
-  const long size = std::ftell(f);
-  std::fseek(f, 0, SEEK_SET);
   // The same 1 GB bound as the other readers: an MP3 or Ogg is read whole
   // before it is decoded, and an unbounded read put any file a user chose
   // into memory first.
-  if (size <= 0 || size > (long) (1u << 30)) {
-    std::fclose(f);
-    return false;
-  }
-  out->resize((size_t) size);
-  const bool ok = std::fread(out->data(), 1, (size_t) size, f) == (size_t) size;
-  std::fclose(f);
-  return ok;
+  return ::sonore::pathio::readWhole(path, out, 1, 1L << 30);
 }
 
 /**
@@ -1053,7 +1028,11 @@ inline bool readMp3(const void* fileData, size_t size, WavData* out,
       out->samples.shrink_to_fit();
       return false;
     }
-    out->samples.insert(out->samples.end(), frame, frame + count);
+    if (!::sonore::pathio::ifMemoryAllows([&] {
+          out->samples.insert(out->samples.end(), frame, frame + count);
+          return true;
+        }))
+      return wavdetail::nothing(out);
   }
   if (out->numChannels > 0 && (trimStart > 0 || keep > 0)) {
     const size_t channels = out->numChannels;
@@ -1117,27 +1096,30 @@ inline bool readOgg(const void* fileData, size_t size, WavData* out) {
   // when the bytes could hold it, and the ceiling is held as the audio
   // arrives, as readMp3 holds it.
   const uint64_t declared = codec::stb_vorbis_stream_length_in_samples(v);
-  // Vorbis spends at least a few hundred bits a second per channel; 64
-  // samples a byte is generous past any real encoding.
-  if (declared * channels <= kMaxDecodedSamples && declared * channels <= (uint64_t) size * 64u)
-    out->samples.reserve((size_t) (declared * channels));
-  constexpr int kChunkFrames = 4096;
-  std::vector<float> chunk((size_t) kChunkFrames * channels);
-  for (;;) {
-    // The interleaved float path, so no planar-to-interleaved pass is needed.
-    const int got = codec::stb_vorbis_get_samples_float_interleaved(
-        v, info.channels, chunk.data(), (int) chunk.size());
-    if (got <= 0) break;
-    const size_t count = (size_t) got * channels;
-    if (out->samples.size() + count > kMaxDecodedSamples) {
-      codec::stb_vorbis_close(v);
-      out->samples.clear();
-      out->samples.shrink_to_fit();
-      return false;
+  // Captured as these, not as `v` and `info`: a lambda in an inline function
+  // that holds a type private to this file is a warning in every file that
+  // includes it.
+  void* const decoder = v;
+  const int channelCount = info.channels;
+  const bool ok = ::sonore::pathio::ifMemoryAllows([&] {
+    // Vorbis spends at least a few hundred bits a second per channel; 64
+    // samples a byte is generous past any real encoding.
+    if (declared * channels <= kMaxDecodedSamples && declared * channels <= (uint64_t) size * 64u)
+      out->samples.reserve((size_t) (declared * channels));
+    constexpr int kChunkFrames = 4096;
+    std::vector<float> chunk((size_t) kChunkFrames * channels);
+    for (;;) {
+      // The interleaved float path, so no planar-to-interleaved pass is needed.
+      const int got = codec::stb_vorbis_get_samples_float_interleaved(
+          static_cast<codec::stb_vorbis*>(decoder), channelCount, chunk.data(), (int) chunk.size());
+      if (got <= 0) return true;
+      const size_t count = (size_t) got * channels;
+      if (out->samples.size() + count > kMaxDecodedSamples) return false;
+      out->samples.insert(out->samples.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
     }
-    out->samples.insert(out->samples.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
-  }
+  });
   codec::stb_vorbis_close(v);
+  if (!ok) return wavdetail::nothing(out);
   lossydetail::vorbisToWavOrder(out->samples.data(), out->samples.size() / channels, info.channels);
   return !out->samples.empty();
 }

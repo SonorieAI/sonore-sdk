@@ -763,7 +763,7 @@ private:
     std::vector<uint8_t> bytes = readFileBytes(r.path.c_str());
     const uint64_t slot = 12ull + 4ull * r.index;
     if (bytes.size() < slot + 4 || bytes.size() < 16) return nullptr;
-    std::memcpy(&bytes[12], &bytes[slot], 4); // the first entry of the offset table, now face `index`
+    std::memcpy(&bytes[12], &bytes[(size_t) slot], 4); // the first entry of the offset table, now face `index`
     auto face = std::make_shared<Typeface>();
     if (!face->load(std::move(bytes))) return nullptr;
     r.face = std::move(face);

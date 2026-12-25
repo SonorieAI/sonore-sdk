@@ -502,6 +502,10 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A file there is not the memory for is refused: `readAudioFile` and the readers under it, `readMidiFile` and `ImageFileFormat` return false or an error, with nothing left in the result and the file closed. The `std::bad_alloc` came out into the plugin and ended the host, which a long recording could do to a 32-bit one. `readMidiFile` also refuses a file over 1 GB, as the audio readers do.
+- `JavascriptEngine` works in a 32-bit build. Its memory limit came out as 0 there, so every script failed with "Out of memory".
+- `JavascriptEngine`: an object with very many properties stops at `maximumMemoryBytes`. Its storage doubled past the limit in one step, and an engine over its limit ran nothing, not even the `o = null` that would have freed it. A script that starts with the engine nearly full now has a sixteenth more, 64 KB at least.
+- 32-bit Windows: `gfx/font_match.h` compiles without a conversion warning.
 - Windows on ARM: a program that reads audio files compiles. `minimp3.h` built its constants in a way MSVC's `arm_neon.h` does not take.
 - Windows: a licence file that another program holds for a moment is waited for. It was taken for no licence, and a plugin that was paid for loaded as a demo until its editor was opened.
 - Windows: `PluginCache::load()` waits in the same way. A cache held as a host started was no cache, and the scan that followed wrote that over it, blacklist included.

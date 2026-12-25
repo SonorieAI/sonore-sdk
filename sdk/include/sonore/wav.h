@@ -201,6 +201,15 @@ inline void toFloats(const AiffSamples& of, const uint8_t* in, float* out, size_
 
 } // namespace wavdetail
 
+namespace wavdetail {
+/** A reader that gives up part of the way through: false, and what it had
+ *  decoded handed back to the system. */
+inline bool nothing(WavData* out) {
+  *out = WavData();
+  return false;
+}
+} // namespace wavdetail
+
 /**
  * Decode a WAV file that is already in memory: `size` bytes at `fileData`,
  * exactly as they would be on disk -- an impulse response or a sample
@@ -286,7 +295,7 @@ inline bool readWav(const void* fileData, size_t size, WavData* out,
   // not one: a gigabyte of 8-bit audio is a billion samples, four gigabytes
   // of floats, and the bad_alloc takes the host down with it.
   if (count > maxSamples) return false;
-  out->samples.resize(count);
+  if (!::sonore::pathio::ifMemoryAllows([&] { out->samples.resize(count); return true; })) return false;
   out->sampleRate = rate;
   out->numChannels = channels;
 
@@ -305,20 +314,9 @@ inline bool readWav(const char* path, WavData* out, size_t maxSamples = kMaxDeco
   out->sampleRate = 0;
   out->numChannels = 0;
 
-  std::FILE* f = ::sonore::pathio::open(path, "rb");
-  if (!f) return false;
-  std::fseek(f, 0, SEEK_END);
-  const long size = std::ftell(f);
-  std::fseek(f, 0, SEEK_SET);
   // Refused before it is read, by the same bounds the decoder holds to.
-  if (size < 44 || size > (long) (1u << 30)) {
-    std::fclose(f);
-    return false;
-  }
-  std::vector<uint8_t> bytes((size_t) size);
-  const size_t got = std::fread(bytes.data(), 1, (size_t) size, f);
-  std::fclose(f);
-  if (got != (size_t) size) return false;
+  std::vector<uint8_t> bytes;
+  if (!::sonore::pathio::readWhole(path, &bytes, 44, 1L << 30)) return false;
   return readWav(bytes.data(), bytes.size(), out, maxSamples);
 }
 

@@ -321,7 +321,8 @@ inline bool readMediaFoundation(const char* path, WavData* out, std::string* err
       DWORD length = 0;
       if (FAILED(buffer->Lock(&data, nullptr, &length)))
         return fail(out, error, "a decoded buffer could not be locked");
-      const bool fits = appendDecoded(data, length, fmt, dst, maxSamples);
+      const bool fits =
+          ::sonore::pathio::ifMemoryAllows([&] { return appendDecoded(data, length, fmt, dst, maxSamples); });
       buffer->Unlock();
       if (!fits) return fail(out, error, "the decoded audio is past the size ceiling");
     }
@@ -431,7 +432,11 @@ inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
       std::copy_n(chunk.begin() + (std::ptrdiff_t) at, channels, frame.begin());
       for (UInt32 c = 0; c < channels; ++c) chunk[at + c] = frame[order[c]];
     }
-    dst.insert(dst.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
+    if (!::sonore::pathio::ifMemoryAllows([&] {
+          dst.insert(dst.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
+          return true;
+        }))
+      return fail(out, error, "there is not enough memory for the decoded audio");
   }
   if (dst.empty()) return fail(out, error, "the file decoded to no audio");
   out->numChannels = (uint16_t) channels;
