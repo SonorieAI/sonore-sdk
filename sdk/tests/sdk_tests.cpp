@@ -6525,6 +6525,105 @@ static void testAudioFiles() {
         "AIFF decodes (big-endian PCM, 80-bit float rate)");
   check(exact(ref, aiff), "…SAMPLE-EXACT against the PCM reference");
 
+  // CAF, as Apple's afconvert wrote it, whole and streamed.
+  {
+    sonore::WavData caf;
+    check(sonore::readAudioFile(path("ref16.caf").c_str(), &caf) && exact(ref, caf),
+          "a CAF written by macOS decodes, SAMPLE-EXACT against the PCM reference");
+    sonore::AudioFileReader r;
+    std::vector<float> tail(200);
+    const bool open = r.open(path("ref16.caf").c_str()) && r.numFrames() == ref.numFrames() &&
+                      r.numChannels() == ref.numChannels && r.sampleRate() == ref.sampleRate &&
+                      r.bitsPerSample() == 16 && ref.numChannels == 2;
+    bool same = open && r.read(r.numFrames() - 100, tail.data(), 200) == 100;
+    for (size_t k = 0; same && k < tail.size(); ++k)
+      same = tail[k] == ref.samples[ref.samples.size() - tail.size() + k];
+    check(same, "...and streams, its last frames where they belong");
+
+    const auto be = [](std::vector<uint8_t>& v, uint64_t value, int bytes) {
+      for (int k = bytes - 1; k >= 0; --k) v.push_back((uint8_t) (value >> (8 * k)));
+    };
+    // Two channels, two frames: +1/2, -1/2, +1/4, -1 of full scale, each of
+    // `audio` as its format has it.
+    struct Kind { const char* name; const char* format; uint32_t flags, bytes, bits; std::vector<uint8_t> audio; };
+    const auto file = [&](const Kind& k, uint64_t rateBits, uint32_t channels, int64_t length, bool spaced) {
+      std::vector<uint8_t> v = {'c', 'a', 'f', 'f', 0, 1, 0, 0, 'd', 'e', 's', 'c'};
+      be(v, 32, 8);
+      be(v, rateBits, 8);
+      v.insert(v.end(), k.format, k.format + 4);
+      be(v, k.flags, 4);
+      be(v, (uint64_t) k.bytes * channels, 4);
+      be(v, 1, 4);
+      be(v, channels, 4);
+      be(v, k.bits, 4);
+      if (spaced) { // room kept for later, of an odd length and with no padding
+        v.insert(v.end(), {'f', 'r', 'e', 'e'});
+        be(v, 5, 8);
+        v.insert(v.end(), 5, (uint8_t) 'd');
+      }
+      v.insert(v.end(), {'d', 'a', 't', 'a'});
+      be(v, (uint64_t) length, 8);
+      be(v, 0, 4);
+      v.insert(v.end(), k.audio.begin(), k.audio.end());
+      return v;
+    };
+    const uint64_t k48000 = 0x40E7700000000000ull; // as a double
+    const std::string temp = sonoretest::tempDir() + "/sonore_caf.caf";
+    const auto opens = [&](const std::vector<uint8_t>& bytes, std::string* why = nullptr) {
+      std::FILE* f = std::fopen(temp.c_str(), "wb");
+      if (!f) return -1;
+      std::fwrite(bytes.data(), 1, bytes.size(), f);
+      std::fclose(f);
+      const float want[4] = {0.5f, -0.5f, 0.25f, -1.0f};
+      float streamed[4] = {0};
+      sonore::WavData whole;
+      const bool read = sonore::readAudioFile(temp.c_str(), &whole);
+      sonore::AudioFileReader reader;
+      const bool streams = reader.open(temp.c_str());
+      if (why) *why = reader.error();
+      if (!read && !streams) return whole.samples.empty() ? 0 : -1;
+      if (!read || !streams || whole.samples.size() != 4 || reader.numFrames() != 2 ||
+          reader.read(0, streamed, 2) != 2 || whole.sampleRate != 48000 || reader.sampleRate() != 48000)
+        return -1;
+      for (int i = 0; i < 4; ++i)
+        if (whole.samples[(size_t) i] != want[i] || streamed[i] != want[i]) return -1;
+      return 1;
+    };
+    const Kind kinds[] = {
+        {"8-bit", "lpcm", 0, 1, 8, {0x40, 0xC0, 0x20, 0x80}},
+        {"16-bit", "lpcm", 0, 2, 16, {0x40, 0, 0xC0, 0, 0x20, 0, 0x80, 0}},
+        {"16-bit LE", "lpcm", 2, 2, 16, {0, 0x40, 0, 0xC0, 0, 0x20, 0, 0x80}},
+        {"20-bit", "lpcm", 0, 3, 20, {0x40, 0, 0, 0xC0, 0, 0, 0x20, 0, 0, 0x80, 0, 0}},
+        {"24-bit LE", "lpcm", 2, 3, 24, {0, 0, 0x40, 0, 0, 0xC0, 0, 0, 0x20, 0, 0, 0x80}},
+        {"32-bit", "lpcm", 0, 4, 32, {0x40, 0, 0, 0, 0xC0, 0, 0, 0, 0x20, 0, 0, 0, 0x80, 0, 0, 0}},
+        {"float", "lpcm", 1, 4, 32, {0x3F, 0, 0, 0, 0xBF, 0, 0, 0, 0x3E, 0x80, 0, 0, 0xBF, 0x80, 0, 0}},
+        {"float LE", "lpcm", 3, 4, 32, {0, 0, 0, 0x3F, 0, 0, 0, 0xBF, 0, 0, 0x80, 0x3E, 0, 0, 0x80, 0xBF}},
+        {"double LE", "lpcm", 3, 8, 64, {0, 0, 0, 0, 0, 0, 0xE0, 0x3F, 0, 0, 0, 0, 0, 0, 0xE0, 0xBF,
+                                         0, 0, 0, 0, 0, 0, 0xD0, 0x3F, 0, 0, 0, 0, 0, 0, 0xF0, 0xBF}},
+    };
+    std::string wrong;
+    for (const Kind& k : kinds)
+      if (opens(file(k, k48000, 2, (int64_t) k.audio.size() + 4, false)) != 1) wrong += std::string(" ") + k.name;
+    check(wrong.empty(), ("CAF of every width, whole numbers and float, both byte orders, whole and streamed" +
+                          (wrong.empty() ? wrong : "; not" + wrong)).c_str());
+    const Kind& le = kinds[2];
+    check(opens(file(le, k48000, 2, -1, true)) == 1 && opens(file(le, k48000, 2, 1 << 30, false)) == 1,
+          "...one still being written, one cut short, and one with room kept in it");
+
+    Kind aac = le, packed = le;
+    aac.format = "aac ";
+    packed.bits = 24; // in two bytes
+    std::string why;
+    const bool aacRefused = opens(file(aac, k48000, 2, 12, false), &why) == 0;
+    check(aacRefused && why.find("aac ") != std::string::npos,
+          ("a CAF of AAC is refused by name: " + why).c_str());
+    check(opens(file(packed, k48000, 2, 12, false)) == 0 && opens(file(le, k48000, 0, 12, false)) == 0 &&
+              opens(file(le, k48000, 65535, 12, false)) == 0 && opens(file(le, 0, 2, 12, false)) == 0 &&
+              opens(file(le, 0x7FF8000000000000ull, 2, 12, false)) == 0 && opens({'c', 'a', 'f', 'f', 0, 1, 0, 0}) == 0,
+          "...as are no channels, 65535 of them, a rate of zero or no number, and a header alone");
+    std::remove(temp.c_str());
+  }
+
   // The dispatcher: one entry point for whatever the user dropped.
   sonore::WavData any;
   check(sonore::readAudioFile(path("ref16_c8.flac").c_str(), &any) && exact(ref, any),

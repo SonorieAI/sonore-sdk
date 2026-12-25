@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "path_io.h"
@@ -177,8 +178,8 @@ inline void toFloats(Sample kind, const uint8_t* in, float* out, size_t count) {
   }
 }
 
-/** What the samples of an AIFF are: the same ones, the other way round, except
- *  that eight bits have a sign there. */
+/** What the samples of an AIFF or a CAF are: the same ones, the other way round
+ *  as often as not, except that eight bits have a sign there. */
 struct AiffSamples {
   Sample kind = Sample::None;
   bool bigEndian = true, signedBytes = false;
@@ -207,6 +208,108 @@ inline AiffSamples aiffSamplesOf(uint16_t bits, const uint8_t* encoding) {
   out.kind = kinds[(bits + 7u) / 8u - 1u]; // at the top, with nothing below
   out.signedBytes = out.kind == Sample::Pcm8;
   return out;
+}
+
+/** Where the audio of an Apple Core Audio Format file is, and what it is. */
+struct CafLayout {
+  AiffSamples samples;
+  uint32_t rate = 0;
+  uint16_t channels = 0, bits = 0; ///< Channels are 0 for more than the field holds.
+  uint64_t audio = 0, bytes = 0;   ///< Of the samples: from the file's start, and how many are there.
+  std::string error;               ///< Why not, when it cannot be read.
+};
+
+/**
+ * Find it, in a file of `size` bytes that `readAt(position, into, count)`
+ * reads. Both readers walk a CAF through this one.
+ *
+ * CAF is the container of Logic, GarageBand and iOS: everything big-endian
+ * but the samples, which say for themselves, lengths of 64 bits, and nothing
+ * padded. Uncompressed audio and G.711 are read; AAC and Apple Lossless,
+ * which a CAF holds as often, are refused by name.
+ */
+template <typename ReadAt> bool findCafAudio(uint64_t size, ReadAt&& readAt, CafLayout* out) {
+  const auto be32 = [](const uint8_t* p) {
+    return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | (uint32_t) p[3];
+  };
+  const auto be64 = [&](const uint8_t* p) { return (uint64_t) be32(p) << 32 | be32(p + 4); };
+  const auto refuse = [&](const std::string& why) {
+    out->error = why;
+    return false;
+  };
+
+  uint8_t head[8];
+  if (size < sizeof(head) || !readAt(0, head, sizeof(head)) || std::memcmp(head, "caff", 4) != 0 ||
+      head[4] != 0 || head[5] != 1)
+    return refuse("not a CAF file of version 1");
+
+  uint8_t desc[32];
+  bool described = false, found = false;
+  uint64_t pos = 8;
+  while (size - pos >= 12) {
+    uint8_t chunk[12];
+    if (!readAt(pos, chunk, sizeof(chunk))) break;
+    pos += 12;
+    uint64_t length = be64(chunk + 4);
+    if (std::memcmp(chunk, "data", 4) == 0) {
+      // All ones is a take that was still being written: as long as the file.
+      // One that says more than is there is read as far as it goes, as a WAV.
+      if (length > size - pos) length = size - pos;
+      if (length >= 4) { // a count of edits comes first
+        out->audio = pos + 4;
+        out->bytes = length - 4;
+        found = true;
+      }
+    } else if (length > size - pos) {
+      break;
+    } else if (std::memcmp(chunk, "desc", 4) == 0 && length >= sizeof(desc)) {
+      if (!readAt(pos, desc, sizeof(desc))) break;
+      described = true;
+    }
+    pos += length;
+  }
+  if (!described || !found) return refuse("the CAF file has no desc or data chunk");
+
+  double rate = 0.0;
+  const uint64_t rateBits = be64(desc);
+  std::memcpy(&rate, &rateBits, 8);
+  if (!(rate >= 0.5 && rate < 4294967295.0)) return refuse("the CAF sample rate is not a usable number");
+  out->rate = (uint32_t) (rate + 0.5);
+
+  const uint32_t flags = be32(desc + 12), packet = be32(desc + 16), frames = be32(desc + 20);
+  const uint32_t channels = be32(desc + 24), bits = be32(desc + 28);
+  if (channels == 0 || channels > 0xFFFF) return refuse("the CAF channel count is not a usable number");
+  out->channels = (uint16_t) channels;
+
+  AiffSamples& s = out->samples;
+  if (std::memcmp(desc + 8, "alaw", 4) == 0) s.kind = Sample::ALaw;
+  if (std::memcmp(desc + 8, "ulaw", 4) == 0) s.kind = Sample::MuLaw;
+  const bool telephone = s.kind != Sample::None;
+  if (!telephone && std::memcmp(desc + 8, "lpcm", 4) != 0) {
+    std::string name((const char*) desc + 8, 4);
+    for (char& c : name)
+      if (c < 0x20 || c > 0x7e) c = '?';
+    return refuse("CAF audio '" + name + "' is compressed, not PCM or float");
+  }
+  out->bits = telephone ? (uint16_t) 8 : (uint16_t) (bits < 0xFFFF ? bits : 0xFFFF);
+
+  // How many bytes a sample takes is said by the packet, as a WAV's by its
+  // frame: 20 bits in three, 24 in three or in four.
+  const uint32_t bytes = packet % channels == 0 ? packet / channels : 0;
+  if (telephone) {
+    if (bytes != 1) s.kind = Sample::None;
+  } else if (flags & 1u) {
+    if (bits == 32 && bytes == 4) s.kind = Sample::Float32;
+    if (bits == 64 && bytes == 8) s.kind = Sample::Float64;
+  } else if (bits >= 8 && bytes <= 4 && bits <= bytes * 8) {
+    static const Sample kinds[] = {Sample::Pcm8, Sample::Pcm16, Sample::Pcm24, Sample::Pcm32};
+    s.kind = kinds[bytes - 1];
+    s.signedBytes = bytes == 1;
+  }
+  s.bigEndian = !(flags & 2u);
+  if (s.kind == Sample::None || frames != 1)
+    return refuse("the CAF samples are laid out in a way this reader does not know");
+  return true;
 }
 
 inline void toFloats(const AiffSamples& of, const uint8_t* in, float* out, size_t count) {

@@ -3,6 +3,7 @@
 *.flac binary
 *.wav binary
 *.aiff binary
+*.caf binary
 *.mp3 binary
 *.ogg binary
 *.exe binary

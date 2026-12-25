@@ -659,7 +659,7 @@ struct FileDialog {
    *  what audiofile.h can actually decode -- offering a format the reader
    *  refuses is worse than not offering it. */
   static std::vector<FileFilter> audioFilters() {
-    return {{"Audio files", "*.wav;*.aiff;*.aif;*.flac;*.mp3;*.ogg"},
+    return {{"Audio files", "*.wav;*.aiff;*.aif;*.caf;*.flac;*.mp3;*.ogg"},
             {"WAV", "*.wav"},
             {"All files", "*.*"}};
   }

@@ -570,8 +570,8 @@ private:
  *
  * A mono file into a stereo buffer plays on both sides, as the reference's
  * reader does it; a file narrower than a wider buffer leaves the extra
- * channels silent. Compressed formats: AudioFileReader streams WAV and AIFF
- * and refuses the rest by name, so decode those with readAudioFile() and use
+ * channels silent. Compressed formats: AudioFileReader streams WAV, AIFF and
+ * CAF and refuses the rest by name, so decode those with readAudioFile() and use
  * MemoryAudioSource.
  */
 class AudioFormatReaderSource : public PositionableAudioSource {

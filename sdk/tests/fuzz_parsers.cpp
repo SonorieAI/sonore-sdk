@@ -678,13 +678,14 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
     sonore::MidiFileData f;
     g_sink += sonore::readMidiFile(g_tempPath.c_str(), &f) ? (long) f.tracks.size() : -1;
   } else if (target == "flac" || target == "wav" || target == "aiff" || target == "mp3" ||
-             target == "ogg") {
+             target == "ogg" || target == "caf") {
     writeTemp(b);
     sonore::WavData w;
     bool ok = false;
     if (target == "flac") ok = sonore::readFlac(g_tempPath.c_str(), &w);
     else if (target == "wav") ok = sonore::readWav(g_tempPath.c_str(), &w);
     else if (target == "aiff") ok = sonore::readAiff(g_tempPath.c_str(), &w);
+    else if (target == "caf") ok = sonore::readCaf(g_tempPath.c_str(), &w);
     else if (target == "mp3") ok = sonore::readMp3(g_tempPath.c_str(), &w);
     else ok = sonore::readOgg(g_tempPath.c_str(), &w);
     g_sink += ok ? (long) w.samples.size() : -1;
@@ -1077,6 +1078,8 @@ int main(int argc, char** argv) {
       jobs.push_back(j);
     }
   }
+  fromFile("caf", "ref16.caf");
+  fromFile("stream", "ref16.caf");
 
   std::printf("Sonore SDK parser fuzz: %zu iterations per phase\n", iterations);
   size_t total = 0;

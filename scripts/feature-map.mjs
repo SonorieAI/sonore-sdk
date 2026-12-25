@@ -4028,7 +4028,7 @@ const MAP = [
    "audiofile.h: one loadAudioFile that sniffs the header and dispatches. The reference " +
    "has a registry because an application lets the USER add formats and then " +
    "asks which of them can open a file; the set here is fixed at build time -- " +
-   "WAV, AIFF, FLAC, MP3, Ogg Vorbis -- so the dispatch is a switch on the " +
+   "WAV, AIFF, CAF, FLAC, MP3, Ogg Vorbis -- so the dispatch is a switch on the " +
    "first four bytes and there is no registry to populate or to get wrong.\n" +
    "      A fixed set is also the honest one for a plugin: what it can open is " +
    "a property of the plugin, not of the machine it is running on, so a sample " +
@@ -4039,10 +4039,10 @@ const MAP = [
    "readAudioFile"],
   ["extras", "AudioFormatReader over a MemoryInputStream (BinaryData)",
    "audiofile.h: every reader has a twin that takes the file's BYTES -- readAudioFile(data, " +
-   "size, &out), and readWav/readAiff/readFlac/readMp3/readOgg likewise -- for audio compiled " +
+   "size, &out), and readWav/readAiff/readCaf/readFlac/readMp3/readOgg likewise -- for audio compiled " +
    "into the plugin, which cannot go missing the way a file beside it can. The file readers " +
    "read the file and call the twin, so the two cannot disagree: dsp_options decodes fourteen " +
-   "WAV/AIFF/FLAC/MP3/Ogg fixtures both ways, bit for bit. ImpulseResponse::loadFromFileData() " +
+   "WAV/AIFF/CAF/FLAC/MP3/Ogg fixtures both ways, bit for bit. ImpulseResponse::loadFromFileData() " +
    "is the convolution's loadImpulseResponse from binary data",
    "inline bool readAudioFile(const void* fileData"],
   ["extras", "CoreAudioFormat / WindowsMediaAudioFormat",
@@ -4056,7 +4056,7 @@ const MAP = [
    "format that opens on one machine and not the next is a project that loads " +
    "with an empty sampler: readAudioFile keeps its fixed set until " +
    "enableSystemAudioFormats() puts the system decoders behind it, and even " +
-   "then the built-in WAV/AIFF/FLAC/MP3/Ogg decoders go first and the system " +
+   "then the built-in WAV/AIFF/CAF/FLAC/MP3/Ogg decoders go first and the system " +
    "only sees what they refuse (an M4A; ADTS AAC, which shares MP3's sync; MP3 " +
    "inside a RIFF). mfplat is loaded at runtime from System32, so a Windows N " +
    "edition without Media Foundation gets isAvailable() == false rather than a " +

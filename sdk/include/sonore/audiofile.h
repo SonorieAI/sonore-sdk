@@ -6,6 +6,7 @@
 // implementation of the published format (no library, no licence to carry),
 // and it is graded the only way a lossless codec honestly can be: decode and
 // compare SAMPLE-EXACT against the same material as PCM (see sdk_tests).
+// CAF, uncompressed, because it is what Logic and GarageBand hand over.
 //
 // MP3 and Ogg Vorbis come from vendored public-domain decoders (see
 // audiofile_codecs.h) because there is nothing to differentiate in a Huffman
@@ -22,8 +23,8 @@
 // system_audio_format.h; the set here stays the default.
 //
 // Every reader has a twin that takes the file's BYTES instead of its path --
-// readAudioFile(data, size, &out), and readWav/readAiff/readFlac/readMp3/
-// readOgg likewise -- for audio compiled into the plugin itself. The file
+// readAudioFile(data, size, &out), and readWav/readAiff/readCaf/readFlac/
+// readMp3/readOgg likewise -- for audio compiled into the plugin itself. The file
 // readers read the file and call the twin, so the two cannot disagree.
 
 #pragma once
@@ -164,6 +165,49 @@ inline bool readAiff(const char* path, WavData* out, size_t maxSamples = kMaxDec
   std::vector<uint8_t> data;
   if (!::sonore::pathio::readWhole(path, &data, 12, 1L << 30)) return false;
   return readAiff(data.data(), data.size(), out, maxSamples);
+}
+
+/** Decode a CAF file that is already in memory: `size` bytes at `fileData`,
+ *  as they would be on disk. The decoder the file reader below uses, with its
+ *  refusals and ceiling. */
+inline bool readCaf(const void* fileData, size_t size, WavData* out,
+                    size_t maxSamples = kMaxDecodedSamples) {
+  if (!out) return false;
+  *out = WavData();
+  if (!fileData || size > (size_t) (1u << 30)) return false;
+  const uint8_t* const data = static_cast<const uint8_t*>(fileData);
+  wavdetail::CafLayout caf;
+  const bool found = wavdetail::findCafAudio(
+      size,
+      [&](uint64_t at, void* into, size_t bytes) {
+        if (at > size || bytes > size - (size_t) at) return false;
+        std::memcpy(into, data + (size_t) at, bytes);
+        return true;
+      },
+      &caf);
+  if (!found || caf.channels > 32) return false; // as every reader
+  const size_t bytesPer = wavdetail::bytesOf(caf.samples.kind);
+  size_t total = (size_t) caf.bytes / bytesPer;
+  total -= total % caf.channels; // whole frames
+  if (total > maxSamples) return false; // the ceiling every reader keeps
+  if (!::sonore::pathio::ifMemoryAllows([&] { out->samples.resize(total); return true; }))
+    return wavdetail::nothing(out);
+  out->sampleRate = caf.rate;
+  out->numChannels = caf.channels;
+  wavdetail::toFloats(caf.samples, data + (size_t) caf.audio, out->samples.data(), total);
+  return true;
+}
+
+/** Read an Apple Core Audio Format file, what Logic, GarageBand and iOS
+ *  write: 8 to 32-bit PCM and 32 and 64-bit float of either byte order, and
+ *  G.711. AAC and Apple Lossless in one are refused; on a Mac the system
+ *  reads those (system_audio_format.h). */
+inline bool readCaf(const char* path, WavData* out, size_t maxSamples = kMaxDecodedSamples) {
+  if (!out) return false;
+  *out = WavData();
+  std::vector<uint8_t> data;
+  if (!path || !::sonore::pathio::readWhole(path, &data, 12, 1L << 30)) return false;
+  return readCaf(data.data(), data.size(), out, maxSamples);
 }
 
 namespace aiffwrite {
@@ -1171,7 +1215,7 @@ inline AudioFileFallback audioFileFallback() {
   return audiofiledetail::fallbackSlot().load(std::memory_order_acquire);
 }
 
-/** Read whichever of WAV/AIFF/FLAC/MP3/Ogg the user actually dropped on the
+/** Read whichever of WAV/AIFF/CAF/FLAC/MP3/Ogg the user actually dropped on the
  *  plugin: sniff the magic, dispatch. The built-in decoder always goes first
  *  when the magic names one; the fallback, if one is installed, only ever
  *  sees what they could not open. */
@@ -1194,6 +1238,7 @@ inline bool readAudioFile(const char* path, WavData* out) {
   bool ok = false;
   if (std::memcmp(magic, "RIFF", 4) == 0 || wavdetail::isWide(magic)) ok = readWav(path, out);
   else if (std::memcmp(magic, "FORM", 4) == 0) ok = readAiff(path, out);
+  else if (std::memcmp(magic, "caff", 4) == 0) ok = readCaf(path, out);
   else if (std::memcmp(magic, "fLaC", 4) == 0) ok = readFlac(path, out);
   else if (std::memcmp(magic, "OggS", 4) == 0) ok = readOgg(path, out);
   // MP3 has no single magic: it may start with an ID3 tag or straight into a
@@ -1217,7 +1262,7 @@ inline bool readAudioFile(const char* path, WavData* out) {
  * readAudioFile() for a file that is already in memory: `size` bytes at
  * `fileData`, exactly as they would be on disk -- an impulse response or a
  * sample compiled into the plugin's binary, which is how a plugin ships
- * factory content that cannot go missing. The same magic, the same five
+ * factory content that cannot go missing. The same magic, the same six
  * decoders, the same refusals and ceilings.
  *
  * The fallback setAudioFileFallback() installs is not asked: the decoders it
@@ -1231,6 +1276,7 @@ inline bool readAudioFile(const void* fileData, size_t size, WavData* out) {
   const bool flacBehindTag = tag > 0 && tag <= size - 4 && std::memcmp(magic + tag, "fLaC", 4) == 0;
   if (std::memcmp(magic, "RIFF", 4) == 0 || wavdetail::isWide(magic)) return readWav(fileData, size, out);
   if (std::memcmp(magic, "FORM", 4) == 0) return readAiff(fileData, size, out);
+  if (std::memcmp(magic, "caff", 4) == 0) return readCaf(fileData, size, out);
   if (std::memcmp(magic, "fLaC", 4) == 0) return readFlac(fileData, size, out);
   if (std::memcmp(magic, "OggS", 4) == 0) return readOgg(fileData, size, out);
   if (std::memcmp(magic, "ID3", 3) == 0)

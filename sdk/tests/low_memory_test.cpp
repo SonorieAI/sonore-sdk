@@ -166,7 +166,7 @@ bool image(const char* path, bool* empty) {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("files there is no memory for\n");
-  for (const char* name : {"ref16.wav", "ref24.wav", "ref16be.aiff", "ref16_c8.flac", "ref32.flac", "ref.mp3", "ref.ogg"})
+  for (const char* name : {"ref16.wav", "ref24.wav", "ref16be.aiff", "ref16.caf", "ref16_c8.flac", "ref32.flac", "ref.mp3", "ref.ogg"})
     starve(name, audio);
   sonore::MidiFileData song;
   song.tracks.resize(3);
