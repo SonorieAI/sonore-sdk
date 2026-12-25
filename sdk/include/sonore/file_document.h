@@ -160,9 +160,10 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
   // GTK_DIALOG_MODAL = 1; GTK_MESSAGE_INFO 0, WARNING 1, QUESTION 2;
   // GTK_BUTTONS_NONE = 0, so the buttons are ours, with our labels.
   const int messageType = kind == Kind::information ? 0 : (kind == Kind::warning ? 1 : 2);
-  void* dialog = messageNew(nullptr, 1, messageType, 0, "%s", message.c_str());
+  void* dialog = messageNew(nullptr, 1, messageType, 0, "%s",
+                            pathio::wellFormedUtf8(message).c_str()); // a file name need not be, and GTK shows none of it then
   if (!dialog) return -1;
-  if (setTitle) setTitle(dialog, title.c_str());
+  if (setTitle) setTitle(dialog, pathio::wellFormedUtf8(title).c_str());
   for (size_t i = 0; i < labels.size(); ++i) addButton(dialog, labels[i].c_str(), (int) i + 1);
   const int response = run(dialog);
   destroy(dialog);

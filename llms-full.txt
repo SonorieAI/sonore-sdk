@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 295 headers, 868 public types.
+not have. 296 headers, 868 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -485,6 +485,14 @@ ScopedNoDenormals: turn off denormal arithmetic for the length of a block
 `sdk/include/sonore/denormals.h`
 
 ScopedNoDenormals
+
+### dialog_program.h
+
+running zenity or kdialog, for message_box.h and file_dialog.h
+
+`sdk/include/sonore/dialog_program.h`
+
+(no public types)
 
 ### distortion.h
 

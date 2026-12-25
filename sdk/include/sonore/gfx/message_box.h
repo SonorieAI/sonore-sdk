@@ -78,13 +78,9 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #else
-#include <cerrno>
 #include <csignal>
-#include <spawn.h>
-#include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include "../dialog_program.h"
 extern char** environ;
 #endif
 
@@ -677,25 +673,6 @@ inline int runAlert(const MessageBoxOptions& options, Session* session) {
 
 #else
 
-/** A program on the PATH, or empty. */
-inline std::string findOnPath(const char* program) {
-  const char* path = std::getenv("PATH");
-  if (!path) return std::string();
-  std::string all(path);
-  size_t start = 0;
-  while (start <= all.size()) {
-    size_t end = all.find(':', start);
-    if (end == std::string::npos) end = all.size();
-    std::string dir = all.substr(start, end - start);
-    if (!dir.empty()) {
-      const std::string candidate = dir + "/" + program;
-      if (access(candidate.c_str(), X_OK) == 0) return candidate;
-    }
-    start = end + 1;
-  }
-  return std::string();
-}
-
 /** Text for kdialog, which reads "\\n" in a message as a line break and
  *  "\\\\" as one backslash. */
 inline std::string kdialogText(const std::string& text) {
@@ -707,57 +684,8 @@ inline std::string kdialogText(const std::string& text) {
   return out;
 }
 
-/** Run a dialog program, recording its pid so close() can end it; returns
- *  the exit status (or -1) and what it printed. */
-inline int runProcess(const std::vector<std::string>& args, Session* session, std::string* out) {
-  std::vector<char*> argv;
-  // Both programs refuse to start on an argument that is not UTF-8.
-  std::vector<std::string> texts;
-  for (const std::string& a : args) texts.push_back(pathio::wellFormedUtf8(a));
-  for (const std::string& a : texts) argv.push_back(const_cast<char*>(a.c_str()));
-  argv.push_back(nullptr);
-  int pipeFds[2] = {-1, -1};
-  if (pipe(pipeFds) != 0) return -1;
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, pipeFds[1], 1);
-  posix_spawn_file_actions_addclose(&actions, pipeFds[0]);
-  pid_t pid = -1;
-  const int spawned = posix_spawn(&pid, args[0].c_str(), &actions, nullptr, argv.data(), environ);
-  posix_spawn_file_actions_destroy(&actions);
-  close(pipeFds[1]);
-  if (spawned != 0) {
-    close(pipeFds[0]);
-    return -1;
-  }
-  bool dismiss = false;
-  if (session) {
-    std::lock_guard<std::mutex> lock(session->mutex);
-    session->child = pid;
-    dismiss = session->dismissed;
-  }
-  if (dismiss) kill(pid, SIGTERM);
-  char buffer[512];
-  for (;;) {
-    const ssize_t n = read(pipeFds[0], buffer, sizeof(buffer));
-    if (n <= 0) break;
-    if (out && out->size() < 4096) out->append(buffer, (size_t) n);
-  }
-  close(pipeFds[0]);
-  int status = 0;
-  bool reaped = true;
-  while (waitpid(pid, &status, 0) < 0) {
-    if (errno == EINTR) continue;
-    reaped = false; // reaped elsewhere (SIGCHLD ignored): no answer to read
-    break;
-  }
-  if (session) {
-    // Before anything could reuse the pid: close() must never signal it.
-    std::lock_guard<std::mutex> lock(session->mutex);
-    session->child = -1;
-  }
-  return reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
+using ::sonore::detail::dialogprogram::findOnPath;
+using ::sonore::detail::dialogprogram::runProcess;
 
 /** zenity or kdialog: the index pressed, -1 if it could not be shown, -2 if
  *  neither program can show this box (the drawn one should). */
@@ -830,8 +758,6 @@ inline void dismiss(const std::shared_ptr<Session>& session) {
 #if defined(_WIN32)
   HWND dialog = nullptr;
   bool taskDialog = false;
-#elif !defined(__APPLE__)
-  pid_t child = -1;
 #endif
   bool running = false;
   {
@@ -845,7 +771,7 @@ inline void dismiss(const std::shared_ptr<Session>& session) {
 #elif defined(__APPLE__)
     running = session->running;
 #else
-    child = session->child;
+    if (session->child > 0) kill(session->child, SIGTERM);
 #endif
   }
   (void) running;
@@ -858,8 +784,6 @@ inline void dismiss(const std::shared_ptr<Session>& session) {
   if (running)
     if (id app = objc<id>((id) objc_getClass("NSApplication"), "sharedApplication"))
       objc<void>(app, "abortModal");
-#else
-  if (child > 0) kill(child, SIGTERM);
 #endif
 }
 

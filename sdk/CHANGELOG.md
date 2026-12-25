@@ -1176,6 +1176,10 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 - Linux: starting GTK inside a host no longer changes the host's locale, ends the process on an X error or on a Wayland session, or loads GTK 3 beside another GTK. A host that destroys its window before the editor is survived.
 - Linux: a page follows the scale the host gives the editor, and is loaded again if WebKit's process for it dies.
 - Linux: a file dialog or message box opened from the native editor starts GTK first. It crashed.
+- Linux: a file dialog shows a file whatever the case of its name, and "All files" shows those with no extension. "KICK.WAV" was hidden by "*.wav", and "README" by "*.*".
+- Linux: in a host that runs on another GTK than 3, as Ardour does, `FileDialog` asks with zenity or kdialog, whichever is installed. A "Load" button did nothing there.
+- Linux: a message box closed from code goes away in a host that has SIGTERM blocked, and a signal that arrives while one is up no longer turns a middle button into the last ("Discard" into "Cancel").
+- Linux: the question about a document whose file name is not UTF-8 shows its text.
 - A component sent to the back with `moveChildToBack()` is redrawn, and so is what it had covered. A resize corner and a range slider are drawn as held when they are pressed, and a component that asks for its next frame while it paints gets one.
 - A `RangeSlider` thumb taken hold of off its middle stays where it is until it is moved; it jumped to the pointer.
 - An editor window may be closed, or the plugin's whole editor destroyed, by anything it is told: a click, a key, a drop, its own `onTick`, a menu's choice. The router was freed in the middle of the call that did it, on every platform. A `PopupWindow` may show the next menu, or be destroyed, from `onChosen`.

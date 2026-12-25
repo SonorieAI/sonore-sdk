@@ -5,11 +5,14 @@
 #include <sonore/gfx/message_box.h>
 #include <sonore/path_io.h>
 
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -89,6 +92,63 @@ std::string arguments() {
 
 bool has(const std::string& line) { return arguments().find("\n" + line + "\n") != std::string::npos; }
 
+/** A program that waits for a line before it answers, and says who it is. */
+void fakeWaiting(const char* name, int status, const std::string& prints) {
+  const std::string path = g_folder + "/" + name;
+  std::ofstream(path) << "#!/bin/sh\necho $$ > " << g_folder << "/pid\nread line < " << g_folder
+                      << "/go\nprintf '%s' '" << prints << "'\nexit " << status << "\n";
+  chmod(path.c_str(), 0755);
+}
+
+/** The pid of the waiting program once it runs, or 0. */
+pid_t waitingPid() {
+  for (int i = 0; i < 500; ++i) {
+    long pid = 0;
+    if (std::ifstream(g_folder + "/pid") >> pid && pid > 0) return (pid_t) pid;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return 0;
+}
+
+/** In a host with signals of its own. */
+void testSignals(const MessageBoxOptions& three) {
+  std::printf("\n-- signals --\n");
+  mkfifo((g_folder + "/go").c_str(), 0600);
+  fakeWaiting("zenity", 1, "Discard");
+  struct sigaction handler {}, before {};
+  handler.sa_handler = [](int) {}; // and no SA_RESTART: a read in progress fails
+  sigaction(SIGUSR1, &handler, &before);
+  const pthread_t shown = pthread_self();
+  std::thread user([shown] {
+    const pid_t pid = waitingPid();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    pthread_kill(shown, SIGUSR1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    if (pid) std::ofstream(g_folder + "/go") << "answer\n";
+  });
+  check(NativeMessageBox::show(three) == 1, "a signal while the box is up does not change the answer");
+  user.join();
+  sigaction(SIGUSR1, &before, nullptr);
+  std::remove((g_folder + "/pid").c_str());
+
+  sigset_t term, old;
+  sigemptyset(&term);
+  sigaddset(&term, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &term, &old);
+  ScopedMessageBox box = NativeMessageBox::showScopedAsync(three, [](int) {});
+  const pid_t pid = waitingPid();
+  box.close();
+  pthread_sigmask(SIG_SETMASK, &old, nullptr);
+  bool gone = false;
+  for (int i = 0; i < 300 && !gone; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    gone = pid > 0 && kill(pid, 0) != 0;
+  }
+  check(gone, "close() takes the box down where the host has SIGTERM blocked");
+  if (pid > 0 && !gone) kill(pid, SIGKILL);
+  for (const char* name : {"zenity", "pid", "go"}) std::remove((g_folder + "/" + name).c_str());
+}
+
 void testDesktopPrograms() {
   char folder[] = "/tmp/sonore-box-test-XXXXXX";
   if (!mkdtemp(folder)) {
@@ -112,6 +172,7 @@ void testDesktopPrograms() {
   fake("zenity", 255);
   check(NativeMessageBox::show(yesNo) == -1, "a zenity that failed answered nothing");
   std::remove((g_folder + "/zenity").c_str());
+  testSignals(three);
 
   std::printf("\n-- kdialog --\n");
   fake("kdialog", 2);
