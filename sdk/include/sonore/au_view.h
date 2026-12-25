@@ -196,9 +196,27 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
   unit->shared.uiEvents.push(e);
 }
 
+/**
+ * [main-thread] What size the editor is, kept for the session and for the next
+ * view. Nothing tells an AU its view was resized, so its clock looks. Only in
+ * a window: a view the host has let go still ticks, and would put its old size
+ * over that of a session loaded since.
+ */
+inline void keepViewSize(Unit* unit) {
+  id editor = (id) (unit->shared.guiIsNative ? unit->shared.nativeEditor.handle() : unit->shared.webview.handle());
+  if (!editor || !cocoa::msg<id>(editor, sel_registerName("window"))) return;
+  const cocoa::CGSizeStruct now =
+      gfx::cocoa::msgRect<cocoa::CGRectStruct>(editor, sel_registerName("frame")).size;
+  if (!(now.width >= 1.0) || !(now.height >= 1.0)) return;
+  const auto width = (uint32_t) (now.width + 0.5), height = (uint32_t) (now.height + 0.5);
+  if (width != unit->shared.guiWidth) unit->shared.guiWidth = width;
+  if (height != unit->shared.guiHeight) unit->shared.guiHeight = height;
+}
+
 /** The ~30 Hz editor clock: push what the page does not know yet. */
 inline void viewTick(Unit* unit) {
   if (!unit) return;
+  keepViewSize(unit);
   // The main thread's clock, which AU otherwise never gives a plugin: what
   // render recorded for the host is delivered here.
   notifyHostOfChanges(unit);
@@ -232,12 +250,14 @@ inline void requestViewResize(Unit* unit, int width, int height) {
 }
 
 /** `uiViewForAudioUnit:withSize:`, the one method AUCocoaUIBase requires. */
-inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruct size) {
+inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruct /*size*/) {
   Unit* unit = unitFromAudioUnit(audioUnit);
   if (!unit) return nullptr;
 
-  uint32_t width = size.width > 100.0 ? (uint32_t) size.width : SONORE_UI_WIDTH;
-  uint32_t height = size.height > 100.0 ? (uint32_t) size.height : SONORE_UI_HEIGHT;
+  // The size the user left it at, or the designed one. Not `size`: that is
+  // what a host "prefers", and one with no idea says a stock size to every
+  // plugin, commonly 400 by 300, which larger editors were squeezed into.
+  uint32_t width = unit->shared.guiWidth, height = unit->shared.guiHeight;
   // Through the SAME function as every other format. This was the one size
   // path that did not go through it, so a plugin declaring a minimum was
   // honoured everywhere except here -- the class of inconsistency the shared
@@ -273,7 +293,10 @@ inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruc
     unit->shared.nativeEditor.onRequestResize = [unit](int w, int h) { requestViewResize(unit, w, h); };
     unit->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(unit->shared.dsp));
     // The page's clock delivers these from viewTick(); this editor has its own.
-    unit->shared.nativeEditor.onClock = [unit] { notifyHostOfChanges(unit); };
+    unit->shared.nativeEditor.onClock = [unit] {
+      keepViewSize(unit);
+      notifyHostOfChanges(unit);
+    };
     if (unit->shared.nativeEditor.open(container, kDesc.params, (int) kDesc.numParams,
                                        makeAuEditorHost(unit), (int) width, (int) height))
       return container;

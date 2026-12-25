@@ -1374,6 +1374,8 @@ int main(int argc, char** argv) {
               resized);
       }
 
+      uint32_t closedW = 0, closedH = 0;
+      plugin->editorSize(closedW, closedH);
       plugin->closeEditor();
       MSG msg;
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -1383,6 +1385,21 @@ int main(int argc, char** argv) {
       check(GetWindow(parent, GW_CHILD) == nullptr,
             "…and closing it leaves the caller's window as empty as it found it");
       check(!plugin->editorSize(width, height), "…with no size to report once closed");
+
+      // Opened again: as large as the user made it, and at another scale as
+      // many times larger.
+      for (const double scale : {1.0, 2.0}) {
+        const bool told = plugin->setEditorScale(scale);
+        const bool again = plugin->openEditor((void*) parent);
+        plugin->idleEditor();
+        uint32_t nowW = 0, nowH = 0;
+        plugin->editorSize(nowW, nowH);
+        plugin->closeEditor();
+        char line[200];
+        std::snprintf(line, sizeof(line), "%s: closed at %ux%u and opened again at %.0f%%, it is %ux%u", wantFormat,
+                      (unsigned) closedW, (unsigned) closedH, scale * 100.0, (unsigned) nowW, (unsigned) nowH);
+        check(told && again && nowW == (uint32_t) (closedW * scale) && nowH == (uint32_t) (closedH * scale), line);
+      }
 
       DestroyWindow(parent);
       ++embedded;
@@ -1402,10 +1419,10 @@ int main(int argc, char** argv) {
   // The check is the WINDOW, measured through the OS. Not the number the
   // plugin reports about itself, which is what it would say either way.
   {
-    // BOTH formats, held to the same claim. They share one webview, so a
+    // Every format, held to the same claim. They share one webview, so a
     // difference between them is a plugin that is sharp in one host and
     // clipped in another.
-    for (const char* wantFormat : {"VST3", "CLAP"}) {
+    for (const char* wantFormat : {"VST3", "CLAP", "LV2"}) {
     const sonore::host::PluginDescription* pick = nullptr;
     for (const auto& d : found)
       if (d.format == wantFormat && d.name.find("Saturator") != std::string::npos) pick = &d;

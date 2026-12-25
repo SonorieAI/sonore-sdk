@@ -6489,6 +6489,7 @@ inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
 #define SONORE_HOST_LV2_UI__parent SONORE_HOST_LV2_UI_URI "#parent"
 #define SONORE_HOST_LV2_UI__idleInterface SONORE_HOST_LV2_UI_URI "#idleInterface"
 #define SONORE_HOST_LV2_UI__resize SONORE_HOST_LV2_UI_URI "#resize"
+#define SONORE_HOST_LV2_UI__scaleFactor SONORE_HOST_LV2_UI_URI "#scaleFactor"
 
 /** LV2_Feature: a URI and whatever the extension it names hands over. */
 struct HostLv2Feature {
@@ -7194,7 +7195,17 @@ public:
     // The plugin's own options, the rate among them: an interface built with
     // the DPF framework will not instantiate without them either. Before the
     // first prepare() the list is empty -- its first entry is the end.
-    HostLv2Feature optionsFeature{SONORE_HOST_LV2_OPTIONS__options, options_};
+    // And how many device pixels a logical one is, where it is known: an
+    // interface is told as it is made, or never.
+    size_t given = 0;
+    for (; given < sizeof(options_) / sizeof(options_[0]) && options_[given].key != 0; ++given)
+      uiOptions_[given] = options_[given];
+    uiScale_ = (float) editorScale_;
+    if (uiScale_ > 0.0f)
+      uiOptions_[given++] = {0, 0, mapUri(this, SONORE_HOST_LV2_UI__scaleFactor), (uint32_t) sizeof(float),
+                             mapUri(this, LV2_ATOM__Float), &uiScale_};
+    uiOptions_[given] = HostLv2Option{};
+    HostLv2Feature optionsFeature{SONORE_HOST_LV2_OPTIONS__options, uiOptions_};
     // ui:resize, so the interface can say the size it wants: heard here and
     // answered by editorSize(), where the widget's own size cannot be read.
     uiRequestedWidth_ = uiRequestedHeight_ = 0;
@@ -7244,6 +7255,21 @@ public:
     // news; from here on its atom outputs are copied for this one.
     toUi_.clear();
     uiListening_.store(true, std::memory_order_release);
+
+    // The size it was closed at. The other formats' plugins keep it; an LV2
+    // interface is gone once closed and has nowhere to, so each one came back
+    // as it was designed. Not one that opened at some size of its own.
+    // At another scale it is as many times larger as it opens.
+    const UiSize closed = uiClosed_;
+    uiOpened_ = UiSize();
+    uiOpened_.scale = uiScale_;
+    if (editorSize(uiOpened_.width, uiOpened_.height) && closed.openedWidth > 0) {
+      const double by = closed.scale == uiScale_ ? 1.0 : (double) uiOpened_.width / closed.openedWidth;
+      const auto scaled = [by](uint32_t v) { return (uint32_t) ((double) v * by + 0.5); };
+      if (uiOpened_.width == scaled(closed.openedWidth) && uiOpened_.height == scaled(closed.openedHeight) &&
+          (closed.width != closed.openedWidth || closed.height != closed.openedHeight))
+        setEditorSize(scaled(closed.width), scaled(closed.height));
+    }
     return true;
   }
 
@@ -7268,6 +7294,10 @@ public:
 
   void closeEditor() override {
     uiListening_.store(false, std::memory_order_release);
+    UiSize now = uiOpened_;
+    now.openedWidth = uiOpened_.width;
+    now.openedHeight = uiOpened_.height;
+    if (editorSize(now.width, now.height)) uiClosed_ = now;
     if (uiHandle_ && uiDesc_ && uiDesc_->cleanup) uiDesc_->cleanup(uiHandle_);
     uiHandle_ = nullptr;
     uiWidget_ = nullptr;
@@ -7334,10 +7364,14 @@ public:
 #endif
   }
 
-  /** LV2's UI extension has ui:scaleFactor as an optional FEATURE handed over
-   *  at instantiate, not a call a host can make afterwards -- so there is
-   *  nothing to say once the interface exists. */
-  bool setEditorScale(double) override { return false; }
+  /** LV2 has ui:scaleFactor among the options an interface is made with, and
+   *  no call for afterwards: said before openEditor(), or false, and it is the
+   *  next one's. Whether an interface heeds it cannot be known. */
+  bool setEditorScale(double scale) override {
+    if (!(scale > 0.0)) return false;
+    editorScale_ = scale;
+    return hasEditor() && !uiHandle_;
+  }
 
   int numPresets() const override { return (int) presets_.size(); }
   std::string presetName(int index) const override {
@@ -7598,6 +7632,14 @@ private:
   /** ui:resize as a feature: the size the interface last asked for. */
   HostLv2UiResize uiResizeRequest_{};
   uint32_t uiRequestedWidth_ = 0, uiRequestedHeight_ = 0;
+  double editorScale_ = 0.0; ///< What setEditorScale() was given, 0 for nothing.
+  float uiScale_ = 0.0f;     ///< What the interface was, which reads it here.
+  /** A size, with the one it opened at and the scale both are at. */
+  struct UiSize {
+    uint32_t width = 0, height = 0, openedWidth = 0, openedHeight = 0;
+    float scale = 0.0f;
+  };
+  UiSize uiOpened_, uiClosed_;
   static int uiAsksForSize(void* handle, int width, int height) {
     auto* self = static_cast<Lv2Plugin*>(handle);
     if (!self || width <= 0 || height <= 0) return 1;
@@ -8313,6 +8355,7 @@ private:
    *  keeps to, the atom buffers' size -- and the values it points at. Set by
    *  prepare() before each instance, and kept for its life. */
   HostLv2Option options_[5]{};
+  HostLv2Option uiOptions_[6]{}; ///< Those, and what only an interface is told.
   float optionRate_ = 0.0f;
   int32_t optionMaxBlock_ = 0, optionMinBlock_ = 1, optionSequenceSize_ = 0;
   std::vector<const LV2_Feature*> features_;

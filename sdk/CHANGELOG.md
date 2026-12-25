@@ -170,6 +170,7 @@ Numerics
 
 #### Host-visible behaviour
 
+- An Audio Unit's editor opens at the size it was designed at, and after that as large as the user last had it, also in a session opened again. It took the size its host "prefers", which for many hosts is one stock size for every plugin (400x300 in this SDK's own), and was squeezed into it. The host's preference is no longer used.
 - Audio Unit and AUv3, wider than stereo: the plugin says which speakers its main bus is for (`kAudioUnitProperty_SupportedChannelLayoutTags`, `AudioChannelLayout`), takes the host's layout, and `ProcessContext::roleOf()` follows it. The DSP was told a WAV's order whatever the host sent, so with the centre first it took the centre for the left; and in 7.1 it took the sides for the back.
 - Hosting: a plugin's meter is no longer reported by `drainParameterEdits()`, and `setParameterValue()` refuses one. A compressor's gain reduction arrived as an edit in every block, which a host would have recorded as automation. Read it with `parameterValue()`; a VST3's moves when the edits are drained, as before.
 - Audio Units: a read-only parameter is flagged `MeterReadOnly`, as AUv3's are, so a host reads it again as it draws.
@@ -528,6 +529,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A hosted LV2 plugin's window opens again as large as it was closed. `HostedPlugin::setEditorScale()` reaches an LV2 interface, as the `ui:scaleFactor` it is made with: call it before `openEditor()`. It answered false and said nothing.
 - A hosted Audio Unit's `hasAudioInput()` was false until it was prepared, so an effect just loaded passed for an instrument.
 - An editor designed smaller than 320x200, in a plugin that declares no minimum of its own, opened at its size and was made 320 wide or 200 high by a session opened again or a host that asked about a size; a fixed one was drawn at one size and reported at another. Its designed size is its minimum now. A minimum declared in `editorLimits` holds as before.
 - A hosted CLAP plugin's `parameterValue()` was the old value until a block had run, so a knob drawn from it jumped back as it was let go. It is what was set, from that moment on, as in the other formats.

@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   const auto found = sonore::host::scanDirectory(argv[1]);
-  for (const char* format : {"CLAP", "VST3"}) {
+  for (const char* format : {"CLAP", "VST3", "LV2"}) {
     std::printf("\n-- %s --\n", format);
     // The synth: it asks for the native editor, so whether this machine has a
     // WebKitGTK does not come into it.
@@ -104,7 +104,10 @@ int main(int argc, char** argv) {
     if (!plugin) continue;
 
     // Twice: what is registered for the first must be gone before the second.
-    for (int round = 0; round < 2; ++round) {
+    // And a third time where a pixel is worth two.
+    uint32_t keptW = 0, keptH = 0;
+    for (int round = 0; round < 3; ++round) {
+      if (round == 2) check(plugin->setEditorScale(2.0), "told of a display at 200%");
       const Window parent = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 900, 700, 0, 0, 0);
       XMapWindow(d, parent);
       XSync(d, 0);
@@ -118,9 +121,19 @@ int main(int argc, char** argv) {
       const Window child = childOf(d, parent);
       check(child != 0, "in the window it was given");
       uint32_t width = 0, height = 0;
-      check(plugin->editorSize(width, height) && width > 100 && height > 100 && width <= 900 &&
-                height <= 700,
-            "and says how big it is");
+      const bool sized = plugin->editorSize(width, height);
+      const auto drawn = [&] {
+        XWindowAttributes a{};
+        XSync(d, 0);
+        return child != 0 && XGetWindowAttributes(d, child, &a) != 0 && (uint32_t) a.width == width &&
+               (uint32_t) a.height == height;
+      };
+      std::printf("  ---- %ux%u ----\n", width, height);
+      check(sized && width > 100 && height > 100 && (round == 2 || (width <= 900 && height <= 700)) && drawn(),
+            "and says how big it is, which is how big its window is");
+      if (round > 0)
+        check(width == keptW * (uint32_t) round && height == keptH * (uint32_t) round,
+              round == 1 ? "as large as it was closed" : "and twice as large as it was closed");
 
       if (child && round == 0) {
         std::vector<sonore::host::ParamEdit> edits;
@@ -161,6 +174,15 @@ int main(int argc, char** argv) {
         // A CLAP plugin that was playing a moment ago is asked a little later.
         for (int i = 0; !moved && i < 20; ++i) heard(50);
         check(moved, "and the host hears a drag");
+      }
+      if (round == 0) {
+        const uint32_t wantW = width + 40, wantH = height + 30;
+        const bool took = plugin->setEditorSize(wantW, wantH);
+        idle(*plugin, 100);
+        plugin->editorSize(width, height);
+        check(took && width == wantW && height == wantH && drawn(), "made larger by its host, it is");
+        keptW = width;
+        keptH = height;
       }
       plugin->closeEditor();
       check(childOf(d, parent) == 0, "closing leaves the window as empty as it was");

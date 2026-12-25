@@ -282,7 +282,7 @@ static void testHosted(const std::string& folder) {
 
 /** The way Logic does it, all but the scan of the plug-ins folder. */
 static void testAudioUnit(const std::string& folder, const char* name, UInt32 type, UInt32 subtype,
-                          bool page) {
+                          bool page, Extent designed) {
   std::printf("\n-- Audio Unit, %s --\n", page ? "a page" : "the native editor");
   const std::string binary =
       folder + "/" + name + ".component/Contents/MacOS/" + name;
@@ -325,11 +325,14 @@ static void testAudioUnit(const std::string& folder, const char* name, UInt32 ty
     HostWindow host;
     id maker = msg<id>(msg<id>((id) factoryClass, "alloc"), "init");
     id view = reinterpret_cast<id (*)(id, SEL, AudioUnit, Extent)>(objc_msgSend)(
-        maker, sel_registerName("uiViewForAudioUnit:withSize:"), unit, Extent{0.0, 0.0});
+        maker, sel_registerName("uiViewForAudioUnit:withSize:"), unit, Extent{400.0, 300.0});
     check(view != nullptr, round == 0 ? "a view comes back" : "and another, the next time");
     if (!view) break;
     const Rect4 frame = rectOf(view, "frame");
-    check(frame.w > 100.0 && frame.h > 100.0, "of a size worth having");
+    // 400 x 300 is what hosts say who have no better idea.
+    const double more = round > 0 ? 1.0 : 0.0;
+    check(frame.w == designed.w + 90.0 * more && frame.h == designed.h + 60.0 * more,
+          round == 0 ? "of the size it was designed at" : "as large as the last was left");
     if (round > 0)
       check(find(view, page ? "WKWebView" : "SonoreNativeView") != nullptr, "with the editor in it");
     msg<void>(host.view, "addSubview:", view);
@@ -353,12 +356,17 @@ static void testAudioUnit(const std::string& folder, const char* name, UInt32 ty
         AudioUnitSetParameter(unit, 0, kAudioUnitScope_Global, 0, p.maxValue, 0);
         wait(0.3, nullptr);
         check(picture(ours) != before, "a knob follows the host with the mouse still");
-        // A host that makes the view bigger tells it nothing else.
-        reinterpret_cast<void (*)(id, SEL, Extent)>(objc_msgSend)(
-            view, sel_registerName("setFrameSize:"), Extent{frame.w + 90.0, frame.h + 60.0});
+      }
+    }
+    if (round == 0) {
+      // A host that makes the view bigger tells it nothing else.
+      reinterpret_cast<void (*)(id, SEL, Extent)>(objc_msgSend)(
+          view, sel_registerName("setFrameSize:"), Extent{frame.w + 90.0, frame.h + 60.0});
+      if (id ours = find(view, page ? "WKWebView" : "SonoreNativeView")) {
         const Rect4 grown = rectOf(ours, "frame");
         check(grown.w == frame.w + 90.0 && grown.h == frame.h + 60.0, "and grows with its frame");
       }
+      wait(0.3, nullptr);
     }
     msg<void>(view, "removeFromSuperview");
     msg<void>(maker, "release");
@@ -397,8 +405,8 @@ int main(int argc, char** argv) {
   }
   msg<BOOL>(msg<id>(cls("NSApplication"), "sharedApplication"), "setActivationPolicy:", 2l);
   testHosted(argv[1]);
-  testAudioUnit(argv[1], "SonoreSynthAU", kAudioUnitType_MusicDevice, 'Tst1', false);
-  testAudioUnit(argv[1], "SonoreSaturatorAU", kAudioUnitType_Effect, 'Tst2', true);
+  testAudioUnit(argv[1], "SonoreSynthAU", kAudioUnitType_MusicDevice, 'Tst1', false, Extent{700.0, 640.0});
+  testAudioUnit(argv[1], "SonoreSaturatorAU", kAudioUnitType_Effect, 'Tst2', true, Extent{620.0, 300.0});
   msg<void>(pool, "drain");
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE MAC EDITOR TEST PASSED\n");
