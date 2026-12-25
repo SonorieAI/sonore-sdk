@@ -93,6 +93,33 @@ static void one(const PluginDescription& d) {
     check(loaded && same(p->parameterValue(0), 7.0) && same(block(*p), 7.0) && same(p->parameterValue(0), 7.0),
           n + "loaded over one just set, and it is what was loaded");
   }
+  {
+    // Read back: what it was set to, before a block and after, and no number
+    // that is not one of its own.
+    auto p = loadPlugin(d);
+    p->prepare(48000.0, kBlock, 2);
+    block(*p);
+    bool right = true;
+    const auto becomes = [&](int index, double set, double want) {
+      p->setParameterValue(index, set);
+      const double now = p->parameterValue(index);
+      block(*p);
+      std::vector<ParamEdit> edits;
+      p->drainParameterEdits(edits);
+      const double then = p->parameterValue(index);
+      if (same(now, want) && same(then, want)) return;
+      std::printf("       %d set to %g: %g at once and %g later, not %g\n", index, set, now, then, want);
+      right = false;
+    };
+    becomes(0, 4.5, 4.5);
+    becomes(0, 1.0e9, 10.0);
+    becomes(0, -1.0e9, 0.0);
+    becomes(0, 6.0, 6.0);
+    check(right, n + "it reads as it was set, at once and later, and within its range");
+    const bool refused = !p->setParameterValue(0, std::nan("")) && !p->setParameterValue(-1, 1.0) && !p->setParameterValue(99, 1.0);
+    check(refused && same(p->parameterValue(0), 6.0) && same(block(*p), 6.0) && same(p->parameterValue(0), 6.0),
+          n + "a NaN is refused, and an index it does not have");
+  }
   if (loadPlugin(d)->hasBypass()) {
     auto p = loadPlugin(d);
     p->prepare(48000.0, kBlock, 2);
@@ -211,6 +238,23 @@ static void presets(const PluginDescription& d) {
     state.resize(state.size() - 8);
     check(p->loadState(state.data(), state.size()) && p->isBypassed(), n + "a session from before it was saved opens, and leaves it");
   }
+
+  // Prepared again, as when the user picks another device, with the last of
+  // it still waiting for a block.
+  p = fresh();
+  p->loadPreset(last);
+  p->setParameterValue(kKnob, odd);
+  bool stays = true;
+  const uint32_t late = p->latencySamples();
+  struct Device {
+    double rate;
+    uint32_t frames;
+  };
+  for (const Device& to : {Device{44100.0, 64}, Device{192000.0, 1}, Device{96000.0, 4096}, Device{48000.0, kBlock}}) {
+    if (to.frames == 1) p->release();
+    stays = p->prepare(to.rate, to.frames, 2) && alike(turned, kept(d, *p)) && p->currentPreset() == last && stays;
+  }
+  check(stays && p->latencySamples() == late, n + "at another rate and block size, and back");
 
   // Undone, and done again.
   p = fresh();

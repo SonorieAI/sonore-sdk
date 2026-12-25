@@ -212,6 +212,22 @@ public:
     any_.store(true, std::memory_order_release);
   }
   bool any() const { return any_.load(std::memory_order_acquire); }
+  /** [any thread] What `index` was last set to, for as long as the plugin has
+   *  yet to hear it: waiting, or taken and not heard(). */
+  bool peek(size_t index, double& value) const {
+    if (index >= count_) return false;
+    const Slot& slot = slots_[index];
+    // In this order: take() raises the second before it lowers the first.
+    if (slot.turn.load(std::memory_order_acquire) == 0 && !slot.taken.load(std::memory_order_acquire))
+      return false;
+    value = slot.value.load(std::memory_order_relaxed);
+    return true;
+  }
+  /** The plugin has run with what take() handed out. By the same thread. */
+  void heard() {
+    for (const Taken& t : taken_) slots_[t.index].taken.store(false, std::memory_order_release);
+    taken_.clear();
+  }
   /** Forget what is waiting: something newer has set everything. */
   void clear() {
     any_.store(false, std::memory_order_seq_cst); // first: a post() meanwhile raises it again
@@ -221,11 +237,14 @@ public:
   template <typename Deliver>
   void take(Deliver deliver) {
     if (!any_.exchange(false, std::memory_order_acq_rel)) return;
-    taken_.clear();
+    heard();
     for (size_t i = 0; i < count_; ++i) {
       if (slots_[i].turn.load(std::memory_order_relaxed) == 0) continue;
+      slots_[i].taken.store(true, std::memory_order_release);
       if (const uint64_t turn = slots_[i].turn.exchange(0, std::memory_order_acq_rel))
         taken_.push_back({turn, i});
+      else
+        slots_[i].taken.store(false, std::memory_order_release); // cleared meanwhile
     }
     std::sort(taken_.begin(), taken_.end(),
               [](const Taken& a, const Taken& b) { return a.turn < b.turn; });
@@ -236,6 +255,7 @@ private:
   struct Slot {
     std::atomic<double> value{0.0};
     std::atomic<uint64_t> turn{0}; // 0: nothing waiting
+    std::atomic<bool> taken{false};
   };
   struct Taken {
     uint64_t turn;
@@ -1150,12 +1170,15 @@ public:
    *  prepared at a new rate. */
   virtual const HostedParam& parameter(int index) const = 0;
   /** [main-thread] The current value, PLAIN, in the parameter's own units
-   *  between its minValue and maxValue. 0 for an index out of range. */
+   *  between its minValue and maxValue: what it was last set to, from that
+   *  moment on, whether or not the plugin has run since. 0 for an index out of
+   *  range. */
   virtual double parameterValue(int index) const = 0;
   /** [main-thread] Set a parameter to a PLAIN value, in its own units. CLAP
    *  and VST3 keep it for the next process() call, the newest value of each
-   *  parameter (for CLAP it may also be called from the audio thread); LV2 and LADSPA clamp it to the range and
-   *  the plugin reads it at its next block. False for an index out of range. */
+   *  parameter (for CLAP it may also be called from the audio thread); LV2
+   *  and LADSPA plugins read it at their next block. One outside the range is
+   *  held to it. False for a NaN, a meter and an index out of range. */
   virtual bool setParameterValue(int index, double value) = 0;
   /** [main-thread] How the plugin would print `value`, a plain value of this
    *  parameter: "-6.0 dB", "2.30 kHz", "On". CLAP and VST3 ask the plugin;
@@ -1688,6 +1711,7 @@ public:
     p.in_events = &inEvents_;
     p.out_events = &outEvents_;
     plugin_->process(plugin_, &p);
+    pending_.heard();
     steadyTime_ += frames;
     endSideBuses(frames);
 
@@ -1853,7 +1877,10 @@ public:
 
   double parameterValue(int index) const override {
     if (!paramsExt_ || index < 0 || index >= numParameters()) return 0.0;
+    // Set, and the plugin has not heard: it still says the one before, and a
+    // knob drawn from that jumped back for a block.
     double v = 0.0;
+    if (pending_.peek((size_t) index, v)) return v;
     paramsExt_->get_value(plugin_, (clap_id) params_[(size_t) index].id, &v);
     return v;
   }
@@ -1871,7 +1898,10 @@ public:
     // the block, so a change pushed from the UI while the plugin was inside
     // process() -- most of the time, on a busy audio thread -- was thrown away:
     // 98 of 100 in the test.
-    pending_.post((size_t) index, value);
+    if (!(value == value)) return false; // a NaN is no value
+    const HostedParam& p = params_[(size_t) index];
+    value = value < p.minValue ? p.minValue : (value > p.maxValue ? p.maxValue : value);
+    pending_.post((size_t) index, p.stepped ? std::floor(value + 0.5) : value);
     return true;
   }
 
@@ -2075,6 +2105,7 @@ public:
           paramsExt_->flush(plugin_, &inEvents_, &outEvents_);
           flushing_ = false;
         }
+        pending_.heard();
         gate_.store(kGateFree, std::memory_order_release);
         applyRescan(); // asked for from inside, with our events still in its hands
       }
@@ -5027,7 +5058,8 @@ public:
     if (!controller_ || index < 0 || index >= numParameters()) return false;
     if (params_[(size_t) index].readOnly) return false;
     const auto id = (Steinberg_Vst_ParamID) params_[(size_t) index].id;
-    double norm = controller_->lpVtbl->plainParamToNormalized(controller_, id, value);
+    double norm = value == value ? controller_->lpVtbl->plainParamToNormalized(controller_, id, value) : value;
+    if (!(norm == norm)) return false; // a NaN is no value
     norm = norm < 0.0 ? 0.0 : (norm > 1.0 ? 1.0 : norm);
     // The PROCESSOR is told at its next block -- writing into a plugin that is
     // processing is the race the event list exists to avoid -- and the
@@ -9943,9 +9975,9 @@ public:
    *  plugin reads during run() on the audio thread, and a store into it from
    *  here is a data race even when it happens to work. */
   bool setParameterValue(int index, double value) override {
-    if (index < 0 || index >= numParameters()) return false;
+    if (index < 0 || index >= numParameters() || !(value == value)) return false;
     const double held = clampParam(params_[(size_t) index], value);
-    const bool open = provisional((size_t) index) && value == value;
+    const bool open = provisional((size_t) index);
     asked_[(size_t) index] = open ? value : held;
     values_[(size_t) index].store((float) asked_[(size_t) index], std::memory_order_relaxed);
     return true;

@@ -1032,7 +1032,7 @@ public:
    *  -- unlike AUParameterSet -- does not echo back to listeners, so the
    *  host's own writes do not come back as edits. */
   bool setParameterValue(int index, double value) override {
-    if (!unit_ || index < 0 || index >= numParameters()) return false;
+    if (!unit_ || index < 0 || index >= numParameters() || !(value == value)) return false;
     if (!detail::auParamIsSettable(paramFlags_[(size_t) index])) return false;
     const HostedParam& p = params_[(size_t) index];
     const double clamped = value < p.minValue ? p.minValue : (value > p.maxValue ? p.maxValue : value);
