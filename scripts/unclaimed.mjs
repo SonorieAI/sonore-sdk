@@ -145,7 +145,7 @@ const NOT_A_CAPABILITY = new Set([
   "Steinberg_IPlugView", "Steinberg_ViewRect", "Steinberg_Vst_Event",
   "Steinberg_Vst_NoteExpressionTypeInfo",
   "Lv2Feature", "Lv2UiDescriptor", "Lv2UiIdleInterface", "Lv2UiResize", "Lv2UiTouch", "OpenUi", "UiInstance",
-  "Lv2WorkerInterface", "Lv2WorkerSchedule", "Lv2Log", "HostLv2Feature", "HostLv2Option", "HostLv2WorkerSchedule",
+  "Lv2WorkerInterface", "Lv2WorkerSchedule", "Lv2Log", "HostLv2Feature", "HostLv2Log", "HostLv2Option", "HostLv2WorkerSchedule",
   "HostLv2WorkerInterface", "HostLv2WorkRing", "HostLv2UiResize", "HostLv2UiDescriptor",
   "HostLv2UiIdle", "Lv2Plugin", "Lv2Port", "Lv2Preset", "ClapPlugin", "HostedPlugin",
   "Document",

@@ -965,6 +965,130 @@ static void checkStateAcrossVersions(const std::string& fixtureBundle) {
   check(refused, "a session cut inside the names is refused");
 }
 
+/** The ranges that are fractions of the sample rate, and the ones a bundle
+ *  gives one end of. The atoms plugin again: its meter says what its "mode"
+ *  control was, 0.25 + mode / 8. It also logs as it is made. */
+static void checkRanges(const std::string& fixtureBundle) {
+  std::printf("── LV2 ranges, by the sample rate and with an end missing ──\n");
+  const std::string head = R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix midi: <http://lv2plug.in/ns/ext/midi#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix rsz: <http://lv2plug.in/ns/ext/resize-port#> .
+<urn:sonore:test:lv2-atoms> a lv2:Plugin ;
+  doap:name "Sonore LV2 Atoms Fixture" ;
+  lv2:requiredFeature <http://lv2plug.in/ns/ext/log#log> ;
+  lv2:binary <BINARY> ;
+  lv2:port [ a lv2:InputPort , atom:AtomPort ; atom:bufferType atom:Sequence ;
+             atom:supports midi:MidiEvent ; lv2:index 0 ; lv2:symbol "midi_in" ; lv2:name "MIDI In" ] ,
+    [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; rsz:minimumSize 200001 ;
+      atom:supports midi:MidiEvent ; lv2:index 1 ; lv2:symbol "midi_out" ; lv2:name "MIDI Out" ] ,
+    [ a lv2:OutputPort , lv2:ControlPort ; lv2:index 3 ; lv2:symbol "level" ; lv2:name "Level" ;
+      lv2:minimum 0 ; lv2:maximum 100000 ] ,
+    [ a lv2:InputPort , lv2:ControlPort ; lv2:index 2 ; lv2:symbol "mode" ; lv2:name "Mode" ;
+)TTL";
+  struct Logged {
+    int warnings = 0;
+    std::string text;
+  } logged;
+  sonore::host::setPluginLog(
+      [](void* context, const char*, sonore::host::PluginLogLevel level, const char* message) {
+        auto* l = static_cast<Logged*>(context);
+        l->warnings += level == sonore::host::PluginLogLevel::kWarning;
+        l->text = message;
+      },
+      &logged);
+  char line[300];
+  std::vector<float> l(64, 0.0f), r(64, 0.0f);
+  float* ch[2] = {l.data(), r.data()};
+  sonore::AudioBlock<float> io(ch, 2, 64);
+  const auto load = [&](const std::string& bundle) {
+    const auto found = sonore::host::describeFile(bundle);
+    return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  };
+  /** What the plugin found in its port, by its meter. */
+  const auto heard = [&](sonore::host::HostedPlugin& plugin) {
+    plugin.process(io, nullptr);
+    return (plugin.parameterValue(1) - 0.25) * 8.0;
+  };
+
+  const std::string rate = writeBundle(
+      fixtureBundle, "sonore-lv2-rate",
+      head + "lv2:portProperty lv2:sampleRate ; lv2:default 0.25 ; lv2:minimum 0.0 ; lv2:maximum 0.5 ] .\n");
+  {
+    auto plugin = load(rate);
+    check(plugin && plugin->numParameters() == 2, "a plugin that requires log:log loads");
+    if (plugin && plugin->numParameters() == 2) {
+      const auto& p = plugin->parameter(0);
+      plugin->prepare(44100.0, 64, 2);
+      const double at = heard(*plugin);
+      std::snprintf(line, sizeof(line), "a range that is a fraction of the rate is one: 0.25 of 0 to 0.5 is "
+                    "%.0f of %.0f to %.0f at 44.1 kHz, and the plugin hears %.0f", p.defaultValue, p.minValue,
+                    p.maxValue, at);
+      check(p.minValue == 0.0 && p.maxValue == 22050.0 && p.defaultValue == 11025.0 && at == 11025.0, line);
+      const int room = std::atoi(var("SONORE_LV2_ATOMS_ROOM").c_str());
+      std::snprintf(line, sizeof(line), "an atom port that says it needs 200001 bytes has them (%d)", room);
+      check(room >= 200001 - 8, line);
+      std::snprintf(line, sizeof(line), "...and what it logs is the application's (\"%s\")", logged.text.c_str());
+      check(logged.warnings == 1 && logged.text == "3 atoms in here", line);
+      plugin->takeParameterInfoChanged();
+      plugin->prepare(96000.0, 64, 2);
+      const double untouched = heard(*plugin);
+      const bool told = plugin->takeParameterInfoChanged() && !plugin->takeParameterInfoChanged();
+      std::snprintf(line, sizeof(line), "at 96 kHz it goes to %.0f, one nobody set follows it to %.0f, and the "
+                    "caller is told once", p.maxValue, untouched);
+      check(told && p.maxValue == 48000.0 && untouched == 24000.0, line);
+
+      plugin->setParameterValue(0, 40000.0);
+      std::vector<uint8_t> session;
+      plugin->saveState(session);
+      auto again = load(rate);
+      const bool restored = again && again->loadState(session.data(), session.size());
+      const double before = restored ? again->parameterValue(0) : -1.0;
+      if (again) again->prepare(96000.0, 64, 2);
+      const double after = again ? heard(*again) : -1.0;
+      std::snprintf(line, sizeof(line), "a 96 kHz session restored before prepare() keeps its 40000 (%.0f, then "
+                    "%.0f)", before, after);
+      check(restored && before == 40000.0 && after == 40000.0, line);
+      if (again) {
+        again->prepare(48000.0, 64, 2);
+        const double low = heard(*again);
+        again->prepare(96000.0, 64, 2);
+        const double back = heard(*again);
+        std::snprintf(line, sizeof(line), "...held to %.0f at 48 kHz, and back at %.0f at 96", low, back);
+        check(low == 24000.0 && back == 40000.0, line);
+      }
+    }
+  }
+  removeBundle(rate);
+
+  const struct {
+    const char* ttl;
+    double low, high, def;
+    const char* what;
+  } open[] = {
+      {"lv2:minimum 20 ] .\n", 20.0, 21.0, 20.0, "from 20 up, no default"},
+      {"lv2:maximum -8 ] .\n", -9.0, -8.0, -9.0, "up to -8, no default"},
+      {"lv2:default 440 ; lv2:minimum 16 ] .\n", 16.0, 440.0, 440.0, "from 16 up, at 440"},
+      {"lv2:portProperty lv2:sampleRate ; lv2:default 1000 ; lv2:minimum 0 ; lv2:maximum 0.5 ] .\n", 0.0, 24000.0,
+       1000.0, "a default that is a value beside bounds that are fractions"},
+  };
+  for (const auto& o : open) {
+    const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-open", head + o.ttl);
+    {
+      auto plugin = load(bundle);
+      const bool ready = plugin && plugin->numParameters() == 2 && plugin->prepare(48000.0, 64, 2);
+      const sonore::host::HostedParam p = ready ? plugin->parameter(0) : sonore::host::HostedParam();
+      const double at = ready ? heard(*plugin) : -1e9;
+      std::snprintf(line, sizeof(line), "%s: %.0f to %.0f, at %.0f", o.what, p.minValue, p.maxValue, at);
+      check(ready && p.minValue == o.low && p.maxValue == o.high && p.defaultValue == o.def && at == o.def, line);
+    }
+    removeBundle(bundle);
+  }
+  sonore::host::setPluginLog(nullptr);
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -1059,6 +1183,7 @@ int main(int argc, char** argv) {
   plugin.reset();
 
   checkStateAcrossVersions(argv[1]);
+  checkRanges(argv[1]);
   checkAtomOutput(argv[1]);
   checkPortIndices(argv[1]);
   checkEditorHearsOutputs(argv[1]);

@@ -980,8 +980,9 @@ const MAP = [
    "host.h: ports that change after loading are read again, at once or in the " +
    "restart the plugin asks for. tests/host_bus_test.cpp",
    "hostPortsRescan"],
-  ["client", "clap.log, for hosted plugins",
-   "host.h: setPluginLog(), with PluginLogLevel. tests/host_bus_test.cpp",
+  ["client", "clap.log and lv2 log:log, for hosted plugins",
+   "host.h: setPluginLog(), with PluginLogLevel. tests/host_bus_test.cpp, " +
+   "lv2_ports_test.cpp",
    "PluginLogLevel"],
   ["client", "clap.thread-check, for hosted plugins",
    "host.h: which thread is the main one and which the audio one, by the calls " +

@@ -85,6 +85,8 @@ int main(int argc, char** argv) {
 - presets, latency and tail, MIDI in and out, and bypass;
 - the song: `setTransport` takes the tempo, position, time signature and loop as a
   `sonore::TransportInfo`, and tells the plugin in its format's own way;
+- what a plugin logs: `sonore::host::setPluginLog()`, called before loading, gets the
+  messages of CLAP and LV2 plugins;
 - a restart: when `takeRestartRequest()` is true, call `release()`, look at `buses()`
   and the parameters again, and `prepare()`. A plugin asks for one when its latency,
   its buses or its parameter list changes;

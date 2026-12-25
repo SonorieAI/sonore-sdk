@@ -44,6 +44,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
@@ -562,7 +563,8 @@ inline std::atomic<const PluginLogTarget*>& pluginLogTarget() {
 /** [main-thread] Where hosted plugins' log messages go. Until an application
  *  says so a plugin is not offered a log, and does what it does without one,
  *  usually stderr; one asks as it loads, so say it first. Null takes it back.
- *  CLAP's log extension; the other formats have nowhere to log to. */
+ *  CLAP's log extension, and LV2's, which is always offered (a plugin may
+ *  require it) and goes to stderr until then. The other formats have none. */
 inline void setPluginLog(PluginLogHandler handler, void* context = nullptr) {
   static auto* kept = new std::vector<std::unique_ptr<detail::PluginLogTarget>>;
   const detail::PluginLogTarget* use = nullptr;
@@ -980,7 +982,8 @@ public:
    *  runs asks for a restart instead, through takeRestartRequest(), and is
    *  read by the prepare() that follows. CLAP's rescan, VST3's
    *  kParamTitlesChanged and an AU's ParameterInfo; LV2 and LADSPA describe
-   *  their ports once, and answer false. */
+   *  their ports once, but a range that is a fraction of the sample rate is
+   *  another one after prepare() at another rate. */
   virtual bool takeParameterInfoChanged() { return false; }
   /** [main-thread] How long the plugin keeps sounding after its input stops,
    *  in samples: CLAP's tail extension, VST3's getTailSamples(). 0 when the
@@ -5600,6 +5603,14 @@ struct HostLv2Feature {
 #define SONORE_HOST_LV2_BUF_SIZE__minBlockLength SONORE_HOST_LV2_BUF_SIZE_URI "#minBlockLength"
 #define SONORE_HOST_LV2_BUF_SIZE__sequenceSize SONORE_HOST_LV2_BUF_SIZE_URI "#sequenceSize"
 #define SONORE_HOST_LV2_PARAMETERS__sampleRate "http://lv2plug.in/ns/ext/parameters#sampleRate"
+#define SONORE_HOST_LV2_LOG_URI "http://lv2plug.in/ns/ext/log#"
+
+/** LV2_Log_Log: printf for a plugin, with the kind of message by URID. */
+struct HostLv2Log {
+  void* handle;
+  int (*printf)(void* handle, LV2_URID type, const char* fmt, ...);
+  int (*vprintf)(void* handle, LV2_URID type, const char* fmt, va_list ap);
+};
 
 /** LV2_Options_Option: one value the host states, keyed and typed by URID.
  *  A list ends with an entry whose key and value are both zero. */
@@ -5785,6 +5796,28 @@ struct Lv2Port {
   bool isControl = false, isAudio = false, isAtom = false, isCv = false;
   bool isInput = false, isOutput = false;
   float defaultValue = 0.0f, minValue = 0.0f, maxValue = 1.0f;
+  /** The three as the bundle has them, and which it has. lv2:sampleRate makes
+   *  the bounds fractions of the rate: "0 to 0.5" is up to Nyquist. */
+  float statedDefault = 0.0f, statedMin = 0.0f, statedMax = 1.0f;
+  bool hasDefault = false, hasMin = false, hasMax = false, ofRate = false;
+
+  /** The range at this rate. "Hosts that support bounds at all MUST support
+   *  this property", says the core spec, and this one read a filter's 0.5 as
+   *  half a hertz. A default inside the bounds as written is a fraction like
+   *  them; one outside, 1000 between 0 and 0.5, can only be a value. */
+  void resolveRange(double rate) {
+    const float scale = ofRate ? (float) rate : 1.0f;
+    const bool fraction = (!hasMin || statedDefault >= statedMin) && (!hasMax || statedDefault <= statedMax);
+    const float def = hasDefault ? (fraction ? statedDefault * scale : statedDefault) : 0.0f;
+    minValue = hasMin ? statedMin * scale : 0.0f;
+    maxValue = hasMax ? statedMax * scale : 1.0f;
+    // An end the plugin leaves out goes where the range still holds the other
+    // one and the default. It was 0 or 1 whatever those were: from 20 up came
+    // out as 20 to 1, where nothing can be set.
+    if (!hasMin) minValue = (std::min)((std::min)(0.0f, def), hasMax ? maxValue - 1.0f : 0.0f);
+    if (!hasMax) maxValue = (std::max)((std::max)(1.0f, def), minValue + 1.0f);
+    defaultValue = hasDefault ? def : (minValue <= 0.0f && maxValue >= 0.0f ? 0.0f : minValue);
+  }
   std::string name;
   // What a value of this control is called: lv2:integer, lv2:enumeration or
   // lv2:toggled make it stepped; scale points name values; the unit's symbol
@@ -6080,6 +6113,11 @@ public:
   }
   uint32_t tailSamples() const override { return 0; } // LV2 core has no tail
   bool takeStateDirty() override { return stateDirty_.exchange(false, std::memory_order_acq_rel); }
+  bool takeParameterInfoChanged() override {
+    const bool changed = infoChanged_;
+    infoChanged_ = false;
+    return changed;
+  }
   bool acceptsMidi() const override { return atomInPort_ >= 0; }
   std::vector<HostedBus> buses(bool input) const override { return portBuses_[input ? 0 : 1]; }
   bool hasAudioInput() const override { return !audioIn_.empty(); }
@@ -6101,6 +6139,7 @@ public:
     if (value != value) return false; // clamping keeps it, and the plugin would read it
     double clamped = value < p.minValue ? p.minValue : (value > p.maxValue ? p.maxValue : value);
     if (p.stepped) clamped = std::floor(clamped + 0.5); // there is nothing between two choices
+    if (provisional((size_t) p.id)) clamped = value;
     // Into the port at the next block (see want()): the format has no event
     // list, but the port is read by run() on the audio thread, and written
     // here while it ran it was a data race -- and a plugin that reads its
@@ -6464,9 +6503,47 @@ private:
   std::atomic<bool> wantedMoved_{false};
   /** [any thread] Input control `port` to `value`, from the next block. */
   void want(size_t port, float value) {
+    asked_[port] = value;
     wanted_[port].store(value, std::memory_order_relaxed);
     wantedMoved_.store(true, std::memory_order_release);
   }
+  /** [main-thread] Is this port's range still the one worked out for a rate
+   *  nobody has asked for yet? Then it is held against no value: a session at
+   *  96 kHz, restored before prepare(), had its filter cut down to what 48
+   *  allows, and it stayed there. */
+  bool provisional(size_t port) const {
+    return !handle_ && port < ports_.size() && ports_[port].ofRate;
+  }
+  /** [main-thread, no instance] The ranges that follow the rate, at this one,
+   *  and the values inside them. One nobody set is at its default, which may
+   *  follow the rate as well. */
+  void rangesFor(double rate) {
+    if (!(rate > 0.0)) return;
+    for (Lv2Port& port : ports_) {
+      if (!port.ofRate || !port.isControl) continue;
+      port.resolveRange(rate);
+      const int at = paramIndex_.find((uint32_t) port.index);
+      if (at >= 0) {
+        HostedParam& p = params_[(size_t) at];
+        infoChanged_ = infoChanged_ || p.minValue != port.minValue || p.maxValue != port.maxValue;
+        p.minValue = port.minValue;
+        p.maxValue = port.maxValue;
+        p.defaultValue = port.defaultValue;
+      }
+      if (!port.isInput) continue;
+      const float asked = asked_[(size_t) port.index];
+      const float value = asked == asked ? (std::max)(port.minValue, (std::min)(port.maxValue, asked))
+                                         : port.defaultValue;
+      controls_[(size_t) port.index] = value;
+      wanted_[(size_t) port.index].store(value, std::memory_order_relaxed);
+    }
+  }
+  /** What each port was last asked to be, before any rate cut it down, or NaN
+   *  for one left at its default. [main-thread] */
+  std::vector<float> asked_;
+  bool infoChanged_ = false;
+  size_t minAtomBytes_ = 0; // the most any port says it needs
+
   /** [audio-thread] What want() set, into the ports. */
   void takeWanted() {
     if (!wantedMoved_.exchange(false, std::memory_order_acquire)) return;
@@ -6856,6 +6933,9 @@ private:
    *  with a worker interface, and stops before that instance goes. */
   HostLv2WorkerSchedule workSchedule_{};
   LV2_Feature workFeature_{};
+  LV2_Feature logFeature_{};
+  HostLv2Log log_{};
+  LV2_URID logTypes_[3] = {}; // log:Error, log:Warning, log:Trace
   const HostLv2WorkerInterface* workIface_ = nullptr;
   HostLv2WorkRing workRequests_, workResponses_;
   /** Where the audio thread reads an answer, and the worker a job: both
@@ -6875,10 +6955,40 @@ private:
     for (const char* mine :
          {LV2_URID__map, LV2_URID__unmap, SONORE_HOST_LV2_OPTIONS__options,
           SONORE_HOST_LV2_BUF_SIZE__boundedBlockLength, SONORE_HOST_LV2_WORKER__schedule,
+          SONORE_HOST_LV2_LOG_URI "log",
           "http://lv2plug.in/ns/lv2core#inPlaceBroken",
           "http://lv2plug.in/ns/lv2core#hardRTCapable"})
       if (feature == mine) return true;
     return false;
+  }
+  /** [any thread] The plugin's log: to setPluginLog()'s, or to stderr as other
+   *  hosts have it -- but for a trace, the one kind a plugin may write from
+   *  run(), which waits for nobody's terminal. */
+  static int logPrint(void* handle, LV2_URID type, const char* format, va_list args) {
+    auto* self = static_cast<Lv2Plugin*>(handle);
+    if (!self || !format) return 0;
+    char text[1024];
+    const int length = std::vsnprintf(text, sizeof(text), format, args);
+    if (length <= 0) return length;
+    size_t end = (std::min)((size_t) length, sizeof(text) - 1);
+    while (end > 0 && (text[end - 1] == '\n' || text[end - 1] == '\r')) text[--end] = '\0'; // a message, not a line
+    if (const detail::PluginLogTarget* to = detail::pluginLogTarget().load(std::memory_order_acquire)) {
+      const PluginLogLevel level = type == self->logTypes_[0]   ? PluginLogLevel::kError
+                                   : type == self->logTypes_[1] ? PluginLogLevel::kWarning
+                                   : type == self->logTypes_[2] ? PluginLogLevel::kDebug
+                                                                : PluginLogLevel::kInfo;
+      to->handler(to->context, self->desc_.id.c_str(), level, text);
+    } else if (type != self->logTypes_[2]) {
+      std::fprintf(stderr, "%s: %s\n", self->desc_.id.c_str(), text);
+    }
+    return length;
+  }
+  static int logPrintf(void* handle, LV2_URID type, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    const int length = logPrint(handle, type, format, args);
+    va_end(args);
+    return length;
   }
   /** The same for an interface: what openEditor() gives it, and some that only
    *  want to be known. */
@@ -7046,6 +7156,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   }
   maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
   channels_ = numChannels > 0 ? (numChannels > 8 ? 8 : numChannels) : 1;
+  rangesFor(sampleRate);
   if (freewheelPort_ >= 0) {
     controls_[(size_t) freewheelPort_] = offline_ ? 1.0f : 0.0f;
     wanted_[(size_t) freewheelPort_].store(offline_ ? 1.0f : 0.0f, std::memory_order_relaxed);
@@ -7063,7 +7174,8 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // Sized here, before the instance: options:options states it.
   const size_t atomBytes = sizeof(LV2_Atom_Sequence) +
                            (size_t) MidiBuffer::kMaxEvents * (sizeof(LV2_Atom_Event) + 8);
-  atomBytes_ = atomBytes > 8192 ? atomBytes : 8192; // a multiple of 8: each slot stays aligned
+  // And what a port says it needs, where that is more (rsz:minimumSize).
+  atomBytes_ = (std::max)({atomBytes, (size_t) 8192, minAtomBytes_}); // a multiple of 8: each slot stays aligned
 
   // The rest of what a plugin may need before it exists. A plugin built with
   // the DPF framework refused to instantiate without options:options, and
@@ -7106,6 +7218,13 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   workFeature_.URI = SONORE_HOST_LV2_WORKER__schedule;
   workFeature_.data = &workSchedule_;
   features_.push_back(&workFeature_);
+  logTypes_[0] = mapUri(this, SONORE_HOST_LV2_LOG_URI "Error");
+  logTypes_[1] = mapUri(this, SONORE_HOST_LV2_LOG_URI "Warning");
+  logTypes_[2] = mapUri(this, SONORE_HOST_LV2_LOG_URI "Trace");
+  log_ = HostLv2Log{this, logPrintf, logPrint};
+  logFeature_.URI = SONORE_HOST_LV2_LOG_URI "log";
+  logFeature_.data = &log_;
+  features_.push_back(&logFeature_);
   features_.push_back(nullptr);
 
   // "It MUST include the trailing directory separator so that simply
@@ -7627,10 +7746,15 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
   for (size_t i = 0; i < settable_; ++i) {
     const HostedParam& p = params_[i];
     const double v = values[i];
-    const double held = v < p.minValue ? p.minValue : (v > p.maxValue ? p.maxValue : v);
+    const double held = provisional((size_t) p.id)
+                            ? v
+                            : (v < p.minValue ? p.minValue : (v > p.maxValue ? p.maxValue : v));
     // Into the port at the next block, as every other writer: a block may
     // be running now, and the port is the plugin's to read while it does.
     want((size_t) p.id, (float) held);
+    // As the session has it, for a rate that has room for it; and one it does
+    // not know follows its default.
+    asked_[(size_t) p.id] = v == p.defaultValue ? std::numeric_limits<float>::quiet_NaN() : (float) v;
   }
   if (!hasProperties) return true;
 
@@ -7834,14 +7958,24 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     const std::string def = allIndex.object(portNode, lv2 + "default");
     const std::string lo = allIndex.object(portNode, lv2 + "minimum");
     const std::string hi = allIndex.object(portNode, lv2 + "maximum");
-    if (!def.empty()) p.defaultValue = (float) numtext::parseOr(def, 0.0);
-    if (!lo.empty()) p.minValue = (float) numtext::parseOr(lo, 0.0);
-    if (!hi.empty()) p.maxValue = (float) numtext::parseOr(hi, 0.0);
+    if ((p.hasDefault = !def.empty())) p.statedDefault = (float) numtext::parseOr(def, 0.0);
+    if ((p.hasMin = !lo.empty())) p.statedMin = (float) numtext::parseOr(lo, 0.0);
+    if ((p.hasMax = !hi.empty())) p.statedMax = (float) numtext::parseOr(hi, 0.0);
     for (const std::string& property : allIndex.objects(portNode, lv2 + "portProperty")) {
       if (property == lv2 + "integer" || property == lv2 + "enumeration") p.stepped = true;
       if (property == lv2 + "toggled") p.stepped = p.toggled = true;
       if (property == lv2 + "reportsLatency") p.reportsLatency = true;
       if (property == lv2 + "isSideChain") p.isSidechain = true;
+      if (property == lv2 + "sampleRate") p.ofRate = true;
+    }
+    // At a rate to go on with, until prepare() names the real one.
+    p.resolveRange(48000.0);
+    if (p.isAtom) {
+      // Up to 16 MB: past that it is not a size anybody means.
+      const double wants = numtext::parseOr(
+          allIndex.object(portNode, "http://lv2plug.in/ns/ext/resize-port#minimumSize"), 0.0);
+      if (wants > 0.0 && wants <= 16777216.0)
+        hosted->minAtomBytes_ = (std::max)(hosted->minAtomBytes_, ((size_t) wants + 7) & ~(size_t) 7);
     }
     p.designation = allIndex.object(portNode, lv2 + "designation");
     p.group = allIndex.object(portNode, groups + "group");
@@ -7890,6 +8024,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   hosted->layOut(2);
 
   hosted->controls_.assign((size_t) highest + 1, 0.0f);
+  hosted->asked_.assign((size_t) highest + 1, std::numeric_limits<float>::quiet_NaN());
   hosted->outputControl_.assign(hosted->controls_.size(), 0);
   hosted->reported_.reset(new std::atomic<float>[hosted->controls_.size()]);
   hosted->wanted_.reset(new std::atomic<float>[hosted->controls_.size()]);
@@ -8176,6 +8311,7 @@ public:
     // past it, or an infinite one, was cast to it, which is undefined. It is
     // refused before the instance there is goes, as nothing can run at it.
     if (sampleRate >= (double) (std::numeric_limits<unsigned long>::max)()) return false;
+    const bool first = !handle_;
     destroyInstance();
     (void) numChannels; // every audio port gets a buffer of its own; see process()
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
@@ -8185,7 +8321,9 @@ public:
     // could list the parameters before preparing; now they are made true.
     if (rate != rateForBounds_) {
       rateForBounds_ = rate;
-      buildParameters(/*keepValues=*/true);
+      buildParameters();
+    } else if (first) {
+      settleValues(); // set while the bounds were nobody's yet
     }
 
     handle_ = descriptor_->instantiate(descriptor_, rate);
@@ -8280,6 +8418,11 @@ public:
   uint32_t tailSamples() const override { return 0; }
   bool acceptsMidi() const override { return false; }
   bool hasAudioInput() const override { return !audioIn_.empty(); }
+  bool takeParameterInfoChanged() override {
+    const bool changed = infoChanged_;
+    infoChanged_ = false;
+    return changed;
+  }
 
   int numParameters() const override { return (int) params_.size(); }
   const HostedParam& parameter(int index) const override { return params_[(size_t) index]; }
@@ -8295,8 +8438,10 @@ public:
    *  here is a data race even when it happens to work. */
   bool setParameterValue(int index, double value) override {
     if (index < 0 || index >= numParameters()) return false;
-    values_[(size_t) index].store((float) clampParam(params_[(size_t) index], value),
-                                  std::memory_order_relaxed);
+    const double held = clampParam(params_[(size_t) index], value);
+    const bool open = provisional((size_t) index) && value == value;
+    asked_[(size_t) index] = open ? value : held;
+    values_[(size_t) index].store((float) asked_[(size_t) index], std::memory_order_relaxed);
     return true;
   }
 
@@ -8344,10 +8489,14 @@ public:
     // Everything not in the blob goes to its default, which is what the
     // other formats do with a session that predates a control.
     for (size_t i = 0; i < params_.size(); ++i) {
-      double v = params_[i].defaultValue;
+      const double def = params_[i].defaultValue;
+      double v = def;
       for (const auto& entry : decoded)
         if (entry.first == params_[i].id) v = (double) entry.second;
-      values_[i].store((float) clampParam(params_[i], v), std::memory_order_relaxed);
+      // As the session has it, for a rate with room for it; at its default,
+      // it goes on following that.
+      asked_[i] = v == (double) (float) def ? std::numeric_limits<double>::quiet_NaN() : v;
+      values_[i].store((float) (provisional(i) ? v : clampParam(params_[i], v)), std::memory_order_relaxed);
     }
     return true;
   }
@@ -8483,6 +8632,7 @@ private:
   struct HintFlags {
     bool toggled = false;
     bool integer = false;
+    bool ofRate = false;
   };
 
   static double clampParam(const HostedParam& p, double v) {
@@ -8494,11 +8644,8 @@ private:
   /** The parameter list: every CONTROL INPUT, in port order. Rebuilt when
    *  the rate changes because a rate-relative bound is a different number at
    *  each rate; values already set are kept, clamped into the new range. */
-  void buildParameters(bool keepValues) {
-    std::vector<float> previous;
-    if (keepValues)
-      for (size_t i = 0; i < params_.size(); ++i)
-        previous.push_back(values_[i].load(std::memory_order_relaxed));
+  void buildParameters() {
+    for (const HintFlags& f : flags_) infoChanged_ = infoChanged_ || f.ofRate;
     params_.clear();
     flags_.clear();
     for (unsigned long port = 0; port < descriptor_->portCount; ++port) {
@@ -8514,14 +8661,21 @@ private:
       HintFlags f;
       f.toggled = (hint.hintDescriptor & ladspa::kHintToggled) != 0;
       f.integer = (hint.hintDescriptor & ladspa::kHintInteger) != 0;
+      f.ofRate = (hint.hintDescriptor & ladspa::kHintSampleRate) != 0;
       flags_.push_back(f);
     }
-    values_.reset(new std::atomic<float>[params_.size() > 0 ? params_.size() : 1]);
-    for (size_t i = 0; i < params_.size(); ++i) {
-      const double v = keepValues && i < previous.size() ? (double) previous[i] : params_[i].defaultValue;
-      values_[i].store((float) clampParam(params_[i], v), std::memory_order_relaxed);
-    }
+    asked_.resize(params_.size(), std::numeric_limits<double>::quiet_NaN());
+    if (!values_) values_.reset(new std::atomic<float>[params_.size() > 0 ? params_.size() : 1]);
+    settleValues();
   }
+  /** Each value inside its range, by what was asked and not by what the range
+   *  of another rate left of it; one nobody set at its default. */
+  void settleValues() {
+    for (size_t i = 0; i < params_.size(); ++i) // NaN is no value, which clampParam makes the default
+      values_[i].store((float) clampParam(params_[i], asked_[i]), std::memory_order_relaxed);
+  }
+  /** Is this range worked out for a rate nobody has asked for yet? */
+  bool provisional(size_t index) const { return !handle_ && flags_[index].ofRate; }
 
   /** [audio-thread] The host's values into the ports the plugin reads. */
   void copyControlsIn() {
@@ -8570,6 +8724,10 @@ private:
 
   std::vector<HostedParam> params_;
   std::vector<HintFlags> flags_;
+  /** What each was last asked to be, before a rate cut it down; NaN for one
+   *  left at its default. [main-thread] */
+  std::vector<double> asked_;
+  bool infoChanged_ = false;
   std::unique_ptr<std::atomic<float>[]> values_;
   /** One float per PORT, indexed by port: what control ports are connected
    *  to. Outputs land here too. */
@@ -8767,7 +8925,7 @@ inline std::unique_ptr<HostedPlugin> loadLadspa(const PluginDescription& descrip
       if (name == "latency" || name == "_latency") hosted->latencyPort_ = (int) port;
     }
   }
-  hosted->buildParameters(/*keepValues=*/false);
+  hosted->buildParameters();
   return std::unique_ptr<HostedPlugin>(hosted.release());
 }
 // ── Audio Units, declared here and defined in host_au.h ──────────────────────

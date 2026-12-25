@@ -233,7 +233,7 @@ Numerics
 
 ### New
 
-- `setPluginLog()`: the log messages of hosted CLAP plugins, given to the application.
+- `setPluginLog()`: the log messages of hosted CLAP and LV2 plugins, given to the application. An LV2 plugin that requires `log:log` can be loaded.
 - `HostedPlugin::takeParameterInfoChanged()`: a hosted plugin that renames its parameters while it runs (CLAP's rescan, VST3's `kParamTitlesChanged`, an Audio Unit's `ParameterInfo`) has the new names in `parameter()`, and the host is told once. They kept the names they loaded with. A VST3 plugin whose list itself changes, or that asks to be reloaded, asks for a restart, and `prepare()` reads the list again.
 - `HostedPlugin::setOffline()`, and the same on a `PluginGraph`: a hosted plugin is told that an export is not in real time, in CLAP, VST3, LV2 and Audio Units, and can take the time for its best quality or wait for the disk.
 - A hosted CLAP plugin can ask which thread it is on (CLAP's thread-check).
@@ -518,6 +518,10 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Hosting an LV2 plugin with an `lv2:sampleRate` control read its range as it is written: a filter of "0 to 0.5" went up to half a hertz instead of half the sample rate.
+- A hosted LV2 control with only one end of its range declared could have a range nothing fits in: "from 20 up" was 20 to 1.
+- A session saved at a high sample rate and loaded into a hosted LADSPA or LV2 plugin before `prepare()` had its rate-dependent controls cut down to what 48 kHz allows, for good.
+- A hosted LV2 atom port is given the room it says it needs (`rsz:minimumSize`).
 - A hosted VST3 plugin that gained its note input after it was loaded was never sent a note.
 - Hosting a CLAP plugin whose audio or note ports change after it is loaded (a session with a sidechain in it) handed it the buffers of the ports it had before, too few or too narrow. The ports are read again when the plugin says so, and one that changes them while it runs asks for a restart.
 - A hosted CLAP plugin that changed its parameters or ports inside `deactivate()`, where CLAP has it do so, was not heard. A value set of a parameter it had gained never arrived, and one waiting for a parameter it had lost could be read past the end of the list.

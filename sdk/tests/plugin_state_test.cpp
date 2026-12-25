@@ -1210,6 +1210,32 @@ static void testLadspa(const std::string& library) {
     check(approx(corner.maxValue, 0.25 * 44100.0, 0.01) && approx(corner.minValue, 0.0001 * 44100.0, 1e-3) &&
               corner.defaultValue > corner.minValue && corner.defaultValue < corner.maxValue / 10.0,
           msg);
+    // A session saved at 96 kHz, restored before anybody has named a rate, and
+    // a default that follows the rate while nobody has set the control.
+    {
+      const double fresh = st->parameterValue(1), at44 = corner.defaultValue;
+      std::unique_ptr<HostedPlugin> high = loadPlugin(found[1]);
+      high->prepare(96000.0, 128, 2);
+      const double followed = high->parameterValue(1);
+      const bool same = approx(followed, high->parameter(1).defaultValue, 1e-3);
+      high->setParameterValue(1, 23000.0);
+      std::vector<uint8_t> session;
+      high->saveState(session);
+      std::unique_ptr<HostedPlugin> reopened = loadPlugin(found[1]);
+      const bool read = reopened->loadState(session.data(), session.size());
+      reopened->prepare(96000.0, 128, 2);
+      const double kept = reopened->parameterValue(1);
+      reopened->prepare(44100.0, 128, 2);
+      const double held = reopened->parameterValue(1);
+      reopened->prepare(96000.0, 128, 2);
+      std::snprintf(msg, sizeof(msg), "a corner nobody set follows its default (%.2f, %.2f at 96 kHz); one saved "
+                    "at 23000 there is that again (%.0f, %.0f at 44.1 kHz, then %.0f)", fresh, followed, kept, held,
+                    reopened->parameterValue(1));
+      check(approx(fresh, at44, 1e-3) && same && followed > fresh && read && kept == 23000.0 &&
+                approx(held, 11025.0, 0.01) && reopened->parameterValue(1) == 23000.0 &&
+                reopened->takeParameterInfoChanged() && !reopened->takeParameterInfoChanged(),
+            msg);
+    }
     check(st->parameter(0).stepped && st->parameterValue(0) == 5.0 && st->parameterText(0, 5.0) == "5",
           "an integer control: stepped, MIDDLE of 1..8 rounded, printed whole");
     std::vector<float> l(128, 0.3f), r(128, -0.7f);

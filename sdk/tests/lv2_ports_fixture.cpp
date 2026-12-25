@@ -70,6 +70,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -190,6 +191,13 @@ const LV2_Descriptor kDescriptor = {
 
 // ── urn:sonore:test:lv2-atoms ───────────────────────────────────────────────
 
+/** LV2_Log_Log. */
+struct Log {
+  void* handle;
+  int (*printf)(void*, LV2_URID, const char*, ...);
+  int (*vprintf)(void*, LV2_URID, const char*, va_list);
+};
+
 struct Atoms {
   const LV2_Atom_Sequence* in = nullptr; // port 0
   LV2_Atom_Sequence* out = nullptr;      // port 1
@@ -210,6 +218,12 @@ LV2_Handle instantiateAtoms(const LV2_Descriptor*, double, const char*,
   a->midiEvent = map->map(map->handle, LV2_MIDI__MidiEvent);
   a->object = map->map(map->handle, LV2_ATOM__Object);
   a->stateChanged = map->map(map->handle, "http://lv2plug.in/ns/ext/state#StateChanged");
+  for (int i = 0; features && features[i]; ++i)
+    if (std::strcmp(features[i]->URI, "http://lv2plug.in/ns/ext/log#log") == 0) {
+      const auto* log = static_cast<const Log*>(features[i]->data);
+      log->printf(log->handle, map->map(map->handle, "http://lv2plug.in/ns/ext/log#Warning"),
+                  "%d atoms in %s\n", 3, "here");
+    }
   return a;
 }
 
@@ -224,6 +238,9 @@ void connectAtoms(LV2_Handle h, uint32_t port, void* data) {
 void runAtoms(LV2_Handle h, uint32_t frames) {
   auto* a = static_cast<Atoms*>(h);
   if (!a->in || !a->out || !a->mode) return;
+  char room[16];
+  std::snprintf(room, sizeof(room), "%u", (unsigned) a->out->atom.size);
+  setVar("SONORE_LV2_ATOMS_ROOM", room);
   const int mode = (int) *a->mode;
   // Mode 3 reports 1e10, which no uint32 holds: a bundle that names this
   // port "latency" has a plugin reporting a latency of no number of samples.
