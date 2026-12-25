@@ -588,7 +588,7 @@ inline std::string utf8Of(CFStringRef text) {
  *  numbered -1 when it is the user's own. */
 inline void announcePresetSelected(Unit* unit) {
   const PresetManager::Selection& selection = unit->shared.presets.selection();
-  CFStringRef name = CFStringCreateWithCString(nullptr, selection.name.c_str(), kCFStringEncodingUTF8);
+  CFStringRef name = newString(selection.name.c_str());
   if (!name) return;
   if (unit->currentPreset.presetName) CFRelease(unit->currentPreset.presetName);
   unit->currentPreset.presetNumber =

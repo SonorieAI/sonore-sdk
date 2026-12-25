@@ -815,6 +815,8 @@ static void testHostType() {
   check(cubase.isCubase() && cubase.isSteinberg() && cubase.isCubase7orLater() &&
             cubase.getMajorVersion() == 13 && std::strcmp(cubase.getHostDescription(), "Cubase") == 0,
         "Cubase 13: the checks, the version from its name, the description");
+  check(H::fromProcess("C:\\nowhere\\FL Studio\\FL64.exe").getMajorVersion() == 0,
+        "FL64.exe is not version 64 of anything");
   const H bridge = H::fromProcess("C:\\nowhere\\Steinberg\\Cubase 5\\VSTBridgeApp.exe");
   check(bridge.isCubaseBridged(), "Cubase's VSTBridgeApp is Cubase, bridged");
   const H wavelab = H::fromProcess("C:\\nowhere\\WaveLab 6\\WaveLab6.exe");

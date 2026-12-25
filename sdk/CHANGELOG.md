@@ -502,6 +502,13 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Windows: a request header WinHTTP cannot write no longer takes every other one with it, `Authorization` included, in a request that went out all the same. A header's bytes are sent as they were given, on macOS as well, and one that is refused fails the request.
+- macOS: an address with bytes that are not UTF-8 is refused by `WebInputStream`. It was an Objective-C exception, which ends the program.
+- `TopLevelWindow`: a new frame (`setUsingNativeTitleBar`, `setResizable`) for a window that is maximised, minimised or has the whole screen leaves it so, and it goes back to the size it had. It stayed as big as the screen, and on Windows a minimised one was put off the desktop.
+- Linux: a window says which program and process it is of (`WM_CLASS`, `_NET_WM_PID`), so the taskbar groups it and finds its icon. A notification gives the program's name and not "Sonore".
+- `MarkerList`: a listener may delete the list, or another listener, while it is being told.
+- Audio Unit and AUv3: choosing a preset whose name is not UTF-8 tells the host; it did nothing.
+- `PluginHostType`: `FL64.exe` with no version resource is version 0, unknown, and not 64.
 - `AuPlugin`: a hosted Audio Unit wider than stereo is told which speaker each channel is, in the order `process()` has them. A 7.1 unit took the back pair for the sides.
 - `TextDragDispatcher`: a component that goes as the drag over it ends, a "drop it here" that is only there during one, is no longer dropped on after it is deleted.
 - macOS: a plugin with a `VBlankAttachment` can be unloaded with a display refresh still on its way to the main queue.

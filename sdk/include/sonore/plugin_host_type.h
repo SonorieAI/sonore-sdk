@@ -239,7 +239,10 @@ public:
     h.major_ = majorVersionOf(h.version_);
     // A number in the executable's own name -- "Cubase12", "Live 11" -- when
     // nothing better said which version this is.
-    if (h.major_ == 0) h.major_ = majorVersionOf(hosttype_detail::leafOf(executablePath));
+    if (h.major_ == 0) {
+      h.major_ = majorVersionOf(hosttype_detail::leafOf(executablePath));
+      if (h.major_ == 32 || h.major_ == 64) h.major_ = 0; // FL64.exe: how wide it is
+    }
     return h;
   }
 

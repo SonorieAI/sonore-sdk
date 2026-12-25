@@ -574,7 +574,8 @@ public:
   /** Tells every listener markerListBeingDeleted. */
   ~MarkerList() {
     const std::vector<Listener*> told = listeners_;
-    for (Listener* l : told) l->markerListBeingDeleted(this);
+    for (Listener* l : told) // one may have taken another with it
+      if (std::find(listeners_.begin(), listeners_.end(), l) != listeners_.end()) l->markerListBeingDeleted(this);
   }
 
   /** How many markers there are. */
@@ -632,10 +633,14 @@ public:
 private:
   void changed() {
     const std::vector<Listener*> told = listeners_;
-    for (Listener* l : told)
-      if (std::find(listeners_.begin(), listeners_.end(), l) != listeners_.end())
-        l->markersChanged(this);
+    const std::weak_ptr<char> life = alive_;
+    for (Listener* l : told) {
+      if (std::find(listeners_.begin(), listeners_.end(), l) != listeners_.end()) l->markersChanged(this);
+      if (life.expired()) return; // the list with it
+    }
   }
+
+  std::shared_ptr<char> alive_ = std::make_shared<char>('\0');
 
   std::vector<Marker> markers_;
   std::vector<Listener*> listeners_;

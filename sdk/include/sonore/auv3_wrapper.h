@@ -281,9 +281,11 @@ inline void release(id o) {
   if (o) send<void>(o, "release");
 }
 
-/** An autoreleased NSString, through CF (toll-free bridged). */
+/** An autoreleased NSString, through CF (toll-free bridged). Text that is not
+ *  UTF-8 is read as Latin-1, as au_wrapper.h does it. */
 inline id string(const char* utf8) {
   CFStringRef s = CFStringCreateWithCString(nullptr, utf8 ? utf8 : "", kCFStringEncodingUTF8);
+  if (!s) s = CFStringCreateWithCString(nullptr, utf8, kCFStringEncodingISOLatin1);
   return s ? (id) CFAutorelease(s) : nil;
 }
 

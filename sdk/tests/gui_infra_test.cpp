@@ -1354,6 +1354,26 @@ static void testRelative() {
   markers.setMarker("gutter", RelativeCoordinate(25.0));
   check(rectIs(c.bounds(), 25, 50, 550, 20), "changing a marker re-applies");
 
+  {
+    // A listener that takes the list with it, and the one after it. The list
+    // was read after that to see who else to tell.
+    struct Ends : MarkerList::Listener {
+      std::unique_ptr<MarkerList>* list = nullptr;
+      int told = 0;
+      void markersChanged(MarkerList*) override {
+        ++told;
+        if (list) list->reset();
+      }
+    };
+    auto going = std::make_unique<MarkerList>();
+    Ends first, second;
+    first.list = &going;
+    going->addListener(&first);
+    going->addListener(&second);
+    going->setMarker("m", RelativeCoordinate(1.0));
+    check(!going && first.told == 1 && second.told == 0, "a marker list deleted by a listener is not gone back to");
+  }
+
   MarkerList loop;
   loop.setMarker("m1", RelativeCoordinate("m2 + 1"));
   loop.setMarker("m2", RelativeCoordinate("m3 + 1"));
