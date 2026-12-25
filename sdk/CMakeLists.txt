@@ -1056,6 +1056,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(vst3_events_test PRIVATE sonore_sdk)
   target_include_directories(vst3_events_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME vst3_events COMMAND vst3_events_test)
+  # A host's fade is the two ends of a line, and is followed between them.
+  add_executable(vst3_curve_test tests/vst3_curve_test.cpp)
+  target_link_libraries(vst3_curve_test PRIVATE sonore_sdk)
+  target_include_directories(vst3_curve_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME vst3_curve COMMAND vst3_curve_test)
   # What VST3 promises a host that no example would show to be broken.
   add_executable(vst3_contract_test tests/vst3_contract_test.cpp)
   target_link_libraries(vst3_contract_test PRIVATE sonore_sdk)

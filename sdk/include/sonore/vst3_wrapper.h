@@ -706,6 +706,12 @@ struct Plugin {
   /** Has it played anything since it was last made ready? What a stop has to
    *  forget (processorSetProcessing). */
   bool played = false;
+  /** [audio-thread] Sample-accurate automation (AutomationCurve): what each
+   *  parameter was as the host's block began, and the last block in which its
+   *  automation was still on the move at the end. */
+  double curveFrom[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1] = {};
+  uint64_t curveMoving[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1] = {};
+  uint64_t curveBlock = 1;
   /** Negotiated main-bus arrangement; sidechain stays mono/stereo. */
   Steinberg_Vst_SpeakerArrangement mainArr = 0;
   Steinberg_Vst_SpeakerArrangement scArr = 0;
@@ -2033,12 +2039,90 @@ inline Steinberg_Vst_IEventListVtbl& sliceEventListVtbl() {
   return v;
 }
 
+/**
+ * One parameter's automation over a block, which VST3 draws: its points are
+ * joined by straight lines, the first of them to the value the parameter had
+ * as the block began. A host sends a fade as its two ends, and a plugin that
+ * went by the points alone moved once a block, at any granularity.
+ *
+ * With one exception, for a host that sends a step the same way: REAPER's, a
+ * square one at frame 80, is the old value at 0 and the new one at 80. A line
+ * to there would begin the step up to a block early. A parameter that stood
+ * still until this block and arrives before the end of it is taken for that.
+ */
+struct AutomationCurve {
+  Steinberg_Vst_IParamValueQueue* queue = nullptr;
+  Steinberg_int32 points = 0;
+  double from = 0.0;
+  bool steps = false; // to its first point past frame 0, rather than a line
+
+  AutomationCurve(Steinberg_Vst_IParamValueQueue* q, double start, bool moving, Steinberg_int32 frames)
+      : queue(q), points(q->lpVtbl->getPointCount(q)), from(start) {
+    Steinberg_int32 at = 0;
+    double value = 0.0;
+    for (Steinberg_int32 i = 0; i < points; ++i) {
+      if (!point(i, at, value)) continue;
+      if (at <= 0) continue;
+      steps = !moving && at < frames - 1;
+      break;
+    }
+  }
+  bool point(Steinberg_int32 i, Steinberg_int32& at, double& value) const {
+    return queue->lpVtbl->getPoint(queue, i, &at, &value) == Steinberg_kResultOk && value == value;
+  }
+  /** The value at frame `frame`. */
+  double at(Steinberg_int32 frame) const {
+    Steinberg_int32 x0 = 0, x = 0;
+    double y0 = from, y = 0.0;
+    for (Steinberg_int32 i = 0; i < points; ++i) {
+      if (!point(i, x, y)) continue;
+      if (x > frame) {
+        if ((steps && x0 <= 0) || x <= x0) return y0;
+        return y0 + (y - y0) * (double) (frame - x0) / (double) (x - x0);
+      }
+      x0 = x;
+      y0 = y;
+    }
+    return y0;
+  }
+  /** The first frame from `start` on at which it is not what it was the frame
+   *  before; `end` when there is none before that. */
+  Steinberg_int32 nextMove(Steinberg_int32 start, Steinberg_int32 end) const {
+    Steinberg_int32 x0 = 0, x = 0;
+    double y0 = from, y = 0.0;
+    for (Steinberg_int32 i = 0; i < points && x0 < end; ++i) {
+      if (!point(i, x, y)) continue;
+      if (y != y0 && x >= start) {
+        Steinberg_int32 move = (steps && x0 <= 0) || x <= x0 ? x : x0 + 1;
+        if (move < start) move = start;
+        return move < end ? move : end;
+      }
+      x0 = x;
+      y0 = y;
+    }
+    return end;
+  }
+  /** Whether it is still on its way as a block of `frames` ends. */
+  bool movingAt(Steinberg_int32 frames) const {
+    return frames > 1 && nextMove(frames - 1, frames) < frames;
+  }
+};
+
+/** The curve of a parameter of ours in the block being played. */
+inline AutomationCurve curveOf(const Plugin& plugin, Steinberg_Vst_IParamValueQueue* queue,
+                               Steinberg_Vst_ParamID id, Steinberg_int32 frames) {
+  return AutomationCurve(queue, plugin.curveFrom[id], plugin.curveMoving[id] + 1 == plugin.curveBlock, frames);
+}
+
 /** One parameter's points as one piece of the block sees them: `count` of
- *  the host's, from its point `first` on. */
+ *  the host's, from its point `first` on; or, of a parameter whose curve is
+ *  followed, `value` alone. */
 struct SliceParamQueue {
   Steinberg_Vst_IParamValueQueueVtbl* lpVtbl = nullptr;
   Steinberg_Vst_IParamValueQueue* host = nullptr;
   Steinberg_int32 first = 0, count = 0, offset = 0;
+  bool curve = false;
+  double value = 0.0;
 };
 
 static Steinberg_Vst_ParamID SMTG_STDMETHODCALLTYPE sliceQueueId(void* self) {
@@ -2053,6 +2137,11 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE sliceQueueGet(void* self, Steinb
                                                               Steinberg_Vst_ParamValue* value) {
   auto* q = static_cast<SliceParamQueue*>(self);
   if (index < 0 || index >= q->count) return Steinberg_kInvalidArgument;
+  if (q->curve) {
+    if (sampleOffset) *sampleOffset = 0;
+    if (value) *value = q->value;
+    return Steinberg_kResultOk;
+  }
   const Steinberg_tresult result = q->host->lpVtbl->getPoint(q->host, q->first + index, sampleOffset, value);
   if (result == Steinberg_kResultOk && sampleOffset)
     *sampleOffset = *sampleOffset > q->offset ? *sampleOffset - q->offset : 0;
@@ -2084,6 +2173,8 @@ struct SliceParamChanges {
   Steinberg_int32 start = 0, end = 0;
   bool last = false;
   SliceParamQueue queue;
+  const Plugin* curves = nullptr; // whose automation is followed, if it asks for that
+  Steinberg_int32 frames = 0;     // in the host's block
 };
 
 static Steinberg_int32 SMTG_STDMETHODCALLTYPE sliceChangesCount(void* self) {
@@ -2109,6 +2200,16 @@ static Steinberg_Vst_IParamValueQueue* SMTG_STDMETHODCALLTYPE sliceChangesGet(vo
   s->queue.first = first;
   s->queue.count = n > first ? n - first : 0;
   s->queue.offset = s->start;
+  s->queue.curve = false;
+  const Steinberg_Vst_ParamID id = q->lpVtbl->getParameterId(q);
+  if (s->curves && id < (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS && points > 0) {
+    // Where it is on the piece's last frame, so that nothing is late; and
+    // only if it moved in the piece or has a point there, as above.
+    const AutomationCurve curve = curveOf(*s->curves, q, id, s->frames);
+    s->queue.curve = true;
+    s->queue.value = curve.at(s->end - 1);
+    s->queue.count = s->queue.count > 0 || curve.nextMove(s->start, s->end) < s->end ? 1 : 0;
+  }
   return reinterpret_cast<Steinberg_Vst_IParamValueQueue*>(&s->queue);
 }
 static Steinberg_Vst_IParamValueQueue* SMTG_STDMETHODCALLTYPE sliceChangesAdd(
@@ -2170,14 +2271,15 @@ static void advanceContext(Steinberg_Vst_ProcessContext& ctx, Steinberg_int32 fr
   }
 }
 
-/** Where the piece of a block that starts at `start` ends: at `end`, or at
- *  the first point of a parameter's automation at least `granularity` frames
+/** Where the piece of a block that starts at `start` ends: at `end`, or where
+ *  a parameter's automation next moves, at least `granularity` frames
  *  in (PluginDescriptor::automationGranularity), so each piece runs with the
- *  values set in its first frames. A point in the last `granularity` frames
+ *  values set in its first frames. A move in the last `granularity` frames
  *  before `end` splits there instead, a little early, rather than leave a
  *  sliver of a piece. A MIDI controller a host sends as a parameter does not
  *  split: its points are messages, and each already lands at its frame. */
-static Steinberg_int32 automationPieceEnd(Steinberg_Vst_IParameterChanges* changes,
+static Steinberg_int32 automationPieceEnd(const Plugin& plugin, Steinberg_int32 frames,
+                                          Steinberg_Vst_IParameterChanges* changes,
                                           Steinberg_int32 start, Steinberg_int32 end,
                                           Steinberg_int32 granularity) {
   if (!changes || granularity <= 0) return end;
@@ -2187,9 +2289,14 @@ static Steinberg_int32 automationPieceEnd(Steinberg_Vst_IParameterChanges* chang
     auto* queue = changes->lpVtbl->getParameterData(changes, i);
     if (!queue) continue;
     int channel = 0, cc = 0;
-    if (midiParamSlot(queue->lpVtbl->getParameterId(queue), &channel, &cc)) continue;
+    const Steinberg_Vst_ParamID id = queue->lpVtbl->getParameterId(queue);
+    if (midiParamSlot(id, &channel, &cc)) continue;
     const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
-    for (Steinberg_int32 p = 0; p < points; ++p) {
+    if (id < (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) {
+      if (points > 0) cut = curveOf(plugin, queue, id, frames).nextMove(start + granularity, cut);
+      continue;
+    }
+    for (Steinberg_int32 p = 0; p < points; ++p) { // the bypass and the program: a switch
       Steinberg_int32 at = 0;
       Steinberg_Vst_ParamValue value = 0.0;
       if (queue->lpVtbl->getPoint(queue, p, &at, &value) != Steinberg_kResultOk) break;
@@ -2205,6 +2312,39 @@ static Steinberg_int32 automationPieceEnd(Steinberg_Vst_IParameterChanges* chang
   return cut >= start + granularity ? cut : end;
 }
 
+/** [audio-thread] The automation of a block about to be played: what each
+ *  parameter it moves comes from, which the curves start at. */
+static void beginCurves(Plugin* plugin, Steinberg_Vst_IParameterChanges* changes) {
+  ++plugin->curveBlock;
+  const Steinberg_int32 count = changes ? changes->lpVtbl->getParameterCount(changes) : 0;
+  for (Steinberg_int32 i = 0; i < count; ++i) {
+    auto* queue = changes->lpVtbl->getParameterData(changes, i);
+    const Steinberg_Vst_ParamID id = queue ? queue->lpVtbl->getParameterId(queue) : (Steinberg_Vst_ParamID) -1;
+    if (id >= (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) continue;
+    const float now = plugin->shared.params[id];
+    double from = toNormalised(kDesc.params[id], now);
+    // The host's own number for the value it already has, where it gives one:
+    // read back from a choice of six, 0.3 is 0.4, and standing still a move.
+    Steinberg_int32 at = 0;
+    double value = 0.0;
+    if (queue->lpVtbl->getPointCount(queue) > 0 &&
+        queue->lpVtbl->getPoint(queue, 0, &at, &value) == Steinberg_kResultOk && value == value &&
+        (float) toPlain(kDesc.params[id], value) == now)
+      from = value;
+    plugin->curveFrom[id] = from;
+  }
+}
+/** [audio-thread] And after it: which of them the next block carries on. */
+static void endCurves(Plugin* plugin, Steinberg_Vst_IParameterChanges* changes, Steinberg_int32 frames) {
+  const Steinberg_int32 count = changes && frames > 0 ? changes->lpVtbl->getParameterCount(changes) : 0;
+  for (Steinberg_int32 i = 0; i < count; ++i) {
+    auto* queue = changes->lpVtbl->getParameterData(changes, i);
+    const Steinberg_Vst_ParamID id = queue ? queue->lpVtbl->getParameterId(queue) : (Steinberg_Vst_ParamID) -1;
+    if (id < (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS && curveOf(*plugin, queue, id, frames).movingAt(frames))
+      plugin->curveMoving[id] = plugin->curveBlock;
+  }
+}
+
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
     void* self, Steinberg_Vst_ProcessData* data) {
   Plugin* plugin = ownerOfProcessor(self);
@@ -2216,9 +2356,13 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
   // is cut where a parameter moves, by the same slicing that keeps a piece
   // within the frames the DSP was prepared for.
   const Steinberg_int32 granularity = kDesc.automationGranularity > 0 ? kDesc.automationGranularity : 0;
+  if (granularity > 0) beginCurves(plugin, data->inputParameterChanges);
   if ((most <= 0 || frames <= most) &&
-      automationPieceEnd(data->inputParameterChanges, 0, frames, granularity) >= frames)
-    return processVst3Block(plugin, data);
+      automationPieceEnd(*plugin, frames, data->inputParameterChanges, 0, frames, granularity) >= frames) {
+    const Steinberg_tresult result = processVst3Block(plugin, data);
+    if (granularity > 0) endCurves(plugin, data->inputParameterChanges, frames);
+    return result;
+  }
 
   const bool doubles = data->symbolicSampleSize == Steinberg_Vst_SymbolicSampleSizes_kSample64;
   constexpr Steinberg_int32 kOuts = 1 + (Steinberg_int32) clapwrap::kMaxAuxOutputs;
@@ -2240,6 +2384,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
   changes.lpVtbl = &sliceParamChangesVtbl();
   changes.queue.lpVtbl = &sliceParamQueueVtbl();
   changes.host = data->inputParameterChanges;
+  changes.curves = granularity > 0 ? plugin : nullptr;
+  changes.frames = frames;
 
   Steinberg_Vst_ProcessData piece = *data;
   piece.inputEvents = data->inputEvents ? reinterpret_cast<Steinberg_Vst_IEventList*>(&inEvents) : nullptr;
@@ -2259,7 +2405,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
   Steinberg_int32 next = 0;
   for (Steinberg_int32 start = 0; start < frames;) {
     Steinberg_int32 end = most > 0 && frames - start > most ? start + most : frames;
-    end = automationPieceEnd(data->inputParameterChanges, start, end, granularity);
+    end = automationPieceEnd(*plugin, frames, data->inputParameterChanges, start, end, granularity);
     const Steinberg_int32 len = end - start;
     const bool last = end >= frames;
     // The events before this piece's end -- in a host's offset-ordered list,
@@ -2298,6 +2444,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
     start = end;
   }
   for (Steinberg_int32 b = 0; b < nOuts; ++b) data->outputs[b].silenceFlags = 0;
+  if (granularity > 0) endCurves(plugin, data->inputParameterChanges, frames);
   return Steinberg_kResultOk;
 }
 

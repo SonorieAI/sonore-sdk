@@ -669,7 +669,8 @@ struct PluginDescriptor {
    *  piece, each with the values set in its first N frames. A change lands
    *  up to N frames early and never late, and splits are at least N frames
    *  apart, so a host that writes a point every sample costs one process()
-   *  call per N frames at most. What it is for: a filter sweep or a gate
+   *  call per N frames at most, and so does a VST3 host's fade, which is a
+   *  straight line between two points. What it is for: a filter sweep or a gate
    *  drawn against the grid that has to hit the beat it was drawn on, at any
    *  buffer size, and an offline bounce that sounds the same at 64 frames as
    *  at 4096. 16 to 64 is the usual choice.

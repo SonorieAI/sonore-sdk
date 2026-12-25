@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 297 headers, 876 public types.
+not have. 297 headers, 877 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -2388,7 +2388,7 @@ the VST3 format wrapper
 
 `sdk/include/sonore/vst3_wrapper.h`
 
-UnitInfoIface, MidiMappingIface, NoteExpressionIface, PhysicalMappingIface, ContextRequirementsIface, InfoListenerIface, ComponentIface, ProcessorIface, ControllerIface, ViewIface, ViewScaleIface, ViewFinderIface, ViewEventIface, ViewTimerIface, View, Plugin, SliceEventList, SliceParamQueue, SliceParamChanges, NoteExpressionSpec, Steinberg_Vst_NoteExpressionTypeInfo, Factory
+UnitInfoIface, MidiMappingIface, NoteExpressionIface, PhysicalMappingIface, ContextRequirementsIface, InfoListenerIface, ComponentIface, ProcessorIface, ControllerIface, ViewIface, ViewScaleIface, ViewFinderIface, ViewEventIface, ViewTimerIface, View, Plugin, SliceEventList, AutomationCurve, SliceParamQueue, SliceParamChanges, NoteExpressionSpec, Steinberg_Vst_NoteExpressionTypeInfo, Factory
 
 ### wasm_abi.h
 

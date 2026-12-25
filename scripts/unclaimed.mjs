@@ -114,7 +114,7 @@ const NOT_A_CAPABILITY = new Set([
   // The CLAP and VST3 wrappers' views of one piece of a block longer than the
   // host promised -- its events, parameter queues and buses, offset to where
   // the piece starts: what the format rows are made of, nothing to look for.
-  "SliceEventsIn", "SliceEventsOut", "SliceEventList", "SliceParamQueue", "SliceParamChanges",
+  "SliceEventsIn", "SliceEventsOut", "SliceEventList", "SliceParamQueue", "AutomationCurve", "SliceParamChanges",
   // The hosting layer's lock-free hand-over of parameter changes and plugin
   // edits between threads: the "plugin hosting" row is what somebody looks for.
   "MpscQueue",
