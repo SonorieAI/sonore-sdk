@@ -3612,15 +3612,15 @@ struct View {
   const uint8_t* p = nullptr;
   uint32_t n = 0;
   uint16_t u16(uint32_t at) const {
-    return (size_t) at + 2u <= n ? (uint16_t) ((p[at] << 8) | p[at + 1]) : 0;
+    return (uint64_t) at + 2u <= n ? (uint16_t) ((p[at] << 8) | p[at + 1]) : 0;
   }
   int16_t s16(uint32_t at) const { return (int16_t) u16(at); }
   uint32_t u32(uint32_t at) const {
-    return (size_t) at + 4u <= n ? ((uint32_t) p[at] << 24) | ((uint32_t) p[at + 1] << 16) |
+    return (uint64_t) at + 4u <= n ? ((uint32_t) p[at] << 24) | ((uint32_t) p[at + 1] << 16) |
                                        ((uint32_t) p[at + 2] << 8) | p[at + 3]
                                  : 0;
   }
-  bool fits(uint32_t at, uint32_t bytes) const { return (size_t) at + bytes <= n; }
+  bool fits(uint32_t at, uint32_t bytes) const { return (uint64_t) at + bytes <= n; }
 };
 
 /** A Coverage table's index for a glyph, or -1. */

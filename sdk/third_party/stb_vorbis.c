@@ -3946,6 +3946,12 @@ static int start_decoder(vorb *f)
             int len, sparse = c->sparse;
             float last=0;
             // pre-expand the lookup1-style multiplicands, to avoid a divide in the inner loop
+            // SONORE LOCAL FIX: the size below wraps where size_t is 32 bits, as
+            // the table's above did, and the loop then wrote far past it.
+            if ((double) (sparse ? c->sorted_entries : c->entries) * c->dimensions > SONORE_SETUP_LIMIT / sizeof(codetype)) {
+               setup_temp_free(f,mults,sizeof(mults[0])*c->lookup_values);
+               return error(f, VORBIS_outofmem);
+            }
             if (sparse) {
                if (c->sorted_entries == 0) goto skip;
                c->multiplicands = (codetype *) setup_malloc(f, sizeof(c->multiplicands[0]) * c->sorted_entries * c->dimensions);

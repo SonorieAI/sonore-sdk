@@ -7154,16 +7154,16 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
   for (uint32_t i = 0; hasProperties && i < properties; ++i) {
     uint32_t keyLength = 0, typeLength = 0, valueLength = 0;
     if (!detail::readU32(data, size, &pos, &keyLength)) return false;
-    if (pos + keyLength > size) return false;
+    if (keyLength > size - pos) return false;
     Property p;
     p.key.assign((const char*) data + pos, keyLength);
     pos += keyLength;
     if (!detail::readU32(data, size, &pos, &typeLength)) return false;
-    if (pos + typeLength > size) return false;
+    if (typeLength > size - pos) return false;
     p.type.assign((const char*) data + pos, typeLength);
     pos += typeLength;
     if (!detail::readU32(data, size, &pos, &valueLength)) return false;
-    if (pos + valueLength > size) return false;
+    if (valueLength > size - pos) return false;
     p.at = pos;
     p.length = valueLength;
     pos += valueLength;
