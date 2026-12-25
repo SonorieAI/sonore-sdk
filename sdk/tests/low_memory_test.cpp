@@ -19,7 +19,10 @@
 
 #include <sonore/audiofile.h>
 #include <sonore/gfx/image_format.h>
+#include <sonore/impulse.h>
 #include <sonore/midi_file.h>
+#include <sonore/user_presets.h>
+#include <sonore/zip.h>
 
 #include "temp_path.h"
 
@@ -123,6 +126,35 @@ bool midi(const char* path, bool* empty) {
   return ok;
 }
 
+bool impulse(const char* path, bool* empty) {
+  sonore::ImpulseResponse ir;
+  const bool ok = ir.loadFromFile(path, 96000.0);
+  *empty = ir.length() == 0;
+  return ok;
+}
+
+bool zipped(const char* path, bool* empty) {
+  static std::vector<uint8_t> bytes; // read once: opening the archive is not the subject
+  if (bytes.empty()) sonore::pathio::readWhole(path, &bytes, 1, 1L << 20);
+  static sonore::ZipFile zip;
+  if (zip.numEntries() == 0 && !zip.openFromMemory(bytes.data(), bytes.size())) return false;
+  bool ok = true;
+  *empty = true;
+  for (int i = 0; i < zip.numEntries() && ok; ++i) {
+    std::vector<uint8_t> out;
+    ok = zip.extract(i, &out);
+    *empty = out.empty();
+  }
+  return ok;
+}
+
+bool preset(const char* path, bool* empty) {
+  sonore::PresetFileContents contents;
+  const bool ok = sonore::readPresetFile(path, &contents);
+  *empty = contents.state.empty();
+  return ok;
+}
+
 bool image(const char* path, bool* empty) {
   const sonore::gfx::DecodedImage i = sonore::gfx::ImageFileFormat::loadFile(path);
   *empty = i.bitmap.width() == 0;
@@ -146,6 +178,28 @@ int main() {
   starve(written, midi);
   for (const char* name : {"images/baseline_420.png", "images/baseline_420.jpg", "images/grey_progressive.jpg", "images/interlaced.gif"})
     starve(name, image);
+  starve("refmono.wav", impulse);
+  starve("pack.zip", zipped);
+  sonore::PresetMetadata about;
+  about.name = "Big";
+  std::vector<uint8_t> state(40000, 7);
+  std::memcpy(state.data(), "SNRS", 4);
+  const std::string saved = (std::filesystem::path(sonoretest::tempDir()) / "big.preset").string();
+  check(sonore::writePresetFile(saved, about, state), "a preset to read is written");
+  starve(saved, preset);
+
+  std::printf("a file whose rate is damaged\n");
+  {
+    const std::vector<float> half(24000, 0.25f);
+    const std::string wav = (std::filesystem::path(sonoretest::tempDir()) / "rate.wav").string();
+    sonore::ImpulseResponse ir;
+    check(sonore::writeWav(wav.c_str(), half.data(), half.size(), 1, 8000) && ir.loadFromFile(wav.c_str(), 48000.0) &&
+              ir.length() == 144000,
+          "a response at 8 kHz is converted to 48");
+    check(sonore::writeWav(wav.c_str(), half.data(), half.size(), 1, 1) && !ir.loadFromFile(wav.c_str(), 48000.0),
+          "one that says it is at 1 Hz is refused");
+    check(ir.length() == 144000 && ir.sampleRate() == 48000.0, "and the one that was loaded still is");
+  }
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   std::printf(g_failures ? "LOW MEMORY TEST FAILED\n" : "LOW MEMORY TEST PASSED\n");
   return g_failures ? 1 : 0;

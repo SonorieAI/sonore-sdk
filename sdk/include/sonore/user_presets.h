@@ -473,17 +473,20 @@ inline bool readWholeFile(const std::string& path, std::vector<uint8_t>& out, ui
   }
   uint8_t chunk[16384];
   size_t got = 0;
-  bool tooBig = false;
+  bool tooBig = false, noRoom = false;
   while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
     if ((uint64_t) out.size() + got > cap) {
       tooBig = true;
       break;
     }
-    out.insert(out.end(), chunk, chunk + got);
+    if (!pathio::ifMemoryAllows([&] { out.insert(out.end(), chunk, chunk + got); return true; })) {
+      noRoom = true;
+      break;
+    }
   }
   std::fclose(f);
-  if (tooBig) {
-    if (why) *why = "the file is larger than any preset";
+  if (tooBig || noRoom) {
+    if (why) *why = noRoom ? "there is not enough memory to read it" : "the file is larger than any preset";
     out.clear();
     return false;
   }
@@ -898,7 +901,12 @@ inline bool decodePresetFile(const uint8_t* data, size_t size, PresetFileContent
 inline bool readPresetFile(const std::string& path, PresetFileContents* out, std::string* why = nullptr) {
   std::vector<uint8_t> bytes;
   if (!detail::presets::readWholeFile(path, bytes, detail::presets::kMaxFileBytes, why)) return false;
-  return decodePresetFile(bytes.data(), bytes.size(), out, why);
+  bool whole = false;
+  if (pathio::ifMemoryAllows([&] { whole = decodePresetFile(bytes.data(), bytes.size(), out, why); return true; }))
+    return whole;
+  if (out) *out = PresetFileContents();
+  if (why) *why = "there is not enough memory to read it";
+  return false;
 }
 
 /**

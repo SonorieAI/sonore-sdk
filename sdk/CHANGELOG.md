@@ -502,6 +502,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Text in a damaged or hostile font no longer freezes the window: the shaper counts the subtables and rules it tries, where it counted lookups alone, and stops. 32 KB of them held up five letters for half a minute. Real fonts shape as before.
+- An impulse response, a zip entry and a preset there is not the memory for are refused, not thrown. So is a response whose rate is under a 64th of the session's: a file damaged to say 1 Hz asked for gigabytes. `ImpulseResponse` keeps what it had when a load fails.
 - 32-bit Windows, built with Visual Studio: the audio is right. `simd.h`'s vectors were garbled on their way into a function, which that compiler does to a class holding an SSE register, so the FFT returned 1e32 and every convolver, spectrum and oversampler with it. The whole suite passes there now. `Bitmap::pixelAt()` read in a loop gave transparent pixels, the optimiser's doing too.
 - In a 32-bit program, three kinds of damaged file no longer get past the check on their size: an Ogg codebook whose table wraps, which wrote past the end of memory; a font with an offset near 4 GB, which was read outside the file; and an LV2 session with a length near 4 GB, which threw out of `loadState()`.
 - A file there is not the memory for is refused: `readAudioFile` and the readers under it, `readMidiFile` and `ImageFileFormat` return false or an error, with nothing left in the result and the file closed. The `std::bad_alloc` came out into the plugin and ended the host, which a long recording could do to a 32-bit one. `readMidiFile` also refuses a file over 1 GB, as the audio readers do.

@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "gfx/inflate.h"
+#include "path_io.h"
 
 namespace sonore {
 
@@ -233,9 +234,14 @@ public:
       // Stored. The two sizes must agree, or the entry is lying about one of
       // them and there is no way to tell which.
       if (e.compressedSize != e.uncompressedSize) return false;
-      out->assign(data_ + dataAt, data_ + dataAt + (size_t) e.compressedSize);
+      if (!pathio::ifMemoryAllows([&] {
+            out->assign(data_ + dataAt, data_ + dataAt + (size_t) e.compressedSize);
+            return true;
+          }))
+        return false;
     } else if (e.method == 8) {
-      if (!gfx::Inflater::inflate(data_ + dataAt, (size_t) e.compressedSize, *out, limit)) {
+      if (!pathio::ifMemoryAllows(
+              [&] { return gfx::Inflater::inflate(data_ + dataAt, (size_t) e.compressedSize, *out, limit); })) {
         out->clear();
         return false;
       }

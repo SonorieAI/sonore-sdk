@@ -46,7 +46,11 @@ enum class ImpulseNormalise {
  */
 class ImpulseResponse {
 public:
-  /** Load from any format audiofile.h reads, resampled to `targetSampleRate`. */
+  /** Load from any format audiofile.h reads, resampled to `targetSampleRate`.
+   *  False when it cannot be, here and in the two below: the file does not
+   *  read, there is no memory for it, or its rate is under a 64th of the
+   *  target, which is a damaged header and not a rate. What was loaded before
+   *  is then still loaded. */
   bool loadFromFile(const char* path, double targetSampleRate,
                     ImpulseNormalise normalise = ImpulseNormalise::Energy) {
     WavData file;
@@ -78,27 +82,17 @@ public:
     const double source = sourceSampleRate > 0.0 ? sourceSampleRate : 48000.0;
     const double target = targetSampleRate > 0.0 ? targetSampleRate : source;
 
-    channels_.assign(numChannels, {});
-    for (uint16_t c = 0; c < numChannels; ++c) {
-      std::vector<float>& out = channels_[c];
-      out.resize(numFrames);
-      // One NaN or infinity in a damaged file went into the energy, from there
-      // into the gain, and so into every sample: silence is what it is.
-      for (size_t i = 0; i < numFrames; ++i) {
-        const float v = interleaved[i * (size_t) numChannels + (size_t) c];
-        out[i] = std::isfinite(v) ? v : 0.0f;
-      }
-    }
-
-    sampleRate_ = source;
-    // Normalised as the file is, THEN converted -- and the conversion keeps
-    // the sound (see resampleTo). The other way round, the level depended on
-    // the rate the session ran at: unit energy measured at 96 kHz is 3 dB
-    // louder than at 48, and a peak of 1 twice as loud. The same reverb was
-    // 3 to 6 dB louder at every doubling.
-    applyNormalisation(normalise);
-    if (std::fabs(target - source) > 1e-6) resampleTo(target);
-    return !channels_.empty() && !channels_[0].empty();
+    // Ten seconds that said they were at 1 Hz asked for 90 GB at 48 kHz, and
+    // the std::bad_alloc ended the host.
+    if (target / source > kMostStretch) return false;
+    ImpulseResponse made;
+    if (!::sonore::pathio::ifMemoryAllows([&] {
+          return made.build(interleaved, numFrames, numChannels, source, target, normalise);
+        }))
+      return false;
+    channels_.swap(made.channels_);
+    sampleRate_ = made.sampleRate_;
+    return true;
   }
 
   /**
@@ -214,6 +208,34 @@ public:
 
 private:
   static constexpr double kReferenceRate = 48000.0;
+
+  /** The most a response is stretched: 3 kHz to 192. */
+  static constexpr double kMostStretch = 64.0;
+
+  bool build(const float* interleaved, size_t numFrames, uint16_t numChannels, double source,
+             double target, ImpulseNormalise normalise) {
+    channels_.assign(numChannels, {});
+    for (uint16_t c = 0; c < numChannels; ++c) {
+      std::vector<float>& out = channels_[c];
+      out.resize(numFrames);
+      // One NaN or infinity in a damaged file went into the energy, from there
+      // into the gain, and so into every sample: silence is what it is.
+      for (size_t i = 0; i < numFrames; ++i) {
+        const float v = interleaved[i * (size_t) numChannels + (size_t) c];
+        out[i] = std::isfinite(v) ? v : 0.0f;
+      }
+    }
+
+    sampleRate_ = source;
+    // Normalised as the file is, THEN converted -- and the conversion keeps
+    // the sound (see resampleTo). The other way round, the level depended on
+    // the rate the session ran at: unit energy measured at 96 kHz is 3 dB
+    // louder than at 48, and a peak of 1 twice as loud. The same reverb was
+    // 3 to 6 dB louder at every doubling.
+    applyNormalisation(normalise);
+    if (std::fabs(target - source) > 1e-6) resampleTo(target);
+    return !channels_.empty() && !channels_[0].empty();
+  }
 
   void applyNormalisation(ImpulseNormalise mode) {
     if (mode == ImpulseNormalise::None || channels_.empty()) return;

@@ -17292,6 +17292,54 @@ static void testGfxBidiAndShaping() {
     check(runs >= 14 && wrong == 0, msg);
   }
 
+  // -- A font made to take for ever --
+  //
+  // Offsets may all lead to one place, so a 64 KB table holds 16,000 subtables
+  // of 16,000 rules, none of which matches: 256 million a letter. Five letters
+  // took 20 seconds and more, on the thread that draws.
+  for (const int type : {4, 5}) { // ligatures, and contexts by glyph
+    std::vector<uint8_t> bytes(fontBytes.begin(), fontBytes.end());
+    std::vector<uint8_t> gsub;
+    const auto p16 = [&gsub](unsigned v) {
+      gsub.push_back((uint8_t) (v >> 8));
+      gsub.push_back((uint8_t) v);
+    };
+    const auto all = [&p16](std::initializer_list<unsigned> values) {
+      for (const unsigned v : values) p16(v);
+    };
+    const unsigned many = 16000, letter = face->glyphForChar('f');
+    all({1, 0, 10, 30, 44});                                      // the lists below
+    all({1, 0x4446, 0x4C54, 8, 4, 0, 0, 0xFFFF, 1, 0});           // script DFLT: feature 0
+    all({1, 0x6C69, 0x6761, 8, 0, 1, 0});                         // liga: lookup 0
+    all({1, 4, (unsigned) type, 0, many});                        // the lookup
+    for (unsigned i = 0; i < many; ++i) p16(6 + many * 2);        // one subtable, many times
+    all({1, 8, 1, 18, 2, 1, letter, letter, 0, many});            // for this letter, a set of
+    for (unsigned i = 0; i < many; ++i) p16(2 + many * 2);        // one rule, many times
+    if (type == 4) all({1, 2, 0xFFF0});                           // the letter, then no glyph
+    else all({2, 0, 0xFFF0});
+    bool replaced = false;
+    const auto u32 = [&bytes](size_t at, uint32_t v) {
+      for (int i = 0; i < 4; ++i) bytes[at + (size_t) i] = (uint8_t) (v >> (24 - 8 * i));
+    };
+    for (size_t e = 12; e + 16 <= 12 + 16u * bytes[5] && !replaced; e += 16)
+      if (std::memcmp(&bytes[e], "GSUB", 4) == 0) {
+        while (bytes.size() & 3) bytes.push_back(0);
+        u32(e + 8, (uint32_t) bytes.size());
+        u32(e + 12, (uint32_t) gsub.size());
+        bytes.insert(bytes.end(), gsub.begin(), gsub.end());
+        replaced = true;
+      }
+    Typeface hostile;
+    const bool ready = replaced && letter && hostile.load(bytes);
+    const std::vector<uint32_t> text(5, 'f');
+    const auto began = std::chrono::steady_clock::now();
+    const size_t shaped = ready ? shapeRun(hostile, text.data(), text.size(), false).size() : 0;
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    std::snprintf(msg, sizeof(msg), "five letters in a font with 256 million rules for each (%s): %.2f s",
+                  type == 4 ? "ligatures" : "contexts", seconds);
+    check(shaped == 5 && seconds < 5.0, msg);
+  }
+
   // -- Through Font: bidi, runs, the same measure as the drawing --
   {
     const Font font(face, 100.0f); // 100 px on a 1000-unit em: a unit is 0.1 px
