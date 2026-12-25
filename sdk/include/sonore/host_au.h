@@ -990,6 +990,26 @@ public:
   uint32_t tailSamples() const override { return secondsProperty(kAudioUnitProperty_TailTime); }
   bool takeRestartRequest() override { return restartRequested_.exchange(false); }
   bool takeStateDirty() override { return stateDirty_.exchange(false); }
+  bool takeParameterInfoChanged() override {
+    if (infoStale_.exchange(false)) {
+      // Names, in place: the ids are the list's business, which is read by
+      // prepare(), with the listener that goes by them.
+      std::vector<uint32_t> before;
+      for (const HostedParam& p : params_) before.push_back(p.id);
+      const bool listStale = parametersStale_.load();
+      readParameters();
+      bool same = before.size() == params_.size();
+      for (size_t i = 0; same && i < before.size(); ++i) same = before[i] == params_[i].id;
+      if (listStale || !same) {
+        parametersStale_.store(true);
+        restartRequested_.store(true);
+      }
+      infoChanged_ = true;
+    }
+    const bool changed = infoChanged_;
+    infoChanged_ = false;
+    return changed;
+  }
   bool acceptsMidi() const override { return acceptsMidi_; }
   bool hasAudioInput() const override { return inputBuses_ > 0 && inChannels_ > 0; }
 
@@ -1358,6 +1378,9 @@ private:
             if (event->mArgument.mProperty.mPropertyID == kAudioUnitProperty_ParameterList)
               self->parametersStale_.store(true);
             break;
+          case kAudioUnitProperty_ParameterInfo:
+            self->infoStale_.store(true); // a name, a unit: takeParameterInfoChanged()
+            break;
           case kAudioUnitProperty_ClassInfo:
             // How an AU says its state moved without a parameter: the host's
             // cue to mark the session edited.
@@ -1410,6 +1433,8 @@ private:
   std::atomic<bool> restartRequested_{false};
   std::atomic<bool> stateDirty_{false};
   std::atomic<bool> parametersStale_{false};
+  std::atomic<bool> infoStale_{false};
+  bool infoChanged_ = false; // main thread: the caller is owed the news
 
   bool acceptsMidi_ = false;
   bool hasBypass_ = false;
@@ -1629,7 +1654,8 @@ inline void AuPlugin::listen() {
       if (status != noErr) note("AUEventListenerAddEventType(parameter)", status);
     }
   const AudioUnitPropertyID properties[] = {kAudioUnitProperty_Latency, kAudioUnitProperty_ClassInfo,
-                                            kAudioUnitProperty_ParameterList};
+                                            kAudioUnitProperty_ParameterList,
+                                            kAudioUnitProperty_ParameterInfo};
   for (AudioUnitPropertyID property : properties) {
     AudioUnitEvent event;
     std::memset(&event, 0, sizeof(event));
@@ -1711,6 +1737,7 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
   prepared_ = false;
   if (parametersStale_.load()) {
     readParameters();
+    infoChanged_ = true;
     if (listener_) {
       const OSStatus status = api.listenerDispose(listener_);
       if (status != noErr) note("AUListenerDispose", status);

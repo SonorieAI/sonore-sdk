@@ -104,7 +104,8 @@ int main(int argc, char** argv) {
        {"SONORE_SPLIT_CONNECTED", "SONORE_SPLIT_P100", "SONORE_SPLIT_P200", "SONORE_SPLIT_HOST_APP",
         "SONORE_SPLIT_SUPPORT", "SONORE_SPLIT_HELLO_SENT", "SONORE_SPLIT_HELLO_HEARD",
         "SONORE_SPLIT_HELLO_INTACT", "SONORE_SPLIT_CTRL_HEARD", "SONORE_SPLIT_RT_HEARD",
-        "SONORE_SPLIT_RT_DELIVERED", "SONORE_SPLIT_TERMINATED_UNINIT"})
+        "SONORE_SPLIT_RT_DELIVERED", "SONORE_SPLIT_TERMINATED_UNINIT", "SONORE_SPLIT_RENAMED",
+        "SONORE_SPLIT_UNHIDDEN", "SONORE_SPLIT_RESTART"})
     clearEnv(name);
   setEnv("SONORE_SPLIT_HELLO_LEFT", "-1");
   setEnv("SONORE_SPLIT_HOST_NAME", "(unset)");
@@ -263,12 +264,13 @@ int main(int argc, char** argv) {
       done.store(true);
     });
     // One gesture a block: more than 20,000 is an edit read twice.
-    size_t begins = 0, ends = 0, values = 0, misplaced = 0;
+    size_t begins = 0, ends = 0, values = 0, misplaced = 0, reread = 0;
     std::vector<sonore::host::ParamEdit> got;
     for (bool last = false; !last;) {
       last = done.load();
       got.clear();
       plugin->drainParameterEdits(got);
+      if (plugin->takeParameterInfoChanged()) ++reread; // beside process(), which reads the list
       for (const auto& e : got) {
         if (e.index < 0 || e.index >= plugin->numParameters()) ++misplaced;
         if (e.kind == sonore::host::ParamEdit::Kind::kGestureBegin) ++begins;
@@ -282,6 +284,63 @@ int main(int argc, char** argv) {
                   "thread's drain, each once (%zu gestures begun, %zu ended, %zu values, %zu "
                   "misplaced, in 20000 blocks)", begins, ends, values, misplaced);
     check(begins > 0 && values > 0 && begins <= 20000 && ends <= 20000 && misplaced == 0, line);
+    std::snprintf(line, sizeof(line), "...and names re-read beside it (%zu times) leave its list alone",
+                  reread);
+    check(reread > 0 && plugin->parameter(0).name == "Gain", line);
+  }
+
+  // What restartComponent says beside values and latency. A new title was
+  // ignored, so a macro renamed for what it drives kept its first name; a
+  // parameter that stopped being hidden never appeared; and a plugin asking
+  // to be reloaded was not even set up again.
+  {
+    const auto say = [&](int flags) {
+      setEnv("SONORE_SPLIT_RESTART", std::to_string(flags).c_str());
+      plugin->process(io, nullptr);
+      clearEnv("SONORE_SPLIT_RESTART");
+    };
+    plugin->takeParameterInfoChanged();
+    plugin->takeRestartRequest();
+    const int listed = plugin->numParameters();
+    setEnv("SONORE_SPLIT_RENAMED", "1");
+    say(Steinberg_Vst_RestartFlags_kParamTitlesChanged);
+    const bool told = plugin->takeParameterInfoChanged(), twice = plugin->takeParameterInfoChanged();
+    std::snprintf(line, sizeof(line), "a parameter renamed while the plugin runs has its new name "
+                  "(\"%s\"), told once, with no restart", plugin->parameter(0).name.c_str());
+    check(told && !twice && !plugin->takeRestartRequest() && plugin->parameter(0).name == "Drive" &&
+              plugin->numParameters() == listed, line);
+
+    setEnv("SONORE_SPLIT_UNHIDDEN", "1");
+    say(Steinberg_Vst_RestartFlags_kParamTitlesChanged);
+    const bool early = plugin->takeParameterInfoChanged();
+    const int during = plugin->numParameters();
+    const bool asks = plugin->takeRestartRequest();
+    plugin->process(io, nullptr); // still on the list it was prepared with
+    const bool back = plugin->prepare(48000.0, 64, 2);
+    const bool late = plugin->takeParameterInfoChanged();
+    std::snprintf(line, sizeof(line), "one that stops being hidden asks for a restart (%d listed until "
+                  "then), and is listed after it (%d)", during, plugin->numParameters());
+    check(!early && during == listed && asks && back && late && plugin->numParameters() == listed + 1 &&
+              plugin->parameter(1).name == "Hidden", line);
+    // The places moved, and everything that goes by them moved along.
+    plugin->setParameterValue(1, 0.321);
+    plugin->process(io, nullptr);
+    plugin->process(io, nullptr);
+    std::vector<sonore::host::ParamEdit> drained;
+    plugin->drainParameterEdits(drained);
+    std::snprintf(line, sizeof(line), "...and can be set by its new place (0.%03d reached the processor), "
+                  "the meter read at its own (%.3f)", readEnv("SONORE_SPLIT_P200"),
+                  plugin->parameterValue(2));
+    check(readEnv("SONORE_SPLIT_P200") == 321 && plugin->parameter(2).name == "Meter" &&
+              plugin->parameterValue(2) > 0.0, line);
+
+    say(Steinberg_Vst_RestartFlags_kReloadComponent);
+    check(plugin->takeRestartRequest(), "a plugin that asks to be reloaded asks for a restart");
+    clearEnv("SONORE_SPLIT_RENAMED");
+    clearEnv("SONORE_SPLIT_UNHIDDEN");
+    plugin->prepare(48000.0, 64, 2);
+    check(plugin->numParameters() == listed && plugin->parameter(0).name == "Gain",
+          "...and is read again as it is set up");
   }
 
   // An editor that resizes itself -- its corner dragged, its zoom changed --

@@ -1212,6 +1212,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
         "-framework AppKit" "-framework WebKit" objc)
       add_test(NAME au_layout COMMAND au_layout_test)
+      # Its parameters renamed while host_au.h holds it.
+      add_executable(au_rename_test tests/au_rename_test.cpp)
+      target_link_libraries(au_rename_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_rename COMMAND au_rename_test)
       # And what it plays, SysEx included.
       add_executable(au_midi_out_test tests/au_midi_out_test.cpp)
       target_link_libraries(au_midi_out_test PRIVATE sonore_sdk

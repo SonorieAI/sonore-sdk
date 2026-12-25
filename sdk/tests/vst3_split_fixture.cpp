@@ -376,13 +376,15 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
     }
   }
   if (Steinberg_Vst_IComponentHandler* handler = g_handler.load()) {
+    if (const int flags = readEnv("SONORE_SPLIT_RESTART")) handler->lpVtbl->restartComponent(handler, flags);
     if (readEnv("SONORE_SPLIT_RT_EDITS")) {
       static int calls = 0;
       handler->lpVtbl->beginEdit(handler, 100);
       handler->lpVtbl->performEdit(handler, 100, (double) (++calls % 1000) / 1000.0);
       handler->lpVtbl->endEdit(handler, 100);
       if (calls % 8 == 0)
-        handler->lpVtbl->restartComponent(handler, Steinberg_Vst_RestartFlags_kParamValuesChanged);
+        handler->lpVtbl->restartComponent(handler, Steinberg_Vst_RestartFlags_kParamValuesChanged |
+                                                       Steinberg_Vst_RestartFlags_kParamTitlesChanged);
     }
   }
   // Every event must fall inside its block: a plugin rendering up to an
@@ -524,12 +526,14 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE eInfo(void*, Steinberg_int32 index, str
   if (!info || index < 0 || index > 2) return Steinberg_kInvalidArgument;
   std::memset(info, 0, sizeof(*info));
   const Steinberg_Vst_ParamID ids[3] = {100, 200, 300};
-  const char* const titles[3] = {"Gain", "Hidden", "Meter"};
+  const char* const titles[3] = {readEnv("SONORE_SPLIT_RENAMED") ? "Drive" : "Gain", "Hidden", "Meter"};
   info->id = ids[index];
   for (int i = 0; titles[index][i]; ++i) info->title[i] = (Steinberg_char16) titles[index][i];
   info->defaultNormalizedValue = index == 2 ? 0.0 : 0.5;
   info->flags = index == 0   ? Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate
-                : index == 1 ? Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden
+                : index == 1 && !readEnv("SONORE_SPLIT_UNHIDDEN")
+                    ? Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden
+                : index == 1 ? Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate
                              : Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly;
   return Steinberg_kResultOk;
 }

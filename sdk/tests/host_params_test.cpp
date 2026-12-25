@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
   std::printf("── CLAP parameter reports, by id: %s ──\n", argv[1]);
 
   const auto found = sonore::host::describeFile(argv[1]);
-  check(found.size() == 5, "the five fixture plugins are described");
+  check(found.size() == 6, "the six fixture plugins are described");
 
   const double smallNs = perEventNs(found, "com.sonorie.test.params.small", 250);
   const double largeNs = perEventNs(found, "com.sonorie.test.params.large", 4000);
@@ -177,6 +177,34 @@ int main(int argc, char** argv) {
                     "names a place past them (%zu of %zu did)", plugin->numParameters(), outside,
                     edits.size());
       check(loaded && plugin->numParameters() == 10 && outside == 0, line);
+      check(plugin->takeParameterInfoChanged() && !plugin->takeParameterInfoChanged(),
+            "...and the caller is told, once, that the list was read again");
+    }
+  }
+
+  // New names for the same parameters, while the plugin runs: rescan(INFO).
+  // Only VALUES and ALL were heard, and the list kept the names it loaded with.
+  {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == "com.sonorie.test.params.renames") d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    const bool ready = plugin && plugin->prepare(48000.0, 64, 2) && !plugin->takeParameterInfoChanged();
+    check(ready && plugin->numParameters() == 3 && plugin->parameter(0).name == "Param 0",
+          "the plugin that renames its parameters loads, with nothing new to say");
+    if (ready) {
+      std::vector<float> l(64, 0.0f), r(64, 0.0f);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> io(ch, 2, 64);
+      plugin->process(io, nullptr);
+      const bool told = plugin->takeParameterInfoChanged();
+      const bool again = plugin->takeParameterInfoChanged();
+      std::snprintf(line, sizeof(line), "renamed while it runs, they have their new names and group "
+                    "(\"%s\" in \"%s\"), and the caller is told once",
+                    plugin->parameter(2).name.c_str(), plugin->parameter(2).module.c_str());
+      check(told && !again && plugin->numParameters() == 3 && plugin->parameter(2).name == "Cutoff 2" &&
+                plugin->parameter(2).module == "Filter", line);
+      check(!plugin->takeRestartRequest(), "...with no restart asked for: it applies at once");
     }
   }
 

@@ -78,7 +78,9 @@ int main(int argc, char** argv) {
 `sonore::host::HostedPlugin` is the same interface whatever the format:
 
 - parameters: `numParameters`, `parameterValue`, `setParameterValue`,
-  `parameterText`;
+  `parameterText`. A plugin may rename them while it runs: poll
+  `takeParameterInfoChanged()` where you poll `drainParameterEdits()`, and draw
+  the names again when it is true, starting from `numParameters()`;
 - state: `saveState`, `loadState`;
 - presets, latency and tail, MIDI in and out, and bypass;
 - the song: `setTransport` takes the tempo, position, time signature and loop as a

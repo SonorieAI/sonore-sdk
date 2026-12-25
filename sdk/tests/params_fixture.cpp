@@ -25,6 +25,10 @@
 // is loaded into it, and 10 after, which it announces with
 // CLAP_PARAM_RESCAN_ALL -- legal, as it is not active then -- as a plugin
 // whose parameters are its modules' does when a session swaps them.
+//
+// A sixth, com.sonorie.test.params.renames, renames its three parameters after
+// its first block, and says so with CLAP_PARAM_RESCAN_INFO from its
+// on_main_thread(), still active: macros named for what they now drive.
 
 #include <clap/clap.h>
 
@@ -48,10 +52,14 @@ struct Fixture {
   const clap_host_t* host = nullptr;
   const Variant* variant = nullptr;
   uint32_t live = 0; // the parameters it has now
+  bool renamed = false;
 };
 
 Fixture* self(const clap_plugin_t* p) { return static_cast<Fixture*>(p->plugin_data); }
 
+bool renames(const clap_plugin_t* p) {
+  return std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.renames") == 0;
+}
 bool unterminated(const clap_plugin_t* p) {
   return std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.unterminated") == 0;
 }
@@ -66,7 +74,8 @@ bool paramsGetInfo(const clap_plugin_t* p, uint32_t index, clap_param_info_t* in
   std::memset(info, 0, sizeof(*info));
   info->id = idOf(index);
   info->flags = CLAP_PARAM_IS_AUTOMATABLE;
-  std::snprintf(info->name, sizeof(info->name), "Param %u", index);
+  std::snprintf(info->name, sizeof(info->name), self(p)->renamed ? "Cutoff %u" : "Param %u", index);
+  if (self(p)->renamed) std::snprintf(info->module, sizeof(info->module), "Filter");
   info->min_value = 0.0;
   info->max_value = (double) count;
   info->default_value = 0.0;
@@ -118,6 +127,10 @@ const Variant kVariants[] = {
       "Sonorie", "https://sonorie.com", "", "", "1.0.0",
       "Has 250 parameters until a state is loaded, and 10 after.", kFeatures},
      250},
+    {{CLAP_VERSION_INIT, "com.sonorie.test.params.renames", "Sonore Params Fixture (renames)",
+      "Sonorie", "https://sonorie.com", "", "", "1.0.0",
+      "Renames its parameters after its first block.", kFeatures},
+     3},
 };
 
 bool pluginInit(const clap_plugin_t*) { return true; }
@@ -129,6 +142,7 @@ void pluginStopProcessing(const clap_plugin_t*) {}
 void pluginReset(const clap_plugin_t*) {}
 clap_process_status pluginProcess(const clap_plugin_t* p, const clap_process_t* process) {
   const Fixture* f = self(p);
+  if (renames(p) && !f->renamed) f->host->request_callback(f->host);
   if (!process->out_events) return CLAP_PROCESS_CONTINUE;
   // What a preset load looks like from the host's side: every parameter at
   // once, in the plugin's own order.
@@ -167,11 +181,18 @@ const void* pluginGetExtension(const clap_plugin_t* p, const char* id) {
     return &kState;
   return std::strcmp(id, CLAP_EXT_PARAMS) == 0 ? &kParams : nullptr;
 }
-void pluginOnMainThread(const clap_plugin_t*) {}
+void pluginOnMainThread(const clap_plugin_t* p) {
+  Fixture* f = self(p);
+  if (!renames(p) || f->renamed) return;
+  f->renamed = true;
+  const auto* params =
+      static_cast<const clap_host_params_t*>(f->host->get_extension(f->host, CLAP_EXT_PARAMS));
+  if (params && params->rescan) params->rescan(f->host, CLAP_PARAM_RESCAN_INFO);
+}
 
-uint32_t factoryCount(const clap_plugin_factory_t*) { return 5; }
+uint32_t factoryCount(const clap_plugin_factory_t*) { return 6; }
 const clap_plugin_descriptor_t* factoryDescriptor(const clap_plugin_factory_t*, uint32_t index) {
-  return index < 5 ? &kVariants[index].descriptor : nullptr;
+  return index < 6 ? &kVariants[index].descriptor : nullptr;
 }
 const clap_plugin_t* factoryCreate(const clap_plugin_factory_t*, const clap_host_t* host,
                                    const char* id) {

@@ -923,6 +923,17 @@ public:
    *  state.mark_dirty, VST3's IComponentHandler2::setDirty, LV2's
    *  state:StateChanged; a format that cannot say so answers false. */
   virtual bool takeStateDirty() { return false; }
+  /** [main-thread] True once since the plugin said its parameters read
+   *  differently: a macro knob renamed for what it now drives, a value shown
+   *  in other units. parameter() answers with the new names from this call on,
+   *  at the same indices, and parameterText() is worth asking again. True too
+   *  after the list itself was read again, by prepare() or a state: then
+   *  start over from numParameters(). A list that changed while the plugin
+   *  runs asks for a restart instead, through takeRestartRequest(), and is
+   *  read by the prepare() that follows. CLAP's rescan, VST3's
+   *  kParamTitlesChanged and an AU's ParameterInfo; LV2 and LADSPA describe
+   *  their ports once, and answer false. */
+  virtual bool takeParameterInfoChanged() { return false; }
   /** [main-thread] How long the plugin keeps sounding after its input stops,
    *  in samples: CLAP's tail extension, VST3's getTailSamples(). 0 when the
    *  format has no way to say (LV2, LADSPA) or the plugin reports none. */
@@ -1481,6 +1492,27 @@ public:
     return restartRequested_.exchange(false, std::memory_order_acq_rel);
   }
 
+  bool takeParameterInfoChanged() override {
+    serviceMainThreadCallback();
+    if (infoStale_ && paramsExt_) {
+      // The names alone: CLAP keeps everything else -- the ids, the ranges,
+      // the flags the audio thread reads -- for a rescan of ALL, inactive.
+      const uint32_t n = detail::heldCount(paramsExt_->count(plugin_), detail::kMaxParameters);
+      for (uint32_t i = 0; i < n; ++i) {
+        clap_param_info_t info{};
+        if (!paramsExt_->get_info(plugin_, i, &info)) continue;
+        const int at = paramIndex_.find((uint32_t) info.id);
+        if (at < 0) continue;
+        params_[(size_t) at].name = detail::fixedString(info.name);
+        params_[(size_t) at].module = detail::fixedString(info.module);
+      }
+    }
+    infoStale_ = false;
+    const bool changed = infoChanged_;
+    infoChanged_ = false;
+    return changed;
+  }
+
   bool takeStateDirty() override {
     serviceMainThreadCallback();
     return stateDirty_.exchange(false, std::memory_order_acq_rel);
@@ -1995,6 +2027,9 @@ private:
    *  thread by drainParameterEdits(). A vector shared that way was a race. */
   MpscQueue<ParamEdit, kMaxEdits> edits_;
   bool valuesStale_ = false;
+  /** [main-thread] The names are to be read again; and the caller is owed the
+   *  news that something about the list reads differently. */
+  bool infoStale_ = false, infoChanged_ = false;
   /** Atomic because request_flush is [thread-safe]: a plugin may ask from its
    *  own GUI or worker thread while the caller's main thread reads it. */
   std::atomic<bool> flushRequested_{false};
@@ -2236,6 +2271,11 @@ private:
     // nothing on the audio thread is reading the list. It was taken for a
     // values rescan only, and the host went on with the old list.
     if ((flags & CLAP_PARAM_RESCAN_ALL) && !self->active_) self->readParams();
+    // INFO is a new name or group, at once and while it plays; it was ignored,
+    // and a macro renamed for what it drives kept its first name for good.
+    if (flags & (CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_ALL)) self->infoStale_ = true;
+    if (flags & (CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_ALL))
+      self->infoChanged_ = true;
   }
   static void hostParamsClear(const clap_host_t*, clap_id, clap_param_clear_flags) {}
   /** [thread-safe] The plugin has parameter events waiting and is not being
@@ -3242,8 +3282,11 @@ struct ComponentHandler {
   std::atomic<bool> stateDirty{false};
   /** Set when the plugin reports kParamValuesChanged; the owner re-reads. */
   std::atomic<bool> valuesStale{false};
-  /** Set when it reports kLatencyChanged or kIoChanged: it must be set up
-   *  and activated again before the change applies. */
+  /** Set when it reports kParamTitlesChanged (or asks to be reloaded): what
+   *  the parameters are called, and maybe which there are, is to be read. */
+  std::atomic<bool> infoStale{false};
+  /** Set when it reports kLatencyChanged, kIoChanged or kReloadComponent: it
+   *  must be set up and activated again before the change applies. */
   std::atomic<bool> restartRequested{false};
   /** Gestures and values, for the owner's drain. A lock-free queue rather
    *  than the vector it was: an edit from the audio thread met the main
@@ -3366,7 +3409,14 @@ inline Steinberg_tresult SMTG_STDMETHODCALLTYPE chRestartComponent(void* self,
   // The latency moving was ignored like everything else here, so a graph
   // went on compensating for the old one -- a comb filter on every parallel
   // branch -- until something re-prepared it for another reason.
-  if (flags & (Steinberg_Vst_RestartFlags_kLatencyChanged | Steinberg_Vst_RestartFlags_kIoChanged))
+  // A title, a default or a flag moved: a macro renamed for what it drives.
+  // Ignored as well, so the first names were the only ones ever shown.
+  if (flags & (Steinberg_Vst_RestartFlags_kParamTitlesChanged | Steinberg_Vst_RestartFlags_kReloadComponent))
+    h->infoStale.store(true, std::memory_order_release);
+  // kReloadComponent asks for the plugin to be made again from nothing. Set
+  // up and activated again is what hosts commonly do for it, and this one.
+  if (flags & (Steinberg_Vst_RestartFlags_kLatencyChanged | Steinberg_Vst_RestartFlags_kIoChanged |
+               Steinberg_Vst_RestartFlags_kReloadComponent))
     h->restartRequested.store(true, std::memory_order_release);
   return Steinberg_kResultOk;
 }
@@ -4193,6 +4243,10 @@ public:
   bool prepare(double sampleRate, uint32_t maxBlockSize, uint32_t numChannels = 2) override {
     if (!processor_ || !component_) return false;
     if (active_) release();
+    // Before anything is laid out for the parameters, and while nothing runs
+    // that reads them.
+    if (handler_.infoStale.load(std::memory_order_acquire)) refreshParameterInfo();
+    if (listStale_) readParameters();
 
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
     channels_ = numChannels > 0 ? (numChannels > 8 ? 8 : numChannels) : 1;
@@ -4304,6 +4358,12 @@ public:
   }
   bool takeStateDirty() override {
     return handler_.stateDirty.exchange(false, std::memory_order_acq_rel);
+  }
+  bool takeParameterInfoChanged() override {
+    if (handler_.infoStale.load(std::memory_order_acquire)) refreshParameterInfo();
+    const bool changed = infoChanged_;
+    infoChanged_ = false;
+    return changed;
   }
   uint32_t tailSamples() const override {
     return processor_ ? (uint32_t) processor_->lpVtbl->getTailSamples(processor_) : 0;
@@ -4612,6 +4672,18 @@ private:
     static_cast<Vst3Plugin*>(owner)->postToProcessor(id, normalized);
   }
 
+  /** [main-thread] One listed parameter, as the plugin describes it now. */
+  HostedParam describe(const Steinberg_Vst_ParameterInfo& info) const;
+  /** [main-thread, not processing] The parameter list, read from scratch,
+   *  and everything laid out by it. */
+  void readParameters();
+  /** [main-thread] What each parameter is called, read again in its place. A
+   *  list with other parameters in it is left as it is, for prepare(): the
+   *  audio thread goes by the places. */
+  void refreshParameterInfo();
+  /** The list is to be read again; the caller is owed the news of new names. */
+  bool listStale_ = false, infoChanged_ = false;
+
   /** What a listed parameter was last set to, until the next block. */
   PendingParams pending_;
   struct Mailbox {
@@ -4916,6 +4988,74 @@ inline void Vst3Plugin::readCapabilities() {
     }
   }
 
+  readParameters();
+}
+
+inline HostedParam Vst3Plugin::describe(const Steinberg_Vst_ParameterInfo& info) const {
+  HostedParam p;
+  p.id = (uint32_t) info.id;
+  p.name = utf8FromVst3(info.title);
+  // VST3 parameters are normalised 0..1 on the wire; the range a user sees
+  // is whatever the plugin maps that onto, so ask it.
+  p.minValue = controller_->lpVtbl->normalizedParamToPlain(controller_, info.id, 0.0);
+  p.maxValue = controller_->lpVtbl->normalizedParamToPlain(controller_, info.id, 1.0);
+  p.defaultValue = controller_->lpVtbl->normalizedParamToPlain(controller_, info.id,
+                                                               info.defaultNormalizedValue);
+  p.stepped = info.stepCount > 0;
+  p.readOnly = (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly) != 0;
+  return p;
+}
+
+inline void Vst3Plugin::refreshParameterInfo() {
+  handler_.infoStale.store(false, std::memory_order_release);
+  if (!controller_) return;
+  const Steinberg_int32 n = (Steinberg_int32) detail::heldCount(
+      controller_->lpVtbl->getParameterCount(controller_), detail::kMaxParameters);
+  // The same ids in the same order, or it is another list.
+  std::vector<HostedParam> now;
+  now.reserve(params_.size());
+  bool same = true;
+  for (Steinberg_int32 i = 0; i < n && same; ++i) {
+    Steinberg_Vst_ParameterInfo info{};
+    if (controller_->lpVtbl->getParameterInfo(controller_, i, &info) != Steinberg_kResultOk) continue;
+    if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden) continue;
+    same = now.size() < params_.size() && params_[now.size()].id == (uint32_t) info.id;
+    if (same) now.push_back(describe(info));
+  }
+  if (same && now.size() == params_.size()) {
+    // Field by field, and not the id: process() may be reading that one, in
+    // this very list, on the audio thread. The rest is the main thread's.
+    for (size_t i = 0; i < now.size(); ++i) {
+      HostedParam& p = params_[i];
+      p.name.swap(now[i].name);
+      p.minValue = now[i].minValue;
+      p.maxValue = now[i].maxValue;
+      p.defaultValue = now[i].defaultValue;
+      p.stepped = now[i].stepped;
+      p.readOnly = now[i].readOnly;
+    }
+    infoChanged_ = true;
+    return;
+  }
+  listStale_ = true;
+  handler_.restartRequested.store(true, std::memory_order_release);
+}
+
+inline void Vst3Plugin::readParameters() {
+  // Edits and reports still waiting name places in the list being replaced.
+  // At load there are none.
+  if (listStale_) {
+    ParamEdit stale;
+    while (edits_.pop(stale)) {
+    }
+    outAny_.store(false, std::memory_order_release);
+    handler_.valuesStale.store(true, std::memory_order_release); // tell them all again
+    infoChanged_ = true;
+    listStale_ = false;
+  }
+  params_.clear();
+  bypassParam_ = programParam_ = -1;
+  if (!controller_) return;
   const Steinberg_int32 n = (Steinberg_int32) detail::heldCount(
       controller_->lpVtbl->getParameterCount(controller_), detail::kMaxParameters);
   params_.reserve((size_t) (n < 4096 ? n : 4096)); // past that, grown as the plugin proves it
@@ -4927,22 +5067,11 @@ inline void Vst3Plugin::readCapabilities() {
     // instrument publishes 2080 of them for MIDI controller routing, and a
     // host that put those in a user's parameter list would be unusable.
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden) continue;
-    HostedParam p;
-    p.id = (uint32_t) info.id;
-    p.name = utf8FromVst3(info.title);
-    // VST3 parameters are normalised 0..1 on the wire; the range a user sees
-    // is whatever the plugin maps that onto, so ask it.
-    p.minValue = controller_->lpVtbl->normalizedParamToPlain(controller_, info.id, 0.0);
-    p.maxValue = controller_->lpVtbl->normalizedParamToPlain(controller_, info.id, 1.0);
-    p.defaultValue = controller_->lpVtbl->normalizedParamToPlain(controller_, info.id,
-                                                                 info.defaultNormalizedValue);
-    p.stepped = info.stepCount > 0;
-    p.readOnly = (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly) != 0;
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsBypass)
       bypassParam_ = (int) params_.size();
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsProgramChange)
       programParam_ = (int) params_.size();
-    params_.push_back(p);
+    params_.push_back(describe(info));
   }
   // The reserve above counted the hidden parameters too, and an instrument's
   // 2080 MIDI controller parameters left 217 KB of room behind the handful

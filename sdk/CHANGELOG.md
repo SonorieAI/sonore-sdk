@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- `HostedPlugin::takeParameterInfoChanged()`: a hosted plugin that renames its parameters while it runs (CLAP's rescan, VST3's `kParamTitlesChanged`, an Audio Unit's `ParameterInfo`) has the new names in `parameter()`, and the host is told once. They kept the names they loaded with. A VST3 plugin whose list itself changes, or that asks to be reloaded, asks for a restart, and `prepare()` reads the list again.
 - `HostedPlugin::setOffline()`, and the same on a `PluginGraph`: a hosted plugin is told that an export is not in real time, in CLAP, VST3, LV2 and Audio Units, and can take the time for its best quality or wait for the disk.
 - A hosted CLAP plugin can ask which thread it is on (CLAP's thread-check).
 - An Audio Unit says whether it plays MPE (`kAudioUnitProperty_SupportsMPE`), as its AUv3 did.
