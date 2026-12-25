@@ -33,9 +33,13 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "audio.h"
@@ -94,11 +98,14 @@ public:
    *  connection to and from it, and hand it back: to be kept for an undo, put
    *  in again or let go. Null for an endpoint or an id that has none.
    *
+   *  Null too for one a session had and this machine has not
+   *  (Restored::Missing), which is forgotten by this.
+   *
    *  Nothing is joined up in its place, since only the caller knows what was
    *  meant to go round it: in a chain, connect() its neighbours. The other ids
    *  stay as they are. Then prepare(), as after any change of the wiring. */
   std::unique_ptr<HostedPlugin> removeNode(NodeId id) {
-    if (!valid(id)) return nullptr;
+    if (!known(id)) return nullptr;
     // One connection at a time, so that a sidechain it fed is let go of.
     for (size_t to = 0; to <= nodes_.size(); ++to) {
       std::vector<Edge>& sources = to < nodes_.size() ? nodes_[to].sources : outputSources_;
@@ -206,7 +213,7 @@ public:
    *  nothing is connected to any more hears at the next prepare() that it is
    *  not in use. */
   bool disconnect(NodeId from, uint32_t fromBus, NodeId to, uint32_t toBus) {
-    if (to != kOutput && !valid(to)) return false;
+    if (to != kOutput && !known(to)) return false;
     std::vector<Edge>& sources = (to == kOutput) ? outputSources_ : nodes_[(size_t) to].sources;
     const auto at = std::find_if(sources.begin(), sources.end(), [&](const Edge& e) {
       return e.from == from && e.fromBus == fromBus && e.toBus == toBus;
@@ -214,9 +221,9 @@ public:
     if (at == sources.end()) return false;
     sources.erase(at);
     prepared_ = false;
-    if (toBus > 0 && std::none_of(sources.begin(), sources.end(), [&](const Edge& e) { return e.toBus == toBus; }))
+    if (toBus > 0 && valid(to) && std::none_of(sources.begin(), sources.end(), [&](const Edge& e) { return e.toBus == toBus; }))
       node(to)->setBusActive(true, toBus, false);
-    if (fromBus > 0) {
+    if (fromBus > 0 && valid(from)) {
       const auto reads = [&](const std::vector<Edge>& edges) {
         return std::any_of(edges.begin(), edges.end(),
                            [&](const Edge& e) { return e.from == from && e.fromBus == fromBus; });
@@ -230,12 +237,136 @@ public:
    *  one did not go to the other. A node left with none hears the caller's
    *  again. */
   bool disconnectMidi(NodeId from, NodeId to) {
-    if (!valid(to)) return false;
+    if (!known(to)) return false;
     std::vector<NodeId>& sources = nodes_[(size_t) to].midiSources;
     const auto at = std::find(sources.begin(), sources.end(), from);
     if (at == sources.end()) return false;
     sources.erase(at);
     prepared_ = false;
+    return true;
+  }
+
+  // ── Saved with a session ──────────────────────────────────────────────────
+
+  /** Makes the plugin a session describes, or null: given to loadState(). */
+  using Loader = std::function<std::unique_ptr<HostedPlugin>(const PluginDescription& saved)>;
+
+  /** What of a session did not come back as it was. */
+  struct Restored {
+    /** A plugin that is not here. Its place, its connections and its state are
+     *  kept, and saved again: opened where it is installed, the session is
+     *  whole. Until then it is silent. */
+    struct Missing {
+      NodeId id = kInvalid;
+      PluginDescription description;
+    };
+    std::vector<Missing> missing;
+    /** Plugins that are here and would not take the state saved for them. */
+    std::vector<NodeId> refused;
+    /** Connections to a bus the plugin of today has not got. */
+    int disconnected = 0;
+    /** All of it came back. */
+    bool whole() const { return missing.empty() && refused.empty() && disconnected == 0; }
+  };
+
+  /** [main-thread] The whole graph into `out`, which is cleared first: which
+   *  plugins, how they are connected, and each one's saveState(). False when a
+   *  plugin had no state to give; the rest is written all the same. The rate,
+   *  the block size and what setOffline() was given are not in it. */
+  bool saveState(std::vector<uint8_t>& out) const {
+    out.clear();
+    bool all = true;
+    out.insert(out.end(), kStateMark, kStateMark + 4);
+    put(out, kStateVersion);
+    put(out, (uint32_t) nodes_.size());
+    std::vector<uint8_t> state;
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+      const Node& n = nodes_[i];
+      put(out, known((NodeId) i) ? 1u : 0u); // a place given up is kept empty: ids are places
+      if (!known((NodeId) i)) continue;
+      const PluginDescription& d = n.plugin ? n.plugin->description() : n.lost->description;
+      for (const std::string* s : {&d.format, &d.id, &d.path, &d.name, &d.vendor, &d.version, &d.features})
+        put(out, s->data(), s->size());
+      put(out, d.isInstrument ? 1u : 0u);
+      bool has = false;
+      if (n.plugin) has = n.plugin->saveState(state);
+      else if ((has = n.lost->hasState)) state = n.lost->state;
+      if (!has) state.clear();
+      if (!has && n.plugin) all = false;
+      put(out, has ? 1u : 0u);
+      put(out, state.data(), state.size());
+    }
+    const auto putEdges = [&out](const std::vector<Edge>& edges) {
+      put(out, (uint32_t) edges.size());
+      for (const Edge& e : edges) {
+        put(out, (uint32_t) e.from);
+        put(out, e.fromBus);
+        put(out, e.toBus);
+      }
+    };
+    for (const Node& n : nodes_) {
+      putEdges(n.sources);
+      put(out, (uint32_t) n.midiSources.size());
+      for (const NodeId from : n.midiSources) put(out, (uint32_t) from);
+    }
+    putEdges(outputSources_);
+    return all;
+  }
+
+  /** [main-thread, audio stopped] What saveState() wrote, in place of what the
+   *  graph has; then prepare(). Every node has the id it had.
+   *
+   *  `load` makes each plugin, and is not optional. A session may be somebody
+   *  else's, and the file it names for a plugin is not one to run for being
+   *  named: look it up among those the user's own scan found, and load that.
+   *
+   *      graph.loadState(data, size, [&](const PluginDescription& saved) {
+   *        const PluginDescription* here = findPlugin(cache.plugins(), saved);
+   *        return here ? loadPlugin(*here) : nullptr;
+   *      }, &restored);
+   *
+   *  False, with the graph as it was and nothing loaded, for bytes that are not
+   *  a graph. A plugin that is not here, or will not have its state, is no
+   *  reason to refuse the rest: `restored` says which. */
+  bool loadState(const uint8_t* data, size_t size, const Loader& load, Restored* restored = nullptr) {
+    if (restored) *restored = Restored();
+    // Read whole and wired up with nothing in it, before a plugin is loaded.
+    PluginGraph fresh;
+    if (!load || !fresh.readState(data, size)) return false;
+    Restored report;
+    for (size_t i = 0; i < fresh.nodes_.size(); ++i) {
+      Node& n = fresh.nodes_[i];
+      if (!n.lost) continue;
+      n.plugin = load(n.lost->description);
+      if (!n.plugin) {
+        report.missing.push_back({(NodeId) i, n.lost->description});
+        continue;
+      }
+      n.plugin->setOffline(offline_);
+      if (n.lost->hasState && !n.plugin->loadState(n.lost->state.data(), n.lost->state.size()))
+        report.refused.push_back((NodeId) i);
+      n.lost.reset();
+    }
+    // The buses besides the main ones, once there is a plugin to have them.
+    const auto open = [&](std::vector<Edge>& edges, Node* to) {
+      for (size_t e = edges.size(); e-- > 0;) {
+        Node* from = fresh.valid(edges[e].from) ? &fresh.nodes_[(size_t) edges[e].from] : nullptr;
+        if ((edges[e].fromBus == 0 || !from || from->plugin->setBusActive(false, edges[e].fromBus, true)) &&
+            (edges[e].toBus == 0 || !to->plugin || to->plugin->setBusActive(true, edges[e].toBus, true)))
+          continue;
+        edges.erase(edges.begin() + (ptrdiff_t) e);
+        ++report.disconnected;
+      }
+    };
+    for (Node& n : fresh.nodes_) open(n.sources, &n);
+    open(fresh.outputSources_, nullptr);
+
+    nodes_.swap(fresh.nodes_);
+    outputSources_.swap(fresh.outputSources_);
+    order_.clear();
+    outputLatency_ = 0;
+    prepared_ = restartPending_ = false;
+    if (restored) *restored = std::move(report);
     return true;
   }
 
@@ -512,12 +643,19 @@ private:
     std::vector<float> buffer;
   };
 
+  /** A plugin a session has and this machine has not, as it was saved. */
+  struct Lost {
+    PluginDescription description;
+    bool hasState = false;
+    std::vector<uint8_t> state;
+  };
   /** One plugin in the graph and its edges: the plugin it owns, the nodes
    *  that feed it audio and notes, its delay-compensation figures in samples,
    *  and its own output buffer, sized at prepare() so process() allocates
    *  nothing. Private: callers reach a node through its NodeId. */
   struct Node {
     std::unique_ptr<HostedPlugin> plugin; ///< The plugin, owned here; null once it is taken out.
+    std::unique_ptr<Lost> lost;           ///< What a session says of one that is not here.
     std::vector<Edge> sources;            ///< The audio that is summed into its inputs.
     std::vector<uint32_t> sideInputs;     ///< The inputs besides the main one that have any.
     std::vector<SideOutput> sideOutputs;  ///< The outputs besides the main one that are read.
@@ -537,6 +675,130 @@ private:
   };
 
   bool valid(NodeId id) const { return id >= 0 && (size_t) id < nodes_.size() && nodes_[(size_t) id].plugin; }
+  /** One that is there, or that a session had there. */
+  bool known(NodeId id) const {
+    return id >= 0 && (size_t) id < nodes_.size() && (nodes_[(size_t) id].plugin || nodes_[(size_t) id].lost);
+  }
+
+  static constexpr uint8_t kStateMark[4] = {'S', 'N', 'G', 'R'};
+  static constexpr uint32_t kStateVersion = 1;
+  static void put(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back((uint8_t) (v >> (8 * i)));
+  }
+  static void put(std::vector<uint8_t>& out, const void* data, size_t size) {
+    put(out, (uint32_t) size);
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    if (size > 0) out.insert(out.end(), bytes, bytes + size);
+  }
+  /** What put() wrote, from bytes that may be anything. */
+  struct StateReader {
+    const uint8_t* at;
+    size_t left;
+    bool u32(uint32_t& v) {
+      if (left < 4) return false;
+      v = (uint32_t) at[0] | ((uint32_t) at[1] << 8) | ((uint32_t) at[2] << 16) | ((uint32_t) at[3] << 24);
+      at += 4;
+      left -= 4;
+      return true;
+    }
+    bool flag(bool& v) {
+      uint32_t n = 0;
+      if (!u32(n) || n > 1) return false;
+      v = n == 1;
+      return true;
+    }
+    template <typename Bytes>
+    bool bytes(Bytes& to) {
+      uint32_t n = 0;
+      if (!u32(n) || n > left) return false;
+      to.assign(at, at + n);
+      at += n;
+      left -= n;
+      return true;
+    }
+  };
+
+  /** Into an empty graph: every node as one that is not here, connected as it
+   *  was. False for anything saveState() would not have written, a loop or a
+   *  connection to nothing included. */
+  bool readState(const uint8_t* data, size_t size) {
+    if (!data || size < 4 || std::memcmp(data, kStateMark, 4) != 0) return false;
+    StateReader in{data + 4, size - 4};
+    uint32_t version = 0, count = 0;
+    if (!in.u32(version) || version != kStateVersion || !in.u32(count) || count > in.left / 4) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+      bool here = false;
+      if (!in.flag(here)) return false;
+      nodes_.emplace_back();
+      if (!here) continue;
+      std::unique_ptr<Lost> lost(new Lost());
+      PluginDescription& d = lost->description;
+      for (std::string* s : {&d.format, &d.id, &d.path, &d.name, &d.vendor, &d.version, &d.features})
+        if (!in.bytes(*s)) return false;
+      if (!in.flag(d.isInstrument) || !in.flag(lost->hasState) || !in.bytes(lost->state)) return false;
+      nodes_.back().lost = std::move(lost);
+    }
+    const auto readEdges = [&](std::vector<Edge>& edges, NodeId to) {
+      uint32_t n = 0;
+      if (!in.u32(n) || n > in.left / 12 || (n > 0 && to != kOutput && !known(to))) return false;
+      for (uint32_t i = 0; i < n; ++i) {
+        uint32_t from = 0;
+        Edge e;
+        if (!in.u32(from) || !in.u32(e.fromBus) || !in.u32(e.toBus)) return false;
+        e.from = (NodeId) from;
+        if (e.from == kInput ? e.fromBus != 0 : !known(e.from)) return false;
+        if (to == kOutput && e.toBus != 0) return false;
+        edges.push_back(std::move(e));
+      }
+      return true;
+    };
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+      const NodeId to = (NodeId) i;
+      uint32_t n = 0;
+      if (!readEdges(nodes_[i].sources, to) || !in.u32(n) || n > in.left / 4 || (n > 0 && !known(to))) return false;
+      for (uint32_t k = 0; k < n; ++k) {
+        uint32_t from = 0;
+        if (!in.u32(from)) return false;
+        const NodeId id = (NodeId) from;
+        if (id != kInput && !known(id)) return false;
+        nodes_[i].midiSources.push_back(id);
+      }
+    }
+    if (!readEdges(outputSources_, kOutput) || in.left != 0) return false;
+
+    // Nothing twice, and no loop: looked for once, over the whole. For each
+    // connection as it was read, a file of a megabyte took minutes.
+    const auto twice = [](const std::vector<Edge>& edges) {
+      std::vector<std::array<uint32_t, 3>> seen;
+      for (const Edge& e : edges) seen.push_back({{(uint32_t) e.from, e.fromBus, e.toBus}});
+      std::sort(seen.begin(), seen.end());
+      return std::adjacent_find(seen.begin(), seen.end()) != seen.end();
+    };
+    if (twice(outputSources_)) return false;
+    std::vector<std::vector<size_t>> feeds(nodes_.size());
+    std::vector<size_t> waitsFor(nodes_.size(), 0), ready;
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+      std::vector<NodeId> from = nodes_[i].midiSources;
+      std::sort(from.begin(), from.end());
+      if (twice(nodes_[i].sources) || std::adjacent_find(from.begin(), from.end()) != from.end()) return false;
+      for (const Edge& e : nodes_[i].sources) from.push_back(e.from);
+      for (const NodeId id : from) {
+        if (id == kInput) continue;
+        feeds[(size_t) id].push_back(i);
+        ++waitsFor[i];
+      }
+      if (waitsFor[i] == 0) ready.push_back(i);
+    }
+    size_t reached = 0;
+    for (; !ready.empty(); ++reached) {
+      const size_t id = ready.back();
+      ready.pop_back();
+      for (const size_t to : feeds[id])
+        if (--waitsFor[to] == 0) ready.push_back(to);
+    }
+    return reached == nodes_.size();
+  }
+
   bool endpointOrNode(NodeId id) const { return id == kInput || id == kOutput || valid(id); }
 
   float* channelOf(std::vector<float>& storage, uint32_t c) {
@@ -553,7 +815,7 @@ private:
       const NodeId id = stack.back();
       stack.pop_back();
       if (id == to) return true;
-      if (!valid(id) || seen[(size_t) id]) continue;
+      if (!known(id) || seen[(size_t) id]) continue;
       seen[(size_t) id] = 1;
       for (const Edge& e : nodes_[(size_t) id].sources) stack.push_back(e.from);
       for (NodeId s : nodes_[(size_t) id].midiSources) stack.push_back(s);
@@ -595,6 +857,7 @@ private:
       ready.pop_back();
       order_.push_back(id);
       for (size_t i = 0; i < nodes_.size(); ++i) {
+        if (!nodes_[i].plugin) continue;
         for (const Edge& e : nodes_[i].sources)
           if (e.from == id && --remaining[i] == 0) ready.push_back((NodeId) i);
         for (NodeId s : nodes_[i].midiSources)
@@ -655,7 +918,7 @@ private:
         if (to && e.toBus > 0 &&
             std::find(to->sideInputs.begin(), to->sideInputs.end(), e.toBus) == to->sideInputs.end())
           to->sideInputs.push_back(e.toBus);
-        if (e.fromBus == 0) continue;
+        if (e.fromBus == 0 || !valid(e.from)) continue;
         std::vector<SideOutput>& outs = nodes_[(size_t) e.from].sideOutputs;
         if (std::none_of(outs.begin(), outs.end(),
                          [&e](const SideOutput& o) { return o.bus == e.fromBus; })) {

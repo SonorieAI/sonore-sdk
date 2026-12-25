@@ -131,6 +131,18 @@ sidechain that is not fed for a block hears silence.
 - `process()` runs the graph in dependency order;
 - `latencySamples()` is how late the graph is and `tailSamples()` how long it rings on,
   which is what an export renders past the end;
+- `saveState()` writes the whole graph into a session and `loadState()` brings it back:
+
+  ```cpp
+  sonore::host::PluginGraph::Restored restored;
+  graph.loadState(data, size, [&](const sonore::host::PluginDescription& saved) {
+    const auto* here = sonore::host::findPlugin(cache.plugins(), saved);
+    return here ? sonore::host::loadPlugin(*here) : nullptr;
+  }, &restored);
+  ```
+
+  `restored.missing` names the plugins that are not installed. They stay in the session,
+  settings and connections, when it is saved again;
 - `setOffline()` tells every plugin in it of an export;
 - `setTransport()` tells every plugin in it, one behind a latency the time of the
   music that reaches it.

@@ -981,6 +981,11 @@ const MAP = [
    "control and kAudioUnitProperty_PresentPreset. tests/host_stranger_test.cpp, " +
    "host_test.cpp; RUN on a Mac by mac_host_selftest.cpp",
    "int currentPreset"],
+  ["client", "a graph of hosted plugins saved with a session",
+   "graph.h: PluginGraph::saveState() and loadState(), a missing plugin's part " +
+   "kept, and findPlugin() among those scanned. tests/graph_unit_test.cpp, " +
+   "graph_test.cpp",
+   "using Loader"],
   ["client", "a hosted plugin's parameters renamed while it runs",
    "host.h: takeParameterInfoChanged(), from CLAP_PARAM_RESCAN_INFO, VST3's " +
    "kParamTitlesChanged and an AU's ParameterInfo. tests/host_params_test.cpp, " +

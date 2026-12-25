@@ -602,6 +602,24 @@ struct PluginDescription {
   bool isInstrument = false; ///< True when its categories say it is an instrument.
 };
 
+/** The plugin of `among` -- a scan's, or PluginCache::plugins() -- that is the
+ *  one `wanted` describes: the same id in the same format, and the same file if
+ *  several have it. Null when it is not there.
+ *
+ *  For a session, which may be from another machine. What it says of a plugin
+ *  names a file, and that file is not to be loaded for being named: this one is
+ *  one the scan found. */
+inline const PluginDescription* findPlugin(const std::vector<PluginDescription>& among,
+                                           const PluginDescription& wanted) {
+  const PluginDescription* best = nullptr;
+  for (const PluginDescription& d : among) {
+    if (d.format != wanted.format || d.id != wanted.id) continue;
+    if (d.path == wanted.path) return &d;
+    if (!best) best = &d;
+  }
+  return best;
+}
+
 /** One parameter of a loaded plugin. */
 struct HostedParam {
   /** The plugin's own handle for this parameter -- CLAP's clap_id, VST3's

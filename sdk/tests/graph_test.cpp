@@ -177,6 +177,56 @@ int main(int argc, char** argv) {
           "…and the graph's latency is the sum, which is what the host must be told");
   }
 
+  // ── Saved with a session, and opened again ────────────────────────────────
+  {
+    PluginGraph graph;
+    const auto one = graph.addNode(sonore::host::loadPlugin(*latent));
+    const auto two = graph.addNode(sonore::host::loadPlugin(*plain));
+    graph.connect(PluginGraph::kInput, one);
+    graph.connect(one, two);
+    graph.connect(two, PluginGraph::kOutput);
+    const auto render = [&](PluginGraph& g) {
+      std::vector<float> heard;
+      if (!g.prepare(48000.0, block, 2)) return heard;
+      for (uint32_t b = 0; b < 24; ++b) {
+        fill(b + 1);
+        sonore::AudioBlock<float> io(channels, 2, block);
+        g.process(io);
+        heard.insert(heard.end(), l.begin(), l.end());
+      }
+      return heard;
+    };
+    const std::vector<float> asLoaded = render(graph);
+    for (const auto id : {one, two})
+      if (sonore::host::HostedPlugin* p = graph.node(id))
+        for (int i = 0; i < p->numParameters(); ++i) {
+          const auto& info = p->parameter(i);
+          if (!info.readOnly && !info.stepped)
+            p->setParameterValue(i, info.minValue + 0.6 * (info.maxValue - info.minValue));
+        }
+    render(graph); // which delivers them
+    const std::vector<float> turned = render(graph);
+    std::vector<uint8_t> session;
+    check(graph.saveState(session) && !session.empty(), "a graph of real plugins is saved");
+    PluginGraph opened;
+    PluginGraph::Restored restored;
+    const bool back = opened.loadState(session.data(), session.size(), [&](const sonore::host::PluginDescription& d) {
+      const auto* here = sonore::host::findPlugin(found, d);
+      return here ? sonore::host::loadPlugin(*here) : nullptr;
+    }, &restored);
+    check(back && restored.whole(), "and opened, with every plugin and its state");
+    render(opened);
+    const std::vector<float> after = render(opened);
+    float apart = 0.0f, moved = 0.0f;
+    for (size_t i = 0; i < turned.size() && i < after.size(); ++i) {
+      apart = (std::max)(apart, std::fabs(turned[i] - after[i]));
+      moved = (std::max)(moved, std::fabs(turned[i] - asLoaded[i]));
+    }
+    std::printf("  ---- %zu bytes; apart by %.2g, the settings by %.2g ----\n", session.size(), (double) apart,
+                (double) moved);
+    check(after.size() == turned.size() && moved > 0.01f && apart < 1e-4f, "it sounds as it did, not as it was made");
+  }
+
   // ── The one that matters: a parallel split stays aligned ──────────────────
   //
   // Two branches from the same input, summed at the output. One branch has a

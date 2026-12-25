@@ -13,6 +13,7 @@
 #include <sonore/graph.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -131,6 +132,27 @@ struct RingNode : DelayNode {
         for (size_t c = 0; c < io.getNumChannels(); ++c) io.getChannelPointer(c)[i] = 1.0f;
       }
     }
+  }
+};
+
+/** A delay whose state is its delay, and which refuses any over 1000. */
+struct KeptNode : DelayNode {
+  KeptNode(uint32_t lat, const char* id) : DelayNode(lat) {
+    desc.format = "CLAP";
+    desc.id = id;
+    desc.name = "Kept";
+    desc.path = "/plugins/kept.clap";
+  }
+  std::vector<HostedBus> buses(bool) const override { return std::vector<HostedBus>(2, HostedBus{"Bus", 2}); }
+  bool saveState(std::vector<uint8_t>& out) const override {
+    out = {(uint8_t) latency, (uint8_t) (latency >> 8)};
+    return true;
+  }
+  bool loadState(const uint8_t* data, size_t size) override {
+    const uint32_t v = size == 2 ? data[0] + 256u * data[1] : 9999u;
+    if (v > 1000) return false;
+    latency = v;
+    return true;
   }
 };
 
@@ -324,6 +346,140 @@ int main() {
     r.connect(PluginGraph::kInput, PluginGraph::kOutput);
     r.release();
     check(r.prepare(48000.0, 64, 2) && impulse(r, 64, 2).size() == 1, "or a wire");
+  }
+
+  // ── Saved with a session ────────────────────────────────────────────────
+  {
+    const auto kept = [](uint32_t lat, const char* id) { return std::unique_ptr<HostedPlugin>(new KeptNode(lat, id)); };
+    PluginGraph r;
+    const auto gone = r.addNode(kept(1, "gone"));
+    const auto first = r.addNode(kept(10, "a")), middle = r.addNode(kept(300, "b")), end = r.addNode(kept(5, "c"));
+    r.removeNode(gone);
+    r.connect(PluginGraph::kInput, first);
+    r.connect(first, middle);
+    r.connect(first, 1, middle, 1);
+    r.connect(middle, end);
+    r.connectMidi(first, end);
+    r.connect(end, PluginGraph::kOutput);
+    std::vector<uint8_t> saved, again;
+    check(r.saveState(saved) && r.saveState(again) && saved == again, "a graph is saved, and twice the same");
+
+    // Plugins as an application finds them: by format and id, never by the
+    // file the session names.
+    const char* absent = "";
+    int asked = 0;
+    const PluginGraph::Loader load = [&](const PluginDescription& d) {
+      ++asked;
+      return d.format == "CLAP" && d.id != absent ? kept(0, d.id.c_str()) : nullptr;
+    };
+    PluginGraph::Restored restored;
+    PluginGraph s;
+    s.addNode(kept(77, "before"));
+    check(s.loadState(saved.data(), saved.size(), load, &restored) && restored.whole() && asked == 3 && s.size() == 4 &&
+              !s.node(gone) && s.node(middle)->description().id == "b" && s.needsPrepare(),
+          "it comes back, every node with its id, in place of what was there");
+    check(s.prepare(48000.0, 64, 2) && s.latencySamples() == 315, "connected as it was, with each one's state");
+    hits = impulse(s, 64, 6);
+    check(hits.size() == 1 && hits[0].first == 315, "...and sounds as it did");
+    s.saveState(again);
+    check(again == saved, "saved again it is the same bytes");
+
+    // On a machine without the middle one.
+    absent = "b";
+    PluginGraph other;
+    check(other.loadState(saved.data(), saved.size(), load, &restored) && !restored.whole() &&
+              restored.missing.size() == 1 && restored.missing[0].id == middle &&
+              restored.missing[0].description.name == "Kept" && restored.refused.empty(),
+          "one that is not installed is named, and the rest is there");
+    check(!other.node(middle) && other.prepare(48000.0, 64, 2) && impulse(other, 64, 6).empty(), "it is silent in its place");
+    other.saveState(again);
+    check(again == saved, "and a session saved there has lost nothing of it");
+    check(!other.removeNode(middle) && !other.disconnect(first, middle) && other.connect(first, end) &&
+              other.prepare(48000.0, 64, 2) && impulse(other, 64, 2).size() == 1,
+          "until it is taken out");
+    absent = "";
+
+    // One that will not have what was saved.
+    static_cast<KeptNode*>(s.node(end))->latency = 2000;
+    s.saveState(again);
+    check(other.loadState(again.data(), again.size(), load, &restored) && restored.refused.size() == 1 &&
+              restored.refused[0] == end && restored.missing.empty() && other.node(end),
+          "one that refuses its state is said to, and is there");
+
+    // One with fewer buses than it had.
+    const PluginGraph::Loader narrow = [&](const PluginDescription& d) {
+      return d.id == "b" ? std::unique_ptr<HostedPlugin>(new DelayNode(0)) : load(d);
+    };
+    check(other.loadState(saved.data(), saved.size(), narrow, &restored) && restored.disconnected == 1 &&
+              other.prepare(48000.0, 64, 2) && impulse(other, 64, 2).size() == 1,
+          "a connection to a bus that is no more is left out");
+
+    // Which plugin a session means.
+    std::vector<PluginDescription> scan(3);
+    scan[0].format = "VST3", scan[0].id = "b", scan[0].path = "/v/b.vst3";
+    scan[1].format = scan[2].format = "CLAP", scan[1].id = scan[2].id = "b";
+    scan[1].path = "/one/b.clap", scan[2].path = "/two/b.clap";
+    PluginDescription wanted = scan[2];
+    const bool same = findPlugin(scan, wanted) == &scan[2];
+    wanted.path = "//elsewhere/evil.clap";
+    const bool here = findPlugin(scan, wanted) == &scan[1];
+    wanted.id = "x";
+    check(same && here && !findPlugin(scan, wanted), "a plugin is found by format and id, and only among those scanned");
+
+    // Bytes that are anything: refused with the graph as it was, or a graph.
+    int refusedAll = 0, loaded = 0, wrong = 0;
+    uint32_t dice = 12345;
+    const auto roll = [&](uint32_t n) { return (dice = dice * 1664525u + 1013904223u) / 7u % n; };
+    for (size_t cut = 0; cut < saved.size(); ++cut) {
+      asked = 0;
+      if (other.loadState(saved.data(), cut, load) || asked > 0) ++wrong;
+    }
+    PluginGraph q;
+    q.connect(PluginGraph::kInput, PluginGraph::kOutput);
+    for (int i = 0; i < 20000; ++i) {
+      std::vector<uint8_t> bad = saved;
+      for (uint32_t k = 1 + roll(3); k-- > 0;) {
+        const uint8_t with[4] = {0, 1, 0xFF, (uint8_t) roll(256)};
+        bad[roll((uint32_t) bad.size())] = with[roll(4)];
+      }
+      asked = 0;
+      if (q.loadState(bad.data(), bad.size(), load)) {
+        ++loaded;
+        if (!q.prepare(48000.0, 64, 2)) ++wrong; // a loop would be the only reason
+        impulse(q, 64, 1);
+        if (!q.saveState(again) || !q.loadState(again.data(), again.size(), load)) ++wrong;
+      } else {
+        ++refusedAll;
+        if (asked > 0) ++wrong;
+      }
+    }
+    char line[160];
+    std::snprintf(line, sizeof(line), "damaged ones are refused before a plugin is loaded, or are a graph (%d and %d, %d wrong)",
+                  refusedAll, loaded, wrong);
+    check(refusedAll > 1000 && loaded > 100 && wrong == 0, line);
+    check(!other.loadState(nullptr, 0, load) && !other.loadState(saved.data(), saved.size(), nullptr) && other.node(end),
+          "nothing at all leaves it as it was, and so does no loader");
+
+    // A megabyte of connections, one a loop back to the start.
+    std::vector<uint8_t> big = {'S', 'N', 'G', 'R'};
+    const auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) big.push_back((uint8_t) (v >> (8 * i))); };
+    const uint32_t many = 15000;
+    const auto ring = [&](bool closed) {
+      big.resize(4);
+      u32(1), u32(many);
+      for (uint32_t i = 0; i < many; ++i) for (int k = 0; k < 11; ++k) u32(k == 0 ? 1 : 0);
+      for (uint32_t i = 0; i < many; ++i)
+        u32(1), u32(i > 0 ? i - 1 : closed ? many - 1 : (uint32_t) PluginGraph::kInput), u32(0), u32(0), u32(0);
+      u32(0);
+    };
+    ring(false);
+    const bool open = other.loadState(big.data(), big.size(), load, &restored) && restored.missing.size() == many;
+    ring(true);
+    const auto began = std::chrono::steady_clock::now();
+    const bool looped = other.loadState(big.data(), big.size(), load);
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    std::snprintf(line, sizeof(line), "a loop through %u of them is found, and soon (%.3f s)", many, took);
+    check(open && !looped && took < 2.0, line);
   }
 
   // ── A sidechain nothing feeds any more ──────────────────────────────────
