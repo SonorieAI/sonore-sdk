@@ -503,6 +503,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 ### Fixed
 
 - Text in a damaged or hostile font no longer freezes the window: the shaper counts the subtables and rules it tries, where it counted lookups alone, and stops. 32 KB of them held up five letters for half a minute. Real fonts shape as before.
+- `WavRecorder`: a take of more than 4 GB, ninety minutes of stereo at 96 kHz, opens whole. All of it was written, behind a header that said 4 GB, and everything after that was lost to every reader with nothing said. It becomes an RF64 as it passes that size, or a smaller one given to `start()`; a shorter take is a plain WAV, with its audio from byte 80 where it was 44.
 - `savePresetFile()` writes a VST3 preset other hosts can read when the plugin keeps a state for its editor: that goes in the file's own chunk for it, where the two were in a frame only this host knows. `loadPresetFile()` reads that chunk, which it left out, and still opens the files written before. `writeVstPreset()` takes the controller's state as well.
 - Hosting LV2: `HostedParam::symbol` is what to store for a control, in an automation lane say. Its `id` is the port's index, which an update of the plugin may change.
 - Hosting LV2: a session opens after the plugin was updated with controls added or its ports renumbered, each value on the control it was for. Values were kept by their place, and a session with another number of them was refused. Sessions saved before this still open in the version that saved them.

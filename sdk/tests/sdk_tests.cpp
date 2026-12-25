@@ -3784,6 +3784,76 @@ static void testWavRecorder() {
   }
   std::remove(kPath);
 
+  // ── A take longer than a WAV can say ───────────────────────────────
+  //
+  // Past 4 GB the audio went on to the disk behind a header that said 4 GB, so
+  // every program opened the start of the take and nothing said there was
+  // more. The size where it changes over is lowered here, so the test need not
+  // write that much.
+  {
+    const auto head = [&] {
+      std::vector<uint8_t> h(80);
+      if (std::FILE* f = sonore::pathio::open(kPath, "rb")) {
+        h.resize(std::fread(h.data(), 1, h.size(), f));
+        std::fclose(f);
+      }
+      return h;
+    };
+    const auto u64 = [](const std::vector<uint8_t>& h, size_t at) {
+      uint64_t v = 0;
+      for (int i = 7; i >= 0; --i) v = v << 8 | h[at + (size_t) i];
+      return v;
+    };
+    std::vector<float> ramp(5000 * 2);
+    for (int i = 0; i < 5000; ++i) {
+      ramp[(size_t) i * 2] = (float) i;
+      ramp[(size_t) i * 2 + 1] = -(float) i;
+    }
+    const auto readsBack = [&](size_t frames) {
+      sonore::WavData whole;
+      sonore::AudioFileReader streamed;
+      if (!sonore::readWav(kPath, &whole) || !streamed.open(kPath)) return false;
+      if (whole.numFrames() != frames || streamed.numFrames() != frames || whole.numChannels != 2) return false;
+      std::vector<float> got(frames * 2);
+      if (streamed.read(0, got.data(), frames) != frames) return false;
+      return std::equal(got.begin(), got.end(), ramp.begin()) &&
+             std::equal(whole.samples.begin(), whole.samples.end(), ramp.begin());
+    };
+    const uint64_t limit = 80 + 4000 * 8; // room for 4000 frames and the header
+    sonore::WavRecorder rec;
+    rec.start(kPath, 48000.0, 2, 65536, limit);
+    rec.write(ramp.data(), 4000);
+    rec.stop();
+    std::vector<uint8_t> h = head();
+    check(h.size() == 80 && std::memcmp(h.data(), "RIFF", 4) == 0 && std::memcmp(h.data() + 12, "JUNK", 4) == 0 &&
+              readsBack(4000),
+          "a take that just fits is a plain WAV");
+
+    rec.start(kPath, 48000.0, 2, 65536, limit);
+    rec.write(ramp.data(), 4000);
+    for (int wait = 0; wait < 400 && rec.framesWritten() < 4000; ++wait)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    rec.write(ramp.data() + 4000 * 2, 1000);
+    for (int wait = 0; wait < 400 && rec.framesWritten() < 5000; ++wait)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(readsBack(5000), "one that outgrows it has all of its audio, even cut off before stop()");
+    rec.stop();
+    h = head();
+    check(h.size() == 80 && std::memcmp(h.data(), "RF64\xff\xff\xff\xffWAVEds64", 16) == 0 &&
+              u64(h, 20) == 72 + 5000 * 8 && u64(h, 28) == 5000 * 8 && u64(h, 36) == 5000 &&
+              std::memcmp(h.data() + 72, "data\xff\xff\xff\xff", 8) == 0,
+          "...as an RF64, with its lengths in 64 bits");
+    check(readsBack(5000) && rec.framesDropped() == 0, "...and reads back whole, frame for frame");
+
+    rec.start(kPath, 48000.0, 2);
+    rec.write(ramp.data(), 5000);
+    rec.stop();
+    h = head();
+    check(h.size() == 80 && std::memcmp(h.data(), "RIFF", 4) == 0 && readsBack(5000),
+          "the take after it is a plain WAV again");
+  }
+  std::remove(kPath);
+
   // A recorder that never started is safe to stop, and one that cannot open
   // its file says so rather than pretending.
   {

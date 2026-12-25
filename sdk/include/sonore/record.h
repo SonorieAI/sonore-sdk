@@ -42,6 +42,11 @@ namespace sonore {
  * 32-bit float, matching writeWav(): a recording is usually the thing a user
  * wants to edit somewhere else, and quantising on the way out is a decision
  * best left to whatever they open it in.
+ *
+ * A WAV's lengths are 32 bits, which is 4 GB: three hours of stereo at 48 kHz,
+ * ninety minutes at 96. A take that gets there becomes an RF64 as it goes on --
+ * the same file with 64-bit lengths, which DAWs, ffmpeg and libsndfile read.
+ * A shorter one is a plain WAV.
  */
 class WavRecorder {
 public:
@@ -60,9 +65,13 @@ public:
    * is about a second and a half at 48 kHz, which rides out the pauses a
    * spinning disk or a virus scanner produces; a smaller ring saves memory
    * that nobody was short of and buys a dropped take.
+   *
+   * `largestWav` is the size in bytes past which the file becomes an RF64: all
+   * a WAV can say, unless what is to open it stops sooner, as a program that
+   * keeps a length in a signed 32 bits does at 2 GB.
    */
   bool start(const char* path, double sampleRate, int channels,
-             size_t bufferFrames = 65536) {
+             size_t bufferFrames = 65536, uint64_t largestWav = 0xFFFFFFFFull) {
     stop();
     // The header's rate field is 32 bits: a rate past it, or an infinite
     // one, was cast to it, which is undefined.
@@ -77,6 +86,8 @@ public:
     frames_.store(0, std::memory_order_relaxed);
     failed_.store(false, std::memory_order_relaxed);
     lost_.store(0, std::memory_order_relaxed);
+    largestWav_ = largestWav < 0xFFFFFFFFull ? largestWav : 0xFFFFFFFFull;
+    wide_ = false;
 
     // A header whose lengths say "as long as a WAV can be", patched on the
     // way out. A take interrupted by a crash, a full disk or a power cut
@@ -84,7 +95,7 @@ public:
     // empty file in front of the audio it had recorded. Claiming the most
     // instead is how a streaming writer leaves a length open, and a reader
     // -- this SDK's, ffmpeg, libsndfile -- reads what is actually there.
-    if (!writeHeader(kOpenLength)) {
+    if (!writeHeader(openFrames())) {
       std::fclose(file_);
       file_ = nullptr;
       return false;
@@ -149,7 +160,8 @@ public:
   }
 
   /**
-   * The 44-byte header for a float recording of `frames` frames.
+   * The 44-byte header for a float recording of `frames` frames, as a plain
+   * WAV. start() and stop() write a longer one, with room for 64-bit lengths.
    *
    * A WAV chunk length is 32 bits. Past 4 GB the file is no longer a WAV
    * whatever is written, so the lengths are clamped -- to whole frames, and
@@ -226,6 +238,13 @@ private:
       const size_t take = have < chunk ? have : chunk;
       ring_.readInterleaved(scratch_.data(), take);
       const size_t values = take * (size_t) channels_;
+      // Before the frames a WAV has no length for, so that a take cut off
+      // from here on is read past them too.
+      if (!wide_ && !failed_.load(std::memory_order_relaxed) && file_ &&
+          kHeaderBytes + (frames_.load(std::memory_order_relaxed) + take) * frameBytes() > largestWav_) {
+        wide_ = true;
+        writeHeader(openFrames(), /*rewind=*/true);
+      }
       if (!failed_.load(std::memory_order_relaxed) && file_ &&
           std::fwrite(scratch_.data(), sizeof(float), values, file_) == values &&
           std::fflush(file_) == 0) {
@@ -250,24 +269,55 @@ private:
     p[1] = (uint8_t) ((v >> 8) & 0xff);
   }
 
-  /** The same 44 bytes writeWav() emits, built here so it can be written
-   *  twice: once empty and once with the real length. Deliberately NOT
-   *  factored into wav.h -- that function's whole shape is "one buffer, one
-   *  file", and bending it to also produce a header in isolation would make
-   *  the common case harder to read for the sake of this one. */
+  static void putU64(uint8_t* p, uint64_t v) {
+    putU32(p, (uint32_t) (v & 0xFFFFFFFFull));
+    putU32(p + 4, (uint32_t) (v >> 32));
+  }
+
+  /** writeWav()'s header with a chunk before its fmt: 28 bytes of JUNK, which
+   *  every reader skips, and which is where an RF64 keeps its 64-bit lengths
+   *  (EBU Tech 3306). Built here so it can be written more than once: open,
+   *  open again when the take outgrows a WAV, and with the real length.
+   *  Deliberately NOT factored into wav.h -- that function's whole shape is
+   *  "one buffer, one file", and bending it to also produce a header in
+   *  isolation would make the common case harder to read for the sake of
+   *  this one. */
   bool writeHeader(uint64_t frames, bool rewind = false) {
     if (!file_) return false;
-    uint8_t h[44];
-    header(h, frames, channels_, sampleRate_);
+    uint8_t h[kHeaderBytes] = {0}, plain[44];
+    header(plain, frames, channels_, sampleRate_);
+    std::memcpy(h, plain, 12);
+    std::memcpy(h + 12, wide_ ? "ds64" : "JUNK", 4);
+    putU32(h + 16, 28);
+    std::memcpy(h + 48, plain + 12, 32); // fmt, and data's name and length
+    if (wide_) {
+      const uint64_t dataBytes = frames * frameBytes();
+      std::memcpy(h, "RF64", 4);
+      putU32(h + 4, 0xFFFFFFFFu); // "see ds64", as is data's
+      putU64(h + 20, dataBytes + kHeaderBytes - 8);
+      putU64(h + 28, dataBytes);
+      putU64(h + 36, frames);
+      putU32(h + 76, 0xFFFFFFFFu);
+    } else {
+      // The lengths of the plain header, with the chunk counted in.
+      const uint64_t most = (0xFFFFFFFFull - (kHeaderBytes - 8)) / frameBytes();
+      const uint64_t dataBytes = (frames < most ? frames : most) * frameBytes();
+      putU32(h + 4, (uint32_t) (dataBytes + kHeaderBytes - 8));
+      putU32(h + 76, (uint32_t) dataBytes);
+    }
     if (rewind && std::fseek(file_, 0, SEEK_SET) != 0) return false;
     const bool ok = std::fwrite(h, 1, sizeof(h), file_) == sizeof(h);
     if (rewind) std::fseek(file_, 0, SEEK_END);
     return ok;
   }
 
-  /** The frame count a header is written with while the take is running:
-   *  more than a WAV holds, which header() clamps to the most it can say. */
-  static constexpr uint64_t kOpenLength = 0xFFFFFFFFull;
+  uint64_t frameBytes() const { return (uint64_t) channels_ * sizeof(float); }
+
+  /** The frame count a header is written with while the take is running: more
+   *  than any disk holds, which a plain WAV's clamps to the most it can say. */
+  uint64_t openFrames() const { return ((uint64_t) 1 << 60) / frameBytes(); }
+
+  static constexpr size_t kHeaderBytes = 80;
 
   AudioRing ring_;
   std::vector<float> scratch_;
@@ -281,6 +331,10 @@ private:
   /** Frames handed over that the file will not have, because of that. */
   std::atomic<uint64_t> lost_{0};
   std::FILE* file_ = nullptr;
+  /** The size past which the take is an RF64, and whether it is one yet. The
+   *  writer thread's while there is one. */
+  uint64_t largestWav_ = 0xFFFFFFFFull;
+  bool wide_ = false;
   std::string path_;
   int channels_ = 2;
   uint32_t sampleRate_ = 48000;
