@@ -86,6 +86,37 @@ int main() {
   drag(10, 10);
   check(prefers(400, 300) && g_told == 3, "...and down to the least");
 
+  // In a window the host lays it out as it likes, which is kept for the next
+  // time and is not what the controller prefers now.
+  using InitWindow = id (*)(id, SEL, cocoa::CGRectStruct, unsigned long, unsigned long, BOOL);
+  id window = reinterpret_cast<InitWindow>(objc_msgSend)(
+      auv3::send<id>(auv3::classNamed("NSWindow"), "alloc"),
+      sel_registerName("initWithContentRect:styleMask:backing:defer:"),
+      cocoa::CGRectStruct{{100.0, 100.0}, {900.0, 700.0}}, 1ul, 2ul, NO);
+  auv3::send<void>(window, "setReleasedWhenClosed:", (BOOL) NO);
+  auv3::send<void>(auv3::send<id>(window, "contentView"), "addSubview:", view);
+  auv3::send<void>(view, "setFrameSize:", cocoa::CGSizeStruct{640.0, 480.0});
+  auv3::send<void>(view, "layoutSubtreeIfNeeded");
+  check(prefers(400, 300) && g_told == 3, "laid out larger by its host, it prefers what it did");
+  check(unit->shared.guiWidth == 640 && unit->shared.guiHeight == 480, "...and that is its size now");
+
+  // The session, opened again: a new controller, its unit and its view.
+  id saved = auv3::send<id>(audioUnit, "fullState");
+  id again = auv3::send<id>(auv3::send<id>((id) factory, "alloc"), "init");
+  id unit2 = auv3::send<id>(again, "createAudioUnitWithComponentDescription:error:", desc, &error);
+  auv3::send<void>(unit2, "setFullState:", saved);
+  const auto wants = auv3::send<cocoa::CGSizeStruct>(again, "preferredContentSize");
+  id view2 = auv3::send<id>(again, "view");
+  const auto opened = gfx::cocoa::msgRect<cocoa::CGRectStruct>(view2, sel_registerName("frame")).size;
+  std::printf("  ---- opened again: prefers %.0f x %.0f, is %.0f x %.0f ----\n", wants.width, wants.height,
+              opened.width, opened.height);
+  check(wants.width == 640.0 && wants.height == 480.0 && opened.width == 640.0 && opened.height == 480.0,
+        "a session opened again has the editor as large as it was left");
+  for (int i = 0; i < 10; ++i) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+  auv3::release(again);
+  auv3::send<void>(view, "removeFromSuperview");
+  auv3::release(window);
+
   auv3::send<void>(controller, "removeObserver:forKeyPath:", host, key);
   auv3::release(host);
   auv3::release(controller);

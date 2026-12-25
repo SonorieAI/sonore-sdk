@@ -446,9 +446,10 @@ struct Unit {
    *  that owns it (unretained: the controller owns the editor, not this). */
   id editorView = nil;
   id viewController = nil;
-  /** The size the user dragged the native editor's corner to, which is what
-   *  the view controller prefers from then on; 0 before the first drag. */
-  uint32_t draggedWidth = 0, draggedHeight = 0;
+  /** What the view controller prefers while it is in a window: the size it
+   *  came with, then the one the user drags the native editor's corner to.
+   *  0 before a host has asked. */
+  uint32_t preferredWidth = 0, preferredHeight = 0;
 
   ~Unit() {
     using ::sonore::detail::releaseHeapBlock;
@@ -1943,8 +1944,8 @@ inline void requestEditorSize(Unit* unit, int width, int height) {
   uint32_t w = width > 0 ? (uint32_t) width : 1u;
   uint32_t h = height > 0 ? (uint32_t) height : 1u;
   clapwrap::clampEditorSize(&w, &h);
-  unit->draggedWidth = w;
-  unit->draggedHeight = h;
+  unit->preferredWidth = unit->shared.guiWidth = w;
+  unit->preferredHeight = unit->shared.guiHeight = h;
   // The controller's own setter: it is what tells whoever observes the
   // property, and on iOS the parent controller.
   send<void>(unit->viewController, "setPreferredContentSize:", cocoa::CGSizeStruct{(double) w, (double) h});
@@ -2007,9 +2008,10 @@ inline id controllerContainer(id controller) {
   return (id) view;
 }
 
-inline void editorSize(uint32_t* width, uint32_t* height) {
-  *width = SONORE_UI_WIDTH;
-  *height = SONORE_UI_HEIGHT;
+/** The size an editor opens at: as the user left it, or as designed. */
+inline void editorSize(const Unit* unit, uint32_t* width, uint32_t* height) {
+  *width = unit ? unit->shared.guiWidth : (uint32_t) SONORE_UI_WIDTH;
+  *height = unit ? unit->shared.guiHeight : (uint32_t) SONORE_UI_HEIGHT;
   clapwrap::clampEditorSize(width, height);
 }
 
@@ -2021,7 +2023,7 @@ inline void attachIfReady(id controller) {
   Unit* unit = unitOf(audioUnit);
   if (!unit || !container || unit->editorView == container) return;
   uint32_t width = 0, height = 0;
-  editorSize(&width, &height);
+  editorSize(unit, &width, &height);
   unit->viewController = controller;
   openEditor(unit, container, width, height);
 }
@@ -2047,7 +2049,7 @@ inline id vcCreateAudioUnit(id self, SEL, AudioComponentDescription desc, id* ou
 /** -loadView: the container the editor is drawn into. */
 inline void vcLoadView(id self, SEL) {
   uint32_t width = 0, height = 0;
-  editorSize(&width, &height);
+  editorSize(unitOf(controllerUnit(self)), &width, &height);
 #if defined(SONORE_IOS)
   const char* viewClass = "UIView";
 #else
@@ -2068,12 +2070,20 @@ inline void vcLoadView(id self, SEL) {
 }
 
 inline cocoa::CGSizeStruct vcPreferredContentSize(id self, SEL) {
+  Unit* unit = unitOf(controllerUnit(self));
   uint32_t width = 0, height = 0;
-  editorSize(&width, &height);
-  const Unit* unit = unitOf(controllerUnit(self));
-  if (unit && unit->draggedWidth > 0) {
-    width = unit->draggedWidth;
-    height = unit->draggedHeight;
+  editorSize(unit, &width, &height);
+  if (unit) {
+    // In a window it stays what it was, however the host lays the view out:
+    // an answer that followed the layout would have the host follow itself.
+    id container = controllerContainer(self);
+    if (container && send<id>(container, "window") && unit->preferredWidth > 0) {
+      width = unit->preferredWidth;
+      height = unit->preferredHeight;
+    } else {
+      unit->preferredWidth = width;
+      unit->preferredHeight = height;
+    }
   }
   return cocoa::CGSizeStruct{(double) width, (double) height};
 }
@@ -2085,7 +2095,7 @@ inline void vcViewDidLayout(id self, SEL selector) {
   sendSuper<void>(self, objc_getClass("AUViewController"), sel_getName(selector));
   id container = controllerContainer(self);
   Unit* unit = unitOf(controllerUnit(self));
-  if (!unit || !container || unit->editorView != container || !unit->shared.guiIsNative) return;
+  if (!unit || !container || unit->editorView != container) return;
   using Bounds = cocoa::CGRectStruct (*)(id, SEL);
 #if defined(__x86_64__)
   const cocoa::CGRectStruct b =
@@ -2093,7 +2103,17 @@ inline void vcViewDidLayout(id self, SEL selector) {
 #else
   const cocoa::CGRectStruct b = reinterpret_cast<Bounds>(objc_msgSend)(container, sel("bounds"));
 #endif
-  if (b.size.width >= 1.0 && b.size.height >= 1.0)
+  if (!(b.size.width >= 1.0) || !(b.size.height >= 1.0)) return;
+#if !defined(SONORE_IOS)
+  // Kept for the session, as every format keeps it. Not on iOS, where the size
+  // is the host's screen and nobody's choice.
+  if (send<id>(container, "window")) {
+    if (unit->preferredWidth == 0) editorSize(unit, &unit->preferredWidth, &unit->preferredHeight);
+    unit->shared.guiWidth = (uint32_t) (b.size.width + 0.5);
+    unit->shared.guiHeight = (uint32_t) (b.size.height + 0.5);
+  }
+#endif
+  if (unit->shared.guiIsNative)
     unit->shared.nativeEditor.setSize((int) b.size.width, (int) b.size.height);
 }
 

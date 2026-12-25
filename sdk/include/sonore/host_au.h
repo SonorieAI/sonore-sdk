@@ -1116,8 +1116,18 @@ public:
   }
   bool openEditor(void* parent) override;
   void closeEditor() override;
-  /** Nothing to do: an AU's view runs on the platform's own run loop. */
-  void idleEditor() override {}
+  /** An AU's view runs on the platform's own run loop, but tells nobody of a
+   *  size it wants: an AUv3's controller prefers another, an AUv2's view just
+   *  is another. This is where either is seen. */
+  void idleEditor() override {
+    if (!editorView_) return;
+    const detail::AuSize wants = preferredSize();
+    if (wants.width > 0.0 && (wants.width != preferred_.width || wants.height != preferred_.height)) {
+      preferred_ = wants;
+      detail::auSend<void>(editorView_, "setFrameSize:", wants);
+    }
+    keepAtTop();
+  }
   bool editorSize(uint32_t& width, uint32_t& height) const override {
     if (!editorView_) return false;
     const detail::AuRect frame = detail::auSendRect(editorView_, "frame");
@@ -1125,6 +1135,15 @@ public:
     width = (uint32_t) (frame.size.width + 0.5);
     height = (uint32_t) (frame.size.height + 0.5);
     return true;
+  }
+  /** A view that lays itself out to its frame follows it; one drawn at a size
+   *  of its own has nothing in it that does, and is refused. */
+  bool setEditorSize(uint32_t width, uint32_t height) override {
+    if (!editorView_ || width == 0 || height == 0 || !followsItsFrame(editorView_)) return false;
+    detail::auSend<void>(editorView_, "setFrameSize:", detail::AuSize{(double) width, (double) height});
+    keepAtTop();
+    uint32_t w = 0, h = 0;
+    return editorSize(w, h);
   }
   /** Cocoa scales a view itself, by its window's backing factor; there is
    *  nothing to tell an AU. */
@@ -1257,6 +1276,36 @@ private:
   bool openCocoaView(id parent);
   bool openViewController(id parent);
   void embed(id view, id parent);
+  /** The top left of the parent, whichever way up it is: a flipped view's
+   *  origin is its top, an ordinary one's its bottom, so there a view that
+   *  grows grows out of the window. */
+  void keepAtTop() {
+    id parent = detail::auSend<id>(editorView_, "superview");
+    if (!parent) return;
+    const BOOL flipped = detail::auSend<BOOL>(parent, "isFlipped");
+    const detail::AuRect bounds = detail::auSendRect(parent, "bounds");
+    const detail::AuRect frame = detail::auSendRect(editorView_, "frame");
+    const detail::AuPoint origin{0.0, flipped ? 0.0 : bounds.size.height - frame.size.height};
+    if (frame.origin.x != origin.x || frame.origin.y != origin.y)
+      detail::auSend<void>(editorView_, "setFrameOrigin:", origin);
+  }
+  /** What an AUv3's view controller prefers, nothing for an AUv2. */
+  detail::AuSize preferredSize() const {
+    if (!editorController_) return {0.0, 0.0};
+    return detail::auSend<detail::AuSize>(editorController_, "preferredContentSize");
+  }
+  /** Whether Cocoa resizes the view, or something in it, with what it is in. */
+  static bool followsItsFrame(id view) {
+    const auto flexible = [](id v) { // NSViewWidthSizable | NSViewHeightSizable
+      return (detail::auSend<unsigned long>(v, "autoresizingMask") & 18ul) == 18ul;
+    };
+    if (flexible(view)) return true;
+    id inside = detail::auSend<id>(view, "subviews");
+    const unsigned long count = inside ? detail::auSend<unsigned long>(inside, "count") : 0ul;
+    for (unsigned long i = 0; i < count; ++i)
+      if (flexible(detail::auSend<id>(inside, "objectAtIndex:", i))) return true;
+    return false;
+  }
 
   void recordEdit(ParamEdit::Kind kind, uint32_t id, double value) {
     if (edits_.size() >= 4096) return;
@@ -1522,6 +1571,7 @@ private:
 
   // The editor
   id editorView_ = nullptr;
+  detail::AuSize preferred_{0.0, 0.0}; ///< What an AUv3's controller last preferred.
   id editorController_ = nullptr;
 
   mutable std::string lastError_;
@@ -2195,14 +2245,11 @@ inline bool AuPlugin::loadPreset(int index) {
 inline void AuPlugin::embed(id view, id parent) {
   detail::auSend<id>(view, "retain");
   detail::auSend<void>(parent, "addSubview:", view);
-  // The top left of the parent, whichever way up it is: a flipped view's
-  // origin is its top, an ordinary one's its bottom.
-  const BOOL flipped = detail::auSend<BOOL>(parent, "isFlipped");
-  const detail::AuRect bounds = detail::auSendRect(parent, "bounds");
-  const detail::AuRect frame = detail::auSendRect(view, "frame");
-  const detail::AuPoint origin{0.0, flipped ? 0.0 : bounds.size.height - frame.size.height};
-  detail::auSend<void>(view, "setFrameOrigin:", origin);
   editorView_ = view;
+  preferred_ = preferredSize();
+  if (preferred_.width > 0.0 && preferred_.height > 0.0)
+    detail::auSend<void>(view, "setFrameSize:", preferred_);
+  keepAtTop();
 }
 
 inline bool AuPlugin::openCocoaView(id parent) {

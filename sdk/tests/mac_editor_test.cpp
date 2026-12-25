@@ -212,7 +212,7 @@ static void checkFileDialog(id web, AudioUnit unit) {
 
 static void testHosted(const std::string& folder) {
   const auto found = sonore::host::scanDirectory(folder);
-  for (const char* format : {"CLAP", "VST3"}) {
+  for (const char* format : {"CLAP", "VST3", "AU"}) {
     for (const bool page : {false, true}) {
       std::printf("\n-- %s, %s --\n", format, page ? "a page" : "the native editor");
       const sonore::host::PluginDescription* pick = nullptr;
@@ -221,6 +221,7 @@ static void testHosted(const std::string& folder) {
             p.name.find(page ? "Saturator" : "Synth") != std::string::npos)
           pick = &p;
       auto plugin = pick ? sonore::host::loadPlugin(*pick) : nullptr;
+      const bool isUnit = std::string(format) == "AU";
       check(plugin && plugin->hasEditor(), "the plugin loads and has an editor");
       if (!plugin) continue;
       plugin->prepare(48000.0, 64);
@@ -230,6 +231,7 @@ static void testHosted(const std::string& folder) {
         sonore::AudioBlock<float> io(out, 2, 64);
         plugin->process(io);
       };
+      uint32_t keptW = 0, keptH = 0;
       for (int round = 0; round < 2; ++round) {
         HostWindow host;
         const bool opened = plugin->openEditor(host.view);
@@ -238,6 +240,7 @@ static void testHosted(const std::string& folder) {
         uint32_t width = 0, height = 0;
         check(plugin->editorSize(width, height) && width > 100 && height > 100,
               "and says how big it is");
+        if (round > 0) check(width == keptW && height == keptH, "as large as it was closed");
         wait(0.2, nullptr);
         const double low = plugin->parameter(0).minValue, high = plugin->parameter(0).maxValue;
         if (page && round == 0) {
@@ -265,6 +268,7 @@ static void testHosted(const std::string& folder) {
               for (int y = (int) height - 10; !moved && y > 20; y -= 8) {
                 drag(host.window, view, x, y);
                 block();
+                if (isUnit) wait(0.05, nullptr); // its moves come by the run loop
                 edits.clear();
                 plugin->drainParameterEdits(edits);
                 for (const auto& e : edits)
@@ -272,6 +276,19 @@ static void testHosted(const std::string& folder) {
               }
             check(moved, "and the host hears a drag");
           }
+        }
+        if (round == 0) {
+          const bool took = plugin->setEditorSize(width + 40, height + 30);
+          wait(0.3, [&] { plugin->idleEditor(); return false; });
+          plugin->editorSize(keptW, keptH);
+          std::printf("  ---- %ux%u, then %ux%u ----\n", width, height, keptW, keptH);
+          check(took && keptW == width + 40 && keptH == height + 30, "made larger by its host, it is");
+          // An Audio Unit's view is placed by its host, the others place theirs.
+          const Rect4 placed = rectOf(msg<id>(msg<id>(host.view, "subviews"), "lastObject"), "frame");
+          if (isUnit)
+            check(placed.w == (double) keptW && placed.h == (double) keptH && placed.x == 0.0 &&
+                      placed.y + placed.h == rectOf(host.view, "bounds").h,
+                  "and still at the top left");
         }
         plugin->closeEditor();
         check(host.children() == 0, "closing leaves the window as empty as it was");
