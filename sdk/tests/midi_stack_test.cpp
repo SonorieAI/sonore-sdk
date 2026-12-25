@@ -258,6 +258,22 @@ static void sequenceTempoMap() {
           "...with its last note where tickToSeconds puts it");
     std::remove("midi_stack_tempi.mid");
   }
+  // 700,000 notes begun on one key before the first ends: taking each from the
+  // front of a list that long took 22 seconds here.
+  {
+    const int kNotes = 700000;
+    MidiSequence seq;
+    for (int i = 0; i < kNotes; ++i) seq.addEvent(MidiMessage::noteOn(0, 60, 100), i * 1e-3);
+    for (int i = 0; i < kNotes; ++i) seq.addEvent(MidiMessage::noteOff(0, 60), 1000.0 + i * 1e-3);
+    const auto start = std::chrono::steady_clock::now();
+    seq.updateMatchedPairs();
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("  ---- %d notes on one key paired in %.3f s ----\n", kNotes, took);
+    bool first = true;
+    for (int i = 0; i < kNotes; ++i) first = first && seq[(size_t) i].pairedWith == kNotes + i;
+    check(first, "of many notes on one key, each ends with the first ending left");
+    check(took < 4.0, "...without moving all the rest up for every one");
+  }
 }
 
 static void inputQueue() {

@@ -143,8 +143,13 @@ public:
     sort();
     for (SequenceEvent& event : events_) event.pairedWith = -1;
 
-    // One queue of pending note-ons per pitch and channel, oldest first.
-    std::vector<std::vector<int>> pending((size_t) 16 * 128);
+    // The pending note-ons of each pitch and channel, oldest first: where the
+    // chain starts and ends, and after each event the next. A vector with its
+    // front taken off moved all the rest every time, and a 3 MB file of notes
+    // begun on one key and ended later took seconds to open, a 10 MB one more
+    // than a minute.
+    std::vector<int> oldest((size_t) 16 * 128, -1), newest((size_t) 16 * 128, -1);
+    std::vector<int> next(events_.size(), -1);
     for (size_t i = 0; i < events_.size(); ++i) {
       const MidiMessage& m = events_[i].message;
       // getChannel() is ONE-BASED -- MIDI convention, and stated as such where
@@ -157,11 +162,15 @@ public:
       const size_t slot = (size_t) channel * 128 + (size_t) note;
 
       if (isNoteOn(m)) {
-        pending[slot].push_back((int) i);
+        if (oldest[slot] < 0)
+          oldest[slot] = (int) i;
+        else
+          next[(size_t) newest[slot]] = (int) i;
+        newest[slot] = (int) i;
       } else if (isNoteOff(m)) {
-        if (pending[slot].empty()) continue; // an ending with no beginning
-        const int onIndex = pending[slot].front();
-        pending[slot].erase(pending[slot].begin());
+        const int onIndex = oldest[slot];
+        if (onIndex < 0) continue; // an ending with no beginning
+        oldest[slot] = next[(size_t) onIndex];
         events_[(size_t) onIndex].pairedWith = (int) i;
       }
     }
