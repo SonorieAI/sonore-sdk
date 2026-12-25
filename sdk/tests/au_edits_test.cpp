@@ -155,7 +155,7 @@ int main() {
     };
     id editor = (id) unit->shared.nativeEditor.handle();
     if (view && editor) {
-      check(sizeIs(view, 600, 400), "...at the size the host asked for");
+      check(sizeIs(view, SONORE_UI_WIDTH, SONORE_UI_HEIGHT), "...at its own size, and not the one the host prefers");
       drag(800, 650);
       check(sizeIs(view, 800, 650) && sizeIs(editor, 800, 650), "its corner dragged, the host's view and the editor both follow");
       // The view is not the controls. It grew, and they stayed laid out for
