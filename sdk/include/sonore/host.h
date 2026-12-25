@@ -556,7 +556,10 @@ struct HostedParam {
   /** The plugin's own handle for this parameter -- CLAP's clap_id, VST3's
    *  ParamID. Both are a 32-bit value the plugin chose; a host stores it and
    *  hands it back. Kept as a plain integer so talking about a VST3 parameter
-   *  does not require CLAP's headers, or the other way round. */
+   *  does not require CLAP's headers, or the other way round.
+   *
+   *  LV2's is the port's index, which the next version of the plugin may
+   *  change: what is stored for one, an automation lane say, is `symbol`. */
   uint32_t id = 0;
   std::string name;   ///< The name the plugin gives it, UTF-8.
   std::string module; // the group path the plugin declared, may be empty
@@ -570,6 +573,9 @@ struct HostedParam {
    *  where a VST3's own controller is handed the newest reading, so a host
    *  that draws meters drains first, as it does on every tick anyway. */
   bool readOnly = false;
+  /** LV2: the port's lv2:symbol, which stays the control's in every version of
+   *  the plugin. Empty for the other formats, whose `id` does. */
+  std::string symbol;
 };
 
 /** A parameter's position, given the plugin's id for it.
@@ -2647,6 +2653,66 @@ private:
     hasAudioInput_ = !audioPorts || !inPortWidth_.empty();
   }
 };
+
+/** A VST3 session blob that carries the controller's own state as well as
+ *  the component's: this, then the component's length and bytes, then the
+ *  controller's, lengths as 64-bit little-endian. A blob without it is the
+ *  component's state alone -- what a plugin with no controller state saves,
+ *  and every session saved before the controller's was kept. */
+constexpr uint8_t kVst3StateFrame[8] = {'S', 'o', 'n', 'V', 'S', 'T', '3', 1};
+
+namespace detail {
+
+/** The two states as one blob, or the component's as it is when the
+ *  controller has none: nothing to frame, and the blob every host reads. */
+inline void joinVst3State(std::vector<uint8_t> component, const std::vector<uint8_t>& controller,
+                          std::vector<uint8_t>& out) {
+  if (controller.empty()) {
+    out.swap(component);
+    return;
+  }
+  out.clear();
+  auto putLength = [&out](uint64_t n) {
+    for (int i = 0; i < 8; ++i) out.push_back((uint8_t) (n >> (8 * i)));
+  };
+  out.insert(out.end(), kVst3StateFrame, kVst3StateFrame + sizeof(kVst3StateFrame));
+  putLength(component.size());
+  out.insert(out.end(), component.begin(), component.end());
+  putLength(controller.size());
+  out.insert(out.end(), controller.begin(), controller.end());
+}
+
+/** A blob taken apart again: framed, the two states; otherwise all of it is
+ *  the component's, and the answer false. A frame whose lengths do not add up
+ *  is read as a component's state that happens to start with the same bytes. */
+inline bool splitVst3State(const uint8_t* data, size_t size, std::vector<uint8_t>& component,
+                           std::vector<uint8_t>& controller) {
+  component.clear();
+  controller.clear();
+  if (size >= sizeof(kVst3StateFrame) + 16 &&
+      std::memcmp(data, kVst3StateFrame, sizeof(kVst3StateFrame)) == 0) {
+    auto getLength = [data](size_t at) {
+      uint64_t n = 0;
+      for (int i = 0; i < 8; ++i) n |= (uint64_t) data[at + (size_t) i] << (8 * i);
+      return n;
+    };
+    const size_t head = sizeof(kVst3StateFrame);
+    const uint64_t componentSize = getLength(head);
+    if (componentSize <= size - head - 16) {
+      const size_t controllerAt = head + 8 + (size_t) componentSize;
+      const uint64_t controllerSize = getLength(controllerAt);
+      if (controllerSize == size - controllerAt - 8) {
+        component.assign(data + head + 8, data + controllerAt);
+        controller.assign(data + controllerAt + 8, data + size);
+        return true;
+      }
+    }
+  }
+  component.assign(data, data + size);
+  return false;
+}
+
+} // namespace detail
 
 #if defined(SONORE_HOST_VST3)
 
@@ -5093,13 +5159,6 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   }
 }
 
-/** A VST3 session blob that carries the controller's own state as well as
- *  the component's: this, then the component's length and bytes, then the
- *  controller's, lengths as 64-bit little-endian. A blob without it is the
- *  component's state alone -- what a plugin with no controller state saves,
- *  and every session saved before the controller's was kept. */
-constexpr uint8_t kVst3StateFrame[8] = {'S', 'o', 'n', 'V', 'S', 'T', '3', 1};
-
 inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
   if (!component_) return false;
   out.clear();
@@ -5117,48 +5176,14 @@ inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
         Steinberg_kResultOk)
       controller.clear();
   }
-  if (controller.empty()) {
-    out.swap(component); // nothing to frame: the blob every host reads
-    return true;
-  }
-  auto putLength = [&out](uint64_t n) {
-    for (int i = 0; i < 8; ++i) out.push_back((uint8_t) (n >> (8 * i)));
-  };
-  out.insert(out.end(), kVst3StateFrame, kVst3StateFrame + sizeof(kVst3StateFrame));
-  putLength(component.size());
-  out.insert(out.end(), component.begin(), component.end());
-  putLength(controller.size());
-  out.insert(out.end(), controller.begin(), controller.end());
+  detail::joinVst3State(std::move(component), controller, out);
   return true;
 }
 
 inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
   if (!component_ || (!data && size > 0)) return false;
-  // Framed, the two states; otherwise all of it is the component's. A frame
-  // whose lengths do not add up is read as a component's state that happens
-  // to start with the same bytes.
   std::vector<uint8_t> component, controller;
-  bool framed = false;
-  if (size >= sizeof(kVst3StateFrame) + 16 &&
-      std::memcmp(data, kVst3StateFrame, sizeof(kVst3StateFrame)) == 0) {
-    auto getLength = [data](size_t at) {
-      uint64_t n = 0;
-      for (int i = 0; i < 8; ++i) n |= (uint64_t) data[at + (size_t) i] << (8 * i);
-      return n;
-    };
-    const size_t head = sizeof(kVst3StateFrame);
-    const uint64_t componentSize = getLength(head);
-    if (componentSize <= size - head - 16) {
-      const size_t controllerAt = head + 8 + (size_t) componentSize;
-      const uint64_t controllerSize = getLength(controllerAt);
-      if (controllerSize == size - controllerAt - 8) {
-        component.assign(data + head + 8, data + controllerAt);
-        controller.assign(data + controllerAt + 8, data + size);
-        framed = true;
-      }
-    }
-  }
-  if (!framed) component.assign(data, data + size);
+  const bool framed = detail::splitVst3State(data, size, component, controller);
   MemoryStream stream(&component);
   if (component_->lpVtbl->setState(component_, (Steinberg_IBStream*) &stream) !=
       Steinberg_kResultOk)
@@ -7090,14 +7115,11 @@ inline void appendScoped(turtle::Document& into, const turtle::Document& from, i
  *  and which leaves nothing to tell them apart by. */
 inline bool Lv2Plugin::settableSymbols(std::vector<std::string>* out) const {
   out->clear();
-  std::map<uint32_t, const std::string*> byIndex;
-  for (const Lv2Port& port : ports_) byIndex[(uint32_t) port.index] = &port.symbol;
   std::set<std::string> seen;
   for (size_t i = 0; i < settable_; ++i) {
-    const auto found = byIndex.find(params_[i].id);
-    if (found == byIndex.end() || found->second->empty() || !seen.insert(*found->second).second)
-      return false;
-    out->push_back(*found->second);
+    const std::string& symbol = params_[i].symbol;
+    if (symbol.empty() || !seen.insert(symbol).second) return false;
+    out->push_back(symbol);
   }
   return true;
 }
@@ -7549,6 +7571,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       HostedParam hp;
       hp.id = (uint32_t) p.index;
       hp.name = p.name.empty() ? p.symbol : p.name;
+      hp.symbol = p.symbol;
       hp.minValue = p.minValue;
       hp.maxValue = p.maxValue;
       hp.defaultValue = p.defaultValue;
@@ -7565,6 +7588,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     HostedParam hp;
     hp.id = (uint32_t) p.index;
     hp.name = p.name.empty() ? p.symbol : p.name;
+    hp.symbol = p.symbol;
     hp.minValue = p.minValue;
     hp.maxValue = p.maxValue;
     hp.defaultValue = p.defaultValue;

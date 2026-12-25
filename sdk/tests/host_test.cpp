@@ -2089,12 +2089,15 @@ int main(int argc, char** argv) {
         continue;
       }
       // The layout: a count of ports, their floats, then a count of
-      // properties. Anything past that is the extension having stored
-      // something. Only the ports that are set: a meter is not state.
+      // properties, which is how much the extension stored. Only the ports that are set: a meter is not state.
       size_t settable = 0;
       for (int i = 0; i < plugin->numParameters(); ++i) settable += plugin->parameter(i).readOnly ? 0 : 1;
       const size_t portBytes = 4 + settable * sizeof(float) + 4;
-      if (saved.size() > portBytes) ++withExtension;
+      // Counted, not taken from the length: the controls' names come after them.
+      uint32_t properties = 0;
+      for (size_t i = 0; i < 4 && saved.size() >= portBytes; ++i)
+        properties |= (uint32_t) saved[portBytes - 4 + i] << (8 * i);
+      if (properties > 0) ++withExtension;
 
       if (roundTripped) continue; // one full round trip is enough
       roundTripped = true;

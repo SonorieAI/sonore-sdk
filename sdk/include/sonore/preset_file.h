@@ -92,15 +92,21 @@ constexpr uint64_t kMaxVstPresetBytes = 256ull * 1024ull * 1024ull;
  * that is the only thing in the file that says what it is for: a host
  * opening it has no other way to know, and applying a preset for the wrong
  * plugin is how a delay ends up with a filter's numbers in it.
+ *
+ * `controllerState` is what the plugin keeps for its editor alone, and is a
+ * chunk of its own, left out when it is empty.
  */
 inline bool writeVstPreset(const char* path, const std::string& classId,
-                           const std::vector<uint8_t>& componentState) {
+                           const std::vector<uint8_t>& componentState,
+                           const std::vector<uint8_t>& controllerState = {}) {
   if (!path || classId.size() != 32) return false;
   using namespace presetfile;
-  // The header, the list and its one entry around the state. Said now, while
+  // The header, the list and its entries around the state. Said now, while
   // the sound is still there: the file was written, and refused when opened.
-  constexpr uint64_t kAround = 48 + 28;
-  if ((uint64_t) componentState.size() > kMaxVstPresetBytes - kAround) return false;
+  const uint64_t around = 48 + 8 + (controllerState.empty() ? 20 : 40);
+  if ((uint64_t) componentState.size() > kMaxVstPresetBytes - around ||
+      (uint64_t) controllerState.size() > kMaxVstPresetBytes - around - componentState.size())
+    return false;
 
   std::vector<uint8_t> out;
   const char* magic = "VST3";
@@ -115,15 +121,23 @@ inline bool writeVstPreset(const char* path, const std::string& classId,
 
   const uint64_t dataStart = (uint64_t) out.size();
   out.insert(out.end(), componentState.begin(), componentState.end());
+  const uint64_t controllerStart = (uint64_t) out.size();
+  out.insert(out.end(), controllerState.begin(), controllerState.end());
   const uint64_t listOffset = (uint64_t) out.size();
 
   const char* listMagic = "List";
   out.insert(out.end(), listMagic, listMagic + 4);
-  putU32(out, 1); // one entry
+  putU32(out, controllerState.empty() ? 1 : 2); // entries
   const char* compId = "Comp";
   out.insert(out.end(), compId, compId + 4);
   putU64(out, dataStart);
   putU64(out, (uint64_t) componentState.size());
+  if (!controllerState.empty()) {
+    const char* contId = "Cont";
+    out.insert(out.end(), contId, contId + 4);
+    putU64(out, controllerStart);
+    putU64(out, (uint64_t) controllerState.size());
+  }
 
   for (int i = 0; i < 8; ++i) out[listOffsetAt + (size_t) i] = (uint8_t) ((listOffset >> (i * 8)) & 0xff);
 

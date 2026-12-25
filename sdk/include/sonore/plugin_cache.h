@@ -745,8 +745,14 @@ inline bool savePresetFile(const HostedPlugin& plugin, const PluginDescription& 
   std::vector<uint8_t> state;
   if (!plugin.saveState(state) || state.empty()) return false;
 
-  if (description.format == "VST3" && description.id.size() == 32)
-    return writeVstPreset(path, description.id, state);
+  if (description.format == "VST3" && description.id.size() == 32) {
+    // The controller's state is a chunk of its own there. This host's blob
+    // holds the two in a frame of its own, which no other host can read, and
+    // that was what the file had for the component's.
+    std::vector<uint8_t> component, controller;
+    detail::splitVst3State(state.data(), state.size(), component, controller);
+    return writeVstPreset(path, description.id, component, controller);
+  }
 
   return ::sonore::pathio::writeWhole(path, state.data(), state.size());
 }
@@ -767,7 +773,9 @@ inline bool loadPresetFile(HostedPlugin& plugin, const PluginDescription& descri
     Vst3PresetFile preset;
     if (!readVstPreset(path, &preset)) return false;
     if (!description.id.empty() && preset.classId != description.id) return false;
-    return plugin.loadState(preset.componentState.data(), preset.componentState.size());
+    std::vector<uint8_t> state;
+    detail::joinVst3State(std::move(preset.componentState), preset.controllerState, state);
+    return plugin.loadState(state.data(), state.size());
   }
 
   std::FILE* file = ::sonore::pathio::open(path, "rb");

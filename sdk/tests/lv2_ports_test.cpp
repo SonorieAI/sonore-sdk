@@ -926,6 +926,9 @@ static void checkStateAcrossVersions(const std::string& fixtureBundle) {
       if (plugin.parameter(i).name == name) return plugin.parameterValue(i);
     return -1.0;
   };
+  check(first->parameter(0).symbol == "gain" && first->parameter(0).id == 0 &&
+            second->parameter(2).symbol == "gain" && second->parameter(2).id == 2,
+        "a control's symbol is the same in both, where its id is not");
   first->setParameterValue(0, 7.0);
   first->setParameterValue(1, 8.0);
   std::vector<uint8_t> blob;

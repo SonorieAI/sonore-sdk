@@ -9,6 +9,8 @@
 
 #include <sonore/host.h>
 #include <sonore/path_io.h>
+#include <sonore/plugin_cache.h>
+#include <sonore/preset_file.h>
 
 #include <algorithm>
 #include <atomic>
@@ -343,14 +345,16 @@ int main(int argc, char** argv) {
             "and a choice cannot be left between two of them");
       // A session that was cut short, at whatever byte.
       std::vector<uint8_t> state;
-      check(plugin->setParameterValue(0, 0.5) && plugin->saveState(state) && state.size() == 16 &&
-                plugin->setParameterValue(0, 0.25) && plugin->setParameterValue(1, 1.0),
+      check(plugin->setParameterValue(0, 0.5) && plugin->saveState(state) && state.size() > 20 &&
+                std::memcmp(state.data() + 16, "SYMB", 4) == 0 && plugin->setParameterValue(0, 0.25) && plugin->setParameterValue(1, 1.0),
             "its settings are saved");
       const auto untouched = [&] {
         return plugin->parameterValue(0) == 0.25 && plugin->parameterValue(1) == 1.0;
       };
       bool refused = true;
       for (size_t length = 0; length < 12; ++length)
+        refused = refused && !plugin->loadState(state.data(), length) && untouched();
+      for (size_t length = 20; length < state.size(); ++length) // in the names of its controls
         refused = refused && !plugin->loadState(state.data(), length) && untouched();
       std::vector<uint8_t> broken = state;
       broken[12] = 1; // promises more, and ends
@@ -556,6 +560,28 @@ int main(int argc, char** argv) {
       for (size_t length = head; length < head + 30; ++length)
         refused = refused && !plugin->loadState(state.data(), length);
       check(refused, "and one that is cut short does not");
+
+      // A preset file holds the two as every host writes them: each in a chunk
+      // of its own, as the plugin gave it, and nothing of this host's.
+      const std::string path = "host_stranger.vstpreset";
+      check(sonore::host::savePresetFile(*plugin, description, path.c_str()), "it saves as a .vstpreset");
+      sonore::Vst3PresetFile file;
+      check(sonore::readVstPreset(path.c_str(), &file) && file.componentState.size() == 13 &&
+                file.componentState[0] == 9 && file.controllerState == std::vector<uint8_t>{'q'},
+            "...in which any other host finds both states");
+      std::vector<uint8_t> component(state.begin() + (std::ptrdiff_t) head + 8,
+                                     state.begin() + (std::ptrdiff_t) head + 8 + 13);
+      check(sonore::writeVstPreset(path.c_str(), description.id, component, {'z'}) &&
+                sonore::host::loadPresetFile(*plugin, description, path.c_str()) && count("stranger_page") == 'z',
+            "a file from another host is loaded with its editor's state");
+      check(sonore::writeVstPreset(path.c_str(), description.id, component) &&
+                sonore::host::loadPresetFile(*plugin, description, path.c_str()) && count("stranger_page") == 'z',
+            "...and one that has none leaves the editor's alone");
+      state.back() = 'o'; // the whole blob as the component's, as this host wrote it
+      check(sonore::writeVstPreset(path.c_str(), description.id, state) &&
+                sonore::host::loadPresetFile(*plugin, description, path.c_str()) && count("stranger_page") == 'o',
+            "...and one this host wrote before it knew better still loads");
+      std::remove(path.c_str());
     }
 
     plugin.reset();
