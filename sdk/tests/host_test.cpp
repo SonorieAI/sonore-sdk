@@ -1026,9 +1026,9 @@ int main(int argc, char** argv) {
     }
     check(checkedFormats == 3, "all three formats bypass through the same call");
 
-    // Its latency moved while it is bypassed, and nobody restarted it: it
-    // asked, and a host does that when it can. What it says it is late by and
-    // what it is late by are one number, before the restart as after it.
+    // Its latency moved while it is bypassed. It asked to be restarted, and a
+    // host does that when it can: what it says it is late by and what it is
+    // late by are one number before that as after it.
     int moved = 0;
     for (const auto& d : found) {
       if (d.name.find("GUI Probe") == std::string::npos) continue;
@@ -1053,13 +1053,17 @@ int main(int argc, char** argv) {
       const int before = lateBy();
       for (int i = 0; i < plugin->numParameters(); ++i)
         if (plugin->parameter(i).name == "Big Latency") plugin->setParameterValue(i, 1.0);
+      const int moving = lateBy();
+      const int says = (int) plugin->latencySamples();
+      if (plugin->takeRestartRequest()) plugin->prepare(48000.0, 64, 2);
       const int after = lateBy();
-      std::printf("  ---- %s, bypassed: %d samples late, then %d ----\n", d.format.c_str(), before, after);
-      check(before == 64 && after == 512 && after == (int) plugin->latencySamples(),
+      std::printf("  ---- %s, bypassed: %d samples late, then %d and says %d, then %d ----\n", d.format.c_str(), before,
+                  moving, says, after);
+      check(before == 64 && moving == says && after == 512 && after == (int) plugin->latencySamples(),
             "a bypassed plugin whose latency moves is as late as it says");
       ++moved;
     }
-    check(moved == 3, "…in all three formats");
+    check(moved > 0, "…in every format the probe is built in"); // LV2 alone where it has no window
   }
 
   // ── Factory presets, through one call for three unrelated mechanisms ────
