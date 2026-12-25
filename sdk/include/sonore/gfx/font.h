@@ -530,6 +530,10 @@ public:
       return lines;
     }
     const std::vector<LineBreak> breaks = findLineBreaks(text.data(), n);
+    // From each position, the first break at or after it. Looked for again on
+    // every line a long word fills, it made a megabyte of base64 quadratic.
+    std::vector<size_t> nextBreak(n + 1, n);
+    for (size_t i = n; i-- > 0;) nextBreak[i] = breaks[i] == LineBreak::None ? nextBreak[i + 1] : i;
     auto piece = [&](size_t from, size_t to) { return utf8.substr(at[from], at[to] - at[from]); };
     // A line ends before its trailing spaces and hard breaks.
     auto trimmed = [&](size_t from, size_t to) {
@@ -602,7 +606,8 @@ public:
     Measure wordMeasure{&word, 0, {}};
     size_t wordFrom = 0, wordTo = 0;
     for (size_t b = 1; b <= n; ++b) {
-      if (breaks[b] == LineBreak::None) continue;
+      b = nextBreak[b];
+      if (breaks[b] == LineBreak::None) break;
       const size_t end = trimmed(start, b);
       if (fits(all, start, end)) {
         fitting.push_back(b);

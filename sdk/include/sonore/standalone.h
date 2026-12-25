@@ -1002,7 +1002,15 @@ inline int verify(App& app) {
   // the only place its output exists. Set up before the render, not after:
   // there is nowhere to recover the notes from once the blocks are gone.
   app.verifying = true;
-  const char* kMidiPath = "sonore-verify.mid";
+  // Named for this process: a build that verifies several plugins at once in
+  // one folder had each reading what another was half way through writing.
+#if defined(_WIN32)
+  const std::string mine = "sonore-verify-" + std::to_string((long) _getpid());
+#else
+  const std::string mine = "sonore-verify-" + std::to_string((long) getpid());
+#endif
+  const std::string midiPath = mine + ".mid", inputPath = mine + "-input.wav", quietPath = mine + "-silence.wav";
+  const char* kMidiPath = midiPath.c_str();
   std::unique_ptr<midiout::FileSink> sink;
   if (kDesc.producesMidi) {
     sink.reset(new midiout::FileSink(kMidiPath));
@@ -1097,7 +1105,7 @@ inline int verify(App& app) {
   // this test writes and reads itself, so there is no fixture to go missing
   // and nothing to believe on faith.
   if (!kDesc.isInstrument) {
-    const char* kInputPath = "sonore-verify-input.wav";
+    const char* kInputPath = inputPath.c_str();
     constexpr uint32_t kFrames = 24000; // half a second at 48k
     {
       std::vector<float> stereo((size_t) kFrames * 2);
@@ -1178,7 +1186,7 @@ inline int verify(App& app) {
       // test tone here and this is what would catch it.
       {
         std::vector<float> quiet((size_t) kFrames * 2, 0.0f);
-        const char* kQuietPath = "sonore-verify-silence.wav";
+        const char* kQuietPath = quietPath.c_str();
         if (sonore::writeWav(kQuietPath, quiet.data(), kFrames, 2, 48000)) {
           std::unique_ptr<App> silentApp(new App); // heap, as above
           silentApp->verifying = true;

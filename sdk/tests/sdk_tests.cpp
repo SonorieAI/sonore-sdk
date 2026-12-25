@@ -17893,6 +17893,19 @@ static void testGfxBidiAndShaping() {
     check(markAlone && familyWhole && flagWhole && field.getText().empty(), msg);
   }
 
+  // -- TextArea: a long text deleted by mistake --
+  {
+    TextArea notes; // no font: one line, so the layout is not the subject
+    const std::string text(1200000, 'x');
+    notes.setText(text);
+    notes.selectAll();
+    KeyPress key;
+    key.keyCode = KeyPress::Delete;
+    notes.keyPressed(key);
+    const bool gone = notes.isEmpty();
+    check(gone && notes.undo() && notes.getText() == text, "1.2 million characters deleted at once come back with undo");
+  }
+
   // -- TextArea: a text field of several lines --
   {
     const Font font(face, 20.0f);
@@ -24053,6 +24066,17 @@ static void testGfxTextWrap() {
     std::vector<std::string> lines = font.wrapText(text, wide + 10.0f);
     check(lines.size() == 1, "text that fits stays on one line");
 
+    {
+      // A long run with nowhere to break, a character a line: where the run
+      // ends was looked for again on every line of it, 80 billion steps.
+      const std::string encoded(400000, 'A');
+      const auto began = std::chrono::steady_clock::now();
+      const size_t rows = font.wrapLines(encoded, 1.0f).size();
+      const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+      char line[120];
+      std::snprintf(line, sizeof(line), "400,000 characters without a break wrap in %.2f s", seconds);
+      check(rows == encoded.size() && seconds < 5.0, line);
+    }
     lines = font.wrapText(text, wide * 0.4f);
     std::snprintf(msg, sizeof(msg), "and at 40%% of its width becomes %d lines",
                   (int) lines.size());

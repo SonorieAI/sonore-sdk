@@ -503,6 +503,10 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 ### Fixed
 
 - Text in a damaged or hostile font no longer freezes the window: the shaper counts the subtables and rules it tries, where it counted lookups alone, and stops. 32 KB of them held up five letters for half a minute. Real fonts shape as before.
+- Text fields: undo brings back a text of over a million characters deleted at once. The step was dropped as too large the moment it was made.
+- A very long run with nowhere to break, a megabyte of base64 say, no longer freezes a `TextArea` it is pasted into: wrapping it took time by the square of its length.
+- A progressive JPEG is read for the 13 refinements its coefficients have bits for, and no more. A 160 KB file asking for 250 took 13 seconds; the picture is kept, with a warning.
+- Standalone apps run with `--verify` in one folder at the same time no longer use each other's files.
 - A letter made of millions of points no longer freezes the window either: a glyph has 65,536 points at most over all its parts, and a colour glyph's layers are bounded together. One letter of a 43 KB file took a quarter of a minute to draw, and in 256 layers minutes. The busiest glyph of 309 fonts has 1,900.
 - An impulse response, a zip entry and a preset there is not the memory for are refused, not thrown. So is a response whose rate is under a 64th of the session's: a file damaged to say 1 Hz asked for gigabytes. `ImpulseResponse` keeps what it had when a load fails.
 - 32-bit Windows, built with Visual Studio: the audio is right. `simd.h`'s vectors were garbled on their way into a function, which that compiler does to a class holding an SSE register, so the FFT returned 1e32 and every convolver, spectrum and oversampler with it. The whole suite passes there now. `Bitmap::pixelAt()` read in a loop gave transparent pixels, the optimiser's doing too.

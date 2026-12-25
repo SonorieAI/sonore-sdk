@@ -364,7 +364,7 @@ size_t nextWordStop(const std::vector<uint32_t>& text, size_t index, Next next) 
  * is one place to call it from and no edit it can miss. Letters typed one
  * after another are one step up to the end of a word, and so are characters
  * deleted one after another. Holds the last few hundred steps, and no more
- * than a few megabytes of them.
+ * than a few megabytes of them, but always the last.
  */
 class TextFieldHistory {
 public:
@@ -401,7 +401,9 @@ public:
     const bool deleted = step.added.empty() && step.removed.size() == 1;
     if (!run_ || undo_.empty() || !joined(undo_.back(), step)) undo_.push_back(std::move(step));
     run_ = typed || deleted;
-    while (undo_.size() > kMostSteps || (held_ > kMostCharacters && !undo_.empty())) {
+    // Never the step just made, however long: a text of a million letters
+    // selected and deleted by mistake could not be brought back.
+    while (undo_.size() > kMostSteps || (held_ > kMostCharacters && undo_.size() > 1)) {
       held_ -= undo_.front().size();
       undo_.pop_front();
     }
