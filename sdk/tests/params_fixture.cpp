@@ -202,6 +202,7 @@ bool stateSave(const clap_plugin_t*, const clap_ostream_t* stream) {
 }
 bool stateLoad(const clap_plugin_t* p, const clap_istream_t*) {
   Fixture* f = self(p);
+  if (std::strcmp(f->variant->descriptor.id, "com.sonorie.test.params.shrinks") != 0) return true;
   f->live = 10;
   const auto* params =
       static_cast<const clap_host_params_t*>(f->host->get_extension(f->host, CLAP_EXT_PARAMS));
@@ -212,7 +213,8 @@ const clap_plugin_state_t kState = {stateSave, stateLoad};
 
 const void* pluginGetExtension(const clap_plugin_t* p, const char* id) {
   if (std::strcmp(id, CLAP_EXT_STATE) == 0 &&
-      std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.shrinks") == 0)
+      (std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.shrinks") == 0 ||
+       std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.small") == 0))
     return &kState;
   return std::strcmp(id, CLAP_EXT_PARAMS) == 0 ? &kParams : nullptr;
 }

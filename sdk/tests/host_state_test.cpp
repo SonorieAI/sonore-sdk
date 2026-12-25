@@ -308,6 +308,50 @@ static void presets(const PluginDescription& d) {
   p->loadState(after.data(), after.size());
   check(undone && alike(turned, kept(d, *p)), n + "a knob undone, to the byte, and done again");
 
+  // The program as a parameter, which a VST3 plugin lists: what is moved after
+  // it stays moved, whenever the plugin's window is told of either, and what
+  // it moves is told, across a restart as well.
+  for (int program = 0; program < p->numParameters(); ++program) {
+    if (d.format != "VST3" || p->parameter(program).name != "Preset") continue;
+    for (int how = 0; how < 5; ++how) {
+      auto q = loadPlugin(d);
+      q->setAutomationRoom(8);
+      q->prepare(48000.0, kBlock, 2);
+      q->setParameterValue(kKnob, odd);
+      std::vector<ParamEdit> edits;
+      if (how != 4) { // there both wait for the same block
+        block(*q);
+        q->drainParameterEdits(edits);
+      }
+      if (how == 4) q->setParameterValue(program, q->parameter(program).maxValue);
+      else q->automate(program, 1.0, 3);
+      if (how == 2) q->automate(kKnob, 0.37, 7);
+      block(*q);
+      if (how == 0) q->automate(kKnob, 0.37, 3);
+      if (how == 1) q->setParameterValue(kKnob, odd);
+      if (how < 2) block(*q);
+      if (how == 3) {
+        q->release();
+        q->prepare(48000.0, kBlock, 2);
+      }
+      edits.clear();
+      q->drainParameterEdits(edits);
+      block(*q);
+      double told = -1.0;
+      for (const auto& e : edits)
+        if (e.index == kKnob && e.kind == ParamEdit::Kind::kValue) told = e.value;
+      const double now = q->parameterValue(kKnob);
+      static const char* const what[] = {"a knob automated after an automated preset stays",
+                                         "and one set after it",
+                                         "and one automated in the same block",
+                                         "a preset automated before a restart is told after it",
+                                         "a preset chosen over a knob just set is that preset"};
+      check(alike(how < 3 ? turned : preset, kept(d, *q)) && std::fabs(now - (how < 3 ? odd : preset[kKnob])) < 1e-3 &&
+                std::fabs(told - now) < 1e-3,
+            n + what[how]);
+    }
+  }
+
   // The same with audio running beside it.
   std::atomic<bool> done{false};
   std::thread audio([&] {

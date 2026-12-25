@@ -870,6 +870,17 @@ struct ParamEdit {
   double value = 0.0;
 };
 
+namespace detail {
+/** The values of parameter `index`, or of all: older than what it was set to. */
+inline void dropValues(std::vector<ParamEdit>& edits, int index = -1) {
+  edits.erase(std::remove_if(edits.begin(), edits.end(),
+                             [index](const ParamEdit& e) {
+                               return e.kind == ParamEdit::Kind::kValue && (index < 0 || e.index == index);
+                             }),
+              edits.end());
+}
+} // namespace detail
+
 /** A setting of a plugin's that is not a parameter: the file a sampler plays,
  *  a line of text, a number no automation lane is meant for. LV2's
  *  patch:writable and patch:readable, which travel as messages and not
@@ -2147,7 +2158,9 @@ public:
     // drains immediately, without processing a block first, learns nothing.
     flushWhileIdle();
     // What the plugin said, in order, collected by whichever thread ran it.
-    size_t added = 0;
+    size_t added = early_.size();
+    out.insert(out.end(), early_.begin(), early_.end());
+    early_.clear();
     ParamEdit edit;
     while (edits_.pop(edit)) {
       out.push_back(edit);
@@ -2235,12 +2248,16 @@ public:
       r->pos += take;
       return (int64_t) take;
     };
+    // What the plugin said of its values until now is not news after it.
+    ParamEdit said;
+    while (edits_.pop(said)) early_.push_back(said);
     if (!ext->load(plugin_, &stream)) {
       presetAt_ = presetWas;
       userPreset_ = userPresetWas;
       return false;
     }
     pending_.clear(); // set before this, and it would land on top of it
+    detail::dropValues(early_);
     return true;
   }
 
@@ -2471,6 +2488,7 @@ private:
    *  process(), the main thread in an idle flush -- and emptied on the main
    *  thread by drainParameterEdits(). A vector shared that way was a race. */
   MpscQueue<ParamEdit, kMaxEdits> edits_;
+  std::vector<ParamEdit> early_; ///< Out of edits_ before their time: see loadState().
   bool valuesStale_ = false;
   /** [main-thread] The track it is on, once the caller has said. */
   TrackInfo track_;
@@ -4891,6 +4909,7 @@ public:
   bool prepare(double sampleRate, uint32_t maxBlockSize, uint32_t numChannels = 2) override {
     if (!processor_ || !component_) return false;
     if (active_) release();
+    tellController(early_); // what the last block left: its boxes are made anew below
     // Before anything is laid out for the parameters, and while nothing runs
     // that reads them.
     if (handler_.infoStale.load(std::memory_order_acquire)) refreshParameterInfo();
@@ -4959,6 +4978,7 @@ public:
     for (const Span& span : spans_)
       held_.push_back(controller_->lpVtbl->getParamNormalized(controller_, (Steinberg_Vst_ParamID) span.id));
     heard_.reset(spans_.empty() ? nullptr : new Mailbox[spans_.size()]);
+    given_.reset(spans_.empty() ? nullptr : new Mailbox[spans_.size()]);
     heardCount_ = spans_.size();
     queues_.reserve(params_.size() + kMaxQueuedParams + (size_t) MidiBuffer::kMaxEvents + movesRoom_);
     if (midiMapping_) {
@@ -5074,6 +5094,17 @@ public:
     double norm = value == value ? controller_->lpVtbl->plainParamToNormalized(controller_, id, value) : value;
     if (!(norm == norm)) return false; // a NaN is no value
     norm = norm < 0.0 ? 0.0 : (norm > 1.0 ? 1.0 : norm);
+    // The controller hears what has played before what is set now: a program
+    // told to it later would take this with it. The program itself is a
+    // preset, before which what was set is heard, as in loadPreset().
+    const bool program = hasProgramParam_ && id == programParam_;
+    double waiting = 0.0;
+    bool before = false;
+    for (size_t i = 0; program && i < params_.size() && !before; ++i)
+      before = i != (size_t) index && pending_.peek(i, waiting);
+    if (before) settle();
+    if (heardAny_.load(std::memory_order_acquire) || outAny_.load(std::memory_order_acquire)) tellController(early_);
+    detail::dropValues(early_, program ? -1 : index);
     // The PROCESSOR is told at its next block -- writing into a plugin that is
     // processing is the race the event list exists to avoid -- and the
     // controller immediately, so a read-back is coherent.
@@ -5279,28 +5310,7 @@ public:
     // full queue refused: a meter reporting every block filled it between
     // two drains, and anything else the DSP moved in that time was lost --
     // the editor and the caller kept the old value for good.
-    // What automate() moved, which the caller knows of: for the controller
-    // alone, and before anything the plugin made of it.
-    if (heardAny_.exchange(false, std::memory_order_acq_rel) && controller_) {
-      bool left = false;
-      double value = 0.0;
-      for (size_t i = 0; i < heardCount_; ++i)
-        if (takeFrom(heard_[i], i, value, left)) controller_->lpVtbl->setParamNormalized(controller_, spans_[i].id, value);
-      if (left) heardAny_.store(true, std::memory_order_release);
-    }
-    if (outAny_.exchange(false, std::memory_order_acq_rel) && controller_) {
-      bool left = false;
-      double value = 0.0;
-      for (size_t i = 0; i < outBoxCount_; ++i) {
-        if (!takeFrom(outBoxes_[i], i, value, left)) continue;
-        const auto id = (Steinberg_Vst_ParamID) params_[i].id;
-        controller_->lpVtbl->setParamNormalized(controller_, id, value);
-        if (params_[i].readOnly) continue;
-        out.push_back({ParamEdit::Kind::kValue, (int) i,
-                       controller_->lpVtbl->normalizedParamToPlain(controller_, id, value)});
-      }
-      if (left) outAny_.store(true, std::memory_order_release);
-    }
+    tellController(out);
     // The ones the host does not list -- hidden parameters, the controller's
     // business only -- by queue.
     QueuedParam change;
@@ -5341,7 +5351,7 @@ public:
     // What was set before it first: in the same block as the program, a knob
     // turned before it was heard after it, and was not where the preset has it.
     settle();
-    drainParameterEdits(early_);
+    tellController(early_);
     const double norm = (std::min)((double) index / presetSteps(), 1.0);
     const Steinberg_Vst_ParamID id = programParam_;
     if (!postToProcessor(id, norm)) return false;
@@ -5440,9 +5450,11 @@ private:
   struct Mailbox {
     std::atomic<double> value{0.0};
     std::atomic<uint32_t> load{0}; ///< loads_ as its block began.
+    std::atomic<uint64_t> turn{0}; ///< Which block, by blockTurn_.
     std::atomic<bool> dirty{false};
-    void put(double v, uint32_t loads) {
+    void put(double v, uint32_t loads, uint64_t at) {
       value.store(v, std::memory_order_relaxed);
+      turn.store(at, std::memory_order_relaxed);
       load.store(loads, std::memory_order_relaxed);
       dirty.store(true, std::memory_order_release);
     }
@@ -5463,9 +5475,18 @@ private:
     value = box.value.load(std::memory_order_acquire);
     return box.load.load(std::memory_order_relaxed) == loads_.load(std::memory_order_acquire);
   }
-  /** What a preset would have been overwritten by, heard before it instead:
-   *  the next drainParameterEdits() begins with it. */
+  /** Edits heard before their time, by what must not be overwritten by them:
+   *  the next drainParameterEdits() begins with these. */
   std::vector<ParamEdit> early_;
+  /** What a block left for the controller, on its way there. */
+  struct Told {
+    uint64_t order; ///< The block; in it the program, what was set, what was automated, what the plugin made.
+    size_t index;
+    double value;
+    bool made; ///< By the plugin: news to the caller.
+  };
+  std::vector<Told> told_;
+  void tellController(std::vector<ParamEdit>& out);
   /** The other direction: the newest value the processor reported for each
    *  listed parameter, until drainParameterEdits() takes it. */
   std::unique_ptr<Mailbox[]> outBoxes_;
@@ -5477,6 +5498,9 @@ private:
   std::vector<double> held_;
   std::unique_ptr<Mailbox[]> heard_;
   size_t heardCount_ = 0;
+  /** What setParameterValue() last had delivered, and in which block: see
+   *  tellController(). As many as heard_, never `dirty`. */
+  std::unique_ptr<Mailbox[]> given_;
   std::atomic<bool> heardAny_{false}, heldStale_{false};
   void addMoves(uint32_t frames);
   size_t outBoxCount_ = 0;
@@ -5538,6 +5562,7 @@ private:
    *  would land on top of what was loaded. */
   std::atomic<uint32_t> loads_{0};
   uint32_t blockLoads_ = 0; ///< As the block under way began.
+  uint64_t blockTurn_ = 0;  ///< Counts them.
   void settle();
 
   PluginDescription desc_;
@@ -6019,6 +6044,7 @@ inline void Vst3Plugin::takeHostChanges() {
   queuedAny_.store(false, std::memory_order_relaxed); // and then the queue: a later one says so again
   QueuedParam q;
   const uint32_t loads = blockLoads_ = loads_.load(std::memory_order_acquire);
+  ++blockTurn_;
   while (queues_.size() < kMaxQueuedParams && queued_.pop(q))
     if (q.load == loads) deliver(q.id, q.value);
   if (heldStale_.exchange(false, std::memory_order_acquire))
@@ -6027,9 +6053,67 @@ inline void Vst3Plugin::takeHostChanges() {
     deliver((Steinberg_Vst_ParamID) params_[i].id, value);
     if (i < held_.size()) held_[i] = value;
     // Newer than what an earlier block left for the controller, which has it.
-    if (i < heardCount_) heard_[i].dirty.store(false, std::memory_order_relaxed);
+    if (i < heardCount_) {
+      heard_[i].dirty.store(false, std::memory_order_relaxed);
+      given_[i].value.store(value, std::memory_order_relaxed);
+      given_[i].load.store(loads, std::memory_order_relaxed);
+      given_[i].turn.store(blockTurn_, std::memory_order_release);
+    }
     if (i < outBoxCount_) outBoxes_[i].dirty.store(false, std::memory_order_relaxed);
   });
+}
+
+/**
+ * [main-thread] The controller is told what the blocks left for it: what
+ * automate() moved, which the caller knows of, and what the plugin made of it
+ * or by itself, which goes to `out` as well.
+ *
+ * In the order it was played. A program sets every parameter, so one told
+ * after a knob moved since put the knob back where the preset has it, and in
+ * a plugin of one component that is what it then played with. What was set in
+ * the program's block or later is told again after it, for the same reason.
+ */
+inline void Vst3Plugin::tellController(std::vector<ParamEdit>& out) {
+  if (!controller_) return;
+  const bool heard = heardAny_.exchange(false, std::memory_order_acq_rel);
+  const bool made = outAny_.exchange(false, std::memory_order_acq_rel);
+  if (!heard && !made) return;
+  told_.clear();
+  const auto isProgram = [this](size_t i) {
+    return hasProgramParam_ && (Steinberg_Vst_ParamID) params_[i].id == programParam_;
+  };
+  uint64_t program = 0; // its block; there is no block 0
+  bool heardLeft = false, madeLeft = false;
+  double value = 0.0;
+  for (size_t i = 0; heard && i < heardCount_; ++i)
+    if (takeFrom(heard_[i], i, value, heardLeft)) {
+      const uint64_t turn = heard_[i].turn.load(std::memory_order_relaxed);
+      if (isProgram(i)) program = turn;
+      told_.push_back({turn * 4 + (isProgram(i) ? 0u : 2u), i, value, false});
+    }
+  for (size_t i = 0; made && i < outBoxCount_; ++i)
+    if (takeFrom(outBoxes_[i], i, value, madeLeft))
+      told_.push_back({outBoxes_[i].turn.load(std::memory_order_relaxed) * 4 + 3u, i, value, true});
+  if (heardLeft) heardAny_.store(true, std::memory_order_release);
+  if (madeLeft) outAny_.store(true, std::memory_order_release);
+  const uint32_t loads = loads_.load(std::memory_order_acquire);
+  for (size_t i = 0; program > 0 && i < heardCount_; ++i) {
+    const uint64_t turn = given_[i].turn.load(std::memory_order_acquire);
+    if (turn >= program && !isProgram(i) && given_[i].load.load(std::memory_order_relaxed) == loads)
+      told_.push_back({turn * 4 + 1u, i, given_[i].value.load(std::memory_order_relaxed), false});
+  }
+  std::stable_sort(told_.begin(), told_.end(), [](const Told& a, const Told& b) { return a.order < b.order; });
+  for (const Told& t : told_) {
+    const auto id = (Steinberg_Vst_ParamID) params_[t.index].id;
+    controller_->lpVtbl->setParamNormalized(controller_, id, t.value);
+    if (t.made && !params_[t.index].readOnly)
+      out.push_back({ParamEdit::Kind::kValue, (int) t.index,
+                     controller_->lpVtbl->normalizedParamToPlain(controller_, id, t.value)});
+  }
+  // And what the processor has yet to hear, which is newer than all of it.
+  for (size_t i = 0; program > 0 && i < params_.size(); ++i)
+    if (!isProgram(i) && pending_.peek(i, value))
+      controller_->lpVtbl->setParamNormalized(controller_, (Steinberg_Vst_ParamID) params_[i].id, value);
 }
 
 /** [audio-thread] automate()'s moves as VST3 has them: a queue for each
@@ -6074,7 +6158,11 @@ inline void Vst3Plugin::addMoves(uint32_t frames) {
     queues_[slot].points = movePoints_.data() + first;
     queues_[slot].count = (Steinberg_int32) (movePoints_.size() - first);
     held_[(size_t) index] = held;
-    heard_[(size_t) index].put(held, blockLoads_);
+    heard_[(size_t) index].put(held, blockLoads_, blockTurn_);
+    // Where a preset leaves the others is the plugin's to know.
+    if (hasProgramParam_ && id == programParam_)
+      for (size_t k = 0; k < held_.size(); ++k)
+        if (k != (size_t) index) held_[k] = std::numeric_limits<double>::quiet_NaN();
   }
   heardAny_.store(true, std::memory_order_release);
 }
@@ -6105,7 +6193,7 @@ inline void Vst3Plugin::callProcessor(Steinberg_Vst_ProcessData& data) {
     if (queue.listed >= 0) outSlotOf_[(size_t) queue.listed] = -1; // ready for the next block
     if (queue.points <= 0) continue;
     if (queue.listed >= 0 && (size_t) queue.listed < outBoxCount_) {
-      outBoxes_[(size_t) queue.listed].put(queue.value, blockLoads_);
+      outBoxes_[(size_t) queue.listed].put(queue.value, blockLoads_, blockTurn_);
       if ((size_t) queue.listed < held_.size()) held_[(size_t) queue.listed] = queue.value;
       reported = true;
     } else {
@@ -6473,6 +6561,9 @@ inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
   if (!component_ || (!data && size > 0)) return false;
   std::vector<uint8_t> component, controller;
   const bool framed = detail::splitVst3State(data, size, component, controller);
+  // What the plugin said of its values until now is not news after it.
+  ParamEdit said;
+  while (edits_.pop(said)) early_.push_back(said);
   MemoryStream stream(&component);
   if (component_->lpVtbl->setState(component_, (Steinberg_IBStream*) &stream) !=
       Steinberg_kResultOk)
@@ -6480,6 +6571,7 @@ inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
   // Set before this, and it would land on top of it.
   loads_.fetch_add(1, std::memory_order_acq_rel);
   pending_.clear();
+  detail::dropValues(early_);
   // The controller has its own copy of the values and will keep showing the
   // old ones unless it is told. A host that skips this gets a plugin that
   // SOUNDS restored and LOOKS unchanged.
@@ -9334,6 +9426,7 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
   }
 
   presetAt_ = -1;
+  detail::dropValues(edits_); // what the plugin said of them until now
   if (knowsBypass) setBypassed(bypassed != 0);
   for (size_t i = 0; i < settable_; ++i) {
     const HostedParam& p = params_[i];

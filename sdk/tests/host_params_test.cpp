@@ -97,6 +97,26 @@ int main(int argc, char** argv) {
                 smallNs > 0.0 ? largeNs / smallNs : 0.0);
   check(smallNs > 0.0 && largeNs < 4.0 * smallNs, line);
 
+  // What a plugin reported before a state was loaded is not news after it: an
+  // application that reads the values it loaded and then the reports had the
+  // old ones.
+  {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == "com.sonorie.test.params.small") d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    if (plugin) plugin->prepare(48000.0, 128, 2);
+    std::vector<float> l(128, 0.0f), r(128, 0.0f);
+    float* ch[2] = {l.data(), r.data()};
+    sonore::AudioBlock<float> io(ch, 2, 128);
+    if (plugin) plugin->process(io, nullptr);
+    std::vector<uint8_t> state;
+    std::vector<sonore::host::ParamEdit> edits;
+    const bool loaded = plugin && plugin->saveState(state) && plugin->loadState(state.data(), state.size());
+    if (plugin) plugin->drainParameterEdits(edits);
+    check(loaded && edits.empty(), "what was reported before a state is loaded is not reported after it");
+  }
+
   // A name, a module and a value's text are arrays the plugin fills, and a
   // plugin that copies a string as long as the array -- strncpy does --
   // leaves no terminator. The host read each to the first zero byte: a

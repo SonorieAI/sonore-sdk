@@ -530,6 +530,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A hosted VST3 plugin whose program was automated: a knob moved after it, by automation or by `setParameterValue()`, went back to where the preset has it at the next `drainParameterEdits()`. The plugin's controller is told what played in the order it played, and before a value set since.
+- What a hosted VST3 plugin's last block moved is told to its window, and by `drainParameterEdits()`, across a `prepare()`; it was dropped. Its program set over a knob no block had heard yet is that preset, knob included.
+- `HostedPlugin::drainParameterEdits()` no longer reports, after a `loadState()`, the values a CLAP, VST3 or LV2 plugin said it had before it.
 - A hosted VST3 plugin that was sent a state, or a value, right after `automate()` had moved the same parameter kept what the automation played: `parameterValue()` and the plugin's window had it once `drainParameterEdits()` was called, and a state saved after loading one held it.
 - `HostedPlugin::setEditorSize()` resizes a hosted Audio Unit's window where what is in it follows; it refused every one. An AUv3 that prefers another size gets it, and a view that changes its own size keeps its top left where it was: call `idleEditor()` for an Audio Unit as for the others.
 - A hosted LV2 plugin's window opens again as large as it was closed. `HostedPlugin::setEditorScale()` reaches an LV2 interface, as the `ui:scaleFactor` it is made with: call it before `openEditor()`. It answered false and said nothing.
