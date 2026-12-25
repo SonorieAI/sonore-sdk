@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// text/uri-list into file paths: what a Linux desktop sends when files are
-// dropped on a window.
+// text/uri-list into file paths, and back: what a Linux desktop sends when
+// files are dropped on a window.
 //
 // Its own header, though only the X11 window uses it, because it reads bytes
 // another program wrote and window_x11.h compiles on Linux alone. From here
@@ -99,6 +99,29 @@ inline std::vector<std::string> filePathsFromUriList(const char* data, size_t le
     // No file name holds a NUL. "/etc/passwd%00.wav" ends in .wav to whoever
     // checks it, and at the NUL to whoever opens it.
     if (!hasNul) out.push_back(std::move(decoded));
+  }
+  return out;
+}
+
+/** `paths`, which are absolute, as a text/uri-list. Everything but what RFC
+ *  3986 leaves alone is percent-encoded, byte by byte. */
+inline std::string uriListFromFilePaths(const std::vector<std::string>& paths) {
+  static const char hex[] = "0123456789ABCDEF";
+  std::string out;
+  for (const std::string& path : paths) {
+    out += "file://";
+    for (const char c : path) {
+      const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                         c == '/' || c == '-' || c == '.' || c == '_' || c == '~';
+      if (plain) {
+        out += c;
+      } else {
+        out += '%';
+        out += hex[((unsigned char) c) >> 4];
+        out += hex[((unsigned char) c) & 15];
+      }
+    }
+    out += "\r\n";
   }
   return out;
 }

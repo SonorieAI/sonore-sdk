@@ -2920,8 +2920,7 @@ const MAP = [
    "untouched and keeps WM_DROPFILES as before (making it an STA from inside " +
    "a plugin re-routes UI Automation's calls through a message loop the host " +
    "may not be pumping -- native_window_test's reader caught exactly that). " +
-   "ole32 is loaded at run time, not linked. performExternalDragDropOfText " +
-   "drags text OUT through DoDragDrop. Tested: an internal text drag " +
+   "ole32 is loaded at run time, not linked. Tested: an internal text drag " +
    "delivers enter (with position), moves, exit and drop, a refusing target " +
    "is skipped, an item drag is not mistaken for text; a UTF-8 string " +
    "round-trips through OleTextDataObject, CF_HDROP files parse as UTF-8 " +
@@ -2931,10 +2930,25 @@ const MAP = [
    "on Windows.\n" +
    "      macOS: the view registers public.utf8-plain-text beside the file types " +
    "and hands a drag with no files to a TextDragDispatcher -- compiled, " +
-   "never run; dragging text OUT is not implemented there (it needs an " +
-   "NSDraggingSource and the mouse-down NSEvent). X11: the XDND peer does " +
-   "not yet hand text to the dispatcher",
+   "never run. X11: the XDND peer does not yet hand text to the dispatcher. " +
+   "Text dragged OUT is external_drag.h's, below",
    "class TextDragAndDropTarget"],
+  ["gui", "performExternalDragDropOfFiles / performExternalDragDropOfText",
+   "gfx/external_drag.h: a clip onto a track of the host, a loop onto the " +
+   "desktop. Called from a component's mouseDown or mouseDrag; false when no " +
+   "drag began (no button down, or a file that is not there, checked before " +
+   "anything is offered), and a callback says whether it was taken. The " +
+   "component gets one mouseUp, so no gesture is left open. Windows: " +
+   "DoDragDrop with CF_HDROP or text. macOS: an NSDraggingSession going on " +
+   "from the event being handled. X11: XDND version 5 as the SOURCE, spoken " +
+   "by the editor's own window (X11DragSource): the target found through " +
+   "nested windows and XdndProxy, one Position at a time until it is " +
+   "answered, the drop held back until the last answer, Escape, and a target " +
+   "that quits is not waited for. Tested on Windows through OLE's own loop " +
+   "and by reading the data object back; on macOS up to the session, whose " +
+   "items, names, picture, operation and end are checked; on X11 against a " +
+   "second program on a real server, with the pointer the server's own",
+   "performExternalDragDropOfFiles"],
   ["gui", "Relative positioning: MarkerList, RelativeCoordinate, RelativePoint, " +
           "RelativeRectangle, RelativePointPath, RelativeParallelogram, " +
           "RelativeCoordinatePositionerBase",

@@ -16,6 +16,7 @@ int main() {
 }
 #else
 
+#include <sonore/gfx/external_drag.h>
 #include <sonore/gfx/native_editor.h>
 #include <sonore/gfx/text_editor.h>
 #include <sonore/gfx/window_cocoa.h>
@@ -359,6 +360,100 @@ static void testFiles() {
   msg<void>(drag, sel("release"));
 }
 
+/** Drags its files, or its text, out of the window on the first move. */
+struct ClipSource : Component {
+  std::vector<std::string> files;
+  std::string words;
+  int calls = 0, ups = 0;
+  bool began = false, taken = false;
+  void mouseDrag(const MouseEvent&) override {
+    if (began) return;
+    const auto finished = [this](bool t) { ++calls; taken = t; };
+    began = words.empty() ? performExternalDragDropOfFiles(files, finished)
+                          : performExternalDragDropOfText(words, finished);
+  }
+  void mouseUp(const MouseEvent&) override { ++ups; }
+};
+
+// The session itself is caught here. A real one follows the pointer of
+// whoever is at this Mac, and lets go of the files over what they have open.
+static id g_items = nullptr, g_dragSource = nullptr;
+static id caughtSession(id self, SEL, id items, id event, id source) {
+  g_items = msg<id>(items, sel("retain"));
+  g_dragSource = source;
+  return event ? self : nullptr;
+}
+
+static void testDragOut() {
+  std::printf("\n-- files and text dragged out --\n");
+  const std::string one = "/tmp/sonore drag \xe2\x99\xab 1.mid", two = "/tmp/sonore drag 2.wav";
+  for (const std::string& path : {one, two})
+    if (std::FILE* f = std::fopen(path.c_str(), "wb")) std::fclose(f);
+
+  Host host(300.0, 200.0);
+  for (int round = 0; round < 3; ++round) {
+    Component tree;
+    ClipSource source;
+    tree.addChild(&source);
+    source.setBounds({0, 0, 300, 200});
+    if (round == 1) source.words = "h\xc3\xa9llo";
+    else source.files = {one, two};
+    auto peer = std::make_unique<NativeWindowCocoa>();
+    peer->open(host.view, tree, 300, 200);
+    source.setBounds({0, 0, 300, 200});
+    id view = (id) peer->handle();
+    class_replaceMethod(object_getClass(view), sel("beginDraggingSessionWithItems:event:source:"),
+                        (IMP) caughtSession, "@@:@@@");
+    g_items = g_dragSource = nullptr;
+    msg<void>(view, sel("mouseDown:"), host.mouse(1, 50.0, 50.0, 0));
+    msg<void>(view, sel("mouseDragged:"), host.mouse(6, 70.0, 60.0, 0));
+    check(source.began && g_items && g_dragSource, "the drag is handed to the system");
+    if (!g_items) continue;
+    check(source.ups == 1 && peer->router() && !peer->router()->captured(), "the component's own gesture is over, once");
+    const unsigned long count = msg<unsigned long>(g_items, sel("count"));
+    // What a program it is dropped on would read.
+    id board = msg<id>(cls("NSPasteboard"), sel("pasteboardWithUniqueName"));
+    id writers = msg<id>(cls("NSMutableArray"), sel("array"));
+    bool seen = true;
+    for (unsigned long i = 0; i < count; ++i) {
+      id item = msg<id>(g_items, sel("objectAtIndex:"), i);
+      msg<void>(writers, sel("addObject:"), msg<id>(item, sel("item")));
+      const Rect2 frame = rectOf(item, "draggingFrame");
+      seen = seen && frame.size.width == 32.0 && frame.origin.x > 40.0 && frame.origin.x < 80.0 &&
+             msg<id>(item, sel("imageComponents")) != nullptr;
+    }
+    msg<long>(board, sel("clearContents"));
+    msg<BOOL>(board, sel("writeObjects:"), writers);
+    check(seen, "each is under the pointer, with a picture");
+    if (round != 1) {
+      id list = msg<id>(board, sel("propertyListForType:"), text("NSFilenamesPboardType"));
+      const bool both = list && msg<unsigned long>(list, sel("count")) == 2ul;
+      check(both && one == msg<const char*>(msg<id>(list, sel("objectAtIndex:"), 0ul), sel("UTF8String")) &&
+                two == msg<const char*>(msg<id>(list, sel("objectAtIndex:"), 1ul), sel("UTF8String")),
+            "two files by their names, one with a note in it");
+    } else {
+      id words = msg<id>(board, sel("stringForType:"), text("public.utf8-plain-text"));
+      check(words && source.words == msg<const char*>(words, sel("UTF8String")), "text as text");
+    }
+    msg<void>(board, sel("releaseGlobally"));
+    check(msg<unsigned long>(g_dragSource, sel("draggingSession:sourceOperationMaskForDraggingContext:"),
+                             (id) nullptr, 0l) == 1ul,
+          "offered as a copy");
+    if (round == 2) peer->close(); // the editor closed while it was on its way
+    check(source.calls == 0, "nothing is said until it ends");
+    msg<void>(g_dragSource, sel("draggingSession:endedAtPoint:operation:"), (id) nullptr, Point2{900.0, 500.0},
+              round == 1 ? 0ul : 1ul);
+    check(source.calls == 1 && source.taken == (round != 1), "then whether it was taken, once");
+    msg<void>(g_items, sel("release"));
+  }
+  int calls = 0;
+  const auto counted = [&](bool) { ++calls; };
+  check(!performExternalDragDropOfFiles({one}, counted) && !performExternalDragDropOfText("x", counted) && calls == 0,
+        "with no button down there is no drag");
+  std::remove(one.c_str());
+  std::remove(two.c_str());
+}
+
 static void testPopup() {
   std::printf("\n-- a popup --\n");
   id centre = msg<id>(cls("NSNotificationCenter"), sel("defaultCenter"));
@@ -507,6 +602,7 @@ int main() {
   testKeys();
   testClock();
   testFiles();
+  testDragOut();
   testPopup();
   testRetina();
   testClipboard();

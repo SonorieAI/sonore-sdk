@@ -230,6 +230,7 @@ Numerics
 
 ### New
 
+- `gfx/external_drag.h`: files and text dragged out of a plugin, a clip onto a track of the host or a loop onto the desktop. `performExternalDragDropOfFiles()` is new, on Windows, macOS and Linux; `performExternalDragDropOfText()` did it on Windows only, and now says whether the text was taken.
 - Windows: a screen reader, or any other UI Automation client, can operate a native editor and not only read it: press a button, switch a toggle, set a slider, a choice or a field, move the keyboard focus to a control and open its context menu. Each is one edit, made by the control's own code on the window's thread.
 - `MetalContext` (`gfx/metal.h`): Metal over a component in a native editor on macOS. A `MetalRenderer` gets an open encoder each frame on a thread of the context's own, and the component's painting goes on top; with a depth buffer, multisampling, `newLibrary()` and `newTexture()`. On other platforms `attachTo` returns false and says so.
 - `TextEditor` and `TextArea` undo and redo what is typed into them, a word at a time: Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y, `undo()`, `redo()`, `canUndo()` and `canRedo()`. A field nobody has edited since its text was set leaves the keys to the editor or the host, as before.
@@ -498,6 +499,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- On Linux a program that asked an editor for the contents of a drag when there was none was given the clipboard.
 - `HWNDComponent::resizeToFit()` and `NSViewComponent::resizeToFitView()` take the control's own size when they are called straight after it was given. A component with no size yet had already made the control as small as itself.
 - macOS: an `NSViewComponent` in a view given with `setParentView()` is at its place in one that counts from the bottom, as a plain `NSView` does. It was mirrored top to bottom.
 - macOS: `VideoComponent` shows a file's first frame as soon as it loads, and `playPosition()` is right straight after a seek or `stop()`. The picture stayed black until it played.

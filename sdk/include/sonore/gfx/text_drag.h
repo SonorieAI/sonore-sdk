@@ -19,8 +19,8 @@
 //   the text off the drag and hands it to a TextDragDispatcher, which finds the
 //   target the same way and tells it the same things.
 //
-//   Out to another application. performExternalDragDropOfText puts the text
-//   on the platform's drag pasteboard and runs the system's drag.
+//   Out to another application: external_drag.h, for text and for files. The
+//   one-argument performExternalDragDropOfText here is Windows' alone.
 //
 // ── Windows: why OLE now, when files came by WM_DROPFILES ───────────────────
 //
@@ -44,10 +44,9 @@
 // ── macOS ───────────────────────────────────────────────────────────────────
 //
 // The view registers for the string pasteboard type beside the file types and
-// reads public.utf8-plain-text off a drag that has no files. Compiled against
-// the shim, never run. Dragging text OUT on macOS is not implemented: it needs
-// an NSDraggingSource registered at run time and the mouse-down NSEvent that
-// started the gesture, which the component tree does not keep.
+// reads public.utf8-plain-text off a drag that has no files. A drag OUT goes
+// on from the NSEvent that is being handled, which the view notes for
+// external_drag.h while it hands the event to the tree.
 //
 // X11's XDND already negotiates text/plain for the file path; the X11 peer
 // does not yet hand text drops to a dispatcher, and the row says so.
@@ -353,13 +352,12 @@ private:
 };
 
 /**
- * Text, as a data object: CF_UNICODETEXT, and CF_TEXT for the applications
- * that still ask for nothing else. What performExternalDragDropOfText hands
- * DoDragDrop -- and what a test hands the drop target, to read back.
+ * What a drag out carries: a list of formats, each made into a block of
+ * memory when it is asked for.
  */
-class OleTextDataObject : public IDataObject {
+class OleDataObject : public IDataObject {
 public:
-  explicit OleTextDataObject(const std::string& utf8) : wide_(oleWide(utf8)) {}
+  explicit OleDataObject(std::vector<CLIPFORMAT> formats) : formats_(std::move(formats)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;
@@ -381,27 +379,8 @@ public:
   HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_INVALIDARG;
     if (QueryGetData(format) != S_OK) return DV_E_FORMATETC;
-    HGLOBAL global = nullptr;
-    if (format->cfFormat == CF_UNICODETEXT) {
-      const SIZE_T bytes = (wide_.size() + 1) * sizeof(wchar_t);
-      global = GlobalAlloc(GMEM_MOVEABLE, bytes);
-      if (!global) return E_OUTOFMEMORY;
-      if (void* p = GlobalLock(global)) {
-        std::memcpy(p, wide_.c_str(), bytes);
-        GlobalUnlock(global);
-      }
-    } else {
-      const int bytes = WideCharToMultiByte(CP_ACP, 0, wide_.c_str(), (int) wide_.size(), nullptr, 0,
-                                            nullptr, nullptr);
-      global = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T) (bytes > 0 ? bytes : 0) + 1);
-      if (!global) return E_OUTOFMEMORY;
-      if (char* p = (char*) GlobalLock(global)) {
-        if (bytes > 0)
-          WideCharToMultiByte(CP_ACP, 0, wide_.c_str(), (int) wide_.size(), p, bytes, nullptr, nullptr);
-        p[bytes > 0 ? bytes : 0] = 0;
-        GlobalUnlock(global);
-      }
-    }
+    HGLOBAL global = render(format->cfFormat);
+    if (!global) return E_OUTOFMEMORY;
     medium->tymed = TYMED_HGLOBAL;
     medium->hGlobal = global;
     medium->pUnkForRelease = nullptr;
@@ -410,7 +389,9 @@ public:
   HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* format) override {
     if (!format) return E_INVALIDARG;
-    if (format->cfFormat != CF_UNICODETEXT && format->cfFormat != CF_TEXT) return DV_E_FORMATETC;
+    bool offered = false;
+    for (const CLIPFORMAT f : formats_) offered = offered || f == format->cfFormat;
+    if (!offered) return DV_E_FORMATETC;
     if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
     if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
     return S_OK;
@@ -427,8 +408,8 @@ public:
       return E_NOTIMPL;
     }
     std::vector<FORMATETC> formats;
-    formats.push_back({CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
-    formats.push_back({CF_TEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+    for (const CLIPFORMAT f : formats_)
+      formats.push_back({f, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
     *out = new OleFormatEnumerator(formats, 0);
     return S_OK;
   }
@@ -440,10 +421,53 @@ public:
     return OLE_E_ADVISENOTSUPPORTED;
   }
 
+protected:
+  virtual ~OleDataObject() = default;
+  /** `format`'s bytes, one of those given to the constructor, or null. */
+  virtual HGLOBAL render(CLIPFORMAT format) = 0;
+
 private:
-  virtual ~OleTextDataObject() = default;
-  std::wstring wide_;
+  std::vector<CLIPFORMAT> formats_;
   LONG refs_ = 1;
+};
+
+/**
+ * Text, as a data object: CF_UNICODETEXT, and CF_TEXT for the applications
+ * that still ask for nothing else. What performExternalDragDropOfText hands
+ * DoDragDrop -- and what a test hands the drop target, to read back.
+ */
+class OleTextDataObject : public OleDataObject {
+public:
+  explicit OleTextDataObject(const std::string& utf8)
+      : OleDataObject({CF_UNICODETEXT, CF_TEXT}), wide_(oleWide(utf8)) {}
+
+protected:
+  HGLOBAL render(CLIPFORMAT format) override {
+    if (format == CF_UNICODETEXT) {
+      const SIZE_T bytes = (wide_.size() + 1) * sizeof(wchar_t);
+      HGLOBAL global = GlobalAlloc(GMEM_MOVEABLE, bytes);
+      if (!global) return nullptr;
+      if (void* p = GlobalLock(global)) {
+        std::memcpy(p, wide_.c_str(), bytes);
+        GlobalUnlock(global);
+      }
+      return global;
+    }
+    const int bytes = WideCharToMultiByte(CP_ACP, 0, wide_.c_str(), (int) wide_.size(), nullptr, 0,
+                                          nullptr, nullptr);
+    HGLOBAL global = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T) (bytes > 0 ? bytes : 0) + 1);
+    if (!global) return nullptr;
+    if (char* p = (char*) GlobalLock(global)) {
+      if (bytes > 0)
+        WideCharToMultiByte(CP_ACP, 0, wide_.c_str(), (int) wide_.size(), p, bytes, nullptr, nullptr);
+      p[bytes > 0 ? bytes : 0] = 0;
+      GlobalUnlock(global);
+    }
+    return global;
+  }
+
+private:
+  std::wstring wide_;
 };
 
 /** The source half of DoDragDrop: Escape cancels, releasing the button drops. */
@@ -673,7 +697,8 @@ inline void revokeOleDropTarget(HWND hwnd, OleDropTarget*& target, bool& oleInit
  *
  * Call from a component's mouseDrag once it has decided the gesture is a text
  * drag. Runs the system's drag loop and returns when it ends: true if
- * something took the text. Windows only; elsewhere it returns false.
+ * something took the text. Windows only; elsewhere it returns false: see
+ * external_drag.h.
  */
 inline bool performExternalDragDropOfText(const std::string& text) {
   const detail::Ole32Api& api = detail::ole32();
@@ -706,6 +731,28 @@ inline bool performExternalDragDropOfText(const std::string& text) {
 #if defined(__APPLE__) || defined(SONORE_APPLE_SYNTAX_CHECK)
 
 namespace detail {
+
+/** The mouse event the view is handing to the tree, and nothing between
+ *  events: what a drag out of the editor goes on from (external_drag.h). */
+struct CocoaMouse {
+  id view = nullptr;
+  id event = nullptr;
+  /** Tells the tree the gesture is over, as nothing else will. */
+  void (*endGesture)(id view) = nullptr;
+};
+inline CocoaMouse& cocoaMouse() {
+  static CocoaMouse now; // the main thread's alone
+  return now;
+}
+struct ScopedCocoaMouse {
+  ScopedCocoaMouse(id view, id event, void (*endGesture)(id)) : before(cocoaMouse()) {
+    cocoaMouse() = CocoaMouse{view, event, endGesture};
+  }
+  ~ScopedCocoaMouse() { cocoaMouse() = before; }
+  ScopedCocoaMouse(const ScopedCocoaMouse&) = delete;
+  ScopedCocoaMouse& operator=(const ScopedCocoaMouse&) = delete;
+  CocoaMouse before;
+};
 
 /** The plain text on a drag's pasteboard, if it carries any:
  *  NSPasteboardTypeString, whose value is public.utf8-plain-text. */

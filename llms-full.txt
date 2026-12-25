@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 293 headers, 867 public types.
+not have. 294 headers, 868 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -846,6 +846,14 @@ Blur, drop shadows, rectangle fitting, and the named colours
 
 Blur, DropShadow, RectanglePlacement
 
+### external_drag.h
+
+Dragging files and text OUT of the editor: a MIDI clip onto a track of the
+
+`sdk/include/sonore/gfx/external_drag.h`
+
+(no public types)
+
 ### file_browser.h
 
 Choosing a file from inside the editor
@@ -1384,7 +1392,7 @@ ReaderRequest, ValueSide, RangeSide, ElementProvider, RootProvider
 
 ### uri_list.h
 
-text/uri-list into file paths: what a Linux desktop sends when files are
+text/uri-list into file paths, and back: what a Linux desktop sends when
 
 `sdk/include/sonore/gfx/uri_list.h`
 
@@ -1484,7 +1492,7 @@ The X11 window, so the native UI is not a Windows-only thing
 
 `sdk/include/sonore/gfx/window_x11.h`
 
-XlibApi, ErrorTrap, XdndAtoms, NativeWindowX11
+XlibApi, ErrorTrap, XdndAtoms, X11DragSource, NativeWindowX11
 
 ### granular.h
 

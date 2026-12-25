@@ -15,6 +15,7 @@
 // It skips loudly rather than failing where there is no display. A machine with
 // no X server is a legitimate place to build a plugin, and a test that failed
 // there would fail on every headless runner and teach people to ignore it.
+#include <sonore/gfx/external_drag.h>
 #include <sonore/gfx/native_editor.h>
 #include <sonore/gfx/popup.h>
 #include <sonore/gfx/text_editor.h>
@@ -36,6 +37,7 @@ int main() {
 }
 #else
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <poll.h>
 #include <unistd.h>
@@ -358,6 +360,329 @@ static void testPopupTakesTheMouse(::Display* poster) {
   XUngrabPointer(poster, CurrentTime);
   XDestroyWindow(poster, pressed);
   XSync(poster, 0);
+}
+
+// ── A drag that begins in the window ─────────────────────────────────────────
+
+/** Something to drag: files, or text. */
+struct DragClip : Component {
+  std::vector<std::string> files;
+  std::string text;
+  int calls = 0, ups = 0;
+  bool began = false, taken = false;
+  std::function<void()> onFinished;
+
+  void forget() {
+    calls = ups = 0;
+    began = taken = false;
+  }
+  void mouseDrag(const MouseEvent&) override {
+    if (calls > 0 || began) return;
+    const auto finished = [this](bool t) {
+      ++calls;
+      taken = t;
+      if (onFinished) onFinished();
+    };
+    began = text.empty() ? performExternalDragDropOfFiles(files, finished)
+                         : performExternalDragDropOfText(text, finished);
+  }
+  void mouseUp(const MouseEvent&) override { ++ups; }
+};
+
+/** The program it is dropped on, on a connection of its own. `proxied`: one
+ *  whose window has another answer for it, as some desktops do. */
+struct DropProgram {
+  ::Display* d = XOpenDisplay(nullptr);
+  Window window = 0, proxy = 0, source = 0;
+  bool wants = true, silent = false;
+  std::string type = "text/uri-list";
+  int enters = 0, positions = 0, leaves = 0, drops = 0, unanswered = 0, early = 0, lastX = 0, lastY = 0;
+  std::vector<std::string> offered;
+  std::string got;
+
+  explicit DropProgram(int x, bool proxied = false) {
+    XSetWindowAttributes a{};
+    a.override_redirect = 1;
+    window = XCreateWindow(d, DefaultRootWindow(d), x, 300, 100, 100, 0, 0 /*CopyFromParent*/, InputOutput,
+                           nullptr /*CopyFromParent*/, CWOverrideRedirect, &a);
+    if (proxied) {
+      proxy = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
+      set(window, "XdndProxy", XA_WINDOW, proxy);
+      set(proxy, "XdndProxy", XA_WINDOW, proxy);
+    }
+    set(proxied ? proxy : window, "XdndAware", XA_ATOM, 5);
+    XMapRaised(d, window);
+    XSync(d, 0);
+  }
+  ~DropProgram() { quit(); }
+  void quit() {
+    if (d) XCloseDisplay(d);
+    d = nullptr;
+  }
+  Atom atom(const char* name) const { return XInternAtom(d, name, 0); }
+  void set(Window w, const char* name, Atom type_, unsigned long value) {
+    XChangeProperty(d, w, atom(name), type_, 32, PropModeReplace, (const unsigned char*) &value, 1);
+  }
+  void say(const char* what, long l1, long l4) {
+    XEvent e{};
+    e.type = ClientMessage;
+    e.xclient.display = d;
+    e.xclient.window = source;
+    e.xclient.message_type = atom(what);
+    e.xclient.format = 32;
+    e.xclient.data.l[0] = (long) window;
+    e.xclient.data.l[1] = l1;
+    // Where Finished says what was done, and Status says it last.
+    e.xclient.data.l[std::strcmp(what, "XdndFinished") == 0 ? 2 : 4] = l4;
+    XSendEvent(d, source, 0, 0, &e);
+  }
+  void answer() {
+    while (d && XPending(d) > 0) {
+      XEvent e;
+      XNextEvent(d, &e);
+      if (e.type == ClientMessage) {
+        const long* l = e.xclient.data.l;
+        const Atom what = e.xclient.message_type;
+        if (e.xclient.window != window) continue;
+        if (what == atom("XdndEnter")) {
+          ++enters;
+          source = (Window) l[0];
+          offered.clear();
+          for (int i = 2; i <= 4; ++i)
+            if (l[i]) {
+              char* name = XGetAtomName(d, (Atom) l[i]);
+              offered.push_back(name);
+              XFree(name);
+            }
+        } else if (what == atom("XdndPosition")) {
+          ++positions;
+          if (unanswered > 0) ++early;
+          lastX = (int) ((unsigned long) l[2] >> 16);
+          lastY = (int) (l[2] & 0xffff);
+          if (silent) ++unanswered;
+          else say("XdndStatus", wants ? 1 : 0, wants ? (long) atom("XdndActionCopy") : 0);
+        } else if (what == atom("XdndLeave")) {
+          ++leaves;
+        } else if (what == atom("XdndDrop")) {
+          ++drops;
+          XConvertSelection(d, atom("XdndSelection"), atom(type.c_str()), atom("GOT"), window, (Time) l[2]);
+        }
+      } else if (e.type == SelectionNotify) {
+        Atom t = 0;
+        int format = 0;
+        unsigned long count = 0, left = 0;
+        unsigned char* data = nullptr;
+        if (e.xselection.property &&
+            XGetWindowProperty(d, window, e.xselection.property, 0, 65536, 1, 0, &t, &format, &count, &left,
+                               &data) == 0 &&
+            data) {
+          got.assign((const char*) data, count);
+          XFree(data);
+        }
+        say("XdndFinished", 1, (long) atom("XdndActionCopy"));
+      }
+    }
+    if (d) XFlush(d);
+  }
+};
+
+/**
+ * The pointer is the server's own once the drag has it: it is warped, and the
+ * server says so to whoever holds it. The press, the first move and the release
+ * are posted, as everywhere here.
+ */
+static void testDragOut(::Display* poster) {
+  std::printf("\n-- files and text dragged out --\n");
+  const std::string one = "/tmp/sonore drag \xE2\x99\xAB 100%.mid", two = "/tmp/sonore drag 2.wav";
+  for (const std::string& path : {one, two})
+    if (std::FILE* f = std::fopen(path.c_str(), "wb")) std::fclose(f);
+
+  Component page;
+  DragClip clip;
+  clip.files = {one, two};
+  clip.setBounds({10.0f, 10.0f, 60.0f, 60.0f});
+  WavTarget into;
+  into.setBounds({100.0f, 0.0f, 100.0f, 100.0f});
+  page.addChild(&clip);
+  page.addChild(&into);
+  std::unique_ptr<NativeWindowX11> window(new NativeWindowX11());
+  check(window->open(nullptr, page, 200, 100), "a window with a clip in it");
+  const Window id = (Window) (uintptr_t) window->handle();
+  XMoveWindow(poster, id, 0, 0);
+  XSync(poster, 0);
+
+  DropProgram* program = nullptr;
+  const auto pump = [&](int rounds = 25) {
+    XSync(poster, 0);
+    for (int i = 0; i < rounds; ++i) {
+      if (window) window->processEvents();
+      if (program) program->answer();
+      usleep(1000);
+    }
+  };
+  const auto begin = [&] {
+    clip.forget();
+    postButton(poster, id, ButtonPress, Button1, 30, 30, 0, CurrentTime);
+    postMotion(poster, id, 40, 40, Button1Mask, CurrentTime);
+    pump();
+  };
+  const auto carry = [&](int x, int y) {
+    XWarpPointer(poster, 0, DefaultRootWindow(poster), 0, 0, 0, 0, x, y);
+    pump();
+  };
+  const auto release = [&](int rounds = 25) {
+    postButton(poster, id, ButtonRelease, Button1, 0, 0, Button1Mask, CurrentTime);
+    pump(rounds);
+  };
+
+  {
+    DropProgram host(300);
+    program = &host;
+    begin();
+    check(clip.began && clip.calls == 0, "a drag begins, and nothing is said until it ends");
+    check(clip.ups == 1, "the component's own gesture is over, once");
+    carry(320, 320);
+    carry(340, 330);
+    check(host.enters == 1 && host.positions >= 2 && host.lastX == 340 && host.lastY == 330,
+          "the program under the pointer is told, and where it is on the desktop");
+    check(host.offered == std::vector<std::string>{"text/uri-list"}, "and what is offered");
+    release();
+    check(host.drops == 1 && host.leaves == 0, "let go, it is dropped there");
+    check(detail::filePathsFromUriList(host.got.data(), host.got.size()) == clip.files,
+          "both files by their whole names, one with a note and a percent sign in it");
+    check(clip.calls == 1 && clip.taken && clip.ups == 1, "and it was taken, said once");
+    program = nullptr;
+  }
+  {
+    DropProgram host(300, true);
+    host.type = "UTF8_STRING";
+    program = &host;
+    clip.text = "C\xE2\x99\xAF minor";
+    begin();
+    carry(320, 320);
+    release();
+    check(host.got == clip.text && clip.taken, "text, to a program that has another window answer for it");
+    check(host.offered.size() == 3 && host.offered[0] == "UTF8_STRING", "offered as text, three ways");
+    clip.text.clear();
+    program = nullptr;
+  }
+  {
+    DropProgram host(300);
+    host.wants = false;
+    program = &host;
+    begin();
+    carry(320, 320);
+    release();
+    check(host.drops == 0 && host.leaves == 1 && clip.calls == 1 && !clip.taken,
+          "one that does not want it is not given it");
+    host.wants = true;
+    begin();
+    carry(320, 320);
+    carry(600, 500);
+    check(host.leaves == 2, "one the pointer has left is told");
+    release();
+    check(clip.calls == 1 && !clip.taken && host.drops == 0, "and over nothing it is not taken");
+
+    begin();
+    carry(320, 320);
+    XEvent key{};
+    key.xkey.type = x11::kKeyPressEvent;
+    key.xkey.window = id;
+    key.xkey.root = DefaultRootWindow(poster);
+    key.xkey.keycode = XKeysymToKeycode(poster, 0xff1b);
+    key.xkey.same_screen = 1;
+    XSendEvent(poster, id, 0, KeyPressMask, &key);
+    pump();
+    check(clip.calls == 1 && !clip.taken && host.leaves == 3, "Escape ends it");
+    release();
+    check(host.drops == 0 && clip.calls == 1, "and the button coming up after that does nothing");
+    program = nullptr;
+  }
+  {
+    DropProgram host(300);
+    host.silent = true;
+    program = &host;
+    begin();
+    carry(320, 320);
+    carry(330, 330);
+    carry(340, 340);
+    check(host.positions == 1 && host.early == 0, "one that has not answered is not asked again");
+    host.say("XdndStatus", 1, (long) host.atom("XdndActionCopy"));
+    host.unanswered = 0;
+    pump();
+    check(host.positions == 2 && host.lastX == 340, "and then only about the last place");
+    release();
+    check(host.drops == 0 && clip.calls == 0, "let go before it answers, the drop waits");
+    host.say("XdndStatus", 1, (long) host.atom("XdndActionCopy"));
+    pump();
+    check(host.drops == 1 && clip.taken, "and follows the answer");
+
+    begin();
+    carry(320, 320);
+    release();
+    host.quit();
+    program = nullptr;
+    pump(2200);
+    check(clip.calls == 1 && !clip.taken, "one that quits without a word is not waited for long");
+  }
+  {
+    into.forget();
+    begin();
+    carry(150, 50);
+    release();
+    check(into.drops == 1 && into.got == clip.files && clip.taken, "into the window it came from");
+  }
+  {
+    clip.forget();
+    postMotion(poster, id, 40, 40, 0, CurrentTime);
+    pump();
+    check(!performExternalDragDropOfFiles(clip.files), "with no button down there is no drag");
+    clip.files = {one, "/tmp/sonore is not here.wav"};
+    begin();
+    check(!clip.began && clip.calls == 0, "nor of a file that is not there");
+    release();
+    clip.files = {one, two};
+  }
+  {
+    // A program that asks for a drag's contents when there is no drag.
+    Clipboard::setText("private");
+    DropProgram host(300);
+    host.type = "UTF8_STRING";
+    program = &host;
+    host.source = id;
+    XConvertSelection(host.d, host.atom("XdndSelection"), host.atom("UTF8_STRING"), host.atom("GOT"), host.window,
+                      CurrentTime);
+    pump();
+    check(host.got.empty(), "with no drag, whoever asks for one is not given the clipboard");
+    program = nullptr;
+  }
+  {
+    DropProgram host(300);
+    program = &host;
+    begin();
+    carry(320, 320);
+    window->close();
+    pump();
+    check(clip.calls == 1 && !clip.taken && host.leaves == 1, "the window closed, the drag is over");
+    program = nullptr;
+  }
+  {
+    check(window->open(nullptr, page, 200, 100), "and opened again");
+    const Window again = (Window) (uintptr_t) window->handle();
+    DropProgram host(300);
+    program = &host;
+    clip.forget();
+    clip.onFinished = [&] { window.reset(); };
+    postButton(poster, again, ButtonPress, Button1, 30, 30, 0, CurrentTime);
+    postMotion(poster, again, 40, 40, Button1Mask, CurrentTime);
+    pump();
+    carry(320, 320);
+    postButton(poster, again, ButtonRelease, Button1, 0, 0, Button1Mask, CurrentTime);
+    pump();
+    check(clip.calls == 1 && clip.taken && !window, "whoever hears that it is over may close the window");
+    program = nullptr;
+  }
+  for (const std::string& path : {one, two}) std::remove(path.c_str());
 }
 
 int main() {
@@ -822,6 +1147,7 @@ int main() {
 
   testClipboardWindows(poster);
   testPopupTakesTheMouse(poster);
+  testDragOut(poster);
 
   // -- Keys, through a real server -------------------------------------------
   //

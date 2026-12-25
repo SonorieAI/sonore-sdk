@@ -88,6 +88,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
@@ -95,7 +96,9 @@
 #include <cstring>
 #include <cwchar>
 #include <functional>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 // X.h defines KeyPress and KeyRelease as event-type CONSTANTS, and this SDK
@@ -126,6 +129,7 @@ constexpr unsigned long kNoneResource = None;
 #include "backing.h"
 #include "component.h"
 #include "displays.h"
+#include "external_drag.h"
 #include "graphics.h"
 #include "vblank.h"
 #include "text_input.h"
@@ -426,7 +430,7 @@ inline const ::XKeyEvent*& currentKeyEvent() {
 struct XdndAtoms {
   ::Atom aware = 0, enter = 0, position = 0, status = 0, drop = 0, leave = 0, finished = 0;
   ::Atom selection = 0, typeList = 0, actionCopy = 0;
-  ::Atom uriList = 0, plainText = 0, property = 0;
+  ::Atom uriList = 0, plainText = 0, plainTextUtf8 = 0, property = 0, proxy = 0;
   /** The CLIPBOARD selection, and the pieces of answering a request for it. */
   ::Atom clipboard = 0, utf8String = 0, targets = 0, clipboardProperty = 0;
 
@@ -445,12 +449,295 @@ struct XdndAtoms {
     actionCopy = get("XdndActionCopy");
     uriList = get("text/uri-list");
     plainText = get("text/plain");
+    plainTextUtf8 = get("text/plain;charset=utf-8");
+    proxy = get("XdndProxy");
     property = get("SonoreXdndDrop");
     clipboard = get("CLIPBOARD");
     utf8String = get("UTF8_STRING");
     targets = get("TARGETS");
     clipboardProperty = get("SonoreClipboard");
   }
+};
+
+/**
+ * The source's half of XDND: a drag that began in one of our windows.
+ *
+ * The button is held by the window it was pressed in, so every move and the
+ * release come to that window wherever the pointer is. Each move finds the
+ * window below it that knows the protocol, says Enter to a new one and
+ * Position to the same one, and hears back whether it would have the drop.
+ * Positions wait for that answer, one at a time, as the specification asks.
+ * What is dragged is served as a selection to whoever wants to read it.
+ *
+ * Every message is to a window of another program's, which may have gone.
+ */
+class X11DragSource {
+public:
+  /** What is offered, the best first. */
+  using Payload = std::vector<std::pair<::Atom, std::string>>;
+
+  X11DragSource(::Display* display, ::Window window, const XdndAtoms& atoms, Payload payload)
+      : display_(display), window_(window), atoms_(atoms), payload_(std::move(payload)) {}
+
+  /** Takes the pointer and the selection. False if somebody else has it. */
+  bool begin(::Time when) {
+    const x11::XlibApi& x = x11::xlib();
+    if (!x.XSetSelectionOwner || !x.XGetSelectionOwner) return false;
+    x.XSetSelectionOwner(display_, atoms_.selection, window_, when);
+    if (x.XGetSelectionOwner(display_, atoms_.selection) != window_) return false;
+    when_ = when;
+    showPointer(when);
+    return true;
+  }
+
+  /** Whether `event` was the drag's. Once it isOver() it wants no more. */
+  bool handle(const ::XEvent& event) {
+    switch (event.type) {
+      case MotionNotify:
+        if (stage_ != Stage::Carried) return false;
+        rootX_ = event.xmotion.x_root;
+        rootY_ = event.xmotion.y_root;
+        when_ = event.xmotion.time;
+        moved();
+        return true;
+      case ButtonPress:
+        return stage_ == Stage::Carried;
+      case ButtonRelease:
+        if (stage_ != Stage::Carried) return false;
+        if (event.xbutton.button != Button1) return true;
+        when_ = event.xbutton.time;
+        releasePointer();
+        stage_ = Stage::LetGo;
+        since_ = Clock::now();
+        letGo();
+        return true;
+      case ClientMessage: {
+        const ::XClientMessageEvent& m = event.xclient;
+        const bool status = m.message_type == atoms_.status, finished = m.message_type == atoms_.finished;
+        if (!status && !finished) return false;
+        if (!over_ || (::Window) m.data.l[0] != over_) return true; // one it has left
+        if (status) heard((m.data.l[1] & 1) != 0);
+        else if (stage_ == Stage::Dropped) end(version_ < 5 || (m.data.l[1] & 1) != 0);
+        return true;
+      }
+      case SelectionRequest:
+        if (event.xselectionrequest.selection != atoms_.selection) return false;
+        serve(event.xselectionrequest);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** A program that never answers is not waited for. */
+  void tick() {
+    const double waited = std::chrono::duration<double>(Clock::now() - since_).count();
+    if (stage_ == Stage::LetGo && waited > 2.0) cancel();
+    // Whoever has read it has it, and only forgot to say so.
+    else if (stage_ == Stage::Dropped && waited > 10.0) end(served_);
+    else if (stage_ == Stage::Carried && asked_ && waited > 1.0) {
+      asked_ = false;
+      if (moreToSay_) sayPosition();
+    }
+  }
+
+  /** Escape, or the window closing. */
+  void cancel() {
+    if (stage_ == Stage::Over) return;
+    if (stage_ == Stage::Dropped) {
+      end(served_);
+      return;
+    }
+    say(atoms_.leave, 0, 0, 0, 0);
+    end(false);
+  }
+
+  bool isCarried() const { return stage_ == Stage::Carried; }
+  bool isOver() const { return stage_ == Stage::Over; }
+  bool wasTaken() const { return taken_; }
+
+private:
+  using Clock = std::chrono::steady_clock;
+  /** With the button down; released, and waiting to hear if it is wanted;
+   *  dropped, and waiting to hear that it was read; and over. */
+  enum class Stage { Carried, LetGo, Dropped, Over };
+
+  void moved() {
+    int version = 0;
+    ::Window to = 0;
+    const ::Window over = findTarget(&to, &version);
+    if (over != over_) {
+      say(atoms_.leave, 0, 0, 0, 0);
+      over_ = over;
+      to_ = to;
+      version_ = version < 5 ? version : 5;
+      asked_ = moreToSay_ = false;
+      setWanted(false);
+      long types[3] = {0, 0, 0};
+      for (size_t i = 0; i < payload_.size() && i < 3; ++i) types[i] = (long) payload_[i].first;
+      say(atoms_.enter, (long) version_ << 24, types[0], types[1], types[2]);
+    }
+    if (over_) sayPosition();
+  }
+
+  void sayPosition() {
+    if (asked_) {
+      moreToSay_ = true;
+      return;
+    }
+    moreToSay_ = false;
+    asked_ = true;
+    since_ = Clock::now();
+    say(atoms_.position, 0, ((long) (rootX_ & 0xffff) << 16) | (long) (rootY_ & 0xffff), (long) when_,
+        (long) atoms_.actionCopy);
+  }
+
+  void heard(bool wanted) {
+    asked_ = false;
+    setWanted(wanted);
+    if (moreToSay_ && stage_ != Stage::Dropped) sayPosition(); // the last place is what counts
+    if (stage_ == Stage::LetGo) letGo();
+  }
+
+  void letGo() {
+    if (asked_) return; // the answer is on its way
+    if (!over_ || !wanted_) {
+      cancel();
+      return;
+    }
+    stage_ = Stage::Dropped;
+    since_ = Clock::now();
+    say(atoms_.drop, 0, (long) when_, 0, 0);
+  }
+
+  void end(bool taken) {
+    releasePointer();
+    taken_ = taken;
+    stage_ = Stage::Over;
+  }
+
+  /** The window under the pointer that takes drops, from the outermost in:
+   *  that is where a program says so, for everything inside it. `to` is
+   *  whoever it has asked to answer for it, or itself. */
+  ::Window findTarget(::Window* to, int* version) {
+    const x11::XlibApi& x = x11::xlib();
+    const x11::ErrorTrap trap(display_);
+    const ::Window root = RootWindow(display_, DefaultScreen(display_));
+    ::Window at = root;
+    for (int depth = 0; depth < 32; ++depth) {
+      int localX = 0, localY = 0;
+      ::Window child = 0;
+      if (!x.XTranslateCoordinates(display_, root, at, rootX_, rootY_, &localX, &localY, &child) || !child)
+        break;
+      at = child;
+      if (takesDrops(at, to, version)) return at;
+    }
+    return takesDrops(root, to, version) ? root : 0; // the desktop's own icons
+  }
+
+  bool takesDrops(::Window window, ::Window* to, int* version) {
+    unsigned long value = 0;
+    *to = window;
+    // A proxy is one only if it says the same of itself: the property outlives
+    // the program that left it.
+    if (readLong(window, atoms_.proxy, &value) && value) {
+      unsigned long self = 0;
+      if (readLong((::Window) value, atoms_.proxy, &self) && self == value) *to = (::Window) value;
+    }
+    if (!readLong(*to, atoms_.aware, &value) || value < 3) return false;
+    *version = (int) value;
+    return true;
+  }
+
+  bool readLong(::Window window, ::Atom property, unsigned long* out) {
+    const x11::XlibApi& x = x11::xlib();
+    ::Atom type = 0;
+    int format = 0;
+    unsigned long count = 0, remaining = 0;
+    unsigned char* data = nullptr;
+    const bool ok = x.XGetWindowProperty(display_, window, property, 0, 1, 0, 0 /*any*/, &type, &format, &count,
+                                         &remaining, &data) == 0 &&
+                    data && format == 32 && count >= 1;
+    if (ok) *out = *(const unsigned long*) data;
+    if (data) x.XFree(data);
+    return ok;
+  }
+
+  void say(::Atom what, long l1, long l2, long l3, long l4) {
+    if (!over_) return;
+    ::XEvent e{};
+    e.type = ClientMessage;
+    e.xclient.display = display_;
+    e.xclient.window = over_;
+    e.xclient.message_type = what;
+    e.xclient.format = 32;
+    const long data[5] = {(long) window_, l1, l2, l3, l4};
+    for (int i = 0; i < 5; ++i) e.xclient.data.l[i] = data[i];
+    const x11::ErrorTrap trap(display_);
+    x11::xlib().XSendEvent(display_, to_, 0, 0, &e);
+  }
+
+  void serve(const ::XSelectionRequestEvent& request) {
+    const x11::XlibApi& x = x11::xlib();
+    ::XEvent reply{};
+    reply.type = SelectionNotify;
+    reply.xselection.display = display_;
+    reply.xselection.requestor = request.requestor;
+    reply.xselection.selection = request.selection;
+    reply.xselection.target = request.target;
+    reply.xselection.time = request.time;
+    reply.xselection.property = 0;
+    const ::Atom property = request.property ? request.property : request.target; // from an old client
+    const x11::ErrorTrap trap(display_);
+    if (request.target == atoms_.targets) {
+      std::vector<::Atom> offered{atoms_.targets};
+      for (const auto& p : payload_) offered.push_back(p.first);
+      x.XChangeProperty(display_, request.requestor, property, 4 /*XA_ATOM*/, 32, 0 /*PropModeReplace*/,
+                        (const unsigned char*) offered.data(), (int) offered.size());
+      reply.xselection.property = property;
+    }
+    for (const auto& p : payload_)
+      if (p.first == request.target) {
+        x.XChangeProperty(display_, request.requestor, property, p.first, 8, 0 /*PropModeReplace*/,
+                          (const unsigned char*) p.second.data(), (int) p.second.size());
+        reply.xselection.property = property;
+        if (stage_ == Stage::Dropped) served_ = true;
+      }
+    x.XSendEvent(display_, request.requestor, 0, 0, &reply);
+  }
+
+  void setWanted(bool wanted) {
+    if (wanted == wanted_) return;
+    wanted_ = wanted;
+    if (stage_ == Stage::Carried) showPointer(when_);
+  }
+
+  /** The press holds the pointer already. This holds it in its place, for the
+   *  shape: a hand with something in it, or a no-entry sign. */
+  void showPointer(::Time when) {
+    const x11::XlibApi& x = x11::xlib();
+    const Cursor cursor = x.XCreateFontCursor ? x.XCreateFontCursor(display_, wanted_ ? 60u /*XC_hand2*/ : 24u /*XC_circle*/) : 0;
+    grabbed_ = x.XGrabPointer(display_, window_, 0, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                              GrabModeAsync, GrabModeAsync, 0, cursor, when) == GrabSuccess || grabbed_;
+    if (cursor && x.XFreeCursor) x.XFreeCursor(display_, cursor);
+  }
+  void releasePointer() {
+    if (grabbed_) x11::xlib().XUngrabPointer(display_, CurrentTime);
+    grabbed_ = false;
+  }
+
+  ::Display* display_;
+  ::Window window_;
+  XdndAtoms atoms_;
+  Payload payload_;
+  Stage stage_ = Stage::Carried;
+  Clock::time_point since_ = Clock::now();
+  int rootX_ = 0, rootY_ = 0;
+  ::Time when_ = 0;
+  ::Window over_ = 0, to_ = 0;
+  int version_ = 0;
+  bool asked_ = false, moreToSay_ = false; // a Position without its Status, and one after it
+  bool wanted_ = false, served_ = false, taken_ = false, grabbed_ = false;
 };
 
 /**
@@ -762,6 +1049,16 @@ public:
   void close() {
     const x11::XlibApi& x = x11::xlib();
     if (session_) session_->open = false;
+    // A drag out of here ends with the window that serves it.
+    std::function<void(bool)> dragFinished;
+    bool dragTaken = false;
+    if (dragOut_) {
+      if (window_) dragOut_->cancel();
+      dragTaken = dragOut_->wasTaken();
+      dragOut_.reset();
+      dragFinished = std::move(dragOutFinished_);
+      dragOutFinished_ = nullptr;
+    }
     // Handed on BEFORE the window goes, while it can still be asked whether it
     // owns the selection, and so the next copy never reaches a peer whose
     // display has been closed.
@@ -823,6 +1120,7 @@ public:
     currentCursor_ = MouseCursor::Default;
     lastMouse_ = Point();
     lastClickTime_ = 0;
+    if (dragFinished) dragFinished(dragTaken); // the last thing: it is the application's
   }
 
   /** The window that currently serves the clipboard. One per process is right:
@@ -1364,6 +1662,39 @@ private:
     x11::xlib().XSendEvent(display_, dragSource_, 0, 0, &reply);
   }
 
+  /** external_drag.h's way in, from the press or the drag being handled. */
+  static bool dragOutOf(void* window, const std::vector<std::string>& files, const std::string& text,
+                        std::function<void(bool)> finished) {
+    return ((NativeWindowX11*) window)->startDragOut(files, text, std::move(finished));
+  }
+
+  bool startDragOut(const std::vector<std::string>& files, const std::string& text,
+                    std::function<void(bool)> finished) {
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!isOpen() || !session || dragOut_) return false; // or the last one is still being read
+    X11DragSource::Payload payload;
+    if (!files.empty()) payload.push_back({xdnd_.uriList, detail::uriListFromFilePaths(files)});
+    else payload = {{xdnd_.utf8String, text}, {xdnd_.plainTextUtf8, text}, {xdnd_.plainText, text}};
+    std::unique_ptr<X11DragSource> source(new X11DragSource(display_, window_, xdnd_, std::move(payload)));
+    if (!source->begin(dragOutTime_)) return false;
+    dragOut_ = std::move(source);
+    dragOutFinished_ = std::move(finished);
+    // From here the pointer is the drag's, and the component would wait for
+    // the button to come up.
+    session->router.mouseUp({-1.0f, -1.0f}, false, false, false);
+    return true;
+  }
+
+  void finishDragOut() {
+    const bool taken = dragOut_->wasTaken();
+    const std::function<void(bool)> finished = std::move(dragOutFinished_);
+    dragOut_.reset();
+    dragOutFinished_ = nullptr;
+    const std::shared_ptr<WindowSession> session = session_;
+    if (finished) finished(taken);
+    if (session) settled(this, session);
+  }
+
   void watchSource(long events) {
     if (!dragSource_ || dragSource_ == window_) return; // our own mask is not to be replaced
     const x11::ErrorTrap trap(display_);
@@ -1607,6 +1938,11 @@ private:
     // stays ready, and a host watching one would call back as fast as it could.
     if (!display_ || !session) return false;
     takeMouse();
+    if (dragOut_) {
+      dragOut_->tick();
+      if (dragOut_->isOver()) finishDragOut();
+      if (!session->open) return false;
+    }
     const x11::XlibApi& x = x11::xlib();
     ::XEvent event;
     while (x.XPending(display_) > 0) {
@@ -1680,6 +2016,10 @@ private:
     const std::shared_ptr<WindowSession> session = session_;
     if (!session) return;
     MouseRouter& router = session->router;
+    if (dragOut_ && dragOut_->handle(event)) {
+      if (dragOut_->isOver()) finishDragOut();
+      return;
+    }
     switch (event.type) {
       case Expose:
         // Only on the LAST of a burst: the server sends one per exposed
@@ -1746,6 +2086,8 @@ private:
         lastClickTime_ = b.time;
         lastClickX_ = b.x;
         lastClickY_ = b.y;
+        dragOutTime_ = b.time;
+        const detail::ScopedX11Mouse handling({this, &NativeWindowX11::dragOutOf});
         // No explicit grab. X gives the pressed window an implicit passive
         // grab until the button is released, so a drag that leaves the window
         // still arrives -- which is exactly what SetCapture buys on Windows.
@@ -1768,6 +2110,9 @@ private:
         const ::XMotionEvent& m = event.xmotion;
         pointerOnDesktop_ = Point((float) m.x_root, (float) m.y_root);
         lastMouse_ = pointOf(m.x, m.y);
+        dragOutTime_ = m.time;
+        const detail::ScopedX11Mouse handling(
+            (m.state & Button1Mask) != 0 ? detail::X11Mouse{this, &NativeWindowX11::dragOutOf} : detail::X11Mouse());
         router.mouseMove(pointOf(m.x, m.y), shiftHeld(m.state), ctrlHeld(m.state),
                            altHeld(m.state));
         if (session->open) applyCursor();
@@ -1804,6 +2149,11 @@ private:
         key.shiftDown = shiftHeld(copy.state);
         key.ctrlDown = ctrlHeld(copy.state);
         key.altDown = altHeld(copy.state);
+        if (dragOut_ && dragOut_->isCarried() && key.keyCode == KeyPress::Escape) {
+          dragOut_->cancel();
+          finishDragOut();
+          return;
+        }
         // Only when it is NOT a named key. Return produces "\r" and Backspace
         // produces "\b" here, and letting those through as characters would
         // type a control code into a field that already handled the key.
@@ -1869,7 +2219,10 @@ private:
 
         const x11::ErrorTrap trap(display_); // whoever asked may have quit since
 
-        if (request.target == xdnd_.targets) {
+        // The clipboard's, that is: a drag's is served by the drag, and is
+        // refused once there is none.
+        if (request.selection != xdnd_.clipboard) {
+        } else if (request.target == xdnd_.targets) {
           // "What formats do you have?" -- answered with a list of atoms.
           const ::Atom offered[2] = {xdnd_.targets, xdnd_.utf8String};
           x.XChangeProperty(display_, request.requestor, request.property, 4 /*XA_ATOM*/, 32,
@@ -2480,6 +2833,9 @@ private:
   DragList dragList_ = DragList::NotAsked;
   std::vector<std::string> dragFiles_;
   bool dropWaiting_ = false; // let go before the names came
+  std::unique_ptr<X11DragSource> dragOut_; // one that began here
+  std::function<void(bool)> dragOutFinished_;
+  ::Time dragOutTime_ = 0; // of the press or move it would go on from
   ::Time lastClickTime_ = 0;
   int lastClickX_ = 0, lastClickY_ = 0;
 

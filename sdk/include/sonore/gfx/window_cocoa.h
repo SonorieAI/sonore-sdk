@@ -85,6 +85,7 @@
 #include "displays.h"
 #include "graphics.h"
 #include "mouse_input.h"
+#include "external_drag.h"
 #include "text_drag.h"
 #include "text_input.h"
 
@@ -1373,10 +1374,16 @@ inline void sonoreModifiers(id event, bool* shift, bool* ctrl, bool* alt) {
   *alt = (flags & (1ul << 19)) != 0;
 }
 
+/** The pointer went to a drag out of the editor, which keeps the mouse-up. */
+inline void sonoreViewEndGesture(id self) {
+  if (NativeWindowCocoa* peer = peerOfView(self)) peer->handleMouseUp({-1.0f, -1.0f}, false, false, false);
+}
+
 inline void sonoreViewMouseDown(id self, SEL, id event) {
   NativeWindowCocoa* peer = peerOfView(self);
   if (!peer) return;
   const std::shared_ptr<WindowSession> hold = peer->session(); // the event may close the window
+  const detail::ScopedCocoaMouse handling(self, event, &sonoreViewEndGesture);
   // A tablet's pressure and tilt ride on ordinary mouse events (mouse_input.h).
   detail::ScopedPointerInput pen(peer->router(), detail::pointerInputFromNSEvent(event));
   bool shift = false, ctrl = false, alt = false;
@@ -1431,6 +1438,7 @@ inline void sonoreViewMouseMoved(id self, SEL, id event) {
   NativeWindowCocoa* peer = peerOfView(self);
   if (!peer) return;
   const std::shared_ptr<WindowSession> hold = peer->session(); // the event may close the window
+  const detail::ScopedCocoaMouse handling(self, event, &sonoreViewEndGesture);
   // A tablet's pressure and tilt ride on ordinary mouse events (mouse_input.h).
   detail::ScopedPointerInput pen(peer->router(), detail::pointerInputFromNSEvent(event));
   bool shift = false, ctrl = false, alt = false;

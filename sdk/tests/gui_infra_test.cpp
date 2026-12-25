@@ -21,6 +21,7 @@
 #include <sonore/gfx/movement_watcher.h>
 #include <sonore/gfx/paint_diagnostics.h>
 #include <sonore/gfx/relative_position.h>
+#include <sonore/gfx/external_drag.h>
 #include <sonore/gfx/text_drag.h>
 #include <sonore/gfx/vblank.h>
 #include <sonore/gfx/viewport.h>
@@ -922,6 +923,134 @@ struct FileTarget : Component {
 };
 #endif
 
+#if defined(_WIN32)
+/** Drags its files, or its text, out of the window on the first move. */
+struct ClipSource : Component {
+  std::vector<std::string> files;
+  std::string text;
+  int calls = 0, ups = 0;
+  bool began = false, taken = false;
+  Point upAt{0.0f, 0.0f};
+  void mouseDrag(const MouseEvent&) override {
+    if (calls > 0 || began) return;
+    const auto finished = [this](bool t) { ++calls; taken = t; };
+    began = text.empty() ? performExternalDragDropOfFiles(files, finished)
+                         : performExternalDragDropOfText(text, finished);
+  }
+  void mouseUp(const MouseEvent& e) override {
+    ++ups;
+    upAt = e.position;
+  }
+};
+
+/** The system's own drag, from one half of a window to the other. No button
+ *  is really down, so the system drops at once, wherever the pointer is: the
+ *  window is opened around it. The thread is OLE's. */
+static void testDragOut() {
+  section("files and text dragged out");
+  char temp[MAX_PATH] = {};
+  GetTempPathA(MAX_PATH, temp);
+  const std::string one = std::string(temp) + "sonore drag \xE2\x99\xAB 1.mid";
+  const std::string two = std::string(temp) + "sonore drag 2.wav";
+  for (const std::string& path : {one, two})
+    if (std::FILE* f = sonore::pathio::open(path.c_str(), "wb")) {
+      std::fputs("x", f);
+      std::fclose(f);
+    }
+  std::string forward = two;
+  for (char& c : forward)
+    if (c == '\\') c = '/';
+
+  POINT pointer{};
+  const bool havePointer = GetCursorPos(&pointer) != 0;
+  if (!havePointer) std::printf("  ---- no pointer on this desktop: the system's drag runs, and finds nobody ----\n");
+  for (int round = 0; round < 3; ++round) {
+    Component tree;
+    tree.setBounds({0, 0, 200, 100});
+    ClipSource source;
+    source.setBounds({0, 0, 60, 100});
+    FileTarget files;
+    TextField field;
+    files.setBounds({60, 0, 140, 100});
+    field.setBounds({60, 0, 140, 100});
+    tree.addChild(&source);
+    if (round == 0) {
+      source.files = {one, forward};
+      tree.addChild(&files);
+    } else if (round == 1) {
+      source.text = "h\xC3\xA9llo";
+      tree.addChild(&field);
+    } else {
+      source.files = {one}; // and nobody there who wants it
+    }
+    NativeWindow w;
+    if (!w.open(nullptr, tree, 200, 100)) {
+      check(false, "a window to drag in");
+      continue;
+    }
+    HWND hwnd = (HWND) w.handle();
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    POINT middle{client.right * 13 / 20, client.bottom / 2};
+    ClientToScreen(hwnd, &middle);
+    RECT frame{};
+    GetWindowRect(hwnd, &frame);
+    SetWindowPos(hwnd, HWND_TOPMOST, frame.left + pointer.x - middle.x, frame.top + pointer.y - middle.y, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Should the drag not end by itself, Escape ends it.
+    std::atomic<bool> over{false};
+    const DWORD thread = GetCurrentThreadId();
+    std::thread watchdog([&] {
+      for (int i = 0; i < 100 && !over.load(); ++i) Sleep(50);
+      while (!over.load()) {
+        PostThreadMessageW(thread, WM_KEYDOWN, VK_ESCAPE, 0);
+        PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        Sleep(100);
+      }
+    });
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(20, 20));
+    over = true;
+    watchdog.join();
+    char msg[300];
+    std::snprintf(msg, sizeof(msg), "(began %d, finished %d, taken %d, %d file(s), text \"%s\")", source.began,
+                  source.calls, source.taken, (int) files.got.size(), field.received.c_str());
+    if (!havePointer) {
+      check(source.began && source.calls == 1 && !source.taken, (std::string("the drag ends ") + msg).c_str());
+    } else if (round == 0) {
+      check(source.began && source.calls == 1 && source.taken, (std::string("the system drags two files ") + msg).c_str());
+      check(files.got.size() == 2 && files.got[0] == one && files.got[1] == two,
+            "...and they arrive by their whole names, one with a note in it");
+    } else if (round == 1) {
+      check(source.began && source.taken && field.received == source.text, (std::string("and text ") + msg).c_str());
+    } else {
+      check(source.began && source.calls == 1 && !source.taken, (std::string("not taken, it says so ") + msg).c_str());
+    }
+    check(source.ups == 1 && w.router() && !w.router()->captured(), "the component's own gesture is over, once");
+    w.close();
+  }
+
+  // The files by themselves, as a program they are dropped on reads them.
+  {
+    auto* data = new detail::OleFileDataObject({detail::oleWholePath(one), detail::oleWholePath(forward)});
+    std::vector<std::string> read;
+    check(detail::oleReadFiles(data, &read) && read.size() == 2 && read[0] == one && read[1] == two,
+          "both files are read back by their whole names, one with a note in it");
+    std::string text;
+    check(!detail::oleReadText(data, &text), "and no text");
+    data->Release();
+  }
+
+  int calls = 0;
+  check(!performExternalDragDropOfFiles({one, std::string(temp) + "sonore not there.mid"},
+                                        [&](bool) { ++calls; }) && calls == 0,
+        "a file that is not there is not dragged, nor the one beside it");
+  check(!performExternalDragDropOfFiles({}, [&](bool) { ++calls; }) && calls == 0, "nor are no files");
+  sonore::pathio::remove(one.c_str());
+  sonore::pathio::remove(two.c_str());
+}
+#endif
+
 static void testTextDrag() {
   section("TextDragAndDropTarget");
   Component root;
@@ -1087,6 +1216,8 @@ static void testTextDrag() {
       w.close();
     }
   }
+
+  testDragOut();
 
   // OLE keeps a reference of its own to the target while a drag is over the
   // window, and calls it again after the window closes under the drag. The
