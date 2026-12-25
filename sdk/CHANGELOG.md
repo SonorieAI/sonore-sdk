@@ -230,6 +230,7 @@ Numerics
 
 ### New
 
+- Windows: a screen reader, or any other UI Automation client, can operate a native editor and not only read it: press a button, switch a toggle, set a slider, a choice or a field, move the keyboard focus to a control and open its context menu. Each is one edit, made by the control's own code on the window's thread.
 - `MetalContext` (`gfx/metal.h`): Metal over a component in a native editor on macOS. A `MetalRenderer` gets an open encoder each frame on a thread of the context's own, and the component's painting goes on top; with a depth buffer, multisampling, `newLibrary()` and `newTexture()`. On other platforms `attachTo` returns false and says so.
 - `TextEditor` and `TextArea` undo and redo what is typed into them, a word at a time: Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y, `undo()`, `redo()`, `canUndo()` and `canRedo()`. A field nobody has edited since its text was set leaves the keys to the editor or the host, as before.
 - Ctrl with Left, Right, Backspace or Delete moves or deletes by words in both. On a Mac that is Option's, and Command with an arrow goes to the ends of the line or the text; the code editor follows the same keys there.
@@ -504,6 +505,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - macOS: a `VideoReader` that cannot decode the rest of a file says so in `lastError()`. It looked like a clean end.
 - macOS: `VideoReader` and `VideoComponent` give the size of the frames of an anamorphic file, not the size it is shown at.
 - `gfx/video.h` and `audio_coreaudio_input.h` on macOS, and `audio_alsa_input.h` on Linux, compile when they are included on their own.
+- Windows: a `NativeWindow` with no `onTick` set keeps a screen reader up to date as well, and an empty text field is offered to it as one that takes text.
 - macOS: a screen reader that gives the focus to a control may close the editor by it. The accessibility bridge went on with the closed window.
 - macOS: a `ResizableWindow` that is not resizable can be maximised by the program, and `isFullScreen()` is not true of it before. AppKit calls every window of a fixed size zoomed and zooms none.
 - macOS: maximising or minimising asked for while a `TopLevelWindow` is hidden can be undone while it is hidden.

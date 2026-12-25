@@ -891,6 +891,271 @@ static void testHoverAfterReopening() {
   page.removeChild(&button);
 }
 
+// ── A screen reader, acting ──────────────────────────────────────────────────
+//
+// The reader above listens. This one presses, switches, sets and focuses, each
+// from its own thread, where UIA calls the provider -- and every change has to
+// be made on the window's, by the control's own code.
+static void testUiaActions() {
+  using namespace sonore;
+  using namespace sonore::gfx;
+  std::printf("\n-- accessibility, a UI Automation client that acts --\n");
+  char msg[400];
+
+  Component page;
+  page.setAccessibilityIgnored(true);
+  Slider gain;
+  Button bypass("Bypass"), go("Go"), dead("Dead"), leave("Leave");
+  TextEditor title, fixed;
+  ComboBox shape;
+  Component* all[] = {&gain, &bypass, &go, &dead, &leave, &title, &fixed, &shape};
+  const char* names[] = {"Gain", "Bypass", "Go", "Dead", "Leave", "Title", "Fixed", "Shape"};
+  for (int i = 0; i < 8; ++i) {
+    all[i]->setBounds({10.0f, 10.0f + (float) i * 30.0f, 180.0f, 26.0f});
+    all[i]->setAccessibleName(names[i]);
+    page.addChild(all[i]);
+  }
+  bypass.setToggleable(true);
+  dead.setEnabled(false);
+  fixed.setText("fixed", false);
+  fixed.setReadOnly(true);
+  shape.setItems({"Sine", "Saw", "Square"});
+
+  const DWORD windowThread = GetCurrentThreadId();
+  std::atomic<int> elsewhere{0}; // changes made on another thread
+  auto here = [&] { if (GetCurrentThreadId() != windowThread) ++elsewhere; };
+  int starts = 0, ends = 0, changes = 0, presses = 0, deadPresses = 0, menus = 0;
+  gain.onDragStart = [&] { here(); ++starts; };
+  gain.onDragEnd = [&] { here(); ++ends; };
+  gain.onValueChange = [&](float) { here(); ++changes; };
+  gain.onContextMenu = [&](const MouseEvent&) { here(); ++menus; };
+  go.onClick = [&] { here(); ++presses; };
+  dead.onClick = [&] { ++deadPresses; };
+  title.onTextChange = [&](const std::string&) { here(); };
+
+  WNDCLASSW hostClass{};
+  hostClass.lpfnWndProc = DefWindowProcW;
+  hostClass.hInstance = GetModuleHandleW(nullptr);
+  hostClass.lpszClassName = L"SonoreUiaActHost";
+  RegisterClassW(&hostClass);
+  HWND hostWindow = CreateWindowExW(0, L"SonoreUiaActHost", L"", WS_OVERLAPPEDWINDOW, 0, 0, 260, 320,
+                                    nullptr, nullptr, hostClass.hInstance, nullptr);
+  NativeWindow window;
+  if (!hostWindow || !window.open(hostWindow, page, 220, 260)) {
+    check(false, "a window opens for the acting client");
+    if (hostWindow) DestroyWindow(hostWindow);
+    return;
+  }
+  ShowWindow(hostWindow, SW_SHOWNOACTIVATE);
+  HWND hwnd = (HWND) window.handle();
+  leave.onClick = [&] { here(); window.close(); };
+
+  struct Found {
+    HRESULT invoke = E_FAIL, invokeDead = E_FAIL, toggle = E_FAIL, number = E_FAIL, tooHigh = S_OK,
+            text = E_FAIL, choice = E_FAIL, noChoice = S_OK, readOnly = S_OK, focus = E_FAIL,
+            menu = E_FAIL, late = S_OK, leave = E_FAIL, gone = S_OK;
+    ToggleState before = ToggleState_Indeterminate, after = ToggleState_Indeterminate;
+    double value = -1.0, sliderStep = -1.0, choiceStep = -1.0;
+    BOOL rangeReadOnly = TRUE, sliderTextReadOnly = FALSE, fieldReadOnly = TRUE, fixedReadOnly = FALSE;
+    BOOL titleFocused = FALSE;
+    std::wstring titleText, shapeText, shapeLater, goneName;
+    bool client = false, toggleInvokes = true;
+    ULONGLONG took = 0;
+  } r;
+  std::atomic<int> stage{0}; // 1: block the window's thread, 2: blocked, 3: free again, 9: done
+
+  std::thread reader([&] {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IUIAutomation* automation = nullptr;
+    IUIAutomationElement* root = nullptr;
+    // The newer class, for its one setting: UIA gives a control the focus
+    // before each thing it asks of it and waits for that to show, two seconds
+    // a time on a desktop that is not the user's. Asked for by itself below.
+    IUIAutomation2* second = nullptr;
+    CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation2),
+                     (void**) &second);
+    if (second) {
+      second->put_AutoSetFocus(FALSE);
+      automation = second;
+      automation->ElementFromHandle(hwnd, &root);
+    }
+    IUIAutomationElement* e[8] = {};
+    if (root) {
+      for (int i = 0; i < 8; ++i) {
+        VARIANT v;
+        v.vt = VT_BSTR;
+        v.bstrVal = uia::toBstr(names[i]);
+        IUIAutomationCondition* named = nullptr;
+        automation->CreatePropertyCondition(UIA_NamePropertyId, v, &named);
+        if (named) {
+          root->FindFirst(TreeScope_Descendants, named, &e[i]);
+          named->Release();
+        }
+        VariantClear(&v);
+      }
+      r.client = true;
+      for (IUIAutomationElement* one : e) r.client = r.client && one;
+    }
+    if (r.client) {
+      auto pattern = [&](int i, PATTERNID id, REFIID iid) -> void* {
+        void* out = nullptr;
+        e[i]->GetCurrentPatternAs(id, iid, &out);
+        return out;
+      };
+      auto press = [&](int i) {
+        auto* p = (IUIAutomationInvokePattern*) pattern(i, UIA_InvokePatternId, __uuidof(IUIAutomationInvokePattern));
+        if (!p) return (HRESULT) E_NOINTERFACE;
+        const HRESULT hr = p->Invoke();
+        p->Release();
+        return hr;
+      };
+      const ULONGLONG from = GetTickCount64();
+      r.invoke = press(2);
+      r.took = GetTickCount64() - from;
+      r.invokeDead = press(3);
+      r.toggleInvokes = press(1) != E_NOINTERFACE;
+      if (auto* p = (IUIAutomationTogglePattern*) pattern(1, UIA_TogglePatternId, __uuidof(IUIAutomationTogglePattern))) {
+        p->get_CurrentToggleState(&r.before);
+        r.toggle = p->Toggle();
+        p->get_CurrentToggleState(&r.after);
+        p->Release();
+      }
+      auto* range = (IUIAutomationRangeValuePattern*) pattern(0, UIA_RangeValuePatternId, __uuidof(IUIAutomationRangeValuePattern));
+      if (range) {
+        range->get_CurrentIsReadOnly(&r.rangeReadOnly);
+        range->get_CurrentSmallChange(&r.sliderStep);
+        r.number = range->SetValue(0.75);
+        range->get_CurrentValue(&r.value);
+        r.tooHigh = range->SetValue(1.5);
+      }
+      if (auto* p = (IUIAutomationRangeValuePattern*) pattern(7, UIA_RangeValuePatternId, __uuidof(IUIAutomationRangeValuePattern))) {
+        p->get_CurrentSmallChange(&r.choiceStep);
+        p->Release();
+      }
+      auto setText = [&](int i, const wchar_t* text, BOOL* readOnly, std::wstring* now) {
+        auto* p = (IUIAutomationValuePattern*) pattern(i, UIA_ValuePatternId, __uuidof(IUIAutomationValuePattern));
+        if (!p) return (HRESULT) E_NOINTERFACE;
+        if (readOnly) p->get_CurrentIsReadOnly(readOnly);
+        HRESULT hr = S_OK;
+        if (text) {
+          BSTR b = SysAllocString(text);
+          hr = p->SetValue(b);
+          SysFreeString(b);
+        }
+        BSTR b = nullptr;
+        if (now && SUCCEEDED(p->get_CurrentValue(&b)) && b) {
+          *now = b;
+          SysFreeString(b);
+        }
+        p->Release();
+        return hr;
+      };
+      setText(0, nullptr, &r.sliderTextReadOnly, nullptr);
+      r.text = setText(5, L"Jos\u00e9 \u65e5\u672c", &r.fieldReadOnly, &r.titleText);
+      r.readOnly = setText(6, L"changed", &r.fixedReadOnly, nullptr);
+      r.noChoice = setText(7, L"Triangle", nullptr, nullptr);
+      r.choice = setText(7, L"Square", nullptr, &r.shapeText);
+      r.focus = e[5]->SetFocus();
+      e[5]->get_CurrentHasKeyboardFocus(&r.titleFocused);
+      IUIAutomationElement3* third = nullptr;
+      if (SUCCEEDED(e[0]->QueryInterface(__uuidof(IUIAutomationElement3), (void**) &third)) && third) {
+        r.menu = third->ShowContextMenu();
+        third->Release();
+      }
+      // The window's thread is somewhere else for longer than a reader waits.
+      stage = 1;
+      while (stage.load() == 1) Sleep(5);
+      if (range) r.late = range->SetValue(0.25);
+      stage = 3;
+      Sleep(200);
+      setText(7, nullptr, nullptr, &r.shapeLater);
+      r.leave = press(4);
+      for (int i = 0; i < 100; ++i) {
+        BSTR name = nullptr;
+        r.gone = e[0]->get_CurrentName(&name);
+        r.goneName = name ? name : L"";
+        SysFreeString(name);
+        if (r.goneName.empty()) break;
+        Sleep(20);
+      }
+      if (range) range->Release();
+    }
+    for (IUIAutomationElement* one : e)
+      if (one) one->Release();
+    if (root) root->Release();
+    if (automation) automation->Release();
+    CoUninitialize();
+    stage = 9;
+  });
+
+  bool caretWindow = false;
+  const DWORD until = GetTickCount() + 30000;
+  while (stage.load() != 9 && GetTickCount() < until) {
+    MSG m;
+    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&m);
+      DispatchMessageW(&m);
+    }
+    if (stage.load() == 1) {
+      caretWindow = GetFocus() == hwnd;
+      stage = 2;
+      while (stage.load() == 2 && GetTickCount() < until) Sleep(5); // no messages
+      shape.setSelectedIndex(1);
+    }
+    Sleep(2);
+  }
+  reader.join();
+
+  auto hex = [](HRESULT hr) { return (unsigned long) hr; };
+  check(r.client, "a client finds all eight controls by name");
+  std::snprintf(msg, sizeof(msg), "Invoke presses the button once (0x%08lx, %d)", hex(r.invoke), presses);
+  check(r.invoke == S_OK && presses == 1, msg);
+  std::snprintf(msg, sizeof(msg), "...without making the reader wait (%d ms)", (int) r.took);
+  check(r.took < 1500, msg);
+  std::snprintf(msg, sizeof(msg), "a disabled one says it is disabled (0x%08lx)", hex(r.invokeDead));
+  check(r.invokeDead == (HRESULT) UIA_E_ELEMENTNOTENABLED && deadPresses == 0, msg);
+  std::snprintf(msg, sizeof(msg), "Toggle switches the toggle, %d to %d (0x%08lx)", (int) r.before,
+                (int) r.after, hex(r.toggle));
+  check(r.toggle == S_OK && r.before == ToggleState_Off && r.after == ToggleState_On && bypass.isToggled(), msg);
+  check(!r.toggleInvokes, "...which is not a button to invoke as well");
+  std::snprintf(msg, sizeof(msg), "SetValue moves the slider to %.3f (0x%08lx)", r.value, hex(r.number));
+  check(r.number == S_OK && r.value > 0.7499 && r.value < 0.7501, msg);
+  std::snprintf(msg, sizeof(msg), "...in one bracketed edit (%d start, %d change, %d end)", starts, changes, ends);
+  check(starts == 1 && changes == 1 && ends == 1, msg);
+  std::snprintf(msg, sizeof(msg), "past the end of its range is refused (0x%08lx)", hex(r.tooHigh));
+  check(FAILED(r.tooHigh), msg);
+  std::snprintf(msg, sizeof(msg), "its step is %.3f, and a choice's is %.0f", r.sliderStep, r.choiceStep);
+  check(r.sliderStep > 0.0099 && r.sliderStep < 0.0101 && r.choiceStep == 1.0, msg);
+  check(!r.rangeReadOnly && r.sliderTextReadOnly, "a slider's position can be set and its text cannot");
+  std::snprintf(msg, sizeof(msg), "an empty field takes text (0x%08lx)", hex(r.text));
+  check(r.text == S_OK && !r.fieldReadOnly && r.titleText == L"Jos\u00e9 \u65e5\u672c" &&
+            title.getText() == "Jos\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac", msg);
+  std::snprintf(msg, sizeof(msg), "a read-only one does not (0x%08lx)", hex(r.readOnly));
+  check(FAILED(r.readOnly) && r.fixedReadOnly && fixed.getText() == "fixed", msg);
+  std::snprintf(msg, sizeof(msg), "a choice is made by its name (0x%08lx), and not by one it lacks (0x%08lx)",
+                hex(r.choice), hex(r.noChoice));
+  check(r.choice == S_OK && r.shapeText == L"Square" && FAILED(r.noChoice), msg);
+  std::snprintf(msg, sizeof(msg), "SetFocus gives the field the keyboard (0x%08lx, field %d, window %d)", hex(r.focus),
+                (int) r.titleFocused, (int) caretWindow);
+  check(r.focus == S_OK && r.titleFocused && caretWindow, msg);
+  std::snprintf(msg, sizeof(msg), "ShowContextMenu asks for the slider's menu (0x%08lx, %d)", hex(r.menu), menus);
+  check(r.menu == S_OK && menus == 1, msg);
+  std::snprintf(msg, sizeof(msg), "a window too busy to answer is given up on (0x%08lx), and the value stays "
+                "%.3f", hex(r.late), (double) gain.value());
+  check(FAILED(r.late) && gain.value() > 0.7499f, msg);
+  std::snprintf(msg, sizeof(msg), "what the plugin changes is read within a tick (\"%ls\"), with no onTick set",
+                r.shapeLater.c_str());
+  check(r.shapeLater == L"Saw", msg);
+  std::snprintf(msg, sizeof(msg), "a button may close the window it is in (0x%08lx), and its controls are gone "
+                "(0x%08lx \"%ls\")", hex(r.leave), hex(r.gone), r.goneName.c_str());
+  check(r.leave == S_OK && !window.isOpen() && r.goneName.empty(), msg);
+  check(elsewhere.load() == 0, "and every one of these ran on the window's own thread");
+
+  window.close();
+  for (Component* c : all) page.removeChild(c);
+  DestroyWindow(hostWindow);
+}
+
 int main() {
   // UNBUFFERED, deliberately. This test drives a real window through real
   // messages, and when it crashes it crashes inside the OS message loop --
@@ -1960,6 +2225,7 @@ int main() {
     window.close();
   }
 
+  testUiaActions(); // first: its client has a setting the first one in a process decides
   testUiaProvider();
   testUiaEvents();
   testMenuOnAScaledDisplay();

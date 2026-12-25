@@ -239,6 +239,7 @@ public:
     // else -- a reader already running when the editor opens asks immediately.
     uiaRoot_ = new uia::RootProvider(hwnd_, content_, accessibleWindowName_);
     uiaRoot_->setScale(backing_.scale());
+    uiaRoot_->setRouter(router_, !isPopup_);
     // Taken now, on this thread: a reader's first call can arrive on one of
     // UIA's own threads, which may not take it, before the clock's first tick
     // -- and an empty snapshot is an editor with nothing in it.
@@ -909,11 +910,11 @@ private:
           if (const std::function<void()> dismissed = self->onDismissedOutside) dismissed();
           return 0;
         }
-        if (wp == kTimerId && self->onTick && !self->inTick_) {
+        if (wp == kTimerId && !self->inTick_) {
           self->inTick_ = true;
           // A copy: one that destroys the window destroys onTick with it.
           const std::function<void()> tick = self->onTick;
-          tick();
+          if (tick) tick();
           if (!session->open) return 0;
           self->inTick_ = false;
           // And repaint if the tick changed anything. Without this the clock
@@ -961,6 +962,12 @@ private:
               hwnd, wp, lp, static_cast<IRawElementProviderSimple*>(self->uiaRoot_));
         }
         break;
+
+      // A reader asking a control to act: on one of UIA's threads, and
+      // carried out on this one.
+      case uia::kRequestMessage:
+        if (self->uiaRoot_) self->uiaRoot_->performRequests();
+        return settled();
 
       case WM_ERASEBKGND:
         // Claimed, and nothing drawn. Letting Windows erase means a flash of

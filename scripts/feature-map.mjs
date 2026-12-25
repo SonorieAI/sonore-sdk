@@ -2030,7 +2030,13 @@ const MAP = [
    "so a value moved by the host's automation is said without being asked for " +
    "-- at most four times a second, the last value always. native_window_test " +
    "registers a client for both and hears the focus land on Gain and -12 then " +
-   "-18 dB as the host moves it",
+   "-18 dB as the host moves it.\n" +
+   "      And it ACTS: Invoke, Toggle, RangeValue and Value SetValue, SetFocus and " +
+   "ShowContextMenu, each carried out on the window's thread through the control's " +
+   "own keys and clicks. native_window_test does every one through a client: one " +
+   "bracketed edit a set, a disabled button and a read-only field refused, a " +
+   "button that closes its window, and a window too busy to answer, which is " +
+   "given up on after three seconds and does not do it later",
    "class RootProvider"],
   ["gui", "the accessibility bridge, macOS (NSAccessibility)",
    "gfx/accessibility_mac.h: MacAccessibilityRoot, the NSAccessibility bridge " +
@@ -3008,7 +3014,7 @@ const MAP = [
    "apply and leaves the rest, and hasRange is what tells a bridge whether the " +
    "numeric half means anything.\n" +
    "      The Windows bridge in gfx/uia_win32.h turns those fields into UIA's " +
-   "Value and RangeValue patterns, which is the same split arriving at the " +
+   "Value and RangeValue patterns, to read and to set, which is the same split arriving at the " +
    "same place -- it is just made at the bridge rather than at every control",
    "bool hasRange"],
   ["gui", "AccessibilityTableInterface / AccessibilityCellInterface",

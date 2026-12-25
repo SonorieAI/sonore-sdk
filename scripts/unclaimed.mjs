@@ -42,6 +42,8 @@ const mapPath = join(root, "scripts", "feature-map.mjs");
  * name, not every type the implementation needed on the way there.
  */
 const NOT_A_CAPABILITY = new Set([
+  // The Windows accessibility bridge's own parts, behind its row.
+  "ReaderRequest", "ValueSide", "RangeSide",
   // ── Plain data, passed to or returned from something that IS a row ──
   //
   // A row describes something a plugin author looks for BY NAME. Nobody goes
