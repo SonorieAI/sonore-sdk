@@ -1242,6 +1242,114 @@ s:shape a lv2:Parameter ; rdfs:label "Shape" ; rdfs:range atom:Vector .
   removeBundle(bundle);
 }
 
+/** What a bundle says of a plugin's own state: the one it starts from
+ *  (state:loadDefaultState), and the ones its presets are. */
+static void checkBundleState(const std::string& fixtureBundle) {
+  std::printf("── LV2 starting state and presets that are state ──\n");
+  const std::string head = R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix patch: <http://lv2plug.in/ns/ext/patch#> .
+@prefix pset: <http://lv2plug.in/ns/ext/presets#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix s: <urn:sonore:test:lv2-settings#> .
+s:sample a lv2:Parameter ; rdfs:label "Sample" ; rdfs:range atom:Path .
+s:depth a lv2:Parameter ; rdfs:label "Depth" ; rdfs:range atom:Float .
+<urn:sonore:test:kick> a pset:Preset ; lv2:appliesTo <urn:sonore:test:lv2-settings> ; rdfs:label "Kick" ;
+  state:state [ s:sample <kits/kick%20one.wav> ; s:depth 1 ] .
+<urn:sonore:test:snare> a pset:Preset ; lv2:appliesTo <urn:sonore:test:lv2-settings> ; rdfs:label "Snare" ;
+  state:state [ s:sample "kits/snare.wav"^^atom:Path ] .
+<urn:sonore:test:odd> a pset:Preset ; lv2:appliesTo <urn:sonore:test:lv2-settings> ; rdfs:label "Odd" ;
+  state:state [ s:depth "0.9"^^xsd:float ; s:sample [ a atom:Tuple ] ] .
+<urn:sonore:test:lv2-settings> a lv2:Plugin ;
+  doap:name "Sonore LV2 Settings Fixture" ;
+  lv2:binary <BINARY> ;
+  patch:writable s:sample , s:depth ;
+  lv2:port [ a lv2:InputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; atom:supports patch:Message ;
+             lv2:designation lv2:control ; lv2:index 0 ; lv2:symbol "in" ; lv2:name "In" ] ,
+    [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; atom:supports patch:Message ;
+      lv2:designation lv2:control ; lv2:index 1 ; lv2:symbol "out" ; lv2:name "Out" ] ;
+  lv2:requiredFeature state:loadDefaultState )TTL";
+  char line[300];
+  std::vector<float> l(64, 0.0f), r(64, 0.0f);
+  float* ch[2] = {l.data(), r.data()};
+  sonore::AudioBlock<float> io(ch, 2, 64);
+  std::vector<int> changed;
+  const auto load = [&](const std::string& bundle) {
+    const auto found = sonore::host::describeFile(bundle);
+    return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  };
+  /** What the plugin itself holds: it is asked, and has a block to answer. */
+  const auto settle = [&](sonore::host::HostedPlugin& plugin) {
+    for (int i = 0; i < 2; ++i) plugin.process(io, nullptr);
+    changed.clear();
+    plugin.drainPropertyChanges(changed);
+  };
+  const std::string bundle = writeBundle(
+      fixtureBundle, "sonore-lv2-state",
+      head + "; state:state [ s:sample <first.wav> ; s:depth \"0.75\"^^xsd:float ] .\n");
+  const std::string first = bundle + "/first.wav", kick = bundle + "/kits/kick one.wav",
+                    snare = bundle + "/kits/snare.wav";
+  {
+    auto plugin = load(bundle);
+    check(plugin && plugin->numPresets() == 3, "a plugin that requires its default state loads, with its presets");
+    if (!plugin || plugin->numPresets() != 3) {
+      removeBundle(bundle);
+      return;
+    }
+    const auto preset = [&](const char* name) {
+      for (int i = 0; i < plugin->numPresets(); ++i)
+        if (plugin->presetName(i) == name) return i;
+      return -1;
+    };
+    const auto text = [&] { return plugin->propertyValue(0).text; };
+    const auto depth = [&] { return plugin->propertyValue(1).number; };
+    const bool shown = text() == first && depth() == 0.75 && plugin->drainPropertyChanges(changed) == 0;
+    plugin->prepare(48000.0, 64, 2);
+    settle(*plugin);
+    std::snprintf(line, sizeof(line), "it starts from that state: depth %.2f, and the sample beside the TTL", depth());
+    check(shown && text() == first && depth() == 0.75, line);
+
+    const bool loaded = plugin->loadPreset(preset("Kick"));
+    settle(*plugin);
+    std::snprintf(line, sizeof(line), "a preset that is state is the plugin's: depth %.2f, \"%s\"", depth(),
+                  text().substr((std::min)(text().size(), bundle.size())).c_str());
+    check(loaded && text() == kick && depth() == 1.0, line);
+
+    sonore::host::HostedPropertyValue v;
+    v.number = 0.5;
+    plugin->setPropertyValue(1, v);
+    v.text = "/older.wav";
+    plugin->setPropertyValue(0, v);
+    const bool second = plugin->loadPreset(preset("Snare"));
+    settle(*plugin);
+    std::snprintf(line, sizeof(line), "one of the sample alone leaves the depth just set (%.2f), and not the older "
+                  "sample", depth());
+    check(second && text() == snare && depth() == 0.5, line);
+
+    const bool odd = plugin->loadPreset(preset("Odd"));
+    settle(*plugin);
+    check(!odd && text() == snare && depth() == 0.5, "one with a value that has no reading is refused, whole");
+
+    auto early = load(bundle);
+    const bool before = early && early->loadPreset(preset("Snare"));
+    if (early) {
+      early->prepare(48000.0, 64, 2);
+      settle(*early);
+    }
+    check(before && early->propertyValue(0).text == snare && early->propertyValue(1).number == 0.75,
+          "loaded before prepare(), it goes over the state the plugin starts from");
+  }
+  removeBundle(bundle);
+
+  const std::string without = writeBundle(fixtureBundle, "sonore-lv2-nostate", head + ".\n");
+  check(load(without) == nullptr, "a plugin that requires a default state its bundle does not have is refused");
+  removeBundle(without);
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -1338,6 +1446,7 @@ int main(int argc, char** argv) {
   checkStateAcrossVersions(argv[1]);
   checkRanges(argv[1]);
   checkSettings(argv[1]);
+  checkBundleState(argv[1]);
   checkAtomOutput(argv[1]);
   checkPortIndices(argv[1]);
   checkEditorHearsOutputs(argv[1]);

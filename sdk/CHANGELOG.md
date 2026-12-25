@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- A hosted LV2 plugin that asks for it (`state:loadDefaultState`) starts from the state its bundle lists; one that required it was refused.
 - The settings of a hosted LV2 plugin that are not knobs, such as the file a sampler plays (`patch:writable` and `patch:readable`): `HostedPlugin::numProperties()`, `property()`, `propertyValue()`, `setPropertyValue()` and `drainPropertyChanges()`.
 - `setPluginLog()`: the log messages of hosted CLAP and LV2 plugins, given to the application. An LV2 plugin that requires `log:log` can be loaded.
 - `HostedPlugin::takeParameterInfoChanged()`: a hosted plugin that renames its parameters while it runs (CLAP's rescan, VST3's `kParamTitlesChanged`, an Audio Unit's `ParameterInfo`) has the new names in `parameter()`, and the host is told once. They kept the names they loaded with. A VST3 plugin whose list itself changes, or that asks to be reloaded, asks for a restart, and `prepare()` reads the list again.
@@ -519,6 +520,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `loadPreset()` of a hosted LV2 plugin whose preset is the plugin's own state (`state:state`), as a sampler's is, answered true and loaded nothing. It loads now, and answers false for one with a value it cannot read.
 - Hosting an LV2 plugin with an `lv2:sampleRate` control read its range as it is written: a filter of "0 to 0.5" went up to half a hertz instead of half the sample rate.
 - A hosted LV2 control with only one end of its range declared could have a range nothing fits in: "from 20 up" was 20 to 1.
 - A session saved at a high sample rate and loaded into a hosted LADSPA or LV2 plugin before `prepare()` had its rate-dependent controls cut down to what 48 kHz allows, for good.

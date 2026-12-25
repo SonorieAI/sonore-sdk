@@ -6021,9 +6021,8 @@ inline std::string lv2UnitSymbol(const Triples& doc, const std::string& unit) {
  *
  *  A preset that says nothing about a port leaves it alone -- that is LV2's
  *  rule, not a shortcut here, and it is why this is a sparse list rather than
- *  a full control vector. State properties (state:state) are not read: our
- *  own plugins put everything in ports, and silently applying half a preset
- *  would be worse than declining a kind we cannot honour. */
+ *  a full control vector. What it says of the plugin's own state (state:state)
+ *  is kept beside it, by the plugin: a value is told by its URID. */
 struct Lv2Preset {
   std::string uri;  ///< The preset's own URI.
   std::string name; ///< Its rdfs:label, the name a menu shows.
@@ -6510,8 +6509,17 @@ public:
   }
   bool loadPreset(int index) override {
     if (index < 0 || index >= numPresets()) return false;
-    // Nothing to call: an LV2 preset IS a set of port values, and the ports
-    // are floats this host owns. Writing them is the whole operation.
+    // A set of port values, floats this host owns, and for a plugin that keeps
+    // more than those a piece of its state. That was not read: a sampler's
+    // preset was listed, was said to have loaded, and loaded nothing. One with
+    // something in it that has no reading here is refused, whole.
+    const BundleState& state = presetState_[(size_t) index];
+    if (state.unreadable || (presets_[(size_t) index].values.empty() && state.properties.empty())) return false;
+    if (!state.properties.empty()) {
+      const LV2_State_Interface* iface = stateInterface();
+      if (!iface || !iface->restore) return false;
+      applyState(state.properties, /*whole=*/false);
+    }
     for (const auto& pv : presets_[(size_t) index].values)
       if (pv.first >= 0 && (size_t) pv.first < controls_.size() && !outputControl_[(size_t) pv.first])
         want((size_t) pv.first, pv.second);
@@ -6581,6 +6589,167 @@ private:
   }
 
   std::vector<Lv2Preset> presets_;
+  /** One property from the state: extension.
+   *
+   *  A control port is a float and nothing else. Everything a plugin knows
+   *  beyond its knobs -- which sample a sampler loaded, which impulse a
+   *  reverb read -- travels through this extension as typed key/value pairs,
+   *  and a host that saved only the ports would restore a session with the
+   *  knobs right and the sound wrong. */
+  struct StateProperty {
+    LV2_URID key = 0;
+    LV2_URID type = 0;
+    std::vector<uint8_t> value;
+  };
+  /** A state:state of the bundle's, in the plugin's own types. */
+  struct BundleState {
+    std::vector<StateProperty> properties;
+    bool unreadable = false; // there is something in it this host has no value for
+  };
+  std::vector<BundleState> presetState_; // one for each preset
+
+  /** [main-thread, at load] The state:state of `subject`: the plugin's own, or
+   *  a preset's. Each value as the type its literal has, the way sratom reads
+   *  them for every lilv host; and as the one the plugin declared for it where
+   *  that is another number, since 0 is a fair way to write a float. */
+  BundleState readBundleState(const detail::TripleIndex& index, const std::string& subject) {
+    const std::string xsd = "http://www.w3.org/2001/XMLSchema#";
+    std::string folder = desc_.path;
+    if (folder.empty() || (folder.back() != '/' && folder.back() != '\\')) folder += '/';
+    BundleState out;
+    for (const std::string& node : index.objects(subject, LV2_STATE_PREFIX "state")) {
+      for (size_t at : index.about(node)) {
+        const turtle::Triple& t = index.at(at);
+        StateProperty p;
+        p.key = mapUri(this, t.predicate.c_str());
+        const char* type = nullptr;
+        const auto bytes = [&p](const void* from, size_t size) {
+          p.value.assign(static_cast<const uint8_t*>(from), static_cast<const uint8_t*>(from) + size);
+        };
+        const auto text = [&](const char* kind, const std::string& value) {
+          type = kind;
+          bytes(value.c_str(), value.size() + 1);
+        };
+        double number = 0.0;
+        const bool numeric = t.objectIsLiteral && !t.object.empty() &&
+                             numtext::parse(t.object.c_str(), t.object.size(), &number) == t.object.size() &&
+                             std::isfinite(number);
+        if (!t.objectIsLiteral) {
+          if (t.object.compare(0, folder.size(), folder) == 0) {
+            text(LV2_ATOM__Path, bundleFile(desc_.path, t.object)); // <kick.wav>, beside the TTL
+          } else if (t.object.compare(0, 2, "_:") != 0 && t.object.compare(0, 5, "file:") != 0) {
+            const LV2_URID id = mapUri(this, t.object.c_str());
+            type = LV2_ATOM__URID;
+            bytes(&id, sizeof(id));
+          }
+        } else if (t.datatype == LV2_ATOM__Path) {
+          const bool absolute = !t.object.empty() && (t.object[0] == '/' || t.object[0] == '\\' ||
+                                                      (t.object.size() > 1 && t.object[1] == ':'));
+          text(LV2_ATOM__Path, absolute || t.object.empty() ? t.object : folder + t.object);
+        } else if (t.datatype.empty() || t.datatype == xsd + "string" || t.datatype == LV2_ATOM__String) {
+          text(LV2_ATOM__String, t.object);
+        } else if (t.datatype == xsd + "boolean") {
+          const int32_t v = t.object == "true" || t.object == "1";
+          type = LV2_ATOM__Bool;
+          bytes(&v, sizeof(v));
+          number = v;
+        } else if (t.datatype == xsd + "base64Binary") {
+          if (decodeBase64(t.object, p.value)) type = LV2_ATOM__Chunk;
+        } else if (numeric && t.datatype == xsd + "long") {
+          const int64_t v = (int64_t) std::strtoll(t.object.c_str(), nullptr, 10);
+          type = LV2_ATOM__Long;
+          bytes(&v, sizeof(v));
+        } else if (numeric && (t.datatype == xsd + "int" || t.datatype == xsd + "integer")) {
+          const int32_t v = (int32_t) (std::max)(-2147483647.0, (std::min)(2147483647.0, number));
+          type = LV2_ATOM__Int;
+          bytes(&v, sizeof(v));
+        } else if (numeric && (t.datatype == xsd + "float" || t.datatype == xsd + "decimal")) {
+          const float v = (float) number;
+          type = LV2_ATOM__Float;
+          bytes(&v, sizeof(v));
+        } else if (numeric && t.datatype == xsd + "double") {
+          type = LV2_ATOM__Double;
+          bytes(&number, sizeof(number));
+        }
+        if (!type) {
+          out.unreadable = true;
+          continue;
+        }
+        p.type = mapUri(this, type);
+        for (const Property& known : properties_) {
+          if (known.key != p.key || known.atomType == p.type) continue;
+          HostedPropertyValue v;
+          const bool wantsText = known.info.type >= HostedProperty::Type::kText;
+          const bool isNumber = p.type == patch_.boolean || p.type == patch_.integer || p.type == patch_.longer ||
+                                p.type == patch_.single || p.type == patch_.twice;
+          if (wantsText == isNumber || !readAtomBody(p.type, p.value.data(), p.value.size(), v)) continue;
+          p.type = known.atomType;
+          atomBody(known, v, p.value);
+        }
+        out.properties.push_back(std::move(p));
+      }
+    }
+    return out;
+  }
+  static bool decodeBase64(const std::string& text, std::vector<uint8_t>& out) {
+    out.clear();
+    uint32_t held = 0;
+    int bits = 0;
+    bool ended = false;
+    for (const char c : text) {
+      if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+      if (c == '=') {
+        ended = true;
+        continue;
+      }
+      const int v = c >= 'A' && c <= 'Z'   ? c - 'A'
+                    : c >= 'a' && c <= 'z' ? c - 'a' + 26
+                    : c >= '0' && c <= '9' ? c - '0' + 52
+                    : c == '+'             ? 62
+                    : c == '/'             ? 63
+                                           : -1;
+      if (v < 0 || ended) return false;
+      held = (held << 6) | (uint32_t) v;
+      if ((bits += 6) >= 8) {
+        bits -= 8;
+        out.push_back((uint8_t) (held >> bits));
+      }
+    }
+    return true;
+  }
+  /** [main-thread] A session's state, which is the whole of it, or a preset's,
+   *  which goes over what there is. Into the instance, or kept for the one
+   *  prepare() makes. */
+  void applyState(std::vector<StateProperty> state, bool whole) {
+    // Shown at once, also by a plugin that is not running to be asked.
+    hearProperties();
+    for (const StateProperty& p : state) noteProperty(p.key, p.type, p.value.size(), p.value.data());
+    // What was set before this and not heard yet has been overruled, but for
+    // what a preset does not speak of.
+    std::vector<size_t> still;
+    for (size_t i = 0; i < properties_.size() && !propertyIn_.empty() && !whole; ++i) {
+      const auto spoken = [&](const StateProperty& p) { return p.key == properties_[i].key; };
+      if (properties_[i].waiting && std::none_of(state.begin(), state.end(), spoken)) still.push_back(i);
+    }
+    if (handle_) {
+      heldState_.clear();
+      // With the instance to itself: the audio thread may be running it.
+      const LV2_State_Interface* iface = stateInterface();
+      if (iface && iface->restore) restoreAlone(iface, &state, /*overSettings=*/true);
+    } else {
+      // No instance until prepare(), which restores this into the one it makes.
+      if (whole) heldState_.clear();
+      for (StateProperty& p : state) {
+        const auto held = std::find_if(heldState_.begin(), heldState_.end(),
+                                       [&](const StateProperty& h) { return h.key == p.key; });
+        if (held != heldState_.end()) *held = std::move(p);
+        else heldState_.push_back(std::move(p));
+      }
+      propertyIn_.clear();
+    }
+    for (size_t i : still) setPropertyValue((int) i, HostedPropertyValue(properties_[i].value));
+    if (handle_) askProperties();
+  }
   std::vector<ParamEdit> edits_;
   std::string uiUri_, uiBinary_;
   LibHandle uiLib_ = nullptr;
@@ -7081,19 +7250,6 @@ private:
     lib_ = nullptr;
   }
 
-  /** One property from the state: extension.
-   *
-   *  A control port is a float and nothing else. Everything a plugin knows
-   *  beyond its knobs -- which sample a sampler loaded, which impulse a
-   *  reverb read -- travels through this extension as typed key/value pairs,
-   *  and a host that saved only the ports would restore a session with the
-   *  knobs right and the sound wrong. */
-  struct StateProperty {
-    LV2_URID key = 0;
-    LV2_URID type = 0;
-    std::vector<uint8_t> value;
-  };
-
   /** The URI behind a URID, so a saved blob survives being reopened.
    *
    *  URIDs are only required to be stable within ONE host's lifetime, so
@@ -7318,6 +7474,8 @@ private:
   LV2_Feature workFeature_{};
   LV2_Feature logFeature_{};
   HostLv2Log log_{};
+  LV2_Feature defaultStateFeature_{};
+  bool defaultState_ = false; // the bundle's own state is what a new plugin starts from
   LV2_URID logTypes_[3] = {}; // log:Error, log:Warning, log:Trace
   const HostLv2WorkerInterface* workIface_ = nullptr;
   HostLv2WorkRing workRequests_, workResponses_;
@@ -7609,6 +7767,8 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   logFeature_.URI = SONORE_HOST_LV2_LOG_URI "log";
   logFeature_.data = &log_;
   features_.push_back(&logFeature_);
+  defaultStateFeature_.URI = LV2_STATE__loadDefaultState;
+  if (defaultState_) features_.push_back(&defaultStateFeature_);
   features_.push_back(nullptr);
 
   // "It MUST include the trailing directory separator so that simply
@@ -8174,21 +8334,7 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     sp.value.assign(data + p.at, data + p.at + p.length);
     restored.push_back(std::move(sp));
   }
-  // Shown at once, also by a plugin that is not running to be asked.
-  hearProperties();
-  for (const StateProperty& sp : restored) noteProperty(sp.key, sp.type, sp.value.size(), sp.value.data());
-
-  const LV2_State_Interface* state = stateInterface();
-  if (!handle_) {
-    // No instance until prepare(), which restores this into the one it makes.
-    heldState_ = std::move(restored);
-    propertyIn_.clear();
-    return true;
-  }
-  heldState_.clear();
-  // With the instance to itself: the audio thread may be running it.
-  if (state && state->restore) restoreAlone(state, &restored, /*overSettings=*/true);
-  askProperties();
+  applyState(std::move(restored), /*whole=*/true);
   return true;
 }
 
@@ -8339,7 +8485,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   std::vector<std::string> portNodes;
   // Required is required: one loaded without it may look for it anywhere.
   for (const std::string& feature : allIndex.objects(description.id, lv2 + "requiredFeature"))
-    if (!Lv2Plugin::offers(feature)) return nullptr;
+    if (!Lv2Plugin::offers(feature) && feature != LV2_STATE__loadDefaultState) return nullptr;
 
   for (const std::string& node : allIndex.objects(description.id, lv2 + "port"))
     if (std::find(portNodes.begin(), portNodes.end(), node) == portNodes.end())
@@ -8518,6 +8664,24 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   }
   hosted->paramIndex_.build(hosted->params_);
   hosted->readProperties(allIndex);
+  // A plugin with no defaults of its own code's says them here, and starts
+  // from nothing if they are not restored: a sampler without its first sample.
+  {
+    bool required = false, wants = false;
+    for (const char* list : {"requiredFeature", "optionalFeature"})
+      for (const std::string& feature : allIndex.objects(description.id, lv2 + list))
+        if (feature == LV2_STATE__loadDefaultState) {
+          wants = true;
+          required = required || list[0] == 'r';
+        }
+    if (wants) {
+      Lv2Plugin::BundleState state = hosted->readBundleState(allIndex, description.id);
+      hosted->defaultState_ = !state.unreadable && !state.properties.empty();
+      if (required && !hosted->defaultState_) return nullptr;
+      if (hosted->defaultState_) hosted->applyState(std::move(state.properties), /*whole=*/true);
+      for (auto& p : hosted->properties_) p.changed = false; // how it starts is no news
+    }
+  }
 
   // Which atom port MIDI goes in and comes out of: the one that says it
   // carries midi:MidiEvent, else the first that says nothing of what it
@@ -8608,6 +8772,11 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
           preset.values.push_back(std::make_pair(found->second, (float) numtext::parseOr(value, 0.0)));
         }
         if (!preset.values.empty()) break;
+      }
+      hosted->presetState_.emplace_back();
+      for (const detail::TripleIndex* doc : sources) {
+        Lv2Plugin::BundleState& state = hosted->presetState_.back();
+        if (state.properties.empty() && !state.unreadable) state = hosted->readBundleState(*doc, preset.uri);
       }
     }
   }

@@ -984,6 +984,10 @@ const MAP = [
    "host.h: HostedProperty, HostedPropertyValue, numProperties(), " +
    "setPropertyValue(). tests/lv2_ports_test.cpp",
    "setPropertyValue"],
+  ["client", "LV2 state:state and state:loadDefaultState, for hosted plugins",
+   "host.h: a bundle's own state, and presets that are state, through " +
+   "loadPreset(). tests/lv2_ports_test.cpp",
+   "readBundleState"],
   ["client", "clap.log and lv2 log:log, for hosted plugins",
    "host.h: setPluginLog(), with PluginLogLevel. tests/host_bus_test.cpp, " +
    "lv2_ports_test.cpp",
