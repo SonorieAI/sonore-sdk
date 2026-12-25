@@ -12,7 +12,7 @@
 // is at a computable byte offset, and it is a different problem entirely for
 // FLAC, MP3 and Ogg, where finding frame N means decoding to it.
 //
-// So this covers WAV, AIFF and CAF, and REFUSES the compressed formats by name
+// So this covers WAV, Wave64, AIFF and CAF, and REFUSES the compressed formats by name
 // rather than pretending. A caller that hands it an MP3 is told to use
 // readAudioFile, which handles that properly, instead of being handed a
 // reader that silently decodes the whole thing on the first read and defeats
@@ -58,8 +58,8 @@ public:
   AudioFileReader& operator=(const AudioFileReader&) = delete; ///< Not copyable: one file, one position.
 
   /** Open the file at `path`, UTF-8, closing any file open before, and read
-   *  its header: a PCM, float, A-law or mu-law WAV, or an AIFF, AIFF-C
-   *  or CAF of the same. The samples stay on the disk. False, with error() saying why and the reader
+   *  its header: a PCM, float, A-law or mu-law WAV, or a Wave64, AIFF,
+   *  AIFF-C or CAF of the same. The samples stay on the disk. False, with error() saying why and the reader
    *  closed, for a file that cannot be opened, is compressed or is
    *  malformed. Not for the audio thread: it opens a file. */
   bool open(const char* path) {
@@ -91,13 +91,19 @@ public:
     } else if (std::memcmp(magic, "FORM", 4) == 0) {
       ok = parseAiff();
     } else if (std::memcmp(magic, "caff", 4) == 0) {
-      ok = parseCaf();
+      ok = parse([](uint64_t size, auto&& at, wavdetail::AudioLayout* found) {
+        return wavdetail::findCafAudio(size, at, found);
+      });
+    } else if (wavdetail::isWave64(magic, sizeof(magic))) {
+      ok = parse([](uint64_t size, auto&& at, wavdetail::AudioLayout* found) {
+        return wavdetail::findWave64Audio(size, at, found);
+      });
     } else {
       // Named, not guessed at. "Unsupported file" would send someone looking
       // for a corrupt header when the answer is that this reader is for
       // uncompressed audio and the other one is not.
       error_ =
-          "this reader streams WAV, AIFF and CAF only; a compressed file has to be decoded, so use "
+          "this reader streams WAV, Wave64, AIFF and CAF only; a compressed file has to be decoded, so use "
           "readAudioFile for it";
       close();
       return false;
@@ -358,23 +364,24 @@ private:
     return true;
   }
 
-  bool parseCaf() {
+  /** With `find`, one of the walks the whole-file readers take. */
+  template <typename Find> bool parse(Find&& find) {
     const int64_t size = fileSize();
-    wavdetail::CafLayout caf;
-    const bool found = wavdetail::findCafAudio(
-        size > 0 ? (uint64_t) size : 0,
-        [this](uint64_t at, void* into, size_t bytes) { return readAt((int64_t) at, into, bytes); }, &caf);
-    if (!found) {
-      error_ = caf.error;
+    wavdetail::AudioLayout layout;
+    const auto at = [this](uint64_t from, void* into, size_t bytes) {
+      return readAt((int64_t) from, into, bytes);
+    };
+    if (!find(size > 0 ? (uint64_t) size : 0, at, &layout)) {
+      error_ = layout.error;
       return false;
     }
-    channels_ = caf.channels;
-    sampleRate_ = caf.rate;
-    bits_ = caf.bits;
-    dataOffset_ = caf.audio;
-    aiff_ = caf.samples;
+    channels_ = layout.channels;
+    sampleRate_ = layout.rate;
+    bits_ = layout.bits;
+    dataOffset_ = layout.audio;
+    aiff_ = layout.samples;
     if (!channelsPlausible() || !classify(aiff_.kind, false)) return false;
-    frames_ = caf.bytes / ((uint64_t) channels_ * wavdetail::bytesOf(kind_));
+    frames_ = layout.bytes / ((uint64_t) channels_ * wavdetail::bytesOf(kind_));
     return true;
   }
 
@@ -456,7 +463,7 @@ private:
   uint32_t sampleRate_ = 0;
   uint16_t channels_ = 0, bits_ = 0;
   Sample kind_ = Sample::Float32;
-  wavdetail::AiffSamples aiff_; // none for a WAV
+  wavdetail::AiffSamples aiff_; // none for a WAV; a Wave64's and a CAF's too
   std::string error_;
 };
 

@@ -6624,6 +6624,96 @@ static void testAudioFiles() {
     std::remove(temp.c_str());
   }
 
+  // Wave64, whole and streamed: ffmpeg's, then ones built here.
+  {
+    sonore::WavData w64;
+    sonore::AudioFileReader r;
+    check(sonore::readAudioFile(path("ref16.w64").c_str(), &w64) && exact(ref, w64),
+          "a Wave64 decodes, SAMPLE-EXACT against the PCM reference");
+    std::vector<float> tail(200);
+    bool same = r.open(path("ref16.w64").c_str()) && r.numFrames() == ref.numFrames() &&
+                r.numChannels() == 2 && r.sampleRate() == ref.sampleRate && r.bitsPerSample() == 16 &&
+                r.read(r.numFrames() - 100, tail.data(), 200) == 100;
+    for (size_t k = 0; same && k < tail.size(); ++k)
+      same = tail[k] == ref.samples[ref.samples.size() - tail.size() + k];
+    check(same, "...and streams, its last frames where they belong");
+
+    const auto le = [](std::vector<uint8_t>& v, uint64_t value, int bytes) {
+      for (int k = 0; k < bytes; ++k) v.push_back((uint8_t) (value >> (8 * k)));
+    };
+    const auto chunk = [&](std::vector<uint8_t>& v, const char* name, uint64_t length) {
+      const uint8_t rest[12] = {0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A};
+      v.insert(v.end(), name, name + 4);
+      v.insert(v.end(), rest, rest + 12);
+      le(v, length, 8);
+    };
+    // `audio` in mono; `length` is what the data chunk says, `fact` the count
+    // of frames in a fact chunk, 0 for none; a five-byte chunk before it all.
+    const auto file = [&](uint16_t format, uint16_t bits, uint32_t rate, const std::vector<uint8_t>& audio,
+                          uint64_t length, uint64_t fact) {
+      std::vector<uint8_t> v = {'r', 'i', 'f', 'f', 0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 4, 0xC1, 0, 0};
+      le(v, 0, 8);
+      chunk(v, "wave", 0);
+      v.resize(v.size() - 8); // the form has a name and no length
+      chunk(v, "levl", 24 + 5);
+      v.insert(v.end(), {1, 2, 3, 4, 5, 0, 0, 0}); // to a multiple of eight
+      chunk(v, "fmt ", 24 + 40);
+      le(v, 0xFFFE, 2); // extensible, the format further on
+      le(v, 1, 2);
+      le(v, rate, 4);
+      le(v, (uint64_t) rate * bits / 8, 4);
+      le(v, bits / 8, 2);
+      le(v, bits, 2);
+      le(v, 22, 2);
+      le(v, bits, 2);
+      le(v, 4, 4);
+      le(v, format, 2);
+      v.insert(v.end(), {0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71});
+      if (fact) {
+        chunk(v, "fact", 24 + 8);
+        le(v, fact, 8);
+      }
+      chunk(v, "data", length);
+      v.insert(v.end(), audio.begin(), audio.end());
+      return v;
+    };
+    const std::string temp = sonoretest::tempDir() + "/sonore_wave64.w64";
+    const auto reads = [&](const std::vector<uint8_t>& bytes, const std::vector<float>& want) {
+      std::FILE* f = std::fopen(temp.c_str(), "wb");
+      if (!f) return false;
+      std::fwrite(bytes.data(), 1, bytes.size(), f);
+      std::fclose(f);
+      sonore::WavData whole;
+      sonore::AudioFileReader reader;
+      const bool read = sonore::readAudioFile(temp.c_str(), &whole), streams = reader.open(temp.c_str());
+      if (want.empty()) return !read && !streams && whole.samples.empty() && !reader.error().empty();
+      std::vector<float> streamed(16);
+      if (!read || !streams || reader.numFrames() != want.size() ||
+          reader.read(0, streamed.data(), 16) != want.size())
+        return false;
+      streamed.resize(want.size());
+      return whole.samples == want && streamed == want && whole.sampleRate == 48000;
+    };
+    const std::vector<uint8_t> pcm = {0, 0x40, 0, 0xC0, 0, 0x20}, floats = {0, 0, 0, 0x3F, 0, 0, 0, 0xBF};
+    const std::vector<float> three = {0.5f, -0.5f, 0.25f};
+    check(reads(file(1, 16, 48000, pcm, 24 + 6, 0), three) &&
+              reads(file(3, 32, 48000, floats, 24 + 8, 0), {0.5f, -0.5f}),
+          "a Wave64 of whole numbers and one of floats, past a chunk of an odd length");
+    check(reads(file(1, 16, 48000, pcm, 0, 0), three) && reads(file(1, 16, 48000, pcm, 1ull << 40, 0), three) &&
+              reads(file(1, 16, 48000, pcm, ~0ull, 0), three),
+          "...one whose length was never written, and ones that say more than is there");
+    // ffmpeg counts its padding: a mu-law zero is the loudest step there is.
+    const std::vector<uint8_t> padded = {0xFF, 0x80, 0xFF, 0, 0, 0, 0, 0};
+    const float loud = 32124.0f / 32768.0f;
+    check(reads(file(7, 8, 48000, padded, 24 + 8, 3), {0.0f, loud, 0.0f}) &&
+              reads(file(7, 8, 48000, padded, 24 + 8, 99), {0.0f, loud, 0.0f, -loud, -loud, -loud, -loud, -loud}),
+          "...and padding counted as audio is left off where the file says its length, and only then");
+    check(reads(file(2, 4, 48000, pcm, 24 + 6, 0), {}) && reads(file(1, 16, 0, pcm, 24 + 6, 0), {}) &&
+              reads({'r', 'i', 'f', 'f'}, {}),
+          "a Wave64 of ADPCM, of no sample rate, and a name alone are refused with a reason");
+    std::remove(temp.c_str());
+  }
+
   // The dispatcher: one entry point for whatever the user dropped.
   sonore::WavData any;
   check(sonore::readAudioFile(path("ref16_c8.flac").c_str(), &any) && exact(ref, any),

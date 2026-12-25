@@ -232,6 +232,7 @@ Numerics
 
 ### New
 
+- Wave64 (`.w64`) files open, the WAV with 64-bit lengths that Sound Forge and others write for long recordings: new `readWave64()`, from a path or from memory, and `readAudioFile()` and, streamed at any length, `AudioFileReader`. The samples a WAV can hold. `FileDialog::audioFilters()` offers `*.w64`.
 - CAF files open, Apple's container that Logic, GarageBand and iOS write: new `readCaf()`, from a path or from memory, and `readAudioFile()` and, streamed, `AudioFileReader` take them. PCM of 8 to 32 bits, 32 and 64-bit float and G.711, in either byte order; AAC and Apple Lossless in one are refused by name, and on a Mac are the system decoders' (`enableSystemAudioFormats()`). `FileDialog::audioFilters()` offers `*.caf`.
 - A-law and mu-law (G.711) WAV and AIFF-C open, in `readAudioFile()` and, streamed, in `AudioFileReader`. They were refused.
 - On Linux text dragged from another program reaches a `TextDragAndDropTarget`, as it does on Windows and macOS. A link out of a browser comes as its text.

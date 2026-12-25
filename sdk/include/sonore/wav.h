@@ -210,8 +210,8 @@ inline AiffSamples aiffSamplesOf(uint16_t bits, const uint8_t* encoding) {
   return out;
 }
 
-/** Where the audio of an Apple Core Audio Format file is, and what it is. */
-struct CafLayout {
+/** Where the audio of a CAF or a Wave64 is, and what it is. */
+struct AudioLayout {
   AiffSamples samples;
   uint32_t rate = 0;
   uint16_t channels = 0, bits = 0; ///< Channels are 0 for more than the field holds.
@@ -228,7 +228,7 @@ struct CafLayout {
  * padded. Uncompressed audio and G.711 are read; AAC and Apple Lossless,
  * which a CAF holds as often, are refused by name.
  */
-template <typename ReadAt> bool findCafAudio(uint64_t size, ReadAt&& readAt, CafLayout* out) {
+template <typename ReadAt> bool findCafAudio(uint64_t size, ReadAt&& readAt, AudioLayout* out) {
   const auto be32 = [](const uint8_t* p) {
     return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | (uint32_t) p[3];
   };
@@ -309,6 +309,89 @@ template <typename ReadAt> bool findCafAudio(uint64_t size, ReadAt&& readAt, Caf
   s.bigEndian = !(flags & 2u);
   if (s.kind == Sample::None || frames != 1)
     return refuse("the CAF samples are laid out in a way this reader does not know");
+  return true;
+}
+
+/** A Wave64 begins with this, where a WAV has the letters RIFF. */
+inline bool isWave64(const uint8_t* magic, size_t count) {
+  static const uint8_t riff[16] = {'r', 'i', 'f', 'f', 0x2E, 0x91, 0xCF, 0x11,
+                                   0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00};
+  return std::memcmp(magic, riff, count < 16 ? count : 16) == 0;
+}
+
+/**
+ * The same as findCafAudio() for a Wave64: Sony's WAV for long recordings,
+ * which Sound Forge, Vegas and others write. Its chunks are a WAV's, each
+ * named by sixteen bytes that begin with the WAV's four letters; a length is
+ * 64 bits and counts its own 24-byte head, and the next chunk starts at a
+ * multiple of eight.
+ */
+template <typename ReadAt> bool findWave64Audio(uint64_t size, ReadAt&& readAt, AudioLayout* out) {
+  static const uint8_t rest[12] = {0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A};
+  const auto refuse = [&](const char* why) {
+    out->error = why;
+    return false;
+  };
+  const auto named = [&](const uint8_t* chunk, const char* name) {
+    return std::memcmp(chunk, name, 4) == 0 && std::memcmp(chunk + 4, rest, 12) == 0;
+  };
+
+  uint8_t head[40];
+  if (size < sizeof(head) || !readAt(0, head, sizeof(head)) || !isWave64(head, 16) || !named(head + 24, "wave"))
+    return refuse("not a Wave64 file");
+
+  uint8_t fmt[40] = {0};
+  bool described = false, found = false;
+  uint64_t pos = sizeof(head), frames = 0;
+  while (size - pos >= 24) {
+    uint8_t chunk[24];
+    if (!readAt(pos, chunk, sizeof(chunk))) break;
+    const uint64_t length = readU32(chunk + 16) | (uint64_t) readU32(chunk + 20) << 32;
+    const bool data = named(chunk, "data");
+    // Cut short, or never finished: read as far as it goes, as a WAV. A
+    // recorder that has not got to the length yet has left nothing there.
+    const bool whole = length >= 24 && length <= size - pos;
+    if (data && !found) {
+      out->audio = pos + 24;
+      out->bytes = (whole ? length : size - pos) - 24;
+      found = true;
+    }
+    if (!whole) break;
+    if (named(chunk, "fmt ") && length >= 24 + 16) {
+      const uint64_t there = length - 24;
+      if (!readAt(pos + 24, fmt, there < sizeof(fmt) ? (size_t) there : sizeof(fmt))) break;
+      described = true;
+      if (there < sizeof(fmt)) fmt[24] = fmt[25] = 0; // no room for an extensible one's format
+    }
+    uint8_t count[8];
+    if (named(chunk, "fact") && length >= 24 + 8 && readAt(pos + 24, count, 8))
+      frames = readU32(count) | (uint64_t) readU32(count + 4) << 32;
+    const uint64_t next = length + (8 - length % 8) % 8;
+    if (next > size - pos) break;
+    pos += next;
+  }
+  if (!described || !found) return refuse("the Wave64 file has no fmt or data chunk");
+
+  uint16_t format = readU16(fmt);
+  if (format == 0xFFFE) format = readU16(fmt + 24);
+  out->channels = readU16(fmt + 2);
+  out->rate = readU32(fmt + 4);
+  out->bits = readU16(fmt + 14);
+  if (out->channels == 0 || out->rate == 0) return refuse("the Wave64 file has no channels or no sample rate");
+  out->samples.kind = sampleOf(format, out->bits, out->channels, readU16(fmt + 12));
+  out->samples.bigEndian = false;
+  if (out->samples.kind == Sample::None) {
+    char why[96];
+    std::snprintf(why, sizeof(why), "Wave64 format 0x%04X of %u bits is not PCM or float", (unsigned) format,
+                  (unsigned) out->bits);
+    return refuse(why);
+  }
+  // ffmpeg counts the padding after the samples as samples: up to seven bytes
+  // of zeros, which in mu-law are a click. Where the file says how many frames
+  // it has, those are left off, and nothing longer than padding can be.
+  const uint64_t frameBytes = (uint64_t) out->channels * bytesOf(out->samples.kind);
+  if (frames > 0 && frames <= out->bytes / frameBytes && out->bytes - frames * frameBytes < 8)
+    out->bytes = frames * frameBytes;
   return true;
 }
 

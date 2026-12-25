@@ -549,7 +549,7 @@ void testMemoryDecoding() {
   // written16.aiff and encoded.flac, but sdk_tests writes those when it runs
   // and they are gitignored: tests run in any order, and in a fresh checkout
   // this one ran first and found three files that did not exist yet.
-  const char* files[] = {"ref16.wav",     "ref24.wav",  "refmono.wav",  "tonal.wav",   "ref16be.aiff", "ref16.caf",
+  const char* files[] = {"ref16.wav",     "ref24.wav",  "refmono.wav",  "tonal.wav",   "ref16be.aiff", "ref16.caf",   "ref16.w64",
                          "ref16_c0.flac", "ref16_c8.flac", "ref24.flac", "refmono.flac", "ref.mp3",
                          "refmono.mp3",   "tonal.mp3",  "ref.ogg"};
   int matched = 0, total = 0, twins = 0;
@@ -567,6 +567,7 @@ void testMemoryDecoding() {
     bool okTwin = false;
     if (n.find(".wav") != std::string::npos) okTwin = readWav(bytes.data(), bytes.size(), &twin);
     else if (n.find(".aiff") != std::string::npos) okTwin = readAiff(bytes.data(), bytes.size(), &twin);
+    else if (n.find(".w64") != std::string::npos) okTwin = readWave64(bytes.data(), bytes.size(), &twin);
     else if (n.find(".caf") != std::string::npos) okTwin = readCaf(bytes.data(), bytes.size(), &twin);
     else if (n.find(".flac") != std::string::npos) okTwin = readFlac(bytes.data(), bytes.size(), &twin);
     else if (n.find(".mp3") != std::string::npos) okTwin = readMp3(bytes.data(), bytes.size(), &twin);
@@ -575,7 +576,7 @@ void testMemoryDecoding() {
   }
   char what[160];
   std::snprintf(what, sizeof what,
-                "readAudioFile from memory: %d of %d WAV/AIFF/CAF/FLAC/MP3/Ogg files decode to the file reader's bits, "
+                "readAudioFile from memory: %d of %d WAV/Wave64/AIFF/CAF/FLAC/MP3/Ogg files decode to the file reader's bits, "
                 "%d through the format's own twin",
                 matched, total, twins);
   check(matched == total && twins == total, what);
