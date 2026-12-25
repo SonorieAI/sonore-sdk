@@ -1465,17 +1465,37 @@ public:
     parent.reset();
     for (Binding& b : vars) Access::dropRef(b.value, out);
     vars.clear();
+    index_.reset();
     Access::dropRef(thisValue, out);
   }
   Binding* find(const std::string& name) {
+    if (index_) {
+      const auto it = index_->find(name);
+      return it == index_->end() ? nullptr : &vars[it->second];
+    }
     for (Binding& b : vars)
       if (b.name.size() == name.size() && b.name == name) return &b;
     return nullptr;
   }
+  /** A name find() does not know. Each was looked for among all those before
+   *  it, and declaring does not count as a step of the script: one megabyte
+   *  of `let`s ran for a minute past any time limit, deaf to stop(). Past a
+   *  handful they have an index, as an object's properties do. */
+  void add(const std::string& name, const JsVar& value, uint8_t flags) {
+    vars.push_back(Binding{name, value, flags});
+    if (index_) index_->emplace(name, (uint32_t) (vars.size() - 1));
+    else if (vars.size() > kUnindexed) reindex();
+  }
+  void copyVars(const Scope& from) {
+    vars = from.vars;
+    index_.reset();
+    if (vars.size() > kUnindexed) reindex();
+  }
   void recharge() {
     if (!meter) return;
     const long long now =
-        (long long) (sizeof(Scope) + 48 + vars.capacity() * (sizeof(Binding) + 16));
+        (long long) (sizeof(Scope) + 48 + vars.capacity() * (sizeof(Binding) + 16) +
+                     (index_ ? vars.size() * (sizeof(std::string) + 48) : 0));
     meter->bytes += now - charged;
     charged = now;
   }
@@ -1487,6 +1507,15 @@ public:
   bool isFunction = false; // where `var` declarations land
   std::shared_ptr<Meter> meter;
   long long charged = 0;
+
+private:
+  static constexpr size_t kUnindexed = 16;
+  void reindex() {
+    index_.reset(new std::unordered_map<std::string, uint32_t>());
+    index_->reserve(vars.size() * 2);
+    for (size_t i = 0; i < vars.size(); ++i) index_->emplace(vars[i].name, (uint32_t) i);
+  }
+  std::unique_ptr<std::unordered_map<std::string, uint32_t>> index_;
 };
 
 inline void FunctionObject::gcVisit(std::vector<const GcNode*>& out) const {
@@ -2157,6 +2186,8 @@ private:
   std::vector<size_t> match_; // for each '(' the index of its ')'
   size_t at_ = 0;
   std::vector<Context> ctx_;
+  /** The `var`s of each function being read that has many: see addVar(). */
+  std::unordered_map<const std::vector<std::string>*, std::unordered_set<std::string>> varsSeen_;
   int closures_ = 0;
 
   void setTokens(const std::vector<Token>& tokens) {
@@ -2253,7 +2284,15 @@ private:
 
   void addVar(const std::string& name) {
     std::vector<std::string>* names = ctx_.back().varNames;
-    if (std::find(names->begin(), names->end(), name) == names->end()) names->push_back(name);
+    if (names->size() <= 16) {
+      if (std::find(names->begin(), names->end(), name) == names->end()) names->push_back(name);
+      return;
+    }
+    // Many of them: a list searched for each is a script that takes a minute
+    // to read (Scope::add).
+    std::unordered_set<std::string>& seen = varsSeen_[names];
+    if (seen.empty()) seen.insert(names->begin(), names->end());
+    if (seen.insert(name).second) names->push_back(name);
   }
 
   /** Marks a block (or body) that declares something lexically, so that only
@@ -2614,6 +2653,7 @@ private:
     markLexical(*body);
     code.body = std::move(body);
     ctx_.pop_back();
+    varsSeen_.erase(&code.varNames);
   }
 
   bool arrowAhead() const {
@@ -3974,7 +4014,7 @@ public:
     if (code.usesArguments && !code.isArrow && !scope->find("arguments"))
       bind(*scope, "arguments", arrayOf(std::vector<JsVar>(args, args + n)));
     for (const std::string& v : code.varNames)
-      if (!scope->find(v)) scope->vars.push_back(Binding{v, JsVar(), 0});
+      if (!scope->find(v)) scope->add(v, JsVar(), 0);
     scope->recharge();
     return scope;
   }
@@ -4057,7 +4097,7 @@ public:
       b->flags = flags;
       return;
     }
-    s.vars.push_back(Binding{name, value, flags});
+    s.add(name, value, flags);
   }
 
   SONORE_JS_NOINLINE JsVar lookup(const std::string& name, Scope* s) {
@@ -4145,7 +4185,7 @@ public:
 
   ScopePtr copyScope(const ScopePtr& s) {
     ScopePtr c = newScope(s->parent);
-    c->vars = s->vars;
+    c->copyVars(*s);
     c->recharge();
     return c;
   }
@@ -4257,7 +4297,7 @@ public:
   void initialiseLexical(Scope& s, const std::string& name, const JsVar& v, bool isConst) {
     Binding* b = s.find(name);
     if (!b) {
-      s.vars.push_back(Binding{name, v, (uint8_t) (isConst ? Binding::kConst : 0)});
+      s.add(name, v, (uint8_t) (isConst ? Binding::kConst : 0));
       s.recharge();
       return;
     }

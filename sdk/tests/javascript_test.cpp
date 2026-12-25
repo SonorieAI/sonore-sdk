@@ -609,6 +609,51 @@ static void limits() {
     check(js.evaluate("1 + 1").toInt() == 2, "and the engine runs the next script normally");
   }
   {
+    // Declaring is no step of the script, so no limit sees it: every name was
+    // looked for among all those before it, and a megabyte of them ran for the
+    // better part of a minute under a limit of a second.
+    const auto many = [](const char* before, const char* each, const char* after, int n) {
+      std::string code = before;
+      for (int i = 0; i < n; ++i) {
+        std::string one = each;
+        for (size_t at; (at = one.find('#')) != std::string::npos;) one.replace(at, 1, std::to_string(i));
+        code += one;
+      }
+      return code + after;
+    };
+    const char* kinds[][3] = {{"", "let a#=#;", "a7+a149998"},
+                              {"function f(){", "var a#=#;", "return a7+a149998}f()"},
+                              {"{", "function a#(){return #}", "a7()+a149998()}"},
+                              {"function g(", "a#,", "z){return a7===undefined&&z===undefined?150005:0}g(1)"}};
+    int good = 0;
+    double longest = 0.0;
+    for (const auto& k : kinds) {
+      JavascriptEngine js;
+      js.maximumMemoryBytes = (size_t) 256 << 20;
+      js.maximumExecutionTime = 600; // a sanitizer build is many times slower
+      JavascriptEngine::Result r;
+      const std::string code = many(k[0], k[1], k[2], 150000);
+      const auto t0 = std::chrono::steady_clock::now();
+      const JsVar sum = js.evaluate(code, &r);
+      longest = (std::max)(longest, secondsSince(t0));
+      if (r.wasOk() && sum.toInt() == 150005) ++good;
+      else std::printf("    %s%s -> %s\n", k[0], k[1], r.getDescription().c_str());
+    }
+    std::printf("  ---- 150,000 names in one scope: %.2f s at most ----\n", longest);
+    check(good == 4, "150,000 variables, functions or parameters in one scope are each found again");
+    check(longest < 8.0, "...without comparing each with every other, which took 40 s and more");
+    JavascriptEngine js;
+    JavascriptEngine::Result r;
+    js.evaluate(many("{", "const a#=#;", "b=1;let b}", 40), &r);
+    check(r.failed() && r.getErrorMessage().find("before initialization") != std::string::npos,
+          "among many names one is still not there before its declaration");
+    js.evaluate(many("{", "const a#=#;", "a33=1}", 40), &r);
+    check(r.failed() && r.getErrorMessage().find("constant") != std::string::npos, "...and a constant is still one");
+    check(js.evaluate(many("var fs=[];for(let i=0,", "a#=#,", "z=0;i<3;i++)fs.push(function(){return i+a30});fs[0]()*100+fs[2]()", 40))
+                  .toInt() == 3032,
+          "...and every turn of a loop still has its own");
+  }
+  {
     JavascriptEngine js;
     JavascriptEngine::Result r;
     js.evaluate("function down(n) { return n == 0 ? 0 : 1 + down(n - 1); } down(200)", &r);
