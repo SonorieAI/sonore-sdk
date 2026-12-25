@@ -4592,7 +4592,9 @@ const MAP = [
    "the test's own and under openbox): the client area where it was asked to be " +
    "with a border round it, one window active at a time, maximise, minimise and " +
    "full screen by the program and by the user, states asked for while hidden, " +
-   "fixed and limited sizes, the drawn bar's drag. The NSWindow frame is compiled only",
+   "fixed and limited sizes, the drawn bar's drag. RUN on macOS " +
+   "(tests/desktop_window_cocoa_test): the same but for minimising and full screen, " +
+   "which whoever is at the Mac would see",
    "class DocumentWindow : public ResizableWindow"],
   ["gui", "NativeMessageBox / MessageBoxOptions / ScopedMessageBox",
    "gfx/message_box.h: NativeMessageBox (show, showAsync, showScopedAsync and the " +

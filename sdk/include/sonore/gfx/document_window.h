@@ -1225,6 +1225,7 @@ public:
               bool topMost) {
     destroy();
     flags_ = flags;
+    fixedZoomed_ = false;
     // AppKit wants its application object before any window.
     cocoa::msg<id>(cocoa::cls("NSApplication"), sel_registerName("sharedApplication"));
     unsigned long mask = 0; // NSWindowStyleMaskBorderless
@@ -1295,8 +1296,6 @@ public:
   void show(bool visible) {
     if (!window_) return;
     if (visible) {
-      if (pendingMaximise_ && !isZoomedNow()) cocoa::msg<void>(window_, sel_registerName("zoom:"), (id) nullptr);
-      pendingMaximise_ = false;
       cocoa::msg<void>(window_, sel_registerName("makeKeyAndOrderFront:"), (id) nullptr);
       if (pendingMinimise_) cocoa::msg<void>(window_, sel_registerName("miniaturize:"), (id) nullptr);
       pendingMinimise_ = false;
@@ -1343,22 +1342,38 @@ public:
   }
 
   void setMaximised(bool on) {
-    if (!window_) return;
-    if (!isShowing()) {
-      pendingMaximise_ = on;
+    if (!window_ || on == isMaximised()) return;
+    if (flags_ & TopLevelWindow::windowIsResizable) {
+      cocoa::msg<void>(window_, sel_registerName("zoom:"), (id) nullptr);
       return;
     }
-    if (on != isZoomedNow()) cocoa::msg<void>(window_, sel_registerName("zoom:"), (id) nullptr);
+    // AppKit zooms no window that the user may not resize.
+    using SetFrameFn = void (*)(id, SEL, cocoa::CGRect2, BOOL);
+    cocoa::CGRect2 to = unzoomed_;
+    if (on) {
+      id screen = cocoa::msg<id>(window_, sel_registerName("screen")); // none while it is hidden
+      if (!screen) screen = cocoa::msg<id>(cocoa::cls("NSScreen"), sel_registerName("mainScreen"));
+      if (!screen) return;
+      unzoomed_ = cocoa::msgRect<cocoa::CGRect2>(window_, sel_registerName("frame"));
+      to = cocoa::msgRect<cocoa::CGRect2>(screen, sel_registerName("visibleFrame"));
+    }
+    fixedZoomed_ = on;
+    reinterpret_cast<SetFrameFn>(objc_msgSend)(window_, sel_registerName("setFrame:display:"), to, (BOOL) YES);
   }
-  bool isMaximised() const { return pendingMaximise_ || isZoomedNow(); }
+  bool isMaximised() const {
+    // AppKit's isZoomed is YES for any window that cannot be resized.
+    if (!(flags_ & TopLevelWindow::windowIsResizable)) return fixedZoomed_;
+    return window_ && cocoa::msg<BOOL>(window_, sel_registerName("isZoomed"));
+  }
 
   void setMinimised(bool on) {
     if (!window_) return;
-    if (!isShowing() && on) {
-      pendingMinimise_ = true;
+    const bool is = cocoa::msg<BOOL>(window_, sel_registerName("isMiniaturized"));
+    if (!is && !isShowing()) { // in the Dock it is not showing either
+      pendingMinimise_ = on;
       return;
     }
-    cocoa::msg<void>(window_, sel_registerName(on ? "miniaturize:" : "deminiaturize:"), (id) nullptr);
+    if (on != is) cocoa::msg<void>(window_, sel_registerName(on ? "miniaturize:" : "deminiaturize:"), (id) nullptr);
   }
   bool isMinimised() const {
     return pendingMinimise_ ||
@@ -1403,6 +1418,9 @@ public:
     if (c.aspectRatio > 0.0f)
       reinterpret_cast<SetSizeFn>(objc_msgSend)(window_, sel_registerName("setContentAspectRatio:"),
                                                 cocoa::CGSize2{(double) c.aspectRatio, 1.0});
+    else // how AppKit is told that there is none: the two replace each other
+      reinterpret_cast<SetSizeFn>(objc_msgSend)(window_, sel_registerName("setContentResizeIncrements:"),
+                                                cocoa::CGSize2{1.0, 1.0});
   }
 
   void setIcon(const Bitmap&) {
@@ -1418,8 +1436,6 @@ public:
   void activeChanged(bool active) { owner_->frameActiveChanged(active); }
 
 private:
-  bool isZoomedNow() const { return window_ && cocoa::msg<BOOL>(window_, sel_registerName("isZoomed")); }
-
   static Class windowClass() {
     static Class klass = [] {
       char name[96];
@@ -1462,7 +1478,9 @@ private:
   id window_ = nullptr;
   id delegate_ = nullptr;
   int flags_ = 0;
-  bool pendingMaximise_ = false, pendingMinimise_ = false;
+  bool pendingMinimise_ = false;
+  bool fixedZoomed_ = false;  // maximised, a window of a fixed size
+  cocoa::CGRect2 unzoomed_{}; // where it was before
 };
 
 /** NO, always: closing is the owner's decision (userTriedToCloseWindow). */

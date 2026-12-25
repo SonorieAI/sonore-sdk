@@ -504,6 +504,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - macOS: a `VideoReader` that cannot decode the rest of a file says so in `lastError()`. It looked like a clean end.
 - macOS: `VideoReader` and `VideoComponent` give the size of the frames of an anamorphic file, not the size it is shown at.
 - `gfx/video.h` and `audio_coreaudio_input.h` on macOS, and `audio_alsa_input.h` on Linux, compile when they are included on their own.
+- macOS: a `ResizableWindow` that is not resizable can be maximised by the program, and `isFullScreen()` is not true of it before. AppKit calls every window of a fixed size zoomed and zooms none.
+- macOS: maximising or minimising asked for while a `TopLevelWindow` is hidden can be undone while it is hidden.
+- macOS: `setFixedAspectRatio(0)` frees the window's shape. It kept the last one.
 - Linux: a `TopLevelWindow` is the active window while the user works in it. Passing the keyboard on to its content counted as losing it, so `isActiveWindow()` was never true for long.
 - Linux: a `TopLevelWindow` stays where it is put. The position was taken for its border's corner, so it moved down by a title bar each time its bounds were set, its frame was remade or it was shown again.
 - Linux: a `ResizableWindow` that is not resizable can be resized by the program, and can be maximised and in kiosk mode. The window manager was told that its size was fixed first.
