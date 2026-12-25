@@ -2,17 +2,14 @@
 //
 // The macOS end of accessibility: handing our component tree to NSAccessibility.
 //
-// ── Written, compiled, never run ────────────────────────────────────────────
+// ── What has been run ───────────────────────────────────────────────────────
 //
-// Said first, as window_cocoa.h says it: as of 2026-10-14 no machine in this
-// project has executed a line of this file. It has been COMPILED, on Windows,
-// against the Objective-C runtime shim in tests/au_shim (tests/
-// mac_syntax_mac_input.cpp), which proves every name exists and every call has
-// the right shape -- and not that VoiceOver hears anything. The Windows bridge
-// (uia_win32.h) is verified by being the screen reader; this one is verified by
-// nobody until a Mac developer runs tests/mac_input_selftest.cpp, which asks
-// AppKit -- through the same attribute API the accessibility server uses --
-// what this file exposes, and prints it.
+// tests/mac_input_selftest.cpp asks a real view and its elements, on a Mac, by
+// the methods AppKit calls on a reader's behalf: what is there, what it reads,
+// where it is on the screen, pressing, setting and focusing it, and an editor
+// that closes while it is being asked. The Windows bridge (uia_win32.h) is
+// verified by being the screen reader; that takes a permission here, so what
+// VoiceOver says of this one is for a person to hear (--wait).
 //
 // ── The shape ───────────────────────────────────────────────────────────────
 //
@@ -366,7 +363,9 @@ public:
   bool focus(id element) {
     Component* c = liveComponentOf(element);
     if (!c || !router_ || !c->takesKeyboardFocus()) return false;
+    const Kept kept(element);
     router_->setFocus(c);
+    if (rootOf(element) != this) return true; // what took the focus closed the window
     id win = window();
     if (win) send<BOOL>(win, sel("makeFirstResponder:"), view_);
     afterChange(element, true);

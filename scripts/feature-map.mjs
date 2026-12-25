@@ -2070,15 +2070,12 @@ const MAP = [
    "every action through real widgets, the element matching, the " +
    "announcer\'s rate limits and the flip with known numbers; " +
    "native_window_test still reads Gain, Freq and Shape through a real UIA " +
-   "client with the table behind it. COMPILED, NOT RUN: the bridge itself, " +
-   "with MSVC /W4 and clang against tests/au_shim, for arm64 and x86_64 " +
-   "(tests/mac_syntax_mac_input.cpp). No Mac has executed a line of it. " +
-   "tests/mac_input_selftest.cpp, macOS only, is what a Mac developer runs: " +
-   "it asks AppKit through the attribute API -- the path the accessibility " +
-   "server takes for VoiceOver -- for the tree, performs AXIncrement and " +
-   "AXPress, sets AXValue and AXFocused, hit-tests, and checks every frame " +
-   "against AppKit\'s own conversion. Until somebody has, this is written, " +
-   "not known to work",
+   "client with the table behind it. The bridge itself is RUN on an Intel Mac by " +
+   "tests/mac_input_selftest.cpp, by the methods AppKit calls for a reader: the " +
+   "tree, what each control reads, increment and press, setting a value and the " +
+   "focus, hit tests, every frame against AppKit\'s own conversion, and an " +
+   "editor closed by what the reader did. What VoiceOver says of it is for a " +
+   "person to hear (--wait)",
    "class MacAccessibilityRoot"],
   ["gui", "AlertWindow / DialogWindow",
    "gfx/alert.h: AlertOverlay. A plugin had NO way to tell the user anything -- " +
@@ -2737,15 +2734,13 @@ const MAP = [
    "and setText interrupting a composition, XIM preedit draws and caret " +
    "moves -- 113 checks with the accessibility ones, clean under " +
    "AddressSanitizer; native_window_test still places the Windows " +
-   "composition point beside the caret. COMPILED, NOT RUN: the macOS half " +
-   "(au_shim, arm64 and x86_64, MSVC and clang) and the X11 half (the real " +
-   "Xlib.h, MSVC and clang). There is no Mac, no X server and no input " +
-   "method here, and the Xvfb x11_window_test runs under has no input " +
-   "method server. tests/mac_input_selftest.cpp drives NSTextInputClient " +
-   "through the view and a real keyDown:; tests/x11_input_selftest.cpp " +
+   "composition point beside the caret. tests/mac_input_selftest.cpp, RUN on an " +
+   "Intel Mac, drives NSTextInputClient through the view -- a Japanese " +
+   "composition, its ranges, where it is on the screen, its commit -- and a " +
+   "keyDown:. The X11 half is not run with an input method: the Xvfb that " +
+   "x11_window_test runs under has none. tests/x11_input_selftest.cpp " +
    "prints what was negotiated, checks the spot is the caret, and echoes " +
-   "every composition and commit while a developer types. Until somebody " +
-   "has typed into them, both are written, not known to work",
+   "every composition and commit while a developer types",
    "class TextInputSession"],
   ["gui", "ModalComponentManager",
    "gfx/alert.h: Overlay and AlertOverlay, which are drawn INSIDE the editor " +

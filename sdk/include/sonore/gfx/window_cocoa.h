@@ -2,18 +2,9 @@
 //
 // The Cocoa window, so the native UI runs on the third platform.
 //
-// ── Written, compiled, never run ────────────────────────────────────────────
-//
-// Say it plainly at the top rather than let a green build imply more than it
-// earned: no machine in this project has executed a line of this file. macOS CI
-// is the only one that could and it has not started a job since the account's
-// spending limit was reached. What HAS happened is that a compiler has read it,
-// against the shim in tests/au_shim -- so every name exists, every call has the
-// right argument count, and the file is internally consistent. That is a real
-// class of error caught, and it is not the same as working.
-//
-// The Win32 and X11 peers are checked against real windows with real events.
-// This one is not, and the feature map says so.
+// Checked against real windows and AppKit's own events, on an Intel Mac:
+// tests/cocoa_window_test.cpp, tests/desktop_window_cocoa_test.cpp and
+// tests/mac_input_selftest.cpp.
 //
 // ── Written against the runtime, not in Objective-C ─────────────────────────
 //
@@ -45,10 +36,9 @@
 //    looks like an editor whose controls respond a title-bar's height away
 //    from where they are.
 //
-// ── Screen readers and input methods (2026-10-14, compiled, not run) ────────
+// ── Screen readers and input methods ────────────────────────────────────────
 //
-// The view is also the way in for VoiceOver and for input methods, and both
-// are as unrun as the rest of this file:
+// The view is also the way in for VoiceOver and for input methods:
 //
 //  - Accessibility: the view is an AXGroup whose children are the elements of
 //    gfx/accessibility_mac.h, the NSAccessibility bridge over the same model
@@ -65,8 +55,8 @@
 //    path they always took -- a knob has nothing to compose into, and an input
 //    method that ate its keys would swallow the host's shortcuts.
 //
-// tests/mac_input_selftest.cpp is what a Mac developer runs to see what both
-// expose; until somebody has, treat both as written and not working.
+// tests/mac_input_selftest.cpp shows what both expose; with --wait it keeps the
+// window up to try them by hand.
 #pragma once
 
 #if defined(__APPLE__) || defined(SONORE_APPLE_SYNTAX_CHECK)

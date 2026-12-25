@@ -24,10 +24,8 @@
 // This file on its own is not a screen reader integration -- it is what a
 // bridge READS. gfx/uia_win32.h is the Windows bridge and is verified against a
 // real UI Automation client. gfx/accessibility_mac.h is the macOS bridge, onto
-// NSAccessibility, and as of 2026-10-14 it has been COMPILED against a shim of
-// Apple's declarations and never run: no Mac is in this loop. So on Windows a
-// reader is known to hear a plugin built with this; on macOS it should, and
-// tests/mac_input_selftest.cpp is what a Mac developer runs to find out.
+// NSAccessibility, asked on a Mac by the methods AppKit calls for a reader
+// (tests/mac_input_selftest.cpp).
 //
 // (This paragraph said "nothing here reaches UI Automation" until the Windows
 // bridge landed one commit later, and "macOS has none yet" until the Mac one

@@ -504,6 +504,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - macOS: a `VideoReader` that cannot decode the rest of a file says so in `lastError()`. It looked like a clean end.
 - macOS: `VideoReader` and `VideoComponent` give the size of the frames of an anamorphic file, not the size it is shown at.
 - `gfx/video.h` and `audio_coreaudio_input.h` on macOS, and `audio_alsa_input.h` on Linux, compile when they are included on their own.
+- macOS: a screen reader that gives the focus to a control may close the editor by it. The accessibility bridge went on with the closed window.
 - macOS: a `ResizableWindow` that is not resizable can be maximised by the program, and `isFullScreen()` is not true of it before. AppKit calls every window of a fixed size zoomed and zooms none.
 - macOS: maximising or minimising asked for while a `TopLevelWindow` is hidden can be undone while it is hidden.
 - macOS: `setFixedAspectRatio(0)` frees the window's shape. It kept the last one.
