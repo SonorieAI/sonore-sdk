@@ -524,7 +524,7 @@ public:
    *  a drop whose handler closes the window that owns it. */
   OleDropTarget(MouseRouter& router, Component& root, ToLogical toLogical,
                 std::shared_ptr<void> keep = nullptr)
-      : router_(&router), text_(root), toLogical_(std::move(toLogical)), keep_(std::move(keep)) {}
+      : router_(&router), keep_(std::move(keep)), text_(root), toLogical_(std::move(toLogical)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;

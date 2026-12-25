@@ -606,6 +606,9 @@ inline void writeUiNotify(Plugin* self) {
   seq->body.unit = 0;
   seq->body.pad = 0;
 
+  // Events are placed from the start of the whole atom: from its body member,
+  // GCC for ARM warned that they do not fit in the member.
+
   // ── Which keys are sounding ─────────────────────────────────
   //
   // The last thing an LV2 interface could not see that the others could. Sent
@@ -619,7 +622,7 @@ inline void writeUiNotify(Plugin* self) {
                                self->shared.notes.word(2), self->shared.notes.word(3)};
     const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + (uint32_t) sizeof(words);
     if (seq->atom.size + need <= capacity) {
-      auto* ev = (LV2_Atom_Event*) ((uint8_t*) &seq->body + seq->atom.size);
+      auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
       ev->time.frames = 0;
       ev->body.size = (uint32_t) sizeof(words);
       ev->body.type = self->uridNotes;
@@ -642,7 +645,7 @@ inline void writeUiNotify(Plugin* self) {
   // worse than a page that is told nothing yet.
   if (seq->atom.size + need > capacity) return;
 
-  auto* ev = (LV2_Atom_Event*) ((uint8_t*) &seq->body + seq->atom.size);
+  auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
   ev->time.frames = 0;
   ev->body.size = payload;
   ev->body.type = self->uridStateJson;

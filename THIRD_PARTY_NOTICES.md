@@ -66,11 +66,12 @@ v1.22.
 `minimp3` and `stb_vorbis` are compiled inside an **anonymous namespace**, so
 each translation unit gets an internal-linkage copy: a header-only SDK that
 emitted external symbols from vendored C would collide the moment a plugin was
-built from two files. For that, both files carry one more local change, marked
+built from two files. For that, both files carry a local change, marked
 `SONORE LOCAL CHANGE`: their `extern "C"` blocks are skipped when
 `SONORE_CODEC_CPP_LINKAGE` is defined, which `audiofile_codecs.h` does, because
 C language linkage made MSVC give the functions external linkage even inside
-the anonymous namespace.
+the anonymous namespace. `minimp3` has two constants under the same mark, written as
+its own `VSET` so that MSVC for ARM64 compiles them; they are the same numbers.
 
 ## Fetched at build time, never vendored
 

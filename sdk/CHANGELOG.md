@@ -502,6 +502,11 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Windows on ARM: a program that reads audio files compiles. `minimp3.h` built its constants in a way MSVC's `arm_neon.h` does not take.
+- Windows: a licence file that another program holds for a moment is waited for. It was taken for no licence, and a plugin that was paid for loaded as a demo until its editor was opened.
+- Windows: `PluginCache::load()` waits in the same way. A cache held as a host started was no cache, and the scan that followed wrote that over it, blacklist included.
+- Windows: saving settings or a plugin cache waits up to half a second for a file in use, in a DAW as anywhere. It gave up after a tenth of that where the system timer was set finer.
+- LV2: no `-Wstringop-overflow` warning from GCC for ARM.
 - Windows: a request header WinHTTP cannot write no longer takes every other one with it, `Authorization` included, in a request that went out all the same. A header's bytes are sent as they were given, on macOS as well, and one that is refused fails the request.
 - macOS: an address with bytes that are not UTF-8 is refused by `WebInputStream`. It was an Objective-C exception, which ends the program.
 - `TopLevelWindow`: a new frame (`setUsingNativeTitleBar`, `setResizable`) for a window that is maximised, minimised or has the whole screen leaves it so, and it goes back to the size it had. It stayed as big as the screen, and on Windows a minimised one was put off the desktop.

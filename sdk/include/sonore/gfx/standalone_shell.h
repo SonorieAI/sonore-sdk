@@ -51,7 +51,7 @@ public:
   /** Round `editor`, which may be null for the bar alone. `takesAudio` is
    *  whether the plugin has an input worth choosing: an effect, not a synth. */
   StandaloneShell(std::unique_ptr<AudioProcessorEditor> editor, bool takesAudio)
-      : editor_(std::move(editor)), takesAudio_(takesAudio), panel_(takesAudio) {
+      : editor_(std::move(editor)), panel_(takesAudio) {
     if (editor_) {
       editor_->onOpenComboMenu = [this](ComboBox& box) { openComboMenu(box); };
       addChild(editor_.get());
@@ -200,7 +200,6 @@ private:
   }
 
   std::unique_ptr<AudioProcessorEditor> editor_;
-  bool takesAudio_;
   bool outputOpen_ = false;
   Button settings_{"Audio settings"};
   Label status_;
