@@ -2999,6 +2999,8 @@ inline bool stateSaveFor(const clap_plugin_t* plugin, const clap_ostream_t* stre
   }, scope);
 }
 
+inline void announceRestoredPreset(Instance* inst); // with the presets, below
+
 inline bool stateLoadFor(const clap_plugin_t* plugin, const clap_istream_t* stream, StateScope scope) {
   Instance* inst = self(plugin);
   if (!loadStateBody(inst, [stream](void* data, size_t size) -> size_t {
@@ -3019,6 +3021,7 @@ inline bool stateLoadFor(const clap_plugin_t* plugin, const clap_istream_t* stre
       hostParams->rescan(inst->host, CLAP_PARAM_RESCAN_VALUES);
   }
   announceNoteNamesIfChanged(inst);
+  announceRestoredPreset(inst);
   return true;
 }
 
@@ -3198,15 +3201,10 @@ inline std::string factoryPresetFile(int index) {
   return fileExists(path) ? path : std::string();
 }
 
-/**
- * [main-thread] After the PLUGIN loaded a preset (its own browser, not the
- * host's): tell a CLAP host which one, through clap_host_preset_load's
- * "loaded", so the host's preset browser can show the same preset as the
- * plugin's. A preset the host loaded through preset-load is not reported
- * back -- the host already knows.
- */
-inline void announcePresetToHost(Instance* inst, const PresetManager::Selection& selection) {
-  if (inst->onPresetSelected) inst->onPresetSelected(inst->formatContext);
+/** [main-thread] Tell a CLAP host which preset the plugin is on, through
+ *  clap_host_preset_load's "loaded", so that the host's preset browser can
+ *  show the same one as the plugin's. */
+inline void tellClapHostThePreset(Instance* inst, const PresetManager::Selection& selection) {
   if (!inst->host) return;
   const auto* ext = static_cast<const clap_host_preset_load_t*>(
       inst->host->get_extension(inst->host, CLAP_EXT_PRESET_LOAD));
@@ -3226,6 +3224,14 @@ inline void announcePresetToHost(Instance* inst, const PresetManager::Selection&
       ext->loaded(inst->host, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, key);
     }
   }
+}
+
+/** [main-thread] After the PLUGIN loaded a preset (its own browser, not the
+ *  host's). A preset the host loaded through preset-load is not reported
+ *  back -- the host already knows. */
+inline void announcePresetToHost(Instance* inst, const PresetManager::Selection& selection) {
+  if (inst->onPresetSelected) inst->onPresetSelected(inst->formatContext);
+  tellClapHostThePreset(inst, selection);
 }
 
 /** The descriptor's identity, as the preset files carry it. */
@@ -3257,6 +3263,25 @@ inline PresetManager& presetsOf(Instance* inst) {
   hooks.loaded = [inst](const PresetManager::Selection& s) { announcePresetToHost(inst, s); };
   presets.setHooks(std::move(hooks));
   return presets;
+}
+
+/** [main-thread] After a session loaded: it says which preset it was made
+ *  from, and the host cannot read that. One of the user's that is not on
+ *  this computer is a file the host could not open, and goes unsaid. */
+inline void announceRestoredPreset(Instance* inst) {
+  const PresetManager::Selection selection = inst->presets.selection();
+  if (selection.origin == PresetManager::Origin::User) {
+    // Its folder is known once the presets are set up, which a plugin on none
+    // of the user's does without. A name, and not a way out of that folder:
+    // it came with the session.
+    if (selection.fileName.empty() || selection.fileName.find_first_of("/\\:") != std::string::npos ||
+        !fileExists(joinPath(presetsOf(inst).store().folder(), selection.fileName)))
+      return;
+  } else if (selection.origin == PresetManager::Origin::Factory &&
+             (!kDesc.presets || selection.factoryIndex < 0 || selection.factoryIndex >= kDesc.numPresets)) {
+    return;
+  }
+  tellClapHostThePreset(inst, selection);
 }
 
 // ── Latency ──────────────────────────────────────────────────────────────────

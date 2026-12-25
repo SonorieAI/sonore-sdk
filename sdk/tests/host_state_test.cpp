@@ -255,6 +255,18 @@ static void presets(const PluginDescription& d) {
   p = fresh();
   p->loadPreset(last);
   check(alike(preset, kept(d, *p)), n + "saved at once");
+  // The session says which preset it was made from. LV2 has no word for it.
+  if (d.format != "LV2") {
+    auto from = [&](HostedPlugin& saved) {
+      std::vector<uint8_t> state;
+      auto q = loadPlugin(d);
+      return saved.saveState(state) && q && q->loadState(state.data(), state.size()) ? q->currentPreset() : -2;
+    };
+    const int same = from(*p);
+    p->setParameterValue(kKnob, odd);
+    block(*p);
+    check(same == last && from(*p) == last, n + "a session loaded is on the preset it was made from");
+  }
   p = fresh();
   p->setParameterValue(kKnob, odd);
   p->loadPreset(last);

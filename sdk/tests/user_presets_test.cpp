@@ -1008,6 +1008,43 @@ void testPlugin(const std::string& root) {
     check(q.load(clean) && q.presets().currentName() == "My Sound" && !q.presets().isDirty() &&
               q.presets().currentIsUser(),
           "a session saved on \"My Sound\" reopens on \"My Sound\", unmodified");
+    // And the host's browser hears of it, which cannot read that in a state.
+    {
+      const auto told = [&](const std::vector<uint8_t>& session) {
+        g_host.loadedKind = 99;
+        g_host.loadedLocation.clear();
+        const int before = g_host.loaded;
+        Plugin other;
+        return other.load(session) ? g_host.loaded - before : -1;
+      };
+      const std::string at = joinPath(m.store().folder(), "My Sound.sonorepreset");
+      check(told(clean) == 1 && g_host.loadedKind == CLAP_PRESET_DISCOVERY_LOCATION_FILE && g_host.loadedLocation == at,
+            "and the host is told which preset file that is");
+      // The same length, so that the state still parses: a file that is there,
+      // and not one of the user's presets.
+      const auto naming = [&](const std::string& instead) {
+        const std::string name = "My Sound.sonorepreset";
+        std::vector<uint8_t> session = clean;
+        for (auto from = session.begin(); instead.size() == name.size();) {
+          from = std::search(from, session.end(), name.begin(), name.end());
+          if (from == session.end()) break;
+          std::copy(instead.begin(), instead.end(), from);
+        }
+        return session;
+      };
+      const std::string way = "../Sound.sonorepreset";
+      const std::vector<uint8_t> outside = naming(way);
+      const std::string there = joinPath(m.store().folder(), way);
+      std::vector<uint8_t> bytes;
+      dp::readWholeFile(at, bytes, 1 << 20, nullptr);
+      writeBytes(there, bytes);
+      check(outside != clean && fileExists(there) && told(outside) == 0, "but not of a file outside the user's folder");
+      const std::vector<uint8_t> gone = naming("No Sound.sonorepreset");
+      check(gone != clean && told(gone) == 0, "nor of one that is not there");
+      m.load(1, &why);
+      const std::vector<uint8_t> factory = p.save();
+      check(told(factory) == 1 && g_host.loadedKind != 99, "a factory preset is told as well");
+    }
     check(q.load(modified) && q.presets().currentName() == "My Sound" && q.presets().isDirty(),
           "and one saved after a tweak reopens on it, modified");
     m.load(2, &why);
