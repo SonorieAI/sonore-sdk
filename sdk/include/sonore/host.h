@@ -1030,9 +1030,10 @@ public:
   virtual bool takeStateDirty() { return false; }
   /** [main-thread] True once since the plugin said its parameters read
    *  differently: a macro knob renamed for what it now drives, a value shown
-   *  in other units, or a VST3 plugin's presets under other names. parameter() answers with the new names from this call on,
-   *  at the same indices, and parameterText() is worth asking again. True too
-   *  after the list itself was read again, by prepare() or a state: then
+   *  in other units, or a VST3 plugin's presets under other names. parameter()
+   *  answers with the new names from this call on, at the same indices, and
+   *  parameterText() is worth asking again. True too after the list itself
+   *  was read again, by prepare() or a state: then
    *  start over from numParameters(). A list that changed while the plugin
    *  runs asks for a restart instead, through takeRestartRequest(), and is
    *  read by the prepare() that follows. CLAP's rescan, VST3's
@@ -1042,7 +1043,9 @@ public:
   virtual bool takeParameterInfoChanged() { return false; }
   /** [main-thread] How long the plugin keeps sounding after its input stops,
    *  in samples: CLAP's tail extension, VST3's getTailSamples(). 0 when the
-   *  format has no way to say (LV2, LADSPA) or the plugin reports none. */
+   *  format has no way to say (LV2, LADSPA) or the plugin reports none. From
+   *  0x7FFFFFFF up it never stops: a frozen reverb, an oscillator. Asked each
+   *  time, so it is the tail as it is now. */
   virtual uint32_t tailSamples() const = 0;
   /** True when the plugin takes the notes of `midi`: a CLAP note port (one
    *  that speaks only CLAP's own note events is handed the note-ons and

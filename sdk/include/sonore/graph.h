@@ -75,8 +75,9 @@ public:
   PluginGraph& operator=(const PluginGraph&) = delete; ///< Not copyable: it owns its plugins.
 
   /** Take ownership of a plugin and give it a place in the graph. The id is
-   *  stable: removing is not supported, because a graph that renumbers under
-   *  an application's feet is a graph whose stored routing goes stale. */
+   *  stable: it is this plugin's for as long as the graph lives, and nobody
+   *  else's after removeNode(), because a graph that renumbers under an
+   *  application's feet is a graph whose stored routing goes stale. */
   NodeId addNode(std::unique_ptr<HostedPlugin> plugin) {
     if (!plugin) return kInvalid;
     // Built in place rather than braced: Node has grown fields since this was
@@ -89,18 +90,45 @@ public:
     return (NodeId) (nodes_.size() - 1);
   }
 
+  /** [main-thread, audio stopped] Take a plugin out of the graph, with every
+   *  connection to and from it, and hand it back: to be kept for an undo, put
+   *  in again or let go. Null for an endpoint or an id that has none.
+   *
+   *  Nothing is joined up in its place, since only the caller knows what was
+   *  meant to go round it: in a chain, connect() its neighbours. The other ids
+   *  stay as they are. Then prepare(), as after any change of the wiring. */
+  std::unique_ptr<HostedPlugin> removeNode(NodeId id) {
+    if (!valid(id)) return nullptr;
+    // One connection at a time, so that a sidechain it fed is let go of.
+    for (size_t to = 0; to <= nodes_.size(); ++to) {
+      std::vector<Edge>& sources = to < nodes_.size() ? nodes_[to].sources : outputSources_;
+      const NodeId target = to < nodes_.size() ? (NodeId) to : kOutput;
+      for (size_t e = sources.size(); e-- > 0;)
+        if (sources[e].from == id || target == id)
+          disconnect(sources[e].from, sources[e].fromBus, target, sources[e].toBus);
+    }
+    for (Node& n : nodes_)
+      n.midiSources.erase(std::remove(n.midiSources.begin(), n.midiSources.end(), id), n.midiSources.end());
+    std::unique_ptr<HostedPlugin> plugin = std::move(nodes_[(size_t) id].plugin);
+    nodes_[(size_t) id] = Node();
+    prepared_ = false;
+    return plugin;
+  }
+
   /** [main-thread] HostedPlugin::setOffline(), to every plugin in the graph and
    *  every one added later: the export is not in real time. Holds from the next
    *  prepare() on. */
   void setOffline(bool offline) {
     offline_ = offline;
-    for (Node& n : nodes_) n.plugin->setOffline(offline);
+    for (Node& n : nodes_)
+      if (n.plugin) n.plugin->setOffline(offline);
   }
 
-  /** How many nodes addNode() has made; the endpoints are not counted. */
+  /** How many nodes addNode() has made, those taken out again included, so
+   *  that ids run from 0 to one less; the endpoints are not counted. */
   size_t size() const { return nodes_.size(); }
   /** The plugin at `id`, still owned by the graph, for its parameters, state
-   *  and editor; null for an endpoint or an id out of range. */
+   *  and editor; null for an endpoint, an id out of range or one taken out. */
   HostedPlugin* node(NodeId id) {
     return valid(id) ? nodes_[(size_t) id].plugin.get() : nullptr;
   }
@@ -169,9 +197,81 @@ public:
     return true;
   }
 
+  /** [main-thread, audio stopped] Undo connect(): the main output of `from`
+   *  no longer goes to the main input of `to`. False when it did not. Then
+   *  prepare(). Two plugins change places by undoing what is around them and
+   *  connecting it the other way: a loop is only what is connected now. */
+  bool disconnect(NodeId from, NodeId to) { return disconnect(from, 0, to, 0); }
+  /** The same between any two buses. A plugin whose sidechain or extra output
+   *  nothing is connected to any more hears at the next prepare() that it is
+   *  not in use. */
+  bool disconnect(NodeId from, uint32_t fromBus, NodeId to, uint32_t toBus) {
+    if (to != kOutput && !valid(to)) return false;
+    std::vector<Edge>& sources = (to == kOutput) ? outputSources_ : nodes_[(size_t) to].sources;
+    const auto at = std::find_if(sources.begin(), sources.end(), [&](const Edge& e) {
+      return e.from == from && e.fromBus == fromBus && e.toBus == toBus;
+    });
+    if (at == sources.end()) return false;
+    sources.erase(at);
+    prepared_ = false;
+    if (toBus > 0 && std::none_of(sources.begin(), sources.end(), [&](const Edge& e) { return e.toBus == toBus; }))
+      node(to)->setBusActive(true, toBus, false);
+    if (fromBus > 0) {
+      const auto reads = [&](const std::vector<Edge>& edges) {
+        return std::any_of(edges.begin(), edges.end(),
+                           [&](const Edge& e) { return e.from == from && e.fromBus == fromBus; });
+      };
+      if (!reads(outputSources_) && std::none_of(nodes_.begin(), nodes_.end(), [&](const Node& n) { return reads(n.sources); }))
+        node(from)->setBusActive(false, fromBus, false);
+    }
+    return true;
+  }
+  /** [main-thread, audio stopped] Undo connectMidi(). False when the notes of
+   *  one did not go to the other. A node left with none hears the caller's
+   *  again. */
+  bool disconnectMidi(NodeId from, NodeId to) {
+    if (!valid(to)) return false;
+    std::vector<NodeId>& sources = nodes_[(size_t) to].midiSources;
+    const auto at = std::find(sources.begin(), sources.end(), from);
+    if (at == sources.end()) return false;
+    sources.erase(at);
+    prepared_ = false;
+    return true;
+  }
+
   /** Total delay from the graph's input to its output, which the APPLICATION
    *  must report onwards if it is itself a plugin. As of the last prepare(). */
   uint32_t latencySamples() const { return outputLatency_; }
+
+  /** What tailSamples() answers when a plugin on the way out never stops. */
+  static constexpr uint32_t kEndlessTail = 0x7FFFFFFFu;
+  /** [main-thread] How long the graph keeps sounding after its input stops,
+   *  in samples, on top of latencySamples(): what an export renders past the
+   *  end. An echo into a reverb rings for the two together, since the reverb
+   *  hears the echo out, and of several ways to the output it is the longest.
+   *  kEndlessTail when one never stops, so cap it; 0 before prepare().
+   *
+   *  The plugins are asked each time, so a decay turned up is in it. */
+  uint32_t tailSamples() const {
+    if (!prepared_) return 0;
+    std::vector<uint32_t> tails(nodes_.size(), 0);
+    const auto longest = [&](const std::vector<Edge>& sources) {
+      uint32_t most = 0;
+      for (const Edge& e : sources)
+        if (valid(e.from)) most = (std::max)(most, tails[(size_t) e.from]);
+      return most;
+    };
+    for (NodeId id : order_) {
+      const Node& n = nodes_[(size_t) id];
+      uint32_t before = longest(n.sources);
+      // The last note of an arpeggiator is as late as its last echo.
+      for (NodeId s : n.midiSources)
+        if (valid(s)) before = (std::max)(before, tails[(size_t) s]);
+      tails[(size_t) id] =
+          (uint32_t) (std::min)((uint64_t) before + n.plugin->tailSamples(), (uint64_t) kEndlessTail);
+    }
+    return longest(outputSources_);
+  }
 
   /**
    * [main-thread] Does the graph need prepare() again before it is right?
@@ -187,6 +287,7 @@ public:
    */
   bool needsPrepare() {
     for (Node& n : nodes_) {
+      if (!n.plugin) continue;
       if (n.plugin->takeRestartRequest()) restartPending_ = true;
       if (prepared_ && heldLatency(*n.plugin) != n.ownLatency) restartPending_ = true;
     }
@@ -217,7 +318,7 @@ public:
     if (!topologicalOrder()) return false;
 
     for (Node& n : nodes_)
-      if (!n.plugin->prepare(sampleRate, maxBlock_, channels_)) return false;
+      if (n.plugin && !n.plugin->prepare(sampleRate, maxBlock_, channels_)) return false;
 
     computeLatencies();
     allocate();
@@ -229,7 +330,8 @@ public:
   /** [main-thread, audio stopped] Release every plugin. The graph is
    *  unprepared afterwards, and outputs silence until prepare(). */
   void release() {
-    for (Node& n : nodes_) n.plugin->release();
+    for (Node& n : nodes_)
+      if (n.plugin) n.plugin->release();
     prepared_ = false;
   }
 
@@ -237,7 +339,8 @@ public:
    *  timeline. With audio stopped, or from the thread that calls process(),
    *  as HostedPlugin::reset() asks. */
   void reset() {
-    for (Node& n : nodes_) n.plugin->reset();
+    for (Node& n : nodes_)
+      if (n.plugin) n.plugin->reset();
     const auto clear = [](std::vector<Edge>& edges) {
       for (Edge& e : edges) {
         for (auto& channel : e.held) std::fill(channel.begin(), channel.end(), 0.0f);
@@ -414,7 +517,7 @@ private:
    *  and its own output buffer, sized at prepare() so process() allocates
    *  nothing. Private: callers reach a node through its NodeId. */
   struct Node {
-    std::unique_ptr<HostedPlugin> plugin; ///< The plugin, owned here.
+    std::unique_ptr<HostedPlugin> plugin; ///< The plugin, owned here; null once it is taken out.
     std::vector<Edge> sources;            ///< The audio that is summed into its inputs.
     std::vector<uint32_t> sideInputs;     ///< The inputs besides the main one that have any.
     std::vector<SideOutput> sideOutputs;  ///< The outputs besides the main one that are read.
@@ -433,7 +536,7 @@ private:
     std::vector<float> buffer; ///< Its channels, maxBlock samples each, end to end.
   };
 
-  bool valid(NodeId id) const { return id >= 0 && (size_t) id < nodes_.size(); }
+  bool valid(NodeId id) const { return id >= 0 && (size_t) id < nodes_.size() && nodes_[(size_t) id].plugin; }
   bool endpointOrNode(NodeId id) const { return id == kInput || id == kOutput || valid(id); }
 
   float* channelOf(std::vector<float>& storage, uint32_t c) {
@@ -480,8 +583,12 @@ private:
     }
 
     std::vector<NodeId> ready;
-    for (size_t i = 0; i < nodes_.size(); ++i)
+    size_t present = 0;
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+      if (!nodes_[i].plugin) continue;
+      ++present;
       if (remaining[i] == 0) ready.push_back((NodeId) i);
+    }
 
     while (!ready.empty()) {
       const NodeId id = ready.back();
@@ -494,7 +601,7 @@ private:
           if (s == id && --remaining[i] == 0) ready.push_back((NodeId) i);
       }
     }
-    return order_.size() == nodes_.size();
+    return order_.size() == present;
   }
 
   /** How late everything is.
@@ -535,8 +642,10 @@ private:
     inputBuffer_.assign((size_t) channels_ * maxBlock_, 0.0f);
     mixBuffer_.assign((size_t) channels_ * maxBlock_, 0.0f);
     for (Node& n : nodes_) {
+      if (!n.plugin) continue;
       n.buffer.assign((size_t) channels_ * maxBlock_, 0.0f);
-      // An edge is never taken away, so a buffer made once is kept.
+      // Made once and kept: a node whose last source is taken away has it
+      // over, which is less than making it again.
       if (!n.midiSources.empty() && !n.midiIn) n.midiIn.reset(new MidiBuffer());
     }
 

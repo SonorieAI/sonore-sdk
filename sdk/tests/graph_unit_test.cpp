@@ -116,6 +116,24 @@ struct DelayNode : HostedPlugin {
   bool setEditorScale(double) override { return false; }
 };
 
+/** Rings at 1 for `tail` samples after its input has gone quiet. */
+struct RingNode : DelayNode {
+  uint32_t tail, left = 0;
+  explicit RingNode(uint32_t t, uint32_t lat = 0) : DelayNode(lat), tail(t) {}
+  uint32_t tailSamples() const override { return tail; }
+  void process(AudioBlock<float>& io, const MidiBuffer* midi) override {
+    DelayNode::process(io, midi);
+    for (size_t i = 0; i < io.getNumSamples(); ++i) {
+      if (io.getChannelPointer(0)[i] != 0.0f) {
+        left = tail;
+      } else if (left > 0) {
+        --left;
+        for (size_t c = 0; c < io.getNumChannels(); ++c) io.getChannelPointer(c)[i] = 1.0f;
+      }
+    }
+  }
+};
+
 /** Its input plus ten times its sidechain, neither late. */
 struct SideNode : DelayNode {
   std::vector<float> store;
@@ -219,6 +237,118 @@ int main() {
   printHits("after 10 -> 30", hits);
   check(g.latencySamples() == 30 && hits.size() == 1 && hits[0].first == 30 && hits[0].second == 2.0f,
         "and the branches meet again, at thirty, with the new total reported");
+
+  // ── How long it rings ───────────────────────────────────────────────────
+  {
+    PluginGraph r;
+    const auto echo = r.addNode(std::unique_ptr<HostedPlugin>(new RingNode(50, 10)));
+    const auto room = r.addNode(std::unique_ptr<HostedPlugin>(new RingNode(70)));
+    const auto beside = r.addNode(std::unique_ptr<HostedPlugin>(new RingNode(90)));
+    const auto unheard = r.addNode(std::unique_ptr<HostedPlugin>(new RingNode(5000)));
+    r.connect(PluginGraph::kInput, echo);
+    r.connect(echo, room);
+    r.connect(room, PluginGraph::kOutput);
+    r.connect(PluginGraph::kInput, beside);
+    r.connect(beside, PluginGraph::kOutput);
+    r.connect(echo, unheard); // which goes nowhere
+    check(r.tailSamples() == 0, "a graph not prepared has no tail to tell of");
+    check(r.prepare(48000.0, 64, 2), "one that rings prepares");
+    hits = impulse(r, 64, 8);
+    const int last = hits.empty() ? -1 : (int) hits.back().first;
+    char line[160];
+    std::snprintf(line, sizeof(line), "it is heard for its latency and its tail, %u + %u, and no longer (%d)",
+                  r.latencySamples(), r.tailSamples(), last);
+    check(r.latencySamples() == 10 && r.tailSamples() == 120 && last == 130, line);
+    static_cast<RingNode*>(r.node(beside))->tail = 200;
+    check(r.tailSamples() == 200, "a decay turned up is in it, and the longest way out is the one that counts");
+    static_cast<RingNode*>(r.node(echo))->tail = 0xFFFFFFFFu; // VST3's word for endless
+    check(r.tailSamples() == PluginGraph::kEndlessTail, "one that never stops, into one that does, never stops");
+    r.connectMidi(unheard, beside);
+    static_cast<RingNode*>(r.node(echo))->tail = 0;
+    check(r.prepare(48000.0, 64, 2) && r.tailSamples() == 5200, "what plays another is on the way out as well");
+  }
+
+  // ── Taken out and put back ──────────────────────────────────────────────
+  {
+    int alive = 0;
+    struct Counted : RingNode {
+      int& alive;
+      Counted(int& a, uint32_t lat, uint32_t tail) : RingNode(tail, lat), alive(a) { ++alive; }
+      ~Counted() override { --alive; }
+    };
+    const auto make = [&](uint32_t lat, uint32_t tail = 0) {
+      return std::unique_ptr<HostedPlugin>(new Counted(alive, lat, tail));
+    };
+    PluginGraph r;
+    const auto first = r.addNode(make(10)), middle = r.addNode(make(20, 30)), end = r.addNode(make(5));
+    r.connect(PluginGraph::kInput, first);
+    r.connect(first, middle);
+    r.connect(middle, end);
+    r.connect(end, PluginGraph::kOutput);
+    r.connectMidi(first, middle);
+    r.connectMidi(middle, end);
+    check(r.prepare(48000.0, 64, 2) && r.latencySamples() == 35 && r.tailSamples() == 30, "a chain of three");
+
+    std::unique_ptr<HostedPlugin> out = r.removeNode(middle);
+    check(out && alive == 3 && !r.node(middle) && r.node(end) && r.size() == 3 && r.needsPrepare(),
+          "the middle one is handed back, alive, and the others keep their ids");
+    check(!r.removeNode(middle) && !r.removeNode(PluginGraph::kOutput) && !r.removeNode(99) && !r.connect(first, middle) &&
+              !r.disconnect(first, middle) && !r.connectMidi(first, middle),
+          "...and nothing can be done with its id");
+    check(r.prepare(48000.0, 64, 2) && impulse(r, 64, 2).empty(), "nothing goes round it by itself");
+    r.connect(first, end);
+    r.setOffline(true);
+    r.reset();
+    check(r.prepare(48000.0, 64, 2) && !r.needsPrepare(), "its neighbours are joined");
+    hits = impulse(r, 64, 2);
+    check(r.latencySamples() == 15 && r.tailSamples() == 0 && hits.size() == 1 && hits[0].first == 15,
+          "and are the chain, as late as the two of them");
+    const auto again = r.addNode(std::move(out));
+    check(again == 3 && r.node(again)->isOffline(), "put back, it is a new node");
+
+    // The two that are left change places.
+    r.disconnect(PluginGraph::kInput, first);
+    check(r.disconnect(first, end) && !r.disconnect(first, end) && r.disconnect(end, PluginGraph::kOutput),
+          "a connection is undone, once");
+    check(r.connect(PluginGraph::kInput, end) && r.connect(end, first) && r.connect(first, PluginGraph::kOutput),
+          "and what would have been a loop is not one");
+    check(r.prepare(48000.0, 64, 2), "the other way about it prepares");
+    hits = impulse(r, 64, 2);
+    check(hits.size() == 1 && hits[0].first == 15, "...and is heard");
+    r.connectMidi(first, again);
+    check(!r.connectMidi(again, first) && r.disconnectMidi(first, again) && !r.disconnectMidi(first, again) &&
+              r.connectMidi(again, first),
+          "notes likewise");
+    for (int id = 0; id < (int) r.size(); ++id) r.removeNode(id);
+    check(alive == 0 && r.prepare(48000.0, 64, 2) && impulse(r, 64, 2).empty(), "with all of them gone it is silent");
+    r.connect(PluginGraph::kInput, PluginGraph::kOutput);
+    r.release();
+    check(r.prepare(48000.0, 64, 2) && impulse(r, 64, 2).size() == 1, "or a wire");
+  }
+
+  // ── A sidechain nothing feeds any more ──────────────────────────────────
+  {
+    struct Keyed : SideNode {
+      bool used() const { return busWanted(true, 1); }
+    };
+    PluginGraph r;
+    Keyed* keyed = new Keyed;
+    const auto one = r.addNode(std::unique_ptr<HostedPlugin>(new DelayNode(0)));
+    const auto two = r.addNode(std::unique_ptr<HostedPlugin>(new DelayNode(0)));
+    const auto comp = r.addNode(std::unique_ptr<HostedPlugin>(keyed));
+    r.connect(PluginGraph::kInput, one);
+    r.connect(PluginGraph::kInput, two);
+    r.connect(PluginGraph::kInput, comp);
+    r.connect(one, 0, comp, 1);
+    r.connect(two, 0, comp, 1);
+    r.connect(comp, PluginGraph::kOutput);
+    const bool both = r.prepare(48000.0, 64, 2) && impulse(r, 64, 1)[0].second == 21.0f && keyed->used();
+    r.removeNode(one);
+    const bool half = r.prepare(48000.0, 64, 2) && impulse(r, 64, 1)[0].second == 11.0f && keyed->used();
+    r.disconnect(two, 0, comp, 1);
+    const bool none = r.prepare(48000.0, 64, 2) && impulse(r, 64, 1)[0].second == 1.0f && !keyed->used();
+    check(both && half && none, "a sidechain is in use for as long as something is connected to it");
+  }
 
   // ── A node asking to be restarted ───────────────────────────────────────
   b->restart = true;

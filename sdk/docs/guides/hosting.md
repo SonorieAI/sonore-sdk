@@ -126,7 +126,11 @@ sidechain that is not fed for a block hears silence.
 - `connect()` routes audio, from any output bus to any input bus: a kick into a
   compressor's sidechain is `connect(kick, 0, compressor, 1)`;
 - `connectMidi()` routes the notes one plugin emits into another;
+- `disconnect()`, `disconnectMidi()` and `removeNode()` undo those, and hand the plugin
+  back; with audio stopped, and `prepare()` after;
 - `process()` runs the graph in dependency order;
+- `latencySamples()` is how late the graph is and `tailSamples()` how long it rings on,
+  which is what an export renders past the end;
 - `setOffline()` tells every plugin in it of an export;
 - `setTransport()` tells every plugin in it, one behind a latency the time of the
   music that reaches it.

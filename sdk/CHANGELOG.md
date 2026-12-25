@@ -233,6 +233,8 @@ Numerics
 
 ### New
 
+- `PluginGraph::removeNode()`, `disconnect()` and `disconnectMidi()`: a plugin comes out of a graph and back to the caller, two change places, and a connection is undone, without loading anything again. A node's id stays its own.
+- `PluginGraph::tailSamples()`: how long a graph rings on after its input stops, the longest way through it, for an export to render past the end.
 - `HostedPlugin::currentPreset()` and `currentPresetName()`: the preset a hosted plugin is on, one chosen in its own window included. CLAP plugins are heard through `clap.preset-load`, which was not offered; why a preset did not load goes to `setPluginLog()`.
 - `HostedPlugin::setTrackInfo()`: a hosted plugin is told the track it is on. CLAP hears all of a `TrackInfo`, VST3 the name and colour, an Audio Unit the name; LV2 and LADSPA have no way to be told.
 - A hosted LV2 plugin that asks for it (`state:loadDefaultState`) starts from the state its bundle lists; one that required it was refused.
