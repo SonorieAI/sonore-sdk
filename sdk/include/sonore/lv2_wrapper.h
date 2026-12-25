@@ -265,8 +265,9 @@ struct Plugin {
   const float* freeWheel = nullptr;
   /** Sidechain inputs; null when the host routed nothing (they are optional). */
   const float* scIn[2]{};
-  /** Silence for an unrouted sidechain, sized at activate. */
-  std::vector<float> scSilence;
+  /** The sidechain's two channels for one slice, where the host put them in
+   *  the memory of an output: see takeInputs(). Sized at activate. */
+  std::vector<float> scHeld;
   /** Aux output port locations, flattened in declaration order. */
   float* auxOut[clapwrap::kMaxAuxOutputs * clapwrap::kMaxAudioChannels]{};
   /** The atom:Sequence the host gave us to write emitted MIDI into. */
@@ -497,6 +498,52 @@ inline void activate(LV2_Handle handle) {
                                   ? clapwrap::BypassState::roomFor(latency, self->sampleRate)
                                   : 0);
   if (scPorts()) self->shared.scSilence.assign(8192, 0.0f);
+  if (scPorts()) self->scHeld.assign(2 * 8192, 0.0f);
+}
+
+/**
+ * [audio-thread] One slice's input, into the output the DSP works in.
+ *
+ * LV2 lets a host give ANY input the memory of any output, where a plugin does
+ * not declare lv2:inPlaceBroken: a stereo pair crossed, a sidechain in the main
+ * output. So nothing is written before all that it may lie over is read. The
+ * sidechain first, `sc` being where it is and is put; then the main input, a
+ * frame at a time where a channel lies in another's output.
+ */
+inline void takeInputs(Plugin* self, float* const* outs, uint32_t width, uint32_t at, uint32_t n, float** sc) {
+  if (self->scIn[0] && !self->scHeld.empty()) {
+    bool shared = false;
+    for (const float* in : {self->scIn[0], self->scIn[1]}) {
+      if (!in) continue;
+      for (uint32_t c = 0; c < width; ++c) shared = shared || in == outs[c];
+      for (const float* aux : self->auxOut) shared = shared || in == aux;
+    }
+    for (uint32_t k = 0; shared && k < 2; ++k) {
+      float* held = self->scHeld.data() + k * 8192;
+      std::memcpy(held, sc[k], n * sizeof(float));
+      sc[k] = held;
+    }
+  }
+  const float* ins[clapwrap::kMaxAudioChannels];
+  bool crossed = false;
+  for (uint32_t c = 0; c < width; ++c) {
+    ins[c] = isInstrument() ? nullptr : self->audioIn[c] ? self->audioIn[c] : self->audioIn[0];
+    for (uint32_t before = 0; before < c; ++before)
+      crossed = crossed || (ins[c] && ins[c] == outs[before] && ins[before] != outs[before]);
+  }
+  if (crossed) {
+    for (uint32_t i = at; i < at + n; ++i) {
+      float frame[clapwrap::kMaxAudioChannels];
+      for (uint32_t c = 0; c < width; ++c) frame[c] = ins[c] ? ins[c][i] : 0.0f;
+      for (uint32_t c = width; c-- > 0;) outs[c][i] = frame[c]; // the first last: one that stands for another keeps it
+    }
+    return;
+  }
+  for (uint32_t c = 0; c < width; ++c) {
+    if (c > 0 && outs[c] == outs[0]) continue; // a fallback: already written
+    if (!ins[c]) std::memset(outs[c] + at, 0, n * sizeof(float));
+    else if (ins[c] != outs[c]) std::memcpy(outs[c] + at, ins[c] + at, n * sizeof(float));
+  }
 }
 
 /** Claim the MIDI output buffer for this run(): note the host's capacity and
@@ -842,16 +889,6 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     });
   }
 
-  for (uint32_t c = 0; c < width; ++c) {
-    if (c > 0 && chans[c] == chans[0]) continue; // a fallback: already written
-    if (isInstrument()) {
-      std::memset(chans[c], 0, sampleCount * sizeof(float));
-    } else {
-      const float* in = self->audioIn[c] ? self->audioIn[c] : self->audioIn[0];
-      if (in && in != chans[c]) std::memcpy(chans[c], in, sampleCount * sizeof(float));
-    }
-  }
-
   // The host's timeline. A time:Position arrives when the transport jumps --
   // start, stop, locate, a tempo change -- and between them the position is
   // carried forward here. The DSP was handed an empty one, always: no tempo,
@@ -909,6 +946,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
       scSlice[0] = (float*) self->scIn[0] + done;
       scSlice[1] = (float*) (self->scIn[1] ? self->scIn[1] : self->scIn[0]) + done;
     }
+    takeInputs(self, chans, width, done, n, scSlice);
     AudioBlock<float> scBlock(scSlice, scSlice[0] ? 2 : 0, scSlice[0] ? n : 0);
     if (clapwrap::HasLatency<SonoreDsp>::value)
       self->shared.bypass.follow(clapwrap::dspLatency(self->shared.dsp));

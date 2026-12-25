@@ -212,8 +212,9 @@ view_.setSampleRate(rate);
 view_.setStyle(gfx::SpectrumView::Style::Curve);
 addChild(&view_);
 
-// And in editorTick(double dt):
-view_.update(dt);
+// And in editorTick(double now), whose time is in seconds and only goes up:
+view_.update(now - last_);  // double last_ = 0.0; is a member
+last_ = now;
 ```
 
 `setFeeds` turns the feeds on (`setActive(true)`). It runs on the main thread,

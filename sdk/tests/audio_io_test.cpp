@@ -1328,6 +1328,34 @@ void testAudioCd() {
     check(CDToc::parse(enhanced.data(), enhanced.size(), &e) && !e.tracks[5].isAudio &&
               e.tracks[4].isAudio,
           "CONTROL bit 2 marks a data track (an Enhanced CD's last)");
+    check(e.trackLengthInSamples(4) == (80339LL - 63264 - 11400) * 588 &&
+              e.trackLengthInSamples(3) == (63264LL - 46442) * 588 &&
+              e.trackLengthInSamples(5) == (95312LL - 80339) * 588 && e.trackLengthInSamples(6) == -1,
+          "the song before it ends at its session's end, 11400 sectors short of the data");
+    check(toc.trackLengthInSamples(4) == (80339LL - 63264) * 588, "with no data track it goes on to the next");
+    // A drive's answer about sessions: how many, and the last one's first track.
+    auto answer = [](uint8_t sessions, uint8_t track) {
+      return std::vector<uint8_t>{0, 10, 1, sessions, 0, 0x14, track, 0, 0, 0, 0, 0};
+    };
+    std::vector<uint8_t> s = answer(1, 1);
+    CDToc one = e;
+    check(one.parseSessions(s.data(), s.size()) && one.trackLengthInSamples(4) == (80339LL - 63264) * 588,
+          "one session: nothing between its tracks, whatever they are");
+    s = answer(2, 3);
+    CDToc two = toc;
+    check(two.parseSessions(s.data(), s.size()) &&
+              two.trackLengthInSamples(1) == (32164LL - 15213 - 11400) * 588 &&
+              two.trackLengthInSamples(2) == (46442LL - 32164) * 588,
+          "a second session of more songs: the one before it is short");
+    s = answer(3, 5);
+    CDToc three = toc;
+    check(three.parseSessions(s.data(), s.size()) &&
+              three.trackLengthInSamples(3) == (63264LL - 46442 - 6900) * 588,
+          "a later session's gap is 6900, its lead-out being shorter");
+    s = answer(2, 9);
+    CDToc same = toc;
+    check(!same.parseSessions(s.data(), s.size()) && !same.parseSessions(s.data(), 11) && same.sessions == 0,
+          "a session that starts at a track the disc has not is refused");
   }
   {
     CDToc toc;
@@ -1390,8 +1418,20 @@ void testAudioCd() {
     const std::vector<uint8_t> b = sonore::cddetail::toCdAudio(s.data(), 44100, 2);
     check(b.size() == 300u * 2352u, "one second becomes the Red Book's four, in whole sectors");
     auto at = [&](size_t i) { return (int16_t) (uint16_t) (b[i * 2] | (b[i * 2 + 1] << 8)); };
-    check(at(0) == 32767 && at(1) == -32767 && at(2) == 16384 && at(3) == -16384,
-          "full scale and half scale, little-endian, rounded half away from zero");
+    check(at(0) == 32767 && at(1) == -32768 && at(2) == 16384 && at(3) == -16384,
+          "full scale and half scale, little-endian");
+    std::vector<uint8_t> every(65536 * 4);
+    for (int i = 0; i < 65536; ++i) {
+      every[(size_t) i * 4] = (uint8_t) i;
+      every[(size_t) i * 4 + 1] = (uint8_t) (i >> 8);
+      every[(size_t) i * 4 + 2] = (uint8_t) ~i;
+      every[(size_t) i * 4 + 3] = (uint8_t) (~i >> 8);
+    }
+    std::vector<float> read(65536 * 2);
+    sonore::cddetail::fromCdAudio(every.data(), 65536, read.data());
+    const std::vector<uint8_t> burned = sonore::cddetail::toCdAudio(read.data(), 65536, 2);
+    check(std::memcmp(burned.data(), every.data(), every.size()) == 0,
+          "each of the 65536 samples a disc can hold is burned as it was read");
     check(at(4) == 32767 && at(5) == 0, "over full scale clips; NaN is silence");
     const std::vector<float> longer = stereoSine(300 * 588 + 1);
     check(sonore::cddetail::toCdAudio(longer.data(), 300 * 588 + 1, 2).size() == 301u * 2352u,

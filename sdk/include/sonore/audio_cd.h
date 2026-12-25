@@ -109,6 +109,8 @@ struct CDToc {
   int lastTrack = 0;         ///< The last.
   std::vector<Track> tracks; ///< In disc order; an index here is 0-based whatever the numbers.
   int32_t leadOutSector = 0; ///< The LBA where the program area ends.
+  int sessions = 0;          ///< Sessions on the disc: parseSessions()'s, or 0 when not known.
+  int lastSessionTrack = 0;  ///< The number of the last session's first track, or 0.
 
   /** MSF (minutes, seconds, frames of 1/75 s) to LBA. */
   static int32_t msfToSector(int minutes, int seconds, int frames) {
@@ -122,6 +124,40 @@ struct CDToc {
     if (tracks.empty() || index > tracks.size()) return -1;
     const int32_t sector = index == tracks.size() ? leadOutSector : tracks[index].startSector;
     return (int64_t) (sector - tracks.front().startSector) * kSamplesPerSector;
+  }
+
+  /**
+   * How much of track `index` (0-based) there is to read, in stereo frames;
+   * -1 out of range.
+   *
+   * Up to the next track's start, but for the last track of a session: between
+   * two sessions lie a lead-out, a lead-in and a pregap, 11,400 sectors after
+   * the first session, which no drive reads as audio. The last song of an
+   * Enhanced CD, the kind with a data track after its music, is such a track.
+   * With the sessions not known, a data track after an audio one starts one.
+   */
+  int64_t trackLengthInSamples(size_t index) const {
+    if (index >= tracks.size()) return -1;
+    int32_t sectors = (index + 1 < tracks.size() ? tracks[index + 1].startSector : leadOutSector) -
+                      tracks[index].startSector;
+    if (index + 1 < tracks.size() && startsSession(index + 1)) {
+      const bool later = sessions > 2 && tracks[index + 1].number == lastSessionTrack;
+      const int32_t gap = later ? 2250 + 4500 + 150 : 6750 + 4500 + 150;
+      if (sectors > gap) sectors -= gap;
+    }
+    return (int64_t) sectors * kSamplesPerSector;
+  }
+
+  /** Whether track `index` (0-based) is the first of a session after the
+   *  first: see trackLengthInSamples(). */
+  bool startsSession(size_t index) const {
+    if (index == 0 || index >= tracks.size() || sessions == 1) return false;
+    const int number = tracks[index].number;
+    if (lastSessionTrack > 0) {
+      if (number == lastSessionTrack) return true;
+      if (number > lastSessionTrack || sessions == 2) return false;
+    }
+    return tracks[index - 1].isAudio && !tracks[index].isAudio;
   }
 
   /** The whole disc's length in stereo frames, from the first track's start
@@ -203,13 +239,26 @@ struct CDToc {
     *out = std::move(toc);
     return true;
   }
+
+  /** Take in a READ TOC response of format 1, the disc's sessions: a length,
+   *  the first and last session numbers, and a descriptor of the last one's
+   *  first track. False, changing nothing, when it does not fit this table. */
+  bool parseSessions(const uint8_t* bytes, size_t size) {
+    if (!bytes || size < 12 || ((size_t) bytes[0] << 8 | bytes[1]) < 10) return false;
+    const int firstSession = bytes[2], lastSession = bytes[3], track = bytes[6];
+    if (firstSession < 1 || lastSession < firstSession || track < firstTrack || track > lastTrack) return false;
+    sessions = lastSession - firstSession + 1;
+    lastSessionTrack = track;
+    return true;
+  }
 };
 
 namespace cddetail {
 
 /** Interleaved float to the 16-bit little-endian stereo a CD holds, padded
  *  with silence to a whole sector and at least the Red Book's four seconds.
- *  Mono is duplicated to both channels. */
+ *  Mono is duplicated to both channels. The scale is the one fromCdAudio()
+ *  reads by, so a track read from a disc is burned as the same samples. */
 inline std::vector<uint8_t> toCdAudio(const float* interleaved, size_t numFrames, int channels) {
   const size_t minimumFrames = (size_t) 4 * CDToc::kSectorsPerSecond * CDToc::kSamplesPerSector;
   size_t frames = numFrames < minimumFrames ? minimumFrames : numFrames;
@@ -218,9 +267,9 @@ inline std::vector<uint8_t> toCdAudio(const float* interleaved, size_t numFrames
   std::vector<uint8_t> out(frames * 4, 0);
   auto quantise = [](float v) -> int16_t {
     if (!(v == v)) return 0;
-    if (v > 1.0f) v = 1.0f;
-    if (v < -1.0f) v = -1.0f;
-    const float scaled = v * 32767.0f;
+    const float scaled = v * 32768.0f;
+    if (scaled >= 32767.0f) return 32767;
+    if (scaled <= -32768.0f) return -32768;
     return (int16_t) (scaled < 0.0f ? scaled - 0.5f : scaled + 0.5f);
   };
   for (size_t i = 0; i < numFrames; ++i) {
@@ -466,6 +515,12 @@ public:
   const CDToc& toc() const { return toc_; }
   /** Tracks on the disc, data tracks included. */
   int getNumTracks() const { return (int) toc_.tracks.size(); }
+  /** How much of track `track` (0-based) there is to read, in stereo frames:
+   *  CDToc::trackLengthInSamples(). Less than the way to the next track's
+   *  start at the end of a session, as before an Enhanced CD's data track. */
+  int64_t getTrackLength(int track) const {
+    return track < 0 ? -1 : toc_.trackLengthInSamples((size_t) track);
+  }
   /** Where track `track` (0-based) starts, in stereo frames from the first
    *  track; getNumTracks() gives the end of the disc, and anything else -1. */
   int64_t getPositionOfTrackStart(int track) const {
@@ -522,6 +577,14 @@ public:
       error_ = "the drive returned a table of contents that does not describe a disc";
       return false;
     }
+    // Where the last session starts. A drive that does not say leaves it to
+    // the kinds of the tracks.
+    request.Format = CDROM_READ_TOC_EX_FORMAT_SESSION;
+    request.SessionTrack = 0;
+    uint8_t sessions[64] = {};
+    if (DeviceIoControl(handle_, IOCTL_CDROM_READ_TOC_EX, &request, sizeof(request), sessions,
+                        sizeof(sessions), &got, nullptr))
+      parsed.parseSessions(sessions, got);
     toc_ = std::move(parsed);
     error_.clear();
     return true;
@@ -534,11 +597,12 @@ public:
   /**
    * Read `numFrames` stereo frames starting `startSample` frames into the
    * disc (0 = the start of the first track) into `interleaved` (2 floats a
-   * frame). The range must lie inside the disc's audio.
+   * frame). The range must lie inside the disc's audio: getTrackLength() from
+   * a track's start.
    */
   bool readSamples(int64_t startSample, size_t numFrames, float* interleaved) {
     if (!interleaved || startSample < 0 || toc_.tracks.empty()) return failWith("nothing to read");
-    if (startSample + (int64_t) numFrames > lengthInSamples())
+    if (startSample > lengthInSamples() || (uint64_t) numFrames > (uint64_t) (lengthInSamples() - startSample))
       return failWith("the range runs past the end of the disc");
 #if defined(_WIN32)
     const int64_t perSector = CDToc::kSamplesPerSector;
@@ -572,7 +636,7 @@ public:
   bool readTrack(int track, WavData* out) {
     if (!out || !isTrackAudio(track)) return failWith("there is no audio track at that index");
     const int64_t start = getPositionOfTrackStart(track);
-    const int64_t end = getPositionOfTrackStart(track + 1);
+    const int64_t end = start + getTrackLength(track);
     if (start < 0 || end <= start) return failWith("the track has no length");
     // The ceiling every reader here keeps (audiofile.h): a 99-minute track is
     // 529M samples, and a table of contents is the disc's word for its length.

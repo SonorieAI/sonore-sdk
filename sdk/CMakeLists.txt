@@ -695,12 +695,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # opens it by itself.
     find_package(X11)
     if(X11_FOUND)
-      foreach(_test clap_x11_editor vst3_x11_editor host_x11_editor lv2_x11_ui xembed x11_window desktop_window_x11)
+      foreach(_test clap_x11_editor clap_editor_clock vst3_x11_editor host_x11_editor lv2_x11_ui xembed x11_window desktop_window_x11)
         add_executable(${_test}_test tests/${_test}_test.cpp)
         target_link_libraries(${_test}_test PRIVATE sonore_sdk ${X11_X11_LIB} ${CMAKE_DL_LIBS})
         target_include_directories(${_test}_test PRIVATE ${X11_X11_INCLUDE_PATH}
           "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
       endforeach()
+      add_test(NAME clap_editor_clock COMMAND clap_editor_clock_test)
       add_test(NAME clap_x11_editor COMMAND clap_x11_editor_test $<TARGET_FILE:SonoreSynth>)
       add_test(NAME vst3_x11_editor COMMAND vst3_x11_editor_test $<TARGET_FILE:SonoreSynthVST3>)
       add_test(NAME lv2_x11_ui COMMAND lv2_x11_ui_test
@@ -1856,6 +1857,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(lv2_bypass_test PRIVATE sonore_sdk)
   target_include_directories(lv2_bypass_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
   add_test(NAME lv2_bypass COMMAND lv2_bypass_test)
+  # Inputs a host put in the memory of outputs, which LV2 lets it.
+  add_executable(lv2_shared_buffers_test tests/lv2_shared_buffers_test.cpp)
+  target_link_libraries(lv2_shared_buffers_test PRIVATE sonore_sdk)
+  target_include_directories(lv2_shared_buffers_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME lv2_shared_buffers COMMAND lv2_shared_buffers_test)
   add_test(NAME lv2_midi_effect COMMAND lv2_host_test
            "$<TARGET_FILE_DIR:SonoreMidiGateLV2>/SonoreMidiGateLV2.lv2" --expect-midi-in)
 
@@ -2025,7 +2031,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                   licence_overlay licensed_editor webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.
-                  clap_x11_editor vst3_x11_editor host_x11_editor lv2_x11_ui xembed x11_window desktop_window_x11)
+                  clap_x11_editor clap_editor_clock vst3_x11_editor host_x11_editor lv2_x11_ui xembed x11_window desktop_window_x11)
     if(TEST ${_serial})
       set_tests_properties(${_serial} PROPERTIES RUN_SERIAL TRUE)
     endif()

@@ -778,12 +778,17 @@ public:
    *
    * Sync first. Repainting before syncing draws the frame BEFORE the
    * automation that arrived, which is a whole frame of lag for free.
+   *
+   * For a frame out of turn: an open window has a clock of its own, and with
+   * this as well the plugin's editor is ticked twice.
    */
   void tick() {
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
     if (!isOpen()) return;
+    const std::weak_ptr<char> still = life_; // as in open(): it may close, or destroy, all of this
     if (custom_) custom_->editorTick((double) tickCount_ * kTickSeconds);
     else editor_->sync();
+    if (still.expired()) return;
     window_.renderIfDirty();
 #endif
   }

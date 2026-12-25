@@ -508,6 +508,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `AudioCDReader::readTrack()` failed on the last song of an Enhanced CD, music with a data track after it: it read on into the 11,400 sectors between the two sessions, which are not audio. New `getTrackLength()` and `CDToc::trackLengthInSamples()` say how much of a track there is.
+- `AudioCDBurner` burns a track read from a disc as the same samples. Half of the 65,536 values came out one step off, read by 32768 and written by 32767.
 - Text in a damaged or hostile font no longer freezes the window: the shaper counts the subtables and rules it tries, where it counted lookups alone, and stops. 32 KB of them held up five letters for half a minute. Real fonts shape as before.
 - `writeMidiFile()` refuses more than 32767 ticks a quarter note and more than 65535 tracks, which the header has no room for. It wrote them and returned true: the first as a file timed in SMPTE frames, which `readMidiFile()` and others refuse, the second with a count of what was left over.
 - `writeFlac()`: low bits that are zero all through a block, 16-bit audio saved as 24-bit, are left out as the format provides. Coded, they made the file three quarters larger (4337 KB for 2462), and now and then one that ffmpeg calls invalid, though libFLAC reads it: runs of ones in them passed there for the start of a frame.
@@ -776,6 +778,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### CLAP
 
+- Linux: a plugin's own editor gets one `editorTick()` a frame. It got two, and what it counted in frames ran at twice its speed.
 - Linux: the native editor asks the host for a timer as well as for its socket. With the socket alone nothing moved until the mouse did: a knob did not follow automation, a meter did not fall.
 - Linux: an editor given a second parent window without being closed gives back what the host was watching for the first.
 - A note from the on-screen keyboard asks a host that has stopped processing to start again.
@@ -841,6 +844,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### LV2
 
+- An input the host puts in the memory of an output is read before that output is written, whichever two they are. A stereo pair crossed came out with one side in both, and a sidechain lying in the main output was the main input when the DSP read it.
 - A plugin file with a space, a `%` or a `#` in its name makes a bundle hosts can read. A parameter that is 0 or 1 is `lv2:toggled`, which hosts draw as a button. Version 1.0.150 no longer counts as newer than 1.1.0.
 - On a Mac an LV2 plugin exports its entry points and nothing else. Some fifty of libc++'s templates went with them, for another plugin in the host to be resolved against.
 - The interface offers `ui:resize`, so a host whose plugin window is dragged larger (REAPER, Ardour, jalv) can resize the page, within the plugin's editor limits; it stayed the size it opened at. The SDK's LV2 host offers the feature to the interfaces it loads and resizes them. (ac72723)

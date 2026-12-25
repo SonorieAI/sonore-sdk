@@ -5164,10 +5164,10 @@ inline void editorOnTimer(const clap_plugin_t* plugin, clap_id timerId) {
 #endif
     return;
   }
-  // pumpEvents drains input AND ticks; on a platform that needs no pumping it
-  // does nothing, so tick() is still called for the editor's own clock.
+  // Input, one frame of the editor's clock, and the repaint. Nothing after it:
+  // tick() as well was a second frame, and what a plugin's editor counts in
+  // frames ran at twice its speed here and nowhere else.
   inst->nativeEditor.pumpEvents();
-  inst->nativeEditor.tick();
 }
 
 inline const clap_plugin_posix_fd_support_t kPosixFdExt = {editorOnFd};
