@@ -51,6 +51,7 @@
 #include "load.h"
 #include "audio.h"
 #include "output_guard.h"
+#include "param_indication.h"
 #include "plugin.h"
 #include "state_bag.h"
 #include "presets.h"
@@ -1274,6 +1275,10 @@ struct Instance {
    *  parameter broadcast every frame. */
   float uiEcho[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   bool uiEchoValid = false;
+  /** [main-thread] What the host says of each parameter for its control to
+   *  show, and whether the page is still to be told. */
+  ParamIndication indications[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  bool indicationNews[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   /** The meter and load calls the page last ran, so a page showing a
    *  plugin at rest is not woken thirty times a second to be told the same
    *  numbers. The renderer is a process of its own, and an idle web editor
@@ -4606,6 +4611,10 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
     requestParamFlush(inst);
   };
 
+  host.indication = [inst](int index) -> const ParamIndication* {
+    return index >= 0 && index < SONORE_NUM_PARAMS ? &inst->indications[index] : nullptr;
+  };
+
   // Only for an instrument, and that is how the editor decides whether to show
   // a keyboard: an effect leaves these empty and gets no keys. Nothing has to
   // pass an "is this a synth" flag down three layers to arrive at the answer
@@ -4713,6 +4722,13 @@ inline std::string uiTickScript(Instance& inst) {
     jsNumber(value, sizeof(value), (double) shown);
     std::snprintf(call, sizeof(call), "window.sonore.__update(%d,%s);", i, value);
     js += call;
+  }
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    const ParamIndication& said = inst.indications[i];
+    // A new page has no marks, and hears of the ones there are.
+    if (!inst.indicationNews[i] && (inst.uiEchoValid || said.colour() == 0)) continue;
+    inst.indicationNews[i] = false;
+    js += "window.sonore.__indicate(" + std::to_string(i) + "," + indicationToJs(said) + ");";
   }
   inst.uiEchoValid = true;
 
@@ -5662,7 +5678,42 @@ inline const clap_plugin_gui_t kGuiExt = {
 
 inline const clap_plugin_preset_load_t kPresetLoadExt = {presetFromLocation};
 
+/** 0xAARRGGBB, or 0 where the host gave no colour or an invisible one. */
+inline uint32_t indicationColour(const clap_color_t* c) {
+  if (!c || c->alpha == 0) return 0;
+  return ((uint32_t) c->alpha << 24) | ((uint32_t) c->red << 16) | ((uint32_t) c->green << 8) | c->blue;
+}
+
+/** [main-thread] A hardware control the host mapped to a parameter, or no more. */
+inline void indicateMapping(const clap_plugin_t* plugin, clap_id id, bool mapped, const clap_color_t* colour,
+                            const char* label, const char* description) {
+  if (id >= (clap_id) SONORE_NUM_PARAMS) return; // the bypass has no control of ours
+  ParamIndication& said = self(plugin)->indications[id];
+  said.mapped = mapped;
+  said.mappingColour = mapped ? indicationColour(colour) : 0;
+  // The host's strings end with this call, and go into a script and a tooltip.
+  said.label = mapped && label ? pathio::wellFormedUtf8(label) : std::string();
+  said.description = mapped && description ? pathio::wellFormedUtf8(description) : std::string();
+  self(plugin)->indicationNews[id] = true;
+}
+
+/** [main-thread] What the host's automation of a parameter is doing. */
+inline void indicateAutomation(const clap_plugin_t* plugin, clap_id id, uint32_t state, const clap_color_t* colour) {
+  if (id >= (clap_id) SONORE_NUM_PARAMS) return;
+  ParamIndication& said = self(plugin)->indications[id];
+  // CLAP's five are ours, in its order; one a later CLAP adds is none we know.
+  said.automation = state <= CLAP_PARAM_INDICATION_AUTOMATION_OVERRIDING ? (ParamIndication::Automation) state
+                                                                         : ParamIndication::Automation::None;
+  said.automationColour = said.automation == ParamIndication::Automation::None ? 0 : indicationColour(colour);
+  self(plugin)->indicationNews[id] = true;
+}
+
+inline const clap_plugin_param_indication_t kParamIndicationExt = {indicateMapping, indicateAutomation};
+
 inline const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
+  if (kDesc.numParams > 0 && (std::strcmp(id, CLAP_EXT_PARAM_INDICATION) == 0 ||
+                              std::strcmp(id, CLAP_EXT_PARAM_INDICATION_COMPAT) == 0))
+    return &kParamIndicationExt;
   // Offered by every plugin, factory presets or not: a user preset is a file
   // any plugin can have, and the host's browser loads it through this.
   if (std::strcmp(id, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp(id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0)

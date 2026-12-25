@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 296 headers, 869 public types.
+not have. 297 headers, 870 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -200,6 +200,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [number_text.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/number_text.h): numbers in text, whatever the C locale says
 - [osc.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/osc.h): Open Sound Control
 - [output_guard.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/output_guard.h): the output guard: a block with NaN or infinity in it leaves as
+- [param_indication.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/param_indication.h): What a host says about a parameter for the editor to show on its control: a
 - [passive_eq.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/passive_eq.h): a Pultec-style passive program equaliser
 - [path_io.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/path_io.h): opening files by UTF-8 path, on every platform
 - [phase.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/phase.h): a phase accumulator that does not drift

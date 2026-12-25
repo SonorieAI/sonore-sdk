@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "../param_indication.h"
 #include "../plugin.h"
 #include "concertina.h"
 #include "layout.h"
@@ -88,6 +89,12 @@ struct EditorHost {
    */
   std::function<void(int index, int x, int y)> showContextMenu;
 
+  /** [main-thread] What the host says of parameter `index`, for its control to
+   *  show: mapped to a hardware knob, automated. Null for an index that is no
+   *  parameter; the function itself may be empty. The attachments put its
+   *  colour on their control (Widget::setMark). */
+  std::function<const ParamIndication*(int index)> indication;
+
   /**
    * The plugin instance's presets -- factory and the user's own -- or null.
    *
@@ -100,6 +107,15 @@ struct EditorHost {
    */
   PresetManager* presets = nullptr;
 };
+
+namespace detail {
+/** The host's mark for a parameter, put on its control. */
+inline void showIndication(Widget& control, const EditorHost& host, int index) {
+  if (!host.indication) return;
+  const ParamIndication* said = host.indication(index);
+  control.setMark(Colour::fromARGB(said ? said->colour() : 0));
+}
+} // namespace detail
 
 /**
  * Binds one Slider to one parameter.
@@ -158,6 +174,7 @@ public:
   /** Pull the current value from the host. Called on the UI tick, so a knob
    *  follows automation and a preset load. */
   void sync() {
+    detail::showIndication(slider_, host_, index_);
     if (!host_.getParameter) return;
     const float plain = host_.getParameter(index_);
     slider_.setValue((float) toNormalisedValue(info_, plain), /*notify=*/false);
@@ -256,6 +273,7 @@ public:
   /** Pull the host's value -- on at or above the middle of the range -- without
    *  calling onToggle. Called on the UI tick. */
   void sync() {
+    detail::showIndication(button_, host_, index_);
     if (!host_.getParameter) return;
     const float plain = host_.getParameter(index_);
     // The MIDPOINT, not equality with maxValue. A host that automates this
@@ -323,6 +341,7 @@ public:
   /** Select the step the host's value is on, without calling onChange. Does
    *  nothing for a parameter with no steps. Called on the UI tick. */
   void sync() {
+    detail::showIndication(box_, host_, index_);
     if (!host_.getParameter || info_.stepCount <= 0) return;
     box_.setSelectedIndex(stepIndexOf(info_, host_.getParameter(index_)), /*notify=*/false);
   }

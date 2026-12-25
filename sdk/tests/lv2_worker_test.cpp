@@ -67,6 +67,12 @@ struct Inside {
 
 struct SonoreDsp {
   std::string file;
+  bool dirty = false;
+  bool consumeStateDirty() {
+    const bool was = dirty;
+    dirty = false;
+    return was;
+  }
   void prepare(const sonore::ProcessSpec&) { Inside in; }
   void process(sonore::AudioBlock<float>&, const float*) {}
   void loadFile(const char*, const char* path) {
@@ -281,6 +287,47 @@ int main() {
                 plugin->shared.dsp.file.c_str(), plugin->uiStateJson.c_str());
     check(plugin->uiStateJson.find("'" + plugin->shared.dsp.file + "'") != std::string::npos,
           "and the interface ends on the file the DSP holds");
+  }
+
+  // ── The session told that there is something to save ────────────────────
+  //
+  // A file the plugin loaded is a change no host can see. LV2 has it say so
+  // with a state:StateChanged object, once, on an atom output.
+  {
+    std::vector<float> silence(256, 0.0f), out(256, 0.0f);
+    for (int c = 0; c < lv2Width(); ++c) {
+      d->connect_port(handle, (uint32_t) (portAudioInL() + c), &silence[(size_t) c * 64]);
+      d->connect_port(handle, (uint32_t) (portAudioOutL() + c), &out[(size_t) c * 64]);
+    }
+    std::vector<uint64_t> notify(8192);
+    d->connect_port(handle, (uint32_t) portUiNotify(), notify.data());
+    const LV2_URID object = UridMap::mapCb(&urids, LV2_ATOM__Object);
+    const LV2_URID changed = UridMap::mapCb(&urids, LV2_STATE__StateChanged);
+    auto told = [&](uint32_t capacity) {
+      auto* seq = (LV2_Atom_Sequence*) notify.data();
+      seq->atom.size = capacity;
+      seq->atom.type = 0;
+      d->run(handle, 64);
+      int n = 0;
+      forEachAtomEvent(seq, [&](const LV2_Atom_Event* ev) {
+        n += ev->body.type == object && ev->body.size == sizeof(LV2_Atom_Object_Body) &&
+             ((const LV2_Atom_Object_Body*) (&ev->body + 1))->otype == changed;
+      });
+      return n;
+    };
+    told(65536); // what is owed from the loads above
+    check(told(65536) == 0, "with nothing new the host is told nothing");
+    const std::vector<uint8_t> picked = loadPayload("picked.wav");
+    worker->work(handle, respondCb, nullptr, (uint32_t) picked.size(), picked.data());
+    deliverResponses(worker, handle);
+    check(told(16) == 0 && told(65536) == 1 && told(65536) == 0,
+          "a file loaded is said once, when there is room to say it");
+    state->save(handle, storeCb, nullptr, 0, nullptr);
+    state->restore(handle, retrieveCb, nullptr, 0, nullptr);
+    check(told(65536) == 0, "a session the host restored is not");
+    plugin->shared.dsp.dirty = true;
+    check(told(65536) == 1 && told(65536) == 0, "and what the DSP says of itself is");
+    d->connect_port(handle, (uint32_t) portUiNotify(), nullptr);
   }
 
   // ── The worker loading while run() re-prepares for a freewheel flip ─────

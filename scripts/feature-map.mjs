@@ -966,17 +966,21 @@ const MAP = [
    "programs. A kit loaded later is told to the host. " +
    "tests/note_names_test.cpp",
    "HasNoteNames"],
+  ["client", "clap.param-indication",
+   "param_indication.h, clap_wrapper.h: a hardware mapping or automation the " +
+   "host marks on a parameter, as a dot on its control in a native editor " +
+   "and as sonore.onIndication in a page. tests/param_indication_test.cpp",
+   "struct ParamIndication"],
   ["client", "clap.state-context",
    "clap_wrapper.h: a state the host keeps as a preset brings the sound, and " +
    "neither the bypass nor the window's size, whichever of the two " +
    "extensions loads it. tests/user_presets_test.cpp",
    "kStateContextExt"],
   ["client", "state dirty (the host's save prompt)",
-   "clap_wrapper.h: a DSP that reports whether its state has changed since the " +
-   "last save, so the host can ask before closing. Detected rather than " +
-   "required -- a plugin that does not answer is treated as always-dirty, which " +
-   "is the safe direction: an unnecessary prompt costs a click and a missing " +
-   "one costs the work",
+   "clap_wrapper.h: consumeStateDirty(), a DSP's word that something no " +
+   "parameter shows has changed, so the host can ask before closing. Passed on " +
+   "in every plugin format, LV2's state:StateChanged included; a file loaded " +
+   "through the editor is reported without it",
    "HasStateDirty"],
   ["client", "VST3 preset files (.vstpreset)",
    "preset_file.h: Vst3PresetFile, the format Steinberg's own browser reads. A " +

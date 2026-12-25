@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "param_indication.h"
 #include "plugin.h"
 #include "presets.h" // the bridge lists preset names, so it needs the full type
 #include "state_bag.h" // the bridge shows the bag, so it needs the full type
@@ -427,7 +428,7 @@ inline bool webviewMayNavigate(const std::string& uri) {
  *
  *   sonore.name                  plugin name
  *   sonore.params                [{id,label,min,max,default,unit,step,readOnly,
- *                                  options,curve,group}]
+ *                                  options,curve,group,indication}]
  *                                readOnly: one the plugin reports (a meter);
  *                                set, begin and end ignore it. options: a
  *                                stepped control's positions by name (its
@@ -604,6 +605,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
     js += (p.skew != 1.0f && p.skew > 0.0f) ? ",curve:'log'" : ",curve:'linear'";
     js += ",group:";
     js += (p.group && *p.group) ? "'" + escapeForJs(p.group) + "'" : std::string("null");
+    js += ",indication:null";
     js += "}";
   }
   js += "];\n";
@@ -687,7 +689,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   js += "function fireChange(p){var v=vals();for(var i=0;i<changeCbs.length;i++){"
         "try{changeCbs[i](v,p?p.__i:-1,p?p.value:0);}catch(e){}}}\n";
   js += "var stateSeen=false;\n";
-  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],stateCbs=[],"
+  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],stateCbs=[],indCbs=[],"
         "deviceCbs=[],cpuCbs=[],specCbs=[],specOn=false,specIn=false;\n";
   // Every member is typed for a page in TypeScript by sonore.d.ts, beside this
   // header, and scripts/bridge-types.mjs fails the build when the two differ:
@@ -714,6 +716,8 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   js += "  begin:function(r){var p=P(r);if(p&&!p.readOnly)post({type:'begin',index:p.__i});},\n";
   js += "  end:function(r){var p=P(r);if(p&&!p.readOnly)post({type:'end',index:p.__i});},\n";
   js += "  on:function(cb){if(typeof cb==='function')changeCbs.push(cb);},\n";
+  // What the host says of a parameter: a hardware knob on it, its automation.
+  js += "  onIndication:function(cb){if(typeof cb==='function')indCbs.push(cb);},\n";
   js += "  onLevel:function(cb){if(typeof cb==='function')levelCbs.push(cb);},\n";
   js += "  onVU:function(cb){if(typeof cb==='function')vuCbs.push(cb);},\n";
   // Gain reduction, in positive decibels, from a DSP that declares
@@ -876,6 +880,8 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // own edits, and with the same payload -- the map first, because that is
   // what a studio-written page reads, then the index and value the older
   // native shape passed, so a page written either way keeps working.
+  js += "api.__indicate=function(i,d){var p=params[i];if(!p)return;p.indication=d;"
+        "indCbs.forEach(function(cb){try{cb(i,d);}catch(e){}});};\n";
   js += "api.__update=function(i,v){var p=params[i];if(!p)return;p.value=v;fireChange(p);};\n";
   // Sent only when it CHANGES, which for a keyboard is a few times a second
   // rather than thirty -- and a page that redraws 128 keys on every tick is a
@@ -1218,6 +1224,23 @@ inline void trackNotes(NoteState& notes, const MidiBuffer& midi) {
       // 124 to 127, omni and mono or poly, mean all notes off as well.
       notes.allOff();
   }
+}
+
+/** What a host says of a parameter, as the page gets it; null for nothing. */
+inline std::string indicationToJs(const ParamIndication& said) {
+  if (!said.mapped && said.automation == ParamIndication::Automation::None) return "null";
+  // As a stylesheet spells it, #RRGGBBAA, or null where the host gave none.
+  const auto css = [](uint32_t argb) -> std::string {
+    if (!argb) return "null";
+    char text[16];
+    std::snprintf(text, sizeof(text), "'#%08x'", (unsigned) ((argb << 8) | (argb >> 24)));
+    return text;
+  };
+  static const char* const kAutomation[] = {"none", "present", "playing", "recording", "overriding"};
+  return std::string("{mapped:") + (said.mapped ? "true" : "false") + ",mappingColor:" + css(said.mappingColour) +
+         ",label:'" + escapeForJs(said.label.c_str()) + "',description:'" + escapeForJs(said.description.c_str()) +
+         "',automation:'" + kAutomation[(int) said.automation] + "',automationColor:" + css(said.automationColour) +
+         ",color:" + css(said.colour()) + "}";
 }
 
 /**

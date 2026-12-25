@@ -149,6 +149,17 @@ public:
   }
   /** True unless setEnabled(false). */
   bool isEnabled() const { return enabled_; }
+
+  /** A small dot in the control's top right corner, for what a host says of the
+   *  parameter: see ParamIndication. A transparent colour, the default, draws
+   *  none. Drawn by the controls that draw a focus ring. */
+  void setMark(Colour colour) {
+    if (mark_ == colour) return;
+    mark_ = colour;
+    repaint();
+  }
+  /** The colour setMark() set. */
+  Colour mark() const { return mark_; }
   bool takesKeyboardFocus() const override { return enabled_ && wantsKeyboardFocus(); }
 
 protected:
@@ -172,9 +183,14 @@ protected:
     return info;
   }
 
-  /** Draw the focus ring if this widget has the keyboard. Called at the END of
-   *  a control's paint, so it lands on top of whatever the control drew. */
+  /** Draw the focus ring if this widget has the keyboard, and its mark if it
+   *  has one. Called at the END of a control's paint, so they land on top of
+   *  whatever the control drew. */
   void paintFocusRing(Graphics& g) const {
+    if (mark_.a != 0) {
+      g.setColour(mark_);
+      g.fillEllipse({localBounds().w - 8.0f, 2.0f, 6.0f, 6.0f});
+    }
     if (hasKeyboardFocus()) lookAndFeel().drawFocusRing(g, localBounds());
   }
 
@@ -205,6 +221,7 @@ protected:
 private:
   LookAndFeel* laf_ = nullptr;
   Font font_;
+  Colour mark_{0, 0, 0, 0};
   bool enabled_ = true;
   WheelMode wheelMode_ = WheelMode::DeferToScroll;
 };

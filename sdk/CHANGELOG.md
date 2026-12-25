@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- A CLAP host's marks on a knob, mapped to hardware or automated, show in the editor (CLAP's param-indication): a dot in the host's colour on every control of a native one, through `EditorHost::indication` and `Widget::setMark()`, and `sonore.onIndication(cb)` with each parameter's `indication` for a page.
 - `std::string noteName(int key) const` on a DSP names its keys, a drum kit's say, beside the host's piano roll: CLAP's note-name, and the pitch names of a VST3's factory programs. A kit loaded later is told to the host.
 - CLAP's state-context: a preset the host keeps brings its sound, and leaves the track's bypass and the window's size as they are.
 - Wave64 (`.w64`) files open, the WAV with 64-bit lengths that Sound Forge and others write for long recordings: new `readWave64()`, from a path or from memory, and `readAudioFile()` and, streamed at any length, `AudioFileReader`. The samples a WAV can hold. `FileDialog::audioFilters()` offers `*.w64`.
@@ -844,6 +845,7 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 
 #### LV2
 
+- A plugin that loads a file, or whose `consumeStateDirty()` says so, tells the host there is something to save: a `state:StateChanged` on the `uiNotify` port. Nothing was said, and a session could be closed unasked on a sample just picked. The SDK's own host hears it too, in `takeStateDirty()`.
 - An input the host puts in the memory of an output is read before that output is written, whichever two they are. A stereo pair crossed came out with one side in both, and a sidechain lying in the main output was the main input when the DSP read it.
 - A plugin file with a space, a `%` or a `#` in its name makes a bundle hosts can read. A parameter that is 0 or 1 is `lv2:toggled`, which hosts draw as a button. Version 1.0.150 no longer counts as newer than 1.1.0.
 - On a Mac an LV2 plugin exports its entry points and nothing else. Some fifty of libc++'s templates went with them, for another plugin in the host to be resolved against.

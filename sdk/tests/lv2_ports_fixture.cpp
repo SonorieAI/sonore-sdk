@@ -29,7 +29,8 @@
 // writes one event and then claims a sequence two gigabytes long. Its fourth
 // port, a control OUTPUT, reports 0.25 + mode / 8 every block -- a meter, as
 // far as anyone outside can tell -- for a bundle that declares it, and 1e10
-// in mode 3.
+// in mode 3. Mode 4 writes a state:StateChanged, as a plugin does whose state
+// moved by itself.
 //
 // And an interface for it, urn:sonore:test:lv2-atoms#ui, in the same binary:
 // it draws nothing and records every float port_event the host sends it, as
@@ -194,7 +195,7 @@ struct Atoms {
   LV2_Atom_Sequence* out = nullptr;      // port 1
   const float* mode = nullptr;           // port 2
   float* level = nullptr;                // port 3, where a bundle declares it
-  LV2_URID sequence = 0, midiEvent = 0;
+  LV2_URID sequence = 0, midiEvent = 0, object = 0, stateChanged = 0;
 };
 
 LV2_Handle instantiateAtoms(const LV2_Descriptor*, double, const char*,
@@ -207,6 +208,8 @@ LV2_Handle instantiateAtoms(const LV2_Descriptor*, double, const char*,
   auto* a = new Atoms();
   a->sequence = map->map(map->handle, LV2_ATOM__Sequence);
   a->midiEvent = map->map(map->handle, LV2_MIDI__MidiEvent);
+  a->object = map->map(map->handle, LV2_ATOM__Object);
+  a->stateChanged = map->map(map->handle, "http://lv2plug.in/ns/ext/state#StateChanged");
   return a;
 }
 
@@ -233,12 +236,12 @@ void runAtoms(LV2_Handle h, uint32_t frames) {
   a->out->body.unit = 0;
   a->out->body.pad = 0;
   uint8_t* outBody = reinterpret_cast<uint8_t*>(&a->out->body);
-  auto append = [&](int64_t time, const uint8_t* bytes, uint32_t size) {
+  auto append = [&](int64_t time, const uint8_t* bytes, uint32_t size, LV2_URID type = 0) {
     const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + ((size + 7u) & ~7u);
     if (a->out->atom.size + need > capacity) return;
     auto* ev = reinterpret_cast<LV2_Atom_Event*>(outBody + a->out->atom.size);
     ev->time.frames = time;
-    ev->body.type = a->midiEvent;
+    ev->body.type = type ? type : a->midiEvent;
     ev->body.size = size;
     std::memcpy(reinterpret_cast<uint8_t*>(ev) + sizeof(LV2_Atom_Event), bytes, size);
     a->out->atom.size += need;
@@ -259,6 +262,11 @@ void runAtoms(LV2_Handle h, uint32_t frames) {
     char text[32];
     std::snprintf(text, sizeof(text), "%d", readVar("SONORE_LV2_FIXTURE_LATE_EVENTS") + late);
     setVar("SONORE_LV2_FIXTURE_LATE_EVENTS", text);
+  }
+
+  if (mode == 4) {
+    const uint32_t body[2] = {0, a->stateChanged};
+    append(0, reinterpret_cast<const uint8_t*>(body), sizeof(body), a->object);
   }
 
   if (mode == 2) {

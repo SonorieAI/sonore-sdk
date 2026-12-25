@@ -479,6 +479,7 @@ What the page gets:
 | `sonore.get(i)` / `set(i, v)` | plain-value access |
 | `sonore.begin(i)` / `end(i)` | gestures: one undo step per drag |
 | `sonore.on(cb)` | `cb(values, index, value)` on any change, from the UI *or* host automation |
+| `sonore.onIndication(cb)` | `cb(index, indication)` when a CLAP host marks a control: a hardware knob mapped to it, or its automation; also in each parameter's `indication`, `color` being the one to draw |
 | `sonore.onLevel(cb)` / `onVU(cb)` | meters, up to ~30 times a second -- when the level moves; a silent or steady signal sends nothing new, so do not use it as a clock |
 | `sonore.onGR(cb)` / `sonore.gr` | gain reduction in positive dB, from a DSP that declares `gainReduction() const`; 0 otherwise |
 | `sonore.onSpectrum(cb, {input})` / `sonore.spectrumFrame` | the output's spectrum (and the input's, when asked): 256 dBFS points on a fixed log grid, 20 Hz to 20 kHz, a full-scale sine reading 0 dBFS. The plugin measures nothing until the first call (`spectrum_feed.h`) |

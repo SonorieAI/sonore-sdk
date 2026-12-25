@@ -57,6 +57,26 @@ interface SonoreParam {
   readonly curve: "log" | "linear";
   /** The parameter's display group, or null at the top level. */
   readonly group: string | null;
+  /** What the host says of the parameter, for its control to show, or null:
+   *  see SonoreIndication. */
+  readonly indication: SonoreIndication | null;
+}
+
+/** A hardware control the host mapped to a parameter, and its automation. Only
+ *  a CLAP host says either. Colours are "#rrggbbaa". */
+interface SonoreIndication {
+  readonly mapped: boolean;
+  /** The host's colour for the mapping, or null where it gave none. */
+  readonly mappingColor: string | null;
+  /** A few characters for the hardware control, or "". */
+  readonly label: string;
+  /** The mapping in words, for a tooltip, or "". */
+  readonly description: string;
+  readonly automation: "none" | "present" | "playing" | "recording" | "overriding";
+  /** The host's colour for the automation, or null where it gave none. */
+  readonly automationColor: string | null;
+  /** The one colour to use for a single mark, whatever the host gave. */
+  readonly color: string;
 }
 
 /** A parameter named by the parameter itself, its index, its id or its
@@ -112,6 +132,10 @@ interface Sonore {
   /** Every change, from the page or the host: the whole map, then the index
    *  and value of the parameter that moved (-1 and 0 when none did). */
   on(callback: (values: SonoreValues, index: number, value: number) => void): void;
+
+  /** Called when the host says something new of a parameter: its index, and
+   *  what is now in its `indication`. */
+  onIndication(callback: (index: number, indication: SonoreIndication | null) => void): void;
 
   /** The output level up to thirty times a second while it moves: linear
    *  0..1 and in dB. A silent or steady signal sends nothing new, so this is

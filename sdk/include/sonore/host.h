@@ -908,8 +908,8 @@ public:
   /** [main-thread] True once since the plugin said its state changed in a way
    *  no parameter shows -- a sampler loaded a file through its own browser --
    *  which is the host's cue to mark the session unsaved. CLAP's
-   *  state.mark_dirty, VST3's IComponentHandler2::setDirty; a format that
-   *  cannot say so answers false. */
+   *  state.mark_dirty, VST3's IComponentHandler2::setDirty, LV2's
+   *  state:StateChanged; a format that cannot say so answers false. */
   virtual bool takeStateDirty() { return false; }
   /** [main-thread] How long the plugin keeps sounding after its input stops,
    *  in samples: CLAP's tail extension, VST3's getTailSamples(). 0 when the
@@ -5734,6 +5734,7 @@ public:
     return value > 0.0f && value < 1.0e9f ? (uint32_t) (value + 0.5f) : 0u;
   }
   uint32_t tailSamples() const override { return 0; } // LV2 core has no tail
+  bool takeStateDirty() override { return stateDirty_.exchange(false, std::memory_order_acq_rel); }
   bool acceptsMidi() const override { return atomInPort_ >= 0; }
   std::vector<HostedBus> buses(bool input) const override { return portBuses_[input ? 0 : 1]; }
   bool hasAudioInput() const override { return !audioIn_.empty(); }
@@ -6210,6 +6211,20 @@ private:
     }
   }
 
+  /** [audio-thread] After run(): a state:StateChanged on any of the atom
+   *  outputs, which is where LV2 has a plugin say so. */
+  void hearStateChanged() {
+    for (const AtomSlot& slot : atomSlots_) {
+      if (slot.input) continue;
+      forEachOutputEvent(atomStorage_.data() + slot.offset, [&](const LV2_Atom_Event* ev) {
+        LV2_Atom_Object_Body object;
+        if (ev->body.type != time_.object || ev->body.size < sizeof(object)) return;
+        std::memcpy(&object, reinterpret_cast<const uint8_t*>(ev) + sizeof(LV2_Atom_Event), sizeof(object));
+        if (object.otype == uridStateChanged_) stateDirty_.store(true, std::memory_order_release);
+      });
+    }
+  }
+
   /** [audio-thread] After run(), while an interface listens: every event
    *  on every atom output, copied out of the block for it -- except the
    *  MIDI on the MIDI output, which is producedMidi()'s. A full queue drops
@@ -6250,6 +6265,9 @@ private:
   /** Where one atom on its way to the interface is put together. */
   std::vector<uint8_t> uiScratch_;
   LV2_URID uridEventTransfer_ = 0;
+  LV2_URID uridStateChanged_ = 0;
+  /** state:StateChanged since takeStateDirty() last asked. */
+  std::atomic<bool> stateDirty_{false};
   LV2_URID_Unmap unmap_{};
 
   void unload() {
@@ -6759,6 +6777,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   uridSequence_ = mapUri(this, LV2_ATOM__Sequence);
   uridChunk_ = mapUri(this, LV2_ATOM__Chunk);
   uridMidiEvent_ = mapUri(this, LV2_MIDI__MidiEvent);
+  uridStateChanged_ = mapUri(this, LV2_STATE__StateChanged);
   sampleRate_ = sampleRate;
   time_.object = mapUri(this, LV2_ATOM__Object);
   time_.position = mapUri(this, SONORE_HOST_LV2_TIME "Position");
@@ -7058,6 +7077,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
         produced_.addEvent(MidiMessage(bytes[0], bytes[1], bytes[2]), (int) ev->time.frames);
     });
   }
+  hearStateChanged();
   forwardToUi();
 
   // Back from the plugin's outputs, and a channel past its last one repeats

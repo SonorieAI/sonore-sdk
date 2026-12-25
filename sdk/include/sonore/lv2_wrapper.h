@@ -253,6 +253,11 @@ struct Plugin {
    *  any time, and it must get the CURRENT answer either way. */
   uint32_t uiStateSeq = 0;
   uint32_t uiStateSent = 0;
+  /** [audio-thread] The state moved in a way the host cannot know of -- a file
+   *  the worker loaded, or what consumeStateDirty() says -- and it has not been
+   *  told: a state:StateChanged owed on the notify port. */
+  bool stateChanged = false;
+  LV2_URID uridStateChanged = 0;
   /** True once a request has arrived and until it has been answered. */
   bool uiStateRequested = false;
   /** Frames run since the state was last put on the notify port. At a second
@@ -320,6 +325,7 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
   self->uridStateJson = map->map(map->handle, "urn:sonorie:ui:stateJson");
   self->uridLoadFile = map->map(map->handle, "urn:sonorie:ui:loadFile");
   self->uridNotes = map->map(map->handle, "urn:sonorie:ui:notes");
+  self->uridStateChanged = map->map(map->handle, LV2_STATE__StateChanged);
   self->uridAtomObject = map->map(map->handle, LV2_ATOM__Object);
   self->uridAtomBlank = map->map(map->handle, LV2_ATOM__Blank);
   self->uridAtomFloat = map->map(map->handle, LV2_ATOM__Float);
@@ -681,6 +687,25 @@ inline void writeUiNotify(Plugin* self) {
     }
   }
 
+  // ── The session has something to save ───────────────────────
+  //
+  // For the host and not the interface: the one way LV2 has to say it. Without
+  // it a DAW closed, unasked, on a sample picked a moment before.
+  if (self->stateChanged) {
+    LV2_Atom_Object_Body changed{};
+    changed.otype = self->uridStateChanged;
+    const uint32_t need = (uint32_t) (sizeof(LV2_Atom_Event) + sizeof(changed));
+    if (seq->atom.size + need <= capacity) {
+      auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
+      ev->time.frames = 0;
+      ev->body.size = (uint32_t) sizeof(changed);
+      ev->body.type = self->uridAtomObject;
+      std::memcpy((uint8_t*) ev + sizeof(LV2_Atom_Event), &changed, sizeof(changed));
+      seq->atom.size += need;
+      self->stateChanged = false;
+    }
+  }
+
   const bool owed = self->uiStateRequested || self->uiStateSent != self->uiStateSeq ||
                     self->framesSinceUiState >= (uint64_t) self->sampleRate;
   if (!owed) return;
@@ -1039,6 +1064,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     });
   }
   self->framesSinceUiState += sampleCount;
+  if (clapwrap::dspConsumeStateDirty(self->shared.dsp)) self->stateChanged = true;
   writeUiNotify(self);
 
   // The whole run() call, not the last slice: a host that splits a block at
@@ -1143,6 +1169,7 @@ inline Lv2WorkerStatus workerResponse(LV2_Handle handle, uint32_t size, const vo
     self->uiStateJson.swap(fresh->json);
     self->uiShown = fresh->build;
     ++self->uiStateSeq;
+    self->stateChanged = true;
   }
   fresh->next = self->uiRetired.load(std::memory_order_relaxed);
   while (!self->uiRetired.compare_exchange_weak(fresh->next, fresh, std::memory_order_release,
@@ -1826,6 +1853,7 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
                  "        atom:bufferType atom:Sequence ;\n"
                  "        lv2:index %d ;\n"
                  "        lv2:symbol \"uiNotify\" ;\n"
+                 "        atom:supports state:StateChanged ;\n"
                  "        lv2:name \"UI Notify\" ;\n"
                  "        lv2:portProperty lv2:connectionOptional ;\n"
                  // The state goes to the interface as one JSON message, never

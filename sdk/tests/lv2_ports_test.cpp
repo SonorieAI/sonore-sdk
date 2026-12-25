@@ -120,7 +120,7 @@ static void checkAtomOutput(const std::string& fixtureBundle) {
     [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ;
       atom:supports midi:MidiEvent ; lv2:index 1 ; lv2:symbol "midi_out" ; lv2:name "MIDI Out" ] ,
     [ a lv2:InputPort , lv2:ControlPort ; lv2:index 2 ; lv2:symbol "mode" ; lv2:name "Mode" ;
-      lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 2 ] .
+      lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 4 ] .
 )TTL");
   check(!bundle.empty(), "a bundle for the atom fixture is written");
   if (bundle.empty()) return;
@@ -175,6 +175,14 @@ static void checkAtomOutput(const std::string& fixtureBundle) {
       std::snprintf(line, sizeof(line), "a sequence claiming more than its buffer is not walked "
                     "past it (%d events taken)", claimed);
       check(claimed <= 1, line);
+
+      // The plugin's own word that there is something to save.
+      const bool before = plugin->takeStateDirty();
+      plugin->setParameterValue(mode, 4.0);
+      plugin->process(io, nullptr);
+      const bool said = plugin->takeStateDirty();
+      check(!before && said && !plugin->takeStateDirty() && plugin->producedMidi().getNumEvents() == 0,
+            "a state:StateChanged is the host's cue to save, once, and no MIDI");
       plugin->release();
     }
   }
