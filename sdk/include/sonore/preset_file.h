@@ -80,6 +80,11 @@ inline uint64_t getU64(const uint8_t* p) {
 
 } // namespace presetfile
 
+/** The largest .vstpreset readVstPreset reads, and writeVstPreset
+ *  writes: the same 256 MB a preset of
+ *  the SDK's own format may be. */
+constexpr uint64_t kMaxVstPresetBytes = 256ull * 1024ull * 1024ull;
+
 /**
  * Write a .vstpreset holding one plugin's component state.
  *
@@ -92,6 +97,10 @@ inline bool writeVstPreset(const char* path, const std::string& classId,
                            const std::vector<uint8_t>& componentState) {
   if (!path || classId.size() != 32) return false;
   using namespace presetfile;
+  // The header, the list and its one entry around the state. Said now, while
+  // the sound is still there: the file was written, and refused when opened.
+  constexpr uint64_t kAround = 48 + 28;
+  if ((uint64_t) componentState.size() > kMaxVstPresetBytes - kAround) return false;
 
   std::vector<uint8_t> out;
   const char* magic = "VST3";
@@ -120,10 +129,6 @@ inline bool writeVstPreset(const char* path, const std::string& classId,
 
   return ::sonore::pathio::writeWhole(path, out.data(), out.size());
 }
-
-/** The largest .vstpreset readVstPreset reads: the same 256 MB a preset of
- *  the SDK's own format may be. */
-constexpr uint64_t kMaxVstPresetBytes = 256ull * 1024ull * 1024ull;
 
 /**
  * Read a .vstpreset.

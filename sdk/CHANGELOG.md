@@ -503,6 +503,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 ### Fixed
 
 - Text in a damaged or hostile font no longer freezes the window: the shaper counts the subtables and rules it tries, where it counted lookups alone, and stops. 32 KB of them held up five letters for half a minute. Real fonts shape as before.
+- A session holding more than 65536 of a plugin's own values (`StateBag`) opens again: it was saved whole and then refused, knobs and all, in every format. So was a binary settings file. A bag of many values is also written and read in time by their number, not its square.
+- VST3: a session of more than 256 MB, a sampler's recordings say, opens again: it was read only that far.
+- `writeVstPreset()` returns false for a preset larger than `readVstPreset()` opens, and writes nothing.
 - Text fields: undo brings back a text of over a million characters deleted at once. The step was dropped as too large the moment it was made.
 - A very long run with nowhere to break, a megabyte of base64 say, no longer freezes a `TextArea` it is pasted into: wrapping it took time by the square of its length.
 - A progressive JPEG is read for the 13 refinements its coefficients have bits for, and no more. A 160 KB file asking for 250 took 13 seconds; the picture is kept, with a warning.

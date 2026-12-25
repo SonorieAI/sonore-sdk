@@ -783,8 +783,9 @@ inline Steinberg_tresult writeState(Plugin* self, Steinberg_IBStream* stream) {
   return clapwrap::saveStateBody(&self->shared,
                                  [stream](const void* data, size_t size) -> size_t {
                                    Steinberg_int32 wrote = 0;
+                                   constexpr size_t kMost = (size_t) 1 << 30; // it counts in int32
                                    if (stream->lpVtbl->write(stream, (void*) data,
-                                                             (Steinberg_int32) size,
+                                                             (Steinberg_int32) (size < kMost ? size : kMost),
                                                              &wrote) != Steinberg_kResultOk)
                                      return 0;
                                    return wrote > 0 ? (size_t) wrote : 0;
@@ -801,17 +802,32 @@ inline Steinberg_tresult writeState(Plugin* self, Steinberg_IBStream* stream) {
  *  answers one with the bytes it had and kResultFalse, which a host's
  *  stream built the same way does too. That piece was dropped and the read
  *  stopped: for a state under 4 KB, the whole of it, so the session
- *  reopened at its defaults and the host was told the load had failed. */
+ *  reopened at its defaults and the host was told the load had failed.
+ *
+ *  Past 256 MB the stream is asked where it ends, and one that cannot say is
+ *  read no further: it may have no end. The reading used to stop there
+ *  whatever the stream was, so a sampler holding more than that in its
+ *  session saved all of it and could not open it again. */
 inline void readWholeStream(Steinberg_IBStream* stream, std::vector<uint8_t>& out) {
   out.clear();
   uint8_t chunk[4096];
   constexpr Steinberg_int32 kChunk = (Steinberg_int32) sizeof(chunk);
+  uint64_t most = (uint64_t) 256 << 20;
   for (;;) {
     Steinberg_int32 got = 0;
     const Steinberg_tresult result = stream->lpVtbl->read(stream, chunk, kChunk, &got);
     if (got > 0) out.insert(out.end(), chunk, chunk + (got < kChunk ? got : kChunk));
     if (result != Steinberg_kResultOk || got <= 0) break;
-    if (out.size() > ((size_t) 256 << 20)) break; // no state is this big; stop reading junk
+    if ((uint64_t) out.size() < most) continue;
+    Steinberg_int64 here = -1, end = -1, back = -1;
+    if (stream->lpVtbl->tell(stream, &here) != Steinberg_kResultOk || here < 0 ||
+        stream->lpVtbl->seek(stream, 0, Steinberg_IBStream_IStreamSeekMode_kIBSeekEnd, &end) !=
+            Steinberg_kResultOk ||
+        stream->lpVtbl->seek(stream, here, Steinberg_IBStream_IStreamSeekMode_kIBSeekSet, &back) !=
+            Steinberg_kResultOk ||
+        end <= here)
+      break;
+    most = (uint64_t) out.size() + (uint64_t) (end - here);
   }
 }
 

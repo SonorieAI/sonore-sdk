@@ -621,6 +621,76 @@ static void testValueTreeState() {
   }
 }
 
+/** A sequencer's steps, a drawn curve: more values than any knob panel. */
+void testStateBagLarge() {
+  std::printf("a bag of very many values\n");
+  const int n = 100000;
+  const auto keyOf = [](int i) { return "step/" + std::to_string(i); };
+  const auto start = std::chrono::steady_clock::now();
+  StateBag bag;
+  for (int i = 0; i < n; ++i) bag.setInt(keyOf(i).c_str(), i);
+  for (int i = 0; i < n; i += 7) bag.setInt(keyOf(i).c_str(), -i); // in place
+  std::vector<uint8_t> blob;
+  bag.serialise(blob);
+  StateBag back;
+  check(back.deserialise(blob.data(), blob.size()), "100000 values that were saved are opened again");
+  bool same = back.size() == (size_t) n && bag.size() == (size_t) n;
+  for (int i = 0; same && i < n; ++i)
+    same = back.getInt(keyOf(i).c_str(), -1) == (i % 7 ? i : -i) && back.keyAt((size_t) i) == keyOf(i);
+  check(same && !back.has("step/100000") && !back.has(""), "...each under its key, in the order first written");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  check(took < 5.0, "...in no time to speak of");
+
+  StateBag copy = back;
+  copy.setInt("step/3", 33);
+  copy.setInt("another", 1);
+  check(copy.getInt("step/3") == 33 && copy.getInt("another") == 1 && back.getInt("step/3") == 3 &&
+            !back.has("another"),
+        "a copy is a bag of its own");
+  StateBag moved = std::move(copy);
+  check(moved.getInt("step/99999") == 99999 && moved.getInt("another") == 1, "...and so is one moved to");
+  back.clear();
+  back.setInt("step/5", 1);
+  check(back.size() == 1 && back.getInt("step/5") == 1 && !back.has("step/6"), "a cleared bag has nothing from before");
+
+  // Every size around where the bag starts to keep an index.
+  bool every = true;
+  for (int count = 0; count < 300; ++count) {
+    StateBag b;
+    for (int i = 0; i < count; ++i) b.setInt(keyOf(i).c_str(), i);
+    for (int i = 0; i < count; ++i) every = every && b.getInt(keyOf(i).c_str(), -1) == i;
+    every = every && !b.has(keyOf(count).c_str()) && b.size() == (size_t) count;
+  }
+  check(every, "a bag of any size from 0 to 299 finds each key, and no other");
+
+  // A blob made by hand may have a key twice: the first counts, few or many.
+  bool first = true;
+  for (int count : {3, 200}) {
+    std::vector<uint8_t> twice;
+    const auto u32 = [&](uint32_t v) { for (int k = 0; k < 4; ++k) twice.push_back((uint8_t) (v >> (8 * k))); };
+    u32((uint32_t) count);
+    for (int i = 0; i < count; ++i) {
+      const std::string key = i == count - 1 ? keyOf(0) : keyOf(i);
+      const std::string value = std::to_string(i);
+      u32((uint32_t) key.size());
+      twice.insert(twice.end(), key.begin(), key.end());
+      u32((uint32_t) value.size());
+      twice.insert(twice.end(), value.begin(), value.end());
+    }
+    StateBag b;
+    first = first && b.deserialise(twice.data(), twice.size()) && b.size() == (size_t) count &&
+            b.getInt(keyOf(0).c_str(), -1) == 0;
+  }
+  check(first, "of two values under one key in a blob, the first is read");
+
+  // A count with nothing behind it is refused before anything is made for it.
+  const uint8_t liar[] = {0xff, 0xff, 0xff, 0x7f, 1, 0, 0, 0, 'a', 0, 0, 0, 0};
+  StateBag kept;
+  kept.setInt("a", 7);
+  check(!kept.deserialise(liar, sizeof(liar)) && kept.getInt("a") == 7,
+        "a count the bytes cannot hold is refused, and the bag is as it was");
+}
+
 /** A compressor's gain reduction, in a processor shaped as a ported one is. */
 struct MeteredDsp {
   static AudioProcessorValueTreeState::ParameterLayout layout() {
@@ -1359,6 +1429,7 @@ static void testPluginList(const std::string& library) {
 int main(int argc, char** argv) {
   std::printf("plugin_state_test\n");
   testValueTreeState();
+  testStateBagLarge();
   testMeters();
   testHostType();
   if (argc < 2) {

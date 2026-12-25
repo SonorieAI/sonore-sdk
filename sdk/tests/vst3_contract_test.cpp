@@ -8,6 +8,7 @@
 #include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,7 @@ static const sonore::PluginDescriptor kDesc = describe();
 #define SONORE_BUILD_VST3
 #include <sonore/clap_wrapper.h>
 #include <sonore/vst3_wrapper.h>
+#include <sonore/preset_file.h>
 
 using namespace sonore;
 
@@ -143,8 +145,72 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE noPoint(void*, Steinberg_int32, 
 static Steinberg_Vst_IParameterChangesVtbl g_changes = {noInterface, oneRef, oneRef, oneQueue, theQueue, noQueue};
 static Steinberg_Vst_IParamValueQueueVtbl g_queue = {noInterface, oneRef, oneRef, queueId, queuePoints, queuePoint, noPoint};
 
+/** A host's stream of `size` zeros, or of zeros without end, which then has
+ *  no end to seek to either. */
+struct ZeroStream {
+  Steinberg_IBStreamVtbl* lpVtbl = nullptr;
+  int64_t size = -1, at = 0, given = 0;
+};
+
+static void testLargeState() {
+  static Steinberg_IBStreamVtbl vtbl{};
+  vtbl.read = [](void* self, void* out, Steinberg_int32 n, Steinberg_int32* got) -> Steinberg_tresult {
+    auto* s = (ZeroStream*) self;
+    if (s->size >= 0 && s->size - s->at < n) n = (Steinberg_int32) (s->size - s->at);
+    std::memset(out, 0, (size_t) n);
+    s->at += n;
+    s->given += n;
+    *got = n;
+    return Steinberg_kResultOk;
+  };
+  vtbl.tell = [](void* self, Steinberg_int64* pos) -> Steinberg_tresult {
+    *pos = ((ZeroStream*) self)->at;
+    return Steinberg_kResultOk;
+  };
+  vtbl.seek = [](void* self, Steinberg_int64 pos, Steinberg_int32 mode, Steinberg_int64* to) -> Steinberg_tresult {
+    auto* s = (ZeroStream*) self;
+    if (s->size < 0) return Steinberg_kNotImplemented;
+    s->at = mode == Steinberg_IBStream_IStreamSeekMode_kIBSeekEnd ? s->size + pos : pos;
+    *to = s->at;
+    return Steinberg_kResultOk;
+  };
+  constexpr int64_t kLimit = (int64_t) 256 << 20;
+  const auto readBack = [&](int64_t size, int64_t* given) {
+    ZeroStream stream;
+    stream.lpVtbl = &vtbl;
+    stream.size = size;
+    std::vector<uint8_t> bytes;
+    vst3::readWholeStream((Steinberg_IBStream*) &stream, bytes);
+    *given = stream.given;
+    return (int64_t) bytes.size();
+  };
+  int64_t given = 0;
+  check(readBack(kLimit + 5000, &given) == kLimit + 5000 && given == kLimit + 5000,
+        "a session of more than 256 MB is read to its end");
+  check(readBack(kLimit, &given) == kLimit, "...and one of just that");
+  check(readBack(-1, &given) <= kLimit + 4096, "a stream without an end is not read for ever");
+
+  const std::string path = "vst3_contract_large.vstpreset", id(32, 'A');
+  std::remove(path.c_str());
+  std::vector<uint8_t> state((size_t) kLimit); // no room for the header round it
+  bool there = writeVstPreset(path.c_str(), id, state);
+  if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+    there = true;
+    std::fclose(f);
+    std::remove(path.c_str());
+  }
+  check(!there, "a .vstpreset too large to be opened again is not written");
+  state.resize((size_t) kLimit - 76); // the largest there is
+  Vst3PresetFile back;
+  check(writeVstPreset(path.c_str(), id, state) && readVstPreset(path.c_str(), &back) &&
+            back.componentState.size() == state.size(),
+        "...and the largest that can be is, and opens");
+  std::remove(path.c_str());
+}
+
 int main() {
   std::printf("-- what VST3 is promised --\n");
+  testLargeState();
   vst3::Plugin* plugin = vst3::createPlugin();
   auto* component = (Steinberg_Vst_IComponent*) &plugin->component;
   auto* processor = (Steinberg_Vst_IAudioProcessor*) &plugin->processor;
