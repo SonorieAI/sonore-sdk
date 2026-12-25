@@ -104,6 +104,7 @@
 #include <utility>
 #include <vector>
 
+#include "param_indication.h"
 #include "plugin.h"
 #include "state_bag.h"
 #include "undo.h"
@@ -734,11 +735,14 @@ public:
      *  undo or redo is not recorded (see the file comment) -- and may add or
      *  remove listeners, itself included. */
     virtual void parameterChanged(const std::string& parameterID, float newValue) = 0;
+    /** The host's mark for `parameterID` changed; indicationOf() has it. Heard
+     *  from syncFromHost(). */
+    virtual void parameterIndicated(const std::string& parameterID) { (void) parameterID; }
   };
 
   /**
    * What owns the REAL parameter -- a wrapper -- as four calls, by index.
-   * The same four gfx::EditorHost carries, so a native editor's host connects
+   * The ones gfx::EditorHost carries, so a native editor's host connects
    * as it is; see editorHostFor() and hostLinkFrom() in
    * gfx/value_tree_state_attachments.h.
    */
@@ -753,6 +757,11 @@ public:
     std::function<void(int index)> beginGesture;
     /** Close the gesture beginGesture opened. */
     std::function<void(int index)> endGesture;
+    /** The host's own menu for parameter `index`, at a place in the editor's
+     *  window. Optional. */
+    std::function<void(int index, int x, int y)> showContextMenu;
+    /** What the host says of parameter `index`, or null. Optional. */
+    std::function<const ParamIndication*(int index)> indication;
     /** The plugin's WHOLE state -- the bytes its host save path writes --
      *  and a state to put back through its restore path. Optional: without
      *  them nothing can be an editWholeState step, and everything else is
@@ -992,7 +1001,29 @@ public:
         notify(i, v);
       }
     }
+    if (link_.indication) {
+      marks_.resize(params_.size(), 0);
+      for (int i = 0; i < numParameters(); ++i) {
+        const ParamIndication* said = indicationOf(i);
+        const uint32_t colour = said ? said->colour() : 0;
+        if (marks_[(size_t) i] == colour) continue;
+        marks_[(size_t) i] = colour;
+        tell(i, [&](Listener& l) { l.parameterIndicated(params_[(size_t) i]->id_); });
+      }
+    }
     dispatchPendingChanges();
+  }
+
+  /** [message-thread] Ask the host for its menu -- MIDI learn, automation --
+   *  for parameter `index`, at (x, y) of the editor's window. Nothing happens
+   *  without a host that has one. */
+  void showHostMenu(int index, int x, int y) {
+    if (parameterAt(index) && link_.showContextMenu) link_.showContextMenu(index, x, y);
+  }
+  /** [message-thread] What the host says of parameter `index`: mapped to a
+   *  hardware knob, automated. Null where it says nothing. */
+  const ParamIndication* indicationOf(int index) const {
+    return parameterAt(index) && link_.indication ? link_.indication(index) : nullptr;
   }
 
   // ── Edits [message-thread] ───────────────────────────────────────────────
@@ -1387,14 +1418,17 @@ private:
    *  inside its own callback -- an attachment being destroyed in response to
    *  a change is the ordinary case. */
   void notify(int index, float value) {
+    tell(index, [&](Listener& l) { l.parameterChanged(params_[(size_t) index]->id_, value); });
+  }
+  template <typename Call>
+  void tell(int index, const Call& call) {
     if (listeners_.empty()) return;
     const std::vector<std::pair<int, Listener*>> snapshot = listeners_;
-    const std::string& id = params_[(size_t) index]->id_;
     for (const auto& entry : snapshot) {
       if (entry.first != index) continue;
       bool stillThere = false;
       for (const auto& live : listeners_) stillThere = stillThere || live == entry;
-      if (stillThere) entry.second->parameterChanged(id, value);
+      if (stillThere) call(*entry.second);
     }
   }
 
@@ -1404,6 +1438,8 @@ private:
   std::vector<ParamInfo> infos_;
   std::vector<std::pair<int, Listener*>> listeners_;
   HostLink link_;
+  /** The colour each parameter's mark had when its listeners last heard. */
+  std::vector<uint32_t> marks_;
   std::unique_ptr<std::atomic<uint32_t>[]> pending_;
   size_t pendingWords_ = 0;
   std::vector<int> open_;

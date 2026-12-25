@@ -233,6 +233,9 @@ Numerics
 
 ### New
 
+- A right click on a knob in a plugin's own native editor opens the host's menu for that parameter (MIDI learn, automation), and a CLAP host's marks show on it: the attachments see to both, those of an `AudioProcessorValueTreeState` included, where only the generated editor had the menu. A control's own `onContextMenu` comes first.
+- A VST3 host can ask which parameter the pointer is on (`IParameterFinder`, as Cubase's AI Knob does), in a native editor. The attachments say it for their controls; one bound by hand says it with `Component::setParameterIndex()`.
+- A VST3 host with an MPE controller is told what a finger drives (`INoteExpressionPhysicalUIMapping`): sideways is tuning, the slide brightness, pressure pressure. Pressure is now a note expression a host can draw and edit; poly pressure is still read.
 - `StateBag::setFile(key, path)` stores a path as the file it names, and an LV2 host then keeps the file with a session or a preset (`state:mapPath`): opened on another machine, or after the folder was moved, the plugin is given the path it has there. The sampler example uses it. In the other formats, and in a session saved with `setString()`, a path stays what it was.
 - A CLAP host's marks on a knob, mapped to hardware or automated, show in the editor (CLAP's param-indication): a dot in the host's colour on every control of a native one, through `EditorHost::indication` and `Widget::setMark()`, and `sonore.onIndication(cb)` with each parameter's `indication` for a page.
 - `std::string noteName(int key) const` on a DSP names its keys, a drum kit's say, beside the host's piano roll: CLAP's note-name, and the pitch names of a VST3's factory programs. A kit loaded later is told to the host.

@@ -430,6 +430,12 @@ struct NoteExpressionIface {
   Steinberg_Vst_INoteExpressionControllerVtbl* lpVtbl = nullptr;
   Plugin* owner = nullptr;
 };
+/** INoteExpressionPhysicalUIMapping: which of those types a finger's sideways
+ *  movement, slide and pressure drive, for a host with an MPE controller. */
+struct PhysicalMappingIface {
+  Steinberg_Vst_INoteExpressionPhysicalUIMappingVtbl* lpVtbl = nullptr;
+  Plugin* owner = nullptr;
+};
 /** IProcessContextRequirements: the process-context fields the plugin reads,
  *  which are exactly the ones readTransport() uses. */
 struct ContextRequirementsIface {
@@ -478,6 +484,12 @@ struct ViewScaleIface {
   View* owner = nullptr;
 };
 
+/** IParameterFinder: which parameter's control is under the pointer. */
+struct ViewFinderIface {
+  Steinberg_Vst_IParameterFinderVtbl* lpVtbl = nullptr;
+  View* owner = nullptr;
+};
+
 /** What a Linux host's run loop calls: one object for the socket, one for the
  *  time. Separate for the same reason the scale interface is. */
 struct ViewEventIface {
@@ -497,6 +509,7 @@ struct ViewTimerIface {
 struct View {
   ViewIface iface;
   ViewScaleIface scaleIface;
+  ViewFinderIface finderIface;
   /** Atomic: a host adds and drops references from its audio and UI threads
    *  at once, and a lost update frees an object still in use. */
   std::atomic<Steinberg_uint32> refs{1};
@@ -538,6 +551,7 @@ struct Plugin {
   UnitInfoIface units;
   MidiMappingIface midiMapping;
   NoteExpressionIface noteExpression;
+  PhysicalMappingIface physicalMapping;
   ContextRequirementsIface contextRequirements;
   InfoListenerIface infoListener;
 
@@ -686,6 +700,9 @@ inline Steinberg_tresult queryPlugin(Plugin* self, const Steinberg_TUID iid, voi
     // a plugin then ignores is how a host ends up routing a whole controller
     // into something that hears none of it.
     *obj = &self->noteExpression;
+  } else if (sameUid(iid, Steinberg_Vst_INoteExpressionPhysicalUIMapping_iid) &&
+             kDesc.supportsMpe) {
+    *obj = &self->physicalMapping;
   } else if (sameUid(iid, Steinberg_Vst_ChannelContext_IInfoListener_iid) &&
              clapwrap::WantsTrackInfo<SonoreDsp>::value) {
     // Only a DSP that asked. A host gathers the track's name and colour to
@@ -733,6 +750,13 @@ inline Steinberg_uint32 releasePlugin(Plugin* self) {
     return releasePlugin(recover(self));                                                      \
   }
 
+/** Per-note pressure as a note expression. VST3 has no standard id for it and
+ *  carries it as poly pressure, which a host cannot draw, edit or map as it can
+ *  an expression, so this is the first of the ids VST3 leaves to the plugin.
+ *  Saved in a host's projects: never renumbered. */
+constexpr Steinberg_Vst_NoteExpressionTypeID kPressureExpressionId =
+    Steinberg_Vst_NoteExpressionTypeIDs_kCustomStart;
+
 /** Units: one per declared group, plus the mandatory root. */
 inline int unitCount() { // NOLINT: forward-declared above
   const GroupTable& groups = clapwrap::descriptorGroups();
@@ -757,6 +781,7 @@ inline Plugin* ownerOfProcessor(void* p) { return ((ProcessorIface*) p)->owner; 
 inline Plugin* ownerOfController(void* p) { return ((ControllerIface*) p)->owner; }
 inline Plugin* ownerOfMidiMapping(void* p) { return ((MidiMappingIface*) p)->owner; }
 inline Plugin* ownerOfNoteExpression(void* p) { return ((NoteExpressionIface*) p)->owner; }
+inline Plugin* ownerOfPhysicalMapping(void* p) { return ((PhysicalMappingIface*) p)->owner; }
 inline Plugin* ownerOfContextReq(void* p) { return ((ContextRequirementsIface*) p)->owner; }
 inline Plugin* ownerOfInfoListener(void* p) { return ((InfoListenerIface*) p)->owner; }
 
@@ -766,6 +791,7 @@ SONORE_VST3_UNKNOWN(controller, ownerOfController)
 SONORE_VST3_UNKNOWN(units, ownerOfUnits)
 SONORE_VST3_UNKNOWN(midiMapping, ownerOfMidiMapping)
 SONORE_VST3_UNKNOWN(noteExpression, ownerOfNoteExpression)
+SONORE_VST3_UNKNOWN(physicalMapping, ownerOfPhysicalMapping)
 SONORE_VST3_UNKNOWN(contextReq, ownerOfContextReq)
 SONORE_VST3_UNKNOWN(infoListener, ownerOfInfoListener)
 
@@ -1645,10 +1671,12 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
             entry.expression = kExprBrightness;
             entry.value = (float) ne.value;
             break;
+          case kPressureExpressionId: // ours; see its declaration
+            entry.expression = kExprPressure;
+            entry.value = (float) ne.value;
+            break;
           default:
-            // VST3 has no standard PRESSURE expression id -- it carries
-            // pressure as a kPolyPressureEvent, handled above. An id we do
-            // not model is dropped rather than guessed at.
+            // An id we do not model is dropped rather than guessed at.
             continue;
         }
         plugin->shared.expression.addEvent(entry);
@@ -2908,11 +2936,10 @@ inline Steinberg_Vst_ChannelContext_IInfoListenerVtbl* infoListenerVtbl() {
 // switch statement in process() was waiting for events that could never come.
 // This is what turns it on.
 //
-// Exactly the six types the decoder handles, and no more. Declaring a seventh
-// that process() drops on the floor would be worse than declaring none: the
-// host would show the control, the player would move it, and nothing would
-// happen. VST3 has no standard PRESSURE id -- it carries pressure as poly
-// aftertouch, which arrives as raw MIDI and is decoded there instead.
+// Exactly the types the decoder handles, and no more. Declaring another that
+// process() drops on the floor would be worse than declaring none: the host
+// would show the control, the player would move it, and nothing would happen.
+// Pressure goes under an id of our own, and poly pressure is still read.
 
 /** One note expression type as INoteExpressionController reports it: the
  *  VST3 type id, the names a host shows, and the default and polarity in
@@ -2941,6 +2968,7 @@ inline const NoteExpressionSpec* noteExpressionTable(int* countOut) {
       {Steinberg_Vst_NoteExpressionTypeIDs_kVibratoTypeID, "Vibrato", "Vib", "", 0.0, false},
       {Steinberg_Vst_NoteExpressionTypeIDs_kExpressionTypeID, "Expression", "Expr", "", 1.0,
        false},
+      {kPressureExpressionId, "Pressure", "Press", "", 0.0, false},
   };
   if (countOut) *countOut = (int) (sizeof(table) / sizeof(table[0]));
   return table;
@@ -3016,6 +3044,47 @@ inline Steinberg_Vst_INoteExpressionControllerVtbl* noteExpressionVtbl() {
       noteExpressionQueryInterface, noteExpressionAddRef,       noteExpressionRelease,
       noteExpressionGetCount,       noteExpressionGetInfo,      noteExpressionStringByValue,
       noteExpressionValueByString,
+  };
+  return &v;
+}
+
+/**
+ * What a finger does, as the expression it drives. The same three MPE has over
+ * MIDI (MpeDecoder): sideways bends, the slide is brightness, pressure is
+ * pressure. A host that is not told leaves the player to set it up by hand.
+ */
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE physicalMappingGet(
+    void*, Steinberg_int32 busIndex, Steinberg_int16 channel,
+    Steinberg_Vst_PhysicalUIMapList* list) {
+  if (!list || (list->count > 0 && !list->map)) return Steinberg_kInvalidArgument;
+  if (busIndex != 0 || channel < 0 || channel >= kMidiChannels) return Steinberg_kResultFalse;
+  for (Steinberg_uint32 i = 0; i < list->count; ++i) {
+    // The host names the movements, and each is given what it drives, or that
+    // it drives nothing.
+    Steinberg_Vst_PhysicalUIMap& entry = list->map[i];
+    switch (entry.physicalUITypeID) {
+      case Steinberg_Vst_PhysicalUITypeIDs_kPUIXMovement:
+        entry.noteExpressionTypeID = Steinberg_Vst_NoteExpressionTypeIDs_kTuningTypeID;
+        break;
+      case Steinberg_Vst_PhysicalUITypeIDs_kPUIYMovement:
+        entry.noteExpressionTypeID = Steinberg_Vst_NoteExpressionTypeIDs_kBrightnessTypeID;
+        break;
+      case Steinberg_Vst_PhysicalUITypeIDs_kPUIPressure:
+        entry.noteExpressionTypeID = kPressureExpressionId;
+        break;
+      default:
+        entry.noteExpressionTypeID =
+            (Steinberg_Vst_NoteExpressionTypeID) Steinberg_Vst_NoteExpressionTypeIDs_kInvalidTypeID;
+        break;
+    }
+  }
+  return Steinberg_kResultOk;
+}
+
+inline Steinberg_Vst_INoteExpressionPhysicalUIMappingVtbl* physicalMappingVtbl() {
+  static Steinberg_Vst_INoteExpressionPhysicalUIMappingVtbl v = {
+      physicalMappingQueryInterface, physicalMappingAddRef, physicalMappingRelease,
+      physicalMappingGet,
   };
   return &v;
 }
@@ -3105,6 +3174,8 @@ inline Plugin* createPlugin() {
   plugin->midiMapping.owner = plugin;
   plugin->noteExpression.lpVtbl = noteExpressionVtbl();
   plugin->noteExpression.owner = plugin;
+  plugin->physicalMapping.lpVtbl = physicalMappingVtbl();
+  plugin->physicalMapping.owner = plugin;
   plugin->contextRequirements.lpVtbl = contextReqVtbl();
   plugin->contextRequirements.owner = plugin;
   plugin->infoListener.lpVtbl = infoListenerVtbl();
@@ -3169,6 +3240,11 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewQueryInterface(void* self,
   }
   if (sameUid(iid, Steinberg_IPlugViewContentScaleSupport_iid)) {
     *obj = &view->scaleIface;
+    ++view->refs;
+    return Steinberg_kResultOk;
+  }
+  if (sameUid(iid, Steinberg_Vst_IParameterFinder_iid)) {
+    *obj = &view->finderIface;
     ++view->refs;
     return Steinberg_kResultOk;
   }
@@ -3855,6 +3931,47 @@ inline Steinberg_IPlugViewContentScaleSupportVtbl& scaleVtbl() {
   return v;
 }
 
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewFinderQueryInterface(void* self,
+                                                                         const Steinberg_TUID iid,
+                                                                         void** obj) {
+  return viewQueryInterface(&((ViewFinderIface*) self)->owner->iface, iid, obj);
+}
+static Steinberg_uint32 SMTG_STDMETHODCALLTYPE viewFinderAddRef(void* self) {
+  return ++((ViewFinderIface*) self)->owner->refs;
+}
+static Steinberg_uint32 SMTG_STDMETHODCALLTYPE viewFinderRelease(void* self) {
+  return viewRelease(&((ViewFinderIface*) self)->owner->iface);
+}
+
+/** [main-thread] The parameter under the pointer, for a host that lets the user
+ *  point at a control: a hardware knob that follows the mouse. A native editor
+ *  knows; what a page has where, only the page does, so there the answer is no. */
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewFindParameter(void* self, Steinberg_int32 x,
+                                                                  Steinberg_int32 y,
+                                                                  Steinberg_Vst_ParamID* id) {
+  if (!id) return Steinberg_kInvalidArgument;
+  View* view = ((ViewFinderIface*) self)->owner;
+  if (!view->attached || !view->plugin || !view->plugin->shared.guiIsNative)
+    return Steinberg_kResultFalse;
+  gfx::NativeEditor& editor = view->plugin->shared.nativeEditor;
+#if defined(__APPLE__)
+  const float s = 1.0f; // points, as the layout is
+#else
+  const float s = editor.scale() > 0.0f ? editor.scale() : 1.0f;
+#endif
+  const int index = editor.parameterAt((float) x / s, (float) y / s);
+  if (index < 0 || index >= (int) kDesc.numParams) return Steinberg_kResultFalse;
+  *id = (Steinberg_Vst_ParamID) index;
+  return Steinberg_kResultOk;
+}
+
+inline Steinberg_Vst_IParameterFinderVtbl& finderVtbl() {
+  static Steinberg_Vst_IParameterFinderVtbl v = {
+      viewFinderQueryInterface, viewFinderAddRef, viewFinderRelease, viewFindParameter,
+  };
+  return v;
+}
+
 inline Steinberg_IPlugViewVtbl& viewVtbl() {
   static Steinberg_IPlugViewVtbl v = {
       viewQueryInterface, viewAddRef, viewRelease, viewIsPlatformTypeSupported,
@@ -3961,6 +4078,8 @@ Steinberg_IPlugView* SMTG_STDMETHODCALLTYPE controllerCreateView(void* self,
   view->iface.owner = view;
   view->scaleIface.lpVtbl = &scaleVtbl();
   view->scaleIface.owner = view;
+  view->finderIface.lpVtbl = &finderVtbl();
+  view->finderIface.owner = view;
   view->eventIface.lpVtbl = &viewEventVtbl();
   view->eventIface.owner = view;
   view->timerIface.lpVtbl = &viewTimerVtbl();

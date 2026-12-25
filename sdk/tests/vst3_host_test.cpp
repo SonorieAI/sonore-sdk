@@ -2738,6 +2738,12 @@ int main(int argc, char** argv) {
           check(handler.begins - begins0 == handler.ends - ends0,
                 "…with every beginEdit closed by an endEdit");
           check(handler.lastId == 0, "…on the parameter that was dragged");
+          Steinberg_Vst_IParameterFinder* finder = nullptr;
+          view->lpVtbl->queryInterface(view, Steinberg_Vst_IParameterFinder_iid, (void**) &finder);
+          Steinberg_Vst_ParamID under = 12345;
+          check(finder && finder->lpVtbl->findParameter(finder, x, y, &under) == Steinberg_kResultOk &&
+                    under == 0,
+                "…which a host that asks what is under the pointer is told too");
 
           // ── The host's menu, where the user right-clicked, at 200% ──
           //
@@ -2751,6 +2757,12 @@ int main(int argc, char** argv) {
                 scaleSupport) {
               scaleSupport->lpVtbl->setContentScaleFactor(scaleSupport, 2.0f);
               pump(4);
+              under = 12345;
+              check(finder && finder->lpVtbl->findParameter(finder, (int) ((12.0 + 108.0 + 8.0 + 40.0) * 2.0),
+                                                            (int) ((30.0 + 12.0 + 17.0) * 2.0), &under) ==
+                                  Steinberg_kResultOk &&
+                        under == 0,
+                    "at 200% the pointer is looked up in the same place");
               const int popupsBefore = g_menuPopups;
               const int rx = (int) ((12.0 + 108.0 + 8.0 + 40.0) * 2.0);
               const int ry = (int) ((30.0 + 12.0 + 17.0) * 2.0);
@@ -2769,6 +2781,8 @@ int main(int argc, char** argv) {
               scaleSupport->lpVtbl->release(scaleSupport);
             }
           }
+
+          if (finder) finder->lpVtbl->release(finder);
 
           // And put it back the way a host would, so the checks after this
           // one measure the plugin at its defaults rather than this drag.

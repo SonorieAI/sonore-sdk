@@ -56,6 +56,8 @@ inline EditorHost editorHostFor(AudioProcessorValueTreeState& state) {
   host.setParameter = [s](int index, float plain) { s->setParameterValue(index, plain); };
   host.beginGesture = [s](int index) { s->beginGesture(index); };
   host.endGesture = [s](int index) { s->endGesture(index); };
+  host.showContextMenu = [s](int index, int x, int y) { s->showHostMenu(index, x, y); };
+  host.indication = [s](int index) { return s->indicationOf(index); };
   return host;
 }
 
@@ -67,6 +69,8 @@ inline AudioProcessorValueTreeState::HostLink hostLinkFrom(const EditorHost& hos
   link.setParameter = host.setParameter;
   link.beginGesture = host.beginGesture;
   link.endGesture = host.endGesture;
+  link.showContextMenu = host.showContextMenu;
+  link.indication = host.indication;
   // The whole state, from the instance's preset manager, so a preset load
   // can be one undo step (editWholeState) and undoing it restores the
   // plugin's own state through the same path a session restore takes.
@@ -129,6 +133,7 @@ public:
       slider_.onValueChange = nullptr;
       slider_.onDragStart = nullptr;
       slider_.onDragEnd = nullptr;
+      gfx::detail::unbindFromParameter(slider_);
     }
     // Destroyed mid-drag -- the editor closed, or rebuilt itself, with the
     // button still down. The release that would have ended the drag now
@@ -148,6 +153,9 @@ public:
 
 private:
   void parameterChanged(const std::string&, float) override {
+    if (inner_) inner_->sync();
+  }
+  void parameterIndicated(const std::string&) override {
     if (inner_) inner_->sync();
   }
 
@@ -188,7 +196,10 @@ public:
   /** Stops listening and unhooks the button's onToggle. */
   ~ButtonAttachment() override {
     state_.removeParameterListener(id_, this);
-    if (inner_) button_.onToggle = nullptr;
+    if (inner_) {
+      button_.onToggle = nullptr;
+      gfx::detail::unbindFromParameter(button_);
+    }
   }
 
   ButtonAttachment(const ButtonAttachment&) = delete;
@@ -199,6 +210,9 @@ public:
 
 private:
   void parameterChanged(const std::string&, float) override {
+    if (inner_) inner_->sync();
+  }
+  void parameterIndicated(const std::string&) override {
     if (inner_) inner_->sync();
   }
 
@@ -237,7 +251,10 @@ public:
   /** Stops listening and unhooks the box's onChange. */
   ~ComboBoxAttachment() override {
     state_.removeParameterListener(id_, this);
-    if (inner_) box_.onChange = nullptr;
+    if (inner_) {
+      box_.onChange = nullptr;
+      gfx::detail::unbindFromParameter(box_);
+    }
   }
 
   ComboBoxAttachment(const ComboBoxAttachment&) = delete;
@@ -248,6 +265,9 @@ public:
 
 private:
   void parameterChanged(const std::string&, float) override {
+    if (inner_) inner_->sync();
+  }
+  void parameterIndicated(const std::string&) override {
     if (inner_) inner_->sync();
   }
 

@@ -115,6 +115,23 @@ inline void showIndication(Widget& control, const EditorHost& host, int index) {
   const ParamIndication* said = host.indication(index);
   control.setMark(Colour::fromARGB(said ? said->colour() : 0));
 }
+
+/** What a control bound to parameter `index` tells of it: which one it is, to
+ *  a host that asks, and the host's own menu on a right click. */
+inline void bindToParameter(Widget& control, const EditorHost& host, int index) {
+  control.setParameterIndex(index);
+  if (!host.showContextMenu) return;
+  const std::function<void(int, int, int)> show = host.showContextMenu;
+  control.setHostMenu([show, index](const MouseEvent& e) {
+    show(index, (int) e.rootPosition.x, (int) e.rootPosition.y);
+  });
+}
+/** The undoing of it, for a control that outlives its attachment. */
+inline void unbindFromParameter(Widget& control) {
+  control.setParameterIndex(-1);
+  control.setHostMenu(nullptr);
+  control.setMark(Colour::fromARGB(0));
+}
 } // namespace detail
 
 /**
@@ -137,6 +154,7 @@ public:
    */
   SliderAttachment(Slider& slider, const ParamInfo& info, int index, EditorHost host)
       : slider_(slider), info_(info), index_(index), host_(std::move(host)) {
+    detail::bindToParameter(slider_, host_, index_);
     slider_.setDefaultValue((float) toNormalisedValue(info_, info_.defaultValue));
 
     // A read-only parameter is SHOWN here and never set: the slider is
@@ -251,6 +269,7 @@ public:
    *  minimum or the maximum. `button` and `info` must outlive this. */
   ButtonAttachment(Button& button, const ParamInfo& info, int index, EditorHost host)
       : button_(button), info_(info), index_(index), host_(std::move(host)) {
+    detail::bindToParameter(button_, host_, index_);
     button_.setToggleable(true);
     button_.setAccessibleName(info_.label);
     button_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
@@ -311,6 +330,7 @@ public:
    *  edit. `box` and `info` must outlive this. */
   ComboAttachment(ComboBox& box, const ParamInfo& info, int index, EditorHost host)
       : box_(box), info_(info), index_(index), host_(std::move(host)) {
+    detail::bindToParameter(box_, host_, index_);
     std::vector<std::string> items;
     for (int i = 0; i < info_.stepCount; ++i) {
       // valueNames is a BARE POINTER with its own count, and bounds-checking

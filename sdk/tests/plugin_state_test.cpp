@@ -842,6 +842,87 @@ static void testMeters() {
   }
 }
 
+// ── What the host knows of a control in a plugin's own editor ───────────────
+//
+// The generated editor asked for the host's menu itself, and a plugin's own
+// knobs, bound by the attachments, had none: no MIDI learn, no automation. Nor
+// did a mark reach them, and nothing could say which parameter a control shows.
+
+static void testHostsControls() {
+  std::printf("\n-- the host's menu and marks, in a plugin's own editor --\n");
+  float values[kCount] = {0.0f, 8.0f, 0.0f, 1.0f, 1000.0f, 0.5f};
+  std::string asked;
+  ParamIndication marks[kCount];
+  gfx::EditorHost host;
+  host.getParameter = [&](int i) { return values[i]; };
+  host.setParameter = [&](int i, float v) { values[i] = v; };
+  host.showContextMenu = [&](int i, int x, int y) {
+    asked += std::to_string(i) + "@" + std::to_string(x) + "," + std::to_string(y) + " ";
+  };
+  host.indication = [&](int i) { return i >= 0 && i < kCount ? &marks[i] : nullptr; };
+
+  AudioProcessorValueTreeState state(nullptr, "PARAMETERS", makeLayout());
+  state.connectToHost(gfx::hostLinkFrom(host));
+  state.syncFromHost();
+  gfx::Component editor;
+  gfx::Slider slider(gfx::Slider::Style::LinearHorizontal);
+  gfx::Button button("x");
+  gfx::ComboBox combo;
+  gfx::Label inside; // which the mouse meets first
+  editor.setBounds({0, 0, 300, 100});
+  slider.setBounds({0, 0, 100, 40});
+  button.setBounds({100, 0, 100, 40});
+  combo.setBounds({200, 0, 100, 40});
+  inside.setBounds({10, 10, 20, 20});
+  inside.setInterceptsMouse(true);
+  editor.addChild(&slider);
+  editor.addChild(&button);
+  editor.addChild(&combo);
+  slider.addChild(&inside);
+  gfx::MouseRouter router(editor);
+  const auto rightClick = [&](float x) {
+    router.mouseDown({x, 30.0f}, 1, false, false, false, /*rightButton=*/true);
+    router.mouseUp({x, 30.0f});
+  };
+  {
+    AudioProcessorValueTreeState::SliderAttachment sa(state, "gain", slider);
+    AudioProcessorValueTreeState::ButtonAttachment ba(state, "bypass", button);
+    AudioProcessorValueTreeState::ComboBoxAttachment ca(state, "mode", combo);
+    for (const float x : {50.0f, 150.0f, 250.0f}) rightClick(x);
+    check(asked == "0@50,30 2@150,30 3@250,30 ",
+          "a right click on each asks the host for that parameter's menu, where it was");
+    check(editor.parameterIndexAt({50, 30}) == kGain && editor.parameterIndexAt({150, 30}) == kBypass &&
+              editor.parameterIndexAt({250, 30}) == kMode && editor.parameterIndexAt({15, 15}) == kGain &&
+              editor.parameterIndexAt({50, 80}) == -1 && editor.parameterIndexAt({-1, 0}) == -1,
+          "and each says which parameter it shows, whatever is drawn on it");
+
+    check(slider.mark().a == 0 && combo.mark().a == 0, "nothing is marked to begin with");
+    marks[kGain].mapped = true;
+    marks[kGain].mappingColour = 0xFF112233u;
+    marks[kMode].automation = ParamIndication::Automation::Recording;
+    state.syncFromHost();
+    check(slider.mark() == gfx::Colour::fromARGB(0xFF112233u) && combo.mark().a != 0 && button.mark().a == 0,
+          "the host's marks show on the next tick, on their own controls");
+    marks[kMode] = ParamIndication();
+    state.syncFromHost();
+    check(combo.mark().a == 0 && slider.mark().a != 0, "and go when it takes them back");
+
+    asked.clear();
+    slider.onContextMenu = [&](const gfx::MouseEvent&) { asked += "own "; };
+    rightClick(50);
+    check(asked == "own ", "a menu of the plugin's own comes before the host's");
+    slider.onContextMenu = nullptr;
+  }
+  asked.clear();
+  rightClick(50);
+  check(asked.empty() && slider.mark().a == 0 && editor.parameterIndexAt({50, 30}) == -1,
+        "a control whose attachment is gone says nothing of a parameter");
+  editor.removeChild(&slider);
+  editor.removeChild(&button);
+  editor.removeChild(&combo);
+  slider.removeChild(&inside);
+}
+
 // ── PluginHostType ──────────────────────────────────────────────────────────
 
 static void testHostType() {
@@ -1468,6 +1549,7 @@ int main(int argc, char** argv) {
   testValueTreeState();
   testStateBagLarge();
   testMeters();
+  testHostsControls();
   testHostType();
   if (argc < 2) {
     check(false, "no LADSPA test library given: plugin_state_test <ladspa_gain_plugin library>");

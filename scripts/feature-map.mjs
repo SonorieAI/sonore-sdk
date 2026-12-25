@@ -966,6 +966,16 @@ const MAP = [
    "programs. A kit loaded later is told to the host. " +
    "tests/note_names_test.cpp",
    "HasNoteNames"],
+  ["client", "the parameter under the pointer (VST3 IParameterFinder)",
+   "vst3_wrapper.h asks the native editor, where the attachments have each " +
+   "control say which parameter it shows. tests/vst3_x11_editor_test.cpp, " +
+   "vst3_host_test.cpp",
+   "int parameterIndexAt"],
+  ["client", "INoteExpressionPhysicalUIMapping",
+   "vst3_wrapper.h: which note expression a finger's sideways movement, slide " +
+   "and pressure drive, pressure under an id of the plugin's own. " +
+   "tests/vst3_tuning_test.cpp",
+   "physicalMappingGet"],
   ["client", "files kept with a session (LV2 state:mapPath)",
    "state_bag.h: StateBag::setFile() marks a path as a file, and " +
    "lv2_wrapper.h has the host map it, on saving and on opening. " +

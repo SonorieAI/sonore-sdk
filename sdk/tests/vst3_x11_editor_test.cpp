@@ -101,6 +101,7 @@ static Steinberg_IPlugFrame g_frame = {&g_frameVtbl};
 // ── What the host is told about edits ───────────────────────────────────────
 static int g_begins = 0, g_edits = 0, g_ends = 0;
 static double g_lastEdit = -1.0;
+static Steinberg_Vst_ParamID g_lastId = 0xFFFFFFFFu;
 static bool g_inOrder = true;
 
 static Steinberg_tresult handlerQuery(void*, const Steinberg_TUID, void** obj) {
@@ -111,7 +112,8 @@ static Steinberg_tresult handlerBegin(void*, Steinberg_Vst_ParamID) {
   ++g_begins;
   return Steinberg_kResultOk;
 }
-static Steinberg_tresult handlerPerform(void*, Steinberg_Vst_ParamID, double value) {
+static Steinberg_tresult handlerPerform(void*, Steinberg_Vst_ParamID id, double value) {
+  g_lastId = id;
   ++g_edits;
   g_lastEdit = value;
   if (g_begins != g_ends + 1) g_inOrder = false;
@@ -270,8 +272,11 @@ int main(int argc, char** argv) {
   before = picture(d, parent, width, height);
   const Window child = childOf(d, parent);
   bool moved = false;
+  int pressedX = 0, pressedY = 0;
   for (const int x : {(int) width / 2, (int) width / 4, (int) width * 3 / 4})
     for (int y = (int) height - 10; child && g_edits == 0 && y > 20; y -= 8) {
+      pressedX = x;
+      pressedY = y;
       mouse(d, child, ButtonPress, x, y);
       for (int i = 1; i <= 6; ++i) mouse(d, child, MotionNotify, x + i * 5, y - i * 5);
       mouse(d, child, ButtonRelease, x + 30, y - 30);
@@ -282,6 +287,25 @@ int main(int argc, char** argv) {
   check(g_edits > 0, "which the host is told, or it could not record or undo it");
   check(g_begins > 0 && g_begins == g_ends && g_inOrder, "as one gesture, begun before and ended after");
   check(g_lastEdit >= 0.0 && g_lastEdit <= 1.0, "in the host's own units");
+
+  // A host that asks which parameter the pointer is on, as Cubase's AI Knob does.
+  {
+    Steinberg_Vst_IParameterFinder* finder = nullptr;
+    view->lpVtbl->queryInterface(view, Steinberg_Vst_IParameterFinder_iid, (void**) &finder);
+    check(finder != nullptr, "the host can ask what is under the pointer");
+    if (finder) {
+      Steinberg_Vst_ParamID id = 12345;
+      check(finder->lpVtbl->findParameter(finder, pressedX, pressedY, &id) == Steinberg_kResultOk &&
+                id == g_lastId,
+            "and is told the parameter that a drag from there moved");
+      id = 12345;
+      check(finder->lpVtbl->findParameter(finder, -5, 10, &id) != Steinberg_kResultOk &&
+                finder->lpVtbl->findParameter(finder, 1, 1, &id) != Steinberg_kResultOk && id == 12345 &&
+                finder->lpVtbl->findParameter(finder, 1, 1, nullptr) != Steinberg_kResultOk,
+            "off the editor, or where there is no control, there is none");
+      finder->lpVtbl->release(finder);
+    }
+  }
 
   close(false);
   check(g_fd < 0 && !g_timer && g_loopRefs == 0, "closing gives everything back");

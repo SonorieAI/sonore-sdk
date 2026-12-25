@@ -83,8 +83,15 @@ public:
    */
   std::function<void(const MouseEvent&)> onContextMenu;
 
+  /** The host's menu for the parameter this shows, set by the attachments:
+   *  what a right click opens when onContextMenu is empty. Null for none. */
+  void setHostMenu(std::function<void(const MouseEvent&)> menu) { hostMenu_ = std::move(menu); }
+
   void contextMenu(const MouseEvent& e) override {
-    if (isEnabled() && onContextMenu) onContextMenu(e);
+    if (!isEnabled()) return;
+    // A copy: what a menu's choice does may rebuild the editor, this included.
+    const std::function<void(const MouseEvent&)> menu = onContextMenu ? onContextMenu : hostMenu_;
+    if (menu) menu(e);
   }
 
   /** ShowMenu, for every control: the same menu a right click asks for, as
@@ -92,7 +99,8 @@ public:
    *  menu at the event's position puts it over the control a reader is on.
    *  Offered only when somebody supplied the menu (see baseInfo). */
   bool performAccessibleAction(AccessibleAction action) override {
-    if (action != AccessibleAction::ShowMenu || !isEnabled() || !onContextMenu) return false;
+    if (action != AccessibleAction::ShowMenu || !isEnabled() || !(onContextMenu || hostMenu_))
+      return false;
     MouseEvent e;
     e.position = {localBounds().w * 0.5f, localBounds().h * 0.5f};
     e.rootPosition = localToRoot(e.position);
@@ -179,7 +187,8 @@ protected:
     info.focusable = takesKeyboardFocus();
     info.focused = hasKeyboardFocus();
     info.enabled = isEnabled();
-    if (isEnabled() && onContextMenu) info.actions |= accessibleActionBit(AccessibleAction::ShowMenu);
+    if (isEnabled() && (onContextMenu || hostMenu_))
+      info.actions |= accessibleActionBit(AccessibleAction::ShowMenu);
     return info;
   }
 
@@ -221,6 +230,7 @@ protected:
 private:
   LookAndFeel* laf_ = nullptr;
   Font font_;
+  std::function<void(const MouseEvent&)> hostMenu_;
   Colour mark_{0, 0, 0, 0};
   bool enabled_ = true;
   WheelMode wheelMode_ = WheelMode::DeferToScroll;

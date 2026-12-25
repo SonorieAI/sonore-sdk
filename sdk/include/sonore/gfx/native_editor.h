@@ -730,6 +730,17 @@ public:
 #endif
   }
 
+  /** [main-thread] The parameter whose control is at (x, y), measured from the
+   *  editor's corner in LOGICAL units, or -1. See Component::parameterIndexAt. */
+  int parameterAt(float x, float y) {
+#if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
+    if (isOpen() && root_) return root_->parameterIndexAt({x, y});
+#else
+    (void) x; (void) y;
+#endif
+    return -1;
+  }
+
   /** The docked keyboard's strip: the keys and padding above and below. */
   float dockHeight() const {
     return keyboardDock_ ? GenericEditor::kKeyboardHeight + GenericEditor::kPadding * 2.0f : 0.0f;

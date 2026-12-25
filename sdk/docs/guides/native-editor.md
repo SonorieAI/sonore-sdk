@@ -36,7 +36,9 @@ it. Anything the editor hands to the audio thread still goes through atomics.
 
 The widgets work in 0..1 and know nothing about parameters. An attachment binds
 one to a parameter, through the `sonore::gfx::EditorHost` the wrapper passes
-in:
+in. It also gives the control the host's own menu for that parameter on a right
+click, and lets a host ask which parameter the control shows; a control you bind
+by hand says that with `setParameterIndex()`.
 
 - `sonore::gfx::SliderAttachment` binds a slider or a knob,
 - `sonore::gfx::ButtonAttachment` binds a button to a two-state parameter,

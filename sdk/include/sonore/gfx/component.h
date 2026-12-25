@@ -661,6 +661,15 @@ public:
    *  children of this component are still hit. */
   bool interceptsMouse() const { return interceptsMouse_; }
 
+  /**
+   * Which parameter this shows: its index in the plugin's table, or -1, the
+   * default, for none. The attachments set it. A control bound by hand sets it
+   * itself, and a host that asks what is under the pointer is then told.
+   */
+  void setParameterIndex(int index) { parameterIndex_ = index; }
+  /** The index setParameterIndex() set. */
+  int parameterIndex() const { return parameterIndex_; }
+
   // ── Coordinates ──────────────────────────────────────────────────────────
 
   /** A point in this component's coordinates, in its parent's. */
@@ -703,6 +712,17 @@ public:
       if (hit) return hit;
     }
     return (interceptsMouse_ && hitTestPoint(p)) ? this : nullptr;
+  }
+
+  /** The parameter shown at this point of the component: that of what the mouse
+   *  would hit there, or of the nearest thing around it that shows one. -1 for
+   *  none. */
+  int parameterIndexAt(Point p) {
+    for (const Component* c = hitTest(p); c; c = c->parent_) {
+      if (c->parameterIndex_ >= 0) return c->parameterIndex_;
+      if (c == this) break;
+    }
+    return -1;
   }
 
   /**
@@ -1446,6 +1466,7 @@ private:
   RectangleList damage_;
   bool visible_ = true;
   bool interceptsMouse_ = true;
+  int parameterIndex_ = -1;
   bool wantsFocus_ = false;
   bool hasFocus_ = false;
   bool accessibilityIgnored_ = false;
