@@ -192,8 +192,7 @@ public:
    *
    * Empty, with `why`, when no device is open, the macOS is older than 11, or
    * the HAL will not say. The HAL hands the workgroup over retained, and the
-   * AudioWorkgroup returned owns that reference. Compiled, never run: there
-   * is no Mac in this loop.
+   * AudioWorkgroup returned owns that reference.
    */
   AudioWorkgroup ioWorkgroup(std::string* why = nullptr) const {
     if (device_ == kAudioObjectUnknown) {

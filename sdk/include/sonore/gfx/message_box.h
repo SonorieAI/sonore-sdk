@@ -41,8 +41,8 @@
 //
 // RUN on Windows: TaskDialog, MessageBoxW and the drawn box, each async and
 // dismissed by a posted click; the sync form dismissed from another thread;
-// ScopedMessageBox closing a box and suppressing its callback. NSAlert and
-// zenity/kdialog are compiled only.
+// ScopedMessageBox closing a box and suppressing its callback. The NSAlert,
+// and what zenity and kdialog are asked and answer, in message_box_test.
 #pragma once
 
 #include <atomic>

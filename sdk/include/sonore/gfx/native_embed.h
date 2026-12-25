@@ -37,13 +37,13 @@
 //                            control, and the failure path with a CLSID that
 //                            names nothing.
 //   NSViewComponent          macOS: an NSView added to the peer's (flipped)
-//                            view. Compiled only.
+//                            view. RUN on a Mac (nsview_embed_test).
 //   XEmbedComponent          X11: the XEmbed protocol, as embedder -- a
 //                            client window reparented into a socket window,
 //                            told XEMBED_EMBEDDED_NOTIFY, kept to the socket's
 //                            size, given focus and activation messages; or a
 //                            socket whose id another process embeds into.
-//                            Compiled only.
+//                            RUN, with clients in other processes.
 //   UIViewComponent and AndroidViewComponent are not here: this SDK has no
 //   iOS or Android target to put them in.
 #pragma once

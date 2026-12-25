@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sonore SDK: the Audio Unit editor.
 //
-// Compiled on macOS since 2026-09-01 (the SDK workflow builds it beside the
-// AU), but never OPENED: auval validates the unit and does not instantiate its
-// CocoaUI, and no macOS test attaches an editor yet. Treat the view as unrun
-// until a host on a Mac has shown it.
+// auval validates the unit and does not instantiate its CocoaUI.
+// tests/mac_editor_test.cpp does, on a Mac: a native editor and a page, in a
+// window, drawn, turned, resized, closed and opened again.
 //
 // An AU host asks for `kAudioUnitProperty_CocoaUI`, gets the NAME of an
 // Objective-C class, instantiates it, and calls `uiViewForAudioUnit:withSize:`

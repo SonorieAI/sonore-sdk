@@ -153,8 +153,7 @@ const MAP = [
    "workgroup, so there the hook is never called, and the header says so.\n" +
    "      Written blind, and built not to be silent about it: os_workgroup_* are " +
    "found with dlsym, so an older macOS gets a workgroup that says why, and every " +
-   "failed join says which errno. COMPILED for macOS against tests/au_shim " +
-   "(mac_syntax_mac_host.cpp), NEVER RUN -- no Mac here; mac_host_selftest.cpp " +
+   "failed join says which errno. RUN on a Mac: mac_host_selftest.cpp " +
    "joins the default device's group from a real-time thread and prints each " +
    "answer. Off macOS RUN on Windows (mac_host_test.cpp): every join fails, the " +
    "token is inactive and describe() says why",
@@ -507,10 +506,9 @@ const MAP = [
    "latency, tail, bypass; the editor from kAudioUnitProperty_CocoaUI or an AUv3's " +
    "requested view controller, in the caller's NSView. AudioToolbox, CoreFoundation " +
    "and libobjc are opened, not linked, so no host gains a framework to name.\n" +
-   "      COMPILED for macOS against tests/au_shim, NEVER RUN: there is no Mac " +
-   "here. Every Apple call's status is checked and reported by name (lastError(), " +
-   "the loader's error string); mac_host_selftest.cpp loads Apple's AUDelay and " +
-   "DLSMusicDevice and is the run a Mac owes it. The portable half -- ids, the " +
+   "      RUN on a Mac: mac_host_selftest.cpp loads Apple's AUDelay and " +
+   "DLSMusicDevice. Every Apple call's status is checked and reported by name " +
+   "(lastError(), the loader's error string). The portable half -- ids, the " +
    "parameter mapping, channel negotiation, emitted MIDI, error names -- RUN on " +
    "Windows by mac_host_test.cpp",
    "class AudioUnitPluginFormat"],
@@ -558,8 +556,7 @@ const MAP = [
    "undo/redo moving widgets and the host, and state round trips through a " +
    "DSP shaped as the wrappers drive one; tests/fuzz_plugin_state.cpp feeds " +
    "replaceState and the undo path 50,000 mutated states under ASan, each one " +
-   "that loads left in range, on its steps, and a fixed point. Linux and " +
-   "macOS: compiled only",
+   "that loads left in range, on its steps, and a fixed point",
    "class AudioProcessorValueTreeState"],
 
 
@@ -1572,10 +1569,9 @@ const MAP = [
    "native window", "class NativeWindowX11"],
   ["gui", "ComponentPeer (macOS)",
    "gfx/window_cocoa.h: an NSView registered against the Objective-C runtime, " +
-   "so no .mm file and no mixed-language build. COMPILED on macOS by CI since " +
-   "2026-09-01, never RUN: no macOS test opens a window, and there is no Mac " +
-   "in this loop. The Win32 and X11 peers are checked against real windows; " +
-   "this one is not",
+   "so no .mm file and no mixed-language build. Checked against real windows, " +
+   "as the Win32 and X11 peers are: cocoa_window_test, and every format's editor " +
+   "in mac_editor_test",
    "class NativeWindowCocoa"],
   ["gui", "the Cocoa files, read by a compiler",
    "tests/cocoa_syntax.cpp against an Objective-C runtime shim. webview_cocoa.h " +
@@ -1680,7 +1676,7 @@ const MAP = [
    "Win32 WM_DROPFILES and X11 XDND, both routed to the same component " +
    "interface. XDND is a handshake -- the source waits for an answer BEFORE " +
    "the user may release -- so the X11 peer lights a target on hover where the " +
-   "Win32 one cannot. macOS is written but never run",
+   "Win32 one cannot",
    "isInterestedInFileDrag"],
   ["gui", "ResizableCornerComponent / ComponentBoundsConstrainer",
    "gfx/tooltip.h: a grip that ASKS for a size rather than taking one -- a " +
@@ -2357,8 +2353,7 @@ const MAP = [
    "AVIF and ICO in its refusal. tests/images_test.cpp; tests/fuzz_images.cpp " +
    "ran 72,059 mutated cases of the 25 fixtures under ASan with a per-case " +
    "deadline, none crashing or hanging. Run on Windows (MSVC, /W4 clean, " +
-   "after a bare windows.h too); macOS and Linux compiled only -- there is no " +
-   "platform code in them",
+   "after a bare windows.h too), Linux and macOS",
    "class JpegDecoder"],
   ["graphics", "ImageType / NativeImageType / SoftwareImageType",
    "gfx/image.h: ImageType with create, getTypeID and convert, and the two " +
@@ -2369,8 +2364,7 @@ const MAP = [
    "the same thing and say so by type ID. They exist so code written against " +
    "the reference's Image(format, w, h, clear, type) has somewhere to land. " +
    "create always clears: memory that held another plugin's pixels is not an " +
-   "optimisation. Tested in images_test (cleared, sized, convert is a copy); " +
-   "run on Windows, compiled only elsewhere",
+   "optimisation. Tested in images_test (cleared, sized, convert is a copy)",
    "class SoftwareImageType"],
   ["graphics", "ImageCache",
    "gfx/image.h: shared pointers to decoded Bitmaps by file path (with its " +
@@ -2387,7 +2381,7 @@ const MAP = [
    "No timer thread: each call purges, and purge() is there for an editor's " +
    "timer. Decoding happens outside the lock. images_test drives it on an " +
    "injected clock: shared decodes, expiry only when unheld, the budget's " +
-   "eviction order. Run on Windows, compiled only elsewhere",
+   "eviction order",
    "class ImageCache"],
   ["graphics", "ScaledImage",
    "gfx/image.h: a Bitmap with the scale it was drawn for -- getImage, " +
@@ -2397,7 +2391,7 @@ const MAP = [
    "chooses among renditions for a density, as Backing::scale reports it: the " +
    "smallest at least that dense, else the densest. images_test draws @2x art " +
    "at 1x and under a 2x transform and checks the edges land on the logical " +
-   "size. Run on Windows, compiled only elsewhere",
+   "size",
    "class ScaledImage"],
   ["graphics", "EdgeTable / PathFlatteningIterator",
    "gfx/graphics.h and gfx/path.h, as the rasteriser's own internals. Curves " +
@@ -2423,7 +2417,7 @@ const MAP = [
    "handed to drawImageTransformed. DrawableText's box is one. images_test: a " +
    "rotated box's bounds, a sheared one's containment following the lean, " +
    "every corner landing through transformFrom, and an image drawn through it " +
-   "filling the shape and nothing else. Run on Windows, compiled only elsewhere",
+   "filling the shape and nothing else",
    "struct Parallelogram"],
   ["graphics", "GlyphArrangement / PositionedGlyph / TypefaceMetrics / FontOptions",
    "gfx/font.h, inside Font rather than beside it. A run of text is walked once " +
@@ -2584,8 +2578,7 @@ const MAP = [
    "name and NumVersion into HostInfo is RUN in sdk_tests. " +
    "Tested in tests/plugin_state_test.cpp, RUN on Windows: 38 executables, " +
    "bundles and reported names; module paths for every format; the installed " +
-   "REAPER's real version resource read (not launched); this process. macOS " +
-   "(against tests/au_shim) and Linux: compiled only",
+   "REAPER's real version resource read (not launched); this process",
    "class PluginHostType"],
   ["core", "PluginListComponent",
    "gfx/plugin_list.h: PluginListComponent, a view of a PluginCache -- which " +
@@ -2628,8 +2621,7 @@ const MAP = [
    "both sides of a stereo bus, state saved and restored into a second " +
    "instance. The state decoder and the hint rules are fuzzed under ASan -- " +
    "which found a one-sided bound of 1e30 giving an empty range, now treated " +
-   "as no bound. The test library builds as a .so too; Linux and macOS: " +
-   "compiled only here",
+   "as no bound. The test library is a .so on Linux, a .dylib on macOS",
    "class LADSPAPluginFormat"],
   ["core", "VSTPluginFormat",
    "deliberately never: hosting VST2 needs the VST2 SDK, which Steinberg " +
@@ -2650,9 +2642,9 @@ const MAP = [
    "resize and by a 30 Hz timer, because the tree has no move or visibility " +
    "listener. This row used to say a host's problem; host_au.h made this SDK a " +
    "host whose plugins have NSView editors.\n" +
-   "      COMPILED for macOS against tests/au_shim, NEVER RUN: no Mac here; " +
-   "mac_host_selftest.cpp embeds a plain NSView in a peer and checks where it " +
-   "went. Off macOS the class exists and setView() refuses with a reason, and the " +
+   "      RUN on a Mac: the nsview_embed test puts a plain NSView in a peer and " +
+   "checks where it went, through hiding, moving to another window and closing. " +
+   "Off macOS the class exists and setView() refuses with a reason, and the " +
    "placement arithmetic is RUN on Windows by mac_host_test.cpp",
    "class NSViewComponentWithParent"],
   ["gui", "FocusTraverser / KeyboardFocusTraverser",
@@ -3549,7 +3541,7 @@ const MAP = [
    "offerAudioWorkgroup() wait-free from the audio thread, where an AU's " +
    "workgroupChanged() runs. The interval calls (os_workgroup_interval_*) belong " +
    "to the group's owner, CoreAudio's IO thread, and a joiner does not make them.\n" +
-   "      COMPILED for macOS, NEVER RUN (mac_host_selftest.cpp is the run). Off " +
+   "      RUN on a Mac by mac_host_selftest.cpp. Off " +
    "macOS the token is inactive and describe() says audio workgroups are an Apple " +
    "API, and a realtime pool runs its jobs and workgroupState() says nothing was " +
    "joined and why -- RUN on Windows by mac_host_test.cpp, with the Mach tick " +
@@ -3988,8 +3980,7 @@ const MAP = [
    "draw byte-identically to before the change and the 19 with text now draw " +
    "it, matching resvg with the same system fonts at a white-ink IoU of 0.98. " +
    "fuzz_images ran 17,691 mutations of the eight SVGs under ASan, none crashing " +
-   "or hanging. Run on Windows; macOS and " +
-   "Linux compiled only, font folders and directory walk written for both",
+   "or hanging",
    "class DrawableText"],
   ["graphics", "StrokeOptions",
    "gfx/stroke.h: StrokeStyle, with LineJoin and LineCap beside it, and " +
@@ -4640,7 +4631,8 @@ const MAP = [
    "      RUN on Windows: TaskDialog, MessageBoxW and the drawn box, each async " +
    "with a posted click and closed from code; the sync form answered from " +
    "another thread; the owner window. A box a person answers runs only with " +
-   "SONORE_INTERACTIVE_TESTS=1. NSAlert and zenity/kdialog are compiled only",
+   "SONORE_INTERACTIVE_TESTS=1. The NSAlert, and what zenity and kdialog are asked " +
+   "and answer, in message_box_test",
    "class NativeMessageBox"],
   ["gui", "ThreadWithProgressWindow",
    "gfx/progress_window.h: ThreadWithProgressWindow -- run() on a std::thread while " +

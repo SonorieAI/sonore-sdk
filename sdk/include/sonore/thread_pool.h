@@ -56,8 +56,8 @@
 //
 // Everything about workgroups and real-time scheduling is macOS. Elsewhere a
 // realtime pool runs its jobs exactly as an ordinary one does, and
-// workgroupState() says that nothing was joined and why. Compiled for macOS
-// and never run there: no Mac in this loop (see audio_workgroup.h).
+// workgroupState() says that nothing was joined and why. Run on a Mac by
+// tests/mac_host_selftest.cpp (see audio_workgroup.h).
 #pragma once
 
 #include <atomic>

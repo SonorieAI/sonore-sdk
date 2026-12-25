@@ -20,10 +20,9 @@
 //           fetch a second SDK to make a header compile.
 //   AU / AUv3: macOS only, in host_au.h, which this file includes at its
 //           end: the system registry scanned by type, AUv2 and AUv3 loaded,
-//           rendered, automated, saved and edited. COMPILED for macOS and
-//           never run -- there is no Mac in this loop -- and every Apple call
-//           reports its failure by name; tests/mac_host_selftest.cpp is the
-//           run a Mac owes it.
+//           rendered, automated, saved and edited. RUN on a Mac by
+//           tests/mac_host_selftest.cpp, with Apple's own units; every Apple
+//           call reports its failure by name.
 //   LV2:    complete, and the reason it took longest: an LV2 host cannot learn
 //           a plugin's NAME without parsing RDF, so this needed turtle.h
 //           first. Compiled in where the LV2 headers have been vendored.

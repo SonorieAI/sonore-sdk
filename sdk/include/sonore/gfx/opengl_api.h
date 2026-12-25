@@ -47,9 +47,8 @@
 // The child is transparent to the mouse, so the component tree under it still
 // receives every click exactly as it did.
 //
-// Windows is RUN by sdk/tests/opengl_test.cpp on real hardware. The macOS and
-// X11 halves are compiled only -- against the Apple shims in tests/au_shim and
-// against real Xlib headers -- and have not executed on any machine here.
+// All three are RUN by sdk/tests/opengl_test.cpp: Windows and macOS on real
+// hardware, X11 through Mesa's software renderer.
 #pragma once
 
 #include <atomic>

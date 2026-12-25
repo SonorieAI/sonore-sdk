@@ -72,11 +72,10 @@
 // on macOS is arm64 or x86_64 -- arm64e is reserved for Apple's own binaries --
 // so this is refused at compile time rather than crashing at the first call.
 //
-// ── Compiled, never run ─────────────────────────────────────────────────────
+// ── Run ─────────────────────────────────────────────────────────────────────
 //
-// There is no Mac in this loop. tests/mac_host_selftest.cpp is the program a
-// Mac runs to check this file: it hands one of these to _Block_copy and calls
-// the result.
+// tests/mac_host_selftest.cpp hands one of these to _Block_copy on a Mac,
+// gets the same block back, and calls it.
 #pragma once
 
 // Also read by the one-file syntax checks (SONORE_APPLE_SYNTAX_CHECK), which

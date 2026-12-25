@@ -52,8 +52,9 @@
 // Windows is RUN: sizes, limits, aspect ratio, the corner and border drags,
 // the drawn title bar's buttons and drag, maximise/minimise/kiosk,
 // always-on-top, alpha, the close box, keys reaching the tree, and the list
-// of windows. The NSWindow and X11 frames are written against their
-// documented APIs and only COMPILED here (no Mac, no X server).
+// of windows. The X11 frame is RUN against two window managers
+// (tests/desktop_window_x11_test.cpp) and the NSWindow one on a Mac
+// (tests/desktop_window_cocoa_test.cpp).
 #pragma once
 
 #include <algorithm>

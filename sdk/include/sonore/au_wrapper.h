@@ -8,7 +8,7 @@
 // below. It took nine rounds of fixes to get there, and every one of them is
 // now a comment in this file: a wrapper that has never been run is not
 // "probably fine", it is unmeasured. What auval does NOT open is the CocoaUI
-// view (au_view.h), so the editor path is compiled but still unrun.
+// view (au_view.h): tests/mac_editor_test.cpp does.
 //
 // Written against the C AudioComponent API rather than Apple's AUBase C++
 // classes, because AUBase was removed from modern Xcode and dragging in a copy
