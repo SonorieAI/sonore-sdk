@@ -2730,7 +2730,8 @@ inline LRESULT CALLBACK appWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // WM_GETMINMAXINFO arrives BEFORE the first WM_SIZE, so this bounds the
     // window from its creation rather than from the first drag.
     const EditorConstraints& limits = kDesc.editorLimits;
-    uint32_t minW = limits.minWidth, minH = limits.minHeight;
+    uint32_t minW = editorMinimum(limits.minWidth, EditorConstraints::kDefaultMinWidth, SONORE_UI_WIDTH);
+    uint32_t minH = editorMinimum(limits.minHeight, EditorConstraints::kDefaultMinHeight, SONORE_UI_HEIGHT);
     uint32_t maxW = limits.maxWidth, maxH = limits.maxHeight;
     // Through the same function, so the floor and ceiling a bad descriptor
     // gets corrected against are the ones every other format applies.

@@ -463,10 +463,14 @@ inline GroupTable collectGroups(const ParamInfo* params, int numParams) {
  * choice and the opposite one is defensible.
  */
 struct EditorConstraints {
+  static constexpr uint32_t kDefaultMinWidth = 320, kDefaultMinHeight = 200;
   /** Inclusive, in LOGICAL pixels -- the size before any HiDPI scale, which is
-   *  what a layout is written in and what every format's size call means. */
-  uint32_t minWidth = 320;
-  uint32_t minHeight = 200;  ///< inclusive, logical pixels; raised to kEditorSizeFloor if below it
+   *  what a layout is written in and what every format's size call means.
+   *
+   *  An editor designed smaller than this DEFAULT has the size it was designed
+   *  at for its minimum. One declared here holds. */
+  uint32_t minWidth = kDefaultMinWidth;
+  uint32_t minHeight = kDefaultMinHeight; ///< inclusive, logical pixels; raised to kEditorSizeFloor if below it
   uint32_t maxWidth = 8192;  ///< inclusive, logical pixels; lowered to kEditorSizeCeiling if above it
   uint32_t maxHeight = 8192; ///< inclusive, logical pixels; lowered to kEditorSizeCeiling if above it
 
@@ -498,6 +502,12 @@ struct EditorConstraints {
 constexpr uint32_t kEditorSizeFloor = 64;
 constexpr uint32_t kEditorSizeCeiling = 8192; ///< the largest width or height, in logical pixels
 
+/** The minimum of an editor designed at `natural`, 0 where that is not known:
+ *  a default gives way to it and a declared one does not. */
+constexpr uint32_t editorMinimum(uint32_t minimum, uint32_t standard, uint32_t natural) {
+  return minimum == standard && natural >= kEditorSizeFloor && natural < minimum ? natural : minimum;
+}
+
 /**
  * Bring a size inside what the plugin declared. The ONE place that decides.
  *
@@ -515,6 +525,10 @@ inline void applyEditorConstraints(const EditorConstraints& limits, uint32_t nat
   // than obeyed.
   uint32_t minW = limits.minWidth < kEditorSizeFloor ? kEditorSizeFloor : limits.minWidth;
   uint32_t minH = limits.minHeight < kEditorSizeFloor ? kEditorSizeFloor : limits.minHeight;
+  // A strip 160 pixels high opened as one, and was 200 once its session was
+  // opened again or its host asked about a size.
+  minW = editorMinimum(minW, EditorConstraints::kDefaultMinWidth, naturalWidth);
+  minH = editorMinimum(minH, EditorConstraints::kDefaultMinHeight, naturalHeight);
   uint32_t maxW = limits.maxWidth > kEditorSizeCeiling ? kEditorSizeCeiling : limits.maxWidth;
   uint32_t maxH = limits.maxHeight > kEditorSizeCeiling ? kEditorSizeCeiling : limits.maxHeight;
   // A descriptor with its maximum below its minimum describes no size at all.

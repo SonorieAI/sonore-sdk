@@ -94,6 +94,16 @@ static void one(const PluginDescription& d) {
           n + "loaded over one just set, and it is what was loaded");
   }
   {
+    // An application asks as soon as it is loaded, to know where it goes.
+    auto p = loadPlugin(d);
+    const auto facts = [&] {
+      return std::vector<size_t>{p->hasAudioInput(), p->acceptsMidi(), p->hasBypass(), (size_t) p->numParameters(), p->buses(true).size(), p->buses(false).size()};
+    };
+    const auto loaded = facts();
+    p->prepare(48000.0, kBlock, 2);
+    check(loaded == facts() && loaded[0] == 1, n + "what it is it says once loaded, as when prepared");
+  }
+  {
     // Read back: what it was set to, before a block and after, and no number
     // that is not one of its own.
     auto p = loadPlugin(d);

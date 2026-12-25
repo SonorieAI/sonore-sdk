@@ -73,6 +73,8 @@ inline BoundsConstrainer constrainerFor(const EditorConstraints& limits, float n
   BoundsConstrainer out;
   out.minWidth = (float) (limits.minWidth < kEditorSizeFloor ? kEditorSizeFloor : limits.minWidth);
   out.minHeight = (float) (limits.minHeight < kEditorSizeFloor ? kEditorSizeFloor : limits.minHeight);
+  out.minWidth = (float) editorMinimum((uint32_t) out.minWidth, EditorConstraints::kDefaultMinWidth, (uint32_t) naturalWidth);
+  out.minHeight = (float) editorMinimum((uint32_t) out.minHeight, EditorConstraints::kDefaultMinHeight, (uint32_t) naturalHeight);
   out.maxWidth = (float) (limits.maxWidth > kEditorSizeCeiling ? kEditorSizeCeiling : limits.maxWidth);
   out.maxHeight = (float) (limits.maxHeight > kEditorSizeCeiling ? kEditorSizeCeiling : limits.maxHeight);
   if (out.maxWidth < out.minWidth) out.maxWidth = out.minWidth;

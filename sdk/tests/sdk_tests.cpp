@@ -31137,6 +31137,34 @@ static void testEditorConstraints() {
     check(w == kEditorSizeCeiling && h == kEditorSizeCeiling, msg);
   }
 
+  // -- An editor designed smaller than the minimum --
+  {
+    EditorConstraints c; // the defaults, 320x200, and an editor of 300x160
+    uint32_t openW = 300, openH = 160, leastW = 1, leastH = 1, moreW = 500, moreH = 300;
+    applyEditorConstraints(c, 300, 160, &openW, &openH);
+    applyEditorConstraints(c, 300, 160, &leastW, &leastH);
+    applyEditorConstraints(c, 300, 160, &moreW, &moreH);
+    float dragW = 1.0f, dragH = 1.0f;
+    gfx::constrainerFor(c, 300.0f, 160.0f).constrain(&dragW, &dragH);
+    check(openW == 300 && openH == 160 && leastW == 300 && leastH == 160 && moreW == 500 && moreH == 300 && dragW == 300.0f && dragH == 160.0f,
+          "an editor designed at 300x160 may have that size, no less, and still be made larger");
+    c.resizableHorizontally = c.resizableVertically = false;
+    uint32_t w2 = 700, h2 = 420;
+    applyEditorConstraints(c, 300, 160, &w2, &h2);
+    float fixedW = 700.0f, fixedH = 420.0f;
+    gfx::constrainerFor(c, 300.0f, 160.0f).constrain(&fixedW, &fixedH);
+    check(w2 == 300 && h2 == 160 && fixedW == 300.0f && fixedH == 160.0f, "and one that is fixed has it and no other");
+    c = EditorConstraints();
+    c.minWidth = c.minHeight = 100;
+    uint32_t w3 = 1, h3 = 1;
+    applyEditorConstraints(c, 20, 20, &w3, &h3);
+    check(w3 == 100 && h3 == 100, "a minimum that is declared holds");
+    c = EditorConstraints();
+    w3 = h3 = 1;
+    applyEditorConstraints(c, 20, 20, &w3, &h3);
+    check(w3 == 320 && h3 == 200, "and a designed size under the floor lowers nothing");
+  }
+
   // -- Idempotent --
   //
   // A host may call adjust_size and then set_size with the answer, and both go

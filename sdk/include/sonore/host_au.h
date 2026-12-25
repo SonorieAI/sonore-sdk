@@ -1015,7 +1015,7 @@ public:
     return changed;
   }
   bool acceptsMidi() const override { return acceptsMidi_; }
-  bool hasAudioInput() const override { return inputBuses_ > 0 && inChannels_ > 0; }
+  bool hasAudioInput() const override { return takesInput_; }
 
   int numParameters() const override { return (int) params_.size(); }
   const HostedParam& parameter(int index) const override { return params_[(size_t) index]; }
@@ -1251,6 +1251,7 @@ private:
   void readParameters();
   void readPresets();
   void readCapabilities();
+  std::vector<detail::AuChannelPair> channelCandidates(int wanted);
   void listen();
   bool setStreamFormats(detail::AuChannelPair channels);
   bool openCocoaView(id parent);
@@ -1489,6 +1490,7 @@ private:
   double sampleRate_ = 44100.0;
   uint32_t maxBlock_ = 0;
   uint32_t inChannels_ = 0, outChannels_ = 0;
+  bool takesInput_ = false;
   bool initialized_ = false;
   bool prepared_ = false;
   bool saidOffline_ = false; ///< what the unit was last told of setOffline()
@@ -1647,10 +1649,36 @@ inline void AuPlugin::readPresets() {
   api.release(list);
 }
 
+/** What auChannelCandidates() makes of this unit; never empty. */
+inline std::vector<detail::AuChannelPair> AuPlugin::channelCandidates(int wanted) {
+  std::vector<detail::AuChannelPair> entries;
+  UInt32 size = 0;
+  if (hasProperty(kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, 0, &size) &&
+      size >= sizeof(AUChannelInfo)) {
+    std::vector<AUChannelInfo> infos(size / sizeof(AUChannelInfo));
+    const OSStatus status = detail::auApi().getProperty(
+            unit_, kAudioUnitProperty_SupportedNumChannels,
+            kAudioUnitScope_Global, 0, infos.data(), &size);
+    if (status == noErr) {
+      infos.resize(size / sizeof(AUChannelInfo));
+      for (const AUChannelInfo& info : infos) entries.push_back({info.inChannels, info.outChannels});
+    } else {
+      note("get kAudioUnitProperty_SupportedNumChannels", status);
+    }
+  }
+  std::vector<detail::AuChannelPair> candidates =
+      detail::auChannelCandidates(entries, wanted, inputBuses_ > 0);
+  if (candidates.empty()) candidates.push_back({inputBuses_ > 0 ? wanted : 0, wanted});
+  return candidates;
+}
+
 inline void AuPlugin::readCapabilities() {
   inputBuses_ = elementCount(kAudioUnitScope_Input);
   outputBuses_ = elementCount(kAudioUnitScope_Output);
   acceptsMidi_ = detail::auTypeTakesMidi(component_.componentType);
+  // By what it would be prepared with. Known from prepare() on only, an effect
+  // just loaded passed for an instrument.
+  takesInput_ = channelCandidates(2).front().in > 0;
   Boolean writable = false;
   hasBypass_ = hasProperty(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0, nullptr,
                            &writable) &&
@@ -1766,6 +1794,7 @@ inline bool AuPlugin::setStreamFormats(detail::AuChannelPair channels) {
     }
   }
   inChannels_ = inputBuses_ > 0 ? (uint32_t) channels.in : 0;
+  takesInput_ = inChannels_ > 0;
   outChannels_ = (uint32_t) channels.out;
   return true;
 }
@@ -1803,23 +1832,7 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
   }
 
   // What widths the unit takes, then the first that it actually accepts.
-  std::vector<detail::AuChannelPair> entries;
-  UInt32 size = 0;
-  if (hasProperty(kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, 0, &size) &&
-      size >= sizeof(AUChannelInfo)) {
-    std::vector<AUChannelInfo> infos(size / sizeof(AUChannelInfo));
-    const OSStatus status = api.getProperty(unit_, kAudioUnitProperty_SupportedNumChannels,
-                                            kAudioUnitScope_Global, 0, infos.data(), &size);
-    if (status == noErr) {
-      infos.resize(size / sizeof(AUChannelInfo));
-      for (const AUChannelInfo& info : infos) entries.push_back({info.inChannels, info.outChannels});
-    } else {
-      note("get kAudioUnitProperty_SupportedNumChannels", status);
-    }
-  }
-  std::vector<detail::AuChannelPair> candidates =
-      detail::auChannelCandidates(entries, wanted, inputBuses_ > 0);
-  if (candidates.empty()) candidates.push_back({inputBuses_ > 0 ? wanted : 0, wanted});
+  const std::vector<detail::AuChannelPair> candidates = channelCandidates(wanted);
   bool formatted = false;
   for (const detail::AuChannelPair& candidate : candidates)
     if (setStreamFormats(candidate)) {

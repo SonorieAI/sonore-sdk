@@ -528,6 +528,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A hosted Audio Unit's `hasAudioInput()` was false until it was prepared, so an effect just loaded passed for an instrument.
+- An editor designed smaller than 320x200, in a plugin that declares no minimum of its own, opened at its size and was made 320 wide or 200 high by a session opened again or a host that asked about a size; a fixed one was drawn at one size and reported at another. Its designed size is its minimum now. A minimum declared in `editorLimits` holds as before.
 - A hosted CLAP plugin's `parameterValue()` was the old value until a block had run, so a knob drawn from it jumped back as it was let go. It is what was set, from that moment on, as in the other formats.
 - `setParameterValue()` holds a hosted CLAP plugin's value to its range, and refuses a NaN in every format: CLAP, VST3 and Audio Units passed one on to the plugin.
 - The bypass of a hosted LV2 plugin or Audio Unit was not in `saveState()`, so a session opened again had it switched on. Sessions saved before this still open, and leave the bypass as it is.
