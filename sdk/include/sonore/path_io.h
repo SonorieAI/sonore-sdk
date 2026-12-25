@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -234,6 +235,38 @@ inline std::FILE* open(const char* path, const char* mode) {
 #else
   return std::fopen(path, mode);
 #endif
+}
+
+/**
+ * `path` open for reading, waited for when it is there and will not open just
+ * now. Null, with `exists` true, when it still will not: never to be taken
+ * for "there is none", by anything that then writes one.
+ *
+ * On Windows a scanner, a backup, or a writer of the file between its two
+ * steps holds a file for an instant. Up to half a second, in steps of ten
+ * milliseconds: steps of one were 0.8 seconds in all on a plain desktop, and
+ * a tenth of that in a DAW, which sets the system timer finer.
+ */
+inline std::FILE* openSettled(const char* path, bool* exists = nullptr) {
+  if (exists) *exists = false;
+  if (!path) return nullptr;
+  for (int tries = 0;; ++tries) {
+    errno = 0;
+    std::FILE* f = open(path, "rb");
+    const int why = errno;
+    if (f || why == ENOENT || why == ENOTDIR) {
+      if (exists) *exists = f != nullptr;
+      return f;
+    }
+#if defined(_WIN32)
+    if (tries < 50) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      continue;
+    }
+#endif
+    if (exists) *exists = true;
+    return nullptr;
+  }
 }
 
 /** remove, by UTF-8 path. Zero on success, as remove returns. */

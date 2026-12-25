@@ -15,6 +15,7 @@
 #include <sonore/host.h>
 #include <sonore/plugin_cache.h>
 #include <sonore/plugin_host_type.h>
+#include <sonore/user_settings.h>
 #include <sonore/value_tree_state.h>
 
 #include <atomic>
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <string>
 #include <thread>
@@ -1113,6 +1115,42 @@ static void testPluginList(const std::string& library) {
   }
 
 #if defined(_WIN32)
+  // The cache held shut for a moment, by a scanner or a backup, with the
+  // system timer at the millisecond a DAW sets it to.
+  {
+    using Period = UINT(WINAPI*)(UINT);
+    const HMODULE winmm = LoadLibraryW(L"winmm.dll");
+    const Period begin = winmm ? (Period) (void*) GetProcAddress(winmm, "timeBeginPeriod") : nullptr;
+    const Period end = winmm ? (Period) (void*) GetProcAddress(winmm, "timeEndPeriod") : nullptr;
+    if (begin) begin(1);
+    const std::string shut = (fs::path(sonoretest::tempDir()) / "held.cache").string(); // its own: it is written to
+    fs::copy_file(cachePath, shut, fs::copy_options::overwrite_existing, ec);
+    const auto during = [](const std::string& file, const std::function<bool()>& what) {
+      const HANDLE held = CreateFileW(fs::path(file).wstring().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+      std::thread scanner([held] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        CloseHandle(held);
+      });
+      const bool ok = what();
+      scanner.join();
+      return held != INVALID_HANDLE_VALUE && ok;
+    };
+    PluginCache started;
+    check(during(shut, [&] { return started.load(shut.c_str()); }) && started.isBlacklisted(crasher) &&
+              started.plugins().size() == 2,
+          "a cache held shut for a moment is waited for: its plugins and its blacklist are not lost");
+    started.blacklistPath("C:/plugins/other.dll"); // something to write
+    check(during(shut, [&] { return started.save(shut.c_str()); }), "and so is one to be written");
+    const std::string settings = (fs::path(sonoretest::tempDir()) / "held.settings").string();
+    const std::vector<uint8_t> one{1, 2, 3}, two{4, 5};
+    const bool first = sonore::detail::writeFileAtomically(settings, one);
+    check(first && during(settings, [&] { return sonore::detail::writeFileAtomically(settings, two); }),
+          "and settings, as long in a DAW as anywhere");
+    if (end) end(1);
+    if (winmm) FreeLibrary(winmm);
+  }
+
   // The junk library again, with the process allowing Windows' hard-error
   // boxes, as a process started by ctest (or a DAW) may. LoadLibrary raised
   // "Bad Image" -- modal, invisible from a service or a test runner -- and

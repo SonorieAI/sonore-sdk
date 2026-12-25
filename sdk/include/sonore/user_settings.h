@@ -211,7 +211,7 @@ inline bool writeFileAtomically(const std::string& path, const std::vector<uint8
     if (!moved) {
       const DWORD error = GetLastError();
       if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) break;
-      Sleep(1);
+      Sleep(10); // half a second in all, as pathio::openSettled
     }
   }
   if (!moved) {
@@ -227,33 +227,11 @@ inline bool writeFileAtomically(const std::string& path, const std::vector<uint8
   return true;
 }
 
-/**
- * A settings file open for reading. Null, with `exists` true, when it is there
- * and cannot be opened: never to be taken for a first run, which saves.
- *
- * On Windows another program -- a scanner, a backup, a writer of this file
- * between its two steps -- holds a file for an instant, and that is waited
- * out as writeFileAtomically() waits.
- */
+/** A settings file open for reading (pathio::openSettled). Null, with
+ *  `exists` true, when it is there and cannot be opened: never to be taken
+ *  for a first run, which saves. */
 inline std::FILE* openSettled(const std::string& path, bool* exists = nullptr) {
-  if (exists) *exists = false;
-  for (int attempt = 0;; ++attempt) {
-    errno = 0;
-    std::FILE* f = ::sonore::pathio::open(path.c_str(), "rb");
-    const int why = errno;
-    if (f || why == ENOENT || why == ENOTDIR) {
-      if (exists) *exists = f != nullptr;
-      return f;
-    }
-#if defined(_WIN32)
-    if (attempt < 50) {
-      Sleep(1);
-      continue;
-    }
-#endif
-    if (exists) *exists = true;
-    return nullptr;
-  }
+  return ::sonore::pathio::openSettled(path.c_str(), exists);
 }
 
 } // namespace detail

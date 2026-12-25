@@ -398,7 +398,10 @@ struct LicFile {
 inline bool readLic(const std::string& productCode, LicFile* out) {
   const std::string path = licPath(productCode);
   if (path.empty() || !out) return false;
-  FILE* f = ::sonore::pathio::open(path.c_str(), "rb");
+  // Waited for when a scanner, or another instance renewing it, has it. Taken
+  // for no licence, a plugin that was paid for loaded as a demo and stayed
+  // one, gaps in the export and all, until somebody opened its editor.
+  FILE* f = ::sonore::pathio::openSettled(path.c_str());
   if (!f) return false;
   std::string all;
   char buf[1024];

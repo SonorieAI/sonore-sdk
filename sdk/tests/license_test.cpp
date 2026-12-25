@@ -392,6 +392,28 @@ int main() {
     check(writeLic("SNRE-DEVTEST", first) && writeLic("SNRE-DEVTEST", second) &&
               readLic("SNRE-DEVTEST", &back) && back.token == "token-two",
           "a licence renewed over the last one is the new one");
+#if defined(_WIN32)
+    {
+      HANDLE held = CreateFileW(sonore::pathio::widenPath(licPath("SNRE-DEVTEST").c_str()).c_str(), GENERIC_READ, 0,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      std::thread scanner([held] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CloseHandle(held);
+      });
+      LicFile read;
+      const bool found = readLic("SNRE-DEVTEST", &read);
+      scanner.join();
+      check(held != INVALID_HANDLE_VALUE && found && read.token == "token-two" && read.key == "KEY",
+            "and one held shut for a moment is waited for, not taken for no licence");
+    }
+#endif
+    {
+      const auto asked = std::chrono::steady_clock::now();
+      LicFile none;
+      check(!readLic("SNRE-NEVERBOUGHT", &none) &&
+                std::chrono::steady_clock::now() - asked < std::chrono::milliseconds(400),
+            "while one that is not there is not waited for");
+    }
     fs::remove_all(home, ec);
     set(before);
   }

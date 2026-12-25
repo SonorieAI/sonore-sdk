@@ -368,7 +368,10 @@ public:
   bool load(const char* path) {
     clear();
     if (!path) return false;
-    std::FILE* file = ::sonore::pathio::open(path, "rb");
+    // Waited for. Held by a scanner as a host started, it was no cache at all,
+    // and the scan that followed wrote that over it: the blacklist gone, and
+    // the plugin on it loaded again.
+    std::FILE* file = ::sonore::pathio::openSettled(path);
     if (!file) return false;
 
     std::string text;
@@ -537,7 +540,7 @@ private:
   /** The cache file's bytes as they are now; empty when there is none. */
   static std::string fileText(const char* path) {
     std::string text;
-    std::FILE* file = ::sonore::pathio::open(path, "rb");
+    std::FILE* file = ::sonore::pathio::openSettled(path);
     if (!file) return text;
     char buffer[8192];
     size_t got = 0;
@@ -623,7 +626,7 @@ private:
       if (!moved) {
         const DWORD error = GetLastError();
         if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) break;
-        Sleep(1); // another process replacing or reading it, for an instant
+        Sleep(10); // another process replacing or reading it, for an instant
       }
     }
 #else
