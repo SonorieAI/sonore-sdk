@@ -85,6 +85,9 @@ int main(int argc, char** argv) {
 - presets, latency and tail, MIDI in and out, and bypass;
 - the song: `setTransport` takes the tempo, position, time signature and loop as a
   `sonore::TransportInfo`, and tells the plugin in its format's own way;
+- a restart: when `takeRestartRequest()` is true, call `release()`, look at `buses()`
+  and the parameters again, and `prepare()`. A plugin asks for one when its latency,
+  its buses or its parameter list changes;
 - an export: `setOffline(true)` before `prepare()` says it is not in real time, and
   `setOffline(false)` that it plays again;
 - the other buses: `buses` lists them, `setBusActive` asks for one, `feedBus` gives

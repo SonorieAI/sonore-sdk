@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
   std::printf("── CLAP parameter reports, by id: %s ──\n", argv[1]);
 
   const auto found = sonore::host::describeFile(argv[1]);
-  check(found.size() == 6, "the six fixture plugins are described");
+  check(found.size() == 7, "the seven fixture plugins are described");
 
   const double smallNs = perEventNs(found, "com.sonorie.test.params.small", 250);
   const double largeNs = perEventNs(found, "com.sonorie.test.params.large", 4000);
@@ -179,6 +179,36 @@ int main(int argc, char** argv) {
       check(loaded && plugin->numParameters() == 10 && outside == 0, line);
       check(plugin->takeParameterInfoChanged() && !plugin->takeParameterInfoChanged(),
             "...and the caller is told, once, that the list was read again");
+    }
+  }
+
+  // The list changed inside deactivate(), where CLAP has a plugin do it. What
+  // the caller had set and no block had taken goes by place too: to the same
+  // parameter in its new one, and not at all for one that is gone.
+  {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == "com.sonorie.test.params.sheds") d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    const bool ready = plugin && plugin->numParameters() == 250 && plugin->prepare(48000.0, 64, 2);
+    if (ready) {
+      plugin->setParameterValue(3, 0.5);
+      plugin->setParameterValue(200, 0.5);
+      plugin->release();
+    }
+    std::snprintf(line, sizeof(line), "a list changed inside deactivate() is read again (%d parameters)",
+                  ready ? plugin->numParameters() : -1);
+    check(ready && plugin->numParameters() == 10 && plugin->parameter(6).name == "Param 3", line);
+    if (ready && plugin->prepare(48000.0, 64, 2)) {
+      std::vector<float> l(64, 0.0f), r(64, 0.0f);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> io(ch, 2, 64);
+      plugin->process(io, nullptr);
+      int others = 0;
+      for (int i = 0; i < plugin->numParameters(); ++i) others += i != 6 && plugin->parameterValue(i) != 0.0;
+      std::snprintf(line, sizeof(line), "...and what was set before it reaches the same parameter in its "
+                    "new place (%.2f, %d others moved)", plugin->parameterValue(6), others);
+      check(plugin->parameterValue(6) == 0.5 && others == 0, line);
     }
   }
 

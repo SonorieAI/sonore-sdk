@@ -530,6 +530,53 @@ inline std::string hostName() {
   return detail::hostNameStorage();
 }
 
+/** How serious a hosted plugin says its message is. */
+enum class PluginLogLevel {
+  kDebug,
+  kInfo,
+  kWarning,
+  kError,
+  kFatal,
+  kHostMisbehaving,  ///< The plugin says THIS side broke the format's rules.
+  kPluginMisbehaving ///< Something between the two says the plugin did.
+};
+/** What setPluginLog() is given: the plugin's id (PluginDescription::id), and
+ *  its text, UTF-8, which lasts as long as the call. Any thread, the audio
+ *  thread included: do no more there than the plugin's author would have. */
+using PluginLogHandler = void (*)(void* context, const char* pluginId, PluginLogLevel level,
+                                  const char* message);
+
+namespace detail {
+struct PluginLogTarget {
+  PluginLogHandler handler;
+  void* context;
+};
+/** The one in use, or null. What it points at is never freed: a plugin on
+ *  another thread may be in the middle of a message. */
+inline std::atomic<const PluginLogTarget*>& pluginLogTarget() {
+  static std::atomic<const PluginLogTarget*> target{nullptr};
+  return target;
+}
+} // namespace detail
+
+/** [main-thread] Where hosted plugins' log messages go. Until an application
+ *  says so a plugin is not offered a log, and does what it does without one,
+ *  usually stderr; one asks as it loads, so say it first. Null takes it back.
+ *  CLAP's log extension; the other formats have nowhere to log to. */
+inline void setPluginLog(PluginLogHandler handler, void* context = nullptr) {
+  static auto* kept = new std::vector<std::unique_ptr<detail::PluginLogTarget>>;
+  const detail::PluginLogTarget* use = nullptr;
+  if (handler) {
+    for (const auto& t : *kept)
+      if (t->handler == handler && t->context == context) use = t.get();
+    if (!use) {
+      kept->push_back(std::unique_ptr<detail::PluginLogTarget>(new detail::PluginLogTarget{handler, context}));
+      use = kept->back().get();
+    }
+  }
+  detail::pluginLogTarget().store(use, std::memory_order_release);
+}
+
 // ── What a scan finds ────────────────────────────────────────────────────────
 
 /** One plugin, described without loading it.
@@ -845,7 +892,8 @@ public:
 
   /** [main-thread] The plugin's audio buses in one direction, the main one
    *  first: what feedBus() and busOutput() number. prepare() may change how
-   *  wide they are. */
+   *  wide they are, and which there are, for a plugin that asked for a
+   *  restart: release(), look at them again, setBusActive(), and prepare(). */
   virtual std::vector<HostedBus> buses(bool input) const {
     (void) input;
     return {};
@@ -1212,6 +1260,7 @@ public:
   bool prepare(double sampleRate, uint32_t maxBlockSize, uint32_t numChannels = 2) override {
     if (!plugin_) return false;
     if (active_) release();
+    applyRescan();
 
     sampleRate_ = sampleRate;
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
@@ -1276,8 +1325,14 @@ public:
       processing_ = false;
     }
     if (active_) {
+      // CLAP's moment for a plugin to change its ports and its parameters,
+      // and to say so: "call rescan() when the host calls deactivate()". It
+      // was still counted as active in there, and what it said was dropped.
+      deactivating_ = true;
       plugin_->deactivate(plugin_);
+      deactivating_ = false;
       active_ = false;
+      applyRescan();
     }
   }
 
@@ -1744,9 +1799,12 @@ public:
           const OnAudioThread here(*this);
           paramsExt_->flush(plugin_, &inEvents_, &outEvents_);
         } else {
+          flushing_ = true;
           paramsExt_->flush(plugin_, &inEvents_, &outEvents_);
+          flushing_ = false;
         }
         gate_.store(kGateFree, std::memory_order_release);
+        applyRescan(); // asked for from inside, with our events still in its hands
       }
     }
     // What the plugin said, in order, collected by whichever thread ran it.
@@ -1934,7 +1992,6 @@ private:
     const bool notes = acceptsMidi_ || notesAsClap_;
     eventStorage_.assign((notes ? kMaxNoteBytes : 0) + params_.size() * sizeof(clap_event_param_value_t), 0);
     const size_t maxEvents = (notes ? (size_t) MidiBuffer::kMaxEvents : 0) + params_.size();
-    pending_.reset(params_.size());
     eventOffsets_.reserve(maxEvents);
     eventPtrs_.reserve(maxEvents);
   }
@@ -2043,6 +2100,11 @@ private:
   /** Inside activate(), where latency.changed() is how a plugin says what
    *  its latency now is -- not a request to be activated again. */
   bool activating_ = false;
+  /** Inside deactivate(), and inside a flush() of a plugin that is not
+   *  active; the parameters, and the ports, are to be read again.
+   *  [main-thread], all of them. */
+  bool deactivating_ = false, flushing_ = false;
+  bool listStale_ = false, portsStale_ = false;
   bool saidOffline_ = false;
   std::atomic<std::thread::id> mainThread_{std::this_thread::get_id()};
   std::atomic<std::thread::id> audioThread_{std::thread::id()};
@@ -2270,13 +2332,61 @@ private:
     // ranges -- and CLAP allows it only while the plugin is deactivated, so
     // nothing on the audio thread is reading the list. It was taken for a
     // values rescan only, and the host went on with the old list.
-    if ((flags & CLAP_PARAM_RESCAN_ALL) && !self->active_) self->readParams();
+    if (flags & CLAP_PARAM_RESCAN_ALL) self->rescan(self->listStale_);
     // INFO is a new name or group, at once and while it plays; it was ignored,
     // and a macro renamed for what it drives kept its first name for good.
     if (flags & (CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_ALL)) self->infoStale_ = true;
     if (flags & (CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_ALL))
       self->infoChanged_ = true;
   }
+  /** [main-thread] A list is to be read again: at once when nothing is going
+   *  by it, else as soon as that is so. A plugin that says so while it runs --
+   *  CLAP has it ask for a restart first -- is given the restart. */
+  void rescan(bool& stale) {
+    stale = true;
+    if (active_ && !deactivating_) restartRequested_.store(true, std::memory_order_release);
+    applyRescan();
+  }
+  void applyRescan() {
+    if (active_ || flushing_ || !plugin_ || !(listStale_ || portsStale_)) return;
+    if (listStale_) readParams();
+    if (portsStale_) readPorts();
+    listStale_ = portsStale_ = false;
+    // Room for the events was made for the old lists: a plugin that gained
+    // parameters had what was set of them dropped, the call answering true.
+    reserveEvents();
+  }
+
+  static bool hostPortsRescanSupported(const clap_host_t*, uint32_t flag) {
+    return (flag & ~(uint32_t) (CLAP_AUDIO_PORTS_RESCAN_NAMES | CLAP_AUDIO_PORTS_RESCAN_FLAGS |
+                                CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT | CLAP_AUDIO_PORTS_RESCAN_PORT_TYPE |
+                                CLAP_AUDIO_PORTS_RESCAN_IN_PLACE_PAIR | CLAP_AUDIO_PORTS_RESCAN_LIST)) == 0;
+  }
+  /** The ports were read once, at load, and a plugin that then had one more,
+   *  or a wider one, was handed the buffers of the old: it read and wrote past
+   *  their end. buses() asks for the names every time. */
+  static void hostPortsRescan(const clap_host_t* host, uint32_t flags) {
+    auto* self = host ? static_cast<ClapPlugin*>(host->host_data) : nullptr;
+    if (self && (flags & ~(uint32_t) CLAP_AUDIO_PORTS_RESCAN_NAMES)) self->rescan(self->portsStale_);
+  }
+  static uint32_t hostNoteDialects(const clap_host_t*) {
+    return CLAP_NOTE_DIALECT_CLAP | CLAP_NOTE_DIALECT_MIDI | CLAP_NOTE_DIALECT_MIDI_MPE;
+  }
+  static void hostNotePortsRescan(const clap_host_t* host, uint32_t flags) {
+    auto* self = host ? static_cast<ClapPlugin*>(host->host_data) : nullptr;
+    if (self && (flags & CLAP_NOTE_PORTS_RESCAN_ALL)) self->rescan(self->portsStale_);
+  }
+  /** [thread-safe] */
+  static void hostLog(const clap_host_t* host, clap_log_severity severity, const char* message) {
+    const detail::PluginLogTarget* to = detail::pluginLogTarget().load(std::memory_order_acquire);
+    if (!to || !message || !host || !host->host_data) return;
+    // One this does not know the name of is shown rather than guessed at.
+    const auto level = severity >= CLAP_LOG_DEBUG && severity <= CLAP_LOG_PLUGIN_MISBEHAVING
+                           ? (PluginLogLevel) severity
+                           : PluginLogLevel::kInfo;
+    to->handler(to->context, static_cast<ClapPlugin*>(host->host_data)->desc_.id.c_str(), level, message);
+  }
+
   static void hostParamsClear(const clap_host_t*, clap_id, clap_param_clear_flags) {}
   /** [thread-safe] The plugin has parameter events waiting and is not being
    *  processed. Honoured on the next drain by calling params.flush(), which is
@@ -2397,6 +2507,18 @@ private:
       static const clap_host_params_t ext = {hostParamsRescan, hostParamsClear,
                                              hostParamsRequestFlush};
       return &ext;
+    }
+    if (id && std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) {
+      static const clap_host_audio_ports_t ext = {hostPortsRescanSupported, hostPortsRescan};
+      return &ext;
+    }
+    if (id && std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) {
+      static const clap_host_note_ports_t ext = {hostNoteDialects, hostNotePortsRescan};
+      return &ext;
+    }
+    if (id && std::strcmp(id, CLAP_EXT_LOG) == 0) {
+      static const clap_host_log_t ext = {hostLog};
+      return detail::pluginLogTarget().load(std::memory_order_acquire) ? &ext : nullptr;
     }
     if (id && std::strcmp(id, CLAP_EXT_THREAD_CHECK) == 0) {
       static const clap_host_thread_check_t ext = {hostIsMainThread, hostIsAudioThread};
@@ -2683,6 +2805,10 @@ private:
     ParamEdit stale;
     while (edits_.pop(stale)) {
     }
+    // And what the caller set and no block has delivered yet, by place as
+    // well: it goes to the same parameter wherever that is now.
+    std::vector<std::pair<uint32_t, double>> waiting;
+    pending_.take([&](size_t i, double value) { waiting.push_back({params_[i].id, value}); });
     params_.clear();
     bypassParam_ = -1;
     paramsExt_ = static_cast<const clap_plugin_params_t*>(
@@ -2710,10 +2836,21 @@ private:
       }
     }
     paramIndex_.build(params_); // even empty: an old index must not outlive its list
+    pending_.reset(params_.size());
+    for (const auto& w : waiting) {
+      const int at = paramIndex_.find(w.first);
+      if (at >= 0) pending_.post((size_t) at, w.second);
+    }
   }
 
   void readCapabilities() {
     readParams();
+    readPorts();
+  }
+
+  /** [main-thread, not active] The note port and the audio ports, as the
+   *  plugin declares them now. */
+  void readPorts() {
     const auto* notePorts = static_cast<const clap_plugin_note_ports_t*>(
         plugin_->get_extension(plugin_, CLAP_EXT_NOTE_PORTS));
     // The dialect the plugin's note port speaks. A host must send a port only

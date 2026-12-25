@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- `setPluginLog()`: the log messages of hosted CLAP plugins, given to the application.
 - `HostedPlugin::takeParameterInfoChanged()`: a hosted plugin that renames its parameters while it runs (CLAP's rescan, VST3's `kParamTitlesChanged`, an Audio Unit's `ParameterInfo`) has the new names in `parameter()`, and the host is told once. They kept the names they loaded with. A VST3 plugin whose list itself changes, or that asks to be reloaded, asks for a restart, and `prepare()` reads the list again.
 - `HostedPlugin::setOffline()`, and the same on a `PluginGraph`: a hosted plugin is told that an export is not in real time, in CLAP, VST3, LV2 and Audio Units, and can take the time for its best quality or wait for the disk.
 - A hosted CLAP plugin can ask which thread it is on (CLAP's thread-check).
@@ -517,6 +518,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Hosting a CLAP plugin whose audio or note ports change after it is loaded (a session with a sidechain in it) handed it the buffers of the ports it had before, too few or too narrow. The ports are read again when the plugin says so, and one that changes them while it runs asks for a restart.
+- A hosted CLAP plugin that changed its parameters or ports inside `deactivate()`, where CLAP has it do so, was not heard. A value set of a parameter it had gained never arrived, and one waiting for a parameter it had lost could be read past the end of the list.
 - `AudioCDReader::readTrack()` failed on the last song of an Enhanced CD, music with a data track after it: it read on into the 11,400 sectors between the two sessions, which are not audio. New `getTrackLength()` and `CDToc::trackLengthInSamples()` say how much of a track there is.
 - `AudioCDBurner` burns a track read from a disc as the same samples. Half of the 65,536 values came out one step off, read by 32768 and written by 32767.
 - Text in a damaged or hostile font no longer freezes the window: the shaper counts the subtables and rules it tries, where it counted lookups alone, and stops. 32 KB of them held up five letters for half a minute. Real fonts shape as before.

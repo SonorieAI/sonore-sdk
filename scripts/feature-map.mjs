@@ -976,6 +976,13 @@ const MAP = [
    "kParamTitlesChanged and an AU's ParameterInfo. tests/host_params_test.cpp, " +
    "vst3_split_test.cpp, au_rename_test.cpp",
    "takeParameterInfoChanged"],
+  ["client", "clap.audio-ports and clap.note-ports rescan, for hosted plugins",
+   "host.h: ports that change after loading are read again, at once or in the " +
+   "restart the plugin asks for. tests/host_bus_test.cpp",
+   "hostPortsRescan"],
+  ["client", "clap.log, for hosted plugins",
+   "host.h: setPluginLog(), with PluginLogLevel. tests/host_bus_test.cpp",
+   "PluginLogLevel"],
   ["client", "clap.thread-check, for hosted plugins",
    "host.h: which thread is the main one and which the audio one, by the calls " +
    "the plugin is being given. tests/host_flush_test.cpp",

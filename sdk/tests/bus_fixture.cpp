@@ -25,6 +25,11 @@
 //   stereo      in: main stereo              out: main stereo
 //   mono        in: main mono                out: main mono
 //   reluctant   stereo each way, and refuses start_processing() twice
+//   grows       stereo each way until a state is loaded into it, and from then
+//               on what `sidechain` has, a note input, and a fourth parameter,
+//               "Trim", which it can be set: a state with a sidechain in it.
+//               Active, it asks for a restart and changes in deactivate(), as
+//               CLAP tells it to. It logs that it did.
 
 #include <clap/clap.h>
 
@@ -81,7 +86,20 @@ const Variant kVariants[] = {
      {{"Main", 2, true}, {}},
      1,
      2},
+    {{CLAP_VERSION_INIT, "com.sonorie.test.bus.grows", "Sonore Bus Fixture (grows)", "Sonorie",
+      "https://sonorie.com", "", "", "1.0.0", "Has a sidechain once a state is loaded into it.", kFeatures},
+     {{"Main", 2, true}, {}},
+     1,
+     {{"Main", 2, true}, {}},
+     1},
 };
+/** What the last of them turns into. */
+const Variant kGrown = {{CLAP_VERSION_INIT, "com.sonorie.test.bus.grows", "Sonore Bus Fixture (grows)",
+                         "Sonorie", "https://sonorie.com", "", "", "1.0.0", "", kFeatures},
+                        {{"Main", 2, true}, {"Sidechain", 1, false}},
+                        2,
+                        {{"Main", 2, true}, {"Aux", 1, false}},
+                        2};
 
 struct Fixture {
   clap_plugin_t plugin{};
@@ -91,6 +109,8 @@ struct Fixture {
   std::atomic<int> wrongThread{0};
   std::atomic<int> resets{0};
   int refusalsLeft = 0;
+  bool active = false, growing = false; // main thread
+  std::atomic<double> trim{0.0};
   // Where the last start_processing() and reset() ran, checked by the next
   // process(). Written before the flag is raised, read after it is lowered.
   std::thread::id startedOn, resetOn;
@@ -118,13 +138,13 @@ bool portsGet(const clap_plugin_t* p, uint32_t index, bool isInput, clap_audio_p
 }
 const clap_plugin_audio_ports_t kPorts = {portsCount, portsGet};
 
-const char* const kParamNames[] = {"Violations", "Wrong thread", "Resets"};
-uint32_t paramsCount(const clap_plugin_t*) { return 3; }
-bool paramsGetInfo(const clap_plugin_t*, uint32_t index, clap_param_info_t* info) {
-  if (index >= 3) return false;
+const char* const kParamNames[] = {"Violations", "Wrong thread", "Resets", "Trim"};
+uint32_t paramsCount(const clap_plugin_t* p) { return self(p)->variant == &kGrown ? 4 : 3; }
+bool paramsGetInfo(const clap_plugin_t* p, uint32_t index, clap_param_info_t* info) {
+  if (index >= paramsCount(p)) return false;
   std::memset(info, 0, sizeof(*info));
   info->id = index;
-  info->flags = CLAP_PARAM_IS_READONLY;
+  info->flags = index == 3 ? CLAP_PARAM_IS_AUTOMATABLE : CLAP_PARAM_IS_READONLY;
   std::snprintf(info->name, sizeof(info->name), "%s", kParamNames[index]);
   info->max_value = 1e9;
   return true;
@@ -134,6 +154,7 @@ bool paramsGetValue(const clap_plugin_t* p, clap_id id, double* out) {
   if (id == 0) *out = (double) f->violations.load();
   else if (id == 1) *out = (double) f->wrongThread.load();
   else if (id == 2) *out = (double) f->resets.load();
+  else if (id == 3) *out = f->trim.load();
   else return false;
   return true;
 }
@@ -160,8 +181,55 @@ bool shapeMatches(const clap_audio_buffer_t* buffers, uint32_t count, const Port
 
 bool pluginInit(const clap_plugin_t*) { return true; }
 void pluginDestroy(const clap_plugin_t* p) { delete self(p); }
-bool pluginActivate(const clap_plugin_t*, double, uint32_t, uint32_t) { return true; }
-void pluginDeactivate(const clap_plugin_t*) {}
+bool pluginActivate(const clap_plugin_t* p, double, uint32_t, uint32_t) { return self(p)->active = true; }
+template <typename Ext>
+const Ext* hostExt(const Fixture* f, const char* id) {
+  return static_cast<const Ext*>(f->host->get_extension(f->host, id));
+}
+/** The host's say in it first, as CLAP has it, and the news of all three. */
+void grow(Fixture* f) {
+  f->growing = false;
+  const auto* ports = hostExt<clap_host_audio_ports_t>(f, CLAP_EXT_AUDIO_PORTS);
+  const auto* notes = hostExt<clap_host_note_ports_t>(f, CLAP_EXT_NOTE_PORTS);
+  const auto* params = hostExt<clap_host_params_t>(f, CLAP_EXT_PARAMS);
+  f->variant = &kGrown;
+  if (ports && ports->is_rescan_flag_supported(f->host, CLAP_AUDIO_PORTS_RESCAN_LIST))
+    ports->rescan(f->host, CLAP_AUDIO_PORTS_RESCAN_LIST);
+  if (notes && (notes->supported_dialects(f->host) & CLAP_NOTE_DIALECT_MIDI))
+    notes->rescan(f->host, CLAP_NOTE_PORTS_RESCAN_ALL);
+  if (params) params->rescan(f->host, CLAP_PARAM_RESCAN_ALL);
+  if (const auto* log = hostExt<clap_host_log_t>(f, CLAP_EXT_LOG))
+    log->log(f->host, CLAP_LOG_WARNING, "the sidechain is there now");
+}
+void pluginDeactivate(const clap_plugin_t* p) {
+  if (self(p)->growing) grow(self(p));
+  self(p)->active = false;
+}
+bool stateSave(const clap_plugin_t*, const clap_ostream_t* stream) {
+  const uint8_t byte = 1;
+  return stream->write(stream, &byte, 1) == 1;
+}
+bool stateLoad(const clap_plugin_t* p, const clap_istream_t*) {
+  Fixture* f = self(p);
+  if (f->active) {
+    f->growing = true;
+    f->host->request_restart(f->host);
+  } else {
+    grow(f);
+  }
+  return true;
+}
+const clap_plugin_state_t kState = {stateSave, stateLoad};
+uint32_t notesCount(const clap_plugin_t* p, bool isInput) {
+  return isInput && self(p)->variant == &kGrown ? 1 : 0;
+}
+bool notesGet(const clap_plugin_t* p, uint32_t index, bool isInput, clap_note_port_info_t* info) {
+  if (index >= notesCount(p, isInput)) return false;
+  std::memset(info, 0, sizeof(*info));
+  info->supported_dialects = info->preferred_dialect = CLAP_NOTE_DIALECT_MIDI;
+  return true;
+}
+const clap_plugin_note_ports_t kNotes = {notesCount, notesGet};
 bool pluginStartProcessing(const clap_plugin_t* p) {
   Fixture* f = self(p);
   f->startedOn = std::this_thread::get_id();
@@ -182,6 +250,12 @@ void pluginReset(const clap_plugin_t* p) {
 clap_process_status pluginProcess(const clap_plugin_t* p, const clap_process_t* process) {
   Fixture* f = self(p);
   const Variant* v = f->variant;
+  for (uint32_t i = 0; v == &kGrown && i < process->in_events->size(process->in_events); ++i) {
+    const clap_event_header_t* e = process->in_events->get(process->in_events, i);
+    if (e->type != CLAP_EVENT_PARAM_VALUE) continue;
+    const auto* value = reinterpret_cast<const clap_event_param_value_t*>(e);
+    if (value->param_id == 3) f->trim.store(value->value);
+  }
   const std::thread::id here = std::this_thread::get_id();
   if (f->checkStart.exchange(false) && f->startedOn != here) f->wrongThread.fetch_add(1);
   if (f->checkReset.exchange(false) && f->resetOn != here) f->wrongThread.fetch_add(1);
@@ -203,7 +277,11 @@ clap_process_status pluginProcess(const clap_plugin_t* p, const clap_process_t* 
     for (uint32_t i = 0; i < frames; ++i) process->audio_outputs[1].data32[0][i] = 1.0f;
   return CLAP_PROCESS_CONTINUE;
 }
-const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
+const void* pluginGetExtension(const clap_plugin_t* p, const char* id) {
+  if (std::strcmp(self(p)->plugin.desc->id, kGrown.descriptor.id) == 0) {
+    if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &kState;
+    if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &kNotes;
+  }
   if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &kPorts;
   if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &kParams;
   return nullptr;
