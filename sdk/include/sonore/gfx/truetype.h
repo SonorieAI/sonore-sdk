@@ -364,26 +364,33 @@ public:
   }
 
   /** Whether the font has the old `kern` table, read by kernTableKerning. */
-  bool hasKernTable() const { return ok_ && kernOffset_ != 0; }
+  bool hasKernTable() const { return ok_ && !kernTables_.empty(); }
 
   /** Kerning from the old `kern` table alone, whatever GPOS has: what a
    *  shaper applies when the script's GPOS features have no kern. */
   int kernTableKerning(uint16_t left, uint16_t right) const {
-    if (!ok_ || kernOffset_ == 0) return 0;
+    if (!ok_) return 0;
     const uint32_t key = ((uint32_t) left << 16) | (uint32_t) right;
-    // Binary search: the subtable is sorted by that packed key, and a linear
-    // scan of a few thousand pairs per character pair would show up in a
-    // repaint.
-    uint32_t lo = 0, hi = kernPairs_;
-    while (lo < hi) {
-      const uint32_t mid = (lo + hi) / 2;
-      const uint32_t at = kernOffset_ + mid * 6u;
-      const uint32_t k = ((uint32_t) readU16(at) << 16) | (uint32_t) readU16(at + 2);
-      if (k == key) return (int16_t) readU16(at + 4);
-      if (k < key) lo = mid + 1;
-      else hi = mid;
+    int total = 0;
+    for (const KernTable& table : kernTables_) {
+      // Binary search: the subtable is sorted by that packed key, and a linear
+      // scan of a few thousand pairs per character pair would show up in a
+      // repaint.
+      uint32_t lo = 0, hi = table.pairs;
+      while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        const uint32_t at = table.offset + mid * 6u;
+        const uint32_t k = ((uint32_t) readU16(at) << 16) | (uint32_t) readU16(at + 2);
+        if (k == key) {
+          const int value = (int16_t) readU16(at + 4);
+          total = table.replaces ? value : total + value;
+          break;
+        }
+        if (k < key) lo = mid + 1;
+        else hi = mid;
+      }
     }
-    return 0;
+    return total;
   }
 
   /**
@@ -546,6 +553,7 @@ private:
   bool parse() {
     error_.clear();
     kernLookups_.clear();
+    kernTables_.clear();
     if (data_.size() < 12) return fail("file is too small to be a font");
 
     uint32_t base = 0;
@@ -1061,23 +1069,36 @@ private:
   }
 
   void parseKern(uint32_t off, uint32_t len) {
-    if (len < 18) return;
-    // Only the first subtable, and only format 0 horizontal. Anything else is
-    // rare enough that guessing is worse than reporting no kerning.
-    const uint16_t coverage = readU16(off + 8);
-    if ((coverage & 0x0001) == 0) return; // not horizontal
-    if (((coverage >> 8) & 0xFF) != 0) return; // not format 0
-    kernPairs_ = readU16(off + 10);
-    // After nPairs come searchRange, entrySelector and rangeShift: the pairs
-    // start at 18. Read from 14, every pair was three fields off -- the
-    // search key made of one pair's right glyph and the next pair's left,
-    // the value out of the next key -- and a font that kerns only here got
-    // pairs it never had: Tahoma, Microsoft YaHei, Malgun Gothic, hundreds
-    // of pairs each against fontTools' reading.
-    kernOffset_ = off + 18;
-    if ((uint64_t) kernOffset_ + (uint64_t) kernPairs_ * 6u > data_.size()) {
-      kernOffset_ = 0;
-      kernPairs_ = 0;
+    if (len < 18 || readU16(off) != 0) return; // Apple's own has another version
+    // Every horizontal subtable of format 0, whose values add up. A font with
+    // more pairs than one has room for goes on in the next: of DejaVu Sans
+    // ExtraLight's four only the first was read. The other formats, and the
+    // values that are minimums or go across the line, are rare enough that
+    // guessing is worse than reporting no kerning.
+    const uint64_t end = (std::min)((uint64_t) off + len, (uint64_t) data_.size());
+    const int count = (std::min)((int) readU16(off + 2), 64);
+    uint64_t at = (uint64_t) off + 4;
+    for (int i = 0; i < count && at + 14 <= end; ++i) {
+      const uint32_t t = (uint32_t) at;
+      const uint32_t length = readU16(t + 2);
+      const uint16_t coverage = readU16(t + 4);
+      uint32_t whole = length;
+      if ((coverage >> 8) == 0) {
+        // After nPairs come searchRange, entrySelector and rangeShift: the
+        // pairs start at 14. Read from 10, every pair was three fields off --
+        // the search key made of one pair's right glyph and the next pair's
+        // left, the value out of the next key -- and a font that kerns only
+        // here got pairs it never had: Tahoma, Microsoft YaHei, Malgun Gothic,
+        // hundreds of pairs each against fontTools' reading.
+        const uint32_t pairs = readU16(t + 6);
+        // Sixteen bits are too few for the length of a big one, Calibri's say.
+        whole = (std::max)(length, 14u + pairs * 6u);
+        if (at + 14u + (uint64_t) pairs * 6u > data_.size()) return;
+        if ((coverage & 0x0007) == 1 && pairs > 0)
+          kernTables_.push_back({t + 14u, pairs, (coverage & 0x0008) != 0});
+      }
+      if (whole < 6) return;
+      at += whole;
     }
   }
 
@@ -2483,7 +2504,11 @@ private:
 
   uint32_t headOffset_ = 0, maxpOffset_ = 0, hheaOffset_ = 0, hmtxOffset_ = 0, hmtxLength_ = 0;
   uint32_t cmapOffset_ = 0, locaOffset_ = 0, locaLength_ = 0, glyfOffset_ = 0, glyfLength_ = 0;
-  uint32_t kernOffset_ = 0, kernPairs_ = 0;
+  struct KernTable {
+    uint32_t offset = 0, pairs = 0; // of its first pair
+    bool replaces = false;          // what the ones before it said
+  };
+  std::vector<KernTable> kernTables_;
   uint16_t cmapFormat_ = 0;
   uint32_t uvsOffset_ = 0; // the cmap's variation sequences, format 14, or 0
   static constexpr uint32_t kMaxColourLayers = 256;

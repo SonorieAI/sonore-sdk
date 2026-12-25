@@ -738,6 +738,10 @@ private:
  * The client is somebody else's and can be gone at any moment, which costs
  * this component its client and nothing more. Moved to another window, or its
  * window closed, the component keeps the client and takes it along.
+ *
+ * With `allowForeignWidgetToResizeComponent` the component takes the size a
+ * client comes with, and each one the client gives itself after that; one
+ * given to the component is still the client's too.
  */
 class XEmbedComponent : public Component, private detail::embed::Embedded {
 public:
@@ -788,11 +792,14 @@ public:
     void* host = detail::embed::hostWindowFor(*this, nullptr, &scale);
     detail::embed::Placement p = detail::embed::placementOf(*this, scale);
     if (!host) p.visible = false;
+    scale_ = scale;
     if (host && (::Window) (uintptr_t) host != hostWindow_) {
       leaveHost();
       openSocket((::Window) (uintptr_t) host);
       last_ = detail::embed::Placement();
       last_.visible = !p.visible;
+      if (!takeClientSize()) return; // gone, in resized()
+      p = detail::embed::placementOf(*this, scale);
     }
     if (!display_ || p == last_) return;
     last_ = p;
@@ -803,8 +810,7 @@ public:
                                               (unsigned) (std::max)(1, p.h));
     if (p.visible) x.XMapWindow(display_, socket_);
     else x.XUnmapWindow(display_, socket_);
-    if (client_)
-      x.XResizeWindow(display_, client_, (unsigned) (std::max)(1, p.w), (unsigned) (std::max)(1, p.h));
+    if (client_) resizeClient();
   }
 
   void resized() override { updateBounds(); }
@@ -862,6 +868,31 @@ private:
   void tick() override {
     updateBounds();
     pump();
+  }
+
+  void resizeClient() {
+    const x11::XlibApi& x = x11::xlib();
+    resizedAt_ = x.XNextRequest(display_);
+    x.XResizeWindow(display_, client_, (unsigned) (std::max)(1, last_.w), (unsigned) (std::max)(1, last_.h));
+  }
+
+  /** The size a client comes with, once for each. False if this component was
+   *  deleted by whoever heard of it. */
+  bool takeClientSize() {
+    if (!allowResize_ || !display_ || !client_ || client_ == sizedBy_) return true;
+    sizedBy_ = client_;
+    ::XWindowAttributes a{};
+    {
+      const x11::ErrorTrap trap(display_);
+      if (!x11::xlib().XGetWindowAttributes(display_, client_, &a)) return true;
+    }
+    return sizeTo(a.width, a.height);
+  }
+
+  bool sizeTo(int width, int height) {
+    detail::DeletionWatch alive(this);
+    setSize((float) width / scale_, (float) height / scale_);
+    return !alive.deleted;
   }
 
   void openSocket(::Window host) {
@@ -939,9 +970,7 @@ private:
     sendXEmbed(kEmbeddedNotify, 0, (long) socket_, 0);
     sendXEmbed(kWindowActivate, 0, 0, 0);
     if (hasKeyboardFocus()) focusGained();
-    const Rect b = bounds();
-    if (!allowResize_ || b.w <= 0.0f)
-      x.XResizeWindow(display_, client_, (unsigned) (std::max)(1, last_.w), (unsigned) (std::max)(1, last_.h));
+    if (!allowResize_ || client_ == sizedBy_) resizeClient();
     showAsClientSays();
   }
 
@@ -995,17 +1024,22 @@ private:
           // A client that put itself into our socket (the plug side) -- and
           // not the word of one going in that was let go of since.
           if (event.xreparent.parent == socket_ && event.xreparent.window != client_) {
-            if (event.xreparent.window != removed_ || event.xany.serial >= removedAt_)
+            if (event.xreparent.window != removed_ || event.xany.serial >= removedAt_) {
               embed(event.xreparent.window);
+              if (!takeClientSize()) return;
+            }
           }
           else if (event.xreparent.window == client_ && event.xreparent.parent != socket_)
             client_ = 0;
           break;
         case ConfigureNotify:
-          if (allowResize_ && client_ && event.xconfigure.window == client_ && last_.w > 0) {
-            const float s = last_.w > 0 && bounds().w > 0.0f ? (float) last_.w / bounds().w : 1.0f;
-            setSize((float) event.xconfigure.width / s, (float) event.xconfigure.height / s);
-          }
+          // Its own doing, that is, and since we last gave it a size. Two sizes
+          // given in a row were answered with the first, which was given again:
+          // each then followed the other for ever.
+          if (allowResize_ && client_ && event.xconfigure.window == client_ &&
+              event.xany.serial >= resizedAt_ &&
+              (event.xconfigure.width != last_.w || event.xconfigure.height != last_.h))
+            if (!sizeTo(event.xconfigure.width, event.xconfigure.height)) return;
           break;
         case DestroyNotify:
           if (event.xdestroywindow.window == client_) client_ = 0;
@@ -1035,6 +1069,9 @@ private:
   unsigned long pendingClient_ = 0;
   ::Window removed_ = 0;        // let go of last, by the request with this
   unsigned long removedAt_ = 0; // serial: older news of it is old news
+  unsigned long resizedAt_ = 0; // and so with its size
+  ::Window sizedBy_ = 0;        // whose first size this component has taken
+  float scale_ = 1.0f;
   int fd_ = -1;
   bool allowResize_ = false;
   detail::embed::Placement last_;

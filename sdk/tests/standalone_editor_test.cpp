@@ -96,6 +96,25 @@ int main() {
   wait();
   check(fills(1000.0, 700.0), "and follows the window's edge");
   check(inst->guiWidth == 1000 && inst->guiHeight == 700 - shellHeight(), "which is the size the session keeps");
+#if defined(SONORE_X11_HEADERS)
+  // An edge that is dragged while the program is busy: the sizes are waiting.
+  int layouts = 0;
+  sonore::gfx::NativeWindowX11* peer = inst->nativeEditor.window();
+  const std::function<void()> layOut = peer->onResized;
+  peer->onResized = [&] {
+    ++layouts;
+    if (layOut) layOut();
+  };
+  for (int i = 1; i <= 60; ++i) {
+    x.XResizeWindow(display, window, (unsigned) std::lround((1000.0 - 2 * i) * s),
+                    (unsigned) std::lround((700.0 - i) * s));
+    x.XSync(display, 0);
+  }
+  wait();
+  peer->onResized = layOut;
+  std::printf("       60 waiting sizes: laid out %d times\n", layouts);
+  check(layouts >= 1 && layouts <= 6 && fills(880.0, 640.0), "sixty sizes that wait are a few, and the last");
+#endif
 
   hub.shell->settingsButton().setToggled(true);
   check(hub.shell->settingsOpen() && hub.shell->outputBox().selectedText() == "None (no output open)",

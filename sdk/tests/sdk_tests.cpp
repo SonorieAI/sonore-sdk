@@ -42098,6 +42098,47 @@ static std::string glyphCorners(const sonore::gfx::Typeface& face, uint16_t glyp
   return out;
 }
 
+static void testKernTables() {
+  using namespace sonore::gfx;
+  std::printf("\n[gfx kern subtables]\n");
+  TestFont font;
+  for (int i = 0; i < 6; ++i) font.glyphs.push_back(TestFont::shape({{0, 0}, {600, 0}, {0, 400}}));
+  struct Pair { int left, right, value; };
+  const auto kernOf = [&](const std::vector<std::pair<int, std::vector<Pair>>>& subtables, int version = 0) {
+    font.kern.clear();
+    TestFont::u16(font.kern, version);
+    TestFont::u16(font.kern, (int) subtables.size());
+    for (const auto& t : subtables) {
+      TestFont::u16(font.kern, 0);
+      TestFont::u16(font.kern, 14 + 6 * (int) t.second.size());
+      TestFont::u16(font.kern, t.first);
+      TestFont::u16(font.kern, (int) t.second.size());
+      for (int i = 0; i < 3; ++i) TestFont::u16(font.kern, 0);
+      for (const Pair& p : t.second)
+        for (int v : {p.left, p.right, p.value}) TestFont::u16(font.kern, v);
+    }
+    Typeface face;
+    return face.load(font.build()) ? face : Typeface();
+  };
+  const Typeface two = kernOf({{1, {{1, 2, -50}, {1, 3, 10}}}, {1, {{1, 2, 5}, {4, 5, -70}}}});
+  check(two.kerning(4, 5) == -70, "a pair in the second subtable is read");
+  check(two.kerning(1, 3) == 10 && two.kerning(1, 2) == -45, "and one in both is the sum of them");
+  const Typeface over = kernOf({{1, {{1, 2, -50}, {1, 3, 10}}}, {9, {{1, 2, 5}}}});
+  check(over.kerning(1, 2) == 5 && over.kerning(1, 3) == 10, "unless the second says that it replaces it");
+  const Typeface odd = kernOf({{0, {{1, 2, 1}}}, {3, {{1, 2, 2}}}, {5, {{1, 2, 4}}}, {0x201, {{1, 2, 8}}}, {1, {{1, 2, 16}}}});
+  check(odd.kerning(1, 2) == 16, "vertical, minimum, cross-stream and other formats are passed over");
+  check(!kernOf({{1, {{1, 2, 3}}}}, 1).hasKernTable(), "and a version that is not known, whole");
+  // Every place it can be cut short at.
+  kernOf({{1, {{1, 2, -50}}}, {1, {{4, 5, -70}}}});
+  const std::vector<uint8_t> whole = font.kern;
+  for (size_t n = 0; n < whole.size(); ++n) {
+    font.kern.assign(whole.begin(), whole.begin() + (std::ptrdiff_t) n);
+    Typeface face;
+    if (face.load(font.build())) face.kerning(4, 5);
+  }
+  check(true, "a table cut short is read no further");
+}
+
 static void testGlyphParts() {
   using namespace sonore::gfx;
   std::printf("\n[gfx composite glyphs]\n");
@@ -44497,6 +44538,7 @@ int main() {
   testHeardAndMended();
   testSaidAndMeasured();
   testGlyphParts();
+  testKernTables();
   testGfxTextSelection();
   testListsShowWhatIsSelected();
   testInterruptedWidgets();

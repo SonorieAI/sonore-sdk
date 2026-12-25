@@ -1190,6 +1190,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 - Linux: a menu opened with the button still down has the mouse once it comes up, so a click outside closes it.
 - Linux: a right click outside a menu closes it, as a left one does.
 - Linux: a choice in an editor's menu may close the editor for good. Its clock went on in memory that was freed. On every platform, so may `editorTick()`.
+- Linux: an `XEmbedComponent` that its client may resize no longer hangs the program when it is given two sizes in a row, and takes the size the client comes with.
+- A font whose `kern` table goes on in a second subtable is kerned by all of them. Only the first was read.
 - Linux: an editor opens in a host whose window can be seen through. Its colours are of another kind, and the server refused the window.
 - Linux: a long text is pasted whole. More than 256 KB was cut there, and one sent in pieces, as most programs send a long one, was not pasted at all.
 - Linux: a notification has its subtitle, and keeps the backslashes in its text. It leaves no thread behind, which a plugin could be unloaded from under.

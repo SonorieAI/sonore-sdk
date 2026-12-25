@@ -299,6 +299,66 @@ static void typedInto() {
   check(c.wasTold(5), "and is told that it has lost it");
 }
 
+/** Counts, so that two sizes that chase each other are seen to. */
+struct Resizable : XEmbedComponent {
+  int sizes = 0;
+  explicit Resizable(::Window client) : XEmbedComponent((unsigned long) client, true, true) {}
+  Resizable() : XEmbedComponent(true, true) {}
+  void resized() override {
+    ++sizes;
+    XEmbedComponent::resized();
+  }
+};
+
+static void sizesItself() {
+  Host h;
+  const float s = h.window.getPeer().scale();
+  const auto near_ = [](float a, float b) { return std::fabs(a - b) < 0.6f; };
+  Client c(150, 90);
+  {
+    Resizable x(c.w);
+    h.content.addChild(&x);
+    x.setBounds(Rect(10.0f, 10.0f, 60.0f, 40.0f));
+    pump();
+    check(near_(x.bounds().w, 150 / s) && near_(x.bounds().h, 90 / s) && c.attributes().width == 150,
+          "the component takes the size the client comes with");
+    XResizeWindow(c.d, c.w, 200, 100);
+    XSync(c.d, False);
+    pump();
+    check(near_(x.bounds().w, 200 / s) && near_(x.bounds().h, 100 / s) && c.attributes().width == 200,
+          "and the one it gives itself");
+    x.sizes = 0;
+    x.setSize(220.0f, 120.0f);
+    x.setSize(240.0f, 130.0f);
+    x.setSize(260.0f, 140.0f);
+    pump();
+    std::printf("  ---- three sizes were %d ----\n", x.sizes);
+    check(x.sizes == 3 && x.bounds().w == 260.0f && c.attributes().width == std::lround(260 * s),
+          "three sizes given in a row are three, and the last is kept by both");
+    Host second(440.0f);
+    h.content.removeChild(&x);
+    x.setSize(100.0f, 50.0f);
+    second.content.addChild(&x);
+    pump();
+    check(x.bounds().w == 100.0f && c.attributes().width == std::lround(100 * s),
+          "a client taken to another window comes with no size of its own");
+  }
+  Client bare(150, 90);
+  Resizable y(bare.w);
+  h.content.addChild(&y);
+  pump();
+  check(near_(y.bounds().w, 150 / s) && bare.attributes().width == 150 && bare.attributes().map_state == IsViewable,
+        "a component with no size has the client's, and shows it");
+  Client plug(130, 70);
+  Resizable z;
+  h.content.addChild(&z);
+  z.setBounds(Rect(10.0f, 150.0f, 60.0f, 40.0f));
+  XReparentWindow(plug.d, plug.w, (::Window) z.getHostWindowID(), 0, 0);
+  XSync(plug.d, False);
+  pump();
+  check(near_(z.bounds().w, 130 / s) && plug.attributes().width == 130, "and so with one that comes by itself");
+}
+
 static int run(const char* name, void (*what)()) {
   std::printf("-- %s --\n", name);
   std::fflush(stdout);
@@ -337,6 +397,7 @@ int main() {
   failed += run("the window closes", windowClosed);
   failed += run("the client goes away", clientDies);
   failed += run("the keyboard", typedInto);
+  failed += run("a client that sizes itself", sizesItself);
   std::printf(failed ? "%d CASE(S) FAILED\n" : "all cases pass\n", failed);
   return failed ? 1 : 0;
 }
