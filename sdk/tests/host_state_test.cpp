@@ -94,6 +94,36 @@ static void one(const PluginDescription& d) {
           n + "loaded over one just set, and it is what was loaded");
   }
   {
+    // What automation played is told to a VST3 plugin's window by the drain,
+    // which may come after something newer.
+    auto p = loadPlugin(d);
+    p->setAutomationRoom(8);
+    p->prepare(48000.0, kBlock, 2);
+    p->setParameterValue(0, 2.0);
+    block(*p);
+    std::vector<uint8_t> state;
+    p->saveState(state);
+    std::vector<ParamEdit> edits;
+    const auto reads = [&](double want) {
+      p->drainParameterEdits(edits);
+      const double now = p->parameterValue(0);
+      const bool heard = same(block(*p), want);
+      p->drainParameterEdits(edits);
+      return heard && same(now, want) && same(p->parameterValue(0), want);
+    };
+    p->automate(0, 0.9, 0);
+    block(*p);
+    check(p->loadState(state.data(), state.size()) && reads(2.0) && same(reopened(d, *p), 2.0),
+          n + "loaded after automation played, it is what was loaded");
+    p->automate(0, 0.9, 0);
+    block(*p);
+    p->setParameterValue(0, 4.0);
+    check(reads(4.0), n + "and set after automation played, what was set");
+    p->automate(0, 0.5, 0);
+    block(*p);
+    check(reads(5.0), n + "and what plays after that is followed");
+  }
+  {
     // An application asks as soon as it is loaded, to know where it goes.
     auto p = loadPlugin(d);
     const auto facts = [&] {

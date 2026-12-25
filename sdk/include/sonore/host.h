@@ -5261,6 +5261,9 @@ public:
   size_t drainParameterEdits(std::vector<ParamEdit>& out) override {
     flushWhileIdle();
     const size_t before = out.size();
+    std::vector<ParamEdit> early;
+    early.swap(early_);
+    out.insert(out.end(), early.begin(), early.end());
     // What the plugin said through the component handler, in order, from
     // whichever thread it said it on.
     ParamEdit edit;
@@ -5278,28 +5281,32 @@ public:
     // the editor and the caller kept the old value for good.
     // What automate() moved, which the caller knows of: for the controller
     // alone, and before anything the plugin made of it.
-    if (heardAny_.exchange(false, std::memory_order_acq_rel) && controller_)
+    if (heardAny_.exchange(false, std::memory_order_acq_rel) && controller_) {
+      bool left = false;
+      double value = 0.0;
       for (size_t i = 0; i < heardCount_; ++i)
-        if (heard_[i].dirty.exchange(false, std::memory_order_acq_rel))
-          controller_->lpVtbl->setParamNormalized(controller_, spans_[i].id,
-                                                  heard_[i].value.load(std::memory_order_acquire));
+        if (takeFrom(heard_[i], i, value, left)) controller_->lpVtbl->setParamNormalized(controller_, spans_[i].id, value);
+      if (left) heardAny_.store(true, std::memory_order_release);
+    }
     if (outAny_.exchange(false, std::memory_order_acq_rel) && controller_) {
+      bool left = false;
+      double value = 0.0;
       for (size_t i = 0; i < outBoxCount_; ++i) {
-        Mailbox& box = outBoxes_[i];
-        if (!box.dirty.exchange(false, std::memory_order_acq_rel)) continue;
-        const double value = box.value.load(std::memory_order_acquire);
+        if (!takeFrom(outBoxes_[i], i, value, left)) continue;
         const auto id = (Steinberg_Vst_ParamID) params_[i].id;
         controller_->lpVtbl->setParamNormalized(controller_, id, value);
         if (params_[i].readOnly) continue;
         out.push_back({ParamEdit::Kind::kValue, (int) i,
                        controller_->lpVtbl->normalizedParamToPlain(controller_, id, value)});
       }
+      if (left) outAny_.store(true, std::memory_order_release);
     }
     // The ones the host does not list -- hidden parameters, the controller's
     // business only -- by queue.
     QueuedParam change;
     while (outChanges_.pop(change))
-      if (controller_) controller_->lpVtbl->setParamNormalized(controller_, change.id, change.value);
+      if (controller_ && change.load == loads_.load(std::memory_order_acquire))
+        controller_->lpVtbl->setParamNormalized(controller_, change.id, change.value);
     // A plugin that reported kParamValuesChanged is owed a re-read. Doing it
     // here rather than inside restartComponent keeps the host off the
     // plugin's own stack, and this is a plain main-thread call.
@@ -5334,6 +5341,7 @@ public:
     // What was set before it first: in the same block as the program, a knob
     // turned before it was heard after it, and was not where the preset has it.
     settle();
+    drainParameterEdits(early_);
     const double norm = (std::min)((double) index / presetSteps(), 1.0);
     const Steinberg_Vst_ParamID id = programParam_;
     if (!postToProcessor(id, norm)) return false;
@@ -5431,8 +5439,33 @@ private:
   PendingParams pending_;
   struct Mailbox {
     std::atomic<double> value{0.0};
+    std::atomic<uint32_t> load{0}; ///< loads_ as its block began.
     std::atomic<bool> dirty{false};
+    void put(double v, uint32_t loads) {
+      value.store(v, std::memory_order_relaxed);
+      load.store(loads, std::memory_order_relaxed);
+      dirty.store(true, std::memory_order_release);
+    }
   };
+  /** [main-thread] Take what `box` holds of listed parameter `index`. Not what
+   *  is older than a loadState(): the controller was given that, and then the
+   *  automation played before it, which the next save wrote. Nor what is older
+   *  than a value on its way to the processor, whose block empties the box: it
+   *  stays, and `left` says that something did. */
+  bool takeFrom(Mailbox& box, size_t index, double& value, bool& left) {
+    if (!box.dirty.load(std::memory_order_acquire)) return false;
+    double set = 0.0;
+    if (pending_.peek(index, set)) {
+      left = true;
+      return false;
+    }
+    if (!box.dirty.exchange(false, std::memory_order_acq_rel)) return false;
+    value = box.value.load(std::memory_order_acquire);
+    return box.load.load(std::memory_order_relaxed) == loads_.load(std::memory_order_acquire);
+  }
+  /** What a preset would have been overwritten by, heard before it instead:
+   *  the next drainParameterEdits() begins with it. */
+  std::vector<ParamEdit> early_;
   /** The other direction: the newest value the processor reported for each
    *  listed parameter, until drainParameterEdits() takes it. */
   std::unique_ptr<Mailbox[]> outBoxes_;
@@ -5504,6 +5537,7 @@ private:
   /** Counts loadState(): one that was sent before the last is dropped, or it
    *  would land on top of what was loaded. */
   std::atomic<uint32_t> loads_{0};
+  uint32_t blockLoads_ = 0; ///< As the block under way began.
   void settle();
 
   PluginDescription desc_;
@@ -5984,7 +6018,7 @@ inline void Vst3Plugin::takeHostChanges() {
   };
   queuedAny_.store(false, std::memory_order_relaxed); // and then the queue: a later one says so again
   QueuedParam q;
-  const uint32_t loads = loads_.load(std::memory_order_acquire);
+  const uint32_t loads = blockLoads_ = loads_.load(std::memory_order_acquire);
   while (queues_.size() < kMaxQueuedParams && queued_.pop(q))
     if (q.load == loads) deliver(q.id, q.value);
   if (heldStale_.exchange(false, std::memory_order_acquire))
@@ -5992,6 +6026,9 @@ inline void Vst3Plugin::takeHostChanges() {
   pending_.take([&](size_t i, double value) {
     deliver((Steinberg_Vst_ParamID) params_[i].id, value);
     if (i < held_.size()) held_[i] = value;
+    // Newer than what an earlier block left for the controller, which has it.
+    if (i < heardCount_) heard_[i].dirty.store(false, std::memory_order_relaxed);
+    if (i < outBoxCount_) outBoxes_[i].dirty.store(false, std::memory_order_relaxed);
   });
 }
 
@@ -6037,8 +6074,7 @@ inline void Vst3Plugin::addMoves(uint32_t frames) {
     queues_[slot].points = movePoints_.data() + first;
     queues_[slot].count = (Steinberg_int32) (movePoints_.size() - first);
     held_[(size_t) index] = held;
-    heard_[(size_t) index].value.store(held, std::memory_order_relaxed);
-    heard_[(size_t) index].dirty.store(true, std::memory_order_release);
+    heard_[(size_t) index].put(held, blockLoads_);
   }
   heardAny_.store(true, std::memory_order_release);
 }
@@ -6069,16 +6105,15 @@ inline void Vst3Plugin::callProcessor(Steinberg_Vst_ProcessData& data) {
     if (queue.listed >= 0) outSlotOf_[(size_t) queue.listed] = -1; // ready for the next block
     if (queue.points <= 0) continue;
     if (queue.listed >= 0 && (size_t) queue.listed < outBoxCount_) {
-      Mailbox& box = outBoxes_[(size_t) queue.listed];
-      box.value.store(queue.value, std::memory_order_relaxed);
-      box.dirty.store(true, std::memory_order_release);
+      outBoxes_[(size_t) queue.listed].put(queue.value, blockLoads_);
       if ((size_t) queue.listed < held_.size()) held_[(size_t) queue.listed] = queue.value;
       reported = true;
     } else {
-      outChanges_.push({queue.id, queue.value}); // false when full: bounded, never grown
+      outChanges_.push({queue.id, queue.value, blockLoads_}); // false when full: bounded, never grown
     }
   }
   if (reported) outAny_.store(true, std::memory_order_release);
+  pending_.heard(); // last: what this block left for the controller is newer
 }
 
 inline void Vst3Plugin::flushWhileIdle() {
