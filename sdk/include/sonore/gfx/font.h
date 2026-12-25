@@ -1071,6 +1071,11 @@ private:
     }
   }
 
+  /** Each layer of a colour glyph is bounded, and so are they together: 256
+   *  of the heaviest outline took minutes, on every draw. The busiest emoji
+   *  has some 3,000 points before its curves are flattened. */
+  static constexpr size_t kMaxLayerPoints = 262144;
+
   /**
    * A colour glyph drawn, the outlines gathered before it filled first so
    * they stay beneath it: COLR's layers, each in its palette colour -- its
@@ -1087,9 +1092,12 @@ private:
       g.fillPath(pending, FillRule::NonZero);
       pending = Path();
       const uint8_t ink = g.colour().a;
+      size_t points = 0;
       for (const ColourLayer& layer : layers) {
         Path outline;
         appendCachedGlyph(outline, face, layer.glyph, x, y, s);
+        points += outline.points().size();
+        if (points > kMaxLayerPoints) break;
         if (layer.foreground) {
           g.fillPath(outline, FillRule::NonZero);
           continue;

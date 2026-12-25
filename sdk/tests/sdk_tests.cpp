@@ -17340,6 +17340,75 @@ static void testGfxBidiAndShaping() {
     check(shaped == 5 && seconds < 5.0, msg);
   }
 
+  // -- A letter made of millions of points --
+  //
+  // 511 parts, each a contour of 10,000 points running to and fro across the
+  // letter: five million from a 43 KB file, a quarter of a minute to fill once.
+  // And 256 colour layers of that letter, which were never finished.
+  {
+    using Bytes = std::vector<uint8_t>;
+    const auto add = [](Bytes& to, std::initializer_list<int> values) {
+      for (const int v : values) {
+        to.push_back((uint8_t) ((unsigned) v >> 8));
+        to.push_back((uint8_t) v);
+      }
+    };
+    const int corners = 10000, parts = 511, layers = 256;
+    Bytes zigzag, letter;
+    add(zigzag, {1, 0, 0, 900, 900, corners - 1, 0});
+    for (int left = corners; left > 0; left -= 256) // on the curve, two-byte steps, repeated
+      add(zigzag, {0x0900 | ((std::min)(left, 256) - 1)});
+    for (int i = 0; i < corners; ++i) add(zigzag, {i % 2 ? 900 : -900});
+    for (int i = 0; i < corners; ++i) add(zigzag, {i % 4 < 2 ? 900 : -900});
+    add(letter, {-1, 0, 0, 0, 0});
+    for (int i = 0; i < parts; ++i) add(letter, {i + 1 < parts ? 0x22 : 0x02, 1, 0x0101});
+    Bytes glyf, loca;
+    const auto offset = [&] { add(loca, {(int) (glyf.size() >> 16), (int) (glyf.size() & 0xFFFF)}); };
+    offset(); // glyph 0 is empty, 1 the zigzag, 2 the letter
+    offset();
+    for (const Bytes* one : {&zigzag, &letter}) {
+      glyf.insert(glyf.end(), one->begin(), one->end());
+      while (glyf.size() & 3) glyf.push_back(0);
+      offset();
+    }
+    Bytes head, hhea, hmtx, maxp, cmap, colr, cpal;
+    add(head, {1, 0, 0, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 1, 0});
+    add(hhea, {1, 0, 800, -200, 0, 1000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1});
+    add(hmtx, {500, 0, 0, 0});
+    add(maxp, {1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    add(cmap, {0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 'A', 0xFFFF, 0, 'A', 0xFFFF, 2 - 'A', 1, 0, 0});
+    add(colr, {0, 1, 0, 14, 0, 20, layers, 2, 0, layers});
+    for (int i = 0; i < layers; ++i) add(colr, {2, 0});
+    add(cpal, {0, 1, 1, 1, 0, 14, 0, 0x0000, 0xFFFF});
+    for (const bool coloured : {false, true}) {
+      std::vector<std::pair<const char*, const Bytes*>> tables = {
+          {"cmap", &cmap}, {"glyf", &glyf}, {"head", &head}, {"hhea", &hhea},
+          {"hmtx", &hmtx}, {"loca", &loca}, {"maxp", &maxp}};
+      if (coloured) tables.insert(tables.begin(), {{"COLR", &colr}, {"CPAL", &cpal}});
+      Bytes file, body;
+      add(file, {1, 0, (int) tables.size(), 0, 0, 0});
+      for (const auto& table : tables) {
+        const size_t at = 12 + 16 * tables.size() + body.size(), size = table.second->size();
+        file.insert(file.end(), table.first, table.first + 4);
+        add(file, {0, 0, (int) (at >> 16), (int) (at & 0xFFFF), (int) (size >> 16), (int) (size & 0xFFFF)});
+        body.insert(body.end(), table.second->begin(), table.second->end());
+        while (body.size() & 3) body.push_back(0);
+      }
+      file.insert(file.end(), body.begin(), body.end());
+      auto hostile = std::make_shared<Typeface>();
+      const bool ready = hostile->load(file) && hostile->glyphForChar('A') == 2 &&
+                         hostile->colourLayers(2).size() == (coloured ? (size_t) layers : 0u);
+      Bitmap picture(120, 120);
+      Graphics g(picture);
+      const auto began = std::chrono::steady_clock::now();
+      if (ready) Font(hostile, coloured ? 20.0f : 100.0f).draw(g, "A", 10.0f, 100.0f);
+      const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+      std::snprintf(msg, sizeof(msg), "one letter from a font with five million points in it%s: %.2f s",
+                    coloured ? ", in 256 colour layers" : "", seconds);
+      check(ready && seconds < 12.0, msg);
+    }
+  }
+
   // -- Through Font: bidi, runs, the same measure as the drawing --
   {
     const Font font(face, 100.0f); // 100 px on a 1000-unit em: a unit is 0.1 px

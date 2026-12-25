@@ -396,7 +396,7 @@ public:
    */
   bool appendGlyph(uint16_t glyph, Path& out, float xOffset = 0.0f, float yOffset = 0.0f,
                    float scale = 1.0f) const {
-    int budget = kMaxGlyphParts;
+    Budget budget;
     return appendGlyphImpl(glyph, out, Transform(scale, 0.0f, 0.0f, -scale, xOffset, yOffset),
                            nullptr, true, 0, &budget);
   }
@@ -520,7 +520,7 @@ public:
   /** appendGlyph, at a location in the design space (see locationFor). */
   bool appendGlyph(uint16_t glyph, Path& out, const std::vector<int16_t>& location,
                    float xOffset = 0.0f, float yOffset = 0.0f, float scale = 1.0f) const {
-    int budget = kMaxGlyphParts;
+    Budget budget;
     const bool varies = !location.empty() && isVariable() && location.size() == axes_.size();
     return appendGlyphImpl(glyph, out, Transform(scale, 0.0f, 0.0f, -scale, xOffset, yOffset),
                            varies ? &location : nullptr, true, 0, &budget);
@@ -534,6 +534,14 @@ private:
    *  components each is 10^15 leaf visits -- a font file that hangs the UI
    *  thread for good. A real accented letter is two or three parts. */
   static constexpr int kMaxGlyphParts = 512;
+  /** And how many points those parts may have between them. 512 parts of
+   *  10,000 points came out of a 43 KB file, and the one letter took 6 to 19
+   *  seconds to fill. The busiest glyph of 309 fonts has 1,900. */
+  static constexpr int kMaxGlyphPoints = 65536;
+  /** What a glyph being built may still use of both. */
+  struct Budget {
+    int parts = kMaxGlyphParts, points = kMaxGlyphPoints;
+  };
 
   bool parse() {
     error_.clear();
@@ -1176,9 +1184,9 @@ private:
    *  component is placed by its parent. */
   bool appendGlyphImpl(uint16_t glyph, Path& out, const Transform& m,
                        const std::vector<int16_t>* location, bool top, int depth,
-                       int* budget) const {
+                       Budget* budget) const {
     if (!ok_ || depth > kMaxCompositeDepth) return false;
-    if (--*budget < 0) return false;
+    if (--budget->parts < 0) return false;
     if (cffOffset_) return appendCffGlyph(glyph, out, m.e, m.f, m.a);
     uint32_t length = 0;
     const uint32_t at = glyphOffset(glyph, &length);
@@ -1195,6 +1203,8 @@ private:
     std::vector<int> xs, ys;
     std::vector<uint32_t> ends;
     if (!readSimpleGlyph(at, flags, xs, ys, ends)) return false;
+    budget->points -= (int) xs.size();
+    if (budget->points < 0) return false;
     // The glyph's origin is its left phantom point, xMin less the left side
     // bearing hmtx gives it: almost always 0, but a font may set a bearing
     // that is not its outline's xMin, and every rasteriser then places the
@@ -1404,7 +1414,7 @@ private:
   }
 
   bool appendComposite(uint16_t glyph, uint32_t at, uint32_t end, Path& out, const Transform& m,
-                       const std::vector<int16_t>* location, int depth, int* budget) const {
+                       const std::vector<int16_t>* location, int depth, Budget* budget) const {
     std::vector<Component> parts;
     if (!readComponents(at, end, parts)) return false;
 
@@ -2237,7 +2247,7 @@ private:
   bool runCharstring(uint32_t p, uint32_t end, Charstring& c, const CffIndex* local, int depth) const {
     if (depth > 10) return false;
     while (p < end && !c.ended) {
-      if (++c.steps > 200000) return false;
+      if (++c.steps > 200000 || c.out->points().size() > (size_t) kMaxGlyphPoints) return false;
       const uint8_t b0 = data_[p];
       // Operands.
       if (b0 == 28 || b0 >= 32) {
