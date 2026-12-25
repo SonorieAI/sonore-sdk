@@ -69,6 +69,10 @@ namespace sonore {
  * Declare one at the top of a process block. It is a handful of cycles to set
  * and a handful to restore, against a stall of hundreds of cycles per denormal
  * operation.
+ *
+ * On 32-bit x86 it covers SSE arithmetic only. A compiler may still do a
+ * lone multiply on the x87 unit there -- MSVC does, in a small function that
+ * returns a float -- and x87 has no such mode.
  */
 class ScopedNoDenormals {
 public:

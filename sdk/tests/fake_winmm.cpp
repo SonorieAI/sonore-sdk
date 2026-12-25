@@ -39,6 +39,14 @@ static void handBack(UINT message, const uint8_t* bytes, size_t count) {
   if (g_callback) g_callback(kIn, message, g_instance, (DWORD_PTR) header, 0);
 }
 
+// In 32 bits a __stdcall function is exported as _name@bytes; the real
+// winmm.dll exports the plain name, which is what is looked up.
+#if defined(_M_IX86) && defined(_MSC_VER)
+#define PLAIN_NAME __pragma(comment(linker, "/EXPORT:" __FUNCTION__ "=" __FUNCDNAME__))
+#else
+#define PLAIN_NAME
+#endif
+
 extern "C" {
 __declspec(dllexport) FakeWinmm* fakeWinmm() { return &g; }
 __declspec(dllexport) void fakeShort(uint32_t packed) {
@@ -49,15 +57,15 @@ __declspec(dllexport) void fakeLong(int broken, const uint8_t* bytes, size_t cou
 }
 __declspec(dllexport) int fakeLent() { return (int) g_lent.size(); }
 
-__declspec(dllexport) UINT WINAPI midiInGetNumDevs() { return (UINT) g.numInputs; }
-__declspec(dllexport) MMRESULT WINAPI midiInGetDevCapsW(UINT_PTR i, LPMIDIINCAPSW caps, UINT) {
+__declspec(dllexport) UINT WINAPI midiInGetNumDevs() { PLAIN_NAME return (UINT) g.numInputs; }
+__declspec(dllexport) MMRESULT WINAPI midiInGetDevCapsW(UINT_PTR i, LPMIDIINCAPSW caps, UINT) { PLAIN_NAME
   if (i >= (UINT_PTR) g.numInputs) return MMSYSERR_BADDEVICEID;
   std::memset(caps, 0, sizeof(*caps));
   lstrcpynW(caps->szPname, g.inputs[i], MAXPNAMELEN);
   return MMSYSERR_NOERROR;
 }
 __declspec(dllexport) MMRESULT WINAPI midiInOpen(LPHMIDIIN out, UINT id, DWORD_PTR callback,
-                                                 DWORD_PTR instance, DWORD) {
+                                                 DWORD_PTR instance, DWORD) { PLAIN_NAME
   if (id >= (UINT) g.numInputs) return MMSYSERR_BADDEVICEID;
   if (g.inputOpen) return MMSYSERR_ALLOCATED;
   g_callback = (Callback) callback;
@@ -67,29 +75,29 @@ __declspec(dllexport) MMRESULT WINAPI midiInOpen(LPHMIDIIN out, UINT id, DWORD_P
   *out = kIn;
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiInStart(HMIDIIN) { return MMSYSERR_NOERROR; }
-__declspec(dllexport) MMRESULT WINAPI midiInStop(HMIDIIN) { return MMSYSERR_NOERROR; }
-__declspec(dllexport) MMRESULT WINAPI midiInReset(HMIDIIN) {
+__declspec(dllexport) MMRESULT WINAPI midiInStart(HMIDIIN) { PLAIN_NAME return MMSYSERR_NOERROR; }
+__declspec(dllexport) MMRESULT WINAPI midiInStop(HMIDIIN) { PLAIN_NAME return MMSYSERR_NOERROR; }
+__declspec(dllexport) MMRESULT WINAPI midiInReset(HMIDIIN) { PLAIN_NAME
   while (!g_lent.empty()) handBack(MIM_LONGDATA, nullptr, 0);
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiInClose(HMIDIIN) {
+__declspec(dllexport) MMRESULT WINAPI midiInClose(HMIDIIN) { PLAIN_NAME
   if (!g_lent.empty()) return MIDIERR_STILLPLAYING;
   g_callback = nullptr;
   g.inputOpen = 0;
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiInPrepareHeader(HMIDIIN, LPMIDIHDR h, UINT) {
+__declspec(dllexport) MMRESULT WINAPI midiInPrepareHeader(HMIDIIN, LPMIDIHDR h, UINT) { PLAIN_NAME
   h->dwFlags |= MHDR_PREPARED;
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiInUnprepareHeader(HMIDIIN, LPMIDIHDR h, UINT) {
+__declspec(dllexport) MMRESULT WINAPI midiInUnprepareHeader(HMIDIIN, LPMIDIHDR h, UINT) { PLAIN_NAME
   for (MIDIHDR* lent : g_lent)
     if (lent == h) return MIDIERR_STILLPLAYING;
   h->dwFlags &= ~(DWORD) MHDR_PREPARED;
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiInAddBuffer(HMIDIIN, LPMIDIHDR h, UINT) {
+__declspec(dllexport) MMRESULT WINAPI midiInAddBuffer(HMIDIIN, LPMIDIHDR h, UINT) { PLAIN_NAME
   if (!(h->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
   h->dwFlags &= ~(DWORD) MHDR_DONE;
   g_lent.push_back(h);
@@ -106,26 +114,26 @@ __declspec(dllexport) void fakeSent() {
   }
   g_queued.clear();
 }
-__declspec(dllexport) UINT WINAPI midiOutGetNumDevs() { return 1; }
-__declspec(dllexport) MMRESULT WINAPI midiOutGetDevCapsW(UINT_PTR, LPMIDIOUTCAPSW caps, UINT) {
+__declspec(dllexport) UINT WINAPI midiOutGetNumDevs() { PLAIN_NAME return 1; }
+__declspec(dllexport) MMRESULT WINAPI midiOutGetDevCapsW(UINT_PTR, LPMIDIOUTCAPSW caps, UINT) { PLAIN_NAME
   std::memset(caps, 0, sizeof(*caps));
   lstrcpynW(caps->szPname, L"Module", MAXPNAMELEN);
   return MMSYSERR_NOERROR;
 }
 __declspec(dllexport) MMRESULT WINAPI midiOutOpen(LPHMIDIOUT out, UINT, DWORD_PTR, DWORD_PTR,
-                                                  DWORD) {
+                                                  DWORD) { PLAIN_NAME
   *out = kOut;
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiOutShortMsg(HMIDIOUT, DWORD packed) {
+__declspec(dllexport) MMRESULT WINAPI midiOutShortMsg(HMIDIOUT, DWORD packed) { PLAIN_NAME
   g.lastShort = packed;
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiOutPrepareHeader(HMIDIOUT, LPMIDIHDR h, UINT) {
+__declspec(dllexport) MMRESULT WINAPI midiOutPrepareHeader(HMIDIOUT, LPMIDIHDR h, UINT) { PLAIN_NAME
   h->dwFlags |= MHDR_PREPARED;
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiOutUnprepareHeader(HMIDIOUT, LPMIDIHDR h, UINT) {
+__declspec(dllexport) MMRESULT WINAPI midiOutUnprepareHeader(HMIDIOUT, LPMIDIHDR h, UINT) { PLAIN_NAME
   for (MIDIHDR* queued : g_queued)
     if (queued == h) {
       ++g.touched;
@@ -134,17 +142,17 @@ __declspec(dllexport) MMRESULT WINAPI midiOutUnprepareHeader(HMIDIOUT, LPMIDIHDR
   h->dwFlags &= ~(DWORD) MHDR_PREPARED;
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiOutLongMsg(HMIDIOUT, LPMIDIHDR h, UINT) {
+__declspec(dllexport) MMRESULT WINAPI midiOutLongMsg(HMIDIOUT, LPMIDIHDR h, UINT) { PLAIN_NAME
   if (!(h->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
   g_queued.push_back(h);
   if (!g.slowCable) fakeSent();
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiOutReset(HMIDIOUT) {
+__declspec(dllexport) MMRESULT WINAPI midiOutReset(HMIDIOUT) { PLAIN_NAME
   ++g.outputResets;
   for (MIDIHDR* h : g_queued) h->dwFlags |= MHDR_DONE; // handed back unsent
   g_queued.clear();
   return MMSYSERR_NOERROR;
 }
-__declspec(dllexport) MMRESULT WINAPI midiOutClose(HMIDIOUT) { return MMSYSERR_NOERROR; }
+__declspec(dllexport) MMRESULT WINAPI midiOutClose(HMIDIOUT) { PLAIN_NAME return MMSYSERR_NOERROR; }
 }

@@ -14137,7 +14137,13 @@ static void testSweepingDelayInterpolation() {
 #define SONORE_NOINLINE __attribute__((noinline))
 #endif
 static SONORE_NOINLINE float denormalProduct(volatile float* a, volatile float* b) {
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_IX86)
+  // Left to itself, 32-bit MSVC does this one on the x87 unit, which has no
+  // flush-to-zero to ask about.
+  return _mm_cvtss_f32(_mm_mul_ss(_mm_set_ss(*a), _mm_set_ss(*b)));
+#else
   return (*a) * (*b);
+#endif
 }
 
 static void testDenormals() {

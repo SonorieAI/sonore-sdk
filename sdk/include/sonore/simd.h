@@ -75,6 +75,35 @@ namespace sonore {
 namespace simd {
 
 namespace simddetail {
+
+#if defined(SONORE_SIMD_SSE) && defined(_MSC_VER) && !defined(__clang__) && defined(_M_IX86)
+/**
+ * How a vector class keeps its register on 32-bit MSVC: as bytes.
+ *
+ * That compiler, 32-bit only, can lose a class that holds an SSE register
+ * when it is passed by value: the callee reads something else, at every
+ * optimisation level and without a warning. 1 + 10 was 1, and the FFT
+ * returned 1e32. Bytes are passed as any struct is, and the loads and stores
+ * around each operation mostly cancel out once it is inlined.
+ */
+template <typename Register>
+struct Held {
+  Held() = default;
+  Held(Register r) { std::memcpy(bytes, &r, sizeof r); }
+  operator Register() const {
+    Register r;
+    std::memcpy(&r, bytes, sizeof r);
+    return r;
+  }
+  unsigned char bytes[sizeof(Register)] = {};
+};
+#define SONORE_SIMD_HELD(Register) simddetail::Held<Register>
+#else
+// The register itself, everywhere else. A macro and not an alias template:
+// gcc warns that a register loses its alignment as a template argument.
+#define SONORE_SIMD_HELD(Register) Register
+#endif
+
 // Masks on the scalar build: a lane of all ones or all zeros, as the vector
 // compares produce, held in the lane's own type so select() is bitwise there
 // too.
@@ -519,7 +548,7 @@ private:
     return load(r);
   }
 
-  Native v_{};
+  SONORE_SIMD_HELD(Native) v_{};
 };
 
 // ── Wider registers, doubles, integers ───────────────────────────────────────
@@ -690,7 +719,7 @@ public:
 
 private:
 #if defined(SONORE_SIMD_AVX)
-  __m256 v_{};
+  SONORE_SIMD_HELD(__m256) v_{};
 #else
   Vec4f lo_, hi_;
 #endif
@@ -879,7 +908,7 @@ public:
   }
 
 private:
-  Native v_{};
+  SONORE_SIMD_HELD(Native) v_{};
 };
 
 /**
@@ -1015,7 +1044,7 @@ public:
 
 private:
 #if defined(SONORE_SIMD_AVX)
-  __m256d v_{};
+  SONORE_SIMD_HELD(__m256d) v_{};
 #else
   Vec2d lo_, hi_;
 #endif
@@ -1377,7 +1406,7 @@ private:
   }
 #endif
 
-  Native v_{};
+  SONORE_SIMD_HELD(Native) v_{};
 };
 
 /** Four lanes of `T`: Vec4f for float, Vec4d for double. What a template
@@ -2038,7 +2067,7 @@ private:
     return load(r);
   }
 
-  Native v_{};
+  SONORE_SIMD_HELD(Native) v_{};
 };
 
 /** Sixteen int8 lanes. */
@@ -2397,3 +2426,5 @@ inline double sumSquares(const float* data, size_t n) {
 
 } // namespace simd
 } // namespace sonore
+
+#undef SONORE_SIMD_HELD

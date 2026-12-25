@@ -502,6 +502,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- 32-bit Windows, built with Visual Studio: the audio is right. `simd.h`'s vectors were garbled on their way into a function, which that compiler does to a class holding an SSE register, so the FFT returned 1e32 and every convolver, spectrum and oversampler with it. The whole suite passes there now. `Bitmap::pixelAt()` read in a loop gave transparent pixels, the optimiser's doing too.
+- In a 32-bit program, three kinds of damaged file no longer get past the check on their size: an Ogg codebook whose table wraps, which wrote past the end of memory; a font with an offset near 4 GB, which was read outside the file; and an LV2 session with a length near 4 GB, which threw out of `loadState()`.
 - A file there is not the memory for is refused: `readAudioFile` and the readers under it, `readMidiFile` and `ImageFileFormat` return false or an error, with nothing left in the result and the file closed. The `std::bad_alloc` came out into the plugin and ended the host, which a long recording could do to a 32-bit one. `readMidiFile` also refuses a file over 1 GB, as the audio readers do.
 - `JavascriptEngine` works in a 32-bit build. Its memory limit came out as 0 there, so every script failed with "Out of memory".
 - `JavascriptEngine`: an object with very many properties stops at `maximumMemoryBytes`. Its storage doubled past the limit in one step, and an engine over its limit ran nothing, not even the `o = null` that would have freed it. A script that starts with the engine nearly full now has a sixteenth more, 64 KB at least.
