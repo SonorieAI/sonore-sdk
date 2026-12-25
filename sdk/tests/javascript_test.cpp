@@ -909,6 +909,28 @@ static void limits() {
     check(after < ((size_t) 2 << 20), "and nothing of them is left after a collection");
   }
   {
+    // Full is not stuck. An object's storage doubles, and that step used to
+    // take the engine well past its limit, after which nothing ran: not even
+    // the assignment that lets the object go. Whether it did depended on
+    // where the doubling fell, so many limits and kinds of property are tried.
+    int stuck = 0, tried = 0, over = 0;
+    for (size_t mb = 2; mb <= 16; mb += 2) {
+      for (const char* body : {"o['key' + i] = i", "o[i + 'k'] = null", "o['a longer key than the others ' + i] = i",
+                               "o['k' + i] = {}", "o['k' + i] = [i]"}) {
+        JavascriptEngine js;
+        js.maximumMemoryBytes = mb << 20;
+        const JavascriptEngine::Result r = js.execute(std::string("var o = {}; for (var i = 0; ; i++) ") + body + ";");
+        const size_t held = js.getMemoryUsage();
+        ++tried;
+        if (!r.failed() || held > js.maximumMemoryBytes + js.maximumMemoryBytes / 16) ++over;
+        if (js.execute("o = null;").failed() || js.evaluate("2 + 2").toInt() != 4) ++stuck;
+      }
+    }
+    std::printf("       %d engines filled: %d went well past the limit, %d stuck\n", tried, over, stuck);
+    check(over == 0, "a growing object stops at maximumMemoryBytes");
+    check(stuck == 0, "and letting go of it still works in a full engine");
+  }
+  {
     // stop() from another thread.
     JavascriptEngine js;
     js.maximumExecutionTime = 60;

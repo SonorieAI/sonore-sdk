@@ -3299,6 +3299,18 @@ public:
       memoryPressure(bytes);
   }
 
+  /** Before `o` is given a property called `key`. Mostly the property's own
+   *  size, but the vector of them doubles when it is full, and at the ninth
+   *  an index holding every key is made. Unasked for, that one step took a
+   *  64 MB engine to 78, and an engine past its limit runs nothing: not even
+   *  the `o = null` that would have brought it back. */
+  void roomForProperty(const DynamicObject* o, const std::string& key) {
+    size_t grow = key.size() * 3 + sizeof(DynamicObject::Property) + 64;
+    if (o->props_.size() == o->props_.capacity()) grow += o->props_.capacity() * sizeof(DynamicObject::Property);
+    if (o->props_.size() == 8) grow += (size_t) o->keyBytes_ + 9 * 48;
+    ensureRoom(grow);
+  }
+
   /** Before making a string of `units` bytes. */
   void checkLength(size_t bytes) {
     if (bytes > maxString) throwRange("Invalid string length");
@@ -3698,7 +3710,7 @@ public:
     }
     // Every new property is measured: Object.assign or a loop of
     // assignments adds them without a script step in between.
-    ensureRoom(key.size() * 3 + sizeof(DynamicObject::Property) + 64);
+    roomForProperty(o, key);
     o->put(key, value, DynamicObject::kEnumerable);
   }
 
@@ -4623,7 +4635,11 @@ public:
         at(k.get());
         const std::vector<std::string> keys = ownKeys(src);
         ensureRoom(keys.size() * (sizeof(DynamicObject::Property) + 64));
-        for (const std::string& key : keys) o->put(key, getProp(src, key), DynamicObject::kEnumerable);
+        for (const std::string& key : keys) {
+          const JsVar each = getProp(src, key);
+          roomForProperty(o.get(), key);
+          o->put(key, each, DynamicObject::kEnumerable);
+        }
         continue;
       }
       std::string key;
@@ -4638,6 +4654,7 @@ public:
       }
       JsVar v = eval(valueNode, s);
       nameFunction(v, valueNode, key);
+      roomForProperty(o.get(), key);
       o->put(key, v, DynamicObject::kEnumerable);
     }
     return result;
@@ -5333,7 +5350,7 @@ inline JsVar JsonReader::object(int depth) {
     ++at_;
     JsVar v = value(depth + 1);
     // Measured per property: 8 MB of {"k1":1,"k2":1,...} is a million of them.
-    if (I) I->ensureRoom(key.size() + 128); // the key, the property and its index entry
+    if (I) I->roomForProperty(o.get(), key);
     o->setProperty(key, v); // a repeated key keeps its first position, as JSON.parse does
     space();
     if (at_ < t_.size() && t_[at_] == ',') {
@@ -6196,8 +6213,9 @@ inline void Interp::installObjectBuiltins(Interp& I) {
       for (const JsVar& e : entries) {
         if (Access::kind(e) < Kind::Array) I.throwType("Iterator value " + I.toText(e) + " is not an entry object");
         const std::string key = I.keyOf(I.getIndex(e, JsVar(0)));
-        I.ensureRoom(key.size() + sizeof(DynamicObject::Property) + 64);
-        o->setProperty(key, I.getIndex(e, JsVar(1)));
+        const JsVar v = I.getIndex(e, JsVar(1));
+        I.roomForProperty(o.get(), key);
+        o->setProperty(key, v);
       }
     } else if (!a[0].isString() || Access::str(a[0])->units > 0) {
       I.throwType(I.toText(a[0]) + (a[0].isString() ? " has no entry objects" : " is not iterable"));
@@ -7989,7 +8007,10 @@ public:
    *  1.7 KB of native stack in an optimised build, several times that in a
    *  debug or sanitizer build. */
   size_t maximumStackBytes = (size_t) 4 << 20;
-  /** Everything the engine's scripts have allocated and still hold. */
+  /** Everything the engine's scripts have allocated and still hold. A script
+   *  that starts with the engine full, or nearly, may go a sixteenth over it
+   *  (64 KB at least): without that room `big = null` could not run either,
+   *  and the engine would be stuck for good. */
   size_t maximumMemoryBytes = (size_t) 64 << 20;
   /** The longest string a script may make, in UTF-8 bytes. */
   size_t maximumStringLength = (size_t) 8 << 20;
@@ -8106,7 +8127,11 @@ private:
       I.timeLimit = maximumExecutionTime;
       I.maxDepth = maximumRecursionDepth > 0 ? maximumRecursionDepth : 1;
       I.maxStack = maximumStackBytes;
-      I.maxMemory = (long long) (std::min)(maximumMemoryBytes, (size_t) 1 << 62);
+      // In 64 bits: size_t's own 1 << 62 is 0 in a 32-bit build, and a limit of
+      // 0 refused every script there.
+      I.maxMemory = (long long) (std::min)((unsigned long long) maximumMemoryBytes, 1ull << 61);
+      const long long reserve = (std::max)(I.maxMemory / 16, 64ll << 10);
+      if (I.meter_->bytes.load(std::memory_order_relaxed) > I.maxMemory - reserve) I.maxMemory += reserve;
       I.maxString = maximumStringLength;
       I.maxArray = maximumArrayLength;
       I.consoleHook = consoleOutput;
