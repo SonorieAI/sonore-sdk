@@ -527,6 +527,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A hosted CLAP or VST3 plugin's `saveState()` left out a parameter set since the last block unless audio had been idle for a tenth of a second, so a session saved while the song played could have the knob where it was before. It now waits for the next block to take the change, or gives it to the plugin when none comes. A VST3 plugin with a processor of its own lost what was set before its first `prepare()` or after `release()` too.
+- What a VST3 plugin's controller sent before `loadState()`, as it was loaded or for a parameter it hides, was heard after it and changed what had been loaded.
 - `PluginGraph` delays notes with the audio they belong to. It lined up the audio and told each plugin where the song was for it, and handed on the notes at once: behind a lookahead limiter, a vocoder or a gate had its notes early by the limiter's latency. A plugin that gives its notes late is counted in the graph's latency too, which can make `latencySamples()` more than it was.
 - A hosted VST3 plugin that moves its own knob from inside `process()` was given a `process()` of no samples at every `drainParameterEdits()` while audio stood still, each one asking for the next.
 - VST3: a value's text has its unit in it, and `ParameterInfo::units` is empty. It named the unit as well, so a host that puts it after the text would say "-6.0 dB dB", or "2.30 kHz Hz".

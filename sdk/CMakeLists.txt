@@ -1242,6 +1242,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       target_include_directories(au_automation_test PRIVATE
         "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
       add_test(NAME au_automation COMMAND au_automation_test)
+      add_executable(au_state_test tests/host_state_test.cpp)
+      target_compile_definitions(au_state_test PRIVATE SONORE_BUILD_AU)
+      target_link_libraries(au_state_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      target_include_directories(au_state_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_test(NAME au_state COMMAND au_state_test)
       # The built plugins' editors, opened the way a DAW opens them and by
       # Apple's own hosting, and the units from three threads at once.
       add_executable(mac_editor_test tests/mac_editor_test.cpp)
@@ -1870,6 +1878,19 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
            "$<TARGET_${_as_hosted}:SonoreAutomationFixture>" "$<TARGET_${_as_hosted}:SonoreAutomationFixtureVST3>"
            "$<TARGET_FILE_DIR:SonoreAutomationFixtureLV2>/SonoreAutomationFixtureLV2.lv2"
            "$<TARGET_FILE:ladspa_gain_plugin>")
+  # What was set is what is saved, whenever that is.
+  add_executable(host_state_test tests/host_state_test.cpp)
+  target_link_libraries(host_state_test PRIVATE sonore_sdk Threads::Threads)
+  target_include_directories(host_state_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(host_state_test PRIVATE dl)
+  endif()
+  add_dependencies(host_state_test SonoreAutomationFixture SonoreAutomationFixtureVST3
+    SonoreAutomationFixtureLV2)
+  add_test(NAME host_state COMMAND host_state_test
+           "$<TARGET_${_as_hosted}:SonoreAutomationFixture>" "$<TARGET_${_as_hosted}:SonoreAutomationFixtureVST3>"
+           "$<TARGET_FILE_DIR:SonoreAutomationFixtureLV2>/SonoreAutomationFixtureLV2.lv2")
   # A hosted plugin's sidechain and its extra outputs, in each format.
   sonore_add_clap(SonoreBusEchoFixture SOURCES tests/bus_echo_fixture.cpp)
   sonore_add_vst3(SonoreBusEchoFixtureVST3 SOURCES tests/bus_echo_fixture.cpp)

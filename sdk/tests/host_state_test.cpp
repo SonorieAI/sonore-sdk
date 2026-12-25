@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+// Sonore SDK: what an application set is what a session has.
+//
+// A parameter goes to a hosted plugin with its next block, and a state is what
+// the plugin says it is. Saved between the two, a session had the knob where it
+// was before the user's last move. Here it is set at every point of a plugin's
+// life and saved at once, and another instance is given what was saved. The
+// fixture puts its parameter into the audio.
+//
+//   host_state_test <plugin or bundle>...
+//
+// Built with SONORE_BUILD_AU on a Mac, it registers the same fixture as an
+// Audio Unit in its own process instead, so that nothing has to be installed.
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(SONORE_BUILD_AU)
+#include "automation_fixture.cpp"
+#endif
+
+#include <sonore/host.h>
+
+using namespace sonore;
+using namespace sonore::host;
+
+static int g_checks = 0, g_failures = 0;
+static void check(bool ok, const std::string& what) {
+  ++g_checks;
+  if (!ok) ++g_failures;
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+}
+
+constexpr uint32_t kBlock = 480;
+static float block(HostedPlugin& p) {
+  std::vector<float> l(kBlock), r(kBlock);
+  float* ch[2] = {l.data(), r.data()};
+  AudioBlock<float> io(ch, 2, kBlock);
+  p.process(io, nullptr);
+  return l[kBlock - 1];
+}
+static bool same(double a, double b) { return std::fabs(a - b) < 1e-4; }
+/** What another instance has after this one is saved. */
+static float reopened(const PluginDescription& d, const HostedPlugin& p) {
+  std::vector<uint8_t> state;
+  if (!p.saveState(state)) return -1.0f;
+  auto q = loadPlugin(d);
+  if (!q || !q->loadState(state.data(), state.size()) || !q->prepare(48000.0, kBlock, 2)) return -2.0f;
+  return block(*q);
+}
+
+static void one(const PluginDescription& d) {
+  const std::string n = d.format + ": ";
+  {
+    auto p = loadPlugin(d);
+    check(p != nullptr, n + "loads");
+    if (!p) return;
+    p->setParameterValue(0, 1.0);
+    check(same(reopened(d, *p), 1.0), n + "set before it is prepared, and saved");
+    p->prepare(48000.0, kBlock, 2);
+    check(same(block(*p), 1.0), n + "...and heard");
+    p->setParameterValue(0, 2.0);
+    check(same(reopened(d, *p), 2.0), n + "set straight after a block, and saved");
+    check(same(block(*p), 2.0), n + "...and heard");
+    p->release();
+    p->setParameterValue(0, 3.0);
+    check(same(reopened(d, *p), 3.0), n + "set once released, and saved");
+    p->prepare(48000.0, kBlock, 2);
+    check(same(block(*p), 3.0), n + "...and heard");
+    const auto from = std::chrono::steady_clock::now();
+    std::vector<uint8_t> state;
+    for (int i = 0; i < 5; ++i) p->saveState(state);
+    check(std::chrono::steady_clock::now() - from < std::chrono::milliseconds(80), n + "with nothing set there is no wait");
+  }
+  {
+    auto p = loadPlugin(d);
+    p->prepare(48000.0, kBlock, 2);
+    p->setParameterValue(0, 7.0);
+    std::vector<uint8_t> state;
+    p->saveState(state);
+    p->setParameterValue(0, 2.0);
+    const bool loaded = p->loadState(state.data(), state.size());
+    check(loaded && same(p->parameterValue(0), 7.0) && same(block(*p), 7.0) && same(p->parameterValue(0), 7.0),
+          n + "loaded over one just set, and it is what was loaded");
+  }
+  {
+    // While audio runs, on its own thread.
+    auto p = loadPlugin(d);
+    p->prepare(48000.0, kBlock, 2);
+    std::atomic<bool> done{false};
+    std::thread audio([&] {
+      while (!done.load()) {
+        block(*p);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    });
+    int kept = 0;
+    for (int i = 0; i < 20; ++i) {
+      const double value = 0.25 + (i * 7 % 20) * 0.45;
+      p->setParameterValue(0, value);
+      if (same(reopened(d, *p), value)) ++kept;
+    }
+    done.store(true);
+    audio.join();
+    check(kept == 20, n + "set and saved while audio runs, " + std::to_string(kept) + " of 20 kept");
+  }
+}
+
+int main(int argc, char** argv) {
+#if defined(SONORE_BUILD_AU)
+  AudioComponentDescription unit{};
+  unit.componentType = kAudioUnitType_MusicEffect;
+  unit.componentSubType = 'Autm';
+  unit.componentManufacturer = 'SnrT';
+  AudioComponentRegister(&unit, CFSTR("Sonorie: Automation Fixture"), 0x10000,
+                         (AudioComponentFactoryFunction) SonoreAUFactory);
+  PluginDescription d;
+  d.format = "AU";
+  d.id = sonore::host::detail::auIdFor(unit.componentType, unit.componentSubType, unit.componentManufacturer);
+  one(d);
+#endif
+  for (int i = 1; i < argc; ++i) {
+    const auto found = describeFile(argv[i]);
+    check(!found.empty(), std::string("finds ") + argv[i]);
+    if (!found.empty()) one(found[0]);
+  }
+  std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
+  return g_checks > 0 && g_failures == 0 ? 0 : 1;
+}

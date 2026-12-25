@@ -282,6 +282,7 @@ int main(int argc, char** argv) {
     check(drained == 444 && once == 1 && readEnv("SONORE_SPLIT_P100") == 555 &&
               readEnv("SONORE_SPLIT_FLUSHES") == 2, line);
     plugin->drainParameterEdits(none);
+    plugin->saveState(saved);
     check(readEnv("SONORE_SPLIT_FLUSHES") == 2, "...and with nothing changed there is none");
   }
 
@@ -594,6 +595,42 @@ int main(int argc, char** argv) {
     std::vector<sonore::host::ParamEdit> edits;
     moved->drainParameterEdits(edits);
     check(std::fabs(moved->toNormalised(0, moved->parameterValue(0)) - 0.9) < 1e-6, "and the plugin's own window hears where it went");
+  }
+
+  // Saved at once, audio stopped or not, and with a processor that is not
+  // running at all: it is a part of its own here, and hears of nothing unless
+  // it is told. And what waited when a session was loaded is not heard after.
+  {
+    std::vector<float> l(256, 0.0f), r(256, 0.0f);
+    float* ch[2] = {l.data(), r.data()};
+    sonore::AudioBlock<float> io(ch, 2, 256);
+    std::vector<uint8_t> saved;
+    auto running = sonore::host::loadPlugin(found.front());
+    running->prepare(48000.0, 256, 2);
+    running->process(io, nullptr);
+    clearEnv("SONORE_SPLIT_P100");
+    running->setParameterValue(0, 0.321);
+    running->saveState(saved);
+    check(readEnv("SONORE_SPLIT_P100") == 321, "saved straight after a block, the processor has the change");
+    auto idle = sonore::host::loadPlugin(found.front());
+    clearEnv("SONORE_SPLIT_P100");
+    idle->setParameterValue(0, 0.654);
+    const bool wrote = idle->saveState(saved);
+    check(wrote && readEnv("SONORE_SPLIT_P100") == 654, "saved before it was ever prepared, the processor has it");
+    idle->prepare(48000.0, 256, 2);
+    clearEnv("SONORE_SPLIT_P100");
+    idle->setParameterValue(0, 0.111);
+    bool loaded = idle->loadState(saved.data(), saved.size());
+    idle->process(io, nullptr);
+    // The hidden one is moved by the controller as it is loaded.
+    auto late = sonore::host::loadPlugin(found.front());
+    clearEnv("SONORE_SPLIT_P200");
+    loaded = late->loadState(saved.data(), saved.size()) && loaded;
+    late->prepare(48000.0, 256, 2);
+    late->process(io, nullptr);
+    std::snprintf(line, sizeof(line), "nothing set before a session is loaded is heard after it, by the visible one "
+                  "(0.%03d) or the hidden (0.%03d)", readEnv("SONORE_SPLIT_P100"), readEnv("SONORE_SPLIT_P200"));
+    check(loaded && readEnv("SONORE_SPLIT_P100") == 0 && readEnv("SONORE_SPLIT_P200") == 0, line);
   }
 
   // ── The controller's own state ───────────────────────────────────────────

@@ -214,6 +214,7 @@ public:
   bool any() const { return any_.load(std::memory_order_acquire); }
   /** Forget what is waiting: something newer has set everything. */
   void clear() {
+    any_.store(false, std::memory_order_seq_cst); // first: a post() meanwhile raises it again
     for (size_t i = 0; i < count_; ++i) slots_[i].turn.store(0, std::memory_order_relaxed);
   }
   /** Calls `deliver(index, value)` for each. Allocates nothing. */
@@ -1165,10 +1166,12 @@ public:
   /** [main-thread] Write everything the plugin needs to come back as it is
    *  into `out`, which is cleared first. Give the bytes back to loadState()
    *  of the same plugin: for VST3 (with a controller state), LV2 and LADSPA
-   *  they are framed in this host's own layout. A parameter set since the
-   *  last block is in it: for CLAP and VST3 once audio has been idle for a
-   *  tenth of a second, and until then as soon as the next block has run.
-   *  False when the plugin keeps no state or refused to save it. */
+   *  they are framed in this host's own layout. A parameter set before this
+   *  is in it, heard by the plugin or not yet: for CLAP and VST3 the call
+   *  waits for the next block to take it, or, when none comes for a tenth of
+   *  a second, gives it to the plugin itself. A VST3 plugin that is not
+   *  prepared is, for as long as that takes. With nothing waiting it does not
+   *  wait. False when the plugin keeps no state or refused to save it. */
   virtual bool saveState(std::vector<uint8_t>& out) const = 0;
   /** [main-thread] Restore what saveState() wrote, `size` bytes at `data`;
    *  nothing is kept once this returns. False for a blob the plugin or this
@@ -1575,6 +1578,7 @@ public:
       plugin_->stop_processing(plugin_);
       processing_ = false;
     }
+    lastProcessNs_.store(0, std::memory_order_relaxed); // no block to wait for
     if (active_) {
       // CLAP's moment for a plugin to change its ports and its parameters,
       // and to say so: "call rescan() when the host calls deactivate()". It
@@ -1887,7 +1891,7 @@ public:
     if (!ext) return false;
     // What was set since the last block belongs in it. The plugin's state is
     // what moves here, not anything a caller of this object can see.
-    const_cast<ClapPlugin*>(this)->flushWhileIdle();
+    const_cast<ClapPlugin*>(this)->settle();
     out.clear();
     clap_ostream_t stream{};
     stream.ctx = &out;
@@ -2073,6 +2077,22 @@ public:
         applyRescan(); // asked for from inside, with our events still in its hands
       }
     }
+  }
+
+  /** [main-thread] Return once the plugin has all that was set before this:
+   *  from the next block, or from a flush here when there is none. It is
+   *  given up after three tenths of a second, for a caller that never stops
+   *  setting things or has its blocks refused. */
+  void settle() {
+    const int64_t until = steadyNs() + 3 * kIdleNs;
+    flushWhileIdle();
+    while (pending_.any() && steadyNs() < until) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      flushWhileIdle();
+    }
+    // Taken at the start of a block, and known to the plugin by its end.
+    while (gate_.load(std::memory_order_acquire) != kGateFree && steadyNs() < until)
+      std::this_thread::yield();
   }
 
   size_t drainParameterEdits(std::vector<ParamEdit>& out) override {
@@ -4920,6 +4940,7 @@ public:
   }
 
   void release() override {
+    lastProcessNs_.store(0, std::memory_order_relaxed); // no block to wait for
     if (processing_ && processor_) {
       processor_->lpVtbl->setProcessing(processor_, 0);
       processing_ = false;
@@ -5297,6 +5318,7 @@ private:
   struct QueuedParam {
     Steinberg_Vst_ParamID id;
     double value;
+    uint32_t load = 0; ///< loads_ as it was sent.
   };
 
   LibHandle lib_ = nullptr;
@@ -5386,7 +5408,7 @@ private:
   bool postToProcessor(Steinberg_Vst_ParamID id, double normalized) {
     const int index = paramIndex_.find((uint32_t) id);
     if (index < 0 || (size_t) index >= params_.size()) {
-      if (!queued_.push({id, normalized})) return false;
+      if (!queued_.push({id, normalized, loads_.load(std::memory_order_relaxed)})) return false;
       queuedAny_.store(true, std::memory_order_release);
     } else {
       pending_.post((size_t) index, normalized);
@@ -5427,6 +5449,10 @@ private:
   std::atomic<bool> flushOwed_{false}, flushing_{false};
   /** A hidden parameter's change is waiting in queued_. */
   std::atomic<bool> queuedAny_{false};
+  /** Counts loadState(): one that was sent before the last is dropped, or it
+   *  would land on top of what was loaded. */
+  std::atomic<uint32_t> loads_{0};
+  void settle();
 
   PluginDescription desc_;
   std::vector<HostedParam> params_;
@@ -5906,7 +5932,9 @@ inline void Vst3Plugin::takeHostChanges() {
   };
   queuedAny_.store(false, std::memory_order_relaxed); // and then the queue: a later one says so again
   QueuedParam q;
-  while (queues_.size() < kMaxQueuedParams && queued_.pop(q)) deliver(q.id, q.value);
+  const uint32_t loads = loads_.load(std::memory_order_acquire);
+  while (queues_.size() < kMaxQueuedParams && queued_.pop(q))
+    if (q.load == loads) deliver(q.id, q.value);
   if (heldStale_.exchange(false, std::memory_order_acquire))
     std::fill(held_.begin(), held_.end(), std::numeric_limits<double>::quiet_NaN());
   pending_.take([&](size_t i, double value) {
@@ -6032,6 +6060,30 @@ inline void Vst3Plugin::flushWhileIdle() {
   callProcessor(data);
   flushing_.store(false, std::memory_order_relaxed);
   gate_.store(false, std::memory_order_release);
+}
+
+/** [main-thread] Return once the processor has all that was set before this:
+ *  from the next block, or from a process() of no samples here when there is
+ *  none. A processor hears nothing unless it is active, so one that is not is
+ *  made so for that. Given up after three tenths of a second, for a caller that
+ *  never stops setting things or has its blocks refused. */
+inline void Vst3Plugin::settle() {
+  const auto owed = [this] { return pending_.any() || queuedAny_.load(std::memory_order_acquire); };
+  if (!processing_) {
+    if (owed() && prepare(sampleRate_, maxBlock_ > 0 ? maxBlock_ : 512, channels_)) {
+      flushWhileIdle();
+      release();
+    }
+    return;
+  }
+  const int64_t until = steadyNs() + 3 * kIdleNs;
+  flushWhileIdle();
+  while (owed() && steadyNs() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    flushWhileIdle();
+  }
+  // Taken at the start of a block, and known to the plugin by its end.
+  while (gate_.load(std::memory_order_acquire) && steadyNs() < until) std::this_thread::yield();
 }
 
 inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
@@ -6309,7 +6361,7 @@ inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
   if (!component_) return false;
   // What was set since the last block belongs in it. The plugin's state is
   // what moves here, not anything a caller of this object can see.
-  const_cast<Vst3Plugin*>(this)->flushWhileIdle();
+  const_cast<Vst3Plugin*>(this)->settle();
   out.clear();
   std::vector<uint8_t> component;
   MemoryStream stream(&component);
@@ -6338,7 +6390,9 @@ inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
   if (component_->lpVtbl->setState(component_, (Steinberg_IBStream*) &stream) !=
       Steinberg_kResultOk)
     return false;
-  pending_.clear(); // set before this, and it would land on top of it
+  // Set before this, and it would land on top of it.
+  loads_.fetch_add(1, std::memory_order_acq_rel);
+  pending_.clear();
   // The controller has its own copy of the values and will keep showing the
   // old ones unless it is told. A host that skips this gets a plugin that
   // SOUNDS restored and LOOKS unchanged.
