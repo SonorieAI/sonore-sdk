@@ -743,6 +743,57 @@ void testSystemDecoders(int corruptIterations) {
   sonore::WavData a;
   check(sonore::CoreAudioFormat::read(aiff.c_str(), &a), "24-bit AIFF decodes");
   checkSine(a, "24-bit AIFF through Core Audio");
+  // Compressed, by the converter every Mac has. A tone of its own in each
+  // channel, and the last of them low, for a subwoofer takes no other.
+  struct Case {
+    const char *name, *arguments;
+    int channels;
+    double tone[8]; // in a WAV's order: what is found where
+  };
+  // What goes in is in the order of the layout named, and says so nowhere.
+  const Case cases[] = {
+      {"aac", "-f m4af -d aac", 2, {300, 600}},
+      {"alac", "-f m4af -d alac", 2, {300, 600}},
+      {"5.1 aac", "-f m4af -d aac -b 320000 -l AAC_5_1", 6, {600, 900, 300, 60, 1200, 1500}},
+      {"5.1 aac in a CAF", "-f caff -d aac -b 320000 -l AAC_5_1", 6, {600, 900, 300, 60, 1200, 1500}},
+      {"4.0 alac", "-f caff -d alac -l MPEG_4_0_B", 4, {600, 900, 300, 60}},
+  };
+  for (const Case& c : cases) {
+    std::vector<float> s;
+    for (int i = 0; i < 48000; ++i)
+      for (int ch = 0; ch < c.channels; ++ch)
+        s.push_back(0.25f * (float) std::sin(6.283185307179586 * (ch > 2 && ch == c.channels - 1 ? 60.0 : 300.0 * (ch + 1)) *
+                                             i / 48000.0));
+    const std::string source = sonoretest::tempPath("ca-source.wav"), made = sonoretest::tempPath("ca-made.m4a");
+    std::remove(made.c_str());
+    sonore::writeWav(source.c_str(), s.data(), 48000, c.channels, 48000);
+    const std::string command =
+        std::string("/usr/bin/afconvert ") + c.arguments + " '" + source + "' '" + made + "' > /dev/null 2>&1";
+    if (std::system(command.c_str()) != 0) {
+      std::printf("  ---- %s: afconvert does not make one here ----\n", c.name);
+      continue;
+    }
+    sonore::WavData m;
+    const bool read = sonore::CoreAudioFormat::read(made.c_str(), &m);
+    check(read && m.numChannels == c.channels && m.sampleRate == 48000 && m.samples.size() == s.size(),
+          (std::string(c.name) + ": as many channels and samples as went in").c_str());
+    bool placed = read && m.numChannels == c.channels;
+    for (int ch = 0; placed && ch < c.channels; ++ch) {
+      double re = 0.0, im = 0.0;
+      for (int i = 0; i < 24000; ++i) {
+        const double w = 6.283185307179586 * c.tone[ch] * i / 48000.0;
+        re += m.samples[(size_t) (12000 + i) * m.numChannels + ch] * std::cos(w);
+        im += m.samples[(size_t) (12000 + i) * m.numChannels + ch] * std::sin(w);
+      }
+      const double level = 2.0 * std::sqrt(re * re + im * im) / 24000.0;
+      if (level < 0.2 || level > 0.3) {
+        std::printf("       channel %d: %.0f Hz at %.3f\n", ch, c.tone[ch], level);
+        placed = false;
+      }
+    }
+    check(placed, (std::string(c.name) + ": each in its place, as a WAV has them").c_str());
+  }
+
   std::string err;
   check(!sonore::CoreAudioFormat::read(sonoretest::tempPath("missing.m4a"), &d, &err) && !err.empty(),
         "a missing file: false, with a reason");

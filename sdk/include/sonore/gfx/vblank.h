@@ -24,8 +24,7 @@
 //            dxgi.dll and dwmapi.dll are loaded at run time, never linked.
 //   macOS    CVDisplayLink, whose callback runs on its own thread, hops to the
 //            main queue with dispatch_async_f under the same one-pending rule.
-//            CoreVideo and libdispatch are looked up at run time. Compiled
-//            against the shim, never run.
+//            CoreVideo and libdispatch are looked up at run time.
 //   X11      No display link. A timer at the monitor's refresh rate (XRandR's
 //            current rate, 60 Hz if it cannot be read), checked each time the
 //            X11 peer pumps its events -- so the callback rate is the lower of
@@ -62,6 +61,7 @@
 #include <dxgi.h>
 #elif defined(__APPLE__) || defined(SONORE_APPLE_SYNTAX_CHECK)
 #include <dlfcn.h>
+#include "../apple_platform.h"
 #else
 #include <dlfcn.h>
 #endif
@@ -394,6 +394,9 @@ private:
   void start() {
     const CoreVideo& cv = coreVideo();
     if (!cv.ok() || link_) return;
+    // A refresh already on its way to the main queue is code of ours, and is
+    // run there after stop(): by then a host may have unloaded the plugin.
+    apple::stayLoaded((const void*) &VBlankDispatcher::onMainQueue);
     if (cv.create(&link_) != 0 || !link_) {
       link_ = nullptr;
       return;

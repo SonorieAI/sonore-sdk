@@ -1118,6 +1118,32 @@ static void testTextDrag() {
     check(dispatcher.drop("ext", {160, 20}) && survivor.received == "ext" && survivor.exits == 1,
           "the drop closes the enter/exit pair first, then delivers");
     check(!dispatcher.drop("ext", {50, 50}), "a drop over nothing interested is refused");
+
+    // A "drop it here" that is only there during a drag.
+    struct Overlay : TextField {
+      std::function<void()> onExit;
+      void textDragExit(const std::string&) override {
+        const std::function<void()> f = onExit;
+        if (f) f();
+      }
+    };
+    auto overlay = std::make_unique<Overlay>();
+    overlay->setBounds({0, 0, 100, 100});
+    overlay->onExit = [&] { overlay.reset(); };
+    outside.addChild(overlay.get());
+    dispatcher.dragMove("ext", {10, 10});
+    check(!dispatcher.drop("ext", {10, 10}) && !overlay && dispatcher.currentTarget() == nullptr,
+          "one that goes as the drag ends is not dropped on");
+    overlay = std::make_unique<Overlay>();
+    overlay->setBounds({0, 0, 50, 100});
+    auto beside = std::make_unique<TextField>();
+    beside->setBounds({50, 0, 50, 100});
+    overlay->onExit = [&] { beside.reset(); };
+    outside.addChild(overlay.get());
+    outside.addChild(beside.get());
+    dispatcher.dragMove("ext", {10, 10});
+    check(!dispatcher.dragMove("ext", {60, 10}) && !beside && dispatcher.currentTarget() == nullptr,
+          "nor one that the last target takes with it entered");
   }
 
 #if defined(_WIN32)

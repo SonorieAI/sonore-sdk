@@ -524,6 +524,7 @@ enum {
   kExtAudioFileProperty_FileDataFormat = 0x66666D74,   // 'ffmt'
   kExtAudioFileProperty_ClientDataFormat = 0x63666D74, // 'cfmt'
   kExtAudioFileProperty_FileLengthFrames = 0x2366726D, // '#frm'
+  kExtAudioFileProperty_FileChannelLayout = 0x66636C6F, // 'fclo'
 };
 OSStatus ExtAudioFileOpenURL(CFURLRef inURL, ExtAudioFileRef* outExtAudioFile);
 OSStatus ExtAudioFileDispose(ExtAudioFileRef inExtAudioFile);
@@ -532,6 +533,30 @@ OSStatus ExtAudioFileRead(ExtAudioFileRef inExtAudioFile, UInt32* ioNumberFrames
 OSStatus ExtAudioFileGetProperty(ExtAudioFileRef inExtAudioFile,
                                  ExtAudioFilePropertyID inPropertyID, UInt32* ioPropertyDataSize,
                                  void* outPropertyData);
+OSStatus ExtAudioFileGetPropertyInfo(ExtAudioFileRef inExtAudioFile,
+                                     ExtAudioFilePropertyID inPropertyID, UInt32* outSize,
+                                     Boolean* outWritable);
+typedef struct AudioChannelDescription {
+  UInt32 mChannelLabel;
+  UInt32 mChannelFlags;
+  Float32 mCoordinates[3];
+} AudioChannelDescription;
+typedef struct AudioChannelLayout {
+  UInt32 mChannelLayoutTag;
+  UInt32 mChannelBitmap;
+  UInt32 mNumberChannelDescriptions;
+  AudioChannelDescription mChannelDescriptions[1];
+} AudioChannelLayout;
+enum {
+  kAudioChannelLayoutTag_UseChannelDescriptions = 0,
+  kAudioChannelLayoutTag_UseChannelBitmap = 1 << 16,
+  kAudioFormatProperty_ChannelLayoutForTag = 0x636D706C,    // 'cmpl'
+  kAudioFormatProperty_ChannelLayoutForBitmap = 0x636D7062, // 'cmpb'
+};
+OSStatus AudioFormatGetPropertyInfo(UInt32 inPropertyID, UInt32 inSpecifierSize, const void* inSpecifier,
+                                    UInt32* outPropertyDataSize);
+OSStatus AudioFormatGetProperty(UInt32 inPropertyID, UInt32 inSpecifierSize, const void* inSpecifier,
+                                UInt32* ioPropertyDataSize, void* outPropertyData);
 OSStatus ExtAudioFileSetProperty(ExtAudioFileRef inExtAudioFile,
                                  ExtAudioFilePropertyID inPropertyID, UInt32 inPropertyDataSize,
                                  const void* inPropertyData);

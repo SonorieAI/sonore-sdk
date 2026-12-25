@@ -42,6 +42,7 @@ Everything since the last release, newest work included. Short hashes point at t
 
 #### Sound
 
+- macOS: `CoreAudioFormat` (and `readAudioFile` with the system codecs on) gives a surround file's channels in a WAV's order. AAC stores the centre first, and it came out of the front left.
 - `Biquad` (`BiquadT<float>`) keeps its coefficients and state in double; samples in and out are still float, and every signature is the same. In float, a low corner at a high rate lost what it was made of: at 384 kHz DC through a 20 Hz lowpass came out at half its level, 5 Hz 4.5 dB down, and a 40 Hz bell 1.4 dB short; at 192 kHz the lowpass was 3 dB up. A plugin whose Biquads sit a few hundred hertz up or more sounds the same to a fraction of a decibel, but not to the bit. `BiquadT<double>` is unchanged. `eqdetail::designBand()`, `bilinearSection()` and `bilinearFirstOrder()` into a `Biquad` hand it their double design whole (they rounded it to float, which alone put a 20 Hz lowpass 4.3 dB out at 384 kHz).
 - `ImpulseResponse` at another rate than its file's keeps its tone from the first sample. The start of a trimmed response, where its peak is, was scaled as if cut out of longer material: a 96 kHz cabinet in a 44.1 kHz session was 0.4 dB up in the middle and up to 4 dB out at 15 kHz. `Resampler::Ends::Silent` asks for the same elsewhere.
 - The example reverb is the same room at every sample rate. Its convolver held half a second at 48 kHz only, so at 96 kHz the end of the room was cut off and at 192 most of it was, and the built-in room was made of noise at the session's own rate, which at the high ones is mostly above hearing. It holds the half second at 192 kHz now, and the room is made at 48 and converted, as a file is; at 48 kHz it sounds as it did. An instance is about 2.5 MB larger. A plugin copied from the example has the same cut: size a `Convolver` for the highest rate, or check what `loadImpulse()` returns.
@@ -500,6 +501,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `TextDragDispatcher`: a component that goes as the drag over it ends, a "drop it here" that is only there during one, is no longer dropped on after it is deleted.
+- macOS: a plugin with a `VBlankAttachment` can be unloaded with a display refresh still on its way to the main queue.
 - macOS: a menu bar item pressed from the keyboard or by VoiceOver no longer takes the application down, nor does an `onClick` that throws. An icon that is not square keeps its shape.
 - macOS: `PushNotifications` hears its notifications clicked, and `SystemTrayIconComponent::onBalloonClicked` its bubble; neither was ever called. A notification is shown with the application in front too.
 - On Linux a program that asked an editor for the contents of a drag when there was none was given the clipboard.

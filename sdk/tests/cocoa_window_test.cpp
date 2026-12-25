@@ -19,6 +19,7 @@ int main() {
 #include <sonore/gfx/external_drag.h>
 #include <sonore/gfx/native_editor.h>
 #include <sonore/gfx/text_editor.h>
+#include <sonore/gfx/vblank.h>
 #include <sonore/gfx/window_cocoa.h>
 
 #include <cmath>
@@ -360,6 +361,121 @@ static void testFiles() {
   msg<void>(drag, sel("release"));
 }
 
+struct Note : Component, TextDragAndDropTarget {
+  int enters = 0, moves = 0, exits = 0, drops = 0;
+  Point at{0.0f, 0.0f};
+  std::string got;
+  std::function<void()> onDrop;
+  TextDragAndDropTarget* asTextDragAndDropTarget() override { return this; }
+  bool isInterestedInTextDrag(const std::string& t) override { return t != "no"; }
+  void textDragEnter(const std::string&, Point) override { ++enters; }
+  void textDragMove(const std::string&, Point p) override {
+    ++moves;
+    at = p;
+  }
+  void textDragExit(const std::string&) override { ++exits; }
+  void textDropped(const std::string& t, Point p) override {
+    ++drops;
+    got = t;
+    at = p;
+    if (onDrop) onDrop();
+  }
+};
+
+static void testTextDrop() {
+  std::printf("\n-- text dropped --\n");
+  id drag = msg<id>(msg<id>((id) objc_getClass("SonoreTestDrag"), sel("alloc")), sel("init"));
+  g_board = msg<id>(cls("NSPasteboard"), sel("pasteboardWithUniqueName"));
+  const auto put = [](const char* words) {
+    msg<long>(g_board, sel("clearContents"));
+    msg<BOOL>(g_board, sel("writeObjects:"), msg<id>(cls("NSArray"), sel("arrayWithObject:"), text(words)));
+  };
+  Host host(300.0, 200.0);
+  Component tree;
+  Note note;
+  note.setBounds({100.0f, 100.0f, 200.0f, 100.0f}); // the drag is at 150, 150 from the top
+  tree.addChild(&note);
+  std::unique_ptr<NativeWindowCocoa> peer(new NativeWindowCocoa());
+  peer->open(host.view, tree, 300, 200);
+  id view = (id) peer->handle();
+  put("C\xe2\x99\xaf minor");
+  check(msg<unsigned long>(view, sel("draggingEntered:"), drag) == 1ul && note.enters == 1, "text is welcome");
+  check(msg<unsigned long>(view, sel("draggingUpdated:"), drag) == 1ul && note.enters == 1 && note.moves == 2,
+        "asked about again at every move, and entered once");
+  check(note.at.x == 50.0f && note.at.y == 50.0f, "at its place in the component");
+  msg<void>(view, sel("draggingExited:"), drag);
+  check(note.exits == 1 && note.drops == 0, "it may leave");
+  msg<unsigned long>(view, sel("draggingEntered:"), drag);
+  check(msg<BOOL>(view, sel("performDragOperation:"), drag) == YES && note.got == "C\xe2\x99\xaf minor" &&
+            note.enters == note.exits,
+        "or be let go");
+  put("no");
+  check(msg<unsigned long>(view, sel("draggingEntered:"), drag) == 0ul &&
+            msg<BOOL>(view, sel("performDragOperation:"), drag) == NO && note.drops == 1,
+        "what the target does not want is refused");
+  put("the last");
+  note.onDrop = [&] { peer.reset(); };
+  msg<unsigned long>(view, sel("draggingEntered:"), drag);
+  msg<BOOL>(view, sel("performDragOperation:"), drag);
+  check(note.drops == 2 && !peer, "a drop may close the window");
+  msg<void>(g_board, sel("releaseGlobally"));
+  msg<void>(drag, sel("release"));
+}
+
+static void testRefresh() {
+  std::printf("\n-- the display's refresh --\n");
+  const double rate = VBlankAttachment::displayRefreshRate();
+  Host host(300.0, 200.0);
+  Component tree, nowhere;
+  NativeWindowCocoa peer;
+  peer.open(host.view, tree, 300, 200);
+  const auto run = [](double seconds) {
+    msg<void>(msg<id>(cls("NSRunLoop"), sel("currentRunLoop")), sel("runUntilDate:"),
+              msg<id>(cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), seconds));
+  };
+  const auto asleep = reinterpret_cast<unsigned (*)(unsigned)>(dlsym(RTLD_DEFAULT, "CGDisplayIsAsleep"));
+  const auto mainDisplay = reinterpret_cast<unsigned (*)()>(dlsym(RTLD_DEFAULT, "CGMainDisplayID"));
+  int fired = 0, elsewhere = 0;
+  double first = 0.0, last = 0.0;
+  bool forwards = true;
+  std::unique_ptr<VBlankAttachment> once;
+  int onces = 0;
+  {
+    VBlankAttachment here(&tree, [&](double stamp) {
+      if (fired == 0) first = stamp;
+      else forwards = forwards && stamp > last;
+      last = stamp;
+      ++fired;
+    });
+    VBlankAttachment there(&nowhere, [&](double) { ++elsewhere; });
+    once.reset(new VBlankAttachment(&tree, [&](double) {
+      ++onces;
+      once.reset();
+    }));
+    check(std::string(VBlankAttachment::backendName()) == "cvdisplaylink", "the display is listened to");
+    run(1.0);
+    std::printf("       %d in a second, of a display at %.1f Hz\n", fired, rate);
+    if (fired == 0 && asleep && mainDisplay && asleep(mainDisplay())) {
+      std::printf("  ---- SKIPPED: the display is asleep ----\n");
+      once.reset();
+      return;
+    }
+    // A machine with other work misses some, and never has more than there are.
+    check(fired > rate * 0.4 && fired < rate * 1.2, "once for every refresh");
+    check(forwards && last - first > 0.5 && last - first < 1.5, "its time in seconds, and forwards");
+    check(elsewhere == 0, "not for a component in no window");
+    check(onces == 1, "one that ends itself is called once");
+    peer.close();
+    const int before = fired;
+    run(0.2);
+    check(fired == before, "nor once the window has closed");
+  }
+  check(std::string(VBlankAttachment::backendName()) == "none", "and with nobody left it stops");
+  const int before = fired;
+  run(0.1);
+  check(fired == before, "one still on its way finds nobody");
+}
+
 /** Drags its files, or its text, out of the window on the first move. */
 struct ClipSource : Component {
   std::vector<std::string> files;
@@ -602,7 +718,9 @@ int main() {
   testKeys();
   testClock();
   testFiles();
+  testTextDrop();
   testDragOut();
+  testRefresh();
   testPopup();
   testRetina();
   testClipboard();

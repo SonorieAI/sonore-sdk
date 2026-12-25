@@ -105,8 +105,9 @@ public:
   bool dragMove(const std::string& text, Point rootPos) {
     Component* over = findTarget(text, rootPos);
     if (over != current_) {
-      leave();
-      setCurrent(over);
+      detail::DeletionWatch alive(over);
+      leave(); // the old one's own code, which may be the end of the new one
+      setCurrent(alive.deleted ? nullptr : over);
       if (current_)
         current_->asTextDragAndDropTarget()->textDragEnter(text, current_->rootToLocal(rootPos));
     }
@@ -125,8 +126,11 @@ public:
    *  the drop, as the router does for files. */
   bool drop(const std::string& text, Point rootPos) {
     Component* over = findTarget(text, rootPos);
+    // A place to drop on that is only there during a drag takes itself away in
+    // textDragExit.
+    detail::DeletionWatch alive(over);
     leave();
-    if (!over) return false;
+    if (!over || alive.deleted) return false;
     over->asTextDragAndDropTarget()->textDropped(text, over->rootToLocal(rootPos));
     return true;
   }

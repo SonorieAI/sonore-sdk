@@ -43,9 +43,12 @@
 // a decoder, so they belong on a loader thread, never in process().
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "audiofile.h"
@@ -334,6 +337,63 @@ inline bool readMediaFoundation(const char* path, WavData* out, std::string* err
 
 #elif defined(__APPLE__)
 
+/** Where a speaker comes in a WAV, by Core Audio's label for it; -1 for one
+ *  that a WAV has no place for. With surrounds behind as well, the other pair
+ *  is at the sides. */
+inline int waveRank(UInt32 label, bool hasRear) {
+  if (label == 33 || label == 34) return (int) label - 29; // RearSurroundLeft and Right
+  if ((label == 5 || label == 6) && hasRear) return (int) label + 4;
+  return label >= 1 && label <= 18 ? (int) label - 1 : -1;
+}
+
+/**
+ * Which of the file's channels comes first in a WAV's order, and so on; empty
+ * where it is that order already or the file does not say. AAC puts the centre
+ * first, and its left came out of a WavData's right.
+ */
+inline std::vector<UInt32> waveOrder(ExtAudioFileRef file, UInt32 channels) {
+  std::vector<UInt32> order;
+  UInt32 size = 0;
+  Boolean writable = 0;
+  if (channels < 3 ||
+      ExtAudioFileGetPropertyInfo(file, kExtAudioFileProperty_FileChannelLayout, &size, &writable) != noErr ||
+      size < offsetof(AudioChannelLayout, mChannelDescriptions))
+    return order;
+  std::vector<UInt32> held((size_t) size / 4 + 1); // UInt32s and floats, both of four bytes
+  auto* layout = reinterpret_cast<AudioChannelLayout*>(held.data());
+  if (ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileChannelLayout, &size, layout) != noErr) return order;
+  // A tag or a bitmap stands for a list of speakers. The list is what is wanted.
+  if (layout->mChannelLayoutTag != kAudioChannelLayoutTag_UseChannelDescriptions) {
+    const bool bits = layout->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelBitmap;
+    const UInt32 which = bits ? layout->mChannelBitmap : layout->mChannelLayoutTag;
+    const UInt32 property = bits ? kAudioFormatProperty_ChannelLayoutForBitmap : kAudioFormatProperty_ChannelLayoutForTag;
+    if (AudioFormatGetPropertyInfo(property, (UInt32) sizeof(which), &which, &size) != noErr ||
+        size < offsetof(AudioChannelLayout, mChannelDescriptions))
+      return order;
+    held.assign((size_t) size / 4 + 1, 0);
+    layout = reinterpret_cast<AudioChannelLayout*>(held.data());
+    if (AudioFormatGetProperty(property, (UInt32) sizeof(which), &which, &size, layout) != noErr) return order;
+  }
+  if (layout->mNumberChannelDescriptions != channels ||
+      size < offsetof(AudioChannelLayout, mChannelDescriptions) + channels * sizeof(AudioChannelDescription))
+    return order;
+  const AudioChannelDescription* speakers = layout->mChannelDescriptions;
+  bool hasRear = false, moved = false;
+  for (UInt32 c = 0; c < channels; ++c)
+    if (speakers[c].mChannelLabel == 33 || speakers[c].mChannelLabel == 34) hasRear = true;
+  std::vector<std::pair<int, UInt32>> ranked;
+  for (UInt32 c = 0; c < channels; ++c) {
+    const int rank = waveRank(speakers[c].mChannelLabel, hasRear);
+    if (rank < 0) return order;
+    ranked.push_back({rank, c});
+  }
+  std::sort(ranked.begin(), ranked.end());
+  for (UInt32 c = 0; c < channels; ++c) moved = moved || ranked[c].second != c;
+  if (moved)
+    for (const auto& r : ranked) order.push_back(r.second);
+  return order;
+}
+
 inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
                              size_t maxSamples) {
   if (!path || !out) return fail(out, error, "no path or no destination");
@@ -366,7 +426,8 @@ inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
 
   // The client format is what ExtAudioFile converts TO: interleaved float at
   // the file's own rate and channel count, so there is no resampling and no
-  // remix -- the file as it is, in the one layout WavData holds. ExtAudioFile
+  // remix -- the file as it is, in the one layout WavData holds, which is why
+  // the channels are put in a WAV's order below. ExtAudioFile
   // also applies the container's priming and remainder, so an M4A comes out
   // the length it was encoded at.
   AudioStreamBasicDescription client;
@@ -383,6 +444,8 @@ inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
                               (UInt32) sizeof(client), &client) != noErr)
     return fail(out, error, "no decoder converts this file to float");
 
+  const std::vector<UInt32> order = waveOrder(file, channels);
+  std::vector<float> frame(channels);
   const UInt32 chunkFrames = 4096;
   std::vector<float> chunk((size_t) chunkFrames * channels);
   std::vector<float>& dst = out->samples;
@@ -399,6 +462,10 @@ inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
     const size_t count = (size_t) frames * channels;
     if (!roomFor(dst, count, maxSamples))
       return fail(out, error, "the decoded audio is past the size ceiling");
+    for (size_t at = 0; !order.empty() && at < count; at += channels) {
+      std::copy_n(chunk.begin() + (std::ptrdiff_t) at, channels, frame.begin());
+      for (UInt32 c = 0; c < channels; ++c) chunk[at + c] = frame[order[c]];
+    }
     dst.insert(dst.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
   }
   if (dst.empty()) return fail(out, error, "the file decoded to no audio");

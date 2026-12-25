@@ -2929,8 +2929,8 @@ const MAP = [
    "OLE thread its registration is confirmed by OLE refusing a second. RUN " +
    "on Windows.\n" +
    "      macOS: the view registers public.utf8-plain-text beside the file types " +
-   "and hands a drag with no files to a TextDragDispatcher -- compiled, " +
-   "never run. X11: XDND, UTF8_STRING or text/plain when no file is in the " +
+   "and hands a drag with no files to a TextDragDispatcher, RUN on macOS " +
+   "with a pasteboard of the test's own (cocoa_window_test). X11: XDND, UTF8_STRING or text/plain when no file is in the " +
    "drag, the source's whole list of types read, RUN against a second program " +
    "on a real server. " +
    "Text dragged OUT is external_drag.h's, below",
@@ -4071,9 +4071,9 @@ const MAP = [
    "minimp3 agrees to 87 dB; the dispatcher's choices are counted; a caller's " +
    "single-threaded apartment survives a decode; 1200 truncated and " +
    "byte-flipped files under ASan decode or refuse without a crash. " +
-   "CoreAudioFormat is COMPILED only (tests/mac_syntax_audio_io.cpp against " +
-   "au_shim, now with ExtAudioFile); its round-trip test runs when macOS CI " +
-   "does. Linux has no system codec API, and says so",
+   "CoreAudioFormat RUN on macOS: float WAV bit-exact, and AAC and ALAC made " +
+   "by afconvert, stereo and surround, in length, level and the order of their " +
+   "channels, which is a WAV's whatever the file's. Linux has no system codec API, and says so",
    "class WindowsMediaAudioFormat"],
   ["extras", "LAMEEncoderAudioFormat",
    "lame_encoder.h: LAMEEncoderAudioFormat, the way the reference does it -- the " +
@@ -4697,7 +4697,7 @@ const MAP = [
    "Hz display, DXGI): 59.98 callbacks a second through a blocking message " +
    "loop; the test requires the display's rate within 40 % and runs.\n" +
    "      macOS: CVDisplayLink hopping to the main queue with dispatch_async_f, " +
-   "both looked up at run time -- compiled against the shim, never run. X11: " +
+   "both looked up at run time. RUN: 59 a second of a 60 Hz display. X11: " +
    "no display link -- a timer at XRandR's current rate (60 Hz if " +
    "unreadable), checked on every pump of the X11 peer, so the rate is the " +
    "lower of the monitor's and the host's pumping; compiled against the real " +
