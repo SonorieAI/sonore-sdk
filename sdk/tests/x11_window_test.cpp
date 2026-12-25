@@ -813,6 +813,104 @@ static void testDragOut(::Display* poster) {
   for (const std::string& path : {one, two}) std::remove(path.c_str());
 }
 
+/** Slow to paint, and remembers what the mouse did. */
+struct MouseLog : Component {
+  int moves = 0, paints = 0;
+  Point last;
+  std::vector<int> clicks;
+  std::vector<std::string> order;
+  void paint(Graphics& g) override {
+    ++paints;
+    usleep(2000);
+    g.setColour(Colour{51, 77, 102, 255});
+    g.fillRect({0.0f, 0.0f, bounds().w, bounds().h});
+  }
+  void mouseDown(const MouseEvent& e) override {
+    clicks.push_back(e.clickCount);
+    order.push_back("down");
+  }
+  void mouseDrag(const MouseEvent& e) override {
+    ++moves;
+    last = e.position;
+    order.push_back("drag " + std::to_string((int) e.position.x));
+    repaint();
+  }
+  void mouseUp(const MouseEvent&) override { order.push_back("up"); }
+};
+
+/** What the server queues that the other systems do not. */
+static void testMouseQueue(::Display* poster) {
+  std::printf("\n-- a mouse that moves faster than the window paints --\n");
+  char msg[200];
+  MouseLog log;
+  log.setBounds({0.0f, 0.0f, 300.0f, 100.0f});
+  NativeWindowX11 window;
+  if (!window.open(nullptr, log, 300, 100)) {
+    check(false, "a window opens");
+    return;
+  }
+  const Window w = (Window) (uintptr_t) window.handle();
+  const auto pump = [&] {
+    XSync(poster, False);
+    for (int i = 0; i < 20; ++i) {
+      window.processEvents();
+      usleep(1000);
+    }
+  };
+  pump();
+  // The queue, and not this loop, is what is measured: all of it is there
+  // before the window looks.
+  Time t = 50000;
+  postButton(poster, w, ButtonPress, Button1, 10, 10, 0, t);
+  for (int i = 1; i <= 200; ++i) postMotion(poster, w, 10 + i, 10, Button1Mask, ++t);
+  postButton(poster, w, ButtonRelease, Button1, 210, 10, Button1Mask, ++t);
+  for (int i = 0; i < 50; ++i) postMotion(poster, w, 210 - i, 20, 0, ++t);
+  XSync(poster, False);
+  usleep(100000);
+  log.paints = 0;
+  pump();
+  std::snprintf(msg, sizeof(msg), "200 moves that were waiting are a few, and a few paints (%d and %d)", log.moves, log.paints);
+  check(log.moves >= 1 && log.moves <= 20 && log.paints <= 25, msg);
+  check(log.last.x == 210.0f, "ending where the mouse did");
+  check(log.order.size() >= 3 && log.order.front() == "down" && log.order.back() == "up" &&
+            log.order[log.order.size() - 2] == "drag 210",
+        "between the press and the release, in that order");
+
+  log.clicks.clear();
+  t += 5000;
+  for (int i = 0; i < 4; ++i) {
+    if (i == 3) t += 900;
+    postButton(poster, w, ButtonPress, Button1, 40, 40, 0, t += 80);
+    postButton(poster, w, ButtonRelease, Button1, 40, 40, Button1Mask, t += 40);
+  }
+  pump();
+  check(log.clicks == std::vector<int>({1, 2, 3, 1}), "clicks in a row are counted to three, and from one again after a wait");
+  window.close();
+
+  Component menu;
+  menu.setBounds({0.0f, 0.0f, 80.0f, 60.0f});
+  NativeWindowX11 popup;
+  int dismissed = 0;
+  popup.onDismissedOutside = [&] { ++dismissed; };
+  if (!popup.openPopup(menu, 100, 100, 80, 60)) {
+    check(false, "a menu opens");
+    return;
+  }
+  const Window p = (Window) (uintptr_t) popup.handle();
+  const auto pressed = [&](int x, int y) {
+    postButton(poster, p, ButtonPress, Button3, x, y, 0, t += 2000);
+    XSync(poster, False);
+    for (int i = 0; i < 20; ++i) {
+      popup.processEvents();
+      usleep(1000);
+    }
+    return dismissed;
+  };
+  check(pressed(20, 20) == 0, "a right click in a menu leaves it");
+  check(pressed(-40, -40) == 1, "and one beside it closes it, as a left one does");
+  popup.close();
+}
+
 int main() {
   std::printf("── x11 window ──\n");
 
@@ -894,6 +992,8 @@ int main() {
   std::snprintf(msg, sizeof(msg), "the tree painted into the window (%d distinct colours)",
                 distinct);
   check(distinct >= 4, msg);
+
+  testMouseQueue(poster);
 
   // ── A click on the button ────────────────────────────────────────────────
   Time when = 10000;

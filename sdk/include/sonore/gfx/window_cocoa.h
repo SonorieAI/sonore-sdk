@@ -1397,8 +1397,8 @@ inline void sonoreViewMouseDown(id self, SEL, id event) {
   // With Control down it is the right button: see sonoreViewRightMouseDown.
   const unsigned long flags = cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
   const bool right = (flags & (1ul << 18)) != 0;
-  peer->handleMouseDown(sonorePointOf(self, event), clicks >= 2 && !right ? 2 : 1, shift, ctrl,
-                        alt, right);
+  peer->handleMouseDown(sonorePointOf(self, event), clicks >= 2 && !right ? (int) clicks : 1, shift,
+                        ctrl, alt, right);
 }
 
 /**

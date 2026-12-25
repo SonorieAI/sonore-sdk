@@ -221,7 +221,7 @@ public:
     if (row < 0) return;
     setSelectedRow(row);
     // Counted again: being told of the selection may have changed the list.
-    if (e.clickCount >= 2 && onRowChosen && row < numRows()) onRowChosen(row);
+    if (e.clickCount == 2 && onRowChosen && row < numRows()) onRowChosen(row);
   }
 
   bool mouseWheel(const MouseEvent&, float delta) override {

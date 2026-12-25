@@ -124,7 +124,8 @@ struct MouseEvent {
    *  `position`; recomputing from the last move instead accumulates rounding
    *  and drifts over a long drag. */
   Point downPosition;
-  /** 2 for the second press of a double click, else 1: no peer counts higher.
+  /** Presses in a row: 2 for the second of a double click, 3 for a third, and
+   *  on. Ask for `== 2` where the next would undo what a double click did.
    *  Meaningful in mouseDown and contextMenu; a move reports 0, a drag or a
    *  release 1. */
   int clickCount = 1;
@@ -981,7 +982,7 @@ public:
    * By the time this runs the click has moved the keyboard focus -- here if
    * wantsKeyboardFocus(), otherwise away from whatever held it -- and any
    * MouseListeners have heard the press. `clickCount` is 2 for a double
-   * click's second press.
+   * click's second press, and 3 for a third.
    */
   virtual void mouseDown(const MouseEvent&) {}
 

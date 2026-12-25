@@ -625,7 +625,7 @@ public:
   void mouseDown(const MouseEvent& e) override {
     if (e.clickCount >= 2) {
       dragging_ = false;
-      if (onDoubleClick) onDoubleClick();
+      if (e.clickCount == 2 && onDoubleClick) onDoubleClick(); // a third would undo it
       return;
     }
     if (!currentBounds || !onDesktop) return;

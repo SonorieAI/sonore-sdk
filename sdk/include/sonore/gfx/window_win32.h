@@ -880,6 +880,21 @@ private:
   static bool ctrlHeld() { return (GetKeyState(VK_CONTROL) & 0x8000) != 0; }
   static bool altHeld() { return (GetKeyState(VK_MENU) & 0x8000) != 0; }
 
+  /** Clicks in a row, counted on past two. Windows sends the
+   *  third as a plain press, so a triple click was a double and a single. */
+  int countClick(bool isDouble, LPARAM lp) {
+    const DWORD now = (DWORD) GetMessageTime();
+    const int x = (int) (short) LOWORD(lp), y = (int) (short) HIWORD(lp);
+    const bool again = clicks_ >= 2 && now - lastClickTime_ <= GetDoubleClickTime() &&
+                       std::abs(x - lastClickX_) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+                       std::abs(y - lastClickY_) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2;
+    clicks_ = again ? clicks_ + 1 : (isDouble ? 2 : 1);
+    lastClickTime_ = now;
+    lastClickX_ = x;
+    lastClickY_ = y;
+    return clicks_;
+  }
+
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
       auto* create = (CREATESTRUCTW*) lp;
@@ -1026,7 +1041,7 @@ private:
         // The mouse's MouseInputSource first, so a mouseDown asking it how
         // many clicks this is, or whether it is down, hears about this one.
         detail::noteWin32Mouse(PointerSample::Phase::Down, self->pointOf(lp));
-        router.mouseDown(self->pointOf(lp), msg == WM_LBUTTONDBLCLK ? 2 : 1, shiftHeld(),
+        router.mouseDown(self->pointOf(lp), self->countClick(msg == WM_LBUTTONDBLCLK, lp), shiftHeld(),
                                  ctrlHeld(), altHeld());
         if (session->open) self->syncKeyboardFocus();
         return settled();
@@ -1357,6 +1372,9 @@ private:
   bool dropNextChar_ = false;   // a shortcut's, already acted on
   bool trackingLeave_ = false;
   bool inTick_ = false;
+  int clicks_ = 0; // in a row
+  DWORD lastClickTime_ = 0;
+  int lastClickX_ = 0, lastClickY_ = 0;
   bool isPopup_ = false;
   /** A popup's scale, from the editor that opened it; 0 = the monitor's. */
   float popupScale_ = 0.0f;

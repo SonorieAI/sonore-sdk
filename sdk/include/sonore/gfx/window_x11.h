@@ -168,6 +168,7 @@ struct XlibApi {
   ::XErrorHandler (*XSetErrorHandler)(::XErrorHandler) = nullptr;
   int (*XPending)(::Display*) = nullptr;
   int (*XNextEvent)(::Display*, ::XEvent*) = nullptr;
+  int (*XPeekEvent)(::Display*, ::XEvent*) = nullptr;
   Bool (*XCheckIfEvent)(::Display*, ::XEvent*, Bool (*)(::Display*, ::XEvent*, ::XPointer),
                         ::XPointer) = nullptr;
   ::GC (*XCreateGC)(::Display*, ::Drawable, unsigned long, ::XGCValues*) = nullptr;
@@ -281,6 +282,7 @@ inline const XlibApi& xlib() {
     bind("XSetErrorHandler", &a.XSetErrorHandler);
     bind("XPending", &a.XPending);
     bind("XNextEvent", &a.XNextEvent);
+    bind("XPeekEvent", &a.XPeekEvent);
     bind("XCheckIfEvent", &a.XCheckIfEvent);
     bind("XCreateGC", &a.XCreateGC);
     bind("XFreeGC", &a.XFreeGC);
@@ -2026,10 +2028,26 @@ private:
     ::XEvent event;
     while (x.XPending(display_) > 0) {
       x.XNextEvent(display_, &event);
+      if (overtaken(event)) continue;
       handleEvent(event);
       if (!session->open) return false; // whatever it was closed the window
     }
     return isOpen();
+  }
+
+  /** Whether the next event is the same mouse further on. X keeps every move,
+   *  up to a thousand a second, where Windows and macOS keep the newest: with
+   *  the window painted after each, a knob ran on for as long as the painting
+   *  took after the hand had stopped. Only neighbours, so nothing changes
+   *  places with a press or a release; and only looked at, so an event loop
+   *  run by a handler finds the queue as it is. */
+  bool overtaken(const ::XEvent& event) const {
+    const x11::XlibApi& x = x11::xlib();
+    if (event.type != MotionNotify || x.XPending(display_) <= 0) return false;
+    ::XEvent next;
+    x.XPeekEvent(display_, &next);
+    return next.type == MotionNotify && next.xmotion.window == event.xmotion.window &&
+           next.xmotion.state == event.xmotion.state;
   }
 
   void afterEvents(const std::shared_ptr<WindowSession>& session) {
@@ -2087,6 +2105,13 @@ private:
     if (has == window_) x.XSetInputFocus(display_, to ? to : PointerRoot, RevertToParent, CurrentTime);
   }
 
+  /** A press beside a menu that has the mouse, which either button closes. */
+  bool outsideMenu(const ::XButtonEvent& press) const {
+    if (!isPopup_ || !grabsMouse_) return false;
+    const Rect bounds = content_ ? content_->bounds() : Rect();
+    return !bounds.contains(pointOf(press.x, press.y));
+  }
+
   void handleEvent(const ::XEvent& event) {
     // The input method sees EVERY event first -- its own protocol messages
     // arrive on this connection too -- and an event it filters is its own.
@@ -2140,6 +2165,10 @@ private:
         if (b.button == Button3) {
           // The right button. No grab and no drag state -- see
           // Component::contextMenu for why it is a separate path.
+          if (outsideMenu(b)) {
+            if (const std::function<void()> dismissed = onDismissedOutside) dismissed();
+            return;
+          }
           router.mouseDown(pointOf(b.x, b.y), 1, shiftHeld(b.state), ctrlHeld(b.state),
                              altHeld(b.state), /*rightButton=*/true);
           settled(this, session);
@@ -2148,20 +2177,19 @@ private:
         if (b.button != Button1) return;
         // With the grab held, a press ANYWHERE arrives here in this window's
         // coordinates -- outside means negative or past the edge.
-        if (isPopup_ && grabsMouse_) {
-          const Rect bounds = content_ ? content_->bounds() : Rect();
-          if (!bounds.contains(pointOf(b.x, b.y))) {
-            if (const std::function<void()> dismissed = onDismissedOutside) dismissed();
-            return;
-          }
+        if (outsideMenu(b)) {
+          if (const std::function<void()> dismissed = onDismissedOutside) dismissed();
+          return;
         }
         // X has no double-click: the server reports two presses and every
         // toolkit decides for itself. 400 ms and 4 pixels are what GTK and Qt
         // both use, and a knob that would not reset to its default on a double
         // click is a control users quietly stop trusting.
-        const bool isDouble = lastClickTime_ != 0 && b.time > lastClickTime_ &&
-                              (b.time - lastClickTime_) <= 400 &&
-                              std::abs(b.x - lastClickX_) <= 4 && std::abs(b.y - lastClickY_) <= 4;
+        // Counted on past two: a third is a whole line.
+        const bool isAgain = lastClickTime_ != 0 && b.time > lastClickTime_ &&
+                             (b.time - lastClickTime_) <= 400 &&
+                             std::abs(b.x - lastClickX_) <= 4 && std::abs(b.y - lastClickY_) <= 4;
+        clicks_ = isAgain ? clicks_ + 1 : 1;
         lastClickTime_ = b.time;
         lastClickX_ = b.x;
         lastClickY_ = b.y;
@@ -2170,7 +2198,7 @@ private:
         // No explicit grab. X gives the pressed window an implicit passive
         // grab until the button is released, so a drag that leaves the window
         // still arrives -- which is exactly what SetCapture buys on Windows.
-        router.mouseDown(pointOf(b.x, b.y), isDouble ? 2 : 1, shiftHeld(b.state),
+        router.mouseDown(pointOf(b.x, b.y), clicks_, shiftHeld(b.state),
                            ctrlHeld(b.state), altHeld(b.state));
         settled(this, session);
         return;
@@ -2921,6 +2949,7 @@ private:
   ::Time dragOutTime_ = 0; // of the press or move it would go on from
   ::Time lastClickTime_ = 0;
   int lastClickX_ = 0, lastClickY_ = 0;
+  int clicks_ = 0; // in a row
 
   // The input method. See the header comment and syncInputMethod().
   long baseEventMask_ = 0;

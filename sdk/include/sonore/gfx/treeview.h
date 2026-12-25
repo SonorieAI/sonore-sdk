@@ -325,7 +325,7 @@ public:
     // deleted the VIEW as well -- a picker that closes on a choice -- and
     // then nothing here is left to ask.
     if (alive.deleted || selected_ != node) return;
-    if (e.clickCount >= 2) {
+    if (e.clickCount == 2) { // not a third, which would close it again
       // A double click on a folder opens it; on a leaf it chooses it. The same
       // gesture meaning "go in" either way.
       if (node->mightHaveChildren) setOpen(node, !node->isOpen);

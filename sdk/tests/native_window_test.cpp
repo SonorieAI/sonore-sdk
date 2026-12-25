@@ -1156,6 +1156,31 @@ static void testUiaActions() {
   DestroyWindow(hostWindow);
 }
 
+/** A press, and what Windows sends for the next one, and for a third. */
+static void testClicksInARow() {
+  std::printf("\n-- clicks in a row --\n");
+  struct Counter : Component {
+    std::vector<int> clicks;
+    void mouseDown(const MouseEvent& e) override { clicks.push_back(e.clickCount); }
+  } page;
+  page.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
+  NativeWindow window;
+  check(window.open(nullptr, page, 200, 80), "a window opens");
+  if (!window.isOpen()) return;
+  HWND hwnd = (HWND) window.handle();
+  const auto click = [&](UINT message, int x) {
+    SendMessageW(hwnd, message, MK_LBUTTON, at(x, 20));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, at(x, 20));
+  };
+  click(WM_LBUTTONDOWN, 20);
+  click(WM_LBUTTONDBLCLK, 20);
+  click(WM_LBUTTONDOWN, 20);
+  check(page.clicks == std::vector<int>({1, 2, 3}), "the third is a third, though Windows sends it as a first");
+  click(WM_LBUTTONDOWN, 120);
+  check(page.clicks.back() == 1, "and one somewhere else is a first");
+  window.close();
+}
+
 int main() {
   // UNBUFFERED, deliberately. This test drives a real window through real
   // messages, and when it crashes it crashes inside the OS message loop --
@@ -1163,6 +1188,7 @@ int main() {
   // far it got. Costs nothing; the alternative is a segfault with no output.
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── native window (Win32) ──\n");
+  testClicksInARow();
 
   Component page;
   Slider knob(Slider::Style::Rotary);

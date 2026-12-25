@@ -287,7 +287,7 @@ public:
     if (row < 0) return;
     setSelectedRow(row);
     // Counted again: being told of the selection may have changed the table.
-    if (e.clickCount >= 2 && onRowChosen && row < numRows_) onRowChosen(row);
+    if (e.clickCount == 2 && onRowChosen && row < numRows_) onRowChosen(row);
   }
 
   /** Resizes the grabbed column, no narrower than its minWidth. */

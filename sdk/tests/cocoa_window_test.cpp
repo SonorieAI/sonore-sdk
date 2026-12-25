@@ -58,7 +58,7 @@ static Rect2 rectOf(id target, const char* selector) {
 /** Green in its top left corner, red above the middle, blue below it. */
 struct Flag : Component {
   Point down{-1.0f, -1.0f};
-  int downs = 0, menus = 0, keys = 0, drops = 0;
+  int downs = 0, menus = 0, keys = 0, drops = 0, clicks = 0;
   KeyPress lastKey;
   bool takesKeys = true, ctrl = false;
   std::vector<std::string> files;
@@ -75,6 +75,7 @@ struct Flag : Component {
   }
   void mouseDown(const MouseEvent& e) override {
     ++downs;
+    clicks = e.clickCount;
     down = e.position;
     ctrl = e.ctrlDown;
     if (onDown) onDown();
@@ -108,15 +109,15 @@ struct Host {
     reinterpret_cast<void (*)(id, SEL, cocoa::CGSize2)>(objc_msgSend)(
         window, sel("setContentSize:"), cocoa::CGSize2{w, h});
   }
-  id mouse(unsigned long type, double x, double y, unsigned long flags = 0) const {
+  id mouse(unsigned long type, double x, double y, unsigned long flags = 0, long clicks = 1) const {
     using Make = id (*)(id, SEL, unsigned long, Point2, unsigned long, double, long, id, long, long,
                         float);
     return reinterpret_cast<Make>(objc_msgSend)(
         cls("NSEvent"),
         sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:"
             "clickCount:pressure:"),
-        type, Point2{x, y}, flags, 0.0, msg<long>(window, sel("windowNumber")), nullptr, 0l, 1l,
-        1.0f);
+        type, Point2{x, y}, flags, 0.0, msg<long>(window, sel("windowNumber")), nullptr, 0l,
+        clicks, 1.0f);
   }
   id key(const char* characters, const char* plain, unsigned long flags = 0,
          unsigned short code = 0) const {
@@ -220,6 +221,9 @@ static void testMouse() {
   check(flag.menus == 1 && flag.downs == 1, "the right button asks for a menu");
   msg<void>(view, sel("mouseDown:"), host.mouse(1, 30.0, 190.0, 1ul << 18));
   check(flag.menus == 2 && flag.downs == 1, "and so does Control and a click");
+  msg<void>(view, sel("mouseDown:"), host.mouse(1, 30.0, 190.0, 0, 3));
+  check(flag.downs == 2 && flag.clicks == 3, "the third click in a row is a third");
+  msg<void>(view, sel("mouseUp:"), host.mouse(2, 30.0, 190.0));
 
   // The pointer goes to the host and comes back, and the host has its own.
   flag.setCursor(MouseCursor::Pointing);
