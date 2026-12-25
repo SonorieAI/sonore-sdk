@@ -129,7 +129,7 @@ struct SonoreDsp {
   // CHANGED meaning is read by the version that wrote it.
   void saveState(sonore::StateBag& bag) const {
     bag.setInt("stateVersion", 2);
-    bag.setString("curvePath", curvePath);
+    bag.setFile("curvePath", curvePath);
   }
   void loadState(const sonore::StateBag& bag) {
     const int64_t version = bag.getInt("stateVersion", 1);
@@ -173,6 +173,11 @@ What a later version of the plugin can rely on when it opens an older session:
   above, for the day a key has to change meaning.
 - **The SDK's own blob** is versioned too, and a blob written by a NEWER build
   is refused rather than half-read.
+
+A path goes in with `setFile()` and comes out with `getString()`. The bag then
+knows it for a file, and an LV2 host keeps the file itself with a session or a
+preset: `loadState` gets the path it has there, on another machine too. A
+session saved with `setString()` still opens.
 
 `sonore::StateBag::has()` tells a key that was saved empty from one that was
 never saved.

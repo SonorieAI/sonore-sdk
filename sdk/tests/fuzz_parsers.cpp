@@ -354,6 +354,8 @@ std::vector<uint8_t> seedBag() {
   b.setDouble("gain", 0.5);
   const uint8_t bytes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
   b.setBytes("ir", bytes, sizeof(bytes));
+  b.setFile("impulse", "/d/e.wav");
+  b.setFile("curve", "");
   std::vector<uint8_t> out;
   b.serialise(out);
   return out;

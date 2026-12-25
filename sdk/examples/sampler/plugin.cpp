@@ -359,11 +359,11 @@ struct SonoreDsp {
    *  view -- never `playing`, which belongs to the other thread. */
   void saveState(sonore::StateBag& bag) const {
     if (latest->path.empty() && !missingPath.empty()) {
-      bag.setString("samplePath", missingPath);
+      bag.setFile("samplePath", missingPath);
       bag.setInt("rootNote", missingRoot);
       return;
     }
-    bag.setString("samplePath", latest->path);
+    bag.setFile("samplePath", latest->path);
     bag.setInt("rootNote", latest->data.rootNote);
   }
   void loadState(const sonore::StateBag& bag) {

@@ -69,6 +69,9 @@ public:
     return std::string((const char*) e.value.data(), e.value.size());
   }
 
+  /** Whether setFile() stored it. */
+  bool isFile(size_t index) const { return index < entries_.size() && entries_[index].file; }
+
   /** Whether the value is text at all. setBytes() takes arbitrary data -- a
    *  wavetable, an impulse response -- and handing that to a UI as if it were
    *  a string produces a screenful of rubbish at best. A caller showing the
@@ -119,6 +122,23 @@ public:
     setBytes(key, (const uint8_t*) value.data(), value.size());
   }
 
+  /** Store the UTF-8 path of a file or folder the plugin uses, marked as one:
+   *  an LV2 host then carries what it names along with a saved session or
+   *  preset, and loadState() gets the path it has there. Read it with
+   *  getString(). Setting the key any other way takes the mark off. */
+  void setFile(const char* key, const std::string& path) {
+    setString(key, path);
+    if (Entry* entry = find(key)) entry->file = true;
+  }
+
+  /** Store `key` as `from` has it, its mark too. Nothing if it has none. */
+  void copyEntry(const char* key, const StateBag& from) {
+    const Entry* source = from.findConst(key);
+    if (!source || &from == this) return;
+    setBytes(key, source->value.data(), source->value.size());
+    if (source->file) find(key)->file = true;
+  }
+
   /** Store `size` bytes from `data` under `key` -- a wavetable, an impulse
    *  response, anything; nothing is interpreted. `data` may be null only when
    *  `size` is 0. */
@@ -127,6 +147,7 @@ public:
     Entry* existing = find(key);
     if (existing) {
       existing->value.assign(data, data + size);
+      existing->file = false;
       return;
     }
     Entry entry;
@@ -210,15 +231,26 @@ public:
 
   /** Append to a byte stream: count, then key/value pairs with explicit
    *  lengths. Lengths rather than terminators, so a value may contain a null
-   *  and a binary blob needs no escaping. */
-  void serialise(std::vector<uint8_t>& out) const {
-    writeU32(out, (uint32_t) entries_.size());
+   *  and a binary blob needs no escaping. Which of them are files goes in one
+   *  more pair at the end, "@files", in a bag that has any: a build from before
+   *  setFile() reads it as a key it never asks for. Not with `marks` false,
+   *  which is for comparing what two bags hold. */
+  void serialise(std::vector<uint8_t>& out, bool marks = true) const {
+    std::vector<uint8_t> files;
+    for (size_t i = 0; marks && i < entries_.size(); ++i)
+      if (entries_[i].file) writeU32(files, (uint32_t) i);
+    writeU32(out, (uint32_t) (entries_.size() + (files.empty() ? 0 : 1)));
     for (const Entry& entry : entries_) {
       writeU32(out, (uint32_t) entry.key.size());
       out.insert(out.end(), entry.key.begin(), entry.key.end());
       writeU32(out, (uint32_t) entry.value.size());
       out.insert(out.end(), entry.value.begin(), entry.value.end());
     }
+    if (files.empty()) return;
+    writeU32(out, (uint32_t) std::strlen(kFilesKey));
+    out.insert(out.end(), kFilesKey, kFilesKey + std::strlen(kFilesKey));
+    writeU32(out, (uint32_t) files.size());
+    out.insert(out.end(), files.begin(), files.end());
   }
 
   /** Read back. Returns false on anything malformed rather than producing a
@@ -252,6 +284,7 @@ public:
       pos += valueLength;
       parsed.push_back(std::move(entry));
     }
+    takeMarks(parsed);
     std::vector<uint32_t> slots;
     index(parsed, slots);
     entries_.swap(parsed);
@@ -268,7 +301,27 @@ private:
   struct Entry {
     std::string key;            ///< never empty
     std::vector<uint8_t> value; ///< the bytes as stored
+    bool file = false;          ///< setFile() stored it
   };
+
+  static constexpr const char* kFilesKey = "@files";
+
+  /** The last pair, if it is what serialise() put there: which entries before
+   *  it are files, in order. Anything else under that key is an entry. */
+  static void takeMarks(std::vector<Entry>& entries) {
+    if (entries.empty() || entries.back().key != kFilesKey) return;
+    const std::vector<uint8_t>& marks = entries.back().value;
+    if (marks.empty() || marks.size() % 4 != 0) return;
+    const auto each = [&](auto&& take) {
+      uint32_t least = 0, at = 0;
+      for (size_t pos = 0; readU32(marks.data(), marks.size(), pos, &at); least = at + 1)
+        if (at < least || at >= entries.size() - 1 || !take(at)) return false;
+      return true;
+    };
+    if (!each([](uint32_t) { return true; })) return;
+    each([&](uint32_t at) { return entries[at].file = true; });
+    entries.pop_back();
+  }
 
   Entry* find(const char* key) { return const_cast<Entry*>(findConst(key)); }
   const Entry* findConst(const char* key) const {

@@ -966,6 +966,11 @@ const MAP = [
    "programs. A kit loaded later is told to the host. " +
    "tests/note_names_test.cpp",
    "HasNoteNames"],
+  ["client", "files kept with a session (LV2 state:mapPath)",
+   "state_bag.h: StateBag::setFile() marks a path as a file, and " +
+   "lv2_wrapper.h has the host map it, on saving and on opening. " +
+   "tests/lv2_state_files_test.cpp",
+   "void setFile"],
   ["client", "clap.param-indication",
    "param_indication.h, clap_wrapper.h: a hardware mapping or automation the " +
    "host marks on a parameter, as a dot on its control in a native editor " +

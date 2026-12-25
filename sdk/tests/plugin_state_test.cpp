@@ -683,6 +683,43 @@ void testStateBagLarge() {
   }
   check(first, "of two values under one key in a blob, the first is read");
 
+  // Which entries are files.
+  StateBag plain, files;
+  plain.setString("a", "1");
+  plain.setString("path", "/x.wav");
+  plain.setString("b", "2");
+  files.setString("a", "1");
+  files.setFile("path", "/x.wav");
+  files.setString("b", "2");
+  std::vector<uint8_t> plainBytes, fileBytes, unmarked;
+  plain.serialise(plainBytes);
+  files.serialise(fileBytes);
+  files.serialise(unmarked, false);
+  StateBag opened;
+  check(opened.deserialise(fileBytes.data(), fileBytes.size()) && opened.size() == 3 && !opened.isFile(0) &&
+            opened.isFile(1) && !opened.isFile(2) && opened.getString("path") == "/x.wav" && !opened.has("@files"),
+        "a file is still marked as one when the bag is read back");
+  check(unmarked == plainBytes && fileBytes.size() > plainBytes.size(),
+        "a bag with no file is written as it always was");
+  StateBag carried;
+  carried.copyEntry("path", opened);
+  carried.copyEntry("a", opened);
+  carried.copyEntry("none", opened);
+  check(carried.size() == 2 && carried.isFile(0) && !carried.isFile(1), "an entry copied takes its mark along");
+  opened.setString("path", "words");
+  check(!opened.isFile(1), "...and loses it when it is set to something else");
+  bool kept4 = true;
+  for (const std::vector<uint8_t>& marks : {std::vector<uint8_t>{1, 0, 0}, std::vector<uint8_t>{9, 0, 0, 0},
+                                            std::vector<uint8_t>{1, 0, 0, 0, 1, 0, 0, 0}, std::vector<uint8_t>{}}) {
+    StateBag own = plain;
+    own.setBytes("@files", marks.data(), marks.size());
+    std::vector<uint8_t> bytes;
+    own.serialise(bytes);
+    StateBag read;
+    kept4 = kept4 && read.deserialise(bytes.data(), bytes.size()) && read.size() == 4 && !read.isFile(1);
+  }
+  check(kept4, "marks that make no sense are an entry like any other");
+
   // A count with nothing behind it is refused before anything is made for it.
   const uint8_t liar[] = {0xff, 0xff, 0xff, 0x7f, 1, 0, 0, 0, 'a', 0, 0, 0, 0};
   StateBag kept;

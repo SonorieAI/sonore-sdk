@@ -40,6 +40,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <vector>
 #include <chrono>
 #include <cstdlib>
@@ -2746,15 +2747,20 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
  * `put` and `get` move bytes and return how many they moved; zero means the
  * stream is finished. Everything else about the format lives here, once.
  * `scope` Preset leaves out what is the session's: see kNoEditorSize.
+ *
+ * For a format that has the host carry files, LV2: `saved` is given the bag
+ * that was written, and `onBag` may change one read before the DSP has it.
  */
 template <typename Put>
-inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session) {
+inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session,
+                          StateBag* saved = nullptr) {
   float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = settingOf(*inst, i);
   StateBag bag;
   saveDspState(inst->dsp, bag);
   std::vector<uint8_t> bagBytes;
   bag.serialise(bagBytes);
+  if (saved) *saved = bag;
   const bool session = scope == StateScope::Session;
   return writeStateFields(put, values, (uint8_t) (session && inst->bypass.engaged ? 1 : 0),
                           inst->selectedPreset.load(std::memory_order_relaxed),
@@ -2766,7 +2772,8 @@ inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = St
 inline uint64_t presetSoundHash(const Instance* inst, int numParams = SONORE_NUM_PARAMS);
 
 template <typename Get>
-inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session) {
+inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
+                          const std::function<void(StateBag&)>& onBag = nullptr) {
   // A stream is allowed to return short reads, and treating one as EOF is how
   // half a session silently disappears.
   auto readExactly = [&](void* dst, size_t size) {
@@ -2947,6 +2954,7 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     inst->guiHeight = guiHeight;
   }
   if (h.version >= 3 && HasStateBag<SonoreDsp>::value) {
+    if (haveBag && onBag) onBag(bag);
     if (haveBag) loadDspState(inst->dsp, bag);
     inst->uiStateDirty = true; // an open editor is now showing the wrong session
   } else if (HasStateBag<SonoreDsp>::value) {
@@ -3077,7 +3085,7 @@ inline uint64_t presetSoundHash(const Instance* inst, int numParams) {
   StateBag bag;
   saveDspState(inst->dsp, bag);
   std::vector<uint8_t> bytes;
-  bag.serialise(bytes);
+  bag.serialise(bytes, /*marks=*/false); // what it was before a build that marks them
   mix(bytes.data(), bytes.size());
   return h;
 }

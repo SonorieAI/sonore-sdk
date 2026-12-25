@@ -1108,8 +1108,7 @@ public:
     for (size_t i = 0; i < state.size(); ++i) {
       const std::string& key = state.keyAt(i);
       if (isReservedKey(key)) continue;
-      const std::vector<uint8_t>* bytes = state.getBytes(key.c_str());
-      if (bytes) out.setBytes(key.c_str(), bytes->data(), bytes->size());
+      out.copyEntry(key.c_str(), state);
     }
     return out;
   }
@@ -1243,8 +1242,7 @@ private:
     for (size_t i = 0; i < bag.size(); ++i) {
       const std::string& key = bag.keyAt(i);
       if (isReservedKey(key)) continue;
-      const std::vector<uint8_t>* bytes = bag.getBytes(key.c_str());
-      if (bytes) own.setBytes(key.c_str(), bytes->data(), bytes->size());
+      own.copyEntry(key.c_str(), bag);
     }
     std::vector<uint8_t> out;
     own.serialise(out);
@@ -1326,8 +1324,7 @@ private:
       for (size_t i = 0; i < bag.size(); ++i) {
         const std::string& key = bag.keyAt(i);
         if (isReservedKey(key)) continue;
-        const std::vector<uint8_t>* bytes = bag.getBytes(key.c_str());
-        if (bytes) state.setBytes(key.c_str(), bytes->data(), bytes->size());
+        state.copyEntry(key.c_str(), bag);
       }
       return true;
     }
@@ -1382,8 +1379,7 @@ private:
     for (size_t i = 0; i < bag.size(); ++i) {
       const std::string& key = bag.keyAt(i);
       if (isReservedKey(key)) continue;
-      const std::vector<uint8_t>* bytes = bag.getBytes(key.c_str());
-      if (bytes) state.setBytes(key.c_str(), bytes->data(), bytes->size());
+      state.copyEntry(key.c_str(), bag);
     }
   }
 

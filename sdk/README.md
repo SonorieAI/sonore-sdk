@@ -358,7 +358,7 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render; `INT_MAX` for one that never ends |
 | `float gainReduction() const` | the page's `sonore.gr` / `onGR(cb)` shows it, in positive dB: forward a dynamics class's own (`return comp.gainReduction();`) and a gain-reduction meter has something to read |
 | `void reset()` | a host's "start over" calls it instead of `prepare()` (see below) |
-| `void saveState(sonore::StateBag&) const` / `void loadState(const sonore::StateBag&)` | extra state (a file path, a learned value) is saved with the session; include `<sonore/state_bag.h>` before the struct |
+| `void saveState(sonore::StateBag&) const` / `void loadState(const sonore::StateBag&)` | extra state (a learned value; a file path, through `setFile()`) is saved with the session; include `<sonore/state_bag.h>` before the struct |
 | `bool consumeStateDirty()` | the host is told the extra state changed, so it offers to save |
 | `void loadFile(const char* purpose, const char* path)` | the page's file picker (`sonore.chooseFile(purpose)`) delivers a path |
 | `void setHostInfo(const sonore::HostInfo&)` / `void setTrackInfo(const sonore::TrackInfo&)` | which host, which track (name, colour) |

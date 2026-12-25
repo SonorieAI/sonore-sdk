@@ -285,6 +285,9 @@ struct Plugin {
   LV2_URID uridMidiEvent = 0;
   LV2_URID uridStateBlob = 0;
   LV2_URID uridAtomChunk = 0;
+  LV2_URID uridAtomPath = 0;
+  /** The host's, for the keys of the files in a state. Not for run(). */
+  LV2_URID_Map* map = nullptr;
 };
 
 inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const char*,
@@ -319,6 +322,8 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
   self->sampleRate = sampleRate;
   self->uridMidiEvent = map->map(map->handle, LV2_MIDI__MidiEvent);
   self->uridAtomSequence = map->map(map->handle, LV2_ATOM__Sequence);
+  self->map = map;
+  self->uridAtomPath = map->map(map->handle, LV2_ATOM__Path);
   self->uridAtomChunk = map->map(map->handle, LV2_ATOM__Chunk);
   self->uridStateBlob = map->map(map->handle, "urn:sonorie:state:blob");
   self->uridStateRequest = map->map(map->handle, "urn:sonorie:ui:stateRequest");
@@ -1197,9 +1202,50 @@ inline void cleanup(LV2_Handle handle) {
 
 // ── State: the same versioned SNRS blob as every other format ────────────────
 
+namespace statedetail {
+/** state:mapPath and state:freePath, as save() and restore() are given them. */
+struct PathMapping {
+  const LV2_State_Map_Path* mapPath = nullptr;
+  const LV2_State_Free_Path* freePath = nullptr;
+
+  explicit PathMapping(const LV2_Feature* const* features) {
+    for (; features && *features; ++features) {
+      if (std::strcmp((*features)->URI, LV2_STATE__mapPath) == 0)
+        mapPath = (const LV2_State_Map_Path*) (*features)->data;
+      else if (std::strcmp((*features)->URI, LV2_STATE__freePath) == 0)
+        freePath = (const LV2_State_Free_Path*) (*features)->data;
+    }
+  }
+
+  /** What the host made of a path, and the host's copy given back. */
+  std::string take(char* path) const {
+    std::string text = path ? path : "";
+    if (path && freePath && freePath->free_path) freePath->free_path(freePath->handle, path);
+#if !defined(_WIN32)
+    else std::free(path); // a host from before freePath meant it to be freed so
+#endif
+    return text;
+  }
+};
+
+/** The key of a state's `index`th file. */
+inline LV2_URID stateFileKey(const Plugin* self, size_t index) {
+  return self->map->map(self->map->handle, ("urn:sonorie:state:file:" + std::to_string(index)).c_str());
+}
+
+/** Is anything there? A host asked to map a file that is not may try to copy it. */
+inline bool pathExists(const std::string& path) {
+  if (std::FILE* f = pathio::open(path.c_str(), "rb")) {
+    std::fclose(f);
+    return true;
+  }
+  return pathio::isDirectoryAt(path.c_str());
+}
+} // namespace statedetail
+
 inline LV2_State_Status stateSave(LV2_Handle handle, LV2_State_Store_Function store,
                                   LV2_State_Handle host, uint32_t,
-                                  const LV2_Feature* const*) {
+                                  const LV2_Feature* const* features) {
   auto* self = (Plugin*) handle;
   // Not while the worker is loading a file into the DSP being saved.
   std::lock_guard<std::mutex> turn(self->mainThread);
@@ -1213,26 +1259,45 @@ inline LV2_State_Status stateSave(LV2_Handle handle, LV2_State_Store_Function st
   // rather than a stream, so the put callback appends to a buffer and we hand
   // the whole thing to store() below.
   std::vector<uint8_t> blob;
+  StateBag bag;
   const bool ok = clapwrap::saveStateBody(&self->shared,
                                           [&blob](const void* data, size_t size) -> size_t {
                                             const auto* p = (const uint8_t*) data;
                                             blob.insert(blob.end(), p, p + size);
                                             return size;
-                                          });
+                                          },
+                                          clapwrap::StateScope::Session, &bag);
   if (!ok || blob.empty()) return LV2_STATE_ERR_UNKNOWN;
+
+  // The files in it once more, each a property of its own holding what the host
+  // calls it, and so has it keep the file with the session. The blob keeps the
+  // path as it is here, for a host that maps none and a build that knew of none.
+  const statedetail::PathMapping paths(features);
+  if (paths.mapPath && paths.mapPath->abstract_path) {
+    size_t files = 0;
+    for (size_t i = 0; i < bag.size(); ++i) {
+      if (!bag.isFile(i)) continue;
+      const size_t file = files++;
+      const std::string path = bag.valueAt(i);
+      if (path.empty() || !statedetail::pathExists(path)) continue;
+      const std::string kept = paths.take(paths.mapPath->abstract_path(paths.mapPath->handle, path.c_str()));
+      if (!kept.empty())
+        store(host, statedetail::stateFileKey(self, file), kept.c_str(), kept.size() + 1, self->uridAtomPath,
+              LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
+    }
+  }
   // POD, not PORTABLE. state.h's portable values "MUST NOT depend on ...
   // endianness or alignment" and "MUST NOT contain filenames"; this is a
   // native struct dump, and the DSP's bag in it may carry an absolute path
   // (the sampler's sample). Declared portable, a host may move it between
-  // machines as if it were neither. Mapping such paths through state:mapPath
-  // needs the bag to know which entries ARE paths, which it does not yet.
+  // machines as if it were neither.
   return store(host, self->uridStateBlob, blob.data(), blob.size(), self->uridAtomChunk,
                LV2_STATE_IS_POD);
 }
 
 inline LV2_State_Status stateRestore(LV2_Handle handle, LV2_State_Retrieve_Function retrieve,
                                      LV2_State_Handle host, uint32_t,
-                                     const LV2_Feature* const*) {
+                                     const LV2_Feature* const* features) {
   auto* self = (Plugin*) handle;
   std::lock_guard<std::mutex> turn(self->mainThread);
   size_t size = 0;
@@ -1254,6 +1319,23 @@ inline LV2_State_Status stateRestore(LV2_Handle handle, LV2_State_Retrieve_Funct
         if (n) std::memcpy(dst, blob + offset, n);
         offset += n;
         return n;
+      },
+      clapwrap::StateScope::Session,
+      [&](StateBag& bag) {
+        // Where the host has each file now, which may be another machine.
+        const statedetail::PathMapping paths(features);
+        if (!paths.mapPath || !paths.mapPath->absolute_path) return;
+        size_t files = 0;
+        for (size_t i = 0; i < bag.size(); ++i) {
+          if (!bag.isFile(i)) continue;
+          size_t length = 0;
+          uint32_t kind = 0, how = 0;
+          const auto* kept = (const char*) retrieve(host, statedetail::stateFileKey(self, files++), &length, &kind, &how);
+          if (!kept || length == 0 || kind != self->uridAtomPath) continue;
+          const std::string named(kept, strnlen(kept, length));
+          const std::string path = paths.take(paths.mapPath->absolute_path(paths.mapPath->handle, named.c_str()));
+          if (!path.empty()) bag.setFile(std::string(bag.keyAt(i)).c_str(), path);
+        }
       });
   // The interface, if one is open, is now showing the previous session.
   refreshUiState(self);

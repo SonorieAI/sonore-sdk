@@ -1865,6 +1865,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(lv2_shared_buffers_test PRIVATE sonore_sdk)
   target_include_directories(lv2_shared_buffers_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
   add_test(NAME lv2_shared_buffers COMMAND lv2_shared_buffers_test)
+  # A session opened where the sample's folder is not.
+  add_executable(lv2_state_files_test tests/lv2_state_files_test.cpp)
+  target_link_libraries(lv2_state_files_test PRIVATE sonore_sdk)
+  target_include_directories(lv2_state_files_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME lv2_state_files COMMAND lv2_state_files_test)
   add_test(NAME lv2_midi_effect COMMAND lv2_host_test
            "$<TARGET_FILE_DIR:SonoreMidiGateLV2>/SonoreMidiGateLV2.lv2" --expect-midi-in)
 

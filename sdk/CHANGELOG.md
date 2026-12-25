@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- `StateBag::setFile(key, path)` stores a path as the file it names, and an LV2 host then keeps the file with a session or a preset (`state:mapPath`): opened on another machine, or after the folder was moved, the plugin is given the path it has there. The sampler example uses it. In the other formats, and in a session saved with `setString()`, a path stays what it was.
 - A CLAP host's marks on a knob, mapped to hardware or automated, show in the editor (CLAP's param-indication): a dot in the host's colour on every control of a native one, through `EditorHost::indication` and `Widget::setMark()`, and `sonore.onIndication(cb)` with each parameter's `indication` for a page.
 - `std::string noteName(int key) const` on a DSP names its keys, a drum kit's say, beside the host's piano roll: CLAP's note-name, and the pitch names of a VST3's factory programs. A kit loaded later is told to the host.
 - CLAP's state-context: a preset the host keeps brings its sound, and leaves the track's bypass and the window's size as they are.
