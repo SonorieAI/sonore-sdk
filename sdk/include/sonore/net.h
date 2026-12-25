@@ -91,6 +91,7 @@
 
 #include "apple_platform.h"
 #include "file_types.h"
+#include "path_io.h"
 #include "streams.h"
 
 #if defined(_WIN32)
@@ -3028,11 +3029,23 @@ private:
     // and then said nothing held the caller for a minute and a half.
     unsigned long responseTimeout = (unsigned long) t;
     api.setOption(request_, kWinHttpOptionReceiveResponseTimeout, &responseTimeout, sizeof(responseTimeout));
-    std::string lines;
-    for (const auto& h : r.headers) lines += h.first + ": " + h.second + "\r\n";
-    if (!lines.empty()) {
-      const std::wstring w = pathio::widen(lines.c_str());
-      api.addRequestHeaders(request_, w.c_str(), (unsigned long) -1, kWinHttpAddReqAdd | kWinHttpAddReqReplace);
+    // WinHTTP writes a header in the system's code page, and is given it from
+    // there: what is sent is then what was given, as it is elsewhere. What it
+    // cannot write is refused, with everything else in the call, and nobody
+    // looked: a request went out without its Authorization for a name in
+    // Japanese beside it.
+    for (const auto& h : r.headers) {
+      const std::string text = h.first + ": " + h.second;
+      std::wstring line(text.size(), L'\0'); // as many characters as bytes, or fewer
+      line.resize((size_t) MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, text.data(), (int) text.size(), &line[0],
+                                               (int) line.size()));
+      if (line.empty()) // bytes that are nothing there; most are refused below
+        for (const char c : text) line += (wchar_t) (unsigned char) c;
+      if (!api.addRequestHeaders(request_, line.c_str(), (unsigned long) -1,
+                                 kWinHttpAddReqAdd | kWinHttpAddReqReplace)) {
+        refusedHeader_ = h.first;
+        return false;
+      }
     }
     return true;
   }
@@ -3054,6 +3067,10 @@ private:
         return false;
       }
     }
+    if (!refusedHeader_.empty()) {
+      error = "the request header " + refusedHeader_ + " was refused";
+      return false;
+    }
     char buffer[96];
     switch (code) {
     case kErrorWinHttpTimeout: error = "timed out"; break;
@@ -3068,6 +3085,7 @@ private:
     return false;
   }
 
+  std::string refusedHeader_; // by WinHTTP, which is why there is no request
   std::mutex mutex_;
   bool cancelled_ = false;
   HInternet session_ = nullptr;
@@ -3088,7 +3106,14 @@ inline Ret nsMsg(id target, SEL selector, Args... args) {
 inline id nsClass(const char* name) { return (id) objc_getClass(name); }
 inline SEL nsSel(const char* name) { return sel_registerName(name); }
 inline id nsStr(const std::string& s) {
-  return nsMsg<id>(nsClass("NSString"), nsSel("stringWithUTF8String:"), s.c_str());
+  return nsMsg<id>(nsClass("NSString"), nsSel("stringWithUTF8String:"),
+                   pathio::wellFormedUtf8(s).c_str()); // nil for the rest, and NSURL throws at nil
+}
+/** A character for each byte, for a header: what is sent is what was given. */
+inline id nsBytes(const std::string& s) {
+  id made = nsMsg<id>(nsMsg<id>(nsClass("NSString"), nsSel("alloc")), nsSel("initWithBytes:length:encoding:"),
+                      (const void*) s.data(), (unsigned long) s.size(), 5ul /*NSISOLatin1StringEncoding*/);
+  return made ? nsMsg<id>(made, nsSel("autorelease")) : nullptr;
 }
 inline std::string fromNs(id str) {
   if (!str) return std::string();
@@ -3245,7 +3270,7 @@ public:
     nsMsg<void>(request, nsSel("setHTTPMethod:"), nsStr(r.method));
     nsMsg<void>(request, nsSel("setTimeoutInterval:"), seconds);
     for (const auto& h : r.headers)
-      nsMsg<void>(request, nsSel("setValue:forHTTPHeaderField:"), nsStr(h.second), nsStr(h.first));
+      nsMsg<void>(request, nsSel("setValue:forHTTPHeaderField:"), nsBytes(h.second), nsBytes(h.first));
     if (r.body && !r.body->empty()) {
       id data = nsMsg<id>(nsClass("NSData"), nsSel("dataWithBytes:length:"), (const void*) r.body->data(),
                           (unsigned long) r.body->size());

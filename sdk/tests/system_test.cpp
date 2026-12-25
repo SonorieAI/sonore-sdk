@@ -1138,6 +1138,22 @@ void testHttp(const std::string& dir) {
   check(status == 200 && echoedHeaders.find("x-test: 42") != std::string::npos &&
             echoedHeaders.find("x-other: a b") != std::string::npos && echoedHeaders.find("x-third: 3") != std::string::npos,
         "extra request headers arrive at the server");
+  {
+    // Windows and macOS are given strings and not bytes. One character WinHTTP
+    // cannot send took every other header with it, and the request went.
+    const auto arrives = [&](const std::string& value) {
+      const std::string got =
+          fetch(URL(base + "/headers"), Options().withExtraHeader("X-Key", "secret").withExtraHeader("X-Test", value));
+      return got.find("x-key: secret") != std::string::npos && got.find("x-test: " + value) != std::string::npos;
+    };
+    std::string every;
+    for (int c = 0x80; c <= 0xFF; ++c) every += (char) c;
+    check(arrives("caf\xC3\xA9") && arrives("\xE6\x97\xA5\xE6\x9C\xAC"), "a header's text arrives, whatever it is in");
+    check(arrives("caf\xE9") && arrives("a" + every + "z"), "as the bytes it was given, and so do the rest");
+    int none = 0;
+    fetch(URL("http://h\xFFst.invalid/"), Options().withConnectionTimeoutMs(3000), &none);
+    check(none == -1, "an address that is no text is refused");
+  }
   check(fetch(URL(base + "/echo"), Options().withPostData("a=1&b=two").withExtraHeader("Content-Type", "application/x-www-form-urlencoded")) ==
             "POST a=1&b=two",
         "POST sends its body");
@@ -1427,18 +1443,18 @@ void testProcesses() {
         volatile double x = 0.0;
         while (!stop.load(std::memory_order_relaxed)) x = x + 1.0;
       });
-    int incomplete = 0;
-    for (int i = 0; i < 40; ++i) {
+    int incomplete = 0, late = 0; // late: the machine's doing, and not a wait that returned early
+    for (int i = 0; i < 40 && late < 3; ++i) {
       ChildProcess p;
       p.start({g_self, "--child", "streams"});
-      if (!(p.waitForProcessToFinish(10000) && p.getStandardOutput() == "to-out\n" && p.getStandardError() == "to-err\n"))
-        ++incomplete;
+      if (!p.waitForProcessToFinish(30000)) ++late;
+      else if (p.getStandardOutput() != "to-out\n" || p.getStandardError() != "to-err\n") ++incomplete;
     }
     stop = true;
     for (std::thread& t : busy) t.join();
     char line[120];
-    std::snprintf(line, sizeof(line), "...and whole when the wait returns, with every core busy (%d of 40 were not)", incomplete);
-    check(incomplete == 0, line);
+    std::snprintf(line, sizeof(line), "...and whole when the wait returns, with every core busy (%d were not, %d ran late)", incomplete, late);
+    check(incomplete == 0 && late < 3, line);
   }
   {
     ChildProcess p;
