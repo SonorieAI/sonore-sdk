@@ -530,6 +530,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- CLAP and VST3: a bypassed plugin whose latency moves is as late as it says. The dry signal kept the delay of the last activation until the host restarted the plugin, so a session loaded with a look-ahead limiter bypassed, or its look-ahead changed while bypassed, played out of time in a host that reads the new latency first. LV2, Audio Units and AAX did this already. A plugin that reports latency keeps 100 ms of dry signal for it, 38 KB in stereo at 48 kHz.
 - VST3: with a plugin's program automated, a knob automated after it stays where it was moved. A host gives the program to `process()` and, a little later, to the controller for its window; the controller set every parameter to the preset a second time, and a flat lane never sent the knob again.
 - A hosted VST3 plugin whose program was automated: a knob moved after it, by automation or by `setParameterValue()`, went back to where the preset has it at the next `drainParameterEdits()`. The plugin's controller is told what played in the order it played, and before a value set since.
 - What a hosted VST3 plugin's last block moved is told to its window, and by `drainParameterEdits()`, across a `prepare()`; it was dropped. Its program set over a knob no block had heard yet is that preset, knob included.

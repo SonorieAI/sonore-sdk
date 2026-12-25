@@ -1102,8 +1102,11 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE componentSetActive(void* self,
     // hands it. A host that set up with no maximum got a one-sample silence
     // here and a 128-frame DSP.
     plugin->shared.bypass.prepare(plugin->sampleRate, plugin->shared.maxFrames,
-                                  clapwrap::dspLatency(plugin->shared.dsp),
-                                  plugin->shared.mainChannels);
+                                  plugin->shared.reportedLatency, plugin->shared.mainChannels,
+                                  clapwrap::HasLatency<SonoreDsp>::value
+                                      ? clapwrap::BypassState::roomFor(plugin->shared.reportedLatency,
+                                                                       plugin->sampleRate)
+                                      : 0);
     if (clapwrap::TakesSidechain<SonoreDsp>::value) {
       const size_t n = (size_t) plugin->shared.maxFrames;
       plugin->shared.scSilence.assign(n, 0.0f);
@@ -1829,6 +1832,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
                                     &plugin->shared.noteIdsIn,
                                     nullptr, // no event for a note's end
                                     nullptr}; // nor for modulating one
+      if (clapwrap::HasLatency<SonoreDsp>::value)
+        plugin->shared.bypass.follow(clapwrap::dspLatency(plugin->shared.dsp));
       clapwrap::bypassCapture(plugin->shared.bypass, chans64, nch64, (uint32_t) frames);
       plugin->shared.spectrumIn.push(chans64, nch64, (uint32_t) frames);
       trackNotes(plugin->shared.notes, ctx64.midi);
@@ -1926,6 +1931,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
     auxBlocks[b] = AudioBlock<float>(auxRow, width, width ? (size_t) frames : 0);
   }
 
+  if (clapwrap::HasLatency<SonoreDsp>::value)
+    plugin->shared.bypass.follow(clapwrap::dspLatency(plugin->shared.dsp));
   clapwrap::bypassCapture(plugin->shared.bypass, chans, nch, (uint32_t) frames);
   plugin->shared.spectrumIn.push(chans, nch, (uint32_t) frames);
   AudioBlock<float> block(chans, nch, (size_t) frames);

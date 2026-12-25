@@ -852,7 +852,7 @@ struct BypassState {
   std::vector<RingSample> ring[kMaxAudioChannels];
 
   /** `room` is how far the delay may grow while running (see follow()); 0
-   *  for a format whose host re-activates when the latency moves. */
+   *  for a DSP that reports no latency. */
   void prepare(double sampleRate, uint32_t maxFramesPerBlock, uint32_t latencySamples,
                uint32_t numChannels = 2, uint32_t room = 0) {
     delay = latencySamples;
@@ -882,7 +882,10 @@ struct BypassState {
    *  re-compensates there and then. The dry path stayed at the latency of
    *  the last activation, so a plugin whose latency moved was bypassed out
    *  of time with everything else -- 200 samples late after a look-ahead
-   *  went from 100 to 300. As far as the ring reaches, which prepare()'s
+   *  went from 100 to 300. CLAP and VST3 ask for a restart, and a host may
+   *  take its time over it, or read the new latency and not restart at all;
+   *  the processed signal has moved already, and the dry one goes with it.
+   *  As far as the ring reaches, which prepare()'s
    *  `room` sets; nothing is allocated here. */
   void follow(uint32_t latencySamples) {
     const size_t size = ring[0].size();
@@ -3688,7 +3691,9 @@ inline bool pluginActivate(const clap_plugin_t* plugin, double sampleRate,
   forgetHostNotes(inst);
   requeueWideMods(inst);
   prepareDsp(inst); // the one place allocation is allowed
-  inst->bypass.prepare(sampleRate, maxFrames, dspLatency(inst->dsp), inst->mainChannels);
+  const uint32_t latency = dspLatency(inst->dsp);
+  inst->bypass.prepare(sampleRate, maxFrames, latency, inst->mainChannels,
+                       HasLatency<SonoreDsp>::value ? BypassState::roomFor(latency, sampleRate) : 0);
   if (TakesSidechain<SonoreDsp>::value) inst->scSilence.assign(maxFrames > 0 ? maxFrames : 1, 0.0f);
   if constexpr (TakesSidechain<SonoreDsp>::value && supportsDouble()) // see numAuxOutputs()
     inst->scSilence64.assign(maxFrames > 0 ? maxFrames : 1, 0.0);
@@ -4025,6 +4030,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
                                     &inst->noteIdsIn,
                                     &inst->endedNotes,
                                     &inst->paramMods};
+      if (HasLatency<SonoreDsp>::value) inst->bypass.follow(dspLatency(inst->dsp));
       bypassCapture(inst->bypass, chans64, nch64, frames);
       inst->spectrumIn.push(chans64, nch64, frames); // what the DSP is about to hear
       trackNotes(inst->notes, ctx64.midi);
@@ -4149,6 +4155,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
   // latency-aligned all along, and none of it was ever reached at 32 bits.
   // Adding the parameter that lets a host press it is what finally made that
   // visible -- the check that measures the contract failed on the first run.
+  if (HasLatency<SonoreDsp>::value) inst->bypass.follow(dspLatency(inst->dsp));
   bypassCapture(inst->bypass, chans, nch, frames);
   // The spectrum feeds: nothing at all until a page asks for one.
   inst->spectrumIn.push(chans, nch, frames); // what the DSP is about to hear

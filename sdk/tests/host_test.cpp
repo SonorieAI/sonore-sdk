@@ -1025,6 +1025,41 @@ int main(int argc, char** argv) {
       check(!plugin->isBypassed(), "…which reads back as disengaged");
     }
     check(checkedFormats == 3, "all three formats bypass through the same call");
+
+    // Its latency moved while it is bypassed, and nobody restarted it: it
+    // asked, and a host does that when it can. What it says it is late by and
+    // what it is late by are one number, before the restart as after it.
+    int moved = 0;
+    for (const auto& d : found) {
+      if (d.name.find("GUI Probe") == std::string::npos) continue;
+      auto plugin = sonore::host::loadPlugin(d);
+      if (!plugin || !plugin->prepare(48000.0, 64, 2) || !plugin->setBypassed(true)) continue;
+      std::vector<float> l(64), r(64);
+      float* ch[2] = {l.data(), r.data()};
+      // The delay an impulse has, 1.5 s after whatever was asked of it.
+      const auto lateBy = [&] {
+        int at = -1;
+        for (int k = 0; k < 1200; ++k) {
+          std::fill(l.begin(), l.end(), 0.0f);
+          std::fill(r.begin(), r.end(), 0.0f);
+          if (k == 1100) l[0] = 1.0f;
+          sonore::AudioBlock<float> io(ch, 2, 64);
+          plugin->process(io);
+          for (int i = 0; k >= 1100 && at < 0 && i < 64; ++i)
+            if (std::fabs(l[(size_t) i]) > 0.5f) at = (k - 1100) * 64 + i;
+        }
+        return at;
+      };
+      const int before = lateBy();
+      for (int i = 0; i < plugin->numParameters(); ++i)
+        if (plugin->parameter(i).name == "Big Latency") plugin->setParameterValue(i, 1.0);
+      const int after = lateBy();
+      std::printf("  ---- %s, bypassed: %d samples late, then %d ----\n", d.format.c_str(), before, after);
+      check(before == 64 && after == 512 && after == (int) plugin->latencySamples(),
+            "a bypassed plugin whose latency moves is as late as it says");
+      ++moved;
+    }
+    check(moved == 3, "…in all three formats");
   }
 
   // ── Factory presets, through one call for three unrelated mechanisms ────
