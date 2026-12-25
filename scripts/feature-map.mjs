@@ -4588,7 +4588,11 @@ const MAP = [
    "edge drags, the drawn buttons and the bar's drag, zoom, minimise, kiosk, " +
    "topmost and alpha, keys reaching the tree through the frame, the menu-bar " +
    "hook with a stand-in component, windows deleting themselves from their own " +
-   "close. The NSWindow and X11 frames are compiled only",
+   "close. RUN on X11 (tests/desktop_window_x11_test, under a window manager of " +
+   "the test's own and under openbox): the client area where it was asked to be " +
+   "with a border round it, one window active at a time, maximise, minimise and " +
+   "full screen by the program and by the user, states asked for while hidden, " +
+   "fixed and limited sizes, the drawn bar's drag. The NSWindow frame is compiled only",
    "class DocumentWindow : public ResizableWindow"],
   ["gui", "NativeMessageBox / MessageBoxOptions / ScopedMessageBox",
    "gfx/message_box.h: NativeMessageBox (show, showAsync, showScopedAsync and the " +

@@ -905,6 +905,11 @@ public:
     return x11::xlib().XConnectionNumber(display_);
   }
 
+  /** Where the last press or move was on the desktop, device pixels. An event
+   *  says where it was in the window as the window was THEN: added to where
+   *  the window is now, a drag that moves the window runs away from the hand. */
+  Point pointerOnDesktop() const { return pointerOnDesktop_; }
+
   void setVisible(bool shouldBeVisible) {
     if (!isOpen()) return;
     const x11::ErrorTrap trap(display_);
@@ -1704,6 +1709,7 @@ private:
         return;
 
       case ButtonPress: {
+        pointerOnDesktop_ = Point((float) event.xbutton.x_root, (float) event.xbutton.y_root);
         const ::XButtonEvent& b = event.xbutton;
         if (b.button == Button4 || b.button == Button5) {
           // X delivers a wheel as a button press. Button4 is up.
@@ -1760,6 +1766,7 @@ private:
 
       case MotionNotify: {
         const ::XMotionEvent& m = event.xmotion;
+        pointerOnDesktop_ = Point((float) m.x_root, (float) m.y_root);
         lastMouse_ = pointOf(m.x, m.y);
         router.mouseMove(pointOf(m.x, m.y), shiftHeld(m.state), ctrlHeld(m.state),
                            altHeld(m.state));
@@ -2483,6 +2490,7 @@ private:
   ::XIMStyle imStyle_ = 0;
   bool imTried_ = false;      // opened, or failed and said why
   bool imWaiting_ = false;    // an instantiate callback is registered
+  Point pointerOnDesktop_;
   bool xFocused_ = false;     // the window has the keyboard
   bool icFocused_ = false;    // XSetICFocus is in force
   bool preeditActive_ = false;

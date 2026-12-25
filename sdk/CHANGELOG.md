@@ -504,6 +504,15 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - macOS: a `VideoReader` that cannot decode the rest of a file says so in `lastError()`. It looked like a clean end.
 - macOS: `VideoReader` and `VideoComponent` give the size of the frames of an anamorphic file, not the size it is shown at.
 - `gfx/video.h` and `audio_coreaudio_input.h` on macOS, and `audio_alsa_input.h` on Linux, compile when they are included on their own.
+- Linux: a `TopLevelWindow` is the active window while the user works in it. Passing the keyboard on to its content counted as losing it, so `isActiveWindow()` was never true for long.
+- Linux: a `TopLevelWindow` stays where it is put. The position was taken for its border's corner, so it moved down by a title bar each time its bounds were set, its frame was remade or it was shown again.
+- Linux: a `ResizableWindow` that is not resizable can be resized by the program, and can be maximised and in kiosk mode. The window manager was told that its size was fixed first.
+- Linux: `isFullScreen()` and `isKioskMode()` follow what the user does through the window manager, so the drawn maximise button restores a window that they maximised.
+- Linux: always on top, maximised, minimised and kiosk mode, asked for while a `TopLevelWindow` is hidden or just being shown, are applied, and outlast hiding it.
+- Linux: `getWindowBounds()` gives the bounds just set, not the ones the window manager has yet to change. Setting a position and then a size put the window back.
+- Linux: a `DocumentWindow` dragged by its drawn title bar, or resized by its left or top edge, stays under the pointer. It ran ahead when the mouse was faster than the window.
+- Linux: a minimised `TopLevelWindow` that is hidden leaves the taskbar.
+- `DocumentWindow::onCloseButtonPressed` may delete the window and still use what it captured.
 - Linux: an `OpenGLContext` with its render thread on, which is the default, draws. Its context stayed current on the message thread, so the render thread could never take it and no frame appeared.
 - macOS: an `OpenGLContext` closes its renderer when the host closes the editor window. The render thread went on drawing into a view that was in no window until `detach()`.
 - Linux and macOS: an `OpenGLContext`'s surface is cut to the part of its component that shows. One scrolled half out of a viewport was drawn whole, over whatever was next to it.
