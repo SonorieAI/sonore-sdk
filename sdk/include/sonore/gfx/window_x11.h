@@ -347,6 +347,24 @@ inline const XlibApi& xlib() {
   return api;
 }
 
+/** Whether the next event says the same thing later: the mouse further on, or
+ *  the window at its next size. X keeps every one, up to a thousand moves a
+ *  second, where Windows and macOS keep the newest: with a window laid out and
+ *  painted after each, a knob ran on for as long as that took after the hand
+ *  had stopped. Only neighbours, so nothing changes places with a press or a
+ *  release; and only looked at, so an event loop run by a handler finds the
+ *  queue as it is. */
+inline bool overtaken(::Display* display, const ::XEvent& event) {
+  const XlibApi& x = xlib();
+  if ((event.type != MotionNotify && event.type != ConfigureNotify) || x.XPending(display) <= 0) return false;
+  ::XEvent next;
+  x.XPeekEvent(display, &next);
+  if (next.type != event.type) return false;
+  if (event.type == MotionNotify)
+    return next.xmotion.window == event.xmotion.window && next.xmotion.state == event.xmotion.state;
+  return next.xconfigure.window == event.xconfigure.window;
+}
+
 /** Say whose a window on the desktop is. A taskbar groups windows, and finds
  *  their icon, by the class; a desktop that is told nothing shows "Unknown",
  *  and has no process to offer to end when the window stops answering. */
@@ -2028,26 +2046,11 @@ private:
     ::XEvent event;
     while (x.XPending(display_) > 0) {
       x.XNextEvent(display_, &event);
-      if (overtaken(event)) continue;
+      if (x11::overtaken(display_, event)) continue;
       handleEvent(event);
       if (!session->open) return false; // whatever it was closed the window
     }
     return isOpen();
-  }
-
-  /** Whether the next event is the same mouse further on. X keeps every move,
-   *  up to a thousand a second, where Windows and macOS keep the newest: with
-   *  the window painted after each, a knob ran on for as long as the painting
-   *  took after the hand had stopped. Only neighbours, so nothing changes
-   *  places with a press or a release; and only looked at, so an event loop
-   *  run by a handler finds the queue as it is. */
-  bool overtaken(const ::XEvent& event) const {
-    const x11::XlibApi& x = x11::xlib();
-    if (event.type != MotionNotify || x.XPending(display_) <= 0) return false;
-    ::XEvent next;
-    x.XPeekEvent(display_, &next);
-    return next.type == MotionNotify && next.xmotion.window == event.xmotion.window &&
-           next.xmotion.state == event.xmotion.state;
   }
 
   void afterEvents(const std::shared_ptr<WindowSession>& session) {

@@ -1679,11 +1679,17 @@ public:
         spec.it_value.tv_nsec = 33 * 1000000L;
         timerfd_settime(timerFd_, 0, &spec, nullptr);
         const int fd = timerFd_;
-        mm->registerFdCallback(timerFd_, [p, fd](int) {
+        mm->registerFdCallback(timerFd_, [this, p, fd](int) {
           uint64_t expirations = 0;
           const auto got = read(fd, &expirations, sizeof(expirations)); // glibc's
           (void) got;                                                    // warn_unused_result
+          // The frame's too: what the answer to a request of ours brought in
+          // with it -- a click on the close box, a new size -- is in Xlib's
+          // queue, and the descriptor does not say so. It stayed there until
+          // the server had something else to say.
+          const std::weak_ptr<char> frame = alive_;
           p->processEvents();
+          if (!frame.expired()) pump();
         });
       }
     }
@@ -1867,6 +1873,7 @@ public:
     while (display_ && x.XPending(display_) > 0) {
       ::XEvent event;
       x.XNextEvent(display_, &event);
+      if (x11::overtaken(display_, event)) continue;
       switch (event.type) {
         case ConfigureNotify:
           if (event.xconfigure.window == window_) {

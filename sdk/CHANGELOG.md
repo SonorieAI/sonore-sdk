@@ -1189,6 +1189,8 @@ Six reviews of what was built in parallel, each finding proven by a probe before
 - Linux: a paste waits for its answer and nothing else; a letter typed after Ctrl+V went in before the text. Two editors can paste from each other, what was copied in one that closes stays on the clipboard, and the number an owner of a very long text answers with is not pasted as the text.
 - Linux: a menu opened with the button still down has the mouse once it comes up, so a click outside closes it.
 - Linux: a right click outside a menu closes it, as a left one does.
+- Linux: a desktop window, and the standalone app's, is laid out once for the sizes that are waiting while an edge is dragged. Sixty of them were 120 layouts.
+- Linux: a click on a desktop window's close box, or a new size, is acted on at once when the program asked the server something just then. It waited for the next thing to happen to the window.
 - Linux: a dragged control keeps up with the mouse. The window was painted after every move X had queued, up to a thousand a second, and ran on after the hand had stopped.
 - Linux: a link dragged out of a browser, or a file on another machine, is not handed over as a file, and one named by this machine's own name is.
 - Linux: Ctrl and a letter works on a keyboard with no Latin letters, by where the key is, and Ctrl with the keypad's digits and signs is a key.

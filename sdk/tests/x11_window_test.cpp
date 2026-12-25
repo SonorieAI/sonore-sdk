@@ -621,7 +621,9 @@ struct DropProgram {
  */
 static void testDragOut(::Display* poster) {
   std::printf("\n-- files and text dragged out --\n");
-  const std::string one = "/tmp/sonore drag \xE2\x99\xAB 100%.mid", two = "/tmp/sonore drag 2.wav";
+  // Named for this process: another copy of the test takes its own away.
+  const std::string own = "/tmp/sonore drag " + std::to_string((long) getpid());
+  const std::string one = own + " \xE2\x99\xAB 100%.mid", two = own + " 2.wav";
   for (const std::string& path : {one, two})
     if (std::FILE* f = std::fopen(path.c_str(), "wb")) std::fclose(f);
 

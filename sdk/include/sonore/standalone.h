@@ -3262,6 +3262,7 @@ private:
     while (x.XPending(display_) > 0) {
       ::XEvent event;
       x.XNextEvent(display_, &event);
+      if (gfx::x11::overtaken(display_, event)) continue;
       if (event.type == ConfigureNotify && event.xconfigure.window == window_) {
         const double s = (double) inst->nativeEditor.scale();
         inst->nativeEditor.setSize((int) ((double) event.xconfigure.width / s + 0.5),

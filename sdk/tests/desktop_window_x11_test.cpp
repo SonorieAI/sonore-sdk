@@ -379,7 +379,10 @@ struct TestWindow : DocumentWindow {
     setContentNonOwned(&content, false);
   }
   ~TestWindow() override { removeFromDesktop(); clearContentComponent(); }
-  Widget content;
+  struct Content : Widget {
+    int layouts = 0;
+    void resized() override { ++layouts; }
+  } content;
   int closes = 0, turns = 0;
   void closeButtonPressed() override { ++closes; }
   void activeWindowStatusChanged() override { ++turns; }
@@ -414,6 +417,16 @@ static void shown() {
   // What a click on a button after a round trip would do.
   for (int i = 0; i < 3; ++i) w.setWindowBounds(w.getWindowBounds()), pump(60);
   check(same(desk.area(Desktop::of(w)), 200, 180, 420, 300), "its own bounds set again leave it where it is");
+  // An edge dragged faster than the window is laid out.
+  const int before = w.content.layouts;
+  for (int i = 1; i <= 60; ++i) XResizeWindow(desk.d, Desktop::of(w), (unsigned) (420 + i), 300);
+  XSync(desk.d, False);
+  usleep(400000);
+  pump();
+  std::printf("       60 sizes that were waiting: %d layouts\n", w.content.layouts - before);
+  check(w.content.layouts - before <= 10 && same(w.content.bounds(), 0, 0, 480, 300), "sizes that are waiting are the last of them");
+  w.setWindowBounds(Rect(200, 180, 420, 300));
+  pump();
   w.setResizable(false, false);
   pump();
   print("its frame remade", desk.area(Desktop::of(w)));
@@ -612,6 +625,11 @@ static void closing() {
   desk.closeBox(w);
   pump();
   check(w.closes == 1 && w.isWindowVisible(), "the close box asks, and closes nothing");
+  desk.closeBox(w);
+  usleep(100000);      // there, and nobody has looked
+  w.getWindowBounds(); // whose answer comes with the click before it
+  pump();
+  check(w.closes == 2, "and is heard when the window asked the server something first");
   auto* gone = new DocumentWindow("Goes", Colour(), DocumentWindow::allButtons);
   bool went = false;
   gone->onCloseButtonPressed = [&] {
@@ -722,9 +740,10 @@ static void drawnBar() {
 }
 
 int main() {
-  if (::Display* d = XOpenDisplay(nullptr)) {
-    XCloseDisplay(d);
-  } else {
+  // Kept to the end. A server whose last client leaves starts itself afresh, and
+  // the window manager's own knock just then may be turned away.
+  ::Display* const kept = XOpenDisplay(nullptr);
+  if (!kept) {
     std::printf("---- SKIPPED: no display ----\n");
     return 0;
   }
@@ -761,6 +780,7 @@ int main() {
     int status;
     waitpid(manager, &status, 0);
   }
+  XCloseDisplay(kept);
   std::printf("\nDESKTOP WINDOW TESTS %s\n", g_failures ? "FAILED" : "PASSED");
   return g_failures ? 1 : 0;
 }
