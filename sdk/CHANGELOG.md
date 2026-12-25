@@ -233,6 +233,7 @@ Numerics
 
 ### New
 
+- An Audio Unit says whether it plays MPE (`kAudioUnitProperty_SupportsMPE`), as its AUv3 did.
 - A right click on a knob in a plugin's own native editor opens the host's menu for that parameter (MIDI learn, automation), and a CLAP host's marks show on it: the attachments see to both, those of an `AudioProcessorValueTreeState` included, where only the generated editor had the menu. A control's own `onContextMenu` comes first.
 - A VST3 host can ask which parameter the pointer is on (`IParameterFinder`, as Cubase's AI Knob does), in a native editor. The attachments say it for their controls; one bound by hand says it with `Component::setParameterIndex()`.
 - A VST3 host with an MPE controller is told what a finger drives (`INoteExpressionPhysicalUIMapping`): sideways is tuning, the slide brightness, pressure pressure. Pressure is now a note expression a host can draw and edit; poly pressure is still read.

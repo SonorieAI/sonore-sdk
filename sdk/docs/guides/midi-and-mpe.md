@@ -196,9 +196,8 @@ are modulatable per note.
 An MPE controller bends, presses and brightens each finger on its own. Setting
 `supportsMpe = true` in the descriptor does three things:
 
-- it declares MPE to CLAP and VST3 hosts (an Audio Unit does not report
-  `kAudioUnitProperty_SupportsMPE`), and tells a VST3 host which expression each
-  movement of a finger drives;
+- it declares MPE to CLAP, VST3 and Audio Unit hosts, and tells a VST3 host which
+  expression each movement of a finger drives;
 - it decodes MPE's channel-per-note MIDI into expression events, in every
   format;
 - it fills `ctx.expression`.

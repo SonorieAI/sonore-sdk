@@ -863,6 +863,10 @@ inline OSStatus getPropertyInfo(void* self, AudioUnitPropertyID property, AudioU
       size = sizeof(UInt32);
       writable = true;
       break;
+    case kAudioUnitProperty_SupportsMPE:
+      if (!globalOnly(scope, element)) return kAudioUnitErr_InvalidScope;
+      size = sizeof(UInt32);
+      break;
     case kAudioUnitProperty_OfflineRender:
       if (!globalOnly(scope, element)) return kAudioUnitErr_InvalidScope;
       size = sizeof(UInt32);
@@ -1272,6 +1276,11 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
     case kAudioUnitProperty_BypassEffect:
       if (kDesc.isInstrument) return kAudioUnitErr_InvalidProperty;
       *(UInt32*) outData = unit->shared.bypass.engaged ? 1 : 0;
+      return noErr;
+
+    case kAudioUnitProperty_SupportsMPE:
+      // Whether a host may send it a finger to a channel.
+      *(UInt32*) outData = kDesc.supportsMpe ? 1 : 0;
       return noErr;
 
     case kAudioUnitProperty_OfflineRender:

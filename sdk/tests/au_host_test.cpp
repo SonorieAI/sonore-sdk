@@ -839,6 +839,14 @@ int main() {
                 info(kAudioUnitProperty_ParameterValueStrings, kGlobal, 99) != noErr,
             "and no list for what has none");
 
+      UInt32 mpe = 99;
+      size = sizeof(mpe);
+      check(AudioUnitGetProperty(host.unit, kAudioUnitProperty_SupportsMPE, kGlobal, 0, &mpe, &size) == noErr &&
+                mpe == 1 && info(kAudioUnitProperty_SupportsMPE, kGlobal, 0) == noErr &&
+                size == sizeof(UInt32) && !writable &&
+                info(kAudioUnitProperty_SupportsMPE, kAudioUnitScope_Input, 0) != noErr,
+            "a host asking whether it plays MPE is told yes");
+
       const auto reads = [&](UInt32 id, const float* value) {
         AudioUnitParameterStringFromValue ask{id, value, nullptr};
         size = sizeof(ask);

@@ -85,6 +85,13 @@ OSStatus hear(void*, const AudioTimeStamp*, UInt32, const MIDIPacketList* list) 
 }
 
 constexpr UInt32 kFrames = 1024;
+/** What it says of MPE, or -1 when it will not. */
+int mpeOf(AudioUnit unit, AudioUnitScope scope) {
+  UInt32 value = 99, size = sizeof(value);
+  const OSStatus r = AudioUnitGetProperty(unit, kAudioUnitProperty_SupportsMPE, scope, 0, &value, &size);
+  return r == noErr && size == sizeof(value) ? (int) value : -1;
+}
+
 bool render(AudioUnit unit) {
   static double at = 0.0;
   static float left[kFrames], right[kFrames];
@@ -125,6 +132,7 @@ int main() {
                              sizeof(callback)) == noErr &&
             AudioUnitInitialize(unit) == noErr,
         "the unit opens, and takes the host's callback");
+  check(mpeOf(unit, kAudioUnitScope_Global) == 0, "it says it does not play MPE");
 
   g_play = 1;
   check(render(unit), "it renders");

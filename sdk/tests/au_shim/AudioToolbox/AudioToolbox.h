@@ -143,6 +143,7 @@ enum {
   kAudioUnitProperty_MIDIOutputCallbackInfo = 47,
   kAudioUnitProperty_MIDIOutputCallback = 48,
   kAudioUnitProperty_RequestViewController = 56,
+  kAudioUnitProperty_SupportsMPE = 58,
   kAudioUnitProperty_RenderContextObserver = 60,
 };
 
