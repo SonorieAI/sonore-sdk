@@ -895,6 +895,65 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
   removeBundle(bundle);
 }
 
+/** A plugin's update may add controls and renumber its ports; a session saved
+ *  before it still opens, each value on the control it was for. */
+static void checkStateAcrossVersions(const std::string& fixtureBundle) {
+  std::printf("\n-- a session across an update of the plugin --\n");
+  const auto load = [&](const char* leaf, const char* controls) {
+    const std::string bundle = writeBundle(fixtureBundle, leaf, std::string(R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<urn:sonore:test:lv2-atoms> a lv2:Plugin ;
+  doap:name "Sonore LV2 Versions" ;
+  lv2:binary <BINARY> ;
+  lv2:port )TTL") + controls + " .\n");
+    const auto found = sonore::host::describeFile(bundle);
+    return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  };
+#define CONTROL(index, symbol, value)                                                            \
+  "[ a lv2:ControlPort , lv2:InputPort ; lv2:index " index " ; lv2:symbol \"" symbol              \
+  "\" ; lv2:name \"" symbol "\" ; lv2:default " value " ; lv2:minimum 0.0 ; lv2:maximum 10.0 ]"
+  auto first = load("sonore-lv2-v1", CONTROL("0", "gain", "1.0") " , " CONTROL("1", "tone", "2.0"));
+  auto second = load("sonore-lv2-v2", CONTROL("0", "drive", "3.0") " , " CONTROL("1", "tone", "2.0") " , "
+                                          CONTROL("2", "gain", "1.0"));
+  auto other = load("sonore-lv2-v3", CONTROL("0", "size", "4.0") " , " CONTROL("1", "decay", "5.0"));
+#undef CONTROL
+  check(first && second && other && first->numParameters() == 2 && second->numParameters() == 3,
+        "two versions of a plugin and a stranger load");
+  if (!first || !second || !other) return;
+  const auto value = [](sonore::host::HostedPlugin& plugin, const std::string& name) {
+    for (int i = 0; i < plugin.numParameters(); ++i)
+      if (plugin.parameter(i).name == name) return plugin.parameterValue(i);
+    return -1.0;
+  };
+  first->setParameterValue(0, 7.0);
+  first->setParameterValue(1, 8.0);
+  std::vector<uint8_t> blob;
+  check(first->saveState(blob), "the first saves");
+  second->setParameterValue(0, 9.0);
+  check(second->loadState(blob.data(), blob.size()) && value(*second, "gain") == 7.0 &&
+            value(*second, "tone") == 8.0 && value(*second, "drive") == 3.0,
+        "the second opens that: each value on its own control, and the new one at its default");
+  std::vector<uint8_t> newer;
+  first->setParameterValue(0, 0.0);
+  check(second->saveState(newer) && first->loadState(newer.data(), newer.size()) &&
+            value(*first, "gain") == 7.0 && value(*first, "tone") == 8.0,
+        "...and back in the first, which has no such control");
+  check(!other->loadState(blob.data(), blob.size()) && value(*other, "size") == 4.0,
+        "a plugin none of whose controls it names refuses it");
+
+  // As it was written before there were names: two values and no properties.
+  std::vector<uint8_t> old(blob.begin(), blob.begin() + 16);
+  first->setParameterValue(0, 0.0);
+  check(first->loadState(old.data(), old.size()) && value(*first, "gain") == 7.0 &&
+            value(*first, "tone") == 8.0,
+        "a session from before the names opens as it did");
+  check(!second->loadState(old.data(), old.size()), "...and only where it fits");
+  bool refused = true; // from past the four bytes that say names follow
+  for (size_t cut = 20; cut < blob.size(); ++cut) refused = refused && !first->loadState(blob.data(), cut);
+  check(refused, "a session cut inside the names is refused");
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -988,6 +1047,7 @@ int main(int argc, char** argv) {
   plugin->release();
   plugin.reset();
 
+  checkStateAcrossVersions(argv[1]);
   checkAtomOutput(argv[1]);
   checkPortIndices(argv[1]);
   checkEditorHearsOutputs(argv[1]);

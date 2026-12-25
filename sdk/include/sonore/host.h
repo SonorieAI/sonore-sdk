@@ -52,6 +52,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -6334,6 +6335,8 @@ private:
   PluginDescription desc_;
   std::vector<HostedParam> params_;
   size_t settable_ = 0; // of params_, the first so many: the rest are meters
+  bool settableSymbols(std::vector<std::string>* out) const;
+  static constexpr char kStateSymbols[] = "SYMB"; // ahead of the names in a saved state
   ParamIdIndex paramIndex_;
   std::vector<Lv2Port> ports_;
   std::map<std::string, LV2_URID> urids_;
@@ -7082,6 +7085,23 @@ inline void appendScoped(turtle::Document& into, const turtle::Document& from, i
 
 } // namespace detail
 
+/** The symbol of each control that can be set, in the order of params_. False
+ *  when a bundle gives two the same or one none, which the spec does not allow
+ *  and which leaves nothing to tell them apart by. */
+inline bool Lv2Plugin::settableSymbols(std::vector<std::string>* out) const {
+  out->clear();
+  std::map<uint32_t, const std::string*> byIndex;
+  for (const Lv2Port& port : ports_) byIndex[(uint32_t) port.index] = &port.symbol;
+  std::set<std::string> seen;
+  for (size_t i = 0; i < settable_; ++i) {
+    const auto found = byIndex.find(params_[i].id);
+    if (found == byIndex.end() || found->second->empty() || !seen.insert(*found->second).second)
+      return false;
+    out->push_back(*found->second);
+  }
+  return true;
+}
+
 inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
   out.clear();
   // Ports first, then the extension's properties. Length-prefixed rather than
@@ -7118,6 +7138,21 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
     detail::appendU32(out, (uint32_t) p.value.size());
     out.insert(out.end(), p.value.begin(), p.value.end());
   }
+
+  // Which control each value above is of. The spec lets an update of a plugin
+  // add ports and move them about, and says a save file must name a port by its
+  // symbol. By place alone, an update with one more control refused every
+  // session saved before it. Last, where a build that knows only places does
+  // not look.
+  std::vector<std::string> symbols;
+  if (settableSymbols(&symbols)) {
+    out.insert(out.end(), kStateSymbols, kStateSymbols + 4);
+    detail::appendU32(out, (uint32_t) symbols.size());
+    for (const std::string& symbol : symbols) {
+      detail::appendU32(out, (uint32_t) symbol.size());
+      out.insert(out.end(), symbol.begin(), symbol.end());
+    }
+  }
   return true;
 }
 
@@ -7133,7 +7168,7 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
   size_t pos = 0;
   uint32_t count = 0;
   if (!detail::readU32(data, size, &pos, &count)) return false;
-  if (count != settable_) return false; // a blob for a different plugin
+  if (count > (size - pos) / sizeof(float)) return false;
   std::vector<float> values(count);
   for (uint32_t i = 0; i < count; ++i) {
     if (pos + sizeof(float) > size) return false;
@@ -7170,7 +7205,34 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     read.push_back(std::move(p));
   }
 
-  for (uint32_t i = 0; i < count; ++i) {
+  std::vector<std::string> symbols;
+  if (hasProperties && size - pos >= 4 && std::memcmp(data + pos, kStateSymbols, 4) == 0 &&
+      settableSymbols(&symbols)) {
+    pos += 4;
+    uint32_t named = 0;
+    if (!detail::readU32(data, size, &pos, &named) || named != count) return false;
+    std::map<std::string, float> saved;
+    for (uint32_t i = 0; i < named; ++i) {
+      uint32_t length = 0;
+      if (!detail::readU32(data, size, &pos, &length) || length > size - pos) return false;
+      saved.emplace(std::string((const char*) data + pos, length), values[i]);
+      pos += length;
+    }
+    // A control the session does not know goes to its default, as in the
+    // other formats, and a value for one that is gone goes nowhere.
+    values.clear();
+    size_t known = 0;
+    for (size_t i = 0; i < symbols.size(); ++i) {
+      const auto found = saved.find(symbols[i]);
+      if (found != saved.end()) ++known;
+      values.push_back(found != saved.end() ? found->second : (float) params_[i].defaultValue);
+    }
+    if (known == 0 && count > 0 && settable_ > 0) return false; // a blob for a different plugin
+  } else if (count != settable_) {
+    return false; // a blob for a different plugin, or for another version of it
+  }
+
+  for (size_t i = 0; i < settable_; ++i) {
     const HostedParam& p = params_[i];
     const double v = values[i];
     const double held = v < p.minValue ? p.minValue : (v > p.maxValue ? p.maxValue : v);
