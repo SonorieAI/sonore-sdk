@@ -58,7 +58,8 @@ public:
   AudioFileReader& operator=(const AudioFileReader&) = delete; ///< Not copyable: one file, one position.
 
   /** Open the file at `path`, UTF-8, closing any file open before, and read
-   *  its header: a PCM or float WAV, or an AIFF or uncompressed AIFF-C. The
+   *  its header: a PCM, float, A-law or mu-law WAV, or an AIFF or AIFF-C of
+   *  the same. The
    *  samples stay on the disk. False, with error() saying why and the reader
    *  closed, for a file that cannot be opened, is compressed or is
    *  malformed. Not for the audio thread: it opens a file. */
@@ -256,11 +257,11 @@ private:
     // still writing when it lost power, and those are worth recovering.
     const uint64_t onDisk = (uint64_t) size - dataOffset_;
     if (dataSize > onDisk) dataSize = onDisk;
-    // PCM (1) or IEEE float (3), and nothing else. A compressed tag -- WMA
+    // PCM (1), IEEE float (3) or G.711 (6 and 7), and nothing else. A compressed tag -- WMA
     // (0x0161), AC-3 (0x0092), ADPCM -- was read as PCM of whatever depth
     // its header gave, and played as full-scale noise. The whole-file reader
     // has always refused them.
-    if (format != 1 && format != 3) {
+    if (format != 1 && format != 3 && format != 6 && format != 7) {
       char buffer[96];
       std::snprintf(buffer, sizeof(buffer), "WAVE format 0x%04X is compressed, not PCM or float",
                     (unsigned) format);
@@ -310,8 +311,8 @@ private:
         // AIFF-C names its encoding; "sowt" is PCM with the bytes the other
         // way round, which is what Mac tools write and what a big-endian-only
         // reader turns into noise. "NONE" and "twos" are PCM as plain AIFF
-        // has it, "fl32" and "fl64" are float. Anything else -- u-law, IMA
-        // ADPCM -- was read as PCM and played as noise too; refused below.
+        // has it, "fl32" and "fl64" are float, "alaw" and "ulaw" G.711.
+        // Anything else -- IMA ADPCM -- was read as PCM and played as noise too; refused below.
         named = aifc && chunkSize >= 22;
         if (named) std::memcpy(encoding, comm + 18, 4);
         haveComm = true;
@@ -408,7 +409,7 @@ private:
     if (kind != Sample::None) return true;
     char buffer[96];
     std::snprintf(buffer, sizeof(buffer), "%u-bit %s is not a format this reader converts",
-                  (unsigned) bits_, isFloat ? "float" : "PCM");
+                  (unsigned) bits_, isFloat ? "float" : "audio of this kind");
     error_ = buffer;
     return false;
   }

@@ -232,6 +232,7 @@ Numerics
 
 ### New
 
+- A-law and mu-law (G.711) WAV and AIFF-C open, in `readAudioFile()` and, streamed, in `AudioFileReader`. They were refused.
 - On Linux text dragged from another program reaches a `TextDragAndDropTarget`, as it does on Windows and macOS. A link out of a browser comes as its text.
 - `gfx/external_drag.h`: files and text dragged out of a plugin, a clip onto a track of the host or a loop onto the desktop. `performExternalDragDropOfFiles()` is new, on Windows, macOS and Linux; `performExternalDragDropOfText()` did it on Windows only, and now says whether the text was taken.
 - Windows: a screen reader, or any other UI Automation client, can operate a native editor and not only read it: press a button, switch a toggle, set a slider, a choice or a field, move the keyboard focus to a control and open its context menu. Each is one edit, made by the control's own code on the window's thread.
@@ -503,6 +504,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 ### Fixed
 
 - Text in a damaged or hostile font no longer freezes the window: the shaper counts the subtables and rules it tries, where it counted lookups alone, and stops. 32 KB of them held up five letters for half a minute. Real fonts shape as before.
+- `writeMidiFile()` refuses more than 32767 ticks a quarter note and more than 65535 tracks, which the header has no room for. It wrote them and returned true: the first as a file timed in SMPTE frames, which `readMidiFile()` and others refuse, the second with a count of what was left over.
 - `writeFlac()`: low bits that are zero all through a block, 16-bit audio saved as 24-bit, are left out as the format provides. Coded, they made the file three quarters larger (4337 KB for 2462), and now and then one that ffmpeg calls invalid, though libFLAC reads it: runs of ones in them passed there for the start of a frame.
 - `WavRecorder`: a take of more than 4 GB, ninety minutes of stereo at 96 kHz, opens whole. All of it was written, behind a header that said 4 GB, and everything after that was lost to every reader with nothing said. It becomes an RF64 as it passes that size, or a smaller one given to `start()`; a shorter take is a plain WAV, with its audio from byte 80 where it was 44.
 - `savePresetFile()` writes a VST3 preset other hosts can read when the plugin keeps a state for its editor: that goes in the file's own chunk for it, where the two were in a frame only this host knows. `loadPresetFile()` reads that chunk, which it left out, and still opens the files written before. `writeVstPreset()` takes the controller's state as well.

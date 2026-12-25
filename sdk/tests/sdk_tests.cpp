@@ -4777,7 +4777,7 @@ static void testMalformedWav() {
 
     // Compressed audio, which the streaming reader took for PCM and played as
     // full-scale noise: a WAV tagged WMA (0x0161) and AC-3 (0x0092), and
-    // AIFF-C in u-law and IMA ADPCM. "twos" is PCM, and both readers take it.
+    // AIFF-C in IMA ADPCM and MACE. "twos" is PCM, and both readers take it.
     auto aifc = [&](const char* type) {
       std::vector<uint8_t> v = {'F', 'O', 'R', 'M'};
       be32(v, 0);
@@ -4806,13 +4806,52 @@ static void testMalformedWav() {
       refused = refused && write(wav) && !r.open(kPath);
       why = r.error();
     }
-    for (const char* type : {"ulaw", "ima4"}) {
+    for (const char* type : {"MAC3", "ima4"}) {
       sonore::AudioFileReader r;
       refused = refused && write(aifc(type)) && !r.open(kPath);
       why += "; " + r.error();
     }
     std::printf("  ---- compressed: %s ----\n", why.c_str());
-    check(refused, "WMA and AC-3 WAVs and u-law and IMA AIFF-C are refused by the streaming reader");
+    check(refused, "WMA and AC-3 WAVs and MACE and IMA AIFF-C are refused by the streaming reader");
+
+    // G.711, the telephone's eight bits, in both files and through both
+    // readers. The steps are the standard's: the loudest and the smallest of
+    // each sign, and one from the middle.
+    {
+      const uint8_t muCodes[8] = {0x00, 0x80, 0xFF, 0x7F, 0xFE, 0x7E, 0x9F, 0x1F};
+      const int muSteps[8] = {-32124, 32124, 0, 0, 8, -8, 8316, -8316};
+      const uint8_t aCodes[8] = {0x2A, 0xAA, 0xD5, 0x55, 0xD4, 0x54, 0x85, 0x05};
+      const int aSteps[8] = {-32256, 32256, 8, -8, 24, -24, 4224, -4224};
+      bool all = true;
+      std::string wrong;
+      for (int k = 0; k < 4; ++k) { // A-law and mu-law, as WAV and as AIFF-C
+        const bool mu = k & 1, aiff = k >= 2;
+        std::vector<uint8_t> file;
+        if (aiff) {
+          file = aifc(mu ? "ulaw" : "alaw");
+          std::memcpy(file.data() + file.size() - 16, mu ? muCodes : aCodes, 8);
+        } else {
+          file = {'R', 'I', 'F', 'F', 44, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0,
+                  (uint8_t) (mu ? 7 : 6), 0, 2, 0, 0x80, 0xBB, 0, 0, 0, 0x77, 1, 0, 2, 0, 8, 0,
+                  'd', 'a', 't', 'a', 8, 0, 0, 0};
+          file.insert(file.end(), mu ? muCodes : aCodes, (mu ? muCodes : aCodes) + 8);
+        }
+        sonore::WavData whole;
+        sonore::AudioFileReader r;
+        float streamed[8] = {0};
+        bool ok = write(file) && sonore::readAudioFile(kPath, &whole) && whole.samples.size() == 8 &&
+                  whole.numChannels == 2 && whole.sampleRate == 48000 && r.open(kPath) &&
+                  r.numFrames() == 4 && r.read(0, streamed, 4) == 4;
+        for (int i = 0; ok && i < 8; ++i) {
+          const float want = (float) (mu ? muSteps : aSteps)[i] / 32768.0f;
+          ok = whole.samples[(size_t) i] == want && streamed[i] == want;
+        }
+        if (!ok) wrong += std::string(mu ? " mu-law" : " A-law") + (aiff ? " AIFF-C" : " WAV");
+        all = all && ok;
+      }
+      check(all, ("A-law and mu-law, WAV and AIFF-C, read the standard's steps, whole and streamed" +
+                  (wrong.empty() ? wrong : "; not" + wrong)).c_str());
+    }
 
     // A WAV whose rate is zero: every position and length divides by it.
     {
@@ -11093,6 +11132,20 @@ static void testMidiFile() {
   track.events.push_back({7681, MidiMessage(0xC0, 42, 0)});   // a program change
   written.tracks.push_back(track);
 
+  // More than the header can say: sixteen bits of resolution is SMPTE frames
+  // to every reader, this one included, and 65537 tracks was a file of one.
+  {
+    MidiFileData fine = written, many;
+    fine.ticksPerQuarter = 32767;
+    const bool finest = writeMidiFile(path.c_str(), fine);
+    fine.ticksPerQuarter = 32768;
+    many.tracks.resize(65537);
+    check(finest && !writeMidiFile(path.c_str(), fine) && !writeMidiFile(path.c_str(), many),
+          "a MIDI file finer than 32767 ticks a beat, or of more than 65535 tracks, is refused");
+    MidiFileData kept;
+    check(readMidiFile(path.c_str(), &kept) && kept.ticksPerQuarter == 32767,
+          "...and the file that was there is still there");
+  }
   check(writeMidiFile(path.c_str(), written), "a MIDI file writes");
 
   MidiFileData read;

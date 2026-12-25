@@ -2,8 +2,8 @@
 // Sonore SDK: WAV files.
 //
 // A reader and a writer for the one format that matters in practice: RIFF/WAVE
-// (or RF64) carrying whole numbers of 8 to 32 bits, or floats of 32 or 64. That
-// covers what users
+// (or RF64) carrying whole numbers of 8 to 32 bits, floats of 32 or 64, or the
+// telephone's eight bits, A-law and mu-law. That covers what users
 // actually drop on a plugin (impulse responses, samples) and what a standalone
 // build renders out. Compressed formats are somebody else's job: the OS ships
 // codecs, and a plugin that decodes MP3 itself is carrying liability, not value.
@@ -73,10 +73,12 @@ inline bool isWide(const uint8_t* magic) {
 }
 
 /** How one sample is stored. */
-enum class Sample { None, Pcm8, Pcm16, Pcm24, Pcm32, Float32, Float64 };
+enum class Sample { None, Pcm8, Pcm16, Pcm24, Pcm32, Float32, Float64, ALaw, MuLaw };
 
 inline size_t bytesOf(Sample kind) {
   switch (kind) {
+    case Sample::ALaw:
+    case Sample::MuLaw:
     case Sample::Pcm8: return 1;
     case Sample::Pcm16: return 2;
     case Sample::Pcm24: return 3;
@@ -99,11 +101,28 @@ inline size_t bytesOf(Sample kind) {
 inline Sample sampleOf(uint16_t format, uint16_t bits, uint16_t channels, uint16_t frameBytes) {
   if (format == 3)
     return bits == 32 ? Sample::Float32 : (bits == 64 ? Sample::Float64 : Sample::None);
+  if (format == 6 || format == 7)
+    return bits != 8 ? Sample::None : (format == 6 ? Sample::ALaw : Sample::MuLaw);
   if (format != 1 || bits < 8 || bits > 32) return Sample::None;
   unsigned bytes = (bits + 7u) / 8u;
   if (bytes == 3 && frameBytes == channels * 4u) bytes = 4;
   static const Sample kinds[] = {Sample::Pcm8, Sample::Pcm16, Sample::Pcm24, Sample::Pcm32};
   return kinds[bytes - 1];
+}
+
+/** A byte of G.711 as the 16-bit step it stands for: a sign, three bits of
+ *  octave and four of where in it. mu-law is kept with every bit turned over,
+ *  A-law with every other one. */
+inline int32_t muLawStep(uint8_t byte) {
+  const unsigned v = (uint8_t) ~byte;
+  const int32_t size = (int32_t) ((((v & 0x0fu) << 3) + 0x84u) << ((v >> 4) & 7u)) - 0x84;
+  return (v & 0x80u) ? -size : size;
+}
+inline int32_t aLawStep(uint8_t byte) {
+  const unsigned v = byte ^ 0x55u, octave = (v >> 4) & 7u;
+  unsigned size = ((v & 0x0fu) << 4) + 8u;
+  if (octave > 0) size = (size + 0x100u) << (octave - 1u);
+  return (v & 0x80u) ? (int32_t) size : -(int32_t) size;
 }
 
 /** `count` of them as floats. One that is not a number is silence: a filter it
@@ -148,6 +167,12 @@ inline void toFloats(Sample kind, const uint8_t* in, float* out, size_t count) {
         out[i] = v > -3.0e38 && v < 3.0e38 ? usable((float) v) : 0.0f;
       }
       break;
+    case Sample::ALaw:
+      for (size_t i = 0; i < count; ++i) out[i] = (float) aLawStep(in[i]) / 32768.0f;
+      break;
+    case Sample::MuLaw:
+      for (size_t i = 0; i < count; ++i) out[i] = (float) muLawStep(in[i]) / 32768.0f;
+      break;
     case Sample::None: break;
   }
 }
@@ -170,6 +195,8 @@ inline AiffSamples aiffSamplesOf(uint16_t bits, const uint8_t* encoding) {
     if (named("fl64") || named("FL64")) out.kind = Sample::Float64;
     if (named("in24")) out.kind = Sample::Pcm24;
     if (named("in32")) out.kind = Sample::Pcm32;
+    if (named("alaw") || named("ALAW")) out.kind = Sample::ALaw;
+    if (named("ulaw") || named("ULAW")) out.kind = Sample::MuLaw;
     if (out.kind != Sample::None) return out;
     out.bigEndian = !named("sowt");
     out.known = !out.bigEndian || named("NONE") || named("twos");

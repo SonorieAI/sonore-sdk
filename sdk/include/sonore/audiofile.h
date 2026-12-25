@@ -155,7 +155,8 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
 
 /** Read an AIFF or AIFF-C file: 8 to 32-bit PCM, big-endian ("NONE") or
  *  little-endian ("sowt", what modern Macs actually write), and the 32 and
- *  64-bit float an editor saves its own work in ("fl32", "fl64"). */
+ *  64-bit float an editor saves its own work in ("fl32", "fl64"), and G.711
+ *  ("alaw", "ulaw"). */
 inline bool readAiff(const char* path, WavData* out, size_t maxSamples = kMaxDecodedSamples) {
   if (!path || !out) return false;
   // The whole file is read into memory, as readWav does -- and capped as it

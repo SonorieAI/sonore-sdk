@@ -87,7 +87,7 @@ struct MidiFileData {
   /** Ticks per quarter note. The other SMF timing mode (SMPTE frames) is
    *  vanishingly rare in musical files and is refused rather than
    *  misinterpreted as a tick count. */
-  uint16_t ticksPerQuarter = 480;
+  uint16_t ticksPerQuarter = 480; ///< 1 to 32767; the format has no room for more.
   std::vector<MidiTrack> tracks; ///< In the file's order; the first holds the tempo map when written.
   /** Every track's tempo changes, sorted by tick. */
   std::vector<MidiTempoEvent> tempoChanges;
@@ -352,9 +352,15 @@ inline bool readMidiFile(const char* path, MidiFileData* out) {
  *  Events are assumed sorted by tick; anything out of order would produce a
  *  negative delta, so it is clamped rather than wrapped. A gap longer than a
  *  delta can say (0x0FFFFFFF ticks) is bridged with empty text events, which
- *  readMidiFile() skips, so every event keeps its tick. */
+ *  readMidiFile() skips, so every event keeps its tick. False, with nothing
+ *  written, past what the format can say: 32767 ticks a quarter note and
+ *  65535 tracks. */
 inline bool writeMidiFile(const char* path, const MidiFileData& file) {
   if (!path || file.tracks.empty()) return false;
+  // The header has fifteen bits for the resolution, the sixteenth meaning
+  // SMPTE frames, and sixteen for the count. Past either, a file no reader
+  // opens and one said to hold a single track were written and called saved.
+  if (file.ticksPerQuarter > 0x7FFF || file.tracks.size() > 0xFFFF) return false;
   using namespace midifile;
 
   std::vector<uint8_t> out;
