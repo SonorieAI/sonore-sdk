@@ -182,6 +182,7 @@ struct XlibApi {
   Status (*XGetWindowAttributes)(::Display*, ::Window, ::XWindowAttributes*) = nullptr;
   int (*XDefaultScreen)(::Display*) = nullptr;
   ::Visual* (*XDefaultVisual)(::Display*, int) = nullptr;
+  ::Colormap (*XDefaultColormap)(::Display*, int) = nullptr;
   int (*XDefaultDepth)(::Display*, int) = nullptr;
   int (*XGrabPointer)(::Display*, ::Window, Bool, unsigned, int, int, ::Window, Cursor,
                       ::Time) = nullptr;
@@ -293,6 +294,7 @@ inline const XlibApi& xlib() {
     bind("XGetWindowAttributes", &a.XGetWindowAttributes);
     bind("XDefaultScreen", &a.XDefaultScreen);
     bind("XDefaultVisual", &a.XDefaultVisual);
+    bind("XDefaultColormap", &a.XDefaultColormap);
     bind("XDefaultDepth", &a.XDefaultDepth);
     bind("XGrabPointer", &a.XGrabPointer);
     bind("XUngrabPointer", &a.XUngrabPointer);
@@ -476,7 +478,7 @@ struct XdndAtoms {
   ::Atom selection = 0, typeList = 0, actionCopy = 0;
   ::Atom uriList = 0, plainText = 0, plainTextUtf8 = 0, property = 0, proxy = 0;
   /** The CLIPBOARD selection, and the pieces of answering a request for it. */
-  ::Atom clipboard = 0, utf8String = 0, targets = 0, clipboardProperty = 0;
+  ::Atom clipboard = 0, utf8String = 0, targets = 0, clipboardProperty = 0, incremental = 0;
 
   void intern(::Display* display) {
     const x11::XlibApi& x = x11::xlib();
@@ -500,6 +502,7 @@ struct XdndAtoms {
     utf8String = get("UTF8_STRING");
     targets = get("TARGETS");
     clipboardProperty = get("SonoreClipboard");
+    incremental = get("INCR");
   }
 };
 
@@ -1014,6 +1017,12 @@ public:
     // without it a tiling window manager puts a plugin's menu in its own tile.
     attrs.override_redirect = isPopup_ ? 1 : 0;
 
+    // Said, or both are the parent's -- and a parent of another depth, as a
+    // host's see-through window is, has none this window could use: the server
+    // refused it, and there was no editor.
+    attrs.border_pixel = 0;
+    attrs.colormap = x.XDefaultColormap(display_, screen);
+
     // Asked of the server before it is believed: the host's window may be gone.
     bool made = false;
     {
@@ -1021,7 +1030,7 @@ public:
       window_ = x.XCreateWindow(display_, parentWindow, isPopup_ ? screenX : 0,
                                 isPopup_ ? screenY : 0, (unsigned) width, (unsigned) height, 0,
                                 depth_, InputOutput, visual_,
-                                CWEventMask | CWBackPixmap | CWBitGravity | CWOverrideRedirect,
+                                CWEventMask | CWBackPixmap | CWBorderPixel | CWColormap | CWBitGravity | CWOverrideRedirect,
                                 &attrs);
       gc_ = window_ ? x.XCreateGC(display_, window_, 0, nullptr) : nullptr;
       made = window_ && gc_ && !trap.failed();
@@ -1806,20 +1815,57 @@ private:
            event->xselection.selection == ((NativeWindowX11*) self)->xdnd_.clipboard;
   }
 
-  void readClipboardReply(std::string* out) {
+  enum class Piece { None, Text, More };
+
+  /** What is on the clipboard's property, added to `out`, and the property
+   *  deleted -- which is how its owner knows that it was read. More when it is
+   *  only word that there is a great deal, to come in pieces. */
+  Piece readClipboardPiece(std::string* out) {
     const x11::XlibApi& x = x11::xlib();
-    ::Atom type = 0;
-    int format = 0;
-    unsigned long count = 0, remaining = 0;
-    unsigned char* data = nullptr;
-    if (x.XGetWindowProperty(display_, window_, xdnd_.clipboardProperty, 0, 65536, 1 /*delete*/,
-                             0 /*any*/, &type, &format, &count, &remaining, &data) != 0 ||
-        !data)
-      return;
-    // Text, that is. An owner with a great deal of it answers with a number, how
-    // much there is, and sends it in pieces to whoever asks for them.
-    if (format == 8) out->assign((const char*) data, (size_t) count);
-    x.XFree(data);
+    long at = 0; // in longs, whatever the format
+    for (;;) {
+      ::Atom type = 0;
+      int format = 0;
+      unsigned long count = 0, remaining = 0;
+      unsigned char* data = nullptr;
+      if (x.XGetWindowProperty(display_, window_, xdnd_.clipboardProperty, at, 65536, 1 /*delete*/,
+                               0 /*any*/, &type, &format, &count, &remaining, &data) != 0)
+        return Piece::None;
+      if (data && format == 8) out->append((const char*) data, (size_t) count);
+      if (data) x.XFree(data);
+      if (type == 0) return Piece::None;
+      if (type == xdnd_.incremental) return Piece::More;
+      if (format != 8 || remaining == 0) return Piece::Text; // deleted only once all of it is read
+      at += 65536;
+    }
+  }
+
+  /** The answer, all of it: an owner with a great deal of text puts down a
+   *  piece each time the last has been taken, and an empty one at the end. One
+   *  that stops half way has given nothing. */
+  void readClipboardReply(std::string* out) {
+    constexpr size_t kMost = 64u << 20;
+    Piece piece = readClipboardPiece(out);
+    if (piece == Piece::More) {
+      out->clear();
+      x11::xlib().XFlush(display_);
+      bool whole = false;
+      for (int waited = 0; waited < 200 && out->size() < kMost;) {
+        const size_t before = out->size();
+        piece = readClipboardPiece(out);
+        if (piece == Piece::None) {
+          usleep(1000);
+          ++waited;
+          continue;
+        }
+        whole = out->size() == before;
+        if (whole) break;
+        waited = 0;
+      }
+      if (!whole) out->clear();
+    }
+    while (!out->empty() && out->back() == '\0') out->pop_back(); // some count the terminator in
+    *out = pathio::wellFormedUtf8(*out);
   }
 
   /** The names have come, or the text, or word that there is none. */

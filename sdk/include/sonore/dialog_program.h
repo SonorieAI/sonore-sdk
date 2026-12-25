@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Sonore SDK: running zenity or kdialog, for message_box.h and file_dialog.h.
+// Sonore SDK: running zenity or kdialog, for message_box.h and file_dialog.h,
+// and notify-send for system_tray.h.
 //
 // Apart from process.h because every Linux plugin includes this: ChildProcess
 // reads its output on threads, and a plugin is not linked against the threads
@@ -128,6 +129,34 @@ int runProcess(const std::vector<std::string>& args, Session* session, std::stri
     reap();
   }
   return reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/** Run a program and not wait for it. By way of a shell that starts it and
+ *  ends: it is then nobody's child here, so nothing of ours -- a thread, in a
+ *  plugin the host may unload meanwhile -- has to stay until it is done. */
+inline bool runAside(const std::vector<std::string>& args) {
+  std::vector<std::string> all{"/bin/sh", "-c", "\"$@\" >/dev/null 2>&1 &", "sh"};
+  for (const std::string& a : args) all.push_back(pathio::wellFormedUtf8(a));
+  std::vector<char*> argv;
+  for (std::string& a : all) argv.push_back(&a[0]);
+  argv.push_back(nullptr);
+  posix_spawnattr_t attributes;
+  posix_spawnattr_init(&attributes);
+  sigset_t none, defaults;
+  sigemptyset(&none);
+  sigemptyset(&defaults);
+  for (int signal : {SIGTERM, SIGPIPE, SIGINT, SIGHUP, SIGCHLD}) sigaddset(&defaults, signal);
+  posix_spawnattr_setsigmask(&attributes, &none);
+  posix_spawnattr_setsigdefault(&attributes, &defaults);
+  posix_spawnattr_setflags(&attributes, (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
+  pid_t pid = -1;
+  const int spawned = posix_spawn(&pid, argv[0], nullptr, &attributes, argv.data(), environ);
+  posix_spawnattr_destroy(&attributes);
+  if (spawned != 0) return false;
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0)
+    if (errno != EINTR) return true; // reaped elsewhere (SIGCHLD ignored)
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 } // namespace dialogprogram

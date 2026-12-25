@@ -263,10 +263,83 @@ struct OtherProgram {
     XSendEvent(display, r.requestor, 0, 0, &reply);
     XFlush(display);
   }
+  /** The way of an owner with a great deal of text: how much there is, then a
+   *  piece whenever the last has been taken, then an empty one. */
+  void answersInPieces(const std::string& text, size_t piece, bool stops = false) {
+    XEvent e{};
+    for (int i = 0; i < 500; ++i) {
+      if (XCheckTypedWindowEvent(display, window, SelectionRequest, &e)) break;
+      usleep(1000);
+    }
+    if (e.type != SelectionRequest) return;
+    const XSelectionRequestEvent r = e.xselectionrequest;
+    XSelectInput(display, r.requestor, PropertyChangeMask);
+    XSync(display, True); // what it took the last time is not news
+    const long size = (long) text.size();
+    XChangeProperty(display, r.requestor, r.property, XInternAtom(display, "INCR", 0), 32, PropModeReplace,
+                    (const unsigned char*) &size, 1);
+    XEvent reply{};
+    reply.xselection.type = SelectionNotify;
+    reply.xselection.requestor = r.requestor;
+    reply.xselection.selection = r.selection;
+    reply.xselection.target = r.target;
+    reply.xselection.property = r.property;
+    XSendEvent(display, r.requestor, 0, 0, &reply);
+    XFlush(display);
+    for (size_t at = 0;; at += piece) {
+      bool taken = false;
+      for (int i = 0; i < 1000 && !taken; ++i) {
+        while (XPending(display) > 0) {
+          XNextEvent(display, &e);
+          if (e.type == PropertyNotify && e.xproperty.atom == r.property && e.xproperty.state == PropertyDelete)
+            taken = true;
+        }
+        if (!taken) usleep(500);
+      }
+      if (!taken || (stops && at > 0)) return;
+      const size_t n = at < text.size() ? std::min(piece, text.size() - at) : 0;
+      XChangeProperty(display, r.requestor, r.property, utf8, 8, PropModeReplace,
+                      (const unsigned char*) text.data() + (n ? at : 0), (int) n);
+      XFlush(display);
+      if (n == 0) return;
+    }
+  }
   ::Display* display;
   Window window;
   Atom clipboard, utf8;
 };
+
+/** A host whose own window can be seen through, which has another depth. */
+static void testInsideASeeThroughHost(::Display* poster) {
+  std::printf("\n-- inside a see-through window --\n");
+  XVisualInfo argb{};
+  if (!XMatchVisualInfo(poster, DefaultScreen(poster), 32, TrueColor, &argb)) {
+    std::printf("  ---- skipped: no 32-bit visual here ----\n");
+    return;
+  }
+  XSetWindowAttributes attrs{};
+  attrs.colormap = XCreateColormap(poster, DefaultRootWindow(poster), argb.visual, AllocNone);
+  const Window host = XCreateWindow(poster, DefaultRootWindow(poster), 0, 0, 200, 100, 0, 32, InputOutput,
+                                    argb.visual, CWColormap | CWBorderPixel | CWBackPixel, &attrs);
+  XMapWindow(poster, host);
+  XSync(poster, 0);
+  Component page;
+  Button button("Bypass");
+  button.setBounds({10.0f, 10.0f, 80.0f, 28.0f});
+  page.addChild(&button);
+  NativeWindowX11 editor;
+  check(editor.open((void*) (uintptr_t) host, page, 200, 100), "the editor opens in it");
+  XWindowAttributes got{};
+  if (editor.isOpen()) {
+    XGetWindowAttributes(poster, (Window) (uintptr_t) editor.handle(), &got);
+    check(got.map_state == IsViewable && got.width == 200, "and is on the screen");
+  }
+  editor.close();
+  page.removeChild(&button);
+  XDestroyWindow(poster, host);
+  XFreeColormap(poster, attrs.colormap);
+  XSync(poster, 0);
+}
 
 static void testClipboardWindows(::Display* poster) {
   std::printf("\n-- the clipboard, with more than one window about --\n");
@@ -336,6 +409,23 @@ static void testClipboardWindows(::Display* poster) {
     std::thread them([&] { other.answers(std::string(65, 'A'), XInternAtom(other.display, "INCR", 0)); });
     editor.getClipboardText(&got);
     check(got.empty(), "one that says how much there is to come has not said what");
+    them.join();
+  }
+  std::string much;
+  while (much.size() < 700000) much += "caf\xC3\xA9 " + std::to_string(much.size()) + "\n";
+  {
+    std::thread them([&] { other.answers(much, other.utf8); });
+    check(editor.getClipboardText(&got) && got == much, "700 KB is pasted whole");
+    them.join();
+  }
+  {
+    std::thread them([&] { other.answersInPieces(much, 65537); });
+    check(editor.getClipboardText(&got) && got == much, "and in pieces, which cut a letter in two");
+    them.join();
+  }
+  {
+    std::thread them([&] { other.answersInPieces(much, 65537, true); });
+    check(!editor.getClipboardText(&got) && got.empty(), "and not the half of it, from one that stops");
     them.join();
   }
   editor.close();
@@ -996,6 +1086,7 @@ int main() {
   check(distinct >= 4, msg);
 
   testMouseQueue(poster);
+  testInsideASeeThroughHost(poster);
 
   // ── A click on the button ────────────────────────────────────────────────
   Time when = 10000;
@@ -1725,6 +1816,57 @@ int main() {
     }
     check(!popup && heard == (std::vector<int>{1, 11}),
           "a choice opens the next menu, and that one's destroys them");
+
+    // A whole editor, whose menu has "Close" in it.
+    struct Page : AudioProcessorEditor {
+      ComboBox box;
+      Page() {
+        addChild(&box);
+        box.setItems({"Stay", "Close"});
+        box.setBounds({10.0f, 10.0f, 100.0f, 24.0f});
+      }
+      ~Page() override { removeChild(&box); }
+    };
+    for (const bool byKey : {false, true}) {
+      std::unique_ptr<NativeEditor> whole(new NativeEditor());
+      Page* page = nullptr;
+      int clocks = 0;
+      whole->setContentFactory([&](const EditorHost&) {
+        std::unique_ptr<Page> made(new Page());
+        page = made.get();
+        made->box.onChange = [&](int) { whole.reset(); };
+        return std::unique_ptr<AudioProcessorEditor>(std::move(made));
+      });
+      whole->onClock = [&] { ++clocks; };
+      if (!whole->open(nullptr, nullptr, 0, EditorHost(), 200, 100)) {
+        check(false, "an editor opens");
+        continue;
+      }
+      whole->pumpEvents();
+      page->openComboMenu(page->box);
+      const bool menuUp = whole->popup().isOpen();
+      const Window at = (Window) (uintptr_t) (byKey ? whole->handle() : whole->popup().handle());
+      if (byKey) {
+        for (const KeySym sym : {0xff54, 0xff0d}) { // down, and Return
+          XEvent e{};
+          e.xkey.type = x11::kKeyPressEvent;
+          e.xkey.window = at;
+          e.xkey.root = DefaultRootWindow(poster);
+          e.xkey.keycode = XKeysymToKeycode(poster, sym);
+          e.xkey.same_screen = 1;
+          XSendEvent(poster, at, 0, KeyPressMask, &e);
+        }
+      } else {
+        postButton(poster, at, ButtonPress, Button1, 20, 14 + (int) PopupMenu::kItemHeight, 0, 520000);
+      }
+      XFlush(poster);
+      for (int i = 0; i < 200 && whole; ++i) {
+        whole->pumpEvents();
+        usleep(2000);
+      }
+      check(menuUp && !whole && clocks > 0,
+            byKey ? "and with the keyboard" : "a choice in an editor's menu may destroy the editor");
+    }
   }
 
   // -- text/uri-list, the format XDND actually delivers --------------------

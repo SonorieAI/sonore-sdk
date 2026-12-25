@@ -53,11 +53,11 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "../apple_platform.h"
+#include "../dialog_program.h"
 #include "../message_manager.h"
 #include "../path_io.h"
 #include "bitmap.h"
@@ -83,12 +83,6 @@
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
-#else
-#include <spawn.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
-extern char** environ;
 #endif
 
 namespace sonore {
@@ -638,7 +632,7 @@ public:
 #elif defined(__APPLE__)
     return userNotifications() != nullptr;
 #else
-    return !findNotifySend().empty();
+    return !sonore::detail::dialogprogram::findOnPath("notify-send").empty();
 #endif
   }
 
@@ -804,25 +798,6 @@ private:
     const bool allowed = granted != NO;
     MessageManager::callAsync([allowed]() { getInstance()->settingsReceived(allowed); });
   }
-#else
-  static std::string findNotifySend() {
-#if defined(_WIN32)
-    return std::string();
-#else
-    const char* path = std::getenv("PATH");
-    if (!path) return std::string();
-    std::string all(path);
-    size_t start = 0;
-    while (start <= all.size()) {
-      size_t end = all.find(':', start);
-      if (end == std::string::npos) end = all.size();
-      const std::string candidate = all.substr(start, end - start) + "/notify-send";
-      if (end > start && access(candidate.c_str(), X_OK) == 0) return candidate;
-      start = end + 1;
-    }
-    return std::string();
-#endif
-  }
 #endif
 
   std::vector<Listener*> listeners_;
@@ -923,24 +898,15 @@ inline bool PushNotifications::sendLocalNotification(const Notification& n) {
                            (void*) nullptr);
   return true;
 #else
-  const std::string program = findNotifySend();
+  const std::string program = sonore::detail::dialogprogram::findOnPath("notify-send");
   if (program.empty()) return false;
-  // "--", or a title that starts with a dash is read as an option; and
-  // notify-send refuses to start on text that is not UTF-8.
-  std::vector<std::string> args{program, "--app-name=" + pathio::programName(), "--", pathio::wellFormedUtf8(n.title),
-                                pathio::wellFormedUtf8(n.body)};
-  std::vector<char*> argv;
-  for (std::string& a : args) argv.push_back(&a[0]);
-  argv.push_back(nullptr);
-  pid_t pid = -1;
-  if (posix_spawn(&pid, program.c_str(), nullptr, nullptr, argv.data(), environ) != 0) return false;
-  // Reaped on a thread of its own: notify-send returns at once, but a
-  // child left unreaped is a zombie for the life of the program.
-  std::thread([pid]() {
-    int status = 0;
-    waitpid(pid, &status, 0);
-  }).detach();
-  return true;
+  // It reads backslashes in the body as C does: a path would lose its own.
+  std::string body;
+  for (const char c : n.body) body.append(c == '\\' ? 2 : 1, c);
+  // "--", or a title that starts with a dash is read as an option.
+  return sonore::detail::dialogprogram::runAside(
+      {program, "--app-name=" + pathio::programName(), "--",
+       n.subtitle.empty() ? n.title : n.title + " - " + n.subtitle, body});
 #endif
 }
 

@@ -488,7 +488,7 @@ ScopedNoDenormals
 
 ### dialog_program.h
 
-running zenity or kdialog, for message_box.h and file_dialog.h
+running zenity or kdialog, for message_box.h and file_dialog.h,
 
 `sdk/include/sonore/dialog_program.h`
 

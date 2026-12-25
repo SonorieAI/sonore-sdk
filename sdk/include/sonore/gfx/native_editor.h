@@ -541,8 +541,12 @@ public:
       // there was no clock to give them, and a second counter would have been
       // a second answer to "what time is it" drifting against the first.
       const double now = (double) (++tickCount_) * kTickSeconds;
+      // What the plugin does in here, or on a choice from the menu, may destroy
+      // all of this: a "Close" in a menu, or a host that hears of the change.
+      const std::weak_ptr<char> still = life_;
 
       if (custom_) custom_->editorTick(now);
+      if (still.expired()) return;
       if (editor_) {
         editor_->sync();
         // Sections opening and closing. Re-ask the height only when something
@@ -562,6 +566,7 @@ public:
       // separate window with separate input, and something has to pump it or a
       // drop-down opens and then ignores the mouse.
       popup_.tick();
+      if (still.expired()) return;
       if (onClock) onClock();
     };
 
@@ -579,6 +584,7 @@ public:
       root_.reset();
       border_.reset();
       viewport_.reset();
+      keyboardDock_.reset();
       editor_.reset();
       custom_.reset();
       return false;
@@ -1097,6 +1103,7 @@ private:
   /** What the peers tick at. Named because two things now divide by it. */
   static constexpr double kTickSeconds = 0.033;
   uint64_t tickCount_ = 0;
+  std::shared_ptr<char> life_ = std::make_shared<char>();
   bool hasFont_ = false;
   CommandManager commands_;
   std::function<bool(const KeyPress&)> commandsRouterHook_;

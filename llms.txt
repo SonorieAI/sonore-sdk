@@ -136,7 +136,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [crypto.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/crypto.h): BlowFish, RSAKey and Primes -- the reference's cryptography -- and the
 - [delay.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/delay.h): the delay as a finished machine
 - [denormals.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/denormals.h): ScopedNoDenormals: turn off denormal arithmetic for the length of a block
-- [dialog_program.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/dialog_program.h): running zenity or kdialog, for message_box.h and file_dialog.h
+- [dialog_program.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/dialog_program.h): running zenity or kdialog, for message_box.h and file_dialog.h,
 - [distortion.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/distortion.h): distortion as one object
 - [dsp.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/dsp.h): the DSP toolkit. Header-only, allocation-free, dependency-free
 - [dynamic_eq.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/dynamic_eq.h): The dynamic equaliser: a band that compresses itself
