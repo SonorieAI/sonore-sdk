@@ -37,6 +37,7 @@ static const sonore::PluginDescriptor kDesc = {
 #include <sonore/auv3_wrapper.h>
 #else
 #include <sonore/au_wrapper.h>
+#include <sonore/host_au.h>
 #endif
 
 using namespace sonore;
@@ -275,6 +276,31 @@ static void testKind() {
   constexpr UInt32 kHeadphones = (102u << 16) | 2;
   check(host.set(kOut, Layout(kHeadphones)) == noErr && host.block(2) && heard({0, 1}),
         "headphones are left and right");
+
+  std::printf("-- in this SDK's own host --\n");
+  host::PluginDescription d;
+  d.format = "AudioUnit";
+  d.id = "aufx:La2t:Sonr";
+  std::string error;
+  const auto hosted = host::loadAudioUnit(d, &error);
+  check(hosted != nullptr, "it is opened");
+  if (!hosted) {
+    std::printf("       (%s)\n", error.c_str());
+    return;
+  }
+  const auto hears = [&](uint32_t channels, std::initializer_list<int> want) {
+    if (!hosted->prepare(48000.0, kFrames, channels)) return false;
+    Block io;
+    float* at[8];
+    for (int c = 0; c < 8; ++c) at[c] = io.samples[c];
+    AudioBlock<float> block(at, channels, kFrames);
+    g_roles.clear();
+    hosted->process(block, nullptr);
+    return heard(want);
+  };
+  check(hears(2, {0, 1}) && hears(6, {0, 1, 2, 3, 4, 5}) && hears(7, {0, 1, 2, 3, 4, 5, 8}),
+        "stereo, 5.1 and 6.1");
+  check(hears(8, {0, 1, 2, 3, 4, 5, 9, 10}), "and 7.1 with the back before the sides, as a WAV has it");
 }
 
 #endif

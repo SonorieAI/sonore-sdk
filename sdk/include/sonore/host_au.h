@@ -88,6 +88,7 @@
 #include <pthread.h>
 
 #include "apple_block.h"
+#include "apple_channel_layout.h"
 #include "core_midi_packets.h"
 #endif
 
@@ -1129,6 +1130,8 @@ private:
     return detail::auApi().getProperty(unit_, property, scope, element, &out, &size);
   }
 
+  void setMainLayout(AudioUnitScope scope, uint32_t channels);
+
   template <typename T>
   OSStatus setValue(AudioUnitPropertyID property, AudioUnitScope scope, AudioUnitElement element,
                     const T& value) {
@@ -1639,6 +1642,24 @@ inline void AuPlugin::listen() {
   }
 }
 
+/** Say which speaker each channel of a main bus is, wider than stereo: the
+ *  order this host has everywhere, a WAV's. A unit nobody told takes a Mac's
+ *  own, whose 7.1 has the sides before the back. By tag first, which is what
+ *  most units know a layout by. One that takes neither has no layouts. */
+inline void AuPlugin::setMainLayout(AudioUnitScope scope, uint32_t channels) {
+  if (channels <= 2 || channels > 8) return;
+  AudioChannelLayout layout{};
+  layout.mChannelLayoutTag = channels == 8 ? (188u << 16) | 8 : apple::usualLayoutTag(channels); // 188: WAVE_7_1
+  const auto set = [&] {
+    return detail::auApi().setProperty(unit_, kAudioUnitProperty_AudioChannelLayout, scope, 0, &layout,
+                                       (UInt32) apple::kLayoutHead) == noErr;
+  };
+  if (set()) return;
+  layout.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelBitmap;
+  layout.mChannelBitmap = (UInt32) defaultChannelMask(channels);
+  set();
+}
+
 inline bool AuPlugin::setStreamFormats(detail::AuChannelPair channels) {
   // Main output, then main input: the two widths that are being negotiated.
   const AudioStreamBasicDescription out = detail::auFloatFormat(sampleRate_, (UInt32) channels.out);
@@ -1655,6 +1676,8 @@ inline bool AuPlugin::setStreamFormats(detail::AuChannelPair channels) {
       return false;
     }
   }
+  if (inputBuses_ > 0) setMainLayout(kAudioUnitScope_Input, (uint32_t) channels.in);
+  setMainLayout(kAudioUnitScope_Output, (uint32_t) channels.out);
   // Every other bus keeps its width and takes the rate: a unit whose buses
   // disagree on the rate may refuse to initialise. A refusal here is noted,
   // not fatal -- host.h renders bus 0 only.

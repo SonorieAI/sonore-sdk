@@ -502,6 +502,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `AuPlugin`: a hosted Audio Unit wider than stereo is told which speaker each channel is, in the order `process()` has them. A 7.1 unit took the back pair for the sides.
 - `TextDragDispatcher`: a component that goes as the drag over it ends, a "drop it here" that is only there during one, is no longer dropped on after it is deleted.
 - macOS: a plugin with a `VBlankAttachment` can be unloaded with a display refresh still on its way to the main queue.
 - macOS: a menu bar item pressed from the keyboard or by VoiceOver no longer takes the application down, nor does an `onClick` that throws. An icon that is not square keeps its shape.
