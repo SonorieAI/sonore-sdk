@@ -1099,6 +1099,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(vst3_tuning_test PRIVATE sonore_sdk)
   target_include_directories(vst3_tuning_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME vst3_tuning COMMAND vst3_tuning_test)
+  # The names of a drum kit's keys, in both formats that have a place for them.
+  add_executable(note_names_test tests/note_names_test.cpp)
+  target_link_libraries(note_names_test PRIVATE sonore_sdk)
+  target_include_directories(note_names_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME note_names COMMAND note_names_test)
   # The MIDI stack's portable half against the inputs a review broke it with.
   add_executable(midi_stack_test tests/midi_stack_test.cpp)
   target_link_libraries(midi_stack_test PRIVATE sonore_sdk)

@@ -363,6 +363,7 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | `void loadFile(const char* purpose, const char* path)` | the page's file picker (`sonore.chooseFile(purpose)`) delivers a path |
 | `void setHostInfo(const sonore::HostInfo&)` / `void setTrackInfo(const sonore::TrackInfo&)` | which host, which track (name, colour) |
 | `int voiceCapacity() const` | a CLAP host learns the polyphony (voice-info), for voice stacking and MPE allocation |
+| `std::string noteName(int key) const` | the host's piano roll names the keys ("Kick", "Snare"); empty for a key without a name. CLAP, and VST3 for a plugin with factory presets |
 | `process(AudioBlock<float>& io, AudioBlock<float>& sidechain, const float* p)` | a second, key input bus |
 | `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, aux outputs, MPE expression, offline flag |
 | `process(AudioBlock<double>& io, const float* p)` | 64-bit processing where the host offers it; the toolkit's processors have double forms (`BiquadT<double>`, `DelayLine<N, double>`, `Oversampler<2, 33, double>`, ...) for a DSP written as a template |

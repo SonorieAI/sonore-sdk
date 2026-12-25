@@ -542,6 +542,11 @@ constexpr uint32_t kStateVersion = 6;
  */
 enum class StateScope { Session, Preset, Restore };
 
+/** The editor's width and height in a blob that was saved as a preset: it
+ *  speaks for neither the window nor the bypass, however it is loaded. An older
+ *  build reads any size that is not a size as "keep yours". */
+constexpr int32_t kNoEditorSize = -1;
+
 /** The longest preset name or file name the v6 field carries. */
 constexpr uint32_t kMaxStatePresetText = 4096;
 
@@ -574,6 +579,47 @@ inline void clampEditorSize(uint32_t* width, uint32_t* height) {
 // Opt-in, detected the same way as every other capability in this SDK: a DSP
 // that declares saveState/loadState gets its bag serialised with the session,
 // and one that does not pays nothing.
+/** Do the DSP's keys have names -- a drum kit's, a key switch's? It declares
+ *  `std::string noteName(int key) const`, empty for a key that has none, and
+ *  a host writes them beside the keys of its piano roll: CLAP's note-name, and
+ *  a VST3 program list's pitch names, which only a plugin with factory presets
+ *  has. Asked on the main thread. Names that change with a loaded kit are
+ *  asked for again after a state load, and after `consumeStateDirty()`. */
+template <typename T, typename = void>
+struct HasNoteNames : std::false_type {};
+/** The match for HasNoteNames: T declares `noteName(int) const`. */
+template <typename T>
+struct HasNoteNames<T, std::void_t<decltype(std::string(std::declval<const T&>().noteName(0)))>>
+    : std::true_type {};
+
+/** [main-thread] A key's name, as well-formed UTF-8, or empty. */
+template <typename T>
+inline std::string noteNameOf(const T& dsp, int key) {
+  if constexpr (HasNoteNames<T>::value) {
+    if (key >= 0 && key < 128) return pathio::wellFormedUtf8(std::string(dsp.noteName(key)));
+  } else {
+    (void) dsp;
+    (void) key;
+  }
+  return std::string();
+}
+
+/** [main-thread] All 128, as a number that moves when one of them does. */
+template <typename T>
+inline uint64_t noteNamesHash(const T& dsp) {
+  uint64_t h = 1469598103934665603ull; // FNV-1a
+  if constexpr (HasNoteNames<T>::value) {
+    for (int key = 0; key < 128; ++key) {
+      const std::string name = noteNameOf(dsp, key);
+      for (const char c : name) h = (h ^ (uint8_t) c) * 1099511628211ull;
+      h = (h ^ 0x100u) * 1099511628211ull;
+    }
+  } else {
+    (void) dsp;
+  }
+  return h;
+}
+
 /** Does the DSP say how many voices it has? A VoiceManager knows its own
  *  polyphony; a monophonic DSP has nothing to say and says nothing. */
 template <typename T, typename = void>
@@ -1049,6 +1095,10 @@ struct Instance {
    *  is still to be told it moved. */
   SharedParam voiceCountNow;
   SharedFlag voiceInfoDirty;
+  /** [main-thread] The note names as the host last asked for them. One that
+   *  never did is not told that they changed. */
+  uint64_t noteNamesAsked = 0;
+  bool askedNoteNames = false;
   /** What the DSP emitted this block, drained to the host after process. */
   MidiBuffer midiOut;
   /** Per-note expression for this block, and the decoder that fills it from
@@ -2275,6 +2325,57 @@ inline void announceVoiceInfoIfChanged(Instance* inst) {
 
 inline const clap_plugin_voice_info_t kVoiceInfoExt = {voiceInfoGet};
 
+// ── Note names: what a key plays, beside the piano roll ──────────────────────
+
+inline uint32_t noteNameCount(const clap_plugin_t* plugin) {
+  Instance* inst = self(plugin);
+  inst->askedNoteNames = true;
+  inst->noteNamesAsked = noteNamesHash(inst->dsp);
+  uint32_t n = 0;
+  for (int key = 0; key < 128; ++key) n += noteNameOf(inst->dsp, key).empty() ? 0u : 1u;
+  return n;
+}
+
+inline bool noteNameGet(const clap_plugin_t* plugin, uint32_t index, clap_note_name_t* out) {
+  if (!out) return false;
+  const Instance* inst = self(plugin);
+  for (int key = 0; key < 128; ++key) {
+    const std::string name = noteNameOf(inst->dsp, key);
+    if (name.empty() || index-- > 0) continue;
+    std::memset(out, 0, sizeof(*out));
+    size_t n = name.size();
+    if (n > sizeof(out->name) - 1) {
+      n = sizeof(out->name) - 1;
+      while (n > 0 && ((uint8_t) name[n] & 0xC0u) == 0x80u) --n; // not through a character
+    }
+    std::memcpy(out->name, name.data(), n);
+    out->port = -1;
+    out->channel = -1;
+    out->key = (int16_t) key;
+    return true;
+  }
+  return false;
+}
+
+/** [main-thread] Whether the names moved since the host asked for them, said
+ *  once for each time they do. */
+inline bool noteNamesMoved(Instance* inst) {
+  if (!HasNoteNames<SonoreDsp>::value || !inst->askedNoteNames) return false;
+  const uint64_t now = noteNamesHash(inst->dsp);
+  if (now == inst->noteNamesAsked) return false;
+  inst->noteNamesAsked = now;
+  return true;
+}
+
+inline void announceNoteNamesIfChanged(Instance* inst) {
+  if (!inst->host || !noteNamesMoved(inst)) return;
+  if (const auto* ext = static_cast<const clap_host_note_name_t*>(
+          inst->host->get_extension(inst->host, CLAP_EXT_NOTE_NAME)))
+    if (ext->changed) ext->changed(inst->host);
+}
+
+inline const clap_plugin_note_name_t kNoteNameExt = {noteNameCount, noteNameGet};
+
 // ── Remote controls: how the plugin looks on a hardware controller ───────────
 //
 // A host with an eight-knob controller has to decide which eight. Without this
@@ -2639,18 +2740,21 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
  *
  * `put` and `get` move bytes and return how many they moved; zero means the
  * stream is finished. Everything else about the format lives here, once.
+ * `scope` Preset leaves out what is the session's: see kNoEditorSize.
  */
 template <typename Put>
-inline bool saveStateBody(const Instance* inst, Put&& put) {
+inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session) {
   float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = settingOf(*inst, i);
   StateBag bag;
   saveDspState(inst->dsp, bag);
   std::vector<uint8_t> bagBytes;
   bag.serialise(bagBytes);
-  return writeStateFields(put, values, (uint8_t) (inst->bypass.engaged ? 1 : 0),
+  const bool session = scope == StateScope::Session;
+  return writeStateFields(put, values, (uint8_t) (session && inst->bypass.engaged ? 1 : 0),
                           inst->selectedPreset.load(std::memory_order_relaxed),
-                          (int32_t) inst->guiWidth, (int32_t) inst->guiHeight, inst->presets.selection(),
+                          session ? (int32_t) inst->guiWidth : kNoEditorSize,
+                          session ? (int32_t) inst->guiHeight : kNoEditorSize, inst->presets.selection(),
                           &bagBytes);
 }
 
@@ -2743,6 +2847,9 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   if (h.version >= 5) {
     int32_t editorSize[2] = {0, 0};
     if (!readExactly(editorSize, sizeof(editorSize))) return false;
+    // Saved as a preset, and one however it is loaded.
+    if (scope == StateScope::Session && editorSize[0] == kNoEditorSize && editorSize[1] == kNoEditorSize)
+      scope = StateScope::Restore;
     // Sanity-checked rather than trusted. A blob that has been through a
     // careless host, or a session written by a build with a different
     // default, can carry a size no screen has -- and a window restored at
@@ -2868,20 +2975,20 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   return true;
 }
 
-inline bool stateSave(const clap_plugin_t* plugin, const clap_ostream_t* stream) {
+inline bool stateSaveFor(const clap_plugin_t* plugin, const clap_ostream_t* stream, StateScope scope) {
   Instance* inst = self(plugin);
   return saveStateBody(inst, [stream](const void* data, size_t size) -> size_t {
     const int64_t wrote = stream->write(stream, data, size);
     return wrote > 0 ? (size_t) wrote : 0;
-  });
+  }, scope);
 }
 
-inline bool stateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
+inline bool stateLoadFor(const clap_plugin_t* plugin, const clap_istream_t* stream, StateScope scope) {
   Instance* inst = self(plugin);
   if (!loadStateBody(inst, [stream](void* data, size_t size) -> size_t {
         const int64_t got = stream->read(stream, data, size);
         return got > 0 ? (size_t) got : 0;
-      }))
+      }, scope))
     return false;
 
   // The host assumes parameter values only move when IT moves them; a state
@@ -2895,10 +3002,34 @@ inline bool stateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream)
             inst->host->get_extension(inst->host, CLAP_EXT_PARAMS)))
       hostParams->rescan(inst->host, CLAP_PARAM_RESCAN_VALUES);
   }
+  announceNoteNamesIfChanged(inst);
   return true;
 }
 
+inline bool stateSave(const clap_plugin_t* plugin, const clap_ostream_t* stream) {
+  return stateSaveFor(plugin, stream, StateScope::Session);
+}
+inline bool stateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
+  return stateLoadFor(plugin, stream, StateScope::Session);
+}
+
 inline const clap_plugin_state_t kStateExt = {stateSave, stateLoad};
+
+// clap.state-context: the same blob, with the host's word on what it is for. A
+// preset the host keeps -- in its own browser, under its own name -- brings its
+// sound, and neither bypasses the track it is loaded on nor resizes the window.
+// A project and a duplicate are the whole of it.
+inline bool stateContextSave(const clap_plugin_t* plugin, const clap_ostream_t* stream, uint32_t context) {
+  return stateSaveFor(plugin, stream,
+                      context == CLAP_STATE_CONTEXT_FOR_PRESET ? StateScope::Preset : StateScope::Session);
+}
+inline bool stateContextLoad(const clap_plugin_t* plugin, const clap_istream_t* stream, uint32_t context) {
+  // Restore: which preset of ours it was made from is the sound's to say.
+  return stateLoadFor(plugin, stream,
+                      context == CLAP_STATE_CONTEXT_FOR_PRESET ? StateScope::Restore : StateScope::Session);
+}
+
+inline const clap_plugin_state_context_t kStateContextExt = {stateContextSave, stateContextLoad};
 
 // ── User presets ─────────────────────────────────────────────────────────────
 //
@@ -3232,6 +3363,7 @@ inline void markDirtyIfNeeded(Instance* inst) {
     inst->stateDirty = false;
     return;
   }
+  announceNoteNamesIfChanged(inst); // a kit was loaded, say
   if (const auto* ext = static_cast<const clap_host_state_t*>(
           inst->host->get_extension(inst->host, CLAP_EXT_STATE))) {
     ext->mark_dirty(inst->host);
@@ -3372,6 +3504,10 @@ template <typename T, typename = void>
 struct AnyReadout : std::false_type {};
 template <typename T>
 struct AnyReadout<T, std::void_t<decltype(std::declval<T&>().readout(0))>> : std::true_type {};
+template <typename T, typename = void>
+struct AnyNoteName : std::false_type {};
+template <typename T>
+struct AnyNoteName<T, std::void_t<decltype(std::declval<T&>().noteName(0))>> : std::true_type {};
 } // namespace hookdetail
 static_assert(HasLatency<SonoreDsp>::value || !hookdetail::AnyLatency<SonoreDsp>::value,
               "SonoreDsp::latencySamples() must be const -- `int latencySamples() const` -- or no "
@@ -3388,6 +3524,9 @@ static_assert(HasGainReduction<SonoreDsp>::value || !hookdetail::AnyGainReductio
 static_assert(HasReadout<SonoreDsp>::value || !hookdetail::AnyReadout<SonoreDsp>::value,
               "SonoreDsp::readout() must be const -- `float readout(int index) const` -- or no "
               "wrapper sees it and every read-only parameter stays at its default");
+static_assert(HasNoteNames<SonoreDsp>::value || !hookdetail::AnyNoteName<SonoreDsp>::value,
+              "SonoreDsp::noteName() must be `std::string noteName(int key) const`, or no wrapper "
+              "sees it and the host's piano roll shows no names");
 
 template <typename T>
 inline uint32_t dspTail(const T& dsp) {
@@ -5538,6 +5677,7 @@ inline const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
   if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &kAudioPortsExt;
   if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &kNotePortsExt;
   if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &kStateExt;
+  if (std::strcmp(id, CLAP_EXT_STATE_CONTEXT) == 0) return &kStateContextExt;
   if (std::strcmp(id, CLAP_EXT_LATENCY) == 0) return &kLatencyExt;
   if (std::strcmp(id, CLAP_EXT_TAIL) == 0) return &kTailExt;
   // Offered only by a DSP that asked. A plugin that publishes this and
@@ -5555,6 +5695,7 @@ inline const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
     return &kRemoteControlsExt;
   // Offered only by an instrument that can actually answer. An effect has no
   // voices, and a DSP that never declared a capacity would be inventing one.
+  if (std::strcmp(id, CLAP_EXT_NOTE_NAME) == 0 && HasNoteNames<SonoreDsp>::value) return &kNoteNameExt;
   if (std::strcmp(id, CLAP_EXT_VOICE_INFO) == 0 && kDesc.isInstrument &&
       HasVoiceCapacity<SonoreDsp>::value)
     return &kVoiceInfoExt;

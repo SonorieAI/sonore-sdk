@@ -563,6 +563,9 @@ struct Plugin {
    *  published through it: it only says the host should be told, and the
    *  host then asks for the state the usual way. */
   clapwrap::SharedFlag stateDirty; // set on the audio thread, cleared on the main one
+  /** A state was loaded, and the note names may be another kit's: looked at
+   *  from the next poll, not from inside the host's own call. */
+  clapwrap::SharedFlag lookAtNoteNames;
   /** The last state blob applied, as a hash, so the controller's copy of the
    *  same restore is recognised rather than loaded a second time. */
   uint64_t lastStateHash = 0;
@@ -848,6 +851,7 @@ inline Steinberg_tresult applyStateBytes(Plugin* self, const std::vector<uint8_t
   if (!ok) return Steinberg_kResultFalse;
   self->lastStateHash = stateHash(bytes);
   self->haveLastState = true;
+  self->lookAtNoteNames = true;
   return Steinberg_kResultOk;
 }
 
@@ -2293,15 +2297,30 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE unitsGetProgramInfo(void*,
   return Steinberg_kResultFalse;
 }
 
+// The names of the keys as they are now, whichever program is asked about: a
+// kit is the plugin's state, and a program that is not loaded has none to ask.
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE unitsHasProgramPitchNames(
-    void*, Steinberg_Vst_ProgramListID, Steinberg_int32) {
+    void* self, Steinberg_Vst_ProgramListID listId, Steinberg_int32 programIndex) {
+  if (!hasPrograms() || listId != kProgramListId || programIndex < 0 || programIndex >= kDesc.numPresets)
+    return Steinberg_kResultFalse;
+  clapwrap::Instance& inst = ownerOfUnits(self)->shared;
+  inst.askedNoteNames = true;
+  inst.noteNamesAsked = clapwrap::noteNamesHash(inst.dsp);
+  for (int key = 0; key < 128; ++key)
+    if (!clapwrap::noteNameOf(inst.dsp, key).empty()) return Steinberg_kResultTrue;
   return Steinberg_kResultFalse;
 }
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE unitsGetProgramPitchName(
-    void*, Steinberg_Vst_ProgramListID, Steinberg_int32, Steinberg_int16,
-    Steinberg_Vst_String128) {
-  return Steinberg_kResultFalse;
+    void* self, Steinberg_Vst_ProgramListID listId, Steinberg_int32 programIndex, Steinberg_int16 midiPitch,
+    Steinberg_Vst_String128 name) {
+  if (!name || !hasPrograms() || listId != kProgramListId || programIndex < 0 ||
+      programIndex >= kDesc.numPresets)
+    return Steinberg_kResultFalse;
+  const std::string text = clapwrap::noteNameOf(ownerOfUnits(self)->shared.dsp, midiPitch);
+  if (text.empty()) return Steinberg_kResultFalse;
+  toString128(text.c_str(), name);
+  return Steinberg_kResultOk;
 }
 
 static Steinberg_Vst_UnitID SMTG_STDMETHODCALLTYPE unitsGetSelectedUnit(void*) { return 0; }
@@ -2585,6 +2604,19 @@ static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerPlainParamToNor
   return toNormalised(kDesc.params[id], plainValue);
 }
 
+/** [main-thread] The keys have other names than the host was given: its
+ *  program list changed, all of it. */
+inline void announceNoteNamesIfChanged(Plugin* plugin) {
+  if (!plugin->handler || !clapwrap::noteNamesMoved(&plugin->shared)) return;
+  Steinberg_Vst_IUnitHandler* units = nullptr;
+  if (plugin->handler->lpVtbl->queryInterface(plugin->handler, Steinberg_Vst_IUnitHandler_iid,
+                                              (void**) &units) != Steinberg_kResultOk ||
+      !units)
+    return;
+  units->lpVtbl->notifyProgramListChange(units, kProgramListId, -1 /*kAllProgramInvalid*/);
+  units->lpVtbl->release(units);
+}
+
 /**
  * [main-thread] Tell the host the session changed underneath it.
  *
@@ -2601,6 +2633,7 @@ static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerPlainParamToNor
  */
 inline void markDirtyIfNeeded(Plugin* plugin) {
   if (!plugin->stateDirty || !plugin->handler) return;
+  announceNoteNamesIfChanged(plugin); // a kit was loaded, say
   Steinberg_Vst_IComponentHandler2* handler2 = nullptr;
   if (plugin->handler->lpVtbl->queryInterface(plugin->handler,
                                               Steinberg_Vst_IComponentHandler2_iid,
@@ -2671,6 +2704,10 @@ inline void announceOwnStateLoad(Plugin* plugin) {
  *  plugin's own face otherwise waited for one. */
 inline void tellHostWhatMoved(Plugin* plugin) {
   notifyLatencyIfChanged(plugin);
+  if (plugin->lookAtNoteNames && plugin->handler) {
+    plugin->lookAtNoteNames = false;
+    announceNoteNamesIfChanged(plugin);
+  }
   markDirtyIfNeeded(plugin);
   clapwrap::reportOutputGuard(&plugin->shared);
 }

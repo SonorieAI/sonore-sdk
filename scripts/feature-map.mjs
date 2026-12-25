@@ -960,6 +960,17 @@ const MAP = [
    "(freedesktop trash, xdg-open) parsed against POSIX stubs here and run only " +
    "where CI runs Linux",
    "PresetProvider"],
+  ["client", "names for the keys (AudioProcessor::getNameForMidiNoteNumber)",
+   "clap_wrapper.h, vst3_wrapper.h: a DSP's `std::string noteName(int key) " +
+   "const`, as CLAP's note-name and as the pitch names of a VST3's factory " +
+   "programs. A kit loaded later is told to the host. " +
+   "tests/note_names_test.cpp",
+   "HasNoteNames"],
+  ["client", "clap.state-context",
+   "clap_wrapper.h: a state the host keeps as a preset brings the sound, and " +
+   "neither the bypass nor the window's size, whichever of the two " +
+   "extensions loads it. tests/user_presets_test.cpp",
+   "kStateContextExt"],
   ["client", "state dirty (the host's save prompt)",
    "clap_wrapper.h: a DSP that reports whether its state has changed since the " +
    "last save, so the host can ask before closing. Detected rather than " +

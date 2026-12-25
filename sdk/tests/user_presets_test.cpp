@@ -797,6 +797,68 @@ struct Plugin {
   void setParam(int i, float v) const { inst->params[i] = clampToRange(kDesc.params[i], v); }
 };
 
+/** A preset the HOST keeps, by clap.state-context: the header has three ways to
+ *  load one, and they are to do the same. */
+void testStateContext() {
+  std::printf("a preset the host keeps\n");
+  Plugin from, to;
+  if (!from.inst || !to.inst) return;
+  const auto* context = static_cast<const clap_plugin_state_context_t*>(
+      from.plugin->get_extension(from.plugin, CLAP_EXT_STATE_CONTEXT));
+  check(context != nullptr, "the plugin has clap.state-context");
+  if (!context) return;
+  const auto saveFor = [&](uint32_t what) {
+    std::vector<uint8_t> out;
+    clap_ostream_t os{&out, writeCb};
+    context->save(from.plugin, &os, what);
+    return out;
+  };
+  const auto loadFor = [&](const std::vector<uint8_t>& bytes, uint32_t what) {
+    Reader r{&bytes, 0};
+    clap_istream_t is{&r, readCb};
+    return context->load(to.plugin, &is, what);
+  };
+  const auto fresh = [&](bool bypassed) {
+    to.setParam(showcase::kDrive, 3.0f);
+    to.inst->dsp.setExpression("x");
+    to.inst->bypass.engaged = bypassed;
+    to.inst->guiWidth = 900;
+    to.inst->guiHeight = 600;
+  };
+  from.setParam(showcase::kDrive, 27.0f);
+  from.inst->dsp.setExpression("abs(tanh(x))");
+  from.inst->guiWidth = 1000;
+  from.inst->guiHeight = 700;
+  const std::vector<uint8_t> session = from.save();
+  for (const bool bypassed : {false, true}) {
+    from.inst->bypass.engaged = !bypassed;
+    const std::vector<uint8_t> whole = from.save(), preset = saveFor(CLAP_STATE_CONTEXT_FOR_PRESET);
+    bool ok[3] = {};
+    for (int way = 0; way < 3; ++way) {
+      fresh(bypassed);
+      const bool loaded = way == 0   ? loadFor(whole, CLAP_STATE_CONTEXT_FOR_PRESET)
+                          : way == 1 ? to.load(preset)
+                                     : loadFor(preset, CLAP_STATE_CONTEXT_FOR_PRESET);
+      ok[way] = loaded && std::fabs(to.param(showcase::kDrive) - 27.0f) < 1e-4f &&
+                to.inst->dsp.expression == "abs(tanh(x))" && to.inst->bypass.engaged == bypassed &&
+                to.inst->guiWidth == 900 && to.inst->guiHeight == 600;
+    }
+    const std::string on = bypassed ? "a bypassed track" : "a track";
+    check(ok[0], on + ": a session's state loaded as a preset brings the sound, and no bypass or window");
+    check(ok[1], on + ": one saved as a preset does when it is loaded as any state is");
+    check(ok[2], on + ": and when it is loaded as a preset");
+  }
+  from.inst->bypass.engaged = true;
+  for (const uint32_t what : {(uint32_t) CLAP_STATE_CONTEXT_FOR_DUPLICATE, (uint32_t) CLAP_STATE_CONTEXT_FOR_PROJECT}) {
+    fresh(false);
+    check(saveFor(what) == from.save() && loadFor(saveFor(what), what) && to.inst->bypass.engaged &&
+              to.inst->guiWidth == 1000 && to.inst->guiHeight == 700,
+          what == CLAP_STATE_CONTEXT_FOR_PROJECT ? "a project's is the whole of it" : "a duplicate is the whole of it");
+  }
+  from.inst->bypass.engaged = false;
+  check(from.save() == session, "and an ordinary save is what it was");
+}
+
 std::string describeIndex(const PresetManager& m) {
   const int i = m.currentIndex();
   return i < 0 ? std::string("none") : m.itemAt(i).name;
@@ -1711,6 +1773,7 @@ int main() {
   testStore(root);
   testTwoInstances(root);
   testPlugin(root);
+  testStateContext();
   testQueuedEdits();
   testDiscovery(root);
   testBar(root);
