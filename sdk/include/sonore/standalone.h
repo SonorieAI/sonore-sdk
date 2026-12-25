@@ -3183,6 +3183,7 @@ public:
     const int length = (int) std::strlen(title);
     property(x.XInternAtom(display_, "_NET_WM_NAME", 0), x.XInternAtom(display_, "UTF8_STRING", 0), 8, title, length);
     property(39 /*XA_WM_NAME*/, 31 /*XA_STRING*/, 8, title, length);
+    gfx::x11::nameProgram(display_, window_);
     x.XFlush(display_);
     return true;
   }

@@ -125,6 +125,7 @@ constexpr unsigned long kNoneResource = None;
 #undef KeyRelease
 #undef None
 
+#include "../path_io.h"
 #include "clipboard.h"
 #include "backing.h"
 #include "component.h"
@@ -342,6 +343,28 @@ inline const XlibApi& xlib() {
     return a;
   }();
   return api;
+}
+
+/** Say whose a window on the desktop is. A taskbar groups windows, and finds
+ *  their icon, by the class; a desktop that is told nothing shows "Unknown",
+ *  and has no process to offer to end when the window stops answering. */
+inline void nameProgram(::Display* display, ::Window window) {
+  const XlibApi& x = xlib();
+  const std::string name = pathio::programName();
+  std::string both = name; // the instance and the class, each with its end
+  both += '\0';
+  both += name;
+  both += '\0';
+  x.XChangeProperty(display, window, 67 /*XA_WM_CLASS*/, 31 /*XA_STRING*/, 8, PropModeReplace,
+                    (const unsigned char*) both.data(), (int) both.size());
+  // The process means something only beside the machine it is on.
+  char machine[256] = {};
+  if (gethostname(machine, sizeof(machine) - 1) != 0 || !machine[0]) return;
+  x.XChangeProperty(display, window, 36 /*XA_WM_CLIENT_MACHINE*/, 31 /*XA_STRING*/, 8, PropModeReplace,
+                    (const unsigned char*) machine, (int) std::strlen(machine));
+  const long pid = (long) getpid(); // a format of 32 is given in longs
+  x.XChangeProperty(display, window, x.XInternAtom(display, "_NET_WM_PID", 0), 6 /*XA_CARDINAL*/, 32, PropModeReplace,
+                    (const unsigned char*) &pid, 1);
 }
 
 /**

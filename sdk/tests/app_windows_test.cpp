@@ -349,6 +349,36 @@ static void testDocumentWindow() {
             "asked for while hidden, the window is on top once it shows");
       later.setVisible(false);
     }
+    {
+      // A new frame, which another title bar or other buttons need, for a
+      // window that is not at a size of its own just now.
+      DocumentWindow again("Remade", Colour(20, 20, 24), DocumentWindow::allButtons);
+      again.setResizable(true, false);
+      again.setWindowBounds(Rect(100, 100, 400, 300));
+      again.setVisible(true);
+      const auto home = [&again](const char* what) {
+        const Rect b = again.getWindowBounds();
+        const bool there = approx(b.x, 100) && approx(b.y, 100) && approx(b.w, 400) && approx(b.h, 300);
+        if (!there) std::printf("  at %g,%g %gx%g\n", b.x, b.y, b.w, b.h);
+        check(there, what);
+      };
+      home("where it was put");
+      again.setFullScreen(true);
+      again.setUsingNativeTitleBar(false);
+      check(again.isFullScreen() && again.getWindowBounds().w > 600.0f, "maximised, and still so with another title bar");
+      again.setFullScreen(false);
+      home("it goes back to the size it had");
+      again.setMinimised(true);
+      again.setUsingNativeTitleBar(true);
+      check(again.isMinimised() && again.isWindowVisible(), "minimised, and still so");
+      again.setMinimised(false);
+      home("and not to where Windows keeps minimised ones");
+      again.setKioskMode(true);
+      again.setUsingNativeTitleBar(false);
+      check(again.isKioskMode(), "the whole screen, and still so");
+      again.setKioskMode(false);
+      home("and back from that");
+    }
     w.setKioskMode(true);
     {
       MONITORINFO mi{};

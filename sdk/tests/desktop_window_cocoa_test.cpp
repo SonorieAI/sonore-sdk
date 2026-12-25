@@ -142,6 +142,18 @@ static void maximised() {
     check(!w.isFullScreen() && same(w.getWindowBounds(), 100, 100, 400, 300), "and shown so");
   }
   {
+    TestWindow w;
+    w.setResizable(true, false);
+    w.setWindowBounds(Rect(100, 100, 400, 300));
+    w.setVisible(true);
+    w.setFullScreen(true);
+    w.setUsingNativeTitleBar(false); // a new frame
+    check(w.isFullScreen() && w.getWindowBounds().w > 900.0f, "maximised, and still so with another title bar");
+    w.setFullScreen(false);
+    print("restored after that", w.getWindowBounds());
+    check(!w.isFullScreen() && same(w.getWindowBounds(), 100, 100, 400, 300), "it goes back to the size it had");
+  }
+  {
     TestWindow w; // of a fixed size
     w.setWindowBounds(Rect(100, 100, 400, 300));
     w.setVisible(true);

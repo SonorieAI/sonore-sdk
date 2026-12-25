@@ -849,6 +849,25 @@ public:
     return r;
   }
 
+  /** The client area it goes back to from maximised, minimised or the whole
+   *  screen; device pixels. */
+  Rect normalClient() const {
+    WINDOWPLACEMENT p{};
+    p.length = sizeof(p);
+    if (kiosk_) p = saved_;
+    else if (!hwnd_ || !GetWindowPlacement(hwnd_, &p)) return Rect();
+    RECT r = p.rcNormalPosition;
+    // Measured from the work area, but for a tool window.
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!(exStyle_ & WS_EX_TOOLWINDOW) && GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &info))
+      OffsetRect(&r, info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top);
+    RECT f{0, 0, 0, 0};
+    adjust(&f, kiosk_ ? savedStyle_ : (DWORD) GetWindowLongPtrW(hwnd_, GWL_STYLE));
+    return Rect((float) (r.left - f.left), (float) (r.top - f.top), (float) (r.right - f.right - r.left + f.left),
+                (float) (r.bottom - f.bottom - r.top + f.top));
+  }
+
   void setClientDevice(int x, int y, int w, int h, bool move) {
     if (!hwnd_) return;
     RECT r{x, y, x + w, y + h};
@@ -1019,14 +1038,14 @@ private:
 
   /** Client rectangle -> window rectangle, at this window's DPI when the
    *  system can say (the frame's border is thicker at 200%). */
-  void adjust(RECT* r) const {
+  void adjust(RECT* r) const { adjust(r, hwnd_ ? (DWORD) GetWindowLongPtrW(hwnd_, GWL_STYLE) : style_); }
+  void adjust(RECT* r, DWORD style) const {
     typedef BOOL(WINAPI * AdjustForDpiFn)(LPRECT, DWORD, BOOL, DWORD, UINT);
     static const AdjustForDpiFn forDpi = [] {
       HMODULE user32 = GetModuleHandleW(L"user32.dll");
       return user32 ? (AdjustForDpiFn) (void*) GetProcAddress(user32, "AdjustWindowRectExForDpi")
                     : nullptr;
     }();
-    const DWORD style = hwnd_ ? (DWORD) GetWindowLongPtrW(hwnd_, GWL_STYLE) : style_;
     const DWORD ex = hwnd_ ? (DWORD) GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) : exStyle_;
     if (forDpi) forDpi(r, style, FALSE, ex, (UINT) std::lround(scale() * 96.0f));
     else AdjustWindowRectEx(r, style, FALSE, ex);
@@ -1320,6 +1339,18 @@ public:
                 (float) content.size.width, (float) content.size.height);
   }
 
+  /** The content rectangle it goes back to. For a window on its way out:
+   *  AppKit keeps the size a zoomed one had to itself, and the way to be told
+   *  is to zoom it back, off the screen. */
+  Rect normalClient() {
+    if (isKiosk()) return beforeKiosk_.w > 0.0f ? beforeKiosk_ : clientRect();
+    if (isMaximised()) {
+      cocoa::msg<void>(window_, sel_registerName("orderOut:"), (id) nullptr);
+      setMaximised(false);
+    }
+    return clientRect();
+  }
+
   void setClientRect(const Rect& r) {
     if (!window_) return;
     const double top = NativeWindowCocoa::primaryScreenTop();
@@ -1383,6 +1414,7 @@ public:
   /** The system's own full-screen space. */
   void setKiosk(bool on) {
     if (!window_ || on == isKiosk()) return;
+    if (on) beforeKiosk_ = clientRect();
     cocoa::msg<void>(window_, sel_registerName("toggleFullScreen:"), (id) nullptr);
   }
   bool isKiosk() const {
@@ -1481,6 +1513,7 @@ private:
   bool pendingMinimise_ = false;
   bool fixedZoomed_ = false;  // maximised, a window of a fixed size
   cocoa::CGRect2 unzoomed_{}; // where it was before
+  Rect beforeKiosk_;          // and before it had the whole screen
 };
 
 /** NO, always: closing is the owner's decision (userTriedToCloseWindow). */
@@ -1605,6 +1638,7 @@ public:
                                                                        : "_NET_WM_WINDOW_TYPE_NORMAL");
     x.XChangeProperty(display_, window_, atom("_NET_WM_WINDOW_TYPE"), 4, 32, PropModeReplace,
                       (const unsigned char*) &type, 1);
+    x11::nameProgram(display_, window_);
     askedW_ = w;
     askedH_ = h;
     writeSizeHints(px, py, !centre);
@@ -1725,6 +1759,9 @@ public:
     x11::xlib().XFlush(display_);
   }
 
+  /** Where it was before it was maximised or had the whole screen. */
+  Rect normalClient() const { return (maximised_ || kiosk_) && normal_.w > 0.0f ? normal_ : clientDevice(); }
+
   void centre(int w, int h) {
     if (!display_) return;
     const x11::XlibApi& x = x11::xlib();
@@ -1739,6 +1776,7 @@ public:
   }
 
   void setMaximised(bool on) {
+    noteNormal();
     maximised_ = on;
     limitsChanged();
     if (managed_) changeState(on, atom("_NET_WM_STATE_MAXIMIZED_VERT"), atom("_NET_WM_STATE_MAXIMIZED_HORZ"));
@@ -1759,6 +1797,7 @@ public:
   bool isMinimised() const { return pendingMinimise_ || minimised_; }
 
   void setKiosk(bool on) {
+    noteNormal();
     kiosk_ = on;
     limitsChanged();
     if (managed_) changeState(on, atom("_NET_WM_STATE_FULLSCREEN"), 0);
@@ -1832,6 +1871,7 @@ public:
           if (event.xconfigure.window == window_) {
             // Its answer, or a later one: not that of the request before.
             if (event.xconfigure.serial >= askedSerial_) unanswered_ = false;
+            if (managed_) noteNormal();
             owner_->frameClientResized(event.xconfigure.width, event.xconfigure.height);
             if (gone()) return;
           }
@@ -1906,6 +1946,15 @@ private:
                                 (const unsigned char*) states.data(), (int) states.size());
   }
 
+  /** Where it is, while that is a place of its own. */
+  void noteNormal() {
+    if (!display_ || maximised_ || kiosk_) return;
+    const Rect now = clientDevice();
+    if (now.x == normal_.x && now.y == normal_.y && now.w == normal_.w && now.h == normal_.h) return;
+    before_ = normal_;
+    normal_ = now;
+  }
+
   struct States {
     bool above = false, maximised = false, kiosk = false;
   };
@@ -1932,6 +1981,10 @@ private:
   void readStates() {
     const States s = currentStates();
     if (s.maximised == maximised_ && s.kiosk == kiosk_) return;
+    // The new size may have come before the news of why: then the one that
+    // was noted last is the big one, and the one before it is what it had.
+    if (!maximised_ && !kiosk_ && before_.w > 0.0f && before_.w * before_.h < normal_.w * normal_.h)
+      normal_ = before_;
     maximised_ = s.maximised;
     kiosk_ = s.kiosk;
     limitsChanged();
@@ -2041,6 +2094,8 @@ private:
   // The last bounds asked for, and whether they are still to be answered.
   long askedW_ = 1, askedH_ = 1;
   Rect asked_;
+  // Its bounds when it had some of its own, and the ones before those.
+  Rect normal_, before_;
   unsigned long askedSerial_ = 0, stateSerial_ = 0;
   std::chrono::steady_clock::time_point askedAt_{};
   mutable bool unanswered_ = false;
@@ -2073,6 +2128,7 @@ public:
   bool isMinimised() const { return false; }
   void setKiosk(bool) {}
   bool isKiosk() const { return false; }
+  Rect normalClient() const { return Rect(); }
   void setAlpha(float) {}
   void toFront(bool) {}
   bool isActive() const { return false; }
@@ -2244,9 +2300,17 @@ inline void TopLevelWindow::setWindowAlpha(float alpha) {
 
 inline void TopLevelWindow::recreateFrame() {
   if (!frame_) return;
-  const Rect bounds = getWindowBounds();
-  const bool wasVisible = frame_->isShowing();
-  const bool wasMaximised = frame_->isMaximised();
+  // Not the bounds it has now where those are the whole screen, or nowhere:
+  // the new frame has to know what it goes back to.
+  const bool wasMaximised = frame_->isMaximised(), wasMinimised = frame_->isMinimised();
+  const bool wasKiosk = frame_->isKiosk();
+  const bool wasVisible = frame_->isShowing() || (visible_ && wasMinimised);
+  Rect bounds = getWindowBounds();
+  if (wasMaximised || wasMinimised || wasKiosk) {
+    const float s = getDesktopScale();
+    const Rect normal = frame_->normalClient();
+    if (normal.w > 0.0f && normal.h > 0.0f) bounds = Rect(normal.x / s, normal.y / s, normal.w / s, normal.h / s);
+  }
   closePeer();
   frame_->destroy();
   frame_.reset();
@@ -2256,10 +2320,12 @@ inline void TopLevelWindow::recreateFrame() {
   visible_ = false;
   if (!ensureFrame()) return;
   if (wasMaximised) frame_->setMaximised(true);
+  if (wasMinimised) frame_->setMinimised(true);
   if (wasVisible) {
     visible_ = true;
     frame_->show(true);
   }
+  if (wasKiosk) frame_->setKiosk(true);
 }
 
 inline float TopLevelWindow::getDesktopScale() const {

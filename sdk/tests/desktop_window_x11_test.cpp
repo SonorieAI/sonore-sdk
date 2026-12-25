@@ -631,6 +631,58 @@ static void closing() {
   check(true, "a window deleted before the server has shown it");
 }
 
+/** A new frame, which another title bar or other buttons need. */
+static void remade() {
+  Desktop desk;
+  TestWindow w;
+  w.setResizable(true, false);
+  w.setWindowBounds(Rect(100, 100, 400, 300));
+  w.setVisible(true);
+  pump();
+  {
+    const ::Window id = Desktop::of(w);
+    ::Atom type;
+    int format = 0;
+    unsigned long n = 0, left = 0;
+    unsigned char* data = nullptr;
+    XGetWindowProperty(desk.d, id, 67 /*XA_WM_CLASS*/, 0, 256, False, 31 /*XA_STRING*/, &type, &format, &n, &left, &data);
+    const std::string both = data ? std::string((const char*) data, n) : std::string();
+    if (data) XFree(data);
+    std::string self = "desktop_window_x11_test";
+    if (both.find(self) != 0) self = both.substr(0, both.find('\0')); // built by another name
+    check(!self.empty() && both == self + '\0' + self + '\0', "a window says what program it is of");
+    const std::vector<long> pid = desk.longs(id, "_NET_WM_PID");
+    check(pid.size() == 1 && pid[0] == (long) getpid(), "and which process");
+  }
+  w.setFullScreen(true);
+  pump();
+  w.setUsingNativeTitleBar(false);
+  pump();
+  check(w.isFullScreen() && w.getWindowBounds().w > 900.0f, "maximised, and still so with another title bar");
+  w.setFullScreen(false);
+  pump();
+  print("restored after that", desk.area(Desktop::of(w)));
+  check(same(w.getWindowBounds(), 100, 100, 400, 300), "it goes back to the size it had");
+  desk.maximise(w, true); // by the user this time
+  pump();
+  w.setUsingNativeTitleBar(true);
+  pump();
+  w.setFullScreen(false);
+  pump();
+  print("and after the user's", w.getWindowBounds());
+  check(same(w.getWindowBounds(), 100, 100, 400, 300), "maximised by the user, as well");
+  w.setKioskMode(true);
+  pump();
+  w.setUsingNativeTitleBar(false);
+  pump();
+  const Rect all = desk.area(desk.root);
+  check(w.isKioskMode() && same(desk.area(Desktop::of(w)), 0, 0, all.w, all.h), "the whole screen, and still so");
+  w.setKioskMode(false);
+  pump();
+  print("and after the whole screen", w.getWindowBounds());
+  check(same(w.getWindowBounds(), 100, 100, 400, 300), "and back from that");
+}
+
 static void drawnBar() {
   Desktop desk;
   TestWindow w;
@@ -685,7 +737,8 @@ int main() {
   };
   const Case cases[] = {{"shown, moved, remade", shown}, {"the keyboard", keyboard},       {"maximised", maximised},
                         {"minimised", minimised},        {"asked while hidden", askedWhileHidden}, {"sizes", sizes},
-                        {"closing", closing},            {"a drawn title bar", drawnBar}};
+                        {"closing", closing},            {"a drawn title bar", drawnBar},
+                        {"a frame made again", remade}};
   for (const Case& c : cases) {
     std::printf("\n-- %s --\n", c.name);
     std::fflush(stdout);

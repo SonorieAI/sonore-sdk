@@ -927,7 +927,7 @@ inline bool PushNotifications::sendLocalNotification(const Notification& n) {
   if (program.empty()) return false;
   // "--", or a title that starts with a dash is read as an option; and
   // notify-send refuses to start on text that is not UTF-8.
-  std::vector<std::string> args{program, "--app-name=Sonore", "--", pathio::wellFormedUtf8(n.title),
+  std::vector<std::string> args{program, "--app-name=" + pathio::programName(), "--", pathio::wellFormedUtf8(n.title),
                                 pathio::wellFormedUtf8(n.body)};
   std::vector<char*> argv;
   for (std::string& a : args) argv.push_back(&a[0]);

@@ -68,6 +68,21 @@ inline std::string wellFormedUtf8(const std::string& text) {
   return out.append(text, copied, std::string::npos);
 }
 
+#if !defined(_WIN32) && !defined(__APPLE__)
+/** What the running program is called: its file's name. In a plugin that is
+ *  the host's. What a Linux desktop knows a window or a notification by. */
+inline std::string programName() {
+  char path[4096];
+  const ssize_t n = ::readlink("/proc/self/exe", path, sizeof(path));
+  std::string name = n > 0 && n < (ssize_t) sizeof(path) ? std::string(path, (size_t) n) : std::string();
+  const std::string gone = " (deleted)"; // the kernel's, once it has been updated
+  if (name.size() > gone.size() && name.compare(name.size() - gone.size(), gone.size(), gone) == 0)
+    name.resize(name.size() - gone.size());
+  name.erase(0, name.find_last_of('/') + 1); // npos + 1 is 0
+  return name.empty() ? std::string("Sonore") : wellFormedUtf8(name);
+}
+#endif
+
 #if defined(_WIN32)
 /** UTF-8 to UTF-16, by hand so this header needs no Windows API. A malformed
  *  sequence becomes U+FFFD, which names no file -- an open that fails rather
