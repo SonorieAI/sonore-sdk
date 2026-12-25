@@ -144,6 +144,28 @@ static void checkAtomOutput(const std::string& fixtureBundle) {
       plugin->process(io, &note);
       const int echoed = plugin->producedMidi().getNumEvents();
       check(echoed == 1, "a plugin echoing a note hands back one note");
+      // SysEx was sent neither way, a program change went out a byte too long
+      // and came back, at its own two, not at all.
+      {
+        sonore::MidiBuffer mixed;
+        const uint8_t dump[] = {0xF0, 0x7D, 1, 2, 3, 4, 5, 6, 0xF7};
+        mixed.addEvent(sonore::MidiMessage(0xC1, 42, 0), 3);
+        mixed.addSysex(dump, sizeof(dump), 10);
+        mixed.addEvent(sonore::MidiMessage::noteOn(0, 61, 90), 20);
+        plugin->process(io, &mixed);
+        const sonore::MidiBuffer& back = plugin->producedMidi();
+        const bool whole = back.getNumSysex() == 1 && back.sysexBegin()->length == sizeof(dump) &&
+                           back.sysexBegin()->samplePosition == 10 &&
+                           std::memcmp(back.sysexData(*back.sysexBegin()), dump, sizeof(dump)) == 0;
+        int program = -1;
+        for (const auto& e : back)
+          if (e.message.isProgramChange()) program = e.message.getProgramChangeNumber();
+        char text[200];
+        std::snprintf(text, sizeof(text), "SysEx goes in and comes back whole (%d back), and a program change is "
+                      "its two bytes (number %d back; %s bytes heard, 14 sent)", back.getNumSysex(), program,
+                      var("SONORE_LV2_ATOMS_MIDI_BYTES").c_str());
+        check(whole && program == 42 && back.getNumEvents() == 2 && var("SONORE_LV2_ATOMS_MIDI_BYTES") == "14", text);
+      }
 
       // A caller's MidiBuffer does not know how long the block is, and may
       // hold positions at or past its end. CLAP moved such an event inside;

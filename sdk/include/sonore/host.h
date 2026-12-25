@@ -918,7 +918,11 @@ public:
    *  CLAP plugin is started here, on the first block, and one that refuses
    *  to start is not processed either, and is asked again next block. Nor
    *  is an LV2 plugin during a loadState() on another thread: its format
-   *  gives a state restore the instance to itself. */
+   *  gives a state restore the instance to itself.
+   *
+   *  `midi`'s SysEx goes with its short messages, except to a CLAP plugin
+   *  whose notes are CLAP's own events, which has no place for either a
+   *  controller or a dump. */
   virtual void process(AudioBlock<float>& io, const MidiBuffer* midi = nullptr) = 0;
 
   // ── Buses besides the main one ────────────────────────────────────────────
@@ -1059,8 +1063,10 @@ public:
   /** [main-thread] Write everything the plugin needs to come back as it is
    *  into `out`, which is cleared first. Give the bytes back to loadState()
    *  of the same plugin: for VST3 (with a controller state), LV2 and LADSPA
-   *  they are framed in this host's own layout. False when the plugin keeps
-   *  no state or refused to save it. */
+   *  they are framed in this host's own layout. A parameter set since the
+   *  last block is in it: for CLAP and VST3 once audio has been idle for a
+   *  tenth of a second, and until then as soon as the next block has run.
+   *  False when the plugin keeps no state or refused to save it. */
   virtual bool saveState(std::vector<uint8_t>& out) const = 0;
   /** [main-thread] Restore what saveState() wrote, `size` bytes at `data`;
    *  nothing is kept once this returns. False for a blob the plugin or this
@@ -1708,6 +1714,9 @@ public:
     const auto* ext =
         static_cast<const clap_plugin_state_t*>(plugin_->get_extension(plugin_, CLAP_EXT_STATE));
     if (!ext) return false;
+    // What was set since the last block belongs in it. The plugin's state is
+    // what moves here, not anything a caller of this object can see.
+    const_cast<ClapPlugin*>(this)->flushWhileIdle();
     out.clear();
     clap_ostream_t stream{};
     stream.ctx = &out;
@@ -1847,13 +1856,10 @@ public:
     return guiExt_->set_size(plugin_, width, height);
   }
 
-  size_t drainParameterEdits(std::vector<ParamEdit>& out) override {
-    serviceMainThreadCallback();
-    // Two things can be owed at this point, and both are settled before the
-    // vector is handed over -- otherwise a caller that loads a preset and
-    // drains immediately, without processing a block first, learns nothing.
-    //
-    // The flush runs HERE only while audio is idle. An active plugin's flush
+  /** [main-thread] The changes no block has come to take, given to the plugin
+   *  with none. By drainParameterEdits(), and by saveState(). */
+  void flushWhileIdle() {
+    // It runs HERE only while audio is idle. An active plugin's flush
     // belongs to the audio thread and must never overlap process(): while
     // blocks are flowing, the next process() delivers and collects exactly
     // what a flush would, and the request stays up until audio stops. When
@@ -1882,6 +1888,13 @@ public:
         applyRescan(); // asked for from inside, with our events still in its hands
       }
     }
+  }
+
+  size_t drainParameterEdits(std::vector<ParamEdit>& out) override {
+    serviceMainThreadCallback();
+    // Before the vector is handed over, or a caller that loads a preset and
+    // drains immediately, without processing a block first, learns nothing.
+    flushWhileIdle();
     // What the plugin said, in order, collected by whichever thread ran it.
     size_t added = 0;
     ParamEdit edit;
@@ -1979,8 +1992,9 @@ private:
    *  so a dense block left notes hanging. */
   static constexpr size_t kMaxNoteBytes =
       (size_t) MidiBuffer::kMaxEvents *
-      (sizeof(clap_event_note_t) > sizeof(clap_event_midi_t) ? sizeof(clap_event_note_t)
-                                                              : sizeof(clap_event_midi_t));
+          (sizeof(clap_event_note_t) > sizeof(clap_event_midi_t) ? sizeof(clap_event_note_t)
+                                                                  : sizeof(clap_event_midi_t)) +
+      (size_t) MidiBuffer::kMaxSysex * sizeof(clap_event_midi_sysex_t);
   static constexpr int kGateFree = 0, kGateProcessing = 1, kGateFlushing = 2;
 
   /** This thread is the plugin's audio thread while one of these lives: what
@@ -2066,7 +2080,8 @@ private:
   void reserveEvents() {
     const bool notes = acceptsMidi_ || notesAsClap_;
     eventStorage_.assign((notes ? kMaxNoteBytes : 0) + params_.size() * sizeof(clap_event_param_value_t), 0);
-    const size_t maxEvents = (notes ? (size_t) MidiBuffer::kMaxEvents : 0) + params_.size();
+    const size_t maxEvents =
+        (notes ? (size_t) MidiBuffer::kMaxEvents + MidiBuffer::kMaxSysex : 0) + params_.size();
     eventOffsets_.reserve(maxEvents);
     eventPtrs_.reserve(maxEvents);
   }
@@ -2101,19 +2116,20 @@ private:
     });
 
     if (midi && (acceptsMidi_ || notesAsClap_)) {
-      for (const auto& entry : *midi) {
+      const int last = frames > 0 ? (int) frames - 1 : 0;
+      int at = 0; // and never back: SysEx keeps the order it was added in
+      const auto shortMessage = [&](const MidiBuffer::Entry& entry) {
         const MidiMessage& m = entry.getMessage();
-        const int last = frames > 0 ? (int) frames - 1 : 0;
-        const int at = entry.samplePosition < 0 ? 0 : entry.samplePosition;
+        at = (std::max)(at, (std::min)(entry.samplePosition, last));
         // A note port that speaks only CLAP's own dialect is given its notes
         // as CLAP note events; whatever has no CLAP spelling (a controller, a
         // bend) has nowhere to go on such a port and is left out.
         if (notesAsClap_) {
-          if (!m.isNoteOn() && !m.isNoteOff()) continue;
+          if (!m.isNoteOn() && !m.isNoteOff()) return;
           clap_event_note_t n{};
           n.header.size = sizeof(n);
           n.header.type = (uint16_t) (m.isNoteOn() ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF);
-          n.header.time = (uint32_t) (at > last ? last : at);
+          n.header.time = (uint32_t) at;
           n.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
           n.note_id = -1;
           n.port_index = 0;
@@ -2121,7 +2137,7 @@ private:
           n.key = (int16_t) m.getNoteNumber();
           n.velocity = m.getVelocity() / 127.0;
           append(&n, sizeof(n));
-          continue;
+          return;
         }
         clap_event_midi_t e{};
         e.header.size = sizeof(e);
@@ -2129,14 +2145,31 @@ private:
         // Inside the block, which CLAP requires of every event: a MidiBuffer
         // filled by a caller can hold a position at or past the end, and the
         // plugin was handed it as it was.
-        e.header.time = (uint32_t) (at > last ? last : at);
+        e.header.time = (uint32_t) at;
         e.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
         e.port_index = 0;
         e.data[0] = (uint8_t) m.getRawStatus();
         e.data[1] = (uint8_t) m.getRawData1();
         e.data[2] = (uint8_t) m.getRawData2();
         append(&e, sizeof(e));
-      }
+      };
+      // Its bytes stay where they are, in the caller's buffer, which outlives
+      // the call as CLAP asks. None of it was sent: a patch dump or a tuning
+      // reached a hosted Audio Unit and no other format.
+      const auto sysex = [&](const MidiBuffer::SysexEntry& entry) {
+        if (notesAsClap_) return;
+        at = (std::max)(at, (std::min)(entry.samplePosition, last));
+        clap_event_midi_sysex_t e{};
+        e.header.size = sizeof(e);
+        e.header.type = CLAP_EVENT_MIDI_SYSEX;
+        e.header.time = (uint32_t) at;
+        e.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+        e.port_index = 0;
+        e.buffer = midi->sysexData(entry);
+        e.size = entry.length;
+        append(&e, sizeof(e));
+      };
+      forEachInOrder(*midi, shortMessage, sysex);
     }
 
     for (size_t off : eventOffsets_)
@@ -4472,7 +4505,7 @@ public:
     setup.processMode = processMode_;
     setup.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
     setup.maxSamplesPerBlock = (Steinberg_int32) maxBlock_;
-    setup.sampleRate = sampleRate;
+    setup.sampleRate = sampleRate_;
     if (processor_->lpVtbl->setupProcessing(processor_, &setup) != Steinberg_kResultOk)
       return false;
 
@@ -4512,7 +4545,7 @@ public:
     // Room for a full MidiBuffer of notes, for a plugin with an event input
     // to hear them on. process() lists none for any other, and the 48 KB was
     // held by every effect for nothing.
-    if (acceptsMidi_) events_.reserve(MidiBuffer::kMaxEvents);
+    if (acceptsMidi_) events_.reserve((size_t) MidiBuffer::kMaxEvents + MidiBuffer::kMaxSysex);
     // queues_ carries BOTH the caller's queued parameter changes and the
     // controller messages translated out of this block's MIDI, so it is sized
     // for both. Sizing it for one would silently drop the other's tail.
@@ -4757,6 +4790,7 @@ public:
   }
 
   size_t drainParameterEdits(std::vector<ParamEdit>& out) override {
+    flushWhileIdle();
     const size_t before = out.size();
     // What the plugin said through the component handler, in order, from
     // whichever thread it said it on.
@@ -4929,10 +4963,41 @@ private:
    */
   bool postToProcessor(Steinberg_Vst_ParamID id, double normalized) {
     const int index = paramIndex_.find((uint32_t) id);
-    if (index < 0 || (size_t) index >= params_.size()) return queued_.push({id, normalized});
+    if (index < 0 || (size_t) index >= params_.size()) {
+      if (!queued_.push({id, normalized})) return false;
+      queuedAny_.store(true, std::memory_order_release);
+      return true;
+    }
     pending_.post((size_t) index, normalized);
     return true;
   }
+  /** [main-thread] The changes no block has come to take, given to the
+   *  processor as VST3 has it: a process() of no samples and no buffers. It
+   *  heard them at its next block and not before, so a project saved while
+   *  the song was stopped had the values from before them, and an editor
+   *  drawing what its processor reports stood still.
+   *
+   *  Only with the plugin active and audio idle for a tenth of a second: until
+   *  then the next block does it. The gate keeps one that starts meanwhile
+   *  from running beside this. */
+  void flushWhileIdle();
+  /** Process() with this block's parameter changes, both ways: queues_ in,
+   *  and what the processor reports to the mailboxes. */
+  void callProcessor(Steinberg_Vst_ProcessData& data);
+  /** The host's own changes into queues_, which is empty before. */
+  void takeHostChanges();
+  static int64_t steadyNs() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+  static constexpr int64_t kIdleNs = 100000000;
+  /** Inside process(), on whichever thread. */
+  std::atomic<bool> gate_{false};
+  std::atomic<int64_t> lastProcessNs_{0};
+  /** A hidden parameter's change is waiting in queued_. */
+  std::atomic<bool> queuedAny_{false};
+
   PluginDescription desc_;
   std::vector<HostedParam> params_;
   ParamIdIndex paramIndex_;
@@ -5307,6 +5372,86 @@ inline void Vst3Plugin::readParameters() {
   outSlotOf_.assign(params_.size(), -1);
 }
 
+inline void Vst3Plugin::takeHostChanges() {
+  const auto deliver = [&](Steinberg_Vst_ParamID id, double value) {
+    ParamQueue pq;
+    pq.lpVtbl = paramQueueVtbl();
+    pq.id = id;
+    pq.value = value;
+    queues_.push_back(pq);
+  };
+  queuedAny_.store(false, std::memory_order_relaxed); // and then the queue: a later one says so again
+  QueuedParam q;
+  while (queues_.size() < kMaxQueuedParams && queued_.pop(q)) deliver(q.id, q.value);
+  pending_.take([&](size_t i, double value) { deliver((Steinberg_Vst_ParamID) params_[i].id, value); });
+}
+
+inline void Vst3Plugin::callProcessor(Steinberg_Vst_ProcessData& data) {
+  ParameterChanges changes{};
+  changes.lpVtbl = paramChangesVtbl();
+  changes.queues = &queues_;
+  data.inputParameterChanges = (Steinberg_Vst_IParameterChanges*) &changes;
+  // Room for what the plugin changed itself. Left null, a processor had no
+  // way to say so: a meter published as a read-only parameter never moved,
+  // and a value its DSP set stayed old in its editor.
+  outQueues_.clear();
+  OutParameterChanges outChanges{};
+  outChanges.lpVtbl = outParamChangesVtbl();
+  outChanges.queues = &outQueues_;
+  outChanges.index = &paramIndex_;
+  outChanges.slotOf = outSlotOf_.empty() ? nullptr : outSlotOf_.data();
+  outChanges.listedCount = outSlotOf_.size();
+  data.outputParameterChanges = (Steinberg_Vst_IParameterChanges*) &outChanges;
+
+  processThread_.store(std::this_thread::get_id(), std::memory_order_release);
+  processor_->lpVtbl->process(processor_, &data);
+  processThread_.store(std::thread::id(), std::memory_order_release);
+
+  bool reported = false;
+  for (const OutParamQueue& queue : outQueues_) {
+    if (queue.listed >= 0) outSlotOf_[(size_t) queue.listed] = -1; // ready for the next block
+    if (queue.points <= 0) continue;
+    if (queue.listed >= 0 && (size_t) queue.listed < outBoxCount_) {
+      Mailbox& box = outBoxes_[(size_t) queue.listed];
+      box.value.store(queue.value, std::memory_order_relaxed);
+      box.dirty.store(true, std::memory_order_release);
+      reported = true;
+    } else {
+      outChanges_.push({queue.id, queue.value}); // false when full: bounded, never grown
+    }
+  }
+  if (reported) outAny_.store(true, std::memory_order_release);
+}
+
+inline void Vst3Plugin::flushWhileIdle() {
+  if (!processor_ || !processing_) return;
+  if (!pending_.any() && !queuedAny_.load(std::memory_order_acquire)) return;
+  if (steadyNs() - lastProcessNs_.load(std::memory_order_relaxed) <= kIdleNs) return;
+  bool expected = false;
+  if (!gate_.compare_exchange_strong(expected, true, std::memory_order_acquire)) return;
+  queues_.clear();
+  takeHostChanges();
+  // Where the song stands, for a plugin that reads it without asking whether
+  // there is one: stopped.
+  Steinberg_Vst_ProcessContext context{};
+  context.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid |
+                  Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid;
+  context.sampleRate = sampleRate_;
+  context.projectTimeSamples = projectTime_;
+  context.tempo = 120.0;
+  context.timeSigNumerator = 4;
+  context.timeSigDenominator = 4;
+  EventList outEvents{}; // which refuses: there is no block for a note to be in
+  outEvents.lpVtbl = eventListVtbl();
+  Steinberg_Vst_ProcessData data{};
+  data.processMode = processMode_;
+  data.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+  data.outputEvents = (Steinberg_Vst_IEventList*) &outEvents;
+  data.processContext = &context;
+  callProcessor(data);
+  gate_.store(false, std::memory_order_release);
+}
+
 inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   produced_.clear(); // this block's emissions only, whether or not it is processed
   const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
@@ -5314,6 +5459,15 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   if (!processor_ || !processing_) return;
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
+  // Held against this only by flushWhileIdle(), after a tenth of a second
+  // with no block: the most it waits is the first one after a stop, for as
+  // long as a process() of no samples takes.
+  bool expected = false;
+  while (!gate_.compare_exchange_weak(expected, true, std::memory_order_acquire,
+                                      std::memory_order_relaxed)) {
+    expected = false;
+    std::this_thread::yield();
+  }
 
   // The caller's channels meet the MAIN input bus, the first; every other
   // input has what feedBus() gave it, or silence, and says which. A mono
@@ -5341,13 +5495,18 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     // sampleOffset past numSamples. The buffer is sorted, and clamping keeps
     // it so.
     const int last = (int) frames - 1;
-    for (const auto& entry : *midi) {
-      const MidiMessage& m = entry.getMessage();
+    int at = 0; // and never back: SysEx keeps the order it was added in
+    const auto stamped = [&](int position) {
+      at = (std::max)(at, (std::min)(position, last));
       Steinberg_Vst_Event e{};
       e.busIndex = 0;
-      const int at = entry.samplePosition;
-      e.sampleOffset = at < 0 ? 0 : (at > last ? last : at);
+      e.sampleOffset = at;
       e.flags = Steinberg_Vst_Event_EventFlags_kIsLive;
+      return e;
+    };
+    const auto shortMessage = [&](const MidiBuffer::Entry& entry) {
+      const MidiMessage& m = entry.getMessage();
+      Steinberg_Vst_Event e = stamped(entry.samplePosition);
       if (m.isNoteOn()) {
         e.type = Steinberg_Vst_Event_EventTypes_kNoteOnEvent;
         e.Steinberg_Vst_Event_noteOn.channel = (Steinberg_int16) (m.getChannel() - 1);
@@ -5360,27 +5519,39 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
         e.Steinberg_Vst_Event_noteOff.pitch = (Steinberg_int16) m.getNoteNumber();
         e.Steinberg_Vst_Event_noteOff.velocity = m.getFloatVelocity();
         e.Steinberg_Vst_Event_noteOff.noteId = -1;
+      } else if (m.isPolyPressure()) {
+        // One key's pressure has an event of its own, and no controller
+        // number for the mapping below: it was taken for one of those, and
+        // was lost.
+        e.type = Steinberg_Vst_Event_EventTypes_kPolyPressureEvent;
+        e.Steinberg_Vst_Event_polyPressure.channel = (Steinberg_int16) (m.getChannel() - 1);
+        e.Steinberg_Vst_Event_polyPressure.pitch = (Steinberg_int16) m.getNoteNumber();
+        e.Steinberg_Vst_Event_polyPressure.pressure = (float) m.getRawData2() / 127.0f;
+        e.Steinberg_Vst_Event_polyPressure.noteId = -1;
       } else {
-        // Everything else -- CC, pitch bend, aftertouch -- is NOT an event in
-        // this format. It travels as a parameter change on an id the plugin
-        // publishes through IMidiMapping, so it is turned into one below.
-        continue;
+        // Everything else -- CC, pitch bend, channel pressure -- is NOT an
+        // event in this format. It travels as a parameter change on an id the
+        // plugin publishes through IMidiMapping, so it is turned into one below.
+        return;
       }
       if (events_.size() < events_.capacity()) events_.push_back(e);
-    }
+    };
+    // A data event, its bytes in the caller's buffer for the call. None of it
+    // was sent: a patch dump or a tuning reached a hosted Audio Unit and no
+    // other format.
+    const auto sysex = [&](const MidiBuffer::SysexEntry& entry) {
+      Steinberg_Vst_Event e = stamped(entry.samplePosition);
+      e.type = Steinberg_Vst_Event_EventTypes_kDataEvent;
+      e.Steinberg_Vst_Event_data.type = Steinberg_Vst_DataEvent_DataTypes_kMidiSysEx;
+      e.Steinberg_Vst_Event_data.size = entry.length;
+      e.Steinberg_Vst_Event_data.bytes = midi->sysexData(entry);
+      if (events_.size() < events_.capacity()) events_.push_back(e);
+    };
+    forEachInOrder(*midi, shortMessage, sysex);
   }
 
   queues_.clear();
-  const auto deliver = [&](Steinberg_Vst_ParamID id, double value) {
-    ParamQueue pq;
-    pq.lpVtbl = paramQueueVtbl();
-    pq.id = id;
-    pq.value = value;
-    queues_.push_back(pq);
-  };
-  QueuedParam q;
-  while (queues_.size() < kMaxQueuedParams && queued_.pop(q)) deliver(q.id, q.value);
-  pending_.take([&](size_t i, double value) { deliver((Steinberg_Vst_ParamID) params_[i].id, value); });
+  takeHostChanges();
   // The controller messages that have no event form: one queue for each
   // controller, however often it moves, and each move where it was played.
   // They all went at the start of the block, a queue apiece: a pedal lifted
@@ -5457,9 +5628,6 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     }
   }
 
-  ParameterChanges changes{};
-  changes.lpVtbl = paramChangesVtbl();
-  changes.queues = &queues_;
   EventList inEvents{};
   inEvents.lpVtbl = eventListVtbl();
   inEvents.events = &events_;
@@ -5525,41 +5693,13 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   data.numOutputs = (Steinberg_int32) outBuses_.size();
   data.inputs = inBuses_.empty() ? nullptr : inBuses_.data();
   data.outputs = outBuses_.empty() ? nullptr : outBuses_.data();
-  data.inputParameterChanges = (Steinberg_Vst_IParameterChanges*) &changes;
-  // Room for what the plugin changed itself. Left null, a processor had no
-  // way to say so: a meter published as a read-only parameter never moved,
-  // and a value its DSP set stayed old in its editor.
-  outQueues_.clear();
-  OutParameterChanges outChanges{};
-  outChanges.lpVtbl = outParamChangesVtbl();
-  outChanges.queues = &outQueues_;
-  outChanges.index = &paramIndex_;
-  outChanges.slotOf = outSlotOf_.empty() ? nullptr : outSlotOf_.data();
-  outChanges.listedCount = outSlotOf_.size();
-  data.outputParameterChanges = (Steinberg_Vst_IParameterChanges*) &outChanges;
   data.inputEvents = events_.empty() ? nullptr : (Steinberg_Vst_IEventList*) &inEvents;
   data.outputEvents = (Steinberg_Vst_IEventList*) &outEvents;
   data.processContext = &context;
 
-  processThread_.store(std::this_thread::get_id(), std::memory_order_release);
-  processor_->lpVtbl->process(processor_, &data);
+  callProcessor(data);
   endSideBuses(frames);
-  processThread_.store(std::thread::id(), std::memory_order_release);
   projectTime_ += frames;
-  bool reported = false;
-  for (const OutParamQueue& queue : outQueues_) {
-    if (queue.listed >= 0) outSlotOf_[(size_t) queue.listed] = -1; // ready for the next block
-    if (queue.points <= 0) continue;
-    if (queue.listed >= 0 && (size_t) queue.listed < outBoxCount_) {
-      Mailbox& box = outBoxes_[(size_t) queue.listed];
-      box.value.store(queue.value, std::memory_order_relaxed);
-      box.dirty.store(true, std::memory_order_release);
-      reported = true;
-    } else {
-      outChanges_.push({queue.id, queue.value}); // false when full: bounded, never grown
-    }
-  }
-  if (reported) outAny_.store(true, std::memory_order_release);
 
   // Back from the MAIN output bus only; aux outputs are the plugin's own. A
   // caller wider than the bus gets its last channel repeated, so a mono
@@ -5577,10 +5717,15 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       std::memset(dst, 0, frames * sizeof(float));
     }
   }
+  lastProcessNs_.store(steadyNs(), std::memory_order_relaxed);
+  gate_.store(false, std::memory_order_release);
 }
 
 inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
   if (!component_) return false;
+  // What was set since the last block belongs in it. The plugin's state is
+  // what moves here, not anything a caller of this object can see.
+  const_cast<Vst3Plugin*>(this)->flushWhileIdle();
   out.clear();
   std::vector<uint8_t> component;
   MemoryStream stream(&component);
@@ -8046,8 +8191,8 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   }
 
   // MIDI in, as an atom sequence. Built by hand because the atom-forge header
-  // is not vendored and the sequence layout for 3-byte events is small and
-  // fixed -- a header, then one aligned event per message. What the
+  // is not vendored and the layout is small -- a header, then one aligned
+  // event per message, as long as the message is. What the
   // interface wrote goes first, at frame 0, so the sequence stays in order.
   primeAtomPorts();
   if (song) sendTransport(*song); // first, being about the start of the block
@@ -8062,23 +8207,39 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       // caller's MidiBuffer can hold a position at or past the end. Sorted
       // before, so still in time order after, as a sequence must be.
       const int last = (int) frames - 1;
-      for (const auto& entry : *midi) {
-        const uint32_t need = (uint32_t) (sizeof(LV2_Atom_Event) + 8u);
+      int at = 0; // and never back: SysEx keeps the order it was added in
+      constexpr size_t kShortEvent = sizeof(LV2_Atom_Event) + 8u;
+      size_t shortsLeft = (size_t) midi->getNumEvents();
+      const auto put = [&](int position, const uint8_t* message, uint32_t size, size_t keep) {
+        const size_t need = sizeof(LV2_Atom_Event) + (((size_t) size + 7u) & ~(size_t) 7u);
         // Summed on the left, so an atom buffer shorter than a header can
         // never underflow the subtraction into a bound that admits anything.
-        if (sizeof(LV2_Atom) + seq->atom.size + need > room) break;
+        if (sizeof(LV2_Atom) + seq->atom.size + need + keep > room) return;
+        at = (std::max)(at, (std::min)(position, last));
         auto* ev = reinterpret_cast<LV2_Atom_Event*>(base + seq->atom.size);
-        const int at = entry.samplePosition;
-        ev->time.frames = at < 0 ? 0 : (at > last ? last : at);
-        ev->body.size = 3;
+        ev->time.frames = at;
+        ev->body.size = size;
         ev->body.type = midiEvent;
-        uint8_t* bytes = reinterpret_cast<uint8_t*>(ev) + sizeof(LV2_Atom_Event);
-        const MidiMessage& m = entry.getMessage();
-        bytes[0] = (uint8_t) m.getRawStatus();
-        bytes[1] = (uint8_t) m.getRawData1();
-        bytes[2] = (uint8_t) m.getRawData2();
-        seq->atom.size += need;
-      }
+        std::memcpy(reinterpret_cast<uint8_t*>(ev) + sizeof(LV2_Atom_Event), message, size);
+        seq->atom.size += (uint32_t) need;
+      };
+      forEachInOrder(
+          *midi,
+          [&](const MidiBuffer::Entry& entry) {
+            --shortsLeft;
+            const MidiMessage& m = entry.getMessage();
+            const uint8_t bytes[3] = {(uint8_t) m.getRawStatus(), (uint8_t) m.getRawData1(),
+                                      (uint8_t) m.getRawData2()};
+            // Its own length: a program change is two bytes, and with a third
+            // it is no MIDI message to a plugin that looks.
+            const int size = shortMessageLength(bytes[0]);
+            if (size > 0) put(entry.samplePosition, bytes, (uint32_t) size, 0);
+          },
+          // Never in the room of the notes still to come: one that does not
+          // fit is dropped, and the note-offs after it are not.
+          [&](const MidiBuffer::SysexEntry& entry) {
+            put(entry.samplePosition, midi->sysexData(entry), entry.length, shortsLeft * kShortEvent);
+          });
     }
   }
 
@@ -8092,10 +8253,18 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   if (midiOut_) {
     const LV2_URID midiEvent = uridMidiEvent_;
     forEachOutputEvent(midiOut_, [&](const LV2_Atom_Event* ev) {
-      if (ev->body.type != midiEvent || ev->body.size < 3) return;
+      if (ev->body.type != midiEvent || ev->body.size < 1) return;
       const uint8_t* bytes = reinterpret_cast<const uint8_t*>(ev) + sizeof(LV2_Atom_Event);
-      if (bytes[0] >= 0x80 && bytes[0] < 0xf0)
-        produced_.addEvent(MidiMessage(bytes[0], bytes[1], bytes[2]), (int) ev->time.frames);
+      const int frame = (int) ev->time.frames;
+      if (isSysexStart(bytes[0])) {
+        produced_.addSysex(bytes, ev->body.size, frame);
+        return;
+      }
+      // Two bytes are a whole program change or channel pressure. Anything
+      // under three was thrown away.
+      const uint32_t size = ev->body.size;
+      if (bytes[0] >= 0x80 && bytes[0] < 0xf0 && (int) size >= shortMessageLength(bytes[0]))
+        produced_.addEvent(MidiMessage(bytes[0], size > 1 ? bytes[1] : 0, size > 2 ? bytes[2] : 0), frame);
     });
   }
   hearStateChanged();

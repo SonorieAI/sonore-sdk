@@ -1397,7 +1397,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(host_flush_test PRIVATE dl Threads::Threads)
   endif()
   add_test(NAME host_flush
-           COMMAND host_flush_test "$<TARGET_FILE:SonoreFlushFixture>")
+           COMMAND host_flush_test "$<TARGET_FILE:SonoreFlushFixture>"
+                   $<$<TARGET_EXISTS:SonoreDoubleFixture>:$<TARGET_FILE:SonoreDoubleFixture>>)
 
   # Two CLAP plugins in one file, 250 and 4000 parameters, each reporting
   # every parameter every block: the host's id-to-position lookup must not

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -149,6 +150,42 @@ int main(int argc, char** argv) {
                     "and is sent no MIDI (%.0f events)", on, off, raw);
       check(on == 1.0 && off == 1.0 && raw == 0.0, line);
       synth->release();
+    }
+  }
+
+  // SysEx, to a plugin of this SDK's that passes it along: none was sent. And
+  // a change made with audio stopped is in the state saved straight after it.
+  if (argc > 2) {
+    const auto echo = sonore::host::describeFile(argv[2]);
+    auto passes = echo.empty() ? nullptr : sonore::host::loadPlugin(echo.front());
+    check(passes && passes->prepare(48000.0, 128, 2), "a plugin that passes SysEx along loads and prepares");
+    if (passes) {
+      std::vector<float> l(128, 0.0f), r(128, 0.0f);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> io(ch, 2, 128);
+      sonore::MidiBuffer midi;
+      const uint8_t dump[] = {0xF0, 0x7D, 1, 2, 3, 0xF7};
+      midi.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), 90);
+      midi.addSysex(dump, sizeof(dump), 77);
+      passes->process(io, &midi);
+      const sonore::MidiBuffer& back = passes->producedMidi();
+      std::snprintf(line, sizeof(line), "SysEx reaches it and comes back whole, on its frame (%d back)",
+                    back.getNumSysex());
+      check(back.getNumSysex() == 1 && back.sysexBegin()->length == sizeof(dump) &&
+                back.sysexBegin()->samplePosition == 77 &&
+                std::memcmp(back.sysexData(*back.sysexBegin()), dump, sizeof(dump)) == 0,
+            line);
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      passes->setParameterValue(0, 1.0);
+      std::vector<uint8_t> saved;
+      const bool wrote = passes->saveState(saved);
+      auto second = sonore::host::loadPlugin(echo.front());
+      const bool read = wrote && second && second->loadState(saved.data(), saved.size());
+      std::snprintf(line, sizeof(line), "a change made with audio stopped is in the state saved next (%.2f)",
+                    second ? second->parameterValue(0) : -1.0);
+      check(read && second->parameterValue(0) == 1.0, line);
+      passes->release();
     }
   }
 

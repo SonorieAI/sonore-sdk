@@ -368,6 +368,11 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aSetup(void*, struct Steinberg_Vst_Proc
 }
 Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_ProcessData* data) {
   if (!data) return Steinberg_kResultOk;
+  if (data->numSamples == 0) {
+    writeEnv("SONORE_SPLIT_FLUSHES", readEnv("SONORE_SPLIT_FLUSHES") + 1);
+    if (data->numInputs || data->numOutputs || data->inputs || data->outputs)
+      writeEnv("SONORE_SPLIT_FLUSHES", -1000);
+  }
   // A message from the audio thread, which the format forbids and plugins
   // send anyway: the controller's notify() is UI code, and must not run here.
   Processor* self = proc<AFace>(p);
@@ -398,6 +403,16 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
       Steinberg_Vst_Event e{};
       if (events->lpVtbl->getEvent(events, i, &e) != Steinberg_kResultOk) continue;
       writeEnv("SONORE_SPLIT_EVENTS", readEnv("SONORE_SPLIT_EVENTS") + 1);
+      if (e.type == Steinberg_Vst_Event_EventTypes_kPolyPressureEvent)
+        writeEnv("SONORE_SPLIT_PRESSURE", e.Steinberg_Vst_Event_polyPressure.pitch * 1000 +
+                                              (int) (e.Steinberg_Vst_Event_polyPressure.pressure * 127.0f + 0.5f));
+      if (e.type == Steinberg_Vst_Event_EventTypes_kDataEvent &&
+          e.Steinberg_Vst_Event_data.type == Steinberg_Vst_DataEvent_DataTypes_kMidiSysEx) {
+        int sum = 0;
+        for (Steinberg_uint32 b = 0; b < e.Steinberg_Vst_Event_data.size; ++b)
+          sum += e.Steinberg_Vst_Event_data.bytes[b];
+        writeEnv("SONORE_SPLIT_SYSEX", sum * 100 + e.sampleOffset);
+      }
       if (e.sampleOffset < 0 || e.sampleOffset >= data->numSamples)
         writeEnv("SONORE_SPLIT_LATE_EVENTS", readEnv("SONORE_SPLIT_LATE_EVENTS") + 1);
     }

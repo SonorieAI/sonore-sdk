@@ -264,16 +264,22 @@ void runAtoms(LV2_Handle h, uint32_t frames) {
     a->out->atom.size += need;
   };
 
-  int late = 0;
+  int late = 0, midiBytes = 0;
   const uint8_t* inBody = reinterpret_cast<const uint8_t*>(&a->in->body);
   for (uint32_t offset = (uint32_t) sizeof(LV2_Atom_Sequence_Body);
        offset + sizeof(LV2_Atom_Event) <= a->in->atom.size;) {
     const auto* ev = reinterpret_cast<const LV2_Atom_Event*>(inBody + offset);
     if (ev->time.frames < 0 || ev->time.frames >= (int64_t) frames) ++late;
+    if (mode == 0 && ev->body.type == a->midiEvent) midiBytes += (int) ev->body.size;
     if (mode == 0 && ev->body.type == a->midiEvent)
       append(ev->time.frames, reinterpret_cast<const uint8_t*>(ev) + sizeof(LV2_Atom_Event),
              ev->body.size);
     offset += (uint32_t) sizeof(LV2_Atom_Event) + ((ev->body.size + 7u) & ~7u);
+  }
+  if (midiBytes) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%d", midiBytes);
+    setVar("SONORE_LV2_ATOMS_MIDI_BYTES", text);
   }
   if (late) {
     char text[32];

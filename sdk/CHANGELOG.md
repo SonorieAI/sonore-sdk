@@ -520,6 +520,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A knob of a hosted VST3 plugin moved while no audio runs reaches its processor at once, in a `process()` of no samples, from `drainParameterEdits()` and `saveState()`. It waited for the next block, and a project saved before that had the old value. `saveState()` of a hosted CLAP plugin does the same; before, only the drain did.
+- Hosted CLAP, VST3 and LV2 plugins are sent the SysEx in `process()`'s `MidiBuffer`; only an Audio Unit was. A hosted VST3 plugin is sent one key's pressure too, and an LV2 plugin's SysEx is in `producedMidi()`.
+- A hosted LV2 plugin is sent a program change or channel pressure as its two bytes, and one it sends is heard. They went out with a third byte, and what came back at the right length was dropped.
 - `loadPreset()` of a hosted LV2 plugin whose preset is the plugin's own state (`state:state`), as a sampler's is, answered true and loaded nothing. It loads now, and answers false for one with a value it cannot read.
 - Hosting an LV2 plugin with an `lv2:sampleRate` control read its range as it is written: a filter of "0 to 0.5" went up to half a hertz instead of half the sample rate.
 - A hosted LV2 control with only one end of its range declared could have a range nothing fits in: "from 20 up" was 20 to 1.

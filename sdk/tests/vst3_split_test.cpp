@@ -17,6 +17,7 @@
 // over the connection -- on the main thread, never from process().
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -105,7 +106,7 @@ int main(int argc, char** argv) {
         "SONORE_SPLIT_SUPPORT", "SONORE_SPLIT_HELLO_SENT", "SONORE_SPLIT_HELLO_HEARD",
         "SONORE_SPLIT_HELLO_INTACT", "SONORE_SPLIT_CTRL_HEARD", "SONORE_SPLIT_RT_HEARD",
         "SONORE_SPLIT_RT_DELIVERED", "SONORE_SPLIT_TERMINATED_UNINIT", "SONORE_SPLIT_RENAMED",
-        "SONORE_SPLIT_UNHIDDEN", "SONORE_SPLIT_RESTART", "SONORE_SPLIT_NO_NOTES", "SONORE_SPLIT_EVENTS"})
+        "SONORE_SPLIT_UNHIDDEN", "SONORE_SPLIT_RESTART", "SONORE_SPLIT_NO_NOTES", "SONORE_SPLIT_EVENTS", "SONORE_SPLIT_FLUSHES"})
     clearEnv(name);
   setEnv("SONORE_SPLIT_HELLO_LEFT", "-1");
   setEnv("SONORE_SPLIT_HOST_NAME", "(unset)");
@@ -243,6 +244,75 @@ int main(int argc, char** argv) {
   std::snprintf(line, sizeof(line), "every event reaches the plugin inside its 64-frame block "
                 "(%d outside)", readEnv("SONORE_SPLIT_LATE_EVENTS"));
   check(readEnv("SONORE_SPLIT_LATE_EVENTS") == 0, line);
+
+  // SysEx and one key's pressure, each an event of its own. Neither was sent.
+  {
+    for (const char* name : {"SONORE_SPLIT_SYSEX", "SONORE_SPLIT_PRESSURE", "SONORE_SPLIT_EVENTS"}) clearEnv(name);
+    sonore::MidiBuffer midi;
+    const uint8_t dump[] = {0xF0, 0x7D, 0x01, 0x02, 0x03, 0xF7}; // adds up to 618
+    midi.addSysex(dump, sizeof(dump), 12);
+    midi.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), 5);
+    midi.addEvent(sonore::MidiMessage::polyPressure(0, 60, 93), 40);
+    plugin->process(io, &midi);
+    std::snprintf(line, sizeof(line), "SysEx and a key's pressure reach the processor with the note (%d events; "
+                  "bytes and frame %d, key and pressure %d)", readEnv("SONORE_SPLIT_EVENTS"),
+                  readEnv("SONORE_SPLIT_SYSEX"), readEnv("SONORE_SPLIT_PRESSURE"));
+    check(readEnv("SONORE_SPLIT_EVENTS") == 3 && readEnv("SONORE_SPLIT_SYSEX") == 61812 &&
+              readEnv("SONORE_SPLIT_PRESSURE") == 60093, line);
+  }
+
+  // A knob moved while the song is stopped. The processor heard of it at its
+  // next block, so a project saved first had the old value.
+  {
+    clearEnv("SONORE_SPLIT_FLUSHES");
+    std::vector<sonore::host::ParamEdit> none;
+    plugin->process(io, nullptr);
+    plugin->setParameterValue(0, 0.444);
+    plugin->drainParameterEdits(none);
+    check(readEnv("SONORE_SPLIT_FLUSHES") == 0, "straight after a block, a change waits for the next one");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    plugin->drainParameterEdits(none);
+    const int drained = readEnv("SONORE_SPLIT_P100"), once = readEnv("SONORE_SPLIT_FLUSHES");
+    plugin->setParameterValue(0, 0.555);
+    std::vector<uint8_t> saved;
+    plugin->saveState(saved);
+    std::snprintf(line, sizeof(line), "with audio stopped it reaches the processor in a process() of no samples "
+                  "(0.%03d, %d of them), and before the state is saved (0.%03d)", drained, once,
+                  readEnv("SONORE_SPLIT_P100"));
+    check(drained == 444 && once == 1 && readEnv("SONORE_SPLIT_P100") == 555 &&
+              readEnv("SONORE_SPLIT_FLUSHES") == 2, line);
+    plugin->drainParameterEdits(none);
+    check(readEnv("SONORE_SPLIT_FLUSHES") == 2, "...and with nothing changed there is none");
+  }
+
+  // Audio that stops and starts, with changes and saves beside it: a flush
+  // and a block never meet.
+  {
+    std::atomic<bool> done{false};
+    std::thread audio([&] {
+      std::vector<float> al(64, 0.0f), ar(64, 0.0f);
+      float* ach[2] = {al.data(), ar.data()};
+      for (int burst = 0; burst < 4; ++burst) {
+        for (int i = 0; i < 200; ++i) {
+          sonore::AudioBlock<float> block(ach, 2, 64);
+          plugin->process(block, nullptr);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+      }
+      done.store(true);
+    });
+    std::vector<sonore::host::ParamEdit> got;
+    const int before = readEnv("SONORE_SPLIT_FLUSHES");
+    for (int i = 0; !done.load(); ++i) {
+      plugin->setParameterValue(0, (double) (i % 1000) / 1000.0);
+      got.clear();
+      plugin->drainParameterEdits(got);
+    }
+    audio.join();
+    std::snprintf(line, sizeof(line), "...and one falls into every pause of audio that stops and starts (%d)",
+                  readEnv("SONORE_SPLIT_FLUSHES") - before);
+    check(readEnv("SONORE_SPLIT_FLUSHES") > before, line);
+  }
 
   // IComponentHandler belongs to the UI thread, and plugins call it from
   // process() anyway: a gesture and a value from the audio thread, and now
