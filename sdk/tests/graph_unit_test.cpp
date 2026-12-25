@@ -12,6 +12,7 @@
 //   * SysEx was dropped on an explicit MIDI edge.
 #include <sonore/graph.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace sonore;
@@ -574,8 +576,9 @@ int main() {
         if (!midi) return;
         for (const auto& e : *midi) {
           const MidiMessage m = e.getMessage();
-          produced.addEvent(m.isNoteOn() ? MidiMessage::noteOn(m.getChannel(), m.getNoteNumber() + 12, 90)
-                                         : MidiMessage::noteOff(m.getChannel(), m.getNoteNumber() + 12), e.samplePosition);
+          const int channel = m.getChannel() - 1;
+          produced.addEvent(m.isNoteOn() ? MidiMessage::noteOn(channel, m.getNoteNumber() + 12, 90)
+                                         : MidiMessage::noteOff(channel, m.getNoteNumber() + 12), e.samplePosition);
         }
       }
     };
@@ -587,7 +590,7 @@ int main() {
         char text[32];
         for (const auto& e : *midi) {
           const MidiMessage m = e.getMessage();
-          std::snprintf(text, sizeof(text), "%s%d ", m.isNoteOn() ? "+" : "-", m.getNoteNumber());
+          std::snprintf(text, sizeof(text), "%s%d ", m.getChannel() != 3 ? "?" : m.isNoteOn() ? "+" : "-", m.getNoteNumber());
           heard += text;
         }
       }
@@ -603,7 +606,7 @@ int main() {
     float level = 0.0f;
     const auto send = [&](std::initializer_list<int> keys) { // below zero, let go
       MidiBuffer midi;
-      for (const int k : keys) midi.addEvent(k > 0 ? MidiMessage::noteOn(0, k, 100) : MidiMessage::noteOff(0, -k), 5);
+      for (const int k : keys) midi.addEvent(k > 0 ? MidiMessage::noteOn(2, k, 100) : MidiMessage::noteOff(2, -k), 5);
       std::vector<float> l(64, 0.5f), q(64, 0.5f);
       float* ch[2] = {l.data(), q.data()};
       AudioBlock<float> io(ch, 2, 64);
@@ -649,6 +652,155 @@ int main() {
       r.process(io, &keys);
     }
     check(prepared > before && g_blocksMade.load() == prepared, "and switching takes no memory while audio runs");
+  }
+
+  // ── Notes as late as the audio they go with ─────────────────────────────
+  {
+    // What a plugin hears, by the sample: its input's clicks, and its notes.
+    struct Log : DelayNode {
+      std::vector<std::pair<long, int>> notes, sysex;
+      std::vector<long> clicks;
+      long t = 0;
+      Log() : DelayNode(0) {}
+      void process(AudioBlock<float>& io, const MidiBuffer* midi) override {
+        const int n = (int) io.getNumSamples();
+        for (int i = 0; i < n; ++i)
+          if (io.getChannelPointer(0)[i] > 0.5f) clicks.push_back(t + i);
+        if (midi) {
+          for (const auto& e : *midi) {
+            const MidiMessage m = e.getMessage();
+            notes.push_back({t + e.samplePosition, m.isNoteOn() ? m.getNoteNumber() : -m.getNoteNumber()});
+          }
+          for (const auto* s = midi->sysexBegin(); s != midi->sysexEnd(); ++s)
+            sysex.push_back({t + s->samplePosition, midi->sysexData(*s)[1]});
+        }
+        t += n;
+      }
+    };
+    // Its notes as late as its audio, as a lookahead's are.
+    struct LateNotes : DelayNode {
+      std::deque<std::pair<long, MidiMessage>> held;
+      long t = 0;
+      LateNotes() : DelayNode(100) {}
+      void process(AudioBlock<float>& io, const MidiBuffer* midi) override {
+        const long n = (long) io.getNumSamples();
+        DelayNode::process(io, midi);
+        if (midi)
+          for (const auto& e : *midi) held.push_back({t + e.samplePosition + 100, e.getMessage()});
+        produced.clear();
+        for (; !held.empty() && held.front().first < t + n; held.pop_front())
+          produced.addEvent(held.front().second, (int) (held.front().first - t));
+        t += n;
+      }
+    };
+    using Notes = std::vector<std::pair<long, int>>;
+    // Blocks of 64 with a click, a note-on and a SysEx on the 10th sample of
+    // the first, and the note-off on the 20th of the second.
+    const auto play = [](PluginGraph& g, int blocks) {
+      std::vector<long> heard;
+      for (int b = 0; b < blocks; ++b) {
+        std::vector<float> l(64, 0.0f), q(64, 0.0f);
+        MidiBuffer midi;
+        const uint8_t dump[] = {0xF0, 0x42, 0xF7};
+        if (b == 0) l[10] = q[10] = 1.0f, midi.addEvent(MidiMessage::noteOn(0, 60, 100), 10), midi.addSysex(dump, 3, 10);
+        if (b == 1) midi.addEvent(MidiMessage::noteOff(0, 60), 20);
+        float* ch[2] = {l.data(), q.data()};
+        AudioBlock<float> io(ch, 2, 64);
+        g.process(io, &midi);
+        for (int i = 0; i < 64; ++i)
+          if (l[(size_t) i] > 0.5f) heard.push_back(b * 64 + i);
+      }
+      return heard;
+    };
+    for (const bool wired : {false, true}) {
+      PluginGraph r;
+      Log* log = new Log;
+      const auto ahead = r.addNode(std::unique_ptr<HostedPlugin>(new DelayNode(100)));
+      const auto gate = r.addNode(std::unique_ptr<HostedPlugin>(log));
+      r.connect(PluginGraph::kInput, ahead);
+      r.connect(ahead, gate);
+      r.connect(gate, PluginGraph::kOutput);
+      if (wired) r.connectMidi(PluginGraph::kInput, gate);
+      r.prepare(48000.0, 64, 2);
+      play(r, 5);
+      check(log->clicks == std::vector<long>{110} && log->notes == Notes{{110, 60}, {184, -60}} && log->sysex == Notes{{110, 0x42}},
+            wired ? "...and so do those wired from it"
+                  : "after a plugin 100 samples late, the caller's notes come with the audio they were played to");
+    }
+    for (const bool off : {false, true}) {
+      PluginGraph r;
+      Log* log = new Log;
+      const auto maker = r.addNode(std::unique_ptr<HostedPlugin>(new LateNotes));
+      const auto synth = r.addNode(std::unique_ptr<HostedPlugin>(log));
+      r.connectMidi(PluginGraph::kInput, maker);
+      r.connectMidi(maker, synth);
+      r.connect(PluginGraph::kInput, synth);
+      r.connect(synth, PluginGraph::kOutput);
+      if (off) r.setBypassed(maker, true);
+      r.prepare(48000.0, 64, 2);
+      const std::vector<long> heard = play(r, 5);
+      check(r.latencySamples() == 100 && heard == std::vector<long>{110} && log->notes == Notes{{110, 60}, {184, -60}},
+            off ? "...and they are where they were with that plugin switched off"
+                : "a plugin that gives its notes late makes what they play late, and the audio beside it waits");
+    }
+    {
+      // Switched while a key is down, each way: let go, and not before it was struck.
+      PluginGraph r;
+      Log* log = new Log;
+      const auto maker = r.addNode(std::unique_ptr<HostedPlugin>(new LateNotes));
+      const auto synth = r.addNode(std::unique_ptr<HostedPlugin>(log));
+      r.connectMidi(PluginGraph::kInput, maker);
+      r.connectMidi(maker, synth);
+      r.connect(synth, PluginGraph::kOutput);
+      r.prepare(48000.0, 64, 2);
+      r.setBypassed(maker, true);
+      std::vector<float> l(64), q(64);
+      float* ch[2] = {l.data(), q.data()};
+      for (int b = 0; b < 8; ++b) {
+        MidiBuffer midi;
+        if (b == 1) midi.addEvent(MidiMessage::noteOn(0, 60, 100), 60);
+        if (b == 2) r.setBypassed(maker, false);
+        AudioBlock<float> io(ch, 2, 64);
+        r.process(io, &midi);
+      }
+      // The plugin heard it too, and gives it as it comes back: the same key,
+      // on the same sample as the other way's.
+      int down = 0, lowest = 0;
+      for (const auto& e : log->notes) lowest = (std::min)(lowest, down += e.second > 0 ? 1 : -1);
+      check(log->notes.size() == 3 && log->notes[0].second == 60 && lowest == 0, "a key down as it is switched is let go after it was struck");
+    }
+    {
+      // Far more than there is room for, on their way at once.
+      PluginGraph r;
+      Log* log = new Log;
+      const auto ahead = r.addNode(std::unique_ptr<HostedPlugin>(new DelayNode(48000)));
+      const auto synth = r.addNode(std::unique_ptr<HostedPlugin>(log));
+      r.connect(PluginGraph::kInput, ahead);
+      r.connect(ahead, synth);
+      r.connect(synth, PluginGraph::kOutput);
+      r.prepare(48000.0, 64, 2);
+      std::vector<float> l(64), q(64);
+      float* ch[2] = {l.data(), q.data()};
+      static MidiBuffer midi;
+      std::vector<int> down(128, 0);
+      for (int b = 0; b < 900; ++b) {
+        midi.clear();
+        if (b < 100)
+          for (int i = 0; i < 64; ++i)
+            midi.addEvent(i % 2 ? MidiMessage::noteOff(0, b + 1) : MidiMessage::noteOn(0, b + 1, 100), i);
+        AudioBlock<float> io(ch, 2, 64);
+        r.process(io, &midi);
+      }
+      long last = 0;
+      bool inOrder = true;
+      for (const auto& e : log->notes) {
+        inOrder = inOrder && e.first >= last;
+        last = e.first;
+        down[(size_t) std::abs(e.second)] += e.second > 0 ? 1 : -1;
+      }
+      check(log->notes.size() == 6400 && inOrder && std::all_of(down.begin(), down.end(), [](int d) { return d == 0; }),
+            "6400 notes on their way at once, and none is lost or left on");
+    }
   }
 
   // ── Taken out during an export ──────────────────────────────────────────

@@ -526,6 +526,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `PluginGraph` delays notes with the audio they belong to. It lined up the audio and told each plugin where the song was for it, and handed on the notes at once: behind a lookahead limiter, a vocoder or a gate had its notes early by the limiter's latency. A plugin that gives its notes late is counted in the graph's latency too, which can make `latencySamples()` more than it was.
 - A hosted VST3 plugin that moves its own knob from inside `process()` was given a `process()` of no samples at every `drainParameterEdits()` while audio stood still, each one asking for the next.
 - VST3: a value's text has its unit in it, and `ParameterInfo::units` is empty. It named the unit as well, so a host that puts it after the text would say "-6.0 dB dB", or "2.30 kHz Hz".
 - Hosted VST3 plugins: `parameterText()` has the unit the plugin names beside its text ("-6.0 dB", which was "-6.0"); `HostedParam::module` is the group a parameter is in; the presets are the ones of the part `loadPreset()` changes, in a plugin of several, and one without a name keeps its place; a program control the plugin hides works; presets renamed in the plugin's editor are read again (`IUnitHandler`); and a change waiting while the parameter list is read again is no longer lost.

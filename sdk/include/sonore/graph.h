@@ -512,8 +512,10 @@ public:
     };
     for (Node& n : nodes_) clear(n.sources);
     clear(outputSources_);
-    for (Node& n : nodes_)
+    for (Node& n : nodes_) {
       if (n.plugin) n.dry->clear();
+      if (n.lateNotes) n.lateNotes->clear();
+    }
   }
 
   /**
@@ -622,7 +624,10 @@ private:
       // the caller's keyboard, or every arpeggiated pattern plays alongside
       // the raw notes that produced it.
       const MidiBuffer* notes = midi;
-      if (!n.midiSources.empty()) {
+      if (n.lateNotes) {
+        gatherLate(n, midi, frames);
+        notes = n.midiIn.get();
+      } else if (!n.midiSources.empty()) {
         MidiBuffer& in = *n.midiIn; // made by allocate() for every node with a source
         in.clear();
         for (NodeId src : n.midiSources) {
@@ -681,6 +686,7 @@ private:
     std::bitset<16 * 128> keys;
     std::bitset<16> pedals;
     bool notesDry = false;
+    int letGo = 0; ///< How many of notesOut's first are the other way's, let go.
 
     /** From nothing: after prepare(), or a jump. No fade from what was. */
     void clear() {
@@ -743,6 +749,7 @@ private:
   static void passNotes(Dry& dry, bool off, const MidiBuffer* in, const MidiBuffer& made) {
     MidiBuffer& out = *dry.notesOut;
     out.clear();
+    dry.letGo = 0;
     if (off != dry.notesDry) {
       dry.notesDry = off;
       for (int channel = 0; channel < 16; ++channel)
@@ -751,19 +758,113 @@ private:
         if (dry.keys[k]) out.addEvent(MidiMessage::noteOff((int) (k / 128), (int) (k % 128)), 0);
       dry.keys.reset();
       dry.pedals.reset();
+      dry.letGo = out.getNumEvents();
     }
     const MidiBuffer* const heard = off ? in : &made;
     if (!heard) return;
     addAll(out, *heard);
     for (const auto& e : *heard) {
       const MidiMessage m = e.getMessage();
-      const size_t channel = (size_t) m.getChannel() & 15;
+      const size_t channel = (size_t) m.getRawStatus() & 15; // from 0, as the makers of messages count
       if (m.isNoteOn()) dry.keys.set(channel * 128 + (size_t) m.getNoteNumber());
       else if (m.isNoteOff()) dry.keys.reset(channel * 128 + (size_t) m.getNoteNumber());
       else if (m.isController() && m.getControllerNumber() == 64) dry.pedals[channel] = m.getControllerValue() >= 64;
       else if (m.isController() && (m.getControllerNumber() == 120 || m.getControllerNumber() >= 123))
         for (size_t k = 0; k < 128; ++k) dry.keys.reset(channel * 128 + k);
     }
+  }
+
+  /** Notes on their way to a node whose input is later than they are. Room is
+   *  made at prepare(). When there is none left the oldest goes at once, early:
+   *  a note-off left out is a note that never ends. */
+  struct NoteLine {
+    struct Event {
+      uint64_t at = 0;
+      MidiMessage message;
+    };
+    struct Sysex {
+      uint64_t at = 0;
+      size_t length = 0;
+    };
+    static constexpr size_t kEvents = 4096, kSysex = 64, kBytes = 16384;
+    std::vector<Event> events; ///< By time, and those of one sample as they came.
+    std::vector<Sysex> sysex;  ///< As they came, their bytes one after the other.
+    std::vector<uint8_t> bytes;
+    uint64_t now = 0;
+
+    NoteLine() {
+      events.reserve(kEvents);
+      sysex.reserve(kSysex);
+      bytes.reserve(kBytes);
+    }
+    void clear() {
+      events.clear();
+      sysex.clear();
+      bytes.clear();
+    }
+    void add(const MidiMessage& m, uint64_t at, MidiBuffer& out) {
+      if (events.size() == kEvents) {
+        out.addEvent(events.front().message, 0);
+        events.erase(events.begin());
+      }
+      auto before = events.end();
+      while (before != events.begin() && (before - 1)->at > at) --before;
+      events.insert(before, Event{at, m});
+    }
+    void addSysex(const uint8_t* data, size_t length, uint64_t at, MidiBuffer& out) {
+      if (length > kBytes) return;
+      while (sysex.size() == kSysex || bytes.size() + length > kBytes) firstSysexInto(out, 0);
+      sysex.push_back({at, length});
+      bytes.insert(bytes.end(), data, data + length);
+    }
+    bool firstSysexInto(MidiBuffer& out, int position) {
+      const bool taken = out.addSysex(bytes.data(), sysex.front().length, position);
+      bytes.erase(bytes.begin(), bytes.begin() + (ptrdiff_t) sysex.front().length);
+      sysex.erase(sysex.begin());
+      return taken;
+    }
+    /** What falls in the next `frames`. What `out` has no room for waits for
+     *  the next block. */
+    void take(MidiBuffer& out, uint32_t frames) {
+      const uint64_t end = now + frames;
+      const auto position = [this](uint64_t at) { return at > now ? (int) (at - now) : 0; };
+      size_t n = 0;
+      for (; n < events.size() && events[n].at < end && !out.isFull(); ++n)
+        out.addEvent(events[n].message, position(events[n].at));
+      events.erase(events.begin(), events.begin() + (ptrdiff_t) n);
+      while (!sysex.empty() && sysex.front().at < end && out.getNumSysex() < MidiBuffer::kMaxSysex &&
+             sysex.front().length <= (size_t) (MidiBuffer::kSysexCapacity - out.sysexBytesUsed()))
+        firstSysexInto(out, position(sysex.front().at));
+      now = end;
+    }
+  };
+
+  struct Node;
+  /** A node's notes, each as late as the audio it belongs to. */
+  void gatherLate(Node& n, const MidiBuffer* midi, uint32_t frames) {
+    MidiBuffer& in = *n.midiIn;
+    NoteLine& line = *n.lateNotes;
+    in.clear();
+    const int last = (int) frames - 1;
+    const auto when = [&](int position, uint32_t late) {
+      return line.now + (uint64_t) (std::min)((std::max)(position, 0), last) + late;
+    };
+    // `letGo` of the first, which end what came the other way, `lateLetGo`.
+    const auto send = [&](const MidiBuffer& from, uint32_t late, int letGo, uint32_t lateLetGo) {
+      for (const auto& e : from) line.add(e.getMessage(), when(e.samplePosition, letGo-- > 0 ? lateLetGo : late), in);
+      for (const auto* s = from.sysexBegin(); s != from.sysexEnd(); ++s)
+        line.addSysex(from.sysexData(*s), s->length, when(s->samplePosition, late), in);
+    };
+    if (n.midiSources.empty() && midi) send(*midi, n.latencyIn, 0, 0);
+    for (const NodeId src : n.midiSources) {
+      if (src == kInput && midi) send(*midi, n.latencyIn, 0, 0);
+      if (!valid(src)) continue;
+      const Node& s = nodes_[(size_t) src];
+      // Those that go past a plugin that is off are not late by it yet.
+      const uint32_t wet = n.latencyIn - s.latencyOut, dry = n.latencyIn - s.latencyIn;
+      if (s.dry->notesOut) send(*s.dry->notesOut, s.dry->notesDry ? dry : wet, s.dry->letGo, s.dry->notesDry ? wet : dry);
+    }
+    line.take(in, frames);
   }
 
   /** Where some audio comes from and which bus it goes to, with the delay that
@@ -810,6 +911,7 @@ private:
      *  itself, a rack of 50 effects held 1.2 MB of them, the vector's spare
      *  room included, and copied every one each time the vector grew. */
     std::unique_ptr<MidiBuffer> midiIn;
+    std::unique_ptr<NoteLine> lateNotes; ///< Null where notes and audio arrive together.
     uint32_t latencyIn = 0;  ///< How late this node's INPUT is, once aligned.
     uint32_t latencyOut = 0; ///< ...and its output, after the plugin's own delay.
     uint32_t ownLatency = 0; ///< The plugin's own, as aligned for at prepare().
@@ -1016,7 +1118,9 @@ private:
   /** How late everything is.
    *
    *  A node's input is as late as its LATEST source, because that is when the
-   *  last of its inputs can arrive; its output is that plus its own delay.
+   *  last of its inputs can arrive, notes included: an effect that gives its
+   *  notes late makes the synth they play late. Its output is that plus its
+   *  own delay.
    *  Branches that arrive early are held back to match, which is the whole
    *  point -- summing an early branch with a late one is a comb filter. */
   void computeLatencies() {
@@ -1024,6 +1128,7 @@ private:
       Node& n = nodes_[(size_t) id];
       uint32_t latest = 0;
       for (const Edge& e : n.sources) latest = (std::max)(latest, latencyOf(e.from));
+      for (const NodeId from : n.midiSources) latest = (std::max)(latest, latencyOf(from));
       n.latencyIn = latest;
       n.ownLatency = heldLatency(*n.plugin);
       // Summed wide: a chain of nodes each at the limit must not wrap.
@@ -1053,9 +1158,14 @@ private:
     for (Node& n : nodes_) {
       if (!n.plugin) continue;
       n.buffer.assign((size_t) channels_ * maxBlock_, 0.0f);
+      bool late = n.midiSources.empty() && n.latencyIn > 0;
+      for (const NodeId from : n.midiSources)
+        if (from == kInput || valid(from)) // from its input on, which is where they come from while it is off
+          late = late || (from == kInput ? 0 : nodes_[(size_t) from].latencyIn) < n.latencyIn;
+      n.lateNotes.reset(late ? new NoteLine() : nullptr);
       // Made once and kept: a node whose last source is taken away has it
       // over, which is less than making it again.
-      if (!n.midiSources.empty() && !n.midiIn) n.midiIn.reset(new MidiBuffer());
+      if ((late || !n.midiSources.empty()) && !n.midiIn) n.midiIn.reset(new MidiBuffer());
       Dry& dry = *n.dry;
       dry.hasInput = n.plugin->hasAudioInput();
       dry.samples = n.ownLatency;
