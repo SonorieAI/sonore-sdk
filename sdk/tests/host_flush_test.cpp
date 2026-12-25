@@ -152,6 +152,38 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Which thread is which, asked by the plugin in every call: the host had no
+  // clap.thread-check to answer with, and a plugin that checks says every call
+  // it gets is on the wrong one.
+  for (const auto& d : found) {
+    if (d.id != "com.sonorie.test.threads") continue;
+    std::unique_ptr<sonore::host::HostedPlugin> probe;
+    std::thread([&] { probe = sonore::host::loadPlugin(d); }).join(); // a scanner's thread, and gone
+    check(probe != nullptr, "the fixture that asks which thread it is on loads, on another");
+    if (!probe) break;
+    bool prepared = probe->prepare(48000.0, 128, 2);
+    const auto blocks = [&] {
+      std::vector<float> l(128, 0.0f), r(128, 0.0f);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> io(ch, 2, 128);
+      for (int i = 0; i < 3; ++i) probe->process(io, nullptr);
+      probe->reset();
+      probe->process(io, nullptr);
+    };
+    std::thread(blocks).join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::vector<sonore::host::ParamEdit> none;
+    probe->drainParameterEdits(none); // which flushes, active, from here
+    blocks();                         // an export rendered on the main thread
+    prepared = prepared && probe->prepare(96000.0, 128, 2);
+    std::thread(blocks).join();
+    probe->release();
+    const int asked = (int) probe->parameterValue(0), wrong = (int) probe->parameterValue(1);
+    std::snprintf(line, sizeof(line), "in all of its %d calls it is on the thread CLAP says, by the host's "
+                  "own word (%d were not)", asked, wrong);
+    check(prepared && asked >= 25 && wrong == 0, line);
+  }
+
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE HOST FLUSH PASSED\n");
   return g_failures == 0 ? 0 : 1;

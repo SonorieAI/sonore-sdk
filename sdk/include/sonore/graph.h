@@ -84,8 +84,17 @@ public:
     // something different every time one is added.
     nodes_.emplace_back();
     nodes_.back().plugin = std::move(plugin);
+    if (offline_) nodes_.back().plugin->setOffline(true);
     prepared_ = false;
     return (NodeId) (nodes_.size() - 1);
+  }
+
+  /** [main-thread] HostedPlugin::setOffline(), to every plugin in the graph and
+   *  every one added later: the export is not in real time. Holds from the next
+   *  prepare() on. */
+  void setOffline(bool offline) {
+    offline_ = offline;
+    for (Node& n : nodes_) n.plugin->setOffline(offline);
   }
 
   /** How many nodes addNode() has made; the endpoints are not counted. */
@@ -661,6 +670,7 @@ private:
   TransportInfo transport_;
   bool hasTransport_ = false;
   bool prepared_ = false;
+  bool offline_ = false;
   bool restartPending_ = false;
 };
 

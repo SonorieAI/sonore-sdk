@@ -895,6 +895,18 @@ public:
     hasTransport_ = true;
   }
 
+  /** [main-thread] Say that what follows is rendered faster than it plays --
+   *  an export, a bounce -- or that it plays again. It holds from the next
+   *  prepare() on.
+   *
+   *  Told, a plugin may take the time for its best quality, and one that reads
+   *  from disk waits for the disk instead of leaving a hole. Each format has a
+   *  way to say it but LADSPA. A CLAP plugin that can only run in real time, one
+   *  in front of a piece of hardware, is not told. */
+  void setOffline(bool offline) { offline_ = offline; }
+  /** What setOffline() was last given; false to begin with. */
+  bool isOffline() const { return offline_; }
+
   /** [main-thread] How late the output is, in samples at the prepared rate:
    *  what a host delays its other paths by. 0 when the plugin reports none.
    *  It can change after a restart request; see takeRestartRequest(). */
@@ -1089,6 +1101,7 @@ public:
   virtual bool setEditorScale(double scale) = 0;
 
 protected:
+  bool offline_ = false;
   /** A bus besides the main one, as process() sees it: where its channels are
    *  and, for an input, how much of the next block it has been given. */
   struct SideBus {
@@ -1193,6 +1206,10 @@ public:
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
     channels_ = numChannels > 0 ? (numChannels > 8 ? 8 : numChannels) : 1;
 
+    // Whoever prepares it is on the main thread, by definition: an application
+    // may have loaded it from another.
+    mainThread_.store(std::this_thread::get_id(), std::memory_order_release);
+    sayHowItRuns();
     sayWhichPorts();
     activating_ = true;
     const bool activated = plugin_->activate(plugin_, sampleRate_, 1, maxBlock_);
@@ -1242,7 +1259,8 @@ public:
       // CLAP asks for this on the audio thread too, but audio has stopped
       // by now and there is no audio thread left to ask: it is called here,
       // after the last block has returned, and before deactivate() as CLAP
-      // requires.
+      // requires. This thread is the audio one for as long as it takes.
+      const OnAudioThread here(*this);
       plugin_->stop_processing(plugin_);
       processing_ = false;
     }
@@ -1300,6 +1318,7 @@ public:
     // Started on this thread, which is the one CLAP gives it to. A plugin
     // may refuse, and then it is not processed: the block is left as it came
     // in, and it is asked again on the next one.
+    const OnAudioThread here(*this);
     if (!processing_) {
       if (!plugin_->start_processing(plugin_)) {
         gate_.store(kGateFree, std::memory_order_release);
@@ -1689,7 +1708,12 @@ public:
           gate_.compare_exchange_strong(expected, kGateFlushing, std::memory_order_acquire)) {
         flushRequested_.store(false, std::memory_order_relaxed);
         buildEvents(nullptr, 0); // the host's own pending writes ride the same flush
-        paramsExt_->flush(plugin_, &inEvents_, &outEvents_);
+        if (active_) { // then it is the audio thread's call
+          const OnAudioThread here(*this);
+          paramsExt_->flush(plugin_, &inEvents_, &outEvents_);
+        } else {
+          paramsExt_->flush(plugin_, &inEvents_, &outEvents_);
+        }
         gate_.store(kGateFree, std::memory_order_release);
       }
     }
@@ -1793,6 +1817,32 @@ private:
       (sizeof(clap_event_note_t) > sizeof(clap_event_midi_t) ? sizeof(clap_event_note_t)
                                                               : sizeof(clap_event_midi_t));
   static constexpr int kGateFree = 0, kGateProcessing = 1, kGateFlushing = 2;
+
+  /** This thread is the plugin's audio thread while one of these lives: what
+   *  CLAP's thread-check answers from. */
+  struct OnAudioThread {
+    explicit OnAudioThread(ClapPlugin& owner) : plugin(owner) {
+      plugin.audioThread_.store(std::this_thread::get_id(), std::memory_order_release);
+    }
+    ~OnAudioThread() { plugin.audioThread_.store(std::thread::id(), std::memory_order_release); }
+    OnAudioThread(const OnAudioThread&) = delete;
+    OnAudioThread& operator=(const OnAudioThread&) = delete;
+    ClapPlugin& plugin;
+  };
+
+  /** clap.render, and only when it changes: a plugin is in real time until it
+   *  is told otherwise. */
+  void sayHowItRuns() {
+    if (offline_ == saidOffline_) return;
+    const auto* render =
+        static_cast<const clap_plugin_render_t*>(plugin_->get_extension(plugin_, CLAP_EXT_RENDER));
+    if (!render || !render->set) return;
+    if (offline_ && render->has_hard_realtime_requirement &&
+        render->has_hard_realtime_requirement(plugin_))
+      return;
+    if (render->set(plugin_, offline_ ? CLAP_RENDER_OFFLINE : CLAP_RENDER_REALTIME))
+      saidOffline_ = offline_;
+  }
   static constexpr int64_t kIdleNs = 100000000; // audio idle this long: flush here
 
   static int64_t steadyNs() {
@@ -1958,6 +2008,9 @@ private:
   /** Inside activate(), where latency.changed() is how a plugin says what
    *  its latency now is -- not a request to be activated again. */
   bool activating_ = false;
+  bool saidOffline_ = false;
+  std::atomic<std::thread::id> mainThread_{std::this_thread::get_id()};
+  std::atomic<std::thread::id> audioThread_{std::thread::id()};
   const clap_plugin_gui_t* guiExt_ = nullptr;
   double editorScale_ = 1.0;
   bool editorOpen_ = false;
@@ -2305,6 +2358,10 @@ private:
                                              hostParamsRequestFlush};
       return &ext;
     }
+    if (id && std::strcmp(id, CLAP_EXT_THREAD_CHECK) == 0) {
+      static const clap_host_thread_check_t ext = {hostIsMainThread, hostIsAudioThread};
+      return &ext;
+    }
     if (id && std::strcmp(id, CLAP_EXT_LATENCY) == 0) {
       static const clap_host_latency_t ext = {hostLatencyChanged};
       return &ext;
@@ -2334,6 +2391,18 @@ private:
     auto* self = host ? static_cast<ClapPlugin*>(host->host_data) : nullptr;
     if (self && self->activating_) return;
     hostRequestRestart(host);
+  }
+  /** [thread-safe] CLAP asks every host for these: a plugin that checks where
+   *  it is called from has no other way to know. */
+  static bool hostIsMainThread(const clap_host_t* host) {
+    return host && host->host_data &&
+           static_cast<ClapPlugin*>(host->host_data)->mainThread_.load(std::memory_order_acquire) ==
+               std::this_thread::get_id();
+  }
+  static bool hostIsAudioThread(const clap_host_t* host) {
+    return host && host->host_data &&
+           static_cast<ClapPlugin*>(host->host_data)->audioThread_.load(std::memory_order_acquire) ==
+               std::this_thread::get_id();
   }
   static void hostRequestProcess(const clap_host_t*) {}
   static void hostRequestCallback(const clap_host_t* host) {
@@ -4132,7 +4201,8 @@ public:
     negotiateBuses();
 
     Steinberg_Vst_ProcessSetup setup{};
-    setup.processMode = Steinberg_Vst_ProcessModes_kRealtime;
+    processMode_ = offline_ ? Steinberg_Vst_ProcessModes_kOffline : Steinberg_Vst_ProcessModes_kRealtime;
+    setup.processMode = processMode_;
     setup.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
     setup.maxSamplesPerBlock = (Steinberg_int32) maxBlock_;
     setup.sampleRate = sampleRate;
@@ -4534,6 +4604,7 @@ private:
   /** The thread inside process() while it is there, else none: a message a
    *  plugin sends from there is not delivered. */
   std::atomic<std::thread::id> processThread_{std::thread::id()};
+  Steinberg_int32 processMode_ = Steinberg_Vst_ProcessModes_kRealtime; // as prepared
 
   /** The component handler's forward: an edit from the controller, queued
    *  for the processor's next block like any parameter change. */
@@ -5098,7 +5169,7 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   }
 
   Steinberg_Vst_ProcessData data{};
-  data.processMode = Steinberg_Vst_ProcessModes_kRealtime;
+  data.processMode = processMode_;
   data.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
   data.numSamples = (Steinberg_int32) frames;
   data.numInputs = (Steinberg_int32) inBuses_.size();
@@ -6392,6 +6463,7 @@ private:
   std::vector<float> spareIn_, spareOut_;
   std::vector<float> cvIn_, cvOut_, unknownPort_;
   int latencyPort_ = -1, atomInPort_ = -1, atomOutPort_ = -1, enabledPort_ = -1;
+  int freewheelPort_ = -1;
 
   std::vector<float> storage_;
   std::vector<float*> inPtrs_, outPtrs_;
@@ -6700,6 +6772,10 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   }
   maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
   channels_ = numChannels > 0 ? (numChannels > 8 ? 8 : numChannels) : 1;
+  if (freewheelPort_ >= 0) {
+    controls_[(size_t) freewheelPort_] = offline_ ? 1.0f : 0.0f;
+    wanted_[(size_t) freewheelPort_].store(offline_ ? 1.0f : 0.0f, std::memory_order_relaxed);
+  }
 
   // The rate is fixed at INSTANTIATE in this format, so re-preparing means a
   // whole new instance. Nothing else here works that way.
@@ -7575,6 +7651,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   }
   hosted->latencyPort_ = latencyPort;
   hosted->enabledPort_ = enabledPort;
+  hosted->freewheelPort_ = freewheelPort;
 
   for (const Lv2Port& p : hosted->ports_) {
     if (p.isControl) {

@@ -1424,6 +1424,7 @@ private:
   uint32_t inChannels_ = 0, outChannels_ = 0;
   bool initialized_ = false;
   bool prepared_ = false;
+  bool saidOffline_ = false; ///< what the unit was last told of setOffline()
   std::vector<float> inStore_, outStore_;
   std::vector<float*> outPtrs_;
   /** The output AudioBufferList: a header and outChannels_ buffers, in
@@ -1755,6 +1756,13 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
       break;
     }
   if (!formatted) return false; // lastError_ says which format was refused
+
+  if (offline_ != saidOffline_ && hasProperty(kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global, 0)) {
+    const UInt32 offline = offline_ ? 1 : 0;
+    const OSStatus said = setValue(kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global, 0, offline);
+    if (said == noErr) saidOffline_ = offline_;
+    else note("set kAudioUnitProperty_OfflineRender", said);
+  }
 
   const UInt32 maxFrames = maxBlock_;
   OSStatus status = setValue(kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,

@@ -83,6 +83,8 @@ int main(int argc, char** argv) {
 - presets, latency and tail, MIDI in and out, and bypass;
 - the song: `setTransport` takes the tempo, position, time signature and loop as a
   `sonore::TransportInfo`, and tells the plugin in its format's own way;
+- an export: `setOffline(true)` before `prepare()` says it is not in real time, and
+  `setOffline(false)` that it plays again;
 - the other buses: `buses` lists them, `setBusActive` asks for one, `feedBus` gives
   a sidechain its audio and `busOutput` reads an extra output;
 - the plugin's editor: `hasEditor`, and `openEditor` into a native parent
@@ -112,6 +114,7 @@ sidechain that is not fed for a block hears silence.
   compressor's sidechain is `connect(kick, 0, compressor, 1)`;
 - `connectMidi()` routes the notes one plugin emits into another;
 - `process()` runs the graph in dependency order;
+- `setOffline()` tells every plugin in it of an export;
 - `setTransport()` tells every plugin in it, one behind a latency the time of the
   music that reaches it.
 

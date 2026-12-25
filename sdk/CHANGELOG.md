@@ -233,6 +233,8 @@ Numerics
 
 ### New
 
+- `HostedPlugin::setOffline()`, and the same on a `PluginGraph`: a hosted plugin is told that an export is not in real time, in CLAP, VST3, LV2 and Audio Units, and can take the time for its best quality or wait for the disk.
+- A hosted CLAP plugin can ask which thread it is on (CLAP's thread-check).
 - An Audio Unit says whether it plays MPE (`kAudioUnitProperty_SupportsMPE`), as its AUv3 did.
 - A right click on a knob in a plugin's own native editor opens the host's menu for that parameter (MIDI learn, automation), and a CLAP host's marks show on it: the attachments see to both, those of an `AudioProcessorValueTreeState` included, where only the generated editor had the menu. A control's own `onContextMenu` comes first.
 - A VST3 host can ask which parameter the pointer is on (`IParameterFinder`, as Cubase's AI Knob does), in a native editor. The attachments say it for their controls; one bound by hand says it with `Component::setParameterIndex()`.

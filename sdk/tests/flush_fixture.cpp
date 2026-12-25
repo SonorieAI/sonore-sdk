@@ -16,6 +16,9 @@
 // A second plugin, com.sonorie.test.flush-early, is the same but for one
 // thing: it asks for a flush in init(), before the host has prepared it, as a
 // plugin does whose state moved while it was being set up.
+//
+// And com.sonorie.test.threads asks its host, in every call it gets, whether
+// this is the thread CLAP says that call is made on.
 
 #include <clap/clap.h>
 
@@ -35,6 +38,9 @@ struct Fixture {
   std::atomic<double> value{0.0};
   // The notes plugin's counts.
   std::atomic<int> notesOn{0}, notesOff{0}, midiEvents{0};
+  // The threads plugin's: calls checked, and calls on the wrong one.
+  std::atomic<int> asked{0}, wrong{0};
+  std::atomic<bool> active{false};
 };
 
 Fixture* self(const clap_plugin_t* p) { return static_cast<Fixture*>(p->plugin_data); }
@@ -129,6 +135,55 @@ bool notePortsGet(const clap_plugin_t*, uint32_t index, bool isInput, clap_note_
 }
 const clap_plugin_note_ports_t kNotePorts = {notePortsCount, notePortsGet};
 
+// The fourth, com.sonorie.test.threads.
+enum class On { Main, Audio };
+void ask(const clap_plugin_t* p, On on) {
+  Fixture* f = self(p);
+  const auto* threads = static_cast<const clap_host_thread_check_t*>(
+      f->host->get_extension(f->host, CLAP_EXT_THREAD_CHECK));
+  f->asked.fetch_add(1);
+  const bool right = threads && (on == On::Main ? threads->is_main_thread(f->host) &&
+                                                      !threads->is_audio_thread(f->host)
+                                                : threads->is_audio_thread(f->host));
+  if (!right) f->wrong.fetch_add(1);
+}
+bool threadParamsGetInfo(const clap_plugin_t* p, uint32_t index, clap_param_info_t* info) {
+  if (!paramsGetInfo(p, index, info)) return false;
+  info->flags = CLAP_PARAM_IS_READONLY;
+  return true;
+}
+bool threadParamsGetValue(const clap_plugin_t* p, clap_id id, double* out) {
+  if (id > 1) return false;
+  *out = (double) (id == 0 ? self(p)->asked : self(p)->wrong).load();
+  return true;
+}
+void threadParamsFlush(const clap_plugin_t* p, const clap_input_events_t*, const clap_output_events_t*) {
+  ask(p, self(p)->active.load() ? On::Audio : On::Main);
+}
+const clap_plugin_params_t kThreadParams = {paramsCount,       threadParamsGetInfo, threadParamsGetValue,
+                                            paramsValueToText, paramsTextToValue,   threadParamsFlush};
+bool threadsInit(const clap_plugin_t* p) { ask(p, On::Main); return true; }
+bool threadsActivate(const clap_plugin_t* p, double, uint32_t, uint32_t) {
+  ask(p, On::Main);
+  self(p)->active.store(true);
+  return true;
+}
+void threadsDeactivate(const clap_plugin_t* p) {
+  ask(p, On::Main);
+  self(p)->active.store(false);
+}
+bool threadsStart(const clap_plugin_t* p) { ask(p, On::Audio); return true; }
+void threadsStop(const clap_plugin_t* p) { ask(p, On::Audio); }
+void threadsReset(const clap_plugin_t* p) { ask(p, On::Audio); }
+clap_process_status threadsProcess(const clap_plugin_t* p, const clap_process_t*) {
+  ask(p, On::Audio);
+  askForFlush(self(p));
+  return CLAP_PROCESS_CONTINUE;
+}
+const void* threadsGetExtension(const clap_plugin_t*, const char* id) {
+  return std::strcmp(id, CLAP_EXT_PARAMS) == 0 ? &kThreadParams : nullptr;
+}
+
 const char* const kFeatures[] = {CLAP_PLUGIN_FEATURE_AUDIO_EFFECT, nullptr};
 const char* const kInstrumentFeatures[] = {CLAP_PLUGIN_FEATURE_INSTRUMENT, nullptr};
 const clap_plugin_descriptor_t kDescriptor = {
@@ -167,6 +222,19 @@ const clap_plugin_descriptor_t kNotesDescriptor = {
     "1.0.0",
     "A note port that speaks only CLAP's note dialect.",
     kInstrumentFeatures,
+};
+
+const clap_plugin_descriptor_t kThreadsDescriptor = {
+    CLAP_VERSION_INIT,
+    "com.sonorie.test.threads",
+    "Sonore Threads Fixture",
+    "Sonorie",
+    "https://sonorie.com",
+    "",
+    "",
+    "1.0.0",
+    "Asks its host which thread it is on.",
+    kFeatures,
 };
 
 bool pluginInit(const clap_plugin_t*) { return true; }
@@ -211,16 +279,18 @@ const void* notesGetExtension(const clap_plugin_t*, const char* id) {
 }
 void pluginOnMainThread(const clap_plugin_t*) {}
 
-uint32_t factoryCount(const clap_plugin_factory_t*) { return 3; }
+uint32_t factoryCount(const clap_plugin_factory_t*) { return 4; }
 const clap_plugin_descriptor_t* factoryDescriptor(const clap_plugin_factory_t*, uint32_t index) {
-  return index == 0 ? &kDescriptor
-                    : (index == 1 ? &kEarlyDescriptor : (index == 2 ? &kNotesDescriptor : nullptr));
+  const clap_plugin_descriptor_t* const all[] = {&kDescriptor, &kEarlyDescriptor, &kNotesDescriptor,
+                                                 &kThreadsDescriptor};
+  return index < 4 ? all[index] : nullptr;
 }
 const clap_plugin_t* factoryCreate(const clap_plugin_factory_t*, const clap_host_t* host,
                                    const char* id) {
   const bool early = id && std::strcmp(id, kEarlyDescriptor.id) == 0;
   const bool notes = id && std::strcmp(id, kNotesDescriptor.id) == 0;
-  if (!id || (!early && !notes && std::strcmp(id, kDescriptor.id) != 0)) return nullptr;
+  const bool threads = id && std::strcmp(id, kThreadsDescriptor.id) == 0;
+  if (!id || (!early && !notes && !threads && std::strcmp(id, kDescriptor.id) != 0)) return nullptr;
   auto* f = new Fixture();
   f->host = host;
   f->plugin.desc = notes ? &kNotesDescriptor : (early ? &kEarlyDescriptor : &kDescriptor);
@@ -235,6 +305,17 @@ const clap_plugin_t* factoryCreate(const clap_plugin_factory_t*, const clap_host
   f->plugin.process = notes ? notesProcess : pluginProcess;
   f->plugin.get_extension = notes ? notesGetExtension : pluginGetExtension;
   f->plugin.on_main_thread = pluginOnMainThread;
+  if (threads) {
+    f->plugin.desc = &kThreadsDescriptor;
+    f->plugin.init = threadsInit;
+    f->plugin.activate = threadsActivate;
+    f->plugin.deactivate = threadsDeactivate;
+    f->plugin.start_processing = threadsStart;
+    f->plugin.stop_processing = threadsStop;
+    f->plugin.reset = threadsReset;
+    f->plugin.process = threadsProcess;
+    f->plugin.get_extension = threadsGetExtension;
+  }
   return &f->plugin;
 }
 const clap_plugin_factory_t kFactory = {factoryCount, factoryDescriptor, factoryCreate};

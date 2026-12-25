@@ -52,7 +52,7 @@ static std::vector<float> run(P& p, uint32_t frames = kBlock, const MidiBuffer* 
 static bool closeTo(double a, double b, double by = 2e-3) { return std::fabs(a - b) < by; }
 
 enum { Playing, Recording, Looping, HasTempo, HasBeats, HasSeconds, HasLoop, Tempo, Beats, Seconds,
-       BarStart, Bar, Num, Den, LoopStart, LoopEnd };
+       BarStart, Bar, Num, Den, LoopStart, LoopEnd, Offline };
 
 static TransportInfo sixEight() {
   TransportInfo t;
@@ -125,6 +125,17 @@ static void ours(const PluginDescription& d) {
   for (int i = 0; i < 16; ++i) finite = finite && std::isfinite(o[(size_t) i]);
   check(finite && o[Playing] == 1.0f && o[Tempo] > 1.0f && o[Den] > 0.0f,
         n + "numbers that are none are not passed on");
+
+  // An export, and playing again after it.
+  check(o[Offline] == 0.0f && !p->isOffline(), n + "it runs in real time until it is told");
+  p->setOffline(true);
+  check(run(*p)[Offline] == 0.0f, n + "told of an export, it carries on until it is prepared");
+  bool exported = p->prepare(kRate, kBlock, 2);
+  exported = run(*p)[Offline] == 1.0f && exported;
+  exported = p->prepare(kRate * 2, kBlock, 2) && run(*p)[Offline] == 1.0f && exported;
+  check(exported, n + "and then renders for one, at any rate");
+  p->setOffline(false);
+  check(p->prepare(kRate, kBlock, 2) && run(*p)[Offline] == 0.0f, n + "until it plays again");
 }
 
 static void theirs(const PluginDescription& d) {
@@ -189,6 +200,13 @@ static void inGraph(const PluginDescription& d) {
   auto o = run(g);
   check(closeTo(o[Beats], 7.485, 1e-3) && closeTo(o[Seconds], 4.99, 1e-3),
         n + "one behind a latency hears of the music that reaches it");
+  g.setOffline(true);
+  const PluginGraph::NodeId late = g.addNode(loadPlugin(d));
+  check(g.node(a)->isOffline() && g.node(late)->isOffline() && g.prepare(kRate, kBlock, 2) &&
+            run(g)[Offline] == 1.0f,
+        n + "an export is one for every plugin in it, one added later too");
+  g.setTransport(sixEight());
+  run(g);
   o = run(g, 4 * kBlock); // sliced
   check(closeTo(o[Beats], 7.5, 1e-3) && closeTo(o[3 * kBlock + Beats], 7.545, 1e-3),
         n + "each slice of a long block has its own position");

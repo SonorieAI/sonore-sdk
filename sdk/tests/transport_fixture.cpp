@@ -4,7 +4,8 @@
 // The transport the DSP was given for a block is written into the block, one
 // field to a sample, so a test that hosts it reads the song's position out of
 // the audio -- in every format the same way. It reports 480 samples of
-// latency, for a graph to compensate.
+// latency, for a graph to compensate. The seventeenth sample is whether it was
+// prepared for an offline render.
 #define SONORE_NUM_PARAMS 1
 
 #include <sonore/dsp.h>
@@ -12,7 +13,11 @@
 
 struct SonoreDsp {
   sonore::TransportInfo song;
-  void prepare(const sonore::ProcessSpec&) { song = sonore::TransportInfo(); }
+  float offline = 0.0f;
+  void prepare(const sonore::ProcessSpec& spec) {
+    song = sonore::TransportInfo();
+    offline = spec.offline ? 1.0f : 0.0f;
+  }
   void setTransport(const sonore::TransportInfo& t) { song = t; }
   int latencySamples() const { return 480; }
   void process(sonore::AudioBlock<float>& io, const float*) {
@@ -28,7 +33,7 @@ struct SonoreDsp {
     };
     for (size_t c = 0; c < io.getNumChannels(); ++c)
       for (size_t i = 0; i < io.getNumSamples(); ++i)
-        io.getChannelPointer(c)[i] = i < 16 ? fields[i] : 0.0f;
+        io.getChannelPointer(c)[i] = i < 16 ? fields[i] : (i == 16 ? offline : 0.0f);
   }
 };
 

@@ -966,6 +966,15 @@ const MAP = [
    "programs. A kit loaded later is told to the host. " +
    "tests/note_names_test.cpp",
    "HasNoteNames"],
+  ["client", "a hosted plugin told of an offline render",
+   "host.h: HostedPlugin::setOffline(), as clap.render, VST3's process mode, " +
+   "lv2:freeWheeling and kAudioUnitProperty_OfflineRender, and to a whole " +
+   "PluginGraph. tests/host_transport_test.cpp",
+   "void setOffline"],
+  ["client", "clap.thread-check, for hosted plugins",
+   "host.h: which thread is the main one and which the audio one, by the calls " +
+   "the plugin is being given. tests/host_flush_test.cpp",
+   "hostIsAudioThread"],
   ["client", "the parameter under the pointer (VST3 IParameterFinder)",
    "vst3_wrapper.h asks the native editor, where the attachments have each " +
    "control say which parameter it shows. tests/vst3_x11_editor_test.cpp, " +
