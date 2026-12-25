@@ -1021,10 +1021,12 @@ public:
    *  points as it takes. In any order; the later of two for one sample
    *  counts, and one past the block's end is on its last sample.
    *
-   *  CLAP, VST3 and Audio Units are told the sample, and it is the plugin's
-   *  to go by it or not: Apple's own effects take the last of a block's from
-   *  its start. LV2 and LADSPA have one value for a block, and it is that one
-   *  too. Where the sample matters with these, give them shorter blocks.
+   *  CLAP and VST3 plugins are told the sample, and it is theirs to go by it
+   *  or not. The other formats have no such thing, or, as Audio Units do, one
+   *  that few plugins heed: there the block is run in parts, each from one
+   *  move to the next, and all of them are on their sample. It is a run more
+   *  for each sample something moves on, so a curve of a point per sample
+   *  costs a run per sample.
    *
    *  It is not heard back from drainParameterEdits(). A VST3 plugin's window
    *  and parameterValue() follow at the next call of that.
@@ -1424,6 +1426,16 @@ protected:
       const HostedParam& p = parameter(i);
       spans_.push_back({p.id, p.minValue, p.maxValue, p.stepped, !p.readOnly});
     }
+  }
+  /** [audio-thread] For a format that has one value for a run: set the moves
+   *  that are due by sample `from`, with `set(const Move&)`, and return where
+   *  the next is, which is how far the run goes; `frames` when none is left.
+   *  `at` counts them, from 0 at the start of the block. */
+  template <typename Set>
+  uint32_t partFrom(uint32_t from, uint32_t frames, size_t& at, Set&& set) const {
+    const auto due = [&] { return moves_[at].frame < frames ? moves_[at].frame : frames - 1; };
+    for (; at < moves_.size() && due() <= from; ++at) set(moves_[at]);
+    return at < moves_.size() ? due() : frames;
   }
   /** At the start of process(): the moves were for this block, whether or not
    *  it goes ahead. */
@@ -6587,6 +6599,7 @@ struct Lv2Port {
   bool isInput = false, isOutput = false;
   float defaultValue = 0.0f, minValue = 0.0f, maxValue = 1.0f;
   size_t atomBytes = 0; // what rsz:minimumSize says an atom port needs
+  float* block = nullptr; // an audio port's buffer, from prepare() on
   /** The three as the bundle has them, and which it has. lv2:sampleRate makes
    *  the bounds fractions of the rate: "0 to 0.5" is up to Nyquist. */
   float statedDefault = 0.0f, statedMin = 0.0f, statedMax = 1.0f;
@@ -8119,6 +8132,9 @@ private:
              beatsPerMinute = 0;
   } time_;
   void sendTransport(const TransportInfo& t);
+  void connectAudio(uint32_t from);
+  void runPart(uint32_t from, uint32_t to, bool lastPart, const TransportInfo* song, const MidiBuffer* midi,
+               const MidiBuffer::Entry*& note, const MidiBuffer::SysexEntry*& sysex);
   /** LV2 has ports and not buses. The main bus is the first `widest` ports
    *  that are not marked as something else. The rest go by the port group they
    *  are in; those in none are one bus together if they are a sidechain, and
@@ -8599,7 +8615,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // those null, to say that nothing is connected, and a plugin that declares
   // it and reads the port all the same takes the host with it.
   int spareInSeen = 0, spareOutSeen = 0, cvInSeen = 0, cvOutSeen = 0;
-  for (const Lv2Port& p : ports_) {
+  for (Lv2Port& p : ports_) {
     if (p.isControl) {
       descriptor_->connect_port(handle_, (uint32_t) p.index, &controls_[(size_t) p.index]);
     } else if (p.isAudio) {
@@ -8608,6 +8624,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
       else if (p.isInput) block = spareIn_.data() + (size_t) spareInSeen++ * maxBlock_;
       else block = spareOut_.data() + (size_t) spareOutSeen++ * maxBlock_;
       if (p.bus > 0) side_[p.isInput ? 0 : 1][p.bus].channels[p.channel] = block;
+      p.block = block;
       descriptor_->connect_port(handle_, (uint32_t) p.index, block);
     } else if (p.isAtom && (p.isInput || p.isOutput)) {
       descriptor_->connect_port(handle_, (uint32_t) p.index, atomBuffer(p.index));
@@ -8735,6 +8752,21 @@ inline void Lv2Plugin::sendTransport(const TransportInfo& t) {
   toldKnown_ = true;
 }
 
+namespace detail {
+/** [audio-thread] forEachInOrder() from `e` and `x` on, for as long as
+ *  `due(position)`, and the two left at what comes next. */
+template <typename Due, typename OnShort, typename OnSysex>
+inline void forEachInOrderWhile(const MidiBuffer& midi, const MidiBuffer::Entry*& e,
+                                const MidiBuffer::SysexEntry*& x, Due&& due, OnShort&& onShort,
+                                OnSysex&& onSysex) {
+  for (; e != midi.end() && due(e->samplePosition); ++e) {
+    for (; x != midi.sysexEnd() && x->samplePosition < e->samplePosition; ++x) onSysex(*x);
+    onShort(*e);
+  }
+  for (; x != midi.sysexEnd() && due(x->samplePosition); ++x) onSysex(*x);
+}
+} // namespace detail
+
 inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   const MovesOver over{moves_};
   produced_.clear(); // this block's emissions only, whether or not it is processed
@@ -8751,12 +8783,6 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       !gate_.compare_exchange_strong(expected, kGateRunning, std::memory_order_acquire,
                                      std::memory_order_relaxed))
     return;
-  for (const Move& m : moves_) {
-    const Span& span = spans_[(size_t) m.index];
-    wanted_[(size_t) span.id].store((float) span.plain(m.value), std::memory_order_relaxed);
-    wantedMoved_.store(true, std::memory_order_release);
-  }
-  takeWanted();
   // A reset asked for (reset()), now that the block has the instance: with
   // the worker held off too, or at the next block if a work() is under way.
   // Tried, never waited for, on this thread.
@@ -8780,12 +8806,61 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     std::memset(outPtrs_[c], 0, frames * sizeof(float));
   }
 
+  // Once, or in parts, each from where a parameter moves to where the next
+  // does: a control port has one value for a run.
+  auto note = midi ? midi->begin() : nullptr;
+  auto sysex = midi ? midi->sysexBegin() : nullptr;
+  size_t moved = 0;
+  for (uint32_t from = 0, to = 0; from < frames; from = to) {
+    to = partFrom(from, frames, moved, [&](const Move& m) {
+      const Span& span = spans_[(size_t) m.index];
+      wanted_[(size_t) span.id].store((float) span.plain(m.value), std::memory_order_relaxed);
+      wantedMoved_.store(true, std::memory_order_release);
+    });
+    takeWanted();
+    if (from > 0) connectAudio(from);
+    runPart(from, to, to == frames, song, midi, note, sysex);
+  }
+  if (moved > 0) connectAudio(0);
+  endSideBuses(frames);
+
+  // Back from the plugin's outputs, and a channel past its last one repeats
+  // that one -- a MONO effect on a stereo track is heard on both sides, as
+  // the CLAP, VST3 and LADSPA sides have it. Only the outputs it declared are
+  // connected, so the right channel of a mono plugin read a buffer nothing
+  // wrote, and came back silent. A plugin with no audio output leaves
+  // silence, as before.
+  const size_t outs = (std::min)(mainOuts_, (size_t) channels_);
+  const size_t last = outs > 0 ? outs - 1 : 0;
+  for (uint32_t c = 0; c < chans; ++c)
+    std::memcpy(io.getChannelPointer(c), outPtrs_[c < last ? c : last], frames * sizeof(float));
+  gate_.store(kGateFree, std::memory_order_release);
+}
+
+/** [audio-thread] Every audio port `from` samples into its buffer. LV2 lets a
+ *  host connect a port again between two runs, on the audio thread. */
+inline void Lv2Plugin::connectAudio(uint32_t from) {
+  for (const Lv2Port& p : ports_)
+    if (p.isAudio) descriptor_->connect_port(handle_, (uint32_t) p.index, p.block + from);
+}
+
+/** [audio-thread] One run(), of the samples from `from` to `to` of the block,
+ *  and all that goes with it: the song's place, the MIDI due in it from `note`
+ *  and `sysex` on, and what the plugin sends. */
+inline void Lv2Plugin::runPart(uint32_t from, uint32_t to, bool lastPart, const TransportInfo* song,
+                               const MidiBuffer* midi, const MidiBuffer::Entry*& note,
+                               const MidiBuffer::SysexEntry*& sysex) {
+  const uint32_t frames = to - from;
   // MIDI in, as an atom sequence. Built by hand because the atom-forge header
   // is not vendored and the layout is small -- a header, then one aligned
   // event per message, as long as the message is. What the
   // interface wrote goes first, at frame 0, so the sequence stays in order.
   primeAtomPorts();
-  if (song) sendTransport(*song); // first, being about the start of the block
+  if (song) { // first, being about the start of the part
+    TransportInfo here = *song;
+    if (from > 0) transportdetail::advance(here, (double) from / sampleRate_);
+    sendTransport(here);
+  }
   deliverFromUi();
   if (midiIn_) {
     auto* seq = reinterpret_cast<LV2_Atom_Sequence*>(midiIn_);
@@ -8796,16 +8871,18 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       // Inside the frames run() is given, as the CLAP side keeps them: a
       // caller's MidiBuffer can hold a position at or past the end. Sorted
       // before, so still in time order after, as a sequence must be.
-      const int last = (int) frames - 1;
       int at = 0; // and never back: SysEx keeps the order it was added in
       constexpr size_t kShortEvent = sizeof(LV2_Atom_Event) + 8u;
-      size_t shortsLeft = (size_t) midi->getNumEvents();
+      // The block's last part has what is past its end as well.
+      const auto due = [&](int position) { return lastPart || position < (int) to; };
+      size_t shortsLeft = 0;
+      for (auto e = note; e != midi->end() && due(e->samplePosition); ++e) ++shortsLeft;
       const auto put = [&](int position, const uint8_t* message, uint32_t size, size_t keep) {
         const size_t need = sizeof(LV2_Atom_Event) + (((size_t) size + 7u) & ~(size_t) 7u);
         // Summed on the left, so an atom buffer shorter than a header can
         // never underflow the subtraction into a bound that admits anything.
         if (sizeof(LV2_Atom) + seq->atom.size + need + keep > room) return;
-        at = (std::max)(at, (std::min)(position, last));
+        at = (std::max)(at, (std::min)(position, (int) to - 1) - (int) from);
         auto* ev = reinterpret_cast<LV2_Atom_Event*>(base + seq->atom.size);
         ev->time.frames = at;
         ev->body.size = size;
@@ -8813,8 +8890,8 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
         std::memcpy(reinterpret_cast<uint8_t*>(ev) + sizeof(LV2_Atom_Event), message, size);
         seq->atom.size += (uint32_t) need;
       };
-      forEachInOrder(
-          *midi,
+      detail::forEachInOrderWhile(
+          *midi, note, sysex, due,
           [&](const MidiBuffer::Entry& entry) {
             --shortsLeft;
             const MidiMessage& m = entry.getMessage();
@@ -8834,7 +8911,6 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   }
 
   descriptor_->run(handle_, frames);
-  endSideBuses(frames);
   if (toldKnown_) transportdetail::advance(told_, (double) frames / sampleRate_);
   deliverWorkResponses();
   publishOutputs();
@@ -8845,7 +8921,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     forEachOutputEvent(midiOut_, [&](const LV2_Atom_Event* ev) {
       if (ev->body.type != midiEvent || ev->body.size < 1) return;
       const uint8_t* bytes = reinterpret_cast<const uint8_t*>(ev) + sizeof(LV2_Atom_Event);
-      const int frame = (int) ev->time.frames;
+      const int frame = (int) from + (int) ev->time.frames;
       if (isSysexStart(bytes[0])) {
         produced_.addSysex(bytes, ev->body.size, frame);
         return;
@@ -8860,18 +8936,6 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   hearStateChanged();
   keepProperties();
   forwardToUi();
-
-  // Back from the plugin's outputs, and a channel past its last one repeats
-  // that one -- a MONO effect on a stereo track is heard on both sides, as
-  // the CLAP, VST3 and LADSPA sides have it. Only the outputs it declared are
-  // connected, so the right channel of a mono plugin read a buffer nothing
-  // wrote, and came back silent. A plugin with no audio output leaves
-  // silence, as before.
-  const size_t outs = (std::min)(mainOuts_, (size_t) channels_);
-  const size_t last = outs > 0 ? outs - 1 : 0;
-  for (uint32_t c = 0; c < chans; ++c)
-    std::memcpy(io.getChannelPointer(c), outPtrs_[c < last ? c : last], frames * sizeof(float));
-  gate_.store(kGateFree, std::memory_order_release);
 }
 
 namespace detail {
@@ -9678,11 +9742,7 @@ public:
     if (!handle_) return false;
 
     audio_.assign((size_t) (audioIn_.size() + audioOut_.size()) * maxBlock_, 0.0f);
-    for (size_t k = 0; k < audioIn_.size(); ++k)
-      descriptor_->connect_port(handle_, audioIn_[k], audio_.data() + k * maxBlock_);
-    for (size_t k = 0; k < audioOut_.size(); ++k)
-      descriptor_->connect_port(handle_, audioOut_[k],
-                                audio_.data() + (audioIn_.size() + k) * maxBlock_);
+    connectAudio(0);
     // EVERY control port, outputs included. A plugin may write to any port it
     // declared and is entitled to a valid pointer for each; leaving the
     // outputs unconnected is how a host crashes a plugin that did nothing
@@ -9741,16 +9801,24 @@ public:
     if (frames == 0 || frames > maxBlock_) return;
     const size_t chans = io.getNumChannels();
 
-    for (const Move& m : moves_)
-      values_[(size_t) m.index].store((float) spans_[(size_t) m.index].plain(m.value), std::memory_order_relaxed);
-    copyControlsIn();
     for (size_t k = 0; k < audioIn_.size(); ++k) {
       float* dst = audio_.data() + k * maxBlock_;
       const size_t from = chans == 1 ? 0 : k; // mono is heard on every channel
       if (from < chans) std::memcpy(dst, io.getChannelPointer(from), frames * sizeof(float));
       else std::memset(dst, 0, frames * sizeof(float));
     }
-    descriptor_->run(handle_, (unsigned long) frames);
+    // Once, or in parts, each from where a control moves to where the next
+    // does: a control port has one value for a run.
+    size_t moved = 0;
+    for (uint32_t from = 0, to = 0; from < (uint32_t) frames; from = to) {
+      to = partFrom(from, (uint32_t) frames, moved, [&](const Move& m) {
+        values_[(size_t) m.index].store((float) spans_[(size_t) m.index].plain(m.value), std::memory_order_relaxed);
+      });
+      copyControlsIn();
+      if (from > 0) connectAudio(from);
+      descriptor_->run(handle_, (unsigned long) (to - from));
+    }
+    if (moved > 0) connectAudio(0);
     publishLatency();
 
     if (audioOut_.empty()) return;
@@ -9761,6 +9829,15 @@ public:
     }
   }
 
+  /** [audio-thread, or as it is prepared] Every audio port `from` samples
+   *  into its buffer. LADSPA lets a port be connected again between runs. */
+  void connectAudio(size_t from) {
+    for (size_t k = 0; k < audioIn_.size(); ++k)
+      descriptor_->connect_port(handle_, audioIn_[k], audio_.data() + k * maxBlock_ + from);
+    for (size_t k = 0; k < audioOut_.size(); ++k)
+      descriptor_->connect_port(handle_, audioOut_[k],
+                                audio_.data() + (audioIn_.size() + k) * maxBlock_ + from);
+  }
   /** The output control port called "latency", by the convention every
    *  Linux host follows: LADSPA itself has no latency field. */
   uint32_t latencySamples() const override {

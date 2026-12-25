@@ -154,6 +154,9 @@ sidechain that is not fed for a block hears silence.
   graph.automate(filter, cutoffIndex, 0.8, 137);
   ```
 
+  Audio Units, LV2 and LADSPA plugins are run once more for each sample something moves
+  on, so send a curve as the points it needs and not one per sample.
+
 - `setBypassed()` switches one plugin off while audio runs, whether or not it has a bypass
   of its own: its input comes out instead, as late as the plugin is, with a short fade.
   The plugin goes on running, so this saves no processor time;

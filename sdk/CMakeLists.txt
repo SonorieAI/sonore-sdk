@@ -1865,10 +1865,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(host_automation_test PRIVATE dl)
   endif()
   add_dependencies(host_automation_test SonoreAutomationFixture SonoreAutomationFixtureVST3
-    SonoreAutomationFixtureLV2)
+    SonoreAutomationFixtureLV2 ladspa_gain_plugin)
   add_test(NAME host_automation COMMAND host_automation_test
            "$<TARGET_${_as_hosted}:SonoreAutomationFixture>" "$<TARGET_${_as_hosted}:SonoreAutomationFixtureVST3>"
-           "$<TARGET_FILE_DIR:SonoreAutomationFixtureLV2>/SonoreAutomationFixtureLV2.lv2")
+           "$<TARGET_FILE_DIR:SonoreAutomationFixtureLV2>/SonoreAutomationFixtureLV2.lv2"
+           "$<TARGET_FILE:ladspa_gain_plugin>")
   # A hosted plugin's sidechain and its extra outputs, in each format.
   sonore_add_clap(SonoreBusEchoFixture SOURCES tests/bus_echo_fixture.cpp)
   sonore_add_vst3(SonoreBusEchoFixtureVST3 SOURCES tests/bus_echo_fixture.cpp)

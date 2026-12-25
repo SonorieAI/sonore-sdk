@@ -606,7 +606,6 @@ struct AuApi {
   decltype(&::AudioUnitSetProperty) setProperty = nullptr;
   decltype(&::AudioUnitGetParameter) getParameter = nullptr;
   decltype(&::AudioUnitSetParameter) setParameter = nullptr;
-  decltype(&::AudioUnitScheduleParameters) scheduleParameters = nullptr; // may be null
   decltype(&::AudioUnitRender) render = nullptr;
   decltype(&::AudioUnitReset) reset = nullptr;
   decltype(&::MusicDeviceMIDIEvent) midiEvent = nullptr;
@@ -690,7 +689,6 @@ inline const AuApi& auApi() {
     find(toolbox, audioUnit, "AudioUnitSetProperty", &a.setProperty, &missing);
     find(toolbox, audioUnit, "AudioUnitGetParameter", &a.getParameter, &missing);
     find(toolbox, audioUnit, "AudioUnitSetParameter", &a.setParameter, &missing);
-    find(toolbox, audioUnit, "AudioUnitScheduleParameters", &a.scheduleParameters, nullptr);
     find(toolbox, audioUnit, "AudioUnitRender", &a.render, &missing);
     find(toolbox, audioUnit, "AudioUnitReset", &a.reset, &missing);
     find(toolbox, audioUnit, "MusicDeviceMIDIEvent", &a.midiEvent, &missing);
@@ -1284,11 +1282,12 @@ private:
     const AudioBlock<float>* source = bus == 0 ? self->currentInput_ : nullptr;
     if (bus > 0 && bus < self->side_[0].size() && self->side_[0][bus].connected) {
       const SideBus& side = self->side_[0][bus];
-      fed = AudioBlock<float>(side.channels.data(), side.channels.size(), self->blockFrames_);
+      fed = AudioBlock<float>(side.channels.data(), side.channels.size(),
+                              self->partStart_ + self->blockFrames_);
       source = &fed;
     }
     const size_t sourceChannels = source ? source->getNumChannels() : 0;
-    const size_t sourceFrames = source ? source->getNumSamples() : 0;
+    const size_t sourceFrames = source ? self->blockFrames_ : 0; // from partStart_ on
     for (UInt32 b = 0; b < data->mNumberBuffers; ++b) {
       AudioBuffer& buffer = data->mBuffers[b];
       if (!buffer.mData) {
@@ -1309,7 +1308,7 @@ private:
         // as the LV2 host does.
         const size_t channel = b < sourceChannels ? b : sourceChannels - 1;
         const UInt32 copy = (UInt32) (sourceFrames < n ? sourceFrames : n);
-        std::memcpy(dest, source->getChannelPointer(channel), copy * sizeof(float));
+        std::memcpy(dest, source->getChannelPointer(channel) + self->partStart_, copy * sizeof(float));
         if (copy < n) std::memset(dest + copy, 0, (n - copy) * sizeof(float));
       } else {
         std::memset(dest, 0, n * sizeof(float));
@@ -1376,7 +1375,8 @@ private:
     if (!self || !list) return noErr;
     const int last = self->blockFrames_ > 0 ? (int) self->blockFrames_ - 1 : 0;
     ::sonore::detail::forEachMidiPacket(list, [&](MIDITimeStamp when, const uint8_t* data, UInt16 length) {
-      detail::auParseMidiPacket(data, length, when > (MIDITimeStamp) last ? last : (int) when,
+      detail::auParseMidiPacket(data, length,
+                                (int) self->partStart_ + (when > (MIDITimeStamp) last ? last : (int) when),
                                 self->produced_);
     });
     return noErr;
@@ -1504,7 +1504,9 @@ private:
   const TransportInfo* song_ = nullptr;
   std::atomic<std::thread::id> renderThread_{std::thread::id()};
   bool wasPlaying_ = false, playChanged_ = false;
-  uint32_t blockFrames_ = 0;
+  uint32_t partStart_ = 0, blockFrames_ = 0; ///< What is being rendered of the block.
+  bool renderPart(AudioBlock<float>& io, uint32_t from, uint32_t to, bool lastPart, const TransportInfo* song,
+                  const MidiBuffer* midi, const MidiBuffer::Entry*& note, const MidiBuffer::SysexEntry*& sysex);
   Float64 sampleTime_ = 0.0;
   MidiBuffer produced_;
   std::atomic<uint32_t> renderFailures_{0};
@@ -1927,38 +1929,52 @@ inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   if (frames == 0 || frames > maxBlock_) return;
   const detail::AuApi& api = detail::auApi();
 
-  for (const Move& m : moves_) {
-    // Scheduled, for a unit that works them out by the sample; one that does
-    // not takes them as they come, and one without the call is set.
-    const Span& span = spans_[(size_t) m.index];
-    AudioUnitParameterEvent event;
-    std::memset(&event, 0, sizeof(event));
-    event.scope = kAudioUnitScope_Global;
-    event.parameter = (AudioUnitParameterID) span.id;
-    event.eventType = kParameterEvent_Immediate;
-    event.eventValues.immediate.bufferOffset = (UInt32) (std::min)(m.frame, frames - 1);
-    event.eventValues.immediate.value = (AudioUnitParameterValue) span.plain(m.value);
-    if (!api.scheduleParameters || api.scheduleParameters(unit_, &event, 1) != noErr)
-      api.setParameter(unit_, event.parameter, kAudioUnitScope_Global, 0, event.eventValues.immediate.value,
-                       event.eventValues.immediate.bufferOffset);
+  currentInput_ = &io;
+  playChanged_ = song && song->isPlaying != wasPlaying_;
+  if (song) wasPlaying_ = song->isPlaying;
+  // Once, or in parts, each from where a parameter moves to where the next
+  // does. A move can be scheduled with a unit, at its offset, and of Apple's
+  // own effects not one was found to go by that.
+  auto note = midi ? midi->begin() : nullptr;
+  auto sysex = midi ? midi->sysexBegin() : nullptr;
+  size_t moved = 0;
+  bool rendered = false;
+  for (uint32_t from = 0, to = 0; from < frames; from = to) {
+    to = partFrom(from, frames, moved, [&](const Move& m) {
+      const Span& span = spans_[(size_t) m.index];
+      api.setParameter(unit_, (AudioUnitParameterID) span.id, kAudioUnitScope_Global, 0,
+                       (AudioUnitParameterValue) span.plain(m.value), 0);
+    });
+    rendered = renderPart(io, from, to, to == frames, song, midi, note, sysex) || rendered;
+    playChanged_ = false;
   }
+  if (rendered) endSideBuses(frames);
+  currentInput_ = nullptr;
+}
 
+/** [audio-thread] One render, of the samples from `from` to `to` of the block,
+ *  with the MIDI due in it from `note` and `sysex` on. False if the unit
+ *  refused, and those samples are as they came. */
+inline bool AuPlugin::renderPart(AudioBlock<float>& io, uint32_t from, uint32_t to, bool lastPart,
+                                 const TransportInfo* song, const MidiBuffer* midi,
+                                 const MidiBuffer::Entry*& note, const MidiBuffer::SysexEntry*& sysex) {
+  const detail::AuApi& api = detail::auApi();
+  const uint32_t frames = to - from;
   if (midi && acceptsMidi_) {
     // Ahead of the render, each at its offset: MusicDeviceMIDIEvent is how
-    // AU schedules MIDI into the next AudioUnitRender.
-    for (const auto& entry : *midi) {
-      const MidiMessage& m = entry.getMessage();
+    // AU schedules MIDI into the next AudioUnitRender. The block's last part
+    // has what is past its end as well.
+    for (; note != midi->end() && (lastPart || note->samplePosition < (int) to); ++note) {
+      const MidiMessage& m = note->getMessage();
       const int status = m.getRawStatus();
       if (shortMessageLength(status) <= 0) continue;
-      const int at = entry.samplePosition < 0
-                         ? 0
-                         : (entry.samplePosition >= (int) frames ? (int) frames - 1 : entry.samplePosition);
+      const int at = (std::min)((std::max)(note->samplePosition, (int) from), (int) to - 1) - (int) from;
       if (api.midiEvent(unit_, (UInt32) status, (UInt32) m.getRawData1(), (UInt32) m.getRawData2(),
                         (UInt32) at) != noErr)
         midiFailures_.fetch_add(1, std::memory_order_relaxed);
     }
-    for (const MidiBuffer::SysexEntry* s = midi->sysexBegin(); s != midi->sysexEnd(); ++s)
-      if (api.sysEx(unit_, midi->sysexData(*s), (UInt32) s->length) != noErr)
+    for (; sysex != midi->sysexEnd() && (lastPart || sysex->samplePosition < (int) to); ++sysex)
+      if (api.sysEx(unit_, midi->sysexData(*sysex), (UInt32) sysex->length) != noErr)
         midiFailures_.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -1977,11 +1993,14 @@ inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   stamp.mSampleTime = sampleTime_;
   stamp.mFlags = kAudioTimeStampSampleTimeValid;
   AudioUnitRenderActionFlags flags = 0;
-  currentInput_ = &io;
+  partStart_ = from;
   blockFrames_ = frames;
-  song_ = song;
-  playChanged_ = song && song->isPlaying != wasPlaying_;
-  if (song) wasPlaying_ = song->isPlaying;
+  TransportInfo here;
+  if (song) {
+    here = *song;
+    if (from > 0) transportdetail::advance(here, (double) from / sampleRate_);
+  }
+  song_ = song ? &here : nullptr;
   renderThread_.store(std::this_thread::get_id(), std::memory_order_release);
   const OSStatus status = api.render(unit_, &flags, &stamp, 0, frames, list);
   // The other outputs in use, each its own render at the same time stamp: the
@@ -1997,38 +2016,40 @@ inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       for (UInt32 c = 0; c < width; ++c) {
         sideList->mBuffers[c].mNumberChannels = 1;
         sideList->mBuffers[c].mDataByteSize = frames * (UInt32) sizeof(float);
-        sideList->mBuffers[c].mData = side.channels[c];
+        sideList->mBuffers[c].mData = side.channels[c] + from;
       }
       AudioUnitRenderActionFlags sideFlags = 0;
       const bool rendered = api.render(unit_, &sideFlags, &stamp, b, frames, sideList) == noErr;
       for (UInt32 c = 0; c < width; ++c) {
-        const void* from = sideList->mBuffers[c].mData;
-        if (!rendered || !from) std::memset(side.channels[c], 0, frames * sizeof(float));
-        else if (from != side.channels[c])
-          std::memcpy(side.channels[c], from, frames * sizeof(float));
+        const void* got = sideList->mBuffers[c].mData;
+        float* dest = side.channels[c] + from;
+        if (!rendered || !got) std::memset(dest, 0, frames * sizeof(float));
+        else if (got != dest) std::memcpy(dest, got, frames * sizeof(float));
       }
     }
-    endSideBuses(frames);
+  } else {
+    for (size_t b = 1; b < side_[1].size(); ++b)
+      for (float* channel : side_[1][b].channels) std::memset(channel + from, 0, frames * sizeof(float));
   }
   renderThread_.store(std::thread::id(), std::memory_order_release);
   song_ = nullptr;
-  currentInput_ = nullptr;
   sampleTime_ += frames;
   if (status != noErr) {
-    // Refused: the block is left as it came, as a block too long is.
+    // Refused: the audio is left as it came, as a block too long is.
     lastRenderStatus_.store(status, std::memory_order_relaxed);
     renderFailures_.fetch_add(1, std::memory_order_relaxed);
-    return;
+    return false;
   }
   const uint32_t chans = (uint32_t) io.getNumChannels();
   for (uint32_t c = 0; c < chans && outChannels_ > 0; ++c) {
     const AudioBuffer& buffer = list->mBuffers[c < outChannels_ ? c : outChannels_ - 1];
-    float* dest = io.getChannelPointer(c);
+    float* dest = io.getChannelPointer(c) + from;
     if (buffer.mData)
       std::memcpy(dest, buffer.mData, frames * sizeof(float));
     else
       std::memset(dest, 0, frames * sizeof(float));
   }
+  return true;
 }
 
 inline std::string AuPlugin::parameterText(int index, double value) const {

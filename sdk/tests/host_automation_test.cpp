@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <new>
@@ -91,9 +92,6 @@ static bool is(const std::vector<float>& got, std::initializer_list<From> steps)
 
 static void one(const PluginDescription& d) {
   const std::string n = d.format + ": ";
-  // CLAP and VST3 have the sample. LV2 has the block, and so have the Audio
-  // Units of this SDK: the host schedules theirs, and they take the last.
-  const bool exact = d.format == "CLAP" || d.format == "VST3";
   auto p = loadPlugin(d);
   check(p && p->prepare(48000.0, kBlock, 2) && !p->acceptsAutomation(0) && !p->automate(0, 0.5, 0),
         n + "no room is made for it unasked");
@@ -110,15 +108,14 @@ static void one(const PluginDescription& d) {
   p->automate(0, 0.9, 100);
   p->automate(0, 0.5, 100);
   Heard h = run(*p);
-  check(exact ? is(h.l, {{0, 0.0f}, {100, 5.0f}, {101, 7.0f}, {479, 10.0f}}) : is(h.l, {{0, 10.0f}}),
-        n + (exact ? "each move is on its sample" : "the block has the last of them"));
+  check(is(h.l, {{0, 0.0f}, {100, 5.0f}, {101, 7.0f}, {479, 10.0f}}), n + "each move is on its sample");
   check(is(run(*p).l, {{0, 10.0f}}), n + "and the next block goes on from there");
 
   // With one set by hand for the same block.
   p->setParameterValue(0, 2.0);
   p->automate(0, 0.4, 240);
   h = run(*p);
-  check(exact ? is(h.l, {{0, 2.0f}, {240, 4.0f}}) : is(h.l, {{0, 4.0f}}), n + "one set by hand is there until it moves");
+  check(is(h.l, {{0, 2.0f}, {240, 4.0f}}), n + "one set by hand is there until it moves");
   run(*p);
   std::vector<ParamEdit> edits;
   p->drainParameterEdits(edits);
@@ -131,15 +128,15 @@ static void one(const PluginDescription& d) {
   int taken = 0;
   for (int i = 0; i < 12; ++i) taken += p->automate(i % 2, i % 2 ? 1.0 / 3.0 : 0.1 * i, (uint32_t) i * 10);
   h = run(*p);
-  check(taken == 8 && (exact ? is(h.l, {{0, 0.0f}, {10, 100.0f}, {20, 102.0f}, {40, 104.0f}, {60, 106.0f}})
-                             : is(h.l, {{0, 106.0f}})),
+  check(taken == 8 && is(h.l, {{0, 0.0f}, {10, 100.0f}, {20, 102.0f}, {40, 104.0f}, {60, 106.0f}}),
         n + "two at once, as many as there is room for");
   p->automate(1, 0.0, 0);
   p->automate(0, 0.0, 0);
   check(is(run(*p).l, {{0, 0.0f}}), n + "and there is room again for the next block");
 
   // A note struck on the sample the level moves, and one before it.
-  if (exact && p->acceptsMidi()) {
+  check(p->acceptsMidi(), n + "it takes notes");
+  {
     MidiBuffer notes;
     notes.addEvent(MidiMessage::noteOn(0, 60, 100), 50);
     notes.addEvent(MidiMessage::noteOn(0, 62, 100), 200);
@@ -183,8 +180,95 @@ static void one(const PluginDescription& d) {
   check(made == 0, n + "and no memory is asked for");
 }
 
+/** All that goes with a block is where it was, whatever moves within it: the
+ *  input, the sidechain, the other output, the song and the MIDI both ways. */
+static void therest(const PluginDescription& d) {
+  const std::string n = d.format + ": ";
+  auto p = loadPlugin(d);
+  if (!p) return;
+  p->setAutomationRoom(kBlock);
+  p->setBusActive(true, 1, true);
+  p->setBusActive(false, 1, true);
+  p->prepare(48000.0, kBlock, 2);
+  p->setParameterValue(2, 1.0);
+  for (const int moves : {0, 1, 7, (int) kBlock}) {
+    bool audio = true, key = true, song = true, notes = true;
+    int seen = 0;
+    for (int b = 0; b < 3; ++b) {
+      std::vector<float> l(kBlock), r(kBlock), k(kBlock);
+      for (uint32_t i = 0; i < kBlock; ++i) {
+        l[i] = 0.5f;
+        r[i] = (float) (b * 1000 + (int) i);
+        k[i] = -(float) (b * 1000 + (int) i) - 1.0f;
+      }
+      float* ch[2] = {l.data(), r.data()};
+      float* side[2] = {k.data(), k.data()};
+      AudioBlock<float> io(ch, 2, kBlock);
+      p->feedBus(1, AudioBlock<float>(side, 2, kBlock));
+      sonore::TransportInfo at;
+      at.isPlaying = at.hasTempo = at.hasBeats = true;
+      at.tempo = 120.0;
+      at.positionBeats = 8.0 + 3.0 * b;
+      p->setTransport(at);
+      MidiBuffer in;
+      for (int i = 0; i < 24; ++i) in.addEvent(MidiMessage::noteOn(0, 40 + i, 90), i * 20);
+      const uint8_t dump[5] = {0xf0, 0x7d, (uint8_t) b, 0x11, 0xf7};
+      in.addSysex(dump, 5, 251);
+      for (int m = 0; m < moves; ++m) p->automate(0, m / (double) kBlock, (uint32_t) (m * (int) kBlock / moves));
+      p->process(io, &in);
+      const AudioBlock<float> tap = p->busOutput(1);
+      for (uint32_t i = 0; i < kBlock; ++i) {
+        audio = audio && r[i] == (float) (b * 1000 + (int) i);
+        key = key && l[i] == k[i];
+        song = song && tap.getNumSamples() == kBlock &&
+               std::fabs((double) tap.getSample(0, i) - (at.positionBeats + i / 24000.0)) < 2e-5;
+      }
+      int count = 0;
+      const MidiBuffer& out = p->producedMidi();
+      for (const auto& e : out) {
+        if (!e.getMessage().isNoteOn()) continue;
+        notes = notes && e.getMessage().getNoteNumber() == 40 + count && e.samplePosition == count * 20;
+        ++count;
+      }
+      notes = notes && count == 24;
+      for (auto s = out.sysexBegin(); s != out.sysexEnd(); ++s)
+        if (s->length == 5 && out.sysexData(*s)[2] == b) ++seen;
+    }
+    const std::string of = ", " + std::to_string(moves) + " moves in the block";
+    check(audio && key, n + "the input and the sidechain are in their places" + of);
+    check(song, n + "and the song, on an output of its own" + of);
+    check(notes && seen == 3, n + "and the notes, back where they went in" + of);
+  }
+}
+
+/** The LADSPA library's mono gain, whose second control turns the phase over. */
+static void ladspaGain(const PluginDescription& d) {
+  auto p = loadPlugin(d);
+  if (!p) return;
+  p->setAutomationRoom(kBlock);
+  p->prepare(48000.0, kBlock, 2);
+  const auto play = [&](int block, const std::function<bool(uint32_t)>& turned) {
+    std::vector<float> l(kBlock), r(kBlock);
+    for (uint32_t i = 0; i < kBlock; ++i) l[i] = r[i] = (float) (block * 1000 + (int) i + 1);
+    float* ch[2] = {l.data(), r.data()};
+    AudioBlock<float> io(ch, 2, kBlock);
+    p->process(io, nullptr);
+    for (uint32_t i = 0; i < kBlock; ++i) {
+      const float want = (float) (block * 1000 + (int) i + 1) * (turned(i) ? -1.0f : 1.0f);
+      if (std::fabs(l[i] - want) > 0.01f || r[i] != l[i]) return false;
+    }
+    return true;
+  };
+  p->automate(1, 1.0, 100);
+  p->automate(1, 0.0, 333);
+  p->automate(1, 1.0, 479);
+  check(play(1, [](uint32_t i) { return (i >= 100 && i < 333) || i == 479; }), "LADSPA: each move is on its sample");
+  check(play(2, [](uint32_t) { return true; }), "LADSPA: and the next block goes on from there, whole");
+  for (uint32_t i = 0; i < kBlock; ++i) p->automate(1, i % 2, i);
+  check(play(3, [](uint32_t i) { return i % 2 == 1; }), "LADSPA: one for every sample");
+}
+
 static void inGraph(const PluginDescription& d) {
-  if (d.format != "CLAP" && d.format != "VST3") return;
   const std::string n = "graph of " + d.format + ": ";
   PluginGraph g;
   g.setAutomationRoom(16);
@@ -214,12 +298,19 @@ int main(int argc, char** argv) {
   d.format = "AU";
   d.id = sonore::host::detail::auIdFor(unit.componentType, unit.componentSubType, unit.componentManufacturer);
   one(d);
+  therest(d);
+  inGraph(d);
 #endif
   for (int i = 1; i < argc; ++i) {
     const auto found = describeFile(argv[i]);
     check(!found.empty(), std::string("finds ") + argv[i]);
     if (found.empty()) continue;
+    if (found[0].format == "LADSPA") {
+      ladspaGain(found[0]);
+      continue;
+    }
     one(found[0]);
+    therest(found[0]);
     inGraph(found[0]);
   }
   std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
