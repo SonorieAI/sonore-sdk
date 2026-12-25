@@ -520,6 +520,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- VST3: a value's text has its unit in it, and `ParameterInfo::units` is empty. It named the unit as well, so a host that puts it after the text would say "-6.0 dB dB", or "2.30 kHz Hz".
+- Hosted VST3 plugins: `parameterText()` has the unit the plugin names beside its text ("-6.0 dB", which was "-6.0"); `HostedParam::module` is the group a parameter is in; the presets are the ones of the part `loadPreset()` changes, in a plugin of several, and one without a name keeps its place; a program control the plugin hides works; presets renamed in the plugin's editor are read again (`IUnitHandler`); and a change waiting while the parameter list is read again is no longer lost.
 - A knob of a hosted VST3 plugin moved while no audio runs reaches its processor at once, in a `process()` of no samples, from `drainParameterEdits()` and `saveState()`. It waited for the next block, and a project saved before that had the old value. `saveState()` of a hosted CLAP plugin does the same; before, only the drain did.
 - Hosted CLAP, VST3 and LV2 plugins are sent the SysEx in `process()`'s `MidiBuffer`; only an Audio Unit was. A hosted VST3 plugin is sent one key's pressure too, and an LV2 plugin's SysEx is in `producedMidi()`.
 - A hosted LV2 plugin is sent a program change or channel pressure as its two bytes, and one it sends is heard. They went out with a third byte, and what came back at the right length was dropped.

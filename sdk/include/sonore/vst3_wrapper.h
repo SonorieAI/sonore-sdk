@@ -2515,7 +2515,9 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerGetParameterInfo(
   info->id = (Steinberg_Vst_ParamID) index; // index IS the id, as in CLAP
   toString128(p.label, info->title);
   toString128(p.label, info->shortTitle);
-  toString128(p.unit, info->units);
+  // Left empty: the text of a value has its unit in it ("2.30 kHz", for one in
+  // Hz), and a host that puts this one after the text said it twice.
+  toString128("", info->units);
   // VST3's stepCount is the number of steps BETWEEN values, so a 4-position
   // switch is 3. Off by one here and the last position becomes unreachable.
   info->stepCount = p.stepCount > 1 ? p.stepCount - 1 : 0;

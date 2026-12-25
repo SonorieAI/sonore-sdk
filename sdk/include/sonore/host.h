@@ -612,7 +612,9 @@ struct HostedParam {
    *  change: what is stored for one, an automation lane say, is `symbol`. */
   uint32_t id = 0;
   std::string name;   ///< The name the plugin gives it, UTF-8.
-  std::string module; // the group path the plugin declared, may be empty
+  /** The group the plugin has it in, "Filter" or "Part 1/Filter"; empty for
+   *  none. CLAP's module, VST3's units, an AU's clump. */
+  std::string module;
   double minValue = 0.0;     ///< The lowest PLAIN value, in the parameter's own units.
   double maxValue = 1.0;     ///< The highest PLAIN value.
   double defaultValue = 0.0; ///< The PLAIN value the plugin starts at.
@@ -1013,7 +1015,7 @@ public:
   virtual bool takeStateDirty() { return false; }
   /** [main-thread] True once since the plugin said its parameters read
    *  differently: a macro knob renamed for what it now drives, a value shown
-   *  in other units. parameter() answers with the new names from this call on,
+   *  in other units, or a VST3 plugin's presets under other names. parameter() answers with the new names from this call on,
    *  at the same indices, and parameterText() is worth asking again. True too
    *  after the list itself was read again, by prepare() or a state: then
    *  start over from numParameters(). A list that changed while the plugin
@@ -3493,6 +3495,11 @@ inline Steinberg_Vst_IParameterChangesVtbl* outParamChangesVtbl() {
 }
 
 struct ComponentHandler;
+/** IUnitHandler, the third: how a plugin says its presets go by other names. */
+struct UnitHandlerFace {
+  Steinberg_Vst_IUnitHandlerVtbl* lpVtbl = nullptr;
+  ComponentHandler* self = nullptr;
+};
 /** IComponentHandler2, the same object's second face: setDirty is how a
  *  VST3 plugin says its state changed where no parameter shows it. */
 struct ComponentHandler2Face {
@@ -3519,6 +3526,7 @@ struct ComponentHandler {
 
   Steinberg_Vst_IComponentHandlerVtbl* lpVtbl = nullptr;
   ComponentHandler2Face second;
+  UnitHandlerFace units;
   // The format calls every method here from the UI thread, and plugins call
   // them from process() too -- an edit made by MIDI learn, a restart when
   // the latency moves -- so everything they write is safe from any thread,
@@ -3527,8 +3535,9 @@ struct ComponentHandler {
   std::atomic<bool> stateDirty{false};
   /** Set when the plugin reports kParamValuesChanged; the owner re-reads. */
   std::atomic<bool> valuesStale{false};
-  /** Set when it reports kParamTitlesChanged (or asks to be reloaded): what
-   *  the parameters are called, and maybe which there are, is to be read. */
+  /** Set when it reports kParamTitlesChanged (or asks to be reloaded), or that
+   *  its programs changed: what the parameters and the presets are called, and
+   *  maybe which there are, is to be read. */
   std::atomic<bool> infoStale{false};
   /** Set when it reports kLatencyChanged, kIoChanged or kReloadComponent: it
    *  must be set up and activated again before the change applies. */
@@ -3570,6 +3579,10 @@ inline Steinberg_tresult SMTG_STDMETHODCALLTYPE chQuery(void* self, const Steinb
     *obj = &h->second;
     return Steinberg_kResultOk;
   }
+  if (std::memcmp(iid, Steinberg_Vst_IUnitHandler_iid, sizeof(Steinberg_TUID)) == 0 && h->units.lpVtbl) {
+    *obj = &h->units;
+    return Steinberg_kResultOk;
+  }
   *obj = nullptr;
   return Steinberg_kNoInterface;
 }
@@ -3592,6 +3605,25 @@ inline Steinberg_tresult SMTG_STDMETHODCALLTYPE ch2RequestOpenEditor(void*, Stei
 }
 inline Steinberg_tresult SMTG_STDMETHODCALLTYPE ch2GroupEdit(void*) {
   return Steinberg_kResultOk; // every edit is already reported as it comes
+}
+
+inline Steinberg_tresult SMTG_STDMETHODCALLTYPE uhQuery(void* self, const Steinberg_TUID iid, void** obj) {
+  return chQuery(static_cast<UnitHandlerFace*>(self)->self, iid, obj);
+}
+inline Steinberg_tresult SMTG_STDMETHODCALLTYPE uhSelected(void*, Steinberg_Vst_UnitID) {
+  return Steinberg_kResultOk; // which part its editor shows is nothing a caller here has a view of
+}
+/** A preset saved or renamed in the plugin's own editor. There was nobody to
+ *  tell, and the names read at load were the names for good. */
+inline Steinberg_tresult SMTG_STDMETHODCALLTYPE uhProgramsChanged(void* self, Steinberg_Vst_ProgramListID,
+                                                                  Steinberg_int32) {
+  static_cast<UnitHandlerFace*>(self)->self->infoStale.store(true, std::memory_order_release);
+  return Steinberg_kResultOk;
+}
+inline Steinberg_Vst_IUnitHandlerVtbl* unitHandlerVtbl() {
+  static Steinberg_Vst_IUnitHandlerVtbl v = {uhQuery, hostAddRefStatic, hostReleaseStatic, uhSelected,
+                                             uhProgramsChanged};
+  return &v;
 }
 
 inline Steinberg_Vst_IComponentHandler2Vtbl* componentHandler2Vtbl() {
@@ -4652,7 +4684,25 @@ public:
     if (controller_->lpVtbl->getParamStringByValue(controller_, id, norm, text) !=
         Steinberg_kResultOk)
       return std::string();
-    return utf8FromVst3(text);
+    return withUnit(utf8FromVst3(text), paramUnits_[(size_t) index]);
+  }
+  /** The plugin's text for a value with the unit it names beside it, where a
+   *  VST3 plugin has it: "-6.0" and "dB". Shown as it came, it was a bare
+   *  number. Not after a word ("Off"), nor after a unit that is in the text
+   *  already ("2.30 kHz", for one in Hz). */
+  static std::string withUnit(std::string text, const std::string& unit) {
+    if (text.empty() || unit.empty()) return text;
+    if (text.size() >= unit.size() && text.compare(text.size() - unit.size(), unit.size(), unit) == 0)
+      return text;
+    size_t at = text.find_first_not_of(" +-");
+    const bool number = at != std::string::npos &&
+                        ((text[at] >= '0' && text[at] <= '9') || text[at] == '.' || text[at] == ',' ||
+                         text.compare(at, 3, "inf") == 0 || text.compare(at, 2, "oo") == 0 ||
+                         text.compare(at, 3, "\xE2\x88\x9E") == 0);
+    // A letter or a sign that is no part of a number is a unit of its own.
+    if (!number || text.find_first_not_of("0123456789.,+- e'inofINF\xE2\x88\x9E", at) != std::string::npos)
+      return text;
+    return text + " " + unit;
   }
 
   const MidiBuffer& producedMidi() const override { return produced_; }
@@ -4844,7 +4894,7 @@ public:
     return presetNames_[(size_t) index];
   }
   bool loadPreset(int index) override {
-    if (index < 0 || index >= numPresets() || programParam_ < 0 || !controller_) return false;
+    if (index < 0 || index >= numPresets() || !hasProgramParam_ || !controller_) return false;
     // Selected through the parameter the plugin flagged kIsProgramChange,
     // which is the only way VST3 offers -- there is no "load program" call.
     //
@@ -4854,9 +4904,11 @@ public:
     // sound says another. In a separate-component plugin that is the whole
     // failure; in a single-component one it happens to work, which is worse,
     // because it works until the first plugin that is not built like ours.
-    const double steps = numPresets() > 1 ? (double) (numPresets() - 1) : 1.0;
-    const double norm = (double) index / steps;
-    const auto id = (Steinberg_Vst_ParamID) params_[(size_t) programParam_].id;
+    const double steps = programSteps_ > 0    ? (double) programSteps_
+                         : numPresets() > 1 ? (double) (numPresets() - 1)
+                                            : 1.0;
+    const double norm = (std::min)((double) index / steps, 1.0);
+    const Steinberg_Vst_ParamID id = programParam_;
     if (!postToProcessor(id, norm)) return false;
     controller_->lpVtbl->setParamNormalized(controller_, id, norm);
     return true;
@@ -5006,10 +5058,28 @@ private:
   bool active_ = false, processing_ = false;
   bool acceptsMidi_ = false, hasAudioInput_ = true;
   int bypassParam_ = -1;
-  /** Index into params_ of the program-change control, or -1. The presets
-   *  themselves are named by the unit's program list, not by the parameter. */
-  int programParam_ = -1;
+  /** The plugin's program-change control, which may be one it hides, and the
+   *  steps it counts. The presets themselves are named by the program list of
+   *  the unit it is in, not by the parameter. */
+  Steinberg_Vst_ParamID programParam_ = 0;
+  Steinberg_int32 programSteps_ = 0;
+  Steinberg_Vst_UnitID programUnit_ = 0;
+  bool hasProgramParam_ = false;
   std::vector<std::string> presetNames_;
+  /** The unit of measure each listed parameter names beside its text. */
+  std::vector<std::string> paramUnits_;
+  /** The groups, which VST3 calls units: each one's path, "Part 1/Filter", and
+   *  its list of programs. The root is the plugin, and no group. */
+  struct Group {
+    Steinberg_Vst_UnitID id, parent;
+    Steinberg_Vst_ProgramListID programs;
+    std::string name;
+  };
+  std::vector<Group> groups_;
+  void readGroups();
+  std::string groupPath(Steinberg_Vst_UnitID unit) const;
+  /** The names in the program list of programUnit_. After readParameters(). */
+  void readPrograms();
   /** Ask the view for its scale interface and hand the factor over. A view
    *  that does not implement it is saying it is not DPI aware, which is a
    *  legitimate thing to say. */
@@ -5248,38 +5318,86 @@ inline void Vst3Plugin::readCapabilities() {
   readBusKinds();
   if (!controller_) return;
 
-  // The program list, which lives on a UNIT rather than on the plugin: a host
-  // asks a unit which list it owns and then asks the list for its names.
-  {
-    Steinberg_Vst_IUnitInfo* units = nullptr;
-    if (controller_->lpVtbl->queryInterface(controller_, Steinberg_Vst_IUnitInfo_iid,
-                                            (void**) &units) == Steinberg_kResultOk &&
-        units) {
-      if (units->lpVtbl->getProgramListCount(units) > 0) {
-        Steinberg_Vst_ProgramListInfo listInfo{};
-        if (units->lpVtbl->getProgramListInfo(units, 0, &listInfo) == Steinberg_kResultOk) {
-          const Steinberg_int32 programs =
-              (Steinberg_int32) detail::heldCount(listInfo.programCount, detail::kMaxPresets);
-          for (Steinberg_int32 i = 0; i < programs; ++i) {
-            Steinberg_Vst_String128 name{};
-            if (units->lpVtbl->getProgramName(units, listInfo.id, i, name) !=
-                Steinberg_kResultOk)
-              continue;
-            presetNames_.push_back(utf8FromVst3(name));
-          }
-        }
-      }
-      units->lpVtbl->release(units);
+  readParameters();
+}
+
+inline void Vst3Plugin::readGroups() {
+  groups_.clear();
+  Steinberg_Vst_IUnitInfo* units = nullptr;
+  if (controller_->lpVtbl->queryInterface(controller_, Steinberg_Vst_IUnitInfo_iid, (void**) &units) !=
+          Steinberg_kResultOk ||
+      !units)
+    return;
+  const Steinberg_int32 n =
+      (Steinberg_int32) detail::heldCount(units->lpVtbl->getUnitCount(units), detail::kMaxParameters);
+  for (Steinberg_int32 i = 0; i < n; ++i) {
+    Steinberg_Vst_UnitInfo info{};
+    if (units->lpVtbl->getUnitInfo(units, i, &info) != Steinberg_kResultOk) continue;
+    groups_.push_back({info.id, info.parentUnitId, info.programListId, utf8FromVst3(info.name)});
+  }
+  units->lpVtbl->release(units);
+}
+
+inline std::string Vst3Plugin::groupPath(Steinberg_Vst_UnitID unit) const {
+  std::string path;
+  // As deep as anyone nests them, and not round in a circle for a plugin that
+  // has a unit inside itself.
+  for (int depth = 0; depth < 16 && unit != Steinberg_Vst_kRootUnitId; ++depth) {
+    const auto at = std::find_if(groups_.begin(), groups_.end(), [unit](const Group& g) { return g.id == unit; });
+    if (at == groups_.end()) break;
+    if (!at->name.empty()) path = path.empty() ? at->name : at->name + "/" + path;
+    unit = at->parent;
+  }
+  return path;
+}
+
+inline void Vst3Plugin::readPrograms() {
+  presetNames_.clear();
+  Steinberg_Vst_IUnitInfo* units = nullptr;
+  if (controller_->lpVtbl->queryInterface(controller_, Steinberg_Vst_IUnitInfo_iid, (void**) &units) !=
+          Steinberg_kResultOk ||
+      !units)
+    return;
+  // The list of the unit the program-change parameter is in, as Steinberg has
+  // the two belong together. It was the first list, whatever it was of, and
+  // the last such parameter: a plugin of several parts was shown the presets
+  // of its first and had one loaded into its last.
+  Steinberg_Vst_ProgramListID wanted = Steinberg_Vst_kNoProgramListId;
+  if (hasProgramParam_)
+    for (const Group& g : groups_)
+      if (g.id == programUnit_) wanted = g.programs;
+  const Steinberg_int32 lists = (Steinberg_int32) detail::heldCount(
+      units->lpVtbl->getProgramListCount(units), detail::kMaxParameters);
+  Steinberg_Vst_ProgramListInfo list{};
+  bool found = false;
+  for (Steinberg_int32 i = 0; i < lists && !found; ++i) {
+    list = Steinberg_Vst_ProgramListInfo{};
+    found = units->lpVtbl->getProgramListInfo(units, i, &list) == Steinberg_kResultOk && list.id == wanted;
+  }
+  // A plugin that does not say which: its first.
+  if (!found && lists > 0) {
+    list = Steinberg_Vst_ProgramListInfo{};
+    found = units->lpVtbl->getProgramListInfo(units, 0, &list) == Steinberg_kResultOk;
+  }
+  if (found) {
+    const Steinberg_int32 programs =
+        (Steinberg_int32) detail::heldCount(list.programCount, detail::kMaxPresets);
+    for (Steinberg_int32 i = 0; i < programs; ++i) {
+      // One without a name keeps its place, or every one after it would load
+      // the program before the one it names.
+      Steinberg_Vst_String128 name{};
+      const bool named = units->lpVtbl->getProgramName(units, list.id, i, name) == Steinberg_kResultOk;
+      presetNames_.push_back(named ? utf8FromVst3(name) : std::string());
     }
   }
-
-  readParameters();
+  units->lpVtbl->release(units);
 }
 
 inline HostedParam Vst3Plugin::describe(const Steinberg_Vst_ParameterInfo& info) const {
   HostedParam p;
   p.id = (uint32_t) info.id;
   p.name = utf8FromVst3(info.title);
+  p.module = groupPath(info.unitId);
   // VST3 parameters are normalised 0..1 on the wire; the range a user sees
   // is whatever the plugin maps that onto, so ask it.
   p.minValue = controller_->lpVtbl->normalizedParamToPlain(controller_, info.id, 0.0);
@@ -5296,7 +5414,9 @@ inline void Vst3Plugin::refreshParameterInfo() {
   if (!controller_) return;
   const Steinberg_int32 n = (Steinberg_int32) detail::heldCount(
       controller_->lpVtbl->getParameterCount(controller_), detail::kMaxParameters);
+  readGroups();
   // The same ids in the same order, or it is another list.
+  std::vector<std::string> units;
   std::vector<HostedParam> now;
   now.reserve(params_.size());
   bool same = true;
@@ -5305,7 +5425,10 @@ inline void Vst3Plugin::refreshParameterInfo() {
     if (controller_->lpVtbl->getParameterInfo(controller_, i, &info) != Steinberg_kResultOk) continue;
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden) continue;
     same = now.size() < params_.size() && params_[now.size()].id == (uint32_t) info.id;
-    if (same) now.push_back(describe(info));
+    if (same) {
+      now.push_back(describe(info));
+      units.push_back(utf8FromVst3(info.units));
+    }
   }
   if (same && now.size() == params_.size()) {
     // Field by field, and not the id: process() may be reading that one, in
@@ -5313,12 +5436,15 @@ inline void Vst3Plugin::refreshParameterInfo() {
     for (size_t i = 0; i < now.size(); ++i) {
       HostedParam& p = params_[i];
       p.name.swap(now[i].name);
+      p.module.swap(now[i].module);
       p.minValue = now[i].minValue;
       p.maxValue = now[i].maxValue;
       p.defaultValue = now[i].defaultValue;
       p.stepped = now[i].stepped;
       p.readOnly = now[i].readOnly;
     }
+    paramUnits_.swap(units);
+    readPrograms();
     infoChanged_ = true;
     return;
   }
@@ -5338,9 +5464,16 @@ inline void Vst3Plugin::readParameters() {
     infoChanged_ = true;
     listStale_ = false;
   }
+  // What the caller set and no block has delivered goes to the same parameter
+  // wherever that is now. It went with the old list.
+  std::vector<std::pair<uint32_t, double>> waiting;
+  pending_.take([&](size_t i, double value) { waiting.push_back({params_[i].id, value}); });
   params_.clear();
-  bypassParam_ = programParam_ = -1;
+  paramUnits_.clear();
+  bypassParam_ = -1;
+  hasProgramParam_ = false;
   if (!controller_) return;
+  readGroups();
   const Steinberg_int32 n = (Steinberg_int32) detail::heldCount(
       controller_->lpVtbl->getParameterCount(controller_), detail::kMaxParameters);
   params_.reserve((size_t) (n < 4096 ? n : 4096)); // past that, grown as the plugin proves it
@@ -5351,12 +5484,17 @@ inline void Vst3Plugin::readParameters() {
     // Hidden parameters are skipped, and this matters more than it sounds: an
     // instrument publishes 2080 of them for MIDI controller routing, and a
     // host that put those in a user's parameter list would be unusable.
+    if (!hasProgramParam_ && (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsProgramChange)) {
+      hasProgramParam_ = true;
+      programParam_ = info.id;
+      programSteps_ = info.stepCount;
+      programUnit_ = info.unitId;
+    }
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden) continue;
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsBypass)
       bypassParam_ = (int) params_.size();
-    if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsProgramChange)
-      programParam_ = (int) params_.size();
     params_.push_back(describe(info));
+    paramUnits_.push_back(utf8FromVst3(info.units));
   }
   // The reserve above counted the hidden parameters too, and an instrument's
   // 2080 MIDI controller parameters left 217 KB of room behind the handful
@@ -5367,6 +5505,11 @@ inline void Vst3Plugin::readParameters() {
   // Made here at load, because they are met on the audio and UI threads, where
   // nothing may allocate.
   pending_.reset(params_.size());
+  for (const auto& w : waiting) {
+    const int at = paramIndex_.find(w.first);
+    if (at >= 0) pending_.post((size_t) at, w.second);
+  }
+  readPrograms();
   outBoxes_.reset(new Mailbox[params_.size() > 0 ? params_.size() : 1]);
   outBoxCount_ = params_.size();
   outSlotOf_.assign(params_.size(), -1);
@@ -10064,6 +10207,8 @@ inline std::unique_ptr<HostedPlugin> loadVst3(const PluginDescription& descripti
     hosted->handler_.lpVtbl = componentHandlerVtbl();
     hosted->handler_.second.lpVtbl = componentHandler2Vtbl();
     hosted->handler_.second.self = &hosted->handler_;
+    hosted->handler_.units.lpVtbl = unitHandlerVtbl();
+    hosted->handler_.units.self = &hosted->handler_;
     hosted->handler_.edits = &hosted->edits_;
     hosted->handler_.params = &hosted->paramIndex_;
     hosted->handler_.controller = hosted->controller_;

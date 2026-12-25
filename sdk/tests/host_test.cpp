@@ -254,6 +254,32 @@ int main(int argc, char** argv) {
       std::printf("       LV2 showcase Shape: %s\n", seen.c_str());
       check(same, "…and a named step reads as its name, as the CLAP build calls it, on a stepped control");
     }
+    // One plugin, two formats, one face: its groups and what its values read
+    // as. VST3 has both elsewhere, in units and beside the text.
+    int alike = 0, grouped = 0;
+    std::string differs;
+    for (const auto& d : found) {
+      if (d.format != "CLAP") continue;
+      const auto* other = byName("VST3", d.name.c_str());
+      if (!other) continue;
+      auto c = sonore::host::loadPlugin(d), v = sonore::host::loadPlugin(*other);
+      for (int i = 0; c && v && i < c->numParameters(); ++i) {
+        const sonore::host::HostedParam& p = c->parameter(i);
+        const int at = paramIndex(*v, p.name.c_str());
+        if (at < 0) continue;
+        const double mid = 0.5 * (p.minValue + p.maxValue);
+        grouped += !p.module.empty();
+        if (v->parameter(at).module == p.module && c->parameterText(i, mid) == v->parameterText(at, mid)) {
+          ++alike;
+        } else if (differs.size() < 300) {
+          differs += "; " + d.name + " " + p.name + ": \"" + p.module + "\" \"" + c->parameterText(i, mid) +
+                     "\" and \"" + v->parameter(at).module + "\" \"" + v->parameterText(at, mid) + "\"";
+        }
+      }
+    }
+    std::printf("       %d parameters alike in CLAP and VST3, %d of them in groups%s\n", alike, grouped, differs.c_str());
+    check(alike > 0 && grouped > 0 && differs.empty(),
+          "a parameter is in the same group and its value reads the same, hosted as a CLAP or a VST3");
   }
 
   // Somebody else's bundle may name the author on the plugin's lv2:project

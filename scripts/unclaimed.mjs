@@ -138,7 +138,7 @@ const NOT_A_CAPABILITY = new Set([
   "StreamParser",
   "AudioComponentPlugInInstance", "ComponentIface", "ProcessorIface", "ControllerIface",
   "ViewIface", "ViewScaleIface", "ViewEventIface", "ViewTimerIface", "UnitInfoIface", "MidiMappingIface", "NoteExpressionIface", "PhysicalMappingIface", "ViewFinderIface",
-  "InfoListenerIface", "ContextRequirementsIface", "ComponentHandler", "ComponentHandler2Face",
+  "InfoListenerIface", "ContextRequirementsIface", "ComponentHandler", "ComponentHandler2Face", "UnitHandlerFace",
   "PlugFrame", "EditorLoop", "PendingParams",
   "ParameterChanges", "ParamQueue", "OutParameterChanges", "OutParamQueue", "EventList",
   "StateHeader", "BypassState",

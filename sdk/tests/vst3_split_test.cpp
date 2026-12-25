@@ -470,6 +470,63 @@ int main(int argc, char** argv) {
 
   checkRefusedInitialize(found.front());
 
+  // ── Two parts, each with programs, and groups in them ────────────────────
+  {
+    for (const char* name : {"SONORE_SPLIT_RENAMED", "SONORE_SPLIT_UNHIDDEN", "SONORE_SPLIT_P401",
+                             "SONORE_SPLIT_P402", "SONORE_SPLIT_NEW_PROGRAMS"})
+      clearEnv(name);
+    setEnv("SONORE_SPLIT_UNITS", "1");
+    auto parts = sonore::host::loadPlugin(found.front());
+    clearEnv("SONORE_SPLIT_UNITS");
+    const bool ready = parts && parts->prepare(48000.0, 64, 2);
+    check(ready && parts->numParameters() == 3, "a plugin of two parts loads, one program control of its two hidden");
+    if (ready && parts->numParameters() == 3) {
+      check(parts->parameter(0).module == "Part 1/Filter" && parts->parameter(1).module.empty() &&
+                parts->parameter(2).module == "Part 2",
+            ("a parameter is in the group the plugin has it in (\"" + parts->parameter(0).module + "\", \"" +
+             parts->parameter(2).module + "\")").c_str());
+      const std::string gain = parts->parameterText(0, 0.5), off = parts->parameterText(0, 0.0),
+                        meter = parts->parameterText(1, 0.5);
+      std::snprintf(line, sizeof(line), "a value reads with the unit the plugin names beside it, once (\"%s\", \"%s\", "
+                    "\"%s\")", gain.c_str(), off.c_str(), meter.c_str());
+      check(gain == "-6.0 dB" && off == "Off" && meter == "2.30 kHz", line);
+      std::snprintf(line, sizeof(line), "the presets are the first part's, one with no name in its place (%d: "
+                    "\"%s\", \"%s\", \"%s\")", parts->numPresets(), parts->presetName(0).c_str(),
+                    parts->presetName(1).c_str(), parts->presetName(2).c_str());
+      check(parts->numPresets() == 3 && parts->presetName(0) == "Piano" && parts->presetName(1).empty() &&
+                parts->presetName(2) == "Strings", line);
+      const bool loaded = parts->loadPreset(1);
+      parts->process(io, nullptr);
+      std::snprintf(line, sizeof(line), "...and are loaded into it, by its hidden control (0.%03d there, %d in the "
+                    "other)", readEnv("SONORE_SPLIT_P401"), readEnv("SONORE_SPLIT_P402"));
+      check(loaded && readEnv("SONORE_SPLIT_P401") == 500 && readEnv("SONORE_SPLIT_P402") == 0, line);
+
+      parts->takeParameterInfoChanged();
+      setEnv("SONORE_SPLIT_RENAMED", "1");
+      setEnv("SONORE_SPLIT_NEW_PROGRAMS", "1");
+      parts->process(io, nullptr);
+      clearEnv("SONORE_SPLIT_NEW_PROGRAMS");
+      const bool told = parts->takeParameterInfoChanged();
+      check(told && parts->presetName(2) == "Choir", "a preset renamed in the plugin's editor has its new name");
+
+      // Its list changes under a change nobody has delivered yet.
+      parts->setParameterValue(0, 0.123);
+      setEnv("SONORE_SPLIT_UNHIDDEN", "1");
+      setEnv("SONORE_SPLIT_RESTART", std::to_string(Steinberg_Vst_RestartFlags_kParamTitlesChanged).c_str());
+      parts->process(io, nullptr);
+      clearEnv("SONORE_SPLIT_RESTART");
+      parts->takeParameterInfoChanged();
+      parts->setParameterValue(0, 0.234);
+      const bool again = parts->takeRestartRequest() && parts->prepare(48000.0, 64, 2);
+      parts->process(io, nullptr);
+      std::snprintf(line, sizeof(line), "a change waiting as the list is read again still arrives (%d listed, 0.%03d)",
+                    parts->numParameters(), readEnv("SONORE_SPLIT_P100"));
+      check(again && parts->numParameters() == 4 && readEnv("SONORE_SPLIT_P100") == 234, line);
+      clearEnv("SONORE_SPLIT_RENAMED");
+      clearEnv("SONORE_SPLIT_UNHIDDEN");
+    }
+  }
+
   // ── The controller's own state ───────────────────────────────────────────
   //
   // A plugin keeps some state in its controller alone -- an editor's open
