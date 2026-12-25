@@ -12231,6 +12231,44 @@ static void testFlacEncode() {
     check(read && ratio < 1.1 && worst < 2.5 / 8388608.0, l);
     std::remove(path.c_str());
   }
+
+  // 16-bit audio in a 24-bit file: the low byte is zero in every sample, and
+  // is said once instead of coded. Coded, it was half the file again, and its
+  // runs of ones could look to ffmpeg like the start of a frame: two such
+  // files in a hundred were "invalid" there and fine everywhere else.
+  {
+    const size_t frames = 20000;
+    std::vector<float> sixteen(frames * 2), coarse(frames * 2);
+    sonore::Random rng;
+    rng.setSeed(5);
+    for (size_t k = 0; k < sixteen.size(); ++k) {
+      sixteen[k] = std::floor((rng.nextFloat() * 2.0f - 1.0f) * 20000.0f) / 32768.0f;
+      // The left channel only: each channel says how many bits it leaves out.
+      coarse[k] = k % 2 ? sixteen[k] + 1.0f / 8388608.0f
+                        : std::floor((rng.nextFloat() * 2.0f - 1.0f) * 2.0f) / 2.0f;
+    }
+    const std::string path = dir + "/low_bits.flac";
+    auto bytes = [&](const std::vector<float>& x, int bits, bool& exact) {
+      WavData back;
+      exact = writeFlac(path.c_str(), x.data(), frames, 2, 48000, bits) &&
+              readFlac(path.c_str(), &back) && back.samples == x;
+      long size = 0;
+      if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        size = std::ftell(f);
+        std::fclose(f);
+      }
+      std::remove(path.c_str());
+      return size;
+    };
+    bool exact16 = false, exact24 = false, exactCoarse = false;
+    const long as16 = bytes(sixteen, 16, exact16), as24 = bytes(sixteen, 24, exact24);
+    bytes(coarse, 24, exactCoarse);
+    char l[200];
+    std::snprintf(l, sizeof(l), "16-bit audio written as a 24-bit FLAC takes what it takes as a 16-bit one (%ld and %ld bytes)", as24, as16);
+    check(exact16 && as16 > 0 && as24 < as16 + as16 / 100, l);
+    check(exact24 && exactCoarse, "...and reads back sample for sample, down to a channel of whole and half scale");
+  }
 }
 
 // ── State beyond parameters ──────────────────────────────────────────────────
