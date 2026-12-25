@@ -169,6 +169,7 @@ Numerics
 
 #### Host-visible behaviour
 
+- Audio Unit and AUv3, wider than stereo: the plugin says which speakers its main bus is for (`kAudioUnitProperty_SupportedChannelLayoutTags`, `AudioChannelLayout`), takes the host's layout, and `ProcessContext::roleOf()` follows it. The DSP was told a WAV's order whatever the host sent, so with the centre first it took the centre for the left; and in 7.1 it took the sides for the back.
 - Hosting: a plugin's meter is no longer reported by `drainParameterEdits()`, and `setParameterValue()` refuses one. A compressor's gain reduction arrived as an edit in every block, which a host would have recorded as automation. Read it with `parameterValue()`; a VST3's moves when the edits are drained, as before.
 - Audio Units: a read-only parameter is flagged `MeterReadOnly`, as AUv3's are, so a host reads it again as it draws.
 - Audio Units and AUv3: automation a host sends as a ramp is followed along its length, a block at a time. Every ramp was taken at its end value, so a fade over a bar was a jump at its first block. A project with such automation sounds as it was drawn.

@@ -1185,6 +1185,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
         "-framework AppKit" "-framework WebKit" objc)
       add_test(NAME au_host COMMAND au_host_test)
+      # Which speaker it is told each channel is.
+      add_executable(au_layout_test tests/au_layout_test.cpp)
+      target_link_libraries(au_layout_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_layout COMMAND au_layout_test)
       # And what it plays, SysEx included.
       add_executable(au_midi_out_test tests/au_midi_out_test.cpp)
       target_link_libraries(au_midi_out_test PRIVATE sonore_sdk
@@ -1243,6 +1249,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
         "-framework AppKit" objc)
       target_compile_definitions(auv3_host_test PRIVATE SONORE_BUILD_AUV3=1)
       add_test(NAME auv3_host COMMAND auv3_host_test)
+      # Which speaker it is told each channel is.
+      add_executable(auv3_layout_test tests/au_layout_test.cpp)
+      target_link_libraries(auv3_layout_test PRIVATE sonore_sdk
+        "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation" "-framework CoreAudioKit"
+        "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation" "-framework WebKit"
+        "-framework AppKit" objc)
+      target_compile_definitions(auv3_layout_test PRIVATE SONORE_BUILD_AUV3=1)
+      add_test(NAME auv3_layout COMMAND auv3_layout_test)
     endif()
     # The page's process ended under an open web editor (Windows' half of the
     # same test is built with the WebView2 ones).

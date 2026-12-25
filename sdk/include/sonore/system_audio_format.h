@@ -44,11 +44,9 @@
 #pragma once
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "audiofile.h"
@@ -70,6 +68,7 @@
 #elif defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include "apple_channel_layout.h"
 #endif
 
 namespace sonore {
@@ -337,61 +336,27 @@ inline bool readMediaFoundation(const char* path, WavData* out, std::string* err
 
 #elif defined(__APPLE__)
 
-/** Where a speaker comes in a WAV, by Core Audio's label for it; -1 for one
- *  that a WAV has no place for. With surrounds behind as well, the other pair
- *  is at the sides. */
-inline int waveRank(UInt32 label, bool hasRear) {
-  if (label == 33 || label == 34) return (int) label - 29; // RearSurroundLeft and Right
-  if ((label == 5 || label == 6) && hasRear) return (int) label + 4;
-  return label >= 1 && label <= 18 ? (int) label - 1 : -1;
-}
-
 /**
  * Which of the file's channels comes first in a WAV's order, and so on; empty
  * where it is that order already or the file does not say. AAC puts the centre
- * first, and its left came out of a WavData's right.
+ * first, and it came out of a WavData's left.
  */
 inline std::vector<UInt32> waveOrder(ExtAudioFileRef file, UInt32 channels) {
-  std::vector<UInt32> order;
   UInt32 size = 0;
   Boolean writable = 0;
   if (channels < 3 ||
-      ExtAudioFileGetPropertyInfo(file, kExtAudioFileProperty_FileChannelLayout, &size, &writable) != noErr ||
-      size < offsetof(AudioChannelLayout, mChannelDescriptions))
-    return order;
-  std::vector<UInt32> held((size_t) size / 4 + 1); // UInt32s and floats, both of four bytes
-  auto* layout = reinterpret_cast<AudioChannelLayout*>(held.data());
-  if (ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileChannelLayout, &size, layout) != noErr) return order;
-  // A tag or a bitmap stands for a list of speakers. The list is what is wanted.
-  if (layout->mChannelLayoutTag != kAudioChannelLayoutTag_UseChannelDescriptions) {
-    const bool bits = layout->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelBitmap;
-    const UInt32 which = bits ? layout->mChannelBitmap : layout->mChannelLayoutTag;
-    const UInt32 property = bits ? kAudioFormatProperty_ChannelLayoutForBitmap : kAudioFormatProperty_ChannelLayoutForTag;
-    if (AudioFormatGetPropertyInfo(property, (UInt32) sizeof(which), &which, &size) != noErr ||
-        size < offsetof(AudioChannelLayout, mChannelDescriptions))
-      return order;
-    held.assign((size_t) size / 4 + 1, 0);
-    layout = reinterpret_cast<AudioChannelLayout*>(held.data());
-    if (AudioFormatGetProperty(property, (UInt32) sizeof(which), &which, &size, layout) != noErr) return order;
-  }
-  if (layout->mNumberChannelDescriptions != channels ||
-      size < offsetof(AudioChannelLayout, mChannelDescriptions) + channels * sizeof(AudioChannelDescription))
-    return order;
-  const AudioChannelDescription* speakers = layout->mChannelDescriptions;
-  bool hasRear = false, moved = false;
-  for (UInt32 c = 0; c < channels; ++c)
-    if (speakers[c].mChannelLabel == 33 || speakers[c].mChannelLabel == 34) hasRear = true;
-  std::vector<std::pair<int, UInt32>> ranked;
-  for (UInt32 c = 0; c < channels; ++c) {
-    const int rank = waveRank(speakers[c].mChannelLabel, hasRear);
-    if (rank < 0) return order;
-    ranked.push_back({rank, c});
-  }
-  std::sort(ranked.begin(), ranked.end());
-  for (UInt32 c = 0; c < channels; ++c) moved = moved || ranked[c].second != c;
-  if (moved)
-    for (const auto& r : ranked) order.push_back(r.second);
-  return order;
+      ExtAudioFileGetPropertyInfo(file, kExtAudioFileProperty_FileChannelLayout, &size, &writable) != noErr)
+    return {};
+  std::vector<UInt32> held((size_t) size / sizeof(UInt32) + 1);
+  if (ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileChannelLayout, &size, held.data()) != noErr) return {};
+  const std::vector<uint8_t> roles =
+      apple::rolesOfLayout(reinterpret_cast<const AudioChannelLayout*>(held.data()), size);
+  if (roles.size() != channels) return {};
+  std::vector<UInt32> order;
+  for (UInt32 c = 0; c < channels; ++c) order.push_back(c);
+  // A role's number is its bit in a WAV's channel mask, whose order this is.
+  std::sort(order.begin(), order.end(), [&](UInt32 a, UInt32 b) { return roles[a] < roles[b]; });
+  return std::is_sorted(order.begin(), order.end()) ? std::vector<UInt32>() : order;
 }
 
 inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,

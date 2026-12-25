@@ -55,6 +55,7 @@
 #include <vector>
 
 #include "apple_block.h"
+#include "apple_channel_layout.h"
 #include "audio.h"
 #include "audio_workgroup.h"
 #include "gui.h"
@@ -334,6 +335,11 @@ struct Unit {
    *  key was pulled as stereo, a mismatch the source answers with an error
    *  and the DSP hears as a sidechain that never moves. */
   UInt32 scInChans = 2;
+  /** The AudioChannelLayout the host has set on the main bus, as it came, or
+   *  nothing while it has not. One for both sides: what goes in is what comes
+   *  out, channel for channel. */
+  std::vector<UInt32> mainLayout;
+  uint32_t mainLayoutBytes = 0;
   bool initialised = false;
 
   std::vector<float> scScratch[2]; // pulled sidechain (or stays silent)
@@ -748,6 +754,29 @@ inline void fillStreamFormat(AudioStreamBasicDescription* format, double sampleR
   format->mBitsPerChannel = 32;
 }
 
+/** The main bus of a plugin that can be wider than stereo. For any other the
+ *  answer is never in doubt. */
+inline bool hasLayout(AudioUnitScope scope, AudioUnitElement element) {
+  return clapwrap::maxMainChannels() > 2 && scope != kAudioUnitScope_Global && element == 0 &&
+         validScope(scope, element);
+}
+
+/** What the main bus's channels are, as the host set it or as they are taken
+ *  to be; `bytes` of it. */
+inline const AudioChannelLayout* currentLayout(const Unit* unit, AudioUnitScope scope, AudioChannelLayout* usual,
+                                               UInt32* bytes) {
+  const UInt32 width = scope == kAudioUnitScope_Input ? unit->mainInChans : unit->mainOutChans;
+  const auto* set = reinterpret_cast<const AudioChannelLayout*>(unit->mainLayout.data());
+  if (!unit->mainLayout.empty() && apple::channelsOfLayout(set, unit->mainLayoutBytes) == width) {
+    *bytes = unit->mainLayoutBytes;
+    return set;
+  }
+  *usual = AudioChannelLayout{};
+  usual->mChannelLayoutTag = apple::usualLayoutTag(width);
+  *bytes = (UInt32) apple::kLayoutHead;
+  return usual;
+}
+
 inline OSStatus getPropertyInfo(void* self, AudioUnitPropertyID property, AudioUnitScope scope,
                                 AudioUnitElement element, UInt32* outSize, Boolean* outWritable) {
   auto* unit = unitOf(self);
@@ -872,6 +901,19 @@ inline OSStatus getPropertyInfo(void* self, AudioUnitPropertyID property, AudioU
       size = sizeof(AUChannelInfo) *
              (clapwrap::maxMainChannels() - clapwrap::minMainChannels() + 1);
       break;
+    case kAudioUnitProperty_SupportedChannelLayoutTags:
+      if (clapwrap::maxMainChannels() <= 2) return kAudioUnitErr_InvalidProperty;
+      if (!hasLayout(scope, element)) return kAudioUnitErr_InvalidScope;
+      size = sizeof(UInt32) * (clapwrap::maxMainChannels() - clapwrap::minMainChannels() + 1);
+      break;
+    case kAudioUnitProperty_AudioChannelLayout: {
+      if (clapwrap::maxMainChannels() <= 2) return kAudioUnitErr_InvalidProperty;
+      if (!hasLayout(scope, element)) return kAudioUnitErr_InvalidScope;
+      AudioChannelLayout usual;
+      currentLayout(unit, scope, &usual, &size);
+      writable = !unit->initialised;
+      break;
+    }
     case kAudioUnitProperty_SetRenderCallback:
       if (kDesc.isInstrument) return kAudioUnitErr_InvalidProperty;
       if (scope != kAudioUnitScope_Input) return kAudioUnitErr_InvalidScope;
@@ -1269,6 +1311,21 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       return noErr;
     }
 
+    case kAudioUnitProperty_SupportedChannelLayoutTags: {
+      auto* tags = (UInt32*) outData;
+      for (uint32_t n = clapwrap::minMainChannels(); n <= clapwrap::maxMainChannels(); ++n)
+        *tags++ = apple::usualLayoutTag(n);
+      return noErr;
+    }
+
+    case kAudioUnitProperty_AudioChannelLayout: {
+      AudioChannelLayout usual;
+      UInt32 bytes = 0;
+      const AudioChannelLayout* layout = currentLayout(unit, scope, &usual, &bytes);
+      std::memcpy(outData, layout, bytes);
+      return noErr;
+    }
+
     case kAudioUnitProperty_FactoryPresets: {
       if (kDesc.numPresets <= 0) return kAudioUnitErr_InvalidProperty;
       // The convention is a CFArray of AUPreset POINTERS: hosts cast each
@@ -1455,7 +1512,41 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
       } else {
         unit->mainOutChans = want;
       }
+      // A layout is of so many channels, and is not kept for another width.
+      if (!auxBus && !sidechain && want != apple::channelsOfLayout(
+              reinterpret_cast<const AudioChannelLayout*>(unit->mainLayout.data()), unit->mainLayoutBytes)) {
+        unit->mainLayout.clear();
+        unit->mainLayoutBytes = 0;
+      }
       notifyListeners(unit, kAudioUnitProperty_StreamFormat);
+      return noErr;
+    }
+
+    case kAudioUnitProperty_AudioChannelLayout: {
+      if (!hasLayout(scope, element)) return kAudioUnitErr_InvalidScope;
+      const auto* layout = (const AudioChannelLayout*) inData;
+      const uint32_t channels = apple::channelsOfLayout(layout, size);
+      const UInt32 width = scope == kAudioUnitScope_Input ? unit->mainInChans : unit->mainOutChans;
+      if (channels == 0 || channels != width) return kAudioUnitErr_InvalidPropertyValue;
+      // Speakers it has no name for are refused, and the host goes on to a
+      // layout it was offered. Two channels are two channels whatever they are
+      // called: headphones are a layout of their own.
+      if (channels > 2 && apple::rolesOfLayout(layout, size).size() != channels)
+        return kAudioUnitErr_InvalidPropertyValue;
+      const bool list = layout->mChannelLayoutTag == kAudioChannelLayoutTag_UseChannelDescriptions;
+      const UInt32 bytes = (UInt32) (apple::kLayoutHead + (list ? channels * sizeof(AudioChannelDescription) : 0));
+      if (unit->initialised) {
+        AudioChannelLayout usual;
+        UInt32 has = 0;
+        const AudioChannelLayout* now = currentLayout(unit, scope, &usual, &has);
+        return has == bytes && std::memcmp(now, layout, bytes) == 0 ? noErr : kAudioUnitErr_PropertyNotWritable;
+      }
+      unit->mainLayout.assign((size_t) bytes / sizeof(UInt32), 0);
+      std::memcpy(unit->mainLayout.data(), layout, bytes);
+      if (!list) // of no meaning beside a tag
+        reinterpret_cast<AudioChannelLayout*>(unit->mainLayout.data())->mNumberChannelDescriptions = 0;
+      unit->mainLayoutBytes = bytes;
+      notifyListeners(unit, kAudioUnitProperty_AudioChannelLayout);
       return noErr;
     }
 
@@ -1907,6 +1998,13 @@ inline OSStatus initialize(void* self) {
   // a re-initialise at a new rate left the gate timing at the old one. The
   // shared spec fields are written first because prepareDsp reads them.
   setSharedSpec(unit);
+  {
+    AudioChannelLayout usual;
+    UInt32 bytes = 0;
+    const AudioChannelLayout* layout = currentLayout(unit, kAudioUnitScope_Output, &usual, &bytes);
+    const std::vector<uint8_t> roles = apple::rolesOfLayout(layout, bytes);
+    unit->shared.setMainLayout(out, roles.size() == out ? roles.data() : nullptr);
+  }
   clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
   unit->shared.reportedLatency = unit->seenLatency = clapwrap::dspLatency(unit->shared.dsp);
   unit->reportedTail = unit->seenTail = clapwrap::dspTail(unit->shared.dsp);
@@ -2177,8 +2275,7 @@ inline OSStatus renderMain(Unit* unit, const AudioTimeStamp* timestamp, UInt32 f
 
   unit->shared.midiOut.clear();
   uint8_t roles[clapwrap::kMaxAudioChannels];
-  const uint32_t numRoles =
-      rolesFromMask(defaultChannelMask(unit->chans), roles, clapwrap::kMaxAudioChannels);
+  const uint32_t numRoles = unit->shared.mainRoles(roles, clapwrap::kMaxAudioChannels);
   // The offsets came with the MIDI, before this call said how long the block
   // is: one at or past its end was never reached, and the note hung.
   unit->shared.midi.clampPositions((int) frames);

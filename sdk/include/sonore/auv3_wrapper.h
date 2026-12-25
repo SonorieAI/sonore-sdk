@@ -77,6 +77,7 @@
 #include <vector>
 
 #include "apple_block.h"
+#include "apple_channel_layout.h"
 #include "apple_platform.h"
 #include "audio.h"
 #include "gui.h"
@@ -1068,7 +1069,7 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
 
   unit->shared.midiOut.clear();
   uint8_t roles[clapwrap::kMaxAudioChannels];
-  const uint32_t numRoles = rolesFromMask(defaultChannelMask(unit->chans), roles, clapwrap::kMaxAudioChannels);
+  const uint32_t numRoles = unit->shared.mainRoles(roles, clapwrap::kMaxAudioChannels);
   unit->shared.expression.clear();
   unit->shared.midi.clampPositions((int) len);
   clapwrap::snapshotParams(&unit->shared);
@@ -1360,8 +1361,17 @@ inline void forgetBlock(Unit* unit) {
 
 /** A bus at `channels` deinterleaved floats: AVAudioFormat's standard format. */
 inline id makeBus(double sampleRate, uint32_t channels, uint32_t maxChannels) {
-  id format = send<id>(send<id>(classNamed("AVAudioFormat"), "alloc"),
-                       "initStandardFormatWithSampleRate:channels:", sampleRate, channels);
+  id format = nil;
+  if (channels > 2) {
+    // Which only makes one or two channels by their number alone.
+    id layout = send<id>(classNamed("AVAudioChannelLayout"), "layoutWithLayoutTag:", apple::usualLayoutTag(channels));
+    if (!layout) return nil;
+    format = send<id>(send<id>(classNamed("AVAudioFormat"), "alloc"),
+                      "initStandardFormatWithSampleRate:channelLayout:", sampleRate, layout);
+  } else {
+    format = send<id>(send<id>(classNamed("AVAudioFormat"), "alloc"),
+                      "initStandardFormatWithSampleRate:channels:", sampleRate, channels);
+  }
   if (!format) return nil;
   id error = nil;
   id bus = send<id>(send<id>(classNamed("AUAudioUnitBus"), "alloc"), "initWithFormat:error:", format, &error);
@@ -1381,6 +1391,21 @@ inline id makeBusArray(id self, ObjcInteger type, const std::vector<id>& buses) 
 inline id busAt(id busArray, ObjcUInteger index) {
   if (!busArray || send<ObjcUInteger>(busArray, "count") <= index) return nil;
   return send<id>(busArray, "objectAtIndexedSubscript:", index);
+}
+
+/** Which speaker each channel of a bus is: as its format says, or as a Mac
+ *  takes them to be. Empty when nobody knows. */
+inline std::vector<uint8_t> busRoles(id bus, uint32_t channels) {
+  id format = bus ? send<id>(bus, "format") : nil;
+  id held = format ? send<id>(format, "channelLayout") : nil;
+  const auto* layout = held ? send<const AudioChannelLayout*>(held, "layout") : nullptr;
+  if (layout) {
+    // Whole, since the object owns it: as long as its own count says.
+    const size_t size = apple::kLayoutHead + layout->mNumberChannelDescriptions * sizeof(AudioChannelDescription);
+    const std::vector<uint8_t> roles = apple::rolesOfLayout(layout, size);
+    if (roles.size() == channels) return roles;
+  }
+  return apple::usualRoles(channels);
 }
 
 inline uint32_t busChannels(id bus) {
@@ -1568,7 +1593,8 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
   unit->shared.sampleRate = rate;
   unit->shared.maxFrames = unit->maxFrames;
   unit->shared.mainChannels = channels;
-  unit->shared.setMainLayout(channels, nullptr);
+  const std::vector<uint8_t> roles = busRoles(out, channels);
+  unit->shared.setMainLayout(channels, roles.size() == channels ? roles.data() : nullptr);
   clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
   unit->reportedLatency = unit->shared.reportedLatency = clapwrap::dspLatency(unit->shared.dsp);
   unit->reportedTail = clapwrap::dspTail(unit->shared.dsp);

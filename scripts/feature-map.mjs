@@ -1175,6 +1175,13 @@ const MAP = [
    "where synth.h's NoteModulation lets a note's own amount replace the " +
    "plugin-wide one, as CLAP has it, rather than add to it",
    "class ParamModBuffer"],
+  ["basics", "surround channel layouts, Audio Units",
+   "apple_channel_layout.h: Core Audio's layout tags, bitmaps and speaker " +
+   "lists as ChannelRoles. An Audio Unit wider than stereo offers a layout for " +
+   "each width it runs at, takes the host's own and tells the DSP which " +
+   "speaker each channel is, in the host's order; an AUv3 reads it from its " +
+   "bus format. RUN on macOS both ways (au_layout_test)",
+   "inline std::vector<uint8_t> rolesOfLayout"],
   ["basics", "channel routing matrix",
    "channel_matrix.h: ChannelMatrix. What a plugin uses when its input layout " +
    "and its output layout are not the same one -- a mono-to-stereo, a " +
