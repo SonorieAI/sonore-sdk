@@ -134,6 +134,7 @@ struct WavTarget : Component {
  * do between two programs.
  */
 struct FileManager {
+  std::vector<std::pair<std::string, std::string>> also; // its other types
   ::Display* d;
   Window target, window;
   std::string list;
@@ -163,6 +164,15 @@ struct FileManager {
     XFlush(d);
   }
   void enter() const { send("XdndEnter", 5L << 24, (long) uriList, 0, 0); }
+  /** Everything it has, in the property a source with more than three uses. */
+  void enterWithAll() const {
+    std::vector<Atom> all;
+    if (!list.empty()) all.push_back(uriList);
+    for (const auto& a : also) all.push_back(atom(a.first.c_str()));
+    XChangeProperty(d, window, atom("XdndTypeList"), XA_ATOM, 32, PropModeReplace, (const unsigned char*) all.data(),
+                    (int) all.size());
+    send("XdndEnter", (5L << 24) | 1, 0, 0, 0);
+  }
   void moveTo(int x, int y) const {
     int rx = 0, ry = 0;
     Window child = 0;
@@ -191,6 +201,13 @@ struct FileManager {
           reply.xselection.property = r.property;
           ++served;
         }
+        for (const auto& a : also)
+          if (r.selection == selection && r.target == atom(a.first.c_str())) {
+            XChangeProperty(d, r.requestor, r.property, r.target, 8, PropModeReplace,
+                            (const unsigned char*) a.second.data(), (int) a.second.size());
+            reply.xselection.property = r.property;
+            ++served;
+          }
         XSendEvent(d, r.requestor, 0, 0, &reply);
       } else if (e.type == ClientMessage && e.xclient.message_type == atom("XdndStatus")) {
         ++statuses;
@@ -360,6 +377,117 @@ static void testPopupTakesTheMouse(::Display* poster) {
   XUngrabPointer(poster, CurrentTime);
   XDestroyWindow(poster, pressed);
   XSync(poster, 0);
+}
+
+// ── Text dropped on it ───────────────────────────────────────────────────────
+
+/** Takes any text but "no". */
+struct NoteTarget : Component, TextDragAndDropTarget {
+  int enters = 0, exits = 0, drops = 0;
+  std::string got;
+  std::function<void()> onDrop;
+  void forget() {
+    enters = exits = drops = 0;
+    got.clear();
+  }
+  TextDragAndDropTarget* asTextDragAndDropTarget() override { return this; }
+  bool isInterestedInTextDrag(const std::string& text) override { return text != "no"; }
+  void textDragEnter(const std::string&, Point) override { ++enters; }
+  void textDragExit(const std::string&) override { ++exits; }
+  void textDropped(const std::string& text, Point) override {
+    ++drops;
+    got = text;
+    if (onDrop) onDrop();
+  }
+};
+
+static void testTextDrop(::Display* poster) {
+  std::printf("\n-- text dropped on it --\n");
+  Component page;
+  NoteTarget note;
+  WavTarget wavs;
+  note.setBounds({0.0f, 0.0f, 100.0f, 100.0f});
+  wavs.setBounds({100.0f, 0.0f, 100.0f, 100.0f});
+  page.addChild(&note);
+  page.addChild(&wavs);
+  std::unique_ptr<NativeWindowX11> window(new NativeWindowX11());
+  check(window->open(nullptr, page, 200, 100), "a window with a note in it");
+  const Window id = (Window) (uintptr_t) window->handle();
+  const auto settle = [&](FileManager& from) {
+    for (int i = 0; i < 25; ++i) {
+      if (window) window->processEvents();
+      from.answer();
+      usleep(1000);
+    }
+  };
+  {
+    FileManager from(poster, id, "");
+    from.also = {{"text/html", "<b>C# minor</b>"}, {"text/plain", "C# minor"}, {"UTF8_STRING", "C\xE2\x99\xAF minor"},
+                 {"STRING", "C# minor"}};
+    from.enterWithAll();
+    from.moveTo(50, 50);
+    settle(from);
+    check(from.willTake && note.enters == 1, "text is welcome over a target for it");
+    from.moveTo(150, 50);
+    settle(from);
+    check(!from.willTake && note.exits == 1 && wavs.asked == 0, "and not over one for files");
+    from.moveTo(50, 50);
+    from.drop();
+    settle(from);
+    check(note.drops == 1 && note.got == "C\xE2\x99\xAF minor" && note.enters == note.exits,
+          "let go it is there, in UTF-8, the best of the kinds it came in");
+    check(from.finishes == 1 && from.took && from.served == 1, "and the program is told it was taken");
+    XDestroyWindow(poster, from.window);
+  }
+  {
+    note.forget();
+    FileManager from(poster, id, "https://example.com/loop\r\n");
+    from.also = {{"text/plain", std::string("https://example.com/loop\0", 25)}};
+    from.enterWithAll();
+    from.moveTo(50, 50);
+    settle(from);
+    from.drop();
+    settle(from);
+    check(note.drops == 1 && note.got == "https://example.com/loop", "a link out of a browser comes as its text");
+    XDestroyWindow(poster, from.window);
+  }
+  {
+    note.forget();
+    FileManager from(poster, id, "file:///a.wav\r\n");
+    from.also = {{"text/plain", "/a.wav"}};
+    from.enterWithAll();
+    from.moveTo(150, 50);
+    settle(from);
+    check(from.willTake, "files that are text too are files");
+    from.leave();
+    settle(from);
+    XDestroyWindow(poster, from.window);
+  }
+  {
+    note.forget();
+    FileManager from(poster, id, "");
+    from.also = {{"UTF8_STRING", "no"}};
+    from.enterWithAll();
+    from.moveTo(50, 50);
+    settle(from);
+    check(from.statuses == 1 && !from.willTake && note.enters == 0, "text the target does not want is refused");
+    from.leave();
+    from.also = {{"UTF8_STRING", "yes"}};
+    from.enterWithAll();
+    from.moveTo(50, 50);
+    settle(from);
+    from.leave();
+    settle(from);
+    check(note.enters == 1 && note.exits == 1 && note.drops == 0, "a drag that leaves leaves nothing lit");
+    note.onDrop = [&] { window.reset(); };
+    from.enterWithAll();
+    from.moveTo(50, 50);
+    settle(from);
+    from.drop();
+    settle(from);
+    check(note.drops == 1 && !window, "a drop may close the window");
+    XDestroyWindow(poster, from.window);
+  }
 }
 
 // ── A drag that begins in the window ─────────────────────────────────────────
@@ -1147,6 +1275,7 @@ int main() {
 
   testClipboardWindows(poster);
   testPopupTakesTheMouse(poster);
+  testTextDrop(poster);
   testDragOut(poster);
 
   // -- Keys, through a real server -------------------------------------------

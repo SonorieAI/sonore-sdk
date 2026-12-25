@@ -15,8 +15,8 @@
 //   text drag to the TextDragAndDropTarget, so a target needs no other code.
 //
 //   From another application. The platform's drop target -- an OLE
-//   IDropTarget on Windows, the view's dragging destination on macOS -- reads
-//   the text off the drag and hands it to a TextDragDispatcher, which finds the
+//   IDropTarget on Windows, the view's dragging destination on macOS, the
+//   window's half of XDND on Linux -- reads the text off the drag and hands it to a TextDragDispatcher, which finds the
 //   target the same way and tells it the same things.
 //
 //   Out to another application: external_drag.h, for text and for files. The
@@ -48,8 +48,11 @@
 // on from the NSEvent that is being handled, which the view notes for
 // external_drag.h while it hands the event to the tree.
 //
-// X11's XDND already negotiates text/plain for the file path; the X11 peer
-// does not yet hand text drops to a dispatcher, and the row says so.
+// ── Linux ───────────────────────────────────────────────────────────────────
+//
+// window_x11.h takes UTF8_STRING or text/plain when a drag has no files in it:
+// a link out of a browser is a list of URIs too, of which none is a file, and
+// comes as its text.
 #pragma once
 
 #include <cstring>

@@ -2930,7 +2930,9 @@ const MAP = [
    "on Windows.\n" +
    "      macOS: the view registers public.utf8-plain-text beside the file types " +
    "and hands a drag with no files to a TextDragDispatcher -- compiled, " +
-   "never run. X11: the XDND peer does not yet hand text to the dispatcher. " +
+   "never run. X11: XDND, UTF8_STRING or text/plain when no file is in the " +
+   "drag, the source's whole list of types read, RUN against a second program " +
+   "on a real server. " +
    "Text dragged OUT is external_drag.h's, below",
    "class TextDragAndDropTarget"],
   ["gui", "performExternalDragDropOfFiles / performExternalDragDropOfText",

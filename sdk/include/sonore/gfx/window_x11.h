@@ -132,6 +132,7 @@ constexpr unsigned long kNoneResource = None;
 #include "external_drag.h"
 #include "graphics.h"
 #include "vblank.h"
+#include "text_drag.h"
 #include "text_input.h"
 #include "uri_list.h"
 
@@ -997,6 +998,7 @@ public:
     session_ = std::make_shared<WindowSession>(content);
     router_ = &session_->router;
     backing_.setContent(content_);
+    textDrop_ = std::make_shared<TextDragDispatcher>(content);
     // The desktop's scale before the first size, so the tree is laid out once
     // at the right one rather than at 100% and again a frame later.
     // The same scale the size was converted with a moment ago, so the two
@@ -1108,6 +1110,7 @@ public:
     // dispatches WM_SIZE synchronously, so the second open() of a reused editor
     // painted through the first one's freed viewport before it had returned.
     backing_.setContent(nullptr);
+    textDrop_.reset();
     // And its pixels, with the BGRA copy the XImage wrapped (detached above).
     // This object outlives the window, so what it holds now it holds until
     // the plugin is unloaded; the next open() allocates both again.
@@ -1583,12 +1586,17 @@ private:
     if (msg.message_type == xdnd_.enter) {
       endDrag(); // one whose end never came
       dragSource_ = (::Window) msg.data.l[0];
-      // Bit 0 of data.l[1] says the source has more than three types and has
-      // put the full list in a property. Not read: asking for a uri-list and
-      // being refused one says the same.
-      dragHasUriList_ = (msg.data.l[1] & 1) != 0;
-      for (int i = 2; i <= 4; ++i)
-        if ((::Atom) msg.data.l[i] == xdnd_.uriList) dragHasUriList_ = true;
+      std::vector<::Atom> types;
+      for (int i = 2; i <= 4; ++i) types.push_back((::Atom) msg.data.l[i]);
+      // Bit 0 of data.l[1] says there are more than three, all of them in a
+      // property of the source's.
+      if ((msg.data.l[1] & 1) != 0) readDragTypes(&types);
+      const auto offered = [&](::Atom type) {
+        return type && std::find(types.begin(), types.end(), type) != types.end();
+      };
+      dragHasUriList_ = offered(xdnd_.uriList);
+      for (const ::Atom type : {xdnd_.utf8String, xdnd_.plainTextUtf8, xdnd_.plainText})
+        if (!dragTextType_ && offered(type)) dragTextType_ = type;
       watchSource(StructureNotifyMask); // to hear of it dying mid-drag
       return;
     }
@@ -1606,8 +1614,8 @@ private:
       const int rootY = (int) ((unsigned long) msg.data.l[2] & 0xffff);
       dragPoint_ = pointOf(rootX - originX, rootY - originY);
 
-      if (!dragHasUriList_ || dragList_ == DragList::Here) answerHover();
-      else if (dragList_ == DragList::NotAsked) askForFiles((::Time) msg.data.l[3]);
+      if (!dragIsReadable() || dragList_ == DragList::Here) answerHover();
+      else if (dragList_ == DragList::NotAsked) askForDragged((::Time) msg.data.l[3]);
       return; // or asked already, and answered when it arrives
     }
 
@@ -1617,22 +1625,46 @@ private:
     }
 
     if (msg.message_type == xdnd_.drop) {
-      if (!dragHasUriList_ || dragList_ == DragList::Here) {
+      if (!dragIsReadable() || dragList_ == DragList::Here) {
         deliverDrop();
         return;
       }
       dropWaiting_ = true;
-      if (dragList_ == DragList::NotAsked) askForFiles((::Time) msg.data.l[2]);
+      if (dragList_ == DragList::NotAsked) askForDragged((::Time) msg.data.l[2]);
     }
   }
 
-  /** Asks the source for the names. They arrive later, as a SelectionNotify:
-   *  XDND puts the payload in a selection rather than in a message, because a
-   *  list of paths does not fit in twenty bytes. */
-  void askForFiles(::Time when) {
+  bool dragIsReadable() const { return dragHasUriList_ || dragTextType_ != 0; }
+
+  /** All the types of a source that has more than it could say in Enter. */
+  void readDragTypes(std::vector<::Atom>* types) {
+    const x11::XlibApi& x = x11::xlib();
+    ::Atom type = 0;
+    int format = 0;
+    unsigned long count = 0, remaining = 0;
+    unsigned char* data = nullptr;
+    const x11::ErrorTrap trap(display_);
+    if (x.XGetWindowProperty(display_, dragSource_, xdnd_.typeList, 0, 1024, 0, 4 /*XA_ATOM*/, &type, &format, &count,
+                             &remaining, &data) == 0 &&
+        data && format == 32 && count > 0) {
+      const ::Atom* all = (const ::Atom*) data;
+      types->assign(all, all + count);
+    } else {
+      types->push_back(xdnd_.uriList); // asked for, and refused if it is not so
+    }
+    if (data) x.XFree(data);
+  }
+
+  /** Asks the source for the names, or for the text of a drag that has none.
+   *  They arrive later, as a SelectionNotify: XDND puts the payload in a
+   *  selection rather than in a message, because a list of paths does not fit
+   *  in twenty bytes. */
+  void askForDragged(::Time when) {
     const x11::XlibApi& x = x11::xlib();
     dragList_ = DragList::Asked;
-    x.XConvertSelection(display_, xdnd_.selection, xdnd_.uriList, xdnd_.property, window_, when);
+    dragAskedAt_ = when;
+    x.XConvertSelection(display_, xdnd_.selection, dragHasUriList_ ? xdnd_.uriList : dragTextType_, xdnd_.property,
+                        window_, when);
     x.XFlush(display_);
   }
 
@@ -1640,7 +1672,10 @@ private:
     const std::shared_ptr<WindowSession> session = session_;
     if (!session) return;
     const std::vector<std::string> files = dragFiles_;
-    const bool accept = !files.empty() && session->router.fileDragMove(files, dragPoint_);
+    const std::string text = dragText_;
+    const std::shared_ptr<TextDragDispatcher> drop = textDrop_;
+    const bool accept = !files.empty() ? session->router.fileDragMove(files, dragPoint_)
+                                       : !text.empty() && drop && drop->dragMove(text, dragPoint_);
     if (!session->open) return;
     renderIfDirty();
 
@@ -1708,7 +1743,9 @@ private:
     forgetDrag();
     const std::shared_ptr<WindowSession> session = session_;
     if (!session) return;
+    const std::shared_ptr<TextDragDispatcher> drop = textDrop_;
     session->router.fileDragExit();
+    if (session->open && drop) drop->dragExit();
     settled(this, session);
   }
 
@@ -1717,6 +1754,8 @@ private:
     dragHasUriList_ = dropWaiting_ = false;
     dragList_ = DragList::NotAsked;
     dragFiles_.clear();
+    dragText_.clear();
+    dragTextType_ = 0;
   }
 
   static Bool isClipboardReply(::Display*, ::XEvent* event, ::XPointer self) {
@@ -1740,8 +1779,8 @@ private:
     x.XFree(data);
   }
 
-  /** The names have come, or word that there are none. */
-  void filesArrived(bool any) {
+  /** The names have come, or the text, or word that there is none. */
+  void draggedArrived(bool any) {
     if (dragList_ != DragList::Asked) return; // for a drag that has since left
     dragList_ = DragList::Here;
     dragFiles_.clear();
@@ -1751,14 +1790,26 @@ private:
     int format = 0;
     unsigned long count = 0, remaining = 0;
     unsigned char* data = nullptr;
-    // 65536 longs is a quarter of a megabyte of paths, which is more than any
-    // real drop and small enough to ask for in one go.
+    // 262144 longs is a megabyte, more than any real drop and small enough to
+    // ask for in one go. What is not of bytes is a source's word that it would
+    // rather send it in pieces.
     if (any &&
-        x.XGetWindowProperty(display_, window_, xdnd_.property, 0, 65536, 1 /*delete*/, 0 /*any*/,
+        x.XGetWindowProperty(display_, window_, xdnd_.property, 0, 262144, 1 /*delete*/, 0 /*any*/,
                              &type, &format, &count, &remaining, &data) == 0 &&
         data) {
-      dragFiles_ = parseUriList((const char*) data, (size_t) count);
+      if (format == 8 && dragHasUriList_) {
+        dragFiles_ = parseUriList((const char*) data, (size_t) count);
+      } else if (format == 8 && remaining == 0) {
+        while (count > 0 && data[count - 1] == 0) --count; // some count the terminator in
+        dragText_ = pathio::wellFormedUtf8(std::string((const char*) data, (size_t) count));
+      }
       x.XFree(data);
+    }
+    // A list with no file of ours in it, a link for one, is taken as its text.
+    if (dragHasUriList_ && dragFiles_.empty() && dragTextType_) {
+      dragHasUriList_ = false;
+      askForDragged(dragAskedAt_);
+      return;
     }
 
     if (dropWaiting_) deliverDrop();
@@ -1767,12 +1818,17 @@ private:
 
   void deliverDrop() {
     const std::vector<std::string> files = std::move(dragFiles_);
+    const std::string text = std::move(dragText_);
+    const std::shared_ptr<TextDragDispatcher> drop = textDrop_;
     bool accepted = false;
     const std::shared_ptr<WindowSession> session = session_;
     if (!files.empty() && session) {
       const Point at = dragPoint_;
       session->router.fileDragMove(files, at); // so a drop that never hovered is still entered
       accepted = session->router.filesDropped(files, at);
+      if (!session->open) return;
+    } else if (!text.empty() && session && drop) {
+      accepted = drop->drop(text, dragPoint_);
       if (!session->open) return;
     }
     sendFinished(accepted);
@@ -2244,7 +2300,7 @@ private:
         // by the property, which is empty when the answer is no. One about the
         // clipboard is an answer nobody waited for any longer.
         if (event.xselection.selection == xdnd_.selection)
-          filesArrived(event.xselection.property != 0);
+          draggedArrived(event.xselection.property != 0);
         return;
 
       case LeaveNotify:
@@ -2832,6 +2888,10 @@ private:
   enum class DragList { NotAsked, Asked, Here };
   DragList dragList_ = DragList::NotAsked;
   std::vector<std::string> dragFiles_;
+  ::Atom dragTextType_ = 0; // the best of what it has as text
+  std::string dragText_;
+  ::Time dragAskedAt_ = 0;
+  std::shared_ptr<TextDragDispatcher> textDrop_; // held while it delivers
   bool dropWaiting_ = false; // let go before the names came
   std::unique_ptr<X11DragSource> dragOut_; // one that began here
   std::function<void(bool)> dragOutFinished_;
