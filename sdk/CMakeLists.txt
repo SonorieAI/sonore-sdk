@@ -900,6 +900,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
              "${SONORE_PLUGIN_DIR}/Sonore${_plugin}.clap"
              "${SONORE_PLUGIN_DIR}/Sonore${_plugin}VST3.vst3")
   endforeach()
+  # Projects saved by the plugins of an earlier release, as that release wrote
+  # them, open here on the same values.
+  add_executable(saved_sessions_test tests/saved_sessions_test.cpp)
+  target_link_libraries(saved_sessions_test PRIVATE sonore_sdk)
+  sonore_enable_hosting(saved_sessions_test)
+  add_test(NAME saved_sessions COMMAND saved_sessions_test "${SONORE_PLUGIN_DIR}"
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/sessions/sdk_1_0_0.txt")
   # Every plugin built here, in every format, walked at random through every
   # order of calls the host allows: prepare and release at any rate, block
   # size and width, blocks with MIDI, resets, parameters, state, restarts.
