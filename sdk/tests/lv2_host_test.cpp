@@ -417,6 +417,16 @@ int main(int argc, char** argv) {
                   (int) ins.size(), (int) outs.size(), expectWidth);
     check((int) ins.size() == expectWidth && (int) outs.size() == expectWidth, line);
     check(uniqueSymbols, "…and every port symbol is unique, as LV2 requires");
+    if (expectWidth == 4 || expectWidth == 6) {
+      // Which loudspeaker each is, in the order of the ports.
+      std::string said;
+      for (size_t at = ttl.find("lv2:designation pg:"); at != std::string::npos;
+           at = ttl.find("lv2:designation pg:", at + 1))
+        said += ttl.substr(at + 19, ttl.find(' ', at + 19) - at - 19) + " ";
+      const std::string once = expectWidth == 4 ? "left right rearLeft rearRight "
+                                                : "left right center lowFrequencyEffects rearLeft rearRight ";
+      check(said == once + once, "…each audio port says which loudspeaker it is");
+    }
 
     constexpr uint32_t kN = 256;
     std::vector<std::vector<float>> inBufs((size_t) expectWidth), outBufs((size_t) expectWidth);

@@ -1060,6 +1060,30 @@ const void* echoUiExtension(const char* uri) {
 const UiDescriptor kEchoUiDescriptor = {"urn:sonore:test:lv2-echo#ui", echoUiInstantiate,
                                         echoUiCleanup, echoUiPortEvent, echoUiExtension};
 
+// ── urn:sonore:test:lv2-speakers ────────────────────────────────────────────
+
+/** Six in and six out, each out times its number, counted from one. */
+struct Speakers {
+  float* ports[12] = {};
+};
+LV2_Handle instantiateSpeakers(const LV2_Descriptor*, double, const char*, const LV2_Feature* const*) {
+  return new Speakers();
+}
+void connectSpeakers(LV2_Handle h, uint32_t port, void* data) {
+  if (port < 12) static_cast<Speakers*>(h)->ports[port] = static_cast<float*>(data);
+}
+void runSpeakers(LV2_Handle h, uint32_t frames) {
+  auto* s = static_cast<Speakers*>(h);
+  for (uint32_t c = 0; c < 6; ++c)
+    for (uint32_t i = 0; s->ports[c] && s->ports[6 + c] && i < frames; ++i)
+      s->ports[6 + c][i] = (float) (c + 1) * s->ports[c][i];
+}
+void cleanupSpeakers(LV2_Handle h) { delete static_cast<Speakers*>(h); }
+const LV2_Descriptor kSpeakersDescriptor = {
+    "urn:sonore:test:lv2-speakers", instantiateSpeakers, connectSpeakers, nullptr, runSpeakers, nullptr,
+    cleanupSpeakers, nullptr,
+};
+
 } // namespace
 
 // LV2_SYMBOL_EXPORT carries the extern "C" itself.
@@ -1072,6 +1096,7 @@ LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index) {
     case 4: return &kWorkerDescriptor;
     case 5: return &kStateDescriptor;
     case 6: return &kSettingsDescriptor;
+    case 7: return &kSpeakersDescriptor;
     default: return nullptr;
   }
 }

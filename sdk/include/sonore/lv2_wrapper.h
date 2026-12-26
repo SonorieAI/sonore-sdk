@@ -1391,6 +1391,20 @@ inline const char* audioPortName(int c) {
   return (c >= 0 && c < 8) ? kNames[c] : "X";
 }
 
+/** Which loudspeaker main-bus audio port `c` is, for a bus wider than stereo,
+ *  where a host cannot tell by the ports' numbers: LV2's own 5.1 has the
+ *  centre second, and this one third. */
+inline void writeSpeaker(std::FILE* out, const char* uri, bool input, int c) {
+  static const char* const kNames[] = {"left", "right", "center", "lowFrequencyEffects", "rearLeft",
+                                       "rearRight", "centerLeft", "centerRight", "rearCenter",
+                                       "sideLeft", "sideRight"};
+  uint8_t roles[8] = {};
+  const uint32_t n = rolesFromMask(defaultChannelMask((uint32_t) lv2Width()), roles, 8);
+  if (lv2Width() <= 2 || (uint32_t) c >= n || roles[c] > kChannelSR) return;
+  std::fprintf(out, "        lv2:designation pg:%s ;\n        pg:group <%s#main_%s> ;\n", kNames[roles[c]], uri,
+               input ? "in" : "out");
+}
+
 /** Escape a string for a Turtle literal.
  *
  *  A preset called `Bass "Heavy"` would otherwise close the literal early and
@@ -2025,6 +2039,7 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
                    "        lv2:symbol \"in_%s\" ;\n"
                    "        lv2:name \"In %s\" ;\n",
                    portAudioInL() + c, audioPortSymbol(c), audioPortName(c));
+      writeSpeaker(out, uri, true, c);
     }
   }
 
@@ -2048,6 +2063,7 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
                  "        lv2:symbol \"out_%s\" ;\n"
                  "        lv2:name \"Out %s\" ;\n",
                  portAudioOutL() + c, audioPortSymbol(c), audioPortName(c));
+    writeSpeaker(out, uri, false, c);
   }
 
   if (midiOutPorts()) {
@@ -2090,6 +2106,16 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     }
   }
   std::fprintf(out, "    ] .\n");
+
+  if (lv2Width() > 2) { // see writeSpeaker()
+    if (audioInPorts() > 0)
+      std::fprintf(out, "\n<%s> pg:mainInput <%s#main_in> .\n<%s#main_in>\n    a pg:InputGroup ;\n"
+                        "    lv2:name \"In\" ;\n    lv2:symbol \"main_in\" ;\n    rdfs:label \"In\" .\n",
+                   uri, uri, uri);
+    std::fprintf(out, "\n<%s> pg:mainOutput <%s#main_out> .\n<%s#main_out>\n    a pg:OutputGroup ;\n"
+                      "    lv2:name \"Out\" ;\n    lv2:symbol \"main_out\" ;\n    rdfs:label \"Out\" .\n",
+                 uri, uri, uri);
+  }
 
   // The group resources the ports referenced. A dangling pg:group would make
   // a port-group-aware host show an unnamed box.

@@ -1377,6 +1377,65 @@ s:depth a lv2:Parameter ; rdfs:label "Depth" ; rdfs:range atom:Float .
   removeBundle(without);
 }
 
+/** Ports that say which loudspeaker they are, in LV2's own order and others:
+ *  each of the caller's channels reaches its own, and comes back from it. */
+static void checkSpeakers(const std::string& fixtureBundle) {
+  std::printf("── LV2 ports that say which loudspeaker they are ──\n");
+  struct Case {
+    const char* what;
+    const char* names[6];
+    uint32_t width;
+    float gains[6]; // of each of the caller's channels: the port it is, from one
+  };
+  const Case cases[] = {
+      {"LV2's own 5.1, for left, right, centre, subwoofer and the back",
+       {"left", "center", "right", "rearLeft", "rearRight", "lowFrequencyEffects"}, 6, {1, 3, 2, 6, 4, 5}},
+      {"...with the sides for the back", {"left", "center", "right", "sideLeft", "sideRight", "lowFrequencyEffects"},
+       6, {1, 3, 2, 6, 4, 5}},
+      {"...and its left and right for a stereo caller",
+       {"left", "center", "right", "rearLeft", "rearRight", "lowFrequencyEffects"}, 2, {1, 3}},
+      {"a layout that is not the usual one, by role",
+       {"left", "centerLeft", "center", "centerRight", "right", "lowFrequencyEffects"}, 6, {1, 5, 3, 6, 2, 4}},
+      {"two ports that say the same one, by number",
+       {"left", "center", "right", "left", "rearRight", "lowFrequencyEffects"}, 6, {1, 2, 3, 4, 5, 6}},
+      {"ports that say nothing, by number", {"", "", "", "", "", ""}, 6, {1, 2, 3, 4, 5, 6}},
+  };
+  for (const Case& k : cases) {
+    std::string ttl = R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<urn:sonore:test:lv2-speakers> a lv2:Plugin ;
+  doap:name "Sonore LV2 Speakers Fixture" ;
+  lv2:binary <BINARY> ;
+  lv2:port )TTL";
+    for (int p = 0; p < 12; ++p) {
+      const std::string number = std::to_string(p), name = k.names[p % 6];
+      ttl += std::string(p ? " , " : "") + "[ a lv2:AudioPort , " + (p < 6 ? "lv2:InputPort" : "lv2:OutputPort") +
+             " ; lv2:index " + number + " ; lv2:symbol \"p" + number + "\" ; lv2:name \"P" + number + "\"" +
+             (name.empty() ? "" : " ; lv2:designation <http://lv2plug.in/ns/ext/port-groups#" + name + ">") + " ]";
+    }
+    const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-speakers", ttl + " .\n");
+    {
+      const auto found = sonore::host::describeFile(bundle);
+      auto plugin = found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+      bool right = plugin && plugin->prepare(48000.0, 64, k.width);
+      if (right) {
+        std::vector<std::vector<float>> audio;
+        std::vector<float*> ptrs;
+        for (uint32_t c = 0; c < k.width; ++c) audio.emplace_back(64, 0.1f * (float) (c + 1));
+        for (auto& channel : audio) ptrs.push_back(channel.data());
+        sonore::AudioBlock<float> io(ptrs.data(), (int) k.width, 64);
+        plugin->process(io, nullptr);
+        for (uint32_t c = 0; c < k.width; ++c)
+          right = right && std::fabs(audio[c][63] - k.gains[c] * 0.1f * (float) (c + 1)) < 1e-5f;
+        plugin->release();
+      }
+      check(right, k.what);
+    }
+    removeBundle(bundle);
+  }
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -1482,6 +1541,7 @@ int main(int argc, char** argv) {
   checkBlankNodesStayInTheirFile(argv[1]);
   checkLatencyPort(argv[1]);
   checkDesignatedPorts(argv[1]);
+  checkSpeakers(argv[1]);
   checkHostOptions(argv[1]);
   checkHostWorker(argv[1]);
   checkRestoreAlone(argv[1]);

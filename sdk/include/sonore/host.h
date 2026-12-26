@@ -341,6 +341,42 @@ inline const char* clapExtension() { return ".clap"; }
 // count of its own freed it under a live instance. Counted here instead, by
 // the entry's address, which is the module's.
 namespace detail {
+
+/**
+ * Where each of a plugin's channels is among a caller's, which are in
+ * rolesFromMask()'s order, from the loudspeakers (ChannelRole) it says they
+ * are. False, and nothing to go by, unless it names a different one for each.
+ *
+ * The surrounds of a 5.1 are the sides to one plugin and the back to another,
+ * and are the same two loudspeakers. A layout that is not the usual one of its
+ * width goes by role, lowest first, which is the order a WAV has any in: with
+ * left, right, centre and the subwoofer in their places whatever follows.
+ */
+inline bool speakerPlaces(const uint8_t* theirs, uint32_t width, uint32_t* at) {
+  if (width == 0 || width > 8) return false;
+  for (uint32_t c = 0; c < width; ++c) {
+    if (theirs[c] > kChannelTSR) return false;
+    for (uint32_t other = 0; other < c; ++other)
+      if (theirs[other] == theirs[c]) return false;
+  }
+  uint8_t ours[8] = {};
+  rolesFromMask(defaultChannelMask(width), ours, 8);
+  const auto place = [&](uint8_t role) { return (uint32_t) (std::find(ours, ours + width, role) - ours); };
+  uint32_t taken = 0;
+  bool usual = true;
+  for (uint32_t c = 0; usual && c < width; ++c) {
+    const uint8_t r = theirs[c];
+    at[c] = place(r);
+    if (at[c] == width)
+      at[c] = place(r == kChannelSL ? kChannelBL : r == kChannelSR ? kChannelBR
+                    : r == kChannelBL ? kChannelSL : r == kChannelBR ? kChannelSR : kChannelUnknown);
+    usual = at[c] < width && !(taken & (1u << at[c]));
+    if (usual) taken |= 1u << at[c];
+  }
+  for (uint32_t c = 0; !usual && c < width; ++c)
+    at[c] = (uint32_t) std::count_if(theirs, theirs + width, [&](uint8_t r) { return r < theirs[c]; });
+  return true;
+}
 struct ClapEntryCount {
   const clap_plugin_entry_t* entry;
   int users;
@@ -1853,10 +1889,8 @@ public:
    * caller's the output's that comes back. A 5.1 plugin may well have the
    * film's order, left, centre, right, and heard the right for the centre.
    *
-   * The surrounds of a 5.1 are the sides to one plugin and the back to
-   * another, and are the same two loudspeakers. A layout that is not the
-   * usual one of its width, or a plugin that does not say, goes channel by
-   * channel, as it did.
+   * See speakerPlaces() for which is which. A plugin that does not say goes
+   * channel by channel.
    */
   void readOrder(bool input, std::vector<uint32_t>& order) const {
     const std::vector<clap_audio_buffer_t>& ports = input ? inBuses_ : outBuses_;
@@ -1871,24 +1905,11 @@ public:
       surround = static_cast<const clap_plugin_surround_t*>(
           plugin_->get_extension(plugin_, CLAP_EXT_SURROUND_COMPAT));
     if (!surround || !surround->get_channel_map) return;
-    uint8_t theirs[kMaxPortChannels] = {}, ours[8] = {};
-    if (surround->get_channel_map(plugin_, input, (uint32_t) main, theirs, kMaxPortChannels) != width ||
-        rolesFromMask(defaultChannelMask(width), ours, 8) != width)
-      return;
-    const auto place = [&](uint8_t role) {
-      return (uint32_t) (std::find(ours, ours + width, role) - ours);
-    };
+    uint8_t theirs[kMaxPortChannels] = {};
     uint32_t at[8] = {};
-    uint32_t taken = 0;
-    for (uint32_t c = 0; c < width; ++c) {
-      at[c] = place(theirs[c]);
-      if (at[c] == width)
-        at[c] = place(theirs[c] == kChannelSL ? kChannelBL : theirs[c] == kChannelSR ? kChannelBR
-                      : theirs[c] == kChannelBL ? kChannelSL : theirs[c] == kChannelBR ? kChannelSR
-                                                                                       : kChannelUnknown);
-      if (at[c] == width || (taken & (1u << at[c]))) return;
-      taken |= 1u << at[c];
-    }
+    if (surround->get_channel_map(plugin_, input, (uint32_t) main, theirs, kMaxPortChannels) != width ||
+        !detail::speakerPlaces(theirs, width, at))
+      return;
     for (uint32_t c = 0; c < width; ++c) {
       if (input) order[c] = at[c];
       else order[at[c]] = c;
@@ -7040,6 +7061,22 @@ struct Lv2Port {
 
 namespace detail {
 
+/** The loudspeaker an lv2:designation names, or kChannelUnknown. */
+inline uint8_t lv2Speaker(const std::string& designation) {
+  static const std::string kGroups = "http://lv2plug.in/ns/ext/port-groups#";
+  static const struct {
+    const char* name;
+    uint8_t role;
+  } kNames[] = {{"left", kChannelFL},        {"right", kChannelFR},        {"center", kChannelFC},
+                {"rearLeft", kChannelBL},    {"rearRight", kChannelBR},    {"rearCenter", kChannelBC},
+                {"sideLeft", kChannelSL},    {"sideRight", kChannelSR},    {"centerLeft", kChannelFLC},
+                {"centerRight", kChannelFRC}, {"lowFrequencyEffects", kChannelLFE}};
+  if (designation.compare(0, kGroups.size(), kGroups) != 0) return kChannelUnknown;
+  for (const auto& known : kNames)
+    if (designation.compare(kGroups.size(), std::string::npos, known.name) == 0) return known.role;
+  return kChannelUnknown;
+}
+
 /**
  * One parsed document's triples by subject, for a loader that asks it
  * hundreds of questions.
@@ -8564,7 +8601,7 @@ private:
   void runPart(uint32_t from, uint32_t to, bool lastPart, const TransportInfo* song, const MidiBuffer* midi,
                const MidiBuffer::Entry*& note, const MidiBuffer::SysexEntry*& sysex);
   /** LV2 has ports and not buses. The main bus is the first `widest` ports
-   *  that are not marked as something else. The rest go by the port group they
+   *  that are not marked as something else, in callers' order. The rest go by the port group they
    *  are in; those in none are one bus together if they are a sidechain, and
    *  each a bus of its own if not. */
   void layOut(uint32_t widest) {
@@ -8572,8 +8609,28 @@ private:
       std::vector<HostedBus>& all = portBuses_[input ? 0 : 1];
       all.clear();
       std::vector<std::string> groups;
+      std::vector<Lv2Port*> ports, mains;
       for (Lv2Port& p : ports_) {
         if (!p.isAudio || p.isInput != input) continue;
+        ports.push_back(&p);
+        if (!p.isSidechain) mains.push_back(&p);
+      }
+      // The main ones as callers have them, if each says which loudspeaker it
+      // is: LV2's own 5.1 is left, centre, right, and its centre was handed
+      // the right, and the only two a stereo caller heard were left and centre.
+      uint8_t speakers[8] = {};
+      uint32_t at[8] = {};
+      const uint32_t n = mains.size() <= 8 ? (uint32_t) mains.size() : 0;
+      for (uint32_t c = 0; c < n; ++c) speakers[c] = detail::lv2Speaker(mains[c]->designation);
+      if (n > 1 && detail::speakerPlaces(speakers, n, at)) {
+        std::vector<Lv2Port*> placed(n);
+        for (uint32_t c = 0; c < n; ++c) placed[at[c]] = mains[c];
+        size_t next = 0;
+        for (Lv2Port*& p : ports)
+          if (!p->isSidechain) p = placed[next++];
+      }
+      for (Lv2Port* const port : ports) {
+        Lv2Port& p = *port;
         if (all.empty()) {
           all.resize(1);
           all[0].name = "Main";

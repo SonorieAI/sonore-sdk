@@ -1786,10 +1786,10 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                                       $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2
                                       --expect-probe)
 
-  # Effects that are ONLY one width -- mono, and quad -- because every example
+  # Effects that are ONLY one width -- mono, quad and 5.1 -- because every example
   # is stereo-capable and the port wiring had only ever run at two. At width
   # 1 the output port was mistaken for a right input and never connected.
-  foreach(_w 1 4)
+  foreach(_w 1 4 6)
     sonore_add_lv2(SonoreWidth${_w}LV2 SOURCES tests/width_fixture.cpp)
     target_compile_definitions(SonoreWidth${_w}LV2 PRIVATE SONORE_FIXTURE_WIDTH=${_w})
     target_compile_definitions(SonoreWidth${_w}LV2_ttlgen PRIVATE SONORE_FIXTURE_WIDTH=${_w})
