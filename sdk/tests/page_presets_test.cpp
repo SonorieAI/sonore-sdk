@@ -8,7 +8,8 @@
 //     told: nothing until it asks, the list once, the preset the sound is on
 //     whenever that changes, and a reason when something could not be done;
 //   - a factory preset picked on an LV2 page writes the plugin's ports;
-//   - and the whole of it by a real page in a real editor, on Windows.
+//   - and the whole of it by a real page in a real editor: WebView2, WebKitGTK
+//     where there is one and a display, and WebKit in a window never shown.
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 #include <sonore/presets.h>
@@ -72,6 +73,7 @@ addEventListener('sonore:ready', function () {
 #include <sonore/lv2_wrapper.h>
 #include <sonore/lv2_ui.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -80,6 +82,16 @@ addEventListener('sonore:ready', function () {
 #include <vector>
 
 #include "temp_path.h"
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#elif defined(SONORE_TEST_X11)
+#include <X11/Xlib.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 using namespace sonore;
 
@@ -106,6 +118,71 @@ static std::string told(clapwrap::Instance& inst, int ticks = 1) {
   }
   return all;
 }
+
+// What a host brings to an editor: a window, and time.
+#if defined(SONORE_HAS_WEBVIEW_BACKEND) && (defined(_WIN32) || defined(__APPLE__) || defined(SONORE_TEST_X11))
+#define SONORE_TEST_PAGES 1
+#if defined(_WIN32)
+static HWND g_window = nullptr;
+static const char* openWindow(clap_window_t* window) {
+  g_window = CreateWindowExW(0, L"STATIC", L"page presets test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  window->api = CLAP_WINDOW_API_WIN32;
+  window->win32 = g_window;
+  return nullptr;
+}
+static void closeWindow() { DestroyWindow(g_window); }
+static void turn(clapwrap::Instance&) {
+  MSG msg;
+  while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  Sleep(5);
+}
+#elif defined(__APPLE__)
+template <typename R, typename... A>
+static R tell(id to, const char* what, A... args) {
+  return reinterpret_cast<R (*)(id, SEL, A...)>(objc_msgSend)(to, sel_registerName(what), args...);
+}
+struct Frame { double x, y, w, h; };
+static id g_window = nullptr;
+static const char* openWindow(clap_window_t* window) {
+  tell<id>((id) objc_getClass("NSApplication"), "sharedApplication");
+  g_window = tell<id, Frame, unsigned long, unsigned long, BOOL>(
+      tell<id>((id) objc_getClass("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
+      Frame{100, 100, 760, 520}, 1ul, 2ul, NO);
+  tell<void, BOOL>(g_window, "setReleasedWhenClosed:", NO);
+  window->api = CLAP_WINDOW_API_COCOA;
+  window->cocoa = (void*) tell<id>(g_window, "contentView");
+  return nullptr;
+}
+static void closeWindow() { tell<void>(g_window, "release"); }
+static void turn(clapwrap::Instance&) { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, false); }
+#else
+static ::Display* g_display = nullptr;
+static ::Window g_window = 0;
+static const char* openWindow(clap_window_t* window) {
+  if (!dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY) && !dlopen("libwebkit2gtk-4.0.so.37", RTLD_LAZY)) return "no WebKitGTK here";
+  g_display = XOpenDisplay(nullptr);
+  if (!g_display) return "no display";
+  g_window = XCreateSimpleWindow(g_display, DefaultRootWindow(g_display), 0, 0, 760, 520, 0, 0, 0);
+  XMapWindow(g_display, g_window);
+  XSync(g_display, 0);
+  window->api = CLAP_WINDOW_API_X11;
+  window->x11 = g_window;
+  return nullptr;
+}
+static void closeWindow() {
+  XDestroyWindow(g_display, g_window);
+  XCloseDisplay(g_display);
+}
+/** This host has no timers to give, so it runs GTK, as such a one has to. */
+static void turn(clapwrap::Instance& inst) {
+  inst.webview.pump();
+  usleep(5000);
+}
+#endif
+#endif
 
 template <typename Send>
 static void through(const char* format, clapwrap::Instance& inst, Send&& send) {
@@ -235,32 +312,29 @@ int main() {
   }
 #endif
 
-#if defined(_WIN32) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+#if defined(SONORE_TEST_PAGES)
   {
     std::printf("a real page\n");
-    const clap_plugin_t* p = make();
-    clapwrap::Instance* inst = clapwrap::self(p);
-    const auto* gui = static_cast<const clap_plugin_gui_t*>(p->get_extension(p, CLAP_EXT_GUI));
-    HWND parent = CreateWindowExW(0, L"STATIC", L"page presets test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     clap_window_t window{};
-    window.api = CLAP_WINDOW_API_WIN32;
-    window.win32 = parent;
-    const bool open = gui && gui->create(p, CLAP_WINDOW_API_WIN32, false) && gui->set_parent(p, &window) && gui->show(p);
-    const ULONGLONG until = GetTickCount64() + 30000;
-    while (open && GetTickCount64() < until && inst->params[1] < 98.0f) {
-      MSG msg;
-      while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-      }
-      Sleep(5);
+    if (const char* why = openWindow(&window)) {
+      std::printf("  ---- %s: not exercised ----\n", why);
+    } else {
+      const clap_plugin_t* p = make();
+      clapwrap::Instance* inst = clapwrap::self(p);
+      const auto* gui = static_cast<const clap_plugin_gui_t*>(p->get_extension(p, CLAP_EXT_GUI));
+      const bool open = gui && gui->create(p, window.api, false) && gui->set_parent(p, &window) && gui->show(p);
+      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      while (open && std::chrono::steady_clock::now() < until && inst->params[1] < 98.0f) turn(*inst);
+      const float reached = inst->params[1];
+#if defined(_WIN32)
+      if (reached == 0.0f) std::printf("  ---- no WebView2 runtime here: not exercised ----\n");
+      else
+#endif
+        check(reached > 98.0f, "it saves, is refused a name, renames, loads, goes to a factory preset and deletes (step " + std::to_string((int) reached) + ")");
+      if (gui) gui->destroy(p);
+      p->destroy(p);
+      closeWindow();
     }
-    const float reached = inst->params[1];
-    if (reached == 0.0f) std::printf("  ---- no WebView2 runtime here: not exercised ----\n");
-    else check(reached > 98.0f, "it saves, is refused a name, renames, loads, goes to a factory preset and deletes (step " + std::to_string((int) reached) + ")");
-    if (gui) gui->destroy(p);
-    p->destroy(p);
-    DestroyWindow(parent);
   }
 #endif
   clap_entry.deinit();

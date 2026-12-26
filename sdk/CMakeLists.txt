@@ -1142,6 +1142,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(page_presets_test PRIVATE sonore_sdk)
   target_include_directories(page_presets_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
     "${SONORE_SDK_DIR}/third_party/lv2/include")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND X11_FOUND) # the window its page opens in
+    target_compile_definitions(page_presets_test PRIVATE SONORE_TEST_X11=1)
+    target_link_libraries(page_presets_test PRIVATE ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+    target_include_directories(page_presets_test PRIVATE ${X11_X11_INCLUDE_PATH})
+  endif()
   add_test(NAME page_presets COMMAND page_presets_test)
   # A note effect emitting every kind of MIDI message.
   add_executable(vst3_midiout_test tests/vst3_midiout_test.cpp)
