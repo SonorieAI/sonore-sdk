@@ -463,8 +463,18 @@ inline void answerUiRequest(GObjectPtr request, void*) {
   a.g_error_free(error);
 }
 
+/** Keeps this module in memory until the program ends, though its host lets
+ *  go of it. A program of our own is there as long anyway. */
+inline void stayLoaded() {
+  Dl_info self{};
+  if (dladdr((void*) &answerUiRequest, &self) && self.dli_fname)
+    (void) dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+}
+
 /** This module's web context, with the scheme on it: made for its first page
- *  with a folder and kept, as WebKit keeps the default one. */
+ *  with a folder and kept, as WebKit keeps the default one -- and the module
+ *  with it. Unloaded and loaded again it made another, and the one before was
+ *  nobody's, with the thread WebKit gives each to follow the display. */
 inline GObjectPtr servingContext() {
   static GObjectPtr made = [] {
     Api& a = api();
@@ -476,6 +486,7 @@ inline GObjectPtr servingContext() {
       a.webkit_security_manager_register_uri_scheme_as_cors_enabled(security, kUiScheme);
     }
     a.webkit_web_context_register_uri_scheme(context, kUiScheme, &answerUiRequest, nullptr, nullptr);
+    stayLoaded();
     return context;
   }();
   return made;

@@ -327,6 +327,38 @@ static void foldersInTurn(const std::string& one, const std::string& two, bool g
   }
 }
 
+/** WebKit's threads for following the display, one for each web context. */
+static int displayThreads() {
+  int n = 0;
+  DIR* tasks = opendir("/proc/self/task");
+  while (dirent* e = tasks ? readdir(tasks) : nullptr) {
+    char name[64] = {};
+    if (FILE* f = std::fopen(("/proc/self/task/" + std::string(e->d_name) + "/comm").c_str(), "r")) {
+      if (std::fgets(name, sizeof(name), f) && std::strncmp(name, "VBlankMonitor", 13) == 0) ++n;
+      std::fclose(f);
+    }
+  }
+  if (tasks) closedir(tasks);
+  return n;
+}
+
+/** Added to a project and removed, over and over. Every time left a web context
+ *  behind, and its thread. */
+static void folderAgainAndAgain(const std::string& path) {
+  int before = 0;
+  for (int i = 0; i < 6; ++i) {
+    Host h;
+    h.sign = {0, 0.5};
+    if (!h.load(path) || !h.open() || !h.pageAnswers()) return check(false, "it opens");
+    h.plugin->closeEditor();
+    h.plugin.reset();
+    if (i == 0) before = displayThreads();
+  }
+  const int after = displayThreads();
+  std::printf("  (%d thread(s) after the first, %d after the sixth)\n", before, after);
+  check(after <= before, "a plugin unloaded and loaded again leaves nothing running");
+}
+
 /** The view by itself, for what a host does to it that ours has no call for. */
 static void theViewAlone() {
   ::Display* d = XOpenDisplay(nullptr);
@@ -694,6 +726,8 @@ int main(int argc, char** argv) {
   char store[] = "/tmp/sonore-web-XXXXXX";
   const bool stores = !std::getenv("XDG_DATA_HOME") && mkdtemp(store);
   if (stores) setenv("XDG_DATA_HOME", store, 1);
+  if (argc > 5)
+    inItsOwn("a folder's plugin, again and again", [&] { folderAgainAndAgain(argv[4]); });
   if (argc > 5)
     for (const bool glib : {false, true}) {
       const char* where = glib ? ", under GLib" : "";
