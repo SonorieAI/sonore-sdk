@@ -1300,6 +1300,8 @@ struct Instance {
   void* guiParentHandle = nullptr;
   /** When the host hid the editor (steady-clock ms), 0 while visible. */
   int64_t guiHiddenAtMs = 0;
+  /** Answers for the page that came while it was hidden; see answerPage. */
+  std::string pageOwed;
   /** The webview was destroyed after sitting hidden past the grace period.
    *  The GUI is still "created" as far as the host knows; show() rebuilds. */
   bool webviewParked = false;
@@ -4977,6 +4979,10 @@ inline void guiTick(Instance* inst) {
   // a file loaded meanwhile, all stale on screen. Held back here, the first
   // tick after show() sends everything that moved.
   if (inst->guiHiddenAtMs != 0) return;
+  if (!inst->pageOwed.empty()) {
+    inst->webview.eval(inst->pageOwed);
+    inst->pageOwed.clear();
+  }
   inst->webview.eval(uiTickScript(*inst));
 #else
   (void) inst;
@@ -5014,6 +5020,21 @@ inline bool showHostContextMenu(Instance* inst, int paramIndex, int x, int y) {
   // Screen index -1: the coordinates are relative to the plugin's own window,
   // which is what an embedded GUI reports and what the extension asks for.
   return ext->popup(inst->host, &target, -1, x, y);
+}
+
+/** [main-thread] The answer to something the page asked: a file it chose, a
+ *  licence it was given. Said once, unlike the values the tick sends, which it
+ *  sends again when they are missed -- and a hidden page misses what it is
+ *  told (WebViewHost::eval on Windows). Kept, then, for the first tick after
+ *  the editor is shown: a page that was never answered waits for ever. */
+inline void answerPage(Instance* inst, const std::string& script) {
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  if (inst->guiHiddenAtMs != 0) inst->pageOwed += script;
+  else inst->webview.eval(script);
+#else
+  (void) inst;
+  (void) script;
+#endif
 }
 
 /**
@@ -5071,7 +5092,7 @@ inline void chooseFileForPage(Instance* inst, const BridgeMessage& msg) {
     markDirtyIfNeeded(inst);
   }
 
-  inst->webview.eval(fileAnswerScript(msg.purpose, path));
+  answerPage(inst, fileAnswerScript(msg.purpose, path));
 #else
   (void) inst;
   (void) msg;
@@ -5094,6 +5115,7 @@ inline void chooseFileForPage(Instance* inst, const BridgeMessage& msg) {
  *  rebuilt after a park, drew its keyboard with every key up -- the new page
  *  had never been told, and nothing changed to tell it. */
 inline void pageReady(Instance* inst) {
+  inst->pageOwed.clear(); // another page's
   inst->uiStateDirty = true;
   inst->uiEchoValid = false;
   inst->notesEchoValid = false;
@@ -5128,7 +5150,7 @@ inline void pageWantsSpectrum(Instance* inst, const BridgeMessage& msg) {
  *  reads the flag that comes of it. */
 inline void activateFromPage(Instance* inst, const std::string& pasted) {
 #if defined(SONORE_LICENSED_BUILD) && defined(SONORE_HAS_WEBVIEW_BACKEND)
-  inst->webview.eval(activationAnswer(inst->licenseUi, pasted));
+  answerPage(inst, activationAnswer(inst->licenseUi, pasted));
 #else
   (void) inst;
   (void) pasted;

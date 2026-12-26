@@ -39,6 +39,8 @@ static const sonore::PluginDescriptor kDesc = describe();
 #define SONORE_BUILD_VST3
 #include <sonore/clap_wrapper.h>
 #include <sonore/vst3_wrapper.h>
+#include <sonore/lv2_wrapper.h>
+#include <sonore/lv2_ui.h>
 #include <sonore/gfx/preset_bar.h>
 
 using namespace sonore;
@@ -64,6 +66,20 @@ static std::string askAgainThenAnswer(const std::string&) {
   again.kind = BridgeMessage::Kind::ChooseFile;
   again.purpose = "sample";
   if (++g_dialogs == 1) clapwrap::chooseFileForPage(clapwrap::self(g_clap), again);
+  return "/a/kick.wav";
+}
+#if defined(SONORE_LV2_UI) // where the headers its window needs are
+static lv2ui::page::UiInstance* g_lv2 = nullptr;
+static std::string askLv2AgainThenClose(const std::string&) {
+  BridgeMessage again;
+  again.kind = BridgeMessage::Kind::ChooseFile;
+  if (++g_dialogs == 1) lv2ui::page::chooseFileForPage(g_lv2, again);
+  lv2ui::page::cleanup(g_lv2);
+  return "/a/kick.wav";
+}
+#endif
+static std::string hideThenAnswer(const std::string&) {
+  clapwrap::self(g_clap)->guiHiddenAtMs = 1;
   return "/a/kick.wav";
 }
 static std::string removeThenAnswer(const std::string&) {
@@ -105,6 +121,14 @@ int main() {
   clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
   check(g_dialogs == 2 && g_loaded == 2, "...and another once it has closed");
   g_loaded = 0;
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  FileDialog::standIn() = hideThenAnswer;
+  clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
+  check(clapwrap::self(g_clap)->pageOwed == fileAnswerScript("sample", "/a/kick.wav") && g_loaded == 1,
+        "CLAP: hidden while the dialog is up, the page's answer is kept for it");
+  clapwrap::self(g_clap)->guiHiddenAtMs = 0;
+  g_loaded = 0;
+#endif
   FileDialog::standIn() = removeThenAnswer;
   clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
   count("CLAP", true);
@@ -132,6 +156,15 @@ int main() {
   count("VST3", true);
   classes->lpVtbl->release(classes);
   FileDialog::standIn() = nullptr;
+
+#if defined(SONORE_LV2_UI)
+  g_lv2 = new lv2ui::page::UiInstance;
+  g_dialogs = 0;
+  FileDialog::standIn() = askLv2AgainThenClose;
+  lv2ui::page::chooseFileForPage(g_lv2, ask); // deletes it
+  check(g_dialogs == 1, "LV2: asked again while the dialog is up there is one, and its interface may be closed under it");
+  FileDialog::standIn() = nullptr;
+#endif
 
   // The native editor's preset bar asks too. What it did next read the bar.
   for (int saving = 0; saving < 2; ++saving) {
