@@ -35,6 +35,8 @@ static constexpr size_t kDebugRoom = 1;
 #include <thread>
 #include <vector>
 
+#include "colliding_names.h"
+
 #if defined(_WIN32)
 #include <psapi.h>
 #if defined(_MSC_VER)
@@ -641,6 +643,23 @@ static void limits() {
     }
     std::printf("  ---- 150,000 names in one scope: %.2f s at most ----\n", longest);
     check(good == 4, "150,000 variables, functions or parameters in one scope are each found again");
+
+    // And names chosen to share a bucket of MSVC's std::hash, which ran for 45
+    // seconds against a limit of one: as variables, and as an object's keys.
+    std::string code, keys = "var o = {";
+    for (const std::string& name : collidingNames64()) {
+      code += "var " + name + ";";
+      keys += name + ":1,";
+    }
+    keys += "last:2};";
+    for (const std::string* script : {&code, &keys}) {
+      JavascriptEngine engine;
+      const auto began = std::chrono::steady_clock::now();
+      const JavascriptEngine::Result r = engine.execute(*script);
+      const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+      std::printf("  ---- 65,536 names with one hash: %.2f s ----\n", took);
+      check(r.wasOk() && took < 5.0, "names with one hash between them are kept apart as fast as any others");
+    }
     check(longest < 8.0, "...without comparing each with every other, which took 40 s and more");
     JavascriptEngine js;
     JavascriptEngine::Result r;

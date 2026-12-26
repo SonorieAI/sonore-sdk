@@ -148,6 +148,54 @@ class JsVar;
 namespace detail {
 namespace js {
 
+/** A name's hash, with a number in it no script can know. The standard
+ *  library's is fixed, and MSVC's is FNV-1a: a script can choose names that
+ *  all fall into one bucket, and declaring 40,000 of them ran for 2.5 seconds
+ *  against a limit of one, as looking a name up is not a step it is told of. */
+struct NameHash {
+  uint64_t seed = processSeed();
+
+  size_t operator()(const std::string& s) const {
+    const char* p = s.data();
+    size_t n = s.size();
+    uint64_t h = seed ^ (uint64_t) n;
+    for (; n > 8; p += 8, n -= 8) h = mixed(h ^ load<uint64_t>(p));
+    // The last eight or fewer, without a call to copy them: this runs for
+    // every name a script reads.
+    uint64_t last = 0;
+    if (n >= 4) last = ((uint64_t) load<uint32_t>(p) << 32) | load<uint32_t>(p + n - 4);
+    else if (n) last = ((uint64_t) (uint8_t) p[0] << 16) | ((uint64_t) (uint8_t) p[n / 2] << 8) | (uint8_t) p[n - 1];
+    return (size_t) mixed(h ^ last);
+  }
+
+private:
+  static uint64_t processSeed() {
+    static const uint64_t seed = [] {
+      try {
+        std::random_device device;
+        return ((uint64_t) device() << 32) ^ device();
+      } catch (...) {
+        return (uint64_t) 0x9E3779B97F4A7C15ull; // no randomness here: a hash, and no more
+      }
+    }();
+    return seed;
+  }
+  template <typename Word>
+  static Word load(const char* p) {
+    Word word;
+    std::memcpy(&word, p, sizeof(word));
+    return word;
+  }
+  static uint64_t mixed(uint64_t h) {
+    h *= 0xFF51AFD7ED558CCDull;
+    h = (h ^ (h >> 32)) * 0xC4CEB9FE1A85EC53ull;
+    return h ^ (h >> 32);
+  }
+};
+template <typename Value>
+using NameMap = std::unordered_map<std::string, Value, NameHash>;
+using NameSet = std::unordered_set<std::string, NameHash>;
+
 class Interp;
 class ArrayObject;
 class FunctionObject;
@@ -516,7 +564,7 @@ private:
   std::vector<Property> props_;
   // Built once an object has more than a handful of properties; below that a
   // linear scan is faster than hashing.
-  std::unique_ptr<std::unordered_map<std::string, uint32_t>> index_;
+  std::unique_ptr<detail::js::NameMap<uint32_t>> index_;
   std::shared_ptr<DynamicObject> proto_;
   bool explicitProto_ = false; // false: the default for the kind (Object, Array, Function)
   JsVar::Kind cellKind_ = JsVar::Kind::Object;
@@ -1511,11 +1559,11 @@ public:
 private:
   static constexpr size_t kUnindexed = 16;
   void reindex() {
-    index_.reset(new std::unordered_map<std::string, uint32_t>());
+    index_.reset(new NameMap<uint32_t>());
     index_->reserve(vars.size() * 2);
     for (size_t i = 0; i < vars.size(); ++i) index_->emplace(vars[i].name, (uint32_t) i);
   }
-  std::unique_ptr<std::unordered_map<std::string, uint32_t>> index_;
+  std::unique_ptr<NameMap<uint32_t>> index_;
 };
 
 inline void FunctionObject::gcVisit(std::vector<const GcNode*>& out) const {
@@ -2187,7 +2235,7 @@ private:
   size_t at_ = 0;
   std::vector<Context> ctx_;
   /** The `var`s of each function being read that has many: see addVar(). */
-  std::unordered_map<const std::vector<std::string>*, std::unordered_set<std::string>> varsSeen_;
+  std::unordered_map<const std::vector<std::string>*, NameSet> varsSeen_;
   int closures_ = 0;
 
   void setTokens(const std::vector<Token>& tokens) {
@@ -2290,7 +2338,7 @@ private:
     }
     // Many of them: a list searched for each is a script that takes a minute
     // to read (Scope::add).
-    std::unordered_set<std::string>& seen = varsSeen_[names];
+    NameSet& seen = varsSeen_[names];
     if (seen.empty()) seen.insert(names->begin(), names->end());
     if (seen.insert(name).second) names->push_back(name);
   }
@@ -3878,7 +3926,7 @@ public:
     std::vector<std::string> own = o->keysInOrder(true);
     keys.insert(keys.end(), own.begin(), own.end());
     const DynamicObject* p = protoOf(o);
-    std::unordered_set<std::string> seen;
+    NameSet seen;
     bool seenFilled = false;
     for (int guard = 0; p && guard < 100000; ++guard, p = protoOf(p)) {
       bool any = false;
@@ -7459,7 +7507,7 @@ inline void DynamicObject::rebuildIndex() {
     index_.reset();
     return;
   }
-  if (!index_) index_.reset(new std::unordered_map<std::string, uint32_t>());
+  if (!index_) index_.reset(new detail::js::NameMap<uint32_t>());
   index_->clear();
   index_->reserve(props_.size());
   for (size_t i = 0; i < props_.size(); ++i) (*index_)[props_[i].key] = (uint32_t) i;

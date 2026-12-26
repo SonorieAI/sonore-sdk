@@ -3167,7 +3167,7 @@ private:
     mutable size_t styleWork_ = 0;
     mutable size_t readBytes_ = 0;
     mutable size_t measuredBytes_ = 0;
-    std::unordered_map<std::string, int> ids_;
+    std::map<std::string, int> ids_; // not hashed: 200,000 ids can be chosen to collide
     std::vector<int> active_;
     size_t rendered_ = 0, points_ = 0;
     mutable bool exhausted_ = false; // set by the style budget too, from the const style lookups

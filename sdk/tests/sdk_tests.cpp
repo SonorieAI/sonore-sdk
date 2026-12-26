@@ -34,6 +34,7 @@
 #include <unistd.h>
 #endif
 
+#include "colliding_names.h"
 #include "ogg_craft.h"
 #include "temp_path.h"
 #include <sonore/dsp.h>
@@ -4144,6 +4145,31 @@ static void testStateToPage() {
     const bool ok = bag.deserialise(blob.data(), blob.size() - 3); // cut short
     check(!ok && bag.size() == 1 && bag.getString("previous", "") == "kept",
           "a truncated blob is refused and leaves the bag exactly as it was");
+  }
+
+  // Names chosen so that no hash of them helps: 9 MB of them, which a preset
+  // may hold, took four seconds to open, and twice as many four times that.
+  {
+    const std::vector<std::string> names = collidingNames32();
+    std::vector<uint8_t> blob;
+    const auto u32 = [&blob](size_t v) {
+      for (int i = 0; i < 4; ++i) blob.push_back((uint8_t) (v >> (8 * i)));
+    };
+    u32(names.size());
+    for (const std::string& name : names) {
+      u32(name.size());
+      blob.insert(blob.end(), name.begin(), name.end());
+      u32(1);
+      blob.push_back('7');
+    }
+    const auto began = std::chrono::steady_clock::now();
+    sonore::StateBag bag;
+    const bool ok = bag.deserialise(blob.data(), blob.size());
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    char line[160];
+    std::snprintf(line, sizeof(line), "65,536 names with one hash between them open in %.2f s", seconds);
+    check(ok && bag.size() == names.size() && bag.getInt(names.back().c_str(), 0) == 7 &&
+              bag.getInt("not one of them", 3) == 3 && seconds < 2.0, line);
   }
 }
 
@@ -23914,6 +23940,17 @@ static void testGfxSvgDocuments() {
     check(d.numShapes() > 0 && d.numShapes() < 1000 && !d.error().empty(), msg);
   }
   {
+    // Ids chosen to share a bucket of MSVC's std::hash: 16 seconds.
+    std::string doc = "<svg viewBox=\"0 0 10 10\">";
+    for (const std::string& name : collidingNames64()) doc += "<g id=\"" + name + "\"/>";
+    doc += "<rect width=\"5\" height=\"5\"/></svg>";
+    const auto began = std::chrono::steady_clock::now();
+    const Drawable d = Drawable::parse(doc);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    std::snprintf(msg, sizeof(msg), "65,536 ids with one hash between them are read in %.2f s", seconds);
+    check(d.numShapes() == 1 && seconds < 5.0, msg);
+  }
+  {
     // Each clipped group is measured before it is drawn, with all it holds:
     // fifty in one another, used 2,000 times, was 70 seconds.
     std::string doc = "<svg viewBox=\"0 0 10 10\"><defs><clipPath id=\"c\" clipPathUnits=\"objectBoundingBox\">"
@@ -29004,6 +29041,15 @@ static void testZip() {
     // this is the shape of every interrupted download.
     check(!broken.openFromMemory(raw.data(), raw.size() / 2),
           "a truncated download is refused");
+
+    // Its first two entries whole and the third not: none of them is listed.
+    std::vector<uint8_t> cut = raw;
+    size_t third = cut.size();
+    for (size_t at = 0, met = 0; at + 4 <= cut.size() && met < 3; ++at)
+      if (std::memcmp(&cut[at], "PK\1\2", 4) == 0 && ++met == 3) third = at;
+    if (third < cut.size()) cut[third] = 'X';
+    check(third < cut.size() && !broken.openFromMemory(cut.data(), cut.size()) && broken.numEntries() == 0,
+          "a directory damaged part of the way lists nothing, not what came before the damage");
 
     // A CRC deliberately corrupted. The bytes still inflate; they are just not
     // the bytes that went in -- which is precisely what a checksum is for, and

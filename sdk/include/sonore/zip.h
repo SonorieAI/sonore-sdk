@@ -140,6 +140,7 @@ public:
     // ── Walk the central directory ──
     size_t at = (size_t) directoryOffset + shift;
     const size_t directoryEnd = at + directorySize;
+    std::vector<ZipEntry> entries; // kept once all of them are read: a failed open lists none
     for (uint16_t i = 0; i < entriesOnDisk; ++i) {
       if (at + kCentralHeaderSize > directoryEnd) return false;
       if (read32(data, size, at) != 0x02014b50u) return false;
@@ -166,11 +167,12 @@ public:
       (void) flags;
 
       entry.isDirectory = !entry.name.empty() && entry.name.back() == '/';
-      entries_.push_back(std::move(entry));
+      entries.push_back(std::move(entry));
 
       at = nameAt + nameLength + extraLength + commentLength;
     }
 
+    entries_.swap(entries);
     data_ = data;
     size_ = size;
     return true;

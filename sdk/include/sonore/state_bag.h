@@ -19,7 +19,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -39,7 +41,7 @@ public:
   /** Remove every key. */
   void clear() {
     entries_.clear();
-    slots_.clear();
+    where_.clear();
   }
   /** How many keys the bag holds. */
   size_t size() const { return entries_.size(); }
@@ -154,7 +156,7 @@ public:
     entry.key = key;
     entry.value.assign(data, data + size);
     entries_.push_back(std::move(entry));
-    index(entries_, slots_);
+    index(entries_, where_);
   }
 
   /** Store an integer, as decimal text. */
@@ -285,10 +287,10 @@ public:
       parsed.push_back(std::move(entry));
     }
     takeMarks(parsed);
-    std::vector<uint32_t> slots;
-    index(parsed, slots);
+    Index where;
+    index(parsed, where);
     entries_.swap(parsed);
-    slots_.swap(slots);
+    where_.swap(where);
     if (consumed) *consumed = pos;
     return true;
   }
@@ -326,53 +328,32 @@ private:
   Entry* find(const char* key) { return const_cast<Entry*>(findConst(key)); }
   const Entry* findConst(const char* key) const {
     if (!key) return nullptr;
-    if (slots_.empty()) {
+    if (where_.empty()) {
       for (const Entry& entry : entries_)
         if (entry.key == key) return &entry;
       return nullptr;
     }
-    const uint32_t at = slots_[slotOf(entries_, slots_, key, std::strlen(key))];
-    return at ? &entries_[at - 1] : nullptr;
+    const auto found = where_.find(key);
+    return found == where_.end() ? nullptr : &entries_[found->second];
   }
 
   // Where each key is, once there are enough of them for looking at every one
-  // to be slow: 70000 took eight seconds to write. Open addressing over a
-  // power of two, at most half full; a slot is an entry's index + 1, or 0.
-  // Kept as the bag is written, not made by the first read, so that reading a
-  // bag stays something two threads may do at once.
+  // to be slow: 70000 took eight seconds to write. In order rather than
+  // hashed: a blob may come from anywhere, and the names in it can be chosen
+  // to fall into one slot of any hash its author can read. 100,000 such, in a
+  // 1.5 MB preset, took six seconds to open. Kept as the bag is written, not
+  // made by the first read, so that reading a bag stays something two threads
+  // may do at once.
+  using Index = std::map<std::string, uint32_t, std::less<>>;
   static constexpr size_t kFewEntries = 32;
 
-  /** The slot `key` is in, or the empty one where it would go. */
-  static size_t slotOf(const std::vector<Entry>& entries, const std::vector<uint32_t>& slots,
-                       const char* key, size_t length) {
-    uint32_t hash = 2166136261u; // FNV-1a
-    for (size_t i = 0; i < length; ++i) hash = (hash ^ (uint8_t) key[i]) * 16777619u;
-    const size_t mask = slots.size() - 1;
-    size_t slot = (hash ^ (hash >> 15)) & mask;
-    while (slots[slot]) {
-      const std::string& there = entries[slots[slot] - 1].key;
-      if (there.size() == length && std::memcmp(there.data(), key, length) == 0) break;
-      slot = (slot + 1) & mask;
-    }
-    return slot;
-  }
-
-  /** Bring `slots` up to date after an entry was added at the end, or make it
+  /** Bring `where` up to date after an entry was added at the end, or make it
    *  whole. Of two entries with one key, which only a blob can have, the
    *  first is the one found. */
-  static void index(const std::vector<Entry>& entries, std::vector<uint32_t>& slots) {
+  static void index(const std::vector<Entry>& entries, Index& where) {
     if (entries.size() <= kFewEntries) return;
-    size_t from = entries.size() - 1;
-    if (slots.size() < entries.size() * 2) {
-      size_t size = 128;
-      while (size < entries.size() * 2) size *= 2;
-      slots.assign(size * 2, 0);
-      from = 0;
-    }
-    for (size_t i = from; i < entries.size(); ++i) {
-      const size_t slot = slotOf(entries, slots, entries[i].key.data(), entries[i].key.size());
-      if (!slots[slot]) slots[slot] = (uint32_t) (i + 1);
-    }
+    for (size_t i = where.empty() ? 0 : entries.size() - 1; i < entries.size(); ++i)
+      where.emplace(entries[i].key, (uint32_t) i);
   }
 
   static void writeU32(std::vector<uint8_t>& out, uint32_t v) {
@@ -422,7 +403,7 @@ private:
   }
 
   std::vector<Entry> entries_;
-  std::vector<uint32_t> slots_; // see index(); empty while entries_ is short
+  Index where_; // see index(); empty while entries_ is short
 };
 
 } // namespace sonore

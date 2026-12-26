@@ -530,6 +530,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Names chosen to collide cannot hold a plugin up. A saved state, an SVG and a script keep the names they are given where a file's author could make every one land in the same place: 65,536 of them took a session 4 seconds to open, an SVG 16, and a script 45 against a time limit of one. `StateBag` and SVG ids are kept in order now, and the script engine's hash has a number in it that changes with every start.
+- `ZipFile`: an archive whose directory is damaged part of the way lists no entries after `openFromMemory()` returned false, as documented. It listed those before the damage.
 - An SVG with clipped or masked groups inside each other cannot hold an editor up: each group was measured with all it holds, uncounted, and a 110 KB file of fifty in one another took 70 seconds to open. Measuring has a limit now, as drawing has.
 - A variable font cannot make its letters take for ever: what one glyph's deltas may cost is bounded, as its points and parts are. 10,000 points with 4,095 sets of deltas fit in 25 KB, and a hundred letters of them took 14 seconds to measure. Real fonts are drawn as they were.
 - Text with hundreds of thousands of marks on one letter is laid out at once where the font places them: each added up the widths of all the glyphs back to its letter. 300,000 took 19 seconds and take 0.1.
