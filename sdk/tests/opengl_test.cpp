@@ -177,6 +177,19 @@ static void mathsTests() {
   Q::slerp(Q(), q90, 1.0f / 3.0f).toAngleAxis(&angle, &axis);
   check(approx(angle, pi / 6.0f, 1.0e-4f) && approxV(axis, V::zAxis()),
         "a third of the way to 90 degrees is 30 degrees about the same axis");
+  {
+    float worstAngle = 0.0f, worstLength = 0.0f;
+    for (const float turn : {1.0e-5f, 3.0e-4f, 2.0e-3f, 0.02f, 1.0f, 3.1f, 6.0f}) {
+      Q::fromAngle(turn, V(1, 2, 3)).toAngleAxis(&angle, &axis);
+      worstAngle = (std::max)(worstAngle, std::fabs(angle / turn - 1.0f));
+      worstLength = (std::max)(worstLength, std::fabs(axis.length() - 1.0f));
+    }
+    std::printf("       angle at most %.2g out, axis length %.2g, from 0.00001 to 6 radians\n", worstAngle,
+                worstLength);
+    check(worstAngle < 1.0e-5f && worstLength < 1.0e-5f, "a small rotation comes back as itself, about a unit axis");
+    Q().toAngleAxis(&angle, &axis);
+    check(angle == 0.0f && approxV(axis, V::zAxis()), "and no rotation as none");
+  }
 
   Draggable3DOrientation ball;
   ball.setViewport(Rect(0, 0, 200, 200));

@@ -531,6 +531,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `LAMEEncoderAudioFormat::write` over an earlier export: a disk with no room for the new one cost the user the old one too. It is as it was, as with every other export.
+- `Quaternion::toAngleAxis`: a rotation of less than about half a thousandth of a radian came back as none, and a little above that both the angle and the length of the axis were percents out.
 - `ColourSelector`: swatches given before it had a size, as in an editor's constructor, took a row each at the first layout and left the square no height. The alpha slider no longer moves the hue or the saturation, and Shift with an arrow key steps a channel by one; it did nothing.
 - `MenuBarComponent`: a click outside a menu opened with Alt or F10 gives the keyboard back; the bar went on swallowing what was typed. `setModel` tells the old model it is idle, and a model destroyed while the bar has the keyboard gives it back.
 - Menu letters, type-ahead in menus and in `FileListComponent` work with letters that are not ASCII. "&&" in a menu's name is no longer taken for its letter.

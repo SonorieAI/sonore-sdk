@@ -79,7 +79,9 @@
 #endif
 #else
 #include <climits>
+#include <csignal>
 #include <cstdlib>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -249,6 +251,15 @@ int fakeLame(const std::vector<std::string>& args) {
     return 0;
   }
   if (mode == "echo" || mode == "empty") return 0;
+#if !defined(_WIN32)
+  if (mode == "large") { // more than the program that ran it may write
+    struct rlimit all {};
+    getrlimit(RLIMIT_FSIZE, &all);
+    all.rlim_cur = all.rlim_max;
+    setrlimit(RLIMIT_FSIZE, &all);
+    return writeBytes(args.back(), std::vector<uint8_t>(3u << 20, 0x55)) ? 0 : 5;
+  }
+#endif
   // "copy": lame's last two arguments are the input and the output.
   if (args.size() < 3) return 2;
   const std::vector<uint8_t> in = readBytes(args[args.size() - 2]);
@@ -897,6 +908,25 @@ void testLame() {
     std::filesystem::create_directories(std::filesystem::u8path(dest).parent_path());
     check(lame.write(dest.c_str(), sine.data(), 22050, 2, kRate) && readBytes(dest) == mp3,
           "write(): to a UTF-8 path with spaces, the encoder's output verbatim");
+#if !defined(_WIN32)
+    // A disk with no room for the new one, as a limit on how large a file may be.
+    setEnv("SONORE_AUDIO_IO_FAKE_LAME", "large");
+    const std::string fresh = sonoretest::tempPath("lame-no-room.mp3");
+    std::remove(fresh.c_str());
+    struct rlimit before {};
+    getrlimit(RLIMIT_FSIZE, &before);
+    struct rlimit little = before;
+    little.rlim_cur = 1u << 20;
+    auto* const signalBefore = std::signal(SIGXFSZ, SIG_IGN);
+    setrlimit(RLIMIT_FSIZE, &little);
+    const bool over = lame.write(dest.c_str(), sine.data(), 22050, 2, kRate);
+    const bool anew = lame.write(fresh.c_str(), sine.data(), 22050, 2, kRate);
+    setrlimit(RLIMIT_FSIZE, &before);
+    std::signal(SIGXFSZ, signalBefore);
+    check(!over && lame.lastError() == "the destination could not be written" && readBytes(dest) == mp3,
+          "write(): with no room on the disk, the last export is still there");
+    check(!anew && readBytes(fresh).empty(), "and a new one is not left half-written");
+#endif
   }
   {
     setEnv("SONORE_AUDIO_IO_FAKE_LAME", "fail");
