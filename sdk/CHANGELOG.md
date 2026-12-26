@@ -530,6 +530,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Text with hundreds of thousands of marks on one letter is laid out at once where the font places them: each added up the widths of all the glyphs back to its letter. 300,000 took 19 seconds and take 0.1.
 - Text with thousands of accents, vowel signs or other marks on one letter is laid out at once. Each mark looked through all the others for the letter it sits on, and 60 KB of them, which the name of a downloaded preset may hold, froze an editor for a quarter of a minute. No glyph has moved: compared over 305 fonts.
 - The time limit of a `JavascriptEngine`, and its `stop()`, hold for a script that declares very many names. Each was compared with all those before it, which neither the limit nor `stop()` saw: one megabyte of `let`s, functions or parameters froze the host for most of a minute under a limit of one second.
 - A MIDI file with very many notes begun on one key before the first of them ends opens at once. `MidiSequence::updateMatchedPairs()` moved all the waiting ones up for each that ended, and 10 MB of them took over a minute.

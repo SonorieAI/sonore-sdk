@@ -3852,6 +3852,7 @@ public:
     if (kind_ != ShaperKind::Hangul && !syllabic()) zeroMarks(adjust);
     // Forward for left-to-right text, backward for right-to-left, as
     // HarfBuzz walks them.
+    sumAdvances();
     if (!rtl_)
       for (size_t i = 0; i < pos_.size(); ++i) propagate(i, 64);
     else
@@ -6051,32 +6052,21 @@ private:
     }
     // A mark takes its parent's x only: its y was settled when it attached.
     pos_[i].xOffset += pos_[(size_t) j].xOffset;
-    const size_t p = (size_t) j;
-    if (p < i) {
-      if (!rtl_) {
-        for (size_t k = p; k < i; ++k) {
-          pos_[i].xOffset -= pos_[k].xAdvance;
-          pos_[i].yOffset -= pos_[k].yAdvance;
-        }
-      } else {
-        for (size_t k = p + 1; k <= i; ++k) {
-          pos_[i].xOffset += pos_[k].xAdvance;
-          pos_[i].yOffset += pos_[k].yAdvance;
-        }
-      }
-    } else {
-      if (!rtl_) {
-        for (size_t k = i; k < p; ++k) {
-          pos_[i].xOffset += pos_[k].xAdvance;
-          pos_[i].yOffset += pos_[k].yAdvance;
-        }
-      } else {
-        for (size_t k = i + 1; k <= p; ++k) {
-          pos_[i].xOffset -= pos_[k].xAdvance;
-          pos_[i].yOffset -= pos_[k].yAdvance;
-        }
-      }
-    }
+    // And the advances between the two, taken back: the pen has moved by them.
+    const size_t p = (size_t) j, one = rtl_ ? 1 : 0;
+    const Advance &from = advances_[(std::min)(p, i) + one], &to = advances_[(std::max)(p, i) + one];
+    const int64_t sign = (p < i) == rtl_ ? 1 : -1;
+    pos_[i].xOffset = (int32_t) (pos_[i].xOffset + sign * (to.x - from.x));
+    pos_[i].yOffset = (int32_t) (pos_[i].yOffset + sign * (to.y - from.y));
+  }
+
+  /** The advances of all the glyphs before each, for propagate(). Added up
+   *  again by every mark back to its letter, the marks of one letter cost the
+   *  square of their number. */
+  void sumAdvances() {
+    advances_.assign(pos_.size() + 1, Advance{});
+    for (size_t i = 0; i < pos_.size(); ++i)
+      advances_[i + 1] = {advances_[i].x + pos_[i].xAdvance, advances_[i].y + pos_[i].yAdvance};
   }
 
   static uint32_t indicFeatureMask(int k) {
@@ -7109,6 +7099,10 @@ private:
     size_t until = 0, found = (size_t) -1;
   };
   mutable LastBase lastBase_; // see baseBefore()
+  struct Advance {
+    int64_t x = 0, y = 0;
+  };
+  std::vector<Advance> advances_; // see sumAdvances()
   std::vector<Item> items_;
   std::vector<Pos> pos_;
 };

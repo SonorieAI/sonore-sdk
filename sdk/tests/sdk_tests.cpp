@@ -17642,21 +17642,22 @@ static void testGfxBidiAndShaping() {
     check(runs >= 14 && wrong == 0, msg);
   }
 
-  // -- A letter with 50,000 marks --
+  // -- A letter with 300,000 marks --
   //
   // Each looked back through all the ones before it for the letter they sit
-  // on, and through all the ones after it for a selector: 24 seconds, for text
-  // that may be the name of a preset.
+  // on, and through all the ones after it for a selector: 24 seconds for
+  // 50,000, in text that may be the name of a preset. Then each added up the
+  // widths back to that letter: 19 seconds for 300,000.
   {
-    std::vector<uint32_t> text(50001, 0x064E); // fathas
+    std::vector<uint32_t> text(300001, 0x064E); // fathas
     text[0] = 0x0628;                          // on a beh
     const auto began = std::chrono::steady_clock::now();
     const std::vector<ShapedGlyph> run = shapeRun(*face, text.data(), text.size(), true);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     size_t placed = 0;
     for (const ShapedGlyph& g : run) placed += g.xOffset == 250 && g.yOffset == 100;
-    std::snprintf(msg, sizeof(msg), "a letter with 50,000 marks takes %.2f s, and each sits on it", seconds);
-    check(run.size() == text.size() && placed == text.size() - 1 && seconds < 10.0, msg);
+    std::snprintf(msg, sizeof(msg), "a letter with 300,000 marks takes %.2f s, and each sits on it", seconds);
+    check(run.size() == text.size() && placed == text.size() - 1 && seconds < 5.0, msg);
   }
 
   // -- A font made to take for ever --
