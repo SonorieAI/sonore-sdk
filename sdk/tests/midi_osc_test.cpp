@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <thread>
@@ -1267,6 +1268,130 @@ static void mpeKeyboard() {
   root.removeChild(&kb);
 }
 
+// The keyboard and the plugin it plays read one stream of MIDI. Every message
+// the keyboard sends goes into a decoder set up as the wrappers' is, and what
+// that one hears is held against what the keyboard draws.
+static void mpeKeyboardAgrees() {
+  std::printf("\n[MPE keyboard: what is drawn is what is heard]\n");
+  using namespace sonore::gfx;
+  char msg[220];
+  MpeDecoder dsp;
+  float heard[16][128] = {};
+  auto feed = [&](const MidiMessage& m) {
+    MidiBuffer in;
+    in.addEvent(m, 0);
+    NoteExpressionBuffer out;
+    dsp.process(in, out);
+    for (const auto& e : out)
+      if (e.expression == kExprTuning && e.channel >= 0 && e.key >= 0) heard[e.channel][e.key] = e.value;
+  };
+  const auto at = [](float x, float y) {
+    MouseEvent e;
+    e.position = {x, y};
+    return e;
+  };
+
+  auto kb = std::make_unique<MPEKeyboardComponent>();
+  kb->setRange(60, 72);
+  kb->setBounds({0.0f, 0.0f, 280.0f, 100.0f});
+  int messages = 0, ons = 0, offs = 0, channel = -1;
+  kb->onMpeMessage = [&](const MidiMessage& m) {
+    ++messages;
+    if (m.isNoteOn()) ++ons, channel = m.getChannel() - 1;
+    if (m.isNoteOff()) ++offs;
+    feed(m);
+  };
+  kb->setPitchBendRange(24.5f);
+  kb->mouseDown(at(17.5f, 90.0f)); // C
+  kb->mouseDrag(at(87.5f, 90.0f)); // to E, four semitones up
+  std::snprintf(msg, sizeof(msg), "a slide of four semitones is heard as %.2f by a plugin told nothing else",
+                channel >= 0 ? heard[channel][60] : 0.0f);
+  check(channel >= 0 && std::fabs(heard[channel][60] - 4.0f) < 0.01f, msg);
+  check(dsp.lowerZone().active && std::fabs(dsp.pitchBendRange() - 24.5f) < 0.001f,
+        "the zone and a range of 24.5 were announced");
+  kb->allNotesOff();
+  check(offs == 1 && kb->numNotes() == 0, "allNotesOff() ends the note the mouse holds");
+  kb->mouseUp(at(87.5f, 90.0f));
+  check(offs == 1, "and the button coming up does not end it again");
+  messages = 0;
+  kb->mouseDown(at(17.5f, 90.0f));
+  check(messages == 4, "the second note announces nothing");
+  kb->mouseUp(at(17.5f, 90.0f));
+
+  // An ordinary keyboard: no zone, a chord on channel 1 and its wheel.
+  MPEKeyboardComponent plain;
+  plain.setRange(48, 84);
+  plain.setBounds({0.0f, 0.0f, 700.0f, 100.0f});
+  auto both = [&](const MidiMessage& m) {
+    feed(m);
+    plain.processMidiMessage(m);
+  };
+  dsp = MpeDecoder();
+  both(MidiMessage::noteOn(0, 60, 100));
+  both(MidiMessage::pitchBend(0, 16383));
+  const auto* n = plain.findNote(0, 60);
+  std::snprintf(msg, sizeof(msg), "a plain wheel all the way up: drawn %.2f, heard %.2f", n ? plain.pitchOf(*n) - 60.0f : -1.0f,
+                heard[0][60]);
+  check(n && std::fabs(plain.pitchOf(*n) - 60.0f - heard[0][60]) < 0.01f && std::fabs(heard[0][60] - 2.0f) < 0.01f, msg);
+  both(MidiMessage::controlChange(0, 121, 0));
+  n = plain.findNote(0, 60);
+  check(n && n->bend == 0.0f && heard[0][60] == 0.0f, "Reset All Controllers lets it go in both");
+  both(MidiMessage::noteOn(0, 64, 100));
+  n = plain.findNote(0, 64);
+  check(n && n->bend == 0.0f, "and the next note starts straight");
+
+  // The same chord with a zone up, whose master is the channel it plays on.
+  both(MidiMessage::controlChange(0, 101, 0));
+  both(MidiMessage::controlChange(0, 100, 6));
+  both(MidiMessage::controlChange(0, 6, 7));
+  both(MidiMessage::pitchBend(0, 16383));
+  n = plain.findNote(0, 60);
+  std::snprintf(msg, sizeof(msg), "a note on the zone's master channel follows its wheel: drawn %.2f, heard %.2f",
+                n ? plain.pitchOf(*n) - 60.0f : -1.0f, heard[0][60]);
+  check(n && std::fabs(plain.pitchOf(*n) - 62.0f) < 0.01f && std::fabs(heard[0][60] - 2.0f) < 0.01f, msg);
+
+  // Two zones asking for more than there is: the last has its way.
+  both(MidiMessage::controlChange(15, 101, 0));
+  both(MidiMessage::controlChange(15, 100, 6));
+  both(MidiMessage::controlChange(15, 6, 10));
+  check(dsp.upperZone().numMemberChannels == 10 && dsp.lowerZone().numMemberChannels == 4,
+        "an upper zone of ten leaves the lower one four");
+  both(MidiMessage::controlChange(0, 6, 15));
+  check(dsp.lowerZone().numMemberChannels == 15 && !dsp.upperZone().active, "a lower zone of fifteen leaves no upper one");
+
+  // Every callback may delete the keyboard it came from.
+  for (int nth = 0; nth < 16; ++nth) {
+    auto* doomed = new MPEKeyboardComponent;
+    bool alive = true;
+    int seen = 0;
+    doomed->setBounds({0.0f, 0.0f, 280.0f, 100.0f});
+    doomed->onMpeMessage = [&](const MidiMessage&) {
+      if (seen++ != nth) return;
+      alive = false;
+      delete doomed;
+    };
+    if (alive) doomed->mouseDown(at(17.5f, 90.0f));
+    if (alive) doomed->mouseDrag(at(60.0f, 40.0f));
+    if (alive) doomed->mouseExit(at(60.0f, 40.0f));
+    if (alive) delete doomed;
+  }
+  for (int how = 0; how < 3; ++how) {
+    auto* doomed = new MidiKeyboard;
+    bool alive = true;
+    doomed->setBounds({0.0f, 0.0f, 700.0f, 100.0f});
+    doomed->onNoteOff = [&](int) {
+      alive = false;
+      delete doomed;
+    };
+    doomed->mouseDown(at(17.5f, 90.0f));
+    if (how == 0) doomed->mouseDrag(at(300.0f, 90.0f));
+    if (how == 1) doomed->mouseExit(at(300.0f, 90.0f));
+    if (how == 2) doomed->allNotesOff();
+    if (alive) delete doomed;
+    check(!alive, "a keyboard deleted by its own note-off");
+  }
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("midi_osc_test\n");
@@ -1279,6 +1404,7 @@ int main() {
   oscColour();
   oscBundleDepth();
   mpeKeyboard();
+  mpeKeyboardAgrees();
   std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
   std::printf("%s\n", g_failures == 0 ? "MIDI-OSC TESTS PASSED" : "MIDI-OSC TESTS FAILED");
   return g_failures == 0 ? 0 : 1;

@@ -540,6 +540,10 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- The on-screen MPE keyboard (`MPEKeyboardComponent`) is heard as it is played. It sent bends at MPE's 48 semitones without ever announcing its zone, so a plugin read them as an ordinary keyboard's 2 and a slide of four semitones came out as a sixth of one. It announces the zone and the bend range before its first note, unless a controller has configured the zone already. The other way round, an ordinary keyboard's pitch wheel was drawn four octaves wide (`setLegacyBendRange()` if the plugin has its own range), and Reset All Controllers left the next notes drawn bent.
+- `allNotesOff()` on the MPE keyboard ends the note the mouse is holding, which went on sounding. Both on-screen keyboards may be deleted from their own note callbacks.
+- `MpeDecoder`: notes played on a zone's master channel follow its pitch wheel and pressure, which reached every channel but their own. Two zones that ask for more channels than there are share them, the last one configured having what it asked for; both kept their claim. New: `bendRangeFor(channel)`.
+- Android: the standalone app reopens its audio after any error that ends the stream, not only a disconnected route; after the others it stayed silent.
 - Linux: the standalone app offers every sound card, by its own name, to play through and to record from. It offered the first two by number, so an interface that came third, behind the graphics card's HDMI and the one on the board, could not be chosen. `AlsaOutput::listDevices()` and `AlsaInput::listDevices()` keep their first six names, so a number saved or typed means what it did.
 - ASIO, an interface with one input is heard, on both sides. `AsioOutput` took one input for none, so an effect in the standalone app played silence through a guitar interface.
 - ASIO, an interface that was switched off or unplugged plays again when it is back. The standalone app asked its driver once, while it was off, and stayed silent until somebody picked it again.

@@ -167,10 +167,12 @@ private:
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
   }
 
-  /** On AAudio's own thread, where the stream may not be closed: recorded. */
-  static void errorCallback(AAudioStream*, void* user, aaudio_result_t error) {
-    if (error == AAUDIO_ERROR_DISCONNECTED)
-      static_cast<AAudioOutput*>(user)->lost_.store(true, std::memory_order_release);
+  /** On AAudio's own thread, where the stream may not be closed: recorded.
+   *  Whatever the error, the stream has ended by the time this is called: a
+   *  route gone, an audio server that died, a device that stopped answering.
+   *  Only the first counted, and after the others the app stayed silent. */
+  static void errorCallback(AAudioStream*, void* user, aaudio_result_t) {
+    static_cast<AAudioOutput*>(user)->lost_.store(true, std::memory_order_release);
   }
 
   AAudioStream* stream_ = nullptr;
@@ -282,9 +284,9 @@ private:
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
   }
 
-  static void errorCallback(AAudioStream*, void* user, aaudio_result_t error) {
-    if (error == AAUDIO_ERROR_DISCONNECTED)
-      static_cast<AAudioInput*>(user)->lost_.store(true, std::memory_order_release);
+  /** Any error, for the reason AAudioOutput's gives. */
+  static void errorCallback(AAudioStream*, void* user, aaudio_result_t) {
+    static_cast<AAudioInput*>(user)->lost_.store(true, std::memory_order_release);
   }
 
   AAudioStream* stream_ = nullptr;

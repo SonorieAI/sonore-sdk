@@ -1476,6 +1476,17 @@ public:
    *  twenty-four times too wide. */
   float masterBendRange() const { return masterBendRange_; }
 
+  /** How far a full bend on 0-based `channel` moves its notes, in semitones:
+   *  the per-note range for a zone's member, the master's for its master, and
+   *  for a channel in no zone the range it announced or legacyBendRange().
+   *  What process() reads that channel's pitch bend with. */
+  float bendRangeFor(int channel) const {
+    if (channel < 0 || channel > 15) return legacyBendRange_;
+    if (lower_.isMaster(channel) || upper_.isMaster(channel)) return masterBendRange_;
+    if (lower_.hasMember(channel) || upper_.hasMember(channel)) return bendRange_;
+    return plainRange_[channel] >= 0.0f ? plainRange_[channel] : legacyBendRange_;
+  }
+
   /** Forget what is sounding and what the controller said: held notes, each
    *  channel's last bend, pressure and CC 74, half-sent RPNs, and both zones,
    *  which go back to inactive. The bend ranges are kept, the ones plain
@@ -1606,7 +1617,10 @@ private:
       g.samplePosition = samplePosition;
       if (!fillExpression(m, g, masterBendRange_)) return;
       for (int member = 0; member < 16; ++member) {
-        if (!zone.hasMember(member)) continue;
+        // The master's own notes too: MPE lets it play them, and a plain
+        // keyboard on channel 1 does while a zone is up. Its wheel and its
+        // pressure reached every channel but the one they were played on.
+        if (member != ch && !zone.hasMember(member)) continue;
         for (int key = 0; key < 128; ++key) {
           if (!held_[member][key]) continue;
           g.key = (int16_t) key;
@@ -1701,11 +1715,7 @@ private:
   float tuningOf(int channel) const {
     const MpeZone* zone =
         lower_.hasMember(channel) ? &lower_ : (upper_.hasMember(channel) ? &upper_ : nullptr);
-    // A member channel bends at the per-note range; any other channel is a
-    // plain one, at the legacy range unless it announced its own.
-    const float range =
-        zone ? bendRange_ : (plainRange_[channel] >= 0.0f ? plainRange_[channel] : legacyBendRange_);
-    float semitones = ((float) bend_[channel] - 8192.0f) / 8192.0f * range;
+    float semitones = ((float) bend_[channel] - 8192.0f) / 8192.0f * bendRangeFor(channel);
     if (zone)
       semitones += ((float) bend_[zone->masterChannel] - 8192.0f) / 8192.0f * masterBendRange_;
     return semitones;
@@ -1753,6 +1763,15 @@ private:
     // sixteen -- and a controller asking for more is clamped rather than
     // allowed to address a channel that is not there.
     zone->numMemberChannels = members > 15 ? 15 : members;
+    // The two share fourteen channels between their masters, and the one
+    // configured last has what it asked for: the other keeps what is left, or
+    // goes. Both kept theirs, and a channel in both answered to the lower.
+    MpeZone& other = zone == &lower_ ? upper_ : lower_;
+    const int left = 14 - zone->numMemberChannels;
+    if (other.active && other.numMemberChannels > left) {
+      other.numMemberChannels = left;
+      if (left <= 0) other = MpeZone();
+    }
     // A freshly configured zone starts at MPE's own defaults, so a controller
     // that configures a zone and then bends without stating a range gets what
     // the specification says it should.
