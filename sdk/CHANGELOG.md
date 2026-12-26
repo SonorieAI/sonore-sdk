@@ -170,6 +170,7 @@ Numerics
 
 #### Host-visible behaviour
 
+- LV2: a parameter with `automatable = false` is marked `pprops:notAutomatic` in the bundle, as CLAP, VST3 and AAX hosts are told already. Ardour offers no automation for such a port; automation already drawn for one in a session may not play.
 - An AUv3's editor on macOS opens as large as the user last had it, also in a session opened again, and its view controller prefers that size. It always opened as designed.
 - An Audio Unit's editor opens at the size it was designed at, and after that as large as the user last had it, also in a session opened again. It took the size its host "prefers", which for many hosts is one stock size for every plugin (400x300 in this SDK's own), and was squeezed into it. The host's preference is no longer used.
 - Audio Unit and AUv3, wider than stereo: the plugin says which speakers its main bus is for (`kAudioUnitProperty_SupportedChannelLayoutTags`, `AudioChannelLayout`), takes the host's layout, and `ProcessContext::roleOf()` follows it. The DSP was told a WAV's order whatever the host sent, so with the centre first it took the centre for the left; and in 7.1 it took the sides for the back.
@@ -530,6 +531,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `HostedParam` says whether a parameter may be automated and whether the plugin asks for it not to be shown (`automatable`, `hidden`), from CLAP's and VST3's flags, an AU's `NonRealTime` and LV2's `pprops:notAutomatic` and `notOnGUI`. A host had no way to tell, and offered automation for what forbids it.
 - The host asks a CLAP plugin for the width `prepare()` is given, with `clap.configurable-audio-ports` or from the plugin's `clap.audio-ports-config` menu, as it did of a VST3 or an Audio Unit. A 5.1 plugin ran in stereo for a 5.1 caller, and one that can be mono ran in stereo on a mono track. A plugin with no such layout keeps its own, as before.
 - A `.vstpreset` whose list names one chunk again and again is read as fast as any other: the chunk was copied at each mention, seven seconds for a 2 MB file and four times that for each doubling. One refused part of the way leaves nothing in the result.
 - An LV2 bundle that describes many plugins in one file is scanned without reading that file again for each: 300 plugins took seven seconds.

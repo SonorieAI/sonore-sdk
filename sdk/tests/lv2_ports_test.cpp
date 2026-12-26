@@ -782,7 +782,9 @@ static void checkDesignatedPorts(const std::string& fixtureBundle) {
     [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ;
       atom:supports midi:MidiEvent ; lv2:index 1 ; lv2:symbol "midi_out" ; lv2:name "MIDI Out" ] ,
     [ a lv2:InputPort , lv2:ControlPort ; lv2:index 2 ; lv2:symbol "mode" ; lv2:name "Mode" ;
-      lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1000 ] ,
+      lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1000 ;
+      lv2:portProperty <http://lv2plug.in/ns/ext/port-props#notAutomatic> ,
+        <http://lv2plug.in/ns/ext/port-props#notOnGUI> ] ,
     [ a lv2:OutputPort , lv2:ControlPort ; lv2:index 3 ; lv2:symbol "lv2_latency" ;
       lv2:name "Latency" ; lv2:designation lv2:latency ;
       lv2:portProperty lv2:reportsLatency , lv2:integer ] ,
@@ -810,6 +812,9 @@ static void checkDesignatedPorts(const std::string& fixtureBundle) {
     std::snprintf(line, sizeof(line), "...and lists only the plugin's own control (%s)",
                   names.c_str());
     check(plugin && plugin->numParameters() == 1, line);
+    check(mode >= 0 && !plugin->parameter(mode).automatable && plugin->parameter(mode).hidden &&
+              !plugin->parameter(mode).readOnly,
+          "...which its bundle says is not for automation, nor to be shown");
     if (ready) {
       plugin->setParameterValue(mode, 512.0);
       std::vector<float> l(64, 0.0f), r(64, 0.0f);

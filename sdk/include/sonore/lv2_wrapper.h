@@ -1807,14 +1807,13 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     }
     // What the port is FOR, beyond its range.
     //
-    // Only `hidden` has a standard spelling here. pprops:notOnGUI is an
-    // official LV2 extension and means exactly what it says. The other two
-    // do not exist in LV2:
+    // Two have a spelling here, in LV2's own port-props extension:
     //
-    //   automatable  Every control port in LV2 is automatable, full stop.
-    //                There is no property that says otherwise, and inventing
-    //                one from a host's private vocabulary would tie the
-    //                bundle to that host.
+    //   hidden       pprops:notOnGUI, which means exactly what it says.
+    //   automatable  false is pprops:notAutomatic, a port "not intended to be
+    //                fed with a modulation signal". A hint, but Ardour offers
+    //                no automation for a port that has it. Nothing was said,
+    //                in the belief that LV2 had no word for it.
     //   readOnly     LV2's honest equivalent is an OUTPUT control port, which
     //                is a different port with a different direction -- not a
     //                property on this one. One the DSP reports with readout()
@@ -1822,8 +1821,8 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     //                saves. One it does not report has nothing to put out, so
     //                it stays an ordinary control and the flag is dropped.
     //
-    // Without readout() both degrade to an ordinary control port, which is
-    // what they were before this existed.
+    if (!p.automatable && !p.readOnly)
+      std::fprintf(out, "        lv2:portProperty pprops:notAutomatic ;\n");
     if (p.hidden)
       std::fprintf(out, "        lv2:portProperty pprops:notOnGUI ;\n");
     // A HINT, which is all LV2 has. pprops:logarithmic tells a host to spread

@@ -513,6 +513,9 @@ int main(int argc, char** argv) {
     const bool ready = parts && parts->prepare(48000.0, 64, 2);
     check(ready && parts->numParameters() == 3, "a plugin of two parts loads, one program control of its two hidden");
     if (ready && parts->numParameters() == 3) {
+      check(parts->parameter(0).automatable && !parts->parameter(1).automatable && parts->parameter(1).readOnly &&
+                !parts->parameter(2).automatable && !parts->parameter(2).readOnly,
+            "one of them can be automated: not its meter, nor a control the plugin does not say it of");
       check(parts->parameter(0).module == "Part 1/Filter" && parts->parameter(1).module.empty() &&
                 parts->parameter(2).module == "Part 2",
             ("a parameter is in the group the plugin has it in (\"" + parts->parameter(0).module + "\", \"" +

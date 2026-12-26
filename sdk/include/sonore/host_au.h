@@ -134,6 +134,7 @@ constexpr uint32_t kParamMeterReadOnly = 1u << 15;
 constexpr uint32_t kParamHasClump = 1u << 20;
 constexpr uint32_t kParamValuesHaveStrings = 1u << 21;
 constexpr uint32_t kParamDisplayLogarithmic = 1u << 22;
+constexpr uint32_t kParamNonRealTime = 1u << 24;
 constexpr uint32_t kParamHasCFNameString = 1u << 27;
 constexpr uint32_t kParamIsReadable = 1u << 30;
 constexpr uint32_t kParamIsWritable = 1u << 31;
@@ -406,6 +407,7 @@ inline HostedParam auHostedParam(const AuParamFacts& facts) {
   p.defaultValue = def;
   p.stepped = auUnitIsStepped(facts.unit);
   p.readOnly = !auParamIsSettable(facts.flags);
+  p.automatable = !p.readOnly && (facts.flags & aucode::kParamNonRealTime) == 0;
   return p;
 }
 

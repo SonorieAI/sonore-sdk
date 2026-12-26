@@ -665,6 +665,15 @@ struct HostedParam {
    *  where a VST3's own controller is handed the newest reading, so a host
    *  that draws meters drains first, as it does on every tick anyway. */
   bool readOnly = false;
+  /** Whether the plugin lets a host automate it: false for what is not to be
+   *  offered as an automation lane, and for every meter. The user may still
+   *  turn it, and setParameterValue() sets it as any other. CLAP and VST3 say
+   *  so outright; an AU says that changing it while it plays glitches, an LV2
+   *  port that it is not for modulation (pprops:notAutomatic). */
+  bool automatable = true;
+  /** One the plugin asks a host not to show: a CLAP or LV2 one, kept in the
+   *  list because it is still there to be set. A VST3's are not listed. */
+  bool hidden = false;
   /** LV2: the port's lv2:symbol, which stays the control's in every version of
    *  the plugin. Empty for the other formats, whose `id` does. */
   std::string symbol;
@@ -1924,8 +1933,9 @@ public:
   bool takeParameterInfoChanged() override {
     serviceMainThreadCallback();
     if (infoStale_ && paramsExt_) {
-      // The names alone: CLAP keeps everything else -- the ids, the ranges,
-      // the flags the audio thread reads -- for a rescan of ALL, inactive.
+      // The names, and whether it is shown: CLAP keeps everything else -- the
+      // ids, the ranges, what the audio thread reads -- for a rescan of ALL,
+      // inactive.
       const uint32_t n = detail::heldCount(paramsExt_->count(plugin_), detail::kMaxParameters);
       for (uint32_t i = 0; i < n; ++i) {
         clap_param_info_t info{};
@@ -1934,6 +1944,7 @@ public:
         if (at < 0) continue;
         params_[(size_t) at].name = detail::fixedString(info.name);
         params_[(size_t) at].module = detail::fixedString(info.module);
+        params_[(size_t) at].hidden = (info.flags & CLAP_PARAM_IS_HIDDEN) != 0;
       }
     }
     infoStale_ = false;
@@ -3389,6 +3400,8 @@ private:
         p.defaultValue = info.default_value;
         p.stepped = (info.flags & CLAP_PARAM_IS_STEPPED) != 0;
         p.readOnly = (info.flags & CLAP_PARAM_IS_READONLY) != 0;
+        p.automatable = !p.readOnly && (info.flags & CLAP_PARAM_IS_AUTOMATABLE) != 0;
+        p.hidden = (info.flags & CLAP_PARAM_IS_HIDDEN) != 0;
         // Found by its FLAG. Which index carries the bypass is the plugin's
         // business, and looking for a parameter NAMED "Bypass" would find a
         // knob that merely happens to be called that.
@@ -5992,6 +6005,7 @@ inline HostedParam Vst3Plugin::describe(const Steinberg_Vst_ParameterInfo& info)
                                                                info.defaultNormalizedValue);
   p.stepped = info.stepCount > 0;
   p.readOnly = (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly) != 0;
+  p.automatable = !p.readOnly && (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate) != 0;
   return p;
 }
 
@@ -6028,6 +6042,7 @@ inline void Vst3Plugin::refreshParameterInfo() {
       p.defaultValue = now[i].defaultValue;
       p.stepped = now[i].stepped;
       p.readOnly = now[i].readOnly;
+      p.automatable = now[i].automatable;
     }
     paramUnits_.swap(units);
     readPrograms();
@@ -6906,6 +6921,7 @@ struct Lv2Port {
    *  the bounds fractions of the rate: "0 to 0.5" is up to Nyquist. */
   float statedDefault = 0.0f, statedMin = 0.0f, statedMax = 1.0f;
   bool hasDefault = false, hasMin = false, hasMax = false, ofRate = false;
+  bool notAutomatic = false, notOnGui = false; ///< Not for modulation; not to be shown.
 
   /** The range at this rate. "Hosts that support bounds at all MUST support
    *  this property", says the core spec, and this one read a filter's 0.5 as
@@ -9739,6 +9755,8 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       if (property == lv2 + "reportsLatency") p.reportsLatency = true;
       if (property == lv2 + "isSideChain") p.isSidechain = true;
       if (property == lv2 + "sampleRate") p.ofRate = true;
+      if (property == "http://lv2plug.in/ns/ext/port-props#notAutomatic") p.notAutomatic = true;
+      if (property == "http://lv2plug.in/ns/ext/port-props#notOnGUI") p.notOnGui = true;
     }
     // At a rate to go on with, until prepare() names the real one.
     p.resolveRange(48000.0);
@@ -9855,6 +9873,8 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       hp.maxValue = p.maxValue;
       hp.defaultValue = p.defaultValue;
       hp.stepped = p.stepped;
+      hp.automatable = !p.notAutomatic;
+      hp.hidden = p.notOnGui;
       hosted->params_.push_back(hp);
     }
   }
@@ -9873,6 +9893,8 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     hp.defaultValue = p.defaultValue;
     hp.stepped = p.stepped;
     hp.readOnly = true;
+    hp.automatable = false;
+    hp.hidden = p.notOnGui;
     hosted->params_.push_back(hp);
   }
   hosted->paramIndex_.build(hosted->params_);

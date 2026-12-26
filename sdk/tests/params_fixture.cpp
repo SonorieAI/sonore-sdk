@@ -30,6 +30,9 @@
 // its first block, and says so with CLAP_PARAM_RESCAN_INFO from its
 // on_main_thread(), still active: macros named for what they now drive.
 
+// Its second may not be automated, and its third is hidden until then: flags
+// for a host to pass on.
+//
 // A seventh, com.sonorie.test.params.sheds, has 250 parameters until it is
 // deactivated, and 10 from then on, in the other order; it says so from inside
 // deactivate(), where CLAP tells a plugin to. The value of a parameter is what
@@ -85,6 +88,8 @@ bool paramsGetInfo(const clap_plugin_t* p, uint32_t index, clap_param_info_t* in
   if (self(p)->shed) index = count - 1 - index;
   info->id = idOf(index);
   info->flags = CLAP_PARAM_IS_AUTOMATABLE;
+  if (renames(p) && index == 1) info->flags = 0;
+  if (renames(p) && index == 2 && !self(p)->renamed) info->flags |= CLAP_PARAM_IS_HIDDEN;
   std::snprintf(info->name, sizeof(info->name), self(p)->renamed ? "Cutoff %u" : "Param %u", index);
   if (self(p)->renamed) std::snprintf(info->module, sizeof(info->module), "Filter");
   info->min_value = 0.0;

@@ -242,6 +242,11 @@ int main(int argc, char** argv) {
     const bool ready = plugin && plugin->prepare(48000.0, 64, 2) && !plugin->takeParameterInfoChanged();
     check(ready && plugin->numParameters() == 3 && plugin->parameter(0).name == "Param 0",
           "the plugin that renames its parameters loads, with nothing new to say");
+    const auto flagged = [&plugin] {
+      const auto &a = plugin->parameter(0), &b = plugin->parameter(1), &c = plugin->parameter(2);
+      return a.automatable && !a.hidden && !b.automatable && !b.hidden && !b.readOnly && c.automatable && c.hidden;
+    };
+    check(ready && flagged(), "...one of them not to be automated, one not to be shown");
     if (ready) {
       std::vector<float> l(64, 0.0f), r(64, 0.0f);
       float* ch[2] = {l.data(), r.data()};
@@ -254,6 +259,7 @@ int main(int argc, char** argv) {
                     plugin->parameter(2).name.c_str(), plugin->parameter(2).module.c_str());
       check(told && !again && plugin->numParameters() == 3 && plugin->parameter(2).name == "Cutoff 2" &&
                 plugin->parameter(2).module == "Filter", line);
+      check(!plugin->parameter(2).hidden && !plugin->parameter(1).automatable, "...the hidden one is to be shown now");
       check(!plugin->takeRestartRequest(), "...with no restart asked for: it applies at once");
     }
   }

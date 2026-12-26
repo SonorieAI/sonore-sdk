@@ -270,6 +270,13 @@ void testParameterMapping() {
   check(approx(p.minValue, 20.0) && approx(p.maxValue, 20000.0) && approx(p.defaultValue, 1000.0),
         "plain range and default, as AU gives them");
   check(!p.stepped, "hertz is continuous");
+  check(p.automatable && !p.readOnly, "a writable one can be automated");
+  au::AuParamFacts slow = cutoff;
+  slow.flags |= kParamNonRealTime;
+  check(!au::auHostedParam(slow).automatable && !au::auHostedParam(slow).readOnly,
+        "one that glitches when changed as it plays cannot, and can still be set");
+  slow.flags = kParamIsReadable;
+  check(!au::auHostedParam(slow).automatable, "nor can a reading");
 
   au::AuParamFacts mode = cutoff;
   mode.unit = kUnitIndexed;

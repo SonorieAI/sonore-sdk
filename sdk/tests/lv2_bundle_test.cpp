@@ -19,7 +19,7 @@ struct SonoreDsp {
 };
 
 #define SONORE_NUM_PARAMS 9
-static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
+static sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"drive", "Drive \"hot\"", "", 0.0f, 1.0f, 0.5f, 0, "12\" Kick"},
     {"latency", "Latency", "", 0.0f, 1.0f, 0.5f, 0, "Back\\slash"},
     {"low-mid", "Low-Mid", "", 0.0f, 1.0f, 0.5f, 0, "12\" Kick"},
@@ -44,6 +44,8 @@ static sonore::PluginDescriptor describe() {
   d.numAuxOutputs = 1;
   d.presets = kPresets;
   d.numPresets = 1;
+  kParamTable[2].automatable = false;
+  kParamTable[3].hidden = true;
   return d;
 }
 static const sonore::PluginDescriptor kDesc = describe();
@@ -100,7 +102,7 @@ int main() {
   std::string ofParam[SONORE_NUM_PARAMS];
   int ports = 0;
   std::string widest, wideStart;
-  std::set<int> buttons;
+  std::set<int> buttons, notAutomated, notShown;
   for (const std::string& port : plugin.objects(uri, core + "port")) {
     ++ports;
     const std::string symbol = plugin.object(port, core + "symbol");
@@ -111,8 +113,12 @@ int main() {
       widest = plugin.object(port, core + "maximum");
       wideStart = plugin.object(port, core + "default");
     }
-    for (const std::string& property : plugin.objects(port, core + "portProperty"))
+    for (const std::string& property : plugin.objects(port, core + "portProperty")) {
       if (property == core + "toggled" && index < SONORE_NUM_PARAMS) buttons.insert(index);
+      if (index >= SONORE_NUM_PARAMS) continue; // the wrapper's own, which has both
+      if (property == "http://lv2plug.in/ns/ext/port-props#notAutomatic") notAutomated.insert(index);
+      if (property == "http://lv2plug.in/ns/ext/port-props#notOnGUI") notShown.insert(index);
+    }
     names.insert(plugin.object(plugin.object(port, group), core + "name"));
   }
   check(names.count("12\" Kick") == 1 && names.count("Back\\slash") == 1,
@@ -124,6 +130,9 @@ int main() {
 
   check(widest == "1234567" && wideStart == "0.7", "a number is all there, and no longer than it is");
   check(buttons.count(7) == 1 && buttons.count(8) == 0, "a switch is a button if on is 1");
+
+  check(notAutomated == std::set<int>{2} && notShown == std::set<int>{3},
+        "a parameter that may not be automated says so, and a hidden one, and no other does");
 
   int found = 0;
   for (const std::string& port : presets.objects(uri + "#preset0", core + "port"))
