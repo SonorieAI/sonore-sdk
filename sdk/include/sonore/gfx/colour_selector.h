@@ -285,8 +285,9 @@ public:
   std::function<void(int index)> onUse;
   std::function<void(int index, const MouseEvent&)> onStore;
 
-  int perRow() const {
-    const int n = (int) ((localBounds().w + kGap) / (kSize + kGap));
+  int perRow() const { return perRow(localBounds().w); }
+  static int perRow(float width) {
+    const int n = (int) ((width + kGap) / (kSize + kGap));
     return n > 0 ? n : 1;
   }
 
@@ -295,9 +296,11 @@ public:
     return {(float) (index % n) * (kSize + kGap), (float) (index / n) * (kSize + kGap), kSize, kSize};
   }
 
-  float heightFor(int count) const {
+  /** At the width it is about to have, not the one it has: that is nothing
+   *  at the first layout, which gave every swatch a row of its own. */
+  static float heightFor(int count, float width) {
     if (count <= 0) return 0.0f;
-    const int rows = (count + perRow() - 1) / perRow();
+    const int rows = (count + perRow(width) - 1) / perRow(width);
     return (float) rows * (kSize + kGap) - kGap;
   }
 
@@ -408,6 +411,10 @@ public:
       channels_[i].slider.setStyle(Slider::Style::LinearHorizontal);
       channels_[i].slider.setAccessibleName(names[i]);
       channels_[i].readout.setJustify(Justify::Right);
+      // A finer step than the byte's went back to where it was.
+      channels_[i].slider.nextStep = [](float v, bool up) {
+        return ((float) detail::selectorToByte(v) + (up ? 1.0f : -1.0f)) / 255.0f;
+      };
       channels_[i].slider.onValueChange = [this, i](float v) { channelMoved(i, v); };
       addChild(&channels_[i].label);
       addChild(&channels_[i].slider);
@@ -449,8 +456,11 @@ public:
       syncChildren();
       return;
     }
+    // Not for another alpha: these are finer than the colour's bytes, and the
+    // hue has two reds, so reading them back moved the strip and the square.
+    const bool moved = c.withAlpha(colour_.a) != colour_;
     colour_ = c;
-    detail::selectorColourToHsv(c, h_, s_, v_);
+    if (moved) detail::selectorColourToHsv(c, h_, s_, v_);
     syncChildren();
     if (notify && onChange) onChange(colour_);
   }
@@ -557,7 +567,7 @@ public:
 
     const int channels = (flags_ & showSliders) ? ((flags_ & showAlphaChannel) ? 4 : 3) : 0;
     const float slidersH = (float) channels * kSliderHeight;
-    const float swatchH = swatchRow_.isVisible() ? swatchRow_.heightFor(numSwatchesForLayout(area.w)) : 0.0f;
+    const float swatchH = swatchRow_.isVisible() ? detail::SwatchRow::heightFor(numSwatches(), area.w) : 0.0f;
     const float below = slidersH + (swatchH > 0.0f ? swatchH + edgeGap_ : 0.0f);
 
     if (flags_ & showColourspace) {
@@ -609,11 +619,6 @@ private:
     Slider slider;
     Label readout;
   };
-
-  int numSwatchesForLayout(float width) const {
-    (void) width;
-    return (int) swatches_.size();
-  }
 
   void applyFlags() {
     const bool space = (flags_ & showColourspace) != 0;

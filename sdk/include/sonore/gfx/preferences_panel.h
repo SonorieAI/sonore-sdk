@@ -110,7 +110,9 @@ public:
    * was still on the stack, and the page name its handler had passed in. A
    * switch made with the panel's own buttons or keys destroys it at once.
    */
-  void setCurrentPage(const std::string& pageName) {
+  void setCurrentPage(const std::string& name) {
+    // A copy: it may be a page's own title, and making the page may add others.
+    const std::string pageName = name;
     int index = -1;
     for (size_t i = 0; i < pages_.size(); ++i)
       if (pages_[i].title == pageName) index = (int) i;

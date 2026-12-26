@@ -384,6 +384,41 @@ void testColourSelector() {
   check(info.role == AccessibleRole::Group && info.value == sel.hexString() && info.name == "Colour",
         "a reader hears the selector as a group reading its hex code");
 
+  // The hue has two reds, and near black a code says little of the hue. What
+  // the code does not hold is the selector's, whatever else moves.
+  sel.setHSV(1.0f, 1.0f, 1.0f, false);
+  sel.channelSlider(3).setValue(0.25f);
+  check(sel.hue() == 1.0f, "the alpha slider leaves the hue strip where it is");
+  sel.setHSV(0.55f, 0.8f, 0.01f, false);
+  sel.channelSlider(3).setValue(0.75f);
+  check(sel.hue() == 0.55f && sel.saturation() == 0.8f, "near black as well, where the code no longer says the hue");
+
+  // A slider's steps are the 256 there are: a finer one never left its place.
+  sel.setCurrentColour(Colour(100, 100, 100), false);
+  router.setFocus(&sel.channelSlider(0));
+  press(router, KeyPress::Up, false, true);
+  check(sel.currentColour().r == 101, "Shift+Up on a channel is one step of it");
+  press(router, KeyPress::Down, false, true);
+  press(router, KeyPress::Down, false, true);
+  check(sel.currentColour().r == 99, "and Shift+Down one back");
+
+  // Swatches given before the selector has a size, as a constructor does.
+  {
+    ColourSelector early;
+    early.setSwatches(std::vector<Colour>(20, Colour(1, 2, 3)));
+    early.setBounds({0.0f, 0.0f, 300.0f, 380.0f});
+    const Rect first = early.colourSpaceBounds();
+    const Rect last = early.swatchBounds(19);
+    early.setBounds({0.0f, 0.0f, 300.0f, 380.0f});
+    early.resized();
+    std::printf("       square %.0f px high at the first layout, %.0f at the second; last swatch ends at %.0f\n",
+                first.h, early.colourSpaceBounds().h, last.bottom());
+    check(first.h > 100.0f && first.h == early.colourSpaceBounds().h && last.bottom() <= 380.0f,
+          "twenty swatches take their two rows at the first layout");
+    early.setBounds({0.0f, 0.0f, 120.0f, 380.0f});
+    check(early.swatchBounds(19).bottom() <= 380.0f, "and as many as a narrower one needs");
+  }
+
   // No alpha channel: alpha is forced opaque and the slider is gone.
   ColourSelector opaque(ColourSelector::showColourspace | ColourSelector::showSliders);
   root.addChild(&opaque);
@@ -589,11 +624,12 @@ struct TestMenus : MenuBarModel {
   std::vector<std::string> names = {"&File", "Edit", "View"};
   std::vector<std::pair<int, int>> chosen;
   std::vector<bool> activations;
+  std::string firstItem = "New";
   std::vector<std::string> getMenuBarNames() override { return names; }
   PopupMenu getMenuForIndex(int index, const std::string&) override {
     PopupMenu m;
     if (index == 0) {
-      m.addItem(1, "New");
+      m.addItem(1, firstItem);
       m.addItem(2, "Open");
       m.addSeparator();
       m.addItem(3, "Quit");
@@ -692,6 +728,12 @@ void testMenuBar() {
   check(model.chosen.size() == before + 1 && model.chosen.back() == std::make_pair(1, 0), "Return chooses New");
   check(!bar.isKeyboardActive() && router.focused() == &field, "choosing ends menu mode and gives the field its keys back");
 
+  // A click away from it all is the end of the visit, not a step back in it.
+  type(router, 'f', false, false, true);
+  click(router, {500.0f, 300.0f});
+  check(!menu.isOpen() && !bar.isKeyboardActive() && bar.highlightedIndex() == -1 && router.focused() == &field,
+        "a click outside a menu opened with Alt leaves the bar, and the field has its keys back");
+
   // Alt+E then a letter: type-ahead inside the menu.
   type(router, 'e', false, false, true);
   type(router, 'c');
@@ -713,6 +755,47 @@ void testMenuBar() {
     AccessibleInfo info = bar.accessibleInfo();
     check(info.role == AccessibleRole::Group && info.value == "File", "a reader hears the open menu's name, without the &");
     press(router, KeyPress::Escape);
+  }
+
+  // Another model while the bar is being driven: the first hears it is over,
+  // and the second is not told of an end it had no beginning of.
+  {
+    TestMenus other;
+    router.setFocus(&field);
+    model.activations.clear();
+    press(router, KeyPress::F10);
+    bar.setModel(&other);
+    check(model.activations.size() == 2 && !model.activations[1] && !bar.isKeyboardActive() &&
+              router.focused() == &field,
+          "a bar given another model tells the first it is idle again");
+    press(router, KeyPress::F10);
+    press(router, KeyPress::Escape);
+    check(other.activations.size() == 2 && other.activations[0] && !other.activations[1], "and starts anew with it");
+    bar.setModel(&model);
+  }
+  {
+    std::unique_ptr<TestMenus> brief(new TestMenus());
+    bar.setModel(brief.get());
+    press(router, KeyPress::F10);
+    brief.reset();
+    check(!bar.isKeyboardActive() && router.focused() == &field, "a model destroyed under a bar gives the keys back");
+    bar.setModel(&model);
+  }
+
+  // Letters that are not ASCII, one above another's bytes.
+  {
+    TestMenus russian;
+    russian.names = {"&\xD0\xA4\xD0\xB0\xD0\xB9\xD0\xBB", "\xC3\x89" "dition"}; // Файл, Édition
+    bar.setModel(&russian);
+    type(router, 0x444, false, false, true); // ф
+    check(bar.openMenuIndex() == 0, "Alt and a Cyrillic letter opens the menu it marks");
+    press(router, KeyPress::Escape);
+    press(router, KeyPress::Escape);
+    type(router, 0xE9, false, false, true); // é
+    check(bar.openMenuIndex() == 1, "and an accented one its own");
+    press(router, KeyPress::Escape);
+    press(router, KeyPress::Escape);
+    bar.setModel(&model);
   }
 
   // The model changes its names.
@@ -750,6 +833,31 @@ void testMenuBar() {
   check(burger.accessibleInfo().role == AccessibleRole::List && burger.accessibleInfo().value == "Cut",
         "a reader hears the burger as a list reading the selected item");
   check(inkedPixels(render(side), Colour(40, 40, 40)) > 500, "the burger renders");
+
+  // Rows made again under a press are other rows.
+  {
+    const size_t so = model.chosen.size();
+    sideRouter.mouseDown(centreOf(burger, burger.rowBounds(1)));
+    model.firstItem = "Revert";
+    model.menuItemsChanged();
+    sideRouter.mouseUp(centreOf(burger, burger.rowBounds(1)));
+    check(model.chosen.size() == so, "a row that came under the button by itself is not chosen");
+    sideRouter.mouseDown(centreOf(burger, burger.rowBounds(1)));
+    model.menuItemsChanged();
+    sideRouter.mouseUp(centreOf(burger, burger.rowBounds(1)));
+    check(model.chosen.size() == so + 1, "one that is still the same is");
+    model.firstItem = "New";
+    model.menuItemsChanged();
+  }
+  // The wheel at the end of the list is the page's.
+  {
+    burger.setBounds({0.0f, 0.0f, 220.0f, 200.0f});
+    MouseEvent at;
+    check(!burger.mouseWheel(at, 1.0f) && burger.mouseWheel(at, -1.0f), "a list at its top passes the wheel on");
+    for (int i = 0; i < 20; ++i) burger.mouseWheel(at, -1.0f);
+    check(!burger.mouseWheel(at, -1.0f), "and at its end");
+    burger.setBounds({0.0f, 0.0f, 220.0f, 600.0f});
+  }
 
   // The model goes away first: both components let go of it.
   {
@@ -1125,6 +1233,14 @@ void testKeyMappingEditor() {
   check(editor.selectedRow() == 6, "End then Up skips the Transport heading");
   check(editor.accessibleInfo().value == editor.rowText(6), "a reader hears the selected row");
 
+  {
+    editor.setBounds({0.0f, 0.0f, 600.0f, 120.0f});
+    MouseEvent at;
+    for (int i = 0; i < 20; ++i) editor.mouseWheel(at, 1.0f);
+    check(!editor.mouseWheel(at, 1.0f) && editor.mouseWheel(at, -1.0f), "the list at its top passes the wheel on");
+    editor.setBounds({0.0f, 0.0f, 600.0f, 500.0f});
+  }
+
   // Settings round trip, then reset to defaults through the button.
   const std::string saved = cm.saveMappings();
   click(router, centreOf(editor.resetButton()));
@@ -1192,6 +1308,16 @@ void testFileComponents() {
   check(fileName(list.selectedFile()) == "notes.txt", "typing n jumps to notes.txt");
   type(router, 'S');
   check(fileName(list.selectedFile()) == "song.WAV", "and S to song.WAV");
+  {
+    const std::string accented = joinPath(base, "\xC3\x89" "cho.txt"); // Écho
+    writeFile(accented, {1});
+    list.setDirectory(base);
+    type(router, 0xE9);
+    check(list.selectedFile() == accented, "and an accented letter to the name it begins");
+    pathio::remove(accented.c_str());
+    list.setDirectory(base);
+    type(router, 'S');
+  }
   press(router, KeyPress::Return);
   check(chosenFile == joinPath(base, "song.WAV"), "Return on a file chooses it");
   list.setFileFilter({".wav"});

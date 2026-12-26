@@ -531,6 +531,11 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `ColourSelector`: swatches given before it had a size, as in an editor's constructor, took a row each at the first layout and left the square no height. The alpha slider no longer moves the hue or the saturation, and Shift with an arrow key steps a channel by one; it did nothing.
+- `MenuBarComponent`: a click outside a menu opened with Alt or F10 gives the keyboard back; the bar went on swallowing what was typed. `setModel` tells the old model it is idle, and a model destroyed while the bar has the keyboard gives it back.
+- Menu letters, type-ahead in menus and in `FileListComponent` work with letters that are not ASCII. "&&" in a menu's name is no longer taken for its letter.
+- `BurgerMenuComponent` does not choose a row that took the place of the pressed one, and it and `KeyMappingEditorComponent` pass the wheel on at the end of their list.
+- `PreferencesPanel` tells `onPageChanged` the right name when making the page added others.
 - A list scrolled by dragging (`ViewportDragScroller`) no longer presses the button the drag began on. The content moves with the finger, so the release was on it. A slider it began on has its gesture ended as the list takes over.
 - The wheel, a key or the program moving the view while it coasts ends the coast. The view was put back a frame later.
 - Hosting an LV2 plugin whose ports say which loudspeaker they are goes by that. LV2's own 5.1 is left, centre, right, and such a plugin's centre was handed the right; a stereo caller heard its left and its centre.

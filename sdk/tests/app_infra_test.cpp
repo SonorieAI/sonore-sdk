@@ -1840,6 +1840,31 @@ static void testPreferencesPanel() {
   {
     const int baseline = gPagesAlive;
     {
+      // A page whose making adds more pages: the list of them moves, and the
+      // name the page was chosen by was in it.
+      PreferencesPanel growing;
+      growing.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+      std::vector<std::string> made, told;
+      growing.createPage = [&](const std::string& page) {
+        made.push_back(page);
+        if (page == "General, with a name too long to be kept in place")
+          for (int i = 0; i < 40; ++i) growing.addSettingsPage("Extra " + std::to_string(i));
+        return std::unique_ptr<Component>(new Component());
+      };
+      growing.onPageChanged = [&](const std::string& page) { told.push_back(page); };
+      growing.addSettingsPage("First");
+      growing.addSettingsPage("General, with a name too long to be kept in place");
+      {
+        MouseRouter mouse(growing);
+        const Point at = growing.pageButtonBounds(1).centre();
+        mouse.mouseDown(at);
+        mouse.mouseUp(at);
+      }
+      check(growing.getNumPages() == 42 && made.size() == 2 && told.size() == 2 &&
+                told.back() == "General, with a name too long to be kept in place",
+            "a page that adds others as it is made is told by its own name");
+    }
+    {
       PreferencesPanel jumping;
       jumping.createPage = [&jumping](const std::string& name) -> std::unique_ptr<Component> {
         return std::unique_ptr<Component>(new JumpPage(jumping, name == "General" ? "Audio" : "General"));
