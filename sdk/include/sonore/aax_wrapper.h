@@ -1219,13 +1219,16 @@ private:
     e->shared.nativeEditor.setResizeLimits(kDesc.editorLimits);
     e->shared.nativeEditor.onRequestResize = [this](int w, int h) { requestResize(w, h); };
     e->shared.nativeEditor.onControlPressed = [this](int index) {
+      if (leftPressed(index)) return true;
+#if defined(__APPLE__)
+      // For the menu that comes of it, if one does, in this same event.
       uint32_t keys = 0;
       if (GetViewContainer()) GetViewContainer()->GetModifiers(&keys);
-#if defined(__APPLE__)
       controlClick_ = (keys & AAX_eModifiers_Control) != 0;
 #endif
-      return leftPressed(index);
+      return false;
     };
+    e->shared.nativeEditor.onClock = [this] { controlClick_ = false; };
     e->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(e->shared.dsp));
   }
 
@@ -1297,6 +1300,7 @@ private:
     // These captured this object, and the editor outlives it.
     e->shared.nativeEditor.onRequestResize = nullptr;
     e->shared.nativeEditor.onControlPressed = nullptr;
+    e->shared.nativeEditor.onClock = nullptr;
     hostHolds_ = -1;
     e->shared.guiIsNative = false;
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
