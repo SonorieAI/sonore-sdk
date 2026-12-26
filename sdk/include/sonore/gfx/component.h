@@ -562,6 +562,19 @@ public:
     hierarchyChanged(c);
   }
 
+  /**
+   * The press in progress, if it is on something inside this component, is
+   * this component's from here on: what had it hears a release just outside
+   * itself, so a button does not fire, and the drag and the release come here.
+   * For a press that turns out to be a gesture of the container's, as a list
+   * scrolled by a button in it.
+   *
+   * False, and nothing changed, when there is none, or something is being
+   * dragged from in here to be dropped. What had it runs its owner's code, as
+   * on any release, which may delete this.
+   */
+  bool takePressFromChildren();
+
   /** Let go of whatever is being pressed in `c` or anywhere inside it. */
   static void endPressWithin(Component* c);
 
@@ -1620,8 +1633,10 @@ public:
     if (down_) {
       if (captured_) {
         const MouseEvent e = makeEvent(captured_, rootPos, 1, shift, ctrl, alt);
+        const Component* const had = captured_;
         tellListeners(captured_, e, [&](MouseListener& l) { l.mouseDrag(e); });
-        if (captured_) captured_->mouseDrag(e);
+        // Unless a listener has made it somebody else's: see takePress().
+        if (captured_ && captured_ == had) captured_->mouseDrag(e);
       }
       // AFTER the component's own mouseDrag, because that is where a drag is
       // usually started -- doing it first would miss the frame the drag began
@@ -2052,6 +2067,27 @@ public:
     }
   }
 
+  /** Give the press to `c` if it is on something inside it: see
+   *  Component::takePressFromChildren(). */
+  bool takePress(Component* c) {
+    if (!down_ || dragging_ || captured_ == c) return false;
+    const auto within = [](const Component* at, const Component* outer) {
+      while (at && at != outer) at = at->parent();
+      return at != nullptr;
+    };
+    if (!within(captured_, c)) return false;
+    const Point downAt = captured_->localToRoot(downLocal_);
+    const Component* const window = rootComponent();
+    detail::DeletionWatch alive(c), here(rootComponent());
+    cancelPress();
+    // Any of it may be gone, or taken out of the window, or pressed anew.
+    if (here.deleted || alive.deleted || down_ || !within(c, window)) return false;
+    captured_ = c;
+    down_ = true;
+    downLocal_ = c->rootToLocal(downAt);
+    return true;
+  }
+
   /** End the press if it is on `c` or on something inside it. */
   void endPressWithin(const Component* c) {
     if (!down_) return; // the release is being heard already
@@ -2215,6 +2251,17 @@ inline void Component::forgetEverywhere(Component* c) {
 inline void Component::endPressWithin(Component* c) {
   // By index: this runs the plugin's code, which may open or close a window.
   for (size_t i = 0; i < liveRouters().size(); ++i) liveRouters()[i]->endPressWithin(c);
+}
+
+inline bool Component::takePressFromChildren() {
+  // The one press there is, in whichever window this is in.
+  const std::vector<MouseRouter*> routers = liveRouters();
+  for (MouseRouter* router : routers) {
+    const Component* at = router->captured();
+    while (at && at != this) at = at->parent();
+    if (at && router->captured() != this) return router->takePress(this);
+  }
+  return false;
 }
 
 inline void Component::releaseFocusFrom(Component* c) {

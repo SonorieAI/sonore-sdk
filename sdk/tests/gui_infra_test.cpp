@@ -1848,6 +1848,66 @@ static void testMomentum() {
   router.mouseMove({100, 50});
   router.mouseUp({100, 50});
   check(viewport.viewPositionY() > before, "but does in 'all' mode");
+  while (scroller.tick(now += 1.0 / 60.0)) {}
+
+  // A button in the list: it moves with the finger, so the release is on it.
+  viewport.setViewPosition(0.0f, 0.0f);
+  Button button("Load");
+  button.setBounds({0, 100, 190, 60});
+  int clicks = 0;
+  button.onClick = [&] { ++clicks; };
+  content.addChild(&button);
+  const auto flick = [&](float dy) {
+    router.mouseDown({50, 120});
+    for (int i = 1; i <= 5; ++i) {
+      now += 0.01;
+      router.mouseMove({50, 120.0f + dy * (float) i / 5.0f});
+    }
+    router.mouseUp({50, 120.0f + dy});
+  };
+  flick(-60.0f);
+  check(clicks == 0 && std::fabs(viewport.viewPositionY() - 60.0f) < 0.5f && scroller.isCoasting(),
+        "a list flicked by one of its buttons scrolls, and does not press it");
+  // The coast is the scroller's until something else moves the view.
+  scroller.tick(now += 1.0 / 60.0);
+  const float coasting = viewport.viewPositionY();
+  router.mouseWheel({50, 120}, -2.0f);
+  const float wheeled = viewport.viewPositionY();
+  const bool still = scroller.tick(now += 1.0 / 60.0);
+  check(coasting > 60.0f && wheeled > coasting + 90.0f && viewport.viewPositionY() == wheeled && !still,
+        "the wheel during a coast ends it, and the view stays where it was put");
+  viewport.setViewPosition(0.0f, 0.0f);
+  flick(3.0f);
+  check(clicks == 1 && viewport.viewPositionY() == 0.0f, "a tap that trembles still presses the button");
+  // A slider whose gesture ends when the list takes the press, and whose owner
+  // then takes the whole list away, scroller and all.
+  {
+    auto page = std::make_unique<Component>();
+    page->setBounds({0, 0, 200, 200});
+    auto inner = std::make_unique<Viewport>();
+    inner->setBounds({0, 0, 200, 200});
+    auto list = std::make_unique<Component>();
+    list->setBounds({0, 0, 190, 2000});
+    auto slider = std::make_unique<Slider>();
+    slider->setBounds({0, 100, 190, 60});
+    list->addChild(slider.get());
+    inner->setViewedComponent(list.get());
+    page->addChild(inner.get());
+    root.addChild(page.get());
+    auto own = std::make_unique<ViewportDragScroller>(*inner, ViewportDragScroller::ScrollOnDragMode::all);
+    int ended = 0;
+    slider->onDragEnd = [&] { ++ended; };
+    flick(-60.0f);
+    check(ended == 1, "a slider the list is scrolled by has its gesture ended, once");
+    inner->setViewPosition(0.0f, 0.0f);
+    slider->onDragEnd = [&] {
+      own.reset();
+      root.removeChild(page.get());
+      inner.reset();
+    };
+    flick(-60.0f);
+    check(!own && !router.captured(), "...and may take the list and its scroller away as it does");
+  }
 }
 
 // ── 12. VBlankAttachment ────────────────────────────────────────────────────

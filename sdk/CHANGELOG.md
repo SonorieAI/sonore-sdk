@@ -531,6 +531,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A list scrolled by dragging (`ViewportDragScroller`) no longer presses the button the drag began on. The content moves with the finger, so the release was on it. A slider it began on has its gesture ended as the list takes over.
+- The wheel, a key or the program moving the view while it coasts ends the coast. The view was put back a frame later.
 - Hosting an LV2 plugin whose ports say which loudspeaker they are goes by that. LV2's own 5.1 is left, centre, right, and such a plugin's centre was handed the right; a stereo caller heard its left and its centre.
 - An LV2 plugin wider than stereo says which loudspeaker each audio port is, with `lv2:designation`, and which ports are the main bus. Ports, symbols and order are as they were.
 - Hosting a VST3 with 7 or 8 channels asks it for the loudspeakers the caller has. 6.1 was asked for as an arrangement with no centre, so the centre went to the subwoofer and every channel after it one place on; 7.1 as the cinema's, whose last two are in front and not at the sides. A plugin that takes only that 7.1 still gets it.
