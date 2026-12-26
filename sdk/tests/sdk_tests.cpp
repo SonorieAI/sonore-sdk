@@ -14020,6 +14020,26 @@ static void testUiAssets() {
             uiAssetPath("/dir%20with%20space/a.js") == "dir with space/a.js" &&
             uiAssetPath("/%E2%9C%93.png") == "\xE2\x9C\x93.png",
         "a request's path becomes a key: no leading slash, query and fragment dropped, %XX decoded");
+  // The part of a file a Range header means, as "status from+length range".
+  const auto range = [](const char* header, size_t size) {
+    const sonore::UiRange r = sonore::uiRangeFor(header, size);
+    return std::to_string(r.status) + " " + std::to_string(r.from) + "+" + std::to_string(r.length) + " " +
+           r.contentRange;
+  };
+  check(range("bytes=0-1", 100) == "206 0+2 bytes 0-1/100" && range("bytes=40-", 100) == "206 40+60 bytes 40-99/100" &&
+            range("bytes=-10", 100) == "206 90+10 bytes 90-99/100" &&
+            range("Bytes = 0-499 ", 100) == "206 0+100 bytes 0-99/100" &&
+            range("bytes=99-99", 100) == "206 99+1 bytes 99-99/100" && range("bytes=-500", 100) == "206 0+100 bytes 0-99/100",
+        "a page's file is given by the part that is asked for");
+  check(range("bytes=100-", 100) == "416 0+0 bytes */100" && range("bytes=-0", 100) == "416 0+0 bytes */100" &&
+            range("bytes=0-", 0) == "416 0+0 bytes */0" && range("bytes=-5", 0) == "416 0+0 bytes */0" &&
+            range("bytes=99999999999999999999999-", 100) == "416 0+0 bytes */100" &&
+            range("bytes=1-99999999999999999999999", 100) == "206 1+99 bytes 1-99/100",
+        "...a part it does not have is refused, however large the number");
+  bool whole = true;
+  for (const char* h : {"", "bytes=", "bytes=-", "bytes=5", "bytes=9-3", "bytes=0-1,5-6", "bytes=a-b", "items=0-1", "bytes=1-2x"})
+    whole = whole && range(h, 100) == "200 0+100 ";
+  check(whole, "...and one that makes no sense is all of it");
   check(uiAssetPath("") == "" && uiAssetPath("/") == "" && uiAssetPath("?x") == "" &&
             uiAssetPath("../editor.html") == "" && uiAssetPath("/a/../b.js") == "" &&
             uiAssetPath("/./a.js") == "" && uiAssetPath("/a//b.js") == "" &&
@@ -14035,7 +14055,8 @@ static void testUiAssets() {
             std::string(uiMimeFor("decoder.WASM")) == "application/wasm" &&
             std::string(uiMimeFor("model.glb")) == "model/gltf-binary" &&
             std::string(uiMimeFor("studio.hdr")) == "image/vnd.radiance" &&
-            std::string(uiMimeFor("font.woff2")) == "font/woff2",
+            std::string(uiMimeFor("font.woff2")) == "font/woff2" &&
+            std::string(uiMimeFor("loop.m4a")) == "audio/mp4" && std::string(uiMimeFor("intro.webm")) == "video/webm",
         "a module is served as JavaScript and wasm as wasm, in any case of extension");
   check(std::string(uiMimeFor("LICENSE")) == "application/octet-stream" &&
             std::string(uiMimeFor("v1.2/LICENSE")) == "application/octet-stream" &&

@@ -1072,6 +1072,14 @@ private:
           std::wstring address;
           if (SUCCEEDED(request->get_Uri(&uri)) && uri) address = uri;
           if (uri) CoTaskMemFree(uri);
+          std::string asked; // which part of the file; most requests do not say
+          ICoreWebView2HttpRequestHeaders* sent = nullptr;
+          if (SUCCEEDED(request->get_Headers(&sent)) && sent) {
+            LPWSTR value = nullptr;
+            if (SUCCEEDED(sent->GetHeader(L"Range", &value)) && value) asked = narrow(value);
+            if (value) CoTaskMemFree(value);
+            sent->Release();
+          }
           request->Release();
           if (address.compare(0, origin.size(), origin) != 0) return S_OK;
           const std::string path = narrow(address.substr(origin.size()).c_str());
@@ -1085,18 +1093,27 @@ private:
           } else if (const UiAsset* asset = assets_ ? assets_->find(path) : nullptr) {
             data = asset->data;
             size = asset->size;
-            headers = L"Content-Type: " + widen(uiMimeFor(asset->path));
+            headers = L"Content-Type: " + widen(uiMimeFor(asset->path)) + L"\r\nAccept-Ranges: bytes";
+            const UiRange part = uiRangeFor(asked, size);
+            status = part.status;
+            if (status == 206) data += part.from;
+            size = part.length;
+            if (!part.contentRange.empty()) headers += L"\r\nContent-Range: " + widen(part.contentRange);
           } else {
             status = 404;
             headers = L"Content-Type: text/plain; charset=utf-8";
           }
           // A memory stream copies what it is given, so the answer outlives
           // nothing it points at.
-          IStream* body = status == 200 ? SHCreateMemStream(data, (UINT) size) : nullptr;
+          const bool hasBody = status == 200 || status == 206;
+          IStream* body = hasBody ? SHCreateMemStream(data, (UINT) size) : nullptr;
+          const wchar_t* reason = status == 200   ? L"OK"
+                                  : status == 206 ? L"Partial Content"
+                                  : status == 416 ? L"Range Not Satisfiable"
+                                                  : L"Not Found";
           ICoreWebView2WebResourceResponse* response = nullptr;
-          if ((body || status != 200) &&
-              SUCCEEDED(env->CreateWebResourceResponse(body, status, status == 200 ? L"OK" : L"Not Found",
-                                                       headers.c_str(), &response)) &&
+          if ((body || !hasBody) &&
+              SUCCEEDED(env->CreateWebResourceResponse(body, status, reason, headers.c_str(), &response)) &&
               response) {
             args->put_Response(response);
             response->Release();

@@ -624,6 +624,19 @@ int main() {
     check(o.saw(kYes), "a script is served as JavaScript, bytes as bytes, a query is ignored, and a missing file is a 404");
   }
   {
+    // As a player asks for a sound it jumps about in: a part, the end, and
+    // past the end. Always given all of it, <audio> could not be sought in.
+    const Outcome o = run(page("var ask=function(h){return fetch('data/bytes.bin',{headers:{Range:h}}).then(function(r){"
+                               "return r.arrayBuffer().then(function(b){var a=new Uint8Array(b);return r.status+' '+"
+                               "r.headers.get('content-range')+' '+a.length+' '+(a[0]||0)+' '+(a[a.length-1]||0);});});};"
+                               "Promise.all([ask('bytes=10-19'),ask('bytes=250-'),ask('bytes=-2'),ask('bytes=256-')])"
+                               ".then(function(r){sonore.set(0,r.join('|')==='206 bytes 10-19/256 10 10 19|"
+                               "206 bytes 250-255/256 6 250 255|206 bytes 254-255/256 2 254 255|"
+                               "416 bytes */256 0 0 0'?0.9:0.1);}).catch(function(){sonore.set(0,0.1);});"),
+                          kPatience, kYes, probeDescriptor(), kNo, nullptr, "sonore-page-test", &kFolder);
+    check(o.saw(kYes), "a part of a file is served when a part is asked for");
+  }
+  {
     const Outcome o = run(page("var w=new Worker('worker.js');w.onmessage=function(e){sonore.set(0,e.data);};"
                                "w.onerror=function(){sonore.set(0,0.1);};w.postMessage(0.35);"),
                           kPatience, 0.7, probeDescriptor(), kNo, nullptr, "sonore-page-test", &kFolder);

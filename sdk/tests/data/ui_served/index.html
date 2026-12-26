@@ -3,11 +3,14 @@
 <head><meta charset="utf-8"><title>served</title></head>
 <body style="margin:0;background:#0d1014">
 <script type="module">
-// A module and a fetch, both from the folder; then the parameter goes to what
+// A module and part of a file, both from the folder; then the parameter goes to what
 // this plugin's name says, so a page given to the wrong plugin is seen.
 import { half } from "./lib/half.js";
 addEventListener("sonore:ready", async () => {
-  const quarter = Number(await (await fetch("lib/quarter.txt")).text());
+  // "25", from the middle of "0.25": how a player asks for a sound.
+  const part = await fetch("lib/quarter.txt", { headers: { Range: "bytes=2-3" } });
+  const quarter = part.status === 206 && part.headers.get("content-range") === "bytes 2-3/5"
+    ? Number(await part.text()) / 100 : 0;
   // Counted in what the page may store, which outlives it.
   const visits = Number(localStorage.getItem("visits") || 0) + 1;
   localStorage.setItem("visits", visits);

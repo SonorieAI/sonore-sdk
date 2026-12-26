@@ -131,6 +131,14 @@ struct Api {
   GObjectPtr (*webkit_uri_scheme_response_new)(GObjectPtr, long long) = nullptr;
   void (*webkit_uri_scheme_response_set_status)(GObjectPtr, unsigned, const char*) = nullptr;
   void (*webkit_uri_scheme_request_finish_with_response)(GObjectPtr, GObjectPtr) = nullptr;
+  // The part of a file a player asks for (uiRangeFor). 2.36 and later, with
+  // the libsoup WebKit itself is linked to. Optional: without, all of it.
+  void* (*webkit_uri_scheme_request_get_http_headers)(GObjectPtr) = nullptr;
+  void (*webkit_uri_scheme_response_set_http_headers)(GObjectPtr, void*) = nullptr;
+  void (*webkit_uri_scheme_response_set_content_type)(GObjectPtr, const char*) = nullptr;
+  const char* (*soup_message_headers_get_one)(void*, const char*) = nullptr;
+  void* (*soup_message_headers_new)(int) = nullptr;
+  void (*soup_message_headers_append)(void*, const char*, const char*) = nullptr;
   void (*webkit_settings_set_enable_webgl)(GObjectPtr, int) = nullptr;
   GObjectPtr (*g_memory_input_stream_new_from_data)(const void*, long, void (*)(void*)) = nullptr;
   void (*g_object_unref)(GObjectPtr) = nullptr;
@@ -138,6 +146,7 @@ struct Api {
   void (*g_error_free)(void*) = nullptr;
   unsigned (*g_quark_from_static_string)(const char*) = nullptr;
   bool canServe = false;
+  bool canServeParts = false;
 
   bool ok = false;
   std::string error;
@@ -274,6 +283,23 @@ inline Api& api() {
     bindOptional(wk, "webkit_uri_scheme_response_set_status", &api.webkit_uri_scheme_response_set_status);
     bindOptional(wk, "webkit_uri_scheme_request_finish_with_response",
                  &api.webkit_uri_scheme_request_finish_with_response);
+    bindOptional(wk, "webkit_uri_scheme_request_get_http_headers",
+                 &api.webkit_uri_scheme_request_get_http_headers);
+    bindOptional(wk, "webkit_uri_scheme_response_set_http_headers",
+                 &api.webkit_uri_scheme_response_set_http_headers);
+    bindOptional(wk, "webkit_uri_scheme_response_set_content_type",
+                 &api.webkit_uri_scheme_response_set_content_type);
+    // Looked up in WebKit's handle, which finds them in the libsoup it was
+    // linked to: 2 or 3, and the other one's headers are not its own.
+    bindOptional(wk, "soup_message_headers_get_one", &api.soup_message_headers_get_one);
+    bindOptional(wk, "soup_message_headers_new", &api.soup_message_headers_new);
+    bindOptional(wk, "soup_message_headers_append", &api.soup_message_headers_append);
+    api.canServeParts = api.webkit_uri_scheme_response_new && api.webkit_uri_scheme_response_set_status &&
+                        api.webkit_uri_scheme_request_finish_with_response &&
+                        api.webkit_uri_scheme_request_get_http_headers &&
+                        api.webkit_uri_scheme_response_set_http_headers &&
+                        api.webkit_uri_scheme_response_set_content_type && api.soup_message_headers_get_one &&
+                        api.soup_message_headers_new && api.soup_message_headers_append;
     bindOptional(wk, "webkit_settings_set_enable_webgl", &api.webkit_settings_set_enable_webgl);
     bindOptional(gio, "g_memory_input_stream_new_from_data", &api.g_memory_input_stream_new_from_data);
     bindOptional(glib, "g_error_new_literal", &api.g_error_new_literal);
@@ -364,6 +390,27 @@ inline void answerUiRequest(GObjectPtr request, void*) {
       size = asset->size;
       mime = uiMimeFor(asset->path);
       mime = mime.substr(0, mime.find(';')); // the type alone; WebKit takes no parameters here
+      if (a.canServeParts) {
+        void* sent = a.webkit_uri_scheme_request_get_http_headers(request);
+        const char* asked = sent ? a.soup_message_headers_get_one(sent, "Range") : nullptr;
+        const UiRange part = uiRangeFor(asked ? asked : "", size);
+        GObjectPtr stream = a.g_memory_input_stream_new_from_data(data + part.from, (long) part.length, nullptr);
+        GObjectPtr response = a.webkit_uri_scheme_response_new(stream, (long long) part.length);
+        a.webkit_uri_scheme_response_set_status(response, (unsigned) part.status,
+                                                part.status == 200   ? "OK"
+                                                : part.status == 206 ? "Partial Content"
+                                                                     : "Range Not Satisfiable");
+        a.webkit_uri_scheme_response_set_content_type(response, mime.c_str());
+        void* headers = a.soup_message_headers_new(1); // SOUP_MESSAGE_HEADERS_RESPONSE
+        a.soup_message_headers_append(headers, "Accept-Ranges", "bytes");
+        if (!part.contentRange.empty())
+          a.soup_message_headers_append(headers, "Content-Range", part.contentRange.c_str());
+        a.webkit_uri_scheme_response_set_http_headers(response, headers); // takes them
+        a.webkit_uri_scheme_request_finish_with_response(request, response);
+        a.g_object_unref(response);
+        a.g_object_unref(stream);
+        return;
+      }
     }
   }
   if (data) {

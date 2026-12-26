@@ -71,6 +71,9 @@ inline const char* uiMimeFor(const std::string& path) {
       {"otf", "font/otf"},                   {"mp3", "audio/mpeg"},
       {"wav", "audio/wav"},                  {"ogg", "audio/ogg"},
       {"flac", "audio/flac"},                {"mp4", "video/mp4"},
+      {"m4a", "audio/mp4"},                  {"aac", "audio/aac"},
+      {"opus", "audio/ogg"},                 {"webm", "video/webm"},
+      {"mov", "video/quicktime"},
   };
   for (const auto& t : kTypes)
     if (ext == t.ext) return t.mime;
@@ -116,6 +119,61 @@ inline std::string uiAssetPath(const std::string& urlPath) {
     start = end + 1;
   }
   return out;
+}
+
+/** The part of a file a request asked for, and what the answer says of it. */
+struct UiRange {
+  /** 200 for all of it, 206 for a part, 416 for one it does not have. */
+  int status = 200;
+  size_t from = 0, length = 0;
+  /** The Content-Range header's value; empty with a 200. */
+  std::string contentRange;
+};
+
+/** What a request's Range header means for a file of `size` bytes (RFC 9110,
+ *  section 14): "bytes=100-199", "bytes=100-" or "bytes=-100". An <audio> or
+ *  a <video> asks this way to jump to the middle, and one that is always
+ *  given the whole file says it cannot be sought in and plays from its start.
+ *  Empty, not understood, or of several parts is all of the file, as the RFC
+ *  has it. */
+inline UiRange uiRangeFor(const std::string& header, size_t size) {
+  UiRange all;
+  all.length = size;
+  std::string h;
+  for (char c : header)
+    if (c != ' ' && c != '\t') h += c >= 'A' && c <= 'Z' ? (char) (c - 'A' + 'a') : c;
+  if (h.compare(0, 6, "bytes=") != 0) return all;
+  size_t at = 6;
+  // A number too large to hold is past the end of any file, which is all
+  // that matters of it. False with no digit there.
+  const auto number = [&](size_t& out) {
+    const size_t start = at;
+    out = 0;
+    for (; at < h.size() && h[at] >= '0' && h[at] <= '9'; ++at) {
+      const size_t digit = (size_t) (h[at] - '0');
+      out = out > (SIZE_MAX - digit) / 10 ? SIZE_MAX : out * 10 + digit;
+    }
+    return at > start;
+  };
+  size_t first = 0, last = 0;
+  const bool hasFirst = number(first);
+  if (at >= h.size() || h[at] != '-') return all;
+  ++at;
+  const bool hasLast = number(last);
+  if (at != h.size() || (!hasFirst && !hasLast) || (hasFirst && hasLast && last < first)) return all;
+  UiRange part;
+  if (hasFirst ? first >= size : last == 0 || size == 0) {
+    part.status = 416;
+    part.contentRange = "bytes */" + std::to_string(size);
+    return part;
+  }
+  part.status = 206;
+  part.from = hasFirst ? first : last < size ? size - last : 0;
+  const size_t end = hasFirst && hasLast && last < size - 1 ? last : size - 1; // the last byte, not past it
+  part.length = end - part.from + 1;
+  part.contentRange =
+      "bytes " + std::to_string(part.from) + "-" + std::to_string(end) + "/" + std::to_string(size);
+  return part;
 }
 
 /** The host name a plugin's page is served under, from the plugin's id:

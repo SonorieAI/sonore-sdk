@@ -493,7 +493,7 @@ inline void decideNavigationPolicy(id self, SEL, id, id action, id decisionHandl
 
 /** WKURLSchemeHandler: a request on sonore-ui://, answered at once from the
  *  owner's page and folder with a real HTTP response -- 200 and the file's
- *  type, or 404 -- so fetch() sees a status and a module its JavaScript type.
+ *  type, 206 and a part of it, or 404 -- so fetch() sees a status and a module its JavaScript type.
  *  Answered synchronously, so a stop can never arrive between the start and
  *  the answer, and there is nothing for stopSchemeTask to cancel. */
 inline void startSchemeTask(id self, SEL, id, id task) {
@@ -509,12 +509,27 @@ inline void startSchemeTask(id self, SEL, id, id task) {
   size_t size = 0;
   std::string mime = "text/plain; charset=utf-8";
   const bool found = owner && static_cast<const WebViewHost*>(owner)->lookUp(path, data, size, mime);
-  id headers = msg<id>(cls("NSDictionary"), sel_registerName("dictionaryWithObject:forKey:"), nsString(mime),
-                       nsString("Content-Type"));
+  id headers = msg<id>(cls("NSMutableDictionary"), sel_registerName("dictionaryWithObject:forKey:"),
+                       nsString(mime), nsString("Content-Type"));
+  int status = found ? 200 : 404;
+  if (found) {
+    // The part of it that was asked for: how a player jumps to the middle.
+    id asked = msg<id>(request, sel_registerName("valueForHTTPHeaderField:"), nsString("Range"));
+    const UiRange part = uiRangeFor(asked ? fromNsString(asked) : std::string(), size);
+    status = part.status;
+    data += part.from;
+    size = part.length;
+    const auto say = [&](const char* name, const std::string& value) {
+      msg<void>(headers, sel_registerName("setObject:forKey:"), nsString(value), nsString(name));
+    };
+    say("Accept-Ranges", "bytes");
+    say("Content-Length", std::to_string(size));
+    if (!part.contentRange.empty()) say("Content-Range", part.contentRange);
+  }
   using NewResponse = id (*)(id, SEL, id, long, id, id);
   id response = reinterpret_cast<NewResponse>(objc_msgSend)(
       msg<id>(cls("NSHTTPURLResponse"), sel_registerName("alloc")),
-      sel_registerName("initWithURL:statusCode:HTTPVersion:headerFields:"), url, (long) (found ? 200 : 404),
+      sel_registerName("initWithURL:statusCode:HTTPVersion:headerFields:"), url, (long) status,
       nsString("HTTP/1.1"), headers);
   msg<void>(task, sel_registerName("didReceiveResponse:"), response);
   if (response) msg<void>(response, sel_registerName("release"));

@@ -3206,7 +3206,8 @@ const MAP = [
    "sharedEnvironment"],
   ["extras", "WebBrowserComponent's resource provider (files served at the page's origin)",
    "ui_assets.h + sonore_add_ui(): a FOLDER compiled into the plugin -- the page, its " +
-   "ES modules, images, fonts, HDRIs, models, wasm -- as UiAsset entries of a UiAssets " +
+   "ES modules, images, fonts, HDRIs, models, wasm, and sounds and videos a part at a " +
+   "time (UiRange) -- as UiAsset entries of a UiAssets " +
    "table, served at the page's own origin by every backend: WebView2 answers " +
    "https://<label>.sonore.invalid/ from WebResourceRequested, WebKitGTK and WKWebView " +
    "a sonore-ui:// scheme (registered secure and CORS-enabled on GTK, where module " +
@@ -3219,8 +3220,9 @@ const MAP = [
    "Windows by webview_page_test (modules importing modules, all 256 byte values, " +
    "types, 404, a Worker, WebGL2 read back) and clap_ui_folder (a plugin built " +
    "with UI_DIR/UI_ENTRY whose page proves the same before it moves a parameter); " +
-   "the WebKitGTK, WKWebView and Android servers COMPILED (gcc, the Apple shim, the " +
-   "NDK and javac) and not yet run",
+   "and on Linux by web_editor_x11_test (two plugins with a folder each in one host, " +
+   "a module, part of a file, what the page stored); the WKWebView server run by hand " +
+   "on a Mac, the Android one COMPILED (the NDK and javac) and not yet run",
    "struct UiAssets"],
   ["extras", "WebSliderRelay / WebComboBoxRelay / WebToggleButtonRelay / " +
              "WebControlParameterIndexReceiver",
