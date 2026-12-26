@@ -633,6 +633,10 @@ void testTwoInstances(const std::string& root) {
     const bool refused = !writePresetFile(big, m, tooMuch, &why);
     check(refused && !why.empty() && readPresetFile(big, &back) && back.state == fakeState(8),
           "a state no preset can hold is refused, and the one there still loads: \"" + why + "\"");
+    why.clear();
+    const bool notOne = !writePresetFile(big, m, std::vector<uint8_t>(200, 7), &why);
+    check(notOne && !why.empty() && readPresetFile(big, &back) && back.state == fakeState(8),
+          "so are bytes that are no plugin's state, which saved and were then never listed: \"" + why + "\"");
     pathio::remove(big.c_str());
   }
 

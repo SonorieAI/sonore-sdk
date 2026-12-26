@@ -951,9 +951,10 @@ inline bool readPresetMetadata(const std::string& path, PresetMetadata* out, std
   return true;
 }
 
-/** Write a preset file through a temporary and a rename. One larger than the
- *  reader takes (256 MB) is refused, and what is there stays: it saved, over a
- *  preset that loaded, and then never opened again. */
+/** Write a preset file through a temporary and a rename. What the reader would
+ *  not take is refused, and what is there stays: one larger than 256 MB, or
+ *  with a `state` that is not what a Sonore plugin's save path writes. Either
+ *  saved, over a preset that loaded, and then never opened again. */
 inline bool writePresetFile(const std::string& path, const PresetMetadata& meta,
                             const std::vector<uint8_t>& state, std::string* why = nullptr) {
   // The state alone first: encoding is a copy of all of it.
@@ -962,6 +963,10 @@ inline bool writePresetFile(const std::string& path, const PresetMetadata& meta,
     return false;
   };
   if ((uint64_t) state.size() > detail::presets::kMaxFileBytes) return tooBig();
+  if (state.size() < 12 || std::memcmp(state.data(), "SNRS", 4) != 0) {
+    if (why) *why = "it is not a Sonore plugin's state";
+    return false;
+  }
   const std::vector<uint8_t> bytes = encodePresetFile(meta, state);
   if ((uint64_t) bytes.size() > detail::presets::kMaxFileBytes) return tooBig();
   if (detail::writeFileAtomically(path, bytes)) return true;

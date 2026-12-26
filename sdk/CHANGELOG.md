@@ -530,6 +530,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A `.vstpreset` whose list names one chunk again and again is read as fast as any other: the chunk was copied at each mention, seven seconds for a 2 MB file and four times that for each doubling. One refused part of the way leaves nothing in the result.
+- An LV2 bundle that describes many plugins in one file is scanned without reading that file again for each: 300 plugins took seven seconds.
+- `writePresetFile()`, and saving through `UserPresetStore`, refuse a state that is no Sonore plugin's. It was written, over a preset that loaded too, and then never listed or opened.
 - Names chosen to collide cannot hold a plugin up. A saved state, an SVG and a script keep the names they are given where a file's author could make every one land in the same place: 65,536 of them took a session 4 seconds to open, an SVG 16, and a script 45 against a time limit of one. `StateBag` and SVG ids are kept in order now, and the script engine's hash has a number in it that changes with every start.
 - `ZipFile`: an archive whose directory is damaged part of the way lists no entries after `openFromMemory()` returned false, as documented. It listed those before the damage.
 - An SVG with clipped or masked groups inside each other cannot hold an editor up: each group was measured with all it holds, uncounted, and a 110 KB file of fifty in one another took 70 seconds to open. Measuring has a limit now, as drawing has.

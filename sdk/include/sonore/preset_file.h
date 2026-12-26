@@ -198,22 +198,32 @@ inline bool readVstPreset(const char* path, Vst3PresetFile* out,
   // file, not a reason to allocate what it claims.
   if ((uint64_t) count * 20 + listOffset + 8 > bytes.size()) return false;
 
+  // Where the two chunks are, and copied once the list is read: it may name
+  // one of them any number of times, and copied at each, ten megabytes that
+  // name five of them 250,000 times were over a terabyte to copy. A list
+  // that turns out bad half way leaves nothing of it behind, either.
+  struct Chunk {
+    uint64_t offset = 0, size = 0;
+  } component, controller;
   for (uint32_t i = 0; i < count; ++i) {
     const uint8_t* entry = bytes.data() + listOffset + 8 + (size_t) i * 20;
     const uint64_t offset = getU64(entry + 4);
     const uint64_t size = getU64(entry + 12);
     if (offset > bytes.size() || size > bytes.size() - offset) return false;
 
-    const uint8_t* start = bytes.data() + offset;
-    if (std::memcmp(entry, "Comp", 4) == 0)
-      out->componentState.assign(start, start + size);
-    else if (std::memcmp(entry, "Cont", 4) == 0)
-      out->controllerState.assign(start, start + size);
+    Chunk found;
+    found.offset = offset;
+    found.size = size;
+    if (std::memcmp(entry, "Comp", 4) == 0) component = found;
+    else if (std::memcmp(entry, "Cont", 4) == 0) controller = found;
     // Anything else -- "Info" and whatever a future version adds -- is
     // skipped rather than refused. A file with more in it than this reader
     // knows about is still a valid preset.
   }
-  return !out->componentState.empty();
+  if (component.size == 0) return false;
+  out->componentState.assign(bytes.data() + component.offset, bytes.data() + component.offset + component.size);
+  out->controllerState.assign(bytes.data() + controller.offset, bytes.data() + controller.offset + controller.size);
+  return true;
 }
 
 } // namespace sonore

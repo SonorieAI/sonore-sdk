@@ -282,6 +282,46 @@ int main(int argc, char** argv) {
           "a parameter is in the same group and its value reads the same, hosted as a CLAP or a VST3");
   }
 
+  // Many plugins described in one file. It was read again for each of them:
+  // 400 took over ten seconds to scan.
+  {
+    const std::string bundle = sonoretest::tempPath("many-in-one.lv2");
+    std::filesystem::create_directories(bundle);
+    const std::string prefixes = "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n"
+                                 "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+                                 "@prefix doap: <http://usefulinc.com/ns/doap#> .\n"
+                                 "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n";
+    std::string manifest = prefixes, all = prefixes;
+    const int plugins = 400;
+    for (int i = 0; i < plugins; ++i) {
+      const std::string n = std::to_string(i), id = "<urn:example:many" + n + ">";
+      manifest += id + " a lv2:Plugin ; lv2:binary <many.so> ; rdfs:seeAlso <all.ttl> .\n";
+      all += id + " a lv2:Plugin , lv2:FilterPlugin ; doap:name \"Many " + n +
+             "\" ; doap:maintainer [ foaf:name \"Maker " + n + "\" ] ;\n  lv2:port ";
+      for (int k = 0; k < 24; ++k)
+        all += std::string(k ? " , " : "") + "[ a lv2:InputPort , lv2:ControlPort ; lv2:index " + std::to_string(k) +
+               " ; lv2:symbol \"c" + std::to_string(k) + "\" ; lv2:name \"C\" ; lv2:default 0.5 ]\n";
+      all += " .\n";
+    }
+    bool written = true;
+    for (const auto& f : {std::make_pair("/manifest.ttl", &manifest), std::make_pair("/all.ttl", &all)}) {
+      std::FILE* file = std::fopen((bundle + f.first).c_str(), "wb");
+      written = file && std::fwrite(f.second->data(), 1, f.second->size(), file) == f.second->size() && written;
+      if (file) std::fclose(file);
+    }
+    const auto began = std::chrono::steady_clock::now();
+    const auto found = sonore::host::describeFile(bundle);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    bool right = found.size() == (size_t) plugins;
+    for (size_t i = 0; right && i < found.size(); ++i)
+      right = found[i].name == "Many " + std::to_string(i) && found[i].vendor == "Maker " + std::to_string(i) &&
+              found[i].features == "http://lv2plug.in/ns/lv2core#FilterPlugin";
+    std::printf("       %d plugins in one file described in %.2f s\n", plugins, seconds);
+    check(written && right && seconds < 3.0, "a bundle describing 400 plugins in one file is read once, each with its own name and author");
+    std::error_code ignored;
+    std::filesystem::remove_all(bundle, ignored);
+  }
+
   // Somebody else's bundle may name the author on the plugin's lv2:project
   // instead -- the SDK's own did until REAPER showed nobody looks there but
   // lilv. Both are read.
@@ -2142,6 +2182,34 @@ int main(int argc, char** argv) {
       writeBytes(bytes);
       check(!sonore::readVstPreset(kPath, &read),
             "a count that cannot fit in the file is refused rather than allocated");
+    }
+
+    // One chunk, named 100,000 times: copied at each, 200 GB for a 2 MB file.
+    // And with the last entry pointing nowhere, nothing of it is handed over.
+    {
+      const uint32_t entries = 100000;
+      std::vector<uint8_t> bytes(56 + (size_t) entries * 20, 0);
+      const auto put = [&bytes](size_t at, uint64_t v, int n) {
+        for (int i = 0; i < n; ++i) bytes[at + (size_t) i] = (uint8_t) (v >> (8 * i));
+      };
+      std::memcpy(bytes.data(), "VST3", 4);
+      put(40, 48, 8);
+      std::memcpy(&bytes[48], "List", 4);
+      put(52, entries, 4);
+      for (uint32_t i = 0; i < entries; ++i) {
+        const size_t at = 56 + (size_t) i * 20;
+        std::memcpy(&bytes[at], "Comp", 4);
+        put(at + 12, bytes.size(), 8);
+      }
+      writeBytes(bytes);
+      const auto began = std::chrono::steady_clock::now();
+      const bool ok = sonore::readVstPreset(kPath, &read);
+      const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+      check(ok && read.componentState == bytes && seconds < 3.0, "a chunk listed 100,000 times is copied once");
+      put(56 + (size_t) (entries - 1) * 20 + 4, bytes.size() + 1, 8);
+      writeBytes(bytes);
+      check(!sonore::readVstPreset(kPath, &read) && read.componentState.empty() && read.controllerState.empty(),
+            "a list that is bad at its end leaves nothing of the file behind");
     }
     std::remove(kPath);
   }

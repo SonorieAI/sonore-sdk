@@ -6892,8 +6892,7 @@ namespace detail {
  * hundreds of questions.
  *
  * turtle::Document reads every triple to answer one object() or objects(),
- * which is right for a scan asking a bundle for its name and its binary.
- * Loading an LV2 plugin asks a dozen questions of every port and two of
+ * which is right for a question or two. Loading an LV2 plugin asks a dozen questions of every port and two of
  * every port of every preset: a plugin with 256 parameters and 16 presets
  * made thirteen thousand such reads of documents of up to twelve thousand
  * triples, 180 ms per instance, and nine seconds for a session with fifty.
@@ -9458,7 +9457,7 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
 /** A plugin's author the way lilv finds it: the foaf:name of a doap:maintainer
  *  on the plugin, else of one on the plugin's lv2:project. Empty when the
  *  bundle names nobody. */
-inline std::string lv2MaintainerName(const turtle::Document& doc, const std::string& plugin) {
+inline std::string lv2MaintainerName(const detail::TripleIndex& doc, const std::string& plugin) {
   const std::string doap = "http://usefulinc.com/ns/doap#";
   std::string who = doc.object(plugin, doap + "maintainer");
   if (who.empty()) {
@@ -9488,18 +9487,43 @@ inline void describeLv2Bundle(const std::string& bundlePath,
   const std::string lv2 = "http://lv2plug.in/ns/lv2core#";
   const std::string rdfs = "http://www.w3.org/2000/01/rdf-schema#";
   const std::string doap = "http://usefulinc.com/ns/doap#";
+  const detail::TripleIndex manifestIndex(manifest);
+  const std::vector<std::string> subjects = manifest.subjectsOfType(lv2 + "Plugin");
 
-  for (const std::string& subject : manifest.subjectsOfType(lv2 + "Plugin")) {
+  // A file several plugins share is read once and kept. Read again for each,
+  // and searched from its start each time, a bundle of 300 plugins described
+  // in one file took seven seconds to scan. One plugin's own file is let go
+  // of as soon as it is read, so a bundle is never in memory whole for that.
+  struct Read {
+    turtle::Document doc;
+    std::unique_ptr<detail::TripleIndex> index; // null: missing, or not Turtle
+  };
+  std::map<std::string, int> uses;
+  for (const std::string& subject : subjects)
+    for (const std::string& also : manifestIndex.objects(subject, rdfs + "seeAlso")) ++uses[also];
+  std::map<std::string, std::unique_ptr<Read>> shared;
+  const auto readFile = [&](const std::string& also) {
+    std::unique_ptr<Read> read(new Read);
+    std::FILE* extra = ::sonore::pathio::open(bundleFile(bundlePath, also).c_str(), "rb");
+    if (!extra) return read;
+    std::string more;
+    while ((got = std::fread(buffer, 1, sizeof(buffer), extra)) > 0) more.append(buffer, got);
+    std::fclose(extra);
+    if (turtle::parse(more, bundlePath, &read->doc)) read->index.reset(new detail::TripleIndex(read->doc));
+    return read;
+  };
+
+  for (const std::string& subject : subjects) {
     PluginDescription d;
     d.path = bundlePath;
     d.format = "LV2";
     d.id = subject; // the plugin URI, which is what identifies it everywhere
-    d.name = manifest.object(subject, doap + "name");
-    d.vendor = lv2MaintainerName(manifest, subject);
+    d.name = manifestIndex.object(subject, doap + "name");
+    d.vendor = lv2MaintainerName(manifestIndex, subject);
     // The categories are lv2core's classes; a doap:Project, which a plugin
     // often is as well, says nothing about what it does. Either file may name
     // them.
-    const auto readKind = [&](const turtle::Document& doc) {
+    const auto readKind = [&](const detail::TripleIndex& doc) {
       for (const std::string& type :
            doc.objects(subject, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type")) {
         if (type == lv2 + "Plugin" || type.compare(0, lv2.size(), lv2) != 0) continue;
@@ -9509,20 +9533,24 @@ inline void describeLv2Bundle(const std::string& bundlePath,
         if (type.find("Instrument") != std::string::npos) d.isInstrument = true;
       }
     };
-    readKind(manifest);
+    readKind(manifestIndex);
 
     // The real description usually lives in a second file. Read it for the
     // name, the author and the category, because a manifest is deliberately
     // thin.
-    for (const std::string& also : manifest.objects(subject, rdfs + "seeAlso")) {
-      std::FILE* extra =
-          ::sonore::pathio::open(bundleFile(bundlePath, also).c_str(), "rb");
-      if (!extra) continue;
-      std::string more;
-      while ((got = std::fread(buffer, 1, sizeof(buffer), extra)) > 0) more.append(buffer, got);
-      std::fclose(extra);
-      turtle::Document doc;
-      if (!turtle::parse(more, bundlePath, &doc)) continue;
+    for (const std::string& also : manifestIndex.objects(subject, rdfs + "seeAlso")) {
+      std::unique_ptr<Read> own;
+      const Read* read = nullptr;
+      if (uses[also] > 1) {
+        std::unique_ptr<Read>& kept = shared[also];
+        if (!kept) kept = readFile(also);
+        read = kept.get();
+      } else {
+        own = readFile(also);
+        read = own.get();
+      }
+      if (!read->index) continue;
+      const detail::TripleIndex& doc = *read->index;
       if (d.name.empty()) d.name = doc.object(subject, doap + "name");
       if (d.vendor.empty()) d.vendor = lv2MaintainerName(doc, subject);
       readKind(doc);
