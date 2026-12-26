@@ -371,6 +371,8 @@ clap_process_status pluginProcess(const clap_plugin_t* p, const clap_process_t* 
       out.data32[c][i] = (isFilm(p) ? (float) (kFilm[c] + 1) : 2.0f) * in.data32[c][i] + (side ? side[i] : 0.0f);
   if (v->outputCount > 1)
     for (uint32_t i = 0; i < frames; ++i) process->audio_outputs[1].data32[0][i] = 1.0f;
+  // One block it cannot do, half of it in the output already.
+  if (in.data32[0][0] == 0.75f) return CLAP_PROCESS_ERROR;
   return CLAP_PROCESS_CONTINUE;
 }
 const void* pluginGetExtension(const clap_plugin_t* p, const char* id) {

@@ -1785,7 +1785,10 @@ public:
     p.audio_outputs_count = (uint32_t) outBuses_.size();
     p.in_events = &inEvents_;
     p.out_events = &outEvents_;
-    plugin_->process(plugin_, &p);
+    // Failed: CLAP has what is in the output "discarded", and it may be
+    // anything. It was played.
+    if (plugin_->process(plugin_, &p) == CLAP_PROCESS_ERROR)
+      for (float* out : outPtrs_) std::memset(out, 0, frames * sizeof(float));
     pending_.heard();
     steadyTime_ += frames;
     endSideBuses(frames);
@@ -4087,6 +4090,8 @@ struct ComponentHandler {
   /** Set when it reports kLatencyChanged, kIoChanged or kReloadComponent: it
    *  must be set up and activated again before the change applies. */
   std::atomic<bool> restartRequested{false};
+  /** Set when it reports kMidiCCAssignmentChanged: another knob was learned. */
+  std::atomic<bool> midiMapStale{false};
   /** Gestures and values, for the owner's drain. A lock-free queue rather
    *  than the vector it was: an edit from the audio thread met the main
    *  thread copying and clearing that vector, and grew it, allocating, on
@@ -4235,6 +4240,8 @@ inline Steinberg_tresult SMTG_STDMETHODCALLTYPE chRestartComponent(void* self,
   // Ignored as well, so the first names were the only ones ever shown.
   if (flags & (Steinberg_Vst_RestartFlags_kParamTitlesChanged | Steinberg_Vst_RestartFlags_kReloadComponent))
     h->infoStale.store(true, std::memory_order_release);
+  if (flags & (Steinberg_Vst_RestartFlags_kMidiCCAssignmentChanged | Steinberg_Vst_RestartFlags_kReloadComponent))
+    h->midiMapStale.store(true, std::memory_order_release);
   // kReloadComponent asks for the plugin to be made again from nothing. Set
   // up and activated again is what hosts commonly do for it, and this one.
   if (flags & (Steinberg_Vst_RestartFlags_kLatencyChanged | Steinberg_Vst_RestartFlags_kIoChanged |
@@ -5076,6 +5083,7 @@ public:
     // that reads them.
     if (handler_.infoStale.load(std::memory_order_acquire)) refreshParameterInfo();
     if (listStale_) readParameters();
+    readMidiMap();
     readBusKinds();
 
     maxBlock_ = maxBlockSize > 0 ? maxBlockSize : 1;
@@ -5453,6 +5461,7 @@ public:
 
   size_t drainParameterEdits(std::vector<ParamEdit>& out) override {
     flushWhileIdle();
+    if (handler_.midiMapStale.load(std::memory_order_acquire)) readMidiMap();
     const size_t before = out.size();
     std::vector<ParamEdit> early;
     early.swap(early_);
@@ -5566,6 +5575,32 @@ private:
   /** Looked up once, because CC and pitch bend have no event form in this
    *  format and every block that carries one needs the mapping. */
   Steinberg_Vst_IMidiMapping* midiMapping_ = nullptr;
+  /** What it answered, for each channel and controller: a parameter's id, or
+   *  kUnmapped. It is the UI thread's to ask, and process() asked it for every
+   *  message -- of a plugin that may be changing it, its user having just
+   *  learned a knob. Each entry is read by itself, so a block that meets the
+   *  table half read again has old answers and new ones, and no wrong one. */
+  std::unique_ptr<std::atomic<uint32_t>[]> midiMap_;
+  static constexpr uint32_t kUnmapped = 0xFFFFFFFFu;
+  static constexpr int kMappedControllers = Steinberg_Vst_ControllerNumbers_kCtrlProgramChange + 1;
+  /** [main-thread] */
+  void readMidiMap() {
+    handler_.midiMapStale.store(false, std::memory_order_release); // and then the answers: a later one says so again
+    if (!midiMapping_) return;
+    if (!midiMap_) {
+      midiMap_.reset(new std::atomic<uint32_t>[(size_t) (16 * kMappedControllers)]);
+      for (int i = 0; i < 16 * kMappedControllers; ++i) midiMap_[(size_t) i].store(kUnmapped, std::memory_order_relaxed);
+    }
+    for (int channel = 0; channel < 16; ++channel)
+      for (int controller = 0; controller < kMappedControllers; ++controller) {
+        Steinberg_Vst_ParamID id = 0;
+        const bool mapped = midiMapping_->lpVtbl->getMidiControllerAssignment(
+                                midiMapping_, 0, (Steinberg_int16) channel, (Steinberg_Vst_CtrlNumber) controller,
+                                &id) == Steinberg_kResultOk;
+        midiMap_[(size_t) (channel * kMappedControllers + controller)].store(mapped ? (uint32_t) id : kUnmapped,
+                                                                            std::memory_order_relaxed);
+      }
+  }
   bool controllerIsSeparate_ = false;
   /** The two halves' IConnectionPoints, joined at load and parted at unload,
    *  for a plugin whose controller is a separate object. */
@@ -6008,6 +6043,7 @@ inline void Vst3Plugin::readCapabilities() {
   if (!controller_) return;
 
   readParameters();
+  readMidiMap();
 }
 
 inline void Vst3Plugin::readGroups() {
@@ -6265,8 +6301,11 @@ inline void Vst3Plugin::tellController(std::vector<ParamEdit>& out) {
       told_.push_back({turn * 4 + (isProgram(i) ? 0u : 2u), i, value, false});
     }
   for (size_t i = 0; made && i < outBoxCount_; ++i)
-    if (takeFrom(outBoxes_[i], i, value, madeLeft))
-      told_.push_back({outBoxes_[i].turn.load(std::memory_order_relaxed) * 4 + 3u, i, value, true});
+    if (takeFrom(outBoxes_[i], i, value, madeLeft)) {
+      const uint64_t turn = outBoxes_[i].turn.load(std::memory_order_relaxed);
+      if (isProgram(i)) program = (std::max)(program, turn);
+      told_.push_back({turn * 4 + (isProgram(i) ? 0u : 3u), i, value, true});
+    }
   if (heardLeft) heardAny_.store(true, std::memory_order_release);
   if (madeLeft) outAny_.store(true, std::memory_order_release);
   const uint32_t loads = loads_.load(std::memory_order_acquire);
@@ -6546,7 +6585,7 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   // speaks twice on one sample, with another in between (two registered
   // parameters, one after the other), therefore has the second a sample later,
   // and nothing after it any earlier.
-  if (midi && midiMapping_) {
+  if (midi && midiMap_) {
     const size_t firstController = queues_.size();
     const int lastFrame = (int) frames - 1;
     Steinberg_int32 earliest = 0;
@@ -6569,11 +6608,10 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
         normalised = m.getProgramChangeNumber() / 127.0;
       }
       if (controller < 0 || controllerMoves_.size() >= controllerMoves_.capacity()) continue;
-      Steinberg_Vst_ParamID id = 0;
-      if (midiMapping_->lpVtbl->getMidiControllerAssignment(
-              midiMapping_, 0, (Steinberg_int16) (m.getChannel() - 1),
-              (Steinberg_Vst_CtrlNumber) controller, &id) != Steinberg_kResultOk)
-        continue;
+      const uint32_t mapped = midiMap_[(size_t) ((m.getChannel() - 1) * kMappedControllers + controller)].load(
+          std::memory_order_relaxed);
+      if (mapped == kUnmapped) continue;
+      const auto id = (Steinberg_Vst_ParamID) mapped;
       size_t slot = firstController;
       while (slot < queues_.size() && queues_[slot].id != id) ++slot;
       if (slot == queues_.size()) {
@@ -6609,6 +6647,20 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       ParamQueue& queue = queues_[move.queue];
       const size_t at = (size_t) (queue.points - controllerPoints_.data()) + (size_t) queue.count++;
       controllerPoints_[at] = move.point;
+    }
+    // A listed parameter moved so is moved for the plugin's window and for the
+    // caller too. Only the processor was told: a filter followed the wheel, and
+    // the knob, parameterValue() and a recording of it stayed where they were.
+    // The hidden ones are the plugin's own way in for MIDI, and no knob.
+    for (size_t slot = firstController; slot < queues_.size(); ++slot) {
+      const int index = paramIndex_.find((uint32_t) queues_[slot].id);
+      if (index < 0 || (size_t) index >= outBoxCount_) continue;
+      const double value = queues_[slot].points[queues_[slot].count - 1].value;
+      if (hasProgramParam_ && queues_[slot].id == programParam_)
+        std::fill(held_.begin(), held_.end(), std::numeric_limits<double>::quiet_NaN());
+      if ((size_t) index < held_.size()) held_[(size_t) index] = value;
+      outBoxes_[(size_t) index].put(value, blockLoads_, blockTurn_);
+      outAny_.store(true, std::memory_order_release);
     }
   }
 
@@ -6758,6 +6810,7 @@ inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
     MemoryStream controllerStream(&controller);
     controller_->lpVtbl->setState(controller_, (Steinberg_IBStream*) &controllerStream);
   }
+  readMidiMap(); // the knobs its user learned are in there
   return true;
 }
 

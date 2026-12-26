@@ -278,6 +278,12 @@ int main(int argc, char** argv) {
     check(r.resets == 1, line);
   }
   {
+    const Result r = run(found, "com.sonorie.test.bus.stereo", {0.75f, -0.5f});
+    std::snprintf(line, sizeof(line), "a block the plugin says it failed is silence, not what it left (%.3f, %.3f)",
+                  r.first.size() > 0 ? r.first[0] : -9.0f, r.first.size() > 1 ? r.first[1] : -9.0f);
+    check(r.first.size() == 2 && r.first[0] == 0.0f && r.first[1] == 0.0f, line);
+  }
+  {
     const Result r = run(found, "com.sonorie.test.bus.reluctant", {0.25f, -0.5f});
     const auto at = [&r](size_t i) { return i < r.blockFirst.size() ? r.blockFirst[i] : -9.0f; };
     std::snprintf(line, sizeof(line), "a plugin that refuses to start twice: two blocks left as "

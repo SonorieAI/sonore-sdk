@@ -636,6 +636,66 @@ int main(int argc, char** argv) {
     check(loaded && readEnv("SONORE_SPLIT_P100") == 0 && readEnv("SONORE_SPLIT_P200") == 0, line);
   }
 
+  // ── A knob moved by a MIDI controller ────────────────────────────────────
+  //
+  // Which parameter a controller moves is the plugin's to say, on the UI
+  // thread. The host asked it on the audio thread, message by message, and
+  // told the processor alone what came of it.
+  {
+    clearEnv("SONORE_SPLIT_CC_ELSEWHERE");
+    setEnv("SONORE_SPLIT_CC", "74");
+    auto learned = sonore::host::loadPlugin(found.front());
+    learned->prepare(48000.0, 256, 2);
+    std::vector<float> l(256), r(256);
+    float* ch[2] = {l.data(), r.data()};
+    const auto play = [&](int cc, int value) {
+      std::thread([&] {
+        sonore::AudioBlock<float> io(ch, 2, 256);
+        sonore::MidiBuffer midi;
+        if (cc >= 0) midi.addEvent(sonore::MidiMessage::controlChange(0, cc, value), 10);
+        learned->process(io, &midi);
+      }).join();
+    };
+    std::vector<sonore::host::ParamEdit> edits;
+    play(-1, 0);
+    learned->drainParameterEdits(edits);
+    edits.clear();
+    play(74, 127);
+    const int processor = readEnv("SONORE_SPLIT_P100");
+    learned->drainParameterEdits(edits);
+    bool said = false;
+    for (const auto& e : edits)
+      said = said || (e.kind == sonore::host::ParamEdit::Kind::kValue && e.index == 0 && e.value == 1.0);
+    std::snprintf(line, sizeof(line), "a controller moves the processor (%d), the plugin's window (%.2f) and is told "
+                  "to the caller (%s)", processor, learned->parameterValue(0), said ? "yes" : "no");
+    check(processor == 1000 && learned->parameterValue(0) == 1.0 && said, line);
+    // Another one is learned, while the song plays.
+    setEnv("SONORE_SPLIT_CC", "75");
+    setEnv("SONORE_SPLIT_RESTART", "32"); // kMidiCCAssignmentChanged
+    play(-1, 0);
+    clearEnv("SONORE_SPLIT_RESTART");
+    learned->drainParameterEdits(edits);
+    play(74, 32);
+    const int old = readEnv("SONORE_SPLIT_P100");
+    play(75, 0);
+    learned->drainParameterEdits(edits);
+    std::snprintf(line, sizeof(line), "another is learned: the old one moves nothing (%d), the new one does (%d, %.2f)",
+                  old, readEnv("SONORE_SPLIT_P100"), learned->parameterValue(0));
+    check(old == 1000 && readEnv("SONORE_SPLIT_P100") == 0 && learned->parameterValue(0) == 0.0, line);
+    // And one comes with a session.
+    std::vector<uint8_t> blob;
+    learned->saveState(blob);
+    setEnv("SONORE_SPLIT_CC", "76");
+    learned->loadState(blob.data(), blob.size());
+    play(76, 127);
+    check(readEnv("SONORE_SPLIT_P100") == 1000, "and one that came with a session is heard");
+    std::snprintf(line, sizeof(line), "the plugin is never asked on another thread (%d times)",
+                  readEnv("SONORE_SPLIT_CC_ELSEWHERE"));
+    check(readEnv("SONORE_SPLIT_CC_ELSEWHERE") == 0, line);
+    learned.reset();
+    clearEnv("SONORE_SPLIT_CC");
+  }
+
   // ── The controller's own state ───────────────────────────────────────────
   //
   // A plugin keeps some state in its controller alone -- an editor's open

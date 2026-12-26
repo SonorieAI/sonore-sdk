@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -511,6 +512,12 @@ struct Controller {
   CtrlFace<Steinberg_Vst_IConnectionPointVtbl> connection;
   CtrlFace<Steinberg_Vst_IUnitInfoVtbl> units;
   CtrlFace<Steinberg_Vst_ChannelContext_IInfoListenerVtbl> track;
+  /** With SONORE_SPLIT_CC set as it is made: that MIDI controller, whichever
+   *  it is when asked, moves the visible parameter. Asked on any thread but
+   *  the one it was made on, it counts SONORE_SPLIT_CC_ELSEWHERE. */
+  CtrlFace<Steinberg_Vst_IMidiMappingVtbl> midi;
+  bool learns = readEnv("SONORE_SPLIT_CC") != 0;
+  std::thread::id home = std::this_thread::get_id();
   /** With SONORE_SPLIT_UNITS set as it is made: three units, two lists of
    *  programs and a parameter to choose from each, the first one hidden. */
   bool parts = readEnv("SONORE_SPLIT_UNITS") != 0;
@@ -542,6 +549,8 @@ Steinberg_tresult queryController(Controller* c, const Steinberg_TUID iid, void*
     *obj = &c->track;
   else if (c->parts && sameIid(iid, Steinberg_Vst_IUnitInfo_iid))
     *obj = &c->units;
+  else if (c->learns && sameIid(iid, Steinberg_Vst_IMidiMapping_iid))
+    *obj = &c->midi;
   else {
     *obj = nullptr;
     return Steinberg_kNoInterface;
@@ -929,6 +938,24 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE tInfos(void*, struct Steinberg_Vst_IAtt
 }
 Steinberg_Vst_ChannelContext_IInfoListenerVtbl kTrackVtbl = {tQuery, tAddRef, tRelease, tInfos};
 
+using MFace = CtrlFace<Steinberg_Vst_IMidiMappingVtbl>;
+Steinberg_tresult SMTG_STDMETHODCALLTYPE mQuery(void* p, const Steinberg_TUID iid, void** o) {
+  return queryController(ctrl<MFace>(p), iid, o);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE mAddRef(void* p) {
+  return (Steinberg_uint32) (ctrl<MFace>(p)->refs.fetch_add(1) + 1);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE mRelease(void* p) { return releaseController(ctrl<MFace>(p)); }
+Steinberg_tresult SMTG_STDMETHODCALLTYPE mAssignment(void* p, Steinberg_int32, Steinberg_int16,
+                                                     Steinberg_Vst_CtrlNumber cc, Steinberg_Vst_ParamID* id) {
+  if (std::this_thread::get_id() != ctrl<MFace>(p)->home)
+    writeEnv("SONORE_SPLIT_CC_ELSEWHERE", readEnv("SONORE_SPLIT_CC_ELSEWHERE") + 1);
+  if (!id || cc != readEnv("SONORE_SPLIT_CC")) return Steinberg_kResultFalse;
+  *id = 100;
+  return Steinberg_kResultOk;
+}
+Steinberg_Vst_IMidiMappingVtbl kMidiMappingVtbl = {mQuery, mAddRef, mRelease, mAssignment};
+
 // ── The factory ─────────────────────────────────────────────────────────────
 
 Steinberg_tresult SMTG_STDMETHODCALLTYPE fQuery(void* self, const Steinberg_TUID iid, void** obj) {
@@ -976,6 +1003,7 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE fCreate(void*, Steinberg_FIDString cid,
     c->connection = {&kControllerConnectionVtbl, c};
     c->units = {&kUnitVtbl, c};
     c->track = {&kTrackVtbl, c};
+    c->midi = {&kMidiMappingVtbl, c};
     const Steinberg_tresult r = queryController(c, iid, obj);
     releaseController(c);
     return r;

@@ -531,6 +531,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Hosted VST3 plugins: a parameter moved by a MIDI controller (`IMidiMapping`) is told to the plugin's own window, to `parameterValue()` and by `drainParameterEdits()`; only its processor heard of it. The mapping is asked for on the main thread, where the format has it, and again when the plugin says that it changed or a session is loaded. It was asked for on the audio thread, for every message.
+- Hosted CLAP plugins: a block the plugin answers with `CLAP_PROCESS_ERROR` is silence. What it had left in its output was played.
 - `LAMEEncoderAudioFormat::write` over an earlier export: a disk with no room for the new one cost the user the old one too. It is as it was, as with every other export.
 - `Quaternion::toAngleAxis`: a rotation of less than about half a thousandth of a radian came back as none, and a little above that both the angle and the length of the axis were percents out.
 - `ColourSelector`: swatches given before it had a size, as in an editor's constructor, took a row each at the first layout and left the square no height. The alpha slider no longer moves the hue or the saturation, and Shift with an arrow key steps a channel by one; it did nothing.
