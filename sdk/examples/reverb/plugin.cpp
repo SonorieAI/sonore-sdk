@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <sonore/dsp.h>
+#include <sonore/files.h>
 #include <sonore/fft.h>
 #include <sonore/impulse.h>
 #include <sonore/state_bag.h>
@@ -48,10 +49,11 @@ struct SonoreDsp {
    *  sampler example's bank handover, for the same reason. */
   struct Room {
     RoomConvolver left, right;
+    Room* next = nullptr; // link in the retired stack
   };
   Room* room = nullptr;                // process()'s, between prepares
   std::atomic<Room*> pending{nullptr}; // main -> audio, at most one waiting
-  std::atomic<Room*> retired{nullptr}; // audio -> main, freed on the next load
+  std::atomic<Room*> retired{nullptr}; // audio -> main, a stack, freed on the next load
   /** The response being loaded, between a build or a file read and the Room
    *  it goes into: loadInto() lets the samples go once the convolvers hold
    *  them as spectra, and keeps only the length. Held after that, they were
@@ -94,7 +96,7 @@ struct SonoreDsp {
   ~SonoreDsp() {
     delete room;
     delete pending.exchange(nullptr);
-    delete retired.exchange(nullptr);
+    collectRetired();
   }
   SonoreDsp(const SonoreDsp&) = delete;
   SonoreDsp& operator=(const SonoreDsp&) = delete;
@@ -106,7 +108,7 @@ struct SonoreDsp {
       delete room;
       room = next;
     }
-    delete retired.exchange(nullptr);
+    collectRetired();
     // An impulse recorded at one rate and played at another is TRANSPOSED, so
     // the response is rebuilt whenever the session rate changes.
     if (spec.sampleRate != hostRate || impulseLength == 0) {
@@ -199,16 +201,26 @@ struct SonoreDsp {
   }
 
   /** [main-thread] Load the current impulse into a fresh Room and hand it to
-   *  the audio thread. The Room retired by the LAST handover is freed first,
-   *  so the audio thread always finds that slot empty when it retires one --
-   *  it never has to free anything itself. */
+   *  the audio thread, which never has to free anything itself. */
   void publishImpulse() {
-    delete retired.exchange(nullptr, std::memory_order_acq_rel);
+    collectRetired();
     Room* next = new Room();
     loadInto(*next);
     // One still waiting was never seen by the audio thread -- the exchange is
     // the proof -- so it is this thread's to free.
     delete pending.exchange(next, std::memory_order_acq_rel);
+  }
+
+  /** [main-thread] Free what the audio thread has finished with. A stack,
+   *  because it may retire two between two loads: a Room waiting while this
+   *  ran, and the one published a moment later. With a slot for one, the
+   *  first of them was lost, three megabytes at a time. */
+  void collectRetired() {
+    for (Room* r = retired.exchange(nullptr, std::memory_order_acquire); r;) {
+      Room* next = r->next;
+      delete r;
+      r = next;
+    }
   }
 
   /** What the host must compensate for. One block, because that is what a
@@ -245,7 +257,8 @@ struct SonoreDsp {
   }
 
   void saveState(sonore::StateBag& bag) const {
-    bag.setString("impulsePath", impulsePath.empty() ? missingPath : impulsePath);
+    bag.setFile("impulsePath", impulsePath.empty() ? missingPath : impulsePath);
+    if (impulsePath.empty() && !missingPath.empty()) bag.setBool("impulseMissing", true); // for a page
   }
 
   void loadState(const sonore::StateBag& bag) {
@@ -256,16 +269,21 @@ struct SonoreDsp {
       return;
     }
     missingPath.clear();
-    if (!path.empty() && impulse.loadFromFile(path.c_str(), hostRate)) {
-      impulsePath = path;
+    // Where it was, or where it is now: the project may be another machine's.
+    const std::string found = sonore::findMovedFile(path, {sonore::homeDirectory()});
+    if (!found.empty() && found == impulsePath) return;
+    if (!found.empty() && impulse.loadFromFile(found.c_str(), hostRate)) {
+      impulsePath = found;
       publishImpulse();
       return;
     }
-    // The file moved, or the session came from another machine. The built-in
-    // room means the plugin still reverberates, which beats a bypass the user
-    // cannot diagnose.
-    buildDemoImpulse(hostRate);
+    // It is nowhere here. The built-in room means the plugin still
+    // reverberates, which beats a bypass the user cannot diagnose. Where it
+    // plays already it is left alone: a host restores the state at every undo,
+    // and a new room cut the tail of the old one each time.
     missingPath = path;
+    if (impulsePath.empty()) return;
+    buildDemoImpulse(hostRate);
     publishImpulse();
   }
 
@@ -275,9 +293,11 @@ struct SonoreDsp {
     if (Room* next = pending.exchange(nullptr, std::memory_order_acq_rel)) {
       Room* old = room;
       room = next;
-      // Always empty: publishImpulse() frees the previous one before it
-      // publishes, and only a publish leads here.
-      retired.exchange(old, std::memory_order_acq_rel);
+      // A CAS, because the main thread may take the whole stack meanwhile.
+      old->next = retired.load(std::memory_order_relaxed);
+      while (!retired.compare_exchange_weak(old->next, old, std::memory_order_release,
+                                            std::memory_order_relaxed)) {
+      }
     }
     RoomConvolver& left = room->left;
     RoomConvolver& right = room->right;

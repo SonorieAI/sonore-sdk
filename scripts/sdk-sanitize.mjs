@@ -185,8 +185,9 @@ done
 run fuzz_images $O/fuzz_images --iterations 100
 
 echo "== the sampler and reverb handovers, the two-thread plugin probe, and the threads of the system and audio-source tests: ASan, then ThreadSanitizer"
-run sampler_asan $O/sampler_stress 5
-run reverb_asan $O/reverb_stress 3
+# What one thread hands the other has to be freed by somebody.
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=0 run sampler_asan $O/sampler_stress 5
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=0 run reverb_asan $O/reverb_stress 3
 build $O/concurrency_asan $S/tests/concurrency_test.cpp -pthread $INC -ldl
 run concurrency_asan $O/concurrency_asan 4
 # And the read-ahead thread: it woke to a reference into a list that had moved.

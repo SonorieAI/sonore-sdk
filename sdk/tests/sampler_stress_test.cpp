@@ -338,6 +338,47 @@ int main(int argc, char** argv) {
   check(hookLoaded && dirtyOnce && cancelIgnored,
         "a file picked through the wrapper's loadFile hook loads, and marks the session changed once");
   check(demoShared, "two instances on the demo sample share one copy of its 52920 frames");
+  // An undo in the host: the state it saved a moment ago is loaded again,
+  // while a note is held. The sample was read again and the note stopped.
+  {
+    const std::string path = dir + "/sonore-sampler-undo.wav";
+    const std::vector<float> tone(48000, 0.25f);
+    check(sonore::writeWav(path.c_str(), tone.data(), tone.size(), 1, 48000), "a sample is written");
+    std::unique_ptr<SonoreDsp> held(new SonoreDsp());
+    held->prepare(spec);
+    held->loadFile("sample", path.c_str());
+    std::vector<float> l(256), r(256);
+    float* ch[2] = {l.data(), r.data()};
+    const float params[4] = {0.001f, 0.05f, 0.0f, 0.0f};
+    sonore::MidiBuffer midi, midiOut;
+    sonore::NoteExpressionBuffer expr;
+    sonore::AudioBlock<float> aux[1] = {};
+    float* scp[2] = {nullptr, nullptr};
+    sonore::AudioBlock<float> sc(scp, 2, 0);
+    auto run = [&] {
+      sonore::AudioBlock<float> block(ch, 2, 256);
+      sonore::ProcessContext ctx{block, aux, 0, sc, midi, midiOut, nullptr, &expr};
+      held->process(ctx, params);
+      midi.clear();
+    };
+    midi.addEvent(sonore::MidiMessage::noteOn(0, 60, 127), 0);
+    run();
+    sonore::StateBag undo, after;
+    held->saveState(undo);
+    held->loadState(undo);
+    run();
+    check(held->activeVoices() == 1, "a note held through an undo in the host goes on");
+    std::remove(path.c_str());
+    held->loadState(undo);
+    run();
+    held->saveState(after);
+    check(held->activeVoices() == 1 && after.getString("samplePath") == path,
+          "...and one whose file was deleted since is still played");
+    undo.setInt("rootNote", 62);
+    held->loadState(undo);
+    held->saveState(after);
+    check(after.getBool("sampleMissing", false), "...while a state that asks for something else is looked for");
+  }
   // A file this machine does not have: the demo plays, and the session keeps
   // the file's name and note. Both were saved as the demo's, and a session
   // opened once where the file is not had lost them.

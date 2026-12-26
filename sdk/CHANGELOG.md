@@ -533,6 +533,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- The sampler example keeps its sample loaded through an undo in the host, which restores a plugin's whole state for one turn of a knob. The file was read again and every sounding note stopped, and a file deleted since then turned into the demo.
+- The reverb example no longer loses a room, three megabytes of it, when two are taken up by the audio thread between two loads. Its impulse file is marked as one, so an LV2 host keeps it with the session; it is looked for in the user's home when it has moved; and an undo while it is missing leaves the tail ringing.
 - A page whose CLAP editor is hidden while its file dialog is up hears which file was chosen when it is shown again, and so does one waiting for its licence to be accepted. On Windows a hidden page is told nothing, and the answer was said once.
 - A double click on a page's Load button opens one file dialog. The second click waited behind the first dialog and opened another as it closed; a page may ask for the same purpose again a second later, or as soon as it was answered.
 - A plugin removed, or a project closed, while the plugin's file dialog is up no longer takes the DAW down. The dialog runs the DAW's message loop, and the answer was handed to a plugin that had been destroyed in it: CLAP, VST3, AU and AAX; LV2 was guarded. The preset bar's Import and Export had the same fault when the editor was closed.
