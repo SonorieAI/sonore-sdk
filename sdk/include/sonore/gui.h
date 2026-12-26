@@ -1422,24 +1422,41 @@ public:
   /** One message from the page, on to `sink`. Ready is a new document: what
    *  the one before it held is let go of first. */
   void deliver(const Sink& sink, const BridgeMessage& m) {
+    const bool held = std::find(params_.begin(), params_.end(), m.index) != params_.end();
     switch (m.kind) {
       case BridgeMessage::Kind::None: return;
       case BridgeMessage::Kind::Ready: letGo(sink); break;
       case BridgeMessage::Kind::GestureBegin:
+        // The host hears one begin for each end. One it never got an end for
+        // leaves the parameter held, and an end too many is one it did not ask
+        // for: a drag let go of here still says end when its button comes up.
         // A page has ten fingers; the bound is for one that invents indices.
-        if (params_.size() < 256 && std::find(params_.begin(), params_.end(), m.index) == params_.end())
-          params_.push_back(m.index);
+        if (hidden_ || held || params_.size() >= 256) return;
+        params_.push_back(m.index);
         break;
       case BridgeMessage::Kind::GestureEnd:
+        if (!held) return;
         params_.erase(std::remove(params_.begin(), params_.end(), m.index), params_.end());
         break;
       case BridgeMessage::Kind::NoteOn:
+        if (hidden_) return; // said just before it was hidden, heard just after
+        [[fallthrough]];
       case BridgeMessage::Kind::NoteOff:
         if (m.note >= 0 && m.note < 128) notes_.set((size_t) m.note, m.kind == BridgeMessage::Kind::NoteOn);
         break;
       default: break;
     }
     if (sink) sink(m); // last: the page may have closed the editor with it
+  }
+
+  /**
+   * The page is hidden, or shown again. Hidden, it hears no button and no key
+   * come up -- on Windows it does not even run -- so what it holds is let go
+   * of, and it takes hold of nothing until it is seen.
+   */
+  void setShown(bool shown, const Sink& sink) {
+    hidden_ = !shown;
+    if (hidden_) letGo(sink);
   }
 
   /** The page has gone: its notes are released and its gestures ended. */
@@ -1467,6 +1484,7 @@ public:
 private:
   std::vector<int> params_;
   std::bitset<128> notes_;
+  bool hidden_ = false;
 };
 } // namespace bridgedetail
 

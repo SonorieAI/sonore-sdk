@@ -293,6 +293,7 @@ public:
 
   void destroy() {
     holds_.letGo(onMessage);
+    holds_.setShown(true, nullptr); // the next one is, until it is hidden
     if (timer_) {
       msg<void>(timer_, sel_registerName("invalidate"));
       timer_ = nullptr;
@@ -361,6 +362,7 @@ public:
   }
 
   void setVisible(bool visible) {
+    holds_.setShown(visible, onMessage);
     if (webview_) msg<void>(webview_, sel_registerName("setHidden:"), (BOOL) (visible ? NO : YES));
   }
 

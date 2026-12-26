@@ -431,6 +431,9 @@ public:
     cocoa::msg<void>(view_, sel_registerName("setHidden:"), (BOOL) (shouldBeVisible ? NO : YES));
     if (window_ && shouldBeVisible)
       cocoa::msg<void>(window_, sel_registerName("orderFront:"), (id) nullptr);
+    // A button held as it goes comes up unheard, so the press is over now.
+    const std::shared_ptr<WindowSession> session = session_; // the answer may be to close
+    if (!shouldBeVisible && session && session->open && content_) session->router.endPressWithin(content_);
   }
 
   void setSize(int width, int height) {

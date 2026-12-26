@@ -1157,6 +1157,34 @@ static void testUiaActions() {
 }
 
 /** A press, and what Windows sends for the next one, and for a third. */
+/** Counts a press that ended off the component, which is no click. */
+struct HeldPad : Component {
+  int downs = 0, ups = 0;
+  bool inside = true;
+  void mouseDown(const MouseEvent&) override { ++downs; }
+  void mouseUp(const MouseEvent& e) override {
+    ++ups;
+    inside = localBounds().contains(e.position);
+  }
+};
+
+static void testHiddenWhileHeld() {
+  std::printf("\n-- hidden with the button down --\n");
+  HeldPad page;
+  page.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
+  NativeWindow window;
+  check(window.open(nullptr, page, 200, 80), "a window opens");
+  if (!window.isOpen()) return;
+  HWND hwnd = (HWND) window.handle();
+  SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at(20, 20));
+  window.setVisible(false);
+  check(page.downs == 1 && page.ups == 1 && !page.inside, "the press is over, and is not a click");
+  window.setVisible(true);
+  SendMessageW(hwnd, WM_LBUTTONUP, 0, at(20, 20));
+  check(page.ups == 1, "and over once");
+  window.close();
+}
+
 static void testClicksInARow() {
   std::printf("\n-- clicks in a row --\n");
   struct Counter : Component {
@@ -1189,6 +1217,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── native window (Win32) ──\n");
   testClicksInARow();
+  testHiddenWhileHeld();
 
   Component page;
   Slider knob(Slider::Style::Rotary);

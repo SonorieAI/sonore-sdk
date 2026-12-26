@@ -674,6 +674,7 @@ private:
 public:
   void destroy() {
     holds_.letGo(onMessage);
+    holds_.setShown(true, nullptr); // the next one is, until it is hidden
     letGo();
     captureKeys = false; // the page that asked is gone (see webview_win32.h)
     if (!plug_ && !webview_) return;
@@ -752,6 +753,7 @@ public:
   }
 
   void setVisible(bool visible) {
+    holds_.setShown(visible, onMessage);
     Api& a = api();
     if (!plug_) return;
     if (visible) {

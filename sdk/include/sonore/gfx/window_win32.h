@@ -392,11 +392,19 @@ public:
    *  closed. */
   MouseRouter* router() { return router_; }
 
+  /** End the press in progress, without a click; see MouseRouter. */
+  void endPress() {
+    const std::shared_ptr<WindowSession> session = session_; // the answer may be to close
+    if (session && session->open && content_) session->router.endPressWithin(content_);
+  }
+
   /** SW_SHOWNA, not SW_SHOW: an editor appearing must not steal focus from
    *  whatever the user was typing into. */
   void setVisible(bool shouldBeVisible) {
     if (!hwnd_) return;
     ShowWindow(hwnd_, shouldBeVisible ? SW_SHOWNA : SW_HIDE);
+    // A button held as it goes comes up unheard, so the press is over now.
+    if (!shouldBeVisible) endPress();
   }
 
   /** DEVICE pixels -- the same units Windows takes. */

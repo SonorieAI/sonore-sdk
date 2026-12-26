@@ -931,6 +931,46 @@ struct MouseLog : Component {
 };
 
 /** What the server queues that the other systems do not. */
+/** Counts a press that ended off the component, which is no click. */
+struct HeldPad : Component {
+  int downs = 0, ups = 0;
+  bool inside = true;
+  void mouseDown(const MouseEvent&) override { ++downs; }
+  void mouseUp(const MouseEvent& e) override {
+    ++ups;
+    inside = localBounds().contains(e.position);
+  }
+};
+
+static void testHiddenWhileHeld(::Display* poster) {
+  std::printf("\n-- hidden with the button down --\n");
+  HeldPad page;
+  page.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
+  NativeWindowX11 window;
+  if (!window.open(nullptr, page, 200, 80)) {
+    check(false, "a window opens");
+    return;
+  }
+  const Window w = (Window) (uintptr_t) window.handle();
+  const auto pump = [&] {
+    XSync(poster, False);
+    for (int i = 0; i < 20; ++i) {
+      window.processEvents();
+      usleep(1000);
+    }
+  };
+  pump();
+  postButton(poster, w, ButtonPress, Button1, 20, 20, 0, 1000);
+  pump();
+  window.setVisible(false);
+  check(page.downs == 1 && page.ups == 1 && !page.inside, "the press is over, and is not a click");
+  window.setVisible(true);
+  postButton(poster, w, ButtonRelease, Button1, 20, 20, Button1Mask, 1100);
+  pump();
+  check(page.ups == 1, "and over once");
+  window.close();
+}
+
 static void testMouseQueue(::Display* poster) {
   std::printf("\n-- a mouse that moves faster than the window paints --\n");
   char msg[200];
@@ -1086,6 +1126,7 @@ int main() {
   check(distinct >= 4, msg);
 
   testMouseQueue(poster);
+  testHiddenWhileHeld(poster);
   testInsideASeeThroughHost(poster);
 
   // ── A click on the button ────────────────────────────────────────────────

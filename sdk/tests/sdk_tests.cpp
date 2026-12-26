@@ -3548,6 +3548,22 @@ static void testFileBridge() {
     heard.clear();
     holds.letGo(sink);
     check(heard == "f72 ", ("a closed page's note is released, one that is no note is not made up (" + heard + ")").c_str());
+    say("{\"type\":\"begin\",\"index\":3}");
+    say("{\"type\":\"noteOn\",\"note\":60,\"velocity\":90}");
+    heard.clear();
+    holds.setShown(false, sink);
+    check(heard == "f60 e3 ", ("a hidden page's note and gesture are ended (" + heard + ")").c_str());
+    heard.clear();
+    say("{\"type\":\"noteOn\",\"note\":61,\"velocity\":90}");
+    say("{\"type\":\"begin\",\"index\":4}");
+    check(heard.empty(), ("...and one said as it went is not begun (" + heard + ")").c_str());
+    holds.setShown(true, sink);
+    say("{\"type\":\"end\",\"index\":3}");
+    say("{\"type\":\"begin\",\"index\":3}");
+    say("{\"type\":\"begin\",\"index\":3}");
+    say("{\"type\":\"end\",\"index\":3}");
+    say("{\"type\":\"noteOn\",\"note\":61,\"velocity\":90}");
+    check(heard == "b3 e3 n61 ", ("shown again, a begin has one end and an end its begin (" + heard + ")").c_str());
   }
   {
     const sonore::BridgeMessage open = sonore::parseBridgeMessage(

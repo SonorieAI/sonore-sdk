@@ -206,6 +206,32 @@ static void testPicture() {
         "and closed, it is gone from the host's view");
 }
 
+/** Counts a press that ended off the component, which is no click. */
+struct HeldPad : Component {
+  int downs = 0, ups = 0;
+  bool inside = true;
+  void mouseDown(const MouseEvent&) override { ++downs; }
+  void mouseUp(const MouseEvent& e) override {
+    ++ups;
+    inside = localBounds().contains(e.position);
+  }
+};
+
+static void testHiddenWhileHeld() {
+  std::printf("\n-- hidden with the button down --\n");
+  Host host(300.0, 200.0);
+  HeldPad page;
+  NativeWindowCocoa peer;
+  peer.open(host.view, page, 300, 200);
+  id view = (id) peer.handle();
+  msg<void>(view, sel("mouseDown:"), host.mouse(1, 30.0, 190.0));
+  peer.setVisible(false);
+  check(page.downs == 1 && page.ups == 1 && !page.inside, "the press is over, and is not a click");
+  peer.setVisible(true);
+  msg<void>(view, sel("mouseUp:"), host.mouse(2, 30.0, 190.0));
+  check(page.ups == 1, "and over once");
+}
+
 static void testMouse() {
   std::printf("\n-- the mouse --\n");
   Host host(300.0, 200.0);
@@ -719,6 +745,7 @@ int main() {
   msg<BOOL>(app, sel("setActivationPolicy:"), 2l); // no Dock icon, and never in front
   testPicture();
   testMouse();
+  testHiddenWhileHeld();
   testKeys();
   testClock();
   testFiles();

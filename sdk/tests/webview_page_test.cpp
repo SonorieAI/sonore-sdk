@@ -333,6 +333,31 @@ static void testHostScale() {
   DestroyWindow(parent);
 }
 
+/** Hidden with a key and a knob held, by a page that will not hear them come
+ *  up: hidden, it does not run. */
+static void testHiddenWhileHeld() {
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview hold test", WS_OVERLAPPEDWINDOW, 0, 0, 720, 460, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  int ons = 0, offs = 0, begins = 0, ends = 0;
+  host.onMessage = [&](const BridgeMessage& m) {
+    ons += m.kind == BridgeMessage::Kind::NoteOn;
+    offs += m.kind == BridgeMessage::Kind::NoteOff && m.note == 60;
+    begins += m.kind == BridgeMessage::Kind::GestureBegin;
+    ends += m.kind == BridgeMessage::Kind::GestureEnd;
+  };
+  const std::string html = page("sonore.begin(0);sonore.noteOn(60,100);");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    for (int i = 0; i < kPatience / 20 && !(ons && begins); ++i) pump(20);
+    check(ons == 1 && begins == 1 && offs == 0 && ends == 0, "a page holds a note and a knob");
+    host.setVisible(false);
+    check(offs == 1 && ends == 1, "and hidden, it holds neither");
+  }
+  host.destroy();
+  check(offs == 1 && ends == 1, "...let go of once");
+  DestroyWindow(parent);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a web editor's page ──\n");
@@ -348,6 +373,7 @@ int main() {
 
   testDroppedFiles();
   testHostScale();
+  testHiddenWhileHeld();
 
   // A page that tries to leave. Cancelled, it is still there 1.5 s later to
   // say so; followed, its document would have been replaced by the error page

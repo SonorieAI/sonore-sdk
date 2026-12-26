@@ -515,6 +515,7 @@ public:
 
   void destroy() {
     holds_.letGo(onMessage);
+    holds_.setShown(true, nullptr); // the next one is, until it is hidden
     // First, before anything is released: any handler that has not run yet
     // must find out it is too late while this object is still whole.
     alive_->store(false);
@@ -677,6 +678,7 @@ public:
    *   whole saving forever.
    */
   void setVisible(bool visible) {
+    holds_.setShown(visible, onMessage); // before it is frozen with a note on
     if (hwnd_) ShowWindow(hwnd_, visible ? SW_SHOW : SW_HIDE);
     visible_ = visible;
 #if defined(SONORE_HAS_WEBVIEW2)

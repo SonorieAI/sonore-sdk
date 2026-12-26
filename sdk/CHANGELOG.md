@@ -532,6 +532,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- An editor the host hides while a key of its on-screen keyboard or a knob is held lets go of it. The note rang on, for up to half a minute with a web page on Windows, and the parameter stayed held, with its automation overridden. The same for a native window on every platform; the press ends without a click. A page's `begin` for a parameter it already holds, and an `end` for one it does not, are no longer passed to the host.
 - A web page on Windows fits the window the DAW gives it at any scale. The window was sized by the scale the host states and the page was drawn at the screen's, times the text size chosen in Windows: in a host that stated none on a 150% screen the page was cut off at two thirds, and in one with a zoom of its own it did not grow with its window. The page is drawn at the host's scale now, as the native editor is.
 - Cmd+C, X, V, A and Z typed in a web page's text field on macOS are the field's. In a DAW whose Edit menu is its own, Paste went into the project and Undo undid it. What is typed in a page is no longer in the undo list of the DAW's window. On Linux Ctrl+Z works in a page's text field; it did nothing.
 - A key a web page does not use reaches the DAW on macOS and Linux, as it did on Windows: after a click on the page the spacebar no longer started the transport, and no other letter shortcut worked. On macOS an Escape, or an arrow at the end of the text, typed in a page's text field no longer goes to the DAW.

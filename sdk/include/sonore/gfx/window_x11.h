@@ -1265,11 +1265,16 @@ public:
 
   void setVisible(bool shouldBeVisible) {
     if (!isOpen()) return;
-    const x11::ErrorTrap trap(display_);
-    const x11::XlibApi& x = x11::xlib();
-    if (shouldBeVisible) x.XMapWindow(display_, window_);
-    else x.XUnmapWindow(display_, window_);
-    x.XFlush(display_);
+    {
+      const x11::ErrorTrap trap(display_);
+      const x11::XlibApi& x = x11::xlib();
+      if (shouldBeVisible) x.XMapWindow(display_, window_);
+      else x.XUnmapWindow(display_, window_);
+      x.XFlush(display_);
+    }
+    // A button held as it goes comes up unheard, so the press is over now.
+    const std::shared_ptr<WindowSession> session = session_; // the answer may be to close
+    if (!shouldBeVisible && session && session->open && content_) session->router.endPressWithin(content_);
   }
 
   void setSize(int width, int height) {
