@@ -548,6 +548,11 @@ private:
   /** What a glyph being built may still use of both. */
   struct Budget {
     int parts = kMaxGlyphParts, points = kMaxGlyphPoints;
+    // What gvar may cost: the points each of its delta sets is worked out for.
+    // Ten thousand points and 4,095 sets of them fit in 25 KB, and a sentence
+    // took a quarter of a minute to measure. The most any glyph of Segoe UI
+    // Variable needs is 1,456.
+    int64_t deltas = (int64_t) 1 << 21;
   };
 
   bool parse() {
@@ -1247,7 +1252,7 @@ private:
       std::vector<double> X(xs.begin(), xs.end()), Y(ys.begin(), ys.end());
       X.insert(X.end(), {left, left + advanceWidth(glyph), 0.0, 0.0});
       Y.insert(Y.end(), {0.0, 0.0, 0.0, 0.0});
-      applyVariations(glyph, *location, X, Y, ends);
+      applyVariations(glyph, *location, X, Y, ends, budget);
       // Placed by its VARIED left side, as the advance is measured from it.
       const double shift = top ? X[n] : 0.0;
       for (size_t i = 0; i < n; ++i) {
@@ -1454,7 +1459,7 @@ private:
       }
       X.insert(X.end(), {left, left + advanceWidth(glyph), 0.0, 0.0});
       Y.insert(Y.end(), {0.0, 0.0, 0.0, 0.0});
-      applyVariations(glyph, *location, X, Y, ends);
+      applyVariations(glyph, *location, X, Y, ends, budget);
       for (size_t i = 0; i < n; ++i)
         if (parts[i].flags & 0x0002) { // ARGS_ARE_XY_VALUES: an offset, which can vary
           parts[i].dx = X[i];
@@ -1694,9 +1699,10 @@ private:
   /** The glyph's gvar deltas at `location`, added to X and Y -- its points
    *  and then its four phantom points. `ends` are where its contours end,
    *  for the points a delta set does not list. Data that does not hold
-   *  together stops here, with the deltas applied so far. */
+   *  together stops here, with the deltas applied so far, and so does more
+   *  of it than the budget has room for. */
   void applyVariations(uint16_t glyph, const std::vector<int16_t>& location, std::vector<double>& X,
-                       std::vector<double>& Y, const std::vector<uint32_t>& ends) const {
+                       std::vector<double>& Y, const std::vector<uint32_t>& ends, Budget* budget) const {
     if (!gvarOffset_ || glyph >= gvarGlyphCount_ || location.size() != axes_.size()) return;
     const uint32_t table = gvarOffset_ + 20u;
     const uint32_t from = gvarLongOffsets_ ? readU32(table + glyph * 4u) : readU16(table + glyph * 2u) * 2u;
@@ -1745,6 +1751,8 @@ private:
       data += size;
       if (data > limit) return;
 
+      budget->deltas -= axes;
+      if (budget->deltas < 0) return;
       const double scalar = tupleScalar(location, peak, start, end);
       if (scalar == 0.0) continue;
       const std::vector<uint16_t>* points = &shared;
@@ -1755,6 +1763,8 @@ private:
         all = ownAll;
       }
       const size_t count = all ? n : points->size();
+      budget->deltas -= (int64_t) (std::max)(n, count); // a list may be longer than the glyph
+      if (budget->deltas < 0) return;
       if (!readDeltas(q, data, count, xd) || !readDeltas(q, data, count, yd)) return;
       if (all) {
         for (size_t i = 0; i < n; ++i) {
@@ -1817,7 +1827,8 @@ private:
     const size_t n = X.size();
     X.insert(X.end(), {l, l + advanceWidth(glyph), 0.0, 0.0});
     Y.insert(Y.end(), {0.0, 0.0, 0.0, 0.0});
-    applyVariations(glyph, location, X, Y, ends);
+    Budget budget;
+    applyVariations(glyph, location, X, Y, ends, &budget);
     *left = X[n];
     *right = X[n + 1];
     return true;

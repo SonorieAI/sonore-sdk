@@ -17779,6 +17779,70 @@ static void testGfxBidiAndShaping() {
     }
   }
 
+  // -- A variable letter adjusted forty million times --
+  //
+  // 10,000 points in 80 bytes, and 4,095 sets of deltas of six bytes, each of
+  // which every point is asked about: seconds for one letter, drawn or only
+  // measured.
+  {
+    using Bytes = std::vector<uint8_t>;
+    const auto add = [](Bytes& to, std::initializer_list<int> values) {
+      for (const int v : values) {
+        to.push_back((uint8_t) ((unsigned) v >> 8));
+        to.push_back((uint8_t) v);
+      }
+    };
+    const int points = 10000, sets = 4095;
+    Bytes glyf, loca, gvar, deltas;
+    add(glyf, {1, 0, 0, 900, 900, points - 1, 0});
+    for (int left = points; left > 0; left -= 256) // on the curve and where the last one was, repeated
+      add(glyf, {0x3900 | ((std::min)(left, 256) - 1)});
+    while (glyf.size() & 3) glyf.push_back(0);
+    add(loca, {0, 0, 0, 0, 0, (int) glyf.size()}); // glyph 0 is empty, 1 the letter
+    add(deltas, {0x8000 | sets, 4 + sets * 4});
+    for (int i = 0; i < sets; ++i) add(deltas, {2, 0}); // two bytes, for the peak they share
+    deltas.insert(deltas.end(), {1, 0, 0});             // the one point they all list
+    deltas.insert(deltas.end(), (size_t) sets * 2, (uint8_t) 0x80);
+    deltas.push_back(0);
+    add(gvar, {1, 0, 1, 1, 0, 32, 2, 1, 0, 34, 0, 0, 0, 0, 0, (int) deltas.size(), 0x4000});
+    gvar.insert(gvar.end(), deltas.begin(), deltas.end());
+    Bytes head, hhea, hmtx, maxp, cmap, fvar;
+    add(head, {1, 0, 0, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 1, 0});
+    add(hhea, {1, 0, 800, -200, 0, 1000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1});
+    add(hmtx, {500, 0, 0});
+    add(maxp, {1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+    add(cmap, {0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 'A', 0xFFFF, 0, 'A', 0xFFFF, 1 - 'A', 1, 0, 0});
+    add(fvar, {1, 0, 16, 2, 1, 20, 0, 8, 0x7767, 0x6874, 100, 0, 400, 0, 900, 0, 0, 256});
+    const std::vector<std::pair<const char*, const Bytes*>> tables = {
+        {"cmap", &cmap}, {"fvar", &fvar}, {"glyf", &glyf}, {"gvar", &gvar}, {"head", &head},
+        {"hhea", &hhea}, {"hmtx", &hmtx}, {"loca", &loca}, {"maxp", &maxp}};
+    Bytes file, body;
+    add(file, {1, 0, (int) tables.size(), 0, 0, 0});
+    for (const auto& table : tables) {
+      const size_t at = 12 + 16 * tables.size() + body.size(), size = table.second->size();
+      file.insert(file.end(), table.first, table.first + 4);
+      add(file, {0, 0, (int) (at >> 16), (int) (at & 0xFFFF), (int) (size >> 16), (int) (size & 0xFFFF)});
+      body.insert(body.end(), table.second->begin(), table.second->end());
+      while (body.size() & 3) body.push_back(0);
+    }
+    file.insert(file.end(), body.begin(), body.end());
+    Typeface hostile;
+    const bool ready = hostile.load(file) && hostile.isVariable() && hostile.glyphForChar('A') == 1;
+    const auto began = std::chrono::steady_clock::now();
+    size_t shaped = 0;
+    if (ready) {
+      const std::vector<int16_t> bold = hostile.locationFor({{Typeface::tagOf("wght"), 900.0f}});
+      const std::vector<uint32_t> text(100, 'A');
+      shaped = shapeRun(hostile, text.data(), text.size(), false, &bold).size();
+      Path outline;
+      hostile.appendGlyph(1, outline, bold, 0.0f, 0.0f, 0.02f);
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    std::snprintf(msg, sizeof(msg), "a hundred letters of a variable font with 4,095 sets of deltas for 10,000 "
+                  "points: %.2f s", seconds);
+    check(shaped == 100 && seconds < 5.0, msg);
+  }
+
   // -- Through Font: bidi, runs, the same measure as the drawing --
   {
     const Font font(face, 100.0f); // 100 px on a 1000-unit em: a unit is 0.1 px
