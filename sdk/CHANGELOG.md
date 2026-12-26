@@ -537,6 +537,15 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Linux: `showFolderInFileManager()`, the preset bar's "show folder", no longer
+  waits for the file manager on a thread of the plugin's. A plugin removed
+  while that window was open was unloaded under the thread, and the host
+  crashed when the window closed.
+- macOS: `osVersion()` is the version the user knows, "15.7.7", and so is the
+  one in `machineDescription()`; it was Darwin's, "24.6.0". `osName()` is
+  "iOS" on an iPhone or an iPad.
+- macOS: `mountedVolumes()` lists the startup disk once, not again under its
+  name in /Volumes, and leaves out the volumes macOS mounts for itself.
 - `osc::Dispatcher`: a handler removed by the one called before it is not
   called. A message for a whole panel, whose first handler closed the panel,
   went on to the panel's other handlers. And a handler may destroy the

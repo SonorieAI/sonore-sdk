@@ -579,6 +579,20 @@ void testFiles(const std::string& dir) {
   check(std::find(volumes.begin(), volumes.end(), std::string("C:\\")) != volumes.end(), "mountedVolumes includes C:\\");
 #else
   check(!volumes.empty(), "mountedVolumes lists something");
+#if defined(__APPLE__)
+  // /Volumes has the startup disk in it too, as a link to "/".
+  size_t same = 0;
+  for (const std::string& v : volumes) {
+    struct stat root {}, st {};
+    if (::stat("/", &root) == 0 && ::stat(v.c_str(), &st) == 0 && st.st_dev == root.st_dev && st.st_ino == root.st_ino)
+      ++same;
+  }
+  check(same == 1 && std::find(volumes.begin(), volumes.end(), std::string("/")) != volumes.end(),
+        "...the startup disk once, as \"/\"");
+  check(std::none_of(volumes.begin(), volumes.end(),
+                     [](const std::string& v) { return v.compare(0, 16, "/System/Volumes/") == 0 || v == "/dev"; }),
+        "...and none of the volumes macOS keeps for itself");
+#endif
 #endif
   MountedVolumeListChangeDetector detector;
   std::mutex fakeMutex;

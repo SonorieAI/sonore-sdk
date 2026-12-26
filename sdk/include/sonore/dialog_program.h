@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sonore SDK: running zenity or kdialog, for message_box.h and file_dialog.h,
-// and notify-send for system_tray.h.
+// notify-send for system_tray.h, and xdg-open for user_presets.h.
 //
 // Apart from process.h because every Linux plugin includes this: ChildProcess
 // reads its output on threads, and a plugin is not linked against the threads
@@ -133,10 +133,12 @@ int runProcess(const std::vector<std::string>& args, Session* session, std::stri
 
 /** Run a program and not wait for it. By way of a shell that starts it and
  *  ends: it is then nobody's child here, so nothing of ours -- a thread, in a
- *  plugin the host may unload meanwhile -- has to stay until it is done. */
-inline bool runAside(const std::vector<std::string>& args) {
+ *  plugin the host may unload meanwhile -- has to stay until it is done.
+ *  `text` makes every argument UTF-8, which the dialog programs insist on; a
+ *  path is passed as its bytes are. */
+inline bool runAside(const std::vector<std::string>& args, bool text = true) {
   std::vector<std::string> all{"/bin/sh", "-c", "\"$@\" >/dev/null 2>&1 &", "sh"};
-  for (const std::string& a : args) all.push_back(pathio::wellFormedUtf8(a));
+  for (const std::string& a : args) all.push_back(text ? pathio::wellFormedUtf8(a) : a);
   std::vector<char*> argv;
   for (std::string& a : all) argv.push_back(&a[0]);
   argv.push_back(nullptr);

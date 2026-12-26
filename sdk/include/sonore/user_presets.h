@@ -137,13 +137,10 @@
 #include <unistd.h>
 #else
 #include <fcntl.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
-#include <thread>
-extern char** environ;
+#include "dialog_program.h"
 #endif
 
 namespace sonore {
@@ -1092,25 +1089,12 @@ inline bool showFolderInFileManager(const std::string& folder) {
   id workspace = detail::presets::objcSend<id>((id) workspaceClass, "sharedWorkspace");
   return workspace && detail::presets::objcSend<BOOL>(workspace, "openURL:", url);
 #else
-  // xdg-open, found on the PATH, with nothing of ours inherited but the
-  // standard streams -- pointed at /dev/null -- and reaped by a thread of its
-  // own so it is never left a zombie.
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-  posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
-  posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
-  std::string program = "xdg-open", target = folder;
-  char* argv[] = {&program[0], &target[0], nullptr};
-  pid_t pid = 0;
-  const int rc = posix_spawnp(&pid, "xdg-open", &actions, nullptr, argv, environ);
-  posix_spawn_file_actions_destroy(&actions);
-  if (rc != 0) return false;
-  std::thread([pid]() {
-    int status = 0;
-    waitpid(pid, &status, 0);
-  }).detach();
-  return true;
+  // xdg-open, which stays for as long as the file manager's window does when
+  // it had to start one. It was waited for on a thread of ours: a plugin
+  // removed meanwhile was unloaded under that thread, and the host went with
+  // it once the window closed.
+  const std::string program = detail::dialogprogram::findOnPath("xdg-open");
+  return !program.empty() && detail::dialogprogram::runAside({program, folder}, false);
 #endif
 }
 

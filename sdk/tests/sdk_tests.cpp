@@ -30593,6 +30593,16 @@ static void testSystemStats() {
     // than a machine being unusual.
     std::snprintf(msg, sizeof(msg), "the OS version is \"%s\"", osVersion().c_str());
     check(!osVersion().empty(), msg);
+#if defined(__APPLE__)
+    // The one the user knows, which macOS keeps in this file, not Darwin's.
+    if (std::FILE* f = std::fopen("/System/Library/CoreServices/SystemVersion.plist", "rb")) {
+      char plist[4096] = {0};
+      const size_t got = std::fread(plist, 1, sizeof(plist) - 1, f);
+      std::fclose(f);
+      check(got > 0 && std::strstr(plist, ("<string>" + osVersion() + "</string>").c_str()) != nullptr,
+            "and it is the one About This Mac shows");
+    }
+#endif
 
     std::snprintf(msg, sizeof(msg), "%d logical processors", numLogicalCpus());
     check(numLogicalCpus() >= 1 && numLogicalCpus() < 1024, msg);

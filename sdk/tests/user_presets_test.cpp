@@ -49,6 +49,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/stat.h>
+#include <sys/wait.h>
+#endif
+
 #include "temp_path.h"
 
 // ── Allocations on the audio thread ──────────────────────────────────────────
@@ -705,6 +710,31 @@ void testTwoInstances(const std::string& root) {
           "a file already in the Trash is not written over");
     if (before.empty()) unsetenv("XDG_DATA_HOME");
     else setEnv("XDG_DATA_HOME", before);
+  }
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+  // "Show the folder", with a file manager that stays: this xdg-open is ours.
+  // A thread of the plugin's waited for it, in code the host could unload.
+  {
+    const std::string path = pathio::environment("PATH");
+    const std::string bin = joinPath(root, "bin"), shown = joinPath(root, "shown.txt");
+    ensureDirectory(bin);
+    setEnv("PATH", bin);
+    check(!showFolderInFileManager(folder), "with no xdg-open, showing a folder says it could not");
+    const std::string script = "#!/bin/sh\nPATH='" + path + "'\nsleep 1\nprintf %s \"$1\" > '" + shown + ".part' && mv '" +
+                               shown + ".part' '" + shown + "'\n";
+    writeBytes(joinPath(bin, "xdg-open"), std::vector<uint8_t>(script.begin(), script.end()));
+    ::chmod(joinPath(bin, "xdg-open").c_str(), 0755);
+    const bool asked = showFolderInFileManager(folder);
+    int status = 0;
+    const pid_t child = ::waitpid(-1, &status, WNOHANG);
+    check(asked && !fileExists(shown) && child < 0,
+          "showing a folder does not wait for the file manager, and leaves no child of the host's behind");
+    for (int i = 0; i < 500 && !fileExists(shown); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::vector<uint8_t> got;
+    dp::readWholeFile(shown, got, 4096, nullptr);
+    check(std::string(got.begin(), got.end()) == folder, "...which is given the folder");
+    setEnv("PATH", path);
   }
 #endif
 }
