@@ -254,6 +254,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(aax_layout_test tests/aax_layout_test.cpp)
     target_link_libraries(aax_layout_test PRIVATE sonore_sdk sonore_aax_library)
     add_test(NAME aax_layout COMMAND aax_layout_test)
+    # Its editors, in a window: the native one, and the page.
+    foreach(_kind native page)
+      add_executable(aax_window_${_kind}_test tests/aax_window_test.cpp)
+      target_link_libraries(aax_window_${_kind}_test PRIVATE sonore_sdk sonore_aax_library)
+      add_test(NAME aax_window_${_kind} COMMAND aax_window_${_kind}_test)
+    endforeach()
+    target_compile_definitions(aax_window_page_test PRIVATE SONORE_TEST_PAGE=1)
   endif()
 
   # The guides' code (sdk/docs/guides), built -- and run where a block says

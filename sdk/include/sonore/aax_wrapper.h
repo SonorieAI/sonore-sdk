@@ -1061,6 +1061,32 @@ public:
     return AAX_SUCCESS;
   }
 
+#if defined(AAX_SDK_2p10p0_REVISION)
+  /** The window went to a screen of another scale (Windows): the editor takes
+   *  it, and asks for a window that holds as much of it as before. */
+  AAX_Result UpdateScalingFactor(IACFUnknown*, float scale) override {
+#if defined(_WIN32)
+    Effect* e = effect();
+    if (!e || !(scale > 0.0f)) return AAX_ERROR_INVALID_ARGUMENT;
+    if (scale == scale_) return AAX_SUCCESS;
+    scale_ = scale;
+    if (!open_) return AAX_SUCCESS;
+    if (e->shared.guiIsNative) e->shared.nativeEditor.setScale(scale_);
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+    else {
+      e->shared.webview.setScale(scale_);
+      e->shared.webview.setSize((uint32_t) ((float) e->shared.guiWidth * scale_),
+                                (uint32_t) ((float) e->shared.guiHeight * scale_));
+    }
+#endif
+    fitHostWindow(e);
+#else
+    (void) scale; // points, on a Mac: always 1
+#endif
+    return AAX_SUCCESS;
+  }
+#endif
+
 protected:
   void CreateViewContents() override {}
 
@@ -1082,15 +1108,20 @@ protected:
 private:
   Effect* effect() { return dynamic_cast<Effect*>(GetEffectParameters()); }
 
-  /** What a logical pixel is worth in the window Pro Tools gave. AAX has no
-   *  call that says, unlike VST3's content scale and CLAP's set_scale, so it is
-   *  read off the window: on Windows its DPI, which for a host that is not
-   *  DPI-aware is 96, and Windows scales the whole window instead. macOS
+  /** What a logical pixel is worth in the window Pro Tools gave. It says so
+   *  since AAX 2.10. One that does not is read off the window: on Windows its
+   *  DPI, which for a host that is not DPI-aware is 96, and Windows scales the
+   *  whole window instead. macOS
    *  windows are in points already. GetDpiForWindow is resolved at runtime,
    *  as the native window does it: a missing import is a plugin that fails to
    *  load, with no message, on an older Windows. */
-  static float windowScale(void* parent) {
+  float windowScale(void* parent) {
 #if defined(_WIN32)
+#if defined(AAX_SDK_2p10p0_REVISION)
+    float told = 0.0f;
+    if (GetViewContainer() && GetViewContainer()->GetScalingFactor(&told) == AAX_SUCCESS && told > 0.0f)
+      return told;
+#endif
     typedef UINT(WINAPI * GetDpiForWindowFn)(HWND);
     static const GetDpiForWindowFn fn = [] {
       HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -1152,9 +1183,18 @@ private:
       queue(index);
       if (uiMayWrite(kDesc, index)) e->ReleaseParameter(paramId(index));
     };
-    // Pro Tools has no context menu to offer a plugin control.
-    host.showContextMenu = [](int, int, int) {};
+    host.showContextMenu = [this](int index, int, int) { rightClicked(index); };
     return host;
+  }
+
+  /** A right click on a control goes to Pro Tools, which has menus and
+   *  shortcuts of its own on one: with Control held (Start on Windows), the
+   *  parameter's automation lane in the Edit window. */
+  void rightClicked(int index) {
+    if (index < 0 || index >= SONORE_NUM_PARAMS || !GetViewContainer()) return;
+    uint32_t keys = 0;
+    GetViewContainer()->GetModifiers(&keys);
+    GetViewContainer()->HandleParameterMouseDown(paramId(index), keys | AAX_eModifiers_SecondaryButton);
   }
 
   void prepareNative(Effect* e) {
@@ -1172,7 +1212,10 @@ private:
     // The scale apart from the size: the editor lays its tree out in logical
     // units, and handing it the device size would draw every control at
     // half its size on a 200% display.
-    if (scale_ != 1.0f) e->shared.nativeEditor.setScale(scale_);
+    // Also a scale of 1, which on a scaled screen the window would not guess.
+#if defined(_WIN32)
+    e->shared.nativeEditor.setScale(scale_);
+#endif
     e->shared.guiIsNative = true;
     return true;
   }
@@ -1303,6 +1346,9 @@ private:
       case BridgeMessage::Kind::GestureEnd:
         if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
           e->ReleaseParameter(paramId(message.index));
+        return;
+      case BridgeMessage::Kind::ContextMenu:
+        rightClicked(message.index);
         return;
       case BridgeMessage::Kind::LoadPreset:
         // The state path, as every format's preset bar: the whole set at once,
