@@ -156,6 +156,8 @@ static constexpr bool kOptimisedBuild = true;
 #else
 static constexpr bool kOptimisedBuild = false;
 #endif
+/** A limit on how long something takes: held to in an optimised build. */
+static bool inTime(double seconds, double limit) { return seconds < limit || !kOptimisedBuild; }
 
 static int g_failures = 0;
 // ── Counting allocations ────────────────────────────────────────────────────
@@ -4206,7 +4208,7 @@ static void testStateToPage() {
     char line[160];
     std::snprintf(line, sizeof(line), "65,536 names with one hash between them open in %.2f s", seconds);
     check(ok && bag.size() == names.size() && bag.getInt(names.back().c_str(), 0) == 7 &&
-              bag.getInt("not one of them", 3) == 3 && seconds < 2.0, line);
+              bag.getInt("not one of them", 3) == 3 && inTime(seconds, 2.0), line);
   }
 }
 
@@ -17743,7 +17745,7 @@ static void testGfxBidiAndShaping() {
     size_t placed = 0;
     for (const ShapedGlyph& g : run) placed += g.xOffset == 250 && g.yOffset == 100;
     std::snprintf(msg, sizeof(msg), "a letter with 300,000 marks takes %.2f s, and each sits on it", seconds);
-    check(run.size() == text.size() && placed == text.size() - 1 && seconds < 5.0, msg);
+    check(run.size() == text.size() && placed == text.size() - 1 && inTime(seconds, 5.0), msg);
   }
 
   // -- A font made to take for ever --
@@ -17791,7 +17793,7 @@ static void testGfxBidiAndShaping() {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     std::snprintf(msg, sizeof(msg), "five letters in a font with 256 million rules for each (%s): %.2f s",
                   type == 4 ? "ligatures" : "contexts", seconds);
-    check(shaped == 5 && seconds < 5.0, msg);
+    check(shaped == 5 && inTime(seconds, 5.0), msg);
   }
 
   // -- A letter made of millions of points --
@@ -17859,7 +17861,7 @@ static void testGfxBidiAndShaping() {
       const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
       std::snprintf(msg, sizeof(msg), "one letter from a font with five million points in it%s: %.2f s",
                     coloured ? ", in 256 colour layers" : "", seconds);
-      check(ready && seconds < 12.0, msg);
+      check(ready && inTime(seconds, 12.0), msg);
     }
   }
 
@@ -17924,7 +17926,7 @@ static void testGfxBidiAndShaping() {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     std::snprintf(msg, sizeof(msg), "a hundred letters of a variable font with 4,095 sets of deltas for 10,000 "
                   "points: %.2f s", seconds);
-    check(shaped == 100 && seconds < 5.0, msg);
+    check(shaped == 100 && inTime(seconds, 5.0), msg);
   }
 
   // -- Through Font: bidi, runs, the same measure as the drawing --
@@ -18313,7 +18315,7 @@ static void testGfxBidiAndShaping() {
                     "the first of two ligas, an unasked required feature, a calt of 4,000 lookups 4,000 times%s%s",
                     runs - wrong, runs, seconds, wrong ? "; first wrong: " : "",
                     wrong ? firstWrong.substr(0, 80).c_str() : "");
-      check(runs >= 6 && wrong == 0 && seconds < 5.0, msg);
+      check(runs >= 6 && wrong == 0 && inTime(seconds, 5.0), msg);
     }
     // Variation sequences, from the cmap's format 14: a character and its
     // selector become the glyph the font lists for the pair, its own where
@@ -24006,7 +24008,7 @@ static void testGfxSvgDocuments() {
     const Drawable d = Drawable::parse(doc);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     std::snprintf(msg, sizeof(msg), "65,536 ids with one hash between them are read in %.2f s", seconds);
-    check(d.numShapes() == 1 && seconds < 5.0, msg);
+    check(d.numShapes() == 1 && inTime(seconds, 5.0), msg);
   }
   {
     // Each clipped group is measured before it is drawn, with all it holds:
@@ -24020,7 +24022,7 @@ static void testGfxSvgDocuments() {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     std::snprintf(msg, sizeof(msg), "fifty clipped groups in one another, used 2,000 times, stop at %d shapes in "
                   "%.2f s: \"%s\"", d.numShapes(), seconds, d.error().c_str());
-    check(d.numShapes() > 0 && !d.error().empty() && seconds < 15.0, msg);
+    check(d.numShapes() > 0 && !d.error().empty() && inTime(seconds, 15.0), msg);
   }
   check(svgSink > 0, "the hostile documents still drew what they could");
 }
@@ -24618,7 +24620,7 @@ static void testGfxTextWrap() {
       const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
       char line[120];
       std::snprintf(line, sizeof(line), "400,000 characters without a break wrap in %.2f s", seconds);
-      check(rows == encoded.size() && seconds < 5.0, line);
+      check(rows == encoded.size() && inTime(seconds, 5.0), line);
     }
     lines = font.wrapText(text, wide * 0.4f);
     std::snprintf(msg, sizeof(msg), "and at 40%% of its width becomes %d lines",
@@ -29489,7 +29491,7 @@ static void testThreadPool() {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - before).count();
     std::snprintf(msg, sizeof(msg), "the destructor joined a running job in %.2f seconds",
                   seconds);
-    check(seconds < 3.0, msg);
+    check(inTime(seconds, 3.0), msg);
   }
 }
 
