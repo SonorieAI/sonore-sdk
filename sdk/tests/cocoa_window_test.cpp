@@ -338,11 +338,14 @@ static void testClock() {
   int ticks = 0;
   peer.onTick = [&] { ++ticks; };
   peer.open(host.view, flag, 300, 200);
-  runLoop("kCFRunLoopDefaultMode", 0.3);
-  check(ticks >= 4, "it ticks");
-  ticks = 0;
-  runLoop("NSEventTrackingRunLoopMode", 0.3);
-  check(ticks >= 4, "and while the host is having one of its own controls dragged");
+  // Waited for, up to ten seconds: a busy machine is late, and that is not this.
+  const auto four = [&](const char* mode) {
+    ticks = 0;
+    for (int i = 0; i < 100 && ticks < 4; ++i) runLoop(mode, 0.1);
+    return ticks >= 4;
+  };
+  check(four("kCFRunLoopDefaultMode"), "it ticks");
+  check(four("NSEventTrackingRunLoopMode"), "and while the host is having one of its own controls dragged");
   // An Audio Unit's host closes an editor by taking its view away.
   id view = msg<id>((id) peer.handle(), sel("retain"));
   msg<void>(view, sel("removeFromSuperview"));
@@ -351,10 +354,10 @@ static void testClock() {
   const int away = ticks;
   msg<void>(host.view, sel("addSubview:"), view);
   msg<void>(view, sel("release"));
-  runLoop("kCFRunLoopDefaultMode", 0.3);
-  check(away == 0 && ticks >= 4, "not while it is in no window, and again once it is");
+  check(away == 0 && four("kCFRunLoopDefaultMode"), "not while it is in no window, and again once it is");
   ticks = 0;
   peer.onTick = [&] { ++ticks; peer.close(); };
+  for (int i = 0; i < 100 && ticks == 0; ++i) runLoop("kCFRunLoopDefaultMode", 0.1);
   runLoop("kCFRunLoopDefaultMode", 0.2);
   check(ticks == 1 && !peer.isOpen(), "a tick may close the window, and is the last");
 }

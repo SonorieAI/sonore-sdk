@@ -53,6 +53,9 @@ static void check(bool ok, const std::string& what) {
 - (BOOL)isKeyWindow { return YES; }
 - (BOOL)isMainWindow { return YES; }
 - (BOOL)canBecomeKeyWindow { return YES; }
+// It is transparent and off the screen, and a page no one can see is put to
+// sleep by the system: on a slow machine, in the middle of a key.
+- (NSWindowOcclusionState)occlusionState { return NSWindowOcclusionStateVisible; }
 @end
 
 // WebKit gives a key the page did not use back to the application, which
@@ -322,6 +325,15 @@ static void commands() {
   [edit release], [top release], [bar release], [daw release];
 }
 
+static void sight() {
+  std::printf("a page in a window that says it can be seen\n");
+  @autoreleasepool {
+    Page page("<script>say(document.visibilityState==='visible'?1:0)</script>", bridgeOfOne());
+    until([&] { return !page.said.empty(); }, 60);
+    check(!page.said.empty() && page.said[0] == 1, "the page takes itself for visible, and is not put to sleep");
+  }
+}
+
 static void folder() {
   std::printf("a page's folder\n");
   const uint32_t seconds = 20, bytes = 8000 * seconds;
@@ -414,6 +426,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     [SelftestApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    sight();
     keys();
     commands();
     folder();

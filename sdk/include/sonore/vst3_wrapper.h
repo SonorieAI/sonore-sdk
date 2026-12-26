@@ -936,7 +936,7 @@ inline std::string presetFileOf(Steinberg_IBStream* stream) {
  *  are found, and it neither bypasses the track nor resizes the editor, as in
  *  the plugin's own preset bar and in CLAP. */
 inline Steinberg_tresult applyStateBytes(Plugin* self, const std::vector<uint8_t>& bytes,
-                                         const std::string& preset) {
+                                         const std::string& preset = std::string()) {
   std::vector<uint8_t> found = bytes;
   if (!preset.empty()) clapwrap::findStateFilesIn(found, parentPath(preset));
   size_t pos = 0;
