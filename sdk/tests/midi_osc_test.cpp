@@ -814,6 +814,46 @@ static void oscPatterns() {
   d.dispatch(m);
   check(added == 1 && d.numAddresses() == 3, "a handler may add and remove listeners mid-dispatch");
 
+  // A handler that closes what the others belong to: a message for the whole
+  // panel, whose first control closes it.
+  {
+    struct Panel {
+      int heard = 0;
+    };
+    osc::Dispatcher all;
+    auto panel = std::make_unique<Panel>();
+    int closed = 0;
+    all.addListener("/panel/a", [&](const osc::Message&) {
+      ++closed;
+      all.removeListeners("/panel/b");
+      all.removeListeners("/panel/a"); // the one being called, last
+      panel.reset();
+    });
+    Panel* raw = panel.get();
+    all.addListener("/panel/b", [raw](const osc::Message&) { ++raw->heard; });
+    m.address = "/panel/*";
+    check(all.dispatch(m) == 1 && closed == 1 && all.numAddresses() == 0,
+          "a handler removed by the one called before it is not called");
+
+    auto whole = std::make_unique<osc::Dispatcher>();
+    int after = 0;
+    whole->addListener("/quit", [&](const osc::Message&) { whole.reset(); });
+    whole->addListener("/quit", [&](const osc::Message&) { ++after; });
+    m.address = "/quit";
+    osc::Dispatcher& dying = *whole;
+    check(dying.dispatch(std::vector<osc::Message>{m, m, m}) == 1 && after == 0,
+          "a handler may destroy the dispatcher: the rest of the batch is dropped");
+
+    osc::Dispatcher first;
+    int hits = 0;
+    first.addListener("/x", [&](const osc::Message&) { ++hits; });
+    osc::Dispatcher second = first;
+    first.clear();
+    m.address = "/x";
+    check(first.dispatch(m) == 0 && second.dispatch(m) == 1 && hits == 1,
+          "a copy keeps its handlers when the original drops its own");
+  }
+
   // Over a real socket: a pattern sent on the loopback, dispatched on poll.
   osc::Receiver rx;
   osc::Sender tx;

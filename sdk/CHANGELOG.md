@@ -537,6 +537,16 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `osc::Dispatcher`: a handler removed by the one called before it is not
+  called. A message for a whole panel, whose first handler closed the panel,
+  went on to the panel's other handlers. And a handler may destroy the
+  dispatcher; the rest of the batch is dropped.
+- `JavascriptEngine`: a native function may destroy the engine that is calling
+  it, as a script's own "close" does. The script ends with "Interrupted"; it
+  ran on in freed memory.
+- `CommandManager`, `MultiTimer`, `LambdaChangeListener` and
+  `MountedVolumeListChangeDetector`: a callback that destroys its owner runs to
+  its end; what it had captured was freed under it.
 - `ThreadPool`: a job may close or destroy its own pool. One holding the last
   reference to the object that owns the pool did so without asking, and the
   pool joined the thread it was running on, which ended the program.

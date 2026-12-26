@@ -29784,6 +29784,34 @@ static void testCommands() {
 
   enum { kUndo = 1, kRedo = 2, kSave = 3, kBypass = 4 };
 
+  // -- A callback that destroys what is calling it --
+  //
+  // "Close window" destroys the window's commands, and a timer's last tick its
+  // timer. The function was the object's own, so it went on running after its
+  // captures had been freed.
+  {
+    std::string log;
+    auto closing = std::make_unique<CommandManager>();
+    closing->registerCommand({1, "Close"});
+    closing->onInvoke = [&closing, &log, name = std::string("a name long enough to be on the heap")](int) {
+      closing.reset();
+      log += name;
+    };
+    CommandManager* const raw = closing.get();
+    const bool invoked = raw->invoke(1);
+    auto ticking = std::make_unique<MultiTimer>();
+    ticking->startTimer(1, 10.0);
+    ticking->onTimer = [&ticking, &log, name = std::string("another name long enough for the heap")](int) {
+      ticking.reset();
+      log += name;
+    };
+    MultiTimer* const timer = ticking.get();
+    const int fired = timer->advance(10.0);
+    check(invoked && fired == 1 && !closing && !ticking &&
+              log == "a name long enough to be on the heapanother name long enough for the heap",
+          "a command or a timer may destroy what is calling it, and its handler runs to its end");
+  }
+
   CommandManager commands;
   int invoked = 0;
   int invocations = 0;

@@ -1017,6 +1017,26 @@ static void limits() {
     check(r.failed() && r.getErrorMessage() == "Interrupted" && took < 5, "stop() from another thread interrupts a running script");
     check(js.evaluate("n > 0").toBool() && js.execute("1;").wasOk(), "and the engine is usable afterwards");
     js.stop(); // nothing running: nothing happens
+    {
+      // A script's own "close" button: the native function it calls destroys
+      // the engine, with the script still in the middle of its statement.
+      auto own = std::make_unique<JavascriptEngine>();
+      int after = 0;
+      own->registerNativeFunction("close", [&own](const JsVar::NativeFunctionArgs&) {
+        own.reset();
+        return JsVar(1);
+      });
+      own->registerNativeFunction("mark", [&after](const JsVar::NativeFunctionArgs&) {
+        ++after;
+        return JsVar();
+      });
+      const JavascriptEngine::Result ended = own->execute(
+          "var kept = { list: [1, 2, 3] }; kept.self = kept;"
+          "function run(x) { var y = [x, close(), kept.list.length]; for (;;) mark(); }"
+          "run('text');");
+      check(!own && ended.failed() && ended.getErrorMessage() == "Interrupted" && after <= 1,
+            "a native function may destroy the engine that is calling it");
+    }
     check(js.evaluate("2 + 2").toInt() == 4, "stop() with nothing running does not cancel the next script");
   }
 }

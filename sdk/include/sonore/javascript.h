@@ -8074,8 +8074,12 @@ public:
 
   /** An engine with an empty global scope and the default limits. */
   JavascriptEngine() : interp_(new detail::js::Interp()) {}
-  /** Frees the global scope and what only it held. */
-  ~JavascriptEngine() = default;
+  /** Frees the global scope and what only it held. A native function may
+   *  destroy the engine that is calling it: the script ends there, failing
+   *  with "Interrupted", and the rest is freed once it has unwound. */
+  ~JavascriptEngine() {
+    if (interp_->running()) interp_->stopFlag.store(true);
+  }
   ///@{
   /** Not copyable: a global scope has one owner. */
   JavascriptEngine(const JavascriptEngine&) = delete;
@@ -8193,7 +8197,8 @@ public:
   }
 
 private:
-  std::unique_ptr<detail::js::Interp> interp_;
+  /** Shared with a run() in progress, whose script may destroy the engine. */
+  std::shared_ptr<detail::js::Interp> interp_;
 
   static std::string describeThrow(detail::js::Interp& I, const JsVar& value) {
     using detail::js::Access;
@@ -8212,7 +8217,8 @@ private:
 
   template <typename Body>
   JsVar run(Body&& body, Result* result) {
-    detail::js::Interp& I = *interp_;
+    const std::shared_ptr<detail::js::Interp> held = interp_; // `this` may go during the script
+    detail::js::Interp& I = *held;
     if (!I.running()) {
       I.timeLimit = maximumExecutionTime;
       I.maxDepth = maximumRecursionDepth > 0 ? maximumRecursionDepth : 1;

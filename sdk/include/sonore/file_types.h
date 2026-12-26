@@ -1044,7 +1044,8 @@ public:
 
   /** Called on the detector's thread when the list changes. Calls onChange. */
   virtual void mountedVolumeListChanged() {
-    if (onChange) onChange();
+    const std::function<void()> handler = onChange; // a copy: it may destroy this, and the function with it
+    if (handler) handler();
   }
 
 private:

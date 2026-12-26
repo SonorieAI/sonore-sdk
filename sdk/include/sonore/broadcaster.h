@@ -189,7 +189,8 @@ public:
 
   /** Calls the function; which broadcaster changed is not passed on. */
   void changeListenerCallback(ChangeBroadcaster*) override {
-    if (onChange_) onChange_();
+    const std::function<void()> handler = onChange_; // a copy: it may destroy this, and the function with it
+    if (handler) handler();
   }
 
 private:

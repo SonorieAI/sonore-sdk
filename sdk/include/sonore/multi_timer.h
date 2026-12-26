@@ -157,7 +157,8 @@ public:
                                      timers_[i].interval);
       const int id = timers_[i].id;
       ++fired;
-      if (onTimer) onTimer(id);
+      const std::function<void(int)> handler = onTimer; // a copy: it may destroy this, and the function with it
+      if (handler) handler(id);
       if (alive.expired()) break;
     }
     return fired;
