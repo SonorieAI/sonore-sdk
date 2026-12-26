@@ -2191,6 +2191,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endforeach()
   # These open windows on that screen too, and only need to take turns: what
   # else runs beside them has none.
+  # midi_stack writes to the machine's first MIDI port, which on a Mac is the
+  # one core_midi has just made and is reading.
+  foreach(_midi midi_stack core_midi)
+    if(TEST ${_midi})
+      set_tests_properties(${_midi} PROPERTIES RESOURCE_LOCK midi)
+    endif()
+  endforeach()
   foreach(_windowed web_editor_x11 opengl page_presets standalone_editor standalone_page)
     if(TEST ${_windowed})
       set_tests_properties(${_windowed} PROPERTIES RESOURCE_LOCK screen)
