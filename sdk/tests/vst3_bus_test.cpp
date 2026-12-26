@@ -40,6 +40,14 @@ static long long readEnv(const char* name) {
   return std::atoll(text);
 }
 
+static void setEnv(const char* name, long long value) {
+#if defined(_WIN32)
+  SetEnvironmentVariableA(name, std::to_string(value).c_str());
+#else
+  setenv(name, std::to_string(value).c_str(), 1);
+#endif
+}
+
 static void clearEnv(const char* name) {
 #if defined(_WIN32)
   SetEnvironmentVariableA(name, "0");
@@ -127,6 +135,34 @@ int main(int argc, char** argv) {
     std::snprintf(line, sizeof(line), "...the mono caller heard on both sides and the left back "
                   "(%.3f)", r.first.empty() ? 0.0f : r.first[0]);
     check(r.first.size() == 1 && same(r.first[0], 0.5f), line);
+  }
+
+  // Wider than stereo: the arrangement whose loudspeakers are the caller's, in
+  // the caller's order. 6.1 was asked for without a centre, 7.1 with two more
+  // in front in place of the sides.
+  {
+    const long long usual[] = {
+        (long long) Steinberg_Vst_SpeakerArr_k30Cine, (long long) Steinberg_Vst_SpeakerArr_k40Music,
+        (long long) Steinberg_Vst_SpeakerArr_k50, (long long) Steinberg_Vst_SpeakerArr_k51,
+        (long long) Steinberg_Vst_SpeakerArr_k61Cine, (long long) Steinberg_Vst_SpeakerArr_k71Music};
+    setEnv("SONORE_VST3_BUS_WIDE", 1);
+    for (uint32_t width = 3; width <= 8; ++width) {
+      std::vector<float> in;
+      for (uint32_t c = 0; c < width; ++c) in.push_back(0.03f * (float) (c + 1));
+      const Result r = run(found, "Sonore Bus Fixture (stereo only)", in);
+      bool each = r.first.size() == width;
+      for (uint32_t c = 0; each && c < width; ++c) each = same(r.first[c], 2.0f * in[c]);
+      std::snprintf(line, sizeof(line), "%u channels are asked for as their own loudspeakers (0x%llx), and all "
+                    "come back", (unsigned) width, r.requested);
+      check(r.requested == usual[width - 3] && r.violations == 0 && each, line);
+    }
+    setEnv("SONORE_VST3_BUS_WIDE", (long long) Steinberg_Vst_SpeakerArr_k71Cine);
+    const Result old = run(found, "Sonore Bus Fixture (stereo only)", std::vector<float>(8, 0.25f));
+    bool all = old.first.size() == 8;
+    for (const float v : old.first) all = all && same(v, 0.5f);
+    check(old.violations == 0 && all && old.requested == (long long) Steinberg_Vst_SpeakerArr_k71Cine,
+          "a plugin that knows only the cinema's 7.1 is given that");
+    clearEnv("SONORE_VST3_BUS_WIDE");
   }
 
   // A factory's vendor and a class's name are char arrays the plugin fills,

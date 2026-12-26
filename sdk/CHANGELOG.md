@@ -531,6 +531,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Hosting a VST3 with 7 or 8 channels asks it for the loudspeakers the caller has. 6.1 was asked for as an arrangement with no centre, so the centre went to the subwoofer and every channel after it one place on; 7.1 as the cinema's, whose last two are in front and not at the sides. A plugin that takes only that 7.1 still gets it.
+- Hosting a CLAP plugin wider than stereo goes by the channel order it states in `clap.surround`. One in a cinema's order, left, centre, right, was handed the right for the centre.
 - `HostedParam` says whether a parameter may be automated and whether the plugin asks for it not to be shown (`automatable`, `hidden`), from CLAP's and VST3's flags, an AU's `NonRealTime` and LV2's `pprops:notAutomatic` and `notOnGUI`. A host had no way to tell, and offered automation for what forbids it.
 - The host asks a CLAP plugin for the width `prepare()` is given, with `clap.configurable-audio-ports` or from the plugin's `clap.audio-ports-config` menu, as it did of a VST3 or an Audio Unit. A 5.1 plugin ran in stereo for a 5.1 caller, and one that can be mono ran in stereo on a mono track. A plugin with no such layout keeps its own, as before.
 - A `.vstpreset` whose list names one chunk again and again is read as fast as any other: the chunk was copied at each mention, seven seconds for a 2 MB file and four times that for each doubling. One refused part of the way leaves nothing in the result.

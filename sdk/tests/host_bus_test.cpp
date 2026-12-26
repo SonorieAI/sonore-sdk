@@ -224,10 +224,22 @@ int main(int argc, char** argv) {
   }
   std::printf("── CLAP audio ports, as declared: %s ──\n", argv[1]);
   const auto found = sonore::host::describeFile(argv[1]);
-  check(found.size() == 7, "all seven fixture plugins are described");
+  check(found.size() == 8, "all eight fixture plugins are described");
 
   char line[240];
   testWidths(found);
+  {
+    // Left, right, centre, subwoofer and the two surrounds, each to come back
+    // from the loudspeaker it was sent to.
+    const Result r = run(found, "com.sonorie.test.bus.film", {0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f});
+    const float want[6] = {0.01f, 0.04f, 0.09f, 0.16f, 0.5f, 0.66f};
+    bool right = r.violations == 0 && r.first.size() == 6;
+    for (size_t c = 0; right && c < 6; ++c) right = same(r.first[c], want[c]);
+    check(right, "a 5.1 plugin with a cinema's channel order hears each loudspeaker as the one it is");
+    const Result two = run(found, "com.sonorie.test.bus.film", {0.01f, 0.02f});
+    check(two.violations == 0 && two.first.size() == 2 && same(two.first[0], 0.01f) && same(two.first[1], 0.04f),
+          "...a stereo caller's two in its left and its right, not its centre");
+  }
   {
     const Result r = run(found, "com.sonorie.test.bus.sidechain", {0.25f, -0.5f});
     std::snprintf(line, sizeof(line), "a sidechain plugin gets both its input ports and both its "

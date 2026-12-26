@@ -1605,6 +1605,8 @@ public:
       layoutPorts(one, inStorage_, inPtrs_, inBuses_);
       layoutPorts(one, outStorage_, outPtrs_, outBuses_);
     }
+    readOrder(true, callerChannel_);
+    readOrder(false, pluginChannel_);
     for (const bool input : {true, false}) {
       std::vector<clap_audio_buffer_t>& ports = input ? inBuses_ : outBuses_;
       laySideBuses(input, ports.size(), maxBlock_);
@@ -1722,7 +1724,7 @@ public:
       if ((int) port != mainIn_) continue;
       const clap_audio_buffer_t& bus = inBuses_[port];
       for (uint32_t c = 0; c < bus.channel_count; ++c) {
-        const uint32_t from = chans == 1 ? 0 : c;
+        const uint32_t from = chans == 1 ? 0 : callerChannel_[c];
         const float* src = from < chans ? io.getChannelPointer(from) : nullptr;
         if (src) std::memcpy(bus.data32[c], src, frames * sizeof(float));
         else std::memset(bus.data32[c], 0, frames * sizeof(float));
@@ -1763,7 +1765,7 @@ public:
     for (uint32_t c = 0; c < chans; ++c) {
       float* dst = io.getChannelPointer(c);
       if (mainOut) {
-        const uint32_t from = c < mainOut->channel_count ? c : mainOut->channel_count - 1;
+        const uint32_t from = pluginChannel_[c < mainOut->channel_count ? c : mainOut->channel_count - 1];
         std::memcpy(dst, mainOut->data32[from], frames * sizeof(float));
       } else {
         std::memset(dst, 0, frames * sizeof(float));
@@ -1842,6 +1844,55 @@ public:
     // The plugin need not say that its ports changed: it was us who asked.
     portsStale_ = true;
     applyRescan();
+  }
+
+  /**
+   * [main-thread, not active] The order the plugin has the main port's
+   * loudspeakers in, against the one callers have (rolesFromMask()): for each
+   * of the input's channels the caller's that goes there, for each of the
+   * caller's the output's that comes back. A 5.1 plugin may well have the
+   * film's order, left, centre, right, and heard the right for the centre.
+   *
+   * The surrounds of a 5.1 are the sides to one plugin and the back to
+   * another, and are the same two loudspeakers. A layout that is not the
+   * usual one of its width, or a plugin that does not say, goes channel by
+   * channel, as it did.
+   */
+  void readOrder(bool input, std::vector<uint32_t>& order) const {
+    const std::vector<clap_audio_buffer_t>& ports = input ? inBuses_ : outBuses_;
+    const int main = portsDeclared_ ? (input ? mainIn_ : mainOut_) : 0;
+    const uint32_t width = main >= 0 && (size_t) main < ports.size() ? ports[(size_t) main].channel_count : 0;
+    order.resize(width);
+    for (uint32_t c = 0; c < width; ++c) order[c] = c;
+    if (width < 3 || width > 8) return;
+    const auto* surround = static_cast<const clap_plugin_surround_t*>(
+        plugin_->get_extension(plugin_, CLAP_EXT_SURROUND));
+    if (!surround)
+      surround = static_cast<const clap_plugin_surround_t*>(
+          plugin_->get_extension(plugin_, CLAP_EXT_SURROUND_COMPAT));
+    if (!surround || !surround->get_channel_map) return;
+    uint8_t theirs[kMaxPortChannels] = {}, ours[8] = {};
+    if (surround->get_channel_map(plugin_, input, (uint32_t) main, theirs, kMaxPortChannels) != width ||
+        rolesFromMask(defaultChannelMask(width), ours, 8) != width)
+      return;
+    const auto place = [&](uint8_t role) {
+      return (uint32_t) (std::find(ours, ours + width, role) - ours);
+    };
+    uint32_t at[8] = {};
+    uint32_t taken = 0;
+    for (uint32_t c = 0; c < width; ++c) {
+      at[c] = place(theirs[c]);
+      if (at[c] == width)
+        at[c] = place(theirs[c] == kChannelSL ? kChannelBL : theirs[c] == kChannelSR ? kChannelBR
+                      : theirs[c] == kChannelBL ? kChannelSL : theirs[c] == kChannelBR ? kChannelSR
+                                                                                       : kChannelUnknown);
+      if (at[c] == width || (taken & (1u << at[c]))) return;
+      taken |= 1u << at[c];
+    }
+    for (uint32_t c = 0; c < width; ++c) {
+      if (input) order[c] = at[c];
+      else order[at[c]] = c;
+    }
   }
 
   /** A layout of the caller's width among those the plugin lists, with as many
@@ -2653,6 +2704,9 @@ private:
   bool portsDeclared_ = false;
   std::vector<uint32_t> inPortWidth_, outPortWidth_;
   int mainIn_ = 0, mainOut_ = 0;
+  /** See readOrder(): for each channel of the main input the caller's, and
+   *  for each of the caller's the main output's. */
+  std::vector<uint32_t> callerChannel_, pluginChannel_;
 
   /** Storage, pointers and bus descriptions for ports of these widths. */
   void layoutPorts(const std::vector<uint32_t>& widths, std::vector<float>& storage,
@@ -3078,6 +3132,12 @@ private:
     }
     if (id && std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) {
       static const clap_host_audio_ports_t ext = {hostPortsRescanSupported, hostPortsRescan};
+      return &ext;
+    }
+    if (id && (std::strcmp(id, CLAP_EXT_SURROUND) == 0 || std::strcmp(id, CLAP_EXT_SURROUND_COMPAT) == 0)) {
+      // Nothing to do when it changes: it does so inactive, and prepare()
+      // asks each time.
+      static const clap_host_surround_t ext = {[](const clap_host_t*) {}};
       return &ext;
     }
     if (id && std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) {
@@ -5720,17 +5780,15 @@ private:
    *  single CENTRE speaker; kSpeakerL, which this asked for, is one left
    *  speaker and a plugin taking mono refuses it -- then stereo, and the
    *  usual layouts up to 7.1. */
+  /** The speakers N channels are here, which is rolesFromMask()'s order: VST3
+   *  numbers the ones in question as defaultChannelMask() does, and a bus has
+   *  them lowest first. By name, two were another layout: 6.1 was asked for
+   *  as k61Music, which has no centre, and the caller's went to the
+   *  subwoofer; 7.1 as k71Cine, whose last two are in front. */
   static Steinberg_Vst_SpeakerArrangement arrangementFor(uint32_t channels) {
-    switch (channels) {
-      case 1: return Steinberg_Vst_SpeakerArr_kMono;
-      case 3: return Steinberg_Vst_SpeakerArr_k30Cine;
-      case 4: return Steinberg_Vst_SpeakerArr_k40Music;
-      case 5: return Steinberg_Vst_SpeakerArr_k50;
-      case 6: return Steinberg_Vst_SpeakerArr_k51;
-      case 7: return Steinberg_Vst_SpeakerArr_k61Music;
-      case 8: return Steinberg_Vst_SpeakerArr_k71Cine;
-      default: return Steinberg_Vst_SpeakerArr_kStereo;
-    }
+    if (channels == 1) return Steinberg_Vst_SpeakerArr_kMono;
+    if (channels < 3 || channels > 8) return Steinberg_Vst_SpeakerArr_kStereo;
+    return (Steinberg_Vst_SpeakerArrangement) defaultChannelMask(channels);
   }
 
   static uint32_t channelsIn(Steinberg_Vst_SpeakerArrangement arrangement) {
@@ -5777,10 +5835,21 @@ private:
     for (Steinberg_int32 i = 0; i < nIn; ++i) ins[(size_t) i] = current(Steinberg_Vst_BusDirections_kInput, i);
     for (Steinberg_int32 i = 0; i < nOut; ++i) outs[(size_t) i] = current(Steinberg_Vst_BusDirections_kOutput, i);
     const Steinberg_Vst_SpeakerArrangement wanted = arrangementFor(channels_);
-    if (nIn > 0) ins[0] = wanted;
-    if (nOut > 0) outs[0] = wanted;
-    processor_->lpVtbl->setBusArrangements(processor_, nIn > 0 ? ins.data() : nullptr, nIn,
-                                           nOut > 0 ? outs.data() : nullptr, nOut);
+    const auto propose = [&](Steinberg_Vst_SpeakerArrangement main) {
+      if (nIn > 0) ins[0] = main;
+      if (nOut > 0) outs[0] = main;
+      processor_->lpVtbl->setBusArrangements(processor_, nIn > 0 ? ins.data() : nullptr, nIn,
+                                             nOut > 0 ? outs.data() : nullptr, nOut);
+    };
+    propose(wanted);
+    // A plugin from when 7.1 was the cinema's knows no other: six channels
+    // are the same ones, and the sides are better heard than left out.
+    const auto asWide = [&](Steinberg_Vst_BusDirection dir, Steinberg_int32 n) {
+      return n == 0 || channelsIn(current(dir, 0)) == channels_;
+    };
+    if (channels_ == 8 && !(asWide(Steinberg_Vst_BusDirections_kInput, nIn) &&
+                            asWide(Steinberg_Vst_BusDirections_kOutput, nOut)))
+      propose(Steinberg_Vst_SpeakerArr_k71Cine);
     inWidth_.assign((size_t) nIn, 0u);
     outWidth_.assign((size_t) nOut, 0u);
     for (Steinberg_int32 i = 0; i < nIn; ++i) {

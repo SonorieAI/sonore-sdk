@@ -35,6 +35,9 @@
 //   menu        the same from audio-ports-config: a menu that lists, ahead of
 //               the plain mono and 5.1, a mono with a sidechain and an
 //               ambisonic layout as wide as quad, which it has not got
+//   film        5.1 each way in a cinema's order: left, centre, right, the
+//               sides and the subwoofer. Each loudspeaker comes back times its
+//               number in clap.surround, plus one
 
 #include <clap/clap.h>
 
@@ -109,7 +112,15 @@ const Variant kVariants[] = {
      1,
      {{"Main", 2, true}, {}},
      1},
+    {{CLAP_VERSION_INIT, "com.sonorie.test.bus.film", "Sonore Bus Fixture (film)", "Sonorie",
+      "https://sonorie.com", "", "", "1.0.0", "5.1 in a cinema's order.", kFeatures},
+     {{"Main", 6, true}, {}},
+     1,
+     {{"Main", 6, true}, {}},
+     1},
 };
+const uint8_t kFilm[6] = {CLAP_SURROUND_FL, CLAP_SURROUND_FC, CLAP_SURROUND_FR,
+                          CLAP_SURROUND_SL, CLAP_SURROUND_SR, CLAP_SURROUND_LFE};
 /** What "asks" and "menu" can be. */
 const Variant kWidths[] = {
     {{}, {{"Main", 1, true}, {"Sidechain", 1, false}}, 2, {{"Main", 1, true}, {}}, 1},
@@ -162,6 +173,15 @@ bool portsGet(const clap_plugin_t* p, uint32_t index, bool isInput, clap_audio_p
   return true;
 }
 const clap_plugin_audio_ports_t kPorts = {portsCount, portsGet};
+
+bool maskSupported(const clap_plugin_t*, uint64_t) { return false; }
+uint32_t channelMap(const clap_plugin_t*, bool, uint32_t port, uint8_t* map, uint32_t capacity) {
+  if (port != 0 || capacity < 6) return 0;
+  std::memcpy(map, kFilm, 6);
+  return 6;
+}
+const clap_plugin_surround_t kSurround = {maskSupported, channelMap};
+bool isFilm(const clap_plugin_t* p) { return std::strstr(self(p)->plugin.desc->id, ".film") != nullptr; }
 
 /** The plain layout this request is for, or null. */
 const Variant* asked(const clap_audio_port_configuration_request_t* requests, uint32_t count) {
@@ -348,7 +368,7 @@ clap_process_status pluginProcess(const clap_plugin_t* p, const clap_process_t* 
   const float* side = v->inputCount > 1 ? process->audio_inputs[1].data32[0] : nullptr;
   for (uint32_t c = 0; c < out.channel_count; ++c)
     for (uint32_t i = 0; i < frames; ++i)
-      out.data32[c][i] = 2.0f * in.data32[c][i] + (side ? side[i] : 0.0f);
+      out.data32[c][i] = (isFilm(p) ? (float) (kFilm[c] + 1) : 2.0f) * in.data32[c][i] + (side ? side[i] : 0.0f);
   if (v->outputCount > 1)
     for (uint32_t i = 0; i < frames; ++i) process->audio_outputs[1].data32[0][i] = 1.0f;
   return CLAP_PROCESS_CONTINUE;
@@ -360,6 +380,7 @@ const void* pluginGetExtension(const clap_plugin_t* p, const char* id) {
   }
   const char* which = self(p)->plugin.desc->id;
   if (std::strcmp(id, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS) == 0 && std::strstr(which, ".asks")) return &kConfigurable;
+  if (std::strcmp(id, CLAP_EXT_SURROUND) == 0 && isFilm(p)) return &kSurround;
   if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS_CONFIG) == 0 && std::strstr(which, ".menu")) return &kMenu;
   if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &kPorts;
   if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &kParams;

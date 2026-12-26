@@ -19,6 +19,9 @@
 //
 //   sidechain    in: main (mono or stereo) + aux mono   out: main, as the input
 //   stereo only  in: main stereo                         out: main stereo
+//
+// With SONORE_VST3_BUS_WIDE set the second takes other arrangements, the same
+// each way: any with 1, and with another number only the one it is.
 
 #include <vst3_c_api.h>
 
@@ -231,6 +234,9 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE pSetArrangements(void* p,
   const Steinberg_Vst_SpeakerArrangement stereo = Steinberg_Vst_SpeakerArr_kStereo;
   if (f->variant->sidechain) {
     if ((ins[0] != mono && ins[0] != stereo) || outs[0] != ins[0] || ins[1] != mono)
+      return Steinberg_kResultFalse;
+  } else if (const int wide = readEnv("SONORE_VST3_BUS_WIDE")) {
+    if (ins[0] != outs[0] || (wide != 1 && ins[0] != (Steinberg_Vst_SpeakerArrangement) wide))
       return Steinberg_kResultFalse;
   } else if (ins[0] != stereo || outs[0] != stereo) {
     return Steinberg_kResultFalse;
