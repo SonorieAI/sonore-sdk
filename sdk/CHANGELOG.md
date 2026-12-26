@@ -531,6 +531,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Hosted LV2 plugins: `state:mapPath` and `state:freePath` are there for a plugin that keeps a file in its state, as samplers and convolvers do. One that asks for them, LV2's own example sampler among them, saved nothing, in a session that was said to be saved, and lost its file when it was prepared again; one that requires them did not load.
+- Hosted LV2 plugins: an interface's gestures (`ui:touch`) are `ParamEdit::Kind::kGestureBegin` and `kGestureEnd`, as in the other formats, and it is given `ui:idleInterface` and `ui:portMap`. One that requires `ui:touch` or `ui:portMap` had no editor.
+- Hosted LV2 plugins: an interface that names its program with `lv2:binary`, which its specification asks new ones to, or in a file of its own, opens. Only the deprecated `ui:binary` was looked for, and such a plugin had no editor.
 - `ensureExtension`, and so the save dialog on Linux: a version, a date or a sentence in a name ("My Song v1.2", "take 2026.12.26", "Mr. Smith") is not taken for its extension, and the file gets the one it should have. It was written with none.
 - `license::verifyKey`: white space around the email, copied along with it, no longer has a good key refused.
 - Hosted CLAP plugins: the scale of the display is told once the editor is made, where the format has it, and never on a Mac, where the format says not to. A plugin was told before it had an editor.

@@ -47,6 +47,7 @@
 #include <cstdarg>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <thread>
@@ -6859,6 +6860,8 @@ inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
 #define SONORE_HOST_LV2_UI__idleInterface SONORE_HOST_LV2_UI_URI "#idleInterface"
 #define SONORE_HOST_LV2_UI__resize SONORE_HOST_LV2_UI_URI "#resize"
 #define SONORE_HOST_LV2_UI__scaleFactor SONORE_HOST_LV2_UI_URI "#scaleFactor"
+#define SONORE_HOST_LV2_UI__portMap SONORE_HOST_LV2_UI_URI "#portMap"
+#define SONORE_HOST_LV2_UI__touch SONORE_HOST_LV2_UI_URI "#touch"
 
 /** LV2_Feature: a URI and whatever the extension it names hands over. */
 struct HostLv2Feature {
@@ -7016,6 +7019,19 @@ struct HostLv2UiIdle {
 struct HostLv2UiResize {
   void* handle;
   int (*ui_resize)(void* handle, int width, int height);
+};
+
+/** LV2UI_Port_Map: a port's index by its symbol, for an interface that knows
+ *  its plugin's ports by name. Answers 0xFFFFFFFF for one there is not. */
+struct HostLv2UiPortMap {
+  void* handle;
+  uint32_t (*port_index)(void* handle, const char* symbol);
+};
+
+/** LV2UI_Touch: the user took hold of a control, or let it go. */
+struct HostLv2UiTouch {
+  void* handle;
+  void (*touch)(void* handle, uint32_t portIndex, bool grabbed);
 };
 
 /** The one type of UI this platform can embed. A bundle built for X11 is
@@ -7597,8 +7613,21 @@ public:
     uiResizeRequest_.handle = this;
     uiResizeRequest_.ui_resize = uiAsksForSize;
     HostLv2Feature resizeFeature{SONORE_HOST_LV2_UI__resize, &uiResizeRequest_};
-    const HostLv2Feature* features[] = {&parentFeature, &mapFeature,    &unmapFeature,
-                                        &optionsFeature, &resizeFeature, nullptr};
+    // "To indicate support, the host should pass a feature to instantiate()
+    // with this URI": idleEditor() called an interface that had not been told
+    // it would be, and one that looks may refuse to open.
+    HostLv2Feature idleFeature{SONORE_HOST_LV2_UI__idleInterface, nullptr};
+    uiPortMap_.handle = this;
+    uiPortMap_.port_index = uiPortIndex;
+    HostLv2Feature portMapFeature{SONORE_HOST_LV2_UI__portMap, &uiPortMap_};
+    // ui:touch, LV2's gesture marks: the caller got them from the other
+    // formats and never from this one.
+    uiTouch_.handle = this;
+    uiTouch_.touch = uiTouched;
+    HostLv2Feature touchFeature{SONORE_HOST_LV2_UI__touch, &uiTouch_};
+    const HostLv2Feature* features[] = {&parentFeature,  &mapFeature,  &unmapFeature,
+                                        &optionsFeature, &resizeFeature, &idleFeature,
+                                        &portMapFeature, &touchFeature, nullptr};
 
     // The queues the interface and the audio thread pass atoms through, made
     // at the first open and kept until the plugin goes, never remade, so
@@ -7684,6 +7713,8 @@ public:
     now.openedHeight = uiOpened_.height;
     if (editorSize(now.width, now.height)) uiClosed_ = now;
     if (uiHandle_ && uiDesc_ && uiDesc_->cleanup) uiDesc_->cleanup(uiHandle_);
+    // Closed with a control still held: nobody is left to let go of it.
+    while (!uiHeld_.empty()) uiTouched(this, uiHeld_.back(), false);
     uiHandle_ = nullptr;
     uiWidget_ = nullptr;
     uiIdle_ = nullptr;
@@ -7826,6 +7857,23 @@ private:
       self->edits_.push_back({ParamEdit::Kind::kValue, index, (double) value});
   }
 
+  static uint32_t uiPortIndex(void* handle, const char* symbol) {
+    if (symbol)
+      for (const Lv2Port& p : static_cast<Lv2Plugin*>(handle)->ports_)
+        if (p.symbol == symbol) return (uint32_t) p.index;
+    return 0xFFFFFFFFu;
+  }
+  static void uiTouched(void* handle, uint32_t port, bool grabbed) {
+    auto* self = static_cast<Lv2Plugin*>(handle);
+    const auto held = std::find(self->uiHeld_.begin(), self->uiHeld_.end(), port);
+    if ((held != self->uiHeld_.end()) == grabbed) return;
+    const int index = self->paramIndex_.find(port);
+    if (index < 0) return;
+    if (grabbed) self->uiHeld_.push_back(port);
+    else self->uiHeld_.erase(held);
+    self->edits_.push_back({grabbed ? ParamEdit::Kind::kGestureBegin : ParamEdit::Kind::kGestureEnd, index, 0.0});
+  }
+
   /** Tell the interface what a port is at, if it does not already know.
    *
    *  `force` is for the moment an editor opens, when it knows nothing. After
@@ -7873,8 +7921,7 @@ private:
    *  that is another number, since 0 is a fair way to write a float. */
   BundleState readBundleState(const detail::TripleIndex& index, const std::string& subject) {
     const std::string xsd = "http://www.w3.org/2001/XMLSchema#";
-    std::string folder = desc_.path;
-    if (folder.empty() || (folder.back() != '/' && folder.back() != '\\')) folder += '/';
+    const std::string folder = bundleFolder();
     BundleState out;
     for (const std::string& node : index.objects(subject, LV2_STATE_PREFIX "state")) {
       for (size_t at : index.about(node)) {
@@ -7902,9 +7949,7 @@ private:
             bytes(&id, sizeof(id));
           }
         } else if (t.datatype == LV2_ATOM__Path) {
-          const bool absolute = !t.object.empty() && (t.object[0] == '/' || t.object[0] == '\\' ||
-                                                      (t.object.size() > 1 && t.object[1] == ':'));
-          text(LV2_ATOM__Path, absolute || t.object.empty() ? t.object : folder + t.object);
+          text(LV2_ATOM__Path, wholePath(t.object));
         } else if (t.datatype.empty() || t.datatype == xsd + "string" || t.datatype == LV2_ATOM__String) {
           text(LV2_ATOM__String, t.object);
         } else if (t.datatype == xsd + "boolean") {
@@ -7949,6 +7994,17 @@ private:
       }
     }
     return out;
+  }
+  std::string bundleFolder() const {
+    std::string folder = desc_.path;
+    if (folder.empty() || (folder.back() != '/' && folder.back() != '\\')) folder += '/';
+    return folder;
+  }
+  /** A path in a state as one that can be opened: beside the bundle's files,
+   *  if it does not say where from. */
+  std::string wholePath(const std::string& path) const {
+    const bool whole = path.empty() || path[0] == '/' || path[0] == '\\' || (path.size() > 1 && path[1] == ':');
+    return whole ? path : bundleFolder() + path;
   }
   static bool decodeBase64(const std::string& text, std::vector<uint8_t>& out) {
     out.clear();
@@ -8017,6 +8073,9 @@ private:
   /** ui:resize as a feature: the size the interface last asked for. */
   HostLv2UiResize uiResizeRequest_{};
   uint32_t uiRequestedWidth_ = 0, uiRequestedHeight_ = 0;
+  HostLv2UiPortMap uiPortMap_{};
+  HostLv2UiTouch uiTouch_{};
+  std::vector<uint32_t> uiHeld_; ///< The ports the user has hold of in the interface.
   double editorScale_ = 0.0; ///< What setEditorScale() was given, 0 for nothing.
   float uiScale_ = 0.0f;     ///< What the interface was, which reads it here.
   /** A size, with the one it opened at and the scale both are at. */
@@ -8568,6 +8627,26 @@ private:
     return nullptr;
   }
 
+  /** state:mapPath. A plugin "MUST map all paths stored in its state" through
+   *  it, and one with a file in there -- a sampler, a convolver -- saves
+   *  nothing in a host that has none: LV2's own example sampler answers
+   *  LV2_STATE_ERR_NO_FEATURE, to save() and to restore(). The state of this
+   *  host stays on the machine, as those of the other formats, so what a file
+   *  is called in it is where it is. From malloc(): a plugin from before
+   *  state:freePath calls free(). */
+  static char* copyOfPath(const std::string& path) {
+    auto* copy = static_cast<char*>(std::malloc(path.size() + 1));
+    if (copy) std::memcpy(copy, path.c_str(), path.size() + 1);
+    return copy;
+  }
+  static char* abstractPath(LV2_State_Map_Path_Handle, const char* path) {
+    return path ? copyOfPath(path) : nullptr;
+  }
+  static char* absolutePath(LV2_State_Map_Path_Handle handle, const char* path) {
+    return path ? copyOfPath(static_cast<Lv2Plugin*>(handle)->wholePath(path)) : nullptr;
+  }
+  static void freePath(LV2_State_Free_Path_Handle, char* path) { std::free(path); }
+
   const LV2_State_Interface* stateInterface() const {
     if (!descriptor_ || !descriptor_->extension_data) return nullptr;
     return static_cast<const LV2_State_Interface*>(
@@ -8774,6 +8853,10 @@ private:
   LV2_Feature logFeature_{};
   HostLv2Log log_{};
   LV2_Feature defaultStateFeature_{};
+  LV2_State_Map_Path mapPath_{};
+  LV2_State_Free_Path freePath_{};
+  LV2_Feature mapPathFeature_{}, freePathFeature_{};
+  const LV2_Feature* stateFeatures_[3] = {}; ///< For save() and restore(), from prepare() on.
   bool defaultState_ = false; // the bundle's own state is what a new plugin starts from
   LV2_URID logTypes_[3] = {}; // log:Error, log:Warning, log:Trace
   const HostLv2WorkerInterface* workIface_ = nullptr;
@@ -8795,7 +8878,7 @@ private:
     for (const char* mine :
          {LV2_URID__map, LV2_URID__unmap, SONORE_HOST_LV2_OPTIONS__options,
           SONORE_HOST_LV2_BUF_SIZE__boundedBlockLength, SONORE_HOST_LV2_WORKER__schedule,
-          SONORE_HOST_LV2_LOG_URI "log",
+          SONORE_HOST_LV2_LOG_URI "log", LV2_STATE__mapPath, LV2_STATE__freePath,
           "http://lv2plug.in/ns/lv2core#inPlaceBroken",
           "http://lv2plug.in/ns/lv2core#hardRTCapable"})
       if (feature == mine) return true;
@@ -8835,6 +8918,7 @@ private:
   static bool offersUi(const std::string& feature) {
     for (const char* mine :
          {SONORE_HOST_LV2_UI__parent, SONORE_HOST_LV2_UI__resize, SONORE_HOST_LV2_UI__idleInterface,
+          SONORE_HOST_LV2_UI__portMap, SONORE_HOST_LV2_UI__touch,
           LV2_URID__map, LV2_URID__unmap, SONORE_HOST_LV2_OPTIONS__options,
           SONORE_HOST_LV2_UI_URI "#makeResident", SONORE_HOST_LV2_UI_URI "#fixedSize",
           SONORE_HOST_LV2_UI_URI "#noUserResize"})
@@ -8943,9 +9027,8 @@ private:
       std::this_thread::yield();
     }
     if (overSettings) propertyIn_.clear(); // set before the session was: it has the last word
-    const LV2_Feature* const none[] = {nullptr};
     state->restore(handle_, retrieveProperty, properties, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE,
-                   none);
+                   stateFeatures_);
     gate_.store(kGateFree, std::memory_order_release);
     restoreWanted_.store(false, std::memory_order_release);
   }
@@ -8986,8 +9069,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   const LV2_State_Interface* state = stateInterface();
   if (handle_) {
     if (state && state->save) {
-      const LV2_Feature* const none[] = {nullptr};
-      state->save(handle_, storeProperty, &carried, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE, none);
+      state->save(handle_, storeProperty, &carried, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE, stateFeatures_);
     }
     release();
     stopWorker();
@@ -9066,6 +9148,15 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   logFeature_.URI = SONORE_HOST_LV2_LOG_URI "log";
   logFeature_.data = &log_;
   features_.push_back(&logFeature_);
+  mapPath_ = LV2_State_Map_Path{this, abstractPath, absolutePath};
+  freePath_ = LV2_State_Free_Path{this, freePath};
+  mapPathFeature_.URI = LV2_STATE__mapPath;
+  mapPathFeature_.data = &mapPath_;
+  freePathFeature_.URI = LV2_STATE__freePath;
+  freePathFeature_.data = &freePath_;
+  stateFeatures_[0] = &mapPathFeature_;
+  stateFeatures_[1] = &freePathFeature_;
+  for (const LV2_Feature* feature : {&mapPathFeature_, &freePathFeature_}) features_.push_back(feature);
   defaultStateFeature_.URI = LV2_STATE__loadDefaultState;
   if (defaultState_) features_.push_back(&defaultStateFeature_);
   features_.push_back(nullptr);
@@ -9560,9 +9651,8 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
   std::vector<StateProperty> properties;
   const LV2_State_Interface* state = stateInterface();
   if (state && state->save && handle_) {
-    const LV2_Feature* const features[] = {nullptr};
     state->save(handle_, storeProperty, &properties, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE,
-                features);
+                stateFeatures_);
   } else if (!handle_) {
     properties = heldState_; // loaded, not yet given to an instance
   }
@@ -10227,8 +10317,11 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
         if (t.predicate == rdfType && t.object == nativeLv2UiType()) rightKind = true;
       }
       if (!rightKind) continue;
-      const std::string uiBinary = allIndex.object(uiNode, ui + "binary");
-      if (uiBinary.empty()) continue;
+      // lv2:binary, as the extension now has it, or its own ui:binary, which it
+      // calls deprecated and hosts still have to know. Only that one was, and
+      // an interface written since had no editor here.
+      std::string uiBinary = allIndex.object(uiNode, lv2 + "binary");
+      if (uiBinary.empty()) uiBinary = allIndex.object(uiNode, ui + "binary");
       // It may keep the rest in a file of its own. One that requires what
       // openEditor() does not give it is no more an editor than one for another
       // window system.
@@ -10244,7 +10337,10 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
         if (!turtle::parse(more, description.path, &doc)) continue;
         for (const std::string& wanted : doc.objects(uiNode, lv2 + "requiredFeature"))
           required.push_back(wanted);
+        for (const char* named : {"http://lv2plug.in/ns/lv2core#binary", "http://lv2plug.in/ns/extensions/ui#binary"})
+          if (uiBinary.empty()) uiBinary = doc.object(uiNode, named);
       }
+      if (uiBinary.empty()) continue;
       bool possible = true;
       for (const std::string& wanted : required) possible = possible && Lv2Plugin::offersUi(wanted);
       if (!possible) continue;

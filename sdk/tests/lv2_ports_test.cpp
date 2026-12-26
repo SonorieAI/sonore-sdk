@@ -286,6 +286,29 @@ static void checkEditorHearsOutputs(const std::string& fixtureBundle) {
 <urn:sonore:test:lv2-atoms#ui> a UITYPE ; ui:binary <BINARY> .
 )TTL";
   ttl.replace(ttl.find("UITYPE"), 6, uiType);
+  // The three places an interface may name its binary. ui:binary is "redundant
+  // and deprecated: new UIs should use lv2:binary instead, however hosts must
+  // still support ui:binary"; and the rest of it may be in a file of its own.
+  for (const char* where : {"ui:binary <BINARY>", "lv2:binary <BINARY>",
+                            "<http://www.w3.org/2000/01/rdf-schema#seeAlso> <ui.ttl>"}) {
+    std::string named = ttl;
+    named.replace(named.find("ui:binary <BINARY>"), 18, where);
+    const std::string dir = writeBundle(fixtureBundle, "sonore-lv2-uibinary", named);
+    std::string file;
+    for (const auto& entry : fs::directory_iterator(fs::u8path(dir)))
+      if (entry.path().extension() != ".ttl") file = entry.path().filename().u8string();
+    std::ofstream(fs::u8path(dir) / "ui.ttl", std::ios::binary)
+        << "<urn:sonore:test:lv2-atoms#ui> <http://lv2plug.in/ns/lv2core#binary> <" << file << "> .\n";
+    const auto described = sonore::host::describeFile(dir);
+    int window = 0;
+    {
+      auto one = described.size() == 1 ? sonore::host::loadPlugin(described.front()) : nullptr;
+      const bool opens = one && one->hasEditor() && one->prepare(48000.0, 64, 2) && one->openEditor(&window);
+      const std::string what = std::string("an interface opens whose binary is ") + where;
+      check(opens, what.c_str());
+    }
+    removeBundle(dir);
+  }
   const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-ui", ttl);
   {
     const auto found = sonore::host::describeFile(bundle);
@@ -315,6 +338,33 @@ static void checkEditorHearsOutputs(const std::string& fixtureBundle) {
                     var("SONORE_LV2_UI_PORT2").c_str());
       check(var("SONORE_LV2_UI_PORT2") == "1000", line);
       plugin->closeEditor();
+
+      // The features a window is offered: that it will be idled, its ports by
+      // name, and the marks of a gesture, which the caller had from CLAP and
+      // VST3 and not from here.
+      const auto edited = [&] {
+        std::vector<sonore::host::ParamEdit> edits;
+        plugin->drainParameterEdits(edits);
+        std::string text;
+        for (const auto& e : edits)
+          if (e.index == mode)
+            text += e.kind == sonore::host::ParamEdit::Kind::kGestureBegin ? "(" :
+                    e.kind == sonore::host::ParamEdit::Kind::kGestureEnd   ? ")" : "v";
+        return text;
+      };
+      edited();
+      setVar("SONORE_LV2_UI_TOUCH", "1");
+      const bool again = plugin->openEditor(&parent);
+      const std::string during = edited();
+      plugin->closeEditor();
+      const std::string after = edited();
+      clearVar("SONORE_LV2_UI_TOUCH");
+      const std::string given = var("SONORE_LV2_UI_FEATURES");
+      std::snprintf(line, sizeof(line), "an interface is told it is idled, finds its ports by name (\"%s\")", given.c_str());
+      check(again && given == "idle mode=2 none touch", line);
+      std::snprintf(line, sizeof(line), "...and its gestures reach the caller: %s, and closed while held, %s",
+                    during.c_str(), after.c_str());
+      check(during == "(v)(" && after == ")", line);
       plugin->release();
     }
   }
@@ -831,6 +881,57 @@ static void checkDesignatedPorts(const std::string& fixtureBundle) {
       plugin->setBypassed(false);
       check(!plugin->isBypassed(), "...and switching it back un-bypasses");
       plugin->release();
+    }
+  }
+  removeBundle(bundle);
+}
+
+/** A file in a plugin's state. LV2's own example sampler, and the convolvers
+ *  and samplers written after it, save and restore one only through
+ *  state:mapPath, which this host did not have: the session was said to be
+ *  saved, and the sample was not in it. */
+static void checkStateFiles(const std::string& fixtureBundle) {
+  std::printf("── A file in an LV2 plugin's state ──\n");
+  const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-files", R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+<urn:sonore:test:lv2-files> a lv2:Plugin ;
+  doap:name "Sonore LV2 Files Fixture" ;
+  lv2:binary <BINARY> ;
+  lv2:requiredFeature state:mapPath ;
+  lv2:extensionData state:interface ;
+  lv2:port [ a lv2:AudioPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol "in" ; lv2:name "In" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 1 ; lv2:symbol "out" ; lv2:name "Out" ] .
+)TTL");
+  {
+    const auto found = sonore::host::describeFile(bundle);
+    const auto load = [&] { return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr; };
+    const std::string sample = "/music/kits/snare 1.wav";
+    setVar("SONORE_LV2_FILES_START", sample.c_str());
+    auto plugin = load();
+    std::vector<uint8_t> blob;
+    const bool saved = plugin && plugin->prepare(48000.0, 64, 2) && plugin->saveState(blob);
+    check(saved, "a plugin that requires state:mapPath loads, and saves");
+    setVar("SONORE_LV2_FILES_START", ""); // from here on only a state can say which
+    char line[400];
+    if (saved) {
+      setVar("SONORE_LV2_FILES_NOW", "");
+      plugin->prepare(48000.0, 256, 2);
+      std::snprintf(line, sizeof(line), "prepared again, for other blocks, it has its file (\"%s\")",
+                    var("SONORE_LV2_FILES_NOW").c_str());
+      check(var("SONORE_LV2_FILES_NOW") == sample, line);
+      setVar("SONORE_LV2_FILES_NOW", "");
+      auto reopened = load();
+      const bool restored = reopened && reopened->loadState(blob.data(), blob.size()) &&
+                            reopened->prepare(48000.0, 64, 2);
+      std::snprintf(line, sizeof(line), "...and in the session opened again (\"%s\")",
+                    var("SONORE_LV2_FILES_NOW").c_str());
+      check(restored && var("SONORE_LV2_FILES_NOW") == sample, line);
+      const std::string beside = var("SONORE_LV2_FILES_BESIDE");
+      std::snprintf(line, sizeof(line), "...where a path that does not say where from is in the bundle (\"%s\")",
+                    beside.c_str());
+      check(beside == bundle + "/kits/kick.wav", line);
     }
   }
   removeBundle(bundle);
@@ -1545,6 +1646,7 @@ int main(int argc, char** argv) {
   checkHostOptions(argv[1]);
   checkHostWorker(argv[1]);
   checkRestoreAlone(argv[1]);
+  checkStateFiles(argv[1]);
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE LV2 PORTS PASSED\n");

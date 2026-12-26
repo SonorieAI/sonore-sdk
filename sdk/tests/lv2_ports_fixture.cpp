@@ -62,6 +62,17 @@
 // meets its run() or its work() on another thread, which the state
 // extension forbids.
 
+//
+// A ninth, urn:sonore:test:lv2-files, keeps a path in its state as LV2's own
+// example sampler does: through state:mapPath, and without it save() and
+// restore() answer LV2_STATE_ERR_NO_FEATURE. An instance starts with the path
+// in SONORE_LV2_FILES_START, and records the one it restores in
+// SONORE_LV2_FILES_NOW and what became of "kits/kick.wav" in _BESIDE.
+//
+// With SONORE_LV2_UI_TOUCH set, the lv2-atoms interface looks for its ports by
+// name and the user has hold of "mode": taken, moved to 1, let go, and taken
+// again. It records in SONORE_LV2_UI_FEATURES what it was given.
+
 #include <lv2/atom/atom.h>
 #include <lv2/core/lv2.h>
 #include <lv2/midi/midi.h>
@@ -323,10 +334,45 @@ struct UiDescriptor {
   const void* (*extension_data)(const char*);
 };
 
+struct UiPortMap {
+  void* handle;
+  uint32_t (*port_index)(void*, const char*);
+};
+struct UiTouch {
+  void* handle;
+  void (*touch)(void*, uint32_t, bool);
+};
+
 void* uiInstantiate(const UiDescriptor*, const char*, const char*,
-                    void (*)(void*, uint32_t, uint32_t, uint32_t, const void*), void*,
-                    void** widget, const LV2_Feature* const*) {
+                    void (*write)(void*, uint32_t, uint32_t, uint32_t, const void*), void* controller,
+                    void** widget, const LV2_Feature* const* features) {
   if (widget) *widget = nullptr; // nothing drawn, nothing to embed
+  if (readVar("SONORE_LV2_UI_TOUCH")) {
+    const UiPortMap* ports = nullptr;
+    const UiTouch* touch = nullptr;
+    std::string given;
+    for (int i = 0; features && features[i]; ++i) {
+      const std::string uri = features[i]->URI;
+      if (uri == "http://lv2plug.in/ns/extensions/ui#idleInterface") given += "idle ";
+      if (uri == "http://lv2plug.in/ns/extensions/ui#portMap") ports = static_cast<const UiPortMap*>(features[i]->data);
+      if (uri == "http://lv2plug.in/ns/extensions/ui#touch") touch = static_cast<const UiTouch*>(features[i]->data);
+    }
+    if (ports) {
+      given += "mode=" + std::to_string(ports->port_index(ports->handle, "mode"));
+      given += ports->port_index(ports->handle, "no such port") == 0xFFFFFFFFu ? " none " : " some ";
+    }
+    if (touch) given += "touch";
+    setVar("SONORE_LV2_UI_FEATURES", given.c_str());
+    const float one = 1.0f;
+    if (touch) touch->touch(touch->handle, 2, true);
+    write(controller, 2, sizeof(one), 0, &one);
+    if (touch) {
+      touch->touch(touch->handle, 2, false);
+      touch->touch(touch->handle, 2, false); // twice, as some do
+      touch->touch(touch->handle, 77, true); // no port of its plugin's
+      touch->touch(touch->handle, 2, true);
+    }
+  }
   return new int(0);
 }
 void uiCleanup(void* ui) { delete static_cast<int*>(ui); }
@@ -1060,6 +1106,86 @@ const void* echoUiExtension(const char* uri) {
 const UiDescriptor kEchoUiDescriptor = {"urn:sonore:test:lv2-echo#ui", echoUiInstantiate,
                                         echoUiCleanup, echoUiPortEvent, echoUiExtension};
 
+// ── urn:sonore:test:lv2-files ───────────────────────────────────────────────
+
+struct Files {
+  const float* in = nullptr;
+  float* out = nullptr;
+  LV2_URID key = 0, path = 0;
+  std::string file;
+};
+LV2_Handle instantiateFiles(const LV2_Descriptor*, double, const char*, const LV2_Feature* const* features) {
+  const LV2_URID_Map* map = findMap(features);
+  if (!map) return nullptr;
+  auto* f = new Files();
+  f->key = map->map(map->handle, "urn:sonore:test:lv2-files#sample");
+  f->path = map->map(map->handle, LV2_ATOM__Path);
+  char start[256] = {0};
+#if defined(_WIN32)
+  GetEnvironmentVariableA("SONORE_LV2_FILES_START", start, (DWORD) sizeof(start));
+#else
+  if (const char* v = std::getenv("SONORE_LV2_FILES_START")) std::snprintf(start, sizeof(start), "%s", v);
+#endif
+  f->file = start;
+  return f;
+}
+void connectFiles(LV2_Handle h, uint32_t port, void* data) {
+  auto* f = static_cast<Files*>(h);
+  if (port == 0) f->in = static_cast<const float*>(data);
+  if (port == 1) f->out = static_cast<float*>(data);
+}
+void runFiles(LV2_Handle h, uint32_t frames) {
+  auto* f = static_cast<Files*>(h);
+  if (f->in && f->out)
+    for (uint32_t i = 0; i < frames; ++i) f->out[i] = f->in[i];
+}
+template <typename Data>
+const Data* featureOf(const LV2_Feature* const* features, const char* uri) {
+  for (int i = 0; features && features[i]; ++i)
+    if (std::strcmp(features[i]->URI, uri) == 0) return static_cast<const Data*>(features[i]->data);
+  return nullptr;
+}
+/** The host's string, given back the way it offers, or as from before that. */
+std::string takePath(char* path, const LV2_State_Free_Path* give) {
+  const std::string text = path ? path : "(null)";
+  if (give) give->free_path(give->handle, path);
+  return text;
+}
+LV2_State_Status saveFiles(LV2_Handle h, LV2_State_Store_Function store, LV2_State_Handle handle, uint32_t,
+                           const LV2_Feature* const* features) {
+  auto* f = static_cast<Files*>(h);
+  if (f->file.empty()) return LV2_STATE_SUCCESS;
+  const auto* paths = featureOf<LV2_State_Map_Path>(features, LV2_STATE__mapPath);
+  if (!paths) return LV2_STATE_ERR_NO_FEATURE;
+  const std::string kept = takePath(paths->abstract_path(paths->handle, f->file.c_str()),
+                                    featureOf<LV2_State_Free_Path>(features, LV2_STATE__freePath));
+  return store(handle, f->key, kept.c_str(), kept.size() + 1, f->path, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
+}
+LV2_State_Status restoreFiles(LV2_Handle h, LV2_State_Retrieve_Function retrieve, LV2_State_Handle handle, uint32_t,
+                              const LV2_Feature* const* features) {
+  auto* f = static_cast<Files*>(h);
+  const auto* paths = featureOf<LV2_State_Map_Path>(features, LV2_STATE__mapPath);
+  if (!paths) return LV2_STATE_ERR_NO_FEATURE;
+  const auto* give = featureOf<LV2_State_Free_Path>(features, LV2_STATE__freePath);
+  size_t size = 0;
+  uint32_t type = 0, flags = 0;
+  const auto* kept = static_cast<const char*>(retrieve(handle, f->key, &size, &type, &flags));
+  if (!kept || type != f->path) return LV2_STATE_ERR_NO_PROPERTY;
+  f->file = takePath(paths->absolute_path(paths->handle, kept), give);
+  setVar("SONORE_LV2_FILES_NOW", f->file.c_str());
+  setVar("SONORE_LV2_FILES_BESIDE", takePath(paths->absolute_path(paths->handle, "kits/kick.wav"), give).c_str());
+  return LV2_STATE_SUCCESS;
+}
+const LV2_State_Interface kFilesState = {saveFiles, restoreFiles};
+const void* filesExtension(const char* uri) {
+  return std::strcmp(uri, LV2_STATE__interface) == 0 ? &kFilesState : nullptr;
+}
+void cleanupFiles(LV2_Handle h) { delete static_cast<Files*>(h); }
+const LV2_Descriptor kFilesDescriptor = {
+    "urn:sonore:test:lv2-files", instantiateFiles, connectFiles, nullptr, runFiles, nullptr,
+    cleanupFiles, filesExtension,
+};
+
 // ── urn:sonore:test:lv2-speakers ────────────────────────────────────────────
 
 /** Six in and six out, each out times its number, counted from one. */
@@ -1097,6 +1223,7 @@ LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index) {
     case 5: return &kStateDescriptor;
     case 6: return &kSettingsDescriptor;
     case 7: return &kSpeakersDescriptor;
+    case 8: return &kFilesDescriptor;
     default: return nullptr;
   }
 }
