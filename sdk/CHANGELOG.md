@@ -237,6 +237,7 @@ Numerics
 
 ### New
 
+- The standalone app follows a sequencer at its MIDI input: the plugin's `setTransport()` gets the tempo, the beat and whether it plays, as it does from a DAW. A tempo-synced effect ran at 120 beside a drum machine clocking it at 90.
 - A web page can offer the user's own presets: `sonore.onPresets(cb)` with `userPresets` and `currentPreset`, and `loadUserPreset`, `saveUserPreset`, `renameUserPreset`, `deleteUserPreset` and `onPresetError`. They are the files the native preset bar uses. A page that does not ask costs nothing. In every format but LV2, whose interface does not have the plugin's state.
 - And bring one in or send one out: `sonore.importPreset()` asks the user for a preset file, copies it into the folder and loads it, `exportPreset()` writes the sound to a file the user names, `showPresetFolder()` opens the folder in Explorer, Finder or the file manager, and `duplicateUserPreset(id)` copies one. The native preset bar could; a page could not. Not in LV2, whose interface has the ports and not the state.
 - A preset sent with its sample beside it finds it. The files a state names with `setFile()` that are not where it says are looked for in the folder the preset is in, when it is opened, imported or picked in a host's browser (`UserPresetStore::setFileFinder()`). It played as if the sample were lost.
@@ -538,6 +539,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- MIDI clock read from a device has the right tempo at every buffer size. The standalone app put each clock byte at the start of a block, so a plugin's `MidiClock` measured blocks: 120 BPM read as 107.7 at 512 frames and 44.1 kHz, 174 as 215.3, and anything as 53.8 at 2048. What a sequencer sends now lands at the frame it came, its notes with its clock; a keyboard that sends no clock is played at once, as before. `midiin::MessageQueue::drain(buffer, frames, rate, now)` does it for an app of your own.
+- The standalone app on "System default" moves with the system's default output, on Windows and macOS. It took the device that was the default as it started and stayed there: headphones went in, every other program moved to them, and it went on through the speakers. A device chosen by name is still never left for another.
 - Windows: a plugin added and removed over and over in one session keeps its
   editor. Windows keeps an unloaded DLL's window classes, and each load took
   another of 64 names: after the sixty-fourth, a native editor, a page, a

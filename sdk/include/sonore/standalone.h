@@ -67,6 +67,7 @@
 
 #include "denormals.h"
 #include "gfx/standalone_shell.h"
+#include "midi_clock.h"
 #include "midi_input.h"
 #include <chrono>
 
@@ -455,6 +456,9 @@ struct App {
   /** Live MIDI, when a device was found. The queue is written by the device
    *  thread and drained by the audio callback -- never the other way round. */
   midiin::MessageQueue midiQueue;
+  MidiClock midiClock;            ///< Tempo and position of a sequencer at that keyboard's port. [audio-thread]
+  uint64_t midiClocks = 0;        ///< Its clockCount() a block ago...
+  double midiClockSilence = 1e9;  ///< ...and the seconds since that last changed.
   midiin::Device midiDevice; ///< The keyboard feeding midiQueue; startMidi() and stopMidi() open and close it.
   /** Written by the UI thread, read by the audio thread every block: atomic,
    *  as inputOpen is. It was a plain bool. */
@@ -485,6 +489,27 @@ struct App {
   uint64_t framesElapsed = 0;
 };
 
+/** [audio-thread] What a sequencer clocking the MIDI input says of the song, as
+ *  the block about to be played begins: nothing, until it has clocked. */
+inline TransportInfo clockedTransport(const App& app) {
+  TransportInfo t;
+  const MidiClock& clock = app.midiClock;
+  if (!clock.hasTempo()) return t;
+  t.hasTempo = true;
+  t.tempo = clock.bpm();
+  // Pulled out, or switched off, it never says Stop. The slowest clock there
+  // is comes eight times a second.
+  t.isPlaying = clock.isRunning() && app.midiClockSilence < 0.5;
+  t.positionBeats = clock.ppqPosition();
+  t.hasBeats = clock.isRunning() || t.positionBeats > 0.0;
+  if (t.hasBeats) { // MIDI clock knows no time signature: four four, as `t` says
+    const double bar = std::floor(t.positionBeats / 4.0 + 1e-9);
+    t.barStartBeats = bar * 4.0;
+    t.barNumber = (int32_t) bar;
+  }
+  return t;
+}
+
 /**
  * One block of the plugin, exactly as the formats run it: drain UI events,
  * synthesize or pass input, run the DSP, publish the meters.
@@ -508,7 +533,18 @@ inline void processBlock(App& app, float* left, float* right, uint32_t frames,
   // since a note let go under a held pedal keeps sounding, and the pedal's
   // own release will never come from a keyboard that is gone.
   const bool releaseAll = app.midiReleaseAll.exchange(false, std::memory_order_acq_rel);
-  if (app.midiOpen || releaseAll) app.midiQueue.drain(inst->midi);
+  const TransportInfo clocked = clockedTransport(app); // before what comes in this block
+  if (releaseAll)
+    app.midiQueue.drain(inst->midi);
+  else if (app.midiOpen)
+    app.midiQueue.drain(inst->midi, (int) frames, app.sampleRate,
+                        std::chrono::duration<double>(blockStart.time_since_epoch()).count());
+  app.midiClock.process(inst->midi, frames);
+  if (releaseAll) app.midiClock.reset(); // the next one's tempo is its own
+  app.midiClockSilence = app.midiClock.clockCount() != app.midiClocks
+                             ? 0.0
+                             : app.midiClockSilence + (double) frames / app.sampleRate;
+  app.midiClocks = app.midiClock.clockCount();
   if (releaseAll)
     for (int channel = 0; channel < 16; ++channel) {
       inst->midi.addEvent(MidiMessage::controlChange(channel, 64, 0), 0);
@@ -544,11 +580,12 @@ inline void processBlock(App& app, float* left, float* right, uint32_t frames,
   }
 
   // A MIDI file being played is a song, and it says where it is: a synced delay
-  // ran at 120 beside one whose tempo had just placed its notes.
+  // ran at 120 beside one whose tempo had just placed its notes. A drum machine
+  // clocking the MIDI input says where it is too.
   clapwrap::sendTransport(inst->dsp,
                           app.midiFileLoaded
                               ? app.midiIn.transportAt((double) app.framesElapsed / app.sampleRate)
-                              : TransportInfo{});
+                              : clocked);
   // The device is stereo; a mono-only DSP processes the left channel and the
   // result is mirrored so both speakers play, and a DSP that only runs wider
   // gets silent channels past the two, whose output is not played.
@@ -763,6 +800,7 @@ inline void prepare(App& app, double sampleRate, uint32_t maxBlock, bool offline
   if (app.sampleRate > 0.0 && sampleRate > 0.0 && sampleRate != app.sampleRate)
     app.framesElapsed = (uint64_t) ((double) app.framesElapsed * sampleRate / app.sampleRate + 0.5);
   app.sampleRate = sampleRate;
+  app.midiClock.prepare(sampleRate);
   ProcessSpec spec;
   spec.sampleRate = sampleRate;
   spec.maximumBlockSize = maxBlock;
@@ -2158,6 +2196,35 @@ struct DeviceHub {
     }
     if (backend != "system" || !open || !system.takeDeviceLost()) return changed;
     std::fprintf(stderr, "[sonore] the audio stream was lost; reopening its device, or the default\n");
+    reopenOutput();
+    return true;
+  }
+
+  /**
+   * "System default" is wherever the system's default is NOW. Polled on the
+   * slow tick; true when the output moved, so the caller can tell the page.
+   *
+   * It was where it had been when the program started: headphones went in, the
+   * system and every other program moved to them, and this one stayed on the
+   * speakers. Only for an output that is the default's, never one somebody
+   * chose. Windows and macOS, whose streams belong to a device; ALSA's and
+   * JACK's default is a name their server moves by itself, and a phone moves
+   * its own.
+   */
+  bool followDefaultOutput() {
+#if defined(_WIN32) || (defined(__APPLE__) && !defined(SONORE_IOS))
+    if (backend != "system" || !open || !system.defaultMoved()) return false;
+    reopenOutput();
+    return true;
+#else
+    return false;
+#endif
+  }
+
+  /** The system output closed and opened again: the device it was, if that is
+   *  there, else the default. Nothing opens, and wantsOutput, when neither
+   *  does. */
+  void reopenOutput() {
     // The device the user chose, if it is still there -- a format change in
     // Sound settings or an exclusive-mode takeover ends a stream whose device
     // remains -- and the system default when it is not. This reopened index
@@ -2174,14 +2241,13 @@ struct DeviceHub {
     if (!startLiveAudio(app, system, reopen, /*remember=*/false)) {
       std::fprintf(stderr, "[sonore] no audio device could be opened; waiting for one\n");
       wantsOutput = true;
-      return true; // silent, and the picker says so
+      return; // silent, and the picker says so
     }
     index = app.outputDevice;
     if (index < 0) entry.clear();
     name = system.deviceName();
     open = true;
     followOutputRate();
-    return true;
   }
 
   /** Reopen the capture device at the output's rate, after the output
@@ -2372,6 +2438,7 @@ inline void pollDevices(Instance* inst, DeviceHub& hub, uint64_t& nextPollTick,
   if (tick < nextPollTick) return;
   nextPollTick = tick + everyTicks;
   hub.serviceNoOutput(); // the lists below then say what it found
+  hub.followDefaultOutput();
   // A crash, a power cut or a log-out costs half a minute of knobs, not all.
   if (std::chrono::steady_clock::now() >= hub.nextSave_) {
     hub.nextSave_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);

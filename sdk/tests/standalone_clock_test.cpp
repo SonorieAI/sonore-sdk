@@ -10,8 +10,11 @@
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 
+#include <chrono>
 #include <cstdio>
 #include <memory>
+#include <new>
+#include <thread>
 #include <vector>
 
 static std::vector<sonore::TransportInfo> g_heard;
@@ -57,9 +60,147 @@ static sonore::TransportInfo heardAt(double seconds) {
   return block < g_heard.size() ? g_heard[block] : sonore::TransportInfo{};
 }
 
+/** A sequencer clocking a device whose buffer is played in slices, as the
+ *  standalone does, for `seconds`: the tempo read over the last of them. */
+struct Clocked {
+  double low = 1e9, high = 0.0, beats = 0.0;
+};
+static Clocked clockedBy(double bpm, double rate, int buffer, double unevenness, double underrunAt = -1.0) {
+  static sonore::midiin::MessageQueue queue;
+  queue.~MessageQueue();
+  new (&queue) sonore::midiin::MessageQueue;
+  static sonore::MidiBuffer midi;
+  sonore::MidiClock clock;
+  clock.prepare(rate);
+  const double step = 60.0 / bpm / 24.0, seconds = 12.0, epoch = 5000.0;
+  double next = 0.0137, late = 0.0;
+  int random = 1;
+  Clocked heard;
+  queue.push(0xFA, 0, 0, epoch + next - 0.001);
+  for (int64_t done = 0; (double) done / rate < seconds;) {
+    // The device calls when its buffer is wanted, or somewhat after.
+    random = (random * 1103515245 + 12345) & 0x7fffffff;
+    double now = (double) done / rate + unevenness * (double) (random % 1000) / 1000.0;
+    if (underrunAt > 0.0 && now > underrunAt) {
+      late = 0.06;
+      underrunAt = -1.0;
+    }
+    now += late;
+    for (; next <= now; next += step) queue.push(0xF8, 0, 0, epoch + next);
+    for (int left = buffer; left > 0;) {
+      const int n = left < 256 ? left : 256;
+      midi.clear();
+      queue.drain(midi, n, rate, epoch + now);
+      clock.process(midi, (uint32_t) n);
+      left -= n;
+      done += n;
+    }
+    if ((double) done / rate > seconds - 4.0) {
+      heard.low = std::fmin(heard.low, clock.bpm());
+      heard.high = std::fmax(heard.high, clock.bpm());
+    }
+  }
+  heard.beats = clock.ppqPosition();
+  return heard;
+}
+
+static void aSequencerAtTheInput() {
+  using namespace sonore;
+  std::printf("── a sequencer at the MIDI input ──\n");
+  char line[200];
+  for (const double rate : {44100.0, 48000.0})
+    for (const int buffer : {64, 480, 512, 1024, 2048}) {
+      double worst = 0.0, beats = 0.0;
+      for (const double bpm : {70.0, 90.0, 120.0, 140.0, 174.0}) {
+        const Clocked c = clockedBy(bpm, rate, buffer, 0.0);
+        worst = std::fmax(worst, std::fmax(std::fabs(c.low - bpm), std::fabs(c.high - bpm)));
+        beats = std::fmax(beats, std::fabs(c.beats - 12.0 * bpm / 60.0) * 60.0 / bpm);
+      }
+      std::snprintf(line, sizeof(line), "%d frames at %.0f: the tempo is right to %.2f BPM, the position to %.0f ms", buffer,
+                    rate, worst, beats * 1000.0);
+      check(worst < 0.3 && beats < 0.03 + 1.1 * buffer / rate, line);
+    }
+  const Clocked uneven = clockedBy(120.0, 48000.0, 512, 0.004);
+  std::snprintf(line, sizeof(line), "called up to 4 ms late, it is %.1f to %.1f", uneven.low, uneven.high);
+  check(uneven.low > 118.0 && uneven.high < 122.0, line);
+  const Clocked stopped = clockedBy(120.0, 48000.0, 512, 0.0, 5.0);
+  std::snprintf(line, sizeof(line), "and 3 seconds after a dropout %.1f to %.1f", stopped.low, stopped.high);
+  check(stopped.low > 119.5 && stopped.high < 120.5, line);
+
+  // Who sends no clock is heard at once, and who does keeps its order.
+  static midiin::MessageQueue queue;
+  static MidiBuffer midi;
+  const auto block = [&](double now) {
+    midi.clear();
+    queue.drain(midi, 512, 48000.0, now);
+  };
+  const double t = 100.0, period = 512.0 / 48000.0;
+  for (int i = 0; i < 100; ++i) block(t + i * period);
+  queue.push(0x90, 60, 100, t + 99.7 * period);
+  block(t + 100 * period);
+  check(midi.end() - midi.begin() == 1 && midi.begin()->samplePosition == 0, "a keyboard's note is at the start of the next block");
+  queue.push(0x90, 61, 100, t + 100.2 * period);
+  queue.push(0xF8, 0, 0, t + 100.5 * period);
+  queue.push(0x90, 62, 100, t + 100.75 * period);
+  block(t + 101 * period);
+  int at[3] = {-1, -1, -1}, n = 0;
+  for (const auto& e : midi)
+    if (n < 3) at[n++] = e.samplePosition;
+  check(n == 3 && at[0] == 0 && at[1] == 256 && at[2] == 384, "a sequencer's are where they came, in the order they came");
+  queue.push(0x90, 63, 100, t + 102.5 * period); // stamped after this block's time
+  block(t + 102 * period);
+  const bool waits = midi.isEmpty();
+  block(t + 103 * period);
+  check(waits && midi.end() - midi.begin() == 1 && midi.begin()->samplePosition == 256, "what belongs to the next block waits for it");
+  for (int i = 104; i < 400; ++i) block(t + i * period);
+  queue.push(0x90, 64, 100, t + 399.5 * period);
+  block(t + 400 * period);
+  check(midi.end() - midi.begin() == 1 && midi.begin()->samplePosition == 0, "a sequencer gone for two seconds is a keyboard again");
+}
+
+/** The whole of it: a plugin in the standalone, in real time. */
+static bool pluginHearsTheSequencer(char* line, size_t size) {
+  using namespace sonore;
+  std::unique_ptr<standalone::App> app(new standalone::App);
+  standalone::prepare(*app, 48000.0, 256);
+  app->midiOpen = true;
+  static float out[2048];
+  const double start = midiin::MessageQueue::now(), step = 60.0 / 90.0 / 24.0;
+  int sent = 0;
+  g_heard.clear();
+  for (int buffer = 0; buffer < 80; ++buffer) { // 1024 frames each: 1.7 s
+    const double due = start + buffer * 1024.0 / 48000.0;
+    while (midiin::MessageQueue::now() < due) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (buffer == 10) app->midiQueue.push(0xFA, 0, 0, start + sent * step - 0.001);
+    for (; start + sent * step < due; ++sent) app->midiQueue.push(0xF8, 0, 0, start + sent * step);
+    standalone::renderInterleaved(*app, out, 1024, 2);
+  }
+  const TransportInfo t = g_heard.back();
+  // Then it is switched off without a word.
+  for (int buffer = 0; buffer < 30; ++buffer) standalone::renderInterleaved(*app, out, 1024, 2);
+  const TransportInfo gone = g_heard.back();
+  // And the input is closed.
+  standalone::stopMidi(*app);
+  standalone::renderInterleaved(*app, out, 1024, 2);
+  const TransportInfo closed = g_heard.back();
+  std::snprintf(line, size, "a plugin is told %.1f of 90 BPM and beat %.2f of 2.2 in bar %d; then that it stopped; then nothing",
+                t.tempo, t.positionBeats, (int) t.barNumber);
+  return t.hasTempo && std::fabs(t.tempo - 90.0) < 2.0 && t.isPlaying && t.hasBeats &&
+         std::fabs(t.positionBeats - 2.2) < 0.15 && t.barNumber == 0 && gone.hasTempo && !gone.isPlaying &&
+         !closed.hasTempo;
+}
+
 int main() {
   using namespace sonore;
   using standalone::App;
+  aSequencerAtTheInput();
+  {
+    // In real time, so a machine that stops for a quarter second gets another go.
+    char line[200] = "";
+    bool heard = false;
+    for (int go = 0; go < 3 && !heard; ++go) heard = pluginHearsTheSequencer(line, sizeof(line));
+    check(heard, line);
+  }
   std::printf("── what the standalone says about the song ──\n");
 
   {

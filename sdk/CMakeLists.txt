@@ -1704,6 +1704,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # What a plugin is told of the song a MIDI file is.
   sonore_add_standalone(standalone_clock_test SOURCES tests/standalone_clock_test.cpp)
   add_test(NAME standalone_clock COMMAND standalone_clock_test)
+  # "System default" stays the default: plays silence through the real one.
+  if(WIN32 OR APPLE)
+    sonore_add_standalone(default_output_test SOURCES tests/default_output_test.cpp)
+    add_test(NAME default_output COMMAND default_output_test)
+  endif()
   # A build that asks for a licence, on a machine that has none: nothing else
   # compiles one, and its standalone played as if it had been bought.
   sonore_add_standalone(licensed_build_test SOURCES tests/licensed_build_test.cpp)

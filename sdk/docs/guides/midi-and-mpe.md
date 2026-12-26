@@ -340,6 +340,18 @@ wheel or a clock, or everything after it in the chain stops working.
 `sonore::forwardSysex(ctx.midi, ctx.midiOut)` does that for SysEx. The arp example
 (`sdk/examples/arp/plugin.cpp`) is the whole pattern.
 
+## A sequencer's clock
+
+In a DAW the host says the tempo. The standalone build says it too when a
+sequencer or drum machine clocks its MIDI input: `setTransport()` gets the
+tempo, whether it plays, and the beat it is at, from its Start, Continue, Stop
+and song position. A synced delay follows it with nothing to write. MIDI clock
+has no time signature, so bars are of four quarters.
+
+To follow one yourself, `MidiClock` (`midi_clock.h`) reads the same from the
+MIDI you give it. It needs each event at the frame it came, not all of them at
+the start of the block.
+
 ## Beyond a plugin's notes
 
 The *MIDI and OSC* area of the [API reference](../index.md) has the rest:

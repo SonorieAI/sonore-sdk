@@ -60,6 +60,15 @@ public:
    *  the system is currently pointing at. Indexes into listDevices(). */
   void setDeviceIndex(int index) { deviceIndex_ = index; }
 
+  /** [main-thread] True when what is open was opened as the system default,
+   *  and the default is another device now: headphones have gone in, or
+   *  somebody has chosen one in the menu bar. The unit stays where it is. */
+  bool defaultMoved() const {
+    if (!unit_ || !openedDefault_) return false;
+    const AudioDeviceID now = defaultOutputDevice();
+    return now != kAudioObjectUnknown && now != device_;
+  }
+
   /**
    * Every device that can actually play something, in the order --device
    * numbers them.
@@ -111,7 +120,8 @@ public:
     // so pointing it afterwards would negotiate against the wrong one.
     const std::vector<AudioDeviceID> devices = outputDevices();
     AudioDeviceID device = kAudioObjectUnknown;
-    if (deviceIndex_ >= 0 && (size_t) deviceIndex_ < devices.size()) {
+    openedDefault_ = deviceIndex_ < 0 || (size_t) deviceIndex_ >= devices.size();
+    if (!openedDefault_) {
       device = devices[(size_t) deviceIndex_];
     } else {
       device = defaultOutputDevice();
@@ -373,6 +383,8 @@ private:
   AudioUnit unit_ = nullptr;
   AudioDeviceID device_ = kAudioObjectUnknown;
   bool listening_ = false;
+  bool openedDefault_ = false; ///< device_ was the system's choice when open() took it.
+  friend struct DefaultOutputTest; // tests/default_output_test.cpp says the default was another
   std::atomic<bool> lost_{false};
   std::atomic<bool> running_{false};
   double sampleRate_ = 48000.0;

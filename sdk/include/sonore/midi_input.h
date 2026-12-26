@@ -12,6 +12,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <thread>
 #include <cstdint>
 #include <cstring>
@@ -60,13 +62,21 @@ class MessageQueue {
 public:
   static constexpr int kCapacity = 512; ///< Ring slots; one stays empty, so 511 messages wait at most.
 
+  /** The clock arrivals are stamped by, in seconds: steady, and the same on
+   *  every thread. */
+  static double now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
   /** [driver-thread] One short message, as the device sent it. Dropped
    *  without a word when the ring is full: the device thread never waits. */
-  void push(uint8_t status, uint8_t d1, uint8_t d2) {
+  void push(uint8_t status, uint8_t d1, uint8_t d2) { push(status, d1, d2, now()); }
+  /** [driver-thread] The same, that came at `arrived`, in now()'s seconds. */
+  void push(uint8_t status, uint8_t d1, uint8_t d2, double arrived) {
     const uint32_t w = write_.load(std::memory_order_relaxed);
     const uint32_t next = (w + 1) % kCapacity;
     if (next == read_.load(std::memory_order_acquire)) return; // full: drop, never block
-    slots_[w] = {status, d1, d2};
+    slots_[w] = {status, d1, d2, arrived};
     write_.store(next, std::memory_order_release);
   }
 
@@ -94,6 +104,7 @@ public:
     SysexSlot& slot = sysex_[w];
     for (size_t i = 0; i < bytes; ++i) slot.bytes[i] = data[i];
     slot.length = (uint16_t) bytes;
+    slot.arrived = now();
     sysexWrite_.store(next, std::memory_order_release);
     return true;
   }
@@ -111,13 +122,74 @@ public:
    *  included, which is a stuck note -- when waiting one block costs a few
    *  milliseconds of a latency the comment above already calls jitter. */
   void drain(MidiBuffer& out) {
+    drainUntil(out, 0, 0.0, 0.0);
+  }
+
+  /**
+   * The same for a block of `numFrames` at `sampleRate` begun at
+   * `nowSeconds`, and what a SEQUENCER sends lands where it came.
+   *
+   * Offset 0 is right for a keyboard and wrong for a clock. Its tempo is the
+   * time between two of its bytes, and with every byte at the start of a block
+   * that is a whole number of blocks: 120 BPM read as 107.7 at 512 frames and
+   * 44.1 kHz, 174 as 215, and anything at all as 53.8 at 2048.
+   *
+   * So while clock, transport or song position bytes come -- one in the last
+   * two seconds -- everything keeps its distance from what came before it, and
+   * sounds one device buffer after it arrived, instead of anywhere up to one.
+   * Notes too: a sequencer's note goes with its clock. A keyboard that sends
+   * none of these is at offset 0 as before.
+   *
+   * A device asks for its buffer in several blocks back to back, so the time a
+   * block is called says little of the time it stands for. That is counted in
+   * frames instead, from the earliest call of the last quarter to half second.
+   */
+  void drain(MidiBuffer& out, int numFrames, double sampleRate, double nowSeconds) {
+    if (numFrames <= 0 || !(sampleRate > 0.0)) return drain(out);
+    // To the END of the block: slices of 256 and 224 frames then meet.
+    rendered_ += (double) numFrames / sampleRate;
+    const double offset = nowSeconds - rendered_;
+    if (nowSeconds >= earliestUntil_ || !(offset - earliest_ < 0.25)) {
+      // A quarter second's stop is another start: nothing before it counts.
+      const bool goesOn = offset - earliest_ < 0.25 && nowSeconds < earliestUntil_ + 0.25;
+      earlier_ = goesOn ? earliest_ : offset;
+      earliest_ = offset;
+      earliestUntil_ = nowSeconds + 0.25;
+    } else if (offset < earliest_) {
+      earliest_ = offset;
+    }
+    const double ends = rendered_ + (earliest_ < earlier_ ? earliest_ : earlier_);
+    if (drainUntil(out, numFrames, sampleRate, ends)) sequencerAt_ = nowSeconds;
+    sequenced_ = nowSeconds - sequencerAt_ < 2.0;
+  }
+
+private:
+  /** Where in a block that stands for the time up to `ends` what came at
+   *  `arrived` belongs; numFrames or more for one that belongs to the next. */
+  static int frameOf(double arrived, double ends, int numFrames, double sampleRate) {
+    const double at = std::floor((double) numFrames + (arrived - ends) * sampleRate + 0.5);
+    if (!(at > 0.0)) return 0;
+    return at >= (double) numFrames ? numFrames : (int) at;
+  }
+
+  /** drain(), and whether anything of a sequencer's came. With no frames,
+   *  everything there is, at offset 0. */
+  bool drainUntil(MidiBuffer& out, int numFrames, double sampleRate, double ends) {
+    bool sequencer = false;
     uint32_t r = read_.load(std::memory_order_relaxed);
     const uint32_t w = write_.load(std::memory_order_acquire);
     while (r != w) {
       const Slot& s = slots_[r];
       if (deliverableToDsp(s.status)) {
         if (out.isFull()) break;
-        out.addEvent(MidiMessage(s.status, s.d1, s.d2), 0);
+        const bool sequencers = s.status == 0xF8 || (s.status >= 0xFA && s.status <= 0xFC) || s.status == 0xF2;
+        int at = 0;
+        if (numFrames > 0 && (sequenced_ || sequencer || sequencers)) {
+          at = frameOf(s.arrived, ends, numFrames, sampleRate);
+          if (at >= numFrames) break; // the next block's, and so is all that came after it
+        }
+        sequencer = sequencer || sequencers;
+        out.addEvent(MidiMessage(s.status, s.d1, s.d2), at);
       }
       r = (r + 1) % kCapacity;
     }
@@ -131,19 +203,22 @@ public:
     const uint32_t sw = sysexWrite_.load(std::memory_order_acquire);
     while (sr != sw) {
       const SysexSlot& slot = sysex_[sr];
-      if (!out.addSysex(slot.bytes, slot.length, 0)) break;
+      const int at = numFrames > 0 && (sequenced_ || sequencer) ? frameOf(slot.arrived, ends, numFrames, sampleRate) : 0;
+      if (at > 0 && at >= numFrames) break;
+      if (!out.addSysex(slot.bytes, slot.length, at)) break;
       sr = (sr + 1) % kSysexSlots;
     }
     sysexRead_.store(sr, std::memory_order_release);
+    return sequencer;
   }
 
-private:
   /** One short message as the driver gave it, unfiltered: drain() is where
    *  a status a DSP does not take is skipped. */
   struct Slot {
     uint8_t status = 0, ///< The status byte.
         d1 = 0,         ///< The first data byte, or 0.
         d2 = 0;         ///< The second, or 0.
+    double arrived = 0.0; ///< When, in now()'s seconds.
   };
   // Four in flight is generous for what actually arrives: MIDI-CI is a
   // negotiation of a few messages, not a stream. FIVE slots for four: a ring
@@ -157,6 +232,7 @@ private:
   struct SysexSlot {
     uint8_t bytes[kSysexBytes] = {0}; ///< The message, F0 to F7.
     uint16_t length = 0;              ///< Its length in bytes.
+    double arrived = 0.0;             ///< When it was whole, in now()'s seconds.
   };
   Slot slots_[kCapacity];
   std::atomic<uint32_t> write_{0};
@@ -165,6 +241,12 @@ private:
   std::atomic<uint32_t> sysexWrite_{0};
   std::atomic<uint32_t> sysexRead_{0};
   std::atomic<uint32_t> droppedSysex_{0};
+  // The audio thread's own, for where in a block what arrived belongs.
+  double rendered_ = 0.0;                  // seconds of audio asked for so far
+  double earliest_ = 0.0, earlier_ = 0.0;  // the least of (call - rendered_), in this quarter second and the last
+  double earliestUntil_ = 0.0;             // when this quarter second ends
+  double sequencerAt_ = -1.0e9;            // when a sequencer was last heard
+  bool sequenced_ = false;                 // and whether that was just now
 };
 
 /**
