@@ -74,12 +74,12 @@ static Clocked clockedBy(double bpm, double rate, int buffer, double unevenness,
   clock.prepare(rate);
   const double step = 60.0 / bpm / 24.0, seconds = 12.0, epoch = 5000.0;
   double next = 0.0137, late = 0.0;
-  int random = 1;
+  uint32_t random = 1;
   Clocked heard;
   queue.push(0xFA, 0, 0, epoch + next - 0.001);
   for (int64_t done = 0; (double) done / rate < seconds;) {
     // The device calls when its buffer is wanted, or somewhat after.
-    random = (random * 1103515245 + 12345) & 0x7fffffff;
+    random = (random * 1103515245u + 12345u) & 0x7fffffffu;
     double now = (double) done / rate + unevenness * (double) (random % 1000) / 1000.0;
     if (underrunAt > 0.0 && now > underrunAt) {
       late = 0.06;
