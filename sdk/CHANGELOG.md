@@ -533,6 +533,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A session no longer reopens with its preset marked modified, in every format, when nobody changed the sound: after an update that saves one more key in `saveState()` or one fewer, or when a sampler finds its file in another folder or not at all. Whether it was modified is now read from the session itself.
+- A session on a user preset whose file name begins with a space, or is longer than 200 bytes, reopens on that preset. The name was cleaned on the way in, and the file was not found by it.
 - The sampler example keeps its sample loaded through an undo in the host, which restores a plugin's whole state for one turn of a knob. The file was read again and every sounding note stopped, and a file deleted since then turned into the demo.
 - The reverb example no longer loses a room, three megabytes of it, when two are taken up by the audio thread between two loads. Its impulse file is marked as one, so an LV2 host keeps it with the session; it is looked for in the user's home when it has moved; and an undo while it is missing leaves the tail ringing.
 - A page whose CLAP editor is hidden while its file dialog is up hears which file was chosen when it is shown again, and so does one waiting for its licence to be accepted. On Windows a hidden page is told nothing, and the answer was said once.

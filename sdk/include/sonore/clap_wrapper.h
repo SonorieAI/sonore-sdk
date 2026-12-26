@@ -2780,7 +2780,8 @@ inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = St
                           &bagBytes);
 }
 
-inline uint64_t presetSoundHash(const Instance* inst, int numParams = SONORE_NUM_PARAMS);
+inline uint64_t presetSoundHash(const Instance* inst);
+inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag);
 
 template <typename Get>
 inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
@@ -2813,6 +2814,7 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   // applied -- the half-applied load the refusal exists to prevent, found by
   // feeding the loader every truncation of a real session in the host test.
   float staged[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  std::vector<float> written; // as the blob has them, for the hash it was saved with
 
   // A parameter count mismatch is NOT fatal: load what both sides share and
   // leave the rest at its default, so an added control can't orphan a session.
@@ -2825,6 +2827,7 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     // turns a NaN -- a blob is bytes, and bytes can spell one -- into the
     // default instead of the DSP's next buffer index.
     if (i < shared) staged[i] = clampToRange(kDesc.params[i], v);
+    written.push_back(v);
   }
   // Anything the blob never heard of goes to its DEFAULT. It looks harmless
   // because a host usually loads into a fresh instance where those already
@@ -2917,7 +2920,7 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
       selection.factoryIndex = factoryIndex;
     } else if (origin == 2) {
       selection.origin = PresetManager::Origin::User;
-      selection.fileName = cleanPresetName(file);
+      selection.fileName = file; // as the folder has it, which need not be a name we would give
     }
     if (selection.origin != PresetManager::Origin::Unset) {
       selection.name = name;
@@ -2953,6 +2956,11 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     }
   }
 
+  // Whether the sound was the preset's when this was saved: only the blob can
+  // say, and before the DSP has its state. See below.
+  const bool unmodified =
+      selection.origin != PresetManager::Origin::Unset && soundHashOf(written, bag) == selection.baseline;
+
   // Nothing above touched the instance. From here on nothing can fail.
   writeParamsTogether(inst, [&] {
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->params[i] = staged[i];
@@ -2979,18 +2987,14 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     loadDspState(inst->dsp, empty);
   }
   if (scope != StateScope::Preset) {
-    // A session from a build with fewer parameters carries that build's
-    // hash, which covered its values only: every session reopened "modified"
-    // after an update added a parameter, though the user had changed
-    // nothing. Over the values it knew, and the DSP's state just restored,
-    // the hash it saved is either matched -- the sound was the preset's, and
-    // the baseline becomes this build's hash of it -- or not, and the
-    // session was modified and stays so. After the DSP's load, so the hash
-    // reads the state the session carries.
-    if (selection.origin != PresetManager::Origin::Unset &&
-        h.numParams < (uint32_t) SONORE_NUM_PARAMS &&
-        presetSoundHash(inst, (int) h.numParams) == selection.baseline)
-      selection.baseline = presetSoundHash(inst);
+    // What this instance says of the sound now need not be what the session
+    // said: an update adds a parameter or saves one more key, and a sampler
+    // finds its file in another folder, or not at all. Compared with the
+    // saved hash, each of those reopened as "modified", though the user had
+    // changed nothing. So the session is asked by its own bytes: where they
+    // match its hash, the sound was the preset's, and the baseline is this
+    // instance's hash of it. Where they do not, it was modified and stays so.
+    if (unmodified) selection.baseline = presetSoundHash(inst);
     inst->presets.restoreSelection(selection);
   }
   // The page holds its own copy of the values and would keep showing the old
@@ -3083,25 +3087,28 @@ inline bool captureStateBlob(const Instance* inst, std::vector<uint8_t>& out) {
  * [main-thread] A hash of the SOUND: the parameters and the DSP's own state,
  * not the editor size, the bypass or the selection. What "modified" is
  * judged by, so resizing the window or bypassing the track does not mark a
- * preset changed. `numParams` fewer than this build's is the hash an older
- * build with that many parameters gave the same sound.
+ * preset changed. Saved with a session, so it stays as it is.
  */
-inline uint64_t presetSoundHash(const Instance* inst, int numParams) {
+inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag) {
   uint64_t h = 1469598103934665603ull; // FNV-1a
   auto mix = [&h](const void* data, size_t size) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
   };
-  for (int i = 0; i < SONORE_NUM_PARAMS && i < numParams; ++i) {
-    const float v = settingOf(*inst, i);
-    mix(&v, sizeof(v));
-  }
-  StateBag bag;
-  saveDspState(inst->dsp, bag);
+  for (const float v : values) mix(&v, sizeof(v));
   std::vector<uint8_t> bytes;
   bag.serialise(bytes, /*marks=*/false); // what it was before a build that marks them
   mix(bytes.data(), bytes.size());
   return h;
+}
+
+/** [main-thread] soundHashOf() what this instance plays now. */
+inline uint64_t presetSoundHash(const Instance* inst) {
+  std::vector<float> values;
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values.push_back(settingOf(*inst, i));
+  StateBag bag;
+  saveDspState(inst->dsp, bag);
+  return soundHashOf(values, bag);
 }
 
 /**

@@ -1101,6 +1101,70 @@ void testPlugin(const std::string& root) {
               q.presets().isDirty(),
           "and one tweaked in that build still reopens modified");
 
+    // The DSP need not say afterwards what the session said. An update may
+    // save one more key or one fewer, and a file may be found in another
+    // folder, or nowhere. None of that is the user's change either.
+    const auto withBag = [&](const std::vector<uint8_t>& b, const StateBag& bag, bool onIt) {
+      const Layout l = layoutOf(b);
+      std::vector<uint8_t> out(b.begin(), b.begin() + (long) l.bagAt), plain;
+      uint64_t h = 1469598103934665603ull;
+      auto mix = [&h](const uint8_t* bytes, size_t n) {
+        for (size_t i = 0; i < n; ++i) h = (h ^ bytes[i]) * 1099511628211ull;
+      };
+      bag.serialise(plain, false);
+      mix(b.data() + 12, 4 * (size_t) l.count);
+      mix(plain.data(), plain.size());
+      if (!onIt) ++h;
+      std::memcpy(out.data() + l.baselineAt, &h, 8);
+      bag.serialise(out);
+      return out;
+    };
+    StateBag fewer, more, elsewhere;
+    fewer.setString("expression", "abs(tanh(x))");
+    more.setString("expression", "abs(tanh(x))");
+    more.setInt("scheme", 0);
+    more.setInt("accent", (int64_t) q.inst->dsp.accent);
+    more.setInt("forgotten", 7);
+    elsewhere.setFile("expression", "not one this build can read (");
+    for (const auto& kase : {std::make_pair(&fewer, "a session from before an update that saves one more thing"),
+                             std::make_pair(&more, "one from before an update that saves one thing fewer"),
+                             std::make_pair(&elsewhere, "one whose state could not be restored as it was")}) {
+      check(q.load(withBag(clean, *kase.first, true)) && q.presets().currentName() == "My Sound" &&
+                !q.presets().isDirty(),
+            std::string(kase.second) + " reopens unmodified");
+      Plugin again;
+      check(again.load(q.save()) && !again.presets().isDirty(), "...and so does the session saved from there");
+      q.setParam(showcase::kDrive, 5.0f);
+      check(q.presets().isDirty(), "...until a knob is turned");
+      check(q.load(withBag(clean, *kase.first, false)) && q.presets().isDirty(),
+            "...while the same session saved modified reopens modified");
+    }
+
+    // A preset file somebody else named: the session finds it again.
+    for (const std::string& stem : {std::string(" Two  spaces"), std::string(220, 'n')}) {
+      const std::string at = joinPath(m.store().folder(), stem + ".sonorepreset");
+      std::vector<uint8_t> bytes;
+      dp::readWholeFile(joinPath(m.store().folder(), "My Sound.sonorepreset"), bytes, 1 << 20, nullptr);
+      PresetFileContents c;
+      check(decodePresetFile(bytes.data(), bytes.size(), &c, &why), "a preset is read");
+      c.metadata.name = "Theirs";
+      const std::vector<uint8_t> theirs = encodePresetFile(c.metadata, c.state);
+      check(writeBytes(at, theirs) && m.rescan() && m.load(m.numFactory() + m.store().indexOfPath(at), &why),
+            "a file called \"" + stem.substr(0, 14) + "\" is a preset");
+      const std::vector<uint8_t> session = p.save();
+      // Another of the same name, so that the name alone does not say which.
+      const std::string twin = joinPath(m.store().folder(), "A twin.sonorepreset");
+      writeBytes(twin, theirs);
+      Plugin again;
+      const bool loaded = again.load(session);
+      const int index = again.presets().currentIndex() - again.presets().numFactory();
+      check(loaded && index >= 0 && again.presets().store().entries()[(size_t) index].path == at,
+            "...and a session on it reopens on that file");
+      pathio::remove(twin.c_str());
+      pathio::remove(at.c_str());
+      m.rescan();
+    }
+
     std::vector<uint8_t> v5 = clean;
     const uint32_t five = 5;
     std::memcpy(v5.data() + 4, &five, 4);
