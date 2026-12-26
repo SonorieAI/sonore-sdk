@@ -537,6 +537,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- VST3: a control turned on the plugin's own face just before a preset, an undo or a session was loaded went back over it, when the host brought the turn with its next block: the preset had one control wrong and read as modified. With the host's audio stopped that block may be minutes away.
 - `sonore.loadPreset(i)` on an LV2 plugin's page loads the preset. The page listed the factory presets, and picking one did nothing.
 - A session no longer reopens with its preset marked modified, in every format, when nobody changed the sound: after an update that saves one more key in `saveState()` or one fewer, or when a sampler finds its file in another folder or not at all. Whether it was modified is now read from the session itself.
 - A session on a user preset whose file name begins with a space, or is longer than 200 bytes, reopens on that preset. The name was cleaned on the way in, and the file was not found by it.

@@ -57,7 +57,7 @@ static const sonore::Preset kPresets[] = {
     {"High", kHigh, SONORE_NUM_PARAMS},
 };
 
-static const sonore::PluginDescriptor kDesc = {
+static const sonore::PluginDescriptor kPlain = {
     "com.sonorie.test.vst3dirty",
     "Sonore VST3 Dirty Probe",
     "Sonorie",
@@ -75,6 +75,11 @@ static const sonore::PluginDescriptor kDesc = {
     1,
     2,
 };
+static const sonore::PluginDescriptor kDesc = [] {
+  sonore::PluginDescriptor d = kPlain;
+  d.automationGranularity = 8;
+  return d;
+}();
 
 #include <sonore/clap_wrapper.h>
 #include <sonore/vst3_wrapper.h>
@@ -95,6 +100,8 @@ static void check(bool ok, const char* what) {
 }
 
 // A host's component handler that counts what the plugin tells it.
+static Steinberg_Vst_ParamID g_editId = 0;
+static double g_editValue = -1.0;
 static int g_edits = 0, g_gestures = 0, g_valueRestarts = 0;
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE handlerQuery(void*, const Steinberg_TUID, void** obj) {
   if (obj) *obj = nullptr;
@@ -105,8 +112,10 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE handlerBegin(void*, Steinberg_Vs
   ++g_gestures;
   return Steinberg_kResultOk;
 }
-static Steinberg_tresult SMTG_STDMETHODCALLTYPE handlerPerform(void*, Steinberg_Vst_ParamID,
-                                                              Steinberg_Vst_ParamValue) {
+static Steinberg_tresult SMTG_STDMETHODCALLTYPE handlerPerform(void*, Steinberg_Vst_ParamID id,
+                                                              Steinberg_Vst_ParamValue value) {
+  g_editId = id;
+  g_editValue = value;
   ++g_edits;
   return Steinberg_kResultOk;
 }
@@ -124,8 +133,39 @@ static struct {
   Steinberg_Vst_IComponentHandlerVtbl* lpVtbl = &g_handlerVtbl;
 } g_handler;
 
+// One value of one parameter, as a host's block carries it.
+struct OneValue {
+  Steinberg_Vst_IParameterChangesVtbl* lpVtbl = nullptr;
+  struct Queue {
+    Steinberg_Vst_IParamValueQueueVtbl* lpVtbl = nullptr;
+    Steinberg_Vst_ParamID id = 0;
+    double value = 0.0;
+    Steinberg_int32 at = 0;
+  } queue;
+  OneValue(Steinberg_Vst_ParamID id, double value, Steinberg_int32 at) {
+    static Steinberg_Vst_IParameterChangesVtbl list{};
+    list.getParameterCount = [](void*) -> Steinberg_int32 { return 1; };
+    list.getParameterData = [](void* self, Steinberg_int32) -> Steinberg_Vst_IParamValueQueue* {
+      return (Steinberg_Vst_IParamValueQueue*) &static_cast<OneValue*>(self)->queue;
+    };
+    static Steinberg_Vst_IParamValueQueueVtbl points{};
+    points.getParameterId = [](void* self) -> Steinberg_Vst_ParamID { return static_cast<Queue*>(self)->id; };
+    points.getPointCount = [](void*) -> Steinberg_int32 { return 1; };
+    points.getPoint = [](void* self, Steinberg_int32, Steinberg_int32* at, Steinberg_Vst_ParamValue* v) -> Steinberg_tresult {
+      *at = static_cast<Queue*>(self)->at;
+      *v = static_cast<Queue*>(self)->value;
+      return Steinberg_kResultOk;
+    };
+    lpVtbl = &list;
+    queue.lpVtbl = &points;
+    queue.id = id;
+    queue.value = value;
+    queue.at = at;
+  }
+};
+
 template <typename Sample>
-static void runBlock(Steinberg_Vst_IAudioProcessor* proc, Steinberg_int32 sampleSize) {
+static void runBlock(Steinberg_Vst_IAudioProcessor* proc, Steinberg_int32 sampleSize, OneValue* values = nullptr) {
   std::vector<Sample> inL(64), inR(64), outL(64), outR(64);
   Sample* in[2] = {inL.data(), inR.data()};
   Sample* out[2] = {outL.data(), outR.data()};
@@ -145,6 +185,7 @@ static void runBlock(Steinberg_Vst_IAudioProcessor* proc, Steinberg_int32 sample
   data.numInputs = data.numOutputs = 1;
   data.inputs = &inBus;
   data.outputs = &outBus;
+  data.inputParameterChanges = (Steinberg_Vst_IParameterChanges*) values;
   proc->lpVtbl->process(proc, &data);
 }
 
@@ -237,6 +278,75 @@ int main() {
       controller->lpVtbl->setComponentHandler(controller, nullptr);
       controller->lpVtbl->release(controller);
     }
+  }
+
+  // A knob turned on the plugin's face and, before the host's next block, a
+  // preset picked there. The host brings the knob's value with that block:
+  // over the preset, whose one control was then not the preset's.
+  {
+    Steinberg_Vst_IEditController* controller = nullptr;
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);
+    controller->lpVtbl->setComponentHandler(controller, (Steinberg_Vst_IComponentHandler*) &g_handler);
+    const Steinberg_int32 floats = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+    Steinberg_Vst_ProcessSetup setup{};
+    setup.symbolicSampleSize = floats;
+    setup.maxSamplesPerBlock = 64;
+    setup.sampleRate = 48000.0;
+    proc->lpVtbl->setupProcessing(proc, &setup);
+    component->lpVtbl->setActive(component, 1);
+    proc->lpVtbl->setProcessing(proc, 1);
+    const auto page = [&](sonore::BridgeMessage::Kind kind, int index, double value) {
+      sonore::BridgeMessage m;
+      m.kind = kind;
+      m.index = index;
+      m.value = value;
+      sonore::vst3::viewOnMessage(plugin, m);
+    };
+    const auto brings = [&](int index, double value, int at = 0) {
+      OneValue one((Steinberg_Vst_ParamID) index, value, at);
+      runBlock<float>(proc, floats, &one);
+      return (float) plugin->shared.params[index];
+    };
+    const auto kSet = sonore::BridgeMessage::Kind::Set;
+    const auto kLoad = sonore::BridgeMessage::Kind::LoadPreset;
+
+    page(kSet, 3, 0.9);
+    g_edits = g_gestures = 0;
+    page(kLoad, 1, 0.0);
+    check(g_edits == 1 && g_gestures == 1 && g_editId == 3 && g_editValue == 0.75,
+          "a knob turned just before a preset: the host is told what that control is now, and no other");
+    check(brings(3, 0.9) == 0.75f, "...and the turn it brings with its next block does not go over the preset");
+    check(brings(3, 0.75) == 0.75f && brings(3, 0.9) == 0.9f, "...once: the same value later is the host's own");
+
+    page(kSet, 3, 0.4);
+    const float played = brings(3, 0.4);
+    g_edits = 0;
+    page(kLoad, 0, 0.0);
+    check(played == 0.4f && g_edits == 0 && brings(3, 0.4) == 0.4f, "one the host has played already is nothing to tell, or to drop");
+
+    page(kSet, 5, 0.9);
+    page(kLoad, 0, 0.0);
+    page(kSet, 5, 0.9);
+    check(brings(5, 0.9) == 0.9f, "turned there again after the preset, it is the user's");
+
+    page(kSet, 4, 0.9);
+    page(kLoad, 1, 0.0);
+    check(brings(4, 0.9, 60) == 0.75f && brings(4, 0.3, 60) == 0.3f, "nor by steps, where the block is cut to follow the way there");
+    page(kLoad, 0, 0.0);
+
+    // The host's own undo of a turn that no block has carried yet.
+    std::vector<uint8_t> state;
+    sonore::clapwrap::captureStateBlob(&plugin->shared, state);
+    page(kSet, 6, 0.9);
+    g_edits = 0;
+    const bool back = sonore::vst3::applyStateBytes(plugin, state) == Steinberg_kResultOk;
+    check(back && g_edits == 0 && brings(6, 0.9) == 0.25f, "a state the host loads is newer too, and it is told of no edit");
+
+    page(kLoad, 0, 0.0); // whole again, for what follows
+    proc->lpVtbl->setProcessing(proc, 0);
+    component->lpVtbl->setActive(component, 0);
+    controller->lpVtbl->setComponentHandler(controller, nullptr);
+    controller->lpVtbl->release(controller);
   }
 
   // The page's LoadPreset, in turn between the two presets on this thread,

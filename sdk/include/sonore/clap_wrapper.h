@@ -1342,6 +1342,9 @@ struct Instance {
    *  through their own objects: IComponentHandler, AU property listeners. */
   void (*onOwnStateLoad)(void* context) = nullptr;
   void (*onPresetSelected)(void* context) = nullptr;
+  /** [main-thread] The whole set is about to be written (writeParamsTogether),
+   *  for a format whose edits come back to it through the host. */
+  void (*onParamsReplaced)(void* context) = nullptr;
   void* formatContext = nullptr;
 };
 
@@ -1469,6 +1472,7 @@ inline void primeParamsBlock(Instance* inst) {
 template <typename Write>
 inline void writeParamsTogether(Instance* inst, Write&& write) {
   inst->uiEvents.supersedeParamEdits();
+  if (inst->onParamsReplaced) inst->onParamsReplaced(inst->formatContext);
   const uint32_t seq = inst->paramsSeq.load(std::memory_order_relaxed);
   inst->paramsSeq.store(seq + 1, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);

@@ -568,6 +568,91 @@ struct Plugin {
   void setCurrentProgram(Steinberg_int32 index) {
     shared.selectedPreset.store((int32_t) index, std::memory_order_relaxed);
   }
+  /**
+   * An edit made on the plugin's own face goes to the host (performEdit) and
+   * comes back with a block. A preset, an undo or a session loaded in between
+   * is newer, and the edit then came back over it: one control stood where
+   * the user had left it before the preset, and the preset read "modified".
+   * With the host's audio stopped the block may be minutes away.
+   *
+   * `sent` is what the host was last told and has not brought back; `old` is
+   * one of those that a load has replaced, dropped when it comes. Normalised,
+   * and -1 for none.
+   */
+  struct EditInHost {
+    std::atomic<double> sent{-1.0}, old{-1.0};
+    bool replaced = false; // main thread: the host is owed the value since
+  };
+  EditInHost editsInHost[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  /** A host may keep it as a float. */
+  static bool sameEdit(double a, double b) { return a >= 0.0 && b >= 0.0 && std::fabs(a - b) < 1e-6; }
+  /** [main-thread] Edit `index`, on the plugin's own face, told to the host. */
+  void tellHostEdit(int index, double normalised) {
+    if (!handler) return;
+    EditInHost& e = editsInHost[index];
+    e.old.store(-1.0);
+    e.sent.store(normalised);
+    handler->lpVtbl->performEdit(handler, (Steinberg_Vst_ParamID) index, normalised);
+  }
+  /** [main-thread] Every value is about to be replaced. */
+  void editsReplaced() {
+    for (EditInHost& e : editsInHost) {
+      const double sent = e.sent.load();
+      if (sent < 0.0) continue;
+      e.old.store(sent);
+      e.replaced = true;
+    }
+  }
+  /** [main-thread] After a load of the plugin's own: the host still has the
+   *  edits it replaced, and plays them again to a plugin that forgot. It is
+   *  told what those controls are now -- those alone, for which it was given
+   *  an edit a moment ago. */
+  void tellHostReplacedEdits() {
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+      EditInHost& e = editsInHost[i];
+      if (!e.replaced) continue;
+      e.replaced = false;
+      const double now = toNormalised(kDesc.params[i], shared.params[i]);
+      if (sameEdit(now, e.old.load())) e.old.store(-1.0); // the same after all
+      if (!handler || sameEdit(now, e.sent.load())) continue;
+      e.sent.store(now);
+      handler->lpVtbl->beginEdit(handler, (Steinberg_Vst_ParamID) i);
+      handler->lpVtbl->performEdit(handler, (Steinberg_Vst_ParamID) i, now);
+      handler->lpVtbl->endEdit(handler, (Steinberg_Vst_ParamID) i);
+    }
+  }
+  /** [audio-thread] The host's block brings a value. False for one that a load
+   *  has replaced since it was sent. */
+  bool isNews(Steinberg_Vst_ParamID id, double normalised) {
+    EditInHost& e = editsInHost[id];
+    double sent = e.sent.load(std::memory_order_relaxed);
+    if (sent >= 0.0 && sameEdit(sent, normalised)) e.sent.compare_exchange_strong(sent, -1.0);
+    double old = e.old.load();
+    if (old < 0.0) return true;
+    e.old.compare_exchange_strong(old, -1.0); // once: whatever comes after it is news
+    return !sameEdit(old, normalised);
+  }
+  /** [audio-thread] Which of a block's values are dropped: `dropped` is the
+   *  block it was. By the last point, and before the block is cut to follow
+   *  the curve there, whose steps are nobody's edit. */
+  void takeFromHost(Steinberg_Vst_IParameterChanges* changes) {
+    ++blockNumber;
+    const Steinberg_int32 count = changes ? changes->lpVtbl->getParameterCount(changes) : 0;
+    for (Steinberg_int32 i = 0; i < count; ++i) {
+      auto* queue = changes->lpVtbl->getParameterData(changes, i);
+      const Steinberg_Vst_ParamID id = queue ? queue->lpVtbl->getParameterId(queue) : (Steinberg_Vst_ParamID) -1;
+      if (id >= (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) continue;
+      const Steinberg_int32 points = queue->lpVtbl->getPointCount(queue);
+      Steinberg_int32 at = 0;
+      Steinberg_Vst_ParamValue value = 0.0;
+      if (points > 0 && queue->lpVtbl->getPoint(queue, points - 1, &at, &value) == Steinberg_kResultOk &&
+          !isNews(id, value))
+        dropped[id] = blockNumber;
+    }
+  }
+  uint64_t blockNumber = 0;
+  uint64_t dropped[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1] = {};
+
   /** The programs process() was last given, and when: see programIsEcho().
    *  Each is the time in milliseconds over the index plus one; 0 is none. */
   std::atomic<uint64_t> recentPrograms[4]{};
@@ -1591,7 +1676,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       if (id == kBypassParamId) {
         if (hasBypassParam()) plugin->shared.bypass.engaged = value >= 0.5;
       } else if (id < (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) {
-        plugin->shared.params[id] = (float) toPlain(kDesc.params[id], value);
+        if (plugin->dropped[id] != plugin->blockNumber)
+          plugin->shared.params[id] = (float) toPlain(kDesc.params[id], value);
       } // anything else is not ours
     }
   }
@@ -2388,6 +2474,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
   if (!data) return Steinberg_kInvalidArgument;
   const Steinberg_int32 frames = data->numSamples;
   if (frames > 0) plugin->played = true;
+  plugin->takeFromHost(data->inputParameterChanges);
   const auto most = (Steinberg_int32) plugin->shared.maxFrames;
   // Sample-accurate automation, where the descriptor asks for it: the block
   // is cut where a parameter moves, by the same slicing that keeps a piece
@@ -2940,12 +3027,14 @@ inline void notifyLatencyIfChanged(Plugin* plugin) {
  * nothing is recorded as automation. performEdit for each parameter would be
  * the other answer, and the wrong one here: with a track in write or touch
  * mode it records the preset load as a burst of automation, which is exactly
- * what CLAP's rescan exists to avoid. Then setDirty, because the user changed
+ * what CLAP's rescan exists to avoid. The exception is a control whose own
+ * edit the host has not brought back yet (EditInHost). Then setDirty, because the user changed
  * the session, and the latency, which a preset is a likely way to move.
  */
 inline void announceOwnStateLoad(Plugin* plugin) {
   if (plugin->handler)
     plugin->handler->lpVtbl->restartComponent(plugin->handler, Steinberg_Vst_RestartFlags_kParamValuesChanged);
+  plugin->tellHostReplacedEdits();
   plugin->stateDirty = true;
   markDirtyIfNeeded(plugin);
   notifyLatencyIfChanged(plugin);
@@ -3415,6 +3504,7 @@ inline Plugin* createPlugin() {
   // not through the clap host the shared instance would otherwise look for.
   plugin->shared.formatContext = plugin;
   plugin->shared.onOwnStateLoad = [](void* context) { announceOwnStateLoad(static_cast<Plugin*>(context)); };
+  plugin->shared.onParamsReplaced = [](void* context) { static_cast<Plugin*>(context)->editsReplaced(); };
   return plugin;
 }
 
@@ -3638,9 +3728,7 @@ inline void viewOnMessage(Plugin* plugin, const BridgeMessage& message) {
       // getState went on reporting the old value.
       plugin->shared.params[message.index] = plain;
       plugin->shared.uiEcho[message.index] = plain;
-      if (plugin->handler)
-        plugin->handler->lpVtbl->performEdit(plugin->handler, (Steinberg_Vst_ParamID) message.index,
-                                             toNormalised(p, plain));
+      plugin->tellHostEdit(message.index, toNormalised(p, plain));
       break;
     }
     case BridgeMessage::Kind::GestureBegin:
@@ -3765,8 +3853,7 @@ static gfx::EditorHost makeVst3EditorHost(Plugin* plugin) {
     queue(index, plain);
     if (!uiMayWrite(kDesc, index) || !plugin->handler) return;
     const ParamInfo& p = kDesc.params[index];
-    plugin->handler->lpVtbl->performEdit(plugin->handler, (Steinberg_Vst_ParamID) index,
-                                         toNormalised(p, clampToRange(p, plain)));
+    plugin->tellHostEdit(index, toNormalised(p, clampToRange(p, plain)));
   };
   host.beginGesture = [plugin, queue = host.beginGesture](int index) {
     queue(index);
