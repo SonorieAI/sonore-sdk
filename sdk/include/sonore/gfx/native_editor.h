@@ -592,6 +592,16 @@ public:
     if (MouseRouter* router = window_.router()) {
       router->onUnhandledKey = commandsRouterHook_;
       router->onKeyFirst = [this](const KeyPress& key) { return popup_.keyPressed(key); };
+      if (onControlPressed) {
+        router->onPressFirst = [this](Component* target) {
+          for (const Component* c = target; c; c = c->parent())
+            if (c->parameterIndex() >= 0) {
+              const std::function<bool(int)> pressed = onControlPressed;
+              return pressed(c->parameterIndex());
+            }
+          return false;
+        };
+      }
     }
     return true;
 #else
@@ -873,6 +883,11 @@ public:
    * the correct behaviour for a format with no way to ask.
    */
   std::function<void(int width, int height)> onRequestResize;
+
+  /** The left button on the control of parameter `index`, before the control
+   *  hears of it, for the wrapper of a host with shortcuts of its own there:
+   *  Pro Tools. True means that the host took the press. Set before open(). */
+  std::function<bool(int index)> onControlPressed;
 
   /** After each tick of the open editor's clock, about 30 a second, on the
    *  main thread. For the wrapper of a format that gives a plugin no other

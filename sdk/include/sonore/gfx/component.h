@@ -101,6 +101,9 @@ struct PointerInput {
   float orientation = 0.0f;
   /** Tilt, rotation and buttons when `type` is Pen; all zero otherwise. */
   PenDetails pen;
+  /** The press is the LEFT button with Control held, which a Mac delivers as
+   *  the right one. */
+  bool controlClick = false;
 };
 
 /**
@@ -1577,6 +1580,15 @@ public:
                  bool alt = false, bool rightButton = false) {
     Component* target = underPointer(rootPos);
 
+    // A host with a shortcut of its own on a control: see onPressFirst. A copy
+    // of the function, and the target found again: the host's menu may have run
+    // the message loop, and anything with it.
+    if (onPressFirst && target && (!rightButton || input_.controlClick)) {
+      const std::function<bool(Component*)> first = onPressFirst;
+      if (first(target)) return;
+      target = underPointer(rootPos);
+    }
+
     // The right button never captures and never starts a drag. It asks the
     // component under it for a menu and stops -- see Component::contextMenu.
     // Focus is left exactly where it was: a right-click on a knob while typing
@@ -1969,6 +1981,13 @@ public:
   /** And a first look, for what is open over all of this in a window of its own
    *  and is not given keys there: a menu. True means that it was the menu's. */
   std::function<bool(const KeyPress&)> onKeyFirst;
+
+  /** The same first look at a press of the left button, with what it would go
+   *  to: Pro Tools has shortcuts on a plugin's controls. True means that the
+   *  press is spent, and nothing here hears of it or of its drag. Not asked
+   *  about the right button, which is contextMenu()'s -- a Mac's Control-click
+   *  is asked about, being the left one. */
+  std::function<bool(Component* target)> onPressFirst;
 
   /**
    * Deliver a key.

@@ -247,6 +247,13 @@ static void testMouse() {
   check(flag.menus == 1 && flag.downs == 1, "the right button asks for a menu");
   msg<void>(view, sel("mouseDown:"), host.mouse(1, 30.0, 190.0, 1ul << 18));
   check(flag.menus == 2 && flag.downs == 1, "and so does Control and a click");
+  int asked = 0;
+  peer.router()->onPressFirst = [&](Component*) { return ++asked > 0; };
+  msg<void>(view, sel("rightMouseDown:"), host.mouse(3, 30.0, 190.0, 1ul << 18));
+  check(asked == 0 && flag.menus == 3, "the right button is not offered to the host first, whatever is held");
+  msg<void>(view, sel("mouseDown:"), host.mouse(1, 30.0, 190.0, 1ul << 18));
+  check(asked == 1 && flag.menus == 3, "Control and a click is, being the left button");
+  peer.router()->onPressFirst = nullptr;
   msg<void>(view, sel("mouseDown:"), host.mouse(1, 30.0, 190.0, 0, 3));
   check(flag.downs == 2 && flag.clicks == 3, "the third click in a row is a third");
   msg<void>(view, sel("mouseUp:"), host.mouse(2, 30.0, 190.0));

@@ -1388,7 +1388,12 @@ inline void sonoreViewMouseDown(id self, SEL, id event) {
   const std::shared_ptr<WindowSession> hold = peer->session(); // the event may close the window
   const detail::ScopedCocoaMouse handling(self, event, &sonoreViewEndGesture);
   // A tablet's pressure and tilt ride on ordinary mouse events (mouse_input.h).
-  detail::ScopedPointerInput pen(peer->router(), detail::pointerInputFromNSEvent(event));
+  // With Control down it is the right button: see sonoreViewRightMouseDown.
+  const unsigned long flags = cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
+  const bool right = (flags & (1ul << 18)) != 0;
+  PointerInput input = detail::pointerInputFromNSEvent(event);
+  input.controlClick = right;
+  detail::ScopedPointerInput pen(peer->router(), input);
   bool shift = false, ctrl = false, alt = false;
   sonoreModifiers(event, &shift, &ctrl, &alt);
   // Mid-composition the input method sees the click first (see
@@ -1397,9 +1402,6 @@ inline void sonoreViewMouseDown(id self, SEL, id event) {
   // Cocoa counts clicks for us, which is the one input job it does that the
   // other two platforms leave to the toolkit.
   const long clicks = cocoa::msg<long>(event, sel_registerName("clickCount"));
-  // With Control down it is the right button: see sonoreViewRightMouseDown.
-  const unsigned long flags = cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
-  const bool right = (flags & (1ul << 18)) != 0;
   peer->handleMouseDown(sonorePointOf(self, event), clicks >= 2 && !right ? (int) clicks : 1, shift,
                         ctrl, alt, right);
 }

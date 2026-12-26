@@ -2128,6 +2128,63 @@ void testFieldKeys() {
 
 } // namespace
 
+/** The host's first look at a press: MouseRouter::onPressFirst. */
+static void testPressFirst() {
+  std::printf("a press the host may take\n");
+  struct Knob : Widget {
+    int downs = 0, drags = 0, ups = 0, menus = 0;
+    void mouseDown(const MouseEvent&) override { ++downs; }
+    void mouseDrag(const MouseEvent&) override { ++drags; }
+    void mouseUp(const MouseEvent&) override { ++ups; }
+    void contextMenu(const MouseEvent&) override { ++menus; }
+  };
+  Widget root;
+  root.setBounds({0.0f, 0.0f, 100.0f, 100.0f});
+  auto knob = std::make_unique<Knob>();
+  Knob* k = knob.get();
+  root.addChild(k);
+  k->setBounds({10.0f, 10.0f, 50.0f, 50.0f});
+  MouseRouter router(root);
+  const Point at{20.0f, 20.0f}, to{30.0f, 30.0f};
+  int asked = 0;
+  bool takes = true;
+  Component* of = nullptr;
+  router.onPressFirst = [&](Component* target) {
+    ++asked;
+    of = target;
+    return takes;
+  };
+  const auto drag = [&] {
+    router.mouseDown(at);
+    router.mouseMove(to);
+    router.mouseUp(to);
+  };
+  drag();
+  check(asked == 1 && of == k && k->downs + k->drags + k->ups == 0, "taken, the control hears of none of it");
+  takes = false;
+  drag();
+  check(asked == 2 && k->downs == 1 && k->drags == 1 && k->ups == 1, "left, it is the control's as ever");
+  router.mouseDown(at, 1, false, false, false, /*rightButton=*/true);
+  check(asked == 2 && k->menus == 1, "the right button is not asked about");
+  PointerInput input;
+  input.controlClick = true;
+  router.setPointerInput(input);
+  router.mouseDown(at, 1, false, true, false, /*rightButton=*/true);
+  check(asked == 3 && k->menus == 2, "a Mac's Control-click is, being the left one");
+  router.resetPointerInput();
+  router.mouseDown({90.0f, 90.0f});
+  router.mouseUp({90.0f, 90.0f});
+  // The host's menu may do anything, this included.
+  router.onPressFirst = [&](Component*) {
+    knob.reset();
+    router.onPressFirst = nullptr;
+    return false;
+  };
+  router.mouseDown(at);
+  router.mouseUp(at);
+  check(!knob, "a control that is gone by the answer is not pressed");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   auto face = loadAnyTypeface();
@@ -2145,6 +2202,7 @@ int main() {
   testLongChoice();
   testTextFields();
   testFieldKeys();
+  testPressFirst();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   std::printf(g_failures == 0 ? "GUI WIDGETS TESTS PASSED\n" : "GUI WIDGETS TESTS FAILED\n");
   return g_failures == 0 ? 0 : 1;

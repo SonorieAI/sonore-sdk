@@ -12,14 +12,30 @@
 /** The host's half of the native editor, as the plugin's own face has it. */
 static sonore::gfx::EditorHost g_face;
 static int g_faces = 0;
+static int g_downs = 0, g_ups = 0, g_menus = 0;
 
 struct SonoreDsp {
   void prepare(const sonore::ProcessSpec&) {}
   void process(sonore::AudioBlock<float>&, const float*) {}
 #if !defined(SONORE_TEST_PAGE)
+  /** A control over all of the editor, for "tone". */
+  struct Knob : sonore::gfx::Widget {
+    Knob() { setParameterIndex(1); }
+    void mouseDown(const sonore::gfx::MouseEvent&) override { ++g_downs; }
+    void mouseUp(const sonore::gfx::MouseEvent&) override { ++g_ups; }
+    void contextMenu(const sonore::gfx::MouseEvent& e) override {
+      ++g_menus;
+      g_face.showContextMenu(1, (int) e.rootPosition.x, (int) e.rootPosition.y);
+    }
+  };
   struct Face : sonore::gfx::AudioProcessorEditor {
-    Face() { ++g_faces; }
+    Face() {
+      ++g_faces;
+      addChild(&knob);
+    }
     ~Face() override { --g_faces; }
+    void resized() override { knob.setBounds(localBounds()); }
+    Knob knob;
   };
   std::unique_ptr<sonore::gfx::AudioProcessorEditor> createEditor(const sonore::gfx::EditorHost& host) {
     g_face = host;
@@ -85,6 +101,12 @@ View makeView() {
 }
 void dropView(View v) { DestroyWindow(v); }
 View editorIn(View v) { return GetWindow(v, GW_CHILD); }
+/** Down and up of a button at a point of the editor. */
+void click(View editor, bool right, bool) {
+  const LPARAM at = MAKELPARAM(60, 60);
+  SendMessageW(editor, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, right ? MK_RBUTTON : MK_LBUTTON, at);
+  SendMessageW(editor, right ? WM_RBUTTONUP : WM_LBUTTONUP, 0, at);
+}
 void sizeOf(View v, int* w, int* h) {
   RECT r{};
   GetWindowRect(v, &r);
@@ -111,6 +133,19 @@ View makeView() {
 }
 void dropView(View v) { msg<void>(v, "release"); }
 View editorIn(View v) { return msg<id>(msg<id>(v, "subviews"), "lastObject"); }
+void click(View editor, bool right, bool control) {
+  struct At { double x, y; };
+  const auto event = [&](unsigned long type) {
+    using Make = id (*)(id, SEL, unsigned long, At, unsigned long, double, long, id, long, long, float);
+    return reinterpret_cast<Make>(objc_msgSend)(
+        (id) objc_getClass("NSEvent"),
+        sel_registerName("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:"
+                         "clickCount:pressure:"),
+        type, At{60.0, 60.0}, control ? 1ul << 18 : 0ul, 0.0, 0l, nullptr, 0l, 1l, 1.0f);
+  };
+  msg<void, id>(editor, right ? "rightMouseDown:" : "mouseDown:", event(right ? 3ul : 1ul));
+  if (!right) msg<void, id>(editor, "mouseUp:", event(2ul));
+}
 void sizeOf(View v, int* w, int* h) {
   const auto f = sonore::gfx::cocoa::msgRect<sonore::gfx::cocoa::CGRect2>(v, sel_registerName("frame"));
   *w = (int) f.size.width;
@@ -143,6 +178,8 @@ public:
   float scale = 1.0f;
   uint32_t keys = 0;
   std::vector<std::pair<std::string, uint32_t>> clicks;
+  /** Its automation menu's three keys and the left button; nothing else. */
+  static constexpr uint32_t kMenuKeys = AAX_eModifiers_Control | AAX_eModifiers_Option | AAX_eModifiers_Command;
 
   int32_t GetType() override {
 #if defined(_WIN32)
@@ -160,7 +197,7 @@ public:
     height = (int) size.vert;
     return AAX_SUCCESS;
   }
-  AAX_Result HandleParameterMouseDown(AAX_CParamID id, uint32_t m) override { clicks.push_back({id, m}); return AAX_ERROR_UNIMPLEMENTED; }
+  AAX_Result HandleParameterMouseDown(AAX_CParamID id, uint32_t m) override { clicks.push_back({id, m}); return m == kMenuKeys ? AAX_SUCCESS : AAX_ERROR_UNIMPLEMENTED; }
   AAX_Result HandleParameterMouseDrag(AAX_CParamID, uint32_t) override { return AAX_ERROR_UNIMPLEMENTED; }
   AAX_Result HandleParameterMouseUp(AAX_CParamID, uint32_t) override { return AAX_ERROR_UNIMPLEMENTED; }
   AAX_Result HandleMultipleParametersMouseDown(const AAX_CParamID*, uint32_t, uint32_t) override { return AAX_ERROR_UNIMPLEMENTED; }
@@ -225,6 +262,17 @@ int main() {
   check(within(2000, [&] { return !container.clicks.empty(); }) && container.clicks[0].first == "p1" &&
             container.clicks[0].second == (uint32_t) AAX_eModifiers_SecondaryButton,
         "and a right click on a control");
+  container.keys = Container::kMenuKeys;
+  container.clicks.clear();
+  effect->shared.webview.eval("sonore.begin(1);sonore.set(1,0.9);");
+  check(within(2000, [&] { return !container.clicks.empty(); }) && container.clicks[0].first == "p1" &&
+            container.clicks[0].second == Container::kMenuKeys,
+        "a press with the keys of the host's menu goes to the host");
+  within(300, [] { return false; });
+  check(effect->shared.params[1] == 0.5f, "which takes it: the page's drag moves nothing");
+  container.keys = 0;
+  effect->shared.webview.eval("if(Math.abs(sonore.get(1)-0.5)<1e-3){sonore.end(1);sonore.begin(1);sonore.set(1,0.75);sonore.end(1);}");
+  check(within(2000, [&] { return effect->shared.params[1] == 0.75f; }), "its control is put back, and the next drag is its own");
 #else
   g_face.setParameter(0, 0.25f);
   check(effect->shared.params[0] == 0.25f && g_automation.waiting.size() == 1 && near2(g_automation.waiting[0].value, 0.25),
@@ -234,6 +282,38 @@ int main() {
   check(container.clicks.size() == 1 && container.clicks[0].first == "p1" &&
             container.clicks[0].second == (uint32_t) (AAX_eModifiers_Control | AAX_eModifiers_SecondaryButton),
         "and a right click on a control, with the keys held");
+
+  std::printf("presses on a control\n");
+  container.clicks.clear();
+  container.keys = 0;
+  click(editorIn(view), false, false);
+  check(g_downs == 1 && g_ups == 1 && container.clicks.empty(), "a plain one is the control's, and the host is not asked");
+  container.keys = AAX_eModifiers_Command;
+  click(editorIn(view), false, false);
+  check(g_downs == 2 && container.clicks.size() == 1 && container.clicks[0].second == (uint32_t) AAX_eModifiers_Command,
+        "with a key held the host is asked first, and leaves it to the control");
+  container.keys = Container::kMenuKeys;
+#if defined(__APPLE__)
+  const bool control = true;
+#else
+  const bool control = false;
+#endif
+  click(editorIn(view), false, control);
+  check(container.clicks.size() == 2 && container.clicks[1].first == "p1" && container.clicks[1].second == Container::kMenuKeys &&
+            g_downs == 2 && g_ups == 2 && g_menus == 0,
+        "the keys of its menu are the host's, and the control hears nothing");
+  container.keys = AAX_eModifiers_Control;
+  click(editorIn(view), true, control);
+  check(g_menus == 1 && container.clicks.size() == 3 &&
+            container.clicks[2].second == (uint32_t) (AAX_eModifiers_Control | AAX_eModifiers_SecondaryButton),
+        "Control and the right button is its other shortcut");
+#if defined(__APPLE__)
+  click(editorIn(view), false, true);
+  check(g_menus == 2 && container.clicks.size() == 5 && container.clicks[3].second == (uint32_t) AAX_eModifiers_Control &&
+            container.clicks[4].second == (uint32_t) AAX_eModifiers_SecondaryButton,
+        "a Control-click is a right click, and not that shortcut");
+#endif
+  container.keys = 0;
 
   std::printf("its corner dragged\n");
   const auto drag = [&](int w, int h) { effect->shared.nativeEditor.onRequestResize(w, h); };

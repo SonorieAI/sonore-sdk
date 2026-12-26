@@ -1183,23 +1183,49 @@ private:
       queue(index);
       if (uiMayWrite(kDesc, index)) e->ReleaseParameter(paramId(index));
     };
-    host.showContextMenu = [this](int index, int, int) { rightClicked(index); };
+    host.showContextMenu = [this](int index, int, int) {
+      // A Mac's Control-click is a right click, and not Control's shortcut on
+      // one. The press before it says which it was.
+      const bool controlClick = controlClick_;
+      controlClick_ = false;
+      rightClicked(index, controlClick ? (uint32_t) AAX_eModifiers_Control : 0u);
+    };
     return host;
   }
 
   /** A right click on a control goes to Pro Tools, which has menus and
    *  shortcuts of its own on one: with Control held (Start on Windows), the
    *  parameter's automation lane in the Edit window. */
-  void rightClicked(int index) {
+  void rightClicked(int index, uint32_t without = 0) {
     if (index < 0 || index >= SONORE_NUM_PARAMS || !GetViewContainer()) return;
     uint32_t keys = 0;
     GetViewContainer()->GetModifiers(&keys);
-    GetViewContainer()->HandleParameterMouseDown(paramId(index), keys | AAX_eModifiers_SecondaryButton);
+    GetViewContainer()->HandleParameterMouseDown(paramId(index), (keys & ~without) | AAX_eModifiers_SecondaryButton);
+  }
+
+  /** The left button on a control. With keys held it may be one of Pro Tools'
+   *  own shortcuts -- all three, and it is the parameter's automation menu --
+   *  and true means that it was, so the control is not to move. A press with
+   *  none is the plugin's, and the host is not asked. */
+  bool leftPressed(int index) {
+    if (index < 0 || index >= SONORE_NUM_PARAMS || !GetViewContainer()) return false;
+    uint32_t keys = 0;
+    if (GetViewContainer()->GetModifiers(&keys) != AAX_SUCCESS) return false;
+    if (!(keys & (AAX_eModifiers_Control | AAX_eModifiers_Option | AAX_eModifiers_Command))) return false;
+    return GetViewContainer()->HandleParameterMouseDown(paramId(index), keys) == AAX_SUCCESS;
   }
 
   void prepareNative(Effect* e) {
     e->shared.nativeEditor.setResizeLimits(kDesc.editorLimits);
     e->shared.nativeEditor.onRequestResize = [this](int w, int h) { requestResize(w, h); };
+    e->shared.nativeEditor.onControlPressed = [this](int index) {
+      uint32_t keys = 0;
+      if (GetViewContainer()) GetViewContainer()->GetModifiers(&keys);
+#if defined(__APPLE__)
+      controlClick_ = (keys & AAX_eModifiers_Control) != 0;
+#endif
+      return leftPressed(index);
+    };
     e->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(e->shared.dsp));
   }
 
@@ -1268,8 +1294,10 @@ private:
     Effect* e = effect();
     if (!e) return;
     e->shared.nativeEditor.close();
-    // The resize callback captured this object, and the editor outlives it.
+    // These captured this object, and the editor outlives it.
     e->shared.nativeEditor.onRequestResize = nullptr;
+    e->shared.nativeEditor.onControlPressed = nullptr;
+    hostHolds_ = -1;
     e->shared.guiIsNative = false;
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
     e->shared.webview.destroy();
@@ -1329,6 +1357,12 @@ private:
         if (message.index < 0 || message.index >= SONORE_NUM_PARAMS) return;
         const ParamInfo& p = kDesc.params[message.index];
         const float plain = clampToRange(p, (float) message.value);
+        if (message.index == hostHolds_) {
+          // The page moved its control all the same. What it shows now differs
+          // from the parameter, so the next tick puts it back.
+          e->shared.uiEcho[message.index] = plain;
+          return;
+        }
         ev.kind = UiEventQueue::Event::Kind::ParamSet;
         ev.index = message.index;
         ev.value = plain;
@@ -1340,15 +1374,20 @@ private:
         break;
       }
       case BridgeMessage::Kind::GestureBegin:
-        if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
+        hostHolds_ = -1;
+        if (leftPressed(message.index)) hostHolds_ = message.index;
+        else if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
           e->TouchParameter(paramId(message.index));
         return;
       case BridgeMessage::Kind::GestureEnd:
-        if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
+        if (message.index == hostHolds_) hostHolds_ = -1;
+        else if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
           e->ReleaseParameter(paramId(message.index));
         return;
       case BridgeMessage::Kind::ContextMenu:
-        rightClicked(message.index);
+        // A Mac's Control-click is a press and then this.
+        if (message.index == hostHolds_ && message.index >= 0) hostHolds_ = -1;
+        else rightClicked(message.index);
         return;
       case BridgeMessage::Kind::LoadPreset:
         // The state path, as every format's preset bar: the whole set at once,
@@ -1374,6 +1413,9 @@ private:
 
   bool open_ = false;
   float scale_ = 1.0f;
+  /** The parameter whose press on the page Pro Tools took, until it is let go. */
+  int hostHolds_ = -1;
+  bool controlClick_ = false; ///< the last press on a control had Control held
 };
 
 // ── Description ──────────────────────────────────────────────────────────────
