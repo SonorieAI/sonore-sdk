@@ -374,7 +374,9 @@ inline std::string stripWhitespace(const std::string& s) {
   return r;
 }
 
-/** Verify a purchase KEY offline: signature over "<product>:<lid>:<emailLower>:<iat>". */
+/** Verify a purchase KEY offline: signature over "<product>:<lid>:<emailLower>:<iat>".
+ *  White space around either, as comes along when they are copied out of a
+ *  mail, is no part of them. */
 inline bool verifyKey(const std::string& key, const std::string& productCode,
                       const std::string& email, const std::string& publicKey) {
   const std::string k = stripWhitespace(key);
@@ -386,8 +388,10 @@ inline bool verifyKey(const std::string& key, const std::string& productCode,
   if (!jsonString(json, "lid", lid) || !jsonString(json, "sig", sig) ||
       !jsonNumber(json, "iat", iat))
     return false;
+  const size_t first = email.find_first_not_of(" \t\r\n"), last = email.find_last_not_of(" \t\r\n");
+  const std::string address = first == std::string::npos ? std::string() : email.substr(first, last - first + 1);
   const std::string message =
-      productCode + ":" + lid + ":" + asciiLower(email) + ":" + std::to_string(iat);
+      productCode + ":" + lid + ":" + asciiLower(address) + ":" + std::to_string(iat);
   return verifySignature(message, sig, publicKey);
 }
 

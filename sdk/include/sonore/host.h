@@ -1448,7 +1448,9 @@ public:
    *
    *  False means the plugin declined or has no way to be told, which is a
    *  normal answer and not a failure -- the caller then sizes its window from
-   *  editorSize() as before. */
+   *  editorSize() as before. With no editor open the scale is kept, and the
+   *  next one is told it as it opens. A CLAP editor on a Mac never is: its
+   *  sizes are in points there, and CLAP says not to. */
   virtual bool setEditorScale(double scale) = 0;
 
 protected:
@@ -2146,7 +2148,8 @@ public:
     if (!guiExt_->create(plugin_, nativeWindowApi(), false)) return false;
     // Before set_parent, because the scale decides how big the window the
     // plugin makes is, and correcting it afterwards is a visible jump.
-    if (editorScale_ != 1.0 && guiExt_->set_scale) guiExt_->set_scale(plugin_, editorScale_);
+    // One that was told 200% and is back at 100% has to hear that too.
+    if (editorScale_ > 0.0 && takesScale(guiExt_)) guiExt_->set_scale(plugin_, editorScale_);
 
     clap_window_t window{};
     window.api = nativeWindowApi();
@@ -2219,11 +2222,24 @@ public:
     const auto* gui = guiExt_ ? guiExt_
                               : static_cast<const clap_plugin_gui_t*>(
                                     plugin_->get_extension(plugin_, CLAP_EXT_GUI));
-    if (!gui || !gui->set_scale) return false;
+    if (!takesScale(gui)) return false;
+    // Kept for openEditor(): CLAP has set_scale() after create(), and a plugin
+    // told before it was asked about an editor it had not made.
+    if (!editorOpen_ || editorLost_.load(std::memory_order_acquire)) return true;
     // CLAP treats false here as "I deal with DPI myself", which is a real
     // answer and not an error -- passed straight through rather than
     // flattened into a success.
     return gui->set_scale(plugin_, scale);
+  }
+
+  /** On a Mac the sizes are logical, and "don't call set_scale()". */
+  static bool takesScale(const clap_plugin_gui_t* gui) {
+#if defined(__APPLE__)
+    (void) gui;
+    return false;
+#else
+    return gui && gui->set_scale;
+#endif
   }
 
   bool editorSize(uint32_t& width, uint32_t& height) const override {
@@ -2672,7 +2688,7 @@ private:
   std::atomic<std::thread::id> mainThread_{std::this_thread::get_id()};
   std::atomic<std::thread::id> audioThread_{std::thread::id()};
   const clap_plugin_gui_t* guiExt_ = nullptr;
-  double editorScale_ = 1.0;
+  double editorScale_ = 0.0; ///< What setEditorScale() was given, 0 for nothing.
   bool editorOpen_ = false;
 #if defined(__linux__)
   EditorLoop loop_;
@@ -5375,7 +5391,7 @@ public:
     if (view_ || !parent || !controller_) return false;
     // The scale goes on BEFORE attach: that is what decides how big the
     // window it creates is.
-    const bool applyScale = editorScale_ != 1.0;
+    const bool applyScale = editorScale_ > 0.0;
     // "editor" is the name the format reserves for the main one. Asking for
     // any other name is asking for a view a host has no contract with.
     view_ = controller_->lpVtbl->createView(controller_, Steinberg_Vst_ViewType_kEditor);
@@ -5814,7 +5830,7 @@ private:
   ComponentHandler handler_;
   /** The handler's edits, filled from any thread, drained on the main one. */
   MpscQueue<ParamEdit, ComponentHandler::kMaxEdits> edits_;
-  double editorScale_ = 1.0;
+  double editorScale_ = 0.0; ///< What setEditorScale() was given, 0 for nothing.
   PlugFrame frame_;
   Steinberg_IPlugView* view_ = nullptr;
   bool hasEditor_ = false;

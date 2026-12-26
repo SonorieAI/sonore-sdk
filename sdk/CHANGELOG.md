@@ -531,6 +531,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `ensureExtension`, and so the save dialog on Linux: a version, a date or a sentence in a name ("My Song v1.2", "take 2026.12.26", "Mr. Smith") is not taken for its extension, and the file gets the one it should have. It was written with none.
+- `license::verifyKey`: white space around the email, copied along with it, no longer has a good key refused.
+- Hosted CLAP plugins: the scale of the display is told once the editor is made, where the format has it, and never on a Mac, where the format says not to. A plugin was told before it had an editor.
 - Hosted VST3 plugins: a parameter moved by a MIDI controller (`IMidiMapping`) is told to the plugin's own window, to `parameterValue()` and by `drainParameterEdits()`; only its processor heard of it. The mapping is asked for on the main thread, where the format has it, and again when the plugin says that it changed or a session is loaded. It was asked for on the audio thread, for every message.
 - Hosted CLAP plugins: a block the plugin answers with `CLAP_PROCESS_ERROR` is silence. What it had left in its output was played.
 - `LAMEEncoderAudioFormat::write` over an earlier export: a disk with no room for the new one cost the user the old one too. It is as it was, as with every other export.

@@ -103,6 +103,8 @@ int main() {
         "a server-signed licence key verifies through the from-scratch RSA");
   check(verifyKey(kKey, kProduct, "BUYER@EXAMPLE.COM", kPubKey),
         "...email is ASCII-lowercased, so case does not matter");
+  check(verifyKey(kKey, kProduct, " " + std::string(kEmail) + "\r\n", kPubKey),
+        "white space copied along with the email is no part of it");
   check(!verifyKey(kKey, kProduct, "attacker@example.com", kPubKey),
         "...FAILS for a different email (the signature covers it)");
   check(!verifyKey(kKey, "SNRE-OTHER000", kEmail, kPubKey),

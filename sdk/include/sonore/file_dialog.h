@@ -147,20 +147,26 @@ inline std::vector<std::string> selectableExtensions(const std::vector<FileFilte
  * A name that ALREADY ends in one of the accepted extensions is left alone,
  * including when it is not the first one -- saving "kick.aiff" through a
  * dialog whose first filter is .wav must not produce "kick.aiff.wav".
+ *
+ * What follows a dot is an extension if it has a letter in it and no space:
+ * "My Song v1.2", "take 2026.12.26" and "Mr. Smith" have none.
  */
 inline std::string ensureExtension(const std::string& path,
                                    const std::vector<std::string>& extensions) {
   if (path.empty() || extensions.empty()) return path;
   const size_t slash = path.find_last_of("/\\");
   const size_t dot = path.find_last_of('.');
-  const bool hasExtension = dot != std::string::npos &&
-                            (slash == std::string::npos || dot > slash + 1);
-  if (hasExtension) {
-    std::string have = path.substr(dot + 1);
-    for (char& c : have)
-      if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
-    for (const std::string& e : extensions)
-      if (have == e) return path;
+  std::string have;
+  if (dot != std::string::npos && (slash == std::string::npos ? dot > 0 : dot > slash + 1))
+    have = path.substr(dot + 1);
+  bool letter = false;
+  for (char& c : have) {
+    if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+    letter = letter || (c >= 'a' && c <= 'z') || (unsigned char) c >= 0x80;
+  }
+  for (const std::string& e : extensions)
+    if (!have.empty() && have == e) return path;
+  if (letter && have.find(' ') == std::string::npos) {
     // An extension that is not one of ours is still an extension the user
     // typed on purpose. Appending would give them "kick.aif.wav"; replacing
     // would throw away what they asked for. Left exactly as typed.

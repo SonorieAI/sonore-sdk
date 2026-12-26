@@ -3442,6 +3442,16 @@ static void testFileDialog() {
     check(sonore::ensureExtension("dir/.hidden", audio) == "dir/.hidden.wav",
           "a leading dot is a hidden file, not an extension");
 
+    // A number after a dot is a version or a date, and words after one a
+    // sentence: "My Song v1.2" was written as that, with no extension.
+    check(sonore::ensureExtension("My Song v1.2", audio) == "My Song v1.2.wav" &&
+              sonore::ensureExtension("take 2026.12.26", audio) == "take 2026.12.26.wav" &&
+              sonore::ensureExtension("Mr. Smith take", audio) == "Mr. Smith take.wav",
+          "a version, a date or a sentence in the name is not its extension");
+    check(sonore::ensureExtension("a.mp3", audio) == "a.mp3" && sonore::ensureExtension("b.7z", audio) == "b.7z" &&
+              sonore::ensureExtension("My Song v1.2.WAV", audio) == "My Song v1.2.WAV",
+          "\u2026and one with a number in it still is");
+    check(sonore::ensureExtension(".hidden", audio) == ".hidden.wav", "a hidden file with no folder before it too");
     check(sonore::ensureExtension("anything", {}).empty() == false,
           "with no extensions offered the name is returned unchanged");
 
