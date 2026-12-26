@@ -549,6 +549,33 @@ public:
     }
   }
 
+#if defined(SONORE_HAS_WEBVIEW2)
+  /** The path of the file the page sent along, or empty: from a runtime of
+   *  before 2023, or for a file the page made itself. */
+  static std::string pathOfFile(ICoreWebView2WebMessageReceivedEventArgs* args) {
+    std::string path;
+    ICoreWebView2WebMessageReceivedEventArgs2* more = nullptr;
+    if (FAILED(args->QueryInterface(IID_PPV_ARGS(&more))) || !more) return path;
+    ICoreWebView2ObjectCollectionView* sent = nullptr;
+    if (SUCCEEDED(more->get_AdditionalObjects(&sent)) && sent) {
+      IUnknown* object = nullptr;
+      if (SUCCEEDED(sent->GetValueAtIndex(0, &object)) && object) {
+        ICoreWebView2File* file = nullptr;
+        LPWSTR raw = nullptr;
+        if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&file))) && file) {
+          if (SUCCEEDED(file->get_Path(&raw)) && raw) path = narrow(raw);
+          if (raw) CoTaskMemFree(raw);
+          file->Release();
+        }
+        object->Release();
+      }
+      sent->Release();
+    }
+    more->Release();
+    return path;
+  }
+#endif
+
   /**
    * Hand the host back the keys the page does not want.
    *
@@ -894,7 +921,11 @@ private:
           if (!args || !onMessage) return S_OK;
           LPWSTR raw = nullptr;
           if (SUCCEEDED(args->TryGetWebMessageAsString(&raw)) && raw) {
-            const BridgeMessage msg = parseBridgeMessage(narrow(raw));
+            BridgeMessage msg = parseBridgeMessage(narrow(raw));
+            if (msg.kind == BridgeMessage::Kind::Dropped && !takeDropped(msg, pathOfFile(args))) {
+              CoTaskMemFree(raw);
+              return S_OK;
+            }
             if (msg.kind == BridgeMessage::Kind::Key) {
               // A key the page passed on: to the host, the way the
               // accelerator handler sends the rest.

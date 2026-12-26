@@ -516,6 +516,120 @@ static void aKey(const char* body, KeySym sym, bool toHost, double says) {
   view.destroy();
 }
 
+/** Two files dragged from a file manager, dropped on a page. */
+static void droppedFiles() {
+  ::Display* d = XOpenDisplay(nullptr);
+  const Window parent = makeParent(d);
+  XSync(d, 0);
+  static const sonore::ParamInfo params[] = {{"gain", "Gain", "", 0.f, 10.f, 0.f}};
+  sonore::PluginDescriptor pd{};
+  pd.id = "com.sonorie.webdrop";
+  pd.name = "Drop";
+  pd.params = params;
+  pd.numParams = 1;
+  sonore::gtk::WebViewHost view;
+  double said = 0;
+  std::vector<sonore::BridgeMessage> files;
+  view.onMessage = [&](const sonore::BridgeMessage& m) {
+    if (m.kind == sonore::BridgeMessage::Kind::Set) said = m.value;
+    if (m.kind == sonore::BridgeMessage::Kind::ChooseFile) files.push_back(m);
+  };
+  const char* page =
+      "<!doctype html><body style='margin:0'><script>"
+      "addEventListener('dragover',function(e){e.preventDefault()});"
+      "addEventListener('drop',function(e){sonore.set(0,sonore.loadDropped(e,['kick','snare','hat']));"
+      "sonore.loadDropped({preventDefault:function(){},dataTransfer:{files:[1]}},'again')});"
+      "addEventListener('load',function(){setTimeout(function(){sonore.set(0,9)},300)})</script>";
+  check(view.create((unsigned long) parent, 1200, 900, page, sonore::bridgeScript(pd), "com.sonorie.webdrop"),
+        "a page opens");
+  view.setVisible(true);
+  const Window child = childOf(d, parent).window;
+
+  // The file manager, on a connection of its own.
+  ::Display* m = XOpenDisplay(nullptr);
+  const Window source = XCreateSimpleWindow(m, DefaultRootWindow(m), 0, 0, 8, 8, 0, 0, 0);
+  const auto atom = [&](const char* name) { return XInternAtom(m, name, 0); };
+  const Atom selection = atom("XdndSelection"), uriList = atom("text/uri-list");
+  std::string paths[2];
+  std::string list;
+  for (int i = 0; i < 2; ++i) {
+    paths[i] = "/tmp/sonore drop " + std::to_string((long) getpid()) + " " + std::to_string(i) + ".wav";
+    if (FILE* f = std::fopen(paths[i].c_str(), "w")) std::fclose(f);
+    list += "file:///tmp/sonore%20drop%20" + std::to_string((long) getpid()) + "%20" + std::to_string(i) + ".wav\r\n";
+  }
+  XSetSelectionOwner(m, selection, source, CurrentTime);
+  int statuses = 0;
+  bool willTake = false;
+  auto& gtk = sonore::gtk::api();
+  auto until = [&](const std::function<bool()>& done, double limit) {
+    for (const double end = now() + limit; now() < end && !done();) {
+      for (int i = 0; i < 50 && gtk.gtk_events_pending(); ++i) gtk.gtk_main_iteration_do(0);
+      while (XPending(m)) {
+        XEvent e;
+        XNextEvent(m, &e);
+        if (e.type == SelectionRequest) {
+          const XSelectionRequestEvent& r = e.xselectionrequest;
+          XEvent reply{};
+          reply.type = SelectionNotify;
+          reply.xselection.requestor = r.requestor;
+          reply.xselection.selection = r.selection;
+          reply.xselection.target = r.target;
+          reply.xselection.time = r.time;
+          if (r.target == uriList) {
+            XChangeProperty(m, r.requestor, r.property, r.target, 8, PropModeReplace,
+                            (const unsigned char*) list.data(), (int) list.size());
+            reply.xselection.property = r.property;
+          }
+          XSendEvent(m, r.requestor, 0, 0, &reply);
+          XFlush(m);
+        } else if (e.type == ClientMessage && e.xclient.message_type == atom("XdndStatus")) {
+          ++statuses;
+          willTake = (e.xclient.data.l[1] & 1) != 0;
+        }
+      }
+      usleep(3000);
+    }
+    return done();
+  };
+  const auto send = [&](const char* type, long l1, long l2, long l3, long l4) {
+    XEvent e{};
+    e.type = ClientMessage;
+    e.xclient.display = m;
+    e.xclient.window = child;
+    e.xclient.message_type = atom(type);
+    e.xclient.format = 32;
+    const long data[5] = {(long) source, l1, l2, l3, l4};
+    for (int i = 0; i < 5; ++i) e.xclient.data.l[i] = data[i];
+    XSendEvent(m, child, 0, 0, &e);
+    XFlush(m);
+  };
+  check(until([&] { return said > 8; }, 60), "and starts");
+  send("XdndEnter", 5L << 24, (long) uriList, 0, 0);
+  // A file manager goes on saying where the pointer is until it is told yes.
+  for (int i = 0; i < 40 && !willTake; ++i) {
+    const int had = statuses;
+    send("XdndPosition", 0, (long) (200 + i) << 16 | 200, CurrentTime, (long) atom("XdndActionCopy"));
+    until([&] { return statuses > had; }, 1.0);
+    until([] { return false; }, 0.1);
+  }
+  check(willTake, "files dragged over it are welcome");
+  // And a hand moves on a little before it lets go. The page answers in its
+  // own process, and what it said counts from the next move.
+  for (int i = 0; i < 5; ++i) {
+    send("XdndPosition", 0, (long) (260 + i) << 16 | 200, CurrentTime, (long) atom("XdndActionCopy"));
+    until([] { return false; }, 0.2);
+  }
+  send("XdndDrop", 0, CurrentTime, 0, 0);
+  until([&] { return said < 8 && files.size() >= 2; }, 20);
+  until([] { return false; }, 0.5);
+  check(said == 2, "two files dropped for three purposes are two files");
+  check(files.size() == 2 && files[0].purpose == "kick" && files[0].path == paths[0] && files[1].purpose == "snare" &&
+            files[1].path == paths[1],
+        "each reaches the plugin with its path, once");
+  view.destroy();
+  for (const std::string& p : paths) std::remove(p.c_str());
+}
+
 static void keysInAPage() {
   inItsOwn("the spacebar, which the page does not use", [] { aKey("<p>hi", XK_space, true, 1); });
   inItsOwn("a letter", [] { aKey("<p>hi", XK_k, true, 1); });
@@ -565,6 +679,7 @@ int main(int argc, char** argv) {
     inItsOwn((kind + ", whose page dies").c_str(), [&] { thePageDies(path); });
   }
   keysInAPage();
+  inItsOwn("files dropped on a page", droppedFiles);
   // What the pages store goes in a folder of this test's own.
   char store[] = "/tmp/sonore-web-XXXXXX";
   const bool stores = !std::getenv("XDG_DATA_HOME") && mkdtemp(store);

@@ -39,6 +39,7 @@
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "apple_platform.h"
 #include "gui.h"
@@ -83,6 +84,7 @@ inline void decideNavigationPolicy(id self, SEL, id webView, id action, id decis
 inline void pageProcessEnded(id self, SEL, id webView);
 inline void startSchemeTask(id self, SEL, id webView, id task);
 inline void stopSchemeTask(id self, SEL, id webView, id task);
+inline BOOL performDrop(id self, SEL, id sender);
 
 /** A runtime class name that is unique to THIS binary.
  *
@@ -122,6 +124,26 @@ inline Class messageHandlerClass() {
     if (Protocol* scheme = objc_getProtocol("WKURLSchemeHandler")) class_addProtocol(c, scheme);
     // One instance variable: the WebViewHost that should receive the message.
     class_addIvar(c, "owner", sizeof(void*), (uint8_t) log2(sizeof(void*)), "^v");
+    objc_registerClassPair(c);
+    return c;
+  }();
+  return klass;
+}
+
+/** WKWebView, but for one thing: the paths of the files dropped on it are kept
+ *  for the page to ask for by number (sonore.loadDropped). The page is given
+ *  the files without them. */
+inline Class dropViewClass(Class webView) {
+  static Class klass = [webView] {
+    // iOS has no such method, and no such drop.
+    if (!class_getInstanceMethod(webView, sel_registerName("performDragOperation:"))) return webView;
+    char name[96];
+    uniqueClassName("SonoreWebView", (void*) &performDrop, name, sizeof(name));
+    apple::stayLoaded((const void*) &performDrop);
+    Class c = objc_allocateClassPair(webView, name, 0);
+    if (!c) return objc_getClass(name) ? (Class) objc_getClass(name) : webView;
+    class_addMethod(c, sel_registerName("performDragOperation:"), (IMP) performDrop, "c@:@");
+    class_addIvar(c, "sonoreOwner", sizeof(void*), (uint8_t) log2(sizeof(void*)), "^v");
     objc_registerClassPair(c);
     return c;
   }();
@@ -217,7 +239,7 @@ public:
     const CGRectStruct frame{{0.0, 0.0}, {(double) width, (double) height}};
     using NewWebView = id (*)(id, SEL, CGRectStruct, id);
     webview_ = reinterpret_cast<NewWebView>(objc_msgSend)(
-        msg<id>(webviewClass, sel_registerName("alloc")),
+        msg<id>((id) dropViewClass((Class) webviewClass), sel_registerName("alloc")),
         sel_registerName("initWithFrame:configuration:"), frame, config);
     // The web view copied what it needs from the configuration; ours was +1
     // from alloc and, in plain C++, nobody else was ever going to release it.
@@ -227,6 +249,8 @@ public:
       std::fprintf(stderr, "[sonore:webview] %s\n", status_.c_str());
       return false;
     }
+
+    object_setInstanceVariable(webview_, "sonoreOwner", this);
 
     // The page stays the page (webviewMayNavigate). The delegate property is
     // weak; handler_ is what keeps the object alive. With no UI delegate,
@@ -269,6 +293,8 @@ public:
     // and a handler whose owner is a destroyed WebViewHost would hand it a
     // freed object.
     if (webview_) msg<void>(webview_, sel_registerName("setNavigationDelegate:"), (id) nullptr);
+    if (webview_) object_setInstanceVariable(webview_, "sonoreOwner", nullptr);
+    dropped_.clear();
     if (handler_) {
       object_setInstanceVariable(handler_, "owner", nullptr);
       msg<void>(handler_, sel_registerName("release"));
@@ -358,8 +384,19 @@ public:
 
   /** Called by the registered handler class. */
   void deliver(const std::string& json) {
-    if (onMessage) holds_.deliver(onMessage, parseBridgeMessage(json));
+    if (!onMessage) return;
+    BridgeMessage message = parseBridgeMessage(json);
+    if (message.kind == BridgeMessage::Kind::Dropped) {
+      std::string path;
+      if (message.index >= 0 && (size_t) message.index < dropped_.size()) path.swap(dropped_[(size_t) message.index]);
+      if (!takeDropped(message, std::move(path))) return;
+    }
+    holds_.deliver(onMessage, message);
   }
+
+  /** Files were dropped on the page. It hears of the drop after this, in its
+   *  own process, and asks for them then; each can be asked for once. */
+  void filesDropped(std::vector<std::string> paths) { dropped_ = std::move(paths); }
 
 private:
   void loadPage(const std::string& html) {
@@ -420,6 +457,7 @@ private:
   }
 
   id webview_ = nullptr;
+  std::vector<std::string> dropped_; // the last drop's paths, as the page numbers them
   id handler_ = nullptr;
   id timer_ = nullptr;
   /** The folder, the page kept to serve, and where it is served. */
@@ -541,6 +579,26 @@ inline void startSchemeTask(id self, SEL, id, id task) {
 }
 
 inline void stopSchemeTask(id, SEL, id, id) {}
+
+inline BOOL performDrop(id self, SEL selector, id sender) {
+  void* owner = nullptr;
+  object_getInstanceVariable(self, "sonoreOwner", &owner);
+  if (owner && sender) {
+    // The type every source still gives its paths under, as plain strings.
+    std::vector<std::string> paths;
+    id board = msg<id>(sender, sel_registerName("draggingPasteboard"));
+    id list = board ? msg<id>(board, sel_registerName("propertyListForType:"), nsString("NSFilenamesPboardType"))
+                    : nullptr;
+    const unsigned long count = list ? msg<unsigned long>(list, sel_registerName("count")) : 0;
+    for (unsigned long i = 0; i < count; ++i)
+      paths.push_back(fromNsString(msg<id>(list, sel_registerName("objectAtIndex:"), i)));
+    static_cast<WebViewHost*>(owner)->filesDropped(std::move(paths));
+  }
+  // WebKit's own, which tells the page.
+  using Perform = BOOL (*)(id, SEL, id);
+  Method above = class_getInstanceMethod((Class) cls("WKWebView"), selector);
+  return above ? reinterpret_cast<Perform>(method_getImplementation(above))(self, selector, sender) : NO;
+}
 
 } // namespace cocoa
 } // namespace sonore

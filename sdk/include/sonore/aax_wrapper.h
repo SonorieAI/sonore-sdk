@@ -1140,7 +1140,8 @@ private:
         e->shared.webview.captureKeys = message.value >= 0.5;
         return;
       case BridgeMessage::Kind::ChooseFile: {
-        const std::string path = FileDialog::byMode(message.mode, e->shared.webview.nativeWindow());
+        const std::string path =
+            message.path.empty() ? FileDialog::byMode(message.mode, e->shared.webview.nativeWindow()) : message.path;
         clapwrap::sendFile(e->shared.dsp, message.purpose.c_str(), path.c_str());
         e->shared.uiStateDirty = true;
         // A file the plugin loaded moved no parameter; counted as a change so

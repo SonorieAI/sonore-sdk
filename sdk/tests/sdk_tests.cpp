@@ -3574,6 +3574,17 @@ static void testFileBridge() {
     check(nameless.kind == sonore::BridgeMessage::Kind::None,
           "a request with no purpose does nothing, rather than something arbitrary");
 
+    // A dropped file is asked for by number. Its path is the native side's to
+    // add: one that a page sends is not read.
+    sonore::BridgeMessage dropped = sonore::parseBridgeMessage(
+        "{\"type\":\"dropped\",\"purpose\":\"kick\",\"index\":2,\"path\":\"/etc/passwd\"}");
+    check(dropped.kind == sonore::BridgeMessage::Kind::Dropped && dropped.index == 2 && dropped.path.empty(),
+          "a page asks for a dropped file by its number, and cannot name one");
+    sonore::BridgeMessage nothing = dropped;
+    check(!sonore::takeDropped(nothing, ""), "nothing dropped is nothing to pass on");
+    check(sonore::takeDropped(dropped, "/a/kick.wav") && dropped.kind == sonore::BridgeMessage::Kind::ChooseFile &&
+              dropped.path == "/a/kick.wav" && dropped.purpose == "kick",
+          "and a dropped file is then a file that was chosen");
     // JSON.stringify escapes a quote and a backslash, and the field ended at
     // the first quote, escaped or not: `kick "A"` arrived as `kick \`.
     const sonore::BridgeMessage quoted = sonore::parseBridgeMessage(

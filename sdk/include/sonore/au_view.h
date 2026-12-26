@@ -158,7 +158,8 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
       return;
     }
     case BridgeMessage::Kind::ChooseFile: {
-      const std::string path = FileDialog::byMode(message.mode, unit->shared.webview.nativeWindow());
+      const std::string path =
+          message.path.empty() ? FileDialog::byMode(message.mode, unit->shared.webview.nativeWindow()) : message.path;
       clapwrap::sendFile(unit->shared.dsp, message.purpose.c_str(), path.c_str());
       unit->shared.uiStateDirty = true;
       // It moved no parameter, so the host is told that there is something to

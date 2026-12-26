@@ -107,13 +107,22 @@ audio thread through a lock-free queue.
 | `noteOn(note, velocity)`, `noteOff(note)`, `onNotes(cb)` | on-screen keyboards for an instrument |
 | `presets`, `loadPreset(i)` | factory presets by name, applied in the plugin |
 | `chooseFile(purpose)`, `onFile(cb)` | a native file dialog; the path also reaches the DSP's `loadFile(purpose, path)` |
+| `loadDropped(event, purpose)` | in a `drop` listener: the dropped file, as if chosen in that dialog; a list of purposes takes one file each |
 | `state`, `onState(cb)` | the plugin's state beyond its parameters, as strings |
 | `contextMenu(p, x, y)` | the HOST's menu for a control: MIDI learn, automation |
 | `captureKeys(on)` | take the keyboard for something that reads keys and is not a text field; a focused text field takes it by itself |
 
-In an Audio Unit, `chooseFile` and `contextMenu` do nothing: no dialog opens,
-`onFile` is never called, and AU gives a plugin no way to ask its host for a
-menu. CLAP and VST3 do both.
+Audio Units have no way to ask their host for a menu, so `contextMenu` does
+nothing there, and in an AUv3 `chooseFile` and `loadDropped` do nothing either.
+CLAP and VST3 do all of them.
+
+A sample dropped on a pad:
+
+```js
+pad.addEventListener('dragover', (e) => e.preventDefault()); // or there is no drop
+pad.addEventListener('drop', (e) => sonore.loadDropped(e, 'sample'));
+sonore.onFile((purpose, path) => { if (path) name.textContent = path.split(/[\\/]/).pop(); });
+```
 
 The complete list, with types, is `sonore/sonore.d.ts`, installed with the
 headers: reference it from TypeScript and the compiler checks the page against

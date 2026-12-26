@@ -192,6 +192,12 @@ interface Sonore {
    *  means the user cancelled, which is the common case. */
   chooseFile(purpose?: string, mode?: "open" | "save" | "folder"): void;
   onFile(callback: (purpose: string, path: string) => void): void;
+  /** The files of a drop, given to the plugin as if chosen in a dialog: call
+   *  it in a `drop` listener, and onFile answers with each path. One purpose
+   *  takes the first file; a list takes one file for each. The number of
+   *  files asked for, 0 when none were dropped. The page's `dragover` listener
+   *  has to call preventDefault(), as in any page, or there is no drop. */
+  loadDropped(event: DragEvent, purpose?: string | string[]): number;
 
   /** The HOST's menu for a control -- MIDI learn, automation -- at a point
    *  in the plugin window. */

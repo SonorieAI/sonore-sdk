@@ -3519,7 +3519,7 @@ inline bool showHostContextMenu(Plugin* plugin, int paramIndex, int x, int y) {
 inline void chooseFileForPage(Plugin* plugin, const BridgeMessage& message) {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
   void* parent = plugin->shared.webview.nativeWindow();
-  const std::string path = FileDialog::byMode(message.mode, parent);
+  const std::string path = message.path.empty() ? FileDialog::byMode(message.mode, parent) : message.path;
 
   clapwrap::sendFile(plugin->shared.dsp, message.purpose.c_str(), path.c_str());
   plugin->shared.uiStateDirty = true; // the DSP may have taken a file

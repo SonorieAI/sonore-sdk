@@ -85,6 +85,7 @@ struct Page {
   NSView* host = nil;
   cocoa::WebViewHost view;
   std::vector<double> said;
+  std::vector<BridgeMessage> files; // those it was given
 
   Page(const std::string& body, const std::string& bridge, const UiAssets* folder = nullptr) {
     window = [[SelftestWindow alloc] initWithContentRect:NSMakeRect(-4000, -4000, 300, 200)
@@ -100,6 +101,7 @@ struct Page {
     [window orderBack:nil];
     view.onMessage = [this](const BridgeMessage& m) {
       if (m.kind == BridgeMessage::Kind::Set) said.push_back(m.value);
+      if (m.kind == BridgeMessage::Kind::ChooseFile) files.push_back(m);
     };
     if (folder) view.setAssets(folder);
     const std::string page =
@@ -115,6 +117,41 @@ struct Page {
     front = nil;
   }
 };
+
+/** What AppKit hands a view about a drag. No drag is started: it is told of
+ *  one, with a pasteboard of its own. */
+@interface SelftestDrag : NSObject <NSDraggingInfo> {
+@public
+  NSPasteboard* board;
+}
+@end
+@implementation SelftestDrag
+- (NSPasteboard*)draggingPasteboard { return board; }
+- (NSPoint)draggingLocation { return NSMakePoint(100, 100); }
+- (NSPoint)draggedImageLocation { return NSMakePoint(100, 100); }
+- (NSDragOperation)draggingSourceOperationMask { return NSDragOperationCopy; }
+- (NSInteger)draggingSequenceNumber { return 1; }
+- (NSInteger)numberOfValidItemsForDrop { return 2; }
+- (void)setNumberOfValidItemsForDrop:(NSInteger)n { (void) n; }
+- (NSWindow*)draggingDestinationWindow { return front; }
+- (id)draggingSource { return nil; }
+- (NSImage*)draggedImage { return nil; }
+- (void)slideDraggedImageTo:(NSPoint)p { (void) p; }
+- (NSArray<NSString*>*)namesOfPromisedFilesDroppedAtDestination:(NSURL*)u { (void) u; return nil; }
+- (NSDraggingFormation)draggingFormation { return NSDraggingFormationNone; }
+- (void)setDraggingFormation:(NSDraggingFormation)f { (void) f; }
+- (BOOL)animatesToDestination { return NO; }
+- (void)setAnimatesToDestination:(BOOL)a { (void) a; }
+- (NSSpringLoadingHighlight)springLoadingHighlight { return NSSpringLoadingHighlightNone; }
+- (void)resetSpringLoading {}
+- (void)enumerateDraggingItemsWithOptions:(NSDraggingItemEnumerationOptions)o
+                                  forView:(NSView*)v
+                                  classes:(NSArray<Class>*)c
+                            searchOptions:(NSDictionary<NSPasteboardReadingOptionKey, id>*)s
+                               usingBlock:(void (^)(NSDraggingItem*, NSInteger, BOOL*))b {
+  (void) o, (void) v, (void) c, (void) s, (void) b;
+}
+@end
 
 static std::string bridgeOfOne() {
   static const ParamInfo params[] = {{"gain", "Gain", "", 0.f, 1.f, 0.5f}};
@@ -212,6 +249,55 @@ static void folder() {
        sound + "a.onseeked=function(){say(a.currentTime)};a.currentTime=15};a.src='t.wav'</script>");
 }
 
+/** The pasteboard spells an accent as a character of its own. It is the same
+ *  file by either name. */
+static std::string composed(const std::string& path) {
+  return [[[NSString stringWithUTF8String:path.c_str()] precomposedStringWithCanonicalMapping] UTF8String];
+}
+
+static void drops() {
+  std::printf("files dropped on a page\n");
+  @autoreleasepool {
+    NSMutableArray* urls = [NSMutableArray array];
+    std::string paths[2];
+    for (int i = 0; i < 2; ++i) {
+      NSString* path = [NSTemporaryDirectory()
+          stringByAppendingPathComponent:[NSString stringWithFormat:@"sonore caf\u00e9 %d.wav", i + 1]];
+      [[NSData data] writeToFile:path atomically:NO];
+      [urls addObject:[NSURL fileURLWithPath:path]];
+      paths[i] = [path UTF8String];
+    }
+    SelftestDrag* drag = [[SelftestDrag alloc] init];
+    drag->board = [NSPasteboard pasteboardWithUniqueName];
+    [drag->board clearContents];
+    [drag->board writeObjects:urls];
+    {
+      Page page("<script>addEventListener('dragover',function(e){e.preventDefault()});"
+                "addEventListener('drop',function(e){say(sonore.loadDropped(e,['kick','snare','hat']));"
+                "sonore.loadDropped({preventDefault:function(){},dataTransfer:{files:[1]}},'again')});"
+                "addEventListener('load',function(){setTimeout(function(){say(9)},500)})</script>",
+                bridgeOfOne());
+      until([&] { return !page.said.empty(); }, 60);
+      page.said.clear();
+      NSView* web = [[page.host subviews] objectAtIndex:0];
+      [web draggingEntered:(id) drag];
+      turn(0.5);
+      [web draggingUpdated:(id) drag];
+      turn(0.5);
+      [web performDragOperation:(id) drag];
+      until([&] { return !page.said.empty(); }, 20);
+      turn(0.5);
+      check(!page.said.empty() && page.said[0] == 2, "two files dropped for three purposes are two files");
+      check(page.files.size() == 2 && page.files[0].purpose == "kick" && composed(page.files[0].path) == paths[0] &&
+                page.files[1].purpose == "snare" && composed(page.files[1].path) == paths[1],
+            "each reaches the plugin with its path, once");
+    }
+    [drag->board releaseGlobally];
+    [drag release];
+    for (NSURL* url in urls) [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+  }
+}
+
 int main() {
   @autoreleasepool {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -219,6 +305,7 @@ int main() {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     keys();
     folder();
+    drops();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
   }

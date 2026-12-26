@@ -446,7 +446,7 @@ struct UiInstance {
 inline void chooseFileForPage(UiInstance* ui, const BridgeMessage& m) {
   void* parent = ui->webview.nativeWindow();
   ++ui->dialogsOpen;
-  const std::string path = FileDialog::byMode(m.mode, parent);
+  const std::string path = m.path.empty() ? FileDialog::byMode(m.mode, parent) : m.path;
   --ui->dialogsOpen;
   if (ui->cleanedUp) {
     // The host closed the interface while the dialog was up: there is no

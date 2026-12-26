@@ -40,6 +40,7 @@ BOOL class_respondsToSelector(Class cls, SEL sel);
 // replaces, read from the superclass: key-value observing builds its setter
 // interception from it (auv3_wrapper.h's addOverride).
 Method class_getInstanceMethod(Class cls, SEL name);
+IMP method_getImplementation(Method m);
 const char* method_getTypeEncoding(Method m);
 // A protocol the frameworks declare but may not have registered with the
 // runtime yet: built and registered here (AUAudioUnitFactory).

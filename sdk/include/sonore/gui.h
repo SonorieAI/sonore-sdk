@@ -773,6 +773,19 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   js += "  chooseFile:function(purpose,mode){post({type:'file',"
         "purpose:String(purpose||'file'),mode:String(mode||'open')});},\n";
   js += "  onFile:function(cb){if(typeof cb==='function')fileCbs.push(cb);},\n";
+  // The files of a drop, to the DSP. The page has the drop event and, in it,
+  // files without their paths: what is in them is a page's to read, where they
+  // are is not. So the page only says which file is for what, and the native
+  // side, which saw the same drop, adds the path. WebView2 is handed the file
+  // itself and can ask it.
+  js += "  loadDropped:function(e,purpose){var f=e&&e.dataTransfer&&e.dataTransfer.files;"
+        "if(!f||!f.length)return 0;e.preventDefault();"
+        "var p=Array.isArray(purpose)?purpose:[purpose],n=Math.min(f.length,p.length);"
+        "var w=window.chrome&&window.chrome.webview;"
+        "for(var i=0;i<n;i++){var m={type:'dropped',purpose:String(p[i]||'file'),index:i};"
+        "if(w&&w.postMessageWithAdditionalObjects)"
+        "w.postMessageWithAdditionalObjects(JSON.stringify(m),[f[i]]);else post(m);}"
+        "return n;},\n";
   // A control the bridge cannot name is index -1, which every wrapper refuses:
   // no menu. It was 0, so a misspelt label opened the menu of the FIRST
   // parameter, and MIDI learn or "clear automation" landed on a control the
@@ -1328,7 +1341,11 @@ struct BridgeMessage {
     NoteOff,      ///< release `note`
     LoadPreset,   ///< load factory preset `index`, 0-based
     ContextMenu,  ///< the host's menu for parameter `index`, at `x`, `y` (0, 0 when not sent)
-    ChooseFile,   ///< show a file dialog for `purpose`, in `mode`
+    ChooseFile,   ///< a file for `purpose`: `path` when it is known, else a dialog in `mode`
+    /** The page wants file `index` of the last drop, for `purpose`. A webview
+     *  backend answers it itself, by passing on a ChooseFile with the path
+     *  (takeDropped); a wrapper never sees one. */
+    Dropped,
     CaptureKeys,  ///< `value` 1 to keep the keyboard for the page, 0 to give it back
     SelectDevice, ///< use device `deviceName` or `index` (-1 when not sent) of `backend`
     ListDevices,  ///< the page asks, once, for the audio device lists
@@ -1355,6 +1372,10 @@ struct BridgeMessage {
   /** "open", "save" or "folder". Anything else is treated as "open", because
    *  a typo should show a file browser rather than nothing. */
   std::string mode;
+  /** The file, when there is nothing to ask the user: it was dropped on the
+   *  page. Only the native side writes it. A page cannot, and what a page
+   *  sends by this name is not read. */
+  std::string path;
   /** Which audio backend a device belongs to: "system" or "asio". Its own
    *  field rather than a reused one -- `purpose` and `mode` mean something to
    *  the file dialog, and a struct where a field means two things depending on
@@ -1371,6 +1392,17 @@ struct BridgeMessage {
    *  and set this only for the log. */
   std::string deviceName;
 };
+
+/** A Dropped message with the path of the file it asked for, made the message
+ *  every wrapper already answers. False, and nothing to pass on, when there is
+ *  no such file: something else was dropped, or nothing was. */
+inline bool takeDropped(BridgeMessage& msg, std::string path) {
+  if (path.empty()) return false;
+  msg.kind = BridgeMessage::Kind::ChooseFile;
+  msg.mode = "open";
+  msg.path = std::move(path);
+  return true;
+}
 
 namespace bridgedetail {
 /**
@@ -1599,6 +1631,10 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
     if (!jsonString(json, "purpose", &msg.purpose)) return msg;
     jsonString(json, "mode", &msg.mode);
     msg.kind = BridgeMessage::Kind::ChooseFile;
+  } else if (type == "dropped") {
+    if (!jsonString(json, "purpose", &msg.purpose) || !jsonField(json, "index", &d)) return msg;
+    msg.index = jsonInt(d);
+    msg.kind = BridgeMessage::Kind::Dropped;
   } else if (type == "menu") {
     if (!jsonField(json, "index", &d)) return msg;
     msg.index = jsonInt(d);

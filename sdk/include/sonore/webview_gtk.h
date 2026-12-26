@@ -36,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 #include <type_traits>
 
 #include "gtk_start.h"
@@ -68,6 +69,9 @@ struct Api {
   int (*gdk_event_get_keycode)(const void*, unsigned short*) = nullptr;
   int (*gdk_event_get_state)(const void*, unsigned*) = nullptr;
   unsigned (*gdk_event_get_time)(const void*) = nullptr;
+  char** (*gtk_selection_data_get_uris)(const void*) = nullptr;
+  char* (*g_filename_from_uri)(const char*, char**, void**) = nullptr;
+  void (*g_strfreev)(char**) = nullptr;
   void (*gdk_error_trap_push)() = nullptr;
   void (*gdk_error_trap_pop_ignored)() = nullptr;
   GtkWidgetPtr (*gtk_plug_new)(unsigned long) = nullptr;
@@ -240,6 +244,9 @@ inline Api& api() {
     bindOptional(gtk, "gdk_event_get_keycode", &api.gdk_event_get_keycode);
     bindOptional(gtk, "gdk_event_get_state", &api.gdk_event_get_state);
     bindOptional(gtk, "gdk_event_get_time", &api.gdk_event_get_time);
+    bindOptional(gtk, "gtk_selection_data_get_uris", &api.gtk_selection_data_get_uris);
+    bindOptional(gtk, "g_filename_from_uri", &api.g_filename_from_uri);
+    bindOptional(gtk, "g_strfreev", &api.g_strfreev);
     bindOptional(gtk, "gdk_error_trap_push", &api.gdk_error_trap_push);
     bindOptional(gtk, "gdk_error_trap_pop_ignored", &api.gdk_error_trap_pop_ignored);
     bindOptional(gtk, "XMapWindow", &api.XMapWindow);
@@ -623,6 +630,12 @@ private:
                               this, nullptr, 0);
     }
 
+    // The paths of files dragged over the page, which gets the files without
+    // them (sonore.loadDropped). Before WebKit's own handler of the signal.
+    if (a.gtk_selection_data_get_uris && a.g_filename_from_uri && a.g_strfreev)
+      a.g_signal_connect_data(webview_, "drag-data-received", (void (*)()) &WebViewHost::onDragData,
+                              this, nullptr, 0);
+
     a.gtk_container_add(plug_, webview_);
     askForSize();
     applyZoom();
@@ -944,6 +957,23 @@ private:
     if (trapped) a.gdk_error_trap_pop_ignored();
   }
 
+  /** What a drag over the page carries, in one of its types. WebKit asks for
+   *  them as the drag comes in, so the paths are here before the drop is; each
+   *  can be asked for once. */
+  static void onDragData(GtkWidgetPtr, void* /*context*/, int, int, void* data, unsigned, unsigned, void* self) {
+    Api& a = api();
+    char** uris = a.gtk_selection_data_get_uris(data);
+    if (!uris) return; // another of its types
+    std::vector<std::string> files;
+    for (char** u = uris; *u; ++u) {
+      char* path = a.g_filename_from_uri(*u, nullptr, nullptr);
+      files.push_back(path ? path : "");
+      if (path) a.g_free(path);
+    }
+    a.g_strfreev(uris);
+    static_cast<WebViewHost*>(self)->dropped_ = std::move(files);
+  }
+
   /** A key the page had and did not use. */
   static int onKeyUnused(GtkWidgetPtr, void* event, void* self) {
     auto* host = static_cast<WebViewHost*>(self);
@@ -991,8 +1021,14 @@ private:
     if (!value) return;
     char* text = a.jsc_value_to_string(value);
     if (!text) return;
-    const BridgeMessage msg = parseBridgeMessage(std::string(text));
+    BridgeMessage msg = parseBridgeMessage(std::string(text));
     if (a.g_free) a.g_free(text);
+    if (msg.kind == BridgeMessage::Kind::Dropped) {
+      std::string path;
+      auto& files = host->dropped_;
+      if (msg.index >= 0 && (size_t) msg.index < files.size()) path.swap(files[(size_t) msg.index]);
+      if (!takeDropped(msg, std::move(path))) return;
+    }
     host->holds_.deliver(host->onMessage, msg);
   }
 
@@ -1003,6 +1039,7 @@ private:
   GtkWidgetPtr plug_ = nullptr;
   GtkWidgetPtr webview_ = nullptr;
   GObjectPtr manager_ = nullptr;
+  std::vector<std::string> dropped_; // the last drag's paths, as the page numbers them
   unsigned long host_ = 0;     // the window the host gave us
   bool keysDown_[256] = {};    // the keys the host has been told are down
   unsigned sentCode_ = 0, sentTime_ = 0; // the last press it was told of

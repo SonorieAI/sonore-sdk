@@ -5021,7 +5021,7 @@ inline bool showHostContextMenu(Instance* inst, int paramIndex, int x, int y) {
 inline void chooseFileForPage(Instance* inst, const BridgeMessage& msg) {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
   void* parent = inst->webview.nativeWindow();
-  const std::string path = FileDialog::byMode(msg.mode, parent);
+  const std::string path = msg.path.empty() ? FileDialog::byMode(msg.mode, parent) : msg.path;
 
   sendFile(inst->dsp, msg.purpose.c_str(), path.c_str());
   inst->uiStateDirty = true; // the DSP may have taken a file

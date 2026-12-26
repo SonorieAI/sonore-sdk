@@ -231,6 +231,68 @@ static std::string page(const std::string& onReady, const std::string& padding =
          "});</script></body></html>";
 }
 
+// The view inside the host, for the one test that has to act as the browser's
+// user: what an explicit instantiation names is not subject to access.
+ICoreWebView2* viewOf(win32::WebViewHost& host);
+template <ICoreWebView2* win32::WebViewHost::*Member>
+struct ViewOf {
+  friend ICoreWebView2* viewOf(win32::WebViewHost& host) { return host.*Member; }
+};
+template struct ViewOf<&win32::WebViewHost::webview_>;
+
+/** Files dropped on a page, by the browser's own debugging protocol: a File
+ *  in the page like one from the Explorer's. */
+static void testDroppedFiles() {
+  wchar_t folder[MAX_PATH] = L"";
+  GetTempPathW(MAX_PATH, folder);
+  std::wstring paths[2] = {std::wstring(folder) + L"sonore d\u00e9p\u00f4t 1.wav",
+                           std::wstring(folder) + L"sonore d\u00e9p\u00f4t 2.wav"};
+  std::wstring files;
+  for (const std::wstring& p : paths) {
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    std::wstring json;
+    for (wchar_t c : p) json += c == L'\\' ? std::wstring(L"\\\\") : std::wstring(1, c);
+    files += (files.empty() ? L"\"" : L",\"") + json + L"\"";
+  }
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview drop test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  std::vector<BridgeMessage> chosen;
+  double asked = -1.0;
+  bool ready = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::Ready) ready = true;
+    if (m.kind == BridgeMessage::Kind::ChooseFile) chosen.push_back(m);
+    if (m.kind == BridgeMessage::Kind::Set) asked = m.value;
+  };
+  const std::string html = page(
+      "addEventListener('dragover',function(e){e.preventDefault()});"
+      "addEventListener('drop',function(e){sonore.set(0,sonore.loadDropped(e,['kick','snare','hat'])/10);"
+      "sonore.loadDropped({preventDefault:function(){},dataTransfer:{files:[new File(['x'],'made.wav')]}},'made')});");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    for (int i = 0; i < kPatience / 20 && !ready; ++i) pump(20);
+    pump(200);
+    for (const wchar_t* type : {L"dragEnter", L"dragOver", L"drop"}) {
+      const std::wstring call = std::wstring(L"{\"type\":\"") + type +
+                                L"\",\"x\":50,\"y\":50,\"data\":{\"items\":[],\"files\":[" + files +
+                                L"],\"dragOperationsMask\":1}}";
+      if (ICoreWebView2* view = viewOf(host))
+        view->CallDevToolsProtocolMethod(L"Input.dispatchDragEvent", call.c_str(), nullptr);
+      pump(100);
+    }
+    for (int i = 0; i < 500 && chosen.size() < 2; ++i) pump(20);
+    pump(300);
+  }
+  check(asked > 0.19 && asked < 0.21, "two files dropped for three purposes are two files");
+  check(chosen.size() == 2 && chosen[0].purpose == "kick" && chosen[0].path == win32::narrow(paths[0].c_str()) &&
+            chosen[1].purpose == "snare" && chosen[1].path == win32::narrow(paths[1].c_str()),
+        "each reaches the plugin with its path, and one the page made up does not");
+  host.destroy();
+  DestroyWindow(parent);
+  for (const std::wstring& p : paths) DeleteFileW(p.c_str());
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a web editor's page ──\n");
@@ -243,6 +305,8 @@ int main() {
     return 0;
   }
   check(probe.saw(0.5), "a page comes up and talks through the bridge");
+
+  testDroppedFiles();
 
   // A page that tries to leave. Cancelled, it is still there 1.5 s later to
   // say so; followed, its document would have been replaced by the error page
