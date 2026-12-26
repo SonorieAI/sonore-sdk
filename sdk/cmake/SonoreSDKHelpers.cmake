@@ -202,12 +202,15 @@ function(sonore_add_vst3 TARGET)
     endif()
     set(_bundle "$<TARGET_FILE_DIR:${TARGET}>/${TARGET}.vst3.bundle/Contents/${_arch}")
     set(_scanned "$<TARGET_FILE_DIR:${TARGET}>/vst3/${TARGET}.vst3/Contents/${_arch}")
+    # VERBATIM, here and on every command below: without it a path reaches the
+    # shell as it is, and a project in "Plugins (2026)", "it's mine" or "R&D"
+    # did not build.
     add_custom_command(TARGET ${TARGET} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory "${_bundle}"
       COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TARGET}>" "${_bundle}/${TARGET}.vst3"
       COMMAND ${CMAKE_COMMAND} -E make_directory "${_scanned}"
       COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TARGET}>" "${_scanned}/${_inner}"
-      COMMENT "Assembling the ${TARGET} VST3 bundle")
+      COMMENT "Assembling the ${TARGET} VST3 bundle" VERBATIM)
   endif()
 endfunction()
 
@@ -290,7 +293,7 @@ function(_sonore_adhoc_sign TARGET)
   add_custom_command(TARGET ${TARGET} POST_BUILD
     COMMAND "${SONORE_CODESIGN}" --force --sign - --timestamp=none
             "$<TARGET_BUNDLE_DIR:${TARGET}>"
-    COMMENT "Ad-hoc signing the ${TARGET} bundle")
+    COMMENT "Ad-hoc signing the ${TARGET} bundle" VERBATIM)
 endfunction()
 
 # major.minor.patch as the registrar has it: a byte each for the last two. A
@@ -690,7 +693,7 @@ function(_sonore_ios_app TARGET)
   if(SONORE_CODESIGN)
     add_custom_command(TARGET ${TARGET} POST_BUILD
       COMMAND "${SONORE_CODESIGN}" --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:${TARGET}>"
-      COMMENT "Ad-hoc signing ${TARGET}.app")
+      COMMENT "Ad-hoc signing ${TARGET}.app" VERBATIM)
   endif()
 endfunction()
 
@@ -811,7 +814,7 @@ function(sonore_add_lv2 TARGET)
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_bundle}"
     COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TARGET}>"
             "${_bundle}/$<TARGET_FILE_NAME:${TARGET}>"
-    COMMENT "Assembling the ${TARGET}.lv2 bundle")
+    COMMENT "Assembling the ${TARGET}.lv2 bundle" VERBATIM)
   # The generator writes into the folder it is run IN, named ".", and is never
   # handed the folder's path. On Windows a program's argv arrives in the ANSI
   # code page, so a project under C:\Users\José reached the generator as
@@ -823,7 +826,7 @@ function(sonore_add_lv2 TARGET)
   add_custom_command(TARGET ${TARGET} POST_BUILD
     COMMAND ${TARGET}_ttlgen . "$<TARGET_FILE_NAME:${TARGET}>"
     WORKING_DIRECTORY "${_bundle}"
-    COMMENT "Writing the ${TARGET}.lv2 metadata")
+    COMMENT "Writing the ${TARGET}.lv2 metadata" VERBATIM)
   add_dependencies(${TARGET} ${TARGET}_ttlgen)
 endfunction()
 
@@ -1144,7 +1147,7 @@ function(sonore_add_aax TARGET)
       MACOSX_BUNDLE_INFO_PLIST "${SONORE_AAX_SDK_ROOT}/cmake/Info.plist.in")
     add_custom_command(TARGET ${TARGET} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E echo_append "TDMwPTul" > "$<TARGET_BUNDLE_DIR:${TARGET}>/Contents/PkgInfo"
-      COMMENT "Writing the ${TARGET} AAX PkgInfo")
+      COMMENT "Writing the ${TARGET} AAX PkgInfo" VERBATIM)
     _sonore_plugin_exports(${TARGET} clap_entry ACFRegisterPlugin ACFRegisterComponent
       ACFGetClassFactory ACFCanUnloadNow ACFStartup ACFShutdown ACFGetSDKVersion)
     _sonore_adhoc_sign(${TARGET})
@@ -1158,7 +1161,7 @@ function(sonore_add_aax TARGET)
       COMMAND ${CMAKE_COMMAND} -E make_directory "${_bundle}/Contents/Resources"
       COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TARGET}>"
               "${_bundle}/Contents/x64/${TARGET}.aaxplugin"
-      COMMENT "Assembling the ${TARGET} AAX bundle")
+      COMMENT "Assembling the ${TARGET} AAX bundle" VERBATIM)
   endif()
 endfunction()
 
@@ -1359,7 +1362,7 @@ function(sonore_add_auv3 TARGET)
     add_custom_command(TARGET ${TARGET} POST_BUILD
       COMMAND "${SONORE_CODESIGN}" --force --sign - --timestamp=none
               --entitlements "${SONORE_SDK_DIR}/cmake/AUv3.entitlements" "$<TARGET_BUNDLE_DIR:${TARGET}>"
-      COMMENT "Ad-hoc signing the ${TARGET} extension")
+      COMMENT "Ad-hoc signing the ${TARGET} extension" VERBATIM)
   else()
     message(STATUS "Sonore: no codesign on this machine (cross build) -- ${TARGET} is left for the builder to sign")
   endif()
@@ -1367,11 +1370,11 @@ function(sonore_add_auv3 TARGET)
     COMMAND ${CMAKE_COMMAND} -E remove_directory "${_plugins}/${TARGET}.appex"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_plugins}"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "$<TARGET_BUNDLE_DIR:${TARGET}>" "${_plugins}/${TARGET}.appex"
-    COMMENT "Embedding ${TARGET}.appex in ${_container}")
+    COMMENT "Embedding ${TARGET}.appex in ${_container}" VERBATIM)
   if(SONORE_CODESIGN)
     add_custom_command(TARGET ${_container} POST_BUILD
       COMMAND "${SONORE_CODESIGN}" --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:${_container}>"
-      COMMENT "Ad-hoc signing ${_container} around its extension")
+      COMMENT "Ad-hoc signing ${_container} around its extension" VERBATIM)
   endif()
 endfunction()
 
