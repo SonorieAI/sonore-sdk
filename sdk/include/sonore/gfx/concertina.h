@@ -76,8 +76,10 @@ public:
     sections_.push_back(std::move(section));
     if (content) addChild(content);
     const int index = (int) sections_.size() - 1;
-    if (open) enforceLimit(index, false, 0.0);
+    std::vector<int> closed;
+    if (open) closed = enforceLimit(index, false, 0.0);
     resized();
+    tellClosed(closed);
     return index;
   }
 
@@ -113,34 +115,39 @@ public:
    */
   void setMaximumOpen(int count) {
     maximumOpen_ = count < 0 ? 0 : count;
-    enforceLimit(-1, false, 0.0);
+    const std::vector<int> closed = enforceLimit(-1, false, 0.0);
     resized();
     repaint();
+    tellClosed(closed);
   }
 
   /**
    * Open or close section `index`; ignored out of range or when it is already
    * so. Animated over kOpenSeconds from `now` -- the clock tick() is given --
    * unless `animated` is false. Opening past setMaximumOpen closes the least
-   * recently opened. onSectionToggled is called either way.
+   * recently opened. onSectionToggled is called either way, once everything is
+   * where it goes: first for the one that was closed to make room.
    */
   void setSectionOpen(int index, bool open, bool animated = true, double now = 0.0) {
     if (index < 0 || index >= (int) sections_.size()) return;
     Section& section = sections_[(size_t) index];
     if (section.open == open) return;
     section.open = open;
+    std::vector<int> closed;
     if (open) {
       section.openedAt = ++openCounter_;
-      enforceLimit(index, animated, now);
+      closed = enforceLimit(index, animated, now);
     }
     applyHeight(index, animated, now);
     resized();
-    if (onSectionToggled) onSectionToggled(index, open);
+    if (!tellClosed(closed)) return;
+    const auto told = onSectionToggled;
+    if (told) told(index, open);
   }
 
   /** A section opened or closed -- by a click, a key, setSectionOpen, or the
    *  open limit closing the least recently opened -- with its 0-based index and
-   *  its new state. */
+   *  its new state. It may change the panel or delete it. */
   std::function<void(int index, bool open)> onSectionToggled;
 
   /** Drive the transitions. Called from the editor's clock; returns whether
@@ -318,9 +325,11 @@ private:
   }
 
   /** Close the least recently opened until the limit is met. `keep` is the one
-   *  just opened, which must survive. */
-  void enforceLimit(int keep, bool animated, double now) {
-    if (maximumOpen_ <= 0) return;
+   *  just opened, which must survive. Answers with those it closed, for
+   *  tellClosed() when the caller has finished with the panel. */
+  std::vector<int> enforceLimit(int keep, bool animated, double now) {
+    std::vector<int> closed;
+    if (maximumOpen_ <= 0) return closed;
     for (;;) {
       int openCount = 0, oldest = -1;
       long oldestAt = 0;
@@ -333,11 +342,22 @@ private:
           oldestAt = sections_[i].openedAt;
         }
       }
-      if (openCount <= maximumOpen_ || oldest < 0) return;
+      if (openCount <= maximumOpen_ || oldest < 0) return closed;
       sections_[(size_t) oldest].open = false;
       applyHeight(oldest, animated, now);
-      if (onSectionToggled) onSectionToggled(oldest, false);
+      closed.push_back(oldest);
     }
+  }
+
+  /** False when the panel was deleted on being told. */
+  bool tellClosed(const std::vector<int>& closed) {
+    detail::DeletionWatch here(this);
+    for (const int index : closed) {
+      const auto told = onSectionToggled;
+      if (told) told(index, false);
+      if (here.deleted) return false;
+    }
+    return true;
   }
 
   int headerAt(float y) const {

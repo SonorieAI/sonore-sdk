@@ -537,6 +537,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `ConcertinaPanel`: `onSectionToggled` may delete the panel. When opening one section closed another to make room, the owner was told halfway through, and a panel deleted there was still used. It is told once the panel is laid out now.
 - `FileBasedDocument` may be deleted while its message that a file could not be opened or saved is up. Closing the window at that moment left a failed save writing to freed memory.
 - A `ComponentMovementWatcher` may be deleted by any of its own three callbacks, and a `SplashScreen` by its `onDismissed`. Both were used after that, the splash deleted twice.
 - iOS: a block longer than the output was made for is silence, not whatever the buffer held.

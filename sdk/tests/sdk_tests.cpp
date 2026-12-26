@@ -31093,6 +31093,40 @@ static void testGfxConcertina() {
                   (int) panel.isSectionOpen(0), (int) panel.isSectionOpen(1),
                   (int) panel.isSectionOpen(2));
     check(panel.isSectionOpen(0) && !panel.isSectionOpen(2), msg);
+
+    std::string heard;
+    panel.onSectionToggled = [&](int index, bool open) {
+      heard += std::to_string(index) + (open ? "+" : "-");
+      if (index == 0 && b.bounds().h != 40.0f) heard += "early ";
+    };
+    panel.setSectionOpen(1, true, /*animated=*/false);
+    std::snprintf(msg, sizeof(msg), "both are told of, once the panel is laid out: %s", heard.c_str());
+    check(heard == "0-1+", msg);
+    Component d;
+    heard.clear();
+    panel.addSection("D", &d, 40.0f, /*open=*/true);
+    check(heard == "1-", "and one closed by adding an open one is told of too");
+  }
+
+  // The owner puts another panel in its place on being told.
+  for (const bool byLimit : {false, true}) {
+    auto panel = std::make_unique<ConcertinaPanel>();
+    panel->setBounds({0.0f, 0.0f, 200.0f, 400.0f});
+    Component a, b;
+    panel->addSection("A", &a, 40.0f, /*open=*/true);
+    panel->addSection("B", &b, 40.0f, /*open=*/byLimit);
+    int told = 0;
+    panel->onSectionToggled = [&](int, bool) {
+      ++told;
+      panel.reset();
+    };
+    if (byLimit) panel->setMaximumOpen(1);
+    else {
+      panel->setMaximumOpen(1);
+      panel->setSectionOpen(1, true, /*animated=*/false);
+    }
+    check(told == 1 && !panel, byLimit ? "a panel may be deleted by the limit's own news"
+                                       : "and by the first of two");
   }
 
   // -- Adding a section MID-TRANSITION --
