@@ -530,6 +530,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- The host asks a CLAP plugin for the width `prepare()` is given, with `clap.configurable-audio-ports` or from the plugin's `clap.audio-ports-config` menu, as it did of a VST3 or an Audio Unit. A 5.1 plugin ran in stereo for a 5.1 caller, and one that can be mono ran in stereo on a mono track. A plugin with no such layout keeps its own, as before.
 - A `.vstpreset` whose list names one chunk again and again is read as fast as any other: the chunk was copied at each mention, seven seconds for a 2 MB file and four times that for each doubling. One refused part of the way leaves nothing in the result.
 - An LV2 bundle that describes many plugins in one file is scanned without reading that file again for each: 300 plugins took seven seconds.
 - `writePresetFile()`, and saving through `UserPresetStore`, refuse a state that is no Sonore plugin's. It was written, over a preset that loaded too, and then never listed or opened.

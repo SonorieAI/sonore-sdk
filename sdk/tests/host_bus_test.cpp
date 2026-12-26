@@ -19,6 +19,7 @@
 // to start is not processed -- its blocks are left as they came in -- and is
 // asked again on the next one.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -180,6 +181,41 @@ static void testGrows(const std::vector<sonore::host::PluginDescription>& found)
   check(plugin && plugin->loadState(&state, 1) && logged.messages == 2, "...until it says it shows none");
 }
 
+/** The caller's width, asked of a plugin that has more than one: nothing was,
+ *  and a 5.1 plugin ran in stereo for a 5.1 caller. */
+static void testWidths(const std::vector<sonore::host::PluginDescription>& found) {
+  char line[240];
+  for (const char* id : {"com.sonorie.test.bus.asks", "com.sonorie.test.bus.menu"}) {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == id) d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    check(plugin != nullptr, id);
+    if (!plugin) continue;
+    // Four channels it has no layout for: it stays as it is.
+    const struct { uint32_t caller, plugin; } steps[] = {{2, 2}, {6, 6}, {4, 6}, {1, 1}, {4, 1}, {2, 2}};
+    for (const auto& step : steps) {
+      const bool ready = plugin->prepare(48000.0, 64, step.caller);
+      std::vector<std::vector<float>> buffers(step.caller);
+      std::vector<float*> ptrs;
+      for (uint32_t c = 0; c < step.caller; ++c) {
+        buffers[c].assign(64, 0.125f * (float) (c + 1));
+        ptrs.push_back(buffers[c].data());
+      }
+      sonore::AudioBlock<float> io(ptrs.data(), (int) step.caller, 64);
+      plugin->process(io, nullptr);
+      const auto ins = plugin->buses(true), outs = plugin->buses(false);
+      bool own = true; // each channel the plugin has comes back as itself, doubled
+      for (uint32_t c = 0; c < (std::min)(step.caller, step.plugin); ++c)
+        own = own && same(buffers[c][63], 0.25f * (float) (c + 1));
+      std::snprintf(line, sizeof(line), "...prepared for %u channels, it has %u (%zu bus, %g mismatched blocks)",
+                    step.caller, ins.empty() ? 0u : (unsigned) ins[0].channels, ins.size(), plugin->parameterValue(0));
+      check(ready && ins.size() == 1 && outs.size() == 1 && ins[0].channels == step.plugin &&
+                outs[0].channels == step.plugin && own && plugin->parameterValue(0) == 0.0, line);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -188,9 +224,10 @@ int main(int argc, char** argv) {
   }
   std::printf("── CLAP audio ports, as declared: %s ──\n", argv[1]);
   const auto found = sonore::host::describeFile(argv[1]);
-  check(found.size() == 5, "all five fixture plugins are described");
+  check(found.size() == 7, "all seven fixture plugins are described");
 
   char line[240];
+  testWidths(found);
   {
     const Result r = run(found, "com.sonorie.test.bus.sidechain", {0.25f, -0.5f});
     std::snprintf(line, sizeof(line), "a sidechain plugin gets both its input ports and both its "

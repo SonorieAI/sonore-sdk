@@ -954,7 +954,10 @@ public:
   virtual bool isValid() const = 0;
 
   /** [main-thread, audio stopped] Allocate for this rate, the LARGEST block
-   *  process() will be given, and this many channels. */
+   *  process() will be given, and this many channels. A CLAP or VST3 plugin
+   *  is asked for a layout that wide on its main buses, in the channel order
+   *  of rolesFromMask(); one that has none keeps its own, and process() fits
+   *  the caller's channels to it. buses() says which it is. */
   virtual bool prepare(double sampleRate, uint32_t maxBlockSize, uint32_t numChannels = 2) = 0;
   /** [main-thread, audio stopped] The reverse of prepare(); harmless twice. */
   virtual void release() = 0;
@@ -1570,6 +1573,7 @@ public:
     // may have loaded it from another.
     mainThread_.store(std::this_thread::get_id(), std::memory_order_release);
     sayHowItRuns();
+    askForWidth();
     sayWhichPorts();
     activating_ = true;
     const bool activated = plugin_->activate(plugin_, sampleRate_, 1, maxBlock_);
@@ -1788,6 +1792,70 @@ public:
   size_t portOf(bool input, size_t bus) const {
     const size_t main = (size_t) (std::max)(input ? mainIn_ : mainOut_, 0);
     return bus == 0 ? main : (bus <= main ? bus - 1 : bus);
+  }
+
+  /**
+   * [main-thread, not active] Ask for the caller's width on the main ports,
+   * as setBusArrangements() does of a VST3 plugin. CLAP has two ways: a
+   * request the plugin takes or refuses, and a menu of layouts to pick from.
+   * Nothing was asked, so a plugin that does 5.1 ran in stereo for a 5.1
+   * caller, the other four channels a copy of its last one, and a mono track
+   * paid for two channels.
+   */
+  void askForWidth() {
+    if (!portsDeclared_) return; // one port each way, as wide as the caller
+    const bool in = mainIn_ >= 0, out = mainOut_ >= 0;
+    if ((!in || inPortWidth_[(size_t) mainIn_] == channels_) &&
+        (!out || outPortWidth_[(size_t) mainOut_] == channels_))
+      return;
+
+    uint8_t map[8] = {};
+    const uint32_t mapped = rolesFromMask(defaultChannelMask(channels_), map, 8);
+    clap_audio_port_configuration_request_t wanted[2]{};
+    uint32_t n = 0;
+    for (const bool input : {true, false}) {
+      if (!(input ? in : out)) continue;
+      clap_audio_port_configuration_request_t& r = wanted[n++];
+      r.is_input = input;
+      r.port_index = (uint32_t) (input ? mainIn_ : mainOut_);
+      r.channel_count = channels_;
+      r.port_type = channels_ == 1 ? CLAP_PORT_MONO : channels_ == 2 ? CLAP_PORT_STEREO : CLAP_PORT_SURROUND;
+      r.port_details = channels_ > 2 && mapped == channels_ ? map : nullptr;
+    }
+    const auto* ask = static_cast<const clap_plugin_configurable_audio_ports_t*>(
+        plugin_->get_extension(plugin_, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS));
+    if (!ask)
+      ask = static_cast<const clap_plugin_configurable_audio_ports_t*>(
+          plugin_->get_extension(plugin_, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT));
+    bool changed = ask && ask->apply_configuration && ask->apply_configuration(plugin_, wanted, n);
+    if (!changed) changed = pickFromMenu();
+    if (!changed) return;
+    // The plugin need not say that its ports changed: it was us who asked.
+    portsStale_ = true;
+    applyRescan();
+  }
+
+  /** A layout of the caller's width among those the plugin lists, with as many
+   *  ports as it has now: which bus is which is what the caller went by when
+   *  it chose the ones it wants. Not an ambisonic one, whose channels are not
+   *  loudspeakers. */
+  bool pickFromMenu() {
+    const auto* menu = static_cast<const clap_plugin_audio_ports_config_t*>(
+        plugin_->get_extension(plugin_, CLAP_EXT_AUDIO_PORTS_CONFIG));
+    if (!menu || !menu->count || !menu->get || !menu->select) return false;
+    const auto fits = [this](bool has, uint32_t width, const char* type, bool wanted) {
+      return has == wanted && (!wanted || (width == channels_ && !(type && std::strcmp(type, CLAP_PORT_AMBISONIC) == 0)));
+    };
+    const uint32_t n = detail::heldCount(menu->count(plugin_), 1024);
+    for (uint32_t i = 0; i < n; ++i) {
+      clap_audio_ports_config_t c{};
+      if (!menu->get(plugin_, i, &c)) continue;
+      if (c.input_port_count == inPortWidth_.size() && c.output_port_count == outPortWidth_.size() &&
+          fits(c.has_main_input, c.main_input_channel_count, c.main_input_port_type, mainIn_ >= 0) &&
+          fits(c.has_main_output, c.main_output_channel_count, c.main_output_port_type, mainOut_ >= 0))
+        return menu->select(plugin_, c.id);
+    }
+    return false;
   }
 
   /** [main-thread, not active] Which ports are in use, to a plugin that wants

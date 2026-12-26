@@ -254,6 +254,32 @@ int main(int argc, char** argv) {
       std::printf("       LV2 showcase Shape: %s\n", seen.c_str());
       check(same, "…and a named step reads as its name, as the CLAP build calls it, on a stepped control");
     }
+    // One plugin, two formats, one width for each a caller asks for.
+    {
+      int pairs = 0, asWide = 0;
+      std::string differs;
+      for (const auto& d : found) {
+        if (d.format != "CLAP") continue;
+        const auto* other = byName("VST3", d.name.c_str());
+        if (!other) continue;
+        auto c = sonore::host::loadPlugin(d);
+        auto v = sonore::host::loadPlugin(*other);
+        if (!c || !v) continue;
+        for (const uint32_t width : {6u, 1u, 2u}) {
+          if (!c->prepare(48000.0, 64, width) || !v->prepare(48000.0, 64, width)) continue;
+          const auto a = c->buses(false), b = v->buses(false);
+          if (a.empty() || b.empty()) continue;
+          ++pairs;
+          if (a[0].channels == width) ++asWide;
+          if (a[0].channels != b[0].channels)
+            differs += " " + d.name + " asked for " + std::to_string(width) + ": " + std::to_string(a[0].channels) +
+                       " and " + std::to_string(b[0].channels) + ";";
+        }
+      }
+      std::printf("       %d layouts asked for, %d given%s\n", pairs, asWide, differs.c_str());
+      check(pairs > 0 && asWide > 0 && differs.empty(),
+            "asked for 5.1, mono and stereo, a plugin's CLAP and VST3 builds have the same width");
+    }
     // One plugin, two formats, one face: its groups and what its values read
     // as. VST3 has both elsewhere, in units and beside the text.
     int alike = 0, grouped = 0;

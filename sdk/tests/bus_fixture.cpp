@@ -30,6 +30,11 @@
 //               "Trim", which it can be set: a state with a sidechain in it.
 //               Active, it asks for a restart and changes in deactivate(), as
 //               CLAP tells it to. It logs that it did.
+//   asks        stereo each way until the host asks for mono or 5.1 with
+//               configurable-audio-ports, 5.1 only in the usual channel order
+//   menu        the same from audio-ports-config: a menu that lists, ahead of
+//               the plain mono and 5.1, a mono with a sidechain and an
+//               ambisonic layout as wide as quad, which it has not got
 
 #include <clap/clap.h>
 
@@ -92,8 +97,28 @@ const Variant kVariants[] = {
      1,
      {{"Main", 2, true}, {}},
      1},
+    {{CLAP_VERSION_INIT, "com.sonorie.test.bus.asks", "Sonore Bus Fixture (asks)", "Sonorie",
+      "https://sonorie.com", "", "", "1.0.0", "Stereo until it is asked for mono or 5.1.", kFeatures},
+     {{"Main", 2, true}, {}},
+     1,
+     {{"Main", 2, true}, {}},
+     1},
+    {{CLAP_VERSION_INIT, "com.sonorie.test.bus.menu", "Sonore Bus Fixture (menu)", "Sonorie",
+      "https://sonorie.com", "", "", "1.0.0", "Stereo until another layout is picked.", kFeatures},
+     {{"Main", 2, true}, {}},
+     1,
+     {{"Main", 2, true}, {}},
+     1},
 };
-/** What the last of them turns into. */
+/** What "asks" and "menu" can be. */
+const Variant kWidths[] = {
+    {{}, {{"Main", 1, true}, {"Sidechain", 1, false}}, 2, {{"Main", 1, true}, {}}, 1},
+    {{}, {{"Main", 4, true}, {}}, 1, {{"Main", 4, true}, {}}, 1},
+    {{}, {{"Main", 2, true}, {}}, 1, {{"Main", 2, true}, {}}, 1},
+    {{}, {{"Main", 1, true}, {}}, 1, {{"Main", 1, true}, {}}, 1},
+    {{}, {{"Main", 6, true}, {}}, 1, {{"Main", 6, true}, {}}, 1},
+};
+/** What "grows" turns into. */
 const Variant kGrown = {{CLAP_VERSION_INIT, "com.sonorie.test.bus.grows", "Sonore Bus Fixture (grows)",
                          "Sonorie", "https://sonorie.com", "", "", "1.0.0", "", kFeatures},
                         {{"Main", 2, true}, {"Sidechain", 1, false}},
@@ -137,6 +162,57 @@ bool portsGet(const clap_plugin_t* p, uint32_t index, bool isInput, clap_audio_p
   return true;
 }
 const clap_plugin_audio_ports_t kPorts = {portsCount, portsGet};
+
+/** The plain layout this request is for, or null. */
+const Variant* asked(const clap_audio_port_configuration_request_t* requests, uint32_t count) {
+  if (count != 2 || requests[0].is_input == requests[1].is_input) return nullptr;
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto& r = requests[i];
+    if (r.port_index != 0 || r.channel_count != requests[0].channel_count || !r.port_type) return nullptr;
+    const char* type = r.channel_count == 1 ? CLAP_PORT_MONO : r.channel_count == 2 ? CLAP_PORT_STEREO
+                                                                                    : CLAP_PORT_SURROUND;
+    if (std::strcmp(r.port_type, type) != 0) return nullptr;
+    const uint8_t usual[6] = {CLAP_SURROUND_FL, CLAP_SURROUND_FR, CLAP_SURROUND_FC,
+                              CLAP_SURROUND_LFE, CLAP_SURROUND_BL, CLAP_SURROUND_BR};
+    if (r.channel_count == 6 && (!r.port_details || std::memcmp(r.port_details, usual, 6) != 0)) return nullptr;
+  }
+  for (size_t i = 2; i < 5; ++i)
+    if (kWidths[i].inputs[0].channels == requests[0].channel_count) return &kWidths[i];
+  return nullptr;
+}
+bool canApply(const clap_plugin_t*, const clap_audio_port_configuration_request_t* requests, uint32_t count) {
+  return asked(requests, count) != nullptr;
+}
+bool isActive(const clap_plugin_t* p);
+bool apply(const clap_plugin_t* p, const clap_audio_port_configuration_request_t* requests, uint32_t count) {
+  const Variant* to = asked(requests, count);
+  if (!to || isActive(p)) return false;
+  self(p)->variant = to;
+  return true;
+}
+const clap_plugin_configurable_audio_ports_t kConfigurable = {canApply, apply};
+
+uint32_t menuCount(const clap_plugin_t*) { return 5; }
+bool menuGet(const clap_plugin_t*, uint32_t index, clap_audio_ports_config_t* config) {
+  if (index >= 5) return false;
+  const Variant& v = kWidths[index];
+  std::memset(config, 0, sizeof(*config));
+  config->id = 40 + index;
+  config->input_port_count = v.inputCount;
+  config->output_port_count = v.outputCount;
+  config->has_main_input = config->has_main_output = true;
+  config->main_input_channel_count = v.inputs[0].channels;
+  config->main_output_channel_count = v.outputs[0].channels;
+  config->main_input_port_type = config->main_output_port_type = index == 1 ? CLAP_PORT_AMBISONIC : nullptr;
+  return true;
+}
+bool menuSelect(const clap_plugin_t* p, clap_id id) {
+  if (id < 40 || id >= 45 || isActive(p)) return false;
+  self(p)->variant = &kWidths[id - 40];
+  return true;
+}
+const clap_plugin_audio_ports_config_t kMenu = {menuCount, menuGet, menuSelect};
+bool isActive(const clap_plugin_t* p) { return self(p)->active; }
 
 const char* const kParamNames[] = {"Violations", "Wrong thread", "Resets", "Trim"};
 uint32_t paramsCount(const clap_plugin_t* p) { return self(p)->variant == &kGrown ? 4 : 3; }
@@ -282,6 +358,9 @@ const void* pluginGetExtension(const clap_plugin_t* p, const char* id) {
     if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &kState;
     if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &kNotes;
   }
+  const char* which = self(p)->plugin.desc->id;
+  if (std::strcmp(id, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS) == 0 && std::strstr(which, ".asks")) return &kConfigurable;
+  if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS_CONFIG) == 0 && std::strstr(which, ".menu")) return &kMenu;
   if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &kPorts;
   if (std::strcmp(id, CLAP_EXT_PARAMS) == 0) return &kParams;
   return nullptr;
