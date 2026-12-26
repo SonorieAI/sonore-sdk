@@ -258,12 +258,16 @@ inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruc
   clapwrap::clampEditorSize(&width, &height);
 
   // A plain NSView to host the webview, which the AU host then owns.
+  // Autoreleased, as AUCocoaUIView.h has it: a host retains the view it gets
+  // and releases that. Given away with a count of its own, every one outlived
+  // the window it was shown in.
   id container = cocoa::msg<id>(cocoa::cls("NSView"), sel_registerName("alloc"));
   const cocoa::CGRectStruct frame{{0.0, 0.0}, {(double) width, (double) height}};
   using InitFrame = id (*)(id, SEL, cocoa::CGRectStruct);
   container = reinterpret_cast<InitFrame>(objc_msgSend)(
       container, sel_registerName("initWithFrame:"), frame);
   if (!container) return nullptr;
+  cocoa::msg<id>(container, sel_registerName("autorelease"));
 
   clapwrap::editorOpening();
   unit->shared.uiEchoValid = false;

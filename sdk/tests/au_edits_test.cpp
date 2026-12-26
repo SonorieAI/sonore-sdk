@@ -208,8 +208,30 @@ int main() {
       check(sizeIs(view, 400, 300), "...and not once the editor has left that view");
     }
     unit->shared.nativeEditor.close();
-    if (view) cocoa::msg<void>(view, sel_registerName("release"));
     cocoa::msg<void>(pool, sel_registerName("drain"));
+
+    // A host's whole use of a view: retained, shown, let go. Nothing but the
+    // host may have it after that.
+    int left = 0;
+    for (int i = 0; i < 3; ++i) {
+      id weak = nullptr;
+      pool = cocoa::msg<id>(cocoa::msg<id>(cocoa::cls("NSAutoreleasePool"), sel_registerName("alloc")), sel_registerName("init"));
+      if (id shown = au::viewForAudioUnit(nullptr, nullptr, handle, {600.0, 400.0})) {
+        objc_storeWeak(&weak, shown);
+        cocoa::msg<id>(shown, sel_registerName("retain"));
+        cocoa::msg<void>(shown, sel_registerName("release"));
+      }
+      cocoa::msg<void>(pool, sel_registerName("drain"));
+      // Counted through a pool of its own: reading a weak reference retains it.
+      pool = cocoa::msg<id>(cocoa::msg<id>(cocoa::cls("NSAutoreleasePool"), sel_registerName("alloc")), sel_registerName("init"));
+      left += objc_loadWeak(&weak) != nullptr;
+      cocoa::msg<void>(pool, sel_registerName("drain"));
+      objc_storeWeak(&weak, nullptr);
+    }
+    std::printf("  ---- %d of 3 views left ----\n", left);
+    check(left == 0, "a view the host has let go of is gone");
+    check(unit->shared.nativeEditor.isOpen(), "...and the editor that was in it is still the unit's to close");
+    unit->shared.nativeEditor.close();
   }
 
   AUListenerDispose(listener);

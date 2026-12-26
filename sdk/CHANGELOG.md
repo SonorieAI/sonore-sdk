@@ -537,6 +537,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Audio Units: the view a host is given is freed when the host lets go of it. Every time a window was opened one more stayed in memory until the host quit.
 - Linux: a plugin whose page has a folder stays loaded once it has shown the page, until the host quits. Removed and added again it made another WebKit context each time, and the one before stayed for good with the thread WebKit gives it.
 - macOS and iOS: an editor with a page of its own leaves nothing behind when it closes. WebKit's content controller and the message handler added to it hold each other until the handler is taken out, and each open left both, with the bridge's script: 12 KB or more, for as long as the host ran.
 - Audio Unit: a factory preset chosen on the plugin's page becomes the unit's present preset, so the host's preset menu follows it. It stayed on the one before. The page now loads one as the native editor's preset bar does, as a load and not as an edit of every parameter.
