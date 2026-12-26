@@ -35,7 +35,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <type_traits>
 
@@ -116,7 +115,10 @@ struct Api {
   // string, as every plugin did before there were folders; canServe says
   // whether all of them are there.
   void (*webkit_web_view_load_uri)(GtkWidgetPtr, const char*) = nullptr;
-  GObjectPtr (*webkit_web_view_get_context)(GtkWidgetPtr) = nullptr;
+  GtkWidgetPtr (*webkit_web_view_new_with_context)(GObjectPtr) = nullptr;
+  GObjectPtr (*webkit_web_context_get_default)() = nullptr;
+  GObjectPtr (*webkit_web_context_get_website_data_manager)(GObjectPtr) = nullptr;
+  GObjectPtr (*webkit_web_context_new_with_website_data_manager)(GObjectPtr) = nullptr;
   void (*webkit_web_context_register_uri_scheme)(GObjectPtr, const char*, void (*)(GObjectPtr, void*),
                                                  void*, void (*)(void*)) = nullptr;
   GObjectPtr (*webkit_web_context_get_security_manager)(GObjectPtr) = nullptr;
@@ -253,7 +255,12 @@ inline Api& api() {
     // GIO is WebKitGTK's own dependency, so it is already loaded by now.
     void* gio = dlopen("libgio-2.0.so.0", RTLD_LAZY | RTLD_GLOBAL);
     bindOptional(wk, "webkit_web_view_load_uri", &api.webkit_web_view_load_uri);
-    bindOptional(wk, "webkit_web_view_get_context", &api.webkit_web_view_get_context);
+    bindOptional(wk, "webkit_web_view_new_with_context", &api.webkit_web_view_new_with_context);
+    bindOptional(wk, "webkit_web_context_get_default", &api.webkit_web_context_get_default);
+    bindOptional(wk, "webkit_web_context_get_website_data_manager",
+                 &api.webkit_web_context_get_website_data_manager);
+    bindOptional(wk, "webkit_web_context_new_with_website_data_manager",
+                 &api.webkit_web_context_new_with_website_data_manager);
     bindOptional(wk, "webkit_web_context_register_uri_scheme", &api.webkit_web_context_register_uri_scheme);
     bindOptional(wk, "webkit_web_context_get_security_manager", &api.webkit_web_context_get_security_manager);
     bindOptional(wk, "webkit_security_manager_register_uri_scheme_as_secure",
@@ -272,7 +279,9 @@ inline Api& api() {
     bindOptional(glib, "g_error_new_literal", &api.g_error_new_literal);
     bindOptional(glib, "g_error_free", &api.g_error_free);
     bindOptional(glib, "g_quark_from_static_string", &api.g_quark_from_static_string);
-    api.canServe = api.webkit_web_view_load_uri && api.webkit_web_view_get_context &&
+    api.canServe = api.webkit_web_view_load_uri && api.webkit_web_view_new_with_context &&
+                   api.webkit_web_context_get_default && api.webkit_web_context_get_website_data_manager &&
+                   api.webkit_web_context_new_with_website_data_manager &&
                    api.webkit_web_context_register_uri_scheme &&
                    api.webkit_web_context_get_security_manager &&
                    api.webkit_security_manager_register_uri_scheme_as_secure &&
@@ -300,12 +309,17 @@ constexpr int kPolicyNewWindowAction = 1;
 
 // ── A page's folder, served under sonore-ui://<origin label>/ ───────────────
 //
-// WebKitGTK registers a scheme once per web context, and every editor in the
-// process shares the default one, so ONE handler answers for all of them and
-// finds the page by the host part of the address: the plugin's origin label
-// (uiOriginLabel), the name Windows serves under too. Every editor of one
-// plugin serves the same page and folder, so an entry is counted rather than
-// owned. The GTK main loop is the only thread that touches any of it.
+// WebKitGTK takes one handler for a scheme per web context, and keeps the
+// first. The default context is the whole process's, every other plugin's in
+// it too, so the second plugin to open a page there had it asked of the first
+// and got nothing, and the handler of one that was unloaded was still called.
+// So each module has a context of its own, on the default one's data manager:
+// what a page stored is where it was. ONE handler answers for a module's
+// editors, and finds the page by the host part of the address: the plugin's
+// origin label (uiOriginLabel), the name Windows serves under too. Every
+// editor of one plugin serves the same page and folder, so an entry is counted
+// rather than owned. The GTK main loop is the only thread that touches any of
+// it.
 //
 // The scheme is registered SECURE and CORS-ENABLED. Without the second,
 // WebKit refuses fetch() and module scripts on a scheme that is not http(s),
@@ -375,16 +389,22 @@ inline void answerUiRequest(GObjectPtr request, void*) {
   a.g_error_free(error);
 }
 
-/** The scheme on this view's context, registered the first time it is met. */
-inline void serveUiScheme(GObjectPtr context) {
-  static std::set<GObjectPtr> registered;
-  if (!context || !registered.insert(context).second) return;
-  Api& a = api();
-  if (GObjectPtr security = a.webkit_web_context_get_security_manager(context)) {
-    a.webkit_security_manager_register_uri_scheme_as_secure(security, kUiScheme);
-    a.webkit_security_manager_register_uri_scheme_as_cors_enabled(security, kUiScheme);
-  }
-  a.webkit_web_context_register_uri_scheme(context, kUiScheme, &answerUiRequest, nullptr, nullptr);
+/** This module's web context, with the scheme on it: made for its first page
+ *  with a folder and kept, as WebKit keeps the default one. */
+inline GObjectPtr servingContext() {
+  static GObjectPtr made = [] {
+    Api& a = api();
+    GObjectPtr context = a.webkit_web_context_new_with_website_data_manager(
+        a.webkit_web_context_get_website_data_manager(a.webkit_web_context_get_default()));
+    if (!context) return context;
+    if (GObjectPtr security = a.webkit_web_context_get_security_manager(context)) {
+      a.webkit_security_manager_register_uri_scheme_as_secure(security, kUiScheme);
+      a.webkit_security_manager_register_uri_scheme_as_cors_enabled(security, kUiScheme);
+    }
+    a.webkit_web_context_register_uri_scheme(context, kUiScheme, &answerUiRequest, nullptr, nullptr);
+    return context;
+  }();
+  return made;
 }
 
 } // namespace uidetail
@@ -483,7 +503,9 @@ private:
   bool finishCreate(std::string html, std::string bridge) {
     Api& a = api();
 
-    webview_ = a.webkit_web_view_new();
+    if (!assets_) assets_ = registeredUiAssets();
+    GObjectPtr serving = assets_ && a.canServe ? uidetail::servingContext() : nullptr;
+    webview_ = serving ? a.webkit_web_view_new_with_context(serving) : a.webkit_web_view_new();
     if (!webview_) {
       status_ = "WebKit refused to create a view";
       a.gtk_container_add(plug_, a.gtk_label_new(status_.c_str()));
@@ -539,9 +561,7 @@ private:
     // A page with a folder is served, under the plugin's own origin, so its
     // modules and files load by relative URL; one without is loaded as the
     // string it is, as it always was.
-    if (!assets_) assets_ = registeredUiAssets();
-    if (assets_ && a.canServe) {
-      uidetail::serveUiScheme(a.webkit_web_view_get_context(webview_));
+    if (serving) {
       servedHost_ = uiOriginLabel(id_);
       uidetail::ServedPage& page = uidetail::servedPages()[servedHost_];
       page.html = html_;

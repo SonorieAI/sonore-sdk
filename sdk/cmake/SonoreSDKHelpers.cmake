@@ -864,14 +864,28 @@ function(sonore_add_ui TARGET)
   if(ARG_ENTRY AND NOT EXISTS "${_dir}/${ARG_ENTRY}")
     message(FATAL_ERROR "sonore_add_ui(${TARGET}): ENTRY ${ARG_ENTRY} is not in ${_dir}")
   endif()
-  file(GLOB_RECURSE _deps CONFIGURE_DEPENDS "${_dir}/*")
+  # A [ in the folder's path escaped for the glob, and the names with one in
+  # them given on their own below: see SonoreEmbedUi.cmake.
+  string(REGEX REPLACE "([][*?])" "[\\1]" _glob "${_dir}")
+  file(GLOB_RECURSE _found CONFIGURE_DEPENDS "${_glob}/*")
+  string(ASCII 1 _open)
+  string(ASCII 2 _close)
+  string(REPLACE "[" "${_open}" _found "${_found}")
+  string(REPLACE "]" "${_close}" _found "${_found}")
   set(_out "${CMAKE_CURRENT_BINARY_DIR}/sonore_ui/${TARGET}/sonore_ui_assets.h")
   add_custom_command(OUTPUT "${_out}"
     COMMAND "${CMAKE_COMMAND}" "-DDIR=${_dir}" "-DOUT=${_out}" "-DENTRY=${ARG_ENTRY}"
             -P "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
-    DEPENDS ${_deps} "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
+    DEPENDS "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
     COMMENT "Embedding the ${TARGET} interface from ${ARG_DIR}"
     VERBATIM)
+  foreach(_f IN LISTS _found)
+    string(REPLACE "${_open}" "[" _f "${_f}")
+    string(REPLACE "${_close}" "]" _f "${_f}")
+    if(EXISTS "${_f}") # half of a name with a ; in it is not; the build says so
+      add_custom_command(OUTPUT "${_out}" APPEND DEPENDS "${_f}")
+    endif()
+  endforeach()
   target_sources(${TARGET} PRIVATE "${_out}")
   target_compile_definitions(${TARGET} PRIVATE "SONORE_UI_ASSETS_HEADER=\"${_out}\"")
 endfunction()

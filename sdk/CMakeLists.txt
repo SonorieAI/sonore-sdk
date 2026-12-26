@@ -309,6 +309,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/new_plugin.cmake")
   set_tests_properties(new_plugin PROPERTIES TIMEOUT 900)
+  # sonore_add_ui() on a folder with every kind of name in it.
+  add_test(NAME embed_ui
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/embed_ui" "-DCONFIG=$<CONFIG>"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/embed_ui.cmake")
+  set_tests_properties(embed_ui PROPERTIES TIMEOUT 300)
   # The widgets with RTTI off, which a dynamic_cast once made throw.
   add_executable(no_rtti_test tests/no_rtti_test.cpp)
   target_link_libraries(no_rtti_test PRIVATE sonore_sdk)
@@ -1963,7 +1971,16 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
     add_test(NAME web_editor_x11 COMMAND web_editor_x11_test
              $<TARGET_FILE:SonoreWebProbe> $<TARGET_FILE:SonoreWebProbeVST3>
-             $<TARGET_FILE_DIR:SonoreWebProbeLV2>/SonoreWebProbeLV2.lv2)
+             $<TARGET_FILE_DIR:SonoreWebProbeLV2>/SonoreWebProbeLV2.lv2
+             $<TARGET_FILE:SonoreWebFolderOne> $<TARGET_FILE:SonoreWebFolderTwo>)
+    # Two plugins whose page is a folder, for one host to open both.
+    foreach(_n One Two)
+      sonore_add_clap(SonoreWebFolder${_n} SOURCES tests/web_folder_fixture.cpp)
+      sonore_add_ui(SonoreWebFolder${_n} DIR tests/data/ui_served ENTRY index.html)
+      set_target_properties(SonoreWebFolder${_n} PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web")
+    endforeach()
+    target_compile_definitions(SonoreWebFolderTwo PRIVATE SONORE_TEST_SECOND=1)
     # And the page a program of its own shows.
     sonore_add_standalone(standalone_page_x11_test SOURCES tests/standalone_page_x11_test.cpp)
     target_link_libraries(standalone_page_x11_test PRIVATE ${X11_X11_LIB})

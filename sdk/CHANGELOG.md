@@ -531,6 +531,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Linux: two plugins whose page is a folder (`UI_DIR`) can be open in one host. WebKitGTK keeps the first handler of a scheme for a whole process, so the second plugin's editor stayed blank; and a host that unloaded the first and then opened another could crash. What a page stored is kept.
+- `sonore_add_ui`, and so `UI_DIR`: a folder with a `[` in its path is not an empty one, a file with a `[` or a `]` in its name does not stop the build, and one with a `;` is refused by name. A large file is embedded in time with its size, not with the square of it (8 MB took 11 s for each target, and takes 4), and a build stopped half way through does not leave a header the next one takes for finished.
 - A plugin project builds in a folder whose name has an apostrophe, brackets or an `&` in it, such as `Plugins (2026)` or `R&D`: the steps of `sonore_add_plugin` that assemble the VST3, LV2 and AAX bundles and sign the Apple ones gave the shell their paths unquoted.
 - Hosted LV2 plugins: `state:mapPath` and `state:freePath` are there for a plugin that keeps a file in its state, as samplers and convolvers do. One that asks for them, LV2's own example sampler among them, saved nothing, in a session that was said to be saved, and lost its file when it was prepared again; one that requires them did not load.
 - Hosted LV2 plugins: an interface's gestures (`ui:touch`) are `ParamEdit::Kind::kGestureBegin` and `kGestureEnd`, as in the other formats, and it is given `ui:idleInterface` and `ui:portMap`. One that requires `ui:touch` or `ui:portMap` had no editor.

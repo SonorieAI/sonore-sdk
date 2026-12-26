@@ -8,7 +8,9 @@
 // the end of the DAW, so each is a program of its own here: what goes wrong
 // goes wrong in the child, and is counted.
 //
-//   web_editor_x11_test <GuiProbe.clap> <GuiProbe.vst3> <GuiProbe.lv2>
+//   web_editor_x11_test <GuiProbe.clap> <GuiProbe.vst3> <GuiProbe.lv2> [<One.clap> <Two.clap>]
+//
+// The last two have a page that is a folder, served at an address.
 //
 // Skips loudly without X11's headers, a display, or WebKitGTK.
 #include <cstdio>
@@ -22,6 +24,7 @@ int main() {
 
 #include <dirent.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -30,6 +33,7 @@ int main() {
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <thread>
@@ -282,6 +286,46 @@ static void thePageDies(const std::string& path) {
   h.plugin->closeEditor();
 }
 
+/** Plugins whose page is a folder. The scheme it is served by belongs to a web
+ *  context, WebKit takes one handler for each and keeps the first, and the
+ *  default context is the whole process's: the second plugin to open got
+ *  nothing, and once the first was unloaded its handler was code that was
+ *  gone, which the next page called. */
+static void foldersOfTwo(const std::string& one, const std::string& two, bool glib) {
+  Host a, b;
+  a.runsGlib = b.runsGlib = glib;
+  a.sign = {0, 0.5};
+  b.sign = {0, 0.25};
+  if (!a.load(one) || !b.load(two)) return check(false, "the plugins load");
+  check(a.open() && a.pageAnswers(), "a page and its folder are served");
+  check(b.open() && b.pageAnswers(), "and another plugin's, while the first is open");
+  const double visits = a.plugin->parameterValue(1);
+  std::printf("  (visit %g)\n", visits);
+  a.plugin->closeEditor();
+  a.forget();
+  check(a.open() && a.pageAnswers(), "the first again, with the second's open");
+  check(visits >= 1.0 && a.plugin->parameterValue(1) == visits + 1.0, "with what it stored the time before");
+  a.plugin->closeEditor();
+  b.plugin->closeEditor();
+}
+static void foldersInTurn(const std::string& one, const std::string& two, bool glib) {
+  for (int i = 0; i < 4; ++i) {
+    Host h;
+    h.runsGlib = glib;
+    h.sign = {0, i % 2 ? 0.25 : 0.5};
+    if (!h.load(i % 2 ? two : one)) return check(false, "the plugin loads");
+    check(h.open() && h.pageAnswers(), i == 0   ? "one opens"
+                                       : i == 1 ? "it is unloaded, and the other opens"
+                                       : i == 2 ? "and that, and the first is loaded again"
+                                                : "and the other again");
+    h.plugin->closeEditor();
+    h.plugin.reset();
+    // Where it was is taken, so that the next is not loaded there: at the
+    // same address, code that is gone is there again.
+    for (int k = 0; k < 400; ++k) mmap(nullptr, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  }
+}
+
 /** The view by itself, for what a host does to it that ours has no call for. */
 static void theViewAlone() {
   ::Display* d = XOpenDisplay(nullptr);
@@ -420,6 +464,25 @@ int main(int argc, char** argv) {
     // lv2_x11_ui_test does; ours has no say in it afterwards.
     if (i != 3) inItsOwn((kind + ", on a dense screen").c_str(), [&] { onADenseScreen(path); });
     inItsOwn((kind + ", whose page dies").c_str(), [&] { thePageDies(path); });
+  }
+  // What the pages store goes in a folder of this test's own.
+  char store[] = "/tmp/sonore-web-XXXXXX";
+  const bool stores = !std::getenv("XDG_DATA_HOME") && mkdtemp(store);
+  if (stores) setenv("XDG_DATA_HOME", store, 1);
+  if (argc > 5)
+    for (const bool glib : {false, true}) {
+      const char* where = glib ? ", under GLib" : "";
+      inItsOwn((std::string("two plugins with a folder each") + where).c_str(),
+               [&] { foldersOfTwo(argv[4], argv[5], glib); });
+      inItsOwn((std::string("one unloaded before the next") + where).c_str(),
+               [&] { foldersInTurn(argv[4], argv[5], glib); });
+      inItsOwn((std::string("a folder's plugin unloaded while its page starts") + where).c_str(),
+               [&] { unloadedEarly(argv[4], glib); });
+    }
+  if (stores) {
+    unsetenv("XDG_DATA_HOME");
+    std::error_code ignored;
+    std::filesystem::remove_all(store, ignored);
   }
   inItsOwn("the view by itself", theViewAlone);
   inItsOwn("in a GTK host", inAGtkHost);
