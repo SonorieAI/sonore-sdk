@@ -1719,6 +1719,108 @@ struct OneClientServer : InterprocessConnectionServer {
   }
 };
 
+/** Deletes itself in the callback it is told to, on its own thread. */
+struct SelfDeleting : InterprocessConnection {
+  enum When { InMade, InMessage, InLost };
+  const When when;
+  std::atomic<int>&messages, &deleted;
+  SelfDeleting(When w, std::atomic<int>& messageCount, std::atomic<int>& deletedCount)
+      : when(w), messages(messageCount), deleted(deletedCount) {}
+  ~SelfDeleting() override {
+    disconnect(-1, false);
+    ++deleted;
+  }
+  void connectionMade() override {
+    if (when == InMade) delete this;
+  }
+  void messageReceived(const std::vector<uint8_t>&) override {
+    ++messages;
+    if (when == InMessage) delete this;
+  }
+  void connectionLost() override {
+    if (when == InLost) delete this;
+  }
+};
+
+/** Takes one client, and is deleted with it: createConnectionObject drops
+ *  the last reference to the server. */
+struct GoneAfterOne : InterprocessConnectionServer {
+  Collector& client;
+  std::atomic<int>& deleted;
+  GoneAfterOne(Collector& c, std::atomic<int>& d) : client(c), deleted(d) {}
+  ~GoneAfterOne() override {
+    stop();
+    ++deleted;
+  }
+  InterprocessConnection* createConnectionObject() override {
+    Collector* made = &client;
+    delete this;
+    return made;
+  }
+};
+
+/** Each of the callbacks may delete the object that is calling it. The
+ *  thread was left joinable in the destroyed object, which ends the program. */
+void testDeletedByOwnCallback() {
+  section("connections deleted from their own callbacks");
+  const auto waitUntil = [](const std::function<bool()>& done) {
+    const auto t0 = Clock::now();
+    while (!done() && msSince(t0) < 5000) sleepMs(5);
+    return done();
+  };
+  const char* names[] = {"connectionMade", "messageReceived", "connectionLost"};
+  for (int i = 0; i < 3; ++i) {
+    std::atomic<int> messages{0}, deleted{0};
+    const std::string pipe = "sonore-test-" + uuidToString(makeUuid());
+    auto* connection = new SelfDeleting((SelfDeleting::When) i, messages, deleted);
+    connection->createPipe(pipe, 1000);
+    Collector peer;
+    const bool connected = peer.connectToPipe(pipe, 3000) && peer.waitMade(3000);
+    // Two frames in one go: the second is not delivered to a deleted object.
+    if (i != SelfDeleting::InMade) {
+      peer.sendMessage(bytesOf("one"));
+      peer.sendMessage(bytesOf("two"));
+    }
+    if (i == SelfDeleting::InLost) {
+      waitUntil([&] { return messages.load() == 2; });
+      peer.disconnect();
+    }
+    const bool gone = waitUntil([&] { return deleted.load() == 1; });
+    sleepMs(150); // the thread's way out
+    const int expected = i;
+    char text[200];
+    std::snprintf(text, sizeof(text), "a connection may delete itself in %s (%d message%s seen)", names[i],
+                  messages.load(), messages.load() == 1 ? "" : "s");
+    check(connected && gone && messages.load() == expected, text);
+  }
+  {
+    // disconnect() on another thread calls connectionLost() there.
+    std::atomic<int> messages{0}, deleted{0};
+    const std::string pipe = "sonore-test-" + uuidToString(makeUuid());
+    auto* connection = new SelfDeleting(SelfDeleting::InLost, messages, deleted);
+    connection->createPipe(pipe, 1000);
+    Collector peer;
+    peer.connectToPipe(pipe, 3000);
+    peer.waitMade(3000);
+    peer.sendMessage(bytesOf("one"));
+    waitUntil([&] { return messages.load() == 1; });
+    connection->disconnect();
+    check(deleted.load() == 1, "...and in the connectionLost that disconnect() calls");
+  }
+  {
+    Collector taken;
+    std::atomic<int> deleted{0};
+    auto* server = new GoneAfterOne(taken, deleted);
+    server->beginWaitingForSocket(0, "127.0.0.1");
+    const int port = server->getBoundPort();
+    Collector client;
+    const bool connected = client.connectToSocket("127.0.0.1", port, 3000) && client.waitMade(3000);
+    client.sendMessage(bytesOf("hello"));
+    check(connected && taken.waitFor(1, 5000) && deleted.load() == 1,
+          "a server deleted by the client it was waiting for: the client is served all the same");
+  }
+}
+
 std::vector<std::vector<uint8_t>> testMessages() {
   std::vector<std::vector<uint8_t>> out;
   for (size_t size : {(size_t) 0, (size_t) 1, (size_t) 100, (size_t) 70000, (size_t) 1 << 20, (size_t) 5}) {
@@ -2094,7 +2196,7 @@ void testServiceDiscovery() {
     NetworkServiceDiscovery::Advertiser otherType("com.sonore.other", "Not ours", port, 1, 100, IPAddress::local());
     id = ad.getInstanceID();
     const auto t0 = Clock::now();
-    while (list.getServices().empty() && msSince(t0) < 3000) sleepMs(10);
+    while ((list.getServices().empty() || changes.load() == 0) && msSince(t0) < 3000) sleepMs(10);
     const auto services = list.getServices();
     check(services.size() == 1 && services[0].instanceID == id && services[0].description == "Studio A" &&
               services[0].port == 4242 && services[0].address == IPAddress::local() && changes.load() >= 1,
@@ -2103,6 +2205,24 @@ void testServiceDiscovery() {
   const auto t1 = Clock::now();
   while (!list.getServices().empty() && msSince(t1) < 4000) sleepMs(20);
   check(list.getServices().empty() && msSince(t1) < 3000, "...and expires once it stops advertising");
+  {
+    // "Found it: stop looking." The list is destroyed by its own callback.
+    // On a port of its own: of two listeners on one, a datagram reaches one.
+    probe.bindToPort(0);
+    const int otherPort = probe.getBoundPort();
+    probe.shutdown();
+    auto* once = new NetworkServiceDiscovery::AvailableServiceList("com.sonore.test", otherPort, "127.0.0.1", 600);
+    std::atomic<int> found{0};
+    once->setChangeCallback([&found, once] {
+      delete once;
+      ++found;
+    });
+    NetworkServiceDiscovery::Advertiser ad("com.sonore.test", "Studio B", otherPort, 4243, 100, IPAddress::local());
+    const auto t2 = Clock::now();
+    while (found.load() == 0 && msSince(t2) < 5000) sleepMs(10);
+    sleepMs(300); // past the listener's next look at its socket
+    check(found.load() == 1, "a service list may be destroyed by the callback that found the service");
+  }
   std::vector<uint8_t> forged = bytesOf("SONORE-NSD 1\ntype=com.sonore.test\nid=x\nport=99999\n");
   ipcdetail::Advertisement ad;
   check(!ipcdetail::parseAdvertisement(forged.data(), forged.size(), ad), "an advertisement with a port out of range is refused");
@@ -2140,6 +2260,7 @@ int main(int argc, char** argv) {
   testRealHttps();
   testProcesses();
   testPipes();
+  testDeletedByOwnCallback();
   testConnections();
   testCoordinator();
   testServiceDiscovery();

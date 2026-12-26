@@ -67,6 +67,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -89,8 +90,10 @@ namespace sonore {
  * allows). Jobs start on the workers in the order queued and are expected to
  * check `shouldStop`; close(), which the destructor calls, waits for the
  * running ones to return, so a job that ignores the flag holds up whoever
- * destroys the pool. A job must not close or destroy its own pool: that
- * would join the thread it is running on.
+ * destroys the pool. A job may close or destroy its own pool -- it does the
+ * second without a word when it holds the last reference to the pool's owner:
+ * the other workers are waited for, and its own ends once it returns, touching
+ * nothing of the pool. A plugin cannot be unloaded safely until it has.
  */
 class ThreadPool {
 public:
@@ -133,6 +136,14 @@ public:
    *  what has -- and releases a workgroup offer nobody took. */
   ~ThreadPool() {
     close();
+    // What close() left: the worker this is running on, or one whose job
+    // closed the pool and has been returning since.
+    std::lock_guard<std::mutex> joining(joinMutex_);
+    for (std::thread& worker : workers_) {
+      if (!worker.joinable()) continue;
+      if (worker.get_id() == std::this_thread::get_id()) worker.detach();
+      else worker.join();
+    }
     // An offer nobody took is still a reference.
     const uintptr_t offered = offered_.exchange(0, std::memory_order_acq_rel);
     if (offered > kOfferedNone) AudioWorkgroup::adopting((void*) offered).reset();
@@ -145,7 +156,7 @@ public:
   ///@}
 
   /** How many worker threads it has; 0 after close(). */
-  int numThreads() const { return (int) workers_.size(); }
+  int numThreads() const { return numThreads_.load(std::memory_order_relaxed); }
 
   /**
    * Queue a job.
@@ -205,7 +216,8 @@ public:
   }
 
   /**
-   * Stop taking work, ask everything running to stop, and join.
+   * Stop taking work, ask everything running to stop, and join -- all but
+   * the caller, when it is a job of this pool.
    *
    * Called by the destructor, and safe to call twice -- a plugin torn down
    * twice by a host that is confused is not a crash worth having.
@@ -220,9 +232,10 @@ public:
       stopRunningLocked();
     }
     condition_.notify_all();
+    numThreads_.store(0, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> joining(joinMutex_);
     for (std::thread& worker : workers_)
-      if (worker.joinable()) worker.join();
-    workers_.clear();
+      if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) worker.join();
   }
 
 
@@ -364,6 +377,7 @@ private:
     workers_.reserve((size_t) count);
     running_.reserve((size_t) count);
     reports_.assign((size_t) count, WorkerReport());
+    numThreads_.store(count, std::memory_order_relaxed);
     // A realtime pool's workers have hints to apply before anything else,
     // so they start one generation behind.
     if (realtime_) generation_ = 1;
@@ -418,6 +432,9 @@ private:
     // this thread may end it, which it does on the way out.
     WorkgroupToken token;
     uint64_t applied = 0;
+    // Expired after a job that destroyed the pool. (Destroyed from any other
+    // thread, the pool waits for this one.)
+    const std::weak_ptr<char> alive = lifetime_;
 
     for (;;) {
       Job job;
@@ -466,6 +483,7 @@ private:
       // reference to a buffer, a guard whose destructor touches the caller's
       // state -- was still being torn down here, racing the caller.
       job = nullptr;
+      if (alive.expired()) break;
 
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -492,6 +510,11 @@ private:
   std::condition_variable idle_;
   std::deque<Job> queue_;
   std::vector<std::thread> workers_;
+  std::atomic<int> numThreads_{0};
+  /** Held while workers are joined: a job may be the one doing it. */
+  std::mutex joinMutex_;
+  /** Gone with the pool: how a worker knows its own job destroyed it. */
+  std::shared_ptr<char> lifetime_ = std::make_shared<char>('\0');
   int outstanding_ = 0;
   /** The stop flags of the jobs running right now, one per busy worker. */
   std::vector<std::atomic<bool>*> running_;

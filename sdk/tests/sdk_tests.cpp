@@ -29418,6 +29418,54 @@ static void testThreadPool() {
     check(true, "and closing twice is harmless, because a host tearing down twice is a host");
   }
 
+  // -- A job that closes, or destroys, its own pool --
+  //
+  // Nobody writes "delete my pool" in a job. They capture a shared_ptr to the
+  // loader that owns it, the editor lets go of its own, and the job holds the
+  // last one: the pool joined the thread it was running on, and the DAW went.
+  {
+    struct Loader {
+      std::atomic<int>& gone;
+      ThreadPool pool{2};
+      explicit Loader(std::atomic<int>& g) : gone(g) {}
+      ~Loader() { ++gone; }
+    };
+    std::atomic<int> gone{0};
+    const int rounds = 50;
+    for (int i = 0; i < rounds; ++i) {
+      auto loader = std::make_shared<Loader>(gone);
+      std::atomic<bool> let{false};
+      loader->pool.addJob([loader, &let](const std::atomic<bool>&) {
+        while (!let.load()) std::this_thread::yield();
+      });
+      // The other worker's job is waited for, by the job that holds the last one.
+      loader->pool.addJob([](const std::atomic<bool>& stop) {
+        while (!stop.load()) std::this_thread::yield();
+      });
+      loader.reset();
+      let.store(true);
+      for (int k = 0; k < 1000 && gone.load() <= i; ++k)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::snprintf(msg, sizeof(msg), "a job holding the last reference to its pool destroys it, "
+                  "%d times of %d", gone.load(), rounds);
+    check(gone.load() == rounds, msg);
+  }
+  {
+    std::atomic<int> closed{0};
+    {
+      ThreadPool pool(2);
+      pool.addJob([&](const std::atomic<bool>&) {
+        pool.close();
+        ++closed;
+      });
+      for (int k = 0; k < 5000 && closed.load() == 0; ++k)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      check(closed.load() == 1 && pool.isClosing() && pool.numThreads() == 0,
+            "a job may close its own pool, which the destructor then finishes");
+    }
+  }
+
   // -- The destructor joins, whatever is running --
   //
   // The one that hangs a DAW on plugin removal if it is wrong. Timed, because

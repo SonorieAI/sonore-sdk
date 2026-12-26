@@ -702,7 +702,10 @@ struct Job : ThreadWithProgressWindow {
   bool runEndedAtComplete = false;
   std::vector<int>* scratch = new std::vector<int>(64, 0); // what run() uses, freed with the job
 
-  ~Job() override { delete scratch; }
+  ~Job() override {
+    stopThread(); // run() uses scratch
+    delete scratch;
+  }
 
   void run() override {
     work();
@@ -836,6 +839,43 @@ static void testProgressWindow() {
     job->cancel();
     pumpUntil([&]() { return deleted; }, 5000);
     check(deleted && ended, "a job given up on and deleting itself in threadComplete had finished run()");
+  }
+  {
+    // Deleted while runThread() waits for it, as closing the program's window
+    // does. It waited on for an answer nobody was left to give.
+    Job* job = new Job(100, true, 1000);
+    job->holdAtHalf = true;
+    MessageManager::callAsync([job]() { delete job; });
+    bool stuck = false;
+    std::atomic<bool> back{false};
+    std::thread rescue([&]() {
+      const auto from = Clock::now();
+      while (!back.load() && msSince(from) < 5000) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      if (back.load()) return;
+      stuck = true;
+      MessageManager::getInstance()->stopDispatchLoop();
+    });
+    const bool finished = job->runThread();
+    back = true;
+    rescue.join();
+    check(!finished && !stuck, "runThread returns, with false, when the object is deleted while it waits");
+  }
+  {
+    // stopThread() from the subclass's destructor, a job in the middle: run()
+    // has returned before the members it uses go.
+    Job job(100, true, 1000);
+    job.holdAtHalf = true;
+    job.deafMs = 200;
+    job.launchThread();
+    pumpUntil([&]() { return job.reached.load() >= 50; }, 5000);
+    job.stopThread();
+    check(job.runEnded.load() && !job.isThreadRunning() && job.getProgressWindow() == nullptr,
+          "stopThread waits for run() to return and closes the window");
+    pumpFor(100);
+    check(job.completions == 0, "and the stopped run gets no threadComplete");
+    job.holdAtHalf = false;
+    job.steps_ = 5;
+    check(job.runThread() && job.completions == 1, "after which the job can be run again");
   }
   {
     bool deleted = false;
