@@ -85,6 +85,8 @@ inline void pageProcessEnded(id self, SEL, id webView);
 inline void startSchemeTask(id self, SEL, id webView, id task);
 inline void stopSchemeTask(id self, SEL, id webView, id task);
 inline BOOL performDrop(id self, SEL, id sender);
+inline BOOL performPageShortcut(id self, SEL, id event);
+inline id undoManagerOfPage(id self, SEL);
 
 /** A runtime class name that is unique to THIS binary.
  *
@@ -130,10 +132,12 @@ inline Class messageHandlerClass() {
   return klass;
 }
 
-/** WKWebView, but for one thing: the paths of the files dropped on it are kept
- *  for the page to ask for by number (sonore.loadDropped). The page is given
- *  the files without them. */
-inline Class dropViewClass(Class webView) {
+/** WKWebView, but for two things. The paths of the files dropped on it are
+ *  kept for the page to ask for by number (sonore.loadDropped): the page is
+ *  given the files without them. And Command with C, X, V, A or Z is the text
+ *  field's while one is being typed in, instead of the host's menu's; undo is
+ *  the page's own, apart from the project's. */
+inline Class pageViewClass(Class webView) {
   static Class klass = [webView] {
     // iOS has no such method, and no such drop.
     if (!class_getInstanceMethod(webView, sel_registerName("performDragOperation:"))) return webView;
@@ -143,6 +147,9 @@ inline Class dropViewClass(Class webView) {
     Class c = objc_allocateClassPair(webView, name, 0);
     if (!c) return objc_getClass(name) ? (Class) objc_getClass(name) : webView;
     class_addMethod(c, sel_registerName("performDragOperation:"), (IMP) performDrop, "c@:@");
+    class_addMethod(c, sel_registerName("performKeyEquivalent:"), (IMP) performPageShortcut, "c@:@");
+    class_addMethod(c, sel_registerName("undoManager"), (IMP) undoManagerOfPage, "@@:");
+    class_addIvar(c, "sonoreUndo", sizeof(void*), (uint8_t) log2(sizeof(void*)), "^v");
     class_addIvar(c, "sonoreOwner", sizeof(void*), (uint8_t) log2(sizeof(void*)), "^v");
     objc_registerClassPair(c);
     return c;
@@ -239,7 +246,7 @@ public:
     const CGRectStruct frame{{0.0, 0.0}, {(double) width, (double) height}};
     using NewWebView = id (*)(id, SEL, CGRectStruct, id);
     webview_ = reinterpret_cast<NewWebView>(objc_msgSend)(
-        msg<id>((id) dropViewClass((Class) webviewClass), sel_registerName("alloc")),
+        msg<id>((id) pageViewClass((Class) webviewClass), sel_registerName("alloc")),
         sel_registerName("initWithFrame:configuration:"), frame, config);
     // The web view copied what it needs from the configuration; ours was +1
     // from alloc and, in plain C++, nobody else was ever going to release it.
@@ -251,6 +258,8 @@ public:
     }
 
     object_setInstanceVariable(webview_, "sonoreOwner", this);
+    undo_ = msg<id>(msg<id>(cls("NSUndoManager"), sel_registerName("alloc")), sel_registerName("init"));
+    object_setInstanceVariable(webview_, "sonoreUndo", undo_);
 
     // The page stays the page (webviewMayNavigate). The delegate property is
     // weak; handler_ is what keeps the object alive. With no UI delegate,
@@ -294,6 +303,9 @@ public:
     // freed object.
     if (webview_) msg<void>(webview_, sel_registerName("setNavigationDelegate:"), (id) nullptr);
     if (webview_) object_setInstanceVariable(webview_, "sonoreOwner", nullptr);
+    if (webview_) object_setInstanceVariable(webview_, "sonoreUndo", nullptr);
+    if (undo_) msg<void>(undo_, sel_registerName("release"));
+    undo_ = nullptr;
     dropped_.clear();
     if (handler_) {
       object_setInstanceVariable(handler_, "owner", nullptr);
@@ -457,6 +469,7 @@ private:
   }
 
   id webview_ = nullptr;
+  id undo_ = nullptr;                // what was typed in the page, and nothing else
   std::vector<std::string> dropped_; // the last drop's paths, as the page numbers them
   id handler_ = nullptr;
   id timer_ = nullptr;
@@ -579,6 +592,52 @@ inline void startSchemeTask(id self, SEL, id, id task) {
 }
 
 inline void stopSchemeTask(id, SEL, id, id) {}
+
+/** Command and a key. WebKit gives it to the page and, when the page made
+ *  nothing of it, sends the same event round again and answers NO to it: that
+ *  is where the host's menu takes it. A menu of standard items sends copy: or
+ *  paste: back here. One whose Paste is the DAW's own pasted into the project
+ *  what was meant for a preset's name, and Undo undid the project. */
+inline BOOL performPageShortcut(id self, SEL selector, id event) {
+  using Perform = BOOL (*)(id, SEL, id);
+  Method above = class_getInstanceMethod((Class) cls("WKWebView"), selector);
+  if (above && reinterpret_cast<Perform>(method_getImplementation(above))(self, selector, event)) return YES;
+  void* owner = nullptr;
+  object_getInstanceVariable(self, "sonoreOwner", &owner);
+  id window = msg<id>(self, sel_registerName("window"));
+  if (!owner || !event || !window || !static_cast<WebViewHost*>(owner)->captureKeys ||
+      msg<id>(window, sel_registerName("firstResponder")) != self)
+    return NO;
+  // Shift, Control, Option and Command; Caps Lock is nobody's shortcut.
+  constexpr unsigned long kShift = 1ul << 17, kCommand = 1ul << 20, kAll = 0xful << 17;
+  const unsigned long held = msg<unsigned long>(event, sel_registerName("modifierFlags")) & kAll;
+  // With Command down these are Latin on a Cyrillic or a Greek keyboard too.
+  const std::string typed = fromNsString(msg<id>(event, sel_registerName("characters")));
+  const char key = typed.size() == 1 ? (char) (typed[0] | 0x20) : '\0';
+  if (key == 'z' && (held == kCommand || held == (kCommand | kShift))) {
+    id undo = undoManagerOfPage(self, nullptr);
+    const bool back = held == kCommand;
+    if (undo && msg<BOOL>(undo, sel_registerName(back ? "canUndo" : "canRedo")))
+      msg<void>(undo, sel_registerName(back ? "undo" : "redo"));
+    return YES; // with nothing to undo here, it is still not the project's turn
+  }
+  if (held != kCommand) return NO;
+  const char* action = key == 'c' ? "copy:" : key == 'x' ? "cut:" : key == 'v' ? "paste:" : key == 'a' ? "selectAll:"
+                                                                                                         : nullptr;
+  if (!action || !msg<BOOL>(self, sel_registerName("respondsToSelector:"), sel_registerName(action))) return NO;
+  msg<void>(self, sel_registerName(action), (id) nullptr);
+  return YES;
+}
+
+inline id undoManagerOfPage(id self, SEL) {
+  void* own = nullptr;
+  object_getInstanceVariable(self, "sonoreUndo", &own);
+  if (own) return (id) own;
+  const SEL selector = sel_registerName("undoManager");
+  using Get = id (*)(id, SEL);
+  Method above = class_getInstanceMethod((Class) cls("WKWebView"), selector);
+  return above ? reinterpret_cast<Get>(method_getImplementation(above))(self, selector) : nullptr;
+}
 
 inline BOOL performDrop(id self, SEL selector, id sender) {
   void* owner = nullptr;

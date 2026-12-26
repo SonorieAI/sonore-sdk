@@ -434,7 +434,7 @@ static void besideAnotherGtk(const std::string& path) {
 
 /** One key, in a page in a host's window. The page puts the parameter at 1
  *  when it is given the key, and at 2 when a field has text in it. */
-static void aKey(const char* body, KeySym sym, bool toHost, double says) {
+static void aKey(const char* body, KeySym sym, bool toHost, double says, bool undone = false) {
   using sonore::gtk::WebViewHost;
   ::Display* d = XOpenDisplay(nullptr);
   const Window parent = makeParent(d);
@@ -450,6 +450,7 @@ static void aKey(const char* body, KeySym sym, bool toHost, double says) {
   double said = 0;
   bool ready = false;
   view.onMessage = [&](const sonore::BridgeMessage& m) {
+    if (m.kind == sonore::BridgeMessage::Kind::CaptureKeys) view.captureKeys = m.value >= 0.5; // as a wrapper does
     if (m.kind != sonore::BridgeMessage::Kind::Set) return;
     if (m.value > 8) ready = true;
     else if (m.value > said) said = m.value;
@@ -513,6 +514,14 @@ static void aKey(const char* body, KeySym sym, bool toHost, double says) {
   const int wanted = toHost ? 1 : 0;
   if (pressed != wanted || released != wanted) std::printf("  (%d down, %d up)\n", pressed, released);
   check(pressed == wanted && released == wanted, toHost ? "and the host after it, down and up" : "and the host is not");
+  if (undone) {
+    k.xkey.type = KeyPress;
+    k.xkey.time = 3000;
+    k.xkey.state = ControlMask;
+    k.xkey.keycode = XKeysymToKeycode(d, XK_z);
+    XSendEvent(d, child, 0, 0, &k);
+    check(until([&] { return said >= 3; }, 20), "and Ctrl+Z takes it back");
+  }
   view.destroy();
 }
 
@@ -637,7 +646,8 @@ static void keysInAPage() {
     aKey("<script>addEventListener('keydown',function(e){e.preventDefault()})</script>", XK_space, false, 1);
   });
   inItsOwn("a letter typed in a text field", [] {
-    aKey("<input id=a style='width:900px;height:600px'><script>a.oninput=function(){say(2)}</script>", XK_k, false, 2);
+    aKey("<input id=a style='width:900px;height:600px'><script>a.oninput=function(){say(a.value?2:3)}</script>", XK_k, false, 2,
+         true);
   });
   inItsOwn("a letter, when the page asked for the keyboard", [] {
     aKey("<script>addEventListener('load',function(){sonore.captureKeys(true)})</script>", XK_k, false, 1);

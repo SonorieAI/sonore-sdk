@@ -532,6 +532,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Cmd+C, X, V, A and Z typed in a web page's text field on macOS are the field's. In a DAW whose Edit menu is its own, Paste went into the project and Undo undid it. What is typed in a page is no longer in the undo list of the DAW's window. On Linux Ctrl+Z works in a page's text field; it did nothing.
 - A key a web page does not use reaches the DAW on macOS and Linux, as it did on Windows: after a click on the page the spacebar no longer started the transport, and no other letter shortcut worked. On macOS an Escape, or an arrow at the end of the text, typed in a page's text field no longer goes to the DAW.
 - A page with a folder (`UI_DIR`) can play the sounds and videos in it: a part of a file is served when a part is asked for. On macOS an `<audio>` or a `<video>` did not load at all, and on Windows it could not be sought in and always played from its start. `m4a`, `aac`, `opus`, `webm` and `mov` are served as what they are.
 - Linux: two plugins whose page is a folder (`UI_DIR`) can be open in one host. WebKitGTK keeps the first handler of a scheme for a whole process, so the second plugin's editor stayed blank; and a host that unloaded the first and then opened another could crash. What a page stored is kept.

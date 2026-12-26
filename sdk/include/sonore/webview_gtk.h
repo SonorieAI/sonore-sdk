@@ -69,6 +69,8 @@ struct Api {
   int (*gdk_event_get_keycode)(const void*, unsigned short*) = nullptr;
   int (*gdk_event_get_state)(const void*, unsigned*) = nullptr;
   unsigned (*gdk_event_get_time)(const void*) = nullptr;
+  int (*gdk_event_get_keyval)(const void*, unsigned*) = nullptr;
+  void (*webkit_web_view_execute_editing_command)(GtkWidgetPtr, const char*) = nullptr;
   char** (*gtk_selection_data_get_uris)(const void*) = nullptr;
   char* (*g_filename_from_uri)(const char*, char**, void**) = nullptr;
   void (*g_strfreev)(char**) = nullptr;
@@ -244,6 +246,8 @@ inline Api& api() {
     bindOptional(gtk, "gdk_event_get_keycode", &api.gdk_event_get_keycode);
     bindOptional(gtk, "gdk_event_get_state", &api.gdk_event_get_state);
     bindOptional(gtk, "gdk_event_get_time", &api.gdk_event_get_time);
+    bindOptional(gtk, "gdk_event_get_keyval", &api.gdk_event_get_keyval);
+    bindOptional(wk, "webkit_web_view_execute_editing_command", &api.webkit_web_view_execute_editing_command);
     bindOptional(gtk, "gtk_selection_data_get_uris", &api.gtk_selection_data_get_uris);
     bindOptional(gtk, "g_filename_from_uri", &api.g_filename_from_uri);
     bindOptional(gtk, "g_strfreev", &api.g_strfreev);
@@ -974,11 +978,26 @@ private:
     static_cast<WebViewHost*>(self)->dropped_ = std::move(files);
   }
 
+  /** Ctrl+Z in a text field, and with Shift the other way: WebKitGTK has the
+   *  commands and leaves the keys to the program around it. */
+  int undoTyping(void* event) {
+    Api& a = api();
+    unsigned key = 0, state = 0;
+    if (!a.gdk_event_get_keyval || !a.webkit_web_view_execute_editing_command ||
+        !a.gdk_event_get_keyval(event, &key) || (key != 'z' && key != 'Z'))
+      return 0;
+    a.gdk_event_get_state(event, &state);
+    constexpr unsigned kShift = 1u, kControl = 4u, kAlt = 8u;
+    if ((state & (kControl | kAlt)) != kControl) return 0;
+    a.webkit_web_view_execute_editing_command(webview_, (state & kShift) ? "Redo" : "Undo");
+    return 1;
+  }
+
   /** A key the page had and did not use. */
   static int onKeyUnused(GtkWidgetPtr, void* event, void* self) {
     auto* host = static_cast<WebViewHost*>(self);
     Api& a = api();
-    if (host->captureKeys) return 0;
+    if (host->captureKeys) return host->undoTyping(event);
     // A host that embeds by the protocol (GtkSocket) saw the key before it
     // gave it to us, and would only give it to us again. The focus it gives by
     // that protocol is what tells it from the rest; gtk_plug_get_embedded()

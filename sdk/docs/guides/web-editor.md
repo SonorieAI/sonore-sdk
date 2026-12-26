@@ -217,7 +217,10 @@ WebView2 keeps them for the next open. A page should still work if
 A key the page does not use goes on to the DAW, so the spacebar still starts
 the transport after a click on the page. A key the page does use stays: call
 `preventDefault()` on its `keydown`. A text field keeps what is typed in it, and
-`sonore.captureKeys(true)` keeps everything until it is given back. On Linux
+`sonore.captureKeys(true)` keeps everything until it is given back. Copy, paste
+and undo work in a text field on every platform. For a button that copies, select
+the text and call `document.execCommand('copy')`: `navigator.clipboard` is there
+only when the page has an address (see [Per platform](#per-platform)). On Linux
 and macOS the arrow keys go on only when the page has nothing to do with them.
 
 ## Per platform

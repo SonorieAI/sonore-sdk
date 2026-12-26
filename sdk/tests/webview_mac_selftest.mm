@@ -17,6 +17,8 @@
 
 #import <Cocoa/Cocoa.h>
 
+#import <WebKit/WebKit.h>
+
 #include <sonore/webview_cocoa.h>
 
 #include <cmath>
@@ -62,7 +64,10 @@ static void check(bool ok, const std::string& what) {
 - (NSWindow*)mainWindow { return front; }
 - (BOOL)isActive { return YES; }
 - (void)sendEvent:(NSEvent*)e {
-  if ([e type] == NSEventTypeKeyDown || [e type] == NSEventTypeKeyUp) [front sendEvent:e];
+  if ([e type] == NSEventTypeKeyDown && ([e modifierFlags] & NSEventModifierFlagCommand)) {
+    // As AppKit does: the views of the key window, and then the menu.
+    if (![front performKeyEquivalent:e]) [[self mainMenu] performKeyEquivalent:e];
+  } else if ([e type] == NSEventTypeKeyDown || [e type] == NSEventTypeKeyUp) [front sendEvent:e];
   else [super sendEvent:e];
 }
 @end
@@ -101,6 +106,7 @@ struct Page {
     [window orderBack:nil];
     view.onMessage = [this](const BridgeMessage& m) {
       if (m.kind == BridgeMessage::Kind::Set) said.push_back(m.value);
+      if (m.kind == BridgeMessage::Kind::CaptureKeys) view.captureKeys = m.value >= 0.5; // as a wrapper does
       if (m.kind == BridgeMessage::Kind::ChooseFile) files.push_back(m);
     };
     if (folder) view.setAssets(folder);
@@ -211,6 +217,111 @@ static void keys() {
   key("nor an arrow", asked, @"\uF703", 124, false);
 }
 
+// ── Command and a key ──
+
+static std::string took; // who, and what
+@interface SelftestDaw : NSObject
+- (void)menu:(NSMenuItem*)item;
+@end
+@implementation SelftestDaw
+- (void)menu:(NSMenuItem*)item { took += "the host's " + std::string([[item title] UTF8String]); }
+@end
+// In the place of WKWebView's own, for as long as this runs: the clipboard is
+// the user's, and nothing here reads it or writes to it.
+static void instead(id, SEL selector, id) { took += std::string("the page's ") + sel_getName(selector); }
+
+static void command(const char* what, const char* body, NSString* character, unsigned short code,
+                    const std::string& wanted, NSEventModifierFlags also = 0) {
+  @autoreleasepool {
+    Page page(std::string(body) +
+                  "<script>addEventListener('keydown',function(){say(1)},true);"
+                  "addEventListener('load',function(){setTimeout(function(){say(9)},500)})</script>",
+              bridgeOfOne());
+    until([&] { return !page.said.empty(); }, 60);
+    [page.window makeFirstResponder:[[page.host subviews] objectAtIndex:0]];
+    page.said.clear();
+    took.clear();
+    [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown
+                                           location:NSZeroPoint
+                                      modifierFlags:NSEventModifierFlagCommand | also
+                                          timestamp:[[NSProcessInfo processInfo] systemUptime]
+                                       windowNumber:[page.window windowNumber]
+                                            context:nil
+                                         characters:character
+                        charactersIgnoringModifiers:character
+                                          isARepeat:NO
+                                            keyCode:code]];
+    until([&] { return !page.said.empty(); }, 20);
+    if (wanted.empty()) turn(1.0);
+    else until([] { return !took.empty(); }, 10);
+    check(!page.said.empty() && took == wanted, std::string(what) + (took.empty() ? "" : " (" + took + ")"));
+  }
+}
+
+static void commands() {
+  std::printf("Command and a key, in a host whose Edit menu is its own\n");
+  IMP kept[4];
+  const SEL edits[4] = {@selector(copy:), @selector(cut:), @selector(paste:), @selector(selectAll:)};
+  for (int i = 0; i < 4; ++i) kept[i] = class_replaceMethod([WKWebView class], edits[i], (IMP) instead, "v@:@");
+  SelftestDaw* daw = [[SelftestDaw alloc] init];
+  NSMenu* bar = [[NSMenu alloc] init];
+  NSMenuItem* top = [[NSMenuItem alloc] init];
+  NSMenu* edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+  for (NSString* item in @[ @"Copy c", @"Cut x", @"Paste v", @"All a", @"Undo z", @"Save s" ]) {
+    NSArray* parts = [item componentsSeparatedByString:@" "];
+    [[edit addItemWithTitle:parts[0] action:@selector(menu:) keyEquivalent:parts[1]] setTarget:daw];
+  }
+  [bar addItem:top];
+  [top setSubmenu:edit];
+  [NSApp setMainMenu:bar];
+  const char* field = "<input id=a value=hello><script>a.focus()</script>";
+  command("typing in a field, Command-C is the field's", field, @"c", 8, "the page's copy:");
+  command("and X", field, @"x", 7, "the page's cut:");
+  command("and V", field, @"v", 9, "the page's paste:");
+  command("and A", field, @"a", 0, "the page's selectAll:");
+  command("Undo with nothing typed is nobody's", field, @"z", 6, "");
+  command("Save is the host's", field, @"s", 1, "the host's Save");
+  command("with no field, Paste is the host's", "<p>hi", @"v", 9, "the host's Paste");
+  command("a page that takes the key keeps it",
+          "<input id=a><script>a.focus();addEventListener('keydown',function(e){e.preventDefault()})</script>", @"v", 9,
+          "");
+
+  // Something typed, undone and done again, all in the page.
+  @autoreleasepool {
+    Page page("<input id=a><script>a.focus();a.oninput=function(){say(a.value.length+100)};"
+              "addEventListener('load',function(){setTimeout(function(){say(9)},500)})</script>",
+              bridgeOfOne());
+    until([&] { return !page.said.empty(); }, 60);
+    [page.window makeFirstResponder:[[page.host subviews] objectAtIndex:0]];
+    page.said.clear();
+    took.clear();
+    auto press = [&](NSString* c, unsigned short code, NSEventModifierFlags flags) {
+      const size_t had = page.said.size();
+      for (const NSEventType type : {NSEventTypeKeyDown, NSEventTypeKeyUp})
+        [NSApp sendEvent:[NSEvent keyEventWithType:type
+                                               location:NSZeroPoint
+                                          modifierFlags:flags
+                                              timestamp:[[NSProcessInfo processInfo] systemUptime]
+                                           windowNumber:[page.window windowNumber]
+                                                context:nil
+                                             characters:c
+                            charactersIgnoringModifiers:c
+                                              isARepeat:NO
+                                                keyCode:code]];
+      until([&] { return page.said.size() > had; }, 20);
+      return page.said.size() > had ? page.said.back() : -1.0;
+    };
+    check(press(@"k", 40, 0) == 101, "a letter is typed");
+    check(![[page.window undoManager] canUndo], "which is not in the undo list of the host's window");
+    check(press(@"z", 6, NSEventModifierFlagCommand) == 100, "Command-Z takes it back");
+    check(press(@"Z", 6, NSEventModifierFlagCommand | NSEventModifierFlagShift) == 101, "and with Shift, puts it there");
+    check(took.empty(), "and the host is asked to undo nothing");
+  }
+  [NSApp setMainMenu:nil];
+  for (int i = 0; i < 4; ++i) class_replaceMethod([WKWebView class], edits[i], kept[i], "v@:@");
+  [edit release], [top release], [bar release], [daw release];
+}
+
 static void folder() {
   std::printf("a page's folder\n");
   const uint32_t seconds = 20, bytes = 8000 * seconds;
@@ -304,6 +415,7 @@ int main() {
     [SelftestApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     keys();
+    commands();
     folder();
     drops();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
