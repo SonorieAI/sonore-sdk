@@ -530,6 +530,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- An SVG with clipped or masked groups inside each other cannot hold an editor up: each group was measured with all it holds, uncounted, and a 110 KB file of fifty in one another took 70 seconds to open. Measuring has a limit now, as drawing has.
 - A variable font cannot make its letters take for ever: what one glyph's deltas may cost is bounded, as its points and parts are. 10,000 points with 4,095 sets of deltas fit in 25 KB, and a hundred letters of them took 14 seconds to measure. Real fonts are drawn as they were.
 - Text with hundreds of thousands of marks on one letter is laid out at once where the font places them: each added up the widths of all the glyphs back to its letter. 300,000 took 19 seconds and take 0.1.
 - Text with thousands of accents, vowel signs or other marks on one letter is laid out at once. Each mark looked through all the others for the letter it sits on, and 60 KB of them, which the name of a downloaded preset may hold, froze an editor for a quarter of a minute. No glyph has moved: compared over 305 fonts.

@@ -33,6 +33,8 @@
 #include <sonore/gfx/bitmap.h>
 #include <sonore/gfx/uri_list.h>
 #include <sonore/gfx/graphics.h>
+#include <sonore/gfx/gif.h>
+#include <sonore/gfx/jpeg.h>
 #include <sonore/gfx/png.h>
 #include <sonore/gfx/svg.h>
 #include <sonore/gfx/text_shaper.h>
@@ -587,6 +589,17 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
   if (target == "png") {
     const sonore::gfx::PngImage img = sonore::gfx::PngDecoder::decode(d, n);
     g_sink += img.ok() ? img.bitmap.width() : -1;
+  } else if (target == "jpeg") {
+    sonore::gfx::JpegDecoder::Options options;
+    options.maxPixels = 1u << 20; // a size turned into 60,000 x 1,000 is refused, not a second of grey
+    const sonore::gfx::JpegImage img = sonore::gfx::JpegDecoder::decode(d, n, options);
+    g_sink += img.ok() ? img.bitmap.width() + img.orientation : -1;
+  } else if (target == "gif") {
+    sonore::gfx::GifDecoder::Options options;
+    options.maxPixels = 1u << 20;
+    options.maxTotalPixels = 1u << 22;
+    const sonore::gfx::GifImage img = sonore::gfx::GifDecoder::decode(d, n, options);
+    g_sink += img.ok() ? img.bitmap.width() + (long) img.frames.size() + img.durationMs() : -1;
   } else if (target == "ttf") {
     sonore::gfx::Typeface face;
     if (face.load(b)) {
@@ -1085,6 +1098,15 @@ int main(int argc, char** argv) {
   fromFile("stream", "ref16.caf");
   fromFile("w64", "ref16.w64");
   fromFile("stream", "ref16.w64");
+
+  // Last, as a job's seed is its position: those above replay as they were.
+  // Baseline and progressive, restarts, a scan per component, odd sampling, CMYK.
+  for (const char* name : {"baseline_420", "progressive_444", "restart_progressive", "separate_scans", "sampling_mixed",
+                           "cmyk", "orient_6"})
+    fromFile("jpeg", (std::string("images/") + name + ".jpg").c_str());
+  // Frames that keep and restore what is under them, passes, palettes, a full code table.
+  for (const char* name : {"anim_keep", "anim_pillow", "interlaced", "local_tables", "lzw_deferred"})
+    fromFile("gif", (std::string("images/") + name + ".gif").c_str());
 
   std::printf("Sonore SDK parser fuzz: %zu iterations per phase\n", iterations);
   size_t total = 0;

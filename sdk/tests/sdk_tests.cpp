@@ -23913,6 +23913,20 @@ static void testGfxSvgDocuments() {
                   d.error().c_str());
     check(d.numShapes() > 0 && d.numShapes() < 1000 && !d.error().empty(), msg);
   }
+  {
+    // Each clipped group is measured before it is drawn, with all it holds:
+    // fifty in one another, used 2,000 times, was 70 seconds.
+    std::string doc = "<svg viewBox=\"0 0 10 10\"><defs><clipPath id=\"c\" clipPathUnits=\"objectBoundingBox\">"
+                      "<rect width=\"1\" height=\"1\"/></clipPath><g id=\"g\">" +
+                      repeated("<g clip-path=\"url(#c)\">", 50) + "<path d=\"M0 0" + repeated("L1 9L9 1", 10000) +
+                      "\"/>" + repeated("</g>", 50) + "</g></defs>" + repeated("<use href=\"#g\"/>", 2000) + "</svg>";
+    const auto began = std::chrono::steady_clock::now();
+    const Drawable d = Drawable::parse(doc);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    std::snprintf(msg, sizeof(msg), "fifty clipped groups in one another, used 2,000 times, stop at %d shapes in "
+                  "%.2f s: \"%s\"", d.numShapes(), seconds, d.error().c_str());
+    check(d.numShapes() > 0 && !d.error().empty() && seconds < 15.0, msg);
+  }
   check(svgSink > 0, "the hostile documents still drew what they could");
 }
 

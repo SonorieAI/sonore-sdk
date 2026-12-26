@@ -524,6 +524,7 @@ private:
     static constexpr size_t kMaxRules = 4000;
     static constexpr size_t kMaxStyleWork = 4000000; // declarations kept and applied: spendStyle()
     static constexpr size_t kMaxReadBytes = 64u << 20; // attributes read, once per drawing: spendReading()
+    static constexpr size_t kMaxMeasuredBytes = 64u << 20; // the same, read to find a group's bounds: boundsInto()
     static constexpr size_t kMaxCharacters = 200000; // laid out, over the whole document
 
     // ── The tree ───────────────────────────────────────────────────────────
@@ -1687,12 +1688,16 @@ private:
      * once pays its own size.
      */
     bool spendReading(int node) const {
-      size_t bytes = 0;
-      for (const auto& a : nodes_[(size_t) node].attributes) bytes += a.first.size() + a.second.size();
-      readBytes_ += bytes;
+      readBytes_ += attributeBytes(node);
       if (readBytes_ <= kMaxReadBytes) return true;
       exhausted_ = true;
       return false;
+    }
+
+    size_t attributeBytes(int node) const {
+      size_t bytes = 0;
+      for (const auto& a : nodes_[(size_t) node].attributes) bytes += a.first.size() + a.second.size();
+      return bytes;
     }
 
     void render(int node, const Context& parent, int depth, bool inMask) {
@@ -2224,8 +2229,17 @@ private:
 
     void boundsInto(int node, const Transform& t, const Rect& viewport, int depth, float& x0,
                     float& y0, float& x1, float& y1) const {
-      if (depth > kMaxDepth) return;
+      if (depth > kMaxDepth || exhausted_) return;
       const Node& n = nodes_[(size_t) node];
+      // Paid for as drawing it is, from an allowance of its own: a group
+      // clipped or masked by its box reads all it holds, so fifty of them
+      // one in another read the innermost fifty times for each time it is
+      // drawn, and a 110 KB file took 70 seconds.
+      measuredBytes_ += attributeBytes(node) + sizeof(Node);
+      if (measuredBytes_ > kMaxMeasuredBytes) {
+        exhausted_ = true;
+        return;
+      }
       if (isShape(n.name)) {
         Path p;
         if (!buildShape(node, viewport, p)) return;
@@ -3152,6 +3166,7 @@ private:
     mutable std::vector<char> cascadeDone_;
     mutable size_t styleWork_ = 0;
     mutable size_t readBytes_ = 0;
+    mutable size_t measuredBytes_ = 0;
     std::unordered_map<std::string, int> ids_;
     std::vector<int> active_;
     size_t rendered_ = 0, points_ = 0;
