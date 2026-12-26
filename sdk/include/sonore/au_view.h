@@ -140,26 +140,15 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
       tellHostGesture(unit, message.index, message.kind == BridgeMessage::Kind::GestureBegin);
       return;
     }
-    case BridgeMessage::Kind::LoadPreset: {
-      // The whole set in one step, as the host's own preset change writes it:
-      // a block runs on all of the preset or none of it. Queued one value at
-      // a time, the audio thread applied whatever part of the queue it found,
-      // and blocks ran on half of one preset and half of the other -- the tear
-      // VST3's page load had (208222a). Through the bounded helper too, so a
-      // descriptor declaring more parameters than SONORE_NUM_PARAMS is
-      // refused rather than written past the arrays.
-      float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
-      if (!clapwrap::factoryPresetValues(kDesc, message.index, values, SONORE_NUM_PARAMS)) return;
-      clapwrap::writeParamsTogether(&unit->shared, [&] {
-        for (int i = 0; i < kDesc.numParams; ++i) unit->shared.params[i] = values[i];
-      });
-      for (int i = 0; i < kDesc.numParams; ++i) {
-        unit->shared.uiEcho[i] = values[i];
-        tellHostValue(unit, i, values[i]);
-      }
-      clapwrap::presetsOf(&unit->shared).noteFactoryPresetApplied(message.index);
+    case BridgeMessage::Kind::LoadPreset:
+      // Through the state path, as the native editor's preset bar loads one:
+      // the whole set in one step, so a block runs on all of the preset or
+      // none of it, and the host told it was a LOAD (announceOwnStateLoad)
+      // and which preset is the present one (announcePresetSelected). This
+      // set every parameter through the host instead, one edit each, and the
+      // host's own preset menu stayed on the preset before.
+      clapwrap::loadPresetByIndex(&unit->shared, message.index);
       return;
-    }
     case BridgeMessage::Kind::ChooseFile: {
       std::string path;
       if (!clapwrap::fileForPage(unit->shared, message, &path)) return;

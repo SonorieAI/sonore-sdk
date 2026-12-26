@@ -56,9 +56,11 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -178,6 +180,11 @@ inline bool isBypassId(AAX_CParamID id) {
  *  instrument's bypass as its own mute. */
 inline bool hasBypass() { return !kDesc.isInstrument; }
 
+/** Avid's SDK renamed these two between 2.8 and 2.10 (AAX_EPlugInCategory_...
+ *  became AAX_ePlugInCategory_...); the numbers are what the host reads. */
+constexpr uint32_t kCategoryEffect = 0x00002000;
+constexpr uint32_t kCategoryMidiEffect = 0x00010000;
+
 /** Where Pro Tools files the plugin in its menus, from the descriptor's
  *  category word. An instrument is a software generator whatever it says. */
 inline uint32_t categoryOf() {
@@ -200,8 +207,8 @@ inline uint32_t categoryOf() {
   if (has("dither")) return AAX_ePlugInCategory_Dither;
   if (has("spatial") || has("pan") || has("stereo") || has("imag"))
     return AAX_ePlugInCategory_SoundField;
-  if (kDesc.producesMidi) return AAX_ePlugInCategory_MIDIEffect;
-  return AAX_ePlugInCategory_Effect;
+  if (kDesc.producesMidi) return kCategoryMidiEffect;
+  return kCategoryEffect;
 }
 
 /** "1.2.3" packed as AU packs it: major << 16 | minor << 8 | patch. */
@@ -351,7 +358,11 @@ public:
     // A preset loaded from the editor reaches the host through this object's
     // parameters, not through a clap host -- the shared instance has none.
     shared.formatContext = this;
-    shared.onOwnStateLoad = [](void* context) { static_cast<Effect*>(context)->syncHostParams(); };
+    shared.onParamsReplaced = [](void* context) { static_cast<Effect*>(context)->editsReplaced(); };
+    shared.onOwnStateLoad = [](void* context) {
+      static_cast<Effect*>(context)->syncHostParams();
+      static_cast<Effect*>(context)->tellHostReplacedEdits();
+    };
     shared.onPresetSelected = [](void* context) { static_cast<Effect*>(context)->syncHostParams(); };
   }
 
@@ -441,10 +452,40 @@ public:
 
   // ── Parameters ─────────────────────────────────────────────────────────────
 
+  /**
+   * [main thread] The user moved `index` on the plugin's own face, where it
+   * already is `plain`. The host is asked for it, and answers with
+   * UpdateParameterNormalizedValue when it gets to it.
+   *
+   * By then the control may have moved on. A drag's answers walked the knob
+   * back through where it had been, and one that came after a preset, an undo
+   * or a session put that one control back over it. So what was asked for is
+   * remembered: an answer to anything but the newest edit is not news, nor is
+   * one to an edit that a load has replaced.
+   */
+  void editByUser(int index, float plain) {
+    const ParamInfo& p = kDesc.params[index];
+    // As the AAX library is about to send it: through the taper and back.
+    const Taper taper(index);
+    const double asked = taper.RealToNormalized(
+        taper.NormalizedToReal(toNormalisedValue(p, clampToRange(p, plain))));
+    {
+      std::lock_guard<std::mutex> lock(editsLock);
+      std::vector<AskedEdit>& asks = asked_[index];
+      if (asks.size() >= 512) asks.erase(asks.begin()); // a host that never answers
+      asks.push_back({asked, false});
+    }
+    SetParameterNormalizedValue(paramId(index), asked);
+  }
+
   /** Every change, from automation, the host's controls or our own editor, as
    *  the host settles it: into the value the audio thread reads. */
   AAX_Result UpdateParameterNormalizedValue(AAX_CParamID id, double value,
                                             AAX_EUpdateSource source) override {
+    const int edited = paramIndexOf(id);
+    if (edited >= 0 && isOldNews(edited, value)) // the host is answered with where it is now
+      return AAX_CEffectParameters::UpdateParameterNormalizedValue(
+          id, toNormalisedValue(kDesc.params[edited], shared.params[edited]), source);
     const AAX_Result result = AAX_CEffectParameters::UpdateParameterNormalizedValue(id, value, source);
     if (result != AAX_SUCCESS) return result;
     if (isBypassId(id)) {
@@ -638,6 +679,48 @@ public:
   }
 
 private:
+  /** An edit the host was asked for and has not answered. `replaced`: a load
+   *  has gone over it since. A lock, and not on the audio thread: the AAX
+   *  library takes one of its own for every value it is given. */
+  struct AskedEdit {
+    double value;
+    bool replaced;
+  };
+  std::mutex editsLock;
+  std::vector<AskedEdit> asked_[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+
+  /** Is `value` the host's answer to an edit that is no longer the newest? */
+  bool isOldNews(int index, double value) {
+    std::lock_guard<std::mutex> lock(editsLock);
+    std::vector<AskedEdit>& asks = asked_[index];
+    for (size_t i = 0; i < asks.size(); ++i) {
+      if (std::fabs(asks[i].value - value) >= 1e-6) continue; // a host may keep it as a float
+      const bool old = asks[i].replaced || i + 1 < asks.size();
+      asks.erase(asks.begin(), asks.begin() + (std::ptrdiff_t) i + 1); // answered, with those before it
+      return old;
+    }
+    return false; // the host's own: automation, a control surface, its undo
+  }
+  /** [main thread] Every value is about to be replaced. */
+  void editsReplaced() {
+    std::lock_guard<std::mutex> lock(editsLock);
+    for (auto& asks : asked_)
+      for (AskedEdit& a : asks) a.replaced = true;
+  }
+  /** [main thread] After a load of the plugin's own: the host holds edits the
+   *  load replaced, and would keep them. It is asked for what those controls
+   *  are now -- those alone, or a preset would write every automation lane. */
+  void tellHostReplacedEdits() {
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+      bool owed;
+      {
+        std::lock_guard<std::mutex> lock(editsLock);
+        owed = !asked_[i].empty() && asked_[i].back().replaced;
+      }
+      if (owed) editByUser(i, shared.params[i]);
+    }
+  }
+
   /** [audio thread] Notes and controllers from Pro Tools' MIDI node, at their
    *  offsets within the call. */
   void readMidi(AAX_IMIDINode* node, int32_t frames) {
@@ -1014,8 +1097,7 @@ private:
     host.setParameter = [e, queue = host.setParameter](int index, float plain) {
       queue(index, plain);
       if (!uiMayWrite(kDesc, index)) return;
-      const ParamInfo& p = kDesc.params[index];
-      e->SetParameterNormalizedValue(paramId(index), toNormalisedValue(p, clampToRange(p, plain)));
+      e->editByUser(index, plain);
     };
     host.beginGesture = [e, queue = host.beginGesture](int index) {
       queue(index);
@@ -1166,7 +1248,7 @@ private:
         // old value back on the next tick.
         e->shared.params[message.index] = plain;
         e->shared.uiEcho[message.index] = plain;
-        e->SetParameterNormalizedValue(paramId(message.index), toNormalisedValue(p, plain));
+        e->editByUser(message.index, plain);
         break;
       }
       case BridgeMessage::Kind::GestureBegin:

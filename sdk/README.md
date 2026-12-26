@@ -634,7 +634,7 @@ built this way exports every format's -- the `.clap` also answers
 | VST3 | Steinberg **C ABI** header, BSD-3 | proven on Windows + Linux |
 | AU | Apple frameworks | proven on macOS CI: `auval` passes six of the eight example AUs (not yet run on the sampler and reverb), zero warnings |
 | LV2 | ISC headers | proven on Windows + Linux |
-| AAX | Avid's AAX SDK, the developer's own copy, **not vendored** | AAX Native, mono and stereo: every example builds on Windows against SDK 2.9.0, see below |
+| AAX | Avid's AAX SDK, the developer's own copy, **not vendored** | AAX Native, mono and stereo: every example builds on Windows against SDK 2.8 to 2.10, see below |
 
 VST3 is built against Steinberg's one-file C ABI rather than their C++ SDK: the
 header is BSD-3, so the wrapper is our code and the plugin links no framework.
@@ -644,7 +644,7 @@ VST3; the VST name and logo are optional and follow their usage guidelines.
 **AAX is built against the developer's own copy of Avid's SDK.** Avid gives the
 AAX SDK to registered developers (developer.avid.com/aax), under their licence
 or the GPLv3, and this repository does not carry it. `aax_wrapper.h` is our
-code, written against SDK 2.9.0; `sonore_add_aax()` compiles it, with the AAX
+code, for SDK 2.8 and later; `sonore_add_aax()` compiles it, with the AAX
 library built from the SDK's sources, when `SONORE_AAX_SDK_ROOT` points at the
 unpacked SDK, and skips loudly when it does not:
 

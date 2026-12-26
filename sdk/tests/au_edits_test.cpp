@@ -5,6 +5,7 @@
 // writes automation and undo steps. macOS only.
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
+#include <sonore/presets.h>
 
 #include <cmath>
 #include <cstdio>
@@ -25,6 +26,8 @@ static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"gain", "Gain", "dB", -60.0f, 6.0f, 0.0f, 0},
     {"tone", "Tone", "", 0.0f, 1.0f, 0.5f, 0},
 };
+static const float kSoft[SONORE_NUM_PARAMS] = {-20.0f, 0.25f};
+static const sonore::Preset kPresetTable[] = {{"Soft", kSoft, SONORE_NUM_PARAMS}};
 static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.auedits";
@@ -32,6 +35,8 @@ static sonore::PluginDescriptor describe() {
   d.vendor = "Sonorie";
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
+  d.presets = kPresetTable;
+  d.numPresets = 1;
   d.editor = sonore::EditorKind::Native;
   d.editorLimits.minWidth = 400;
   d.editorLimits.minHeight = 300;
@@ -78,6 +83,8 @@ bool heardDrag(AudioUnitParameterID id, float value) {
   return begun && moved && ended && clean;
 }
 AudioUnit g_unit = nullptr;
+int g_presetTold = 0;
+void onPreset(void*, AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement) { ++g_presetTold; }
 } // namespace
 
 int main() {
@@ -143,6 +150,29 @@ int main() {
   AudioUnitSetParameter(handle, 0, kAudioUnitScope_Global, 0, 0.0f, 0);
   au::drainUiEvents(unit);
   check(valueOf(0) == 0.0f, "an edit the host undoes while stopped stays undone at the next block");
+
+  // A factory preset chosen on the page.
+  AudioUnitAddPropertyListener(handle, kAudioUnitProperty_PresentPreset, &onPreset, nullptr);
+  g_heard.clear();
+  BridgeMessage pick;
+  pick.kind = BridgeMessage::Kind::LoadPreset;
+  pick.index = 0;
+  au::viewOnMessage(unit, pick);
+  letItArrive();
+  check(valueOf(0) == -20.0f && valueOf(1) == 0.25f, "a preset chosen on the page is loaded");
+  bool taken = false;
+  for (const Heard& h : g_heard) taken = taken || h.type != kAudioUnitEvent_ParameterValueChange;
+  std::printf("  ---- %zu event(s) ----\n", g_heard.size());
+  check(!g_heard.empty() && !taken, "...the host hears of the new values, and of no knob taken");
+  g_heard.clear();
+  AUPreset present{};
+  UInt32 presentSize = sizeof(present);
+  AudioUnitGetProperty(handle, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &present, &presentSize);
+  check(g_presetTold > 0 && present.presetNumber == 0 && present.presetName &&
+            CFStringCompare(present.presetName, CFSTR("Soft"), 0) == kCFCompareEqualTo,
+        "...and its preset menu is told which one it is");
+  if (present.presetName) CFRelease(present.presetName);
+  AudioUnitRemovePropertyListenerWithUserData(handle, kAudioUnitProperty_PresentPreset, &onPreset, nullptr);
 
   // The editor's corner dragged. The host watches the view it was given, so
   // that view is what has to change size, and the editor with it.

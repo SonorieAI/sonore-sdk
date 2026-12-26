@@ -246,6 +246,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 
   enable_testing()
 
+  # The AAX wrapper's data model, against Avid's own library.
+  if(TARGET sonore_aax_library)
+    add_executable(aax_test tests/aax_test.cpp)
+    target_link_libraries(aax_test PRIVATE sonore_sdk sonore_aax_library)
+    add_test(NAME aax COMMAND aax_test)
+  endif()
+
   # The guides' code (sdk/docs/guides), built -- and run where a block says
   # so -- with the tests, so a guide whose code stopped compiling fails here.
   include("${CMAKE_CURRENT_SOURCE_DIR}/tests/doc_snippets.cmake")
