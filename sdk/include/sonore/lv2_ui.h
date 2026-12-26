@@ -444,6 +444,7 @@ struct UiInstance {
  * [main-thread], and modal: this does not return until the user is done.
  */
 inline void chooseFileForPage(UiInstance* ui, const BridgeMessage& m) {
+  if (ui->dialogsOpen > 0 && m.path.empty()) return; // one is enough
   void* parent = ui->webview.nativeWindow();
   ++ui->dialogsOpen;
   const std::string path = m.path.empty() ? FileDialog::byMode(m.mode, parent) : m.path;

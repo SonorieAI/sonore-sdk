@@ -58,6 +58,14 @@ static const clap_plugin_t* g_clap = nullptr;
 static Steinberg_Vst_IComponent* g_vst3 = nullptr;
 
 static std::string justAnswer(const std::string&) { return "/a/kick.wav"; }
+static int g_dialogs = 0;
+static std::string askAgainThenAnswer(const std::string&) {
+  BridgeMessage again;
+  again.kind = BridgeMessage::Kind::ChooseFile;
+  again.purpose = "sample";
+  if (++g_dialogs == 1) clapwrap::chooseFileForPage(clapwrap::self(g_clap), again);
+  return "/a/kick.wav";
+}
 static std::string removeThenAnswer(const std::string&) {
   if (g_clap) g_clap->destroy(g_clap);
   if (g_vst3) {
@@ -91,6 +99,12 @@ int main() {
   FileDialog::standIn() = justAnswer;
   clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
   count("CLAP", false);
+  FileDialog::standIn() = askAgainThenAnswer;
+  clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
+  check(g_dialogs == 1 && g_loaded == 1, "CLAP: asked again while the dialog is up, there is one dialog and one answer");
+  clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
+  check(g_dialogs == 2 && g_loaded == 2, "...and another once it has closed");
+  g_loaded = 0;
   FileDialog::standIn() = removeThenAnswer;
   clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
   count("CLAP", true);

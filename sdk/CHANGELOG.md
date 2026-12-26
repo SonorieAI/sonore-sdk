@@ -532,6 +532,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A double click on a page's Load button opens one file dialog. The second click waited behind the first dialog and opened another as it closed; a page may ask for the same purpose again a second later, or as soon as it was answered.
 - A plugin removed, or a project closed, while the plugin's file dialog is up no longer takes the DAW down. The dialog runs the DAW's message loop, and the answer was handed to a plugin that had been destroyed in it: CLAP, VST3, AU and AAX; LV2 was guarded. The preset bar's Import and Export had the same fault when the editor was closed.
 - An editor the host hides while a key of its on-screen keyboard or a knob is held lets go of it. The note rang on, for up to half a minute with a web page on Windows, and the parameter stayed held, with its automation overridden. The same for a native window on every platform; the press ends without a click. A page's `begin` for a parameter it already holds, and an `end` for one it does not, are no longer passed to the host.
 - A web page on Windows fits the window the DAW gives it at any scale. The window was sized by the scale the host states and the page was drawn at the screen's, times the text size chosen in Windows: in a host that stated none on a 150% screen the page was cut off at two thirds, and in one with a zoom of its own it did not grow with its window. The page is drawn at the host's scale now, as the native editor is.

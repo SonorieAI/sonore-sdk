@@ -10,7 +10,12 @@
 #include <cstdio>
 #include <vector>
 
+static int g_living = 0, g_loaded = 0, g_loadedByTheDead = 0;
+
 struct SonoreDsp {
+  SonoreDsp() { ++g_living; }
+  ~SonoreDsp() { --g_living; }
+  void loadFile(const char*, const char*) { ++(g_living ? g_loaded : g_loadedByTheDead); }
   void prepare(const sonore::ProcessSpec&) {}
   void process(sonore::AudioBlock<float>&, const float*) {}
 };
@@ -72,6 +77,7 @@ bool heardDrag(AudioUnitParameterID id, float value) {
   g_heard.clear();
   return begun && moved && ended && clean;
 }
+AudioUnit g_unit = nullptr;
 } // namespace
 
 int main() {
@@ -177,7 +183,22 @@ int main() {
   }
 
   AUListenerDispose(listener);
-  AudioComponentInstanceDispose(handle);
+  // A file for the page, and then one the host closes the unit under.
+  BridgeMessage ask;
+  ask.kind = BridgeMessage::Kind::ChooseFile;
+  ask.purpose = "sample";
+  g_unit = handle;
+  FileDialog::standIn() = [](const std::string&) { return std::string("/a/kick.wav"); };
+  au::viewOnMessage(unit, ask);
+  check(g_loaded == 1, "a file chosen for the page reaches the unit");
+  FileDialog::standIn() = [](const std::string&) {
+    AudioComponentInstanceDispose(g_unit);
+    return std::string("/a/kick.wav");
+  };
+  au::viewOnMessage(unit, ask);
+  FileDialog::standIn() = nullptr;
+  check(g_living == 0 && g_loaded == 1 && g_loadedByTheDead == 0,
+        "closed while the dialog is up, it is handed nothing");
   std::printf(g_failures ? "AU EDITS TEST FAILED\n" : "AU EDITS TEST PASSED\n");
   return g_failures ? 1 : 0;
 }

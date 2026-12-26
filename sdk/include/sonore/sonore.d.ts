@@ -189,7 +189,9 @@ interface Sonore {
   captureKeys(on: boolean): void;
 
   /** A native file dialog. The answer arrives through onFile; an empty path
-   *  means the user cancelled, which is the common case. */
+   *  means the user cancelled, which is the common case. A double click asks
+   *  once: the same purpose again within a second is not a second dialog,
+   *  unless the first was answered. */
   chooseFile(purpose?: string, mode?: "open" | "save" | "folder"): void;
   onFile(callback: (purpose: string, path: string) => void): void;
   /** The files of a drop, given to the plugin as if chosen in a dialog: call

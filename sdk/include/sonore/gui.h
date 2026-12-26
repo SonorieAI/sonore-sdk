@@ -706,7 +706,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   js += "function fireChange(p){var v=vals();for(var i=0;i<changeCbs.length;i++){"
         "try{changeCbs[i](v,p?p.__i:-1,p?p.value:0);}catch(e){}}}\n";
   js += "var stateSeen=false;\n";
-  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],stateCbs=[],indCbs=[],"
+  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],filesAsked={},stateCbs=[],indCbs=[],"
         "deviceCbs=[],cpuCbs=[],specCbs=[],specOn=false,specIn=false;\n";
   // Every member is typed for a page in TypeScript by sonore.d.ts, beside this
   // header, and scripts/bridge-types.mjs fails the build when the two differ:
@@ -770,8 +770,14 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // A page with a text field turns this on while the field has focus and off
   // again when it loses it. Anything else should never call it.
   js += "  captureKeys:function(on){keysPage=!!on;keysTell();},\n";
-  js += "  chooseFile:function(purpose,mode){post({type:'file',"
-        "purpose:String(purpose||'file'),mode:String(mode||'open')});},\n";
+  //
+  // Asked twice in a second for the same thing is a double click, and is one
+  // question: the second waited behind the dialog and opened another as the
+  // first closed. An answer ends it sooner. Bounded, so that a page whose
+  // answer never came can ask again.
+  js += "  chooseFile:function(purpose,mode){purpose=String(purpose||'file');var t=performance.now();"
+        "if(t-filesAsked[purpose]<1000)return;filesAsked[purpose]=t;"
+        "post({type:'file',purpose:purpose,mode:String(mode||'open')});},\n";
   js += "  onFile:function(cb){if(typeof cb==='function')fileCbs.push(cb);},\n";
   // The files of a drop, to the DSP. The page has the drop event and, in it,
   // files without their paths: what is in them is a page's to read, where they
@@ -925,7 +931,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // leave a filename on screen for a sample that was unloaded.
   js += "api.__state=function(next){api.state=next||{};stateSeen=true;"
         "stateCbs.forEach(function(cb){try{cb(api.state);}catch(e){}});};\n";
-  js += "api.__file=function(purpose,path){"
+  js += "api.__file=function(purpose,path){delete filesAsked[purpose];"
         "fileCbs.forEach(function(cb){try{cb(purpose,path);}catch(e){}});};\n";
   js += "api.__devices=function(next){api.audioDevices=next||api.audioDevices;"
         "deviceCbs.forEach(function(cb){try{cb(api.audioDevices);}catch(e){}});};\n";

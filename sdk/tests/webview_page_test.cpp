@@ -358,6 +358,35 @@ static void testHiddenWhileHeld() {
   DestroyWindow(parent);
 }
 
+/** A double click on a page's Load button. Each click opened a dialog, the
+ *  second as the first closed. */
+static void testAskedTwice() {
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview ask test", WS_OVERLAPPEDWINDOW, 0, 0, 720, 460, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  std::string asked;
+  bool done = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::ChooseFile) asked += m.purpose + " ";
+    if (m.kind == BridgeMessage::Kind::Set) done = true;
+  };
+  const auto heard = [&] {
+    for (int i = 0; i < kPatience / 20 && !done; ++i) pump(20);
+    done = false;
+    return asked;
+  };
+  const std::string html = page("sonore.chooseFile('kick');sonore.chooseFile('kick');sonore.chooseFile('snare');"
+                                "sonore.set(0,0.5);");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    check(heard() == "kick snare ", "a file asked for twice in a moment is asked for once");
+    host.eval(fileAnswerScript("kick", ""));
+    host.eval("sonore.chooseFile('kick');sonore.set(0,0.6);");
+    check(heard() == "kick snare kick ", "and again as soon as it was answered");
+  }
+  host.destroy();
+  DestroyWindow(parent);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a web editor's page ──\n");
@@ -374,6 +403,7 @@ int main() {
   testDroppedFiles();
   testHostScale();
   testHiddenWhileHeld();
+  testAskedTwice();
 
   // A page that tries to leave. Cancelled, it is still there 1.5 s later to
   // say so; followed, its document would have been replaced by the error page

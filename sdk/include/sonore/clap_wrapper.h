@@ -1046,6 +1046,8 @@ struct Instance {
   /** Gone when this is, for a caller that a host may have closed the plugin
    *  under; see fileForPage. */
   std::shared_ptr<int> alive = std::make_shared<int>(0);
+  /** [main-thread] Its page's file dialog is up. */
+  bool choosingFile = false;
 
   SonoreDsp dsp{};
   /** The parameters as the host last set them, readable from any thread. */
@@ -5021,7 +5023,8 @@ inline bool showHostContextMenu(Instance* inst, int paramIndex, int x, int y) {
  * False when the plugin itself is gone. The dialog runs a message loop, the
  * host's messages come through it, and one of them may be the user removing
  * the plugin or closing the project: every wrapper then wrote its answer into
- * freed memory. Nothing of the instance may be touched after that.
+ * freed memory. Nothing of the instance may be touched after that. False too
+ * for a page that asks while its dialog is up: one is enough.
  */
 inline bool fileForPage(Instance& shared, const BridgeMessage& msg, std::string* path) {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
@@ -5029,9 +5032,13 @@ inline bool fileForPage(Instance& shared, const BridgeMessage& msg, std::string*
     *path = msg.path;
     return true;
   }
+  if (shared.choosingFile) return false;
   const std::weak_ptr<int> alive = shared.alive;
+  shared.choosingFile = true;
   *path = FileDialog::byMode(msg.mode, shared.webview.nativeWindow());
-  return !alive.expired();
+  if (alive.expired()) return false;
+  shared.choosingFile = false;
+  return true;
 #else
   (void) shared;
   (void) msg;
