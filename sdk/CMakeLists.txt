@@ -2178,6 +2178,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       set_tests_properties(${_serial} PROPERTIES RUN_SERIAL TRUE)
     endif()
   endforeach()
+  # These open windows on that screen too, and only need to take turns: what
+  # else runs beside them has none.
+  foreach(_windowed web_editor_x11 opengl page_presets standalone_editor standalone_page)
+    if(TEST ${_windowed})
+      set_tests_properties(${_windowed} PROPERTIES RESOURCE_LOCK screen)
+    endif()
+  endforeach()
 endif()
 
 # The demo executable and the ASIO probe are SDK-internal, like the examples and
