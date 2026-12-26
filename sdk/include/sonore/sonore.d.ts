@@ -218,6 +218,27 @@ interface Sonore {
   readonly presets: ReadonlyArray<string>;
   loadPreset(index: number): void;
 
+  /** The user's own presets, by name: files, in a folder every instance of the
+   *  plugin shares. Empty until onPresets() has been called and answered. */
+  readonly userPresets: ReadonlyArray<SonoreUserPreset>;
+  /** The preset the sound is on, factory or the user's, and whether it has been
+   *  changed since. As userPresets, kept up to date once onPresets() is called. */
+  readonly currentPreset: Readonly<SonoreCurrentPreset>;
+  /** Called with both when either changes, whoever changed it. The first call
+   *  comes once the folder is read; in LV2 none does, so a page shows its
+   *  preset menu when it is called. */
+  onPresets(callback: (presets: ReadonlyArray<SonoreUserPreset>,
+                       current: Readonly<SonoreCurrentPreset>) => void): void;
+  /** Called with a sentence for the user when one of the calls below failed. */
+  onPresetError(callback: (reason: string) => void): void;
+  loadUserPreset(id: string): void;
+  /** Without a name, over the current preset, which must be the user's. With
+   *  one, as a new preset; a name that is taken is an error unless `replace`. */
+  saveUserPreset(name?: string, replace?: boolean): void;
+  renameUserPreset(id: string, name: string): void;
+  /** To the Recycle Bin or Trash; an error where there is none, unless `forever`. */
+  deleteUserPreset(id: string, forever?: boolean): void;
+
   /** A value as the host's own readout shows it: "-6.0 dB", "1.25 kHz",
    *  "Bandpass". The parameter's current value when none is given. */
   format(param: SonoreParamRef, value?: number): string;
@@ -246,6 +267,27 @@ interface Sonore {
   readonly skins: ReadonlyArray<unknown>;
   skin(name: string): null;
   skinFrame(...args: unknown[]): Record<string, string>;
+}
+
+/** One of the user's presets. `id` is its file's name, and what the calls take. */
+interface SonoreUserPreset {
+  readonly id: string;
+  readonly name: string;
+  readonly author: string;
+  readonly comment: string;
+  readonly category: string;
+  readonly tags: ReadonlyArray<string>;
+}
+
+/** The preset the sound is on. `kind` is '' for none; `index` is into `presets`
+ *  for a factory one, else -1; `id` is a user preset's, and empty for one that
+ *  is not in the folder. */
+interface SonoreCurrentPreset {
+  readonly kind: '' | 'factory' | 'user';
+  readonly index: number;
+  readonly id: string;
+  readonly name: string;
+  readonly modified: boolean;
 }
 
 interface Window {

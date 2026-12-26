@@ -236,6 +236,7 @@ Numerics
 
 ### New
 
+- A web page can offer the user's own presets: `sonore.onPresets(cb)` with `userPresets` and `currentPreset`, and `loadUserPreset`, `saveUserPreset`, `renameUserPreset`, `deleteUserPreset` and `onPresetError`. They are the files the native preset bar uses. A page that does not ask costs nothing. In every format but LV2, whose interface does not have the plugin's state.
 - A preset sent with its sample beside it finds it. The files a state names with `setFile()` that are not where it says are looked for in the folder the preset is in, when it is opened, imported or picked in a host's browser (`UserPresetStore::setFileFinder()`). It played as if the sample were lost.
 - `findMovedFile(path, folders)`: where a file a session names is now, when the project came from another computer or the samples were moved. As much of the end of the path as is there is matched, so the kick of the right kit is found before another of the name. The sampler example looks in the user's home with it, and its state says `sampleMissing` for an editor to show when the file is nowhere.
 - `sonore.loadDropped(event, purpose)`: a file dropped on a web page reaches the DSP's `loadFile(purpose, path)` as if it had been chosen in `chooseFile`'s dialog, and `onFile` hears of it. A page is given a dropped file without its path, so there was no way to make a sample slot that takes one. Windows, macOS and Linux; not AUv3 or Android.
@@ -534,6 +535,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `sonore.loadPreset(i)` on an LV2 plugin's page loads the preset. The page listed the factory presets, and picking one did nothing.
 - A session no longer reopens with its preset marked modified, in every format, when nobody changed the sound: after an update that saves one more key in `saveState()` or one fewer, or when a sampler finds its file in another folder or not at all. Whether it was modified is now read from the session itself.
 - A session on a user preset whose file name begins with a space, or is longer than 200 bytes, reopens on that preset. The name was cleaned on the way in, and the file was not found by it.
 - The sampler example keeps its sample loaded through an undo in the host, which restores a plugin's whole state for one turn of a knob. The file was read again and every sounding note stopped, and a file deleted since then turned into the demo.

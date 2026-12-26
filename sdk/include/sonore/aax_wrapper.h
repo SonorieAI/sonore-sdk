@@ -1136,6 +1136,9 @@ private:
       case BridgeMessage::Kind::Spectrum:
         clapwrap::pageWantsSpectrum(&e->shared, message);
         return;
+      case BridgeMessage::Kind::UserPreset:
+        clapwrap::userPresetFromPage(&e->shared, message);
+        return;
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
       case BridgeMessage::Kind::CaptureKeys:
         e->shared.webview.captureKeys = message.value >= 0.5;

@@ -574,9 +574,32 @@ inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
     case BridgeMessage::Kind::NoteOff:
       detail::writeNote(ui, m.note, 0);
       return;
+    case BridgeMessage::Kind::LoadPreset: {
+      // What a host does with the bundle's presets.ttl: a value for every
+      // control port. It was left to the host, which never hears of a button
+      // in a page, and a page's preset list did nothing here. The host does
+      // not say our own writes back, so the page is told as well.
+      float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+      if (!ui->write || !clapwrap::factoryPresetValues(kDesc, m.index, values, SONORE_NUM_PARAMS)) return;
+      std::string js;
+      for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+        if (!uiMayWrite(kDesc, i)) continue;
+        const float value = clampToRange(kDesc.params[i], values[i]);
+        ui->latest[i] = ui->echoed[i] = value;
+        ui->haveLatest[i] = true;
+        ui->write(ui->controller, (uint32_t) i, sizeof(float), 0, &value);
+        char number[40], call[96];
+        jsNumber(number, sizeof(number), (double) value);
+        std::snprintf(call, sizeof(call), "window.sonore.__update(%d,%s);", i, number);
+        js += call;
+      }
+      ui->echoValid = true;
+      if (!js.empty()) ui->webview.eval(js);
+      return;
+    }
     default:
-      // A preset is something the HOST applies. Dropped rather than
-      // half-delivered.
+      // The user's own presets among them: they are the plugin's state, and an
+      // interface here has the ports and no more.
       return;
   }
   ui->queue.push(e);

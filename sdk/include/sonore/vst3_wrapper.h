@@ -3570,6 +3570,9 @@ inline void viewOnMessage(Plugin* plugin, const BridgeMessage& message) {
     case BridgeMessage::Kind::Spectrum:
       clapwrap::pageWantsSpectrum(&plugin->shared, message);
       return;
+    case BridgeMessage::Kind::UserPreset:
+      clapwrap::userPresetFromPage(&plugin->shared, message);
+      return;
     case BridgeMessage::Kind::CaptureKeys:
       // Straight onto the webview. Nothing crosses to audio: this decides who
       // receives a keystroke, which is a question only the UI thread has.

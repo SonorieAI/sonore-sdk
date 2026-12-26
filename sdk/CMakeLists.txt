@@ -1119,6 +1119,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_include_directories(closed_in_dialog_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
     "${SONORE_SDK_DIR}/third_party/lv2/include")
   add_test(NAME closed_in_dialog COMMAND closed_in_dialog_test)
+  # The user's presets on a plugin's own page, in the formats that share a
+  # process with the plugin and in LV2, and by a real page where there is one.
+  add_executable(page_presets_test tests/page_presets_test.cpp)
+  target_link_libraries(page_presets_test PRIVATE sonore_sdk)
+  target_include_directories(page_presets_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME page_presets COMMAND page_presets_test)
   # A note effect emitting every kind of MIDI message.
   add_executable(vst3_midiout_test tests/vst3_midiout_test.cpp)
   target_link_libraries(vst3_midiout_test PRIVATE sonore_sdk)

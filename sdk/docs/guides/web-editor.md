@@ -106,6 +106,8 @@ audio thread through a lock-free queue.
 | `onSpectrum(cb, {input})`, `spectrumFrame`, `sampleRate` | the output's spectrum, and the input's when `input` is true: `cb(out, input, sampleRate)`, 256 dBFS values each (`input` is null unless asked for) on a fixed log grid from 20 Hz to 20 kHz, up to about thirty times a second; see *A spectrum on the page* below |
 | `noteOn(note, velocity)`, `noteOff(note)`, `onNotes(cb)` | on-screen keyboards for an instrument |
 | `presets`, `loadPreset(i)` | factory presets by name, applied in the plugin |
+| `onPresets(cb)`, `userPresets`, `currentPreset` | the user's own presets, and the preset the sound is on; see *The user's presets* below |
+| `loadUserPreset(id)`, `saveUserPreset(name, replace)`, `renameUserPreset(id, name)`, `deleteUserPreset(id, forever)`, `onPresetError(cb)` | what a preset menu does |
 | `chooseFile(purpose)`, `onFile(cb)` | a native file dialog; the path also reaches the DSP's `loadFile(purpose, path)` |
 | `loadDropped(event, purpose)` | in a `drop` listener: the dropped file, as if chosen in that dialog; a list of purposes takes one file each |
 | `state`, `onState(cb)` | the plugin's state beyond its parameters, as strings |
@@ -115,6 +117,27 @@ audio thread through a lock-free queue.
 Audio Units have no way to ask their host for a menu, so `contextMenu` does
 nothing there, and in an AUv3 `chooseFile` and `loadDropped` do nothing either.
 CLAP and VST3 do all of them.
+
+### The user's presets
+
+A preset menu of the page's own, over the files the native preset bar uses
+([presets](presets.md)):
+
+```js
+sonore.onPresets((presets, current) => {   // now, and whenever either changes
+  menu.replaceChildren(...presets.map((p) => new Option(p.name, p.id)));
+  menu.value = current.id;
+  title.textContent = current.name + (current.modified ? ' *' : '');
+});
+sonore.onPresetError((why) => { message.textContent = why; });
+menu.onchange = () => sonore.loadUserPreset(menu.value);
+save.onclick = () => sonore.saveUserPreset(nameField.value); // no argument: over the current one
+```
+
+Nothing is read until a page calls `onPresets`. In LV2 it is never answered:
+that interface has the plugin's ports and not its state.
+
+### A dropped sample
 
 A sample dropped on a pad:
 

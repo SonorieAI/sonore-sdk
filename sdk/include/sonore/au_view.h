@@ -120,6 +120,9 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
     case BridgeMessage::Kind::Spectrum:
       clapwrap::pageWantsSpectrum(&unit->shared, message);
       return;
+    case BridgeMessage::Kind::UserPreset:
+      clapwrap::userPresetFromPage(&unit->shared, message);
+      return;
     case BridgeMessage::Kind::Set: {
       if (message.index < 0 || message.index >= SONORE_NUM_PARAMS) return;
       const float plain = clampToRange(kDesc.params[message.index], (float) message.value);

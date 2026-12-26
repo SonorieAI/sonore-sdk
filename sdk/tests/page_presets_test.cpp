@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: Apache-2.0
+// The user's own presets on a plugin's web page (sonore.onPresets and its
+// calls), and the factory ones where the page is an LV2 interface:
+//
+//   - the messages a page sends, as the bridge's script writes them, and the
+//     ones it must not get away with;
+//   - what a plugin does with each, in CLAP and in VST3, and what the page is
+//     told: nothing until it asks, the list once, the preset the sound is on
+//     whenever that changes, and a reason when something could not be done;
+//   - a factory preset picked on an LV2 page writes the plugin's ports;
+//   - and the whole of it by a real page in a real editor, on Windows.
+#include <sonore/dsp.h>
+#include <sonore/plugin.h>
+#include <sonore/presets.h>
+
+struct SonoreDsp {
+  void prepare(const sonore::ProcessSpec&) {}
+  void process(sonore::AudioBlock<float>&, const float*) {}
+};
+
+#define SONORE_NUM_PARAMS 3
+static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
+    {"gain", "Gain", "", 0.0f, 1.0f, 0.5f, 0}, {"step", "Step", "", 0.0f, 100.0f, 0.0f, 0}, {"meter", "Meter", "", 0.0f, 1.0f, 0.0f, 0}};
+static const float kLoud[SONORE_NUM_PARAMS] = {0.75f, 20.0f, 0.5f};
+static const sonore::Preset kPresets[] = {{"Loud", kLoud, SONORE_NUM_PARAMS}};
+static sonore::PluginDescriptor describe() {
+  static sonore::ParamInfo params[SONORE_NUM_PARAMS] = {kParamTable[0], kParamTable[1], kParamTable[2]};
+  params[2].readOnly = true;
+  sonore::PluginDescriptor d;
+  d.id = "com.sonorie.test.page-presets";
+  d.name = "Page Presets";
+  d.vendor = "Test";
+  d.params = params;
+  d.numParams = SONORE_NUM_PARAMS;
+  d.presets = kPresets;
+  d.numPresets = 1;
+  d.editor = sonore::EditorKind::Web;
+  return d;
+}
+static const sonore::PluginDescriptor kDesc = describe();
+
+// A preset menu's whole life. Each step waits for what the one before it
+// asked for, and says how far it came in the second parameter.
+static const char kPage[] = R"HTML(<!doctype html><html><head><meta charset="utf-8"></head><body><script>
+addEventListener('sonore:ready', function () {
+  var step = 0, name = "Mine 'q' \u00e9 <\/script> \\";
+  function go(n) { step = n; sonore.set(1, n); }
+  sonore.onPresetError(function (why) {
+    if (step === 3 && /already exists/.test(why)) { go(4); sonore.renameUserPreset(sonore.currentPreset.id, 'Two'); }
+  });
+  sonore.onPresets(function (list, on) {
+    if (list !== sonore.userPresets || on !== sonore.currentPreset) return;
+    if (step === 0 && list.length === 0 && on.kind === '') { go(1); sonore.set(0, 0.9); sonore.saveUserPreset(name); }
+    else if (step === 1 && list.length === 1 && list[0].name === name && on.name === name && on.id === list[0].id &&
+             on.kind === 'user' && Array.isArray(list[0].tags) && !on.modified) {
+      go(2); sonore.set(0, 0.1); }
+    else if (step === 2 && on.modified) { go(3); sonore.saveUserPreset(name); }
+    else if (step === 4 && list[0].name === 'Two' && on.name === 'Two' && on.modified) { go(5); sonore.loadUserPreset(on.id); }
+    else if (step === 5 && !on.modified && Math.abs(sonore.get(0) - 0.9) < 1e-3) { go(6); sonore.loadPreset(0); }
+    else if (step === 6 && on.kind === 'factory' && on.index === 0 && on.name === 'Loud') {
+      go(7); sonore.deleteUserPreset(list[0].id, true); }
+    else if (step === 7 && list.length === 0) {
+      go(8); sonore.onPresets(function (l, o) { if (o.kind === 'factory') sonore.set(1, 99); }); }
+  });
+});
+</script></body></html>)HTML";
+#define SONORE_UI_HTML kPage
+
+#define SONORE_BUILD_VST3
+#include <sonore/clap_wrapper.h>
+#include <sonore/vst3_wrapper.h>
+#include <sonore/lv2_wrapper.h>
+#include <sonore/lv2_ui.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "temp_path.h"
+
+using namespace sonore;
+
+static int g_checks = 0, g_failures = 0;
+static void check(bool ok, const std::string& what) {
+  ++g_checks;
+  if (!ok) ++g_failures;
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+}
+
+static const void* noExtension(const clap_host_t*, const char*) { return nullptr; }
+static void nothing(const clap_host_t*) {}
+static const clap_host_t kHost = {CLAP_VERSION_INIT, nullptr, "test", "Sonorie", "", "1.0", noExtension, nothing, nothing, nothing};
+
+static bool has(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+
+/** What the page is told of its presets over `ticks` of the editor's clock. */
+static std::string told(clapwrap::Instance& inst, int ticks = 1) {
+  std::string all;
+  for (int i = 0; i < ticks; ++i) {
+    const std::string js = clapwrap::uiTickScript(inst);
+    const size_t at = js.find("window.sonore.__presets(");
+    if (at != std::string::npos) all += js.substr(at, js.find(");", at) + 2 - at);
+  }
+  return all;
+}
+
+template <typename Send>
+static void through(const char* format, clapwrap::Instance& inst, Send&& send) {
+  const std::string f = std::string(format) + ": ";
+  const auto say = [&](const char* json) { send(parseBridgeMessage(json)); };
+  PresetManager& presets = clapwrap::presetsOf(&inst);
+  const auto reason = [&](const char* json) {
+    std::string why;
+    return clapwrap::userPresetAction(&inst, parseBridgeMessage(json), &why) ? std::string() : why;
+  };
+  check(told(inst, 200).empty() && !presets.store().hasScanned(), f + "a page that does not ask is told nothing, and no folder is read");
+  say("{\"type\":\"userPreset\",\"action\":\"watch\"}");
+  check(told(inst) == "window.sonore.__presets([],{kind:'',index:-1,id:'',name:'',modified:false});", f + "one that asks has the list, which is empty");
+  check(told(inst, 200).empty(), f + "...once");
+
+  inst.params[0] = 0.9f;
+  say("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"It's \\u00e9\",\"flag\":0}");
+  std::string js = told(inst);
+  check(has(js, "[{id:'It\\'s \xC3\xA9.sonorepreset',name:'It\\'s \xC3\xA9',") && has(js, "{kind:'user',index:-1,id:'It\\'s") && has(js, "modified:false}"),
+        f + "saved under a name, it is in the list and the one the sound is on");
+  inst.params[0] = 0.2f;
+  js = told(inst, 8);
+  check(has(js, "__presets(null,{kind:'user'") && has(js, "modified:true}"), f + "a knob turned, that is what is told, without the list");
+  check(has(reason("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"It's \\u00e9\"}"), "already exists") &&
+            !reason("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\" \"}").empty() && presets.numUser() == 1,
+        f + "a name that is taken is refused with a reason, and so is none");
+  say("{\"type\":\"userPreset\",\"action\":\"load\",\"id\":\"It's \\u00e9.sonorepreset\"}");
+  check(std::fabs(inst.params[0] - 0.9f) < 1e-6f && has(told(inst), "modified:false}"), f + "loaded, the sound is back");
+  inst.params[0] = 0.3f;
+  say("{\"type\":\"userPreset\",\"action\":\"save\"}");
+  inst.params[0] = 0.4f;
+  say("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"It's \\u00e9\",\"flag\":1}");
+  PresetFileContents c;
+  check(presets.numUser() == 1 && presets.store().read(0, &c) && has(told(inst), "modified:false}"), f + "saved over, by itself and by name, there is still one");
+  say("{\"type\":\"userPreset\",\"action\":\"rename\",\"id\":\"It's \\u00e9.sonorepreset\",\"name\":\"Two\"}");
+  js = told(inst);
+  check(has(js, "[{id:'Two.sonorepreset',name:'Two',") && has(js, "id:'Two.sonorepreset',name:'Two',modified:false}"), f + "renamed, so is the current one");
+
+  // A file of somebody else's, by a name that leaves the folder.
+  const std::string outside = joinPath(parentPath(presets.store().folder()), "Out.sonorepreset");
+  writePresetFile(outside, c.metadata, c.state);
+  check(has(reason("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"../Out.sonorepreset\",\"flag\":1}"), "not in the folder") &&
+            has(reason("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"It's \\u00e9.sonorepreset\",\"flag\":1}"), "not in the folder") && fileExists(outside),
+        f + "only a preset of the list can be named: not one outside the folder, nor one renamed since");
+  pathio::remove(outside.c_str());
+  say("{\"type\":\"preset\",\"index\":0}");
+  check(has(told(inst), ",{kind:'factory',index:0,id:'',name:'Loud',modified:false}"), f + "a factory preset is told as one");
+  say("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Two.sonorepreset\",\"flag\":1}");
+  check(has(told(inst), "__presets([],{kind:'factory'") && presets.numUser() == 0, f + "deleted, it is gone from the list, and the sound stays");
+  clapwrap::pageReady(&inst);
+  check(told(inst, 200).empty(), f + "a new page has to ask again");
+}
+
+#if defined(SONORE_LV2_UI)
+static std::vector<std::pair<uint32_t, float>> g_written;
+static void written(void*, uint32_t port, uint32_t size, uint32_t protocol, const void* data) {
+  if (size == sizeof(float) && protocol == 0) g_written.push_back({port, *static_cast<const float*>(data)});
+}
+#endif
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  const std::string root = joinPath(sonoretest::tempDir(), "page presets");
+  ensureDirectory(root);
+#if defined(_WIN32)
+  _wputenv_s(L"SONORE_PRESET_ROOT", pathio::widen(root.c_str()).c_str());
+#else
+  setenv("SONORE_PRESET_ROOT", root.c_str(), 1);
+#endif
+
+  std::printf("the messages\n");
+  const auto kind = [](const char* json) { return parseBridgeMessage(json).kind; };
+  const BridgeMessage m = parseBridgeMessage("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"A\",\"flag\":1}");
+  check(m.kind == BridgeMessage::Kind::UserPreset && m.mode == "saveAs" && m.text == "A" && m.value == 1.0, "a save says its name and whether to replace");
+  check(kind("{\"type\":\"userPreset\",\"action\":\"format\"}") == BridgeMessage::Kind::None &&
+            kind("{\"type\":\"userPreset\"}") == BridgeMessage::Kind::None &&
+            kind("{\"type\":\"userPreset\",\"action\":\"delete\"}") == BridgeMessage::Kind::None &&
+            kind("{\"type\":\"userPreset\",\"action\":\"saveAs\"}") == BridgeMessage::Kind::None &&
+            kind(("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"" + std::string(5000, 'n') + "\"}").c_str()) == BridgeMessage::Kind::None,
+        "one that is unknown, incomplete or endless is none");
+
+  clap_entry.init("");
+  const auto* factory = static_cast<const clap_plugin_factory_t*>(clap_entry.get_factory(CLAP_PLUGIN_FACTORY_ID));
+  const auto make = [&] {
+    const clap_plugin_t* p = factory->create_plugin(factory, &kHost, kDesc.id);
+    p->init(p);
+    return p;
+  };
+  {
+    const clap_plugin_t* p = make();
+    clapwrap::Instance* inst = clapwrap::self(p);
+    through("CLAP", *inst, [inst](const BridgeMessage& msg) { clapwrap::guiOnMessage(inst, msg); });
+    p->destroy(p);
+  }
+  {
+    Steinberg_IPluginFactory* classes = GetPluginFactory();
+    Steinberg_PClassInfo info{};
+    for (Steinberg_int32 i = 0; i < classes->lpVtbl->countClasses(classes); ++i)
+      if (classes->lpVtbl->getClassInfo(classes, i, &info) == Steinberg_kResultOk &&
+          std::strcmp(info.category, "Audio Module Class") == 0)
+        break;
+    void* object = nullptr;
+    classes->lpVtbl->createInstance(classes, (Steinberg_FIDString) info.cid, (Steinberg_FIDString) Steinberg_Vst_IComponent_iid, &object);
+    auto* component = static_cast<Steinberg_Vst_IComponent*>(object);
+    check(component != nullptr, "a VST3 is made");
+    if (component) {
+      component->lpVtbl->initialize(component, nullptr);
+      vst3::Plugin* plugin = vst3::ownerOfComponent(component);
+      through("VST3", plugin->shared, [plugin](const BridgeMessage& msg) { vst3::viewOnMessage(plugin, msg); });
+      component->lpVtbl->terminate(component);
+      component->lpVtbl->release(component);
+    }
+    classes->lpVtbl->release(classes);
+  }
+
+#if defined(SONORE_LV2_UI)
+  {
+    auto* ui = new lv2ui::page::UiInstance;
+    ui->write = written;
+    lv2ui::page::onBridgeMessage(ui, parseBridgeMessage("{\"type\":\"preset\",\"index\":0}"));
+    check(g_written.size() == 2 && g_written[0] == std::make_pair(0u, 0.75f) && g_written[1] == std::make_pair(1u, 20.0f),
+          "LV2: a factory preset picked on the page writes its values to the ports, and not to the one that reports");
+    lv2ui::page::onBridgeMessage(ui, parseBridgeMessage("{\"type\":\"preset\",\"index\":1}"));
+    lv2ui::page::onBridgeMessage(ui, parseBridgeMessage("{\"type\":\"preset\",\"index\":-1}"));
+    check(g_written.size() == 2, "...and one there is not writes nothing");
+    lv2ui::page::cleanup(ui);
+  }
+#endif
+
+#if defined(_WIN32) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+  {
+    std::printf("a real page\n");
+    const clap_plugin_t* p = make();
+    clapwrap::Instance* inst = clapwrap::self(p);
+    const auto* gui = static_cast<const clap_plugin_gui_t*>(p->get_extension(p, CLAP_EXT_GUI));
+    HWND parent = CreateWindowExW(0, L"STATIC", L"page presets test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    clap_window_t window{};
+    window.api = CLAP_WINDOW_API_WIN32;
+    window.win32 = parent;
+    const bool open = gui && gui->create(p, CLAP_WINDOW_API_WIN32, false) && gui->set_parent(p, &window) && gui->show(p);
+    const ULONGLONG until = GetTickCount64() + 30000;
+    while (open && GetTickCount64() < until && inst->params[1] < 98.0f) {
+      MSG msg;
+      while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      }
+      Sleep(5);
+    }
+    const float reached = inst->params[1];
+    if (reached == 0.0f) std::printf("  ---- no WebView2 runtime here: not exercised ----\n");
+    else check(reached > 98.0f, "it saves, is refused a name, renames, loads, goes to a factory preset and deletes (step " + std::to_string((int) reached) + ")");
+    if (gui) gui->destroy(p);
+    p->destroy(p);
+    DestroyWindow(parent);
+  }
+#endif
+  clap_entry.deinit();
+  std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

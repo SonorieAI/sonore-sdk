@@ -706,7 +706,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   js += "function fireChange(p){var v=vals();for(var i=0;i<changeCbs.length;i++){"
         "try{changeCbs[i](v,p?p.__i:-1,p?p.value:0);}catch(e){}}}\n";
   js += "var stateSeen=false;\n";
-  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],filesAsked={},stateCbs=[],indCbs=[],"
+  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],filesAsked={},stateCbs=[],indCbs=[],presetCbs=[],presetErrCbs=[],presetsAsked=false,"
         "deviceCbs=[],cpuCbs=[],specCbs=[],specOn=false,specIn=false;\n";
   // Every member is typed for a page in TypeScript by sonore.d.ts, beside this
   // header, and scripts/bridge-types.mjs fails the build when the two differ:
@@ -824,6 +824,25 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         ":{type:'device',backend:backend,index:which|0});},\n";
   js += "  presets:presets,\n";
   js += "  loadPreset:function(i){if(i>=0&&i<presets.length)post({type:'preset',index:i|0});},\n";
+  // The user's own presets, which are files, and which one the sound is on.
+  // Read only once a page asks: the folder is on a disk, and "modified" is a
+  // hash of the whole state. Named by file and not by place in the list, which
+  // another instance of the plugin may have changed since this page saw it.
+  js += "  userPresets:[], currentPreset:{kind:'',index:-1,id:'',name:'',modified:false},\n";
+  js += "  onPresets:function(cb){if(typeof cb!=='function')return;presetCbs.push(cb);"
+        "if(!presetsAsked){presetsAsked=true;post({type:'userPreset',action:'watch'});}"
+        "else if(presetsAsked==='seen'){try{cb(api.userPresets,api.currentPreset);}catch(e){}}},\n";
+  js += "  onPresetError:function(cb){if(typeof cb==='function')presetErrCbs.push(cb);},\n";
+  js += "  loadUserPreset:function(id){post({type:'userPreset',action:'load',id:String(id)});},\n";
+  // With no name, over the preset the sound is on. An empty one is a name
+  // field left empty, and is refused: it must not save over anything.
+  js += "  saveUserPreset:function(name,replace){post(name===undefined?"
+        "{type:'userPreset',action:'save'}:"
+        "{type:'userPreset',action:'saveAs',name:String(name),flag:replace===true?1:0});},\n";
+  js += "  renameUserPreset:function(id,name){"
+        "post({type:'userPreset',action:'rename',id:String(id),name:String(name)});},\n";
+  js += "  deleteUserPreset:function(id,forever){"
+        "post({type:'userPreset',action:'delete',id:String(id),flag:forever===true?1:0});},\n";
   // Display formatting, so a UI shows the same text the host does in its own
   // generic panel. MIRRORS formatParamValue() in plugin.h: the two are one
   // rule in two languages and must be changed together.
@@ -931,6 +950,12 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // leave a filename on screen for a sample that was unloaded.
   js += "api.__state=function(next){api.state=next||{};stateSeen=true;"
         "stateCbs.forEach(function(cb){try{cb(api.state);}catch(e){}});};\n";
+  // `list` null: as it was, and only the preset the sound is on has changed.
+  js += "api.__presets=function(list,current){if(list)api.userPresets=list;"
+        "api.currentPreset=current;presetsAsked='seen';"
+        "presetCbs.forEach(function(cb){try{cb(api.userPresets,current);}catch(e){}});};\n";
+  js += "api.__presetError=function(why){"
+        "presetErrCbs.forEach(function(cb){try{cb(why);}catch(e){}});};\n";
   js += "api.__file=function(purpose,path){delete filesAsked[purpose];"
         "fileCbs.forEach(function(cb){try{cb(purpose,path);}catch(e){}});};\n";
   js += "api.__devices=function(next){api.audioDevices=next||api.audioDevices;"
@@ -1346,6 +1371,12 @@ struct BridgeMessage {
     NoteOn,       ///< play `note` at `velocity` (100 when the page sent none)
     NoteOff,      ///< release `note`
     LoadPreset,   ///< load factory preset `index`, 0-based
+    /** One of the user's own presets. `mode` says what to do: "watch" (send
+     *  the list, and every change of it), "load", "save" (over the current
+     *  one), "saveAs", "rename" or "delete". `purpose` is the preset's file
+     *  name, `text` the name to give it, and `value` 1 to replace one of that
+     *  name, or to delete it for good rather than to the trash. */
+    UserPreset,
     ContextMenu,  ///< the host's menu for parameter `index`, at `x`, `y` (0, 0 when not sent)
     ChooseFile,   ///< a file for `purpose`: `path` when it is known, else a dialog in `mode`
     /** The page wants file `index` of the last drop, for `purpose`. A webview
@@ -1638,6 +1669,18 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
     if (!jsonField(json, "index", &d)) return msg;
     msg.index = jsonInt(d);
     msg.kind = BridgeMessage::Kind::LoadPreset;
+  } else if (type == "userPreset") {
+    std::string action;
+    if (!jsonString(json, "action", &action)) return msg;
+    const bool onOne = action == "load" || action == "rename" || action == "delete";
+    const bool named = action == "saveAs" || action == "rename";
+    if (!onOne && !named && action != "watch" && action != "save") return msg;
+    if (onOne && !jsonString(json, "id", &msg.purpose)) return msg;
+    if (named && !jsonString(json, "name", &msg.text)) return msg;
+    if (msg.purpose.size() > 4096 || msg.text.size() > 4096) return msg;
+    msg.mode = action;
+    msg.value = jsonField(json, "flag", &d) && d != 0.0 ? 1.0 : 0.0;
+    msg.kind = BridgeMessage::Kind::UserPreset;
   } else if (type == "keys") {
     double on = 0.0;
     if (!jsonField(json, "capture", &on)) return msg;

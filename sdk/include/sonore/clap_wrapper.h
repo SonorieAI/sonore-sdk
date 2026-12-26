@@ -1295,6 +1295,13 @@ struct Instance {
    *  kept it at 1.3-1.6% of a core doing exactly that. Cleared with the
    *  page (pageReady), which then needs everything again. */
   std::string uiLastMeter, uiLastLoad, uiLastSpectrum;
+  /** The page asked for the user's presets (sonore.onPresets). Until it does,
+   *  the folder is not read and the state not hashed for it. The rest is what
+   *  it was last told, and when to look again. */
+  bool pagePresets = false, pageHasPresetList = false;
+  uint64_t pagePresetsRevision = 0;  ///< PresetManager::revision() of the list it has.
+  uint32_t pagePresetsTick = 0;      ///< Counts uiTickScript() calls.
+  std::string uiLastPreset;          ///< The current preset, as last sent.
   /** The parent the host handed to set_parent, kept so a PARKED webview can
    *  be re-attached on show. See guiHide for what parking is and why. */
   void* guiParentHandle = nullptr;
@@ -4802,6 +4809,8 @@ inline bool guiGetPreferredApi(const clap_plugin_t*, const char** api, bool* isF
   return true;
 }
 
+inline std::string userPresetScript(Instance& inst); // with the page's messages, below
+
 /**
  * Everything the page does not know yet, as one script.
  *
@@ -4874,6 +4883,8 @@ inline std::string uiTickScript(Instance& inst) {
       js += ");";
     }
   }
+
+  if (inst.pagePresets) js += userPresetScript(inst);
 
   inst.meter.pushGr(dspGainReduction(inst.dsp));
   inst.meter.tickNow(); // the time that passed: a 33 ms timer does not tick every 33 ms
@@ -5182,6 +5193,7 @@ inline void pageReady(Instance* inst) {
   inst->spectrumOut.setActive(false);
   inst->spectrumIn.setActive(false);
   inst->uiLastSpectrum.clear();
+  inst->pagePresets = false; // nor are its presets, which it asks for the same way
 #if defined(SONORE_LICENSED_BUILD)
   // And the licence overlay, for the same reason. The tick evaluated it into
   // the blank document before the navigation replaced it, then marked it
@@ -5190,6 +5202,91 @@ inline void pageReady(Instance* inst) {
   // puts it into the page that now exists.
   inst->licenseUi = -1;
 #endif
+}
+
+/** [main-thread] The user's presets for a page that watches them, when they or
+ *  the one the sound is on have changed since it was told; else empty. As the
+ *  native preset bar looks: the folder about every two seconds, whether the
+ *  sound was modified four times a second, and at once after a load or save. */
+inline std::string userPresetScript(Instance& inst) {
+  PresetManager& presets = presetsOf(&inst);
+  const uint32_t tick = inst.pagePresetsTick++;
+  if (tick % 64 == 0) presets.rescan();
+  const bool list = !inst.pageHasPresetList || presets.revision() != inst.pagePresetsRevision;
+  if (!list && tick % 8 != 0) return std::string();
+  const auto text = [](const std::string& s) { return "'" + escapeForJs(s.c_str()) + "'"; };
+  const PresetManager::Selection& on = presets.selection();
+  const bool factory = on.origin == PresetManager::Origin::Factory;
+  std::string current = "{kind:";
+  current += factory ? "'factory'" : on.origin == PresetManager::Origin::User ? "'user'" : "''";
+  current += ",index:" + std::to_string(factory ? on.factoryIndex : -1);
+  // As the folder has it now: renamed by another instance, it has another.
+  const int at = factory ? -1 : presets.currentIndex() - presets.numFactory();
+  const auto& entries = presets.store().entries();
+  current += ",id:" + text(at >= 0 && at < (int) entries.size() ? entries[(size_t) at].fileName : std::string());
+  current += ",name:" + text(presets.currentName());
+  current += presets.isDirty() ? ",modified:true}" : ",modified:false}";
+  if (!list && current == inst.uiLastPreset) return std::string();
+  std::string js = "window.sonore.__presets(";
+  if (list) {
+    js += "[";
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const PresetMetadata& m = entries[i].metadata;
+      js += (i ? ",{id:" : "{id:") + text(entries[i].fileName) + ",name:" + text(m.name) + ",author:" +
+            text(m.author) + ",comment:" + text(m.comment) + ",category:" + text(m.category) + ",tags:[";
+      for (size_t t = 0; t < m.tags.size(); ++t) js += (t ? "," : "") + text(m.tags[t]);
+      js += "]}";
+    }
+    js += "],";
+  } else {
+    js += "null,";
+  }
+  js += current + ");";
+  inst.uiLastPreset = current;
+  inst.pageHasPresetList = true;
+  inst.pagePresetsRevision = presets.revision();
+  return js;
+}
+
+/** [main-thread] What the page asked of the user's presets, done. False, and
+ *  the reason in words for the user, when it could not be. */
+inline bool userPresetAction(Instance* inst, const BridgeMessage& msg, std::string* why) {
+  if (msg.mode == "watch") {
+    inst->pagePresets = true;
+    inst->pageHasPresetList = false;
+    inst->pagePresetsTick = 0;
+    return true;
+  }
+  PresetManager& presets = presetsOf(inst);
+  if (msg.mode == "save") return presets.saveCurrent(why);
+  if (msg.mode == "saveAs")
+    return presets.saveAs(msg.text,
+                          msg.value != 0.0 ? UserPresetStore::IfExists::Replace : UserPresetStore::IfExists::Fail,
+                          why);
+  // The folder as it is now, and only what is in it: the page names a file,
+  // and one that is not in the list is no file of this plugin's.
+  presets.rescan();
+  const int at = presets.store().indexOfFileName(msg.purpose);
+  if (at < 0) {
+    if (why) *why = "that preset is not in the folder any more";
+    return false;
+  }
+  const int index = presets.numFactory() + at;
+  if (msg.mode == "load") return presets.load(index, why);
+  if (msg.mode == "rename") return presets.rename(index, msg.text, why);
+  if (msg.mode == "delete")
+    return presets.remove(index,
+                          msg.value != 0.0 ? UserPresetStore::Removal::Permanently : UserPresetStore::Removal::ToTrash,
+                          why);
+  return true;
+}
+
+/** [main-thread] userPresetAction(), and the page told when it failed. That it
+ *  worked it hears from the next tick, as the list or the current preset. */
+inline void userPresetFromPage(Instance* inst, const BridgeMessage& msg) {
+  std::string why;
+  if (!userPresetAction(inst, msg, &why))
+    answerPage(inst, "window.sonore.__presetError('" + escapeForJs(why.c_str()) + "');");
 }
 
 /** [main-thread] The page asked for its spectrum, or let it go. Main thread to
@@ -5256,6 +5353,9 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
       // Every value goes through the same queue a knob uses, so a preset is
       // applied on the audio thread and recorded by the host like any edit.
       loadPresetByIndex(inst, msg.index);
+      return;
+    case BridgeMessage::Kind::UserPreset:
+      userPresetFromPage(inst, msg);
       return;
     case BridgeMessage::Kind::Set: {
       if (msg.index < 0 || msg.index >= SONORE_NUM_PARAMS) return;

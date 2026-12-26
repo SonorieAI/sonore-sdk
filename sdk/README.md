@@ -486,6 +486,7 @@ What the page gets:
 | `sonore.format(i, v)` | the same text the host shows |
 | `sonore.noteOn/noteOff` | on-screen keyboards for instruments |
 | `sonore.presets` / `loadPreset(i)` | factory preset names, applied C++-side |
+| `sonore.onPresets(cb)`, `loadUserPreset(id)`, `saveUserPreset(name)`, `renameUserPreset(id, name)`, `deleteUserPreset(id)` | the user's own presets, for a preset menu on the page (not in LV2) |
 | `'sonore:ready'` event | fired once the bridge exists |
 
 A page written in TypeScript references `sonore/sonore.d.ts`, installed with the
