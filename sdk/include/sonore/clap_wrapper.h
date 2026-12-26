@@ -1043,6 +1043,9 @@ struct AuxScratch {
 struct Instance {
   clap_plugin_t plugin{};
   const clap_host_t* host = nullptr;
+  /** Gone when this is, for a caller that a host may have closed the plugin
+   *  under; see fileForPage. */
+  std::shared_ptr<int> alive = std::make_shared<int>(0);
 
   SonoreDsp dsp{};
   /** The parameters as the host last set them, readable from any thread. */
@@ -5012,6 +5015,32 @@ inline bool showHostContextMenu(Instance* inst, int paramIndex, int x, int y) {
 }
 
 /**
+ * [main-thread] The path a page asked for: of a file dropped on it, or the
+ * user's answer to a dialog. Empty when they changed their mind.
+ *
+ * False when the plugin itself is gone. The dialog runs a message loop, the
+ * host's messages come through it, and one of them may be the user removing
+ * the plugin or closing the project: every wrapper then wrote its answer into
+ * freed memory. Nothing of the instance may be touched after that.
+ */
+inline bool fileForPage(Instance& shared, const BridgeMessage& msg, std::string* path) {
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  if (!msg.path.empty()) {
+    *path = msg.path;
+    return true;
+  }
+  const std::weak_ptr<int> alive = shared.alive;
+  *path = FileDialog::byMode(msg.mode, shared.webview.nativeWindow());
+  return !alive.expired();
+#else
+  (void) shared;
+  (void) msg;
+  path->clear();
+  return true;
+#endif
+}
+
+/**
  * [main-thread] Show a native file browser and tell everyone what came back.
  *
  * The DSP first, then the page. That order matters on a reload: the page
@@ -5021,8 +5050,8 @@ inline bool showHostContextMenu(Instance* inst, int paramIndex, int x, int y) {
  */
 inline void chooseFileForPage(Instance* inst, const BridgeMessage& msg) {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
-  void* parent = inst->webview.nativeWindow();
-  const std::string path = msg.path.empty() ? FileDialog::byMode(msg.mode, parent) : msg.path;
+  std::string path;
+  if (!fileForPage(*inst, msg, &path)) return;
 
   sendFile(inst->dsp, msg.purpose.c_str(), path.c_str());
   inst->uiStateDirty = true; // the DSP may have taken a file

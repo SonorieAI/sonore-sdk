@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+// A file dialog runs the host's message loop, and what the host does in it
+// may be to remove the plugin that asked. The answer then has nowhere to go:
+// it was handed to a DSP that had been destroyed. No dialog opens here; what
+// answers in its place removes the plugin first.
+#include <sonore/dsp.h>
+#include <sonore/plugin.h>
+
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+
+static int g_living = 0, g_loaded = 0, g_loadedByTheDead = 0;
+
+struct SonoreDsp {
+  SonoreDsp() { ++g_living; }
+  ~SonoreDsp() { --g_living; }
+  void prepare(const sonore::ProcessSpec&) {}
+  void process(sonore::AudioBlock<float>&, const float*) {}
+  void loadFile(const char*, const char* path) {
+    if (g_living == 0) ++g_loadedByTheDead;
+    else if (std::strcmp(path, "/a/kick.wav") == 0) ++g_loaded;
+  }
+};
+
+#define SONORE_NUM_PARAMS 1
+static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {{"gain", "Gain", "", 0.0f, 1.0f, 0.5f, 0}};
+static sonore::PluginDescriptor describe() {
+  sonore::PluginDescriptor d;
+  d.id = "com.sonorie.test.closed-in-dialog";
+  d.name = "Closed";
+  d.params = kParamTable;
+  d.numParams = SONORE_NUM_PARAMS;
+  return d;
+}
+static const sonore::PluginDescriptor kDesc = describe();
+
+#define SONORE_BUILD_VST3
+#include <sonore/clap_wrapper.h>
+#include <sonore/vst3_wrapper.h>
+#include <sonore/gfx/preset_bar.h>
+
+using namespace sonore;
+
+static int g_checks = 0, g_failures = 0;
+static void check(bool ok, const char* what) {
+  ++g_checks;
+  if (!ok) ++g_failures;
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what);
+}
+
+static const void* noExtension(const clap_host_t*, const char*) { return nullptr; }
+static void nothing(const clap_host_t*) {}
+static const clap_host_t kHost = {CLAP_VERSION_INIT, nullptr, "test", "Sonorie", "", "1.0", noExtension, nothing, nothing, nothing};
+
+static const clap_plugin_t* g_clap = nullptr;
+static Steinberg_Vst_IComponent* g_vst3 = nullptr;
+
+static std::string justAnswer(const std::string&) { return "/a/kick.wav"; }
+static std::string removeThenAnswer(const std::string&) {
+  if (g_clap) g_clap->destroy(g_clap);
+  if (g_vst3) {
+    g_vst3->lpVtbl->terminate(g_vst3);
+    g_vst3->lpVtbl->release(g_vst3);
+  }
+  g_clap = nullptr;
+  g_vst3 = nullptr;
+  return "/a/kick.wav";
+}
+
+static void count(const char* what, bool removed) {
+  char line[160];
+  std::snprintf(line, sizeof(line), removed ? "%s: removed while the dialog is up, it is handed nothing" : "%s: the file reaches the plugin", what);
+  check(removed ? g_living == 0 && g_loaded == 0 && g_loadedByTheDead == 0 : g_loaded == 1, line);
+  g_loaded = g_loadedByTheDead = 0;
+}
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::printf("── the plugin removed while its file dialog is up ──\n");
+  BridgeMessage ask;
+  ask.kind = BridgeMessage::Kind::ChooseFile;
+  ask.purpose = "sample";
+  ask.mode = "open";
+
+  clap_entry.init("");
+  const auto* factory = static_cast<const clap_plugin_factory_t*>(clap_entry.get_factory(CLAP_PLUGIN_FACTORY_ID));
+  g_clap = factory->create_plugin(factory, &kHost, factory->get_plugin_descriptor(factory, 0)->id);
+  g_clap->init(g_clap);
+  FileDialog::standIn() = justAnswer;
+  clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
+  count("CLAP", false);
+  FileDialog::standIn() = removeThenAnswer;
+  clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
+  count("CLAP", true);
+  clap_entry.deinit();
+
+  Steinberg_IPluginFactory* classes = GetPluginFactory();
+  Steinberg_PClassInfo info{};
+  for (Steinberg_int32 i = 0; i < classes->lpVtbl->countClasses(classes); ++i)
+    if (classes->lpVtbl->getClassInfo(classes, i, &info) == Steinberg_kResultOk &&
+        std::strcmp(info.category, "Audio Module Class") == 0)
+      break;
+  void* object = nullptr;
+  classes->lpVtbl->createInstance(classes, (Steinberg_FIDString) info.cid,
+                                  (Steinberg_FIDString) Steinberg_Vst_IComponent_iid, &object);
+  g_vst3 = (Steinberg_Vst_IComponent*) object;
+  check(g_vst3 != nullptr, "a VST3 is made");
+  if (!g_vst3) return 1;
+  g_vst3->lpVtbl->initialize(g_vst3, nullptr);
+  vst3::Plugin* plugin = vst3::ownerOfComponent(g_vst3);
+  FileDialog::standIn() = justAnswer;
+  vst3::chooseFileForPage(plugin, ask);
+  count("VST3", false);
+  FileDialog::standIn() = removeThenAnswer;
+  vst3::chooseFileForPage(plugin, ask);
+  count("VST3", true);
+  classes->lpVtbl->release(classes);
+  FileDialog::standIn() = nullptr;
+
+  // The native editor's preset bar asks too. What it did next read the bar.
+  for (int saving = 0; saving < 2; ++saving) {
+    PresetManager presets;
+    auto bar = std::make_unique<gfx::PresetBar>();
+    bar->setManager(&presets);
+    bar->chooseFile = [&bar](bool, const std::string&) {
+      auto gone = std::move(bar);
+      return std::string("/a/none.sonorepreset");
+    };
+    gfx::PresetBar* const b = bar.get();
+    if (saving) b->exportCurrent();
+    else b->importFile();
+    check(bar == nullptr, saving ? "a preset bar closed while it asks where to export" : "a preset bar closed while it asks what to import");
+  }
+  std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

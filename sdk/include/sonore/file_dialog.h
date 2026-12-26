@@ -787,10 +787,17 @@ struct FileDialog {
    * if/else-if is three chances to add a fourth mode to two of them.
    */
   static std::string byMode(const std::string& mode, void* parentWindow = nullptr) {
+    if (standIn()) return standIn()(mode);
     if (mode == "save")
       return saveFile("Save", audioFilters(), std::string(), std::string(), parentWindow);
     if (mode == "folder") return chooseFolder("Choose a folder", std::string(), parentWindow);
     return openFile("Open", audioFilters(), std::string(), parentWindow);
+  }
+
+  /** Asked by byMode instead of the user, for a test of what follows a dialog. */
+  static std::string (*&standIn())(const std::string& mode) {
+    static std::string (*ask)(const std::string&) = nullptr;
+    return ask;
   }
 
   /** The filters a plugin that reads audio almost always wants, so every one

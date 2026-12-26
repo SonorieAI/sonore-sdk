@@ -1113,6 +1113,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(vst3_dirty_test PRIVATE sonore_sdk Threads::Threads)
   target_include_directories(vst3_dirty_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME vst3_dirty COMMAND vst3_dirty_test)
+  # The plugin removed while its file dialog is up.
+  add_executable(closed_in_dialog_test tests/closed_in_dialog_test.cpp)
+  target_link_libraries(closed_in_dialog_test PRIVATE sonore_sdk)
+  target_include_directories(closed_in_dialog_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME closed_in_dialog COMMAND closed_in_dialog_test)
   # A note effect emitting every kind of MIDI message.
   add_executable(vst3_midiout_test tests/vst3_midiout_test.cpp)
   target_link_libraries(vst3_midiout_test PRIVATE sonore_sdk)
