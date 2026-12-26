@@ -311,7 +311,7 @@ struct Room {
     auto* files = add<FileBrowser>(&root);
     files->setRootPath(someFiles());
     files->onSelectionChange = [this](const std::string&) { busy(); };
-    files->onFileChosen = [this, files](const std::string& path) { files->refresh(); expect(!path.empty(), "a chosen file has a name, still"); };
+    files->onFileChosen = [files](const std::string& path) { files->refresh(); expect(!path.empty(), "a chosen file has a name, still"); };
     meddle.push_back([files] { if (oneIn(8)) files->refresh(); if (oneIn(8)) files->setDirectoriesOnly(oneIn(2)); files->selectPath(files->selectedPath()); });
 
     auto* text = add<TextEditor>(&root);

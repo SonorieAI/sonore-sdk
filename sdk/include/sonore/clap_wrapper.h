@@ -667,10 +667,6 @@ struct HasPitchBendRange<
     T, std::void_t<decltype(std::declval<const T&>().pitchBendRange((const float*) nullptr))>>
     : std::true_type {};
 
-/** [audio-thread] The DSP's bend range, to the decoder, before it reads the
- *  block's MIDI, from the block's own parameter values. The formats reach it
- *  through decodeMpe(); the standalone, which runs a DSP outside an
- *  Instance's process path, calls it itself. */
 /** A DSP still declaring the hook's first form, `pitchBendRange() const`. */
 template <typename T, typename = void>
 struct HasOldPitchBendRange : std::false_type {};
@@ -679,6 +675,10 @@ template <typename T>
 struct HasOldPitchBendRange<T, std::void_t<decltype(std::declval<const T&>().pitchBendRange())>>
     : std::true_type {};
 
+/** [audio-thread] The DSP's bend range, to the decoder, before it reads the
+ *  block's MIDI, from the block's own parameter values. The formats reach it
+ *  through decodeMpe(); the standalone, which runs a DSP outside an
+ *  Instance's process path, calls it itself. */
 template <typename T>
 inline void syncBendRange(const T& dsp, MpeDecoder& mpe, const float* params) {
   static_assert(!HasOldPitchBendRange<T>::value || HasPitchBendRange<T>::value,

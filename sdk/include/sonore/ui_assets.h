@@ -131,8 +131,8 @@ struct UiRange {
 };
 
 /** What a request's Range header means for a file of `size` bytes (RFC 9110,
- *  section 14): "bytes=100-199", "bytes=100-" or "bytes=-100". An <audio> or
- *  a <video> asks this way to jump to the middle, and one that is always
+ *  section 14): "bytes=100-199", "bytes=100-" or "bytes=-100". An audio or
+ *  a video element asks this way to jump to the middle, and one that is always
  *  given the whole file says it cannot be sought in and plays from its start.
  *  Empty, not understood, or of several parts is all of the file, as the RFC
  *  has it. */

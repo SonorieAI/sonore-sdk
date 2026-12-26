@@ -68,19 +68,6 @@ namespace license {
 // Defined below, with the rest of the .lic plumbing.
 inline std::string licDir();
 
-/** A random id generated once and kept beside the licence, for machines whose
- *  platform id cannot be read.
- *
- *  The last resort is deliberately NOT the hostname, which is what the first
- *  version of this used. A hostname is not an identity: renaming the computer
- *  changes it, and on a laptop DHCP can change it by itself -- both of which
- *  would silently invalidate a licence the user already activated. A random id
- *  written once is stable for as long as the user's profile exists, which is
- *  the same lifetime the `.lic` sitting next to it has anyway.
- *
- *  It is not a secret and does not need to be unpredictable: the server treats
- *  a machine id as opaque and anyone can send it any string. It only has to be
- *  unique and to stay put. */
 /** What peekDeviceId() found at a path. */
 enum class DeviceIdFile {
   Id,      ///< an id of 16 or more characters
@@ -161,6 +148,19 @@ inline bool placeIfAbsent(const std::string& from, const std::string& to) {
   return placed;
 }
 
+/** A random id generated once and kept beside the licence, for machines whose
+ *  platform id cannot be read.
+ *
+ *  The last resort is deliberately NOT the hostname, which is what the first
+ *  version of this used. A hostname is not an identity: renaming the computer
+ *  changes it, and on a laptop DHCP can change it by itself -- both of which
+ *  would silently invalidate a licence the user already activated. A random id
+ *  written once is stable for as long as the user's profile exists, which is
+ *  the same lifetime the `.lic` sitting next to it has anyway.
+ *
+ *  It is not a secret and does not need to be unpredictable: the server treats
+ *  a machine id as opaque and anyone can send it any string. It only has to be
+ *  unique and to stay put. */
 inline std::string persistedDeviceId() {
   const std::string dir = licDir();
   if (dir.empty()) return std::string();

@@ -664,8 +664,8 @@ private:
     }
     b0_ = b0; b1_ = b1; b2_ = b2; a1_ = a1; a2_ = a2;
   }
-  /** The angle a design begins from, in double: the corner held to 10 Hz ..
-   *  0.49 of the rate. */
+  /** The angle a design begins from, in double: the corner held between 10 Hz
+   *  and 0.49 of the rate. */
   double angle(T freq) const {
     const double sr = (double) sr_;
     return 6.283185307179586 * (double) clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr;

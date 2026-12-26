@@ -2488,12 +2488,6 @@ inline std::string standaloneBridge() {
   return bridgeScript(kDesc) + standaloneChromeScript();
 }
 
-/**
- * What every platform does once its window exists: the device picker's hub is
- * wired to the page, and the UI tick both ticks the wrapper and re-checks the
- * devices. This was the same eleven lines in three places, and eleven lines in
- * three places is where the next platform-only bug lives.
- */
 /** With no device open, no audio thread reads the editor's events, and the
  *  first block after one opened replayed every edit made meanwhile, oldest
  *  first: Drive dragged to 20 came back as 13.1. Emptied instead, and not
@@ -2597,6 +2591,12 @@ inline void closeShell(Instance* inst, DeviceHub& hub) {
 }
 
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
+/**
+ * What every platform does once its window exists: the device picker's hub is
+ * wired to the page, and the UI tick both ticks the wrapper and re-checks the
+ * devices. This was the same eleven lines in three places, and eleven lines in
+ * three places is where the next platform-only bug lives.
+ */
 inline void attachPicker(Instance* inst, DeviceHub& hub, uint64_t& uiTick, uint64_t& nextPoll) {
   installDeviceBridge(inst, hub);
   inst->webview.onTick = [inst, &hub, &uiTick, &nextPoll]() {

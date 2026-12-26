@@ -5917,8 +5917,9 @@ private:
   /** The arrangement a caller's channel count means: kMono for one -- a
    *  single CENTRE speaker; kSpeakerL, which this asked for, is one left
    *  speaker and a plugin taking mono refuses it -- then stereo, and the
-   *  usual layouts up to 7.1. */
-  /** The speakers N channels are here, which is rolesFromMask()'s order: VST3
+   *  usual layouts up to 7.1.
+   *
+   *  The speakers N channels are here, which is rolesFromMask()'s order: VST3
    *  numbers the ones in question as defaultChannelMask() does, and a bus has
    *  them lowest first. By name, two were another layout: 6.1 was asked for
    *  as k61Music, which has no centre, and the caller's went to the

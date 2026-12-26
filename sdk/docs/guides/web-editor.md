@@ -243,7 +243,7 @@ the transport after a click on the page. A key the page does use stays: call
 `sonore.captureKeys(true)` keeps everything until it is given back. Copy, paste
 and undo work in a text field on every platform. For a button that copies, select
 the text and call `document.execCommand('copy')`: `navigator.clipboard` is there
-only when the page has an address (see [Per platform](#per-platform)). On Linux
+only when the page has an address (see "Per platform" below). On Linux
 and macOS the arrow keys go on only when the page has nothing to do with them.
 
 ## Per platform

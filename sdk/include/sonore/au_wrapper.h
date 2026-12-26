@@ -2684,8 +2684,8 @@ extern "C" __attribute__((visibility("hidden"))) void sonoreAuCompiledViewIs(con
 }
 extern "C" __attribute__((visibility("hidden"))) void* sonoreAuMakeView(void* audioUnit, double width,
                                                                         double height) {
-  const sonore::au::ViewMaker make = sonore::au::viewMaker();
-  return make ? make(audioUnit, width, height) : nullptr;
+  if (const sonore::au::ViewMaker maker = sonore::au::viewMaker()) return maker(audioUnit, width, height);
+  return nullptr;
 }
 
 /** The factory the bundle's Info.plist names. One per product. */

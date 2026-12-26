@@ -2015,7 +2015,7 @@ void testTyping(const char* kind) {
 
   // ── Against a plain record of every text ──
   uint32_t seed = 99;
-  const auto random = [&](uint32_t n) { return (seed = seed * 1664525u + 1013904223u) >> 8, (seed >> 8) % n; };
+  const auto random = [&](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
   field.setText("start");
   bool sound = true;
   for (int round = 0; round < 60 && sound; ++round) {

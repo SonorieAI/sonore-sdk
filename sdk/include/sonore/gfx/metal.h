@@ -908,7 +908,9 @@ private:
   std::atomic<std::thread::id> threadId_{std::thread::id()};
   std::mutex lock_;
   std::condition_variable wake_;
+#if defined(SONORE_METAL)
   bool stop_ = false; // under lock_
+#endif
 };
 
 } // namespace gfx

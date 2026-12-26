@@ -1535,10 +1535,6 @@ static void emitVst3MidiOut(Plugin* plugin, struct Steinberg_Vst_ProcessData* da
   }
 }
 
-/** What every block owes at its end, in either precision: no output claims
- *  to be silent, and a state change the DSP reported marks the session dirty.
- *  One function because the 64-bit path returned before reaching the lines
- *  the float path ended with, and a 64-bit host's session was never marked. */
 /** The readings this block ended on (see clapwrap::HasReadout), through the
  *  host although the controller is this same object and could be asked:
  *  outputParameterChanges is how a VST3 host learns that a read-only parameter
@@ -1556,6 +1552,10 @@ static void emitVst3Readouts(Plugin* plugin, struct Steinberg_Vst_ProcessData* d
   });
 }
 
+/** What every block owes at its end, in either precision: no output claims
+ *  to be silent, and a state change the DSP reported marks the session dirty.
+ *  One function because the 64-bit path returned before reaching the lines
+ *  the float path ended with, and a 64-bit host's session was never marked. */
 static inline void finishVst3Block(Plugin* plugin, Steinberg_Vst_ProcessData* data, uint32_t nAux) {
   // The DSP has had this block's events.
   clapwrap::discardEvents(&plugin->shared);
