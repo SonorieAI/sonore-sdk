@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "audio_alsa.h"
 #include "audio_ring.h"
 
 namespace sonore {
@@ -37,15 +38,14 @@ public:
 
   ~AlsaInput() { stop(); }
 
-  /** The same names the output backend offers. Enumerating the real card list
-   *  needs the config API; these are the aliases that exist on every install. */
+  /** The same first names the output backend offers, then each input of each
+   *  card. */
   static std::vector<std::string> listDevices() {
     void* lib = dlopen("libasound.so.2", RTLD_LAZY);
     if (!lib) return {};
     // Not dlclosed: audio libraries register atexit handlers and unloading
     // them is a classic shutdown crash.
-    // plughw, as the output's list says why.
-    return {"default", "sysdefault", "plughw:0,0", "plughw:1,0", "pulse", "pipewire"};
+    return alsadetail::names(/*capture=*/true);
   }
 
   double sampleRate() const { return sampleRate_; }
@@ -132,7 +132,7 @@ private:
     constexpr int kFormatFloatLe = 14;      // SND_PCM_FORMAT_FLOAT_LE
     constexpr int kAccessRwInterleaved = 3; // SND_PCM_ACCESS_RW_INTERLEAVED
     pcm_ = nullptr;
-    if (open_(&pcm_, name.c_str(), kStreamCapture, 0) < 0 || !pcm_) {
+    if (open_(&pcm_, alsadetail::pcmOf(name).c_str(), kStreamCapture, 0) < 0 || !pcm_) {
       pcm_ = nullptr;
       error_ = "no ALSA capture device (is a sound server running?)";
       return false;

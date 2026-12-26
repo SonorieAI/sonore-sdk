@@ -16,7 +16,10 @@
 #include <vector>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+
+#include <sys/stat.h>
 
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
@@ -116,6 +119,58 @@ int main() {
     }
     check(whole && next == from, "a cycle that grew while it was playing is filled to its end");
     jack.stop();
+  }
+
+  // The cards, as a machine with a graphics card, a board and an interface
+  // describes them.
+  {
+    char folder[] = "/tmp/sonore_cards_XXXXXX";
+    if (!mkdtemp(folder)) return 1;
+    const std::string root = folder;
+    alsadetail::cardsFolder() = root;
+    check(AlsaOutput::listDevices().size() == 6, "a machine whose kernel lists no card has the names every machine has");
+    const auto write = [&](const std::string& name, const char* text) {
+      if (std::FILE* f = std::fopen((root + name).c_str(), "w")) {
+        std::fputs(text, f);
+        std::fclose(f);
+      }
+    };
+    for (const char* card : {"/card0", "/card1", "/card2", "/card3"}) mkdir((root + card).c_str(), 0700);
+    write("/card0/id", "NVidia\n");
+    write("/card1/id", "PCH\n");
+    write("/card2/id", "USB\n");
+    write("/cards", " 0 [NVidia         ]: HDA-Intel - HDA NVidia\n"
+                    "                      HDA NVidia at 0xf7080000 irq 17\n"
+                    " 1 [PCH            ]: HDA-Intel - HDA Intel PCH\n"
+                    "                      HDA Intel PCH at 0xf7210000 irq 31\n"
+                    " 2 [USB            ]: USB-Audio - Scarlett 2i2 USB\n"
+                    "                      Focusrite Scarlett 2i2 USB at usb-0000:00:14.0-3, high speed\n");
+    write("/pcm", "00-03: HDMI 0 : HDMI 0 : playback 1\n"
+                  "00-07: HDMI 1 : HDMI 1 : playback 1\n"
+                  "01-00: ALC257 Analog : ALC257 Analog : playback 1 : capture 1\n"
+                  "02-00: USB Audio : USB Audio : playback 1 : capture 1\n"
+                  "03-00: Loopback PCM\n"
+                  "nonsense\n");
+    const std::vector<std::string> out = AlsaOutput::listDevices(), in = AlsaInput::listDevices();
+    for (size_t i = 6; i < out.size(); ++i) std::printf("       out %d  %s\n", (int) i, out[i].c_str());
+    for (size_t i = 6; i < in.size(); ++i) std::printf("       in  %d  %s\n", (int) i, in[i].c_str());
+    check(out.size() == 10 && out[2] == "plughw:0,0" && out[6] == "HDA NVidia, HDMI 0 (plughw:CARD=NVidia,DEV=3)" &&
+              out[7] == "HDA NVidia, HDMI 1 (plughw:CARD=NVidia,DEV=7)" &&
+              out[8] == "HDA Intel PCH (plughw:CARD=PCH,DEV=0)" && out[9] == "Scarlett 2i2 USB (plughw:CARD=USB,DEV=0)",
+          "every output of every card is listed by name, after the names every machine has");
+    check(in.size() == 8 && in[7] == "Scarlett 2i2 USB (plughw:CARD=USB,DEV=0)", "and every input");
+    AlsaOutput alsa;
+    alsa.setDeviceIndex(9);
+    check(alsa.open([](float*, uint32_t, uint32_t) {}) && std::string(opened()) == "plughw:CARD=USB,DEV=0" &&
+              alsa.deviceName() == out[9],
+          "the third card opens");
+    alsa.stop();
+    AlsaInput microphone;
+    check(microphone.open(7, 48000.0) && std::string(opened()) == "plughw:CARD=USB,DEV=0" &&
+              microphone.deviceName() == in[7],
+          "and records");
+    for (const char* name : {"/card0/id", "/card1/id", "/card2/id", "/cards", "/pcm", "/card0", "/card1", "/card2", "/card3", ""})
+      std::remove((root + name).c_str());
   }
 
   // Which of listDevices() is asked for, and what ends up open.

@@ -539,6 +539,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Linux: the standalone app offers every sound card, by its own name, to play through and to record from. It offered the first two by number, so an interface that came third, behind the graphics card's HDMI and the one on the board, could not be chosen. `AlsaOutput::listDevices()` and `AlsaInput::listDevices()` keep their first six names, so a number saved or typed means what it did.
 - ASIO, an interface with one input is heard, on both sides. `AsioOutput` took one input for none, so an effect in the standalone app played silence through a guitar interface.
 - ASIO, an interface that was switched off or unplugged plays again when it is back. The standalone app asked its driver once, while it was off, and stayed silent until somebody picked it again.
 - ASIO, a driver that tells its host the rate it already runs at is not rebuilt for it. One that says so as it starts would have been rebuilt, and said it again, for as long as the program ran.
