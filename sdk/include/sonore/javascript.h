@@ -441,7 +441,9 @@ public:
   bool looselyEquals(const JsVar& other) const;
 
   /** A deep copy of arrays and objects (shared structure and cycles are kept
-   *  as they were); functions are shared, not copied. */
+   *  as they were); functions are shared, not copied. The copy is yours and
+   *  no engine's: one with a cycle in it is never freed unless you break the
+   *  cycle before you let go of it, since no collector knows of it. */
   JsVar clone() const;
 
   // ── JSON ─────────────────────────────────────────────────────────────────

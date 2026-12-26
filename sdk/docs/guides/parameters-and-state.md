@@ -186,6 +186,11 @@ give it, such as `sonore::homeDirectory()`. When it finds nothing, keep the
 saved path and save it again, so the session still opens where the file is, and
 tell the user which file is missing. The sampler example does both.
 
+`loadState()` is not only for opening a session. Many hosts restore the whole
+state to undo one turn of a knob, with notes sounding. Return early when the
+file it names is the one you already have loaded; reading it again takes time
+and stops what is playing.
+
 `sonore::StateBag::has()` tells a key that was saved empty from one that was
 never saved.
 
