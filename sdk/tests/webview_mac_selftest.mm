@@ -421,6 +421,36 @@ static void drops() {
   }
 }
 
+extern "C" id objc_storeWeak(id* where, id what);
+extern "C" id objc_loadWeakRetained(id* where);
+
+/** What a page is made of goes with it: every editor opened used to leave the
+ *  controller, the handler and the page's script behind. `byItself` is a page
+ *  with a Close button, closed from inside its own message. */
+static void gone(bool byItself) {
+  id controller = nil;
+  @autoreleasepool {
+    Page page("<script>addEventListener('load',function(){say(1)})</script>", bridgeOfOne());
+    WKWebView* web = [[page.host subviews] objectAtIndex:0];
+    objc_storeWeak(&controller, [[web configuration] userContentController]);
+    const bool there = objc_loadWeakRetained(&controller) != nil;
+    if (there) [controller release];
+    if (byItself) page.view.onMessage = [&page](const BridgeMessage& m) {
+      if (m.kind != BridgeMessage::Kind::Set) return;
+      page.said.push_back(m.value);
+      page.view.destroy();
+    };
+    check(there && until([&] { return !page.said.empty(); }, 60), "it has said something");
+  }
+  const bool went = until([&] {
+    id still = objc_loadWeakRetained(&controller);
+    [still release];
+    return still == nil;
+  }, 20);
+  check(went, byItself ? "closed by itself, it leaves nothing" : "closed, it leaves nothing");
+  objc_storeWeak(&controller, nil);
+}
+
 int main() {
   @autoreleasepool {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -431,6 +461,8 @@ int main() {
     commands();
     folder();
     drops();
+    gone(false);
+    gone(true);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
   }

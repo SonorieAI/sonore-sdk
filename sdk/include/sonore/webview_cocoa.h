@@ -314,6 +314,12 @@ public:
       handler_ = nullptr;
     }
     if (webview_) {
+      // WebKit's note of a handler holds the controller it was added to, which
+      // holds the note: neither goes until the handler is taken out by name,
+      // and each editor opened left the two behind with the page's script.
+      if (id config = msg<id>(webview_, sel_registerName("configuration")))
+        if (id controller = msg<id>(config, sel_registerName("userContentController")))
+          msg<void>(controller, sel_registerName("removeScriptMessageHandlerForName:"), nsString("sonore"));
       msg<void>(webview_, sel_registerName("removeFromSuperview"));
       msg<void>(webview_, sel_registerName("release")); // ours from alloc/init
       webview_ = nullptr;
