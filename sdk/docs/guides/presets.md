@@ -90,7 +90,8 @@ A user preset is a file holding the plugin's whole state: the same bytes a host
 saves in a session. So a sampler's preset names its sample, and the audio file
 stays where it is. To send somebody the sound, send both in one folder: a file
 the state names with `setFile()` that is not where it says is taken from beside
-the preset, or from a folder in there that it was in before. An imported preset
+the preset, or from a folder in there that it was in before. A `.vstpreset` too,
+where the host says which file it is reading. An imported preset
 goes on using the sample where it is, so it should not be left in Downloads.
 
 The state sits inside a small versioned container with a name, author, comment,

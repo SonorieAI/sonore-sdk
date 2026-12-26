@@ -170,6 +170,7 @@ Numerics
 
 #### Host-visible behaviour
 
+- VST3: a `.vstpreset` loaded by a host that says which file it is no longer takes the track's bypass and the editor's size from it, as in the plugin's own preset bar and in CLAP. A project's state is still the whole of it.
 - LV2: a parameter with `automatable = false` is marked `pprops:notAutomatic` in the bundle, as CLAP, VST3 and AAX hosts are told already. Ardour offers no automation for such a port; automation already drawn for one in a session may not play.
 - An AUv3's editor on macOS opens as large as the user last had it, also in a session opened again, and its view controller prefers that size. It always opened as designed.
 - An Audio Unit's editor opens at the size it was designed at, and after that as large as the user last had it, also in a session opened again. It took the size its host "prefers", which for many hosts is one stock size for every plugin (400x300 in this SDK's own), and was squeezed into it. The host's preference is no longer used.
@@ -238,6 +239,7 @@ Numerics
 
 - A web page can offer the user's own presets: `sonore.onPresets(cb)` with `userPresets` and `currentPreset`, and `loadUserPreset`, `saveUserPreset`, `renameUserPreset`, `deleteUserPreset` and `onPresetError`. They are the files the native preset bar uses. A page that does not ask costs nothing. In every format but LV2, whose interface does not have the plugin's state.
 - A preset sent with its sample beside it finds it. The files a state names with `setFile()` that are not where it says are looked for in the folder the preset is in, when it is opened, imported or picked in a host's browser (`UserPresetStore::setFileFinder()`). It played as if the sample were lost.
+- The same for a `.vstpreset`, in a VST3 host that says which file it is reading (`IStreamAttributes`). This host does: `loadPresetFile()` passes the file on, and `HostedPlugin::loadPresetState()` is the call for bytes read some other way.
 - `findMovedFile(path, folders)`: where a file a session names is now, when the project came from another computer or the samples were moved. As much of the end of the path as is there is matched, so the kick of the right kit is found before another of the name. The sampler example looks in the user's home with it, and its state says `sampleMissing` for an editor to show when the file is nowhere.
 - `sonore.loadDropped(event, purpose)`: a file dropped on a web page reaches the DSP's `loadFile(purpose, path)` as if it had been chosen in `chooseFile`'s dialog, and `onFile` hears of it. A page is given a dropped file without its path, so there was no way to make a sample slot that takes one. Windows, macOS and Linux; not AUv3 or Android.
 - `PluginGraph::update()` takes up a change of the wiring and leaves the plugins that need not be prepared again as they are: with an effect added to a chain, held notes and reverb tails go on, where `prepare()` silences them all. `prepareFor()` prepares a plugin while audio still runs, before it is added.

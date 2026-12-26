@@ -1268,6 +1268,14 @@ public:
    *  nothing is kept once this returns. False for a blob the plugin or this
    *  host rejects; LV2 and LADSPA then apply none of it. */
   virtual bool loadState(const uint8_t* data, size_t size) = 0;
+  /** [main-thread] loadState() of what was read from the preset file `path`,
+   *  a full UTF-8 path. A VST3 plugin that asks is told which file it is, and
+   *  can find the samples that were sent with it; elsewhere it is loadState().
+   *  loadPresetFile() (plugin_cache.h) calls this. */
+  virtual bool loadPresetState(const uint8_t* data, size_t size, const std::string& path) {
+    (void) path;
+    return loadState(data, size);
+  }
 
   /** What the plugin EMITTED during the last process() call.
    *
@@ -4418,6 +4426,9 @@ public:
   /** The cursor back to the first byte, for a second reader of the same
    *  bytes. */
   void rewind() { pos_ = 0; }
+  /** What answers a plugin that asks this stream for IStreamAttributes: which
+   *  preset file it is. The caller's, and null for a state from no file. */
+  void setAttributes(Steinberg_Vst_IStreamAttributes* attributes) { attributes_ = attributes; }
 
   Steinberg_IBStreamVtbl* lpVtbl = nullptr;
 
@@ -4473,9 +4484,16 @@ private:
     if (result) *result = (Steinberg_int64) self(p)->pos_;
     return Steinberg_kResultOk;
   }
+  static Steinberg_tresult SMTG_STDMETHODCALLTYPE msQuery(void* p, const Steinberg_TUID iid, void** obj) {
+    if (!obj || !iid) return Steinberg_kInvalidArgument;
+    *obj = nullptr;
+    if (sameTuid(iid, Steinberg_FUnknown_iid) || sameTuid(iid, Steinberg_IBStream_iid)) *obj = p;
+    else if (sameTuid(iid, Steinberg_Vst_IStreamAttributes_iid)) *obj = self(p)->attributes_;
+    return *obj ? Steinberg_kResultOk : Steinberg_kNoInterface;
+  }
   static Steinberg_IBStreamVtbl* vtbl() {
     static Steinberg_IBStreamVtbl v = {
-        hostQueryNoInterface, hostAddRefStatic, hostReleaseStatic,
+        msQuery,              hostAddRefStatic, hostReleaseStatic,
         msRead,               msWrite,          msSeek,
         msTell,
     };
@@ -4484,6 +4502,7 @@ private:
 
   std::vector<uint8_t>* buffer_ = nullptr;
   size_t pos_ = 0;
+  Steinberg_Vst_IStreamAttributes* attributes_ = nullptr;
 };
 
 /** IEventList: a block's notes and MIDI, in either direction -- the events
@@ -4931,6 +4950,46 @@ inline std::vector<Steinberg_Vst_TChar> vst3Utf16(const std::string& utf8, size_
   }
   return out;
 }
+
+/** IStreamAttributes: which preset file a state stream is. Lives as long as
+ *  the call that hands the stream over, as the stream does. */
+struct Vst3PresetOrigin {
+  Steinberg_Vst_IStreamAttributesVtbl* lpVtbl = nullptr;
+  Vst3AttributeList* attributes = nullptr;
+  std::string name;
+
+  /** Of the file at `path`, UTF-8. */
+  explicit Vst3PresetOrigin(const std::string& path) {
+    static Steinberg_Vst_IStreamAttributesVtbl v = {query, hostAddRefStatic, hostReleaseStatic, fileName, list};
+    lpVtbl = &v;
+    attributes = makeVst3AttributeList();
+    std::vector<Steinberg_Vst_TChar> wide = vst3Utf16(path, 32767);
+    wide.push_back(0);
+    alSetString(attributes, Steinberg_Vst_PresetAttributes_kFilePathStringType, wide.data());
+    name = path.substr(path.find_last_of("/\\") + 1); // npos + 1 is 0
+  }
+  ~Vst3PresetOrigin() { alRelease(attributes); }
+  Vst3PresetOrigin(const Vst3PresetOrigin&) = delete;
+  Vst3PresetOrigin& operator=(const Vst3PresetOrigin&) = delete;
+
+private:
+  static Steinberg_tresult SMTG_STDMETHODCALLTYPE query(void* self, const Steinberg_TUID iid, void** obj) {
+    if (!obj || !iid) return Steinberg_kInvalidArgument;
+    const bool ours = sameTuid(iid, Steinberg_FUnknown_iid) || sameTuid(iid, Steinberg_Vst_IStreamAttributes_iid);
+    *obj = ours ? self : nullptr;
+    return ours ? Steinberg_kResultOk : Steinberg_kNoInterface;
+  }
+  static Steinberg_tresult SMTG_STDMETHODCALLTYPE fileName(void* self, Steinberg_Vst_String128 out) {
+    if (!out) return Steinberg_kInvalidArgument;
+    std::vector<Steinberg_Vst_TChar> wide = vst3Utf16(static_cast<Vst3PresetOrigin*>(self)->name, 127);
+    wide.push_back(0);
+    std::memcpy(out, wide.data(), wide.size() * sizeof(wide[0]));
+    return Steinberg_kResultOk;
+  }
+  static Steinberg_Vst_IAttributeList* SMTG_STDMETHODCALLTYPE list(void* self) {
+    return (Steinberg_Vst_IAttributeList*) static_cast<Vst3PresetOrigin*>(self)->attributes;
+  }
+};
 
 /** [main-thread] A context going by `utf8Name`, which is cut to the 127
  *  UTF-16 units a String128 holds -- never mid-pair. */
@@ -5554,9 +5613,15 @@ public:
   }
 
   bool saveState(std::vector<uint8_t>& out) const override;
-  bool loadState(const uint8_t* data, size_t size) override;
+  bool loadState(const uint8_t* data, size_t size) override { return restore(data, size, nullptr); }
+  bool loadPresetState(const uint8_t* data, size_t size, const std::string& path) override {
+    detail::Vst3PresetOrigin origin(path);
+    return restore(data, size, (Steinberg_Vst_IStreamAttributes*) &origin);
+  }
 
 private:
+  bool restore(const uint8_t* data, size_t size, Steinberg_Vst_IStreamAttributes* origin);
+
   friend std::unique_ptr<HostedPlugin> loadVst3(const PluginDescription&);
   Vst3Plugin() = default;
 
@@ -6798,7 +6863,7 @@ inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
   return true;
 }
 
-inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
+inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_IStreamAttributes* origin) {
   heldStale_.store(true, std::memory_order_release); // the values are the state's from here
   if (!component_ || (!data && size > 0)) return false;
   std::vector<uint8_t> component, controller;
@@ -6807,6 +6872,7 @@ inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
   ParamEdit said;
   while (edits_.pop(said)) early_.push_back(said);
   MemoryStream stream(&component);
+  stream.setAttributes(origin);
   if (component_->lpVtbl->setState(component_, (Steinberg_IBStream*) &stream) !=
       Steinberg_kResultOk)
     return false;
@@ -6825,6 +6891,7 @@ inline bool Vst3Plugin::loadState(const uint8_t* data, size_t size) {
   // them.
   if (controller_ && framed && !controller.empty()) {
     MemoryStream controllerStream(&controller);
+    controllerStream.setAttributes(origin);
     controller_->lpVtbl->setState(controller_, (Steinberg_IBStream*) &controllerStream);
   }
   readMidiMap(); // the knobs its user learned are in there

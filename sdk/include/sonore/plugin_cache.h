@@ -764,6 +764,9 @@ inline bool savePresetFile(const HostedPlugin& plugin, const PluginDescription& 
  * for and that is the only thing in the file that does; applying one for a
  * different plugin is how a delay ends up with a filter's numbers in it, and
  * the plugin itself cannot tell because a state blob is opaque bytes.
+ *
+ * `path` in full: a VST3 plugin is told it, and looks for the samples that
+ * were sent with the preset in the folder it is in.
  */
 inline bool loadPresetFile(HostedPlugin& plugin, const PluginDescription& description,
                            const char* path) {
@@ -775,7 +778,7 @@ inline bool loadPresetFile(HostedPlugin& plugin, const PluginDescription& descri
     if (!description.id.empty() && preset.classId != description.id) return false;
     std::vector<uint8_t> state;
     detail::joinVst3State(std::move(preset.componentState), preset.controllerState, state);
-    return plugin.loadState(state.data(), state.size());
+    return plugin.loadPresetState(state.data(), state.size(), path);
   }
 
   std::FILE* file = ::sonore::pathio::open(path, "rb");
@@ -787,7 +790,7 @@ inline bool loadPresetFile(HostedPlugin& plugin, const PluginDescription& descri
     bytes.insert(bytes.end(), buffer, buffer + got);
   std::fclose(file);
   if (bytes.empty()) return false;
-  return plugin.loadState(bytes.data(), bytes.size());
+  return plugin.loadPresetState(bytes.data(), bytes.size(), path);
 }
 
 } // namespace host

@@ -86,6 +86,8 @@ int main(int argc, char** argv) {
   `drainPropertyChanges` for the ones the plugin changed. LV2 plugins have them; in
   the other formats the list is empty;
 - state: `saveState`, `loadState`. With audio stopped, the state has what was just set;
+- a preset in a file: `loadPresetFile()` and `savePresetFile()` (`plugin_cache.h`), or
+  `loadPresetState()` for bytes read some other way, which tells a VST3 plugin the file;
 - presets, and which one it is on (`currentPreset()`); latency and tail, MIDI in and
   out, and bypass;
 - the song: `setTransport` takes the tempo, position, time signature and loop as a

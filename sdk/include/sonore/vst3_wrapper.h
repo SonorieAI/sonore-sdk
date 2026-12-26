@@ -904,14 +904,51 @@ inline uint64_t stateHash(const std::vector<uint8_t>& bytes) {
   return h ^ (uint64_t) bytes.size();
 }
 
-inline Steinberg_tresult applyStateBytes(Plugin* self, const std::vector<uint8_t>& bytes) {
+/** Which preset file the host is reading this state from, UTF-8, or empty:
+ *  what a host that knows says through IStreamAttributes. A project's state
+ *  and a track preset's are not a preset of this plugin, and a host may name
+ *  their file without saying what it is: only a .vstpreset counts. */
+inline std::string presetFileOf(Steinberg_IBStream* stream) {
+  Steinberg_Vst_IStreamAttributes* about = nullptr;
+  if (stream->lpVtbl->queryInterface(stream, Steinberg_Vst_IStreamAttributes_iid, (void**) &about) !=
+          Steinberg_kResultOk ||
+      !about)
+    return std::string();
+  std::string path;
+  // The stream's own, and not ours to release.
+  if (Steinberg_Vst_IAttributeList* list = about->lpVtbl->getAttributes(about)) {
+    const auto text = [list](Steinberg_Vst_CString key) {
+      std::vector<Steinberg_Vst_TChar> wide(4097, 0);
+      if (list->lpVtbl->getString(list, key, wide.data(), (Steinberg_uint32) (4096 * sizeof(wide[0]))) !=
+          Steinberg_kResultOk)
+        return std::string();
+      return utf16ToUtf8(wide.data(), 4096);
+    };
+    const std::string kind = text(Steinberg_Vst_PresetAttributes_kStateType);
+    if (kind != Steinberg_Vst_StateType_kProject && kind != Steinberg_Vst_StateType_kTrackPreset)
+      path = text(Steinberg_Vst_PresetAttributes_kFilePathStringType);
+  }
+  about->lpVtbl->release(about);
+  return fileExtension(path) == ".vstpreset" ? path : std::string();
+}
+
+/** `preset` is presetFileOf(). A preset brings its sound: the samples beside it
+ *  are found, and it neither bypasses the track nor resizes the editor, as in
+ *  the plugin's own preset bar and in CLAP. */
+inline Steinberg_tresult applyStateBytes(Plugin* self, const std::vector<uint8_t>& bytes,
+                                         const std::string& preset) {
+  std::vector<uint8_t> found = bytes;
+  if (!preset.empty()) clapwrap::findStateFilesIn(found, parentPath(preset));
   size_t pos = 0;
-  const bool ok = clapwrap::loadStateBody(&self->shared, [&](void* data, size_t size) -> size_t {
-    const size_t take = size < bytes.size() - pos ? size : bytes.size() - pos;
-    if (take) std::memcpy(data, bytes.data() + pos, take);
-    pos += take;
-    return take;
-  });
+  const bool ok = clapwrap::loadStateBody(
+      &self->shared,
+      [&](void* data, size_t size) -> size_t {
+        const size_t take = size < found.size() - pos ? size : found.size() - pos;
+        if (take) std::memcpy(data, found.data() + pos, take);
+        pos += take;
+        return take;
+      },
+      preset.empty() ? clapwrap::StateScope::Session : clapwrap::StateScope::Restore);
   if (!ok) return Steinberg_kResultFalse;
   self->lastStateHash = stateHash(bytes);
   self->haveLastState = true;
@@ -923,7 +960,7 @@ inline Steinberg_tresult readState(Plugin* self, Steinberg_IBStream* stream) {
   if (!stream) return Steinberg_kInvalidArgument;
   std::vector<uint8_t> bytes;
   readWholeStream(stream, bytes);
-  return applyStateBytes(self, bytes);
+  return applyStateBytes(self, bytes, presetFileOf(stream));
 }
 
 // ── IComponent ───────────────────────────────────────────────────────────────
@@ -2597,7 +2634,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetComponentState(
   readWholeStream(stream, bytes);
   if (plugin->haveLastState && stateHash(bytes) == plugin->lastStateHash)
     return Steinberg_kResultOk;
-  return applyStateBytes(plugin, bytes);
+  return applyStateBytes(plugin, bytes, presetFileOf(stream));
 }
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetState(void*, Steinberg_IBStream*) {

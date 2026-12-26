@@ -24,6 +24,7 @@
 #include "temp_path.h"
 #include <sonore/host.h>
 #include <sonore/plugin_cache.h>
+#include <sonore/wav.h>
 
 #include <atomic>
 #include <new>
@@ -2238,6 +2239,49 @@ int main(int argc, char** argv) {
             "a list that is bad at its end leaves nothing of the file behind");
     }
     std::remove(kPath);
+  }
+
+  // ── A sampler's preset, sent with its sample beside it ────────────────────
+  //
+  // The preset names the sample where the sender had it. Only the host knows
+  // which folder the preset is in: it says so to a plugin that asks.
+  for (const auto& each : found) {
+    if (each.format != "VST3" || each.name != "Sonore Sampler") continue;
+    const auto* sampler = &each;
+    const std::string folder = sonore::parentPath(sonoretest::tempPath("sent.vstpreset"));
+    const std::string preset = sonore::joinPath(folder, "sent.vstpreset"), beside = sonore::joinPath(folder, "sonore-sent-kick.wav");
+    std::vector<float> tone(4800);
+    for (size_t i = 0; i < tone.size(); ++i) tone[i] = 0.5f * (float) std::sin((double) i * 0.13);
+    check(sonore::writeWav(beside.c_str(), tone.data(), tone.size(), 1, 48000), "a sample is written beside where its preset will be");
+    auto sender = sonore::host::loadPlugin(*sampler);
+    std::vector<uint8_t> state, component, controller;
+    if (sender && sender->saveState(state)) sonore::host::detail::splitVst3State(state.data(), state.size(), component, controller);
+    // The path put into the state's bag, as a sampler playing it saves it.
+    const std::string sent = "/Users/ann/Kits/sonore-sent-kick.wav", key = "samplePath";
+    const auto at = std::search(component.begin(), component.end(), key.begin(), key.end());
+    const bool named = at != component.end();
+    check(named, "a sampler's state names its sample");
+    if (named) {
+      const size_t length = (size_t) (at - component.begin()) + key.size();
+      component[length] = (uint8_t) sent.size();
+      component.insert(component.begin() + (long) length + 4, sent.begin(), sent.end());
+      check(sonore::writeVstPreset(preset.c_str(), sampler->id, component, controller), "a preset is sent");
+      const auto names = [](const sonore::host::HostedPlugin& p, const std::string& text) {
+        std::vector<uint8_t> now;
+        return p.saveState(now) && std::search(now.begin(), now.end(), text.begin(), text.end()) != now.end();
+      };
+      auto receiver = sonore::host::loadPlugin(*sampler);
+      check(receiver && sonore::host::loadPresetFile(*receiver, *sampler, preset.c_str()) && names(*receiver, beside) &&
+                !names(*receiver, "sampleMissing"),
+            "loaded from its file, the sample beside it is played");
+      auto session = sonore::host::loadPlugin(*sampler);
+      std::vector<uint8_t> whole;
+      sonore::host::detail::joinVst3State(std::vector<uint8_t>(component), controller, whole);
+      check(session && session->loadState(whole.data(), whole.size()) && names(*session, sent) && names(*session, "sampleMissing"),
+            "the same state from no file has no folder to look in");
+    }
+    sonore::pathio::remove(preset.c_str());
+    sonore::pathio::remove(beside.c_str());
   }
 
   // ── The state an LV2 plugin keeps outside its ports ───────────────────────

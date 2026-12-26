@@ -863,6 +863,107 @@ void testStateContext() {
   check(from.save() == session, "and an ordinary save is what it was");
 }
 
+/** The state stream of a VST3 host that says what it is reading. */
+struct ToldStream {
+  Steinberg_IBStreamVtbl* lpVtbl = nullptr;
+  struct About {
+    Steinberg_Vst_IStreamAttributesVtbl* lpVtbl = nullptr;
+    ToldStream* of = nullptr;
+  } about;
+  struct List {
+    Steinberg_Vst_IAttributeListVtbl* lpVtbl = nullptr;
+    ToldStream* of = nullptr;
+  } list;
+  std::vector<uint8_t> bytes;
+  size_t pos = 0;
+  std::string path, kind;
+  bool tells = true;
+
+  ToldStream() {
+    static Steinberg_IBStreamVtbl stream{};
+    stream.queryInterface = [](void* p, const Steinberg_TUID iid, void** o) -> Steinberg_tresult {
+      auto* s = static_cast<ToldStream*>(p);
+      const bool asked = s->tells && std::memcmp(iid, Steinberg_Vst_IStreamAttributes_iid, sizeof(Steinberg_TUID)) == 0;
+      *o = asked ? &s->about : nullptr;
+      return asked ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    };
+    stream.read = [](void* p, void* to, Steinberg_int32 n, Steinberg_int32* got) -> Steinberg_tresult {
+      auto* s = static_cast<ToldStream*>(p);
+      const size_t take = (std::min)((size_t) n, s->bytes.size() - s->pos);
+      if (take) std::memcpy(to, s->bytes.data() + s->pos, take);
+      s->pos += take;
+      *got = (Steinberg_int32) take;
+      return Steinberg_kResultOk;
+    };
+    static Steinberg_Vst_IStreamAttributesVtbl attributes{};
+    attributes.release = [](void*) -> Steinberg_uint32 { return 1; };
+    attributes.getAttributes = [](void* p) -> Steinberg_Vst_IAttributeList* {
+      return (Steinberg_Vst_IAttributeList*) &static_cast<About*>(p)->of->list;
+    };
+    static Steinberg_Vst_IAttributeListVtbl values{};
+    values.getString = [](void* p, Steinberg_Vst_IAttributeList_AttrID id, Steinberg_Vst_TChar* to,
+                          Steinberg_uint32 size) -> Steinberg_tresult {
+      const ToldStream* s = static_cast<List*>(p)->of;
+      const std::string& text = std::strcmp(id, "StateType") == 0 ? s->kind : s->path;
+      if (text.empty() || (text.size() + 1) * 2 > size) return Steinberg_kResultFalse;
+      for (size_t i = 0; i <= text.size(); ++i) to[i] = (Steinberg_Vst_TChar) text.c_str()[i];
+      return Steinberg_kResultOk;
+    };
+    lpVtbl = &stream;
+    about = {&attributes, this};
+    list = {&values, this};
+  }
+};
+
+/** A preset loaded by a VST3 host, which says which file it is from: a sound,
+ *  as in every other way to load one. A project is the whole of it. */
+void testVst3PresetStream() {
+  std::printf("a preset a VST3 host reads from its file\n");
+  Plugin from;
+  if (!from.inst) return;
+  from.setParam(showcase::kDrive, 27.0f);
+  from.inst->bypass.engaged = true;
+  from.inst->guiWidth = 1000;
+  const std::vector<uint8_t> state = from.save();
+  struct Case {
+    bool tells;
+    const char *path, *kind;
+    bool preset;
+    const char* what;
+  };
+  for (const Case& c : {Case{true, "/presets/Loud.vstpreset", "", true, "a preset's sound arrives, and neither its bypass nor its window's size"},
+                        Case{true, "/presets/Loud.vstpreset", "Default", true, "...and so does the user's default one"},
+                        Case{true, "/songs/One.cpr", "Project", false, "a project's state is the whole of it, whatever file it is in"},
+                        Case{true, "/tracks/Bass.trackpreset", "TrackPreset", false, "...and a track preset's"},
+                        Case{true, "/songs/One.song", "", false, "...also from a host that names the project's file and not what it is"},
+                        Case{true, "", "", false, "...and one from a host that names no file"},
+                        Case{false, "", "", false, "...or has nothing to say"}}) {
+    Steinberg_IPluginFactory* classes = GetPluginFactory();
+    void* object = nullptr;
+    classes->lpVtbl->createInstance(classes, (Steinberg_FIDString) vst3::componentUid(), (Steinberg_FIDString) Steinberg_Vst_IComponent_iid, &object);
+    auto* component = static_cast<Steinberg_Vst_IComponent*>(object);
+    if (!component) {
+      check(false, "a VST3 is made");
+      return;
+    }
+    component->lpVtbl->initialize(component, nullptr);
+    clapwrap::Instance& inst = vst3::ownerOfComponent(component)->shared;
+    inst.guiWidth = 900;
+    ToldStream stream;
+    stream.bytes = state;
+    stream.tells = c.tells;
+    stream.path = c.path;
+    stream.kind = c.kind;
+    const bool ok = component->lpVtbl->setState(component, (Steinberg_IBStream*) &stream) == Steinberg_kResultOk;
+    check(ok && std::fabs(inst.params[showcase::kDrive] - 27.0f) < 1e-4f && inst.bypass.engaged == !c.preset &&
+              inst.guiWidth == (c.preset ? 900u : 1000u),
+          c.what);
+    component->lpVtbl->terminate(component);
+    component->lpVtbl->release(component);
+    classes->lpVtbl->release(classes);
+  }
+}
+
 std::string describeIndex(const PresetManager& m) {
   const int i = m.currentIndex();
   return i < 0 ? std::string("none") : m.itemAt(i).name;
@@ -1952,6 +2053,7 @@ int main() {
   testTwoInstances(root);
   testPlugin(root);
   testStateContext();
+  testVst3PresetStream();
   testQueuedEdits();
   testDiscovery(root);
   testBar(root);
