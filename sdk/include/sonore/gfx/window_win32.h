@@ -48,6 +48,7 @@
 #include <string>
 #include <vector>
 
+#include "../win_class.h"
 #include "../simd.h" // the blit's channel swap uses SSE2 where it is there
 #include "backing.h"
 #include "component.h"
@@ -524,19 +525,7 @@ private:
     // No background brush: every pixel is painted from the bitmap, and letting
     // Windows erase first is a flash of flat colour on every resize.
     wc.hbrBackground = nullptr;
-    // A name of our own, never a shared one. Two modules sharing a class means
-    // a window running a procedure in a module that may since have been
-    // unloaded -- the same reasoning as the webview host next door, and the
-    // same crash if ignored.
-    for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-      wchar_t buffer[80];
-      std::swprintf(buffer, 80, L"SonoreNativeUI_%p_%d", (void*) thisModule(), attempt);
-      classNameStorage() = buffer;
-      wc.lpszClassName = classNameStorage().c_str();
-      atom = RegisterClassExW(&wc);
-      if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
-    if (!atom) classNameStorage().clear();
+    atom = windowdetail::registerOwnClass(wc, L"SonoreNativeUI", classNameStorage());
     return atom;
   }
 

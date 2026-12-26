@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 297 headers, 880 public types.
+not have. 298 headers, 880 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -273,6 +273,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [webview_cocoa.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/webview_cocoa.h): the macOS webview backend (WKWebView)
 - [webview_gtk.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/webview_gtk.h): the Linux webview backend (GTK3 + WebKitGTK)
 - [webview_win32.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/webview_win32.h): the Windows webview backend (Edge WebView2)
+- [win_class.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/win_class.h): a window class of this module's own, on Windows
 - [win_com.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/win_com.h): COM on a thread somebody else owns
 - [xml.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/xml.h): XML: a tree of elements, read from text and written back
 - [zip.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/zip.h): Reading a .zip

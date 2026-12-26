@@ -56,6 +56,7 @@
 #include <string>
 #include <vector>
 
+#include "../win_class.h"
 #include "component.h"
 #include "document_window.h"
 
@@ -425,14 +426,7 @@ inline const wchar_t* siteClass() {
   wc.lpfnWndProc = &DefWindowProcW;
   wc.hInstance = module();
   wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-  for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-    wchar_t buffer[96];
-    std::swprintf(buffer, 96, L"SonoreActiveXSite_%p_%d", (void*) module(), attempt);
-    name = buffer;
-    wc.lpszClassName = name.c_str();
-    atom = RegisterClassExW(&wc);
-    if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-  }
+  atom = windowdetail::registerOwnClass(wc, L"SonoreActiveXSite", name);
   return atom ? name.c_str() : nullptr;
 }
 

@@ -60,6 +60,7 @@
 #include <string>
 #include <vector>
 
+#include "../win_class.h"
 #include "component.h"
 #include "component_surface.h"
 #include "geometry.h"
@@ -913,7 +914,7 @@ inline std::wstring& glSurfaceClassName() {
   return name;
 }
 
-/** Our own class, named per module for the reason window_win32.h gives: two
+/** Our own class, named per module for the reason win_class.h gives: two
  *  plugins sharing one class name would share one window procedure, and the
  *  one in the module that unloads first takes the other's windows with it.
  *  CS_OWNDC because a GL surface wants the same DC for its whole life -- a
@@ -927,17 +928,7 @@ inline ATOM registerGLSurfaceClass() {
     wc.hInstance = glModuleOfThisCode();
     wc.hCursor = nullptr;
     wc.hbrBackground = nullptr;
-    ATOM a = 0;
-    for (int attempt = 0; attempt < 64 && !a; ++attempt) {
-      wchar_t buffer[80];
-      std::swprintf(buffer, 80, L"SonoreGLSurface_%p_%d", (void*) glModuleOfThisCode(), attempt);
-      glSurfaceClassName() = buffer;
-      wc.lpszClassName = glSurfaceClassName().c_str();
-      a = RegisterClassExW(&wc);
-      if (!a && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
-    if (!a) glSurfaceClassName().clear();
-    return a;
+    return windowdetail::registerOwnClass(wc, L"SonoreGLSurface", glSurfaceClassName());
   }();
   return atom;
 }

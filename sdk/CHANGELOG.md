@@ -537,6 +537,11 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Windows: a plugin added and removed over and over in one session keeps its
+  editor. Windows keeps an unloaded DLL's window classes, and each load took
+  another of 64 names: after the sixty-fourth, a native editor, a page, a
+  desktop window or an OpenGL view did not open until the host was restarted.
+  A page also left a brush behind each time.
 - Linux: `showFolderInFileManager()`, the preset bar's "show folder", no longer
   waits for the file manager on a thread of the plugin's. A plugin removed
   while that window was open was unloaded under the thread, and the host

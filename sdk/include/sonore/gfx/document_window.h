@@ -71,6 +71,7 @@
 
 #include "../message_manager.h"
 #include "../path_io.h"
+#include "../win_class.h"
 #include "component.h"
 #include "displays.h"
 #include "graphics.h"
@@ -1014,14 +1015,7 @@ private:
     wc.hInstance = module();
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = nullptr; // the peer covers every pixel
-    for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-      wchar_t buffer[96];
-      std::swprintf(buffer, 96, L"SonoreTopLevel_%p_%d", (void*) module(), attempt);
-      name = buffer;
-      wc.lpszClassName = name.c_str();
-      atom = RegisterClassExW(&wc);
-      if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
+    atom = windowdetail::registerOwnClass(wc, L"SonoreTopLevel", name);
     return atom ? name.c_str() : nullptr;
   }
 

@@ -1029,6 +1029,10 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(WIN32)
     target_link_libraries(editor_soak_test PRIVATE psapi)
     add_test(NAME editor_soak COMMAND editor_soak_test "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap" 12)
+    # A native editor and a page, each added and removed past the 64 names a
+    # window class of ours can have.
+    add_test(NAME editor_reload COMMAND editor_soak_test --reload
+             "${SONORE_PLUGIN_DIR}/SonoreTrim.clap" "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap")
   endif()
 
   # Render a file through a plugin with our own host: the reference half of
@@ -2169,7 +2173,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # tests starved them of the CPU they were measuring and failed them while
   # alone they passed every time: RUN_SERIAL keeps ctest from starting
   # anything else beside them.
-  foreach(_serial audio_sources gui_infra modules editor_soak lv2_ui_bridge wasapi_lost
+  foreach(_serial audio_sources gui_infra modules editor_soak editor_reload lv2_ui_bridge wasapi_lost
                   licence_overlay licensed_editor webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.

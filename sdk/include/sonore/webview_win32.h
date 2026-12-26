@@ -59,6 +59,7 @@
 #include <vector>
 
 #include "gui.h"
+#include "win_class.h"
 
 #if defined(SONORE_HAS_WEBVIEW2)
 #include <WebView2.h>
@@ -90,12 +91,9 @@ inline LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
  *
  *  GetModuleHandle(nullptr) answers with whatever EXE happens to be running
  *  us, which for a plugin is the DAW. Registering a window class against the
- *  DAW is wrong twice over: the class outlives this module, so unloading the
- *  plugin leaves a class whose window procedure points into freed code, and
- *  the class is shared with every other module in the process.
- *
- *  A class registered against a DLL's own handle is released by Windows when
- *  that DLL unloads, which is exactly the lifetime wanted. */
+ *  DAW is wrong twice over: the class would be shared with every other module
+ *  in the process, and the next module here could not tell that it is the one
+ *  to clear it away (win_class.h). */
 inline HINSTANCE thisModule() {
   static HINSTANCE instance = [] {
     HMODULE module = nullptr;
@@ -142,27 +140,9 @@ inline ATOM registerWindowClass() {
   // plugin is compiled inside somebody else's build, so never assume either.
   wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
   // A dark ground so an editor never flashes white before the page paints.
-  static HBRUSH brush = CreateSolidBrush(RGB(13, 16, 20));
-  wc.hbrBackground = brush;
-  // TAKEN, not assumed. Treating an existing class of the same name as good
-  // enough is how a window ends up running somebody else's window procedure,
-  // and if that somebody has since been unloaded, running freed code -- which
-  // is exactly the crash that came of it: NtUserCreateWindowEx dispatching
-  // into an address in a module that no longer had a function there.
-  //
-  // A collision means take another name, never share one.
-  for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-    wchar_t buffer[80];
-    if (attempt == 0)
-      std::swprintf(buffer, 80, L"SonoreWebViewHost_%p", (void*) thisModule());
-    else
-      std::swprintf(buffer, 80, L"SonoreWebViewHost_%p_%d", (void*) thisModule(), attempt);
-    windowClassNameStorage() = buffer;
-    wc.lpszClassName = windowClassNameStorage().c_str();
-    atom = RegisterClassExW(&wc);
-    if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-  }
-  if (!atom) windowClassNameStorage().clear();
+  // Windows owns it with the class, and deletes both together.
+  wc.hbrBackground = CreateSolidBrush(RGB(13, 16, 20));
+  atom = windowdetail::registerOwnClass(wc, L"SonoreWebViewHost", windowClassNameStorage());
   return atom;
 }
 

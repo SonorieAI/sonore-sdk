@@ -81,6 +81,7 @@
 #include <vector>
 
 #include "message_manager.h"
+#include "win_class.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -576,14 +577,7 @@ private:
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &SessionWindow::proc;
     wc.hInstance = module();
-    for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-      wchar_t buffer[96];
-      std::swprintf(buffer, 96, L"SonoreAppSession_%p_%d", (void*) module(), attempt);
-      name = buffer;
-      wc.lpszClassName = name.c_str();
-      atom = RegisterClassExW(&wc);
-      if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
+    atom = windowdetail::registerOwnClass(wc, L"SonoreAppSession", name);
     return atom ? name.c_str() : nullptr;
   }
 
