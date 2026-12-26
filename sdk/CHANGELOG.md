@@ -537,6 +537,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `FileBasedDocument` may be deleted while its message that a file could not be opened or saved is up. Closing the window at that moment left a failed save writing to freed memory.
+- A `ComponentMovementWatcher` may be deleted by any of its own three callbacks, and a `SplashScreen` by its `onDismissed`. Both were used after that, the splash deleted twice.
+- iOS: a block longer than the output was made for is silence, not whatever the buffer held.
 - Audio Units: the view a host is given is freed when the host lets go of it. Every time a window was opened one more stayed in memory until the host quit.
 - Linux: a plugin whose page has a folder stays loaded once it has shown the page, until the host quits. Removed and added again it made another WebKit context each time, and the one before stayed for good with the thread WebKit gives it.
 - macOS and iOS: an editor with a page of its own leaves nothing behind when it closes. WebKit's content controller and the message handler added to it hold each other until the handler is taken out, and each open left both, with the bridge's script: 12 KB or more, for as long as the host ran.

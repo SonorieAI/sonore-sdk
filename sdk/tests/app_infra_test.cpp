@@ -1400,6 +1400,7 @@ struct TestDocument : FileBasedDocument {
   std::function<void(SaveChoice)> pendingSaveReply;
   bool failNextSave = false;
   std::string lastSuggested;
+  std::function<void()> whileFailureShows;
 
   std::string getDocumentTitle() override {
     return getFile().empty() ? "Untitled" : detail::recent::leafName(getFile());
@@ -1443,6 +1444,9 @@ struct TestDocument : FileBasedDocument {
   }
   void showFailure(const std::string& title, const std::string&) override {
     log.push_back("failure:" + title);
+    // A native box runs the program's messages: anything may happen here.
+    const std::function<void()> meanwhile = whileFailureShows; // which may delete this
+    if (meanwhile) meanwhile();
   }
 
   bool logged(const std::string& entry) const {
@@ -1619,6 +1623,34 @@ static void testFileBasedDocument() {
     delete doomed;
     reply(FileBasedDocument::SaveChoice::save);
     check(!called, "a document deleted before its question is answered is never called back");
+  }
+
+  // And while it says that something failed: the window it was in is closed
+  // with the box still up.
+  for (const bool saving : {true, false}) {
+    auto* doomed = new TestDocument();
+    bool called = false, gone = false;
+    doomed->failNextSave = true;
+    doomed->changed();
+    doomed->whileFailureShows = [&] {
+      delete doomed;
+      gone = true;
+    };
+    if (saving)
+      doomed->saveAsAsync(u8(dir / "doomed.sdoc"), false, false, true,
+                          [&](FileBasedDocument::SaveResult) { called = true; });
+    else
+      doomed->loadFromAsync(u8(dir / "nope.sdoc"), true, [&](FileBasedDocument::Result) { called = true; });
+    check(gone && !called, saving ? "nor is one closed while it says that a save failed"
+                                  : "nor while it says that a file could not be opened");
+  }
+  {
+    // The plain form has an answer to give all the same.
+    auto* doomed = new TestDocument();
+    doomed->failNextSave = true;
+    doomed->whileFailureShows = [&] { delete doomed; };
+    check(doomed->saveAs(u8(dir / "doomed.sdoc"), false, false, true) != FileBasedDocument::savedOk,
+          "and the plain form does not say it was saved");
   }
 
   // The SDK's own in-editor question: an AlertOverlay, answered from the keyboard.

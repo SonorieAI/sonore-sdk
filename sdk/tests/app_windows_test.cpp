@@ -935,6 +935,19 @@ static void testSplash() {
     check(dismissed, "and it goes");
   }
   {
+    // Its owner lets go of it on being told, which is the natural thing to do.
+    std::unique_ptr<SplashScreen> splash(new SplashScreen("Sonore splash owned", image, false));
+    int told = 0;
+    splash->onDismissed = [&]() {
+      ++told;
+      splash.reset();
+    };
+    splash->deleteAfterDelay(0.0, false);
+    splash->advance(400.0);
+    pumpUntil([&]() { return told > 0; }, 2000);
+    check(told == 1 && !splash, "one its owner deletes on being told is deleted once");
+  }
+  {
     bool dismissed = false;
     auto* splash = new SplashScreen("Sonore splash clock", image, false);
     splash->onDismissed = [&]() { dismissed = true; };

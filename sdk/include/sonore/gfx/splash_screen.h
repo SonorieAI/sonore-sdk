@@ -109,7 +109,8 @@ public:
    *  message queue next. */
   bool hasFinished() const { return gone_; }
 
-  /** Just before it deletes itself, on the message thread. */
+  /** Just before it deletes itself, on the message thread. Deleting it here
+   *  is no mistake. */
   std::function<void()> onDismissed;
 
   /** The look-and-feel's background, then the image over the whole window.
@@ -147,8 +148,9 @@ private:
     SplashScreen* self = this;
     auto end = [self, token]() {
       if (token.expired()) return;
-      if (self->onDismissed) self->onDismissed();
-      delete self;
+      const auto told = self->onDismissed; // which it may delete, with the splash
+      if (told) told();
+      if (!token.expired()) delete self;
     };
     if (!MessageManager::callAsync(end)) end();
   }

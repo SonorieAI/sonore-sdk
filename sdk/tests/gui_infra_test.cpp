@@ -1627,6 +1627,39 @@ static void testMovementWatcher() {
     temp.reset();
     check(dying.getComponent() == nullptr, "a watched component destroyed first is forgotten");
   }
+  // What it was made for is closed by the news, and it goes with it.
+  for (int which = 0; which < 3; ++which) {
+    Component top, inside, elsewhere;
+    top.setBounds({0, 0, 300, 300});
+    elsewhere.setBounds({0, 0, 300, 300});
+    inside.setBounds({10, 10, 20, 20});
+    top.addChild(&inside);
+    MouseRouter window(elsewhere);
+    auto held = std::make_unique<ComponentMovementWatcher>(&inside);
+    int told = 0;
+    const std::string kept(64, 'k'); // in the callback itself, and read after it has deleted that
+    std::string read;
+    const auto close = [&held, &told, &read, kept] {
+      held.reset();
+      ++told;
+      read = kept;
+    };
+    if (which == 0) held->onPeerChanged = close;
+    else if (which == 1) held->onMovedOrResized = [close](bool, bool) { close(); };
+    else held->onVisibilityChanged = close;
+    // One call that is all three: another window, another place, and hidden.
+    elsewhere.setVisible(which != 2);
+    if (which == 1) inside.setBounds({40, 10, 20, 20});
+    if (which != 1) {
+      top.removeChild(&inside);
+      elsewhere.addChild(&inside);
+    }
+    if (which == 2) inside.setVisible(false);
+    check(told == 1 && !held && read == kept,
+          which == 0   ? "a watcher may be deleted by the news that its window changed"
+          : which == 1 ? "or that it moved"
+                       : "or that it was hidden");
+  }
 }
 
 // ── 10. Springs ─────────────────────────────────────────────────────────────

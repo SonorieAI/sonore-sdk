@@ -560,6 +560,7 @@ private:
     Result result = Result::fail("The file doesn't exist");
     if (!file.empty() && detail::recent::pathExists(file) && !isDirectoryPath(file)) {
       result = loadDocument(file);
+      if (!flow->live()) return;
       if (result.wasOk()) {
         setChangedFlag(false);
         setLastDocumentOpened(file);
@@ -573,6 +574,9 @@ private:
     if (showMessageOnFailure)
       showFailure("Failed to open file...", "There was an error while trying to load the file:\n" +
                                                 file + "\n\n" + result.getErrorMessage());
+    // The box runs the program's messages while it is up, and one of them may
+    // have closed the window this document was in.
+    if (!flow->live()) return;
     if (done) done(result);
   }
 
@@ -626,18 +630,19 @@ private:
           if (done) done(userCancelledSave);
           return;
         }
-        writeTo(newFile, showMessageOnFailure, done);
+        writeTo(flow, newFile, showMessageOnFailure, done);
       });
       return;
     }
-    writeTo(newFile, showMessageOnFailure, std::move(done));
+    writeTo(flow, newFile, showMessageOnFailure, std::move(done));
   }
 
-  void writeTo(const std::string& newFile, bool showMessageOnFailure,
+  void writeTo(std::shared_ptr<Flow> flow, const std::string& newFile, bool showMessageOnFailure,
                std::function<void(SaveResult)> done) {
     const std::string oldFile = documentFile_;
     documentFile_ = newFile;
     const Result result = saveDocument(newFile);
+    if (!flow->live()) return;
     if (result.wasOk()) {
       setChangedFlag(false);
       setLastDocumentOpened(newFile);
@@ -653,6 +658,7 @@ private:
       showFailure("Error writing to file...", "An error occurred while trying to save " +
                                                   quoted(getDocumentTitle()) + " to the file:\n" +
                                                   newFile + "\n\n" + result.getErrorMessage());
+    if (!flow->live()) return; // closed while the box was up, as in loadFromImpl
     sendChangeMessage();
     if (done) done(failedToWriteToFile);
   }
