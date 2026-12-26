@@ -351,6 +351,31 @@ int main(int argc, char** argv) {
     away->saveState(out);
     check(out.getString("samplePath") == "/not/here/piano.wav" && out.getInt("rootNote", 0) == 64,
           "a session whose file is missing still says which it was, and its note");
+    check(out.getBool("sampleMissing", false), "...and that it is missing, for the editor to say");
+    {
+      // From another user's machine, and the file is in this one's home.
+      const std::string home = dir;
+      const std::string kit = sonore::joinPath(home, "sonore-moved-kick.wav");
+      const std::vector<float> tone(256, 0.25f);
+      check(sonore::writeWav(kit.c_str(), tone.data(), 256, 1, 48000), "a sample is written");
+#if defined(_WIN32)
+      const char* const variable = "USERPROFILE";
+      const auto setHome = [&](const std::string& to) { _putenv_s(variable, to.c_str()); };
+#else
+      const char* const variable = "HOME";
+      const auto setHome = [&](const std::string& to) { setenv(variable, to.c_str(), 1); };
+#endif
+      const std::string before = sonore::homeDirectory();
+      setHome(home);
+      sonore::StateBag moved, now;
+      moved.setString("samplePath", "/Users/ann/Kits/sonore-moved-kick.wav");
+      away->loadState(moved);
+      away->saveState(now);
+      setHome(before);
+      check(now.getString("samplePath") == kit && !now.getBool("sampleMissing", false),
+            "a session from another machine finds its sample in this one's home, and saves where it is");
+      std::remove(kit.c_str());
+    }
     sonore::StateBag demo, cleared;
     away->loadState(demo);
     away->saveState(cleared);

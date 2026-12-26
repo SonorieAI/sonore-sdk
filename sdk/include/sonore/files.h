@@ -344,6 +344,57 @@ inline std::string homeDirectory() {
 }
 
 /**
+ * Where a file has gone that a session saved the path of, or empty.
+ *
+ * A project opened on another machine, by another user, or after the sample
+ * library was moved names files that are not where they were. The path itself
+ * first; then as much of its end as is found under one of `folders`, the
+ * longest first: "/Users/ann/Kits/808/kick.wav" is looked for as
+ * "Kits/808/kick.wav" before "808/kick.wav" and "kick.wav", so a file of the
+ * same name in the wrong kit is the last to be taken. A path from Windows is
+ * read on a Mac and the other way about.
+ *
+ * Good folders are homeDirectory(), the one the user keeps samples in, and the
+ * one they found another of the missing files in. Nothing is searched beyond
+ * them, so it takes no longer than it has folders. [main-thread]: it asks the
+ * disk.
+ */
+inline std::string findMovedFile(const std::string& path, const std::vector<std::string>& folders) {
+  if (path.empty()) return {};
+  const auto isFile = [](const std::string& p) { return fileExists(p) && !isDirectory(p); };
+  if (isFile(path)) return path;
+  // Where each component begins. '\\' is a letter like any other in a name
+  // from a Mac or Linux, whose paths begin with '/'.
+  const bool slashOnly = path[0] == '/';
+  std::vector<size_t> starts;
+  for (size_t i = 0; i < path.size(); ++i)
+    if (!(slashOnly ? path[i] == '/' : isSeparator(path[i])) &&
+        (i == 0 || (slashOnly ? path[i - 1] == '/' : isSeparator(path[i - 1]))))
+      starts.push_back(i);
+  // The path is a file's, and may be made to have a million of them.
+  const size_t kDeepest = 32;
+  size_t first = starts.size() > kDeepest ? starts.size() - kDeepest : 0;
+  std::vector<std::string> parts;
+  for (size_t k = first; k < starts.size(); ++k) {
+    size_t end = k + 1 < starts.size() ? starts[k + 1] : path.size();
+    while (end > starts[k] && (slashOnly ? path[end - 1] == '/' : isSeparator(path[end - 1]))) --end;
+    parts.push_back(path.substr(starts[k], end - starts[k]));
+    // Not out of the folder again, nor onto a drive.
+    if (parts.back() == ".." || (!slashOnly && parts.back().back() == ':')) parts.clear();
+  }
+  for (size_t from = 0; from < parts.size(); ++from) {
+    std::string tail;
+    for (size_t k = from; k < parts.size(); ++k) tail = joinPath(tail, parts[k]);
+    for (const std::string& folder : folders) {
+      if (folder.empty()) continue;
+      const std::string found = joinPath(folder, tail);
+      if (isFile(found)) return found;
+    }
+  }
+  return {};
+}
+
+/**
  * The tops of the tree: every drive on Windows, "/" everywhere else.
  *
  * A file browser needs somewhere to go when the user walks up past the last

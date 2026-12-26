@@ -179,6 +179,13 @@ knows it for a file, and an LV2 host keeps the file itself with a session or a
 preset: `loadState` gets the path it has there, on another machine too. A
 session saved with `setString()` still opens.
 
+The other formats keep the path alone, and the file may have moved or the
+project come from another computer. `sonore::findMovedFile(path, folders)` in
+`files.h` answers where it is now: at the path, or under one of the folders you
+give it, such as `sonore::homeDirectory()`. When it finds nothing, keep the
+saved path and save it again, so the session still opens where the file is, and
+tell the user which file is missing. The sampler example does both.
+
 `sonore::StateBag::has()` tells a key that was saved empty from one that was
 never saved.
 

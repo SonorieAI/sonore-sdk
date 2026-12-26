@@ -27851,6 +27851,40 @@ static void testFiles() {
 
     // Somewhere that is not there answers empty rather than throwing or
     // returning something.
+    {
+      // A file that is not where a session says. Two kits with a kick each.
+      const std::string top = sonoretest::tempPath("moved"), kits = joinPath(top, "Kits");
+      const std::string right = joinPath(joinPath(kits, "808"), "kick.wav");
+      const std::string wrong = joinPath(joinPath(kits, "909"), "kick.wav");
+      const std::string loose = joinPath(top, "kick.wav");
+      for (const std::string& file : {right, wrong, loose}) {
+        ensureDirectory(parentPath(file));
+        if (std::FILE* f = pathio::open(file.c_str(), "wb")) std::fclose(f);
+      }
+      check(fileExists(right) && fileExists(wrong) && fileExists(loose), "two kits are written");
+      const std::vector<std::string> folders = {"", joinPath(top, "none"), top};
+      check(findMovedFile(wrong, folders) == wrong, "a file that is there has not moved");
+      check(findMovedFile("/Users/ann/Kits/808/kick.wav", folders) == right,
+            "a Mac's path finds the kick of the same kit, not the first of that name");
+      check(findMovedFile("D:\\Samples\\Kits\\808\\kick.wav", folders) == right, "and so does one from Windows");
+      check(findMovedFile("C:kick.wav", folders).empty() && findMovedFile("C:\\Old\\kick.wav", folders) == loose,
+            "a kit this machine has not got falls back to the name alone");
+      check(findMovedFile("/Users/ann/snare.wav", folders).empty() && findMovedFile("", folders).empty() &&
+                findMovedFile("/Users/ann/kick.wav", {}).empty(),
+            "nothing of the name is nothing");
+      check(findMovedFile("/a/Kits/808", folders).empty(), "a folder of the name is not the file");
+      check(findMovedFile("/a/../kick.wav", {kits}).empty() && findMovedFile("/a/../808/kick.wav", {kits}) == right,
+            "and .. does not climb out of the folder it is to look in");
+      std::string deep;
+      for (int i = 0; i < 300000; ++i) deep += "/a";
+      const auto began = std::chrono::steady_clock::now();
+      const bool none = findMovedFile(deep, folders).empty();
+      const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+      std::snprintf(msg, sizeof(msg), "a path of 300,000 folders is given up on at once (%.3f s)", took);
+      check(none && took < 2.0, msg);
+      for (const std::string& file : {right, wrong, loose}) pathio::remove(file.c_str());
+    }
+
     check(listDirectory(joinPath(dataDir, "no-such-folder")).empty(),
           "a directory that does not exist lists as empty");
     check(listDirectory("").empty(), "and so does nothing at all");

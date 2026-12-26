@@ -27,6 +27,7 @@
 
 #include <sonore/audiofile.h>
 #include <sonore/dsp.h>
+#include <sonore/files.h>
 #include <sonore/sampler.h>
 #include <sonore/state_bag.h>
 #include <sonore/waveform.h>
@@ -361,6 +362,7 @@ struct SonoreDsp {
     if (latest->path.empty() && !missingPath.empty()) {
       bag.setFile("samplePath", missingPath);
       bag.setInt("rootNote", missingRoot);
+      bag.setBool("sampleMissing", true); // for a page, which shows its name
       return;
     }
     bag.setFile("samplePath", latest->path);
@@ -371,7 +373,9 @@ struct SonoreDsp {
     // An unknown recording is assumed to sound middle C.
     const int root = (int) bag.getInt("rootNote", kFileRootNote);
     missingPath.clear();
-    if (!path.empty() && loadSample(path.c_str(), root)) return;
+    // Where it was, or where it is now: the project may be another machine's.
+    const std::string found = sonore::findMovedFile(path, {sonore::homeDirectory()});
+    if (!found.empty() && loadSample(found.c_str(), root)) return;
     // Back to the demo, but only if something else is loaded: a session that
     // saved the demo must come back as the demo, and one that saved a file
     // this machine no longer has is told so by the sound rather than by
