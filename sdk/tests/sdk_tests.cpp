@@ -30277,6 +30277,47 @@ static void testLogger() {
               contents.find("third line") != std::string::npos,
           "and a later write APPENDS rather than starting again");
 
+    // The cap reached in a LATER session: what an earlier one wrote, a crash
+    // in it, is in the file and in no memory.
+    {
+      const std::string shared = joinPath(userDataRoot(), "sonore_logger_cap.log");
+      std::string yesterday;
+      for (int i = 0; i < 100; ++i) yesterday += "yesterday " + std::to_string(i) + "\n";
+      if (std::FILE* f = std::fopen(shared.c_str(), "wb")) {
+        std::fwrite(yesterday.data(), 1, yesterday.size(), f);
+        std::fclose(f);
+      }
+      log.clear();
+      log.setFile(shared);
+      log.setMaxBytes(yesterday.size() + 10);
+      log.write("today");
+      std::string now;
+      if (std::FILE* f = std::fopen(shared.c_str(), "rb")) {
+        char buffer[4096];
+        size_t got = 0;
+        while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0) now.append(buffer, got);
+        std::fclose(f);
+      }
+      const size_t second = now.find('\n') + 1;
+      check(now.size() <= yesterday.size() && now.find("log restarted") < second &&
+                now.compare(second, 10, "yesterday ") == 0 && now.find("yesterday 99\n") != std::string::npos &&
+                now.find("today\n") != std::string::npos && now.find("yesterday 0\n") == std::string::npos,
+            "a log at its cap keeps its newest half, an earlier session's crash included");
+      log.setMaxBytes(4u * 1024u * 1024u);
+      log.setFile(path);
+      std::remove(shared.c_str());
+    }
+    // A message cut to length ends on a whole character.
+    {
+      std::string accents = "x";
+      while (accents.size() < Logger::kMaxLine * 2) accents += "\xC3\xA9";
+      log.clear();
+      log.writeFromAudioThread(accents.c_str());
+      log.writeFromAudioThread((accents + "x").c_str() + 1);
+      log.drain();
+      check(pathio::wellFormedUtf8(log.recent()) == log.recent(), "an accented message is cut between characters");
+    }
+
     // A drain of a full ring is ONE trip to the file. It opened and closed
     // the file once per line with the logger's lock held -- 256 opens on the
     // editor's clock, each one a filesystem round trip (and a virus scanner's

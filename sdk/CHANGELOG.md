@@ -539,6 +539,12 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- ASIO, an interface with one input is heard, on both sides. `AsioOutput` took one input for none, so an effect in the standalone app played silence through a guitar interface.
+- ASIO, an interface that was switched off or unplugged plays again when it is back. The standalone app asked its driver once, while it was off, and stayed silent until somebody picked it again.
+- ASIO, a driver that tells its host the rate it already runs at is not rebuilt for it. One that says so as it starts would have been rebuilt, and said it again, for as long as the program ran.
+- ASIO, a driver that will not start is given its buffers back and lets another `AsioOutput` open at once, rather than after `stop()`.
+- A `Logger` file at its size limit keeps its own newest half. It kept only what the running process had written, so a user who restarted after a crash and reached the limit lost the log of the crash. The new file is written beside the old one and takes its place.
+- `Logger::writeFromAudioThread()` cuts a long message between two characters of UTF-8, not inside one.
 - MIDI clock read from a device has the right tempo at every buffer size. The standalone app put each clock byte at the start of a block, so a plugin's `MidiClock` measured blocks: 120 BPM read as 107.7 at 512 frames and 44.1 kHz, 174 as 215.3, and anything as 53.8 at 2048. What a sequencer sends now lands at the frame it came, its notes with its clock; a keyboard that sends no clock is played at once, as before. `midiin::MessageQueue::drain(buffer, frames, rate, now)` does it for an app of your own.
 - The standalone app on "System default" moves with the system's default output, on Windows and macOS. It took the device that was the default as it started and stayed there: headphones went in, every other program moved to them, and it went on through the speakers. A device chosen by name is still never left for another.
 - Windows: a plugin added and removed over and over in one session keeps its

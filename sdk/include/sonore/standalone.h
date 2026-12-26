@@ -1376,8 +1376,11 @@ inline void rememberAsio(const std::string& driver) {
  * The driver's PREFERRED buffer size is used, whatever it is -- one machine
  * here reports 512 and another 528, and a host that rounds that to something
  * tidier is the host that gets blamed for the crackle.
+ *
+ * `quiet` says nothing of a driver that would not open: for one asked over
+ * and over until it is back.
  */
-inline bool startAsio(App& app, asio::AsioOutput& out, const char* driverName) {
+inline bool startAsio(App& app, asio::AsioOutput& out, const char* driverName, bool quiet = false) {
   // Input ONLY for an effect, and the reason is measured rather than tidy.
   // Realtek's driver, asked for input channels it is then not fed from, drops
   // its callback rate by a factor of nine -- 27 blocks in a quarter second
@@ -1391,7 +1394,7 @@ inline bool startAsio(App& app, asio::AsioOutput& out, const char* driverName) {
     renderInterleaved(app, interleaved, frames, channels, in, channels);
   }, wantInput);
   if (!ok) {
-    std::printf("[sonore] ASIO: %s\n", out.error().c_str());
+    if (!quiet) std::printf("[sonore] ASIO: %s\n", out.error().c_str());
     return false;
   }
 
@@ -1407,7 +1410,7 @@ inline bool startAsio(App& app, asio::AsioOutput& out, const char* driverName) {
   // Only now does the driver's clock turn. Everything above this line -- the
   // DSP prepare, the settings write -- happens with the audio thread idle.
   if (!out.run()) {
-    std::printf("[sonore] ASIO: %s\n", out.error().c_str());
+    if (!quiet) std::printf("[sonore] ASIO: %s\n", out.error().c_str());
     return false;
   }
   std::printf("  Audio output: %s (ASIO, %.0f Hz, %u frames)\n", out.driverName().c_str(),
@@ -1418,7 +1421,7 @@ inline bool startAsio(App& app, asio::AsioOutput& out, const char* driverName) {
   if (wantInput)
     std::printf("  Audio input:  %s\n",
                 out.hasInput() ? "the same driver, on the same clock"
-                               : "none -- this driver offers fewer than two input channels");
+                               : "none -- this driver offers no input this build can read");
   return true;
 }
 #endif
@@ -2037,6 +2040,10 @@ struct DeviceHub {
    *  rate it could be opened at, or -1. */
   int wantedInput = -1;
   unsigned looked_ = 0;
+  /** The ASIO driver that was playing and would not open again, or empty: an
+   *  interface switched off, unplugged, or not yet back from a change made in
+   *  its own panel. */
+  std::string wantedDriver{};
 
   /** How the program started: `asked` when a particular output was named on
    *  the command line, and what was to be recorded from. */
@@ -2056,6 +2063,19 @@ struct DeviceHub {
    * should not spend its day being asked. Returns true once one plays.
    */
   bool serviceNoOutput() {
+#if defined(_WIN32)
+    // The same for an ASIO interface, and only that one: no other driver, nor
+    // the speakers, is what somebody chose.
+    if (!open && backend == "asio" && !wantedDriver.empty()) {
+      if (++looked_ > 10 && looked_ % 10 != 0) return false;
+      if (!startAsio(app, asioOut, wantedDriver.c_str(), /*quiet=*/true)) return false;
+      looked_ = 0;
+      wantedDriver.clear();
+      name = asioOut.driverName();
+      open = true;
+      return true;
+    }
+#endif
     if (open || !wantsOutput || backend != "system") return false;
     if (++looked_ > 10 && looked_ % 10 != 0) return false;
     // Not startLiveAudio(), which says why each time. The device it had, by
@@ -2155,6 +2175,11 @@ struct DeviceHub {
    * uses -- stop, open, prepare at whatever the driver now says, run -- and
    * the parameters left where the user put them.
    *
+   * One that does not open again is asked for on the slow tick until it does
+   * (serviceNoOutput): an interface that was switched off sends the same
+   * request, and being asked once, while it was off, left the program silent
+   * after it was back.
+   *
    * Returns true when the device was reopened, so the caller can tell the
    * page what the rate and block size are now.
    */
@@ -2163,7 +2188,11 @@ struct DeviceHub {
     if (backend != "asio" || !open || !asioOut.takeResetRequest()) return false;
     const std::string driver = name;
     stopAll();
-    if (!startAsio(app, asioOut, driver.c_str())) return false; // silent, and says so
+    if (!startAsio(app, asioOut, driver.c_str())) { // silent, and says so
+      wantedDriver = driver;
+      looked_ = 0;
+      return false;
+    }
     name = asioOut.driverName();
     open = true;
     return true;
@@ -2341,6 +2370,7 @@ struct DeviceHub {
     }
     stopAll();
     wantsOutput = false; // somebody has chosen, whatever comes of it
+    wantedDriver.clear();
     wantedInput = -1;
 
 #if defined(_WIN32)

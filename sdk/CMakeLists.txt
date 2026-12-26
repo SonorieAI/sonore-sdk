@@ -1709,6 +1709,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     sonore_add_standalone(default_output_test SOURCES tests/default_output_test.cpp)
     add_test(NAME default_output COMMAND default_output_test)
   endif()
+  # An ASIO interface with one input, one that says its rate, one switched off:
+  # a stand-in driver, none need be installed.
+  if(WIN32)
+    sonore_add_standalone(asio_app_test SOURCES tests/asio_app_test.cpp)
+    add_test(NAME asio_app COMMAND asio_app_test)
+  endif()
   # A build that asks for a licence, on a machine that has none: nothing else
   # compiles one, and its standalone played as if it had been bought.
   sonore_add_standalone(licensed_build_test SOURCES tests/licensed_build_test.cpp)
