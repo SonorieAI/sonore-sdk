@@ -635,6 +635,7 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor*, const char* /*pluginUri*/
   width = (uint32_t) ((double) width * scale + 0.5);
   height = (uint32_t) ((double) height * scale + 0.5);
 #if defined(_WIN32)
+  ui->webview.setScale(scale);
   const bool created =
       ui->webview.create((HWND) parent, width, height, uiHtml(), bridgeScript(kDesc), kDesc.id);
 #else

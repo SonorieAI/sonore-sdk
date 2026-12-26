@@ -18,6 +18,7 @@
 #include <tlhelp32.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <malloc.h>
@@ -293,6 +294,45 @@ static void testDroppedFiles() {
   for (const std::wstring& p : paths) DeleteFileW(p.c_str());
 }
 
+/** A page is as wide as its window's pixels over what the HOST says one of the
+ *  page's is worth, whatever this screen's own scale is. */
+static void testHostScale() {
+  // Shown, though off the screen and without taking the focus: a page in a
+  // window that never was hears of its second size late or not at all.
+  HWND parent = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"webview scale test", WS_POPUP, -4000,
+                                -4000, 1300, 900, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  ShowWindow(parent, SW_SHOWNOACTIVATE);
+  win32::WebViewHost host;
+  std::vector<double> widths;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::Set) widths.push_back(m.value * 10000.0);
+  };
+  const std::string html = page("setInterval(function(){sonore.set(0,(innerWidth+devicePixelRatio/10)/10000)},50);");
+  auto settles = [&](double width, double scale) {
+    const double wanted = width + scale / 10.0;
+    for (int i = 0; i < kPatience / 20; ++i) {
+      // The browser rounds a part of a pixel up to one.
+      const double off = widths.empty() ? 1.0e9 : widths.back() - wanted;
+      if (std::fabs(off) < 0.02 || std::fabs(off - 1.0) < 0.02) return true;
+      pump(20);
+    }
+    std::printf("  (the page is %.2f, not %.2f)\n", widths.empty() ? -1.0 : widths.back(), wanted);
+    return false;
+  };
+  host.setScale(1.75);
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    check(settles(400, 1.75), "a window the host made at 175% shows a page laid out at 400, not at 700");
+    host.setScale(2.5);
+    host.setSize(1000, 600);
+    check(settles(400, 2.5), "and moved to a screen at 250%, the same page, larger");
+    host.setScale(1.0);
+    host.setSize(400, 240);
+    check(settles(400, 1.0), "and in a host that says nothing of it, all of the page");
+  }
+  host.destroy();
+  DestroyWindow(parent);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a web editor's page ──\n");
@@ -307,6 +347,7 @@ int main() {
   check(probe.saw(0.5), "a page comes up and talks through the bridge");
 
   testDroppedFiles();
+  testHostScale();
 
   // A page that tries to leave. Cancelled, it is still there 1.5 s later to
   // say so; followed, its document would have been replaced by the error page

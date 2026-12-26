@@ -3862,6 +3862,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewAttached(void* self, void* p
   // and the webview draws each as `contentScale` device pixels, so a window
   // built at the logical size shows the top-left corner of a correctly drawn
   // page and nothing else.
+  plugin->shared.webview.setScale(view->contentScale);
   const bool ok = plugin->shared.webview.create(
       (HWND) parent, scaled(view->width, view->contentScale),
       scaled(view->height, view->contentScale), clapwrap::uiHtml(),
@@ -3997,9 +3998,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE viewSetContentScaleFactor(void* 
       view->plugin->shared.nativeEditor.setScale(factor);
     } else {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
-#if defined(__linux__)
-      view->plugin->shared.webview.setScale(factor); // WebView2 asks the screen, and GTK nobody
-#endif
+      view->plugin->shared.webview.setScale(factor); // WebView2 would ask the screen, and GTK nobody
       view->plugin->shared.webview.setSize(scaled(view->width, factor),
                                            scaled(view->height, factor));
 #endif

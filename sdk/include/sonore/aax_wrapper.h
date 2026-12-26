@@ -1071,6 +1071,7 @@ private:
 #if defined(_WIN32)
     // In the window's pixels: the page is laid out in logical ones and the
     // webview draws each at the window's scale.
+    e->shared.webview.setScale(scale_);
     const bool ok = e->shared.webview.create(
         (HWND) parent, (uint32_t) ((float) e->shared.guiWidth * scale_),
         (uint32_t) ((float) e->shared.guiHeight * scale_), clapwrap::uiHtml(),

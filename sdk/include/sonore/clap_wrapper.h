@@ -4924,6 +4924,7 @@ inline void startEditorTimer(Instance* inst, uint32_t periodMs);
 #endif
 inline bool attachWebviewTo(Instance* inst, void* parent, uint32_t w, uint32_t h) {
 #if defined(_WIN32)
+  inst->webview.setScale(inst->guiScale);
   return inst->webview.create((HWND) parent, w, h, uiHtml(), bridgeScriptFor(*inst), kDesc.id);
 #elif defined(__APPLE__) || defined(__ANDROID__)
   return inst->webview.create(parent, w, h, uiHtml(), bridgeScriptFor(*inst), kDesc.id);
@@ -5375,8 +5376,8 @@ inline bool guiSetScale(const clap_plugin_t* plugin, double scale) {
     return true;
   }
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
-#if defined(__linux__) && !defined(__ANDROID__)
-  inst->webview.setScale(scale); // WebView2 asks the screen, and GTK nobody
+#if !defined(__ANDROID__)
+  inst->webview.setScale(scale); // WebView2 would ask the screen, and GTK nobody
 #endif
   if (inst->webview.handle())
     inst->webview.setSize(scaledPixels(inst->guiWidth, scale),

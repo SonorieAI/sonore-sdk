@@ -2706,6 +2706,9 @@ inline LRESULT CALLBACK appWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     if (inst->guiIsNative) inst->nativeEditor.setScale((float) inst->guiScale);
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+    else inst->webview.setScale(inst->guiScale);
+#endif
     return 0;
   }
   if (msg == WM_SIZE && inst && wp != SIZE_MINIMIZED) {
@@ -3053,6 +3056,7 @@ inline int runInteractive(App& app, const Options& opt) {
   hub.begin(/*asked=*/opt.deviceIndex >= 0, opt.inputDeviceIndex);
   uint64_t uiTick = 0, nextDevicePoll = 0;
   attachPicker(inst, hub, uiTick, nextDevicePoll);
+  inst->webview.setScale(dpiScale);
   if (openShell(inst, hub, hwnd, uiTick, nextDevicePoll)) {
     inst->nativeEditor.setScale((float) dpiScale); // the window was sized by it
   } else if (inst->webview.create(hwnd, clapwrap::scaledPixels(inst->guiWidth, dpiScale),

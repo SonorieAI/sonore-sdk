@@ -629,6 +629,23 @@ public:
    *  A host that logs this gets a real answer instead of a blank rectangle. */
   const std::string& status() const { return status_; }
 
+  /**
+   * How many device pixels the host says one of the page's is worth.
+   *
+   * The host makes the window that much bigger, or, saying nothing, not at
+   * all. WebView2 left to itself asks the SCREEN, times the size of text the
+   * user chose in Windows, and wherever the two differ the page is laid out
+   * in a space that is not the window's: at 150% in a host that never said so
+   * the page was cut off at two thirds, and in one with a zoom of its own it
+   * filled a corner. May be called before create(); never called, the screen
+   * decides.
+   */
+  void setScale(double scale) {
+    if (!(scale > 0.0)) return;
+    scale_ = scale;
+    applyScale();
+  }
+
   void setSize(uint32_t width, uint32_t height) {
     width_ = width;
     height_ = height;
@@ -736,6 +753,16 @@ public:
 
 private:
   static constexpr UINT_PTR kTimerId = 1;
+
+  void applyScale() {
+#if defined(SONORE_HAS_WEBVIEW2)
+    ICoreWebView2Controller3* scaled = nullptr;
+    if (!controller_ || !(scale_ > 0.0) || FAILED(controller_->QueryInterface(IID_PPV_ARGS(&scaled))) || !scaled) return;
+    scaled->put_ShouldDetectMonitorScaleChanges(FALSE);
+    scaled->put_RasterizationScale(scale_);
+    scaled->Release();
+#endif
+  }
 
   void layout() {
 #if defined(SONORE_HAS_WEBVIEW2)
@@ -880,6 +907,7 @@ private:
             configure();
             installKeyForwarding();
             ready_ = true;
+            applyScale();
             layout();
             // Inject the bridge so it exists before ANY page script, then load.
             // WebView2 runs it on every document from here on; ours is kept,
@@ -1179,6 +1207,7 @@ private:
 #endif // SONORE_HAS_WEBVIEW2
 
   HWND hwnd_ = nullptr;
+  double scale_ = 0.0; // what the host said; 0 when it has said nothing
   uint32_t width_ = 700;
   uint32_t height_ = 420;
   bool ready_ = false;
