@@ -1,0 +1,11 @@
+# LeakSanitizer suppressions for scripts/sdk-sanitize.mjs.
+#
+# As in ubsan.supp: an entry is a finding somebody LOOKED AT, with the reason
+# beside it.
+#
+# JsVar::clone() of a value that refers back to itself. Values are reference
+# counted, and what collects a cycle is the engine that made it; a copy made
+# from C++ belongs to its caller, who has to break the cycle, as the comment on
+# clone() says. fuzz_javascript copies whatever a random script answers and
+# lets it go.
+leak:Access::cloneValue
