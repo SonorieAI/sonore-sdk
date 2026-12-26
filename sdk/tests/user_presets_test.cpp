@@ -1140,6 +1140,79 @@ void testPlugin(const std::string& root) {
             "...while the same session saved modified reopens modified");
     }
 
+    // A preset sent with its sample, both in one folder of this machine. The
+    // path in it is the sender's.
+    {
+      const std::string sent = joinPath(root, "sent"), kit = joinPath(sent, "Kit");
+      ensureDirectory(kit);
+      const std::string beside = joinPath(sent, "kick.wav"), deeper = joinPath(kit, "snare.wav");
+      const std::string at = joinPath(sent, "Drums.sonorepreset");
+      writeBytes(beside, {1});
+      writeBytes(deeper, {1});
+      StateBag bag;
+      bag.setString("expression", "sin(x)");
+      bag.setFile("kick", "C:\\Users\\ann\\Samples\\kick.wav");
+      bag.setFile("snare", "/Users/ann/Samples/Kit/snare.wav");
+      bag.setFile("hat", "/Users/ann/Samples/hat.wav");
+      bag.setString("note", "/Users/ann/Samples/kick.wav"); // text, and not a file
+      const std::vector<uint8_t> state = withBag(clean, bag, true);
+      PresetMetadata meta;
+      meta.name = "Drums";
+      meta.pluginId = kDesc.id;
+      check(writePresetFile(at, meta, state, &why), "a preset is sent with two of its three samples");
+      const auto bagOf = [&](const std::vector<uint8_t>& b) {
+        StateBag got;
+        const size_t from = layoutOf(b).bagAt;
+        if (from < b.size()) got.deserialise(b.data() + from, b.size() - from);
+        return got;
+      };
+      const auto right = [&](const std::vector<uint8_t>& b) {
+        const StateBag got = bagOf(b);
+        return got.size() == 5 && got.getString("kick") == beside && got.getString("snare") == deeper &&
+               got.getString("hat") == "/Users/ann/Samples/hat.wav" &&
+               got.getString("note") == "/Users/ann/Samples/kick.wav" && got.isFile(1) && !got.isFile(4);
+      };
+      // What the DSP is given, by each way in.
+      std::vector<uint8_t> given;
+      PresetManager::Hooks hooks = m.hooks();
+      const PresetManager::Hooks own = hooks;
+      hooks.loadState = [&](const std::vector<uint8_t>& b, PresetManager::LoadScope scope, std::string* w) {
+        given = b;
+        return own.loadState(b, scope, w);
+      };
+      m.setHooks(hooks);
+      check(m.loadFile(at, false, &why) && right(given) && p.inst->dsp.expression == "sin(x)",
+            "opened where it is, it is given the samples beside it, and keeps the path of the one that is not");
+      given.clear();
+      check(m.importFile(at, true, &why) && right(given), "and so it is when imported");
+      PresetFileContents c;
+      check(m.store().read(m.store().indexOfName("Drums"), &c, &why) && right(c.state),
+            "...whose copy in the user's folder says where they are");
+      m.remove(m.numFactory() + m.store().indexOfName("Drums"), UserPresetStore::Removal::Permanently, &why);
+      // Put into the user's folder by hand, preset and sample.
+      const std::string inFolder = joinPath(m.store().folder(), "kick.wav");
+      writeBytes(inFolder, {1});
+      check(writePresetFile(joinPath(m.store().folder(), "Drums.sonorepreset"), meta, state, &why) && m.rescan() &&
+                m.load(m.numFactory() + m.store().indexOfName("Drums"), &why) &&
+                bagOf(given).getString("kick") == inFolder,
+            "and when both are put into the preset folder");
+      // Nothing to find changes nothing, and damage is left to the loader.
+      std::vector<uint8_t> same = state;
+      clapwrap::findStateFilesIn(same, kit + "-not");
+      check(same == state, "where none of them is, the state is as it was");
+      bool kept = true;
+      for (size_t n = 0; n < state.size(); ++n) {
+        const std::vector<uint8_t> cut(state.begin(), state.begin() + (long) n);
+        same = cut;
+        clapwrap::findStateFilesIn(same, sent);
+        kept = kept && same == cut;
+      }
+      check(kept, "and so is one cut short anywhere");
+      m.setHooks(own);
+      m.remove(m.numFactory() + m.store().indexOfName("Drums"), UserPresetStore::Removal::Permanently, &why);
+      for (const std::string& f : {inFolder, beside, deeper, at}) pathio::remove(f.c_str());
+    }
+
     // A preset file somebody else named: the session finds it again.
     for (const std::string& stem : {std::string(" Two  spaces"), std::string(220, 'n')}) {
       const std::string at = joinPath(m.store().folder(), stem + ".sonorepreset");

@@ -1562,6 +1562,7 @@ public:
       return fail(why, "a preset needs the id of the plugin it is for");
     PresetMetadata meta = contents.metadata;
     if (meta.name.empty()) meta.name = stemOf(source);
+    findFiles(contents.state, source); // the copy is in another folder, and names them where they are
     rescan(); // the names taken now, as save() does
     meta.name = uniqueName(meta.name);
     if (meta.created == 0) meta.created = detail::presets::nowSeconds();
@@ -1569,8 +1570,24 @@ public:
     return writeEntry(allocatePath(meta.name, std::string()), meta, contents.state, importedPath, why);
   }
 
+  /**
+   * How to find the files a state names, from the folder its preset is in: a
+   * sampler's preset is sent with its sample beside it, and names the sample
+   * where the sender had it. Called with the state, to change in place, and
+   * the folder. The wrapper sets it; without one a state is taken as it is.
+   */
+  void setFileFinder(std::function<void(std::vector<uint8_t>& state, const std::string& folder)> finder) {
+    fileFinder_ = std::move(finder);
+  }
+  /** `state`, read from the preset at `presetPath`, with every file of it that
+   *  is not where it says, and is beside the preset, named where it is. */
+  void findFiles(std::vector<uint8_t>& state, const std::string& presetPath) const {
+    if (fileFinder_) fileFinder_(state, parentPath(presetPath));
+  }
+
   /** Read an outside file the way importFile does, without copying it: a
-   *  preset of this plugin, or a .vstpreset of it, or a refusal. */
+   *  preset of this plugin, or a .vstpreset of it, or a refusal. The state is
+   *  as the file has it: findFiles() is the caller's. */
   bool readForImport(const std::string& source, PresetFileContents* out, std::string* why = nullptr) const {
     if (out) *out = PresetFileContents();
     if (fileExtension(source) == ".vstpreset") {
@@ -1705,6 +1722,7 @@ private:
     return true;
   }
 
+  std::function<void(std::vector<uint8_t>&, const std::string&)> fileFinder_;
   std::string folder_, pluginId_, pluginVersion_, author_;
   std::vector<Entry> entries_;
   std::vector<Refusal> refused_;
@@ -1976,6 +1994,7 @@ public:
       PresetFileContents contents;
       if (!store_.read(item.userIndex, &contents, why)) return false;
       state = std::move(contents.state);
+      store_.findFiles(state, store_.entries()[(size_t) item.userIndex].path);
       next.origin = Origin::User;
       next.name = store_.entries()[(size_t) item.userIndex].metadata.name;
       next.fileName = store_.entries()[(size_t) item.userIndex].fileName;
@@ -2034,6 +2053,7 @@ public:
       }
       if (ours) next.fileName = leaf;
     }
+    store_.findFiles(contents.state, path);
     return apply(contents.state, next, announce, why);
   }
 

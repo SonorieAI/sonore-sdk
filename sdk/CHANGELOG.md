@@ -236,6 +236,7 @@ Numerics
 
 ### New
 
+- A preset sent with its sample beside it finds it. The files a state names with `setFile()` that are not where it says are looked for in the folder the preset is in, when it is opened, imported or picked in a host's browser (`UserPresetStore::setFileFinder()`). It played as if the sample were lost.
 - `findMovedFile(path, folders)`: where a file a session names is now, when the project came from another computer or the samples were moved. As much of the end of the path as is there is matched, so the kick of the right kit is found before another of the name. The sampler example looks in the user's home with it, and its state says `sampleMissing` for an editor to show when the file is nowhere.
 - `sonore.loadDropped(event, purpose)`: a file dropped on a web page reaches the DSP's `loadFile(purpose, path)` as if it had been chosen in `chooseFile`'s dialog, and `onFile` hears of it. A page is given a dropped file without its path, so there was no way to make a sample slot that takes one. Windows, macOS and Linux; not AUv3 or Android.
 - `PluginGraph::update()` takes up a change of the wiring and leaves the plugins that need not be prepared again as they are: with an effect added to a chain, held notes and reverb tails go on, where `prepare()` silences them all. `prepareFor()` prepares a plugin while audio still runs, before it is added.

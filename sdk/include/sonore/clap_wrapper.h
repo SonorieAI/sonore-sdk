@@ -3073,6 +3073,54 @@ inline const clap_plugin_state_context_t kStateContextExt = {stateContextSave, s
 // afterwards: the HOST did not ask for this, so it has to be told its
 // parameters moved, the way each format says it (announceOwnStateLoad).
 
+/** Where the bag begins in a state blob, or 0: one that has none, or is not
+ *  a blob this build reads. */
+inline size_t stateBagAt(const std::vector<uint8_t>& blob) {
+  StateHeader h{};
+  if (blob.size() < sizeof(h)) return 0;
+  std::memcpy(&h, blob.data(), sizeof(h));
+  if (std::memcmp(h.magic, "SNRS", 4) != 0 || h.version < 3 || h.version > kStateVersion ||
+      h.numParams > (uint32_t) kMaxParams)
+    return 0;
+  size_t at = sizeof(h) + 4 * (size_t) h.numParams + 1; // the values and the bypass
+  if (h.version >= 4) at += 4;                          // the factory preset
+  if (h.version >= 5) at += 8;                          // the editor's size
+  if (h.version >= 6) {
+    at += 5; // the selection: origin and index, two texts, and the hash
+    for (int text = 0; text < 2; ++text) {
+      uint32_t length = 0;
+      if (at + 4 > blob.size()) return 0;
+      std::memcpy(&length, blob.data() + at, 4);
+      if (length > kMaxStatePresetText) return 0;
+      at += 4 + (size_t) length;
+    }
+    at += 8;
+  }
+  return at < blob.size() ? at : 0;
+}
+
+/** [main-thread] The files a preset's state names, by setFile(), that are not
+ *  where it says: named where they are when they are in `folder`, the
+ *  preset's own. A preset sent with its sample beside it played the demo. */
+inline void findStateFilesIn(std::vector<uint8_t>& blob, const std::string& folder) {
+  const size_t at = stateBagAt(blob);
+  StateBag bag;
+  if (at == 0 || folder.empty() || !bag.deserialise(blob.data() + at, blob.size() - at)) return;
+  bool moved = false;
+  for (size_t i = 0; i < bag.size(); ++i) {
+    if (!bag.isFile(i)) continue;
+    const std::string key(bag.keyAt(i));
+    const std::string path = bag.getString(key.c_str(), "");
+    const std::string found = findMovedFile(path, {folder});
+    if (found.empty() || found == path) continue;
+    bag.setFile(key.c_str(), found);
+    moved = true;
+  }
+  if (!moved) return;
+  blob.resize(at);
+  bag.serialise(blob);
+}
+
 /** [main-thread] The blob, exactly as the host's save path writes it. */
 inline bool captureStateBlob(const Instance* inst, std::vector<uint8_t>& out) {
   out.clear();
@@ -3267,6 +3315,7 @@ inline PresetManager& presetsOf(Instance* inst) {
   PresetManager& presets = inst->presets;
   if (presets.isConfigured()) return presets;
   presets.configure(presetIdentity());
+  presets.store().setFileFinder(findStateFilesIn);
   PresetManager::Hooks hooks;
   hooks.saveState = [inst](std::vector<uint8_t>& out) { return captureStateBlob(inst, out); };
   hooks.loadState = [inst](const std::vector<uint8_t>& blob, PresetManager::LoadScope scope, std::string* why) {
