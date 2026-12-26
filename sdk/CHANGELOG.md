@@ -531,6 +531,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- A key a web page does not use reaches the DAW on macOS and Linux, as it did on Windows: after a click on the page the spacebar no longer started the transport, and no other letter shortcut worked. On macOS an Escape, or an arrow at the end of the text, typed in a page's text field no longer goes to the DAW.
 - A page with a folder (`UI_DIR`) can play the sounds and videos in it: a part of a file is served when a part is asked for. On macOS an `<audio>` or a `<video>` did not load at all, and on Windows it could not be sought in and always played from its start. `m4a`, `aac`, `opus`, `webm` and `mov` are served as what they are.
 - Linux: two plugins whose page is a folder (`UI_DIR`) can be open in one host. WebKitGTK keeps the first handler of a scheme for a whole process, so the second plugin's editor stayed blank; and a host that unloaded the first and then opened another could crash. What a page stored is kept.
 - `sonore_add_ui`, and so `UI_DIR`: a folder with a `[` in its path is not an empty one, a file with a `[` or a `]` in its name does not stop the build, and one with a `;` is refused by name. A large file is embedded in time with its size, not with the square of it (8 MB took 11 s for each target, and takes 4), and a build stopped half way through does not leave a header the next one takes for finished.

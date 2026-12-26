@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+// Sonore SDK: the web view of webview_cocoa.h, run on THIS Mac.
+//
+// Which keys get past a page to the host's view, and what a page is served
+// from its folder. The window is transparent, off the screen, never in front
+// and takes no mouse; it only TELLS the page's view that it is the key window,
+// without which AppKit gives a view no keys. Nothing is played: the sound is
+// muted, and it is silence.
+//
+// Every wait is for something the page says, with a long limit: the first page
+// of a busy Mac takes seconds to start.
+//
+// Exit code: non-zero when a check fails.
+#if !defined(__APPLE__)
+#error "webview_mac_selftest is for macOS"
+#endif
+
+#import <Cocoa/Cocoa.h>
+
+#include <sonore/webview_cocoa.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+
+using namespace sonore;
+
+static int failures = 0;
+static std::string received; // the keys the host's view was given
+static NSWindow* front = nil;
+
+static void check(bool ok, const std::string& what) {
+  std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+  if (!ok) ++failures;
+}
+
+@interface SelftestHostView : NSView
+@end
+@implementation SelftestHostView
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)keyDown:(NSEvent*)e { received += [[e charactersIgnoringModifiers] UTF8String]; }
+- (void)keyUp:(NSEvent*)e { (void) e; }
+@end
+
+@interface SelftestWindow : NSWindow
+@end
+@implementation SelftestWindow
+- (BOOL)isKeyWindow { return YES; }
+- (BOOL)isMainWindow { return YES; }
+- (BOOL)canBecomeKeyWindow { return YES; }
+@end
+
+// WebKit gives a key the page did not use back to the application, which
+// hands it to the key window: the one above, as far as this one knows.
+@interface SelftestApplication : NSApplication
+@end
+@implementation SelftestApplication
+- (NSWindow*)keyWindow { return front; }
+- (NSWindow*)mainWindow { return front; }
+- (BOOL)isActive { return YES; }
+- (void)sendEvent:(NSEvent*)e {
+  if ([e type] == NSEventTypeKeyDown || [e type] == NSEventTypeKeyUp) [front sendEvent:e];
+  else [super sendEvent:e];
+}
+@end
+
+static void turn(double seconds) {
+  for (NSDate* end = [NSDate dateWithTimeIntervalSinceNow:seconds]; [end timeIntervalSinceNow] > 0;)
+    @autoreleasepool {
+      [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                               beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+}
+static bool until(const std::function<bool()>& done, double limit) {
+  for (double t = 0; t < limit && !done(); t += 0.05) turn(0.05);
+  return done();
+}
+
+/** A page in a host's view. What it says is a parameter's value. */
+struct Page {
+  NSWindow* window = nil;
+  NSView* host = nil;
+  cocoa::WebViewHost view;
+  std::vector<double> said;
+
+  Page(const std::string& body, const std::string& bridge, const UiAssets* folder = nullptr) {
+    window = [[SelftestWindow alloc] initWithContentRect:NSMakeRect(-4000, -4000, 300, 200)
+                                               styleMask:0
+                                                 backing:NSBackingStoreBuffered
+                                                   defer:NO];
+    [window setReleasedWhenClosed:NO];
+    [window setAlphaValue:0];
+    [window setIgnoresMouseEvents:YES];
+    front = window;
+    host = [[SelftestHostView alloc] initWithFrame:NSMakeRect(0, 0, 300, 200)];
+    [window setContentView:host];
+    [window orderBack:nil];
+    view.onMessage = [this](const BridgeMessage& m) {
+      if (m.kind == BridgeMessage::Kind::Set) said.push_back(m.value);
+    };
+    if (folder) view.setAssets(folder);
+    const std::string page =
+        "<!doctype html><body><script>function say(x){window.webkit.messageHandlers.sonore."
+        "postMessage(JSON.stringify({type:'set',index:0,value:x}))}</script>" + body;
+    check(view.create((void*) host, 300, 200, page, bridge, "com.sonorie.webviewselftest"), "a page opens");
+  }
+  ~Page() {
+    view.destroy();
+    [window close];
+    [host release];
+    [window release];
+    front = nil;
+  }
+};
+
+static std::string bridgeOfOne() {
+  static const ParamInfo params[] = {{"gain", "Gain", "", 0.f, 1.f, 0.5f}};
+  PluginDescriptor d{};
+  d.id = "com.sonorie.webviewselftest";
+  d.name = "Selftest";
+  d.params = params;
+  d.numParams = 1;
+  return bridgeScript(d);
+}
+
+static void key(const char* what, const char* body, NSString* character, unsigned short code, bool toHost) {
+  @autoreleasepool {
+    Page page(std::string(body) +
+                  "<script>addEventListener('keydown',function(){say(1)},true);"
+                  "addEventListener('load',function(){setTimeout(function(){say(9)},500)})</script>",
+              bridgeOfOne());
+    if (!until([&] { return !page.said.empty(); }, 60)) return check(false, std::string(what) + ": the page started");
+    [page.window makeFirstResponder:[[page.host subviews] objectAtIndex:0]];
+    received.clear();
+    page.said.clear();
+    for (const NSEventType type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
+      [NSApp sendEvent:[NSEvent keyEventWithType:type
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:[[NSProcessInfo processInfo] systemUptime]
+                                         windowNumber:[page.window windowNumber]
+                                              context:nil
+                                           characters:character
+                          charactersIgnoringModifiers:character
+                                            isARepeat:NO
+                                              keyCode:code]];
+      if (type == NSEventTypeKeyDown) until([&] { return !page.said.empty(); }, 20);
+    }
+    const bool saw = !page.said.empty();
+    if (toHost) until([] { return !received.empty(); }, 10);
+    else turn(1.0);
+    check(saw && received == (toHost ? [character UTF8String] : ""), what);
+  }
+}
+
+static void keys() {
+  std::printf("keys the page is given, and the host after it\n");
+  key("the spacebar, which no one used, goes on to the host", "<p>hi", @" ", 49, true);
+  key("and a letter", "<p>hi", @"k", 40, true);
+  key("and an arrow", "<p>hi", @"\uF703", 124, true);
+  key("and Escape", "<p>hi", @"\x1b", 53, true);
+  key("a key the page used does not",
+      "<script>addEventListener('keydown',function(e){e.preventDefault()})</script>", @" ", 49, false);
+  const char* field = "<input id=a><script>a.focus()</script>";
+  key("nor a space typed in a text field", field, @" ", 49, false);
+  key("nor Delete in an empty one", field, @"\uF728", 117, false);
+  key("nor an arrow there", field, @"\uF703", 124, false);
+  key("nor Escape", field, @"\x1b", 53, false);
+  const char* asked = "<script>addEventListener('load',function(){sonore.captureKeys(true)})</script>";
+  key("nor a letter when the page asked for the keyboard", asked, @"k", 40, false);
+  key("nor an arrow", asked, @"\uF703", 124, false);
+}
+
+static void folder() {
+  std::printf("a page's folder\n");
+  const uint32_t seconds = 20, bytes = 8000 * seconds;
+  std::vector<unsigned char> wav(44 + bytes, 128); // 8 bits: 128 is silence
+  auto put = [&](size_t at, uint32_t v, int n) {
+    for (int i = 0; i < n; ++i) wav[at + (size_t) i] = (unsigned char) (v >> (8 * i));
+  };
+  std::memcpy(&wav[0], "RIFF", 4), put(4, 36 + bytes, 4), std::memcpy(&wav[8], "WAVEfmt ", 8);
+  put(16, 16, 4), put(20, 1, 2), put(22, 1, 2), put(24, 8000, 4), put(28, 8000, 4), put(32, 1, 2), put(34, 8, 2);
+  std::memcpy(&wav[36], "data", 4), put(40, bytes, 4);
+  static const unsigned char module[] = "export const x = 42;";
+  const UiAsset items[] = {{"lib/m.js", module, sizeof(module) - 1}, {"t.wav", wav.data(), wav.size()}};
+  const UiAssets files = {items, 2, nullptr};
+
+  auto says = [&](const char* what, double wanted, const std::string& script) {
+    @autoreleasepool {
+      Page page(script, bridgeOfOne(), &files);
+      until([&] { return !page.said.empty(); }, 60);
+      const double said = page.said.empty() ? -1000.0 : page.said[0];
+      check(std::fabs(said - wanted) < 0.01, std::string(what) + " (" + std::to_string(said) + ")");
+    }
+  };
+  says("a module is imported by its relative address", 42,
+       "<script type=module>import {x} from './lib/m.js';say(x)</script>");
+  says("a file it does not hold is a 404", 404,
+       "<script>fetch('none.js').then(function(r){say(r.status)})</script>");
+  says("a part of a file is served when a part is asked for", 206.01,
+       "<script>fetch('t.wav',{headers:{Range:'bytes=10-19'}}).then(function(r){return r.arrayBuffer().then("
+       "function(b){say(r.status+b.byteLength/1000)})})</script>");
+  // No a.load() after a.src: WebKit then forgets the sound one time in six,
+  // wherever it comes from, before it asks anyone for it.
+  const std::string sound = "<script>var a=new Audio();a.muted=true;a.preload='auto';"
+                            "a.onerror=function(){say(-a.error.code)};a.onloadedmetadata=function(){";
+  says("a sound loads", seconds, sound + "say(a.duration)};a.src='t.wav'</script>");
+  says("and can be sought in", 15,
+       sound + "a.onseeked=function(){say(a.currentTime)};a.currentTime=15};a.src='t.wav'</script>");
+}
+
+int main() {
+  @autoreleasepool {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    [SelftestApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    keys();
+    folder();
+    std::printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures ? 1 : 0;
+  }
+}

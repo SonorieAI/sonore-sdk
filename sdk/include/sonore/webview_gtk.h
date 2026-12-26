@@ -62,6 +62,14 @@ struct Api {
   int (*XMapWindow)(void*, unsigned long) = nullptr;
   int (*XResizeWindow)(void*, unsigned long, unsigned, unsigned) = nullptr;
   int (*XFlush)(void*) = nullptr;
+  int (*XSendEvent)(void*, unsigned long, int, long, void*) = nullptr;
+  unsigned long (*XDefaultRootWindow)(void*) = nullptr;
+  int (*gtk_window_has_toplevel_focus)(GtkWidgetPtr) = nullptr;
+  int (*gdk_event_get_keycode)(const void*, unsigned short*) = nullptr;
+  int (*gdk_event_get_state)(const void*, unsigned*) = nullptr;
+  unsigned (*gdk_event_get_time)(const void*) = nullptr;
+  void (*gdk_error_trap_push)() = nullptr;
+  void (*gdk_error_trap_pop_ignored)() = nullptr;
   GtkWidgetPtr (*gtk_plug_new)(unsigned long) = nullptr;
   unsigned long (*gtk_plug_get_id)(GtkWidgetPtr) = nullptr;
   void (*gtk_widget_show_all)(GtkWidgetPtr) = nullptr;
@@ -226,6 +234,14 @@ inline Api& api() {
     // them: a GTK built without X11 still has a standalone app to show.
     bindOptional(gtk, "gdk_x11_window_get_xid", &api.gdk_x11_window_get_xid);
     bindOptional(gtk, "gdk_x11_get_default_xdisplay", &api.gdk_x11_get_default_xdisplay);
+    bindOptional(gtk, "XSendEvent", &api.XSendEvent);
+    bindOptional(gtk, "XDefaultRootWindow", &api.XDefaultRootWindow);
+    bindOptional(gtk, "gtk_window_has_toplevel_focus", &api.gtk_window_has_toplevel_focus);
+    bindOptional(gtk, "gdk_event_get_keycode", &api.gdk_event_get_keycode);
+    bindOptional(gtk, "gdk_event_get_state", &api.gdk_event_get_state);
+    bindOptional(gtk, "gdk_event_get_time", &api.gdk_event_get_time);
+    bindOptional(gtk, "gdk_error_trap_push", &api.gdk_error_trap_push);
+    bindOptional(gtk, "gdk_error_trap_pop_ignored", &api.gdk_error_trap_pop_ignored);
     bindOptional(gtk, "XMapWindow", &api.XMapWindow);
     bindOptional(gtk, "XResizeWindow", &api.XResizeWindow);
     bindOptional(gtk, "XFlush", &api.XFlush);
@@ -470,14 +486,8 @@ public:
    * with focus swallows every keystroke and the spacebar is transport in
    * every DAW there is.
    *
-   * The FLAG is here on every backend so a wrapper does not have to know
-   * which one it is talking to. The forwarding it controls is implemented on
-   * Windows only: WebView2 raises AcceleratorKeyPressed before the page sees
-   * a key, which is the hook this needs, and the WebKitGTK and WKWebView
-   * equivalents are written against APIs there is no desktop in this loop to
-   * try. Setting it here therefore records the page's intent and changes
-   * nothing yet, which is better than a wrapper that fails to compile for two
-   * of the three.
+   * While it is false, a key the page made no use of goes to the host's
+   * window (onKeyUnused); while it is true, none does.
    */
   bool captureKeys = false;
 
@@ -517,6 +527,7 @@ public:
       return false;
     }
 
+    host_ = parentXWindow;
     plug_ = a.gtk_plug_new(parentXWindow);
     if (!plug_) {
       status_ = "could not embed into the host window";
@@ -598,6 +609,19 @@ private:
     // navigation, in the page and in its frames, and before every new window.
     a.g_signal_connect_data(webview_, "decide-policy", (void (*)()) &WebViewHost::onDecidePolicy,
                             this, nullptr, 0);
+
+    // Keys the page did not use. WebKit asks the page, and then lets the same
+    // event through the view again, unhandled: AFTER the view's own handler
+    // is where only those arrive. On the view and not on the plug, whose
+    // bindings would take the spacebar and the arrows first.
+    if (ownsPlug_ && a.XSendEvent && a.XDefaultRootWindow && a.gdk_event_get_keycode &&
+        a.gdk_event_get_state && a.gdk_event_get_time && a.gdk_x11_get_default_xdisplay) {
+      constexpr int kAfter = 1; // G_CONNECT_AFTER
+      a.g_signal_connect_data(webview_, "key-press-event", (void (*)()) &WebViewHost::onKeyUnused,
+                              this, nullptr, kAfter);
+      a.g_signal_connect_data(webview_, "key-release-event", (void (*)()) &WebViewHost::onKeyUp,
+                              this, nullptr, 0);
+    }
 
     a.gtk_container_add(plug_, webview_);
     askForSize();
@@ -881,6 +905,83 @@ private:
     return 1;
   }
 
+  /** An XKeyEvent, declared rather than included like the rest of X here. The
+   *  union pads it to the size of an XEvent, which is what is sent. */
+  union KeyEventX {
+    struct {
+      int type;
+      unsigned long serial;
+      int sendEvent;
+      void* display;
+      unsigned long window, root, subwindow, time;
+      int x, y, xRoot, yRoot;
+      unsigned state, keycode;
+      int sameScreen;
+    } key;
+    long pad[24];
+  };
+
+  /** To the host's window, or to the nearest one above it that listens for
+   *  keys: what the server does with a key nobody below asked for. */
+  void sendKey(bool down, unsigned keycode, unsigned state, unsigned long time) {
+    Api& a = api();
+    void* display = a.gdk_x11_get_default_xdisplay();
+    if (!display || !host_) return;
+    KeyEventX e{};
+    e.key.type = down ? 2 : 3; // KeyPress, KeyRelease
+    e.key.display = display;
+    e.key.window = host_;
+    e.key.root = a.XDefaultRootWindow(display);
+    e.key.time = time;
+    e.key.state = state & 0x1fff; // GDK's own bits are above X's thirteen
+    e.key.keycode = keycode;
+    e.key.sameScreen = 1;
+    // The host's window can have gone since: not a reason to end the host.
+    const bool trapped = a.gdk_error_trap_push && a.gdk_error_trap_pop_ignored;
+    if (trapped) a.gdk_error_trap_push();
+    a.XSendEvent(display, host_, 1, down ? 1L : 2L, &e); // KeyPressMask, KeyReleaseMask
+    if (a.XFlush) a.XFlush(display);
+    if (trapped) a.gdk_error_trap_pop_ignored();
+  }
+
+  /** A key the page had and did not use. */
+  static int onKeyUnused(GtkWidgetPtr, void* event, void* self) {
+    auto* host = static_cast<WebViewHost*>(self);
+    Api& a = api();
+    if (host->captureKeys) return 0;
+    // A host that embeds by the protocol (GtkSocket) saw the key before it
+    // gave it to us, and would only give it to us again. The focus it gives by
+    // that protocol is what tells it from the rest; gtk_plug_get_embedded()
+    // says yes to any window at all.
+    if (a.gtk_window_has_toplevel_focus && a.gtk_window_has_toplevel_focus(host->plug_)) return 0;
+    unsigned short code = 0;
+    unsigned state = 0;
+    if (!a.gdk_event_get_keycode(event, &code) || !code || code > 255) return 0;
+    a.gdk_event_get_state(event, &state);
+    const unsigned time = a.gdk_event_get_time(event);
+    // The same press back from a host that passes keys down by its own means.
+    if (code == host->sentCode_ && time == host->sentTime_ && time != 0) return 1;
+    host->sentCode_ = code;
+    host->sentTime_ = time;
+    host->keysDown_[code] = true;
+    host->sendKey(true, code, state, time);
+    return 1;
+  }
+
+  /** The host hears of the release of exactly what it heard pressed, whatever
+   *  the page makes of it: a key it thinks is held is worse than none. */
+  static int onKeyUp(GtkWidgetPtr, void* event, void* self) {
+    auto* host = static_cast<WebViewHost*>(self);
+    Api& a = api();
+    unsigned short code = 0;
+    unsigned state = 0;
+    if (!a.gdk_event_get_keycode(event, &code) || code > 255 || !host->keysDown_[code]) return 0;
+    host->keysDown_[code] = false;
+    a.gdk_event_get_state(event, &state);
+    host->sendKey(false, code, state, a.gdk_event_get_time(event));
+    return 0;
+  }
+
   static void onScriptMessage(GObjectPtr /*manager*/, void* result, void* self) {
     auto* host = static_cast<WebViewHost*>(self);
     Api& a = api();
@@ -902,6 +1003,9 @@ private:
   GtkWidgetPtr plug_ = nullptr;
   GtkWidgetPtr webview_ = nullptr;
   GObjectPtr manager_ = nullptr;
+  unsigned long host_ = 0;     // the window the host gave us
+  bool keysDown_[256] = {};    // the keys the host has been told are down
+  unsigned sentCode_ = 0, sentTime_ = 0; // the last press it was told of
   bool ownsPlug_ = true;
   unsigned long messages_ = 0, viewGone_ = 0, plugGone_ = 0;
   unsigned timer_ = 0;

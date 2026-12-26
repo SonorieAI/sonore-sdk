@@ -46,6 +46,7 @@ int main() {
 // Last: Xlib calls a macro None, and the SDK has things of that name.
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/keysym.h>
 
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
@@ -431,6 +432,104 @@ static void besideAnotherGtk(const std::string& path) {
   h.plugin->closeEditor();
 }
 
+/** One key, in a page in a host's window. The page puts the parameter at 1
+ *  when it is given the key, and at 2 when a field has text in it. */
+static void aKey(const char* body, KeySym sym, bool toHost, double says) {
+  using sonore::gtk::WebViewHost;
+  ::Display* d = XOpenDisplay(nullptr);
+  const Window parent = makeParent(d);
+  XSelectInput(d, parent, KeyPressMask | KeyReleaseMask);
+  XSync(d, 0);
+  static const sonore::ParamInfo params[] = {{"gain", "Gain", "", 0.f, 10.f, 0.f}};
+  sonore::PluginDescriptor pd{};
+  pd.id = "com.sonorie.webkeys";
+  pd.name = "Keys";
+  pd.params = params;
+  pd.numParams = 1;
+  WebViewHost view;
+  double said = 0;
+  bool ready = false;
+  view.onMessage = [&](const sonore::BridgeMessage& m) {
+    if (m.kind != sonore::BridgeMessage::Kind::Set) return;
+    if (m.value > 8) ready = true;
+    else if (m.value > said) said = m.value;
+  };
+  const std::string page =
+      std::string("<!doctype html><body style='margin:0'><script>function say(x){sonore.set(0,x)};"
+                  "addEventListener('keydown',function(){say(1)},true);"
+                  "addEventListener('load',function(){setTimeout(function(){say(9)},300)})</script>") + body;
+  check(view.create((unsigned long) parent, 1200, 900, page, sonore::bridgeScript(pd), "com.sonorie.webkeys"),
+        "a page opens");
+  view.setVisible(true);
+  int pressed = 0, released = 0;
+  auto& gtk = sonore::gtk::api();
+  auto until = [&](const std::function<bool()>& done, double limit) {
+    for (const double end = now() + limit; now() < end && !done();) {
+      for (int i = 0; i < 50 && gtk.gtk_events_pending(); ++i) gtk.gtk_main_iteration_do(0);
+      while (XPending(d)) {
+        XEvent e;
+        XNextEvent(d, &e);
+        if (e.type != KeyPress && e.type != KeyRelease) continue;
+        if (XLookupKeysym(&e.xkey, 0) == sym) ++(e.type == KeyPress ? pressed : released);
+      }
+      usleep(3000);
+    }
+    return done();
+  };
+  check(until([&] { return ready; }, 60), "and starts");
+  const Window child = childOf(d, parent).window;
+  // With no mask an event goes to whoever made the window: GTK asks the
+  // server for the second kind of input event, and takes the first from others.
+  // A click gives the page the focus inside its window, as a user's does.
+  XEvent e{};
+  e.xbutton.type = ButtonPress;
+  e.xbutton.window = child;
+  e.xbutton.root = DefaultRootWindow(d);
+  e.xbutton.x = e.xbutton.x_root = 60;
+  e.xbutton.y = e.xbutton.y_root = 40;
+  e.xbutton.button = 1;
+  e.xbutton.time = 1000;
+  e.xbutton.same_screen = 1;
+  XSendEvent(d, child, 0, 0, &e);
+  e.xbutton.type = ButtonRelease;
+  e.xbutton.state = Button1Mask;
+  XSendEvent(d, child, 0, 0, &e);
+  until([] { return false; }, 0.4);
+  XEvent k{};
+  k.xkey.window = child;
+  k.xkey.root = DefaultRootWindow(d);
+  k.xkey.time = 2000;
+  k.xkey.same_screen = 1;
+  k.xkey.keycode = XKeysymToKeycode(d, sym);
+  k.xkey.type = KeyPress;
+  XSendEvent(d, child, 0, 0, &k);
+  check(until([&] { return said >= says; }, 20), "the page is given the key");
+  k.xkey.type = KeyRelease;
+  k.xkey.time = 2100;
+  if (toHost) until([&] { return pressed > 0; }, 10);
+  XSendEvent(d, child, 0, 0, &k);
+  if (toHost) until([&] { return released > 0; }, 10);
+  else until([] { return false; }, 0.7);
+  const int wanted = toHost ? 1 : 0;
+  if (pressed != wanted || released != wanted) std::printf("  (%d down, %d up)\n", pressed, released);
+  check(pressed == wanted && released == wanted, toHost ? "and the host after it, down and up" : "and the host is not");
+  view.destroy();
+}
+
+static void keysInAPage() {
+  inItsOwn("the spacebar, which the page does not use", [] { aKey("<p>hi", XK_space, true, 1); });
+  inItsOwn("a letter", [] { aKey("<p>hi", XK_k, true, 1); });
+  inItsOwn("a key the page uses", [] {
+    aKey("<script>addEventListener('keydown',function(e){e.preventDefault()})</script>", XK_space, false, 1);
+  });
+  inItsOwn("a letter typed in a text field", [] {
+    aKey("<input id=a style='width:900px;height:600px'><script>a.oninput=function(){say(2)}</script>", XK_k, false, 2);
+  });
+  inItsOwn("a letter, when the page asked for the keyboard", [] {
+    aKey("<script>addEventListener('load',function(){sonore.captureKeys(true)})</script>", XK_k, false, 1);
+  });
+}
+
 int main(int argc, char** argv) {
   std::printf("── web editors on x11 ──\n");
   if (argc < 4)
@@ -465,6 +564,7 @@ int main(int argc, char** argv) {
     if (i != 3) inItsOwn((kind + ", on a dense screen").c_str(), [&] { onADenseScreen(path); });
     inItsOwn((kind + ", whose page dies").c_str(), [&] { thePageDies(path); });
   }
+  keysInAPage();
   // What the pages store goes in a folder of this test's own.
   char store[] = "/tmp/sonore-web-XXXXXX";
   const bool stores = !std::getenv("XDG_DATA_HOME") && mkdtemp(store);

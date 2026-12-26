@@ -188,7 +188,9 @@ starts by itself.
 A module runs before `sonore:ready` fires, so a module can listen for it.
 What the folder holds is answered from memory with its MIME type (a module as
 JavaScript, wasm as `application/wasm`); anything else under the page's
-address is a 404. Nothing comes from the network: a page still cannot navigate
+address is a 404. A sound or a video in the folder plays and can be sought in.
+Set its `src` and leave it at that: on macOS, calling `load()` straight after
+makes WebKit drop the sound now and then. Nothing comes from the network: a page still cannot navigate
 away, and a CDN address does not resolve inside a plugin. Hidden files
 (`.DS_Store`) stay out. The folder ends up in the binary: about 1.3 MB of
 three.js and an HDRI embeds in two seconds and compiles in one.
@@ -200,6 +202,14 @@ in a DAW otherwise keeps a GPU busy all session. The first frame compiles the
 scene's shaders, which on Direct3D takes a second or two for a lit scene;
 WebView2 keeps them for the next open. A page should still work if
 `getContext("webgl2")` returns null.
+
+## The keyboard
+
+A key the page does not use goes on to the DAW, so the spacebar still starts
+the transport after a click on the page. A key the page does use stays: call
+`preventDefault()` on its `keydown`. A text field keeps what is typed in it, and
+`sonore.captureKeys(true)` keeps everything until it is given back. On Linux
+and macOS the arrow keys go on only when the page has nothing to do with them.
 
 ## Per platform
 

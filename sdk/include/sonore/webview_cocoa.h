@@ -140,13 +140,10 @@ public:
    * every DAW there is.
    *
    * The FLAG is here on every backend so a wrapper does not have to know
-   * which one it is talking to. The forwarding it controls is implemented on
-   * Windows only: WebView2 raises AcceleratorKeyPressed before the page sees
-   * a key, which is the hook this needs, and the WebKitGTK and WKWebView
-   * equivalents are written against APIs there is no desktop in this loop to
-   * try. Setting it here therefore records the page's intent and changes
-   * nothing yet, which is better than a wrapper that fails to compile for two
-   * of the three.
+   * which one it is talking to. This one has nothing to do about it: WebKit
+   * asks the page first and hands a key nobody used to the view above, the
+   * host's, and the bridge cancels the keys that are not to go there (see
+   * bridgeScript in gui.h).
    */
   bool captureKeys = false;
 

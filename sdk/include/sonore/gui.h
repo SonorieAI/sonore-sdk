@@ -492,7 +492,24 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "var n=t.tagName||'';if(n==='TEXTAREA'||n==='SELECT')return true;"
         "return n==='INPUT'&&!/^(range|checkbox|radio|button|submit|reset|image|color|file)$/i"
         ".test(t.type||'');};\n";
-  js += "var keyFwd=function(e,down){if(e.defaultPrevented||e.ctrlKey||e.altKey||e.metaKey)return;"
+  //
+  // WebKit needs none of that: it asks the page first and hands what nobody
+  // used to the view above, or to the GTK view, which sends it on. Cancelling
+  // a key here is what stopped it, so here only what must NOT go on is
+  // cancelled: every key while the page holds the keyboard, and those a text
+  // field makes nothing of -- Escape, the F keys, an arrow at the end of the
+  // text, which moved the DAW's own cursor. Tab moves the focus, and a control has its
+  // own use for the keys.
+  js += "var viaWebKit=!(window.chrome&&window.chrome.webview)&&!!(window.webkit&&"
+        "window.webkit.messageHandlers&&window.webkit.messageHandlers.sonore);\n";
+  js += "var keyKeep=function(e){if(e.defaultPrevented||e.isComposing)return;var k=e.key||'';"
+        "var t=e.target||{},at=t.selectionStart;"
+        "if(typesText(t)?/^(Escape|F[0-9]+)$/.test(k)||(at===t.selectionEnd&&"
+        "((at===0&&/^(ArrowLeft|ArrowUp|Home)$/.test(k))||"
+        "(at===(t.value||'').length&&/^(ArrowRight|ArrowDown|End)$/.test(k)))):keysPage&&k!=='Tab'&&"
+        "!/^(INPUT|BUTTON|A|SUMMARY)$/.test(t.tagName||''))e.preventDefault();};\n";
+  js += "var keyFwd=function(e,down){if(viaWebKit)return keyKeep(e);"
+        "if(e.defaultPrevented||e.ctrlKey||e.altKey||e.metaKey)return;"
         "if(typesText(e.target))return;var k=e.key||'';if(k.length!==1)return;"
         "var c=e.keyCode||(k===' '?32:k.toUpperCase().charCodeAt(0));"
         "post({type:'key',code:c|0,down:down?1:0});e.preventDefault();};\n";

@@ -3221,8 +3221,8 @@ const MAP = [
    "types, 404, a Worker, WebGL2 read back) and clap_ui_folder (a plugin built " +
    "with UI_DIR/UI_ENTRY whose page proves the same before it moves a parameter); " +
    "and on Linux by web_editor_x11_test (two plugins with a folder each in one host, " +
-   "a module, part of a file, what the page stored); the WKWebView server run by hand " +
-   "on a Mac, the Android one COMPILED (the NDK and javac) and not yet run",
+   "a module, part of a file, what the page stored); the WKWebView server by " +
+   "webview_mac_selftest (the same, a sound sought in, and the keys), the Android one COMPILED (the NDK and javac) and not yet run",
    "struct UiAssets"],
   ["extras", "WebSliderRelay / WebComboBoxRelay / WebToggleButtonRelay / " +
              "WebControlParameterIndexReceiver",
