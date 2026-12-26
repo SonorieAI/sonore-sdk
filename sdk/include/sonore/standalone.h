@@ -1485,9 +1485,14 @@ inline bool openMidi(App& app, int index) {
   app.midiSeen = midiin::Device::listDevices();
   app.midiListed = detail::listedDevice(app.midiSeen, app.midiIndex);
   // A Mac with nothing chosen listens to every source there is, and says so
-  // where the name goes.
-  if (index < 0 && app.midiSeen.size() > 1 && app.midiDevice.deviceName() != app.midiListed)
-    app.midiListed.clear();
+  // where the name goes. So does Linux, and with none there too: its own port
+  // is always in the list, and the first keyboard plugged in is one more.
+#if defined(__linux__) && !defined(__ANDROID__)
+  const bool several = true;
+#else
+  const bool several = app.midiSeen.size() > 1;
+#endif
+  if (index < 0 && several && app.midiDevice.deviceName() != app.midiListed) app.midiListed.clear();
   return true;
 }
 

@@ -143,7 +143,7 @@ const AREAS = [
     brief: "MIDI beyond a plugin's note input: files, sequences, UMP and MIDI-CI, devices, clock, OSC.",
     guides: ["midi-and-mpe.md"],
     headers: [
-      "core_midi_packets.h", "midi_ci.h", "midi_clock.h", "midi_collector.h", "midi_file.h", "midi_input.h", "midi_output.h",
+      "alsa_sequencer.h", "core_midi_packets.h", "midi_ci.h", "midi_clock.h", "midi_collector.h", "midi_file.h", "midi_input.h", "midi_output.h",
       "midi_sequence.h", "ump.h", "ump128.h", "sysex.h", "osc.h", "bluetooth_midi.h",
     ],
   },

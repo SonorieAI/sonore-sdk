@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 298 headers, 880 public types.
+not have. 299 headers, 880 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -89,6 +89,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 
 - [aax_wrapper.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/aax_wrapper.h): the AAX format wrapper (AAX Native), for Pro Tools
 - [aligned_block.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/aligned_block.h): sonore/aligned_block.h — memory for a plugin instance, aligned as its DSP
+- [alsa_sequencer.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/alsa_sequencer.h): the ports of ALSA's MIDI sequencer, for midi_input.h and midi_output.h
 - [analytics.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/analytics.h): Analytics: events a plugin decides to record, and the destinations it
 - [android_app.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/android_app.h): an Android app's activity, in C++
 - [android_jni.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/android_jni.h): the JNI an Android app's C++ uses -- the activity, its thread's

@@ -120,6 +120,30 @@ int main() {
   for (found = 0, polls = 0; polls < 200; ++polls) found += hub.serviceNoOutput();
   check(found == 0 && !hub.open, "and nothing else is played through in its place");
 
+  // The keyboard goes in after the program has started, and out again.
+  {
+    const std::string file = std::string(home) + "/clients";
+    sonore::alsaseqdetail::clientsFile() = file;
+    const auto connected = (const char* (*) ()) dlsym(alsa, "fake_seq_connected");
+    const auto feed = (void (*)(int, int, const uint8_t*, int)) dlsym(alsa, "fake_seq_feed");
+    const auto plug = [&](const char* clients) {
+      if (std::FILE* f = std::fopen(file.c_str(), "w")) {
+        std::fputs(clients, f);
+        std::fclose(f);
+      }
+    };
+    startMidi(app);
+    check(app.midiOpen && connected && !*connected() && !followMidi(app), "with no keyboard, it waits for one");
+    plug("Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n");
+    check(followMidi(app) && app.midiOpen && std::string(connected()) == "20:0 ", "plugged in, it plays");
+    const uint8_t note[] = {0x90, 60, 100};
+    if (feed) feed(20, 0, note, 3);
+    plug("");
+    check(followMidi(app) && app.midiOpen && !*connected() && app.midiReleaseAll.load(),
+          "pulled out, what it held is released, and the next one is waited for");
+    stopMidi(app);
+  }
+
   hub.stopAll();
   if (!app.inputOpen) startLiveInput(app, 0, 48000.0);
   const std::string take = std::string(home) + "/take.wav";

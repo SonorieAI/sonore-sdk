@@ -19,7 +19,9 @@
 #include <cstdlib>
 #include <string>
 
+#include <cstring>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
@@ -28,41 +30,124 @@ static void check(bool ok, const char* what) {
   std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
 }
 
-static void testMidiIn(void* alsa) {
-  const auto feed = (void (*)(const uint8_t*, int)) dlsym(alsa, "fake_midi_feed");
-  check(feed != nullptr, "there is a MIDI port to stand in");
-  if (!feed) return;
-  static sonore::midiin::MessageQueue queue;
-  sonore::midiin::Device in;
-  check(in.open(&queue), "a MIDI input opens");
-  // Two quarter frames, a song select, a tune request, a program change, and a
-  // note with a second on its running status -- which a system message ends.
-  const uint8_t wire[] = {0xF1, 0x04, 0xF1, 0x15, 0xF3, 0x07, 0xF6, 0xC0, 0x05,
-                          0x90, 60,   100,  64,   100,  0xF3, 0x01, 0x22, 0xF0, 0x7E, 0xF7, 0x33, 0x80, 60, 0};
-  feed(wire, sizeof(wire));
+// A machine with a keyboard of two ports, the kernel's own clients, and a
+// program that plays.
+static const char* const kClients =
+    "Client info\n  cur  clients : 5\n  peak clients : 5\n  max  clients : 192\n\n"
+    "Client   0 : \"System\" [Kernel Legacy]\n"
+    "  Port   0 : \"Timer\" (Rwe-) [Out]\n"
+    "  Port   1 : \"Announce\" (R-e-) [Out]\n"
+    "    Connecting To: 128:0\n"
+    "Client  14 : \"Midi Through\" [Kernel Legacy]\n"
+    "  Port   0 : \"Midi Through Port-0\" (RWe-) [In/Out]\n"
+    "Client  20 : \"Keys \"49\"\" [Kernel Legacy]\n"
+    "  Port   0 : \"Keys \"49\" MIDI 1\" (RWeX) [In/Out]\n"
+    "    Connecting To: 130:0[real:0]\n"
+    "  Port   1 : \"Keys \"49\" MIDI 2\" (R-e-) [Out]\n"
+    "Client  24 : \"Synth\" [Kernel]\n" // as before Linux 6.5
+    "  Port   0 : \"Synth MIDI 1\" (-We-)\n"
+    "  Port   3 : \"Synth thru\" (R-e-)\n"
+    "Client 128 : \"VMPK Output\" [User Legacy]\n"
+    "  Port   0 : \"VMPK Output\" (R-e-) [Out]\n"
+    "  Port   1 : \"private\" (r-e-) [Out]\n";
+
+/** What arrives by the time `last` has: "status.d1.d2 " each, SysEx in hex. */
+static std::string arrives(sonore::midiin::MessageQueue& queue, const char* last) {
   std::string got;
-  for (int i = 0; i < 400 && got.find("80") == std::string::npos; ++i) {
+  for (int i = 0; i < 400 && got.find(last) == std::string::npos; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     sonore::MidiBuffer block;
     queue.drain(block);
+    char text[16];
     for (const auto m : block) {
-      char text[16];
       std::snprintf(text, sizeof(text), "%02x.%d.%d ", (unsigned) m.getMessage().getRawStatus() & 0xff,
                     (int) m.getMessage().getRawData1(), (int) m.getMessage().getRawData2());
       got += text;
     }
+    for (const auto* e = block.sysexBegin(); e != block.sysexEnd(); ++e) {
+      got += "[";
+      for (int b = 0; b < (int) e->length; ++b) {
+        std::snprintf(text, sizeof(text), "%02x", (unsigned) block.sysexData(*e)[b]);
+        got += text;
+      }
+      got += "] ";
+    }
   }
-  in.close();
   std::printf("     %s\n", got.c_str());
-  check(got == "f1.4.0 f1.21.0 f3.7.0 f6.0.0 c0.5.0 90.60.100 90.64.100 f3.1.0 80.60.0 ",
+  return got;
+}
+
+static void testMidiIn(void* alsa) {
+  using sonore::midiin::Device;
+  const auto feed = (void (*)(int, int, const uint8_t*, int)) dlsym(alsa, "fake_seq_feed");
+  const auto connected = (const char* (*) ()) dlsym(alsa, "fake_seq_connected");
+  const auto client = (const char* (*) ()) dlsym(alsa, "fake_seq_client");
+  const auto held = (int (*)()) dlsym(alsa, "fake_seq_open");
+  check(feed && connected && client && held, "there is a sequencer to stand in");
+  if (!feed || !connected || !client || !held) return;
+  static sonore::midiin::MessageQueue queue;
+  Device in;
+  const std::string file = "/tmp/sonore_clients_" + std::to_string(getpid());
+  sonore::alsaseqdetail::clientsFile() = file;
+  check(Device::listDevices().size() == 1 && in.open(&queue) && !*connected(),
+        "with no keyboard there is this program's own port, and it opens");
+  if (std::FILE* f = std::fopen(file.c_str(), "w")) {
+    std::fputs(kClients, f);
+    std::fclose(f);
+  }
+  const std::vector<std::string> names = Device::listDevices();
+  for (const std::string& n : names) std::printf("       %s\n", n.c_str());
+  check(names == std::vector<std::string>{"ALSA virtual rawmidi port", "Midi Through Port-0", "Keys \"49\" MIDI 1",
+                                          "Keys \"49\" MIDI 2", "Synth thru", "VMPK Output"},
+        "the keyboards plugged in are listed by name, and so is a program that plays");
+  check(in.open(&queue) && std::strcmp(connected(), "20:0 20:1 24:3 ") == 0 && held() == 1,
+        "with none chosen every keyboard plays, and no other program");
+  check(std::string(client()).find("linux_audio") != std::string::npos, "in a patchbay it has the program's name");
+  check(in.open(&queue, 3) && std::strcmp(connected(), "20:1 ") == 0 && in.deviceName() == names[3],
+        "one that is chosen plays alone");
+  check(in.open(&queue, 0) && !*connected() && in.deviceName() == names[0], "and the program's own port takes only what is connected to it");
+  in.open(&queue);
+  // Two quarter frames, a song select, a tune request, a program change, and a
+  // note with a second on its running status -- which a system message ends.
+  const uint8_t wire[] = {0xF1, 0x04, 0xF1, 0x15, 0xF3, 0x07, 0xF6, 0xC0, 0x05,
+                          0x90, 60,   100,  64,   100,  0xF3, 0x01, 0x22, 0xF0, 0x7E, 0xF7, 0x33, 0x80, 60, 0};
+  feed(20, 0, wire, sizeof(wire));
+  check(arrives(queue, "80").find("f1.4.0 f1.21.0 f3.7.0 f6.0.0 c0.5.0 90.60.100 90.64.100 f3.1.0 80.60.0 ") == 0,
         "every message is the length it is, time code among them");
+  // One keyboard's SysEx, and another's note in the middle of it.
+  const uint8_t head[] = {0xF0, 0x7D, 1, 2}, note[] = {0x91, 61, 99}, tail[] = {3, 4, 0xF7}, end[] = {0x81, 61, 0};
+  feed(20, 0, head, 4);
+  feed(24, 3, note, 3);
+  feed(20, 0, tail, 3);
+  feed(24, 3, end, 3);
+  const std::string both = arrives(queue, "81.61.0");
+  check(both.find("91.61.99") != std::string::npos && both.find("[f07d01020304f7]") != std::string::npos,
+        "a SysEx with another keyboard's note in the middle of it arrives, and so does the note");
+  in.close();
+  check(held() == 0, "closed, nothing is left open");
+  std::remove(file.c_str());
 }
 
 static void testMidiOut(void* alsa) {
   const auto written = (int (*)(const uint8_t**)) dlsym(alsa, "fake_midi_written");
-  const auto open = (int (*)()) dlsym(alsa, "fake_midi_open");
+  const auto open = (int (*)()) dlsym(alsa, "fake_seq_open");
   if (!written || !open) return;
   sonore::midiout::Device out;
+  {
+    const std::string file = "/tmp/sonore_clients_" + std::to_string(getpid());
+    if (std::FILE* f = std::fopen(file.c_str(), "w")) {
+      std::fputs(kClients, f);
+      std::fclose(f);
+    }
+    const auto connected = (const char* (*) ()) dlsym(alsa, "fake_seq_connected");
+    const std::vector<std::string> names = sonore::midiout::Device::enumerate();
+    check(names == std::vector<std::string>{"ALSA virtual port", "Midi Through Port-0", "Keys \"49\" MIDI 1",
+                                            "Synth MIDI 1"},
+          "what can be played to is listed by name");
+    check(out.open(3) && connected && std::string(connected()) == "to 24:0", "and the synth that is chosen is the one played");
+    check(!out.open(4) && !out.error().empty(), "a number past the last is refused");
+    std::remove(file.c_str());
+  }
   check(out.open(0) && out.open(0) && open() == 1, "a MIDI output opened twice is one port, not two");
   const auto waits = (int (*)()) dlsym(alsa, "fake_midi_waits");
   check(waits && waits() == 0, "nor does it wait for whoever listens, with the audio thread standing there");

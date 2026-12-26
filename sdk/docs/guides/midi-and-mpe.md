@@ -340,6 +340,14 @@ wheel or a clock, or everything after it in the chain stops working.
 `sonore::forwardSysex(ctx.midi, ctx.midiOut)` does that for SysEx. The arp example
 (`sdk/examples/arp/plugin.cpp`) is the whole pattern.
 
+## The standalone build's MIDI input
+
+With nothing chosen, it plays from the first MIDI input on Windows, and from
+every keyboard that is plugged in on macOS and Linux, one plugged in later
+among them. The picker, or `--midi-input`, chooses one. On Linux the app also
+has a port of its own in ALSA's sequencer, which `aconnect` or a patchbay can
+connect to another program.
+
 ## A sequencer's clock
 
 In a DAW the host says the tempo. The standalone build says it too when a
