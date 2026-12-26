@@ -46,82 +46,11 @@ static const sonore::PluginDescriptor kDesc = describe();
 #include <sonore/clap_wrapper.h>
 #include <sonore/aax_wrapper.h>
 
-#include <AAX_IACFAutomationDelegate.h>
-#include <AAX_IACFController.h>
-#include <AAX_UIDs.h>
+#include "aax_host.h"
+
+using namespace aaxhost;
 
 namespace {
-int g_failures = 0, g_checks = 0;
-void check(bool ok, const char* what) {
-  std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
-  ++g_checks;
-  if (!ok) ++g_failures;
-}
-bool near2(double a, double b) { return std::fabs(a - b) < 1e-3 * (1.0 + std::fabs(b)); }
-
-struct Edit {
-  std::string id;
-  double value;
-};
-
-/** Pro Tools' half: takes the edits, and the calls a plugin makes at start. */
-class Controller : public AAX_IACFController_V2 {
-public:
-  int32_t latency = -1;
-  ACFMETHOD(QueryInterface)(const acfIID& iid, void** out) ACF_OVERRIDE;
-  ACFMETHOD_(acfUInt32, AddRef)(void) ACF_OVERRIDE { return 2; }
-  ACFMETHOD_(acfUInt32, Release)(void) ACF_OVERRIDE { return 1; }
-  AAX_Result GetEffectID(AAX_IString*) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result GetSampleRate(AAX_CSampleRate* rate) const override { *rate = 48000.0f; return AAX_SUCCESS; }
-  AAX_Result GetInputStemFormat(AAX_EStemFormat* f) const override { *f = AAX_eStemFormat_Stereo; return AAX_SUCCESS; }
-  AAX_Result GetOutputStemFormat(AAX_EStemFormat* f) const override { *f = AAX_eStemFormat_Stereo; return AAX_SUCCESS; }
-  AAX_Result GetSignalLatency(int32_t* s) const override { *s = latency; return AAX_SUCCESS; }
-  AAX_Result GetCycleCount(AAX_EProperty, AAX_CPropertyValue*) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result GetTODLocation(AAX_CTimeOfDay*) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result SetSignalLatency(int32_t s) override { latency = s; return AAX_SUCCESS; }
-  AAX_Result SetCycleCount(AAX_EProperty*, AAX_CPropertyValue*, int32_t) override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result PostPacket(AAX_CFieldIndex, const void*, uint32_t) override { return AAX_SUCCESS; }
-  AAX_Result GetCurrentMeterValue(AAX_CTypeID, float*) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result GetMeterPeakValue(AAX_CTypeID, float*) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result ClearMeterPeakValue(AAX_CTypeID) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result GetMeterClipped(AAX_CTypeID, AAX_CBoolean*) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result ClearMeterClipped(AAX_CTypeID) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result GetMeterCount(uint32_t* n) const override { *n = 0; return AAX_SUCCESS; }
-  AAX_Result GetNextMIDIPacket(AAX_CFieldIndex*, AAX_CMidiPacket*) override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result SendNotification(AAX_CTypeID, const void*, uint32_t) override { return AAX_SUCCESS; }
-  AAX_Result GetHybridSignalLatency(int32_t*) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result GetCurrentAutomationTimestamp(AAX_CTransportCounter*) const override { return AAX_ERROR_UNIMPLEMENTED; }
-  AAX_Result GetHostName(AAX_IString* name) const override { name->Set("Pro Tools"); return AAX_SUCCESS; }
-};
-
-class Automation : public AAX_IACFAutomationDelegate {
-public:
-  mutable std::vector<Edit> waiting; // posted and not handed back yet
-  ACFMETHOD(QueryInterface)(const acfIID&, void** out) ACF_OVERRIDE { *out = nullptr; return ACF_E_NOINTERFACE; }
-  ACFMETHOD_(acfUInt32, AddRef)(void) ACF_OVERRIDE { return 2; }
-  ACFMETHOD_(acfUInt32, Release)(void) ACF_OVERRIDE { return 1; }
-  AAX_Result RegisterParameter(AAX_CParamID) override { return AAX_SUCCESS; }
-  AAX_Result UnregisterParameter(AAX_CParamID) override { return AAX_SUCCESS; }
-  AAX_Result PostSetValueRequest(AAX_CParamID id, double v) const override {
-    waiting.push_back({id, v});
-    return AAX_SUCCESS;
-  }
-  AAX_Result PostCurrentValue(AAX_CParamID, double) const override { return AAX_SUCCESS; }
-  AAX_Result PostTouchRequest(AAX_CParamID) override { return AAX_SUCCESS; }
-  AAX_Result PostReleaseRequest(AAX_CParamID) override { return AAX_SUCCESS; }
-  AAX_Result GetTouchState(AAX_CParamID, AAX_CBoolean* t) override { *t = false; return AAX_SUCCESS; }
-};
-Automation g_automation;
-bool same(const acfIID& a, const acfIID& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; }
-
-ACFMETHODIMP Controller::QueryInterface(const acfIID& iid, void** out) {
-  *out = nullptr;
-  if (same(iid, IID_IAAXAutomationDelegateV1)) *out = static_cast<AAX_IACFAutomationDelegate*>(&g_automation);
-  else if (same(iid, IID_IAAXControllerV1)) *out = static_cast<AAX_IACFController*>(this);
-  else if (same(iid, IID_IAAXControllerV2)) *out = static_cast<AAX_IACFController_V2*>(this);
-  return *out ? ACF_OK : ACF_E_NOINTERFACE;
-}
-
 using sonore::aax::Effect;
 
 /** The host hands back the oldest edit it holds. */
@@ -219,10 +148,44 @@ int main() {
   e.CompareActiveChunk(chunk, &equal);
   check(equal == 0, "and on after an edit");
   g_automation.waiting.erase(g_automation.waiting.begin(), g_automation.waiting.end() - 1);
+  const uint32_t wide = e.shared.guiWidth;
   check(e.SetChunk(sonore::aax::kChunkId, chunk) == AAX_SUCCESS, "it is restored");
   check(g_automation.waiting.size() == 1, "without an edit of its own");
   handBackAll(e);
   check(near2(e.shared.params[0], 0.3) && near2(shownBy(e, 0), 0.3), "and a late edit does not go over it");
+
+  // The compare light is about the sound.
+  const auto differs = [&] {
+    AAX_CBoolean is = false;
+    e.CompareActiveChunk(chunk, &is);
+    return is == 0;
+  };
+  check(!differs(), "the compare light is off after it");
+  e.shared.guiWidth = wide + 100;
+  check(!differs(), "and with the window resized");
+  e.shared.guiWidth = wide;
+  e.UpdateParameterNormalizedValue(cDefaultMasterBypassID, 1.0, AAX_eUpdateSource_Unspecified);
+  check(!differs(), "and with the insert bypassed");
+  e.UpdateParameterNormalizedValue(cDefaultMasterBypassID, 0.0, AAX_eUpdateSource_Unspecified);
+  // A session from a version with one parameter fewer.
+  std::vector<uint8_t> older(room);
+  auto* old = reinterpret_cast<AAX_SPlugInChunk*>(older.data());
+  uint32_t two = 2;
+  std::memcpy(old->fData + 8, &two, 4);
+  std::memmove(old->fData + 12 + 8, old->fData + 12 + 12, size - 24);
+  old->fSize -= 4;
+  check(e.SetChunk(sonore::aax::kChunkId, old) == AAX_SUCCESS, "a session from before the third parameter loads");
+  e.CompareActiveChunk(old, &equal);
+  check(equal != 0, "without the compare light coming on");
+  AAX_SPlugInChunk foreign = *chunk;
+  foreign.fChunkID = 0x12345678;
+  equal = false;
+  check(e.CompareActiveChunk(&foreign, &equal) == AAX_SUCCESS && equal != 0, "nor for a chunk that is not ours");
+  chunk->fSize = 5;
+  e.CompareActiveChunk(chunk, &equal);
+  chunk->fSize = (int32_t) size;
+  check(equal == 0, "a damaged one is not equal");
+  e.SetChunk(sonore::aax::kChunkId, chunk);
 
   std::printf("audio\n");
   std::vector<float> inL(64, 1.0f), inR(64, -1.0f), outL(64, 9.0f), outR(64, 9.0f);

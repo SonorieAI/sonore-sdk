@@ -322,13 +322,37 @@ inline bool takesSidechain() {
   return clapwrap::TakesSidechain<SonoreDsp>::value && !kDesc.isInstrument;
 }
 
+/** How many aux stems the host took when the plugin described itself. One
+ *  that has no aux outputs refuses them, and gives no buffers for them. */
+inline std::atomic<uint32_t>& auxStemsTaken() {
+  static std::atomic<uint32_t> taken{0xffffffffu};
+  return taken;
+}
+
 /** Pro Tools gives aux outputs as mono or stereo stems only, so a wider aux
  *  bus is not offered, and the buses after it are not either: they are
  *  addressed by position in one array, and skipping one would move the rest. */
 inline uint32_t auxStemCount() {
+  const uint32_t taken = auxStemsTaken().load(std::memory_order_relaxed);
   uint32_t n = 0;
-  while (n < clapwrap::numAuxOutputs() && clapwrap::auxBusChannels(n) <= 2) ++n;
+  while (n < clapwrap::numAuxOutputs() && n < taken && clapwrap::auxBusChannels(n) <= 2) ++n;
   return n;
+}
+
+/**
+ * Where the bar began, in ticks, for a position `at` ticks into the song that
+ * the host says is beat `beats` of its bar and `into` after that beat. In what
+ * unit it does not say: Avid calls them display ticks, which are 960 to the
+ * quarter where every other tick is 960,000, and they are also read as the
+ * fine ones. Both are tried. A bar begins on a 64th note, so where it begins
+ * tells which it was -- and puts right what the coarse ticks round away.
+ */
+inline double barStartTicks(double at, int32_t beats, int64_t into, double perQuarter, double perBeat) {
+  const double beat = at - (double) (beats - 1) * perBeat, grid = perQuarter / 16.0, unit = perQuarter / 960.0;
+  const auto onGrid = [&](double ticks) { return std::floor(ticks / grid + 0.5) * grid; };
+  const double coarse = beat - (double) into * unit, fine = beat - (double) into;
+  const double from = (double) into * unit < perBeat && std::fabs(coarse - onGrid(coarse)) <= unit + 1.0 ? coarse : fine;
+  return std::fabs(from - onGrid(from)) <= unit + 1.0 ? onGrid(from) : from;
 }
 
 // The most frames one call brings. AAX Native's largest buffer is 1024
@@ -574,21 +598,31 @@ public:
     });
     shared.bypass.engaged = bypassed;
     if (!ok) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
+    // What this instance says of the same sound need not be what the chunk
+    // did: an update saves one more key, a sampler finds its file elsewhere.
+    clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + total), &chunkSound);
+    chunkPlaysAs = clapwrap::presetSoundHash(&shared);
     syncHostParams();
     return AAX_SUCCESS;
   }
 
-  /** Pro Tools' compare light: is the plugin still at the chunk it was given? */
+  /** Pro Tools' compare light: does the plugin still sound as the chunk does?
+   *  The window's size and the insert's bypass are in the chunk and are no
+   *  such difference: compared byte for byte, either one lit it. */
   AAX_Result CompareActiveChunk(const AAX_SPlugInChunk* chunk, AAX_CBoolean* equal) const override {
     if (!chunk || !equal) return AAX_ERROR_NULL_ARGUMENT;
     if (chunk->fChunkID != kChunkId) {
-      *equal = false;
+      *equal = true; // not one of ours: as Avid's library, no light for it
       return AAX_SUCCESS;
     }
-    std::vector<uint8_t> now;
-    saveBlob(now);
-    *equal = chunk->fSize == (int32_t) now.size() &&
-             std::memcmp(chunk->fData, now.data(), now.size()) == 0;
+    *equal = false;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(chunk->fData);
+    uint64_t theirs = 0;
+    if (chunk->fSize < 0 ||
+        !clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + chunk->fSize), &theirs))
+      return AAX_SUCCESS;
+    const uint64_t now = clapwrap::presetSoundHash(&shared);
+    *equal = now == theirs || (theirs == chunkSound && now == chunkPlaysAs);
     return AAX_SUCCESS;
   }
 
@@ -766,7 +800,12 @@ private:
 
   /** [audio thread] The host's timeline. Pro Tools counts in ticks, 960,000
    *  to the quarter note, and says where the bar starts as bars, beats and
-   *  ticks into the beat; everything else in TransportInfo is quarter notes. */
+   *  ticks into the beat; everything else in TransportInfo is quarter notes.
+   *
+   *  All of it from one place, the sample this call begins at: Pro Tools'
+   *  "current" tick is where its playhead is, which delay compensation moves
+   *  away from the audio. That sample is only told while playing; stopped, it
+   *  is where the selection starts. */
   TransportInfo readTransport() {
     TransportInfo info;
     const AAX_ITransport* t = Transport();
@@ -783,10 +822,19 @@ private:
     }
     bool playing = false;
     if (t->IsTransportPlaying(&playing) == AAX_SUCCESS) info.isPlaying = playing;
+    int64_t sample = 0;
+    const bool haveSample = (playing ? t->GetCurrentNativeSampleLocation(&sample)
+                                     : t->GetTimelineSelectionStartPosition(&sample)) == AAX_SUCCESS;
+    if (haveSample && shared.sampleRate > 0.0) {
+      info.positionSeconds = (double) sample / shared.sampleRate;
+      info.hasSeconds = true;
+    }
+    bool haveBar = false;
     uint32_t perQuarter = 0;
     int64_t ticks = 0;
+    const bool ofSample = haveSample && t->GetCustomTickPosition(&ticks, sample) == AAX_SUCCESS;
     if (t->GetTicksPerQuarter(&perQuarter) == AAX_SUCCESS && perQuarter > 0 &&
-        t->GetCurrentTickPosition(&ticks) == AAX_SUCCESS) {
+        (ofSample || t->GetCurrentTickPosition(&ticks) == AAX_SUCCESS)) {
       info.positionBeats = (double) ticks / (double) perQuarter;
       info.hasBeats = true;
       bool looping = false;
@@ -799,24 +847,18 @@ private:
           info.hasLoop = true;
         }
       }
-      int64_t sample = 0;
       int32_t bars = 0, beats = 0;
       int64_t beatTicks = 0;
       uint32_t perBeat = 0;
-      if (t->GetCurrentNativeSampleLocation(&sample) == AAX_SUCCESS) {
-        if (shared.sampleRate > 0.0) {
-          info.positionSeconds = (double) sample / shared.sampleRate;
-          info.hasSeconds = true;
-        }
-        if (t->GetBarBeatPosition(&bars, &beats, &beatTicks, sample) == AAX_SUCCESS &&
-            t->GetCurrentTicksPerBeat(&perBeat) == AAX_SUCCESS && bars > 0 && beats > 0) {
-          const double intoBar = ((double) (beats - 1) * perBeat + (double) beatTicks) / perQuarter;
-          info.barStartBeats = info.positionBeats - intoBar;
-          info.barNumber = bars - 1;
-        }
+      if (ofSample && t->GetBarBeatPosition(&bars, &beats, &beatTicks, sample) == AAX_SUCCESS &&
+          t->GetCurrentTicksPerBeat(&perBeat) == AAX_SUCCESS && bars > 0 && beats > 0) {
+        info.barStartBeats = barStartTicks((double) ticks, beats, beatTicks, perQuarter, perBeat) / perQuarter;
+        info.barNumber = bars - 1;
+        haveBar = true;
       }
     }
     transportdetail::keepFinite(info); // a number that is not finite is not sent
+    if (!haveBar) transportdetail::complete(info); // the bar from the position and the meter
     return info;
   }
 
@@ -842,14 +884,16 @@ private:
     // context names. Copied, so the DSP gets the two-channel block every
     // format gives it and cannot write into the host's input.
     float* scChans[2] = {nullptr, nullptr};
+    bool keyInUse = true;
     if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value) {
       if (!kDesc.isInstrument) {
         scChans[0] = scScratch[0].data();
         scChans[1] = scScratch[1].data();
         std::memset(scChans[0], 0, sizeof(float) * frames);
         const int32_t index = ctx->sideChain ? *ctx->sideChain : -1;
-        if (ctx->inputs && index >= (int32_t) nch && sidechainConnected.load(std::memory_order_relaxed) &&
-            ctx->inputs[index])
+        keyInUse = ctx->inputs && index >= (int32_t) nch &&
+                   sidechainConnected.load(std::memory_order_relaxed) && ctx->inputs[index];
+        if (keyInUse)
           std::memcpy(scChans[0], ctx->inputs[index] + offset, sizeof(float) * frames);
         std::memcpy(scChans[1], scChans[0], sizeof(float) * frames);
       }
@@ -913,7 +957,7 @@ private:
                       numRoles ? roles : nullptr,
                       &shared.expression,
                       nullptr, // every aux stem Pro Tools gives is in use
-                      true,
+                      keyInUse,
                       shared.offline};
     trackNotes(shared.notes, pc.midi);
     if (clapwrap::WantsTransport<SonoreDsp>::value)
@@ -970,6 +1014,7 @@ private:
   std::vector<float> scScratch[2];
   MidiBuffer sliceMidi;
   mutable std::vector<uint8_t> chunkOut;
+  uint64_t chunkSound = 0, chunkPlaysAs = 0; // [main thread] the last chunk's sound, and this instance's after it
 };
 
 /** The algorithm entry point: every instance Pro Tools is running in this
@@ -1339,7 +1384,12 @@ inline AAX_Result describeType(AAX_IEffectDescriptor* effect, uint32_t channels)
     const uint32_t width = clapwrap::auxBusChannels(b);
     const std::string name = std::string(info && info->name ? info->name : "Aux") +
                              (width == 1 ? " (mono)" : " (stereo)");
-    check(comp->AddAuxOutputStem(0, (int32_t) stemFor(width), name.c_str()));
+    // Avid: a host without aux outputs answers an error, and gives no buffers
+    // for them. Taken as a failure, the plugin did not load there at all.
+    if (comp->AddAuxOutputStem(0, (int32_t) stemFor(width), name.c_str()) != AAX_SUCCESS) {
+      auxStemsTaken().store(b, std::memory_order_relaxed);
+      break;
+    }
   }
 
   AAX_IPropertyMap* props = comp->NewPropertyMap();

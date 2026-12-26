@@ -3170,6 +3170,32 @@ inline uint64_t presetSoundHash(const Instance* inst) {
   return soundHashOf(values, bag);
 }
 
+/** [main-thread] soundHashOf() what a state blob holds, as this build would
+ *  play it: a parameter the blob is older than stands at its default. False
+ *  for one that would be refused. */
+inline bool stateSoundHash(const std::vector<uint8_t>& blob, uint64_t* hash) {
+  StateHeader h{};
+  if (blob.size() < sizeof(h)) return false;
+  std::memcpy(&h, blob.data(), sizeof(h));
+  if (std::memcmp(h.magic, "SNRS", 4) != 0 || h.version > kStateVersion || h.numParams > (uint32_t) kMaxParams ||
+      blob.size() < sizeof(h) + 4 * (size_t) h.numParams)
+    return false;
+  std::vector<float> values;
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    float v = kDesc.params[i].defaultValue;
+    if ((uint32_t) i < h.numParams) {
+      std::memcpy(&v, blob.data() + sizeof(h) + 4 * (size_t) i, 4);
+      v = clampToRange(kDesc.params[i], v);
+    }
+    values.push_back(v);
+  }
+  StateBag bag;
+  const size_t at = stateBagAt(blob);
+  if (at != 0 && !bag.deserialise(blob.data() + at, blob.size() - at)) return false;
+  *hash = soundHashOf(values, bag);
+  return true;
+}
+
 /**
  * Factory preset `index` of `d`, through applyPreset, into `out`, which holds
  * `capacity` values. Refused -- false, nothing written -- when the descriptor

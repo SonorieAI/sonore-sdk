@@ -251,6 +251,9 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(aax_test tests/aax_test.cpp)
     target_link_libraries(aax_test PRIVATE sonore_sdk sonore_aax_library)
     add_test(NAME aax COMMAND aax_test)
+    add_executable(aax_layout_test tests/aax_layout_test.cpp)
+    target_link_libraries(aax_layout_test PRIVATE sonore_sdk sonore_aax_library)
+    add_test(NAME aax_layout COMMAND aax_layout_test)
   endif()
 
   # The guides' code (sdk/docs/guides), built -- and run where a block says
