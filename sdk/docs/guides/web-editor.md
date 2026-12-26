@@ -107,7 +107,8 @@ audio thread through a lock-free queue.
 | `noteOn(note, velocity)`, `noteOff(note)`, `onNotes(cb)` | on-screen keyboards for an instrument |
 | `presets`, `loadPreset(i)` | factory presets by name, applied in the plugin |
 | `onPresets(cb)`, `userPresets`, `currentPreset` | the user's own presets, and the preset the sound is on; see *The user's presets* below |
-| `loadUserPreset(id)`, `saveUserPreset(name, replace)`, `renameUserPreset(id, name)`, `deleteUserPreset(id, forever)`, `onPresetError(cb)` | what a preset menu does |
+| `loadUserPreset(id)`, `saveUserPreset(name, replace)`, `renameUserPreset(id, name)`, `deleteUserPreset(id, forever)`, `duplicateUserPreset(id)`, `onPresetError(cb)` | what a preset menu does |
+| `importPreset()`, `exportPreset()`, `showPresetFolder()` | a preset file in from anywhere, and loaded; the sound out to one; the folder in Explorer or Finder. The user picks the file in a native dialog, never the page |
 | `chooseFile(purpose)`, `onFile(cb)` | a native file dialog; the path also reaches the DSP's `loadFile(purpose, path)` |
 | `loadDropped(event, purpose)` | in a `drop` listener: the dropped file, as if chosen in that dialog; a list of purposes takes one file each |
 | `state`, `onState(cb)` | the plugin's state beyond its parameters, as strings |

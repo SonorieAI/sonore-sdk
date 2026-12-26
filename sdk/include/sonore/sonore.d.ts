@@ -238,6 +238,14 @@ interface Sonore {
   renameUserPreset(id: string, name: string): void;
   /** To the Recycle Bin or Trash; an error where there is none, unless `forever`. */
   deleteUserPreset(id: string, forever?: boolean): void;
+  /** Beside it, as "<name> copy". */
+  duplicateUserPreset(id: string): void;
+  /** Asks the user for a preset file, copies it into the folder and loads it. */
+  importPreset(): void;
+  /** Asks the user where to, and writes the sound there as a preset file. */
+  exportPreset(): void;
+  /** The preset folder in Explorer, Finder or the file manager. */
+  showPresetFolder(): void;
 
   /** A value as the host's own readout shows it: "-6.0 dB", "1.25 kHz",
    *  "Bandpass". The parameter's current value when none is given. */

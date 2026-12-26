@@ -843,6 +843,10 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "post({type:'userPreset',action:'rename',id:String(id),name:String(name)});},\n";
   js += "  deleteUserPreset:function(id,forever){"
         "post({type:'userPreset',action:'delete',id:String(id),flag:forever===true?1:0});},\n";
+  js += "  duplicateUserPreset:function(id){post({type:'userPreset',action:'duplicate',id:String(id)});},\n";
+  js += "  importPreset:function(){post({type:'userPreset',action:'import'});},\n";
+  js += "  exportPreset:function(){post({type:'userPreset',action:'export'});},\n";
+  js += "  showPresetFolder:function(){post({type:'userPreset',action:'folder'});},\n";
   // Display formatting, so a UI shows the same text the host does in its own
   // generic panel. MIRRORS formatParamValue() in plugin.h: the two are one
   // rule in two languages and must be changed together.
@@ -1373,9 +1377,11 @@ struct BridgeMessage {
     LoadPreset,   ///< load factory preset `index`, 0-based
     /** One of the user's own presets. `mode` says what to do: "watch" (send
      *  the list, and every change of it), "load", "save" (over the current
-     *  one), "saveAs", "rename" or "delete". `purpose` is the preset's file
-     *  name, `text` the name to give it, and `value` 1 to replace one of that
-     *  name, or to delete it for good rather than to the trash. */
+     *  one), "saveAs", "rename", "duplicate" or "delete"; or, of files the
+     *  user is asked for, "import" and "export"; or "folder", to show it.
+     *  `purpose` is the preset's file name, `text` the name to give it, and
+     *  `value` 1 to replace one of that name, or to delete it for good rather
+     *  than to the trash. */
     UserPreset,
     ContextMenu,  ///< the host's menu for parameter `index`, at `x`, `y` (0, 0 when not sent)
     ChooseFile,   ///< a file for `purpose`: `path` when it is known, else a dialog in `mode`
@@ -1672,9 +1678,11 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
   } else if (type == "userPreset") {
     std::string action;
     if (!jsonString(json, "action", &action)) return msg;
-    const bool onOne = action == "load" || action == "rename" || action == "delete";
+    const bool onOne = action == "load" || action == "rename" || action == "duplicate" || action == "delete";
     const bool named = action == "saveAs" || action == "rename";
-    if (!onOne && !named && action != "watch" && action != "save") return msg;
+    if (!onOne && !named && action != "watch" && action != "save" && action != "import" && action != "export" &&
+        action != "folder")
+      return msg;
     if (onOne && !jsonString(json, "id", &msg.purpose)) return msg;
     if (named && !jsonString(json, "name", &msg.text)) return msg;
     if (msg.purpose.size() > 4096 || msg.text.size() > 4096) return msg;

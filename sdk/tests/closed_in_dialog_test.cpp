@@ -132,6 +132,14 @@ int main() {
   FileDialog::standIn() = removeThenAnswer;
   clapwrap::chooseFileForPage(clapwrap::self(g_clap), ask);
   count("CLAP", true);
+  // The same from the page's preset menu.
+  for (const std::string action : {"import", "export"}) {
+    g_clap = factory->create_plugin(factory, &kHost, factory->get_plugin_descriptor(factory, 0)->id);
+    g_clap->init(g_clap);
+    const std::string json = "{\"type\":\"userPreset\",\"action\":\"" + action + "\"}";
+    clapwrap::userPresetFromPage(clapwrap::self(g_clap), parseBridgeMessage(json.c_str()));
+    check(g_clap == nullptr && g_living == 0, ("CLAP: removed while the dialog to " + action + " a preset is up, it is left alone").c_str());
+  }
   clap_entry.deinit();
 
   Steinberg_IPluginFactory* classes = GetPluginFactory();

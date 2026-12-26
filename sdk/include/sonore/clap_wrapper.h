@@ -5135,8 +5135,8 @@ inline void answerPage(Instance* inst, const std::string& script) {
 }
 
 /**
- * [main-thread] The path a page asked for: of a file dropped on it, or the
- * user's answer to a dialog. Empty when they changed their mind.
+ * [main-thread] The user's answer to a dialog a page asked for, which `ask`
+ * shows over the window it is given. Empty when they changed their mind.
  *
  * False when the plugin itself is gone. The dialog runs a message loop, the
  * host's messages come through it, and one of them may be the user removing
@@ -5144,19 +5144,33 @@ inline void answerPage(Instance* inst, const std::string& script) {
  * freed memory. Nothing of the instance may be touched after that. False too
  * for a page that asks while its dialog is up: one is enough.
  */
+template <typename Ask>
+inline bool dialogForPage(Instance& shared, std::string* path, Ask&& ask) {
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  if (shared.choosingFile) return false;
+  const std::weak_ptr<int> alive = shared.alive;
+  shared.choosingFile = true;
+  *path = ask(shared.webview.nativeWindow());
+  if (alive.expired()) return false;
+  shared.choosingFile = false;
+  return true;
+#else
+  (void) shared;
+  (void) ask;
+  path->clear();
+  return true;
+#endif
+}
+
+/** [main-thread] The path a page asked for: of a file dropped on it, or the
+ *  user's answer to a dialog. As dialogForPage(). */
 inline bool fileForPage(Instance& shared, const BridgeMessage& msg, std::string* path) {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
   if (!msg.path.empty()) {
     *path = msg.path;
     return true;
   }
-  if (shared.choosingFile) return false;
-  const std::weak_ptr<int> alive = shared.alive;
-  shared.choosingFile = true;
-  *path = FileDialog::byMode(msg.mode, shared.webview.nativeWindow());
-  if (alive.expired()) return false;
-  shared.choosingFile = false;
-  return true;
+  return dialogForPage(shared, path, [&msg](void* window) { return FileDialog::byMode(msg.mode, window); });
 #else
   (void) shared;
   (void) msg;
@@ -5278,8 +5292,33 @@ inline std::string userPresetScript(Instance& inst) {
   return js;
 }
 
+/** [main-thread] A preset file from outside the folder, asked for and loaded,
+ *  or the sound written to one. The path is the user's, never the page's.
+ *  False, and why, when it could not be; a dialog closed with no answer is
+ *  not that. True too when the plugin is gone: `inst` is then not to be
+ *  touched, and nobody is left to be told. */
+inline bool presetFileFromPage(Instance* inst, bool out, std::string* why) {
+  PresetManager& presets = presetsOf(inst);
+  const std::string suggested =
+      presetFileStem(presets.hasSelection() ? presets.currentName() : std::string("Preset")) + userPresetExtension();
+  const std::string folder = presets.store().folder();
+  std::string path;
+  const bool answered = dialogForPage(*inst, &path, [&](void* window) {
+    if (FileDialog::standIn()) return FileDialog::standIn()(out ? "save" : "open");
+    const std::string ours = std::string("*") + userPresetExtension();
+    if (out)
+      return FileDialog::saveFile("Export preset", {{"Presets", ours}, {"VST3 preset", "*.vstpreset"}}, suggested,
+                                  folder, window);
+    return FileDialog::openFile("Import preset", {{"Presets", ours + ";*.vstpreset"}, {"All files", "*.*"}}, folder,
+                                window);
+  });
+  if (!answered || path.empty()) return true;
+  return out ? presets.exportCurrent(path, why) : presets.importFile(path, true, why);
+}
+
 /** [main-thread] What the page asked of the user's presets, done. False, and
- *  the reason in words for the user, when it could not be. */
+ *  the reason in words for the user, when it could not be. It may show a
+ *  dialog, so `inst` may be gone when it answers true. */
 inline bool userPresetAction(Instance* inst, const BridgeMessage& msg, std::string* why) {
   if (msg.mode == "watch") {
     inst->pagePresets = true;
@@ -5293,6 +5332,15 @@ inline bool userPresetAction(Instance* inst, const BridgeMessage& msg, std::stri
     return presets.saveAs(msg.text,
                           msg.value != 0.0 ? UserPresetStore::IfExists::Replace : UserPresetStore::IfExists::Fail,
                           why);
+  if (msg.mode == "import" || msg.mode == "export") return presetFileFromPage(inst, msg.mode == "export", why);
+  if (msg.mode == "folder") {
+    // Made first: this is how a user finds out where presets will go, before
+    // there is one.
+    const std::string folder = presets.store().folder();
+    if (!folder.empty() && ensureDirectory(folder) && showFolderInFileManager(folder)) return true;
+    if (why) *why = folder.empty() ? "this plugin has no place for presets on this machine" : "the folder could not be opened";
+    return false;
+  }
   // The folder as it is now, and only what is in it: the page names a file,
   // and one that is not in the list is no file of this plugin's.
   presets.rescan();
@@ -5304,6 +5352,7 @@ inline bool userPresetAction(Instance* inst, const BridgeMessage& msg, std::stri
   const int index = presets.numFactory() + at;
   if (msg.mode == "load") return presets.load(index, why);
   if (msg.mode == "rename") return presets.rename(index, msg.text, why);
+  if (msg.mode == "duplicate") return presets.duplicate(index, why);
   if (msg.mode == "delete")
     return presets.remove(index,
                           msg.value != 0.0 ? UserPresetStore::Removal::Permanently : UserPresetStore::Removal::ToTrash,

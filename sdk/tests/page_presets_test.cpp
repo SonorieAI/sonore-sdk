@@ -61,7 +61,9 @@ addEventListener('sonore:ready', function () {
     else if (step === 6 && on.kind === 'factory' && on.index === 0 && on.name === 'Loud') {
       go(7); sonore.deleteUserPreset(list[0].id, true); }
     else if (step === 7 && list.length === 0) {
-      go(8); sonore.onPresets(function (l, o) { if (o.kind === 'factory') sonore.set(1, 99); }); }
+      go(8); sonore.onPresets(function (l, o) { if (step === 8 && o.kind === 'factory') { go(9); sonore.exportPreset(); sonore.importPreset(); } }); }
+    else if (step === 9 && list.length === 1 && on.kind === 'user' && on.name === 'Loud') { go(10); sonore.duplicateUserPreset(on.id); }
+    else if (step === 10 && list.length === 2 && list.some(function (p) { return p.name === 'Loud copy'; })) sonore.set(1, 99);
   });
 });
 </script></body></html>)HTML";
@@ -184,6 +186,13 @@ static void turn(clapwrap::Instance& inst) {
 #endif
 #endif
 
+/** What the user would pick in the dialog, and which one was shown. */
+static std::string g_pick, g_asked;
+static std::string pick(const std::string& mode) {
+  g_asked += mode + ";";
+  return g_pick;
+}
+
 template <typename Send>
 static void through(const char* format, clapwrap::Instance& inst, Send&& send) {
   const std::string f = std::string(format) + ": ";
@@ -228,6 +237,37 @@ static void through(const char* format, clapwrap::Instance& inst, Send&& send) {
             has(reason("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"It's \\u00e9.sonorepreset\",\"flag\":1}"), "not in the folder") && fileExists(outside),
         f + "only a preset of the list can be named: not one outside the folder, nor one renamed since");
   pathio::remove(outside.c_str());
+
+  // Out to a file and back in, by a dialog's answer.
+  FileDialog::standIn() = pick;
+  g_asked.clear();
+  const std::string sent = joinPath(parentPath(presets.store().folder()), "Sent \xC3\xA9.sonorepreset");
+  g_pick = sent;
+  inst.params[0] = 0.6f;
+  say("{\"type\":\"userPreset\",\"action\":\"export\"}");
+  check(fileExists(sent) && g_asked == "save;" && presets.numUser() == 1, f + "exported, the sound is in the file the user named, and the folder as it was");
+  inst.params[0] = 0.1f;
+  say("{\"type\":\"userPreset\",\"action\":\"import\"}");
+  js = told(inst);
+  check(g_asked == "save;open;" && std::fabs(inst.params[0] - 0.6f) < 1e-6f && presets.numUser() == 2 && has(js, "name:'Two'") &&
+            has(js, "name:'Two (2)',modified:false}"),
+        f + "imported, it is in the list beside the one of its name, loaded and current");
+  g_pick.clear();
+  check(reason("{\"type\":\"userPreset\",\"action\":\"import\"}").empty() && reason("{\"type\":\"userPreset\",\"action\":\"export\"}").empty() &&
+            presets.numUser() == 2,
+        f + "a dialog the user closes is no error, and nothing is done");
+  g_pick = parentPath(sent); // a folder
+  check(!reason("{\"type\":\"userPreset\",\"action\":\"import\"}").empty() && !reason("{\"type\":\"userPreset\",\"action\":\"export\"}").empty(),
+        f + "a file that cannot be read or written is, with a reason");
+  say("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Two (2).sonorepreset\",\"flag\":1}");
+  say("{\"type\":\"userPreset\",\"action\":\"duplicate\",\"id\":\"Two.sonorepreset\"}");
+  check(has(told(inst), "name:'Two copy'") && presets.numUser() == 2 &&
+            has(reason("{\"type\":\"userPreset\",\"action\":\"duplicate\",\"id\":\"../Sent.sonorepreset\"}"), "not in the folder"),
+        f + "duplicated, there is a copy; and only one of the list can be");
+  say("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Two copy.sonorepreset\",\"flag\":1}");
+  FileDialog::standIn() = nullptr;
+  pathio::remove(sent.c_str());
+
   say("{\"type\":\"preset\",\"index\":0}");
   check(has(told(inst), ",{kind:'factory',index:0,id:'',name:'Loud',modified:false}"), f + "a factory preset is told as one");
   say("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Two.sonorepreset\",\"flag\":1}");
@@ -257,6 +297,11 @@ int main() {
   const auto kind = [](const char* json) { return parseBridgeMessage(json).kind; };
   const BridgeMessage m = parseBridgeMessage("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"A\",\"flag\":1}");
   check(m.kind == BridgeMessage::Kind::UserPreset && m.mode == "saveAs" && m.text == "A" && m.value == 1.0, "a save says its name and whether to replace");
+  check(parseBridgeMessage("{\"type\":\"userPreset\",\"action\":\"import\"}").mode == "import" &&
+            parseBridgeMessage("{\"type\":\"userPreset\",\"action\":\"export\"}").mode == "export" &&
+            parseBridgeMessage("{\"type\":\"userPreset\",\"action\":\"folder\"}").mode == "folder" &&
+            kind("{\"type\":\"userPreset\",\"action\":\"duplicate\"}") == BridgeMessage::Kind::None,
+        "import, export and the folder need nothing more said; a copy, of which");
   check(kind("{\"type\":\"userPreset\",\"action\":\"format\"}") == BridgeMessage::Kind::None &&
             kind("{\"type\":\"userPreset\"}") == BridgeMessage::Kind::None &&
             kind("{\"type\":\"userPreset\",\"action\":\"delete\"}") == BridgeMessage::Kind::None &&
@@ -321,6 +366,8 @@ int main() {
     } else {
       const clap_plugin_t* p = make();
       clapwrap::Instance* inst = clapwrap::self(p);
+      FileDialog::standIn() = pick; // no dialog opens here
+      g_pick = joinPath(root, "from the page.sonorepreset");
       const auto* gui = static_cast<const clap_plugin_gui_t*>(p->get_extension(p, CLAP_EXT_GUI));
       const bool open = gui && gui->create(p, window.api, false) && gui->set_parent(p, &window) && gui->show(p);
       const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
@@ -330,7 +377,7 @@ int main() {
       if (reached == 0.0f) std::printf("  ---- no WebView2 runtime here: not exercised ----\n");
       else
 #endif
-        check(reached > 98.0f, "it saves, is refused a name, renames, loads, goes to a factory preset and deletes (step " + std::to_string((int) reached) + ")");
+        check(reached > 98.0f, "it saves, is refused a name, renames, loads, goes to a factory preset, deletes, exports, imports and duplicates (step " + std::to_string((int) reached) + ")");
       if (gui) gui->destroy(p);
       p->destroy(p);
       closeWindow();
