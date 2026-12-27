@@ -1902,7 +1902,9 @@ struct ProcessContextT {
    *  32), whether or not the host connected them. */
   size_t numAux;
   /** The key input, silence-filled when the host routed nothing. Zero width
-   *  when the DSP never declared a sidechain. */
+   *  when the DSP never declared a sidechain: beside this form, that is a
+   *  `process(AudioBlock<float>&, AudioBlock<float>&, const float*)`, which
+   *  is then never called. */
   AudioBlock<SampleType>& sidechain;
   /** The MIDI the host sent for this block: its events in frame order, and
    *  its SysEx -- what the simple instrument signature is handed. */

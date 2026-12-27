@@ -747,6 +747,11 @@ inline const char* paramInfoProblem(const ParamInfo& p) {
   if (p.valueNames && p.numValueNames != p.stepCount) return "names for some steps but not all";
   for (int i = 0; p.valueNames && i < p.numValueNames; ++i)
     if (!p.valueNames[i] || !p.valueNames[i][0]) return "an empty step name";
+  // 0 to 4 for four choices: they sit at 0, 1.33, 2.67 and 4, and a DSP that
+  // rounds the value to an index reads past its fourth.
+  if (p.valueNames && p.stepCount > 1 && !stepsAreIntegers(p) && std::floor(p.minValue) == p.minValue &&
+      p.maxValue - p.minValue == (float) p.stepCount)
+    return "one named step too few for its range: N choices from 0 end at N - 1";
   return nullptr;
 }
 

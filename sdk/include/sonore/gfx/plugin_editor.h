@@ -158,7 +158,8 @@ public:
   /**
    * [main-thread] Bind `slider` to parameter `index`, described by `info`.
    *
-   * Gives the slider the parameter's default, disables it for a read-only
+   * Gives the slider the parameter's default, and its label for a screen
+   * reader unless it has a name already; disables it for a read-only
    * parameter, takes over its onDragStart, onDragEnd and onValueChange, and
    * syncs it to the host's value. `slider` and `info` are kept by reference and
    * must outlive this; `host` is copied.
@@ -167,6 +168,7 @@ public:
       : slider_(slider), info_(info), index_(index), host_(std::move(host)) {
     detail::bindToParameter(slider_, host_, index_);
     slider_.setDefaultValue((float) toNormalisedValue(info_, info_.defaultValue));
+    if (slider_.accessibleName().empty()) slider_.setAccessibleName(info_.label);
 
     // A read-only parameter is SHOWN here and never set: the slider is
     // disabled, and nothing below reaches the host for it (see uiMayWrite).
@@ -187,8 +189,9 @@ public:
     slider_.onValueChange = [this](float normalised) {
       if (!info_.readOnly && host_.setParameter)
         host_.setParameter(index_, (float) toPlainValue(info_, normalised));
-      if (onDisplayChanged) onDisplayChanged(displayText());
+      showValue();
     };
+    slider_.setAccessibleValueText(displayText());
     sync();
   }
 
@@ -205,9 +208,9 @@ public:
   void sync() {
     detail::showIndication(slider_, host_, index_);
     if (!host_.getParameter) return;
-    const float plain = host_.getParameter(index_);
-    slider_.setValue((float) toNormalisedValue(info_, plain), /*notify=*/false);
-    if (onDisplayChanged) onDisplayChanged(displayText());
+    const float before = slider_.value();
+    slider_.setValue((float) toNormalisedValue(info_, host_.getParameter(index_)), /*notify=*/false);
+    if (onDisplayChanged || slider_.value() != before) showValue();
   }
 
   /** The same text the host's generic panel shows, from the same function.
@@ -243,7 +246,7 @@ public:
     // notifying, or it would set the parameter a second time from the value it
     // was just given.
     slider_.setValue((float) toNormalisedValue(info_, plain), /*notify=*/false);
-    if (onDisplayChanged) onDisplayChanged(displayText());
+    showValue();
     return true;
   }
 
@@ -252,6 +255,14 @@ public:
   std::function<void(const std::string&)> onDisplayChanged;
 
 private:
+  /** The value as text, to a screen reader and to whoever listens. A reader
+   *  was told the knob's own 0..1: 1 kHz was "5%". */
+  void showValue() {
+    const std::string text = displayText();
+    slider_.setAccessibleValueText(text);
+    if (onDisplayChanged) onDisplayChanged(text);
+  }
+
   Slider& slider_;
   const ParamInfo& info_;
   bool open_ = false;
@@ -336,8 +347,9 @@ private:
 class ComboAttachment {
 public:
   /** [main-thread] Bind `box` to the stepped parameter `index`: its items become
-   *  the value names (a step's number where a name is missing), it is disabled
-   *  for a read-only parameter and synced now. Each choice is one complete
+   *  the value names (the step's value, as the host shows it, where there is no
+   *  name), a screen reader is given the parameter's label unless the box has a
+   *  name already, it is disabled for a read-only parameter and synced now. Each choice is one complete
    *  edit. `box` and `info` must outlive this. */
   ComboAttachment(ComboBox& box, const ParamInfo& info, int index, EditorHost host)
       : box_(box), info_(info), index_(index), host_(std::move(host)) {
@@ -348,8 +360,15 @@ public:
       // against stepCount instead reads past the end of any table with fewer
       // entries than the control has steps.
       if (info_.valueNames && i < info_.numValueNames) items.push_back(info_.valueNames[i]);
-      else items.push_back(std::to_string(i));
+      else {
+        // The value and not its place in the list: a control from 2 to 8 in
+        // four steps read 0, 1, 2, 3 beside a host that said 2, 4, 6, 8.
+        char text[64];
+        formatParamValue(info_, stepValueOf(info_, i), text, sizeof(text));
+        items.push_back(text);
+      }
     }
+    if (box_.accessibleName().empty()) box_.setAccessibleName(info_.label);
     box_.setItems(std::move(items));
     box_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
     box_.onChange = [this](int selected) {

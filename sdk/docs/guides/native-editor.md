@@ -267,4 +267,5 @@ An editor with an undo history can make each load one undo step through
 The showcase example (`sdk/examples/showcase/`) is a larger editor: menus, a
 code editor, an SVG logo, a colour selector and the APVTS attachments.
 `sdk/tests/showcase_test.cpp` drives it with no window at all: an editor is a
-widget, and it renders into a bitmap.
+widget, and it renders into a bitmap. The font comes from the window, so a test
+without one sets its own (`setFont()`) before it draws, or there is no text.

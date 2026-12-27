@@ -28,6 +28,13 @@ value again through `sonore::parseParamValue`. The wrappers and the native
 editor both use them, and a web page's `sonore.format` follows the same rule,
 so the host's readout, the knob and the page never disagree.
 
+**Do not add a bypass of your own.** An effect has one in every format already:
+it is the host's own bypass button, it fades instead of clicking, it keeps the
+plugin's latency, and it is saved with the session. A parameter called "Bypass"
+beside it is a second one in the host's list. Add a control like it only when it
+means something else, such as leaving one stage out, and name it after that. An
+instrument has none; hosts switch a track off themselves.
+
 ## Automation inside a block
 
 By default a host's parameter changes take effect once per block, each at the
@@ -62,7 +69,9 @@ A host only knows a session changed when the host changed something itself. A
 plugin that changes its own state where the wrapper cannot see it (a file
 opened from its native editor, a choice the DSP makes by itself) must say so,
 or the DAW closes without offering to save. It does that by declaring
-`consumeStateDirty()`, which returns true once per change. A file a web page
+`consumeStateDirty()`, which returns true once per change. It is asked on the
+audio thread, after each block, so a change made on another thread goes through
+an atomic, as below. A file a web page
 picks with `sonore.chooseFile` already marks the session in CLAP and VST3; the
 example declares the hook anyway, which costs nothing.
 
@@ -224,7 +233,7 @@ sonore::AudioProcessorValueTreeState::ParameterLayout createLayout() {
                                             RangedAudioParameter::Attributes().withLabel("Hz")),
       std::make_unique<AudioParameterChoice>(
           "mode", "Mode", std::vector<std::string>{"Lowpass", "Bandpass", "Highpass"}, 0),
-      std::make_unique<AudioParameterBool>("bypass", "Bypass", false));
+      std::make_unique<AudioParameterBool>("invert", "Invert", false));
 }
 
 int main() {

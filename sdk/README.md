@@ -631,7 +631,7 @@ built this way exports every format's -- the `.clap` also answers
 | --- | --- | --- |
 | CLAP | MIT headers | proven on Windows + Linux |
 | VST3 | Steinberg **C ABI** header, BSD-3 | proven on Windows + Linux |
-| AU | Apple frameworks | proven on macOS CI: `auval` passes six of the eight example AUs (not yet run on the sampler and reverb), zero warnings |
+| AU | Apple frameworks | proven on macOS CI: `auval` passes six of the nine example AUs (not yet run on the sampler, the reverb and the showcase), zero warnings |
 | LV2 | ISC headers | proven on Windows + Linux |
 | AAX | Avid's AAX SDK, the developer's own copy, **not vendored** | AAX Native, mono and stereo: every example builds on Windows against SDK 2.8 to 2.10, see below |
 

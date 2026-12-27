@@ -5273,6 +5273,10 @@ static void testDescriptorContract() {
     refused(p, "a NaN range"); }
   { sonore::ParamInfo p = good[0]; p.valueNames = kModes; p.numValueNames = 3;
     refused(p, "names on a continuous control"); }
+  { sonore::ParamInfo p = good[1]; p.maxValue = 3.0f; p.defaultValue = 0.0f;
+    refused(p, "three named choices on a range of 0 to 3, which is four"); }
+  { sonore::ParamInfo p = good[1]; p.maxValue = 1.0f; p.defaultValue = 0.5f;
+    check(sonore::paramInfoProblem(p) == nullptr, "names at 0, 0.5 and 1 are where somebody put them"); }
   {
     sonore::ParamInfo dup[2] = {good[0], good[2]};
     dup[1].id = "drive";
@@ -19732,6 +19736,33 @@ static void testGfxParameterBinding() {
   values[2] = 1.0f;
   comboAttach.sync();
   check(combo.selectedText() == "Highpass", "and a host change is reflected back");
+
+  // Steps without names are listed as the host prints them, and both controls
+  // tell a screen reader what they are. The list counted 0, 1, 2, 3, and a
+  // knob at 1 kHz was announced as "5%" of nothing in particular.
+  {
+    const sonore::ParamInfo voices{"voices", "Voices", "", 2.0f, 8.0f, 4.0f, 4};
+    EditorHost quiet;
+    quiet.getParameter = [](int) { return 4.0f; };
+    ComboBox plain;
+    ComboAttachment plainAttach(plain, voices, 0, quiet);
+    check(plain.items() == std::vector<std::string>({"2", "4", "6", "8"}) && plain.selectedText() == "4",
+          "steps without names are listed by their values");
+    check(plain.accessibleInfo().name == "Voices", "...in a list a reader calls by its label");
+
+    float heard = 1000.0f;
+    quiet.getParameter = [&](int) { return heard; };
+    Slider said(Slider::Style::Rotary), mine(Slider::Style::Rotary);
+    mine.setAccessibleName("Brightness");
+    SliderAttachment saidAttach(said, kParams[0], 0, quiet), mineAttach(mine, kParams[0], 0, quiet);
+    check(said.accessibleInfo().name == kParams[0].label && said.accessibleInfo().value == attach.displayText(),
+          ("a bound knob tells a reader its label and its value: " + said.accessibleInfo().value).c_str());
+    heard = 200.0f;
+    saidAttach.sync();
+    check(said.accessibleInfo().value == saidAttach.displayText() && saidAttach.displayText() != attach.displayText(),
+          ("...and the next one: " + said.accessibleInfo().value).c_str());
+    check(mine.accessibleInfo().name == "Brightness", "a name the plugin gave it stays");
+  }
 }
 
 static void testGfxGenericEditor() {
@@ -35079,6 +35110,60 @@ static void testStereoDelay() {
     double err = 0.0;
     for (int i = n - 4800; i < n; ++i) err = std::max(err, (double) std::fabs(out[(size_t) i] - in[(size_t) (i - 9600)]));
     check(err < 1e-3, "...and lands on the new time exactly");
+  }
+
+  // ── The feedback turned while it repeats ──
+  //
+  // It was the one setting that stepped: 0.1 to 0.9 in one sample is a step in
+  // every repeat from there on.
+  {
+    Delay::Parameters p = wetOnly;
+    p.feedback = 0.1f;
+    configure(p, Delay::TimeChange::Crossfade);
+    const int n = 48000;
+    const std::vector<float> in = r2Sine(150.0, 0.3, n, sr);
+    std::vector<float> out((size_t) n);
+    for (int i = 0; i < n; ++i) {
+      if (i == 24037) { p.feedback = 0.9f; g_r2Delay.setParameters(p); }
+      float a = in[(size_t) i], b = a;
+      g_r2Delay.process(a, b);
+      out[(size_t) i] = a;
+    }
+    // At the crest of the wave, and one delay later in what is heard.
+    const double step = r2MaxStep(r2Slice(out, 28000, 2000)), natural = r2MaxStep(r2Slice(out, 44000, 3000));
+    char line[160];
+    std::snprintf(line, sizeof(line), "feedback turned from 0.1 to 0.9 does not step the repeats (x%.2f the tone's own step)",
+                  step / natural);
+    check(step < 1.2 * natural, line);
+  }
+
+  // ── Parameters and the tempo, both in every block ──
+  //
+  // setParameters() sets the time too. Followed by syncTo(), as a DSP with a
+  // sync switch does it, each block asked for two times, and the delay
+  // crossfaded between them for as long as it ran: one click came back twice.
+  {
+    Delay::Parameters p = wetOnly;
+    p.timeMs = 375.0f;
+    configure(p, Delay::TimeChange::Crossfade);
+    sonore::TransportInfo t;
+    t.tempo = 120.0;
+    std::vector<float> out(48000);
+    for (int i = 0; i < 48000 * 2; ++i) {
+      if (i % 256 == 0) {
+        g_r2Delay.setParameters(p);
+        g_r2Delay.syncTo(t, 8);
+      }
+      float a = i == 48000 ? 1.0f : 0.0f, b = a;
+      g_r2Delay.process(a, b);
+      if (i >= 48000) out[(size_t) (i - 48000)] = a;
+    }
+    double other = 0.0;
+    for (int i = 0; i < 48000; ++i) if (i != 12000) other = std::max(other, (double) std::fabs(out[(size_t) i]));
+    char line[200];
+    std::snprintf(line, sizeof(line), "set and synced in every block, one click has one echo, an eighth later (%.3f, and %.3f elsewhere)",
+                  out[12000], other);
+    check(std::fabs(out[12000] - 1.0f) < 1e-3f && other < 1e-3 && std::fabs(g_r2Delay.parameters().timeMs - 250.0f) < 1e-3f, line);
   }
 
   // ── The mode switched while the head is moving ──

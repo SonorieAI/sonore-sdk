@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 299 headers, 880 public types.
+not have. 299 headers, 879 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -420,7 +420,7 @@ the CLAP format wrapper
 
 `sdk/include/sonore/clap_wrapper.h`
 
-TakesMidi, TakesSidechain, TakesContext, TakesDouble, TakesDoubleCtx, DemoClock, WantsTransport, WantsHostInfo, WantsTrackInfo, WantsFile, StateHeader, HasNoteNames, HasVoiceCapacity, HasVoiceCount, HasActiveVoices, HasPitchBendRange, HasOldPitchBendRange, HasStateBag, SharedParam, SharedFlag, BypassState, Instance, HasLatency, HasGainReduction, HasStateDirty, HasTail, SliceEventsIn, SliceEventsOut, PresetProvider
+TakesMidi, TakesSidechain, TakesContext, TakesDouble, TakesDoubleCtx, DemoClock, WantsTransport, WantsHostInfo, WantsTrackInfo, WantsFile, StateHeader, HasNoteNames, HasVoiceCapacity, HasVoiceCount, HasPitchBendRange, HasOldPitchBendRange, HasStateBag, SharedParam, SharedFlag, BypassState, Instance, HasLatency, HasGainReduction, HasStateDirty, HasTail, SliceEventsIn, SliceEventsOut, PresetProvider
 
 ### clipper.h
 

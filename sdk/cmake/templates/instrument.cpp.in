@@ -92,9 +92,8 @@ struct SonoreDsp {
     }
   }
 
-  // A host's voice meter.
+  // How many voices there are, for a host that shows it.
   int voiceCapacity() const { return voices.kNumVoices; }
-  int activeVoices() const { return voices.activeVoices(); }
 };
 
 #include <sonore/plugin.h>

@@ -298,7 +298,7 @@ int main() {
   for (int k = 0; k < 24; ++k) {
     clap_event_note_t e{};
     e.header.size = sizeof(e);
-    e.header.type = (k % 2 == 0) ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
+    e.header.type = (uint16_t) ((k % 2 == 0) ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF);
     e.header.time = 0;
     e.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
     e.port_index = 0;

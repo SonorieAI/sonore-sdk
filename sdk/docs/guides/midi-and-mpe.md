@@ -21,7 +21,10 @@ void process(sonore::AudioBlock<float>& io, const float* p, sonore::MidiBuffer& 
 
 To have everything at once (MIDI in and out, per-note expression, aux outputs,
 the sidechain), use the `sonore::ProcessContext` form instead:
-`void process(sonore::ProcessContext& ctx, const float* p)`.
+`void process(sonore::ProcessContext& ctx, const float* p)`. The host is offered
+a sidechain input when the DSP also declares the form that names one,
+`void process(sonore::AudioBlock<float>& io, sonore::AudioBlock<float>& sidechain, const float* p)`;
+with the `ProcessContext` form there, that one is never called.
 
 Each event in a `sonore::MidiBuffer` carries its frame within the block
 (`samplePosition`). Apply it at that frame rather than at the block's start:
@@ -123,13 +126,17 @@ struct Voice {
   sonore::ModMatrix<kNumSources, kNumDestinations> mod;
   const sonore::ModRouting<4>* routing = nullptr; // the patch's, shared by every voice
   float cutoffOctaves = 0.0f, pitchSemitones = 0.0f;
+  static constexpr int kEvery = 16; // samples from one modulate() to the next
 
+  void prepare(double sampleRate) {
+    lfo.setSampleRate((float) sampleRate / kEvery); // the rate next() is called at
+  }
   void noteOn(int, float velocity) {
     mod.reset();
     mod.setSource(kVelocity, velocity);
     lfo.retrigger(); // each note's LFO from the top of its cycle
   }
-  // Every few samples: the control rate a filter's coefficients can afford.
+  // Every kEvery samples: the control rate a filter's coefficients can afford.
   void modulate() {
     mod.setSource(kLfo, lfo.next());
     mod.process(*routing);

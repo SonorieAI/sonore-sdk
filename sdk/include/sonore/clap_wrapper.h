@@ -641,16 +641,6 @@ template <typename T>
 struct HasVoiceCount<T, std::void_t<decltype(std::declval<const T&>().voiceCount())>>
     : std::true_type {};
 
-/** …and how many are sounding right now. Detected, and NOT what CLAP's
- *  voice_count asks for -- that is the voices the patch can use, never the
- *  ones in use (see fillVoiceInfo) -- so no format reports it. */
-template <typename T, typename = void>
-struct HasActiveVoices : std::false_type {};
-/** The match for HasActiveVoices: T declares `activeVoices() const`. */
-template <typename T>
-struct HasActiveVoices<T, std::void_t<decltype(std::declval<const T&>().activeVoices())>>
-    : std::true_type {};
-
 /** Does the DSP have a pitch-bend range of its own -- a "bend range" control
  *  -- for MIDI that is not MPE? Optional:
  *  `float pitchBendRange(const float* params) const`, in semitones, given the
@@ -3745,6 +3735,39 @@ template <typename T, typename = void>
 struct AnyNoteName : std::false_type {};
 template <typename T>
 struct AnyNoteName<T, std::void_t<decltype(std::declval<T&>().noteName(0))>> : std::true_type {};
+template <typename T, typename = void>
+struct AnyLoadState : std::false_type {};
+template <typename T>
+struct AnyLoadState<T, std::void_t<decltype(std::declval<T&>().loadState(std::declval<StateBag&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyTransport : std::false_type {};
+template <typename T>
+struct AnyTransport<T, std::void_t<decltype(std::declval<T&>().setTransport(std::declval<TransportInfo&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyHostInfo : std::false_type {};
+template <typename T>
+struct AnyHostInfo<T, std::void_t<decltype(std::declval<T&>().setHostInfo(std::declval<HostInfo&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyTrackInfo : std::false_type {};
+template <typename T>
+struct AnyTrackInfo<T, std::void_t<decltype(std::declval<T&>().setTrackInfo(std::declval<TrackInfo&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyPitchBendRange : std::false_type {};
+template <typename T>
+struct AnyPitchBendRange<T, std::void_t<decltype(std::declval<T&>().pitchBendRange((float*) nullptr))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyVoiceCapacity : std::false_type {};
+template <typename T>
+struct AnyVoiceCapacity<T, std::void_t<decltype(std::declval<T&>().voiceCapacity())>> : std::true_type {};
+template <typename T, typename = void>
+struct AnyVoiceCount : std::false_type {};
+template <typename T>
+struct AnyVoiceCount<T, std::void_t<decltype(std::declval<T&>().voiceCount())>> : std::true_type {};
 } // namespace hookdetail
 static_assert(HasLatency<SonoreDsp>::value || !hookdetail::AnyLatency<SonoreDsp>::value,
               "SonoreDsp::latencySamples() must be const -- `int latencySamples() const` -- or no "
@@ -3764,6 +3787,25 @@ static_assert(HasReadout<SonoreDsp>::value || !hookdetail::AnyReadout<SonoreDsp>
 static_assert(HasNoteNames<SonoreDsp>::value || !hookdetail::AnyNoteName<SonoreDsp>::value,
               "SonoreDsp::noteName() must be `std::string noteName(int key) const`, or no wrapper "
               "sees it and the host's piano roll shows no names");
+static_assert(HasStateBag<SonoreDsp>::value || !hookdetail::AnyLoadState<SonoreDsp>::value,
+              "SonoreDsp::loadState() needs its other half -- `void saveState(sonore::StateBag&) const` "
+              "-- or nothing is saved and it is never called");
+static_assert(WantsTransport<SonoreDsp>::value || !hookdetail::AnyTransport<SonoreDsp>::value,
+              "SonoreDsp::setTransport() must take a const reference -- `void setTransport(const "
+              "sonore::TransportInfo&)` -- or no wrapper sees it and the tempo never arrives");
+static_assert(WantsHostInfo<SonoreDsp>::value || !hookdetail::AnyHostInfo<SonoreDsp>::value,
+              "SonoreDsp::setHostInfo() must take a const reference -- `void setHostInfo(const "
+              "sonore::HostInfo&)` -- or no wrapper sees it");
+static_assert(WantsTrackInfo<SonoreDsp>::value || !hookdetail::AnyTrackInfo<SonoreDsp>::value,
+              "SonoreDsp::setTrackInfo() must take a const reference -- `void setTrackInfo(const "
+              "sonore::TrackInfo&)` -- or no wrapper sees it");
+static_assert(HasPitchBendRange<SonoreDsp>::value || !hookdetail::AnyPitchBendRange<SonoreDsp>::value,
+              "SonoreDsp::pitchBendRange() must be `float pitchBendRange(const float* params) const`, "
+              "or no wrapper sees it and the wheel bends by 2 semitones");
+static_assert(HasVoiceCapacity<SonoreDsp>::value || !hookdetail::AnyVoiceCapacity<SonoreDsp>::value,
+              "SonoreDsp::voiceCapacity() must be const, or no wrapper sees it");
+static_assert(HasVoiceCount<SonoreDsp>::value || !hookdetail::AnyVoiceCount<SonoreDsp>::value,
+              "SonoreDsp::voiceCount() must be const, or no wrapper sees it");
 
 template <typename T>
 inline uint32_t dspTail(const T& dsp) {
@@ -5894,7 +5936,22 @@ template <typename T>
 struct HasOwnEditor<T, std::void_t<decltype(std::unique_ptr<gfx::AudioProcessorEditor>(
                            std::declval<T&>().createEditor(std::declval<const gfx::EditorHost&>())))>>
     : std::true_type {};
+/** One declared with other arguments, or returning something else. */
+template <typename T, typename = void>
+struct AnyEditor : std::false_type {};
+template <typename T>
+struct AnyEditor<T, std::void_t<decltype(std::declval<T&>().createEditor(std::declval<gfx::EditorHost&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyEditorAlone : std::false_type {};
+template <typename T>
+struct AnyEditorAlone<T, std::void_t<decltype(std::declval<T&>().createEditor())>> : std::true_type {};
 } // namespace editordetail
+static_assert(editordetail::HasOwnEditor<SonoreDsp>::value ||
+                  !(editordetail::AnyEditor<SonoreDsp>::value || editordetail::AnyEditorAlone<SonoreDsp>::value),
+              "SonoreDsp::createEditor() must be `std::unique_ptr<sonore::gfx::AudioProcessorEditor> "
+              "createEditor(const sonore::gfx::EditorHost&)`, or no wrapper sees it and the generic "
+              "editor opens instead");
 
 /**
  * [main-thread] The DSP's own editor, as what the native editor builds its
@@ -6460,7 +6517,12 @@ inline const char* pluginDescriptorProblem(int* badParam = nullptr) {
     if (badParam) *badParam = -1;
     return "a numParams that is not SONORE_NUM_PARAMS, the size of every parameter array in the wrappers";
   }
-  return descriptorProblem(kDesc, badParam);
+  if (const char* why = descriptorProblem(kDesc, badParam)) return why;
+  // Here, because plugin.h only knows that there is such a thing as a Preset.
+  for (int i = 0; i < kDesc.numPresets; ++i)
+    if (!kDesc.presets[i].values || kDesc.presets[i].numValues != kDesc.numParams)
+      return "a factory preset without one value for each parameter, which does nothing when it is chosen";
+  return nullptr;
 }
 
 /** A debug build will not load with a malformed descriptor, and says why on

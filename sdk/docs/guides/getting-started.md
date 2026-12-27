@@ -19,6 +19,11 @@ git clone https://github.com/SonorieAI/sonore-sdk
 cd sonore-sdk
 ```
 
+On Windows the first configure downloads Microsoft's WebView2 SDK, which web page
+editors are built with, from nuget.org. `-DSONORE_WEBVIEW2_DIR=<folder>` keeps it
+in a folder of yours, where later builds find it without a connection, and
+`-DSONORE_GUI=OFF` leaves web pages and the download out.
+
 ## 1. Generate a project
 
 ```
