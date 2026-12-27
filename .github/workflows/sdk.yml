@@ -125,7 +125,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: macos-14
+            os: macos-15
           - name: Linux
             os: ubuntu-24.04
           - name: Windows
@@ -426,7 +426,7 @@ jobs:
   # would see.
   ios:
     name: iOS (simulator)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
