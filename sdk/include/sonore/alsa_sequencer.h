@@ -5,7 +5,7 @@
 // opens no device, so the list can be asked for every couple of seconds.
 #pragma once
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(__linux__) // Android too, whose MIDI output is this file's with no libasound to find
 
 #include <cstdio>
 #include <cstring>

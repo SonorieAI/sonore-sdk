@@ -620,7 +620,11 @@ public:
       release();
       return false;
     }
+#if defined(__ANDROID__)
+    api_.setClientName(handle_, ::getprogname());
+#else
     api_.setClientName(handle_, program_invocation_short_name);
+#endif
     port_ = api_.createPort(handle_, "MIDI out", (1u << 0) | (1u << 5) /* READ | SUBS_READ */,
                             (1u << 1) | (1u << 20) /* MIDI_GENERIC | APPLICATION */);
     bool ok = port_ >= 0 && api_.newEncoder(kLongest, &encoder_) >= 0 && encoder_;
