@@ -92,7 +92,8 @@ header; `verify:sdk` runs it when clang-cl is not installed. Its first run found
 a nested `Options` default argument that would have broken every Linux and
 macOS build.
 
-A pull request is expected to be green on `verify:sdk`. If a leg of it cannot
+A pull request goes to `develop`, where work lands; `main` is the newest release and changes only
+with one. It is expected to be green on `verify:sdk`. If a leg of it cannot
 run on your machine (no WSL, no emscripten, no validators), say so in the PR:
 those legs skip loudly rather than pretending to pass, and CI runs all three
 platforms anyway.
@@ -111,28 +112,31 @@ the same pull request.
 
 ## Making a release
 
-`main` is where work lands, and its version ends in `-dev`. A release is a tag, `v1.2.3`, and is
+`develop` is where work lands, and its version ends in `-dev`. `main` is the newest release and
+nothing else, so whoever downloads the repository gets one. A release is a tag, `v1.2.3`, and is
 never moved: a mistake in one is fixed by the next. `scripts/release.mjs` writes the version in
 every place that has it, so nobody edits those by hand.
 
 1. **The changelog.** Read "Unreleased" as a user would. A minor or a major needs a `### Highlights`
    at its top, which becomes the release page.
 2. **A candidate**, for a minor or a major: `npm run release:set -- 1.2.0-rc.1`, a pull request, then
-   on `main` `git tag -s v1.2.0-rc.1` and push the tag. Afterwards `npm run release:set -- 1.2.0-dev`.
+   on `develop` `git tag -s v1.2.0-rc.1` and push the tag. Afterwards `npm run release:set -- 1.2.0-dev`.
    Load the plugins CI built into real DAWs, and repeat with `rc.2` until nothing is found.
 3. **The release**: `npm run release:set -- 1.2.0`, which closes "Unreleased" under the number and
-   today's date; a pull request, then the tag, `v1.2.0`.
+   today's date, in a pull request to `develop`. Then a pull request from `develop` to `main`,
+   merged with a merge commit and not squashed, and the tag, `v1.2.0`, on `main`.
 4. `.github/workflows/release.yml` runs on the tag. It refuses one that does not match the version
-   or is not on `main` or a `release/` branch, runs the whole of CI on it, and drafts the GitHub
+   or is not on `main` or a `release/` branch (a candidate may be on `develop`), runs the whole of CI on it, and drafts the GitHub
    release: the notes, the source and the API reference of that version, and their checksums.
 5. **Read the draft and publish it.** Nothing is public until somebody does.
 6. **The docs site** gets the version: `npm run sdk -- <checkout of the tag>` in its repository. The
    version before it stays at its own address.
-7. **Reopen `main`**: `npm run release:set -- 1.3.0-dev`, before anything else is merged.
+7. **Reopen `develop`**: `npm run release:set -- 1.3.0-dev`, before anything else is merged.
 
-A fix for a release `main` has moved on from goes on `main` first, then onto `release/1.2`, a branch
-made from the `v1.2.0` tag when it is first needed, and is released from there as 1.2.1. Its
-changelog section is then copied to `main`.
+A fix for a release goes on `develop` first, then onto `release/1.2`, a branch made from the
+`v1.2.0` tag when it is first needed, where it becomes 1.2.1. While 1.2 is the newest release,
+`release/1.2` is merged into `main` and tagged there; an older one is tagged on its own branch.
+Its changelog section is then copied to `develop`.
 
 ## House style
 

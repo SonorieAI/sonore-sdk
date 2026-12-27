@@ -11,17 +11,18 @@ The promises are written down once, in the SDK's [README](../../README.md),
 section *Versions and compatibility*. What has changed, and which changes can
 affect an existing plugin's sound or a saved session, is in `sdk/CHANGELOG.md`.
 
-## Releases and `main`
+## Releases, `main` and `develop`
 
 A release is a tag in the repository, `v1.0.0`, with its notes on the
 [releases page](https://github.com/SonorieAI/sonore-sdk/releases). A published
-tag never changes. Build a product against one.
+tag never changes. Build a product against one. `main` is always the newest
+release, and new work lands on `develop`.
 
 | You have | It calls itself | What it is for |
 | --- | --- | --- |
 | a tag such as `v1.2.0` | `1.2.0` | shipping |
 | a tag such as `v1.3.0-rc.1` | `1.3.0-rc.1` | trying the next release, and saying what is wrong with it |
-| `main` | `1.3.0-dev` | working on the SDK, or needing today's fix |
+| `develop` | `1.3.0-dev` | working on the SDK, or needing today's fix |
 
 What moves in the number says what to expect from an update:
 
@@ -31,7 +32,7 @@ What moves in the number says what to expect from an update:
 | 1.2.1 | 1.3.0 | additions; your code still builds |
 | 1.3.0 | 2.0.0 | what was deprecated is gone |
 
-To have CMake fetch a release, name its tag (before 1.0.0 is out, `main`):
+To have CMake fetch a release, name its tag (before 1.0.0 is out, `develop`):
 
 ```cmake
 include(FetchContent)
@@ -52,8 +53,8 @@ affect an existing plugin" in every section of the changelog in between.
 
 The documentation at [sonore.dev/docs](https://sonore.dev/docs/) is the newest
 release's. Each minor version keeps its own at an address of its own, such as
-`sonore.dev/docs/1.2/`, and `sonore.dev/docs/next/` is `main`'s; the version in
-the page's header switches between them. Each release also carries its API
+`sonore.dev/docs/1.2/`, and `sonore.dev/docs/next/` is `develop`'s; the version
+in the page's header switches between them. Each release also carries its API
 reference as a download, to read offline.
 
 ## In code

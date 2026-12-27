@@ -15,9 +15,9 @@
 //
 // Three kinds of version:
 //
-//   1.1.0-dev     what `main` says between releases. Without it a copy of main
-//                 and the release before it called themselves the same thing,
-//                 and a bug report could not say which one it was about.
+//   1.1.0-dev     what `develop` says between releases. Without it a copy of
+//                 develop and the release before it called themselves the same
+//                 thing, and a bug report could not say which one it was about.
 //   1.1.0-rc.1    a release to try (alpha.N, beta.N, rc.N). Its notes are what
 //                 is under "Unreleased", which stays open.
 //   1.1.0         a release. `set` closes "Unreleased" under the number and the
@@ -181,7 +181,7 @@ export function moved(files, to, date) {
   const before = problems(files);
   if (before.length) throw new Error(`fix this first:\n  ${before.join("\n  ")}`);
   const now = parseVersion(versionIn(files));
-  // After 1.1.0-rc.1 main goes back to 1.1.0-dev, which is the one step back there is.
+  // After 1.1.0-rc.1 develop goes back to 1.1.0-dev, which is the one step back there is.
   const reopened = v.pre === "dev" && now.pre && single(v) === single(now) && now.pre !== "dev";
   if (compareVersions(v, now) <= 0 && !reopened) throw new Error(`${to} does not come after ${now.text}`);
   const out = withVersion(files, v);

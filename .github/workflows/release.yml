@@ -28,12 +28,16 @@ jobs:
           node-version: 22
       - run: node --test scripts/release-test.mjs
       - run: node scripts/release.mjs check --tag "$GITHUB_REF_NAME"
-      - name: It is on main or a release branch
+      # main is the newest release, so that is where one is tagged. A candidate
+      # (v1.2.0-rc.1) is tagged on develop: main does not have it yet.
+      - name: It is on a branch releases are made from
         run: |
+          branches='main|release/.+'
+          case "$GITHUB_REF_NAME" in *-*) branches="$branches|develop" ;; esac
           on=$(git branch -r --contains "$GITHUB_SHA" --format='%(refname:short)' \
-               | grep -E '^origin/(main|release/.+)$' || true)
+               | grep -E "^origin/($branches)$" || true)
           if [ -z "$on" ]; then
-            echo "$GITHUB_REF_NAME is on neither main nor a release/ branch"; exit 1
+            echo "$GITHUB_REF_NAME is on none of: $branches"; exit 1
           fi
           echo "$GITHUB_REF_NAME is on: $on"
 

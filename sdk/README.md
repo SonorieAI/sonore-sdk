@@ -891,8 +891,8 @@ any parity claim, including one made in this file.
 
 The SDK follows [Semantic Versioning](https://semver.org) from 1.0.0, and the
 version a build has is `SONORE_SDK_VERSION` (`version.h`). A release is a tag,
-such as `v1.0.0`; `main` is on the way to the next one, and its version ends in
-`-dev`. [Versions and compatibility](docs/guides/versions.md) says how to get
+such as `v1.0.0`; `main` is the newest one. `develop` is on the way to the next,
+and its version ends in `-dev`. [Versions and compatibility](docs/guides/versions.md) says how to get
 one and where its documentation is. What a number promises:
 
 - **Within 1.x, code that built keeps building.** The public API -- what is

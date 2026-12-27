@@ -52,8 +52,8 @@ reaching a host process**:
 | --- | --- |
 | The newest release | yes, as its next patch (1.2.0, then 1.2.1) |
 | Anything older, and pre-releases | no: update |
-| `main` | yes, first |
+| `develop` | yes, first |
 
-There is no release yet: until 1.0.0 is out, fixes land on `main`, and
+There is no release yet: until 1.0.0 is out, fixes land on `develop`, and
 `<sonore/version.h>` says `1.0.0-dev`. The SDK is header-only, so a fix reaches
 your users when you rebuild your plugin with it.
