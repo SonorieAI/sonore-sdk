@@ -1,12 +1,21 @@
 # Changelog
 
-## Unreleased
-
 From 1.0.0 the SDK follows Semantic Versioning; README's "Versions and
 compatibility" says what that promises, and `SONORE_DEPRECATED` marks what a
-later major will remove.
+later major will remove. Each release has a section here, newest first, and
+"Unreleased" is what `main` has that no release has yet. Short hashes point at
+the commit that made each change.
 
-Everything since the last release, newest work included. Short hashes point at the commit that made each change.
+## Unreleased
+
+### Highlights
+
+- One C++17 source file builds a CLAP, a VST3, an Audio Unit (v2 and v3), an LV2, an AAX with Avid's SDK, a standalone application and a browser build, on Windows, macOS, Linux, iOS and Android.
+- A native editor drawn by the SDK, with accessibility, input methods, and OpenGL or Metal over any component, or a web page as the plugin's face through the `window.sonore` bridge.
+- The DSP toolkit: filters, dynamics, reverbs, convolution, oversampling, spectral processing, circuit models and a synthesiser engine with MPE and per-note modulation.
+- A host for CLAP, VST3, LV2, LADSPA and Audio Unit plugins, with a graph that compensates latency, saves with a session and is rewired while it plays.
+- WAV, AIFF, CAF, Wave64, FLAC, MP3 and Ogg Vorbis files, presets with their samples, and sessions that keep opening in later versions.
+- What a release promises is written down and checked: Semantic Versioning, a version that says when it is not a release, and documentation for each version.
 
 ### Changes that can affect an existing plugin
 
@@ -237,6 +246,7 @@ Numerics
 
 ### New
 
+- `SONORE_SDK_VERSION_PRERELEASE` in `version.h`: `"dev"` in a copy of `main`, `"rc.1"` and the like in a release to try, empty in a release. `SONORE_SDK_VERSION_STRING` carries it (`1.0.0-dev`), so a preset, a log or a bug report says which one it was. The numbers and `SONORE_SDK_VERSION` are as they were.
 - A host can find what is installed: `host::installedPluginFiles()` lists the machine's CLAP, VST3, LV2, AU and LADSPA files, or one format's, from `host::standardPluginFolders()`, the folders each specification names, `CLAP_PATH`, `LV2_PATH` and `LADSPA_PATH` included. `host::pluginFilesBelow()` looks in the folders inside a folder, where many makers install; `pluginFilesIn()` and `scanDirectory()` still look in the one.
 - An editor can send its plugin any channel message, not only a key pressed and let go: a pitch or modulation wheel, a pedal, or MPE. `EditorHost::sendMidi` for a native editor (`mpeKeyboard.onMpeMessage = host.sendMidi` plays the SDK's MPE keyboard, which had nobody to play), `sonore.midi(status, data1, data2)` for a page. In every format; a page that is closed or hidden has the notes it started that way ended, as `noteOn`'s are.
 - Linux: the standalone app plays from the MIDI keyboards that are plugged in, and to the synths. With nothing chosen it listens to every keyboard at once, one plugged in later among them, as on a Mac; the picker, `--midi-input` and `--midi-out` list each by name. Only a virtual port was there, silent until somebody connected the two from a terminal. That port is still first in both lists. It is the program's own in ALSA's sequencer now (`alsa_sequencer.h`), so `aconnect` and patchbays show it by the program's name, where they said "Virtual RawMIDI".

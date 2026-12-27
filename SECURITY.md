@@ -48,7 +48,12 @@ reaching a host process**:
 
 ## Supported versions
 
-The SDK is header-only and has no tagged release yet (`<sonore/version.h>`
-says 1.0.0, the version the first one will carry): fixes land on `main`, and
-there are no backported release branches. Pin a commit if you need
-reproducibility.
+| Version | Gets security fixes |
+| --- | --- |
+| The newest release | yes, as its next patch (1.2.0, then 1.2.1) |
+| Anything older, and pre-releases | no: update |
+| `main` | yes, first |
+
+There is no release yet: until 1.0.0 is out, fixes land on `main`, and
+`<sonore/version.h>` says `1.0.0-dev`. The SDK is header-only, so a fix reaches
+your users when you rebuild your plugin with it.

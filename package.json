@@ -1,6 +1,6 @@
 {
   "name": "sonore-sdk",
-  "version": "0.1.0",
+  "version": "1.0.0-dev",
   "private": true,
   "license": "Apache-2.0",
   "description": "Header-only C++17 audio plugin framework: one source builds CLAP, VST3, AU, LV2 and a standalone app, with a software-rasterised native UI.",
@@ -39,6 +39,9 @@
     "verify:rt": "node scripts/audio-thread-rules.mjs",
     "verify:reaper": "node scripts/reaper-host-test.mjs",
     "verify:clang": "node scripts/clang-check.mjs",
+    "verify:version": "node --test scripts/release-test.mjs && node scripts/release.mjs check",
+    "release:set": "node scripts/release.mjs set",
+    "release:notes": "node scripts/release.mjs notes",
     "docs": "node scripts/docs.mjs",
     "docs:fetch": "node scripts/fetch-doxygen.mjs",
     "llms": "node scripts/llms-txt.mjs",

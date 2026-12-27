@@ -106,6 +106,34 @@ and remove it in the next major, no sooner than one minor release later. A chang
 sounds like or how a saved session restores goes under "Changes that can affect an existing
 plugin" in the CHANGELOG, and saved state from any 1.x build must keep loading.
 
+Every change a user of the SDK can notice adds a line under "Unreleased" in `sdk/CHANGELOG.md`, in
+the same pull request.
+
+## Making a release
+
+`main` is where work lands, and its version ends in `-dev`. A release is a tag, `v1.2.3`, and is
+never moved: a mistake in one is fixed by the next. `scripts/release.mjs` writes the version in
+every place that has it, so nobody edits those by hand.
+
+1. **The changelog.** Read "Unreleased" as a user would. A minor or a major needs a `### Highlights`
+   at its top, which becomes the release page.
+2. **A candidate**, for a minor or a major: `npm run release:set -- 1.2.0-rc.1`, a pull request, then
+   on `main` `git tag -s v1.2.0-rc.1` and push the tag. Afterwards `npm run release:set -- 1.2.0-dev`.
+   Load the plugins CI built into real DAWs, and repeat with `rc.2` until nothing is found.
+3. **The release**: `npm run release:set -- 1.2.0`, which closes "Unreleased" under the number and
+   today's date; a pull request, then the tag, `v1.2.0`.
+4. `.github/workflows/release.yml` runs on the tag. It refuses one that does not match the version
+   or is not on `main` or a `release/` branch, runs the whole of CI on it, and drafts the GitHub
+   release: the notes, the source and the API reference of that version, and their checksums.
+5. **Read the draft and publish it.** Nothing is public until somebody does.
+6. **The docs site** gets the version: `npm run sdk -- <checkout of the tag>` in its repository. The
+   version before it stays at its own address.
+7. **Reopen `main`**: `npm run release:set -- 1.3.0-dev`, before anything else is merged.
+
+A fix for a release `main` has moved on from goes on `main` first, then onto `release/1.2`, a branch
+made from the `v1.2.0` tag when it is first needed, and is released from there as 1.2.1. Its
+changelog section is then copied to `main`.
+
 ## House style
 
 - **C++17, header-only, no dependencies.** No new third-party code without a

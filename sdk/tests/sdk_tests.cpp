@@ -6329,15 +6329,19 @@ static void testSdkVersion() {
   std::printf("sdk version\n");
 #if defined(SONORE_TEST_PROJECT_VERSION)
   char line[160];
-  std::snprintf(line, sizeof(line), "version.h says %s, the CMake project %s", SONORE_SDK_VERSION_STRING,
-                SONORE_TEST_PROJECT_VERSION);
-  check(std::string(SONORE_SDK_VERSION_STRING) == SONORE_TEST_PROJECT_VERSION, line);
+  std::snprintf(line, sizeof(line), "version.h says %d.%d.%d, the CMake project %s", SONORE_SDK_VERSION_MAJOR,
+                SONORE_SDK_VERSION_MINOR, SONORE_SDK_VERSION_PATCH, SONORE_TEST_PROJECT_VERSION);
+  char numbers[32];
+  std::snprintf(numbers, sizeof(numbers), "%d.%d.%d", SONORE_SDK_VERSION_MAJOR, SONORE_SDK_VERSION_MINOR,
+                SONORE_SDK_VERSION_PATCH);
+  check(std::string(numbers) == SONORE_TEST_PROJECT_VERSION, line);
 #else
   std::printf("  SKIPPED version.h against the CMake project: SONORE_TEST_PROJECT_VERSION not defined\n");
 #endif
-  char parts[32];
-  std::snprintf(parts, sizeof(parts), "%d.%d.%d", SONORE_SDK_VERSION_MAJOR, SONORE_SDK_VERSION_MINOR,
-                SONORE_SDK_VERSION_PATCH);
+  char parts[64];
+  std::snprintf(parts, sizeof(parts), "%d.%d.%d%s%s", SONORE_SDK_VERSION_MAJOR, SONORE_SDK_VERSION_MINOR,
+                SONORE_SDK_VERSION_PATCH, SONORE_SDK_VERSION_PRERELEASE[0] ? "-" : "",
+                SONORE_SDK_VERSION_PRERELEASE);
   check(std::string(parts) == SONORE_SDK_VERSION_STRING &&
             SONORE_SDK_VERSION == SONORE_SDK_VERSION_MAJOR * 10000 + SONORE_SDK_VERSION_MINOR * 100 +
                                       SONORE_SDK_VERSION_PATCH,

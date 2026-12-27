@@ -64,6 +64,8 @@ log("\n── feature map (what we claim against the reference, checked) ──�
 // answered from memory here twice and was wrong both times.
 run("node", [`"${join(root, "scripts", "feature-map.mjs")}"`]);
 run("node", [`"${join(root, "scripts", "backend-surface.mjs")}"`]);
+run("node", ["--test", `"${join(root, "scripts", "release-test.mjs")}"`]);
+run("node", [`"${join(root, "scripts", "release.mjs")}"`, "check"]);
 run("node", [`"${join(root, "scripts", "audio-thread-rules.mjs")}"`]);
 // The map's other direction. feature-map checks that everything CLAIMED is
 // still in the headers; this checks that everything in the headers is claimed.
