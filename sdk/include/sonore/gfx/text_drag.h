@@ -28,7 +28,8 @@
 // nothing to unwind. Text has no such message -- dragged text exists only as
 // an IDataObject handed to a registered IDropTarget -- so accepting it means
 // registering one. Once one is registered, Windows sends it EVERYTHING dropped
-// on the window and stops sending WM_DROPFILES, so the drop target here reads
+// on the window, and window_win32.h stops accepting WM_DROPFILES, which would
+// otherwise get the files the target refuses. So the drop target here reads
 // files (CF_HDROP) as well as text (CF_UNICODETEXT, then CF_TEXT), and files
 // gain the live hover feedback WM_DROPFILES could not give.
 //

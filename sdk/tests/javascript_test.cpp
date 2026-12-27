@@ -660,7 +660,12 @@ static void limits() {
       std::printf("  ---- 65,536 names with one hash: %.2f s ----\n", took);
       check(r.wasOk() && took < 5.0, "names with one hash between them are kept apart as fast as any others");
     }
-    check(longest < 8.0, "...without comparing each with every other, which took 40 s and more");
+#if defined(_DEBUG)
+    const double limit = 25.0; // a hundred times slower to begin with
+#else
+    const double limit = 8.0;
+#endif
+    check(longest < limit, "...without comparing each with every other, which took 40 s and more");
     JavascriptEngine js;
     JavascriptEngine::Result r;
     js.evaluate(many("{", "const a#=#;", "b=1;let b}", 40), &r);

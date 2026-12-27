@@ -421,9 +421,12 @@ int main(int argc, char** argv) {
     return 0;
   }
   msg<BOOL>(msg<id>(cls("NSApplication"), "sharedApplication"), "setActivationPolicy:", 2l);
-  testHosted(argv[1]);
-  testAudioUnit(argv[1], "SonoreSynthAU", kAudioUnitType_MusicDevice, 'Tst1', false, Extent{700.0, 640.0});
-  testAudioUnit(argv[1], "SonoreSaturatorAU", kAudioUnitType_Effect, 'Tst2', true, Extent{620.0, 300.0});
+  // Each in a program of its own. The first is given the units by the system,
+  // which are the installed ones where there are any, and the second would meet
+  // the same classes twice.
+  if (argc < 3) testHosted(argv[1]);
+  else testAudioUnit(argv[1], "SonoreSynthAU", kAudioUnitType_MusicDevice, 'Tst1', false, Extent{700.0, 640.0});
+  if (argc >= 3) testAudioUnit(argv[1], "SonoreSaturatorAU", kAudioUnitType_Effect, 'Tst2', true, Extent{620.0, 300.0});
   msg<void>(pool, "drain");
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE MAC EDITOR TEST PASSED\n");

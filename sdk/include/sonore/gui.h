@@ -708,7 +708,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   js += "function fireChange(p){var v=vals();for(var i=0;i<changeCbs.length;i++){"
         "try{changeCbs[i](v,p?p.__i:-1,p?p.value:0);}catch(e){}}}\n";
   js += "var stateSeen=false;\n";
-  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],filesAsked={},stateCbs=[],indCbs=[],presetCbs=[],presetErrCbs=[],presetsAsked=false,"
+  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],filesAsked={},filesDropped=0,stateCbs=[],indCbs=[],presetCbs=[],presetErrCbs=[],presetsAsked=false,"
         "deviceCbs=[],cpuCbs=[],specCbs=[],specOn=false,specIn=false;\n";
   // Every member is typed for a page in TypeScript by sonore.d.ts, beside this
   // header, and scripts/bridge-types.mjs fails the build when the two differ:
@@ -787,9 +787,14 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // are is not. So the page only says which file is for what, and the native
   // side, which saw the same drop, adds the path. WebView2 is handed the file
   // itself and can ask it.
-  js += "  loadDropped:function(e,purpose){var f=e&&e.dataTransfer&&e.dataTransfer.files;"
-        "if(!f||!f.length)return 0;e.preventDefault();"
-        "var p=Array.isArray(purpose)?purpose:[purpose],n=Math.min(f.length,p.length);"
+  //
+  // WebKitGTK 2.52 hands the page a drop of files with no files in it, only
+  // their type. The native side says how many there are (__dropped), which is
+  // all this needs.
+  js += "  loadDropped:function(e,purpose){var d=e&&e.dataTransfer,f=d&&d.files,l=f?f.length:0;"
+        "if(!l&&d&&d.types&&[].indexOf.call(d.types,'text/uri-list')>=0)l=filesDropped;"
+        "if(!l)return 0;e.preventDefault();"
+        "var p=Array.isArray(purpose)?purpose:[purpose],n=Math.min(l,p.length);"
         "var w=window.chrome&&window.chrome.webview;"
         "for(var i=0;i<n;i++){var m={type:'dropped',purpose:String(p[i]||'file'),index:i};"
         "if(w&&w.postMessageWithAdditionalObjects)"
@@ -963,6 +968,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "presetCbs.forEach(function(cb){try{cb(api.userPresets,current);}catch(e){}});};\n";
   js += "api.__presetError=function(why){"
         "presetErrCbs.forEach(function(cb){try{cb(why);}catch(e){}});};\n";
+  js += "api.__dropped=function(n){filesDropped=n|0;};\n";
   js += "api.__file=function(purpose,path){delete filesAsked[purpose];"
         "fileCbs.forEach(function(cb){try{cb(purpose,path);}catch(e){}});};\n";
   js += "api.__devices=function(next){api.audioDevices=next||api.audioDevices;"

@@ -95,11 +95,21 @@ function(_compare when expected)
 endfunction()
 set(header "${project}/build/sonore_ui/embed/sonore_ui_assets.h")
 
+# The make a Mac has tells the time in whole seconds: an edit in the second of
+# the build is no edit to it, which a person does not manage and this did.
+function(_later)
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 1.1)
+  endif()
+endfunction()
 _compare("the first build" 10)
+_later()
 file(APPEND "${ui}/img].png" " edited")
 _compare("a file edited" 10)
+_later()
 file(WRITE "${ui}/added [2].css" "p{}")
 _compare("a file added" 11)
+_later()
 file(APPEND "${ui}/$x @z@ 100% b.txt" " edited")
 _compare("a file with a % in its name edited" 11)
 # MSBuild does not track files under AppData or TEMP, and runs every step there

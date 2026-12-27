@@ -552,6 +552,8 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Linux: files dropped on a web editor reach the plugin with WebKitGTK 2.52, which current Ubuntu 24.04 has. It hands the page a drop with no files in it, so `sonore.loadDropped()` found none and returned 0. The native side now says how many there are.
+- Windows: a native editor refuses the files nothing in it wants. The window went on accepting files the old way next to its OLE drop target, which was found by a drag whose files no component took and whose source was told they had been.
 - Linux: a native editor has its text wherever the distribution keeps its fonts. The interface face was looked for at five paths, and on Fedora, NixOS and in a sandboxed host, where it is at none of them, labels were not drawn at all. What the paths do not find is now asked of fontconfig: the interface face, the code editor's, a character's fallback, the colour emoji, and the folders `FontMatcher` reads.
 - Windows: the same, where Windows is installed on a drive other than C:.
 - Android: emoji are drawn in colour, from the system's Noto Color Emoji.

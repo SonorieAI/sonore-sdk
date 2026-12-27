@@ -265,7 +265,13 @@ public:
             return backing_.toLogical(p.x, p.y);
           },
           &oleInitialised_, session_);
-    if (oleDrop_) oleDrop_->onChanged = [this] { renderIfDirty(); };
+    if (oleDrop_) {
+      oleDrop_->onChanged = [this] { renderIfDirty(); };
+      // One of the two and not both. A window that also accepts files the old
+      // way takes those the target refuses: the pointer promised a copy where
+      // nothing wanted the file, and its source was told it had been taken.
+      DragAcceptFiles(hwnd_, FALSE);
+    }
     return true;
   }
 

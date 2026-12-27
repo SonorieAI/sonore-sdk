@@ -989,6 +989,8 @@ static void testDragOut() {
       continue;
     }
     HWND hwnd = (HWND) w.handle();
+    check(!(GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES),
+          "what OLE is told nobody wants does not come the old way");
     RECT client{};
     GetClientRect(hwnd, &client);
     POINT middle{client.right * 13 / 20, client.bottom / 2};

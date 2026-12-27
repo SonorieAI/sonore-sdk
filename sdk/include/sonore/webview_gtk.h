@@ -988,7 +988,14 @@ private:
       if (path) a.g_free(path);
     }
     a.g_strfreev(uris);
-    static_cast<WebViewHost*>(self)->dropped_ = std::move(files);
+    // How many, before the page hears of the drop: 2.52 does not show it the
+    // files. None for links, which are a list of addresses too.
+    size_t there = 0;
+    for (const std::string& f : files) there += !f.empty();
+    auto* host = static_cast<WebViewHost*>(self);
+    host->dropped_ = std::move(files);
+    host->eval("window.sonore&&sonore.__dropped&&sonore.__dropped(" +
+               std::to_string(there ? host->dropped_.size() : 0) + ");");
   }
 
   /** Ctrl+Z in a text field, and with Shift the other way: WebKitGTK has the

@@ -42,6 +42,9 @@
 //   audio_io_test                          the normal pass
 //   audio_io_test --corrupt-iterations N   a deeper corrupt-input pass (ASan)
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include <sonore/audio_cd.h>
 #include <sonore/audiofile.h>
 #include <sonore/flac_encode.h>
@@ -780,7 +783,12 @@ void testSystemDecoders(int corruptIterations) {
     sonore::writeWav(source.c_str(), s.data(), 48000, c.channels, 48000);
     const std::string command =
         std::string("/usr/bin/afconvert ") + c.arguments + " '" + source + "' '" + made + "' > /dev/null 2>&1";
-    if (std::system(command.c_str()) != 0) {
+#if TARGET_OS_IPHONE
+    const bool converted = false; // a program there starts no other
+#else
+    const bool converted = std::system(command.c_str()) == 0;
+#endif
+    if (!converted) {
       std::printf("  ---- %s: afconvert does not make one here ----\n", c.name);
       continue;
     }

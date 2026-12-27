@@ -1348,6 +1348,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       add_dependencies(mac_editor_test SonoreSynth SonoreSynthVST3 SonoreSynthAU
         SonoreSaturator SonoreSaturatorVST3 SonoreSaturatorAU)
       add_test(NAME mac_editors COMMAND mac_editor_test "${SONORE_PLUGIN_DIR}")
+      add_test(NAME mac_editors_au COMMAND mac_editor_test "${SONORE_PLUGIN_DIR}" au)
       add_executable(mac_threads_test tests/mac_threads_test.cpp)
       target_link_libraries(mac_threads_test PRIVATE sonore_sdk "-framework AudioToolbox" "-framework CoreFoundation")
       add_dependencies(mac_threads_test SonoreSynthAU SonoreSaturatorAU)
