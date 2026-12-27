@@ -4098,8 +4098,8 @@ int main(int argc, char** argv) {
       if (expectBridge) {
         // 150 ms grace. Read lazily on the first hidden tick, and this is the
         // first hide this process performs, so the latch takes this value.
-        // Both sides share ucrtbase's environment, which is why the plugin's
-        // std::getenv sees a _putenv_s made here.
+        // _putenv_s sets the process's environment as well as this program's
+        // copy of it, and the process's is the one the plugin reads.
         _putenv_s("SONORE_WEBVIEW_PARK_MS", "150");
 
         // Zero the parameter the page drives on load, so "it is 0.777 again"

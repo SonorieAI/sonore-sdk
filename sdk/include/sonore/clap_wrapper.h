@@ -5019,16 +5019,8 @@ inline int64_t steadyNowMs() {
  */
 inline int64_t webviewParkAfterMs() {
   static const int64_t value = [] {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996) // read once, copied at once; nothing else writes it
-#endif
-    const char* env = std::getenv("SONORE_WEBVIEW_PARK_MS");
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    if (!env || !env[0]) return (int64_t) 30000;
-    return (int64_t) std::atoll(env);
+    const std::string env = pathio::environment("SONORE_WEBVIEW_PARK_MS");
+    return env.empty() ? (int64_t) 30000 : (int64_t) std::atoll(env.c_str());
   }();
   return value;
 }

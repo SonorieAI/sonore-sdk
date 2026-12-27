@@ -186,22 +186,36 @@ inline std::string narrow(const wchar_t* wide, size_t capacity) {
 }
 #endif
 
+#if defined(_WIN32)
+namespace detail {
+/** As windows.h has it, which is not included here. */
+extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableW(const wchar_t*, wchar_t*,
+                                                                                 unsigned long);
+} // namespace detail
+#endif
+
 /** An environment variable as UTF-8, or empty when it is not set. On Windows
  *  getenv answers in the ANSI code page, so a profile folder named after its
  *  user -- `C:\Users\Олег` -- came back as question marks, and every settings
- *  file, log and licence under %APPDATA% went to a path that cannot exist. */
+ *  file, log and licence under %APPDATA% went to a path that cannot exist.
+ *
+ *  Asked of Windows and not of the C runtime, for a plugin with the runtime
+ *  inside it has a copy of the environment of its own, made as it was loaded. */
 inline std::string environment(const char* name) {
   if (!name) return std::string();
 #if defined(_WIN32)
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996) // copied into the string below before anything can change it
-#endif
-  const wchar_t* value = _wgetenv(widen(name).c_str());
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-  return value ? narrow(value) : std::string();
+  const std::wstring wide = widen(name);
+  std::wstring value;
+  // Again if another thread made it longer in between; a value is 32,767 at most.
+  for (unsigned long size = detail::GetEnvironmentVariableW(wide.c_str(), nullptr, 0); size > value.size();) {
+    value.resize(size);
+    size = detail::GetEnvironmentVariableW(wide.c_str(), &value[0], (unsigned long) value.size());
+    if (size < value.size()) {
+      value.resize(size);
+      return narrow(value.c_str());
+    }
+  }
+  return std::string();
 #else
   const char* value = std::getenv(name);
   return value ? std::string(value) : std::string();

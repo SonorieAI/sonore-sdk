@@ -16,6 +16,21 @@ cmake_minimum_required(VERSION 3.21)
 # only framework behind a shipping product since 2026-08-25, validated by the
 # industry tools on every format it claims; a 0.x would be false modesty on a
 # library that people are already selling plugins built with.
+#
+# Built by itself, the example plugins load on other computers than this one:
+# the C++ runtime inside them on Windows, and macOS 11 or later on a Mac (for
+# this Mac's processor: CI has one of each to build on). The project
+# sonore_new_plugin.cmake writes does the same. A project that adds this folder
+# keeps its own settings.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_SYSTEM_NAME AND NOT CMAKE_TOOLCHAIN_FILE
+     AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "The oldest macOS the plugins load on")
+  endif()
+endif()
 project(SonoreSDK VERSION 1.0.0 LANGUAGES CXX)
 # Threads::Threads rather than a literal -lpthread: on Android the threads
 # are in libc, and there is no libpthread to find.

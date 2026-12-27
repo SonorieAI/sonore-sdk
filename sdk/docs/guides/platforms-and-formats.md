@@ -42,7 +42,7 @@ line and the functions the worklet calls.
   GUI tests under a virtual X display, and the validators as an advisory step.
   Also under WSL by `npm run verify:sdk` on Windows. Window embedding is proven
   in a container (`sdk/tests/linux-gui.Dockerfile`).
-- **macOS**: built and tested in CI on macOS 14: the same test suite, with the
+- **macOS**: built and tested in CI on macOS 15, on Apple silicon: the same test suite, with the
   example Audio Units installed so the hosting tests load them. The Audio Unit
   wrapper passes Apple's `auval` on six of the nine example AUs (not yet run on
   the sampler, the reverb and the showcase). The suite also passes on a real
@@ -69,6 +69,26 @@ Two Mac tests are worth running on a machine of your own as well as in CI:
 reports as a skip what a runner cannot do, and
 `sdk/tests/mac_input_selftest.cpp` (input methods, VoiceOver). Both pass on the
 MacBook above.
+
+## A build that loads on other computers
+
+Left to its defaults, CMake builds a plugin for the computer it is built on. A
+project from `sonore_new_plugin.cmake` sets these before its `project()` line;
+one you write yourself needs them too:
+
+```cmake
+# Windows: the C++ runtime inside the plugin, not in DLLs that come with the
+# Visual C++ Redistributable, without which no host could load it.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# macOS: from version 11 on, on Apple silicon and Intel.
+set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "")
+set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "")
+```
+
+Static libraries you link on Windows have to be built with the same runtime
+(`/MT`). Configuring for iOS, leave the two macOS lines out. On Linux a plugin
+needs the C library of the system it was built on or a newer one: build on the
+oldest distribution you support.
 
 ## AAX, for Pro Tools
 

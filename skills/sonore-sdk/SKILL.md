@@ -175,6 +175,11 @@ Compiling is not finished. Before calling a plugin done:
   signed: write to audiosdk@avid.com for the signing tools, then sign every
   build with `wraptool`. A developer build of Pro Tools loads it unsigned,
   which is how to test it first.
+- The build is one that loads on other computers: the C++ runtime is inside
+  the plugin on Windows, and on a Mac it is for Apple silicon and Intel, from
+  macOS 11. Both are settings at the top of CMakeLists.txt. A plugin for Linux
+  needs the C library of the system it is built on or a newer one, so build
+  that on the oldest distribution you support.
 - Keep the version in `src/plugin.cpp` and in `CMakeLists.txt` the same.
 - Run the format owners' validators on the build: clap-validator
   (github.com/free-audio/clap-validator), pluginval

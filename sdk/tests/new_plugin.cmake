@@ -152,6 +152,43 @@ if(NOT rc EQUAL 0 OR NOT out MATCHES "100% tests passed(, 0 tests failed)? out o
   message(FATAL_ERROR "the generated project's own tests failed (${rc}):\n${out}")
 endif()
 
+# It loads on a computer that is not this one. Linked with CMake's defaults
+# it needed the Visual C++ Redistributable's DLLs on Windows, and on a Mac the
+# version of macOS and the processor it was built on.
+if(GEN MATCHES "Visual Studio|Ninja|NMake")
+  set(here "${project}/build")
+  if(NOT singleConfig)
+    set(here "${here}/${CONFIG}")
+  endif()
+  if(WIN32)
+    foreach(f GlassPad.clap GlassPadApp.exe)
+      if(NOT EXISTS "${here}/${f}")
+        message(FATAL_ERROR "the generated project built no ${f} in ${here}")
+      endif()
+      file(STRINGS "${here}/${f}" needs REGEX "^(VCRUNTIME|vcruntime|MSVCP|msvcp|ucrtbase|api-ms-win-crt)[-0-9A-Za-z_]*[.]dll$")
+      if(needs)
+        message(FATAL_ERROR "${f} loads only where the Visual C++ runtime is installed: ${needs}")
+      endif()
+    endforeach()
+  endif()
+endif()
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+  file(GLOB_RECURSE binaries "${project}/build/GlassPad*.clap/Contents/MacOS/*"
+                             "${project}/build/GlassPad*.component/Contents/MacOS/*")
+  if(NOT binaries)
+    message(FATAL_ERROR "the generated project built no plugin in ${project}/build")
+  endif()
+  foreach(f IN LISTS binaries)
+    execute_process(COMMAND lipo -archs "${f}" OUTPUT_VARIABLE archs)
+    execute_process(COMMAND otool -l "${f}" OUTPUT_VARIABLE commands)
+    string(REGEX MATCHALL "(minos|version) 1[0-9][.][0-9]+" oldest "${commands}")
+    list(REMOVE_DUPLICATES oldest)
+    if(NOT archs MATCHES "arm64" OR NOT archs MATCHES "x86_64" OR NOT oldest STREQUAL "minos 11.0")
+      message(FATAL_ERROR "${f} is for \"${archs}\", \"${oldest}\": not both processors from macOS 11")
+    endif()
+  endforeach()
+endif()
+
 # The VST3 of a 32-bit Windows build goes in Contents/x86-win, where a 32-bit
 # host looks for it. CMake reports the host's processor for a Visual Studio
 # -A Win32 build, and the binary went into x86_64-win, where a 64-bit host
