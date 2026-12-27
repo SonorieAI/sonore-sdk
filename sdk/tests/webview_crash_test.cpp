@@ -110,6 +110,29 @@ static int endProcesses(bool browser) {
 }
 static int endPage(Host&) { return endProcesses(false); }
 
+/** This program once more, as another host on the machine, with `arguments`
+ *  for its browser: its exit code, or 99. The editors here live on while it
+ *  runs, which is what holds the browser they share. */
+static int asAnotherHost(const wchar_t* arguments) {
+  wchar_t self[MAX_PATH] = L"";
+  GetModuleFileNameW(nullptr, self, MAX_PATH);
+  std::wstring command = L"\"" + std::wstring(self) + L"\" --another-host";
+  STARTUPINFOW start{};
+  start.cb = sizeof(start);
+  PROCESS_INFORMATION process{};
+  SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", arguments);
+  const BOOL started = CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &start, &process);
+  SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", nullptr);
+  if (!started) return 99;
+  for (int waited = 0; waited < 40000 && WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0; waited += 50) pump(50);
+  DWORD code = 99;
+  if (WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 99);
+  else GetExitCodeProcess(process.hProcess, &code);
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+  return (int) code;
+}
+
 struct Parent {
   HWND window = CreateWindowExW(0, L"STATIC", L"webview crash test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520,
                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -175,8 +198,19 @@ struct Editor {
   }
 };
 
-int main() {
+int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  if (argc > 1 && std::string(argv[1]) == "--another-host") {
+    // Two at once: the second fails beside the first, and must follow it to
+    // the folder it moved to instead of passing it by. 0 is both up.
+    Editor first, second;
+    const bool opened = first.open() && second.open();
+    const bool up = first.back(0, 15000) && second.back(0, 15000);
+    first.host.destroy();
+    // And one opened after that goes straight to the folder that works.
+    const bool again = first.open() && first.back(0, 15000);
+    return opened && up && again && second.host.status().empty() ? 0 : 1;
+  }
   std::printf("── a web editor whose page dies ──\n");
 #if defined(_WIN32)
   wchar_t here[MAX_PATH] = L"";
@@ -189,6 +223,14 @@ int main() {
     std::printf("  ---- no web view here: not exercised ----\n");
     return 0;
   }
+
+#if defined(_WIN32)
+  // One folder for every Sonore editor means one browser, and it serves only
+  // those who ask with the settings it was started with.
+  check(asAnotherHost(nullptr) == 0, "another host's editors come up beside this one");
+  check(asAnotherHost(L"--disable-gpu") == 0,
+        "...and so do those of a host with browser arguments of its own");
+#endif
 
   one.host.captureKeys = true; // as if a text field had the keyboard
   int seen = one.arrivals;

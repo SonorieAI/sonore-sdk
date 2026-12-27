@@ -234,6 +234,67 @@ int main() {
     component->lpVtbl->setActive(component, 0);
   }
 
+  // The host that asks for a value to answer setDirty() came back to the
+  // same call, for as long as it had a stack. And the menu it opens for a
+  // page: where the click was, in the window's pixels and not the page's.
+  {
+    static Steinberg_Vst_IEditController* controller = nullptr;
+    static int depth = 0, deepest = 0, calls = 0, menuX = -1, menuY = -1;
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);
+    static Steinberg_Vst_IComponentHandler2Vtbl two{};
+    two.release = two.addRef = handlerRef;
+    two.setDirty = [](void*, Steinberg_TBool) -> Steinberg_tresult {
+      ++calls;
+      if (++depth > deepest) deepest = depth;
+      if (depth < 20) controller->lpVtbl->getParamNormalized(controller, 0);
+      --depth;
+      return Steinberg_kResultOk;
+    };
+    static Steinberg_Vst_IContextMenuVtbl menuVtbl{};
+    menuVtbl.release = menuVtbl.addRef = handlerRef;
+    menuVtbl.popup = [](void*, Steinberg_UCoord x, Steinberg_UCoord y) -> Steinberg_tresult {
+      menuX = x;
+      menuY = y;
+      return Steinberg_kResultOk;
+    };
+    static Steinberg_Vst_IContextMenuVtbl* menu = &menuVtbl;
+    static Steinberg_Vst_IComponentHandler3Vtbl three{};
+    three.release = three.addRef = handlerRef;
+    three.createContextMenu = [](void*, Steinberg_IPlugView*, const Steinberg_Vst_ParamID*) {
+      return (Steinberg_Vst_IContextMenu*) &menu;
+    };
+    static Steinberg_Vst_IComponentHandler2Vtbl* asTwo = &two;
+    static Steinberg_Vst_IComponentHandler3Vtbl* asThree = &three;
+    static Steinberg_Vst_IComponentHandlerVtbl all = g_handlerVtbl;
+    all.queryInterface = [](void*, const Steinberg_TUID iid, void** obj) -> Steinberg_tresult {
+      *obj = std::memcmp(iid, Steinberg_Vst_IComponentHandler2_iid, 16) == 0   ? (void*) &asTwo
+             : std::memcmp(iid, Steinberg_Vst_IComponentHandler3_iid, 16) == 0 ? (void*) &asThree
+                                                                               : nullptr;
+      return *obj ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    };
+    static Steinberg_Vst_IComponentHandlerVtbl* handler = &all;
+    controller->lpVtbl->setComponentHandler(controller, (Steinberg_Vst_IComponentHandler*) &handler);
+    calls = deepest = 0;
+    plugin->stateDirty = true;
+    controller->lpVtbl->getParamNormalized(controller, 0);
+    check(calls == 1 && deepest == 1, "a host that reads a parameter to answer setDirty() is asked once");
+
+    Steinberg_IPlugView* view = controller->lpVtbl->createView(controller, "editor");
+    sonore::vst3::ownerOfView(view)->contentScale = 1.5f;
+    sonore::BridgeMessage message;
+    message.kind = sonore::BridgeMessage::Kind::ContextMenu;
+    message.index = 0;
+    message.x = 400;
+    message.y = 200;
+    sonore::vst3::viewOnMessage(plugin, message);
+    char line[160];
+    std::snprintf(line, sizeof(line), "a page's menu at 400, 200 opens at 600, 300 of a window at 150%% (%d, %d)", menuX, menuY);
+    check(menuX == 600 && menuY == 300, line);
+    view->lpVtbl->release(view);
+    controller->lpVtbl->setComponentHandler(controller, nullptr);
+    controller->lpVtbl->release(controller);
+  }
+
   // A preset the page loads is a preset load to the host, not a set of edits.
   // It told the host through performEdit for every parameter, bracketed in
   // gestures, which a host with automation in write, latch or touch mode

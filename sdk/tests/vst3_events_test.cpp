@@ -18,11 +18,13 @@
 #define SONORE_BUILD_VST3 1
 #define SONORE_NUM_PARAMS 3
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sonore/dsp.h>
@@ -547,6 +549,47 @@ int main() {
     } else {
       check(false, "the controller is there to undo with");
     }
+  }
+
+  // A host playing a lane tells the controller what it shows, from its
+  // interface's clock: late. A fade that had arrived was pulled back by it.
+  {
+    Steinberg_Vst_IEditController* controller = nullptr;
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);
+    const auto heard = [] { return g_blockParam.empty() ? -1.0f : g_blockParam[0]; };
+    const auto about = [](double a, double b) { return std::fabs(a - b) < 1e-6; };
+    const auto second = [] { std::this_thread::sleep_for(std::chrono::milliseconds(1050)); };
+    g_points = {{0, 0.4}, {63, 0.5}};
+    run(64);
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.3);
+    run(64);
+    check(about(heard(), 0.5), "a fade that has arrived stays there when the controller is told where it was");
+    check(about(controller->lpVtbl->getParamNormalized(controller, 0), 0.3), "...and the host reads back what it said");
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.5);
+    second();
+    run(64);
+    check(about(heard(), 0.5), "...and once the lane has caught up");
+
+    // A host that tells the controller alone means it.
+    g_points = {{0, 0.6}};
+    run(64);
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.2);
+    second();
+    run(64);
+    check(about(heard(), 0.2), "a value only the controller is given takes its place when no point follows");
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.7);
+    run(64);
+    check(about(heard(), 0.7), "...and the next one at once");
+
+    // Stopped, there is no point to wait for.
+    g_points = {{0, 0.6}};
+    run(64);
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.1);
+    g_processor->lpVtbl->setProcessing(g_processor, 0);
+    g_processor->lpVtbl->setProcessing(g_processor, 1);
+    run(64);
+    check(about(heard(), 0.1), "...and when the host stops playing");
+    controller->lpVtbl->release(controller);
   }
 
   g_processor->lpVtbl->setProcessing(g_processor, 0);

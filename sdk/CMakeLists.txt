@@ -1119,6 +1119,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(vst3_events_test PRIVATE sonore_sdk)
   target_include_directories(vst3_events_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME vst3_events COMMAND vst3_events_test)
+  # A bus the host has switched off, whose channels are null.
+  add_executable(switched_off_bus_test tests/switched_off_bus_test.cpp)
+  target_link_libraries(switched_off_bus_test PRIVATE sonore_sdk)
+  target_include_directories(switched_off_bus_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME switched_off_bus COMMAND switched_off_bus_test)
   # A host's fade is the two ends of a line, and is followed between them.
   add_executable(vst3_curve_test tests/vst3_curve_test.cpp)
   target_link_libraries(vst3_curve_test PRIVATE sonore_sdk)

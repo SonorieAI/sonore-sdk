@@ -18,6 +18,7 @@ int main() {
 }
 #else
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <clap/clap.h>
@@ -366,7 +367,6 @@ int main(int argc, char** argv) {
   // was opened without being told the scale takes them for its own units: it
   // opens the right size with everything in it half as big, and halves the
   // window the first time the host sizes it.
-  std::printf("\n-- a host on a display at 200%% --\n");
   const auto childIs = [&](uint32_t w, uint32_t h) {
     Window root = 0, up = 0, *children = nullptr;
     unsigned count = 0;
@@ -377,6 +377,25 @@ int main(int argc, char** argv) {
     std::printf("  ---- %dx%d, for a host that said %ux%u ----\n", at.width, at.height, w, h);
     return at.width == (int) w && at.height == (int) h;
   };
+  // The desktop at 150% and a host that never mentions it: the editor is the
+  // size the host was told, not the screen's idea of it cut to that window.
+  std::printf("\n-- a desktop at 150%%, and a host that does not say so --\n");
+  {
+    const char dpi[] = "Xft.dpi:\t144\n";
+    XChangeProperty(d, DefaultRootWindow(d), XA_RESOURCE_MANAGER, XA_STRING, 8, PropModeReplace,
+                    (const unsigned char*) dpi, (int) sizeof(dpi) - 1);
+    XSync(d, 0);
+    const uint32_t plain = width;
+    check(open() && width == plain, "it is told the plain size");
+    run(plugin, 100);
+    check(childIs(width, height), "and the editor is that size");
+    gui->destroy(plugin);
+    XDestroyWindow(d, parent);
+    XDeleteProperty(d, DefaultRootWindow(d), XA_RESOURCE_MANAGER);
+    XSync(d, 0);
+  }
+
+  std::printf("\n-- a host on a display at 200%% --\n");
   const uint32_t plainWidth = width;
   scale = 2.0;
   check(open() && width == plainWidth * 2, "it asks for twice the pixels");

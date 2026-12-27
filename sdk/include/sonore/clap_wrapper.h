@@ -1023,6 +1023,83 @@ struct AuxScratch {
     return ptrs[b];
   }
 };
+
+// The host's buses as the DSP is handed them. A bus a host keeps switched off
+// still has its channel count and its array of channels, with nothing in the
+// array: VST3 and CLAP hosts both do that. Only the array itself was looked
+// at, so the first block after a bus was switched off had the wrapper or the
+// DSP write to address zero, and the host went with it.
+
+/** The main output: up to `want` of the host's channels, the ones past those
+ *  silenced. A channel that is not there ends the bus, unless `spare` holds
+ *  one (a plugin with aux outputs, which play on without the main one):
+ *  what goes there is heard by nobody. 0 is nowhere to play. */
+template <typename Sample>
+uint32_t mainOutputRows(Sample* const* host, uint32_t hostChannels, uint32_t want, uint32_t frames,
+                        std::vector<Sample>& spare, Sample** rows) {
+  if (!host) hostChannels = 0;
+  if (want > kMaxAudioChannels) want = kMaxAudioChannels;
+  const bool covered = want > 0 && spare.size() >= (size_t) want * frames;
+  if (want > hostChannels && (hostChannels > 0 || !covered)) want = hostChannels;
+  uint32_t n = 0;
+  for (; n < want; ++n) {
+    Sample* const row = n < hostChannels ? host[n] : nullptr;
+    if (!row && !covered) break;
+    rows[n] = row ? row : spare.data() + (size_t) n * frames;
+  }
+  // The host's, and undefined on entry: a stereo plugin on a four-channel bus
+  // played the host's stale memory on the other two.
+  for (uint32_t c = n; c < hostChannels; ++c)
+    if (host[c]) std::memset(host[c], 0, sizeof(Sample) * frames);
+  return n;
+}
+
+/** The main input, copied to where the DSP works (nothing to copy when the
+ *  host already gave one buffer for both). A bus narrower than the output
+ *  repeats its last channel. Silence for what is not there -- no input, one
+ *  without channels, a channel without a buffer, an instrument's (`host`
+ *  null) -- and not what the host's output buffer held. */
+template <typename Sample>
+void mainInputRows(Sample* const* host, uint32_t hostChannels, Sample** rows, uint32_t n, uint32_t frames) {
+  for (uint32_t c = 0; c < n; ++c) {
+    const Sample* const src =
+        host && hostChannels > 0 ? host[c < hostChannels ? c : hostChannels - 1] : nullptr;
+    if (!src) std::memset(rows[c], 0, sizeof(Sample) * frames);
+    else if (src != rows[c]) std::memcpy(rows[c], src, sizeof(Sample) * frames);
+  }
+}
+
+/** The sidechain, always two channels wide: mono is on both, and silence
+ *  where the host has nothing. `rows` is the caller's, and holds two. */
+template <typename Sample>
+AudioBlock<Sample> sidechainBlock(Sample* const* host, uint32_t hostChannels, std::vector<Sample>& silence,
+                                  Sample** rows, uint32_t frames) {
+  rows[0] = rows[1] = silence.empty() ? nullptr : silence.data();
+  if (host && hostChannels > 0) {
+    if (host[0]) rows[0] = host[0];
+    if (Sample* const right = host[hostChannels > 1 ? 1 : 0]) rows[1] = right;
+  }
+  const bool routed = rows[0] && rows[1];
+  return AudioBlock<Sample>(rows, routed ? 2 : 0, routed ? (size_t) frames : 0);
+}
+
+/** One aux output, at most `want` wide, its channels in `row`; zero wide when
+ *  the host does not use it. */
+template <typename Sample>
+AudioBlock<Sample> auxOutputBlock(Sample* const* host, uint32_t hostChannels, uint32_t want, Sample** row,
+                                  uint32_t frames) {
+  uint32_t width = host ? hostChannels : 0;
+  if (width > want) width = want;
+  if (width > kMaxAudioChannels) width = kMaxAudioChannels;
+  bool whole = true;
+  for (uint32_t c = 0; c < width; ++c) whole = whole && host[c];
+  for (uint32_t c = 0; c < width; ++c) {
+    if (whole) row[c] = host[c];
+    else if (host[c]) std::memset(host[c], 0, sizeof(Sample) * frames);
+  }
+  if (!whole) width = 0;
+  return AudioBlock<Sample>(row, width, width ? (size_t) frames : 0);
+}
 } // namespace processdetail
 
 /**
@@ -1237,6 +1314,11 @@ struct Instance {
    *  "silence-filled", so a DSP reading sidechain[i] for every i was
    *  correct in a 32-bit host and read past the stack in a 64-bit one. */
   std::vector<double> scSilence64;
+  /** Where the main output goes while the host has it switched off and an aux
+   *  output still plays (processdetail::mainOutputRows). Empty without aux
+   *  outputs. Sized at activate, by prepareSpareOutput. */
+  std::vector<float> spareOut;
+  std::vector<double> spareOut64;
   /** Last latency handed to the host, so a change is reported once. */
   uint32_t reportedLatency = 0;
 
@@ -3813,6 +3895,26 @@ inline void pluginDestroy(const clap_plugin_t* plugin) {
   ::sonore::detail::freeAlignedBlock(inst);
 }
 
+/** [main-thread, inactive] The spare main output, for the block size and the
+ *  width the instance has now. */
+inline void prepareSpareOutput(Instance* inst) {
+  if (numAuxOutputs() == 0) return;
+  const uint32_t channels = inst->mainChannels < kMaxAudioChannels ? inst->mainChannels : kMaxAudioChannels;
+  const size_t n = (size_t) channels * inst->maxFrames;
+  inst->spareOut.assign(n, 0.0f);
+  if constexpr (supportsDouble()) inst->spareOut64.assign(n, 0.0);
+}
+
+/** Whether a block is in 64 bits: as the first of its outputs that has any
+ *  buffers says. The main one may be switched off. */
+inline bool isDoubleBlock(const clap_process_t* process) {
+  for (uint32_t i = 0; i < process->audio_outputs_count; ++i) {
+    if (process->audio_outputs[i].data32) return false;
+    if (process->audio_outputs[i].data64) return true;
+  }
+  return false;
+}
+
 inline bool pluginActivate(const clap_plugin_t* plugin, double sampleRate,
                            uint32_t /*minFrames*/, uint32_t maxFrames) {
   if (!canPrepareFor(sampleRate, maxFrames)) return false; // and nothing changed
@@ -3834,6 +3936,7 @@ inline bool pluginActivate(const clap_plugin_t* plugin, double sampleRate,
   if (TakesSidechain<SonoreDsp>::value) inst->scSilence.assign(maxFrames > 0 ? maxFrames : 1, 0.0f);
   if constexpr (TakesSidechain<SonoreDsp>::value && supportsDouble()) // see numAuxOutputs()
     inst->scSilence64.assign(maxFrames > 0 ? maxFrames : 1, 0.0);
+  prepareSpareOutput(inst);
   // The one moment changed() may be called.
   announceLatency(inst);
   inst->activated = true;
@@ -4094,62 +4197,33 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
   // the shared exact ring), aux buses, meters -- at the host's precision, and
   // finishProcess() after it, which this path once returned before.
   if constexpr (supportsDouble()) {
-    if (!out->data32 && out->data64 && out->channel_count >= 1) {
-      uint32_t nch64 = inst->mainChannels;
-      if (out->channel_count < nch64) nch64 = out->channel_count;
-      if (nch64 > kMaxAudioChannels) nch64 = kMaxAudioChannels;
+    if (isDoubleBlock(process)) {
       double* chans64[kMaxAudioChannels];
-      for (uint32_t c = 0; c < nch64; ++c) chans64[c] = out->data64[c];
-      for (uint32_t c = nch64; c < out->channel_count; ++c)
-        if (out->data64[c]) std::memset(out->data64[c], 0, sizeof(double) * frames);
-
-      if (kDesc.isInstrument) {
-        for (uint32_t c = 0; c < nch64; ++c)
-          std::memset(chans64[c], 0, sizeof(double) * frames);
-      } else if (process->audio_inputs_count > 0 && process->audio_inputs[0].data64 &&
-                 process->audio_inputs[0].channel_count > 0) {
-        const clap_audio_buffer_t* in = &process->audio_inputs[0];
-        for (uint32_t c = 0; c < nch64; ++c) {
-          const double* src = in->data64[c < in->channel_count ? c : in->channel_count - 1];
-          if (src && src != chans64[c]) std::memcpy(chans64[c], src, sizeof(double) * frames);
-        }
-      } else {
-        // No input to copy -- none connected, or one with no channels, whose
-        // count - 1 would have indexed channel 4294967295. Silence, not
-        // whatever the output buffer held.
-        for (uint32_t c = 0; c < nch64; ++c)
-          std::memset(chans64[c], 0, sizeof(double) * frames);
+      const uint32_t nch64 = processdetail::mainOutputRows(out->data64, out->channel_count, inst->mainChannels,
+                                                           frames, inst->spareOut64, chans64);
+      if (nch64 == 0) {
+        discardEvents(inst);
+        requeueWideMods(inst);
+        return CLAP_PROCESS_CONTINUE;
       }
+      const clap_audio_buffer_t* const in = !kDesc.isInstrument && process->audio_inputs_count > 0
+                                                ? &process->audio_inputs[0] : nullptr;
+      processdetail::mainInputRows(in ? in->data64 : nullptr, in ? in->channel_count : 0, chans64, nch64, frames);
 
       sendTransport(inst->dsp, readTransport(process->transport));
 
-      double* zero64 = inst->scSilence64.empty() ? nullptr : inst->scSilence64.data();
-      double* scChans64[2] = {zero64, zero64};
-      if (process->audio_inputs_count > 1 && process->audio_inputs[1].data64 &&
-          process->audio_inputs[1].channel_count > 0) {
-        const clap_audio_buffer_t* sc = &process->audio_inputs[1];
-        scChans64[0] = sc->data64[0];
-        scChans64[1] = sc->data64[sc->channel_count > 1 ? 1 : 0];
-      }
-      AudioBlock<double> scBlock64(scChans64, scChans64[0] ? 2 : 0, scChans64[0] ? frames : 0);
+      const clap_audio_buffer_t* const sc = process->audio_inputs_count > 1 ? &process->audio_inputs[1] : nullptr;
+      double* scChans64[2];
+      AudioBlock<double> scBlock64 = processdetail::sidechainBlock(
+          sc ? sc->data64 : nullptr, sc ? sc->channel_count : 0, inst->scSilence64, scChans64, frames);
 
       AudioBlock<double>* const auxBlocks64 = inst->aux64.blocks;
       const uint32_t nAux64 = numAuxOutputs();
       for (uint32_t b = 0; b < nAux64; ++b) {
-        double** const auxRow = inst->aux64.row(b);
-        uint32_t width = 0;
-        const uint32_t portIndex = 1 + b;
-        if (portIndex < process->audio_outputs_count) {
-          const clap_audio_buffer_t& ab = process->audio_outputs[portIndex];
-          if (ab.data64) {
-            width = ab.channel_count;
-            const uint32_t want = auxBusChannels(b);
-            if (width > want) width = want;
-            if (width > kMaxAudioChannels) width = kMaxAudioChannels;
-            for (uint32_t c = 0; c < width; ++c) auxRow[c] = ab.data64[c];
-          }
-        }
-        auxBlocks64[b] = AudioBlock<double>(auxRow, width, width ? frames : 0);
+        const clap_audio_buffer_t* const ab =
+            1 + b < process->audio_outputs_count ? &process->audio_outputs[1 + b] : nullptr;
+        auxBlocks64[b] = processdetail::auxOutputBlock(ab ? ab->data64 : nullptr, ab ? ab->channel_count : 0,
+                                                       auxBusChannels(b), inst->aux64.row(b), frames);
       }
 
       uint8_t roles64[kMaxAudioChannels];
@@ -4190,54 +4264,27 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
     }
   }
 
-  if (!out->data32 || out->channel_count < 1) {
+  // The block is as wide as BOTH sides agree on: the negotiated width, capped
+  // by what the host actually delivered this call.
+  float* chans[kMaxAudioChannels];
+  const uint32_t nch = processdetail::mainOutputRows(out->data32, out->channel_count, inst->mainChannels, frames,
+                                                     inst->spareOut, chans);
+  if (nch == 0) {
     discardEvents(inst);
     requeueWideMods(inst);
     return CLAP_PROCESS_CONTINUE;
   }
-
-  // The block is as wide as BOTH sides agree on: the negotiated width, capped
-  // by what the host actually delivered this call.
-  uint32_t nch = inst->mainChannels;
-  if (out->channel_count < nch) nch = out->channel_count;
-  if (nch > kMaxAudioChannels) nch = kMaxAudioChannels;
-  float* chans[kMaxAudioChannels];
-  for (uint32_t c = 0; c < nch; ++c) chans[c] = out->data32[c];
-  // Channels past the ones the DSP writes are the host's and undefined on
-  // entry. Silence, not whatever the buffer held: a stereo plugin on a
-  // four-channel bus played the host's stale memory on the other two.
-  for (uint32_t c = nch; c < out->channel_count; ++c)
-    if (out->data32[c]) std::memset(out->data32[c], 0, sizeof(float) * frames);
-
-  if (kDesc.isInstrument) {
-    // A synth writes; it never reads an input that doesn't exist.
-    for (uint32_t c = 0; c < nch; ++c) std::memset(chans[c], 0, sizeof(float) * frames);
-  } else if (process->audio_inputs_count > 0 && process->audio_inputs[0].data32 &&
-             process->audio_inputs[0].channel_count > 0) {
-    // Copy input to output when the host didn't give us in-place buffers.
-    const clap_audio_buffer_t* in = &process->audio_inputs[0];
-    for (uint32_t c = 0; c < nch; ++c) {
-      const float* src = in->data32[c < in->channel_count ? c : in->channel_count - 1];
-      if (src && src != chans[c]) std::memcpy(chans[c], src, sizeof(float) * frames);
-    }
-  } else {
-    // No input to copy -- none connected, or one with no channels, whose
-    // count - 1 would have indexed channel 4294967295. Silence, not whatever
-    // the output buffer held.
-    for (uint32_t c = 0; c < nch; ++c) std::memset(chans[c], 0, sizeof(float) * frames);
-  }
+  // A synth writes; it never reads an input that doesn't exist.
+  const clap_audio_buffer_t* const in = !kDesc.isInstrument && process->audio_inputs_count > 0
+                                            ? &process->audio_inputs[0] : nullptr;
+  processdetail::mainInputRows(in ? in->data32 : nullptr, in ? in->channel_count : 0, chans, nch, frames);
 
   sendTransport(inst->dsp, readTransport(process->transport));
 
-  float* zero = inst->scSilence.empty() ? nullptr : inst->scSilence.data();
-  float* scChans[2] = {zero, zero};
-  if (process->audio_inputs_count > 1 && process->audio_inputs[1].data32 &&
-      process->audio_inputs[1].channel_count > 0) {
-    const clap_audio_buffer_t* sc = &process->audio_inputs[1];
-    scChans[0] = sc->data32[0];
-    scChans[1] = sc->data32[sc->channel_count > 1 ? 1 : 0];
-  }
-  AudioBlock<float> scBlock(scChans, scChans[0] ? 2 : 0, scChans[0] ? frames : 0);
+  const clap_audio_buffer_t* const sc = process->audio_inputs_count > 1 ? &process->audio_inputs[1] : nullptr;
+  float* scChans[2];
+  AudioBlock<float> scBlock = processdetail::sidechainBlock(sc ? sc->data32 : nullptr, sc ? sc->channel_count : 0,
+                                                            inst->scSilence, scChans, frames);
 
   AudioBlock<float> block(chans, nch, frames);
 
@@ -4251,20 +4298,10 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
   AudioBlock<float>* const auxBlocks = inst->aux32.blocks;
   const uint32_t nAux = numAuxOutputs();
   for (uint32_t b = 0; b < nAux; ++b) {
-    float** const auxRow = inst->aux32.row(b);
-    const uint32_t portIndex = 1 + b;
-    uint32_t width = 0;
-    if (portIndex < process->audio_outputs_count) {
-      const clap_audio_buffer_t& ab = process->audio_outputs[portIndex];
-      if (ab.data32) {
-        width = ab.channel_count;
-        const uint32_t want = auxBusChannels(b);
-        if (width > want) width = want;
-        if (width > kMaxAudioChannels) width = kMaxAudioChannels;
-        for (uint32_t c = 0; c < width; ++c) auxRow[c] = ab.data32[c];
-      }
-    }
-    auxBlocks[b] = AudioBlock<float>(auxRow, width, width ? frames : 0);
+    const clap_audio_buffer_t* const ab =
+        1 + b < process->audio_outputs_count ? &process->audio_outputs[1 + b] : nullptr;
+    auxBlocks[b] = processdetail::auxOutputBlock(ab ? ab->data32 : nullptr, ab ? ab->channel_count : 0,
+                                                 auxBusChannels(b), inst->aux32.row(b), frames);
   }
 
   inst->midiOut.clear();
@@ -5433,7 +5470,9 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
       // Straight through, on this thread: the webview callback IS the main
       // thread, and the host's menu is modal -- queueing it for the audio
       // thread would be putting a popup menu in the audio callback.
-      showHostContextMenu(inst, msg.index, msg.x, msg.y);
+      // The page counts in its own pixels and the host in the window's: above
+      // 100% the menu opened up and to the left of the click.
+      showHostContextMenu(inst, msg.index, (int) (msg.x * inst->guiScale), (int) (msg.y * inst->guiScale));
       return;
     case BridgeMessage::Kind::LoadPreset:
       // Every value goes through the same queue a knob uses, so a preset is
@@ -5904,9 +5943,11 @@ inline bool guiSetParent(const clap_plugin_t* plugin, const clap_window_t* windo
     if (!inst->nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams, makeEditorHost(inst),
                                  (int) inst->guiWidth, (int) inst->guiHeight))
       return false;
-    // Only when the host has actually said something. Left alone otherwise, so
-    // the screen's own answer -- which the peer has already applied -- stands.
-    if (inst->guiScale != 1.0) inst->nativeEditor.setScale((float) inst->guiScale);
+    // Also when the host has said nothing, or 1: get_size() told it a size at
+    // that scale, and the peer opens at the screen's own. On a 150% screen
+    // the editor was drawn half as big again as the window it was given, and
+    // the right and the bottom of it cut off.
+    inst->nativeEditor.setScale((float) inst->guiScale);
     if (!registerEditorPump(inst)) {
       // Nothing will deliver input to this window. Closing it and answering no
       // lets the host fall back or report a real failure, rather than showing
@@ -5944,7 +5985,7 @@ inline bool guiSetParent(const clap_plugin_t* plugin, const clap_window_t* windo
   if (gfx::NativeEditor::isAvailable() &&
       inst->nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams, makeEditorHost(inst),
                               (int) inst->guiWidth, (int) inst->guiHeight)) {
-    if (inst->guiScale != 1.0) inst->nativeEditor.setScale((float) inst->guiScale);
+    inst->nativeEditor.setScale((float) inst->guiScale);
     inst->guiIsNative = true;
     if (registerEditorPump(inst)) return true;
     inst->nativeEditor.close();

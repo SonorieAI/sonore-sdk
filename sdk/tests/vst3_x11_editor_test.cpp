@@ -17,6 +17,7 @@ int main() {
 }
 #else
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <dlfcn.h>
@@ -360,6 +361,27 @@ int main(int argc, char** argv) {
     view->lpVtbl->removed(view);
     view->lpVtbl->release(view);
     XDestroyWindow(d, parent);
+  }
+
+  // The desktop at 150% and a host that never mentions it: the editor is the
+  // size the host was told, not the screen's idea of it cut to that window.
+  std::printf("\n-- a desktop at 150%%, and a host that does not say so --\n");
+  {
+    const char dpi[] = "Xft.dpi:\t144\n";
+    XChangeProperty(d, DefaultRootWindow(d), XA_RESOURCE_MANAGER, XA_STRING, 8, PropModeReplace,
+                    (const unsigned char*) dpi, (int) sizeof(dpi) - 1);
+    XSync(d, 0);
+    const int plain = width;
+    check(open() && width == plain, "it is told the plain size");
+    run(100);
+    XWindowAttributes at{};
+    if (const Window drawn = childOf(d, parent)) XGetWindowAttributes(d, drawn, &at);
+    std::printf("  ---- %dx%d, for a host that was told %dx%d ----\n", at.width, at.height, width, height);
+    check(at.width == width && at.height == height, "and the editor is that size");
+    close(true);
+    XDestroyWindow(d, parent);
+    XDeleteProperty(d, DefaultRootWindow(d), XA_RESOURCE_MANAGER);
+    XSync(d, 0);
   }
 
   std::printf("\n-- a host with no run loop --\n");

@@ -710,9 +710,10 @@ public:
   /**
    * What one logical unit is worth on this display.
    *
-   * The host's answer, when it has one -- it may be compositing our view into a
-   * surface it scales itself, which is a thing only it can know. Otherwise the
-   * peer has already asked the screen and this is never called.
+   * The host's answer -- it may be compositing our view into a surface it
+   * scales itself, which is a thing only it can know -- or, from a host that
+   * gives none, the scale of the size it was told. Until this is called the
+   * editor is drawn at what the peer asked the screen.
    *
    * The window keeps its LOGICAL size across the change, which is the point: the
    * editor stays the same physical size on the desk and gains pixels.

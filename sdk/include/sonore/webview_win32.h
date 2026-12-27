@@ -429,6 +429,7 @@ public:
 private:
   /** Set when the shared environment could not be had; read by create(). */
   [[maybe_unused]] bool runtimeMissing_ = false; // unread when built without WebView2
+  [[maybe_unused]] int foldersTried_ = 0;        // likewise: see anotherFolder
 
 public:
 
@@ -468,6 +469,7 @@ public:
 
 #if defined(SONORE_HAS_WEBVIEW2)
     runtimeMissing_ = false;
+    foldersTried_ = 0;
     startWebView();
     if (runtimeMissing_) {
       // Known NOW, not later: CreateCoreWebView2EnvironmentWithOptions
@@ -794,17 +796,51 @@ private:
    * always load-bearing: the folder lives under LOCALAPPDATA. Letting
    * WebView2 default to the host EXE's directory fails inside Program Files
    * and takes the editor down with it.
+   *
+   * One folder for everybody is also one that somebody else can hold. A
+   * folder has one browser, and a second process gets no webview from it
+   * unless it asks with the very settings the browser was started with: a
+   * host with WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS set, a session of
+   * another desktop. Every other Sonore editor on the machine then said "The
+   * webview could not be created" for as long as that one was open. So a
+   * folder that gives nothing is left for the next of a few (anotherFolder).
    */
-  static void sharedEnvironment(std::function<void(ICoreWebView2Environment*)> onReady) {
-    static ICoreWebView2Environment* env = nullptr;
-    static std::vector<std::function<void(ICoreWebView2Environment*)>>* pending = nullptr;
+  struct Shared {
+    ICoreWebView2Environment* env = nullptr;
+    std::vector<std::function<void(ICoreWebView2Environment*)>>* pending = nullptr;
+    int folder = 0;
+    HRESULT error = S_OK; ///< why `env` is null, once a creation has failed
+  };
+  static Shared& shared() {
+    static Shared s;
+    return s;
+  }
+  static constexpr int kFolders = 4;
 
-    if (env) {
-      onReady(env);
+  /** `failed` gave no webview (null: no environment came at all). Whether to
+   *  start again: false when this editor has tried every folder. The first
+   *  editor to say so moves everyone on; one that failed beside it finds
+   *  that done. The environment left is not released: another editor's
+   *  handler may still be on its way with it, and there are kFolders at
+   *  most. */
+  bool anotherFolder(ICoreWebView2Environment* failed) {
+    if (++foldersTried_ >= kFolders) return false;
+    Shared& s = shared();
+    if (s.env == failed && !s.pending) {
+      s.env = nullptr;
+      s.folder = (s.folder + 1) % kFolders;
+    }
+    return true;
+  }
+
+  static void sharedEnvironment(std::function<void(ICoreWebView2Environment*)> onReady) {
+    Shared& s = shared();
+    if (s.env) {
+      onReady(s.env);
       return;
     }
-    if (pending) { // creation already in flight: join it
-      pending->push_back(std::move(onReady));
+    if (s.pending) { // creation already in flight: join it
+      s.pending->push_back(std::move(onReady));
       return;
     }
 
@@ -813,20 +849,25 @@ private:
       onReady(nullptr);
       return;
     }
-    const std::wstring folder = std::wstring(appData) + L"\\Sonore\\WebView2";
+    std::wstring folder = std::wstring(appData) + L"\\Sonore\\WebView2";
+    if (s.folder > 0) folder += L"-" + std::to_wstring(s.folder + 1);
     createFolders(folder);
 
-    pending = new std::vector<std::function<void(ICoreWebView2Environment*)>>();
-    pending->push_back(std::move(onReady));
+    s.pending = new std::vector<std::function<void(ICoreWebView2Environment*)>>();
+    s.pending->push_back(std::move(onReady));
 
     auto* handler = new EnvHandler([](HRESULT hr, ICoreWebView2Environment* created) -> HRESULT {
+      Shared& done = shared();
+      done.error = hr;
       if (SUCCEEDED(hr) && created) {
-        env = created;
-        env->AddRef(); // process-lifetime, on purpose: every future editor uses it
+        done.env = created;
+        created->AddRef(); // process-lifetime, on purpose: every future editor uses it
+      } else {
+        created = nullptr;
       }
-      auto* waiters = pending;
-      pending = nullptr; // cleared BEFORE the callbacks, so a retry from one is clean
-      for (auto& waiter : *waiters) waiter(env);
+      auto* waiters = done.pending;
+      done.pending = nullptr; // cleared BEFORE the callbacks, so a retry from one is clean
+      for (auto& waiter : *waiters) waiter(created);
       delete waiters;
       return S_OK;
     });
@@ -834,8 +875,9 @@ private:
         CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), nullptr, handler);
     handler->Release();
     if (FAILED(hr)) {
-      auto* waiters = pending;
-      pending = nullptr;
+      s.error = hr;
+      auto* waiters = s.pending;
+      s.pending = nullptr;
       for (auto& waiter : *waiters) waiter(nullptr);
       delete waiters;
     }
@@ -858,12 +900,18 @@ private:
     sharedEnvironment([this, alive](ICoreWebView2Environment* env) {
       if (!alive->load()) return; // the editor closed while Edge was starting
       if (!env) {
+        const bool absent = shared().error == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        if (!absent && anotherFolder(nullptr)) {
+          startWebView();
+          return;
+        }
         // Synchronously, from inside create(), when the runtime is absent:
         // create() sees this and reports failure. Asynchronously -- an
         // environment that failed to start after all -- the window is
         // already the host's, and the message is what is left to show.
         runtimeMissing_ = true;
-        setStatusText("Microsoft Edge WebView2 Runtime is not installed.");
+        setStatusText(absent ? "Microsoft Edge WebView2 Runtime is not installed."
+                             : "The webview could not be created.");
         return;
       }
       auto* controllerHandler =
@@ -876,9 +924,10 @@ private:
               return S_OK;
             }
             if (FAILED(hr2) || !c) {
-              setStatusText("The webview could not be created.");
+              controllerFailed(env);
               return S_OK;
             }
+            foldersTried_ = 0;
             controller_ = c;
             controller_->AddRef();
             controller_->get_CoreWebView2(&webview_);
@@ -899,14 +948,24 @@ private:
             loadPage(env);
             return S_OK;
           });
-      env->CreateCoreWebView2Controller(hwnd_, controllerHandler);
+      const HRESULT asked = env->CreateCoreWebView2Controller(hwnd_, controllerHandler);
       // The API holds its own reference now; keeping ours would leak the
       // handler once per editor open.
       controllerHandler->Release();
+      if (FAILED(asked)) { // refused at once: the handler never runs
+        controllerFailed(env);
+        return;
+      }
       // Second in line, behind this editor's own controller.
       detail::BrowserKeepAlive::editorOpened(env);
       keepAliveCounted_ = true;
     });
+  }
+
+  void controllerFailed(ICoreWebView2Environment* env) {
+    closeWebView(); // its place in the keep-alive; there is no webview
+    if (anotherFolder(env)) startWebView();
+    else setStatusText("The webview could not be created.");
   }
 
   void configure() {
