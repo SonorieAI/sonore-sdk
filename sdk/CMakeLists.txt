@@ -1186,6 +1186,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(desktop_fonts_test PRIVATE sonore_sdk Threads::Threads)
     add_test(NAME desktop_fonts COMMAND desktop_fonts_test)
   endif()
+  # Where a host finds what is installed, in folders the test makes.
+  add_executable(plugin_folders_test tests/plugin_folders_test.cpp)
+  target_link_libraries(plugin_folders_test PRIVATE sonore_sdk ${CMAKE_DL_LIBS})
+  if(NOT WIN32)
+    target_link_libraries(plugin_folders_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME plugin_folders COMMAND plugin_folders_test)
   # Wheels and MPE from an editor, native or a page, to the DSP.
   add_executable(editor_midi_test tests/editor_midi_test.cpp)
   target_link_libraries(editor_midi_test PRIVATE sonore_sdk)

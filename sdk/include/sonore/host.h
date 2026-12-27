@@ -11182,6 +11182,18 @@ inline std::string clapBinaryPath(const std::string& given) {
 #endif
 }
 
+namespace detail {
+/** Whether a file or bundle of this name is one pluginFilesIn() offers. */
+inline bool isPluginFileName(const std::string& name) {
+  if (hasExtension(name, ".clap") || hasExtension(name, ".vst3") || hasExtension(name, ".lv2")) return true;
+#if defined(__APPLE__)
+  // An Audio Unit bundle, described from its Info.plist (host_au.h).
+  if (hasExtension(name, ".component")) return true;
+#endif
+  return false;
+}
+} // namespace detail
+
 /** Every file in a folder that MIGHT be a plugin, by name alone.
  *
  *  Nothing is opened here. That separation is what lets a caller decide, per
@@ -11200,9 +11212,7 @@ inline std::vector<std::string> pluginFilesIn(const std::string& directory) {
     do {
       const std::string name = pathio::narrow(fd.cFileName);
       if (name == "." || name == "..") continue;
-      if (detail::hasExtension(name, ".clap") ||
-          detail::hasExtension(name, ".vst3") ||
-          detail::hasExtension(name, ".lv2"))
+      if (detail::isPluginFileName(name))
         candidates.push_back(directory + "\\" + name);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -11212,14 +11222,7 @@ inline std::vector<std::string> pluginFilesIn(const std::string& directory) {
     while (struct dirent* e = readdir(dir)) {
       const std::string name = e->d_name;
       if (name == "." || name == "..") continue;
-      if (detail::hasExtension(name, ".clap") ||
-          detail::hasExtension(name, ".vst3") ||
-          detail::hasExtension(name, ".lv2")
-#if defined(__APPLE__)
-          // An Audio Unit bundle, described from its Info.plist (host_au.h).
-          || detail::hasExtension(name, ".component")
-#endif
-      )
+      if (detail::isPluginFileName(name))
         candidates.push_back(directory + "/" + name);
     }
     closedir(dir);
@@ -11234,6 +11237,175 @@ inline std::vector<std::string> pluginFilesIn(const std::string& directory) {
   // directory index that way; Linux does not.
   std::sort(candidates.begin(), candidates.end());
   return candidates;
+}
+
+namespace detail {
+/** False for a folder already in `seen`, by what it is rather than what it
+ *  is called: a link back up the tree has a new path each time round. */
+inline bool firstVisit(const std::string& directory, std::set<std::pair<uint64_t, uint64_t>>& seen) {
+  uint64_t disk = 0, file = 0;
+#if defined(_WIN32)
+  const HANDLE h = CreateFileW(pathio::widenPath(directory.c_str()).c_str(), 0,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS /* a folder */, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool known = GetFileInformationByHandle(h, &info) != 0;
+  CloseHandle(h);
+  if (!known) return true; // a disk that does not say: the depth limit is left
+  disk = info.dwVolumeSerialNumber;
+  file = ((uint64_t) info.nFileIndexHigh << 32) | info.nFileIndexLow;
+#else
+  struct stat info {};
+  if (stat(directory.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) return false;
+  disk = (uint64_t) info.st_dev;
+  file = (uint64_t) info.st_ino;
+#endif
+  return seen.insert({disk, file}).second;
+}
+
+inline void addPluginFilesBelow(const std::string& directory, int depth,
+                                std::set<std::pair<uint64_t, uint64_t>>& seen, std::vector<std::string>& out) {
+  if (!firstVisit(directory, seen)) return;
+  std::vector<std::string> below;
+  for (const FileEntry& e : listDirectory(directory, {}, true, true)) {
+    if (isPluginFileName(e.name)) out.push_back(e.path); // a bundle too: what is in it is its own
+    else if (e.isDirectory && e.name[0] != '.') below.push_back(e.path);
+  }
+  if (depth > 0)
+    for (const std::string& folder : below) addPluginFilesBelow(folder, depth - 1, seen, out);
+}
+
+/** The folders of a PATH-like variable, in order. */
+inline std::vector<std::string> foldersIn(const char* variable) {
+  std::vector<std::string> out;
+#if defined(_WIN32)
+  const char separator = ';';
+#else
+  const char separator = ':';
+#endif
+  const std::string list = pathio::environment(variable);
+  for (size_t at = 0; at < list.size();) {
+    size_t end = list.find(separator, at);
+    if (end == std::string::npos) end = list.size();
+    if (end > at) out.push_back(list.substr(at, end - at));
+    at = end + 1;
+  }
+  return out;
+}
+} // namespace detail
+
+/**
+ * pluginFilesIn() for a folder and the folders inside it, each once however
+ * it is linked to, `depth` levels down. Makers install into folders of their
+ * own -- `VST3/Maker/Plugin.vst3` -- and CLAP and VST3 both ask a host to
+ * look there. For a folder plugins are installed in; the whole of a disk is
+ * a long walk that ends in loading code nobody pointed at.
+ */
+inline std::vector<std::string> pluginFilesBelow(const std::string& directory, int depth = 8) {
+  std::vector<std::string> out;
+  std::set<std::pair<uint64_t, uint64_t>> seen;
+  detail::addPluginFilesBelow(directory, depth, seen, out);
+  return out;
+}
+
+/**
+ * Where plugins of a format are installed on this platform: "CLAP", "VST3",
+ * "LV2", "AU" or "LADSPA", or all of them for an empty `format`. The user's
+ * own folder comes before the machine's, and no folder is listed twice; one
+ * that does not exist is listed all the same, for a settings page to show.
+ *
+ * As each format's specification has it: CLAP_PATH adds folders for CLAP;
+ * LV2_PATH and LADSPA_PATH, when set, are the whole list for theirs.
+ */
+inline std::vector<std::string> standardPluginFolders(const std::string& format = std::string()) {
+  std::vector<std::string> out;
+  const auto add = [&out](const std::string& folder) {
+    if (std::find(out.begin(), out.end(), folder) == out.end()) out.push_back(folder);
+  };
+  const auto addAll = [&add](const std::vector<std::string>& folders) {
+    for (const std::string& folder : folders) add(folder);
+  };
+  const auto under = [&add](const char* variable, const char* rest) {
+    const std::string base = pathio::environment(variable);
+    if (!base.empty()) add(base + rest);
+  };
+  (void) under;
+  const auto wants = [&format](const char* name) { return format.empty() || format == name; };
+
+  if (wants("CLAP")) {
+    addAll(detail::foldersIn("CLAP_PATH"));
+#if defined(_WIN32)
+    under("LOCALAPPDATA", "\\Programs\\Common\\CLAP");
+    under("COMMONPROGRAMFILES", "\\CLAP");
+#elif defined(__APPLE__)
+    under("HOME", "/Library/Audio/Plug-Ins/CLAP");
+    add("/Library/Audio/Plug-Ins/CLAP");
+#else
+    under("HOME", "/.clap");
+    addAll({"/usr/local/lib/clap", "/usr/lib/clap", "/usr/lib64/clap"});
+#endif
+  }
+  if (wants("VST3")) {
+#if defined(_WIN32)
+    under("LOCALAPPDATA", "\\Programs\\Common\\VST3");
+    under("COMMONPROGRAMFILES", "\\VST3");
+#elif defined(__APPLE__)
+    under("HOME", "/Library/Audio/Plug-Ins/VST3");
+    add("/Library/Audio/Plug-Ins/VST3");
+#else
+    under("HOME", "/.vst3");
+    addAll({"/usr/local/lib/vst3", "/usr/lib/vst3", "/usr/lib64/vst3"});
+#endif
+  }
+  if (wants("LV2")) {
+    const std::vector<std::string> named = detail::foldersIn("LV2_PATH");
+    addAll(named);
+    if (named.empty()) {
+#if defined(_WIN32)
+      under("APPDATA", "\\LV2");
+      under("COMMONPROGRAMFILES", "\\LV2");
+#else
+      under("HOME", "/.lv2");
+#if defined(__APPLE__)
+      under("HOME", "/Library/Audio/Plug-Ins/LV2");
+      add("/Library/Audio/Plug-Ins/LV2");
+#endif
+      addAll({"/usr/local/lib/lv2", "/usr/lib/lv2", "/usr/lib64/lv2"});
+#endif
+    }
+  }
+#if defined(__APPLE__)
+  if (wants("AU")) {
+    under("HOME", "/Library/Audio/Plug-Ins/Components");
+    add("/Library/Audio/Plug-Ins/Components");
+  }
+#endif
+  if (wants("LADSPA")) addAll(LADSPAPluginFormat::defaultLocationsToSearch());
+  return out;
+}
+
+/**
+ * The plugin files in standardPluginFolders(format) and the folders inside
+ * them, each once. Names only, nothing opened: give them to
+ * scanFilesCached() (plugin_cache.h), which opens each and survives one that
+ * crashes. An AUv3 is in an app and not in a folder: AudioUnitPluginFormat
+ * lists those.
+ */
+inline std::vector<std::string> installedPluginFiles(const std::string& format = std::string()) {
+  std::vector<std::string> out;
+  std::set<std::pair<uint64_t, uint64_t>> seen; // /usr/lib64 is /usr/lib on some systems
+  if (format != "LADSPA")
+    for (const std::string& folder : standardPluginFolders(format)) detail::addPluginFilesBelow(folder, 8, seen, out);
+  // A LADSPA library is a .so like any other, so only its own folders are
+  // looked in, and not below them.
+  if (format.empty() || format == "LADSPA") {
+    seen.clear();
+    for (const std::string& folder : LADSPAPluginFormat::defaultLocationsToSearch())
+      if (detail::firstVisit(folder, seen))
+        for (const std::string& file : LADSPAPluginFormat::filesIn(folder)) out.push_back(file);
+  }
+  return out;
 }
 
 /** Open ONE file and describe whatever plugins are inside it.
@@ -11351,9 +11523,9 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
  *  with the cached scan: the walk and the per-file load are the same code.
  *
  *  Not recursive, and that is on purpose: a scan that walks a whole drive is
- *  how a host ends up loading code it was never pointed at. A caller that
- *  wants a tree can walk it and call this per folder, which keeps the decision
- *  where it belongs. */
+ *  how a host ends up loading code it was never pointed at. pluginFilesBelow()
+ *  is the walk for a folder plugins are installed in, and
+ *  installedPluginFiles() the one for all of those. */
 inline std::vector<PluginDescription> scanDirectory(const std::string& directory) {
   std::vector<PluginDescription> found;
   for (const std::string& path : pluginFilesIn(directory)) {

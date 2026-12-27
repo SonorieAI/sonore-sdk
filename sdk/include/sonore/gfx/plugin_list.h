@@ -112,8 +112,12 @@ public:
   Button& removeButton() { return removeButton_; }
 
   /** Where the Scan button looks. Each format's files in each folder are
-   *  scanned: the bundle formats through pluginFilesIn, LADSPA through its
-   *  own filter. */
+   *  scanned, not those in folders inside it: the bundle formats through
+   *  pluginFilesIn, LADSPA through its own filter. For everything installed
+   *  on the machine, give the button this instead:
+   *
+   *      list.scanButton().onClick = [&list] { list.scanFiles(host::installedPluginFiles()); };
+   */
   void setScanDirectories(std::vector<std::string> directories) {
     scanDirectories_ = std::move(directories);
   }

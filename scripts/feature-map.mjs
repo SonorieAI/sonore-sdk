@@ -488,7 +488,8 @@ const MAP = [
   ["processors", "KnownPluginList", "PluginCache", "class PluginCache"],
   ["processors", "AudioPluginFormat (hosting)", "host.h", "class Vst3Plugin"],
   ["processors", "PluginDirectoryScanner",
-   "host.h scanDirectory(); plugin_cache.h scanDirectoryCached() keeps what it found",
+   "host.h scanDirectory(), and installedPluginFiles() for the folders plugins are " +
+   "installed in; plugin_cache.h scanDirectoryCached() keeps what it found",
    "std::vector<PluginDescription> scanDirectory("],
   ["processors", "AudioUnitPluginFormat (hosting an Audio Unit)",
    "host_au.h, included by host.h: AudioUnitPluginFormat scans the AU registry by " +

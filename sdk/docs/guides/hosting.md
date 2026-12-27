@@ -28,6 +28,13 @@ the host. `sonore::host::scanDirectoryCached` keeps a
   disk, so a plugin that kills the process is blacklisted on the next run
   instead of killing it again.
 
+Which files: `sonore::host::installedPluginFiles()` lists every plugin installed
+on the machine, or those of one format, `"CLAP"`, `"VST3"`, `"LV2"`, `"AU"` or
+`"LADSPA"`. It looks in the folders each format's specification names
+(`standardPluginFolders()`) and in the folders inside them, where many makers
+install, and opens nothing. Hand the list to `scanFilesCached()`. The example
+below scans one folder it is given.
+
 ```cpp
 // test-compile
 #include <sonore/plugin_cache.h>
