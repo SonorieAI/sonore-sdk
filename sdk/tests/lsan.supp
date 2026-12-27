@@ -9,3 +9,10 @@
 # clone() says. fuzz_javascript copies whatever a random script answers and
 # lets it go.
 leak:Access::cloneValue
+#
+# fontconfig, reading its own settings: 256 bytes for each <pattern> in an
+# <acceptfont> or <rejectfont>, which some systems have (GitHub's runners do).
+# A program that only calls FcInit() leaks the same, in 2.15.0. It is named by
+# the XML parser, which only that reading goes through, so a pattern the SDK
+# itself asks for and does not free is still a finding.
+leak:libexpat.so

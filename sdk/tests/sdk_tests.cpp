@@ -42343,8 +42343,9 @@ static void testExportOverAnother() {
         "and who may read it is as it was");
   const std::string twin = (folder / "twin.wav").string();
   fs::create_hard_link(path, twin, ec);
-  check(sonore::writeWav(path.c_str(), sound.data(), 400, 1, 48000) && framesIn(twin) == 400,
-        "a file with two names is written under both");
+  if (!ec) // which Android lets no app do
+    check(sonore::writeWav(path.c_str(), sound.data(), 400, 1, 48000) && framesIn(twin) == 400,
+          "a file with two names is written under both");
   fs::remove(twin, ec);
   check(sonore::writeWav("/dev/null", sound.data(), 100, 1, 48000) &&
             fs::is_character_file("/dev/null"),

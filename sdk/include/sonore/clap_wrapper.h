@@ -2391,11 +2391,16 @@ inline bool noteNameGet(const clap_plugin_t* plugin, uint32_t index, clap_note_n
 /** [main-thread] Whether the names moved since the host asked for them, said
  *  once for each time they do. */
 inline bool noteNamesMoved(Instance* inst) {
-  if (!HasNoteNames<SonoreDsp>::value || !inst->askedNoteNames) return false;
-  const uint64_t now = noteNamesHash(inst->dsp);
-  if (now == inst->noteNamesAsked) return false;
-  inst->noteNamesAsked = now;
-  return true;
+  if constexpr (HasNoteNames<SonoreDsp>::value) {
+    if (!inst->askedNoteNames) return false;
+    const uint64_t now = noteNamesHash(inst->dsp);
+    if (now == inst->noteNamesAsked) return false;
+    inst->noteNamesAsked = now;
+    return true;
+  } else {
+    (void) inst;
+    return false;
+  }
 }
 
 inline void announceNoteNamesIfChanged(Instance* inst) {

@@ -1765,8 +1765,9 @@ inline BOOL auShouldChangeToFormat(id self, SEL, id format, id bus) {
   if (!clapwrap::canPrepareFor(rate, 1)) return NO;
   for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
     if (bus == busAt(unit->outputBusArray, b + 1)) return channels == clapwrap::auxBusChannels(b) ? YES : NO;
-  if (clapwrap::TakesSidechain<SonoreDsp>::value && bus == busAt(unit->inputBusArray, 1))
-    return channels == 1 || channels == 2 ? YES : NO;
+  if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value) {
+    if (bus == busAt(unit->inputBusArray, 1)) return channels == 1 || channels == 2 ? YES : NO;
+  }
   if (!clapwrap::channelCountAllowed(channels)) return NO;
   return sendSuper<BOOL>(self, audioUnitBaseClass(), "shouldChangeToFormat:forBus:", format, bus);
 }
