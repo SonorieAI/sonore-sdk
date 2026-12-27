@@ -541,6 +541,9 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- Linux: a native editor has its text wherever the distribution keeps its fonts. The interface face was looked for at five paths, and on Fedora, NixOS and in a sandboxed host, where it is at none of them, labels were not drawn at all. What the paths do not find is now asked of fontconfig: the interface face, the code editor's, a character's fallback, the colour emoji, and the folders `FontMatcher` reads.
+- Windows: the same, where Windows is installed on a drive other than C:.
+- Android: emoji are drawn in colour, from the system's Noto Color Emoji.
 - `JsonValue::parse` reads a file that starts with a byte order mark, which Notepad and PowerShell put there; the whole of it was refused.
 - The on-screen MPE keyboard (`MPEKeyboardComponent`) is heard as it is played. It sent bends at MPE's 48 semitones without ever announcing its zone, so a plugin read them as an ordinary keyboard's 2 and a slide of four semitones came out as a sixth of one. It announces the zone and the bend range before its first note, unless a controller has configured the zone already. The other way round, an ordinary keyboard's pitch wheel was drawn four octaves wide (`setLegacyBendRange()` if the plugin has its own range), and Reset All Controllers left the next notes drawn bent.
 - `allNotesOff()` on the MPE keyboard ends the note the mouse is holding, which went on sounding. Both on-screen keyboards may be deleted from their own note callbacks.

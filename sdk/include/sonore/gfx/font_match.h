@@ -795,6 +795,16 @@ private:
       folders.push_back(home + "/.local/share/fonts");
     }
 #endif
+#if defined(SONORE_HAS_FONTCONFIG)
+    // And wherever else the desktop keeps them: NixOS, a sandboxed host, a
+    // folder the user added. Not one already walked as part of another.
+    for (const std::string& folder : detail::desktopFontFolders()) {
+      bool known = false;
+      for (const std::string& f : folders)
+        known = known || folder == f || folder.compare(0, f.size() + 1, f + "/") == 0;
+      if (!known) folders.push_back(folder);
+    }
+#endif
     // ── Walked in order, read in parallel, kept in order ──
     //
     // Almost all of the time is the file system's, not the parsing: opening,

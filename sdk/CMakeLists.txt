@@ -131,6 +131,9 @@ elseif(SONORE_GUI AND UNIX)
 elseif(SONORE_GUI)
   message(STATUS "Sonore GUI: no webview backend for this platform yet: "
                  "plugins build headless (hosts show generic controls)")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # system_font.h asks fontconfig at run time, with or without a webview.
+  target_link_libraries(sonore_sdk INTERFACE ${CMAKE_DL_LIBS})
 endif()
 if(ANDROID)
   # AAudio for the standalone's audio, the NDK's native window, input and
@@ -1177,6 +1180,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(param_indication_test tests/param_indication_test.cpp)
   target_link_libraries(param_indication_test PRIVATE sonore_sdk)
   add_test(NAME param_indication COMMAND param_indication_test)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Fonts in a folder no list of paths knows, found through fontconfig.
+    add_executable(desktop_fonts_test tests/desktop_fonts_test.cpp)
+    target_link_libraries(desktop_fonts_test PRIVATE sonore_sdk Threads::Threads)
+    add_test(NAME desktop_fonts COMMAND desktop_fonts_test)
+  endif()
   # Wheels and MPE from an editor, native or a page, to the DSP.
   add_executable(editor_midi_test tests/editor_midi_test.cpp)
   target_link_libraries(editor_midi_test PRIVATE sonore_sdk)

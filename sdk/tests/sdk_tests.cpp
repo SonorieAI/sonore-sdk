@@ -18813,7 +18813,19 @@ static void testGfxText() {
     const size_t read = fallbackFacesRead() - before;
     std::snprintf(msg, sizeof(msg), "a Thai letter and two characters nothing covers read %zu "
                   "more face file(s)%s", read, thai ? ", and the letter was found" : "");
-    check(read <= 4, msg);
+    check(read <= 5, msg); // four listed on Linux, and the one fontconfig names
+  }
+  // The lists of faces say C:, and Windows need not be there: installed on
+  // another drive, an editor had no text.
+  {
+#if defined(_WIN32)
+    const std::string windows = sonore::pathio::environment("WINDIR");
+    _putenv_s("WINDIR", "E:\\Win");
+    const std::string moved = sonore::gfx::detail::listedFontPath("C:/Windows/Fonts/segoeui.ttf");
+    _putenv_s("WINDIR", windows.c_str());
+    check(moved == "E:\\Win/Fonts/segoeui.ttf", "the fonts are looked for where Windows is");
+#endif
+    check(sonore::gfx::detail::listedFontPath("/usr/share/fonts/a.ttf") == "/usr/share/fonts/a.ttf", "any other path is left alone");
   }
 }
 
