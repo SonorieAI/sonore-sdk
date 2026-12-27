@@ -70,6 +70,17 @@ struct EditorHost {
   std::function<void(int note, float velocity)> noteOn;
   /** The on-screen key for `note`, a MIDI note number, was let go. */
   std::function<void(int note)> noteOff;
+  /**
+   * [main-thread] Any channel message to the DSP, for what noteOn and noteOff
+   * cannot say: a pitch or modulation wheel, a pedal, or an MPE keyboard's --
+   *
+   *     mpeKeyboard.onMpeMessage = host.sendMidi;
+   *
+   * It arrives with the block's MIDI, in the order sent, and is not reported
+   * to the host. System messages are ignored. Empty when the plugin takes no
+   * MIDI, and in an LV2 host that cannot carry it.
+   */
+  std::function<void(const MidiMessage&)> sendMidi;
 
   /**
    * The user right-clicked parameter `index`. Ask the HOST for its menu.

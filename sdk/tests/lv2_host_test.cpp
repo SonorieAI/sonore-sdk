@@ -1569,12 +1569,12 @@ int main(int argc, char** argv) {
       // plugin has to listen there as well -- it did not, and an LV2
       // instrument's on-screen keyboard played nothing. Key 101 is word 3's.
       noteSeq->atom.size = (uint32_t) sizeof(LV2_Atom_Sequence_Body); // the host quiet now
-      const auto keyIsDown = [&](uint8_t status, uint8_t velocity) {
+      const auto keyIsDown = [&](uint8_t status, uint8_t velocity, uint8_t data1 = 101) {
         req->body.size = 3;
         req->body.type = UridMap::mapCb(&urids, LV2_MIDI__MidiEvent);
         auto* bytes = (uint8_t*) req + sizeof(LV2_Atom_Event);
         bytes[0] = status;
-        bytes[1] = 101;
+        bytes[1] = data1;
         bytes[2] = velocity;
         controlSeq->atom.size =
             (uint32_t) (sizeof(LV2_Atom_Sequence_Body) + sizeof(LV2_Atom_Event) + 8);
@@ -1597,6 +1597,7 @@ int main(int argc, char** argv) {
       };
       check(keyIsDown(0x90, 100), "a key on the interface plays the instrument");
       check(!keyIsDown(0x80, 0), "\u2026and lets go of it");
+      check(keyIsDown(0x90, 100) && !keyIsDown(0xB0, 0, 123), "\u2026and so does a controller it sends: all notes off");
     }
   }
 

@@ -1966,6 +1966,9 @@ inline void drainUiEvents(Instance* inst, const clap_output_events_t* out) {
       case UiEventQueue::Event::Kind::NoteOff:
         inst->midi.addEvent(MidiMessage::noteOff(0, e.index), 0);
         break;
+      case UiEventQueue::Event::Kind::Midi:
+        inst->midi.addEvent(e.message(), 0);
+        break;
     }
   }
 }
@@ -4787,6 +4790,13 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
       requestProcess(inst);
     };
   }
+  if (wantsMidiIn())
+    host.sendMidi = [inst](const MidiMessage& m) {
+      UiEventQueue::Event e;
+      if (!UiEventQueue::Event::midi(m, &e)) return;
+      inst->uiEvents.push(e);
+      requestProcess(inst);
+    };
 
   // ── Right-click reaches the host's own parameter menu ────────────────────
   //
@@ -5470,13 +5480,17 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = msg.note;
       break;
+    case BridgeMessage::Kind::Midi:
+      if (!midiEvent(msg, &e)) return;
+      break;
     default:
       return;
   }
   inst->uiEvents.push(e);
   // A note needs process() to sound and gains nothing from a flush; an edit
   // has to reach the host even with nothing processing.
-  if (e.kind != UiEventQueue::Event::Kind::NoteOn && e.kind != UiEventQueue::Event::Kind::NoteOff)
+  if (e.kind != UiEventQueue::Event::Kind::NoteOn && e.kind != UiEventQueue::Event::Kind::NoteOff &&
+      e.kind != UiEventQueue::Event::Kind::Midi)
     requestParamFlush(inst);
   else
     requestProcess(inst);

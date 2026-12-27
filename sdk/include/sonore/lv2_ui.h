@@ -194,20 +194,28 @@ inline void grab(const Lv2UiTouch* touch, int index, bool grabbed) {
  *  is the host's to connect. Dropped, an LV2 instrument's keyboard played
  *  nothing, in the one format where every other key of its page worked. */
 template <typename Ui>
-inline void writeNote(Ui* ui, int note, int velocity) {
-  if (!ui->write || !ui->uridMidiEvent || !ui->uridEventTransfer || note < 0 || note > 127) return;
-  if (velocity > 127) velocity = 127;
+inline void writeMidi(Ui* ui, const MidiMessage& m) {
+  if (!ui->write || !ui->uridMidiEvent || !ui->uridEventTransfer || !isChannelMessage(m.getRawStatus()))
+    return;
   struct {
     LV2_Atom atom;
     uint8_t bytes[3];
   } message{};
-  message.atom.size = 3;
+  const int size = shortMessageLength(m.getRawStatus());
+  message.atom.size = (uint32_t) size;
   message.atom.type = ui->uridMidiEvent;
-  message.bytes[0] = (uint8_t) (velocity > 0 ? 0x90 : 0x80);
-  message.bytes[1] = (uint8_t) note;
-  message.bytes[2] = (uint8_t) (velocity > 0 ? velocity : 0);
+  message.bytes[0] = (uint8_t) m.getRawStatus();
+  message.bytes[1] = (uint8_t) (m.getRawData1() & 0x7f);
+  message.bytes[2] = (uint8_t) (m.getRawData2() & 0x7f);
   ui->write(ui->controller, (uint32_t) lv2::portUiControl(),
-            (uint32_t) (sizeof(LV2_Atom) + 3), ui->uridEventTransfer, &message);
+            (uint32_t) (sizeof(LV2_Atom) + (size_t) size), ui->uridEventTransfer, &message);
+}
+/** A key on it: released for a velocity of 0. */
+template <class Ui>
+inline void writeNote(Ui* ui, int note, int velocity) {
+  if (note < 0 || note > 127) return;
+  writeMidi(ui, velocity > 0 ? MidiMessage(0x90, note, velocity > 127 ? 127 : velocity)
+                             : MidiMessage(0x80, note, 0));
 }
 } // namespace detail
 
@@ -260,6 +268,8 @@ inline gfx::EditorHost makeEditorHost(UiInstance* ui) {
     };
     host.noteOff = [ui](int note) { detail::writeNote(ui, note, 0); };
   }
+  if (clapwrap::wantsMidiIn() && ui->uridMidiEvent)
+    host.sendMidi = [ui](const MidiMessage& m) { detail::writeMidi(ui, m); };
   return host;
 }
 
@@ -573,6 +583,9 @@ inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
       return;
     case BridgeMessage::Kind::NoteOff:
       detail::writeNote(ui, m.note, 0);
+      return;
+    case BridgeMessage::Kind::Midi:
+      detail::writeMidi(ui, MidiMessage(m.index, m.note, m.velocity));
       return;
     case BridgeMessage::Kind::LoadPreset: {
       // What a host does with the bundle's presets.ttl: a value for every

@@ -1040,6 +1040,9 @@ inline void drainUiEvents(Unit* unit) {
       case UiEventQueue::Event::Kind::NoteOff:
         unit->shared.midi.addEvent(MidiMessage::noteOff(0, e.index), 0);
         break;
+      case UiEventQueue::Event::Kind::Midi:
+        unit->shared.midi.addEvent(e.message(), 0);
+        break;
       default:
         break; // gestures went to the host from the main thread
     }
@@ -1896,6 +1899,9 @@ inline void editorMessage(Unit* unit, const BridgeMessage& message) {
       if (message.note < 0 || message.note > 127) return;
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = message.note;
+      break;
+    case BridgeMessage::Kind::Midi:
+      if (!midiEvent(message, &e)) return;
       break;
     default:
       // ChooseFile and ContextMenu: an AUv3 has no way to ask its host for a

@@ -1177,6 +1177,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(param_indication_test tests/param_indication_test.cpp)
   target_link_libraries(param_indication_test PRIVATE sonore_sdk)
   add_test(NAME param_indication COMMAND param_indication_test)
+  # Wheels and MPE from an editor, native or a page, to the DSP.
+  add_executable(editor_midi_test tests/editor_midi_test.cpp)
+  target_link_libraries(editor_midi_test PRIVATE sonore_sdk)
+  target_include_directories(editor_midi_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME editor_midi COMMAND editor_midi_test)
   # The MIDI stack's portable half against the inputs a review broke it with.
   add_executable(midi_stack_test tests/midi_stack_test.cpp)
   target_link_libraries(midi_stack_test PRIVATE sonore_sdk)

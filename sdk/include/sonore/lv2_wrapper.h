@@ -904,17 +904,18 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
       }
     });
   }
-  // A key on the interface's own keyboard (lv2_ui.h's writeNote): on its atom
+  // What the interface plays (lv2_ui.h's writeMidi): on its atom
   // port, because the MIDI input is the host's. Read here, before the audio,
   // so it plays in this run, at the frame the host put it on; the rest of that
   // port is answered after it.
   if (self->uiControlIn && self->uiControlIn->atom.type == self->uridAtomSequence) {
     forEachAtomEvent(self->uiControlIn, [self, sampleCount](const LV2_Atom_Event* ev) {
-      if (ev->body.type != self->uridMidiEvent || ev->body.size != 3) return;
+      if (ev->body.type != self->uridMidiEvent || ev->body.size < 2 || ev->body.size > 3) return;
       const auto* bytes = (const uint8_t*) ev + sizeof(LV2_Atom_Event);
-      const int kind = bytes[0] & 0xf0;
-      if ((kind == 0x90 || kind == 0x80) && bytes[1] < 128 && bytes[2] < 128)
-        self->shared.midi.addEvent(MidiMessage(bytes[0], bytes[1], bytes[2]),
+      const int d2 = ev->body.size == 3 ? bytes[2] : 0;
+      if (isChannelMessage(bytes[0]) && (int) ev->body.size == shortMessageLength(bytes[0]) &&
+          bytes[1] < 128 && d2 < 128)
+        self->shared.midi.addEvent(MidiMessage(bytes[0], bytes[1], d2),
                                    frameInRun(ev->time.frames, sampleCount));
     });
   }

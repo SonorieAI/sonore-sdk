@@ -444,6 +444,8 @@ inline bool webviewMayNavigate(const std::string& uri) {
  *                                decibels (0 if the DSP does not declare
  *                                gainReduction())
  *   sonore.noteOn/noteOff        instruments with an on-screen keyboard
+ *   sonore.midi(status,d1,d2)    any channel message: a pitch or modulation
+ *                                wheel, or an MPE keyboard's
  *   'sonore:ready' event         fired once the bridge is populated
  *
  * `values`, when given, holds the plugin's parameters as they are NOW, one
@@ -751,6 +753,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "post({type:'spectrum',on:1,input:specIn?1:0});}},\n";
   js += "  noteOn:function(n,v){post({type:'noteOn',note:n|0,velocity:v===undefined?100:v|0});},\n";
   js += "  noteOff:function(n){post({type:'noteOff',note:n|0});},\n";
+  js += "  midi:function(s,a,b){post({type:'midi',status:s|0,data1:a|0,data2:b|0});},\n";
   // Right-click on a control -> the HOST's menu, not ours. MIDI learn, "remove
   // automation", "show in mixer" are things only the host can offer, and a
   // plugin that swallows the right-click hides them all. Coordinates are
@@ -1061,6 +1064,10 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
  * stayed open. An edit of a parameter with none waiting is refused, which
  * loses only the host's report of it: every wrapper writes the parameter on
  * the main thread as well as queueing it.
+ *
+ * A MIDI message is one or the other: what a wheel, a finger's pressure or a
+ * continuous controller sends is treated as a parameter edit is, and what must
+ * not go missing -- notes, a pedal, a bank and program, an RPN -- as a note.
  */
 class UiEventQueue {
 public:
@@ -1074,11 +1081,42 @@ public:
       GestureBegin, ///< the user took hold of parameter `index`
       GestureEnd,   ///< the user let go of parameter `index`
       NoteOn,       ///< note `index` pressed with velocity `value`
-      NoteOff       ///< note `index` released
+      NoteOff,      ///< note `index` released
+      Midi          ///< a channel message, packed by midi() and read by message()
     };
     Kind kind = Kind::ParamSet; ///< which of the above; decides what index and value mean
     int32_t index = 0; ///< param index, or MIDI note 0..127
     float value = 0.0f; ///< plain param value, or velocity 1..127
+
+    /** `m` as an event, for a channel message (note, wheel, controller,
+     *  pressure, program). False, with `out` as it was, for any other.
+     *  `index` says what moves -- status, and the note or controller number --
+     *  and `value` where to, so a later move can take an earlier one's place. */
+    static bool midi(const MidiMessage& m, Event* out) {
+      const int status = m.getRawStatus();
+      if (!isChannelMessage(status)) return false;
+      const int type = status & 0xF0, d1 = m.getRawData1() & 0x7F, d2 = m.getRawData2() & 0x7F;
+      out->kind = Kind::Midi;
+      out->index = status | (type < 0xC0 ? d1 << 8 : 0);
+      out->value = (float) (type < 0xC0 ? d2 : type == 0xE0 ? d1 | d2 << 7 : d1);
+      return true;
+    }
+    /** The message a Midi event carries. */
+    MidiMessage message() const {
+      const int status = index & 0xFF, type = status & 0xF0, v = (int) value;
+      if (type < 0xC0) return MidiMessage(status, (index >> 8) & 0x7F, v & 0x7F);
+      return MidiMessage(status, v & 0x7F, type == 0xE0 ? (v >> 7) & 0x7F : 0);
+    }
+    /** Whether a later one of the same `index` makes this one old news. */
+    bool replaceable() const {
+      if (kind != Kind::Midi) return kind == Kind::ParamSet;
+      const int status = index & 0xF0, cc = (index >> 8) & 0x7F;
+      if (status != 0xB0) return status == 0xA0 || status == 0xD0 || status == 0xE0;
+      // Not a bank select, a data entry, a pedal or switch, a parameter
+      // number or a channel mode: each of those is a step, not a position.
+      return cc != 0 && cc != 6 && cc != 32 && cc != 38 && !(cc >= 64 && cc <= 69) &&
+             !(cc >= 96 && cc <= 101) && cc < 120;
+    }
   };
 
   /** [main thread] False when the ring is full for this kind and, for a
@@ -1087,9 +1125,9 @@ public:
     const size_t w = write_.load(std::memory_order_relaxed);
     const size_t next = (w + 1) % kCapacity;
     const size_t used = (w + kCapacity - read_.load(std::memory_order_acquire)) % kCapacity;
-    const size_t room = e.kind == Event::Kind::ParamSet ? kCapacity - 1 - kReserved : kCapacity - 1;
+    const size_t room = e.replaceable() ? kCapacity - 1 - kReserved : kCapacity - 1;
     if (used >= room) {
-      if (e.kind != Event::Kind::ParamSet) return false;
+      if (!e.replaceable()) return false;
       const Replaced done = replaceLast(e, w, used);
       if (done != Replaced::TooLate) return done == Replaced::Yes;
       // The audio thread took that very slot as it was written, so it is
@@ -1156,7 +1194,7 @@ private:
   enum class Replaced { Yes, No, TooLate };
   /**
    * [main thread] Put `e`'s value in the last edit still waiting for its
-   * parameter. The slot may be the one the audio thread is taking: it says
+   * parameter, or its controller. The slot may be the one the audio thread is taking: it says
    * which it takes and then reads the value, this writes the value and then
    * asks which was taken, all in one total order, so either it read the new
    * value or this hears that it may not have.
@@ -1165,8 +1203,8 @@ private:
     const uint64_t stale = staleBefore_.load(std::memory_order_relaxed);
     for (size_t back = 1; back <= used; ++back) {
       Slot& slot = slots_[(w + kCapacity - back) % kCapacity];
-      if (slot.event.kind != Event::Kind::ParamSet || slot.event.index != e.index) continue;
-      if (slot.serial < stale) return Replaced::No; // it will be skipped, and so would this
+      if (slot.event.kind != e.kind || slot.event.index != e.index) continue;
+      if (e.kind == Event::Kind::ParamSet && slot.serial < stale) return Replaced::No; // it will be skipped, and so would this
       slot.value.store(e.value, std::memory_order_seq_cst);
       return taken_.load(std::memory_order_seq_cst) <= slot.serial ? Replaced::Yes : Replaced::TooLate;
     }
@@ -1374,6 +1412,7 @@ struct BridgeMessage {
     GestureEnd,   ///< the page let go of parameter `index`
     NoteOn,       ///< play `note` at `velocity` (100 when the page sent none)
     NoteOff,      ///< release `note`
+    Midi,         ///< a channel message: status in `index`, its data in `note` and `velocity` (midiEvent())
     LoadPreset,   ///< load factory preset `index`, 0-based
     /** One of the user's own presets. `mode` says what to do: "watch" (send
      *  the list, and every change of it), "load", "save" (over the current
@@ -1487,6 +1526,14 @@ public:
       case BridgeMessage::Kind::NoteOff:
         if (m.note >= 0 && m.note < 128) notes_.set((size_t) m.note, m.kind == BridgeMessage::Kind::NoteOn);
         break;
+      case BridgeMessage::Kind::Midi: {
+        const int status = m.index & 0xF0;
+        if (status != 0x90 && status != 0x80) break;
+        const bool on = status == 0x90 && m.velocity > 0;
+        if (on && hidden_) return;
+        midiNotes_.set((size_t) ((m.index & 0x0F) * 128 + (m.note & 0x7F)), on);
+        break;
+      }
       default: break;
     }
     if (sink) sink(m); // last: the page may have closed the editor with it
@@ -1506,14 +1553,24 @@ public:
   void letGo(const Sink& sink) {
     const std::vector<int> params = std::move(params_);
     const std::bitset<128> notes = notes_;
+    const std::bitset<16 * 128> midiNotes = midiNotes_;
     params_.clear();
     notes_.reset();
+    midiNotes_.reset();
     if (!sink) return;
     BridgeMessage m;
     m.kind = BridgeMessage::Kind::NoteOff;
     for (int n = 0; n < 128; ++n)
       if (notes[(size_t) n]) {
         m.note = n;
+        sink(m);
+      }
+    m.kind = BridgeMessage::Kind::Midi;
+    m.velocity = 64; // a release nobody measured
+    for (int n = 0; n < 16 * 128; ++n)
+      if (midiNotes[(size_t) n]) {
+        m.index = 0x80 | (n / 128);
+        m.note = n % 128;
         sink(m);
       }
     m = BridgeMessage();
@@ -1527,9 +1584,16 @@ public:
 private:
   std::vector<int> params_;
   std::bitset<128> notes_;
+  std::bitset<16 * 128> midiNotes_; ///< those of its midi(), by channel
   bool hidden_ = false;
 };
 } // namespace bridgedetail
+
+/** A page's Midi message as the event a wrapper queues. False for one that is
+ *  no channel message; parseBridgeMessage() has checked its data. */
+inline bool midiEvent(const BridgeMessage& m, UiEventQueue::Event* out) {
+  return UiEventQueue::Event::midi(MidiMessage(m.index, m.note, m.velocity), out);
+}
 
 /** Minimal JSON field readers. The bridge is the ONLY writer of these messages
  *  and its shape is fixed, so a full parser would be weight without value,
@@ -1748,6 +1812,18 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
     msg.note = (int) d;
     if (jsonField(json, "velocity", &d)) msg.velocity = (int) d;
     msg.kind = type == "noteOn" ? BridgeMessage::Kind::NoteOn : BridgeMessage::Kind::NoteOff;
+  } else if (type == "midi") {
+    // Each part checked: a data byte over 127 sent on would be another status.
+    const auto byte = [&json](const char* key, int lo, int hi, int* out) {
+      double v = 0.0;
+      if (!jsonField(json, key, &v) || !(v >= lo && v <= hi)) return false;
+      *out = (int) v;
+      return true;
+    };
+    if (!byte("status", 0x80, 0xEF, &msg.index) || !byte("data1", 0, 127, &msg.note) ||
+        !byte("data2", 0, 127, &msg.velocity))
+      return msg;
+    msg.kind = BridgeMessage::Kind::Midi;
   } else if (type == "spectrum") {
     // Both fields default to "no": a page that sends neither asked for nothing.
     double on = 0.0, input = 0.0;

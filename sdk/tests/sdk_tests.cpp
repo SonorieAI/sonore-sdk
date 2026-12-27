@@ -24426,6 +24426,8 @@ static void testJson() {
     check(JsonValue::parse("{", &error).isNull() && !error.empty(),
           "an unterminated object is refused with a reason");
     check(JsonValue::parse("{\"a\":}", &error).isNull(), "a missing value is refused");
+    check(JsonValue::parse("\xEF\xBB\xBF{\"a\":3}", &error)["a"].asInt() == 3 && error.empty(),
+          "a file saved with a byte order mark reads as one without");
     check(JsonValue::parse("[1,2", &error).isNull(), "an unterminated array is refused");
     check(JsonValue::parse("", &error).isNull(), "and so is nothing at all");
     check(JsonValue::parse("{\"a\":1} trailing", &error).isNull(),

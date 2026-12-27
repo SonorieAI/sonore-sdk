@@ -2093,6 +2093,9 @@ inline void drainUiEvents(Unit* unit) {
       case UiEventQueue::Event::Kind::NoteOff:
         unit->shared.midi.addEvent(MidiMessage::noteOff(0, e.index), 0);
         break;
+      case UiEventQueue::Event::Kind::Midi:
+        unit->shared.midi.addEvent(e.message(), 0);
+        break;
       default:
         break; // gestures already went to the host
     }

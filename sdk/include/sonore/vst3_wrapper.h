@@ -1440,6 +1440,9 @@ inline void drainUiEvents(Plugin* plugin) {
       case UiEventQueue::Event::Kind::NoteOff:
         plugin->shared.midi.addEvent(MidiMessage::noteOff(0, e.index), 0);
         break;
+      case UiEventQueue::Event::Kind::Midi:
+        plugin->shared.midi.addEvent(e.message(), 0);
+        break;
       case UiEventQueue::Event::Kind::GestureBegin:
       case UiEventQueue::Event::Kind::GestureEnd:
         break; // gestures already went to the host on the main thread
@@ -3770,6 +3773,9 @@ inline void viewOnMessage(Plugin* plugin, const BridgeMessage& message) {
       if (message.note < 0 || message.note > 127) return;
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = message.note;
+      break;
+    case BridgeMessage::Kind::Midi:
+      if (!midiEvent(message, &e)) return;
       break;
     default:
       return;

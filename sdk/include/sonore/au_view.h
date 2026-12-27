@@ -183,6 +183,9 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = message.note;
       break;
+    case BridgeMessage::Kind::Midi:
+      if (!midiEvent(message, &e)) return;
+      break;
     default:
       return;
   }

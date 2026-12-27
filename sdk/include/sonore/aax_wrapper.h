@@ -792,6 +792,9 @@ private:
         case UiEventQueue::Event::Kind::NoteOff:
           shared.midi.addEvent(MidiMessage::noteOff(0, e.index), 0);
           break;
+        case UiEventQueue::Event::Kind::Midi:
+          shared.midi.addEvent(e.message(), 0);
+          break;
         default:
           break;
       }
@@ -1408,6 +1411,9 @@ private:
         if (message.note < 0 || message.note > 127) return;
         ev.kind = UiEventQueue::Event::Kind::NoteOff;
         ev.index = message.note;
+        break;
+      case BridgeMessage::Kind::Midi:
+        if (!midiEvent(message, &ev)) return;
         break;
       default:
         return;

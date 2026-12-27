@@ -175,6 +175,12 @@ interface Sonore {
    *  given. */
   noteOn(note: number, velocity?: number): void;
   noteOff(note: number): void;
+  /** Any channel message, for what a note's on and off cannot say: a pitch
+   *  or modulation wheel, or MPE, a channel to each note. `status` is 0x80 to
+   *  0xEF with the channel in its low four bits, the data 0 to 127, and
+   *  anything else is ignored. A pitch bend is midi(0xE0, v & 127, v >> 7)
+   *  with v from 0 to 16383, 8192 at rest. */
+  midi(status: number, data1?: number, data2?: number): void;
   /** The notes sounding, as four 32-bit words: notes 0..31 in the first. */
   readonly notes: ReadonlyArray<number>;
   isNoteDown(note: number): boolean;

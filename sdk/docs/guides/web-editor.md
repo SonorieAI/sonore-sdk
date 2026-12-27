@@ -105,6 +105,7 @@ audio thread through a lock-free queue.
 | `onGR(cb)`, `gr` | gain reduction in positive dB, from a DSP that declares `float gainReduction() const`; 0 from one that does not |
 | `onSpectrum(cb, {input})`, `spectrumFrame`, `sampleRate` | the output's spectrum, and the input's when `input` is true: `cb(out, input, sampleRate)`, 256 dBFS values each (`input` is null unless asked for) on a fixed log grid from 20 Hz to 20 kHz, up to about thirty times a second; see *A spectrum on the page* below |
 | `noteOn(note, velocity)`, `noteOff(note)`, `onNotes(cb)` | on-screen keyboards for an instrument |
+| `midi(status, data1, data2)` | any other channel message: a modulation wheel is `midi(0xB0, 1, value)`, a pitch wheel `midi(0xE0, v & 127, v >> 7)` with `v` at rest at 8192; an MPE keyboard gives each note a channel |
 | `presets`, `loadPreset(i)` | factory presets by name, applied in the plugin |
 | `onPresets(cb)`, `userPresets`, `currentPreset` | the user's own presets, and the preset the sound is on; see *The user's presets* below |
 | `loadUserPreset(id)`, `saveUserPreset(name, replace)`, `renameUserPreset(id, name)`, `deleteUserPreset(id, forever)`, `duplicateUserPreset(id)`, `onPresetError(cb)` | what a preset menu does |

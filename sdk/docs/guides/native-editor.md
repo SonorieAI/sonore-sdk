@@ -176,7 +176,10 @@ styles), `sonore::gfx::Button`, `sonore::gfx::Label` and
 
 - text fields, tables and tree views,
 - menus, a menu bar and toolbars,
-- a colour selector, a code editor and an on-screen keyboard,
+- a colour selector, a code editor and on-screen keyboards, one of them for MPE:
+  `keyboard.onMpeMessage = host.sendMidi` plays it (`sendMidi`, in the
+  `EditorHost` your editor is given, takes any channel message: a pitch or
+  modulation wheel's too),
 - images: PNG, JPEG, GIF, and SVG through `sonore::gfx::Drawable`,
 - layout helpers: `sonore::gfx::FlexBox` and `sonore::gfx::Grid`,
 - audio displays in `gfx/audio_display.h`: `sonore::gfx::AudioVisualiser` (a

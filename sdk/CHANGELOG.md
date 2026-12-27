@@ -237,6 +237,7 @@ Numerics
 
 ### New
 
+- An editor can send its plugin any channel message, not only a key pressed and let go: a pitch or modulation wheel, a pedal, or MPE. `EditorHost::sendMidi` for a native editor (`mpeKeyboard.onMpeMessage = host.sendMidi` plays the SDK's MPE keyboard, which had nobody to play), `sonore.midi(status, data1, data2)` for a page. In every format; a page that is closed or hidden has the notes it started that way ended, as `noteOn`'s are.
 - Linux: the standalone app plays from the MIDI keyboards that are plugged in, and to the synths. With nothing chosen it listens to every keyboard at once, one plugged in later among them, as on a Mac; the picker, `--midi-input` and `--midi-out` list each by name. Only a virtual port was there, silent until somebody connected the two from a terminal. That port is still first in both lists. It is the program's own in ALSA's sequencer now (`alsa_sequencer.h`), so `aconnect` and patchbays show it by the program's name, where they said "Virtual RawMIDI".
 - The standalone app follows a sequencer at its MIDI input: the plugin's `setTransport()` gets the tempo, the beat and whether it plays, as it does from a DAW. A tempo-synced effect ran at 120 beside a drum machine clocking it at 90.
 - A web page can offer the user's own presets: `sonore.onPresets(cb)` with `userPresets` and `currentPreset`, and `loadUserPreset`, `saveUserPreset`, `renameUserPreset`, `deleteUserPreset` and `onPresetError`. They are the files the native preset bar uses. A page that does not ask costs nothing. In every format but LV2, whose interface does not have the plugin's state.
@@ -540,6 +541,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 
 ### Fixed
 
+- `JsonValue::parse` reads a file that starts with a byte order mark, which Notepad and PowerShell put there; the whole of it was refused.
 - The on-screen MPE keyboard (`MPEKeyboardComponent`) is heard as it is played. It sent bends at MPE's 48 semitones without ever announcing its zone, so a plugin read them as an ordinary keyboard's 2 and a slide of four semitones came out as a sixth of one. It announces the zone and the bend range before its first note, unless a controller has configured the zone already. The other way round, an ordinary keyboard's pitch wheel was drawn four octaves wide (`setLegacyBendRange()` if the plugin has its own range), and Reset All Controllers left the next notes drawn bent.
 - `allNotesOff()` on the MPE keyboard ends the note the mouse is holding, which went on sounding. Both on-screen keyboards may be deleted from their own note callbacks.
 - `MpeDecoder`: notes played on a zone's master channel follow its pitch wheel and pressure, which reached every channel but their own. Two zones that ask for more channels than there are share them, the last one configured having what it asked for; both kept their claim. New: `bendRangeFor(channel)`.
