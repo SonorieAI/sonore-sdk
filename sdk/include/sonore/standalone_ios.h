@@ -34,6 +34,7 @@
 #include <objc/runtime.h>
 
 #include <cstdio>
+#include <string>
 
 #include "gfx/window_uikit.h"
 
@@ -52,7 +53,10 @@ struct Runtime {
   App* app = nullptr;
   PlatformAudio audio;
   bool running = false;
+  bool inFront = false; ///< The app is on screen, and is to be heard.
   bool warnedSpeaker = false;
+  unsigned ticks = 0;
+  std::string saidWhy; ///< Why there is no sound, once said: it is asked for again and again.
   id window = nil;
   id container = nil;
   CFRunLoopTimerRef clock = nullptr;
@@ -84,14 +88,17 @@ inline void updateInput();
 inline void startSound() {
   Runtime& r = rt();
   if (!r.app || r.running) return;
+  dropUnplayedMidi(*r.app);
   // Recording is opened with the output, on the one RemoteIO unit, once the
   // user has said yes.
   r.audio.setRecording(isEffect() && iosaudio::recordPermission() == iosaudio::Permission::Granted);
   r.running = startAudio(*r.app, r.audio, -1, /*remember=*/false);
   if (!r.running) {
-    std::fprintf(stderr, "[sonore] audio unavailable: %s\n", r.audio.error().c_str());
+    if (r.audio.error() != r.saidWhy) std::fprintf(stderr, "[sonore] audio unavailable: %s\n", r.audio.error().c_str());
+    r.saidWhy = r.audio.error();
     return;
   }
+  r.saidWhy.clear();
   std::printf("[sonore] audio: %.0f Hz\n", r.audio.sampleRate());
   updateInput();
 }
@@ -123,10 +130,18 @@ inline void updateInput() {
 }
 
 /** Twice a second, on the main run loop: a lost route, the permission's
- *  answer arriving, headphones in or out. */
+ *  answer arriving, headphones in or out, a keyboard in or out. */
 inline void clockTick(CFRunLoopTimerRef, void*) {
   Runtime& r = rt();
   if (!r.app) return;
+  if (++r.ticks % 2 == 0) {
+    // Nothing else asks: a keyboard connected after the app had started did not play.
+    followMidi(*r.app);
+    // An output that would not open -- during a call, or on a route not ready
+    // yet -- is asked for until it does, or the app stays silent until it is
+    // left and come back to.
+    if (!r.running && r.inFront) startSound();
+  }
   if (r.running && r.audio.takeDeviceLost()) {
     stopSound();
     startSound();
@@ -249,13 +264,18 @@ inline BOOL didFinishLaunching(id, SEL, id, id) {
   // A keyboard: CoreMIDI is the same on an iPhone -- a USB keyboard through
   // the camera adapter, a Bluetooth one already paired, a network session.
   startMidi(*r.app);
+  r.inFront = true;
   startSound();
   return YES;
 }
 
-inline void didBecomeActive(id, SEL, id) { startSound(); }
+inline void didBecomeActive(id, SEL, id) {
+  rt().inFront = true;
+  startSound();
+}
 /** The sound is kept here: an app in the background is ended without a word. */
 inline void didEnterBackground(id, SEL, id) {
+  rt().inFront = false;
   stopSound();
   saveSession();
 }

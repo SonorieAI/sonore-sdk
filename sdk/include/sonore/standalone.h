@@ -1290,6 +1290,15 @@ using PlatformAudio = LinuxOutput;
 // twice, and a full config format would be more machinery than one integer
 // deserves.
 
+/** Where the settings file starts counting output devices. The number it holds
+ *  is from before a Mac's list began with "System default", so there it is one
+ *  less than the place in the list, and -1 is the default. */
+#if defined(__APPLE__) && !defined(SONORE_IOS)
+constexpr int kFirstSavedDevice = 1;
+#else
+constexpr int kFirstSavedDevice = 0;
+#endif
+
 /**
  * Which output device the user last chose.
  *
@@ -1307,7 +1316,7 @@ inline int loadRememberedDevice() {
   UserSettings settings(kDesc.id);
   if (!settings.load()) return -1;
   const int64_t v = settings.values().getInt("audioDevice", -1);
-  const int index = (v >= 0 && v < 256) ? (int) v : -1;
+  const int index = (v >= 0 && v < 256) ? (int) v + kFirstSavedDevice : -1;
   // Found again by NAME, when the name was kept. The list is numbered by
   // position, and a device unplugged since -- or one plugged in ahead of
   // it -- moves every number after it: the number alone opened somebody
@@ -1331,7 +1340,7 @@ inline void rememberDevice(int index) {
   // Read first: this file belongs to the whole plugin, and writing only the
   // key we care about would delete every other preference in it.
   settings.load();
-  settings.values().setInt("audioDevice", index);
+  settings.values().setInt("audioDevice", index - kFirstSavedDevice);
   settings.values().setString("audioDeviceName",
                               detail::listedDevice(PlatformAudio::listDevices(), index));
   // Choosing a system device is also choosing NOT to use ASIO. Leaving the
@@ -1470,6 +1479,15 @@ inline void stopMidi(App& app) {
   app.midiAwaited = false;
 }
 
+/** [main-thread, with no output running] Throw away what the keyboard has sent
+ *  that nothing has played. Only a block takes it out of the queue, so without
+ *  one it was all played at once when an output opened; and a queue that had
+ *  filled up had dropped the newest, so a note whose end was among them sounded
+ *  for ever. Whatever is left holding is let go of in the first block. */
+inline void dropUnplayedMidi(App& app) {
+  if (app.midiQueue.clear()) app.midiReleaseAll.store(true, std::memory_order_release);
+}
+
 /** [main-thread] Open input `index` (-1 for whichever the platform starts
  *  with) and note which one that is, for followMidi(). */
 inline bool openMidi(App& app, int index) {
@@ -1505,18 +1523,22 @@ inline bool openMidi(App& app, int index) {
  * a moment later did nothing until somebody opened the picker. It is waited for
  * by its name. Another one is not taken in its place: which of the others is
  * meant to play is not ours to guess.
+ *
+ * One that was out and in again between two looks leaves the list as it was, and
+ * is no longer connected: the device says so itself, where it can.
  */
 inline bool followMidi(App& app) {
   if (!app.midiOpen && !app.midiAwaited) return false;
   std::vector<std::string> now = midiin::Device::listDevices();
   if (app.midiOpen) {
-    if (now == app.midiSeen) return false;
+    const bool lost = app.midiDevice.takeDeviceLost();
+    if (!lost && now == app.midiSeen) return false;
     const bool everyOne = app.midiListed.empty();
     // Counted, since two keyboards of one make have one name.
     const auto there = [&](const std::vector<std::string>& list) {
       return std::count(list.begin(), list.end(), app.midiListed);
     };
-    if (!everyOne && there(now) >= there(app.midiSeen)) {
+    if (!lost && !everyOne && there(now) >= there(app.midiSeen)) {
       app.midiIndex = detail::findListedDevice(now, app.midiIndex, app.midiListed);
       app.midiSeen = std::move(now);
       return true;
@@ -2096,6 +2118,8 @@ struct DeviceHub {
     entry = detail::listedDevice(PlatformAudio::listDevices(), index);
     name = system.deviceName();
     open = true;
+    // One that was open when the last output went is still at that one's rate.
+    followOutputRate();
     if (wantedInput >= 0 && !app.inputOpen && startLiveInput(app, wantedInput, sampleRate())) {
       inputIndex = wantedInput;
       inputEntry = detail::listedDevice(PlatformAudioInput::listDevices(), inputIndex);
@@ -2152,8 +2176,32 @@ struct DeviceHub {
   bool changedSinceLastPush() {
     const std::string now = json();
     if (now == lastPushed_) return false;
-    lastPushed_ = now;
+    renumber();
+    lastPushed_ = json();
     return true;
+  }
+
+  /** What is open, at the places its names have in the lists now. A device that
+   *  came or went ahead of it moved it, and the picker went on marking the old
+   *  number: its neighbour, shown as what was playing. */
+  void renumber() {
+    const int out = detail::findListedDevice(PlatformAudio::listDevices(), index, entry);
+    if (backend == "system" && out >= 0) index = out;
+    const int in = detail::findListedDevice(PlatformAudioInput::listDevices(), inputIndex, inputEntry);
+    if (inputIndex >= 0 && in >= 0) inputIndex = in;
+  }
+
+  /** The system output that plays, by its place in the list, for a picker to
+   *  mark. With no number it is the default, which every backend lists first --
+   *  but on Linux what is listed first is JACK, and what plays without a server
+   *  is ALSA. */
+  int shownIndex() const {
+    if (backend != "system") return index;
+#if defined(__linux__) && !defined(__ANDROID__)
+    const int at = detail::findListedDevice(PlatformAudio::listDevices(), index, system.listedName());
+    if (at >= 0) return at;
+#endif
+    return index >= 0 ? index : 0;
   }
 
   std::string json() const {
@@ -2167,7 +2215,7 @@ struct DeviceHub {
     if (!open)
       return audioDevicesJson(std::string(), -1, std::string(), 0.0, 0, app.midiIndex,
                               app.inputOpen ? inputIndex : -1, app.testSignal);
-    return audioDevicesJson(backend, index, name, sampleRate(), bufferFrames(), app.midiIndex,
+    return audioDevicesJson(backend, shownIndex(), name, sampleRate(), bufferFrames(), app.midiIndex,
                             app.inputOpen ? inputIndex : -1, app.testSignal);
   }
 
@@ -2222,7 +2270,7 @@ struct DeviceHub {
     // TOLD to, not because a room went quiet.
     bool changed = false;
     if (app.inputOpen && app.audioInput.takeDeviceLost()) {
-      std::fprintf(stderr, "[sonore] the input device went away; input closed\n");
+      std::fprintf(stderr, "[sonore] the input device went away or changed its sample rate; input closed\n");
       app.inputOpen = false;
       app.audioInput.stop();
       inputIndex = -1;
@@ -2263,9 +2311,7 @@ struct DeviceHub {
     // Sound settings or an exclusive-mode takeover ends a stream whose device
     // remains -- and the system default when it is not. This reopened index
     // 0 and remembered it, so an automatic recovery overwrote the user's
-    // choice for every later launch; and on macOS, where 0 is the first
-    // device in the list rather than the default, it moved the output to
-    // whichever device came first.
+    // choice for every later launch.
     //
     // Found by NAME. The device that went away took its place in the list
     // with it, so its old number named its neighbour: an unplugged USB
@@ -2416,10 +2462,12 @@ constexpr const char* kAsioPrefix = "ASIO: ";
 inline gfx::StandaloneDevices shellDevices(const DeviceHub& hub) {
   gfx::StandaloneDevices d;
   d.outputs = PlatformAudio::listDevices();
-  // No number, or one past the list, opened the default, which every backend
-  // lists first. As "none" it said nothing was open over a device playing.
-  if (hub.open && hub.backend == "system")
-    d.output = hub.index >= 0 && hub.index < (int) d.outputs.size() ? hub.index : 0;
+  // One past the list opened the default, which is first. As "none" it said
+  // nothing was open over a device playing.
+  if (hub.open && hub.backend == "system") {
+    const int at = hub.shownIndex();
+    d.output = at < (int) d.outputs.size() ? at : 0;
+  }
 #if defined(_WIN32)
   for (const auto& driver : sonore::asio::listDrivers()) {
     if (hub.open && hub.backend == "asio" && hub.name == driver.name) d.output = (int) d.outputs.size();
@@ -2597,9 +2645,11 @@ inline std::string standaloneBridge() {
  *  well as queueing it, so the parameters already hold the latest values and
  *  the queue only older ones; gestures have no host to tell; and notes,
  *  sounded all at once when audio started, were the other half of the bug.
- *  While nothing plays, this is the queue's only reader. */
+ *  While nothing plays, this is the queue's only reader. The keyboard's queue
+ *  is the same (dropUnplayedMidi). */
 inline void dropUnplayedEvents(Instance* inst, const DeviceHub& hub) {
   if (hub.open) return;
+  dropUnplayedMidi(hub.app);
   UiEventQueue::Event stale;
   while (inst->uiEvents.pop(&stale)) {
   }

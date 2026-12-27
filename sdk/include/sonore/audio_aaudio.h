@@ -232,7 +232,10 @@ public:
     channels_ = (uint32_t) AAudioStream_getChannelCount(stream_);
     const int32_t burst = AAudioStream_getFramesPerBurst(stream_);
     const size_t block = burst > 0 ? (size_t) burst : 256;
-    ring_.reset(block * 8);
+    // And room for the largest block an output asks for at once: a phone's
+    // microphone may come 96 frames at a time and Bluetooth headphones ask for
+    // more than a thousand, which eight of the first never hold.
+    ring_.reset(block * 8 + AudioRing::kLargestRead);
     ring_.setPrime(block * 2);
     stereo_.assign(block * 2 * 4, 0.0f);
     return true;

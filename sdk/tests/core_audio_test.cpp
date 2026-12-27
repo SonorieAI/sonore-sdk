@@ -31,6 +31,14 @@ int main() {
   bool named = true;
   for (const auto& name : devices) named = named && !name.empty();
   check(named, "every device has a name");
+  check(devices.size() > 1 && devices[0] == "System default", "after the default, which is first");
+  if (devices.size() > 1) {
+    Output second;
+    second.setDeviceIndex(1);
+    check(second.open([](float* out, uint32_t n, uint32_t c) { std::memset(out, 0, (size_t) n * c * sizeof(float)); }) &&
+              second.deviceName() == devices[1],
+          "and the number a name is listed at is the number that opens it");
+  }
 
   std::atomic<long> frames{0}, calls{0}, wrong{0};
   Output out;

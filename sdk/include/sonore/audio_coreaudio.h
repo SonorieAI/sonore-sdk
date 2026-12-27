@@ -56,8 +56,9 @@ public:
   bool takeDeviceLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
   const std::string& deviceName() const { return deviceName_; }
 
-  /** Which device the next open() will use. -1 (the default) means the one
-   *  the system is currently pointing at. Indexes into listDevices(). */
+  /** Which device the next open() will use, as listDevices() numbers them. 0
+   *  (or less, as before anybody chose) is the one the system is currently
+   *  pointing at. */
   void setDeviceIndex(int index) { deviceIndex_ = index; }
 
   /** [main-thread] True when what is open was opened as the system default,
@@ -70,8 +71,12 @@ public:
   }
 
   /**
-   * Every device that can actually play something, in the order --device
-   * numbers them.
+   * "System default", then every device that can actually play something, in the
+   * order --device numbers them. Nothing at all on a Mac with no output.
+   *
+   * The default is first, as on every platform. Without an entry of its own a
+   * picker showed the first device there was as the one in use, whichever was
+   * playing, and once a device was chosen there was no way back.
    *
    * Filtered by OUTPUT stream configuration rather than by name. A Mac has
    * input-only devices, aggregate devices and virtual ones, and listing a
@@ -81,6 +86,7 @@ public:
   static std::vector<std::string> listDevices() {
     std::vector<std::string> names;
     for (AudioDeviceID id : outputDevices()) names.push_back(nameOf(id));
+    if (!names.empty()) names.insert(names.begin(), "System default");
     return names;
   }
 
@@ -120,15 +126,15 @@ public:
     // so pointing it afterwards would negotiate against the wrong one.
     const std::vector<AudioDeviceID> devices = outputDevices();
     AudioDeviceID device = kAudioObjectUnknown;
-    openedDefault_ = deviceIndex_ < 0 || (size_t) deviceIndex_ >= devices.size();
+    openedDefault_ = deviceIndex_ <= 0 || (size_t) deviceIndex_ > devices.size();
     if (!openedDefault_) {
-      device = devices[(size_t) deviceIndex_];
+      device = devices[(size_t) deviceIndex_ - 1]; // 0 is the default
     } else {
       device = defaultOutputDevice();
       // An index that is out of range is worth saying out loud rather than
       // silently treating as "the default": a device list changes when
       // something is unplugged, and a remembered number can outlive it.
-      if (deviceIndex_ >= 0)
+      if (deviceIndex_ > 0)
         std::fprintf(stderr,
                      "[sonore] audio device %d no longer exists (%zu present); "
                      "using the system default\n",
@@ -277,7 +283,7 @@ private:
 
   /** Every device with at least one output channel, in the HAL's own order --
    *  which is stable for as long as nothing is plugged in or out, and is what
-   *  a --device index means. */
+   *  a --device index means, counting from 1. */
   static std::vector<AudioDeviceID> outputDevices() {
     std::vector<AudioDeviceID> playable;
     AudioObjectPropertyAddress addr = address(kAudioHardwarePropertyDevices);

@@ -19,7 +19,9 @@
 #include <utility>
 #include <vector>
 
-static std::atomic<int> g_blocks{0};
+#include <sys/stat.h>
+
+static std::atomic<int> g_blocks{0}, g_notes{0}, g_letGo{0};
 
 /** What came in, as much later as it says. */
 struct SonoreDsp {
@@ -35,6 +37,10 @@ struct SonoreDsp {
     for (size_t i = 0; i < ctx.main.getNumSamples(); ++i, at = (at + 1) % kAhead)
       for (size_t c = 0; c < ctx.main.getNumChannels() && c < 2; ++c)
         std::swap(ctx.main.getChannelPointer(c)[i], held[c][at]);
+    for (const auto m : ctx.midi) {
+      g_notes += m.getMessage().isNoteOn();
+      g_letGo += m.getMessage().isController() && m.getMessage().getControllerNumber() == 123;
+    }
     ++g_blocks;
   }
 };
@@ -64,6 +70,31 @@ static bool plays() {
   for (int i = 0; i < 1000 && g_blocks < from + 10; ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   return g_blocks >= from + 10;
+}
+
+static void write(const std::string& path, const std::string& text) {
+  if (std::FILE* f = std::fopen(path.c_str(), "w")) {
+    std::fputs(text.c_str(), f);
+    std::fclose(f);
+  }
+}
+
+/** Sound cards, first to last, as the kernel lists them. */
+static void cards(const std::string& folder, const std::vector<std::string>& names) {
+  std::string pcm, list;
+  for (size_t i = 0; i < names.size(); ++i) {
+    const std::string n = std::to_string(i);
+    pcm += "0" + n + "-00: " + names[i] + " : " + names[i] + " : playback 1 : capture 1\n";
+    list += " " + n + " [" + names[i] + "]: USB-Audio - " + names[i] + "\n";
+    ::mkdir((folder + "/card" + n).c_str(), 0755);
+    write(folder + "/card" + n + "/id", names[i] + "\n");
+  }
+  write(folder + "/pcm", pcm);
+  write(folder + "/cards", list);
+}
+
+static std::string marked(const std::vector<std::string>& list, int index) {
+  return index >= 0 && index < (int) list.size() ? list[(size_t) index] : std::string();
 }
 
 int main() {
@@ -141,7 +172,99 @@ int main() {
     plug("");
     check(followMidi(app) && app.midiOpen && !*connected() && app.midiReleaseAll.load(),
           "pulled out, what it held is released, and the next one is waited for");
+
+    // In and out again faster than anybody looks: the list is as it was.
+    const auto leave = (void (*)(int, int)) dlsym(alsa, "fake_seq_exit");
+    const char* const keys = "Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n";
+    const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); };
+    plug(keys);
+    for (const int chosen : {-1, 1}) {
+      startMidi(app, chosen);
+      check(std::string(connected()) == "20:0 " && !followMidi(app), chosen < 0 ? "every keyboard" : "one that was chosen");
+      app.midiReleaseAll = false;
+      leave(21, 0);
+      wait();
+      check(!followMidi(app) && app.midiOpen, "goes on when another one is pulled out");
+      leave(20, 0);
+      for (int i = 0; i < 100 && !*connected(); ++i) { // what is told of it is another thread
+        followMidi(app);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      check(app.midiOpen && std::string(connected()) == "20:0 " && app.midiReleaseAll.load(),
+            "pulled out and in again between two looks, it lets go and plays on");
+      check(!followMidi(app), "once");
+    }
+
+    // Played while there is no output, and then there is one.
+    dropUnplayedEvents(&app.instance, hub);
+    for (int i = 0; i < 40; ++i) feed(20, 0, note, 3);
+    wait();
+    dropUnplayedEvents(&app.instance, hub);
+    g_notes = g_letGo = 0;
+    check(!hub.open && hub.select("system", 1, std::string()) && plays() && g_notes == 0,
+          "what was played into silence is not played all at once when there is sound");
+    check(g_letGo == 16, "and nothing of it is left holding");
+    feed(20, 0, note, 3);
+    for (int i = 0; i < 500 && g_notes == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(g_notes == 1, "the next note is played");
     stopMidi(app);
+  }
+
+  // The bar and the page mark what plays, by its place in the list there is.
+  {
+    const std::string folder = std::string(home) + "/asound";
+    ::mkdir(folder.c_str(), 0755);
+    alsadetail::cardsFolder() = folder;
+    cards(folder, {"Laptop", "Scarlett"});
+    hub.changedSinceLastPush();
+    const auto playing = [&] {
+      const auto d = shellDevices(hub);
+      return marked(d.outputs, d.output);
+    };
+    const auto recording = [&] {
+      const auto d = shellDevices(hub);
+      return marked(d.inputs, d.input);
+    };
+    check(hub.select("system", 0, std::string()) && playing() == "ALSA: default",
+          "with no JACK server, what plays instead of it is what is marked");
+    const auto place = [](const std::vector<std::string>& list) {
+      for (size_t i = 0; i < list.size(); ++i)
+        if (list[i].find("Scarlett") != std::string::npos) return (int) i;
+      return -1;
+    };
+    const int out = place(PlatformAudio::listDevices()), in = place(PlatformAudioInput::listDevices());
+    check(out > 0 && in > 0 && hub.select("system", out, std::string()) && hub.select("input", in, std::string()),
+          "an interface is chosen, to play and to record");
+    hub.changedSinceLastPush();
+    const std::string wasOut = playing(), wasIn = recording();
+    cards(folder, {"HDMI", "Laptop", "Scarlett"});
+    check(hub.changedSinceLastPush() && playing() == wasOut && recording() == wasIn &&
+              wasOut.find("Scarlett") != std::string::npos && wasIn.find("Scarlett") != std::string::npos,
+          "and is still what is marked when another card has come ahead of it");
+    check(!hub.changedSinceLastPush(), "which is said once");
+    cards(folder, {"Scarlett"});
+    check(hub.changedSinceLastPush() && playing() == wasOut && recording() == wasIn, "or two have gone");
+  }
+
+  // The last output goes, and the next one that comes runs at another rate.
+  {
+    hub.select("system", 0, std::string());
+    hub.select("input", 0, std::string());
+    check(app.inputOpen && app.audioInput.sampleRate() == 48000.0, "the input is at the output's rate");
+    unplug(1);
+    for (int i = 0; i < 1000 && hub.open; ++i) {
+      hub.serviceDeviceLost();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    unplug(0);
+    ((void (*)(int)) dlsym(jack, "fake_jack_rate"))(44100);
+    noServer(0);
+    for (polls = 0; polls < 200 && !hub.serviceNoOutput(); ++polls) {
+    }
+    check(hub.open && hub.sampleRate() == 44100.0 && app.inputOpen && app.audioInput.sampleRate() == 44100.0,
+          "and still is when an output has been waited for, at another rate");
+    noServer(1);
+    hub.select("input", -1, std::string());
   }
 
   hub.stopAll();

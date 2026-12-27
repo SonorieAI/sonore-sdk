@@ -56,6 +56,7 @@ static void (*g_short)(uint32_t) = nullptr;
 static void (*g_long)(int, const uint8_t*, size_t) = nullptr;
 static int (*g_lent)() = nullptr;
 static void (*g_sent)() = nullptr;
+static void (*g_unplugged)() = nullptr;
 
 static void plugIn(std::vector<const wchar_t*> names) {
   g_fake->numInputs = (int) names.size();
@@ -197,6 +198,10 @@ static void unplugged() {
   plugIn({L"First", L"Twin"});
   check(followMidi(*app) && app->midiOpen && app->midiIndex == 1 && !lettingGo(*app),
         "another plugged in before it moves it down the list and stops nothing");
+  g_unplugged();
+  check(followMidi(*app) && !app->midiOpen && lettingGo(*app) && followMidi(*app) && app->midiOpen &&
+            app->midiIndex == 1 && !followMidi(*app),
+        "pulled out and in again between two looks, it lets go and plays on");
   stopMidi(*app);
 }
 
@@ -242,6 +247,7 @@ int main() {
   g_long = (void (*)(int, const uint8_t*, size_t)) GetProcAddress(lib, "fakeLong");
   g_lent = (int (*)()) GetProcAddress(lib, "fakeLent");
   g_sent = (void (*)()) GetProcAddress(lib, "fakeSent");
+  g_unplugged = (void (*)()) GetProcAddress(lib, "fakeUnplugged");
   ports();
   played();
   unplugged();

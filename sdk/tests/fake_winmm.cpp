@@ -55,6 +55,10 @@ __declspec(dllexport) void fakeShort(uint32_t packed) {
 __declspec(dllexport) void fakeLong(int broken, const uint8_t* bytes, size_t count) {
   handBack(broken ? MIM_LONGERROR : MIM_LONGDATA, bytes, count);
 }
+/** The cable pulled out: the driver lets go of the port by itself. */
+__declspec(dllexport) void fakeUnplugged() {
+  if (g_callback) g_callback(kIn, MIM_CLOSE, g_instance, 0, 0);
+}
 __declspec(dllexport) int fakeLent() { return (int) g_lent.size(); }
 
 __declspec(dllexport) UINT WINAPI midiInGetNumDevs() { PLAIN_NAME return (UINT) g.numInputs; }
@@ -83,6 +87,7 @@ __declspec(dllexport) MMRESULT WINAPI midiInReset(HMIDIIN) { PLAIN_NAME
 }
 __declspec(dllexport) MMRESULT WINAPI midiInClose(HMIDIIN) { PLAIN_NAME
   if (!g_lent.empty()) return MIDIERR_STILLPLAYING;
+  if (g_callback) g_callback(kIn, MIM_CLOSE, g_instance, 0, 0);
   g_callback = nullptr;
   g.inputOpen = 0;
   return MMSYSERR_NOERROR;

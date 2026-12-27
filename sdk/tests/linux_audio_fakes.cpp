@@ -47,7 +47,9 @@ EXPORT int jack_set_process_callback(void*, int (*process)(uint32_t, void*), voi
   g_user = user;
   return 0;
 }
-EXPORT uint32_t jack_get_sample_rate(void*) { return 48000; }
+static uint32_t g_jackRate = 48000;
+EXPORT void fake_jack_rate(int rate) { g_jackRate = (uint32_t) rate; }
+EXPORT uint32_t jack_get_sample_rate(void*) { return g_jackRate; }
 EXPORT uint32_t jack_get_buffer_size(void*) { return 64; }
 EXPORT const char** jack_get_ports(void*, const char*, const char* type, unsigned long) {
   // A MIDI interface, which the server happens to list before the sound card.
@@ -119,21 +121,27 @@ EXPORT int snd_pcm_close(void*) { return 0; }
 static uint8_t g_midiOut[1024];
 static std::atomic<int> g_midiWrote{0};
 
-// The sequencer: a port of the program's own, what it is connected from, and
-// events, each of one byte of what is fed. A real one holds a whole message or
+// The sequencer: a port of the program's own, what it is connected from (the
+// sequencer's own announcements apart), and events, each of one byte of what is
+// fed. A real one holds a whole message or
 // a piece of SysEx; the parser may not care.
 static std::atomic<int> g_midiWaits{-1}; // whether the output would, last anybody said
 static int g_seqOpen = 0, g_seqPipe[2] = {-1, -1};
 static char g_seqConnected[256] = "", g_seqClient[64] = "";
+static std::atomic<bool> g_seqAnnounces{false};
 struct FakeEvent {
-  uint8_t head[12];
+  uint8_t head[12]; // the type first
   uint8_t source[2], dest[2];
-  uint8_t byte;
+  uint8_t data[12]; // the byte, or whose port it is about
 };
 EXPORT int snd_seq_open(void** seq, const char*, int, int mode) {
   g_midiWaits = (mode & 1) ? 0 : 1;
   if (g_seqPipe[0] < 0 && pipe2(g_seqPipe, O_NONBLOCK) != 0) return -1;
   g_seqConnected[0] = 0;
+  g_seqAnnounces = false;
+  uint8_t left[5];
+  while (read(g_seqPipe[0], left, 5) == 5) {
+  } // what an earlier one had not read went with it
   *seq = g_seqPipe;
   ++g_seqOpen;
   return 0;
@@ -187,6 +195,10 @@ EXPORT int snd_seq_event_output_direct(void*, void* event) {
 }
 EXPORT int snd_seq_connect_from(void*, int, int client, int port) {
   if (client == 99) return -16;
+  if (client == 0) {
+    g_seqAnnounces = port == 1;
+    return 0;
+  }
   std::snprintf(g_seqConnected + std::strlen(g_seqConnected), sizeof(g_seqConnected) - std::strlen(g_seqConnected),
                 "%d:%d ", client, port);
   return 0;
@@ -199,11 +211,13 @@ EXPORT int snd_seq_poll_descriptors(void*, struct pollfd* fds, unsigned, short e
 }
 EXPORT int snd_seq_event_input(void*, void** event) {
   static FakeEvent e;
-  uint8_t in[3];
-  if (read(g_seqPipe[0], in, 3) != 3) return -11;
+  uint8_t in[5];
+  if (read(g_seqPipe[0], in, 5) != 5) return -11;
   e.source[0] = in[0];
   e.source[1] = in[1];
-  e.byte = in[2];
+  e.head[0] = in[2];
+  e.data[0] = in[3];
+  e.data[1] = in[4];
   *event = &e;
   return 0;
 }
@@ -214,15 +228,26 @@ EXPORT int snd_midi_event_new(size_t, void** decoder) {
 EXPORT void snd_midi_event_free(void*) {}
 EXPORT void snd_midi_event_no_status(void*, int) {}
 EXPORT long snd_midi_event_decode(void*, unsigned char* out, long, const void* event) {
-  *out = static_cast<const FakeEvent*>(event)->byte;
+  const FakeEvent* const e = static_cast<const FakeEvent*>(event);
+  if (e->head[0] >= 60) return -2; // an announcement is no MIDI
+  *out = e->data[0];
   return 1;
 }
 /** Bytes from one of the sequencer's ports. */
 EXPORT void fake_seq_feed(int client, int port, const uint8_t* bytes, int n) {
   for (int i = 0; i < n; ++i) {
-    const uint8_t one[3] = {(uint8_t) client, (uint8_t) port, bytes[i]};
-    if (write(g_seqPipe[1], one, 3) != 3) return;
+    const uint8_t one[5] = {(uint8_t) client, (uint8_t) port, 6, bytes[i], 0};
+    if (write(g_seqPipe[1], one, 5) != 5) return;
   }
+}
+/** A port goes: with it the connection, and whoever listens is told. */
+EXPORT void fake_seq_exit(int client, int port) {
+  char name[16];
+  std::snprintf(name, sizeof(name), "%d:%d ", client, port);
+  if (char* const at = std::strstr(g_seqConnected, name))
+    std::memmove(at, at + std::strlen(name), std::strlen(at + std::strlen(name)) + 1);
+  const uint8_t gone[5] = {0, 1, 64, (uint8_t) client, (uint8_t) port};
+  if (g_seqAnnounces && write(g_seqPipe[1], gone, 5) != 5) return;
 }
 EXPORT const char* fake_seq_connected() { return g_seqConnected; }
 EXPORT const char* fake_seq_client() { return g_seqClient; }

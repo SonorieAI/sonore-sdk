@@ -129,6 +129,17 @@ public:
     drainUntil(out, 0, 0.0, 0.0);
   }
 
+  /** [reader] Throw away everything that is waiting, while no block is coming
+   *  to drain it. True when there was anything. */
+  bool clear() {
+    const uint32_t w = write_.load(std::memory_order_acquire);
+    const uint32_t sw = sysexWrite_.load(std::memory_order_acquire);
+    const bool any = read_.load(std::memory_order_relaxed) != w || sysexRead_.load(std::memory_order_relaxed) != sw;
+    read_.store(w, std::memory_order_release);
+    sysexRead_.store(sw, std::memory_order_release);
+    return any;
+  }
+
   /**
    * The same for a block of `numFrames` at `sampleRate` begun at
    * `nowSeconds`, and what a SEQUENCER sends lands where it came.
@@ -401,6 +412,7 @@ public:
     // and a device that opened after a refusal -- plugged in since, say --
     // went on reporting the refusal. midiout's Device did the same.
     error_.clear();
+    lost_.store(false, std::memory_order_relaxed);
     queue_ = queue;
     lib_ = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!lib_) {
@@ -464,6 +476,10 @@ public:
     midiInStart_(handle_);
     return true;
   }
+
+  /** [main-thread] True once since the input that is open went away under it
+   *  and has to be opened again, even if one of the same name is there now. */
+  bool takeDeviceLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
 
   /** [driver-thread] Hand a returned buffer straight back to winmm. Without
    *  this a driver gets one SysEx buffer's worth and then goes quiet, which
@@ -543,6 +559,8 @@ private:
       }
       return;
     }
+    // Closed, and not by close(): the driver has let go of a device that went.
+    if (msg == MIM_CLOSE && self && !self->closing_) self->lost_.store(true, std::memory_order_release);
     if (msg != MIM_DATA) return;
     if (self && self->queue_)
       self->queue_->push((uint8_t) (p1 & 0xff), (uint8_t) ((p1 >> 8) & 0x7f),
@@ -564,7 +582,8 @@ private:
   MIDIHDR headers_[kSysexBuffers]{};
   uint8_t sysexBuffers_[kSysexBuffers][1024]{};
   SysexAssembler assembler_;
-  bool closing_ = false;
+  std::atomic<bool> closing_{false}; // read on the driver's thread
+  std::atomic<bool> lost_{false};
   std::string deviceName_;
 
   /** One device's name, for the log and the picker. */
@@ -850,6 +869,7 @@ public:
     if (queue_) amididetail::Hub::instance().setQueue(nullptr);
     queue_ = nullptr;
   }
+  bool takeDeviceLost() { return false; } // the Hub opens what comes back by itself
   const std::string& error() const { return error_; }
   ~Device() { close(); }
 
@@ -919,12 +939,18 @@ public:
     }
     // Every message with its status: the parser is given whole ones.
     api_.noStatus(decoder_, 1);
+    // Told when a port goes. The connection goes with it, and is not made again
+    // when the keyboard is back a moment later under the same name and number.
+    lost_.store(false, std::memory_order_relaxed);
+    sources_.clear();
+    (void) api_.connectFrom(handle_, port, 0, 1); // the sequencer's own announcements
     if (chosen && index > 0) {
       const alsaseqdetail::Port& s = all[(size_t) index - 1];
       if (api_.connectFrom(handle_, port, s.client, s.port) < 0) {
         error_ = "the MIDI input device refused to open";
         return false;
       }
+      sources_.push_back(s);
       deviceName_ = s.name;
     } else if (chosen) {
       deviceName_ = kOwnPort;
@@ -932,8 +958,9 @@ public:
       // Not other programs, whose notes may be meant for somebody else, nor
       // the kernel's loop from one of them to the next.
       for (const alsaseqdetail::Port& s : all)
-        if (s.hardware && s.name.compare(0, 12, "Midi Through") != 0)
-          (void) api_.connectFrom(handle_, port, s.client, s.port);
+        if (s.hardware && s.name.compare(0, 12, "Midi Through") != 0 &&
+            api_.connectFrom(handle_, port, s.client, s.port) >= 0)
+          sources_.push_back(s);
       deviceName_ = "every MIDI keyboard";
     }
     bytes_.assign(kLongest, 0);
@@ -961,6 +988,10 @@ public:
       lib_ = nullptr;
     }
   }
+
+  /** [main-thread] True once since a keyboard this was connected to went away:
+   *  it has to be opened again, even if one of the same name is there now. */
+  bool takeDeviceLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
 
   const std::string& error() const { return error_; }
 
@@ -1028,6 +1059,7 @@ private:
         const int got = api_.eventInput(handle_, &event);
         if (got == -ENOSPC) continue; // some were lost: more than there was room for
         if (got < 0 || !event) break; // no more for now
+        noteDeparture(static_cast<const uint8_t*>(event));
         // Something other than MIDI -- a port come or gone -- is no bytes.
         const long bytes = api_.decode(decoder_, bytes_.data(), (long) bytes_.size(), event);
         if (bytes <= 0) continue;
@@ -1038,6 +1070,17 @@ private:
         for (long i = 0; i < bytes; ++i) parser.feed(bytes_[(size_t) i], *queue_);
       }
     }
+  }
+
+  /** An announcement that a client or a port has gone, when it is one this was
+   *  connected to. The layout is the kernel's: the type, who from at 12, and
+   *  whose client and port it is about at 16. */
+  void noteDeparture(const uint8_t* event) {
+    constexpr uint8_t kClientExit = 61, kPortExit = 64; // SND_SEQ_EVENT_CLIENT_EXIT, _PORT_EXIT
+    if (event[12] != 0 || (event[0] != kClientExit && event[0] != kPortExit)) return;
+    for (const alsaseqdetail::Port& s : sources_)
+      if (s.client == event[16] && (event[0] == kClientExit || s.port == event[17]))
+        lost_.store(true, std::memory_order_release);
   }
 
   StreamParser& parserFor(uint16_t source) {
@@ -1057,8 +1100,10 @@ private:
   std::thread thread_;
   std::vector<uint8_t> bytes_;
   std::vector<std::pair<uint16_t, StreamParser>> parsers_; // the reader's own
+  std::vector<alsaseqdetail::Port> sources_; // what open() connected; not touched while the reader runs
   std::string deviceName_;
   std::atomic<bool> running_{false};
+  std::atomic<bool> lost_{false};
 };
 
 // ── macOS: CoreMIDI ─────────────────────────────────────────────────────────
@@ -1138,6 +1183,8 @@ public:
     client_ = 0;
   }
 
+  bool takeDeviceLost() { return false; } // nothing here says so; the list of sources does
+
   const std::string& error() const { return error_; }
 
 private:
@@ -1190,6 +1237,7 @@ public:
     return false;
   }
   void close() {}
+  bool takeDeviceLost() { return false; }
   const std::string& error() const { return error_; }
 
 private:
