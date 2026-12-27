@@ -125,7 +125,7 @@ sdk/
     standalone.h      a runnable app: window + faceplate + OS audio, no DAW
     audio_wasapi.h    Windows output (WASAPI shared mode, event driven)
     audio_alsa.h      Linux output (ALSA, dlopened: no dev packages)
-    audio_coreaudio.h macOS output (the HAL output AudioUnit): compiled, never heard
+    audio_coreaudio.h macOS output (the HAL output AudioUnit)
     wav.h             WAV read/write (8/16/24/32-bit PCM and float in, float out)
     -- beyond a plugin: what an application, a host or a tool built on it needs --
     host.h, host_au.h hosting CLAP, VST3, LV2, LADSPA and (macOS) Audio Units
@@ -205,11 +205,10 @@ and reports what a DAW made of them -- in a REAPER profile of its own, never
 yours (see "Verifying" below).
 
 What has run where: everything on Windows; Linux in CI (X11 under xvfb);
-macOS and the Audio Unit wrapper only in CI that is not running at the
-moment, and the Mac-only parts written since (Audio Unit hosting, workgroups,
-VoiceOver, input methods) compiled against the repo's Apple shims and never
-run -- `tests/mac_host_selftest.cpp` and `tests/mac_input_selftest.cpp` are
-the first things to run on a Mac.
+macOS in CI and on an Intel MacBook with macOS 15, the Mac-only parts included
+(Audio Unit hosting, workgroups, VoiceOver, input methods):
+`tests/mac_host_selftest.cpp` and `tests/mac_input_selftest.cpp` are two of
+the tests there.
 
 ## Writing a plugin
 

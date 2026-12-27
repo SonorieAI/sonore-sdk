@@ -45,8 +45,8 @@ line and the functions the worklet calls.
 - **macOS**: built and tested in CI on macOS 14: the same test suite, with the
   example Audio Units installed so the hosting tests load them. The Audio Unit
   wrapper passes Apple's `auval` on six of the nine example AUs (not yet run on
-  the sampler, the reverb and the showcase).
-
+  the sampler, the reverb and the showcase). The suite also passes on a real
+  Mac, an Intel MacBook on macOS 15, with its own audio device and windows.
 - **Android**: built with the NDK for Android 9 (API 28) and later, and run
   in an emulator: every suite, both example standalones' `--verify`, and the
   example apps by hand -- the native editor and a plugin's page in a WebView,
@@ -64,11 +64,11 @@ line and the functions the worklet calls.
   the unit in process (`sdk/tests/auv3_selftest.cpp`). Not yet opened in a
   host's window.
 
-What has not yet run on a Mac with a person at it: the CI job runs
+Two Mac tests are worth running on a machine of your own as well as in CI:
 `sdk/tests/mac_host_selftest.cpp` (Audio Unit hosting, audio workgroups), which
-reports as a skip what a runner cannot do, and it builds
-`sdk/tests/mac_input_selftest.cpp` (input methods, VoiceOver) without running
-it. Those two are the first things to run on a Mac.
+reports as a skip what a runner cannot do, and
+`sdk/tests/mac_input_selftest.cpp` (input methods, VoiceOver). Both pass on the
+MacBook above.
 
 ## AAX, for Pro Tools
 
