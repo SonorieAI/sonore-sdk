@@ -51,6 +51,7 @@
 #include "aligned_block.h"
 #include "load.h"
 #include "audio.h"
+#include "transport.h"
 #include "output_guard.h"
 #include "param_indication.h"
 #include "plugin.h"

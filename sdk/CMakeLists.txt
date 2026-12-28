@@ -468,6 +468,9 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(sonore_include_order_${order} PRIVATE sonore_sdk)
     target_compile_definitions(sonore_include_order_${order} PRIVATE SONORE_INCLUDE_ORDER=${order})
   endforeach()
+  # And a plugin that includes none of the toolkit.
+  add_library(sonore_audio_only_plugin OBJECT tests/audio_only_plugin.cpp)
+  target_link_libraries(sonore_audio_only_plugin PRIVATE sonore_sdk)
   if(WIN32)
     # windows.h first, min and max left as macros, then the SDK.
     add_executable(windows_minmax_test tests/windows_minmax_test.cpp)
