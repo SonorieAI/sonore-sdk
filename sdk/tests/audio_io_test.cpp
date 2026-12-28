@@ -478,6 +478,134 @@ long bestLag(const sonore::WavData& a, const sonore::WavData& b, long maxLag) {
 
 #endif
 
+// ── an M4A as ffmpeg writes one ──────────────────────────────────────────────
+
+/** 22050 mono samples at 44.1 kHz, silent but for a click at 5000: 1024 of
+ *  run-up before them and 1502 of filling after, and an edit list that says
+ *  so, its length in milliseconds. */
+const char kClickM4a[] =
+    "0000001c667479704d344120000002004d34412069736f6d69736f320000000866726565000000de6d6461740118200701182007"
+    "0118200701182007011840070118913439be6f90e5f7e7c3eff6f6f475dbeff61ff9fdfc9c465ae1ba0040aafe87ff9fc4f9820c"
+    "17aa935c4272e87fcfff3fbff35f2bdd02208690810e96f920000cec02410800012083fb4000181130b0000e31ff480001100488"
+    "438f41f6900000000c0596f249449c4aadb00000000241092083fb5d8400000001c00118e0070118200701182007011820070118"
+    "20070118200701182007011820070118200701182007011820070118200701182007011820070118200701182007011820070000"
+    "03326d6f6f760000006c6d766864000000000000000000000000000003e8000001f4000100000100000000000000000000000001"
+    "00000000000000000000000000000001000000000000000000000000000040000000000000000000000000000000000000000000"
+    "00000000000000000002000002817472616b0000005c746b68640000000300000000000000000000000100000000000001f40000"
+    "00000000000000000001010000000001000000000000000000000000000000010000000000000000000000000000400000000000"
+    "00000000000000000024656474730000001c656c73740000000000000001000001f40000040000010000000001f96d6469610000"
+    "00206d6468640000000000000000000000000000ac4400005a2255c400000000002d68646c720000000000000000736f756e0000"
+    "00000000000000000000536f756e6448616e646c657200000001a46d696e6600000010736d686400000000000000000000002464"
+    "696e660000001c6472656600000000000000010000000c75726c2000000001000001687374626c0000006a737473640000000000"
+    "0000010000005a6d703461000000000000000100000000000000000001001000000000ac44000000000036657364730000000003"
+    "808080250001000480808017401500000000005dc000000cc80580808005120856e5000680808001020000002073747473000000"
+    "0000000002000000160000040000000001000002220000001c737473630000000000000001000000010000001700000001000000"
+    "707374737a00000000000000000000001700000004000000040000000400000004000000040000007e0000000400000004000000"
+    "04000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000"
+    "0400000004000000147374636f00000000000000010000002c0000001a7367706401000000726f6c6c0000000200000001ffff00"
+    "00001c7362677000000000726f6c6c0000000100000017000000010000003d75647461000000356d657461000000000000002168"
+    "646c7200000000000000006d6469726170706c00000000000000000000000008696c7374";
+constexpr size_t kClickFrames = 22050, kClickAt = 5000;
+
+std::vector<uint8_t> clickM4a() {
+  std::vector<uint8_t> out;
+  for (const char* p = kClickM4a; *p; p += 2) {
+    const char byte[3] = {p[0], p[1], 0};
+    out.push_back((uint8_t) std::strtoul(byte, nullptr, 16));
+  }
+  return out;
+}
+
+size_t findIn(const std::vector<uint8_t>& bytes, const char* what) {
+  return (size_t) (std::search(bytes.begin(), bytes.end(), what, what + std::strlen(what)) - bytes.begin());
+}
+void put32(std::vector<uint8_t>& bytes, size_t at, uint32_t v) {
+  for (size_t i = 0; i < 4; ++i) bytes[at + i] = (uint8_t) (v >> (24 - 8 * i));
+}
+
+/** The same with no edit list, and iTunes's note in its place. */
+std::vector<uint8_t> clickWithNote(const char* numbers) {
+  std::vector<uint8_t> m = clickM4a();
+  std::memcpy(&m[findIn(m, "edts")], "free", 4);
+  std::vector<uint8_t> note(8, 0);
+  const char name[] = "iTunSMPB";
+  note.insert(note.end(), name, name + 8);
+  note.resize(note.size() + 16, 0);
+  put32(note, 16, (uint32_t) (16 + std::strlen(numbers)));
+  std::memcpy(&note[20], "data", 4);
+  note.insert(note.end(), numbers, numbers + std::strlen(numbers));
+  put32(note, 0, (uint32_t) note.size());
+  std::memcpy(&note[4], "udta", 4);
+  const size_t moov = findIn(m, "moov") - 4; // the last box of the file, so nothing after it moves
+  put32(m, moov, (uint32_t) (m.size() - moov + note.size()));
+  m.insert(m.end(), note.begin(), note.end());
+  return m;
+}
+
+std::string writeM4a(const char* name, const std::vector<uint8_t>& bytes) {
+  const std::string path = sonoretest::tempPath(name);
+  sonore::pathio::writeWhole(path.c_str(), bytes.data(), bytes.size());
+  return path;
+}
+
+/** What an M4A says of its own length, on every system. */
+void testEncodedSpan() {
+  section("the length an M4A was encoded at");
+  using namespace sonore::sysaudiodetail;
+  const auto spanOf = [](const std::vector<uint8_t>& bytes) {
+    EncodedSpan s;
+    if (!encodedSpanOf(writeM4a("span.m4a", bytes).c_str(), &s)) s = EncodedSpan();
+    return s;
+  };
+  const auto is = [](const EncodedSpan& s, uint64_t start, uint64_t length) {
+    return s.start == start && s.length == length && s.whole == (length > 0 ? 23074u : 0u);
+  };
+  const std::vector<uint8_t> plain = clickM4a();
+  check(is(spanOf(plain), 1024, kClickFrames) && spanOf(plain).rate == 44100, "from its edit list");
+  const size_t elst = findIn(plain, "elst") + 4;
+  std::vector<uint8_t> m = plain;
+  put32(m, elst + 8, 250);
+  check(is(spanOf(m), 1024, 11025), "...one that ends sooner than the samples do");
+  put32(m, elst + 8, 0);
+  check(is(spanOf(m), 1024, kClickFrames), "...one with no length filled in");
+  put32(m, elst + 12, 0xffffffffu);
+  check(is(spanOf(m), 0, 0), "nothing from one that is all silence");
+  m = plain;
+  put32(m, elst + 12, 40000);
+  check(is(spanOf(m), 0, 0), "...or starts past the end");
+  m = plain;
+  std::memcpy(&m[findIn(m, "mp4a")], "alac", 4);
+  check(is(spanOf(m), 0, 0), "...or for a codec without a run-up");
+  check(is(spanOf(clickWithNote(" 00000000 00000840 0000003E 00000000000051A4 00000000")), 2112, 20900),
+        "from iTunes's note, where there is no edit list");
+  check(is(spanOf(clickWithNote(" 00000000 00000840 0000017A 00000000FFFF5468")), 0, 0) &&
+            is(spanOf(clickWithNote(" 00000000 000")), 0, 0) && is(spanOf(clickWithNote("")), 0, 0),
+        "...and not from one that cannot be so");
+  // Damage of every kind, for the sanitizers: a span is inside the track or
+  // there is none.
+  bool sane = true;
+  std::mt19937 rng(7);
+  const size_t moov = findIn(plain, "moov") - 4;
+  for (int i = 0; i < 20000; ++i) {
+    m = i & 1 ? plain : clickWithNote(" 00000000 00000840 0000003E 00000000000051A4");
+    m.erase(m.begin(), m.begin() + (std::ptrdiff_t) (moov + 8));
+    for (int n = 1 + (int) (rng() % 4); n > 0; --n) m[rng() % m.size()] = (uint8_t) (rng() % 3 ? rng() : 0xff);
+    if (rng() % 4 == 0) m.resize(rng() % m.size());
+    EncodedSpan s;
+    if (encodedSpanIn(m.data(), m.size(), &s))
+      sane = sane && s.length > 0 && s.start < s.whole && s.length <= s.whole - s.start && s.rate > 0;
+  }
+  check(sane, "...and of a damaged one, nothing past its end");
+  std::vector<float> less(1000, 1.0f);
+  EncodedSpan s;
+  s.start = 100, s.length = 850, s.whole = 1001, s.rate = 44100;
+  keepSpan(less, 1, 44100, s);
+  check(less.size() == 1000, "a decoder that has taken the run-up off already is left alone");
+  s.whole = 500, s.length = 350;
+  keepSpan(less, 1, 88200, s);
+  check(less.size() == 700, "...and one that decodes to twice the rate has it all at twice the length");
+}
+
 // ── sections ────────────────────────────────────────────────────────────────
 
 void testSystemDecoders(int corruptIterations) {
@@ -528,6 +656,20 @@ void testSystemDecoders(int corruptIterations) {
   // M4A and MP3 are the formats the row promises; an encoder for them ships
   // with every desktop Windows since 8.
   check(fixtures[0].made && fixtures[2].made, "the M4A and MP3 fixtures were made");
+
+  section("Media Foundation: an M4A is as long as the sound that was encoded");
+  for (const bool note : {false, true}) {
+    const std::vector<uint8_t> bytes = note ? clickWithNote(" 00000000 00000400 0000049E 0000000000005622") : clickM4a();
+    sonore::WavData d;
+    const bool read = sonore::WindowsMediaAudioFormat::read(writeM4a("click.m4a", bytes).c_str(), &d);
+    size_t peak = 0;
+    for (size_t i = 0; i < d.samples.size(); ++i)
+      if (std::fabs(d.samples[i]) > std::fabs(d.samples[peak])) peak = i;
+    char line[160];
+    std::snprintf(line, sizeof(line), "%s: %zu samples of 22050, its click at %zu of 5000",
+                  note ? "by iTunes's note" : "by its edit list", d.numFrames(), peak);
+    check(read && d.numFrames() == kClickFrames && peak == kClickAt, line);
+  }
 
   section("Media Foundation: uncompressed WAV, exact");
   {
@@ -1574,6 +1716,7 @@ int realMain(const std::vector<std::string>& args) {
     if (args[i] == "--corrupt-iterations") corruptIterations = std::atoi(args[i + 1].c_str());
 
   std::printf("audio_io_test\n");
+  testEncodedSpan();
   testSystemDecoders(corruptIterations);
   testLame();
   testThumbnailCache();
