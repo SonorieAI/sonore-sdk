@@ -212,7 +212,8 @@ struct ListenerAnchor {
 
 /**
  * State that outlives any one MessageManager: the instance pointer, the
- * mutex that guards it and the queue, and which thread holds the lock.
+ * mutex that guards it and the queue, which thread the message thread is, and
+ * which holds the lock.
  *
  * Function-local, so it exists before the first instance and is per binary
  * -- two plugins built with this SDK in one host each get their own, which
@@ -221,6 +222,10 @@ struct ListenerAnchor {
 struct Globals {
   std::mutex mutex;
   std::atomic<MessageManager*> instance{nullptr};
+  /** The message thread, no thread at all while there is no manager. Here and
+   *  not in the manager: any thread may ask, and one that had read the
+   *  instance pointer asked a manager deleteInstance() had freed since. */
+  std::atomic<std::thread::id> messageThread{std::thread::id()};
   std::atomic<std::thread::id> threadWithLock{std::thread::id()};
   /** Bumped by every deleteInstance, so a dispatch running when its manager
    *  was deleted (from inside a callback) can tell -- even if the next one
@@ -356,8 +361,9 @@ private:
  * The message thread's queue, and the loop that drains it.
  *
  * One per binary, created by the first getInstance() on the thread that is
- * to be the message thread. Everything static here is safe from any thread;
- * the members say which thread they belong to.
+ * to be the message thread. Everything static here is safe from any thread,
+ * and before and after the manager's life, unless it says otherwise; the
+ * members say which thread they belong to.
  */
 class MessageManager {
 public:
@@ -430,9 +436,10 @@ public:
 
   // ── Threads ───────────────────────────────────────────────────────────────
 
-  /** True when called on the message thread. Any thread. */
-  bool isThisTheMessageThread() const noexcept {
-    return messageThread_.load(std::memory_order_acquire) == std::this_thread::get_id();
+  /** True when called on the message thread; false when there is no manager.
+   *  Any thread. */
+  static bool isThisTheMessageThread() noexcept {
+    return detail::msgloop::globals().messageThread.load(std::memory_order_acquire) == std::this_thread::get_id();
   }
 
   /**
@@ -445,33 +452,31 @@ public:
    */
   void setCurrentThreadAsMessageThread();
 
-  /** The message thread's id. Any thread. */
-  std::thread::id getCurrentMessageThread() const noexcept {
-    return messageThread_.load(std::memory_order_acquire);
+  /** The message thread's id, that of no thread when there is no manager.
+   *  Any thread. */
+  static std::thread::id getCurrentMessageThread() noexcept {
+    return detail::msgloop::globals().messageThread.load(std::memory_order_acquire);
   }
 
   /** True on the message thread, and on a thread holding a
    *  MessageManagerLock: the two places a component may be touched. */
-  bool currentThreadHasLockedMessageManager() const noexcept {
-    const std::thread::id me = std::this_thread::get_id();
-    return messageThread_.load(std::memory_order_acquire) == me ||
-           detail::msgloop::globals().threadWithLock.load(std::memory_order_acquire) == me;
+  static bool currentThreadHasLockedMessageManager() noexcept {
+    return isThisTheMessageThread() || detail::msgloop::globals().threadWithLock.load(
+                                           std::memory_order_acquire) == std::this_thread::get_id();
   }
 
   /** True when a manager exists and this is its message thread. Never
    *  creates one, so it is safe in code that may run before or after the
    *  manager's life. Any thread. */
   static bool existsAndIsCurrentThread() noexcept {
-    MessageManager* mm = getInstanceWithoutCreating();
-    return mm && mm->isThisTheMessageThread();
+    return getInstanceWithoutCreating() && isThisTheMessageThread();
   }
 
   /** True when a manager exists and this thread may touch components: it is
    *  the message thread, or holds a MessageManagerLock. Never creates one.
    *  Any thread. */
   static bool existsAndIsLockedByCurrentThread() noexcept {
-    MessageManager* mm = getInstanceWithoutCreating();
-    return mm && mm->currentThreadHasLockedMessageManager();
+    return getInstanceWithoutCreating() && currentThreadHasLockedMessageManager();
   }
 
   // ── Running code on the message thread ────────────────────────────────────
@@ -496,11 +501,11 @@ public:
    * It still deadlocks if the message thread is itself waiting for the
    * caller; callAsync is the answer there.
    */
-  bool callFunctionOnMessageThread(const std::function<void()>& function);
+  static bool callFunctionOnMessageThread(const std::function<void()>& function);
 
   /** The reference's shape of the same call: returns what the function
    *  returned, or nullptr if it never ran. */
-  void* callFunctionOnMessageThread(MessageCallbackFunction* function, void* userData);
+  static void* callFunctionOnMessageThread(MessageCallbackFunction* function, void* userData);
 
   // ── The loop, for an application that owns one ────────────────────────────
 
@@ -512,12 +517,12 @@ public:
   void runDispatchLoop();
 
   /** Ask runDispatchLoop to return, after everything already queued has run.
-   *  Any thread. */
-  void stopDispatchLoop();
+   *  Nothing without a manager. Any thread. */
+  static void stopDispatchLoop();
 
   /** True from stopDispatchLoop() until the runDispatchLoop() it stopped
    *  returns. Any thread. */
-  bool hasStopMessageBeenSent() const noexcept { return quitPosted_.load(std::memory_order_acquire); }
+  static bool hasStopMessageBeenSent();
 
   /**
    * Pump the OS loop for up to `milliseconds`, then return. False if a stop
@@ -535,8 +540,8 @@ public:
   int dispatchPendingMessages();
 
   /** How many messages are waiting. A diagnostic: it can be stale by the
-   *  time it is read. */
-  int numPendingMessages() const;
+   *  time it is read. Any thread. */
+  static int numPendingMessages();
 
   // ── Broadcasts to other processes ─────────────────────────────────────────
 
@@ -624,7 +629,7 @@ private:
   friend class MessageManagerLock;
 
   MessageManager() {
-    messageThread_.store(std::this_thread::get_id(), std::memory_order_release);
+    detail::msgloop::globals().messageThread.store(std::this_thread::get_id(), std::memory_order_release);
     platformInitialise();
   }
 
@@ -1044,7 +1049,9 @@ private:
 
   void platformStopLoop() {
     using detail::msgloop::objcSend;
-    if (id app = detail::msgloop::applicationOrNil()) {
+    // NSApp's loop is the MAIN thread's (see runDispatchLoopUntil): a message
+    // thread elsewhere stops the run loop of its own, below.
+    if (id app = pthread_main_np() ? detail::msgloop::applicationOrNil() : (id) 0) {
       if (objcSend<BOOL>(app, "isRunning")) {
         objcSend<void>(app, "stop:", (id) 0);
         // -stop: is only noticed after the NEXT event. One that does nothing,
@@ -1184,7 +1191,6 @@ private:
   std::vector<FdCallback> fdCallbacks_;
 #endif
 
-  std::atomic<std::thread::id> messageThread_{std::thread::id()};
   std::atomic<bool> quitPosted_{false};
   std::atomic<bool> quitReceived_{false};
   // Guarded by the globals mutex.
@@ -1339,6 +1345,9 @@ private:
  * The price is the same lock: a callback that waits for a thread that is
  * calling trigger or cancel deadlocks, and trigger blocks while a callback
  * runs.
+ *
+ * An update still queued when MessageManager::deleteInstance() runs is dropped
+ * with the queue, and nothing is pending then: the next trigger asks anew.
  */
 class LockingAsyncUpdater {
 public:
@@ -1359,15 +1368,14 @@ public:
   /** Ask for the callback. Any number of calls before it runs make one
    *  call. Any thread except the audio thread. */
   void triggerAsyncUpdate() {
+    uint64_t trigger = 0;
     {
       std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
       if (!impl_->canPost) return;
       impl_->canPost = false;
+      trigger = ++impl_->triggers;
     }
-    std::shared_ptr<Impl> impl = impl_;
-    if (MessageManager::callAsync([impl]() { impl->fire(); })) return;
-    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    impl_->canPost = true;
+    (new Update(impl_, trigger))->post(); // refused, it is destroyed: see there
   }
 
   /** After this returns, a pending callback will not run (until the next
@@ -1404,6 +1412,8 @@ private:
     /** True when nothing is pending. A message that arrives and finds it
      *  true was cancelled, and does nothing. */
     bool canPost = true;
+    /** How many triggers have posted: which message is the newest one's. */
+    uint64_t triggers = 0;
 
     void fire() {
       std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -1415,6 +1425,29 @@ private:
       const std::function<void()> running = callback;
       if (running) running();
     }
+  };
+
+  /** One trigger on its way. Destroyed without having run -- there was no
+   *  manager, or it was deleted -- it leaves nothing pending: left as pending,
+   *  no later trigger posted, and the updater was dead for good. But only for
+   *  its own trigger, not for one made since it was cancelled. */
+  class Update : public MessageManager::MessageBase {
+  public:
+    Update(std::shared_ptr<Impl> impl, uint64_t trigger) : impl_(std::move(impl)), trigger_(trigger) {}
+    ~Update() override {
+      if (ran_) return;
+      std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+      if (impl_->triggers == trigger_) impl_->canPost = true;
+    }
+    void messageCallback() override {
+      ran_ = true;
+      impl_->fire();
+    }
+
+  private:
+    std::shared_ptr<Impl> impl_;
+    uint64_t trigger_;
+    bool ran_ = false;
   };
 
   // Shared with the messages in flight, so one arriving after the updater
@@ -1529,6 +1562,7 @@ inline void MessageManager::deleteInstance() {
     mm = g.instance.load(std::memory_order_acquire);
     if (!mm) return;
     g.instance.store(nullptr, std::memory_order_release);
+    g.messageThread.store(std::thread::id(), std::memory_order_release);
     ++g.generation;
     leftovers.swap(mm->queue_);
   }
@@ -1540,9 +1574,8 @@ inline void MessageManager::deleteInstance() {
 }
 
 inline void MessageManager::setCurrentThreadAsMessageThread() {
-  const std::thread::id me = std::this_thread::get_id();
-  if (messageThread_.load(std::memory_order_acquire) == me) return;
-  messageThread_.store(me, std::memory_order_release);
+  if (isThisTheMessageThread()) return;
+  detail::msgloop::globals().messageThread.store(std::this_thread::get_id(), std::memory_order_release);
   platformMoveToCurrentThread();
 }
 
@@ -1576,16 +1609,32 @@ inline void* MessageManager::callFunctionOnMessageThread(MessageCallbackFunction
 }
 
 inline void MessageManager::stopDispatchLoop() {
-  quitPosted_.store(true, std::memory_order_release);
+  {
+    // Under the lock, so that deleteInstance() cannot free it in between.
+    detail::msgloop::Globals& g = detail::msgloop::globals();
+    std::lock_guard<std::mutex> lock(g.mutex);
+    MessageManager* mm = g.instance.load(std::memory_order_acquire);
+    if (!mm) return;
+    mm->quitPosted_.store(true, std::memory_order_release);
+  }
   // Through the queue, so everything posted before the stop still runs.
   postToQueue(new detail::msgloop::FunctionMessage([]() {
     if (MessageManager* mm = MessageManager::getInstanceWithoutCreating()) mm->quitReceivedNow();
   }));
 }
 
-inline int MessageManager::numPendingMessages() const {
-  std::lock_guard<std::mutex> lock(detail::msgloop::globals().mutex);
-  return (int) queue_.size();
+inline bool MessageManager::hasStopMessageBeenSent() {
+  detail::msgloop::Globals& g = detail::msgloop::globals();
+  std::lock_guard<std::mutex> lock(g.mutex);
+  const MessageManager* mm = g.instance.load(std::memory_order_acquire);
+  return mm && mm->quitPosted_.load(std::memory_order_acquire);
+}
+
+inline int MessageManager::numPendingMessages() {
+  detail::msgloop::Globals& g = detail::msgloop::globals();
+  std::lock_guard<std::mutex> lock(g.mutex);
+  const MessageManager* mm = g.instance.load(std::memory_order_acquire);
+  return mm ? (int) mm->queue_.size() : 0;
 }
 
 inline int MessageManager::dispatchPendingMessages() {
@@ -1663,6 +1712,7 @@ inline bool MessageManager::runDispatchLoopUntil(int milliseconds) {
     using detail::msgloop::objcSend;
     if (remaining <= 0) {
       dispatchQueue();
+      if (!stillAlive(generation)) return false;
       break;
     }
     const double slice = (double) (std::min)(remaining, 10LL) / 1000.0;
@@ -1762,12 +1812,10 @@ inline bool MessageManagerLock::attempt(ThreadExitSignal* signal, const std::ato
            (flag && flag->load(std::memory_order_acquire));
   };
 
-  MessageManager* mm = MessageManager::getInstanceWithoutCreating();
-  if (!mm) return false;
   // The message thread itself, or a thread already holding a lock: it has
   // the access already, and waiting for the message thread would be waiting
   // for ourselves.
-  if (mm->currentThreadHasLockedMessageManager()) return true;
+  if (MessageManager::existsAndIsLockedByCurrentThread()) return true;
   if (shouldAbort()) return false;
 
   auto request = std::make_shared<LockRequest>();
