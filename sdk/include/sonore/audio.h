@@ -177,7 +177,8 @@ struct ProcessSpec {
    *      }
    *
    *  The first block may still bring other values: an LV2 host hands them
-   *  over with the audio and not before, and automation moves them. */
+   *  over with the audio and not before, Pro Tools restores a session after
+   *  the one prepare() an AAX plugin gets, and automation moves them. */
   const float* params = nullptr;
 };
 

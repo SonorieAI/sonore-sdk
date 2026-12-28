@@ -88,9 +88,10 @@ static const sonore::PluginDescriptor kDesc = {
 
 A DSP that works them out in `process()` alone opens a saved session with the
 latency of the defaults: the track is out of line until the host has restarted
-the plugin, and a bounce made at once stays so. LV2 is the one format where
-`prepare()` may still see the defaults, because a host hands an LV2 plugin its
-parameters with the first block; it reads the latency after that block.
+the plugin, and a bounce made at once stays so. In LV2 and AAX `prepare()` may
+still see the defaults: an LV2 host hands a plugin its parameters with the first
+block and reads the latency after it, and Pro Tools restores a session after the
+plugin was prepared and is told the latency once a block has run.
 
 ## Automation inside a block
 

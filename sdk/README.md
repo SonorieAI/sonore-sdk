@@ -352,7 +352,8 @@ int latencySamples() const { return lookaheadSamples; }
 
 `spec.params` are plain values in the table's order, as in `process()`, and valid
 only during `prepare()`. An LV2 host hands a plugin its parameters with the first
-block, so there `prepare()` may still see the defaults.
+block, and Pro Tools restores a session after an AAX plugin was prepared, so in
+those two `prepare()` may still see the defaults.
 
 **Musical time** is opt-in the same way: declare `setTransport` and the wrapper
 calls it before every block, so a delay can lock to eighth notes and an LFO can
