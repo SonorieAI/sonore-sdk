@@ -153,10 +153,12 @@ struct ProcessSpec {
    *  A DSP that ignores this is correct and unchanged; false is the safe
    *  answer and the one every host gets by default.
    *
-   *  The mode can change WITHOUT the session restarting, so the wrappers call
-   *  prepare() again when it does, which is also what makes this reachable
-   *  from the simple process() signatures, which never see a
-   *  ProcessContext. */
+   *  The mode can change WITHOUT the session restarting, while audio runs,
+   *  where prepare() may not be called. A DSP that takes a ProcessContext
+   *  follows it block by block in ctx.offline. One with a simple process()
+   *  signature, which never sees that, hears of it here at the next
+   *  prepare(): LV2 calls one for it and a VST3 host stops the plugin to
+   *  change the mode, but elsewhere it may not come before the bounce does. */
   bool offline = false;
 };
 

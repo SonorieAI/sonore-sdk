@@ -674,6 +674,7 @@ public:
         if (data) {
           const AAX_IString* name = static_cast<const AAX_IString*>(data);
           shared.trackInfo.name = name->Get() ? name->Get() : "";
+          shared.trackInfo.hasName = !shared.trackInfo.name.empty();
           clapwrap::sendTrackInfo(shared.dsp, shared.trackInfo);
         }
         break;
