@@ -1490,14 +1490,18 @@ struct MpeZone {
  *  Pitch bend range defaults to MPE's own ±48 semitones, not a keyboard's ±2. */
 class MpeDecoder {
 public:
-  /** Override the range manually. Whatever a controller announces through
-   *  RPN 0 takes precedence from the moment it arrives -- the instrument
-   *  knows how it is configured and this does not. */
-  void setPitchBendRange(float semitones) { bendRange_ = semitones; }
+  /** Override the per-note range manually, in both zones. Whatever a
+   *  controller announces through RPN 0 takes precedence from the moment it
+   *  arrives -- the instrument knows how it is configured and this does not. */
+  void setPitchBendRange(float semitones) { memberRange_[kLower] = memberRange_[kUpper] = semitones; }
   /** The per-note (member channel) bend range in semitones: a full bend
    *  either way moves a note this far. 48 until set or announced; a zone
-   *  being configured puts it back to 48. */
-  float pitchBendRange() const { return bendRange_; }
+   *  being configured puts its own back to 48. Each zone has its own: this is
+   *  the lower zone's, or the upper's when that is the only one active. */
+  float pitchBendRange() const { return memberRange_[mainZone()]; }
+  /** One zone's per-note range, active or not: the lower's for true, the
+   *  upper's for false. */
+  float pitchBendRange(bool lowerZone) const { return memberRange_[lowerZone ? kLower : kUpper]; }
 
   /** The bend range for MIDI that is NOT MPE: a channel in no zone -- every
    *  channel, until a controller announces one -- which is what an ordinary
@@ -1537,17 +1541,24 @@ public:
    *  from a member channel's: two semitones against forty-eight, because a
    *  global bend is a pitch wheel and a per-note bend is a finger sliding
    *  across a whole keyboard. Sharing one number would make every global bend
-   *  twenty-four times too wide. */
-  float masterBendRange() const { return masterBendRange_; }
+   *  twenty-four times too wide. Each zone has its own, and this one is chosen
+   *  as pitchBendRange()'s is. */
+  float masterBendRange() const { return masterRange_[mainZone()]; }
+  /** One zone's master range, active or not: the lower's for true, the
+   *  upper's for false. */
+  float masterBendRange(bool lowerZone) const { return masterRange_[lowerZone ? kLower : kUpper]; }
 
   /** How far a full bend on 0-based `channel` moves its notes, in semitones:
-   *  the per-note range for a zone's member, the master's for its master, and
-   *  for a channel in no zone the range it announced or legacyBendRange().
+   *  its zone's per-note range for a member, its zone's master range for a
+   *  master, and for a channel in no zone the range it announced or
+   *  legacyBendRange().
    *  What process() reads that channel's pitch bend with. */
   float bendRangeFor(int channel) const {
     if (channel < 0 || channel > 15) return legacyBendRange_;
-    if (lower_.isMaster(channel) || upper_.isMaster(channel)) return masterBendRange_;
-    if (lower_.hasMember(channel) || upper_.hasMember(channel)) return bendRange_;
+    if (lower_.isMaster(channel)) return masterRange_[kLower];
+    if (upper_.isMaster(channel)) return masterRange_[kUpper];
+    if (lower_.hasMember(channel)) return memberRange_[kLower];
+    if (upper_.hasMember(channel)) return memberRange_[kUpper];
     return plainRange_[channel] >= 0.0f ? plainRange_[channel] : legacyBendRange_;
   }
 
@@ -1586,8 +1597,8 @@ public:
    * which is not cleared first.
    *
    * Every message is read, none consumed: `in` is left as it was. Pitch
-   * bend becomes kExprTuning in semitones (the note's own bend at
-   * pitchBendRange() plus, in a zone, the master's at masterBendRange()),
+   * bend becomes kExprTuning in semitones (the note's own bend plus, in a
+   * zone, its master's, each at its channel's bendRangeFor()),
    * channel pressure kExprPressure and CC 74 kExprBrightness, both 0 to 1.
    * Each goes out once per note it reaches -- every note held on its
    * channel, or on a zone's master channel every note in the zone, by its
@@ -1616,23 +1627,24 @@ public:
                             : (float) rpn.value;
             if (semis >= 0.0f && semis <= 96.0f) {
               // Which range this sets depends on WHERE it arrived: on a master
-              // channel the zone's global bend, on a member channel the
-              // per-note one, and on a channel in no zone that channel's own,
+              // channel that zone's global bend, on a member channel that
+              // zone's per-note one, whichever member says it, and on a
+              // channel in no zone that channel's own,
               // for its wheel alone. A member's 48 announced while a zone is
               // up does not follow its channel out of the zone when the zone
               // is turned off, and one plain channel's range is not another's.
               const int ch = rpn.channel - 1;
               if (lower_.isMaster(ch) || upper_.isMaster(ch)) {
-                masterBendRange_ = semis;
+                masterRange_[lower_.isMaster(ch) ? kLower : kUpper] = semis;
               } else if (lower_.hasMember(ch) || upper_.hasMember(ch)) {
-                bendRange_ = semis;
+                memberRange_[lower_.hasMember(ch) ? kLower : kUpper] = semis;
               } else if (ch >= 0 && ch < 16) {
                 plainRange_[ch] = semis;
                 // With no zone configured at all it is also what the per-note
                 // range reports: a controller that plays a note per channel
                 // without MPE's configuration message announces it this way.
                 // A zone configured later starts from 48 again.
-                if (!lower_.active && !upper_.active) bendRange_ = semis;
+                if (!lower_.active && !upper_.active) setPitchBendRange(semis);
               }
             }
           } else if (rpn.parameterNumber == kRpnMpeConfiguration) {
@@ -1737,7 +1749,7 @@ private:
       const MpeZone& zone = lower_.isMaster(ch) ? lower_ : upper_;
       NoteExpressionBuffer::Entry g;
       g.samplePosition = samplePosition;
-      if (!fillExpression(m, g, masterBendRange_)) return;
+      if (!fillExpression(m, g, bendRangeFor(ch))) return;
       for (int member = 0; member < 16; ++member) {
         // The master's own notes too: MPE lets it play them, and a plain
         // keyboard on channel 1 does while a zone is up. Its wheel and its
@@ -1855,7 +1867,7 @@ private:
         lower_.hasMember(channel) ? &lower_ : (upper_.hasMember(channel) ? &upper_ : nullptr);
     float semitones = ((float) bend - 8192.0f) / 8192.0f * bendRangeFor(channel);
     if (zone)
-      semitones += ((float) bend_[zone->masterChannel] - 8192.0f) / 8192.0f * masterBendRange_;
+      semitones += ((float) bend_[zone->masterChannel] - 8192.0f) / 8192.0f * bendRangeFor(zone->masterChannel);
     return semitones;
   }
   /** Turn one message into an expression entry, or say it is not one. Shared
@@ -1912,17 +1924,26 @@ private:
     }
     // A freshly configured zone starts at MPE's own defaults, so a controller
     // that configures a zone and then bends without stating a range gets what
-    // the specification says it should.
-    bendRange_ = 48.0f;
-    masterBendRange_ = 2.0f;
+    // the specification says it should. The other zone, which may be another
+    // controller's, goes on with the ranges it was given.
+    const int which = channel == 0 ? kLower : kUpper;
+    memberRange_[which] = 48.0f;
+    masterRange_[which] = 2.0f;
   }
 
+  /** Where each zone's ranges are kept. Not in the MpeZone itself: turning a
+   *  zone off clears that, and reset() says the ranges are kept. */
+  enum { kLower = 0, kUpper = 1 };
+  /** The zone pitchBendRange() and masterBendRange() mean. */
+  int mainZone() const { return !lower_.active && upper_.active ? kUpper : kLower; }
+
   MpeZone lower_, upper_;
-  float masterBendRange_ = 2.0f;
   RpnDetector rpn_;
-  /** MPE's default, and only the default. A controller that announces its own
-   *  through RPN 0 replaces this the moment it does. */
-  float bendRange_ = 48.0f;
+  /** Each zone's per-note and master ranges. MPE's defaults, and only the
+   *  defaults: a controller that announces its own through RPN 0 replaces
+   *  them the moment it does. */
+  float memberRange_[2] = {48.0f, 48.0f};
+  float masterRange_[2] = {2.0f, 2.0f};
   /** A plain channel's range (see setLegacyBendRange), and the range each
    *  channel in no zone announced through RPN 0, -1 where it has not. */
   float legacyBendRange_ = 2.0f;

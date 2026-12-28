@@ -3118,6 +3118,58 @@ static void testMpeBendRangeAnnouncements() {
     checkNear(bentBy(mpe, 0), 12.0f, 0.01f, "…and the knob turned takes the range back: the last one set wins");
   }
   {
+    // Two zones, two controllers: each has ranges of its own. There was one
+    // pair for both, so announcing the upper zone put the lower one back to
+    // 48, and the upper's 12 became the lower's.
+    auto upper = [](sonore::MpeDecoder& mpe, int members) {
+      sonore::MidiBuffer midi;
+      sonore::NoteExpressionBuffer out;
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 101, 0), 0);
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 100, 6), 1);
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 6, members), 2);
+      mpe.process(midi, out);
+    };
+    sonore::MpeDecoder mpe;
+    zone(mpe, 7);
+    rpn0(mpe, 1, 24);
+    rpn0(mpe, 0, 5);
+    upper(mpe, 7);
+    checkNear(bentBy(mpe, 1), 24.0f, 0.01f, "configuring the upper zone leaves the lower one its range");
+    checkNear(bentBy(mpe, 14), 48.0f, 0.01f, "\u2026and starts at MPE's own");
+    rpn0(mpe, 14, 12);
+    checkNear(bentBy(mpe, 2), 24.0f, 0.01f, "a range said on an upper member is not the lower zone's");
+    checkNear(bentBy(mpe, 9), 12.0f, 0.01f, "\u2026but is that of every member of its own");
+    checkNear(bentBy(mpe, 0), 5.0f, 0.01f, "the lower master bends at its own range");
+    checkNear(bentBy(mpe, 15), 2.0f, 0.01f, "\u2026and the upper one at its own");
+    check(mpe.pitchBendRange() == 24.0f && mpe.masterBendRange() == 5.0f && mpe.pitchBendRange(true) == 24.0f &&
+              mpe.pitchBendRange(false) == 12.0f && mpe.masterBendRange(true) == 5.0f && mpe.masterBendRange(false) == 2.0f,
+          "the ranges are the lower zone's, or those of the zone asked for");
+    // The two bends a member has, both at its own zone's ranges.
+    {
+      sonore::MidiBuffer midi;
+      sonore::NoteExpressionBuffer out;
+      midi.addEvent(sonore::MidiMessage::pitchBend(15, 0), 0); // the upper master: 2 down
+      midi.addEvent(sonore::MidiMessage::noteOn(14, 72, 100), 1);
+      midi.addEvent(sonore::MidiMessage::pitchBend(14, 0), 2); // the finger: 12 down
+      midi.addEvent(sonore::MidiMessage::pitchBend(15, 8192), 3);
+      mpe.process(midi, out);
+      float at[4] = {};
+      for (const auto& e : out)
+        if (e.key == 72 && e.expression == sonore::kExprTuning) at[e.samplePosition] = e.value;
+      check(at[1] == -2.0f && at[2] == -14.0f && at[3] == -12.0f, "a finger and its zone's wheel add at their own ranges");
+    }
+    zone(mpe, 0);
+    check(mpe.pitchBendRange() == 12.0f && mpe.masterBendRange() == 2.0f,
+          "with the upper zone alone they are the upper's");
+    mpe.reset();
+    check(mpe.pitchBendRange(false) == 12.0f, "a reset keeps them");
+    mpe.setPitchBendRange(36.0f);
+    check(mpe.pitchBendRange(true) == 36.0f && mpe.pitchBendRange(false) == 36.0f, "setPitchBendRange() sets both zones");
+    upper(mpe, 3);
+    check(mpe.pitchBendRange(true) == 36.0f && mpe.pitchBendRange(false) == 48.0f,
+          "\u2026until one is configured, which puts its own back to 48");
+  }
+  {
     sonore::MpeDecoder mpe;
     rpn0(mpe, 0, 12); // said once, at power-on
     mpe.reset();

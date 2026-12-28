@@ -136,9 +136,12 @@ public:
     bendRange_ = semitones > 0.0f ? semitones : 0.0f;
     decoder_.setPitchBendRange(bendRange_);
   }
-  /** The member channels' bend range in semitones: the last setPitchBendRange,
-   *  or what a controller announced through RPN 0 since. */
-  float pitchBendRange() const { return decoder_.pitchBendRange(); }
+  /** The member channels' bend range in semitones, in the zone the mouse
+   *  plays in: the last setPitchBendRange, or what a controller announced
+   *  for that zone through RPN 0 since. */
+  float pitchBendRange() const {
+    return zone_.active ? decoder_.pitchBendRange(zone_.isLowerZone) : decoder_.pitchBendRange();
+  }
 
   /** The range of an ordinary keyboard's pitch wheel, on a channel in no
    *  zone: 2 semitones unless the plugin has its own (a DSP's
@@ -445,7 +448,7 @@ public:
     Note* n = find(mouseChannel_, mouseKey_);
     // What the plugin will read this channel's bend with.
     const float range =
-        onMpeMessage ? decoder_.bendRangeFor(mouseChannel_) : decoder_.pitchBendRange();
+        onMpeMessage ? decoder_.bendRangeFor(mouseChannel_) : pitchBendRange();
     float bend = pitchForX(e.position.x) - pitchForX(downX_);
     if (bend > range) bend = range;
     if (bend < -range) bend = -range;
@@ -603,7 +606,7 @@ private:
     if ((zone_.isLowerZone ? decoder_.lowerZone() : decoder_.upperZone()).active) return true;
     const int master = zone_.isLowerZone ? 0 : 15;
     const int member = zone_.isLowerZone ? 1 : 14;
-    const float range = decoder_.pitchBendRange() < 96.0f ? decoder_.pitchBendRange() : 96.0f;
+    const float range = pitchBendRange() < 96.0f ? pitchBendRange() : 96.0f;
     const int cents = (int) std::lround(range * 100.0f);
     const MidiMessage said[] = {
         MidiMessage::controlChange(master, 101, 0), MidiMessage::controlChange(master, 100, 6),
