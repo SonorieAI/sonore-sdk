@@ -37,8 +37,8 @@ namespace detail {
  *
  * On "<file>.lock", not on the file itself: that is REPLACED by every save (a
  * rename over it), and a lock on the old one would guard nothing. The lock
- * file is never deleted -- deleting a lock file is a
- * race of its own -- and an OS lock vanishes with its process.
+ * file is never deleted -- deleting a lock file is a race of its own -- and an
+ * OS lock vanishes with its process.
  */
 class FileLock {
 public:

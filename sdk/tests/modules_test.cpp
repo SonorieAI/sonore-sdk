@@ -415,6 +415,22 @@ void testSharedEventsFile() {
     check(there ? queued <= 1 : queued == 3, "events of a file that cannot be deleted are not queued as well");
   }
   clean();
+  {
+    // Kept under both names, more than the queue has room for.
+    int n = 0;
+    for (const std::string& each : {file, file + ".tmp"}) {
+      std::deque<AnalyticsEvent> kept;
+      for (int i = 0; i < 4; ++i) kept.push_back(makeEvent("e" + std::to_string(n++)));
+      const std::string text = ThreadedAnalyticsDestination::serialiseEvents(kept);
+      pathio::writeWhole(each.c_str(), text.data(), text.size());
+    }
+    FakeSender friday(s);
+    friday.startAnalyticsThread();
+    friday.stopAnalyticsThread();
+    check(next() == "e3 e4 e5 e6 e7 " && friday.counters().droppedQueueFull == 3,
+          "of more than the queue holds in the two files the oldest go, and are counted");
+  }
+  clean();
   std::error_code ec;
   std::filesystem::remove(std::filesystem::u8path(folder), ec);
 }

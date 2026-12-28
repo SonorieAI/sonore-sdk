@@ -315,8 +315,9 @@ public:
      *  shutdown, and nothing is written to disk at all.
      *
      *  Several copies of a plugin may name the same file, in two hosts at once
-     *  say: what each leaves is added to what is there. Two that stop at the
-     *  very same instant can still lose the events of one. */
+     *  say: what each leaves is added to what is there. One that stops at the
+     *  very instant another starts or stops can still lose its events, or have
+     *  them sent twice. */
     std::string unsentEventsFile;
   };
 
@@ -690,7 +691,12 @@ protected:
       std::string text;
       // The queue's once the file is gone. Read and left there, they were sent
       // again by the next session.
-      if (readFile(file, text) && removeSettled(file)) parseEvents(text, into, settings_.maxQueuedEvents);
+      if (!readFile(file, text) || !removeSettled(file)) continue;
+      // Each file to its own end: the two may hold more than the queue does,
+      // and what goes then is the oldest, which the caller counts.
+      std::deque<AnalyticsEvent> found;
+      parseEvents(text, found, settings_.maxQueuedEvents);
+      into.insert(into.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
     }
   }
 
