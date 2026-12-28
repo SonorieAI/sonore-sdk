@@ -2357,6 +2357,7 @@ public:
       // missing one that did is a lane of automation that never gets written.
       for (size_t i = 0; i < params_.size(); ++i) {
         double value = 0.0;
+        if (params_[i].readOnly) continue; // a meter is nobody's edit
         if (!paramsExt_->get_value(plugin_, (clap_id) params_[i].id, &value)) continue;
         edit.kind = ParamEdit::Kind::kValue;
         edit.index = (int) i;
@@ -2856,6 +2857,7 @@ private:
                                                                  : ParamEdit::Kind::kGestureEnd;
       edit.index = self->indexOfParamId(e->param_id);
       if (edit.index < 0) return false;
+      if (self->params_[(size_t) edit.index].readOnly) return true; // as above
       return self->edits_.push(edit);
     }
 
@@ -5580,6 +5582,13 @@ public:
                        controller_->lpVtbl->normalizedParamToPlain(controller_, id, norm)});
       }
     }
+    // A meter is nobody's edit, whichever way it was told of.
+    out.erase(std::remove_if(out.begin() + (ptrdiff_t) before, out.end(),
+                             [this](const ParamEdit& e) {
+                               return e.index >= 0 && (size_t) e.index < params_.size() &&
+                                      params_[(size_t) e.index].readOnly;
+                             }),
+              out.end());
     return out.size() - before;
   }
 
@@ -8233,7 +8242,8 @@ private:
   std::vector<float> asked_;
   bool infoChanged_ = false;
 
-  /** [audio-thread] What want() set, into the ports. */
+  /** [audio-thread, or main-thread with audio stopped] What want() set, into
+   *  the ports. */
   void takeWanted() {
     if (!wantedMoved_.exchange(false, std::memory_order_acquire)) return;
     for (size_t i = 0; i < outputControl_.size(); ++i)
@@ -9359,6 +9369,10 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   if (!carried.empty() && state && state->restore) restoreAlone(state, &carried);
   askProperties(); // after what was set before this, which it still has to hear
 
+  // The controls as they were set, before anything reads them: the ports still
+  // had what the last block left, and the latency below was that of a lookahead
+  // the session had moved, until a block had run.
+  takeWanted();
   if (descriptor_->activate) descriptor_->activate(handle_);
   active_ = true;
 

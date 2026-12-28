@@ -1920,8 +1920,10 @@ int main(int argc, char** argv) {
     // known to hold nothing, so a cached scan hid its plugins for good. The
     // last line wins now, for every lookup, and the file is rescanned.
     {
-      // The scan's whole cache again (the case above overwrote the file),
-      // so the file's real stamp comes first.
+      // The scan's whole cache again (the case above overwrote the file, and a
+      // file still there keeps what it blacklists), so the file's real stamp
+      // comes first.
+      std::remove(kCachePath);
       reloaded.save(kCachePath);
       std::string text;
       if (std::FILE* file = std::fopen(kCachePath, "rb")) {

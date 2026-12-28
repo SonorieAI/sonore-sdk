@@ -615,6 +615,8 @@ struct AuApi {
   decltype(&::AUEventListenerCreate) eventListenerCreate = nullptr;
   decltype(&::AUEventListenerAddEventType) eventListenerAdd = nullptr;
   decltype(&::AUListenerDispose) listenerDispose = nullptr;
+  decltype(&::AUParameterSet) parameterSet = nullptr;               // these two may be null: an open
+  decltype(&::AUParameterListenerNotify) parameterNotify = nullptr; // editor is then not told
 
   // CoreFoundation
   decltype(&::CFRelease) release = nullptr;
@@ -700,6 +702,8 @@ inline const AuApi& auApi() {
     find(toolbox, audioUnit, "AUEventListenerCreate", &a.eventListenerCreate, &missing);
     find(toolbox, audioUnit, "AUEventListenerAddEventType", &a.eventListenerAdd, &missing);
     find(toolbox, audioUnit, "AUListenerDispose", &a.listenerDispose, &missing);
+    find(toolbox, audioUnit, "AUParameterSet", &a.parameterSet, nullptr);
+    find(toolbox, audioUnit, "AUParameterListenerNotify", &a.parameterNotify, nullptr);
 
     find(cf, nullptr, "CFRelease", &a.release, &missing);
     find(cf, nullptr, "CFGetTypeID", &a.getTypeID, &missing);
@@ -1030,18 +1034,24 @@ public:
     return status == noErr ? (double) value : params_[(size_t) index].defaultValue;
   }
 
-  /** AudioUnitSetParameter, which a unit applies to its next render and which
-   *  -- unlike AUParameterSet -- does not echo back to listeners, so the
-   *  host's own writes do not come back as edits. */
+  /** AUParameterSet, which a unit applies to its next render and which tells
+   *  whoever listens, as the unit's own editor may: AudioUnitSetParameter does
+   *  not, and an open editor went on showing the old value. Our own listener is
+   *  named as the sender and is left out, so the host's own writes do not come
+   *  back as edits. */
   bool setParameterValue(int index, double value) override {
     if (!unit_ || index < 0 || index >= numParameters() || !(value == value)) return false;
     if (!detail::auParamIsSettable(paramFlags_[(size_t) index])) return false;
     const HostedParam& p = params_[(size_t) index];
     const double clamped = value < p.minValue ? p.minValue : (value > p.maxValue ? p.maxValue : value);
-    const OSStatus status = detail::auApi().setParameter(unit_, p.id, kAudioUnitScope_Global, 0,
-                                                         (AudioUnitParameterValue) clamped, 0);
+    const detail::AuApi& api = detail::auApi();
+    const AudioUnitParameter parameter{unit_, p.id, kAudioUnitScope_Global, 0};
+    const OSStatus status =
+        api.parameterSet
+            ? api.parameterSet(listener_, this, &parameter, (AudioUnitParameterValue) clamped, 0)
+            : api.setParameter(unit_, p.id, kAudioUnitScope_Global, 0, (AudioUnitParameterValue) clamped, 0);
     if (status != noErr) {
-      note("AudioUnitSetParameter", status);
+      note(api.parameterSet ? "AUParameterSet" : "AudioUnitSetParameter", status);
       return false;
     }
     return true;
@@ -1309,17 +1319,27 @@ private:
     return false;
   }
 
+  /** Tell whoever listens that any of the parameters may have moved, after a
+   *  state or a preset: a unit need not, and its open editor kept the old
+   *  knobs. Not our own listener, which hears what somebody else moved. */
+  void announceParameters() {
+    const detail::AuApi& api = detail::auApi();
+    if (!api.parameterNotify) return;
+    const AudioUnitParameter any{unit_, detail::aucode::kAnyParameter, kAudioUnitScope_Global, 0};
+    api.parameterNotify(listener_, this, &any);
+  }
+
   void recordEdit(ParamEdit::Kind kind, uint32_t id, double value) {
     if (edits_.size() >= 4096) return;
     if (id == detail::aucode::kAnyParameter) {
       // "Everything moved", from a preset or a restored state: each one as
-      // the value it now has.
+      // the value it now has. But for the meters, which are nobody's edit.
       for (size_t i = 0; i < params_.size() && edits_.size() < 4096; ++i)
-        edits_.push_back({ParamEdit::Kind::kValue, (int) i, parameterValue((int) i)});
+        if (!params_[i].readOnly) edits_.push_back({ParamEdit::Kind::kValue, (int) i, parameterValue((int) i)});
       return;
     }
     const int index = paramIndex_.find(id);
-    if (index >= 0) edits_.push_back({kind, index, value});
+    if (index >= 0 && !params_[(size_t) index].readOnly) edits_.push_back({kind, index, value});
   }
 
   // ── Callbacks the unit makes ───────────────────────────────────────────
@@ -2225,6 +2245,7 @@ inline bool AuPlugin::loadState(const uint8_t* data, size_t size) {
     return false;
   }
   if (!bypassed.empty()) setBypassed(bypassed == "1");
+  announceParameters();
   return true;
 }
 
@@ -2241,6 +2262,7 @@ inline bool AuPlugin::loadPreset(int index) {
     note("set kAudioUnitProperty_PresentPreset", status);
     return false;
   }
+  announceParameters();
   return true;
 }
 

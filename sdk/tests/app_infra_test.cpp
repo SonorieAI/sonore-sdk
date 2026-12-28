@@ -588,8 +588,49 @@ static void testLockAbort() {
     check(MessageManager::getInstanceWithoutCreating() == nullptr, "and the manager is gone");
     MessageManagerLock none;
     check(!none.lockWasGained(), "with no manager, a lock is simply not gained");
+    // Asked with no manager to ask: a worker cannot know that there is one.
+    MessageManager::stopDispatchLoop();
+    check(!MessageManager::isThisTheMessageThread() && !MessageManager::currentThreadHasLockedMessageManager() &&
+              MessageManager::getCurrentMessageThread() == std::thread::id() &&
+              !MessageManager::hasStopMessageBeenSent() && MessageManager::numPendingMessages() == 0 &&
+              !MessageManager::callFunctionOnMessageThread([]() {}),
+          "nor is anything else a worker may ask of one that has gone");
+    // A program that ends from a queued call, while a modal box is pumping.
+    MessageManager* last = MessageManager::getInstance();
+    MessageManager::callAsync([]() { MessageManager::deleteInstance(); });
+    check(!last->runDispatchLoopUntil(0), "a pump whose time is up says that its manager was deleted");
     MessageManager::getInstance(); // a fresh one for what follows
   }
+}
+
+/** A worker asks and locks while the manager comes and goes. It read the
+ *  message thread out of a manager that had been freed: for the sanitizers,
+ *  since what it read there was as good as right. */
+static void testLockAsManagerGoes() {
+  std::printf("\n-- the manager deleted and made again under a worker --\n");
+  std::atomic<bool> stop{false};
+  std::atomic<long> locked{0}, wrong{0};
+  std::thread worker([&]() {
+    while (!stop.load()) {
+      if (MessageManager::existsAndIsCurrentThread() || MessageManager::existsAndIsLockedByCurrentThread())
+        wrong.fetch_add(1);
+      MessageManagerLock lock;
+      if (lock.lockWasGained()) locked.fetch_add(1);
+      else std::this_thread::yield();
+    }
+  });
+  const auto start = Clock::now();
+  int rounds = 0;
+  for (; rounds < 20000 && (rounds < 500 || msSince(start) < 1000.0); ++rounds) {
+    MessageManager::getInstance()->runDispatchLoopUntil(0);
+    MessageManager::deleteInstance();
+  }
+  stop = true;
+  worker.join();
+  std::snprintf(msg, sizeof(msg), "%d managers, %ld locks taken, %ld wrong answers", rounds, locked.load(),
+                wrong.load());
+  check(wrong.load() == 0, msg);
+  MessageManager::getInstance(); // a fresh one for what follows
 }
 
 // ── The message thread moving ───────────────────────────────────────────────
@@ -598,7 +639,7 @@ static void testMoveMessageThread() {
   std::printf("\n-- setCurrentThreadAsMessageThread --\n");
   MessageManager* mm = MessageManager::getInstance();
   const std::thread::id main = std::this_thread::get_id();
-  std::atomic<bool> ready{false}, finish{false};
+  std::atomic<bool> ready{false}, finish{false}, loopEnded{false};
   std::atomic<int> ranOnOther{0}, ranElsewhere{0};
   std::thread::id otherId;
   std::thread other([&]() {
@@ -606,6 +647,10 @@ static void testMoveMessageThread() {
     MessageManager::getInstance()->setCurrentThreadAsMessageThread();
     ready = true;
     while (!finish) MessageManager::getInstance()->runDispatchLoopUntil(5);
+    // A loop of its own, and the end of it, which are not NSApp's on a Mac.
+    MessageManager::stopDispatchLoop();
+    MessageManager::getInstance()->runDispatchLoop();
+    loopEnded = !MessageManager::hasStopMessageBeenSent();
   });
   while (!ready) std::this_thread::yield();
   check(!mm->isThisTheMessageThread(), "after another thread takes over, this one is not it");
@@ -622,6 +667,7 @@ static void testMoveMessageThread() {
   std::snprintf(msg, sizeof(msg), "calls follow the message thread: %d ran on the new one, %d "
                 "elsewhere", ranOnOther.load(), ranElsewhere.load());
   check(ranOnOther.load() == 100 && ranElsewhere.load() == 0, msg);
+  check(loopEnded, "a loop run there ends when it is stopped");
 
   mm->setCurrentThreadAsMessageThread();
   bool back = false;
@@ -845,6 +891,66 @@ static void testLockingAsyncUpdater() {
     }
     mm->runDispatchLoopUntil(20);
     check(calls.load() == 0, "an updater destroyed with an update queued is never called");
+  }
+
+  // The manager deleted with an update queued, as a plugin's last editor
+  // closes: that one is dropped, and the updater goes on in the next editor.
+  {
+    std::atomic<int> calls{0};
+    LockingAsyncUpdater updater([&]() { calls.fetch_add(1); });
+    updater.triggerAsyncUpdate();
+    MessageManager::deleteInstance();
+    check(!updater.isUpdatePending(), "an update dropped with the manager is not pending any more");
+    updater.triggerAsyncUpdate();
+    check(!updater.isUpdatePending(), "nor is one asked for while there is none");
+    mm = MessageManager::getInstance();
+    updater.triggerAsyncUpdate();
+    mm->runDispatchLoopUntil(20);
+    check(calls.load() == 1, "and the next one asked for runs");
+
+    // Cancelled and asked for anew while the old messages are being destroyed:
+    // the dropped one is not to take the new one with it.
+    struct Again : CallbackMessage {
+      LockingAsyncUpdater& updater;
+      explicit Again(LockingAsyncUpdater& u) : updater(u) {}
+      ~Again() override {
+        updater.cancelPendingUpdate();
+        MessageManager::getInstance();
+        updater.triggerAsyncUpdate();
+      }
+      void messageCallback() override {}
+    };
+    (new Again(updater))->post();
+    updater.triggerAsyncUpdate();
+    MessageManager::deleteInstance();
+    mm = MessageManager::getInstance();
+    check(updater.isUpdatePending(), "one asked for of the next manager is not dropped with the last one's");
+    mm->runDispatchLoopUntil(20);
+    check(calls.load() == 2, "and runs");
+  }
+
+  // The manager deleted while a worker runs the callback, and that waits for
+  // the message thread: the worker is let go, and deleting does not wait for
+  // it. Another thread is the message thread here, so that it can be left.
+  {
+    MessageManager::deleteInstance();
+    std::atomic<bool> over{false}, asked{true};
+    std::thread closing([&]() {
+      MessageManager* own = MessageManager::getInstance();
+      LockingAsyncUpdater updater([&]() { asked = MessageManager::callFunctionOnMessageThread([]() {}); });
+      updater.triggerAsyncUpdate();
+      std::thread worker([&]() { updater.handleUpdateNowIfNeeded(); });
+      while (own->numPendingMessages() < 2) std::this_thread::yield();
+      MessageManager::deleteInstance();
+      worker.join();
+      over = true;
+    });
+    const auto start = Clock::now();
+    while (!over && msSince(start) < 10000.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(over && !asked, "deleting the manager lets go of a callback that waits for the message thread");
+    if (!over) std::_Exit(1); // both threads stand still for good
+    closing.join();
+    mm = MessageManager::getInstance();
   }
 
   // A callback may re-trigger itself.
@@ -2079,6 +2185,7 @@ int main(int argc, char** argv) {
   testCallFunctionOnMessageThread();
   testLockStress();
   testLockAbort();
+  testLockAsManagerGoes();
   testMoveMessageThread();
   testMessagesAndListeners();
   testLockingAsyncUpdater();

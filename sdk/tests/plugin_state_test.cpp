@@ -1573,6 +1573,132 @@ static void testPluginList(const std::string& library) {
   check(list.removeMissing() == 1 && list.numRows() == 2, "removeMissing drops the plugin whose file is gone");
 }
 
+// ── What the scan cache answers when the files under it change ───────────────
+
+static void testPluginCache(const std::string& library) {
+  std::printf("\n-- plugin cache --\n");
+  namespace fs = std::filesystem;
+  using namespace sonore::host;
+
+  const fs::path dir = fs::path(sonoretest::tempDir()) / "cache-folder";
+  std::error_code ec;
+  fs::create_directories(dir / "maker", ec);
+  const std::string ext = fs::path(library).extension().string();
+  const std::string gain = (dir / ("gain" + ext)).string();
+  const std::string other = (dir / ("other" + ext)).string();
+  const std::string file = (dir / "cache").string();
+  const char* const cachePath = file.c_str();
+  fs::copy_file(library, gain, fs::copy_options::overwrite_existing, ec);
+  const auto fresh = [&] { fs::remove(file, ec); };
+  const auto onDisk = [&](const std::string& path) {
+    PluginCache read;
+    return read.load(cachePath) && read.isBlacklisted(path);
+  };
+
+  // A plugin that was fine, and whose update kills the host: what the version
+  // before had in it is not to be offered to a session, which loads it.
+  {
+    fresh();
+    PluginCache cache;
+    const std::vector<PluginDescription> found = scanFilesCached({gain}, cache, cachePath);
+    const PluginDescription saved = found.empty() ? PluginDescription() : found[0];
+    cache.save(cachePath);
+    cache.blacklistPath(gain);
+    check(!found.empty() && cache.plugins().empty() && !findPlugin(cache.plugins(), saved),
+          "a file put on the blacklist takes the plugins it had off the list");
+    check(cache.forgive(gain) && scanFilesCached({gain}, cache, cachePath).size() == found.size(),
+          "forgiven, it is scanned again, though it has not changed");
+    // As a version that kept them wrote it: the blacklist first.
+    std::ifstream in(file, std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    text.insert(text.find('\n') + 1, "BLACKLIST\t" + gain + "\n");
+    { std::ofstream(file, std::ios::binary) << text; }
+    PluginCache read;
+    check(read.load(cachePath) && read.isBlacklisted(gain) && read.plugins().empty(),
+          "nor does a file that already has both bring them back");
+  }
+
+  // Two hosts, one cache file, both open.
+  {
+    fresh();
+    PluginCache first, second;
+    second.save(cachePath);
+    first.load(cachePath);
+    second.load(cachePath);
+    first.blacklistPath(other); // the plugin that killed it, at its next start
+    first.save(cachePath);
+    second.remember(gain, {});
+    second.save(cachePath);
+    second.save(cachePath);
+    check(onDisk(other), "one host's save keeps what another has blacklisted since");
+    scanFilesCached({}, second, cachePath);
+    check(second.isBlacklisted(other), "and its next scan does not open that file either");
+    second.forgive(other);
+    second.save(cachePath);
+    check(!onDisk(other), "forgiven there, it is off the list in the file");
+    first.save(cachePath);
+    check(onDisk(other), "until a host that still has it writes");
+    second.load(cachePath);
+    second.clear();
+    second.save(cachePath);
+    check(!onDisk(other), "and clear() forgets the blacklist in the file too");
+  }
+
+  // Moved to a folder of its maker's: a session has the old path.
+  {
+    fresh();
+    PluginCache before;
+    const std::vector<PluginDescription> found = scanFilesCached({gain}, before, cachePath);
+    PluginDescription unplugged;
+    unplugged.path = (dir / "gone.clap").string();
+    unplugged.format = "CLAP";
+    unplugged.id = "gone";
+    const std::string moved = (dir / "maker" / ("gain" + ext)).string();
+    fs::remove(moved, ec);
+    fs::rename(gain, moved, ec);
+    PluginCache cache;
+    cache.load(cachePath);
+    cache.remember(unplugged.path, {unplugged});
+    scanFilesCached({moved}, cache, cachePath);
+    const PluginDescription* here = found.empty() ? nullptr : findPlugin(cache.plugins(), found[0]);
+    check(here && here->path == moved && loadPlugin(*here) != nullptr,
+          "a plugin moved to another folder is found where it is now");
+    check(findPlugin(cache.plugins(), unplugged) != nullptr, "and one that is only missing stays on the list");
+    fs::rename(moved, gain, ec);
+  }
+
+  // A bundle, named as a shell completes it.
+  {
+    const std::string bundle = (dir / "one.lv2").string();
+    fs::create_directories(bundle, ec);
+    { std::ofstream(fs::path(bundle) / "manifest.ttl", std::ios::binary) << "# not looked in\n"; }
+    PluginDescription d;
+    d.path = bundle; // as describeFile() gives it
+    d.format = "LV2";
+    d.id = "urn:one";
+    PluginCache cache;
+    cache.remember(bundle + "/", {d});
+    check(scanFilesCached({bundle + "/"}, cache, nullptr).size() == 1 &&
+              scanFilesCached({bundle}, cache, nullptr).size() == 1,
+          "a bundle with a slash after its name is known by the next scan, and is the one without");
+    cache.remember(bundle + "/", {d});
+    check(cache.plugins().size() == 1, "and is listed once however often it is scanned");
+    cache.blacklistPath(bundle + "/");
+    check(cache.isBlacklisted(bundle) && cache.forgive(bundle) && !cache.isBlacklisted(bundle + "/"),
+          "and is on the blacklist, and off it, under either name");
+    { std::ofstream(file, std::ios::binary) << "SONORE-PLUGIN-CACHE-1\nBLACKLIST\t" << bundle << "/\n"; }
+    PluginCache read;
+    check(read.load(cachePath) && read.isBlacklisted(bundle) && read.isBlacklisted(bundle + "/"),
+          "and so is one a file has with the slash");
+    const std::string tabbed = "/plugins/evil\tname.so";
+    { std::ofstream(file, std::ios::binary) << "SONORE-PLUGIN-CACHE-1\nBLACKLIST\t/plugins/evil name.so\n"; }
+    read.load(cachePath);
+    check(read.isBlacklisted(tabbed) && read.forgive(tabbed) && !read.isBlacklisted(tabbed),
+          "a file with a tab in its name is forgiven by that name");
+  }
+}
+
 int main(int argc, char** argv) {
   std::printf("plugin_state_test\n");
   testValueTreeState();
@@ -1585,6 +1711,7 @@ int main(int argc, char** argv) {
   } else {
     testLadspa(argv[1]);
     testPluginList(argv[1]);
+    testPluginCache(argv[1]);
   }
   std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
   std::printf(g_failures == 0 ? "PLUGIN STATE TESTS PASSED\n" : "PLUGIN STATE TESTS FAILED\n");

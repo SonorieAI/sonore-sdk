@@ -404,7 +404,7 @@ public:
 
   /** End the dispatch loop, after whatever is already queued. Any thread. */
   static void quit() {
-    if (MessageManager* mm = MessageManager::getInstanceWithoutCreating()) mm->stopDispatchLoop();
+    MessageManager::stopDispatchLoop();
   }
 
   /** What run() -- and so main -- returns. 0 unless set. */
