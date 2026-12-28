@@ -1888,10 +1888,10 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       entry.key = e->key;
       entry.channel = e->channel;
       // A note_id names one voice, and a host may name it by that alone, key
-      // and channel left open. A DSP finds the voice by key and channel, so
-      // they come from the ids the note-ons carried, as a note-off's do:
-      // passed on as -1, the expression reached no voice at all. An id
-      // nobody played is dropped, not aimed at every note.
+      // and channel left open. A DSP finds a voice it has no id for by key and
+      // channel, so they come from the ids the note-ons carried, as a
+      // note-off's do: passed on as -1, the expression reached no voice at
+      // all. An id nobody played is dropped, not aimed at every note.
       if (e->note_id >= 0 && (e->key < 0 || e->channel < 0)) {
         const Instance::NoteIdSlot* slot = nullptr;
         for (const Instance::NoteIdSlot& s : inst->noteIds)

@@ -834,9 +834,17 @@ enum NoteExpression : uint8_t {
 
 /** One block's expression events, sample-ordered like MidiBuffer.
  *
- *  A DSP correlates these with its voices by KEY plus CHANNEL: MPE guarantees
- *  one note per member channel, and CLAP hosts fill both fields even when
- *  they also carry a note id. Matching on the pair is what works everywhere. */
+ *  An event with a noteId belongs to the voice started with that id: keep
+ *  each note-on's (ProcessContext::noteIds) with its voice. Key and channel
+ *  find the note only where the event has no id, as when it was decoded from
+ *  MIDI, or the voice has none. They are not enough where both do: a CLAP or
+ *  VST3 host goes on sending a note's expression during its release, when a
+ *  newer note may hold the same key and channel, and by the pair alone the
+ *  old note's bend moves the new one. -1 in key or channel means every one.
+ *
+ *  renderVoices() (dsp.h) does all of this. A DSP that reads the events
+ *  itself finds their voices with applyExpression(), or with
+ *  VoiceManager::forEachVoiceOf(). */
 class NoteExpressionBuffer {
 public:
   /** The most expression events one block holds; see addEvent() for one more.
@@ -846,9 +854,9 @@ public:
   static constexpr int kMaxEvents = 192;
 
   /** One expression change for one note, at a frame within the block: which
-   *  note (host id, key and channel -- match on key and channel, as the class
-   *  comment says), which expression (a NoteExpression id), and the new value
-   *  in that expression's own range, which is not always 0..1. */
+   *  note (by the host's id, or by key and channel where there is none, as
+   *  the class comment says), which expression (a NoteExpression id), and the
+   *  new value in that expression's own range, which is not always 0..1. */
   struct Entry {
     int32_t noteId = -1; ///< host's note id, or -1 when the format has none
     int16_t key = -1;    ///< MIDI note number, -1 = every note

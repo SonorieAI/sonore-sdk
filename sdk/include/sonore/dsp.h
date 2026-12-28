@@ -2467,19 +2467,21 @@ public:
 
   /** The voice sounding this key on this channel, or -1.
    *
-   *  Per-note expression is addressed by key AND channel, because that pair is
-   *  what identifies a finger under MPE. Passing kAnyChannel gives the old
-   *  behaviour -- the first voice on that key -- which is right for a keyboard
-   *  that puts everything on one channel and wrong for a controller that does
-   *  not.
+   *  Key AND channel, because that pair is what identifies a finger under
+   *  MPE. kAnyChannel is right for a keyboard that puts everything on one
+   *  channel and wrong for a controller that does not.
+   *
+   *  Not for an event that carries the host's note id, as an expression can:
+   *  that may be about an older note on the same key, still in its release.
+   *  forEachVoiceOf() finds the voices such an event is for.
    *
    *  The NEWEST such voice. A key struck again while its last note is still
    *  in its release tail sounds on two voices, and the first one found was
    *  usually the old tail: the new note's bend and pressure -- and the
    *  sampler's reset of its tuning at the note-on -- went to the voice that
    *  was dying, so the note being played kept whatever bend its voice last
-   *  had and ignored the wheel. Whatever arrives for a key and channel is
-   *  about the note most recently started there. */
+   *  had and ignored the wheel. What arrives for a key and channel, with no
+   *  id, is about the note most recently started there. */
   int voiceForNote(int note, int channel = kAnyChannel) const {
     int found = -1;
     for (int i = 0; i < MaxVoices; ++i)

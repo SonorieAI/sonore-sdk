@@ -248,11 +248,13 @@ An MPE controller bends, presses and brightens each finger on its own. Setting
 - it fills `ctx.expression`.
 
 It needs the `ProcessContext` form: the simpler signatures have nowhere to put
-the expression. Each event belongs to a voice by key AND channel, since under
-MPE two fingers on the same key are two notes; `renderVoices()` matches them
-for you. A CLAP or VST3 host may go on sending expression for a note in its
-release. A DSP that matches the events itself should compare `noteId` too where
-there is one, or that expression also moves a newer note on the same key.
+the expression. `renderVoices()` finds the voice each event belongs to. An event
+with a `noteId` belongs to the note the host started with that id. One without,
+which is what MIDI is decoded into, belongs to a key AND channel, since under
+MPE two fingers on the same key are two notes. A DSP that reads the events
+itself must look at `noteId` first, as `voices.forEachVoiceOf()` does: a CLAP or
+VST3 host may go on sending expression for a note in its release, and by key and
+channel alone that also moves a newer note on the same key.
 
 Call `voices.setMpe(true)`: the wrapper has already folded the pitch wheel and
 channel pressure into each note's expression, and the voice manager then
