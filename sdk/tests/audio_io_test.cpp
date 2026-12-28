@@ -276,6 +276,10 @@ int fakeLame(const std::vector<std::string>& args) {
       out.insert(out.end(), {0xFF, 0xFB, 0x90, 0x00});
       out.insert(out.end(), 413, (uint8_t) 0);
     }
+    if (args[args.size() - 4] == "--tt") { // the title, in an ID3v1 tag
+      out.insert(out.end(), {'T', 'A', 'G'});
+      out.insert(out.end(), 125, (uint8_t) 0);
+    }
     return writeBytes(args[args.size() - 1], out) ? (mode == "half" ? 1 : 0) : 5;
   }
   return writeBytes(args[args.size() - 1], in) ? 0 : 5;
@@ -978,10 +982,14 @@ void testLame() {
     const bool made = lame.encode(second.data(), 44100, 2, kRate, Lame::Options(), &mp3);
     const size_t size = mp3.size();
     const std::string said = lame.lastError();
+    Lame::Options named;
+    named.title = "Hit";
+    const bool shortMade = lame.encode(second.data(), 4410, 2, kRate, named, &mp3) && mp3.size() == 5 * 417 + 128;
     setEnv("SONORE_AUDIO_IO_FAKE_LAME", "half");
     const bool halfMade = lame.encode(second.data(), 44100, 2, kRate, Lame::Options(), &mp3);
     std::signal(SIGCHLD, childBefore);
     check(made && size == 40 * 417 && said.empty(), "in a host that ignores SIGCHLD an MP3 is made all the same");
+    check(shortMade, "...a tenth of a second with a title too");
     check(!halfMade && mp3.empty() && lame.lastError().find("before the end") != std::string::npos,
           "...and one the encoder did not finish is refused, though nothing says how it ended");
 #endif

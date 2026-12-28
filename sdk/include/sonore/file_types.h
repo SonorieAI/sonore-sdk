@@ -187,10 +187,11 @@ public:
   bool setPosition(int64_t pos) override {
     if (!file_) return false;
     if (pos < 0) pos = 0;
+    // One that fails leaves the stream as it was, ended if it had: a loop that
+    // skips over what it does not know went on for ever otherwise.
+    if (pos != position_ && !filedetail::seek(file_, pos, SEEK_SET)) return false;
     if (ended_) std::clearerr(file_);
     ended_ = false;
-    if (pos == position_) return true;
-    if (!filedetail::seek(file_, pos, SEEK_SET)) return false;
     position_ = pos;
     return true;
   }

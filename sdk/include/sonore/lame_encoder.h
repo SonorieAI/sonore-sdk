@@ -280,7 +280,10 @@ inline double mp3Seconds(const std::vector<uint8_t>& mp3) {
   codec::mp3dec_init(&decoder);
   double seconds = 0.0;
   const uint8_t* p = mp3.data();
-  int left = mp3.size() < (size_t) INT32_MAX ? (int) mp3.size() : INT32_MAX;
+  // Without the ID3v1 tag that Options' title and the rest end the file with:
+  // of less than ten frames before one, the decoder finds none.
+  const size_t frames = lossydetail::mp3FramesEnd(mp3.data(), mp3.size());
+  int left = frames < (size_t) INT32_MAX ? (int) frames : INT32_MAX;
   while (left > 0) {
     codec::mp3dec_frame_info_t info{};
     const int samples = codec::mp3dec_decode_frame(&decoder, p, left, nullptr, &info);

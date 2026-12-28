@@ -577,6 +577,8 @@ void testFiles(const std::string& dir) {
     }
     check(read > 10 && read < 4000 && reader.isExhausted() && reader.getPosition() < reader.getTotalLength(),
           "a file cut short under its reader is exhausted where it ends");
+    reader.setPosition(INT64_MAX); // which most file systems refuse
+    check(reader.isExhausted(), "...and after a seek that failed");
     check(reader.setPosition(0) && !reader.isExhausted() && reader.readNextLine() == "short",
           "...and can be read from a position again");
     FileInputStream source(cut);
