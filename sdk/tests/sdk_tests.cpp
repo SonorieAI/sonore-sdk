@@ -40568,6 +40568,51 @@ static void testEqStaysOnTarget() {
                   worst, jump);
     check(worst < 3.0 && jump < 0.3, l);
   }
+  // Out of linear phase and into silence. The biquads stand still while the FIR
+  // plays, and came back ringing with what they held when it was switched on,
+  // however long ago: 0.9 of full scale.
+  {
+    auto eq = std::make_unique<sonore::ParametricEq<1>>();
+    eq->setSampleRate(48000.0f);
+    sonore::ParametricEq<1>::Band band;
+    band.enabled = true;
+    band.hz = 60.0f;
+    band.gainDb = 9.0f;
+    band.q = 2.0f;
+    eq->setBand(0, band, true);
+    auto tone = [&] {
+      for (int i = 0; i < 12000; ++i) eq->process(0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+    };
+    tone();
+    eq->setLinearPhase(511);
+    tone();
+    for (int i = 0; i < 4800; ++i) eq->process(0.0f);
+    eq->setLinearPhase(0);
+    float loudest = 0.0f;
+    for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(eq->process(0.0f)));
+    char l[160];
+    std::snprintf(l, sizeof(l), "an eq taken out of linear phase in silence stays silent (peak %.3g)", (double) loudest);
+    check(loudest == 0.0f, l);
+  }
+  // A band lands at every rate. In float the glide to Q 10 stops 1.1e-4 short at
+  // 192 kHz, "settled" asked for 1e-4, and the band was designed again every 16
+  // samples for good. Landed, its curve is the one a snapped band has.
+  {
+    sonore::ParametricEq<1> glided, snapped;
+    sonore::ParametricEq<1>::Band band;
+    band.enabled = true;
+    band.hz = 9000.0f;
+    band.gainDb = 12.0f;
+    for (auto* eq : {&glided, &snapped}) {
+      eq->setSampleRate(384000.0f);
+      band.q = 1.0f;
+      eq->setBand(0, band, true);
+      band.q = 10.0f;
+      eq->setBand(0, band, eq == &snapped);
+    }
+    for (int i = 0; i < 384000; ++i) glided.process(0.0f);
+    check(glided.magnitudeDb(9300.0f) == snapped.magnitudeDb(9300.0f), "a band gliding to Q 10 at 384 kHz lands on it");
+  }
   {
     sonore::Biquad b;
     b.setSampleRate(44100.0f);

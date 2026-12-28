@@ -31,7 +31,8 @@
 // LINEAR PHASE. On request the same curve is realised as a symmetric FIR
 // (the composite magnitude, inverse-Fourier-summed and Kaiser-windowed),
 // with the latency half the kernel and reported. Designed offline, because
-// a 2047-tap design is milliseconds of work: prepare() or a message thread.
+// a 2047-tap design is milliseconds of work, and it replaces the kernel
+// process() reads: from prepare(), or while process() cannot be running.
 //
 // Included by dsp.h.
 #pragma once
@@ -494,7 +495,7 @@ public:
    *  linear-phase FIR when that is on; bands still gliding are redesigned
    *  every 16 samples. No allocation. The FIR plays the curve as it was when
    *  setLinearPhase() ran: band changes since move magnitudeDb() but are not
-   *  heard until it is called again. */
+   *  heard until it is called again, with process() stopped. */
   inline float process(float x) {
     if (++counter_ >= kUpdateEvery) {
       counter_ = 0;
@@ -521,10 +522,18 @@ public:
   }
 
   /** Realise the current curve as a linear-phase FIR of `taps` (odd, up to
-   *  4095; 0 returns to the minimum-phase biquads). OFFLINE: allocates and
-   *  costs milliseconds; call from prepare() or a message thread, never from
-   *  process(). The latency is latencySamples(). */
+   *  4095; 0 returns to the minimum-phase biquads, which start from silence).
+   *
+   *  Call it from prepare(), or at any time process() cannot be running: it
+   *  allocates, costs milliseconds and replaces the kernel process() reads.
+   *  There is no hand-over, so a call from the message thread while audio runs
+   *  has process() read freed memory; 0 is no exception. It changes
+   *  latencySamples() as well, which the host has to be told in any case. */
   void setLinearPhase(int taps) {
+    // The biquads stood still while the FIR played. What they were playing when
+    // it was switched on is not what they play when it is switched off.
+    if (taps <= 0 && linearTaps_ > 0)
+      for (int i = 0; i < Bands; ++i) filter_[i].reset();
     linearTaps_ = taps <= 0 ? 0 : (taps | 1);
     if (linearTaps_ > 4095) linearTaps_ = 4095;
     if (linearTaps_ == 0) return;
@@ -588,11 +597,15 @@ private:
     qSmooth_[i].snap(band_[i].q);
   }
   void update(int i) {
+    const float gainWas = gainSmooth_[i].value(), qWas = qSmooth_[i].value();
     const float hz = hzSmooth_[i].next(band_[i].hz);
     const float gainDb = gainSmooth_[i].next(band_[i].gainDb);
     const float q = qSmooth_[i].next(band_[i].q);
-    const bool settled = std::fabs(hz - band_[i].hz) < 1e-3f * band_[i].hz && std::fabs(gainDb - band_[i].gainDb) < 1e-3f &&
-                         std::fabs(q - band_[i].q) < 1e-4f;
+    // Close, or as close as a float comes: at a high rate a glide to Q 10 stops
+    // moving further off than this, and the band was designed again for good.
+    const bool settled = std::fabs(hz - band_[i].hz) < 1e-3f * band_[i].hz &&
+                         (std::fabs(gainDb - band_[i].gainDb) < 1e-3f || gainDb == gainWas) &&
+                         (std::fabs(q - band_[i].q) < 1e-4f || q == qWas);
     // Once settled, the target is designed and the glide's last step is not:
     // it was designed first and thrown away, two designs where one lands.
     // The smoothers land with it. Left where "settled" caught them -- up to
