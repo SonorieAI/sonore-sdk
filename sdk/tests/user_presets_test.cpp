@@ -571,11 +571,6 @@ void testStore(const std::string& root) {
   }
 }
 
-/**
- * Two instances of one plugin, and a folder both write in: the second one's
- * list is always a little old. And what a manager takes for "the preset you
- * are on" when that came from somewhere else, because Save writes over it.
- */
 /** A file nobody else can open while this is there: held open to itself on
  *  Windows, and one that may not be read elsewhere. */
 class Shut {
@@ -652,6 +647,11 @@ void testShutFile(const std::string& root) {
 #endif
 }
 
+/**
+ * Two instances of one plugin, and a folder both write in: the second one's
+ * list is always a little old. And what a manager takes for "the preset you
+ * are on" when that came from somewhere else, because Save writes over it.
+ */
 void testTwoInstances(const std::string& root) {
   std::printf("two instances, one folder\n");
   const std::string folder = joinPath(root, "shared");

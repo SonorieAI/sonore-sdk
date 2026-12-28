@@ -466,7 +466,7 @@ void testReopenError() {
 /** What is after the sound in a file: another chunk of it, which is not played
  *  after the first or in its place, by either reader. */
 void testFirstSoundOnly() {
-  section("a WAV and an AIFF with a second sound chunk");
+  section("a WAV, an AIFF and a CAF with a second sound chunk");
   const auto bytesOf = [](const char* path) {
     std::vector<uint8_t> bytes;
     pathio::readWhole(path, &bytes, 1, 1 << 20);
@@ -483,14 +483,21 @@ void testFirstSoundOnly() {
   bytes = bytesOf(aiff);
   bytes.insert(bytes.end(), {'S', 'S', 'N', 'D', 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1});
   pathio::writeWhole(aiff, bytes.data(), bytes.size());
-  for (const char* path : {wav, aiff}) {
+  const char* caf = sonoretest::tempPath("audio-sources-two.caf");
+  bytes = {'c', 'a', 'f', 'f', 0, 1, 0, 0, 'd', 'e', 's', 'c', 0, 0, 0, 0, 0, 0, 0, 32,
+           0x40, 0xE7, 0x70, 0, 0, 0, 0, 0, 'l', 'p', 'c', 'm', 0, 0, 0, 0, // 48000 Hz, big-endian
+           0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 16,
+           'd', 'a', 't', 'a', 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0x40, 0, 0xE0, 0, 0x10, 0, 0xC0, 0,
+           'd', 'a', 't', 'a', 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 1, 1};
+  pathio::writeWhole(caf, bytes.data(), bytes.size());
+  for (const char* path : {wav, aiff, caf}) {
     WavData whole;
     AudioFileReader reader;
     std::vector<float> parts(4, 9.0f);
     const bool read = readAudioFile(path, &whole), opened = reader.open(path);
     const size_t got = opened ? reader.read(0, parts.data(), 4) : 0;
     checkf(read && got == 4 && reader.numFrames() == 4 && whole.samples == samples && parts == samples,
-           "%s: the first is the sound, read whole (%zu frames) and streamed (%zu)", path == wav ? "WAV" : "AIFF",
+           "%s: the first is the sound, read whole (%zu frames) and streamed (%zu)", path == wav ? "WAV" : path == aiff ? "AIFF" : "CAF",
            whole.samples.size(), (size_t) reader.numFrames());
     reader.close();
     std::remove(path);

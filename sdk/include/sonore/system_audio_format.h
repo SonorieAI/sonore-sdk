@@ -294,8 +294,11 @@ inline bool encodedSpanOf(const char* path, EncodedSpan* out) {
  *  less than the whole track: a decoder that has taken the run-up off. */
 inline void keepSpan(std::vector<float>& samples, uint32_t channels, uint32_t rate, const EncodedSpan& span) {
   if (channels == 0 || span.rate == 0) return;
-  // HE-AAC decodes to twice the rate its track is counted in.
-  const auto scaled = [&](uint64_t n) { return (uint64_t) ((double) n * rate / span.rate + 0.5); };
+  // HE-AAC decodes to twice the rate its track is counted in. Held to what a
+  // uint64_t has room for: the counts are the file's to say.
+  const auto scaled = [&](uint64_t n) {
+    return (uint64_t) (std::min)((double) n * rate / span.rate + 0.5, 9.0e18);
+  };
   const uint64_t frames = samples.size() / channels;
   const uint64_t start = scaled(span.start), end = scaled(span.start + span.length);
   if (frames < scaled(span.whole) || end <= start || end > frames) return;
