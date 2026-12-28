@@ -107,24 +107,19 @@ public:
 
   /** The RFC 1950 wrapper PNG uses: two header bytes, the stream, an Adler-32.
    *  The checksum is verified -- a decoder that ignored it would hand a plugin
-   *  a subtly corrupt image and no way to know. */
+   *  a subtly corrupt image and no way to know. Bytes after it are ignored. */
   static bool inflateZlib(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
                           size_t limit) {
-    if (size < 6) return false; // 2 header + at least something + 4 adler
-    const uint8_t cmf = data[0], flg = data[1];
-    if ((cmf & 0x0f) != 8) return false;          // only DEFLATE is defined
-    if (((cmf << 8) | flg) % 31 != 0) return false; // the header's own check
-    if (flg & 0x20) return false;                 // a preset dictionary; nothing emits these
+    return zlib(data, size, out, limit, false);
+  }
 
-    if (!inflate(data + 2, size - 2, out, limit)) return false;
-
-    // The Adler-32 is the last four bytes, big-endian. Finding it needs to know
-    // where the stream ended, which inflate does not report -- so it is taken
-    // from the end of the buffer, which is where PNG puts it.
-    const uint8_t* tail = data + size - 4;
-    const uint32_t expected = ((uint32_t) tail[0] << 24) | ((uint32_t) tail[1] << 16) |
-                              ((uint32_t) tail[2] << 8) | (uint32_t) tail[3];
-    return adler32(out.data(), out.size()) == expected;
+  /** As inflateZlib, for a caller that wants the first `wanted` bytes of a
+   *  stream that may hold more: it stops there, and that is a success. The
+   *  checksum covers the whole stream, so it is verified only when the stream
+   *  ended by itself. `out` is shorter than `wanted` when the stream was. */
+  static bool inflateZlibPrefix(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
+                                size_t wanted) {
+    return zlib(data, size, out, wanted, true);
   }
 
   /** The RFC 1950 Adler-32 checksum of `size` bytes, starting from 1: 1 for
@@ -139,8 +134,40 @@ public:
   }
 
 private:
-  Inflater(const uint8_t* data, size_t size, std::vector<uint8_t>& out, size_t limit)
-      : data_(data), size_(size), out_(out), limit_(limit) {}
+  Inflater(const uint8_t* data, size_t size, std::vector<uint8_t>& out, size_t limit, bool prefix = false)
+      : data_(data), size_(size), out_(out), limit_(limit), prefix_(prefix) {}
+
+  static bool zlib(const uint8_t* data, size_t size, std::vector<uint8_t>& out, size_t limit, bool prefix) {
+    if (size < 6) return false; // 2 header + at least something + 4 adler
+    const uint8_t cmf = data[0], flg = data[1];
+    if ((cmf & 0x0f) != 8) return false;          // only DEFLATE is defined
+    if (((cmf << 8) | flg) % 31 != 0) return false; // the header's own check
+    if (flg & 0x20) return false;                 // a preset dictionary; nothing emits these
+
+    Inflater in(data + 2, size - 2, out, limit, prefix);
+    if (!in.run()) return false;
+    if (in.cut_) return true;
+
+    // The Adler-32 is the four bytes after the stream, big-endian. Not the
+    // last four of the buffer: some encoders leave padding after it. Bytes are
+    // taken from the input only as their bits are needed, so the first one not
+    // taken is the first after the stream.
+    if (in.size_ - in.position_ < 4) return false;
+    const uint8_t* tail = in.data_ + in.position_;
+    const uint32_t expected = ((uint32_t) tail[0] << 24) | ((uint32_t) tail[1] << 16) |
+                              ((uint32_t) tail[2] << 8) | (uint32_t) tail[3];
+    return adler32(out.data(), out.size()) == expected;
+  }
+
+  /** How much of `length` more bytes goes into the output. Past the limit is
+   *  a refusal, false; for a prefix it is where the output ends. */
+  bool room(size_t& length) {
+    if (length <= limit_ - out_.size()) return true;
+    if (!prefix_) return false;
+    length = limit_ - out_.size();
+    cut_ = true;
+    return true;
+  }
 
   bool run() {
     out_.clear();
@@ -156,7 +183,7 @@ private:
         default: return false; // type 3 is reserved and means corrupt
       }
       if (!ok) return false;
-      if (last) break;
+      if (last || cut_) break;
     }
     return true;
   }
@@ -185,13 +212,13 @@ private:
     bitBuffer_ = 0;
     bitCount_ = 0;
     if (position_ + 4 > size_) return false;
-    const uint32_t length = (uint32_t) data_[position_] | ((uint32_t) data_[position_ + 1] << 8);
+    size_t length = (size_t) data_[position_] | ((size_t) data_[position_ + 1] << 8);
     const uint32_t inverse =
         (uint32_t) data_[position_ + 2] | ((uint32_t) data_[position_ + 3] << 8);
     position_ += 4;
     if ((length ^ 0xffffu) != inverse) return false;
     if (position_ + length > size_) return false;
-    if (out_.size() + length > limit_) return false;
+    if (!room(length)) return false;
     out_.insert(out_.end(), data_ + position_, data_ + position_ + length);
     position_ += length;
     return true;
@@ -311,7 +338,9 @@ private:
       const int symbol = decode(literals);
       if (symbol < 0) return false;
       if (symbol < 256) {
-        if (out_.size() >= limit_) return false;
+        size_t one = 1;
+        if (!room(one)) return false;
+        if (cut_) return true;
         out_.push_back((uint8_t) symbol);
         continue;
       }
@@ -319,7 +348,7 @@ private:
 
       const int lengthIndex = symbol - 257;
       if (lengthIndex >= 29) return false;
-      const int length = kLengthBase[lengthIndex] + bits(kLengthExtra[lengthIndex]);
+      size_t length = (size_t) (kLengthBase[lengthIndex] + bits(kLengthExtra[lengthIndex]));
 
       const int distanceSymbol = decode(distances);
       if (distanceSymbol < 0 || distanceSymbol >= 30) return false;
@@ -332,14 +361,15 @@ private:
       // before the buffer -- which is the classic decompressor vulnerability
       // and the reason this is written rather than trusted.
       if (distance <= 0 || (size_t) distance > out_.size()) return false;
-      if (out_.size() + (size_t) length > limit_) return false;
+      if (!room(length)) return false;
 
       // Copied a byte at a time, deliberately: a run may overlap itself, which
       // is how DEFLATE encodes a repeated pattern, and memcpy would be
       // undefined there and would produce the wrong bytes with any vectorised
       // implementation.
       size_t from = out_.size() - (size_t) distance;
-      for (int i = 0; i < length; ++i) out_.push_back(out_[from + (size_t) i]);
+      for (size_t i = 0; i < length; ++i) out_.push_back(out_[from + i]);
+      if (cut_) return true;
     }
   }
 
@@ -347,6 +377,8 @@ private:
   size_t size_;
   std::vector<uint8_t>& out_;
   size_t limit_;
+  bool prefix_;      // `limit_` is all that is wanted, not a ceiling
+  bool cut_ = false; // the stream held more than that
   size_t position_ = 0;
   uint32_t bitBuffer_ = 0;
   int bitCount_ = 0;

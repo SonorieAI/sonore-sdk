@@ -196,7 +196,9 @@ public:
     }
 
     std::vector<uint8_t> raw;
-    if (!Inflater::inflateZlib(compressed.data(), compressed.size(), raw, (size_t) expected)) {
+    // Some encoders compress more than the rows the header describes; what is
+    // past them is not part of the picture.
+    if (!Inflater::inflateZlibPrefix(compressed.data(), compressed.size(), raw, (size_t) expected)) {
       result.error = "PNG image data could not be decompressed";
       return result;
     }

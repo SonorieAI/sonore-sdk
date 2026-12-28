@@ -22672,6 +22672,55 @@ static void testGfxPng() {
           "...and refuses a length above 15, or a negative count, rather than writing past its tables");
   }
 
+  // -- Image data that goes on after the image --
+  //
+  // Some encoders pad the zlib stream, or compress a row too many. Every pixel
+  // is there, and libpng and Pillow open both.
+  {
+    // A 4x4 red image, a zero byte after the stream's checksum.
+    static const uint8_t kPadded[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x47, 0x0c, 0xc4, 0x71, 0x00, 0xae, 0x93, 0x0f, 0xf1, 0x00, 0xc5, 0x65,
+        0x0e, 0xed, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    // The same with five rows in the stream for its four.
+    static const uint8_t kExtraRow[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x47, 0x0c, 0x64, 0x70, 0x00, 0x9b, 0xc1, 0x13, 0xed, 0x06, 0x13, 0xd0,
+        0x0a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    const auto allRed = [](const PngImage& image) {
+      if (!image.ok() || image.bitmap.width() != 4 || image.bitmap.height() != 4) return false;
+      for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+          const PremulColour c = image.bitmap.pixelAt(x, y);
+          if (c.r != 255 || c.g != 0 || c.b != 0 || c.a != 255) return false;
+        }
+      return true;
+    };
+    check(allRed(PngDecoder::decode(std::vector<uint8_t>(kPadded, kPadded + sizeof(kPadded)))),
+          "a PNG with a byte after its zlib stream opens");
+    check(allRed(PngDecoder::decode(std::vector<uint8_t>(kExtraRow, kExtraRow + sizeof(kExtraRow)))),
+          "a PNG with a row more than its height opens");
+
+    // "hello" stored, not compressed, with a wrong checksum and with none.
+    std::vector<uint8_t> stored = {0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, 'h', 'e',
+                                   'l',  'l',  'o',  0x06, 0x2c, 0x02, 0x15};
+    std::vector<uint8_t> out;
+    const auto text = [&] { return std::string(out.begin(), out.end()); };
+    check(Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 3) && text() == "hel" &&
+              Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 9) && text() == "hello" &&
+              !Inflater::inflateZlib(stored.data(), stored.size(), out, 3),
+          "a prefix of a stream is cut inside a block; a limit still refuses it");
+    const bool noChecksum = Inflater::inflateZlib(stored.data(), stored.size() - 1, out, 9);
+    stored.back() ^= 1;
+    check(!noChecksum && !Inflater::inflateZlib(stored.data(), stored.size(), out, 9) &&
+              !Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 5),
+          "and a stream read to its end needs its checksum, and the right one");
+  }
+
   // -- A plain RGBA image --
   {
     std::vector<uint8_t> bytes = loadFixture("rgba4.png");
