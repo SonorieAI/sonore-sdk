@@ -635,9 +635,10 @@ public:
     StorageFormat storageFormat = StorageFormat::storeAsXML;
     /** Never read or write without holding an OS file lock on "<file>.lock",
      *  for a file more than one process writes: a save or a load fails when
-     *  it cannot be had. Without this a save still takes the lock when it
-     *  can, and goes ahead when it cannot. ApplicationProperties turns it on
-     *  for the machine-wide file. */
+     *  it cannot be had. Only a load from a folder that no lock file can be
+     *  made in, where nobody can be writing, goes without. Without this a
+     *  save still takes the lock when it can, and goes ahead when it cannot.
+     *  ApplicationProperties turns it on for the machine-wide file. */
     bool useProcessLock = false;
 
     /** The full path these options name, or empty when there is nowhere --
