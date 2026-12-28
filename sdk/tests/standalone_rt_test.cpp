@@ -362,11 +362,67 @@ int main() {
 #endif
       }
 
+      // Updated, and then the version before it opened: its state format is
+      // older, and it read nothing. It wrote its defaults over the session as
+      // it closed, and the update had lost the sound too.
+      const auto bytesOf = [](const std::string& path) {
+        std::vector<uint8_t> bytes;
+        sonore::pathio::readWhole(path.c_str(), &bytes, 1, 1 << 20);
+        return bytes;
+      };
+      const auto write = [](const std::string& path, const std::vector<uint8_t>& bytes) {
+        return sonore::detail::writeFileAtomically(path, bytes);
+      };
+      const auto aside = [&](const char* what) { return sessionPath() + what; };
+      const std::vector<uint8_t> readable = bytesOf(sessionPath());
+      std::vector<uint8_t> newer = readable;
+      newer[4] = (uint8_t) (sonore::clapwrap::kStateVersion + 1);
+      write(sessionPath(), newer);
+      auto before = fresh();
+      const bool opened = beginSession(*before, false);
+      before->instance.params[0] = 0.5f * (kDesc.params[0].minValue + kDesc.params[0].maxValue);
+      endSession();
+      const std::vector<uint8_t> its = bytesOf(sessionPath());
+      check(!opened && before->instance.params[0] != left && bytesOf(aside(".newer")) == newer && !its.empty() &&
+                its != newer,
+            "a newer build's session is not written over by an older one, which keeps its own beside it");
+      // Again, with one there already; and by --fresh, which did not look.
+      write(sessionPath(), newer);
+      auto anew = fresh();
+      beginSession(*anew, true);
+      anew->instance.params[0] = left;
+      endSession();
+      check(bytesOf(aside(".newer-2")) == newer && bytesOf(aside(".newer")) == newer,
+            "...nor by --fresh, nor over one put aside before");
+      std::filesystem::remove(aside(".newer-2"), gone);
+      // The update again, which this build is now: the format it set aside is
+      // its own, and the older build's the one before.
+      std::vector<uint8_t> older = its;
+      older[4] = (uint8_t) (sonore::clapwrap::kStateVersion - 1);
+      write(sessionPath(), older);
+      write(aside(".newer"), readable);
+      auto updated = fresh();
+      const bool took = beginSession(*updated, false) && updated->instance.params[0] == left;
+      sessionOwner() = nullptr;
+      check(took && bytesOf(sessionPath()) == readable && bytesOf(aside(".older")) == older &&
+                !std::filesystem::exists(aside(".newer")),
+            "the newer build finds its own again, and the older one's is kept");
+      write(aside(".newer"), readable);
+      write(sessionPath(), its);
+      auto later = fresh();
+      const bool stays = beginSession(*later, false) && later->instance.params[0] == before->instance.params[0];
+      sessionOwner() = nullptr;
+      check(stays && bytesOf(sessionPath()) == its && bytesOf(aside(".newer")) == readable,
+            "...but not over a session of the same format, which was saved later");
+      std::filesystem::remove(aside(".newer"), gone);
+
       // Half a file, as a full disk or a failing one leaves.
       std::filesystem::resize_file(sessionPath(), std::filesystem::file_size(sessionPath()) / 2);
+      const std::vector<uint8_t> half = bytesOf(sessionPath());
       auto fourth = fresh();
       const bool refused = !beginSession(*fourth, false) && fourth->instance.params[0] == was;
-      sessionOwner() = nullptr;
+      endSession();
+      check(refused && bytesOf(aside(".damaged")) == half, "a damaged one is kept too, for somebody to look at");
       std::filesystem::remove(sessionPath(), gone);
       auto offline = fresh();
       prepare(*offline, 48000.0, 256, true);

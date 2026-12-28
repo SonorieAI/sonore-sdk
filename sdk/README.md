@@ -664,7 +664,9 @@ plays a file through it (at the file's own rate, which must be the device's --
 lists them), and `--test-signal` plays a built-in source (a saw arpeggio,
 harmonically rich enough that filters and drive are audible). The sound is
 kept when the window closes and opened with the next time; `--fresh` starts from
-the plugin's defaults. `--help` lists
+the plugin's defaults. A session this build cannot read is never written over: a
+newer build's is put beside it as `session.dat.newer`, where that build finds it
+again, and a damaged one as `session.dat.damaged`. `--help` lists
 every option: devices, ASIO, MIDI ports and files, capture, and the track the
 plugin is told it is on. Instruments are played from the
 on-screen keyboard the generated page grows for them. And because an app

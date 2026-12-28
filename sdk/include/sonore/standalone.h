@@ -415,7 +415,8 @@ struct App {
   bool paramsInitialised = false;
   /** What the session's file holds, so an unchanged sound is not written. */
   std::vector<uint8_t> savedSession;
-  /** That file is there and could not be read: it is not written over. */
+  /** That file is there, and could be neither read nor moved out of the way:
+   *  it is not written over. */
   bool sessionUnread = false;
   /** --verify, which asks about the plugin and not about its licence: a
    *  demo's hiss is not the silence it checks for, and nothing it renders is
@@ -749,6 +750,72 @@ inline App*& sessionOwner() {
   return app;
 }
 
+/** The format of the state in `blob`, a session's bytes: 0 when it is none of
+ *  ours, or too short to say. */
+inline uint32_t sessionFormat(const std::vector<uint8_t>& blob) {
+  clapwrap::StateHeader h{};
+  if (blob.size() < sizeof(h)) return 0;
+  std::memcpy(&h, blob.data(), sizeof(h));
+  return std::memcmp(h.magic, "SNRS", 4) == 0 ? h.version : 0u;
+}
+
+/** The session at `path` into `blob`. False when there is none, or, with
+ *  `*held` true, when it is there and cannot be read. */
+inline bool readSession(const std::string& path, std::vector<uint8_t>& blob, bool* held = nullptr) {
+  blob.clear();
+  bool exists = false;
+  std::FILE* f = ::sonore::pathio::openSettled(path.c_str(), &exists);
+  if (held) *held = !f && exists;
+  if (!f) return false;
+  uint8_t chunk[4096];
+  size_t got = 0;
+  while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) blob.insert(blob.end(), chunk, chunk + got);
+  const bool failed = std::ferror(f) != 0;
+  std::fclose(f); // before anybody moves it: Windows moves no open file
+  if (held && failed) *held = true;
+  return !failed;
+}
+
+/** Moves the session at `path` out of the way, to a name nothing else has:
+ *  `path` and `why`, with a number after the first. Where it went; empty when
+ *  it is still there, and then nothing may be saved over it. */
+inline std::string setSessionAside(const std::string& path, const char* why) {
+  for (int n = 1; n < 1000; ++n) {
+    const std::string aside = path + why + (n == 1 ? std::string() : "-" + std::to_string(n));
+    if (::sonore::fileExists(aside)) continue;
+    return ::sonore::pathio::rename(path.c_str(), aside.c_str()) == 0 ? aside : std::string();
+  }
+  return std::string();
+}
+
+/** [main-thread] An update again, after an older build had set this one's
+ *  session aside to start its own: back to where it was, and that one aside.
+ *  Only one of a later format than the session there, `now`, which this build
+ *  reads: any other was put away by hand or is for a newer build still. */
+inline void takeSessionBack(const std::string& path, std::vector<uint8_t>& now) {
+  std::string newer;
+  std::vector<uint8_t> blob, found;
+  for (int n = 1; n < 1000; ++n) {
+    const std::string aside = path + ".newer" + (n == 1 ? std::string() : "-" + std::to_string(n));
+    if (!::sonore::fileExists(aside)) break;
+    if (!readSession(aside, blob) || sessionFormat(blob) <= sessionFormat(now) ||
+        sessionFormat(blob) > clapwrap::kStateVersion)
+      continue;
+    newer = aside;
+    found = blob;
+  }
+  if (newer.empty()) return;
+  std::string older;
+  if (::sonore::fileExists(path) && (older = setSessionAside(path, ".older")).empty()) return;
+  if (::sonore::pathio::rename(newer.c_str(), path.c_str()) != 0) {
+    if (!older.empty()) ::sonore::pathio::rename(older.c_str(), path.c_str());
+    return;
+  }
+  now.swap(found);
+  if (!older.empty())
+    std::fprintf(stderr, "[sonore] an older version was used since; its session is kept as %s\n", older.c_str());
+}
+
 /** [main-thread] Write the sound to its file if it is not what is there.
  *  Nothing without a session. True when the file holds it. */
 inline bool saveSession() {
@@ -757,16 +824,26 @@ inline bool saveSession() {
   std::vector<uint8_t> blob;
   if (!clapwrap::captureStateBlob(&app->instance, blob)) return false;
   if (blob == app->savedSession) return true;
+  // Another version of the program may be running beside this one, or --fresh
+  // did not look: a session this build cannot read is not its to write over.
+  std::vector<uint8_t> there;
+  if (readSession(sessionPath(), there) && !there.empty()) {
+    const uint32_t format = sessionFormat(there);
+    if (format > clapwrap::kStateVersion && setSessionAside(sessionPath(), ".newer").empty()) return false;
+    if (format == 0 && setSessionAside(sessionPath(), ".damaged").empty()) return false;
+  }
   if (!::sonore::detail::writeFileAtomically(sessionPath(), blob)) return false;
   app->savedSession = std::move(blob);
   return true;
 }
 
 /** [main-thread] Begin a session, before any device opens: the sound the last
- *  one ended with, or the plugin's defaults when there is none, when it is
- *  damaged, or when `fresh` asks for them. True when a sound came back. A file
- *  that is there and will not be read, because another program has it, is left
- *  as it is: the defaults, and nothing is saved over it. */
+ *  one ended with, or the plugin's defaults when there is none, when this
+ *  build cannot read it, or when `fresh` asks for them. True when a sound came
+ *  back. A file that is there and will not be read, because another program has
+ *  it, is left as it is: the defaults, and nothing is saved over it. One that
+ *  a newer build wrote, or that is damaged, is moved out of the way first, as
+ *  session.dat.newer or .damaged, and the newer build takes its own back. */
 inline bool beginSession(App& app, bool fresh) {
   initialiseParams(app);
   sessionOwner() = &app;
@@ -778,17 +855,30 @@ inline bool beginSession(App& app, bool fresh) {
                          "starting from the defaults, and not saving over it\n");
     return false;
   };
-  bool exists = false;
-  std::FILE* f = ::sonore::pathio::openSettled(sessionPath().c_str(), &exists);
-  if (!f) return exists && unread();
+  const std::string path = sessionPath();
+  std::vector<uint8_t> blob;
+  bool held = false;
+  readSession(path, blob, &held);
+  if (held) return unread();
+  takeSessionBack(path, blob);
+  if (blob.empty()) return false; // none, or a file with nothing in it to keep
   // A blob that is cut short or damaged is refused whole, with nothing applied.
-  const bool loaded = clapwrap::loadStateBody(
-      &app.instance, [f](void* data, size_t size) -> size_t { return std::fread(data, 1, size, f); });
-  const bool refused = std::ferror(f) != 0;
-  std::fclose(f);
-  if (!loaded && refused) return unread();
+  size_t at = 0;
+  const bool loaded = clapwrap::loadStateBody(&app.instance, [&](void* data, size_t size) -> size_t {
+    const size_t n = (std::min)(size, blob.size() - at);
+    if (n > 0) std::memcpy(data, blob.data() + at, n);
+    at += n;
+    return n;
+  });
   if (!loaded) {
-    std::fprintf(stderr, "[sonore] the last session could not be read; starting from the defaults\n");
+    // Kept, and not written over with the defaults as the window closed: an
+    // older build opened once took the newer one's sound with it.
+    const bool newer = sessionFormat(blob) > clapwrap::kStateVersion;
+    const std::string aside = setSessionAside(path, newer ? ".newer" : ".damaged");
+    app.sessionUnread = aside.empty();
+    std::fprintf(stderr, "[sonore] the last session %s; starting from the defaults%s%s\n",
+                 newer ? "was saved by a newer version" : "could not be read",
+                 aside.empty() ? ", and not saving over it" : ". It is kept as ", aside.c_str());
     return false;
   }
   clapwrap::captureStateBlob(&app.instance, app.savedSession);
