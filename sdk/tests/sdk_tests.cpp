@@ -8237,12 +8237,14 @@ static void testShapingAndFir() {
       void prepare(const sonore::ProcessSpec&) {}
       void process(sonore::AudioBlock<float>&) {}
     };
-    sonore::ProcessorChain<Turned, NoReset> chain;
+    // Nor has a BitCrusher one, nor so the stage around it.
+    sonore::ProcessorChain<Turned, NoReset, sonore::SampleStage<sonore::BitCrusher, 2>> chain;
     sonore::ProcessSpec spec;
     spec.sampleRate = 48000.0;
     spec.maximumBlockSize = 700;
     spec.numChannels = 2;
     chain.prepare(spec);
+    chain.setBypassed(2, true);
     std::vector<float> left(700), right(700);
     float* channels[2] = {left.data(), right.data()};
     sonore::AudioBlock<float> block(channels, 2, 700);
@@ -40215,6 +40217,41 @@ static void testLibraryRoundA() {
     std::snprintf(line, sizeof(line), "a sweep of 0.01 Hz is where it should be half a cycle on (shifter off by %.4f, "
                   "chorus and delay by %.2f and %.2f samples, phaser by %.4f)", shiftOff, chorusOff, delayOff, phaserOff);
     check(shiftOff < 0.003 && chorusOff < 1.0 && delayOff < 1.0 && phaserOff < 0.003, line);
+  }
+
+  // ...and the plate's. Half a cycle of silence at 0.01 Hz leaves its sweeps
+  // where 1/500 of the time at 5 Hz does, so the same click rings the same.
+  {
+    auto slow = std::make_unique<sonore::PlateReverb>(), fast = std::make_unique<sonore::PlateReverb>();
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.numChannels = 2;
+    sonore::PlateReverb::Parameters pp;
+    pp.mix = 1.0f;
+    auto ready = [&](sonore::PlateReverb& plate, float hz, int samples) {
+      plate.prepare(spec);
+      pp.modRateHz = hz;
+      plate.setParameters(pp);
+      for (int n = 0; n < samples; ++n) {
+        float l = 0.0f, r = 0.0f;
+        plate.process(l, r);
+      }
+      pp.modRateHz = 0.01f;
+      plate.setParameters(pp);
+    };
+    ready(*slow, 0.01f, 2400000);
+    ready(*fast, 5.0f, 4800);
+    double peak = 0.0, apart = 0.0;
+    for (int n = 0; n < 24000; ++n) {
+      float a = n == 0 ? 1.0f : 0.0f, ar = a, b = a, br = a;
+      slow->process(a, ar);
+      fast->process(b, br);
+      peak = std::max(peak, (double) std::max(std::fabs(b), std::fabs(br)));
+      apart = std::max(apart, (double) std::max(std::fabs(a - b), std::fabs(ar - br)));
+    }
+    char line[160];
+    std::snprintf(line, sizeof(line), "a plate's sweep of 0.01 Hz keeps its rate too (a click's tail off by %.5f of its peak)", apart / peak);
+    check(peak > 0.0 && apart < 0.01 * peak, line);
   }
 
   // ── Modulation ──
