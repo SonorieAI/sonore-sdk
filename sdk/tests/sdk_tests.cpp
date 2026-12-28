@@ -1455,8 +1455,25 @@ template <typename Voices, typename Velocity>
 struct StartsNote<Voices, Velocity, std::void_t<decltype(std::declval<Voices&>().noteOn(60, std::declval<Velocity>(), 0))>>
     : std::true_type {};
 
+/** Whether MidiMessage::noteOn() and noteOff() take a velocity of this type. */
+template <typename Velocity, typename = void>
+struct MakesNoteOn : std::false_type {};
+template <typename Velocity>
+struct MakesNoteOn<Velocity, std::void_t<decltype(sonore::MidiMessage::noteOn(0, 60, std::declval<Velocity>()))>>
+    : std::true_type {};
+template <typename Velocity, typename = void>
+struct MakesNoteOff : std::false_type {};
+template <typename Velocity>
+struct MakesNoteOff<Velocity, std::void_t<decltype(sonore::MidiMessage::noteOff(0, 60, std::declval<Velocity>()))>>
+    : std::true_type {};
+
 static void testVoiceManager() {
   std::printf("voices\n");
+  // A 0..1 velocity, as the SDK has it everywhere else, was cut to 0: a
+  // note-on that let the key go.
+  check(MakesNoteOn<int>::value && !MakesNoteOn<float>::value && !MakesNoteOn<double>::value,
+        "MidiMessage::noteOn() takes a velocity of 0 to 127 and does not compile with a fractional one");
+  check(MakesNoteOff<int>::value && !MakesNoteOff<float>::value, "...nor does noteOff()");
   struct TinyVoice {
     sonore::ADSR env;
     sonore::Oscillator osc;

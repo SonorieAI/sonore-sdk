@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cctype>
 #include <string>
+#include <type_traits>
 
 namespace sonore {
 
@@ -411,6 +412,12 @@ public:
   static MidiMessage noteOn(int channel, int note, int velocity) {
     return MidiMessage(0x90 | (channel & 0x0f), note, velocity);
   }
+  /** Not callable with a fractional velocity. The SDK's own velocities are 0
+   *  to 1 everywhere else (getFloatVelocity(), a voice's noteOn()), and one
+   *  handed on became 0 as an int, which is a note-off. velocityFrom(v, 1)
+   *  makes this one of it. */
+  template <typename Velocity, typename std::enable_if<std::is_floating_point<Velocity>::value, int>::type = 0>
+  static MidiMessage noteOn(int, int, Velocity) = delete;
   /** A note-off (0x80) with release velocity 0. `channel` is 0 to 15, `note`
    *  0 to 127. */
   static MidiMessage noteOff(int channel, int note) {
@@ -420,6 +427,9 @@ public:
   static MidiMessage noteOff(int channel, int note, int releaseVelocity) {
     return MidiMessage(0x80 | (channel & 0x0f), note, releaseVelocity);
   }
+  /** Not callable with a fractional velocity, as noteOn() is not. */
+  template <typename Velocity, typename std::enable_if<std::is_floating_point<Velocity>::value, int>::type = 0>
+  static MidiMessage noteOff(int, int, Velocity) = delete;
   /** A velocity a plugin format gives as 0 to 1, in MIDI's 0 to 127. Held to
    *  that range and never under `least`: 1 for a note-on, where 0 is a
    *  note-off. A data byte keeps seven bits, so a note a hair over full
@@ -430,7 +440,8 @@ public:
     return v < least ? least : v;
   }
   /** A control change. `channel` is 0 to 15; `controller` and `value` are 0
-   *  to 127. Controllers 120 to 127 are the channel mode messages (all sound
+   *  to 127: a value of 0 to 1 is cut to 0, here and in the two pressures
+   *  below. Controllers 120 to 127 are the channel mode messages (all sound
    *  off, all notes off and the rest). */
   static MidiMessage controlChange(int channel, int controller, int value) {
     return MidiMessage(0xb0 | (channel & 0x0f), controller, value);
