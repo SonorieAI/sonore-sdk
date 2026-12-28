@@ -2001,7 +2001,7 @@ void testTransportMidBlock() {
   // The fade out before a seek's jump, in blocks shorter than it: squeezed
   // into one block, a block of one sample was a cut from full level.
   float worst = 0.0f;
-  bool arrived = true;
+  bool arrived = true, rewound = true;
   for (int block : {1, 7, 32, 100, 128, 512}) {
     std::vector<std::vector<float>> dc(1, std::vector<float>(48000, 0.5f));
     auto source = memoryOf(dc);
@@ -2026,12 +2026,19 @@ void testTransportMidBlock() {
     pull(100); // stopped somewhere in the seek's fade, or just past it
     t.stop();
     pull(1024);
-    arrived = arrived && last == 0.0f && !t.isPlaying() && t.getNextReadPosition() >= 10000 &&
-              t.getNextReadPosition() <= 10000 + 512;
+    arrived = arrived && last == 0.0f && !t.isPlaying() && t.getNextReadPosition() == 10000;
+    t.setNextReadPosition(20000);
+    t.start();
+    pull(1024);
+    t.stop(); // and back to the start before its fade is over: a stop button
+    t.setNextReadPosition(0);
+    pull(1024);
+    rewound = rewound && last == 0.0f && !t.isPlaying() && t.getNextReadPosition() == 0;
     t.setSource(nullptr);
   }
   checkf(worst <= 0.5f / 128.0f + 1e-6f, "seeks in blocks of 1 to 512: no step larger than the fade's (%.4f)", (double) worst);
   check(arrived, "...each lands where it was sent, and a stop during the fade stops there");
+  check(rewound, "a stop, then a seek before its fade is over: stopped at the place seeked to, not past it");
   {
     // Near the end: the source runs past it while the fade is on, and that is
     // not the end of what plays.

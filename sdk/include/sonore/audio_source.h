@@ -2429,7 +2429,11 @@ public:
       }
       if (fade_ <= 0.0f && seekPending_.exchange(false, std::memory_order_acq_rel)) applySeek(*chain);
     }
-    if (done < n && fade_ == 0.0f && !readyToFadeIn(*chain, n - done)) {
+    // From silence, nothing is pulled before there is a fade in to pull it for:
+    // not after a stop either, or the rest of the block ran the position on past
+    // the place just seeked to, and the next start() began that much late.
+    if (done < n && fade_ == 0.0f &&
+        (state_.load(std::memory_order_acquire) != kPlaying || !readyToFadeIn(*chain, n - done))) {
       const int channels = info.numChannels();
       for (int c = 0; c < channels; ++c) std::memset(info.channel(c) + done, 0, (size_t) (n - done) * sizeof(float));
     } else if (done < n) {
