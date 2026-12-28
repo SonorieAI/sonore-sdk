@@ -744,8 +744,8 @@ const MAP = [
    "bias in the loop (bisection), grid conduction, unity and upright by default",
    "class TubeStage"],
   ["dsp", "(the reference has no tone stack)",
-   "ToneStack: the '59 Bassman network from Yeh & Smith's symbolic solution, bilinear into a " +
-   "third-order section in double, equal to the circuit at every pre-warped frequency",
+   "ToneStack: the '59 Bassman network from Yeh & Smith's symbolic solution, its bilinear " +
+   "transform run on the three capacitors' voltages, equal to the circuit at every pre-warped frequency",
    "class ToneStack"],
   ["dsp", "(the reference has only a two-way crossover)",
    "crossover.h: MultibandSplitter -- 2..8 bands that SUM FLAT, every band carrying the " +

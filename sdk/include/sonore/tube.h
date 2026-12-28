@@ -552,8 +552,10 @@ private:
     const double z22 = R4 + bottom, z23 = R4 + wiper, z33 = R4 + wiper;
     // A capacitor under the bilinear transform is 1 / (2 fs C) ohms in series
     // with the voltage it holds, so the currents are those ohms added and the
-    // matrix inverted. It is symmetric.
-    const double r1 = 0.5 / ((double) sr_ * C1), r2 = 0.5 / ((double) sr_ * C2), r3 = 0.5 / ((double) sr_ * C3);
+    // matrix inverted. It is symmetric. A part set to 0, a capacitor left
+    // out, is one too small to carry anything: 0 was a division by it.
+    const auto ohmsOf = [this](double farads) { return 0.5 / ((double) sr_ * (std::max)(farads, 1e-20)); };
+    const double r1 = ohmsOf(C1), r2 = ohmsOf(C2), r3 = ohmsOf(C3);
     const double p = z11 + r1, q = z22 + r2, r = z33 + r3;
     const double c11 = q * r - z23 * z23, c12 = z13 * z23 - z12 * r, c13 = z12 * z23 - z13 * q;
     const double c22 = p * r - z13 * z13, c23 = z12 * z13 - p * z23, c33 = p * q - z12 * z12;

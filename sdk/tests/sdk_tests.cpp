@@ -35856,6 +35856,16 @@ static void testTube() {
     ts.setMid(0.5f);
     ts.setTreble(0.5f);
     checkNear(shorted, 0.0, 0.01, "treble full up, the very top passes whole, whatever the bass and mid");
+    // A capacitor of 0 is one left out of the circuit, and the rest plays on.
+    double without = 0.0;
+    for (int k = 0; k < 3; ++k) {
+      sonore::ToneStack::Components parts;
+      (k == 0 ? parts.c1 : k == 1 ? parts.c2 : parts.c3) = 0.0f;
+      ts.setComponents(parts);
+      without = std::max(without, std::fabs(levelDb(1000.0) - ts.analogMagnitudeDb((sr / kTestPi) * std::tan(kTestPi * 1000.0 / sr))));
+    }
+    ts.setComponents({});
+    checkNear(without, 0.0, 0.15, "a tone stack with any one capacitor left out still plays as its circuit");
     // The circuit's character: a mid scoop at noon, knobs that do what they say.
     const double n100 = levelDb(100.0), n700 = levelDb(700.0), n5k = levelDb(5000.0);
     std::printf("  ---- noon: 100 Hz %.1f dB, 700 Hz %.1f dB, 5 kHz %.1f dB ----\n", n100, n700, n5k);

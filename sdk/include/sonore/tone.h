@@ -279,11 +279,11 @@ private:
     /** `r` in series with the capacitor across `half`; g is the capacitor's
      *  conductance at this rate, 2 fs C. Returns the arm's own. */
     double setBass(double r, double half, double g) {
-      const double d = 1.0 / r + 1.0 / half + g;
-      k = g / (r * d);
-      f = 2.0 / (r * d);
-      e = 2.0 * g / d - 1.0;
-      return (1.0 - 1.0 / (r * d)) / r;
+      const double d = r + half + g * r * half; // r may be 0, and is not divided by
+      k = g * half / d;
+      f = 2.0 * half / d;
+      e = 2.0 * g * r * half / d - 1.0;
+      return (1.0 + g * half) / d;
     }
     /** `r` in series with the capacitor. */
     double setTreble(double r, double g) {
