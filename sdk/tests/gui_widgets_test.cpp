@@ -781,6 +781,20 @@ void testMenuBar() {
     check(over.openMenuIndex() == 0 && presets.chosen.empty(), "so does a click on its name with the other one open");
     click(r, list.itemBounds(3).centre());
     check(presets.chosen == std::vector<int>({103}), "and the next click chooses");
+
+    // A double click on the name is aimed at the name, though the menu lies
+    // over it by the second press. It chose the item under the pointer.
+    presets.chosen.clear();
+    r.mouseMove(name);
+    click(r, name, 1);
+    click(r, name, 2);
+    check(list.isOpen() && list.highlighted() == -1 && presets.chosen.empty(),
+          "a double click on a name opens its menu, and chooses nothing");
+    click(r, name, 3);
+    check(list.isOpen() && presets.chosen.empty(), "nor does a third");
+    const Point item = list.itemBounds(3).centre();
+    click(r, item, 2);
+    check(!list.isOpen() && presets.chosen == std::vector<int>({103}), "a quick second click off the name does");
   }
 
   // The keyboard: F10, walk, open, walk inside, back out.

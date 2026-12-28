@@ -325,8 +325,17 @@ public:
 
   /** In the list: lights the item, which the release chooses. Outside it:
    *  offered to onPressOutside, and the menu closes with 0 unless that
-   *  returns true. */
+   *  returns true. The second press of a double click on what opened the menu
+   *  does neither: the menu stays open. */
   void mouseDown(const MouseEvent& e) override {
+    // With no room beside the anchor the list lies over it, and this press was
+    // aimed at the name under it and not at an item: a double click on a
+    // preset's name chose Save.
+    if (e.clickCount >= 2 && anchor_.contains(e.position)) {
+      setHighlighted(-1);
+      beginPress(e.position);
+      return;
+    }
     if (menuBounds_.contains(e.position)) {
       // Lit on the press, chosen on the release -- a press that slides off
       // the item before letting go is a change of mind.

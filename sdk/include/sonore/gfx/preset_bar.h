@@ -163,8 +163,8 @@ public:
     coverParent();
     setVisible(true);
     resized();
-    if (MouseRouter* r = routerFor(this)) r->setFocus(&field_);
     repaint();
+    if (MouseRouter* r = routerFor(this)) r->setFocus(&field_); // last: see AlertOverlay::show
   }
 
   bool isShowing() const { return isVisible(); }
@@ -470,7 +470,15 @@ public:
     PresetManager* m = manager_;
     auto load = [m, index](std::string* w) { return m->load(index, w); };
     const std::string label = "Load preset \"" + item.name + "\"";
-    const bool ok = wrapLoad ? wrapLoad(label, load, &why) : load(&why);
+    // Every parameter moves, and an editor that rebuilds itself around one of
+    // them takes this bar with it.
+    detail::DeletionWatch here(this);
+    const auto wrapped = wrapLoad;
+    const bool ok = wrapped ? wrapped(label, load, &why) : load(&why);
+    if (here.deleted) {
+      if (!ok && whyOut) *whyOut = why;
+      return ok;
+    }
     refresh();
     if (!ok && whyOut) *whyOut = why;
     else if (!ok) showError("\"" + item.name + "\" could not be loaded", why);
@@ -492,11 +500,13 @@ public:
     if (n == 0) return false;
     const int current = manager_->currentIndex();
     std::string first;
+    detail::DeletionWatch here(this);
     for (int k = 1; k <= n; ++k) {
       const int target =
           current < 0 ? (direction > 0 ? k - 1 : n - k) : ((current + direction * k) % n + n) % n;
       std::string why;
-      if (loadItem(target, &why)) return true;
+      const bool loaded = loadItem(target, &why);
+      if (loaded || here.deleted) return loaded;
       if (first.empty()) first = "\"" + manager_->itemAt(target).name + "\": " + why;
     }
     showError("No preset could be loaded", first);
@@ -512,8 +522,11 @@ public:
       return;
     }
     std::string why;
-    if (!manager_->saveCurrent(&why)) showError("The preset could not be saved", why);
+    const bool saved = manager_->saveCurrent(&why);
     refresh();
+    // Last, here and below: a question takes the keyboard, and the field that
+    // had it may take the page away as it commits.
+    if (!saved) showError("The preset could not be saved", why);
   }
 
   /** Ask for a name -- the current preset's, or "New Preset", suggested -- and
@@ -606,8 +619,8 @@ public:
                 std::string why;
                 const int index = indexOfFile(file);
                 if (index < 0) {
-                  showError("\"" + name + "\" could not be deleted", "it is no longer in the folder");
                   refresh();
+                  showError("\"" + name + "\" could not be deleted", "it is no longer in the folder");
                   return;
                 }
                 if (manager_->remove(index, UserPresetStore::Removal::ToTrash, &why)) {
@@ -621,9 +634,10 @@ public:
                             if (again != 0) return;
                             std::string reason = "it is no longer in the folder";
                             const int now = indexOfFile(file);
-                            if (now < 0 || !manager_->remove(now, UserPresetStore::Removal::Permanently, &reason))
-                              showError("\"" + name + "\" could not be deleted", reason);
+                            const bool gone =
+                                now >= 0 && manager_->remove(now, UserPresetStore::Removal::Permanently, &reason);
                             refresh();
+                            if (!gone) showError("\"" + name + "\" could not be deleted", reason);
                           });
               });
   }
@@ -633,8 +647,9 @@ public:
   void duplicateCurrent() {
     if (!manager_ || !manager_->currentIsUser()) return;
     std::string why;
-    if (!manager_->duplicate(manager_->currentIndex(), &why)) showError("The preset could not be duplicated", why);
+    const bool done = manager_->duplicate(manager_->currentIndex(), &why);
     refresh();
+    if (!done) showError("The preset could not be duplicated", why);
   }
 
   /** Ask for a preset file (through chooseFile), copy it into the folder and
@@ -653,7 +668,7 @@ public:
     manager_->rescan();
     const int u = manager_->store().indexOfPath(copied);
     if (u >= 0) loadItem(manager_->numFactory() + u);
-    refresh();
+    if (!here.deleted) refresh();
   }
 
   /** Ask where to write the current sound (through chooseFile) and write it
@@ -798,8 +813,9 @@ private:
 
   void finishSaveAs(const std::string& name, UserPresetStore::IfExists ifExists) {
     std::string why;
-    if (!manager_->saveAs(name, ifExists, &why)) showError("\"" + name + "\" could not be saved", why);
+    const bool saved = manager_->saveAs(name, ifExists, &why);
     refresh();
+    if (!saved) showError("\"" + name + "\" could not be saved", why);
   }
 
   /** The prompt, in the editor's root. */
