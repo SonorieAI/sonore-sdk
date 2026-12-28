@@ -92,8 +92,13 @@ public:
       table_.updateContent();
     };
     table_.onRowChosen = [this](int row) {
-      if (const host::PluginDescription* d = pluginForRow(row))
-        if (onPluginChosen) onPluginChosen(*d);
+      const host::PluginDescription* d = pluginForRow(row);
+      if (!d || !onPluginChosen) return;
+      // Copies: one that would not load may be taken off the list there, which is
+      // the end of what `d` is in, or the list be closed, which is the end of this.
+      const host::PluginDescription chosen = *d;
+      const std::function<void(const host::PluginDescription&)> tell = onPluginChosen;
+      tell(chosen);
     };
     scanButton_.onClick = [this]() { scanFor(scanDirectories_); };
     removeButton_.onClick = [this]() { removeSelected(); };
@@ -145,7 +150,7 @@ public:
   int numRows() const { return (int) rows_.size(); }
 
   /** The plugin a row shows, or null for a blacklisted file or a row out of
-   *  range. */
+   *  range. It points into the cache, and is good only until the cache changes. */
   const host::PluginDescription* pluginForRow(int row) const {
     if (row < 0 || row >= (int) rows_.size() || rows_[(size_t) row].plugin < 0) return nullptr;
     const auto& plugins = list_.plugins();
@@ -274,7 +279,8 @@ public:
     changed();
   }
 
-  /** A double click or Return on a plugin row. */
+  /** A double click or Return on a plugin row. The description is a copy: the
+   *  handler may change the cache, or delete this. */
   std::function<void(const host::PluginDescription&)> onPluginChosen;
   /** After anything this component did to the list. */
   std::function<void()> onListChanged;

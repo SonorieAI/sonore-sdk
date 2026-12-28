@@ -398,7 +398,10 @@ private:
   void frameActiveChanged(bool active) {
     if (active == active_) return;
     active_ = active;
+    // A palette or a picker closes itself when it is no longer the active one.
+    const std::weak_ptr<char> token = alive_;
     activeWindowStatusChanged();
+    if (token.expired()) return;
     repaint();
   }
   /** The constrainer, in device pixels of the client area: w and h are

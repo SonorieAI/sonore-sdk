@@ -39,6 +39,7 @@
 // network share keeps the share awake -- file_browser.h made the same call.
 #pragma once
 
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -608,7 +609,8 @@ public:
   /**
    * Show the dialog. `initial` is a folder to start in, or a file to start
    * beside (its name already in the field) -- or empty for the home folder.
-   * False when the dialog has not been added to anything.
+   * False when the dialog has not been added to anything, or when the preview
+   * deleted it on being told of a file.
    */
   bool show(const std::string& initial, std::function<void(const std::string& chosen)> onResult) {
     if (!parent()) return false;
@@ -623,9 +625,12 @@ public:
       const std::vector<std::string> roots = rootPaths();
       folder = roots.empty() ? std::string() : roots.front();
     }
+    detail::DeletionWatch here(this); // as in FileListComponent
     list_.setDirectory(folder);
+    if (here.deleted) return false;
     filename_.setText(name);
     if (!name.empty()) list_.selectFile(name);
+    if (here.deleted) return false;
     toFront();
     coverParent();
     setVisible(true);
@@ -664,8 +669,9 @@ public:
     // As typed first: the name of a folder is still that folder.
     if (mode_ == Mode::saveFile && !isDirectory(path)) path = detail::chooserWithSuffix(path, suffix_);
     if (isDirectory(path)) {
+      detail::DeletionWatch here(this); // as in show()
       list_.setDirectory(path);
-      filename_.setText(std::string());
+      if (!here.deleted) filename_.setText(std::string());
       return;
     }
     if (mode_ == Mode::openFile) {
@@ -766,12 +772,17 @@ public:
 private:
   void finish(const std::string& result) {
     if (!isVisible()) return;
-    setVisible(false);
-    if (MouseRouter* r = routerFor(this))
-      if (isInside(r->focused())) r->setFocus(nullptr);
-    repaint();
-    std::function<void(const std::string&)> handler = std::move(onResult_);
+    // Taken out first: a field that loses the keyboard here may show this again,
+    // with a handler of its own, or delete it -- and then nobody is waiting.
+    const std::function<void(const std::string&)> handler = std::move(onResult_);
     onResult_ = nullptr;
+    detail::DeletionWatch here(this);
+    setVisible(false);
+    if (here.deleted) return;
+    if (MouseRouter* r = routerFor(this))
+      if (!isVisible() && isInside(r->focused())) r->setFocus(nullptr);
+    if (here.deleted) return;
+    repaint();
     if (handler) handler(result);
   }
 
@@ -916,7 +927,11 @@ public:
     }
     current_ = std::move(path);
     editor_.setText(current_);
-    if (notify && onFileChanged) onFileChanged(current_);
+    if (!notify) return;
+    // Copies: the handler may set another path, or delete this, and still want
+    // the one that it was given.
+    const std::function<void(const std::string&)> tell = onFileChanged;
+    if (tell) tell(std::string(current_));
   }
 
   /** The path changed: by Return or leaving the field, a browse, the recent
@@ -978,8 +993,8 @@ public:
   /** Browse: onBrowse if set, otherwise a FileChooserDialogBox over the
    *  editor, in the mode this field was made for. */
   void browse() {
-    if (onBrowse) {
-      onBrowse(*this);
+    if (const std::function<void(FilenameComponent&)> ask = onBrowse) {
+      ask(*this); // a copy: the answer may be given in there, and be the end of this
       return;
     }
     Component* host = root();
@@ -1120,10 +1135,12 @@ public:
     setPath(std::move(parts));
   }
 
-  /** Fired whenever the list changes. */
+  /** Fired whenever the list changes: once for a drop, however many folders
+   *  were in it. */
   std::function<void()> onChange;
   /** Replace the default chooser (a FileChooserDialogBox picking a folder):
-   *  call `answer` with the folder, or with empty to cancel. */
+   *  call `answer` with the folder, or with empty to cancel. It may come when
+   *  this has gone, or the folder to change is off the list: it is ignored. */
   std::function<void(std::function<void(const std::string&)> answer)> onBrowseForDirectory;
 
   /** Insert a folder at a 0-based `index` (-1, or out of range, appends),
@@ -1134,8 +1151,7 @@ public:
     if (index < 0 || index > (int) dirs_.size()) index = (int) dirs_.size();
     dirs_.insert(dirs_.begin() + (long) index, directory);
     refreshList();
-    list_.setSelectedRow(index);
-    changed();
+    selectAndTell(index);
     return true;
   }
 
@@ -1145,8 +1161,7 @@ public:
     if (index < 0 || index >= (int) dirs_.size()) return;
     dirs_.erase(dirs_.begin() + (long) index);
     refreshList();
-    if (!dirs_.empty()) list_.setSelectedRow(index < (int) dirs_.size() ? index : (int) dirs_.size() - 1);
-    changed();
+    selectAndTell((std::min)(index, (int) dirs_.size() - 1));
   }
 
   /** Move a folder from one 0-based index to another, select it there and
@@ -1158,8 +1173,7 @@ public:
     dirs_.erase(dirs_.begin() + (long) from);
     dirs_.insert(dirs_.begin() + (long) to, std::move(moving));
     refreshList();
-    list_.setSelectedRow(to);
-    changed();
+    selectAndTell(to);
   }
 
   /** The list of folders. Its onRowChosen is this component's. */
@@ -1207,11 +1221,17 @@ public:
       if (isDirectory(f)) return true;
     return false;
   }
-  /** Each dropped folder is appended, as addDirectory() does; files are
-   *  ignored. */
+  /** Each dropped folder not yet listed is appended, the last of them is
+   *  selected, and onChange is fired once; files are ignored. */
   void filesDropped(const std::vector<std::string>& files, Point) override {
+    // All of them, and then one onChange: told after the first, a page that
+    // rebuilds itself for it was gone before the second, which was lost.
+    const size_t before = dirs_.size();
     for (const std::string& f : files)
-      if (isDirectory(f)) addDirectory(f);
+      if (isDirectory(f) && !contains(f)) dirs_.push_back(f);
+    if (dirs_.size() == before) return;
+    refreshList();
+    selectAndTell((int) dirs_.size() - 1);
   }
 
 private:
@@ -1228,8 +1248,14 @@ private:
     repaint();
   }
 
-  void changed() {
-    if (onChange) onChange();
+  /** The list changed, and this row is the one to be on. The list's
+   *  onSelectionChange is the plugin's, and may be the end of this. */
+  void selectAndTell(int row) {
+    detail::DeletionWatch here(this);
+    list_.setSelectedRow(row);
+    if (here.deleted) return;
+    const std::function<void()> tell = onChange; // running, it may delete this
+    if (tell) tell();
   }
 
   void moveSelected(int direction) {
@@ -1238,8 +1264,9 @@ private:
   }
 
   void askForDirectory(const std::string& start, std::function<void(const std::string&)> answer) {
-    if (onBrowseForDirectory) {
-      onBrowseForDirectory(std::move(answer));
+    // A copy: the answer may be given in there, and be the end of this.
+    if (const std::function<void(std::function<void(const std::string&)>)> ask = onBrowseForDirectory) {
+      ask(std::move(answer));
       return;
     }
     Component* host = root();
@@ -1251,19 +1278,26 @@ private:
   }
 
   void browseToAdd() {
-    askForDirectory(dirs_.empty() ? std::string() : dirs_.back(), [this](const std::string& chosen) {
-      if (!chosen.empty()) addDirectory(chosen);
+    // A chooser of the system's may outlast the editor, and answer then.
+    const std::weak_ptr<char> token = alive_;
+    askForDirectory(dirs_.empty() ? std::string() : dirs_.back(), [this, token](const std::string& chosen) {
+      if (!token.expired() && !chosen.empty()) addDirectory(chosen);
     });
   }
 
   void changeDirectory(int index) {
     if (index < 0 || index >= (int) dirs_.size()) return;
-    askForDirectory(dirs_[(size_t) index], [this, index](const std::string& chosen) {
-      if (chosen.empty() || index >= (int) dirs_.size() || contains(chosen)) return;
-      dirs_[(size_t) index] = chosen;
+    // By its path and not its row, which may be another folder's by then.
+    const std::string was = dirs_[(size_t) index];
+    const std::weak_ptr<char> token = alive_; // as in browseToAdd
+    askForDirectory(was, [this, token, was](const std::string& chosen) {
+      if (token.expired() || chosen.empty() || contains(chosen)) return;
+      const auto at = std::find(dirs_.begin(), dirs_.end(), was);
+      if (at == dirs_.end()) return;
+      *at = chosen;
+      const int row = (int) (at - dirs_.begin());
       refreshList();
-      list_.setSelectedRow(index);
-      changed();
+      selectAndTell(row);
     });
   }
 
@@ -1271,6 +1305,7 @@ private:
   ListBox list_;
   Button buttons_[5];
   std::unique_ptr<FileChooserDialogBox> dialog_;
+  std::shared_ptr<char> alive_ = std::make_shared<char>('\0'); // expires with this
 };
 
 } // namespace gfx

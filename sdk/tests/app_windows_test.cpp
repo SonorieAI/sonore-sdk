@@ -1776,6 +1776,29 @@ static void testConsoleClose() {
 }
 
 /** What a window owns is deleted once, and not at all when somebody else has. */
+static void testClosesWhenLeft() {
+  std::printf("\n[a palette that closes itself when another window is turned to]\n");
+  struct Palette : TopLevelWindow {
+    std::unique_ptr<Palette>& mine;
+    int& turns;
+    Palette(std::unique_ptr<Palette>& m, int& t) : TopLevelWindow("Palette"), mine(m), turns(t) {}
+    void activeWindowStatusChanged() override {
+      if (++turns == 2) mine.reset(); // made the active one, and then not
+    }
+  };
+  int turns = 0;
+  std::unique_ptr<Palette> palette;
+  palette.reset(new Palette(palette, turns));
+  palette->centreWithSize(200, 100);
+  TopLevelWindow other("Another");
+  // Neither is shown, and still the one is this thread's active window and then the other.
+  HWND frame = (HWND) palette->getWindowHandle();
+  SetActiveWindow(frame);
+  const bool was = palette && turns == 1;
+  SetActiveWindow((HWND) other.getWindowHandle());
+  check(was && turns == 2 && !palette && !IsWindow(frame), "it is closed, and not touched after");
+}
+
 static void testOwnedContent() {
   std::printf("\n[a window's own content]\n");
   int deleted = 0;
@@ -1808,6 +1831,7 @@ int main(int argc, char** argv) {
   MessageManager::getInstance();
   testDocumentWindow();
   testOwnedContent();
+  testClosesWhenLeft();
   testMessageBoxes();
   testProgressWindow();
   testSplash();

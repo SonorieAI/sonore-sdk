@@ -459,6 +459,24 @@ static void keyboard() {
   desk.ask(a, "_NET_ACTIVE_WINDOW", 2);
   pump();
   check(a.isActiveWindow() && !b.isActiveWindow() && a.turns == 3 && b.turns == 2, "and back, picked on the taskbar");
+  // A palette that closes when the user turns to another window.
+  struct Palette : TopLevelWindow {
+    std::unique_ptr<Palette>& mine;
+    explicit Palette(std::unique_ptr<Palette>& m) : TopLevelWindow("Palette"), mine(m) {}
+    void activeWindowStatusChanged() override {
+      if (!isActiveWindow()) mine.reset();
+    }
+  };
+  std::unique_ptr<Palette> palette;
+  palette.reset(new Palette(palette));
+  palette->centreWithSize(200, 100);
+  palette->setVisible(true);
+  palette->toFront(true);
+  const bool was = pumpUntil([&] { return palette && palette->isActiveWindow(); });
+  desk.ask(b, "_NET_ACTIVE_WINDOW", 2);
+  pumpUntil([&] { return !palette; });
+  pump(50);
+  check(was && !palette && b.isActiveWindow(), "a palette that closes itself when it is no longer the active window");
 }
 
 static void maximised() {

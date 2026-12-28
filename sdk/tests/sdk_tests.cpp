@@ -47189,6 +47189,44 @@ static void testGoneWhileHeld() {
     router.mouseMove({110, 110});
     router.mouseUp({110, 110});
     check(!slot && root.children().size() == 1, "a slot that goes as it is dropped on is dropped on no more");
+    // What a slot is told of stays as it was, whatever it does about it: the
+    // page may be built anew, and what was dragged goes with it.
+    struct Listener : Component {
+      std::function<void(const DragSource&)> onEnter, onExit;
+      int enters = 0, moves = 0, exits = 0;
+      bool isInterestedInDrag(const DragSource&) override { return true; }
+      void itemDragEnter(const DragSource& s) override { ++enters; if (onEnter) onEnter(s); }
+      void itemDragMove(const DragSource&, Point) override { ++moves; }
+      void itemDragExit(const DragSource& s) override { ++exits; if (onExit) onExit(s); }
+    } left, right;
+    left.setBounds({60, 100, 40, 50});
+    right.setBounds({100, 100, 50, 50});
+    root.addChild(&left);
+    root.addChild(&right);
+    auto card = std::make_unique<Component>();
+    card->setBounds({60, 0, 50, 50});
+    root.addChild(card.get());
+    std::string read;
+    right.onEnter = [&](const DragSource& s) { card.reset(); read = s.description; };
+    router.mouseDown({70, 10});
+    router.startDrag("a preset with a name of some length", card.get(), {70, 10});
+    router.mouseMove({110, 110});
+    check(!card && read == "a preset with a name of some length" && right.moves == 0,
+          "a slot that deletes what is dragged over it can still read what it was");
+    router.mouseUp({110, 110});
+    // Cancelled by the slot it leaves, it comes to no other.
+    right.onEnter = nullptr;
+    right.enters = right.exits = 0;
+    left.onExit = [&](const DragSource&) { router.cancelDrag(); };
+    router.mouseDown({10, 10});
+    router.startDrag("a preset", &source, {10, 10});
+    router.mouseMove({70, 110});
+    router.mouseMove({110, 110});
+    check(left.enters == 1 && left.exits == 1 && right.enters == 0 && !router.dragTarget(),
+          "a drag cancelled by the slot it leaves is left once, and enters no other");
+    router.mouseUp({110, 110});
+    root.removeChild(&left);
+    root.removeChild(&right);
     for (const bool wheel : {false, true}) {
       slot = std::make_unique<Slot>();
       slot->setBounds({100, 100, 50, 50});

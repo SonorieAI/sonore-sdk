@@ -150,7 +150,9 @@ public:
     // scrolling instead.
     if (isRedundant() || delta == 0.0f) return false;
     const float before = position_;
+    detail::DeletionWatch here(this); // onScroll may be the end of it
     setPosition(position_ - delta * kWheelStep);
+    if (here.deleted) return true;
     return position_ != before; // at the end, it is for whatever this is inside
   }
 
