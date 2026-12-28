@@ -742,6 +742,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set_tests_properties(linux_audio standalone_device PROPERTIES
       ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakes")
 
+    # Android's MIDI input, over stand-ins for Java and libamidi.
+    add_executable(android_midi_test tests/android_midi_test.cpp)
+    target_link_libraries(android_midi_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(android_midi_test PRIVATE tests/android_shim)
+    add_test(NAME android_midi COMMAND android_midi_test)
+
     # A plugin's window in a host's, on a real display server: they skip where
     # there is none. X11 is linked by the tests, which are the host; the SDK
     # opens it by itself.

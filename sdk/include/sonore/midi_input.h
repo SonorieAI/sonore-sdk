@@ -707,7 +707,19 @@ public:
     return true;
   }
 
-  void setQueue(MessageQueue* queue) { queue_.store(queue, std::memory_order_release); }
+  /** Where everything goes from here on. Under the reader's lock, so that when
+   *  this returns the reader has let go of the queue there was. */
+  void setQueue(MessageQueue* queue) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_ = queue;
+  }
+
+  /** Nowhere, if it still goes to `queue`: another input may have been opened
+   *  since. The queue may be freed once this returns. */
+  void leaveQueue(const MessageQueue* queue) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (queue_ == queue) queue_ = nullptr;
+  }
 
   std::vector<std::string> names() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -747,8 +759,10 @@ private:
   void removed(int id) {
     const Api& a = api();
     std::lock_guard<std::mutex> lock(mutex_);
+    bool played = false;
     for (auto it = ports_.begin(); it != ports_.end();) {
       if (it->id == id) {
+        played = true;
         a.outputPortClose(it->port);
         it = ports_.erase(it);
       } else {
@@ -762,6 +776,12 @@ private:
       } else {
         ++it;
       }
+    }
+    // What it was holding will never be let go of by a keyboard that is gone:
+    // the pedal, which would keep the notes sounding, and then the notes.
+    for (int channel = 0; played && queue_ && channel < 16; ++channel) {
+      queue_->push((uint8_t) (0xB0 | channel), 64, 0);
+      queue_->push((uint8_t) (0xB0 | channel), 123, 0);
     }
   }
 
@@ -821,7 +841,7 @@ private:
       bool any = false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        MessageQueue* q = queue_.load(std::memory_order_acquire);
+        MessageQueue* const q = queue_;
         for (Port& p : ports_) {
           any = true;
           for (;;) {
@@ -843,7 +863,7 @@ private:
   std::vector<std::pair<int, void*>> devices_;
   std::thread reader_;
   std::atomic<bool> running_{false};
-  std::atomic<MessageQueue*> queue_{nullptr};
+  MessageQueue* queue_ = nullptr; // under mutex_, for as long as anything is put in it
   bool started_ = false;
 };
 
@@ -866,10 +886,12 @@ public:
     return true;
   }
   void close() {
-    if (queue_) amididetail::Hub::instance().setQueue(nullptr);
+    if (queue_) amididetail::Hub::instance().leaveQueue(queue_);
     queue_ = nullptr;
   }
-  bool takeDeviceLost() { return false; } // the Hub opens what comes back by itself
+  /** Never: the Hub opens what comes back by itself, and lets go of what a
+   *  device that went was holding. */
+  bool takeDeviceLost() { return false; }
   const std::string& error() const { return error_; }
   ~Device() { close(); }
 
