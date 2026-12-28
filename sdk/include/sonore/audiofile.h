@@ -103,8 +103,13 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
   size_t pos = 12;
   while (pos + 8 <= size) {
     const uint8_t* hdr = data + pos;
-    const uint32_t chunkLen = readU32BE(hdr + 4);
+    uint32_t chunkLen = readU32BE(hdr + 4);
     const uint8_t* body = hdr + 8;
+    // With room for nothing but its own two fields, or not even those: a take
+    // whose lengths were still to be filled in, as in a WAV.
+    if (chunkLen <= 8 && std::memcmp(hdr, "SSND", 4) == 0 &&
+        wavdetail::neverFinished(readU32BE(data + 4), pos + 16))
+      chunkLen = 0xffffffffu;
     if (chunkLen > size - pos - 8) { // pos + 8 <= size: the loop guard
       // Sound data that claims more than the file holds: a take whose header
       // was never finished. What is there is read, as in a WAV.
@@ -1026,6 +1031,25 @@ inline size_t mp3FramesEnd(const uint8_t* data, size_t size) {
   return size;
 }
 
+/**
+ * Where the run of frames an MP3 begins with ends, or 0 when it does not begin
+ * with two. The decoder believes a first frame when ten more follow it, or
+ * when those there are reach the end of the buffer: a drum hit of less than
+ * that, with padding or a second tag behind it, had no frame it believed.
+ */
+inline size_t mp3FirstRunEnd(const uint8_t* data, size_t size) {
+  const size_t start = flacdetail::id3v2Length(data, size);
+  size_t at = start, frames = 0;
+  while (at < size && size - at >= 4 && codec::hdr_valid(data + at) &&
+         (frames == 0 || codec::hdr_compare(data + start, data + at))) {
+    const int bytes = codec::hdr_frame_bytes(data + at, 0) + codec::hdr_padding(data + at);
+    if (bytes <= 4 || (size_t) bytes > size - at) break;
+    at += (size_t) bytes;
+    ++frames;
+  }
+  return frames >= 2 ? at : 0;
+}
+
 /** Vorbis has the centre second and the LFE last, and everything else here has
  *  the order a WAV has them in, which is what a host's 5.1 or 7.1 bus has. */
 inline void vorbisToWavOrder(float* interleaved, size_t frames, int channels) {
@@ -1067,8 +1091,16 @@ inline bool readMp3(const void* fileData, size_t size, WavData* out,
   bool first = true;
   size_t trimStart = 0, keep = 0; // in frames; keep 0 = as decoded
   while (left > 0) {
+    // The last frame of the kind being read, with something after it that is
+    // not a frame -- padding, Lyrics3, a second tag -- was refused as a tag
+    // after it is above, and dropped. Shown to the decoder as the end.
+    int upTo = left;
+    if (left > 4 && decoder.header[0] == 0xff && codec::hdr_compare(decoder.header, p)) {
+      const int whole = codec::hdr_frame_bytes(p, decoder.free_format_bytes) + codec::hdr_padding(p);
+      if (whole > 4 && whole < left && (whole + 4 > left || !codec::hdr_compare(p, p + whole))) upTo = whole;
+    }
     codec::mp3dec_frame_info_t info{};
-    const int samples = codec::mp3dec_decode_frame(&decoder, p, left, frame, &info);
+    const int samples = codec::mp3dec_decode_frame(&decoder, p, upTo, frame, &info);
     if (info.frame_bytes <= 0) break; // no more syncable data
     const uint8_t* const at = p + info.frame_offset;
     const int atBytes = info.frame_bytes - info.frame_offset;
@@ -1107,6 +1139,10 @@ inline bool readMp3(const void* fileData, size_t size, WavData* out,
           return true;
         }))
       return wavdetail::nothing(out);
+  }
+  if (first) { // not one frame: too few of them, perhaps, for what is behind them
+    const size_t end = lossydetail::mp3FirstRunEnd(bytes, size);
+    return end > 0 && end < size && readMp3(fileData, end, out, maxSamples);
   }
   if (out->numChannels > 0 && (trimStart > 0 || keep > 0)) {
     const size_t channels = out->numChannels;

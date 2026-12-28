@@ -394,11 +394,8 @@ private:
     // What setDouble writes for the values that are not numbers. They read
     // back as the FALLBACK, so a fader saved at -inf dB -- the bottom of its
     // travel -- reopened wherever the fallback put it.
-    if (copy == "inf" || copy == "+inf" || copy == "infinity")
-      return std::numeric_limits<double>::infinity();
-    if (copy == "-inf" || copy == "-infinity") return -std::numeric_limits<double>::infinity();
-    if (copy == "nan" || copy == "-nan" || copy == "+nan")
-      return std::numeric_limits<double>::quiet_NaN();
+    double special = 0.0;
+    if (numtext::parseNotFinite(copy, &special)) return special;
     return numtext::parseOr(copy, fallback);
   }
 

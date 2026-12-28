@@ -11,6 +11,10 @@
 #include <cstdlib>
 #include <set>
 #include <string>
+#if !defined(_WIN32)
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 struct SonoreDsp {
   void prepare(const sonore::ProcessSpec&) {}
@@ -164,6 +168,27 @@ int main() {
     before = now;
   }
   check(ordered && even, "a newer version is a higher one, after a hundred patches too");
+
+#if !defined(_WIN32)
+  // A full disk, by the size a file may have: first none of the bundle fits,
+  // then all of it but the end of its largest file.
+  std::fflush(stdout);
+  void (*const was)(int) = std::signal(SIGXFSZ, SIG_IGN);
+  struct rlimit full;
+  getrlimit(RLIMIT_FSIZE, &full);
+  const rlim_t unlimited = full.rlim_cur;
+  int answers[2] = {0, 0};
+  const size_t most[2] = {16, textOf(folder + "/plugin.ttl").size() - 1};
+  for (int i = 0; i < 2; ++i) {
+    full.rlim_cur = (rlim_t) most[i];
+    setrlimit(RLIMIT_FSIZE, &full);
+    answers[i] = sonore::lv2::ttlGeneratorMain(3, arguments);
+    full.rlim_cur = unlimited;
+    setrlimit(RLIMIT_FSIZE, &full);
+  }
+  std::signal(SIGXFSZ, was);
+  check(answers[0] != 0 && answers[1] != 0, "a bundle that a full disk cut short is not called written");
+#endif
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

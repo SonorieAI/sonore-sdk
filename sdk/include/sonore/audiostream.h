@@ -212,6 +212,7 @@ private:
     uint16_t format = 0, frameBytes = 0;
     int64_t pos = 12;
     uint64_t dataSize = 0, wideSize = ~0ull;
+    uint64_t riffSize = wavdetail::readU32(header + 4);
     const bool wide = wavdetail::isWide(header);
     bool haveFmt = false, haveData = false;
     while (pos + 8 <= size) {
@@ -223,9 +224,16 @@ private:
         uint8_t sizes[16];
         if (!readAt(body, sizes, 16)) break;
         wideSize = wavdetail::readU32(sizes + 8) | (uint64_t) wavdetail::readU32(sizes + 12) << 32;
+        if (riffSize == 0xffffffffu)
+          riffSize = wavdetail::readU32(sizes) | (uint64_t) wavdetail::readU32(sizes + 4) << 32;
       }
       if (wide && std::memcmp(chunk, "data", 4) == 0 && chunkSize == 0xffffffffu)
         chunkSize = wideSize;
+      // Left at 0 by a recorder that never stopped: the rest of the file, and
+      // not chunks to walk through.
+      if (chunkSize == 0 && std::memcmp(chunk, "data", 4) == 0 &&
+          wavdetail::neverFinished(riffSize, (uint64_t) body))
+        chunkSize = ~0ull;
       if (std::memcmp(chunk, "fmt ", 4) == 0 && chunkSize >= 16) {
         uint8_t fmt[40] = {0};
         const size_t want = chunkSize < sizeof(fmt) ? (size_t) chunkSize : sizeof(fmt);
@@ -296,16 +304,21 @@ private:
     }
 
     int64_t pos = 12;
-    uint64_t declaredFrames = 0;
+    uint64_t declaredFrames = 0, soundEnd = 0;
+    const uint32_t formSize = (uint32_t) header[4] << 24 | (uint32_t) header[5] << 16 |
+                              (uint32_t) header[6] << 8 | header[7];
     bool haveComm = false, haveSsnd = false, named = false;
     char encoding[5] = {0};
     while (pos + 8 <= size) {
       uint8_t chunk[8];
       if (!readAt(pos, chunk, 8)) break;
       // AIFF is big-endian throughout, including its chunk sizes.
-      const uint32_t chunkSize = (uint32_t) ((chunk[4] << 24) | (chunk[5] << 16) |
-                                             (chunk[6] << 8) | chunk[7]);
+      uint32_t chunkSize = (uint32_t) ((chunk[4] << 24) | (chunk[5] << 16) |
+                                       (chunk[6] << 8) | chunk[7]);
       const int64_t body = pos + 8;
+      if (chunkSize <= 8 && std::memcmp(chunk, "SSND", 4) == 0 &&
+          wavdetail::neverFinished(formSize, (uint64_t) body + 8))
+        chunkSize = 0xffffffffu; // never filled in, as in a WAV
       if (std::memcmp(chunk, "COMM", 4) == 0 && chunkSize >= 18) {
         uint8_t comm[32] = {0};
         const size_t want = chunkSize < sizeof(comm) ? chunkSize : sizeof(comm);
@@ -329,6 +342,7 @@ private:
         const uint32_t offset = (uint32_t) ((ssnd[0] << 24) | (ssnd[1] << 16) | (ssnd[2] << 8) |
                                             ssnd[3]);
         dataOffset_ = (uint64_t) body + 8 + offset;
+        soundEnd = (uint64_t) body + chunkSize;
         haveSsnd = true;
       }
       pos = nextChunk(body, chunkSize, size);
@@ -358,9 +372,13 @@ private:
       return false;
     }
     if (!classify(aiff_.kind, false)) return false;
-    const uint64_t onDisk = (uint64_t) size - dataOffset_;
+    // What the sound chunk holds, and not the text and tags after it. A count
+    // of 0 with sound there is a take that was never finished, and is read
+    // for as long as it is, as the whole-file reader does.
+    if (soundEnd > (uint64_t) size) soundEnd = (uint64_t) size;
+    const uint64_t onDisk = soundEnd > dataOffset_ ? soundEnd - dataOffset_ : 0;
     const uint64_t fits = onDisk / ((uint64_t) channels_ * wavdetail::bytesOf(kind_));
-    frames_ = declaredFrames < fits ? declaredFrames : fits;
+    frames_ = declaredFrames > 0 && declaredFrames < fits ? declaredFrames : fits;
     return true;
   }
 

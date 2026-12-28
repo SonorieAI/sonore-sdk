@@ -6821,6 +6821,69 @@ static void testBridgeLocale() {
   std::setlocale(LC_NUMERIC, saved.c_str());
 }
 
+/** A decimal point of more than one byte: Pashto's, U+066B. Only its first was
+ *  translated, so 0.5 was saved as "0.", half a character and "5", and came
+ *  back as 0. Few systems have the locale installed; glibc's own compiler
+ *  makes it in a moment, into this run's temporary folder. */
+static void testLongDecimalPoint() {
+  std::printf("a decimal point of two bytes\n");
+#if defined(__linux__)
+  const char* const before = std::setlocale(LC_NUMERIC, nullptr);
+  const std::string saved = before ? before : "C";
+  if (!std::setlocale(LC_NUMERIC, "ps_AF.UTF-8")) {
+    const std::string folder = tempPath("locales");
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const std::string make = "localedef -i ps_AF -f UTF-8 '" + folder + "/ps_AF.UTF-8' > /dev/null 2>&1";
+    if (std::system(make.c_str()) >= 0) {
+      setenv("LOCPATH", folder.c_str(), 1);
+      std::setlocale(LC_NUMERIC, "ps_AF.UTF-8");
+      unsetenv("LOCPATH");
+    }
+  }
+  if (std::strlen(std::localeconv()->decimal_point) < 2) {
+    std::setlocale(LC_NUMERIC, saved.c_str());
+    std::printf("  ---- no such locale, and no localedef to make one: not exercised ----\n");
+    return;
+  }
+  sonore::StateBag bag;
+  bag.setDouble("gain", 0.5);
+  bag.setDouble("cut", -3.75);
+  bag.setDouble("tiny", -1.2345678901234567e-300);
+  const std::string stored = bag.getString("gain", "");
+  const bool same = bag.getDouble("gain", 9.0) == 0.5 && bag.getDouble("cut", 9.0) == -3.75 &&
+                    bag.getDouble("tiny", 9.0) == -1.2345678901234567e-300;
+  double value = 0.0;
+  const bool counted = sonore::numtext::parse("2.5 dB", 6, &value) == 3 && value == 2.5 &&
+                       sonore::numtext::parse("1.2.3", 5, &value) == 3 && value == 1.2 &&
+                       sonore::numtext::parse("7.", 2, &value) == 2 && value == 7.0;
+  // Past the buffer that a number usually fits in.
+  const std::string digits = "0." + std::string(61, '3'), more = "0." + std::string(300, '3');
+  const bool longOnes = sonore::numtext::parse(digits.c_str(), digits.size(), &value) == digits.size() &&
+                        value == 1.0 / 3.0 &&
+                        sonore::numtext::parse(more.c_str(), more.size(), &value) == more.size() && value == 1.0 / 3.0;
+  std::string error;
+  const sonore::JsonValue json = sonore::JsonValue::parse("[0.5]", &error);
+  const std::string text = sonore::JsonValue(0.5).toString();
+  char js[40];
+  sonore::jsNumber(js, sizeof(js), 20.5);
+  const float half[8] = {0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f};
+  const float* channel[1] = {half};
+  sonore::AudioThumbnail wave;
+  wave.build(channel, 1, 8, 1);
+  const std::string drawn = wave.toJson();
+  std::setlocale(LC_NUMERIC, saved.c_str());
+  check(stored == "0.5" && same, "a saved fraction is written with '.', and read back whole");
+  check(counted && longOnes, "...a number is read as far as it goes, counted in the text's own bytes");
+  check(json.size() == 1 && json.at(0).asNumber() == 0.5 && text == "0.5", "...JSON too");
+  check(std::strcmp(js, "20.5") == 0 && drawn.find("0.5") != std::string::npos &&
+            drawn.find('\xAB') == std::string::npos,
+        "...and what is sent to a page");
+#else
+  std::printf("  ---- no such locale on this system ----\n");
+#endif
+}
+
 // ── WAV round-trip ───────────────────────────────────────────────────────────
 
 static void testWav() {
@@ -7299,10 +7362,15 @@ static void testAudioFiles() {
     const char* taggedPath = tempPath("sonore-tagged.mp3");
     bool allSame = true;
     size_t shortest = tonalMp3.numFrames();
-    for (int kind = 0; kind < 2; ++kind) {
+    // And what no list of tags has: a second ID3v1, Lyrics3, padding, a byte.
+    const char lyrics[] = "LYRICSBEGININD0000210LYR00005hello000050LYRICS200";
+    for (int kind = 0; kind < 7; ++kind) {
       std::vector<uint8_t> tagged = bytes;
       if (kind == 1) tagged.insert(tagged.end(), ape.begin(), ape.end());
-      tagged.insert(tagged.end(), id3v1.begin(), id3v1.end());
+      if (kind == 2) tagged.insert(tagged.end(), id3v1.begin(), id3v1.end());
+      if (kind == 3) tagged.insert(tagged.end(), lyrics, lyrics + sizeof(lyrics) - 1);
+      if (kind >= 4) tagged.insert(tagged.end(), kind == 4 ? 512u : (kind == 5 ? 4u : 1u), (uint8_t) 0);
+      if (kind < 4) tagged.insert(tagged.end(), id3v1.begin(), id3v1.end());
       if (std::FILE* f = std::fopen(taggedPath, "wb")) {
         std::fwrite(tagged.data(), 1, tagged.size(), f);
         std::fclose(f);
@@ -7315,10 +7383,33 @@ static void testAudioFiles() {
     std::remove(taggedPath);
     char line[200];
     std::snprintf(line, sizeof(line),
-                  "an MP3 with an ID3v1 tag, or APEv2 and ID3v1, decodes as without them "
+                  "an MP3 with tags or padding after its last frame decodes as without them "
                   "(%zu frames at the shortest, %zu untagged)",
                   shortest, tonalMp3.numFrames());
     check(allSame, line);
+
+    // A drum hit, of fewer frames than the decoder wants to see before it
+    // believes the first: with anything behind it, it did not open at all.
+    sonore::codec::mp3dec_t walk;
+    sonore::codec::mp3dec_init(&walk);
+    size_t at = 0;
+    for (int i = 0; i < 5; ++i) {
+      sonore::codec::mp3dec_frame_info_t info{};
+      sonore::codec::mp3dec_decode_frame(&walk, bytes.data() + at, (int) (bytes.size() - at), nullptr, &info);
+      at += (size_t) info.frame_bytes;
+    }
+    std::vector<uint8_t> hit(bytes.begin(), bytes.begin() + (std::ptrdiff_t) at);
+    sonore::WavData alone, padded, bare, noise;
+    bool opens = sonore::readMp3(hit.data(), hit.size(), &alone) && alone.numFrames() > 2000;
+    hit.resize(hit.size() + 512);
+    opens = opens && sonore::readMp3(hit.data(), hit.size(), &padded) && padded.samples == alone.samples;
+    // The file has an ID3v2 tag in front, so that was with one. And without.
+    const size_t front = sonore::flacdetail::id3v2Length(hit.data(), hit.size());
+    hit.erase(hit.begin(), hit.begin() + (std::ptrdiff_t) front);
+    opens = opens && front > 0 && sonore::readMp3(hit.data(), hit.size(), &bare) && bare.samples == alone.samples;
+    check(opens, "...and so does one of five frames, with a tag in front of it or none");
+    std::fill(hit.begin() + 4, hit.end(), (uint8_t) 0);
+    check(!sonore::readMp3(hit.data(), hit.size(), &noise), "...while one header with nothing after it is no MP3");
   }
 
   sonore::WavData ogg;
@@ -43462,6 +43553,95 @@ static void testSampleKinds() {
             deep("fl64", 64, {0x3f, 0xe0, 0, 0, 0, 0, 0, 0, 0xbf, 0xe0, 0, 0, 0, 0, 0, 0,
                               0x3f, 0xd0, 0, 0, 0, 0, 0, 0}),
         "and float, which is what an editor saves its own work in");
+
+  // A take nobody finished: a recorder writes its lengths when it stops, and
+  // a crash leaves them at 0. Such a WAV opened, said yes, and had no audio.
+  // Empty files that ARE finished stay empty, whatever follows the sound.
+  {
+    const auto framesOf = [&](const std::vector<uint8_t>& bytes) {
+      const std::string file = writeBytes("sonore-unfinished.wav", bytes);
+      sonore::WavData whole;
+      sonore::AudioFileReader reader;
+      const int all = sonore::readAudioFile(file.c_str(), &whole) ? (int) whole.numFrames() : -1;
+      const int parts = reader.open(file.c_str()) ? (int) reader.numFrames() : -1;
+      std::vector<float> streamed((size_t) ((std::max)(all, parts) + 1));
+      const bool same = parts != all || parts <= 0 || (reader.read(0, streamed.data(), (size_t) parts) == (size_t) parts &&
+                                       std::equal(whole.samples.begin(), whole.samples.end(), streamed.begin()));
+      reader.close();
+      std::remove(file.c_str());
+      return same ? std::make_pair(all, parts) : std::make_pair(-2, -2);
+    };
+    const auto text = [](std::vector<uint8_t>& to, const char* t) { while (*t) to.push_back((uint8_t) *t++); };
+    std::vector<uint8_t> sound;
+    for (int i = 0; i < 1000; ++i) sound.insert(sound.end(), {(uint8_t) i, (uint8_t) (i >> 3)});
+    std::vector<uint8_t> note;
+    text(note, "note");
+    put32le(note, 6);
+    text(note, "ABCDEF");
+
+    // `extra` follows the sound; `riff` of 1 means the length it really has.
+    const auto wav = [&](uint32_t riff, uint32_t length, const std::vector<uint8_t>& audio,
+                         const std::vector<uint8_t>& extra) {
+      std::vector<uint8_t> w;
+      text(w, "RIFF"); put32le(w, 0); text(w, "WAVEfmt "); put32le(w, 16);
+      w.insert(w.end(), {1, 0, 1, 0}); put32le(w, 48000); put32le(w, 96000); w.insert(w.end(), {2, 0, 16, 0});
+      text(w, "data"); put32le(w, length);
+      w.insert(w.end(), audio.begin(), audio.end());
+      w.insert(w.end(), extra.begin(), extra.end());
+      const uint32_t outer = riff == 1 ? (uint32_t) w.size() - 8 : riff;
+      for (int i = 0; i < 4; ++i) w[(size_t) (4 + i)] = (uint8_t) (outer >> (8 * i));
+      return w;
+    };
+    const std::pair<int, int> full(1000, 1000), none(0, 0);
+    check(framesOf(wav(36, 0, sound, {})) == full && framesOf(wav(0, 0, sound, {})) == full &&
+              framesOf(wav(0xffffffffu, 0, sound, {})) == full && framesOf(wav(36, 0xffffffffu, sound, {})) == full,
+          "a WAV whose length was still 0 has the audio that is in it, whole and streamed");
+    check(framesOf(wav(1, 0, {}, {})) == none && framesOf(wav(1, 0, {}, note)) == none &&
+              framesOf(wav(1, 2000, sound, note)) == full,
+          "...an empty one stays empty, and what follows the sound is no sound");
+
+    const auto wide = [&](uint32_t riff, uint32_t length, const std::vector<uint8_t>& audio,
+                          const std::vector<uint8_t>& extra) {
+      std::vector<uint8_t> w;
+      text(w, "RF64"); put32le(w, 0xffffffffu); text(w, "WAVEds64"); put32le(w, 28);
+      for (const uint32_t v : {riff, 0u, length, 0u, length / 2, 0u, 0u}) put32le(w, v);
+      text(w, "fmt "); put32le(w, 16);
+      w.insert(w.end(), {1, 0, 1, 0}); put32le(w, 48000); put32le(w, 96000); w.insert(w.end(), {2, 0, 16, 0});
+      text(w, "data"); put32le(w, 0xffffffffu);
+      w.insert(w.end(), audio.begin(), audio.end());
+      w.insert(w.end(), extra.begin(), extra.end());
+      return w;
+    };
+    check(framesOf(wide(0, 0, sound, {})) == full && framesOf(wide(72 + 14, 0, {}, note)) == none,
+          "...and an RF64 the same, by the length in its ds64");
+
+    const auto aiff = [&](uint32_t form, uint32_t length, uint32_t frames, const std::vector<uint8_t>& audio,
+                          const std::vector<uint8_t>& extra) {
+      std::vector<uint8_t> a;
+      const auto be = [&](uint32_t v) { for (int i = 3; i >= 0; --i) a.push_back((uint8_t) (v >> (8 * i))); };
+      text(a, "FORM"); be(0); text(a, "AIFFCOMM"); be(18);
+      a.insert(a.end(), {0, 1}); be(frames);
+      a.insert(a.end(), {0, 16, 0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0});
+      text(a, "SSND"); be(length); be(0); be(0);
+      a.insert(a.end(), audio.begin(), audio.end());
+      a.insert(a.end(), extra.begin(), extra.end());
+      const uint32_t outer = form == 1 ? (uint32_t) a.size() - 8 : form;
+      for (int i = 0; i < 4; ++i) a[(size_t) (4 + i)] = (uint8_t) (outer >> (24 - 8 * i));
+      return a;
+    };
+    std::vector<uint8_t> remark;
+    text(remark, "ANNO");
+    remark.insert(remark.end(), {0, 0, 7, 0xd0});
+    remark.insert(remark.end(), 2000, (uint8_t) 'x');
+    check(framesOf(aiff(0xffffffffu, 0xffffffffu, 0, sound, {})) == full &&
+              framesOf(aiff(1, 2008, 0, sound, remark)) == full,
+          "an AIFF whose count of frames was still 0 has what its sound chunk holds, streamed too");
+    check(framesOf(aiff(46, 0, 0, sound, {})) == full && framesOf(aiff(46, 8, 0, sound, {})) == full &&
+              framesOf(aiff(0, 0, 0, sound, {})) == full,
+          "...also when that chunk's length was");
+    check(framesOf(aiff(1, 8, 0, {}, remark)) == none && framesOf(aiff(1, 2008, 5000, sound, remark)) == full,
+          "...and the text after the sound is never played");
+  }
 }
 
 /** An export over the last one, which a disk with no room must not cost. */
@@ -46139,6 +46319,7 @@ int main() {
   std::printf("Sonore SDK tests\n\n");
   testSdkVersion();
   testBridgeLocale();
+  testLongDecimalPoint();
   testBridgeParamShape();
   testMeterRecovers();
   testMeterMovement();

@@ -33,12 +33,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -1309,6 +1311,63 @@ static void testApplicationProperties() {
     check(!savedWhileHeld && waited >= 900.0, msg);
     check(file.save() && readText(path).find("name=\"k\" val=\"v\"") != std::string::npos,
           "and succeeds once the other holder lets go");
+  }
+
+  // The same moment, in the user's file, which has no process lock asked for.
+  // Another copy is between reading the file and writing it: a save that did
+  // not wait for it was undone by what that one had read.
+  {
+    const std::string path = u8(gTempRoot / "same-moment.settings");
+    PropertiesFile::Options o;
+    o.millisecondsBeforeSaving = -1;
+    PropertiesFile ours(path, o);
+    ours.setValue("start", 1);
+    check(ours.save(), "a file two copies share");
+    ours.setValue("ours", 1);
+    bool saved = false;
+    std::thread writer;
+    {
+      detail::props::FileLock other(path + ".lock", 0);
+      check(other.isLocked(), "the other copy is saving");
+      writer = std::thread([&] { saved = ours.save(); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      writeText(path, "<PROPERTIES><VALUE name=\"start\" val=\"1\"/><VALUE name=\"theirs\" val=\"1\"/></PROPERTIES>\n");
+    }
+    writer.join();
+    PropertiesFile back(path, o);
+    check(saved && back.getIntValue("ours") == 1 && back.getIntValue("theirs") == 1 && back.getIntValue("start") == 1,
+          "two copies saving at once keep each other's changes, without the option");
+    // Not having the lock is no reason to lose a user's setting.
+    ours.setValue("ours", 2);
+    detail::props::FileLock stuck(path + ".lock", 0);
+    writer = std::thread([&] { saved = ours.save(); });
+    writer.join();
+    check(stuck.isLocked() && saved && PropertiesFile(path, o).getIntValue("ours") == 2,
+          "...and one that cannot have the lock is written all the same");
+  }
+
+  // What is no number: the bottom of a fader is -inf dB, and it came back as
+  // the fallback, which is usually full level.
+  for (const auto format : {PropertiesFile::StorageFormat::storeAsXML, PropertiesFile::StorageFormat::storeAsBinary}) {
+    const std::string path = u8(gTempRoot / "not-finite.settings");
+    PropertiesFile::Options o;
+    o.millisecondsBeforeSaving = -1;
+    o.storageFormat = format;
+    const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+    PropertiesFile file(path, o);
+    file.setValue("fader", -inf);
+    file.setValue("top", inf);
+    file.setValue("nan", nan);
+    file.setValue("other nan", std::copysign(nan, -1.0));
+    file.setValue("word", "info");
+    file.setValue("name", "Nano");
+    check(file.save(), "infinities are saved");
+    PropertiesFile back(path, o);
+    check(back.getDoubleValue("fader", 0.0) == -inf && back.getDoubleValue("top", 0.0) == inf &&
+              std::isnan(back.getDoubleValue("nan", 7.0)) && std::isnan(back.getDoubleValue("other nan", 7.0)),
+          "and read back as what they were, not as the fallback");
+    check(back.getDoubleValue("word", 7.0) == 7.0 && back.getDoubleValue("name", 7.0) == 7.0,
+          "...while a word that begins like one is not one");
   }
 
   // Two copies of an application, one file. Each read it at its start, and

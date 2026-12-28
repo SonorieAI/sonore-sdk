@@ -15,7 +15,10 @@
 #define SONORE_STANDALONE_NO_MAIN 1
 #include "../examples/splitter/plugin.cpp"
 
+#include "temp_path.h"
+
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -34,6 +37,13 @@ void* operator new(std::size_t n) {
   return p;
 }
 void* operator new[](std::size_t n) { return ::operator new(n); }
+// These too, or what std::stable_sort takes with them is the library's, and is
+// given back to the delete below: AddressSanitizer stops there.
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  if (g_armed.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
+  return std::malloc(n ? n : 1);
+}
+void* operator new[](std::size_t n, const std::nothrow_t& t) noexcept { return ::operator new(n, t); }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -383,6 +393,78 @@ int main() {
                   "both at half (%s), a wider one silence past the two (%s)",
                   audible ? "yes" : "no", monoMixes ? "yes" : "no", wideMatches ? "yes" : "no");
     check(audible && monoMixes && wideMatches, text);
+  }
+  // What a page is told of the rate, and where it draws a tone. The device's
+  // rate reached the DSP and not the page, which heard 48 kHz from every one:
+  // a kilohertz was drawn at 500 Hz on a device at 96.
+  for (const double rate : {44100.0, 48000.0, 96000.0, 192000.0}) {
+    std::unique_ptr<App> page(new App);
+    prepare(*page, rate, 256);
+    page->instance.spectrumOut.setActive(true);
+    std::vector<float> tone(256 * 2);
+    double phase = 0.0;
+    for (int block = 0; block < 200; ++block) {
+      for (size_t i = 0; i < 256; ++i, phase += 6.283185307179586 * 1000.0 / rate)
+        tone[2 * i] = tone[2 * i + 1] = 0.5f * (float) std::sin(phase);
+      processBlock(*page, left.data(), right.data(), 256, tone.data(), 2);
+    }
+    const std::string js = sonore::clapwrap::uiTickScript(page->instance);
+    const size_t at = js.find("__spectrum(["), end = at == std::string::npos ? at : js.find(");", at);
+    double told = 0.0, peak = 0.0;
+    if (end != std::string::npos) {
+      told = std::atof(js.c_str() + js.rfind(',', end) + 1);
+      double top = -1.0e9;
+      const char* p = js.c_str() + at + 12;
+      for (int point = 0; p < js.c_str() + end; ++point) {
+        char* next = nullptr;
+        const double db = std::strtod(p, &next);
+        if (next == p) break;
+        if (db > top) {
+          top = db;
+          peak = sonore::SpectrumFeed::pointHz(point);
+        }
+        if (*next != ',') break;
+        p = next + 1;
+      }
+    }
+    char text[200];
+    std::snprintf(text, sizeof(text), "a device at %.0f Hz: the page is told %.0f, and draws 1000 Hz at %.0f",
+                  rate, told, peak);
+    check(told == rate && peak > 950.0 && peak < 1050.0, text);
+  }
+  // The end of a program that has been recording what its plugin plays. The
+  // file is written when the sink is closed, main() owns the sink, and neither
+  // a Mac's Quit nor Windows shutting down comes back to main().
+  {
+    const std::string file = sonoretest::tempPath("sonore-quit.mid");
+    sonore::midiout::FileSink sink(file);
+    sink.startLive();
+    app.midiSink = &sink;
+    std::atomic<bool> stop{false};
+    std::thread device([&] { // which goes on asking until the process is gone
+      while (!stop) {
+        if (sonore::midiout::Sink* to = app.midiSink) to->send(sonore::MidiMessage(0x90, 60, 100), 0.0);
+        processBlock(app, left.data(), right.data(), 256);
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#if defined(_WIN32)
+    // Nothing to save: this test leaves no session behind.
+    sonore::clapwrap::captureStateBlob(&app.instance, app.savedSession);
+    sessionOwner() = &app;
+    appWndProc(nullptr, WM_ENDSESSION, TRUE, 0);
+    sessionOwner() = nullptr;
+    const char* const how = "Windows shutting down: the MIDI file is there, with what was played";
+#else
+    finishMidiOut(app);
+    const char* const how = "the program's end: the MIDI file is there, with what was played";
+#endif
+    sonore::MidiFileData made;
+    check(sonore::readMidiFile(file.c_str(), &made) && !made.tracks.empty() && !made.tracks[0].events.empty(), how);
+    stop = true;
+    device.join();
+    check(app.midiSink == nullptr, "and nothing more is sent to it");
+    std::remove(file.c_str());
   }
   if (failures == 0) std::printf("SONORE STANDALONE RT TEST PASSED\n");
   return failures == 0 ? 0 : 1;

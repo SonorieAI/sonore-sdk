@@ -3839,7 +3839,11 @@ inline URL::DownloadResult URL::downloadToFile(const std::string& targetFile, co
       }
       result.bytesWritten += got;
     }
-    out.flush();
+    // A short download is still in the buffer: this is where a full disk says no.
+    if (!out.flush()) {
+      result.error = "could not write " + temp.getFile() + " (is the disk full?)";
+      return result;
+    }
   }
   if (stream.isError()) {
     result.error = stream.getErrorMessage();

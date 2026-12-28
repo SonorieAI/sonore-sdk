@@ -307,6 +307,30 @@ void testXmlWriting() {
   check(badBack && badBack->getStringAttribute("v") == "ok\xEF\xBF\xBD\xEF\xBF\xBD" "end",
         "invalid UTF-8 is written as U+FFFD and NUL dropped: the output always parses");
 
+  // Good UTF-8 that is no character of XML, and a control character in a
+  // comment, where nothing can be escaped: one of them made the whole
+  // document unreadable, a session's state with it.
+  {
+    bool attribute = true, text = true, comment = true;
+    for (const char* no : {"\xEF\xBF\xBE", "\xEF\xBF\xBF"}) {
+      const std::string held = std::string("a") + no + "b", want = "a\xEF\xBF\xBD" "b";
+      sonore::XmlElement a("s");
+      a.setAttribute("name", held);
+      std::unique_ptr<sonore::XmlElement> read = sonore::XmlDocument::parse(a.toString());
+      attribute = attribute && read && read->getStringAttribute("name") == want;
+      sonore::XmlElement t("s");
+      t.addTextElement(held);
+      read = sonore::XmlDocument::parse(t.toString());
+      text = text && read && read->getAllSubText() == want;
+      sonore::XmlElement c("s");
+      c.addChildElement(sonore::XmlElement::createCommentElement(held + "\x01\t" + std::string(1, '\0')));
+      comment = comment && c.toString().find("<!--" + want + "\xEF\xBF\xBD\t-->") != std::string::npos &&
+                sonore::XmlDocument::parse(c.toString());
+    }
+    check(attribute && text, "U+FFFE and U+FFFF are written as U+FFFD, in an attribute and in text");
+    check(comment, "...and in a comment, where a control character is too");
+  }
+
   // Doubles: shortest exact text, '.' whatever the locale.
   sonore::XmlElement nums("n");
   const double values[] = {0.1, 1.0 / 3.0, -2.5e-300, 6.02214076e23, 123456789.0, -0.0};
@@ -541,6 +565,9 @@ void testXmlChildren() {
   check(sonore::XmlElement::isValidXmlName("a-b.c_d:e") && !sonore::XmlElement::isValidXmlName("1a") &&
             !sonore::XmlElement::isValidXmlName("a b") && !sonore::XmlElement::isValidXmlName(""),
         "isValidXmlName");
+  check(sonore::XmlElement::isValidXmlName("gr\xC3\xB6\xC3\x9F" "e") && !sonore::XmlElement::isValidXmlName("a\xEF\xBF\xBF") &&
+            !sonore::XmlElement::isValidXmlName("a\xC3") && !sonore::XmlElement::isValidXmlName("\xFF"),
+        "...takes other letters, and not what would make the document unreadable");
 }
 
 void testXmlRoundTrips() {

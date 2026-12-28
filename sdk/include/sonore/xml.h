@@ -620,13 +620,17 @@ public:
     return true;
   }
 
-  /** XML's Name production over ASCII, any non-ASCII byte allowed: what a
+  /** XML's Name production over ASCII, any other character allowed: what a
    *  tag or attribute name may be. Names are NOT checked when set -- the
    *  writer writes what it is given -- so this is for checking user input. */
   static bool isValidXmlName(const std::string& name) {
     if (name.empty() || !isNameStart((unsigned char) name[0])) return false;
-    for (unsigned char c : name)
-      if (!isNameChar(c)) return false;
+    for (size_t i = 0; i < name.size();) {
+      const unsigned char c = (unsigned char) name[i];
+      const size_t len = c < 0x80 ? 1 : utf8SequenceLength(name, i);
+      if (len == 0 || !isNameChar(c) || isNoXmlCharacter(name, i)) return false;
+      i += len;
+    }
     return true;
   }
 
@@ -831,19 +835,7 @@ private:
   // "+inf" and "nan" (any case) included, as formatDouble writes them.
   static bool parseWholeNumber(const std::string& text, double& out) {
     if (text.empty()) return false;
-    const std::string lower = asciiLower(text);
-    if (lower == "inf" || lower == "+inf" || lower == "infinity") {
-      out = std::numeric_limits<double>::infinity();
-      return true;
-    }
-    if (lower == "-inf" || lower == "-infinity") {
-      out = -std::numeric_limits<double>::infinity();
-      return true;
-    }
-    if (lower == "nan") {
-      out = std::numeric_limits<double>::quiet_NaN();
-      return true;
-    }
+    if (numtext::parseNotFinite(text, &out)) return true;
     double v = 0.0;
     if (numtext::parse(text.c_str(), text.size(), &v) != text.size()) return false;
     out = v;
@@ -869,8 +861,9 @@ private:
   }
 
   // Appends `text` with what XML requires escaped. Invalid UTF-8 becomes
-  // U+FFFD, so whatever a string held, the output is a document a parser
-  // accepts. NUL has no representation in XML at all and is dropped.
+  // U+FFFD, and so do U+FFFE and U+FFFF, so whatever a string held, the
+  // output is a document a parser accepts. NUL has no representation in XML
+  // at all and is dropped.
   static void appendEscaped(std::string& out, const std::string& text, bool inAttribute) {
     const size_t n = text.size();
     for (size_t i = 0; i < n;) {
@@ -913,10 +906,17 @@ private:
         out += "\xEF\xBF\xBD";
         ++i;
       } else {
-        out.append(text, i, len);
+        if (isNoXmlCharacter(text, i)) out += "\xEF\xBF\xBD";
+        else out.append(text, i, len);
         i += len;
       }
     }
+  }
+
+  // U+FFFE or U+FFFF at `at`: good UTF-8, and no characters of XML. A parser
+  // refuses the document for one, written as a reference too.
+  static bool isNoXmlCharacter(const std::string& s, size_t at) {
+    return s.compare(at, 3, "\xEF\xBF\xBE") == 0 || s.compare(at, 3, "\xEF\xBF\xBF") == 0;
   }
 
   // Length of the valid UTF-8 sequence starting at `at` (2..4), or 0 if the
@@ -961,11 +961,13 @@ private:
     }
     if (!safe.empty() && safe.back() == '-') safe += ' ';
     std::string escaped;
-    // Comments are not entity-decoded, so only the encoding is repaired here.
+    // Comments are not entity-decoded, so what XML does not take has no other
+    // way to be written: it is replaced.
     for (size_t i = 0; i < safe.size();) {
       const unsigned char c = (unsigned char) safe[i];
       if (c < 0x80) {
-        if (c != 0) escaped += (char) c;
+        if (c < 0x20 && c != 0 && c != '\t' && c != '\n' && c != '\r') escaped += "\xEF\xBF\xBD";
+        else if (c != 0) escaped += (char) c;
         ++i;
         continue;
       }
@@ -974,7 +976,8 @@ private:
         escaped += "\xEF\xBF\xBD";
         ++i;
       } else {
-        escaped.append(safe, i, len);
+        if (isNoXmlCharacter(safe, i)) escaped += "\xEF\xBF\xBD";
+        else escaped.append(safe, i, len);
         i += len;
       }
     }

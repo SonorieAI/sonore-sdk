@@ -476,8 +476,9 @@ struct App {
 
   /** Where the plugin's OWN notes go, if anywhere. Null is the normal case
    *  and means the same thing it always did -- a synth has nothing to send
-   *  and an effect that does has nowhere asked for. */
-  midiout::Sink* midiSink = nullptr;
+   *  and an effect that does has nowhere asked for. The audio thread reads
+   *  it once a block; finishMidiOut() takes it away. */
+  std::atomic<midiout::Sink*> midiSink{nullptr};
   /** A performance to play into the plugin, instead of the one note the
    *  offline render invents. What turns an instrument standalone into
    *  something that can render a demo of itself. */
@@ -800,6 +801,10 @@ inline void prepare(App& app, double sampleRate, uint32_t maxBlock, bool offline
   if (app.sampleRate > 0.0 && sampleRate > 0.0 && sampleRate != app.sampleRate)
     app.framesElapsed = (uint64_t) ((double) app.framesElapsed * sampleRate / app.sampleRate + 0.5);
   app.sampleRate = sampleRate;
+  // The page is told this one, and its spectrum is drawn by it. A host's
+  // activate() sets it, and there is none here: it stayed at 48 kHz, and a
+  // 1 kHz tone was drawn at 500 Hz on a device at 96.
+  app.instance.sampleRate = sampleRate;
   app.midiClock.prepare(sampleRate);
   ProcessSpec spec;
   spec.sampleRate = sampleRate;
@@ -2324,7 +2329,10 @@ struct DeviceHub {
       return; // silent, and the picker says so
     }
     index = app.outputDevice;
-    if (index < 0) entry.clear();
+    // Its name with it: the default went back to the remembered device when
+    // that had returned, and a number without a name marks whatever is at
+    // that place once the list has moved.
+    entry = detail::listedDevice(PlatformAudio::listDevices(), index);
     name = system.deviceName();
     open = true;
     followOutputRate();
@@ -2786,6 +2794,19 @@ inline void waitForBlockBoundary(App& app) {
   }
 }
 
+/** [main-thread] End what the plugin's own notes went to: the file of
+ *  --midi-out-file is written, and what a port was playing let go of. Says so
+ *  when something was lost. For a program about to end, by whichever way: a
+ *  Mac's quits without returning to main(), which owns the sink, and Windows
+ *  shutting down does not wait for it. The device may still be running. */
+inline void finishMidiOut(App& app) {
+  midiout::Sink* const sink = app.midiSink.exchange(nullptr);
+  if (!sink) return;
+  waitForBlockBoundary(app); // one that read it before then may still be sending
+  sink->close();
+  if (!sink->error().empty()) std::fprintf(stderr, "[sonore] MIDI output: %s\n", sink->error().c_str());
+}
+
 /** What --play says when its time is up, on the main thread: the output
  *  guard's report if the device callback owes one, and "cleanly" only when
  *  nothing had to be silenced. */
@@ -2847,7 +2868,10 @@ inline LRESULT CALLBACK appWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   // Logging out or shutting down: the program may be gone as soon as this
   // returns, and its window is never closed.
   if (msg == WM_ENDSESSION) {
-    if (wp) saveSession();
+    if (wp) {
+      saveSession();
+      if (App* app = sessionOwner()) finishMidiOut(*app);
+    }
     return 0;
   }
   // The window moved to a monitor with a different scale: Windows says where
@@ -3696,11 +3720,12 @@ inline int runInteractive(App& app, const Options& opt) {
   msg<void>(window, sel_registerName("makeKeyAndOrderFront:"), (id) nullptr);
   msg<void>(nsapp, sel_registerName("activateIgnoringOtherApps:"), (BOOL) YES);
   // Set before `run`, which quitting does not return from.
-  mac::atQuit() = [inst, &hub, &audio] {
+  mac::atQuit() = [&app, inst, &hub, &audio] {
     endSession();
     closeShell(inst, hub);
     inst->webview.destroy();
     audio.stop();
+    finishMidiOut(app);
   };
   msg<void>(nsapp, sel_registerName("run"));
   mac::willTerminate(nullptr, nullptr, nullptr); // stopped some other way: the same end
@@ -3942,6 +3967,7 @@ int main(int argc, char** argv) {
     const uint64_t dropped = app.audioInput.droppedFrames();
     app.audioInput.stop();
     app.inputOpen = false;
+    finishMidiOut(app);
 
     const bool ok = frames > 0;
     std::printf(ok ? "[sonore] wrote %s (%.1fs)\n" : "[sonore] could not write %s\n",
@@ -3988,7 +4014,9 @@ int main(int argc, char** argv) {
         " --input-device N (list them with --inputs), --input song.wav, or hear"
         " the built-in test tone with --test-signal.\n");
   }
-  return runInteractive(app, opt);
+  const int result = runInteractive(app, opt);
+  finishMidiOut(app); // while the sinks above are there
+  return result;
 }
 #endif // !SONORE_STANDALONE_NO_MAIN
 
