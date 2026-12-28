@@ -8197,6 +8197,51 @@ static void testShapingAndFir() {
     check(data[0] == 10.0f, "...and a bypassed stage is skipped, the rest still running");
   }
 
+  // ...and pressed while audio runs it fades: a stage taken out or put back in
+  // one sample is a step of all it does. Back in, the stage starts afresh and
+  // not from the sound it was taken out in.
+  {
+    struct Turned {
+      int resets = 0;
+      void prepare(const sonore::ProcessSpec&) {}
+      void reset() { ++resets; }
+      void process(sonore::AudioBlock<float>& b) { b.multiplyBy(-1.0f); }
+    };
+    struct NoReset { // a chain that is never reset has never needed one
+      void prepare(const sonore::ProcessSpec&) {}
+      void process(sonore::AudioBlock<float>&) {}
+    };
+    sonore::ProcessorChain<Turned, NoReset> chain;
+    sonore::ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maximumBlockSize = 700;
+    spec.numChannels = 2;
+    chain.prepare(spec);
+    std::vector<float> left(700), right(700);
+    float* channels[2] = {left.data(), right.data()};
+    sonore::AudioBlock<float> block(channels, 2, 700);
+    float prev = -1.0f, most = 0.0f;
+    bool settled = true, same = true;
+    for (int b = 0; b < 90; ++b) {
+      if (b == 30) chain.setBypassed(0, true);
+      if (b == 60) chain.setBypassed(0, false);
+      std::fill(left.begin(), left.end(), 1.0f);
+      std::fill(right.begin(), right.end(), 1.0f);
+      chain.processWithBypass(block);
+      for (int i = 0; i < 700; ++i) {
+        most = std::max(most, std::fabs(left[(size_t) i] - prev));
+        prev = left[(size_t) i];
+        same = same && left[(size_t) i] == right[(size_t) i];
+      }
+      if (b == 29 || b == 89) settled = settled && prev == -1.0f;
+      if (b == 59) settled = settled && prev == 1.0f;
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "a stage bypassed while audio runs fades out and in (largest step %.4f of 2), "
+                  "and comes back from its reset() (%d)", (double) most, chain.get<0>().resets);
+    check(most < 0.01f && settled && same && chain.get<0>().resets == 1, line);
+  }
+
   // FIR: the response is what matters, measured by driving real tones through.
   // A short lowpass at a very low cutoff still passes DC. The kernel sums to
   // almost nothing before normalising, and a guard meant for highpass kernels
@@ -43027,6 +43072,45 @@ static void testGainControlsGlide() {
                   "VCA, expander and upward ratios, the upward largest boost and a multiband ratio glide "
                   "(x%.2f x%.2f x%.2f x%.2f x%.2f)", vcaRatio, exRatio, upRatio, upMax, mbRatio);
     check(vcaRatio < 1.5 && exRatio < 1.5 && upRatio < 1.5 && upMax < 1.5 && mbRatio < 1.5, l);
+  }
+
+  // A band's bypass and solo pressed while it plays. Both were read as they
+  // stood on every sample: a band 20 dB down stepped the output by all of it.
+  // Settled, a bypassed band is at unity and the bands a solo mutes are gone.
+  {
+    sonore::ProcessSpec mspec{};
+    mspec.sampleRate = sr;
+    mspec.numChannels = 2;
+    double worst = 0.0;
+    bool settled = true;
+    for (int way = 0; way < 2; ++way) {
+      auto mb = std::make_unique<sonore::MultibandDynamics<3>>();
+      mb->prepare(mspec);
+      sonore::MultibandDynamics<3>::BandSettings band;
+      band.thresholdDb = -30.0f;
+      band.ratio = 4.0f;
+      for (int b = 0; b < 3; ++b) mb->setBand(b, band);
+      double natural = 0.0, after = 0.0;
+      float prev = 0.0f;
+      for (int n = 0; n < 96000; ++n) {
+        // On at a crest of the tone, off half a second later.
+        if (n == 48200 || n == 72200) {
+          sonore::MultibandDynamics<3>::BandSettings pressed = band;
+          (way == 0 ? pressed.bypass : pressed.solo) = n == 48200;
+          mb->setBand(way == 0 ? 0 : 2, pressed); // the tone's own band, or the top one alone
+        }
+        float a = 0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * n / sr), c = a;
+        mb->process(a, c);
+        const double step = std::fabs(a - prev);
+        prev = a;
+        if (n >= 40000 && n < 48200) natural = std::max(natural, step);
+        if (n >= 48200) after = std::max(after, step);
+        if (n == 72100) settled = settled && (way == 0 ? mb->gainChangeDb(0) == 0.0f : std::fabs(a) < 1e-4f);
+      }
+      worst = std::max(worst, way == 0 ? after / (0.5 * 2.0 * kTestPi * 60.0 / sr) : after / natural);
+    }
+    std::snprintf(l, sizeof(l), "a multiband band's bypass and solo fade in and out (largest step x%.2f)", worst);
+    check(worst < 1.5 && settled, l);
   }
 
   // The distortion's drive, turned from clean to 40 dB on a low note: the
