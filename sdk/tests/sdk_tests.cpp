@@ -507,7 +507,7 @@ static void testOscillator() {
     lfo.setRate(2.0f);
     settle("Lfo", [&] { return lfo.next(); });
 
-    static sonore::Wavetable<> table; // 88 KB: never a local
+    static sonore::Wavetable<> table; // 144 KB: never a local
     table.buildAdditive([](int h) { return 1.0f / (float) h; });
     sonore::WavetableOscillator<> wave;
     wave.setTable(&table);
@@ -35318,6 +35318,23 @@ static void testSynthesis() {
       std::snprintf(line, sizeof(line), "a phase of -1e-9 reads the top of the table (%.4f), not past "
                     "its end", (double) justBelow);
       check(std::fabs(justBelow - atZero) < 1e-3f && std::fabs(atZero - 1.0f) < 1e-3f, line);
+    }
+    // The top note, G9, on the default table. Its last level kept two
+    // harmonics, and the second folded to 19 kHz at -6 dB.
+    {
+      static sonore::Wavetable<> whole;
+      whole.buildAdditive([](int h) { return 1.0f / (float) h; });
+      sonore::WavetableOscillator<> top;
+      top.setTable(&whole);
+      top.setSampleRate(44100.0f);
+      top.setFreq(12543.85f);
+      std::vector<float> g9;
+      for (int i = 0; i < 44100; ++i) g9.push_back(top.next());
+      const double folded = 20.0 * std::log10(magnitudeAt(g9, 44100.0 - 2.0 * 12543.85, 44100.0) /
+                                              magnitudeAt(g9, 12543.85, 44100.0) + 1e-12);
+      char line[160];
+      std::snprintf(line, sizeof(line), "the default table folds nothing at the top MIDI note (2nd harmonic %.1f dB)", folded);
+      check(folded < -60.0 && whole.mips() == 11, line);
     }
     sonore::WavetableOscillator<sonore::Wavetable<2048, 10>> osc;
     osc.setTable(&g_saw);

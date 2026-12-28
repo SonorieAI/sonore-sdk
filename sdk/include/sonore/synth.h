@@ -35,6 +35,11 @@
 
 namespace sonore {
 
+namespace dspdetail {
+/** log2 of a power of two: 11 for 2048. */
+constexpr int octaves(size_t size) { return size < 2 ? 0 : 1 + octaves(size / 2); }
+} // namespace dspdetail
+
 // ── Wavetable ────────────────────────────────────────────────────────────────
 
 /**
@@ -51,11 +56,15 @@ namespace sonore {
  * mid-note can sound its top harmonic come and go. Half-octave steps would
  * halve that and double the memory; octaves are the usual compromise.
  *
- * SIZE: Mips x Size floats plus the FFT's tables -- 88 KB at the defaults.
+ * SIZE: Mips x Size floats plus the FFT's tables -- 144 KB at the defaults.
  * Hold one per plugin in static storage (the wasm ABI already does), never
  * one per voice and never on the stack.
+ *
+ * Mips is by default as many as Size has octaves, so the last level is the
+ * fundamental alone and no note folds. Fewer save memory, and a note above
+ * sampleRate x 2^(Mips-1) / Size then folds the last level's top harmonics.
  */
-template <size_t Size = 2048, int Mips = 10>
+template <size_t Size = 2048, int Mips = dspdetail::octaves(Size)>
 class Wavetable {
   static_assert(isPowerOfTwo(Size) && Size >= 64, "Size must be a power of two");
   static_assert(Mips >= 1, "at least one level");
@@ -108,7 +117,9 @@ public:
   bool isBuilt() const { return built_; }
 
   /** Which mip an oscillator at `phaseIncrement` cycles/sample should read:
-   *  the first whose top harmonic stays under Nyquist. */
+   *  the first whose top harmonic stays under Nyquist, or the last there is:
+   *  with fewer Mips than the default that one can still fold (see the
+   *  class). */
   static int mipFor(float phaseIncrement) {
     if (phaseIncrement <= 0.0f) return 0;
     // Highest harmonic kept by mip m is (Size/2)/2^m; alias-free needs
@@ -158,7 +169,8 @@ public:
    *  increment: call setFreq() after it. */
   void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Pitch in Hz, held to 0 .. half the sample rate (NaN reads as 0), and
-   *  the mip that keeps it alias-free. Cheap enough to call every sample. */
+   *  the mip that keeps it alias-free (see Table::mipFor()). Cheap enough to
+   *  call every sample. */
   inline void setFreq(float hz) {
     inc_ = clampf(hz, 0.0f, sr_ * 0.5f) / sr_;
     mip_ = Table::mipFor(inc_);
