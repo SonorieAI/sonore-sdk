@@ -325,7 +325,13 @@ inline void closeLib(LibHandle h) {
 inline const char* clapExtension() { return ".clap"; }
 #else
 using LibHandle = void*;
-inline LibHandle openLib(const char* path) { return dlopen(path, RTLD_LOCAL | RTLD_NOW); }
+inline LibHandle openLib(const char* path) {
+  if (!path) return nullptr;
+  // A name with no folder in it is a system library's to dlopen(), which looks
+  // for it everywhere but here. It is a file in the current folder.
+  const std::string here = std::strchr(path, '/') ? std::string() : std::string("./") + path;
+  return dlopen(here.empty() ? path : here.c_str(), RTLD_LOCAL | RTLD_NOW);
+}
 inline void* libSymbol(LibHandle h, const char* name) { return h ? dlsym(h, name) : nullptr; }
 inline void closeLib(LibHandle h) {
   if (h) dlclose(h);

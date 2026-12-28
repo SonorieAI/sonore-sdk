@@ -55,7 +55,9 @@ static void* symbolOf(LibHandle h, const char* n) { return (void*) GetProcAddres
 #else
 #include <dlfcn.h>
 using LibHandle = void*;
-static LibHandle openLib(const char* p) { return dlopen(p, RTLD_LOCAL | RTLD_NOW); }
+static LibHandle openLib(const char* p) { // a bare name is a file here, not a system library
+  return dlopen((std::strchr(p, '/') ? std::string(p) : std::string("./") + p).c_str(), RTLD_LOCAL | RTLD_NOW);
+}
 static void* symbolOf(LibHandle h, const char* n) { return dlsym(h, n); }
 #endif
 

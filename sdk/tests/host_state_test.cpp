@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
@@ -443,6 +444,15 @@ int main(int argc, char** argv) {
     const auto found = describeFile(argv[i]);
     check(!found.empty(), std::string("finds ") + argv[i]);
     if (found.empty()) continue;
+    // Named from its own folder, as somebody there types it: a name with no
+    // folder in it was looked for among the system's libraries.
+    if (found[0].format == "CLAP") {
+      const std::filesystem::path file = std::filesystem::absolute(argv[i]), was = std::filesystem::current_path();
+      std::filesystem::current_path(file.parent_path());
+      const auto here = describeFile(file.filename().string());
+      check(here.size() == found.size() && loadPlugin(here[0]) != nullptr, "...and by its name alone, in its own folder");
+      std::filesystem::current_path(was);
+    }
     if (found[0].id.find("com.sonorie.test.") == std::string::npos && loadPlugin(found[0])->numPresets() > 0)
       presets(found[0]);
     else
