@@ -1362,7 +1362,7 @@ public:
   ~LockingAsyncUpdater() {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
     impl_->callback = nullptr;
-    impl_->canPost = true;
+    impl_->pending = 0;
   }
 
   /** Ask for the callback. Any number of calls before it runs make one
@@ -1371,9 +1371,9 @@ public:
     uint64_t trigger = 0;
     {
       std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-      if (!impl_->canPost) return;
-      impl_->canPost = false;
+      if (impl_->pending != 0) return;
       trigger = ++impl_->triggers;
+      impl_->pending = trigger;
     }
     (new Update(impl_, trigger))->post(); // refused, it is destroyed: see there
   }
@@ -1382,7 +1382,7 @@ public:
    *  trigger). Waits for one that is running now. */
   void cancelPendingUpdate() noexcept {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    impl_->canPost = true;
+    impl_->pending = 0;
   }
 
   /** Run a pending callback now, on this thread. */
@@ -1392,7 +1392,7 @@ public:
    *  the lock, so it waits while a callback runs. */
   bool isUpdatePending() const noexcept {
     std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-    return !impl_->canPost;
+    return impl_->pending != 0;
   }
 
   ///@{
@@ -1409,16 +1409,16 @@ private:
   struct Impl {
     mutable std::recursive_mutex mutex;
     std::function<void()> callback;
-    /** True when nothing is pending. A message that arrives and finds it
-     *  true was cancelled, and does nothing. */
-    bool canPost = true;
-    /** How many triggers have posted: which message is the newest one's. */
+    /** The trigger that is pending, by its number; 0 when none is. A message
+     *  that arrives and finds 0 was cancelled, and does nothing. Set under
+     *  the lock, and put back to 0 without it by ~Update alone. */
+    std::atomic<uint64_t> pending{0};
+    /** How many triggers there have been. Under the lock. */
     uint64_t triggers = 0;
 
     void fire() {
       std::lock_guard<std::recursive_mutex> lock(mutex);
-      if (canPost) return;
-      canPost = true; // before the call, so the callback can re-trigger
+      if (pending.exchange(0) == 0) return; // 0 before the call, so the callback can re-trigger
       // A copy runs: a callback that deletes its own updater clears
       // `callback`, and destroying a std::function while it is executing
       // destroys the lambda it is in the middle of.
@@ -1430,24 +1430,21 @@ private:
   /** One trigger on its way. Destroyed without having run -- there was no
    *  manager, or it was deleted -- it leaves nothing pending: left as pending,
    *  no later trigger posted, and the updater was dead for good. But only for
-   *  its own trigger, not for one made since it was cancelled. */
+   *  its own trigger, not for one made since. Without the lock: a callback on
+   *  another thread (handleUpdateNowIfNeeded) may hold that and be waiting for
+   *  the message thread, which is what deleteInstance() is about to end. */
   class Update : public MessageManager::MessageBase {
   public:
     Update(std::shared_ptr<Impl> impl, uint64_t trigger) : impl_(std::move(impl)), trigger_(trigger) {}
     ~Update() override {
-      if (ran_) return;
-      std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-      if (impl_->triggers == trigger_) impl_->canPost = true;
+      uint64_t mine = trigger_;
+      impl_->pending.compare_exchange_strong(mine, 0);
     }
-    void messageCallback() override {
-      ran_ = true;
-      impl_->fire();
-    }
+    void messageCallback() override { impl_->fire(); }
 
   private:
     std::shared_ptr<Impl> impl_;
     uint64_t trigger_;
-    bool ran_ = false;
   };
 
   // Shared with the messages in flight, so one arriving after the updater

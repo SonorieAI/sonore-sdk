@@ -929,6 +929,30 @@ static void testLockingAsyncUpdater() {
     check(calls.load() == 2, "and runs");
   }
 
+  // The manager deleted while a worker runs the callback, and that waits for
+  // the message thread: the worker is let go, and deleting does not wait for
+  // it. Another thread is the message thread here, so that it can be left.
+  {
+    MessageManager::deleteInstance();
+    std::atomic<bool> over{false}, asked{true};
+    std::thread closing([&]() {
+      MessageManager* own = MessageManager::getInstance();
+      LockingAsyncUpdater updater([&]() { asked = MessageManager::callFunctionOnMessageThread([]() {}); });
+      updater.triggerAsyncUpdate();
+      std::thread worker([&]() { updater.handleUpdateNowIfNeeded(); });
+      while (own->numPendingMessages() < 2) std::this_thread::yield();
+      MessageManager::deleteInstance();
+      worker.join();
+      over = true;
+    });
+    const auto start = Clock::now();
+    while (!over && msSince(start) < 10000.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(over && !asked, "deleting the manager lets go of a callback that waits for the message thread");
+    if (!over) std::_Exit(1); // both threads stand still for good
+    closing.join();
+    mm = MessageManager::getInstance();
+  }
+
   // A callback may re-trigger itself.
   {
     int calls = 0;
