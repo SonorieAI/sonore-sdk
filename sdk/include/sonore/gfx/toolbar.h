@@ -336,11 +336,13 @@ public:
     repaint();
   }
   bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled()) return false;
     if (!key.is(KeyPress::Return) && !key.is(KeyPress::Down) && key.character != ' ') return false;
     if (onOpen) onOpen(true);
     return true;
   }
-  AccessibleInfo accessibleInfo() const override { return baseInfo(AccessibleRole::Button); }
+  AccessibleInfo accessibleInfo() const override { return buttonInfo(); }
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
 private:
   bool pressed_ = false;
@@ -480,11 +482,14 @@ public:
   }
 
   AccessibleInfo accessibleInfo() const override {
-    AccessibleInfo info = baseInfo(toggleable_ ? AccessibleRole::ToggleButton : AccessibleRole::Button);
+    AccessibleInfo info = buttonInfo(toggleable_, toggled_);
     if (info.name.empty()) info.name = textLabel();
-    if (toggleable_) info.value = toggled_ ? "on" : "off";
+    // While the toolbar is being edited it does what keyPressed does: nothing.
+    if (editingMode() != EditingMode::normalMode) info.actions &= ~accessibleActionBit(AccessibleAction::Press);
     return info;
   }
+
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
   /** The constructor's `iconSvg` parsed to something drawable. */
   bool hasIcon() const { return !icon_.isEmpty(); }

@@ -340,6 +340,31 @@ void testColourSelector() {
   press(router, KeyPress::Return);
   check(sel.currentColour() == Colour(255, 0, 0, 0x80), "eight typed digits set the alpha too");
 
+  // The keyboard in the field and nothing typed: the wheel over a slider, or
+  // the plugin, moves the colour, and the field gave the old one back as it
+  // lost the keyboard.
+  {
+    sel.setCurrentColour(Colour(100, 50, 50), false);
+    click(router, centreOf(sel.hexEditor()));
+    router.mouseWheel(centreOf(sel.channelSlider(1)), 1.0f);
+    const Colour wheeled = sel.currentColour();
+    check(router.focused() == &sel.hexEditor() && wheeled.g > 50 && sel.hexEditor().getText() == sel.hexString(),
+          "an untouched field with the keyboard follows the colour");
+    changes = 0;
+    router.setFocus(nullptr);
+    check(sel.currentColour() == wheeled && changes == 0, "and changes nothing as it loses it");
+    router.setFocus(&sel.hexEditor());
+    sel.setCurrentColour(Colour(1, 2, 3), false);
+    press(router, KeyPress::Return);
+    check(sel.currentColour() == Colour(1, 2, 3) && changes == 0, "nor on Return after the plugin set a colour");
+    type(router, 'a', true);
+    typeText(router, "ff0010");
+    sel.setCurrentColour(Colour(4, 5, 6), false);
+    check(sel.hexEditor().getText() == "ff0010", "what is being typed is left alone");
+    router.setFocus(nullptr);
+    check(sel.currentColour() == Colour(255, 0, 16) && changes == 1, "and set as the field loses the keyboard");
+  }
+
   // Black keeps the hue it was reached from.
   sel.setHSV(0.6f, 1.0f, 1.0f, false);
   sel.setCurrentColour(Colour(0, 0, 0));
@@ -697,6 +722,67 @@ void testMenuBar() {
     check(!model.chosen.empty() && model.chosen.back() == std::make_pair(21, 2), "letting go over Zoom chooses it");
   }
 
+  // A menu with more items than there is room for under the bar lies over the
+  // bar, an item under the pointer. A click on the name chose it.
+  {
+    struct Long : MenuBarModel {
+      std::vector<int> chosen;
+      std::vector<std::string> getMenuBarNames() override { return {"Presets", "File"}; }
+      PopupMenu getMenuForIndex(int index, const std::string&) override {
+        PopupMenu m;
+        for (int i = 0; i < (index == 0 ? 40 : 3); ++i) m.addItem(100 + i, "Preset " + std::to_string(i));
+        return m;
+      }
+      void menuItemSelected(int id, int) override { chosen.push_back(id); }
+    } presets;
+    Widget small;
+    small.setFont(g_font);
+    small.setBounds({0.0f, 0.0f, 500.0f, 300.0f});
+    MenuBarComponent over(&presets);
+    small.addChild(&over);
+    over.setBounds({0.0f, 0.0f, 500.0f, MenuBarComponent::kDefaultHeight});
+    MouseRouter r(small);
+    PopupMenuOverlay& list = over.menuOverlay();
+    const Point name = centreOf(over, over.itemBounds(0));
+    r.mouseMove(name);
+    r.mouseDown(name);
+    check(list.isOpen() && list.menuBounds().contains(name), "a menu longer than the editor opens over the bar");
+    r.mouseMove({name.x + 1.0f, name.y + 2.0f});
+    check(list.highlighted() == -1, "a hand that is not quite still lights nothing");
+    r.mouseUp({name.x + 1.0f, name.y + 2.0f});
+    check(list.isOpen() && presets.chosen.empty(), "and the click only opens it");
+    click(r, list.itemBounds(3).centre());
+    check(!list.isOpen() && presets.chosen == std::vector<int>({103}), "a click in it then chooses");
+    presets.chosen.clear();
+    r.mouseMove(name);
+    r.mouseDown(name);
+    r.mouseMove(list.itemBounds(5).centre());
+    const Point back = list.itemBounds(0).centre();
+    r.mouseMove(back);
+    check(list.highlighted() == 0, "a press that moved away is a drag, even back where it began");
+    r.mouseUp(back);
+    check(presets.chosen == std::vector<int>({100}), "and chooses where it is let go");
+
+    // The same menu reached from the one beside it.
+    const Point file = centreOf(over, over.itemBounds(1));
+    presets.chosen.clear();
+    r.mouseMove(file);
+    r.mouseDown(file);
+    r.mouseMove({name.x + 6.0f, name.y});
+    r.mouseMove({name.x - 6.0f, name.y});
+    check(over.openMenuIndex() == 0 && list.highlighted() == -1, "a press slid along the bar opens the long menu");
+    r.mouseUp({name.x - 6.0f, name.y});
+    check(list.isOpen() && presets.chosen.empty(), "and let go on its name leaves it open");
+    press(r, KeyPress::Escape);
+    click(r, file);
+    r.mouseDown(name);
+    r.mouseMove({name.x + 1.0f, name.y});
+    r.mouseUp({name.x + 1.0f, name.y});
+    check(over.openMenuIndex() == 0 && presets.chosen.empty(), "so does a click on its name with the other one open");
+    click(r, list.itemBounds(3).centre());
+    check(presets.chosen == std::vector<int>({103}), "and the next click chooses");
+  }
+
   // The keyboard: F10, walk, open, walk inside, back out.
   router.setFocus(&field);
   model.activations.clear();
@@ -983,6 +1069,163 @@ void testSidePanel() {
   side.tick(62.0);
   check(router.focused() == nullptr && !side.isVisible(),
         "closed after that control was deleted, the keys go to nobody");
+}
+
+/** What covers the editor goes on covering it when the host resizes it. The
+ *  part a resize uncovered took clicks behind the question. */
+void testResizedUnder() {
+  std::printf("An editor resized under what covers it\n");
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+  Button behind("Behind");
+  int reached = 0;
+  behind.onClick = [&]() { ++reached; };
+  root.addChild(&behind);
+  behind.setBounds({600.0f, 400.0f, 80.0f, 30.0f});
+  MouseRouter router(root);
+  const auto resize = [&](float w, float h) { root.setBounds({0.0f, 0.0f, w, h}); };
+  const auto covers = [&](const Component& c) {
+    return c.bounds().w == root.bounds().w && c.bounds().h == root.bounds().h;
+  };
+
+  {
+    AlertOverlay alert;
+    root.addChild(&alert);
+    int answer = -1;
+    alert.show("Delete?", "Really?", {"Delete", "Cancel"}, [&](int i) { answer = i; });
+    resize(800.0f, 600.0f);
+    click(router, centreOf(behind));
+    check(covers(alert) && reached == 0 && alert.isShowing(), "a question covers an editor made larger");
+    resize(200.0f, 130.0f);
+    Component* const cancel = alert.children().back();
+    check(cancel->bounds().right() <= 200.0f && cancel->bounds().bottom() <= 130.0f, "and keeps its answers inside a smaller one");
+    click(router, centreOf(*cancel));
+    check(answer == 1, "where they can be clicked");
+    resize(500.0f, 400.0f);
+    check(!covers(alert), "one that is away is left alone");
+    alert.show("Again?", "", {"OK"}, nullptr);
+    alert.setBounds({10.0f, 10.0f, 200.0f, 100.0f});
+    resize(400.0f, 300.0f);
+    check(alert.bounds().x == 10.0f && alert.bounds().w == 200.0f, "and one its owner put somewhere stays there");
+  }
+  {
+    TestMenus model;
+    MenuBarComponent bar(&model);
+    root.addChild(&bar);
+    bar.setBounds({0.0f, 0.0f, 400.0f, MenuBarComponent::kDefaultHeight});
+    click(router, centreOf(bar, bar.itemBounds(0)));
+    resize(800.0f, 600.0f);
+    check(!bar.isMenuOpen() && model.chosen.empty() && bar.highlightedIndex() == -1,
+          "an open menu closes, choosing nothing");
+    click(router, centreOf(behind));
+    check(reached == 1, "and the editor is live again");
+  }
+  {
+    SidePanel side("Settings", 200.0f, false);
+    root.addChild(&side);
+    side.showOrHide(true, 1.0);
+    side.tick(1.05);
+    resize(400.0f, 300.0f);
+    check(covers(side) && side.panelBounds().x == 200.0f && side.panelBounds().h == 300.0f && !side.isAnimating(),
+          "a drawer sliding in is at the new edge");
+    side.tick(2.0);
+    resize(800.0f, 600.0f);
+    check(covers(side) && side.panelBounds().x == 600.0f && side.isPanelShowing(), "and an open one follows it");
+    side.showOrHide(false, 3.0);
+    side.tick(3.05);
+    resize(400.0f, 300.0f);
+    check(!side.isVisible(), "one sliding out is gone");
+  }
+
+  // Children hear of it after their parent laid itself out, not for a move,
+  // and one that leaves while hearing it does not cost another its turn.
+  struct Child : Component {
+    int heard = 0;
+    bool leaves = false;
+    void parentSizeChanged() override {
+      ++heard;
+      if (leaves) parent()->removeChild(this);
+    }
+  } children[3];
+  children[1].leaves = true;
+  Component panel;
+  for (Child& c : children) panel.addChild(&c);
+  panel.setBounds({0.0f, 0.0f, 10.0f, 10.0f});
+  panel.setBounds({5.0f, 5.0f, 10.0f, 10.0f});
+  check(children[0].heard == 1 && children[1].heard == 1 && children[2].heard == 1 && panel.numChildren() == 2,
+        "each child hears once that its parent's size changed");
+}
+
+/** A screen reader presses what a click presses, and hears an on or off. */
+void testReaderPresses() {
+  std::printf("Buttons, for a reader\n");
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 600.0f, 300.0f});
+  int clicks = 0;
+  const auto count = [&]() { ++clicks; };
+  const auto pressable = [&](Widget& w, const char* what) {
+    clicks = 0;
+    const AccessibleInfo info = w.accessibleInfo();
+    const bool pressed = info.offers(AccessibleAction::Press) && w.performAccessibleAction(AccessibleAction::Press);
+    const int once = clicks;
+    w.setEnabled(false);
+    const bool refused = !w.accessibleInfo().offers(AccessibleAction::Press) &&
+                         !w.performAccessibleAction(AccessibleAction::Press) && clicks == once;
+    w.setEnabled(true);
+    check(pressed && once == 1 && refused, (std::string(what) + ": Press is a click, unless disabled").c_str());
+  };
+  IconButton icon;
+  icon.onClick = count;
+  pressable(icon, "an icon button");
+  icon.setToggleable(true);
+  check(icon.accessibleInfo().toggle == AccessibleToggle::Off &&
+            icon.performAccessibleAction(AccessibleAction::Press) && icon.isToggled() &&
+            icon.accessibleInfo().toggle == AccessibleToggle::On && icon.accessibleInfo().value == "on",
+        "and a toggleable one is a toggle, off and then on");
+  int menus = 0;
+  icon.onContextMenu = [&](const MouseEvent&) { ++menus; };
+  check(icon.performAccessibleAction(AccessibleAction::ShowMenu) && menus == 1, "its menu can still be asked for");
+  HyperlinkButton link;
+  link.onFollow = [&](const std::string&) { ++clicks; };
+  pressable(link, "a link");
+  ToolbarButton tool(1, "Open");
+  tool.onClick = count;
+  pressable(tool, "a toolbar button");
+  tool.setToggleable(true);
+  check(tool.accessibleInfo().toggle == AccessibleToggle::Off, "which says so when it is a toggle");
+  tool.setEditingMode(ToolbarItemComponent::EditingMode::editableOnToolbar);
+  check(!tool.accessibleInfo().offers(AccessibleAction::Press) && !tool.performAccessibleAction(AccessibleAction::Press),
+        "and is not pressed while its toolbar is being arranged");
+  sonore::gfx::detail::ToolbarOverflowButton more;
+  more.onOpen = [&](bool) { ++clicks; };
+  pressable(more, "a toolbar's overflow button");
+  sonore::gfx::detail::CloseButton close;
+  close.onClick = count;
+  pressable(close, "a close button");
+  sonore::gfx::detail::RecentFilesButton recent;
+  recent.onOpen = [&](bool) { ++clicks; };
+  pressable(recent, "a recent files button");
+
+  // What tells a link from the words around it.
+  if (g_font.typeface()) {
+    link.setText("Read the manual");
+    link.setBounds({0.0f, 0.0f, 200.0f, 30.0f});
+    root.addChild(&link);
+    const auto count2 = [&](Colour c) {
+      const Bitmap bmp = render(root);
+      int n = 0;
+      for (int y = 0; y < 30; ++y)
+        for (int x = 0; x < 200; ++x) n += sameColour(pixel(bmp, {(float) x, (float) y}), c, 12) ? 1 : 0;
+      return n;
+    };
+    const LookAndFeel& lf = link.lookAndFeel();
+    check(count2(lf.accent()) > 10 && count2(lf.text()) == 0, "a link is drawn in the accent colour before it is pointed at");
+    link.setEnabled(false);
+    check(count2(lf.accent()) == 0, "and dimmed when disabled");
+    root.removeChild(&link);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1404,6 +1647,41 @@ void testFileComponents() {
     click(router, name.recentFilesMenu().itemBounds(1).centre());
     check(name.currentFile() == "a.wav" && name.recentlyUsedFilenames()[0] == "a.wav", "choosing one sets it and moves it up");
   }
+  // Saving, through the dialog: the extension the user left off is part of
+  // the name that is asked about. The question was about "kick", and the
+  // answer was an existing kick.wav.
+  {
+    FilenameComponent out("Export to", "", true, false, true, "*.wav", "wav");
+    root.addChild(&out);
+    out.setBounds({0.0f, 40.0f, 400.0f, 26.0f});
+    out.setDefaultBrowseTarget(drums);
+    out.browse();
+    FileChooserDialogBox* d = out.browserDialog();
+    typeText(router, "kick");
+    press(router, KeyPress::Return);
+    check(d->isAskingAQuestion() && out.currentFile().empty(), "saving as kick asks before kick.wav is replaced");
+    press(router, KeyPress::Return);
+    check(!d->isShowing() && out.currentFile() == joinPath(drums, "kick.wav"), "and Replace answers with kick.wav");
+    out.setCurrentFile("", false, false);
+    out.browse();
+    typeText(router, "KICK.WAV2");
+    press(router, KeyPress::Return);
+    check(!d->isShowing() && out.currentFile() == joinPath(drums, "KICK.WAV2.wav"), "a new name gets it without a question");
+    out.setCurrentFile("", false, false);
+    out.setDefaultBrowseTarget(base);
+    out.browse();
+    typeText(router, "Drums");
+    press(router, KeyPress::Return);
+    check(d->isShowing() && d->currentDirectory() == drums, "the name of a folder is still that folder");
+    fs::create_directories(fs::path(drums) / "takes.wav", ec);
+    typeText(router, "takes");
+    press(router, KeyPress::Return);
+    check(d->isShowing() && out.currentFile().empty(), "and a folder with the extension is not a file to save");
+    d->dismiss();
+    fs::remove(fs::path(drums) / "takes.wav", ec);
+    root.removeChild(&out);
+  }
+
   // Browse, through the dialog.
   name.setCurrentFile(joinPath(drums, "kick.wav"), false);
   click(router, centreOf(name.browseButton()));
@@ -2046,6 +2324,15 @@ void testTextFields() {
   testTyping<TextEditor>("TextEditor");
   testTyping<TextArea>("TextArea");
 
+  {
+    TextEditor line;
+    line.replaceInputRange(0, 0, {'a', '\r', '\n', 'b', '\r', 'c', '\n', '\n', 'd'});
+    check(line.getText() == "a b c  d", "one line: each break is a space, CR LF being one");
+    line.setAllowedCharacters("ab");
+    line.setAccessibleText("a\r\nb");
+    check(line.getText() == "ab", "and none where a space is not allowed");
+  }
+
   std::printf("TextArea: selecting by words and paragraphs\n");
   TextArea notes;
   notes.setFont(g_font);
@@ -2194,6 +2481,8 @@ int main() {
   testToolbar();
   testMenuBar();
   testSidePanel();
+  testResizedUnder();
+  testReaderPresses();
   testMultiDocument();
   testKeyMappingEditor();
   testFileComponents();

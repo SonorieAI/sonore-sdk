@@ -374,6 +374,38 @@ static void testValueTreeState() {
   check(!slider.onValueChange && !button.onToggle && !combo.onChange,
         "destroyed attachments leave the widgets inert, not dangling");
 
+  // One widget moved from parameter to parameter, as a knob for the selected
+  // band is: the new attachment is made before the old one goes. The old one
+  // took the new one's wiring out on its way.
+  {
+    using State = AudioProcessorValueTreeState;
+    gfx::Slider knob;
+    gfx::Button toggle;
+    gfx::ComboBox list;
+    std::unique_ptr<State::SliderAttachment> sa(new State::SliderAttachment(apvts, "voices", knob));
+    check((bool) knob.nextStep && knob.accessibleName() == "Voices", "a knob on a stepped parameter moves by its steps");
+    sa.reset(new State::SliderAttachment(apvts, "res", knob));
+    check((bool) knob.onValueChange && (bool) knob.onDragStart && (bool) knob.onDragEnd && !knob.nextStep,
+          "moved to a continuous one in one line, it is wired to that one alone");
+    check(knob.accessibleName() == "Resonance", "and a reader hears the new parameter's name");
+    knob.setValue(0.75f);
+    check(approx(apvts.getRawParameterValue("res")->load(), 0.75), "and turning it sets the new parameter");
+    std::unique_ptr<State::ButtonAttachment> ba(new State::ButtonAttachment(apvts, "bypass", toggle));
+    ba.reset(new State::ButtonAttachment(apvts, "bypass", toggle));
+    toggle.setToggled(!toggle.isToggled());
+    check((bool) toggle.onToggle && bypassParam->getValue() == (toggle.isToggled() ? 1.0f : 0.0f),
+          "a button given a new attachment still sets its parameter");
+    bypassParam->setValueNotifyingHost(0.0f);
+    std::unique_ptr<State::ComboBoxAttachment> ca(new State::ComboBoxAttachment(apvts, "mode", list));
+    ca = std::make_unique<State::ComboBoxAttachment>(apvts, "mode", list);
+    list.setSelectedIndex(1);
+    check((bool) list.onChange && mode->getIndex() == 1, "and so does a combo box");
+    sa.reset(new State::SliderAttachment(apvts, "voices", knob));
+    sa.reset();
+    check(!knob.nextStep && !knob.onValueChange, "with no attachment left, nothing of the last one stays");
+    *mode = 2;
+  }
+
   // An attachment destroyed mid-drag -- the editor closed with the button
   // down. The release reaches nobody; the gesture used to stay open for good,
   // at the host and in the APVTS, and every later edit was folded into it:

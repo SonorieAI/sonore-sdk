@@ -143,6 +143,58 @@ inline void unbindFromParameter(Widget& control) {
   control.setHostMenu(nullptr);
   control.setMark(Colour::fromARGB(0));
 }
+
+/**
+ * An attachment's hold on its control.
+ *
+ * A control may be given its next attachment while the last one still exists:
+ * attachment.reset(new SliderAttachment(...)) constructs before it destroys.
+ * So an attachment that goes takes its callbacks out of the control only while
+ * they are its own, and the control says whose they are. A control that has
+ * gone first is nobody's, and is not touched.
+ */
+class ControlBinding {
+public:
+  /** `steps`: the attachment gives a slider its nextStep. */
+  ControlBinding(Widget& control, const EditorHost& host, int index, bool steps = false)
+      : steps_(steps), tookSteps_(control.binding_ && *control.binding_) {
+    // The last attachment's menu and mark, which this host may not replace.
+    if (control.binding_) unbindFromParameter(control);
+    control.binding_ = std::make_shared<const bool>(steps);
+    mine_ = control.binding_;
+    bindToParameter(control, host, index);
+  }
+  /** A copied attachment is not the one the control calls. */
+  ControlBinding(const ControlBinding&) {}
+  ControlBinding& operator=(const ControlBinding&) = delete;
+
+  /** Whether this attachment gives the slider its nextStep. One that does not
+   *  leaves it alone: it is the plugin's own. */
+  bool givesSteps() const { return steps_; }
+  /** Whether it took the slider over from an attachment that gave it one. */
+  bool tookSteps() const { return tookSteps_; }
+
+  /** Name the control for a reader, unless the plugin did. */
+  void giveName(Widget& control, const char* label) const {
+    const std::string& name = control.accessibleName();
+    if (!name.empty() && name != control.nameFromBinding_) return;
+    control.nameFromBinding_ = label ? label : "";
+    control.setAccessibleName(control.nameFromBinding_);
+  }
+
+  /** True once, and only while the control is still wired to this attachment,
+   *  which then takes its callbacks out. */
+  bool release(Widget& control) {
+    if (mine_.expired()) return false;
+    control.binding_.reset();
+    unbindFromParameter(control);
+    return true;
+  }
+
+private:
+  std::weak_ptr<const bool> mine_;
+  bool steps_ = false, tookSteps_ = false;
+};
 } // namespace detail
 
 /**
@@ -159,21 +211,23 @@ public:
    * [main-thread] Bind `slider` to parameter `index`, described by `info`.
    *
    * Gives the slider the parameter's default, and its label for a screen
-   * reader unless it has a name already; disables it for a read-only
+   * reader unless the plugin gave it a name; disables it for a read-only
    * parameter, takes over its onDragStart, onDragEnd and onValueChange, and
    * syncs it to the host's value. `slider` and `info` are kept by reference and
-   * must outlive this; `host` is copied.
+   * must outlive this; `host` is copied. A slider that already has an attachment
+   * is this one's from here on.
    */
   SliderAttachment(Slider& slider, const ParamInfo& info, int index, EditorHost host)
-      : slider_(slider), info_(info), index_(index), host_(std::move(host)) {
-    detail::bindToParameter(slider_, host_, index_);
+      : slider_(slider), info_(info), index_(index), host_(std::move(host)),
+        binding_(slider_, host_, index_, info.stepCount > 1) {
     slider_.setDefaultValue((float) toNormalisedValue(info_, info_.defaultValue));
-    if (slider_.accessibleName().empty()) slider_.setAccessibleName(info_.label);
+    binding_.giveName(slider_, info_.label);
 
     // A read-only parameter is SHOWN here and never set: the slider is
     // disabled, and nothing below reaches the host for it (see uiMayWrite).
     slider_.setEnabled(!info_.readOnly);
-    if (info_.stepCount > 1)
+    if (binding_.tookSteps()) slider_.nextStep = nullptr; // the last parameter's
+    if (binding_.givesSteps())
       slider_.nextStep = [this](float value, bool up) {
         const int at = stepIndexOf(info_, (float) toPlainValue(info_, value));
         return (float) toNormalisedValue(info_, stepValueOf(info_, up ? at + 1 : at - 1));
@@ -183,6 +237,9 @@ public:
       if (!info_.readOnly && host_.beginGesture) host_.beginGesture(index_);
     };
     slider_.onDragEnd = [this]() {
+      // Not of a drag that began on the last parameter: that one ended with
+      // its attachment, and the host was told of no beginning for this one.
+      if (!open_) return;
       open_ = false;
       if (!info_.readOnly && host_.endGesture) host_.endGesture(index_);
     };
@@ -195,9 +252,17 @@ public:
     sync();
   }
 
-  /** An editor closed in the middle of a drag. A host that is never told the
-   *  drag is over keeps the parameter latched and plays none of its automation. */
+  /** Unhooks the slider, unless another attachment has taken it over, and ends
+   *  a drag still in progress: an editor closed in the middle of one. A host
+   *  that is never told the drag is over keeps the parameter latched and plays
+   *  none of its automation. */
   ~SliderAttachment() {
+    if (binding_.release(slider_)) {
+      if (binding_.givesSteps()) slider_.nextStep = nullptr;
+      slider_.onValueChange = nullptr;
+      slider_.onDragStart = nullptr;
+      slider_.onDragEnd = nullptr;
+    }
     if (open_ && host_.endGesture) host_.endGesture(index_);
   }
   SliderAttachment(const SliderAttachment&) = delete; // the slider calls this one
@@ -268,6 +333,7 @@ private:
   bool open_ = false;
   int index_;
   EditorHost host_;
+  detail::ControlBinding binding_;
 };
 
 /**
@@ -290,8 +356,8 @@ public:
    *  a read-only parameter, synced now. Each press is one complete edit to the
    *  minimum or the maximum. `button` and `info` must outlive this. */
   ButtonAttachment(Button& button, const ParamInfo& info, int index, EditorHost host)
-      : button_(button), info_(info), index_(index), host_(std::move(host)) {
-    detail::bindToParameter(button_, host_, index_);
+      : button_(button), info_(info), index_(index), host_(std::move(host)),
+        binding_(button_, host_, index_) {
     button_.setToggleable(true);
     button_.setAccessibleName(info_.label);
     button_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
@@ -309,6 +375,11 @@ public:
       updateLabel();
     };
     sync();
+  }
+
+  /** Unhooks the button, unless another attachment has taken it over. */
+  ~ButtonAttachment() {
+    if (binding_.release(button_)) button_.onToggle = nullptr;
   }
 
   /** Pull the host's value -- on at or above the middle of the range -- without
@@ -341,6 +412,7 @@ private:
   const ParamInfo& info_;
   int index_;
   EditorHost host_;
+  detail::ControlBinding binding_;
 };
 
 /** The same, for a stepped parameter drawn as a list of named choices. */
@@ -348,12 +420,12 @@ class ComboAttachment {
 public:
   /** [main-thread] Bind `box` to the stepped parameter `index`: its items become
    *  the value names (the step's value, as the host shows it, where there is no
-   *  name), a screen reader is given the parameter's label unless the box has a
-   *  name already, it is disabled for a read-only parameter and synced now. Each choice is one complete
+   *  name), a screen reader is given the parameter's label unless the plugin
+   *  gave the box a name, it is disabled for a read-only parameter and synced now. Each choice is one complete
    *  edit. `box` and `info` must outlive this. */
   ComboAttachment(ComboBox& box, const ParamInfo& info, int index, EditorHost host)
-      : box_(box), info_(info), index_(index), host_(std::move(host)) {
-    detail::bindToParameter(box_, host_, index_);
+      : box_(box), info_(info), index_(index), host_(std::move(host)),
+        binding_(box_, host_, index_) {
     std::vector<std::string> items;
     for (int i = 0; i < info_.stepCount; ++i) {
       // valueNames is a BARE POINTER with its own count, and bounds-checking
@@ -368,7 +440,7 @@ public:
         items.push_back(text);
       }
     }
-    if (box_.accessibleName().empty()) box_.setAccessibleName(info_.label);
+    binding_.giveName(box_, info_.label);
     box_.setItems(std::move(items));
     box_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
     box_.onChange = [this](int selected) {
@@ -388,6 +460,11 @@ public:
     sync();
   }
 
+  /** Unhooks the box, unless another attachment has taken it over. */
+  ~ComboAttachment() {
+    if (binding_.release(box_)) box_.onChange = nullptr;
+  }
+
   /** Select the step the host's value is on, without calling onChange. Does
    *  nothing for a parameter with no steps. Called on the UI tick. */
   void sync() {
@@ -401,6 +478,7 @@ private:
   const ParamInfo& info_;
   int index_;
   EditorHost host_;
+  detail::ControlBinding binding_;
 };
 
 /**

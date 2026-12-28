@@ -3920,6 +3920,21 @@ private:
     return ((float) (std::max)(digits, 3) + 1.5f) * charWidth();
   }
 
+  /** The widest line as it is drawn, in columns: more than its characters
+   *  where it has tabs or wide ones. Measured again after an edit, the first
+   *  time somebody asks. */
+  int widestLine() const {
+    if (widestVersion_ == document_.getVersion() && widestTab_ == tabSize_) return widest_;
+    widestVersion_ = document_.getVersion();
+    widestTab_ = tabSize_;
+    widest_ = 0;
+    const int most = (std::max)(tabSize_, 2); // no character takes more
+    for (int i = 0; i < document_.getNumLines(); ++i)
+      if ((long long) document_.getLineLength(i) * most > widest_)
+        widest_ = (std::max)(widest_, indexToColumn(i, INT_MAX));
+    return widest_;
+  }
+
   /** Where the gutter, the text and the bars go -- the bars decided
    *  together, as Viewport decides them, since each takes room from the
    *  other. */
@@ -3931,7 +3946,7 @@ private:
     const float gutter = showLineNumbers_ ? gutterWidth() : 0.0f;
     const int caretColumn = indexToColumn(caret_.getLineNumber(), caret_.getIndexInLine());
     gm.contentH = (float) document_.getNumLines() * lh;
-    gm.contentW = (float) ((std::max)(document_.getMaximumLineLength(), caretColumn) + 2) * cw + kTextPadding;
+    gm.contentW = (float) ((std::max)(widestLine(), caretColumn) + 2) * cw + kTextPadding;
     const float availW = (std::max)(0.0f, area.w - gutter), availH = area.h;
     bool v = gm.contentH > availH;
     const bool h = gm.contentW > availW - (v ? t : 0.0f);
@@ -4111,6 +4126,8 @@ private:
   ScrollBar horizontal_{false};
   float scrollX_ = 0.0f, scrollY_ = 0.0f;
   int tabSize_ = 4;
+  mutable int widest_ = 0, widestTab_ = 0; // widestTab_ 0: not measured yet
+  mutable uint64_t widestVersion_ = 0;
   bool spacesForTabs_ = true;
   bool showLineNumbers_ = true;
   bool readOnly_ = false;

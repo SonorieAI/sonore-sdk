@@ -20444,6 +20444,70 @@ static void testGfxParameterBinding() {
           ("...and the next one: " + said.accessibleInfo().value).c_str());
     check(mine.accessibleInfo().name == "Brightness", "a name the plugin gave it stays");
   }
+
+  // A control outlives its attachment, or is given another. The step function
+  // of the first parameter stayed in the slider, and the next arrow key called
+  // into the freed attachment.
+  {
+    Slider moved(Slider::Style::Rotary);
+    Button toggle;
+    ComboBox list;
+    EditorHost offers = host;
+    offers.showContextMenu = [](int, int, int) {};
+    const auto offersMenu = [](const Component& c) { return c.accessibleInfo().offers(AccessibleAction::ShowMenu); };
+    auto first = std::make_unique<SliderAttachment>(moved, kParams[2], 2, offers);
+    check((bool) moved.nextStep && offersMenu(moved), "a slider on a stepped parameter has its steps and the host's menu");
+    first.reset(new SliderAttachment(moved, kParams[1], 1, host));
+    check(!moved.nextStep && (bool) moved.onValueChange && !offersMenu(moved),
+          "moved to a continuous one, it keeps neither, and is wired to that one");
+    check(moved.accessibleName() == kParams[1].label && moved.parameterIndex() == 1, "and says it is that one");
+    KeyPress up;
+    up.keyCode = KeyPress::Up;
+    values[1] = 50.0f;
+    first->sync();
+    moved.keyPressed(up);
+    check(std::fabs(values[1] - 51.0f) < 0.01f, "and an arrow key moves that one");
+    auto on = std::make_unique<ButtonAttachment>(toggle, kParams[1], 1, host);
+    auto choice = std::make_unique<ComboAttachment>(list, kParams[2], 2, host);
+    first.reset();
+    on.reset();
+    choice.reset();
+    check(!moved.onValueChange && !moved.onDragStart && !moved.onDragEnd && !toggle.onToggle && !list.onChange &&
+              moved.parameterIndex() == -1,
+          "a control whose attachment is gone calls nobody");
+
+    // Its own arrangement, from before it had an attachment, is its own.
+    Slider own(Slider::Style::Rotary);
+    own.nextStep = [](float v, bool rising) { return rising ? v + 0.25f : v - 0.25f; };
+    auto ownAttach = std::make_unique<SliderAttachment>(own, kParams[1], 1, host);
+    check((bool) own.nextStep, "steps the plugin gave a slider stay on a continuous parameter");
+    ownAttach.reset(new SliderAttachment(own, kParams[1], 1, host));
+    const bool kept = (bool) own.nextStep;
+    ownAttach.reset();
+    check(kept && (bool) own.nextStep, "and when that attachment is replaced or goes");
+
+    // Moved to another parameter with the button down: each parameter's begin
+    // has its end, and there is no end without one.
+    Slider held(Slider::Style::Rotary);
+    held.setBounds({0.0f, 0.0f, 40.0f, 40.0f});
+    std::string gestures;
+    EditorHost brackets = host;
+    brackets.beginGesture = [&](int i) { gestures += "b" + std::to_string(i); };
+    brackets.endGesture = [&](int i) { gestures += "e" + std::to_string(i); };
+    auto holding = std::make_unique<SliderAttachment>(held, kParams[1], 1, brackets);
+    MouseEvent press;
+    press.position = press.rootPosition = press.downPosition = {20.0f, 20.0f};
+    press.clickCount = 1;
+    held.mouseDown(press);
+    holding.reset(new SliderAttachment(held, kParams[2], 2, brackets));
+    held.mouseUp(press);
+    check(gestures == "b1e1", ("a slider moved in the middle of a drag: " + gestures).c_str());
+
+    // Declared the wrong way round, the control goes first.
+    auto brief = std::make_unique<Slider>();
+    SliderAttachment late(*brief, kParams[1], 1, host);
+    brief.reset();
+  }
 }
 
 static void testGfxGenericEditor() {
@@ -26909,6 +26973,10 @@ static void testGfxClipboard() {
   std::snprintf(msg, sizeof(msg), "pasting two lines into one gives \"%s\"",
                 field.getText().c_str());
   check(field.getText() == "first second", msg);
+  field.setText("");
+  Clipboard::setText("first\r\nsecond\r\r\nthird");
+  router.keyPressed(typed('v', true));
+  check(field.getText() == "first second  third", "a Windows line break is one break, and so one space");
 
   // -- Read-only refuses to be changed but can still be copied FROM --
   {
@@ -28037,6 +28105,17 @@ static void testGfxAlert() {
     callout.show(&second, Rect(100.0f, 40.0f, 40.0f, 20.0f), 160.0f, 80.0f);
     check(first.parent() == nullptr && second.parent() == &callout,
           "showing new content in an open call-out detaches the old");
+
+    // The editor resized under it.
+    root.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
+    const Rect bubble = callout.bubbleBounds();
+    check(callout.bounds().w == 200.0f && callout.bounds().h == 80.0f && bubble.x >= 0.0f && bubble.y >= 0.0f &&
+              bubble.right() <= 200.0f && bubble.bottom() <= 80.0f && second.bounds().right() <= bubble.right() &&
+              second.bounds().bottom() <= bubble.bottom(),
+          "in an editor made smaller the bubble and its content stay inside");
+    root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    check(callout.bubbleBounds().w == 160.0f && callout.bubbleBounds().h == 80.0f && second.bounds().w == 140.0f,
+          "and in one made larger again they have the size they were given");
     callout.dismiss();
   }
 

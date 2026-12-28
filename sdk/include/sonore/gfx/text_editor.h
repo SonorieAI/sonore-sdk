@@ -145,7 +145,11 @@ public:
     const bool erased = end > start;
     text_.erase(text_.begin() + (long) start, text_.begin() + (long) end);
     size_t at = start;
+    uint32_t before = 0;
     for (uint32_t c : with) {
+      const bool sameBreak = c == '\n' && before == '\r'; // CR LF is one break
+      before = c;
+      if (sameBreak) continue;
       if (c == '\n' || c == '\r' || c == '\t') c = ' ';
       if (c < 0x20 || c == 0x7f || !isAllowed(c)) continue;
       if (maxLength_ > 0 && (int) text_.size() >= maxLength_) break;
@@ -267,7 +271,11 @@ public:
     // must leave the selection it would have replaced. Deleting first erased
     // a selected number when letters were pasted over it, silently.
     std::vector<uint32_t> accepted;
+    uint32_t before = 0;
     for (uint32_t c : fromUtf8(incoming)) {
+      const bool sameBreak = c == '\n' && before == '\r'; // CR LF is one break
+      before = c;
+      if (sameBreak) continue;
       // A newline becomes a space rather than being dropped: pasting two lines
       // into a one-line field should give both words, not one.
       if (c == '\n' || c == '\r' || c == '\t') c = ' ';
