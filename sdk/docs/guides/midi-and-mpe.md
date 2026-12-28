@@ -212,7 +212,9 @@ An MPE controller bends, presses and brightens each finger on its own. Setting
 It needs the `ProcessContext` form: the simpler signatures have nowhere to put
 the expression. Each event belongs to a voice by key AND channel, since under
 MPE two fingers on the same key are two notes; `renderVoices()` matches them
-for you.
+for you. A CLAP or VST3 host may go on sending expression for a note in its
+release. A DSP that matches the events itself should compare `noteId` too where
+there is one, or that expression also moves a newer note on the same key.
 
 Call `voices.setMpe(true)`: the wrapper has already folded the pitch wheel and
 channel pressure into each note's expression, and the voice manager then

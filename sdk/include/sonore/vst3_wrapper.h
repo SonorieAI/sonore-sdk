@@ -878,25 +878,29 @@ struct Plugin {
     Steinberg_int32 id[kSize];
     Steinberg_int16 key[kSize];
     Steinberg_int16 channel[kSize];
-    uint32_t age[kSize]; // when it was struck, by a count of strikes
-    uint32_t strikes = 0;
+    /** Let go, and maybe still sounding: a host goes on bending a note in its
+     *  release, and VST3 never says that one has ended. */
+    bool released[kSize];
+    uint32_t age[kSize]; // when it was last struck or let go, by a count of both
+    uint32_t moves = 0;
     NoteIdMap() { clear(); }
     /** Every note forgotten: the host has stopped the plugin, and no note-off
      *  is coming for what was down. */
     void clear() {
-      for (int i = 0; i < kSize; ++i) { id[i] = -1; key[i] = 0; channel[i] = 0; age[i] = 0; }
-      strikes = 0;
+      for (int i = 0; i < kSize; ++i) { id[i] = -1; key[i] = 0; channel[i] = 0; released[i] = false; age[i] = 0; }
+      moves = 0;
     }
     void add(Steinberg_int32 nid, Steinberg_int16 k, Steinberg_int16 ch) {
       if (nid < 0) return; // a host that assigns no id cannot express per-note
       int freeSlot = -1, oldest = 0;
-      const uint32_t now = ++strikes;
+      const uint32_t now = ++moves;
       for (int i = 0; i < kSize; ++i) {
-        if (id[i] == nid) { key[i] = k; channel[i] = ch; age[i] = now; return; }
+        if (id[i] == nid) { key[i] = k; channel[i] = ch; released[i] = false; age[i] = now; return; }
         if (id[i] < 0 && freeSlot < 0) freeSlot = i;
-        if (now - age[i] > now - age[oldest]) oldest = i;
+        if (released[i] != released[oldest] ? released[i] : now - age[i] > now - age[oldest]) oldest = i;
       }
-      // Out of slots means 128 notes are sounding at once. Dropping the OLDEST
+      // Out of slots, the note let go longest ago makes room. With none let
+      // go, 128 are sounding at once. Dropping the OLDEST
       // rather than refusing the newest matches how voice stealing behaves:
       // the note the player just pressed is the one they are listening to.
       // It was the first slot whatever was in it, which from the 130th note
@@ -905,17 +909,23 @@ struct Plugin {
       id[slot] = nid;
       key[slot] = k;
       channel[slot] = ch;
+      released[slot] = false;
       age[slot] = now;
     }
-    void remove(Steinberg_int32 nid) {
+    void release(Steinberg_int32 nid) {
       if (nid < 0) return;
       for (int i = 0; i < kSize; ++i)
-        if (id[i] == nid) { id[i] = -1; return; }
+        if (id[i] == nid) {
+          if (!released[i]) age[i] = ++moves;
+          released[i] = true;
+          return;
+        }
     }
-    bool find(Steinberg_int32 nid, Steinberg_int16* k, Steinberg_int16* ch) const {
+    /** `down` finds only a note not let go yet. */
+    bool find(Steinberg_int32 nid, Steinberg_int16* k, Steinberg_int16* ch, bool down = false) const {
       if (nid < 0) return false;
       for (int i = 0; i < kSize; ++i)
-        if (id[i] == nid) { *k = key[i]; *ch = channel[i]; return true; }
+        if (id[i] == nid) { *k = key[i]; *ch = channel[i]; return !down || !released[i]; }
       return false;
     }
   };
@@ -928,6 +938,11 @@ struct Plugin {
 
   double sampleRate = 48000.0;
   int32_t maxBlock = 512;
+  /** [audio-thread] The SysEx a block sends when it is played in pieces, all
+   *  of it (sliceEventAdd): sized as the plugin is activated, for one that
+   *  sends MIDI. */
+  std::vector<uint8_t> sysexOut;
+  size_t sysexOutUsed = 0;
   bool active = false;
   /** Has it played anything since it was last made ready? What a stop has to
    *  forget (processorSetProcessing). */
@@ -1396,6 +1411,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE componentSetActive(void* self,
       if (clapwrap::supportsDouble()) plugin->shared.scSilence64.assign(n, 0.0);
     }
     clapwrap::prepareSpareOutput(&plugin->shared);
+    // As much as sixteen full pieces send.
+    if (kDesc.producesMidi) plugin->sysexOut.assign((size_t) MidiBuffer::kSysexCapacity * 16, 0);
   }
   return Steinberg_kResultOk;
 }
@@ -1911,7 +1928,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         Steinberg_int16 key = off.pitch, channel = off.channel;
         if (key < 0 || key > 127 || channel > 15) {
           Steinberg_int16 k = 0, ch = 0;
-          if (plugin->noteIds.find(off.noteId, &k, &ch)) {
+          if (plugin->noteIds.find(off.noteId, &k, &ch, /*down=*/true)) {
             key = k;
             channel = ch;
           }
@@ -1920,7 +1937,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
           plugin->shared.midi.addEvent(
               MidiMessage::noteOff(channel < 0 ? 0 : channel, key, MidiMessage::velocityFrom(off.velocity)),
               offset);
-        plugin->noteIds.remove(off.noteId);
+        plugin->noteIds.release(off.noteId);
       } else if (e.type == Steinberg_Vst_Event_EventTypes_kPolyPressureEvent) {
         // Per-note pressure is a TYPED event in VST3, not raw MIDI. There was
         // no case for it -- the comment in the expression switch below said
@@ -2227,6 +2244,7 @@ struct SliceEventList {
   Steinberg_Vst_IEventListVtbl* lpVtbl = nullptr;
   Steinberg_Vst_IEventList* host = nullptr;
   Steinberg_int32 first = 0, count = 0, offset = 0;
+  Plugin* sender = nullptr; // of the output list
 };
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE sliceNoInterface(void*, const Steinberg_TUID,
@@ -2253,6 +2271,17 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE sliceEventAdd(void* self, Steinb
   if (!e) return Steinberg_kInvalidArgument;
   Steinberg_Vst_Event moved = *e;
   moved.sampleOffset += s->offset;
+  // A data event is a pointer to its bytes, which a host may follow after
+  // process() has returned. The DSP's own buffer is by then the last piece's:
+  // each earlier message read as that one.
+  if (moved.type == Steinberg_Vst_Event_EventTypes_kDataEvent && s->sender) {
+    auto& d = moved.Steinberg_Vst_Event_data;
+    Plugin& p = *s->sender;
+    if (!d.bytes || d.size > p.sysexOut.size() - p.sysexOutUsed) return Steinberg_kResultFalse;
+    std::memcpy(p.sysexOut.data() + p.sysexOutUsed, d.bytes, d.size);
+    d.bytes = p.sysexOut.data() + p.sysexOutUsed;
+    p.sysexOutUsed += d.size;
+  }
   return s->host->lpVtbl->addEvent(s->host, &moved);
 }
 inline Steinberg_Vst_IEventListVtbl& sliceEventListVtbl() {
@@ -2603,6 +2632,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
   inEvents.lpVtbl = outEvents.lpVtbl = &sliceEventListVtbl();
   inEvents.host = data->inputEvents;
   outEvents.host = data->outputEvents;
+  outEvents.sender = plugin;
+  plugin->sysexOutUsed = 0;
   SliceParamChanges changes;
   changes.lpVtbl = &sliceParamChangesVtbl();
   changes.queue.lpVtbl = &sliceParamQueueVtbl();
@@ -3104,12 +3135,16 @@ inline void markDirtyIfNeeded(Plugin* plugin) {
  * latency it had when the session opened, and everything running in parallel
  * with it is quietly early. Nobody hears that as "the latency is wrong"; they
  * hear a smeared mix and blame the plugin.
+ *
+ * Not before the plugin is active, when the host has yet to read it: a host
+ * lists the parameters first, and was asked for a restart by every instance
+ * as it opened the project.
  */
 inline void notifyLatencyIfChanged(Plugin* plugin) {
   // `if constexpr` on the trait: MSVC 2022 calls `!Trait || x` a constant
   // condition (C4127) for a DSP with no latency, and /W4 /WX stops on it.
   if constexpr (clapwrap::HasLatency<SonoreDsp>::value) {
-    if (!plugin->handler) return;
+    if (!plugin->handler || !plugin->active) return;
     const uint32_t latency = clapwrap::dspLatency(plugin->shared.dsp);
     if (latency == plugin->shared.reportedLatency) return;
     plugin->shared.reportedLatency = latency;
