@@ -2839,6 +2839,41 @@ void testTextFields() {
   check(notes.getText() == "xxxxab c\nd\ne", "and no more than the limit has room for");
 }
 
+/** Return, in a ValueBox whose owner takes the keyboard while it is told. */
+void testValueBoxReturn() {
+  std::printf("a value box whose handler moves the keyboard\n");
+  for (const bool accept : {false, true}) {
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0.0f, 0.0f, 300.0f, 100.0f});
+    ValueBox box;
+    Button next("Next");
+    root.addChild(&box);
+    root.addChild(&next);
+    box.setBounds({0.0f, 0.0f, 100.0f, 24.0f});
+    next.setBounds({0.0f, 40.0f, 100.0f, 24.0f});
+    MouseRouter router(root);
+    int asked = 0;
+    bool moves = true;
+    box.onTextEntered = [&](const std::string&) {
+      ++asked;
+      if (moves) router.setFocus(&next);
+      return accept;
+    };
+    const auto enter = [&] {
+      box.beginEditing();
+      type(router, 'x');
+      press(router, KeyPress::Return);
+    };
+    enter();
+    check(asked == 1 && !box.isEditing() && router.focused() == &next,
+          accept ? "taken, it is told once, and the field closes" : "refused, it is asked once, and the field closes");
+    moves = false;
+    enter();
+    check(asked == 2 && box.isEditing() == !accept, "and the next edit is one of its own");
+  }
+}
+
 /** The Mac's habits, whichever machine this is. */
 void testFieldKeys() {
   std::printf("the keys of a text field\n");
@@ -2956,6 +2991,7 @@ int main() {
   testHiddenFocus();
   testLongChoice();
   testTextFields();
+  testValueBoxReturn();
   testFieldKeys();
   testPressFirst();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
