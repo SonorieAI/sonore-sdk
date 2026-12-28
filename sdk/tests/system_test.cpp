@@ -33,6 +33,9 @@
 #include <shellapi.h>
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <csignal>
+#include <sys/resource.h>
 #endif
 
 #include <sonore/file_types.h>
@@ -1077,6 +1080,9 @@ private:
       if (n <= 0) send(s, 200, "OK", "landed", "", head);
       else send(s, 302, "Found", "", "Location: /redirect/" + std::to_string(n - 1) + "\r\n", head);
     } else if (target == "/abs-redirect") send(s, 301, "Moved", "", "Location: " + base() + "/hello\r\n", head);
+    else if (target == "/abs-auth") send(s, 302, "Found", "", "Location: " + base() + "/auth\r\n", head);
+    else if (target == "/localhost-auth")
+      send(s, 302, "Found", "", "Location: http://localhost:" + std::to_string(port_) + "/auth\r\n", head);
     else if (target == "/rel-redirect/a/b") send(s, 302, "Found", "", "Location: ../../hello\r\n", head);
     else if (target == "/see-other") send(s, 303, "See Other", "", "Location: /method\r\n", head);
     else if (target == "/temp-redirect") send(s, 307, "Temporary Redirect", "", "Location: /echo\r\n", head);
@@ -1092,6 +1098,9 @@ private:
         if (s.write("0123456789", 10) != 10) break;
         if (!linger(s, 100)) break;
       }
+    } else if (target == "/cut-short") {
+      const std::string out = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nonly this much";
+      s.write(out.data(), (int) out.size());
     } else if (target == "/chunked") {
       const std::string out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
                               "9;ext=1\r\nchunk-one\r\nA\r\n|chunk-two\r\n6\r\n|three\r\n0\r\nX-Trailer: t\r\n\r\n";
@@ -1205,6 +1214,30 @@ void testHttp(const std::string& dir) {
   check(fetch(URL("http://user:pa%20ss@127.0.0.1:" + std::to_string(server.port()) + "/auth"), Options()) ==
             "Basic " + netdetail::base64("user:pa ss"),
         "credentials in the URL become a Basic Authorization header");
+  {
+    // An absolute Location on the same server resolves without the URL's
+    // credentials, and a host in capitals was taken for another one: the
+    // second request went out without them and got a 401.
+    const std::string port = std::to_string(server.port());
+    check(fetch(URL("http://user:pass@127.0.0.1:" + port + "/abs-auth"), Options()) == "Basic " + netdetail::base64("user:pass"),
+          "...and stay on it across an absolute redirect to the same origin");
+    check(fetch(URL("http://LOCALHOST:" + port + "/localhost-auth"), Options().withExtraHeader("Authorization", "Bearer t")) ==
+              "Bearer t",
+          "...as an Authorization header does when only the host's letter case differs");
+    check(fetch(URL("http://user:pass@127.0.0.1:" + port + "/localhost-auth"), Options()).empty(),
+          "...and another host is not told them");
+  }
+  {
+    // A connection lost part way through the body. Windows reported it as
+    // the end of the body, and the part that came was used as the file.
+    WebInputStream s(URL(base + "/cut-short"));
+    const bool ok = s.connect() && s.getTotalLength() == 1000;
+    check(ok && s.readEntireStreamAsString() == "only this much" && s.isError() && !s.getErrorMessage().empty(),
+          "a body cut short of its Content-Length is an error, on every platform");
+    check(URL(base + "/cut-short").readEntireBinaryStream().empty() && URL(base + "/cut-short").readEntireTextStream().empty() &&
+              URL(base + "/missing").readEntireTextStream() == "not here",
+          "...and readEntireBinaryStream hands over no part of it, while a 404's page is whole");
+  }
   {
     // Each part apart, and said: the first macOS run failed this check with
     // nothing to show which of the three it was.
@@ -1321,6 +1354,41 @@ void testHttp(const std::string& dir) {
         URL(base + "/big").downloadToFile(target, Options().withProgressCallback([](int64_t d, int64_t) { return d < 50000; }));
     check(!stopped.succeeded && readWholeFile(target).size() == (1u << 20),
           "...and a cancelled download leaves the previous file in place");
+    // A disk with no room, which a body smaller than the stream's buffer
+    // meets only as the file is closed: it replaced the target with an empty
+    // file and said it had succeeded. On POSIX a limit of 0 on a file's size;
+    // on Windows a lock on the bytes to be written.
+    writeWholeFile(target, "the good one");
+    std::fflush(stdout); // it may be a file, under the same limit
+#if defined(_WIN32)
+    HANDLE held = INVALID_HANDLE_VALUE;
+    const URL::DownloadResult full =
+        URL(base + "/hello").downloadToFile(target, Options().withProgressCallback([&](int64_t, int64_t) {
+          for (const auto& entry : std::filesystem::directory_iterator(u8(dir))) {
+            const std::wstring name = entry.path().filename().wstring();
+            if (held != INVALID_HANDLE_VALUE || name.compare(0, 13, L"download_temp") != 0) continue;
+            held = CreateFileW(entry.path().c_str(), GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            OVERLAPPED from = {};
+            LockFileEx(held, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 4096, 0, &from);
+          }
+          return true;
+        }));
+    const bool limited = held != INVALID_HANDLE_VALUE;
+    if (limited) CloseHandle(held);
+#else
+    struct rlimit before {};
+    getrlimit(RLIMIT_FSIZE, &before);
+    struct rlimit none = before;
+    none.rlim_cur = 0;
+    auto* const signalBefore = std::signal(SIGXFSZ, SIG_IGN);
+    const bool limited = setrlimit(RLIMIT_FSIZE, &none) == 0;
+    const URL::DownloadResult full = URL(base + "/hello").downloadToFile(target);
+    setrlimit(RLIMIT_FSIZE, &before);
+    std::signal(SIGXFSZ, signalBefore);
+#endif
+    check(limited && !full.succeeded && full.statusCode == 200 && !full.error.empty() && readWholeFile(target) == "the good one",
+          "...and so does one the disk had no room for, which is reported");
   }
   check(URL(base + "/hello").readEntireTextStream() == "Hello, world" && !URL(base + "/hello").createInputStream()->isError(),
         "readEntireTextStream and createInputStream");
