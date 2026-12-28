@@ -19831,8 +19831,29 @@ static void testGfxParameterBinding() {
     // Its own arrangement, from before it had an attachment, is its own.
     Slider own(Slider::Style::Rotary);
     own.nextStep = [](float v, bool rising) { return rising ? v + 0.25f : v - 0.25f; };
-    SliderAttachment ownAttach(own, kParams[1], 1, host);
+    auto ownAttach = std::make_unique<SliderAttachment>(own, kParams[1], 1, host);
     check((bool) own.nextStep, "steps the plugin gave a slider stay on a continuous parameter");
+    ownAttach.reset(new SliderAttachment(own, kParams[1], 1, host));
+    const bool kept = (bool) own.nextStep;
+    ownAttach.reset();
+    check(kept && (bool) own.nextStep, "and when that attachment is replaced or goes");
+
+    // Moved to another parameter with the button down: each parameter's begin
+    // has its end, and there is no end without one.
+    Slider held(Slider::Style::Rotary);
+    held.setBounds({0.0f, 0.0f, 40.0f, 40.0f});
+    std::string gestures;
+    EditorHost brackets = host;
+    brackets.beginGesture = [&](int i) { gestures += "b" + std::to_string(i); };
+    brackets.endGesture = [&](int i) { gestures += "e" + std::to_string(i); };
+    auto holding = std::make_unique<SliderAttachment>(held, kParams[1], 1, brackets);
+    MouseEvent press;
+    press.position = press.rootPosition = press.downPosition = {20.0f, 20.0f};
+    press.clickCount = 1;
+    held.mouseDown(press);
+    holding.reset(new SliderAttachment(held, kParams[2], 2, brackets));
+    held.mouseUp(press);
+    check(gestures == "b1e1", ("a slider moved in the middle of a drag: " + gestures).c_str());
 
     // Declared the wrong way round, the control goes first.
     auto brief = std::make_unique<Slider>();

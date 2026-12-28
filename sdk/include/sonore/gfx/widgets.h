@@ -263,8 +263,9 @@ private:
   Colour mark_{0, 0, 0, 0};
   bool enabled_ = true;
   WheelMode wheelMode_ = WheelMode::DeferToScroll;
-  // The parameter attachment this control is wired to now, and the name an
-  // attachment gave it, which the next one may replace.
+  // The parameter attachment this control is wired to now, true for one that
+  // set a slider's nextStep, and the name an attachment gave it, which the next
+  // one may replace.
   std::shared_ptr<const bool> binding_;
   std::string nameFromBinding_;
 };

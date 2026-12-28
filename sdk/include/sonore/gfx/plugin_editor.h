@@ -155,11 +155,12 @@ inline void unbindFromParameter(Widget& control) {
  */
 class ControlBinding {
 public:
-  ControlBinding(Widget& control, const EditorHost& host, int index)
-      : replaced_(control.binding_ != nullptr) {
+  /** `steps`: the attachment gives a slider its nextStep. */
+  ControlBinding(Widget& control, const EditorHost& host, int index, bool steps = false)
+      : steps_(steps), tookSteps_(control.binding_ && *control.binding_) {
     // The last attachment's menu and mark, which this host may not replace.
-    if (replaced_) unbindFromParameter(control);
-    control.binding_ = std::make_shared<const bool>(true);
+    if (control.binding_) unbindFromParameter(control);
+    control.binding_ = std::make_shared<const bool>(steps);
     mine_ = control.binding_;
     bindToParameter(control, host, index);
   }
@@ -167,8 +168,11 @@ public:
   ControlBinding(const ControlBinding&) {}
   ControlBinding& operator=(const ControlBinding&) = delete;
 
-  /** Whether it took the control over from an attachment still in place. */
-  bool replaced() const { return replaced_; }
+  /** Whether this attachment gives the slider its nextStep. One that does not
+   *  leaves it alone: it is the plugin's own. */
+  bool givesSteps() const { return steps_; }
+  /** Whether it took the slider over from an attachment that gave it one. */
+  bool tookSteps() const { return tookSteps_; }
 
   /** Name the control for a reader, unless the plugin did. */
   void giveName(Widget& control, const char* label) const {
@@ -189,7 +193,7 @@ public:
 
 private:
   std::weak_ptr<const bool> mine_;
-  bool replaced_ = false;
+  bool steps_ = false, tookSteps_ = false;
 };
 } // namespace detail
 
@@ -207,7 +211,7 @@ public:
    * [main-thread] Bind `slider` to parameter `index`, described by `info`.
    *
    * Gives the slider the parameter's default, and its label for a screen
-   * reader unless it has a name already; disables it for a read-only
+   * reader unless the plugin gave it a name; disables it for a read-only
    * parameter, takes over its onDragStart, onDragEnd and onValueChange, and
    * syncs it to the host's value. `slider` and `info` are kept by reference and
    * must outlive this; `host` is copied. A slider that already has an attachment
@@ -215,15 +219,15 @@ public:
    */
   SliderAttachment(Slider& slider, const ParamInfo& info, int index, EditorHost host)
       : slider_(slider), info_(info), index_(index), host_(std::move(host)),
-        binding_(slider_, host_, index_) {
+        binding_(slider_, host_, index_, info.stepCount > 1) {
     slider_.setDefaultValue((float) toNormalisedValue(info_, info_.defaultValue));
     binding_.giveName(slider_, info_.label);
 
     // A read-only parameter is SHOWN here and never set: the slider is
     // disabled, and nothing below reaches the host for it (see uiMayWrite).
     slider_.setEnabled(!info_.readOnly);
-    if (binding_.replaced()) slider_.nextStep = nullptr; // the last parameter's steps
-    if (info_.stepCount > 1)
+    if (binding_.tookSteps()) slider_.nextStep = nullptr; // the last parameter's
+    if (binding_.givesSteps())
       slider_.nextStep = [this](float value, bool up) {
         const int at = stepIndexOf(info_, (float) toPlainValue(info_, value));
         return (float) toNormalisedValue(info_, stepValueOf(info_, up ? at + 1 : at - 1));
@@ -233,6 +237,9 @@ public:
       if (!info_.readOnly && host_.beginGesture) host_.beginGesture(index_);
     };
     slider_.onDragEnd = [this]() {
+      // Not of a drag that began on the last parameter: that one ended with
+      // its attachment, and the host was told of no beginning for this one.
+      if (!open_) return;
       open_ = false;
       if (!info_.readOnly && host_.endGesture) host_.endGesture(index_);
     };
@@ -251,7 +258,7 @@ public:
    *  none of its automation. */
   ~SliderAttachment() {
     if (binding_.release(slider_)) {
-      slider_.nextStep = nullptr;
+      if (binding_.givesSteps()) slider_.nextStep = nullptr;
       slider_.onValueChange = nullptr;
       slider_.onDragStart = nullptr;
       slider_.onDragEnd = nullptr;
@@ -413,8 +420,8 @@ class ComboAttachment {
 public:
   /** [main-thread] Bind `box` to the stepped parameter `index`: its items become
    *  the value names (the step's value, as the host shows it, where there is no
-   *  name), a screen reader is given the parameter's label unless the box has a
-   *  name already, it is disabled for a read-only parameter and synced now. Each choice is one complete
+   *  name), a screen reader is given the parameter's label unless the plugin
+   *  gave the box a name, it is disabled for a read-only parameter and synced now. Each choice is one complete
    *  edit. `box` and `info` must outlive this. */
   ComboAttachment(ComboBox& box, const ParamInfo& info, int index, EditorHost host)
       : box_(box), info_(info), index_(index), host_(std::move(host)),
