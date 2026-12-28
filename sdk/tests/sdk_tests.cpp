@@ -27312,6 +27312,17 @@ static void testGfxAlert() {
     callout.show(&second, Rect(100.0f, 40.0f, 40.0f, 20.0f), 160.0f, 80.0f);
     check(first.parent() == nullptr && second.parent() == &callout,
           "showing new content in an open call-out detaches the old");
+
+    // The editor resized under it.
+    root.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
+    const Rect bubble = callout.bubbleBounds();
+    check(callout.bounds().w == 200.0f && callout.bounds().h == 80.0f && bubble.x >= 0.0f && bubble.y >= 0.0f &&
+              bubble.right() <= 200.0f && bubble.bottom() <= 80.0f && second.bounds().right() <= bubble.right() &&
+              second.bounds().bottom() <= bubble.bottom(),
+          "in an editor made smaller the bubble and its content stay inside");
+    root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    check(callout.bubbleBounds().w == 160.0f && callout.bubbleBounds().h == 80.0f && second.bounds().w == 140.0f,
+          "and in one made larger again they have the size they were given");
     callout.dismiss();
   }
 

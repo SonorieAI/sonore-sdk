@@ -70,9 +70,19 @@ public:
   std::function<void()> onDismiss;
 
   /** Sized to the parent every time it is shown, since the editor may have been
-   *  resized while it was hidden. */
+   *  resized while it was hidden. While it is shown it follows the parent's size
+   *  by itself, unless it has been given other bounds since. */
   void coverParent() {
-    if (Component* p = parent()) setBounds({0.0f, 0.0f, p->bounds().w, p->bounds().h});
+    if (Component* p = parent()) {
+      covered_ = Rect(0.0f, 0.0f, p->bounds().w, p->bounds().h);
+      setBounds(covered_);
+    }
+  }
+
+  /** Goes on covering it: the part of an editor that a resize uncovered took
+   *  clicks behind the question, and one that shrank left the answers outside. */
+  void parentSizeChanged() override {
+    if (isVisible() && hasBounds(covered_)) coverParent();
   }
 
   /** The dim: black at the dim alpha over the whole overlay, nothing at 0.
@@ -103,8 +113,17 @@ public:
   }
 
 protected:
+  /** Whether it is exactly here, in its parent. */
+  bool hasBounds(const Rect& r) const {
+    const Rect& b = bounds();
+    return b.x == r.x && b.y == r.y && b.w == r.w && b.h == r.h;
+  }
+
   /** The dim's alpha, 0 (none) to 255 (black); setDimAlpha sets it. */
   uint8_t dim_ = 120;
+
+private:
+  Rect covered_; // what coverParent() last made it
 };
 
 /**
@@ -338,16 +357,24 @@ public:
     if (content_ && content_ != content) removeChild(content_);
     content_ = content;
     target_ = target;
+    width_ = width;
+    height_ = height;
     coverParent();
-    place(width, height);
-    if (content_) {
-      addChild(content_);
-      content_->setBounds({bubble_.x + kPad, bubble_.y + kPad, bubble_.w - kPad * 2.0f,
-                           bubble_.h - kPad * 2.0f});
-    }
+    if (content_) addChild(content_);
     setVisible(true);
+    resized();
     if (MouseRouter* r = routerFor(this)) r->setFocus(this);
     repaint();
+  }
+
+  /** Places the bubble for the overlay's size, pointing where show() said. An
+   *  editor whose resize moves the target calls show() again. */
+  void resized() override {
+    if (!isVisible()) return;
+    place(width_, height_);
+    if (content_)
+      content_->setBounds({bubble_.x + kPad, bubble_.y + kPad, bubble_.w - kPad * 2.0f,
+                           bubble_.h - kPad * 2.0f});
   }
 
   /** Content that is destroyed, or taken elsewhere, is not shown any more. */
@@ -475,6 +502,7 @@ private:
   Component* content_ = nullptr;
   Rect target_;
   Rect bubble_;
+  float width_ = 0.0f, height_ = 0.0f; // as asked for; the overlay may have less room
   bool above_ = false;
 };
 

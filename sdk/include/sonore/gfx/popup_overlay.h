@@ -168,6 +168,13 @@ public:
     repaint();
   }
 
+  /** The editor changed size under an open menu: closed, with 0. What it was
+   *  opened against is somewhere else now. */
+  void parentSizeChanged() override {
+    const Component* p = parent();
+    if (isOpen() && !hasBounds({0.0f, 0.0f, p->bounds().w, p->bounds().h})) dismiss(0);
+  }
+
   /** Between show() and dismiss(): shown, and attached to the owner's root. */
   bool isOpen() const { return isVisible() && parent() != nullptr; }
 

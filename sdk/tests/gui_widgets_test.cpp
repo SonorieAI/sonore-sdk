@@ -1052,6 +1052,92 @@ void testSidePanel() {
         "closed after that control was deleted, the keys go to nobody");
 }
 
+/** What covers the editor goes on covering it when the host resizes it. The
+ *  part a resize uncovered took clicks behind the question. */
+void testResizedUnder() {
+  std::printf("An editor resized under what covers it\n");
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+  Button behind("Behind");
+  int reached = 0;
+  behind.onClick = [&]() { ++reached; };
+  root.addChild(&behind);
+  behind.setBounds({600.0f, 400.0f, 80.0f, 30.0f});
+  MouseRouter router(root);
+  const auto resize = [&](float w, float h) { root.setBounds({0.0f, 0.0f, w, h}); };
+  const auto covers = [&](const Component& c) {
+    return c.bounds().w == root.bounds().w && c.bounds().h == root.bounds().h;
+  };
+
+  {
+    AlertOverlay alert;
+    root.addChild(&alert);
+    int answer = -1;
+    alert.show("Delete?", "Really?", {"Delete", "Cancel"}, [&](int i) { answer = i; });
+    resize(800.0f, 600.0f);
+    click(router, centreOf(behind));
+    check(covers(alert) && reached == 0 && alert.isShowing(), "a question covers an editor made larger");
+    resize(200.0f, 130.0f);
+    Component* const cancel = alert.children().back();
+    check(cancel->bounds().right() <= 200.0f && cancel->bounds().bottom() <= 130.0f, "and keeps its answers inside a smaller one");
+    click(router, centreOf(*cancel));
+    check(answer == 1, "where they can be clicked");
+    resize(500.0f, 400.0f);
+    check(!covers(alert), "one that is away is left alone");
+    alert.show("Again?", "", {"OK"}, nullptr);
+    alert.setBounds({10.0f, 10.0f, 200.0f, 100.0f});
+    resize(400.0f, 300.0f);
+    check(alert.bounds().x == 10.0f && alert.bounds().w == 200.0f, "and one its owner put somewhere stays there");
+  }
+  {
+    TestMenus model;
+    MenuBarComponent bar(&model);
+    root.addChild(&bar);
+    bar.setBounds({0.0f, 0.0f, 400.0f, MenuBarComponent::kDefaultHeight});
+    click(router, centreOf(bar, bar.itemBounds(0)));
+    resize(800.0f, 600.0f);
+    check(!bar.isMenuOpen() && model.chosen.empty() && bar.highlightedIndex() == -1,
+          "an open menu closes, choosing nothing");
+    click(router, centreOf(behind));
+    check(reached == 1, "and the editor is live again");
+  }
+  {
+    SidePanel side("Settings", 200.0f, false);
+    root.addChild(&side);
+    side.showOrHide(true, 1.0);
+    side.tick(1.05);
+    resize(400.0f, 300.0f);
+    check(covers(side) && side.panelBounds().x == 200.0f && side.panelBounds().h == 300.0f && !side.isAnimating(),
+          "a drawer sliding in is at the new edge");
+    side.tick(2.0);
+    resize(800.0f, 600.0f);
+    check(covers(side) && side.panelBounds().x == 600.0f && side.isPanelShowing(), "and an open one follows it");
+    side.showOrHide(false, 3.0);
+    side.tick(3.05);
+    resize(400.0f, 300.0f);
+    check(!side.isVisible(), "one sliding out is gone");
+  }
+
+  // Children hear of it after their parent laid itself out, not for a move,
+  // and one that leaves while hearing it does not cost another its turn.
+  struct Child : Component {
+    int heard = 0;
+    bool leaves = false;
+    void parentSizeChanged() override {
+      ++heard;
+      if (leaves) parent()->removeChild(this);
+    }
+  } children[3];
+  children[1].leaves = true;
+  Component panel;
+  for (Child& c : children) panel.addChild(&c);
+  panel.setBounds({0.0f, 0.0f, 10.0f, 10.0f});
+  panel.setBounds({5.0f, 5.0f, 10.0f, 10.0f});
+  check(children[0].heard == 1 && children[1].heard == 1 && children[2].heard == 1 && panel.numChildren() == 2,
+        "each child hears once that its parent's size changed");
+}
+
 /** A screen reader presses what a click presses, and hears an on or off. */
 void testReaderPresses() {
   std::printf("Buttons, for a reader\n");
@@ -2376,6 +2462,7 @@ int main() {
   testToolbar();
   testMenuBar();
   testSidePanel();
+  testResizedUnder();
   testReaderPresses();
   testMultiDocument();
   testKeyMappingEditor();
