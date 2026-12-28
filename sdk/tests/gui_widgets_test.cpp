@@ -2366,6 +2366,164 @@ void testFileListDeleted() {
               press(r, KeyPress::Down);
             }),
         "and a file tree by its own");
+  preview.kill = nullptr;
+
+  // The dialog around that list, told of a folder, of a file, and of a folder typed.
+  writeFile(joinPath(base, "kick.wav"), {1, 2, 3});
+  const auto previewed = [&](FileChooserDialogBox& d) { d.setPreviewComponent(&preview); };
+  check(deletedByOwnHandler<FileChooserDialogBox>(
+            [&](FileChooserDialogBox& d, std::function<void()> kill) {
+              previewed(d);
+              preview.kill = std::move(kill);
+            },
+            [&](MouseRouter&, FileChooserDialogBox& d, Component&) {
+              check(!d.show(base, nullptr), "show() says no when the preview deleted the dialog");
+            }),
+        "a file dialog deleted by its preview, as it is shown");
+  preview.kill = nullptr;
+  int told = 0;
+  check(deletedByOwnHandler<FileChooserDialogBox>(
+            [&](FileChooserDialogBox& d, std::function<void()> kill) {
+              previewed(d);
+              told = 0;
+              preview.kill = [&told, kill] {
+                if (++told == 2) kill(); // the folder's nothing, and then the file
+              };
+            },
+            [&](MouseRouter&, FileChooserDialogBox& d, Component&) { d.show(joinPath(base, "kick.wav"), nullptr); }),
+        "and as it is shown beside a file");
+  preview.kill = nullptr;
+  check(deletedByOwnHandler<FileChooserDialogBox>(
+            [&](FileChooserDialogBox& d, std::function<void()> kill) {
+              previewed(d);
+              d.show(base, nullptr);
+              preview.kill = std::move(kill);
+            },
+            [](MouseRouter& r, FileChooserDialogBox& d, Component&) {
+              r.setFocus(&d.filenameEditor());
+              typeText(r, "In");
+              press(r, KeyPress::Return);
+            }),
+        "and as a typed folder is walked into");
+  preview.kill = nullptr;
+  for (int escape = 0; escape < 2; ++escape) {
+    int answers = 0;
+    check(deletedByOwnHandler<FileChooserDialogBox>(
+              [&](FileChooserDialogBox& d, std::function<void()> kill) {
+                d.show(base, [&answers](const std::string&) { ++answers; });
+                d.filenameEditor().onFocusLost = [kill](const std::string&) { kill(); };
+              },
+              [&](MouseRouter& r, FileChooserDialogBox& d, Component&) {
+                r.setFocus(&d.filenameEditor());
+                if (escape) press(r, KeyPress::Escape);
+                else d.dismiss();
+              }) &&
+              answers == 0,
+          escape ? "and by its field losing the keyboard on Escape, with no answer to a page that is gone"
+                 : "and by its field losing the keyboard as it is dismissed");
+  }
+  fs::remove_all(base, ec);
+}
+
+/** The file field and the folder list, whose owner saves what changed and
+ *  builds the page anew, or answers when the page has gone. */
+void testFileFieldsDeleted() {
+  namespace fs = std::filesystem;
+  const std::string wanted = "/home/someone/samples/a kick drum with a long name.wav";
+  {
+    std::string loaded;
+    std::unique_ptr<FilenameComponent> field(new FilenameComponent("Sample", ""));
+    field->onFileChanged = [&](const std::string& path) {
+      std::string* const out = &loaded; // the page goes, and this lambda with it
+      field.reset();
+      *out = path;
+    };
+    field->setCurrentFile(wanted, false);
+    check(!field && loaded == wanted, "a file field deleted by its onFileChanged, which then loads the file");
+  }
+  {
+    std::string loaded;
+    FilenameComponent field("Sample", "");
+    field.onFileChanged = [&](const std::string& path) {
+      field.setCurrentFile("", false, false);
+      loaded = path;
+    };
+    field.setCurrentFile(wanted, false);
+    check(loaded == wanted && field.currentFile().empty(), "one that clears the field first still has the path it was given");
+  }
+
+  const std::string base = sonoretest::tempPath("gui_widgets_folders");
+  std::error_code ec;
+  const std::string a = joinPath(base, "A"), b = joinPath(base, "B");
+  fs::create_directories(fs::path(a), ec);
+  fs::create_directories(fs::path(b), ec);
+  {
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    std::vector<std::string> saved{"/first"};
+    int changes = 0;
+    std::unique_ptr<FileSearchPathListComponent> page;
+    std::function<void()> build = [&] {
+      page.reset(new FileSearchPathListComponent());
+      page->setPath(saved);
+      root.addChild(page.get());
+      page->setBounds({0, 0, 400, 300});
+      page->onChange = [&] {
+        ++changes;
+        saved = page->path();
+        build();
+      };
+    };
+    build();
+    MouseRouter router(root);
+    router.filesDropped({a, joinPath(base, "no folder.txt"), b, a}, {50, 50});
+    check(saved == std::vector<std::string>({"/first", a, b}) && page->path() == saved && changes == 1,
+          "two folders dropped on a list that is rebuilt for it: both are kept, and it is told once");
+  }
+  using Paths = FileSearchPathListComponent;
+  const auto listed = [&](Paths& p, std::function<void()> kill) {
+    p.setPath({"/1", "/2", "/3"});
+    p.onChange = [] { check(false, "a folder list that is gone says nothing more"); };
+    p.list().onSelectionChange = [kill](int) { kill(); };
+  };
+  check(deletedByOwnHandler<Paths>(listed, [](MouseRouter&, Paths& p, Component&) { p.addDirectory("/4"); }),
+        "a folder list deleted by its selection, as a folder is added");
+  check(deletedByOwnHandler<Paths>(listed, [](MouseRouter&, Paths& p, Component&) { p.removeDirectory(1); }),
+        "and removed");
+  check(deletedByOwnHandler<Paths>(listed, [](MouseRouter&, Paths& p, Component&) { p.moveDirectory(0, 2); }),
+        "and moved");
+  check(deletedByOwnHandler<Paths>(listed, [&](MouseRouter& r, Paths& p, Component&) { r.filesDropped({a, b}, centreOf(p.list())); }),
+        "and dropped");
+  for (int change = 0; change < 2; ++change) {
+    // The system's own chooser, still up when the editor closes.
+    std::function<void(const std::string&)> answer;
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    MouseRouter router(root);
+    std::unique_ptr<Paths> page(new Paths());
+    root.addChild(page.get());
+    page->setBounds({0, 0, 400, 300});
+    page->setPath({"/1", "/2"});
+    page->list().setSelectedRow(0);
+    page->onBrowseForDirectory = [&](std::function<void(const std::string&)> given) { answer = std::move(given); };
+    click(router, centreOf(change ? page->changeButton() : page->addButton()));
+    if (change) {
+      page->setPath({"/2", "/3"});
+      answer("/new");
+      check(page->path() == std::vector<std::string>({"/2", "/3"}),
+            "a folder taken off the list before the chooser answers is not another one replaced");
+      page->setPath({"/0", "/2", "/1"});
+      answer("/new");
+      check(page->path() == std::vector<std::string>({"/0", "/2", "/new"}), "and one that has moved is replaced where it is");
+      page->list().setSelectedRow(0);
+      click(router, centreOf(page->changeButton()));
+    }
+    page.reset();
+    answer(a);
+    check(!page, change ? "Change... answered when the list has gone is ignored" : "and so is + answered late");
+  }
   fs::remove_all(base, ec);
 }
 
@@ -2977,6 +3135,7 @@ int main() {
   testListsDeletedHalfway();
   testTreeReplacedWhileOpening();
   testFileListDeleted();
+  testFileFieldsDeleted();
   testHiddenFocus();
   testLongChoice();
   testTextFields();
