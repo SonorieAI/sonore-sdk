@@ -404,10 +404,17 @@ public:
   void stopAnalyticsThread() {
     std::lock_guard<std::mutex> control(controlMutex_);
     stopThreadOnly();
+    {
+      // Nothing of its own to add: what the file holds, an earlier session's
+      // or this one's last stop, stays there untouched.
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (queue_.empty()) return;
+    }
     std::deque<AnalyticsEvent> unsent;
     // A destination that never started never read what an EARLIER session
     // left on disk. Saving over it would lose those events, so they are read
-    // first and kept, ahead of this session's.
+    // first and kept, ahead of this session's. So are those a stop of its own
+    // saved, when more were logged since and it was not started again.
     if (!restoredFromDisk_) {
       restoredFromDisk_ = true;
       restoreUnloggedEvents(unsent);
@@ -421,8 +428,12 @@ public:
         ++counters_.droppedQueueFull;
       }
     }
-    if (unsent.empty()) return; // nothing to keep, and nothing on disk this has not already read
+    if (unsent.empty()) return; // a send on another thread took the last of them
     if (saveUnloggedEvents(unsent)) {
+      // On disk and no longer in the queue: the next start reads them back.
+      // Left true, that start found nothing and the next stop wrote its own
+      // events over them.
+      restoredFromDisk_ = false;
       std::lock_guard<std::mutex> lock(mutex_);
       counters_.saved += unsent.size();
     } else {
@@ -620,9 +631,9 @@ protected:
    *  this is called; the batch it was sending is saved with the rest. */
   virtual void stopLoggingEvents() {}
 
-  /** Keep unsent events until the next session. The default writes
-   *  Settings::unsentEventsFile (and removes it when there is nothing to
-   *  keep). Return false if they could not be kept. */
+  /** Keep unsent events until the next start, in this session or a later
+   *  one. The default writes Settings::unsentEventsFile (and removes it when
+   *  there is nothing to keep). Return false if they could not be kept. */
   virtual bool saveUnloggedEvents(const std::deque<AnalyticsEvent>& events) {
     const std::string& path = settings_.unsentEventsFile;
     if (path.empty()) return events.empty();
@@ -638,7 +649,9 @@ protected:
   }
 
   /** The default reads Settings::unsentEventsFile (or the .tmp an earlier version left in a crash)
-   *  and deletes it: events are restored once, then they are the queue's. */
+   *  and deletes it: events are restored once, then they are the queue's.
+   *  Called by the first start or stop, and again by the next one after each
+   *  saveUnloggedEvents() that returned true. */
   virtual void restoreUnloggedEvents(std::deque<AnalyticsEvent>& into) {
     const std::string& path = settings_.unsentEventsFile;
     if (path.empty()) return;
@@ -792,8 +805,8 @@ private:
   double nextAttempt_ = 0.0;
   double retryDelaySeconds_ = 1.0;
   size_t inFlight_ = 0;
-  /** The file is read ONCE per destination, by whichever of start and stop
-   *  comes first; after that its events are in the queue. */
+  /** What is on disk is in the queue. The file is read by whichever of start
+   *  and stop comes first, and again after a stop that saved to it. */
   bool restoredFromDisk_ = false;
   bool sending_ = false;
   bool stopRequested_ = false;
