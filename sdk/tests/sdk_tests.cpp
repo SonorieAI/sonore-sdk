@@ -997,6 +997,21 @@ static void testOversampling() {
   check(sonore::Oversampler<3>::latencySamples() == 28, "8x latency is 28 samples");
   check(sonore::Oversampler<4>::latencySamples() == 30, "16x latency is 30 samples");
   check(sonore::Oversampler<5>::latencySamples() == 31, "32x latency is 31 samples");
+  // What the filters take off the top of the audio band, as resample.h gives
+  // it: the default's 33 taps are down 3.6 dB at 20 kHz in a 44.1 kHz session.
+  {
+    auto lossDb = [](auto os, double hz, double rate) {
+      std::vector<float> out(8820);
+      for (size_t i = 0; i < out.size(); ++i)
+        out[i] = os.process((float) std::sin(2.0 * kTestPi * hz * (double) i / rate), [](float x) { return x; });
+      return 20.0 * std::log10(magnitudeAt(std::vector<float>(out.begin() + 4410, out.end()), hz, rate));
+    };
+    checkNear(lossDb(sonore::Oversampler<1>(), 18000.0, 44100.0), -0.93, 0.05, "2x with 33 taps is down 0.9 dB at 18 kHz at 44.1");
+    checkNear(lossDb(sonore::Oversampler<1>(), 20000.0, 44100.0), -3.57, 0.05, "...and 3.6 dB at 20 kHz");
+    checkNear(lossDb(sonore::Oversampler<2>(), 20000.0, 44100.0), -3.57, 0.05, "...the same at 4x: it is the first stage's");
+    checkNear(lossDb(sonore::Oversampler<1, 65>(), 20000.0, 44100.0), -0.88, 0.05, "65 taps are down 0.9 dB there");
+    checkNear(lossDb(sonore::Oversampler<1, 129>(), 20000.0, 44100.0), 0.0, 0.05, "...and 129 are flat");
+  }
 
   // The point of the whole exercise: a hard nonlinearity on a hot high tone
   // must alias LESS as the factor rises.

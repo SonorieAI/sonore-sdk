@@ -167,6 +167,10 @@ private:
  * number the plugin must report. The IIR flavour has none, at the cost of
  * phase linearity -- OversampledIir<> for when a parallel path does not need
  * to null.
+ *
+ * The default 33-tap filter takes 0.9 dB off at 18 kHz and 3.6 at 20 in a
+ * 44.1 kHz session; HalfBandFilter<65> as `Filter` takes 0.0 and 0.9 (see
+ * OversamplerT).
  */
 template <typename Shaper, int Stages = 2, typename Filter = HalfBandFilter<33>>
 class Oversampled {

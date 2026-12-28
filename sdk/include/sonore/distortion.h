@@ -30,6 +30,10 @@
 // Stages=2 (4x, 24 samples) the documented lighter option, and the test
 // file records both numbers.
 //
+// The oversampler's 33-tap half-bands roll the top off a little at the lower
+// rates, whatever the curve: at 44.1 kHz -0.9 dB at 18 kHz and -3.6 at 20, at
+// 48 kHz -0.2 and -1.3 (see Oversampler in resample.h).
+//
 // For a diode-clipper pedal use clipper.h, which is the circuit; this is
 // the family of memoryless shapes.
 //

@@ -25,6 +25,8 @@
 //
 // The circuit runs at 4x: BJT clipping is tanh-shaped, and measured, the
 // folded products of a hot bright tone stay under the harness's gate there.
+// In a 44.1 kHz session the oversampler takes 0.9 dB off at 18 kHz and 3.6 at
+// 20 (see OversamplerT).
 //
 // Included by dsp.h.
 #pragma once

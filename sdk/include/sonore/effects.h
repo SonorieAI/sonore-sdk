@@ -24,9 +24,10 @@ namespace sonore {
  * allpasses in series, per channel, with the right channel's delays offset so
  * the two decorrelate into a stereo field.
  *
- * The delay lengths are mutually prime primes at 44.1 kHz, the classic choice,
- * because common factors make the comb resonances line up and the tail rings on
- * a pitch instead of decaying evenly.
+ * The delay lengths are Freeverb's first four combs and first two allpasses,
+ * quoted at 44.1 kHz: spread by ear, so the comb resonances do not line up and
+ * the tail does not ring on one pitch. They are not coprime. For a network whose
+ * lengths are, see FdnReverb.
  */
 class Reverb {
 public:
@@ -161,7 +162,7 @@ public:
 private:
   static constexpr int kNumCombs = 4;
   static constexpr int kNumAllpasses = 2;
-  // Mutually prime lengths, in samples at 44.1 kHz.
+  // Freeverb's tunings, in samples at 44.1 kHz.
   static constexpr float kCombTuning[kNumCombs] = {1116.0f, 1188.0f, 1277.0f, 1356.0f};
   static constexpr float kAllpassTuning[kNumAllpasses] = {556.0f, 441.0f};
 

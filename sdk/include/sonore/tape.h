@@ -394,7 +394,9 @@ enum class TapeEq {
  * 2x, the head's playback loss for the chosen speed, playback equalisation,
  * wow and flutter, makeup. Two of these for stereo -- they hold state and the
  * transports should not be shared. Rates up to 192 kHz: the transport ring
- * is sized for 4 ms + the deepest wobble at that rate.
+ * is sized for 4 ms + the deepest wobble at that rate. In a 44.1 kHz session
+ * the oversampler takes 0.9 dB off at 18 kHz and 3.6 at 20 (see OversamplerT),
+ * on top of the head's own loss.
  */
 class TapeSaturator {
 public:

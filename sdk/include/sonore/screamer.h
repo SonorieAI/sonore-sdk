@@ -11,6 +11,8 @@
 // every Tube Screamer analysis names (Yeh's thesis treats the op-amp as
 // ideal, which is what circuit.h's nullor is; the chip never rails in this
 // stage). The netlist below is that public schematic, solved whole at 4x.
+// In a 44.1 kHz session the oversampler takes 0.9 dB off at 18 kHz and 3.6 at
+// 20 (see OversamplerT).
 //
 // The TONE stage is deliberately STRUCTURAL, and says so: a single-knob
 // crossfade hinged at the same 723 Hz voicing. The tone control's real
