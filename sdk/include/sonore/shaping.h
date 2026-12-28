@@ -107,7 +107,9 @@ public:
    *  input units (0 = centred). The DC it leaves is removed on the way out. */
   void setBias(T bias) { bias_ = bias; }
   /** Compensate for the level the drive added, so turning drive up changes the
-   *  TONE rather than just the volume. */
+   *  TONE rather than just the volume: a full-scale sample comes out at the
+   *  level it has at a drive of 1, whatever the drive. Nothing is added at or
+   *  under 1. */
   void setAutoGain(bool on) { autoGain_ = on; }
 
   /** Tunes the output DC blocker (a 10 Hz highpass) to the rate, in Hz.
@@ -134,10 +136,11 @@ public:
     const T shaped = (T) shape(x * drive_ + bias_);
     const T out = dc_.process(shaped);
     if (!autoGain_ || drive_ <= T(1.0)) return out;
-    // The compensation is the shaped value of unity: whatever the curve does
-    // to a full-scale sample is what the output is divided by.
-    const T reference = (T) shape(drive_);
-    return reference > T(1e-6) ? out / reference : out;
+    // What the curve makes of a full-scale sample undriven, over what it makes
+    // of it driven. Over 1 instead, the level jumped by 1 / shape(1) as the
+    // drive passed 1: 2.4 dB with a tanh.
+    const T undriven = (T) shape(T(1.0)), driven = (T) shape(drive_);
+    return undriven > T(1e-6) && driven > T(1e-6) ? out * undriven / driven : out;
   }
 
 private:

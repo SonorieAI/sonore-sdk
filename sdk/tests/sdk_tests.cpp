@@ -8123,6 +8123,31 @@ static void testShapingAndFir() {
     check(loudest == 0.0f, l);
   }
 
+  // Auto gain: nothing jumps as the drive leaves 1, and a full-scale sample
+  // comes out at one level whatever the drive. Divided by shape(drive) alone,
+  // everything over 1 was 1 / tanh(1) louder: a 2.4 dB step.
+  {
+    auto curve = [](float v) { return std::tanh(v); };
+    auto peak = [&](float drive, float amp) {
+      sonore::WaveShaper shaper;
+      shaper.setSampleRate(48000.0f);
+      shaper.setAutoGain(true);
+      shaper.setDrive(drive);
+      float p = 0.0f;
+      for (int i = 0; i < 9600; ++i) {
+        const float y = shaper.process(amp * (float) std::sin(2.0 * 3.14159265358979 * 1000.0 * i / 48000.0), curve);
+        if (i >= 4800) p = std::max(p, std::fabs(y));
+      }
+      return p;
+    };
+    const double step = 20.0 * std::log10(peak(1.001f, 0.01f) / peak(1.0f, 0.01f));
+    const double full = 20.0 * std::log10(peak(8.0f, 1.0f) / peak(1.0f, 1.0f));
+    char l[200];
+    std::snprintf(l, sizeof(l), "a waveshaper's auto gain is continuous as the drive leaves 1 (%.2f dB) and holds "
+                  "a full-scale level (%.2f dB at 18 dB of drive)", step, full);
+    check(std::fabs(step) < 0.05 && std::fabs(full) < 0.1, l);
+  }
+
   // Ballistics: attack and release really differ, and RMS is not peak.
   {
     sonore::BallisticsFilter b;
