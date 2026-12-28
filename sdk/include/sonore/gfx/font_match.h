@@ -27,13 +27,15 @@
 //   3. Within the family, the width first: normal is always what is asked
 //      for, so a condensed or an expanded face draws only where the family has
 //      no normal one -- the narrower first, nearest to normal, as CSS has it --
-//      or is named itself ("DejaVu Sans Condensed"). Then the style (italic
-//      wanted: an italic face if the family has one), then the weight by
-//      CSS's rule: for 400 to 500, the nearest at or above up to 500, then
-//      below, then above 500; under 400 the nearest at or below first; over
-//      500 the nearest at or above first. A VARIABLE face with a weight axis
-//      covering the request is an exact match, drawn at that weight on the
-//      axis.
+//      or is named itself ("DejaVu Sans Condensed"). A semi-condensed or
+//      semi-expanded face, and a face registered under a name it was given,
+//      are as good as normal here. Then the style (italic wanted: an italic
+//      face if the family has one), then the weight by CSS's rule: for 400 to
+//      500, the nearest at or above up to 500, then below, then above 500;
+//      under 400 the nearest at or below first; over 500 the nearest at or
+//      above first. A VARIABLE face with a weight axis covering the request
+//      is an exact match, drawn at that weight on the axis. Of two faces
+//      still equal, the one nearer to normal width.
 //   4. Nothing named exists: the default family (serif, as browsers and
 //      resvg default), and failing that the interface face.
 //
@@ -560,8 +562,10 @@ public:
   /**
    * A face the plugin ships, found under `family` -- or, given "", under the
    * family names its own name table carries. Its weight and slope are read
-   * from its OS/2 table unless given (weight above 0, italic 0 or 1), and its
-   * width always. Found before any face of the machine's.
+   * from its OS/2 table unless given (weight above 0, italic 0 or 1). Its
+   * width is read too, but under a name given here it only decides between
+   * faces of one weight and slope: a condensed bold registered as "Brand" is
+   * Brand's bold. Found before any face of the machine's.
    */
   bool registerTypeface(std::shared_ptr<Typeface> face, const std::string& family = std::string(), int weight = 0,
                         int italic = -1) {
@@ -575,6 +579,7 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     Record r;
     r.info = std::move(info);
+    r.named = !family.empty();
     r.face = std::move(face);
     registered_.push_back(std::move(r));
     return true;
@@ -661,6 +666,7 @@ private:
    *  where on disk to load it from. */
   struct Record {
     detail::fontmatch::FaceInfo info;
+    bool named = false;             // registered under a name given for it, its first
     std::shared_ptr<Typeface> face; // registered; or a system face once loaded
     std::string path;               // a system face's file
     uint32_t index = 0;             // and its place in a collection
@@ -725,12 +731,20 @@ private:
     if (candidates.empty()) return false;
 
     // The width first. A condensed face of the same family and weight used
-    // to win by being listed first, and the text came out narrow.
+    // to win by being listed first, and the text came out narrow. One class
+    // from normal is no reason to give up the weight: Miriam CLM's regular
+    // says it is semi-condensed and its bold normal, and its plain text came
+    // out bold. Nor is any width under the name the plugin chose.
+    const auto widthOf = [&key](const Record* r) {
+      const bool nearly = r->info.width >= 4 && r->info.width <= 6;
+      const bool chosen = r->named && detail::fontmatch::lowerAscii(r->info.families.front()) == key;
+      return nearly || chosen ? 0 : detail::fontmatch::widthKey(r->info.width);
+    };
     int width = 99;
-    for (const Record* r : candidates) width = (std::min)(width, detail::fontmatch::widthKey(r->info.width));
-    candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [width](const Record* r) {
-                       return detail::fontmatch::widthKey(r->info.width) != width;
-                     }), candidates.end());
+    for (const Record* r : candidates) width = (std::min)(width, widthOf(r));
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                                    [&](const Record* r) { return widthOf(r) != width; }),
+                     candidates.end());
 
     // Then the style: if the family has the slope asked for, only those.
     bool anyStyle = false;
@@ -742,7 +756,10 @@ private:
       const float lo = r->info.variable ? r->info.weightMin : (float) r->info.weight;
       const float hi = r->info.variable ? r->info.weightMax : (float) r->info.weight;
       const std::pair<int, float> k = detail::fontmatch::weightKey((float) weight, lo, hi);
-      if (!best || k < bestKey) {
+      const bool nearer =
+          best && k == bestKey &&
+          detail::fontmatch::widthKey(r->info.width) < detail::fontmatch::widthKey(best->info.width);
+      if (!best || k < bestKey || nearer) {
         best = r;
         bestKey = k;
       }

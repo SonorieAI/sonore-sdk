@@ -899,6 +899,16 @@ void testSvgText() {
           "a normal face is found before a condensed or an expanded one, in any order");
     check(found({7, 2, 4}) == 4 && found({9, 7}) == 7, "and without one the nearest, the narrower first");
     check(found({3, 0}) == 0, "a width that is not one is taken as normal");
+    // A regular whose table says semi-condensed, beside a bold that is normal,
+    // is still the regular; one that is really condensed is not.
+    const auto regular = [&](int its, const char* family) {
+      FontMatcher m(FontMatcher::EmbeddedOnly);
+      m.registerTypeface(widened(its), family, 400);
+      m.registerTypeface(widened(5), family, 700);
+      return m.match(*family ? family : "Sonore Text", 400).weight;
+    };
+    check(regular(4, "") == 400 && regular(3, "") == 700, "a semi-condensed regular is not passed over for the bold");
+    check(regular(3, "Brand") == 400, "nor is any width under a name the plugin gave it");
   }
   {
     // Spacing in ems is in ems of the element's own size, before or after it.
