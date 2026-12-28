@@ -112,4 +112,5 @@ methods the wrappers look for in it.
 
 The SDK's promise covers the SDK. A plugin keeps its own sessions loading by the
 rules in [parameters and state](parameters-and-state.md): append parameters,
-never reorder them, and version the plugin's own `StateBag` keys.
+never reorder them, and version the plugin's own `StateBag` keys. Factory presets
+are appended too, and keep their names ([presets](presets.md)).

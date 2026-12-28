@@ -1212,6 +1212,42 @@ void testPlugin(const std::string& root) {
     check(describeIndex(m) == "Older", "previous from the first wraps to the last");
   }
 
+  // An update has put presets in front of the one a session was saved on, or
+  // taken it away. The session says which it was twice, by its place and by
+  // its name, and the place was believed: the bar said "Crunch", and Next and
+  // the VST3 program went by the one that is there now.
+  {
+    m.load(1, &why);
+    std::vector<uint8_t> session = p.save();
+    const size_t preset = 12 + 4 * (size_t) SONORE_NUM_PARAMS + 1, selected = preset + 4 + 8 + 1; // past the editor's size
+    int32_t was[2] = {-1, -1};
+    std::memcpy(&was[0], &session[preset], 4);
+    std::memcpy(&was[1], &session[selected], 4);
+    for (const int32_t place : {0, 9}) { // where another is now; and past the end of a shorter list
+      std::memcpy(&session[preset], &place, 4);
+      std::memcpy(&session[selected], &place, 4);
+      Plugin q;
+      const bool loaded = q.load(session);
+      const PresetManager& now = q.presets();
+      check(was[0] == 1 && was[1] == 1 && loaded && now.currentName() == "Crunch" && now.currentIndex() == 1 &&
+                q.inst->selectedPreset == 1 && !q.presets().isDirty(),
+            "a session saved on \"Crunch\" when it was number " + std::to_string(place) + " reopens on it, now number " +
+                std::to_string(now.currentIndex()));
+      check(q.presets().loadNext(&why) && now.currentName() == "Folded", "...and Next goes on from there");
+    }
+    const std::string name = "Crunch", other = "Cranky";
+    const auto at = std::search(session.begin(), session.end(), name.begin(), name.end());
+    if (at != session.end()) std::copy(other.begin(), other.end(), at);
+    Plugin q;
+    const bool loaded = q.load(session);
+    check(loaded && q.presets().currentName() == "Cranky" && q.presets().currentIndex() == -1 &&
+              q.inst->selectedPreset == 0 && !q.presets().isDirty() && !q.presets().saveCurrent(&why),
+          "one that is gone keeps its name on the bar, is in no row, and has nothing to save over");
+    Plugin r;
+    check(r.load(q.save()) && r.presets().currentName() == "Cranky" && r.presets().currentIndex() == -1,
+          "...and again from the session saved next");
+  }
+
   // The selection comes back with the session.
   {
     m.load(m.numFactory() + m.store().indexOfName("My Sound"), &why);

@@ -19,9 +19,11 @@
 
 static std::vector<sonore::TransportInfo> g_heard;
 static bool g_anyoneListening = false;
+static size_t g_heardAtPrepare = 0;
 
 struct SonoreDsp {
-  void prepare(const sonore::ProcessSpec&) {}
+  void prepare(const sonore::ProcessSpec&) { g_heardAtPrepare = g_heard.size(); }
+  int tailSamples() const { return 0; } // so a render runs a block to ask for it
   void setTransport(const sonore::TransportInfo& t) { g_heard.push_back(t); }
   void process(sonore::ProcessContext& ctx, const float*) {
     ctx.main.clear();
@@ -232,6 +234,11 @@ int main() {
     standalone::prepare(*app, 48000.0, 128);
     g_heard.clear();
     standalone::renderOffline(*app, 0.0);
+    // The silent block that asks for the tail, before the render itself.
+    bool waits = g_heardAtPrepare == 1 && g_heard.size() > 1;
+    waits = waits && g_heard[0].hasTempo && std::fabs(g_heard[0].tempo - 90.0) < 1e-3 && !g_heard[0].isPlaying;
+    check(waits && g_heard[1].isPlaying, "the song starts with the render, not with the block that asks for the tail");
+    g_heard.erase(g_heard.begin()); // heardAt() counts the render's blocks
 
     // Two bars of three four at 90 take four seconds; 48000 does not divide by
     // 128, so a position is right to the start of its block.

@@ -35,6 +35,64 @@ beside it is a second one in the host's list. Add a control like it only when it
 means something else, such as leaving one stage out, and name it after that. An
 instrument has none; hosts switch a track off themselves.
 
+## A latency or a tail that follows a control
+
+A host opens a session, prepares the plugin and asks how late it is and how long
+it rings on, all before the first `process()`. A look-ahead or a decay that
+follows a parameter is therefore worked out in `prepare()` as well. It is handed
+the settings in `spec.params`: plain values in the table's order, as `process()`
+gets them, valid only during the call, and null when whoever calls it has none to
+give.
+
+```cpp
+// test-run
+#define SONORE_NUM_PARAMS 1
+#include <sonore/dsp.h>
+
+struct SonoreDsp {
+  sonore::DelayLine<2048> delay[2]; // 10 ms at up to 192 kHz
+  double sampleRate = 48000.0;
+  int lookahead = 0;
+
+  void setLookahead(float ms) { lookahead = (int) (0.001 * ms * sampleRate + 0.5); }
+
+  void prepare(const sonore::ProcessSpec& spec) {
+    sampleRate = spec.sampleRate;
+    for (auto& d : delay) d.reset();
+    if (spec.params) setLookahead(spec.params[0]);
+  }
+  void process(sonore::AudioBlock<float>& io, const float* p) {
+    setLookahead(p[0]); // it may move while the plugin runs
+    for (size_t c = 0; c < io.getNumChannels() && c < 2; ++c)
+      for (size_t i = 0; i < io.getNumSamples(); ++i) {
+        float& x = io.getChannelPointer(c)[i];
+        delay[c].write(x);
+        x = delay[c].read((float) (lookahead + 1));
+      }
+  }
+  int latencySamples() const { return lookahead; }
+};
+
+#include <sonore/plugin.h>
+
+static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
+    {"lookahead", "Look-ahead", "ms", 0.0f, 10.0f, 2.0f},
+};
+static const sonore::PluginDescriptor kDesc = {
+    "com.mycompany.lookahead", "Look-ahead", "My Company", "1.0.0", "", "",
+    false, kParamTable, SONORE_NUM_PARAMS,
+};
+
+#include <sonore/formats.h>
+```
+
+A DSP that works them out in `process()` alone opens a saved session with the
+latency of the defaults: the track is out of line until the host has restarted
+the plugin, and a bounce made at once stays so. In LV2 and AAX `prepare()` may
+still see the defaults: an LV2 host hands a plugin its parameters with the first
+block and reads the latency after it, and Pro Tools restores a session after the
+plugin was prepared and is told the latency once a block has run.
+
 ## Automation inside a block
 
 By default a host's parameter changes take effect once per block, each at the

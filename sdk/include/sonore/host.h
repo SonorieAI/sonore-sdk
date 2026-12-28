@@ -325,7 +325,13 @@ inline void closeLib(LibHandle h) {
 inline const char* clapExtension() { return ".clap"; }
 #else
 using LibHandle = void*;
-inline LibHandle openLib(const char* path) { return dlopen(path, RTLD_LOCAL | RTLD_NOW); }
+inline LibHandle openLib(const char* path) {
+  if (!path) return nullptr;
+  // A name with no folder in it is a system library's to dlopen(), which looks
+  // for it everywhere but here. It is a file in the current folder.
+  const std::string here = std::strchr(path, '/') ? std::string() : std::string("./") + path;
+  return dlopen(here.empty() ? path : here.c_str(), RTLD_LOCAL | RTLD_NOW);
+}
 inline void* libSymbol(LibHandle h, const char* name) { return h ? dlsym(h, name) : nullptr; }
 inline void closeLib(LibHandle h) {
   if (h) dlclose(h);
@@ -1271,7 +1277,10 @@ public:
   virtual bool saveState(std::vector<uint8_t>& out) const = 0;
   /** [main-thread] Restore what saveState() wrote, `size` bytes at `data`;
    *  nothing is kept once this returns. False for a blob the plugin or this
-   *  host rejects; LV2 and LADSPA then apply none of it. */
+   *  host rejects; LV2 and LADSPA then apply none of it. A parameter set
+   *  before this is replaced with the rest, or kept if the state is refused:
+   *  for CLAP and VST3 the plugin is given it first, which waits as
+   *  saveState() does. */
   virtual bool loadState(const uint8_t* data, size_t size) = 0;
   /** [main-thread] loadState() of what was read from the preset file `path`,
    *  a full UTF-8 path. A VST3 plugin that asks is told which file it is, and
@@ -2417,6 +2426,10 @@ public:
     const auto* ext =
         static_cast<const clap_plugin_state_t*>(plugin_->get_extension(plugin_, CLAP_EXT_STATE));
     if (!ext || (!data && size > 0)) return false;
+    // What was set before it, first. A load takes as long as the plugin likes,
+    // and a block that ran beside it handed over what was still waiting here:
+    // the old value, on top of the state.
+    settle();
     const int presetWas = std::exchange(presetAt_, -1); // unless it says as it loads
     const std::string userPresetWas = std::exchange(userPreset_, std::string());
     struct Reader {
@@ -2441,7 +2454,7 @@ public:
       userPreset_ = userPresetWas;
       return false;
     }
-    pending_.clear(); // set before this, and it would land on top of it
+    pending_.clear(); // as with a preset, for what no block or flush would take
     detail::dropValues(early_);
     return true;
   }
@@ -6879,6 +6892,10 @@ inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
 }
 
 inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_IStreamAttributes* origin) {
+  // What was set before it, first: a block that runs beside a slow setState()
+  // handed over what was still waiting, on top of the state. With no blocks
+  // there is nobody to take it, and it goes below.
+  if (processing_) settle();
   heldStale_.store(true, std::memory_order_release); // the values are the state's from here
   if (!component_ || (!data && size > 0)) return false;
   std::vector<uint8_t> component, controller;
@@ -6891,9 +6908,12 @@ inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_
   if (component_->lpVtbl->setState(component_, (Steinberg_IBStream*) &stream) !=
       Steinberg_kResultOk)
     return false;
-  // Set before this, and it would land on top of it.
+  // Set before this and not taken, it would land on top of it.
   loads_.fetch_add(1, std::memory_order_acq_rel);
   pending_.clear();
+  // Again: a block beside the load has answered the first, and kept the values
+  // of before it.
+  heldStale_.store(true, std::memory_order_release);
   detail::dropValues(early_);
   // The controller has its own copy of the values and will keep showing the
   // old ones unless it is told. A host that skips this gets a plugin that

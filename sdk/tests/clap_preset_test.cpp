@@ -12,8 +12,10 @@
 // can be driven directly.
 #define SONORE_NUM_PARAMS 300
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 #include <sonore/dsp.h>
 
@@ -28,7 +30,7 @@ struct SonoreDsp {
 static sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS];
 static char g_ids[SONORE_NUM_PARAMS][8];
 static float g_presetValues[SONORE_NUM_PARAMS];
-static const sonore::Preset kPresets[1] = {{"All up", g_presetValues, SONORE_NUM_PARAMS}};
+static sonore::Preset kPresets[1] = {{"All up", g_presetValues, SONORE_NUM_PARAMS}};
 static const bool g_tableBuilt = [] {
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
     std::snprintf(g_ids[i], sizeof(g_ids[i]), "p%d", i);
@@ -126,6 +128,25 @@ int main() {
   std::snprintf(line, sizeof(line), "and the host is asked to rescan the values (%d time(s))",
                 g_rescans);
   check(g_rescans >= 1, line);
+
+  // An update may leave a preset with no name at all. The one a session was
+  // saved on is looked for by name, and a null one ended the program.
+  {
+    sonore::clapwrap::Instance* inst = sonore::clapwrap::self(plugin);
+    std::vector<uint8_t> session;
+    const bool saved = sonore::clapwrap::captureStateBlob(inst, session);
+    kPresets[0].name = nullptr;
+    size_t at = 0;
+    const bool loaded = sonore::clapwrap::loadStateBody(inst, [&](void* to, size_t size) -> size_t {
+      const size_t n = (std::min)(size, session.size() - at);
+      if (n > 0) std::memcpy(to, session.data() + at, n);
+      at += n;
+      return n;
+    });
+    kPresets[0].name = "All up";
+    check(saved && loaded && inst->presets.currentName() == "All up" && inst->presets.currentIndex() == -1,
+          "a session on a preset that has no name now opens, and is in no row of the list");
+  }
 
   // A descriptor that declares more parameters than the arrays hold -- which
   // a release build loads. applyPreset writes one value per DECLARED

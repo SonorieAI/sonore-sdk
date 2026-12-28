@@ -17,7 +17,12 @@
 namespace sonore {
 
 /** One factory preset. `values` must have exactly the plugin's parameter count,
- *  in index order; a mismatch is refused at load rather than partially applied. */
+ *  in index order; a mismatch is refused at load rather than partially applied.
+ *
+ *  An update appends to the list and keeps the names. A session finds its
+ *  preset again by name wherever it has moved to, but a host's own reference
+ *  to one -- an automated VST3 program, an Audio Unit's preset number, a CLAP
+ *  browser's entry -- is its place in the list and nothing more. */
 struct Preset {
   const char* name = "";         ///< the name hosts and the editor list it under
   const float* values = nullptr; ///< plain values, one per parameter; clamped into range when applied

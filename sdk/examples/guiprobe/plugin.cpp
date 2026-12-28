@@ -46,6 +46,9 @@ struct SonoreDsp {
     offline = spec.offline;
     preparedRate = spec.sampleRate;
     preparedBlock = spec.maximumBlockSize;
+    // The latency and the tail follow this switch, and a host asks for both
+    // as soon as this returns: a session saved with it on would open at 64.
+    if (spec.params) extraLatency = spec.params[2];
   }
 
   /** Optional hook: the wrapper calls this before every block when present. */

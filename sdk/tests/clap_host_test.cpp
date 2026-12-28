@@ -38,7 +38,9 @@ static void closeLib(LibHandle h) { FreeLibrary(h); }
 #else
 #include <dlfcn.h>
 using LibHandle = void*;
-static LibHandle openLib(const char* path) { return dlopen(path, RTLD_LOCAL | RTLD_NOW); }
+static LibHandle openLib(const char* path) { // a bare name is a file here, not a system library
+  return dlopen((std::strchr(path, '/') ? std::string(path) : std::string("./") + path).c_str(), RTLD_LOCAL | RTLD_NOW);
+}
 static void* symbol(LibHandle h, const char* name) { return dlsym(h, name); }
 static void closeLib(LibHandle h) { dlclose(h); }
 #endif

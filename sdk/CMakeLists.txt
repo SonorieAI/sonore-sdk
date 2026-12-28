@@ -1900,8 +1900,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # loop -- the same shape as the CLAP and VST3 GUI bridge tests.
   add_executable(lv2_ui_test tests/lv2_ui_test.cpp)
   target_link_libraries(lv2_ui_test PRIVATE sonore_sdk)
-  add_test(NAME lv2_ui_bridge COMMAND lv2_ui_test
-                                      $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2)
+  # On Windows without WebView2 the bundle has no interface, and says so.
+  if(SONORE_GUI OR NOT WIN32)
+    add_test(NAME lv2_ui_bridge COMMAND lv2_ui_test
+                                        $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2)
+  endif()
 
   # A plugin that is paid for asks for its code in every format, with a page of
   # its own and with a native editor. In a folder of its own: it is a demo, and

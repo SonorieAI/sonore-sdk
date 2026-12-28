@@ -15,6 +15,7 @@
 struct SonoreDsp {
   std::vector<float> room; // as a delay line is: made again by every prepare()
   int prepares = 0;
+  float gainAtPrepare = -1.0f;
   std::atomic<int> blocks{0};
   int note = -1;
   bool keyed = false;
@@ -25,6 +26,7 @@ struct SonoreDsp {
   void prepare(const sonore::ProcessSpec& spec) {
     ++prepares;
     preparedOffline = spec.offline;
+    gainAtPrepare = spec.params ? spec.params[0] : -1.0f;
     room = std::vector<float>(4096 + (size_t) (prepares % 7) * 512, 0.0f);
   }
   /** Never called: this is how a DSP that takes the context says it reads a key. */
@@ -179,15 +181,18 @@ int main() {
   check(host.unit != nil, "the unit is made");
   if (!host.unit) return 1;
   sonore::detail::makeGlobalBlock(host.pullBlock, &pull, &host.source);
+  id gain = auv3::send<id>(auv3::send<id>(host.unit, "parameterTree"), "parameterWithAddress:", (uint64_t) 0);
+  if (gain) auv3::send<void>(gain, "setValue:", 3.0f);
   check(host.format("inputBusses", 0, 2) && host.format("inputBusses", 1, 2) &&
             host.format("outputBusses", 0, 2) && host.format("outputBusses", 1, 2) && host.allocate(),
         "it takes its formats and is ready");
   if (!host.block) return 1;
+  check(host.dsp().gainAtPrepare == 3.0f, "and prepare() is handed the settings it already has");
+  if (gain) auv3::send<void>(gain, "setValue:", 2.0f);
 
   id on = auv3::send<id>(auv3::send<id>(host.unit, "parameterTree"), "parameterWithAddress:", (uint64_t) 1);
   check(on && auv3::send<uint32_t>(on, "unit") == (uint32_t) kAudioUnitParameterUnit_Boolean,
         "a switch is one");
-  id gain = auv3::send<id>(auv3::send<id>(host.unit, "parameterTree"), "parameterWithAddress:", (uint64_t) 0);
   const auto fine = [](id p) { return (auv3::send<uint32_t>(p, "flags") & kAudioUnitParameterFlag_IsHighResolution) != 0; };
   check(gain && fine(gain) && !fine(on), "a gain asks for more than 128 steps, and a switch does not");
 

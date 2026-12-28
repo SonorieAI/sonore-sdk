@@ -49,13 +49,14 @@ static const sonore::PluginDescriptor kDesc = describe();
 using namespace sonore;
 
 static int g_checks = 0, g_failures = 0;
+
+#if defined(SONORE_LV2_UI)
 static void check(bool ok, const char* what) {
   ++g_checks;
   if (!ok) ++g_failures;
   std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what);
 }
 
-#if defined(SONORE_LV2_UI)
 /** What the host was told, in order: "0=70 ", "0 held ", "0 let go ", and of a
  *  file to load its two strings, "[purpose|path] ". */
 static std::string g_told;

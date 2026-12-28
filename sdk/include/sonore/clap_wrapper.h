@@ -1531,8 +1531,9 @@ inline void snapshotParams(Instance* inst) {
  *  set when a copy is torn -- except on the very first block, which had no
  *  set to keep and took the torn copy as it was. Under load that was one
  *  block in about 800,000 in the state-race test: the first one after
- *  activation, with a state loading beside it. Done where the first prepare
- *  is, on the main thread, where a state load cannot be half-way through. */
+ *  activation, with a state loading beside it. prepareDsp() takes one, and the
+ *  first is on the main thread, where a state load cannot be half-way through;
+ *  this is for the phone apps, whose page opens before their audio does. */
 inline void primeParamsBlock(Instance* inst) {
   if (inst->paramsSnapped) return;
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->paramsBlock[i] = settingOf(*inst, i);
@@ -2303,8 +2304,13 @@ inline void prepareDsp(Instance* inst) {
   spec.maximumBlockSize = inst->maxFrames;
   spec.numChannels = inst->mainChannels;
   spec.offline = inst->offline;
+  // Taken now, not left over from the last block: a session loaded since is
+  // what a latency or a tail that follows a control has to be worked out
+  // from, and the host asks for both before the first block. It is also the
+  // whole set that block falls back on (see snapshotParams).
+  snapshotParams(inst);
+  spec.params = inst->paramsBlock;
   inst->dsp.prepare(spec);
-  primeParamsBlock(inst);
   // The load meter judges each block against its deadline, which is frames
   // over THIS rate. Nothing ever told it, so it assumed 48 kHz in every
   // format: at 96 kHz the editor showed half the real load.
@@ -2908,6 +2914,25 @@ inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = St
                           &bagBytes);
 }
 
+/** Where the factory preset a session was saved on, at `index` and called
+ *  `name`, is in THIS build's list, which an update may have added to or put
+ *  in another order: at `index` still, if that is its name there, or at the
+ *  first of that name. -1 when none has it. A session that has no name for it
+ *  leaves only the index. */
+inline int factoryPresetSavedAt(int32_t index, const std::string& name) {
+  const bool listed = kDesc.presets && index >= 0 && index < kDesc.numPresets;
+  const std::string saved = cleanPresetName(name);
+  if (saved.empty()) return listed ? (int) index : -1;
+  const auto isAt = [&](int i) {
+    const char* listedAs = kDesc.presets[i].name; // may be null
+    return listedAs && cleanPresetName(listedAs) == saved;
+  };
+  if (listed && isAt((int) index)) return (int) index;
+  for (int i = 0; kDesc.presets && i < kDesc.numPresets; ++i)
+    if (isAt(i)) return i;
+  return -1;
+}
+
 inline uint64_t presetSoundHash(const Instance* inst);
 inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag);
 
@@ -2982,9 +3007,8 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   // and silent output is the version of that bug a user notices immediately
   // and cannot explain.
 
-  int32_t selectedPreset = 0;
+  int32_t selectedPreset = 0, preset = 0;
   if (h.version >= 4) {
-    int32_t preset = 0;
     if (!readExactly(&preset, sizeof(preset))) return false;
     // Restored, and NOT applied. The parameters have just been loaded from
     // the blob and they are the truth; re-applying the preset would throw
@@ -3043,9 +3067,21 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     if (!readExactly(&baseline, sizeof(baseline))) return false;
     // An origin this build does not know is no selection at all -- shown as
     // nothing rather than as a guess.
-    if (origin == 1 && factoryIndex >= 0 && factoryIndex < kDesc.numPresets) {
-      selection.origin = PresetManager::Origin::Factory;
-      selection.factoryIndex = factoryIndex;
+    if (origin == 1) {
+      // By name, as a preset file finds its own (PresetManager::loadFile):
+      // the index is where it was in the list of the build that saved this.
+      // By index alone the bar named one preset, Next went on from another
+      // and VST3 reported that one as its program.
+      const int at = factoryPresetSavedAt(factoryIndex, name);
+      if (preset == factoryIndex) selectedPreset = at >= 0 ? at : 0;
+      if (at >= 0) {
+        selection.origin = PresetManager::Origin::Factory;
+        selection.factoryIndex = at;
+      } else if (!name.empty()) {
+        // Gone, or called something else now: its name stays on the bar, and
+        // it is in no row of the list.
+        selection.origin = PresetManager::Origin::User;
+      }
     } else if (origin == 2) {
       selection.origin = PresetManager::Origin::User;
       selection.fileName = file; // as the folder has it, which need not be a name we would give
@@ -3515,7 +3551,9 @@ inline void announceRestoredPreset(Instance* inst) {
 /** Whether T reports a latency: true when it declares
  *  `int latencySamples() const`, in samples at the current rate. The wrapper
  *  reports it to the host, delays the bypass dry path by it, and asks for a
- *  restart when it changes. Without the const it is not seen, which a
+ *  restart when it changes. It is read straight after prepare(), before any
+ *  block: one that follows a parameter is worked out there too, from
+ *  ProcessSpec::params. Without the const it is not seen, which a
  *  static_assert below reports. */
 template <typename T, typename = void>
 struct HasLatency : std::false_type {};
@@ -3733,8 +3771,10 @@ inline const clap_plugin_latency_t kLatencyExt = {latencyGet};
 // renders. Same trait pattern as latency: a DSP that rings declares
 // `tailSamples()`, everything else neither declares nor pays for it.
 /** Whether T rings on after its input stops: true when it declares
- *  `tailSamples() const`, in samples. Like latencySamples, a declaration
- *  without the const is not seen, and a static_assert below says so. */
+ *  `tailSamples() const`, in samples. Like latencySamples, it is read straight
+ *  after prepare(), so one that follows a parameter is worked out there from
+ *  ProcessSpec::params as well; and a declaration without the const is not
+ *  seen, and a static_assert below says so. */
 template <typename T, typename = void>
 struct HasTail : std::false_type {};
 /** The match for HasTail: T declares `tailSamples() const`. */
