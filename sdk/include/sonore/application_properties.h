@@ -50,8 +50,8 @@
 // two copies of the application. With the process lock on (always, for the
 // common file) every read and write holds an OS file lock on "<file>.lock"
 // beside it: LockFileEx on Windows, flock elsewhere. The lock dies with its
-// process, so a crash never leaves the file locked. The write itself goes
-// through a temporary and a rename, like UserSettings.
+// process, so a crash never leaves the file locked; the lock file itself
+// stays. The write goes through a temporary and a rename, like UserSettings.
 //
 // A lock alone keeps a file whole and still loses what is in it: each copy
 // wrote every value as it had read them at its start, so whichever saved last
@@ -59,6 +59,12 @@
 // writes only what THIS object set, removed or cleared over what is there --
 // with or without the lock, since two windows of one application share the
 // user's file as well. Of two that changed the same key, the later save wins.
+//
+// Two that save in the same few milliseconds would both read the old file, and
+// the second undo the first: every save takes the lock for that, whatever the
+// option says. What the option decides is what happens without it. Off, for
+// the user's file, a lock that cannot be had -- a file system that has none,
+// somebody holding it for a second -- does not stop the save.
 //
 // ── A file that cannot be read ─────────────────────────────────────────────
 //
@@ -627,9 +633,11 @@ public:
     int millisecondsBeforeSaving = 3000;
     /** How save() writes the file; XML unless changed. */
     StorageFormat storageFormat = StorageFormat::storeAsXML;
-    /** Hold an OS file lock around every read and write, for a file more
-     *  than one process writes. ApplicationProperties turns it on for the
-     *  machine-wide file. */
+    /** Never read or write without holding an OS file lock on "<file>.lock",
+     *  for a file more than one process writes: a save or a load fails when
+     *  it cannot be had. Without this a save still takes the lock when it
+     *  can, and goes ahead when it cannot. ApplicationProperties turns it on
+     *  for the machine-wide file. */
     bool useProcessLock = false;
 
     /** The full path these options name, or empty when there is nowhere --
@@ -696,10 +704,14 @@ public:
 
   /** The value as a number written with '.', whatever the host's locale;
    *  `fallback` when it is missing or does not start with a number. Text
-   *  after the number is ignored: "2.5 dB" gives 2.5. */
+   *  after the number is ignored: "2.5 dB" gives 2.5. The values that are
+   *  not numbers, "inf", "-inf" and "nan", are read back too, as setValue()
+   *  writes them. */
   double getDoubleValue(const std::string& key, double fallback = 0.0) const {
     const std::string text = getValue(key);
     if (text.empty()) return fallback;
+    double special = 0.0;
+    if (numtext::parseNotFinite(text, &special)) return special;
     return numtext::parseOr(text, fallback);
   }
 
@@ -834,10 +846,10 @@ public:
   }
 
   /**
-   * Write the file now, in the configured format, atomically, under the
-   * process lock if there is one. False if it could not be written -- a
-   * read-only folder, doNotSave, a lock another process held for a second --
-   * and the change then stays unsaved.
+   * Write the file now, in the configured format, atomically, under a lock
+   * on "<file>.lock". False if it could not be written -- a read-only folder,
+   * doNotSave, with useProcessLock a lock another process held for a second
+   * -- and the change then stays unsaved.
    *
    * What this object changed since it last read or wrote the file goes over
    * what the file holds now; the rest is the file's, and values another copy
@@ -851,11 +863,10 @@ public:
     if (options_.doNotSave || file_.empty()) return false;
     const size_t cut = file_.find_last_of("/\\");
     if (cut != std::string::npos && !ensureDirectory(file_.substr(0, cut))) return false;
-    std::unique_ptr<detail::props::FileLock> processLock;
-    if (options_.useProcessLock) {
-      processLock.reset(new detail::props::FileLock(file_ + ".lock", detail::props::kLockTimeoutMs));
-      if (!processLock->isLocked()) return false;
-    }
+    // Held from the read to the write, by every save: another copy's change
+    // that lands between the two would be undone.
+    const detail::props::FileLock processLock(file_ + ".lock", detail::props::kLockTimeoutMs);
+    if (options_.useProcessLock && !processLock.isLocked()) return false;
     detail::props::Values merged = values_;
     bool damaged = false;
     std::vector<uint8_t> bytes;
