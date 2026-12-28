@@ -29439,6 +29439,57 @@ static void testThreadPool() {
     check(after.load() == 1, "and runs it");
   }
 
+  // -- What a dropped job captured is the caller's, and may use the pool --
+  //
+  // A sample freed in the background is freed by a job: dropped with another
+  // that held it, it came back to the pool under the pool's own lock, and the
+  // thread that cancelled stopped there. So on a thread that can be left.
+  for (const bool closing : {false, true})
+    for (const bool lastOwner : {false, true}) {
+      struct Told {
+        std::atomic<int> gone{0};
+        std::atomic<bool> back{false};
+      };
+      struct Captured {
+        std::shared_ptr<ThreadPool> owner; // of the pool, or nobody
+        ThreadPool& pool;
+        std::shared_ptr<Told> told;
+        ~Captured() {
+          pool.addJob([](const std::atomic<bool>&) {});
+          if (pool.numJobsOutstanding() > 0) ++told->gone;
+        }
+      };
+      auto told = std::make_shared<Told>();
+      auto pool = std::make_shared<ThreadPool>(1);
+      ThreadPool* const raw = pool.get();
+      raw->addJob([](const std::atomic<bool>& stop) {
+        while (!stop.load()) std::this_thread::yield();
+      });
+      {
+        std::shared_ptr<Captured> held(new Captured{lastOwner ? pool : nullptr, *raw, told});
+        raw->addJob([held](const std::atomic<bool>&) {});
+      }
+      if (lastOwner) pool.reset();
+      std::thread caller([raw, told, closing] {
+        if (closing) raw->close();
+        else raw->cancelPendingJobs();
+        told->back.store(true);
+      });
+      for (int k = 0; k < 5000 && !told->back.load(); ++k)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      const bool back = told->back.load();
+      std::snprintf(msg, sizeof(msg), "a dropped job's capture may use the pool%s: %s returns",
+                    lastOwner ? ", and own it" : "", closing ? "close()" : "cancelPendingJobs()");
+      check(back && told->gone.load() == 1, msg);
+      if (back) {
+        caller.join();
+        check(lastOwner || (raw->waitForAll(5000) && raw->numJobsOutstanding() == 0), "and nothing is left counted");
+      } else {
+        caller.detach();
+        if (!lastOwner) new std::shared_ptr<ThreadPool>(pool); // it is still in there
+      }
+    }
+
   // -- A throwing job does not take its worker with it --
   //
   // One bad sample loader would otherwise silently reduce the pool to nothing,

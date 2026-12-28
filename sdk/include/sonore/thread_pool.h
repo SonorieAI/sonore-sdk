@@ -193,13 +193,16 @@ public:
    * user notices.
    */
   void cancelPendingJobs() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    outstanding_ -= (int) queue_.size();
-    queue_.clear();
-    // Every job running NOW is told, under the same lock that hands jobs out:
-    // one started before this sees its flag set, and one started after it is
-    // registered with a fresh flag, with no window between the two.
-    stopRunningLocked();
+    std::deque<Job> dropped;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      dropped.swap(queue_);
+      // Every job running NOW is told, under the same lock that hands jobs out:
+      // one started before this sees its flag set, and one started after it is
+      // registered with a fresh flag, with no window between the two.
+      stopRunningLocked();
+    }
+    discard(dropped);
   }
 
   /**
@@ -223,16 +226,17 @@ public:
    * twice by a host that is confused is not a crash worth having.
    */
   void close() {
+    std::deque<Job> dropped;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (closing_) return;
       closing_ = true;
-      outstanding_ -= (int) queue_.size();
-      queue_.clear();
+      dropped.swap(queue_);
       stopRunningLocked();
     }
     condition_.notify_all();
     numThreads_.store(0, std::memory_order_relaxed);
+    if (!discard(dropped)) return;
     std::lock_guard<std::mutex> joining(joinMutex_);
     for (std::thread& worker : workers_)
       if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) worker.join();
@@ -498,6 +502,24 @@ private:
     }
     // Out of the workgroup before the thread ends, on the thread that joined.
     token.leave();
+  }
+
+  /** Destroy jobs taken out of the queue, and count them as done. Without the
+   *  lock: what a job captured is the caller's, and one whose destructor came
+   *  back to the pool -- to add a job that frees a sample -- waited for the
+   *  lock its own thread held, for ever. Counted afterwards, as in work().
+   *  False when one of them had the last reference to the pool's owner, and
+   *  the pool is gone. */
+  bool discard(std::deque<Job>& dropped) {
+    if (dropped.empty()) return true;
+    const std::weak_ptr<char> alive = lifetime_;
+    const int count = (int) dropped.size();
+    dropped.clear();
+    if (alive.expired()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    outstanding_ -= count;
+    if (outstanding_ == 0) idle_.notify_all();
+    return true;
   }
 
   /** Ask every running job to stop. Called with mutex_ held. */
