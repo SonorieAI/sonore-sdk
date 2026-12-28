@@ -28,6 +28,7 @@
 
 static std::atomic<int> g_opens{0}, g_loudBlocks{0};
 static std::atomic<bool> g_unplug{false};
+static std::atomic<int> g_refusals{0}; // how many of the next opens find no device
 
 namespace sonore {
 namespace standalone {
@@ -40,6 +41,11 @@ public:
   const std::string& error() const { return error_; }
   bool takeDeviceLost() { return lost_.exchange(false); }
   bool open(RenderFn render) {
+    if (g_refusals > 0) {
+      --g_refusals;
+      error_ = "no output device";
+      return false;
+    }
     render_ = std::move(render);
     ++g_opens;
     return true;
@@ -121,6 +127,7 @@ int main() {
       if (!whilePlaying([&] { return g_loudBlocks > first + 3; })) continue;
       sounded = true;
       const int opensBefore = g_opens;
+      g_refusals = 1; // Windows has not named another default yet
       g_unplug = true;
       if (!whilePlaying([] { return !g_unplug.load(); })) continue;
       lost = true;
@@ -131,8 +138,23 @@ int main() {
     check(sounded, "and plays with sound");
     check(lost, "the device goes away");
     check(wentOn, "and the sound goes on, on another");
-    check(opened == 1, "opened once more");
+    check(opened == 1 && g_refusals == 0, "asked for again when there was none at first, and opened once");
     check(v.stats().audioDeviceOpen && v.stats().audioError.empty(), "which is what the component says");
+
+    // And with nothing else to play on: said, and not asked for ever.
+    g_refusals = 1 << 20;
+    g_unplug = true;
+    const auto from = std::chrono::steady_clock::now();
+    while (v.stats().audioError.empty() && std::chrono::steady_clock::now() - from < std::chrono::seconds(20)) {
+      if (!v.isPlaying()) {
+        v.setPlayPosition(0.0);
+        v.play();
+      }
+      v.update();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(v.stats().audioError == "no output device" && !v.stats().audioDeviceOpen,
+          "with no other device the component says that instead");
   }
   sonore::pathio::remove(file.c_str());
   std::printf(g_failures == 0 ? "VIDEO DEVICE LOST TEST PASSED\n" : "VIDEO DEVICE LOST TEST FAILED\n");

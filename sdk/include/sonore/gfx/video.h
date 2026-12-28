@@ -1567,11 +1567,14 @@ private:
     // The device: open while the soundtrack is wanted at all.
     const bool wantDevice = audioWanted_ && !audioFailed_ && hasAudio_;
     if (wantDevice && !output_) {
+      if (videoSteadySeconds() < reopenAt_) return;
       lock.unlock();
       std::string why;
       const bool opened = openDevice(reader, why);
       lock.lock();
-      if (!opened) {
+      if (!opened && videoSteadySeconds() < reopenUntil_) {
+        reopenAt_ = videoSteadySeconds() + 0.2;
+      } else if (!opened) {
         audioFailed_ = true;
         stats_.audioError = why;
         pendingError_ = "the soundtrack cannot play: " + why;
@@ -1591,7 +1594,10 @@ private:
     if (!output_) return;
     if (output_->takeDeviceLost()) {
       // Unplugged, say: its thread has ended and nothing empties the ring any
-      // more. Closed here; the next pass opens what the default is now.
+      // more. Closed here; the next pass opens what the default is now. The
+      // loss can be told before Windows has another default, so for two
+      // seconds one that does not open is asked for again.
+      reopenUntil_ = videoSteadySeconds() + 2.0;
       lock.unlock();
       closeDevice();
       lock.lock();
@@ -1766,6 +1772,7 @@ private:
   VideoPlaybackStats stats_;
   bool audioWanted_ = false, audioFailed_ = false;
   bool gateOpen_ = false; // worker thread only: what it last told render()
+  double reopenAt_ = 0.0, reopenUntil_ = 0.0; // worker thread only: after a lost device
   std::atomic<bool> gate_{false};
   std::atomic<uint32_t> flushRequest_{0}, flushDone_{0};
   std::atomic<float> volume_{1.0f};
