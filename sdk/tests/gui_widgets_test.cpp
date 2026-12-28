@@ -340,6 +340,31 @@ void testColourSelector() {
   press(router, KeyPress::Return);
   check(sel.currentColour() == Colour(255, 0, 0, 0x80), "eight typed digits set the alpha too");
 
+  // The keyboard in the field and nothing typed: the wheel over a slider, or
+  // the plugin, moves the colour, and the field gave the old one back as it
+  // lost the keyboard.
+  {
+    sel.setCurrentColour(Colour(100, 50, 50), false);
+    click(router, centreOf(sel.hexEditor()));
+    router.mouseWheel(centreOf(sel.channelSlider(1)), 1.0f);
+    const Colour wheeled = sel.currentColour();
+    check(router.focused() == &sel.hexEditor() && wheeled.g > 50 && sel.hexEditor().getText() == sel.hexString(),
+          "an untouched field with the keyboard follows the colour");
+    changes = 0;
+    router.setFocus(nullptr);
+    check(sel.currentColour() == wheeled && changes == 0, "and changes nothing as it loses it");
+    router.setFocus(&sel.hexEditor());
+    sel.setCurrentColour(Colour(1, 2, 3), false);
+    press(router, KeyPress::Return);
+    check(sel.currentColour() == Colour(1, 2, 3) && changes == 0, "nor on Return after the plugin set a colour");
+    type(router, 'a', true);
+    typeText(router, "ff0010");
+    sel.setCurrentColour(Colour(4, 5, 6), false);
+    check(sel.hexEditor().getText() == "ff0010", "what is being typed is left alone");
+    router.setFocus(nullptr);
+    check(sel.currentColour() == Colour(255, 0, 16) && changes == 1, "and set as the field loses the keyboard");
+  }
+
   // Black keeps the hue it was reached from.
   sel.setHSV(0.6f, 1.0f, 1.0f, false);
   sel.setCurrentColour(Colour(0, 0, 0));
