@@ -1166,12 +1166,29 @@ private:
       case WM_CHAR:
       case WM_SYSKEYDOWN:
       case WM_MOUSEWHEEL:
-      case WM_MOUSEHWHEEL:
         if (HWND child = (HWND) owner_->peerHandle()) {
           *result = SendMessageW(child, message, wp, lp);
           return true;
         }
         return false;
+
+      // What Alt with a letter types, which the child drops after the shortcut
+      // it was; left here, Windows looked for a menu of that letter as well.
+      // Alt+Space comes back: DefWindowProc in a child hands it to the parent.
+      // It is Windows' then, for the window menu -- passed down again it would
+      // go round until the stack ended, as WM_MOUSEHWHEEL did, which nothing in
+      // the child takes and which is not passed down for that reason. The flag
+      // is no member: that menu can close, and delete, this window.
+      case WM_SYSCHAR: {
+        static thread_local HWND passing = nullptr; // a UI thread each, as message_box.h
+        HWND child = (HWND) owner_->peerHandle();
+        if (!child || passing == hwnd_) return false;
+        const HWND outer = passing;
+        passing = hwnd_;
+        *result = SendMessageW(child, message, wp, lp);
+        passing = outer;
+        return true;
+      }
 
       case WM_ERASEBKGND:
         *result = 1;

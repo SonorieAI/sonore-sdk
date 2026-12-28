@@ -260,6 +260,59 @@ static void testDocumentWindow() {
               content.keys[1].is(KeyPress::Left),
           "a character and a key sent to the frame reach the focused component");
 
+    // ── what the content has no use for, Windows sends back up to the frame ──
+    {
+      static HWND watched = nullptr;
+      static WNDPROC frameProc = nullptr, childProc = nullptr;
+      static int menusAsked = 0, sideways = 0;
+      const WNDPROC watch = [](HWND h, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (m == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU) { // not opened: it would wait for somebody
+          ++menusAsked;
+          return 0;
+        }
+        if (m == WM_MOUSEHWHEEL && h == watched) ++sideways;
+        return CallWindowProcW(h == watched ? frameProc : childProc, h, m, wp, lp);
+      };
+      watched = frame;
+      const HWND inside = (HWND) w.getContentHandle();
+      frameProc = (WNDPROC) GetWindowLongPtrW(frame, GWLP_WNDPROC);
+      childProc = (WNDPROC) GetWindowLongPtrW(inside, GWLP_WNDPROC);
+      SetWindowLongPtrW(frame, GWLP_WNDPROC, (LONG_PTR) watch);
+      SetWindowLongPtrW(inside, GWLP_WNDPROC, (LONG_PTR) watch);
+      // It went down again and up again until the stack ended.
+      SendMessageW(inside, WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+      check(sideways == 1, "a sideways wheel over the content passes the frame once");
+
+      MouseRouter* router = w.getPeer().router();
+      router->setFocus(nullptr);
+      int taken = 0;
+      router->onUnhandledKey = [&](const KeyPress& k) {
+        if (!k.altDown || k.character != 'f') return false;
+        ++taken;
+        return true;
+      };
+      BYTE keys[256], saved[256];
+      GetKeyboardState(keys);
+      std::memcpy(saved, keys, sizeof(keys));
+      keys[VK_MENU] = keys[VK_LMENU] = 0x80;
+      SetKeyboardState(keys);
+      const LPARAM alt = (LPARAM) 1 << 29;
+      const auto altWith = [&](char key, char types) {
+        SendMessageW(frame, WM_SYSKEYDOWN, (WPARAM) key, alt);
+        SendMessageW(frame, WM_SYSCHAR, (WPARAM) types, alt);
+      };
+      altWith('F', 'f');
+      check(taken == 1 && menusAsked == 0, "Alt+F, a shortcut of the program's, asks Windows for no menu");
+      altWith('G', 'g');
+      check(menusAsked == 1, "Alt+G, which is nobody's, does");
+      altWith(VK_SPACE, ' ');
+      check(menusAsked == 2, "and Alt+Space asks for the window's, once");
+      SetKeyboardState(saved);
+      router->onUnhandledKey = nullptr;
+      SetWindowLongPtrW(frame, GWLP_WNDPROC, (LONG_PTR) frameProc);
+      SetWindowLongPtrW(inside, GWLP_WNDPROC, (LONG_PTR) childProc);
+    }
+
     // ── title, always on top, alpha ──
     w.setName("Renamed window");
     wchar_t text[64] = {0};
@@ -1161,10 +1214,10 @@ static void testTray() {
     check(stats.modifies == mods + 4 && stats.failures == fails, "the balloon shown and hidden: two more");
     HWND hwnd = (HWND) tray.getNativeHandle();
     // The shell's side of a click, version 4: the event in LOWORD(lParam).
-    SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
-                 MAKELPARAM(WM_LBUTTONUP, SystemTrayIconComponent::kIconId));
-    SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
-                 MAKELPARAM(WM_LBUTTONDBLCLK, SystemTrayIconComponent::kIconId));
+    // A double click is all four of these, the last of them no click of its own.
+    for (const UINT event : {WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP})
+      SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
+                   MAKELPARAM(event, SystemTrayIconComponent::kIconId));
     SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
                  MAKELPARAM(WM_RBUTTONUP, SystemTrayIconComponent::kIconId));
     SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
@@ -1172,6 +1225,11 @@ static void testTray() {
     check(clicks == 1 && doubles == 1 && rights == 1 && balloons == 1,
           "a click, a double click, a right click and a balloon click each arrive once");
     check(tray.downs == 2 && tray.menus == 1, "and as the Component's mouseDown and contextMenu");
+    // A double click whose button comes up off the icon, then a click.
+    for (const UINT event : {WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP})
+      SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
+                   MAKELPARAM(event, SystemTrayIconComponent::kIconId));
+    check(clicks == 2 && doubles == 2, "a click after a double click let go elsewhere is a click");
     // Explorer restarting.
     SendMessageW(hwnd, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
     check(tray.isInTray() && stats.adds == adds + 2, "TaskbarCreated adds the icon again");

@@ -456,8 +456,18 @@ private:
     if (self && message == kCallbackMessage) {
       try {
         switch (LOWORD(lp)) {
-          case WM_LBUTTONUP: self->handleTrayClick(false, 1); break;
-          case WM_LBUTTONDBLCLK: self->handleTrayClick(false, 2); break;
+          // A double click is DOWN, UP, DBLCLK, UP, and its second UP is not
+          // another click. A new press forgets one that never came: the
+          // button can come up somewhere else.
+          case WM_LBUTTONDOWN: self->doubleClickHeld_ = false; break;
+          case WM_LBUTTONUP:
+            if (self->doubleClickHeld_) self->doubleClickHeld_ = false;
+            else self->handleTrayClick(false, 1);
+            break;
+          case WM_LBUTTONDBLCLK:
+            self->doubleClickHeld_ = true; // first: the handler may delete the component
+            self->handleTrayClick(false, 2);
+            break;
           case WM_RBUTTONUP: self->handleTrayClick(true, 1); break;
           case NIN_BALLOONUSERCLICK: self->handleBalloonClick(); break;
           default: break;
@@ -475,6 +485,7 @@ private:
   HWND hwnd_ = nullptr;
   HICON icon_ = nullptr;
   bool added_ = false;
+  bool doubleClickHeld_ = false; // reported, and the button not up yet
   std::string infoTitle_, infoText_;
 #elif defined(__APPLE__)
   id statusButton() const { return item_ ? detail::tray::objc<id>(item_, "button") : nullptr; }

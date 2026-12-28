@@ -767,6 +767,20 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_include_directories(android_midi_test PRIVATE tests/android_shim)
     add_test(NAME android_midi COMMAND android_midi_test)
 
+    # Two iOS editors in one process, on a runtime of the test's own: the UIKit
+    # window as the iOS syntax checks read it, and run.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+      add_executable(uikit_window_test tests/uikit_window_test.cpp)
+      target_link_libraries(uikit_window_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+      target_include_directories(uikit_window_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/au_shim")
+      target_compile_options(uikit_window_test PRIVATE -U__linux__)
+      target_compile_definitions(uikit_window_test PRIVATE __APPLE__=1
+        SONORE_APPLE_SYNTAX_CHECK=1 SONORE_IOS_SYNTAX_CHECK=1)
+      # The window looks CoreGraphics up in the program by name.
+      set_target_properties(uikit_window_test PROPERTIES ENABLE_EXPORTS ON)
+      add_test(NAME uikit_window COMMAND uikit_window_test)
+    endif()
+
     # A plugin's window in a host's, on a real display server: they skip where
     # there is none. X11 is linked by the tests, which are the host; the SDK
     # opens it by itself.
@@ -1005,6 +1019,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(wasapi_lost_test tests/wasapi_lost_test.cpp)
     target_link_libraries(wasapi_lost_test PRIVATE sonore_sdk)
     add_test(NAME wasapi_lost COMMAND wasapi_lost_test)
+
+    # A video asks its device whether it is gone, against a stand-in for it.
+    add_executable(video_device_lost_test tests/video_device_lost_test.cpp)
+    target_link_libraries(video_device_lost_test PRIVATE sonore_sdk)
+    add_test(NAME video_device_lost COMMAND video_device_lost_test)
   endif()
 
   # What every built plugin EXPORTS, read from the binary: the entry points
@@ -2272,6 +2291,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # alone they passed every time: RUN_SERIAL keeps ctest from starting
   # anything else beside them.
   foreach(_serial audio_sources gui_infra modules editor_soak editor_reload lv2_ui_bridge wasapi_lost
+                  video_device_lost
                   licence_overlay licensed_editor webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.

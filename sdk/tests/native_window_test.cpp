@@ -694,11 +694,15 @@ static void testKeyboardFocusInsideAHost() {
   field.setBounds({10.0f, 10.0f, 200.0f, 24.0f});
   Slider knob;
   knob.setBounds({10.0f, 60.0f, 200.0f, 20.0f});
+  Button rename;
+  rename.setBounds({10.0f, 90.0f, 80.0f, 20.0f});
   page.addChild(&field);
   page.addChild(&knob);
+  page.addChild(&rename);
 
   NativeWindow window;
-  check(window.open(host, page, 240, 100), "a plugin opens in it");
+  rename.onClick = [&]() { window.router()->setFocus(&field); };
+  check(window.open(host, page, 240, 120), "a plugin opens in it");
   HWND hwnd = (HWND) window.handle();
   const float s = window.scale();
   const auto click = [&](float x, float y) {
@@ -714,12 +718,51 @@ static void testKeyboardFocusInsideAHost() {
         "and a host that is a dialog is told the keys are wanted");
   click(60.0f, 70.0f);
   check(GetFocus() == host, "and a click away gives it back");
-  click(60.0f, 20.0f);
+  // A Save button that asks for a name does it as the button comes up.
+  click(40.0f, 100.0f);
+  check(window.router()->focused() == &field && GetFocus() == hwnd,
+        "a button that puts the caret in a field brings it here too");
+  SetFocus(host);
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  SendMessageW(hwnd, WM_MOUSEMOVE, 0, at((int) (60 * s), (int) (20 * s)));
+  check(GetFocus() == host, "a user who then goes back to the host keeps it there");
+  click(60.0f, 70.0f);
+  window.onTick = [&]() { window.router()->setFocus(&field); };
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == hwnd, "a field the plugin's own clock puts the caret in has it");
+  window.onTick = nullptr;
+  click(60.0f, 70.0f);
+  check(GetFocus() == host, "until that field is left");
+  window.router()->onUnhandledKey = [&](const KeyPress&) {
+    window.router()->setFocus(&field);
+    return true;
+  };
+  holdKey(VK_CONTROL, true);
+  SendMessageW(hwnd, WM_KEYDOWN, 'R', 0);
+  holdKey(VK_CONTROL, false);
+  check(GetFocus() == hwnd, "and one that a shortcut puts it in");
+  // Another window of the program's is the one in use, and the clock moves the
+  // caret here: SetFocus would bring this one's host to the front.
+  click(60.0f, 70.0f);
+  HWND other = CreateWindowExW(0, L"STATIC", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, nullptr,
+                               nullptr, GetModuleHandleW(nullptr), nullptr);
+  SetFocus(other);
+  window.onTick = [&]() { window.router()->setFocus(&field); };
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == other && GetActiveWindow() == other,
+        "a caret the clock moves in a window behind takes nothing from the one in use");
+  window.onTick = nullptr;
+  SetFocus(host);
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == hwnd, "and has the keyboard once its own window is in use again");
+  DestroyWindow(other);
+  SetFocus(hwnd);
   window.close();
   check(GetFocus() == host, "as does closing in the middle of typing");
 
   page.removeChild(&field);
   page.removeChild(&knob);
+  page.removeChild(&rename);
   DestroyWindow(host);
 }
 
@@ -1492,10 +1535,9 @@ int main() {
 
       // The host window dragged to a monitor with another DPI. A CHILD window
       // never receives WM_DPICHANGED; per-monitor-aware Windows sends it
-      // WM_DPICHANGED_AFTERPARENT instead, which went unhandled, so an
-      // embedded editor kept the scale it had until a host happened to call
-      // setScale. Here the editor holds a scale that is not this window's
-      // (as after a monitor change) and is sent the message.
+      // WM_DPICHANGED_AFTERPARENT instead. A scale the host gave outlives it:
+      // the host sized its window by that scale, and an editor drawn at the
+      // monitor's was cut off in it, or filled a part of it.
       {
         typedef UINT(WINAPI * GetDpiForWindowFn)(HWND);
         HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -1505,9 +1547,26 @@ int main() {
         focusEditor.setScale(actual * 2.0f);
         SendMessageW(child, 0x02E3 /* WM_DPICHANGED_AFTERPARENT */, 0, 0);
         char line[200];
-        std::snprintf(line, sizeof(line), "an embedded editor takes its window's DPI when the parent's "
+        std::snprintf(line, sizeof(line), "an editor keeps the scale its host gave when the parent's DPI "
                       "changes (scale %.2f, window %.2f)", (double) focusEditor.scale(), (double) actual);
-        check(std::fabs(focusEditor.scale() - actual) < 0.01f, line);
+        check(std::fabs(focusEditor.scale() - actual * 2.0f) < 0.01f, line);
+
+        // Nobody gave this one a scale, and it follows the monitor. The
+        // message a top-level window gets puts its scale wrong first, as a
+        // move from another monitor leaves it.
+        Component ownPage;
+        NativeWindow own;
+        float laidOutAt = 0.0f;
+        own.onResized = [&]() { laidOutAt = own.scale(); };
+        check(own.open(hostFrame, ownPage, 200, 100), "a window with no scale but its own opens");
+        HWND ownHwnd = (HWND) own.handle();
+        SendMessageW(ownHwnd, 0x02E0 /* WM_DPICHANGED */, MAKEWPARAM(240, 240), 0);
+        const bool moved = std::fabs(own.scale() - 2.5f) < 0.01f;
+        laidOutAt = 0.0f;
+        SendMessageW(ownHwnd, 0x02E3, 0, 0);
+        check(moved && std::fabs(own.scale() - actual) < 0.01f, "and takes its window's when the parent's changes");
+        check(std::fabs(laidOutAt - actual) < 0.01f, "with its content told to lay itself out again");
+        own.close();
       }
       focusEditor.close();
     } else {
