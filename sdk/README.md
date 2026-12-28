@@ -331,7 +331,28 @@ channel from 0 to 15, while `getChannel()` answers 1 to 16, as MIDI is written:
 signal (a look-ahead limiter, a convolver) must declare
 `int latencySamples() const`, or the host cannot time-align it and every
 parallel mix it sits in is silently smeared. The wrapper reports it, and tells
-the host again when it changes at a new sample rate.
+the host again when it changes.
+
+A latency or a tail that follows a control, such as a look-ahead switch or a
+decay, is worked out in `prepare()` as well as in `process()`. A host opens a
+session, prepares the plugin and asks for both before it plays a sample, so
+`prepare()` is handed what the parameters are set to:
+
+```cpp
+void prepare(const sonore::ProcessSpec& spec) {
+  sampleRate = spec.sampleRate;
+  if (spec.params) setLookahead(spec.params[2]); // null in a test that gives none
+}
+void process(sonore::AudioBlock<float>& io, const float* p) {
+  setLookahead(p[2]); // it may move while the plugin runs
+  ...
+}
+int latencySamples() const { return lookaheadSamples; }
+```
+
+`spec.params` are plain values in the table's order, as in `process()`, and valid
+only during `prepare()`. An LV2 host hands a plugin its parameters with the first
+block, so there `prepare()` may still see the defaults.
 
 **Musical time** is opt-in the same way: declare `setTransport` and the wrapper
 calls it before every block, so a delay can lock to eighth notes and an LFO can
@@ -353,8 +374,8 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | Declare | and |
 | --- | --- |
 | `float readout(int index) const` | what a parameter marked `readOnly` shows: asked after every block, in its own units. Hosts and the editor follow it, nobody can write to it, and no session or preset keeps it. The ducker example has one |
-| `int latencySamples() const` | the host is told the delay, and told again when it changes |
-| `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render; `INT_MAX` for one that never ends |
+| `int latencySamples() const` | the host is told the delay, and told again when it changes. One that follows a control reads `spec.params` in `prepare()` too (above) |
+| `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render; `INT_MAX` for one that never ends. The same goes for one that follows a control |
 | `float gainReduction() const` | the page's `sonore.gr` / `onGR(cb)` shows it, in positive dB: forward a dynamics class's own (`return comp.gainReduction();`) and a gain-reduction meter has something to read |
 | `void reset()` | a host's "start over" calls it instead of `prepare()` (see below) |
 | `void saveState(sonore::StateBag&) const` / `void loadState(const sonore::StateBag&)` | extra state (a learned value; a file path, through `setFile()`) is saved with the session; include `<sonore/state_bag.h>` before the struct |
@@ -418,8 +439,9 @@ _sonore_midi_ptr,_sonore_midi_count,_sonore_wants_midi,_sonore_latency
 The module is driven from an AudioWorklet. Built with these flags it runs its
 C++ constructors in an export of its own, which nothing calls for you: after
 instantiating it, call `_initialize()` once if it is there, before anything
-else, or a table a constructor fills in stays zero. Then `sonore_init(sampleRate)`
-once, and per call write up to `sonore_max_frames()` (128) frames of planar float
+else, or a table a constructor fills in stays zero. Then write the parameter
+values at `sonore_params_ptr()`, call `sonore_init(sampleRate)` once (the DSP's
+`prepare()` is handed them), and per call write up to `sonore_max_frames()` (128) frames of planar float
 input at `sonore_in_ptr()` (channel stride 128, two channels), the parameter
 values at `sonore_params_ptr()`, any MIDI as `[frame, status, data1, data2]`
 quads at `sonore_midi_ptr()` with `sonore_midi_count(n)`, call

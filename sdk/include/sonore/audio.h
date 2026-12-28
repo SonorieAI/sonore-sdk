@@ -160,6 +160,25 @@ struct ProcessSpec {
    *  prepare(): LV2 calls one for it and a VST3 host stops the plugin to
    *  change the mode, but elsewhere it may not come before the bounce does. */
   bool offline = false;
+  /** What the parameters are set to: the same plain values, in the table's
+   *  order, that process() is handed. Valid only DURING prepare(); copy what
+   *  is needed. Null when whoever prepares the DSP has none to give, as in a
+   *  test that fills this struct itself, so check it.
+   *
+   *  For latencySamples() and tailSamples(). A host opens a session, prepares
+   *  the plugin and then asks for both, before the first process(). A
+   *  look-ahead or a decay that follows a control is worked out from here as
+   *  well as in process(), or the host is told the answer for the defaults,
+   *  and a track plays or is bounced out of line:
+   *
+   *      void prepare(const sonore::ProcessSpec& spec) {
+   *        rate = spec.sampleRate;
+   *        if (spec.params) lookahead = msToSamples(spec.params[kLookahead]);
+   *      }
+   *
+   *  The first block may still bring other values: an LV2 host hands them
+   *  over with the audio and not before, and automation moves them. */
+  const float* params = nullptr;
 };
 
 /** A non-owning view over planar channel data. The host owns the buffers; the

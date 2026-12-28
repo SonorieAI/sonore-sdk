@@ -28,6 +28,7 @@ struct SonoreDsp {
   }
   sonore::ProcessSpec spec;
   sonore::TransportInfo song;
+  float gainAtPrepare = -1.0f;
   int prepares = 0, note = -1, noteAt = -1, channel = -1, ended = -1;
   float velocity = 0.0f, tuned = 0.0f;
   bool offline = false, keyed = false;
@@ -43,6 +44,7 @@ struct SonoreDsp {
   std::vector<float> room; // as a delay line is: made again by every prepare()
   void prepare(const sonore::ProcessSpec& s) {
     spec = s;
+    gainAtPrepare = s.params ? s.params[0] : -1.0f;
     ++prepares;
     room = std::vector<float>(4096 + (size_t) (prepares % 7) * 512, 0.0f);
   }
@@ -489,10 +491,12 @@ int main() {
     Host host;
     Buffers io;
     check(render(host, io, 0, 64) == kAudioUnitErr_Uninitialized, "not before it is initialised");
+    host.gain(3.0f);
     check(host.format(kIn, 0, 48000, 2) == noErr && host.format(kOut, 0, 48000, 2) == noErr &&
               host.set(kAudioUnitProperty_MaximumFramesPerSlice, (UInt32) 256) == noErr &&
               host.initialize() == noErr,
           "it takes a format and a block size and initialises");
+    check(host.dsp().gainAtPrepare == 3.0f, "and prepare() is handed the settings it already has");
     check(host.dsp().spec.sampleRate == 48000 && host.dsp().spec.maximumBlockSize == 256 &&
               host.dsp().spec.numChannels == 2 && !host.dsp().spec.offline,
           "and the DSP was prepared for them");

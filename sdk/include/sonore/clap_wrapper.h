@@ -1531,8 +1531,9 @@ inline void snapshotParams(Instance* inst) {
  *  set when a copy is torn -- except on the very first block, which had no
  *  set to keep and took the torn copy as it was. Under load that was one
  *  block in about 800,000 in the state-race test: the first one after
- *  activation, with a state loading beside it. Done where the first prepare
- *  is, on the main thread, where a state load cannot be half-way through. */
+ *  activation, with a state loading beside it. Every prepare takes one, on
+ *  the main thread, where a state load cannot be half-way through; this is
+ *  for the standalone, whose window opens before its audio does. */
 inline void primeParamsBlock(Instance* inst) {
   if (inst->paramsSnapped) return;
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->paramsBlock[i] = settingOf(*inst, i);
@@ -2303,8 +2304,13 @@ inline void prepareDsp(Instance* inst) {
   spec.maximumBlockSize = inst->maxFrames;
   spec.numChannels = inst->mainChannels;
   spec.offline = inst->offline;
+  // Taken now, not left over from the last block: a session loaded since is
+  // what a latency or a tail that follows a control has to be worked out
+  // from, and the host asks for both before the first block. It is also the
+  // whole set that block falls back on (see snapshotParams).
+  snapshotParams(inst);
+  spec.params = inst->paramsBlock;
   inst->dsp.prepare(spec);
-  primeParamsBlock(inst);
   // The load meter judges each block against its deadline, which is frames
   // over THIS rate. Nothing ever told it, so it assumed 48 kHz in every
   // format: at 96 kHz the editor showed half the real load.
@@ -3515,7 +3521,9 @@ inline void announceRestoredPreset(Instance* inst) {
 /** Whether T reports a latency: true when it declares
  *  `int latencySamples() const`, in samples at the current rate. The wrapper
  *  reports it to the host, delays the bypass dry path by it, and asks for a
- *  restart when it changes. Without the const it is not seen, which a
+ *  restart when it changes. It is read straight after prepare(), before any
+ *  block: one that follows a parameter is worked out there too, from
+ *  ProcessSpec::params. Without the const it is not seen, which a
  *  static_assert below reports. */
 template <typename T, typename = void>
 struct HasLatency : std::false_type {};
@@ -3733,8 +3741,10 @@ inline const clap_plugin_latency_t kLatencyExt = {latencyGet};
 // renders. Same trait pattern as latency: a DSP that rings declares
 // `tailSamples()`, everything else neither declares nor pays for it.
 /** Whether T rings on after its input stops: true when it declares
- *  `tailSamples() const`, in samples. Like latencySamples, a declaration
- *  without the const is not seen, and a static_assert below says so. */
+ *  `tailSamples() const`, in samples. Like latencySamples, it is read straight
+ *  after prepare(), so one that follows a parameter is worked out there from
+ *  ProcessSpec::params as well; and a declaration without the const is not
+ *  seen, and a static_assert below says so. */
 template <typename T, typename = void>
 struct HasTail : std::false_type {};
 /** The match for HasTail: T declares `tailSamples() const`. */

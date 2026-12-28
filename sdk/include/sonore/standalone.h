@@ -820,11 +820,22 @@ inline void prepare(App& app, double sampleRate, uint32_t maxBlock, bool offline
   // 1 kHz tone was drawn at 500 Hz on a device at 96.
   app.instance.sampleRate = sampleRate;
   app.midiClock.prepare(sampleRate);
+  // Defaults on the FIRST prepare only. This also runs on every device switch
+  // and every driver reset, and writing defaults there snapped every knob back
+  // the moment somebody picked another soundcard -- or the moment an ASIO
+  // driver asked to be reopened, which the user did not do at all.
+  //
+  // Before the DSP's prepare(), which is handed them (ProcessSpec::params),
+  // and before the audio starts, so its first block has a whole set to fall
+  // back on if a preset is loading beside it.
+  initialiseParams(app);
+  clapwrap::snapshotParams(&app.instance);
   ProcessSpec spec;
   spec.sampleRate = sampleRate;
   spec.maximumBlockSize = maxBlock;
   spec.numChannels = standaloneWidth();
   spec.offline = offline;
+  spec.params = app.instance.paramsBlock;
   app.instance.offline = offline;
   // The DSP forgets its voices here, so no key stays lit on the page for a
   // note nothing is sounding -- as every format's prepareDsp() does.
@@ -857,14 +868,6 @@ inline void prepare(App& app, double sampleRate, uint32_t maxBlock, bool offline
       std::fprintf(stderr, "[sonore] the input file plays again at %.0f Hz\n", sampleRate);
     app.fileRateMatches = matches;
   }
-  // Defaults on the FIRST prepare only. This also runs on every device switch
-  // and every driver reset, and writing defaults there snapped every knob back
-  // the moment somebody picked another soundcard -- or the moment an ASIO
-  // driver asked to be reopened, which the user did not do at all.
-  initialiseParams(app);
-  // Before the audio starts, so its first block has a whole set to fall back
-  // on if a preset is loading beside it.
-  clapwrap::primeParamsBlock(&app.instance);
 }
 
 // ── Offline rendering ────────────────────────────────────────────────────────
@@ -882,6 +885,44 @@ inline uint64_t offlineTailFrames(uint32_t tailSamples, double sampleRate) {
   return (uint64_t) tailSamples < cap ? (uint64_t) tailSamples : cap;
 }
 
+/** What a file has to be corrected for: how late the plugin is, and how long
+ *  it rings on, in samples. */
+struct FileDelays {
+  uint32_t latency = 0;
+  uint32_t tail = 0;
+};
+
+/** [main-thread, no audio running] prepare(), and the latency and the tail the
+ *  DSP will have with the settings it is going to run with.
+ *
+ *  Many a DSP works both out in process() alone, where its parameters are, and
+ *  after prepare() still answers for none: a render kept a compressor's
+ *  look-ahead at its start and cut a delay's echoes off at the last input
+ *  sample. A file cannot be told later, as a host is, so such a DSP is run
+ *  for one block of silence first, asked, and prepared afresh. Straight into
+ *  the DSP: the material, the MIDI and the meters see nothing of it. */
+inline FileDelays prepareForFile(App& app, double sampleRate, uint32_t maxBlock, bool offline = false) {
+  prepare(app, sampleRate, maxBlock, offline);
+  FileDelays delays;
+  if constexpr (clapwrap::HasLatency<SonoreDsp>::value || clapwrap::HasTail<SonoreDsp>::value) {
+    Instance* inst = &app.instance;
+    const uint32_t width = standaloneWidth();
+    std::vector<float> silence((size_t) width * maxBlock, 0.0f);
+    float* chans[8];
+    for (uint32_t c = 0; c < width; ++c) chans[c] = silence.data() + (size_t) c * maxBlock;
+    AudioBlock<float> block(chans, width, maxBlock);
+    inst->midi.clear();
+    // The song's tempo, which a synced delay's tail is counted from.
+    clapwrap::sendTransport(inst->dsp, app.midiFileLoaded ? app.midiIn.transportAt(0.0) : TransportInfo());
+    runDspStandalone(inst->dsp, block, inst->paramsBlock, inst->midi, nullptr, 0.0, sampleRate, nullptr,
+                     &app.scratch, offline);
+    delays.latency = clapwrap::dspLatency(inst->dsp);
+    delays.tail = clapwrap::dspTail(inst->dsp);
+    prepare(app, sampleRate, maxBlock, offline);
+  }
+  return delays;
+}
+
 /** Render `seconds` offline at 48 kHz. For instruments, a short phrase is
  *  played programmatically so the render contains sound to judge. */
 inline std::vector<float> renderOffline(App& app, double seconds) {
@@ -890,7 +931,7 @@ inline std::vector<float> renderOffline(App& app, double seconds) {
   // As a bounce: nothing waits for these blocks, and the DSP was told it was
   // monitoring, so a plugin that renders better offline rendered its
   // real-time version into the file.
-  prepare(app, kRate, kBlock, /*offline=*/true);
+  const FileDelays delays = prepareForFile(app, kRate, kBlock, /*offline=*/true);
   // A test asking for the test signal. Offline is where the arpeggio earns its
   // keep -- a render of silence measures nothing and --verify would be grading
   // an empty file -- and it is off everywhere else, so an app somebody opens
@@ -904,7 +945,7 @@ inline std::vector<float> renderOffline(App& app, double seconds) {
     // gets to finish rather than being cut off at its note-off.
     app.framesElapsed = 0;
     total = (uint64_t) (app.midiIn.duration() * kRate) +
-            offlineTailFrames(clapwrap::dspTail(app.instance.dsp), kRate) + (uint64_t) kRate;
+            offlineTailFrames(delays.tail, kRate) + (uint64_t) kRate;
   }
   if (app.fileSource.loaded()) {
     // The material decides, plus the plugin's own tail so a reverb is not
@@ -913,7 +954,7 @@ inline std::vector<float> renderOffline(App& app, double seconds) {
     // subtraction the program can do.
     app.fileSource.rewind();
     total = (uint64_t) app.fileSource.numFrames() +
-            offlineTailFrames(clapwrap::dspTail(app.instance.dsp), kRate);
+            offlineTailFrames(delays.tail, kRate);
   }
   std::vector<float> interleaved;
   interleaved.reserve((size_t) total * 2);
@@ -925,7 +966,7 @@ inline std::vector<float> renderOffline(App& app, double seconds) {
   // much of the material's end: a 1000-frame ramp through a 100-sample delay
   // rendered 100 frames of silence and never its last 100 frames. Held to the
   // same 30 seconds as a tail, so an absurd report cannot run for hours.
-  const uint64_t latency = offlineTailFrames(clapwrap::dspLatency(app.instance.dsp), kRate);
+  const uint64_t latency = offlineTailFrames(delays.latency, kRate);
   const uint64_t run = total + latency;
 
   float left[kBlock], right[kBlock];
@@ -996,7 +1037,7 @@ inline uint64_t captureLive(App& app, double seconds, const char* path) {
 
   const double rate = app.audioInput.sampleRate() > 0.0 ? app.audioInput.sampleRate() : 48000.0;
   constexpr uint32_t kBlock = 128;
-  prepare(app, rate, kBlock);
+  const FileDelays delays = prepareForFile(app, rate, kBlock);
 
   WavRecorder recorder;
   if (!recorder.start(path, rate, 2)) return 0;
@@ -1004,7 +1045,7 @@ inline uint64_t captureLive(App& app, double seconds, const char* path) {
   // A plugin that looks ahead puts everything out that much later: what comes
   // out before is its wait and not the performance, and the last of that is
   // still inside when the time is up. As renderOffline() does.
-  const uint64_t latency = offlineTailFrames(clapwrap::dspLatency(app.instance.dsp), rate);
+  const uint64_t latency = offlineTailFrames(delays.latency, rate);
   const uint64_t total = (uint64_t) (seconds * rate) + latency;
   float left[kBlock], right[kBlock];
   float block[kBlock * 2];
