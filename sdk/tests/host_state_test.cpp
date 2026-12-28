@@ -92,6 +92,45 @@ static void one(const PluginDescription& d) {
     const bool loaded = p->loadState(state.data(), state.size());
     check(loaded && same(p->parameterValue(0), 7.0) && same(block(*p), 7.0) && same(p->parameterValue(0), 7.0),
           n + "loaded over one just set, and it is what was loaded");
+    p->setParameterValue(0, 3.0);
+    const uint8_t rubbish[] = "not a state at all";
+    check(!p->loadState(rubbish, sizeof(rubbish)) && same(block(*p), 3.0) && same(p->parameterValue(0), 3.0),
+          n + "...and a state that is refused leaves the one just set");
+  }
+  {
+    // Blocks go on beside a load that takes its time. The one that ran took
+    // what was set before the load, and the plugin had it on top of the state.
+    auto p = loadPlugin(d);
+    p->prepare(48000.0, kBlock, 2);
+    p->setParameterValue(0, 9.5);
+    block(*p);
+    std::vector<uint8_t> state;
+    p->saveState(state);
+    std::atomic<bool> done{false};
+    std::atomic<float> heard{0.0f};
+    std::atomic<int> blocks{0};
+    std::thread audio([&] {
+      while (!done.load()) {
+        heard.store(block(*p));
+        blocks.fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+      }
+    });
+    const auto played = [&](int more) {
+      const int until = blocks.load() + more;
+      for (int i = 0; i < 2000 && blocks.load() < until; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    int right = 0;
+    for (int i = 0; i < 4; ++i) {
+      played(1);
+      p->setParameterValue(0, 2.0);
+      const bool loaded = p->loadState(state.data(), state.size());
+      played(3);
+      if (loaded && same(heard.load(), 9.5) && same(p->parameterValue(0), 9.5)) ++right;
+    }
+    done.store(true);
+    audio.join();
+    check(right == 4, n + "...nor does a slow load beside the audio end up under it, " + std::to_string(right) + " of 4");
   }
   {
     // What automation played is told to a VST3 plugin's window by the drain,
