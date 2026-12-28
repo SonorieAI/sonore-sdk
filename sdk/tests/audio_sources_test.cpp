@@ -1473,6 +1473,184 @@ void testTransport() {
   buffered.setSource(nullptr);
 }
 
+// The transport's position over a change of rate, the end of a loop, a seek
+// with read-ahead, and looping switched while a buffered source plays.
+void testTransportMoves() {
+  section("AudioTransportSource: rates, loops and seeks while it plays");
+  const int N = 44100;
+  std::vector<std::vector<float>> ramp(1, std::vector<float>((size_t) N));
+  for (int i = 0; i < N; ++i) ramp[0][(size_t) i] = (float) (i + 1) / (float) N;
+
+  // Played on at another rate, as a device changed mid-song does it. The count
+  // stayed in the old rate's samples: half-way through at 96 kHz read as past
+  // the end at 44.1, and the song stopped there.
+  for (double to : {44100.0, 192000.0}) {
+    auto source = memoryOf(ramp);
+    AudioTransportSource t;
+    t.setSource(source.get(), 0, nullptr, 44100.0, 1);
+    t.prepareToPlay(480, 96000.0);
+    t.start();
+    pullAll(t, 1, 48000, 480);
+    t.releaseResources();
+    t.prepareToPlay(480, to);
+    const double at = t.getCurrentPosition();
+    int more = 0;
+    while (t.isPlaying() && more < 400000) {
+      pullAll(t, 1, 480, 480);
+      more += 480;
+    }
+    checkf(std::fabs(at - 0.5) < 1e-4 && std::fabs(more / to - 0.5) < 0.011,
+           "0.5 s into 1 s at 96 kHz, then prepared at %.0f: still at %.4f s, and plays %.3f s more", to, at, more / to);
+    t.setSource(nullptr);
+  }
+  {
+    // The first prepare is a change of rate too: until then the count is in
+    // the source's own samples.
+    auto source = memoryOf(ramp);
+    source->setNextReadPosition(22050);
+    AudioTransportSource t;
+    t.setSource(source.get(), 0, nullptr, 44100.0, 1);
+    t.prepareToPlay(480, 88200.0);
+    checkf(std::fabs(t.getCurrentPosition() - 0.5) < 1e-6, "a source set before the first prepare, half-way: at %.4f s",
+           t.getCurrentPosition());
+    t.setSource(nullptr);
+  }
+
+  // Looping switched off in the third pass: that pass is played to its end.
+  // The count ran on over the passes, so it was past the end already.
+  ReadAheadThread thread;
+  for (int ahead : {0, 8192, 100000}) {
+    auto source = memoryOf(ramp, true);
+    AudioTransportSource t;
+    t.setSource(source.get(), ahead, &thread, 0.0, 1);
+    t.prepareToPlay(441, 44100.0);
+    t.start();
+    Planar out(1, 441);
+    AudioBlock<float> block = out.block();
+    const auto pull = [&] {
+      t.waitForNextAudioBlockReady(441, 5000);
+      AudioScope scope;
+      t.getNextAudioBlock(AudioSourceChannelInfo(block));
+    };
+    for (int i = 0; i < 225; ++i) pull();
+    t.setLooping(false);
+    int more = 0;
+    bool right = std::fabs(t.getCurrentPosition() - 0.25) < 1e-9;
+    while (t.isPlaying() && more < 200) {
+      pull();
+      ++more;
+      for (int i = 0; i < 441; ++i) right = right && out.ch(0)[i] == ramp[0][(size_t) (11025 + (more - 1) * 441 + i) % (size_t) N];
+      right = right && t.getNextReadPosition() == 11025 + more * 441;
+    }
+    pull(); // fades out over what comes after the end: silence
+    for (int i = 0; i < 441; ++i) right = right && out.ch(0)[i] == 0.0f;
+    checkf(right && more == 75 && t.hasStreamFinished(),
+           "looping off 0.25 s into the third pass, read-ahead %d: %d more blocks (want 75), the right ones, then the end",
+           ahead, more);
+    t.setSource(nullptr);
+  }
+
+  // A seek with read-ahead: the new place is not in the ring yet. The fade in
+  // was spent on the silence until it was, and the audio came in at full
+  // level. Every read here takes longer than a block, so it is never ready in
+  // the block that seeks.
+  {
+    std::vector<std::vector<float>> dc(1, std::vector<float>(400000, 0.8f));
+    SlowSource slow(memoryOf(dc));
+    slow.delayMicros.store(60000);
+    AudioTransportSource t;
+    t.setSource(&slow, 16384, &thread, 0.0, 1);
+    t.prepareToPlay(512, 48000.0);
+    Planar out(1, 512);
+    AudioBlock<float> block = out.block();
+    float last = 0.0f, worst = 0.0f;
+    const auto pull = [&] {
+      {
+        AudioScope scope;
+        t.getNextAudioBlock(AudioSourceChannelInfo(block));
+      }
+      for (int i = 0; i < 512; ++i) {
+        worst = (std::max)(worst, std::fabs(out.ch(0)[i] - last));
+        last = out.ch(0)[i];
+      }
+    };
+    t.start();
+    for (int i = 0; i < 4; ++i) pull();
+    bool stood = true, back = true;
+    for (int k = 1; k <= 4; ++k) {
+      const int64_t target = 60000 * k;
+      t.setNextReadPosition(target);
+      pull();
+      stood = stood && t.getNextReadPosition() == target && out.ch(0)[511] == 0.0f;
+      t.waitForNextAudioBlockReady(512, 5000);
+      pull();
+      back = back && out.ch(0)[511] == 0.8f && t.getNextReadPosition() == target + 512;
+    }
+    checkf(worst < 0.01f, "four seeks out of the ring: no step larger than the fades' (%.4f)", worst);
+    check(stood && back, "...the position stands still while the ring fills, then plays from there");
+
+    t.stop();
+    pull();
+    worst = 0.0f;
+    t.setNextReadPosition(330000);
+    t.start();
+    pull();
+    t.waitForNextAudioBlockReady(512, 5000);
+    pull();
+    checkf(worst < 0.01f && out.ch(0)[511] == 0.8f, "nor does a seek while stopped with start() straight after (%.4f)", worst);
+    t.setSource(nullptr);
+  }
+
+  // Looping switched while a second of audio waits in the ring, and a reader
+  // that needs 30 ms or more for the next: the audio up to the end of the
+  // pass is the same, and it was all thrown away.
+  {
+    auto* slow = new SlowSource(memoryOf(ramp, true));
+    BufferingAudioSource buffered(slow, thread, true, 30000, 1, true);
+    buffered.prepareToPlay(256, 44100.0);
+    Planar out(1, 256);
+    AudioBlock<float> block = out.block();
+    const AudioSourceChannelInfo info(block);
+    int64_t at = 0;
+    bool right = true;
+    const auto pull = [&] {
+      {
+        AudioScope scope;
+        buffered.getNextAudioBlock(info);
+      }
+      for (int i = 0; i < 256; ++i, ++at) right = right && out.ch(0)[i] == ramp[0][(size_t) (at % N)];
+    };
+    while (at < 2 * N + 3000) {
+      buffered.waitForNextAudioBlockReady(info, 5000);
+      pull();
+    }
+    const AudioSourceChannelInfo ahead(nullptr, 0, 20000);
+    int toggled = 0;
+    for (int k = 0; k < 4; ++k) {
+      slow->delayMicros.store(0);
+      right = buffered.waitForNextAudioBlockReady(ahead, 5000) && right;
+      slow->delayMicros.store(60000);
+      buffered.setLooping((k & 1) != 0);
+      ++toggled;
+      for (int i = 0; i < 15; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        pull();
+      }
+    }
+    checkf(right && buffered.getUnderrunFrames() == 0,
+           "looping switched %d times in the third pass: not a frame lost (%llu)", toggled,
+           (unsigned long long) buffered.getUnderrunFrames());
+    checkf(buffered.getNextReadPosition() == at - 2 * N, "and the position is in the pass (%lld)",
+           (long long) buffered.getNextReadPosition());
+    slow->delayMicros.store(0);
+    buffered.setNextReadPosition(5);
+    buffered.waitForNextAudioBlockReady(info, 5000);
+    at = 5;
+    pull();
+    check(right, "and a seek afterwards goes where it says");
+  }
+}
+
 // ── AudioSourcePlayer ────────────────────────────────────────────────────────
 
 /** A device in the shape of the SDK's output backends: it owns a thread and
@@ -1852,6 +2030,7 @@ int main() {
   testReadAheadClients();
   testBuffering();
   testTransport();
+  testTransportMoves();
   testPlayer();
   testHandOver();
 

@@ -1739,14 +1739,19 @@ private:
  * broken. waitForNextAudioBlockReady() is the blocking question for the
  * places that may block -- an offline render, a test.
  *
- * The ring is addressed by ABSOLUTE position: frame f lives in slot
- * f mod capacity, and the reader publishes which frames are valid as a range
- * [start, end). The audio thread copies whatever part of its block falls in
- * that range. The reader only ever overwrites a slot after raising `start`
- * past the frame that was in it and waiting out any block that might have
- * read the old range (BlockEpoch) -- so a slot is never written while it is
- * being read, which is the whole of the ring's correctness, and the waiting
- * is done by the reader thread.
+ * The ring is addressed by the reader's own frame count, which runs on over
+ * the end of a looping source: frame f lives in slot (f + shift) mod capacity,
+ * and the reader publishes which frames are valid as a range [start, end),
+ * with the length they wrap at while it loops. The play position is always
+ * inside the source, so a seek is told in the source's frames whatever the
+ * reader has counted to. The audio thread copies whatever part of its block
+ * is in that range. The reader only ever overwrites a slot after raising
+ * `start` past the frame that was in it and waiting out any block that might
+ * have read the old range (BlockEpoch) -- so a slot is never written while it
+ * is being read, which is the whole of the ring's correctness, and the waiting
+ * is done by the reader thread. Switching looping on or off drops only the
+ * frames past the end of the pass being played; the others are the same audio
+ * either way.
  *
  * The reference does this with a lock that the audio callback takes. A seek
  * (setNextReadPosition) is a single atomic store here, from any thread,
@@ -1784,10 +1789,11 @@ public:
     ring_.setSize(channels_, capacity_);
     if (source_) source_->prepareToPlay(block, sampleRate_);
     const int64_t at = nextPlayPos_.load(std::memory_order_relaxed);
-    workerStart_ = workerEnd_ = at;
-    range_.write(Range{at, at});
+    wrap_ = wrapLength();
+    shift_ = 0;
+    workerStart_ = workerEnd_ = wrap_ > 0 ? at % wrap_ : at;
+    publish();
     sourcePos_ = -1;
-    wasLooping_ = source_ && source_->isLooping();
     lastPolled_ = at;
     underruns_.store(0, std::memory_order_relaxed);
     prepared_.store(true, std::memory_order_seq_cst);
@@ -1798,7 +1804,7 @@ public:
       // that the first blocks are not underruns, and not so much that
       // pressing play waits for a whole ring of disk.
       const int64_t wanted = (std::min)((int64_t) (sampleRate_ / 4.0), (int64_t) capacity_ / 2);
-      waitUntil([&](const Range& r) { return r.start <= at && r.end - at >= wanted; }, 5000);
+      waitUntil([&](const Range& r) { return r.holds(at, wanted); }, 5000);
     }
   }
 
@@ -1817,46 +1823,51 @@ public:
     const int n = info.numSamples;
     const int dstChannels = info.numChannels();
     int64_t pos = nextPlayPos_.load(std::memory_order_acquire);
-    int from = 0, to = 0;
+    Range r{0, 0, 0, 0};
+    int served = 0;
     if (prepared_.load(std::memory_order_seq_cst)) {
-      Range r{0, 0};
       bool have = false;
       // A writer mid-publish is on the other copy (see SeqBox); only one
       // that laps this read twice makes it lose, a couple of retries cover
       // that, and losing anyway means silence for this block, not a wait.
       for (int tries = 0; tries < 4 && !have; ++tries) have = range_.tryRead(r);
-      if (have) {
-        const int64_t lo = r.start > pos ? r.start : pos;
-        const int64_t hi = r.end < pos + n ? r.end : pos + n;
-        if (hi > lo) {
-          from = (int) (lo - pos);
-          to = (int) (hi - pos);
+      if (!have) r = Range{0, 0, 0, 0};
+      for (int at = 0; at < n;) {
+        const int64_t frame = r.frameAt(pos + at);
+        const bool held = frame >= r.start && frame < r.end;
+        int64_t until = n; // to the end of what is held, or of the silence before it
+        if (held) until = r.end - frame;
+        else if (frame < r.start) until = r.start - frame;
+        else if (r.wrap > 0) until = r.start + r.wrap - frame;
+        int run = until < (int64_t) (n - at) ? (int) until : n - at;
+        const int slot = held ? (int) ((frame + r.shift) % capacity_) : 0;
+        if (held && run > capacity_ - slot) run = capacity_ - slot;
+        for (int c = 0; c < dstChannels; ++c) {
+          float* d = info.channel(c) + at;
+          if (held && c < channels_) std::memcpy(d, ring_.channel(c) + slot, (size_t) run * sizeof(float));
+          else std::memset(d, 0, (size_t) run * sizeof(float));
         }
-      }
-      underruns_.fetch_add((uint64_t) (n - (to - from)), std::memory_order_relaxed);
-    }
-    for (int c = 0; c < dstChannels; ++c) {
-      float* d = info.channel(c);
-      if (from > 0) std::memset(d, 0, (size_t) from * sizeof(float));
-      if (to < n) std::memset(d + to, 0, (size_t) (n - to) * sizeof(float));
-      if (to <= from) continue;
-      if (c >= channels_) {
-        std::memset(d + from, 0, (size_t) (to - from) * sizeof(float));
-        continue;
-      }
-      const float* ring = ring_.channel(c);
-      int64_t frame = pos + from;
-      int at = from;
-      while (at < to) {
-        const int slot = (int) (frame % capacity_);
-        const int run = (to - at) < (capacity_ - slot) ? (to - at) : (capacity_ - slot);
-        std::memcpy(d + at, ring + slot, (size_t) run * sizeof(float));
+        if (held) served += run;
         at += run;
-        frame += run;
       }
+      underruns_.fetch_add((uint64_t) (n - served), std::memory_order_relaxed);
+    } else {
+      info.clearActiveBufferRegion();
     }
     // A seek that landed during this block wins over the advance.
-    nextPlayPos_.compare_exchange_strong(pos, pos + n, std::memory_order_acq_rel);
+    const int64_t next = r.wrap > 0 ? (pos + n) % r.wrap : pos + n;
+    nextPlayPos_.compare_exchange_strong(pos, next, std::memory_order_acq_rel);
+  }
+
+  /** [audio thread] Whether the next `frames` frames from the play position
+   *  are in the ring. Wait-free. More than the reader ever keeps ahead counts
+   *  as that much, or a block longer than promised would never be there. */
+  bool holdsNext(int64_t frames) const noexcept {
+    if (!source_ || !prepared_.load(std::memory_order_seq_cst)) return true;
+    const int64_t kept = (std::max)((int64_t) capacity_ - kMinChunk, (int64_t) capacity_ / 2);
+    Range r{0, 0, 0, 0};
+    return range_.tryRead(r) &&
+           r.holds(nextPlayPos_.load(std::memory_order_acquire), frames < kept ? frames : kept);
   }
 
   /** Any thread, including the audio thread: one store. */
@@ -1886,8 +1897,10 @@ public:
     if (!isLooping() && pos > getTotalLength()) return true;
     return waitUntil(
         [&](const Range& r) {
-          const int64_t now = nextPlayPos_.load(std::memory_order_acquire);
-          return r.start <= now && r.end >= now + info.numSamples;
+          // And read as the source plays now: looping just switched off, the
+          // ring may still hold the next pass where the end should be.
+          return r.wrap == wrapLength() &&
+                 r.holds(nextPlayPos_.load(std::memory_order_acquire), info.numSamples);
         },
         timeoutMs);
   }
@@ -1902,9 +1915,25 @@ public:
   int getBufferSize() const noexcept { return capacity_; }
 
 private:
-  /** The source frames the ring holds: [start, end). */
+  /** The frames the ring holds, [start, end), as the reader counts them:
+   *  frame f is in slot (f + shift) mod capacity. `wrap` is the source's
+   *  length while it loops, and then f is its frame f mod wrap; else 0, and f
+   *  is its frame f. */
   struct Range {
-    int64_t start, end;
+    int64_t start, end, shift, wrap;
+    /** The first of the reader's frames, from `start` on while it loops,
+     *  that is the source's frame `pos`. */
+    int64_t frameAt(int64_t pos) const noexcept {
+      if (wrap <= 0) return pos;
+      const int64_t past = (pos - start) % wrap;
+      return start + (past < 0 ? past + wrap : past);
+    }
+    /** Whether `count` frames from the source's frame `pos` are here in one
+     *  run. Not the same ones from a pass before: those the reader drops. */
+    bool holds(int64_t pos, int64_t count) const noexcept {
+      const int64_t f = frameAt(pos);
+      return f >= start && f + count <= end;
+    }
   };
   /** The most read in one turn: big enough to be efficient, small enough
    *  that a seek is noticed between reads. */
@@ -1923,7 +1952,7 @@ private:
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     wakeReader();
     for (;;) {
-      Range r{0, 0};
+      Range r{0, 0, 0, 0};
       if (range_.tryRead(r) && ready(r)) return true;
       if (std::chrono::steady_clock::now() >= deadline) return false;
       std::unique_lock<std::mutex> lock(readyMutex_);
@@ -1943,20 +1972,48 @@ private:
     return moving ? 2 : 20;
   }
 
+  /** Where the source wraps now: its length while it loops, else 0. */
+  int64_t wrapLength() const {
+    return source_ && source_->isLooping() ? (std::max)(source_->getTotalLength(), (int64_t) 0) : 0;
+  }
+
+  /** [read-ahead thread] The source loops, or stops looping, or its loop is
+   *  of another length. Up to the end of the pass being played the audio is
+   *  the same looping or not, and stays; the frames past it are not. */
+  void changeWrap(int64_t wrap, int64_t play) {
+    if (wrap > 0 && wrap_ > 0) {
+      workerStart_ = workerEnd_; // another length: nothing held is where it was
+    } else if (wrap > 0) {
+      workerEnd_ = (std::min)(workerEnd_, wrap);
+      workerStart_ = (std::min)(workerStart_, workerEnd_);
+    } else {
+      // Counted from the start of this pass from here on, which is where the
+      // source counts from. The frames stay in the slots they are in.
+      const int64_t passStart = view().frameAt(play) - play % wrap_;
+      workerEnd_ = (std::max)((std::min)(workerEnd_ - passStart, wrap_), (int64_t) 0);
+      workerStart_ = (std::min)((std::max)(workerStart_ - passStart, (int64_t) 0), workerEnd_);
+      shift_ = (shift_ + passStart) % capacity_;
+    }
+    wrap_ = wrap;
+    sourcePos_ = -1;
+    publish();
+    epoch_.waitForBlocksInFlight();
+  }
+
   /** [read-ahead thread] One read, if one is due. True when it read. */
   bool readNextChunk() {
-    const bool looping = source_->isLooping();
-    int64_t play = nextPlayPos_.load(std::memory_order_acquire);
+    const int64_t wrap = wrapLength();
+    int64_t play = nextPlayPos_.load(std::memory_order_acquire); // last: a seek after it is seen a turn late
     if (play < 0) play = 0;
-    // Positions past the end mean different frames once looping changes, so
-    // nothing held is valid any more.
-    const bool loopChanged = looping != wasLooping_;
-    wasLooping_ = looping;
-    if (loopChanged || play < workerStart_ || play > workerEnd_) {
-      workerStart_ = workerEnd_ = play;
+    if (wrap != wrap_) changeWrap(wrap, play);
+    if (wrap_ > 0) play %= wrap_;
+    int64_t at = view().frameAt(play); // the play position as the ring counts
+    if (at < workerStart_ || at > workerEnd_) {
+      at = workerStart_ = workerEnd_ = play;
       publish();
       epoch_.waitForBlocksInFlight();
     }
+    play = at;
     const int64_t limit = play + capacity_;
     if (workerEnd_ >= limit) return false;
     const int64_t room = limit - workerEnd_;
@@ -1972,9 +2029,9 @@ private:
       publish();
       epoch_.waitForBlocksInFlight();
     }
-    if (sourcePos_ != first) source_->setNextReadPosition(first);
+    if (sourcePos_ != first) source_->setNextReadPosition(wrap_ > 0 ? first % wrap_ : first);
     AudioBlock<float> ring(ring_.channels(), (size_t) channels_, (size_t) capacity_);
-    const int slot = (int) (first % capacity_);
+    const int slot = (int) ((first + shift_) % capacity_);
     const int head = chunk < (capacity_ - slot) ? chunk : (capacity_ - slot);
     source_->getNextAudioBlock(AudioSourceChannelInfo(&ring, slot, head));
     if (head < chunk) source_->getNextAudioBlock(AudioSourceChannelInfo(&ring, 0, chunk - head));
@@ -1985,7 +2042,8 @@ private:
     return true;
   }
 
-  void publish() noexcept { range_.write(Range{workerStart_, workerEnd_}); }
+  Range view() const noexcept { return Range{workerStart_, workerEnd_, shift_, wrap_}; }
+  void publish() noexcept { range_.write(view()); }
 
   sourcedetail::MaybeOwned<PositionableAudioSource> source_;
   ReadAheadThread& thread_;
@@ -1996,13 +2054,13 @@ private:
   int capacity_ = 0;
   sourcedetail::PlanarBuffer ring_;
   sourcedetail::BlockEpoch epoch_;
-  sourcedetail::SeqBox<Range> range_{Range{0, 0}};
+  sourcedetail::SeqBox<Range> range_{Range{0, 0, 0, 0}};
   std::atomic<int64_t> nextPlayPos_{0};
   std::atomic<bool> prepared_{false};
   std::atomic<uint64_t> underruns_{0};
   // The reader's own, touched only on its turn (or before it is registered).
   int64_t workerStart_ = 0, workerEnd_ = 0, sourcePos_ = -1, lastPolled_ = 0;
-  bool wasLooping_ = false;
+  int64_t shift_ = 0, wrap_ = 0; // Range's, as last published
   std::mutex readyMutex_;
   std::condition_variable readyCv_;
 };
@@ -2029,14 +2087,20 @@ private:
  *   a seek           while playing, is carried to the audio thread and done
  *                    there: kSeekFadeSamples of fade-out at the old position,
  *                    the jump, then the fade back in. getCurrentPosition()
- *                    reports the new position at once.
+ *                    reports the new position at once. With read-ahead, the
+ *                    fade back in -- and the one at start() -- waits in
+ *                    silence, the position standing still, until the buffer
+ *                    holds the audio of the new place.
  *   setGain()        ramps across the next block.
  *
  * The position is counted in OUTPUT samples as they are produced, so with a
  * resampler in the chain it is the position being heard rather than the
- * position the resampler has read up to. Finishing -- a non-looping source
- * played past its length -- stops the transport and sends a change message
- * (ChangeBroadcaster: one atomic flag, dispatched on the UI tick).
+ * position the resampler has read up to, and it starts again from 0 with each
+ * pass of a looping source: looping switched off, the pass being played is
+ * the last. A new output rate moves the count with it. Finishing -- a
+ * non-looping source played past its length -- stops the transport and sends a
+ * change message (ChangeBroadcaster: one atomic flag, dispatched on the UI
+ * tick).
  */
 class AudioTransportSource : public PositionableAudioSource, public ChangeBroadcaster {
 public:
@@ -2205,24 +2269,32 @@ public:
     std::lock_guard<std::mutex> lock(control_);
     Chain* chain = chain_.load(std::memory_order_relaxed);
     if (!chain || !chain->buffering || numSamples <= 0) return true;
-    // The resampler reads a few frames past the ones it outputs.
-    int64_t need = toSource(*chain, numSamples) + (chain->resampler ? 16 : 0);
-    if (!chain->buffering->isLooping()) {
-      const int64_t left = chain->buffering->getTotalLength() - chain->buffering->getNextReadPosition();
-      if (left <= 0) return true;
-      if (need > left) need = left;
-    }
+    const int64_t need = framesToRead(*chain, numSamples);
+    if (need <= 0) return true;
     const AudioSourceChannelInfo next(nullptr, 0, (int) need);
     return chain->buffering->waitForNextAudioBlockReady(next, timeoutMs);
   }
 
   void prepareToPlay(int samplesPerBlockExpected, double sampleRate) override {
     std::lock_guard<std::mutex> lock(control_);
+    Chain* chain = chain_.load(std::memory_order_relaxed);
+    const double before = chain ? ratio(*chain) : 1.0;
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 44100.0;
     blockSize_ = samplesPerBlockExpected > 0 ? samplesPerBlockExpected : 512;
     prepared_ = true;
     inputStreamEOF_.store(false, std::memory_order_relaxed);
-    if (Chain* chain = chain_.load(std::memory_order_relaxed)) prepareChain(*chain);
+    if (!chain) return;
+    // The position is counted in output samples, and there are more or fewer
+    // of them to the same place in the file now. Left as it was, a song played
+    // on through a change of device showed another time, and stopped early on
+    // a slower one. Before the first prepare the count is in the source's own.
+    const double after = ratio(*chain);
+    if (after != before) {
+      for (std::atomic<int64_t>* count : {&playPos_, &pendingSeek_})
+        count->store((int64_t) std::llround((double) count->load(std::memory_order_relaxed) * (after / before)),
+                     std::memory_order_relaxed);
+    }
+    prepareChain(*chain);
   }
 
   void releaseResources() override {
@@ -2267,7 +2339,10 @@ public:
       }
       if (seekPending_.exchange(false, std::memory_order_acq_rel)) applySeek(*chain);
     }
-    if (done < n) {
+    if (done < n && fade_ == 0.0f && !readyToFadeIn(*chain, n - done)) {
+      const int channels = info.numChannels();
+      for (int c = 0; c < channels; ++c) std::memset(info.channel(c) + done, 0, (size_t) (n - done) * sizeof(float));
+    } else if (done < n) {
       const float target = state_.load(std::memory_order_acquire) == kPlaying ? 1.0f : 0.0f;
       render(*chain, info, done, n - done, target, 1.0f / (float) kFadeSamples);
     }
@@ -2414,6 +2489,25 @@ private:
     return r == 1.0 ? outputFrames : (int64_t) std::floor((double) outputFrames / r + 0.5);
   }
 
+  /** The source frames the next `outputFrames` are made from, no further than
+   *  the end of a source that does not loop. For a chain with read-ahead. */
+  int64_t framesToRead(const Chain& chain, int outputFrames) const {
+    // The resampler reads a few frames past the ones it outputs.
+    const int64_t need = toSource(chain, outputFrames) + (chain.resampler ? 16 : 0);
+    if (chain.buffering->isLooping()) return need;
+    return (std::min)(need, chain.buffering->getTotalLength() - chain.buffering->getNextReadPosition());
+  }
+
+  /** [audio thread] Whether a fade from silence can start: with read-ahead,
+   *  not before the ring holds what it fades in. A seek empties the ring, and
+   *  the fade was spent on the silence until the reader had caught up: the
+   *  audio then came in at full level, with a click. */
+  bool readyToFadeIn(const Chain& chain, int outputFrames) const {
+    if (!chain.buffering) return true;
+    const int64_t need = framesToRead(chain, outputFrames);
+    return need <= 0 || chain.buffering->holdsNext(need);
+  }
+
   void prepareChain(Chain& chain) {
     if (chain.resampler) chain.resampler->setResamplingRatio(chain.sourceSampleRate / sampleRate_);
     chain.master->prepareToPlay(blockSize_, sampleRate_);
@@ -2438,6 +2532,31 @@ private:
     chain.reading->setNextReadPosition(toSource(chain, target));
     if (chain.resampler) chain.resampler->flushBuffers();
     playPos_.store(target, std::memory_order_relaxed);
+    passOver_ = 0.0;
+  }
+
+  /** [audio thread] Move the count on, back to 0 at the end of a pass while
+   *  the source loops: run on over them, it was past the end as soon as
+   *  looping was switched off. A pass is rarely a whole number of output
+   *  samples, and the fractions are counted too, or they add up. */
+  void advance(const Chain& chain, int count) noexcept {
+    int64_t from = playPos_.load(std::memory_order_relaxed);
+    int64_t to = from + count;
+    if (chain.reading->isLooping()) {
+      const int64_t frames = chain.reading->getTotalLength();
+      const int64_t length = toOutput(chain, frames);
+      if (length > 0 && to >= length) {
+        passOver_ += (double) (to / length) * ((double) frames * ratio(chain) - (double) length);
+        to %= length;
+        const double whole = std::floor(passOver_);
+        if (whole >= 1.0 && (double) to >= whole) {
+          to -= (int64_t) whole;
+          passOver_ -= whole;
+        }
+      }
+    }
+    // A position set meanwhile wins.
+    playPos_.compare_exchange_strong(from, to, std::memory_order_relaxed);
   }
 
   /** [audio thread] Pull `count` frames into the region at `offset`, scaling
@@ -2446,7 +2565,7 @@ private:
               float step) noexcept {
     const AudioSourceChannelInfo part(info.buffer, info.startSample + offset, count);
     chain.master->getNextAudioBlock(part);
-    playPos_.fetch_add(count, std::memory_order_relaxed);
+    advance(chain, count);
     const int channels = part.numChannels();
     for (int i = 0; i < count; ++i) {
       if (fade_ == 1.0f && target == 1.0f) break;
@@ -2476,6 +2595,7 @@ private:
   // The audio thread's own.
   float fade_ = 0.0f;
   float lastGain_ = 1.0f;
+  double passOver_ = 0.0; // of an output sample: what whole passes left over
   uint64_t lastSerial_ = 0;
 };
 
