@@ -3323,6 +3323,7 @@ public:
         I.stack_.limit = stackBudget(I.stack_.base, I.maxStack);
         I.depth_ = 0;
         I.ticks_ = 0;
+        I.work_ = 0;
         // Where an error is said to be: this run's, not the last one's. An
         // error raised before the first node is visited -- out of memory on
         // the first allocation -- reported the position the PREVIOUS script
@@ -3375,6 +3376,15 @@ public:
   void interruptPoint() {
     if (stopFlag.load(std::memory_order_relaxed)) abort("Interrupted");
     if (hasDeadline_ && std::chrono::steady_clock::now() >= deadline_) abort("Execution timed-out");
+  }
+
+  /** The same for work whose steps differ in cost: `cost` is about the bytes
+   *  a step reads, and the clock is looked at once a megabyte of them. */
+  void worked(size_t cost) {
+    work_ += cost;
+    if (work_ < ((size_t) 1 << 20)) return;
+    work_ = 0;
+    interruptPoint();
   }
 
   void memoryPressure(size_t wanted) {
@@ -3631,15 +3641,26 @@ public:
       case Kind::Null: return true;
       case Kind::Boolean:
       case Kind::Number: return num(a) == num(b);
-      case Kind::String: return Access::str(a)->text == Access::str(b)->text;
+      case Kind::String: {
+        const StringRep *x = Access::str(a), *y = Access::str(b);
+        return x == y || x->text == y->text;
+      }
       default: return Access::obj(a) == Access::obj(b);
     }
+  }
+
+  /** strictEquals() where a script runs: two long strings of one length are
+   *  megabytes to compare, and indexOf in an array of them, or a switch with
+   *  many cases, is thousands of comparisons in one step of the script. */
+  bool equals(const JsVar& a, const JsVar& b) {
+    if (kind(a) == Kind::String && kind(b) == Kind::String) worked(Access::str(a)->text.size());
+    return strictEquals(a, b);
   }
 
   bool looseEquals(const JsVar& a, const JsVar& b) {
     for (int guard = 0; guard < 8; ++guard) {
       const Kind ka = kind(a), kb = kind(b);
-      if (ka == kb || (isObj(a) && isObj(b))) return strictEquals(a, b);
+      if (ka == kb || (isObj(a) && isObj(b))) return equals(a, b);
       if (a.isVoid() && b.isVoid()) return true;
       if (a.isVoid() || b.isVoid()) return false;
       if (ka == Kind::Number && kb == Kind::String) return num(a) == b.toDouble();
@@ -3656,7 +3677,9 @@ public:
   /** Code-unit order, as JavaScript compares strings. UTF-8 bytes compare in
    *  code-point order, which differs only for characters past U+FFFF against
    *  U+E000..U+FFFF -- so only then is it worth decoding. */
-  static int compareText(const StringRep* a, const StringRep* b) {
+  int compareText(const StringRep* a, const StringRep* b) {
+    if (a == b) return 0;
+    worked(32 + a->text.size() + b->text.size());
     if (a->ascii || b->ascii || (a->units == a->text.size() && b->units == b->text.size())) {
       const int c = a->text.compare(b->text);
       return c < 0 ? -1 : c > 0 ? 1 : 0;
@@ -4544,7 +4567,7 @@ public:
         fallback = i;
         continue;
       }
-      if (strictEquals(subject, eval(c->kids[0].get(), scope))) {
+      if (equals(subject, eval(c->kids[0].get(), scope))) {
         start = i;
         break;
       }
@@ -5023,8 +5046,8 @@ public:
         }
         return JsVar(toNumber(pa) + toNumber(pb));
       }
-      case Tok::StrictEq: return JsVar(strictEquals(a, b));
-      case Tok::StrictNe: return JsVar(!strictEquals(a, b));
+      case Tok::StrictEq: return JsVar(equals(a, b));
+      case Tok::StrictNe: return JsVar(!equals(a, b));
       case Tok::Eq: return JsVar(looseEquals(a, b));
       case Tok::Ne: return JsVar(!looseEquals(a, b));
       case Tok::Lt:
@@ -5211,6 +5234,7 @@ public:
   bool hasDeadline_ = false;
   std::chrono::steady_clock::time_point deadline_;
   unsigned ticks_ = 0;
+  size_t work_ = 0; // see worked()
   int line_ = 0;
   int col_ = 0;
   JsVar returnValue_;
@@ -5515,6 +5539,7 @@ public:
       for (const JsVar& k : static_cast<ArrayObject*>(Access::obj(replacer))->elements) {
         if (k.isString() || k.isNumber()) {
           const std::string key = I->keyOf(k);
+          I->worked(allow_.size() * sizeof(std::string));
           if (std::find(allow_.begin(), allow_.end(), key) == allow_.end()) allow_.push_back(key);
         }
       }
@@ -5633,6 +5658,7 @@ private:
     bool any = false;
     const std::vector<std::string> keys = useAllow_ ? allow_ : o->keysInOrder(true);
     for (const std::string& k : keys) {
+      if (I) I->worked(sizeof(DynamicObject::Property)); // a key left out writes nothing for check() to see
       const DynamicObject::Property* p = o->find(k);
       if (!p) continue;
       JsVar v = p->value;
@@ -6585,7 +6611,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     ArrayObject* arr = thisArray(I, self, "indexOf");
     const size_t from = relativeIndex(argInteger(I, a[1]), arr->elements.size());
     for (size_t i = from; i < arr->elements.size(); ++i)
-      if (Interp::strictEquals(arr->elements[i], a[0])) return JsVar((double) i);
+      if (I.equals(arr->elements[i], a[0])) return JsVar((double) i);
     return JsVar(-1);
   });
   I.method(ap, "lastIndexOf", 1, [](Interp& I, const JsVar& self, const Args& a) {
@@ -6596,7 +6622,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     if (from < 0) from += (double) len;
     if (from < 0) return JsVar(-1);
     for (size_t i = (size_t) (std::min)(from, (double) len - 1) + 1; i-- > 0;)
-      if (i < arr->elements.size() && Interp::strictEquals(arr->elements[i], a[0])) return JsVar((double) i);
+      if (i < arr->elements.size() && I.equals(arr->elements[i], a[0])) return JsVar((double) i);
     return JsVar(-1);
   });
   auto includes = [](Interp& I, const JsVar& self, const Args& a) {
@@ -6605,7 +6631,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     const bool nan = a[0].isNumber() && Access::num(a[0]) != Access::num(a[0]);
     for (size_t i = from; i < arr->elements.size(); ++i) {
       const JsVar& e = arr->elements[i];
-      if (Interp::strictEquals(e, a[0]) || (nan && e.isNumber() && Access::num(e) != Access::num(e)))
+      if (I.equals(e, a[0]) || (nan && e.isNumber() && Access::num(e) != Access::num(e)))
         return JsVar(true);
     }
     return JsVar(false);
@@ -6616,9 +6642,17 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     // The reference's Array.remove: every element equal to the value goes.
     ArrayObject* arr = thisArray(I, self, "remove");
     auto& e = arr->elements;
-    e.erase(std::remove_if(e.begin(), e.end(),
-                           [&a](const JsVar& v) { return Interp::strictEquals(v, a[0]); }),
-            e.end());
+    // Compared first and moved after: the time limit may end the comparing,
+    // and must not leave the array with moved-from elements in it.
+    std::vector<bool> goes(e.size());
+    for (size_t i = 0; i < e.size(); ++i) goes[i] = I.equals(e[i], a[0]);
+    size_t kept = 0;
+    for (size_t i = 0; i < e.size(); ++i) {
+      if (goes[i]) continue;
+      if (kept != i) e[kept] = std::move(e[i]);
+      ++kept;
+    }
+    e.resize(kept);
     return JsVar();
   });
   I.method(ap, "at", 1, [](Interp& I, const JsVar& self, const Args& a) {
@@ -6776,8 +6810,8 @@ inline void Interp::installArrayBuiltins(Interp& I) {
       for (const JsVar& v : defined) texts.push_back(I.toStr(v));
       std::vector<size_t> order(defined.size());
       for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-      mergeSort(order, [&texts](size_t x, size_t y) {
-        return Interp::compareText(Access::str(texts[x]), Access::str(texts[y])) < 0;
+      mergeSort(order, [&I, &texts](size_t x, size_t y) {
+        return I.compareText(Access::str(texts[x]), Access::str(texts[y])) < 0;
       });
       std::vector<JsVar> sorted;
       sorted.reserve(order.size());
@@ -6793,6 +6827,9 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     static void run(Interp& I, const JsVar& v, double depth, std::vector<JsVar>& out) {
       I.checkStack();
       for (const JsVar& e : static_cast<ArrayObject*>(Access::obj(v))->elements) {
+        // Every element met, not only those kept: [x, x] nested N deep around
+        // an empty array is 2^N visits that produce nothing.
+        I.worked(sizeof(JsVar));
         if (e.isArray() && depth >= 1) {
           JsVar keep = e;
           run(I, keep, depth - 1, out);
@@ -7058,7 +7095,7 @@ inline void Interp::installStringBuiltins(Interp& I) {
   I.method(sp, "localeCompare", 1, [](Interp& I, const JsVar& self, const Args& a) {
     JsVar keep, other = I.toStr(a[0]);
     const StringRep* r = thisString(I, self, "localeCompare", keep);
-    return JsVar((double) Interp::compareText(r, Access::str(other)));
+    return JsVar((double) I.compareText(r, Access::str(other)));
   });
   I.method(sp, "normalize", 0, [](Interp& I, const JsVar& self, const Args&) {
     JsVar keep;

@@ -817,6 +817,50 @@ static void limits() {
       if (took >= 3) std::printf("    %s in %.2f s\n", rr.getDescription().c_str(), took);
     }
 
+    // One step of a script that does a great deal without making anything:
+    // flat() of [x, x] nested 33 deep around an empty array is eight billion
+    // visits, and comparing thousands of long strings reads gigabytes. Each
+    // ran to its end whatever the limit, deaf to stop().
+    {
+      const char* setup =
+          "var x = []; for (var i = 0; i < 33; i++) x = [x, x];"
+          // Two strings that differ at the end, and many references to them.
+          "var p = 'a'.repeat(4000000), s = p + 'b', t = p + 'c', z = 'z', many = new Array(200000).fill(s);"
+          "var u = '\\u00e9' + p + 'b', v = '\\u00e9' + p + 'c', mixed = [];"
+          "for (var i = 0; i < 100000; i++) mixed.push(i % 2 ? u : v);"
+          "var o = {}; for (var i = 0; i < 100000; i++) o['k' + i] = undefined; var os = new Array(100000).fill(o);"
+          "var list = []; for (var i = 0; i < 300000; i++) list.push(i);";
+      const char* steps[] = {"x.flat(Infinity)", "[x].flatMap(function (y) { return y.flat(40); })", "many.indexOf(t)",
+                             "many.lastIndexOf(t)", "many.includes(t)", "many.contains(t)", "many.remove(t)",
+                             "mixed.sort()", "JSON.stringify(os)", "JSON.stringify(1, list)"};
+      JavascriptEngine jsw;
+      jsw.maximumExecutionTime = 600; // a sanitizer build is many times slower
+      jsw.maximumMemoryBytes = (size_t) 512 << 20;
+      const JavascriptEngine::Result made = jsw.execute(setup);
+      if (made.failed()) std::printf("    %s\n", made.getDescription().c_str());
+      jsw.maximumExecutionTime = 0.05;
+      int ended = 0;
+      for (const char* step : steps) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const JavascriptEngine::Result rw = jsw.execute(step);
+        const double took = secondsSince(t0);
+        if (rw.failed() && rw.getErrorMessage() == "Execution timed-out" && took < 3) ++ended;
+        else std::printf("    %s -> %s in %.2f s\n", step, rw.getDescription().c_str(), took);
+      }
+      check(made.wasOk() && ended == 10, "a built-in that works long and makes nothing ends at the time limit");
+      std::string many;
+      for (int i = 0; i < 20000; ++i) many += "case t:";
+      const auto t0 = std::chrono::steady_clock::now();
+      const JavascriptEngine::Result rw = jsw.execute("switch (s) {" + many + "}");
+      check(rw.failed() && rw.getErrorMessage() == "Execution timed-out" && secondsSince(t0) < 3,
+            "and so does a switch that compares thousands of long strings");
+      jsw.maximumExecutionTime = 600;
+      check(jsw.evaluate("[many.length, many[199999] === s, many.indexOf(s), [[1, [2]], [], [[3]]].flat(Infinity).join(),"
+                         " ['b', 'a', 'b', 'c'].sort().join(), mixed.length].join(' ')")
+                    .toString() == "200000 true 0 1,2,3 a,b,b,c 100000",
+            "...with the arrays as they were");
+    }
+
     // for-in, and Object.keys, values, entries and spread, made every index
     // key of a string or an array before the first was used, as std::strings
     // no meter saw: a for-in over an 8 MB string held 500 MB of keys under a
