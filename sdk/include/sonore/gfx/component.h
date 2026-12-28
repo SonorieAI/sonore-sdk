@@ -2228,13 +2228,19 @@ private:
         break;
       }
 
+    // They are told of a copy: what one does about it may be to cancel the drag
+    // or delete its source, and that empties drag_ while it is being read.
+    const DragSource what = drag_;
     if (target != dragTarget_) {
       detail::DeletionWatch alive(target);
-      if (dragTarget_) dragTarget_->itemDragExit(drag_);
-      dragTarget_ = alive.deleted ? nullptr : target;
-      if (dragTarget_) dragTarget_->itemDragEnter(drag_);
+      Component* const previous = dragTarget_;
+      dragTarget_ = nullptr; // first: cancelling the drag from in there would tell it twice
+      if (previous) previous->itemDragExit(what);
+      if (alive.deleted || !dragging_) return;
+      dragTarget_ = target;
+      if (dragTarget_) dragTarget_->itemDragEnter(what);
     }
-    if (dragTarget_) dragTarget_->itemDragMove(drag_, dragTarget_->rootToLocal(rootPos));
+    if (dragging_ && dragTarget_) dragTarget_->itemDragMove(what, dragTarget_->rootToLocal(rootPos));
   }
 
   /** What a point of the window is over: nothing, once the tree has gone. */
