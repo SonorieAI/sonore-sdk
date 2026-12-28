@@ -923,6 +923,37 @@ void testEditorMouseAndInfo() {
   type(ed, "ab");
   doc.insertText(0, "--");
   check(changes == 3 && at(ed, 1, 4), "onTextChange hears every change, the document's own edits included");
+
+  // Sideways as far as it goes shows the end of the widest line as drawn, not
+  // as counted: a tab and a wide character are one character each.
+  std::string wide = "-- ";
+  for (int i = 0; i < 40; ++i) wide += "\xE9\x9F\xB3";
+  const std::string longLines[] = {"\t\t\t\t\t\treturn compute_the_thing(a, b)", wide};
+  for (const std::string& text : longLines) {
+    CodeDocument d;
+    CodeEditorComponent narrow(d, nullptr);
+    narrow.setBounds({0.0f, 0.0f, 300.0f, 120.0f});
+    narrow.loadContent("x = 1\n" + text + "\n");
+    const auto shows = [&] {
+      narrow.scrollToColumn(1000);
+      return narrow.getScrollX() / narrow.getCharWidth() + (float) narrow.getNumColumnsOnScreen();
+    };
+    const int columns = narrow.indexToColumn(1, d.getLineLength(1));
+    char msg[200];
+    float seen = shows();
+    std::snprintf(msg, sizeof(msg), "a line of %d characters drawn over %d columns scrolls to column %.0f",
+                  d.getLineLength(1), columns, (double) seen);
+    check(columns > d.getLineLength(1) && seen >= (float) columns, msg);
+    narrow.setTabSize(8, false);
+    seen = shows();
+    d.insertText(d.getLineStart(1), "\t\t");
+    const float after = shows();
+    check(seen >= (float) (text[0] == '\t' ? columns + 24 : columns) &&
+              after >= (float) narrow.indexToColumn(1, d.getLineLength(1)),
+          "and to its end after wider tab stops, and after an edit");
+    d.deleteSection(d.getLineStart(1), d.getLineStart(1) + d.getLineLength(1));
+    check(shows() < 60.0f && narrow.getScrollX() == 0.0f, "and nowhere once the long line is gone");
+  }
 }
 
 /** The number of pixels in a rectangle near an opaque colour. */
