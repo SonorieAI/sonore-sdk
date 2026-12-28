@@ -44239,6 +44239,28 @@ static void testKernTables() {
   check(true, "a table cut short is read no further");
 }
 
+// Webdings, Wingdings and the like: a Windows symbol table, which holds what
+// is typed as "4" at U+F034. Nothing typed found a glyph.
+static void testSymbolFont() {
+  using namespace sonore::gfx;
+  std::printf("\n[gfx symbol fonts]\n");
+  TestFont font;
+  for (int i = 0; i < 3; ++i) font.glyphs.push_back(TestFont::shape({{0, 0}, {600, 0}, {0, 400}}));
+  const auto glyphs = [&](const std::vector<TestFont::Map>& maps) {
+    font.maps(maps);
+    Typeface face;
+    if (!face.load(font.build())) return std::string("refused");
+    std::string out;
+    for (const uint32_t c : {0x34u, 0xF034u, 0x35u, 0x134u}) out += std::to_string(face.glyphForChar(c)) + " ";
+    return out;
+  };
+  check(glyphs({{3, 0, 4, 0xF034, 1}}) == "1 1 0 0 ", "\"4\" finds a symbol font's glyph at U+F034, and only it");
+  check(glyphs({{3, 0, 12, 0xF034, 1}}) == "1 1 0 0 ", "...in the other table format too");
+  check(glyphs({{3, 0, 4, 0x34, 2}}) == "2 0 0 0 ", "one that has the character itself uses that");
+  check(glyphs({{3, 0, 4, 0xF034, 1}, {3, 1, 4, 0xF034, 2}}) == "0 2 0 0 ",
+        "and a font with a Unicode table has only what that says");
+}
+
 static void testGlyphParts() {
   using namespace sonore::gfx;
   std::printf("\n[gfx composite glyphs]\n");
@@ -46638,6 +46660,7 @@ int main() {
   testFilesOutOfOrder();
   testHeardAndMended();
   testSaidAndMeasured();
+  testSymbolFont();
   testGlyphParts();
   testKernTables();
   testGfxTextSelection();

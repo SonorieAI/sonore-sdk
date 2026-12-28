@@ -236,12 +236,15 @@ public:
 
   /** The glyph for a Unicode code point, or 0 -- which by the specification
    *  is .notdef, the empty box. Returning 0 rather than failing is right: a
-   *  missing character should draw the box a user recognises. */
+   *  missing character should draw the box a user recognises.
+   *
+   *  A symbol font -- Webdings, Wingdings -- keeps its glyphs at U+F000 to
+   *  U+F0FF, and a character up to U+00FF is looked for there too: "4" in
+   *  Webdings is its play triangle. */
   uint16_t glyphForChar(uint32_t codepoint) const {
     if (!ok_ || cmapOffset_ == 0) return 0;
-    if (cmapFormat_ == 4) return lookupFormat4(codepoint);
-    if (cmapFormat_ == 12) return lookupFormat12(codepoint);
-    return 0;
+    const uint16_t glyph = lookupCmap(codepoint);
+    return glyph == 0 && symbolCmap_ && codepoint <= 0xFF ? lookupCmap(0xF000u + codepoint) : glyph;
   }
 
   /** Whether the font has colour glyphs: layers (COLR) or pictures (sbix,
@@ -673,9 +676,16 @@ private:
         bestScore = score;
         best = sub;
         cmapFormat_ = format;
+        symbolCmap_ = platform == 3 && encoding == 0;
       }
     }
     cmapOffset_ = best;
+  }
+
+  uint16_t lookupCmap(uint32_t cp) const {
+    if (cmapFormat_ == 4) return lookupFormat4(cp);
+    if (cmapFormat_ == 12) return lookupFormat12(cp);
+    return 0;
   }
 
   uint16_t lookupFormat4(uint32_t cp) const {
@@ -2521,6 +2531,7 @@ private:
   };
   std::vector<KernTable> kernTables_;
   uint16_t cmapFormat_ = 0;
+  bool symbolCmap_ = false; // a Windows symbol table: glyphForChar
   uint32_t uvsOffset_ = 0; // the cmap's variation sequences, format 14, or 0
   static constexpr uint32_t kMaxColourLayers = 256;
   // Colour glyphs: COLR's layers and CPAL's palettes; sbix's pictures, or

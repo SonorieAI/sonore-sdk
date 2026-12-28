@@ -864,6 +864,43 @@ void testSvgText() {
           "familyNames lists the registered families");
   }
   {
+    // A family with a condensed face at the same weight draws the normal one,
+    // whichever is listed first. The condensed one is the test face with the
+    // width in its OS/2 table changed.
+    const std::vector<uint8_t> normal = readBytes(dataPath("svgtext/SonoreText-Regular.ttf"));
+    const auto widened = [&](int width) {
+      std::vector<uint8_t> bytes = normal;
+      const size_t tables = bytes.size() > 12 ? (size_t) (bytes[4] * 256 + bytes[5]) : 0;
+      for (size_t i = 0; i < tables; ++i) {
+        const size_t rec = 12 + i * 16;
+        if (std::memcmp(&bytes[rec], "OS/2", 4) != 0) continue;
+        const size_t at = ((size_t) bytes[rec + 8] << 24) | ((size_t) bytes[rec + 9] << 16) |
+                          ((size_t) bytes[rec + 10] << 8) | bytes[rec + 11];
+        bytes[at + 6] = 0;
+        bytes[at + 7] = (uint8_t) width;
+      }
+      auto face = std::make_shared<Typeface>();
+      return face->load(std::move(bytes)) ? face : nullptr;
+    };
+    // The width that is found among these, registered in this order.
+    const auto found = [&](const std::vector<int>& widths) {
+      FontMatcher m(FontMatcher::EmbeddedOnly);
+      std::vector<std::shared_ptr<Typeface>> faces;
+      for (const int w : widths) {
+        faces.push_back(widened(w));
+        m.registerTypeface(faces.back());
+      }
+      const FontMatch got = m.match("Sonore Text", 400);
+      for (size_t i = 0; i < faces.size(); ++i)
+        if (got.typeface == faces[i]) return widths[i];
+      return -1;
+    };
+    check(found({3, 5}) == 5 && found({5, 3}) == 5 && found({7, 5}) == 5,
+          "a normal face is found before a condensed or an expanded one, in any order");
+    check(found({7, 2, 4}) == 4 && found({9, 7}) == 7, "and without one the nearest, the narrower first");
+    check(found({3, 0}) == 0, "a width that is not one is taken as normal");
+  }
+  {
     // DrawableText on its own: in a box, justified, turned with it.
     DrawableText t;
     t.setText("Abc");

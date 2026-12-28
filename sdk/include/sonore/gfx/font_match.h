@@ -24,12 +24,16 @@
 //      system-ui -- is a list of concrete families per platform (Arial for
 //      sans-serif on Windows, as the browsers there use), and can be pointed
 //      at registered faces with setGenericFamily.
-//   3. Within the family, the style first (italic wanted: an italic face if
-//      the family has one), then the weight by CSS's rule: for 400 to 500,
-//      the nearest at or above up to 500, then below, then above 500; under
-//      400 the nearest at or below first; over 500 the nearest at or above
-//      first. A VARIABLE face with a weight axis covering the request is an
-//      exact match, drawn at that weight on the axis.
+//   3. Within the family, the width first: normal is always what is asked
+//      for, so a condensed or an expanded face draws only where the family has
+//      no normal one -- the narrower first, nearest to normal, as CSS has it --
+//      or is named itself ("DejaVu Sans Condensed"). Then the style (italic
+//      wanted: an italic face if the family has one), then the weight by
+//      CSS's rule: for 400 to 500, the nearest at or above up to 500, then
+//      below, then above 500; under 400 the nearest at or below first; over
+//      500 the nearest at or above first. A VARIABLE face with a weight axis
+//      covering the request is an exact match, drawn at that weight on the
+//      axis.
 //   4. Nothing named exists: the default family (serif, as browsers and
 //      resvg default), and failing that the interface face.
 //
@@ -125,6 +129,7 @@ namespace fontmatch {
 struct FaceInfo {
   std::vector<std::string> families; // typographic family first, then legacy
   int weight = 400;
+  int width = 5; // OS/2's usWidthClass: 1 is ultra-condensed, 5 normal, 9 ultra-expanded
   bool italic = false;
   bool variable = false;
   float weightMin = 0.0f, weightMax = 0.0f;
@@ -215,8 +220,8 @@ inline void readNames(const uint8_t* t, uint32_t len, FaceInfo& info) {
       info.families.push_back(name);
 }
 
-/** Weight and slope from OS/2, the slope from head's macStyle when there is
- *  no OS/2, and a weight axis's range from fvar. */
+/** Weight, width and slope from OS/2, the slope from head's macStyle when
+ *  there is no OS/2, and a weight axis's range from fvar. */
 template <typename GetTable>
 inline FaceInfo readInfo(GetTable table) {
   FaceInfo info;
@@ -229,6 +234,8 @@ inline FaceInfo readInfo(GetTable table) {
     int w = (int) be16(p + 4);
     if (w >= 1 && w <= 9) w *= 100; // a few old fonts wrote the 1-9 scale
     if (w >= 1 && w <= 1000) info.weight = w;
+    const int width = (int) be16(p + 6);
+    if (width >= 1 && width <= 9) info.width = width;
     const uint32_t selection = be16(p + 62);
     sloped = (selection & 0x0001) != 0 || (selection & 0x0200) != 0; // ITALIC, OBLIQUE
   }
@@ -394,6 +401,10 @@ inline std::pair<int, float> weightKey(float desired, float lo, float hi) {
   return w > desired ? std::make_pair(1, w - desired) : std::make_pair(2, desired - w);
 }
 
+/** The same for font-stretch: normal, then the narrower widths nearest
+ *  first, then the wider ones. */
+inline int widthKey(int width) { return width <= 5 ? 5 - width : width; }
+
 /** The jobs runShared hands out, and what has become of them. Shared with
  *  every thread it started, and freed by the last of them to let go. */
 struct SharedRun {
@@ -549,8 +560,8 @@ public:
   /**
    * A face the plugin ships, found under `family` -- or, given "", under the
    * family names its own name table carries. Its weight and slope are read
-   * from its OS/2 table unless given (weight above 0, italic 0 or 1). Found
-   * before any face of the machine's.
+   * from its OS/2 table unless given (weight above 0, italic 0 or 1), and its
+   * width always. Found before any face of the machine's.
    */
   bool registerTypeface(std::shared_ptr<Typeface> face, const std::string& family = std::string(), int weight = 0,
                         int italic = -1) {
@@ -713,7 +724,15 @@ private:
     }
     if (candidates.empty()) return false;
 
-    // The style first: if the family has the slope asked for, only those.
+    // The width first. A condensed face of the same family and weight used
+    // to win by being listed first, and the text came out narrow.
+    int width = 99;
+    for (const Record* r : candidates) width = (std::min)(width, detail::fontmatch::widthKey(r->info.width));
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [width](const Record* r) {
+                       return detail::fontmatch::widthKey(r->info.width) != width;
+                     }), candidates.end());
+
+    // Then the style: if the family has the slope asked for, only those.
     bool anyStyle = false;
     for (const Record* r : candidates) anyStyle = anyStyle || r->info.italic == italic;
     const Record* best = nullptr;
