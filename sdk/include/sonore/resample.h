@@ -27,7 +27,12 @@
 namespace sonore {
 
 /**
- * A half-band FIR: passes everything below fs/4, stops everything above.
+ * A half-band FIR: a lowpass at fs/4, where it is -6 dB. How steep it is there
+ * is what the taps buy. Measured, one pass, against fs/4:
+ *
+ *    33 taps (the default)  -0.5 dB at 0.82, -2.2 at 0.91, -13 at 1.09, -25 at
+ *                           1.18; past 1.35 it is deep
+ *    65 taps                flat to 0.82, -0.5 at 0.91
  *
  * Half-band is the right filter for power-of-two rate changes because HALF ITS
  * TAPS ARE EXACTLY ZERO: every even tap either side of the centre vanishes, so
@@ -605,6 +610,21 @@ inline void downBlock(Filter& f, const T* v, int n, T* y) {
  * With Taps = 33 that latency is a whole number of samples at every factor:
  * 32·(1 − 2^−Stages), which is why 33 is the default rather than a rounder
  * looking 32 or 31.
+ *
+ * WHAT IT COSTS AT THE TOP. The signal goes through that filter twice at 2x,
+ * and at the lower rates the slope of 33 taps reaches into the audio band. The
+ * same at every factor, since it is the first stage's:
+ *
+ *                      18 kHz     20 kHz
+ *    33 taps, 44.1k   -0.9 dB    -3.6 dB
+ *    33 taps, 48k     -0.2       -1.3
+ *    65 taps, 44.1k    0.0       -0.9
+ *    65 taps, 48k      0.0        0.0
+ *
+ * Where that matters, Oversampler<Stages, 65> is 32, 48 or 56 samples late at
+ * 2x, 4x and 8x, and Oversampler<Stages, 129>, flat to 20 kHz at 44.1, is 64
+ * or 96 at 2x and 4x. Choose before the plugin ships: the taps are part of its
+ * sound and of its latency.
  */
 template <int Stages, typename Filter>
 class OversamplerT {
@@ -761,7 +781,9 @@ private:
  *   Oversampler      linear phase, EXACT integer latency, ~17 multiplies per
  *                    filter pass. The right default, and the only correct
  *                    choice when the plugin is summed against a dry path that
- *                    must stay phase-coherent.
+ *                    must stay phase-coherent. With the default 33 taps the
+ *                    top is down 3.6 dB at 20 kHz in a 44.1 kHz session: see
+ *                    OversamplerT for the figures, and for 65 and 129 taps.
  *
  *   OversamplerIir   minimum phase, latency small enough to report as zero, and
  *                    2–4 multiplies per pass instead of 17. The right choice for

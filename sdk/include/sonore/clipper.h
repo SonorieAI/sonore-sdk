@@ -201,7 +201,8 @@ private:
 
 /**
  * The clipper at 2^Stages times the rate, with the cascade's latency. 8x is
- * the paper's recommendation and the default.
+ * the paper's recommendation and the default. In a 44.1 kHz session the
+ * cascade takes 0.9 dB off at 18 kHz and 3.6 at 20 (see OversamplerT).
  */
 template <int Stages = 3>
 class OversampledDiodeClipper {

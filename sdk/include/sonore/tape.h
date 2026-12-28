@@ -196,7 +196,7 @@ public:
     if (drive_ != driveWant_) {
       const float before = drive_;
       drive_ += (driveWant_ - drive_) * glide_;
-      if (std::fabs(driveWant_ - drive_) < 1e-5f * (1.0f + driveWant_)) drive_ = driveWant_;
+      if (drive_ == before || std::fabs(driveWant_ - drive_) < 1e-5f * (1.0f + driveWant_)) drive_ = driveWant_;
       // Turned down, with the output turned up to match: what a loud passage
       // left on the tape would be turned up with it, and it was the sound of
       // that drive. The field that made it goes too, or falling to where it now
@@ -207,12 +207,14 @@ public:
       }
     }
     if (kNow_ != kWant_ || hNow_ != hWant_) {
+      const float kWas = kNow_, hWas = hNow_;
       kNow_ += (kWant_ - kNow_) * glide_;
       hNow_ += (hWant_ - hNow_) * glide_;
       // Snapped when close: a one-pole never quite arrives, and cook() per
-      // sample for ever after would be paying for a movement that is over.
-      if (std::fabs(kWant_ - kNow_) < 1e-4f) kNow_ = kWant_;
-      if (std::fabs(hWant_ - hNow_) < 1e-4f) hNow_ = hWant_;
+      // sample for ever after would be paying for a movement that is over. Or
+      // when a step no longer moves it, which in float can be further off.
+      if (kNow_ == kWas || std::fabs(kWant_ - kNow_) < 1e-4f) kNow_ = kWant_;
+      if (hNow_ == hWas || std::fabs(hWant_ - hNow_) < 1e-4f) hNow_ = hWant_;
       cook();
     }
     // Field from the input, in units where the knee sits at |H| ~ 2.5.
@@ -392,7 +394,9 @@ enum class TapeEq {
  * 2x, the head's playback loss for the chosen speed, playback equalisation,
  * wow and flutter, makeup. Two of these for stereo -- they hold state and the
  * transports should not be shared. Rates up to 192 kHz: the transport ring
- * is sized for 4 ms + the deepest wobble at that rate.
+ * is sized for 4 ms + the deepest wobble at that rate. In a 44.1 kHz session
+ * the oversampler takes 0.9 dB off at 18 kHz and 3.6 at 20 (see OversamplerT),
+ * on top of the head's own loss.
  */
 class TapeSaturator {
 public:

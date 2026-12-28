@@ -91,6 +91,9 @@ public:
     in_.assign(nextPow2((size_t) delay_ + 2u * (size_t) maxPeriod_ + 64u), 0.0f);
     acc_.assign(nextPow2(4u * (size_t) maxPeriod_ + 64u), 0.0f);
     weight_.assign(acc_.size(), 0.0f);
+    // Every mark within the delay, however short the period: two are never
+    // closer than three quarters of one, and a period is 8 samples at least.
+    markAt_.assign((size_t) (delay_ / 6 + 4), 0);
     setRetune(retuneMs_);
     reset();
   }
@@ -180,7 +183,6 @@ private:
   /** Below this the corrector does not go, whatever the range says: a
    *  period sets the delay, and 40 Hz is already 62 ms of it. */
   static constexpr float kLowestHz = 40.0f;
-  static constexpr int kMarks = 32;
 
   static uint16_t rotate(uint16_t mask, int by) {
     by = ((by % 12) + 12) % 12;
@@ -249,7 +251,7 @@ private:
           }
         }
       }
-      markAt_[marks_ % kMarks] = at;
+      markAt_[(size_t) (marks_ % (int64_t) markAt_.size())] = at;
       ++marks_;
       nextMark_ = at + p;
     }
@@ -262,14 +264,19 @@ private:
       const double from = nextGrain_ - (double) delay_;
       int64_t mark = (int64_t) std::llround(from);
       double bestGap = 1e300;
-      const int64_t newest = marks_, oldest = marks_ > kMarks ? marks_ - kMarks : 0;
-      for (int64_t i = oldest; i < newest; ++i) {
-        const int64_t m = markAt_[i % kMarks];
+      // Newest first, so a short period with hundreds of marks behind it stops
+      // where it has found one. A mark can lie before the one made ahead of it,
+      // by a quarter of a period at most: that much further is looked.
+      const int64_t held = (int64_t) markAt_.size(), oldest = marks_ > held ? marks_ - held : 0;
+      for (int64_t i = marks_ - 1; i >= oldest; --i) {
+        const int64_t m = markAt_[(size_t) (i % held)];
         if (m + p > now_) continue;
         const double gap = std::fabs((double) m - from);
-        if (gap < bestGap) {
+        if (gap <= bestGap) {
           bestGap = gap;
           mark = m;
+        } else if (from - (double) m > bestGap + 0.25 * (double) maxPeriod_) {
+          break;
         }
       }
       if (mark + p > now_) mark = now_ - p; // no mark yet: the latest grain there is
@@ -318,7 +325,7 @@ private:
   double periodExact_ = 320.0;
   bool voiced_ = false;
   int64_t now_ = 0, nextMark_ = 0, marks_ = 0;
-  int64_t markAt_[kMarks]{};
+  std::vector<int64_t> markAt_; // a ring over the delay; 32 were kept, too few above 750 Hz
   double nextGrain_ = 0.0;
 };
 

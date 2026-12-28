@@ -997,6 +997,21 @@ static void testOversampling() {
   check(sonore::Oversampler<3>::latencySamples() == 28, "8x latency is 28 samples");
   check(sonore::Oversampler<4>::latencySamples() == 30, "16x latency is 30 samples");
   check(sonore::Oversampler<5>::latencySamples() == 31, "32x latency is 31 samples");
+  // What the filters take off the top of the audio band, as resample.h gives
+  // it: the default's 33 taps are down 3.6 dB at 20 kHz in a 44.1 kHz session.
+  {
+    auto lossDb = [](auto os, double hz, double rate) {
+      std::vector<float> out(8820);
+      for (size_t i = 0; i < out.size(); ++i)
+        out[i] = os.process((float) std::sin(2.0 * kTestPi * hz * (double) i / rate), [](float x) { return x; });
+      return 20.0 * std::log10(magnitudeAt(std::vector<float>(out.begin() + 4410, out.end()), hz, rate));
+    };
+    checkNear(lossDb(sonore::Oversampler<1>(), 18000.0, 44100.0), -0.93, 0.05, "2x with 33 taps is down 0.9 dB at 18 kHz at 44.1");
+    checkNear(lossDb(sonore::Oversampler<1>(), 20000.0, 44100.0), -3.57, 0.05, "...and 3.6 dB at 20 kHz");
+    checkNear(lossDb(sonore::Oversampler<2>(), 20000.0, 44100.0), -3.57, 0.05, "...the same at 4x: it is the first stage's");
+    checkNear(lossDb(sonore::Oversampler<1, 65>(), 20000.0, 44100.0), -0.88, 0.05, "65 taps are down 0.9 dB there");
+    checkNear(lossDb(sonore::Oversampler<1, 129>(), 20000.0, 44100.0), 0.0, 0.05, "...and 129 are flat");
+  }
 
   // The point of the whole exercise: a hard nonlinearity on a hot high tone
   // must alias LESS as the factor rises.
@@ -7997,6 +8012,26 @@ static void testShapingAndFir() {
     check(std::fabs(mean) < 1e-3, "a biased waveshaper leaves no DC on the output");
   }
 
+  // ...nor a thump at the start. The curve rests on shape(bias) and the
+  // blocker on zero, so the first silent sample after every reset() was the
+  // whole step: -7 dBFS at a bias of 0.5, dying away over 100 ms.
+  {
+    auto curve = [](float v) { return std::tanh(v); };
+    float loudest = 0.0f;
+    for (float bias : {0.0f, 0.3f, 0.5f}) {
+      sonore::WaveShaper shaper;
+      shaper.setSampleRate(48000.0f);
+      for (int i = 0; i < 4800; ++i) shaper.process(0.5f * (float) std::sin(0.05 * i), curve);
+      shaper.reset();
+      shaper.setBias(bias); // after the reset(), and still what it starts from
+      for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(shaper.process(0.0f, curve)));
+    }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a biased waveshaper given silence is silent from the first sample after reset() (peak %.3g)",
+                  (double) loudest);
+    check(loudest == 0.0f, l);
+  }
+
   // Ballistics: attack and release really differ, and RMS is not peak.
   {
     sonore::BallisticsFilter b;
@@ -10674,6 +10709,33 @@ static void testLogRamp() {
       ++steps;
     }
     check(ramps && steps == 240 && up.value() == 1.0f, "a ramp out of silence starts out of silence, takes its time, and arrives");
+  }
+
+  // ── A long fade, and a small one ───────────────────
+  //
+  // The factor was rounded to float, and near 1 a float is a coarse thing to
+  // raise to the millionth power: 30 s from silence to 1 was at 0.92 one sample
+  // before the end and stepped the rest, a click, and 1 to 0.99 over 10 s
+  // stood still and then stepped.
+  {
+    struct Fade { double seconds; float from, to; };
+    double worst = 0.0;
+    for (const Fade& f : {Fade{30.0, 0.0f, 1.0f}, Fade{5.0, 0.0f, 1.0f}, Fade{10.0, 1.0f, 0.99f}, Fade{30.0, 1.0f, 0.5f}}) {
+      LogRamp ramp;
+      ramp.setup(48000.0f, (float) (1000.0 * f.seconds));
+      ramp.snap(f.from);
+      ramp.setTarget(f.to);
+      float last = f.from, step = 0.0f;
+      while (ramp.isRamping()) {
+        const float v = ramp.next();
+        step = std::fabs(v - last);
+        last = v;
+      }
+      worst = std::max(worst, (double) step);
+    }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a fade of many seconds arrives without a step at the end (largest last step %.2g)", worst);
+    check(worst < 1e-4, l);
   }
 }
 
@@ -33906,6 +33968,43 @@ static void testFdnReverb() {
     check(g_fdn.tailSamples() > 2.0 * sr, "the reported tail covers at least the declared decay");
   }
 
+  // The two sides level at every decay, damping and size. The right read each
+  // line before its damping and its decay gain and the left after them, so a
+  // short or a dark room leaned right: +2 dB at the default settings, +9 at
+  // half a second, +18 at 0.2. The check above has the one setting where it
+  // very nearly cancelled.
+  {
+    double lowest = 1e9, highest = -1e9, brightest = 0.0;
+    for (float size : {0.2f, 0.5f, 1.0f})
+      for (float decay : {0.2f, 0.5f, 2.0f})
+        for (float damping : {0.0f, 0.3f, 0.8f}) {
+          g_fdn.prepare(spec);
+          sonore::FdnReverb<8>::Parameters p;
+          p.size = size;
+          p.decay = decay;
+          p.damping = damping;
+          p.mix = 1.0f;
+          g_fdn.setParameters(p);
+          double ll = 0.0, rr = 0.0, lTop = 0.0, rTop = 0.0;
+          float l0 = 0.0f, r0 = 0.0f;
+          for (int i = 0; i < (int) (sr * (decay + 0.2)); ++i) {
+            float a = i == 0 ? 1.0f : 0.0f, b = a;
+            g_fdn.process(a, b);
+            ll += (double) a * a; rr += (double) b * b;
+            lTop += (double) (a - l0) * (a - l0); rTop += (double) (b - r0) * (b - r0); // the top, 6 dB per octave up
+            l0 = a; r0 = b;
+          }
+          const double lean = 10.0 * std::log10(rr / ll);
+          lowest = std::min(lowest, lean);
+          highest = std::max(highest, lean);
+          brightest = std::max(brightest, std::fabs(10.0 * std::log10(rTop / lTop)));
+        }
+    char line[200];
+    std::snprintf(line, sizeof(line), "left and right of the whole response are level at every size, decay and damping "
+                  "(right %+.2f to %+.2f dB, its top within %.2f)", lowest, highest, brightest);
+    check(lowest > -0.6 && highest < 0.6 && brightest < 0.6, line);
+  }
+
   // ── Width 0 is a mono tail, for the FDN and the Freeverb alike ──
   //
   // Both blended their two outputs as w and 1 - w: mono at 0.5, and at 0
@@ -34124,43 +34223,36 @@ static void testFdnReverb() {
     q.mix = 1.0f;
     q.size = 0.5f;
     g_fdn.setParameters(q);
-    double before = 0.0, after = 0.0, atChange = 0.0;
-    float prev = 0.0f;
-    std::vector<float> right(72000);
+    std::vector<float> side[2] = {std::vector<float>(72000), std::vector<float>(72000)};
     for (int n = 0; n < 72000; ++n) {
       if (n == 24000) { q.size = 0.8f; g_fdn.setParameters(q); }
       float l = 0.3f * (float) std::sin(2.0 * kTestPi * 150.0 * n / 48000.0), r = l;
       g_fdn.process(l, r);
-      right[(size_t) n] = r;
-      const double step = std::fabs(l - prev);
-      prev = l;
-      if (n > 4000 && n < 24000) before = std::max(before, step);
-      if (n >= 24000 && n < 26400) atChange = std::max(atChange, step);
-      if (n > 60000) after = std::max(after, step);
+      side[0][(size_t) n] = l;
+      side[1][(size_t) n] = r;
     }
-    const double ratio = atChange / std::max(before, after);
-    char line[160];
-    std::snprintf(line, sizeof(line), "an fdn size turned mid-signal fades to the new lines (x%.2f the natural step)", ratio);
-    check(ratio < 1.5, line);
-
-    // ...on the right too, which reads its own tap along each line. That tap
-    // jumped while the lines faded: a step 40 times the natural one. The
-    // right side's LEVEL also swells for a while as the network settles into
-    // the new lengths, so a step is measured against the tone's own step at
-    // the level it has there: per period of the 150 Hz tone, the largest step
-    // over the peak times 2 pi f / fs. A tone reads 1; a click far more.
-    double worst = 0.0;
+    // Both sides, each of which hears the ends of half the lines and the golden
+    // points of the rest: the golden points jumped while the lines faded, a
+    // step 40 times the natural one. A side's LEVEL also swells for a while
+    // as the network settles into the new lengths, so a step is measured
+    // against the tone's own step at the level it has there: per period of the
+    // 150 Hz tone, the largest step over the peak times 2 pi f / fs. A tone
+    // reads 1; a click far more.
+    double worst[2] = {};
     const double toneStep = 2.0 * kTestPi * 150.0 / 48000.0;
-    for (int w = 24000; w + 320 <= 30000; w += 160) {
-      double step = 0.0, peak = 0.0;
-      for (int n = w; n < w + 320; ++n) {
-        step = std::max(step, (double) std::fabs(right[(size_t) n] - right[(size_t) n - 1]));
-        peak = std::max(peak, (double) std::fabs(right[(size_t) n]));
+    for (int c = 0; c < 2; ++c)
+      for (int w = 24000; w + 320 <= 30000; w += 160) {
+        double step = 0.0, peak = 0.0;
+        for (int n = w; n < w + 320; ++n) {
+          step = std::max(step, (double) std::fabs(side[c][(size_t) n] - side[c][(size_t) n - 1]));
+          peak = std::max(peak, (double) std::fabs(side[c][(size_t) n]));
+        }
+        worst[c] = std::max(worst[c], step / (peak * toneStep));
       }
-      worst = std::max(worst, step / (peak * toneStep));
-    }
-    std::snprintf(line, sizeof(line), "...and so does its right tap (largest step x%.2f a tone's at that level)", worst);
-    check(worst < 1.3, line);
+    char line[200];
+    std::snprintf(line, sizeof(line), "an fdn size turned mid-signal fades to the new lines on both sides "
+                  "(largest step x%.2f and x%.2f a tone's at that level)", worst[0], worst[1]);
+    check(worst[0] < 1.3 && worst[1] < 1.3, line);
   }
 
   // ...and turned the way a knob or automation turns it, a new size every
@@ -35667,6 +35759,18 @@ static void testTape() {
     wideLoop.setWidth(1.0f);
     wideLoop.setHysteresis(0.0f);
     check(wideLoop.reversibility() > 0.9f, "...while a wide loop can");
+    // A glide lands on the setting, and the loop stops being worked out again
+    // every sample. At TapeSaturator's 2x and 192 kHz the float glide stalled
+    // further off than "close" allowed.
+    {
+      sonore::JilesAtherton moved, set;
+      moved.setWidth(0.2f);
+      moved.setGlide(0.02f * 384000.0f);
+      moved.setWidth(1.0f);
+      set.setWidth(1.0f);
+      for (int i = 0; i < 192000; ++i) moved.process(0.0f);
+      check(moved.coercivity() == set.coercivity(), "a hysteresis width that glides at 384 kHz lands on its setting");
+    }
     bool cornersOk = true;
     for (int w = 0; w <= 1 && cornersOk; ++w)
       for (int h = 0; h <= 1 && cornersOk; ++h) {
@@ -37633,6 +37737,33 @@ static void testPhaseVocoder() {
     std::snprintf(l, sizeof(l), "a pitch corrector never given a rate still glides to its target (first step %.5f)", first);
     check(first > 0.99f && first < 1.0f, l);
   }
+
+  // High notes leave as late as low ones. A grain needs the mark a delay
+  // back, and only 32 were kept: under about 750 Hz that spans the delay, but
+  // at 1400 Hz the oldest was half way, and the note came out 18 ms before
+  // latencySamples() said.
+  {
+    double worstMs = 0.0;
+    for (float floorHz : {60.0f, 40.0f})
+      for (double hz : {440.0, 880.0, 1396.9}) {
+        auto pc = std::make_unique<sonore::PitchCorrector>();
+        pc->setRange(floorHz, 1500.0f);
+        pc->setSampleRate(48000.0f);
+        // A held note whose level steps up at a known sample.
+        const int at = 24000;
+        std::vector<float> y(36000);
+        for (int i = 0; i < (int) y.size(); ++i)
+          y[(size_t) i] = pc->process((i < at ? 0.1f : 0.5f) * (float) std::sin(2.0 * kTestPi * hz * i / 48000.0));
+        int out = 0;
+        for (int i = at; i < (int) y.size() && out == 0; ++i)
+          if (std::fabs(y[(size_t) i]) > 0.3f) out = i;
+        worstMs = std::max(worstMs, std::fabs(out - at - pc->latencySamples()) / 48.0);
+      }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a pitch corrector is latencySamples() late up to 1400 Hz, whatever its floor (worst %.1f ms off)",
+                  worstMs);
+    check(worstMs < 2.0, l);
+  }
 }
 
 // ── Spring reverb ─────────────────────────────────────────────────────────────
@@ -37797,6 +37928,55 @@ static void testSpringReverb() {
     const double corr = lr / std::sqrt(ll * rr + 1e-30);
     std::printf("  ---- L/R correlation %.2f ----\n", corr);
     check(std::fabs(corr) < 0.9, "two coils of different length decorrelate the pair");
+  }
+
+  // ── The coils are whole numbers of samples ──
+  //
+  // A linear read between two samples is a lowpass, and in the loop it is
+  // applied on every trip: at 44.1 kHz and the default size the right coil fell
+  // half way between and its 10 kHz died in 0.69 s against the left's 1.22.
+  {
+    bool whole = true;
+    double worst = 0.0;
+    for (float size : {0.5f, 0.50026f}) {
+      sonore::ProcessSpec cd = spec;
+      cd.sampleRate = 44100.0;
+      Spring::Parameters q = p;
+      q.decay = 3.0f;
+      q.size = size;
+      g_r2Spring.prepare(cd);
+      g_r2Spring.setParameters(q);
+      g_r2Spring.reset();
+      whole = whole && g_r2Spring.transitSamples(0) == std::floor(g_r2Spring.transitSamples(0)) &&
+              g_r2Spring.transitSamples(1) == std::floor(g_r2Spring.transitSamples(1));
+      // How far 10 kHz falls from 0.1 to 0.5 s after a click, per coil.
+      std::vector<float> y[2];
+      sonore::Biquad band[2][3]; // three deep: the lows ring four times as long
+      for (auto& chain : band)
+        for (sonore::Biquad& b : chain) {
+          b.setSampleRate(44100.0f);
+          b.bandpass(10000.0f, 6.0f);
+        }
+      for (int i = 0; i < 30870; ++i) {
+        float a = i == 0 ? 1.0f : 0.0f, b = a;
+        g_r2Spring.process(a, b);
+        for (sonore::Biquad& f : band[0]) a = f.process(a);
+        for (sonore::Biquad& f : band[1]) b = f.process(b);
+        y[0].push_back(a);
+        y[1].push_back(b);
+      }
+      double fall[2];
+      for (int c = 0; c < 2; ++c)
+        fall[c] = 20.0 * std::log10(rms(r2Slice(y[c], 4410, 8820)) / rms(r2Slice(y[c], 22050, 8820)));
+      worst = std::max(worst, std::fabs(fall[0] - fall[1]));
+    }
+    g_r2Spring.prepare(spec);
+    g_r2Spring.setParameters(p);
+    g_r2Spring.reset();
+    char line[200];
+    std::snprintf(line, sizeof(line), "at 44.1 kHz both coils are a whole number of samples long and their tops die together "
+                  "(10 kHz %.1f dB apart after 0.4 s)", worst);
+    check(whole && worst < 5.0, line);
   }
 
   // ── Dry ──
@@ -39798,6 +39978,30 @@ static void testLibraryRoundB() {
     check(aliasHard < -20.0, "even a full 15 kHz square holds them 20 dB down at 8x, and the header says why not more");
     check(sonore::Distortion<>::latencySamples() == 28, "...and the 8x oversampler's 28 samples are reported");
   }
+  // A bias on silence. Every reset() let the oversampler and the DC blocker
+  // step from nothing to where the curve rests, a thump of -4 dBFS at a bias
+  // of 0.5.
+  {
+    using Dist = sonore::Distortion<>;
+    float loudest = 0.0f;
+    for (Dist::Curve curve : {Dist::Curve::Soft, Dist::Curve::Tanh, Dist::Curve::Hard, Dist::Curve::Cubic,
+                              Dist::Curve::Asymmetric, Dist::Curve::Fold})
+      for (float bias : {0.0f, 0.3f, -0.5f})
+        for (float drive : {0.0f, 24.0f}) {
+          Dist d;
+          d.setSampleRate((float) sr);
+          d.setCurve(curve);
+          d.setDrive(drive);
+          for (int i = 0; i < 2000; ++i) d.process(0.5f * (float) std::sin(0.05 * i));
+          d.reset();
+          d.setBias(bias); // after the reset(), and still what it starts from
+          for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(d.process(0.0f)));
+        }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a biased distortion given silence is silent from the first sample after reset() (peak %.3g)",
+                  (double) loudest);
+    check(loudest < 1e-5f, l);
+  }
   // A band bypassed while loud, then un-bypassed once the signal had dropped
   // 40 dB: its detectors had stopped at the bypass, and the band came back
   // 25 dB down on a signal far under threshold.
@@ -40859,6 +41063,106 @@ static void testEqStaysOnTarget() {
   auto analogueDb = [](Shape shape, double f, double hz, double q, double gainDb) {
     return 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, f / hz, q, std::pow(10.0, gainDb / 20.0)));
   };
+  // Every tenth of a dB from -24 to +24: near the prototype at each, and never
+  // a jump from one to the next. The choice between the designs was made at
+  // eight frequencies, and a cut's misplaced zeros fell between two of them: a
+  // 14 kHz Q 3 -18 dB bell played -31 dB at 13.2 kHz where the analogue one is
+  // -15, and automated past the gain where the choice turned, it jumped 24 dB.
+  // High shelves missed by up to 12 dB and jumped 6.
+  for (Shape shape : {Shape::Bell, Shape::LowShelf, Shape::HighShelf}) {
+    constexpr int kPoints = 60;
+    double worst = 0.0, jump = 0.0;
+    for (double sr : {44100.0, 48000.0, 96000.0})
+      for (float hz : {200.0f, 3000.0f, 8000.0f, 12000.0f, 14000.0f, 18000.0f})
+        for (float q : {0.5f, 0.7071f, 1.0f, 1.42f}) {
+          double phi[kPoints], x[kPoints], last[kPoints];
+          for (int k = 0; k < kPoints; ++k) {
+            const double f = 1000.0 * std::pow(20.0, (double) k / (kPoints - 1));
+            x[k] = f / hz;
+            phi[k] = std::pow(std::sin(kTestPi * f / sr), 2.0);
+          }
+          for (int g = -240; g <= 240; ++g) {
+            double c[5];
+            sonore::eqdetail::designCoefficients(shape, hz, q, 0.1f * (float) g, (float) sr, true, c);
+            const double gain = std::pow(10.0, 0.1 * g / 20.0);
+            for (int k = 0; k < kPoints; ++k) {
+              const double h = 10.0 * std::log10(sonore::eqdetail::biquadMag2(c[0], c[1], c[2], c[3], c[4], phi[k]));
+              worst = std::max(worst, std::fabs(h - 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, x[k], q, gain))));
+              if (g > -240) jump = std::max(jump, std::fabs(h - last[k]));
+              last[k] = h;
+            }
+          }
+        }
+    char l[200];
+    std::snprintf(l, sizeof(l), "a %s swept from -24 to +24 dB stays near its prototype and never jumps (%.2f dB off at most, "
+                  "%.2f per tenth of a dB)", shape == Shape::Bell ? "bell" : shape == Shape::LowShelf ? "low shelf" : "high shelf",
+                  worst, jump);
+    check(worst < 3.0 && jump < 0.3, l);
+  }
+  // The far corners of what a band accepts: every design in use is finite and
+  // stable. At a tiny Q and a gain past 145 dB the matched shelf is NaN, and
+  // mixed with the others, at no weight at all, it made the band NaN.
+  {
+    int bad = 0;
+    for (Shape shape : {Shape::Bell, Shape::LowShelf, Shape::HighShelf})
+      for (float q : {0.05f, 0.08f, 0.2f, 0.7071f, 20.0f})
+        for (float hz : {10.0f, 1200.0f, 12000.0f, 19000.0f})
+          for (float gainDb : {-200.0f, -170.0f, -60.0f, 0.0f, 60.0f, 170.0f, 200.0f}) {
+            double c[5];
+            sonore::eqdetail::designCoefficients(shape, hz, q, gainDb, 44100.0f, true, c);
+            if (!(std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]) && std::fabs(c[4]) < 1.0 &&
+                  std::fabs(c[3]) < 1.0 + c[4]))
+              ++bad;
+          }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a bell or a shelf is finite and stable at any Q and any gain up to 200 dB (%d of 420 are not)", bad);
+    check(bad == 0, l);
+  }
+  // Out of linear phase and into silence. The biquads stand still while the FIR
+  // plays, and came back ringing with what they held when it was switched on,
+  // however long ago: 0.9 of full scale.
+  {
+    auto eq = std::make_unique<sonore::ParametricEq<1>>();
+    eq->setSampleRate(48000.0f);
+    sonore::ParametricEq<1>::Band band;
+    band.enabled = true;
+    band.hz = 60.0f;
+    band.gainDb = 9.0f;
+    band.q = 2.0f;
+    eq->setBand(0, band, true);
+    auto tone = [&] {
+      for (int i = 0; i < 12000; ++i) eq->process(0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+    };
+    tone();
+    eq->setLinearPhase(511);
+    tone();
+    for (int i = 0; i < 4800; ++i) eq->process(0.0f);
+    eq->setLinearPhase(0);
+    float loudest = 0.0f;
+    for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(eq->process(0.0f)));
+    char l[160];
+    std::snprintf(l, sizeof(l), "an eq taken out of linear phase in silence stays silent (peak %.3g)", (double) loudest);
+    check(loudest == 0.0f, l);
+  }
+  // A band lands at every rate. In float the glide to Q 10 stops 1.1e-4 short at
+  // 192 kHz, "settled" asked for 1e-4, and the band was designed again every 16
+  // samples for good. Landed, its curve is the one a snapped band has.
+  {
+    sonore::ParametricEq<1> glided, snapped;
+    sonore::ParametricEq<1>::Band band;
+    band.enabled = true;
+    band.hz = 9000.0f;
+    band.gainDb = 12.0f;
+    for (auto* eq : {&glided, &snapped}) {
+      eq->setSampleRate(384000.0f);
+      band.q = 1.0f;
+      eq->setBand(0, band, true);
+      band.q = 10.0f;
+      eq->setBand(0, band, eq == &snapped);
+    }
+    for (int i = 0; i < 384000; ++i) glided.process(0.0f);
+    check(glided.magnitudeDb(9300.0f) == snapped.magnitudeDb(9300.0f), "a band gliding to Q 10 at 384 kHz lands on it");
+  }
   {
     sonore::Biquad b;
     b.setSampleRate(44100.0f);
@@ -41928,6 +42232,26 @@ static void testGainControlsGlide() {
                 "FET input, VCA peak threshold, VCA and opto makeup, expander threshold and screamer level glide "
                 "(x%.2f x%.2f x%.2f x%.2f x%.2f x%.2f)", fetIn, vcaThr, vcaMake, optoMake, exThr, tsLevel);
   check(fetIn < 1.5 && vcaThr < 1.5 && vcaMake < 1.5 && optoMake < 1.5 && exThr < 1.5 && tsLevel < 1.5, l);
+
+  // A glide lands, in float as in double. The last steps are too small to move
+  // a float: it stopped 5e-4 short of -30 dB at 48 kHz, and a compressor or a
+  // passive eq whose control had moved once worked at gliding until its reset.
+  {
+    struct Move { float from, to; };
+    int missed = 0;
+    for (float rate : {44100.0f, 48000.0f, 192000.0f, 384000.0f})
+      for (const Move& m : {Move{-20.0f, -30.0f}, Move{-18.0f, -18.1f}, Move{0.5f, 1.0f}, Move{0.0f, 6.0f}, Move{6.0f, 0.0f}}) {
+        sonore::Glide g;
+        g.setSampleRate(rate);
+        g.set(m.from);
+        g.next();
+        g.set(m.to);
+        for (int i = 0; i < (int) (0.5f * rate); ++i) g.next();
+        if (g.now != m.to) ++missed;
+      }
+    std::snprintf(l, sizeof(l), "a glide lands exactly on its target within half a second at every rate (%d of 20 did not)", missed);
+    check(missed == 0, l);
+  }
 
   // ...and land after reset(), as before the first process(). The FET's
   // reset() left its input and output gliding, so a compressor reset and set

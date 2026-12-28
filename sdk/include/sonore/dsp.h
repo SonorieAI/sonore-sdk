@@ -212,13 +212,17 @@ struct GlideT {
     running = false;
   }
   /** One sample's step toward the target; returns the value. Within a
-   *  millionth of the target (relative) it lands exactly, so a finished
-   *  glide costs one comparison. Call once per sample. */
+   *  millionth of the target (relative), or once a step is too small to move
+   *  it, it lands exactly, so a finished glide costs one comparison. Call once
+   *  per sample. */
   inline T next() {
     running = true;
     if (now != target) {
+      // A float stops moving well before a millionth: 5e-4 short of -30 dB at
+      // 48 kHz, for good, and a compressor paid for the glide until its reset.
+      const T was = now;
       now += (target - now) * k;
-      if (std::fabs(target - now) <= T(1e-6) * (T(1.0) + std::fabs(target))) now = target;
+      if (now == was || std::fabs(target - now) <= T(1e-6) * (T(1.0) + std::fabs(target))) now = target;
     }
     return now;
   }
@@ -283,10 +287,10 @@ public:
 
   /** Jump. For a state restore, where nothing is mid-flight to smooth. */
   void snap(T value) {
-    current_ = value;
+    current_ = (double) value;
     target_ = value;
     remaining_ = 0;
-    factor_ = T(1.0);
+    factor_ = 1.0;
   }
 
   /** Ramp from the current value to `target`, straight in dB, arriving in
@@ -297,34 +301,34 @@ public:
    *  on the last sample. For gains: the ramp works on magnitudes and keeps
    *  the current value's sign until it lands. One pow() per call. */
   void setTarget(T target) {
-    if (target == target_ && (remaining_ > 0 || current_ == target)) return;
+    if (target == target_ && (remaining_ > 0 || (T) current_ == target)) return;
     target_ = target;
     snapTo_ = target;
 
-    if (std::fabs(current_) < kFloor) current_ = target < T(0.0) ? -kFloor : kFloor;
-    const T from = magnitude(current_);
-    const T to = magnitude(target);
+    if (std::fabs(current_) < (double) kFloor) current_ = (double) (target < T(0.0) ? -kFloor : kFloor);
+    const double from = magnitude(current_);
+    const double to = magnitude((double) target);
     if (steps_ <= 0) { // nobody has said how long
-      current_ = target;
+      current_ = (double) target;
       remaining_ = 0;
-      factor_ = T(1.0);
+      factor_ = 1.0;
       return;
     }
     remaining_ = steps_;
-    factor_ = (T) std::pow((double) to / (double) from, 1.0 / (double) steps_);
+    factor_ = std::pow(to / from, 1.0 / (double) steps_);
   }
 
   /** One sample of the ramp; returns the new value. Once it has landed it
    *  returns the target, exactly, until the next setTarget(). */
   inline T next() {
-    if (remaining_ <= 0) return current_;
+    if (remaining_ <= 0) return (T) current_;
     current_ *= factor_;
-    if (--remaining_ == 0) current_ = snapTo_; // land exactly, not nearly
-    return current_;
+    if (--remaining_ == 0) current_ = (double) snapTo_; // land exactly, not nearly
+    return (T) current_;
   }
 
   /** The current value, without stepping. */
-  T value() const { return current_; }
+  T value() const { return (T) current_; }
   /** Where the ramp is going, or has arrived. */
   T target() const { return target_; }
   /** True while steps remain; false once landed, after snap(), or after a
@@ -332,12 +336,16 @@ public:
   bool isRamping() const { return remaining_ > 0; }
 
 private:
-  static T magnitude(T v) {
-    const T a = v < T(0.0) ? -v : v;
-    return a < kFloor ? kFloor : a;
+  static double magnitude(double v) {
+    const double a = v < 0.0 ? -v : v;
+    return a < (double) kFloor ? (double) kFloor : a;
   }
 
-  T current_ = T(0.0), target_ = T(0.0), snapTo_ = T(0.0), factor_ = T(1.0);
+  // In double whatever T is: a 30 s fade's factor is 1 + 1e-5 and a float
+  // holds a hundredth of that, so the ramp missed by up to 0.8 dB and landed
+  // on its target in one step, or never moved at all.
+  double current_ = 0.0, factor_ = 1.0;
+  T target_ = T(0.0), snapTo_ = T(0.0);
   int steps_ = 0, remaining_ = 0;
 };
 
@@ -1188,6 +1196,13 @@ public:
   }
   /** Clear the state, as after silence. */
   void reset() { x1_ = y1_ = T(0.0); }
+  /** Settle on an input that has always been `x`: until it changes, the output
+   *  is 0. For a curve that rests on a DC of its own, which would otherwise
+   *  come out as a thump on the first sample after reset(). */
+  void prime(T x) {
+    x1_ = x;
+    y1_ = T(0.0);
+  }
 
 private:
   T r_ = T(0.999), x1_ = T(0.0), y1_ = T(0.0);
@@ -1841,7 +1856,9 @@ public:
   void reset() { line_.reset(); }
   /** Delay in samples, which the line holds to 1 .. MaxSamples - 2, and
    *  gain `g`, held to -0.95 .. 0.95: the nearer to +-1, the longer its
-   *  echoes ring. 100 samples and 0.5 until set. */
+   *  echoes ring. Pass a WHOLE number of samples: the read is linear, a
+   *  lowpass at a fraction, and here it is applied on every trip round the
+   *  loop. 100 samples and 0.5 until set. */
   void set(T delaySamples, T g) { d_ = delaySamples; g_ = clampT<T>(g, -T(0.95), T(0.95)); }
   /** One sample through the allpass; returns it. Flat in magnitude once
    *  settled, smeared in time. */
@@ -1866,7 +1883,8 @@ public:
   /** The loop's length in samples (the line holds it to 1 .. MaxSamples - 2),
    *  `feedback` held to 0 .. 0.98 (higher rings longer), and the corner of
    *  the lowpass in the loop, `dampingHz` at sample rate `sr`: the lower it
-   *  is, the faster the highs die. One tan() per call. */
+   *  is, the faster the highs die. Pass a WHOLE number of samples, for the
+   *  reason Allpass gives. One tan() per call. */
   void set(T delaySamples, T feedback, T dampingHz, T sr) {
     d_ = delaySamples;
     fb_ = clampT<T>(feedback, T(0.0), T(0.98));
