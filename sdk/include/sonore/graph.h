@@ -174,7 +174,7 @@ public:
   bool automate(NodeId id, int index, double normalised, uint32_t frame) {
     if (!prepared_ || !valid(id) || !(normalised == normalised)) return false;
     Node& n = nodes_[(size_t) id];
-    if (!n.plugin->acceptsAutomation(index)) return false;
+    if (!n.plugin->acceptsAutomation(index) || n.moves.capacity() == 0) return false;
     if (n.moves.size() >= n.moves.capacity()) { // the oldest goes early
       n.plugin->automate(n.moves.front().index, n.moves.front().value, 0);
       n.moves.erase(n.moves.begin());
@@ -1359,7 +1359,10 @@ private:
       }
       // As many blocks' worth as are on their way at once, and one more.
       for (Automated& m : n.moves) m.at = n.fresh ? clock_ : shifted(m.at, later, clock_);
-      n.moves.reserve((size_t) (std::min)((uint64_t) automationRoom_ * (n.latencyIn / maxBlock_ + 2), (uint64_t) 1 << 18));
+      // The plugin's own room counts too: given some before it was added, it
+      // takes automation in a graph that was given none.
+      const uint64_t room = (std::max)(automationRoom_, n.plugin->movesWanted_);
+      n.moves.reserve((size_t) (std::min)(room * (n.latencyIn / maxBlock_ + 2), (uint64_t) 1 << 18));
       // Made once and kept: a node whose last source is taken away has it
       // over, which is less than making it again.
       if ((late || !n.midiSources.empty()) && !n.midiIn) n.midiIn.reset(new MidiBuffer());

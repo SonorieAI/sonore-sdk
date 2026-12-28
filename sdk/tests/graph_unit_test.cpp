@@ -932,6 +932,18 @@ int main() {
     }
     run(40);
     check(!knob->heard.empty() && std::fabs(knob->heard.back().second - 10.0) < 1e-9, "more than it can hold, and it ends where it was sent");
+    // The plugin was given room of its own, and the graph none.
+    PluginGraph plain;
+    Knob* own = new Knob;
+    own->setAutomationRoom(4);
+    const auto alone = plain.addNode(std::unique_ptr<HostedPlugin>(own));
+    plain.connect(PluginGraph::kInput, alone);
+    plain.connect(alone, PluginGraph::kOutput);
+    plain.prepare(48000.0, 64, 2);
+    const bool taken = own->acceptsAutomation(0) && plain.automate(alone, 0, 0.5, 10) && plain.automate(alone, 0, 0.2, 5);
+    plain.process(io);
+    check(taken && own->heard == Heard{{5, 2.0}, {10, 5.0}},
+          "a plugin with room of its own takes it in a graph that was given none");
   }
 
   // ── Taken out during an export ──────────────────────────────────────────
