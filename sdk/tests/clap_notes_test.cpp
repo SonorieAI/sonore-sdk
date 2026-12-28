@@ -64,6 +64,7 @@ static size_t g_undeclaredKey = 0;
 /** What the DSP does past recording: play its voices, send SysEx out. */
 static bool g_playVoices = false, g_sendSysex = false;
 static int g_release = 0; // of a voice, in samples; 0 stops at the note-off
+static int g_modsHanded = 0; // ProcessContext::paramMods, this block
 
 /** A steady quarter, more with modulation. */
 struct ProbeVoice {
@@ -108,6 +109,7 @@ struct SonoreDsp {
   void setTransport(const sonore::TransportInfo& t) { g_transport = t; }
   void process(sonore::ProcessContext& ctx, const float*) {
     if (g_playVoices) {
+      g_modsHanded = ctx.paramMods ? ctx.paramMods->getNumEvents() : 0;
       voices.setMode(g_mode);
       sonore::renderVoices(voices, ctx);
       return;
@@ -392,6 +394,11 @@ void testVoicesAndHost(const clap_plugin_factory_t* factory) {
   // what waited for a block, and every later note kept the old offset.
   {
     const clap_plugin_t* p = make(0);
+    // One never modulated is not queued: the zeros of a big table would leave
+    // the block no room for what the host sends in it.
+    give(p, {on(0, 9, 60)});
+    check(g_modsHanded == 0, "a parameter no host has modulated is not queued for the voices");
+    give(p, {off(0, 9, 60)});
     give(p, {modulation(0.5), on(0, 1, 60)});
     const float with = wait(p, 1);
     p->stop_processing(p);
@@ -450,6 +457,30 @@ void testVoicesAndHost(const clap_plugin_factory_t* factory) {
                   block.ends(16), block.ends(64));
     check(block.ends(16) == 1 && block.ends(64) == 0, line);
     drop(p);
+
+    // The same for an id used again once its note was let go: at the frame of
+    // the note-off, within a block, and after a reset.
+    for (const ProbeVoices::Mode mode : {ProbeVoices::Mode::Poly, ProbeVoices::Mode::Mono}) {
+      for (const int release : {0, 100}) {
+        p = make(release, mode);
+        Sent named;
+        give(p, {on(0, 7, 60)}, &named);
+        give(p, {off(0, 7, 60), on(0, 7, 60)}, &named);
+        give(p, {off(10, 7, 60), on(30, 7, 60)}, &named);
+        wait(p, 3, &named);
+        p->reset(p);
+        give(p, {on(0, 7, 60)}, &named);
+        const float again = wait(p, 3, &named);
+        const int during = named.ends(60);
+        give(p, {any(note(CLAP_EVENT_NOTE_OFF, 0, 7, -1, -1))}, &named);
+        wait(p, 3, &named);
+        std::snprintf(line, sizeof(line),
+                      "...nor one whose id the host uses again, mode %d, release %d (%d), and once after (%d)", (int) mode,
+                      release, during, named.ends(60));
+        check(again == 0.25f && during == 0 && named.ends(60) == 1, line);
+        drop(p);
+      }
+    }
   }
   g_playVoices = false;
 

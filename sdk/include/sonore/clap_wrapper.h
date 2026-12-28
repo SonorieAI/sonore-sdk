@@ -1170,6 +1170,8 @@ struct Instance {
   ParamModBuffer paramMods;
   /** The plugin-wide offset on each parameter, as the host last sent it. */
   float paramMod[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+  /** Whether that offset was ever anything but 0. */
+  bool paramModSeen[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   /** paramsBlock with paramMod added, when any offset is set. */
   float paramsModulated[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   /** The DSP's voiceCount() as the last block left it, published for the
@@ -1736,7 +1738,10 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       // The plugin-wide offset is kept either way: added to what process() is
       // handed, or for a parameter modulated per note, handed to its voices
       // again whenever queued events are thrown away (requeueWideMods).
-      if (wide) inst->paramMod[e->param_id] = amount;
+      if (wide) {
+        inst->paramMod[e->param_id] = amount;
+        if (amount != 0.0f) inst->paramModSeen[e->param_id] = true;
+      }
       if (!p.modulatablePerNote) break;
       // A parameter modulated per note has its plugin-wide offset handed to
       // the voices as well, as an entry naming no note: a note's own amount
@@ -1976,14 +1981,15 @@ inline const float* dspParams(Instance* inst) {
 /** [audio-thread] The plugin-wide offsets of the parameters modulated per
  *  note, queued for the voices again: what was queued has just been thrown
  *  away (an activation, a reset, a block with no output), and a host does
- *  not resend a modulation that has not moved. The offsets at 0 too: the
- *  voices keep the last one they heard, and a 0 thrown away left every note
- *  modulated. After the others, so that in a table with more of them than
- *  the buffer holds it is a 0 that is dropped. */
+ *  not resend a modulation that has not moved. One back at 0 too: the voices
+ *  keep the last one they heard, and a 0 thrown away left every note
+ *  modulated. After the others, and never one that was always 0, for the
+ *  buffer has to hold what the host sends for the block as well. */
 inline void requeueWideMods(Instance* inst) {
   for (const bool zeros : {false, true})
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
-      if (!kDesc.params[i].modulatablePerNote || (inst->paramMod[i] == 0.0f) != zeros) continue;
+      if (!kDesc.params[i].modulatablePerNote || !inst->paramModSeen[i] || (inst->paramMod[i] == 0.0f) != zeros)
+        continue;
       ParamModBuffer::Entry wide;
       wide.param = i;
       wide.amount = inst->paramMod[i];

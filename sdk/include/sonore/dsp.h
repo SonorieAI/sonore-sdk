@@ -2919,7 +2919,8 @@ public:
    *
    *  A note with no id is known by its key, so one whose key plays again is
    *  left out: its end would read as the end of the new note, whose own is
-   *  reported when it comes.
+   *  reported when it comes. So is one whose key plays again under the same
+   *  id, which a host may use again once it has let the note go.
    *
    *  At most `most` of them; the rest stay for the next call. Between calls
    *  there is room for every voice to end twice, and never less than 64;
@@ -2929,7 +2930,7 @@ public:
     int kept = 0;
     for (int i = 0; i < endedCount_; ++i) {
       EndedNote e = ended_[i];
-      if (e.noteId < 0 && keyPlaysAgain(e)) continue;
+      if (playsAgain(e)) continue;
       if (most > 0) {
         --most;
         f(e);
@@ -3091,15 +3092,19 @@ private:
     ++endedCount_;
   }
 
-  /** Whether the key of an ended note has a note on it again: one sounding,
-   *  or in Mono and Legato a key down that the line is not playing. */
-  bool keyPlaysAgain(const EndedNote& e) const {
+  /** Whether the key of an ended note has a note on it again that its end
+   *  would be taken for -- any, where it had no id, else one with the same
+   *  id: one sounding, or in Mono and Legato a key down that the line is not
+   *  playing. */
+  bool playsAgain(const EndedNote& e) const {
     for (int i = 0; i < MaxVoices; ++i)
       if (voices_[i].isActive() && notes_[i] == e.note && channels_[i] == e.channel &&
-          noteIds_[i] != kNameReported)
+          noteIds_[i] != kNameReported && (e.noteId < 0 || noteIds_[i] == e.noteId))
         return true;
     for (int h = 0; h < stackSize_; ++h)
-      if (!stack_[h].ended && stack_[h].note == e.note && stack_[h].channel == e.channel) return true;
+      if (!stack_[h].ended && stack_[h].note == e.note && stack_[h].channel == e.channel &&
+          (e.noteId < 0 || stack_[h].noteId == e.noteId))
+        return true;
     return false;
   }
 
@@ -3626,9 +3631,10 @@ inline void renderVoices(VoiceManagerType& voices, ProcessContext& ctx) {
       // modulation and its end can all be addressed by that name.
       const int32_t id =
           ctx.noteIds && m.isNoteOn() ? ctx.noteIds->take(m.getNoteNumber(), m.getChannel() - 1) : -1;
-      // The end of an unnamed note earlier in the block, not yet with the
-      // host, would end the one that starts on its key here.
-      if (ctx.endedNotes && m.isNoteOn()) ctx.endedNotes->dropUnnamed(m.getNoteNumber(), m.getChannel() - 1);
+      // The end of a note earlier in the block, not yet with the host, would
+      // end the one that starts here on its key, with no id or the same one.
+      if (ctx.endedNotes && m.isNoteOn())
+        ctx.endedNotes->dropReplaced(m.getNoteNumber(), m.getChannel() - 1, id);
       if (!applyChoke(voices, *event, ctx.chokes)) applyMidi(voices, m, id);
       ++event;
     }

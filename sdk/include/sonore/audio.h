@@ -992,14 +992,17 @@ public:
     return false;
   }
 
-  /** Take back the notes with no id on `key` and `channel` (0-based). An end
-   *  that names only a key is read by the host as the end of whatever plays
-   *  there now: once a new note has started on it, the old one's must not be
-   *  sent. renderVoices() calls it at each note-on. */
-  void dropUnnamed(int key, int channel) {
+  /** Take back the notes on `key` and `channel` (0-based) that a new note
+   *  there, by the name of `noteId`, would be taken for: those with no id,
+   *  and those with the same one, which a host may use again. Their ends,
+   *  sent once it has started, would be read as its own. renderVoices()
+   *  calls it at each note-on. */
+  void dropReplaced(int key, int channel, int32_t noteId) {
     int kept = 0;
     for (int i = 0; i < count_; ++i) {
-      if (entries_[i].noteId < 0 && entries_[i].key == key && entries_[i].channel == channel) continue;
+      if ((entries_[i].noteId < 0 || entries_[i].noteId == noteId) && entries_[i].key == key &&
+          entries_[i].channel == channel)
+        continue;
       entries_[kept] = entries_[i];
       taken_[kept++] = taken_[i];
     }
