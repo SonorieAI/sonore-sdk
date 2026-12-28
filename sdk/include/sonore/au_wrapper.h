@@ -481,8 +481,10 @@ constexpr AudioUnitPropertyID kRenderContextObserver =
 /** Over a COPY of the list. A listener may take itself away while it is told,
  *  which moved the next one into its place: that one was passed over, and
  *  never heard of the change. One an earlier listener took away is not
- *  called. False: one of them closed the unit, and nothing of it is left. */
-inline bool notifyListeners(Unit* unit, AudioUnitPropertyID property) {
+ *  called. False: one of them closed the unit, and nothing of it is left.
+ *  `scope` and `element` are where it changed. */
+inline bool notifyListeners(Unit* unit, AudioUnitPropertyID property,
+                            AudioUnitScope scope = kAudioUnitScope_Global, AudioUnitElement element = 0) {
   const std::weak_ptr<char> life = unit->life;
   const std::vector<Unit::Listener> told = unit->listeners;
   for (const Unit::Listener& l : told) {
@@ -490,7 +492,7 @@ inline bool notifyListeners(Unit* unit, AudioUnitPropertyID property) {
     bool still = false;
     for (const Unit::Listener& now : unit->listeners)
       still = still || (now.property == l.property && now.proc == l.proc && now.userData == l.userData);
-    if (still) l.proc(l.userData, unit->hostInstance, property, kAudioUnitScope_Global, 0);
+    if (still) l.proc(l.userData, unit->hostInstance, property, scope, element);
     if (life.expired()) return false;
   }
   return true;
@@ -1527,7 +1529,7 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
         unit->mainLayout.clear();
         unit->mainLayoutBytes = 0;
       }
-      notifyListeners(unit, kAudioUnitProperty_StreamFormat);
+      notifyListeners(unit, kAudioUnitProperty_StreamFormat, scope, element);
       return noErr;
     }
 
@@ -1555,7 +1557,7 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
       if (!list) // of no meaning beside a tag
         reinterpret_cast<AudioChannelLayout*>(unit->mainLayout.data())->mNumberChannelDescriptions = 0;
       unit->mainLayoutBytes = bytes;
-      notifyListeners(unit, kAudioUnitProperty_AudioChannelLayout);
+      notifyListeners(unit, kAudioUnitProperty_AudioChannelLayout, scope, element);
       return noErr;
     }
 
@@ -1571,7 +1573,7 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
       if (unit->initialised && *(const Float64*) inData != unit->sampleRate)
         return kAudioUnitErr_PropertyNotWritable;
       unit->sampleRate = *(const Float64*) inData;
-      notifyListeners(unit, kAudioUnitProperty_SampleRate);
+      notifyListeners(unit, kAudioUnitProperty_SampleRate, scope, element);
       return noErr;
 
     case kAudioUnitProperty_MaximumFramesPerSlice:

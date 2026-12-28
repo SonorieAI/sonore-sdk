@@ -2319,10 +2319,15 @@ private:
 
   static id delegateClass() {
     static id registered = [] {
-      Class existing = objc_getClass("SonoreCameraDelegate");
+      // Named after an address of ours: another plugin's build of this reads
+      // its own Link, not ours.
+      char name[96];
+      std::snprintf(name, sizeof(name), "SonoreCameraDelegate_%llx",
+                    (unsigned long long) (uintptr_t) (void*) &AvfCameraBackend::didOutput);
+      Class existing = objc_getClass(name);
       if (existing) return (id) existing;
       apple::stayLoaded((const void*) &AvfCameraBackend::didOutput); // its methods are our code
-      Class c = objc_allocateClassPair(objc_getClass("NSObject"), "SonoreCameraDelegate", 0);
+      Class c = objc_allocateClassPair(objc_getClass("NSObject"), name, 0);
       class_addIvar(c, "sonoreLink", sizeof(void*), (uint8_t) 3 /* log2 of 8 */, "^v");
       class_addMethod(c, sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:"),
                       reinterpret_cast<IMP>(&AvfCameraBackend::didOutput), "v@:@^v@");

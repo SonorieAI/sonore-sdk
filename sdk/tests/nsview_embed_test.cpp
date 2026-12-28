@@ -6,6 +6,7 @@
 // not the window is on the screen.
 #include <sonore/gfx/document_window.h>
 #include <sonore/gfx/native_embed.h>
+#include <sonore/gfx/window_cocoa.h>
 
 #include <cmath>
 #include <cstdio>
@@ -50,6 +51,68 @@ struct Host {
   }
   id peer() { return (id) window.getContentHandle(); }
 };
+
+/** Command and a key, as AppKit offers it down a window: a view inside an
+ *  editor hears it as it would in any other window. */
+static int g_offered = 0;
+static BOOL offered(id, SEL, id) {
+  ++g_offered;
+  return YES;
+}
+static void testShortcut() {
+  std::printf("-- the shortcuts of a view in an editor --\n");
+  Class wants = objc_allocateClassPair(objc_getClass("NSView"), "SonoreTestWantsKeys", 0);
+  class_addMethod(wants, sel("performKeyEquivalent:"), (IMP) offered, "c@:@");
+  objc_registerClassPair(wants);
+  using Init = id (*)(id, SEL, cocoa::CGRect2, unsigned long, unsigned long, BOOL);
+  id window = reinterpret_cast<Init>(objc_msgSend)(
+      cocoa::msg<id>((id) objc_getClass("NSWindow"), sel("alloc")),
+      sel("initWithContentRect:styleMask:backing:defer:"), cocoa::CGRect2{{100.0, 100.0}, {300.0, 200.0}}, 1ul, 2ul,
+      NO);
+  cocoa::msg<void>(window, sel("setReleasedWhenClosed:"), (BOOL) NO);
+  struct Page : Component {
+    int keys = 0;
+    bool uses = false;
+    Page() { setWantsKeyboardFocus(true); }
+    bool keyPressed(const KeyPress&) override {
+      ++keys;
+      return uses;
+    }
+  } page;
+  NSViewComponent inside;
+  page.addChild(&inside);
+  inside.setBounds(Box(10.0f, 10.0f, 80.0f, 30.0f));
+  NativeWindowCocoa editor;
+  editor.open(cocoa::msg<id>(window, sel("contentView")), page, 300, 200);
+  inside.setParentView(editor.handle());
+  id view = make("SonoreTestWantsKeys", 0, 0, 80, 30);
+  inside.setView((void*) view);
+  const auto press = [&] {
+    using Make = id (*)(id, SEL, unsigned long, cocoa::CGPoint2, unsigned long, double, long, id, id, id, BOOL,
+                        unsigned short);
+    id k = nsax::string("k");
+    id event = reinterpret_cast<Make>(objc_msgSend)(
+        (id) objc_getClass("NSEvent"),
+        sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:"
+            "charactersIgnoringModifiers:isARepeat:keyCode:"),
+        10ul, cocoa::CGPoint2{0.0, 0.0}, 1ul << 20, 0.0, cocoa::msg<long>(window, sel("windowNumber")), nullptr, k, k,
+        NO, 40);
+    g_offered = page.keys = 0;
+    return cocoa::msg<BOOL>(window, sel("performKeyEquivalent:"), event) != NO;
+  };
+  cocoa::msg<BOOL>(window, sel("makeFirstResponder:"), view);
+  check(press() && g_offered == 1, "with the keyboard in it, Command-K is offered to it");
+  cocoa::msg<BOOL>(window, sel("makeFirstResponder:"), (id) editor.handle());
+  editor.router()->setFocus(&page);
+  check(press() && g_offered == 1 && page.keys == 1, "and in an editor that has no use for it");
+  page.uses = true;
+  check(press() && g_offered == 0 && page.keys == 1, "one the editor uses is the editor's");
+  inside.setView(nullptr);
+  cocoa::msg<void>(view, sel("release"));
+  editor.close();
+  page.removeChild(&inside);
+  cocoa::msg<void>(window, sel("release"));
+}
 
 int main() {
   id pool = cocoa::msg<id>(cocoa::msg<id>((id) objc_getClass("NSAutoreleasePool"), sel("alloc")), sel("init"));
@@ -119,6 +182,7 @@ int main() {
     check(hidden(view), "without a parent or a window it does not show");
     cocoa::msg<void>(plain, sel("release"));
   }
+  testShortcut();
   cocoa::msg<void>(pool, sel("drain"));
   check(superview(view) == nullptr, "a destroyed NSViewComponent takes the view out");
   check(retains(view) == before, "and lets go of it");

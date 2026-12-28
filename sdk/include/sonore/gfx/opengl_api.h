@@ -838,6 +838,22 @@ private:
 
 namespace gldetail {
 
+/** One pass of the render thread. On a Mac it lets go of what the pass
+ *  autoreleased, which on a thread of ours nothing else does: a renderer that
+ *  asked Cocoa for anything grew the host for as long as the editor was open. */
+struct ThreadPass {
+#if defined(__APPLE__)
+  id pool = cocoa::msg<id>(cocoa::msg<id>(cocoa::cls("NSAutoreleasePool"), sel_registerName("alloc")),
+                           sel_registerName("init"));
+  ~ThreadPass() { cocoa::msg<void>(pool, sel_registerName("drain")); }
+#else
+  ~ThreadPass() {}
+#endif
+  ThreadPass() {}
+  ThreadPass(const ThreadPass&) = delete;
+  ThreadPass& operator=(const ThreadPass&) = delete;
+};
+
 /** The context-creation knobs the platform halves need, gathered so each of
  *  them takes one argument rather than five. */
 struct SurfaceRequest {
@@ -1652,6 +1668,13 @@ public:
     reinterpret_cast<SetFrame>(objc_msgSend)(clip_, sel_registerName("setFrame:"), around);
     reinterpret_cast<SetFrame>(objc_msgSend)(view_, sel_registerName("setFrame:"), frame);
     cocoa::msg<void>(view_, sel_registerName("setHidden:"), (BOOL) (b.visible ? NO : YES));
+    if (context_) cocoa::msg<void>(context_, sel_registerName("update"));
+  }
+
+  /** Another screen's scale. The view's points are what they were, so its
+   *  frame says nothing, and the context kept the pixels of the old screen. */
+  void scaleChanged() {
+    std::lock_guard<std::mutex> lock(frameLock_);
     if (context_) cocoa::msg<void>(context_, sel_registerName("update"));
   }
 

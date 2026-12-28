@@ -33,6 +33,11 @@ using cocoa::msg;
 using Rect2 = cocoa::CGRect2;
 using Point2 = cocoa::CGPoint2;
 
+// Declared here: Apple's header brings a Point and a Rect of its own.
+extern "C" void* CGEventCreateScrollWheelEvent(void* source, uint32_t units, uint32_t wheels, int32_t wheel1, ...);
+extern "C" void CGEventSetLocation(void* event, cocoa::CGPoint2 location);
+extern "C" void CFRelease(const void* object);
+
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
   ++g_checks;
@@ -708,8 +713,15 @@ static void testClipboard() {
 
 static void testClosedFromInside() {
   std::printf("\n-- closed from inside --\n");
+  struct Page : Component {
+    std::function<void()> onWheel;
+    bool mouseWheel(const MouseEvent&, float) override {
+      if (onWheel) onWheel();
+      return true;
+    }
+  };
   struct Editor {
-    Component page; Button close; TextEditor field; NativeWindowCocoa window;
+    Page page; Button close; TextEditor field; NativeWindowCocoa window;
     Editor() { page.addChild(&close); page.addChild(&field); close.setBounds({10.0f, 5.0f, 80.0f, 24.0f}); field.setBounds({10.0f, 100.0f, 200.0f, 24.0f}); }
     ~Editor() { window.close(); page.removeChild(&close); page.removeChild(&field); }
   };
@@ -740,6 +752,42 @@ static void testClosedFromInside() {
   msg<void>(view, sel("keyDown:"), host.key("a", "a"));
   check(e == nullptr, "and one that a letter destroys, through the input method");
   msg<void>(view, sel("release"));
+
+  // A trackpad's scroll is several notches in one event.
+  e.reset(new Editor());
+  e->window.open(host.view, e->page, 300, 200);
+  int notches = 0;
+  e->page.onWheel = [&] { ++notches; e.reset(); };
+  view = msg<id>((id) e->window.handle(), sel("retain"));
+  void* scroll = CGEventCreateScrollWheelEvent(nullptr, 0 /* pixels */, 1, 60);
+  // It counts from the top of the screen, and without a window is where it says.
+  id screen = msg<id>(msg<id>(cls("NSScreen"), sel("screens")), sel("objectAtIndex:"), 0ul);
+  CGEventSetLocation(scroll, Point2{150.0, rectOf(screen, "frame").size.height - 150.0});
+  msg<void>(view, sel("scrollWheel:"), msg<id>(cls("NSEvent"), sel("eventWithCGEvent:"), scroll));
+  CFRelease(scroll);
+  check(e == nullptr && notches == 1, "one that the first notch of a trackpad's scroll destroys");
+  msg<void>(view, sel("release"));
+
+  // What an input method was composing is committed by it, or by a click.
+  for (const bool click : {false, true}) {
+    e.reset(new Editor());
+    e->window.open(host.view, e->page, 300, 200);
+    view = msg<id>((id) e->window.handle(), sel("retain"));
+    msg<BOOL>(host.window, sel("makeFirstResponder:"), view);
+    e->window.router()->setFocus(&e->field);
+    e->field.onTextChange = [&](const std::string&) {
+      if (!e->field.composition().isActive()) e.reset();
+    };
+    using Mark = void (*)(id, SEL, id, cocoa::NSRange2, cocoa::NSRange2);
+    reinterpret_cast<Mark>(objc_msgSend)(view, sel("setMarkedText:selectedRange:replacementRange:"), text("ka"),
+                                         cocoa::NSRange2{2, 0}, cocoa::NSRange2{cocoa::kNSNotFound, 0});
+    const bool composing = e != nullptr;
+    if (click) msg<void>(view, sel("mouseDown:"), host.mouse(1, 30.0, 150.0));
+    else msg<void>(view, sel("unmarkText"));
+    check(composing && e == nullptr, click ? "one that a click ending a composition destroys"
+                                           : "one that the end of a composition destroys");
+    msg<void>(view, sel("release"));
+  }
 }
 
 int main() {

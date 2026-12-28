@@ -752,6 +752,24 @@ inline BOOL appDelegateOpenFile(id, SEL, id, id file) {
   return YES;
 }
 
+/** Command-Q is a menu item, and an application that sets no menu had none:
+ *  the key did nothing. One with its own sets it over this. */
+inline void giveQuitMenu(id nsApp, const std::string& name) {
+  if (objc<id>(nsApp, "mainMenu")) return;
+  const auto text = [](const std::string& utf8) {
+    return objc<id>((id) objc_getClass("NSString"), "stringWithUTF8String:", utf8.c_str());
+  };
+  const auto make = [](const char* cls) { return objc<id>(objc<id>((id) objc_getClass(cls), "alloc"), "init"); };
+  id bar = make("NSMenu"), menu = make("NSMenu"), item = make("NSMenuItem");
+  objc<id>(menu, "addItemWithTitle:action:keyEquivalent:", text("Hide " + name), sel_registerName("hide:"), text("h"));
+  objc<id>(menu, "addItemWithTitle:action:keyEquivalent:", text("Quit " + name), sel_registerName("terminate:"),
+           text("q"));
+  objc<void>(item, "setSubmenu:", menu);
+  objc<void>(bar, "addItem:", item);
+  objc<void>(nsApp, "setMainMenu:", bar);
+  for (id mine : {item, menu, bar}) objc<void>(mine, "release");
+}
+
 inline Class appDelegateClass() {
   static Class klass = [] {
     char name[96];
@@ -928,6 +946,7 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
     id off = objc<id>((id) objc_getClass("NSDictionary"), "dictionaryWithObject:forKey:", text("NO"),
                       text("NSTreatUnknownArgumentsAsOpen"));
     objc<void>(objc<id>((id) objc_getClass("NSUserDefaults"), "standardUserDefaults"), "registerDefaults:", off);
+    detail::app::giveQuitMenu(nsApp, name);
     objc<void>(nsApp, "finishLaunching");
   }
 #else

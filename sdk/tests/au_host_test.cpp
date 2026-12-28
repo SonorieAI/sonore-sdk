@@ -361,6 +361,20 @@ static void testNews() {
   check(g_told == Ids{kAudioUnitProperty_Latency} && !g_closes,
         "a host may close it on being told");
   g_told.clear();
+
+  Host other;
+  static std::vector<AudioUnitScope> scopes;
+  scopes.clear();
+  const auto where = [](void*, AudioUnit, AudioUnitPropertyID, AudioUnitScope scope, AudioUnitElement) {
+    scopes.push_back(scope);
+  };
+  AudioUnitAddPropertyListener(other.unit, kAudioUnitProperty_StreamFormat, where, nullptr);
+  AudioUnitAddPropertyListener(other.unit, kAudioUnitProperty_SampleRate, where, nullptr);
+  other.format(kIn, 0, 48000, 2);
+  other.format(kOut, 0, 48000, 2);
+  const Float64 rate = 96000.0;
+  AudioUnitSetProperty(other.unit, kAudioUnitProperty_SampleRate, kOut, 0, &rate, sizeof(rate));
+  check(scopes == std::vector<AudioUnitScope>{kIn, kOut, kOut}, "a listener is told which side changed");
 }
 
 // ── More than one thread ───────────────────────────────────────────────────

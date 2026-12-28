@@ -66,6 +66,21 @@ public:
       return;
     }
     note("init");
+    if (g_what == "command-q") {
+      sonore::MessageManager::callAsync([app]() {
+        struct Point {
+          double x, y;
+        };
+        objc<void>(app, "sendEvent:",
+                   objc<id>(cls("NSEvent"),
+                            "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:"
+                            "charactersIgnoringModifiers:isARepeat:keyCode:",
+                            10ul, Point{0.0, 0.0}, 1ul << 20, 0.0, 0l, (id) nullptr, text("q"), text("q"),
+                            (BOOL) NO, (unsigned short) 12));
+        sonore::MessageManager::callAsync([]() { quit(); }); // whether or not anybody heard
+      });
+      return;
+    }
     const bool sessionEnds = g_what != "quit";
     sonore::MessageManager::callAsync([sessionEnds]() { sendQuit(sessionEnds); });
   }
@@ -142,6 +157,8 @@ int main(int argc, char** argv) {
   log = run(argv[0], "file", &code);
   check(log == "init file:1:/Music/My Song.wav shutdown destroyed ",
         "a file from the Finder is one argument, and comes after initialise()");
+  log = run(argv[0], "command-q", &code);
+  check(log == "init asked shutdown destroyed " && code == 7, "Command-Q asks an application that set no menu");
   std::remove(g_log.c_str());
   rmdir(folder);
   std::printf("%d checks, %d failed\n", g_checks, g_failures);

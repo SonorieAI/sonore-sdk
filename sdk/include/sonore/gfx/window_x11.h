@@ -2934,7 +2934,9 @@ private:
     self->icFocused_ = false;
     self->preeditActive_ = false;
     self->preeditFeedback_.clear();
+    const std::shared_ptr<WindowSession> hold = self->session_; // the commit may close the window
     if (TextInputTarget* target = focusedTextInputTarget(self->router_)) target->commitComposition();
+    if (hold && !hold->open) return;
     const x11::XlibApi& x = x11::xlib();
     std::string status = "the input method server went away";
     if (x.XRegisterIMInstantiateCallback &&
