@@ -212,17 +212,19 @@ struct GlideT {
     running = false;
   }
   /** One sample's step toward the target; returns the value. Within a
-   *  millionth of the target (relative), or once a step is too small to move
-   *  it, it lands exactly, so a finished glide costs one comparison. Call once
-   *  per sample. */
+   *  millionth of the target (relative) it lands exactly, so a finished glide
+   *  costs one comparison. Call once per sample. */
   inline T next() {
     running = true;
     if (now != target) {
       // A float stops moving well before a millionth: 5e-4 short of -30 dB at
       // 48 kHz, for good, and a compressor paid for the glide until its reset.
+      // From there it goes on by the smallest step there is. Not the rest at
+      // once: that is half a sample on a vibrato's 3600, a click.
       const T was = now;
       now += (target - now) * k;
-      if (now == was || std::fabs(target - now) <= T(1e-6) * (T(1.0) + std::fabs(target))) now = target;
+      if (now == was) now = std::nextafter(now, target);
+      if (std::fabs(target - now) <= T(1e-6) * (T(1.0) + std::fabs(target))) now = target;
     }
     return now;
   }

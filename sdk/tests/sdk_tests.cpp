@@ -36373,15 +36373,24 @@ static void testTape() {
     check(wideLoop.reversibility() > 0.9f, "...while a wide loop can");
     // A glide lands on the setting, and the loop stops being worked out again
     // every sample. At TapeSaturator's 2x and 192 kHz the float glide stalled
-    // further off than "close" allowed.
+    // further off than "close" allowed. It goes on from there in small steps,
+    // not in one.
     {
       sonore::JilesAtherton moved, set;
       moved.setWidth(0.2f);
       moved.setGlide(0.02f * 384000.0f);
       moved.setWidth(1.0f);
       set.setWidth(1.0f);
-      for (int i = 0; i < 192000; ++i) moved.process(0.0f);
+      float was = moved.coercivity(), last = 1.0f, grew = 0.0f;
+      for (int i = 0; i < 192000; ++i) {
+        moved.process(0.0f);
+        const float step = moved.coercivity() - was;
+        was = moved.coercivity();
+        grew = std::max(grew, step - last);
+        last = step;
+      }
       check(moved.coercivity() == set.coercivity(), "a hysteresis width that glides at 384 kHz lands on its setting");
+      check(grew < 1.1e-4f, "...and from no further off than the 1e-4 it calls close");
     }
     bool cornersOk = true;
     for (int w = 0; w <= 1 && cornersOk; ++w)
@@ -42922,6 +42931,27 @@ static void testGainControlsGlide() {
       }
     std::snprintf(l, sizeof(l), "a glide lands exactly on its target within half a second at every rate (%d of 20 did not)", missed);
     check(missed == 0, l);
+  }
+
+  // ...and gets there without a step. A float glide of a vibrato's read point
+  // stalls half a sample short of 3605 at 192 kHz, and took that half in one
+  // go: a click a sixth of a second after the knob.
+  {
+    sonore::Glide g;
+    g.setSampleRate(192000.0f, 20.0f);
+    g.set(1801.0f);
+    g.next();
+    g.set(3605.0f);
+    // The last one is the millionth of the target it lands from, 0.0036.
+    float was = g.now, last = 1e9f, grew = 0.0f;
+    for (int i = 0; i < 96000; ++i) {
+      const float step = g.next() - was;
+      was = g.now;
+      grew = std::max(grew, step - last);
+      last = step;
+    }
+    std::snprintf(l, sizeof(l), "a glide's steps only get smaller on the way in (grew by at most %.5f), and it lands", (double) grew);
+    check(grew < 0.005f && g.now == 3605.0f, l);
   }
 
   // ...and land after reset(), as before the first process(). The FET's
