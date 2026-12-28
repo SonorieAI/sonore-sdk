@@ -956,9 +956,16 @@ public:
       deviceName_ = kOwnPort;
     } else {
       // Not other programs, whose notes may be meant for somebody else, nor
-      // the kernel's loop from one of them to the next.
+      // the kernel's loop from one of them to the next. Of a MIDI 2.0 keyboard
+      // its port 0 alone, which is every group of it: connected to a group as
+      // well, each note arrived twice.
+      const auto whole = [this](const alsaseqdetail::Port& s) {
+        for (const alsaseqdetail::Port& c : sources_)
+          if (s.ump && c.client == s.client && c.port == 0) return true;
+        return false;
+      };
       for (const alsaseqdetail::Port& s : all)
-        if (s.hardware && s.name.compare(0, 12, "Midi Through") != 0 &&
+        if (s.hardware && s.name.compare(0, 12, "Midi Through") != 0 && !whole(s) &&
             api_.connectFrom(handle_, port, s.client, s.port) >= 0)
           sources_.push_back(s);
       deviceName_ = "every MIDI keyboard";
