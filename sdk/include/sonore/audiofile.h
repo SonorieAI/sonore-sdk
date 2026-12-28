@@ -135,6 +135,7 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
       audio = body + 8 + offset;
       audioBytes = chunkLen - 8 - offset;
     }
+    if (channels > 0 && audioBytes > 0) break; // the sound and what it is: the first of each
     pos += 8 + chunkLen + (chunkLen & 1); // chunks are word-aligned
   }
 
