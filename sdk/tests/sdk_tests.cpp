@@ -15032,6 +15032,24 @@ static void testSysexBuffer() {
   check(buffer.getNumSysex() == 0 && buffer.sysexBytesUsed() == 0,
         "clear() releases the arena too, not just the event count");
 
+  // In frame order, like the notes: a plugin that passes the host's on and
+  // then adds its own earlier in the block. Two at one frame stay as added.
+  buffer.clear();
+  uint8_t numbered[] = {0xF0, 0x7D, 0, 0xF7};
+  const int frames[] = {40, 0, 40, 7};
+  for (int i = 0; i < 4; ++i) {
+    numbered[2] = (uint8_t) i;
+    buffer.addSysex(numbered, sizeof(numbered), frames[i]);
+  }
+  int order[4] = {-1, -1, -1, -1}, seen = 0;
+  bool sorted = true;
+  for (const auto* e = buffer.sysexBegin(); e != buffer.sysexEnd(); ++e) {
+    sorted = sorted && (e == buffer.sysexBegin() || e[-1].samplePosition <= e->samplePosition);
+    if (seen < 4) order[seen++] = buffer.sysexData(*e)[2];
+  }
+  check(sorted && order[0] == 1 && order[1] == 3 && order[2] == 0 && order[3] == 2,
+        "SysEx added out of frame order is kept in it, each entry with its own bytes");
+
   // Capacity: slots first.
   buffer.clear();
   int accepted = 0;

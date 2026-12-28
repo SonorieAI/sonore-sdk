@@ -590,8 +590,8 @@ public:
     uint16_t offset = 0;
     /** The message's length in bytes, 0xF0 and 0xF7 included. */
     uint16_t length = 0;
-    /** The frame it falls on, 0-based from the start of the block. SysEx
-     *  entries keep the order they were added in, not sorted by this. */
+    /** The frame it falls on, 0-based from the start of the block. The
+     *  buffer keeps the entries in ascending order of it. */
     int samplePosition = 0;
   };
 
@@ -675,6 +675,10 @@ public:
    * have to keep state across blocks to make sense of it, which is exactly
    * the burden this SDK exists to remove.
    *
+   * Its entry goes in by frame, after any others at the same one, as
+   * addEvent()'s does: a plugin that passes the host's SysEx on and then adds
+   * its own earlier in the block still emits them in the order a host needs.
+   *
    * Returns false when it does not fit, and DROPS rather than truncating. A
    * truncated SysEx is not a smaller message; it is a different one, and it
    * parses as valid right up until it does not.
@@ -689,14 +693,16 @@ public:
     entry.samplePosition = samplePosition;
     for (size_t i = 0; i < bytes; ++i) sysexBytes_[sysexUsed_ + (int) i] = data[i];
     sysexUsed_ += (int) bytes;
-    sysex_[sysexCount_++] = entry;
+    int at = sysexCount_++;
+    for (; at > 0 && sysex_[at - 1].samplePosition > samplePosition; --at) sysex_[at] = sysex_[at - 1];
+    sysex_[at] = entry;
     return true;
   }
 
   /** How many SysEx messages the block holds, 0 to kMaxSysex. */
   int getNumSysex() const { return sysexCount_; }
-  /** The first SysEx entry, in the order they were added; pass each to
-   *  sysexData() for its bytes. */
+  /** The first SysEx entry, in frame order; pass each to sysexData() for its
+   *  bytes. */
   const SysexEntry* sysexBegin() const { return sysex_; }
   /** One past the last SysEx entry. */
   const SysexEntry* sysexEnd() const { return sysex_ + sysexCount_; }
@@ -797,8 +803,8 @@ inline void forwardSysex(const MidiBuffer& in, MidiBuffer& out) {
  * [audio-thread] One block's MIDI in time order, the short messages and the
  * SysEx together: `onShort(const MidiBuffer::Entry&)` or
  * `onSysex(const MidiBuffer::SysexEntry&)` for each. The buffer keeps the two
- * apart, each in the order it was added; at one frame the short message goes
- * first, as every plugin format sends them.
+ * apart, each in frame order; at one frame the short message goes first, as
+ * every plugin format sends them.
  */
 template <typename OnShort, typename OnSysex>
 inline void forEachInOrder(const MidiBuffer& midi, OnShort&& onShort, OnSysex&& onSysex) {
