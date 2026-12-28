@@ -65,6 +65,7 @@
 #include <string>
 #include <vector>
 
+#include "../number_text.h"
 #include "component.h"
 #include "path.h"
 
@@ -396,10 +397,8 @@ private:
 
   static std::string printNumber(double v) {
     char text[64];
-    std::snprintf(text, sizeof(text), "%.10g", v);
     // %g in a host's locale may write a comma; the grammar wants a point.
-    for (char* p = text; *p; ++p)
-      if (*p == ',') *p = '.';
+    numtext::format(text, sizeof(text), v, "%.10g");
     return text;
   }
 

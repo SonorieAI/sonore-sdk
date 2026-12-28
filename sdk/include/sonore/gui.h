@@ -350,15 +350,14 @@ inline void jsNumber(char* out, size_t capacity, double v) {
   // needs. %g's six turned 1234567 into 1.23457e+06 and 12345.68 into
   // 12345.7, so a page that read a value and set it back moved the
   // parameter. Shortest first, so 0.3f still prints 0.3, not 0.300000012.
-  // Read back with strtod BEFORE the comma pass: the two follow the same
+  // Read back with strtod BEFORE the point is put right: the two follow the same
   // locale, so they agree with each other whatever it is.
   const float target = (float) v;
   for (int digits = 6; digits <= 9; ++digits) {
     std::snprintf(out, capacity, "%.*g", digits, v);
     if ((float) std::strtod(out, nullptr) == target) break;
   }
-  for (char* p = out; *p; ++p)
-    if (*p == ',') *p = '.';
+  numtext::useFullStop(out);
 }
 
 /** Escape a string for an HTML text context. The fallback page interpolates

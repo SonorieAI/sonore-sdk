@@ -6497,6 +6497,69 @@ static void testBridgeLocale() {
   std::setlocale(LC_NUMERIC, saved.c_str());
 }
 
+/** A decimal point of more than one byte: Pashto's, U+066B. Only its first was
+ *  translated, so 0.5 was saved as "0.", half a character and "5", and came
+ *  back as 0. Few systems have the locale installed; glibc's own compiler
+ *  makes it in a moment, into this run's temporary folder. */
+static void testLongDecimalPoint() {
+  std::printf("a decimal point of two bytes\n");
+#if defined(__linux__)
+  const char* const before = std::setlocale(LC_NUMERIC, nullptr);
+  const std::string saved = before ? before : "C";
+  if (!std::setlocale(LC_NUMERIC, "ps_AF.UTF-8")) {
+    const std::string folder = tempPath("locales");
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const std::string make = "localedef -i ps_AF -f UTF-8 '" + folder + "/ps_AF.UTF-8' > /dev/null 2>&1";
+    if (std::system(make.c_str()) >= 0) {
+      setenv("LOCPATH", folder.c_str(), 1);
+      std::setlocale(LC_NUMERIC, "ps_AF.UTF-8");
+      unsetenv("LOCPATH");
+    }
+  }
+  if (std::strlen(std::localeconv()->decimal_point) < 2) {
+    std::setlocale(LC_NUMERIC, saved.c_str());
+    std::printf("  ---- no such locale, and no localedef to make one: not exercised ----\n");
+    return;
+  }
+  sonore::StateBag bag;
+  bag.setDouble("gain", 0.5);
+  bag.setDouble("cut", -3.75);
+  bag.setDouble("tiny", -1.2345678901234567e-300);
+  const std::string stored = bag.getString("gain", "");
+  const bool same = bag.getDouble("gain", 9.0) == 0.5 && bag.getDouble("cut", 9.0) == -3.75 &&
+                    bag.getDouble("tiny", 9.0) == -1.2345678901234567e-300;
+  double value = 0.0;
+  const bool counted = sonore::numtext::parse("2.5 dB", 6, &value) == 3 && value == 2.5 &&
+                       sonore::numtext::parse("1.2.3", 5, &value) == 3 && value == 1.2 &&
+                       sonore::numtext::parse("7.", 2, &value) == 2 && value == 7.0;
+  // Past the buffer that a number usually fits in.
+  const std::string digits = "0." + std::string(61, '3'), more = "0." + std::string(300, '3');
+  const bool longOnes = sonore::numtext::parse(digits.c_str(), digits.size(), &value) == digits.size() &&
+                        value == 1.0 / 3.0 &&
+                        sonore::numtext::parse(more.c_str(), more.size(), &value) == more.size() && value == 1.0 / 3.0;
+  std::string error;
+  const sonore::JsonValue json = sonore::JsonValue::parse("[0.5]", &error);
+  const std::string text = sonore::JsonValue(0.5).toString();
+  char js[40];
+  sonore::jsNumber(js, sizeof(js), 20.5);
+  const float half[8] = {0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f};
+  const float* channel[1] = {half};
+  sonore::AudioThumbnail wave;
+  wave.build(channel, 1, 8, 1);
+  const std::string drawn = wave.toJson();
+  std::setlocale(LC_NUMERIC, saved.c_str());
+  check(stored == "0.5" && same, "a saved fraction is written with '.', and read back whole");
+  check(counted && longOnes, "...a number is read as far as it goes, counted in the text's own bytes");
+  check(json.size() == 1 && json.at(0).asNumber() == 0.5 && text == "0.5", "...JSON too");
+  check(std::strcmp(js, "20.5") == 0 && drawn.find("0.5") != std::string::npos &&
+            drawn.find('\xAB') == std::string::npos,
+        "...and what is sent to a page");
+#else
+  std::printf("  ---- no such locale on this system ----\n");
+#endif
+}
+
 // ── WAV round-trip ───────────────────────────────────────────────────────────
 
 static void testWav() {
@@ -45255,6 +45318,7 @@ int main() {
   std::printf("Sonore SDK tests\n\n");
   testSdkVersion();
   testBridgeLocale();
+  testLongDecimalPoint();
   testBridgeParamShape();
   testMeterRecovers();
   testMeterMovement();
