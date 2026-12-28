@@ -33606,6 +33606,43 @@ static void testFdnReverb() {
     check(g_fdn.tailSamples() > 2.0 * sr, "the reported tail covers at least the declared decay");
   }
 
+  // The two sides level at every decay, damping and size. The right read each
+  // line before its damping and its decay gain and the left after them, so a
+  // short or a dark room leaned right: +2 dB at the default settings, +9 at
+  // half a second, +18 at 0.2. The check above has the one setting where it
+  // very nearly cancelled.
+  {
+    double lowest = 1e9, highest = -1e9, brightest = 0.0;
+    for (float size : {0.2f, 0.5f, 1.0f})
+      for (float decay : {0.2f, 0.5f, 2.0f})
+        for (float damping : {0.0f, 0.3f, 0.8f}) {
+          g_fdn.prepare(spec);
+          sonore::FdnReverb<8>::Parameters p;
+          p.size = size;
+          p.decay = decay;
+          p.damping = damping;
+          p.mix = 1.0f;
+          g_fdn.setParameters(p);
+          double ll = 0.0, rr = 0.0, lTop = 0.0, rTop = 0.0;
+          float l0 = 0.0f, r0 = 0.0f;
+          for (int i = 0; i < (int) (sr * (decay + 0.2)); ++i) {
+            float a = i == 0 ? 1.0f : 0.0f, b = a;
+            g_fdn.process(a, b);
+            ll += (double) a * a; rr += (double) b * b;
+            lTop += (double) (a - l0) * (a - l0); rTop += (double) (b - r0) * (b - r0); // the top, 6 dB per octave up
+            l0 = a; r0 = b;
+          }
+          const double lean = 10.0 * std::log10(rr / ll);
+          lowest = std::min(lowest, lean);
+          highest = std::max(highest, lean);
+          brightest = std::max(brightest, std::fabs(10.0 * std::log10(rTop / lTop)));
+        }
+    char line[200];
+    std::snprintf(line, sizeof(line), "left and right of the whole response are level at every size, decay and damping "
+                  "(right %+.2f to %+.2f dB, its top within %.2f)", lowest, highest, brightest);
+    check(lowest > -0.6 && highest < 0.6 && brightest < 0.6, line);
+  }
+
   // ── Width 0 is a mono tail, for the FDN and the Freeverb alike ──
   //
   // Both blended their two outputs as w and 1 - w: mono at 0.5, and at 0
@@ -33824,43 +33861,36 @@ static void testFdnReverb() {
     q.mix = 1.0f;
     q.size = 0.5f;
     g_fdn.setParameters(q);
-    double before = 0.0, after = 0.0, atChange = 0.0;
-    float prev = 0.0f;
-    std::vector<float> right(72000);
+    std::vector<float> side[2] = {std::vector<float>(72000), std::vector<float>(72000)};
     for (int n = 0; n < 72000; ++n) {
       if (n == 24000) { q.size = 0.8f; g_fdn.setParameters(q); }
       float l = 0.3f * (float) std::sin(2.0 * kTestPi * 150.0 * n / 48000.0), r = l;
       g_fdn.process(l, r);
-      right[(size_t) n] = r;
-      const double step = std::fabs(l - prev);
-      prev = l;
-      if (n > 4000 && n < 24000) before = std::max(before, step);
-      if (n >= 24000 && n < 26400) atChange = std::max(atChange, step);
-      if (n > 60000) after = std::max(after, step);
+      side[0][(size_t) n] = l;
+      side[1][(size_t) n] = r;
     }
-    const double ratio = atChange / std::max(before, after);
-    char line[160];
-    std::snprintf(line, sizeof(line), "an fdn size turned mid-signal fades to the new lines (x%.2f the natural step)", ratio);
-    check(ratio < 1.5, line);
-
-    // ...on the right too, which reads its own tap along each line. That tap
-    // jumped while the lines faded: a step 40 times the natural one. The
-    // right side's LEVEL also swells for a while as the network settles into
-    // the new lengths, so a step is measured against the tone's own step at
-    // the level it has there: per period of the 150 Hz tone, the largest step
-    // over the peak times 2 pi f / fs. A tone reads 1; a click far more.
-    double worst = 0.0;
+    // Both sides, each of which hears the ends of half the lines and the golden
+    // points of the rest: the golden points jumped while the lines faded, a
+    // step 40 times the natural one. A side's LEVEL also swells for a while
+    // as the network settles into the new lengths, so a step is measured
+    // against the tone's own step at the level it has there: per period of the
+    // 150 Hz tone, the largest step over the peak times 2 pi f / fs. A tone
+    // reads 1; a click far more.
+    double worst[2] = {};
     const double toneStep = 2.0 * kTestPi * 150.0 / 48000.0;
-    for (int w = 24000; w + 320 <= 30000; w += 160) {
-      double step = 0.0, peak = 0.0;
-      for (int n = w; n < w + 320; ++n) {
-        step = std::max(step, (double) std::fabs(right[(size_t) n] - right[(size_t) n - 1]));
-        peak = std::max(peak, (double) std::fabs(right[(size_t) n]));
+    for (int c = 0; c < 2; ++c)
+      for (int w = 24000; w + 320 <= 30000; w += 160) {
+        double step = 0.0, peak = 0.0;
+        for (int n = w; n < w + 320; ++n) {
+          step = std::max(step, (double) std::fabs(side[c][(size_t) n] - side[c][(size_t) n - 1]));
+          peak = std::max(peak, (double) std::fabs(side[c][(size_t) n]));
+        }
+        worst[c] = std::max(worst[c], step / (peak * toneStep));
       }
-      worst = std::max(worst, step / (peak * toneStep));
-    }
-    std::snprintf(line, sizeof(line), "...and so does its right tap (largest step x%.2f a tone's at that level)", worst);
-    check(worst < 1.3, line);
+    char line[200];
+    std::snprintf(line, sizeof(line), "an fdn size turned mid-signal fades to the new lines on both sides "
+                  "(largest step x%.2f and x%.2f a tone's at that level)", worst[0], worst[1]);
+    check(worst[0] < 1.3 && worst[1] < 1.3, line);
   }
 
   // ...and turned the way a knob or automation turns it, a new size every
