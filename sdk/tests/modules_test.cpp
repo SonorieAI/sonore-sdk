@@ -183,6 +183,55 @@ void testThreadedBatching() {
   check(d.counters().delivered == 7, "delivered is counted");
 }
 
+/** Another thread's processPendingEvents() is in a send that takes its time.
+ *  The destination's own thread has nothing to do until it returns; it asked
+ *  whether the next one was due as fast as it could for as long as that took. */
+void testThreadedWaitsForASend() {
+  std::printf("\nThreadedAnalyticsDestination: its thread while another one sends\n");
+  struct SlowSender : ThreadedAnalyticsDestination {
+    explicit SlowSender(Settings s) : ThreadedAnalyticsDestination(std::move(s)) {}
+    ~SlowSender() override { stopAnalyticsThread(); }
+    std::atomic<bool> inSend{false}, letGo{false};
+    std::atomic<int> sent{0};
+
+  protected:
+    bool logBatchedEvents(const std::vector<AnalyticsEvent>&) override {
+      inSend = true;
+      while (!letGo.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      ++sent;
+      return true;
+    }
+  };
+  ThreadedAnalyticsDestination::Settings s;
+  s.batchPeriodMs = 1000;
+  std::atomic<double> now{0.0};
+  std::atomic<long> asked{0};
+  SlowSender d(s);
+  d.setClock([&]() {
+    ++asked;
+    return now.load();
+  });
+  d.logEvent(makeEvent("first"));
+  now = 2.0;
+  std::thread window([&] { d.processPendingEvents(); });
+  while (!d.inSend.load()) std::this_thread::yield();
+  d.startAnalyticsThread();
+  now = 4.0; // the thread's first send is due, and the other one still going
+  std::this_thread::sleep_for(std::chrono::milliseconds(300)); // past its longest wait
+  asked = 0;
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const long during = asked.load();
+  char what[160];
+  std::snprintf(what, sizeof what, "it sleeps while another thread's send is on its way: asked the time %ld times in 0.3 s", during);
+  check(during < 50, what);
+  d.logEvent(makeEvent("second"));
+  d.letGo = true;
+  window.join();
+  now = 6.0;
+  for (int i = 0; i < 500 && d.sent.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  check(d.sent.load() == 2, "and makes the next send itself once that one is over");
+}
+
 void testThreadedRetry() {
   std::printf("\nThreadedAnalyticsDestination: retry with backoff\n");
   double now = 0.0;
@@ -1111,6 +1160,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   testAnalyticsCore();
   testThreadedBatching();
+  testThreadedWaitsForASend();
   testThreadedRetry();
   testRateAndBound();
   testPersistence();
