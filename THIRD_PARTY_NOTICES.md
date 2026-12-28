@@ -55,22 +55,23 @@ Full licence texts live beside the code: `clap/LICENSE`, `lv2/COPYING`,
 An installed SDK (`cmake --install`) carries `minimp3.h` and `stb_vorbis.c`
 in `include/sonore/third_party/`, licences inline as above.
 
-The vendored `stb_vorbis.c` carries TWO local changes, each marked `SONORE
-LOCAL FIX` in the source, both in the error path a corrupt header takes:
-`vorbis_deinit` guards its comment-list loop against the list being null
-(the allocation of the list failed), and `start_decoder` zeroes the list
-after allocating it (the allocation of an ENTRY failed, and the cleanup was
-freeing the uninitialised entries after it). Everything else is upstream
-v1.22 byte for byte. Both were found by `tests/fuzz_parsers.cpp`.
+The vendored `stb_vorbis.c` carries local changes, each marked `SONORE LOCAL
+FIX` in the source. All but one are about damaged files, which read or wrote
+memory that was not theirs, asked for more of it than there is, or never gave
+it back: such a file is refused now, and what it had is freed. The other is a cast that overflowed for a codebook of dozens of
+dimensions, and gave it the wrong table on x86. What any other good file decodes
+to is untouched, and so is everything that is not marked, which is upstream
+v1.22.
 
 `minimp3` and `stb_vorbis` are compiled inside an **anonymous namespace**, so
 each translation unit gets an internal-linkage copy: a header-only SDK that
 emitted external symbols from vendored C would collide the moment a plugin was
-built from two files. For that, both files carry one more local change, marked
+built from two files. For that, both files carry a local change, marked
 `SONORE LOCAL CHANGE`: their `extern "C"` blocks are skipped when
 `SONORE_CODEC_CPP_LINKAGE` is defined, which `audiofile_codecs.h` does, because
 C language linkage made MSVC give the functions external linkage even inside
-the anonymous namespace.
+the anonymous namespace. `minimp3` has two constants under the same mark, written as
+its own `VSET` so that MSVC for ARM64 compiles them; they are the same numbers.
 
 ## Fetched at build time, never vendored
 

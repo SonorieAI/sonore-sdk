@@ -92,6 +92,14 @@ public:
   /** Everything in `other`, after what is here: its contours as they are. */
   void append(const Path& other) {
     if (other.verbs_.empty()) return;
+    // A path appended to itself -- a shape drawn twice -- is inserted from
+    // a copy: a vector's insert from its own elements is undefined, and the
+    // checked standard library stops the program there.
+    if (&other == this) {
+      const Path copy(other);
+      append(copy);
+      return;
+    }
     verbs_.insert(verbs_.end(), other.verbs_.begin(), other.verbs_.end());
     points_.insert(points_.end(), other.points_.begin(), other.points_.end());
     start_ = other.start_;
@@ -119,6 +127,9 @@ public:
     out.verbs_ = verbs_;
     out.points_.reserve(points_.size());
     for (const Point& p : points_) out.points_.push_back(t.apply(p));
+    out.start_ = t.apply(start_); // or what is added to it next starts somewhere new
+    out.current_ = t.apply(current_);
+    out.hasCurrent_ = hasCurrent_;
     return out;
   }
 
@@ -338,7 +349,13 @@ public:
     std::vector<Point> contour;
     bool closed = false;
     size_t pi = 0;
-    Point cursor{};
+    Point cursor{}, start{};
+
+    // What follows a close() without a moveTo() carries on from where that shape
+    // began, and that point belongs to the new one too.
+    auto carryOn = [&]() {
+      if (contour.empty()) contour.push_back(transform.apply(cursor));
+    };
 
     auto flush = [&]() {
       // Two points is a line: no area to fill, but a real thing to STROKE.
@@ -351,21 +368,24 @@ public:
       switch (v) {
         case Verb::Move:
           flush();
-          cursor = points_[pi++];
+          start = cursor = points_[pi++];
           contour.push_back(transform.apply(cursor));
           break;
         case Verb::Line:
+          carryOn();
           cursor = points_[pi++];
           contour.push_back(transform.apply(cursor));
           break;
         case Verb::Quad: {
           const Point c = points_[pi++], e = points_[pi++];
+          carryOn();
           subdivideQuad(cursor, c, e, tol, transform, contour, 0);
           cursor = e;
           break;
         }
         case Verb::Cubic: {
           const Point c1 = points_[pi++], c2 = points_[pi++], e = points_[pi++];
+          carryOn();
           subdivideCubic(cursor, c1, c2, e, tol, transform, contour, 0);
           cursor = e;
           break;
@@ -373,6 +393,7 @@ public:
         case Verb::Close:
           closed = true;
           flush();
+          cursor = start;
           break;
       }
     }

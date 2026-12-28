@@ -18,6 +18,7 @@
 #include <tlhelp32.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <malloc.h>
@@ -231,6 +232,161 @@ static std::string page(const std::string& onReady, const std::string& padding =
          "});</script></body></html>";
 }
 
+// The view inside the host, for the one test that has to act as the browser's
+// user: what an explicit instantiation names is not subject to access.
+ICoreWebView2* viewOf(win32::WebViewHost& host);
+template <ICoreWebView2* win32::WebViewHost::*Member>
+struct ViewOf {
+  friend ICoreWebView2* viewOf(win32::WebViewHost& host) { return host.*Member; }
+};
+template struct ViewOf<&win32::WebViewHost::webview_>;
+
+/** Files dropped on a page, by the browser's own debugging protocol: a File
+ *  in the page like one from the Explorer's. */
+static void testDroppedFiles() {
+  wchar_t folder[MAX_PATH] = L"";
+  GetTempPathW(MAX_PATH, folder);
+  std::wstring paths[2] = {std::wstring(folder) + L"sonore d\u00e9p\u00f4t 1.wav",
+                           std::wstring(folder) + L"sonore d\u00e9p\u00f4t 2.wav"};
+  std::wstring files;
+  for (const std::wstring& p : paths) {
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    std::wstring json;
+    for (wchar_t c : p) json += c == L'\\' ? std::wstring(L"\\\\") : std::wstring(1, c);
+    files += (files.empty() ? L"\"" : L",\"") + json + L"\"";
+  }
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview drop test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  std::vector<BridgeMessage> chosen;
+  double asked = -1.0;
+  bool ready = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::Ready) ready = true;
+    if (m.kind == BridgeMessage::Kind::ChooseFile) chosen.push_back(m);
+    if (m.kind == BridgeMessage::Kind::Set) asked = m.value;
+  };
+  const std::string html = page(
+      "addEventListener('dragover',function(e){e.preventDefault()});"
+      "addEventListener('drop',function(e){sonore.set(0,sonore.loadDropped(e,['kick','snare','hat'])/10);"
+      "sonore.loadDropped({preventDefault:function(){},dataTransfer:{files:[new File(['x'],'made.wav')]}},'made')});");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    for (int i = 0; i < kPatience / 20 && !ready; ++i) pump(20);
+    pump(200);
+    for (const wchar_t* type : {L"dragEnter", L"dragOver", L"drop"}) {
+      const std::wstring call = std::wstring(L"{\"type\":\"") + type +
+                                L"\",\"x\":50,\"y\":50,\"data\":{\"items\":[],\"files\":[" + files +
+                                L"],\"dragOperationsMask\":1}}";
+      if (ICoreWebView2* view = viewOf(host))
+        view->CallDevToolsProtocolMethod(L"Input.dispatchDragEvent", call.c_str(), nullptr);
+      pump(100);
+    }
+    for (int i = 0; i < 500 && chosen.size() < 2; ++i) pump(20);
+    pump(300);
+  }
+  check(asked > 0.19 && asked < 0.21, "two files dropped for three purposes are two files");
+  check(chosen.size() == 2 && chosen[0].purpose == "kick" && chosen[0].path == win32::narrow(paths[0].c_str()) &&
+            chosen[1].purpose == "snare" && chosen[1].path == win32::narrow(paths[1].c_str()),
+        "each reaches the plugin with its path, and one the page made up does not");
+  host.destroy();
+  DestroyWindow(parent);
+  for (const std::wstring& p : paths) DeleteFileW(p.c_str());
+}
+
+/** A page is as wide as its window's pixels over what the HOST says one of the
+ *  page's is worth, whatever this screen's own scale is. */
+static void testHostScale() {
+  // Shown, though off the screen and without taking the focus: a page in a
+  // window that never was hears of its second size late or not at all.
+  HWND parent = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"webview scale test", WS_POPUP, -4000,
+                                -4000, 1300, 900, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  ShowWindow(parent, SW_SHOWNOACTIVATE);
+  win32::WebViewHost host;
+  std::vector<double> widths;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::Set) widths.push_back(m.value * 10000.0);
+  };
+  const std::string html = page("setInterval(function(){sonore.set(0,(innerWidth+devicePixelRatio/10)/10000)},50);");
+  auto settles = [&](double width, double scale) {
+    const double wanted = width + scale / 10.0;
+    for (int i = 0; i < kPatience / 20; ++i) {
+      // The browser rounds a part of a pixel up to one.
+      const double off = widths.empty() ? 1.0e9 : widths.back() - wanted;
+      if (std::fabs(off) < 0.02 || std::fabs(off - 1.0) < 0.02) return true;
+      pump(20);
+    }
+    std::printf("  (the page is %.2f, not %.2f)\n", widths.empty() ? -1.0 : widths.back(), wanted);
+    return false;
+  };
+  host.setScale(1.75);
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    check(settles(400, 1.75), "a window the host made at 175% shows a page laid out at 400, not at 700");
+    host.setScale(2.5);
+    host.setSize(1000, 600);
+    check(settles(400, 2.5), "and moved to a screen at 250%, the same page, larger");
+    host.setScale(1.0);
+    host.setSize(400, 240);
+    check(settles(400, 1.0), "and in a host that says nothing of it, all of the page");
+  }
+  host.destroy();
+  DestroyWindow(parent);
+}
+
+/** Hidden with a key and a knob held, by a page that will not hear them come
+ *  up: hidden, it does not run. */
+static void testHiddenWhileHeld() {
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview hold test", WS_OVERLAPPEDWINDOW, 0, 0, 720, 460, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  int ons = 0, offs = 0, begins = 0, ends = 0;
+  host.onMessage = [&](const BridgeMessage& m) {
+    ons += m.kind == BridgeMessage::Kind::NoteOn;
+    offs += m.kind == BridgeMessage::Kind::NoteOff && m.note == 60;
+    begins += m.kind == BridgeMessage::Kind::GestureBegin;
+    ends += m.kind == BridgeMessage::Kind::GestureEnd;
+  };
+  const std::string html = page("sonore.begin(0);sonore.noteOn(60,100);");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    for (int i = 0; i < kPatience / 20 && !(ons && begins); ++i) pump(20);
+    check(ons == 1 && begins == 1 && offs == 0 && ends == 0, "a page holds a note and a knob");
+    host.setVisible(false);
+    check(offs == 1 && ends == 1, "and hidden, it holds neither");
+  }
+  host.destroy();
+  check(offs == 1 && ends == 1, "...let go of once");
+  DestroyWindow(parent);
+}
+
+/** A double click on a page's Load button. Each click opened a dialog, the
+ *  second as the first closed. */
+static void testAskedTwice() {
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview ask test", WS_OVERLAPPEDWINDOW, 0, 0, 720, 460, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  std::string asked;
+  bool done = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::ChooseFile) asked += m.purpose + " ";
+    if (m.kind == BridgeMessage::Kind::Set) done = true;
+  };
+  const auto heard = [&] {
+    for (int i = 0; i < kPatience / 20 && !done; ++i) pump(20);
+    done = false;
+    return asked;
+  };
+  const std::string html = page("sonore.chooseFile('kick');sonore.chooseFile('kick');sonore.chooseFile('snare');"
+                                "sonore.set(0,0.5);");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    check(heard() == "kick snare ", "a file asked for twice in a moment is asked for once");
+    host.eval(fileAnswerScript("kick", ""));
+    host.eval("sonore.chooseFile('kick');sonore.set(0,0.6);");
+    check(heard() == "kick snare kick ", "and again as soon as it was answered");
+  }
+  host.destroy();
+  DestroyWindow(parent);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a web editor's page ──\n");
@@ -243,6 +399,11 @@ int main() {
     return 0;
   }
   check(probe.saw(0.5), "a page comes up and talks through the bridge");
+
+  testDroppedFiles();
+  testHostScale();
+  testHiddenWhileHeld();
+  testAskedTwice();
 
   // A page that tries to leave. Cancelled, it is still there 1.5 s later to
   // say so; followed, its document would have been replaced by the error page
@@ -622,6 +783,19 @@ int main() {
                                ".catch(function(){sonore.set(0,0.1);});"),
                           kPatience, kYes, probeDescriptor(), kNo, nullptr, "sonore-page-test", &kFolder);
     check(o.saw(kYes), "a script is served as JavaScript, bytes as bytes, a query is ignored, and a missing file is a 404");
+  }
+  {
+    // As a player asks for a sound it jumps about in: a part, the end, and
+    // past the end. Always given all of it, <audio> could not be sought in.
+    const Outcome o = run(page("var ask=function(h){return fetch('data/bytes.bin',{headers:{Range:h}}).then(function(r){"
+                               "return r.arrayBuffer().then(function(b){var a=new Uint8Array(b);return r.status+' '+"
+                               "r.headers.get('content-range')+' '+a.length+' '+(a[0]||0)+' '+(a[a.length-1]||0);});});};"
+                               "Promise.all([ask('bytes=10-19'),ask('bytes=250-'),ask('bytes=-2'),ask('bytes=256-')])"
+                               ".then(function(r){sonore.set(0,r.join('|')==='206 bytes 10-19/256 10 10 19|"
+                               "206 bytes 250-255/256 6 250 255|206 bytes 254-255/256 2 254 255|"
+                               "416 bytes */256 0 0 0'?0.9:0.1);}).catch(function(){sonore.set(0,0.1);});"),
+                          kPatience, kYes, probeDescriptor(), kNo, nullptr, "sonore-page-test", &kFolder);
+    check(o.saw(kYes), "a part of a file is served when a part is asked for");
   }
   {
     const Outcome o = run(page("var w=new Worker('worker.js');w.onmessage=function(e){sonore.set(0,e.data);};"

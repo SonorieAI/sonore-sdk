@@ -21,6 +21,7 @@
 #include <cstring>
 #include <string>
 #include <array>
+#include <chrono>
 #include <utility>
 #include <thread>
 #include <vector>
@@ -966,6 +967,27 @@ int main(int argc, char** argv) {
   setup.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
   setup.maxSamplesPerBlock = blockSize;
   setup.sampleRate = 48000.0;
+  {
+    // A rate that is none, and a block nothing has memory for: refused, not
+    // carried into prepare(), where one tunes every filter to NaN and the
+    // other throws out of setActive and ends the host.
+    bool refused = true;
+    for (double rate : {0.0, -48000.0, std::numeric_limits<double>::infinity(), std::nan("")}) {
+      Steinberg_Vst_ProcessSetup none = setup;
+      none.sampleRate = rate;
+      refused = refused &&
+                processor->lpVtbl->setupProcessing(processor, &none) != Steinberg_kResultOk;
+    }
+    Steinberg_Vst_ProcessSetup vast = setup;
+    vast.maxSamplesPerBlock = INT32_MAX;
+    check(refused && processor->lpVtbl->setupProcessing(processor, &vast) != Steinberg_kResultOk,
+          "a rate that is none is refused, and a block that fits in no memory");
+    vast.maxSamplesPerBlock = -1; // which is not four thousand million
+    check(processor->lpVtbl->setupProcessing(processor, &vast) == Steinberg_kResultOk &&
+              component->lpVtbl->setActive(component, 1) == Steinberg_kResultOk &&
+              component->lpVtbl->setActive(component, 0) == Steinberg_kResultOk,
+          "...and one that does not know gets some");
+  }
   check(processor->lpVtbl->setupProcessing(processor, &setup) == Steinberg_kResultOk,
         "processing is set up");
   check(component->lpVtbl->setActive(component, 1) == Steinberg_kResultOk,
@@ -1334,6 +1356,35 @@ int main(int argc, char** argv) {
     check(quietKey.energy > 0.0, "with a silent key the main signal passes");
     check(hotKey.energy < quietKey.energy * 0.5,
           "a hot key ducks the main signal (the sidechain reaches the DSP)");
+
+    // How far, in a parameter the plugin owns. (host_test reads the value it
+    // sends out; this is a host trying to write one, by both roads.)
+    Steinberg_Vst_ParameterInfo reading{};
+    for (Steinberg_int32 i = 0; i < controller->lpVtbl->getParameterCount(controller); ++i) {
+      Steinberg_Vst_ParameterInfo info{};
+      if (controller->lpVtbl->getParameterInfo(controller, i, &info) == Steinberg_kResultOk &&
+          (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly))
+        reading = info;
+    }
+    check(reading.title[0] != 0 && !(reading.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate),
+          "the ducker publishes a read-only parameter, which cannot be automated");
+    const double now = controller->lpVtbl->getParamNormalized(controller, reading.id);
+    check(now > 0.05, "which says how far it is ducking");
+    check(controller->lpVtbl->setParamNormalized(controller, reading.id, 0.9) == Steinberg_kResultOk &&
+              controller->lpVtbl->getParamNormalized(controller, reading.id) == now,
+          "a host handing the reading back late does not overwrite a newer one");
+    ValueQueue written;
+    written.lpVtbl = &g_vqVtbl;
+    written.id = reading.id;
+    written.value = 0.9;
+    queues.push_back(written);
+    const Steinberg_int32 samples = data.numSamples;
+    data.numSamples = 0; // a parameter flush: no block runs, so nothing hides a write
+    processor->lpVtbl->process(processor, &data);
+    data.numSamples = samples;
+    queues.clear();
+    check(controller->lpVtbl->getParamNormalized(controller, reading.id) == now,
+          "and one that automates it changes nothing");
   }
 
   if (accepts64) {
@@ -1577,6 +1628,57 @@ int main(int argc, char** argv) {
           std::string narrow;
           for (int k = 0; k < 128 && shown[k]; ++k) narrow.push_back((char) shown[k]);
           check(!narrow.empty() && narrow != "1", "…as a name rather than a number");
+
+          // A preset and a knob in the same block, the knob listed first. The
+          // knob was said in so many words and has to win: automation at the
+          // top of a song sends both, and a flat lane never sends its value
+          // again.
+          {
+            const double knob = 0.625;
+            queues.clear();
+            ValueQueue q;
+            q.lpVtbl = &g_vqVtbl;
+            q.id = 0;
+            q.value = knob;
+            queues.push_back(q);
+            q.id = programId;
+            q.value = 1.0;
+            queues.push_back(q);
+            processor->lpVtbl->process(processor, &data);
+            queues.clear();
+            checkNear(controller->lpVtbl->getParamNormalized(controller, 0), knob, 1e-6,
+                      "a knob moved in the same block as a preset keeps its value");
+          }
+
+          // Both automated, and the host's interface saying so a little later,
+          // as they do: the program again, to the controller, once the knob
+          // has moved on. Two programs in a row, the first told last.
+          {
+            const auto play = [&](Steinberg_Vst_ParamID id, double value) {
+              queues.clear();
+              ValueQueue q;
+              q.lpVtbl = &g_vqVtbl;
+              q.id = id;
+              q.value = value;
+              queues.push_back(q);
+              processor->lpVtbl->process(processor, &data);
+              queues.clear();
+            };
+            play(programId, 0.0);
+            play(programId, 1.0);
+            play(0, 0.375);
+            controller->lpVtbl->setParamNormalized(controller, programId, 0.0);
+            controller->lpVtbl->setParamNormalized(controller, programId, 1.0);
+            checkNear(controller->lpVtbl->getParamNormalized(controller, 0), 0.375, 1e-6,
+                      "a knob automated after a preset stays when the host tells its window of the preset");
+            checkNear(controller->lpVtbl->getParamNormalized(controller, programId), 1.0, 1e-6,
+                      "…which is the one that played last");
+            // Chosen again by hand, it is the preset.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            controller->lpVtbl->setParamNormalized(controller, programId, 1.0);
+            check(std::fabs(controller->lpVtbl->getParamNormalized(controller, 0) - 0.375) > 1e-6,
+                  "…and chosen again a second later, it is that preset");
+          }
 
           controller->lpVtbl->setParamNormalized(controller, programId, 0.0);
         }
@@ -1834,7 +1936,37 @@ int main(int argc, char** argv) {
         off2.Steinberg_Vst_Event_noteOff.pitch = 45;
         off2.Steinberg_Vst_Event_noteOff.noteId = kNoteId + 1;
         events.push_back(off2);
-        capture(oneSecond);
+        capture(oneSecond * 2);
+
+        // Two semitones up from its first sample, by a host that has a tuning.
+        Steinberg_Vst_Event tuned = again;
+        tuned.Steinberg_Vst_Event_noteOn.tuning = 200.0f;
+        events.push_back(tuned);
+        capture(oneSecond / 4);
+        capture(oneSecond / 4);
+        checkNear(pitchOf(captured) / (plain > 0.0 ? plain : 1.0), 1.1225, 0.02,
+                  "a note that is sent out of tune is played so");
+        // Ended by its id alone, as a host may: a pitch of -1 was sent on as
+        // key 127, and this note rang on.
+        off2.Steinberg_Vst_Event_noteOff.pitch = -1;
+        events.push_back(off2);
+        capture(oneSecond * 3);
+        const auto loudest = [&] {
+          float most = 0.0f;
+          for (size_t i = captured.size() - 4800; i < captured.size(); ++i)
+            most = (std::max)(most, std::fabs(captured[i]));
+          return most;
+        };
+        check(loudest() < 1e-3f, "and a note-off that has only its id ends it");
+        // Keys no keyboard has: MIDI kept seven bits of them, so 300 played
+        // key 44 and -1 key 127.
+        for (int pitch : {-1, 128, 300}) {
+          tuned.Steinberg_Vst_Event_noteOn.pitch = (Steinberg_int16) pitch;
+          events.push_back(tuned);
+        }
+        capture(oneSecond / 4);
+        check(loudest() < 1e-3f, "a key that no keyboard has is no other key's");
+        events.clear();
       }
       ne->lpVtbl->release(ne);
     }
@@ -2517,16 +2649,24 @@ int main(int argc, char** argv) {
         Steinberg_IPlugViewContentScaleSupport* scale = nullptr;
         if (view->lpVtbl->queryInterface(view, Steinberg_IPlugViewContentScaleSupport_iid,
                                          (void**) &scale) == Steinberg_kResultOk && scale) {
-          scale->lpVtbl->setContentScaleFactor(scale, 2.0f);
+          // A Mac's sizes are points at any scale, and the view declines one.
+          const bool scales =
+              scale->lpVtbl->setContentScaleFactor(scale, 2.0f) == Steinberg_kResultTrue;
+#if defined(__APPLE__)
+          check(!scales, "a content scale is declined, as macOS has none");
+#else
+          check(scales, "a content scale is taken");
+#endif
+          const int times = scales ? 2 : 1;
           Steinberg_ViewRect tiny2{0, 0, 10, 10};
           view->lpVtbl->checkSizeConstraint(view, &tiny2);
           char line[200];
-          std::snprintf(line, sizeof(line), "at 2x the size-constraint floor is %dx%d device pixels, "
-                        "twice the 1x %dx%d", (int) (tiny2.right - tiny2.left),
-                        (int) (tiny2.bottom - tiny2.top), (int) (tiny.right - tiny.left),
+          std::snprintf(line, sizeof(line), "told of 2x the size-constraint floor is %dx%d, "
+                        "%d times the 1x %dx%d", (int) (tiny2.right - tiny2.left),
+                        (int) (tiny2.bottom - tiny2.top), times, (int) (tiny.right - tiny.left),
                         (int) (tiny.bottom - tiny.top));
-          check(tiny2.right - tiny2.left == 2 * (tiny.right - tiny.left) &&
-                    tiny2.bottom - tiny2.top == 2 * (tiny.bottom - tiny.top),
+          check(tiny2.right - tiny2.left == times * (tiny.right - tiny.left) &&
+                    tiny2.bottom - tiny2.top == times * (tiny.bottom - tiny.top),
                 line);
           scale->lpVtbl->setContentScaleFactor(scale, 1.0f);
           scale->lpVtbl->release(scale);
@@ -2629,6 +2769,12 @@ int main(int argc, char** argv) {
           check(handler.begins - begins0 == handler.ends - ends0,
                 "…with every beginEdit closed by an endEdit");
           check(handler.lastId == 0, "…on the parameter that was dragged");
+          Steinberg_Vst_IParameterFinder* finder = nullptr;
+          view->lpVtbl->queryInterface(view, Steinberg_Vst_IParameterFinder_iid, (void**) &finder);
+          Steinberg_Vst_ParamID under = 12345;
+          check(finder && finder->lpVtbl->findParameter(finder, x, y, &under) == Steinberg_kResultOk &&
+                    under == 0,
+                "…which a host that asks what is under the pointer is told too");
 
           // ── The host's menu, where the user right-clicked, at 200% ──
           //
@@ -2642,6 +2788,12 @@ int main(int argc, char** argv) {
                 scaleSupport) {
               scaleSupport->lpVtbl->setContentScaleFactor(scaleSupport, 2.0f);
               pump(4);
+              under = 12345;
+              check(finder && finder->lpVtbl->findParameter(finder, (int) ((12.0 + 108.0 + 8.0 + 40.0) * 2.0),
+                                                            (int) ((30.0 + 12.0 + 17.0) * 2.0), &under) ==
+                                  Steinberg_kResultOk &&
+                        under == 0,
+                    "at 200% the pointer is looked up in the same place");
               const int popupsBefore = g_menuPopups;
               const int rx = (int) ((12.0 + 108.0 + 8.0 + 40.0) * 2.0);
               const int ry = (int) ((30.0 + 12.0 + 17.0) * 2.0);
@@ -2660,6 +2812,8 @@ int main(int argc, char** argv) {
               scaleSupport->lpVtbl->release(scaleSupport);
             }
           }
+
+          if (finder) finder->lpVtbl->release(finder);
 
           // And put it back the way a host would, so the checks after this
           // one measure the plugin at its defaults rather than this drag.

@@ -56,6 +56,8 @@
 
 #include <cstdio>
 #include <cstdint>
+
+#include "apple_platform.h"
 #endif
 
 namespace sonore {
@@ -164,6 +166,7 @@ inline id bluetoothMidiObserver() {
                   (unsigned long long) (uintptr_t) (void*) &bluetoothMidiWindowWillClose);
     Class c = objc_getClass(name);
     if (!c) {
+      apple::stayLoaded((const void*) &bluetoothMidiWindowWillClose); // its methods are our code
       c = objc_allocateClassPair(objc_getClass("NSObject"), name, 0);
       if (!c) return nullptr;
       class_addMethod(c, sel_registerName("sonoreBluetoothWindowWillClose:"),

@@ -23,7 +23,7 @@
 //               a frame.
 //
 // Everything Windows-only says SKIPPED elsewhere; the Apple branch of
-// gfx/video.h is compiled by mac_syntax_modules.cpp, never run here.
+// gfx/video.h runs on macOS as well, on a file AVFoundation wrote.
 #include <sonore/analytics.h>
 #include <sonore/gfx/button_tracker.h>
 #include <sonore/gfx/video.h>
@@ -318,6 +318,33 @@ void testPersistence() {
     d.stopAnalyticsThread();
     check(fileExists(file), "and saved again when it still could not be sent");
   }
+  // Saved while something else has the last session's file open. Windows would
+  // neither delete it nor rename over it, and the events were dropped.
+  {
+    std::FILE* reader = pathio::open(file.c_str(), "rb");
+    std::thread other([reader] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (reader) std::fclose(reader);
+    });
+    ThreadedAnalyticsDestination::Settings s;
+    s.unsentEventsFile = file;
+    FakeSender d(s);
+    d.fail = true;
+    d.logEvent(makeEvent("while-read"));
+    d.stopAnalyticsThread();
+    other.join();
+    std::string kept;
+    if (std::FILE* f = pathio::open(file.c_str(), "rb")) {
+      char buf[4096];
+      kept.assign(buf, std::fread(buf, 1, sizeof buf, f));
+      std::fclose(f);
+    }
+    std::deque<AnalyticsEvent> back;
+    ThreadedAnalyticsDestination::parseEvents(kept, back, 100);
+    check(reader && d.counters().saved == 2 && back.size() == 2 && back[0].name == "from-the-crash" &&
+              back[1].name == "while-read",
+          "events are kept, after the last session's, when its file is open elsewhere");
+  }
   pathio::remove(file.c_str());
 
   // The parser, on what it must refuse and what it must keep.
@@ -447,7 +474,24 @@ void testButtonTracker() {
 // Video
 // ═════════════════════════════════════════════════════════════════════════════
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
+
+/** Let some time go by, as an editor would: AVPlayer talks to its thread
+ *  through the run loop. */
+void idle(int ms) {
+#if defined(__APPLE__)
+  using namespace detail::avf;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  do {
+    const Pool pool;
+    send<BOOL>(send<id>(classNamed("NSRunLoop"), "currentRunLoop"), "runMode:beforeDate:",
+               nsString("kCFRunLoopDefaultMode"),
+               send<id>(classNamed("NSDate"), "dateWithTimeIntervalSinceNow:", 0.001));
+  } while (std::chrono::steady_clock::now() < until);
+#else
+  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
+}
 
 // The generated file's shape: see video_test_file.h.
 constexpr int kVideoW = video_fixture::kWidth, kVideoH = video_fixture::kHeight;
@@ -504,7 +548,7 @@ double pitchOf(const std::vector<float>& mono, int rate) {
 }
 
 void testVideoReader(const std::string& file) {
-  std::printf("\nVideoReader (Media Foundation), on the generated file\n");
+  std::printf("\nVideoReader, on the generated file\n");
   VideoReader reader;
   std::string error;
   check(reader.open(file, &error), "opens the H.264 + AAC file it was handed");
@@ -578,7 +622,7 @@ void testVideoReader(const std::string& file) {
   std::printf("       44.1 kHz mono: %s (%d Hz, %d ch)\n", resampled ? "accepted" : reader.lastError().c_str(),
               reader.audioSampleRate(), reader.audioChannels());
   check(resampled && reader.audioSampleRate() == 44100 && reader.audioChannels() == 1,
-        "Media Foundation resamples and downmixes it to 44.1 kHz mono on request");
+        "it is resampled and downmixed to 44.1 kHz mono on request");
   if (resampled) {
     reader.seekAudio(0.5);
     std::vector<float> rest;
@@ -623,6 +667,29 @@ void paintInto(VideoComponent& v, Bitmap& b) {
   b.clear(Colour(255, 0, 255));
   Graphics g(b);
   v.paint(g);
+}
+
+/** An intro that goes away at its end: its own handler deletes the player,
+ *  which went on to read the next handler out of it. */
+void testVideoDeletedAtItsEnd(const std::string& file) {
+  VideoComponent* v = new VideoComponent();
+  VideoComponent* gone = v;
+  v->onPlaybackEnded = [&v] {
+    VideoComponent* p = v;
+    v = nullptr;
+    delete p;
+  };
+  if (v->load(file)) {
+    v->setPlaySpeed(16.0);
+    v->play();
+    const auto t0 = std::chrono::steady_clock::now();
+    while (v && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) {
+      gone->update();
+      idle(2);
+    }
+  }
+  check(v == nullptr, "a player deleted by its onPlaybackEnded, and not touched after");
+  delete v;
 }
 
 void testVideoComponent(const std::string& file) {
@@ -676,7 +743,7 @@ void testVideoComponent(const std::string& file) {
       const Hue h = middleHue(v.currentFrame());
       if (seen.empty() || seen.back() != h) seen.push_back(h);
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    idle(2);
   }
   const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   std::string sequence;
@@ -684,30 +751,70 @@ void testVideoComponent(const std::string& file) {
   std::printf("       %.3f s of wall time; colours shown: %s\n", elapsed, sequence.c_str());
   check(ended == 1 && stopped == 1, "it reaches the end: onPlaybackEnded, and onPlaybackStopped");
   check(elapsed > 0.2 && elapsed < 0.9, "one second of video in about a quarter of a second, at 4x (well under the 1 s of 1x)");
+#if defined(__APPLE__)
+  // Key frames alone at this speed, and this file has one.
+  for (int i = 0; i < 1000 && middleHue(v.currentFrame()) != Hue::Blue; ++i) {
+    v.update();
+    idle(2);
+  }
+  check(ended == 1 && middleHue(v.currentFrame()) == Hue::Blue, "leaving its last frame on screen");
+#else
   check(seen.size() >= 2 && seen.back() == Hue::Blue && (seen.front() == Hue::Red || seen.front() == Hue::Green),
         "showing red (or green), then on to blue, in order");
+#endif
   check(!v.isPlaying() && std::fabs(v.playPosition() - v.videoDuration()) < 0.05, "and stops at the end");
   const VideoComponent::Stats s = v.stats();
   std::printf("       decoded %llu, shown %llu, dropped %llu\n", (unsigned long long) s.framesDecoded,
               (unsigned long long) s.framesShown, (unsigned long long) s.framesDropped);
+#if defined(__APPLE__)
+  (void) s;
+#else
   check(s.framesDecoded >= (uint64_t) kFrames && s.framesShown > 10, "every frame decoded, and most shown");
+#endif
 
   // Paused seeks deliver the frame there.
-  v.setPlayPosition(0.5);
-  bool arrived = false;
-  for (int i = 0; i < 500 && !arrived; ++i) {
-    arrived = v.update();
-    if (!arrived) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  check(arrived && middleHue(v.currentFrame()) == Hue::Green && std::fabs(v.playPosition() - 0.5) < 1e-9,
+  // The frame of an earlier seek may still come first; the one there is what
+  // stays.
+  const auto settlesAt = [&](double seconds, Hue want) {
+    v.setPlayPosition(seconds);
+    const auto from = std::chrono::steady_clock::now();
+    const auto since = [&] {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    };
+    int frames = 0;
+    // Long enough for a simulator on a busy machine; it ends at the frame.
+    while (since() < 8.0) {
+      if (v.update()) ++frames;
+      if (frames > 0 && middleHue(v.currentFrame()) == want) break;
+      idle(2);
+    }
+    const double took = since();
+    for (int i = 0; i < 50; ++i) {
+      v.update();
+      idle(2);
+    }
+    const Hue h = middleHue(v.currentFrame());
+    std::printf("       %s at %.6f s after %.3f s, %d frame(s)\n", hueName(h), v.playPosition(), took, frames);
+    return frames > 0 && h == want && std::fabs(v.playPosition() - seconds) < 1e-9;
+  };
+  check(settlesAt(0.5, Hue::Green),
         "a paused seek to 0.5 s shows frame 15 (green), and the position is exactly 0.5");
+  // Scrubbing: a seek whose frame nothing took, then another.
+  check(settlesAt(0.9, Hue::Blue), "...one to 0.9 s frame 27 (blue)");
+  v.setPlayPosition(0.1);
+  idle(100);
+  check(settlesAt(0.5, Hue::Green), "...and after two in a row, the second one's frame stays");
 
   v.play();
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+#if defined(__APPLE__)
+  for (int i = 0; i < 1000 && v.playPosition() <= 0.5; ++i) idle(1); // it takes a while to start
+#else
+  idle(50);
+#endif
   const double during = v.playPosition();
   v.pause();
   const double paused = v.playPosition();
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  idle(50);
   check(during > 0.5 && paused >= during && std::fabs(v.playPosition() - paused) < 1e-9,
         "the clock runs while playing and holds still when paused");
   check(stopped == 2, "pause() reports a stop");
@@ -729,12 +836,36 @@ void testVideoComponent(const std::string& file) {
   // Enabled while PAUSED: the device opens now (slowly, the first time a
   // process does it) and stays open, so play and seek do not pay for it.
   v.setPlaySpeed(1.0);
+#if defined(__APPLE__)
+  // AVPlayer has the sound, and says nothing of it. Silent: it is somebody's
+  // machine.
+  v.setAudioVolume(0.0f);
+  v.setAudioEnabled(true);
+  for (int i = 0; i < 1000 && middleHue(v.currentFrame()) != Hue::Red; ++i) { // what stop() went back to
+    v.update();
+    idle(2);
+  }
+  check(middleHue(v.currentFrame()) == Hue::Red, "and shows the first frame again");
+  v.play();
+  const uint64_t shownBefore = v.stats().framesShown;
+  std::vector<Hue> all;
+  for (int i = 0; i < 5000 && v.isPlaying(); ++i) {
+    if (v.update() && (all.empty() || all.back() != middleHue(v.currentFrame()))) all.push_back(middleHue(v.currentFrame()));
+    idle(1);
+  }
+  std::printf("       %llu frames at 1x:", (unsigned long long) (v.stats().framesShown - shownBefore));
+  for (const Hue h : all) std::printf(" %s", hueName(h));
+  std::printf("\n");
+  check(all == std::vector<Hue>{Hue::Red, Hue::Green, Hue::Blue} && v.stats().framesShown > shownBefore + 10,
+        "at 1x with its soundtrack on it shows red, green and blue, in order");
+  check(ended == 2, "...and ends once more");
+#else
   v.setAudioEnabled(true);
   auto waitFor = [&](auto done, int ms) {
     const auto t = std::chrono::steady_clock::now();
     while (!done() && std::chrono::steady_clock::now() - t < std::chrono::milliseconds(ms)) {
       v.update();
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      idle(1);
     }
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
   };
@@ -774,16 +905,113 @@ void testVideoComponent(const std::string& file) {
     waitFor([&]() { return !v.stats().audioDeviceOpen; }, 5000);
     check(!v.stats().audioDeviceOpen, "disabling the soundtrack closes the device");
   }
+#endif
 
   v.closeVideo();
   check(!v.isVideoOpen() && v.currentFrame().isEmpty() && v.playPosition() == 0.0, "closeVideo() lets it all go");
 }
 
-#endif // _WIN32
+#if defined(__APPLE__)
+/** What AVFoundation answers in its own way. */
+void testVideoOnMac(const std::string& file) {
+  std::printf("\nVideo, as macOS has it\n");
+  std::string error;
+  VideoReader reader;
+  check(reader.open(file, &error), "the file, for formats nobody has");
+  for (const int rate : {3, 1000000, 2000000000}) {
+    const bool taken = reader.setAudioFormat(rate, 2);
+    std::vector<float> sound(256);
+    const size_t got = reader.readAudio(sound.data(), 128);
+    std::printf("       %d Hz: %s, %zu frames\n", rate, taken ? "taken" : reader.lastError().c_str(), got);
+    check(taken || (!reader.lastError().empty() && got == 0 && reader.audioSampleRate() == 0),
+          "a sample rate it cannot do is refused with a reason");
+  }
+  check(reader.setAudioFormat(48000, 2), "...and one it can is taken after that");
+
+  const std::string wide = tempPath("wide.mp4");
+  check(video_fixture::write(wide, error, 2), "a file with pixels twice as wide as high");
+  Bitmap frame;
+  check(reader.open(wide, &error) && reader.readFrame(frame), "it opens");
+  std::printf("       says %dx%d, gives %dx%d\n", reader.width(), reader.height(), frame.width(), frame.height());
+  check(reader.width() == kVideoW && reader.height() == kVideoH && frame.width() == kVideoW && frame.height() == kVideoH,
+        "the size it says is the size of its frames");
+  VideoComponent v;
+  check(v.load(wide, &error) && v.videoWidth() == kVideoW && v.videoHeight() == kVideoH, "...in a player too");
+  v.closeVideo();
+  reader.close();
+  pathio::remove(wide.c_str());
+
+  // The index is at the end of the file or the front, the pictures between:
+  // spoiled there, it opens, and fails part of the way.
+  const std::string broken = tempPath("broken.mp4");
+  std::vector<uint8_t> bytes;
+  if (std::FILE* f = pathio::open(file.c_str(), "rb")) {
+    int c;
+    while ((c = std::fgetc(f)) != EOF) bytes.push_back((uint8_t) c);
+    std::fclose(f);
+  }
+  size_t mdat = 0;
+  for (size_t i = 0; i + 4 < bytes.size() && !mdat; ++i)
+    if (std::memcmp(&bytes[i], "mdat", 4) == 0) mdat = i + 4;
+  size_t size = 0; // 32 bits before the name, or 1 there and 64 after it
+  if (mdat >= 8) {
+    for (size_t i = mdat - 8; i < mdat - 4; ++i) size = size << 8 | bytes[i];
+    if (size == 1)
+      for (size_t i = mdat; i < mdat + 8; ++i) size = size << 8 | bytes[i];
+    size &= 0xffffff;
+    for (size_t i = mdat + size / 4; i < mdat + size * 3 / 4 && i < bytes.size(); ++i) bytes[i] = 0xff;
+  }
+  std::printf("       %zu bytes of samples in %zu, the middle half spoiled\n", size, bytes.size());
+  if (std::FILE* f = pathio::open(broken.c_str(), "wb")) {
+    std::fwrite(bytes.data(), 1, bytes.size(), f);
+    std::fclose(f);
+  }
+  int frames = 0;
+  if (reader.open(broken, &error))
+    while (reader.readFrame(frame)) ++frames;
+  std::printf("       %d frames, then: %s\n", frames, reader.lastError().empty() ? "nothing said" : reader.lastError().c_str());
+  check(frames == kFrames || !reader.lastError().empty(), "a file spoiled in the middle does not end as if it were whole");
+  reader.close();
+
+  std::string said;
+  int ended = 0;
+  v.onErrorOccurred = [&](const std::string& e) { said = e; };
+  v.onPlaybackEnded = [&] { ++ended; };
+  if (v.load(broken)) {
+    v.play();
+    for (int i = 0; i < 3000 && said.empty() && !ended; ++i) {
+      v.update();
+      idle(2);
+    }
+  }
+  std::printf("       the player: %s\n", said.empty() ? (ended ? "played to the end" : "nothing said") : said.c_str());
+  // AVPlayer skips what it cannot decode, where the reader stops.
+  check((!said.empty() || ended) && !v.isPlaying(), "...and a player comes to an end of it, one way or the other");
+  v.closeVideo();
+  pathio::remove(broken.c_str());
+}
+#endif
+
+#endif // _WIN32 or __APPLE__
 
 void testVideo() {
   std::printf("\nVideo\n");
-#if defined(_WIN32)
+#if defined(__APPLE__)
+  check(VideoReader::isAvailable() && VideoComponent::isAvailable(), "video is available on macOS");
+  const std::string file = tempPath("synthetic.mp4");
+  std::string why;
+  const bool written = video_fixture::write(file, why);
+  check(written, "AVFoundation's encoder writes the test file (H.264 + AAC)");
+  if (!written) {
+    std::printf("       %s\n", why.c_str());
+    return;
+  }
+  testVideoReader(file);
+  testVideoComponent(file);
+  testVideoDeletedAtItsEnd(file);
+  testVideoOnMac(file);
+  pathio::remove(file.c_str());
+#elif defined(_WIN32)
   check(VideoReader::isAvailable() && VideoComponent::isAvailable(), "video is available on Windows");
   detail::mf::ComScope com(COINIT_APARTMENTTHREADED);
   detail::mf::Startup startup;
@@ -797,15 +1025,14 @@ void testVideo() {
   }
   testVideoReader(file);
   testVideoComponent(file);
+  testVideoDeletedAtItsEnd(file);
   pathio::remove(file.c_str());
 #else
-  std::printf("  SKIPPED video decoding: Windows only in this test (macOS is compiled, not run)\n");
+  std::printf("  SKIPPED video decoding: there is none on this platform\n");
   check(!VideoComponent::isAvailable() || VideoReader::isAvailable(), "availability is consistent");
   VideoComponent v;
   std::string error;
-#if !defined(__APPLE__)
   check(!v.load("anything.mp4", &error) && !error.empty(), "load() reports that video is not available here");
-#endif
 #endif
 }
 

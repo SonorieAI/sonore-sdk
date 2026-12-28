@@ -32,6 +32,9 @@
 // toast) -- a full WinRT toast needs an AppUserModelID registered with a
 // Start-menu shortcut, which is an installer's business, not a library's.
 // macOS: UNUserNotificationCenter (which only works in a signed .app bundle).
+// A click is heard, and a notification shown while the program is in front,
+// through the centre's delegate, of which a program has one: ours is set where
+// there is none, and never in place of another's, a plugin's host's say.
 // Linux: notify-send when it is on the PATH (no click is reported back).
 // REMOTE push -- a server sending to a device -- needs APNs or FCM
 // credentials and a server, and is not here: getDeviceToken() is empty.
@@ -39,7 +42,8 @@
 // RUN on Windows: the icon added, modified, given a balloon and removed,
 // with every Shell_NotifyIcon result counted; clicks and the balloon's click
 // delivered by the callback messages the shell sends; Explorer's restart.
-// macOS compiled only; Linux reports itself unavailable.
+// macOS: the item, its image and its clicks, and a notification's click up to
+// the message the system sends; Linux reports itself unavailable.
 #pragma once
 
 #include <algorithm>
@@ -49,11 +53,14 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
+#include "../apple_platform.h"
+#include "../dialog_program.h"
 #include "../message_manager.h"
+#include "../path_io.h"
+#include "../win_class.h"
 #include "bitmap.h"
 #include "component.h"
 #include "document_window.h"
@@ -77,12 +84,6 @@
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
-#else
-#include <spawn.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
-extern char** environ;
 #endif
 
 namespace sonore {
@@ -109,12 +110,13 @@ Ret objc(id target, const char* selector, Args... args) {
 }
 
 inline id nsString(const std::string& s) {
-  return objc<id>((id) objc_getClass("NSString"), "stringWithUTF8String:", s.c_str());
+  return objc<id>((id) objc_getClass("NSString"), "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
 }
 
-/** An NSImage (autoreleased) from a Bitmap: an NSBitmapImageRep the pixels
- *  are copied into -- premultiplied RGBA, which is what the rep is told. */
-inline id imageFromBitmap(const Bitmap& bitmap, double pointSize) {
+/** An NSImage (autoreleased) from a Bitmap, `pointHeight` high and as wide as
+ *  its shape makes it: an NSBitmapImageRep the pixels are copied into --
+ *  premultiplied RGBA, which is what the rep is told. */
+inline id imageFromBitmap(const Bitmap& bitmap, double pointHeight) {
   if (bitmap.isEmpty()) return nullptr;
   Class repClass = objc_getClass("NSBitmapImageRep");
   Class imageClass = objc_getClass("NSImage");
@@ -135,7 +137,7 @@ inline id imageFromBitmap(const Bitmap& bitmap, double pointSize) {
   using InitImage = id (*)(id, SEL, Size2);
   id image = reinterpret_cast<InitImage>(objc_msgSend)(objc<id>((id) imageClass, "alloc"),
                                                        sel_registerName("initWithSize:"),
-                                                       Size2{pointSize, pointSize});
+                                                       Size2{pointHeight * bitmap.width() / bitmap.height(), pointHeight});
   if (image) {
     objc<void>(image, "addRepresentation:", rep);
     objc<id>(image, "autorelease");
@@ -277,12 +279,12 @@ public:
     if (item_) {
       if (id bar = detail::tray::objc<id>((id) objc_getClass("NSStatusBar"), "systemStatusBar"))
         detail::tray::objc<void>(bar, "removeStatusItem:", item_);
-      detail::tray::objc<void>(item_, "release");
+      detail::tray::objc<id>(item_, "autorelease"); // a click of its own may be what removes it
       item_ = nullptr;
     }
     if (target_) {
       object_setInstanceVariable(target_, "sonoreTray", nullptr);
-      detail::tray::objc<void>(target_, "release");
+      detail::tray::objc<id>(target_, "autorelease");
       target_ = nullptr;
     }
 #endif
@@ -355,14 +357,7 @@ private:
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &SystemTrayIconComponent::proc;
     wc.hInstance = module();
-    for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-      wchar_t buffer[96];
-      std::swprintf(buffer, 96, L"SonoreTrayIcon_%p_%d", (void*) module(), attempt);
-      name = buffer;
-      wc.lpszClassName = name.c_str();
-      atom = RegisterClassExW(&wc);
-      if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
+    atom = windowdetail::registerOwnClass(wc, L"SonoreTrayIcon", name);
     return atom ? name.c_str() : nullptr;
   }
 
@@ -379,7 +374,8 @@ private:
       // Too long: as much as fits, ended.
       std::wstring wide((size_t) MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0), L'\0');
       if (!wide.empty()) MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, &wide[0], (int) wide.size());
-      const size_t count = (std::min)(capacity - 1, std::wcslen(wide.c_str()));
+      size_t count = (std::min)(capacity - 1, std::wcslen(wide.c_str()));
+      if (count > 0 && wide[count - 1] >= 0xD800 && wide[count - 1] <= 0xDBFF) --count; // half a character
       std::wmemcpy(to, wide.c_str(), count);
       to[count] = 0;
     }
@@ -430,8 +426,12 @@ private:
     data.hIcon = icon_;
     copyText(data.szTip, sizeof(data.szTip) / sizeof(data.szTip[0]), tooltip_);
     if (flags & NIF_INFO) {
-      copyText(data.szInfoTitle, sizeof(data.szInfoTitle) / sizeof(data.szInfoTitle[0]), infoTitle_);
-      copyText(data.szInfo, sizeof(data.szInfo) / sizeof(data.szInfo[0]), infoText_);
+      // Without a text the shell takes the balloon away, whatever the title:
+      // a title alone is shown as the text.
+      const bool titleOnly = infoText_.empty();
+      copyText(data.szInfoTitle, sizeof(data.szInfoTitle) / sizeof(data.szInfoTitle[0]),
+               titleOnly ? std::string() : infoTitle_);
+      copyText(data.szInfo, sizeof(data.szInfo) / sizeof(data.szInfo[0]), titleOnly ? infoTitle_ : infoText_);
       data.dwInfoFlags = NIIF_INFO;
     }
     record(Shell_NotifyIconW(NIM_MODIFY, &data), detail::tray::stats().modifies);
@@ -442,8 +442,10 @@ private:
     if (self && message == taskbarCreatedMessage()) {
       // Explorer restarted and forgot every icon -- or the taskbar was
       // remade for a DPI change and kept them. Deleted first (quietly: it
-      // fails in the first case), so the add succeeds in both.
-      if (self->added_) {
+      // fails in the first case), so the add succeeds in both. An icon that
+      // was refused goes in now too: an application that starts with the
+      // session is often there before the taskbar is.
+      if (self->icon_) {
         NOTIFYICONDATAW data = self->baseData();
         Shell_NotifyIconW(NIM_DELETE, &data);
         self->added_ = false;
@@ -486,10 +488,17 @@ private:
     id event = app ? detail::tray::objc<id>(app, "currentEvent") : nullptr;
     // NSEventTypeRightMouseUp is 4; a control-click is a right click too.
     const unsigned long type = event ? detail::tray::objc<unsigned long>(event, "type") : 0;
-    const unsigned long flags = event ? detail::tray::objc<unsigned long>(event, "modifierFlags") : 0;
-    const long clicks = event ? detail::tray::objc<long>(event, "clickCount") : 1;
+    // Pressed from the keyboard, or by a screen reader, there is no mouse in
+    // it, and AppKit throws at whoever asks another event for its click count.
+    const bool mouse = type >= 1 && type <= 4;
+    const unsigned long flags = mouse ? detail::tray::objc<unsigned long>(event, "modifierFlags") : 0;
+    const long clicks = mouse ? detail::tray::objc<long>(event, "clickCount") : 1;
     const bool right = type == 4 || (flags & (1ul << 18)) != 0;
-    tray->handleTrayClick(right, (int) (clicks > 0 ? clicks : 1));
+    // Nothing may be thrown through AppKit, which has no idea what to do with it.
+    try {
+      tray->handleTrayClick(right, (int) (clicks > 0 ? clicks : 1));
+    } catch (...) {
+    }
   }
 
   static Class targetClass() {
@@ -498,6 +507,7 @@ private:
       std::snprintf(name, sizeof(name), "SonoreTrayTarget_%llx",
                     (unsigned long long) (uintptr_t) (void*) &SystemTrayIconComponent::clicked);
       if (Class existing = objc_getClass(name)) return existing;
+      apple::stayLoaded((const void*) &SystemTrayIconComponent::clicked); // its methods are our code
       Class c = objc_allocateClassPair(objc_getClass("NSObject"), name, 0);
       if (!c) return objc_getClass(name);
       class_addIvar(c, "sonoreTray", sizeof(void*), 3, "^v");
@@ -598,6 +608,9 @@ public:
   void addListener(Listener* l) {
     if (l && std::find(listeners_.begin(), listeners_.end(), l) == listeners_.end())
       listeners_.push_back(l);
+#if defined(__APPLE__)
+    if (id centre = userNotifications()) hearClicks(centre);
+#endif
   }
   /** Remove a listener; one not added is ignored. A listener removed while
    *  a click or the permission answer is being reported is not called with
@@ -613,7 +626,7 @@ public:
 #elif defined(__APPLE__)
     return userNotifications() != nullptr;
 #else
-    return !findNotifySend().empty();
+    return !sonore::detail::dialogprogram::findOnPath("notify-send").empty();
 #endif
   }
 
@@ -647,6 +660,12 @@ public:
 
   /** Report a click, as the platform glue does. Message thread. */
   void notificationClicked(const std::string& identifier) {
+#if defined(__APPLE__)
+    if (identifier == kBubble) { // showInfoBubble()'s, which is its icon's
+      if (bubbleIcon_ && !bubbleIconAlive_.expired()) bubbleIcon_->handleBalloonClick();
+      return;
+    }
+#endif
     Notification found;
     found.identifier = identifier;
     for (const Notification& n : posted_)
@@ -700,6 +719,61 @@ private:
     return detail::tray::objc<id>((id) centre, "currentNotificationCenter");
   }
 
+  /** What showInfoBubble() posts as. */
+  static constexpr const char* kBubble = "sonore-tray-bubble";
+
+  /** Any block, for calling one: what clang lays out before the captures. */
+  struct AnyBlock {
+    void* isa;
+    int flags;
+    int reserved;
+    void (*invoke)();
+  };
+
+  /** One was clicked. On whatever thread the system likes. */
+  static void responded(id, SEL, id, id response, void* done) {
+    using detail::tray::objc;
+    id request = response ? objc<id>(objc<id>(response, "notification"), "request") : nullptr;
+    const char* identifier = request ? objc<const char*>(objc<id>(request, "identifier"), "UTF8String") : nullptr;
+    const char* action = response ? objc<const char*>(objc<id>(response, "actionIdentifier"), "UTF8String") : nullptr;
+    const bool dismissed = action && std::strcmp(action, "com.apple.UNNotificationDismissActionIdentifier") == 0;
+    if (identifier && !dismissed) {
+      const std::string which(identifier);
+      MessageManager::callAsync([which]() { getInstance()->notificationClicked(which); });
+    }
+    if (done) reinterpret_cast<void (*)(void*)>(((AnyBlock*) done)->invoke)(done);
+  }
+
+  /** One is due and the program is in front: shown all the same, as on the
+   *  other systems. UNNotificationPresentationOptionAlert is 4. */
+  static void presenting(id, SEL, id, id, void* done) {
+    if (done) reinterpret_cast<void (*)(void*, unsigned long)>(((AnyBlock*) done)->invoke)(done, 4ul);
+  }
+
+  static void hearClicks(id centre) {
+    using detail::tray::objc;
+    if (objc<id>(centre, "delegate")) return; // ours, or somebody else's to keep
+    static id delegate = [] { // which the centre does not retain
+      char name[96];
+      std::snprintf(name, sizeof(name), "SonoreNotificationClicks_%llx",
+                    (unsigned long long) (uintptr_t) (void*) &PushNotifications::responded);
+      Class c = objc_getClass(name);
+      if (!c) {
+        apple::stayLoaded((const void*) &PushNotifications::responded); // its methods are our code
+        c = objc_allocateClassPair(objc_getClass("NSObject"), name, 0);
+        if (!c) return (id) nullptr;
+        class_addMethod(c,
+                        sel_registerName("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
+                        (IMP) &PushNotifications::responded, "v@:@@@?");
+        class_addMethod(c, sel_registerName("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
+                        (IMP) &PushNotifications::presenting, "v@:@@@?");
+        objc_registerClassPair(c);
+      }
+      return objc<id>(objc<id>((id) c, "alloc"), "init");
+    }();
+    if (delegate) objc<void>(centre, "setDelegate:", delegate);
+  }
+
   /** A block literal as clang lays one out, for the one completion handler
    *  that cannot be nil: no captures, so a global block. */
   struct BlockDescriptor {
@@ -718,25 +792,6 @@ private:
     const bool allowed = granted != NO;
     MessageManager::callAsync([allowed]() { getInstance()->settingsReceived(allowed); });
   }
-#else
-  static std::string findNotifySend() {
-#if defined(_WIN32)
-    return std::string();
-#else
-    const char* path = std::getenv("PATH");
-    if (!path) return std::string();
-    std::string all(path);
-    size_t start = 0;
-    while (start <= all.size()) {
-      size_t end = all.find(':', start);
-      if (end == std::string::npos) end = all.size();
-      const std::string candidate = all.substr(start, end - start) + "/notify-send";
-      if (end > start && access(candidate.c_str(), X_OK) == 0) return candidate;
-      start = end + 1;
-    }
-    return std::string();
-#endif
-  }
 #endif
 
   std::vector<Listener*> listeners_;
@@ -745,6 +800,11 @@ private:
   SystemTrayIconComponent* trayIcon_ = nullptr;
   std::weak_ptr<char> trayIconAlive_;
   std::unique_ptr<SystemTrayIconComponent> ownIcon_;
+#if defined(__APPLE__)
+  friend class SystemTrayIconComponent; // whose bubble is posted here
+  SystemTrayIconComponent* bubbleIcon_ = nullptr;
+  std::weak_ptr<char> bubbleIconAlive_;
+#endif
   bool enabled_ = false;
 };
 
@@ -757,8 +817,10 @@ inline void SystemTrayIconComponent::showInfoBubble(const std::string& title,
   infoText_ = content;
   if (added_) modify(NIF_INFO);
 #elif defined(__APPLE__)
+  PushNotifications::getInstance()->bubbleIcon_ = this;
+  PushNotifications::getInstance()->bubbleIconAlive_ = alive_;
   PushNotifications::Notification n;
-  n.identifier = "sonore-tray-bubble";
+  n.identifier = PushNotifications::kBubble;
   n.title = title;
   n.body = content;
   PushNotifications::getInstance()->sendLocalNotification(n);
@@ -813,6 +875,7 @@ inline bool PushNotifications::sendLocalNotification(const Notification& n) {
 #elif defined(__APPLE__)
   id centre = userNotifications();
   if (!centre) return false;
+  hearClicks(centre);
   id content = detail::tray::objc<id>(
       detail::tray::objc<id>((id) objc_getClass("UNMutableNotificationContent"), "alloc"), "init");
   if (!content) return false;
@@ -829,21 +892,15 @@ inline bool PushNotifications::sendLocalNotification(const Notification& n) {
                            (void*) nullptr);
   return true;
 #else
-  const std::string program = findNotifySend();
+  const std::string program = sonore::detail::dialogprogram::findOnPath("notify-send");
   if (program.empty()) return false;
-  std::vector<std::string> args{program, "--app-name=Sonore", n.title, n.body};
-  std::vector<char*> argv;
-  for (std::string& a : args) argv.push_back(&a[0]);
-  argv.push_back(nullptr);
-  pid_t pid = -1;
-  if (posix_spawn(&pid, program.c_str(), nullptr, nullptr, argv.data(), environ) != 0) return false;
-  // Reaped on a thread of its own: notify-send returns at once, but a
-  // child left unreaped is a zombie for the life of the program.
-  std::thread([pid]() {
-    int status = 0;
-    waitpid(pid, &status, 0);
-  }).detach();
-  return true;
+  // It reads backslashes in the body as C does: a path would lose its own.
+  std::string body;
+  for (const char c : n.body) body.append(c == '\\' ? 2 : 1, c);
+  // "--", or a title that starts with a dash is read as an option.
+  return sonore::detail::dialogprogram::runAside(
+      {program, "--app-name=" + pathio::programName(), "--",
+       n.subtitle.empty() ? n.title : n.title + " - " + n.subtitle, body});
 #endif
 }
 

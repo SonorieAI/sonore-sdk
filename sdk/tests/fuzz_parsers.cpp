@@ -31,7 +31,10 @@
 #include <sonore/sample_stream.h>
 #include <sonore/waveform.h>
 #include <sonore/gfx/bitmap.h>
+#include <sonore/gfx/uri_list.h>
 #include <sonore/gfx/graphics.h>
+#include <sonore/gfx/gif.h>
+#include <sonore/gfx/jpeg.h>
 #include <sonore/gfx/png.h>
 #include <sonore/gfx/svg.h>
 #include <sonore/gfx/text_shaper.h>
@@ -58,6 +61,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -77,8 +81,26 @@ namespace {
 // deadline; a thread watches it and, if it passes, names the case and leaves
 // with a distinct exit code. The offending bytes are written beside the
 // process so the case can be replayed.
+//
+// The limit is CPU time, which a parser that loops spends and a process the
+// machine has starved does not: by the wall clock alone, a two-byte file was
+// a "hang" while sanitizer builds shared the machine. The wall clock stays as
+// the backstop for a case that blocks. Windows is asked for it by name:
+// MSVC's std::clock is the wall clock, and on a busy PC a 4 KB FLAC file that
+// decodes at once was a hang.
 
 std::atomic<long long> g_deadlineMs{0};
+std::atomic<long long> g_armedCpuMs{-1};
+long long cpuMs() {
+#if defined(_WIN32)
+  FILETIME created, exited, kernel, user;
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return -1;
+  const auto ticks = [](const FILETIME& t) { return (long long) t.dwHighDateTime * 4294967296LL + t.dwLowDateTime; };
+  return (ticks(kernel) + ticks(user)) / 10000; // of 100 ns
+#else
+  return (long long) ((double) std::clock() * 1000.0 / CLOCKS_PER_SEC);
+#endif
+}
 std::string g_target;
 const char* g_phase = "";
 size_t g_case = 0;
@@ -139,8 +161,8 @@ void watchCrashes() {
 void watchdog() {
   while (!g_done.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    const long long deadline = g_deadlineMs.load();
-    if (deadline != 0 && nowMs() > deadline) {
+    const long long deadline = g_deadlineMs.load(), armed = g_armedCpuMs.load();
+    if (deadline != 0 && (nowMs() > deadline || (armed >= 0 && cpuMs() - armed > 8000))) {
       std::fprintf(stderr, "  HANG %s phase=%s case=%zu size=%zu -- the input is in "
                            "fuzz_parsers_hang.bin\n",
                    g_target.c_str(), g_phase, g_case, g_current.size());
@@ -334,6 +356,8 @@ std::vector<uint8_t> seedBag() {
   b.setDouble("gain", 0.5);
   const uint8_t bytes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
   b.setBytes("ir", bytes, sizeof(bytes));
+  b.setFile("impulse", "/d/e.wav");
+  b.setFile("curve", "");
   std::vector<uint8_t> out;
   b.serialise(out);
   return out;
@@ -565,6 +589,17 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
   if (target == "png") {
     const sonore::gfx::PngImage img = sonore::gfx::PngDecoder::decode(d, n);
     g_sink += img.ok() ? img.bitmap.width() : -1;
+  } else if (target == "jpeg") {
+    sonore::gfx::JpegDecoder::Options options;
+    options.maxPixels = 1u << 20; // a size turned into 60,000 x 1,000 is refused, not a second of grey
+    const sonore::gfx::JpegImage img = sonore::gfx::JpegDecoder::decode(d, n, options);
+    g_sink += img.ok() ? img.bitmap.width() + img.orientation : -1;
+  } else if (target == "gif") {
+    sonore::gfx::GifDecoder::Options options;
+    options.maxPixels = 1u << 20;
+    options.maxTotalPixels = 1u << 22;
+    const sonore::gfx::GifImage img = sonore::gfx::GifDecoder::decode(d, n, options);
+    g_sink += img.ok() ? img.bitmap.width() + (long) img.frames.size() + img.durationMs() : -1;
   } else if (target == "ttf") {
     sonore::gfx::Typeface face;
     if (face.load(b)) {
@@ -658,13 +693,15 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
     sonore::MidiFileData f;
     g_sink += sonore::readMidiFile(g_tempPath.c_str(), &f) ? (long) f.tracks.size() : -1;
   } else if (target == "flac" || target == "wav" || target == "aiff" || target == "mp3" ||
-             target == "ogg") {
+             target == "ogg" || target == "caf" || target == "w64") {
     writeTemp(b);
     sonore::WavData w;
     bool ok = false;
     if (target == "flac") ok = sonore::readFlac(g_tempPath.c_str(), &w);
     else if (target == "wav") ok = sonore::readWav(g_tempPath.c_str(), &w);
     else if (target == "aiff") ok = sonore::readAiff(g_tempPath.c_str(), &w);
+    else if (target == "w64") ok = sonore::readWave64(g_tempPath.c_str(), &w);
+    else if (target == "caf") ok = sonore::readCaf(g_tempPath.c_str(), &w);
     else if (target == "mp3") ok = sonore::readMp3(g_tempPath.c_str(), &w);
     else ok = sonore::readOgg(g_tempPath.c_str(), &w);
     g_sink += ok ? (long) w.samples.size() : -1;
@@ -700,6 +737,13 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
     }
     sonore::WaveformPeaks peaks;
     g_sink += peaks.buildFromFile(g_tempPath.c_str(), 64) ? (long) peaks.numBuckets() : -1;
+  } else if (target == "drop") {
+    // Every path is absolute and is all there to whoever opens it.
+    for (const std::string& path :
+         sonore::gfx::detail::filePathsFromUriList((const char*) d, n, "studio-pc")) {
+      if (path.empty() || path[0] != '/' || path.find('\0') != std::string::npos) std::abort();
+      g_sink += (long) path.size();
+    }
   } else if (target == "json") {
     std::string err;
     const sonore::JsonValue v = sonore::JsonValue::parse(std::string((const char*) d, n), &err);
@@ -813,9 +857,11 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
 
 void guarded(const std::string& target, const std::vector<uint8_t>& b) {
   g_current = b;
-  g_deadlineMs.store(nowMs() + 8000);
+  g_armedCpuMs.store(cpuMs());
+  g_deadlineMs.store(nowMs() + 120000);
   runOnce(target, b);
   g_deadlineMs.store(0);
+  g_armedCpuMs.store(-1);
 }
 
 size_t fuzzOne(const std::string& target, const std::vector<uint8_t>& seed, size_t iterations,
@@ -928,11 +974,14 @@ int main(int argc, char** argv) {
   fromFile("png", "png/filters5.png");
   fromFile("png", "png/grey16.png");
   fromFile("png", "png/interlaced.png");
+  fromFile("png", "png/adam7.png");
   fromFile("zip", "pack.zip");
   fromFile("mid", "roundtrip.mid");
   fromFile("flac", "ref16_c8.flac");
   fromFile("flac", "encoded24.flac");
+  fromFile("flac", "ref32.flac");
   fromFile("wav", "ref24.wav");
+  fromFile("wav", "ref32.wav");
   fromFile("aiff", "ref16be.aiff");
   fromFile("mp3", "tonal.mp3");
   fromFile("ogg", "ref.ogg");
@@ -1006,6 +1055,10 @@ int main(int argc, char** argv) {
   jobs.push_back({"svg", "seed 1", seedSvg(1)});
   jobs.push_back({"svg", "seed 2", seedSvg(2)});
   jobs.push_back({"json", "seed", seedJson()});
+  {
+    const std::string list = "# two\r\nfile:///home/u/My%20Samples/a.wav\r\nfile://studio-pc/b%2.wav\r\nhttp://x/c.wav\r\n";
+    jobs.push_back({"drop", "seed", {list.begin(), list.end()}});
+  }
   jobs.push_back({"osc", "seed", seedOsc()});
   jobs.push_back({"bag", "seed", seedBag()});
   jobs.push_back({"b64", "seed", seedBase64()});
@@ -1041,6 +1094,19 @@ int main(int argc, char** argv) {
       jobs.push_back(j);
     }
   }
+  fromFile("caf", "ref16.caf");
+  fromFile("stream", "ref16.caf");
+  fromFile("w64", "ref16.w64");
+  fromFile("stream", "ref16.w64");
+
+  // Last, as a job's seed is its position: those above replay as they were.
+  // Baseline and progressive, restarts, a scan per component, odd sampling, CMYK.
+  for (const char* name : {"baseline_420", "progressive_444", "restart_progressive", "separate_scans", "sampling_mixed",
+                           "cmyk", "orient_6"})
+    fromFile("jpeg", (std::string("images/") + name + ".jpg").c_str());
+  // Frames that keep and restore what is under them, passes, palettes, a full code table.
+  for (const char* name : {"anim_keep", "anim_pillow", "interlaced", "local_tables", "lzw_deferred"})
+    fromFile("gif", (std::string("images/") + name + ".gif").c_str());
 
   std::printf("Sonore SDK parser fuzz: %zu iterations per phase\n", iterations);
   size_t total = 0;

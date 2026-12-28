@@ -325,10 +325,10 @@ private:
     hr = client_->GetService(__uuidof(IAudioCaptureClient), (void**) &captureClient_);
     if (FAILED(hr) || !captureClient_) return fail("no capture client", hr);
 
-    // Four device buffers of slack. One is not enough for two free-running
-    // clocks; a second of it would just turn drift into latency nobody asked
-    // for.
-    ring_.reset((size_t) bufferFrames * 4);
+    // Four device buffers of slack, as one is not enough for two free-running
+    // clocks, and room for the largest block an output asks for at once. What
+    // is only waiting there is let go of by the ring: see AudioRing::setPrime.
+    ring_.reset((size_t) bufferFrames * 4 + AudioRing::kLargestRead);
     // And a cushion before the first read: capture arrives a device period at
     // a time and the output takes its own period, on another clock, so the
     // render side waits for two periods' worth -- one packet and one block

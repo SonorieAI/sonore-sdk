@@ -19,6 +19,7 @@
 // to start is not processed -- its blocks are left as they came in -- and is
 // asked again on the next one.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -91,6 +92,130 @@ static Result run(const std::vector<sonore::host::PluginDescription>& found, con
 
 static bool same(float a, float b) { return std::fabs(a - b) < 1e-6f; }
 
+struct Logged {
+  int messages = 0;
+  std::string plugin, text;
+  sonore::host::PluginLogLevel level = sonore::host::PluginLogLevel::kDebug;
+};
+
+/** Ports and parameters that change after it was loaded: a session with a
+ *  sidechain in it. They were read once, at load, and it was handed the
+ *  buffers of the ports it no longer had. */
+static void testGrows(const std::vector<sonore::host::PluginDescription>& found) {
+  char line[240];
+  const sonore::host::PluginDescription* d = nullptr;
+  for (const auto& candidate : found)
+    if (candidate.id == "com.sonorie.test.bus.grows") d = &candidate;
+  if (!d) {
+    check(false, "the plugin that grows is described");
+    return;
+  }
+  Logged logged;
+  sonore::host::setPluginLog(
+      [](void* context, const char* id, sonore::host::PluginLogLevel level, const char* message) {
+        auto* l = static_cast<Logged*>(context);
+        ++l->messages;
+        l->plugin = id;
+        l->level = level;
+        l->text = message;
+      },
+      &logged);
+  const uint8_t state = 1;
+  for (const bool running : {true, false}) {
+    auto plugin = sonore::host::loadPlugin(*d);
+    if (!plugin) {
+      check(false, "the plugin that grows loads");
+      return;
+    }
+    const char* when = running ? "while it runs" : "before it is prepared";
+    std::vector<float> l(64), r(64), side(64, 0.125f);
+    float* ch[2] = {l.data(), r.data()};
+    float* fed[1] = {side.data()};
+    const auto block = [&] {
+      std::fill(l.begin(), l.end(), 0.25f);
+      std::fill(r.begin(), r.end(), -0.5f);
+      sonore::AudioBlock<float> io(ch, 2, 64);
+      plugin->process(io, nullptr);
+    };
+    if (running) {
+      plugin->prepare(48000.0, 64, 2);
+      block();
+    }
+    plugin->takeRestartRequest();
+    plugin->loadState(&state, 1);
+    if (running) {
+      std::snprintf(line, sizeof(line), "loaded %s, it keeps what it was prepared with (%zu buses, %d "
+                    "parameters), and asks for a restart", when, plugin->buses(true).size(),
+                    plugin->numParameters());
+      block();
+      check(plugin->takeRestartRequest() && plugin->buses(true).size() == 1 && plugin->numParameters() == 3 &&
+                plugin->parameterValue(0) == 0.0, line);
+    }
+    plugin->release(); // from here on buses() are the new ones, to ask for
+    plugin->setBusActive(true, 1, true);
+    const bool ready = plugin->prepare(48000.0, 64, 2);
+    const auto buses = plugin->buses(true);
+    std::snprintf(line, sizeof(line), "loaded %s, it is prepared with its sidechain, its aux output, its "
+                  "notes and its new parameter (%zu buses, %d parameters)", when, buses.size(),
+                  plugin->numParameters());
+    check(ready && buses.size() == 2 && buses[1].name == "Sidechain" && buses[1].channels == 1 &&
+              plugin->buses(false).size() == 2 && plugin->acceptsMidi() && plugin->numParameters() == 4,
+          line);
+    const bool set = plugin->numParameters() == 4 && plugin->setParameterValue(3, 0.75);
+    plugin->feedBus(1, sonore::AudioBlock<float>(fed, 1, 64));
+    block();
+    std::snprintf(line, sizeof(line), "...given all of it (%g mismatched blocks), the sidechain heard "
+                  "(%.3f)", plugin->parameterValue(0), l[0]);
+    check(plugin->parameterValue(0) == 0.0 && same(l[0], 0.625f) && same(r[63], -0.875f), line);
+    std::snprintf(line, sizeof(line), "...and what is set of the new parameter arrives (%.2f)",
+                  set ? plugin->parameterValue(3) : -1.0);
+    check(set && plugin->parameterValue(3) == 0.75, line);
+    check(!plugin->takeRestartRequest(), "...with no second restart asked for");
+  }
+  std::snprintf(line, sizeof(line), "what it logged is the application's to show (%d from \"%s\": \"%s\")",
+                logged.messages, logged.plugin.c_str(), logged.text.c_str());
+  check(logged.messages == 2 && logged.plugin == d->id && logged.text == "the sidechain is there now" &&
+            logged.level == sonore::host::PluginLogLevel::kWarning, line);
+  sonore::host::setPluginLog(nullptr);
+  auto plugin = sonore::host::loadPlugin(*d);
+  check(plugin && plugin->loadState(&state, 1) && logged.messages == 2, "...until it says it shows none");
+}
+
+/** The caller's width, asked of a plugin that has more than one: nothing was,
+ *  and a 5.1 plugin ran in stereo for a 5.1 caller. */
+static void testWidths(const std::vector<sonore::host::PluginDescription>& found) {
+  char line[240];
+  for (const char* id : {"com.sonorie.test.bus.asks", "com.sonorie.test.bus.menu"}) {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == id) d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    check(plugin != nullptr, id);
+    if (!plugin) continue;
+    // Four channels it has no layout for: it stays as it is.
+    const struct { uint32_t caller, plugin; } steps[] = {{2, 2}, {6, 6}, {4, 6}, {1, 1}, {4, 1}, {2, 2}};
+    for (const auto& step : steps) {
+      const bool ready = plugin->prepare(48000.0, 64, step.caller);
+      std::vector<std::vector<float>> buffers(step.caller);
+      std::vector<float*> ptrs;
+      for (uint32_t c = 0; c < step.caller; ++c) {
+        buffers[c].assign(64, 0.125f * (float) (c + 1));
+        ptrs.push_back(buffers[c].data());
+      }
+      sonore::AudioBlock<float> io(ptrs.data(), (int) step.caller, 64);
+      plugin->process(io, nullptr);
+      const auto ins = plugin->buses(true), outs = plugin->buses(false);
+      bool own = true; // each channel the plugin has comes back as itself, doubled
+      for (uint32_t c = 0; c < (std::min)(step.caller, step.plugin); ++c)
+        own = own && same(buffers[c][63], 0.25f * (float) (c + 1));
+      std::snprintf(line, sizeof(line), "...prepared for %u channels, it has %u (%zu bus, %g mismatched blocks)",
+                    step.caller, ins.empty() ? 0u : (unsigned) ins[0].channels, ins.size(), plugin->parameterValue(0));
+      check(ready && ins.size() == 1 && outs.size() == 1 && ins[0].channels == step.plugin &&
+                outs[0].channels == step.plugin && own && plugin->parameterValue(0) == 0.0, line);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -99,9 +224,22 @@ int main(int argc, char** argv) {
   }
   std::printf("── CLAP audio ports, as declared: %s ──\n", argv[1]);
   const auto found = sonore::host::describeFile(argv[1]);
-  check(found.size() == 4, "all four fixture plugins are described");
+  check(found.size() == 8, "all eight fixture plugins are described");
 
   char line[240];
+  testWidths(found);
+  {
+    // Left, right, centre, subwoofer and the two surrounds, each to come back
+    // from the loudspeaker it was sent to.
+    const Result r = run(found, "com.sonorie.test.bus.film", {0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f});
+    const float want[6] = {0.01f, 0.04f, 0.09f, 0.16f, 0.5f, 0.66f};
+    bool right = r.violations == 0 && r.first.size() == 6;
+    for (size_t c = 0; right && c < 6; ++c) right = same(r.first[c], want[c]);
+    check(right, "a 5.1 plugin with a cinema's channel order hears each loudspeaker as the one it is");
+    const Result two = run(found, "com.sonorie.test.bus.film", {0.01f, 0.02f});
+    check(two.violations == 0 && two.first.size() == 2 && same(two.first[0], 0.01f) && same(two.first[1], 0.04f),
+          "...a stereo caller's two in its left and its right, not its centre");
+  }
   {
     const Result r = run(found, "com.sonorie.test.bus.sidechain", {0.25f, -0.5f});
     std::snprintf(line, sizeof(line), "a sidechain plugin gets both its input ports and both its "
@@ -140,6 +278,12 @@ int main(int argc, char** argv) {
     check(r.resets == 1, line);
   }
   {
+    const Result r = run(found, "com.sonorie.test.bus.stereo", {0.75f, -0.5f});
+    std::snprintf(line, sizeof(line), "a block the plugin says it failed is silence, not what it left (%.3f, %.3f)",
+                  r.first.size() > 0 ? r.first[0] : -9.0f, r.first.size() > 1 ? r.first[1] : -9.0f);
+    check(r.first.size() == 2 && r.first[0] == 0.0f && r.first[1] == 0.0f, line);
+  }
+  {
     const Result r = run(found, "com.sonorie.test.bus.reluctant", {0.25f, -0.5f});
     const auto at = [&r](size_t i) { return i < r.blockFirst.size() ? r.blockFirst[i] : -9.0f; };
     std::snprintf(line, sizeof(line), "a plugin that refuses to start twice: two blocks left as "
@@ -148,6 +292,8 @@ int main(int argc, char** argv) {
               same(at(2), 0.5f) && same(at(3), 0.5f),
           line);
   }
+
+  testGrows(found);
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE HOST BUS PASSED\n");

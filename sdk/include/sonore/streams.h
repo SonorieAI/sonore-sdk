@@ -36,6 +36,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -324,6 +325,23 @@ public:
     size_ = copy_.size();
   }
 
+  /** A second reader at the same position, over bytes of its own when this
+   *  one owns them and over the same block when it does not. */
+  // Written out: the one the compiler makes copied the pointer too, into the
+  // vector of the stream it was copied from.
+  MemoryInputStream(const MemoryInputStream& other)
+      : InputStream(other), copy_(other.copy_), data_(other.copy_.empty() ? other.data_ : copy_.data()),
+        size_(other.size_), position_(other.position_) {}
+  /** The same, in place of what this one read. */
+  MemoryInputStream& operator=(const MemoryInputStream& other) {
+    if (this == &other) return *this;
+    copy_ = other.copy_;
+    data_ = copy_.empty() ? other.data_ : copy_.data();
+    size_ = other.size_;
+    position_ = other.position_;
+    return *this;
+  }
+
   /** The bytes being read: the stream's own copy, or the caller's block. */
   const void* getData() const noexcept { return data_; }
   /** Their size in bytes; 0 when the stream was made over a null pointer. */
@@ -358,7 +376,7 @@ public:
   }
 
 private:
-  std::vector<uint8_t> copy_;
+  std::vector<uint8_t> copy_; // empty over someone else's bytes
   const uint8_t* data_ = nullptr;
   size_t size_ = 0;
   size_t position_ = 0;
@@ -570,7 +588,10 @@ public:
     if (!source_) return false;
     if (pos < 0) pos = 0;
     if (length_ >= 0 && pos > length_) pos = length_;
-    return source_->setPosition(start_ + pos);
+    // A size out of a damaged file: added to the start it wrapped negative,
+    // which a source takes as its beginning.
+    const int64_t most = (std::numeric_limits<int64_t>::max)() - start_;
+    return source_->setPosition(start_ + (pos < most ? pos : most));
   }
   bool isExhausted() override {
     if (!source_) return true;

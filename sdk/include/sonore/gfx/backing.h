@@ -51,6 +51,7 @@
 // else.
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include "bitmap.h"
@@ -60,6 +61,22 @@
 
 namespace sonore {
 namespace gfx {
+
+/**
+ * What one open window delivers input through, and whether it is still open.
+ *
+ * Everything a window is told ends in the plugin's code, and that code may close
+ * the window: a Close button, a key, a menu choice that rebuilds the editor. The
+ * router is then in the middle of the very call that did it. So a peer holds
+ * this while it delivers something, which keeps the router until the call is
+ * back, and looks at `open` before touching anything of its own -- the peer may
+ * have been destroyed with the window.
+ */
+struct WindowSession {
+  explicit WindowSession(Component& root) : router(root) {}
+  MouseRouter router;
+  bool open = true;
+};
 
 /**
  * A window peer's backing store: the device-pixel bitmap, the scale, and the
@@ -240,18 +257,21 @@ public:
     if (!content_ || bitmap_.isEmpty()) return changed_;
 
     if (fullRepaintNeeded_) {
+      // Forgotten before anything paints, not after: a component that asks
+      // for its next frame while it draws this one means the next one.
+      fullRepaintNeeded_ = false;
+      content_->clearDamage();
       Graphics g(bitmap_);
       g.fillAll(ground_);
       g.addTransform(Transform::scaling(scale_, scale_));
       content_->paintTree(g);
-      fullRepaintNeeded_ = false;
-      content_->clearDamage();
       changed_.push_back(bitmap_.bounds());
       return changed_;
     }
 
     const RectangleList damage = content_->damage();
     if (damage.isEmpty()) return changed_;
+    content_->clearDamage(); // before, as above
 
     {
       Graphics g(bitmap_);
@@ -287,8 +307,6 @@ public:
         content_->paintTree(g, one);
       }
     }
-    content_->clearDamage();
-
     for (const Rect& r : damage.rects()) {
       const PixelRect device = deviceRectFor(r);
       if (!device.isEmpty()) changed_.push_back(device);

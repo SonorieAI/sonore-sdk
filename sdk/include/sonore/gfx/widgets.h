@@ -83,8 +83,15 @@ public:
    */
   std::function<void(const MouseEvent&)> onContextMenu;
 
+  /** The host's menu for the parameter this shows, set by the attachments:
+   *  what a right click opens when onContextMenu is empty. Null for none. */
+  void setHostMenu(std::function<void(const MouseEvent&)> menu) { hostMenu_ = std::move(menu); }
+
   void contextMenu(const MouseEvent& e) override {
-    if (isEnabled() && onContextMenu) onContextMenu(e);
+    if (!isEnabled()) return;
+    // A copy: what a menu's choice does may rebuild the editor, this included.
+    const std::function<void(const MouseEvent&)> menu = onContextMenu ? onContextMenu : hostMenu_;
+    if (menu) menu(e);
   }
 
   /** ShowMenu, for every control: the same menu a right click asks for, as
@@ -92,7 +99,8 @@ public:
    *  menu at the event's position puts it over the control a reader is on.
    *  Offered only when somebody supplied the menu (see baseInfo). */
   bool performAccessibleAction(AccessibleAction action) override {
-    if (action != AccessibleAction::ShowMenu || !isEnabled() || !onContextMenu) return false;
+    if (action != AccessibleAction::ShowMenu || !isEnabled() || !(onContextMenu || hostMenu_))
+      return false;
     MouseEvent e;
     e.position = {localBounds().w * 0.5f, localBounds().h * 0.5f};
     e.rootPosition = localToRoot(e.position);
@@ -150,6 +158,18 @@ public:
   /** True unless setEnabled(false). */
   bool isEnabled() const { return enabled_; }
 
+  /** A small dot in the control's top right corner, for what a host says of the
+   *  parameter: see ParamIndication. A transparent colour, the default, draws
+   *  none. Drawn by the controls that draw a focus ring. */
+  void setMark(Colour colour) {
+    if (mark_ == colour) return;
+    mark_ = colour;
+    repaint();
+  }
+  /** The colour setMark() set. */
+  Colour mark() const { return mark_; }
+  bool takesKeyboardFocus() const override { return enabled_ && wantsKeyboardFocus(); }
+
 protected:
   /**
    * The parts of an accessible description every control answers the same way.
@@ -164,16 +184,22 @@ protected:
     info.role = role;
     info.name = accessibleName();
     info.description = accessibleDescription();
-    info.focusable = wantsKeyboardFocus();
+    info.focusable = takesKeyboardFocus();
     info.focused = hasKeyboardFocus();
     info.enabled = isEnabled();
-    if (isEnabled() && onContextMenu) info.actions |= accessibleActionBit(AccessibleAction::ShowMenu);
+    if (isEnabled() && (onContextMenu || hostMenu_))
+      info.actions |= accessibleActionBit(AccessibleAction::ShowMenu);
     return info;
   }
 
-  /** Draw the focus ring if this widget has the keyboard. Called at the END of
-   *  a control's paint, so it lands on top of whatever the control drew. */
+  /** Draw the focus ring if this widget has the keyboard, and its mark if it
+   *  has one. Called at the END of a control's paint, so they land on top of
+   *  whatever the control drew. */
   void paintFocusRing(Graphics& g) const {
+    if (mark_.a != 0) {
+      g.setColour(mark_);
+      g.fillEllipse({localBounds().w - 8.0f, 2.0f, 6.0f, 6.0f});
+    }
     if (hasKeyboardFocus()) lookAndFeel().drawFocusRing(g, localBounds());
   }
 
@@ -204,6 +230,8 @@ protected:
 private:
   LookAndFeel* laf_ = nullptr;
   Font font_;
+  std::function<void(const MouseEvent&)> hostMenu_;
+  Colour mark_{0, 0, 0, 0};
   bool enabled_ = true;
   WheelMode wheelMode_ = WheelMode::DeferToScroll;
 };
@@ -293,7 +321,8 @@ public:
    *  is: echoing that back as a change would be a loop, and in a DAW a very
    *  fast one. */
   void setValue(float normalised, bool notify = true) {
-    const float v = normalised < 0.0f ? 0.0f : (normalised > 1.0f ? 1.0f : normalised);
+    // Or not a number at all, which is what a damaged session can hold.
+    const float v = !(normalised > 0.0f) ? 0.0f : (normalised > 1.0f ? 1.0f : normalised);
     if (v == value_) return;
     value_ = v;
     repaint();
@@ -315,6 +344,15 @@ public:
    *  when a set leaves the value where it was. The handler may delete the
    *  slider. */
   std::function<void(float)> onValueChange;
+  /**
+   * For a parameter with steps: the one after `value`, or before it, 0..1.
+   *
+   * What a key or a notch of the wheel moves by has to reach it. A hundredth of
+   * the way to the next of five positions snaps back to where it was, and the
+   * key does nothing however often it is pressed.
+   */
+  std::function<float(float value, bool up)> nextStep;
+
   /** Opens a gesture: when a drag begins, and before each one-step edit (a key,
    *  a wheel notch, a double click, a reader's set). Where an attachment begins
    *  the host's edit. */
@@ -428,6 +466,7 @@ public:
     else if (key.is(KeyPress::End)) target = 1.0f;
     else return false;
 
+    target = reachingStep(target);
     target = target < 0.0f ? 0.0f : (target > 1.0f ? 1.0f : target);
     // Bracketed even when the value does not move -- at the end of the range an
     // unbracketed set would be the only path here that is not an edit, and a
@@ -441,24 +480,26 @@ public:
     // A double click returns to the default, and must NOT also start a drag:
     // a gesture bracket opened here and closed by the following release would
     // record an edit the user did not make.
+    if (dragging_) mouseUp(e); // taken out of the window in the middle of the last one
     if (e.clickCount >= 2) {
       edit(defaultValue_);
       return;
     }
     dragging_ = true;
-    valueAtDown_ = value_;
+    dragValue_ = value_;
+    dragAt_ = e.position;
     // Repainted first: the handlers below may delete this slider (see edit).
     repaint();
     detail::DeletionWatch alive(this);
     if (onDragStart) onDragStart();
-    if (alive.deleted) return;
+    // Deleted, or that was the end of the drag.
+    if (alive.deleted || !dragging_) return;
     // A linear slider JUMPS to where it was clicked, because the track shows
     // an absolute position and clicking a place you can see should go there.
     // A rotary does not: there is no position under the pointer to mean.
     if (style_ != Style::Rotary) {
       const float jumped = valueFromPosition(e.position);
-      valueAtDown_ = jumped < 0.0f ? 0.0f : (jumped > 1.0f ? 1.0f : jumped);
-      dragOrigin_ = e.position;
+      dragValue_ = jumped < 0.0f ? 0.0f : (jumped > 1.0f ? 1.0f : jumped);
       setValue(jumped);
     }
   }
@@ -467,26 +508,32 @@ public:
     if (!isEnabled() || !dragging_) return;
     // Shift is FINE mode. A quarter speed keeps a 200-pixel drag usable for
     // the last few percent of a filter cutoff.
+    //
+    // From where the pointer was at the last event, not from where it went
+    // down: Shift is pressed when the drag is nearly there, and what has been
+    // dragged already was not dragged at a quarter of the speed.
     const float speed = e.shiftDown ? 0.25f : 1.0f;
+    const float dy = -(e.position.y - dragAt_.y);
+    const float dx = e.position.x - dragAt_.x;
+    dragAt_ = e.position;
     if (style_ == Style::Rotary) {
       // Up is positive, and so is right. Summing both axes for Both means a
       // diagonal drag works, which is the gesture people actually make.
-      const float dy = -(e.position.y - e.downPosition.y);
-      const float dx = e.position.x - e.downPosition.x;
       float travel = 0.0f;
       switch (rotaryDrag_) {
         case RotaryDrag::Vertical: travel = dy; break;
         case RotaryDrag::Horizontal: travel = dx; break;
         case RotaryDrag::Both: travel = dx + dy; break;
       }
-      setValue(valueAtDown_ + (travel / sensitivity_) * speed);
+      dragValue_ += (double) (travel / sensitivity_ * speed);
+      setValue((float) dragValue_);
     } else if (e.shiftDown) {
-      const float dx = isHorizontal() ? e.position.x - dragOrigin_.x
-                                      : -(e.position.y - dragOrigin_.y);
       const float span = isHorizontal() ? localBounds().w : localBounds().h;
-      setValue(valueAtDown_ + (dx / (span > 1.0f ? span : 1.0f)) * speed);
+      dragValue_ += (double) ((isHorizontal() ? dx : dy) / (span > 1.0f ? span : 1.0f) * speed);
+      setValue((float) dragValue_);
     } else {
-      setValue(valueFromPosition(e.position));
+      dragValue_ = valueFromPosition(e.position);
+      setValue((float) dragValue_);
     }
   }
 
@@ -509,7 +556,7 @@ public:
     // scroll out from under the hand adjusting the control.
     if (!wheelBelongsHere(dragging_)) return false;
     const float step = (e.shiftDown ? 0.01f : 0.05f) * (delta > 0.0f ? 1.0f : -1.0f);
-    edit(value_ + step);
+    edit(reachingStep(value_ + step));
     return true;
   }
 
@@ -517,6 +564,8 @@ private:
   /**
    * One complete edit: onDragStart, the value, onDragEnd -- what a key, a
    * wheel notch, a double click and a reader setting the value each make.
+   * Unless a drag is under way, which this is then part of: a bracket inside
+   * a bracket tells the host the drag is over while it is not.
    *
    * All three handlers are the owner's code, and onValueChange may delete
    * this slider: an editor that lays itself out again around the value just
@@ -526,11 +575,21 @@ private:
    */
   void edit(float target) {
     detail::DeletionWatch alive(this);
-    if (onDragStart) onDragStart();
+    const bool own = !dragging_;
+    if (own && onDragStart) onDragStart();
     if (alive.deleted) return;
     setValue(target);
     if (alive.deleted) return;
-    if (onDragEnd) onDragEnd();
+    dragValue_ = value_; // and a drag goes on from here
+    if (own && onDragEnd) onDragEnd();
+  }
+
+  /** `target`, or the next step on the way to it if that is further. */
+  float reachingStep(float target) const {
+    if (!nextStep || target == value_) return target;
+    const bool up = target > value_;
+    const float step = nextStep(value_, up);
+    return up ? (std::max)(target, step) : (std::min)(target, step);
   }
 
   float valueFromPosition(Point p) const {
@@ -575,10 +634,13 @@ private:
   RotaryDrag rotaryDrag_ = RotaryDrag::Vertical;
   // The last cursor followDragCursor or the constructor gave this slider.
   MouseCursor ownCursor_ = MouseCursor::DragVertical;
-  float value_ = 0.0f, defaultValue_ = 0.0f, valueAtDown_ = 0.0f;
+  float value_ = 0.0f, defaultValue_ = 0.0f;
   std::string valueText_;
   float sensitivity_ = 200.0f;
-  Point dragOrigin_;
+  Point dragAt_; // where the pointer was last
+  /** What the drag has come to, which goes past either end: coming back from
+   *  there starts to count where it left. */
+  double dragValue_ = 0.0;
   bool dragging_ = false;
 };
 
@@ -620,7 +682,9 @@ public:
   }
 
   /** A press: a click released INSIDE the button, Space, Return or a reader's
-   *  Press -- after onToggle, for a toggle. The handler may delete the button. */
+   *  Press -- after onToggle, for a toggle. The handler may delete the button,
+   *  or give it another onClick, as the last thing it does: it is stored in
+   *  the button, and what it captured goes with it. */
   std::function<void()> onClick;
   /** A toggle's new state, when a press or setToggled with `notify` flips it. */
   std::function<void(bool)> onToggle;
@@ -692,10 +756,10 @@ public:
   }
 
   void mouseUp(const MouseEvent& e) override {
-    if (!isEnabled()) return;
     const bool wasPressed = pressed_;
     pressed_ = false;
     repaint();
+    if (!isEnabled()) return; // turned off while it was down; it still comes up
     // Only when the release happened INSIDE. Releasing outside is a cancel,
     // and a button that fired anyway would leave a user no way to back out.
     if (!wasPressed || !localBounds().contains(e.position)) return;
@@ -923,9 +987,9 @@ public:
   }
 
   void mouseUp(const MouseEvent& e) override {
-    if (!isEnabled()) return;
     pressed_ = false;
     repaint();
+    if (!isEnabled()) return;
     if (!localBounds().contains(e.position) || items_.empty()) return;
     if (onOpenMenu) {
       onOpenMenu(*this);

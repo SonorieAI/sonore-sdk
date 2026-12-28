@@ -199,8 +199,13 @@ public:
    *  voice loops it stays below loopEnd. */
   double position() const { return position_; }
 
-  /** Extra pitch offset in semitones, for per-note expression or vibrato. */
+  /** Extra pitch offset in semitones, for per-note expression or vibrato.
+   *  One that is not a finite number is no setting, and the last one
+   *  stands: NaN, or minus infinity, stopped the voice where it was, and a
+   *  sample that does not loop held its frame as a constant level for as
+   *  long as the key was down, never reaching its end. */
   void setPitchOffset(float semitones) {
+    if (!std::isfinite(semitones)) return;
     pitchOffset_ = semitones;
     updateRate();
   }

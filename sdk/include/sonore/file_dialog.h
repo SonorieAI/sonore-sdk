@@ -16,12 +16,14 @@
 // the same way every DAW expects. Never from the audio thread and never from
 // a timer that the host is also waiting on.
 //
-// WHAT IS VERIFIED: the Windows path is exercised on this machine. The Cocoa
-// and GTK paths are written against their documented APIs and have never been
-// run, for the same reason the AU wrapper has not: there is no macOS or
-// Linux desktop in this loop. The parts that decide anything (filters,
-// extensions, defaults) are shared across all three and are tested; what is
-// unverified is the platform call at the end of each.
+// ON LINUX the dialog is GTK 3's, loaded when it is first asked for. Where that
+// cannot be -- the host runs on another GTK, as Ardour does, or there is none --
+// zenity or kdialog is run instead, whichever is installed.
+//
+// WHAT IS VERIFIED: the Windows path is run by hand. On Linux a real GTK dialog
+// is opened on a virtual display and asked what its filters let through, and
+// scripts stand in for the two programs. The Cocoa panel is compiled only.
+// What decides anything (filters, extensions, defaults) is shared and tested.
 #pragma once
 
 #include <string>
@@ -64,6 +66,12 @@
 #elif defined(__linux__)
 #include <dlfcn.h>
 #include <sys/stat.h>
+#endif
+#include "gtk_start.h"
+#include "path_io.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <cstdlib>
+#include "dialog_program.h"
 #endif
 
 namespace sonore {
@@ -113,6 +121,22 @@ inline std::vector<std::string> filterExtensions(const std::string& patterns) {
 }
 
 /**
+ * What may be chosen in a panel that has one list and no menu to pick a
+ * filter in, as the Mac's: every filter's extensions, or none -- which is
+ * every file -- as soon as one of the filters means every file. "WAV" beside
+ * "All files" let nothing but WAVs be chosen there.
+ */
+inline std::vector<std::string> selectableExtensions(const std::vector<FileFilter>& filters) {
+  std::vector<std::string> out;
+  for (const FileFilter& filter : filters) {
+    const std::vector<std::string> extensions = filterExtensions(filter.patterns);
+    if (extensions.empty()) return {};
+    out.insert(out.end(), extensions.begin(), extensions.end());
+  }
+  return out;
+}
+
+/**
  * Give a filename the extension it should have, if it has none.
  *
  * A save dialog returns exactly what the user typed. Somebody who types
@@ -123,20 +147,26 @@ inline std::vector<std::string> filterExtensions(const std::string& patterns) {
  * A name that ALREADY ends in one of the accepted extensions is left alone,
  * including when it is not the first one -- saving "kick.aiff" through a
  * dialog whose first filter is .wav must not produce "kick.aiff.wav".
+ *
+ * What follows a dot is an extension if it has a letter in it and no space:
+ * "My Song v1.2", "take 2026.12.26" and "Mr. Smith" have none.
  */
 inline std::string ensureExtension(const std::string& path,
                                    const std::vector<std::string>& extensions) {
   if (path.empty() || extensions.empty()) return path;
   const size_t slash = path.find_last_of("/\\");
   const size_t dot = path.find_last_of('.');
-  const bool hasExtension = dot != std::string::npos &&
-                            (slash == std::string::npos || dot > slash + 1);
-  if (hasExtension) {
-    std::string have = path.substr(dot + 1);
-    for (char& c : have)
-      if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
-    for (const std::string& e : extensions)
-      if (have == e) return path;
+  std::string have;
+  if (dot != std::string::npos && (slash == std::string::npos ? dot > 0 : dot > slash + 1))
+    have = path.substr(dot + 1);
+  bool letter = false;
+  for (char& c : have) {
+    if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+    letter = letter || (c >= 'a' && c <= 'z') || (unsigned char) c >= 0x80;
+  }
+  for (const std::string& e : extensions)
+    if (!have.empty() && have == e) return path;
+  if (letter && have.find(' ') == std::string::npos) {
     // An extension that is not one of ours is still an extension the user
     // typed on purpose. Appending would give them "kick.aif.wav"; replacing
     // would throw away what they asked for. Left exactly as typed.
@@ -170,6 +200,31 @@ inline std::vector<std::string> filterPatterns(const std::string& patterns) {
     }
     if (!p.empty()) out.push_back(p);
     start = end + 1;
+  }
+  return out;
+}
+
+/** A pattern as GTK has to be given it to mean what it means elsewhere. GTK
+ *  tells "KICK.WAV" from "*.wav", so a folder of files from Windows or a
+ *  recorder looked empty; and to it "*.*" is only the names with a dot in
+ *  them, which made "All files" hide the rest. Letters become "[wW]"; a set
+ *  the caller wrote is left as it is. */
+inline std::string anyCasePattern(const std::string& pattern) {
+  if (pattern == "*.*") return "*";
+  std::string out;
+  bool inSet = false;
+  for (char c : pattern) {
+    const bool lower = c >= 'a' && c <= 'z', upper = c >= 'A' && c <= 'Z';
+    if (!inSet && (lower || upper)) {
+      out += '[';
+      out += lower ? c : (char) (c - 'A' + 'a');
+      out += lower ? (char) (c - 'a' + 'A') : c;
+      out += ']';
+      continue;
+    }
+    if (c == '[') inSet = true;
+    if (c == ']') inSet = false;
+    out += c;
   }
   return out;
 }
@@ -330,6 +385,104 @@ namespace detail {
 
 enum class Mode { Open, Save, Folder };
 
+/** The arguments that make zenity ask. */
+inline std::vector<std::string> zenityArguments(Mode mode, const std::string& title,
+                                                const std::vector<FileFilter>& filters,
+                                                const std::string& startingPath,
+                                                const std::string& suggestedName) {
+  std::vector<std::string> args{"zenity", "--file-selection"};
+  args.push_back("--title=" + (title.empty() ? std::string("Choose a file") : title));
+  // Version 3 replaces a file unasked without this; 4 always asks, and says
+  // on stderr that it ignored it.
+  if (mode == Mode::Save) {
+    args.push_back("--save");
+    args.push_back("--confirm-overwrite");
+  }
+  if (mode == Mode::Folder) args.push_back("--directory");
+  // A folder is one by the slash at its end.
+  std::string start = startingPath;
+  if (!start.empty() && start.back() != '/') start += '/';
+  if (mode == Mode::Save) start += suggestedName;
+  if (!start.empty()) args.push_back("--filename=" + start);
+  if (mode != Mode::Folder)
+    for (const FileFilter& f : filters) {
+      // "Name | *.a *.b": split at the first bar, then at every space.
+      std::string label = f.label.empty() ? f.patterns : f.label;
+      for (char& c : label)
+        if (c == '|') c = '/';
+      std::string line = "--file-filter=" + label + " |";
+      const std::vector<std::string> patterns = filterPatterns(f.patterns);
+      for (std::string p : patterns) {
+        for (char& c : p)
+          if (c == ' ') c = '?';
+        line += " " + anyCasePattern(p);
+      }
+      if (patterns.empty()) line += " *";
+      args.push_back(line);
+    }
+  return args;
+}
+
+/** The same for kdialog. Its dialog ignores case by itself, and asks before
+ *  replacing a file. */
+inline std::vector<std::string> kdialogArguments(Mode mode, const std::string& title,
+                                                 const std::vector<FileFilter>& filters,
+                                                 const std::string& startingPath,
+                                                 const std::string& suggestedName) {
+  std::vector<std::string> args{"kdialog", "--title",
+                                title.empty() ? std::string("Choose a file") : title};
+  args.push_back(mode == Mode::Folder ? "--getexistingdirectory"
+                                      : (mode == Mode::Save ? "--getsavefilename" : "--getopenfilename"));
+  // The filter is the second argument, so there has to be a first.
+  const char* home = std::getenv("HOME");
+  std::string start = !startingPath.empty() ? startingPath : std::string(home && *home ? home : "/");
+  if (start.back() != '/') start += '/';
+  if (mode == Mode::Save) start += suggestedName;
+  args.push_back(start);
+  std::string lines;
+  if (mode != Mode::Folder)
+    for (const FileFilter& f : filters) {
+      if (!lines.empty()) lines += "\n";
+      lines += (f.label.empty() ? f.patterns : f.label) + " (";
+      const std::vector<std::string> patterns = filterPatterns(f.patterns);
+      for (size_t i = 0; i < patterns.size(); ++i)
+        lines += (i ? " " : "") + (patterns[i] == "*.*" ? std::string("*") : patterns[i]);
+      lines += patterns.empty() ? "*)" : ")";
+    }
+  if (!lines.empty()) args.push_back(lines);
+  return args;
+}
+
+/**
+ * The desktop's own program, for a process GTK 3 cannot be started in. It is
+ * nothing to do with the host's toolkit. Before this, a "Load" button in a
+ * host on GTK 2 or 4 did nothing at all.
+ */
+inline std::string runDialogProgram(Mode mode, const std::string& title,
+                                    const std::vector<FileFilter>& filters,
+                                    const std::string& startingPath,
+                                    const std::string& suggestedName) {
+#if defined(__ANDROID__)
+  (void) mode; (void) title; (void) filters; (void) startingPath; (void) suggestedName;
+  return std::string();
+#else
+  const std::string zenity = dialogprogram::findOnPath("zenity");
+  const std::string kdialog = zenity.empty() ? dialogprogram::findOnPath("kdialog") : std::string();
+  if (zenity.empty() && kdialog.empty()) return std::string();
+  std::vector<std::string> args =
+      zenity.empty() ? kdialogArguments(mode, title, filters, startingPath, suggestedName)
+                     : zenityArguments(mode, title, filters, startingPath, suggestedName);
+  args[0] = zenity.empty() ? kdialog : zenity;
+  std::string path;
+  // Cancelled is 1. A host that ignores SIGCHLD leaves no status to read (-1);
+  // what was printed is then the answer, and a cancelled dialog prints nothing.
+  const int status = dialogprogram::runProcess<dialogprogram::NoSession>(args, nullptr, &path);
+  if (status != 0 && status != -1) return std::string();
+  if (!path.empty() && path.back() == '\n') path.pop_back();
+  return path;
+#endif
+}
+
 /**
  * GTK, loaded at run time exactly as the webview backend loads it.
  *
@@ -341,8 +494,12 @@ inline std::string runDialog(Mode mode, const std::string& title,
                              const std::vector<FileFilter>& filters,
                              const std::string& startingPath,
                              const std::string& suggestedName, void* /*parentWindow*/) {
+  const auto otherwise = [&] {
+    return runDialogProgram(mode, title, filters, startingPath, suggestedName);
+  };
+  if (gtk::anotherGtkIsLoaded()) return otherwise();
   void* gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_GLOBAL);
-  if (!gtk) return std::string();
+  if (!gtk) return otherwise();
   auto sym = [gtk](const char* name) { return dlsym(gtk, name); };
 
   using NewFn = void* (*) (const char*, void*, int, const char*, int, ...);
@@ -372,19 +529,23 @@ inline std::string runDialog(Mode mode, const std::string& title,
   auto filterPattern = (FilterPatternFn) sym("gtk_file_filter_add_pattern");
   auto pending = (PendingFn) sym("gtk_events_pending");
   auto iterate = (IterateFn) sym("gtk_main_iteration_do");
-  if (!dialogNew || !run || !destroy || !filename) return std::string();
+  if (!dialogNew || !run || !destroy || !filename) return otherwise();
+  // Only a web page's editor had started GTK by now. From one of our own this was
+  // the first anybody heard of it, and making a window before that is a crash.
+  if (!sonore::gtk::start(gtk, false)) return otherwise();
 
   // GTK_FILE_CHOOSER_ACTION_{OPEN,SAVE,SELECT_FOLDER} = 0, 1, 2.
   const int action = mode == Mode::Open ? 0 : (mode == Mode::Save ? 1 : 2);
   const char* accept = mode == Mode::Save ? "_Save" : "_Open";
   // GTK_RESPONSE_ACCEPT = -3, GTK_RESPONSE_CANCEL = -6.
-  void* dialog = dialogNew(title.empty() ? "Choose a file" : title.c_str(), nullptr, action,
+  const std::string shownTitle = pathio::wellFormedUtf8(title.empty() ? "Choose a file" : title);
+  void* dialog = dialogNew(shownTitle.c_str(), nullptr, action,
                            "_Cancel", -6, accept, -3, (void*) nullptr);
   if (!dialog) return std::string();
 
   if (!startingPath.empty() && setFolder) setFolder(dialog, startingPath.c_str());
   if (!suggestedName.empty() && setName && mode == Mode::Save)
-    setName(dialog, suggestedName.c_str());
+    setName(dialog, pathio::wellFormedUtf8(suggestedName).c_str());
   // GTK asks before replacing a file only when told to. It was not: a save
   // dialog here overwrote whatever the user clicked on.
   if (mode == Mode::Save)
@@ -394,11 +555,11 @@ inline std::string runDialog(Mode mode, const std::string& title,
     for (const FileFilter& f : filters) {
       void* filter = filterNew();
       if (!filter) continue;
-      filterName(filter, f.label.c_str());
+      filterName(filter, pathio::wellFormedUtf8(f.label.empty() ? f.patterns : f.label).c_str());
       // A filter with no pattern matches nothing in GTK; empty means every
       // file, as it does on Windows.
       const std::vector<std::string> patterns = filterPatterns(f.patterns);
-      for (const std::string& p : patterns) filterPattern(filter, p.c_str());
+      for (const std::string& p : patterns) filterPattern(filter, anyCasePattern(p).c_str());
       if (patterns.empty()) filterPattern(filter, "*");
       addFilter(dialog, filter);
     }
@@ -449,7 +610,8 @@ inline Ret objcMsg(id target, SEL selector, Args... args) {
 }
 inline id objcCls(const char* name) { return (id) objc_getClass(name); }
 inline id nsStr(const std::string& s) {
-  return objcMsg<id>(objcCls("NSString"), sel_registerName("stringWithUTF8String:"), s.c_str());
+  return objcMsg<id>(objcCls("NSString"), sel_registerName("stringWithUTF8String:"),
+                     pathio::wellFormedUtf8(s).c_str());
 }
 inline std::string fromNsStr(id str) {
   if (!str) return std::string();
@@ -499,14 +661,10 @@ inline std::string runDialog(Mode mode, const std::string& title,
   if (mode != Mode::Folder && !filters.empty()) {
     id types = objcMsg<id>(objcMsg<id>(objcCls("NSMutableArray"), sel_registerName("alloc")),
                            sel_registerName("init"));
-    bool any = false;
-    for (const FileFilter& filter : filters)
-      for (const std::string& ext : filterExtensions(filter.patterns))
-        if (ext != "*") {
-          objcMsg<void>(types, sel_registerName("addObject:"), nsStr(ext));
-          any = true;
-        }
-    if (any) objcMsg<void>(panel, sel_registerName("setAllowedFileTypes:"), types);
+    const std::vector<std::string> endings = selectableExtensions(filters);
+    for (const std::string& ext : endings)
+      objcMsg<void>(types, sel_registerName("addObject:"), nsStr(ext));
+    if (!endings.empty()) objcMsg<void>(panel, sel_registerName("setAllowedFileTypes:"), types);
     objcMsg<void>(types, sel_registerName("release"));
   }
 
@@ -552,7 +710,7 @@ inline bool pathExists(const std::string& path) {
  * there is no way to ask. Those two are deliberately the same answer: a
  * plugin has to handle "no file" either way, and a caller that treated
  * "cannot ask" as an error would show an error box on a machine that simply
- * has no GTK.
+ * has neither GTK nor a dialog program.
  *
  * MAIN THREAD and MODAL (see the file comment). `parentWindow` is the native
  * window to sit over -- an HWND on Windows -- and may be null; the GTK and
@@ -629,10 +787,17 @@ struct FileDialog {
    * if/else-if is three chances to add a fourth mode to two of them.
    */
   static std::string byMode(const std::string& mode, void* parentWindow = nullptr) {
+    if (standIn()) return standIn()(mode);
     if (mode == "save")
       return saveFile("Save", audioFilters(), std::string(), std::string(), parentWindow);
     if (mode == "folder") return chooseFolder("Choose a folder", std::string(), parentWindow);
     return openFile("Open", audioFilters(), std::string(), parentWindow);
+  }
+
+  /** Asked by byMode instead of the user, for a test of what follows a dialog. */
+  static std::string (*&standIn())(const std::string& mode) {
+    static std::string (*ask)(const std::string&) = nullptr;
+    return ask;
   }
 
   /** The filters a plugin that reads audio almost always wants, so every one
@@ -640,7 +805,7 @@ struct FileDialog {
    *  what audiofile.h can actually decode -- offering a format the reader
    *  refuses is worse than not offering it. */
   static std::vector<FileFilter> audioFilters() {
-    return {{"Audio files", "*.wav;*.aiff;*.aif;*.flac;*.mp3;*.ogg"},
+    return {{"Audio files", "*.wav;*.w64;*.aiff;*.aif;*.caf;*.flac;*.mp3;*.ogg"},
             {"WAV", "*.wav"},
             {"All files", "*.*"}};
   }

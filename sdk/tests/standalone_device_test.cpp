@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+// The standalone on a machine whose sound card comes and goes.
+//
+// Run with LD_LIBRARY_PATH at the stand-ins in linux_audio_fakes.cpp, which is
+// what CTest does: a real card cannot be unplugged by a test.
+#define SONORE_BUILD_STANDALONE 1
+#define SONORE_STANDALONE_NO_MAIN 1
+#include <sonore/dsp.h>
+#include <sonore/plugin.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <sys/stat.h>
+
+static std::atomic<int> g_blocks{0}, g_notes{0}, g_letGo{0};
+
+/** What came in, as much later as it says. */
+struct SonoreDsp {
+  static constexpr size_t kAhead = 480;
+  std::vector<float> held[2];
+  size_t at = 0;
+  void prepare(const sonore::ProcessSpec&) {
+    for (auto& h : held) h.assign(kAhead, 0.0f);
+    at = 0;
+  }
+  int latencySamples() const { return (int) kAhead; }
+  void process(sonore::ProcessContext& ctx, const float*) {
+    for (size_t i = 0; i < ctx.main.getNumSamples(); ++i, at = (at + 1) % kAhead)
+      for (size_t c = 0; c < ctx.main.getNumChannels() && c < 2; ++c)
+        std::swap(ctx.main.getChannelPointer(c)[i], held[c][at]);
+    for (const auto m : ctx.midi) {
+      g_notes += m.getMessage().isNoteOn();
+      g_letGo += m.getMessage().isController() && m.getMessage().getControllerNumber() == 123;
+    }
+    ++g_blocks;
+  }
+};
+
+#define SONORE_NUM_PARAMS 1
+static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
+    {"gain", "Gain", "dB", -60.0f, 6.0f, 0.0f, 0},
+};
+static const sonore::PluginDescriptor kDesc = {
+    "com.sonorie.test.device", "Device", "Sonorie", "1.0.0", "Counts its blocks.",
+    "https://sonorie.com", false, kParamTable, SONORE_NUM_PARAMS, nullptr, 0, "utility", nullptr,
+    nullptr, 2, 2,
+};
+
+#include <sonore/clap_wrapper.h>
+#include <sonore/standalone.h>
+
+static int g_checks = 0, g_failures = 0;
+static void check(bool ok, const char* what) {
+  ++g_checks;
+  if (!ok) ++g_failures;
+  std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
+}
+
+static bool plays() {
+  const int from = g_blocks;
+  for (int i = 0; i < 1000 && g_blocks < from + 10; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  return g_blocks >= from + 10;
+}
+
+static void write(const std::string& path, const std::string& text) {
+  if (std::FILE* f = std::fopen(path.c_str(), "w")) {
+    std::fputs(text.c_str(), f);
+    std::fclose(f);
+  }
+}
+
+/** Sound cards, first to last, as the kernel lists them. */
+static void cards(const std::string& folder, const std::vector<std::string>& names) {
+  std::string pcm, list;
+  for (size_t i = 0; i < names.size(); ++i) {
+    const std::string n = std::to_string(i);
+    pcm += "0" + n + "-00: " + names[i] + " : " + names[i] + " : playback 1 : capture 1\n";
+    list += " " + n + " [" + names[i] + "]: USB-Audio - " + names[i] + "\n";
+    ::mkdir((folder + "/card" + n).c_str(), 0755);
+    write(folder + "/card" + n + "/id", names[i] + "\n");
+  }
+  write(folder + "/pcm", pcm);
+  write(folder + "/cards", list);
+}
+
+static std::string marked(const std::vector<std::string>& list, int index) {
+  return index >= 0 && index < (int) list.size() ? list[(size_t) index] : std::string();
+}
+
+int main() {
+  using namespace sonore::standalone;
+  std::printf("-- the standalone and its sound card --\n");
+  // The devices somebody chose here last time are not this test's business.
+  char home[] = "/tmp/sonore_device_XXXXXX";
+  if (!mkdtemp(home)) return 1;
+  setenv("XDG_CONFIG_HOME", home, 1);
+  setenv("HOME", home, 1);
+
+  void* jack = dlopen("libjack.so.0", RTLD_LAZY);
+  void* alsa = dlopen("libasound.so.2", RTLD_LAZY);
+  const auto noServer = jack ? (void (*)(int)) dlsym(jack, "fake_jack_absent") : nullptr;
+  const auto unplug = alsa ? (void (*)(int)) dlsym(alsa, "fake_alsa_unplug") : nullptr;
+  if (!noServer || !unplug) {
+    std::printf("  FAIL the stand-ins were not the libraries that loaded\n");
+    return 1;
+  }
+  noServer(1);
+  unplug(1);
+
+  App app;
+  PlatformAudio audio;
+  check(!startLiveAudio(app, audio, -1), "with nothing plugged in, nothing plays");
+  DeviceHub hub{app, audio};
+  hub.begin(/*asked=*/false, /*input=*/0);
+  int found = 0;
+  for (int poll = 0; poll < 200; ++poll) found += hub.serviceNoOutput();
+  check(found == 0 && !hub.open, "nor however long it looks");
+
+  unplug(0);
+  int polls = 0;
+  while (polls < 200 && !hub.serviceNoOutput()) ++polls;
+  check(hub.open && polls <= 10 && plays(), "the headphones go in, and it plays through them");
+  check(!hub.name.empty() && hub.sampleRate() > 0.0, "and says through what");
+  check(app.inputOpen && hub.inputIndex == 0, "with the input it was started with");
+  check(!hub.serviceNoOutput(), "and is content");
+
+  unplug(1);
+  for (int i = 0; i < 1000 && hub.open; ++i) {
+    hub.serviceDeviceLost();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  check(!hub.open && !hub.serviceNoOutput(), "the last output pulled out leaves silence");
+  unplug(0);
+  for (polls = 0; polls < 200 && !hub.serviceNoOutput(); ++polls) {
+  }
+  check(hub.open && polls <= 10 && plays(), "and plays again when it is back");
+
+  unplug(1);
+  check(!hub.select("system", 0, std::string()), "a device somebody picks may refuse");
+  unplug(0);
+  for (found = 0, polls = 0; polls < 200; ++polls) found += hub.serviceNoOutput();
+  check(found == 0 && !hub.open, "and nothing else is played through in its place");
+
+  // The keyboard goes in after the program has started, and out again.
+  {
+    const std::string file = std::string(home) + "/clients";
+    sonore::alsaseqdetail::clientsFile() = file;
+    const auto connected = (const char* (*) ()) dlsym(alsa, "fake_seq_connected");
+    const auto feed = (void (*)(int, int, const uint8_t*, int)) dlsym(alsa, "fake_seq_feed");
+    const auto plug = [&](const char* clients) {
+      if (std::FILE* f = std::fopen(file.c_str(), "w")) {
+        std::fputs(clients, f);
+        std::fclose(f);
+      }
+    };
+    startMidi(app);
+    check(app.midiOpen && connected && !*connected() && !followMidi(app), "with no keyboard, it waits for one");
+    plug("Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n");
+    check(followMidi(app) && app.midiOpen && std::string(connected()) == "20:0 ", "plugged in, it plays");
+    const uint8_t note[] = {0x90, 60, 100};
+    if (feed) feed(20, 0, note, 3);
+    plug("");
+    check(followMidi(app) && app.midiOpen && !*connected() && app.midiReleaseAll.load(),
+          "pulled out, what it held is released, and the next one is waited for");
+
+    // In and out again faster than anybody looks: the list is as it was.
+    const auto leave = (void (*)(int, int)) dlsym(alsa, "fake_seq_exit");
+    const char* const keys = "Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n";
+    const auto wait = [] { std::this_thread::sleep_for(std::chrono::milliseconds(150)); };
+    plug(keys);
+    for (const int chosen : {-1, 1}) {
+      startMidi(app, chosen);
+      check(std::string(connected()) == "20:0 " && !followMidi(app), chosen < 0 ? "every keyboard" : "one that was chosen");
+      app.midiReleaseAll = false;
+      leave(21, 0);
+      wait();
+      check(!followMidi(app) && app.midiOpen, "goes on when another one is pulled out");
+      leave(20, 0);
+      for (int i = 0; i < 100 && !*connected(); ++i) { // what is told of it is another thread
+        followMidi(app);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      check(app.midiOpen && std::string(connected()) == "20:0 " && app.midiReleaseAll.load(),
+            "pulled out and in again between two looks, it lets go and plays on");
+      check(!followMidi(app), "once");
+    }
+
+    // Played while there is no output, and then there is one.
+    dropUnplayedEvents(&app.instance, hub);
+    for (int i = 0; i < 40; ++i) feed(20, 0, note, 3);
+    wait();
+    dropUnplayedEvents(&app.instance, hub);
+    g_notes = g_letGo = 0;
+    check(!hub.open && hub.select("system", 1, std::string()) && plays() && g_notes == 0,
+          "what was played into silence is not played all at once when there is sound");
+    check(g_letGo == 16, "and nothing of it is left holding");
+    feed(20, 0, note, 3);
+    for (int i = 0; i < 500 && g_notes == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    check(g_notes == 1, "the next note is played");
+    stopMidi(app);
+  }
+
+  // The bar and the page mark what plays, by its place in the list there is.
+  {
+    const std::string folder = std::string(home) + "/asound";
+    ::mkdir(folder.c_str(), 0755);
+    alsadetail::cardsFolder() = folder;
+    cards(folder, {"Laptop", "Scarlett"});
+    hub.changedSinceLastPush();
+    const auto playing = [&] {
+      const auto d = shellDevices(hub);
+      return marked(d.outputs, d.output);
+    };
+    const auto recording = [&] {
+      const auto d = shellDevices(hub);
+      return marked(d.inputs, d.input);
+    };
+    check(hub.select("system", 0, std::string()) && playing() == "ALSA: default",
+          "with no JACK server, what plays instead of it is what is marked");
+    const auto place = [](const std::vector<std::string>& list) {
+      for (size_t i = 0; i < list.size(); ++i)
+        if (list[i].find("Scarlett") != std::string::npos) return (int) i;
+      return -1;
+    };
+    const int out = place(PlatformAudio::listDevices()), in = place(PlatformAudioInput::listDevices());
+    check(out > 0 && in > 0 && hub.select("system", out, std::string()) && hub.select("input", in, std::string()),
+          "an interface is chosen, to play and to record");
+    hub.changedSinceLastPush();
+    const std::string wasOut = playing(), wasIn = recording();
+    cards(folder, {"HDMI", "Laptop", "Scarlett"});
+    check(hub.changedSinceLastPush() && playing() == wasOut && recording() == wasIn &&
+              wasOut.find("Scarlett") != std::string::npos && wasIn.find("Scarlett") != std::string::npos,
+          "and is still what is marked when another card has come ahead of it");
+    check(!hub.changedSinceLastPush(), "which is said once");
+    cards(folder, {"Scarlett"});
+    check(hub.changedSinceLastPush() && playing() == wasOut && recording() == wasIn, "or two have gone");
+  }
+
+  // The last output goes, and the next one that comes runs at another rate.
+  {
+    hub.select("system", 0, std::string());
+    hub.select("input", 0, std::string());
+    check(app.inputOpen && app.audioInput.sampleRate() == 48000.0, "the input is at the output's rate");
+    unplug(1);
+    for (int i = 0; i < 1000 && hub.open; ++i) {
+      hub.serviceDeviceLost();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    unplug(0);
+    ((void (*)(int)) dlsym(jack, "fake_jack_rate"))(44100);
+    noServer(0);
+    for (polls = 0; polls < 200 && !hub.serviceNoOutput(); ++polls) {
+    }
+    check(hub.open && hub.sampleRate() == 44100.0 && app.inputOpen && app.audioInput.sampleRate() == 44100.0,
+          "and still is when an output has been waited for, at another rate");
+    noServer(1);
+    hub.select("input", -1, std::string());
+  }
+
+  hub.stopAll();
+  if (!app.inputOpen) startLiveInput(app, 0, 48000.0);
+  const std::string take = std::string(home) + "/take.wav";
+  const uint64_t frames = captureLive(app, 0.25, take.c_str());
+  sonore::WavData heard;
+  const bool read = sonore::readWav(take.c_str(), &heard);
+  float quietest = 1.0f;
+  if (read)
+    for (size_t i = 0; i < heard.samples.size(); ++i) quietest = std::min(quietest, std::fabs(heard.samples[i]));
+  check(frames == 12000 && read && heard.samples.size() == 24000, "a recording is as long as was asked");
+  check(quietest > 0.2f, "and is the performance from end to end, not the plugin's wait before it");
+  app.inputOpen = false;
+  app.audioInput.stop();
+  std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

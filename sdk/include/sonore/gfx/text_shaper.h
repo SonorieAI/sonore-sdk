@@ -3612,15 +3612,15 @@ struct View {
   const uint8_t* p = nullptr;
   uint32_t n = 0;
   uint16_t u16(uint32_t at) const {
-    return (size_t) at + 2u <= n ? (uint16_t) ((p[at] << 8) | p[at + 1]) : 0;
+    return (uint64_t) at + 2u <= n ? (uint16_t) ((p[at] << 8) | p[at + 1]) : 0;
   }
   int16_t s16(uint32_t at) const { return (int16_t) u16(at); }
   uint32_t u32(uint32_t at) const {
-    return (size_t) at + 4u <= n ? ((uint32_t) p[at] << 24) | ((uint32_t) p[at + 1] << 16) |
+    return (uint64_t) at + 4u <= n ? ((uint32_t) p[at] << 24) | ((uint32_t) p[at + 1] << 16) |
                                        ((uint32_t) p[at + 2] << 8) | p[at + 3]
                                  : 0;
   }
-  bool fits(uint32_t at, uint32_t bytes) const { return (size_t) at + bytes <= n; }
+  bool fits(uint32_t at, uint32_t bytes) const { return (uint64_t) at + bytes <= n; }
 };
 
 /** A Coverage table's index for a glyph, or -1. */
@@ -3750,6 +3750,11 @@ public:
     // past either the shaping stops where it is.
     maxItems_ = std::max<size_t>(n * 32, 1024);
     operations_ = std::max<size_t>(n * 4096, 1u << 16);
+    // And what one lookup may cost: its subtables, their rules and the glyphs
+    // looked at for them. A table's offsets may all lead to one place, so 32 KB
+    // held 64 million rules, and five letters took half a minute. The most
+    // any of 309 fonts needed was 8,200 a character, Gulzar's Urdu.
+    work_ = (std::max)(n * (size_t) 65536, (size_t) 1 << 22);
     for (size_t i = 0; i < n; ++i) {
       Item it;
       it.codepoint = text[i];
@@ -3847,6 +3852,7 @@ public:
     if (kind_ != ShaperKind::Hangul && !syllabic()) zeroMarks(adjust);
     // Forward for left-to-right text, backward for right-to-left, as
     // HarfBuzz walks them.
+    sumAdvances();
     if (!rtl_)
       for (size_t i = 0; i < pos_.size(); ++i) propagate(i, 64);
     else
@@ -4854,12 +4860,13 @@ private:
       it.ignorable = isIgnorable(cp);
       out.push_back(it);
     };
+    size_t plainTo = 0; // no selector among the marks before here: looked once, not from every mark again
     for (size_t i = 0; i < items_.size(); ++i) {
       // A character and the marks after it, among them a variation
       // selector, are not normalised, as HarfBuzz has it: a character a
       // selector follows becomes the font's glyph for the pair, where the
       // font lists one, and the selector goes.
-      if (i + 1 < items_.size() && isMark(items_[i + 1].codepoint)) {
+      if (i + 1 < items_.size() && i + 1 >= plainTo && isMark(items_[i + 1].codepoint)) {
         size_t end = i + 1;
         bool selector = false;
         for (; end < items_.size() && isMark(items_[end].codepoint); ++end)
@@ -4880,6 +4887,7 @@ private:
           i = end - 1;
           continue;
         }
+        plainTo = end;
       }
       // A base followed by marks is decomposed in full; anything else only
       // when the font lacks it.
@@ -5049,6 +5057,7 @@ private:
   template <typename Match>
   size_t seekNext(size_t i, const Context& c, bool context, uint8_t syllable, Match match) const {
     for (size_t j = i + 1; j < items_.size(); ++j) {
+      if (!spend()) break;
       const Step s = step(items_[j], c, context, syllable, match(items_[j]));
       if (s == StepMatch) return j;
       if (s == StepStop) break;
@@ -5060,11 +5069,33 @@ private:
   template <typename Match>
   size_t seekPrev(size_t i, const Context& c, bool context, uint8_t syllable, Match match) const {
     for (size_t j = i; j-- > 0;) {
+      if (!spend()) break;
       const Step s = step(items_[j], c, context, syllable, match(items_[j]));
       if (s == StepMatch) return j;
       if (s == StepStop) break;
     }
     return (size_t) -1;
+  }
+
+  /** The nearest glyph before `from` a mark can sit on, or (size_t) -1.
+   *  Remembered for the mark after it, as HarfBuzz does: sought by each mark
+   *  through all the marks before it, a letter with thirty thousand accents
+   *  took fifteen seconds to lay out. Positioning moves no glyph, so what was
+   *  found holds for the lookup (applyLookup). */
+  size_t baseBefore(size_t from, const Context& c) const {
+    LastBase& last = lastBase_;
+    const bool known = last.set && last.lookup == c.lookup && last.mask == c.mask &&
+                       last.autoZwj == c.autoZwj && last.until <= from;
+    size_t found = known ? last.found : (size_t) -1;
+    for (size_t k = from; k > (known ? last.until : 0);) {
+      if (!spend()) return (size_t) -1;
+      if (step(items_[--k], c, false, 0, 2) == StepMatch) {
+        found = k;
+        break;
+      }
+    }
+    last = LastBase{true, c.autoZwj, c.lookup, c.mask, from, found};
+    return found;
   }
 
   /**
@@ -5097,7 +5128,7 @@ private:
 
 
   void applyLookup(const View& t, const Planned& planned, bool gpos) {
-    if (t.n < 10) return;
+    if (t.n < 10 || operations_ == 0) return;
     const uint32_t list = t.u16(8);
     if (planned.index >= t.u16(list)) return;
     const uint32_t lookup = list + t.u16(list + 2 + planned.index * 2u);
@@ -5109,6 +5140,7 @@ private:
               gpos,         planned.autoZwj,  planned.mask,
               planned.autoZwnj, planned.perSyllable, planned.value};
     const uint16_t type = lookupType(t, lookup);
+    lastBase_.set = false;
     if (!gpos && type == 8) {
       // Reverse chaining: from the end, one glyph at a time.
       for (size_t i = items_.size(); i-- > 0;)
@@ -5140,6 +5172,17 @@ private:
     return type;
   }
 
+  /** Count `steps` of work. False, now and from then on, once the run has
+   *  had all it gets: no lookup applies after that. */
+  bool spend(size_t steps = 1) const {
+    if (work_ > steps) {
+      work_ -= steps;
+      return true;
+    }
+    work_ = operations_ = 0;
+    return false;
+  }
+
   /** Every subtable of the lookup at `i`, until one applies. `after` is
    *  where the caller goes on. */
   bool applyAt(const Context& c, size_t i, int depth, size_t* after = nullptr) {
@@ -5149,6 +5192,7 @@ private:
     uint16_t type = t.u16(c.lookup);
     const uint16_t count = t.u16(c.lookup + 4);
     for (uint16_t s = 0; s < count; ++s) {
+      if (!spend()) return false;
       uint32_t st = c.lookup + t.u16(c.lookup + 6 + s * 2u);
       uint16_t realType = type;
       if ((!c.gpos && type == 7) || (c.gpos && type == 9)) {
@@ -5204,6 +5248,7 @@ private:
           // Deleting by an empty sequence: not in the spec, done by every
           // shaper anyway.
           items_.erase(items_.begin() + (long) i);
+          spend((items_.size() - i) / kMovedPerStep);
           *end = i;
           return true;
         }
@@ -5222,6 +5267,7 @@ private:
         }
         items_.erase(items_.begin() + (long) i);
         items_.insert(items_.begin() + (long) i, made.begin(), made.end());
+        spend((items_.size() - i) / kMovedPerStep);
         *end = i + n;
         return true;
       }
@@ -5241,19 +5287,23 @@ private:
         const uint32_t set = st + t.u16(st + 6 + (uint32_t) k * 2u);
         const uint16_t ligatures = t.u16(set);
         for (uint16_t l = 0; l < ligatures; ++l) {
+          if (!spend()) return false;
           const uint32_t lig = set + t.u16(set + 2 + l * 2u);
           const uint16_t ligGlyph = t.u16(lig), comps = t.u16(lig + 2);
           if (comps == 0 || comps > 64) continue;
-          std::vector<size_t> at{i};
+          std::vector<size_t> at; // made once something matches: most rules fail on their first glyph
           size_t j = i;
           bool ok = true;
           for (uint16_t m = 1; m < comps && ok; ++m) {
             const uint16_t want = t.u16(lig + 4 + (m - 1) * 2u);
             j = seekNext(j, c, false, items_[i].syllable, [&](const Item& it) { return it.glyph == want ? 1 : 0; });
             ok = j < items_.size() && staysOnComponent(i, j, c);
-            if (ok) at.push_back(j);
+            if (!ok) break;
+            if (at.empty()) at.push_back(i);
+            at.push_back(j);
           }
           if (!ok) continue;
+          if (at.empty()) at.push_back(i);
           *end = ligate(at, ligGlyph);
           return true;
         }
@@ -5364,6 +5414,7 @@ private:
     const size_t last = at.back();
     items_.erase(items_.begin() + (long) first, items_.begin() + (long) last + 1);
     items_.insert(items_.begin() + (long) first, out.begin(), out.end());
+    spend((items_.size() - first) / kMovedPerStep);
     const size_t resume = first + out.size();
     if (!allMarks && lastLigId) {
       // Marks after the last component were on it: they move to the
@@ -5434,6 +5485,7 @@ private:
       const uint16_t rules = t.u16(set);
       const Kind kind = format == 1 ? ByGlyph : ByClass;
       for (uint16_t r = 0; r < rules; ++r) {
+        if (!spend()) return false;
         uint32_t p = set + t.u16(set + 2 + r * 2u);
         Rule back{kind, st, backDef, 0, 0}, input{kind, st, inputDef, 0, 0},
             ahead{kind, st, aheadDef, 0, 0};
@@ -5501,12 +5553,13 @@ private:
   bool matchRule(const Context& c, const Rule& back, const Rule& input, const Rule& ahead,
                  size_t i, uint32_t records, uint16_t lookupCount, int depth, size_t* end) {
     const View& t = *c.table;
-    std::vector<size_t> at{i};
+    std::vector<size_t> at; // made once something matches: most rules fail on their first glyph
     size_t j = i;
     const uint8_t syllable = items_[i].syllable;
     for (uint16_t k = 0; k < input.count; ++k) {
       j = seekNext(j, c, false, syllable, [&](const Item& it) { return matchOne(t, input, k, it.glyph) ? 1 : 0; });
       if (j >= items_.size() || !staysOnComponent(i, j, c)) return false;
+      if (at.empty()) at.push_back(i);
       at.push_back(j);
     }
     const size_t last = j;
@@ -5523,11 +5576,13 @@ private:
       j = seekNext(j, c, true, aheadSyllable, [&](const Item& it) { return matchOne(t, ahead, k, it.glyph) ? 1 : 0; });
       if (j >= items_.size()) return false;
     }
+    if (at.empty()) at.push_back(i);
     // Matched: the nested lookups, each at its position, the positions
     // after it moved by whatever it added or removed.
     long stop = (long) last + 1;
     const uint32_t list = t.u16(8);
     for (uint16_t r = 0; r < lookupCount; ++r) {
+      if (!spend()) break;
       const uint16_t seq = t.u16(records + r * 4u);
       const uint16_t li = t.u16(records + r * 4u + 2);
       if (seq >= at.size() || li >= t.u16(list)) continue;
@@ -5709,12 +5764,7 @@ private:
           Context seeing = c;
           seeing.props = 0x08; // IgnoreMarks, and nothing else of the lookup's
           for (size_t from = i;;) {
-            j = (size_t) -1;
-            for (size_t k = from; k-- > 0;)
-              if (step(items_[k], seeing, false, 0, 2) == StepMatch) {
-                j = k;
-                break;
-              }
+            j = baseBefore(from, seeing);
             if (j == (size_t) -1) return false;
             if (type == 5) break;
             const Item& b = items_[j];
@@ -6002,32 +6052,21 @@ private:
     }
     // A mark takes its parent's x only: its y was settled when it attached.
     pos_[i].xOffset += pos_[(size_t) j].xOffset;
-    const size_t p = (size_t) j;
-    if (p < i) {
-      if (!rtl_) {
-        for (size_t k = p; k < i; ++k) {
-          pos_[i].xOffset -= pos_[k].xAdvance;
-          pos_[i].yOffset -= pos_[k].yAdvance;
-        }
-      } else {
-        for (size_t k = p + 1; k <= i; ++k) {
-          pos_[i].xOffset += pos_[k].xAdvance;
-          pos_[i].yOffset += pos_[k].yAdvance;
-        }
-      }
-    } else {
-      if (!rtl_) {
-        for (size_t k = i; k < p; ++k) {
-          pos_[i].xOffset += pos_[k].xAdvance;
-          pos_[i].yOffset += pos_[k].yAdvance;
-        }
-      } else {
-        for (size_t k = i + 1; k <= p; ++k) {
-          pos_[i].xOffset -= pos_[k].xAdvance;
-          pos_[i].yOffset -= pos_[k].yAdvance;
-        }
-      }
-    }
+    // And the advances between the two, taken back: the pen has moved by them.
+    const size_t p = (size_t) j, one = rtl_ ? 1 : 0;
+    const Advance &from = advances_[(std::min)(p, i) + one], &to = advances_[(std::max)(p, i) + one];
+    const int64_t sign = (p < i) == rtl_ ? 1 : -1;
+    pos_[i].xOffset = (int32_t) (pos_[i].xOffset + sign * (to.x - from.x));
+    pos_[i].yOffset = (int32_t) (pos_[i].yOffset + sign * (to.y - from.y));
+  }
+
+  /** The advances of all the glyphs before each, for propagate(). Added up
+   *  again by every mark back to its letter, the marks of one letter cost the
+   *  square of their number. */
+  void sumAdvances() {
+    advances_.assign(pos_.size() + 1, Advance{});
+    for (size_t i = 0; i < pos_.size(); ++i)
+      advances_[i + 1] = {advances_[i].x + pos_[i].xAdvance, advances_[i].y + pos_[i].yAdvance};
   }
 
   static uint32_t indicFeatureMask(int k) {
@@ -7051,7 +7090,19 @@ private:
   uint32_t khmerMask_[5] = {};  // pref, blwf, abvf, pstf, cfar
   uint32_t useRphf_ = 0;
   uint32_t useTopographical_[5] = {}; // isol, init, medi, fina, none
-  size_t maxItems_ = 0, operations_ = 0;
+  static constexpr size_t kMovedPerStep = 8; // glyphs moved along by an insertion, for one step of work
+  size_t maxItems_ = 0;
+  mutable size_t operations_ = 0, work_ = 0; // spent by the searches too
+  struct LastBase {
+    bool set = false, autoZwj = false;
+    uint32_t lookup = 0, mask = 0;
+    size_t until = 0, found = (size_t) -1;
+  };
+  mutable LastBase lastBase_; // see baseBefore()
+  struct Advance {
+    int64_t x = 0, y = 0;
+  };
+  std::vector<Advance> advances_; // see sumAdvances()
   std::vector<Item> items_;
   std::vector<Pos> pos_;
 };

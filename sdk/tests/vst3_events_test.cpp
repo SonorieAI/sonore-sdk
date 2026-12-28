@@ -18,10 +18,13 @@
 #define SONORE_BUILD_VST3 1
 #define SONORE_NUM_PARAMS 3
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sonore/dsp.h>
@@ -37,9 +40,10 @@ static std::vector<double> g_blockBeats; // and the song position it started at
 static size_t g_offset = 0;              // where in the host's block this one starts
 static float g_counter = 0.0f;
 static sonore::TransportInfo g_transport;
+static int g_prepares = 0;
 
 struct SonoreDsp {
-  void prepare(const sonore::ProcessSpec&) {}
+  void prepare(const sonore::ProcessSpec&) { ++g_prepares; }
   void setTransport(const sonore::TransportInfo& t) { g_transport = t; }
   void process(sonore::ProcessContext& ctx, const float* params) {
     for (const auto& e : ctx.midi)
@@ -344,6 +348,35 @@ int main() {
     trail = controllerTrail(0xB0, 64);
     line = "...and through a 200-frame block cut into pieces, each message once (" + trail + ")";
     check(trail == "0@30 127@100 0@130 127@131", line.c_str());
+
+    // A point that is not a number is no position: clamping keeps it, and the
+    // integer it was turned into was the wheel all the way down.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    g_points = {{5, 1.0}, {6, nan}, {7, 0.0}};
+    g_queueId = sustain;
+    run(64);
+    trail = controllerTrail(0xB0, 64);
+    line = "a controller's point that is not a number is passed over (" + trail + ")";
+    check(trail == "127@5 0@7", line.c_str());
+    g_points = {{5, nan}};
+    g_queueId = sonore::vst3::midiCcParamId(0, Steinberg_Vst_ControllerNumbers_kPitchBend);
+    run(64);
+    bool bent = false;
+    for (const Received& r : g_received) bent = bent || (r.status & 0xF0) == 0xE0;
+    check(!bent, "...and the pitch wheel stays where it was");
+  }
+
+  // Stopping is VST3's only way to say "start over", and it went unheard: the
+  // next song began inside the last one's tail, with its notes still held.
+  {
+    int before = g_prepares;
+    g_processor->lpVtbl->setProcessing(g_processor, 0);
+    check(g_prepares == before + 1, "a DSP that has played is reset when the host stops it");
+    before = g_prepares;
+    g_processor->lpVtbl->setProcessing(g_processor, 1);
+    g_processor->lpVtbl->setProcessing(g_processor, 0);
+    g_processor->lpVtbl->setProcessing(g_processor, 1);
+    check(g_prepares == before, "...and not again before it has played any more");
   }
 
   // Four output channels for a stereo instrument: the two it does not write
@@ -372,6 +405,20 @@ int main() {
   // 200 frames after setting up for at most 64, with notes, automation and a
   // playing transport (120 bpm: 48000 frames a 2-beat second, so 64 frames
   // are 1/375 of a beat).
+  // A key or channel past MIDI's reaches the DSP as nothing. Masked to seven
+  // and four bits, a note-off on channel 40 ended the note held on channel 8,
+  // and a note-on there played one no note-off would end.
+  {
+    Steinberg_Vst_Event on = noteEvent(true, 0, 60), off = noteEvent(false, 5, 60);
+    on.Steinberg_Vst_Event_noteOn.channel = 40;
+    off.Steinberg_Vst_Event_noteOff.channel = 40;
+    g_input = {on, off, noteEvent(true, 10, 300), noteEvent(false, 15, 300)};
+    g_input.push_back(noteEvent(true, 20, 61)); // and a real one beside them, which does
+    run(64);
+    check(g_received.size() == 1 && receivedAt(0x90, 61) == 20,
+          "a note on channel 40, or for key 300, reaches the DSP as nothing");
+  }
+
   g_input = {noteEvent(true, 10, 70), noteEvent(false, 130, 70), noteEvent(true, 199, 71)};
   g_points = {{10, 0.2}, {100, 0.6}, {190, 0.9}};
   Steinberg_Vst_ProcessContext context{};
@@ -417,6 +464,38 @@ int main() {
     check(moved, line);
   }
 
+  // A transport no host should send, split the same way: an infinite tempo,
+  // and a position so far into the song that a bar added to it changes
+  // nothing. The loop that carried the bar across the pieces, a bar a turn,
+  // never ended at either, and the audio thread hung in process().
+  {
+    g_input.clear();
+    g_points.clear();
+    Steinberg_Vst_ProcessContext wild{};
+    wild.state = Steinberg_Vst_ProcessContext_StatesAndFlags_kPlaying |
+                 Steinberg_Vst_ProcessContext_StatesAndFlags_kTempoValid |
+                 Steinberg_Vst_ProcessContext_StatesAndFlags_kProjectTimeMusicValid |
+                 Steinberg_Vst_ProcessContext_StatesAndFlags_kBarPositionValid |
+                 Steinberg_Vst_ProcessContext_StatesAndFlags_kTimeSigValid;
+    wild.sampleRate = 48000.0;
+    wild.timeSigNumerator = wild.timeSigDenominator = 4;
+    wild.tempo = HUGE_VAL;
+    wild.projectTimeMusic = wild.barPositionMusic = 8.0;
+    run(200, true, &wild);
+    size_t total = 0;
+    for (size_t n : g_blockSizes) total += n;
+    wild.tempo = 120.0;
+    wild.projectTimeMusic = 1e18;
+    wild.barPositionMusic = 0.0;
+    run(200, true, &wild);
+    for (size_t n : g_blockSizes) total += n;
+    check(total == 400, "a block at an infinite tempo, or 1e18 quarter notes in, is played through, not hung on");
+    // ...and a bar that far in has no number an int holds: it was cast to one.
+    wild.barPositionMusic = 1e18;
+    run(64, true, &wild);
+    check(g_transport.barNumber == 0, "a bar 1e18 quarter notes in is not cast to a bar number");
+  }
+
   // A value's text read back as the value: what a host does with what a user
   // types into its own box, and with the strings this plugin printed. The
   // text came in as UTF-16 and was narrowed to ASCII, everything else to
@@ -443,6 +522,74 @@ int main() {
     const std::string line = "the plugin's own text with a non-ASCII unit or name reads back as its value (" + texts + ")";
     check(roundTrips, line.c_str());
     if (controller) controller->lpVtbl->release(controller);
+  }
+
+  // A knob turned while the host is stopped, then undone in the host, before
+  // the audio thread has taken the editor's edit: the next block applied that
+  // edit over what the host had set.
+  {
+    Steinberg_Vst_IEditController* controller = nullptr;
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);
+    if (controller) {
+      sonore::vst3::Plugin* plugin = sonore::vst3::ownerOfController(controller);
+      const sonore::gfx::EditorHost editor = sonore::vst3::makeVst3EditorHost(plugin);
+      editor.setParameter(0, 0.9f);
+      run(64);
+      const bool heard = !g_blockParam.empty() && std::fabs(g_blockParam[0] - 0.9f) < 1e-6f;
+      editor.setParameter(0, 0.7f);
+      controller->lpVtbl->setParamNormalized(controller, 0, 0.2);
+      run(64);
+      const float after = g_blockParam.empty() ? -1.0f : g_blockParam[0];
+      char line[160];
+      std::snprintf(line, sizeof(line), "an edit the host undoes while stopped stays undone at the next block (%.2f)",
+                    (double) after);
+      check(heard, "an edit from the native editor reaches the DSP");
+      check(std::fabs(after - 0.2f) < 1e-6f, line);
+      controller->lpVtbl->release(controller);
+    } else {
+      check(false, "the controller is there to undo with");
+    }
+  }
+
+  // A host playing a lane tells the controller what it shows, from its
+  // interface's clock: late. A fade that had arrived was pulled back by it.
+  {
+    Steinberg_Vst_IEditController* controller = nullptr;
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);
+    const auto heard = [] { return g_blockParam.empty() ? -1.0f : g_blockParam[0]; };
+    const auto about = [](double a, double b) { return std::fabs(a - b) < 1e-6; };
+    const auto second = [] { std::this_thread::sleep_for(std::chrono::milliseconds(1050)); };
+    g_points = {{0, 0.4}, {63, 0.5}};
+    run(64);
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.3);
+    run(64);
+    check(about(heard(), 0.5), "a fade that has arrived stays there when the controller is told where it was");
+    check(about(controller->lpVtbl->getParamNormalized(controller, 0), 0.3), "...and the host reads back what it said");
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.5);
+    second();
+    run(64);
+    check(about(heard(), 0.5), "...and once the lane has caught up");
+
+    // A host that tells the controller alone means it.
+    g_points = {{0, 0.6}};
+    run(64);
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.2);
+    second();
+    run(64);
+    check(about(heard(), 0.2), "a value only the controller is given takes its place when no point follows");
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.7);
+    run(64);
+    check(about(heard(), 0.7), "...and the next one at once");
+
+    // Stopped, there is no point to wait for.
+    g_points = {{0, 0.6}};
+    run(64);
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.1);
+    g_processor->lpVtbl->setProcessing(g_processor, 0);
+    g_processor->lpVtbl->setProcessing(g_processor, 1);
+    run(64);
+    check(about(heard(), 0.1), "...and when the host stops playing");
+    controller->lpVtbl->release(controller);
   }
 
   g_processor->lpVtbl->setProcessing(g_processor, 0);

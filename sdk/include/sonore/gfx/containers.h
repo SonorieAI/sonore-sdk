@@ -161,9 +161,13 @@ public:
   /** The smallest scroll that brings a row into view. A list that jumped to
    *  centre the row every time would lose the reader's place. */
   void scrollToShow(int row) {
-    if (row < 0) return;
-    const float top = (float) row * rowHeight_;
     const float visible = localBounds().h;
+    // An editor says which preset is loaded while it is being built, before
+    // anything in it has a size. Worked out against no height at all, the row
+    // came to lie just above the top, where nobody saw it.
+    showWhenSized_ = visible > 0.0f ? -1 : row;
+    if (row < 0 || visible <= 0.0f) return;
+    const float top = (float) row * rowHeight_;
     if (top < scrollY_) scrollY_ = top;
     else if (top + rowHeight_ > scrollY_ + visible) scrollY_ = top + rowHeight_ - visible;
     clampScroll();
@@ -206,20 +210,26 @@ public:
     }
   }
 
-  void resized() override { updateScrollBar(); }
+  void resized() override {
+    updateScrollBar();
+    if (showWhenSized_ >= 0) scrollToShow(showWhenSized_);
+  }
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
     const int row = rowAt(e.position);
     if (row < 0) return;
     setSelectedRow(row);
-    if (e.clickCount >= 2 && onRowChosen) onRowChosen(row);
+    // Counted again: being told of the selection may have changed the list.
+    if (e.clickCount == 2 && onRowChosen && row < numRows()) onRowChosen(row);
   }
 
   bool mouseWheel(const MouseEvent&, float delta) override {
     if (delta == 0.0f || !hasScroll()) return false;
+    const float before = scrollY_;
     scrollY_ -= delta * ScrollBar::kWheelStep;
     clampScroll();
+    if (scrollY_ == before) return false; // at the end: the page's turn
     scrollBar_.setPosition(scrollY_, false);
     repaint();
     return true;
@@ -229,29 +239,31 @@ public:
    *  the mouse -- and what makes a preset browser auditionable one at a time. */
   bool keyPressed(const KeyPress& key) override {
     const int count = numRows();
-    if (count == 0) return false;
+    if (!isEnabled() || count == 0) return false;
     switch (key.keyCode) {
       case KeyPress::Up:
-        setSelectedRow(selected_ <= 0 ? 0 : selected_ - 1);
+        moveSelection(selected_ <= 0 ? 0 : selected_ - 1);
         return true;
       case KeyPress::Down:
-        setSelectedRow(selected_ < 0 ? 0 : selected_ + 1);
+        moveSelection(selected_ < 0 ? 0 : (std::min)(count - 1, selected_ + 1));
         return true;
       case KeyPress::Home:
-        setSelectedRow(0);
+        moveSelection(0);
         return true;
       case KeyPress::End:
-        setSelectedRow(count - 1);
+        moveSelection(count - 1);
         return true;
       case KeyPress::PageUp:
       case KeyPress::PageDown: {
         const int page = (int) (localBounds().h / rowHeight_);
         const int step = page > 1 ? page - 1 : 1; // one row of overlap keeps the place
-        setSelectedRow(selected_ + (key.keyCode == KeyPress::PageUp ? -step : step));
+        // Stopping at the first row: a row above it means none selected.
+        moveSelection((std::min)(
+            count - 1, (std::max)(0, selected_ + (key.keyCode == KeyPress::PageUp ? -step : step))));
         return true;
       }
       case KeyPress::Return:
-        if (selected_ >= 0 && onRowChosen) onRowChosen(selected_);
+        if (selected_ >= 0 && selected_ < count && onRowChosen) onRowChosen(selected_);
         return true;
       default:
         return false;
@@ -266,6 +278,13 @@ public:
   }
 
 private:
+  /** For the keys. At either end nothing more is selected, and a list that was
+   *  scrolled away from it with the wheel still has to come back to it. */
+  void moveSelection(int row) {
+    if (row == selected_) scrollToShow(row);
+    else setSelectedRow(row);
+  }
+
   bool hasScroll() const { return contentHeight() > localBounds().h; }
   float contentHeight() const { return (float) numRows() * rowHeight_; }
 
@@ -282,8 +301,8 @@ private:
     const bool needed = hasScroll();
     scrollBar_.setVisible(needed);
     scrollBar_.setBounds({area.w - ScrollBar::kThickness, 0.0f, ScrollBar::kThickness, area.h});
-    scrollBar_.setRange(contentHeight(), area.h, scrollY_);
     clampScroll();
+    scrollBar_.setRange(contentHeight(), area.h, scrollY_);
   }
 
   std::vector<std::string> items_;
@@ -291,6 +310,7 @@ private:
   float rowHeight_ = kDefaultRowHeight;
   float scrollY_ = 0.0f;
   int selected_ = -1;
+  int showWhenSized_ = -1;
 };
 
 /**
@@ -305,9 +325,36 @@ public:
   /** The tab row's height in logical pixels; the pages fill the rest. */
   static constexpr float kTabHeight = 26.0f;
 
+  /** No tabs. Takes the keyboard, for the arrows below. */
+  TabbedComponent() { setWantsKeyboardFocus(true); }
+
   /** The new 0-based index, after a click on a tab or setCurrentTab with
    *  `notify`. */
   std::function<void(int index)> onTabChanged;
+
+  /** The arrows change the page, which is the only way to one without a mouse. */
+  bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled() || tabs_.empty() || !hasKeyboardFocus()) return false; // its own, not a page's
+    if (key.is(KeyPress::Left)) setCurrentTab(current_ - 1);
+    else if (key.is(KeyPress::Right)) setCurrentTab(current_ + 1);
+    else if (key.is(KeyPress::Home)) setCurrentTab(0);
+    else if (key.is(KeyPress::End)) setCurrentTab((int) tabs_.size() - 1);
+    else return false;
+    return true;
+  }
+
+  /** One of a few, and which. What is on the page announces itself. */
+  AccessibleInfo accessibleInfo() const override {
+    AccessibleInfo info = baseInfo(AccessibleRole::List);
+    if (info.name.empty()) info.name = "Pages";
+    info.value = tabName(current_);
+    if (!tabs_.empty()) {
+      info.hasRange = true;
+      info.maxValue = (double) tabs_.size() - 1.0;
+      info.currentValue = (double) current_;
+    }
+    return info;
+  }
 
   /** Append a tab called `name` showing `page`, which becomes a child but is
    *  not owned (null is a tab with no page). The first tab becomes current
@@ -331,6 +378,13 @@ public:
     static const std::string none;
     if (index < 0 || index >= (int) tabs_.size()) return none;
     return tabs_[(size_t) index].name;
+  }
+
+  /** The tab of a page that is destroyed, or taken elsewhere, stays, with
+   *  nothing on it. */
+  void childRemoved(Component* child) override {
+    for (Tab& tab : tabs_)
+      if (tab.page == child) tab.page = nullptr;
   }
 
   /** Show tab `index` and hide the other pages; ignored when out of range or
@@ -357,6 +411,7 @@ public:
     for (size_t i = 0; i < tabs_.size(); ++i)
       lf.drawTab(g, tabBounds((int) i), tabs_[i].name, font(), (int) i == current_,
                  (int) i == hovered_);
+    if (hasKeyboardFocus()) lf.drawFocusRing(g, tabBounds(current_));
   }
 
   void resized() override {
@@ -460,7 +515,7 @@ public:
     if (atomicSource_) v = atomicSource_->load(std::memory_order_relaxed);
     else if (source_) v = *source_;
     else return -1.0;
-    return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+    return !(v > 0.0) ? 0.0 : (v > 1.0 ? 1.0 : v);
   }
 
   /** Whether there is no source. */

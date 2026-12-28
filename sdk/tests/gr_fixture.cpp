@@ -22,6 +22,8 @@ struct SonoreDsp {
 
   /** What the meter reads, forwarded: the one line a plugin adds. */
   float gainReduction() const { return comp.gainReduction(); }
+  /** The same as a read-only parameter would say it; index 0 is all there is. */
+  float readout(int index) const { return index == 0 ? comp.gainReduction() : -1.0f; }
 
   void process(sonore::AudioBlock<float>& io, const float* p) {
     (void) p;

@@ -83,10 +83,16 @@ public:
       spanFor(bucket, numFrames, buckets_, begin, end);
 
       for (size_t c = 0; c < channels_; ++c) {
-        float lo = interleaved[begin * channels_ + c];
+        // A sample that is not a number is silence, as a file's are read:
+        // toJson() would write it, and no page can parse that.
+        const auto at = [&](size_t i) {
+          const float v = interleaved[i * channels_ + c];
+          return std::isfinite(v) ? v : 0.0f;
+        };
+        float lo = at(begin);
         float hi = lo;
         for (size_t i = begin; i < end; ++i) {
-          const float v = interleaved[i * channels_ + c];
+          const float v = at(i);
           if (v < lo) lo = v;
           if (v > hi) hi = v;
         }

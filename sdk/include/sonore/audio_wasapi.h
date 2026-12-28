@@ -89,6 +89,26 @@ public:
    *  thread, which reopens something; the render thread only says so. */
   bool takeDeviceLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
 
+  /** [thread that opened it] True when what is open was opened as the system
+   *  default, and the default is another device now. Windows moves the default
+   *  to headphones as they go in and leaves this stream where it is. */
+  bool defaultMoved() const {
+    if (!client_ || defaultId_.empty()) return false;
+    IMMDeviceEnumerator* enumerator = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                (void**) &enumerator)) ||
+        !enumerator)
+      return false;
+    IMMDevice* device = nullptr;
+    std::wstring now;
+    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) && device) {
+      now = idOf(device);
+      device->Release();
+    }
+    enumerator->Release();
+    return !now.empty() && now != defaultId_; // none at all is not somewhere to go
+  }
+
   /** The output devices the machine has, in enumeration order. Index 0 is
    *  always the system DEFAULT, so a caller that never chooses still gets the
    *  device the user's OS settings point at. */
@@ -191,7 +211,11 @@ public:
     }
     // A chosen device that has since been unplugged falls back to the default
     // rather than refusing to make sound at all.
-    if (!device) hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    defaultId_.clear();
+    if (!device) {
+      hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+      if (device) defaultId_ = idOf(device);
+    }
     enumerator->Release();
     if (!device) return fail("no output device", hr);
 
@@ -311,10 +335,20 @@ public:
 
 private:
   friend struct WasapiOutputTest; // the device-loss test drives the loop with fakes
+  friend struct DefaultOutputTest; // tests/default_output_test.cpp says the default was another
 
   /** The failures that mean the endpoint is not coming back on its own. */
   static bool deviceGone(HRESULT hr) {
     return hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING;
+  }
+
+  /** The system's own name for an endpoint, or nothing. */
+  static std::wstring idOf(IMMDevice* device) {
+    LPWSTR id = nullptr;
+    if (FAILED(device->GetId(&id)) || !id) return std::wstring();
+    const std::wstring text(id);
+    CoTaskMemFree(id);
+    return text;
   }
 
   bool fail(const char* what, HRESULT hr) {
@@ -408,6 +442,7 @@ private:
   RenderFn render_;
   int deviceIndex_ = 0;
   std::string deviceName_;
+  std::wstring defaultId_; ///< The endpoint that was the default when open() took it; empty for a chosen one.
   IAudioClient* client_ = nullptr;
   IAudioRenderClient* renderClient_ = nullptr;
   HANDLE event_ = nullptr;

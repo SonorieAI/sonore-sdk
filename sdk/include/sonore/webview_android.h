@@ -100,7 +100,10 @@ public:
   bool captureKeys = false;
 
   WebViewHost() = default;
-  ~WebViewHost() { destroy(); }
+  ~WebViewHost() {
+    onMessage = nullptr; // whoever it told is being destroyed too
+    destroy();
+  }
   WebViewHost(const WebViewHost&) = delete;
   WebViewHost& operator=(const WebViewHost&) = delete;
 
@@ -163,6 +166,7 @@ public:
   }
 
   void destroy() {
+    holds_.letGo(onMessage);
     webviewdetail::live().erase(this);
     JNIEnv* e = env();
     jclass bridgeClass = android::bridgeClass();
@@ -264,6 +268,8 @@ private:
   bool ready_ = false;
   uint64_t frames_ = 0;
   bool heard_ = false;
+  /** What the page holds, let go of when it goes. */
+  bridgedetail::PageHolds holds_;
   std::string status_;
 };
 
@@ -274,7 +280,7 @@ inline void webviewdetail::deliver(WebViewHost* host, const std::string& json) {
     host->heard_ = true;
     __android_log_print(ANDROID_LOG_INFO, "sonore", "the page is talking to the plugin");
   }
-  if (host->onMessage) host->onMessage(parseBridgeMessage(json));
+  if (host->onMessage) host->holds_.deliver(host->onMessage, parseBridgeMessage(json));
 }
 
 } // namespace android

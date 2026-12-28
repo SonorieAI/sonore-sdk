@@ -43,6 +43,7 @@
 // a decoder, so they belong on a loader thread, never in process().
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -67,6 +68,7 @@
 #elif defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include "apple_channel_layout.h"
 #endif
 
 namespace sonore {
@@ -319,7 +321,8 @@ inline bool readMediaFoundation(const char* path, WavData* out, std::string* err
       DWORD length = 0;
       if (FAILED(buffer->Lock(&data, nullptr, &length)))
         return fail(out, error, "a decoded buffer could not be locked");
-      const bool fits = appendDecoded(data, length, fmt, dst, maxSamples);
+      const bool fits =
+          ::sonore::pathio::ifMemoryAllows([&] { return appendDecoded(data, length, fmt, dst, maxSamples); });
       buffer->Unlock();
       if (!fits) return fail(out, error, "the decoded audio is past the size ceiling");
     }
@@ -333,6 +336,29 @@ inline bool readMediaFoundation(const char* path, WavData* out, std::string* err
 }
 
 #elif defined(__APPLE__)
+
+/**
+ * Which of the file's channels comes first in a WAV's order, and so on; empty
+ * where it is that order already or the file does not say. AAC puts the centre
+ * first, and it came out of a WavData's left.
+ */
+inline std::vector<UInt32> waveOrder(ExtAudioFileRef file, UInt32 channels) {
+  UInt32 size = 0;
+  Boolean writable = 0;
+  if (channels < 3 ||
+      ExtAudioFileGetPropertyInfo(file, kExtAudioFileProperty_FileChannelLayout, &size, &writable) != noErr)
+    return {};
+  std::vector<UInt32> held((size_t) size / sizeof(UInt32) + 1);
+  if (ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileChannelLayout, &size, held.data()) != noErr) return {};
+  const std::vector<uint8_t> roles =
+      apple::rolesOfLayout(reinterpret_cast<const AudioChannelLayout*>(held.data()), size);
+  if (roles.size() != channels) return {};
+  std::vector<UInt32> order;
+  for (UInt32 c = 0; c < channels; ++c) order.push_back(c);
+  // A role's number is its bit in a WAV's channel mask, whose order this is.
+  std::sort(order.begin(), order.end(), [&](UInt32 a, UInt32 b) { return roles[a] < roles[b]; });
+  return std::is_sorted(order.begin(), order.end()) ? std::vector<UInt32>() : order;
+}
 
 inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
                              size_t maxSamples) {
@@ -366,7 +392,8 @@ inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
 
   // The client format is what ExtAudioFile converts TO: interleaved float at
   // the file's own rate and channel count, so there is no resampling and no
-  // remix -- the file as it is, in the one layout WavData holds. ExtAudioFile
+  // remix -- the file as it is, in the one layout WavData holds, which is why
+  // the channels are put in a WAV's order below. ExtAudioFile
   // also applies the container's priming and remainder, so an M4A comes out
   // the length it was encoded at.
   AudioStreamBasicDescription client;
@@ -383,6 +410,8 @@ inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
                               (UInt32) sizeof(client), &client) != noErr)
     return fail(out, error, "no decoder converts this file to float");
 
+  const std::vector<UInt32> order = waveOrder(file, channels);
+  std::vector<float> frame(channels);
   const UInt32 chunkFrames = 4096;
   std::vector<float> chunk((size_t) chunkFrames * channels);
   std::vector<float>& dst = out->samples;
@@ -399,7 +428,15 @@ inline bool readExtAudioFile(const char* path, WavData* out, std::string* error,
     const size_t count = (size_t) frames * channels;
     if (!roomFor(dst, count, maxSamples))
       return fail(out, error, "the decoded audio is past the size ceiling");
-    dst.insert(dst.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
+    for (size_t at = 0; !order.empty() && at < count; at += channels) {
+      std::copy_n(chunk.begin() + (std::ptrdiff_t) at, channels, frame.begin());
+      for (UInt32 c = 0; c < channels; ++c) chunk[at + c] = frame[order[c]];
+    }
+    if (!::sonore::pathio::ifMemoryAllows([&] {
+          dst.insert(dst.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
+          return true;
+        }))
+      return fail(out, error, "there is not enough memory for the decoded audio");
   }
   if (dst.empty()) return fail(out, error, "the file decoded to no audio");
   out->numChannels = (uint16_t) channels;

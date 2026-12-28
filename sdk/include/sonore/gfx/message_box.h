@@ -41,8 +41,8 @@
 //
 // RUN on Windows: TaskDialog, MessageBoxW and the drawn box, each async and
 // dismissed by a posted click; the sync form dismissed from another thread;
-// ScopedMessageBox closing a box and suppressing its callback. NSAlert and
-// zenity/kdialog are compiled only.
+// ScopedMessageBox closing a box and suppressing its callback. The NSAlert,
+// and what zenity and kdialog are asked and answer, in message_box_test.
 #pragma once
 
 #include <atomic>
@@ -57,6 +57,7 @@
 #include <vector>
 
 #include "../message_manager.h"
+#include "../path_io.h"
 #include "alert.h"
 #include "document_window.h"
 
@@ -77,13 +78,9 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #else
-#include <cerrno>
 #include <csignal>
-#include <spawn.h>
-#include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include "../dialog_program.h"
 extern char** environ;
 #endif
 
@@ -619,27 +616,42 @@ Ret objc(id target, const char* selector, Args... args) {
   return reinterpret_cast<Fn>(objc_msgSend)(target, sel_registerName(selector), args...);
 }
 
-/** NSAlert, run modally on the main thread. -1 if AppKit is not there. */
-inline int runAlert(const MessageBoxOptions& options, Session* session) {
+/** The NSAlert for a box, not yet shown; the caller releases it. Null if
+ *  AppKit is not there. */
+inline id makeAlert(const MessageBoxOptions& options) {
   Class alertClass = objc_getClass("NSAlert");
   Class stringClass = objc_getClass("NSString");
-  if (!alertClass || !stringClass) return -1;
-  id pool = objc<id>(objc<id>((id) objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+  if (!alertClass || !stringClass) return nullptr;
   auto ns = [stringClass](const std::string& s) {
-    return objc<id>((id) stringClass, "stringWithUTF8String:", s.c_str());
+    return objc<id>((id) stringClass, "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
   };
   id alert = objc<id>(objc<id>((id) alertClass, "alloc"), "init");
+  if (!alert) return nullptr;
+  // NSAlertStyleWarning 0, Informational 1, Critical 2.
+  objc<void>(alert, "setAlertStyle:",
+             (unsigned long) (options.getIconType() == MessageBoxIconType::WarningIcon ? 0 : 1));
+  objc<void>(alert, "setMessageText:", ns(options.getTitle()));
+  objc<void>(alert, "setInformativeText:", ns(options.getMessage()));
+  const int count = (std::max)(1, options.getNumButtons());
+  for (int i = 0; i < count; ++i) {
+    id button = objc<id>(alert, "addButtonWithTitle:",
+                         ns(options.getNumButtons() ? options.getButtonText(i) : std::string("OK")));
+    // The first is Return's and the last Escape's, whatever they are called:
+    // AppKit gives Escape to a button named "Cancel" and to no other, so a
+    // Yes/No box could not be left from the keyboard.
+    if (count > 1 && button && (i == 0 || i == count - 1))
+      objc<void>(button, "setKeyEquivalent:", ns(i == 0 ? "\r" : "\x1b"));
+  }
+  return alert;
+}
+
+/** NSAlert, run modally on the main thread. -1 if AppKit is not there. */
+inline int runAlert(const MessageBoxOptions& options, Session* session) {
+  id pool = objc<id>(objc<id>((id) objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+  id alert = makeAlert(options);
   int result = -1;
   if (alert) {
-    // NSAlertStyleWarning 0, Informational 1, Critical 2.
-    objc<void>(alert, "setAlertStyle:",
-               (unsigned long) (options.getIconType() == MessageBoxIconType::WarningIcon ? 0 : 1));
-    objc<void>(alert, "setMessageText:", ns(options.getTitle()));
-    objc<void>(alert, "setInformativeText:", ns(options.getMessage()));
     const int count = (std::max)(1, options.getNumButtons());
-    for (int i = 0; i < count; ++i)
-      objc<id>(alert, "addButtonWithTitle:",
-               ns(options.getNumButtons() ? options.getButtonText(i) : std::string("OK")));
     if (session) {
       std::lock_guard<std::mutex> lock(session->mutex);
       session->running = true;
@@ -661,73 +673,19 @@ inline int runAlert(const MessageBoxOptions& options, Session* session) {
 
 #else
 
-/** A program on the PATH, or empty. */
-inline std::string findOnPath(const char* program) {
-  const char* path = std::getenv("PATH");
-  if (!path) return std::string();
-  std::string all(path);
-  size_t start = 0;
-  while (start <= all.size()) {
-    size_t end = all.find(':', start);
-    if (end == std::string::npos) end = all.size();
-    std::string dir = all.substr(start, end - start);
-    if (!dir.empty()) {
-      const std::string candidate = dir + "/" + program;
-      if (access(candidate.c_str(), X_OK) == 0) return candidate;
-    }
-    start = end + 1;
+/** Text for kdialog, which reads "\\n" in a message as a line break and
+ *  "\\\\" as one backslash. */
+inline std::string kdialogText(const std::string& text) {
+  std::string out;
+  for (char c : text) {
+    if (c == '\\') out += c;
+    out += c;
   }
-  return std::string();
+  return out;
 }
 
-/** Run a dialog program, recording its pid so close() can end it; returns
- *  the exit status (or -1) and what it printed. */
-inline int runProcess(const std::vector<std::string>& args, Session* session, std::string* out) {
-  std::vector<char*> argv;
-  for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-  argv.push_back(nullptr);
-  int pipeFds[2] = {-1, -1};
-  if (pipe(pipeFds) != 0) return -1;
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, pipeFds[1], 1);
-  posix_spawn_file_actions_addclose(&actions, pipeFds[0]);
-  pid_t pid = -1;
-  const int spawned = posix_spawn(&pid, args[0].c_str(), &actions, nullptr, argv.data(), environ);
-  posix_spawn_file_actions_destroy(&actions);
-  close(pipeFds[1]);
-  if (spawned != 0) {
-    close(pipeFds[0]);
-    return -1;
-  }
-  bool dismiss = false;
-  if (session) {
-    std::lock_guard<std::mutex> lock(session->mutex);
-    session->child = pid;
-    dismiss = session->dismissed;
-  }
-  if (dismiss) kill(pid, SIGTERM);
-  char buffer[512];
-  for (;;) {
-    const ssize_t n = read(pipeFds[0], buffer, sizeof(buffer));
-    if (n <= 0) break;
-    if (out && out->size() < 4096) out->append(buffer, (size_t) n);
-  }
-  close(pipeFds[0]);
-  int status = 0;
-  bool reaped = true;
-  while (waitpid(pid, &status, 0) < 0) {
-    if (errno == EINTR) continue;
-    reaped = false; // reaped elsewhere (SIGCHLD ignored): no answer to read
-    break;
-  }
-  if (session) {
-    // Before anything could reuse the pid: close() must never signal it.
-    std::lock_guard<std::mutex> lock(session->mutex);
-    session->child = -1;
-  }
-  return reaped && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
+using ::sonore::detail::dialogprogram::findOnPath;
+using ::sonore::detail::dialogprogram::runProcess;
 
 /** zenity or kdialog: the index pressed, -1 if it could not be shown, -2 if
  *  neither program can show this box (the drawn one should). */
@@ -754,7 +712,9 @@ inline int runDesktopDialog(const MessageBoxOptions& options, Session* session) 
     for (int i = 1; i < count - 1; ++i) args.push_back("--extra-button=" + label(i));
     std::string printed;
     const int status = runProcess(args, session, &printed);
-    if (status < 0) return -1;
+    // 1 is every button but the first; more is zenity's own failure (255: it
+    // would not take the arguments), and nobody has answered.
+    if (status < 0 || status > 1) return -1;
     if (status == 0) return 0;
     while (!printed.empty() && (printed.back() == '\n' || printed.back() == '\r')) printed.pop_back();
     for (int i = 1; i < count - 1; ++i)
@@ -766,10 +726,14 @@ inline int runDesktopDialog(const MessageBoxOptions& options, Session* session) 
     std::vector<std::string> args{kdialog, "--title", options.getTitle()};
     if (count == 1) {
       args.push_back(options.getIconType() == MessageBoxIconType::WarningIcon ? "--sorry" : "--msgbox");
-      args.push_back(options.getMessage());
+      args.push_back(kdialogText(options.getMessage()));
+      if (label(0) != "OK") { // an old kdialog has no such option
+        args.push_back("--ok-label");
+        args.push_back(label(0));
+      }
     } else {
       args.push_back(count == 2 ? "--yesno" : "--yesnocancel");
-      args.push_back(options.getMessage());
+      args.push_back(kdialogText(options.getMessage()));
       args.push_back("--yes-label");
       args.push_back(label(0));
       args.push_back("--no-label");
@@ -780,8 +744,8 @@ inline int runDesktopDialog(const MessageBoxOptions& options, Session* session) 
       }
     }
     const int status = runProcess(args, session, nullptr);
-    if (status < 0) return -1;
-    return count == 1 ? 0 : (status >= 0 && status < count ? status : count - 1);
+    if (status < 0 || status > 2) return -1;
+    return count == 1 ? 0 : (std::min)(status, count - 1);
   }
   return -2;
 }
@@ -794,8 +758,6 @@ inline void dismiss(const std::shared_ptr<Session>& session) {
 #if defined(_WIN32)
   HWND dialog = nullptr;
   bool taskDialog = false;
-#elif !defined(__APPLE__)
-  pid_t child = -1;
 #endif
   bool running = false;
   {
@@ -809,7 +771,7 @@ inline void dismiss(const std::shared_ptr<Session>& session) {
 #elif defined(__APPLE__)
     running = session->running;
 #else
-    child = session->child;
+    if (session->child > 0) kill(session->child, SIGTERM);
 #endif
   }
   (void) running;
@@ -822,8 +784,6 @@ inline void dismiss(const std::shared_ptr<Session>& session) {
   if (running)
     if (id app = objc<id>((id) objc_getClass("NSApplication"), "sharedApplication"))
       objc<void>(app, "abortModal");
-#else
-  if (child > 0) kill(child, SIGTERM);
 #endif
 }
 

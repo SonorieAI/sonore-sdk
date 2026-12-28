@@ -42,16 +42,25 @@ public:
     android::keepScreenOn(activity);
     tellHostInfo(app_);
     // The parameters' defaults before anything reads them: the editor opens
-    // before the audio does, and prepare() is what sets them otherwise.
-    initialiseParams(app_);
+    // before the audio does, and prepare() is what sets them otherwise. Then
+    // the sound the app was left with.
+    beginSession(app_, false);
     clapwrap::primeParamsBlock(&app_.instance);
     if (!kDesc.isInstrument && !android::hasPermission(kRecordAudio))
       android::requestPermission(kRecordAudio);
     startMidi(app_);
   }
 
-  void started() override { startSound(); }
-  void stopped() override { stopSound(); }
+  void started() override {
+    inFront_ = true;
+    startSound();
+  }
+  /** The sound is kept here: an app nobody sees is ended without a word. */
+  void stopped() override {
+    inFront_ = false;
+    stopSound();
+    saveSession();
+  }
 
   /** Back from the permission dialog, among other things: the input opens now
    *  if it may. */
@@ -86,7 +95,13 @@ public:
 
   void frame() override {
     if (app_.instance.guiCreated && !app_.instance.guiIsNative) app_.instance.webview.tick();
-    if (!running_) return;
+    if (!running_) {
+      // An output that would not open, on a route not ready yet, is asked for
+      // about once a second until it does, or the app stays silent until it is
+      // left and come back to.
+      if (inFront_ && ++frames_ % 60 == 0) startSound();
+      return;
+    }
     // A route that went away under the stream -- headphones pulled, an
     // interface unplugged: reopened on the new one.
     if (audio_.takeDeviceLost()) {
@@ -116,11 +131,14 @@ private:
 
   void startSound() {
     if (running_) return;
+    dropUnplayedMidi(app_);
     running_ = startAudio(app_, audio_, -1, /*remember=*/false);
     if (!running_) {
-      android::log("audio unavailable: %s", audio_.error().c_str());
+      if (audio_.error() != saidWhy_) android::log("audio unavailable: %s", audio_.error().c_str());
+      saidWhy_ = audio_.error();
       return;
     }
+    saidWhy_.clear();
     android::log("audio: %s, %.0f Hz, %u frames a burst", audio_.deviceName().c_str(), audio_.sampleRate(),
                  audio_.bufferFrames());
     updateInput();
@@ -159,8 +177,10 @@ private:
   App app_;
   PlatformAudio audio_;
   bool running_ = false;
+  bool inFront_ = false; ///< The app is on screen, and is to be heard.
   bool warnedSpeaker_ = false;
   uint64_t frames_ = 0;
+  std::string saidWhy_; ///< Why there is no sound, once said: it is asked for again and again.
 };
 
 } // namespace standalone

@@ -245,7 +245,10 @@ ${RULES.map(([t, b]) => `- **${t}** ${b}`).join("\n")}
 
 \`\`\`cmake
 add_subdirectory(sdk)
-sonore_add_plugin(MyPlugin SOURCES plugin.cpp)   # CLAP, VST3, AU, LV2, standalone
+# One target for each format you name; AU also wants AU_SUBTYPE and AU_MANUFACTURER.
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp
+  CLAP MyPlugin VST3 MyPluginVST3 LV2 MyPluginLV2)
+sonore_add_standalone(MyPluginApp SOURCES plugin.cpp)
 \`\`\`
 
 \`npm run verify:sdk\` builds the examples, runs the DSP measurements, drives the
@@ -436,7 +439,10 @@ ${RULES.map(([t, b]) => `- **${t}** ${b}`).join("\n")}
 
 \`\`\`cmake
 add_subdirectory(sdk)
-sonore_add_plugin(MyPlugin SOURCES plugin.cpp)   # CLAP, VST3, AU, LV2, standalone
+# One target for each format you name; AU also wants AU_SUBTYPE and AU_MANUFACTURER.
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp
+  CLAP MyPlugin VST3 MyPluginVST3 LV2 MyPluginLV2)
+sonore_add_standalone(MyPluginApp SOURCES plugin.cpp)
 \`\`\`
 
 ## Done means built and validated

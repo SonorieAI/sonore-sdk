@@ -125,7 +125,7 @@ sdk/
     standalone.h      a runnable app: window + faceplate + OS audio, no DAW
     audio_wasapi.h    Windows output (WASAPI shared mode, event driven)
     audio_alsa.h      Linux output (ALSA, dlopened: no dev packages)
-    audio_coreaudio.h macOS output (the HAL output AudioUnit): compiled, never heard
+    audio_coreaudio.h macOS output (the HAL output AudioUnit)
     wav.h             WAV read/write (8/16/24/32-bit PCM and float in, float out)
     -- beyond a plugin: what an application, a host or a tool built on it needs --
     host.h, host_au.h hosting CLAP, VST3, LV2, LADSPA and (macOS) Audio Units
@@ -140,7 +140,7 @@ sdk/
     analytics.h, audio_workgroup.h, unit_test.h, leak_detector.h
     gfx/              the native GUI: widgets, menus, toolbars, colour selector, code editor,
                       text areas with bidi and complex-script shaping, JPEG/GIF/PNG/SVG,
-                      desktop windows and message boxes, OpenGL, video, accessibility
+                      desktop windows and message boxes, OpenGL, Metal, video, accessibility
   third_party/clap/   the CLAP headers (MIT, vendored)
   third_party/vst3/   Steinberg's C ABI header (BSD-3, vendored)
   third_party/lv2/    the LV2 headers (ISC, vendored)
@@ -205,11 +205,10 @@ and reports what a DAW made of them -- in a REAPER profile of its own, never
 yours (see "Verifying" below).
 
 What has run where: everything on Windows; Linux in CI (X11 under xvfb);
-macOS and the Audio Unit wrapper only in CI that is not running at the
-moment, and the Mac-only parts written since (Audio Unit hosting, workgroups,
-VoiceOver, input methods) compiled against the repo's Apple shims and never
-run -- `tests/mac_host_selftest.cpp` and `tests/mac_input_selftest.cpp` are
-the first things to run on a Mac.
+macOS in CI and on an Intel MacBook with macOS 15, the Mac-only parts included
+(Audio Unit hosting, workgroups, VoiceOver, input methods):
+`tests/mac_host_selftest.cpp` and `tests/mac_input_selftest.cpp` are two of
+the tests there.
 
 ## Writing a plugin
 
@@ -348,20 +347,22 @@ void setTransport(const sonore::TransportInfo& t);
 The rest of the optional hooks work the same way: declare one and the
 wrappers find it at compile time; leave it out and nothing is paid. The
 `const` matters -- the wrappers look for these on a const DSP, and a
-non-const `latencySamples()`, `tailSamples()`, `saveState()` or
+non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 `gainReduction()` is a compile error that says so.
 
 | Declare | and |
 | --- | --- |
+| `float readout(int index) const` | what a parameter marked `readOnly` shows: asked after every block, in its own units. Hosts and the editor follow it, nobody can write to it, and no session or preset keeps it. The ducker example has one |
 | `int latencySamples() const` | the host is told the delay, and told again when it changes |
-| `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render |
+| `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render; `INT_MAX` for one that never ends |
 | `float gainReduction() const` | the page's `sonore.gr` / `onGR(cb)` shows it, in positive dB: forward a dynamics class's own (`return comp.gainReduction();`) and a gain-reduction meter has something to read |
 | `void reset()` | a host's "start over" calls it instead of `prepare()` (see below) |
-| `void saveState(sonore::StateBag&) const` / `void loadState(const sonore::StateBag&)` | extra state (a file path, a learned value) is saved with the session; include `<sonore/state_bag.h>` before the struct |
+| `void saveState(sonore::StateBag&) const` / `void loadState(const sonore::StateBag&)` | extra state (a learned value; a file path, through `setFile()`) is saved with the session; include `<sonore/state_bag.h>` before the struct |
 | `bool consumeStateDirty()` | the host is told the extra state changed, so it offers to save |
 | `void loadFile(const char* purpose, const char* path)` | the page's file picker (`sonore.chooseFile(purpose)`) delivers a path |
 | `void setHostInfo(const sonore::HostInfo&)` / `void setTrackInfo(const sonore::TrackInfo&)` | which host, which track (name, colour) |
 | `int voiceCapacity() const` | a CLAP host learns the polyphony (voice-info), for voice stacking and MPE allocation |
+| `std::string noteName(int key) const` | the host's piano roll names the keys ("Kick", "Snare"); empty for a key without a name. CLAP, and VST3 for a plugin with factory presets |
 | `process(AudioBlock<float>& io, AudioBlock<float>& sidechain, const float* p)` | a second, key input bus |
 | `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, aux outputs, MPE expression, offline flag |
 | `process(AudioBlock<double>& io, const float* p)` | 64-bit processing where the host offers it; the toolkit's processors have double forms (`BiquadT<double>`, `DelayLine<N, double>`, `Oversampler<2, 33, double>`, ...) for a DSP written as a template |
@@ -466,7 +467,8 @@ the DAW:
 `PluginDescriptor::editor` overrides the choice (`EditorKind::Native` for a
 page you want to skip, `EditorKind::Web` for a webview without a page, which
 shows a generated panel), and `editorLimits` sets the size range. The
-standalone application always shows the webview, generated panel included.
+standalone application shows a plugin's own native editor (`createEditor`), and
+the webview otherwise, generated panel included.
 
 What the page gets:
 
@@ -476,12 +478,14 @@ What the page gets:
 | `sonore.get(i)` / `set(i, v)` | plain-value access |
 | `sonore.begin(i)` / `end(i)` | gestures: one undo step per drag |
 | `sonore.on(cb)` | `cb(values, index, value)` on any change, from the UI *or* host automation |
+| `sonore.onIndication(cb)` | `cb(index, indication)` when a CLAP host marks a control: a hardware knob mapped to it, or its automation; also in each parameter's `indication`, `color` being the one to draw |
 | `sonore.onLevel(cb)` / `onVU(cb)` | meters, up to ~30 times a second -- when the level moves; a silent or steady signal sends nothing new, so do not use it as a clock |
 | `sonore.onGR(cb)` / `sonore.gr` | gain reduction in positive dB, from a DSP that declares `gainReduction() const`; 0 otherwise |
 | `sonore.onSpectrum(cb, {input})` / `sonore.spectrumFrame` | the output's spectrum (and the input's, when asked): 256 dBFS points on a fixed log grid, 20 Hz to 20 kHz, a full-scale sine reading 0 dBFS. The plugin measures nothing until the first call (`spectrum_feed.h`) |
 | `sonore.format(i, v)` | the same text the host shows |
 | `sonore.noteOn/noteOff` | on-screen keyboards for instruments |
 | `sonore.presets` / `loadPreset(i)` | factory preset names, applied C++-side |
+| `sonore.onPresets(cb)`, `loadUserPreset(id)`, `saveUserPreset(name)`, `renameUserPreset(id, name)`, `deleteUserPreset(id)`, `duplicateUserPreset(id)`, `importPreset()`, `exportPreset()`, `showPresetFolder()` | the user's own presets, for a preset menu on the page (not in LV2) |
 | `'sonore:ready'` event | fired once the bridge exists |
 
 A page written in TypeScript references `sonore/sonore.d.ts`, installed with the
@@ -508,8 +512,9 @@ Per platform:
   plugin refuse to load on half the distributions. It also means the SDK builds
   with no GTK dev packages installed.
 - **macOS**: WKWebView, driven through the Objective-C **runtime** rather than
-  written in Objective-C, so a generated project stays plain C++ with no `.mm`
-  file and no mixed-language build.
+  written in Objective-C, so a generated project stays plain C++. The one `.mm`
+  file is the SDK's own (`cmake/au_view_factory.mm`), which `sonore_add_au()`
+  compiles into an Audio Unit so that a host can find its editor.
 
 Only *embedded* windows are supported (floating is refused): it is what every
 host implements, and a second window lifetime is a second one to get wrong.
@@ -590,12 +595,16 @@ executable built from the same source**: hosts read the TTL to learn the port
 layout before loading code, so metadata that disagrees with `connect_port()` is
 a crash, and generating both from one descriptor makes disagreement impossible.
 
-The standalone opens the plugin's webview face in its own window with live OS
-audio. An effect opens on silence and says how to feed it: `--input <file>`
+The standalone opens the plugin's face in its own window with live OS audio: its
+webview page, or the native editor it draws itself, under a bar that picks the
+output, the input and the MIDI keyboard. An effect opens on silence and says how
+to feed it: `--input <file>`
 plays a file through it (at the file's own rate, which must be the device's --
 48 kHz in the offline modes), `--input-device <n>` takes a live input (`--inputs`
 lists them), and `--test-signal` plays a built-in source (a saw arpeggio,
-harmonically rich enough that filters and drive are audible). `--help` lists
+harmonically rich enough that filters and drive are audible). The sound is
+kept when the window closes and opened with the next time; `--fresh` starts from
+the plugin's defaults. `--help` lists
 every option: devices, ASIO, MIDI ports and files, capture, and the track the
 plugin is told it is on. Instruments are played from the
 on-screen keyboard the generated page grows for them. And because an app
@@ -622,9 +631,9 @@ built this way exports every format's -- the `.clap` also answers
 | --- | --- | --- |
 | CLAP | MIT headers | proven on Windows + Linux |
 | VST3 | Steinberg **C ABI** header, BSD-3 | proven on Windows + Linux |
-| AU | Apple frameworks | proven on macOS CI: `auval` passes six of the eight example AUs (not yet run on the sampler and reverb), zero warnings |
+| AU | Apple frameworks | proven on macOS CI: `auval` passes six of the nine example AUs (not yet run on the sampler, the reverb and the showcase), zero warnings |
 | LV2 | ISC headers | proven on Windows + Linux |
-| AAX | Avid's AAX SDK, the developer's own copy, **not vendored** | AAX Native, mono and stereo: every example builds on Windows against SDK 2.9.0, see below |
+| AAX | Avid's AAX SDK, the developer's own copy, **not vendored** | AAX Native, mono and stereo: every example builds on Windows against SDK 2.8 to 2.10, see below |
 
 VST3 is built against Steinberg's one-file C ABI rather than their C++ SDK: the
 header is BSD-3, so the wrapper is our code and the plugin links no framework.
@@ -634,7 +643,7 @@ VST3; the VST name and logo are optional and follow their usage guidelines.
 **AAX is built against the developer's own copy of Avid's SDK.** Avid gives the
 AAX SDK to registered developers (developer.avid.com/aax), under their licence
 or the GPLv3, and this repository does not carry it. `aax_wrapper.h` is our
-code, written against SDK 2.9.0; `sonore_add_aax()` compiles it, with the AAX
+code, for SDK 2.8 and later; `sonore_add_aax()` compiles it, with the AAX
 library built from the SDK's sources, when `SONORE_AAX_SDK_ROOT` points at the
 unpacked SDK, and skips loudly when it does not:
 
@@ -881,13 +890,16 @@ any parity claim, including one made in this file.
 ## Versions and compatibility
 
 The SDK follows [Semantic Versioning](https://semver.org) from 1.0.0, and the
-version a build has is `SONORE_SDK_VERSION` (`version.h`). What a number
-promises:
+version a build has is `SONORE_SDK_VERSION` (`version.h`). A release is a tag,
+such as `v1.0.0`; `main` is the newest one. `develop` is on the way to the next,
+and its version ends in `-dev`. [Versions and compatibility](docs/guides/versions.md) says how to get
+one and where its documentation is. What a number promises:
 
 - **Within 1.x, code that built keeps building.** The public API -- what is
-  in `namespace sonore` and its named sub-namespaces, outside any `detail`
-  namespace, plus the CMake helpers -- is not removed or changed in a way that
-  breaks a caller. A minor version adds; a patch fixes.
+  in `namespace sonore` and its named sub-namespaces, the CMake helpers, the
+  `SONORE_NUM_PARAMS` and `SONORE_UI_*` macros, and what a plugin supplies as
+  `kDesc` and `SonoreDsp` -- is not removed or changed in a way that breaks a
+  caller. A minor version adds; a patch fixes.
 - **Nothing is removed without a warning first.** A part of the API on its
   way out is marked `SONORE_DEPRECATED("<version>: use <replacement>")` for at
   least one minor release, keeps working while it is, and goes only in the
@@ -899,8 +911,11 @@ promises:
   lists it under "Changes that can affect an existing plugin", and a fix that
   would change a saved session's sound is a decision for the plugin, not a
   silent default.
-- **Not covered:** anything in a `detail` namespace, the tests, the scripts,
-  the feature map, and behaviour the documentation calls unspecified.
+- **Not covered:** anything in a namespace whose name is or ends in `detail`;
+  the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`, `auv3`, `aax`,
+  `lv2`, `lv2ui`) and `wasm_abi.h`, beyond the hooks and macros the
+  documentation describes; the tests, the scripts, the feature map, and
+  behaviour the documentation calls unspecified.
 
 ## Licensing
 

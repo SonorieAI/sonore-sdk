@@ -793,6 +793,12 @@ private:
  * and createPipe may not: from inside a callback they return false, and a
  * client that reconnects when the link drops does it from a thread of its
  * own.
+ *
+ * A callback may delete the connection, as a server's client that is done
+ * with in connectionLost() does: nothing more is delivered, and the thread
+ * ends when the callback returns. One that deletes itself there ends its
+ * destructor's connection with disconnect(-1, false): the plain form calls
+ * connectionLost(), which would delete it a second time.
  */
 class InterprocessConnection {
 public:
@@ -805,7 +811,12 @@ public:
   }
   /** Disconnects without calling connectionLost(): by now the subclass is
    *  gone, which is why it must disconnect() in its own destructor. */
-  virtual ~InterprocessConnection() { disconnect(-1, false); }
+  virtual ~InterprocessConnection() {
+    disconnect(-1, false);
+    // Still there only when this is that thread, inside a callback. It was
+    // left to std::thread's destructor, which ends the program.
+    if (thread_.joinable()) thread_.detach();
+  }
   ///@{
   /** Not copyable: the connection's thread holds a pointer to this
    *  object. */
@@ -889,7 +900,7 @@ public:
       }
       thread_.join();
     }
-    if (notify) notifyLost();
+    if (notify && !notifyLost()) return;
     std::lock_guard<std::mutex> writing(writeMutex_); // no send is using them
     std::lock_guard<std::mutex> lock(transportMutex_);
     socket_.reset();
@@ -1000,19 +1011,31 @@ private:
     abandoned_ = false;
     lostNotified_ = false;
     madeNotified_ = false;
+    // The new thread waits until thread_ holds it. A connectionMade() that
+    // disconnected at once read thread_ -- joinable()? -- while this thread
+    // was still moving the new one into it: a data race, and the callback
+    // could see the old, empty thread, decide it was not inside one, and
+    // release the socket from under its own read.
+    assigned_.store(false, std::memory_order_relaxed);
     thread_ = std::thread([this] {
+      while (!assigned_.load(std::memory_order_acquire)) std::this_thread::yield();
       threadId_ = std::this_thread::get_id();
       run();
     });
+    assigned_.store(true, std::memory_order_release);
   }
 
-  void notifyLost() {
+  /** False when connectionLost() deleted this. */
+  bool notifyLost() {
     connected_ = false;
     if (madeNotified_.load() && !lostNotified_.exchange(true)) {
+      const std::weak_ptr<char> alive = lifetime_;
       losingOn_ = std::this_thread::get_id();
       connectionLost();
+      if (alive.expired()) return false;
       losingOn_ = std::thread::id();
     }
+    return true;
   }
 
   void run() {
@@ -1025,7 +1048,11 @@ private:
     }
     connected_ = true;
     madeNotified_ = true;
+    // Expired after a callback that deleted this, when nothing here may be
+    // read any more -- `stop_` least of all.
+    const std::weak_ptr<char> alive = lifetime_;
     connectionMade();
+    if (alive.expired()) return;
     ipcdetail::FrameDecoder decoder(magic_, maxMessageSize_);
     std::vector<uint8_t> buffer(65536);
     bool lost = false;
@@ -1048,15 +1075,16 @@ private:
         lost = true;
         break;
       }
-      const bool ok = decoder.feed(buffer.data(), (size_t) got, [this](const std::vector<uint8_t>& message) {
-        if (!stop_.load()) messageReceived(message);
+      const bool ok = decoder.feed(buffer.data(), (size_t) got, [this, &alive](const std::vector<uint8_t>& message) {
+        if (!alive.expired() && !stop_.load()) messageReceived(message);
       });
+      if (alive.expired()) return;
       if (!ok) {
         lost = true; // the framing is gone: so is the connection
         break;
       }
     }
-    if (lost && !stop_.load()) notifyLost();
+    if (lost && !stop_.load() && !notifyLost()) return;
     connected_ = false;
   }
 
@@ -1068,6 +1096,7 @@ private:
   std::unique_ptr<StreamingSocket> socket_;
   std::unique_ptr<NamedPipe> pipe_;
   std::thread thread_;
+  std::atomic<bool> assigned_{false}; // thread_ holds the running thread (see start)
   std::atomic<std::thread::id> threadId_{std::thread::id()};
   std::atomic<std::thread::id> losingOn_{std::thread::id()}; // the thread inside connectionLost
   std::atomic<bool> stop_{false};
@@ -1075,6 +1104,8 @@ private:
   std::atomic<bool> connected_{false};
   std::atomic<bool> madeNotified_{false};
   std::atomic<bool> lostNotified_{false};
+  /** Gone with this object: how its thread knows a callback deleted it. */
+  std::shared_ptr<char> lifetime_ = std::make_shared<char>('\0');
 };
 
 /**
@@ -1089,7 +1120,12 @@ public:
   InterprocessConnectionServer() = default;
   /** stop()s it. The subclass stops it in its own destructor too, since the
    *  thread calls its createConnectionObject(). */
-  virtual ~InterprocessConnectionServer() { stop(); }
+  virtual ~InterprocessConnectionServer() {
+    stop();
+    // Destroyed from createConnectionObject(): the thread ends once that
+    // returns, and the client it returned is still given its connection.
+    if (thread_.joinable()) thread_.detach();
+  }
   ///@{
   /** Not copyable: the server's thread holds a pointer to this object. */
   InterprocessConnectionServer(const InterprocessConnectionServer&) = delete;
@@ -1106,15 +1142,22 @@ public:
     if (!socket_.createListener(portNumber, bindAddress)) return false;
     stop_ = false;
     threadId_ = std::thread::id(); // not the last thread's, until the new one says
+    // Held until thread_ holds it, as InterprocessConnection::start(): a
+    // createConnectionObject() that stopped the server read thread_ while
+    // this thread was still writing it.
+    assigned_.store(false, std::memory_order_relaxed);
     thread_ = std::thread([this] {
+      while (!assigned_.load(std::memory_order_acquire)) std::this_thread::yield();
       threadId_ = std::this_thread::get_id();
-      while (!stop_.load()) {
+      const std::weak_ptr<char> alive = lifetime_; // expired: createConnectionObject() deleted this
+      while (!alive.expired() && !stop_.load()) {
         std::unique_ptr<StreamingSocket> client = socket_.waitForNextConnection(100);
         if (!client) continue;
         if (InterprocessConnection* connection = createConnectionObject())
           connection->initialiseWithSocket(std::move(client));
       }
     });
+    assigned_.store(true, std::memory_order_release);
     return true;
   }
 
@@ -1145,8 +1188,11 @@ private:
 
   StreamingSocket socket_;
   std::thread thread_;
+  std::atomic<bool> assigned_{false}; // thread_ holds the running thread
   std::atomic<std::thread::id> threadId_{std::thread::id()};
   std::atomic<bool> stop_{false};
+  /** Gone with this object: how its thread knows it was deleted. */
+  std::shared_ptr<char> lifetime_ = std::make_shared<char>('\0');
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1675,13 +1721,22 @@ struct NetworkServiceDiscovery {
         : type_(serviceTypeUID), timeoutMs_(serviceTimeoutMs > 0 ? serviceTimeoutMs : 5000) {
       socket_.setEnablePortReuse(true);
       listening_ = socket_.bindToPort(broadcastPort, bindAddress);
-      if (listening_) thread_ = std::thread([this] { run(); });
+      if (!listening_) return;
+      // Held until thread_ holds it: a callback that destroyed the list read
+      // thread_ while this one was still being moved into it.
+      thread_ = std::thread([this, stop = stop_] {
+        while (!assigned_.load(std::memory_order_acquire)) std::this_thread::yield();
+        run(*stop);
+      });
+      assigned_.store(true, std::memory_order_release);
     }
     /** Stops listening and waits for the thread, which may be inside the
-     *  change callback. */
+     *  change callback -- or, destroyed from that callback, lets it end after
+     *  it. It joined itself there, which throws: the program ended. */
     ~AvailableServiceList() {
-      stop_ = true;
-      if (thread_.joinable()) thread_.join();
+      *stop_ = true;
+      if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) thread_.join();
+      else if (thread_.joinable()) thread_.detach();
     }
     ///@{
     /** Not copyable: the thread holds a pointer to this object. */
@@ -1699,16 +1754,18 @@ struct NetworkServiceDiscovery {
     }
 
     /** Called on the list's thread whenever a service appears, changes or
-     *  goes. Safe to set at any time. */
+     *  goes. Safe to set at any time. It may destroy the list. */
     void setChangeCallback(std::function<void()> callback) {
       std::lock_guard<std::mutex> lock(mutex_);
       onChange_ = std::move(callback);
     }
 
   private:
-    void run() {
+    /** `stop` is the thread's own: the first thing read after a callback,
+     *  when the list may be gone. */
+    void run(const std::atomic<bool>& stop) {
       std::vector<uint8_t> buffer(2048);
-      while (!stop_.load()) {
+      while (!stop.load()) {
         bool changed = false;
         if (socket_.waitUntilReady(true, 100) == 1) {
           IPAddress sender;
@@ -1768,7 +1825,8 @@ struct NetworkServiceDiscovery {
     DatagramSocket socket_;
     bool listening_ = false;
     std::thread thread_;
-    std::atomic<bool> stop_{false};
+    std::atomic<bool> assigned_{false}; // thread_ holds the running thread
+    std::shared_ptr<std::atomic<bool>> stop_ = std::make_shared<std::atomic<bool>>(false);
     mutable std::mutex mutex_;
     std::vector<Service> services_;
     std::function<void()> onChange_;

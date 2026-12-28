@@ -42,20 +42,22 @@ const mapPath = join(root, "scripts", "feature-map.mjs");
  * name, not every type the implementation needed on the way there.
  */
 const NOT_A_CAPABILITY = new Set([
+  // The Windows accessibility bridge's own parts, behind its row.
+  "ReaderRequest", "ValueSide", "RangeSide",
   // ── Plain data, passed to or returned from something that IS a row ──
   //
   // A row describes something a plugin author looks for BY NAME. Nobody goes
   // looking for the struct a function takes; they go looking for the function.
   "ProcessSpec", "ParamInfo", "TransportInfo", "MidiMessage", "RpnMessage", "MpeZone",
-  "EditorHost", "EditorChoice", "CommandInfo", "FileEntry", "DateTime", "Uuid", "TreeNode",
+  "EditorHost", "StandaloneDevices", "EditorChoice", "CommandInfo", "FileEntry", "DateTime", "Uuid", "TreeNode",
   "TableColumn", "AccessibleInfo", "AccessibleNode", "CpuFeatures", "Display", "WidgetState",
   "MouseEvent", "KeyPress", "Shortcut", "StrokeStyle", "PremulColour", "Colour", "Point",
   "Rect", "PixelRect", "Transform", "Line", "ZipEntry", "FlexItem", "GridItem", "GridTrack",
   "PopupItem", "ScopeFrame", "TiledImage", "ColourStop", "Margin", "TrackSize", "SvgShape",
-  "PngImage", "WavData", "MidiFileData", "MidiFileEvent", "MidiTempoEvent", "MidiTrack",
+  "PngImage", "WavData", "MidiFileData", "MidiFileEvent", "MidiFileSysex", "MidiTempoEvent", "MidiTimeSignature", "MidiTrack",
   "SequenceEvent", "SampleData", "FileStamp", "FirWindowParams", "DeviceIdentity",
   "BridgeMessage", "MeterState", "BlockLevel", "HostInfo", "TrackInfo", "AuxBusInfo",
-  "PluginDescriptor", "PluginDescription", "HostedParam", "ParamEdit", "FileFilter",
+  "PluginDescriptor", "PluginDescription", "HostedParam", "HostedBus", "ParamEdit", "FileFilter",
   "NoteExpressionSpec", "Options", "Triple", "Preset",
 
   // ── Compile-time detectors ──
@@ -65,9 +67,9 @@ const NOT_A_CAPABILITY = new Set([
   "TakesMidi", "TakesSidechain", "TakesContext", "TakesDouble", "TakesDoubleCtx",
   "WantsTransport", "WantsHostInfo", "WantsTrackInfo", "WantsFile", "HasVoiceCapacity",
   "HasActiveVoices", "HasStateBag", "HasLatency", "HasTail", "HasPrepare", "HasReset",
-  "HasGainReduction", "HasPitchBendRange", "HasOldPitchBendRange", "HasVoiceCount",
+  "HasGainReduction", "HasReadout", "HasPitchBendRange", "HasOldPitchBendRange", "HasVoiceCount",
   "SonoreTakesMidi", "SonoreTakesContext", "SonoreTakesSidechain",
-  "SonoreWantsTransport", "SonoreHasLatency", "SonoreHasGainReduction",
+  "SonoreWantsTransport", "SonoreHasLatency", "SonoreHasGainReduction", "SonoreHasReadout",
 
   // ── Conditional storage ──
   //
@@ -75,15 +77,16 @@ const NOT_A_CAPABILITY = new Set([
   // sidechain signature emits neither. They are where the host writes, not a
   // capability anybody reaches for -- "sidechain input" is the row, and it is
   // claimed by the entry points, not by the arrays behind them.
-  "SonoreKeyStore", "SonoreKeyPool",
+  "SonoreKeyStore", "SonoreKeyPool", "SonoreContextStore",
 
   // ── The licence check's internals ──
   //
   // "Licensing" is the row somebody looks for. These are what it is built from:
   // an arbitrary-precision integer written for one modular exponentiation, the
-  // three lines of a .lic file, and the object holding the atomic flag the
-  // audio thread reads. Nobody goes looking for any of them by name.
-  "BigInt", "LicFile", "Gate",
+  // three lines of a .lic file, the object holding the atomic flag the audio
+  // thread reads, and the place in the demo each instance keeps. Nobody goes
+  // looking for any of them by name.
+  "BigInt", "LicFile", "Gate", "DemoClock",
 
   // ── One format's plumbing ──
   //
@@ -111,7 +114,7 @@ const NOT_A_CAPABILITY = new Set([
   // The CLAP and VST3 wrappers' views of one piece of a block longer than the
   // host promised -- its events, parameter queues and buses, offset to where
   // the piece starts: what the format rows are made of, nothing to look for.
-  "SliceEventsIn", "SliceEventsOut", "SliceEventList", "SliceParamQueue", "SliceParamChanges",
+  "SliceEventsIn", "SliceEventsOut", "SliceEventList", "SliceParamQueue", "AutomationCurve", "SliceParamChanges",
   // The hosting layer's lock-free hand-over of parameter changes and plugin
   // edits between threads: the "plugin hosting" row is what somebody looks for.
   "MpscQueue",
@@ -134,16 +137,16 @@ const NOT_A_CAPABILITY = new Set([
   // framing, system common sizes -- behind the "MIDI input" row.
   "StreamParser",
   "AudioComponentPlugInInstance", "ComponentIface", "ProcessorIface", "ControllerIface",
-  "ViewIface", "ViewScaleIface", "UnitInfoIface", "MidiMappingIface", "NoteExpressionIface",
-  "InfoListenerIface", "ContextRequirementsIface", "ComponentHandler", "ComponentHandler2Face",
-  "PlugFrame",
+  "ViewIface", "ViewScaleIface", "ViewEventIface", "ViewTimerIface", "UnitInfoIface", "MidiMappingIface", "NoteExpressionIface", "PhysicalMappingIface", "ViewFinderIface",
+  "InfoListenerIface", "ContextRequirementsIface", "ComponentHandler", "ComponentHandler2Face", "UnitHandlerFace",
+  "PlugFrame", "EditorLoop", "PendingParams",
   "ParameterChanges", "ParamQueue", "OutParameterChanges", "OutParamQueue", "EventList",
   "StateHeader", "BypassState",
   "Steinberg_IPlugView", "Steinberg_ViewRect", "Steinberg_Vst_Event",
   "Steinberg_Vst_NoteExpressionTypeInfo",
-  "Lv2Feature", "Lv2UiDescriptor", "Lv2UiIdleInterface", "Lv2UiResize", "UiInstance",
-  "Lv2WorkerInterface", "Lv2WorkerSchedule", "Lv2Log", "HostLv2Feature", "HostLv2Option", "HostLv2WorkerSchedule",
-  "HostLv2WorkerInterface", "HostLv2WorkRing", "HostLv2UiResize", "HostLv2UiDescriptor",
+  "Lv2Feature", "Lv2UiDescriptor", "Lv2UiIdleInterface", "Lv2UiResize", "Lv2UiTouch", "OpenUi", "UiInstance",
+  "Lv2WorkerInterface", "Lv2WorkerSchedule", "Lv2Log", "HostLv2Feature", "HostLv2Log", "HostLv2Option", "HostLv2WorkerSchedule",
+  "HostLv2WorkerInterface", "HostLv2WorkRing", "HostLv2UiResize", "HostLv2UiPortMap", "HostLv2UiTouch", "HostLv2UiDescriptor",
   "HostLv2UiIdle", "Lv2Plugin", "Lv2Port", "Lv2Preset", "ClapPlugin", "HostedPlugin",
   "Document",
 
@@ -164,7 +167,7 @@ const NOT_A_CAPABILITY = new Set([
 
   // ── Internal machinery of something that IS a row ──
   "HuffmanTable", "Inflater", "Rasteriser", "Edge", "Contour", "SysexAssembler",
-  "XlibApi", "CoreGraphicsApi", "Api", "LinearKernel", "ZeroOrderHoldKernel",
+  "XlibApi", "ErrorTrap", "WindowSession", "CoreGraphicsApi", "Api", "LinearKernel", "ZeroOrderHoldKernel",
   "ThumbnailBucket", "WaveformBucket", "HalfBandFilter", "ChebyshevSection",
   "Chebyshev2Section", "SampleStage", "Overlay", "PopupContent", "GroupTable",
   "Sysex7Assembler", "RpnDetector", "LambdaChangeListener",

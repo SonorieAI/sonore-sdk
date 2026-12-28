@@ -121,6 +121,16 @@ struct LandenSequence {
   }
 };
 
+/** The arithmetic-geometric mean of two positive numbers. */
+inline double agm(double a, double g) {
+  for (int i = 0; i < 32 && std::fabs(a - g) > 1e-16 * a; ++i) {
+    const double next = 0.5 * (a + g);
+    g = std::sqrt(a * g);
+    a = next;
+  }
+  return a;
+}
+
 inline bool validModulus(double k) { return k >= 0.0 && k < 1.0; }
 
 } // namespace detail
@@ -131,21 +141,22 @@ inline bool validModulus(double k) { return k >= 0.0 && k < 1.0; }
  *  handful of iterations. Infinite at k = 1. */
 inline double ellipticK(double k) {
   if (!(k >= 0.0 && k <= 1.0)) return std::numeric_limits<double>::quiet_NaN();
-  double a = 1.0, g = std::sqrt((1.0 - k) * (1.0 + k));
+  const double g = std::sqrt((1.0 - k) * (1.0 + k));
   if (g == 0.0) return std::numeric_limits<double>::infinity();
-  for (int i = 0; i < 32 && std::fabs(a - g) > 1e-16 * a; ++i) {
-    const double next = 0.5 * (a + g);
-    g = std::sqrt(a * g);
-    a = next;
-  }
-  return detail::kHalfPi / a;
+  return detail::kHalfPi / detail::agm(1.0, g);
 }
 
 /** K(k) and K'(k) = K(k'), together: the ratio K'/K is the imaginary
  *  period that the elliptic design's degree equation is written in. */
 inline void ellipticIntegralK(double k, double& K, double& Kprime) {
   K = ellipticK(k);
-  Kprime = ellipticK(std::sqrt((1.0 - k) * (1.0 + k)));
+  // From k itself, pi / (2 AGM(1, k)): the complement of the complement is k.
+  // Through k' = sqrt(1 - k^2) a small k lost its digits to the 1 -- K' was
+  // 2e-5 out at k = 1e-7 and infinite below 1e-8, which is where the k1 of a
+  // filter with a small ripple and a deep stopband lies.
+  Kprime = k >= 0.0 && k <= 1.0 ? (k > 0.0 ? detail::kHalfPi / detail::agm(1.0, k)
+                                           : std::numeric_limits<double>::infinity())
+                                : std::numeric_limits<double>::quiet_NaN();
 }
 
 /** cd(u K, k): the Jacobi cd function, argument in quarter periods. */

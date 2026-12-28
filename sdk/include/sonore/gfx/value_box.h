@@ -33,6 +33,10 @@
 // without a dialog. That is Return's answer. Clicking away from the field
 // takes the keyboard with it, and a field left open without one is stuck --
 // so there the field closes on the old value, as the reference's does.
+//
+// And one nobody changed is not a value anybody entered. What is shown is
+// rounded: a field opened over 2304.7 Hz and left again wrote 2.30 kHz into the
+// parameter, and an edit into the host's undo history, for a look.
 #pragma once
 
 #include <functional>
@@ -79,6 +83,7 @@ public:
 
     editor_.setVisible(false);
     editor_.onReturn = [this](const std::string& typed) { commit(typed, false); };
+    editor_.onTextChange = [this](const std::string&) { typedIn_ = true; };
     // Focus lost is a COMMIT, not a cancel. Clicking away from a field you have
     // just typed into means you are done with it; asking for Return as well is
     // the behaviour that makes people type a value, look at it, click the next
@@ -138,6 +143,7 @@ public:
   void beginEditing() {
     if (!editable_ || editing_) return;
     editing_ = true;
+    typedIn_ = false;
     editor_.setBounds(localBounds());
     editor_.setText(text_);
     editor_.setVisible(true);
@@ -188,6 +194,10 @@ private:
    *  the owner says. */
   void commit(const std::string& typed, bool focusGone) {
     if (!editing_) return;
+    if (!typedIn_) {
+      cancel();
+      return;
+    }
     // Accepted or not, the DECISION belongs to whoever owns the parameter --
     // and it is the owner's code, which may destroy this box with the editor
     // around it.
@@ -219,6 +229,7 @@ private:
   Justify justify_ = Justify::Right;
   bool editable_ = true;
   bool editing_ = false;
+  bool typedIn_ = false; // since the field came up
 };
 
 } // namespace gfx

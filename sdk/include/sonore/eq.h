@@ -259,7 +259,13 @@ inline void worstMisses(Shape shape, double w0, double q, double gain, const dou
 inline void designCoefficients(Shape shape, float hz, float q, float gainDb, float sr, bool useMatched,
                                double c[5]) {
   const double f = (double) clampf(hz, 10.0f, sr * 0.45f);
-  const double qq = q < 0.05f ? 0.05 : (double) q;
+  // A Q that is not a number to the least, as clampf sends a NaN frequency,
+  // and a gain that is not one to 0 dB; a finite one held to +-200 dB. Past
+  // about 6000 dB the linear gain is no double, and a NaN or infinite gain or
+  // a NaN Q put NaN in every coefficient -- the band silent until set again.
+  const double qq = q >= 0.05f ? (double) q : 0.05;
+  if (!std::isfinite(gainDb)) gainDb = 0.0f;
+  gainDb = clampf(gainDb, -200.0f, 200.0f);
   double m[5];
   if (useMatched && matchedCoefficients(shape, f, qq, gainDb, sr, m)) {
     if (shape == Shape::Bell || shape == Shape::LowShelf || shape == Shape::HighShelf) {
@@ -290,12 +296,13 @@ inline void designBand(IirSection& filter, Shape shape, float hz, float q, float
   filter.setCoefficients(c[0], c[1], c[2], c[3], c[4]);
 }
 
-/** ...and into a float Biquad, for a caller that holds one. */
+/** ...and into a Biquad, for a caller that holds one: in double, which is
+ *  how a Biquad keeps them. */
 inline void designBand(Biquad& filter, Shape shape, float hz, float q, float gainDb, float sr,
                        bool useMatched = true) {
   double c[5];
   designCoefficients(shape, hz, q, gainDb, sr, useMatched, c);
-  filter.setCoefficients((float) c[0], (float) c[1], (float) c[2], (float) c[3], (float) c[4]);
+  filter.setCoefficientsDouble(c[0], c[1], c[2], c[3], c[4]);
 }
 
 } // namespace eqdetail
@@ -322,7 +329,7 @@ public:
     /** Centre (bell, notch, bandpass) or corner (shelves, passes) frequency in
      *  Hz, held to 10 Hz .. 0.45 of the rate when the band is designed. */
     float hz = 1000.0f, gainDb = 0.0f, q = 0.7071f; ///< Q, 0.05 at the least; 0.7071 is a Butterworth pass
-    bool enabled = false; ///< off by default; a disabled band is skipped by process() and magnitudeDb()
+    bool enabled = false; ///< off by default; a disabled band is skipped by process() and magnitudeDb(), and fades in and out over 10 ms
     /** \var gainDb
      *  Gain in dB, for the bell and the shelves; the other shapes ignore it. */
   };
@@ -336,7 +343,7 @@ public:
    *  every band at the wrong frequency: a 1 kHz bell designed at 48 kHz sat
    *  at 2 kHz at 96. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < Bands; ++i) {
       filter_[i].setSampleRate(sr_);
       // The smoothers step once per coefficient update, not once per sample,
@@ -345,6 +352,8 @@ public:
       hzSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
       gainSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
       qSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
+      in_[i].setSampleRate(sr_);
+      in_[i].snap();
       snap(i);
       design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
     }
@@ -362,8 +371,15 @@ public:
     if (!snapNow && band.shape == band_[i].shape && band.hz == band_[i].hz &&
         band.gainDb == band_[i].gainDb && band.q == band_[i].q && band.enabled == band_[i].enabled)
       return;
+    // One that was off was not run: what it was playing when it went off is not
+    // what it plays when it comes back. One still fading out is running yet.
+    if (band.enabled && in_[i].now == 0.0f) filter_[i].reset();
     band_[i] = band;
+    in_[i].set(band.enabled ? 1.0f : 0.0f);
+    // 1e38 dB is infinity as a gain, and the band played it for ever.
+    band_[i].gainDb = std::isfinite(band.gainDb) ? clampf(band.gainDb, -200.0f, 200.0f) : 0.0f;
     if (snapNow) {
+      in_[i].snap();
       snap(i);
       design(i, band.hz, band.gainDb, band.q);
       moving_[i] = false;
@@ -379,10 +395,21 @@ public:
     matched_ = on;
     for (int i = 0; i < Bands; ++i) moving_[i] = true;
   }
-  /** Clears every band's filter state and the linear-phase FIR's history.
-   *  The settings, and where each glide has got to, are kept. */
+  /** Clears every band's filter state and the linear-phase FIR's history,
+   *  and lands the glides on their settings, as every other effect's reset
+   *  does. Left gliding, a band set just before the reset swept in at the
+   *  start of one render and not of the next, and two bounces did not null. */
   void reset() {
-    for (int i = 0; i < Bands; ++i) filter_[i].reset();
+    for (int i = 0; i < Bands; ++i) {
+      if (moving_[i]) {
+        snap(i);
+        design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
+        moving_[i] = false;
+      }
+      in_[i].snap();
+      filter_[i].reset();
+    }
+    counter_ = 0;
     fir_.reset();
   }
 
@@ -398,8 +425,13 @@ public:
         if (moving_[i]) update(i);
     }
     if (linearTaps_ > 0) return fir_.process(x);
-    for (int i = 0; i < Bands; ++i)
-      if (band_[i].enabled) x = filter_[i].process(x);
+    for (int i = 0; i < Bands; ++i) {
+      // In or out, or on the way: switched in one sample, a 12 dB band was a
+      // click 16 dB under full scale.
+      const float in = in_[i].next();
+      if (in == 1.0f) x = filter_[i].process(x);
+      else if (in != 0.0f) x += in * (filter_[i].process(x) - x);
+    }
     return x;
   }
 
@@ -458,8 +490,11 @@ public:
     const double wRef = ((double) reference + 0.5) * dw;
     double realised = 0.0;
     for (int k = 0; k < n; ++k) realised += (double) h[k] * std::cos(wRef * (double) (k - centre));
-    if (std::fabs(realised) > 1e-12)
-      for (int k = 0; k < n; ++k) h[k] = (float) ((double) h[k] * target[reference] / realised);
+    // And only where a trim is all it is: a deep shelf narrower than the taps
+    // can draw is off by decibels there, and took everything above it along.
+    const double by = std::fabs(realised) > 1e-12 ? target[reference] / realised : 1.0;
+    if (by > 0.95 && by < 1.05)
+      for (int k = 0; k < n; ++k) h[k] = (float) ((double) h[k] * by);
     fir_.setCoefficients(h, (size_t) n);
   }
   /** Samples of latency to report: half the linear-phase kernel, or 0 while
@@ -503,6 +538,7 @@ private:
   Band band_[Bands];
   LogSmooth hzSmooth_[Bands];
   Smooth gainSmooth_[Bands], qSmooth_[Bands];
+  Glide in_[Bands]; // each band's share of the sound: 0 off, 1 on
   bool moving_[Bands] = {};
   FirFilter fir_;
   float kernel_[4095]{};

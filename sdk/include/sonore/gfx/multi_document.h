@@ -692,7 +692,7 @@ private:
 
   static Component* firstFocusable(Component* c) {
     if (!c || !c->isVisible()) return nullptr;
-    if (c->wantsKeyboardFocus()) return c;
+    if (c->takesKeyboardFocus()) return c;
     for (Component* child : c->children())
       if (Component* found = firstFocusable(child)) return found;
     return nullptr;
@@ -740,7 +740,7 @@ inline void MultiDocumentPanelWindow::mouseDown(const MouseEvent& e) {
   owner_.setActiveDocument(document_);
   drag_ = Drag::None;
   if (e.clickCount >= 2 && titleBarBounds().contains(e.position)) {
-    toggleMaximised();
+    if (e.clickCount == 2) toggleMaximised(); // a third would undo it
     return;
   }
   if (titleBarBounds().contains(e.position)) beginDrag(Drag::Move, e.rootPosition);

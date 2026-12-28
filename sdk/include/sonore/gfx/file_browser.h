@@ -69,7 +69,9 @@ public:
       // exception -- there, folders are what is being chosen.
       if (!node || !onFileChosen) return;
       if (!directoriesOnly_ && isDirectory(node->id)) return;
-      onFileChosen(node->id);
+      // A copy: whoever loads it may well refresh the browser, and that is the
+      // end of the node.
+      onFileChosen(std::string(node->id));
     };
     setRoots({});
   }
@@ -157,13 +159,25 @@ public:
     std::vector<std::string> openPaths;
     collectOpen(&root_, openPaths);
     const std::string wasSelected = selectedPath();
+    const float wasAt = tree_.scrollPosition();
+    // One root opens itself, which is wrong if it had been closed by hand. Not if
+    // there was nothing in it: there may be now.
+    const bool wasShut = root_.children.size() == 1 && !root_.children.front()->isOpen &&
+                         root_.children.front()->mightHaveChildren;
 
     rebuildRoot();
+    if (wasShut) tree_.setOpen(root_.children.front().get(), false);
     // openPath() opens everything ABOVE a path and returns the node at it;
     // the folder that was open is that node, and is opened here.
     for (const std::string& path : openPaths)
       if (TreeNode* node = openPath(path)) tree_.setOpen(node, true);
-    if (!wasSelected.empty()) selectPath(wasSelected);
+    TreeNode* const selected = wasSelected.empty() ? nullptr : openPath(wasSelected);
+    // Put back without a word, because nothing has changed -- and whoever
+    // refreshes when it does would be here for ever. If the file has gone, that
+    // is a change.
+    if (selected) tree_.setSelectedNode(selected, /*notify=*/false);
+    tree_.setScrollPosition(wasAt); // which need not have been where the selection is
+    if (!wasSelected.empty() && !selected && onSelectionChange) onSelectionChange(std::string());
   }
 
   /**
@@ -253,8 +267,10 @@ private:
   }
 
   static void collectOpen(TreeNode* node, std::vector<std::string>& out) {
+    // Not inside a closed one: reaching what is open in there would open it.
     for (const auto& child : node->children) {
-      if (child->isOpen) out.push_back(child->id);
+      if (!child->isOpen) continue;
+      out.push_back(child->id);
       collectOpen(child.get(), out);
     }
   }

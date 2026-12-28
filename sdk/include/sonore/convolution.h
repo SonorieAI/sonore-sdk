@@ -47,7 +47,10 @@
 // to the audio thread through one atomic pointer, and crossfaded in over
 // `crossfadeSeconds`. The engine it replaces goes back through a lock-free
 // queue to be freed off the audio thread. Nothing on the audio thread
-// allocates, locks, or frees.
+// allocates, locks, or frees. The last impulse ASKED for is the one that
+// stays: one still being built in the background when another is loaded, or
+// the impulse is cleared, is thrown away when it is ready. It took the place
+// of the newer one, whenever that happened to be done.
 //
 // What it does NOT do, stated: a new engine starts with no input history,
 // so for the length of the crossfade the new reverb's tail is building up
@@ -92,7 +95,8 @@ struct ConvolutionOptions {
    *  little less work. */
   bool zeroLatency = true;
   /** How long a newly loaded impulse takes to replace the old one, in
-   *  seconds. 0 cuts over at the next block -- and clicks. */
+   *  seconds, 60 at most. 0 cuts over at the next block -- and clicks. A
+   *  negative one or a NaN is 0. */
   float crossfadeSeconds = 0.05f;
 };
 
@@ -369,6 +373,9 @@ public:
   /** The output's latency in samples: 0 in zero-latency mode, the head
    *  block otherwise. */
   size_t latency() const { return options_.zeroLatency ? 0 : options_.headBlock; }
+  /** How long it takes to replace the engine before it, in seconds:
+   *  ConvolutionOptions::crossfadeSeconds, 0 to 60. */
+  float crossfadeSeconds() const { return options_.crossfadeSeconds; }
   /** The response's length in samples (0 for the identity). */
   size_t length() const { return length_; }
   /** Channels it was built for. */
@@ -422,6 +429,7 @@ private:
     o.headBlock = pow2(o.headBlock, 16, 4096);
     o.maxBlock = pow2(o.maxBlock, o.headBlock, 65536);
     if (!(o.crossfadeSeconds >= 0.0f)) o.crossfadeSeconds = 0.0f;
+    if (o.crossfadeSeconds > 60.0f) o.crossfadeSeconds = 60.0f;
     return o;
   }
 
@@ -481,13 +489,9 @@ public:
     stopWorker();
 #if defined(SONORE_CONVOLUTION_THREADS)
     {
-      // An async load that had not started becomes the impulse to build.
+      // An async load that had not started: its impulse is the one built below.
       std::lock_guard<std::mutex> lock(mutex_);
-      if (hasJob_) {
-        setSource(job_);
-        job_ = ImpulseResponse();
-        hasJob_ = false;
-      }
+      hasJob_ = false;
     }
 #endif
     sampleRate_ = spec.sampleRate > 0.0 ? spec.sampleRate : 48000.0;
@@ -518,7 +522,9 @@ public:
    */
   bool loadImpulseResponse(const ImpulseResponse& ir) {
     if (ir.length() == 0) return false;
-    publish(build(ir));
+    const uint64_t ticket = request(ir);
+    dropQueued();
+    publish(build(ir), ticket);
     return true;
   }
 
@@ -540,21 +546,24 @@ public:
 
   /** Back to no impulse: the signal passes through, crossfaded to. */
   void clearImpulseResponse() {
-    setSource(ImpulseResponse());
-    publish(new ConvolutionEngine(ImpulseResponse(), channels_, options_));
+    const uint64_t ticket = request(ImpulseResponse());
+    dropQueued();
+    publish(new ConvolutionEngine(ImpulseResponse(), channels_, options_), ticket);
   }
 
   /**
    * Load on a BACKGROUND thread: returns at once, and the engine reaches the
-   * audio thread when it is built. A newer request supersedes one not yet
-   * started. Where threads do not exist (WebAssembly without pthreads) it
-   * builds here instead, which is the same result later rather than sooner.
+   * audio thread when it is built. A newer request -- of any kind: another
+   * load, here or in the background, or clearImpulseResponse() -- supersedes
+   * it, started or not. An empty response is clearImpulseResponse(). Where
+   * threads do not exist (WebAssembly without pthreads) it builds here
+   * instead, which is the same result later rather than sooner.
    */
   void loadImpulseResponseAsync(ImpulseResponse ir) {
 #if defined(SONORE_CONVOLUTION_THREADS)
+    request(std::move(ir));
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      job_ = std::move(ir);
       hasJob_ = true;
       if (!worker_.joinable()) {
         stop_ = false;
@@ -563,7 +572,7 @@ public:
     }
     wake_.notify_one();
 #else
-    loadImpulseResponse(ir);
+    if (!loadImpulseResponse(ir)) clearImpulseResponse();
 #endif
   }
 
@@ -645,19 +654,46 @@ private:
     std::atomic<size_t> head_{0}, tail_{0};
   };
 
+  /** `ir` is the impulse to have from now on: what prepare() rebuilds from,
+   *  and what makes every request before this one out of date. */
+  uint64_t request(ImpulseResponse ir) {
+    std::lock_guard<std::mutex> lock(sourceMutex_);
+    source_ = std::move(ir);
+    return ++newest_;
+  }
+
+  /** A background load that has not started has nothing left to do. */
+  void dropQueued() {
+#if defined(SONORE_CONVOLUTION_THREADS)
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      hasJob_ = false;
+    }
+    idle_.notify_all();
+#endif
+  }
+
   ConvolutionEngine* build(const ImpulseResponse& ir) {
-    setSource(ir);
     ImpulseResponse rated = ir;
     rated.resampleTo(sampleRate_);
     return new ConvolutionEngine(rated, channels_, options_);
   }
 
-  void publish(ConvolutionEngine* engine) {
-    latency_.store(engine->latency());
-    tail_.store(engine->length());
-    // One slot: an engine the audio thread never took is simply replaced,
-    // and it is freed here because nothing else can reach it any more.
-    delete pending_.exchange(engine, std::memory_order_acq_rel);
+  void publish(ConvolutionEngine* engine, uint64_t ticket) {
+    ConvolutionEngine* unwanted = engine;
+    {
+      // Asked and handed over in one step: a request made between the two
+      // would be overtaken by this one again.
+      std::lock_guard<std::mutex> lock(sourceMutex_);
+      if (ticket == newest_) {
+        latency_.store(engine->latency());
+        tail_.store(engine->length());
+        // One slot: an engine the audio thread never took is simply replaced,
+        // and it is freed here because nothing else can reach it any more.
+        unwanted = pending_.exchange(engine, std::memory_order_acq_rel);
+      }
+    }
+    delete unwanted;
     collectGarbage();
   }
 
@@ -666,7 +702,10 @@ private:
     if (!fading_) {
       ConvolutionEngine* fresh = pending_.exchange(nullptr, std::memory_order_acq_rel);
       if (fresh) {
-        const bool canFade = current_ && fadeLength() > 0 && input_.size() >= channels &&
+        // The fade the engine was built with, not options_, which the
+        // message thread may be changing.
+        fadeLength_ = (size_t) ((double) fresh->crossfadeSeconds() * sampleRate_);
+        const bool canFade = current_ && fadeLength_ > 0 && input_.size() >= channels &&
                              !input_.empty() && input_[0].size() >= n;
         if (!canFade) {
           retire(current_);
@@ -688,7 +727,7 @@ private:
     if (!fading_) return;
     // Raised cosine, equal gain: the two outputs are the same input through
     // two responses, mostly alike, so their gains sum to one.
-    const size_t length = fadeLength();
+    const size_t length = fadeLength_;
     for (size_t i = 0; i < n; ++i) {
       const size_t at = fadePos_ + i;
       const float g = at >= length ? 1.0f : 0.5f - 0.5f * std::cos(3.14159265358979f * (float) at / (float) length);
@@ -704,16 +743,12 @@ private:
     }
   }
 
-  size_t fadeLength() const { return (size_t) (options_.crossfadeSeconds * sampleRate_); }
-
   // The impulse as loaded, before resampling: what prepare() rebuilds from
-  // at a new rate. Written by whichever thread loads, read by prepare().
-  void setSource(const ImpulseResponse& ir) {
+  // at a new rate. Written by whichever thread loads (request()), read by
+  // prepare() and the background loader.
+  ImpulseResponse source(uint64_t* ticket = nullptr) {
     std::lock_guard<std::mutex> lock(sourceMutex_);
-    source_ = ir;
-  }
-  ImpulseResponse source() {
-    std::lock_guard<std::mutex> lock(sourceMutex_);
+    if (ticket) *ticket = newest_;
     return source_;
   }
 
@@ -738,12 +773,12 @@ private:
     while (true) {
       wake_.wait(lock, [this] { return stop_ || hasJob_; });
       if (stop_) break;
-      ImpulseResponse ir = std::move(job_);
       hasJob_ = false;
       building_ = true;
       lock.unlock();
-      ConvolutionEngine* engine = build(ir);
-      publish(engine);
+      uint64_t ticket = 0;
+      const ImpulseResponse ir = source(&ticket);
+      publish(build(ir), ticket);
       lock.lock();
       building_ = false;
       idle_.notify_all();
@@ -772,11 +807,12 @@ private:
   double sampleRate_ = 48000.0;
   size_t channels_ = 2, maxBlock_ = 512;
   ImpulseResponse source_;
+  uint64_t newest_ = 0; // of the requests, under sourceMutex_ with it
   std::mutex sourceMutex_, garbageMutex_;
   std::atomic<ConvolutionEngine*> pending_{nullptr};
   ConvolutionEngine* current_ = nullptr;
   ConvolutionEngine* fading_ = nullptr;
-  size_t fadePos_ = 0;
+  size_t fadePos_ = 0, fadeLength_ = 0;
   RetireQueue retired_;
   ConvolutionEngine* held_[16] = {};
   std::vector<std::vector<float>> input_, faded_;
@@ -785,7 +821,6 @@ private:
   std::mutex mutex_;
   std::condition_variable wake_, idle_;
   std::thread worker_;
-  ImpulseResponse job_;
   bool hasJob_ = false, building_ = false, stop_ = false;
 #endif
 };

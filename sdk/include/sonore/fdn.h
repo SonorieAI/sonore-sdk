@@ -98,7 +98,7 @@ public:
    *  allocated: the lines are fixed arrays. The channel count is not read:
    *  the network is always stereo. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     for (int i = 0; i < Lines; ++i) {
       damp_[i].setSampleRate(sr_);
       gainGlide_[i].setSampleRate(sr_, 20.0f);

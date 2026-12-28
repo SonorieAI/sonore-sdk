@@ -159,8 +159,9 @@ inline std::string formatShortDuration(double seconds) {
   // The micro sign as its UTF-8 bytes, so it reads right whatever the compiler
   // took this file's encoding to be: without /utf-8 it came out as two
   // characters of the local code page.
-  if (magnitude < 0.001) std::snprintf(buffer, sizeof(buffer), "%.0f \xC2\xB5s", seconds * 1e6);
-  else if (magnitude < 1.0) std::snprintf(buffer, sizeof(buffer), "%.1f ms", seconds * 1e3);
+  // Each unit up to where its own rounding would print a thousand of it.
+  if (magnitude < 0.0009995) std::snprintf(buffer, sizeof(buffer), "%.0f \xC2\xB5s", seconds * 1e6);
+  else if (magnitude < 0.99995) std::snprintf(buffer, sizeof(buffer), "%.1f ms", seconds * 1e3);
   else std::snprintf(buffer, sizeof(buffer), "%.2f s", seconds);
   return buffer;
 }
@@ -178,14 +179,14 @@ inline std::string describeAge(int64_t then, int64_t now) {
   if (delta < 45) return "just now";
 
   char buffer[48];
-  if (delta < 3600) {
+  if (delta < 3570) { // from there it rounds to sixty minutes, which is an hour
     const int64_t minutes = (delta + 30) / 60;
     std::snprintf(buffer, sizeof(buffer), "%lld minute%s ago", (long long) minutes,
                   minutes == 1 ? "" : "s");
     return buffer;
   }
   if (delta < 86400) {
-    const int64_t hours = delta / 3600;
+    const int64_t hours = delta < 3600 ? 1 : delta / 3600;
     std::snprintf(buffer, sizeof(buffer), "%lld hour%s ago", (long long) hours,
                   hours == 1 ? "" : "s");
     return buffer;

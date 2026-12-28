@@ -61,14 +61,12 @@
 // AudioWorkgroup::isSupported() once off the audio thread, as the AU wrapper
 // and the realtime pool both do, because dlsym takes a lock.
 //
-// ── Compiled, never run ─────────────────────────────────────────────────────
+// ── Run ─────────────────────────────────────────────────────────────────────
 //
-// There is no Mac in this loop and macOS CI is not running. This file is
-// compiled for macOS by MSVC against tests/au_shim (tests/mac_syntax_mac_host.cpp),
-// which proves every name and call is consistent and nothing about whether
-// Apple agrees. tests/mac_host_selftest.cpp is the program a Mac runs to find
-// out: it joins the default output device's workgroup from a real-time thread
-// and prints what each call returned.
+// tests/mac_host_selftest.cpp joins the default output device's workgroup on a
+// Mac, from a plain thread and from a real-time one, leaves it again, and
+// prints what each call returned. Elsewhere this file is compiled as macOS
+// against tests/au_shim (tests/mac_syntax_mac_host.cpp).
 #pragma once
 
 #include <cerrno>

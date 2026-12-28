@@ -82,12 +82,20 @@ A web page sees them as `sonore.presets` and loads one with
 
 A plugin built with the SDK gets the user's own presets with nothing to write:
 the native editor's preset bar saves and browses them, and CLAP hosts find the
-folder through preset discovery. (A web page sees the factory list only.)
+folder through preset discovery. A web page draws its own menu, with
+`sonore.onPresets` and `sonore.saveUserPreset`
+([the web editor](web-editor.md#the-users-presets)).
 
 A user preset is a file holding the plugin's whole state: the same bytes a host
 saves in a session. So a sampler's preset names its sample, and the audio file
-stays where it is. The state sits inside a small versioned container with a
-name, author, comment, category, tags and a checksum.
+stays where it is. To send somebody the sound, send both in one folder: a file
+the state names with `setFile()` that is not where it says is taken from beside
+the preset, or from a folder in there that it was in before. A `.vstpreset` too,
+where the host says which file it is reading. An imported preset
+goes on using the sample where it is, so it should not be left in Downloads.
+
+The state sits inside a small versioned container with a name, author, comment,
+category, tags and a checksum.
 
 Each plugin has one folder:
 

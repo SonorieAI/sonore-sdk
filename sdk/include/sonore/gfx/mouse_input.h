@@ -283,7 +283,7 @@ public:
     src.input_ = s.input;
 
     if (s.phase == PointerSample::Phase::Down) countPress(src, s);
-    const int clickCount = src.clicks_ >= 2 ? 2 : 1;
+    const int clickCount = (std::max)(1, src.clicks_);
 
     if (s.primary) {
       router.setPointerInput(s.input);

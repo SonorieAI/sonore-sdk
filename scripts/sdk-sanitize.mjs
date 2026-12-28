@@ -7,8 +7,8 @@
 //
 //   npm run verify:sanitize
 //
-// Separate from verify:sdk because it is SLOW -- the instrumented builds take
-// most of an hour on a laptop -- and because it needs gcc: on Windows it runs
+// Separate from verify:sdk because it is SLOW -- half an hour with six
+// compilers at once, and longer on a laptop -- and because it needs gcc: on Windows it runs
 // under WSL (Ubuntu), on Linux natively, and on macOS not at all yet. It exists
 // because the first time this was done by hand it found what the 3134 measured
 // checks, the validators and REAPER had all walked past: a Component that
@@ -48,28 +48,56 @@ LINC="-I$S/third_party/lv2/include"
 O=$HOME/sonore-sanitize
 mkdir -p $O; cd $O
 # -O1 keeps the sanitizer's stacks readable; recover=all lets one report not
-# hide the next. The visibility flags are the ones CMake gives every plugin
+# hide the next. float-cast-overflow is not part of -fsanitize=undefined in
+# GCC, and a NaN or a 1e30 converted to an int -- a rate, a length, a pixel --
+# is undefined behaviour no other check here sees: on every build, not only
+# the graphics fuzz. The visibility flags are the ones CMake gives every plugin
 # target -- without them several plugins in one process bind each other's
 # inline descriptors, which is a build mistake that looks exactly like a host
 # bug (every plugin scans under the first one's name).
-SAN="-std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-recover=all"
+SAN="-std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined,float-cast-overflow -fsanitize-recover=all"
 printf '%s' "{ global: clap_entry; GetPluginFactory; ModuleEntry; ModuleExit; bundleEntry; bundleExit; lv2_descriptor; lv2ui_descriptor; lv2_lib_descriptor; local: *; };" > "$O/sonore_exports.map"
 VIS="-fvisibility=hidden -fvisibility-inlines-hidden -Wl,-Bsymbolic -Wl,--version-script=$O/sonore_exports.map"
-export ASAN_OPTIONS=detect_leaks=0:halt_on_error=0
+# Leaks too: this ran without them for as long as it has existed, and the
+# reverb example lost three megabytes now and then. tests/lsan.supp names what
+# was looked at and left.
+export ASAN_OPTIONS=detect_leaks=1:halt_on_error=0
+export LSAN_OPTIONS=suppressions=$S/tests/lsan.supp:print_suppressions=0
 # tests/ubsan.supp names the third-party findings that were looked at and
 # left, with their reasons; anything not in it is a failure.
 export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=0:suppressions=$S/tests/ubsan.supp
 failed=""
 fail() { failed="$failed\\n  $1"; }
 
-build() { # out src extra...
+# Several compilers at once: one after another they were most of the hour this
+# took. As many as there are cores, and no more than three gigabytes each
+# allows, which is what the instrumented suite wants.
+JOBS=$(awk -v n="$(nproc)" '/MemAvailable/ { m = int($2 / 3145728); if (m > n) m = n; print (m < 1 ? 1 : m) }' /proc/meminfo)
+: > build_failures.txt
+later() {
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+  "$@" &
+}
+# Everything started is finished, and what did not build is a failure. A
+# compiler in the background cannot add to $failed, so it leaves its name.
+built() {
+  wait
+  while read -r name; do fail "build: $name"; done < build_failures.txt
+  : > build_failures.txt
+}
+build() { later compile "$@"; }
+compile() { # out src extra...
   local out=$1 src=$2; shift 2
   # Removed FIRST. $O persists between runs, so a compile that failed used to
   # leave the PREVIOUS run's binary in place, the existence check below
   # passed, and the old code was what got sanitized and reported clean.
   rm -f $out
   g++ $SAN "$@" -o $out $src 2>&1 | grep -E "error" | head -8
-  [ -f $out ] || fail "build: $out"
+  [ -f $out ] || echo "$out" >> build_failures.txt
+}
+tsan() { # out src
+  rm -f $1
+  g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $1 $2 -ldl 2>&1 | grep -E "error" | head -5
 }
 # name, then the command. The verdict is the exit code AND the absence of any
 # sanitizer report in the output -- a test can pass while ASan is reporting,
@@ -77,19 +105,19 @@ build() { # out src extra...
 run() {
   local name=$1; shift
   "$@" > log_$name.txt 2>&1; local code=$?
-  local n; n=$(grep -c "runtime error\\|ERROR: AddressSanitizer\\|WARNING: ThreadSanitizer" log_$name.txt)
+  local n; n=$(grep -c "runtime error\\|ERROR: AddressSanitizer\\|ERROR: LeakSanitizer\\|WARNING: ThreadSanitizer" log_$name.txt)
   local last; last=$(grep -E "checks,|PASSED|FAILED|HANG" log_$name.txt | tail -1)
   printf -- "--- %-16s exit=%s sanitizer=%s  %s\\n" "$name" "$code" "$n" "$last"
   if [ "$code" != 0 ] || [ "$n" != 0 ]; then
     fail "$name (exit $code, $n sanitizer lines; see $O/log_$name.txt)"
-    grep -m4 -A8 "runtime error\\|ERROR: AddressSanitizer\\|WARNING: ThreadSanitizer" log_$name.txt | head -48
+    grep -m4 -A8 "runtime error\\|ERROR: AddressSanitizer\\|ERROR: LeakSanitizer\\|WARNING: ThreadSanitizer" log_$name.txt | head -48
     # The failed checks too: on CI the log is gone with the runner, and a
     # failure with no sanitizer report said nothing else.
     grep -m12 "FAIL" log_$name.txt
   fi
 }
 
-echo "== building every example as CLAP, VST3 and LV2 under ASan+UBSan (this is the slow part)"
+echo "== building every example as CLAP, VST3 and LV2 under ASan+UBSan, $JOBS at a time (this is the slow part)"
 for ex in saturator synth ducker trim splitter arp sampler reverb guiprobe; do
   case $ex in saturator) N=Saturator;; synth) N=Synth;; ducker) N=Ducker;; trim) N=Trim;; splitter) N=Splitter;; arp) N=Arp;; sampler) N=Sampler;; reverb) N=Reverb;; guiprobe) N=GuiProbe;; esac
   build $O/Sonore$N.clap $S/examples/$ex/plugin.cpp $VIS -fPIC -shared $INC -ldl
@@ -97,8 +125,6 @@ for ex in saturator synth ducker trim splitter arp sampler reverb guiprobe; do
   mkdir -p $O/\${N}LV2.lv2
   build $O/\${N}LV2.lv2/\${N}LV2.so $S/examples/$ex/plugin.cpp $VIS -fPIC -shared -DSONORE_BUILD_LV2 $INC $LINC -ldl
   build $O/\${ex}_ttlgen $S/examples/$ex/plugin.cpp -DSONORE_BUILD_LV2 -DSONORE_LV2_TTLGEN $INC $LINC -ldl
-  [ -f $O/\${ex}_ttlgen ] && $O/\${ex}_ttlgen $O/\${N}LV2.lv2 \${N}LV2.so > /dev/null 2>&1
-  echo "  built $ex"
 done
 echo "== building the hosts, the suites and the apps"
 build $O/clap_host_test $S/tests/clap_host_test.cpp $INC -ldl
@@ -107,12 +133,10 @@ build $O/lv2_host_test $S/tests/lv2_host_test.cpp $INC $LINC -ldl
 build $O/sdk_tests $S/tests/sdk_tests.cpp -pthread -DSONORE_TEST_DATA_DIR="\\"$S/tests/data\\"" -DSONORE_TEST_PROJECT_VERSION="\\"${projectVersion}\\"" $INC $VINC
 build $O/fuzz_parsers $S/tests/fuzz_parsers.cpp -pthread -DSONORE_TEST_DATA_DIR="\\"$S/tests/data\\"" $INC $VINC $LINC -ldl
 build $O/fuzz_state $S/tests/fuzz_state.cpp -pthread $INC -ldl
-for fx in synth ducker splitter; do
+for fx in synth ducker splitter arp sampler trim reverb; do
   build $O/fuzz_calls_$fx $S/tests/fuzz_calls.cpp -pthread -DSONORE_FUZZ_PLUGIN="\\"$S/examples/$fx/plugin.cpp\\"" $INC -ldl
 done
-# float-cast-overflow is not part of -fsanitize=undefined in GCC, and a NaN
-# or a 1e30 converted to int is exactly what this one hunts for.
-build $O/fuzz_graphics $S/tests/fuzz_graphics.cpp -pthread -fsanitize=float-cast-overflow $INC
+build $O/fuzz_graphics $S/tests/fuzz_graphics.cpp -pthread $INC
 build $O/sampler_stress $S/tests/sampler_stress_test.cpp -pthread $INC -ldl
 build $O/reverb_stress $S/tests/reverb_stress_test.cpp -pthread $INC -ldl
 build $O/SaturatorApp $S/examples/saturator/plugin.cpp -DSONORE_BUILD_STANDALONE $INC -ldl -lpthread
@@ -124,6 +148,23 @@ for fz in fuzz_core_data fuzz_javascript fuzz_core_crypto fuzz_midi_osc fuzz_sys
   build $O/$fz $S/tests/$fz.cpp -pthread $INC -ldl
 done
 build $O/fuzz_images $S/tests/fuzz_images.cpp -pthread -DSONORE_TEST_DATA_DIR="\\"$S/tests/data\\"" $INC
+
+build $O/concurrency_asan $S/tests/concurrency_test.cpp -pthread $INC -ldl
+build $O/audio_sources_asan $S/tests/audio_sources_test.cpp -pthread $INC -ldl
+later tsan $O/concurrency_tsan $S/tests/concurrency_test.cpp
+later tsan $O/sampler_stress_tsan $S/tests/sampler_stress_test.cpp
+later tsan $O/reverb_stress_tsan $S/tests/reverb_stress_test.cpp
+# IPC connections, the volume watcher and the audio-source player each start
+# threads that call back into objects being made or destroyed; the first
+# ThreadSanitizer run found a race in each. Under their own names, which the
+# system test checks its executable by.
+mkdir -p $O/tsan
+for t in system audio_sources; do later tsan $O/tsan/\${t}_test $S/tests/\${t}_test.cpp; done
+built
+for N in Saturator Synth Ducker Trim Splitter Arp Sampler Reverb GuiProbe; do
+  gen=$O/$(echo $N | tr A-Z a-z)_ttlgen
+  [ -f $gen ] && $gen $O/\${N}LV2.lv2 \${N}LV2.so > /dev/null 2>&1
+done
 
 echo "== the DSP unit suite"
 run sdk_tests $O/sdk_tests
@@ -164,15 +205,14 @@ echo "== the parsers, at depth"
 # allocator_may_return_null=1 to let it through; stb_vorbis now refuses such a
 # size itself (SONORE LOCAL FIX, third), and the same header hid a real heap
 # overrun -- so an absurd request from any parser is a finding again.
-ASAN_OPTIONS=detect_leaks=0:halt_on_error=0 \\
-  run fuzz_parsers $O/fuzz_parsers --iterations 3000
+run fuzz_parsers $O/fuzz_parsers --iterations 3000
 # The state loader every format shares, fed damaged sessions with the ducker
 # compiled in: refused blobs must leave the plugin untouched, loaded ones must
 # play finite audio and survive their own round trip.
 run fuzz_state $O/fuzz_state --iterations 50000
 # Every order of calls CLAP allows, at random, with notes, a sidechain and
 # aux outputs between the three plugins.
-for fx in synth ducker splitter; do
+for fx in synth ducker splitter arp sampler trim reverb; do
   run fuzz_calls_$fx $O/fuzz_calls_$fx --steps 100000
 done
 # The drawing API under the numbers broken paint code computes.
@@ -183,15 +223,12 @@ for fz in fuzz_core_data fuzz_javascript fuzz_core_crypto fuzz_midi_osc fuzz_sys
 done
 run fuzz_images $O/fuzz_images --iterations 100
 
-echo "== the sampler and reverb handovers and the two-thread plugin probe: ASan, then ThreadSanitizer"
+echo "== the sampler and reverb handovers, the two-thread plugin probe, and the threads of the system and audio-source tests: ASan, then ThreadSanitizer"
 run sampler_asan $O/sampler_stress 5
 run reverb_asan $O/reverb_stress 3
-build $O/concurrency_asan $S/tests/concurrency_test.cpp -pthread $INC -ldl
 run concurrency_asan $O/concurrency_asan 4
-rm -f $O/concurrency_tsan $O/sampler_stress_tsan $O/reverb_stress_tsan
-g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/concurrency_tsan $S/tests/concurrency_test.cpp -ldl 2>&1 | grep -E "error" | head -5
-g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/sampler_stress_tsan $S/tests/sampler_stress_test.cpp -ldl 2>&1 | grep -E "error" | head -5
-g++ -std=c++17 -O1 -g -fsanitize=thread -pthread $INC -o $O/reverb_stress_tsan $S/tests/reverb_stress_test.cpp -ldl 2>&1 | grep -E "error" | head -5
+# And the read-ahead thread: it woke to a reference into a list that had moved.
+run audio_sources_asan $O/audio_sources_asan
 if [ -f $O/sampler_stress_tsan ]; then
   # ThreadSanitizer refuses to start under the address-space randomisation
   # of a recent kernel ("unexpected memory mapping"); setarch -R turns it off
@@ -200,13 +237,20 @@ if [ -f $O/sampler_stress_tsan ]; then
     TSAN_OPTIONS=halt_on_error=0 run sampler_tsan setarch $(uname -m) -R $O/sampler_stress_tsan 5
     [ -f $O/reverb_stress_tsan ] && TSAN_OPTIONS=halt_on_error=0 run reverb_tsan setarch $(uname -m) -R $O/reverb_stress_tsan 3
     [ -f $O/concurrency_tsan ] && TSAN_OPTIONS=halt_on_error=0 run concurrency_tsan setarch $(uname -m) -R $O/concurrency_tsan 4
+    for t in system audio_sources; do
+      [ -f $O/tsan/\${t}_test ] && TSAN_OPTIONS=halt_on_error=0 run \${t}_tsan setarch $(uname -m) -R $O/tsan/\${t}_test
+    done
   else
     TSAN_OPTIONS=halt_on_error=0 run sampler_tsan $O/sampler_stress_tsan 5
     [ -f $O/reverb_stress_tsan ] && TSAN_OPTIONS=halt_on_error=0 run reverb_tsan $O/reverb_stress_tsan 3
     [ -f $O/concurrency_tsan ] && TSAN_OPTIONS=halt_on_error=0 run concurrency_tsan $O/concurrency_tsan 4
+    for t in system audio_sources; do
+      [ -f $O/tsan/\${t}_test ] && TSAN_OPTIONS=halt_on_error=0 run \${t}_tsan $O/tsan/\${t}_test
+    done
   fi
   [ -f $O/concurrency_tsan ] || fail "build: concurrency_tsan"
   [ -f $O/reverb_stress_tsan ] || fail "build: reverb_stress_tsan"
+  for t in system audio_sources; do [ -f $O/tsan/\${t}_test ] || fail "build: \${t}_tsan"; done
 else
   fail "build: sampler_stress_tsan"
 fi

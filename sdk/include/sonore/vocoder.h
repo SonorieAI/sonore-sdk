@@ -57,7 +57,8 @@ public:
    *  times (80 Hz .. 8 kHz, 5 ms and 30 ms until told otherwise). Call it
    *  before setRange(), whose limits depend on the rate. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
+    gain_.setSampleRate(sr_);
     for (int b = 0; b < Bands; ++b) {
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].setSampleRate(sr_);
@@ -65,7 +66,7 @@ public:
       }
       env_[b].setSampleRate(sr_);
     }
-    setRange(lowHz_, highHz_);
+    setRange(askedLowHz_, askedHighHz_);
     setTimes(attackMs_, releaseMs_);
   }
   /** The centres of the lowest and highest band, in Hz: the low one held to
@@ -74,14 +75,19 @@ public:
    *  frequency, and their Q follows from the spacing. The filters' state is
    *  kept. */
   void setRange(float lowHz, float highHz) {
-    lowHz_ = clampf(lowHz, 20.0f, sr_ * 0.4f);
-    highHz_ = clampf(highHz, lowHz_ * 2.0f, sr_ * 0.45f);
-    const float ratio = std::pow(highHz_ / lowHz_, 1.0f / (float) (Bands - 1));
+    // What was asked is kept apart from what this rate allows: a host that
+    // prepared at 16 kHz for a moment held 8 kHz to 7.2, and the vocoder
+    // stayed 7.2 kHz wide at 48 when setSampleRate() set it up again.
+    askedLowHz_ = lowHz;
+    askedHighHz_ = highHz;
+    const float lo = clampf(lowHz, 20.0f, sr_ * 0.4f);
+    const float hi = clampf(highHz, lo * 2.0f, sr_ * 0.45f);
+    const float ratio = std::pow(hi / lo, 1.0f / (float) (Bands - 1));
     // Constant Q from the spacing: a band's width is the gap to its neighbours.
     const float q = std::sqrt(ratio) / (ratio - 1.0f);
     norm_ = 1.0f / q; // unity peak per SVF stage
     for (int b = 0; b < Bands; ++b) {
-      const float f = lowHz_ * std::pow(ratio, (float) b);
+      const float f = lo * std::pow(ratio, (float) b);
       centre_[b] = f;
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].set(f, q);
@@ -97,10 +103,16 @@ public:
     releaseMs_ = releaseMs;
     for (int b = 0; b < Bands; ++b) env_[b].setTimes(attackMs, releaseMs);
   }
-  /** A linear gain on the summed output, 1 by default; not clamped. */
-  void setOutputGain(float g) { gain_ = g; }
-  /** Silence: every band's filters and envelope cleared, the settings kept. */
+  /** A linear gain on the summed output, 1 by default, held to a million
+   *  either way; glides once audio runs (see Glide). One that is not a finite
+   *  number is no setting, and the last one stands. */
+  void setOutputGain(float g) {
+    if (std::isfinite(g)) gain_.set(clampf(g, -1e6f, 1e6f));
+  }
+  /** Silence: every band's filters and envelope cleared, the settings kept and
+   *  the output gain landed. */
   void reset() {
+    gain_.snap();
     for (int b = 0; b < Bands; ++b) {
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].reset();
@@ -133,15 +145,16 @@ public:
       const float sign = (b & 1) ? -1.0f : 1.0f;
       out += sign * car_[b][1].bp * norm_ * level;
     }
-    return out * gain_;
+    return out * gain_.next();
   }
 
 private:
   SVF mod_[Bands][2], car_[Bands][2];
   EnvFollower env_[Bands];
   float centre_[Bands]{};
-  float sr_ = 48000.0f, lowHz_ = 80.0f, highHz_ = 8000.0f, attackMs_ = 5.0f, releaseMs_ = 30.0f;
-  float gain_ = 1.0f, norm_ = 1.0f;
+  float sr_ = 48000.0f, askedLowHz_ = 80.0f, askedHighHz_ = 8000.0f, attackMs_ = 5.0f, releaseMs_ = 30.0f;
+  Glide gain_{1.0f, 1.0f};
+  float norm_ = 1.0f;
 };
 
 // ── Formant filter ───────────────────────────────────────────────────────────
@@ -166,7 +179,7 @@ public:
   /** The rate in Hz; one of 1 or less, or NaN, is taken as 48000. The
    *  current vowel is installed again for it. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (auto& f : filter_) f.setSampleRate(sr_);
     setVowel(position_);
   }

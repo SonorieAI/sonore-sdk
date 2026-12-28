@@ -570,8 +570,8 @@ private:
  *
  * A mono file into a stereo buffer plays on both sides, as the reference's
  * reader does it; a file narrower than a wider buffer leaves the extra
- * channels silent. Compressed formats: AudioFileReader streams WAV and AIFF
- * and refuses the rest by name, so decode those with readAudioFile() and use
+ * channels silent. Compressed formats: AudioFileReader streams WAV, Wave64,
+ * AIFF and CAF and refuses the rest by name, so decode those with readAudioFile() and use
  * MemoryAudioSource.
  */
 class AudioFormatReaderSource : public PositionableAudioSource {
@@ -908,18 +908,14 @@ public:
   /** Copy `design`'s coefficients into every channel's section. */
   void setCoefficients(const Biquad& design) {
     Coefficients next;
-    design.getCoefficients(next.b0, next.b1, next.b2, next.a1, next.a2);
+    next.design.copyCoefficientsFrom(design);
     next.active = true;
     publish(next);
   }
   /** Coefficients normalised so a0 is 1, as Biquad::setCoefficients takes. */
   void setCoefficients(float b0, float b1, float b2, float a1, float a2) {
     Coefficients next;
-    next.b0 = b0;
-    next.b1 = b1;
-    next.b2 = b2;
-    next.a1 = a1;
-    next.a2 = a2;
+    next.design.setCoefficients(b0, b1, b2, a1, a2);
     next.active = true;
     publish(next);
   }
@@ -948,7 +944,7 @@ public:
       applied_ = version;
       active_ = latest.active;
       if (active_)
-        for (Biquad& f : filters_) f.setCoefficients(latest.b0, latest.b1, latest.b2, latest.a1, latest.a2);
+        for (Biquad& f : filters_) f.copyCoefficientsFrom(latest.design);
     }
     if (!active_) return;
     const int channels = info.numChannels() < AudioSource::kMaxChannels ? info.numChannels() : AudioSource::kMaxChannels;
@@ -960,10 +956,12 @@ public:
   }
 
 private:
-  /** One biquad's coefficients, normalised (a0 = 1), published whole; an
-   *  inactive set passes the input through. */
+  /** One biquad's coefficients, published whole; an inactive set passes the
+   *  input through. Carried as a Biquad, silent and unplayed, rather than as
+   *  five floats: a Biquad works in double, and a low corner at a high rate
+   *  is in the digits a float copy would drop. */
   struct Coefficients {
-    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    Biquad design;
     bool active = false;
   };
   void publish(const Coefficients& next) {
@@ -1652,12 +1650,14 @@ public:
     serviced_.wait(lock, [&] { return current_ != client; });
   }
 
-  /** [not the audio thread] Give `client` the next turn, now. */
+  /** [not the audio thread] Give `client` the next turn, now. Asked while the
+   *  client is in the middle of one, it gets another straight after,
+   *  whatever that one returns. */
   void moveToFrontOfQueue(Client* client) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       for (Entry& e : clients_)
-        if (e.client == client) e.due = Clock::now();
+        if (e.client == client) e.due = Clock::now(), e.asked = true;
     }
     wake_.notify_all();
   }
@@ -1674,6 +1674,7 @@ private:
   struct Entry {
     Client* client;
     Clock::time_point due;
+    bool asked = false; ///< by moveToFrontOfQueue(), since its last turn began
   };
 
   void run() {
@@ -1689,12 +1690,17 @@ private:
       if (clients_[next].due > Clock::now()) {
         // Woken early by a new client or a moveToFrontOfQueue(), or not: the
         // loop decides again either way.
-        if (clients_[next].due == (Clock::time_point::max)()) wake_.wait(lock);
-        else wake_.wait_until(lock, clients_[next].due);
+        // A copy of the time: wait_until() takes it by reference and reads it
+        // again on waking, by when a client added or removed during the wait
+        // had moved the list, and the reference was into freed memory.
+        const Clock::time_point due = clients_[next].due;
+        if (due == (Clock::time_point::max)()) wake_.wait(lock);
+        else wake_.wait_until(lock, due);
         continue;
       }
       Client* client = clients_[next].client;
       current_ = client;
+      clients_[next].asked = false;
       lock.unlock();
       int wait = 0;
       try {
@@ -1704,8 +1710,10 @@ private:
       }
       lock.lock();
       current_ = nullptr;
+      // Not over a turn asked for during this one: it was, and a client that
+      // returned "until asked" had been, and slept for good.
       for (Entry& e : clients_)
-        if (e.client == client)
+        if (e.client == client && !e.asked)
           e.due = wait < 0 ? (Clock::time_point::max)() : Clock::now() + std::chrono::milliseconds(wait);
       serviced_.notify_all();
     }
@@ -2555,6 +2563,12 @@ public:
 
   /** The reference's form: two outputs, no inputs. */
   void prepareToPlay(double sampleRate, int blockSize) { audioDeviceAboutToStart(sampleRate, blockSize, 2, 0); }
+  /** Not callable in AudioSource::prepareToPlay()'s order, which is the other
+   *  way round: it compiled, and set a block of 48000 frames at 512 Hz. */
+  template <typename Block, typename Rate,
+            typename std::enable_if<std::is_integral<Block>::value && std::is_floating_point<Rate>::value,
+                                    int>::type = 0>
+  void prepareToPlay(Block, Rate) = delete;
 
   /** Before the first callback: the device's rate, the block size it
    *  promises, and its channel counts. */
@@ -2605,9 +2619,10 @@ public:
     }
     const float gain = gain_.load(std::memory_order_relaxed);
     AudioSource* source = source_.load(std::memory_order_seq_cst);
-    if (!source || !ready_.load(std::memory_order_seq_cst)) {
+    const bool ready = ready_.load(std::memory_order_seq_cst);
+    if (!source || !ready) {
       for (int c = 0; c < active; ++c) std::memset(outputs[c], 0, (size_t) numSamples * sizeof(float));
-      lastGain_ = gain;
+      if (ready) lastGain_ = gain; // see renderInterleaved
       return;
     }
     int copied = 0;
@@ -2657,9 +2672,12 @@ private:
     const float gain = gain_.load(std::memory_order_relaxed);
     AudioSource* source = source_.load(std::memory_order_seq_cst);
     // ready_ first: while it is false the scratch is being resized.
-    if (!source || !ready_.load(std::memory_order_seq_cst) || scratch_.numFrames() == 0) {
+    const bool ready = ready_.load(std::memory_order_seq_cst);
+    if (!source || !ready || scratch_.numFrames() == 0) {
       std::memset(output, 0, (size_t) n * (size_t) stride * sizeof(float));
-      lastGain_ = gain;
+      // Not while not ready: audioDeviceAboutToStart() is setting it then,
+      // and both writing it was a data race.
+      if (ready) lastGain_ = gain;
       return;
     }
     const int chunk = scratch_.numFrames();

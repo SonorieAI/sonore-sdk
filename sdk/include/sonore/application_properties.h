@@ -53,6 +53,21 @@
 // process, so a crash never leaves the file locked. The write itself goes
 // through a temporary and a rename, like UserSettings.
 //
+// A lock alone keeps a file whole and still loses what is in it: each copy
+// wrote every value as it had read them at its start, so whichever saved last
+// undid what the other had saved. A save therefore reads the file again and
+// writes only what THIS object set, removed or cleared over what is there --
+// with or without the lock, since two windows of one application share the
+// user's file as well. Of two that changed the same key, the later save wins.
+//
+// ── A file that cannot be read ─────────────────────────────────────────────
+//
+// It loads as nothing (isValidFile() is false), and the next save then wrote
+// that nothing over it: a typo in a file edited by hand cost every setting in
+// it. One that does not parse is renamed to "<file>.damaged" before anything
+// is written in its place; one that cannot even be opened is left alone, and
+// the save fails.
+//
 // MAIN THREAD for saving and loading -- they open files. Reading and setting
 // values is safe from any thread (a lock guards the values).
 #pragma once
@@ -62,6 +77,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -409,7 +425,7 @@ inline bool parseAny(const std::vector<uint8_t>& bytes, Values& out) {
 
 inline bool readWholeFile(const std::string& path, std::vector<uint8_t>& out) {
   out.clear();
-  std::FILE* f = pathio::open(path.c_str(), "rb");
+  std::FILE* f = ::sonore::detail::openSettled(path);
   if (!f) return false;
   uint8_t chunk[8192];
   size_t got = 0;
@@ -665,14 +681,17 @@ public:
   }
 
   /** The value as a whole number, or `fallback` if it is missing or is not
-   *  one. */
+   *  one. One an int cannot hold is the nearest it can. */
   int getIntValue(const std::string& key, int fallback = 0) const {
     const std::string text = getValue(key);
     if (text.empty()) return fallback;
     char* end = nullptr;
-    const long value = std::strtol(text.c_str(), &end, 10);
+    const long long value = std::strtoll(text.c_str(), &end, 10);
     if (end == text.c_str()) return fallback;
-    return (int) value;
+    // One too big is the biggest there is, on every platform: a cast kept the
+    // low half where long is 64 bits, and 4294967296 read as 0.
+    constexpr long long low = (std::numeric_limits<int>::min)(), high = (std::numeric_limits<int>::max)();
+    return (int) (value < low ? low : value > high ? high : value);
   }
 
   /** The value as a number written with '.', whatever the host's locale;
@@ -712,6 +731,7 @@ public:
       } else {
         values_.emplace_back(key, value);
       }
+      touchLocked(key);
     }
     propertyChanged();
   }
@@ -743,6 +763,7 @@ public:
       for (size_t i = 0; i < values_.size(); ++i)
         if (detail::props::keysEqual(values_[i].first, key, options_.ignoreCaseOfKeyNames)) {
           values_.erase(values_.begin() + (std::ptrdiff_t) i);
+          touchLocked(key);
           removed = true;
           break;
         }
@@ -774,6 +795,7 @@ public:
       std::lock_guard<std::recursive_mutex> lock(mutex_);
       had = !values_.empty();
       values_.clear();
+      if (had) cleared_ = true; // and whatever another copy has put there
     }
     if (had) propertyChanged();
   }
@@ -814,7 +836,14 @@ public:
   /**
    * Write the file now, in the configured format, atomically, under the
    * process lock if there is one. False if it could not be written -- a
-   * read-only folder, doNotSave, a lock another process held for a second.
+   * read-only folder, doNotSave, a lock another process held for a second --
+   * and the change then stays unsaved.
+   *
+   * What this object changed since it last read or wrote the file goes over
+   * what the file holds now; the rest is the file's, and values another copy
+   * of the application saved meanwhile appear here too, as a change. A file
+   * that has been deleted is written whole. One that does not parse is kept,
+   * renamed to "<file>.damaged".
    */
   bool save() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -827,11 +856,25 @@ public:
       processLock.reset(new detail::props::FileLock(file_ + ".lock", detail::props::kLockTimeoutMs));
       if (!processLock->isLocked()) return false;
     }
+    detail::props::Values merged = values_;
+    bool damaged = false;
     std::vector<uint8_t> bytes;
+    if (detail::props::fileIsThere(file_)) {
+      if (!detail::props::readWholeFile(file_, bytes)) {
+        // Not one of ours past the size a load takes; otherwise nobody knows
+        // what is in it, and writing would be how it was lost.
+        if (bytes.size() <= detail::props::kMaxFileBytes) return false;
+        damaged = true;
+      } else {
+        detail::props::Values onDisk;
+        if (detail::props::parseAny(bytes, onDisk)) merged = mergedLocked(std::move(onDisk));
+        else damaged = !bytes.empty(); // an empty file holds nothing to keep
+      }
+    }
     if (options_.storageFormat == StorageFormat::storeAsBinary) {
-      bytes = detail::props::writeBinary(values_);
+      bytes = detail::props::writeBinary(merged);
     } else {
-      const std::string xml = detail::props::writeXml(values_);
+      const std::string xml = detail::props::writeXml(merged);
       bytes.assign(xml.begin(), xml.end());
     }
     // Never more than reload() reads back. A file past kMaxFileBytes is
@@ -839,8 +882,19 @@ public:
     // start, and the next save then wrote the empty set over the file. The
     // file on disk is left as it was, and the change stays unsaved.
     if (bytes.size() > detail::props::kMaxFileBytes) return false;
-    if (!detail::writeFileAtomically(file_, bytes)) return false;
+    std::string aside;
+    if (damaged && !setAside(aside)) return false;
+    if (!detail::writeFileAtomically(file_, bytes)) {
+      if (!aside.empty()) pathio::rename(aside.c_str(), file_.c_str());
+      return false;
+    }
+    const bool news = merged != values_;
+    values_ = std::move(merged);
+    touched_.clear();
+    cleared_ = false;
     needsWriting_ = false;
+    loadedOk_ = true; // whatever was there before, this can be read
+    if (news) sendChangeMessage();
     return true;
   }
 
@@ -851,6 +905,8 @@ public:
   bool reload() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     values_.clear();
+    touched_.clear();
+    cleared_ = false;
     needsWriting_ = false;
     pendingSave_ = false;
     loadedOk_ = false;
@@ -871,14 +927,7 @@ public:
     if (!detail::props::readWholeFile(file_, bytes)) return false;
     detail::props::Values parsed;
     if (!detail::props::parseAny(bytes, parsed)) return false;
-    if (options_.ignoreCaseOfKeyNames) {
-      // Collapse keys that differ only in case: the later one wins.
-      for (auto& entry : parsed)
-        if (std::string* found = findLocked(entry.first)) *found = entry.second;
-        else values_.push_back(entry);
-    } else {
-      values_ = std::move(parsed);
-    }
+    values_ = collapsed(std::move(parsed));
     loadedOk_ = true;
     return true;
   }
@@ -905,17 +954,63 @@ public:
   }
 
 private:
-  const std::string* findLocked(const std::string& key) const {
-    for (const auto& entry : values_)
+  std::string* findIn(detail::props::Values& values, const std::string& key) const {
+    for (auto& entry : values)
       if (detail::props::keysEqual(entry.first, key, options_.ignoreCaseOfKeyNames))
         return &entry.second;
     return nullptr;
   }
-  std::string* findLocked(const std::string& key) {
-    for (auto& entry : values_)
-      if (detail::props::keysEqual(entry.first, key, options_.ignoreCaseOfKeyNames))
-        return &entry.second;
-    return nullptr;
+  const std::string* findLocked(const std::string& key) const {
+    return findIn(const_cast<detail::props::Values&>(values_), key);
+  }
+  std::string* findLocked(const std::string& key) { return findIn(values_, key); }
+
+  /** Values as this file's options see them: with case ignored, keys that
+   *  differ only in it are one, and the later one wins. */
+  detail::props::Values collapsed(detail::props::Values parsed) const {
+    if (!options_.ignoreCaseOfKeyNames) return parsed;
+    detail::props::Values out;
+    for (auto& entry : parsed)
+      if (std::string* found = findIn(out, entry.first)) *found = std::move(entry.second);
+      else out.push_back(std::move(entry));
+    return out;
+  }
+
+  /** `key` was set or removed here: its next save is ours to decide. */
+  void touchLocked(const std::string& key) {
+    for (const std::string& known : touched_)
+      if (known == key) return;
+    touched_.push_back(key);
+  }
+
+  /** What is on the disk, with our own changes over it. */
+  detail::props::Values mergedLocked(detail::props::Values onDisk) const {
+    if (cleared_) return values_;
+    detail::props::Values out = collapsed(std::move(onDisk));
+    for (const std::string& key : touched_) {
+      const std::string* ours = findLocked(key);
+      if (std::string* theirs = findIn(out, key)) {
+        if (ours) {
+          *theirs = *ours;
+          continue;
+        }
+        out.erase(std::remove_if(out.begin(), out.end(), [&](const std::pair<std::string, std::string>& entry) {
+          return detail::props::keysEqual(entry.first, key, options_.ignoreCaseOfKeyNames);
+        }), out.end());
+      } else if (ours) {
+        out.emplace_back(key, *ours);
+      }
+    }
+    return out;
+  }
+
+  /** The file as it is, out of the way under a name nothing else has. */
+  bool setAside(std::string& aside) const {
+    for (int n = 1; n < 1000; ++n) {
+      aside = file_ + ".damaged" + (n == 1 ? std::string() : "-" + std::to_string(n));
+      if (!detail::props::fileIsThere(aside)) return pathio::rename(file_.c_str(), aside.c_str()) == 0;
+    }
+    return false;
   }
 
   void propertyChanged() {
@@ -935,6 +1030,8 @@ private:
   Options options_;
   mutable std::recursive_mutex mutex_;
   detail::props::Values values_;
+  std::vector<std::string> touched_; ///< Keys set or removed since the file was read or written.
+  bool cleared_ = false;             ///< clear() since then: nothing on the disk is kept.
   PropertiesFile* fallbackSet_ = nullptr;
   bool loadedOk_ = false;
   bool needsWriting_ = false;

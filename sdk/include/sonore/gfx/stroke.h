@@ -224,9 +224,11 @@ public:
         pts.pop_back();
 
       if (pts.size() < 2) {
-        // A single point. Meaningless with a butt cap, and a dot with a round
-        // one -- which is what a caller drawing a zero-length stroke means.
+        // A single point. Meaningless with a butt cap, and a dot with either of
+        // the others -- which is what a caller drawing a zero-length stroke means.
         if (pts.size() == 1 && style.cap == LineCap::Round) addDot(out, pts[0], half, reach);
+        else if (pts.size() == 1 && style.cap == LineCap::Square)
+          out.addRect(Rect(pts[0].x - half, pts[0].y - half, half * 2.0f, half * 2.0f));
         continue;
       }
 

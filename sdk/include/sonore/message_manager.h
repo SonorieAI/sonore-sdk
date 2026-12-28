@@ -44,7 +44,8 @@
 //
 // Messages are taken ONE at a time from the front, so a callback that runs a
 // nested loop (a modal dialog pumping messages) carries on in the right order
-// rather than overtaking the rest of a batch it had already taken. And a
+// rather than overtaking the rest of a batch it had already taken -- and what
+// was queued behind it runs in that loop, not after it. And a
 // wake-up drains at most a few hundred, or 20 ms, before it re-arms itself and
 // gives the OS loop a turn: a worker posting faster than the message thread
 // can run would otherwise freeze input and painting for as long as it posted.
@@ -100,6 +101,7 @@
 #if defined(_MSC_VER)
 #pragma comment(lib, "user32.lib")
 #endif
+#include "win_class.h"
 #elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFNotificationCenter.h>
@@ -700,6 +702,14 @@ private:
         }
         next = std::move(queue_.front());
         queue_.pop_front();
+        // The wake-up that brought us here is spent. If this callback runs a
+        // loop of its own -- a modal dialog -- what is still queued needs one
+        // for that loop to find it: it waited until the dialog closed, and so
+        // did a thread blocked on it. One at most, however long the batch.
+        if (!queue_.empty() && !wakePending_) {
+          wakePending_ = true;
+          if (!platformWake()) wakePending_ = false;
+        }
       }
       deliver(*next);
       next.reset(); // its destructor, outside the lock
@@ -773,9 +783,7 @@ private:
     return module;
   }
 
-  /** A class name of this module's own, as gfx/window_win32.h does: two
-   *  modules sharing one class means a window running a procedure in a module
-   *  that may since have been unloaded. */
+  /** A class of this module's own: win_class.h says why. */
   static const wchar_t* messageWindowClass() {
     static std::wstring name;
     static ATOM atom = 0;
@@ -784,14 +792,7 @@ private:
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &MessageManager::windowProc;
     wc.hInstance = thisModule();
-    for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-      wchar_t buffer[96];
-      std::swprintf(buffer, 96, L"SonoreMessageWindow_%p_%d", (void*) thisModule(), attempt);
-      name = buffer;
-      wc.lpszClassName = name.c_str();
-      atom = RegisterClassExW(&wc);
-      if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
+    atom = windowdetail::registerOwnClass(wc, L"SonoreMessageWindow", name);
     if (!atom) return nullptr;
     return name.c_str();
   }

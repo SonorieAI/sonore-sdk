@@ -411,14 +411,14 @@ private:
   }
 
   void typeAhead(uint32_t c) {
-    if (entries_.empty() || c > 0x7f) return;
-    auto lower = [](uint32_t ch) { return (ch >= 'A' && ch <= 'Z') ? ch - 'A' + 'a' : ch; };
+    if (entries_.empty()) return;
+    const uint32_t wanted = detail::menuLetterLower(c);
     const int n = (int) entries_.size();
     const int from = list_.selectedRow();
     for (int step = 1; step <= n; ++step) {
       const int i = ((from < 0 ? -1 : from) + step + n) % n;
       const std::string& name = entries_[(size_t) i].name;
-      if (!name.empty() && lower((uint32_t) (unsigned char) name[0]) == lower(c)) {
+      if (!name.empty() && detail::menuLetterAt(name, 0) == wanted) {
         list_.setSelectedRow(i);
         return;
       }
@@ -754,7 +754,7 @@ private:
 
   static void collectFocusable(Component* c, std::vector<Component*>& out) {
     if (!c->isVisible()) return;
-    if (c->wantsKeyboardFocus()) out.push_back(c);
+    if (c->takesKeyboardFocus()) out.push_back(c);
     for (Component* child : c->children()) collectFocusable(child, out);
   }
 

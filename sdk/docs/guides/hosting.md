@@ -28,6 +28,13 @@ the host. `sonore::host::scanDirectoryCached` keeps a
   disk, so a plugin that kills the process is blacklisted on the next run
   instead of killing it again.
 
+Which files: `sonore::host::installedPluginFiles()` lists every plugin installed
+on the machine, or those of one format, `"CLAP"`, `"VST3"`, `"LV2"`, `"AU"` or
+`"LADSPA"`. It looks in the folders each format's specification names
+(`standardPluginFolders()`) and in the folders inside them, where many makers
+install, and opens nothing. Hand the list to `scanFilesCached()`. The example
+below scans one folder it is given.
+
 ```cpp
 // test-compile
 #include <sonore/plugin_cache.h>
@@ -78,9 +85,30 @@ int main(int argc, char** argv) {
 `sonore::host::HostedPlugin` is the same interface whatever the format:
 
 - parameters: `numParameters`, `parameterValue`, `setParameterValue`,
-  `parameterText`;
-- state: `saveState`, `loadState`;
-- presets, latency and tail, MIDI in and out, and bypass;
+  `parameterText`. A plugin may rename them while it runs: poll
+  `takeParameterInfoChanged()` where you poll `drainParameterEdits()`, and draw
+  the names again when it is true, starting from `numParameters()`;
+- settings that are no parameter, such as the file a sampler plays: `numProperties`,
+  `property` for the name and type, `propertyValue`, `setPropertyValue`, and
+  `drainPropertyChanges` for the ones the plugin changed. LV2 plugins have them; in
+  the other formats the list is empty;
+- state: `saveState`, `loadState`. With audio stopped, the state has what was just set;
+- a preset in a file: `loadPresetFile()` and `savePresetFile()` (`plugin_cache.h`), or
+  `loadPresetState()` for bytes read some other way, which tells a VST3 plugin the file;
+- presets, and which one it is on (`currentPreset()`); latency and tail, MIDI in and
+  out, and bypass;
+- the song: `setTransport` takes the tempo, position, time signature and loop as a
+  `sonore::TransportInfo`, and tells the plugin in its format's own way;
+- what a plugin logs: `sonore::host::setPluginLog()`, called before loading, gets the
+  messages of CLAP and LV2 plugins;
+- a restart: when `takeRestartRequest()` is true, call `release()`, look at `buses()`
+  and the parameters again, and `prepare()`. A plugin asks for one when its latency,
+  its buses or its parameter list changes;
+- an export: `setOffline(true)` before `prepare()` says it is not in real time, and
+  `setOffline(false)` that it plays again;
+- its track: `setTrackInfo()` with the name and colour, again whenever they change;
+- the other buses: `buses` lists them, `setBusActive` asks for one, `feedBus` gives
+  a sidechain its audio and `busOutput` reads an extra output;
 - the plugin's editor: `hasEditor`, and `openEditor` into a native parent
   window.
 
@@ -88,14 +116,78 @@ The threading follows the plugin side's rules. Scanning, loading, `prepare()`,
 state and parameter reads run on the main thread; `process()` runs on the audio
 thread.
 
+Call `setTransport()` on the audio thread before each `process()`, or once, for a
+song that neither jumps nor changes tempo: a block with no call of its own carries
+on from the last. A plugin that is never told where the song is runs a synced delay
+at a tempo of its own.
+
+A sidechain or an extra output is off until it is asked for, and a plugin that can
+be told so knows that nothing is connected. Ask with `setBusActive()` before
+`prepare()`; then, on the audio thread, call `feedBus()` before each `process()` and
+`busOutput()` after it. Bus 0 is the main one, which `process()` itself takes. A
+sidechain that is not fed for a block hears silence.
+
 ## More than one plugin
 
 `sonore::host::PluginGraph` (`graph.h`) runs hosted plugins as a graph:
 
 - `addNode()` takes a loaded plugin;
-- `connect()` routes audio, and `connectMidi()` routes the notes one plugin
-  emits into another;
-- `process()` runs the graph in dependency order.
+- `connect()` routes audio, from any output bus to any input bus: a kick into a
+  compressor's sidechain is `connect(kick, 0, compressor, 1)`;
+- `connectMidi()` routes the notes one plugin emits into another;
+- `disconnect()`, `disconnectMidi()` and `removeNode()` undo those, and hand the plugin
+  back; with audio stopped, and `update()` after;
+- `update()` takes up what was rewired, with audio stopped, and prepares only the plugins
+  that need it, so held notes and reverb tails in the others go on. `prepare()` starts
+  them all from silence. To put an effect into a chain that is playing:
+
+  ```cpp
+  graph.prepareFor(*effect); // audio still runs: this is the slow part
+  // Audio stopped, for a moment:
+  const auto id = graph.addNode(std::move(effect));
+  graph.disconnect(synth, reverb);
+  graph.connect(synth, id);
+  graph.connect(id, reverb);
+  graph.setBypassed(id, true);
+  graph.update();
+  // Audio runs again:
+  graph.setBypassed(id, false); // it fades in
+  ```
+- `process()` runs the graph in dependency order;
+- `latencySamples()` is how late the graph is and `tailSamples()` how long it rings on,
+  which is what an export renders past the end;
+- `saveState()` writes the whole graph into a session and `loadState()` brings it back:
+
+  ```cpp
+  sonore::host::PluginGraph::Restored restored;
+  graph.loadState(data, size, [&](const sonore::host::PluginDescription& saved) {
+    const auto* here = sonore::host::findPlugin(cache.plugins(), saved);
+    return here ? sonore::host::loadPlugin(*here) : nullptr;
+  }, &restored);
+  ```
+
+  `restored.missing` names the plugins that are not installed. They stay in the session,
+  settings and connections, when it is saved again;
+- `automate()` moves a parameter on a given sample of the next block, later by as much as
+  the audio reaching that plugin is. Ask for room with `setAutomationRoom()` before
+  `prepare()`:
+
+  ```cpp
+  graph.setAutomationRoom(256);
+  graph.prepare(48000.0, 512, 2);
+  // On the audio thread, before process():
+  graph.automate(filter, cutoffIndex, 0.8, 137);
+  ```
+
+  Audio Units, LV2 and LADSPA plugins are run once more for each sample something moves
+  on, so send a curve as the points it needs and not one per sample.
+
+- `setBypassed()` switches one plugin off while audio runs, whether or not it has a bypass
+  of its own: its input comes out instead, as late as the plugin is, with a short fade.
+  The plugin goes on running, so this saves no processor time;
+- `setOffline()` tells every plugin in it of an export;
+- `setTransport()` tells every plugin in it, one behind a latency the time of the
+  music that reaches it.
 
 `gfx/plugin_list.h` is the table a host shows of the plugins it knows about.
 

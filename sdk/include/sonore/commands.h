@@ -272,7 +272,9 @@ public:
   bool invoke(int id) {
     const Entry* entry = find(id);
     if (!entry || !entry->enabled) return false;
-    if (onInvoke) onInvoke(id);
+    // A copy: a "close" command may destroy this, and the function with it.
+    const std::function<void(int)> handler = onInvoke;
+    if (handler) handler(id);
     return true;
   }
 
@@ -291,7 +293,8 @@ public:
         // does nothing is indistinguishable from a broken keyboard; an
         // unconsumed one falls through to whatever else wanted it.
         if (!entry.enabled) return false;
-        if (onInvoke) onInvoke(entry.info.id);
+        const std::function<void(int)> handler = onInvoke; // as invoke()
+        if (handler) handler(entry.info.id);
         return true;
       }
     }

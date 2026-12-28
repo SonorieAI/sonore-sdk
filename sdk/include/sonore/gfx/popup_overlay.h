@@ -61,6 +61,30 @@ inline bool overlayTreeContains(const Component* root, const Component* target) 
 
 } // namespace detail
 
+namespace detail {
+
+/** `c` in small letters: Latin, Greek and Cyrillic, which are the alphabets
+ *  with two cases that keyboards type. */
+inline uint32_t menuLetterLower(uint32_t c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3A9) ||
+      (c >= 0x410 && c <= 0x42F))
+    return c + 32;
+  if (c >= 0x400 && c <= 0x40F) return c + 80;
+  if ((c >= 0x100 && c <= 0x12F) || (c >= 0x132 && c <= 0x137) || (c >= 0x14A && c <= 0x177))
+    return c | 1;
+  if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return (c & 1) ? c + 1 : c;
+  return c;
+}
+
+/** The letter at `at`, in small letters, for a key to be compared with; 0 past
+ *  the end. The whole letter: by its first byte, no key was ever a match for
+ *  one that is not ASCII. */
+inline uint32_t menuLetterAt(const std::string& text, size_t at) {
+  return at < text.size() ? menuLetterLower(Font::nextCodepoint(text, at)) : 0;
+}
+
+} // namespace detail
+
 /**
  * A PopupMenu drawn inside the editor, over its root, and walked from the
  * keyboard -- what a menu bar opens, where a ComboBox uses a real popup
@@ -169,7 +193,7 @@ public:
       // owner can outlive it, and a pointer to a destroyed owner is not one
       // to call wantsKeyboardFocus on.
       const Component* top = host->root();
-      if (owner && detail::overlayTreeContains(top, owner) && owner->wantsKeyboardFocus())
+      if (owner && detail::overlayTreeContains(top, owner) && owner->takesKeyboardFocus())
         router->setFocus(owner);
       else if (before != this && detail::overlayTreeContains(top, before))
         router->setFocus(before);
@@ -374,13 +398,13 @@ private:
   /** The next item whose text starts with this letter, after the lit one --
    *  so pressing it again walks through every item with that initial. */
   void typeAhead(uint32_t c) {
-    auto lower = [](uint32_t ch) { return (ch >= 'A' && ch <= 'Z') ? ch - 'A' + 'a' : ch; };
+    const uint32_t wanted = detail::menuLetterLower(c);
     const int n = menu_.numItems();
     for (int step = 1; step <= n; ++step) {
       const int i = ((highlighted_ < 0 ? -1 : highlighted_) + step + n) % n;
       const std::string& text = menu_.itemAt(i).text;
       if (!isChoosable(i) || text.empty()) continue;
-      if (lower((uint32_t) (unsigned char) text[0]) == lower(c)) {
+      if (detail::menuLetterAt(text, 0) == wanted) {
         setHighlighted(i);
         return;
       }

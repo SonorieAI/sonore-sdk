@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -337,6 +338,90 @@ int main(int argc, char** argv) {
   check(hookLoaded && dirtyOnce && cancelIgnored,
         "a file picked through the wrapper's loadFile hook loads, and marks the session changed once");
   check(demoShared, "two instances on the demo sample share one copy of its 52920 frames");
+  // An undo in the host: the state it saved a moment ago is loaded again,
+  // while a note is held. The sample was read again and the note stopped.
+  {
+    const std::string path = dir + "/sonore-sampler-undo.wav";
+    const std::vector<float> tone(48000, 0.25f);
+    check(sonore::writeWav(path.c_str(), tone.data(), tone.size(), 1, 48000), "a sample is written");
+    std::unique_ptr<SonoreDsp> held(new SonoreDsp());
+    held->prepare(spec);
+    held->loadFile("sample", path.c_str());
+    std::vector<float> l(256), r(256);
+    float* ch[2] = {l.data(), r.data()};
+    const float params[4] = {0.001f, 0.05f, 0.0f, 0.0f};
+    sonore::MidiBuffer midi, midiOut;
+    sonore::NoteExpressionBuffer expr;
+    sonore::AudioBlock<float> aux[1] = {};
+    float* scp[2] = {nullptr, nullptr};
+    sonore::AudioBlock<float> sc(scp, 2, 0);
+    auto run = [&] {
+      sonore::AudioBlock<float> block(ch, 2, 256);
+      sonore::ProcessContext ctx{block, aux, 0, sc, midi, midiOut, nullptr, &expr};
+      held->process(ctx, params);
+      midi.clear();
+    };
+    midi.addEvent(sonore::MidiMessage::noteOn(0, 60, 127), 0);
+    run();
+    sonore::StateBag undo, after;
+    held->saveState(undo);
+    held->loadState(undo);
+    run();
+    check(held->activeVoices() == 1, "a note held through an undo in the host goes on");
+    std::remove(path.c_str());
+    held->loadState(undo);
+    run();
+    held->saveState(after);
+    check(held->activeVoices() == 1 && after.getString("samplePath") == path,
+          "...and one whose file was deleted since is still played");
+    undo.setInt("rootNote", 62);
+    held->loadState(undo);
+    held->saveState(after);
+    check(after.getBool("sampleMissing", false), "...while a state that asks for something else is looked for");
+  }
+  // A file this machine does not have: the demo plays, and the session keeps
+  // the file's name and note. Both were saved as the demo's, and a session
+  // opened once where the file is not had lost them.
+  {
+    std::unique_ptr<SonoreDsp> away(new SonoreDsp());
+    away->prepare(spec);
+    sonore::StateBag bag, out;
+    bag.setString("samplePath", "/not/here/piano.wav");
+    bag.setInt("rootNote", 64);
+    away->loadState(bag);
+    away->saveState(out);
+    check(out.getString("samplePath") == "/not/here/piano.wav" && out.getInt("rootNote", 0) == 64,
+          "a session whose file is missing still says which it was, and its note");
+    check(out.getBool("sampleMissing", false), "...and that it is missing, for the editor to say");
+    {
+      // From another user's machine, and the file is in this one's home.
+      const std::string home = dir;
+      const std::string kit = sonore::joinPath(home, "sonore-moved-kick.wav");
+      const std::vector<float> tone(256, 0.25f);
+      check(sonore::writeWav(kit.c_str(), tone.data(), 256, 1, 48000), "a sample is written");
+#if defined(_WIN32)
+      const char* const variable = "USERPROFILE";
+      const auto setHome = [&](const std::string& to) { _putenv_s(variable, to.c_str()); };
+#else
+      const char* const variable = "HOME";
+      const auto setHome = [&](const std::string& to) { setenv(variable, to.c_str(), 1); };
+#endif
+      const std::string before = sonore::homeDirectory();
+      setHome(home);
+      sonore::StateBag moved, now;
+      moved.setString("samplePath", "/Users/ann/Kits/sonore-moved-kick.wav");
+      away->loadState(moved);
+      away->saveState(now);
+      setHome(before);
+      check(now.getString("samplePath") == kit && !now.getBool("sampleMissing", false),
+            "a session from another machine finds its sample in this one's home, and saves where it is");
+      std::remove(kit.c_str());
+    }
+    sonore::StateBag demo, cleared;
+    away->loadState(demo);
+    away->saveState(cleared);
+    check(cleared.getString("samplePath").empty(), "...and a session of the demo is the demo");
+  }
   if (failures == 0) std::printf("SONORE SAMPLER HANDOVER TEST PASSED\n");
   return failures == 0 ? 0 : 1;
 }

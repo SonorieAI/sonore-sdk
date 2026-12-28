@@ -64,14 +64,21 @@ enum class ResizeZone {
  * host is told; BoundsConstrainer is what a drag obeys. Two hand-written copies
  * of the same four numbers is how a user ends up dragging to a size the host
  * refuses, and watching the window snap back.
+ *
+ * `naturalWidth` and `naturalHeight` are the editor's own size, which is what an
+ * axis that cannot be resized is held to -- as applyEditorConstraints does.
  */
 inline BoundsConstrainer constrainerFor(const EditorConstraints& limits, float naturalWidth = 0.0f,
                                         float naturalHeight = 0.0f) {
   BoundsConstrainer out;
-  out.minWidth = (float) limits.minWidth;
-  out.minHeight = (float) limits.minHeight;
-  out.maxWidth = (float) limits.maxWidth;
-  out.maxHeight = (float) limits.maxHeight;
+  out.minWidth = (float) (limits.minWidth < kEditorSizeFloor ? kEditorSizeFloor : limits.minWidth);
+  out.minHeight = (float) (limits.minHeight < kEditorSizeFloor ? kEditorSizeFloor : limits.minHeight);
+  out.minWidth = (float) editorMinimum((uint32_t) out.minWidth, EditorConstraints::kDefaultMinWidth, (uint32_t) naturalWidth);
+  out.minHeight = (float) editorMinimum((uint32_t) out.minHeight, EditorConstraints::kDefaultMinHeight, (uint32_t) naturalHeight);
+  out.maxWidth = (float) (limits.maxWidth > kEditorSizeCeiling ? kEditorSizeCeiling : limits.maxWidth);
+  out.maxHeight = (float) (limits.maxHeight > kEditorSizeCeiling ? kEditorSizeCeiling : limits.maxHeight);
+  if (out.maxWidth < out.minWidth) out.maxWidth = out.minWidth;
+  if (out.maxHeight < out.minHeight) out.maxHeight = out.minHeight;
   // A fixed axis becomes a minimum equal to its maximum, which is what
   // BoundsConstrainer::isFixedSize already means -- so a fixed editor reports
   // itself fixed to anything that asks, without a second flag to keep in step.
@@ -89,6 +96,10 @@ inline BoundsConstrainer constrainerFor(const EditorConstraints& limits, float n
     out.minWidth = out.maxWidth = pin(naturalWidth, out.minWidth, out.maxWidth);
   if (!limits.resizableVertically)
     out.minHeight = out.maxHeight = pin(naturalHeight, out.minHeight, out.maxHeight);
+  // Two free axes and a ratio are one free axis. Left out, the drag asked for
+  // any shape at all and the host's answer was a different one.
+  if (limits.resizableHorizontally && limits.resizableVertically && limits.aspectRatio > 0.0f)
+    out.aspectRatio = limits.aspectRatio;
   return out;
 }
 
@@ -214,6 +225,11 @@ public:
       case ResizeZone::BottomRight: w = startW_ + dx; h = startH_ + dy; break;
       case ResizeZone::None: return;
     }
+
+    // With a ratio to keep, the width leads. Pulling on an edge that changes
+    // only the height has to bring the width along, or the edge is a dead one.
+    if (constrainer.aspectRatio > 0.0f && (zone_ == ResizeZone::Top || zone_ == ResizeZone::Bottom))
+      w = h * constrainer.aspectRatio;
 
     constrainer.constrain(&w, &h);
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The macOS half of gfx/opengl.h -- NSOpenGLContext through the Objective-C
-// runtime -- compiled on Windows. Nothing here runs; the compiler reading it
+// The macOS half of gfx/opengl.h and gfx/metal.h -- NSOpenGLContext and
+// CAMetalLayer through the Objective-C runtime -- compiled on Windows. Nothing here runs; the compiler reading it
 // is the test, exactly as for mac_syntax_plugin.cpp, and with the same limit:
 // it proves every name exists and every call fits its declaration in
 // tests/au_shim, not that those declarations match Apple's ABI.
@@ -13,7 +13,12 @@
 #error "build with __APPLE__ defined and _WIN32 undefined: see sonore_mac_syntax_* in CMakeLists.txt"
 #endif
 
+#include <sonore/gfx/metal.h>
 #include <sonore/gfx/opengl.h>
+
+#if !defined(SONORE_METAL)
+#error "the Metal branch of metal.h was not the one compiled"
+#endif
 
 static_assert(sonore::gfx::gldetail::kNSPFADoubleBuffer == 5,
               "the NSOpenGLContext branch of opengl_api.h was not the one compiled");
@@ -31,6 +36,10 @@ struct View : sonore::gfx::OpenGLAppComponent {
   void initialise() override {}
   void render() override {}
   void shutdown() override {}
+};
+
+struct Metal : sonore::gfx::MetalRenderer {
+  void renderMetal(const sonore::gfx::MetalFrame&) override {}
 };
 
 } // namespace
@@ -69,5 +78,11 @@ int macSyntaxOpenGL(void* parentView) {
   Draggable3DOrientation ball;
   ball.mouseDrag(Point(1, 1));
   context.detach();
+  Metal drawer;
+  MetalContext metal;
+  metal.setRenderer(&drawer);
+  metal.attachTo(component, parentView);
+  MetalContext::release(metal.newTexture(Bitmap(4, 4)));
+  metal.detach();
   return (int) ball.rotationMatrix().mat[0];
 }

@@ -12,9 +12,13 @@ name: SDK
 
 on:
   push:
+    # Branches only: a tag is release.yml's, which calls this workflow, and a
+    # path filter does not apply to a tag, so each one ran everything twice.
+    branches: ["**"]
     paths:
       - "sdk/**"
       - "scripts/**"
+      - "package.json"
       - ".github/workflows/sdk.yml"
   # The verification instruments live in scripts/, so a pull request that
   # changes one must run the gate too -- without this a contributor could
@@ -23,8 +27,10 @@ on:
     paths:
       - "sdk/**"
       - "scripts/**"
+      - "package.json"
       - ".github/workflows/sdk.yml"
   workflow_dispatch:
+  workflow_call:
 
 jobs:
   # The map and rule checks verify:sdk runs before it compiles anything. Plain
@@ -58,6 +64,8 @@ jobs:
       # name, so that answer is checked against every public type and every
       # name the rules of a plugin use.
       - run: npm run verify:mcp
+      # version.h, CMake, package.json and the changelog name one version.
+      - run: npm run verify:version
 
   # The API reference and the guides (sdk/docs), built with Doxygen. Fails on a
   # warning about the public headers or the guides -- a comment Doxygen cannot
@@ -117,7 +125,7 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: macos-14
+            os: macos-15
           - name: Linux
             os: ubuntu-24.04
           - name: Windows
@@ -418,7 +426,7 @@ jobs:
   # would see.
   ios:
     name: iOS (simulator)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

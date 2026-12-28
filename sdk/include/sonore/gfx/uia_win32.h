@@ -47,6 +47,18 @@
 // Only the FOCUSED control's value, and at most four times a second with the
 // last value always said: every value of every meter at 30 Hz is a reader
 // that will not stop talking.
+//
+// ── Acting ──────────────────────────────────────────────────────────────────
+//
+// A reader also presses, switches, sets and focuses, through UIA's patterns,
+// and the control answers through the code its keys and clicks use. Those
+// calls arrive on UIA's threads and the control belongs to the window's, so
+// each is queued for the window (RootProvider::ask) and its caller waits --
+// but not for ever: a window that does not get to it, because the host is
+// busy, answers UIA_E_TIMEOUT and never does it, since a value that changes
+// long after a reader said it could not is worse than one that did not. A
+// press does not wait at all. It may open a menu or a dialog that is there
+// until the user is done with it, and UIA asks for it to return at once.
 #pragma once
 
 #if defined(_WIN32)
@@ -77,6 +89,11 @@
 #endif
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cwchar>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -100,6 +117,51 @@ inline BSTR toBstr(const std::string& utf8) {
   MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), (int) utf8.size(), out, chars);
   return out;
 }
+
+/** And back, for the text a reader puts into a field. */
+inline std::string fromWide(const wchar_t* wide) {
+  const int length = wide ? (int) wcslen(wide) : 0;
+  if (length == 0) return std::string();
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide, length, nullptr, 0, nullptr, nullptr);
+  if (bytes <= 0) return std::string();
+  std::string out((size_t) bytes, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide, length, &out[0], bytes, nullptr, nullptr);
+  return out;
+}
+
+/** UIA's "not now, not on this one", which not every toolchain's header has. */
+constexpr HRESULT kInvalidOperation = (HRESULT) 0x80131509L;
+/** And its "it did not answer in time". */
+constexpr HRESULT kTimedOut = (HRESULT) 0x80131505L;
+
+/** Posted to the window when a reader has asked for something. In the range
+ *  a window class keeps for itself. */
+constexpr UINT kRequestMessage = WM_USER + 0x5A1;
+
+/** What a reader wants done to one control. */
+struct ReaderRequest {
+  enum class Kind { Action, Number, Text, Focus };
+  enum class State { Waiting, Running, Done };
+  Kind kind = Kind::Action;
+  int id = 0;
+  AccessibleAction action = AccessibleAction::Press;
+  double number = 0.0;
+  std::string text;
+  State state = State::Waiting; // under the root's lock, as the result is
+  HRESULT result = S_OK;
+};
+
+/** IValueProvider and IRangeValueProvider both have a get_IsReadOnly, and one
+ *  object overriding both would have to give both one answer. A slider's
+ *  position can be set and its text cannot, so each has its own. */
+struct ValueSide : IValueProvider {
+  HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL* out) final { return textIsReadOnly(out); }
+  virtual HRESULT textIsReadOnly(BOOL* out) = 0;
+};
+struct RangeSide : IRangeValueProvider {
+  HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL* out) final { return rangeIsReadOnly(out); }
+  virtual HRESULT rangeIsReadOnly(BOOL* out) = 0;
+};
 
 /**
  * Our roles in UIA's vocabulary.
@@ -139,10 +201,12 @@ class RootProvider;
  * gone answered for whatever came next. Now it answers
  * UIA_E_ELEMENTNOTAVAILABLE, which is how a provider says "that one is gone".
  */
-class ElementProvider : public IRawElementProviderSimple,
+class ElementProvider : public IRawElementProviderSimple2,
                         public IRawElementProviderFragment,
-                        public IValueProvider,
-                        public IRangeValueProvider {
+                        public ValueSide,
+                        public RangeSide,
+                        public IInvokeProvider,
+                        public IToggleProvider {
 public:
   /** Holds a REFERENCE to its root, taken here and given back in the
    *  destructor (both defined below, where RootProvider is complete). A reader
@@ -167,7 +231,7 @@ public:
   HRESULT STDMETHODCALLTYPE get_ProviderOptions(ProviderOptions* options) override {
     if (!options) return E_INVALIDARG;
     // UseComThreading, because everything here is reached from UIA's thread and
-    // none of it touches the component tree. Without it UIA marshals every call
+    // none of it touches the component tree there. Without it UIA marshals every call
     // to the UI thread, which is a deadlock the moment the UI thread is inside
     // a host's own blocking call.
     *options = (ProviderOptions) (ProviderOptions_ServerSideProvider |
@@ -197,30 +261,32 @@ public:
     return S_OK;
   }
 
-  HRESULT STDMETHODCALLTYPE SetFocus() override { return S_OK; }
+  /** The editor's keyboard focus to this control, and the system's to the
+   *  window. */
+  HRESULT STDMETHODCALLTYPE SetFocus() override;
   HRESULT STDMETHODCALLTYPE get_FragmentRoot(IRawElementProviderFragmentRoot** out) override;
 
+  // ── IRawElementProviderSimple2 ─────────────────────────────────────────
+  HRESULT STDMETHODCALLTYPE ShowContextMenu() override;
+
+  // ── IInvokeProvider, IToggleProvider ───────────────────────────────────
+  HRESULT STDMETHODCALLTYPE Invoke() override;
+  HRESULT STDMETHODCALLTYPE Toggle() override;
+  HRESULT STDMETHODCALLTYPE get_ToggleState(ToggleState* out) override;
+
   // ── IValueProvider ─────────────────────────────────────────────────────
-  HRESULT STDMETHODCALLTYPE SetValue(LPCWSTR) override { return UIA_E_NOTSUPPORTED; }
+  HRESULT STDMETHODCALLTYPE SetValue(LPCWSTR text) override;
   HRESULT STDMETHODCALLTYPE get_Value(BSTR* out) override;
-  HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL* out) override {
-    if (out) *out = TRUE;
-    return S_OK;
-  }
+  HRESULT textIsReadOnly(BOOL* out) override;
 
   // ── IRangeValueProvider ────────────────────────────────────────────────
-  HRESULT STDMETHODCALLTYPE SetValue(double) override { return UIA_E_NOTSUPPORTED; }
+  HRESULT STDMETHODCALLTYPE SetValue(double value) override;
+  HRESULT rangeIsReadOnly(BOOL* out) override;
   HRESULT STDMETHODCALLTYPE get_Value(double* out) override;
   HRESULT STDMETHODCALLTYPE get_Maximum(double* out) override;
   HRESULT STDMETHODCALLTYPE get_Minimum(double* out) override;
-  HRESULT STDMETHODCALLTYPE get_LargeChange(double* out) override {
-    if (out) *out = 0.1;
-    return S_OK;
-  }
-  HRESULT STDMETHODCALLTYPE get_SmallChange(double* out) override {
-    if (out) *out = 0.01;
-    return S_OK;
-  }
+  HRESULT STDMETHODCALLTYPE get_LargeChange(double* out) override { return step(out, 0.1); }
+  HRESULT STDMETHODCALLTYPE get_SmallChange(double* out) override { return step(out, 0.01); }
 
   int id() const { return id_; }
 
@@ -228,6 +294,15 @@ private:
   /** A COPY of this element's info, taken under the root's lock: false when
    *  the element is gone (the window closed, or its control left the tree). */
   bool info(AccessibleInfo& out) const;
+  /** Whether a reader may set the control's TEXT: a field's, or a choice by
+   *  its name. */
+  static bool takesText(const AccessibleInfo& i) {
+    return i.valueSettable && (!i.hasRange || i.role == AccessibleRole::ComboBox);
+  }
+  /** What an arrow or a page key moves it by: that part of the range, or
+   *  the next of a list of choices. */
+  HRESULT step(double* out, double part) const;
+  HRESULT act(AccessibleAction action, bool wait);
 
   RootProvider* root_;
   int id_;
@@ -259,9 +334,80 @@ public:
    *  UIA can and does call in after a window has closed. */
   void detach() {
     content_ = nullptr;
-    std::lock_guard<std::mutex> guard(lock_);
-    snapshot_.clear();
-    ids_.clear();
+    router_ = nullptr;
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      snapshot_.clear();
+      ids_.clear();
+      requests_.clear();
+      open_ = false;
+    }
+    answered_.notify_all();
+  }
+
+  /** Where the editor's keyboard focus is kept, for a reader that moves it,
+   *  and whether the window may have the system's: a menu's never does. On
+   *  the window's thread. */
+  void setRouter(MouseRouter* router, bool windowTakesFocus) {
+    router_ = router;
+    takesFocus_ = windowTakesFocus;
+  }
+
+  // ── What a reader asks for ─────────────────────────────────────────────
+
+  /**
+   * Have `request` carried out on the window's thread. With `wait`, returns
+   * what came of it; without, as soon as it is queued. Any thread.
+   */
+  HRESULT ask(const std::shared_ptr<ReaderRequest>& request, bool wait) {
+    if (wait && GetCurrentThreadId() == uiThread_) {
+      carryOut(*request);
+      return request->result;
+    }
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      if (!open_) return UIA_E_ELEMENTNOTAVAILABLE;
+      requests_.push_back(request);
+    }
+    if (!PostMessageW(hwnd_, kRequestMessage, 0, 0)) {
+      std::lock_guard<std::mutex> guard(lock_);
+      withdraw(request);
+      return UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    if (!wait) return S_OK;
+    std::unique_lock<std::mutex> guard(lock_);
+    answered_.wait_for(guard, std::chrono::seconds(3), [&] {
+      return request->state == ReaderRequest::State::Done || !open_;
+    });
+    if (request->state == ReaderRequest::State::Done) return request->result;
+    // Begun: it closed the window, or a dialog it opened is still there.
+    if (request->state == ReaderRequest::State::Running) return S_OK;
+    if (!open_) return UIA_E_ELEMENTNOTAVAILABLE;
+    withdraw(request);
+    return kTimedOut;
+  }
+
+  /** The window's answer to kRequestMessage. What is asked for may close the
+   *  window, which lets go of this. */
+  void performRequests() {
+    AddRef();
+    for (;;) {
+      std::shared_ptr<ReaderRequest> next;
+      {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (requests_.empty()) break;
+        next = requests_.front();
+        requests_.pop_front();
+        next->state = ReaderRequest::State::Running;
+      }
+      carryOut(*next);
+      {
+        std::lock_guard<std::mutex> guard(lock_);
+        next->state = ReaderRequest::State::Done;
+      }
+      answered_.notify_all();
+    }
+    Release();
   }
 
   // ── IUnknown ───────────────────────────────────────────────────────────
@@ -603,7 +749,7 @@ public:
       lastValueMs_ = nowMs;
       return;
     }
-    const bool changed = info.value != announced_.value ||
+    const bool changed = info.value != announced_.value || info.toggle != announced_.toggle ||
                          (info.hasRange && info.currentValue != announced_.currentValue);
     if (changed) valuePending_ = true;
     if (!valuePending_ || nowMs - lastValueMs_ < 250) return;
@@ -623,6 +769,15 @@ public:
         UiaRaiseAutomationPropertyChangedEvent(simple, UIA_ValueValuePropertyId, before, after);
         VariantClear(&before);
         VariantClear(&after);
+      }
+      if (info.toggle != announced_.toggle) {
+        VARIANT before, after;
+        VariantInit(&before);
+        VariantInit(&after);
+        before.vt = after.vt = VT_I4;
+        before.lVal = announced_.toggle == AccessibleToggle::On ? ToggleState_On : ToggleState_Off;
+        after.lVal = info.toggle == AccessibleToggle::On ? ToggleState_On : ToggleState_Off;
+        UiaRaiseAutomationPropertyChangedEvent(simple, UIA_ToggleToggleStatePropertyId, before, after);
       }
       if (info.hasRange && info.currentValue != announced_.currentValue) {
         VARIANT before, after;
@@ -646,6 +801,59 @@ public:
   int lastTopLevel() const { return lastChildOf(-1); }
 
 private:
+  /** Take back a request nobody has begun. The caller holds lock_. */
+  void withdraw(const std::shared_ptr<ReaderRequest>& request) {
+    for (auto it = requests_.begin(); it != requests_.end(); ++it)
+      if (*it == request) {
+        requests_.erase(it);
+        return;
+      }
+  }
+
+  /** On the window's thread. The control is looked up in a snapshot taken
+   *  now, so it is there; after its own code has run it may not be, nor the
+   *  window. */
+  void carryOut(ReaderRequest& request) {
+    refresh();
+    Component* control = nullptr;
+    bool enabled = false;
+    {
+      std::lock_guard<std::mutex> guard(lock_);
+      const int index = content_ ? indexOfId(request.id) : -1;
+      if (index >= 0) {
+        control = snapshot_[(size_t) index].component;
+        enabled = snapshot_[(size_t) index].info.enabled;
+      }
+    }
+    HRESULT result = kInvalidOperation;
+    if (!control) {
+      result = UIA_E_ELEMENTNOTAVAILABLE;
+    } else if (!enabled) {
+      result = UIA_E_ELEMENTNOTENABLED;
+    } else {
+      bool done = false;
+      switch (request.kind) {
+        case ReaderRequest::Kind::Action: done = control->performAccessibleAction(request.action); break;
+        case ReaderRequest::Kind::Number: done = control->setAccessibleValue(request.number); break;
+        case ReaderRequest::Kind::Text: done = control->setAccessibleText(request.text); break;
+        case ReaderRequest::Kind::Focus:
+          if (router_ && control->takesKeyboardFocus()) {
+            // The window's first: a control that is given the focus in a
+            // window without it hears nothing the user types.
+            const HWND has = ::GetFocus();
+            if (takesFocus_ && has != hwnd_ && !(has && IsChild(hwnd_, has))) ::SetFocus(hwnd_);
+            if (content_) router_->setFocus(control);
+            done = true;
+          }
+          break;
+      }
+      if (done) result = S_OK;
+    }
+    refresh(); // what the reader asks next is how that went
+    std::lock_guard<std::mutex> guard(lock_);
+    request.result = result;
+  }
+
   /** Where control `id` is in the snapshot, or -1. The caller holds lock_. */
   int indexOfId(int id) const {
     for (size_t i = 0; i < ids_.size(); ++i)
@@ -655,9 +863,14 @@ private:
 
   HWND hwnd_;
   Component* content_; // the window thread's alone
+  MouseRouter* router_ = nullptr; // and these
+  bool takesFocus_ = false;
   std::string name_;
   DWORD uiThread_;
-  mutable std::mutex lock_; // over snapshot_ and ids_
+  mutable std::mutex lock_; // over snapshot_, ids_, requests_ and open_
+  std::deque<std::shared_ptr<ReaderRequest>> requests_;
+  std::condition_variable answered_;
+  bool open_ = true;
   std::vector<AccessibleNode> snapshot_;
   /** Each snapshot node's id, which its element holds. */
   std::vector<int> ids_;
@@ -685,8 +898,14 @@ inline HRESULT STDMETHODCALLTYPE ElementProvider::QueryInterface(REFIID iid, voi
   if (!out) return E_INVALIDARG;
   if (iid == __uuidof(IUnknown) || iid == __uuidof(IRawElementProviderSimple))
     *out = static_cast<IRawElementProviderSimple*>(this);
+  else if (iid == __uuidof(IRawElementProviderSimple2))
+    *out = static_cast<IRawElementProviderSimple2*>(this);
   else if (iid == __uuidof(IRawElementProviderFragment))
     *out = static_cast<IRawElementProviderFragment*>(this);
+  else if (iid == __uuidof(IInvokeProvider))
+    *out = static_cast<IInvokeProvider*>(this);
+  else if (iid == __uuidof(IToggleProvider))
+    *out = static_cast<IToggleProvider*>(this);
   else if (iid == __uuidof(IValueProvider))
     *out = static_cast<IValueProvider*>(this);
   else if (iid == __uuidof(IRangeValueProvider))
@@ -708,9 +927,17 @@ inline HRESULT STDMETHODCALLTYPE ElementProvider::GetPatternProvider(PATTERNID p
 
   // Value for anything that reads something, Range only for what genuinely has
   // one. Offering RangeValue on a button would give a reader a percentage to
-  // announce for a thing that has no position.
-  if (pattern == UIA_ValuePatternId && !i.value.empty()) {
+  // announce for a thing that has no position. An empty field has a value to
+  // give it, and a disabled button is still one: pressing it says why not.
+  if (pattern == UIA_ValuePatternId && (!i.value.empty() || takesText(i))) {
     *out = static_cast<IValueProvider*>(this);
+    AddRef();
+  } else if (pattern == UIA_TogglePatternId && i.toggle != AccessibleToggle::NotToggle) {
+    *out = static_cast<IToggleProvider*>(this);
+    AddRef();
+  } else if (pattern == UIA_InvokePatternId && i.toggle == AccessibleToggle::NotToggle &&
+             (i.offers(AccessibleAction::Press) || i.role == AccessibleRole::Button)) {
+    *out = static_cast<IInvokeProvider*>(this);
     AddRef();
   } else if (pattern == UIA_RangeValuePatternId && i.hasRange) {
     *out = static_cast<IRangeValueProvider*>(this);
@@ -874,6 +1101,99 @@ inline HRESULT STDMETHODCALLTYPE ElementProvider::get_Minimum(double* out) {
   if (!info(i)) return UIA_E_ELEMENTNOTAVAILABLE;
   *out = i.minValue;
   return S_OK;
+}
+
+inline HRESULT ElementProvider::textIsReadOnly(BOOL* out) {
+  if (!out) return E_INVALIDARG;
+  *out = TRUE;
+  AccessibleInfo i;
+  if (!info(i)) return UIA_E_ELEMENTNOTAVAILABLE;
+  *out = takesText(i) ? FALSE : TRUE;
+  return S_OK;
+}
+
+inline HRESULT ElementProvider::rangeIsReadOnly(BOOL* out) {
+  if (!out) return E_INVALIDARG;
+  *out = TRUE;
+  AccessibleInfo i;
+  if (!info(i)) return UIA_E_ELEMENTNOTAVAILABLE;
+  *out = i.valueSettable ? FALSE : TRUE;
+  return S_OK;
+}
+
+inline HRESULT ElementProvider::step(double* out, double part) const {
+  if (!out) return E_INVALIDARG;
+  *out = 0.0;
+  AccessibleInfo i;
+  if (!info(i)) return UIA_E_ELEMENTNOTAVAILABLE;
+  *out = i.role == AccessibleRole::ComboBox ? 1.0 : (i.maxValue - i.minValue) * part;
+  return S_OK;
+}
+
+inline HRESULT ElementProvider::act(AccessibleAction action, bool wait) {
+  AccessibleInfo i;
+  if (!info(i)) return UIA_E_ELEMENTNOTAVAILABLE;
+  if (!i.enabled) return UIA_E_ELEMENTNOTENABLED;
+  if (!i.offers(action)) return kInvalidOperation;
+  auto request = std::make_shared<ReaderRequest>();
+  request->id = id_;
+  request->action = action;
+  return root_->ask(request, wait);
+}
+
+inline HRESULT STDMETHODCALLTYPE ElementProvider::Invoke() {
+  return act(AccessibleAction::Press, /*wait=*/false);
+}
+
+inline HRESULT STDMETHODCALLTYPE ElementProvider::ShowContextMenu() {
+  return act(AccessibleAction::ShowMenu, /*wait=*/false);
+}
+
+inline HRESULT STDMETHODCALLTYPE ElementProvider::Toggle() {
+  return act(AccessibleAction::Press, /*wait=*/true);
+}
+
+inline HRESULT STDMETHODCALLTYPE ElementProvider::get_ToggleState(ToggleState* out) {
+  if (!out) return E_INVALIDARG;
+  *out = ToggleState_Indeterminate;
+  AccessibleInfo i;
+  if (!info(i)) return UIA_E_ELEMENTNOTAVAILABLE;
+  if (i.toggle != AccessibleToggle::NotToggle)
+    *out = i.toggle == AccessibleToggle::On ? ToggleState_On : ToggleState_Off;
+  return S_OK;
+}
+
+inline HRESULT STDMETHODCALLTYPE ElementProvider::SetFocus() {
+  auto request = std::make_shared<ReaderRequest>();
+  request->id = id_;
+  request->kind = ReaderRequest::Kind::Focus;
+  return root_->ask(request, /*wait=*/true);
+}
+
+inline HRESULT STDMETHODCALLTYPE ElementProvider::SetValue(LPCWSTR text) {
+  if (!text) return E_INVALIDARG;
+  AccessibleInfo i;
+  if (!info(i)) return UIA_E_ELEMENTNOTAVAILABLE;
+  if (!i.enabled) return UIA_E_ELEMENTNOTENABLED;
+  if (!takesText(i)) return kInvalidOperation;
+  auto request = std::make_shared<ReaderRequest>();
+  request->id = id_;
+  request->kind = ReaderRequest::Kind::Text;
+  request->text = fromWide(text);
+  return root_->ask(request, /*wait=*/true);
+}
+
+inline HRESULT STDMETHODCALLTYPE ElementProvider::SetValue(double value) {
+  AccessibleInfo i;
+  if (!info(i)) return UIA_E_ELEMENTNOTAVAILABLE;
+  if (!i.enabled) return UIA_E_ELEMENTNOTENABLED;
+  if (!i.hasRange || !i.valueSettable) return kInvalidOperation;
+  if (!(value >= i.minValue && value <= i.maxValue)) return E_INVALIDARG; // nor a NaN
+  auto request = std::make_shared<ReaderRequest>();
+  request->id = id_;
+  request->kind = ReaderRequest::Kind::Number;
+  request->number = value;
+  return root_->ask(request, /*wait=*/true);
 }
 
 } // namespace uia

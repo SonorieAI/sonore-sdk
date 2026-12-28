@@ -47,9 +47,9 @@ namespace sonore {
  * One channel, per sample. Call setSampleRate() in prepare(). The amounts
  * are 0..1 of each section's full range; the frequencies snap to the front
  * panel's switch positions. The setters and process() run on the audio
- * thread, but every setter redesigns all four sections and nothing is
- * smoothed: set a control when it changes rather than per sample, and smooth
- * outside if it is automated.
+ * thread. Every control glides once audio runs (see Glide), a switch as well
+ * as a knob, with the four sections designed again every 16 samples of it:
+ * in one sample a boost was a click 12 dB under full scale.
  */
 class PassiveEq {
 public:
@@ -57,35 +57,42 @@ public:
    *  for it from the current settings. Call it before process(). No
    *  allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (IirSection* f : {&lowBoost_, &lowCut_, &highBoost_, &highCut_}) f->setSampleRate(sr_);
+    for (Glide& g : at_) g.setSampleRate(sr_ / (float) kUpdateEvery);
     update();
   }
   /** Low section frequency: snaps to 20 / 30 / 60 / 100 Hz. */
-  void setLowFrequency(float hz) { lowHz_ = snap(hz, kLowHz, 4); update(); }
+  void setLowFrequency(float hz) { move(kLow, snap(hz, kLowHz, 4)); }
   /** Low boost, 0..1 (full is +13.5 dB). */
-  void setLowBoost(float amount) { lowBoost01_ = clampf(amount, 0.0f, 1.0f); update(); }
+  void setLowBoost(float amount) { move(kLowBoost, clampf(amount, 0.0f, 1.0f)); }
   /** Low cut, 0..1 (full is -17.5 dB alone; less when the boost loads it). */
-  void setLowCut(float amount) { lowCut01_ = clampf(amount, 0.0f, 1.0f); update(); }
+  void setLowCut(float amount) { move(kLowCut, clampf(amount, 0.0f, 1.0f)); }
   /** Bell frequency: snaps to 3 / 4 / 5 / 8 / 10 / 12 / 16 kHz. */
-  void setHighFrequency(float hz) { highHz_ = snap(hz, kHighHz, 7); update(); }
+  void setHighFrequency(float hz) { move(kHigh, snap(hz, kHighHz, 7)); }
   /** High boost, 0..1. */
-  void setHighBoost(float amount) { highBoost01_ = clampf(amount, 0.0f, 1.0f); update(); }
+  void setHighBoost(float amount) { move(kHighBoost, clampf(amount, 0.0f, 1.0f)); }
   /** 0 broad .. 1 sharp. Sharp boosts further, as the original's did. */
-  void setBandwidth(float sharp) { sharp_ = clampf(sharp, 0.0f, 1.0f); update(); }
+  void setBandwidth(float sharp) { move(kSharp, clampf(sharp, 0.0f, 1.0f)); }
   /** Atten shelf frequency: snaps to 5 / 10 / 20 kHz. */
-  void setHighCutFrequency(float hz) { attenHz_ = snap(hz, kAttenHz, 3); update(); }
+  void setHighCutFrequency(float hz) { move(kAtten, snap(hz, kAttenHz, 3)); }
   /** High cut, 0..1 (full is -16 dB). */
-  void setHighCut(float amount) { highCut01_ = clampf(amount, 0.0f, 1.0f); update(); }
+  void setHighCut(float amount) { move(kHighCut, clampf(amount, 0.0f, 1.0f)); }
 
-  /** Clear the four sections' state; the settings are kept. */
+  /** Clear the four sections' state and land the glides; the settings are
+   *  kept. */
   void reset() {
     for (IirSection* f : {&lowBoost_, &lowCut_, &highBoost_, &highCut_}) f->reset();
+    for (Glide& g : at_) g.snap();
+    counter_ = 0;
+    moving_ = true;
+    update();
   }
 
   /** [audio-thread] One sample through low boost, low cut, high bell and
    *  high cut, in that order. No allocation. */
   inline float process(float x) {
+    if (moving_ && --counter_ < 0) glide();
     x = lowBoost_.process(x);
     x = lowCut_.process(x);
     x = highBoost_.process(x);
@@ -96,6 +103,8 @@ private:
   static constexpr float kLowHz[4] = {20.0f, 30.0f, 60.0f, 100.0f};
   static constexpr float kHighHz[7] = {3000.0f, 4000.0f, 5000.0f, 8000.0f, 10000.0f, 12000.0f, 16000.0f};
   static constexpr float kAttenHz[3] = {5000.0f, 10000.0f, 20000.0f};
+  static constexpr int kUpdateEvery = 16;
+  enum Control { kLow, kLowBoost, kLowCut, kHigh, kHighBoost, kSharp, kAtten, kHighCut, kControls };
 
   static float snap(float hz, const float* table, int n) {
     float best = table[0];
@@ -104,21 +113,36 @@ private:
     return best;
   }
 
+  void move(Control c, float to) {
+    at_[c].set(to);
+    if (at_[c].now != at_[c].target) moving_ = true;
+    else if (!at_[c].running) update();
+  }
+  void glide() {
+    counter_ = kUpdateEvery - 1;
+    moving_ = false;
+    for (Glide& g : at_)
+      if (g.next() != g.target) moving_ = true;
+    update();
+  }
+
   void update() {
+    const float lowHz = at_[kLow].now, lowBoost01 = at_[kLowBoost].now, lowCut01 = at_[kLowCut].now;
+    const float highHz = at_[kHigh].now, highBoost01 = at_[kHighBoost].now, sharp = at_[kSharp].now;
     // Low boost: a second-order shelf, corner a third of an octave above
     // the dial (the originals read low), gently resonant.
-    const float boostDb = 13.5f * lowBoost01_;
-    designShelf(lowBoost_, eqdetail::Shape::LowShelf, lowHz_ * 1.3f, 0.6f, boostDb);
+    const float boostDb = 13.5f * lowBoost01;
+    designShelf(lowBoost_, eqdetail::Shape::LowShelf, lowHz * 1.3f, 0.6f, boostDb);
     // Low cut: FIRST order, two octaves up, and shallower as the boost
     // loads the network -- the interaction that makes the trick.
-    const float cutDb = -17.5f * lowCut01_ * (1.0f - 0.55f * lowBoost01_);
-    firstOrderLowShelf(lowCut_, lowHz_ * 4.0f, cutDb);
+    const float cutDb = -17.5f * lowCut01 * (1.0f - 0.55f * lowBoost01);
+    firstOrderLowShelf(lowCut_, lowHz * 4.0f, cutDb);
     // High bell: sharp narrows AND boosts further.
-    const float q = 0.35f * std::pow(2.2f / 0.35f, sharp_);
-    const float bellDb = (10.0f + 8.0f * sharp_) * highBoost01_;
-    designShelf(highBoost_, eqdetail::Shape::Bell, highHz_, q, bellDb);
+    const float q = 0.35f * std::pow(2.2f / 0.35f, sharp);
+    const float bellDb = (10.0f + 8.0f * sharp) * highBoost01;
+    designShelf(highBoost_, eqdetail::Shape::Bell, highHz, q, bellDb);
     // High atten: a first-order shelf hinging below its dial frequency.
-    firstOrderHighShelf(highCut_, attenHz_ * 0.7f, -16.0f * highCut01_);
+    firstOrderHighShelf(highCut_, at_[kAtten].now * 0.7f, -16.0f * at_[kHighCut].now);
   }
 
   void designShelf(IirSection& f, eqdetail::Shape shape, float hz, float q, float gainDb) {
@@ -158,9 +182,9 @@ private:
 
   IirSection lowBoost_, lowCut_, highBoost_, highCut_;
   float sr_ = 48000.0f;
-  float lowHz_ = 60.0f, lowBoost01_ = 0.0f, lowCut01_ = 0.0f;
-  float highHz_ = 8000.0f, highBoost01_ = 0.0f, sharp_ = 0.5f;
-  float attenHz_ = 10000.0f, highCut01_ = 0.0f;
+  Glide at_[kControls] = {{60.0f, 60.0f}, {}, {}, {8000.0f, 8000.0f}, {}, {0.5f, 0.5f}, {10000.0f, 10000.0f}, {}};
+  int counter_ = 0;    // samples to the next design while they glide
+  bool moving_ = true; // a glide has somewhere to go, or has not begun
 };
 
 } // namespace sonore

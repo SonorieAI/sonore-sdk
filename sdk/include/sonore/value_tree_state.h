@@ -47,6 +47,19 @@
 // thread, and the reference's documentation spends a paragraph warning about
 // it. Here a listener runs where it is safe to do anything, always.
 //
+// ── Meters ──────────────────────────────────────────────────────────────────
+//
+// A read-only parameter goes the other way: the DSP says what it reads, with
+// reportValue() on the audio thread, listeners hear it on the next tick, and
+// the plugin's readout() (plugin.h, ParamInfo::readOnly) answers the host from
+// the same atomic:
+//
+//   float readout(int i) const { return apvts.parameterAt(i)->rawValue().load(); }
+//
+// updateFromHost() leaves it alone -- the host's p[] holds the default there,
+// and wrote it over the reading at the top of every block -- and it is in no
+// saved state and no undo step.
+//
 // ── Undo ────────────────────────────────────────────────────────────────────
 //
 // Through UndoHistory, which stores whole states. A gesture -- a drag, a click
@@ -91,6 +104,7 @@
 #include <utility>
 #include <vector>
 
+#include "param_indication.h"
 #include "plugin.h"
 #include "state_bag.h"
 #include "undo.h"
@@ -257,7 +271,8 @@ public:
       a.hidden = yes;
       return a;
     }
-    /** A value the plugin reports and the host may only read: a meter. */
+    /** A value the plugin reports and the host may only read: a meter. See
+     *  AudioProcessorValueTreeState::reportValue(). */
     Attributes withReadOnly(bool yes) const {
       Attributes a = *this;
       a.readOnly = yes;
@@ -339,7 +354,10 @@ public:
    *  it is -- parseParamValue refuses "12abc" rather than reading 12 -- so a
    *  typo moves nothing. */
   virtual float getValueForText(const std::string& text) const {
-    if (attributes_.valueFromString) return convertTo0to1(legalise(attributes_.valueFromString(text)));
+    if (attributes_.valueFromString) {
+      const float typed = attributes_.valueFromString(text);
+      return typed == typed ? convertTo0to1(legalise(typed)) : getValue(); // NaN: it was no number
+    }
     float plain = 0.0f;
     if (!parseParamValue(info_, text.c_str(), &plain)) return getValue();
     return convertTo0to1(legalise(plain));
@@ -441,6 +459,7 @@ private:
   std::vector<const char*> namePointers_;
   ParamInfo info_;
   std::atomic<float> value_{0.0f};
+  std::atomic<bool> reported_{false}; ///< reportValue() has spoken for it.
   AudioProcessorValueTreeState* owner_ = nullptr;
   int index_ = -1;
 };
@@ -477,11 +496,19 @@ public:
 
   int getNumSteps() const override {
     const NormalisableRange<float>& r = getNormalisableRange();
-    if (r.interval > 0.0f) return (int) ((r.end - r.start) / r.interval) + 1;
+    if (r.interval > 0.0f) {
+      // A hair over, since 0.3 / 0.1 is not 3 in floats: it is a little less
+      // for some ranges, and the last position went uncounted.
+      const double steps = ((double) r.end - (double) r.start) / (double) r.interval * (1.0 + 1e-6);
+      if (steps < 0.0) return 1;
+      if (steps < 2147483646.0) return (int) steps + 1;
+    }
     return 0x7fffffff;
   }
+  /** On the interval, inside the range; a NaN is the default, as it is for
+   *  every other type. */
   float legalise(float plain) const override {
-    return clampToRange(info(), getNormalisableRange().snapToLegalValue(plain));
+    return clampToRange(info(), plain == plain ? getNormalisableRange().snapToLegalValue(plain) : plain);
   }
 };
 
@@ -708,11 +735,14 @@ public:
      *  undo or redo is not recorded (see the file comment) -- and may add or
      *  remove listeners, itself included. */
     virtual void parameterChanged(const std::string& parameterID, float newValue) = 0;
+    /** The host's mark for `parameterID` changed; indicationOf() has it. Heard
+     *  from syncFromHost(). */
+    virtual void parameterIndicated(const std::string& parameterID) { (void) parameterID; }
   };
 
   /**
    * What owns the REAL parameter -- a wrapper -- as four calls, by index.
-   * The same four gfx::EditorHost carries, so a native editor's host connects
+   * The ones gfx::EditorHost carries, so a native editor's host connects
    * as it is; see editorHostFor() and hostLinkFrom() in
    * gfx/value_tree_state_attachments.h.
    */
@@ -727,6 +757,11 @@ public:
     std::function<void(int index)> beginGesture;
     /** Close the gesture beginGesture opened. */
     std::function<void(int index)> endGesture;
+    /** The host's own menu for parameter `index`, at a place in the editor's
+     *  window. Optional. */
+    std::function<void(int index, int x, int y)> showContextMenu;
+    /** What the host says of parameter `index`, or null. Optional. */
+    std::function<const ParamIndication*(int index)> indication;
     /** The plugin's WHOLE state -- the bytes its host save path writes --
      *  and a state to put back through its restore path. Optional: without
      *  them nothing can be an editWholeState step, and everything else is
@@ -910,7 +945,8 @@ public:
    * [audio-thread] The block's parameter values, as the wrapper hands them
    * to the DSP in p[], into the raw atomics. Relaxed stores and a bit set per
    * changed parameter; listeners hear about it on the message thread, from
-   * dispatchPendingChanges().
+   * dispatchPendingChanges(). Read-only ones are skipped: reportValue() is
+   * where theirs come from.
    */
   void updateFromHost(const float* values, int count) {
     if (!values) return;
@@ -918,12 +954,21 @@ public:
     for (int i = 0; i < n; ++i) {
       const float v = values[i];
       if (!(v == v)) continue; // the wrapper never sends one; a caller might
-      RangedAudioParameter& p = *params_[(size_t) i];
-      const float legal = p.legalise(v);
-      if (p.value_.load(std::memory_order_relaxed) == legal) continue;
-      p.value_.store(legal, std::memory_order_relaxed);
-      pending_[(size_t) i >> 5].fetch_or(1u << ((unsigned) i & 31u), std::memory_order_release);
+      if (params_[(size_t) i]->info_.readOnly) continue;
+      storeFromAudio(i, v);
     }
+  }
+
+  /**
+   * [audio-thread] What a read-only parameter reads now, PLAIN: a gain
+   * reduction, a level. Kept inside its range, and listeners hear of it as
+   * they do of updateFromHost()'s. Ignored for a parameter that is not
+   * read-only -- that one is the host's and the user's -- and for a NaN.
+   */
+  void reportValue(int index, float plain) {
+    if (!parameterAt(index) || !params_[(size_t) index]->info_.readOnly || !(plain == plain)) return;
+    params_[(size_t) index]->reported_.store(true, std::memory_order_relaxed);
+    storeFromAudio(index, plain);
   }
 
   /** [message-thread] Tell listeners about everything updateFromHost()
@@ -948,13 +993,37 @@ public:
     if (link_.getParameter) {
       for (int i = 0; i < numParameters(); ++i) {
         RangedAudioParameter& p = *params_[(size_t) i];
+        // Reported here, it is newer than what the host was last told.
+        if (p.reported_.load(std::memory_order_relaxed)) continue;
         const float v = p.legalise(link_.getParameter(i));
         if (p.value_.load(std::memory_order_relaxed) == v) continue;
         p.value_.store(v, std::memory_order_relaxed);
         notify(i, v);
       }
     }
+    if (link_.indication) {
+      marks_.resize(params_.size(), 0);
+      for (int i = 0; i < numParameters(); ++i) {
+        const ParamIndication* said = indicationOf(i);
+        const uint32_t colour = said ? said->colour() : 0;
+        if (marks_[(size_t) i] == colour) continue;
+        marks_[(size_t) i] = colour;
+        tell(i, [&](Listener& l) { l.parameterIndicated(params_[(size_t) i]->id_); });
+      }
+    }
     dispatchPendingChanges();
+  }
+
+  /** [message-thread] Ask the host for its menu -- MIDI learn, automation --
+   *  for parameter `index`, at (x, y) of the editor's window. Nothing happens
+   *  without a host that has one. */
+  void showHostMenu(int index, int x, int y) {
+    if (parameterAt(index) && link_.showContextMenu) link_.showContextMenu(index, x, y);
+  }
+  /** [message-thread] What the host says of parameter `index`: mapped to a
+   *  hardware knob, automated. Null where it says nothing. */
+  const ParamIndication* indicationOf(int index) const {
+    return parameterAt(index) && link_.indication ? link_.indication(index) : nullptr;
   }
 
   // ── Edits [message-thread] ───────────────────────────────────────────────
@@ -963,10 +1032,11 @@ public:
    * An edit: legalised, stored, sent to the host, heard by listeners. Outside
    * a gesture it is an undo step of its own; inside one it is part of the
    * gesture's. Whatever listeners edit in answer is part of the same step.
+   * A NaN is no value and changes nothing.
    */
   void setParameterValue(int index, float plain) {
     RangedAudioParameter* p = parameterAt(index);
-    if (!p || p->info_.readOnly) return;
+    if (!p || p->info_.readOnly || !(plain == plain)) return;
     // A listener answering an undo or redo, writing a parameter the step
     // puts back: the step decides that one (see the file comment).
     if (restoring_ && restoreSet_[(size_t) index]) return;
@@ -1057,19 +1127,19 @@ public:
 
   // ── State ────────────────────────────────────────────────────────────────
 
-  /** Everything, as a StateBag: "@type", "param.<id>" for each parameter,
-   *  and the entries of `state`. What a DSP's saveState(StateBag&) hands
+  /** Everything, as a StateBag: "@type", "param.<id>" for each parameter but
+   *  the read-only ones, and the entries of `state`. What a DSP's saveState(StateBag&) hands
    *  back, or nests inside its own bag with setBytes. */
   StateBag copyState() const {
     StateBag out;
     out.setString("@type", type_);
     for (const auto& p : params_)
-      out.setDouble(("param." + p->id_).c_str(), (double) p->value_.load(std::memory_order_relaxed));
+      if (!p->info_.readOnly)
+        out.setDouble(("param." + p->id_).c_str(), (double) p->value_.load(std::memory_order_relaxed));
     for (size_t i = 0; i < state.size(); ++i) {
       const std::string& key = state.keyAt(i);
       if (isReservedKey(key)) continue;
-      const std::vector<uint8_t>* bytes = state.getBytes(key.c_str());
-      if (bytes) out.setBytes(key.c_str(), bytes->data(), bytes->size());
+      out.copyEntry(key.c_str(), state);
     }
     return out;
   }
@@ -1094,7 +1164,13 @@ public:
    */
   void replaceState(const StateBag& bag) {
     applyState(bag, /*toHost=*/false);
-    if (undo_ && !wholeStep_ && !restoring_) undo_->reset(serialised());
+    if (undo_ && !wholeStep_ && !restoring_) {
+      undo_->reset(serialised());
+      // A drag under way when the session arrived ends as a step from HERE.
+      // Its snapshot was of the session before, and undoing the drag put that
+      // one's value into this.
+      if (!pendingUndo_.empty()) pendingUndo_ = serialised();
+    }
   }
 
   // ── Undo [message-thread] ────────────────────────────────────────────────
@@ -1135,6 +1211,16 @@ private:
   static void flattenGroup(AudioProcessorParameterGroup& group,
                            std::vector<std::unique_ptr<RangedAudioParameter>>& out) {
     group.flattenInto(out, std::string());
+  }
+
+  /** [audio-thread] A value into parameter `i`, and word to the listeners
+   *  when it moved. */
+  void storeFromAudio(int i, float plain) {
+    RangedAudioParameter& p = *params_[(size_t) i];
+    const float legal = p.legalise(plain);
+    if (p.value_.load(std::memory_order_relaxed) == legal) return;
+    p.value_.store(legal, std::memory_order_relaxed);
+    pending_[(size_t) i >> 5].fetch_or(1u << ((unsigned) i & 31u), std::memory_order_release);
   }
 
   static bool isReservedKey(const std::string& key) {
@@ -1187,8 +1273,7 @@ private:
     for (size_t i = 0; i < bag.size(); ++i) {
       const std::string& key = bag.keyAt(i);
       if (isReservedKey(key)) continue;
-      const std::vector<uint8_t>* bytes = bag.getBytes(key.c_str());
-      if (bytes) own.setBytes(key.c_str(), bytes->data(), bytes->size());
+      own.copyEntry(key.c_str(), bag);
     }
     std::vector<uint8_t> out;
     own.serialise(out);
@@ -1270,8 +1355,7 @@ private:
       for (size_t i = 0; i < bag.size(); ++i) {
         const std::string& key = bag.keyAt(i);
         if (isReservedKey(key)) continue;
-        const std::vector<uint8_t>* bytes = bag.getBytes(key.c_str());
-        if (bytes) state.setBytes(key.c_str(), bytes->data(), bytes->size());
+        state.copyEntry(key.c_str(), bag);
       }
       return true;
     }
@@ -1304,6 +1388,7 @@ private:
     for (int i = 0; i < numParameters(); ++i) {
       if (!only.empty() && !only[(size_t) i]) continue;
       RangedAudioParameter& p = *params_[(size_t) i];
+      if (p.info_.readOnly) continue; // what it reads, not what a session says it read
       const std::string key = "param." + p.id_;
       const double stored = bag.getDouble(key.c_str(), (double) p.info_.defaultValue);
       const float v = p.legalise((float) stored);
@@ -1325,8 +1410,7 @@ private:
     for (size_t i = 0; i < bag.size(); ++i) {
       const std::string& key = bag.keyAt(i);
       if (isReservedKey(key)) continue;
-      const std::vector<uint8_t>* bytes = bag.getBytes(key.c_str());
-      if (bytes) state.setBytes(key.c_str(), bytes->data(), bytes->size());
+      state.copyEntry(key.c_str(), bag);
     }
   }
 
@@ -1334,14 +1418,17 @@ private:
    *  inside its own callback -- an attachment being destroyed in response to
    *  a change is the ordinary case. */
   void notify(int index, float value) {
+    tell(index, [&](Listener& l) { l.parameterChanged(params_[(size_t) index]->id_, value); });
+  }
+  template <typename Call>
+  void tell(int index, const Call& call) {
     if (listeners_.empty()) return;
     const std::vector<std::pair<int, Listener*>> snapshot = listeners_;
-    const std::string& id = params_[(size_t) index]->id_;
     for (const auto& entry : snapshot) {
       if (entry.first != index) continue;
       bool stillThere = false;
       for (const auto& live : listeners_) stillThere = stillThere || live == entry;
-      if (stillThere) entry.second->parameterChanged(id, value);
+      if (stillThere) call(*entry.second);
     }
   }
 
@@ -1351,6 +1438,8 @@ private:
   std::vector<ParamInfo> infos_;
   std::vector<std::pair<int, Listener*>> listeners_;
   HostLink link_;
+  /** The colour each parameter's mark had when its listeners last heard. */
+  std::vector<uint32_t> marks_;
   std::unique_ptr<std::atomic<uint32_t>[]> pending_;
   size_t pendingWords_ = 0;
   std::vector<int> open_;

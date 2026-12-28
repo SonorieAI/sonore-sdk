@@ -122,6 +122,10 @@ public:
     driveWant_ = linear < 0.0f ? 0.0f : linear;
     if (glide_ <= 0.0f) drive_ = driveWant_;
   }
+  /** Divide the drive out again on the way out, so it changes the shape and not
+   *  the level; off by default. Here rather than after the oversampler, which
+   *  still holds a few samples of the old drive when the two change together. */
+  void setDriveCompensation(bool on) { compensate_ = on; }
   /** Coercivity k, in units of the anhysteretic scale: how WIDE the loop is.
    *  0..1 maps onto 0.3..2.0; 0.55 is the paper's 27/22 = 1.23. */
   void setWidth(float w) {
@@ -190,8 +194,17 @@ public:
    *  or infinite input leaves is flushed to zero rather than kept. */
   inline float process(float x) {
     if (drive_ != driveWant_) {
+      const float before = drive_;
       drive_ += (driveWant_ - drive_) * glide_;
       if (std::fabs(driveWant_ - drive_) < 1e-5f * (1.0f + driveWant_)) drive_ = driveWant_;
+      // Turned down, with the output turned up to match: what a loud passage
+      // left on the tape would be turned up with it, and it was the sound of
+      // that drive. The field that made it goes too, or falling to where it now
+      // belongs it would swing the tape right through to the other side.
+      if (compensate_ && drive_ < before) {
+        m_ *= drive_ / before;
+        h1_ *= drive_ / before;
+      }
     }
     if (kNow_ != kWant_ || hNow_ != hWant_) {
       kNow_ += (kWant_ - kNow_) * glide_;
@@ -244,7 +257,7 @@ public:
       h1_ += sub;
     }
     h1_ = h;
-    return m_ * norm_;
+    return compensate_ && drive_ > 0.0f ? m_ * norm_ / drive_ : m_ * norm_;
   }
 
 private:
@@ -351,6 +364,7 @@ private:
   Solver solver_ = Solver::RK4;
   float drive_ = 1.0f, driveWant_ = 1.0f, kWant_ = 1.235f, hWant_ = 0.3f, kNow_ = 1.235f, hNow_ = 0.3f;
   float glide_ = 0.0f;
+  bool compensate_ = false;
   float k_ = 1.235f, c_ = 0.7f, norm_ = 1.7f, m_ = 0.0f, h1_ = 0.0f;
 };
 
@@ -406,18 +420,26 @@ public:
     TapeEq eq = TapeEq::NAB;    ///< record/playback equalisation around the loop
   };
 
-  /** Prepare for a sample rate in Hz (1 or less means 48000): sets the
-   *  transport delay to 4 ms in whole samples and the 20 ms glides,
+  /** Prepare for a sample rate in Hz (1 or less means 48000, past 10 MHz
+   *  10 MHz): sets the transport delay to 4 ms in whole samples and the 20 ms glides,
    *  redesigns the head FIR and the equalisers for the current parameters,
    *  and reset()s. Call it before the first process() and again on a rate
    *  change: a machine that has had neither this nor setParameters() has no
    *  head-filter taps yet and plays silence. No allocation, but the designs
    *  cost thousands of transcendentals: call it from prepare, not per block. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = dspdetail::heldRate(sr);
+    // The transport's reach -- 4 ms plus the deepest wow and flutter -- must
+    // fit its delay line, or the read was clamped: at 384 kHz the wow
+    // flattened at its peaks, and past 512 kHz the 4 ms itself did not fit
+    // and the latency reported was longer than the delay. Past where it fits
+    // (about 650 kHz) the machine's times shrink together, so what is
+    // reported is still what is heard.
+    const float reach = (kNominalSeconds + kWowSeconds + kFlutterSeconds) * sr_;
+    fit_ = reach > (float) (kTransportSamples - 3) ? (float) (kTransportSamples - 3) / reach : 1.0f;
     // 4 ms, rounded to a whole sample so the unmodulated read is exact and
     // the reported latency is the real one.
-    nominal_ = (float) (int) (0.004f * sr_ + 0.5f);
+    nominal_ = (float) (int) (kNominalSeconds * sr_ * fit_ + 0.5f);
     if (nominal_ < 8.0f) nominal_ = 8.0f;
     // The flutter's noise component: pink noise smoothed to ~15 Hz.
     noiseCoef_ = 1.0f - std::exp(-2.0f * kPi * 15.0f / sr_);
@@ -427,6 +449,7 @@ public:
     // that jumps is a click -- wow 0 -> 0.5 stepped the output 35 times its
     // largest natural step, makeup +6 dB twice.
     loop_.shaper().setGlide(0.02f * 2.0f * sr_);
+    loop_.shaper().setDriveCompensation(true);
     gainSmooth_.setup(sr_, 20.0f);
     wowSmooth_.setup(sr_, 20.0f);
     flutterSmooth_.setup(sr_, 20.0f);
@@ -448,9 +471,11 @@ public:
     flutterPhase_[0] = flutterPhase_[1] = 0.0f;
     noiseZ_ = 0.0f;
     dcX1_ = dcY1_ = 0.0f;
-    gainSmooth_.snap(driveComp_ * makeup_);
+    gainSmooth_.snap(makeup_);
     wowSmooth_.snap(wowDepth_);
     flutterSmooth_.snap(flutterDepth_);
+    // The noise as well, or the same song bounced twice is two different files.
+    flutterNoise_.setSeed(kDefaultSeed);
     running_ = false;
   }
 
@@ -469,7 +494,6 @@ public:
     // of it is saturation), which is what makeupDb is for.
     const float drive = dbToGain(clampf(p.driveDb, -24.0f, 36.0f));
     loop_.shaper().setDrive(drive);
-    driveComp_ = 1.0f / drive;
     loop_.shaper().setWidth(p.width);
     loop_.shaper().setHysteresis(p.hysteresis);
     loop_.shaper().setSolver(p.accurate ? JilesAtherton::Solver::NewtonRaphson : JilesAtherton::Solver::RK4);
@@ -495,8 +519,8 @@ public:
     }
     designedSr_ = sr_;
     designedIps_ = ips;
-    wowDepth_ = clampf(p.wow, 0.0f, 1.0f) * 0.002f * sr_;
-    flutterDepth_ = clampf(p.flutter, 0.0f, 1.0f) * 0.0003f * sr_;
+    wowDepth_ = clampf(p.wow, 0.0f, 1.0f) * kWowSeconds * sr_ * fit_;
+    flutterDepth_ = clampf(p.flutter, 0.0f, 1.0f) * kFlutterSeconds * sr_ * fit_;
     makeup_ = dbToGain(clampf(p.makeupDb, -24.0f, 24.0f));
     // Until the first process() these are settings, and they land: set after
     // setSampleRate() -- the plugin flow -- +18 dB of drive glided in from
@@ -550,7 +574,7 @@ public:
                           ? transport_.readCubic(nominal_ + wow + flutter)
                           : transport_.read(nominal_);
     transport_.write(y);
-    return out * gainSmooth_.next(driveComp_ * makeup_);
+    return out * gainSmooth_.next(makeup_);
   }
 
   /** The transport delay, the oversampler and the loss FIR, which the host
@@ -575,7 +599,10 @@ public:
   const JilesAtherton& loop() const { return loop_.shaper(); }
 
 private:
-  static constexpr int kTransportSamples = 2048; // 4 ms + 2.3 ms of wobble at 192 kHz
+  // 4 ms + 2.3 ms of wobble at 384 kHz (2419 samples), the highest rate the
+  // SDK is tested at; it held 2048, enough for 192 kHz only.
+  static constexpr int kTransportSamples = 4096;
+  static constexpr float kNominalSeconds = 0.004f, kWowSeconds = 0.002f, kFlutterSeconds = 0.0003f;
   static constexpr float kDcCornerHz = 5.0f;
 
   /** Spacing, thickness and gap losses as one linear-phase FIR. */
@@ -781,9 +808,14 @@ private:
       t1_ = t2_ = 0.0;
       if (eq != TapeEq::Off) timeConstants(eq, ips, t1_, t2_);
       const double pi = 3.14159265358979323846;
+      // The corner held under 0.45 of the rate, which moves nothing above
+      // 112 Hz: at Nyquist tan() passes pi/2 and turns negative, and at a
+      // 100 Hz rate the NAB 50 Hz corner put the playback poles outside the
+      // unit circle -- the output ran to 1e7.
       auto warp = [&](double tau) {
         const double w = 1.0 / tau;
-        return w / std::tan(w / (2.0 * (double) sr));
+        const double half = w / (2.0 * (double) sr);
+        return w / std::tan(half < 0.45 * pi ? half : 0.45 * pi);
       };
       fs_ = (double) sr;
       if (t2_ > 0.0) {
@@ -861,7 +893,8 @@ private:
   PinkNoise flutterNoise_;
   Parameters params_{};
   float sr_ = 48000.0f, nominal_ = 192.0f, noiseCoef_ = 0.002f;
-  float wowDepth_ = 0.0f, flutterDepth_ = 0.0f, makeup_ = 1.0f, driveComp_ = 1.0f;
+  float fit_ = 1.0f; ///< the transport's times against what its delay line holds (setSampleRate)
+  float wowDepth_ = 0.0f, flutterDepth_ = 0.0f, makeup_ = 1.0f;
   /** What the head FIR and equalisers were last designed for; zero until the
    *  first design, so that one always happens. */
   float designedSr_ = 0.0f, designedIps_ = 0.0f, designedSpacing_ = -1.0f;

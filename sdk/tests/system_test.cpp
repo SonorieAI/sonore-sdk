@@ -369,6 +369,30 @@ void testStreams() {
   window.setPosition(40);
   check(window.read(got.data(), 100) == 10 && window.getPosition() == 50, "...and stops at the window's end");
 
+  // To the end of the source, and a seek by a damaged file's size.
+  SubregionStream rest(source, 1000, -1);
+  rest.setPosition(INT64_MAX);
+  check(rest.isExhausted() && rest.read(got.data(), 10) == 0 && rest.getPosition() == rest.getTotalLength(),
+        "...and a seek far past the source's end stays at the end");
+
+  // A second reader of the same bytes, which outlives the first.
+  {
+    auto first = std::make_unique<MemoryInputStream>(std::vector<uint8_t>(big.begin(), big.begin() + 5000));
+    first->setPosition(100);
+    MemoryInputStream second(*first), third(nullptr, 0, false);
+    third = *first;
+    MemoryInputStream borrowed(big.data(), big.size(), false);
+    const MemoryInputStream beside(borrowed);
+    const bool apart = second.getData() != first->getData() && third.getData() != first->getData() &&
+                       beside.getData() == big.data();
+    first.reset();
+    std::vector<uint8_t> a, b;
+    second.readIntoVector(a);
+    third.readIntoVector(b);
+    check(apart && a.size() == 4900 && a == b && std::memcmp(a.data(), big.data() + 100, a.size()) == 0,
+          "a copy of a MemoryInputStream that owns its bytes has bytes of its own");
+  }
+
   // A reader walking chunks -- an id, a 64-bit size, the body -- over a file
   // whose size field is damaged. position + size wrapped negative, the
   // stream took that as 0, and the walk began again from the first chunk:
@@ -555,6 +579,20 @@ void testFiles(const std::string& dir) {
   check(std::find(volumes.begin(), volumes.end(), std::string("C:\\")) != volumes.end(), "mountedVolumes includes C:\\");
 #else
   check(!volumes.empty(), "mountedVolumes lists something");
+#if defined(__APPLE__)
+  // /Volumes has the startup disk in it too, as a link to "/".
+  size_t same = 0;
+  for (const std::string& v : volumes) {
+    struct stat root {}, st {};
+    if (::stat("/", &root) == 0 && ::stat(v.c_str(), &st) == 0 && st.st_dev == root.st_dev && st.st_ino == root.st_ino)
+      ++same;
+  }
+  check(same == 1 && std::find(volumes.begin(), volumes.end(), std::string("/")) != volumes.end(),
+        "...the startup disk once, as \"/\"");
+  check(std::none_of(volumes.begin(), volumes.end(),
+                     [](const std::string& v) { return v.compare(0, 16, "/System/Volumes/") == 0 || v == "/dev"; }),
+        "...and none of the volumes macOS keeps for itself");
+#endif
 #endif
   MountedVolumeListChangeDetector detector;
   std::mutex fakeMutex;
@@ -1114,6 +1152,22 @@ void testHttp(const std::string& dir) {
   check(status == 200 && echoedHeaders.find("x-test: 42") != std::string::npos &&
             echoedHeaders.find("x-other: a b") != std::string::npos && echoedHeaders.find("x-third: 3") != std::string::npos,
         "extra request headers arrive at the server");
+  {
+    // Windows and macOS are given strings and not bytes. One character WinHTTP
+    // cannot send took every other header with it, and the request went.
+    const auto arrives = [&](const std::string& value) {
+      const std::string got =
+          fetch(URL(base + "/headers"), Options().withExtraHeader("X-Key", "secret").withExtraHeader("X-Test", value));
+      return got.find("x-key: secret") != std::string::npos && got.find("x-test: " + value) != std::string::npos;
+    };
+    std::string every;
+    for (int c = 0x80; c <= 0xFF; ++c) every += (char) c;
+    check(arrives("caf\xC3\xA9") && arrives("\xE6\x97\xA5\xE6\x9C\xAC"), "a header's text arrives, whatever it is in");
+    check(arrives("caf\xE9") && arrives("a" + every + "z"), "as the bytes it was given, and so do the rest");
+    int none = 0;
+    fetch(URL("http://h\xFFst.invalid/"), Options().withConnectionTimeoutMs(3000), &none);
+    check(none == -1, "an address that is no text is refused");
+  }
   check(fetch(URL(base + "/echo"), Options().withPostData("a=1&b=two").withExtraHeader("Content-Type", "application/x-www-form-urlencoded")) ==
             "POST a=1&b=two",
         "POST sends its body");
@@ -1391,6 +1445,32 @@ void testProcesses() {
           "...and both in readAllProcessOutput");
   }
   {
+    // On a busy machine. The wait returned as the child exited, before the
+    // reader threads had taken what was left in its pipes: with every core
+    // kept busy, 266 of 300 waits on Linux came back with an output missing,
+    // the class comment's own example among them.
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> busy;
+    const unsigned cores = std::thread::hardware_concurrency();
+    for (unsigned i = 0; i < 2 * (cores ? cores : 4); ++i)
+      busy.emplace_back([&stop] {
+        volatile double x = 0.0;
+        while (!stop.load(std::memory_order_relaxed)) x = x + 1.0;
+      });
+    int incomplete = 0, late = 0; // late: the machine's doing, and not a wait that returned early
+    for (int i = 0; i < 40 && late < 3; ++i) {
+      ChildProcess p;
+      p.start({g_self, "--child", "streams"});
+      if (!p.waitForProcessToFinish(30000)) ++late;
+      else if (p.getStandardOutput() != "to-out\n" || p.getStandardError() != "to-err\n") ++incomplete;
+    }
+    stop = true;
+    for (std::thread& t : busy) t.join();
+    char line[120];
+    std::snprintf(line, sizeof(line), "...and whole when the wait returns, with every core busy (%d were not, %d ran late)", incomplete, late);
+    check(incomplete == 0 && late < 3, line);
+  }
+  {
     ChildProcess p;
     p.start({g_self, "--child", "flood"}, ChildProcess::wantStdOut);
     const bool finished = p.waitForProcessToFinish(10000);
@@ -1652,6 +1732,108 @@ struct OneClientServer : InterprocessConnectionServer {
     return connections.back().get();
   }
 };
+
+/** Deletes itself in the callback it is told to, on its own thread. */
+struct SelfDeleting : InterprocessConnection {
+  enum When { InMade, InMessage, InLost };
+  const When when;
+  std::atomic<int>&messages, &deleted;
+  SelfDeleting(When w, std::atomic<int>& messageCount, std::atomic<int>& deletedCount)
+      : when(w), messages(messageCount), deleted(deletedCount) {}
+  ~SelfDeleting() override {
+    disconnect(-1, false);
+    ++deleted;
+  }
+  void connectionMade() override {
+    if (when == InMade) delete this;
+  }
+  void messageReceived(const std::vector<uint8_t>&) override {
+    ++messages;
+    if (when == InMessage) delete this;
+  }
+  void connectionLost() override {
+    if (when == InLost) delete this;
+  }
+};
+
+/** Takes one client, and is deleted with it: createConnectionObject drops
+ *  the last reference to the server. */
+struct GoneAfterOne : InterprocessConnectionServer {
+  Collector& client;
+  std::atomic<int>& deleted;
+  GoneAfterOne(Collector& c, std::atomic<int>& d) : client(c), deleted(d) {}
+  ~GoneAfterOne() override {
+    stop();
+    ++deleted;
+  }
+  InterprocessConnection* createConnectionObject() override {
+    Collector* made = &client;
+    delete this;
+    return made;
+  }
+};
+
+/** Each of the callbacks may delete the object that is calling it. The
+ *  thread was left joinable in the destroyed object, which ends the program. */
+void testDeletedByOwnCallback() {
+  section("connections deleted from their own callbacks");
+  const auto waitUntil = [](const std::function<bool()>& done) {
+    const auto t0 = Clock::now();
+    while (!done() && msSince(t0) < 5000) sleepMs(5);
+    return done();
+  };
+  const char* names[] = {"connectionMade", "messageReceived", "connectionLost"};
+  for (int i = 0; i < 3; ++i) {
+    std::atomic<int> messages{0}, deleted{0};
+    const std::string pipe = "sonore-test-" + uuidToString(makeUuid());
+    auto* connection = new SelfDeleting((SelfDeleting::When) i, messages, deleted);
+    connection->createPipe(pipe, 1000);
+    Collector peer;
+    const bool connected = peer.connectToPipe(pipe, 3000) && peer.waitMade(3000);
+    // Two frames in one go: the second is not delivered to a deleted object.
+    if (i != SelfDeleting::InMade) {
+      peer.sendMessage(bytesOf("one"));
+      peer.sendMessage(bytesOf("two"));
+    }
+    if (i == SelfDeleting::InLost) {
+      waitUntil([&] { return messages.load() == 2; });
+      peer.disconnect();
+    }
+    const bool gone = waitUntil([&] { return deleted.load() == 1; });
+    sleepMs(150); // the thread's way out
+    const int expected = i;
+    char text[200];
+    std::snprintf(text, sizeof(text), "a connection may delete itself in %s (%d message%s seen)", names[i],
+                  messages.load(), messages.load() == 1 ? "" : "s");
+    check(connected && gone && messages.load() == expected, text);
+  }
+  {
+    // disconnect() on another thread calls connectionLost() there.
+    std::atomic<int> messages{0}, deleted{0};
+    const std::string pipe = "sonore-test-" + uuidToString(makeUuid());
+    auto* connection = new SelfDeleting(SelfDeleting::InLost, messages, deleted);
+    connection->createPipe(pipe, 1000);
+    Collector peer;
+    peer.connectToPipe(pipe, 3000);
+    peer.waitMade(3000);
+    peer.sendMessage(bytesOf("one"));
+    waitUntil([&] { return messages.load() == 1; });
+    connection->disconnect();
+    check(deleted.load() == 1, "...and in the connectionLost that disconnect() calls");
+  }
+  {
+    Collector taken;
+    std::atomic<int> deleted{0};
+    auto* server = new GoneAfterOne(taken, deleted);
+    server->beginWaitingForSocket(0, "127.0.0.1");
+    const int port = server->getBoundPort();
+    Collector client;
+    const bool connected = client.connectToSocket("127.0.0.1", port, 3000) && client.waitMade(3000);
+    client.sendMessage(bytesOf("hello"));
+    check(connected && taken.waitFor(1, 5000) && deleted.load() == 1,
+          "a server deleted by the client it was waiting for: the client is served all the same");
+  }
+}
 
 std::vector<std::vector<uint8_t>> testMessages() {
   std::vector<std::vector<uint8_t>> out;
@@ -2028,7 +2210,7 @@ void testServiceDiscovery() {
     NetworkServiceDiscovery::Advertiser otherType("com.sonore.other", "Not ours", port, 1, 100, IPAddress::local());
     id = ad.getInstanceID();
     const auto t0 = Clock::now();
-    while (list.getServices().empty() && msSince(t0) < 3000) sleepMs(10);
+    while ((list.getServices().empty() || changes.load() == 0) && msSince(t0) < 3000) sleepMs(10);
     const auto services = list.getServices();
     check(services.size() == 1 && services[0].instanceID == id && services[0].description == "Studio A" &&
               services[0].port == 4242 && services[0].address == IPAddress::local() && changes.load() >= 1,
@@ -2037,6 +2219,24 @@ void testServiceDiscovery() {
   const auto t1 = Clock::now();
   while (!list.getServices().empty() && msSince(t1) < 4000) sleepMs(20);
   check(list.getServices().empty() && msSince(t1) < 3000, "...and expires once it stops advertising");
+  {
+    // "Found it: stop looking." The list is destroyed by its own callback.
+    // On a port of its own: of two listeners on one, a datagram reaches one.
+    probe.bindToPort(0);
+    const int otherPort = probe.getBoundPort();
+    probe.shutdown();
+    auto* once = new NetworkServiceDiscovery::AvailableServiceList("com.sonore.test", otherPort, "127.0.0.1", 600);
+    std::atomic<int> found{0};
+    once->setChangeCallback([&found, once] {
+      delete once;
+      ++found;
+    });
+    NetworkServiceDiscovery::Advertiser ad("com.sonore.test", "Studio B", otherPort, 4243, 100, IPAddress::local());
+    const auto t2 = Clock::now();
+    while (found.load() == 0 && msSince(t2) < 5000) sleepMs(10);
+    sleepMs(300); // past the listener's next look at its socket
+    check(found.load() == 1, "a service list may be destroyed by the callback that found the service");
+  }
   std::vector<uint8_t> forged = bytesOf("SONORE-NSD 1\ntype=com.sonore.test\nid=x\nport=99999\n");
   ipcdetail::Advertisement ad;
   check(!ipcdetail::parseAdvertisement(forged.data(), forged.size(), ad), "an advertisement with a port out of range is refused");
@@ -2074,6 +2274,7 @@ int main(int argc, char** argv) {
   testRealHttps();
   testProcesses();
   testPipes();
+  testDeletedByOwnCallback();
   testConnections();
   testCoordinator();
   testServiceDiscovery();

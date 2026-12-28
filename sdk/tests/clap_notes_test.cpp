@@ -51,11 +51,15 @@ static sonore::TransportInfo g_transport;
 
 static int g_prepares = 0, g_resets = 0;
 
+/** Channels of a key nobody declared that the DSP could see. */
+static size_t g_undeclaredKey = 0;
+
 struct SonoreDsp {
   void prepare(const sonore::ProcessSpec&) { ++g_prepares; }
   void reset() { ++g_resets; }
   void setTransport(const sonore::TransportInfo& t) { g_transport = t; }
   void process(sonore::ProcessContext& ctx, const float*) {
+    g_undeclaredKey += ctx.sidechain.getNumChannels();
     sonore::AudioBlock<float>& io = ctx.main;
     const sonore::MidiBuffer& midi = ctx.midi;
     if (ctx.expression)
@@ -80,6 +84,7 @@ static sonore::PluginDescriptor makeDesc() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.clapnotes";
   d.name = "Sonore CLAP Notes Probe";
+  d.vendor = "Sonorie";
   d.description = "Records every MIDI message.";
   d.url = "https://sonorie.com";
   d.isInstrument = true;
@@ -358,6 +363,18 @@ int main() {
     queue.push(begin);
     for (int i = 0; i < 400; ++i) queue.push(edit);
     check(queue.push(end), "and so does a gesture's end");
+
+    // The drag itself, longer than the ring: it stopped taking edits at 191,
+    // and the drain then set the parameter back to the last one it had.
+    sonore::UiEventQueue drag;
+    for (int i = 1; i <= 1000; ++i) {
+      edit.value = (float) i;
+      drag.push(edit);
+    }
+    sonore::UiEventQueue::Event taken{};
+    float last = 0.0f;
+    while (drag.pop(&taken)) last = taken.value;
+    check(last == 1000.0f, "a drag longer than the queue ends where the user left the knob");
   }
 
   // Four output channels for a stereo instrument: the two it does not write
@@ -454,6 +471,7 @@ int main() {
           line);
   }
 
+  check(g_undeclaredKey == 0, "a DSP that declares no key input sees one with no channels, not two of nothing");
   plugin->stop_processing(plugin);
   plugin->deactivate(plugin);
   plugin->destroy(plugin);

@@ -71,7 +71,7 @@ public:
    *  less low than the range asks (see lowestHz()). No allocation: the
    *  buffers are sized by Window. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setRange(minHz_, maxHz_);
   }
   /** Lags outside this band are never examined. */
@@ -263,11 +263,11 @@ private:
 template <int MaxWindow = 8192>
 class PitchShifter {
 public:
-  /** The rate in Hz (1 or less means 48 kHz). The window is worked out again
-   *  from the milliseconds last asked for, so latencySamples() changes with
-   *  the rate. No allocation: the delay line is MaxWindow samples. */
+  /** The rate in Hz (1 or less means 48 kHz, past 10 MHz 10 MHz). The
+   *  window is worked out again from the milliseconds last asked for, so
+   *  latencySamples() changes with the rate. No allocation: the delay line is MaxWindow samples. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = dspdetail::heldRate(sr); // an infinite one put out NaN
     // From what was ASKED for, not from what the last rate allowed: a visit
     // to 192 kHz clamped a 50 ms window to 42.6 and kept it, so back at 48 kHz
     // the shifter ran at the clamp's latency for good.
@@ -276,7 +276,8 @@ public:
   /** The grain length in ms, 50 by default: clamped to 5 ms up to what
    *  MaxWindow holds at this rate (8192 samples is about 170 ms at 48 kHz),
    *  and rounded to an even number of samples. The latency is half of it,
-   *  so a plugin reports latencySamples() again after a change. */
+   *  so a plugin reports latencySamples() again after a change. The read
+   *  heads jump with it, a click: a setting, not a knob to automate. */
   void setWindowMs(float ms) {
     requestedMs_ = ms;
     windowMs_ = clampf(ms, 5.0f, 1000.0f * (float) (MaxWindow - 8) / sr_);
@@ -296,7 +297,11 @@ public:
   int latencySamples() const { return (int) (window_ * 0.5f) + 2; }
   /** Clear the delay line and put the read heads back at the start. The
    *  window and the ratio are kept. */
-  void reset() { line_.reset(); phase_ = 0.0f; }
+  void reset() {
+    line_.reset();
+    phase_ = 0.0;
+    settle_ = 0.0f;
+  }
 
   /** [audio-thread] One sample in, the shifted sample out. Two cubic reads
    *  and two fast sines per sample; no allocation, no lock. */
@@ -305,11 +310,11 @@ public:
     // per sample: up-shifting reads faster (delay shrinks), down-shifting
     // slower. Wrapped into the window, which is where the second head hides
     // the jump.
-    phase_ += 1.0f - ratio_;
-    while (phase_ < 0.0f) phase_ += window_;
+    phase_ += 1.0 - (double) ratio_;
+    while (phase_ < 0.0) phase_ += window_;
     while (phase_ >= window_) phase_ -= window_;
-    const float dA = phase_;
-    float dB = phase_ + window_ * 0.5f;
+    const float dA = (float) phase_;
+    float dB = dA + window_ * 0.5f;
     if (dB >= window_) dB -= window_;
     // Both heads sweep, so both must read cubic (DelayLine's rule).
     const float a = line_.readCubic(dA + 2.0f);
@@ -320,13 +325,32 @@ public:
     const float halfTurnsPerSample = 0.5f / window_;
     const float ga = fastmath::sinTurns(dA * halfTurnsPerSample);
     const float gb = fastmath::sinTurns(dB * halfTurnsPerSample);
+    float y = a * ga + b * gb;
+    // Back at no shift at all the heads stand still, wherever they had got to,
+    // and two that stand still are one sound twice: a comb, for as long as the
+    // knob is at nothing. So it goes over to one read in the middle, and that
+    // is what the heads are at the start of their window, where they are put.
+    if (ratio_ == 1.0f && phase_ != 0.0) settle_ += 50.0f / sr_;
+    else if (settle_ > 0.0f) settle_ -= 50.0f / sr_;
+    if (settle_ > 0.0f) {
+      const float middle = line_.readCubic(window_ * 0.5f + 2.0f);
+      if (settle_ >= 1.0f) {
+        y = middle;
+        phase_ = 0.0;
+        settle_ = 0.0f;
+      } else {
+        y += settle_ * (middle - y);
+      }
+    }
     line_.write(x);
-    return a * ga + b * gb;
+    return y;
   }
 
 private:
   DelayLine<MaxWindow> line_;
-  float sr_ = 48000.0f, windowMs_ = 50.0f, requestedMs_ = 50.0f, window_ = 2400.0f, ratio_ = 1.0f, phase_ = 0.0f;
+  float sr_ = 48000.0f, windowMs_ = 50.0f, requestedMs_ = 50.0f, window_ = 2400.0f, ratio_ = 1.0f;
+  double phase_ = 0.0; // a shift of a cent is less a sample than a float adds to a window
+  float settle_ = 0.0f; // how far over to the one read, 0..1
 };
 
 } // namespace sonore

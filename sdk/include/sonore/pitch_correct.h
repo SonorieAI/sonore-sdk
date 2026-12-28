@@ -70,7 +70,7 @@ public:
    *  rate and the lowest pitch setRange() allows: call setRange() first, and
    *  read latencySamples() after. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = dspdetail::heldRate(sr); // an infinite one sized buffers for ever
     decimate_ = (int) std::floor(sr_ / 48000.0f + 0.5f);
     if (decimate_ < 1) decimate_ = 1;
     const float detectRate = sr_ / (float) decimate_;

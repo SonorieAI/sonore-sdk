@@ -187,6 +187,11 @@ public:
 
   /** Called once a frame by the surface's clock. */
   std::function<void()> onTick;
+
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
   /** A touch landed outside this popup while it grabs the pointer. */
   std::function<void()> onDismissedOutside;
 
@@ -211,7 +216,8 @@ public:
     AndroidSurface& surface = AndroidSurface::instance();
     const float scale = isPopup_ && popupScale > 0.0f ? popupScale : surface.densityScale();
     content_ = &content;
-    router_ = new MouseRouter(content);
+    session_ = std::make_shared<WindowSession>(content);
+    router_ = &session_->router;
     backing_.setContent(content_);
     backing_.setScale(scale);
     logicalWidth_ = (float) width;
@@ -240,9 +246,11 @@ public:
   }
 
   void close() {
+    if (session_) session_->open = false;
     if (open_) AndroidSurface::instance().remove(this);
     open_ = false;
-    delete router_;
+    // Whoever is delivering something holds a share of it until they are back.
+    session_.reset();
     router_ = nullptr;
     content_ = nullptr;
     backing_.setContent(nullptr);
@@ -264,6 +272,8 @@ public:
   float logicalWidth() const { return logicalWidth_; }
   float logicalHeight() const { return logicalHeight_; }
   MouseRouter* router() { return router_; }
+  /** What input is delivered through, for whoever delivers it to hold. */
+  const std::shared_ptr<WindowSession>& session() const { return session_; }
   Point lastMousePosition() const { return lastPointer_; }
 
   void setScale(float scale) {
@@ -282,6 +292,8 @@ public:
     if (!open_) return;
     backing_.setDeviceSize(width, height);
     AndroidSurface::instance().invalidate();
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 
@@ -347,7 +359,8 @@ private:
   }
 
   Component* content_ = nullptr;
-  MouseRouter* router_ = nullptr;
+  std::shared_ptr<WindowSession> session_;
+  MouseRouter* router_ = nullptr; // the session's, while there is one
   Backing backing_;
   float logicalWidth_ = 0.0f, logicalHeight_ = 0.0f;
   int x_ = 0, y_ = 0;
@@ -392,7 +405,8 @@ inline void AndroidSurface::tick() {
   const std::vector<NativeWindowAndroid*> layers = layers_;
   for (NativeWindowAndroid* layer : layers) {
     if (std::find(layers_.begin(), layers_.end(), layer) == layers_.end()) continue;
-    if (layer->onTick) layer->onTick();
+    // A copy: one that closes the window may take onTick with it.
+    if (const std::function<void()> tick = layer->onTick) tick();
   }
   for (NativeWindowAndroid* layer : layers_) layer->renderIfDirty();
   present();
@@ -487,6 +501,7 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
   auto deliver = [&](size_t index, PointerSample::Phase phase) {
     NativeWindowAndroid* layer = touchLayer_;
     if (!layer || !layer->router()) return;
+    const std::shared_ptr<WindowSession> hold = layer->session(); // the touch may close it
     const int32_t id = AMotionEvent_getPointerId(event, index);
     const int32_t tool = AMotionEvent_getToolType(event, index);
     PointerSample s;
@@ -531,7 +546,7 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
       if (popup && !popup->contains(x, y)) {
         touchLayer_ = nullptr;
         primaryPointer_ = -1;
-        if (popup->onDismissedOutside) popup->onDismissedOutside();
+        if (const std::function<void()> dismissed = popup->onDismissedOutside) dismissed();
         return true;
       }
       touchLayer_ = popup ? popup : layerAt(x, y);
@@ -563,6 +578,7 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
       const int x = (int) AMotionEvent_getX(event, 0), y = (int) AMotionEvent_getY(event, 0);
       NativeWindowAndroid* layer = layerAt(x, y);
       if (!layer || !layer->router()) return true;
+      const std::shared_ptr<WindowSession> hold = layer->session();
       const Point at = layer->toLogical((float) x, (float) y);
       layer->lastPointer_ = at;
       layer->router()->mouseMove(at, (meta & AMETA_SHIFT_ON) != 0, (meta & AMETA_CTRL_ON) != 0,
@@ -570,13 +586,19 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
       return true;
     }
     case AMOTION_EVENT_ACTION_HOVER_EXIT:
-      for (NativeWindowAndroid* layer : layers_)
-        if (layer->router()) layer->router()->mouseExitWindow();
+    {
+      const std::vector<NativeWindowAndroid*> layers = layers_; // one may close
+      for (NativeWindowAndroid* layer : layers) {
+        if (std::find(layers_.begin(), layers_.end(), layer) == layers_.end()) continue;
+        if (const std::shared_ptr<WindowSession> hold = layer->session()) hold->router.mouseExitWindow();
+      }
       return true;
+    }
     case AMOTION_EVENT_ACTION_SCROLL: {
       const int x = (int) AMotionEvent_getX(event, 0), y = (int) AMotionEvent_getY(event, 0);
       NativeWindowAndroid* layer = layerAt(x, y);
       if (!layer || !layer->router()) return true;
+      const std::shared_ptr<WindowSession> hold = layer->session();
       const float dx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HSCROLL, 0);
       const float dy = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_VSCROLL, 0);
       // One delta, as every wheel here: the vertical one, the horizontal
@@ -626,7 +648,8 @@ inline bool AndroidSurface::handleKey(const AInputEvent* event) {
       else
         return false;
   }
-  return layers_.back()->router()->keyPressed(k);
+  const std::shared_ptr<WindowSession> hold = layers_.back()->session();
+  return hold->router.keyPressed(k);
 }
 
 } // namespace gfx

@@ -302,7 +302,9 @@ private:
  *
  * Listens to everything inside the viewed component, so a drag that starts
  * on a row, a label or a button still scrolls. It does not start until the
- * pointer has moved a few pixels, so a tap is still a tap. Drags on the
+ * pointer has moved a few pixels, so a tap is still a tap; from there the press
+ * is the viewport's, and the button it started on does not fire. A coast ends
+ * when anything else moves the view: the wheel, a key, the program. Drags on the
  * viewport's own scroll bars, and on any component given to
  * setIgnoresDragsFrom, are left alone -- a slider in a scrolling list must
  * move its value, not the list.
@@ -351,6 +353,9 @@ public:
 
   /** Advance the coast. Returns whether it is still moving. */
   bool tick(double now) {
+    // Moved by something else since: that is where the view is wanted. The
+    // coast put it back where it had it, a frame later.
+    if (isCoasting() && (viewport_->viewPositionX() != leftX_ || viewport_->viewPositionY() != leftY_)) syncLimits();
     const bool movingX = x_.update(now);
     const bool movingY = y_.update(now);
     // Destroying the attachment from inside its own callback is allowed: it
@@ -399,11 +404,19 @@ private:
     x_.setPosition(viewport_->viewPositionX());
     y_.setPosition(viewport_->viewPositionY());
     pushing_ = false;
+    noteView();
+  }
+
+  /** Where the view was left, to know when something else has moved it. */
+  void noteView() {
+    leftX_ = viewport_->viewPositionX();
+    leftY_ = viewport_->viewPositionY();
   }
 
   void pushToViewport() {
     if (pushing_) return;
     viewport_->setViewPosition((float) x_.getPosition(), (float) y_.getPosition());
+    noteView();
   }
 
   void mouseDown(const MouseEvent& e) override {
@@ -420,6 +433,18 @@ private:
     const float dx = e.rootPosition.x - downAt_.x, dy = e.rootPosition.y - downAt_.y;
     if (!scrolling_) {
       if (std::sqrt(dx * dx + dy * dy) < dragThreshold) return;
+      // It moves with the finger, so a button is still under it at the release,
+      // and fired: a list could not be scrolled by its buttons without pressing
+      // one. What had the press runs its owner's code, which may delete this.
+      const std::weak_ptr<char> alive = alive_;
+      taking_ = true;
+      const bool ours = viewport_->takePressFromChildren();
+      if (alive.expired()) return;
+      taking_ = false;
+      if (!ours) { // being dragged to be dropped, or gone
+        pressed_ = false;
+        return;
+      }
       scrolling_ = true;
       x_.beginDrag();
       y_.beginDrag();
@@ -431,7 +456,7 @@ private:
   }
 
   void mouseUp(const MouseEvent&) override {
-    if (!pressed_) return;
+    if (!pressed_ || taking_) return;
     pressed_ = false;
     if (!scrolling_) return;
     scrolling_ = false;
@@ -455,7 +480,9 @@ private:
   std::unique_ptr<VBlankAttachment> vblank_;
   std::function<double()> clock_;
   Point downAt_;
-  bool pressed_ = false, scrolling_ = false, pushing_ = false, vblankTicks_ = true;
+  bool pressed_ = false, scrolling_ = false, pushing_ = false, taking_ = false, vblankTicks_ = true;
+  float leftX_ = 0.0f, leftY_ = 0.0f;
+  std::shared_ptr<char> alive_ = std::make_shared<char>('\0');
 };
 
 } // namespace gfx

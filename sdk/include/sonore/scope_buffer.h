@@ -139,6 +139,8 @@ private:
       if (take > numFrames - f) take = numFrames - f;
       float low = 0.0f, high = 0.0f;
       columnRange(channels, numChannels, f, take, low, high);
+      if (!std::isfinite(low) || !std::isfinite(high)) // the samples that can be drawn
+        finiteRange(channels, numChannels, f, take, low, high);
       if (accCount_ == 0) {
         accLow_ = low;
         accHigh_ = high;
@@ -157,6 +159,23 @@ private:
         writeIndex_.store((at + 1) % n, std::memory_order_release);
         accCount_ = 0;
       }
+    }
+  }
+
+  /** columnRange() again, for a column with a sample in it that is not finite:
+   *  such a one counts as silence. */
+  template <typename Sample>
+  static void finiteRange(const Sample* const* channels, uint32_t numChannels, uint32_t from,
+                          uint32_t count, float& low, float& high) {
+    for (uint32_t k = 0; k < count; ++k) {
+      Sample sum = (Sample) 0;
+      for (uint32_t c = 0; channels && c < numChannels; ++c)
+        if (channels[c]) sum += channels[c][from + k];
+      float value = numChannels > 0 ? (float) (sum / (Sample) numChannels) : 0.0f;
+      if (!std::isfinite(value)) value = 0.0f;
+      if (k == 0) low = high = value;
+      low = value < low ? value : low;
+      high = value > high ? value : high;
     }
   }
 

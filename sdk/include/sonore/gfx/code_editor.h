@@ -79,6 +79,7 @@
 #include "../path_io.h"
 #include "clipboard.h"
 #include "system_font.h"
+#include "text_input.h"
 #include "viewport.h"
 #include "widgets.h"
 
@@ -316,8 +317,8 @@ inline uint32_t delimiterHash(const char32_t* s, int n) {
 /**
  * A monospaced typeface from the usual places, or null: Consolas, Courier
  * New or Lucida Console on Windows; Menlo, SF Mono or Monaco on macOS; DejaVu
- * Sans Mono, Liberation Mono, Noto Sans Mono or FreeMono on Linux; Droid Sans
- * Mono on Android. Read once
+ * Sans Mono, Liberation Mono, Noto Sans Mono, FreeMono or else the desktop's
+ * own on Linux; Droid Sans Mono on Android. Read once
  * and kept, as systemTypeface() is. The editor below uses it when nobody has
  * given it a font.
  */
@@ -346,7 +347,10 @@ inline std::shared_ptr<Typeface> monospacedTypeface() {
 #endif
     };
     for (const char* path : kCandidates)
-      if (std::shared_ptr<Typeface> face = loadTypefaceFile(path)) return face;
+      if (std::shared_ptr<Typeface> face = loadTypefaceFile(detail::listedFontPath(path).c_str())) return face;
+#if defined(SONORE_HAS_FONTCONFIG)
+    if (std::shared_ptr<Typeface> face = detail::desktopTypeface("monospace")) return face;
+#endif
     return std::shared_ptr<Typeface>();
   }();
   return cached;
@@ -969,11 +973,7 @@ public:
   /** Writes getEncodedContent to a UTF-8 path and sets the save point. */
   bool saveToFile(const std::string& path) {
     const std::string bytes = getEncodedContent();
-    std::FILE* f = ::sonore::pathio::open(path.c_str(), "wb");
-    if (!f) return false;
-    const bool wrote = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-    const bool closed = std::fclose(f) == 0;
-    if (!wrote || !closed) return false;
+    if (!::sonore::pathio::writeWhole(path.c_str(), bytes.data(), bytes.size())) return false;
     setSavePoint();
     return true;
   }
@@ -3396,8 +3396,11 @@ public:
 
   // ── Keyboard ─────────────────────────────────────────────────────────────
 
-  bool keyPressed(const KeyPress& key) override {
+  bool keyPressed(const KeyPress& pressed) override {
     if (!isEnabled()) return false;
+    // Ctrl and an arrow is a word; on a Mac that is Option's, and Command and
+    // an arrow the ends of the line and the text, as in the text fields.
+    const KeyPress key = detail::textFieldKey(pressed);
     const bool shift = key.shiftDown, ctrl = key.ctrlDown;
     switch (key.keyCode) {
       case KeyPress::Left:

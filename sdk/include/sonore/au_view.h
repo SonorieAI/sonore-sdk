@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sonore SDK: the Audio Unit editor.
 //
-// Compiled on macOS since 2026-09-01 (the SDK workflow builds it beside the
-// AU), but never OPENED: auval validates the unit and does not instantiate its
-// CocoaUI, and no macOS test attaches an editor yet. Treat the view as unrun
-// until a host on a Mac has shown it.
+// auval validates the unit and does not instantiate its CocoaUI.
+// tests/mac_editor_test.cpp does, on a Mac: a native editor and a page, in a
+// window, drawn, turned, resized, closed and opened again.
 //
 // An AU host asks for `kAudioUnitProperty_CocoaUI`, gets the NAME of an
 // Objective-C class, instantiates it, and calls `uiViewForAudioUnit:withSize:`
@@ -46,25 +45,63 @@ inline Unit* unitFromAudioUnit(void* audioUnit) {
   return unit;
 }
 
-/**
- * A UI edit, on the main thread.
- *
- * AU's equivalent of VST3's IComponentHandler is AUParameterSet, which both
- * applies the value and posts the notification hosts listen to for automation
- * and undo. Sending only the queue message would move the sound without the
- * host ever knowing.
- */
+/** [main-thread] One parameter of this unit, as its host knows it: by the
+ *  HOST's handle, never our pointer. */
+inline AudioUnitParameter hostParameter(Unit* unit, int index) {
+  AudioUnitParameter p{};
+  p.mAudioUnit = unit->hostInstance;
+  p.mParameterID = (AudioUnitParameterID) index;
+  p.mScope = kAudioUnitScope_Global;
+  p.mElement = 0;
+  return p;
+}
+
+/** [main-thread] The user set `index` to `plain`. AU's equivalent of VST3's
+ *  IComponentHandler is AUParameterSet, which both applies the value and
+ *  posts the notification hosts listen to for automation and undo. Sending
+ *  only the queue message would move the sound without the host ever
+ *  knowing. */
+inline void tellHostValue(Unit* unit, int index, float plain) {
+  const AudioUnitParameter p = hostParameter(unit, index);
+  AUParameterSet(nullptr, nullptr, &p, plain, 0);
+}
+
+/** [main-thread] The user took hold of `index`, or let it go: what a host
+ *  writes touch automation by, and folds a drag into one undo step with. AU
+ *  spells it as an event rather than a parameter call. */
+inline void tellHostGesture(Unit* unit, int index, bool begin) {
+  AudioUnitEvent event{};
+  event.mEventType = begin ? kAudioUnitEvent_BeginParameterChangeGesture
+                           : kAudioUnitEvent_EndParameterChangeGesture;
+  event.mArgument.mParameter = hostParameter(unit, index);
+  AUEventListenerNotify(nullptr, nullptr, &event);
+}
+
+/** The native editor's host: every edit to the AU host as well as the DSP.
+ *  The shared one only queues, which is the whole job in CLAP; here a knob on
+ *  the native editor moved the sound and recorded no automation, made no undo
+ *  step and never marked the project changed. */
+inline gfx::EditorHost makeAuEditorHost(Unit* unit) {
+  gfx::EditorHost host = clapwrap::makeEditorHost(&unit->shared);
+  host.setParameter = [unit, set = host.setParameter](int index, float plain) {
+    set(index, plain);
+    if (index < SONORE_NUM_PARAMS && uiMayWrite(kDesc, index))
+      tellHostValue(unit, index, clampToRange(kDesc.params[index], plain));
+  };
+  host.beginGesture = [unit, begin = host.beginGesture](int index) {
+    begin(index);
+    if (index < SONORE_NUM_PARAMS && uiMayWrite(kDesc, index)) tellHostGesture(unit, index, true);
+  };
+  host.endGesture = [unit, end = host.endGesture](int index) {
+    end(index);
+    if (index < SONORE_NUM_PARAMS && uiMayWrite(kDesc, index)) tellHostGesture(unit, index, false);
+  };
+  return host;
+}
+
+/** A message from the page, on the main thread. */
 inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
   if (!unit) return;
-
-  auto notify = [unit](int index, float plain) {
-    AudioUnitParameter p{};
-    p.mAudioUnit = unit->hostInstance; // the HOST's handle, never our pointer
-    p.mParameterID = (AudioUnitParameterID) index;
-    p.mScope = kAudioUnitScope_Global;
-    p.mElement = 0;
-    AUParameterSet(nullptr, nullptr, &p, plain, 0);
-  };
 
   // Nothing an interface may not write: out of range, or a parameter the
   // plugin REPORTS (readOnly). See uiMayWrite.
@@ -77,48 +114,53 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
     case BridgeMessage::Kind::Ready:
       clapwrap::pageReady(&unit->shared);
       return;
+    case BridgeMessage::Kind::Activate:
+      clapwrap::activateFromPage(&unit->shared, message.text);
+      return;
+    case BridgeMessage::Kind::Spectrum:
+      clapwrap::pageWantsSpectrum(&unit->shared, message);
+      return;
+    case BridgeMessage::Kind::UserPreset:
+      clapwrap::userPresetFromPage(&unit->shared, message);
+      return;
     case BridgeMessage::Kind::Set: {
       if (message.index < 0 || message.index >= SONORE_NUM_PARAMS) return;
       const float plain = clampToRange(kDesc.params[message.index], (float) message.value);
       e.kind = UiEventQueue::Event::Kind::ParamSet;
       e.index = message.index;
       e.value = plain;
+      unit->shared.params[message.index] = plain;
       unit->shared.uiEcho[message.index] = plain;
-      notify(message.index, plain);
+      tellHostValue(unit, message.index, plain);
       break;
     }
     case BridgeMessage::Kind::GestureBegin:
     case BridgeMessage::Kind::GestureEnd: {
-      // AU has no begin/end pair; hosts infer a gesture from the notification
-      // stream, so there is nothing to send and nothing to queue.
+      if (message.index >= SONORE_NUM_PARAMS) return;
+      tellHostGesture(unit, message.index, message.kind == BridgeMessage::Kind::GestureBegin);
       return;
     }
-    case BridgeMessage::Kind::LoadPreset: {
-      // The whole set in one step, as the host's own preset change writes it:
-      // a block runs on all of the preset or none of it. Queued one value at
-      // a time, the audio thread applied whatever part of the queue it found,
-      // and blocks ran on half of one preset and half of the other -- the tear
-      // VST3's page load had (208222a). Through the bounded helper too, so a
-      // descriptor declaring more parameters than SONORE_NUM_PARAMS is
-      // refused rather than written past the arrays.
-      float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
-      if (!clapwrap::factoryPresetValues(kDesc, message.index, values, SONORE_NUM_PARAMS)) return;
-      clapwrap::writeParamsTogether(&unit->shared, [&] {
-        for (int i = 0; i < kDesc.numParams; ++i) unit->shared.params[i] = values[i];
-      });
-      for (int i = 0; i < kDesc.numParams; ++i) {
-        unit->shared.uiEcho[i] = values[i];
-        notify(i, values[i]);
-      }
-      clapwrap::presetsOf(&unit->shared).noteFactoryPresetApplied(message.index);
+    case BridgeMessage::Kind::LoadPreset:
+      // Through the state path, as the native editor's preset bar loads one:
+      // the whole set in one step, so a block runs on all of the preset or
+      // none of it, and the host told it was a LOAD (announceOwnStateLoad)
+      // and which preset is the present one (announcePresetSelected). This
+      // set every parameter through the host instead, one edit each, and the
+      // host's own preset menu stayed on the preset before.
+      clapwrap::loadPresetByIndex(&unit->shared, message.index);
       return;
-    }
     case BridgeMessage::Kind::ChooseFile: {
-      // The dialog exists on every platform except the one this file is for.
-      // file_dialog.h declares a Cocoa backend and does not yet define it --
-      // there is no macOS in this loop to write it against, the same reason
-      // the AU wrapper itself is unverified. A page asking for a file here
-      // gets nothing rather than a wrong answer.
+      std::string path;
+      if (!clapwrap::fileForPage(unit->shared, message, &path)) return;
+      clapwrap::sendFile(unit->shared.dsp, message.purpose.c_str(), path.c_str());
+      unit->shared.uiStateDirty = true;
+      // It moved no parameter, so the host is told that there is something to
+      // save. An answer of no path is somebody who changed their mind.
+      if (!path.empty()) {
+        unit->stateDirtyPending.store(true, std::memory_order_release);
+        notifyHostOfChanges(unit);
+      }
+      unit->shared.webview.eval(fileAnswerScript(message.purpose, path));
       return;
     }
     case BridgeMessage::Kind::ContextMenu: {
@@ -141,15 +183,36 @@ inline void viewOnMessage(Unit* unit, const BridgeMessage& message) {
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = message.note;
       break;
+    case BridgeMessage::Kind::Midi:
+      if (!midiEvent(message, &e)) return;
+      break;
     default:
       return;
   }
   unit->shared.uiEvents.push(e);
 }
 
+/**
+ * [main-thread] What size the editor is, kept for the session and for the next
+ * view. Nothing tells an AU its view was resized, so its clock looks. Only in
+ * a window: a view the host has let go still ticks, and would put its old size
+ * over that of a session loaded since.
+ */
+inline void keepViewSize(Unit* unit) {
+  id editor = (id) (unit->shared.guiIsNative ? unit->shared.nativeEditor.handle() : unit->shared.webview.handle());
+  if (!editor || !cocoa::msg<id>(editor, sel_registerName("window"))) return;
+  const cocoa::CGSizeStruct now =
+      gfx::cocoa::msgRect<cocoa::CGRectStruct>(editor, sel_registerName("frame")).size;
+  if (!(now.width >= 1.0) || !(now.height >= 1.0)) return;
+  const auto width = (uint32_t) (now.width + 0.5), height = (uint32_t) (now.height + 0.5);
+  if (width != unit->shared.guiWidth) unit->shared.guiWidth = width;
+  if (height != unit->shared.guiHeight) unit->shared.guiHeight = height;
+}
+
 /** The ~30 Hz editor clock: push what the page does not know yet. */
 inline void viewTick(Unit* unit) {
   if (!unit) return;
+  keepViewSize(unit);
   // The main thread's clock, which AU otherwise never gives a plugin: what
   // render recorded for the host is delivered here.
   notifyHostOfChanges(unit);
@@ -161,13 +224,36 @@ inline void viewTick(Unit* unit) {
   unit->shared.webview.eval(clapwrap::uiTickScript(unit->shared));
 }
 
+/**
+ * [main-thread] The user dragged the native editor's corner. AU has no call to
+ * ask its host by: a view that wants another size takes it, and the host, which
+ * watches the frame of the view it was given, fits its window round it. The
+ * editor fills that view, so it follows.
+ *
+ * The view is found from the editor's own, not kept: the host owns it and may
+ * have let it go.
+ */
+inline void requestViewResize(Unit* unit, int width, int height) {
+  id editor = (id) unit->shared.nativeEditor.handle();
+  id container = editor ? cocoa::msg<id>(editor, sel_registerName("superview")) : nullptr;
+  if (!container) return;
+  uint32_t w = width > 0 ? (uint32_t) width : 1u;
+  uint32_t h = height > 0 ? (uint32_t) height : 1u;
+  clapwrap::clampEditorSize(&w, &h);
+  const cocoa::CGSizeStruct size{(double) w, (double) h};
+  using SetSize = void (*)(id, SEL, cocoa::CGSizeStruct);
+  reinterpret_cast<SetSize>(objc_msgSend)(container, sel_registerName("setFrameSize:"), size);
+}
+
 /** `uiViewForAudioUnit:withSize:`, the one method AUCocoaUIBase requires. */
-inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruct size) {
+inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruct /*size*/) {
   Unit* unit = unitFromAudioUnit(audioUnit);
   if (!unit) return nullptr;
 
-  uint32_t width = size.width > 100.0 ? (uint32_t) size.width : SONORE_UI_WIDTH;
-  uint32_t height = size.height > 100.0 ? (uint32_t) size.height : SONORE_UI_HEIGHT;
+  // The size the user left it at, or the designed one. Not `size`: that is
+  // what a host "prefers", and one with no idea says a stock size to every
+  // plugin, commonly 400 by 300, which larger editors were squeezed into.
+  uint32_t width = unit->shared.guiWidth, height = unit->shared.guiHeight;
   // Through the SAME function as every other format. This was the one size
   // path that did not go through it, so a plugin declaring a minimum was
   // honoured everywhere except here -- the class of inconsistency the shared
@@ -175,13 +261,18 @@ inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruc
   clapwrap::clampEditorSize(&width, &height);
 
   // A plain NSView to host the webview, which the AU host then owns.
+  // Autoreleased, as AUCocoaUIView.h has it: a host retains the view it gets
+  // and releases that. Given away with a count of its own, every one outlived
+  // the window it was shown in.
   id container = cocoa::msg<id>(cocoa::cls("NSView"), sel_registerName("alloc"));
   const cocoa::CGRectStruct frame{{0.0, 0.0}, {(double) width, (double) height}};
   using InitFrame = id (*)(id, SEL, cocoa::CGRectStruct);
   container = reinterpret_cast<InitFrame>(objc_msgSend)(
       container, sel_registerName("initWithFrame:"), frame);
   if (!container) return nullptr;
+  cocoa::msg<id>(container, sel_registerName("autorelease"));
 
+  clapwrap::editorOpening();
   unit->shared.uiEchoValid = false;
 
   // A host asks for a NEW view each time it opens the editor and releases it
@@ -194,18 +285,20 @@ inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruc
   unit->shared.nativeEditor.close();
   unit->shared.webview.destroy();
 
-  // The same choice CLAP and VST3 make, from the same function. On macOS
-  // today it always answers Web, because there is no Cocoa window backend and
-  // chooseEditorBackend says exactly that rather than leaving a blank view --
-  // but the branch is here so the day one lands, AU is not the format that
-  // forgot.
+  // The same choice CLAP and VST3 make, from the same function.
   const EditorChoice choice = clapwrap::editorChoice();
   unit->shared.guiIsNative = choice.backend == EditorBackend::Native;
   if (unit->shared.guiIsNative) {
+    unit->shared.nativeEditor.setResizeLimits(kDesc.editorLimits);
+    unit->shared.nativeEditor.onRequestResize = [unit](int w, int h) { requestViewResize(unit, w, h); };
     unit->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(unit->shared.dsp));
+    // The page's clock delivers these from viewTick(); this editor has its own.
+    unit->shared.nativeEditor.onClock = [unit] {
+      keepViewSize(unit);
+      notifyHostOfChanges(unit);
+    };
     if (unit->shared.nativeEditor.open(container, kDesc.params, (int) kDesc.numParams,
-                                       clapwrap::makeEditorHost(&unit->shared), (int) width,
-                                       (int) height))
+                                       makeAuEditorHost(unit), (int) width, (int) height))
       return container;
     unit->shared.guiIsNative = false; // fall through to the page
   }
@@ -224,6 +317,7 @@ inline Class registerViewFactory() {
   static Class klass = [] {
     const char* name = auViewFactoryClassName(); // the same string the property returns
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &viewForAudioUnit); // its methods are our code
     Class c = objc_allocateClassPair((Class) cocoa::cls("NSObject"), name, 0);
     if (!c) return (Class) nullptr;
     // Signature: id (id self, SEL _cmd, void* au, NSSize size)
@@ -241,7 +335,12 @@ inline Class registerViewFactory() {
 /** Registered from a static initialiser, so the class exists before any host
  *  can ask for it: a lazily-registered class loses the race with a fast host. */
 struct ViewFactoryRegistrar {
-  ViewFactoryRegistrar() { registerViewFactory(); }
+  ViewFactoryRegistrar() {
+    registerViewFactory();
+    viewMaker() = [](void* audioUnit, double width, double height) -> void* {
+      return (void*) viewForAudioUnit(nullptr, nullptr, audioUnit, cocoa::CGSizeStruct{width, height});
+    };
+  }
 };
 static ViewFactoryRegistrar g_sonoreViewFactoryRegistrar;
 

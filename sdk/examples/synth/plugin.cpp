@@ -181,6 +181,7 @@ struct Voice {
     env.reset();
     modEnv.reset();
     filter.reset();
+    vibratoPhase = 0.0f; // free-running, so a song played again starts it again
   }
   bool isActive() const { return env.isActive(); }
   /** Per-note expression, the whole point of MPE: this finger's bend and

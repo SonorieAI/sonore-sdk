@@ -413,8 +413,10 @@ public:
 
   bool mouseWheel(const MouseEvent&, float delta) override {
     if (delta == 0.0f || contentHeight() <= listBounds().h) return false;
+    const float before = scroll_;
     scroll_ -= delta * ScrollBar::kWheelStep;
     clampScroll();
+    if (scroll_ == before) return false; // at the end: the page's turn
     scrollBar_.setPosition(scroll_, false);
     repaint();
     return true;

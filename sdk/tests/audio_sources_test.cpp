@@ -1506,8 +1506,17 @@ struct FakeDevice {
   }
 };
 
+/** Whether AudioSourcePlayer::prepareToPlay() takes these two types. */
+template <typename A, typename B, typename = void>
+struct Prepares : std::false_type {};
+template <typename A, typename B>
+struct Prepares<A, B, std::void_t<decltype(std::declval<AudioSourcePlayer&>().prepareToPlay(std::declval<A>(), std::declval<B>()))>>
+    : std::true_type {};
+
 void testPlayer() {
   section("AudioSourcePlayer");
+  static_assert(Prepares<double, int>::value && Prepares<int, int>::value && !Prepares<int, double>::value,
+                "the rate first, and AudioSource's order refused");
   const int N = 20000;
   std::vector<std::vector<float>> ramp(2, std::vector<float>((size_t) N));
   for (int i = 0; i < N; ++i) {
@@ -1614,7 +1623,9 @@ struct HandOver : PositionableAudioSource {
   std::atomic<int> prepares{0}, releases{0}, pulledReleased{0};
   int blocks = 0;
   int every = 3;
-  int64_t position = 0;
+  // Atomic as every source here is: the transport asks where it is from the
+  // control thread while a block reads it, which the test is not testing.
+  std::atomic<int64_t> position{0};
   void (*handOver)(HandOver* self, void* context) = nullptr;
   void* context = nullptr;
   HandOver* other = nullptr;
@@ -1777,6 +1788,56 @@ void testHandOver() {
 
 } // namespace
 
+// Clients that come and go while the thread naps. It napped on a reference
+// into its list of them, and the list had moved by the time it woke: a read
+// of freed memory, which AddressSanitizer reports and nothing else sees.
+void testReadAheadClients() {
+  section("ReadAheadThread: clients added and removed during a nap");
+  struct Napper : ReadAheadThread::Client {
+    std::atomic<int> turns{0};
+    int useTimeSlice() override {
+      ++turns;
+      return 5;
+    }
+  };
+  ReadAheadThread thread;
+  Napper first, more[8];
+  thread.addTimeSliceClient(&first, 600000); // a nap that cannot run out before it is removed
+  std::this_thread::sleep_for(std::chrono::milliseconds(20)); // napping on the first one's time
+  for (Napper& n : more) thread.addTimeSliceClient(&n, 60);
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  thread.removeTimeSliceClient(&first);
+  const auto all = [&] {
+    for (const Napper& n : more)
+      if (n.turns.load() < 2) return false;
+    return true;
+  };
+  for (int i = 0; i < 500 && !all(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  check(all() && first.turns.load() == 0, "each that stays gets its turns, and the one removed before its first gets none");
+  for (Napper& n : more) thread.removeTimeSliceClient(&n);
+  check(thread.getNumClients() == 0, "and all of them can leave");
+
+  // Asked for in the middle of its own turn, by whoever just gave it work.
+  // The turn's "not until I am asked" was written over the asking.
+  struct Sleeper : ReadAheadThread::Client {
+    std::atomic<int> turns{0};
+    std::atomic<bool> go{false};
+    int useTimeSlice() override {
+      ++turns;
+      while (!go.load()) std::this_thread::yield();
+      return -1;
+    }
+  } sleeper;
+  thread.addTimeSliceClient(&sleeper);
+  while (sleeper.turns.load() == 0) std::this_thread::yield();
+  thread.moveToFrontOfQueue(&sleeper);
+  sleeper.go = true;
+  for (int i = 0; i < 300 && sleeper.turns.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  check(sleeper.turns.load() == 2, "a turn asked for during a turn follows it, and only the one");
+  thread.removeTimeSliceClient(&sleeper);
+}
+
 int main() {
   std::printf("audio_source.h: the pull-model sources\n");
   testMemorySource();
@@ -1788,6 +1849,7 @@ int main() {
   testMixer();
   testTone();
   testResampling();
+  testReadAheadClients();
   testBuffering();
   testTransport();
   testPlayer();

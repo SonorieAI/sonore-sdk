@@ -65,7 +65,9 @@ public:
    * An interval of zero or less stops it rather than spinning.
    */
   void startTimer(int id, double intervalMs) {
-    if (intervalMs <= 0.0) {
+    // Written so that a NaN stops it too: one compared as "not zero or less",
+    // and the timer then fired on every tick for good.
+    if (!(intervalMs > 0.0)) {
       stopTimer(id);
       return;
     }
@@ -155,7 +157,8 @@ public:
                                      timers_[i].interval);
       const int id = timers_[i].id;
       ++fired;
-      if (onTimer) onTimer(id);
+      const std::function<void(int)> handler = onTimer; // a copy: it may destroy this, and the function with it
+      if (handler) handler(id);
       if (alive.expired()) break;
     }
     return fired;

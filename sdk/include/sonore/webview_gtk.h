@@ -28,14 +28,18 @@
 
 #include <dlfcn.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
-#include <set>
+#include <memory>
 #include <string>
+#include <vector>
+#include <type_traits>
 
+#include "gtk_start.h"
 #include "gui.h"
 
 namespace sonore {
@@ -50,7 +54,28 @@ using GObjectPtr = void*;
 
 struct Api {
   // GTK
-  int (*gtk_init_check)(int*, char***) = nullptr;
+  void* library = nullptr; // what gtk::start() asks for
+  void* (*gtk_widget_get_window)(GtkWidgetPtr) = nullptr;
+  int (*gtk_widget_get_scale_factor)(GtkWidgetPtr) = nullptr;
+  void (*webkit_web_view_set_zoom_level)(GtkWidgetPtr, double) = nullptr;
+  unsigned long (*gdk_x11_window_get_xid)(void*) = nullptr;
+  void* (*gdk_x11_get_default_xdisplay)() = nullptr;
+  int (*XMapWindow)(void*, unsigned long) = nullptr;
+  int (*XResizeWindow)(void*, unsigned long, unsigned, unsigned) = nullptr;
+  int (*XFlush)(void*) = nullptr;
+  int (*XSendEvent)(void*, unsigned long, int, long, void*) = nullptr;
+  unsigned long (*XDefaultRootWindow)(void*) = nullptr;
+  int (*gtk_window_has_toplevel_focus)(GtkWidgetPtr) = nullptr;
+  int (*gdk_event_get_keycode)(const void*, unsigned short*) = nullptr;
+  int (*gdk_event_get_state)(const void*, unsigned*) = nullptr;
+  unsigned (*gdk_event_get_time)(const void*) = nullptr;
+  int (*gdk_event_get_keyval)(const void*, unsigned*) = nullptr;
+  void (*webkit_web_view_execute_editing_command)(GtkWidgetPtr, const char*) = nullptr;
+  char** (*gtk_selection_data_get_uris)(const void*) = nullptr;
+  char* (*g_filename_from_uri)(const char*, char**, void**) = nullptr;
+  void (*g_strfreev)(char**) = nullptr;
+  void (*gdk_error_trap_push)() = nullptr;
+  void (*gdk_error_trap_pop_ignored)() = nullptr;
   GtkWidgetPtr (*gtk_plug_new)(unsigned long) = nullptr;
   unsigned long (*gtk_plug_get_id)(GtkWidgetPtr) = nullptr;
   void (*gtk_widget_show_all)(GtkWidgetPtr) = nullptr;
@@ -71,6 +96,9 @@ struct Api {
   // GLib
   unsigned (*g_timeout_add)(unsigned, int (*)(void*), void*) = nullptr;
   int (*g_source_remove)(unsigned) = nullptr;
+  int (*g_main_context_iteration)(void*, int) = nullptr;
+  void* (*g_object_ref)(GObjectPtr) = nullptr;
+  void (*g_signal_handler_disconnect)(GObjectPtr, unsigned long) = nullptr;
   unsigned long (*g_signal_connect_data)(GObjectPtr, const char*, void (*)(),
                                          void*, void*, int) = nullptr;
   void (*g_free)(void*) = nullptr;
@@ -82,6 +110,7 @@ struct Api {
   GObjectPtr (*webkit_web_view_get_user_content_manager)(GtkWidgetPtr) = nullptr;
   GObjectPtr (*webkit_user_script_new)(const char*, int, int, const char* const*,
                                        const char* const*) = nullptr;
+  void (*webkit_user_script_unref)(GObjectPtr) = nullptr;
   void (*webkit_user_content_manager_add_script)(GObjectPtr, GObjectPtr) = nullptr;
   int (*webkit_user_content_manager_register_script_message_handler)(GObjectPtr,
                                                                      const char*) = nullptr;
@@ -100,7 +129,10 @@ struct Api {
   // string, as every plugin did before there were folders; canServe says
   // whether all of them are there.
   void (*webkit_web_view_load_uri)(GtkWidgetPtr, const char*) = nullptr;
-  GObjectPtr (*webkit_web_view_get_context)(GtkWidgetPtr) = nullptr;
+  GtkWidgetPtr (*webkit_web_view_new_with_context)(GObjectPtr) = nullptr;
+  GObjectPtr (*webkit_web_context_get_default)() = nullptr;
+  GObjectPtr (*webkit_web_context_get_website_data_manager)(GObjectPtr) = nullptr;
+  GObjectPtr (*webkit_web_context_new_with_website_data_manager)(GObjectPtr) = nullptr;
   void (*webkit_web_context_register_uri_scheme)(GObjectPtr, const char*, void (*)(GObjectPtr, void*),
                                                  void*, void (*)(void*)) = nullptr;
   GObjectPtr (*webkit_web_context_get_security_manager)(GObjectPtr) = nullptr;
@@ -113,6 +145,14 @@ struct Api {
   GObjectPtr (*webkit_uri_scheme_response_new)(GObjectPtr, long long) = nullptr;
   void (*webkit_uri_scheme_response_set_status)(GObjectPtr, unsigned, const char*) = nullptr;
   void (*webkit_uri_scheme_request_finish_with_response)(GObjectPtr, GObjectPtr) = nullptr;
+  // The part of a file a player asks for (uiRangeFor). 2.36 and later, with
+  // the libsoup WebKit itself is linked to. Optional: without, all of it.
+  void* (*webkit_uri_scheme_request_get_http_headers)(GObjectPtr) = nullptr;
+  void (*webkit_uri_scheme_response_set_http_headers)(GObjectPtr, void*) = nullptr;
+  void (*webkit_uri_scheme_response_set_content_type)(GObjectPtr, const char*) = nullptr;
+  const char* (*soup_message_headers_get_one)(void*, const char*) = nullptr;
+  void* (*soup_message_headers_new)(int) = nullptr;
+  void (*soup_message_headers_append)(void*, const char*, const char*) = nullptr;
   void (*webkit_settings_set_enable_webgl)(GObjectPtr, int) = nullptr;
   GObjectPtr (*g_memory_input_stream_new_from_data)(const void*, long, void (*)(void*)) = nullptr;
   void (*g_object_unref)(GObjectPtr) = nullptr;
@@ -120,6 +160,7 @@ struct Api {
   void (*g_error_free)(void*) = nullptr;
   unsigned (*g_quark_from_static_string)(const char*) = nullptr;
   bool canServe = false;
+  bool canServeParts = false;
 
   bool ok = false;
   std::string error;
@@ -147,6 +188,10 @@ inline void bindOptional(void* lib, const char* name, Fn* out) {
 inline Api& api() {
   static Api a = [] {
     Api api;
+    if (anotherGtkIsLoaded()) {
+      api.error = "this program uses another version of GTK";
+      return api;
+    }
     // Versioned sonames only: the unversioned .so lives in -dev packages, which
     // a user's machine has no reason to have installed.
     void* gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_GLOBAL);
@@ -170,7 +215,9 @@ inline Api& api() {
       return api;
     }
 
-    bind(gtk, "gtk_init_check", &api.gtk_init_check, &api);
+    api.library = gtk;
+    bind(gtk, "gtk_widget_get_window", &api.gtk_widget_get_window, &api);
+    bind(gtk, "gtk_widget_get_scale_factor", &api.gtk_widget_get_scale_factor, &api);
     bind(gtk, "gtk_plug_new", &api.gtk_plug_new, &api);
     bind(gtk, "gtk_plug_get_id", &api.gtk_plug_get_id, &api);
     bind(gtk, "gtk_widget_show_all", &api.gtk_widget_show_all, &api);
@@ -189,15 +236,41 @@ inline Api& api() {
 
     bind(glib, "g_timeout_add", &api.g_timeout_add, &api);
     bind(glib, "g_source_remove", &api.g_source_remove, &api);
+    // Through GTK's own dependencies, and only an editor in a host's window needs
+    // them: a GTK built without X11 still has a standalone app to show.
+    bindOptional(gtk, "gdk_x11_window_get_xid", &api.gdk_x11_window_get_xid);
+    bindOptional(gtk, "gdk_x11_get_default_xdisplay", &api.gdk_x11_get_default_xdisplay);
+    bindOptional(gtk, "XSendEvent", &api.XSendEvent);
+    bindOptional(gtk, "XDefaultRootWindow", &api.XDefaultRootWindow);
+    bindOptional(gtk, "gtk_window_has_toplevel_focus", &api.gtk_window_has_toplevel_focus);
+    bindOptional(gtk, "gdk_event_get_keycode", &api.gdk_event_get_keycode);
+    bindOptional(gtk, "gdk_event_get_state", &api.gdk_event_get_state);
+    bindOptional(gtk, "gdk_event_get_time", &api.gdk_event_get_time);
+    bindOptional(gtk, "gdk_event_get_keyval", &api.gdk_event_get_keyval);
+    bindOptional(wk, "webkit_web_view_execute_editing_command", &api.webkit_web_view_execute_editing_command);
+    bindOptional(gtk, "gtk_selection_data_get_uris", &api.gtk_selection_data_get_uris);
+    bindOptional(gtk, "g_filename_from_uri", &api.g_filename_from_uri);
+    bindOptional(gtk, "g_strfreev", &api.g_strfreev);
+    bindOptional(gtk, "gdk_error_trap_push", &api.gdk_error_trap_push);
+    bindOptional(gtk, "gdk_error_trap_pop_ignored", &api.gdk_error_trap_pop_ignored);
+    bindOptional(gtk, "XMapWindow", &api.XMapWindow);
+    bindOptional(gtk, "XResizeWindow", &api.XResizeWindow);
+    bindOptional(gtk, "XFlush", &api.XFlush);
+    bind(glib, "g_main_context_iteration", &api.g_main_context_iteration, &api);
     bind(glib, "g_free", &api.g_free, &api);
+    bind(gobj, "g_object_ref", &api.g_object_ref, &api);
+    bind(gobj, "g_object_unref", &api.g_object_unref, &api);
+    bind(gobj, "g_signal_handler_disconnect", &api.g_signal_handler_disconnect, &api);
     bind(gobj, "g_signal_connect_data", &api.g_signal_connect_data, &api);
 
     bind(wk, "webkit_web_view_new", &api.webkit_web_view_new, &api);
     bind(wk, "webkit_web_view_load_html", &api.webkit_web_view_load_html, &api);
+    bind(wk, "webkit_web_view_set_zoom_level", &api.webkit_web_view_set_zoom_level, &api);
     bind(wk, "webkit_web_view_run_javascript", &api.webkit_web_view_run_javascript, &api);
     bind(wk, "webkit_web_view_get_user_content_manager",
          &api.webkit_web_view_get_user_content_manager, &api);
     bind(wk, "webkit_user_script_new", &api.webkit_user_script_new, &api);
+    bind(wk, "webkit_user_script_unref", &api.webkit_user_script_unref, &api);
     bind(wk, "webkit_user_content_manager_add_script",
          &api.webkit_user_content_manager_add_script, &api);
     bind(wk, "webkit_user_content_manager_register_script_message_handler",
@@ -218,7 +291,12 @@ inline Api& api() {
     // GIO is WebKitGTK's own dependency, so it is already loaded by now.
     void* gio = dlopen("libgio-2.0.so.0", RTLD_LAZY | RTLD_GLOBAL);
     bindOptional(wk, "webkit_web_view_load_uri", &api.webkit_web_view_load_uri);
-    bindOptional(wk, "webkit_web_view_get_context", &api.webkit_web_view_get_context);
+    bindOptional(wk, "webkit_web_view_new_with_context", &api.webkit_web_view_new_with_context);
+    bindOptional(wk, "webkit_web_context_get_default", &api.webkit_web_context_get_default);
+    bindOptional(wk, "webkit_web_context_get_website_data_manager",
+                 &api.webkit_web_context_get_website_data_manager);
+    bindOptional(wk, "webkit_web_context_new_with_website_data_manager",
+                 &api.webkit_web_context_new_with_website_data_manager);
     bindOptional(wk, "webkit_web_context_register_uri_scheme", &api.webkit_web_context_register_uri_scheme);
     bindOptional(wk, "webkit_web_context_get_security_manager", &api.webkit_web_context_get_security_manager);
     bindOptional(wk, "webkit_security_manager_register_uri_scheme_as_secure",
@@ -232,13 +310,31 @@ inline Api& api() {
     bindOptional(wk, "webkit_uri_scheme_response_set_status", &api.webkit_uri_scheme_response_set_status);
     bindOptional(wk, "webkit_uri_scheme_request_finish_with_response",
                  &api.webkit_uri_scheme_request_finish_with_response);
+    bindOptional(wk, "webkit_uri_scheme_request_get_http_headers",
+                 &api.webkit_uri_scheme_request_get_http_headers);
+    bindOptional(wk, "webkit_uri_scheme_response_set_http_headers",
+                 &api.webkit_uri_scheme_response_set_http_headers);
+    bindOptional(wk, "webkit_uri_scheme_response_set_content_type",
+                 &api.webkit_uri_scheme_response_set_content_type);
+    // Looked up in WebKit's handle, which finds them in the libsoup it was
+    // linked to: 2 or 3, and the other one's headers are not its own.
+    bindOptional(wk, "soup_message_headers_get_one", &api.soup_message_headers_get_one);
+    bindOptional(wk, "soup_message_headers_new", &api.soup_message_headers_new);
+    bindOptional(wk, "soup_message_headers_append", &api.soup_message_headers_append);
+    api.canServeParts = api.webkit_uri_scheme_response_new && api.webkit_uri_scheme_response_set_status &&
+                        api.webkit_uri_scheme_request_finish_with_response &&
+                        api.webkit_uri_scheme_request_get_http_headers &&
+                        api.webkit_uri_scheme_response_set_http_headers &&
+                        api.webkit_uri_scheme_response_set_content_type && api.soup_message_headers_get_one &&
+                        api.soup_message_headers_new && api.soup_message_headers_append;
     bindOptional(wk, "webkit_settings_set_enable_webgl", &api.webkit_settings_set_enable_webgl);
     bindOptional(gio, "g_memory_input_stream_new_from_data", &api.g_memory_input_stream_new_from_data);
-    bindOptional(gobj, "g_object_unref", &api.g_object_unref);
     bindOptional(glib, "g_error_new_literal", &api.g_error_new_literal);
     bindOptional(glib, "g_error_free", &api.g_error_free);
     bindOptional(glib, "g_quark_from_static_string", &api.g_quark_from_static_string);
-    api.canServe = api.webkit_web_view_load_uri && api.webkit_web_view_get_context &&
+    api.canServe = api.webkit_web_view_load_uri && api.webkit_web_view_new_with_context &&
+                   api.webkit_web_context_get_default && api.webkit_web_context_get_website_data_manager &&
+                   api.webkit_web_context_new_with_website_data_manager &&
                    api.webkit_web_context_register_uri_scheme &&
                    api.webkit_web_context_get_security_manager &&
                    api.webkit_security_manager_register_uri_scheme_as_secure &&
@@ -266,12 +362,17 @@ constexpr int kPolicyNewWindowAction = 1;
 
 // ── A page's folder, served under sonore-ui://<origin label>/ ───────────────
 //
-// WebKitGTK registers a scheme once per web context, and every editor in the
-// process shares the default one, so ONE handler answers for all of them and
-// finds the page by the host part of the address: the plugin's origin label
-// (uiOriginLabel), the name Windows serves under too. Every editor of one
-// plugin serves the same page and folder, so an entry is counted rather than
-// owned. The GTK main loop is the only thread that touches any of it.
+// WebKitGTK takes one handler for a scheme per web context, and keeps the
+// first. The default context is the whole process's, every other plugin's in
+// it too, so the second plugin to open a page there had it asked of the first
+// and got nothing, and the handler of one that was unloaded was still called.
+// So each module has a context of its own, on the default one's data manager:
+// what a page stored is where it was. ONE handler answers for a module's
+// editors, and finds the page by the host part of the address: the plugin's
+// origin label (uiOriginLabel), the name Windows serves under too. Every
+// editor of one plugin serves the same page and folder, so an entry is counted
+// rather than owned. The GTK main loop is the only thread that touches any of
+// it.
 //
 // The scheme is registered SECURE and CORS-ENABLED. Without the second,
 // WebKit refuses fetch() and module scripts on a scheme that is not http(s),
@@ -316,6 +417,27 @@ inline void answerUiRequest(GObjectPtr request, void*) {
       size = asset->size;
       mime = uiMimeFor(asset->path);
       mime = mime.substr(0, mime.find(';')); // the type alone; WebKit takes no parameters here
+      if (a.canServeParts) {
+        void* sent = a.webkit_uri_scheme_request_get_http_headers(request);
+        const char* asked = sent ? a.soup_message_headers_get_one(sent, "Range") : nullptr;
+        const UiRange part = uiRangeFor(asked ? asked : "", size);
+        GObjectPtr stream = a.g_memory_input_stream_new_from_data(data + part.from, (long) part.length, nullptr);
+        GObjectPtr response = a.webkit_uri_scheme_response_new(stream, (long long) part.length);
+        a.webkit_uri_scheme_response_set_status(response, (unsigned) part.status,
+                                                part.status == 200   ? "OK"
+                                                : part.status == 206 ? "Partial Content"
+                                                                     : "Range Not Satisfiable");
+        a.webkit_uri_scheme_response_set_content_type(response, mime.c_str());
+        void* headers = a.soup_message_headers_new(1); // SOUP_MESSAGE_HEADERS_RESPONSE
+        a.soup_message_headers_append(headers, "Accept-Ranges", "bytes");
+        if (!part.contentRange.empty())
+          a.soup_message_headers_append(headers, "Content-Range", part.contentRange.c_str());
+        a.webkit_uri_scheme_response_set_http_headers(response, headers); // takes them
+        a.webkit_uri_scheme_request_finish_with_response(request, response);
+        a.g_object_unref(response);
+        a.g_object_unref(stream);
+        return;
+      }
     }
   }
   if (data) {
@@ -341,16 +463,33 @@ inline void answerUiRequest(GObjectPtr request, void*) {
   a.g_error_free(error);
 }
 
-/** The scheme on this view's context, registered the first time it is met. */
-inline void serveUiScheme(GObjectPtr context) {
-  static std::set<GObjectPtr> registered;
-  if (!context || !registered.insert(context).second) return;
-  Api& a = api();
-  if (GObjectPtr security = a.webkit_web_context_get_security_manager(context)) {
-    a.webkit_security_manager_register_uri_scheme_as_secure(security, kUiScheme);
-    a.webkit_security_manager_register_uri_scheme_as_cors_enabled(security, kUiScheme);
-  }
-  a.webkit_web_context_register_uri_scheme(context, kUiScheme, &answerUiRequest, nullptr, nullptr);
+/** Keeps this module in memory until the program ends, though its host lets
+ *  go of it. A program of our own is there as long anyway. */
+inline void stayLoaded() {
+  Dl_info self{};
+  if (dladdr((void*) &answerUiRequest, &self) && self.dli_fname)
+    (void) dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+}
+
+/** This module's web context, with the scheme on it: made for its first page
+ *  with a folder and kept, as WebKit keeps the default one -- and the module
+ *  with it. Unloaded and loaded again it made another, and the one before was
+ *  nobody's, with the thread WebKit gives each to follow the display. */
+inline GObjectPtr servingContext() {
+  static GObjectPtr made = [] {
+    Api& a = api();
+    GObjectPtr context = a.webkit_web_context_new_with_website_data_manager(
+        a.webkit_web_context_get_website_data_manager(a.webkit_web_context_get_default()));
+    if (!context) return context;
+    if (GObjectPtr security = a.webkit_web_context_get_security_manager(context)) {
+      a.webkit_security_manager_register_uri_scheme_as_secure(security, kUiScheme);
+      a.webkit_security_manager_register_uri_scheme_as_cors_enabled(security, kUiScheme);
+    }
+    a.webkit_web_context_register_uri_scheme(context, kUiScheme, &answerUiRequest, nullptr, nullptr);
+    stayLoaded();
+    return context;
+  }();
+  return made;
 }
 
 } // namespace uidetail
@@ -369,20 +508,20 @@ public:
    * with focus swallows every keystroke and the spacebar is transport in
    * every DAW there is.
    *
-   * The FLAG is here on every backend so a wrapper does not have to know
-   * which one it is talking to. The forwarding it controls is implemented on
-   * Windows only: WebView2 raises AcceleratorKeyPressed before the page sees
-   * a key, which is the hook this needs, and the WebKitGTK and WKWebView
-   * equivalents are written against APIs there is no desktop in this loop to
-   * try. Setting it here therefore records the page's intent and changes
-   * nothing yet, which is better than a wrapper that fails to compile for two
-   * of the three.
+   * While it is false, a key the page made no use of goes to the host's
+   * window (onKeyUnused); while it is true, none does.
    */
   bool captureKeys = false;
 
   std::function<void()> onTick;
 
-  ~WebViewHost() { destroy(); }
+  ~WebViewHost() {
+    onMessage = nullptr; // whoever it told is being destroyed too
+    destroy();
+  }
+  WebViewHost() = default;
+  WebViewHost(const WebViewHost&) = delete;
+  WebViewHost& operator=(const WebViewHost&) = delete;
 
   /** The folder the page is served with, for a page that is not the
    *  plugin's own (see webview_win32.h). Before create(). */
@@ -394,6 +533,7 @@ public:
     id_ = std::move(userDataName);
     width_ = width;
     height_ = height;
+    deaths_ = 0;
 
     Api& a = api();
     if (!a.ok) {
@@ -401,14 +541,15 @@ public:
       report();
       return false;
     }
-    // The host owns the main loop; gtk_init_check is safe to call again and
-    // returns false rather than aborting if the display cannot be opened.
-    if (!a.gtk_init_check(nullptr, nullptr)) {
-      status_ = "no X display available";
+    // Safe to ask again, and false rather than the end of the program where
+    // there is no display or it is not one a host's window can be on.
+    if (!start(a.library, true)) {
+      status_ = "GTK has no X display here";
       report();
       return false;
     }
 
+    host_ = parentXWindow;
     plug_ = a.gtk_plug_new(parentXWindow);
     if (!plug_) {
       status_ = "could not embed into the host window";
@@ -442,7 +583,9 @@ private:
   bool finishCreate(std::string html, std::string bridge) {
     Api& a = api();
 
-    webview_ = a.webkit_web_view_new();
+    if (!assets_) assets_ = registeredUiAssets();
+    GObjectPtr serving = assets_ && a.canServe ? uidetail::servingContext() : nullptr;
+    webview_ = serving ? a.webkit_web_view_new_with_context(serving) : a.webkit_web_view_new();
     if (!webview_) {
       status_ = "WebKit refused to create a view";
       a.gtk_container_add(plug_, a.gtk_label_new(status_.c_str()));
@@ -465,41 +608,74 @@ private:
     // bridge posts to (window.webkit.messageHandlers.sonore).
     if (GObjectPtr manager = a.webkit_web_view_get_user_content_manager(webview_)) {
       if (GObjectPtr script = a.webkit_user_script_new(bridge.c_str(), kInjectTopFrameOnly,
-                                                       kInjectAtDocumentStart, nullptr, nullptr))
+                                                       kInjectAtDocumentStart, nullptr, nullptr)) {
         a.webkit_user_content_manager_add_script(manager, script);
+        a.webkit_user_script_unref(script); // the manager has its own
+      }
       a.webkit_user_content_manager_register_script_message_handler(manager, "sonore");
-      a.g_signal_connect_data(manager, "script-message-received::sonore",
-                              (void (*)()) &WebViewHost::onScriptMessage, this, nullptr, 0);
+      // Held, because it can outlive the view and must not go on calling this.
+      manager_ = a.g_object_ref(manager);
+      messages_ = a.g_signal_connect_data(manager, "script-message-received::sonore",
+                                          (void (*)()) &WebViewHost::onScriptMessage, this,
+                                          nullptr, 0);
     }
+    // A widget goes when the window it is in goes, and whose window that is is
+    // not for us to say. Whoever is first, the other has to hear of it.
+    viewGone_ = a.g_signal_connect_data(webview_, "destroy", (void (*)()) &WebViewHost::onGone,
+                                        this, nullptr, 0);
+    if (ownsPlug_)
+      plugGone_ = a.g_signal_connect_data(plug_, "destroy", (void (*)()) &WebViewHost::onGone,
+                                          this, nullptr, 0);
 
     // The page stays the page (webviewMayNavigate): asked before every
     // navigation, in the page and in its frames, and before every new window.
     a.g_signal_connect_data(webview_, "decide-policy", (void (*)()) &WebViewHost::onDecidePolicy,
                             this, nullptr, 0);
 
-    a.gtk_widget_set_size_request(webview_, (int) width_, (int) height_);
+    // Keys the page did not use. WebKit asks the page, and then lets the same
+    // event through the view again, unhandled: AFTER the view's own handler
+    // is where only those arrive. On the view and not on the plug, whose
+    // bindings would take the spacebar and the arrows first.
+    if (ownsPlug_ && a.XSendEvent && a.XDefaultRootWindow && a.gdk_event_get_keycode &&
+        a.gdk_event_get_state && a.gdk_event_get_time && a.gdk_x11_get_default_xdisplay) {
+      constexpr int kAfter = 1; // G_CONNECT_AFTER
+      a.g_signal_connect_data(webview_, "key-press-event", (void (*)()) &WebViewHost::onKeyUnused,
+                              this, nullptr, kAfter);
+      a.g_signal_connect_data(webview_, "key-release-event", (void (*)()) &WebViewHost::onKeyUp,
+                              this, nullptr, 0);
+    }
+
+    // The paths of files dragged over the page, which gets the files without
+    // them (sonore.loadDropped). Before WebKit's own handler of the signal.
+    if (a.gtk_selection_data_get_uris && a.g_filename_from_uri && a.g_strfreev)
+      a.g_signal_connect_data(webview_, "drag-data-received", (void (*)()) &WebViewHost::onDragData,
+                              this, nullptr, 0);
+
     a.gtk_container_add(plug_, webview_);
+    askForSize();
+    applyZoom();
+    html_ = std::move(html);
+    a.g_signal_connect_data(webview_, "web-process-terminated",
+                            (void (*)()) &WebViewHost::onPageDied, this, nullptr, 0);
     // A page with a folder is served, under the plugin's own origin, so its
     // modules and files load by relative URL; one without is loaded as the
     // string it is, as it always was.
-    if (!assets_) assets_ = registeredUiAssets();
-    if (assets_ && a.canServe) {
-      uidetail::serveUiScheme(a.webkit_web_view_get_context(webview_));
+    if (serving) {
       servedHost_ = uiOriginLabel(id_);
       uidetail::ServedPage& page = uidetail::servedPages()[servedHost_];
-      page.html = html;
+      page.html = html_;
       page.assets = assets_;
       ++page.editors;
       pageUri_ = std::string(kUiScheme) + "://" + servedHost_ + "/editor.html";
-      a.webkit_web_view_load_uri(webview_, pageUri_.c_str());
     } else {
       if (assets_) {
         status_ = "this WebKitGTK cannot serve the page's folder; showing the page alone";
         report();
       }
-      a.webkit_web_view_load_html(webview_, html.c_str(), nullptr);
     }
+    loadPage();
     a.gtk_widget_show_all(plug_);
+    showWindow();
 
     ready_ = true;
     timer_ = a.g_timeout_add(33, &WebViewHost::onTimer, this);
@@ -508,29 +684,44 @@ private:
 
 public:
   void destroy() {
-    Api& a = api();
-    if (timer_ && a.g_source_remove) {
-      a.g_source_remove(timer_);
-      timer_ = 0;
-    }
-    if (plug_ && a.gtk_widget_destroy) {
-      // Destroying the plug destroys the webview it contains. A borrowed
-      // container (the standalone's own window) is not ours to destroy;
-      // only the webview inside it is.
-      if (ownsPlug_) a.gtk_widget_destroy(plug_);
-      else if (webview_) a.gtk_widget_destroy(webview_);
-      plug_ = nullptr;
-      webview_ = nullptr;
-    }
-    if (!servedHost_.empty()) {
-      auto& pages = uidetail::servedPages();
-      const auto page = pages.find(servedHost_);
-      if (page != pages.end() && --page->second.editors <= 0) pages.erase(page);
-      servedHost_.clear();
-      pageUri_.clear();
-    }
-    ready_ = false;
+    holds_.letGo(onMessage);
+    holds_.setShown(true, nullptr); // the next one is, until it is hidden
+    letGo();
     captureKeys = false; // the page that asked is gone (see webview_win32.h)
+    if (!plug_ && !webview_) return;
+    Api& a = api();
+    if (webview_ && viewGone_) a.g_signal_handler_disconnect(webview_, viewGone_);
+    if (plug_ && plugGone_) a.g_signal_handler_disconnect(plug_, plugGone_);
+    viewGone_ = plugGone_ = 0;
+    // Destroying the plug destroys the webview it contains. A borrowed
+    // container (the standalone's own window) is not ours to destroy;
+    // only the webview inside it is.
+    if (ownsPlug_ && plug_) a.gtk_widget_destroy(plug_);
+    else if (webview_) a.gtk_widget_destroy(webview_);
+    plug_ = nullptr;
+    webview_ = nullptr;
+    flush();
+    // What is left of it is cleared up by the loop, and with nobody else running
+    // one this is the last chance.
+    if (ownsPlug_ && !pumping_ && !driven()) iterate(a, 20.0);
+  }
+
+  /**
+   * [main-thread] Run GTK for a moment, for a host that does not.
+   *
+   * A page is loaded, drawn and answered by GLib's main loop, which a GTK
+   * program runs and any other does not know of. In one of those the editor
+   * was a blank window that never did anything. The wrapper calls this from a
+   * timer the host gave it.
+   *
+   * Does nothing while somebody is running the loop: they do it better.
+   */
+  void pump() {
+    if (!webview_ || pumping_ || driven()) return;
+    pumping_ = true;
+    const std::weak_ptr<int> alive = alive_;
+    iterate(api(), 8.0);
+    if (!alive.expired()) pumping_ = false; // a page may have closed the plugin
   }
 
   bool ready() const { return ready_; }
@@ -542,19 +733,47 @@ public:
   const std::string& status() const { return status_; }
   void* handle() const { return plug_; }
 
+  /**
+   * How many device pixels the host says one of the page's is worth.
+   *
+   * The host makes the window that much bigger. A page not told so is laid out
+   * in all of it, with every control the size it is on an ordinary screen. May
+   * be called before create().
+   */
+  void setScale(double scale) {
+    if (!(scale > 0.0)) return;
+    scale_ = scale;
+    if (webview_) applyZoom();
+  }
+
   void setSize(uint32_t width, uint32_t height) {
     width_ = width;
     height_ = height;
+    if (!webview_) return;
+    askForSize();
+    fitWindow();
+  }
+
+  /** The X window of the plug, once it has one. 0 in a window of our own. */
+  unsigned long plugWindow() const {
     Api& a = api();
-    if (webview_ && a.gtk_widget_set_size_request)
-      a.gtk_widget_set_size_request(webview_, (int) width, (int) height);
+    if (!ownsPlug_ || !plug_ || !a.gdk_x11_window_get_xid || !a.gdk_x11_get_default_xdisplay)
+      return 0;
+    void* const window = a.gtk_widget_get_window(plug_);
+    return window ? a.gdk_x11_window_get_xid(window) : 0;
   }
 
   void setVisible(bool visible) {
+    holds_.setShown(visible, onMessage);
     Api& a = api();
     if (!plug_) return;
-    if (visible) a.gtk_widget_show_all(plug_);
-    else a.gtk_widget_hide(plug_);
+    if (visible) {
+      a.gtk_widget_show_all(plug_);
+      showWindow();
+    } else {
+      a.gtk_widget_hide(plug_);
+      flush();
+    }
   }
 
   void eval(const std::string& js) {
@@ -564,8 +783,132 @@ public:
   }
 
 private:
+  // A GtkPlug leaves two things to the window it is in: to show it, and to size
+  // it. That is XEmbed, which both formats ask of a host and few hosts do. In
+  // the others the page ran, answered, and was never on the screen. An embedder
+  // that does its part finds it done.
+
+  void showWindow() {
+    Api& a = api();
+    fitWindow();
+    const unsigned long window = plugWindow();
+    if (window && a.XMapWindow) a.XMapWindow(a.gdk_x11_get_default_xdisplay(), window);
+    flush();
+  }
+  /** In device pixels, as the host speaks. */
+  void fitWindow() {
+    Api& a = api();
+    const unsigned long window = plugWindow();
+    if (window && a.XResizeWindow && width_ > 0 && height_ > 0)
+      a.XResizeWindow(a.gdk_x11_get_default_xdisplay(), window, width_, height_);
+    flush();
+  }
+  /** GTK counts in units of its own scale, which on a dense screen is more than
+   *  a pixel, and has drawn the page that much bigger already. */
+  int gtkUnit() const {
+    const int scale = api().gtk_widget_get_scale_factor(webview_);
+    return scale > 1 ? scale : 1;
+  }
+  void applyZoom() {
+    if (ownsPlug_) api().webkit_web_view_set_zoom_level(webview_, scale_ / gtkUnit());
+  }
+  /** What an embedder that does its part will ask the plug. */
+  void askForSize() {
+    Api& a = api();
+    const int unit = gtkUnit();
+    a.gtk_widget_set_size_request(webview_, (int) width_ / unit, (int) height_ / unit);
+  }
+  /** A request is in our own buffer until it is sent, and it is the loop that
+   *  sends it. The host may look before that comes round. */
+  void flush() {
+    Api& a = api();
+    if (ownsPlug_ && a.XFlush && a.gdk_x11_get_default_xdisplay)
+      a.XFlush(a.gdk_x11_get_default_xdisplay());
+  }
+
+  static double nowMs() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+  }
+
+  /** Has the loop been round lately without our help? */
+  bool driven() const { return drivenAtMs_ > 0.0 && nowMs() - drivenAtMs_ < 100.0; }
+
+  /** Everything that is waiting, or as much of it as fits in `ms`. */
+  static void iterate(Api& a, double ms) {
+    const double until = nowMs() + ms;
+    while (a.g_main_context_iteration(nullptr, 0) && nowMs() < until) {}
+  }
+
+  /** Everything that would call this object back. */
+  void letGo() {
+    Api& a = api();
+    if (timer_) a.g_source_remove(timer_);
+    timer_ = 0;
+    if (manager_) {
+      if (messages_) a.g_signal_handler_disconnect(manager_, messages_);
+      a.g_object_unref(manager_);
+    }
+    manager_ = nullptr;
+    messages_ = 0;
+    ready_ = false;
+    if (!servedHost_.empty()) {
+      auto& pages = uidetail::servedPages();
+      const auto page = pages.find(servedHost_);
+      if (page != pages.end() && --page->second.editors <= 0) pages.erase(page);
+      servedHost_.clear();
+      pageUri_.clear();
+    }
+  }
+
+  void loadPage() {
+    Api& a = api();
+    if (!pageUri_.empty()) a.webkit_web_view_load_uri(webview_, pageUri_.c_str());
+    else a.webkit_web_view_load_html(webview_, html_.c_str(), nullptr);
+  }
+
+  /**
+   * The process that drew the page is gone: killed, out of memory, or crashed.
+   * What it leaves is a blank window, for good.
+   *
+   * So the page is loaded again, and says so as it did the first time. A page
+   * that is what kills it must not do so for ever.
+   */
+  static void onPageDied(GtkWidgetPtr widget, int /*reason*/, void* self) {
+    auto* host = static_cast<WebViewHost*>(self);
+    if (widget != host->webview_) return; // on its way out
+    host->holds_.letGo(host->onMessage);
+    if (widget != host->webview_) return;
+    // In a row, that is. Three in a month is a computer.
+    const double t = nowMs();
+    if (t - host->diedAtMs_ > 60000.0) host->deaths_ = 0;
+    host->diedAtMs_ = t;
+    if (++host->deaths_ <= 3) return host->loadPage();
+    api().webkit_web_view_load_html(
+        widget,
+        "<!doctype html><body style='background:#16181c;color:#c8ccd2;font:14px sans-serif;"
+        "padding:24px'>This interface keeps stopping. Close the window and open it again.",
+        nullptr);
+  }
+
+  /** GTK is destroying one of the two, and not because destroy() asked. */
+  static void onGone(GtkWidgetPtr widget, void* self) {
+    auto* host = static_cast<WebViewHost*>(self);
+    host->letGo();
+    if (widget == host->webview_) {
+      host->webview_ = nullptr;
+      host->viewGone_ = 0;
+      if (!host->ownsPlug_) host->plug_ = nullptr; // borrowed, and going too
+    }
+    if (widget == host->plug_) {
+      host->plug_ = nullptr;
+      host->plugGone_ = 0;
+    }
+  }
+
   static int onTimer(void* self) {
     auto* host = static_cast<WebViewHost*>(self);
+    if (!host->pumping_) host->drivenAtMs_ = nowMs();
     if (host->onTick) host->onTick();
     return 1; // G_SOURCE_CONTINUE
   }
@@ -592,6 +935,122 @@ private:
     return 1;
   }
 
+  /** An XKeyEvent, declared rather than included like the rest of X here. The
+   *  union pads it to the size of an XEvent, which is what is sent. */
+  union KeyEventX {
+    struct {
+      int type;
+      unsigned long serial;
+      int sendEvent;
+      void* display;
+      unsigned long window, root, subwindow, time;
+      int x, y, xRoot, yRoot;
+      unsigned state, keycode;
+      int sameScreen;
+    } key;
+    long pad[24];
+  };
+
+  /** To the host's window, or to the nearest one above it that listens for
+   *  keys: what the server does with a key nobody below asked for. */
+  void sendKey(bool down, unsigned keycode, unsigned state, unsigned long time) {
+    Api& a = api();
+    void* display = a.gdk_x11_get_default_xdisplay();
+    if (!display || !host_) return;
+    KeyEventX e{};
+    e.key.type = down ? 2 : 3; // KeyPress, KeyRelease
+    e.key.display = display;
+    e.key.window = host_;
+    e.key.root = a.XDefaultRootWindow(display);
+    e.key.time = time;
+    e.key.state = state & 0x1fff; // GDK's own bits are above X's thirteen
+    e.key.keycode = keycode;
+    e.key.sameScreen = 1;
+    // The host's window can have gone since: not a reason to end the host.
+    const bool trapped = a.gdk_error_trap_push && a.gdk_error_trap_pop_ignored;
+    if (trapped) a.gdk_error_trap_push();
+    a.XSendEvent(display, host_, 1, down ? 1L : 2L, &e); // KeyPressMask, KeyReleaseMask
+    if (a.XFlush) a.XFlush(display);
+    if (trapped) a.gdk_error_trap_pop_ignored();
+  }
+
+  /** What a drag over the page carries, in one of its types. WebKit asks for
+   *  them as the drag comes in, so the paths are here before the drop is; each
+   *  can be asked for once. */
+  static void onDragData(GtkWidgetPtr, void* /*context*/, int, int, void* data, unsigned, unsigned, void* self) {
+    Api& a = api();
+    char** uris = a.gtk_selection_data_get_uris(data);
+    if (!uris) return; // another of its types
+    std::vector<std::string> files;
+    for (char** u = uris; *u; ++u) {
+      char* path = a.g_filename_from_uri(*u, nullptr, nullptr);
+      files.push_back(path ? path : "");
+      if (path) a.g_free(path);
+    }
+    a.g_strfreev(uris);
+    // How many, before the page hears of the drop: 2.52 does not show it the
+    // files. None for links, which are a list of addresses too.
+    size_t there = 0;
+    for (const std::string& f : files) there += !f.empty();
+    auto* host = static_cast<WebViewHost*>(self);
+    host->dropped_ = std::move(files);
+    host->eval("window.sonore&&sonore.__dropped&&sonore.__dropped(" +
+               std::to_string(there ? host->dropped_.size() : 0) + ");");
+  }
+
+  /** Ctrl+Z in a text field, and with Shift the other way: WebKitGTK has the
+   *  commands and leaves the keys to the program around it. */
+  int undoTyping(void* event) {
+    Api& a = api();
+    unsigned key = 0, state = 0;
+    if (!a.gdk_event_get_keyval || !a.webkit_web_view_execute_editing_command ||
+        !a.gdk_event_get_keyval(event, &key) || (key != 'z' && key != 'Z'))
+      return 0;
+    a.gdk_event_get_state(event, &state);
+    constexpr unsigned kShift = 1u, kControl = 4u, kAlt = 8u;
+    if ((state & (kControl | kAlt)) != kControl) return 0;
+    a.webkit_web_view_execute_editing_command(webview_, (state & kShift) ? "Redo" : "Undo");
+    return 1;
+  }
+
+  /** A key the page had and did not use. */
+  static int onKeyUnused(GtkWidgetPtr, void* event, void* self) {
+    auto* host = static_cast<WebViewHost*>(self);
+    Api& a = api();
+    if (host->captureKeys) return host->undoTyping(event);
+    // A host that embeds by the protocol (GtkSocket) saw the key before it
+    // gave it to us, and would only give it to us again. The focus it gives by
+    // that protocol is what tells it from the rest; gtk_plug_get_embedded()
+    // says yes to any window at all.
+    if (a.gtk_window_has_toplevel_focus && a.gtk_window_has_toplevel_focus(host->plug_)) return 0;
+    unsigned short code = 0;
+    unsigned state = 0;
+    if (!a.gdk_event_get_keycode(event, &code) || !code || code > 255) return 0;
+    a.gdk_event_get_state(event, &state);
+    const unsigned time = a.gdk_event_get_time(event);
+    // The same press back from a host that passes keys down by its own means.
+    if (code == host->sentCode_ && time == host->sentTime_ && time != 0) return 1;
+    host->sentCode_ = code;
+    host->sentTime_ = time;
+    host->keysDown_[code] = true;
+    host->sendKey(true, code, state, time);
+    return 1;
+  }
+
+  /** The host hears of the release of exactly what it heard pressed, whatever
+   *  the page makes of it: a key it thinks is held is worse than none. */
+  static int onKeyUp(GtkWidgetPtr, void* event, void* self) {
+    auto* host = static_cast<WebViewHost*>(self);
+    Api& a = api();
+    unsigned short code = 0;
+    unsigned state = 0;
+    if (!a.gdk_event_get_keycode(event, &code) || code > 255 || !host->keysDown_[code]) return 0;
+    host->keysDown_[code] = false;
+    a.gdk_event_get_state(event, &state);
+    host->sendKey(false, code, state, a.gdk_event_get_time(event));
+    return 0;
+  }
+
   static void onScriptMessage(GObjectPtr /*manager*/, void* result, void* self) {
     auto* host = static_cast<WebViewHost*>(self);
     Api& a = api();
@@ -601,9 +1060,15 @@ private:
     if (!value) return;
     char* text = a.jsc_value_to_string(value);
     if (!text) return;
-    const BridgeMessage msg = parseBridgeMessage(std::string(text));
-    if (msg.kind != BridgeMessage::Kind::None) host->onMessage(msg);
+    BridgeMessage msg = parseBridgeMessage(std::string(text));
     if (a.g_free) a.g_free(text);
+    if (msg.kind == BridgeMessage::Kind::Dropped) {
+      std::string path;
+      auto& files = host->dropped_;
+      if (msg.index >= 0 && (size_t) msg.index < files.size()) path.swap(files[(size_t) msg.index]);
+      if (!takeDropped(msg, std::move(path))) return;
+    }
+    host->holds_.deliver(host->onMessage, msg);
   }
 
   void report() const {
@@ -612,12 +1077,26 @@ private:
 
   GtkWidgetPtr plug_ = nullptr;
   GtkWidgetPtr webview_ = nullptr;
+  GObjectPtr manager_ = nullptr;
+  std::vector<std::string> dropped_; // the last drag's paths, as the page numbers them
+  unsigned long host_ = 0;     // the window the host gave us
+  bool keysDown_[256] = {};    // the keys the host has been told are down
+  unsigned sentCode_ = 0, sentTime_ = 0; // the last press it was told of
   bool ownsPlug_ = true;
+  unsigned long messages_ = 0, viewGone_ = 0, plugGone_ = 0;
+  unsigned timer_ = 0;
+  double drivenAtMs_ = 0.0, diedAtMs_ = 0.0;
+  double scale_ = 1.0;
+  int deaths_ = 0;
+  /** What the page holds, let go of when it goes. */
+  bridgedetail::PageHolds holds_;
+  std::string html_;
+  bool pumping_ = false;
+  std::shared_ptr<int> alive_ = std::make_shared<int>(0);
   /** The plugin's id, the folder, and where its page is served (empty when
    *  it is loaded as a string). */
   std::string id_, servedHost_, pageUri_;
   const UiAssets* assets_ = nullptr;
-  unsigned timer_ = 0;
   uint32_t width_ = 700, height_ = 420;
   bool ready_ = false;
   std::string status_;

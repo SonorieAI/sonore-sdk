@@ -76,17 +76,17 @@ inline std::string menuDisplayName(const std::string& name) {
   return out;
 }
 
-/** The letter Alt opens this menu with, lowercased: the one after an '&', or
- *  the first letter or digit. */
+/** The letter Alt opens this menu with, lowercased: the one after an '&' (but
+ *  not after "&&", which is one that is shown), or the first letter or digit. */
 inline uint32_t menuMnemonic(const std::string& name) {
   for (size_t i = 0; i + 1 < name.size(); ++i)
-    if (name[i] == '&' && name[i + 1] != '&') {
-      const unsigned char c = (unsigned char) name[i + 1];
-      return (c >= 'A' && c <= 'Z') ? (uint32_t) (c - 'A' + 'a') : (uint32_t) c;
+    if (name[i] == '&') {
+      if (name[i + 1] != '&') return menuLetterAt(name, i + 1);
+      ++i;
     }
-  for (unsigned char c : name) {
-    if (c >= 'A' && c <= 'Z') return (uint32_t) (c - 'A' + 'a');
-    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return (uint32_t) c;
+  for (size_t i = 0; i < name.size();) {
+    const uint32_t c = menuLetterLower(Font::nextCodepoint(name, i));
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 0xC0 && !Font::isInvisible(c))) return c;
   }
   return 0;
 }
@@ -206,6 +206,9 @@ public:
   void setModel(MenuBarModel* model) {
     if (model == model_) return;
     closeMenu();
+    // Before it is let go of: it heard that the bar went active.
+    leaveKeyboardMode();
+    setActive(false);
     if (model_) model_->removeMenuListener(this);
     model_ = model;
     if (model_) model_->addMenuListener(this);
@@ -423,6 +426,7 @@ private:
   void menuModelGone() override {
     model_ = nullptr;
     closeMenu();
+    leaveKeyboardMode(); // or the keyboard stays with a bar that shows nothing
     names_.clear();
     open_ = highlight_ = -1;
     active_ = false;
@@ -443,7 +447,7 @@ private:
   }
 
   int indexForMnemonic(uint32_t c) const {
-    const uint32_t wanted = (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+    const uint32_t wanted = detail::menuLetterLower(c);
     for (int i = 0; i < (int) names_.size(); ++i)
       if (detail::menuMnemonic(names_[(size_t) i]) == wanted) return i;
     return -1;
@@ -501,7 +505,15 @@ private:
 
   bool pressOutside(Point rootPos) {
     const int index = itemAt(rootToLocal(rootPos));
-    if (index < 0 || index == open_) return false; // closes the menu
+    if (index < 0 || index == open_) {
+      if (!keyboardActive_) return false; // closes the menu
+      // And the visit, if it was opened from the keyboard: closed only, the
+      // bar went on swallowing whatever was typed next.
+      closeMenu();
+      leaveKeyboardMode();
+      setActive(false);
+      return true;
+    }
     showMenu(index, false);
     return true;
   }
@@ -573,6 +585,7 @@ public:
   /** Rebuild the rows from the model: names AND items, since every item is
    *  on screen at once. */
   void refresh() {
+    const Row held = pressed_ >= 0 && pressed_ < (int) rows_.size() ? rows_[(size_t) pressed_] : Row();
     rows_.clear();
     if (model_) {
       const std::vector<std::string> names = model_->getMenuBarNames();
@@ -598,6 +611,10 @@ public:
     }
     if (selected_ >= (int) rows_.size() || (selected_ >= 0 && !isChoosable(selected_)))
       selected_ = -1;
+    // What was pressed may be something else now, and the release chooses it.
+    if (pressed_ >= 0 && (pressed_ >= (int) rows_.size() || !isChoosable(pressed_) ||
+                          rows_[(size_t) pressed_].id != held.id || rows_[(size_t) pressed_].text != held.text))
+      pressed_ = -1;
     updateScrollBar();
     repaint();
   }
@@ -731,8 +748,10 @@ public:
 
   bool mouseWheel(const MouseEvent&, float delta) override {
     if (delta == 0.0f || contentHeight() <= localBounds().h) return false;
+    const float before = scroll_;
     scroll_ -= delta * ScrollBar::kWheelStep;
     clampScroll();
+    if (scroll_ == before) return false; // at the end: the page's turn
     scrollBar_.setPosition(scroll_, false);
     repaint();
     return true;

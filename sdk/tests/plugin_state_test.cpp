@@ -15,6 +15,7 @@
 #include <sonore/host.h>
 #include <sonore/plugin_cache.h>
 #include <sonore/plugin_host_type.h>
+#include <sonore/user_settings.h>
 #include <sonore/value_tree_state.h>
 
 #include <atomic>
@@ -23,6 +24,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -149,6 +152,9 @@ static void testValueTreeState() {
   check(apvts.tableMismatch(swapped, kCount) != nullptr, "a table in another order is refused");
 
   PluginDescriptor desc;
+  desc.id = "com.sonorie.test.state";
+  desc.name = "State";
+  desc.vendor = "Sonorie";
   desc.params = t;
   desc.numParams = apvts.numParameters();
   check(descriptorProblem(desc) == nullptr, "a PluginDescriptor pointing at the table is valid");
@@ -618,6 +624,308 @@ static void testValueTreeState() {
   }
 }
 
+/** A sequencer's steps, a drawn curve: more values than any knob panel. */
+void testStateBagLarge() {
+  std::printf("a bag of very many values\n");
+  const int n = 100000;
+  const auto keyOf = [](int i) { return "step/" + std::to_string(i); };
+  const auto start = std::chrono::steady_clock::now();
+  StateBag bag;
+  for (int i = 0; i < n; ++i) bag.setInt(keyOf(i).c_str(), i);
+  for (int i = 0; i < n; i += 7) bag.setInt(keyOf(i).c_str(), -i); // in place
+  std::vector<uint8_t> blob;
+  bag.serialise(blob);
+  StateBag back;
+  check(back.deserialise(blob.data(), blob.size()), "100000 values that were saved are opened again");
+  bool same = back.size() == (size_t) n && bag.size() == (size_t) n;
+  for (int i = 0; same && i < n; ++i)
+    same = back.getInt(keyOf(i).c_str(), -1) == (i % 7 ? i : -i) && back.keyAt((size_t) i) == keyOf(i);
+  check(same && !back.has("step/100000") && !back.has(""), "...each under its key, in the order first written");
+  const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  check(took < 5.0, "...in no time to speak of");
+
+  StateBag copy = back;
+  copy.setInt("step/3", 33);
+  copy.setInt("another", 1);
+  check(copy.getInt("step/3") == 33 && copy.getInt("another") == 1 && back.getInt("step/3") == 3 &&
+            !back.has("another"),
+        "a copy is a bag of its own");
+  StateBag moved = std::move(copy);
+  check(moved.getInt("step/99999") == 99999 && moved.getInt("another") == 1, "...and so is one moved to");
+  back.clear();
+  back.setInt("step/5", 1);
+  check(back.size() == 1 && back.getInt("step/5") == 1 && !back.has("step/6"), "a cleared bag has nothing from before");
+
+  // Every size around where the bag starts to keep an index.
+  bool every = true;
+  for (int count = 0; count < 300; ++count) {
+    StateBag b;
+    for (int i = 0; i < count; ++i) b.setInt(keyOf(i).c_str(), i);
+    for (int i = 0; i < count; ++i) every = every && b.getInt(keyOf(i).c_str(), -1) == i;
+    every = every && !b.has(keyOf(count).c_str()) && b.size() == (size_t) count;
+  }
+  check(every, "a bag of any size from 0 to 299 finds each key, and no other");
+
+  // A blob made by hand may have a key twice: the first counts, few or many.
+  bool first = true;
+  for (int count : {3, 200}) {
+    std::vector<uint8_t> twice;
+    const auto u32 = [&](uint32_t v) { for (int k = 0; k < 4; ++k) twice.push_back((uint8_t) (v >> (8 * k))); };
+    u32((uint32_t) count);
+    for (int i = 0; i < count; ++i) {
+      const std::string key = i == count - 1 ? keyOf(0) : keyOf(i);
+      const std::string value = std::to_string(i);
+      u32((uint32_t) key.size());
+      twice.insert(twice.end(), key.begin(), key.end());
+      u32((uint32_t) value.size());
+      twice.insert(twice.end(), value.begin(), value.end());
+    }
+    StateBag b;
+    first = first && b.deserialise(twice.data(), twice.size()) && b.size() == (size_t) count &&
+            b.getInt(keyOf(0).c_str(), -1) == 0;
+  }
+  check(first, "of two values under one key in a blob, the first is read");
+
+  // Which entries are files.
+  StateBag plain, files;
+  plain.setString("a", "1");
+  plain.setString("path", "/x.wav");
+  plain.setString("b", "2");
+  files.setString("a", "1");
+  files.setFile("path", "/x.wav");
+  files.setString("b", "2");
+  std::vector<uint8_t> plainBytes, fileBytes, unmarked;
+  plain.serialise(plainBytes);
+  files.serialise(fileBytes);
+  files.serialise(unmarked, false);
+  StateBag opened;
+  check(opened.deserialise(fileBytes.data(), fileBytes.size()) && opened.size() == 3 && !opened.isFile(0) &&
+            opened.isFile(1) && !opened.isFile(2) && opened.getString("path") == "/x.wav" && !opened.has("@files"),
+        "a file is still marked as one when the bag is read back");
+  check(unmarked == plainBytes && fileBytes.size() > plainBytes.size(),
+        "a bag with no file is written as it always was");
+  StateBag carried;
+  carried.copyEntry("path", opened);
+  carried.copyEntry("a", opened);
+  carried.copyEntry("none", opened);
+  check(carried.size() == 2 && carried.isFile(0) && !carried.isFile(1), "an entry copied takes its mark along");
+  opened.setString("path", "words");
+  check(!opened.isFile(1), "...and loses it when it is set to something else");
+  bool kept4 = true;
+  for (const std::vector<uint8_t>& marks : {std::vector<uint8_t>{1, 0, 0}, std::vector<uint8_t>{9, 0, 0, 0},
+                                            std::vector<uint8_t>{1, 0, 0, 0, 1, 0, 0, 0}, std::vector<uint8_t>{}}) {
+    StateBag own = plain;
+    own.setBytes("@files", marks.data(), marks.size());
+    std::vector<uint8_t> bytes;
+    own.serialise(bytes);
+    StateBag read;
+    kept4 = kept4 && read.deserialise(bytes.data(), bytes.size()) && read.size() == 4 && !read.isFile(1);
+  }
+  check(kept4, "marks that make no sense are an entry like any other");
+
+  // A count with nothing behind it is refused before anything is made for it.
+  const uint8_t liar[] = {0xff, 0xff, 0xff, 0x7f, 1, 0, 0, 0, 'a', 0, 0, 0, 0};
+  StateBag kept;
+  kept.setInt("a", 7);
+  check(!kept.deserialise(liar, sizeof(liar)) && kept.getInt("a") == 7,
+        "a count the bytes cannot hold is refused, and the bag is as it was");
+}
+
+/** A compressor's gain reduction, in a processor shaped as a ported one is. */
+struct MeteredDsp {
+  static AudioProcessorValueTreeState::ParameterLayout layout() {
+    auto made = makeLayout();
+    made.add(std::make_unique<AudioParameterFloat>(
+        "gr", "Reduction", NormalisableRange<float>(0.0f, 24.0f), 0.0f,
+        RangedAudioParameter::Attributes().withLabel("dB").withReadOnly(true)));
+    return made;
+  }
+  enum { kReduction = kCount, kAll };
+  UndoHistory history;
+  AudioProcessorValueTreeState apvts{&history, "PARAMETERS", layout()};
+  void process(const float* p, float reduction) {
+    apvts.updateFromHost(p, kAll);
+    apvts.reportValue(kReduction, reduction);
+  }
+  float readout(int i) const { return apvts.parameterAt(i)->rawValue().load(); }
+};
+
+static void testMeters() {
+  std::printf("\n-- a meter, and the edges --\n");
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  MeteredDsp dsp;
+  AudioProcessorValueTreeState& apvts = dsp.apvts;
+  Recorder heard;
+  apvts.addParameterListener("gr", &heard);
+  // As a wrapper hands them over: the meter's place holds its default.
+  float p[MeteredDsp::kAll] = {-6.0f, 8.0f, 0.0f, 1.0f, 1000.0f, 0.25f, 0.0f};
+  dsp.process(p, 6.5f);
+  check(dsp.readout(MeteredDsp::kReduction) == 6.5f, "the DSP reports its reduction, and readout() has it");
+  apvts.dispatchPendingChanges();
+  check(heard.heard.size() == 1 && heard.heard[0].second == 6.5f, "a listener hears it on the next tick");
+  apvts.updateFromHost(p, MeteredDsp::kAll);
+  check(dsp.readout(MeteredDsp::kReduction) == 6.5f, "the host's next block does not write over it");
+  apvts.dispatchPendingChanges();
+  check(heard.heard.size() == 1, "nor do listeners hear it fall and rise again");
+  float hostSays = 2.0f; // what the host was last told: a block or more behind
+  AudioProcessorValueTreeState::HostLink link;
+  link.getParameter = [&](int i) { return i == MeteredDsp::kReduction ? hostSays : p[i]; };
+  link.setParameter = [&](int i, float v) { p[i] = v; };
+  apvts.connectToHost(link);
+  apvts.syncFromHost();
+  check(dsp.readout(MeteredDsp::kReduction) == 6.5f, "nor does a tick put back what the host was last told");
+  {
+    // An editor with parameters of its own, which nothing reports to.
+    AudioProcessorValueTreeState editor(nullptr, "PARAMETERS", MeteredDsp::layout());
+    editor.connectToHost(link);
+    editor.syncFromHost();
+    check(editor.parameterAt(MeteredDsp::kReduction)->rawValue().load() == 2.0f,
+          "one that only watches the host shows what the host shows");
+  }
+  apvts.reportValue(MeteredDsp::kReduction, 99.0f);
+  check(dsp.readout(MeteredDsp::kReduction) == 24.0f, "a reading stays in its range");
+  apvts.reportValue(MeteredDsp::kReduction, nan);
+  apvts.reportValue(kGain, 3.0f);
+  apvts.reportValue(-1, 1.0f);
+  apvts.reportValue(MeteredDsp::kAll, 1.0f);
+  check(dsp.readout(MeteredDsp::kReduction) == 24.0f && dsp.readout(kGain) == -6.0f,
+        "a NaN is not one, and a knob is not the DSP's to report");
+  apvts.setParameterValue(MeteredDsp::kReduction, 1.0f);
+  check(dsp.readout(MeteredDsp::kReduction) == 24.0f, "nobody can turn it");
+  StateBag session = apvts.copyState();
+  check(!session.has("param.gr") && session.has("param.gain"), "it is not in a session");
+  session.setDouble("param.gr", 3.0);
+  apvts.replaceState(session);
+  check(dsp.readout(MeteredDsp::kReduction) == 24.0f, "and one that says it is does not move it");
+
+  // ── No number at all ──
+  apvts.setParameterValue(kGain, -12.0f);
+  apvts.setParameterValue(kGain, nan);
+  check(dsp.readout(kGain) == -12.0f, "an edit to NaN leaves a knob where it is, not at its minimum");
+  StateBag broken = apvts.copyState();
+  broken.setString("param.gain", "nan");
+  apvts.replaceState(broken);
+  check(dsp.readout(kGain) == 0.0f, "a session holding one gives the default, not the minimum");
+  {
+    AudioParameterFloat typed("t", "Typed", NormalisableRange<float>(0.0f, 10.0f), 4.0f,
+                              RangedAudioParameter::Attributes().withValueFromStringFunction(
+                                  [nan](const std::string&) { return nan; }));
+    check(std::fabs(typed.getValueForText("what?") - 0.4f) < 1e-6f, "nor does text read as one move it");
+  }
+
+  // ── Positions ──
+  bool counted = true;
+  for (int steps = 1; steps <= 2000; ++steps)
+    for (float interval : {0.1f, 0.01f, 0.05f, 0.3f, 0.7f}) {
+      AudioParameterFloat f("f", "F", NormalisableRange<float>(0.0f, interval * (float) steps, interval), 0.0f);
+      counted = counted && f.getNumSteps() == steps + 1;
+    }
+  check(counted, "every position of an interval is counted, whatever floats make of the division");
+  check(AudioParameterFloat("f", "F", NormalisableRange<float>(0.0f, 1.0e9f, 1.0e-6f), 0.0f).getNumSteps() == 0x7fffffff,
+        "and more of them than an int holds is as good as continuous");
+
+  // ── A session that arrives in the middle of a drag ──
+  {
+    UndoHistory history;
+    AudioProcessorValueTreeState tree(&history, "PARAMETERS", makeLayout());
+    tree.setParameterValue(kGain, -40.0f); // the session before
+    AudioProcessorValueTreeState other(nullptr, "PARAMETERS", makeLayout());
+    other.setParameterValue(kGain, -10.0f);
+    tree.beginGesture(kGain);
+    tree.setParameterValue(kGain, -30.0f);
+    tree.replaceState(other.copyState());
+    tree.setParameterValue(kGain, -5.0f);
+    tree.endGesture(kGain);
+    tree.undo();
+    const float back = tree.getRawParameterValue("gain")->load();
+    char line[160];
+    std::snprintf(line, sizeof(line), "undoing the drag goes back to the session that arrived (%g dB), not the one before",
+                  (double) back);
+    check(std::fabs(back + 10.0f) < 1e-4f && !tree.canUndo(), line);
+  }
+}
+
+// ── What the host knows of a control in a plugin's own editor ───────────────
+//
+// The generated editor asked for the host's menu itself, and a plugin's own
+// knobs, bound by the attachments, had none: no MIDI learn, no automation. Nor
+// did a mark reach them, and nothing could say which parameter a control shows.
+
+static void testHostsControls() {
+  std::printf("\n-- the host's menu and marks, in a plugin's own editor --\n");
+  float values[kCount] = {0.0f, 8.0f, 0.0f, 1.0f, 1000.0f, 0.5f};
+  std::string asked;
+  ParamIndication marks[kCount];
+  gfx::EditorHost host;
+  host.getParameter = [&](int i) { return values[i]; };
+  host.setParameter = [&](int i, float v) { values[i] = v; };
+  host.showContextMenu = [&](int i, int x, int y) {
+    asked += std::to_string(i) + "@" + std::to_string(x) + "," + std::to_string(y) + " ";
+  };
+  host.indication = [&](int i) { return i >= 0 && i < kCount ? &marks[i] : nullptr; };
+
+  AudioProcessorValueTreeState state(nullptr, "PARAMETERS", makeLayout());
+  state.connectToHost(gfx::hostLinkFrom(host));
+  state.syncFromHost();
+  gfx::Component editor;
+  gfx::Slider slider(gfx::Slider::Style::LinearHorizontal);
+  gfx::Button button("x");
+  gfx::ComboBox combo;
+  gfx::Label inside; // which the mouse meets first
+  editor.setBounds({0, 0, 300, 100});
+  slider.setBounds({0, 0, 100, 40});
+  button.setBounds({100, 0, 100, 40});
+  combo.setBounds({200, 0, 100, 40});
+  inside.setBounds({10, 10, 20, 20});
+  inside.setInterceptsMouse(true);
+  editor.addChild(&slider);
+  editor.addChild(&button);
+  editor.addChild(&combo);
+  slider.addChild(&inside);
+  gfx::MouseRouter router(editor);
+  const auto rightClick = [&](float x) {
+    router.mouseDown({x, 30.0f}, 1, false, false, false, /*rightButton=*/true);
+    router.mouseUp({x, 30.0f});
+  };
+  {
+    AudioProcessorValueTreeState::SliderAttachment sa(state, "gain", slider);
+    AudioProcessorValueTreeState::ButtonAttachment ba(state, "bypass", button);
+    AudioProcessorValueTreeState::ComboBoxAttachment ca(state, "mode", combo);
+    for (const float x : {50.0f, 150.0f, 250.0f}) rightClick(x);
+    check(asked == "0@50,30 2@150,30 3@250,30 ",
+          "a right click on each asks the host for that parameter's menu, where it was");
+    check(editor.parameterIndexAt({50, 30}) == kGain && editor.parameterIndexAt({150, 30}) == kBypass &&
+              editor.parameterIndexAt({250, 30}) == kMode && editor.parameterIndexAt({15, 15}) == kGain &&
+              editor.parameterIndexAt({50, 80}) == -1 && editor.parameterIndexAt({-1, 0}) == -1,
+          "and each says which parameter it shows, whatever is drawn on it");
+
+    check(slider.mark().a == 0 && combo.mark().a == 0, "nothing is marked to begin with");
+    marks[kGain].mapped = true;
+    marks[kGain].mappingColour = 0xFF112233u;
+    marks[kMode].automation = ParamIndication::Automation::Recording;
+    state.syncFromHost();
+    check(slider.mark() == gfx::Colour::fromARGB(0xFF112233u) && combo.mark().a != 0 && button.mark().a == 0,
+          "the host's marks show on the next tick, on their own controls");
+    marks[kMode] = ParamIndication();
+    state.syncFromHost();
+    check(combo.mark().a == 0 && slider.mark().a != 0, "and go when it takes them back");
+
+    asked.clear();
+    slider.onContextMenu = [&](const gfx::MouseEvent&) { asked += "own "; };
+    rightClick(50);
+    check(asked == "own ", "a menu of the plugin's own comes before the host's");
+    slider.onContextMenu = nullptr;
+  }
+  asked.clear();
+  rightClick(50);
+  check(asked.empty() && slider.mark().a == 0 && editor.parameterIndexAt({50, 30}) == -1,
+        "a control whose attachment is gone says nothing of a parameter");
+  editor.removeChild(&slider);
+  editor.removeChild(&button);
+  editor.removeChild(&combo);
+  slider.removeChild(&inside);
+}
+
 // ── PluginHostType ──────────────────────────────────────────────────────────
 
 static void testHostType() {
@@ -700,6 +1008,8 @@ static void testHostType() {
   check(cubase.isCubase() && cubase.isSteinberg() && cubase.isCubase7orLater() &&
             cubase.getMajorVersion() == 13 && std::strcmp(cubase.getHostDescription(), "Cubase") == 0,
         "Cubase 13: the checks, the version from its name, the description");
+  check(H::fromProcess("C:\\nowhere\\FL Studio\\FL64.exe").getMajorVersion() == 0,
+        "FL64.exe is not version 64 of anything");
   const H bridge = H::fromProcess("C:\\nowhere\\Steinberg\\Cubase 5\\VSTBridgeApp.exe");
   check(bridge.isCubaseBridged(), "Cubase's VSTBridgeApp is Cubase, bridged");
   const H wavelab = H::fromProcess("C:\\nowhere\\WaveLab 6\\WaveLab6.exe");
@@ -763,6 +1073,17 @@ static void testHostType() {
       check(false, msg);
     }
   check(formatWrong == 0, "VST3, CLAP (file and bundle), AU, AUv3, LV2, standalone and none, from the module path");
+
+  // Pro Tools' own: a bundle whose Windows binary carries the extension too.
+  const char* const aax[] = {
+      "C:\\Program Files\\Common Files\\Avid\\Audio\\Plug-Ins\\Gain.aaxplugin\\Contents\\x64\\Gain.aaxplugin",
+      "/Library/Application Support/Avid/Audio/Plug-Ins/Gain.aaxplugin/Contents/MacOS/Gain",
+  };
+  for (const char* module : aax) {
+    const char* name = H::getPluginFormatName(H::pluginFormatFromModulePath(module, "/x"));
+    std::snprintf(msg, sizeof(msg), "%s is an AAX plugin (%s)", module, name);
+    check(std::string(name) == "AAX", msg);
+  }
 
   // This process: an executable that is no host anybody named.
   const H self;
@@ -835,6 +1156,8 @@ static void testLadspa(const std::string& library) {
     check(gain->hasAudioInput() && !gain->acceptsMidi() && !gain->hasEditor() && !gain->hasBypass() &&
               gain->numPresets() == 0,
           "audio in, and none of what LADSPA does not have");
+    check(!gain->prepare(1.0e20, 256, 2) && !gain->prepare(HUGE_VAL, 256, 2),
+          "a rate past LADSPA's unsigned long is refused, not cast");
     check(gain->prepare(48000.0, 256, 2), "prepare instantiates and activates");
     gain->setParameterValue(0, -6.0);
     std::vector<float> l(256), r(256);
@@ -890,6 +1213,32 @@ static void testLadspa(const std::string& library) {
     check(approx(corner.maxValue, 0.25 * 44100.0, 0.01) && approx(corner.minValue, 0.0001 * 44100.0, 1e-3) &&
               corner.defaultValue > corner.minValue && corner.defaultValue < corner.maxValue / 10.0,
           msg);
+    // A session saved at 96 kHz, restored before anybody has named a rate, and
+    // a default that follows the rate while nobody has set the control.
+    {
+      const double fresh = st->parameterValue(1), at44 = corner.defaultValue;
+      std::unique_ptr<HostedPlugin> high = loadPlugin(found[1]);
+      high->prepare(96000.0, 128, 2);
+      const double followed = high->parameterValue(1);
+      const bool same = approx(followed, high->parameter(1).defaultValue, 1e-3);
+      high->setParameterValue(1, 23000.0);
+      std::vector<uint8_t> session;
+      high->saveState(session);
+      std::unique_ptr<HostedPlugin> reopened = loadPlugin(found[1]);
+      const bool read = reopened->loadState(session.data(), session.size());
+      reopened->prepare(96000.0, 128, 2);
+      const double kept = reopened->parameterValue(1);
+      reopened->prepare(44100.0, 128, 2);
+      const double held = reopened->parameterValue(1);
+      reopened->prepare(96000.0, 128, 2);
+      std::snprintf(msg, sizeof(msg), "a corner nobody set follows its default (%.2f, %.2f at 96 kHz); one saved "
+                    "at 23000 there is that again (%.0f, %.0f at 44.1 kHz, then %.0f)", fresh, followed, kept, held,
+                    reopened->parameterValue(1));
+      check(approx(fresh, at44, 1e-3) && same && followed > fresh && read && kept == 23000.0 &&
+                approx(held, 11025.0, 0.01) && reopened->parameterValue(1) == 23000.0 &&
+                reopened->takeParameterInfoChanged() && !reopened->takeParameterInfoChanged(),
+            msg);
+    }
     check(st->parameter(0).stepped && st->parameterValue(0) == 5.0 && st->parameterText(0, 5.0) == "5",
           "an integer control: stepped, MIDDLE of 1..8 rounded, printed whole");
     std::vector<float> l(128, 0.3f), r(128, -0.7f);
@@ -983,6 +1332,42 @@ static void testPluginList(const std::string& library) {
   }
 
 #if defined(_WIN32)
+  // The cache held shut for a moment, by a scanner or a backup, with the
+  // system timer at the millisecond a DAW sets it to.
+  {
+    using Period = UINT(WINAPI*)(UINT);
+    const HMODULE winmm = LoadLibraryW(L"winmm.dll");
+    const Period begin = winmm ? (Period) (void*) GetProcAddress(winmm, "timeBeginPeriod") : nullptr;
+    const Period end = winmm ? (Period) (void*) GetProcAddress(winmm, "timeEndPeriod") : nullptr;
+    if (begin) begin(1);
+    const std::string shut = (fs::path(sonoretest::tempDir()) / "held.cache").string(); // its own: it is written to
+    fs::copy_file(cachePath, shut, fs::copy_options::overwrite_existing, ec);
+    const auto during = [](const std::string& file, const std::function<bool()>& what) {
+      const HANDLE held = CreateFileW(fs::path(file).wstring().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+      std::thread scanner([held] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        CloseHandle(held);
+      });
+      const bool ok = what();
+      scanner.join();
+      return held != INVALID_HANDLE_VALUE && ok;
+    };
+    PluginCache started;
+    check(during(shut, [&] { return started.load(shut.c_str()); }) && started.isBlacklisted(crasher) &&
+              started.plugins().size() == 2,
+          "a cache held shut for a moment is waited for: its plugins and its blacklist are not lost");
+    started.blacklistPath("C:/plugins/other.dll"); // something to write
+    check(during(shut, [&] { return started.save(shut.c_str()); }), "and so is one to be written");
+    const std::string settings = (fs::path(sonoretest::tempDir()) / "held.settings").string();
+    const std::vector<uint8_t> one{1, 2, 3}, two{4, 5};
+    const bool first = sonore::detail::writeFileAtomically(settings, one);
+    check(first && during(settings, [&] { return sonore::detail::writeFileAtomically(settings, two); }),
+          "and settings, as long in a DAW as anywhere");
+    if (end) end(1);
+    if (winmm) FreeLibrary(winmm);
+  }
+
   // The junk library again, with the process allowing Windows' hard-error
   // boxes, as a process started by ctest (or a DAW) may. LoadLibrary raised
   // "Bad Image" -- modal, invisible from a service or a test runner -- and
@@ -992,9 +1377,9 @@ static void testPluginList(const std::string& library) {
     const UINT previous = SetErrorMode(0);
     std::atomic<int> state{0}; // 0 running, 1 returned null, 2 returned a handle
     std::thread loader([&] {
-      host::LibHandle h = host::openLib(junk.c_str());
+      host::detail::LibHandle h = host::detail::openLib(junk.c_str());
       state = h ? 2 : 1;
-      if (h) host::closeLib(h);
+      if (h) host::detail::closeLib(h);
     });
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (state == 0 && std::chrono::steady_clock::now() < until)
@@ -1110,6 +1495,45 @@ static void testPluginList(const std::string& library) {
     check(buttonInk > 0, "the Scan and Remove buttons are drawn below the table");
   }
 
+  // ── The selection is a plugin, not a row number ──
+  {
+    auto chosen = [&]() {
+      const PluginDescription* d = list.pluginForRow(list.table().selectedRow());
+      return d ? d->name : std::string("none");
+    };
+    list.table().setSelectedRow(3);
+    const std::string before = chosen();
+    list.sortBy(gfx::PluginListComponent::kNameColumn, true);
+    const std::string byName = chosen();
+    const int moved = list.table().selectedRow();
+    list.sortBy(gfx::PluginListComponent::kManufacturerColumn, false);
+    std::snprintf(msg, sizeof(msg), "%s stays selected when a header is clicked (%s, row %d, then %s)", before.c_str(),
+                  byName.c_str(), moved, chosen().c_str());
+    check(before != "none" && byName == before && chosen() == before && moved != 3, msg);
+    PluginDescription added = mid;
+    added.name = "Aaa First";
+    added.vendor = "Zzz";
+    added.path = (dir / "added.lv2").string();
+    added.id = "added";
+    reread.remember(added.path, {added});
+    list.refresh();
+    const std::string withOneMore = chosen();
+    reread.removePlugin(added.path, added.id);
+    // Painted before anybody says refresh().
+    check(list.cellText(list.numRows() - 1, 0) == "crasher" + std::string(ext) && !list.cellText(4, 0).empty(),
+          "a list that shrank underneath is still safe to paint");
+    for (int r = 0; r < list.numRows(); ++r) list.cellText(r, 3);
+    list.refresh();
+    check(withOneMore == before && chosen() == before, "and when a plugin comes or goes above it");
+    list.table().setSelectedRow(0);
+    const PluginDescription first = *list.pluginForRow(0);
+    reread.removePlugin(first.path, first.id);
+    list.refresh();
+    check(list.table().selectedRow() == -1, "one that has gone leaves nothing selected, not its neighbour");
+    reread.remember(first.path, {first});
+    list.refresh();
+  }
+
   // ── Remove, forgive, rescan ──
   list.table().setSelectedRow(4); // in reverse-manufacturer order: Acme's Zeta Verb is last of the plugins
   check(list.pluginForRow(4) && list.pluginForRow(4)->name == "Zeta Verb", "row 4 is Zeta Verb");
@@ -1152,6 +1576,9 @@ static void testPluginList(const std::string& library) {
 int main(int argc, char** argv) {
   std::printf("plugin_state_test\n");
   testValueTreeState();
+  testStateBagLarge();
+  testMeters();
+  testHostsControls();
   testHostType();
   if (argc < 2) {
     check(false, "no LADSPA test library given: plugin_state_test <ladspa_gain_plugin library>");

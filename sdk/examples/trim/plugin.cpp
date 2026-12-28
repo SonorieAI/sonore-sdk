@@ -11,10 +11,15 @@
 
 struct SonoreDsp {
   sonore::Smooth gainSm;
+  // Put on the controls in the first block after a (re)start, rather than
+  // gliding to them from unity: a host prepares or resets at every start of
+  // play, and a track turned down was heard at full level for that glide.
+  bool arrived = false;
 
   void prepare(const sonore::ProcessSpec& spec) {
     gainSm.setup((float) spec.sampleRate, 10.0f);
     gainSm.snap(1.0f);
+    arrived = false;
   }
 
   // Written over the SAMPLE TYPE, which is all it takes to earn genuine
@@ -28,6 +33,10 @@ struct SonoreDsp {
     // Once per block: the control is constant across it, and the smoother
     // does the ramp, so the dB-to-gain power need not run per sample.
     const float gainTarget = sonore::dbToGain(p[0]);
+    if (!arrived) {
+      gainSm.snap(gainTarget);
+      arrived = true;
+    }
     for (size_t i = 0; i < n; ++i) {
       const Sample g = (Sample) (gainSm.next(gainTarget)) * phase;
       for (size_t c = 0; c < nch; ++c) io.getChannelPointer(c)[i] *= g;

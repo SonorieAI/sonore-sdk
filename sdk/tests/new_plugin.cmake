@@ -8,6 +8,8 @@
 # (install_consume makes an effect from the INSTALLED script, which finds the
 # SDK with find_package instead.)
 #
+# And the helpers' refusal of an argument they do not take.
+#
 # And the two refusals: never into a folder that has something in it, and
 # never a name that would be read as syntax in the C++ or the CMake it lands in.
 #
@@ -22,13 +24,51 @@ endforeach()
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
 set(script "${SDK}/cmake/sonore_new_plugin.cmake")
+# An argument no helper takes is a configure error that names it. A misspelt
+# one was dropped, so an Audio Unit was built under Sonorie's codes and only a
+# Mac ever warned. The parse comes before any target is made and before a
+# helper skips a system, so a script is enough and the answer is the same
+# everywhere; the call without a mistake shows it is the mistake that stops it.
+function(_call_stops call expected)
+  file(WRITE "${WORK}/call.cmake" "set(SONORE_SDK_DIR \"${SDK}\")
+include(\"${SDK}/cmake/SonoreSDKHelpers.cmake\")
+${call}
+")
+  execute_process(COMMAND "${CMAKE_COMMAND}" -P "${WORK}/call.cmake"
+                  RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+  # Wrapped where CMake likes, so compared with its line breaks as spaces.
+  string(REGEX REPLACE "[ \r\n]+" " " said "${out}")
+  string(FIND "${said}" "${expected}" at)
+  if(rc EQUAL 0 OR at EQUAL -1)
+    message(FATAL_ERROR "${call} did not stop with \"${expected}\" (${rc}):\n${out}")
+  endif()
+endfunction()
+foreach(helper clap vst3 lv2 au auv3 aax standalone rt_test ui)
+  _call_stops("sonore_add_${helper}(T MISSPELT x SOURCES p.cpp)" "sonore_add_${helper}(T): does not know: MISSPELT x")
+endforeach()
+_call_stops("sonore_add_plugin(T SOURCES p.cpp CLAP T AU_MANUFACTURR Manu)"
+            "sonore_add_plugin(T): does not know: AU_MANUFACTURR Manu")
+_call_stops("sonore_add_plugin(T SOURCES p.cpp CLAP T VERSION \${NOT_SET})"
+            "sonore_add_plugin(T): no value given for VERSION")
+file(WRITE "${WORK}/call.cmake" "include(\"${SDK}/cmake/SonoreSDKHelpers.cmake\")
+sonore_add_aax(T SOURCES p.cpp MANUFACTURER Manu PRODUCT Prod VERSION 1.2.3)
+")
+execute_process(COMMAND "${CMAKE_COMMAND}" -P "${WORK}/call.cmake"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "sonore_add_aax() with every argument right failed (${rc}):\n${out}")
+endif()
+
 # In a folder whose name is not ASCII, as a user's often is (C:\Users\José):
 # the LV2 bundle step handed that path to its generator on the command line,
 # which Windows delivers in the ANSI code page, and the build failed with
 # "cannot write .../Jos?/.../manifest.ttl" -- every format, the app and the
 # tests with it. Latin, and short, because MSBuild's own file tracker fails on
-# a folder outside the ANSI code page and on a path past MAX_PATH.
-set(project "${WORK}/Música/GlassPad")
+# a folder outside the ANSI code page and on a path past MAX_PATH. And with
+# what a shell reads as syntax: the steps that assemble the bundles gave it
+# their paths unquoted, and a project in "R&D" did not build. No space in
+# it, as a space alone gets a path quoted on Windows.
+set(project "${WORK}/Música(it's-R&D)/GlassPad")
 
 execute_process(COMMAND "${CMAKE_COMMAND}" "-DNAME=Glass Pad" -DTYPE=instrument
                         "-DVENDOR=Acme Audio" "-DDIR=${project}" -P "${script}"
@@ -147,6 +187,43 @@ execute_process(COMMAND "${CTEST}" --test-dir "${project}/build" -C "${CONFIG}" 
 # the summary is matched in both forms, or a run that passed reads as failed.
 if(NOT rc EQUAL 0 OR NOT out MATCHES "100% tests passed(, 0 tests failed)? out of 2")
   message(FATAL_ERROR "the generated project's own tests failed (${rc}):\n${out}")
+endif()
+
+# It loads on a computer that is not this one. Linked with CMake's defaults
+# it needed the Visual C++ Redistributable's DLLs on Windows, and on a Mac the
+# version of macOS and the processor it was built on.
+if(GEN MATCHES "Visual Studio|Ninja|NMake")
+  set(here "${project}/build")
+  if(NOT singleConfig)
+    set(here "${here}/${CONFIG}")
+  endif()
+  if(WIN32)
+    foreach(f GlassPad.clap GlassPadApp.exe)
+      if(NOT EXISTS "${here}/${f}")
+        message(FATAL_ERROR "the generated project built no ${f} in ${here}")
+      endif()
+      file(STRINGS "${here}/${f}" needs REGEX "^(VCRUNTIME|vcruntime|MSVCP|msvcp|ucrtbase|api-ms-win-crt)[-0-9A-Za-z_]*[.]dll$")
+      if(needs)
+        message(FATAL_ERROR "${f} loads only where the Visual C++ runtime is installed: ${needs}")
+      endif()
+    endforeach()
+  endif()
+endif()
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+  file(GLOB_RECURSE binaries "${project}/build/GlassPad*.clap/Contents/MacOS/*"
+                             "${project}/build/GlassPad*.component/Contents/MacOS/*")
+  if(NOT binaries)
+    message(FATAL_ERROR "the generated project built no plugin in ${project}/build")
+  endif()
+  foreach(f IN LISTS binaries)
+    execute_process(COMMAND lipo -archs "${f}" OUTPUT_VARIABLE archs)
+    execute_process(COMMAND otool -l "${f}" OUTPUT_VARIABLE commands)
+    string(REGEX MATCHALL "(minos|version) 1[0-9][.][0-9]+" oldest "${commands}")
+    list(REMOVE_DUPLICATES oldest)
+    if(NOT archs MATCHES "arm64" OR NOT archs MATCHES "x86_64" OR NOT oldest STREQUAL "minos 11.0")
+      message(FATAL_ERROR "${f} is for \"${archs}\", \"${oldest}\": not both processors from macOS 11")
+    endif()
+  endforeach()
 endif()
 
 # The VST3 of a 32-bit Windows build goes in Contents/x86-win, where a 32-bit

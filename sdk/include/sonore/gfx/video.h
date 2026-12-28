@@ -63,8 +63,9 @@
 // macOS: AVFoundation, through the Objective-C runtime like window_cocoa.h,
 // with every C function resolved by dlsym -- so a project links no framework
 // it did not already. AVPlayer + AVPlayerItemVideoOutput for playback,
-// AVAssetReader for VideoReader, AVCaptureSession for cameras. COMPILED
-// against tests/au_shim, never run: no machine here can.
+// AVAssetReader for VideoReader, AVCaptureSession for cameras. Files are RUN
+// by modules_test.cpp; a camera only where the program declares it uses one.
+// Faster than 2x AVPlayer shows key frames alone.
 //
 // Linux: neither. Every entry point reports "not available on this platform"
 // rather than pretending; GStreamer or V4L2 would be the way in.
@@ -97,6 +98,8 @@
 #include <objc/message.h>
 #include <objc/objc.h>
 #include <objc/runtime.h>
+
+#include "../apple_platform.h"
 #endif
 
 #include <algorithm>
@@ -115,6 +118,7 @@
 #include <utility>
 #include <vector>
 
+#include "../path_io.h"
 #include "bitmap.h"
 #include "component.h"
 #include "graphics.h"
@@ -396,6 +400,10 @@ struct MediaTimeRange {
 struct PixelSize {
   double width, height;
 };
+/** CMVideoDimensions. */
+struct Dimensions {
+  int32_t width, height;
+};
 
 /** kCMTimeZero and kCMTimePositiveInfinity, by value. */
 inline MediaTime timeZero() { return {0, 1, 1u, 0}; }
@@ -420,6 +428,7 @@ struct Api {
   void* (*CMSampleBufferGetDataBuffer)(void*) = nullptr;
   size_t (*CMBlockBufferGetDataLength)(void*) = nullptr;
   int32_t (*CMBlockBufferCopyDataBytes)(void*, size_t, size_t, void*) = nullptr;
+  Dimensions (*CMVideoFormatDescriptionGetDimensions)(void*) = nullptr;
   int32_t (*CVPixelBufferLockBaseAddress)(void*, uint64_t) = nullptr;
   int32_t (*CVPixelBufferUnlockBaseAddress)(void*, uint64_t) = nullptr;
   void* (*CVPixelBufferGetBaseAddress)(void*) = nullptr;
@@ -466,6 +475,8 @@ inline const Api& api() {
     r.CMBlockBufferGetDataLength = (size_t(*)(void*)) dlsym(cm, "CMBlockBufferGetDataLength");
     r.CMBlockBufferCopyDataBytes =
         (int32_t(*)(void*, size_t, size_t, void*)) dlsym(cm, "CMBlockBufferCopyDataBytes");
+    r.CMVideoFormatDescriptionGetDimensions =
+        (Dimensions(*)(void*)) dlsym(cm, "CMVideoFormatDescriptionGetDimensions");
     r.CVPixelBufferLockBaseAddress = (int32_t(*)(void*, uint64_t)) dlsym(cv, "CVPixelBufferLockBaseAddress");
     r.CVPixelBufferUnlockBaseAddress =
         (int32_t(*)(void*, uint64_t)) dlsym(cv, "CVPixelBufferUnlockBaseAddress");
@@ -532,7 +543,7 @@ inline Ret sendForStruct(id target, const char* selector, Args... args) {
 inline id classNamed(const char* name) { return (id) objc_getClass(name); }
 
 inline id nsString(const std::string& s) {
-  return send<id>(classNamed("NSString"), "stringWithUTF8String:", s.c_str());
+  return send<id>(classNamed("NSString"), "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
 }
 
 inline std::string fromNSString(id s) {
@@ -585,6 +596,38 @@ inline id bgraSettings() {
   const id values[1] = {nsNumberUnsigned(0x42475241u)}; // 'BGRA'
   return nsDictionary(values, keys, 1);
 }
+
+/** The size of a video track's decoded frames. naturalSize is another thing:
+ *  what the picture is shown at, wider where its pixels are. */
+inline Dimensions frameSizeOf(id track) {
+  id formats = send<id>(track, "formatDescriptions");
+  if (nsCount(formats) > 0 && api().CMVideoFormatDescriptionGetDimensions) {
+    const Dimensions d = api().CMVideoFormatDescriptionGetDimensions((void*) nsAt(formats, 0));
+    if (d.width > 0 && d.height > 0) return d;
+  }
+  const PixelSize shown = send<PixelSize>(track, "naturalSize");
+  const auto whole = [](double v) { return v > 0.0 && v < 1e6 ? (int32_t) (v + 0.5) : 0; };
+  return {whole(shown.width), whole(shown.height)};
+}
+
+/** ": why", from the object's own -error, or nothing. */
+inline std::string because(id object) {
+  id error = object ? send<id>(object, "error") : nil;
+  const std::string why = error ? fromNSString(send<id>(error, "localizedDescription")) : std::string();
+  return why.empty() ? why : ": " + why;
+}
+
+/** Why an asset gave no video track: it could not be read, or it has none. */
+inline std::string whyNoVideo(id asset) {
+  id error = nil;
+  if (asset) send<long>(asset, "statusOfValueForKey:error:", nsString("tracks"), &error);
+  const std::string why = error ? fromNSString(send<id>(error, "localizedDescription")) : std::string();
+  return why.empty() ? "the file has no video stream" : "the file could not be opened as media: " + why;
+}
+
+/** An AVAssetReader that gave no more samples: AVAssetReaderStatusFailed, and
+ *  not the end. */
+inline bool readerFailed(id reader) { return reader && send<long>(reader, "status") == 3; }
 
 /** A locked CVPixelBuffer's rows into a Bitmap. */
 inline bool copyPixelBuffer(void* pixelBuffer, Bitmap& out) {
@@ -1064,11 +1107,11 @@ private:
     asset_ = nsRetain(send<id>(classNamed("AVURLAsset"), "URLAssetWithURL:options:", url, (id) nil));
     if (!asset_) return fail("the file could not be opened as media");
     id videoTracks = send<id>(asset_, "tracksWithMediaType:", a.mediaTypeVideo);
-    if (nsCount(videoTracks) == 0) return fail("the file has no video stream");
+    if (nsCount(videoTracks) == 0) return fail(whyNoVideo(asset_));
     videoTrack_ = nsRetain(nsAt(videoTracks, 0));
-    const PixelSize size = send<PixelSize>(videoTrack_, "naturalSize");
-    width_ = (int) (size.width + 0.5);
-    height_ = (int) (size.height + 0.5);
+    const Dimensions size = frameSizeOf(videoTrack_);
+    width_ = size.width;
+    height_ = size.height;
     if (width_ <= 0 || height_ <= 0 || width_ > 16384 || height_ > 16384)
       return fail("the video reports no usable frame size");
     frameRate_ = (double) send<float>(videoTrack_, "nominalFrameRate");
@@ -1101,7 +1144,7 @@ private:
       const MediaTimeRange range{a.CMTimeMakeWithSeconds(from, 600), timeForever()};
       send<void>(videoReader_, "setTimeRange:", range);
     }
-    if (!send<BOOL>(videoReader_, "startReading")) return fail("the video could not be read");
+    if (!send<BOOL>(videoReader_, "startReading")) return fail("the video could not be read" + because(videoReader_));
     return true;
   }
 
@@ -1112,7 +1155,7 @@ private:
     Pool pool;
     for (;;) {
       void* sample = send<void*>(videoOutput_, "copyNextSampleBuffer");
-      if (!sample) return false; // the end, or a reader that failed: status says which
+      if (!sample) return readerFailed(videoReader_) ? fail("the video could not be read further" + because(videoReader_)) : false;
       const double seconds = a.CMTimeGetSeconds(a.CMSampleBufferGetPresentationTimeStamp(sample));
       if (skipBefore_ >= 0.0) {
         const double half = frameRate_ > 0.0 ? 0.5 / frameRate_ : 0.001;
@@ -1134,15 +1177,21 @@ private:
 
   bool configureAudioPlatform() {
     audioReady_ = false;
+    audioRate_ = audioChannels_ = 0;
     if (!audioTrack_) return fail("the file has no audio stream");
+    // What AVAssetReaderTrackOutput takes. Anything else it answers with an
+    // exception, which nothing here or in a host catches.
+    if (wantRate_ < 8000 || wantRate_ > 192000)
+      return fail("macOS converts a soundtrack to 8000 to 192000 Hz, not " + std::to_string(wantRate_));
     // Stereo or mono only: more channels than two need a channel layout
     // spelled out as well, which is a format question this reader does not
     // answer for its caller.
     if (wantChannels_ > 2) wantChannels_ = 2;
     audioRate_ = wantRate_;
     audioChannels_ = wantChannels_;
-    audioReady_ = true;
-    return seekAudioPlatform(audioPosition_);
+    audioReady_ = seekAudioPlatform(audioPosition_);
+    if (!audioReady_) audioRate_ = audioChannels_ = 0;
+    return audioReady_;
   }
 
   bool seekAudioPlatform(double seconds) {
@@ -1171,7 +1220,8 @@ private:
       const MediaTimeRange range{a.CMTimeMakeWithSeconds(seconds, 600), timeForever()};
       send<void>(audioReader_, "setTimeRange:", range);
     }
-    if (!send<BOOL>(audioReader_, "startReading")) return fail("the soundtrack could not be read");
+    if (!send<BOOL>(audioReader_, "startReading"))
+      return fail("the soundtrack could not be read" + because(audioReader_));
     audioSkipBefore_ = seconds;
     return true;
   }
@@ -1182,7 +1232,8 @@ private:
     Pool pool;
     for (;;) {
       void* sample = send<void*>(audioOutput_, "copyNextSampleBuffer");
-      if (!sample) return false;
+      if (!sample)
+        return readerFailed(audioReader_) ? fail("the soundtrack could not be read further" + because(audioReader_)) : false;
       start = a.CMTimeGetSeconds(a.CMSampleBufferGetPresentationTimeStamp(sample));
       void* block = a.CMSampleBufferGetDataBuffer(sample);
       const size_t bytes = block ? a.CMBlockBufferGetDataLength(block) : 0;
@@ -1932,12 +1983,14 @@ public:
     id asset = send<id>(classNamed("AVURLAsset"), "URLAssetWithURL:options:", url, (id) nil);
     id tracks = asset ? send<id>(asset, "tracksWithMediaType:", a.mediaTypeVideo) : nil;
     if (nsCount(tracks) == 0) {
-      error = "the file has no video stream, or could not be opened";
+      error = whyNoVideo(asset);
       return false;
     }
-    const PixelSize size = send<PixelSize>(nsAt(tracks, 0), "naturalSize");
-    width_ = (int) (size.width + 0.5);
-    height_ = (int) (size.height + 0.5);
+    const Dimensions size = frameSizeOf(nsAt(tracks, 0));
+    width_ = size.width;
+    height_ = size.height;
+    const float rate = send<float>(nsAt(tracks, 0), "nominalFrameRate");
+    halfFrame_ = rate > 0.0f ? 0.5 / (double) rate : 0.02;
     // Synchronous: the asset loads its duration on first ask, blocking. Fine
     // for a local file, and it means duration() is right from the start.
     duration_ = a.CMTimeGetSeconds(sendForStruct<MediaTime>(asset, "duration"));
@@ -1959,6 +2012,16 @@ public:
     send<void>(player_, "setActionAtItemEnd:", (long) 1); // AVPlayerActionAtItemEndPause
     send<void>(player_, "setMuted:", (BOOL) (audio_ ? 0 : 1));
     send<void>(player_, "setVolume:", volume_);
+    // The picture to show until it plays. The player has none for a while --
+    // half a second the first time -- and a reader has it at once. What only
+    // a player can decode goes without.
+    VideoReader first;
+    if (first.open(path) && first.readFrame(poster_)) {
+      width_ = poster_.width();
+      height_ = poster_.height();
+    } else {
+      poster_ = Bitmap();
+    }
     return true;
   }
 
@@ -1972,13 +2035,17 @@ public:
     if (duration_ > 0.0 && position() >= duration_ - 1e-3) setPosition(0.0);
     send<void>(player_, "setRate:", (float) speed_);
     playing_ = true;
+    seekedAt_ = videoSteadySeconds();
     endedReported_ = false;
   }
 
   void pause() override {
     if (!player_) return;
+    const double at = position();
     avf::send<void>(player_, "pause");
+    const bool was = playing_;
     playing_ = false;
+    if (was && speed_ > kEveryFrameUpTo) setPosition(at);
   }
 
   bool isPlaying() const override { return playing_; }
@@ -1987,16 +2054,33 @@ public:
     using namespace avf;
     if (!player_) return;
     const double t = seconds > 0.0 ? (duration_ > 0.0 && seconds > duration_ ? duration_ : seconds) : 0.0;
-    send<void>(player_, "seekToTime:toleranceBefore:toleranceAfter:", api().CMTimeMakeWithSeconds(t, 600),
-               timeZero(), timeZero());
+    // At the very end there is no frame: the last one is shown until then.
+    const double last = duration_ > 0.0 ? (std::max)(0.0, duration_ - halfFrame_) : t;
+    send<void>(player_, "seekToTime:toleranceBefore:toleranceAfter:",
+               api().CMTimeMakeWithSeconds((std::min)(t, last), 90000), timeZero(), timeZero());
+    poster_ = Bitmap();
+    seeking_ = true;
+    seekTarget_ = t;
+    seekedAt_ = videoSteadySeconds();
     endedReported_ = false;
   }
 
+  /** The player says the old place for some milliseconds after a seek. The
+   *  new one is right from the start, as it is on Windows, and stays exact
+   *  while nothing plays. */
   double position() const override {
     using namespace avf;
     if (!player_) return 0.0;
-    const double t = api().CMTimeGetSeconds(sendForStruct<MediaTime>(player_, "currentTime"));
-    return std::isfinite(t) && t > 0.0 ? t : 0.0;
+    double t = api().CMTimeGetSeconds(sendForStruct<MediaTime>(player_, "currentTime"));
+    if (!std::isfinite(t) || t < 0.0) t = 0.0;
+    if (seeking_ && !playing_) return seekTarget_;
+    if (seeking_) {
+      const double since = videoSteadySeconds() - seekedAt_;
+      const double furthest = seekTarget_ + (playing_ ? since * speed_ : 0.0) + 0.01;
+      if ((t < seekTarget_ - 0.01 || t > furthest) && since < 5.0) return seekTarget_;
+      seeking_ = false;
+    }
+    return t;
   }
 
   void setSpeed(double speed) override {
@@ -2018,6 +2102,12 @@ public:
     using namespace avf;
     const Api& a = api();
     if (!output_) return false;
+    if (!poster_.isEmpty()) {
+      std::swap(into, poster_);
+      poster_ = Bitmap();
+      ++stats_.framesShown;
+      return true;
+    }
     Pool pool;
     const MediaTime now = sendForStruct<MediaTime>(output_, "itemTimeForHostTime:", a.CACurrentMediaTime());
     if (!send<BOOL>(output_, "hasNewPixelBufferForItemTime:", now)) return false;
@@ -2033,22 +2123,38 @@ public:
     if (!player_ || !playing_ || endedReported_) return false;
     const float rate = avf::send<float>(player_, "rate");
     if (rate == 0.0f && duration_ > 0.0 && position() >= duration_ - 0.05) {
+      // Past 2x what is on screen is the last key frame, not the last frame.
       playing_ = false;
+      if (speed_ > kEveryFrameUpTo) setPosition(duration_);
       endedReported_ = true;
       return true;
     }
     return false;
   }
 
-  std::string takeError() override { return {}; }
+  /** Once: an item the player gave up on stays that way. */
+  std::string takeError() override {
+    using namespace avf;
+    if (!item_ || errorReported_ || send<long>(item_, "status") != 2) return {}; // AVPlayerItemStatusFailed
+    Pool pool;
+    errorReported_ = true;
+    playing_ = false;
+    return "the video could not be played" + because(item_);
+  }
   VideoPlaybackStats stats() const override { return stats_; }
 
 private:
+  /** Faster, AVPlayer shows key frames alone. */
+  static constexpr double kEveryFrameUpTo = 2.0;
+
   id player_ = nil, item_ = nil, output_ = nil;
   int width_ = 0, height_ = 0;
   double duration_ = 0.0, speed_ = 1.0;
   float volume_ = 1.0f;
-  bool audio_ = false, playing_ = false, endedReported_ = false;
+  bool audio_ = false, playing_ = false, endedReported_ = false, errorReported_ = false;
+  Bitmap poster_; // the first frame, until it is taken
+  mutable bool seeking_ = false;
+  double seekTarget_ = 0.0, seekedAt_ = 0.0, halfFrame_ = 0.02;
   VideoPlaybackStats stats_;
 };
 
@@ -2215,6 +2321,7 @@ private:
     static id registered = [] {
       Class existing = objc_getClass("SonoreCameraDelegate");
       if (existing) return (id) existing;
+      apple::stayLoaded((const void*) &AvfCameraBackend::didOutput); // its methods are our code
       Class c = objc_allocateClassPair(objc_getClass("NSObject"), "SonoreCameraDelegate", 0);
       class_addIvar(c, "sonoreLink", sizeof(void*), (uint8_t) 3 /* log2 of 8 */, "^v");
       class_addMethod(c, sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:"),
@@ -2364,7 +2471,7 @@ public:
   bool isPlaying() const { return backend_ && backend_->isPlaying(); }
 
   /** Seconds, clamped to the file. The frame there arrives on a following
-   *  update(), paused or not. */
+   *  update(), paused or not; one of an earlier seek may come before it. */
   void setPlayPosition(double seconds) {
     if (backend_) backend_->setPosition(std::isfinite(seconds) ? seconds : 0.0);
   }
@@ -2379,7 +2486,9 @@ public:
   /** The picture's height in pixels; 0 when nothing is open. */
   int videoHeight() const { return backend_ ? backend_->height() : 0; }
 
-  /** 1 is normal; clamped to 1/16 .. 16. */
+  /** 1 is normal; clamped to 1/16 .. 16. On macOS, faster than 2 shows the
+   *  file's key frames alone, which may be seconds apart, and the exact frame
+   *  again once it stops. */
   void setPlaySpeed(double speed) {
     speed_ = std::isfinite(speed) ? (std::min)(16.0, (std::max)(1.0 / 16.0, speed)) : 1.0;
     if (backend_) backend_->setSpeed(speed_);
@@ -2417,11 +2526,14 @@ public:
     const std::string error = backend_->takeError();
     const bool ended = backend_->takeEnded();
     // Callbacks LAST, after everything was read: one of them may well close
-    // the video, and nothing after it may touch the backend.
+    // the video, and nothing after it may touch the backend. Or delete the
+    // player -- an intro that goes away at its end -- so the next is read
+    // only from one that survived it.
+    detail::DeletionWatch alive(this);
     if (!error.empty() && onErrorOccurred) onErrorOccurred(error);
     if (ended) {
-      if (onPlaybackEnded) onPlaybackEnded();
-      if (onPlaybackStopped) onPlaybackStopped();
+      if (!alive.deleted && onPlaybackEnded) onPlaybackEnded();
+      if (!alive.deleted && onPlaybackStopped) onPlaybackStopped();
     }
     return fresh;
   }
@@ -2454,7 +2566,8 @@ public:
   /** After pause(), stop() while playing, and reaching the end. */
   std::function<void()> onPlaybackStopped;
   /** From the update() that sees playback reach the end of the file,
-   *  before onPlaybackStopped. Message thread; it may close the video. */
+   *  before onPlaybackStopped. Message thread; it may close the video, or
+   *  delete this. */
   std::function<void()> onPlaybackEnded;
   /** With the reason, in words for a log: from a load() that failed, or
    *  from the update() after the playback side hit an error. Message

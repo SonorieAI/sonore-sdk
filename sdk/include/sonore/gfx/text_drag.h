@@ -15,12 +15,12 @@
 //   text drag to the TextDragAndDropTarget, so a target needs no other code.
 //
 //   From another application. The platform's drop target -- an OLE
-//   IDropTarget on Windows, the view's dragging destination on macOS -- reads
-//   the text off the drag and hands it to a TextDragDispatcher, which finds the
+//   IDropTarget on Windows, the view's dragging destination on macOS, the
+//   window's half of XDND on Linux -- reads the text off the drag and hands it to a TextDragDispatcher, which finds the
 //   target the same way and tells it the same things.
 //
-//   Out to another application. performExternalDragDropOfText puts the text
-//   on the platform's drag pasteboard and runs the system's drag.
+//   Out to another application: external_drag.h, for text and for files. The
+//   one-argument performExternalDragDropOfText here is Windows' alone.
 //
 // ── Windows: why OLE now, when files came by WM_DROPFILES ───────────────────
 //
@@ -28,7 +28,8 @@
 // nothing to unwind. Text has no such message -- dragged text exists only as
 // an IDataObject handed to a registered IDropTarget -- so accepting it means
 // registering one. Once one is registered, Windows sends it EVERYTHING dropped
-// on the window and stops sending WM_DROPFILES, so the drop target here reads
+// on the window, and window_win32.h stops accepting WM_DROPFILES, which would
+// otherwise get the files the target refuses. So the drop target here reads
 // files (CF_HDROP) as well as text (CF_UNICODETEXT, then CF_TEXT), and files
 // gain the live hover feedback WM_DROPFILES could not give.
 //
@@ -44,17 +45,20 @@
 // ── macOS ───────────────────────────────────────────────────────────────────
 //
 // The view registers for the string pasteboard type beside the file types and
-// reads public.utf8-plain-text off a drag that has no files. Compiled against
-// the shim, never run. Dragging text OUT on macOS is not implemented: it needs
-// an NSDraggingSource registered at run time and the mouse-down NSEvent that
-// started the gesture, which the component tree does not keep.
+// reads public.utf8-plain-text off a drag that has no files. A drag OUT goes
+// on from the NSEvent that is being handled, which the view notes for
+// external_drag.h while it hands the event to the tree.
 //
-// X11's XDND already negotiates text/plain for the file path; the X11 peer
-// does not yet hand text drops to a dispatcher, and the row says so.
+// ── Linux ───────────────────────────────────────────────────────────────────
+//
+// window_x11.h takes UTF8_STRING or text/plain when a drag has no files in it:
+// a link out of a browser is a list of URIs too, of which none is a file, and
+// comes as its text.
 #pragma once
 
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -102,8 +106,9 @@ public:
   bool dragMove(const std::string& text, Point rootPos) {
     Component* over = findTarget(text, rootPos);
     if (over != current_) {
-      leave();
-      setCurrent(over);
+      detail::DeletionWatch alive(over);
+      leave(); // the old one's own code, which may be the end of the new one
+      setCurrent(alive.deleted ? nullptr : over);
       if (current_)
         current_->asTextDragAndDropTarget()->textDragEnter(text, current_->rootToLocal(rootPos));
     }
@@ -122,8 +127,11 @@ public:
    *  the drop, as the router does for files. */
   bool drop(const std::string& text, Point rootPos) {
     Component* over = findTarget(text, rootPos);
+    // A place to drop on that is only there during a drag takes itself away in
+    // textDragExit.
+    detail::DeletionWatch alive(over);
     leave();
-    if (!over) return false;
+    if (!over || alive.deleted) return false;
     over->asTextDragAndDropTarget()->textDropped(text, over->rootToLocal(rootPos));
     return true;
   }
@@ -352,13 +360,12 @@ private:
 };
 
 /**
- * Text, as a data object: CF_UNICODETEXT, and CF_TEXT for the applications
- * that still ask for nothing else. What performExternalDragDropOfText hands
- * DoDragDrop -- and what a test hands the drop target, to read back.
+ * What a drag out carries: a list of formats, each made into a block of
+ * memory when it is asked for.
  */
-class OleTextDataObject : public IDataObject {
+class OleDataObject : public IDataObject {
 public:
-  explicit OleTextDataObject(const std::string& utf8) : wide_(oleWide(utf8)) {}
+  explicit OleDataObject(std::vector<CLIPFORMAT> formats) : formats_(std::move(formats)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;
@@ -380,27 +387,8 @@ public:
   HRESULT STDMETHODCALLTYPE GetData(FORMATETC* format, STGMEDIUM* medium) override {
     if (!format || !medium) return E_INVALIDARG;
     if (QueryGetData(format) != S_OK) return DV_E_FORMATETC;
-    HGLOBAL global = nullptr;
-    if (format->cfFormat == CF_UNICODETEXT) {
-      const SIZE_T bytes = (wide_.size() + 1) * sizeof(wchar_t);
-      global = GlobalAlloc(GMEM_MOVEABLE, bytes);
-      if (!global) return E_OUTOFMEMORY;
-      if (void* p = GlobalLock(global)) {
-        std::memcpy(p, wide_.c_str(), bytes);
-        GlobalUnlock(global);
-      }
-    } else {
-      const int bytes = WideCharToMultiByte(CP_ACP, 0, wide_.c_str(), (int) wide_.size(), nullptr, 0,
-                                            nullptr, nullptr);
-      global = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T) (bytes > 0 ? bytes : 0) + 1);
-      if (!global) return E_OUTOFMEMORY;
-      if (char* p = (char*) GlobalLock(global)) {
-        if (bytes > 0)
-          WideCharToMultiByte(CP_ACP, 0, wide_.c_str(), (int) wide_.size(), p, bytes, nullptr, nullptr);
-        p[bytes > 0 ? bytes : 0] = 0;
-        GlobalUnlock(global);
-      }
-    }
+    HGLOBAL global = render(format->cfFormat);
+    if (!global) return E_OUTOFMEMORY;
     medium->tymed = TYMED_HGLOBAL;
     medium->hGlobal = global;
     medium->pUnkForRelease = nullptr;
@@ -409,7 +397,9 @@ public:
   HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC* format) override {
     if (!format) return E_INVALIDARG;
-    if (format->cfFormat != CF_UNICODETEXT && format->cfFormat != CF_TEXT) return DV_E_FORMATETC;
+    bool offered = false;
+    for (const CLIPFORMAT f : formats_) offered = offered || f == format->cfFormat;
+    if (!offered) return DV_E_FORMATETC;
     if (!(format->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
     if (format->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
     return S_OK;
@@ -426,8 +416,8 @@ public:
       return E_NOTIMPL;
     }
     std::vector<FORMATETC> formats;
-    formats.push_back({CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
-    formats.push_back({CF_TEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
+    for (const CLIPFORMAT f : formats_)
+      formats.push_back({f, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL});
     *out = new OleFormatEnumerator(formats, 0);
     return S_OK;
   }
@@ -439,10 +429,53 @@ public:
     return OLE_E_ADVISENOTSUPPORTED;
   }
 
+protected:
+  virtual ~OleDataObject() = default;
+  /** `format`'s bytes, one of those given to the constructor, or null. */
+  virtual HGLOBAL render(CLIPFORMAT format) = 0;
+
 private:
-  virtual ~OleTextDataObject() = default;
-  std::wstring wide_;
+  std::vector<CLIPFORMAT> formats_;
   LONG refs_ = 1;
+};
+
+/**
+ * Text, as a data object: CF_UNICODETEXT, and CF_TEXT for the applications
+ * that still ask for nothing else. What performExternalDragDropOfText hands
+ * DoDragDrop -- and what a test hands the drop target, to read back.
+ */
+class OleTextDataObject : public OleDataObject {
+public:
+  explicit OleTextDataObject(const std::string& utf8)
+      : OleDataObject({CF_UNICODETEXT, CF_TEXT}), wide_(oleWide(utf8)) {}
+
+protected:
+  HGLOBAL render(CLIPFORMAT format) override {
+    if (format == CF_UNICODETEXT) {
+      const SIZE_T bytes = (wide_.size() + 1) * sizeof(wchar_t);
+      HGLOBAL global = GlobalAlloc(GMEM_MOVEABLE, bytes);
+      if (!global) return nullptr;
+      if (void* p = GlobalLock(global)) {
+        std::memcpy(p, wide_.c_str(), bytes);
+        GlobalUnlock(global);
+      }
+      return global;
+    }
+    const int bytes = WideCharToMultiByte(CP_ACP, 0, wide_.c_str(), (int) wide_.size(), nullptr, 0,
+                                          nullptr, nullptr);
+    HGLOBAL global = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T) (bytes > 0 ? bytes : 0) + 1);
+    if (!global) return nullptr;
+    if (char* p = (char*) GlobalLock(global)) {
+      if (bytes > 0)
+        WideCharToMultiByte(CP_ACP, 0, wide_.c_str(), (int) wide_.size(), p, bytes, nullptr, nullptr);
+      p[bytes > 0 ? bytes : 0] = 0;
+      GlobalUnlock(global);
+    }
+    return global;
+  }
+
+private:
+  std::wstring wide_;
 };
 
 /** The source half of DoDragDrop: Escape cancels, releasing the button drops. */
@@ -488,8 +521,11 @@ class OleDropTarget : public IDropTarget {
 public:
   using ToLogical = std::function<Point(LONG, LONG)>;
 
-  OleDropTarget(MouseRouter& router, Component& root, ToLogical toLogical)
-      : router_(&router), text_(root), toLogical_(std::move(toLogical)) {}
+  /** `keep` is held through every delivery: whatever the router lives in, for
+   *  a drop whose handler closes the window that owns it. */
+  OleDropTarget(MouseRouter& router, Component& root, ToLogical toLogical,
+                std::shared_ptr<void> keep = nullptr)
+      : router_(&router), keep_(std::move(keep)), text_(root), toLogical_(std::move(toLogical)) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
     if (!out) return E_POINTER;
@@ -527,6 +563,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE DragLeave() override {
     if (detached_) return S_OK;
+    const std::shared_ptr<void> hold = keep_;
     if (router_) router_->fileDragExit();
     text_.dragExit();
     return S_OK;
@@ -534,6 +571,7 @@ public:
 
   HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD, POINTL pt, DWORD* effect) override {
     if (detached_) return refuse(effect);
+    const std::shared_ptr<void> hold = keep_;
     // Read again: the data offered at the drop is the authority, and a source
     // may only render it now.
     std::vector<std::string> files;
@@ -545,7 +583,7 @@ public:
     if (haveFiles && router_) {
       router_->fileDragMove(files, p);
       // fileDragEnter is application code too, and may have closed it.
-      if (!detached_) taken = router_->filesDropped(files, p);
+      if (router_) taken = router_->filesDropped(files, p);
     } else if (haveText) {
       taken = text_.drop(text, p);
     }
@@ -569,6 +607,7 @@ public:
   void detach() {
     detached_ = true;
     router_ = nullptr;
+    keep_.reset();
     files_.clear();
     hasText_ = false;
   }
@@ -583,8 +622,10 @@ private:
 
   HRESULT over(POINTL pt, DWORD* effect) {
     const Point p = toLogical_ ? toLogical_(pt.x, pt.y) : Point((float) pt.x, (float) pt.y);
+    const std::shared_ptr<void> hold = keep_;
+    const std::vector<std::string> files = files_; // detach() clears ours
     bool wanted = false;
-    if (!files_.empty() && router_) wanted = router_->fileDragMove(files_, p);
+    if (!files.empty() && router_) wanted = router_->fileDragMove(files, p);
     else if (hasText_) wanted = text_.dragMove(dragged_, p);
     if (effect) *effect = wanted ? DROPEFFECT_COPY : DROPEFFECT_NONE;
     if (!detached_ && onChanged) onChanged(); // a hover highlight may have changed
@@ -597,6 +638,7 @@ private:
   }
 
   MouseRouter* router_;
+  std::shared_ptr<void> keep_;
   bool detached_ = false;
   TextDragDispatcher text_;
   ToLogical toLogical_;
@@ -612,7 +654,8 @@ private:
  */
 inline OleDropTarget* registerOleDropTarget(HWND hwnd, MouseRouter& router, Component& root,
                                             OleDropTarget::ToLogical toLogical,
-                                            bool* oleInitialised) {
+                                            bool* oleInitialised,
+                                            std::shared_ptr<void> keep = nullptr) {
   if (oleInitialised) *oleInitialised = false;
   const Ole32Api& api = ole32();
   if (!hwnd || !api.ok() || !api.coGetApartmentType) return nullptr;
@@ -632,7 +675,7 @@ inline OleDropTarget* registerOleDropTarget(HWND hwnd, MouseRouter& router, Comp
   // S_OK or S_FALSE both owe a balancing OleUninitialize at close.
   const HRESULT init = api.oleInitialize(nullptr);
   if (FAILED(init)) return nullptr;
-  auto* target = new OleDropTarget(router, root, std::move(toLogical));
+  auto* target = new OleDropTarget(router, root, std::move(toLogical), std::move(keep));
   if (FAILED(api.registerDragDrop(hwnd, target))) {
     target->Release();
     api.oleUninitialize();
@@ -662,7 +705,8 @@ inline void revokeOleDropTarget(HWND hwnd, OleDropTarget*& target, bool& oleInit
  *
  * Call from a component's mouseDrag once it has decided the gesture is a text
  * drag. Runs the system's drag loop and returns when it ends: true if
- * something took the text. Windows only; elsewhere it returns false.
+ * something took the text. Windows only; elsewhere it returns false: see
+ * external_drag.h.
  */
 inline bool performExternalDragDropOfText(const std::string& text) {
   const detail::Ole32Api& api = detail::ole32();
@@ -695,6 +739,28 @@ inline bool performExternalDragDropOfText(const std::string& text) {
 #if defined(__APPLE__) || defined(SONORE_APPLE_SYNTAX_CHECK)
 
 namespace detail {
+
+/** The mouse event the view is handing to the tree, and nothing between
+ *  events: what a drag out of the editor goes on from (external_drag.h). */
+struct CocoaMouse {
+  id view = nullptr;
+  id event = nullptr;
+  /** Tells the tree the gesture is over, as nothing else will. */
+  void (*endGesture)(id view) = nullptr;
+};
+inline CocoaMouse& cocoaMouse() {
+  static CocoaMouse now; // the main thread's alone
+  return now;
+}
+struct ScopedCocoaMouse {
+  ScopedCocoaMouse(id view, id event, void (*endGesture)(id)) : before(cocoaMouse()) {
+    cocoaMouse() = CocoaMouse{view, event, endGesture};
+  }
+  ~ScopedCocoaMouse() { cocoaMouse() = before; }
+  ScopedCocoaMouse(const ScopedCocoaMouse&) = delete;
+  ScopedCocoaMouse& operator=(const ScopedCocoaMouse&) = delete;
+  CocoaMouse before;
+};
 
 /** The plain text on a drag's pasteboard, if it carries any:
  *  NSPasteboardTypeString, whose value is public.utf8-plain-text. */

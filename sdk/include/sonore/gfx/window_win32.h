@@ -48,6 +48,7 @@
 #include <string>
 #include <vector>
 
+#include "../win_class.h"
 #include "../simd.h" // the blit's channel swap uses SSE2 where it is there
 #include "backing.h"
 #include "component.h"
@@ -114,6 +115,7 @@ public:
     // when a host has set the editor's scale itself: a menu under a 200%
     // editor came out at 100%, half the size of the control that opened it.
     popupScale_ = scale;
+    foreground_ = GetForegroundWindow();
     const bool ok = open(nullptr, content, width, height, screenX, screenY);
     if (!ok) {
       isPopup_ = false;
@@ -167,7 +169,8 @@ public:
     isPopup_ = popup; // close() resets it; this call is the one that set it
     popupScale_ = popupScale;
     content_ = &content;
-    router_ = new MouseRouter(content);
+    session_ = std::make_shared<WindowSession>(content);
+    router_ = &session_->router;
     if (!registerClass()) return false;
 
     const float openScale = popupScale_ > 0.0f ? popupScale_ : dpiScaleForWindow((HWND) parent);
@@ -213,7 +216,7 @@ public:
                             r.right - r.left, r.bottom - r.top,
                             (HWND) parent, nullptr, thisModule(), this);
     if (!hwnd_) {
-      delete router_;
+      session_.reset();
       router_ = nullptr;
       return false;
     }
@@ -237,6 +240,7 @@ public:
     // else -- a reader already running when the editor opens asks immediately.
     uiaRoot_ = new uia::RootProvider(hwnd_, content_, accessibleWindowName_);
     uiaRoot_->setScale(backing_.scale());
+    uiaRoot_->setRouter(router_, !isPopup_);
     // Taken now, on this thread: a reader's first call can arrive on one of
     // UIA's own threads, which may not take it, before the clock's first tick
     // -- and an empty snapshot is an editor with nothing in it.
@@ -260,8 +264,14 @@ public:
             ScreenToClient(hwnd_, &p);
             return backing_.toLogical(p.x, p.y);
           },
-          &oleInitialised_);
-    if (oleDrop_) oleDrop_->onChanged = [this] { renderIfDirty(); };
+          &oleInitialised_, session_);
+    if (oleDrop_) {
+      oleDrop_->onChanged = [this] { renderIfDirty(); };
+      // One of the two and not both. A window that also accepts files the old
+      // way takes those the target refuses: the pointer promised a copy where
+      // nothing wanted the file, and its source was told it had been taken.
+      DragAcceptFiles(hwnd_, FALSE);
+    }
     return true;
   }
 
@@ -272,6 +282,7 @@ public:
    * nothing more when already closed; the destructor calls it.
    */
   void close() {
+    if (session_) session_->open = false;
     if (uiaRoot_) {
       // DETACHED before released: UIA may hold references of its own and go on
       // calling in after the window is gone, and an provider still holding the
@@ -300,7 +311,8 @@ public:
       DestroyWindow(hwnd_);
       hwnd_ = nullptr;
     }
-    delete router_;
+    // Whoever is delivering something holds a share of it until they are back.
+    session_.reset();
     router_ = nullptr;
     content_ = nullptr;
     // The backing store too. It holds the same pointer and outlives the window
@@ -315,6 +327,13 @@ public:
     std::vector<uint8_t>().swap(scratch_);
     isPopup_ = false;
     popupScale_ = 0.0f;
+    // And what belonged to that window rather than to this object. Reopened with
+    // the pointer inside, it never asked again to hear of its leaving; closed by
+    // its own clock, it had none the next time.
+    trackingLeave_ = false;
+    inTick_ = false;
+    pendingHighSurrogate_ = 0;
+    dropNextChar_ = false;
   }
 
   /** Opened by openPopup() and not closed since. */
@@ -337,6 +356,11 @@ public:
    * Set it BEFORE open() -- the timer starts there.
    */
   std::function<void()> onTick;
+
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
 
   /** The HWND, or null while closed. */
   void* handle() const { return hwnd_; }
@@ -375,11 +399,19 @@ public:
    *  closed. */
   MouseRouter* router() { return router_; }
 
+  /** End the press in progress, without a click; see MouseRouter. */
+  void endPress() {
+    const std::shared_ptr<WindowSession> session = session_; // the answer may be to close
+    if (session && session->open && content_) session->router.endPressWithin(content_);
+  }
+
   /** SW_SHOWNA, not SW_SHOW: an editor appearing must not steal focus from
    *  whatever the user was typing into. */
   void setVisible(bool shouldBeVisible) {
     if (!hwnd_) return;
     ShowWindow(hwnd_, shouldBeVisible ? SW_SHOWNA : SW_HIDE);
+    // A button held as it goes comes up unheard, so the press is over now.
+    if (!shouldBeVisible) endPress();
   }
 
   /** DEVICE pixels -- the same units Windows takes. */
@@ -499,19 +531,7 @@ private:
     // No background brush: every pixel is painted from the bitmap, and letting
     // Windows erase first is a flash of flat colour on every resize.
     wc.hbrBackground = nullptr;
-    // A name of our own, never a shared one. Two modules sharing a class means
-    // a window running a procedure in a module that may since have been
-    // unloaded -- the same reasoning as the webview host next door, and the
-    // same crash if ignored.
-    for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-      wchar_t buffer[80];
-      std::swprintf(buffer, 80, L"SonoreNativeUI_%p_%d", (void*) thisModule(), attempt);
-      classNameStorage() = buffer;
-      wc.lpszClassName = classNameStorage().c_str();
-      atom = RegisterClassExW(&wc);
-      if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
-    if (!atom) classNameStorage().clear();
+    atom = windowdetail::registerOwnClass(wc, L"SonoreNativeUI", classNameStorage());
     return atom;
   }
 
@@ -520,6 +540,8 @@ private:
   void resized(int width, int height) {
     if (!content_ || width <= 0 || height <= 0) return;
     backing_.setDeviceSize(width, height);
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 
@@ -861,6 +883,21 @@ private:
   static bool ctrlHeld() { return (GetKeyState(VK_CONTROL) & 0x8000) != 0; }
   static bool altHeld() { return (GetKeyState(VK_MENU) & 0x8000) != 0; }
 
+  /** Clicks in a row, counted on past two. Windows sends the
+   *  third as a plain press, so a triple click was a double and a single. */
+  int countClick(bool isDouble, LPARAM lp) {
+    const DWORD now = (DWORD) GetMessageTime();
+    const int x = (int) (short) LOWORD(lp), y = (int) (short) HIWORD(lp);
+    const bool again = clicks_ >= 2 && now - lastClickTime_ <= GetDoubleClickTime() &&
+                       std::abs(x - lastClickX_) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+                       std::abs(y - lastClickY_) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2;
+    clicks_ = again ? clicks_ + 1 : (isDouble ? 2 : 1);
+    lastClickTime_ = now;
+    lastClickX_ = x;
+    lastClickY_ = y;
+    return clicks_;
+  }
+
   static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
       auto* create = (CREATESTRUCTW*) lp;
@@ -869,6 +906,14 @@ private:
     }
     auto* self = (NativeWindow*) GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (!self || !self->router_) return DefWindowProcW(hwnd, msg, wp, lp);
+    // Held until this message is dealt with. See WindowSession: any of them may
+    // close the window, and the object `self` is may go with it.
+    const std::shared_ptr<WindowSession> session = self->session_;
+    MouseRouter& router = session->router;
+    const auto settled = [&]() -> LRESULT {
+      if (session->open) self->renderIfDirty();
+      return 0;
+    };
 
     switch (msg) {
       case WM_PAINT: {
@@ -879,9 +924,16 @@ private:
         return 0;
       }
       case WM_TIMER:
-        if (wp == kTimerId && self->onTick && !self->inTick_) {
+        if (wp == kTimerId && self->menuLostTheMouse()) {
+          if (const std::function<void()> dismissed = self->onDismissedOutside) dismissed();
+          return 0;
+        }
+        if (wp == kTimerId && !self->inTick_) {
           self->inTick_ = true;
-          self->onTick();
+          // A copy: one that destroys the window destroys onTick with it.
+          const std::function<void()> tick = self->onTick;
+          if (tick) tick();
+          if (!session->open) return 0;
           self->inTick_ = false;
           // And repaint if the tick changed anything. Without this the clock
           // pulls new values into the widgets and leaves the old picture on
@@ -908,7 +960,7 @@ private:
       // DefWindowProc lets the parent decide, which for a plugin is the host.
       case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-          SetCursor(cursorFor(self->router_->cursorForPointer()));
+          SetCursor(cursorFor(router.cursorForPointer()));
           return TRUE;
         }
         break;
@@ -928,6 +980,12 @@ private:
               hwnd, wp, lp, static_cast<IRawElementProviderSimple*>(self->uiaRoot_));
         }
         break;
+
+      // A reader asking a control to act: on one of UIA's threads, and
+      // carried out on this one.
+      case uia::kRequestMessage:
+        if (self->uiaRoot_) self->uiaRoot_->performRequests();
+        return settled();
 
       case WM_ERASEBKGND:
         // Claimed, and nothing drawn. Letting Windows erase means a flash of
@@ -978,7 +1036,7 @@ private:
           const Point p = self->pointOf(lp);
           const Rect bounds = self->content_ ? self->content_->bounds() : Rect();
           if (!bounds.contains(p)) {
-            if (self->onDismissedOutside) self->onDismissedOutside();
+            if (const std::function<void()> dismissed = self->onDismissedOutside) dismissed();
             return 0;
           }
         }
@@ -986,11 +1044,10 @@ private:
         // The mouse's MouseInputSource first, so a mouseDown asking it how
         // many clicks this is, or whether it is down, hears about this one.
         detail::noteWin32Mouse(PointerSample::Phase::Down, self->pointOf(lp));
-        self->router_->mouseDown(self->pointOf(lp), msg == WM_LBUTTONDBLCLK ? 2 : 1, shiftHeld(),
+        router.mouseDown(self->pointOf(lp), self->countClick(msg == WM_LBUTTONDBLCLK, lp), shiftHeld(),
                                  ctrlHeld(), altHeld());
-        self->syncKeyboardFocus();
-        self->renderIfDirty();
-        return 0;
+        if (session->open) self->syncKeyboardFocus();
+        return settled();
       }
       // ── An input method is about to compose ─────────────────────────────
       //
@@ -1016,19 +1073,23 @@ private:
         // until a WM_RBUTTONUP that a host's own menu may swallow, and a window
         // that keeps the mouse after its menu closes is a window nothing else
         // on the desktop can be clicked past.
+        if (self->isPopup_ && self->grabsMouse_ && self->content_ &&
+            !self->content_->bounds().contains(self->pointOf(lp))) {
+          // Either button, as in every other menu.
+          if (const std::function<void()> dismissed = self->onDismissedOutside) dismissed();
+          return 0;
+        }
         detail::noteWin32Mouse(PointerSample::Phase::Down, self->pointOf(lp), /*rightButton=*/true);
-        self->router_->mouseDown(self->pointOf(lp), 1, shiftHeld(), ctrlHeld(), altHeld(),
+        router.mouseDown(self->pointOf(lp), 1, shiftHeld(), ctrlHeld(), altHeld(),
                                  /*rightButton=*/true);
-        self->renderIfDirty();
-        return 0;
+        return settled();
       }
       case WM_MOUSEMOVE:
         self->lastMouse_ = self->pointOf(lp);
         self->armMouseLeave();
         detail::noteWin32Mouse(PointerSample::Phase::Move, self->pointOf(lp));
-        self->router_->mouseMove(self->pointOf(lp), shiftHeld(), ctrlHeld(), altHeld());
-        self->renderIfDirty();
-        return 0;
+        router.mouseMove(self->pointOf(lp), shiftHeld(), ctrlHeld(), altHeld());
+        return settled();
       case WM_LBUTTONUP:
         // The router FIRST, then ReleaseCapture -- and the order is the whole
         // of it.
@@ -1039,21 +1100,20 @@ private:
         // a button pressed and released cleanly did nothing at all, and only
         // a test driving a real window with real messages could see it.
         detail::noteWin32Mouse(PointerSample::Phase::Up, self->pointOf(lp));
-        self->router_->mouseUp(self->pointOf(lp), shiftHeld(), ctrlHeld(), altHeld());
+        router.mouseUp(self->pointOf(lp), shiftHeld(), ctrlHeld(), altHeld());
         // Only OUR capture. ReleaseCapture releases the thread's, and a combo
         // box opens its menu inside the mouseUp above -- the menu takes the
         // capture to hear clicks outside it, and releasing here took it away
         // again: the menu could then never be dismissed except by choosing.
-        if (GetCapture() == hwnd) ReleaseCapture();
-        self->renderIfDirty();
-        return 0;
+        // And a menu keeps its own, for the same reason.
+        if (session->open && !self->isPopup_ && GetCapture() == hwnd) ReleaseCapture();
+        return settled();
       case WM_MOUSELEAVE:
         // Consumed by the message it produced: re-armed on the next move, or
         // the second exit never arrives.
         self->trackingLeave_ = false;
-        self->router_->mouseExitWindow();
-        self->renderIfDirty();
-        return 0;
+        router.mouseExitWindow();
+        return settled();
       case WM_MOUSEWHEEL: {
         // Wheel coordinates are in SCREEN space, unlike every other mouse
         // message. Using them unconverted sends the event to whatever is at
@@ -1061,11 +1121,16 @@ private:
         POINT p{(short) LOWORD(lp), (short) HIWORD(lp)};
         ScreenToClient(hwnd, &p);
         const float delta = (float) GET_WHEEL_DELTA_WPARAM(wp) / (float) WHEEL_DELTA;
-        self->router_->mouseWheel(self->backing_.toLogical(p.x, p.y), delta, shiftHeld(),
+        router.mouseWheel(self->backing_.toLogical(p.x, p.y), delta, shiftHeld(),
                                   ctrlHeld(), altHeld());
-        self->renderIfDirty();
-        return 0;
+        return settled();
       }
+      // A host's window may be a dialog, and a dialog keeps Tab, Return, Escape
+      // and the arrows for itself unless the window that has the keyboard says it
+      // wants them.
+      case WM_GETDLGCODE:
+        if (router.focused()) return DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS;
+        break;
       // ── Keyboard ───────────────────────────────────────────────────────
       //
       // Windows reports a key twice and means different things each time.
@@ -1081,6 +1146,7 @@ private:
       case WM_SYSKEYDOWN: {
         const bool ctrl = ctrlHeld(), alt = altHeld();
         const int code = self->namedKey((int) wp);
+        self->dropNextChar_ = false;
 
         if (code == KeyPress::None) {
           // ── A modifier combination ──
@@ -1100,6 +1166,10 @@ private:
           // their input method, and taking letters from the virtual key would
           // give an American keyboard to everybody.
           if (!ctrl && !alt) break; // an ordinary letter; WM_CHAR has it
+          // AltGr, which Windows reports as Ctrl and the right-hand Alt. It is
+          // how a German keyboard types @ and a Polish one half its letters, and
+          // WM_CHAR has what it typed. As a shortcut, AltGr+V pasted.
+          if (ctrl && alt && (GetKeyState(VK_RMENU) & 0x8000) != 0) break;
           const uint32_t typed = characterForVirtualKey((int) wp);
           if (typed == 0) break;
           KeyPress key;
@@ -1107,9 +1177,10 @@ private:
           key.shiftDown = shiftHeld();
           key.ctrlDown = ctrl;
           key.altDown = alt;
-          if (self->router_->keyPressed(key)) {
-            self->renderIfDirty();
-            return 0;
+          if (router.keyPressed(key) || !session->open) {
+            // The character it would have typed is already in the queue.
+            if (session->open) self->dropNextChar_ = true;
+            return settled();
           }
           break;
         }
@@ -1119,16 +1190,25 @@ private:
         key.shiftDown = shiftHeld();
         key.ctrlDown = ctrl;
         key.altDown = alt;
-        if (self->router_->keyPressed(key)) {
+        if (router.keyPressed(key) || !session->open) {
           // Return or Escape may have ended the edit, and the host wants its
           // keyboard back the moment nobody is typing.
-          self->syncKeyboardFocus();
-          self->renderIfDirty();
-          return 0;
+          if (session->open) self->syncKeyboardFocus();
+          return settled();
         }
         break;
       }
+      // What Alt with a letter types, after the shortcut it was. Left to Windows,
+      // Alt+F opened the host's File menu as well.
+      case WM_SYSCHAR:
+        if (!self->dropNextChar_) break;
+        self->dropNextChar_ = false;
+        return 0;
       case WM_CHAR: {
+        if (self->dropNextChar_) { // of a shortcut that has been acted on
+          self->dropNextChar_ = false;
+          return 0;
+        }
         // Surrogates arrive as two separate WM_CHARs. Pairing them is what
         // makes anything outside the basic plane -- an emoji in a preset name
         // -- arrive as one character instead of two broken halves.
@@ -1144,6 +1224,8 @@ private:
                ((uint32_t) unit - 0xdc00u);
         }
         self->pendingHighSurrogate_ = 0;
+        // Return, Escape, Ctrl+A: WM_KEYDOWN has delivered those, by name.
+        if (cp < 0x20 || cp == 0x7f) break;
         KeyPress key;
         key.character = cp;
         key.shiftDown = shiftHeld();
@@ -1155,9 +1237,8 @@ private:
         const bool altGr = ctrl && alt && cp >= 0x20;
         key.ctrlDown = ctrl && !altGr;
         key.altDown = alt && !altGr;
-        if (self->router_->keyPressed(key)) {
-          self->renderIfDirty();
-          return 0;
+        if (router.keyPressed(key) || !session->open) {
+          return settled();
         }
         break;
       }
@@ -1213,11 +1294,10 @@ private:
           // fileDragEnter gets its highlight turned off again -- the
           // WM_DROPFILES path never delivers a hover, and a target written
           // against the X11 one would otherwise stay lit forever.
-          self->router_->fileDragMove(files, p);
-          self->router_->filesDropped(files, p);
-          self->renderIfDirty();
+          router.fileDragMove(files, p);
+          router.filesDropped(files, p);
         }
-        return 0;
+        return settled();
       }
 
 #if defined(SONORE_HAS_WIN32_POINTER)
@@ -1236,12 +1316,11 @@ private:
       case WM_POINTERLEAVE:
       case WM_POINTERCAPTURECHANGED:
         if (handleWin32PointerMessage(
-                *self->router_, hwnd, msg, wp,
+                router, hwnd, msg, wp,
                 [self](int x, int y) { return self->backing_.toLogical(x, y); }, shiftHeld(),
                 ctrlHeld(), altHeld())) {
-          if (msg == WM_POINTERDOWN) self->syncKeyboardFocus();
-          self->renderIfDirty();
-          return 0;
+          if (session->open && msg == WM_POINTERDOWN) self->syncKeyboardFocus();
+          return settled();
         }
         break;
 #endif
@@ -1252,10 +1331,15 @@ private:
         //
         // Harmless after a normal release, because the router has already
         // ended that gesture and has nothing captured to tell.
+        if ((HWND) lp == hwnd) return 0; // taken again by us, which is no loss
+        if (self->menuLostTheMouse()) {
+          // A menu that cannot hear a click outside is over.
+          if (const std::function<void()> dismissed = self->onDismissedOutside) dismissed();
+          return 0;
+        }
         detail::noteWin32Mouse(PointerSample::Phase::Cancel, {-1.0f, -1.0f});
-        self->router_->mouseUp({-1.0f, -1.0f});
-        self->renderIfDirty();
-        return 0;
+        router.mouseUp({-1.0f, -1.0f});
+        return settled();
       default:
         break;
     }
@@ -1264,7 +1348,8 @@ private:
 
   HWND hwnd_ = nullptr;
   Component* content_ = nullptr;
-  MouseRouter* router_ = nullptr;
+  std::shared_ptr<WindowSession> session_;
+  MouseRouter* router_ = nullptr; // the session's, while there is one
   Backing backing_;
   uia::RootProvider* uiaRoot_ = nullptr;
   detail::OleDropTarget* oleDrop_ = nullptr;
@@ -1280,8 +1365,19 @@ private:
    *  a rounding every time somebody dragged the window between monitors. */
   float logicalWidth_ = 0.0f, logicalHeight_ = 0.0f;
   Point lastMouse_;
+  /** The user has gone somewhere that this menu will not hear a click from. */
+  bool menuLostTheMouse() const {
+    return session_ && session_->open && isPopup_ && grabsMouse_ &&
+           (GetCapture() != hwnd_ || GetForegroundWindow() != foreground_);
+  }
+
+  HWND foreground_ = nullptr;   // when the menu opened
+  bool dropNextChar_ = false;   // a shortcut's, already acted on
   bool trackingLeave_ = false;
   bool inTick_ = false;
+  int clicks_ = 0; // in a row
+  DWORD lastClickTime_ = 0;
+  int lastClickX_ = 0, lastClickY_ = 0;
   bool isPopup_ = false;
   /** A popup's scale, from the editor that opened it; 0 = the monitor's. */
   float popupScale_ = 0.0f;

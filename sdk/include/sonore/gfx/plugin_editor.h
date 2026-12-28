@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "../param_indication.h"
 #include "../plugin.h"
 #include "concertina.h"
 #include "layout.h"
@@ -69,6 +70,17 @@ struct EditorHost {
   std::function<void(int note, float velocity)> noteOn;
   /** The on-screen key for `note`, a MIDI note number, was let go. */
   std::function<void(int note)> noteOff;
+  /**
+   * [main-thread] Any channel message to the DSP, for what noteOn and noteOff
+   * cannot say: a pitch or modulation wheel, a pedal, or an MPE keyboard's --
+   *
+   *     mpeKeyboard.onMpeMessage = host.sendMidi;
+   *
+   * It arrives with the block's MIDI, in the order sent, and is not reported
+   * to the host. System messages are ignored. Empty when the plugin takes no
+   * MIDI, and in an LV2 host that cannot carry it.
+   */
+  std::function<void(const MidiMessage&)> sendMidi;
 
   /**
    * The user right-clicked parameter `index`. Ask the HOST for its menu.
@@ -88,6 +100,12 @@ struct EditorHost {
    */
   std::function<void(int index, int x, int y)> showContextMenu;
 
+  /** [main-thread] What the host says of parameter `index`, for its control to
+   *  show: mapped to a hardware knob, automated. Null for an index that is no
+   *  parameter; the function itself may be empty. The attachments put its
+   *  colour on their control (Widget::setMark). */
+  std::function<const ParamIndication*(int index)> indication;
+
   /**
    * The plugin instance's presets -- factory and the user's own -- or null.
    *
@@ -100,6 +118,32 @@ struct EditorHost {
    */
   PresetManager* presets = nullptr;
 };
+
+namespace detail {
+/** The host's mark for a parameter, put on its control. */
+inline void showIndication(Widget& control, const EditorHost& host, int index) {
+  if (!host.indication) return;
+  const ParamIndication* said = host.indication(index);
+  control.setMark(Colour::fromARGB(said ? said->colour() : 0));
+}
+
+/** What a control bound to parameter `index` tells of it: which one it is, to
+ *  a host that asks, and the host's own menu on a right click. */
+inline void bindToParameter(Widget& control, const EditorHost& host, int index) {
+  control.setParameterIndex(index);
+  if (!host.showContextMenu) return;
+  const std::function<void(int, int, int)> show = host.showContextMenu;
+  control.setHostMenu([show, index](const MouseEvent& e) {
+    show(index, (int) e.rootPosition.x, (int) e.rootPosition.y);
+  });
+}
+/** The undoing of it, for a control that outlives its attachment. */
+inline void unbindFromParameter(Widget& control) {
+  control.setParameterIndex(-1);
+  control.setHostMenu(nullptr);
+  control.setMark(Colour::fromARGB(0));
+}
+} // namespace detail
 
 /**
  * Binds one Slider to one parameter.
@@ -114,39 +158,59 @@ public:
   /**
    * [main-thread] Bind `slider` to parameter `index`, described by `info`.
    *
-   * Gives the slider the parameter's default, disables it for a read-only
+   * Gives the slider the parameter's default, and its label for a screen
+   * reader unless it has a name already; disables it for a read-only
    * parameter, takes over its onDragStart, onDragEnd and onValueChange, and
    * syncs it to the host's value. `slider` and `info` are kept by reference and
    * must outlive this; `host` is copied.
    */
   SliderAttachment(Slider& slider, const ParamInfo& info, int index, EditorHost host)
       : slider_(slider), info_(info), index_(index), host_(std::move(host)) {
+    detail::bindToParameter(slider_, host_, index_);
     slider_.setDefaultValue((float) toNormalisedValue(info_, info_.defaultValue));
+    if (slider_.accessibleName().empty()) slider_.setAccessibleName(info_.label);
 
     // A read-only parameter is SHOWN here and never set: the slider is
     // disabled, and nothing below reaches the host for it (see uiMayWrite).
     slider_.setEnabled(!info_.readOnly);
+    if (info_.stepCount > 1)
+      slider_.nextStep = [this](float value, bool up) {
+        const int at = stepIndexOf(info_, (float) toPlainValue(info_, value));
+        return (float) toNormalisedValue(info_, stepValueOf(info_, up ? at + 1 : at - 1));
+      };
     slider_.onDragStart = [this]() {
+      open_ = true;
       if (!info_.readOnly && host_.beginGesture) host_.beginGesture(index_);
     };
     slider_.onDragEnd = [this]() {
+      open_ = false;
       if (!info_.readOnly && host_.endGesture) host_.endGesture(index_);
     };
     slider_.onValueChange = [this](float normalised) {
       if (!info_.readOnly && host_.setParameter)
         host_.setParameter(index_, (float) toPlainValue(info_, normalised));
-      if (onDisplayChanged) onDisplayChanged(displayText());
+      showValue();
     };
+    slider_.setAccessibleValueText(displayText());
     sync();
   }
+
+  /** An editor closed in the middle of a drag. A host that is never told the
+   *  drag is over keeps the parameter latched and plays none of its automation. */
+  ~SliderAttachment() {
+    if (open_ && host_.endGesture) host_.endGesture(index_);
+  }
+  SliderAttachment(const SliderAttachment&) = delete; // the slider calls this one
+  SliderAttachment& operator=(const SliderAttachment&) = delete;
 
   /** Pull the current value from the host. Called on the UI tick, so a knob
    *  follows automation and a preset load. */
   void sync() {
+    detail::showIndication(slider_, host_, index_);
     if (!host_.getParameter) return;
-    const float plain = host_.getParameter(index_);
-    slider_.setValue((float) toNormalisedValue(info_, plain), /*notify=*/false);
-    if (onDisplayChanged) onDisplayChanged(displayText());
+    const float before = slider_.value();
+    slider_.setValue((float) toNormalisedValue(info_, host_.getParameter(index_)), /*notify=*/false);
+    if (onDisplayChanged || slider_.value() != before) showValue();
   }
 
   /** The same text the host's generic panel shows, from the same function.
@@ -182,7 +246,7 @@ public:
     // notifying, or it would set the parameter a second time from the value it
     // was just given.
     slider_.setValue((float) toNormalisedValue(info_, plain), /*notify=*/false);
-    if (onDisplayChanged) onDisplayChanged(displayText());
+    showValue();
     return true;
   }
 
@@ -191,8 +255,17 @@ public:
   std::function<void(const std::string&)> onDisplayChanged;
 
 private:
+  /** The value as text, to a screen reader and to whoever listens. A reader
+   *  was told the knob's own 0..1: 1 kHz was "5%". */
+  void showValue() {
+    const std::string text = displayText();
+    slider_.setAccessibleValueText(text);
+    if (onDisplayChanged) onDisplayChanged(text);
+  }
+
   Slider& slider_;
   const ParamInfo& info_;
+  bool open_ = false;
   int index_;
   EditorHost host_;
 };
@@ -218,6 +291,7 @@ public:
    *  minimum or the maximum. `button` and `info` must outlive this. */
   ButtonAttachment(Button& button, const ParamInfo& info, int index, EditorHost host)
       : button_(button), info_(info), index_(index), host_(std::move(host)) {
+    detail::bindToParameter(button_, host_, index_);
     button_.setToggleable(true);
     button_.setAccessibleName(info_.label);
     button_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
@@ -240,6 +314,7 @@ public:
   /** Pull the host's value -- on at or above the middle of the range -- without
    *  calling onToggle. Called on the UI tick. */
   void sync() {
+    detail::showIndication(button_, host_, index_);
     if (!host_.getParameter) return;
     const float plain = host_.getParameter(index_);
     // The MIDPOINT, not equality with maxValue. A host that automates this
@@ -272,19 +347,28 @@ private:
 class ComboAttachment {
 public:
   /** [main-thread] Bind `box` to the stepped parameter `index`: its items become
-   *  the value names (a step's number where a name is missing), it is disabled
-   *  for a read-only parameter and synced now. Each choice is one complete
+   *  the value names (the step's value, as the host shows it, where there is no
+   *  name), a screen reader is given the parameter's label unless the box has a
+   *  name already, it is disabled for a read-only parameter and synced now. Each choice is one complete
    *  edit. `box` and `info` must outlive this. */
   ComboAttachment(ComboBox& box, const ParamInfo& info, int index, EditorHost host)
       : box_(box), info_(info), index_(index), host_(std::move(host)) {
+    detail::bindToParameter(box_, host_, index_);
     std::vector<std::string> items;
     for (int i = 0; i < info_.stepCount; ++i) {
       // valueNames is a BARE POINTER with its own count, and bounds-checking
       // against stepCount instead reads past the end of any table with fewer
       // entries than the control has steps.
       if (info_.valueNames && i < info_.numValueNames) items.push_back(info_.valueNames[i]);
-      else items.push_back(std::to_string(i));
+      else {
+        // The value and not its place in the list: a control from 2 to 8 in
+        // four steps read 0, 1, 2, 3 beside a host that said 2, 4, 6, 8.
+        char text[64];
+        formatParamValue(info_, stepValueOf(info_, i), text, sizeof(text));
+        items.push_back(text);
+      }
     }
+    if (box_.accessibleName().empty()) box_.setAccessibleName(info_.label);
     box_.setItems(std::move(items));
     box_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
     box_.onChange = [this](int selected) {
@@ -307,6 +391,7 @@ public:
   /** Select the step the host's value is on, without calling onChange. Does
    *  nothing for a parameter with no steps. Called on the UI tick. */
   void sync() {
+    detail::showIndication(box_, host_, index_);
     if (!host_.getParameter || info_.stepCount <= 0) return;
     box_.setSelectedIndex(stepIndexOf(info_, host_.getParameter(index_)), /*notify=*/false);
   }
@@ -366,6 +451,11 @@ public:
   static constexpr float kSwitchWidth = 96.0f;
   /** The height of the on-screen keyboard an instrument gets along the bottom. */
   static constexpr float kKeyboardHeight = 64.0f;
+
+  /** Closed with a key still down. Nobody else can end that note. */
+  ~GenericEditor() override {
+    if (keyboard_) keyboard_->allNotesOff();
+  }
 
   /**
    * [main-thread] A row for each of `numParams` parameters: a switch for two

@@ -292,7 +292,11 @@ private:
   static OSStatus renderCallback(void* refCon, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* ts, UInt32,
                                  UInt32 frames, AudioBufferList* io) {
     auto* self = static_cast<RemoteIo*>(refCon);
-    if (frames > kMaxFrames || !io || io->mNumberBuffers < 1 || !io->mBuffers[0].mData) return noErr;
+    if (!io || io->mNumberBuffers < 1 || !io->mBuffers[0].mData) return noErr;
+    if (frames > kMaxFrames) { // silence, and not what the buffer held before
+      std::memset(io->mBuffers[0].mData, 0, io->mBuffers[0].mDataByteSize);
+      return noErr;
+    }
     // The microphone first, so the block that reads it hears this cycle's.
     AudioRing* ring = self->ring_.load(std::memory_order_acquire);
     if (self->record_ && ring) {

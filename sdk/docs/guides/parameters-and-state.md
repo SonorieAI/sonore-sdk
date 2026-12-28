@@ -28,6 +28,13 @@ value again through `sonore::parseParamValue`. The wrappers and the native
 editor both use them, and a web page's `sonore.format` follows the same rule,
 so the host's readout, the knob and the page never disagree.
 
+**Do not add a bypass of your own.** An effect has one in every format already:
+it is the host's own bypass button, it fades instead of clicking, it keeps the
+plugin's latency, and it is saved with the session. A parameter called "Bypass"
+beside it is a second one in the host's list. Add a control like it only when it
+means something else, such as leaving one stage out, and name it after that. An
+instrument has none; hosts switch a track off themselves.
+
 ## Automation inside a block
 
 By default a host's parameter changes take effect once per block, each at the
@@ -62,7 +69,9 @@ A host only knows a session changed when the host changed something itself. A
 plugin that changes its own state where the wrapper cannot see it (a file
 opened from its native editor, a choice the DSP makes by itself) must say so,
 or the DAW closes without offering to save. It does that by declaring
-`consumeStateDirty()`, which returns true once per change. A file a web page
+`consumeStateDirty()`, which returns true once per change. It is asked on the
+audio thread, after each block, so a change made on another thread goes through
+an atomic, as below. A file a web page
 picks with `sonore.chooseFile` already marks the session in CLAP and VST3; the
 example declares the hook anyway, which costs nothing.
 
@@ -129,7 +138,7 @@ struct SonoreDsp {
   // CHANGED meaning is read by the version that wrote it.
   void saveState(sonore::StateBag& bag) const {
     bag.setInt("stateVersion", 2);
-    bag.setString("curvePath", curvePath);
+    bag.setFile("curvePath", curvePath);
   }
   void loadState(const sonore::StateBag& bag) {
     const int64_t version = bag.getInt("stateVersion", 1);
@@ -174,6 +183,23 @@ What a later version of the plugin can rely on when it opens an older session:
 - **The SDK's own blob** is versioned too, and a blob written by a NEWER build
   is refused rather than half-read.
 
+A path goes in with `setFile()` and comes out with `getString()`. The bag then
+knows it for a file, and an LV2 host keeps the file itself with a session or a
+preset: `loadState` gets the path it has there, on another machine too. A
+session saved with `setString()` still opens.
+
+The other formats keep the path alone, and the file may have moved or the
+project come from another computer. `sonore::findMovedFile(path, folders)` in
+`files.h` answers where it is now: at the path, or under one of the folders you
+give it, such as `sonore::homeDirectory()`. When it finds nothing, keep the
+saved path and save it again, so the session still opens where the file is, and
+tell the user which file is missing. The sampler example does both.
+
+`loadState()` is not only for opening a session. Many hosts restore the whole
+state to undo one turn of a knob, with notes sounding. Return early when the
+file it names is the one you already have loaded; reading it again takes time
+and stops what is playing.
+
 `sonore::StateBag::has()` tells a key that was saved empty from one that was
 never saved.
 
@@ -207,7 +233,7 @@ sonore::AudioProcessorValueTreeState::ParameterLayout createLayout() {
                                             RangedAudioParameter::Attributes().withLabel("Hz")),
       std::make_unique<AudioParameterChoice>(
           "mode", "Mode", std::vector<std::string>{"Lowpass", "Bandpass", "Highpass"}, 0),
-      std::make_unique<AudioParameterBool>("bypass", "Bypass", false));
+      std::make_unique<AudioParameterBool>("invert", "Invert", false));
 }
 
 int main() {

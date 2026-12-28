@@ -19,12 +19,14 @@
 #include <vector>
 
 #include <sonore/commands.h>
+#include <sonore/gfx/audio_display.h>
 #include <sonore/gfx/bitmap.h>
 #include <sonore/gfx/colour_selector.h>
 #include <sonore/gfx/containers.h>
 #include <sonore/gfx/file_chooser.h>
 #include <sonore/gfx/graphics.h>
 #include <sonore/gfx/key_mapping_editor.h>
+#include <sonore/gfx/lookandfeel_versions.h>
 #include <sonore/gfx/menu_bar.h>
 #include <sonore/gfx/multi_document.h>
 #include <sonore/gfx/side_panel.h>
@@ -237,26 +239,26 @@ void testColourSelector() {
   std::printf("ColourSelector\n");
 
   // Known vectors for the conversion the square is drawn from.
-  check(detail::selectorHsvToColour(0.0f, 1.0f, 1.0f) == Colour(255, 0, 0), "hsv(0,1,1) is red");
-  check(detail::selectorHsvToColour(1.0f / 3.0f, 1.0f, 1.0f) == Colour(0, 255, 0), "hsv(120deg,1,1) is green");
-  check(detail::selectorHsvToColour(2.0f / 3.0f, 1.0f, 1.0f) == Colour(0, 0, 255), "hsv(240deg,1,1) is blue");
-  check(detail::selectorHsvToColour(0.5f, 0.5f, 1.0f) == Colour(128, 255, 255), "hsv(180deg,0.5,1) is (128,255,255)");
-  check(detail::selectorHsvToColour(0.0f, 0.0f, 0.5f) == Colour(128, 128, 128), "zero saturation is grey");
+  check(sonore::gfx::detail::selectorHsvToColour(0.0f, 1.0f, 1.0f) == Colour(255, 0, 0), "hsv(0,1,1) is red");
+  check(sonore::gfx::detail::selectorHsvToColour(1.0f / 3.0f, 1.0f, 1.0f) == Colour(0, 255, 0), "hsv(120deg,1,1) is green");
+  check(sonore::gfx::detail::selectorHsvToColour(2.0f / 3.0f, 1.0f, 1.0f) == Colour(0, 0, 255), "hsv(240deg,1,1) is blue");
+  check(sonore::gfx::detail::selectorHsvToColour(0.5f, 0.5f, 1.0f) == Colour(128, 255, 255), "hsv(180deg,0.5,1) is (128,255,255)");
+  check(sonore::gfx::detail::selectorHsvToColour(0.0f, 0.0f, 0.5f) == Colour(128, 128, 128), "zero saturation is grey");
   {
     float h = 0.9f, s = 0.0f, v = 0.0f;
-    detail::selectorColourToHsv(Colour(255, 128, 0), h, s, v);
+    sonore::gfx::detail::selectorColourToHsv(Colour(255, 128, 0), h, s, v);
     check(approx(h * 360.0f, 30.1f, 0.2f) && approx(s, 1.0f) && approx(v, 1.0f), "orange reads back as 30 degrees, full");
     float h2 = 0.42f, s2 = 0.7f, v2 = 0.3f;
-    detail::selectorColourToHsv(Colour(0, 0, 0), h2, s2, v2);
+    sonore::gfx::detail::selectorColourToHsv(Colour(0, 0, 0), h2, s2, v2);
     check(h2 == 0.42f && s2 == 0.7f && v2 == 0.0f, "black keeps the hue and saturation it had");
   }
   Colour parsed;
-  check(detail::selectorParseHex("#3366cc", parsed) && parsed == Colour(0x33, 0x66, 0xCC, 0xFF), "hex #3366cc parses opaque");
-  check(detail::selectorParseHex("80FF0000", parsed) && parsed == Colour(255, 0, 0, 0x80), "eight digits are AARRGGBB");
-  check(detail::selectorParseHex("0xf0a", parsed) && parsed == Colour(0xFF, 0x00, 0xAA), "three digits double up");
+  check(sonore::gfx::detail::selectorParseHex("#3366cc", parsed) && parsed == Colour(0x33, 0x66, 0xCC, 0xFF), "hex #3366cc parses opaque");
+  check(sonore::gfx::detail::selectorParseHex("80FF0000", parsed) && parsed == Colour(255, 0, 0, 0x80), "eight digits are AARRGGBB");
+  check(sonore::gfx::detail::selectorParseHex("0xf0a", parsed) && parsed == Colour(0xFF, 0x00, 0xAA), "three digits double up");
   Colour untouched(1, 2, 3);
-  check(!detail::selectorParseHex("12G456", untouched) && untouched == Colour(1, 2, 3), "a bad digit leaves the colour alone");
-  check(!detail::selectorParseHex("1234", untouched), "four digits is not a colour");
+  check(!sonore::gfx::detail::selectorParseHex("12G456", untouched) && untouched == Colour(1, 2, 3), "a bad digit leaves the colour alone");
+  check(!sonore::gfx::detail::selectorParseHex("1234", untouched), "four digits is not a colour");
 
   Widget root;
   root.setFont(g_font);
@@ -277,7 +279,7 @@ void testColourSelector() {
   sel.setHSV(2.0f / 3.0f, 0.2f, 0.3f, false);
   check(changes == 0, "a quiet setHSV is not reported");
   click(router, sel.localToRoot(sel.colourSpacePoint(0.75f, 0.6f)));
-  check(sameColour(sel.currentColour(), detail::selectorHsvToColour(2.0f / 3.0f, 0.75f, 0.6f), 1),
+  check(sameColour(sel.currentColour(), sonore::gfx::detail::selectorHsvToColour(2.0f / 3.0f, 0.75f, 0.6f), 1),
         "a click in the square picks the colour under it");
   check(approx(sel.saturation(), 0.75f, 0.005f) && approx(sel.brightness(), 0.6f, 0.005f), "saturation and brightness follow the click");
   check(approx(sel.hue(), 2.0f / 3.0f, 1e-4f), "the hue is not touched by the square");
@@ -293,10 +295,10 @@ void testColourSelector() {
   {
     Bitmap bmp = render(root);
     const Point probe = sel.localToRoot(sel.colourSpacePoint(0.25f, 0.9f));
-    const Colour want = detail::selectorHsvToColour(0.1f, 0.25f, 0.9f);
+    const Colour want = sonore::gfx::detail::selectorHsvToColour(0.1f, 0.25f, 0.9f);
     check(sameColour(pixel(bmp, probe), want, 10), "the drawn square at s=.25 v=.9 is that colour");
     const Point probe2 = sel.localToRoot(sel.colourSpacePoint(0.9f, 0.2f));
-    check(sameColour(pixel(bmp, probe2), detail::selectorHsvToColour(0.1f, 0.9f, 0.2f), 10),
+    check(sameColour(pixel(bmp, probe2), sonore::gfx::detail::selectorHsvToColour(0.1f, 0.9f, 0.2f), 10),
           "and at s=.9 v=.2");
     const Rect strip = sel.hueStripBounds();
     const Point mid = sel.localToRoot({strip.centre().x, strip.y + strip.h * (1.0f / 3.0f)});
@@ -310,7 +312,7 @@ void testColourSelector() {
     const Rect strip = sel.hueStripBounds();
     click(router, sel.localToRoot({strip.centre().x, strip.y + strip.h * 0.5f}));
     check(approx(sel.hue(), 0.5f, 0.01f), "a click halfway down the strip is 180 degrees");
-    check(sameColour(sel.currentColour(), detail::selectorHsvToColour(sel.hue(), 0.75f, 0.6f), 1),
+    check(sameColour(sel.currentColour(), sonore::gfx::detail::selectorHsvToColour(sel.hue(), 0.75f, 0.6f), 1),
           "and keeps the saturation and brightness");
     // The keyboard: the strip now has focus.
     const float before = sel.hue();
@@ -381,6 +383,41 @@ void testColourSelector() {
   AccessibleInfo info = sel.accessibleInfo();
   check(info.role == AccessibleRole::Group && info.value == sel.hexString() && info.name == "Colour",
         "a reader hears the selector as a group reading its hex code");
+
+  // The hue has two reds, and near black a code says little of the hue. What
+  // the code does not hold is the selector's, whatever else moves.
+  sel.setHSV(1.0f, 1.0f, 1.0f, false);
+  sel.channelSlider(3).setValue(0.25f);
+  check(sel.hue() == 1.0f, "the alpha slider leaves the hue strip where it is");
+  sel.setHSV(0.55f, 0.8f, 0.01f, false);
+  sel.channelSlider(3).setValue(0.75f);
+  check(sel.hue() == 0.55f && sel.saturation() == 0.8f, "near black as well, where the code no longer says the hue");
+
+  // A slider's steps are the 256 there are: a finer one never left its place.
+  sel.setCurrentColour(Colour(100, 100, 100), false);
+  router.setFocus(&sel.channelSlider(0));
+  press(router, KeyPress::Up, false, true);
+  check(sel.currentColour().r == 101, "Shift+Up on a channel is one step of it");
+  press(router, KeyPress::Down, false, true);
+  press(router, KeyPress::Down, false, true);
+  check(sel.currentColour().r == 99, "and Shift+Down one back");
+
+  // Swatches given before the selector has a size, as a constructor does.
+  {
+    ColourSelector early;
+    early.setSwatches(std::vector<Colour>(20, Colour(1, 2, 3)));
+    early.setBounds({0.0f, 0.0f, 300.0f, 380.0f});
+    const Rect first = early.colourSpaceBounds();
+    const Rect last = early.swatchBounds(19);
+    early.setBounds({0.0f, 0.0f, 300.0f, 380.0f});
+    early.resized();
+    std::printf("       square %.0f px high at the first layout, %.0f at the second; last swatch ends at %.0f\n",
+                first.h, early.colourSpaceBounds().h, last.bottom());
+    check(first.h > 100.0f && first.h == early.colourSpaceBounds().h && last.bottom() <= 380.0f,
+          "twenty swatches take their two rows at the first layout");
+    early.setBounds({0.0f, 0.0f, 120.0f, 380.0f});
+    check(early.swatchBounds(19).bottom() <= 380.0f, "and as many as a narrower one needs");
+  }
 
   // No alpha channel: alpha is forced opaque and the slider is gone.
   ColourSelector opaque(ColourSelector::showColourspace | ColourSelector::showSliders);
@@ -587,11 +624,12 @@ struct TestMenus : MenuBarModel {
   std::vector<std::string> names = {"&File", "Edit", "View"};
   std::vector<std::pair<int, int>> chosen;
   std::vector<bool> activations;
+  std::string firstItem = "New";
   std::vector<std::string> getMenuBarNames() override { return names; }
   PopupMenu getMenuForIndex(int index, const std::string&) override {
     PopupMenu m;
     if (index == 0) {
-      m.addItem(1, "New");
+      m.addItem(1, firstItem);
       m.addItem(2, "Open");
       m.addSeparator();
       m.addItem(3, "Quit");
@@ -690,6 +728,12 @@ void testMenuBar() {
   check(model.chosen.size() == before + 1 && model.chosen.back() == std::make_pair(1, 0), "Return chooses New");
   check(!bar.isKeyboardActive() && router.focused() == &field, "choosing ends menu mode and gives the field its keys back");
 
+  // A click away from it all is the end of the visit, not a step back in it.
+  type(router, 'f', false, false, true);
+  click(router, {500.0f, 300.0f});
+  check(!menu.isOpen() && !bar.isKeyboardActive() && bar.highlightedIndex() == -1 && router.focused() == &field,
+        "a click outside a menu opened with Alt leaves the bar, and the field has its keys back");
+
   // Alt+E then a letter: type-ahead inside the menu.
   type(router, 'e', false, false, true);
   type(router, 'c');
@@ -711,6 +755,47 @@ void testMenuBar() {
     AccessibleInfo info = bar.accessibleInfo();
     check(info.role == AccessibleRole::Group && info.value == "File", "a reader hears the open menu's name, without the &");
     press(router, KeyPress::Escape);
+  }
+
+  // Another model while the bar is being driven: the first hears it is over,
+  // and the second is not told of an end it had no beginning of.
+  {
+    TestMenus other;
+    router.setFocus(&field);
+    model.activations.clear();
+    press(router, KeyPress::F10);
+    bar.setModel(&other);
+    check(model.activations.size() == 2 && !model.activations[1] && !bar.isKeyboardActive() &&
+              router.focused() == &field,
+          "a bar given another model tells the first it is idle again");
+    press(router, KeyPress::F10);
+    press(router, KeyPress::Escape);
+    check(other.activations.size() == 2 && other.activations[0] && !other.activations[1], "and starts anew with it");
+    bar.setModel(&model);
+  }
+  {
+    std::unique_ptr<TestMenus> brief(new TestMenus());
+    bar.setModel(brief.get());
+    press(router, KeyPress::F10);
+    brief.reset();
+    check(!bar.isKeyboardActive() && router.focused() == &field, "a model destroyed under a bar gives the keys back");
+    bar.setModel(&model);
+  }
+
+  // Letters that are not ASCII, one above another's bytes.
+  {
+    TestMenus russian;
+    russian.names = {"&\xD0\xA4\xD0\xB0\xD0\xB9\xD0\xBB", "\xC3\x89" "dition"}; // Файл, Édition
+    bar.setModel(&russian);
+    type(router, 0x444, false, false, true); // ф
+    check(bar.openMenuIndex() == 0, "Alt and a Cyrillic letter opens the menu it marks");
+    press(router, KeyPress::Escape);
+    press(router, KeyPress::Escape);
+    type(router, 0xE9, false, false, true); // é
+    check(bar.openMenuIndex() == 1, "and an accented one its own");
+    press(router, KeyPress::Escape);
+    press(router, KeyPress::Escape);
+    bar.setModel(&model);
   }
 
   // The model changes its names.
@@ -748,6 +833,31 @@ void testMenuBar() {
   check(burger.accessibleInfo().role == AccessibleRole::List && burger.accessibleInfo().value == "Cut",
         "a reader hears the burger as a list reading the selected item");
   check(inkedPixels(render(side), Colour(40, 40, 40)) > 500, "the burger renders");
+
+  // Rows made again under a press are other rows.
+  {
+    const size_t so = model.chosen.size();
+    sideRouter.mouseDown(centreOf(burger, burger.rowBounds(1)));
+    model.firstItem = "Revert";
+    model.menuItemsChanged();
+    sideRouter.mouseUp(centreOf(burger, burger.rowBounds(1)));
+    check(model.chosen.size() == so, "a row that came under the button by itself is not chosen");
+    sideRouter.mouseDown(centreOf(burger, burger.rowBounds(1)));
+    model.menuItemsChanged();
+    sideRouter.mouseUp(centreOf(burger, burger.rowBounds(1)));
+    check(model.chosen.size() == so + 1, "one that is still the same is");
+    model.firstItem = "New";
+    model.menuItemsChanged();
+  }
+  // The wheel at the end of the list is the page's.
+  {
+    burger.setBounds({0.0f, 0.0f, 220.0f, 200.0f});
+    MouseEvent at;
+    check(!burger.mouseWheel(at, 1.0f) && burger.mouseWheel(at, -1.0f), "a list at its top passes the wheel on");
+    for (int i = 0; i < 20; ++i) burger.mouseWheel(at, -1.0f);
+    check(!burger.mouseWheel(at, -1.0f), "and at its end");
+    burger.setBounds({0.0f, 0.0f, 220.0f, 600.0f});
+  }
 
   // The model goes away first: both components let go of it.
   {
@@ -1123,6 +1233,14 @@ void testKeyMappingEditor() {
   check(editor.selectedRow() == 6, "End then Up skips the Transport heading");
   check(editor.accessibleInfo().value == editor.rowText(6), "a reader hears the selected row");
 
+  {
+    editor.setBounds({0.0f, 0.0f, 600.0f, 120.0f});
+    MouseEvent at;
+    for (int i = 0; i < 20; ++i) editor.mouseWheel(at, 1.0f);
+    check(!editor.mouseWheel(at, 1.0f) && editor.mouseWheel(at, -1.0f), "the list at its top passes the wheel on");
+    editor.setBounds({0.0f, 0.0f, 600.0f, 500.0f});
+  }
+
   // Settings round trip, then reset to defaults through the button.
   const std::string saved = cm.saveMappings();
   click(router, centreOf(editor.resetButton()));
@@ -1190,6 +1308,16 @@ void testFileComponents() {
   check(fileName(list.selectedFile()) == "notes.txt", "typing n jumps to notes.txt");
   type(router, 'S');
   check(fileName(list.selectedFile()) == "song.WAV", "and S to song.WAV");
+  {
+    const std::string accented = joinPath(base, "\xC3\x89" "cho.txt"); // Écho
+    writeFile(accented, {1});
+    list.setDirectory(base);
+    type(router, 0xE9);
+    check(list.selectedFile() == accented, "and an accented letter to the name it begins");
+    pathio::remove(accented.c_str());
+    list.setDirectory(base);
+    type(router, 'S');
+  }
   press(router, KeyPress::Return);
   check(chosenFile == joinPath(base, "song.WAV"), "Return on a file chooses it");
   list.setFileFilter({".wav"});
@@ -1474,6 +1602,8 @@ void testHiddenFocus() {
                 name.getText().c_str(), returns);
   check(!taken && name.getText() == "Pad" && returns == 0, msg);
   press(router, KeyPress::Tab);
+  check(router.focused() == &tabs, "Tab goes on to the strip, which the arrows turn the pages from");
+  press(router, KeyPress::Tab);
   check(router.focused() == &knob, "and Tab goes on from the page that is showing");
 }
 
@@ -1521,6 +1651,29 @@ void testHandlersThatDelete() {
     check(deletedByOwnHandler<Slider>([](Slider& s, Kill k) { s.onDragEnd = [k] { k(); }; },
                                       [](MouseRouter& r, Slider& s, Component&) { click(r, centreOf(s)); }),
           "a slider deleted by its onDragEnd");
+    check(deletedByOwnHandler<WaveformView>(
+              [](WaveformView& w, Kill k) {
+                w.setSelection(0.2f, 0.4f);
+                w.onSelectionChange = [k](float, float) { k(); };
+                w.onClick = [](float) {};
+              },
+              [](MouseRouter& r, WaveformView& w, Component&) { click(r, centreOf(w)); }),
+          "a waveform deleted by its onSelectionChange, as a click clears the selection");
+    {
+      Component content;
+      SidePanel* side = new SidePanel("Settings", 200.0f, true, &content);
+      side->setBounds({0, 0, 400, 300});
+      SidePanel* gone = side;
+      side->onPanelMove = [&side] {
+        SidePanel* p = side;
+        side = nullptr;
+        delete p;
+      };
+      gone->showOrHide(true, 0.0);
+      for (int i = 1; i < 20 && side; ++i) gone->tick(i * 0.03);
+      check(side == nullptr, "a drawer deleted by its onPanelMove");
+      delete side;
+    }
     check(deletedByOwnHandler<RangeSlider>([](RangeSlider& s, Kill k) { s.onDragEnd = [k] { k(); }; },
                                            [](MouseRouter& r, RangeSlider& s, Component&) {
                                              click(r, centreOf(s));
@@ -1688,7 +1841,349 @@ void testHandlersThatDelete() {
   }
 }
 
+// A choice longer than its box ran on over the arrow and was cut off by the
+// next control: "24G1WG4 (NVIDIA High Definition A" in a device list.
+void testLongChoice() {
+  if (!g_font.isValid()) return;
+  const std::string name = "24G1WG4 (NVIDIA High Definition Audio)";
+  const std::string dots = "\xE2\x80\xA6";
+  check(g_font.fitted(name, 1000.0f) == name && g_font.fitted("", 5.0f).empty() && g_font.fitted(name, 1.0f).empty(),
+        "text that fits is left alone, and none is drawn where nothing fits");
+  bool within = true, whole = true;
+  size_t longest = 0;
+  // An e with a separate acute after every one: never an e without its accent.
+  std::string accents;
+  for (int i = 0; i < 20; ++i) accents += "e\xCC\x81";
+  for (float w = 32.0f; w < 200.0f; w += 3.0f) {
+    const std::string cut = g_font.fitted(name, w), marked = g_font.fitted(accents, w);
+    const size_t shown = cut == name ? cut.size() : cut.size() - 2; // the ellipsis is one character
+    within = within && g_font.stringWidth(cut) <= w && shown >= longest &&
+             (cut == name || (cut.size() > 3 && cut.substr(cut.size() - 3) == dots && cut[cut.size() - 4] != ' '));
+    longest = shown;
+    if (marked != accents) whole = whole && marked.size() >= 3 && (marked.size() - 3) % 3 == 0;
+  }
+  check(within, "a longer name ends in an ellipsis, inside the width, with more of it the wider it gets");
+  check(whole, "...and is never cut between a letter and its accent");
+
+  LookAndFeel plain;
+  LookAndFeel_V1 v1;
+  LookAndFeel_V2 v2;
+  LookAndFeel_V3 v3;
+  LookAndFeel_V4 v4;
+  int over = 0;
+  for (LookAndFeel* look : {(LookAndFeel*) &plain, (LookAndFeel*) &v1, (LookAndFeel*) &v2, (LookAndFeel*) &v3, (LookAndFeel*) &v4}) {
+    Bitmap longOne(200, 24), shortOne(200, 24);
+    const Rect box(0.0f, 0.0f, 140.0f, 24.0f);
+    {
+      Graphics g(longOne);
+      look->drawComboBox(g, box, name, g_font, WidgetState{});
+    }
+    {
+      Graphics g(shortOne);
+      look->drawComboBox(g, box, "A", g_font, WidgetState{});
+    }
+    bool same = true;
+    for (int y = 0; y < 24; ++y)
+      for (int px = 124; px < 200; ++px) {
+        const PremulColour a = longOne.pixelAt(px, y), b = shortOne.pixelAt(px, y);
+        same = same && a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+      }
+    if (!same) ++over;
+  }
+  char text[120];
+  std::snprintf(text, sizeof(text), "a drop-down's arrow is clear of a long choice in every look (%d of 5 drawn over)", over);
+  check(over == 0, text);
+}
+
 } // namespace
+
+namespace {
+
+/** What the single-line field and the one of several lines both do. */
+template <typename Field>
+void testTyping(const char* kind) {
+  std::printf("%s: words and undo\n", kind);
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 500.0f, 300.0f});
+  Field field;
+  root.addChild(&field);
+  field.setBounds({10.0f, 10.0f, 400.0f, 100.0f});
+  MouseRouter router(root);
+  router.setFocus(&field);
+  int unhandled = 0, changes = 0;
+  router.onUnhandledKey = [&](const KeyPress&) {
+    ++unhandled;
+    return false;
+  };
+  field.onTextChange = [&](const std::string&) { ++changes; };
+#if defined(__APPLE__)
+  const bool mac = true;
+#else
+  const bool mac = false;
+#endif
+  const auto word = [&](int code, bool shift = false) { press(router, code, !mac, shift, mac); };
+  const auto write = [&](const char* text) {
+    for (const char* c = text; *c; ++c) type(router, (uint32_t) (unsigned char) *c);
+  };
+
+  // ── Nothing there ──
+  press(router, KeyPress::Backspace);
+  press(router, KeyPress::Delete);
+  check(changes == 0, "Backspace and Delete with nothing to take are no change");
+  type(router, 'z', true);
+  type(router, 'y', true);
+  check(unhandled == 2, "with nothing typed Ctrl+Z and Ctrl+Y are the editor's or the host's");
+
+  // ── Words ──
+  field.setText("one two, three_4  end");
+  std::vector<int> stops;
+  for (int i = 0; i < 5; ++i) {
+    word(KeyPress::Left);
+    stops.push_back(field.caretPosition());
+  }
+  check(stops == std::vector<int>({18, 9, 7, 4, 0}), "back a word at a time: to where each begins");
+  stops.clear();
+  for (int i = 0; i < 5; ++i) {
+    word(KeyPress::Right);
+    stops.push_back(field.caretPosition());
+  }
+  check(stops == (mac ? std::vector<int>({3, 7, 8, 16, 21}) : std::vector<int>({4, 7, 9, 18, 21})),
+        "and on, as the platform has it");
+  word(KeyPress::Left, true);
+  check(field.selectedText() == "end", "with Shift it selects");
+  press(router, KeyPress::End);
+  word(KeyPress::Backspace);
+  check(field.getText() == "one two, three_4  ", "a word deleted backwards");
+  press(router, KeyPress::Home);
+  word(KeyPress::Delete);
+  check(field.getText() == (mac ? " two, three_4  " : "two, three_4  "), "and forwards");
+  type(router, 'z', true);
+  type(router, 'z', true);
+  check(field.getText() == "one two, three_4  end" && !field.canUndo(), "both come back with Ctrl+Z");
+
+  // ── Typing ──
+  field.setText("");
+  check(!field.canUndo() && !field.canRedo(), "a text set by the owner starts afresh");
+  changes = 0;
+  write("low pass at");
+  type(router, 'z', true);
+  const std::string first = field.getText();
+  type(router, 'z', true);
+  const std::string second = field.getText();
+  type(router, 'z', true);
+  check(first == "low pass " && second == "low " && field.isEmpty(), "typing comes back a word at a time");
+  check(changes == 14, "each step reported as a change");
+  unhandled = 0;
+  type(router, 'z', true);
+  check(unhandled == 0 && field.isEmpty(), "one press too many is still the field's, not the editor's");
+  type(router, 'Z', true, true);
+  type(router, 'y', true);
+  check(field.getText() == "low pass " && field.caretPosition() == 9, "Ctrl+Shift+Z and Ctrl+Y put it back");
+  write("x");
+  check(!field.canRedo() && !field.redo(), "a new edit ends what could be put back");
+
+  // ── A selection typed over, and the caret moved between ──
+  field.setText("saw lead");
+  field.selectAll();
+  write("pad");
+  field.undo();
+  check(field.getText() == "saw lead" && !field.canUndo(), "typing over a selection is one step, and brings it back");
+  field.redo();
+  press(router, KeyPress::Left);
+  write("in");
+  field.undo();
+  check(field.getText() == "pad", "what is typed after the caret moved is a step of its own");
+  const std::string same = field.getText();
+  field.setText(same);
+  check(field.canUndo(), "the same text set again, as a model does, keeps what can be undone");
+  press(router, KeyPress::End);
+  for (int i = 0; i < 3; ++i) press(router, KeyPress::Backspace);
+  field.undo();
+  check(field.getText() == "pad", "characters deleted one after another come back together");
+  field.setReadOnly(true);
+  check(!field.undo() && field.getText() == "pad", "nothing is undone in a read-only field");
+  field.setReadOnly(false);
+
+  // ── An emoji is one character to all of it ──
+  const std::string family = u8"\U0001F468\u200D\U0001F469\u200D\U0001F467";
+  field.setText("a " + family);
+  word(KeyPress::Backspace);
+  check(field.getText() == "a ", "a word deleted never leaves half an emoji");
+  field.undo();
+  check(field.getText() == "a " + family, "and it comes back whole");
+
+  // ── Against a plain record of every text ──
+  uint32_t seed = 99;
+  const auto random = [&](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+  field.setText("start");
+  bool sound = true;
+  for (int round = 0; round < 60 && sound; ++round) {
+    for (int k = 0; k < 40; ++k) {
+      switch (random(9)) {
+        case 0: press(router, KeyPress::Backspace); break;
+        case 1: press(router, KeyPress::Delete); break;
+        case 2: press(router, KeyPress::Left, false, random(2) != 0); break;
+        case 3: press(router, KeyPress::Right, false, random(2) != 0); break;
+        case 4: word(random(2) ? KeyPress::Backspace : KeyPress::Left); break;
+        case 5: type(router, ' '); break;
+        default: type(router, 'a' + random(2)); break;
+      }
+    }
+    const std::string end = field.getText();
+    int back = 0;
+    while (field.undo()) ++back;
+    sound = sound && field.getText() == "start";
+    for (int k = 0; k < back; ++k) sound = field.redo() && sound;
+    sound = sound && !field.redo() && field.getText() == end;
+    field.setText("");
+    field.setText("start");
+  }
+  check(sound, "2400 random edits: all undone is the text there was, all redone the one there is");
+}
+
+void testTextFields() {
+  testTyping<TextEditor>("TextEditor");
+  testTyping<TextArea>("TextArea");
+
+  std::printf("TextArea: selecting by words and paragraphs\n");
+  TextArea notes;
+  notes.setFont(g_font);
+  notes.setBounds({0.0f, 0.0f, 600.0f, 200.0f});
+  const std::string text = "first second third\nanother line\nlast";
+  notes.setText(text);
+  const auto at = [&](int index) {
+    const Rect box = notes.inputCharacterBounds((size_t) index);
+    MouseEvent e;
+    e.position = {box.x + 0.5f, box.centre().y};
+    return e;
+  };
+  if (g_font.typeface()) {
+    MouseEvent e = at(8);
+    e.clickCount = 2;
+    notes.mouseDown(e);
+    e = at(9);
+    notes.mouseDrag(e);
+    check(notes.selectedText() == "second", "a hand that is not still after a double click keeps the word");
+    notes.mouseDrag(at(15));
+    check(notes.selectedText() == "second third", "dragged on, it selects by words");
+    notes.mouseDrag(at(2));
+    check(notes.selectedText() == "first second", "and back past the word it began with");
+    e = at(22);
+    e.clickCount = 3;
+    notes.mouseDown(e);
+    notes.mouseDrag(at(23));
+    check(notes.selectedText() == "another line", "after a triple click it keeps the paragraph");
+    notes.mouseDrag(at(3));
+    check(notes.selectedText() == "first second third\nanother line", "and selects by paragraphs");
+    notes.setText("ab");
+    notes.mouseDrag(at(1));
+    check(notes.caretPosition() <= 2 && notes.selectionStart() >= 0, "a text set in the middle of a drag is safe");
+  }
+
+  // What it takes of a text put into it.
+  notes.setText("");
+  notes.setAccessibleText(u8"a\u0090b\tc\r\nd\u2028e");
+  check(notes.getText() == "ab c\nd\ne", "control characters go, breaks are kept as LF");
+  notes.setInputSelection(0, 0);
+  notes.setMaxLength(12);
+  notes.replaceInputRange(0, 0, std::vector<uint32_t>(50, 'x'));
+  check(notes.getText() == "xxxxab c\nd\ne", "and no more than the limit has room for");
+}
+
+/** The Mac's habits, whichever machine this is. */
+void testFieldKeys() {
+  std::printf("the keys of a text field\n");
+  const auto key = [](int code, bool ctrl, bool alt) {
+    KeyPress k;
+    k.keyCode = code;
+    k.ctrlDown = ctrl;
+    k.altDown = alt;
+    return k;
+  };
+  const auto same = [](const KeyPress& a, const KeyPress& b) {
+    return a.keyCode == b.keyCode && a.ctrlDown == b.ctrlDown && a.altDown == b.altDown;
+  };
+  using sonore::gfx::detail::textFieldKey;
+  check(same(textFieldKey(key(KeyPress::Left, false, true), true), key(KeyPress::Left, true, false)) &&
+            same(textFieldKey(key(KeyPress::Backspace, false, true), true), key(KeyPress::Backspace, true, false)),
+        "on a Mac Option and an arrow or Backspace is a word");
+  check(same(textFieldKey(key(KeyPress::Left, true, false), true), key(KeyPress::Home, false, false)) &&
+            same(textFieldKey(key(KeyPress::Right, true, false), true), key(KeyPress::End, false, false)),
+        "Command and Left or Right the ends of the line");
+  check(same(textFieldKey(key(KeyPress::Up, true, false), true), key(KeyPress::Home, true, false)) &&
+            same(textFieldKey(key(KeyPress::Down, true, false), true), key(KeyPress::End, true, false)),
+        "and Up or Down of the text");
+  check(same(textFieldKey(key(KeyPress::Left, true, false), false), key(KeyPress::Left, true, false)) &&
+            same(textFieldKey(key(KeyPress::Left, false, true), false), key(KeyPress::Left, false, true)),
+        "elsewhere a key is what it is");
+  const std::vector<uint32_t> text{'a', 'b', ' ', 'c', 'd', ',', ' ', '\n', 'e'};
+  const auto next = [](size_t i) { return i + 1; };
+  std::vector<size_t> mac, other;
+  for (size_t i = 0; i < text.size(); mac.push_back(i)) i = sonore::gfx::detail::nextWordStop(text, i, next, true);
+  for (size_t i = 0; i < text.size(); other.push_back(i)) i = sonore::gfx::detail::nextWordStop(text, i, next, false);
+  check(mac == std::vector<size_t>({2, 5, 6, 7, 8, 9}) && other == std::vector<size_t>({3, 5, 7, 8, 9}),
+        "a word on: its end on a Mac, the next one's start elsewhere, and a line break alone");
+}
+
+} // namespace
+
+/** The host's first look at a press: MouseRouter::onPressFirst. */
+static void testPressFirst() {
+  std::printf("a press the host may take\n");
+  struct Knob : Widget {
+    int downs = 0, drags = 0, ups = 0, menus = 0;
+    void mouseDown(const MouseEvent&) override { ++downs; }
+    void mouseDrag(const MouseEvent&) override { ++drags; }
+    void mouseUp(const MouseEvent&) override { ++ups; }
+    void contextMenu(const MouseEvent&) override { ++menus; }
+  };
+  Widget root;
+  root.setBounds({0.0f, 0.0f, 100.0f, 100.0f});
+  auto knob = std::make_unique<Knob>();
+  Knob* k = knob.get();
+  root.addChild(k);
+  k->setBounds({10.0f, 10.0f, 50.0f, 50.0f});
+  MouseRouter router(root);
+  const Point at{20.0f, 20.0f}, to{30.0f, 30.0f};
+  int asked = 0;
+  bool takes = true;
+  Component* of = nullptr;
+  router.onPressFirst = [&](Component* target) {
+    ++asked;
+    of = target;
+    return takes;
+  };
+  const auto drag = [&] {
+    router.mouseDown(at);
+    router.mouseMove(to);
+    router.mouseUp(to);
+  };
+  drag();
+  check(asked == 1 && of == k && k->downs + k->drags + k->ups == 0, "taken, the control hears of none of it");
+  takes = false;
+  drag();
+  check(asked == 2 && k->downs == 1 && k->drags == 1 && k->ups == 1, "left, it is the control's as ever");
+  router.mouseDown(at, 1, false, false, false, /*rightButton=*/true);
+  check(asked == 2 && k->menus == 1, "the right button is not asked about");
+  PointerInput input;
+  input.controlClick = true;
+  router.setPointerInput(input);
+  router.mouseDown(at, 1, false, true, false, /*rightButton=*/true);
+  check(asked == 3 && k->menus == 2, "a Mac's Control-click is, being the left one");
+  router.resetPointerInput();
+  router.mouseDown({90.0f, 90.0f});
+  router.mouseUp({90.0f, 90.0f});
+  // The host's menu may do anything, this included.
+  router.onPressFirst = [&](Component*) {
+    knob.reset();
+    router.onPressFirst = nullptr;
+    return false;
+  };
+  router.mouseDown(at);
+  router.mouseUp(at);
+  check(!knob, "a control that is gone by the answer is not pressed");
+}
 
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1704,6 +2199,10 @@ int main() {
   testFileComponents();
   testHandlersThatDelete();
   testHiddenFocus();
+  testLongChoice();
+  testTextFields();
+  testFieldKeys();
+  testPressFirst();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   std::printf(g_failures == 0 ? "GUI WIDGETS TESTS PASSED\n" : "GUI WIDGETS TESTS FAILED\n");
   return g_failures == 0 ? 0 : 1;

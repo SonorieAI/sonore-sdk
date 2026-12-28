@@ -24,6 +24,7 @@
 #include "temp_path.h"
 #include <sonore/host.h>
 #include <sonore/plugin_cache.h>
+#include <sonore/wav.h>
 
 #include <atomic>
 #include <new>
@@ -254,6 +255,98 @@ int main(int argc, char** argv) {
       std::printf("       LV2 showcase Shape: %s\n", seen.c_str());
       check(same, "…and a named step reads as its name, as the CLAP build calls it, on a stepped control");
     }
+    // One plugin, two formats, one width for each a caller asks for.
+    {
+      int pairs = 0, asWide = 0;
+      std::string differs;
+      for (const auto& d : found) {
+        if (d.format != "CLAP") continue;
+        const auto* other = byName("VST3", d.name.c_str());
+        if (!other) continue;
+        auto c = sonore::host::loadPlugin(d);
+        auto v = sonore::host::loadPlugin(*other);
+        if (!c || !v) continue;
+        for (const uint32_t width : {6u, 1u, 2u}) {
+          if (!c->prepare(48000.0, 64, width) || !v->prepare(48000.0, 64, width)) continue;
+          const auto a = c->buses(false), b = v->buses(false);
+          if (a.empty() || b.empty()) continue;
+          ++pairs;
+          if (a[0].channels == width) ++asWide;
+          if (a[0].channels != b[0].channels)
+            differs += " " + d.name + " asked for " + std::to_string(width) + ": " + std::to_string(a[0].channels) +
+                       " and " + std::to_string(b[0].channels) + ";";
+        }
+      }
+      std::printf("       %d layouts asked for, %d given%s\n", pairs, asWide, differs.c_str());
+      check(pairs > 0 && asWide > 0 && differs.empty(),
+            "asked for 5.1, mono and stereo, a plugin's CLAP and VST3 builds have the same width");
+    }
+    // One plugin, two formats, one face: its groups and what its values read
+    // as. VST3 has both elsewhere, in units and beside the text.
+    int alike = 0, grouped = 0;
+    std::string differs;
+    for (const auto& d : found) {
+      if (d.format != "CLAP") continue;
+      const auto* other = byName("VST3", d.name.c_str());
+      if (!other) continue;
+      auto c = sonore::host::loadPlugin(d), v = sonore::host::loadPlugin(*other);
+      for (int i = 0; c && v && i < c->numParameters(); ++i) {
+        const sonore::host::HostedParam& p = c->parameter(i);
+        const int at = paramIndex(*v, p.name.c_str());
+        if (at < 0) continue;
+        const double mid = 0.5 * (p.minValue + p.maxValue);
+        grouped += !p.module.empty();
+        if (v->parameter(at).module == p.module && c->parameterText(i, mid) == v->parameterText(at, mid)) {
+          ++alike;
+        } else if (differs.size() < 300) {
+          differs += "; " + d.name + " " + p.name + ": \"" + p.module + "\" \"" + c->parameterText(i, mid) +
+                     "\" and \"" + v->parameter(at).module + "\" \"" + v->parameterText(at, mid) + "\"";
+        }
+      }
+    }
+    std::printf("       %d parameters alike in CLAP and VST3, %d of them in groups%s\n", alike, grouped, differs.c_str());
+    check(alike > 0 && grouped > 0 && differs.empty(),
+          "a parameter is in the same group and its value reads the same, hosted as a CLAP or a VST3");
+  }
+
+  // Many plugins described in one file. It was read again for each of them:
+  // 400 took over ten seconds to scan.
+  {
+    const std::string bundle = sonoretest::tempPath("many-in-one.lv2");
+    std::filesystem::create_directories(bundle);
+    const std::string prefixes = "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n"
+                                 "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+                                 "@prefix doap: <http://usefulinc.com/ns/doap#> .\n"
+                                 "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n";
+    std::string manifest = prefixes, all = prefixes;
+    const int plugins = 400;
+    for (int i = 0; i < plugins; ++i) {
+      const std::string n = std::to_string(i), id = "<urn:example:many" + n + ">";
+      manifest += id + " a lv2:Plugin ; lv2:binary <many.so> ; rdfs:seeAlso <all.ttl> .\n";
+      all += id + " a lv2:Plugin , lv2:FilterPlugin ; doap:name \"Many " + n +
+             "\" ; doap:maintainer [ foaf:name \"Maker " + n + "\" ] ;\n  lv2:port ";
+      for (int k = 0; k < 24; ++k)
+        all += std::string(k ? " , " : "") + "[ a lv2:InputPort , lv2:ControlPort ; lv2:index " + std::to_string(k) +
+               " ; lv2:symbol \"c" + std::to_string(k) + "\" ; lv2:name \"C\" ; lv2:default 0.5 ]\n";
+      all += " .\n";
+    }
+    bool written = true;
+    for (const auto& f : {std::make_pair("/manifest.ttl", &manifest), std::make_pair("/all.ttl", &all)}) {
+      std::FILE* file = std::fopen((bundle + f.first).c_str(), "wb");
+      written = file && std::fwrite(f.second->data(), 1, f.second->size(), file) == f.second->size() && written;
+      if (file) std::fclose(file);
+    }
+    const auto began = std::chrono::steady_clock::now();
+    const auto found = sonore::host::describeFile(bundle);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    bool right = found.size() == (size_t) plugins;
+    for (size_t i = 0; right && i < found.size(); ++i)
+      right = found[i].name == "Many " + std::to_string(i) && found[i].vendor == "Maker " + std::to_string(i) &&
+              found[i].features == "http://lv2plug.in/ns/lv2core#FilterPlugin";
+    std::printf("       %d plugins in one file described in %.2f s\n", plugins, seconds);
+    check(written && right && seconds < 3.0, "a bundle describing 400 plugins in one file is read once, each with its own name and author");
+    std::error_code ignored;
+    std::filesystem::remove_all(bundle, ignored);
   }
 
   // Somebody else's bundle may name the author on the plugin's lv2:project
@@ -303,15 +396,17 @@ int main(int argc, char** argv) {
     check(directFeatures.empty(), "…and doap:Project is not listed as what the plugin is");
   }
 
-  // An LV2 plugin with eight times the ports takes about eight times as long
-  // to read, not sixty-four. Each port's every property, and each preset's
+  // An LV2 plugin with thirty-two times the ports takes about thirty-two times
+  // as long to read, not a thousand. Each port's every property, and each preset's
   // every port, was found by reading every triple of its document: a plugin
   // of 256 parameters and 16 presets took 180 ms per instance to load, and a
   // session of fifty of them nine seconds. A bundle of 48 ports and one of
-  // 384, each with 8 presets setting every port, and no binary, so the load
-  // ends once the Turtle is read: the larger took 30-48 times as long as the
-  // smaller before, and takes 6-8 times now. Timed against each other, best
-  // of three, so a loaded machine slows both.
+  // 1536, each with 8 presets setting every port, and no binary, so the load
+  // ends once the Turtle is read: the larger took 620 times as long as the
+  // smaller before, and takes about 45 now. The sizes are that far apart, and
+  // the bound between, because the smaller fits a core's own cache and the
+  // larger does not: with another program filling the shared one, linear work
+  // on 384 ports measured 21 times that on 48, and passed for quadratic.
   {
     auto writeWide = [](const char* leaf, int ports) {
       const std::string dir = sonoretest::tempPath(leaf);
@@ -358,14 +453,14 @@ int main(int argc, char** argv) {
       return loaded ? 1e300 : spent;
     };
     const std::string smallBundle = writeWide("wide48.lv2", 48);
-    const std::string largeBundle = writeWide("wide384.lv2", 384);
+    const std::string largeBundle = writeWide("wide1536.lv2", 1536);
     double small = 1e300, large = 1e300;
     for (int k = 0; k < 5; ++k) {
       small = (std::min)(small, timeLoad(smallBundle));
       large = (std::min)(large, timeLoad(largeBundle));
     }
-    std::printf("       LV2 load on the CPU, 384 ports against 48: %.1fx\n", large / small);
-    check(small < 1e300 && large < 16.0 * small,
+    std::printf("       LV2 load on the CPU, 1536 ports against 48: %.1fx\n", large / small);
+    check(small < 1e300 && large < 250.0 * small,
           "an LV2 bundle's load grows with its size, not with its size squared");
   }
 
@@ -554,7 +649,7 @@ int main(int argc, char** argv) {
   // the plugin itself could not read back.
   {
     std::vector<uint8_t> bytes;
-    sonore::host::MemoryStream stream(&bytes);
+    sonore::host::detail::MemoryStream stream(&bytes);
     auto* s = reinterpret_cast<Steinberg_IBStream*>(&stream);
     Steinberg_int32 n = 0;
     Steinberg_int64 at = 0;
@@ -758,6 +853,68 @@ int main(int argc, char** argv) {
     break;
   }
 
+  // ── A value the plugin owns ───────────────────────────────────────────────
+  //
+  // The ducker says how far it is ducking, in a read-only parameter. The same
+  // readout() reaches a host as an output event in CLAP, as an output parameter
+  // change in VST3 and as an output port in LV2, and has to arrive as the same
+  // number from all of them -- the one measured on the audio, not just a number.
+  // An Audio Unit's host reads it when it draws.
+  for (const char* format : {"CLAP", "VST3", "LV2", "AU"}) {
+    for (const auto& description : found) {
+      if (description.format != format || description.name.find("Ducker") == std::string::npos) continue;
+      auto plugin = sonore::host::loadPlugin(description);
+      if (!plugin || !plugin->setBusActive(true, 1, true) || !plugin->prepare(48000.0, 256, 2)) {
+        check(false, "the ducker prepares with its key");
+        break;
+      }
+      std::printf("  ---- %s ----\n", format);
+      int reading = -1;
+      for (int i = 0; i < plugin->numParameters(); ++i)
+        if (plugin->parameter(i).name == "Reduction") reading = i;
+      check(reading >= 0 && plugin->parameter(reading).readOnly, "a reading is there, and is read-only");
+      if (reading < 0) break;
+
+      // A steady level either side, so the block's deepest is also its average.
+      std::vector<float> l(256), r(256), k(256);
+      float *channels[2] = {l.data(), r.data()}, *keys[1] = {k.data()};
+      double level = 0.0;
+      std::vector<sonore::host::ParamEdit> edits;
+      const auto duck = [&](float key) {
+        for (int b = 0; b < 200; ++b) {
+          for (size_t i = 0; i < 256; ++i) l[i] = r[i] = 0.5f, k[i] = key;
+          sonore::AudioBlock<float> io(channels, 2, 256), side(keys, 1, 256);
+          plugin->feedBus(1, side);
+          plugin->process(io);
+        }
+        level = std::fabs((double) l[255]);
+        plugin->drainParameterEdits(edits); // which is when a VST3's controller hears
+        return plugin->parameterValue(reading);
+      };
+      check(std::fabs(duck(0.0f)) < 1e-6, "with no key it reads nothing");
+      const double quiet = level;
+      edits.clear();
+      const double reads = duck(0.2f);
+      const double measured = 20.0 * std::log10(quiet / level);
+      char line[120];
+      std::snprintf(line, sizeof(line), "with one it reads %.2f dB, and the audio is %.2f dB down", reads,
+                    measured);
+      check(measured > 1.0 && std::fabs(reads - measured) < 0.1, line);
+      bool taken = false;
+      for (const auto& e : edits) taken = taken || e.index == reading;
+      check(!taken, "it moved without looking like somebody's edit");
+      check(!plugin->setParameterValue(reading, 30.0) && plugin->parameterValue(reading) == reads,
+            "and cannot be set");
+
+      // Two saves of one untouched plugin, with the meter somewhere else.
+      std::vector<uint8_t> loud, still;
+      check(plugin->saveState(loud), "it saves while reading something");
+      duck(0.0f);
+      check(plugin->saveState(still) && loud == still, "and the reading is not part of the session");
+      break;
+    }
+  }
+
   // ── An LV2 plugin's state survives the order a host restores in ─────────
   //
   // A session restores state and THEN prepares, and LV2 fixes the rate at
@@ -935,6 +1092,45 @@ int main(int argc, char** argv) {
       check(!plugin->isBypassed(), "…which reads back as disengaged");
     }
     check(checkedFormats == 3, "all three formats bypass through the same call");
+
+    // Its latency moved while it is bypassed. It asked to be restarted, and a
+    // host does that when it can: what it says it is late by and what it is
+    // late by are one number before that as after it.
+    int moved = 0;
+    for (const auto& d : found) {
+      if (d.name.find("GUI Probe") == std::string::npos) continue;
+      auto plugin = sonore::host::loadPlugin(d);
+      if (!plugin || !plugin->prepare(48000.0, 64, 2) || !plugin->setBypassed(true)) continue;
+      std::vector<float> l(64), r(64);
+      float* ch[2] = {l.data(), r.data()};
+      // The delay an impulse has, 1.5 s after whatever was asked of it.
+      const auto lateBy = [&] {
+        int at = -1;
+        for (int k = 0; k < 1200; ++k) {
+          std::fill(l.begin(), l.end(), 0.0f);
+          std::fill(r.begin(), r.end(), 0.0f);
+          if (k == 1100) l[0] = 1.0f;
+          sonore::AudioBlock<float> io(ch, 2, 64);
+          plugin->process(io);
+          for (int i = 0; k >= 1100 && at < 0 && i < 64; ++i)
+            if (std::fabs(l[(size_t) i]) > 0.5f) at = (k - 1100) * 64 + i;
+        }
+        return at;
+      };
+      const int before = lateBy();
+      for (int i = 0; i < plugin->numParameters(); ++i)
+        if (plugin->parameter(i).name == "Big Latency") plugin->setParameterValue(i, 1.0);
+      const int moving = lateBy();
+      const int says = (int) plugin->latencySamples();
+      if (plugin->takeRestartRequest()) plugin->prepare(48000.0, 64, 2);
+      const int after = lateBy();
+      std::printf("  ---- %s, bypassed: %d samples late, then %d and says %d, then %d ----\n", d.format.c_str(), before,
+                  moving, says, after);
+      check(before == 64 && moving == says && after == 512 && after == (int) plugin->latencySamples(),
+            "a bypassed plugin whose latency moves is as late as it says");
+      ++moved;
+    }
+    check(moved > 0, "…in every format the probe is built in"); // LV2 alone where it has no window
   }
 
   // ── Factory presets, through one call for three unrelated mechanisms ────
@@ -990,6 +1186,8 @@ int main(int argc, char** argv) {
 
       for (int i = 0; i < n; ++i) {
         check(plugin->loadPreset(i), "every published preset loads");
+        check(plugin->currentPreset() == i && plugin->currentPresetName() == plugin->presetName(i),
+              "…and is the one it is on");
 
         // Long enough that any parameter smoothing has arrived: what is being
         // compared is the settled sound of the preset, not the ramp into it.
@@ -1282,6 +1480,8 @@ int main(int argc, char** argv) {
               resized);
       }
 
+      uint32_t closedW = 0, closedH = 0;
+      plugin->editorSize(closedW, closedH);
       plugin->closeEditor();
       MSG msg;
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -1291,6 +1491,21 @@ int main(int argc, char** argv) {
       check(GetWindow(parent, GW_CHILD) == nullptr,
             "…and closing it leaves the caller's window as empty as it found it");
       check(!plugin->editorSize(width, height), "…with no size to report once closed");
+
+      // Opened again: as large as the user made it, and at another scale as
+      // many times larger.
+      for (const double scale : {1.0, 2.0}) {
+        const bool told = plugin->setEditorScale(scale);
+        const bool again = plugin->openEditor((void*) parent);
+        plugin->idleEditor();
+        uint32_t nowW = 0, nowH = 0;
+        plugin->editorSize(nowW, nowH);
+        plugin->closeEditor();
+        char line[200];
+        std::snprintf(line, sizeof(line), "%s: closed at %ux%u and opened again at %.0f%%, it is %ux%u", wantFormat,
+                      (unsigned) closedW, (unsigned) closedH, scale * 100.0, (unsigned) nowW, (unsigned) nowH);
+        check(told && again && nowW == (uint32_t) (closedW * scale) && nowH == (uint32_t) (closedH * scale), line);
+      }
 
       DestroyWindow(parent);
       ++embedded;
@@ -1310,10 +1525,10 @@ int main(int argc, char** argv) {
   // The check is the WINDOW, measured through the OS. Not the number the
   // plugin reports about itself, which is what it would say either way.
   {
-    // BOTH formats, held to the same claim. They share one webview, so a
+    // Every format, held to the same claim. They share one webview, so a
     // difference between them is a plugin that is sharp in one host and
     // clipped in another.
-    for (const char* wantFormat : {"VST3", "CLAP"}) {
+    for (const char* wantFormat : {"VST3", "CLAP", "LV2"}) {
     const sonore::host::PluginDescription* pick = nullptr;
     for (const auto& d : found)
       if (d.format == wantFormat && d.name.find("Saturator") != std::string::npos) pick = &d;
@@ -1995,7 +2210,78 @@ int main(int argc, char** argv) {
       check(!sonore::readVstPreset(kPath, &read),
             "a count that cannot fit in the file is refused rather than allocated");
     }
+
+    // One chunk, named 100,000 times: copied at each, 200 GB for a 2 MB file.
+    // And with the last entry pointing nowhere, nothing of it is handed over.
+    {
+      const uint32_t entries = 100000;
+      std::vector<uint8_t> bytes(56 + (size_t) entries * 20, 0);
+      const auto put = [&bytes](size_t at, uint64_t v, int n) {
+        for (int i = 0; i < n; ++i) bytes[at + (size_t) i] = (uint8_t) (v >> (8 * i));
+      };
+      std::memcpy(bytes.data(), "VST3", 4);
+      put(40, 48, 8);
+      std::memcpy(&bytes[48], "List", 4);
+      put(52, entries, 4);
+      for (uint32_t i = 0; i < entries; ++i) {
+        const size_t at = 56 + (size_t) i * 20;
+        std::memcpy(&bytes[at], "Comp", 4);
+        put(at + 12, bytes.size(), 8);
+      }
+      writeBytes(bytes);
+      const auto began = std::chrono::steady_clock::now();
+      const bool ok = sonore::readVstPreset(kPath, &read);
+      const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+      check(ok && read.componentState == bytes && seconds < 3.0, "a chunk listed 100,000 times is copied once");
+      put(56 + (size_t) (entries - 1) * 20 + 4, bytes.size() + 1, 8);
+      writeBytes(bytes);
+      check(!sonore::readVstPreset(kPath, &read) && read.componentState.empty() && read.controllerState.empty(),
+            "a list that is bad at its end leaves nothing of the file behind");
+    }
     std::remove(kPath);
+  }
+
+  // ── A sampler's preset, sent with its sample beside it ────────────────────
+  //
+  // The preset names the sample where the sender had it. Only the host knows
+  // which folder the preset is in: it says so to a plugin that asks.
+  for (const auto& each : found) {
+    if (each.format != "VST3" || each.name != "Sonore Sampler") continue;
+    const auto* sampler = &each;
+    const std::string folder = sonore::parentPath(sonoretest::tempPath("sent.vstpreset"));
+    const std::string preset = sonore::joinPath(folder, "sent.vstpreset"), beside = sonore::joinPath(folder, "sonore-sent-kick.wav");
+    std::vector<float> tone(4800);
+    for (size_t i = 0; i < tone.size(); ++i) tone[i] = 0.5f * (float) std::sin((double) i * 0.13);
+    check(sonore::writeWav(beside.c_str(), tone.data(), tone.size(), 1, 48000), "a sample is written beside where its preset will be");
+    auto sender = sonore::host::loadPlugin(*sampler);
+    std::vector<uint8_t> state, component, controller;
+    if (sender && sender->saveState(state)) sonore::host::detail::splitVst3State(state.data(), state.size(), component, controller);
+    // The path put into the state's bag, as a sampler playing it saves it.
+    const std::string sent = "/Users/ann/Kits/sonore-sent-kick.wav", key = "samplePath";
+    const auto at = std::search(component.begin(), component.end(), key.begin(), key.end());
+    const bool named = at != component.end();
+    check(named, "a sampler's state names its sample");
+    if (named) {
+      const size_t length = (size_t) (at - component.begin()) + key.size();
+      component[length] = (uint8_t) sent.size();
+      component.insert(component.begin() + (long) length + 4, sent.begin(), sent.end());
+      check(sonore::writeVstPreset(preset.c_str(), sampler->id, component, controller), "a preset is sent");
+      const auto names = [](const sonore::host::HostedPlugin& p, const std::string& text) {
+        std::vector<uint8_t> now;
+        return p.saveState(now) && std::search(now.begin(), now.end(), text.begin(), text.end()) != now.end();
+      };
+      auto receiver = sonore::host::loadPlugin(*sampler);
+      check(receiver && sonore::host::loadPresetFile(*receiver, *sampler, preset.c_str()) && names(*receiver, beside) &&
+                !names(*receiver, "sampleMissing"),
+            "loaded from its file, the sample beside it is played");
+      auto session = sonore::host::loadPlugin(*sampler);
+      std::vector<uint8_t> whole;
+      sonore::host::detail::joinVst3State(std::vector<uint8_t>(component), controller, whole);
+      check(session && session->loadState(whole.data(), whole.size()) && names(*session, sent) && names(*session, "sampleMissing"),
+            "the same state from no file has no folder to look in");
+    }
+    sonore::pathio::remove(preset.c_str());
+    sonore::pathio::remove(beside.c_str());
   }
 
   // ── The state an LV2 plugin keeps outside its ports ───────────────────────
@@ -2025,10 +2311,15 @@ int main(int argc, char** argv) {
         continue;
       }
       // The layout: a count of ports, their floats, then a count of
-      // properties. Anything past that is the extension having stored
-      // something.
-      const size_t portBytes = 4 + (size_t) plugin->numParameters() * sizeof(float) + 4;
-      if (saved.size() > portBytes) ++withExtension;
+      // properties, which is how much the extension stored. Only the ports that are set: a meter is not state.
+      size_t settable = 0;
+      for (int i = 0; i < plugin->numParameters(); ++i) settable += plugin->parameter(i).readOnly ? 0 : 1;
+      const size_t portBytes = 4 + settable * sizeof(float) + 4;
+      // Counted, not taken from the length: the controls' names come after them.
+      uint32_t properties = 0;
+      for (size_t i = 0; i < 4 && saved.size() >= portBytes; ++i)
+        properties |= (uint32_t) saved[portBytes - 4 + i] << (8 * i);
+      if (properties > 0) ++withExtension;
 
       if (roundTripped) continue; // one full round trip is enough
       roundTripped = true;

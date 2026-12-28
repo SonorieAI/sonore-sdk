@@ -21,7 +21,10 @@ void process(sonore::AudioBlock<float>& io, const float* p, sonore::MidiBuffer& 
 
 To have everything at once (MIDI in and out, per-note expression, aux outputs,
 the sidechain), use the `sonore::ProcessContext` form instead:
-`void process(sonore::ProcessContext& ctx, const float* p)`.
+`void process(sonore::ProcessContext& ctx, const float* p)`. The host is offered
+a sidechain input when the DSP also declares the form that names one,
+`void process(sonore::AudioBlock<float>& io, sonore::AudioBlock<float>& sidechain, const float* p)`;
+with the `ProcessContext` form there, that one is never called.
 
 Each event in a `sonore::MidiBuffer` carries its frame within the block
 (`samplePosition`). Apply it at that frame rather than at the block's start:
@@ -123,13 +126,17 @@ struct Voice {
   sonore::ModMatrix<kNumSources, kNumDestinations> mod;
   const sonore::ModRouting<4>* routing = nullptr; // the patch's, shared by every voice
   float cutoffOctaves = 0.0f, pitchSemitones = 0.0f;
+  static constexpr int kEvery = 16; // samples from one modulate() to the next
 
+  void prepare(double sampleRate) {
+    lfo.setSampleRate((float) sampleRate / kEvery); // the rate next() is called at
+  }
   void noteOn(int, float velocity) {
     mod.reset();
     mod.setSource(kVelocity, velocity);
     lfo.retrigger(); // each note's LFO from the top of its cycle
   }
-  // Every few samples: the control rate a filter's coefficients can afford.
+  // Every kEvery samples: the control rate a filter's coefficients can afford.
   void modulate() {
     mod.setSource(kLfo, lfo.next());
     mod.process(*routing);
@@ -196,8 +203,8 @@ are modulatable per note.
 An MPE controller bends, presses and brightens each finger on its own. Setting
 `supportsMpe = true` in the descriptor does three things:
 
-- it declares MPE to CLAP and VST3 hosts (an Audio Unit does not report
-  `kAudioUnitProperty_SupportsMPE`);
+- it declares MPE to CLAP, VST3 and Audio Unit hosts, and tells a VST3 host which
+  expression each movement of a finger drives;
 - it decodes MPE's channel-per-note MIDI into expression events, in every
   format;
 - it fills `ctx.expression`.
@@ -339,6 +346,26 @@ Pass on what the plugin does not use itself, such as the sustain pedal, the mod
 wheel or a clock, or everything after it in the chain stops working.
 `sonore::forwardSysex(ctx.midi, ctx.midiOut)` does that for SysEx. The arp example
 (`sdk/examples/arp/plugin.cpp`) is the whole pattern.
+
+## The standalone build's MIDI input
+
+With nothing chosen, it plays from the first MIDI input on Windows, and from
+every keyboard that is plugged in on macOS and Linux, one plugged in later
+among them. The picker, or `--midi-input`, chooses one. On Linux the app also
+has a port of its own in ALSA's sequencer, which `aconnect` or a patchbay can
+connect to another program.
+
+## A sequencer's clock
+
+In a DAW the host says the tempo. The standalone build says it too when a
+sequencer or drum machine clocks its MIDI input: `setTransport()` gets the
+tempo, whether it plays, and the beat it is at, from its Start, Continue, Stop
+and song position. A synced delay follows it with nothing to write. MIDI clock
+has no time signature, so bars are of four quarters.
+
+To follow one yourself, `MidiClock` (`midi_clock.h`) reads the same from the
+MIDI you give it. It needs each event at the frame it came, not all of them at
+the start of the block.
 
 ## Beyond a plugin's notes
 

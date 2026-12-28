@@ -83,7 +83,9 @@ inline float tau(float seconds, float sr) {
  *  `knee`. */
 inline float kneeGainDb(float over, float slope, float knee) {
   const float half = 0.5f * knee;
-  if (knee > 0.0f && over > -half && over < half) {
+  // A knee too wide to square in float (or infinite) is a hard knee: inside
+  // it, t * t overflowed and infinity over infinity put NaN on the gain.
+  if (knee > 0.0f && knee < 1e15f && over > -half && over < half) {
     const float t = over + half;
     return slope * t * t / (2.0f * knee);
   }
@@ -119,7 +121,7 @@ public:
    *  time constants, the emphasis filter and the glides are worked out for
    *  it. Call it in prepare(), before any audio. No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     // The electroluminescent panel: the light follows the sidechain in ~10 ms.
     panel_ = compdetail::tau(0.010f, sr_);
     // The photocell: fast recovery to half in 60 ms (tau 87 ms), a slow
@@ -166,7 +168,12 @@ public:
   /** The gain for this sample from a detector input (the signal, or a key). */
   inline float computeGain(float detector) {
     // The panel's light follows the rectified, emphasised sidechain.
-    const float sc = std::fabs(emphasis_.process(detector));
+    // The panel has a brightest, 40 dB over full scale: no audio reaches it,
+    // and without one a single sample from a neighbour's bug lit it for a
+    // third of a second -- 1e17 took 330 ms to fade -- long enough to charge
+    // the cell's memory to 25 dB of reduction that then took seconds to
+    // drain.
+    const float sc = (std::min)(std::fabs(emphasis_.process(detector)), 100.0f);
     light_ = flushDenormal(sc + panel_ * (light_ - sc));
     // What the T4's curve asks for at this brightness: a soft knee, 3:1 in
     // Compress and steep in Limit. Peak Reduction is the sidechain gain: at
@@ -227,8 +234,8 @@ public:
    *  again from the times set, and the glides sized. Call it in prepare().
    *  No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
-    setAttack(attackUs_);
+    sr_ = ::sonore::detail::usableSampleRate(sr);
+    setAttackMicroseconds(attackUs_);
     setRelease(releaseMs_);
     inputGlide_.setSampleRate(sr_);
     outputGlide_.setSampleRate(sr_);
@@ -247,8 +254,9 @@ public:
     output_ = dbToGain(db);
     outputGlide_.set(output_);
   }
-  /** 20 .. 800 microseconds. */
-  void setAttack(float microseconds) {
+  /** 20 .. 800 microseconds. Named for the unit because every other
+   *  setAttack() takes milliseconds: setAttack(5) here meant 20 us. */
+  void setAttackMicroseconds(float microseconds) {
     attackUs_ = clampf(microseconds, 20.0f, 800.0f);
     attack_ = compdetail::tau(attackUs_ * 1e-6f, sr_);
   }
@@ -379,7 +387,7 @@ public:
    *  again from the times set, and the glides sized. Call it in prepare().
    *  No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setAttack(attackMs_);
     setRelease(releaseMs_);
     rms_ = compdetail::tau(rmsMs_ * 1e-3f, sr_);

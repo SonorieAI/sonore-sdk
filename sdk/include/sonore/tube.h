@@ -108,16 +108,26 @@ public:
    *  the first process() and again on a rate change; a later call keeps the
    *  capacitors' charge. No allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     blocker_.setSampleRate(sr_);
+    inputGain_.setSampleRate(sr_);
+    outputGain_.setSampleRate(sr_);
     updateSteps();
     if (!built_) build();
   }
-  /** Volume before the grid, linear. */
-  void setInputGain(float g) { inputGain_ = g < 0.0f ? 0.0f : g; }
+  /** Volume before the grid, linear. Both gains glide once audio runs (see
+   *  Glide): in one sample either was a click as loud as the change. One that
+   *  is not a finite number is no setting, and the last one stands; one past
+   *  a million is a million, or the glide back from it would take a second. */
+  void setInputGain(float g) {
+    if (std::isfinite(g)) inputGain_.set(clampf(g, 0.0f, kMostGain));
+  }
   /** A plain multiplier on the unity-normalised output. Negative keeps the
-   *  stage's own inversion. */
-  void setOutputGain(float g) { outputGain_ = g; }
+   *  stage's own inversion. One that is not a finite number is no setting,
+   *  and the last one stands: taken as it was, every sample came out NaN. */
+  void setOutputGain(float g) {
+    if (std::isfinite(g)) outputGain_.set(clampf(g, -kMostGain, kMostGain));
+  }
   /** Both rebuild the plate curve, 2048 solves, about 3.7 ms -- so the same
    *  values again are no work at all. A plugin applies its parameters every
    *  block, and every call rebuilt and RESET the stage: a third of a 512-sample
@@ -172,10 +182,12 @@ public:
     updateGain();
   }
   /** Empty the capacitors: no charge on the coupling capacitor, the cathode
-   *  at its idle bias, the output DC blocker cleared. The plate curve is
-   *  kept. No allocation. */
+   *  at its idle bias, the output DC blocker cleared; and land the two gains.
+   *  The plate curve is kept. No allocation. */
   void reset() {
     blocker_.reset();
+    inputGain_.snap();
+    outputGain_.snap();
     vc_ = 0.0f;
     vk_ = vk0_;
     vg_ = 0.0f;
@@ -188,7 +200,7 @@ public:
    *  it nears conduction, and a 22-step bisection for an unbypassed
    *  cathode. A NaN or infinite input does not stick: the stage recovers. */
   inline float process(float x) {
-    const float vs = x * inputGain_;
+    const float vs = x * inputGain_.next();
     // The grid node, with the coupling capacitor's charge subtracted from
     // the source and the source impedance in series: solved for Vg.
     const float a = vs - vc_;
@@ -208,7 +220,7 @@ public:
       // Unbypassed: the cathode sits at I_k R_k this instant, solved.
       vk_ = solveCathode(vg);
     }
-    return blocker_.process((vp - vp0_) * norm_ * outputGain_);
+    return blocker_.process((vp - vp0_) * norm_ * outputGain_.next());
   }
 
   /** The stage's small-signal voltage gain from the source, negative (it
@@ -385,7 +397,9 @@ private:
   float cin_ = 22e-9f, rg_ = 1e6f, rs_ = 38e3f, ck_ = 25e-6f;
   float table_[kPoints]{};
   float tableScale_ = 1.0f, vk0_ = 1.0f, vp0_ = 200.0f, gain_ = -60.0f;
-  float inputGain_ = 1.0f, outputGain_ = 1.0f, norm_ = -1.0f / 60.0f;
+  static constexpr float kMostGain = 1e6f;
+  Glide inputGain_{1.0f, 1.0f}, outputGain_{1.0f, 1.0f};
+  float norm_ = -1.0f / 60.0f;
   float sr_ = 48000.0f, dtOverCin_ = 0.0f, dtOverCk_ = 0.0f;
   float vc_ = 0.0f, vk_ = 1.0f, vg_ = 0.0f;
   bool built_ = false;
@@ -424,7 +438,7 @@ public:
    *  and keeps its state. Until this or another setter has run, the stack
    *  passes the signal unchanged. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     update();
   }
   /** New component values; recomputes the filter (a few hundred

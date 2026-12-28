@@ -23,6 +23,7 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -210,7 +211,7 @@ inline bool writeFileAtomically(const std::string& path, const std::vector<uint8
     if (!moved) {
       const DWORD error = GetLastError();
       if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) break;
-      Sleep(1);
+      Sleep(10); // half a second in all, as pathio::openSettled
     }
   }
   if (!moved) {
@@ -224,6 +225,13 @@ inline bool writeFileAtomically(const std::string& path, const std::vector<uint8
   }
 #endif
   return true;
+}
+
+/** A settings file open for reading (pathio::openSettled). Null, with
+ *  `exists` true, when it is there and cannot be opened: never to be taken
+ *  for a first run, which saves. */
+inline std::FILE* openSettled(const std::string& path, bool* exists = nullptr) {
+  return ::sonore::pathio::openSettled(path.c_str(), exists);
 }
 
 } // namespace detail
@@ -264,12 +272,15 @@ public:
    *
    * A missing file is the NORMAL first run and not a failure; a corrupt one
    * is treated the same way on purpose, because the alternative is a plugin
-   * that refuses to open because a preferences file went bad.
+   * that refuses to open because a preferences file went bad. One that is
+   * there and cannot be read just now is neither: save() then refuses, until
+   * a load() has seen what it would be writing over.
    */
   bool load() {
     bag_ = StateBag();
+    unread_ = false;
     if (path_.empty()) return false;
-    std::FILE* f = ::sonore::pathio::open(path_.c_str(), "rb");
+    std::FILE* f = detail::openSettled(path_, &unread_);
     if (!f) return false;
     std::vector<uint8_t> bytes;
     uint8_t chunk[4096];
@@ -280,7 +291,9 @@ public:
       bytes.insert(bytes.end(), chunk, chunk + got);
       if (bytes.size() > detail::kMaxUserSettingsBytes) break;
     }
+    unread_ = std::ferror(f) != 0;
     std::fclose(f);
+    if (unread_) return false;
     if (bytes.empty()) return false;
     return bag_.deserialise(bytes.data(), bytes.size());
   }
@@ -291,10 +304,11 @@ public:
    * Through a temporary and a rename, so a crash or a power cut leaves the
    * PREVIOUS settings rather than half of the new ones. Writing in place is
    * the version that works every time it is tested and loses somebody's
-   * preferences once.
+   * preferences once. False, and nothing written, when the last load() found
+   * a file it could not open: the settings in it are not in values().
    */
   bool save() const {
-    if (path_.empty()) return false;
+    if (path_.empty() || unread_) return false;
     std::vector<uint8_t> bytes;
     bag_.serialise(bytes);
     // Never more than load() reads back. A larger file failed to load, so
@@ -327,6 +341,7 @@ public:
 private:
   std::string path_;
   StateBag bag_;
+  bool unread_ = false; ///< The last load() found a file and could not read it.
 };
 
 } // namespace sonore

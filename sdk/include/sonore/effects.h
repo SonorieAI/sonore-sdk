@@ -49,7 +49,7 @@ public:
    *  hold, about 199 kHz; above that every delay shrinks by the same factor.
    *  Allocation-free: the lines are fixed arrays. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (float) spec.sampleRate;
+    sampleRate_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     feedbackGlide_.setSampleRate(sampleRate_, 20.0f);
     widthGlide_.setSampleRate(sampleRate_, 20.0f);
     for (DryWetMixer& m : mixer_) m.setSampleRate(sampleRate_);
@@ -202,9 +202,9 @@ public:
    *  Allocation-free. The line holds 8192 samples, so the 45 ms longest
    *  delay fits up to about 180 kHz and is about 42 ms at 192 kHz. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (T) spec.sampleRate;
+    sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
     lfo_.setSampleRate(sampleRate_);
-    lfo_.setFreq(rate_);
+    setRate(rate_);
     // The delay times glide. A delay that jumps is a click -- a 6 -> 12 ms
     // depth change stepped the output 33 times its largest natural step, and
     // the Flanger, which is this, did the same on every depth change. One
@@ -212,6 +212,7 @@ public:
     // sounds like.
     depthSmooth_.setup(sampleRate_, kGlideMs);
     centreSmooth_.setup(sampleRate_, kGlideMs);
+    feedback_.setSampleRate(sampleRate_, T(20.0));
     for (DryWetMixerT<T>& m : mixer_) m.setSampleRate(sampleRate_);
     reset();
   }
@@ -221,14 +222,24 @@ public:
     lfo_.reset();
     depthSmooth_.snap(depthMs_);
     centreSmooth_.snap(centreMs_);
+    feedback_.snap();
     for (int c = 0; c < 2; ++c) line_[c].reset();
     for (DryWetMixerT<T>& m : mixer_) m.snap();
     running_ = false;
   }
 
-  /** LFO rate in Hz (0.6 by default), held to 0 .. half the sample rate.
-   *  The sweep carries on from its current phase. */
-  void setRate(T hz) { rate_ = hz; lfo_.setFreq(hz); }
+  /** LFO rate in Hz (0.6 by default), held to 0 .. a sixteenth of the sample
+   *  rate, 3 kHz at 48. The sweep carries on from its current phase.
+   *
+   *  A delay that moves by most of itself every few samples reads the same
+   *  loud one over and over, and with the feedback up that is energy from
+   *  nowhere: swept at half the sample rate, a flanger at 0.95 ran away to
+   *  1e18. */
+  void setRate(T hz) {
+    rate_ = hz;
+    const T most = sampleRate_ * T(0.0625);
+    lfo_.setFreq(hz > most ? most : hz);
+  }
   /** How far the delay swings, in ms peak to peak (6 by default): it moves
    *  between centre - depth/2 and centre + depth/2. Glides with a 50 ms
    *  time constant while running.
@@ -251,8 +262,8 @@ public:
   }
   /** Wet signal fed back into each side's line, clamped to -0.95 .. 0.95.
    *  0, the default, is a chorus; feedback on a short centre delay is a
-   *  flanger. Applies at once. */
-  void setFeedback(T fb) { feedback_ = clampT<T>(fb, -T(0.95), T(0.95)); }
+   *  flanger. Glides over 20 ms once audio runs (see Glide). */
+  void setFeedback(T fb) { feedback_.set(clampT<T>(fb, -T(0.95), T(0.95))); }
   /** 0 dry .. 1 wet, clamped, on an equal-power law; glides once audio runs
    *  (see DryWetMixer::setMix()), each side over 20 ms at the rate prepare()
    *  set. Never set, the mix is 0.5, as the reference's chorus starts, and
@@ -277,6 +288,7 @@ public:
     const T cosine = sinTurnsT(turns + T(0.25));
     const T dryL = left, dryR = right;
     const T depthMs = depthSmooth_.next(depthMs_), centreMs = centreSmooth_.next(centreMs_);
+    const T feedback = feedback_.next();
     for (int c = 0; c < 2; ++c) {
       const T mod = c == 0 ? phase : cosine;
       const T ms = centreMs + mod * depthMs * T(0.5);
@@ -296,7 +308,7 @@ public:
       //
       // readCubic() had documented exactly this and had no callers at all.
       const T wet = line_[c].readCubic(samples);
-      const T in = (c == 0 ? dryL : dryR) + wet * feedback_;
+      const T in = (c == 0 ? dryL : dryR) + wet * feedback;
       line_[c].write(flushDenormalT(in));
       if (c == 0) left = mixer_[0].process(dryL, wet);
       else right = mixer_[1].process(dryR, wet);
@@ -313,7 +325,8 @@ private:
   DryWetMixerT<T> mixer_[2]{DryWetMixerT<T>(kDefaultMix), DryWetMixerT<T>(kDefaultMix)};
   SmoothT<T> depthSmooth_, centreSmooth_;
   T sampleRate_ = T(48000.0);
-  T rate_ = T(0.6), depthMs_ = T(6.0), centreMs_ = T(14.0), feedback_ = T(0.0);
+  T rate_ = T(0.6), depthMs_ = T(6.0), centreMs_ = T(14.0);
+  GlideT<T> feedback_;
   bool running_ = false; // process() has run since prepare()
 };
 
@@ -334,12 +347,13 @@ public:
    *  resets (see reset()). Only the rate is read: the phaser is always
    *  stereo. Allocation-free. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (T) spec.sampleRate;
+    sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
     lfo_.setSampleRate(sampleRate_);
-    lfo_.setFreq(rate_);
+    setRate(rate_);
     for (int c = 0; c < 2; ++c)
       for (int s = 0; s < kStages; ++s) stage_[c][s].setSampleRate(sampleRate_);
     depthGlide_.setSampleRate(sampleRate_, T(20.0));
+    feedback_.setSampleRate(sampleRate_, T(20.0));
     for (DryWetMixerT<T>& m : mixer_) m.setSampleRate(sampleRate_);
     reset();
   }
@@ -354,19 +368,27 @@ public:
     }
     for (DryWetMixerT<T>& m : mixer_) m.snap();
     depthGlide_.snap();
+    feedback_.snap();
   }
 
-  /** LFO rate in Hz (0.5 by default), held to 0 .. half the sample rate.
-   *  The sweep carries on from its current phase. */
-  void setRate(T hz) { rate_ = hz; lfo_.setFreq(hz); }
+  /** LFO rate in Hz (0.5 by default), held to 0 .. 100 Hz, or a 250th of
+   *  the sample rate where that is less. The sweep carries on from its
+   *  current phase. An allpass is only an allpass while it stands still:
+   *  swept a few hundred times a second these four make energy, and with
+   *  the feedback up the loop ran away to infinity. */
+  void setRate(T hz) {
+    rate_ = hz;
+    const T most = sampleRate_ * T(0.004) < T(100.0) ? sampleRate_ * T(0.004) : T(100.0);
+    lfo_.setFreq(hz > most ? most : hz);
+  }
   /** Glides over 20 ms once audio runs (see Glide). The depth sets where the
    *  sweep is, so in one sample it moved every stage's frequency at once --
    *  0 -> 1 near the top of the sweep stepped the output 3.4 times its
    *  largest natural step. */
   void setDepth(T d) { depthGlide_.set(clampT<T>(d, T(0.0), T(1.0))); }
   /** The last stage's output fed back into the first, clamped to
-   *  -0.95 .. 0.95 (0.3 by default). Applies at once. */
-  void setFeedback(T fb) { feedback_ = clampT<T>(fb, -T(0.95), T(0.95)); }
+   *  -0.95 .. 0.95 (0.3 by default). Glides over 20 ms once audio runs. */
+  void setFeedback(T fb) { feedback_.set(clampT<T>(fb, -T(0.95), T(0.95))); }
   /** 0 dry .. 1 wet, clamped, on an equal-power law; glides once audio runs
    *  (see DryWetMixer::setMix()), each side over 20 ms at the rate prepare()
    *  set. The notches come from the mix, deepest at 0.5. Never set, the mix
@@ -388,13 +410,17 @@ public:
     // One design per stage, shared by both channels: their sweep is the same,
     // and designing each section twice was eight sin/cos pairs a sample where
     // four give the identical filter.
+    // The sweep tops out at 10.4 kHz, which under 23 kHz is not a frequency:
+    // parked against the band's edge the stages make energy as well.
+    const T top = sampleRate_ * T(0.45);
     for (int s = 0; s < kStages; ++s) {
-      stage_[0][s].allpass(freq * (T(1.0) + T(0.1) * s), T(0.7));
-      stage_[1][s].copyCoefficientsFrom(stage_[0][s]);
+      const T at = freq * (T(1.0) + T(0.1) * s);
+      stage_[0][s].sweepAllpass(at < top ? at : top, T(0.7), stage_[1][s]);
     }
     T* io[2] = {&left, &right};
+    const T feedback = feedback_.next();
     for (int c = 0; c < 2; ++c) {
-      T x = *io[c] + fbStore_[c] * feedback_;
+      T x = *io[c] + fbStore_[c] * feedback;
       for (int s = 0; s < kStages; ++s) x = stage_[c][s].process(x);
       // Finite or nothing. An Inf fed back here re-entered every sample and
       // the phaser never recovered from one bad input sample; flushDenormal
@@ -412,9 +438,9 @@ private:
   /** One mix glide per side: one shared by both stepped twice a frame. */
   DryWetMixerT<T> mixer_[2]{DryWetMixerT<T>(kDefaultMix), DryWetMixerT<T>(kDefaultMix)};
   T sampleRate_ = T(48000.0);
-  T rate_ = T(0.5), feedback_ = T(0.3);
+  T rate_ = T(0.5);
   T fbStore_[2] = {T(0.0), T(0.0)};
-  GlideT<T> depthGlide_{T(0.7), T(0.7)};
+  GlideT<T> depthGlide_{T(0.7), T(0.7)}, feedback_{T(0.3), T(0.3)};
 };
 
 /** Phaser in float, the form every plugin written before the templates
@@ -458,7 +484,7 @@ public:
    *  `spec.sampleRate` and resets. Only the rate is read: the limiter is
    *  two channels, linked. latencySamples() is what to report afterwards. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (T) spec.sampleRate;
+    sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
     setRelease(releaseMs_);
     setLookahead(lookaheadMs_);
     reset();
@@ -490,9 +516,7 @@ public:
    *  latency and delayed 1022. */
   void setLookahead(T ms) {
     lookaheadMs_ = ms;
-    int n = (int) (ms * T(0.001) * sampleRate_ + T(0.5));
-    if (n < 1) n = 1;
-    if (n > MaxLookaheadSamples - 2) n = MaxLookaheadSamples - 2;
+    const int n = dspdetail::heldSamples(ms * T(0.001) * sampleRate_ + T(0.5), 1, MaxLookaheadSamples - 2);
     // The same window: nothing to do. This cleared the state on EVERY call,
     // and a plugin applies its parameters every block: called per block at
     // the window it already had, the delay line was emptied each time and
@@ -530,6 +554,10 @@ public:
    *  get the same gain, set by the louder one, so the image holds still.
    *  No allocation; O(1) per sample. */
   inline void process(T& left, T& right) {
+    // A sample that is not audio is a gap: kept, it was infinity times a gain
+    // of nothing on its way out.
+    if (!(std::fabs(left) <= T(1e18))) left = T(0.0);
+    if (!(std::fabs(right) <= T(1e18))) right = T(0.0);
     const T peak = std::fabs(left) > std::fabs(right) ? std::fabs(left) : std::fabs(right);
     const T target = peak > ceiling_ ? ceiling_ / peak : T(1.0);
     const int window = lookahead_ + 1; // this sample and the N before it
@@ -606,7 +634,7 @@ public:
    *  times for `spec.sampleRate`, empties the detector and closes the gate.
    *  Only the rate is read. */
   void prepare(const ProcessSpec& spec) {
-    sampleRate_ = (T) spec.sampleRate;
+    sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
     env_.setSampleRate(sampleRate_);
     env_.setTimes(T(1.0), T(50.0));
     // The detector too. Kept, the level of the audio before a re-prepare held
@@ -646,7 +674,7 @@ public:
     attackMs_ = attackMs; holdMs_ = holdMs; releaseMs_ = releaseMs;
     attack_ = T(1.0) - std::exp(-T(1.0) / (T(0.001) * (attackMs > T(0.05) ? attackMs : T(0.05)) * sampleRate_));
     release_ = std::exp(-T(1.0) / (T(0.001) * (releaseMs > T(0.05) ? releaseMs : T(0.05)) * sampleRate_));
-    holdSamples_ = (int) (T(0.001) * holdMs * sampleRate_);
+    holdSamples_ = dspdetail::heldSamples(T(0.001) * holdMs * sampleRate_, 0, 1 << 30);
   }
   /** Whether the gate is open now. The gain lags it: once closed, the
    *  output fades out over the release time. */
@@ -705,18 +733,30 @@ public:
       lp_[i].setSampleRate(sr);
       hp_[i].setSampleRate(sr);
     }
-    setCrossover(freq_);
+    // The glide's step: about 5 ms to cover two thirds of the way, in steps
+    // of kGlideEvery samples.
+    glideK_ = 1.0 - std::exp(-(double) kGlideEvery / (0.005 * (double) rate()));
+    target_ = held(asked_);
+    land();
   }
   /** Crossover frequency in Hz (1 kHz by default), held to 10 Hz .. 0.49 x
-   *  the sample rate. Safe to move every sample: the state-variable
-   *  sections stay stable while swept. */
+   *  the sample rate (one that is not a number to 10 Hz). Before audio runs,
+   *  and after reset() or setSampleRate(), it lands at once; once process()
+   *  has run it GLIDES there, in log frequency over about 5 ms, the sections
+   *  designed again every 16 samples while it moves. Moved in one sample it
+   *  was a burst: 16 kHz to 40 Hz at 48 kHz put out 5 times the input on the
+   *  high band, the state the sections had built near Nyquist released
+   *  through the low corner -- 26 times at 22.05 kHz. Safe to call every
+   *  sample: a setting that has not changed costs a comparison. */
   void setCrossover(T hz) {
-    freq_ = hz;
-    for (int i = 0; i < 2; ++i) {
-      lp_[i].lowpass(hz, 0.70710678);
-      hp_[i].highpass(hz, 0.70710678);
-    }
+    asked_ = hz;
+    target_ = held(hz);
+    if (!running_) land();
   }
+  /** The frequency the sections are designed at now: the setting, or a
+   *  point on the glide toward it. What a filter that must stay in step
+   *  with this one (MultibandSplitter's allpasses) is designed from. */
+  T crossover() const { return freq_; }
 
   /** How many samples a full-scale transient takes to decay below `floorDb`.
    *
@@ -767,12 +807,16 @@ public:
     // user the end of their sound.
     return (int) std::ceil(T(1.1) * x / sigma * sr);
   }
-  /** Clears both bands' filter state. */
+  /** Clears both bands' filter state, and lands a crossover still gliding
+   *  on its setting. */
   void reset() {
     for (int i = 0; i < 2; ++i) { lp_[i].reset(); hp_[i].reset(); }
+    land();
   }
   /** Split one sample into a low and a high band that sum back to it. */
   inline void process(T x, T& low, T& high) {
+    running_ = true;
+    if (freq_ != target_ && ++tick_ >= kGlideEvery) glide();
     low = lp_[1].process(lp_[0].process(x));
     high = hp_[1].process(hp_[0].process(x));
   }
@@ -786,7 +830,49 @@ private:
   // control a user turns and a host automates, and swept every sample the
   // direct-form sections diverged (see SvfSection).
   SvfSection lp_[2], hp_[2];
-  T sr_ = T(48000.0), freq_ = T(1000.0);
+
+  static constexpr int kGlideEvery = 16;
+  T rate() const { return ::sonore::detail::usableSampleRate(sr_); }
+  /** What the sections can be designed at: 10 Hz .. 0.49 of the rate, as
+   *  SvfSection holds it, and a NaN at the bottom. */
+  T held(T hz) const {
+    const T top = T(0.49) * rate();
+    return hz >= T(10.0) ? (hz < top ? hz : top) : T(10.0);
+  }
+  void design(T hz) {
+    for (int i = 0; i < 2; ++i) {
+      lp_[i].lowpass((double) hz, 0.70710678);
+      hp_[i].highpass((double) hz, 0.70710678);
+    }
+  }
+  /** On the setting now, and the next setCrossover() a setting again. */
+  void land() {
+    freq_ = target_;
+    design(freq_);
+    running_ = false;
+    tick_ = 0;
+  }
+  /** One step of the glide: a share of the remaining distance in log
+   *  frequency, landing within 0.1%. */
+  void glide() {
+    tick_ = 0;
+    // In the warped frequency, tan(pi f / fs), which is what the sections'
+    // coefficients are made of: near Nyquist a small step in hertz is a
+    // large one there.
+    const double w = 3.14159265358979323846 / (double) rate();
+    const double g0 = std::tan(w * (double) freq_), g1 = std::tan(w * (double) target_);
+    const double r = std::log(g1 / g0);
+    freq_ = std::fabs(r) < 1e-3 ? target_ : (T) (std::atan(g0 * std::exp(r * glideK_)) / w);
+    design(freq_);
+  }
+
+  T sr_ = T(48000.0);
+  T asked_ = T(1000.0);  ///< as set; held() against the rate when it is designed
+  T target_ = T(1000.0); ///< asked_, held
+  T freq_ = T(1000.0);   ///< what the sections are designed at
+  double glideK_ = 0.0645; ///< 16 samples of 5 ms at 48 kHz
+  int tick_ = 0;
+  bool running_ = false;
 };
 
 /** LinkwitzRiley in float, the form every plugin written before the templates

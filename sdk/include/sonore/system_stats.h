@@ -42,6 +42,7 @@
 #endif
 #include <windows.h>
 #elif defined(__APPLE__)
+#include "apple_platform.h"
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -213,11 +214,13 @@ inline int memorySizeMb() {
 #endif
 }
 
-/** "Windows", "macOS", "Linux" or "Unknown": the platform this was built
+/** "Windows", "macOS", "iOS", "Linux" or "Unknown": the platform this was built
  *  for. osVersion() has the version. */
 inline std::string osName() {
 #if defined(_WIN32)
   return "Windows";
+#elif defined(SONORE_IOS)
+  return "iOS";
 #elif defined(__APPLE__)
   return "macOS";
 #elif defined(__linux__)
@@ -235,6 +238,11 @@ inline std::string osName() {
  * compatibility manifest, and a plugin is loaded into a host whose manifest is
  * not ours to control. So a plugin using it reports "Windows 8" on every
  * machine, forever, and the bug report is worthless.
+ *
+ * On a Mac, an iPhone or an iPad the version the user knows, "15.7.7". It was
+ * uname's, which is Darwin's own -- "24.6.0" on that machine, and a report
+ * from "macOS 24.6.0" names a system that does not exist. On Linux the
+ * kernel's.
  */
 inline std::string osVersion() {
 #if defined(_WIN32)
@@ -254,6 +262,12 @@ inline std::string osVersion() {
                 (unsigned long) info.dwMinorVersion, (unsigned long) info.dwBuildNumber);
   return text;
 #else
+#if defined(__APPLE__)
+  char product[64] = {0};
+  size_t size = sizeof(product) - 1;
+  if (sysctlbyname("kern.osproductversion", product, &size, nullptr, 0) == 0 && product[0]) return product;
+  // Before macOS 10.13.4 there is no such name: Darwin's is better than none.
+#endif
   struct utsname info{};
   if (uname(&info) != 0) return {};
   return std::string(info.release);

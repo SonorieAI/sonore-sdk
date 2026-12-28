@@ -432,6 +432,44 @@ public:
     draw(g, utf8, x, baseline);
   }
 
+  /**
+   * `utf8`, or as much of its beginning as fits `maxWidth` with "…" after it;
+   * empty when not even that fits. Cut only where a caret could stand: never
+   * between a letter and its marks, or inside a conjunct.
+   */
+  std::string fitted(const std::string& utf8, float maxWidth) const {
+    if (!isValid() || stringWidth(utf8) <= maxWidth) return utf8;
+    std::vector<size_t> cuts; // the first byte of each character a cut may come before
+    {
+      const CharacterLayout layout = layoutCharacters(utf8);
+      size_t k = 0;
+      for (size_t i = 0; i < utf8.size(); ++k) {
+        if (k < layout.stop.size() && layout.stop[k]) cuts.push_back(i);
+        nextCodepoint(utf8, i);
+      }
+    }
+    const auto upTo = [&](size_t cut) {
+      size_t end = cut;
+      while (end > 0 && utf8[end - 1] == ' ') --end; // "High…", not "High …"
+      return utf8.substr(0, end) + "\xE2\x80\xA6";
+    };
+    // The most that fits. Shaped text need not grow evenly, so what the search
+    // settles on is measured itself, not inferred.
+    size_t low = 0, high = cuts.size();
+    std::string best;
+    while (low < high) {
+      const size_t mid = low + (high - low) / 2;
+      std::string text = upTo(cuts[mid]);
+      if (stringWidth(text) <= maxWidth) {
+        best = std::move(text);
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return best;
+  }
+
   // ── More than one line ───────────────────────────────────────────────────
 
   /**
@@ -492,6 +530,10 @@ public:
       return lines;
     }
     const std::vector<LineBreak> breaks = findLineBreaks(text.data(), n);
+    // From each position, the first break at or after it. Looked for again on
+    // every line a long word fills, it made a megabyte of base64 quadratic.
+    std::vector<size_t> nextBreak(n + 1, n);
+    for (size_t i = n; i-- > 0;) nextBreak[i] = breaks[i] == LineBreak::None ? nextBreak[i + 1] : i;
     auto piece = [&](size_t from, size_t to) { return utf8.substr(at[from], at[to] - at[from]); };
     // A line ends before its trailing spaces and hard breaks.
     auto trimmed = [&](size_t from, size_t to) {
@@ -564,7 +606,8 @@ public:
     Measure wordMeasure{&word, 0, {}};
     size_t wordFrom = 0, wordTo = 0;
     for (size_t b = 1; b <= n; ++b) {
-      if (breaks[b] == LineBreak::None) continue;
+      b = nextBreak[b];
+      if (breaks[b] == LineBreak::None) break;
       const size_t end = trimmed(start, b);
       if (fits(all, start, end)) {
         fitting.push_back(b);
@@ -620,6 +663,8 @@ public:
    *
    * Lines past the bottom are DROPPED rather than drawn outside, because a
    * paragraph that overflowed its panel would paint over whatever is under it.
+   * So is one that is only partly past it. The first is always drawn: a label in
+   * a box a pixel too short should say something.
    */
   void drawWrapped(Graphics& g, const std::string& utf8, const Rect& area,
                    Justify justify = Justify::Left) const {
@@ -628,7 +673,8 @@ public:
     const float step = lineHeight();
     float baseline = area.y + ascent();
     for (const std::string& line : lines) {
-      if (baseline - ascent() >= area.bottom()) break;
+      const bool first = &line == &lines.front();
+      if (!first && baseline + descent() > area.bottom() + 0.5f) break;
       float x = area.x;
       if (justify != Justify::Left) {
         const float w = stringWidth(line);
@@ -1030,6 +1076,11 @@ private:
     }
   }
 
+  /** Each layer of a colour glyph is bounded, and so are they together: 256
+   *  of the heaviest outline took minutes, on every draw. The busiest emoji
+   *  has some 3,000 points before its curves are flattened. */
+  static constexpr size_t kMaxLayerPoints = 262144;
+
   /**
    * A colour glyph drawn, the outlines gathered before it filled first so
    * they stay beneath it: COLR's layers, each in its palette colour -- its
@@ -1046,9 +1097,12 @@ private:
       g.fillPath(pending, FillRule::NonZero);
       pending = Path();
       const uint8_t ink = g.colour().a;
+      size_t points = 0;
       for (const ColourLayer& layer : layers) {
         Path outline;
         appendCachedGlyph(outline, face, layer.glyph, x, y, s);
+        points += outline.points().size();
+        if (points > kMaxLayerPoints) break;
         if (layer.foreground) {
           g.fillPath(outline, FillRule::NonZero);
           continue;
@@ -1205,13 +1259,17 @@ private:
         const GlyphCoverage& c = *p.glyph;
         const int top = (std::max)(0, y0 - p.y), bottom = (std::min)(c.height, y1 - p.y);
         const int left = (std::max)(0, x0 - p.x), right = (std::min)(c.width, x1 - p.x);
+        if (right <= left) continue;
+        // From the first column that is inside: a glyph hanging over the left
+        // edge had a pointer to before the buffer, which is undefined even
+        // though nothing was written there.
         for (int row = top; row < bottom; ++row) {
-          uint8_t* to = line.data() + (size_t) (p.y - y0 + row) * (size_t) w + (size_t) (p.x - x0);
-          const uint8_t* from = c.coverage.data() + (size_t) row * (size_t) c.width;
+          uint8_t* to = line.data() + (size_t) (p.y - y0 + row) * (size_t) w + (size_t) (p.x - x0 + left);
+          const uint8_t* from = c.coverage.data() + (size_t) row * (size_t) c.width + (size_t) left;
           // Over, as drawing one glyph after the other gives: where a joined
           // Arabic stroke or a mark overlaps its neighbour's edge, a sum
           // made those pixels heavy.
-          for (int col = left; col < right; ++col) {
+          for (int col = 0; col < right - left; ++col) {
             const unsigned a = to[col], b = from[col];
             to[col] = (uint8_t) (a + b - (a * b + 127u) / 255u);
           }

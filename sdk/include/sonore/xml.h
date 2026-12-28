@@ -707,11 +707,7 @@ public:
    *  to. */
   bool writeToFile(const std::string& path, const TextFormat& format) const {
     const std::string text = toString(format);
-    std::FILE* f = pathio::open(path.c_str(), "wb");
-    if (!f) return false;
-    const bool wrote = text.empty() || std::fwrite(text.data(), 1, text.size(), f) == text.size();
-    const bool closed = std::fclose(f) == 0;
-    return wrote && closed;
+    return pathio::writeWhole(path.c_str(), text.data(), text.size());
   }
 
 private:

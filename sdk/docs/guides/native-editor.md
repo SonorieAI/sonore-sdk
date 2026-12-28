@@ -36,7 +36,9 @@ it. Anything the editor hands to the audio thread still goes through atomics.
 
 The widgets work in 0..1 and know nothing about parameters. An attachment binds
 one to a parameter, through the `sonore::gfx::EditorHost` the wrapper passes
-in:
+in. It also gives the control the host's own menu for that parameter on a right
+click, and lets a host ask which parameter the control shows; a control you bind
+by hand says that with `setParameterIndex()`.
 
 - `sonore::gfx::SliderAttachment` binds a slider or a knob,
 - `sonore::gfx::ButtonAttachment` binds a button to a two-state parameter,
@@ -174,7 +176,10 @@ styles), `sonore::gfx::Button`, `sonore::gfx::Label` and
 
 - text fields, tables and tree views,
 - menus, a menu bar and toolbars,
-- a colour selector, a code editor and an on-screen keyboard,
+- a colour selector, a code editor and on-screen keyboards, one of them for MPE:
+  `keyboard.onMpeMessage = host.sendMidi` plays it (`sendMidi`, in the
+  `EditorHost` your editor is given, takes any channel message: a pitch or
+  modulation wheel's too),
 - images: PNG, JPEG, GIF, and SVG through `sonore::gfx::Drawable`,
 - layout helpers: `sonore::gfx::FlexBox` and `sonore::gfx::Grid`,
 - audio displays in `gfx/audio_display.h`: `sonore::gfx::AudioVisualiser` (a
@@ -212,8 +217,9 @@ view_.setSampleRate(rate);
 view_.setStyle(gfx::SpectrumView::Style::Curve);
 addChild(&view_);
 
-// And in editorTick(double dt):
-view_.update(dt);
+// And in editorTick(double now), whose time is in seconds and only goes up:
+view_.update(now - last_);  // double last_ = 0.0; is a member
+last_ = now;
 ```
 
 `setFeeds` turns the feeds on (`setActive(true)`). It runs on the main thread,
@@ -246,11 +252,20 @@ An editor with an undo history can make each load one undo step through
 ## Where it appears
 
 - **CLAP, VST3 and AU** open the editor inside the host's window.
-- **The standalone application** shows the webview instead.
-- **LV2** shows the webview on Windows. On Linux and macOS an LV2 build
-  promises no interface of its own, and the host shows its generic controls.
+- **The standalone application** opens it under a bar
+  whose Audio settings panel picks the output, the input and the MIDI keyboard
+  (`gfx/standalone_shell.h`). The editor keeps its own size and limits; the
+  window is the bar's height taller. On Linux it needs X11 (or XWayland) and
+  neither GTK nor WebKitGTK. A build with a licence gate shows the webview
+  instead.
+- **LV2** shows the webview on Windows. On Linux it shows the webview or the
+  native editor, chosen as in CLAP and VST3 -- though never an editor of the
+  plugin's own (`createEditor`), which its DSP would have to make and an LV2
+  interface may not reach. On macOS an LV2 build promises no interface, and the
+  host shows its generic controls.
 
 The showcase example (`sdk/examples/showcase/`) is a larger editor: menus, a
 code editor, an SVG logo, a colour selector and the APVTS attachments.
 `sdk/tests/showcase_test.cpp` drives it with no window at all: an editor is a
-widget, and it renders into a bitmap.
+widget, and it renders into a bitmap. The font comes from the window, so a test
+without one sets its own (`setFont()`) before it draws, or there is no text.

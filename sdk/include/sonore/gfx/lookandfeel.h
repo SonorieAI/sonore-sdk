@@ -952,7 +952,7 @@ public:
 
     const Rect textArea(area.x + 8.0f, area.y, area.w - 28.0f, area.h);
     g.setColour(st.enabled ? text() : dimText());
-    font.drawIn(g, label, textArea, Justify::Left);
+    font.drawIn(g, font.fitted(label, textArea.w), textArea, Justify::Left); // not over the chevron
 
     // The chevron. Drawn rather than typed, so it does not depend on the font
     // having a glyph for it -- which a font subset very well may not.

@@ -381,6 +381,13 @@ int main(int argc, char** argv) {
   if (!handle) return 1;
 
   const LV2_Feature* bare[] = {nullptr};
+  {
+    LV2_Handle none = nullptr;
+    for (double rate : {0.0, -48000.0, HUGE_VAL, std::nan("")})
+      if (!none) none = descriptor->instantiate(descriptor, rate, bundle.c_str(), features);
+    check(none == nullptr, "a rate that is none is refused");
+    if (none) descriptor->cleanup(none);
+  }
   LV2_Handle without = descriptor->instantiate(descriptor, 48000.0, bundle.c_str(), bare);
   check(without == nullptr, "…and refuses to instantiate without urid:map, as declared");
   if (without) descriptor->cleanup(without);
@@ -410,6 +417,16 @@ int main(int argc, char** argv) {
                   (int) ins.size(), (int) outs.size(), expectWidth);
     check((int) ins.size() == expectWidth && (int) outs.size() == expectWidth, line);
     check(uniqueSymbols, "…and every port symbol is unique, as LV2 requires");
+    if (expectWidth == 4 || expectWidth == 6) {
+      // Which loudspeaker each is, in the order of the ports.
+      std::string said;
+      for (size_t at = ttl.find("lv2:designation pg:"); at != std::string::npos;
+           at = ttl.find("lv2:designation pg:", at + 1))
+        said += ttl.substr(at + 19, ttl.find(' ', at + 19) - at - 19) + " ";
+      const std::string once = expectWidth == 4 ? "left right rearLeft rearRight "
+                                                : "left right center lowFrequencyEffects rearLeft rearRight ";
+      check(said == once + once, "…each audio port says which loudspeaker it is");
+    }
 
     constexpr uint32_t kN = 256;
     std::vector<std::vector<float>> inBufs((size_t) expectWidth), outBufs((size_t) expectWidth);
@@ -865,7 +882,7 @@ int main(int argc, char** argv) {
   // become the INPUT, aligned to the latency the plugin itself publishes on
   // its designated output port.
   if (!instrument && !expectMidiOut) {
-    int enabledIdx = -1, latencyIdx = -1;
+    int enabledIdx = -1, latencyIdx = -1, switchIdx = -1;
     for (const PortInfo& p : ports) {
       // By SYMBOL, not by position. This used to take "the last control input
       // port", which was lv2:enabled right up until lv2:freeWheeling was added
@@ -874,6 +891,21 @@ int main(int argc, char** argv) {
       // this now.
       if (p.control && p.input && p.symbol == "enabled") enabledIdx = p.index;
       if (p.control && p.output && p.symbol == "latency") latencyIdx = p.index;
+      if (p.control && p.input && p.symbol == "biglatency") switchIdx = p.index;
+    }
+    // A latency that moves, moves on the port in the SAME run(). A host reads
+    // it when run() returns, and a bounce may have no next one: the port was
+    // written before the DSP ran, so it told the host a block late.
+    if (switchIdx >= 0 && latencyIdx >= 0) {
+      descriptor->run(handle, kFrames);
+      const float before = controlValues[(size_t) latencyIdx];
+      controlValues[(size_t) switchIdx] = 1.0f;
+      descriptor->run(handle, kFrames);
+      check(controlValues[(size_t) latencyIdx] > before,
+            "a latency behind a switch is on its port when the block returns");
+      controlValues[(size_t) switchIdx] = 0.0f;
+      descriptor->run(handle, kFrames);
+      check(controlValues[(size_t) latencyIdx] == before, "and again when it is switched back");
     }
     check(enabledIdx >= 0, "an lv2:enabled control port exists");
     // Only a DSP that declares latencySamples() grows the lv2:latency port --
@@ -1166,6 +1198,33 @@ int main(int argc, char** argv) {
       check(secondBack, "…the seven-byte SysEx in front of it survives too");
       check(ordered, "…and the sequence is in time order, SysEx and notes interleaved");
       check(shortLengths, "…every short message exactly as long as its status says");
+
+      // Out of room, it is the SysEx that gives way. Room here for the
+      // seven-byte SysEx and both short messages, and not for the discovery
+      // as well: the writer stopped at the first event that did not fit, so
+      // the discovery took the controller and the program change with it --
+      // and where those are a note-off, a note that never ends.
+      const uint32_t shortEvent = (uint32_t) sizeof(LV2_Atom_Event) + 8u;
+      const uint32_t capacity = (uint32_t) sizeof(LV2_Atom_Sequence_Body) + shortEvent * 3u +
+                                (uint32_t) sizeof(LV2_Atom_Event) + 24u;
+      descriptor->connect_port(handle, (uint32_t) portMidiIn, inSeq);
+      outSeq->atom.size = capacity;
+      outSeq->atom.type = UridMap::mapCb(&urids, LV2_ATOM__Sequence);
+      descriptor->run(handle, kFrames);
+      descriptor->connect_port(handle, (uint32_t) portMidiIn, seq);
+      bool controllerKept = false, programKept = false;
+      const auto* tightEnd = (const uint8_t*) &outSeq->body + outSeq->atom.size;
+      for (const uint8_t* q = begin; q + sizeof(LV2_Atom_Event) <= tightEnd;) {
+        const auto* ev = (const LV2_Atom_Event*) q;
+        const uint8_t* body = q + sizeof(LV2_Atom_Event);
+        if (body + ev->body.size > tightEnd) break;
+        if (body[0] == 0xB0) controllerKept = true;
+        if (body[0] == 0xC0) programKept = true;
+        q += sizeof(LV2_Atom_Event) + ((ev->body.size + 7u) & ~7u);
+      }
+      check(outSeq->atom.size <= capacity, "…a sequence with too little room is not overrun");
+      check(controllerKept && programKept,
+            "…and what does not fit is the SysEx, not the short messages after it");
     }
   }
 
@@ -1227,6 +1286,10 @@ int main(int argc, char** argv) {
     check(quietKey > 0.0, "with a silent key the main signal passes");
     check(hotKey < quietKey * 0.5,
           "a hot key ducks the main signal (the sidechain reaches the DSP)");
+    bool declared = false;
+    for (const PortInfo& p : ports)
+      if (p.symbol == "reduction") declared = p.control && p.output && !p.input;
+    check(declared, "a parameter the plugin owns is an OUTPUT control port");
   }
 
   // ── State round-trip through the declared interface ───────────────────────
@@ -1500,6 +1563,41 @@ int main(int argc, char** argv) {
       check((words[2] & 1u) != 0u, "\u2026in the word that key belongs to");
       check(words[0] == 0u && words[1] == 0u && words[3] == 0u,
             "\u2026and no key outside it is lit");
+
+      // A key on the interface's own keyboard. It arrives on the interface's
+      // port and not on the MIDI input, which is the host's to connect, so the
+      // plugin has to listen there as well -- it did not, and an LV2
+      // instrument's on-screen keyboard played nothing. Key 101 is word 3's.
+      noteSeq->atom.size = (uint32_t) sizeof(LV2_Atom_Sequence_Body); // the host quiet now
+      const auto keyIsDown = [&](uint8_t status, uint8_t velocity, uint8_t data1 = 101) {
+        req->body.size = 3;
+        req->body.type = UridMap::mapCb(&urids, LV2_MIDI__MidiEvent);
+        auto* bytes = (uint8_t*) req + sizeof(LV2_Atom_Event);
+        bytes[0] = status;
+        bytes[1] = data1;
+        bytes[2] = velocity;
+        controlSeq->atom.size =
+            (uint32_t) (sizeof(LV2_Atom_Sequence_Body) + sizeof(LV2_Atom_Event) + 8);
+        notifySeq->atom.size = (uint32_t) sizeof(uiNotifyBuffer) - (uint32_t) sizeof(LV2_Atom);
+        descriptor->run(handle, kFrames);
+        controlSeq->atom.size = (uint32_t) sizeof(LV2_Atom_Sequence_Body);
+        bool down = false;
+        const auto* at = (const uint8_t*) &notifySeq->body;
+        for (uint32_t o = (uint32_t) sizeof(LV2_Atom_Sequence_Body);
+             o + sizeof(LV2_Atom_Event) <= notifySeq->atom.size;) {
+          const auto* ev = (const LV2_Atom_Event*) (at + o);
+          uint32_t w[4] = {0, 0, 0, 0};
+          if (ev->body.type == uridNotes && ev->body.size == sizeof(w)) {
+            std::memcpy(w, (const uint8_t*) ev + sizeof(LV2_Atom_Event), sizeof(w));
+            down = (w[3] >> (101 - 96)) & 1u;
+          }
+          o += (uint32_t) sizeof(LV2_Atom_Event) + ((ev->body.size + 7u) & ~7u);
+        }
+        return down;
+      };
+      check(keyIsDown(0x90, 100), "a key on the interface plays the instrument");
+      check(!keyIsDown(0x80, 0), "\u2026and lets go of it");
+      check(keyIsDown(0x90, 100) && !keyIsDown(0xB0, 0, 123), "\u2026and so does a controller it sends: all notes off");
     }
   }
 

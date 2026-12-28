@@ -12,6 +12,12 @@
 // grows its heap -- and growth that keeps going is a leak.
 //
 //   editor_soak_test <plugin.clap> [cycles]        (SONORE_SOAK_CYCLES also)
+//   editor_soak_test --reload <plugin.clap>...
+//
+// The second form removes the plugin after every open, so its DLL is unloaded
+// and loaded again, as a user adding and removing it all session does. Windows
+// keeps a DLL's window classes, and each load used to take another of 64
+// names: the sixty-fifth editor did not open (win_class.h).
 //
 // Windows only: the other backends have no display on the machines that run
 // this, and a test that cannot open a window has nothing to measure.
@@ -30,6 +36,7 @@
 #endif
 
 #include <sonore/host.h>
+#include <sonore/win_class.h>
 
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
@@ -63,6 +70,75 @@ static size_t privateBytes() {
 }
 #endif
 
+#if defined(_WIN32)
+static BOOL CALLBACK countChild(HWND, LPARAM n) {
+  ++*(int*) n;
+  return TRUE;
+}
+
+/** What an earlier module at this address left behind, made by hand. */
+static void leftoverClasses() {
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpfnWndProc = &DefWindowProcA; // the module that is gone
+  std::wstring before, after, beside;
+  const ATOM old = sonore::windowdetail::registerOwnClass(wc, L"SonoreSoak", before);
+  wc.lpfnWndProc = &DefWindowProcW;
+  const ATOM own = sonore::windowdetail::registerOwnClass(wc, L"SonoreSoak", after);
+  WNDCLASSEXW now{};
+  now.cbSize = sizeof(now);
+  GetClassInfoExW(wc.hInstance, after.c_str(), &now);
+  check(old && own && before == after && now.lpfnWndProc == &DefWindowProcW,
+        "a class left by a module that is gone is replaced, and its name used again");
+  HWND open = CreateWindowExW(0, after.c_str(), L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+                              wc.hInstance, nullptr);
+  const ATOM next = sonore::windowdetail::registerOwnClass(wc, L"SonoreSoak", beside);
+  check(open && next && beside != after, "...and one that still has a window is left alone");
+  if (open) DestroyWindow(open);
+  UnregisterClassW(after.c_str(), wc.hInstance);
+  UnregisterClassW(beside.c_str(), wc.hInstance);
+}
+
+static void reloaded(const std::string& path) {
+  const size_t slash = path.find_last_of("/\\");
+  const std::string leaf = slash == std::string::npos ? path : path.substr(slash + 1);
+  std::printf("  %s, added and removed\n", leaf.c_str());
+  const std::vector<sonore::host::PluginDescription> found = sonore::host::describeFile(path);
+  HWND parent = CreateWindowExW(0, L"STATIC", L"sonore editor soak", WS_OVERLAPPEDWINDOW, 0, 0,
+                                800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  check(!found.empty() && parent, "the plugin is described, and a host window exists");
+  if (found.empty() || !parent) return;
+  ShowWindow(parent, SW_SHOWNOACTIVATE);
+  const int cycles = 70; // past 64
+  int opened = 0, unloaded = 0, firstRefused = 0;
+  DWORD gdiAtTen = 0;
+  for (int c = 1; c <= cycles; ++c) {
+    std::unique_ptr<sonore::host::HostedPlugin> plugin = sonore::host::loadPlugin(found[0]);
+    if (!plugin || !plugin->isValid() || !plugin->prepare(48000.0, 256)) break;
+    const bool said = plugin->openEditor((void*) parent);
+    int children = 0;
+    EnumChildWindows(parent, &countChild, (LPARAM) &children);
+    if (said && children > 0) ++opened;
+    else if (!firstRefused) firstRefused = c;
+    pump(10);
+    plugin->closeEditor();
+    plugin.reset();
+    pump(5);
+    unloaded += GetModuleHandleA(leaf.c_str()) == nullptr;
+    if (c == 10) gdiAtTen = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+  }
+  const int gdi = (int) GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) - (int) gdiAtTen;
+  char line[200];
+  std::snprintf(line, sizeof(line), "the editor opened every time: %d of %d, first refused %d, unloaded %d times",
+                opened, cycles, firstRefused, unloaded);
+  check(opened == cycles && unloaded == cycles, line);
+  std::snprintf(line, sizeof(line), "nothing drawn with is left behind each time: %+d objects after 60 more", gdi);
+  check(gdi < 30, line);
+  DestroyWindow(parent);
+}
+#endif
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── the editor, opened and closed until a leak would show ──────────\n");
@@ -76,6 +152,12 @@ int main(int argc, char** argv) {
   if (argc < 2) {
     std::printf("usage: editor_soak_test <plugin.clap> [cycles]\n");
     return 2;
+  }
+  if (std::strcmp(argv[1], "--reload") == 0) {
+    leftoverClasses();
+    for (int i = 2; i < argc; ++i) reloaded(argv[i]);
+    std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
   }
   int cycles = 12;
   if (argc > 2) cycles = std::atoi(argv[2]);

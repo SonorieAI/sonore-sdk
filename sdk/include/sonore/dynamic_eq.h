@@ -53,6 +53,8 @@ namespace sonore {
 template<int Bands = 4>
 class DynamicEq {
 public:
+  /** A band's response, the same enum as ParametricEq::Shape. */
+  using Shape = eqdetail::Shape;
   /** One band's settings. Frequency in Hz; static gain, threshold, knee and
    *  range in dB; attack and release in ms. The ratio applies to the Bell,
    *  LowShelf and HighShelf shapes only, and at 1 (the default) the band is
@@ -60,7 +62,7 @@ public:
    *  is louder than the threshold, an upward one lifts when it is quieter,
    *  and either way the movement stops at rangeDb. */
   struct Band {
-    eqdetail::Shape shape = eqdetail::Shape::Bell; ///< eq.h's shapes; only Bell and the shelves move
+    Shape shape = Shape::Bell;   ///< eq.h's shapes; only Bell and the shelves move
     float hz = 1000.0f;          ///< centre or corner in Hz, held to 10 Hz .. 0.45 x the rate
     float q = 1.0f;              ///< the band's Q, at least 0.05; the bell's detector uses it too
     float staticGainDb = 0.0f;   ///< the gain at rest, in dB; the dynamic gain adds to it
@@ -69,7 +71,7 @@ public:
     float kneeDb = 6.0f;         ///< soft-knee width in dB around the threshold; 0 is a hard knee
     float attackMs = 5.0f;       ///< ms to 63% of a move toward more gain change, at least 0.05
     float releaseMs = 80.0f;     ///< ms to 63% of the way back, at least 1
-    float rangeDb = 12.0f;       ///< the dynamic movement never exceeds this; keep it 0 or more
+    float rangeDb = 12.0f;       ///< the dynamic movement never exceeds this; under 0, or NaN, is 0
     bool upward = false;         ///< lift when quiet instead of cut when loud
     bool enabled = false;        ///< false: the band is skipped entirely, its filter not run
   };
@@ -78,7 +80,7 @@ public:
    *  band's filter, detector and ballistics are designed again for it; the
    *  filters' state and the dynamic gains are kept (reset() clears them). */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < Bands; ++i) {
       filter_[i].setSampleRate(sr_);
       det_[i].setSampleRate(sr_);
@@ -92,6 +94,10 @@ public:
   void setBand(int i, const Band& b) {
     if (i < 0 || i >= Bands) return;
     band_[i] = b;
+    // A range under 0 (or not a number) is 0: the cap is on how far the band
+    // moves, and a negative one moved it the other way by that much. At
+    // -1e30 the band's gain was 1e30 dB, and the band NaN for good.
+    if (!(band_[i].rangeDb >= 0.0f)) band_[i].rangeDb = 0.0f;
     configure(i);
   }
   /** Silence: filter and detector state, envelopes and dynamic gains to

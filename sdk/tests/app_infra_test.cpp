@@ -270,6 +270,40 @@ static void testPumpDeadline() {
 #endif
 }
 
+/** A callback that runs a loop of its own, as a modal dialog does, with more
+ *  already queued behind it and nobody posting again. */
+static void testNestedLoop() {
+  std::printf("\n-- A nested loop, with messages queued behind it --\n");
+  MessageManager* mm = MessageManager::getInstance();
+  std::string order;
+  bool behindRanInside = false, workerRanInside = false, workerBack = false;
+  std::thread worker;
+  std::atomic<bool> workerQueued{false};
+  MessageManager::callAsync([&]() {
+    order += "(";
+    mm->runDispatchLoopUntil(300);
+    behindRanInside = order == "(ab";
+    workerRanInside = workerBack;
+    order += ")";
+  });
+  MessageManager::callAsync([&]() { order += "a"; });
+  MessageManager::callAsync([&]() { order += "b"; });
+  std::atomic<bool> returned{false};
+  worker = std::thread([&]() {
+    workerQueued = true;
+    MessageManager::getInstance()->callFunctionOnMessageThread([&]() { workerBack = true; });
+    returned = true;
+  });
+  // The worker's call is in the queue before the loop starts.
+  while (!workerQueued || mm->numPendingMessages() < 4) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  mm->runDispatchLoopUntil(600);
+  if (!returned) mm->runDispatchLoopUntil(2000);
+  worker.join();
+  check(behindRanInside, "what was queued behind the callback runs in its loop, in order");
+  check(workerRanInside, "and a thread waiting for the message thread is not held until the loop ends");
+  check(order == "(ab)", "each once");
+}
+
 // ── callFunctionOnMessageThread ─────────────────────────────────────────────
 
 static void* doubler(void* data) {
@@ -1171,6 +1205,121 @@ static void testApplicationProperties() {
           "and succeeds once the other holder lets go");
   }
 
+  // Two copies of an application, one file. Each read it at its start, and
+  // each save wrote every value back as it had been then.
+  for (const bool lock : {false, true}) {
+    const std::string path = u8(gTempRoot / (lock ? "shared-locked.settings" : "shared.settings"));
+    PropertiesFile::Options o;
+    o.useProcessLock = lock;
+    o.millisecondsBeforeSaving = -1;
+    PropertiesFile first(path, o);
+    first.setValue("theme", "dark");
+    first.setValue("old", "1");
+    first.setValue("both", "0");
+    check(first.save(), lock ? "the same under the process lock: one copy saves" : "one copy of an application saves");
+    PropertiesFile second(path, o);
+    first.setValue("folder", "C:\\Samples");
+    first.removeValue("old");
+    first.setValue("both", "first");
+    check(first.save(), "it saves again with another open, which has what it had");
+    second.setValue("theme", "light");
+    second.setValue("both", "second");
+    check(second.save(), "and that one saves a change of its own");
+    PropertiesFile back(path, o);
+    check(back.getValue("folder") == "C:\\Samples" && !back.containsKey("old"),
+          "what the first saved, and removed, is still so");
+    check(back.getValue("theme") == "light" && back.getValue("both") == "second",
+          "beside what the second changed; of a key both changed, the later save");
+    check(second.getValue("folder") == "C:\\Samples" && second.hasPendingChange(),
+          "and the second shows it, as a change");
+    second.clear();
+    second.setValue("only", "this");
+    check(second.save() && PropertiesFile(path, o).getAllKeys() == std::vector<std::string>{"only"},
+          "a clear() clears what is on the disk, not only what was read");
+    pathio::remove(path.c_str());
+    check(second.save() && PropertiesFile(path, o).getValue("only") == "this",
+          "and a file deleted meanwhile is written whole");
+  }
+
+  // A typo made by hand. It loaded as nothing, and nothing was saved over it.
+  {
+    const std::string path = u8(gTempRoot / "typo.settings");
+    const std::string typo =
+        "<PROPERTIES>\n  <VALUE name=\"licence\" val=\"LIC-9\"/>\n  <VALUE name=\"x\" val=oops/>\n</PROPERTIES>\n";
+    PropertiesFile::Options o;
+    o.millisecondsBeforeSaving = -1;
+    for (const char* kept : {".damaged", ".damaged-2"}) {
+      writeText(path, typo);
+      PropertiesFile file(path, o);
+      check(!file.isValidFile(), "a file with a typo in it does not load");
+      file.setValue("window", "10 20");
+      check(file.save() && file.isValidFile() && PropertiesFile(path, o).getValue("window") == "10 20",
+            "a save makes a good one");
+      check(readText(path + kept) == typo, std::string("and the one with the typo is kept, as " + std::string(kept)).c_str());
+    }
+  }
+
+  // A file that is there and cannot be opened is not a first run.
+  {
+    const std::string path = u8(gTempRoot / "held.settings");
+    PropertiesFile::Options o;
+    o.millisecondsBeforeSaving = -1;
+    {
+      PropertiesFile file(path, o);
+      file.setValue("theme", "dark");
+      file.save();
+    }
+    const char* const kId = "com.sonorie.test.held";
+    check(UserSettings::writeString(kId, "folder", "D:/Kicks"), "a plugin's setting saves");
+    const std::string settings = userSettingsPath(kId);
+#if defined(_WIN32)
+    const auto hold = [](const std::string& p) {
+      return CreateFileW(pathio::widen(p.c_str()).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+    const HANDLE a = hold(path), b = hold(settings);
+    const bool held = a != INVALID_HANDLE_VALUE && b != INVALID_HANDLE_VALUE;
+#else
+    ::chmod(path.c_str(), 0);
+    ::chmod(settings.c_str(), 0);
+    std::FILE* probe = std::fopen(path.c_str(), "rb"); // an administrator reads it all the same
+    const bool held = probe == nullptr;
+    if (probe) std::fclose(probe);
+#endif
+    if (held) {
+      PropertiesFile file(path, o);
+      file.setValue("window", "10 20");
+      check(!file.isValidFile() && !file.save() && file.needsToBeSaved(),
+            "one that cannot be opened is not saved over, and the change waits");
+      check(!UserSettings::writeString(kId, "other", "x"), "nor is a plugin's");
+#if defined(_WIN32)
+      CloseHandle(a);
+      CloseHandle(b);
+#else
+      ::chmod(path.c_str(), 0644);
+      ::chmod(settings.c_str(), 0644);
+#endif
+      check(file.save() && PropertiesFile(path, o).getValue("theme") == "dark" &&
+                PropertiesFile(path, o).getValue("window") == "10 20",
+            "it saves once it can be, beside what was in it");
+      check(UserSettings::writeString(kId, "other", "x") &&
+                UserSettings::readString(kId, "folder") == "D:/Kicks",
+            "and so does the plugin's");
+    } else {
+      std::printf("  ---- run as somebody who can open anything: not checked ----\n");
+    }
+  }
+
+  {
+    PropertiesFile::Options o;
+    o.millisecondsBeforeSaving = -1;
+    o.doNotSave = true;
+    PropertiesFile file(u8(gTempRoot / "numbers.settings"), o);
+    file.setValue("big", "4294967296");
+    file.setValue("small", "-99999999999999999999999");
+    check(file.getIntValue("big") == 2147483647 && file.getIntValue("small") == -2147483647 - 1,
+          "a number an int cannot hold is the nearest it can, not its low half");
+  }
+
   // The machine-wide file could not be read -- another process held its lock
   // for longer than a read waits. Asking whether it is writable must not
   // answer by saving the empty copy over it. (It writes the machine-wide
@@ -1251,6 +1400,7 @@ struct TestDocument : FileBasedDocument {
   std::function<void(SaveChoice)> pendingSaveReply;
   bool failNextSave = false;
   std::string lastSuggested;
+  std::function<void()> whileFailureShows;
 
   std::string getDocumentTitle() override {
     return getFile().empty() ? "Untitled" : detail::recent::leafName(getFile());
@@ -1294,6 +1444,9 @@ struct TestDocument : FileBasedDocument {
   }
   void showFailure(const std::string& title, const std::string&) override {
     log.push_back("failure:" + title);
+    // A native box runs the program's messages: anything may happen here.
+    const std::function<void()> meanwhile = whileFailureShows; // which may delete this
+    if (meanwhile) meanwhile();
   }
 
   bool logged(const std::string& entry) const {
@@ -1470,6 +1623,34 @@ static void testFileBasedDocument() {
     delete doomed;
     reply(FileBasedDocument::SaveChoice::save);
     check(!called, "a document deleted before its question is answered is never called back");
+  }
+
+  // And while it says that something failed: the window it was in is closed
+  // with the box still up.
+  for (const bool saving : {true, false}) {
+    auto* doomed = new TestDocument();
+    bool called = false, gone = false;
+    doomed->failNextSave = true;
+    doomed->changed();
+    doomed->whileFailureShows = [&] {
+      delete doomed;
+      gone = true;
+    };
+    if (saving)
+      doomed->saveAsAsync(u8(dir / "doomed.sdoc"), false, false, true,
+                          [&](FileBasedDocument::SaveResult) { called = true; });
+    else
+      doomed->loadFromAsync(u8(dir / "nope.sdoc"), true, [&](FileBasedDocument::Result) { called = true; });
+    check(gone && !called, saving ? "nor is one closed while it says that a save failed"
+                                  : "nor while it says that a file could not be opened");
+  }
+  {
+    // The plain form has an answer to give all the same.
+    auto* doomed = new TestDocument();
+    doomed->failNextSave = true;
+    doomed->whileFailureShows = [&] { delete doomed; };
+    check(doomed->saveAs(u8(dir / "doomed.sdoc"), false, false, true) != FileBasedDocument::savedOk,
+          "and the plain form does not say it was saved");
   }
 
   // The SDK's own in-editor question: an AlertOverlay, answered from the keyboard.
@@ -1691,6 +1872,31 @@ static void testPreferencesPanel() {
   {
     const int baseline = gPagesAlive;
     {
+      // A page whose making adds more pages: the list of them moves, and the
+      // name the page was chosen by was in it.
+      PreferencesPanel growing;
+      growing.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+      std::vector<std::string> made, told;
+      growing.createPage = [&](const std::string& page) {
+        made.push_back(page);
+        if (page == "General, with a name too long to be kept in place")
+          for (int i = 0; i < 40; ++i) growing.addSettingsPage("Extra " + std::to_string(i));
+        return std::unique_ptr<Component>(new Component());
+      };
+      growing.onPageChanged = [&](const std::string& page) { told.push_back(page); };
+      growing.addSettingsPage("First");
+      growing.addSettingsPage("General, with a name too long to be kept in place");
+      {
+        MouseRouter mouse(growing);
+        const Point at = growing.pageButtonBounds(1).centre();
+        mouse.mouseDown(at);
+        mouse.mouseUp(at);
+      }
+      check(growing.getNumPages() == 42 && made.size() == 2 && told.size() == 2 &&
+                told.back() == "General, with a name too long to be kept in place",
+            "a page that adds others as it is made is told by its own name");
+    }
+    {
       PreferencesPanel jumping;
       jumping.createPage = [&jumping](const std::string& name) -> std::unique_ptr<Component> {
         return std::unique_ptr<Component>(new JumpPage(jumping, name == "General" ? "Audio" : "General"));
@@ -1747,6 +1953,18 @@ static void testRecentFiles() {
   list.addFile(a);
   check(list.getNumFiles() == 3 && list.getFile(0) == a && list.getFile(1) == c,
         "re-opening a file moves it to the top instead of adding it twice");
+  {
+    // One of the list's own entries, as a menu's handler has it at hand.
+    RecentlyOpenedFilesList own;
+    for (const char* f : {"/music/one.wav", "/music/two.wav", "/music/three.wav"}) own.addFile(f);
+    own.addFile(own.getAllFilenames()[1]);
+    const bool middle = own.toString() == "/music/two.wav\n/music/three.wav\n/music/one.wav";
+    own.addFile(own.getAllFilenames()[2]);
+    check(middle && own.toString() == "/music/one.wav\n/music/two.wav\n/music/three.wav",
+          "a file given from the list itself is the one that moves to the top");
+    own.removeFile(own.getAllFilenames()[0]);
+    check(own.toString() == "/music/two.wav\n/music/three.wav", "and the one that is taken off it");
+  }
 #if defined(_WIN32)
   std::string shouty = a;
   for (char& ch : shouty) {
@@ -1857,6 +2075,7 @@ int main(int argc, char** argv) {
   testCallAsync();
   testFlood();
   testPumpDeadline();
+  testNestedLoop();
   testCallFunctionOnMessageThread();
   testLockStress();
   testLockAbort();

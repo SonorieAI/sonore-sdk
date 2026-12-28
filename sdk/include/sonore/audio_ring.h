@@ -46,6 +46,8 @@ public:
     dropped_.store(0, std::memory_order_relaxed);
     starved_.store(0, std::memory_order_relaxed);
     primed_ = false;
+    least_ = (size_t) -1;
+    sinceLook_ = 0;
   }
 
   /** A cushion for a reader on another clock: read() gives silence until
@@ -58,11 +60,28 @@ public:
    *  while the ring finds its level (a burst of crackles every time input
    *  starts), and once more whenever scheduling runs later than it has yet.
    *  One packet plus one period of cushion absorbs the phase up front, for
-   *  exactly that much latency. [before the reader starts] */
+   *  exactly that much latency. [before the reader starts]
+   *
+   *  A reader that asks for more than half the cushion at once has a larger
+   *  one, its own block and half of this: PipeWire's blocks go up to 8192
+   *  frames, and on a cushion of 512 every one of them came up short.
+   *
+   *  With a cushion, what goes on waiting is let go of too. Frames still here
+   *  after every read are delay and nothing else, put there by a moment when
+   *  the reader did not come, or by a capture clock that runs a little fast;
+   *  nothing took them out, and the player heard themselves later and later
+   *  until the ring was full. When there have been more than two cushions of
+   *  them for half a second, all but one go at once, counted as dropped. */
   void setPrime(size_t frames) {
     prime_ = frames < capacityFrames() ? frames : capacityFrames();
     primed_ = false;
+    least_ = (size_t) -1;
+    sinceLook_ = 0;
   }
+
+  /** The most frames any output asks for at once, for a ring whose reader's
+   *  block is not known when it is made. */
+  static constexpr size_t kLargestRead = 16384;
 
   /** The most frames the ring holds at once: at least what reset() asked
    *  for (the power of two above it, 64 or more, less the one frame kept
@@ -124,7 +143,9 @@ public:
     if (prime_ > 0 && !primed_) {
       // Filling the cushion: silence, and not a shortfall -- this is the
       // latency the cushion costs, paid once.
-      if (have < prime_) {
+      size_t cushion = frames + prime_ / 2 > prime_ ? frames + prime_ / 2 : prime_;
+      if (cushion > mask_) cushion = mask_;
+      if (have < cushion) {
         std::memset(left, 0, frames * sizeof(float));
         std::memset(right, 0, frames * sizeof(float));
         return;
@@ -142,7 +163,19 @@ public:
       right[i] = data_[slot + (ch > 1 ? 1 : 0)];
     }
     for (size_t i = take; i < frames; ++i) left[i] = right[i] = 0.0f;
-    read_.store((r + take) & mask_, std::memory_order_release);
+    size_t skip = 0;
+    if (prime_ > 0) { // see setPrime(): what nobody needed for half a second
+      const size_t waiting = have - take;
+      if (waiting < least_) least_ = waiting;
+      sinceLook_ += frames;
+      if (sinceLook_ >= kLookEvery) {
+        if (least_ > prime_ * 2) skip = least_ - prime_;
+        least_ = (size_t) -1;
+        sinceLook_ = 0;
+      }
+    }
+    read_.store((r + take + skip) & mask_, std::memory_order_release);
+    if (skip > 0) dropped_.fetch_add(skip, std::memory_order_relaxed);
     if (take < frames) {
       starved_.fetch_add(frames - take, std::memory_order_relaxed);
       primed_ = false; // the cushion is gone: refill it rather than run on empty
@@ -193,6 +226,8 @@ private:
   // The reader's own: only read() and the setup calls before it touch these.
   size_t prime_ = 0;
   bool primed_ = false;
+  static constexpr size_t kLookEvery = 24000; // frames read between two looks at the backlog
+  size_t least_ = (size_t) -1, sinceLook_ = 0;
 };
 
 } // namespace sonore

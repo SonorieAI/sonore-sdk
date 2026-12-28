@@ -539,19 +539,18 @@ public:
     return write(mp3Path, interleaved, numFrames, numChannels, sampleRate, Options());
   }
   /** Encode with `options` to an MP3 file at a UTF-8 path. False, with
-   *  lastError() saying why, if the encode fails or the file cannot be written;
-   *  a half-written file is removed. Blocks for as long as LAME runs. */
+   *  lastError() saying why, if the encode fails or the file cannot be written:
+   *  one that was there is as it was, and a new one is not left half-written.
+   *  Blocks for as long as LAME runs. */
   bool write(const char* mp3Path, const float* interleaved, size_t numFrames,
              uint16_t numChannels, uint32_t sampleRate, const Options& options) {
     if (!mp3Path) return failWith("no destination path");
     std::vector<uint8_t> bytes;
     if (!encode(interleaved, numFrames, numChannels, sampleRate, options, &bytes)) return false;
-    std::FILE* f = pathio::open(mp3Path, "wb");
-    if (!f) return failWith("the destination could not be opened for writing");
-    const bool wrote = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-    const bool closed = std::fclose(f) == 0;
-    if (!wrote || !closed) {
-      pathio::remove(mp3Path); // a half-written MP3 is worse than none
+    std::FILE* old = pathio::open(mp3Path, "rb");
+    if (old) std::fclose(old);
+    if (!pathio::writeWhole(mp3Path, bytes.data(), bytes.size())) {
+      if (!old) pathio::remove(mp3Path); // a half-written MP3 is worse than none
       return failWith("the destination could not be written");
     }
     return true;

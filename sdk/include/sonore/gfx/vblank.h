@@ -16,15 +16,15 @@
 //
 //   Windows  A worker thread waits on the display -- IDXGIOutput::WaitForVBlank
 //            on the primary output, or DwmFlush where DXGI is unavailable, or a
-//            sleep at the monitor's rate as a last resort -- and posts ONE
+//            sleep at the monitor's rate as a last resort, or while the
+//            display is asleep and the waits return at once -- and posts ONE
 //            message to a message-only window on the UI thread. One: a flag
 //            stays set until the UI thread has handled it, so a UI thread that
 //            falls behind sees one late frame rather than a queue of them.
 //            dxgi.dll and dwmapi.dll are loaded at run time, never linked.
 //   macOS    CVDisplayLink, whose callback runs on its own thread, hops to the
 //            main queue with dispatch_async_f under the same one-pending rule.
-//            CoreVideo and libdispatch are looked up at run time. Compiled
-//            against the shim, never run.
+//            CoreVideo and libdispatch are looked up at run time.
 //   X11      No display link. A timer at the monitor's refresh rate (XRandR's
 //            current rate, 60 Hz if it cannot be read), checked each time the
 //            X11 peer pumps its events -- so the callback rate is the lower of
@@ -61,6 +61,7 @@
 #include <dxgi.h>
 #elif defined(__APPLE__) || defined(SONORE_APPLE_SYNTAX_CHECK)
 #include <dlfcn.h>
+#include "../apple_platform.h"
 #else
 #include <dlfcn.h>
 #endif
@@ -71,6 +72,26 @@ namespace gfx {
 class VBlankAttachment;
 
 namespace detail {
+
+/**
+ * Whether a wait for the display was one.
+ *
+ * With the display asleep, WaitForVBlank succeeds without waiting: an editor
+ * left open overnight was called back 38,000 times a second, on the host's own
+ * thread. One short wait is a thread that came late to a refresh; two running
+ * are a display that is not refreshing.
+ */
+class RefreshWaits {
+public:
+  /** After a wait of `seconds`: true to sleep instead, until one is real. */
+  bool isAsleep(double seconds) {
+    short_ = seconds < 0.0002 ? (short_ < 2 ? short_ + 1 : 2) : 0;
+    return short_ == 2;
+  }
+
+private:
+  int short_ = 0;
+};
 
 /**
  * The one source of refreshes in the process, and the attachments it serves.
@@ -244,8 +265,10 @@ private:
 
     const double period = 1.0 / refreshRate();
     int failures = 0;
+    RefreshWaits waits;
     while (running_.load()) {
       bool waited = false;
+      const auto before = std::chrono::steady_clock::now();
       if (output && failures < 3) {
         if (SUCCEEDED(output->WaitForVBlank())) {
           backend_ = "dxgi";
@@ -265,6 +288,9 @@ private:
           ++failures;
         }
       }
+      if (waited && waits.isAsleep(std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - before).count()))
+        waited = false;
       if (!waited) {
         backend_ = "timer";
         Sleep((DWORD) (period * 1000.0 + 0.5));
@@ -368,6 +394,9 @@ private:
   void start() {
     const CoreVideo& cv = coreVideo();
     if (!cv.ok() || link_) return;
+    // A refresh already on its way to the main queue is code of ours, and is
+    // run there after stop(): by then a host may have unloaded the plugin.
+    apple::stayLoaded((const void*) &VBlankDispatcher::onMainQueue);
     if (cv.create(&link_) != 0 || !link_) {
       link_ = nullptr;
       return;

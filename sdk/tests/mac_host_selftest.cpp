@@ -239,6 +239,16 @@ void testRegistry() {
   viaHost.format = "AU";
   viaHost.id = "aufx:dely:appl";
   ok(sonore::host::loadPlugin(viaHost) != nullptr, "host.h's loadPlugin routes format AU here");
+  viaHost.id = "aufx:dist:appl"; // which has presets, as AUDelay has not
+  if (const auto dist = sonore::host::loadPlugin(viaHost)) {
+    int right = 0;
+    for (int i = 0; i < dist->numPresets(); ++i)
+      right += dist->loadPreset(i) && dist->currentPreset() == i && dist->currentPresetName() == dist->presetName(i);
+    ok(right > 0 && right == dist->numPresets(), "AUDistortion is on each preset it is given",
+       std::to_string(right) + " of " + std::to_string(dist->numPresets()));
+  } else {
+    skip("AUDistortion", "not found");
+  }
   const std::vector<std::string> folders = sonore::host::AudioUnitPluginFormat::defaultSearchPaths();
   bool described = false;
   for (const std::string& folder : folders) {

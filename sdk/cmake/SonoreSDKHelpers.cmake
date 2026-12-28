@@ -9,6 +9,26 @@
 # Nothing in here may refer to CMAKE_CURRENT_SOURCE_DIR: from a Config file
 # that is the CONSUMER's directory, and a helper that reads it would compile a
 # stranger's tree looking for our plist template.
+
+# ── An argument no helper takes ──────────────────────────────────────────────
+# cmake_parse_arguments() keeps a word it does not know to itself, so a
+# misspelt AU_MANUFACTURER built the Audio Unit under Sonorie's code, and a
+# VERSION from a variable that was never set built 1.0.0. Called right after
+# the parse, and before a helper returns for the wrong system, so that the
+# mistake is an error where the project is written and not first on a Mac.
+# (A word straight after SOURCES' files is one more file to CMake, which then
+# says it cannot find it.)
+function(_sonore_check_args HELPER TARGET)
+  if(DEFINED ARG_UNPARSED_ARGUMENTS)
+    string(REPLACE ";" " " _words "${ARG_UNPARSED_ARGUMENTS}")
+    message(FATAL_ERROR "${HELPER}(${TARGET}): does not know: ${_words}")
+  endif()
+  if(DEFINED ARG_KEYWORDS_MISSING_VALUES)
+    string(REPLACE ";" ", " _words "${ARG_KEYWORDS_MISSING_VALUES}")
+    message(FATAL_ERROR "${HELPER}(${TARGET}): no value given for ${_words}")
+  endif()
+endfunction()
+
 # ── sonore_add_clap(<target> SOURCES a.cpp [b.cpp ...]) ──────────────────────
 # A CLAP is a plain shared library with a .clap extension exporting clap_entry.
 # That is the whole format: no framework runtime, no code generation step.
@@ -95,6 +115,7 @@ endfunction()
 
 function(sonore_add_clap TARGET)
   cmake_parse_arguments(ARG "" "OBJECTS" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_clap ${TARGET})
   _sonore_module_from(${TARGET} "${ARG_SOURCES}" "${ARG_OBJECTS}" sonore_add_clap)
   target_link_libraries(${TARGET} PRIVATE sonore_sdk)
   set_target_properties(${TARGET} PROPERTIES
@@ -126,6 +147,7 @@ endfunction()
 # brings its own allocator -- and would pass while proving nothing.
 function(sonore_add_rt_test TARGET)
   cmake_parse_arguments(ARG "" "" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_rt_test ${TARGET})
   if(NOT ARG_SOURCES)
     message(FATAL_ERROR "sonore_add_rt_test(${TARGET}): SOURCES is required")
   endif()
@@ -151,6 +173,7 @@ endfunction()
 # with SONORE_BUILD_VST3 defined: one DSP, two formats, no drift.
 function(sonore_add_vst3 TARGET)
   cmake_parse_arguments(ARG "" "OBJECTS" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_vst3 ${TARGET})
   _sonore_module_from(${TARGET} "${ARG_SOURCES}" "${ARG_OBJECTS}" sonore_add_vst3)
   target_link_libraries(${TARGET} PRIVATE sonore_sdk)
   target_compile_definitions(${TARGET} PRIVATE SONORE_BUILD_VST3=1)
@@ -202,12 +225,15 @@ function(sonore_add_vst3 TARGET)
     endif()
     set(_bundle "$<TARGET_FILE_DIR:${TARGET}>/${TARGET}.vst3.bundle/Contents/${_arch}")
     set(_scanned "$<TARGET_FILE_DIR:${TARGET}>/vst3/${TARGET}.vst3/Contents/${_arch}")
+    # VERBATIM, here and on every command below: without it a path reaches the
+    # shell as it is, and a project in "Plugins (2026)", "it's mine" or "R&D"
+    # did not build.
     add_custom_command(TARGET ${TARGET} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory "${_bundle}"
       COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TARGET}>" "${_bundle}/${TARGET}.vst3"
       COMMAND ${CMAKE_COMMAND} -E make_directory "${_scanned}"
       COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TARGET}>" "${_scanned}/${_inner}"
-      COMMENT "Assembling the ${TARGET} VST3 bundle")
+      COMMENT "Assembling the ${TARGET} VST3 bundle" VERBATIM)
   endif()
 endfunction()
 
@@ -290,7 +316,54 @@ function(_sonore_adhoc_sign TARGET)
   add_custom_command(TARGET ${TARGET} POST_BUILD
     COMMAND "${SONORE_CODESIGN}" --force --sign - --timestamp=none
             "$<TARGET_BUNDLE_DIR:${TARGET}>"
-    COMMENT "Ad-hoc signing the ${TARGET} bundle")
+    COMMENT "Ad-hoc signing the ${TARGET} bundle" VERBATIM)
+endfunction()
+
+# major.minor.patch as the registrar has it: a byte each for the last two. A
+# patch of 300 carried, and made 1.0.300 newer than 1.1.0: macOS went on
+# loading the old one.
+function(_sonore_au_version_int OUT VERSION)
+  string(REPLACE "." ";" _parts "${VERSION}")
+  list(GET _parts 0 _major)
+  list(GET _parts 1 _minor)
+  list(GET _parts 2 _patch)
+  foreach(_part _minor _patch)
+    if(${_part} GREATER 255)
+      message(WARNING "An Audio Unit's version has room for 255 in its minor and patch numbers, "
+                      "and ${VERSION} has ${${_part}}. It is registered as 255, so macOS cannot "
+                      "tell it from other versions past that.")
+      set(${_part} 255)
+    endif()
+  endforeach()
+  math(EXPR _int "${_major} * 65536 + ${_minor} * 256 + ${_patch}")
+  set(${OUT} ${_int} PARENT_SCOPE)
+endfunction()
+
+# major.minor.patch as Android's versionCode, three digits each for the last
+# two. They had two, so 1.0.300 was newer than 1.1.0, which Android then
+# refused to install over it. Every code is at least what it was, so an app
+# already out can still be updated.
+function(_sonore_android_version_code OUT VERSION)
+  string(REPLACE "." ";" _parts "${VERSION}")
+  list(LENGTH _parts _count)
+  set(_code 1)
+  if(_count EQUAL 3)
+    list(GET _parts 0 _major)
+    list(GET _parts 1 _minor)
+    list(GET _parts 2 _patch)
+    foreach(_part _minor _patch)
+      if(${_part} GREATER 999)
+        message(WARNING "An Android version code has room here for 999 in the minor and patch numbers, "
+                        "and ${VERSION} has ${${_part}}. It is counted as 999.")
+        set(${_part} 999)
+      endif()
+    endforeach()
+    math(EXPR _code "${_major} * 1000000 + ${_minor} * 1000 + ${_patch}")
+    if(_code LESS 1)
+      set(_code 1)
+    endif()
+  endif()
+  set(${OUT} ${_code} PARENT_SCOPE)
 endfunction()
 
 # ── sonore_add_au(<target> SOURCES a.cpp [...]) ──────────────────────────────
@@ -312,11 +385,12 @@ function(_sonore_xml_escape OUT TEXT)
 endfunction()
 
 function(sonore_add_au TARGET)
+  cmake_parse_arguments(ARG "" "SUBTYPE;MANUFACTURER;TYPE;VERSION;OBJECTS;NAME;VENDOR;BUNDLE_ID" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_au ${TARGET})
   # An AUv2 is a Mac bundle a host dlopens; iOS loads only AUv3.
   if(NOT APPLE OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     return()
   endif()
-  cmake_parse_arguments(ARG "" "SUBTYPE;MANUFACTURER;TYPE;VERSION;OBJECTS;NAME;VENDOR;BUNDLE_ID" "SOURCES" ${ARGN})
   # The version goes into the plist twice: as the strings a person reads and
   # as the packed integer (major<<16 | minor<<8 | patch) in the
   # AudioComponents entry, which is the one the registrar CACHES BY. It was a
@@ -328,11 +402,7 @@ function(sonore_add_au TARGET)
   if(NOT ARG_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "sonore_add_au(${TARGET}): VERSION must be major.minor.patch, got '${ARG_VERSION}'")
   endif()
-  string(REPLACE "." ";" _ver "${ARG_VERSION}")
-  list(GET _ver 0 _vmaj)
-  list(GET _ver 1 _vmin)
-  list(GET _ver 2 _vpat)
-  math(EXPR SONORE_AU_VERSION_INT "${_vmaj} * 65536 + ${_vmin} * 256 + ${_vpat}")
+  _sonore_au_version_int(SONORE_AU_VERSION_INT "${ARG_VERSION}")
   set(SONORE_AU_VERSION "${ARG_VERSION}")
   # The identity a host registers the component under, and shows. Every
   # default is Sonorie's own, so a plugin that leaves them out is filed as one
@@ -381,6 +451,14 @@ function(sonore_add_au TARGET)
     "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio"
     "-framework CoreFoundation" "-framework CoreMIDI")
   target_compile_definitions(${TARGET} PRIVATE SONORE_BUILD_AU=1)
+  # The class that makes the view, compiled in so that a host can find it in
+  # the bundle. Named for this plugin and this version, because every plugin in
+  # a DAW shares one set of names.
+  string(MAKE_C_IDENTIFIER
+    "SonoreAUView_${TARGET}_${ARG_MANUFACTURER}_${ARG_SUBTYPE}_${ARG_VERSION}" _view_class)
+  target_sources(${TARGET} PRIVATE "${SONORE_SDK_DIR}/cmake/au_view_factory.mm")
+  target_compile_definitions(${TARGET} PRIVATE SONORE_AU_VIEW_CLASS=${_view_class})
+  target_link_libraries(${TARGET} PRIVATE "-framework Cocoa")
   set_target_properties(${TARGET} PROPERTIES
     BUNDLE TRUE
     BUNDLE_EXTENSION "component"
@@ -435,6 +513,7 @@ endfunction()
 # place of the debug one.
 function(_sonore_android_app TARGET)
   cmake_parse_arguments(ARG "" "NAME;BUNDLE_ID;VERSION" "SOURCES" ${ARGN})
+  _sonore_check_args(_sonore_android_app ${TARGET})
   set(_lib ${TARGET}Activity)
   add_library(${_lib} SHARED ${ARG_SOURCES})
   target_link_libraries(${_lib} PRIVATE sonore_sdk)
@@ -452,18 +531,7 @@ function(_sonore_android_app TARGET)
   if(NOT ARG_BUNDLE_ID)
     string(TOLOWER "com.sonorie.${TARGET}" ARG_BUNDLE_ID)
   endif()
-  string(REPLACE "." ";" _ver "${ARG_VERSION}")
-  list(LENGTH _ver _n)
-  set(_code 1)
-  if(_n EQUAL 3)
-    list(GET _ver 0 _vmaj)
-    list(GET _ver 1 _vmin)
-    list(GET _ver 2 _vpat)
-    math(EXPR _code "${_vmaj} * 10000 + ${_vmin} * 100 + ${_vpat}")
-    if(_code LESS 1)
-      set(_code 1)
-    endif()
-  endif()
+  _sonore_android_version_code(_code "${ARG_VERSION}")
 
   # ── The Android SDK and a JDK ──
   set(_sdk "")
@@ -612,6 +680,7 @@ endfunction()
 # CONTAINER and is embedded in its PlugIns.
 function(_sonore_ios_app TARGET)
   cmake_parse_arguments(ARG "" "NAME;BUNDLE_ID;VERSION;MIN_IOS" "SOURCES" ${ARGN})
+  _sonore_check_args(_sonore_ios_app ${TARGET})
   if(NOT ARG_NAME)
     set(ARG_NAME "${TARGET}")
   endif()
@@ -650,11 +719,11 @@ function(_sonore_ios_app TARGET)
   if(SONORE_CODESIGN)
     add_custom_command(TARGET ${TARGET} POST_BUILD
       COMMAND "${SONORE_CODESIGN}" --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:${TARGET}>"
-      COMMENT "Ad-hoc signing ${TARGET}.app")
+      COMMENT "Ad-hoc signing ${TARGET}.app" VERBATIM)
   endif()
 endfunction()
 
-# ── sonore_add_standalone(<target> SOURCES a.cpp [...] [NAME n] [BUNDLE_ID id] [VERSION v] [UI_DIR d [UI_ENTRY f]]) ──
+# ── sonore_add_standalone(<target> SOURCES a.cpp [...] [NAME n] [BUNDLE_ID id] [VERSION v] [MIN_IOS 15.0] [UI_DIR d [UI_ENTRY f]]) ──
 # A runnable app from the same plugin source: window + webview faceplate + OS
 # audio. Also the CI-friendly offline modes (--verify / --render out.wav),
 # which need no audio device and no display.
@@ -663,9 +732,11 @@ endfunction()
 # and plays), and the app is <target>.apk beside it: see _sonore_android_app.
 # On iOS, <target>.app is both: see _sonore_ios_app. NAME, BUNDLE_ID and
 # VERSION are the app's label, package and version there, and are not used
-# on the desktop. UI_DIR (and UI_ENTRY) is sonore_add_ui() on the app.
+# on the desktop; MIN_IOS is the oldest iOS the app installs on. UI_DIR (and
+# UI_ENTRY) is sonore_add_ui() on the app.
 function(sonore_add_standalone TARGET)
-  cmake_parse_arguments(ARG "" "NAME;BUNDLE_ID;VERSION;UI_DIR;UI_ENTRY" "SOURCES" ${ARGN})
+  cmake_parse_arguments(ARG "" "NAME;BUNDLE_ID;VERSION;MIN_IOS;UI_DIR;UI_ENTRY" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_standalone ${TARGET})
   set(_ui_args)
   if(ARG_UI_DIR)
     set(_ui_args DIR "${ARG_UI_DIR}")
@@ -678,7 +749,13 @@ function(sonore_add_standalone TARGET)
   endif()
 
   if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    _sonore_ios_app(${TARGET} ${ARGN})
+    set(_app_args)
+    foreach(_k NAME BUNDLE_ID VERSION MIN_IOS)
+      if(ARG_${_k})
+        list(APPEND _app_args ${_k} "${ARG_${_k}}")
+      endif()
+    endforeach()
+    _sonore_ios_app(${TARGET} SOURCES ${ARG_SOURCES} ${_app_args})
     if(_ui_args AND TARGET ${TARGET})
       sonore_add_ui(${TARGET} ${_ui_args})
     endif()
@@ -726,12 +803,13 @@ endfunction()
 # same source, so the metadata can never disagree with connect_port(), which
 # in a real host is a crash, not a warning.
 function(sonore_add_lv2 TARGET)
+  cmake_parse_arguments(ARG "" "OBJECTS" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_lv2 ${TARGET})
   # No LV2 host runs on Android, and its UI half is X11's: skipped, as AU is
   # skipped off Apple, so one CMakeLists builds there too.
   if(ANDROID)
     return()
   endif()
-  cmake_parse_arguments(ARG "" "OBJECTS" "SOURCES" ${ARGN})
 
   set(_bundle "$<TARGET_FILE_DIR:${TARGET}>/${TARGET}.lv2")
 
@@ -743,7 +821,13 @@ function(sonore_add_lv2 TARGET)
     PREFIX ""
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
-  if(UNIX AND NOT APPLE)
+  if(APPLE)
+    # The two it defines there, and no lv2ui_descriptor: there is no LV2
+    # window on a Mac, and a cross linker refuses a listed name that is not
+    # defined (see _sonore_plugin_exports). Without a list a Mac's LV2
+    # exported some fifty of libc++'s templates beside them.
+    _sonore_plugin_exports(${TARGET} clap_entry lv2_descriptor)
+  elseif(UNIX)
     target_link_options(${TARGET} PRIVATE -Wl,-Bsymbolic)
     _sonore_plugin_exports(${TARGET} clap_entry lv2_descriptor lv2ui_descriptor)
   endif()
@@ -765,7 +849,7 @@ function(sonore_add_lv2 TARGET)
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_bundle}"
     COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TARGET}>"
             "${_bundle}/$<TARGET_FILE_NAME:${TARGET}>"
-    COMMENT "Assembling the ${TARGET}.lv2 bundle")
+    COMMENT "Assembling the ${TARGET}.lv2 bundle" VERBATIM)
   # The generator writes into the folder it is run IN, named ".", and is never
   # handed the folder's path. On Windows a program's argv arrives in the ANSI
   # code page, so a project under C:\Users\José reached the generator as
@@ -777,7 +861,7 @@ function(sonore_add_lv2 TARGET)
   add_custom_command(TARGET ${TARGET} POST_BUILD
     COMMAND ${TARGET}_ttlgen . "$<TARGET_FILE_NAME:${TARGET}>"
     WORKING_DIRECTORY "${_bundle}"
-    COMMENT "Writing the ${TARGET}.lv2 metadata")
+    COMMENT "Writing the ${TARGET}.lv2 metadata" VERBATIM)
   add_dependencies(${TARGET} ${TARGET}_ttlgen)
 endfunction()
 
@@ -799,6 +883,7 @@ endfunction()
 # their own targets when handed UI_DIR.
 function(sonore_add_ui TARGET)
   cmake_parse_arguments(ARG "" "DIR;ENTRY" "" ${ARGN})
+  _sonore_check_args(sonore_add_ui ${TARGET})
   if(NOT TARGET ${TARGET})
     message(FATAL_ERROR "sonore_add_ui(${TARGET}): no such target")
   endif()
@@ -815,14 +900,28 @@ function(sonore_add_ui TARGET)
   if(ARG_ENTRY AND NOT EXISTS "${_dir}/${ARG_ENTRY}")
     message(FATAL_ERROR "sonore_add_ui(${TARGET}): ENTRY ${ARG_ENTRY} is not in ${_dir}")
   endif()
-  file(GLOB_RECURSE _deps CONFIGURE_DEPENDS "${_dir}/*")
+  # A [ in the folder's path escaped for the glob, and the names with one in
+  # them given on their own below: see SonoreEmbedUi.cmake.
+  string(REGEX REPLACE "([][*?])" "[\\1]" _glob "${_dir}")
+  file(GLOB_RECURSE _found CONFIGURE_DEPENDS "${_glob}/*")
+  string(ASCII 1 _open)
+  string(ASCII 2 _close)
+  string(REPLACE "[" "${_open}" _found "${_found}")
+  string(REPLACE "]" "${_close}" _found "${_found}")
   set(_out "${CMAKE_CURRENT_BINARY_DIR}/sonore_ui/${TARGET}/sonore_ui_assets.h")
   add_custom_command(OUTPUT "${_out}"
     COMMAND "${CMAKE_COMMAND}" "-DDIR=${_dir}" "-DOUT=${_out}" "-DENTRY=${ARG_ENTRY}"
             -P "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
-    DEPENDS ${_deps} "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
+    DEPENDS "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
     COMMENT "Embedding the ${TARGET} interface from ${ARG_DIR}"
     VERBATIM)
+  foreach(_f IN LISTS _found)
+    string(REPLACE "${_open}" "[" _f "${_f}")
+    string(REPLACE "${_close}" "]" _f "${_f}")
+    if(EXISTS "${_f}") # half of a name with a ; in it is not; the build says so
+      add_custom_command(OUTPUT "${_out}" APPEND DEPENDS "${_f}")
+    endif()
+  endforeach()
   target_sources(${TARGET} PRIVATE "${_out}")
   target_compile_definitions(${TARGET} PRIVATE "SONORE_UI_ASSETS_HEADER=\"${_out}\"")
 endfunction()
@@ -859,6 +958,7 @@ endfunction()
 function(sonore_add_plugin NAME)
   cmake_parse_arguments(ARG "" "CLAP;VST3;AU;AUV3;LV2;AAX;AU_SUBTYPE;AU_MANUFACTURER;AU_TYPE;AU_VENDOR;AU_NAME;AU_BUNDLE_ID;AUV3_SUBTYPE;AUV3_CONTAINER;AAX_MANUFACTURER;AAX_PRODUCT;VERSION;UI_DIR;UI_ENTRY"
                         "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_plugin ${NAME})
   if(NOT ARG_SOURCES)
     message(FATAL_ERROR "sonore_add_plugin(${NAME}): SOURCES is required")
   endif()
@@ -1036,6 +1136,8 @@ function(_sonore_aax_library)
 endfunction()
 
 function(sonore_add_aax TARGET)
+  cmake_parse_arguments(ARG "" "MANUFACTURER;PRODUCT;VERSION;BUNDLE_ID" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_aax ${TARGET})
   if(NOT (WIN32 OR APPLE))
     message(STATUS "sonore_add_aax(${TARGET}): SKIPPED: AAX is for Pro Tools, which runs on "
                    "Windows and macOS")
@@ -1047,7 +1149,6 @@ function(sonore_add_aax TARGET)
                    "unpacked folder, the one holding Interfaces/ and Libs/")
     return()
   endif()
-  cmake_parse_arguments(ARG "" "MANUFACTURER;PRODUCT;VERSION;BUNDLE_ID" "SOURCES" ${ARGN})
   if(NOT ARG_SOURCES)
     message(FATAL_ERROR "sonore_add_aax(${TARGET}): SOURCES is required")
   endif()
@@ -1098,7 +1199,7 @@ function(sonore_add_aax TARGET)
       MACOSX_BUNDLE_INFO_PLIST "${SONORE_AAX_SDK_ROOT}/cmake/Info.plist.in")
     add_custom_command(TARGET ${TARGET} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E echo_append "TDMwPTul" > "$<TARGET_BUNDLE_DIR:${TARGET}>/Contents/PkgInfo"
-      COMMENT "Writing the ${TARGET} AAX PkgInfo")
+      COMMENT "Writing the ${TARGET} AAX PkgInfo" VERBATIM)
     _sonore_plugin_exports(${TARGET} clap_entry ACFRegisterPlugin ACFRegisterComponent
       ACFGetClassFactory ACFCanUnloadNow ACFStartup ACFShutdown ACFGetSDKVersion)
     _sonore_adhoc_sign(${TARGET})
@@ -1112,7 +1213,7 @@ function(sonore_add_aax TARGET)
       COMMAND ${CMAKE_COMMAND} -E make_directory "${_bundle}/Contents/Resources"
       COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${TARGET}>"
               "${_bundle}/Contents/x64/${TARGET}.aaxplugin"
-      COMMENT "Assembling the ${TARGET} AAX bundle")
+      COMMENT "Assembling the ${TARGET} AAX bundle" VERBATIM)
   endif()
 endfunction()
 
@@ -1157,11 +1258,12 @@ endfunction()
 # around it; shipping to other people needs a Developer ID (macOS) or a
 # provisioning profile (iOS) instead, which this does not replace.
 function(sonore_add_auv3 TARGET)
+  cmake_parse_arguments(ARG "" "SUBTYPE;MANUFACTURER;TYPE;VERSION;NAME;VENDOR;BUNDLE_ID;CONTAINER;MIN_MACOS;MIN_IOS"
+                        "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_auv3 ${TARGET})
   if(NOT APPLE)
     return()
   endif()
-  cmake_parse_arguments(ARG "" "SUBTYPE;MANUFACTURER;TYPE;VERSION;NAME;VENDOR;BUNDLE_ID;CONTAINER;MIN_MACOS;MIN_IOS"
-                        "SOURCES" ${ARGN})
   if(NOT ARG_SOURCES)
     message(FATAL_ERROR "sonore_add_auv3(${TARGET}): SOURCES is required -- the extension compiles the plugin "
                         "on its own, with SONORE_BUILD_AUV3")
@@ -1172,11 +1274,7 @@ function(sonore_add_auv3 TARGET)
   if(NOT ARG_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "sonore_add_auv3(${TARGET}): VERSION must be major.minor.patch, got '${ARG_VERSION}'")
   endif()
-  string(REPLACE "." ";" _ver "${ARG_VERSION}")
-  list(GET _ver 0 _vmaj)
-  list(GET _ver 1 _vmin)
-  list(GET _ver 2 _vpat)
-  math(EXPR SONORE_AUV3_VERSION_INT "${_vmaj} * 65536 + ${_vmin} * 256 + ${_vpat}")
+  _sonore_au_version_int(SONORE_AUV3_VERSION_INT "${ARG_VERSION}")
   set(SONORE_AUV3_VERSION "${ARG_VERSION}")
   set(_missing)
   foreach(_k SUBTYPE MANUFACTURER VENDOR)
@@ -1317,7 +1415,7 @@ function(sonore_add_auv3 TARGET)
     add_custom_command(TARGET ${TARGET} POST_BUILD
       COMMAND "${SONORE_CODESIGN}" --force --sign - --timestamp=none
               --entitlements "${SONORE_SDK_DIR}/cmake/AUv3.entitlements" "$<TARGET_BUNDLE_DIR:${TARGET}>"
-      COMMENT "Ad-hoc signing the ${TARGET} extension")
+      COMMENT "Ad-hoc signing the ${TARGET} extension" VERBATIM)
   else()
     message(STATUS "Sonore: no codesign on this machine (cross build) -- ${TARGET} is left for the builder to sign")
   endif()
@@ -1325,11 +1423,11 @@ function(sonore_add_auv3 TARGET)
     COMMAND ${CMAKE_COMMAND} -E remove_directory "${_plugins}/${TARGET}.appex"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_plugins}"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "$<TARGET_BUNDLE_DIR:${TARGET}>" "${_plugins}/${TARGET}.appex"
-    COMMENT "Embedding ${TARGET}.appex in ${_container}")
+    COMMENT "Embedding ${TARGET}.appex in ${_container}" VERBATIM)
   if(SONORE_CODESIGN)
     add_custom_command(TARGET ${_container} POST_BUILD
       COMMAND "${SONORE_CODESIGN}" --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:${_container}>"
-      COMMENT "Ad-hoc signing ${_container} around its extension")
+      COMMENT "Ad-hoc signing ${_container} around its extension" VERBATIM)
   endif()
 endfunction()
 

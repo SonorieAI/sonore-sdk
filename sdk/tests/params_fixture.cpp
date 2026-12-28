@@ -25,6 +25,18 @@
 // is loaded into it, and 10 after, which it announces with
 // CLAP_PARAM_RESCAN_ALL -- legal, as it is not active then -- as a plugin
 // whose parameters are its modules' does when a session swaps them.
+//
+// A sixth, com.sonorie.test.params.renames, renames its three parameters after
+// its first block, and says so with CLAP_PARAM_RESCAN_INFO from its
+// on_main_thread(), still active: macros named for what they now drive.
+
+// Its second may not be automated, and its third is hidden until then: flags
+// for a host to pass on.
+//
+// A seventh, com.sonorie.test.params.sheds, has 250 parameters until it is
+// deactivated, and 10 from then on, in the other order; it says so from inside
+// deactivate(), where CLAP tells a plugin to. The value of a parameter is what
+// it was last sent.
 
 #include <clap/clap.h>
 
@@ -48,10 +60,19 @@ struct Fixture {
   const clap_host_t* host = nullptr;
   const Variant* variant = nullptr;
   uint32_t live = 0; // the parameters it has now
+  bool renamed = false;
+  bool shed = false;
+  double sent[250] = {};
 };
 
 Fixture* self(const clap_plugin_t* p) { return static_cast<Fixture*>(p->plugin_data); }
 
+bool sheds(const clap_plugin_t* p) {
+  return std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.sheds") == 0;
+}
+bool renames(const clap_plugin_t* p) {
+  return std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.renames") == 0;
+}
 bool unterminated(const clap_plugin_t* p) {
   return std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.unterminated") == 0;
 }
@@ -64,9 +85,13 @@ bool paramsGetInfo(const clap_plugin_t* p, uint32_t index, clap_param_info_t* in
   const uint32_t count = self(p)->live;
   if (index >= count) return false;
   std::memset(info, 0, sizeof(*info));
+  if (self(p)->shed) index = count - 1 - index;
   info->id = idOf(index);
   info->flags = CLAP_PARAM_IS_AUTOMATABLE;
-  std::snprintf(info->name, sizeof(info->name), "Param %u", index);
+  if (renames(p) && index == 1) info->flags = 0;
+  if (renames(p) && index == 2 && !self(p)->renamed) info->flags |= CLAP_PARAM_IS_HIDDEN;
+  std::snprintf(info->name, sizeof(info->name), self(p)->renamed ? "Cutoff %u" : "Param %u", index);
+  if (self(p)->renamed) std::snprintf(info->module, sizeof(info->module), "Filter");
   info->min_value = 0.0;
   info->max_value = (double) count;
   info->default_value = 0.0;
@@ -81,8 +106,10 @@ bool paramsGetInfo(const clap_plugin_t* p, uint32_t index, clap_param_info_t* in
   }
   return true;
 }
-bool paramsGetValue(const clap_plugin_t*, clap_id, double* out) {
+bool paramsGetValue(const clap_plugin_t* p, clap_id id, double* out) {
   *out = 0.0;
+  for (uint32_t i = 0; sheds(p) && i < self(p)->live; ++i)
+    if (idOf(i) == id) *out = self(p)->sent[i];
   return true;
 }
 bool paramsValueToText(const clap_plugin_t* p, clap_id, double v, char* out, uint32_t size) {
@@ -118,17 +145,44 @@ const Variant kVariants[] = {
       "Sonorie", "https://sonorie.com", "", "", "1.0.0",
       "Has 250 parameters until a state is loaded, and 10 after.", kFeatures},
      250},
+    {{CLAP_VERSION_INIT, "com.sonorie.test.params.renames", "Sonore Params Fixture (renames)",
+      "Sonorie", "https://sonorie.com", "", "", "1.0.0",
+      "Renames its parameters after its first block.", kFeatures},
+     3},
+    {{CLAP_VERSION_INIT, "com.sonorie.test.params.sheds", "Sonore Params Fixture (sheds)",
+      "Sonorie", "https://sonorie.com", "", "", "1.0.0",
+      "Has 250 parameters until it is deactivated, and 10 after.", kFeatures},
+     250},
 };
 
 bool pluginInit(const clap_plugin_t*) { return true; }
 void pluginDestroy(const clap_plugin_t* p) { delete self(p); }
 bool pluginActivate(const clap_plugin_t*, double, uint32_t, uint32_t) { return true; }
-void pluginDeactivate(const clap_plugin_t*) {}
+void pluginDeactivate(const clap_plugin_t* p) {
+  Fixture* f = self(p);
+  if (!sheds(p) || f->shed) return;
+  f->shed = true;
+  f->live = 10;
+  const auto* params =
+      static_cast<const clap_host_params_t*>(f->host->get_extension(f->host, CLAP_EXT_PARAMS));
+  if (params && params->rescan) params->rescan(f->host, CLAP_PARAM_RESCAN_ALL);
+}
 bool pluginStartProcessing(const clap_plugin_t*) { return true; }
 void pluginStopProcessing(const clap_plugin_t*) {}
 void pluginReset(const clap_plugin_t*) {}
 clap_process_status pluginProcess(const clap_plugin_t* p, const clap_process_t* process) {
-  const Fixture* f = self(p);
+  Fixture* f = self(p);
+  if (sheds(p)) {
+    for (uint32_t i = 0; i < process->in_events->size(process->in_events); ++i) {
+      const clap_event_header_t* h = process->in_events->get(process->in_events, i);
+      if (h->type != CLAP_EVENT_PARAM_VALUE) continue;
+      const auto* value = reinterpret_cast<const clap_event_param_value_t*>(h);
+      for (uint32_t k = 0; k < f->live; ++k)
+        if (idOf(k) == value->param_id) f->sent[k] = value->value;
+    }
+    return CLAP_PROCESS_CONTINUE;
+  }
+  if (renames(p) && !f->renamed) f->host->request_callback(f->host);
   if (!process->out_events) return CLAP_PROCESS_CONTINUE;
   // What a preset load looks like from the host's side: every parameter at
   // once, in the plugin's own order.
@@ -153,6 +207,7 @@ bool stateSave(const clap_plugin_t*, const clap_ostream_t* stream) {
 }
 bool stateLoad(const clap_plugin_t* p, const clap_istream_t*) {
   Fixture* f = self(p);
+  if (std::strcmp(f->variant->descriptor.id, "com.sonorie.test.params.shrinks") != 0) return true;
   f->live = 10;
   const auto* params =
       static_cast<const clap_host_params_t*>(f->host->get_extension(f->host, CLAP_EXT_PARAMS));
@@ -163,15 +218,23 @@ const clap_plugin_state_t kState = {stateSave, stateLoad};
 
 const void* pluginGetExtension(const clap_plugin_t* p, const char* id) {
   if (std::strcmp(id, CLAP_EXT_STATE) == 0 &&
-      std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.shrinks") == 0)
+      (std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.shrinks") == 0 ||
+       std::strcmp(self(p)->variant->descriptor.id, "com.sonorie.test.params.small") == 0))
     return &kState;
   return std::strcmp(id, CLAP_EXT_PARAMS) == 0 ? &kParams : nullptr;
 }
-void pluginOnMainThread(const clap_plugin_t*) {}
+void pluginOnMainThread(const clap_plugin_t* p) {
+  Fixture* f = self(p);
+  if (!renames(p) || f->renamed) return;
+  f->renamed = true;
+  const auto* params =
+      static_cast<const clap_host_params_t*>(f->host->get_extension(f->host, CLAP_EXT_PARAMS));
+  if (params && params->rescan) params->rescan(f->host, CLAP_PARAM_RESCAN_INFO);
+}
 
-uint32_t factoryCount(const clap_plugin_factory_t*) { return 5; }
+uint32_t factoryCount(const clap_plugin_factory_t*) { return 7; }
 const clap_plugin_descriptor_t* factoryDescriptor(const clap_plugin_factory_t*, uint32_t index) {
-  return index < 5 ? &kVariants[index].descriptor : nullptr;
+  return index < 7 ? &kVariants[index].descriptor : nullptr;
 }
 const clap_plugin_t* factoryCreate(const clap_plugin_factory_t*, const clap_host_t* host,
                                    const char* id) {

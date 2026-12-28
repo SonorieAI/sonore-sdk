@@ -60,8 +60,10 @@ public:
    *  input falls: 2 by default, and anything under 1 is 1, no expansion. */
   void setRatio(float ratio) { ratio_.set(ratio >= 1.0f ? ratio : 1.0f); }
   /** Knee width in dB, centred on the threshold: 6 by default, 0 a hard
-   *  knee, a negative width 0. Not glided: it takes effect at once. */
-  void setKnee(float db) { kneeDb_ = db < 0.0f ? 0.0f : db; }
+   *  knee, a negative width 0, and so is one too wide to square in float or
+   *  infinite: t * t overflowed inside it and put NaN on the gain. Not
+   *  glided: it takes effect at once. */
+  void setKnee(float db) { kneeDb_ = db > 0.0f && db < 1e15f ? db : 0.0f; }
   /** Maximum attenuation in dB (positive number). */
   void setRange(float db) { rangeDb_ = db < 0.0f ? 0.0f : db; range_.set(rangeDb_); }
   /** The detector's attack in ms, 5 by default: how fast it follows a rising
@@ -152,8 +154,10 @@ public:
   /** Glides as its slope, 1 - 1/R, the boost per dB under. */
   void setRatio(float ratio) { slope_.set(1.0f - 1.0f / (ratio >= 1.0f ? ratio : 1.0f)); }
   /** Knee width in dB, centred on the threshold: 6 by default, 0 a hard
-   *  knee, a negative width 0. Not glided: it takes effect at once. */
-  void setKnee(float db) { kneeDb_ = db < 0.0f ? 0.0f : db; }
+   *  knee, a negative width 0, and so is one too wide to square in float or
+   *  infinite: t * t overflowed inside it and put NaN on the gain. Not
+   *  glided: it takes effect at once. */
+  void setKnee(float db) { kneeDb_ = db > 0.0f && db < 1e15f ? db : 0.0f; }
   /** Maximum boost in dB. */
   void setMaxGain(float db) { maxGain_.set(db >= 0.0f ? db : 0.0f); }
   /** The detector's attack in ms, 20 by default: how fast it follows a
@@ -310,7 +314,7 @@ public:
    *  reset(). Call it before processing and whenever the rate changes. No
    *  allocation. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     detector_.setSampleRate(sr_);
     split_.setSampleRate(sr_);
     comp_.setSampleRate(sr_);

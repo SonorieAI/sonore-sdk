@@ -130,6 +130,30 @@ int main(int argc, char** argv) {
       check(took && resized && w == 800 && h == 600 && text("SONORE_GUI_RESIZE_SET") == "800x600", line);
       plugin->closeEditor();
       check(!plugin->setEditorSize(800, 600), "...and with no editor open there is nothing to resize");
+
+      // The scale of the display, known before the window is: told once there
+      // is an editor to tell, and again when it is back at 100%. On a Mac
+      // never -- "uses logical size, don't call set_scale()".
+      std::string told[3];
+      bool took200 = plugin->setEditorScale(2.0);
+      told[0] = text("SONORE_GUI_SCALE");
+      plugin->openEditor(&notAWindow);
+      told[1] = text("SONORE_GUI_SCALE");
+      plugin->closeEditor();
+      plugin->setEditorScale(1.0);
+      plugin->openEditor(&notAWindow);
+      told[2] = text("SONORE_GUI_SCALE");
+      const bool took150 = plugin->setEditorScale(1.5);
+      plugin->closeEditor();
+      std::snprintf(line, sizeof(line), "the scale: before the editor '%s', at 200%% '%s', reopened at 100%% "
+                    "'%s', while open '%s', %d times too early", told[0].c_str(), told[1].c_str(),
+                    told[2].c_str(), text("SONORE_GUI_SCALE").c_str(), counter("SONORE_GUI_SCALE_EARLY"));
+#if defined(__APPLE__)
+      check(!took200 && !took150 && text("SONORE_GUI_SCALE").empty(), line);
+#else
+      check(took200 && took150 && told[0].empty() && told[1] == "2.00" && told[2] == "1.00" &&
+                text("SONORE_GUI_SCALE") == "1.50" && counter("SONORE_GUI_SCALE_EARLY") == 0, line);
+#endif
     }
   }
 

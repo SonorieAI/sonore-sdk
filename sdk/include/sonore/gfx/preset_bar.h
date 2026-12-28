@@ -532,6 +532,9 @@ public:
         [this](bool ok, const std::string& text) {
           if (!ok) return;
           const std::string name = cleanPresetName(text);
+          // The folder as it is now: it is not re-read while a prompt is up,
+          // and another instance may have taken the name meanwhile.
+          manager_->rescan();
           if (!manager_->store().nameExists(name)) {
             finishSaveAs(name, UserPresetStore::IfExists::Fail);
             return;
@@ -638,8 +641,10 @@ public:
    *  load it. Cancelling does nothing; a failure is shown. */
   void importFile() {
     if (!manager_) return;
+    // The host may close the editor, and the bar with it, while it is asked.
+    detail::DeletionWatch here(this);
     const std::string path = choose(false, std::string());
-    if (path.empty()) return;
+    if (here.deleted || path.empty()) return;
     std::string why, copied;
     if (!manager_->store().importFile(path, &copied, &why)) {
       showError("That file could not be imported", why);
@@ -656,8 +661,9 @@ public:
   void exportCurrent() {
     if (!manager_) return;
     const std::string name = manager_->hasSelection() ? manager_->currentName() : std::string("Preset");
+    detail::DeletionWatch here(this);
     const std::string path = choose(true, presetFileStem(name) + userPresetExtension());
-    if (path.empty()) return;
+    if (here.deleted || path.empty()) return;
     std::string why;
     if (!manager_->exportCurrent(path, &why)) showError("The preset could not be exported", why);
   }

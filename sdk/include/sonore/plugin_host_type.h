@@ -198,7 +198,8 @@ public:
     AudioUnit,   ///< an Audio Unit v2, in a .component
     AudioUnitV3, ///< an Audio Unit v3, in a .appex
     Lv2,         ///< inside a .lv2 bundle
-    Standalone   ///< linked into the executable: the standalone or an application
+    Standalone,  ///< linked into the executable: the standalone or an application
+    Aax          ///< an AAX plugin, in a .aaxplugin
   };
 
   /** The host of THIS process. */
@@ -238,7 +239,10 @@ public:
     h.major_ = majorVersionOf(h.version_);
     // A number in the executable's own name -- "Cubase12", "Live 11" -- when
     // nothing better said which version this is.
-    if (h.major_ == 0) h.major_ = majorVersionOf(hosttype_detail::leafOf(executablePath));
+    if (h.major_ == 0) {
+      h.major_ = majorVersionOf(hosttype_detail::leafOf(executablePath));
+      if (h.major_ == 32 || h.major_ == 64) h.major_ = 0; // FL64.exe: how wide it is
+    }
     return h;
   }
 
@@ -344,7 +348,8 @@ public:
    * of this SDK carries more than one format -- the CLAP wrapper is in every
    * build, and the VST3 binary exports clap_entry too -- so which entry point
    * the host actually called is only knowable from what the host loaded: a
-   * .vst3 is loaded as a VST3, a .component as an Audio Unit.
+   * .vst3 is loaded as a VST3, a .component as an Audio Unit, an .aaxplugin by
+   * Pro Tools.
    */
   static PluginFormat getPluginLoadedAs() {
     return pluginFormatFromModulePath(currentModulePath(), currentExecutablePath());
@@ -362,6 +367,9 @@ public:
       if (c == '\\') c = '/';
     if (!e.empty() && m == e) return PluginFormat::Standalone;
     if (hosttype_detail::endsWith(m, ".clap")) return PluginFormat::Clap;
+    // On Windows an .aaxplugin is the bundle and the binary inside it both.
+    if (m.find(".aaxplugin/") != std::string::npos || hosttype_detail::endsWith(m, ".aaxplugin"))
+      return PluginFormat::Aax;
     if (m.find(".component/") != std::string::npos) return PluginFormat::AudioUnit;
     if (m.find(".appex/") != std::string::npos) return PluginFormat::AudioUnitV3;
     if (m.find(".vst3/") != std::string::npos || hosttype_detail::endsWith(m, ".vst3"))
@@ -373,7 +381,7 @@ public:
     return PluginFormat::Undefined;
   }
 
-  /** "CLAP", "VST3", "AU", "AUv3", "LV2" or "Standalone"; "Undefined" for
+  /** "CLAP", "VST3", "AU", "AUv3", "LV2", "AAX" or "Standalone"; "Undefined" for
    *  Undefined. A static string. */
   static const char* getPluginFormatName(PluginFormat format) {
     switch (format) {
@@ -383,6 +391,7 @@ public:
       case PluginFormat::AudioUnitV3: return "AUv3";
       case PluginFormat::Lv2: return "LV2";
       case PluginFormat::Standalone: return "Standalone";
+      case PluginFormat::Aax: return "AAX";
       default: return "Undefined";
     }
   }

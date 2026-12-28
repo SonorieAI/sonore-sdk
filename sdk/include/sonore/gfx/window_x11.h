@@ -88,6 +88,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
@@ -95,7 +96,9 @@
 #include <cstring>
 #include <cwchar>
 #include <functional>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 // X.h defines KeyPress and KeyRelease as event-type CONSTANTS, and this SDK
@@ -122,13 +125,17 @@ constexpr unsigned long kNoneResource = None;
 #undef KeyRelease
 #undef None
 
+#include "../path_io.h"
 #include "clipboard.h"
 #include "backing.h"
 #include "component.h"
 #include "displays.h"
+#include "external_drag.h"
 #include "graphics.h"
 #include "vblank.h"
+#include "text_drag.h"
 #include "text_input.h"
+#include "uri_list.h"
 
 namespace sonore {
 namespace gfx {
@@ -155,8 +162,15 @@ struct XlibApi {
   int (*XResizeWindow)(::Display*, ::Window, unsigned, unsigned) = nullptr;
   int (*XFlush)(::Display*) = nullptr;
   int (*XSync)(::Display*, Bool) = nullptr;
+  unsigned long (*XNextRequest)(::Display*) = nullptr;
+  int (*XGetInputFocus)(::Display*, ::Window*, int*) = nullptr;
+  int (*XSetInputFocus)(::Display*, ::Window, int, ::Time) = nullptr;
+  ::XErrorHandler (*XSetErrorHandler)(::XErrorHandler) = nullptr;
   int (*XPending)(::Display*) = nullptr;
   int (*XNextEvent)(::Display*, ::XEvent*) = nullptr;
+  int (*XPeekEvent)(::Display*, ::XEvent*) = nullptr;
+  Bool (*XCheckIfEvent)(::Display*, ::XEvent*, Bool (*)(::Display*, ::XEvent*, ::XPointer),
+                        ::XPointer) = nullptr;
   ::GC (*XCreateGC)(::Display*, ::Drawable, unsigned long, ::XGCValues*) = nullptr;
   int (*XFreeGC)(::Display*, ::GC) = nullptr;
   ::XImage* (*XCreateImage)(::Display*, ::Visual*, unsigned, int, int, char*, unsigned, unsigned, int,
@@ -168,6 +182,7 @@ struct XlibApi {
   Status (*XGetWindowAttributes)(::Display*, ::Window, ::XWindowAttributes*) = nullptr;
   int (*XDefaultScreen)(::Display*) = nullptr;
   ::Visual* (*XDefaultVisual)(::Display*, int) = nullptr;
+  ::Colormap (*XDefaultColormap)(::Display*, int) = nullptr;
   int (*XDefaultDepth)(::Display*, int) = nullptr;
   int (*XGrabPointer)(::Display*, ::Window, Bool, unsigned, int, int, ::Window, Cursor,
                       ::Time) = nullptr;
@@ -262,8 +277,14 @@ inline const XlibApi& xlib() {
     bind("XResizeWindow", &a.XResizeWindow);
     bind("XFlush", &a.XFlush);
     bind("XSync", &a.XSync);
+    bind("XNextRequest", &a.XNextRequest);
+    bind("XGetInputFocus", &a.XGetInputFocus);
+    bind("XSetInputFocus", &a.XSetInputFocus);
+    bind("XSetErrorHandler", &a.XSetErrorHandler);
     bind("XPending", &a.XPending);
     bind("XNextEvent", &a.XNextEvent);
+    bind("XPeekEvent", &a.XPeekEvent);
+    bind("XCheckIfEvent", &a.XCheckIfEvent);
     bind("XCreateGC", &a.XCreateGC);
     bind("XFreeGC", &a.XFreeGC);
     bind("XCreateImage", &a.XCreateImage);
@@ -273,6 +294,7 @@ inline const XlibApi& xlib() {
     bind("XGetWindowAttributes", &a.XGetWindowAttributes);
     bind("XDefaultScreen", &a.XDefaultScreen);
     bind("XDefaultVisual", &a.XDefaultVisual);
+    bind("XDefaultColormap", &a.XDefaultColormap);
     bind("XDefaultDepth", &a.XDefaultDepth);
     bind("XGrabPointer", &a.XGrabPointer);
     bind("XUngrabPointer", &a.XUngrabPointer);
@@ -327,6 +349,115 @@ inline const XlibApi& xlib() {
   return api;
 }
 
+/** Whether the next event says the same thing later: the mouse further on, or
+ *  the window at its next size. X keeps every one, up to a thousand moves a
+ *  second, where Windows and macOS keep the newest: with a window laid out and
+ *  painted after each, a knob ran on for as long as that took after the hand
+ *  had stopped. Only neighbours, so nothing changes places with a press or a
+ *  release; and only looked at, so an event loop run by a handler finds the
+ *  queue as it is. */
+inline bool overtaken(::Display* display, const ::XEvent& event) {
+  const XlibApi& x = xlib();
+  if ((event.type != MotionNotify && event.type != ConfigureNotify) || x.XPending(display) <= 0) return false;
+  ::XEvent next;
+  x.XPeekEvent(display, &next);
+  if (next.type != event.type) return false;
+  if (event.type == MotionNotify)
+    return next.xmotion.window == event.xmotion.window && next.xmotion.state == event.xmotion.state;
+  return next.xconfigure.window == event.xconfigure.window;
+}
+
+/** Say whose a window on the desktop is. A taskbar groups windows, and finds
+ *  their icon, by the class; a desktop that is told nothing shows "Unknown",
+ *  and has no process to offer to end when the window stops answering. */
+inline void nameProgram(::Display* display, ::Window window) {
+  const XlibApi& x = xlib();
+  const std::string name = pathio::programName();
+  std::string both = name; // the instance and the class, each with its end
+  both += '\0';
+  both += name;
+  both += '\0';
+  x.XChangeProperty(display, window, 67 /*XA_WM_CLASS*/, 31 /*XA_STRING*/, 8, PropModeReplace,
+                    (const unsigned char*) both.data(), (int) both.size());
+  // The process means something only beside the machine it is on.
+  char machine[256] = {};
+  if (gethostname(machine, sizeof(machine) - 1) != 0 || !machine[0]) return;
+  x.XChangeProperty(display, window, 36 /*XA_WM_CLIENT_MACHINE*/, 31 /*XA_STRING*/, 8, PropModeReplace,
+                    (const unsigned char*) machine, (int) std::strlen(machine));
+  const long pid = (long) getpid(); // a format of 32 is given in longs
+  x.XChangeProperty(display, window, x.XInternAtom(display, "_NET_WM_PID", 0), 6 /*XA_CARDINAL*/, 32, PropModeReplace,
+                    (const unsigned char*) &pid, 1);
+}
+
+/**
+ * Survives a request about a window somebody else can destroy, for as long as it
+ * lives: ANOTHER program's, or ours, which goes with the host's.
+ *
+ * That window can be gone by the time the server reads the request, and an X
+ * error nobody handles is not returned from anything: Xlib prints it and calls
+ * exit(). In a plugin that is the host and the session, because a file manager
+ * crashed. XDND's specification asks for exactly this handler.
+ *
+ * The handler is one per PROCESS, so it is held for one request and a round
+ * trip, and an error on anybody else's connection goes to whoever had it.
+ */
+class ErrorTrap {
+public:
+  explicit ErrorTrap(::Display* display)
+      : display_(display), first_(xlib().XNextRequest(display)), outer_(innermost()) {
+    innermost() = this;
+    previous_ = xlib().XSetErrorHandler(&ErrorTrap::handle);
+  }
+  ~ErrorTrap() {
+    // An error is only here once the server has answered. Nothing was asked of
+    // it, no wait: this is on the path of every repaint and every idle tick.
+    if (xlib().XNextRequest(display_) != first_) xlib().XSync(display_, 0);
+    xlib().XSetErrorHandler(previous_);
+    innermost() = outer_;
+  }
+  ErrorTrap(const ErrorTrap&) = delete;
+  ErrorTrap& operator=(const ErrorTrap&) = delete;
+
+  /** Whether anything asked for so far has failed. Waits for the server. */
+  bool failed() {
+    xlib().XSync(display_, 0);
+    return failed_;
+  }
+
+private:
+  static ErrorTrap*& innermost() {
+    static ErrorTrap* trap = nullptr;
+    return trap;
+  }
+  static int handle(::Display* display, ::XErrorEvent* error) {
+    // Traps nest: a menu opens on its own connection while the editor under it
+    // is being painted. Only the outermost has somebody else's handler.
+    ::XErrorHandler others = nullptr;
+    for (ErrorTrap* trap = innermost(); trap; trap = trap->outer_) {
+      if (trap->display_ == display) {
+        trap->failed_ = true;
+        return 0;
+      }
+      others = trap->previous_;
+    }
+    return others ? others(display, error) : 0;
+  }
+
+  ::Display* display_;
+  unsigned long first_;
+  ErrorTrap* outer_;
+  ::XErrorHandler previous_ = nullptr;
+  bool failed_ = false;
+};
+
+/** The key event a window is delivering to its tree, while it does: for a
+ *  component that passes it on whole, as XEmbed asks. Null at any other time,
+ *  and for a key that did not come from the server. */
+inline const ::XKeyEvent*& currentKeyEvent() {
+  static const ::XKeyEvent* event = nullptr;
+  return event;
+}
+
 } // namespace x11
 
 /**
@@ -345,9 +476,9 @@ inline const XlibApi& xlib() {
 struct XdndAtoms {
   ::Atom aware = 0, enter = 0, position = 0, status = 0, drop = 0, leave = 0, finished = 0;
   ::Atom selection = 0, typeList = 0, actionCopy = 0;
-  ::Atom uriList = 0, plainText = 0, property = 0;
+  ::Atom uriList = 0, plainText = 0, plainTextUtf8 = 0, property = 0, proxy = 0;
   /** The CLIPBOARD selection, and the pieces of answering a request for it. */
-  ::Atom clipboard = 0, utf8String = 0, targets = 0, clipboardProperty = 0;
+  ::Atom clipboard = 0, utf8String = 0, targets = 0, clipboardProperty = 0, incremental = 0;
 
   void intern(::Display* display) {
     const x11::XlibApi& x = x11::xlib();
@@ -364,12 +495,296 @@ struct XdndAtoms {
     actionCopy = get("XdndActionCopy");
     uriList = get("text/uri-list");
     plainText = get("text/plain");
+    plainTextUtf8 = get("text/plain;charset=utf-8");
+    proxy = get("XdndProxy");
     property = get("SonoreXdndDrop");
     clipboard = get("CLIPBOARD");
     utf8String = get("UTF8_STRING");
     targets = get("TARGETS");
     clipboardProperty = get("SonoreClipboard");
+    incremental = get("INCR");
   }
+};
+
+/**
+ * The source's half of XDND: a drag that began in one of our windows.
+ *
+ * The button is held by the window it was pressed in, so every move and the
+ * release come to that window wherever the pointer is. Each move finds the
+ * window below it that knows the protocol, says Enter to a new one and
+ * Position to the same one, and hears back whether it would have the drop.
+ * Positions wait for that answer, one at a time, as the specification asks.
+ * What is dragged is served as a selection to whoever wants to read it.
+ *
+ * Every message is to a window of another program's, which may have gone.
+ */
+class X11DragSource {
+public:
+  /** What is offered, the best first. */
+  using Payload = std::vector<std::pair<::Atom, std::string>>;
+
+  X11DragSource(::Display* display, ::Window window, const XdndAtoms& atoms, Payload payload)
+      : display_(display), window_(window), atoms_(atoms), payload_(std::move(payload)) {}
+
+  /** Takes the pointer and the selection. False if somebody else has it. */
+  bool begin(::Time when) {
+    const x11::XlibApi& x = x11::xlib();
+    if (!x.XSetSelectionOwner || !x.XGetSelectionOwner) return false;
+    x.XSetSelectionOwner(display_, atoms_.selection, window_, when);
+    if (x.XGetSelectionOwner(display_, atoms_.selection) != window_) return false;
+    when_ = when;
+    showPointer(when);
+    return true;
+  }
+
+  /** Whether `event` was the drag's. Once it isOver() it wants no more. */
+  bool handle(const ::XEvent& event) {
+    switch (event.type) {
+      case MotionNotify:
+        if (stage_ != Stage::Carried) return false;
+        rootX_ = event.xmotion.x_root;
+        rootY_ = event.xmotion.y_root;
+        when_ = event.xmotion.time;
+        moved();
+        return true;
+      case ButtonPress:
+        return stage_ == Stage::Carried;
+      case ButtonRelease:
+        if (stage_ != Stage::Carried) return false;
+        if (event.xbutton.button != Button1) return true;
+        when_ = event.xbutton.time;
+        releasePointer();
+        stage_ = Stage::LetGo;
+        since_ = Clock::now();
+        letGo();
+        return true;
+      case ClientMessage: {
+        const ::XClientMessageEvent& m = event.xclient;
+        const bool status = m.message_type == atoms_.status, finished = m.message_type == atoms_.finished;
+        if (!status && !finished) return false;
+        if (!over_ || (::Window) m.data.l[0] != over_) return true; // one it has left
+        if (status) heard((m.data.l[1] & 1) != 0);
+        else if (stage_ == Stage::Dropped) end(version_ < 5 || (m.data.l[1] & 1) != 0);
+        return true;
+      }
+      case SelectionRequest:
+        if (event.xselectionrequest.selection != atoms_.selection) return false;
+        serve(event.xselectionrequest);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** A program that never answers is not waited for. */
+  void tick() {
+    const double waited = std::chrono::duration<double>(Clock::now() - since_).count();
+    if (stage_ == Stage::LetGo && waited > 2.0) cancel();
+    // Whoever has read it has it, and only forgot to say so.
+    else if (stage_ == Stage::Dropped && waited > 10.0) end(served_);
+    else if (stage_ == Stage::Carried && asked_ && waited > 1.0) {
+      asked_ = false;
+      if (moreToSay_) sayPosition();
+    }
+  }
+
+  /** Escape, or the window closing. */
+  void cancel() {
+    if (stage_ == Stage::Over) return;
+    if (stage_ == Stage::Dropped) {
+      end(served_);
+      return;
+    }
+    say(atoms_.leave, 0, 0, 0, 0);
+    end(false);
+  }
+
+  bool isCarried() const { return stage_ == Stage::Carried; }
+  bool isOver() const { return stage_ == Stage::Over; }
+  bool wasTaken() const { return taken_; }
+
+private:
+  using Clock = std::chrono::steady_clock;
+  /** With the button down; released, and waiting to hear if it is wanted;
+   *  dropped, and waiting to hear that it was read; and over. */
+  enum class Stage { Carried, LetGo, Dropped, Over };
+
+  void moved() {
+    int version = 0;
+    ::Window to = 0;
+    const ::Window over = findTarget(&to, &version);
+    if (over != over_) {
+      say(atoms_.leave, 0, 0, 0, 0);
+      over_ = over;
+      to_ = to;
+      version_ = version < 5 ? version : 5;
+      asked_ = moreToSay_ = false;
+      setWanted(false);
+      long types[3] = {0, 0, 0};
+      for (size_t i = 0; i < payload_.size() && i < 3; ++i) types[i] = (long) payload_[i].first;
+      say(atoms_.enter, (long) version_ << 24, types[0], types[1], types[2]);
+    }
+    if (over_) sayPosition();
+  }
+
+  void sayPosition() {
+    if (asked_) {
+      moreToSay_ = true;
+      return;
+    }
+    moreToSay_ = false;
+    asked_ = true;
+    since_ = Clock::now();
+    say(atoms_.position, 0, ((long) (rootX_ & 0xffff) << 16) | (long) (rootY_ & 0xffff), (long) when_,
+        (long) atoms_.actionCopy);
+  }
+
+  void heard(bool wanted) {
+    asked_ = false;
+    setWanted(wanted);
+    if (moreToSay_ && stage_ != Stage::Dropped) sayPosition(); // the last place is what counts
+    if (stage_ == Stage::LetGo) letGo();
+  }
+
+  void letGo() {
+    if (asked_) return; // the answer is on its way
+    if (!over_ || !wanted_) {
+      cancel();
+      return;
+    }
+    stage_ = Stage::Dropped;
+    since_ = Clock::now();
+    say(atoms_.drop, 0, (long) when_, 0, 0);
+  }
+
+  void end(bool taken) {
+    releasePointer();
+    taken_ = taken;
+    stage_ = Stage::Over;
+  }
+
+  /** The window under the pointer that takes drops, from the outermost in:
+   *  that is where a program says so, for everything inside it. `to` is
+   *  whoever it has asked to answer for it, or itself. */
+  ::Window findTarget(::Window* to, int* version) {
+    const x11::XlibApi& x = x11::xlib();
+    const x11::ErrorTrap trap(display_);
+    const ::Window root = RootWindow(display_, DefaultScreen(display_));
+    ::Window at = root;
+    for (int depth = 0; depth < 32; ++depth) {
+      int localX = 0, localY = 0;
+      ::Window child = 0;
+      if (!x.XTranslateCoordinates(display_, root, at, rootX_, rootY_, &localX, &localY, &child) || !child)
+        break;
+      at = child;
+      if (takesDrops(at, to, version)) return at;
+    }
+    return takesDrops(root, to, version) ? root : 0; // the desktop's own icons
+  }
+
+  bool takesDrops(::Window window, ::Window* to, int* version) {
+    unsigned long value = 0;
+    *to = window;
+    // A proxy is one only if it says the same of itself: the property outlives
+    // the program that left it.
+    if (readLong(window, atoms_.proxy, &value) && value) {
+      unsigned long self = 0;
+      if (readLong((::Window) value, atoms_.proxy, &self) && self == value) *to = (::Window) value;
+    }
+    if (!readLong(*to, atoms_.aware, &value) || value < 3) return false;
+    *version = (int) value;
+    return true;
+  }
+
+  bool readLong(::Window window, ::Atom property, unsigned long* out) {
+    const x11::XlibApi& x = x11::xlib();
+    ::Atom type = 0;
+    int format = 0;
+    unsigned long count = 0, remaining = 0;
+    unsigned char* data = nullptr;
+    const bool ok = x.XGetWindowProperty(display_, window, property, 0, 1, 0, 0 /*any*/, &type, &format, &count,
+                                         &remaining, &data) == 0 &&
+                    data && format == 32 && count >= 1;
+    if (ok) *out = *(const unsigned long*) data;
+    if (data) x.XFree(data);
+    return ok;
+  }
+
+  void say(::Atom what, long l1, long l2, long l3, long l4) {
+    if (!over_) return;
+    ::XEvent e{};
+    e.type = ClientMessage;
+    e.xclient.display = display_;
+    e.xclient.window = over_;
+    e.xclient.message_type = what;
+    e.xclient.format = 32;
+    const long data[5] = {(long) window_, l1, l2, l3, l4};
+    for (int i = 0; i < 5; ++i) e.xclient.data.l[i] = data[i];
+    const x11::ErrorTrap trap(display_);
+    x11::xlib().XSendEvent(display_, to_, 0, 0, &e);
+  }
+
+  void serve(const ::XSelectionRequestEvent& request) {
+    const x11::XlibApi& x = x11::xlib();
+    ::XEvent reply{};
+    reply.type = SelectionNotify;
+    reply.xselection.display = display_;
+    reply.xselection.requestor = request.requestor;
+    reply.xselection.selection = request.selection;
+    reply.xselection.target = request.target;
+    reply.xselection.time = request.time;
+    reply.xselection.property = 0;
+    const ::Atom property = request.property ? request.property : request.target; // from an old client
+    const x11::ErrorTrap trap(display_);
+    if (request.target == atoms_.targets) {
+      std::vector<::Atom> offered{atoms_.targets};
+      for (const auto& p : payload_) offered.push_back(p.first);
+      x.XChangeProperty(display_, request.requestor, property, 4 /*XA_ATOM*/, 32, 0 /*PropModeReplace*/,
+                        (const unsigned char*) offered.data(), (int) offered.size());
+      reply.xselection.property = property;
+    }
+    for (const auto& p : payload_)
+      if (p.first == request.target) {
+        x.XChangeProperty(display_, request.requestor, property, p.first, 8, 0 /*PropModeReplace*/,
+                          (const unsigned char*) p.second.data(), (int) p.second.size());
+        reply.xselection.property = property;
+        if (stage_ == Stage::Dropped) served_ = true;
+      }
+    x.XSendEvent(display_, request.requestor, 0, 0, &reply);
+  }
+
+  void setWanted(bool wanted) {
+    if (wanted == wanted_) return;
+    wanted_ = wanted;
+    if (stage_ == Stage::Carried) showPointer(when_);
+  }
+
+  /** The press holds the pointer already. This holds it in its place, for the
+   *  shape: a hand with something in it, or a no-entry sign. */
+  void showPointer(::Time when) {
+    const x11::XlibApi& x = x11::xlib();
+    const Cursor cursor = x.XCreateFontCursor ? x.XCreateFontCursor(display_, wanted_ ? 60u /*XC_hand2*/ : 24u /*XC_circle*/) : 0;
+    grabbed_ = x.XGrabPointer(display_, window_, 0, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                              GrabModeAsync, GrabModeAsync, 0, cursor, when) == GrabSuccess || grabbed_;
+    if (cursor && x.XFreeCursor) x.XFreeCursor(display_, cursor);
+  }
+  void releasePointer() {
+    if (grabbed_) x11::xlib().XUngrabPointer(display_, CurrentTime);
+    grabbed_ = false;
+  }
+
+  ::Display* display_;
+  ::Window window_;
+  XdndAtoms atoms_;
+  Payload payload_;
+  Stage stage_ = Stage::Carried;
+  Clock::time_point since_ = Clock::now();
+  int rootX_ = 0, rootY_ = 0;
+  ::Time when_ = 0;
+  ::Window over_ = 0, to_ = 0;
+  int version_ = 0;
+  bool asked_ = false, moreToSay_ = false; // a Position without its Status, and one after it
+  bool wanted_ = false, served_ = false, taken_ = false, grabbed_ = false;
 };
 
 /**
@@ -390,6 +805,11 @@ public:
   /** Called about thirty times a second, once someone is pumping. See the note
    *  on processEvents(): X gives a plugin no clock of its own. */
   std::function<void()> onTick;
+
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
 
   /**
    * Open as a POPUP: an override-redirect window at desktop coordinates,
@@ -413,21 +833,8 @@ public:
       isPopup_ = false;
       return false;
     }
-    const x11::XlibApi& x = x11::xlib();
-    // An ACTIVE grab, so a press outside the window still arrives here. That is
-    // the whole mechanism: without it the click goes to whatever is behind, the
-    // menu stays open, and two things respond to one gesture.
-    //
-    // owner_events false: report every event to this window in ITS coordinates,
-    // which for a click outside are negative or past the edge -- exactly what
-    // tells the menu it was dismissed.
-    // A tooltip passes false: grabbing would stop the user reaching the very
-    // control it is describing.
-    if (grabsMouse_)
-      x.XGrabPointer(display_, window_, 0,
-                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask, GrabModeAsync,
-                     GrabModeAsync, 0, 0, CurrentTime);
-    x.XFlush(display_);
+    takeMouse();
+    x11::xlib().XFlush(display_);
     return true;
   }
 
@@ -450,6 +857,7 @@ public:
     clipboardText_ = utf8;
     const x11::XlibApi& x = x11::xlib();
     if (!x.XSetSelectionOwner) return;
+    const x11::ErrorTrap trap(display_);
     x.XSetSelectionOwner(display_, xdnd_.clipboard, window_, CurrentTime);
     x.XFlush(display_);
   }
@@ -468,13 +876,15 @@ public:
     out->clear();
     const x11::XlibApi& x = x11::xlib();
     if (!x.XGetSelectionOwner || !x.XConvertSelection) return false;
+    const x11::ErrorTrap trap(display_);
 
     const ::Window owner = x.XGetSelectionOwner(display_, xdnd_.clipboard);
     if (owner == 0) return false;
-    if (owner == window_) {
-      // We own it. Asking ourselves would deadlock: the reply is generated by
-      // this same event loop, which is currently inside this call.
-      *out = clipboardText_;
+    for (NativeWindowX11* ours : clipboardWindows()) {
+      if (owner != ours->window_) continue;
+      // We own it, here or in another editor. Asking would only time out: the
+      // reply is made on this same thread, which is currently inside this call.
+      *out = ours->clipboardText_;
       return !out->empty();
     }
 
@@ -484,20 +894,18 @@ public:
 
     // Up to about 200 ms, which is long enough for any responsive application
     // and short enough that a dead one is not felt as a freeze.
-    clipboardPending_ = true;
-    clipboardResult_.clear();
-    for (int i = 0; i < 200 && clipboardPending_; ++i) {
-      ::XEvent event;
-      while (x.XPending(display_) > 0) {
-        x.XNextEvent(display_, &event);
-        handleEvent(event);
-        if (!clipboardPending_) break;
+    //
+    // The answer and nothing else. Whatever comes meanwhile stays where it is
+    // until this is over: a letter typed after Ctrl+V went in before the text,
+    // and a key that closes the window closed it under this.
+    ::XEvent event;
+    for (int i = 0; i < 200; ++i) {
+      if (x.XCheckIfEvent(display_, &event, &isClipboardReply, (::XPointer) this)) {
+        if (event.xselection.property == xdnd_.clipboardProperty) readClipboardReply(out);
+        break; // or it was refused, and there is nothing to wait for
       }
-      if (!clipboardPending_) break;
       usleep(1000);
     }
-    clipboardPending_ = false;
-    *out = clipboardResult_;
     return !out->empty();
   }
 
@@ -518,6 +926,7 @@ public:
     *x = 0;
     *y = 0;
     if (!isOpen()) return;
+    const x11::ErrorTrap trap(display_);
     const x11::XlibApi& x11api = x11::xlib();
     const int screen = x11api.XDefaultScreen(display_);
     ::Window child = 0;
@@ -608,27 +1017,40 @@ public:
     // without it a tiling window manager puts a plugin's menu in its own tile.
     attrs.override_redirect = isPopup_ ? 1 : 0;
 
-    window_ = x.XCreateWindow(display_, parentWindow, isPopup_ ? screenX : 0,
-                              isPopup_ ? screenY : 0, (unsigned) width, (unsigned) height, 0,
-                              depth_, InputOutput, visual_,
-                              CWEventMask | CWBackPixmap | CWBitGravity | CWOverrideRedirect,
-                              &attrs);
-    if (!window_) {
-      closeDisplay();
-      return false;
-    }
+    // Said, or both are the parent's -- and a parent of another depth, as a
+    // host's see-through window is, has none this window could use: the server
+    // refused it, and there was no editor.
+    attrs.border_pixel = 0;
+    attrs.colormap = x.XDefaultColormap(display_, screen);
 
-    gc_ = x.XCreateGC(display_, window_, 0, nullptr);
-    if (!gc_) {
-      x.XDestroyWindow(display_, window_);
-      window_ = 0;
+    // Asked of the server before it is believed: the host's window may be gone.
+    bool made = false;
+    {
+      x11::ErrorTrap trap(display_);
+      window_ = x.XCreateWindow(display_, parentWindow, isPopup_ ? screenX : 0,
+                                isPopup_ ? screenY : 0, (unsigned) width, (unsigned) height, 0,
+                                depth_, InputOutput, visual_,
+                                CWEventMask | CWBackPixmap | CWBorderPixel | CWColormap | CWBitGravity | CWOverrideRedirect,
+                                &attrs);
+      gc_ = window_ ? x.XCreateGC(display_, window_, 0, nullptr) : nullptr;
+      made = window_ && gc_ && !trap.failed();
+      if (!made) {
+        if (gc_) x.XFreeGC(display_, gc_);
+        if (window_) x.XDestroyWindow(display_, window_);
+        gc_ = nullptr;
+        window_ = 0;
+      }
+    }
+    if (!made) {
       closeDisplay();
       return false;
     }
 
     content_ = &content;
-    router_ = new MouseRouter(content);
+    session_ = std::make_shared<WindowSession>(content);
+    router_ = &session_->router;
     backing_.setContent(content_);
+    textDrop_ = std::make_shared<TextDragDispatcher>(content);
     // The desktop's scale before the first size, so the tree is laid out once
     // at the right one rather than at 100% and again a frame later.
     // The same scale the size was converted with a moment ago, so the two
@@ -646,8 +1068,10 @@ public:
                         (const unsigned char*) &version, 1);
     }
 
-    x.XMapWindow(display_, window_);
-    x.XFlush(display_);
+    {
+      const x11::ErrorTrap trap(display_);
+      x.XMapWindow(display_, window_);
+    }
 
     // The Clipboard front-end has no way to reach a selection on its own: a
     // selection belongs to a WINDOW. So the open window installs itself, and
@@ -678,6 +1102,17 @@ public:
 
   void close() {
     const x11::XlibApi& x = x11::xlib();
+    if (session_) session_->open = false;
+    // A drag out of here ends with the window that serves it.
+    std::function<void(bool)> dragFinished;
+    bool dragTaken = false;
+    if (dragOut_) {
+      if (window_) dragOut_->cancel();
+      dragTaken = dragOut_->wasTaken();
+      dragOut_.reset();
+      dragFinished = std::move(dragOutFinished_);
+      dragOutFinished_ = nullptr;
+    }
     // Handed on BEFORE the window goes, while it can still be asked whether it
     // owns the selection, and so the next copy never reaches a peer whose
     // display has been closed.
@@ -685,31 +1120,39 @@ public:
     // The input context and method before the window and the display they
     // belong to -- and the instantiate callback unregistered, or Xlib would
     // call into a peer that is gone the next time a server starts.
-    closeInputMethod();
     if (display_) {
-      if (image_) {
-        // XDestroyImage would free the pixel buffer with it, and that buffer is
-        // scratch_, which this object owns. Detach first.
-        image_->data = nullptr;
-        x.XFree(image_);
-        image_ = nullptr;
-      }
-      if (gc_) {
-        x.XFreeGC(display_, gc_);
-        gc_ = nullptr;
-      }
-      if (window_) {
-        // Released BEFORE the window goes. A grab outliving its window leaves
-        // the whole desktop unable to click on anything until the connection
-        // is dropped -- which is the single worst thing a plugin can do to a
-        // person's session.
-        if (isPopup_ && grabsMouse_) x.XUngrabPointer(display_, CurrentTime);
-        x.XDestroyWindow(display_, window_);
-        window_ = 0;
+      giveKeyboardBack();
+      // The host may have destroyed its window first, and ours went with it.
+      // Most of what follows is then about things that are gone.
+      {
+        const x11::ErrorTrap trap(display_);
+        closeInputMethod();
+        forgetDrag(); // and not endDrag(): the tree it would tell may be gone
+        if (image_) {
+          // XDestroyImage would free the pixel buffer with it, and that buffer is
+          // scratch_, which this object owns. Detach first.
+          image_->data = nullptr;
+          x.XFree(image_);
+          image_ = nullptr;
+        }
+        if (gc_) {
+          x.XFreeGC(display_, gc_);
+          gc_ = nullptr;
+        }
+        if (window_) {
+          // Released BEFORE the window goes. A grab outliving its window leaves
+          // the whole desktop unable to click on anything until the connection
+          // is dropped -- which is the single worst thing a plugin can do to a
+          // person's session.
+          if (isPopup_ && grabsMouse_) x.XUngrabPointer(display_, CurrentTime);
+          x.XDestroyWindow(display_, window_);
+          window_ = 0;
+        }
       }
       closeDisplay();
     }
-    delete router_;
+    // Whoever is delivering something holds a share of it until they are back.
+    session_.reset();
     router_ = nullptr;
     content_ = nullptr;
     // The backing store too. It holds the same pointer and OUTLIVES the window
@@ -719,12 +1162,20 @@ public:
     // dispatches WM_SIZE synchronously, so the second open() of a reused editor
     // painted through the first one's freed viewport before it had returned.
     backing_.setContent(nullptr);
+    textDrop_.reset();
     // And its pixels, with the BGRA copy the XImage wrapped (detached above).
     // This object outlives the window, so what it holds now it holds until
     // the plugin is unloaded; the next open() allocates both again.
     backing_.release();
     std::vector<uint8_t>().swap(scratch_);
     isPopup_ = false;
+    // And what belonged to that window rather than to this object. A new one has
+    // the server's arrow, whatever the last one was showing.
+    hasMouse_ = false;
+    currentCursor_ = MouseCursor::Default;
+    lastMouse_ = Point();
+    lastClickTime_ = 0;
+    if (dragFinished) dragFinished(dragTaken); // the last thing: it is the application's
   }
 
   /** The window that currently serves the clipboard. One per process is right:
@@ -753,12 +1204,13 @@ public:
         open.erase(open.begin() + (std::ptrdiff_t) i);
         break;
       }
-    if (activeForClipboard() != this) return;
+    // What was copied here is still what the user copied, whichever window is
+    // the active one by now.
     const x11::XlibApi& x = x11::xlib();
     const bool owned = display_ && window_ && x.XGetSelectionOwner &&
                        x.XGetSelectionOwner(display_, xdnd_.clipboard) == window_;
-    NativeWindowX11* heir = open.empty() ? nullptr : open.back();
-    activeForClipboard() = heir;
+    if (activeForClipboard() == this) activeForClipboard() = open.empty() ? nullptr : open.back();
+    NativeWindowX11* heir = activeForClipboard();
     if (!heir) {
       *Clipboard::setter() = nullptr;
       *Clipboard::getter() = nullptr;
@@ -806,17 +1258,31 @@ public:
     return x11::xlib().XConnectionNumber(display_);
   }
 
+  /** Where the last press or move was on the desktop, device pixels. An event
+   *  says where it was in the window as the window was THEN: added to where
+   *  the window is now, a drag that moves the window runs away from the hand. */
+  Point pointerOnDesktop() const { return pointerOnDesktop_; }
+
   void setVisible(bool shouldBeVisible) {
     if (!isOpen()) return;
-    const x11::XlibApi& x = x11::xlib();
-    if (shouldBeVisible) x.XMapWindow(display_, window_);
-    else x.XUnmapWindow(display_, window_);
-    x.XFlush(display_);
+    {
+      const x11::ErrorTrap trap(display_);
+      const x11::XlibApi& x = x11::xlib();
+      if (shouldBeVisible) x.XMapWindow(display_, window_);
+      else x.XUnmapWindow(display_, window_);
+      x.XFlush(display_);
+    }
+    // A button held as it goes comes up unheard, so the press is over now.
+    const std::shared_ptr<WindowSession> session = session_; // the answer may be to close
+    if (!shouldBeVisible && session && session->open && content_) session->router.endPressWithin(content_);
   }
 
   void setSize(int width, int height) {
     if (!isOpen() || width <= 0 || height <= 0) return;
-    x11::xlib().XResizeWindow(display_, window_, (unsigned) width, (unsigned) height);
+    {
+      const x11::ErrorTrap trap(display_);
+      x11::xlib().XResizeWindow(display_, window_, (unsigned) width, (unsigned) height);
+    }
     resized(width, height);
   }
 
@@ -829,19 +1295,21 @@ public:
    * freeze the host's UI thread, which is the thread it is being called on.
    */
   void processEvents() {
-    if (!isOpen()) return;
-    const x11::XlibApi& x = x11::xlib();
-    ::XEvent event;
-    while (x.XPending(display_) > 0) {
-      x.XNextEvent(display_, &event);
-      handleEvent(event);
-    }
-    if (onTick) onTick();
-    // X11 has no display link: VBlankAttachments here run from a timer at the
-    // monitor's rate, checked on every pump (vblank.h says what that costs).
-    VBlankAttachment::pumpTimerFallback();
-    renderIfDirty();
-    syncInputMethod();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!readEvents(session)) return;
+    // A copy: one that destroys the window destroys onTick with it.
+    if (const std::function<void()> tick = onTick) tick();
+    if (!session->open) return;
+    afterEvents(session);
+  }
+
+  /** processEvents() without onTick, for a host that calls about input as it
+   *  comes and has a timer for the time. onTick counts its calls as a thirtieth
+   *  of a second each, so one per mouse movement was a clock that ran fast
+   *  under the mouse. */
+  void processInput() {
+    const std::shared_ptr<WindowSession> session = session_;
+    if (readEvents(session)) afterEvents(session);
   }
 
   /** The input method, in words: the style negotiated and with what, or why
@@ -1027,6 +1495,8 @@ private:
     backing_.setDeviceSize(width, height);
     // The XImage wraps the old buffer, which the resize has just replaced.
     dropImage();
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 
@@ -1054,6 +1524,8 @@ private:
     const Bitmap& bm = backing_.bitmap();
     const int w = bm.width(), h = bm.height();
     if (w <= 0 || h <= 0) return;
+    if (!isOpen()) return; // gone with the host's
+    const x11::ErrorTrap trap(display_);
 
     // Already device pixels and already clipped by the backing store, but
     // intersected again: blit is also called from Expose, where the rectangle
@@ -1097,7 +1569,7 @@ private:
    *
    *  The values are from keysymdef.h and are stable ABI -- they have not
    *  changed since X11R6. Written out rather than included, because pulling in
-   *  that header for thirteen constants would add another file to the list a
+   *  that header for these constants would add another file to the list a
    *  build has to have. */
   static int namedKey(::KeySym sym) {
     // XK_F1 (0xffbe) to XK_F12 (0xffc9), consecutive in keysymdef.h.
@@ -1105,6 +1577,7 @@ private:
     switch (sym) {
       case 0xff08: return KeyPress::Backspace; // XK_BackSpace
       case 0xff09: return KeyPress::Tab;       // XK_Tab
+      case 0xfe20: return KeyPress::Tab;       // XK_ISO_Left_Tab, which is Shift+Tab
       case 0xff0d: return KeyPress::Return;    // XK_Return
       case 0xff8d: return KeyPress::Return;    // XK_KP_Enter
       case 0xff1b: return KeyPress::Escape;    // XK_Escape
@@ -1117,6 +1590,16 @@ private:
       case 0xff57: return KeyPress::End;       // XK_End
       case 0xff55: return KeyPress::PageUp;    // XK_Page_Up
       case 0xff56: return KeyPress::PageDown;  // XK_Page_Down
+      // The keypad with Num Lock off: keysyms of its own for the same keys.
+      case 0xff95: return KeyPress::Home;      // XK_KP_Home
+      case 0xff96: return KeyPress::Left;      // XK_KP_Left
+      case 0xff97: return KeyPress::Up;        // XK_KP_Up
+      case 0xff98: return KeyPress::Right;     // XK_KP_Right
+      case 0xff99: return KeyPress::Down;      // XK_KP_Down
+      case 0xff9a: return KeyPress::PageUp;    // XK_KP_Page_Up
+      case 0xff9b: return KeyPress::PageDown;  // XK_KP_Page_Down
+      case 0xff9c: return KeyPress::End;       // XK_KP_End
+      case 0xff9f: return KeyPress::Delete;    // XK_KP_Delete
       default: return KeyPress::None;
     }
   }
@@ -1150,21 +1633,33 @@ private:
    * and over as the pointer moves, "will you take it HERE" -- and every one
    * must be answered with a Status or the source stalls. Drop says the user let
    * go. Leave says they went elsewhere.
+   *
+   * The names are not in any of these. They are fetched on the first Position
+   * and that Status waits for them, because a target asked about files it
+   * cannot see says no if it is looking for a .wav, and a source told no never
+   * sends the Drop.
    */
   void handleXdnd(const ::XClientMessageEvent& msg) {
-    const x11::XlibApi& x = x11::xlib();
-
     if (msg.message_type == xdnd_.enter) {
+      endDrag(); // one whose end never came
       dragSource_ = (::Window) msg.data.l[0];
-      // Bit 0 of data.l[1] says the source has more than three types and has
-      // put the full list in a property. Ours is simple: we take a uri-list if
-      // one is offered, and the three inline slots hold it in practice.
-      dragHasUriList_ = false;
-      for (int i = 2; i <= 4; ++i)
-        if ((::Atom) msg.data.l[i] == xdnd_.uriList) dragHasUriList_ = true;
-      if ((msg.data.l[1] & 1) != 0) dragHasUriList_ = true; // long list: ask at drop time
+      std::vector<::Atom> types;
+      for (int i = 2; i <= 4; ++i) types.push_back((::Atom) msg.data.l[i]);
+      // Bit 0 of data.l[1] says there are more than three, all of them in a
+      // property of the source's.
+      if ((msg.data.l[1] & 1) != 0) readDragTypes(&types);
+      const auto offered = [&](::Atom type) {
+        return type && std::find(types.begin(), types.end(), type) != types.end();
+      };
+      dragHasUriList_ = offered(xdnd_.uriList);
+      for (const ::Atom type : {xdnd_.utf8String, xdnd_.plainTextUtf8, xdnd_.plainText})
+        if (!dragTextType_ && offered(type)) dragTextType_ = type;
+      watchSource(StructureNotifyMask); // to hear of it dying mid-drag
       return;
     }
+
+    // Everything else belongs to a drag that has begun, and to its source.
+    if (!dragSource_ || (::Window) msg.data.l[0] != dragSource_) return;
 
     if (msg.message_type == xdnd_.position) {
       // Coordinates are ROOT-relative and the window is somewhere inside the
@@ -1176,110 +1671,268 @@ private:
       const int rootY = (int) ((unsigned long) msg.data.l[2] & 0xffff);
       dragPoint_ = pointOf(rootX - originX, rootY - originY);
 
-      bool accept = false;
-      if (dragHasUriList_ && router_) {
-        // Nothing is known about the FILES yet -- XDND does not send them until
-        // the drop -- so the question asked is "would anything here take files
-        // at all". An empty list is the honest way to ask that.
-        static const std::vector<std::string> unknown;
-        accept = router_->fileDragMove(unknown, dragPoint_);
-        renderIfDirty();
-      }
-
-      ::XEvent reply{};
-      reply.type = ClientMessage;
-      reply.xclient.display = display_;
-      reply.xclient.window = dragSource_;
-      reply.xclient.message_type = xdnd_.status;
-      reply.xclient.format = 32;
-      reply.xclient.data.l[0] = (long) window_;
-      reply.xclient.data.l[1] = accept ? 1 : 0;
-      // A zero rectangle means "ask me again on every move", which is what a
-      // component tree needs: the target changes as the pointer crosses from
-      // one component to the next, and a source told otherwise stops asking.
-      reply.xclient.data.l[2] = 0;
-      reply.xclient.data.l[3] = 0;
-      reply.xclient.data.l[4] = accept ? (long) xdnd_.actionCopy : 0;
-      x.XSendEvent(display_, dragSource_, 0, 0, &reply);
-      x.XFlush(display_);
-      return;
+      if (!dragIsReadable() || dragList_ == DragList::Here) answerHover();
+      else if (dragList_ == DragList::NotAsked) askForDragged((::Time) msg.data.l[3]);
+      return; // or asked already, and answered when it arrives
     }
 
     if (msg.message_type == xdnd_.leave) {
-      if (router_) router_->fileDragExit();
-      renderIfDirty();
-      dragSource_ = 0;
-      dragHasUriList_ = false;
+      endDrag();
       return;
     }
 
     if (msg.message_type == xdnd_.drop) {
-      if (!dragHasUriList_) {
-        sendFinished(false);
+      if (!dragIsReadable() || dragList_ == DragList::Here) {
+        deliverDrop();
         return;
       }
-      dropTime_ = (::Time) msg.data.l[2];
-      // Asks for the data. It arrives later as a SelectionNotify, which is why
-      // this cannot be answered here: XDND puts the payload in a selection
-      // rather than in the message, because a list of paths does not fit in
-      // twenty bytes.
-      x.XConvertSelection(display_, xdnd_.selection, xdnd_.uriList, xdnd_.property, window_,
-                          dropTime_);
-      x.XFlush(display_);
-      return;
+      dropWaiting_ = true;
+      if (dragList_ == DragList::NotAsked) askForDragged((::Time) msg.data.l[2]);
     }
   }
 
-  void readClipboardReply() {
-    clipboardPending_ = false;
-    clipboardResult_.clear();
+  bool dragIsReadable() const { return dragHasUriList_ || dragTextType_ != 0; }
+
+  /** All the types of a source that has more than it could say in Enter. */
+  void readDragTypes(std::vector<::Atom>* types) {
     const x11::XlibApi& x = x11::xlib();
     ::Atom type = 0;
     int format = 0;
     unsigned long count = 0, remaining = 0;
     unsigned char* data = nullptr;
-    if (x.XGetWindowProperty(display_, window_, xdnd_.clipboardProperty, 0, 65536, 1 /*delete*/,
-                             0 /*any*/, &type, &format, &count, &remaining, &data) != 0 ||
-        !data)
-      return;
-    clipboardResult_.assign((const char*) data, (size_t) count);
-    x.XFree(data);
+    const x11::ErrorTrap trap(display_);
+    if (x.XGetWindowProperty(display_, dragSource_, xdnd_.typeList, 0, 1024, 0, 4 /*XA_ATOM*/, &type, &format, &count,
+                             &remaining, &data) == 0 &&
+        data && format == 32 && count > 0) {
+      const ::Atom* all = (const ::Atom*) data;
+      types->assign(all, all + count);
+    } else {
+      types->push_back(xdnd_.uriList); // asked for, and refused if it is not so
+    }
+    if (data) x.XFree(data);
   }
 
-  void readDroppedFiles() {
+  /** Asks the source for the names, or for the text of a drag that has none.
+   *  They arrive later, as a SelectionNotify: XDND puts the payload in a
+   *  selection rather than in a message, because a list of paths does not fit
+   *  in twenty bytes. */
+  void askForDragged(::Time when) {
+    const x11::XlibApi& x = x11::xlib();
+    dragList_ = DragList::Asked;
+    dragAskedAt_ = when;
+    x.XConvertSelection(display_, xdnd_.selection, dragHasUriList_ ? xdnd_.uriList : dragTextType_, xdnd_.property,
+                        window_, when);
+    x.XFlush(display_);
+  }
+
+  void answerHover() {
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    const std::vector<std::string> files = dragFiles_;
+    const std::string text = dragText_;
+    const std::shared_ptr<TextDragDispatcher> drop = textDrop_;
+    const bool accept = !files.empty() ? session->router.fileDragMove(files, dragPoint_)
+                                       : !text.empty() && drop && drop->dragMove(text, dragPoint_);
+    if (!session->open) return;
+    renderIfDirty();
+
+    ::XEvent reply{};
+    reply.type = ClientMessage;
+    reply.xclient.display = display_;
+    reply.xclient.window = dragSource_;
+    reply.xclient.message_type = xdnd_.status;
+    reply.xclient.format = 32;
+    reply.xclient.data.l[0] = (long) window_;
+    reply.xclient.data.l[1] = accept ? 1 : 0;
+    // A zero rectangle means "ask me again on every move", which is what a
+    // component tree needs: the target changes as the pointer crosses from
+    // one component to the next, and a source told otherwise stops asking.
+    reply.xclient.data.l[2] = 0;
+    reply.xclient.data.l[3] = 0;
+    reply.xclient.data.l[4] = accept ? (long) xdnd_.actionCopy : 0;
+    const x11::ErrorTrap trap(display_);
+    x11::xlib().XSendEvent(display_, dragSource_, 0, 0, &reply);
+  }
+
+  /** external_drag.h's way in, from the press or the drag being handled. */
+  static bool dragOutOf(void* window, const std::vector<std::string>& files, const std::string& text,
+                        std::function<void(bool)> finished) {
+    return ((NativeWindowX11*) window)->startDragOut(files, text, std::move(finished));
+  }
+
+  bool startDragOut(const std::vector<std::string>& files, const std::string& text,
+                    std::function<void(bool)> finished) {
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!isOpen() || !session || dragOut_) return false; // or the last one is still being read
+    X11DragSource::Payload payload;
+    if (!files.empty()) payload.push_back({xdnd_.uriList, detail::uriListFromFilePaths(files)});
+    else payload = {{xdnd_.utf8String, text}, {xdnd_.plainTextUtf8, text}, {xdnd_.plainText, text}};
+    std::unique_ptr<X11DragSource> source(new X11DragSource(display_, window_, xdnd_, std::move(payload)));
+    if (!source->begin(dragOutTime_)) return false;
+    dragOut_ = std::move(source);
+    dragOutFinished_ = std::move(finished);
+    // From here the pointer is the drag's, and the component would wait for
+    // the button to come up.
+    session->router.mouseUp({-1.0f, -1.0f}, false, false, false);
+    return true;
+  }
+
+  void finishDragOut() {
+    const bool taken = dragOut_->wasTaken();
+    const std::function<void(bool)> finished = std::move(dragOutFinished_);
+    dragOut_.reset();
+    dragOutFinished_ = nullptr;
+    const std::shared_ptr<WindowSession> session = session_;
+    if (finished) finished(taken);
+    if (session) settled(this, session);
+  }
+
+  void watchSource(long events) {
+    if (!dragSource_ || dragSource_ == window_) return; // our own mask is not to be replaced
+    const x11::ErrorTrap trap(display_);
+    x11::xlib().XSelectInput(display_, dragSource_, events);
+  }
+
+  /** Forgets the drag, however it ended. */
+  void endDrag() {
+    if (!dragSource_) return;
+    watchSource(0);
+    forgetDrag();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    const std::shared_ptr<TextDragDispatcher> drop = textDrop_;
+    session->router.fileDragExit();
+    if (session->open && drop) drop->dragExit();
+    settled(this, session);
+  }
+
+  void forgetDrag() {
+    dragSource_ = 0;
+    dragHasUriList_ = dropWaiting_ = false;
+    dragList_ = DragList::NotAsked;
+    dragFiles_.clear();
+    dragText_.clear();
+    dragTextType_ = 0;
+  }
+
+  static Bool isClipboardReply(::Display*, ::XEvent* event, ::XPointer self) {
+    return event->type == SelectionNotify &&
+           event->xselection.selection == ((NativeWindowX11*) self)->xdnd_.clipboard;
+  }
+
+  enum class Piece { None, Text, More };
+
+  /** What is on the clipboard's property, added to `out`, and the property
+   *  deleted -- which is how its owner knows that it was read. More when it is
+   *  only word that there is a great deal, to come in pieces. */
+  Piece readClipboardPiece(std::string* out) {
+    const x11::XlibApi& x = x11::xlib();
+    long at = 0; // in longs, whatever the format
+    for (;;) {
+      ::Atom type = 0;
+      int format = 0;
+      unsigned long count = 0, remaining = 0;
+      unsigned char* data = nullptr;
+      if (x.XGetWindowProperty(display_, window_, xdnd_.clipboardProperty, at, 65536, 1 /*delete*/,
+                               0 /*any*/, &type, &format, &count, &remaining, &data) != 0)
+        return Piece::None;
+      if (data && format == 8) out->append((const char*) data, (size_t) count);
+      if (data) x.XFree(data);
+      if (type == 0) return Piece::None;
+      if (type == xdnd_.incremental) return Piece::More;
+      if (format != 8 || remaining == 0) return Piece::Text; // deleted only once all of it is read
+      at += 65536;
+    }
+  }
+
+  /** The answer, all of it: an owner with a great deal of text puts down a
+   *  piece each time the last has been taken, and an empty one at the end. One
+   *  that stops half way has given nothing. */
+  void readClipboardReply(std::string* out) {
+    constexpr size_t kMost = 64u << 20;
+    Piece piece = readClipboardPiece(out);
+    if (piece == Piece::More) {
+      out->clear();
+      x11::xlib().XFlush(display_);
+      bool whole = false;
+      for (int waited = 0; waited < 200 && out->size() < kMost;) {
+        const size_t before = out->size();
+        piece = readClipboardPiece(out);
+        if (piece == Piece::None) {
+          usleep(1000);
+          ++waited;
+          continue;
+        }
+        whole = out->size() == before;
+        if (whole) break;
+        waited = 0;
+      }
+      if (!whole) out->clear();
+    }
+    while (!out->empty() && out->back() == '\0') out->pop_back(); // some count the terminator in
+    *out = pathio::wellFormedUtf8(*out);
+  }
+
+  /** The names have come, or the text, or word that there is none. */
+  void draggedArrived(bool any) {
+    if (dragList_ != DragList::Asked) return; // for a drag that has since left
+    dragList_ = DragList::Here;
+    dragFiles_.clear();
+
     const x11::XlibApi& x = x11::xlib();
     ::Atom type = 0;
     int format = 0;
     unsigned long count = 0, remaining = 0;
     unsigned char* data = nullptr;
-    // 65536 longs is a quarter of a megabyte of paths, which is more than any
-    // real drop and small enough to ask for in one go.
-    if (x.XGetWindowProperty(display_, window_, xdnd_.property, 0, 65536, 1 /*delete*/, 0 /*any*/,
-                             &type, &format, &count, &remaining, &data) != 0 ||
-        !data) {
-      sendFinished(false);
+    // 262144 longs is a megabyte, more than any real drop and small enough to
+    // ask for in one go. What is not of bytes is a source's word that it would
+    // rather send it in pieces.
+    if (any &&
+        x.XGetWindowProperty(display_, window_, xdnd_.property, 0, 262144, 1 /*delete*/, 0 /*any*/,
+                             &type, &format, &count, &remaining, &data) == 0 &&
+        data) {
+      if (format == 8 && dragHasUriList_) {
+        dragFiles_ = parseUriList((const char*) data, (size_t) count);
+      } else if (format == 8 && remaining == 0) {
+        while (count > 0 && data[count - 1] == 0) --count; // some count the terminator in
+        dragText_ = pathio::wellFormedUtf8(std::string((const char*) data, (size_t) count));
+      }
+      x.XFree(data);
+    }
+    // A list with no file of ours in it, a link for one, is taken as its text.
+    if (dragHasUriList_ && dragFiles_.empty() && dragTextType_) {
+      dragHasUriList_ = false;
+      askForDragged(dragAskedAt_);
       return;
     }
 
-    std::vector<std::string> files = parseUriList((const char*) data, (size_t) count);
-    x.XFree(data);
+    if (dropWaiting_) deliverDrop();
+    else answerHover();
+  }
 
+  void deliverDrop() {
+    const std::vector<std::string> files = std::move(dragFiles_);
+    const std::string text = std::move(dragText_);
+    const std::shared_ptr<TextDragDispatcher> drop = textDrop_;
     bool accepted = false;
-    if (!files.empty() && router_) {
-      router_->fileDragMove(files, dragPoint_);
-      accepted = router_->filesDropped(files, dragPoint_);
-      renderIfDirty();
-    } else if (router_) {
-      router_->fileDragExit();
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!files.empty() && session) {
+      const Point at = dragPoint_;
+      session->router.fileDragMove(files, at); // so a drop that never hovered is still entered
+      accepted = session->router.filesDropped(files, at);
+      if (!session->open) return;
+    } else if (!text.empty() && session && drop) {
+      accepted = drop->drop(text, dragPoint_);
+      if (!session->open) return;
     }
     sendFinished(accepted);
+    endDrag();
   }
 
   /** The source is BLOCKED until this arrives. A peer that dropped the reply
    *  leaves the file manager showing a drag that never finishes. */
   void sendFinished(bool accepted) {
-    if (!dragSource_) return;
-    const x11::XlibApi& x = x11::xlib();
+    if (!dragSource_ || !isOpen()) return;
     ::XEvent reply{};
     reply.type = ClientMessage;
     reply.xclient.display = display_;
@@ -1289,57 +1942,15 @@ private:
     reply.xclient.data.l[0] = (long) window_;
     reply.xclient.data.l[1] = accepted ? 1 : 0;
     reply.xclient.data.l[2] = accepted ? (long) xdnd_.actionCopy : 0;
-    x.XSendEvent(display_, dragSource_, 0, 0, &reply);
-    x.XFlush(display_);
-    dragSource_ = 0;
-    dragHasUriList_ = false;
+    const x11::ErrorTrap trap(display_);
+    x11::xlib().XSendEvent(display_, dragSource_, 0, 0, &reply);
   }
 
-  /**
-   * text/uri-list into paths.
-   *
-   * The format is RFC 2483: CRLF-separated URIs, and lines beginning with # are
-   * comments. Every desktop sends file:// URIs with percent-encoding, so a
-   * folder called "My Samples" arrives as My%20Samples and a peer that did not
-   * decode it would hand the plugin a path that does not exist.
-   */
+  /** The files in a drag: see uri_list.h. */
   static std::vector<std::string> parseUriList(const char* data, size_t length) {
-    std::vector<std::string> out;
-    size_t i = 0;
-    while (i < length) {
-      size_t end = i;
-      while (end < length && data[end] != '\r' && data[end] != '\n') ++end;
-      std::string line(data + i, end - i);
-      i = end;
-      while (i < length && (data[i] == '\r' || data[i] == '\n')) ++i;
-      if (line.empty() || line[0] == '#') continue;
-
-      if (line.compare(0, 7, "file://") == 0) {
-        line.erase(0, 7);
-        // Strip the hostname, which is empty for a local file but present as
-        // "localhost" from some sources: file://localhost/home/... is one path,
-        // not a host and a path.
-        if (line.compare(0, 9, "localhost") == 0) line.erase(0, 9);
-      } else if (line.compare(0, 5, "file:") == 0) {
-        line.erase(0, 5);
-      }
-
-      std::string decoded;
-      decoded.reserve(line.size());
-      for (size_t k = 0; k < line.size(); ++k) {
-        if (line[k] == '%' && k + 2 < line.size()) {
-          const int hi = hexDigit(line[k + 1]), lo = hexDigit(line[k + 2]);
-          if (hi >= 0 && lo >= 0) {
-            decoded.push_back((char) (hi * 16 + lo));
-            k += 2;
-            continue;
-          }
-        }
-        decoded.push_back(line[k]);
-      }
-      if (!decoded.empty()) out.push_back(std::move(decoded));
-    }
-    return out;
+    char host[256] = {};
+    if (gethostname(host, sizeof(host) - 1) != 0) host[0] = 0;
+    return detail::filePathsFromUriList(data, length, host);
   }
 
 public:
@@ -1354,13 +1965,6 @@ public:
   }
 
 private:
-  static int hexDigit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  }
-
   /**
    * Tell the server what the pointer should look like over this window.
    *
@@ -1379,6 +1983,7 @@ private:
 
     const x11::XlibApi& x = x11::xlib();
     if (!x.XCreateFontCursor || !x.XDefineCursor) return;
+    const x11::ErrorTrap trap(display_);
     // From the standard X cursor font, which every server has and which the
     // user's theme restyles. A plugin drawing its own would be the one thing on
     // the desktop that looked wrong.
@@ -1423,18 +2028,156 @@ private:
    * table written once behaves the same on both.
    */
   static uint32_t characterForKeysym(unsigned long keysym) {
+    // The keypad's digits and signs are keys of their own, in ASCII's order.
+    if ((keysym >= 0xffaa && keysym <= 0xffb9) || keysym == 0xffbd) keysym -= 0xff80;
     if (keysym < 0x20 || keysym > 0x7e) return 0;
     if (keysym >= 'A' && keysym <= 'Z') return (uint32_t) (keysym - 'A' + 'a');
     return (uint32_t) keysym;
+  }
+
+  /**
+   * The same, on a keyboard whose letters are not ours: Ctrl and the key that
+   * says C on an American keyboard is Copy in Russia and in Greece too.
+   *
+   * With an English layout beside that one, Xlib has answered from it already.
+   * Without, it is where the key is. Those numbers are the kernel's plus eight, on
+   * every server with a keyboard of its own.
+   */
+  static uint32_t characterForShortcut(unsigned keycode, unsigned long keysym) {
+    if (const uint32_t own = characterForKeysym(keysym)) return own;
+    if (keysym < 0x100 || (keysym >= 0xfd00 && keysym <= 0xffff)) return 0; // Latin, or no letter at all
+    static const struct { unsigned first; const char* keys; } rows[] = {
+        {24, "qwertyuiop"}, {38, "asdfghjkl"}, {52, "zxcvbnm"}};
+    for (const auto& row : rows)
+      if (keycode >= row.first && keycode < row.first + std::strlen(row.keys))
+        return (uint32_t) (unsigned char) row.keys[keycode - row.first];
+    return 0;
   }
   static bool shiftHeld(unsigned state) { return (state & ShiftMask) != 0; }
   static bool ctrlHeld(unsigned state) { return (state & ControlMask) != 0; }
   static bool altHeld(unsigned state) { return (state & Mod1Mask) != 0; }
 
+  /**
+   * Have the mouse, for a menu.
+   *
+   * An ACTIVE grab, so a press outside the window still arrives here. That is
+   * the whole mechanism: without it the click goes to whatever is behind, the
+   * menu stays open, and two things respond to one gesture. A tooltip has none:
+   * it would stop the user reaching the very control it is describing.
+   *
+   * owner_events false: report every event to this window in ITS coordinates,
+   * which for a click outside are negative or past the edge -- exactly what
+   * tells the menu it was dismissed.
+   *
+   * Asked for until it is given. A button that is down is a grab of its own, by
+   * the window under it, and there is only ever one: a menu that opens on a
+   * right click is refused this until the button comes up.
+   */
+  void takeMouse() {
+    if (!isPopup_ || !grabsMouse_ || hasMouse_ || !isOpen()) return;
+    const x11::ErrorTrap trap(display_);
+    hasMouse_ = x11::xlib().XGrabPointer(
+                    display_, window_, 0, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                    GrabModeAsync, GrabModeAsync, 0, 0, CurrentTime) == GrabSuccess;
+  }
+
+  /** Read whatever has arrived. False when there is no window to go on with:
+   *  there was none, or one of them closed it. */
+  bool readEvents(const std::shared_ptr<WindowSession>& session) {
+    // Read even when the window is gone, by the host's hand: an unread socket
+    // stays ready, and a host watching one would call back as fast as it could.
+    if (!display_ || !session) return false;
+    takeMouse();
+    if (dragOut_) {
+      dragOut_->tick();
+      if (dragOut_->isOver()) finishDragOut();
+      if (!session->open) return false;
+    }
+    const x11::XlibApi& x = x11::xlib();
+    ::XEvent event;
+    while (x.XPending(display_) > 0) {
+      x.XNextEvent(display_, &event);
+      if (x11::overtaken(display_, event)) continue;
+      handleEvent(event);
+      if (!session->open) return false; // whatever it was closed the window
+    }
+    return isOpen();
+  }
+
+  void afterEvents(const std::shared_ptr<WindowSession>& session) {
+    // X11 has no display link: VBlankAttachments here run from a timer at the
+    // monitor's rate, checked on every pump (vblank.h says what that costs).
+    VBlankAttachment::pumpTimerFallback();
+    if (!session->open) return;
+    settled(this, session);
+    syncInputMethod();
+  }
+
+  static void settled(NativeWindowX11* self, const std::shared_ptr<WindowSession>& session) {
+    if (session->open) self->renderIfDirty();
+    if (session->open) self->syncKeyboardFocus();
+  }
+
+  /**
+   * Have the keyboard while a text field is typed into, and only then.
+   *
+   * A window inside a host's is not given it by a click: the desktop gives it to
+   * whole programs, and every key goes to the host. A click in a text field
+   * brought a caret and no letters. Taken for more than that it would be the
+   * host's shortcuts that stopped, so it goes back when the caret does.
+   */
+  void syncKeyboardFocus() {
+    if (!isOpen() || isPopup_ || !router_) return;
+    const TextInputTarget* target = focusedTextInputTarget(router_);
+    if (!target || target->isInputReadOnly()) {
+      giveKeyboardBack();
+      return;
+    }
+    if (tookKeyboard_) return;
+    const x11::XlibApi& x = x11::xlib();
+    ::Window had = 0;
+    int revert = 0;
+    const x11::ErrorTrap trap(display_); // not on screen yet is an error here
+    x.XGetInputFocus(display_, &had, &revert);
+    if (had == window_) return; // a window of our own, which the desktop gave it to
+    keyboardFrom_ = had;
+    tookKeyboard_ = true;
+    x.XSetInputFocus(display_, window_, RevertToParent, CurrentTime);
+  }
+
+  void giveKeyboardBack() {
+    if (!tookKeyboard_) return;
+    tookKeyboard_ = false;
+    const ::Window to = keyboardFrom_;
+    keyboardFrom_ = 0;
+    if (!isOpen()) return;
+    const x11::XlibApi& x = x11::xlib();
+    const x11::ErrorTrap trap(display_);
+    ::Window has = 0;
+    int revert = 0;
+    x.XGetInputFocus(display_, &has, &revert);
+    if (has == window_) x.XSetInputFocus(display_, to ? to : PointerRoot, RevertToParent, CurrentTime);
+  }
+
+  /** A press beside a menu that has the mouse, which either button closes. */
+  bool outsideMenu(const ::XButtonEvent& press) const {
+    if (!isPopup_ || !grabsMouse_) return false;
+    const Rect bounds = content_ ? content_->bounds() : Rect();
+    return !bounds.contains(pointOf(press.x, press.y));
+  }
+
   void handleEvent(const ::XEvent& event) {
     // The input method sees EVERY event first -- its own protocol messages
     // arrive on this connection too -- and an event it filters is its own.
     if (ic_ && filterForInputMethod(event)) return;
+    // Held until this event is dealt with: see WindowSession.
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    MouseRouter& router = session->router;
+    if (dragOut_ && dragOut_->handle(event)) {
+      if (dragOut_->isOver()) finishDragOut();
+      return;
+    }
     switch (event.type) {
       case Expose:
         // Only on the LAST of a burst: the server sends one per exposed
@@ -1444,72 +2187,97 @@ private:
           blit(backing_.bitmap().bounds());
         return;
 
+      case DestroyNotify:
+        // The drag's source, which is watched for this: nobody is left to say
+        // that it left.
+        if (dragSource_ && event.xdestroywindow.window == dragSource_) endDrag();
+        // Ours goes when the host destroys the window it is in before telling
+        // us to close. From here isOpen() is false and everything that draws or
+        // resizes does nothing; close() tidies up the rest.
+        else if (event.xdestroywindow.window == window_) {
+          window_ = 0;
+          forgetDrag();
+        }
+        return;
+
       case ConfigureNotify:
+        // Ours only. Watching a drag's source brings its size here too.
+        if (event.xconfigure.window != window_) return;
         resized(event.xconfigure.width, event.xconfigure.height);
         return;
 
       case ButtonPress: {
+        pointerOnDesktop_ = Point((float) event.xbutton.x_root, (float) event.xbutton.y_root);
         const ::XButtonEvent& b = event.xbutton;
         if (b.button == Button4 || b.button == Button5) {
           // X delivers a wheel as a button press. Button4 is up.
-          router_->mouseWheel(pointOf(b.x, b.y), b.button == Button4 ? 1.0f : -1.0f,
+          router.mouseWheel(pointOf(b.x, b.y), b.button == Button4 ? 1.0f : -1.0f,
                               shiftHeld(b.state), ctrlHeld(b.state), altHeld(b.state));
-          renderIfDirty();
+          settled(this, session);
           return;
         }
         if (b.button == Button3) {
           // The right button. No grab and no drag state -- see
           // Component::contextMenu for why it is a separate path.
-          router_->mouseDown(pointOf(b.x, b.y), 1, shiftHeld(b.state), ctrlHeld(b.state),
+          if (outsideMenu(b)) {
+            if (const std::function<void()> dismissed = onDismissedOutside) dismissed();
+            return;
+          }
+          router.mouseDown(pointOf(b.x, b.y), 1, shiftHeld(b.state), ctrlHeld(b.state),
                              altHeld(b.state), /*rightButton=*/true);
-          renderIfDirty();
+          settled(this, session);
           return;
         }
         if (b.button != Button1) return;
         // With the grab held, a press ANYWHERE arrives here in this window's
         // coordinates -- outside means negative or past the edge.
-        if (isPopup_ && grabsMouse_) {
-          const Rect bounds = content_ ? content_->bounds() : Rect();
-          if (!bounds.contains(pointOf(b.x, b.y))) {
-            if (onDismissedOutside) onDismissedOutside();
-            return;
-          }
+        if (outsideMenu(b)) {
+          if (const std::function<void()> dismissed = onDismissedOutside) dismissed();
+          return;
         }
         // X has no double-click: the server reports two presses and every
         // toolkit decides for itself. 400 ms and 4 pixels are what GTK and Qt
         // both use, and a knob that would not reset to its default on a double
         // click is a control users quietly stop trusting.
-        const bool isDouble = lastClickTime_ != 0 && b.time > lastClickTime_ &&
-                              (b.time - lastClickTime_) <= 400 &&
-                              std::abs(b.x - lastClickX_) <= 4 && std::abs(b.y - lastClickY_) <= 4;
+        // Counted on past two: a third is a whole line.
+        const bool isAgain = lastClickTime_ != 0 && b.time > lastClickTime_ &&
+                             (b.time - lastClickTime_) <= 400 &&
+                             std::abs(b.x - lastClickX_) <= 4 && std::abs(b.y - lastClickY_) <= 4;
+        clicks_ = isAgain ? clicks_ + 1 : 1;
         lastClickTime_ = b.time;
         lastClickX_ = b.x;
         lastClickY_ = b.y;
+        dragOutTime_ = b.time;
+        const detail::ScopedX11Mouse handling({this, &NativeWindowX11::dragOutOf});
         // No explicit grab. X gives the pressed window an implicit passive
         // grab until the button is released, so a drag that leaves the window
         // still arrives -- which is exactly what SetCapture buys on Windows.
-        router_->mouseDown(pointOf(b.x, b.y), isDouble ? 2 : 1, shiftHeld(b.state),
+        router.mouseDown(pointOf(b.x, b.y), clicks_, shiftHeld(b.state),
                            ctrlHeld(b.state), altHeld(b.state));
-        renderIfDirty();
+        settled(this, session);
         return;
       }
 
       case ButtonRelease: {
         const ::XButtonEvent& b = event.xbutton;
         if (b.button != Button1) return;
-        router_->mouseUp(pointOf(b.x, b.y), shiftHeld(b.state), ctrlHeld(b.state),
+        router.mouseUp(pointOf(b.x, b.y), shiftHeld(b.state), ctrlHeld(b.state),
                          altHeld(b.state));
-        renderIfDirty();
+        settled(this, session);
         return;
       }
 
       case MotionNotify: {
         const ::XMotionEvent& m = event.xmotion;
+        pointerOnDesktop_ = Point((float) m.x_root, (float) m.y_root);
         lastMouse_ = pointOf(m.x, m.y);
-        router_->mouseMove(pointOf(m.x, m.y), shiftHeld(m.state), ctrlHeld(m.state),
+        dragOutTime_ = m.time;
+        const detail::ScopedX11Mouse handling(
+            (m.state & Button1Mask) != 0 ? detail::X11Mouse{this, &NativeWindowX11::dragOutOf} : detail::X11Mouse());
+        router.mouseMove(pointOf(m.x, m.y), shiftHeld(m.state), ctrlHeld(m.state),
                            altHeld(m.state));
-        applyCursor();
-        renderIfDirty();
+        if (session->open) applyCursor();
+        settled(this, session);
         return;
       }
 
@@ -1542,6 +2310,11 @@ private:
         key.shiftDown = shiftHeld(copy.state);
         key.ctrlDown = ctrlHeld(copy.state);
         key.altDown = altHeld(copy.state);
+        if (dragOut_ && dragOut_->isCarried() && key.keyCode == KeyPress::Escape) {
+          dragOut_->cancel();
+          finishDragOut();
+          return;
+        }
         // Only when it is NOT a named key. Return produces "\r" and Backspace
         // produces "\b" here, and letting those through as characters would
         // type a control code into a field that already handled the key.
@@ -1557,7 +2330,7 @@ private:
             // The KEYSYM is the right source here. Ctrl does not change it, so
             // it still names the key the user pressed with their layout
             // applied, which taking the raw keycode would throw away.
-            key.character = characterForKeysym(keysym);
+            key.character = characterForShortcut(copy.keycode, keysym);
           } else if (n > 0) {
             // No modifier: the TEXT is the only correct source. It has seen
             // dead keys, compose sequences and the input method, none of which
@@ -1566,8 +2339,11 @@ private:
           }
         }
         if (key.keyCode != KeyPress::None || key.character != 0) {
-          router_->keyPressed(key);
-          renderIfDirty();
+          const ::XKeyEvent* outer = x11::currentKeyEvent();
+          x11::currentKeyEvent() = &event.xkey;
+          router.keyPressed(key);
+          x11::currentKeyEvent() = outer;
+          settled(this, session);
         }
         return;
       }
@@ -1602,7 +2378,12 @@ private:
         reply.xselection.time = request.time;
         reply.xselection.property = 0; // refused, unless the branches below say otherwise
 
-        if (request.target == xdnd_.targets) {
+        const x11::ErrorTrap trap(display_); // whoever asked may have quit since
+
+        // The clipboard's, that is: a drag's is served by the drag, and is
+        // refused once there is none.
+        if (request.selection != xdnd_.clipboard) {
+        } else if (request.target == xdnd_.targets) {
           // "What formats do you have?" -- answered with a list of atoms.
           const ::Atom offered[2] = {xdnd_.targets, xdnd_.utf8String};
           x.XChangeProperty(display_, request.requestor, request.property, 4 /*XA_ATOM*/, 32,
@@ -1616,30 +2397,23 @@ private:
           reply.xselection.property = request.property;
         }
         x.XSendEvent(display_, request.requestor, 0, 0, &reply);
-        x.XFlush(display_);
         return;
       }
 
       case SelectionNotify:
-        // Both the drop and the paste arrive here, and they are told apart by
-        // which PROPERTY the reply names. Handling either as the other reads a
-        // file list as clipboard text or the reverse.
-        if (event.xselection.property == xdnd_.clipboardProperty) {
-          readClipboardReply();
-          return;
-        }
-        // The file list we asked for has arrived. XDND transfers the data
-        // through a SELECTION, not in the message -- a path list can be longer
-        // than a client message's twenty bytes.
-        readDroppedFiles();
+        // The names in a drag, told by which SELECTION the reply is about. Not
+        // by the property, which is empty when the answer is no. One about the
+        // clipboard is an answer nobody waited for any longer.
+        if (event.xselection.selection == xdnd_.selection)
+          draggedArrived(event.xselection.property != 0);
         return;
 
       case LeaveNotify:
         // Not while a button is down: X sends a Leave when the implicit grab
         // starts, and taking it at face value ends the hover on every press.
         if ((event.xcrossing.state & Button1Mask) == 0) {
-          router_->mouseExitWindow();
-          renderIfDirty();
+          router.mouseExitWindow();
+          settled(this, session);
         }
         return;
 
@@ -1883,6 +2657,7 @@ private:
     if (!ic_ || !(imStyle_ & (XIMPreeditCallbacks | XIMPreeditPosition))) return;
     ::XPoint p{0, 0};
     if (!caretSpot(&p) || (spotSent_ && p.x == spot_.x && p.y == spot_.y)) return;
+    const x11::ErrorTrap trap(display_);
     spot_ = p;
     const x11::XlibApi& x = x11::xlib();
     ::XVaNestedList preedit = x.XVaCreateNestedList(0, XNSpotLocation, &spot_, (void*) nullptr);
@@ -1907,6 +2682,7 @@ private:
     preeditActive_ = false;
     preeditFeedback_.clear();
     if (!ic_ || !x.Xutf8ResetIC) return;
+    const x11::ErrorTrap trap(display_);
     resettingIc_ = true;
     if (char* left = x.Xutf8ResetIC(ic_)) x.XFree(left);
     resettingIc_ = false;
@@ -1920,6 +2696,7 @@ private:
    */
   void syncInputMethod() {
     if (!isOpen() || !router_) return;
+    const x11::ErrorTrap trap(display_);
     TextInputTarget* target = focusedTextInputTarget(router_);
     const bool typing = target && !target->isInputReadOnly();
     if (typing && !ic_ && !im_ && !imTried_) openInputMethod();
@@ -1991,15 +2768,19 @@ private:
     TextInputTarget* target = focusedTextInputTarget(router_);
     const bool composing = target && target->composition().isActive();
     if (chars.size() == 1 && !composing) return false;
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return false;
     if (target) {
       TextInputSession::insertText(*target, text, TextRange16{});
     } else {
       for (uint32_t c : chars) {
         KeyPress key;
         key.character = c;
-        router_->keyPressed(key);
+        session->router.keyPressed(key);
+        if (!session->open) return true;
       }
     }
+    if (!session->open) return true;
     preeditActive_ = false;
     preeditFeedback_.clear();
     renderIfDirty();
@@ -2186,7 +2967,8 @@ private:
   int depth_ = 0;
 
   Component* content_ = nullptr;
-  MouseRouter* router_ = nullptr;
+  std::shared_ptr<WindowSession> session_;
+  MouseRouter* router_ = nullptr; // the session's, while there is one
   Backing backing_;
   /** What the caller asked for, kept so a scale change can re-derive the device
    *  size without drifting by a rounding each time. */
@@ -2199,16 +2981,29 @@ private:
   MouseCursor currentCursor_ = MouseCursor::Default;
   std::string clipboardText_;   // what we serve, while we own the selection
   float popupScale_ = 0.0f;     // the opening editor's, for a popup; 0 = the desktop's
-  std::string clipboardResult_; // what a paste got back
-  bool clipboardPending_ = false;
+  bool tookKeyboard_ = false;   // from whoever had it, while a field is typed into
+  ::Window keyboardFrom_ = 0;
+  bool hasMouse_ = false;       // the grab, once it has been given
   Point lastMouse_;
   XdndAtoms xdnd_;
   ::Window dragSource_ = 0;
-  ::Time dropTime_ = 0;
   Point dragPoint_;
   bool dragHasUriList_ = false;
+  /** The names being dragged, fetched once per drag. */
+  enum class DragList { NotAsked, Asked, Here };
+  DragList dragList_ = DragList::NotAsked;
+  std::vector<std::string> dragFiles_;
+  ::Atom dragTextType_ = 0; // the best of what it has as text
+  std::string dragText_;
+  ::Time dragAskedAt_ = 0;
+  std::shared_ptr<TextDragDispatcher> textDrop_; // held while it delivers
+  bool dropWaiting_ = false; // let go before the names came
+  std::unique_ptr<X11DragSource> dragOut_; // one that began here
+  std::function<void(bool)> dragOutFinished_;
+  ::Time dragOutTime_ = 0; // of the press or move it would go on from
   ::Time lastClickTime_ = 0;
   int lastClickX_ = 0, lastClickY_ = 0;
+  int clicks_ = 0; // in a row
 
   // The input method. See the header comment and syncInputMethod().
   long baseEventMask_ = 0;
@@ -2217,6 +3012,7 @@ private:
   ::XIMStyle imStyle_ = 0;
   bool imTried_ = false;      // opened, or failed and said why
   bool imWaiting_ = false;    // an instantiate callback is registered
+  Point pointerOnDesktop_;
   bool xFocused_ = false;     // the window has the keyboard
   bool icFocused_ = false;    // XSetICFocus is in force
   bool preeditActive_ = false;

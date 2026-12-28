@@ -49,6 +49,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/stat.h>
+#include <sys/wait.h>
+#endif
+
 #include "temp_path.h"
 
 // ── Allocations on the audio thread ──────────────────────────────────────────
@@ -563,6 +568,177 @@ void testStore(const std::string& root) {
   }
 }
 
+/**
+ * Two instances of one plugin, and a folder both write in: the second one's
+ * list is always a little old. And what a manager takes for "the preset you
+ * are on" when that came from somewhere else, because Save writes over it.
+ */
+void testTwoInstances(const std::string& root) {
+  std::printf("two instances, one folder\n");
+  const std::string folder = joinPath(root, "shared");
+  std::string why, path;
+  UserPresetStore one, two;
+  for (UserPresetStore* s : {&one, &two}) {
+    s->setFolder(folder);
+    s->setPluginId("com.test.shared");
+    s->rescan();
+  }
+  using IfExists = UserPresetStore::IfExists;
+  check(one.save("Bass", fakeState(1), IfExists::Fail, nullptr, &why), "the first saves \"Bass\"");
+  why.clear();
+  const bool taken = !two.save("Bass", fakeState(2), IfExists::Fail, nullptr, &why);
+  check(taken && why.find("already exists") != std::string::npos,
+        "the second, which had not seen it, is told the name is taken: \"" + why + "\"");
+  one.rescan();
+  check(one.entries().size() == 1, "and there is one \"Bass\", not two");
+  check(two.save("Lead", fakeState(3), IfExists::Fail, nullptr, &why), "the second saves \"Lead\"");
+  why.clear();
+  check(!one.rename(one.indexOfName("Bass"), "Lead", nullptr, &why) && why.find("already exists") != std::string::npos,
+        "renaming \"Bass\" to it in the first is refused: \"" + why + "\"");
+  check(two.save("Bass copy", fakeState(4), IfExists::Fail, nullptr, &why) &&
+            one.duplicate(one.indexOfName("Bass"), &path, &why) && one.indexOfName("Bass copy (2)") >= 0,
+        "and a duplicate made there is named apart from one the second made");
+  // The place in a list is of the list it was read from.
+  const int lead = one.indexOfName("Lead");
+  check(two.save("Aaa", fakeState(5), IfExists::Fail, nullptr, &why) && one.rename(lead, "Zzz", &path, &why) &&
+            one.indexOfName("Zzz") >= 0 && one.indexOfName("Aaa") >= 0 && one.indexOfName("Lead") < 0,
+        "a rename lands on the preset it was asked for when the list has moved under it");
+  why.clear();
+  const int zzz = one.indexOfName("Zzz");
+  pathio::remove(joinPath(folder, "Zzz.sonorepreset").c_str());
+  check(!one.rename(zzz, "Yyy", nullptr, &why) && why.find("no longer") != std::string::npos,
+        "and one that has gone is said to have gone: \"" + why + "\"");
+
+  // One with no name of its own is copied under the name the list gives it.
+  PresetMetadata nameless;
+  nameless.pluginId = "com.test.shared";
+  writePresetFile(joinPath(folder, "Quiet.sonorepreset"), nameless, fakeState(6));
+  one.rescan();
+  check(one.duplicate(one.indexOfName("Quiet"), nullptr, &why) && one.indexOfName("Quiet copy") >= 0,
+        "a duplicate of a preset with no name of its own is \"Quiet copy\"");
+
+  // As many tags as a preset may have, each as long as one may be.
+  PresetMetadata tagged = nameless;
+  tagged.name = "Tagged";
+  for (size_t i = 0; i < dp::kMaxTags; ++i)
+    tagged.tags.push_back(std::to_string(100 + i) + std::string(dp::kMaxShortTextBytes - 3, 't'));
+  PresetFileContents back;
+  const std::vector<uint8_t> bytes = encodePresetFile(tagged, fakeState(7));
+  check(decodePresetFile(bytes.data(), bytes.size(), &back, &why) && back.metadata.tags == tagged.tags,
+        "a preset with every tag it may have reads back");
+
+  // More state than the reader takes.
+  {
+    const std::string big = joinPath(folder, "Big.sonorepreset");
+    PresetMetadata m = nameless;
+    m.name = "Big";
+    check(writePresetFile(big, m, fakeState(8)), "a preset saves");
+    why.clear();
+    const std::vector<uint8_t> tooMuch((size_t) dp::kMaxFileBytes, 0);
+    const bool refused = !writePresetFile(big, m, tooMuch, &why);
+    check(refused && !why.empty() && readPresetFile(big, &back) && back.state == fakeState(8),
+          "a state no preset can hold is refused, and the one there still loads: \"" + why + "\"");
+    why.clear();
+    const bool notOne = !writePresetFile(big, m, std::vector<uint8_t>(200, 7), &why);
+    check(notOne && !why.empty() && readPresetFile(big, &back) && back.state == fakeState(8),
+          "so are bytes that are no plugin's state, which saved and were then never listed: \"" + why + "\"");
+    pathio::remove(big.c_str());
+  }
+
+  // The preset you are on.
+  std::vector<uint8_t> sound = fakeState(20);
+  PresetManager manager;
+  PresetManager::Identity identity;
+  identity.pluginId = "com.test.shared";
+  identity.pluginName = "Shared";
+  identity.userFolder = folder;
+  manager.configure(identity);
+  PresetManager::Hooks hooks;
+  hooks.saveState = [&](std::vector<uint8_t>& out) { out = sound; return true; };
+  hooks.loadState = [&](const std::vector<uint8_t>& s, PresetManager::LoadScope, std::string*) { sound = s; return true; };
+  manager.setHooks(std::move(hooks));
+  const std::string elsewhere = joinPath(root, "downloads");
+  ensureDirectory(elsewhere);
+  PresetMetadata theirs = nameless;
+  theirs.name = "Bass";
+  const std::string download = joinPath(elsewhere, "Bass.sonorepreset");
+  writePresetFile(download, theirs, fakeState(21));
+  check(manager.loadFile(download, false, &why) && sound == fakeState(21) && manager.currentName() == "Bass",
+        "somebody else's \"Bass\" loads from another folder");
+  check(!manager.currentIsUser() && manager.currentIndex() < 0, "it is not the user's own \"Bass\"");
+  const bool saved = manager.saveCurrent(&why);
+  check(!saved && readPresetFile(joinPath(folder, "Bass.sonorepreset"), &back) && back.state == fakeState(1),
+        "so Save does not write over that one");
+  check(!manager.rename(manager.currentIndex(), "Mine", &why) &&
+            !manager.remove(manager.currentIndex(), UserPresetStore::Removal::Permanently, &why) &&
+            fileExists(joinPath(folder, "Bass.sonorepreset")),
+        "nor does Rename or Delete reach it");
+  // The same preset by another spelling of the same place.
+  const std::string roundabout = joinPath(joinPath(joinPath(folder, ".."), "shared"), "Bass.sonorepreset");
+  check(manager.loadFile(roundabout, false, &why) && manager.currentIsUser(),
+        "the user's own, by another spelling of its folder, is still theirs");
+
+  // An export says what the preset says.
+  PresetMetadata details;
+  details.author = "Ana";
+  details.comment = "Soft\nand low";
+  details.category = "Bass";
+  details.tags = {"warm", "sub"};
+  const std::string out = joinPath(elsewhere, "sent.sonorepreset");
+  check(manager.saveAs("Detailed", IfExists::Fail, &why, &details) && manager.exportCurrent(out, &why) &&
+            readPresetFile(out, &back, &why) && back.metadata.name == "Detailed" && back.metadata.author == "Ana" &&
+            back.metadata.comment == details.comment && back.metadata.category == "Bass" &&
+            back.metadata.tags == details.tags,
+        "an exported preset keeps its author, comment, category and tags");
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+  // A Trash with somebody's file in it and no note beside it.
+  {
+    const std::string before = pathio::environment("XDG_DATA_HOME");
+    const std::string data = joinPath(root, "data home");
+    setEnv("XDG_DATA_HOME", data);
+    const std::string bin = joinPath(joinPath(data, "Trash"), "files");
+    ensureDirectory(bin);
+    writeBytes(joinPath(bin, "Bass.sonorepreset"), {'o', 'l', 'd'});
+    std::vector<uint8_t> kept;
+    const bool moved = moveFileToTrash(joinPath(folder, "Bass.sonorepreset"), &why);
+    dp::readWholeFile(joinPath(bin, "Bass.sonorepreset"), kept, 1000, nullptr);
+    check(moved && kept == std::vector<uint8_t>({'o', 'l', 'd'}) &&
+              fileExists(joinPath(bin, "Bass.sonorepreset.2")) &&
+              fileExists(joinPath(joinPath(joinPath(data, "Trash"), "info"), "Bass.sonorepreset.2.trashinfo")) &&
+              !fileExists(joinPath(joinPath(joinPath(data, "Trash"), "info"), "Bass.sonorepreset.trashinfo")),
+          "a file already in the Trash is not written over");
+    if (before.empty()) unsetenv("XDG_DATA_HOME");
+    else setEnv("XDG_DATA_HOME", before);
+  }
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+  // "Show the folder", with a file manager that stays: this xdg-open is ours.
+  // A thread of the plugin's waited for it, in code the host could unload.
+  {
+    const std::string path = pathio::environment("PATH");
+    const std::string bin = joinPath(root, "bin"), shown = joinPath(root, "shown.txt");
+    ensureDirectory(bin);
+    setEnv("PATH", bin);
+    check(!showFolderInFileManager(folder), "with no xdg-open, showing a folder says it could not");
+    const std::string script = "#!/bin/sh\nPATH='" + path + "'\nsleep 1\nprintf %s \"$1\" > '" + shown + ".part' && mv '" +
+                               shown + ".part' '" + shown + "'\n";
+    writeBytes(joinPath(bin, "xdg-open"), std::vector<uint8_t>(script.begin(), script.end()));
+    ::chmod(joinPath(bin, "xdg-open").c_str(), 0755);
+    const bool asked = showFolderInFileManager(folder);
+    int status = 0;
+    const pid_t child = ::waitpid(-1, &status, WNOHANG);
+    check(asked && !fileExists(shown) && child < 0,
+          "showing a folder does not wait for the file manager, and leaves no child of the host's behind");
+    for (int i = 0; i < 500 && !fileExists(shown); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::vector<uint8_t> got;
+    dp::readWholeFile(shown, got, 4096, nullptr);
+    check(std::string(got.begin(), got.end()) == folder, "...which is given the folder");
+    setEnv("PATH", path);
+  }
+#endif
+}
+
 // ── A host, for the plugin ───────────────────────────────────────────────────
 
 struct HostLog {
@@ -654,6 +830,169 @@ struct Plugin {
   float param(int i) const { return inst->params[i]; }
   void setParam(int i, float v) const { inst->params[i] = clampToRange(kDesc.params[i], v); }
 };
+
+/** A preset the HOST keeps, by clap.state-context: the header has three ways to
+ *  load one, and they are to do the same. */
+void testStateContext() {
+  std::printf("a preset the host keeps\n");
+  Plugin from, to;
+  if (!from.inst || !to.inst) return;
+  const auto* context = static_cast<const clap_plugin_state_context_t*>(
+      from.plugin->get_extension(from.plugin, CLAP_EXT_STATE_CONTEXT));
+  check(context != nullptr, "the plugin has clap.state-context");
+  if (!context) return;
+  const auto saveFor = [&](uint32_t what) {
+    std::vector<uint8_t> out;
+    clap_ostream_t os{&out, writeCb};
+    context->save(from.plugin, &os, what);
+    return out;
+  };
+  const auto loadFor = [&](const std::vector<uint8_t>& bytes, uint32_t what) {
+    Reader r{&bytes, 0};
+    clap_istream_t is{&r, readCb};
+    return context->load(to.plugin, &is, what);
+  };
+  const auto fresh = [&](bool bypassed) {
+    to.setParam(showcase::kDrive, 3.0f);
+    to.inst->dsp.setExpression("x");
+    to.inst->bypass.engaged = bypassed;
+    to.inst->guiWidth = 900;
+    to.inst->guiHeight = 600;
+  };
+  from.setParam(showcase::kDrive, 27.0f);
+  from.inst->dsp.setExpression("abs(tanh(x))");
+  from.inst->guiWidth = 1000;
+  from.inst->guiHeight = 700;
+  const std::vector<uint8_t> session = from.save();
+  for (const bool bypassed : {false, true}) {
+    from.inst->bypass.engaged = !bypassed;
+    const std::vector<uint8_t> whole = from.save(), preset = saveFor(CLAP_STATE_CONTEXT_FOR_PRESET);
+    bool ok[3] = {};
+    for (int way = 0; way < 3; ++way) {
+      fresh(bypassed);
+      const bool loaded = way == 0   ? loadFor(whole, CLAP_STATE_CONTEXT_FOR_PRESET)
+                          : way == 1 ? to.load(preset)
+                                     : loadFor(preset, CLAP_STATE_CONTEXT_FOR_PRESET);
+      ok[way] = loaded && std::fabs(to.param(showcase::kDrive) - 27.0f) < 1e-4f &&
+                to.inst->dsp.expression == "abs(tanh(x))" && to.inst->bypass.engaged == bypassed &&
+                to.inst->guiWidth == 900 && to.inst->guiHeight == 600;
+    }
+    const std::string on = bypassed ? "a bypassed track" : "a track";
+    check(ok[0], on + ": a session's state loaded as a preset brings the sound, and no bypass or window");
+    check(ok[1], on + ": one saved as a preset does when it is loaded as any state is");
+    check(ok[2], on + ": and when it is loaded as a preset");
+  }
+  from.inst->bypass.engaged = true;
+  for (const uint32_t what : {(uint32_t) CLAP_STATE_CONTEXT_FOR_DUPLICATE, (uint32_t) CLAP_STATE_CONTEXT_FOR_PROJECT}) {
+    fresh(false);
+    check(saveFor(what) == from.save() && loadFor(saveFor(what), what) && to.inst->bypass.engaged &&
+              to.inst->guiWidth == 1000 && to.inst->guiHeight == 700,
+          what == CLAP_STATE_CONTEXT_FOR_PROJECT ? "a project's is the whole of it" : "a duplicate is the whole of it");
+  }
+  from.inst->bypass.engaged = false;
+  check(from.save() == session, "and an ordinary save is what it was");
+}
+
+/** The state stream of a VST3 host that says what it is reading. */
+struct ToldStream {
+  Steinberg_IBStreamVtbl* lpVtbl = nullptr;
+  struct About {
+    Steinberg_Vst_IStreamAttributesVtbl* lpVtbl = nullptr;
+    ToldStream* of = nullptr;
+  } about;
+  struct List {
+    Steinberg_Vst_IAttributeListVtbl* lpVtbl = nullptr;
+    ToldStream* of = nullptr;
+  } list;
+  std::vector<uint8_t> bytes;
+  size_t pos = 0;
+  std::string path, kind;
+  bool tells = true;
+
+  ToldStream() {
+    static Steinberg_IBStreamVtbl stream{};
+    stream.queryInterface = [](void* p, const Steinberg_TUID iid, void** o) -> Steinberg_tresult {
+      auto* s = static_cast<ToldStream*>(p);
+      const bool asked = s->tells && std::memcmp(iid, Steinberg_Vst_IStreamAttributes_iid, sizeof(Steinberg_TUID)) == 0;
+      *o = asked ? &s->about : nullptr;
+      return asked ? Steinberg_kResultOk : Steinberg_kNoInterface;
+    };
+    stream.read = [](void* p, void* to, Steinberg_int32 n, Steinberg_int32* got) -> Steinberg_tresult {
+      auto* s = static_cast<ToldStream*>(p);
+      const size_t take = (std::min)((size_t) n, s->bytes.size() - s->pos);
+      if (take) std::memcpy(to, s->bytes.data() + s->pos, take);
+      s->pos += take;
+      *got = (Steinberg_int32) take;
+      return Steinberg_kResultOk;
+    };
+    static Steinberg_Vst_IStreamAttributesVtbl attributes{};
+    attributes.release = [](void*) -> Steinberg_uint32 { return 1; };
+    attributes.getAttributes = [](void* p) -> Steinberg_Vst_IAttributeList* {
+      return (Steinberg_Vst_IAttributeList*) &static_cast<About*>(p)->of->list;
+    };
+    static Steinberg_Vst_IAttributeListVtbl values{};
+    values.getString = [](void* p, Steinberg_Vst_IAttributeList_AttrID id, Steinberg_Vst_TChar* to,
+                          Steinberg_uint32 size) -> Steinberg_tresult {
+      const ToldStream* s = static_cast<List*>(p)->of;
+      const std::string& text = std::strcmp(id, "StateType") == 0 ? s->kind : s->path;
+      if (text.empty() || (text.size() + 1) * 2 > size) return Steinberg_kResultFalse;
+      for (size_t i = 0; i <= text.size(); ++i) to[i] = (Steinberg_Vst_TChar) text.c_str()[i];
+      return Steinberg_kResultOk;
+    };
+    lpVtbl = &stream;
+    about = {&attributes, this};
+    list = {&values, this};
+  }
+};
+
+/** A preset loaded by a VST3 host, which says which file it is from: a sound,
+ *  as in every other way to load one. A project is the whole of it. */
+void testVst3PresetStream() {
+  std::printf("a preset a VST3 host reads from its file\n");
+  Plugin from;
+  if (!from.inst) return;
+  from.setParam(showcase::kDrive, 27.0f);
+  from.inst->bypass.engaged = true;
+  from.inst->guiWidth = 1000;
+  const std::vector<uint8_t> state = from.save();
+  struct Case {
+    bool tells;
+    const char *path, *kind;
+    bool preset;
+    const char* what;
+  };
+  for (const Case& c : {Case{true, "/presets/Loud.vstpreset", "", true, "a preset's sound arrives, and neither its bypass nor its window's size"},
+                        Case{true, "/presets/Loud.vstpreset", "Default", true, "...and so does the user's default one"},
+                        Case{true, "/songs/One.cpr", "Project", false, "a project's state is the whole of it, whatever file it is in"},
+                        Case{true, "/tracks/Bass.trackpreset", "TrackPreset", false, "...and a track preset's"},
+                        Case{true, "/songs/One.song", "", false, "...also from a host that names the project's file and not what it is"},
+                        Case{true, "", "", false, "...and one from a host that names no file"},
+                        Case{false, "", "", false, "...or has nothing to say"}}) {
+    Steinberg_IPluginFactory* classes = GetPluginFactory();
+    void* object = nullptr;
+    classes->lpVtbl->createInstance(classes, (Steinberg_FIDString) vst3::componentUid(), (Steinberg_FIDString) Steinberg_Vst_IComponent_iid, &object);
+    auto* component = static_cast<Steinberg_Vst_IComponent*>(object);
+    if (!component) {
+      check(false, "a VST3 is made");
+      return;
+    }
+    component->lpVtbl->initialize(component, nullptr);
+    clapwrap::Instance& inst = vst3::ownerOfComponent(component)->shared;
+    inst.guiWidth = 900;
+    ToldStream stream;
+    stream.bytes = state;
+    stream.tells = c.tells;
+    stream.path = c.path;
+    stream.kind = c.kind;
+    const bool ok = component->lpVtbl->setState(component, (Steinberg_IBStream*) &stream) == Steinberg_kResultOk;
+    check(ok && std::fabs(inst.params[showcase::kDrive] - 27.0f) < 1e-4f && inst.bypass.engaged == !c.preset &&
+              inst.guiWidth == (c.preset ? 900u : 1000u),
+          c.what);
+    component->lpVtbl->terminate(component);
+    component->lpVtbl->release(component);
+    classes->lpVtbl->release(classes);
+  }
+}
 
 std::string describeIndex(const PresetManager& m) {
   const int i = m.currentIndex();
@@ -804,6 +1143,43 @@ void testPlugin(const std::string& root) {
     check(q.load(clean) && q.presets().currentName() == "My Sound" && !q.presets().isDirty() &&
               q.presets().currentIsUser(),
           "a session saved on \"My Sound\" reopens on \"My Sound\", unmodified");
+    // And the host's browser hears of it, which cannot read that in a state.
+    {
+      const auto told = [&](const std::vector<uint8_t>& session) {
+        g_host.loadedKind = 99;
+        g_host.loadedLocation.clear();
+        const int before = g_host.loaded;
+        Plugin other;
+        return other.load(session) ? g_host.loaded - before : -1;
+      };
+      const std::string at = joinPath(m.store().folder(), "My Sound.sonorepreset");
+      check(told(clean) == 1 && g_host.loadedKind == CLAP_PRESET_DISCOVERY_LOCATION_FILE && g_host.loadedLocation == at,
+            "and the host is told which preset file that is");
+      // The same length, so that the state still parses: a file that is there,
+      // and not one of the user's presets.
+      const auto naming = [&](const std::string& instead) {
+        const std::string name = "My Sound.sonorepreset";
+        std::vector<uint8_t> session = clean;
+        for (auto from = session.begin(); instead.size() == name.size();) {
+          from = std::search(from, session.end(), name.begin(), name.end());
+          if (from == session.end()) break;
+          std::copy(instead.begin(), instead.end(), from);
+        }
+        return session;
+      };
+      const std::string way = "../Sound.sonorepreset";
+      const std::vector<uint8_t> outside = naming(way);
+      const std::string there = joinPath(m.store().folder(), way);
+      std::vector<uint8_t> bytes;
+      dp::readWholeFile(at, bytes, 1 << 20, nullptr);
+      writeBytes(there, bytes);
+      check(outside != clean && fileExists(there) && told(outside) == 0, "but not of a file outside the user's folder");
+      const std::vector<uint8_t> gone = naming("No Sound.sonorepreset");
+      check(gone != clean && told(gone) == 0, "nor of one that is not there");
+      m.load(1, &why);
+      const std::vector<uint8_t> factory = p.save();
+      check(told(factory) == 1 && g_host.loadedKind != 99, "a factory preset is told as well");
+    }
     check(q.load(modified) && q.presets().currentName() == "My Sound" && q.presets().isDirty(),
           "and one saved after a tweak reopens on it, modified");
     m.load(2, &why);
@@ -855,6 +1231,143 @@ void testPlugin(const std::string& root) {
     check(q.load(olderBuild(modified, onPreset)) && q.presets().currentName() == "My Sound" &&
               q.presets().isDirty(),
           "and one tweaked in that build still reopens modified");
+
+    // The DSP need not say afterwards what the session said. An update may
+    // save one more key or one fewer, and a file may be found in another
+    // folder, or nowhere. None of that is the user's change either.
+    const auto withBag = [&](const std::vector<uint8_t>& b, const StateBag& bag, bool onIt) {
+      const Layout l = layoutOf(b);
+      std::vector<uint8_t> out(b.begin(), b.begin() + (long) l.bagAt), plain;
+      uint64_t h = 1469598103934665603ull;
+      auto mix = [&h](const uint8_t* bytes, size_t n) {
+        for (size_t i = 0; i < n; ++i) h = (h ^ bytes[i]) * 1099511628211ull;
+      };
+      bag.serialise(plain, false);
+      mix(b.data() + 12, 4 * (size_t) l.count);
+      mix(plain.data(), plain.size());
+      if (!onIt) ++h;
+      std::memcpy(out.data() + l.baselineAt, &h, 8);
+      bag.serialise(out);
+      return out;
+    };
+    StateBag fewer, more, elsewhere;
+    fewer.setString("expression", "abs(tanh(x))");
+    more.setString("expression", "abs(tanh(x))");
+    more.setInt("scheme", 0);
+    more.setInt("accent", (int64_t) q.inst->dsp.accent);
+    more.setInt("forgotten", 7);
+    elsewhere.setFile("expression", "not one this build can read (");
+    for (const auto& kase : {std::make_pair(&fewer, "a session from before an update that saves one more thing"),
+                             std::make_pair(&more, "one from before an update that saves one thing fewer"),
+                             std::make_pair(&elsewhere, "one whose state could not be restored as it was")}) {
+      check(q.load(withBag(clean, *kase.first, true)) && q.presets().currentName() == "My Sound" &&
+                !q.presets().isDirty(),
+            std::string(kase.second) + " reopens unmodified");
+      Plugin again;
+      check(again.load(q.save()) && !again.presets().isDirty(), "...and so does the session saved from there");
+      q.setParam(showcase::kDrive, 5.0f);
+      check(q.presets().isDirty(), "...until a knob is turned");
+      check(q.load(withBag(clean, *kase.first, false)) && q.presets().isDirty(),
+            "...while the same session saved modified reopens modified");
+    }
+
+    // A preset sent with its sample, both in one folder of this machine. The
+    // path in it is the sender's.
+    {
+      const std::string sent = joinPath(root, "sent"), kit = joinPath(sent, "Kit");
+      ensureDirectory(kit);
+      const std::string beside = joinPath(sent, "kick.wav"), deeper = joinPath(kit, "snare.wav");
+      const std::string at = joinPath(sent, "Drums.sonorepreset");
+      writeBytes(beside, {1});
+      writeBytes(deeper, {1});
+      StateBag bag;
+      bag.setString("expression", "sin(x)");
+      bag.setFile("kick", "C:\\Users\\ann\\Samples\\kick.wav");
+      bag.setFile("snare", "/Users/ann/Samples/Kit/snare.wav");
+      bag.setFile("hat", "/Users/ann/Samples/hat.wav");
+      bag.setString("note", "/Users/ann/Samples/kick.wav"); // text, and not a file
+      const std::vector<uint8_t> state = withBag(clean, bag, true);
+      PresetMetadata meta;
+      meta.name = "Drums";
+      meta.pluginId = kDesc.id;
+      check(writePresetFile(at, meta, state, &why), "a preset is sent with two of its three samples");
+      const auto bagOf = [&](const std::vector<uint8_t>& b) {
+        StateBag got;
+        const size_t from = layoutOf(b).bagAt;
+        if (from < b.size()) got.deserialise(b.data() + from, b.size() - from);
+        return got;
+      };
+      const auto right = [&](const std::vector<uint8_t>& b) {
+        const StateBag got = bagOf(b);
+        return got.size() == 5 && got.getString("kick") == beside && got.getString("snare") == deeper &&
+               got.getString("hat") == "/Users/ann/Samples/hat.wav" &&
+               got.getString("note") == "/Users/ann/Samples/kick.wav" && got.isFile(1) && !got.isFile(4);
+      };
+      // What the DSP is given, by each way in.
+      std::vector<uint8_t> given;
+      PresetManager::Hooks hooks = m.hooks();
+      const PresetManager::Hooks own = hooks;
+      hooks.loadState = [&](const std::vector<uint8_t>& b, PresetManager::LoadScope scope, std::string* w) {
+        given = b;
+        return own.loadState(b, scope, w);
+      };
+      m.setHooks(hooks);
+      check(m.loadFile(at, false, &why) && right(given) && p.inst->dsp.expression == "sin(x)",
+            "opened where it is, it is given the samples beside it, and keeps the path of the one that is not");
+      given.clear();
+      check(m.importFile(at, true, &why) && right(given), "and so it is when imported");
+      PresetFileContents c;
+      check(m.store().read(m.store().indexOfName("Drums"), &c, &why) && right(c.state),
+            "...whose copy in the user's folder says where they are");
+      m.remove(m.numFactory() + m.store().indexOfName("Drums"), UserPresetStore::Removal::Permanently, &why);
+      // Put into the user's folder by hand, preset and sample.
+      const std::string inFolder = joinPath(m.store().folder(), "kick.wav");
+      writeBytes(inFolder, {1});
+      check(writePresetFile(joinPath(m.store().folder(), "Drums.sonorepreset"), meta, state, &why) && m.rescan() &&
+                m.load(m.numFactory() + m.store().indexOfName("Drums"), &why) &&
+                bagOf(given).getString("kick") == inFolder,
+            "and when both are put into the preset folder");
+      // Nothing to find changes nothing, and damage is left to the loader.
+      std::vector<uint8_t> same = state;
+      clapwrap::findStateFilesIn(same, kit + "-not");
+      check(same == state, "where none of them is, the state is as it was");
+      bool kept = true;
+      for (size_t n = 0; n < state.size(); ++n) {
+        const std::vector<uint8_t> cut(state.begin(), state.begin() + (long) n);
+        same = cut;
+        clapwrap::findStateFilesIn(same, sent);
+        kept = kept && same == cut;
+      }
+      check(kept, "and so is one cut short anywhere");
+      m.setHooks(own);
+      m.remove(m.numFactory() + m.store().indexOfName("Drums"), UserPresetStore::Removal::Permanently, &why);
+      for (const std::string& f : {inFolder, beside, deeper, at}) pathio::remove(f.c_str());
+    }
+
+    // A preset file somebody else named: the session finds it again.
+    for (const std::string& stem : {std::string(" Two  spaces"), std::string(220, 'n')}) {
+      const std::string at = joinPath(m.store().folder(), stem + ".sonorepreset");
+      std::vector<uint8_t> bytes;
+      dp::readWholeFile(joinPath(m.store().folder(), "My Sound.sonorepreset"), bytes, 1 << 20, nullptr);
+      PresetFileContents c;
+      check(decodePresetFile(bytes.data(), bytes.size(), &c, &why), "a preset is read");
+      c.metadata.name = "Theirs";
+      const std::vector<uint8_t> theirs = encodePresetFile(c.metadata, c.state);
+      check(writeBytes(at, theirs) && m.rescan() && m.load(m.numFactory() + m.store().indexOfPath(at), &why),
+            "a file called \"" + stem.substr(0, 14) + "\" is a preset");
+      const std::vector<uint8_t> session = p.save();
+      // Another of the same name, so that the name alone does not say which.
+      const std::string twin = joinPath(m.store().folder(), "A twin.sonorepreset");
+      writeBytes(twin, theirs);
+      Plugin again;
+      const bool loaded = again.load(session);
+      const int index = again.presets().currentIndex() - again.presets().numFactory();
+      check(loaded && index >= 0 && again.presets().store().entries()[(size_t) index].path == at,
+            "...and a session on it reopens on that file");
+      pathio::remove(twin.c_str());
+      pathio::remove(at.c_str());
+      m.rescan();
+    }
 
     std::vector<uint8_t> v5 = clean;
     const uint32_t five = 5;
@@ -1567,7 +2080,10 @@ int main() {
   clap_entry.init("");
   testFormat();
   testStore(root);
+  testTwoInstances(root);
   testPlugin(root);
+  testStateContext();
+  testVst3PresetStream();
   testQueuedEdits();
   testDiscovery(root);
   testBar(root);

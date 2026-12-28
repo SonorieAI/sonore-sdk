@@ -9,6 +9,7 @@
 // prints: any difference in the last bit of any output fails.
 #include <sonore/dsp.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -176,8 +177,11 @@ int main() {
     std::complex<double> cd[4];
     for (size_t i = 0; i + 8 <= 4096; i += 8) {
       for (int k = 0; k < 4; ++k) {
-        cf[k] = std::complex<float>(a[i + 2 * k], b[i + 2 * k + 1]);
-        cd[k] = std::complex<double>(b[i + 2 * k], a[i + 2 * k + 1]);
+        // Brought within the unit square, or each step multiplies the last by
+        // thousands: it overflowed at the fifteenth of 512, and the rest
+        // compared one NaN with another -- whose sign is the processor's own.
+        cf[k] = std::complex<float>(a[i + 2 * k] * 1.5e-4f, b[i + 2 * k + 1]);
+        cd[k] = std::complex<double>(b[i + 2 * k], a[i + 2 * k + 1] * 1.5e-4);
       }
       const Vec4cf xf = Vec4cf::load(cf);
       const Vec4cd xd = Vec4cd::load(cd);
@@ -195,6 +199,10 @@ int main() {
     const std::complex<float> sf = zf.sum();
     const std::complex<double> sd = zd.sum();
     const float sums[2] = {sf.real(), sf.imag()};
+    if (!std::isfinite(sf.real() + sf.imag()) || !std::isfinite(sd.real() + sd.imag())) {
+      std::printf("the complex lanes ran out of range: their hash says nothing\n");
+      return 1;
+    }
     mix(sums, 2);
     mix(sd.real());
     mix(sd.imag());

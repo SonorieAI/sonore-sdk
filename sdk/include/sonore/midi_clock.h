@@ -44,6 +44,14 @@
 // When a host provides a transport, believe the host. It knows the tempo
 // exactly, it knows the bar position, and it is not guessing from arrival
 // times. This is for when there is nothing better.
+//
+// It wants to know WHERE in the block each byte came. With all of them at frame
+// 0 the time between two is a whole number of blocks, and that is the tempo it
+// reads. midiin::MessageQueue, given the block's length and time, and
+// MidiMessageCollector both place them. In the standalone build a plugin need
+// not listen for itself: a sequencer at the MIDI input is the TransportInfo its
+// DSP is given.
+
 #pragma once
 
 #include <cmath>

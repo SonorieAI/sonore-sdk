@@ -27,6 +27,7 @@
 
 #include <sonore/audiofile.h>
 #include <sonore/dsp.h>
+#include <sonore/files.h>
 #include <sonore/sampler.h>
 #include <sonore/state_bag.h>
 #include <sonore/waveform.h>
@@ -350,6 +351,7 @@ struct SonoreDsp {
     b->path = path;
     b->bind();
     publish(b);
+    missingPath.clear(); // what is loaded now is what a session saves
     return true;
   }
 
@@ -357,20 +359,42 @@ struct SonoreDsp {
    *  [main-thread] by the wrapper's contract, and read the main thread's own
    *  view -- never `playing`, which belongs to the other thread. */
   void saveState(sonore::StateBag& bag) const {
-    bag.setString("samplePath", latest->path);
+    if (latest->path.empty() && !missingPath.empty()) {
+      bag.setFile("samplePath", missingPath);
+      bag.setInt("rootNote", missingRoot);
+      bag.setBool("sampleMissing", true); // for a page, which shows its name
+      return;
+    }
+    bag.setFile("samplePath", latest->path);
     bag.setInt("rootNote", latest->data.rootNote);
   }
   void loadState(const sonore::StateBag& bag) {
     const std::string path = bag.getString("samplePath", "");
     // An unknown recording is assumed to sound middle C.
-    if (!path.empty() && loadSample(path.c_str(), (int) bag.getInt("rootNote", kFileRootNote)))
-      return;
+    const int root = (int) bag.getInt("rootNote", kFileRootNote);
+    missingPath.clear();
+    // A host restores the whole state to undo one turn of a knob. The sample
+    // that is loaded stays loaded: read again it stopped every note that was
+    // sounding, and one deleted since then turned into the demo.
+    if (plays(path, root)) return;
+    // Where it was, or where it is now: the project may be another machine's.
+    const std::string found = sonore::findMovedFile(path, {sonore::homeDirectory()});
+    if (!found.empty() && (plays(found, root) || loadSample(found.c_str(), root))) return;
     // Back to the demo, but only if something else is loaded: a session that
     // saved the demo must come back as the demo, and one that saved a file
     // this machine no longer has is told so by the sound rather than by
-    // silence.
+    // silence -- and saves the file's name again, or a session opened once
+    // where the file is not would have lost it for good.
     if (!latest->path.empty()) publish(buildDemoBank());
+    missingPath = path;
+    missingRoot = root;
   }
+  /** [main thread] Whether that file, at that note, is what was last loaded. */
+  bool plays(const std::string& path, int rootNote) const {
+    return !path.empty() && latest->path == path && latest->data.rootNote == rootNote;
+  }
+  std::string missingPath; // [main thread] asked for by a session, not here
+  int missingRoot = kFileRootNote;
 
   void process(sonore::ProcessContext& ctx, const float* p) {
     takePending(); // a file loaded since the last block lands here, safely

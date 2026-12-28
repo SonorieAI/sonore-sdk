@@ -52,8 +52,9 @@
 // Windows is RUN: sizes, limits, aspect ratio, the corner and border drags,
 // the drawn title bar's buttons and drag, maximise/minimise/kiosk,
 // always-on-top, alpha, the close box, keys reaching the tree, and the list
-// of windows. The NSWindow and X11 frames are written against their
-// documented APIs and only COMPILED here (no Mac, no X server).
+// of windows. The X11 frame is RUN against two window managers
+// (tests/desktop_window_x11_test.cpp) and the NSWindow one on a Mac
+// (tests/desktop_window_cocoa_test.cpp).
 #pragma once
 
 #include <algorithm>
@@ -69,6 +70,8 @@
 #include <vector>
 
 #include "../message_manager.h"
+#include "../path_io.h"
+#include "../win_class.h"
 #include "component.h"
 #include "displays.h"
 #include "graphics.h"
@@ -80,7 +83,6 @@
 
 #if defined(_WIN32)
 #include "window_win32.h"
-#include "../path_io.h"
 #define SONORE_TOP_LEVEL_BACKEND 1
 #elif defined(__APPLE__)
 #include "window_cocoa.h"
@@ -381,6 +383,9 @@ protected:
   bool hasFrame() const { return frame_ != nullptr; }
   /** A token whose expiry tells a queued callback the window is gone. */
   std::weak_ptr<char> lifetimeToken() const { return alive_; }
+  /** Where on the desktop, in logical units, the mouse event being handled
+   *  was; `inWindow` is its rootPosition. */
+  Point pointerOnDesktop(Point inWindow) const;
   /** Called when the constrainer changed, for subclasses holding copies. */
   virtual void constrainerChanged() {}
 
@@ -440,19 +445,21 @@ class WindowBorder : public ResizableBorder {
 public:
   std::function<Rect()> currentBounds;
   std::function<void(const Rect&)> applyBounds;
+  /** Where on the desktop an event at this place in the window was. */
+  std::function<Point(Point)> onDesktop;
 
   void mouseDown(const MouseEvent& e) override {
     held_ = zoneAt(e.position);
     if (held_ == ResizeZone::None || !currentBounds) return;
     start_ = currentBounds();
-    pointer_ = Point(start_.x + e.rootPosition.x, start_.y + e.rootPosition.y);
+    if (onDesktop) pointer_ = onDesktop(e.rootPosition);
   }
 
   void mouseDrag(const MouseEvent& e) override {
-    if (held_ == ResizeZone::None || !currentBounds || !applyBounds) return;
-    const Rect now = currentBounds();
-    const float dx = now.x + e.rootPosition.x - pointer_.x;
-    const float dy = now.y + e.rootPosition.y - pointer_.y;
+    if (held_ == ResizeZone::None || !onDesktop || !applyBounds) return;
+    const Point now = onDesktop(e.rootPosition);
+    const float dx = now.x - pointer_.x;
+    const float dy = now.y - pointer_.y;
     const bool left = held_ == ResizeZone::Left || held_ == ResizeZone::TopLeft ||
                       held_ == ResizeZone::BottomLeft;
     const bool right = held_ == ResizeZone::Right || held_ == ResizeZone::TopRight ||
@@ -554,6 +561,8 @@ public:
 
   std::function<Rect()> currentBounds;
   std::function<void(float x, float y)> moveTo;
+  /** Where on the desktop an event at this place in the window was. */
+  std::function<Point(Point)> onDesktop;
   std::function<void()> onDoubleClick;
   std::function<bool()> isActive;
   /** Read when painting: the window's name, whose change repaints the whole
@@ -617,22 +626,21 @@ public:
   void mouseDown(const MouseEvent& e) override {
     if (e.clickCount >= 2) {
       dragging_ = false;
-      if (onDoubleClick) onDoubleClick();
+      if (e.clickCount == 2 && onDoubleClick) onDoubleClick(); // a third would undo it
       return;
     }
-    if (!currentBounds) return;
+    if (!currentBounds || !onDesktop) return;
     start_ = currentBounds();
-    pointer_ = Point(start_.x + e.rootPosition.x, start_.y + e.rootPosition.y);
+    pointer_ = onDesktop(e.rootPosition);
     dragging_ = true;
   }
 
   void mouseDrag(const MouseEvent& e) override {
-    if (!dragging_ || !currentBounds || !moveTo) return;
+    if (!dragging_ || !onDesktop || !moveTo) return;
     // On the desktop, for the reason WindowBorder gives: the window moves
     // under the pointer, and its own coordinates move with it.
-    const Rect now = currentBounds();
-    const float x = now.x + e.rootPosition.x, y = now.y + e.rootPosition.y;
-    moveTo(start_.x + (x - pointer_.x), start_.y + (y - pointer_.y));
+    const Point now = onDesktop(e.rootPosition);
+    moveTo(start_.x + (now.x - pointer_.x), start_.y + (now.y - pointer_.y));
   }
 
   void mouseUp(const MouseEvent&) override { dragging_ = false; }
@@ -843,6 +851,25 @@ public:
     return r;
   }
 
+  /** The client area it goes back to from maximised, minimised or the whole
+   *  screen; device pixels. */
+  Rect normalClient() const {
+    WINDOWPLACEMENT p{};
+    p.length = sizeof(p);
+    if (kiosk_) p = saved_;
+    else if (!hwnd_ || !GetWindowPlacement(hwnd_, &p)) return Rect();
+    RECT r = p.rcNormalPosition;
+    // Measured from the work area, but for a tool window.
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!(exStyle_ & WS_EX_TOOLWINDOW) && GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &info))
+      OffsetRect(&r, info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top);
+    RECT f{0, 0, 0, 0};
+    adjust(&f, kiosk_ ? savedStyle_ : (DWORD) GetWindowLongPtrW(hwnd_, GWL_STYLE));
+    return Rect((float) (r.left - f.left), (float) (r.top - f.top), (float) (r.right - f.right - r.left + f.left),
+                (float) (r.bottom - f.bottom - r.top + f.top));
+  }
+
   void setClientDevice(int x, int y, int w, int h, bool move) {
     if (!hwnd_) return;
     RECT r{x, y, x + w, y + h};
@@ -988,14 +1015,7 @@ private:
     wc.hInstance = module();
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = nullptr; // the peer covers every pixel
-    for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-      wchar_t buffer[96];
-      std::swprintf(buffer, 96, L"SonoreTopLevel_%p_%d", (void*) module(), attempt);
-      name = buffer;
-      wc.lpszClassName = name.c_str();
-      atom = RegisterClassExW(&wc);
-      if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
+    atom = windowdetail::registerOwnClass(wc, L"SonoreTopLevel", name);
     return atom ? name.c_str() : nullptr;
   }
 
@@ -1013,14 +1033,14 @@ private:
 
   /** Client rectangle -> window rectangle, at this window's DPI when the
    *  system can say (the frame's border is thicker at 200%). */
-  void adjust(RECT* r) const {
+  void adjust(RECT* r) const { adjust(r, hwnd_ ? (DWORD) GetWindowLongPtrW(hwnd_, GWL_STYLE) : style_); }
+  void adjust(RECT* r, DWORD style) const {
     typedef BOOL(WINAPI * AdjustForDpiFn)(LPRECT, DWORD, BOOL, DWORD, UINT);
     static const AdjustForDpiFn forDpi = [] {
       HMODULE user32 = GetModuleHandleW(L"user32.dll");
       return user32 ? (AdjustForDpiFn) (void*) GetProcAddress(user32, "AdjustWindowRectExForDpi")
                     : nullptr;
     }();
-    const DWORD style = hwnd_ ? (DWORD) GetWindowLongPtrW(hwnd_, GWL_STYLE) : style_;
     const DWORD ex = hwnd_ ? (DWORD) GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) : exStyle_;
     if (forDpi) forDpi(r, style, FALSE, ex, (UINT) std::lround(scale() * 96.0f));
     else AdjustWindowRectEx(r, style, FALSE, ex);
@@ -1184,7 +1204,7 @@ private:
 
 inline id nsString(const std::string& text) {
   return cocoa::msg<id>(cocoa::cls("NSString"), sel_registerName("stringWithUTF8String:"),
-                        text.c_str());
+                        pathio::wellFormedUtf8(text).c_str());
 }
 
 inline Frame* frameOfDelegate(id self) {
@@ -1219,6 +1239,7 @@ public:
               bool topMost) {
     destroy();
     flags_ = flags;
+    fixedZoomed_ = false;
     // AppKit wants its application object before any window.
     cocoa::msg<id>(cocoa::cls("NSApplication"), sel_registerName("sharedApplication"));
     unsigned long mask = 0; // NSWindowStyleMaskBorderless
@@ -1289,8 +1310,6 @@ public:
   void show(bool visible) {
     if (!window_) return;
     if (visible) {
-      if (pendingMaximise_ && !isZoomedNow()) cocoa::msg<void>(window_, sel_registerName("zoom:"), (id) nullptr);
-      pendingMaximise_ = false;
       cocoa::msg<void>(window_, sel_registerName("makeKeyAndOrderFront:"), (id) nullptr);
       if (pendingMinimise_) cocoa::msg<void>(window_, sel_registerName("miniaturize:"), (id) nullptr);
       pendingMinimise_ = false;
@@ -1315,6 +1334,18 @@ public:
                 (float) content.size.width, (float) content.size.height);
   }
 
+  /** The content rectangle it goes back to. For a window on its way out:
+   *  AppKit keeps the size a zoomed one had to itself, and the way to be told
+   *  is to zoom it back, off the screen. */
+  Rect normalClient() {
+    if (isKiosk()) return beforeKiosk_.w > 0.0f ? beforeKiosk_ : clientRect();
+    if (isMaximised()) {
+      cocoa::msg<void>(window_, sel_registerName("orderOut:"), (id) nullptr);
+      setMaximised(false);
+    }
+    return clientRect();
+  }
+
   void setClientRect(const Rect& r) {
     if (!window_) return;
     const double top = NativeWindowCocoa::primaryScreenTop();
@@ -1337,22 +1368,38 @@ public:
   }
 
   void setMaximised(bool on) {
-    if (!window_) return;
-    if (!isShowing()) {
-      pendingMaximise_ = on;
+    if (!window_ || on == isMaximised()) return;
+    if (flags_ & TopLevelWindow::windowIsResizable) {
+      cocoa::msg<void>(window_, sel_registerName("zoom:"), (id) nullptr);
       return;
     }
-    if (on != isZoomedNow()) cocoa::msg<void>(window_, sel_registerName("zoom:"), (id) nullptr);
+    // AppKit zooms no window that the user may not resize.
+    using SetFrameFn = void (*)(id, SEL, cocoa::CGRect2, BOOL);
+    cocoa::CGRect2 to = unzoomed_;
+    if (on) {
+      id screen = cocoa::msg<id>(window_, sel_registerName("screen")); // none while it is hidden
+      if (!screen) screen = cocoa::msg<id>(cocoa::cls("NSScreen"), sel_registerName("mainScreen"));
+      if (!screen) return;
+      unzoomed_ = cocoa::msgRect<cocoa::CGRect2>(window_, sel_registerName("frame"));
+      to = cocoa::msgRect<cocoa::CGRect2>(screen, sel_registerName("visibleFrame"));
+    }
+    fixedZoomed_ = on;
+    reinterpret_cast<SetFrameFn>(objc_msgSend)(window_, sel_registerName("setFrame:display:"), to, (BOOL) YES);
   }
-  bool isMaximised() const { return pendingMaximise_ || isZoomedNow(); }
+  bool isMaximised() const {
+    // AppKit's isZoomed is YES for any window that cannot be resized.
+    if (!(flags_ & TopLevelWindow::windowIsResizable)) return fixedZoomed_;
+    return window_ && cocoa::msg<BOOL>(window_, sel_registerName("isZoomed"));
+  }
 
   void setMinimised(bool on) {
     if (!window_) return;
-    if (!isShowing() && on) {
-      pendingMinimise_ = true;
+    const bool is = cocoa::msg<BOOL>(window_, sel_registerName("isMiniaturized"));
+    if (!is && !isShowing()) { // in the Dock it is not showing either
+      pendingMinimise_ = on;
       return;
     }
-    cocoa::msg<void>(window_, sel_registerName(on ? "miniaturize:" : "deminiaturize:"), (id) nullptr);
+    if (on != is) cocoa::msg<void>(window_, sel_registerName(on ? "miniaturize:" : "deminiaturize:"), (id) nullptr);
   }
   bool isMinimised() const {
     return pendingMinimise_ ||
@@ -1362,6 +1409,7 @@ public:
   /** The system's own full-screen space. */
   void setKiosk(bool on) {
     if (!window_ || on == isKiosk()) return;
+    if (on) beforeKiosk_ = clientRect();
     cocoa::msg<void>(window_, sel_registerName("toggleFullScreen:"), (id) nullptr);
   }
   bool isKiosk() const {
@@ -1397,6 +1445,9 @@ public:
     if (c.aspectRatio > 0.0f)
       reinterpret_cast<SetSizeFn>(objc_msgSend)(window_, sel_registerName("setContentAspectRatio:"),
                                                 cocoa::CGSize2{(double) c.aspectRatio, 1.0});
+    else // how AppKit is told that there is none: the two replace each other
+      reinterpret_cast<SetSizeFn>(objc_msgSend)(window_, sel_registerName("setContentResizeIncrements:"),
+                                                cocoa::CGSize2{1.0, 1.0});
   }
 
   void setIcon(const Bitmap&) {
@@ -1412,14 +1463,13 @@ public:
   void activeChanged(bool active) { owner_->frameActiveChanged(active); }
 
 private:
-  bool isZoomedNow() const { return window_ && cocoa::msg<BOOL>(window_, sel_registerName("isZoomed")); }
-
   static Class windowClass() {
     static Class klass = [] {
       char name[96];
       std::snprintf(name, sizeof(name), "SonoreTopLevelWindow_%llx",
                     (unsigned long long) (uintptr_t) (void*) &frameWindowCanBecomeKey);
       if (Class existing = objc_getClass(name)) return existing;
+      apple::stayLoaded((const void*) &frameWindowCanBecomeKey); // its methods are our code
       Class c = objc_allocateClassPair((Class) cocoa::cls("NSWindow"), name, 0);
       if (!c) return (Class) objc_getClass(name);
       class_addMethod(c, sel_registerName("canBecomeKeyWindow"), (IMP) frameWindowCanBecomeKey, "c@:");
@@ -1437,6 +1487,7 @@ private:
       std::snprintf(name, sizeof(name), "SonoreTopLevelDelegate_%llx",
                     (unsigned long long) (uintptr_t) (void*) &frameDelegateResized);
       if (Class existing = objc_getClass(name)) return existing;
+      apple::stayLoaded((const void*) &frameDelegateResized); // its methods are our code
       Class c = objc_allocateClassPair((Class) cocoa::cls("NSObject"), name, 0);
       if (!c) return (Class) objc_getClass(name);
       class_addIvar(c, "sonoreFrame", sizeof(void*), 3, "^v");
@@ -1454,7 +1505,10 @@ private:
   id window_ = nullptr;
   id delegate_ = nullptr;
   int flags_ = 0;
-  bool pendingMaximise_ = false, pendingMinimise_ = false;
+  bool pendingMinimise_ = false;
+  bool fixedZoomed_ = false;  // maximised, a window of a fixed size
+  cocoa::CGRect2 unzoomed_{}; // where it was before
+  Rect beforeKiosk_;          // and before it had the whole screen
 };
 
 /** NO, always: closing is the owner's decision (userTriedToCloseWindow). */
@@ -1483,6 +1537,7 @@ struct X11FrameApi {
   int (*XRaiseWindow)(::Display*, ::Window) = nullptr;
   int (*XSetInputFocus)(::Display*, ::Window, int, ::Time) = nullptr;
   int (*XReparentWindow)(::Display*, ::Window, ::Window, int, int) = nullptr;
+  int (*XWithdrawWindow)(::Display*, ::Window, int) = nullptr;
 };
 
 inline const X11FrameApi& x11Frame() {
@@ -1503,6 +1558,7 @@ inline const X11FrameApi& x11Frame() {
     bind("XRaiseWindow", &a.XRaiseWindow);
     bind("XSetInputFocus", &a.XSetInputFocus);
     bind("XReparentWindow", &a.XReparentWindow);
+    bind("XWithdrawWindow", &a.XWithdrawWindow);
     a.ok = all;
     return a;
   }();
@@ -1515,6 +1571,10 @@ inline const X11FrameApi& x11Frame() {
  * properties -- WM_DELETE_WINDOW for the close box, WM_NORMAL_HINTS for the
  * limits, _NET_WM_STATE for above/maximised/fullscreen, _MOTIF_WM_HINTS to ask
  * for no decorations.
+ *
+ * Every request is the manager's to answer, later: what was asked for is what
+ * is reported until its answer comes, and what the user does through it is
+ * read back from the properties it keeps.
  *
  * X gives nobody a clock or a loop: both connections and a 33 ms timerfd are
  * handed to the MessageManager's poll (registerFdCallback), which is what
@@ -1567,17 +1627,15 @@ public:
       x.XChangeProperty(display_, window_, motif, motif, 32, PropModeReplace,
                         (const unsigned char*) hints, 5);
     }
-    // Set before mapping, where a window manager reads them.
-    std::vector<::Atom> states;
-    if (!(flags & TopLevelWindow::windowAppearsOnTaskbar)) states.push_back(atom("_NET_WM_STATE_SKIP_TASKBAR"));
-    if (topMost) states.push_back(atom("_NET_WM_STATE_ABOVE"));
-    if (!states.empty())
-      x.XChangeProperty(display_, window_, atom("_NET_WM_STATE"), 4, 32, PropModeReplace,
-                        (const unsigned char*) states.data(), (int) states.size());
+    netState_ = atom("_NET_WM_STATE");
+    above_ = topMost;
     const ::Atom type = atom((flags & TopLevelWindow::windowIsTemporary) ? "_NET_WM_WINDOW_TYPE_UTILITY"
                                                                        : "_NET_WM_WINDOW_TYPE_NORMAL");
     x.XChangeProperty(display_, window_, atom("_NET_WM_WINDOW_TYPE"), 4, 32, PropModeReplace,
                       (const unsigned char*) &type, 1);
+    x11::nameProgram(display_, window_);
+    askedW_ = w;
+    askedH_ = h;
     writeSizeHints(px, py, !centre);
     x.XFlush(display_);
     registerWithLoop();
@@ -1606,7 +1664,7 @@ public:
     if (MessageManager* mm = MessageManager::getInstanceWithoutCreating()) {
       peerFd_ = peer.connectionFd();
       PeerWindow* p = &peer;
-      if (peerFd_ >= 0) mm->registerFdCallback(peerFd_, [p](int) { p->processEvents(); });
+      if (peerFd_ >= 0) mm->registerFdCallback(peerFd_, [p](int) { p->processInput(); });
       // The peer's clock: X has none to give it.
       timerFd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
       if (timerFd_ >= 0) {
@@ -1615,11 +1673,17 @@ public:
         spec.it_value.tv_nsec = 33 * 1000000L;
         timerfd_settime(timerFd_, 0, &spec, nullptr);
         const int fd = timerFd_;
-        mm->registerFdCallback(timerFd_, [p, fd](int) {
+        mm->registerFdCallback(timerFd_, [this, p, fd](int) {
           uint64_t expirations = 0;
           const auto got = read(fd, &expirations, sizeof(expirations)); // glibc's
           (void) got;                                                    // warn_unused_result
+          // The frame's too: what the answer to a request of ours brought in
+          // with it -- a click on the close box, a new size -- is in Xlib's
+          // queue, and the descriptor does not say so. It stayed there until
+          // the server had something else to say.
+          const std::weak_ptr<char> frame = alive_;
           p->processEvents();
+          if (!frame.expired()) pump();
         });
       }
     }
@@ -1640,24 +1704,31 @@ public:
     if (!display_) return;
     const x11::XlibApi& x = x11::xlib();
     if (visible) {
-      x.XMapWindow(display_, window_);
-      x.XFlush(display_);
+      // Where a window manager reads them. It deletes them when a window is
+      // withdrawn, so they are written each time.
+      if (!mapped_) writeStates();
       mapped_ = true;
-      if (pendingMaximise_) setMaximised(true);
-      if (pendingMinimise_) setMinimised(true);
-      pendingMaximise_ = pendingMinimise_ = false;
-    } else {
-      x.XUnmapWindow(display_, window_);
-      mapped_ = false;
+      x.XMapWindow(display_, window_);
+    } else if (mapped_) {
+      // Not XUnmapWindow: a minimised window is unmapped already, and would
+      // stay on the taskbar.
+      mapped_ = managed_ = minimised_ = false;
+      x11Frame().XWithdrawWindow(display_, window_, x.XDefaultScreen(display_));
     }
     x.XFlush(display_);
   }
 
   bool isShowing() const { return display_ && mapped_; }
 
-  /** The client area on the desktop, device pixels. */
+  /** The client area on the desktop, device pixels: where it was asked to be
+   *  until the window manager has answered, for whoever sets the position and
+   *  then the size. */
   Rect clientDevice() const {
     if (!display_) return Rect();
+    if (unanswered_) {
+      if (std::chrono::steady_clock::now() - askedAt_ < std::chrono::milliseconds(500)) return asked_;
+      unanswered_ = false;
+    }
     const x11::XlibApi& x = x11::xlib();
     ::XWindowAttributes attrs{};
     x.XGetWindowAttributes(display_, window_, &attrs);
@@ -1669,11 +1740,28 @@ public:
 
   void setClientDevice(int px, int py, int w, int h, bool move) {
     if (!display_) return;
+    w = (std::max)(1, w);
+    h = (std::max)(1, h);
+    if (!move) {
+      const Rect now = clientDevice();
+      px = (int) now.x;
+      py = (int) now.y;
+    }
+    askedW_ = w;
+    askedH_ = h;
+    // First: a size outside the hints is refused.
+    writeSizeHints(px, py, true);
+    asked_ = Rect((float) px, (float) py, (float) w, (float) h);
+    askedSerial_ = x11::xlib().XNextRequest(display_);
+    askedAt_ = std::chrono::steady_clock::now();
+    unanswered_ = true;
     if (move) x11Frame().XMoveResizeWindow(display_, window_, px, py, (unsigned) w, (unsigned) h);
     else x11::xlib().XResizeWindow(display_, window_, (unsigned) w, (unsigned) h);
-    writeSizeHints(px, py, move);
     x11::xlib().XFlush(display_);
   }
+
+  /** Where it was before it was maximised or had the whole screen. */
+  Rect normalClient() const { return (maximised_ || kiosk_) && normal_.w > 0.0f ? normal_ : clientDevice(); }
 
   void centre(int w, int h) {
     if (!display_) return;
@@ -1683,21 +1771,22 @@ public:
                     (x.XDisplayHeight(display_, screen) - h) / 2, w, h, true);
   }
 
-  void setAlwaysOnTop(bool on) { changeState(on, atom("_NET_WM_STATE_ABOVE"), 0); }
+  void setAlwaysOnTop(bool on) {
+    above_ = on;
+    if (managed_) changeState(on, atom("_NET_WM_STATE_ABOVE"), 0);
+  }
 
   void setMaximised(bool on) {
-    if (!mapped_) {
-      pendingMaximise_ = on;
-      return;
-    }
+    noteNormal();
     maximised_ = on;
-    changeState(on, atom("_NET_WM_STATE_MAXIMIZED_VERT"), atom("_NET_WM_STATE_MAXIMIZED_HORZ"));
+    limitsChanged();
+    if (managed_) changeState(on, atom("_NET_WM_STATE_MAXIMIZED_VERT"), atom("_NET_WM_STATE_MAXIMIZED_HORZ"));
   }
-  bool isMaximised() const { return pendingMaximise_ || maximised_; }
+  bool isMaximised() const { return maximised_; }
 
   void setMinimised(bool on) {
     if (!display_) return;
-    if (!mapped_) {
+    if (!managed_) {
       pendingMinimise_ = on;
       return;
     }
@@ -1709,8 +1798,10 @@ public:
   bool isMinimised() const { return pendingMinimise_ || minimised_; }
 
   void setKiosk(bool on) {
+    noteNormal();
     kiosk_ = on;
-    changeState(on, atom("_NET_WM_STATE_FULLSCREEN"), 0);
+    limitsChanged();
+    if (managed_) changeState(on, atom("_NET_WM_STATE_FULLSCREEN"), 0);
   }
   bool isKiosk() const { return kiosk_; }
 
@@ -1733,6 +1824,7 @@ public:
   bool isActive() const { return active_; }
 
   void limitsChanged() {
+    if (!display_) return;
     const Rect c = clientDevice();
     writeSizeHints((int) c.x, (int) c.y, true);
     x11::xlib().XFlush(display_);
@@ -1775,9 +1867,13 @@ public:
     while (display_ && x.XPending(display_) > 0) {
       ::XEvent event;
       x.XNextEvent(display_, &event);
+      if (x11::overtaken(display_, event)) continue;
       switch (event.type) {
         case ConfigureNotify:
           if (event.xconfigure.window == window_) {
+            // Its answer, or a later one: not that of the request before.
+            if (event.xconfigure.serial >= askedSerial_) unanswered_ = false;
+            if (managed_) noteNormal();
             owner_->frameClientResized(event.xconfigure.width, event.xconfigure.height);
             if (gone()) return;
           }
@@ -1789,22 +1885,35 @@ public:
             if (gone()) return;
           }
           break;
+        case PropertyNotify:
+          if (event.xproperty.atom == netState_ && managed_ && event.xproperty.serial >= stateSerial_) readStates();
+          break;
         case FocusIn:
+          if (!isFocusOfOurs(event.xfocus)) break;
           active_ = true;
-          // The keyboard to the peer's window, where the tree's focus is.
-          if (peer_ && peer_->isOpen())
+          // The keyboard to the peer's window, where the tree's focus is,
+          // unless it is on its way there or further in already.
+          // It may be off the screen again by the time the server reads this:
+          // minimised at once, it is an X error, and Xlib exits on those.
+          if (peer_ && peer_->isOpen() && event.xfocus.detail != NotifyVirtual &&
+              event.xfocus.detail != NotifyNonlinearVirtual) {
+            x11::ErrorTrap trap(display_);
             x11Frame().XSetInputFocus(display_, (::Window) (uintptr_t) peer_->handle(),
                                       1 /*RevertToPointerRoot*/, CurrentTime);
+          }
           owner_->frameActiveChanged(true);
           if (gone()) return;
           break;
         case FocusOut:
+          // NotifyInferior: to the peer's window, which is this one.
+          if (!isFocusOfOurs(event.xfocus) || event.xfocus.detail == NotifyInferior) break;
           active_ = false;
           owner_->frameActiveChanged(false);
           if (gone()) return;
           break;
         case MapNotify:
           minimised_ = false;
+          if (mapped_ && !managed_) nowManaged();
           break;
         case UnmapNotify:
           if (mapped_) minimised_ = true;
@@ -1818,6 +1927,83 @@ public:
 private:
   ::Atom atom(const char* name) const { return x11::xlib().XInternAtom(display_, name, 0); }
 
+  /** Not a grab's (a shortcut of the window manager's), and not the pointer
+   *  passing over: those say nothing about who has the keyboard. */
+  static bool isFocusOfOurs(const ::XFocusChangeEvent& e) {
+    return e.mode != NotifyGrab && e.mode != NotifyUngrab && e.detail != NotifyPointer &&
+           e.detail != NotifyPointerRoot && e.detail != NotifyDetailNone;
+  }
+
+  /** _NET_WM_STATE as it should be, on a window no manager has yet. */
+  void writeStates() {
+    std::vector<::Atom> states;
+    if (!(flags_ & TopLevelWindow::windowAppearsOnTaskbar)) states.push_back(atom("_NET_WM_STATE_SKIP_TASKBAR"));
+    if (above_) states.push_back(atom("_NET_WM_STATE_ABOVE"));
+    if (kiosk_) states.push_back(atom("_NET_WM_STATE_FULLSCREEN"));
+    if (maximised_) {
+      states.push_back(atom("_NET_WM_STATE_MAXIMIZED_VERT"));
+      states.push_back(atom("_NET_WM_STATE_MAXIMIZED_HORZ"));
+    }
+    x11::xlib().XChangeProperty(display_, window_, netState_, 4 /*XA_ATOM*/, 32, PropModeReplace,
+                                (const unsigned char*) states.data(), (int) states.size());
+  }
+
+  /** Where it is, while that is a place of its own. */
+  void noteNormal() {
+    if (!display_ || maximised_ || kiosk_) return;
+    const Rect now = clientDevice();
+    if (now.x == normal_.x && now.y == normal_.y && now.w == normal_.w && now.h == normal_.h) return;
+    before_ = normal_;
+    normal_ = now;
+  }
+
+  struct States {
+    bool above = false, maximised = false, kiosk = false;
+  };
+  /** _NET_WM_STATE as the window manager has it. */
+  States currentStates() const {
+    States s;
+    const x11::XlibApi& x = x11::xlib();
+    ::Atom type = 0;
+    int format = 0;
+    unsigned long count = 0, left = 0;
+    unsigned char* data = nullptr;
+    x.XGetWindowProperty(display_, window_, netState_, 0, 64, 0, 4 /*XA_ATOM*/, &type, &format, &count, &left, &data);
+    if (data && format == 32) {
+      const ::Atom* list = reinterpret_cast<const ::Atom*>(data);
+      const auto has = [&](const char* name) { return std::find(list, list + count, atom(name)) != list + count; };
+      s.above = has("_NET_WM_STATE_ABOVE");
+      s.maximised = has("_NET_WM_STATE_MAXIMIZED_VERT") && has("_NET_WM_STATE_MAXIMIZED_HORZ");
+      s.kiosk = has("_NET_WM_STATE_FULLSCREEN");
+    }
+    if (data) x.XFree(data);
+    return s;
+  }
+  /** What the user did through the window manager. */
+  void readStates() {
+    const States s = currentStates();
+    if (s.maximised == maximised_ && s.kiosk == kiosk_) return;
+    // The new size may have come before the news of why: then the one that
+    // was noted last is the big one, and the one before it is what it had.
+    if (!maximised_ && !kiosk_ && before_.w > 0.0f && before_.w * before_.h < normal_.w * normal_.h)
+      normal_ = before_;
+    maximised_ = s.maximised;
+    kiosk_ = s.kiosk;
+    limitsChanged();
+  }
+
+  /** On the screen, so the window manager has it and takes requests: the ones
+   *  made too late for writeStates(), and what it dropped of those. */
+  void nowManaged() {
+    managed_ = true;
+    const States s = currentStates();
+    if (s.above != above_) setAlwaysOnTop(above_);
+    if (s.maximised != maximised_) setMaximised(maximised_);
+    if (s.kiosk != kiosk_) setKiosk(kiosk_);
+    if (pendingMinimise_) setMinimised(true);
+    pendingMinimise_ = false;
+  }
+
   /** WM_NORMAL_HINTS as the 18 longs of XSizeHints' wire form: flags,
    *  position, size, minimum, maximum, increments, aspect, base, gravity. */
   void writeSizeHints(int px, int py, bool positioned) {
@@ -1826,24 +2012,29 @@ private:
     long hints[18] = {0};
     long flags = 0;
     if (positioned) flags |= 1; // USPosition
+    // The position is the client area's, whatever goes round it; by default
+    // it would be the border's corner.
+    flags |= 512; // PWinGravity
+    hints[17] = StaticGravity;
     hints[1] = px;
     hints[2] = py;
-    if (minW > 0 || minH > 0) {
+    // A window held to a size is refused the whole screen, by some.
+    const bool held = !maximised_ && !kiosk_;
+    if (held && (minW > 0 || minH > 0)) {
       flags |= 16; // PMinSize
       hints[5] = minW;
       hints[6] = minH;
     }
-    if (maxW > 0 || maxH > 0) {
+    if (held && (maxW > 0 || maxH > 0)) {
       flags |= 32; // PMaxSize
       hints[7] = maxW > 0 ? maxW : 32767;
       hints[8] = maxH > 0 ? maxH : 32767;
     }
-    if (!(flags_ & TopLevelWindow::windowIsResizable)) {
-      // Not resizable: minimum = maximum = now.
-      const Rect c = clientDevice();
+    if (held && !(flags_ & TopLevelWindow::windowIsResizable)) {
+      // Not resizable: minimum = maximum = the size it was given.
       flags |= 16 | 32;
-      hints[5] = hints[7] = (long) c.w;
-      hints[6] = hints[8] = (long) c.h;
+      hints[5] = hints[7] = askedW_;
+      hints[6] = hints[8] = askedH_;
     }
     hints[0] = flags;
     x11::xlib().XChangeProperty(display_, window_, 40 /*XA_WM_NORMAL_HINTS*/,
@@ -1868,7 +2059,8 @@ private:
   /** _NET_WM_STATE add/remove, the EWMH way: a client message to the root. */
   void changeState(bool add, ::Atom first, ::Atom second) {
     if (!display_) return;
-    sendToRoot(atom("_NET_WM_STATE"), add ? 1 : 0, (long) first, (long) second);
+    stateSerial_ = x11::xlib().XNextRequest(display_);
+    sendToRoot(netState_, add ? 1 : 0, (long) first, (long) second);
     x11::xlib().XFlush(display_);
   }
 
@@ -1899,11 +2091,21 @@ private:
   std::shared_ptr<char> alive_ = std::make_shared<char>('\0');
   ::Display* display_ = nullptr;
   ::Window window_ = 0, root_ = 0;
-  ::Atom wmProtocols_ = 0, wmDelete_ = 0;
+  ::Atom wmProtocols_ = 0, wmDelete_ = 0, netState_ = 0;
   int flags_ = 0;
+  // The last bounds asked for, and whether they are still to be answered.
+  long askedW_ = 1, askedH_ = 1;
+  Rect asked_;
+  // Its bounds when it had some of its own, and the ones before those.
+  Rect normal_, before_;
+  unsigned long askedSerial_ = 0, stateSerial_ = 0;
+  std::chrono::steady_clock::time_point askedAt_{};
+  mutable bool unanswered_ = false;
   int frameFd_ = -1, peerFd_ = -1, timerFd_ = -1;
-  bool mapped_ = false, active_ = false, maximised_ = false, minimised_ = false, kiosk_ = false;
-  bool pendingMaximise_ = false, pendingMinimise_ = false;
+  // Asked to be on the screen, and there, where a window manager has it.
+  bool mapped_ = false, managed_ = false;
+  bool active_ = false, above_ = false, maximised_ = false, minimised_ = false, kiosk_ = false;
+  bool pendingMinimise_ = false;
 };
 
 #else
@@ -1928,6 +2130,7 @@ public:
   bool isMinimised() const { return false; }
   void setKiosk(bool) {}
   bool isKiosk() const { return false; }
+  Rect normalClient() const { return Rect(); }
   void setAlpha(float) {}
   void toFront(bool) {}
   bool isActive() const { return false; }
@@ -2099,9 +2302,17 @@ inline void TopLevelWindow::setWindowAlpha(float alpha) {
 
 inline void TopLevelWindow::recreateFrame() {
   if (!frame_) return;
-  const Rect bounds = getWindowBounds();
-  const bool wasVisible = frame_->isShowing();
-  const bool wasMaximised = frame_->isMaximised();
+  // Not the bounds it has now where those are the whole screen, or nowhere:
+  // the new frame has to know what it goes back to.
+  const bool wasMaximised = frame_->isMaximised(), wasMinimised = frame_->isMinimised();
+  const bool wasKiosk = frame_->isKiosk();
+  const bool wasVisible = frame_->isShowing() || (visible_ && wasMinimised);
+  Rect bounds = getWindowBounds();
+  if (wasMaximised || wasMinimised || wasKiosk) {
+    const float s = getDesktopScale();
+    const Rect normal = frame_->normalClient();
+    if (normal.w > 0.0f && normal.h > 0.0f) bounds = Rect(normal.x / s, normal.y / s, normal.w / s, normal.h / s);
+  }
   closePeer();
   frame_->destroy();
   frame_.reset();
@@ -2111,10 +2322,12 @@ inline void TopLevelWindow::recreateFrame() {
   visible_ = false;
   if (!ensureFrame()) return;
   if (wasMaximised) frame_->setMaximised(true);
+  if (wasMinimised) frame_->setMinimised(true);
   if (wasVisible) {
     visible_ = true;
     frame_->show(true);
   }
+  if (wasKiosk) frame_->setKiosk(true);
 }
 
 inline float TopLevelWindow::getDesktopScale() const {
@@ -2142,6 +2355,18 @@ inline Rect TopLevelWindow::getWindowBounds() const {
   return Rect(c.x / s, c.y / s, c.w / s, c.h / s);
 #else
   return windowBounds_;
+#endif
+}
+
+inline Point TopLevelWindow::pointerOnDesktop(Point inWindow) const {
+#if defined(SONORE_X11_HEADERS) && !defined(_WIN32) && !defined(__APPLE__)
+  (void) inWindow;
+  const float s = getDesktopScale();
+  const Point p = peer_.pointerOnDesktop();
+  return Point(p.x / s, p.y / s);
+#else
+  const Rect now = getWindowBounds();
+  return Point(now.x + inWindow.x, now.y + inWindow.y);
 #endif
 }
 
@@ -2321,8 +2546,16 @@ public:
   /** Take the content out of the window, deleting it if the window owns
    *  it. Setting another content does this first. */
   void clearContentComponent() {
-    if (content_) removeChild(content_);
-    if (ownsContent_) delete content_;
+    Component* const content = content_;
+    const bool owned = ownsContent_;
+    content_ = nullptr; // first, or childRemoved() takes it for one that left
+    ownsContent_ = false;
+    if (content) removeChild(content);
+    if (owned) delete content;
+  }
+  /** Content that is destroyed, or taken elsewhere, is nobody's here. */
+  void childRemoved(Component* child) override {
+    if (child != content_) return;
     content_ = nullptr;
     ownsContent_ = false;
   }
@@ -2439,6 +2672,7 @@ private:
     addChild(&corner_);
     border_.currentBounds = [this]() { return getWindowBounds(); };
     border_.applyBounds = [this](const Rect& r) { setWindowBounds(r); };
+    border_.onDesktop = [this](Point p) { return pointerOnDesktop(p); };
     // The corner measures in the window's coordinates, whose origin does
     // not move when the bottom-right corner is dragged.
     corner_.onResize = [this](float w, float h) { setWindowSize(w, h); };
@@ -2511,6 +2745,7 @@ public:
     titleBar_.moveTo = [this](float x, float y) {
       if (!isFullScreen()) setTopLeftPosition(x, y);
     };
+    titleBar_.onDesktop = [this](Point p) { return pointerOnDesktop(p); };
     titleBar_.isActive = [this]() { return isActiveWindow(); };
     titleBar_.onDoubleClick = [this]() { queue([](DocumentWindow& w) { w.maximiseButtonPressed(); }); };
     titleBar_.minimiseButton().onClick = [this]() {
@@ -2626,7 +2861,9 @@ public:
   /** The close box, Alt+F4, the drawn button. Calls onCloseButtonPressed;
    *  override (or set that) to close or quit. May delete the window. */
   virtual void closeButtonPressed() {
-    if (onCloseButtonPressed) onCloseButtonPressed();
+    // A copy: one that deletes the window deletes onCloseButtonPressed too,
+    // and with it whatever it captured.
+    if (const std::function<void()> pressed = onCloseButtonPressed) pressed();
   }
   /** The drawn minimise button: minimises the window. Called from the
    *  message queue, not from inside the click. */

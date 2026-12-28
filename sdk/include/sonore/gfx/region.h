@@ -80,7 +80,7 @@ public:
    * clip setups to save nothing.
    */
   void add(const Rect& r) {
-    if (r.w <= 0.0f || r.h <= 0.0f) return;
+    if (r.isEmpty()) return;
 
     Rect merged = r;
     // Repeatedly: absorb anything the growing rectangle now touches. One pass

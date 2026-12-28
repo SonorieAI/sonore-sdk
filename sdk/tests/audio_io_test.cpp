@@ -42,8 +42,12 @@
 //   audio_io_test                          the normal pass
 //   audio_io_test --corrupt-iterations N   a deeper corrupt-input pass (ASan)
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include <sonore/audio_cd.h>
 #include <sonore/audiofile.h>
+#include <sonore/flac_encode.h>
 #include <sonore/lame_encoder.h>
 #include <sonore/system_audio_format.h>
 #include <sonore/system_volume.h>
@@ -78,7 +82,9 @@
 #endif
 #else
 #include <climits>
+#include <csignal>
 #include <cstdlib>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -248,6 +254,15 @@ int fakeLame(const std::vector<std::string>& args) {
     return 0;
   }
   if (mode == "echo" || mode == "empty") return 0;
+#if !defined(_WIN32)
+  if (mode == "large") { // more than the program that ran it may write
+    struct rlimit all {};
+    getrlimit(RLIMIT_FSIZE, &all);
+    all.rlim_cur = all.rlim_max;
+    setrlimit(RLIMIT_FSIZE, &all);
+    return writeBytes(args.back(), std::vector<uint8_t>(3u << 20, 0x55)) ? 0 : 5;
+  }
+#endif
   // "copy": lame's last two arguments are the input and the output.
   if (args.size() < 3) return 2;
   const std::vector<uint8_t> in = readBytes(args[args.size() - 2]);
@@ -742,6 +757,62 @@ void testSystemDecoders(int corruptIterations) {
   sonore::WavData a;
   check(sonore::CoreAudioFormat::read(aiff.c_str(), &a), "24-bit AIFF decodes");
   checkSine(a, "24-bit AIFF through Core Audio");
+  // Compressed, by the converter every Mac has. A tone of its own in each
+  // channel, and the last of them low, for a subwoofer takes no other.
+  struct Case {
+    const char *name, *arguments;
+    int channels;
+    double tone[8]; // in a WAV's order: what is found where
+  };
+  // What goes in is in the order of the layout named, and says so nowhere.
+  const Case cases[] = {
+      {"aac", "-f m4af -d aac", 2, {300, 600}},
+      {"alac", "-f m4af -d alac", 2, {300, 600}},
+      {"5.1 aac", "-f m4af -d aac -b 320000 -l AAC_5_1", 6, {600, 900, 300, 60, 1200, 1500}},
+      {"5.1 aac in a CAF", "-f caff -d aac -b 320000 -l AAC_5_1", 6, {600, 900, 300, 60, 1200, 1500}},
+      {"4.0 alac", "-f caff -d alac -l MPEG_4_0_B", 4, {600, 900, 300, 60}},
+  };
+  for (const Case& c : cases) {
+    std::vector<float> s;
+    for (int i = 0; i < 48000; ++i)
+      for (int ch = 0; ch < c.channels; ++ch)
+        s.push_back(0.25f * (float) std::sin(6.283185307179586 * (ch > 2 && ch == c.channels - 1 ? 60.0 : 300.0 * (ch + 1)) *
+                                             i / 48000.0));
+    const std::string source = sonoretest::tempPath("ca-source.wav"), made = sonoretest::tempPath("ca-made.m4a");
+    std::remove(made.c_str());
+    sonore::writeWav(source.c_str(), s.data(), 48000, c.channels, 48000);
+    const std::string command =
+        std::string("/usr/bin/afconvert ") + c.arguments + " '" + source + "' '" + made + "' > /dev/null 2>&1";
+#if TARGET_OS_IPHONE
+    const bool converted = false; // a program there starts no other
+#else
+    const bool converted = std::system(command.c_str()) == 0;
+#endif
+    if (!converted) {
+      std::printf("  ---- %s: afconvert does not make one here ----\n", c.name);
+      continue;
+    }
+    sonore::WavData m;
+    const bool read = sonore::CoreAudioFormat::read(made.c_str(), &m);
+    check(read && m.numChannels == c.channels && m.sampleRate == 48000 && m.samples.size() == s.size(),
+          (std::string(c.name) + ": as many channels and samples as went in").c_str());
+    bool placed = read && m.numChannels == c.channels;
+    for (int ch = 0; placed && ch < c.channels; ++ch) {
+      double re = 0.0, im = 0.0;
+      for (int i = 0; i < 24000; ++i) {
+        const double w = 6.283185307179586 * c.tone[ch] * i / 48000.0;
+        re += m.samples[(size_t) (12000 + i) * m.numChannels + ch] * std::cos(w);
+        im += m.samples[(size_t) (12000 + i) * m.numChannels + ch] * std::sin(w);
+      }
+      const double level = 2.0 * std::sqrt(re * re + im * im) / 24000.0;
+      if (level < 0.2 || level > 0.3) {
+        std::printf("       channel %d: %.0f Hz at %.3f\n", ch, c.tone[ch], level);
+        placed = false;
+      }
+    }
+    check(placed, (std::string(c.name) + ": each in its place, as a WAV has them").c_str());
+  }
+
   std::string err;
   check(!sonore::CoreAudioFormat::read(sonoretest::tempPath("missing.m4a"), &d, &err) && !err.empty(),
         "a missing file: false, with a reason");
@@ -845,6 +916,25 @@ void testLame() {
     std::filesystem::create_directories(std::filesystem::u8path(dest).parent_path());
     check(lame.write(dest.c_str(), sine.data(), 22050, 2, kRate) && readBytes(dest) == mp3,
           "write(): to a UTF-8 path with spaces, the encoder's output verbatim");
+#if !defined(_WIN32)
+    // A disk with no room for the new one, as a limit on how large a file may be.
+    setEnv("SONORE_AUDIO_IO_FAKE_LAME", "large");
+    const std::string fresh = sonoretest::tempPath("lame-no-room.mp3");
+    std::remove(fresh.c_str());
+    struct rlimit before {};
+    getrlimit(RLIMIT_FSIZE, &before);
+    struct rlimit little = before;
+    little.rlim_cur = 1u << 20;
+    auto* const signalBefore = std::signal(SIGXFSZ, SIG_IGN);
+    setrlimit(RLIMIT_FSIZE, &little);
+    const bool over = lame.write(dest.c_str(), sine.data(), 22050, 2, kRate);
+    const bool anew = lame.write(fresh.c_str(), sine.data(), 22050, 2, kRate);
+    setrlimit(RLIMIT_FSIZE, &before);
+    std::signal(SIGXFSZ, signalBefore);
+    check(!over && lame.lastError() == "the destination could not be written" && readBytes(dest) == mp3,
+          "write(): with no room on the disk, the last export is still there");
+    check(!anew && readBytes(fresh).empty(), "and a new one is not left half-written");
+#endif
   }
   {
     setEnv("SONORE_AUDIO_IO_FAKE_LAME", "fail");
@@ -961,6 +1051,28 @@ void testThumbnailCache() {
       check(json == want, line.c_str());
     } else {
       std::printf("  --   no comma locale installed; the locale check is skipped\n");
+    }
+  }
+
+  section("AIFF and FLAC: a NaN in the sound written");
+  {
+    // Both have whole numbers only, and wrote it as the lowest one there is:
+    // a full-scale click in the export for one bad sample.
+    std::vector<float> bad(64, 0.25f);
+    bad[10] = std::numeric_limits<float>::quiet_NaN();
+    bad[20] = std::numeric_limits<float>::infinity();
+    bad[30] = -std::numeric_limits<float>::infinity();
+    const std::string aiffPath = sonoretest::tempPath("nan.aiff"), flacPath = sonoretest::tempPath("nan.flac");
+    for (int bits : {16, 24}) {
+      sonore::WavData a, f;
+      const bool ok = sonore::writeAiff(aiffPath.c_str(), bad.data(), bad.size(), 1, 48000, bits) &&
+                      sonore::writeFlac(flacPath.c_str(), bad.data(), bad.size(), 1, 48000, bits) &&
+                      sonore::readAudioFile(aiffPath.c_str(), &a) && sonore::readAudioFile(flacPath.c_str(), &f) &&
+                      a.samples.size() == bad.size() && f.samples.size() == bad.size();
+      check(ok && a.samples[10] == 0.0f && f.samples[10] == 0.0f, "is silence in the file");
+      check(ok && a.samples[20] > 0.999f && f.samples[20] > 0.999f && a.samples[30] == -1.0f &&
+                f.samples[30] == -1.0f && a.samples[11] == 0.25f && f.samples[11] == 0.25f,
+            "and an infinity is full scale, keeping its sign");
     }
   }
 
@@ -1254,6 +1366,34 @@ void testAudioCd() {
     check(CDToc::parse(enhanced.data(), enhanced.size(), &e) && !e.tracks[5].isAudio &&
               e.tracks[4].isAudio,
           "CONTROL bit 2 marks a data track (an Enhanced CD's last)");
+    check(e.trackLengthInSamples(4) == (80339LL - 63264 - 11400) * 588 &&
+              e.trackLengthInSamples(3) == (63264LL - 46442) * 588 &&
+              e.trackLengthInSamples(5) == (95312LL - 80339) * 588 && e.trackLengthInSamples(6) == -1,
+          "the song before it ends at its session's end, 11400 sectors short of the data");
+    check(toc.trackLengthInSamples(4) == (80339LL - 63264) * 588, "with no data track it goes on to the next");
+    // A drive's answer about sessions: how many, and the last one's first track.
+    auto answer = [](uint8_t sessions, uint8_t track) {
+      return std::vector<uint8_t>{0, 10, 1, sessions, 0, 0x14, track, 0, 0, 0, 0, 0};
+    };
+    std::vector<uint8_t> s = answer(1, 1);
+    CDToc one = e;
+    check(one.parseSessions(s.data(), s.size()) && one.trackLengthInSamples(4) == (80339LL - 63264) * 588,
+          "one session: nothing between its tracks, whatever they are");
+    s = answer(2, 3);
+    CDToc two = toc;
+    check(two.parseSessions(s.data(), s.size()) &&
+              two.trackLengthInSamples(1) == (32164LL - 15213 - 11400) * 588 &&
+              two.trackLengthInSamples(2) == (46442LL - 32164) * 588,
+          "a second session of more songs: the one before it is short");
+    s = answer(3, 5);
+    CDToc three = toc;
+    check(three.parseSessions(s.data(), s.size()) &&
+              three.trackLengthInSamples(3) == (63264LL - 46442 - 6900) * 588,
+          "a later session's gap is 6900, its lead-out being shorter");
+    s = answer(2, 9);
+    CDToc same = toc;
+    check(!same.parseSessions(s.data(), s.size()) && !same.parseSessions(s.data(), 11) && same.sessions == 0,
+          "a session that starts at a track the disc has not is refused");
   }
   {
     CDToc toc;
@@ -1316,8 +1456,20 @@ void testAudioCd() {
     const std::vector<uint8_t> b = sonore::cddetail::toCdAudio(s.data(), 44100, 2);
     check(b.size() == 300u * 2352u, "one second becomes the Red Book's four, in whole sectors");
     auto at = [&](size_t i) { return (int16_t) (uint16_t) (b[i * 2] | (b[i * 2 + 1] << 8)); };
-    check(at(0) == 32767 && at(1) == -32767 && at(2) == 16384 && at(3) == -16384,
-          "full scale and half scale, little-endian, rounded half away from zero");
+    check(at(0) == 32767 && at(1) == -32768 && at(2) == 16384 && at(3) == -16384,
+          "full scale and half scale, little-endian");
+    std::vector<uint8_t> every(65536 * 4);
+    for (int i = 0; i < 65536; ++i) {
+      every[(size_t) i * 4] = (uint8_t) i;
+      every[(size_t) i * 4 + 1] = (uint8_t) (i >> 8);
+      every[(size_t) i * 4 + 2] = (uint8_t) ~i;
+      every[(size_t) i * 4 + 3] = (uint8_t) (~i >> 8);
+    }
+    std::vector<float> read(65536 * 2);
+    sonore::cddetail::fromCdAudio(every.data(), 65536, read.data());
+    const std::vector<uint8_t> burned = sonore::cddetail::toCdAudio(read.data(), 65536, 2);
+    check(std::memcmp(burned.data(), every.data(), every.size()) == 0,
+          "each of the 65536 samples a disc can hold is burned as it was read");
     check(at(4) == 32767 && at(5) == 0, "over full scale clips; NaN is silence");
     const std::vector<float> longer = stereoSine(300 * 588 + 1);
     check(sonore::cddetail::toCdAudio(longer.data(), 300 * 588 + 1, 2).size() == 301u * 2352u,

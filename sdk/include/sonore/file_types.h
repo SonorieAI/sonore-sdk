@@ -74,6 +74,9 @@
 #include <io.h>
 #else
 #include <fcntl.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#endif
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -904,7 +907,7 @@ private:
 
 /**
  * The volumes mounted now, sorted: drive roots on Windows ("C:\\", "D:\\"),
- * "/" and the entries of /Volumes on macOS, and on Linux the mount points in
+ * on macOS "/" and the volumes the Finder shows, and on Linux the mount points in
  * /proc/self/mounts that hold files -- the kernel's own pseudo file systems
  * (proc, sysfs, cgroup, devpts...) and snap packages' squashfs images are left
  * out, since a snap refreshing itself is not a drive arriving.
@@ -914,9 +917,21 @@ inline std::vector<std::string> mountedVolumes() {
 #if defined(_WIN32)
   out = rootPaths();
 #elif defined(__APPLE__)
-  out.push_back("/");
-  for (const FileEntry& e : listDirectory("/Volumes", {}, true, false))
-    if (e.isDirectory) out.push_back(e.path);
+  // Asked of the system, not read from /Volumes. In there the startup disk
+  // is a second time, as a link to "/", and so is whatever macOS mounts for
+  // itself -- a Time Machine snapshot, an update -- which would be a drive
+  // arriving. The system marks its own "not for browsing". MNT_NOWAIT: a file
+  // server that has stopped answering is not waited for.
+  // (getfsstat, not getmntinfo, whose buffer every thread shares.)
+  std::vector<struct statfs> mounts;
+  int count = ::getfsstat(nullptr, 0, MNT_NOWAIT);
+  if (count > 0) {
+    mounts.resize((size_t) count + 8); // and any that arrive in between
+    count = ::getfsstat(mounts.data(), (int) (mounts.size() * sizeof(struct statfs)), MNT_NOWAIT);
+  }
+  for (int i = 0; i < count; ++i)
+    if (!(mounts[(size_t) i].f_flags & MNT_DONTBROWSE)) out.push_back(mounts[(size_t) i].f_mntonname);
+  if (std::find(out.begin(), out.end(), std::string("/")) == out.end()) out.push_back("/");
 #else
   std::FILE* f = std::fopen("/proc/self/mounts", "r");
   if (f) {
@@ -1005,7 +1020,15 @@ public:
     signal_ = std::make_shared<StopSignal>();
     // The thread holds its own reference to the signal: it is what the
     // thread reads after a callback, when the detector may be gone.
-    thread_ = std::thread([this, signal = signal_, interval = interval_] { run(*signal, interval); });
+    // Held until thread_ holds it: a callback that stopped or destroyed the
+    // detector read thread_ while this thread was still moving the new one
+    // into it.
+    assigned_.store(false, std::memory_order_relaxed);
+    thread_ = std::thread([this, signal = signal_, interval = interval_] {
+      while (!assigned_.load(std::memory_order_acquire)) std::this_thread::yield();
+      run(*signal, interval);
+    });
+    assigned_.store(true, std::memory_order_release);
   }
 
   /** Stops watching and waits for the thread to end: at most the poll and
@@ -1036,7 +1059,8 @@ public:
 
   /** Called on the detector's thread when the list changes. Calls onChange. */
   virtual void mountedVolumeListChanged() {
-    if (onChange) onChange();
+    const std::function<void()> handler = onChange; // a copy: it may destroy this, and the function with it
+    if (handler) handler();
   }
 
 private:
@@ -1078,6 +1102,7 @@ private:
 
   mutable std::mutex mutex_; // last_
   std::thread thread_;
+  std::atomic<bool> assigned_{false}; // thread_ holds the running thread (see start)
   std::shared_ptr<StopSignal> signal_; // the running thread's; null when stopped
   std::vector<std::string> last_;
   int interval_ = 1000;

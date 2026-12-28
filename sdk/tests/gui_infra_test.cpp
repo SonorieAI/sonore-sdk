@@ -21,6 +21,7 @@
 #include <sonore/gfx/movement_watcher.h>
 #include <sonore/gfx/paint_diagnostics.h>
 #include <sonore/gfx/relative_position.h>
+#include <sonore/gfx/external_drag.h>
 #include <sonore/gfx/text_drag.h>
 #include <sonore/gfx/vblank.h>
 #include <sonore/gfx/viewport.h>
@@ -922,6 +923,136 @@ struct FileTarget : Component {
 };
 #endif
 
+#if defined(_WIN32)
+/** Drags its files, or its text, out of the window on the first move. */
+struct ClipSource : Component {
+  std::vector<std::string> files;
+  std::string text;
+  int calls = 0, ups = 0;
+  bool began = false, taken = false;
+  Point upAt{0.0f, 0.0f};
+  void mouseDrag(const MouseEvent&) override {
+    if (calls > 0 || began) return;
+    const auto finished = [this](bool t) { ++calls; taken = t; };
+    began = text.empty() ? performExternalDragDropOfFiles(files, finished)
+                         : performExternalDragDropOfText(text, finished);
+  }
+  void mouseUp(const MouseEvent& e) override {
+    ++ups;
+    upAt = e.position;
+  }
+};
+
+/** The system's own drag, from one half of a window to the other. No button
+ *  is really down, so the system drops at once, wherever the pointer is: the
+ *  window is opened around it. The thread is OLE's. */
+static void testDragOut() {
+  section("files and text dragged out");
+  char temp[MAX_PATH] = {};
+  GetTempPathA(MAX_PATH, temp);
+  const std::string one = std::string(temp) + "sonore drag \xE2\x99\xAB 1.mid";
+  const std::string two = std::string(temp) + "sonore drag 2.wav";
+  for (const std::string& path : {one, two})
+    if (std::FILE* f = sonore::pathio::open(path.c_str(), "wb")) {
+      std::fputs("x", f);
+      std::fclose(f);
+    }
+  std::string forward = two;
+  for (char& c : forward)
+    if (c == '\\') c = '/';
+
+  POINT pointer{};
+  const bool havePointer = GetCursorPos(&pointer) != 0;
+  if (!havePointer) std::printf("  ---- no pointer on this desktop: the system's drag runs, and finds nobody ----\n");
+  for (int round = 0; round < 3; ++round) {
+    Component tree;
+    tree.setBounds({0, 0, 200, 100});
+    ClipSource source;
+    source.setBounds({0, 0, 60, 100});
+    FileTarget files;
+    TextField field;
+    files.setBounds({60, 0, 140, 100});
+    field.setBounds({60, 0, 140, 100});
+    tree.addChild(&source);
+    if (round == 0) {
+      source.files = {one, forward};
+      tree.addChild(&files);
+    } else if (round == 1) {
+      source.text = "h\xC3\xA9llo";
+      tree.addChild(&field);
+    } else {
+      source.files = {one}; // and nobody there who wants it
+    }
+    NativeWindow w;
+    if (!w.open(nullptr, tree, 200, 100)) {
+      check(false, "a window to drag in");
+      continue;
+    }
+    HWND hwnd = (HWND) w.handle();
+    check(!(GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES),
+          "what OLE is told nobody wants does not come the old way");
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    POINT middle{client.right * 13 / 20, client.bottom / 2};
+    ClientToScreen(hwnd, &middle);
+    RECT frame{};
+    GetWindowRect(hwnd, &frame);
+    SetWindowPos(hwnd, HWND_TOPMOST, frame.left + pointer.x - middle.x, frame.top + pointer.y - middle.y, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Should the drag not end by itself, Escape ends it.
+    std::atomic<bool> over{false};
+    const DWORD thread = GetCurrentThreadId();
+    std::thread watchdog([&] {
+      for (int i = 0; i < 100 && !over.load(); ++i) Sleep(50);
+      while (!over.load()) {
+        PostThreadMessageW(thread, WM_KEYDOWN, VK_ESCAPE, 0);
+        PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+        Sleep(100);
+      }
+    });
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(20, 20));
+    over = true;
+    watchdog.join();
+    char msg[300];
+    std::snprintf(msg, sizeof(msg), "(began %d, finished %d, taken %d, %d file(s), text \"%s\")", source.began,
+                  source.calls, source.taken, (int) files.got.size(), field.received.c_str());
+    if (!havePointer) {
+      check(source.began && source.calls == 1 && !source.taken, (std::string("the drag ends ") + msg).c_str());
+    } else if (round == 0) {
+      check(source.began && source.calls == 1 && source.taken, (std::string("the system drags two files ") + msg).c_str());
+      check(files.got.size() == 2 && files.got[0] == one && files.got[1] == two,
+            "...and they arrive by their whole names, one with a note in it");
+    } else if (round == 1) {
+      check(source.began && source.taken && field.received == source.text, (std::string("and text ") + msg).c_str());
+    } else {
+      check(source.began && source.calls == 1 && !source.taken, (std::string("not taken, it says so ") + msg).c_str());
+    }
+    check(source.ups == 1 && w.router() && !w.router()->captured(), "the component's own gesture is over, once");
+    w.close();
+  }
+
+  // The files by themselves, as a program they are dropped on reads them.
+  {
+    auto* data = new detail::OleFileDataObject({detail::oleWholePath(one), detail::oleWholePath(forward)});
+    std::vector<std::string> read;
+    check(detail::oleReadFiles(data, &read) && read.size() == 2 && read[0] == one && read[1] == two,
+          "both files are read back by their whole names, one with a note in it");
+    std::string text;
+    check(!detail::oleReadText(data, &text), "and no text");
+    data->Release();
+  }
+
+  int calls = 0;
+  check(!performExternalDragDropOfFiles({one, std::string(temp) + "sonore not there.mid"},
+                                        [&](bool) { ++calls; }) && calls == 0,
+        "a file that is not there is not dragged, nor the one beside it");
+  check(!performExternalDragDropOfFiles({}, [&](bool) { ++calls; }) && calls == 0, "nor are no files");
+  sonore::pathio::remove(one.c_str());
+  sonore::pathio::remove(two.c_str());
+}
+#endif
+
 static void testTextDrag() {
   section("TextDragAndDropTarget");
   Component root;
@@ -989,6 +1120,32 @@ static void testTextDrag() {
     check(dispatcher.drop("ext", {160, 20}) && survivor.received == "ext" && survivor.exits == 1,
           "the drop closes the enter/exit pair first, then delivers");
     check(!dispatcher.drop("ext", {50, 50}), "a drop over nothing interested is refused");
+
+    // A "drop it here" that is only there during a drag.
+    struct Overlay : TextField {
+      std::function<void()> onExit;
+      void textDragExit(const std::string&) override {
+        const std::function<void()> f = onExit;
+        if (f) f();
+      }
+    };
+    auto overlay = std::make_unique<Overlay>();
+    overlay->setBounds({0, 0, 100, 100});
+    overlay->onExit = [&] { overlay.reset(); };
+    outside.addChild(overlay.get());
+    dispatcher.dragMove("ext", {10, 10});
+    check(!dispatcher.drop("ext", {10, 10}) && !overlay && dispatcher.currentTarget() == nullptr,
+          "one that goes as the drag ends is not dropped on");
+    overlay = std::make_unique<Overlay>();
+    overlay->setBounds({0, 0, 50, 100});
+    auto beside = std::make_unique<TextField>();
+    beside->setBounds({50, 0, 50, 100});
+    overlay->onExit = [&] { beside.reset(); };
+    outside.addChild(overlay.get());
+    outside.addChild(beside.get());
+    dispatcher.dragMove("ext", {10, 10});
+    check(!dispatcher.dragMove("ext", {60, 10}) && !beside && dispatcher.currentTarget() == nullptr,
+          "nor one that the last target takes with it entered");
   }
 
 #if defined(_WIN32)
@@ -1087,6 +1244,8 @@ static void testTextDrag() {
       w.close();
     }
   }
+
+  testDragOut();
 
   // OLE keeps a reference of its own to the target while a drag is over the
   // window, and calls it again after the window closes under the drag. The
@@ -1197,6 +1356,26 @@ static void testRelative() {
   markers.setMarker("gutter", RelativeCoordinate(25.0));
   check(rectIs(c.bounds(), 25, 50, 550, 20), "changing a marker re-applies");
 
+  {
+    // A listener that takes the list with it, and the one after it. The list
+    // was read after that to see who else to tell.
+    struct Ends : MarkerList::Listener {
+      std::unique_ptr<MarkerList>* list = nullptr;
+      int told = 0;
+      void markersChanged(MarkerList*) override {
+        ++told;
+        if (list) list->reset();
+      }
+    };
+    auto going = std::make_unique<MarkerList>();
+    Ends first, second;
+    first.list = &going;
+    going->addListener(&first);
+    going->addListener(&second);
+    going->setMarker("m", RelativeCoordinate(1.0));
+    check(!going && first.told == 1 && second.told == 0, "a marker list deleted by a listener is not gone back to");
+  }
+
   MarkerList loop;
   loop.setMarker("m1", RelativeCoordinate("m2 + 1"));
   loop.setMarker("m2", RelativeCoordinate("m3 + 1"));
@@ -1207,6 +1386,19 @@ static void testRelative() {
   RelativeCoordinate("m1").resolve(loopScope, &why);
   check(why.find("circular") != std::string::npos && why.find("m1 -> m2 -> m3 -> m1") != std::string::npos,
         "a marker cycle is detected and named");
+  // Each marker uses the one before it twice: evaluated afresh every time,
+  // the last was 2^40 evaluations of the first.
+  MarkerList doubling;
+  doubling.setMarker("d0", RelativeCoordinate(1.0));
+  for (int i = 1; i <= 40; ++i) {
+    const std::string before = "d" + std::to_string(i - 1);
+    doubling.setMarker("d" + std::to_string(i), RelativeCoordinate(before + " + " + before));
+  }
+  RelativeScope doublingScope;
+  doublingScope.parent = &parent;
+  doublingScope.markers = {&doubling};
+  check(RelativeCoordinate("d40").resolve(doublingScope, &why) == std::ldexp(1.0, 40) && why.empty(),
+        "markers that each use the one before twice are worked out once each");
 
   // Two components each positioned against the other's x: a real cycle.
   x.setComponentID("x");
@@ -1437,6 +1629,39 @@ static void testMovementWatcher() {
     temp.reset();
     check(dying.getComponent() == nullptr, "a watched component destroyed first is forgotten");
   }
+  // What it was made for is closed by the news, and it goes with it.
+  for (int which = 0; which < 3; ++which) {
+    Component top, inside, elsewhere;
+    top.setBounds({0, 0, 300, 300});
+    elsewhere.setBounds({0, 0, 300, 300});
+    inside.setBounds({10, 10, 20, 20});
+    top.addChild(&inside);
+    MouseRouter window(elsewhere);
+    auto held = std::make_unique<ComponentMovementWatcher>(&inside);
+    int told = 0;
+    const std::string kept(64, 'k'); // in the callback itself, and read after it has deleted that
+    std::string read;
+    const auto close = [&held, &told, &read, kept] {
+      held.reset();
+      ++told;
+      read = kept;
+    };
+    if (which == 0) held->onPeerChanged = close;
+    else if (which == 1) held->onMovedOrResized = [close](bool, bool) { close(); };
+    else held->onVisibilityChanged = close;
+    // One call that is all three: another window, another place, and hidden.
+    elsewhere.setVisible(which != 2);
+    if (which == 1) inside.setBounds({40, 10, 20, 20});
+    if (which != 1) {
+      top.removeChild(&inside);
+      elsewhere.addChild(&inside);
+    }
+    if (which == 2) inside.setVisible(false);
+    check(told == 1 && !held && read == kept,
+          which == 0   ? "a watcher may be deleted by the news that its window changed"
+          : which == 1 ? "or that it moved"
+                       : "or that it was hidden");
+  }
 }
 
 // ── 10. Springs ─────────────────────────────────────────────────────────────
@@ -1658,6 +1883,66 @@ static void testMomentum() {
   router.mouseMove({100, 50});
   router.mouseUp({100, 50});
   check(viewport.viewPositionY() > before, "but does in 'all' mode");
+  while (scroller.tick(now += 1.0 / 60.0)) {}
+
+  // A button in the list: it moves with the finger, so the release is on it.
+  viewport.setViewPosition(0.0f, 0.0f);
+  Button button("Load");
+  button.setBounds({0, 100, 190, 60});
+  int clicks = 0;
+  button.onClick = [&] { ++clicks; };
+  content.addChild(&button);
+  const auto flick = [&](float dy) {
+    router.mouseDown({50, 120});
+    for (int i = 1; i <= 5; ++i) {
+      now += 0.01;
+      router.mouseMove({50, 120.0f + dy * (float) i / 5.0f});
+    }
+    router.mouseUp({50, 120.0f + dy});
+  };
+  flick(-60.0f);
+  check(clicks == 0 && std::fabs(viewport.viewPositionY() - 60.0f) < 0.5f && scroller.isCoasting(),
+        "a list flicked by one of its buttons scrolls, and does not press it");
+  // The coast is the scroller's until something else moves the view.
+  scroller.tick(now += 1.0 / 60.0);
+  const float coasting = viewport.viewPositionY();
+  router.mouseWheel({50, 120}, -2.0f);
+  const float wheeled = viewport.viewPositionY();
+  const bool still = scroller.tick(now += 1.0 / 60.0);
+  check(coasting > 60.0f && wheeled > coasting + 90.0f && viewport.viewPositionY() == wheeled && !still,
+        "the wheel during a coast ends it, and the view stays where it was put");
+  viewport.setViewPosition(0.0f, 0.0f);
+  flick(3.0f);
+  check(clicks == 1 && viewport.viewPositionY() == 0.0f, "a tap that trembles still presses the button");
+  // A slider whose gesture ends when the list takes the press, and whose owner
+  // then takes the whole list away, scroller and all.
+  {
+    auto page = std::make_unique<Component>();
+    page->setBounds({0, 0, 200, 200});
+    auto inner = std::make_unique<Viewport>();
+    inner->setBounds({0, 0, 200, 200});
+    auto list = std::make_unique<Component>();
+    list->setBounds({0, 0, 190, 2000});
+    auto slider = std::make_unique<Slider>();
+    slider->setBounds({0, 100, 190, 60});
+    list->addChild(slider.get());
+    inner->setViewedComponent(list.get());
+    page->addChild(inner.get());
+    root.addChild(page.get());
+    auto own = std::make_unique<ViewportDragScroller>(*inner, ViewportDragScroller::ScrollOnDragMode::all);
+    int ended = 0;
+    slider->onDragEnd = [&] { ++ended; };
+    flick(-60.0f);
+    check(ended == 1, "a slider the list is scrolled by has its gesture ended, once");
+    inner->setViewPosition(0.0f, 0.0f);
+    slider->onDragEnd = [&] {
+      own.reset();
+      root.removeChild(page.get());
+      inner.reset();
+    };
+    flick(-60.0f);
+    check(!own && !router.captured(), "...and may take the list and its scroller away as it does");
+  }
 }
 
 // ── 12. VBlankAttachment ────────────────────────────────────────────────────
@@ -1680,6 +1965,16 @@ static void pumpUntil(std::chrono::steady_clock::time_point until) {
 
 static void testVBlank() {
   section("VBlankAttachment");
+  {
+    // What a sleeping display does, which no test can ask one for.
+    sonore::gfx::detail::RefreshWaits waits;
+    const bool late = waits.isAsleep(0.00001), then = waits.isAsleep(0.0027);
+    check(!late && !then, "one short wait is a thread that came late, not a display asleep");
+    const bool first = waits.isAsleep(0.00001), second = waits.isAsleep(0.00001);
+    const bool on = waits.isAsleep(0.00001), awake = waits.isAsleep(0.001);
+    check(!first && second && on && !awake,
+          "waits that keep returning at once are a display asleep, until one does not");
+  }
   const double rate = VBlankAttachment::displayRefreshRate();
   std::printf("       display refresh rate reported: %.2f Hz\n", rate);
   check(rate >= 20.0 && rate <= 500.0, "a plausible refresh rate");
@@ -1721,7 +2016,9 @@ static void testVBlank() {
       std::printf("       backend: %s; %d callbacks in %.3f s = %.2f Hz (by timestamps %.2f Hz)\n",
                   VBlankAttachment::backendName(), fired, elapsed, measured, stampRate);
       tooFast = measured >= rate * 1.4;
-      atRate = measured > rate * 0.6 && !tooFast;
+      // A display that is asleep is paced by Sleep(), whose tick is 15.6 ms.
+      const bool paced = std::string(VBlankAttachment::backendName()) == "timer";
+      atRate = measured > (paced ? 20.0 : rate * 0.6) && !tooFast;
     }
     check(atRate && !tooFast, "callbacks arrive at the display's rate (within 40 %), never faster");
     check(firedNowhere == 0, "an attachment whose component is in no window is not called");

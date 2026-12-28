@@ -79,7 +79,7 @@ public:
    *  clears the tank as reset() does. No allocation: every line is a fixed
    *  array. The channel count is not read: the plate is always stereo. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     scale_ = sr_ / kPaperRate;
     if (scale_ > kMaxScale) scale_ = kMaxScale; // sized for 384 kHz
     scaleTaps();
@@ -137,14 +137,22 @@ public:
     phL_ = 0.0f;
     phR_ = 0.25f;
   }
-  /** The tail's length to `floorDb`, for the host's tail report. */
+  /** The tail's length to `floorDb`, for the host's tail report: the laps, and
+   *  after them the ringing of the slowest section that is always heard, the
+   *  modulated allpass of the right half. With little decay that is all there
+   *  is: counted in laps alone, a plate with a decay of 0 gave a quarter of
+   *  its real length, and an export was cut off there. */
   int tailSamples(float floorDb = -80.0f) const {
     // In double and capped: at the documented 0.9999 a lap loses 0.002 dB,
     // and the float product ran past INT_MAX at 192 kHz -- converting that
     // to int is undefined, and it came out as -2147481728.
     const double perLapDb = 40.0 * std::log10(params_.decay < 1e-4f ? 1e-4 : (double) params_.decay);
     if (!(perLapDb < 0.0)) return 2147483647; // a loop gain of 1 never decays
-    const double samples = (double) floorDb / perLapDb * kLapSeconds * sr_ + pre_;
+    const double ring = (double) floorDb / (20.0 * std::log10(0.70)) * 908.0 / kPaperRate;
+    // A fifth over: a lap is that long on average, and longer at the pitches the
+    // allpasses in it hold back, which are the last to be heard.
+    const double laps = (double) floorDb / perLapDb;
+    const double samples = (1.2 * laps * kLapSeconds + ring) * sr_ + pre_;
     return samples < 2147483647.0 ? (int) samples : 2147483647;
   }
 

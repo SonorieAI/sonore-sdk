@@ -54,7 +54,7 @@ public:
    *  clears their state. No allocation, but it calls tan and pow: once per
    *  rate change, not per block. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     design();
     reset();
   }
@@ -74,9 +74,13 @@ private:
     // fit implies, not 0.5). Reproduces the published 48 kHz coefficients
     // 1.53512485958697, -2.69169618940638, 1.19839281085285 /
     // -1.69065929318241, 0.73248077421585.
+    // Each corner held under 0.45 of the rate, which moves nothing above
+    // 3.8 kHz: past Nyquist tan() wraps, and at 100 Hz the shelf's poles sat
+    // outside the unit circle and the meter read infinity.
+    const auto warped = [fs](double f0) { return std::tan((double) kPi * (f0 < 0.45 * fs ? f0 : 0.45 * fs) / fs); };
     {
       const double f0 = 1681.974450955533, G = 3.999843853973347, Q = 0.7071752369554196;
-      const double K = std::tan((double) kPi * f0 / fs);
+      const double K = warped(f0);
       const double Vh = std::pow(10.0, G / 20.0);
       const double Vb = std::pow(Vh, 0.4996667741545416);
       const double a0 = 1.0 + K / Q + K * K;
@@ -89,7 +93,7 @@ private:
     // passband gain that leaves is part of the calibration.
     {
       const double f0 = 38.13547087602444, Q = 0.5003270373238773;
-      const double K = std::tan((double) kPi * f0 / fs);
+      const double K = warped(f0);
       const double a0 = 1.0 + K / Q + K * K;
       highpass_.setCoefficients(1.0, -2.0, 1.0, 2.0 * (K * K - 1.0) / a0, (1.0 - K / Q + K * K) / a0);
     }
@@ -145,7 +149,7 @@ public:
    *  setChannelWeight() overrode. Allocates nothing: every buffer is a
    *  fixed-size member. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     channels_ = (int) spec.numChannels;
     if (channels_ > MaxChannels) channels_ = MaxChannels;
     if (channels_ < 1) channels_ = 1;
@@ -294,8 +298,12 @@ public:
     count = 0;
     for (int i = from; i < kBins; ++i) count += rangeHist_[i];
     if (count < 2) return 0.0f;
-    // Percentiles by walking the counts.
-    const double p10 = (double) count * 0.10, p95 = (double) count * 0.95;
+    // Percentiles by walking the counts, to the reading Tech 3342's own code
+    // picks: number round((n - 1) p) of the sorted list, counted from 0. Read
+    // as the first to reach n p, it was one reading low: nothing over a
+    // programme, up to 2 LU over the twenty readings of a five second clip.
+    const double p10 = std::floor((double) (count - 1) * 0.10 + 0.5) + 1.0;
+    const double p95 = std::floor((double) (count - 1) * 0.95 + 0.5) + 1.0;
     double seen = 0.0;
     float lo = kSilence, hi = kSilence;
     bool haveLo = false;
@@ -332,14 +340,22 @@ private:
   void defaultWeights() {
     float standard[MaxChannels];
     for (int c = 0; c < MaxChannels; ++c) standard[c] = 1.0f;
-    // `if constexpr` so a meter sized for stereo never even compiles the
-    // 5.1 branch -- gcc's -Warray-bounds correctly points out that
-    // standard[5] does not exist in a LoudnessMeter<2>.
-    if constexpr (MaxChannels >= 6) {
-      if (channels_ == 6) {
-        standard[3] = 0.0f;  // LFE
-        standard[4] = 1.41f; // Ls
-        standard[5] = 1.41f; // Rs
+    // By what each channel IS in the layout this width means everywhere else
+    // in the SDK (defaultChannelMask): no LFE, and the surrounds 1.5 dB up.
+    // Those are the speakers at the side -- where a layout has none, the back
+    // pair stands there; BS.1770-4's own table puts the back pair of a 7.1 at
+    // 1.0. Only 5.1 used to be known, so a 7.1 mix was measured with its LFE
+    // in and a 5.0 one with its surrounds down.
+    if (channels_ >= 5) {
+      uint8_t roles[8] = {};
+      const uint32_t n = rolesFromMask(defaultChannelMask((uint32_t) channels_), roles, 8);
+      bool sides = false;
+      for (uint32_t c = 0; c < n; ++c) sides = sides || roles[c] == kChannelSL;
+      for (uint32_t c = 0; c < n && (int) c < channels_ && (int) c < MaxChannels; ++c) {
+        const uint8_t role = roles[c];
+        if (role == kChannelLFE) standard[c] = 0.0f;
+        else if (sides ? (role == kChannelSL || role == kChannelSR)
+                       : (role == kChannelBL || role == kChannelBR)) standard[c] = 1.41f;
       }
     }
     for (int c = 0; c < MaxChannels; ++c)
@@ -395,6 +411,8 @@ public:
    *  stretch kHalf - 1 samples behind it -- where the interpolator's points
    *  are -- and holds the maximum until reset(). [audio thread] */
   inline float process(float x) {
+    // Not audio, so not a peak: held, it was the reading until a reset.
+    if (!(std::fabs(x) <= 1e18f)) x = 0.0f;
     // Written twice, a ring's length apart, so the last kTaps samples are
     // always CONTIGUOUS starting at write_+1 -- no modulo in the inner loop,
     // which at 48 multiplies per sample is the difference between a meter
@@ -483,7 +501,7 @@ class CorrelationMeter {
 public:
   /** The rate in Hz (1 or less is taken as 48000); recomputes the averaging
    *  coefficient for the current setTime(). Keeps the averages. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setTime(windowMs_); }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); setTime(windowMs_); }
   /** Averaging time. 300 ms is what hardware meters use. */
   void setTime(float ms) {
     windowMs_ = ms > 1.0f ? ms : 1.0f;

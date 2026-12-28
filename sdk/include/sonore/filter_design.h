@@ -186,13 +186,14 @@ inline BilinearCoefficients bilinearCoefficients(double b2, double b1, double b0
   return out;
 }
 
-/** bilinearCoefficients() written into a float Biquad. A degenerate result
- *  leaves `out` as it was. Its state is not cleared. */
+/** bilinearCoefficients() written into a Biquad, in double as it keeps
+ *  them. A degenerate result leaves `out` as it was. Its state is not
+ *  cleared. */
 inline void bilinearSection(double b2, double b1, double b0, double a2, double a1, double a0,
                             double cutoffHz, double sampleRate, Biquad& out) {
   const BilinearCoefficients k = bilinearCoefficients(b2, b1, b0, a2, a1, a0, cutoffHz, sampleRate);
   if (!k.ok) return;
-  out.setCoefficients((float) k.b0, (float) k.b1, (float) k.b2, (float) k.a1, (float) k.a2);
+  out.setCoefficientsDouble(k.b0, k.b1, k.b2, k.a1, k.a2);
 }
 
 /** As above, into a double-precision IirSection: the form to use for a
@@ -221,8 +222,7 @@ inline void bilinearFirstOrder(double b1, double b0, double a1, double a0, doubl
   const double c = 1.0 / std::tan(pi * cutoffHz / sampleRate);
   const double na0 = a1 * c + a0;
   if (std::fabs(na0) < 1e-30) return;
-  out.setCoefficients((float) ((b1 * c + b0) / na0), (float) ((b0 - b1 * c) / na0), 0.0f,
-                      (float) ((a0 - a1 * c) / na0), 0.0f);
+  out.setCoefficientsDouble((b1 * c + b0) / na0, (b0 - b1 * c) / na0, 0.0, (a0 - a1 * c) / na0, 0.0);
 }
 
 /** As above, into a double-precision IirSection. A degenerate denominator
@@ -421,11 +421,11 @@ public:
    *  pair of the highest order. An odd order's real pole has its own. */
   static constexpr int kMaxSections = (MaxOrder + 1) / 2;
 
-  /** The rate in Hz; 0 or less means 48 kHz. Set it before designing: a
+  /** The rate in Hz; 1 or less, or not a number, means 48 kHz. Set it before designing: a
    *  design is made for the rate set at the time, and a later change does
    *  not redesign, so design again after it. */
   void setSampleRate(T sr) {
-    sr_ = sr > T(0.0) ? sr : T(48000.0);
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < kMaxSections; ++i) sections_[i].setSampleRate(sr_);
     onePole_.setSampleRate(sr_);
   }

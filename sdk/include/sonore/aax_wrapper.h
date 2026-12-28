@@ -56,9 +56,11 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -178,6 +180,11 @@ inline bool isBypassId(AAX_CParamID id) {
  *  instrument's bypass as its own mute. */
 inline bool hasBypass() { return !kDesc.isInstrument; }
 
+/** Avid's SDK renamed these two between 2.8 and 2.10 (AAX_EPlugInCategory_...
+ *  became AAX_ePlugInCategory_...); the numbers are what the host reads. */
+constexpr uint32_t kCategoryEffect = 0x00002000;
+constexpr uint32_t kCategoryMidiEffect = 0x00010000;
+
 /** Where Pro Tools files the plugin in its menus, from the descriptor's
  *  category word. An instrument is a software generator whatever it says. */
 inline uint32_t categoryOf() {
@@ -200,8 +207,8 @@ inline uint32_t categoryOf() {
   if (has("dither")) return AAX_ePlugInCategory_Dither;
   if (has("spatial") || has("pan") || has("stereo") || has("imag"))
     return AAX_ePlugInCategory_SoundField;
-  if (kDesc.producesMidi) return AAX_ePlugInCategory_MIDIEffect;
-  return AAX_ePlugInCategory_Effect;
+  if (kDesc.producesMidi) return kCategoryMidiEffect;
+  return kCategoryEffect;
 }
 
 /** "1.2.3" packed as AU packs it: major << 16 | minor << 8 | patch. */
@@ -315,13 +322,37 @@ inline bool takesSidechain() {
   return clapwrap::TakesSidechain<SonoreDsp>::value && !kDesc.isInstrument;
 }
 
+/** How many aux stems the host took when the plugin described itself. One
+ *  that has no aux outputs refuses them, and gives no buffers for them. */
+inline std::atomic<uint32_t>& auxStemsTaken() {
+  static std::atomic<uint32_t> taken{0xffffffffu};
+  return taken;
+}
+
 /** Pro Tools gives aux outputs as mono or stereo stems only, so a wider aux
  *  bus is not offered, and the buses after it are not either: they are
  *  addressed by position in one array, and skipping one would move the rest. */
 inline uint32_t auxStemCount() {
+  const uint32_t taken = auxStemsTaken().load(std::memory_order_relaxed);
   uint32_t n = 0;
-  while (n < clapwrap::numAuxOutputs() && clapwrap::auxBusChannels(n) <= 2) ++n;
+  while (n < clapwrap::numAuxOutputs() && n < taken && clapwrap::auxBusChannels(n) <= 2) ++n;
   return n;
+}
+
+/**
+ * Where the bar began, in ticks, for a position `at` ticks into the song that
+ * the host says is beat `beats` of its bar and `into` after that beat. In what
+ * unit it does not say: Avid calls them display ticks, which are 960 to the
+ * quarter where every other tick is 960,000, and they are also read as the
+ * fine ones. Both are tried. A bar begins on a 64th note, so where it begins
+ * tells which it was -- and puts right what the coarse ticks round away.
+ */
+inline double barStartTicks(double at, int32_t beats, int64_t into, double perQuarter, double perBeat) {
+  const double beat = at - (double) (beats - 1) * perBeat, grid = perQuarter / 16.0, unit = perQuarter / 960.0;
+  const auto onGrid = [&](double ticks) { return std::floor(ticks / grid + 0.5) * grid; };
+  const double coarse = beat - (double) into * unit, fine = beat - (double) into;
+  const double from = (double) into * unit < perBeat && std::fabs(coarse - onGrid(coarse)) <= unit + 1.0 ? coarse : fine;
+  return std::fabs(from - onGrid(from)) <= unit + 1.0 ? onGrid(from) : from;
 }
 
 // The most frames one call brings. AAX Native's largest buffer is 1024
@@ -347,11 +378,15 @@ public:
 
   Effect() {
     for (int i = 0; i < SONORE_NUM_PARAMS && i < kDesc.numParams; ++i)
-      shared.params[i] = kDesc.params[i].defaultValue;
+      readingShown[i] = shared.params[i] = kDesc.params[i].defaultValue;
     // A preset loaded from the editor reaches the host through this object's
     // parameters, not through a clap host -- the shared instance has none.
     shared.formatContext = this;
-    shared.onOwnStateLoad = [](void* context) { static_cast<Effect*>(context)->syncHostParams(); };
+    shared.onParamsReplaced = [](void* context) { static_cast<Effect*>(context)->editsReplaced(); };
+    shared.onOwnStateLoad = [](void* context) {
+      static_cast<Effect*>(context)->syncHostParams();
+      static_cast<Effect*>(context)->tellHostReplacedEdits();
+    };
     shared.onPresetSelected = [](void* context) { static_cast<Effect*>(context)->syncHostParams(); };
   }
 
@@ -441,10 +476,40 @@ public:
 
   // ── Parameters ─────────────────────────────────────────────────────────────
 
+  /**
+   * [main thread] The user moved `index` on the plugin's own face, where it
+   * already is `plain`. The host is asked for it, and answers with
+   * UpdateParameterNormalizedValue when it gets to it.
+   *
+   * By then the control may have moved on. A drag's answers walked the knob
+   * back through where it had been, and one that came after a preset, an undo
+   * or a session put that one control back over it. So what was asked for is
+   * remembered: an answer to anything but the newest edit is not news, nor is
+   * one to an edit that a load has replaced.
+   */
+  void editByUser(int index, float plain) {
+    const ParamInfo& p = kDesc.params[index];
+    // As the AAX library is about to send it: through the taper and back.
+    const Taper taper(index);
+    const double asked = taper.RealToNormalized(
+        taper.NormalizedToReal(toNormalisedValue(p, clampToRange(p, plain))));
+    {
+      std::lock_guard<std::mutex> lock(editsLock);
+      std::vector<AskedEdit>& asks = asked_[index];
+      if (asks.size() >= 512) asks.erase(asks.begin()); // a host that never answers
+      asks.push_back({asked, false});
+    }
+    SetParameterNormalizedValue(paramId(index), asked);
+  }
+
   /** Every change, from automation, the host's controls or our own editor, as
    *  the host settles it: into the value the audio thread reads. */
   AAX_Result UpdateParameterNormalizedValue(AAX_CParamID id, double value,
                                             AAX_EUpdateSource source) override {
+    const int edited = paramIndexOf(id);
+    if (edited >= 0 && isOldNews(edited, value)) // the host is answered with where it is now
+      return AAX_CEffectParameters::UpdateParameterNormalizedValue(
+          id, toNormalisedValue(kDesc.params[edited], shared.params[edited]), source);
     const AAX_Result result = AAX_CEffectParameters::UpdateParameterNormalizedValue(id, value, source);
     if (result != AAX_SUCCESS) return result;
     if (isBypassId(id)) {
@@ -470,7 +535,7 @@ public:
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
       const ParamInfo& p = kDesc.params[i];
       AAX_CEffectParameters::UpdateParameterNormalizedValue(
-          paramId(i), toNormalisedValue(p, (float) shared.params[i]), AAX_eUpdateSource_Chunk);
+          paramId(i), toNormalisedValue(p, clapwrap::shownValue(shared, i)), AAX_eUpdateSource_Chunk);
     }
     ++mNumPlugInChanges;
   }
@@ -533,21 +598,31 @@ public:
     });
     shared.bypass.engaged = bypassed;
     if (!ok) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
+    // What this instance says of the same sound need not be what the chunk
+    // did: an update saves one more key, a sampler finds its file elsewhere.
+    clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + total), &chunkSound);
+    chunkPlaysAs = clapwrap::presetSoundHash(&shared);
     syncHostParams();
     return AAX_SUCCESS;
   }
 
-  /** Pro Tools' compare light: is the plugin still at the chunk it was given? */
+  /** Pro Tools' compare light: does the plugin still sound as the chunk does?
+   *  The window's size and the insert's bypass are in the chunk and are no
+   *  such difference: compared byte for byte, either one lit it. */
   AAX_Result CompareActiveChunk(const AAX_SPlugInChunk* chunk, AAX_CBoolean* equal) const override {
     if (!chunk || !equal) return AAX_ERROR_NULL_ARGUMENT;
     if (chunk->fChunkID != kChunkId) {
-      *equal = false;
+      *equal = true; // not one of ours: as Avid's library, no light for it
       return AAX_SUCCESS;
     }
-    std::vector<uint8_t> now;
-    saveBlob(now);
-    *equal = chunk->fSize == (int32_t) now.size() &&
-             std::memcmp(chunk->fData, now.data(), now.size()) == 0;
+    *equal = false;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(chunk->fData);
+    uint64_t theirs = 0;
+    if (chunk->fSize < 0 ||
+        !clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + chunk->fSize), &theirs))
+      return AAX_SUCCESS;
+    const uint64_t now = clapwrap::presetSoundHash(&shared);
+    *equal = now == theirs || (theirs == chunkSound && now == chunkPlaysAs);
     return AAX_SUCCESS;
   }
 
@@ -567,6 +642,16 @@ public:
     // the session is offered for saving.
     if (stateDirtyPending.exchange(false, std::memory_order_acq_rel)) ++mNumPlugInChanges;
     clapwrap::reportOutputGuard(&shared);
+    // The readings that moved, as current values and not edits (see
+    // syncHostParams).
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+      if (!clapwrap::isReadout(i)) continue;
+      const float reading = clapwrap::shownValue(shared, i);
+      if (readingShown[i] == reading) continue;
+      readingShown[i] = reading;
+      AAX_CEffectParameters::UpdateParameterNormalizedValue(
+          paramId(i), toNormalisedValue(kDesc.params[i], reading), AAX_eUpdateSource_Chunk);
+    }
     return AAX_CEffectParameters::TimerWakeup();
   }
 
@@ -628,6 +713,48 @@ public:
   }
 
 private:
+  /** An edit the host was asked for and has not answered. `replaced`: a load
+   *  has gone over it since. A lock, and not on the audio thread: the AAX
+   *  library takes one of its own for every value it is given. */
+  struct AskedEdit {
+    double value;
+    bool replaced;
+  };
+  std::mutex editsLock;
+  std::vector<AskedEdit> asked_[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+
+  /** Is `value` the host's answer to an edit that is no longer the newest? */
+  bool isOldNews(int index, double value) {
+    std::lock_guard<std::mutex> lock(editsLock);
+    std::vector<AskedEdit>& asks = asked_[index];
+    for (size_t i = 0; i < asks.size(); ++i) {
+      if (std::fabs(asks[i].value - value) >= 1e-6) continue; // a host may keep it as a float
+      const bool old = asks[i].replaced || i + 1 < asks.size();
+      asks.erase(asks.begin(), asks.begin() + (std::ptrdiff_t) i + 1); // answered, with those before it
+      return old;
+    }
+    return false; // the host's own: automation, a control surface, its undo
+  }
+  /** [main thread] Every value is about to be replaced. */
+  void editsReplaced() {
+    std::lock_guard<std::mutex> lock(editsLock);
+    for (auto& asks : asked_)
+      for (AskedEdit& a : asks) a.replaced = true;
+  }
+  /** [main thread] After a load of the plugin's own: the host holds edits the
+   *  load replaced, and would keep them. It is asked for what those controls
+   *  are now -- those alone, or a preset would write every automation lane. */
+  void tellHostReplacedEdits() {
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+      bool owed;
+      {
+        std::lock_guard<std::mutex> lock(editsLock);
+        owed = !asked_[i].empty() && asked_[i].back().replaced;
+      }
+      if (owed) editByUser(i, shared.params[i]);
+    }
+  }
+
   /** [audio thread] Notes and controllers from Pro Tools' MIDI node, at their
    *  offsets within the call. */
   void readMidi(AAX_IMIDINode* node, int32_t frames) {
@@ -652,8 +779,10 @@ private:
     while (shared.uiEvents.pop(&e)) {
       switch (e.kind) {
         case UiEventQueue::Event::Kind::ParamSet:
-          if (e.index >= 0 && e.index < SONORE_NUM_PARAMS)
-            shared.params[e.index] = clampToRange(kDesc.params[e.index], e.value);
+          // Written on the main thread already, before it was queued. Written
+          // again here it went over whatever the host had set since: a knob
+          // turned while stopped, undone in the host, came back at the next
+          // block.
           break;
         case UiEventQueue::Event::Kind::NoteOn: {
           const int velocity = (int) e.value;
@@ -663,6 +792,9 @@ private:
         case UiEventQueue::Event::Kind::NoteOff:
           shared.midi.addEvent(MidiMessage::noteOff(0, e.index), 0);
           break;
+        case UiEventQueue::Event::Kind::Midi:
+          shared.midi.addEvent(e.message(), 0);
+          break;
         default:
           break;
       }
@@ -671,7 +803,12 @@ private:
 
   /** [audio thread] The host's timeline. Pro Tools counts in ticks, 960,000
    *  to the quarter note, and says where the bar starts as bars, beats and
-   *  ticks into the beat; everything else in TransportInfo is quarter notes. */
+   *  ticks into the beat; everything else in TransportInfo is quarter notes.
+   *
+   *  All of it from one place, the sample this call begins at: Pro Tools'
+   *  "current" tick is where its playhead is, which delay compensation moves
+   *  away from the audio. That sample is only told while playing; stopped, it
+   *  is where the selection starts. */
   TransportInfo readTransport() {
     TransportInfo info;
     const AAX_ITransport* t = Transport();
@@ -688,10 +825,19 @@ private:
     }
     bool playing = false;
     if (t->IsTransportPlaying(&playing) == AAX_SUCCESS) info.isPlaying = playing;
+    int64_t sample = 0;
+    const bool haveSample = (playing ? t->GetCurrentNativeSampleLocation(&sample)
+                                     : t->GetTimelineSelectionStartPosition(&sample)) == AAX_SUCCESS;
+    if (haveSample && shared.sampleRate > 0.0) {
+      info.positionSeconds = (double) sample / shared.sampleRate;
+      info.hasSeconds = true;
+    }
+    bool haveBar = false;
     uint32_t perQuarter = 0;
     int64_t ticks = 0;
+    const bool ofSample = haveSample && t->GetCustomTickPosition(&ticks, sample) == AAX_SUCCESS;
     if (t->GetTicksPerQuarter(&perQuarter) == AAX_SUCCESS && perQuarter > 0 &&
-        t->GetCurrentTickPosition(&ticks) == AAX_SUCCESS) {
+        (ofSample || t->GetCurrentTickPosition(&ticks) == AAX_SUCCESS)) {
       info.positionBeats = (double) ticks / (double) perQuarter;
       info.hasBeats = true;
       bool looping = false;
@@ -704,23 +850,18 @@ private:
           info.hasLoop = true;
         }
       }
-      int64_t sample = 0;
       int32_t bars = 0, beats = 0;
       int64_t beatTicks = 0;
       uint32_t perBeat = 0;
-      if (t->GetCurrentNativeSampleLocation(&sample) == AAX_SUCCESS) {
-        if (shared.sampleRate > 0.0) {
-          info.positionSeconds = (double) sample / shared.sampleRate;
-          info.hasSeconds = true;
-        }
-        if (t->GetBarBeatPosition(&bars, &beats, &beatTicks, sample) == AAX_SUCCESS &&
-            t->GetCurrentTicksPerBeat(&perBeat) == AAX_SUCCESS && bars > 0 && beats > 0) {
-          const double intoBar = ((double) (beats - 1) * perBeat + (double) beatTicks) / perQuarter;
-          info.barStartBeats = info.positionBeats - intoBar;
-          info.barNumber = bars - 1;
-        }
+      if (ofSample && t->GetBarBeatPosition(&bars, &beats, &beatTicks, sample) == AAX_SUCCESS &&
+          t->GetCurrentTicksPerBeat(&perBeat) == AAX_SUCCESS && bars > 0 && beats > 0) {
+        info.barStartBeats = barStartTicks((double) ticks, beats, beatTicks, perQuarter, perBeat) / perQuarter;
+        info.barNumber = bars - 1;
+        haveBar = true;
       }
     }
+    transportdetail::keepFinite(info); // a number that is not finite is not sent
+    if (!haveBar) transportdetail::complete(info); // the bar from the position and the meter
     return info;
   }
 
@@ -746,14 +887,16 @@ private:
     // context names. Copied, so the DSP gets the two-channel block every
     // format gives it and cannot write into the host's input.
     float* scChans[2] = {nullptr, nullptr};
+    bool keyInUse = true;
     if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value) {
       if (!kDesc.isInstrument) {
         scChans[0] = scScratch[0].data();
         scChans[1] = scScratch[1].data();
         std::memset(scChans[0], 0, sizeof(float) * frames);
         const int32_t index = ctx->sideChain ? *ctx->sideChain : -1;
-        if (ctx->inputs && index >= (int32_t) nch && sidechainConnected.load(std::memory_order_relaxed) &&
-            ctx->inputs[index])
+        keyInUse = ctx->inputs && index >= (int32_t) nch &&
+                   sidechainConnected.load(std::memory_order_relaxed) && ctx->inputs[index];
+        if (keyInUse)
           std::memcpy(scChans[0], ctx->inputs[index] + offset, sizeof(float) * frames);
         std::memcpy(scChans[1], scChans[0], sizeof(float) * frames);
       }
@@ -764,7 +907,7 @@ private:
     clapwrap::bypassCapture(shared.bypass, chans, nch, frames);
     shared.spectrumIn.push(chans, nch, frames);
     AudioBlock<float> block(chans, nch, (size_t) frames);
-    AudioBlock<float> scBlock(scChans, 2, scChans[0] ? (size_t) frames : 0);
+    AudioBlock<float> scBlock(scChans, scChans[0] ? 2 : 0, scChans[0] ? (size_t) frames : 0);
 
     // Aux stems write straight into the host's buffers, after the main ones.
     // A host that described them and then gave no buffer gets none written:
@@ -817,12 +960,13 @@ private:
                       numRoles ? roles : nullptr,
                       &shared.expression,
                       nullptr, // every aux stem Pro Tools gives is in use
-                      true,
+                      keyInUse,
                       shared.offline};
     trackNotes(shared.notes, pc.midi);
     if (clapwrap::WantsTransport<SonoreDsp>::value)
       clapwrap::sendTransport(shared.dsp, readTransport());
-    clapwrap::runDspCtx(shared.dsp, pc, shared.paramsBlock);
+    clapwrap::runDspCtx(shared.dsp, pc, shared.paramsBlock, clapwrap::demoClockOf(shared));
+    clapwrap::publishReadouts(&shared); // the host is told from TimerWakeup
 
     // MIDI the DSP emitted, to Pro Tools' output node at its offsets.
     if (kDesc.producesMidi && ctx->midiOut) {
@@ -865,6 +1009,7 @@ private:
 
   std::atomic<bool> prepared{false};
   std::atomic<bool> stateDirtyPending{false};
+  float readingShown[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{}; // [main thread] to the host
   // Assumed connected until Pro Tools says otherwise: it announces a key
   // input being disconnected, and an index into the inputs is only given
   // while there is one.
@@ -872,6 +1017,7 @@ private:
   std::vector<float> scScratch[2];
   MidiBuffer sliceMidi;
   mutable std::vector<uint8_t> chunkOut;
+  uint64_t chunkSound = 0, chunkPlaysAs = 0; // [main thread] the last chunk's sound, and this instance's after it
 };
 
 /** The algorithm entry point: every instance Pro Tools is running in this
@@ -918,6 +1064,32 @@ public:
     return AAX_SUCCESS;
   }
 
+#if defined(AAX_SDK_2p10p0_REVISION)
+  /** The window went to a screen of another scale (Windows): the editor takes
+   *  it, and asks for a window that holds as much of it as before. */
+  AAX_Result UpdateScalingFactor(IACFUnknown*, float scale) override {
+#if defined(_WIN32)
+    Effect* e = effect();
+    if (!e || !(scale > 0.0f)) return AAX_ERROR_INVALID_ARGUMENT;
+    if (scale == scale_) return AAX_SUCCESS;
+    scale_ = scale;
+    if (!open_) return AAX_SUCCESS;
+    if (e->shared.guiIsNative) e->shared.nativeEditor.setScale(scale_);
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+    else {
+      e->shared.webview.setScale(scale_);
+      e->shared.webview.setSize((uint32_t) ((float) e->shared.guiWidth * scale_),
+                                (uint32_t) ((float) e->shared.guiHeight * scale_));
+    }
+#endif
+    fitHostWindow(e);
+#else
+    (void) scale; // points, on a Mac: always 1
+#endif
+    return AAX_SUCCESS;
+  }
+#endif
+
 protected:
   void CreateViewContents() override {}
 
@@ -939,15 +1111,20 @@ protected:
 private:
   Effect* effect() { return dynamic_cast<Effect*>(GetEffectParameters()); }
 
-  /** What a logical pixel is worth in the window Pro Tools gave. AAX has no
-   *  call that says, unlike VST3's content scale and CLAP's set_scale, so it is
-   *  read off the window: on Windows its DPI, which for a host that is not
-   *  DPI-aware is 96, and Windows scales the whole window instead. macOS
+  /** What a logical pixel is worth in the window Pro Tools gave. It says so
+   *  since AAX 2.10. One that does not is read off the window: on Windows its
+   *  DPI, which for a host that is not DPI-aware is 96, and Windows scales the
+   *  whole window instead. macOS
    *  windows are in points already. GetDpiForWindow is resolved at runtime,
    *  as the native window does it: a missing import is a plugin that fails to
    *  load, with no message, on an older Windows. */
-  static float windowScale(void* parent) {
+  float windowScale(void* parent) {
 #if defined(_WIN32)
+#if defined(AAX_SDK_2p10p0_REVISION)
+    float told = 0.0f;
+    if (GetViewContainer() && GetViewContainer()->GetScalingFactor(&told) == AAX_SUCCESS && told > 0.0f)
+      return told;
+#endif
     typedef UINT(WINAPI * GetDpiForWindowFn)(HWND);
     static const GetDpiForWindowFn fn = [] {
       HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -999,8 +1176,7 @@ private:
     host.setParameter = [e, queue = host.setParameter](int index, float plain) {
       queue(index, plain);
       if (!uiMayWrite(kDesc, index)) return;
-      const ParamInfo& p = kDesc.params[index];
-      e->SetParameterNormalizedValue(paramId(index), toNormalisedValue(p, clampToRange(p, plain)));
+      e->editByUser(index, plain);
     };
     host.beginGesture = [e, queue = host.beginGesture](int index) {
       queue(index);
@@ -1010,14 +1186,52 @@ private:
       queue(index);
       if (uiMayWrite(kDesc, index)) e->ReleaseParameter(paramId(index));
     };
-    // Pro Tools has no context menu to offer a plugin control.
-    host.showContextMenu = [](int, int, int) {};
+    host.showContextMenu = [this](int index, int, int) {
+      // A Mac's Control-click is a right click, and not Control's shortcut on
+      // one. The press before it says which it was.
+      const bool controlClick = controlClick_;
+      controlClick_ = false;
+      rightClicked(index, controlClick ? (uint32_t) AAX_eModifiers_Control : 0u);
+    };
     return host;
+  }
+
+  /** A right click on a control goes to Pro Tools, which has menus and
+   *  shortcuts of its own on one: with Control held (Start on Windows), the
+   *  parameter's automation lane in the Edit window. */
+  void rightClicked(int index, uint32_t without = 0) {
+    if (index < 0 || index >= SONORE_NUM_PARAMS || !GetViewContainer()) return;
+    uint32_t keys = 0;
+    GetViewContainer()->GetModifiers(&keys);
+    GetViewContainer()->HandleParameterMouseDown(paramId(index), (keys & ~without) | AAX_eModifiers_SecondaryButton);
+  }
+
+  /** The left button on a control. With keys held it may be one of Pro Tools'
+   *  own shortcuts -- all three, and it is the parameter's automation menu --
+   *  and true means that it was, so the control is not to move. A press with
+   *  none is the plugin's, and the host is not asked. */
+  bool leftPressed(int index) {
+    if (index < 0 || index >= SONORE_NUM_PARAMS || !GetViewContainer()) return false;
+    uint32_t keys = 0;
+    if (GetViewContainer()->GetModifiers(&keys) != AAX_SUCCESS) return false;
+    if (!(keys & (AAX_eModifiers_Control | AAX_eModifiers_Option | AAX_eModifiers_Command))) return false;
+    return GetViewContainer()->HandleParameterMouseDown(paramId(index), keys) == AAX_SUCCESS;
   }
 
   void prepareNative(Effect* e) {
     e->shared.nativeEditor.setResizeLimits(kDesc.editorLimits);
     e->shared.nativeEditor.onRequestResize = [this](int w, int h) { requestResize(w, h); };
+    e->shared.nativeEditor.onControlPressed = [this](int index) {
+      if (leftPressed(index)) return true;
+#if defined(__APPLE__)
+      // For the menu that comes of it, if one does, in this same event.
+      uint32_t keys = 0;
+      if (GetViewContainer()) GetViewContainer()->GetModifiers(&keys);
+      controlClick_ = (keys & AAX_eModifiers_Control) != 0;
+#endif
+      return false;
+    };
+    e->shared.nativeEditor.onClock = [this] { controlClick_ = false; };
     e->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(e->shared.dsp));
   }
 
@@ -1030,12 +1244,16 @@ private:
     // The scale apart from the size: the editor lays its tree out in logical
     // units, and handing it the device size would draw every control at
     // half its size on a 200% display.
-    if (scale_ != 1.0f) e->shared.nativeEditor.setScale(scale_);
+    // Also a scale of 1, which on a scaled screen the window would not guess.
+#if defined(_WIN32)
+    e->shared.nativeEditor.setScale(scale_);
+#endif
     e->shared.guiIsNative = true;
     return true;
   }
 
   void openEditor(Effect* e, void* parent) {
+    clapwrap::editorOpening();
     e->shared.uiEchoValid = false;
     const EditorChoice choice = clapwrap::editorChoice();
     if (choice.backend == EditorBackend::None) return;
@@ -1055,6 +1273,7 @@ private:
 #if defined(_WIN32)
     // In the window's pixels: the page is laid out in logical ones and the
     // webview draws each at the window's scale.
+    e->shared.webview.setScale(scale_);
     const bool ok = e->shared.webview.create(
         (HWND) parent, (uint32_t) ((float) e->shared.guiWidth * scale_),
         (uint32_t) ((float) e->shared.guiHeight * scale_), clapwrap::uiHtml(),
@@ -1081,8 +1300,11 @@ private:
     Effect* e = effect();
     if (!e) return;
     e->shared.nativeEditor.close();
-    // The resize callback captured this object, and the editor outlives it.
+    // These captured this object, and the editor outlives it.
     e->shared.nativeEditor.onRequestResize = nullptr;
+    e->shared.nativeEditor.onControlPressed = nullptr;
+    e->shared.nativeEditor.onClock = nullptr;
+    hostHolds_ = -1;
     e->shared.guiIsNative = false;
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
     e->shared.webview.destroy();
@@ -1113,12 +1335,22 @@ private:
       case BridgeMessage::Kind::Ready:
         clapwrap::pageReady(&e->shared);
         return;
+      case BridgeMessage::Kind::Activate:
+        clapwrap::activateFromPage(&e->shared, message.text);
+        return;
+      case BridgeMessage::Kind::Spectrum:
+        clapwrap::pageWantsSpectrum(&e->shared, message);
+        return;
+      case BridgeMessage::Kind::UserPreset:
+        clapwrap::userPresetFromPage(&e->shared, message);
+        return;
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
       case BridgeMessage::Kind::CaptureKeys:
         e->shared.webview.captureKeys = message.value >= 0.5;
         return;
       case BridgeMessage::Kind::ChooseFile: {
-        const std::string path = FileDialog::byMode(message.mode, e->shared.webview.nativeWindow());
+        std::string path;
+        if (!clapwrap::fileForPage(e->shared, message, &path)) return;
         clapwrap::sendFile(e->shared.dsp, message.purpose.c_str(), path.c_str());
         e->shared.uiStateDirty = true;
         // A file the plugin loaded moved no parameter; counted as a change so
@@ -1132,6 +1364,12 @@ private:
         if (message.index < 0 || message.index >= SONORE_NUM_PARAMS) return;
         const ParamInfo& p = kDesc.params[message.index];
         const float plain = clampToRange(p, (float) message.value);
+        if (message.index == hostHolds_) {
+          // The page moved its control all the same. What it shows now differs
+          // from the parameter, so the next tick puts it back.
+          e->shared.uiEcho[message.index] = plain;
+          return;
+        }
         ev.kind = UiEventQueue::Event::Kind::ParamSet;
         ev.index = message.index;
         ev.value = plain;
@@ -1139,16 +1377,24 @@ private:
         // old value back on the next tick.
         e->shared.params[message.index] = plain;
         e->shared.uiEcho[message.index] = plain;
-        e->SetParameterNormalizedValue(paramId(message.index), toNormalisedValue(p, plain));
+        e->editByUser(message.index, plain);
         break;
       }
       case BridgeMessage::Kind::GestureBegin:
-        if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
+        hostHolds_ = -1;
+        if (leftPressed(message.index)) hostHolds_ = message.index;
+        else if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
           e->TouchParameter(paramId(message.index));
         return;
       case BridgeMessage::Kind::GestureEnd:
-        if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
+        if (message.index == hostHolds_) hostHolds_ = -1;
+        else if (message.index >= 0 && message.index < SONORE_NUM_PARAMS)
           e->ReleaseParameter(paramId(message.index));
+        return;
+      case BridgeMessage::Kind::ContextMenu:
+        // A Mac's Control-click is a press and then this.
+        if (message.index == hostHolds_ && message.index >= 0) hostHolds_ = -1;
+        else rightClicked(message.index);
         return;
       case BridgeMessage::Kind::LoadPreset:
         // The state path, as every format's preset bar: the whole set at once,
@@ -1166,6 +1412,9 @@ private:
         ev.kind = UiEventQueue::Event::Kind::NoteOff;
         ev.index = message.note;
         break;
+      case BridgeMessage::Kind::Midi:
+        if (!midiEvent(message, &ev)) return;
+        break;
       default:
         return;
     }
@@ -1174,6 +1423,9 @@ private:
 
   bool open_ = false;
   float scale_ = 1.0f;
+  /** The parameter whose press on the page Pro Tools took, until it is let go. */
+  int hostHolds_ = -1;
+  bool controlClick_ = false; ///< the last press on a control had Control held
 };
 
 // ── Description ──────────────────────────────────────────────────────────────
@@ -1230,7 +1482,12 @@ inline AAX_Result describeType(AAX_IEffectDescriptor* effect, uint32_t channels)
     const uint32_t width = clapwrap::auxBusChannels(b);
     const std::string name = std::string(info && info->name ? info->name : "Aux") +
                              (width == 1 ? " (mono)" : " (stereo)");
-    check(comp->AddAuxOutputStem(0, (int32_t) stemFor(width), name.c_str()));
+    // Avid: a host without aux outputs answers an error, and gives no buffers
+    // for them. Taken as a failure, the plugin did not load there at all.
+    if (comp->AddAuxOutputStem(0, (int32_t) stemFor(width), name.c_str()) != AAX_SUCCESS) {
+      auxStemsTaken().store(b, std::memory_order_relaxed);
+      break;
+    }
   }
 
   AAX_IPropertyMap* props = comp->NewPropertyMap();
@@ -1288,7 +1545,7 @@ inline AAX_Result describe(AAX_ICollection* collection) {
   if (!any) return AAX_ERROR_INVALID_ARGUMENT;
 
   check(collection->AddEffect(kDesc.id, effect));
-  check(collection->SetManufacturerName(kDesc.vendor && *kDesc.vendor ? kDesc.vendor : "Sonorie"));
+  check(collection->SetManufacturerName(kDesc.vendor && *kDesc.vendor ? kDesc.vendor : "Unknown"));
   addNames(kDesc.name, [&](const char* n) { check(collection->AddPackageName(n)); });
   check(collection->SetPackageVersion(packedVersion()));
   return err;

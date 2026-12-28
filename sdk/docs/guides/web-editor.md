@@ -105,15 +105,49 @@ audio thread through a lock-free queue.
 | `onGR(cb)`, `gr` | gain reduction in positive dB, from a DSP that declares `float gainReduction() const`; 0 from one that does not |
 | `onSpectrum(cb, {input})`, `spectrumFrame`, `sampleRate` | the output's spectrum, and the input's when `input` is true: `cb(out, input, sampleRate)`, 256 dBFS values each (`input` is null unless asked for) on a fixed log grid from 20 Hz to 20 kHz, up to about thirty times a second; see *A spectrum on the page* below |
 | `noteOn(note, velocity)`, `noteOff(note)`, `onNotes(cb)` | on-screen keyboards for an instrument |
+| `midi(status, data1, data2)` | any other channel message: a modulation wheel is `midi(0xB0, 1, value)`, a pitch wheel `midi(0xE0, v & 127, v >> 7)` with `v` at rest at 8192; an MPE keyboard gives each note a channel |
 | `presets`, `loadPreset(i)` | factory presets by name, applied in the plugin |
+| `onPresets(cb)`, `userPresets`, `currentPreset` | the user's own presets, and the preset the sound is on; see *The user's presets* below |
+| `loadUserPreset(id)`, `saveUserPreset(name, replace)`, `renameUserPreset(id, name)`, `deleteUserPreset(id, forever)`, `duplicateUserPreset(id)`, `onPresetError(cb)` | what a preset menu does |
+| `importPreset()`, `exportPreset()`, `showPresetFolder()` | a preset file in from anywhere, and loaded; the sound out to one; the folder in Explorer or Finder. The user picks the file in a native dialog, never the page |
 | `chooseFile(purpose)`, `onFile(cb)` | a native file dialog; the path also reaches the DSP's `loadFile(purpose, path)` |
+| `loadDropped(event, purpose)` | in a `drop` listener: the dropped file, as if chosen in that dialog; a list of purposes takes one file each |
 | `state`, `onState(cb)` | the plugin's state beyond its parameters, as strings |
 | `contextMenu(p, x, y)` | the HOST's menu for a control: MIDI learn, automation |
 | `captureKeys(on)` | take the keyboard for something that reads keys and is not a text field; a focused text field takes it by itself |
 
-In an Audio Unit, `chooseFile` and `contextMenu` do nothing: no dialog opens,
-`onFile` is never called, and AU gives a plugin no way to ask its host for a
-menu. CLAP and VST3 do both.
+Audio Units have no way to ask their host for a menu, so `contextMenu` does
+nothing there, and in an AUv3 `chooseFile` and `loadDropped` do nothing either.
+CLAP and VST3 do all of them.
+
+### The user's presets
+
+A preset menu of the page's own, over the files the native preset bar uses
+([presets](presets.md)):
+
+```js
+sonore.onPresets((presets, current) => {   // now, and whenever either changes
+  menu.replaceChildren(...presets.map((p) => new Option(p.name, p.id)));
+  menu.value = current.id;
+  title.textContent = current.name + (current.modified ? ' *' : '');
+});
+sonore.onPresetError((why) => { message.textContent = why; });
+menu.onchange = () => sonore.loadUserPreset(menu.value);
+save.onclick = () => sonore.saveUserPreset(nameField.value); // no argument: over the current one
+```
+
+Nothing is read until a page calls `onPresets`. In LV2 it is never answered:
+that interface has the plugin's ports and not its state.
+
+### A dropped sample
+
+A sample dropped on a pad:
+
+```js
+pad.addEventListener('dragover', (e) => e.preventDefault()); // or there is no drop
+pad.addEventListener('drop', (e) => sonore.loadDropped(e, 'sample'));
+sonore.onFile((purpose, path) => { if (path) name.textContent = path.split(/[\\/]/).pop(); });
+```
 
 The complete list, with types, is `sonore/sonore.d.ts`, installed with the
 headers: reference it from TypeScript and the compiler checks the page against
@@ -188,7 +222,9 @@ starts by itself.
 A module runs before `sonore:ready` fires, so a module can listen for it.
 What the folder holds is answered from memory with its MIME type (a module as
 JavaScript, wasm as `application/wasm`); anything else under the page's
-address is a 404. Nothing comes from the network: a page still cannot navigate
+address is a 404. A sound or a video in the folder plays and can be sought in.
+Set its `src` and leave it at that: on macOS, calling `load()` straight after
+makes WebKit drop the sound now and then. Nothing comes from the network: a page still cannot navigate
 away, and a CDN address does not resolve inside a plugin. Hidden files
 (`.DS_Store`) stay out. The folder ends up in the binary: about 1.3 MB of
 three.js and an HDRI embeds in two seconds and compiles in one.
@@ -200,6 +236,17 @@ in a DAW otherwise keeps a GPU busy all session. The first frame compiles the
 scene's shaders, which on Direct3D takes a second or two for a lit scene;
 WebView2 keeps them for the next open. A page should still work if
 `getContext("webgl2")` returns null.
+
+## The keyboard
+
+A key the page does not use goes on to the DAW, so the spacebar still starts
+the transport after a click on the page. A key the page does use stays: call
+`preventDefault()` on its `keydown`. A text field keeps what is typed in it, and
+`sonore.captureKeys(true)` keeps everything until it is given back. Copy, paste
+and undo work in a text field on every platform. For a button that copies, select
+the text and call `document.execCommand('copy')`: `navigator.clipboard` is there
+only when the page has an address (see "Per platform" below). On Linux
+and macOS the arrow keys go on only when the page has nothing to do with them.
 
 ## Per platform
 

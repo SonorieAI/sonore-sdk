@@ -564,39 +564,56 @@ public:
   size_t designLowpassToSpec(T cutoffHz, T sampleRate, T transitionHz,
                              T stopbandDb) {
     if (!(transitionHz > T(0.0)) || !(sampleRate > T(0.0)) || !(stopbandDb > T(0.0))) return 0;
-    // Design for a little MORE than was asked for.
-    //
+    const double normalised = clampCutoff(cutoffHz, sampleRate);
+    const double df = (double) transitionHz / (double) sampleRate;
+    std::vector<double> kernel;
     // Kaiser's formulas are empirical -- fitted to measured designs, not
     // derived -- and land within a decibel or two either way. Asking for -100
     // and delivering -98.9 is inside that error and still a filter that does
-    // not do what it was told. Two decibels of guard band costs a handful of
-    // taps and turns "about right" into "at least this much", which is what a
-    // specification is for.
-    const double a = (double) stopbandDb + 2.0;
+    // not do what it was told. So the design starts two decibels past what
+    // was asked, which is nearly always enough, and the kernel is MEASURED:
+    // where it is not -- they are out by several below 21 dB, and by a
+    // little past 130 -- it is designed again for one more.
+    for (double a = (double) stopbandDb + 2.0; a < (double) stopbandDb + 32.0; a += 1.0) {
+      double beta = 0.0;
+      if (a > 50.0)
+        beta = 0.1102 * (a - 8.7);
+      else if (a >= 21.0)
+        beta = 0.5842 * std::pow(a - 21.0, 0.4) + 0.07886 * (a - 21.0);
 
-    // Kaiser's own empirical formulas, and they are empirical -- fitted to
-    // measured designs rather than derived. That is why the test checks the
-    // filter that comes out instead of trusting the arithmetic.
-    double beta = 0.0;
-    if (a > 50.0)
-      beta = 0.1102 * (a - 8.7);
-    else if (a >= 21.0)
-      beta = 0.5842 * std::pow(a - 21.0, 0.4) + 0.07886 * (a - 21.0);
+      const double pi = 3.14159265358979323846;
+      // Negative for a stopband under 6 dB -- and a negative double cast to
+      // size_t is undefined, not small.
+      const double exact = (std::max)(0.0, (a - 8.0) / (2.285 * 2.0 * pi * df));
+      if (!(exact < (double) kMaxTaps)) return 0; // before the cast, which could not hold it
+      size_t taps = (size_t) std::ceil(exact) + 1;
+      taps |= 1; // odd, so there is a centre tap and the phase stays linear
+      if (taps < 3) taps = 3;
+      if (taps > kMaxTaps) return 0;
 
-    const double pi = 3.14159265358979323846;
-    const double deltaOmega = 2.0 * pi * (double) transitionHz / (double) sampleRate;
-    // Negative for a stopband under 6 dB, which any kernel meets -- and a
-    // negative double cast to size_t is undefined, not small.
-    const double exact = (std::max)(0.0, (a - 8.0) / (2.285 * deltaOmega));
-    size_t taps = (size_t) std::ceil(exact) + 1;
-    taps |= 1; // odd, so there is a centre tap and the phase stays linear
-    if (taps < 3) taps = 3;
-    if (taps > kMaxTaps) return 0;
+      kernel.assign(taps, 0.0);
+      double sum = 0.0;
+      for (size_t i = 0; i < taps; ++i) {
+        kernel[i] = firdetail::sincAt(i, taps, normalised) *
+                    firdetail::windowValue(FirWindow::Kaiser, i, taps, beta);
+        sum += kernel[i];
+      }
+      if (std::fabs(sum) > 1e-12) // unity at DC, as build()
+        for (double& c : kernel) c /= sum;
 
-    const double normalised = clampCutoff(cutoffHz, sampleRate);
-    build(taps, FirWindow::Kaiser,
-          [normalised](size_t i, size_t n) { return firdetail::sincAt(i, n, normalised); }, beta);
-    return taps;
+      // The stopband from its edge on. A long kernel's lobes only fall away
+      // from the first few, so those are the ones measured; a short one has
+      // few enough to measure them all.
+      const double edge = normalised + 0.5 * df;
+      const double last = taps > 255 ? (std::min)(0.5, edge + 6.0 / (double) taps) : 0.5;
+      const firdetail::DesignBand stop{edge, last, 0.0, 1.0};
+      if (edge < last && firdetail::peakWeightedError(kernel, &stop, 1) >
+                             std::pow(10.0, -(double) stopbandDb / 20.0))
+        continue;
+      install(kernel);
+      return taps;
+    }
+    return 0;
   }
 
   /** Lowpass at `cutoffHz`. More taps = steeper, at one sample of latency per
@@ -914,7 +931,7 @@ private:
   static double clampCutoff(T hz, T sampleRate) {
     const double sr = sampleRate > T(1.0) ? (double) sampleRate : 48000.0;
     double normalised = (double) hz / sr;
-    if (normalised < 1e-5) normalised = 1e-5;
+    if (!(normalised >= 1e-5)) normalised = 1e-5; // or not a number
     if (normalised > 0.4999) normalised = 0.4999;
     return normalised;
   }

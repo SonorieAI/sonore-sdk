@@ -170,6 +170,11 @@ public:
 
   /** Called once a frame, by the screen's display link. */
   std::function<void()> onTick;
+
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
   /** A touch landed outside this popup while it grabs the pointer. */
   std::function<void()> onDismissedOutside;
 
@@ -192,7 +197,8 @@ public:
     if (!isAvailable()) return false;
     const float scale = isPopup_ && popupScale > 0.0f ? popupScale : (float) uikit::screenScale();
     content_ = &content;
-    router_ = new MouseRouter(content);
+    session_ = std::make_shared<WindowSession>(content);
+    router_ = &session_->router;
     backing_.setContent(content_);
     backing_.setScale(scale);
     logicalWidth_ = (float) width;
@@ -251,6 +257,7 @@ public:
   }
 
   void close() {
+    if (session_) session_->open = false;
     stopClock();
     if (view_) {
       object_setInstanceVariable(view_, "owner", nullptr);
@@ -266,7 +273,8 @@ public:
     }
     if (mainWindow() == this) mainWindow() = nullptr;
     open_ = false;
-    delete router_;
+    // Whoever is delivering something holds a share of it until they are back.
+    session_.reset();
     router_ = nullptr;
     content_ = nullptr;
     backing_.setContent(nullptr);
@@ -289,6 +297,8 @@ public:
   float logicalWidth() const { return logicalWidth_; }
   float logicalHeight() const { return logicalHeight_; }
   MouseRouter* router() { return router_; }
+  /** What input is delivered through, for whoever delivers it to hold. */
+  const std::shared_ptr<WindowSession>& session() const { return session_; }
   Point lastMousePosition() const { return lastPointer_; }
 
   void setScale(float scale) {
@@ -314,6 +324,8 @@ public:
     uikit::CGRect2 frame = uikit::sendRect<uikit::CGRect2>(view_, "frame");
     frame.size = uikit::CGSize2{width / s, height / s};
     setFrame(view_, frame);
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 
@@ -438,8 +450,10 @@ private:
   }
 
   void tick() {
-    if (onTick) onTick();
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    // A copy: one that closes the window may take onTick with it.
+    if (const std::function<void()> tick = onTick) tick();
+    if (session && session->open) renderIfDirty();
   }
 
   /** Paint what changed, and put the whole frame on the layer. */
@@ -483,7 +497,8 @@ private:
   }
 
   void touches(id set, PointerSample::Phase phase) {
-    if (!router_ || !set) return;
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session || !set) return;
     id all = uikit::send<id>(set, "allObjects");
     const unsigned long n = all ? uikit::send<unsigned long>(all, "count") : 0;
     const double now =
@@ -516,7 +531,8 @@ private:
       if (phase == PointerSample::Phase::Down && !primaryTouch_) primaryTouch_ = (void*) touch;
       s.primary = primaryTouch_ == (void*) touch;
       if (s.primary) lastPointer_ = s.rootPosition;
-      MouseInputSources::instance().handle(*router_, s);
+      MouseInputSources::instance().handle(session->router, s);
+      if (!session->open) return;
       if (phase == PointerSample::Phase::Up || phase == PointerSample::Phase::Cancel) {
         if (s.input.type == MouseInputSourceType::Touch) slotTouches_[s.input.index] = nullptr;
         if (primaryTouch_ == (void*) touch) primaryTouch_ = nullptr;
@@ -550,7 +566,8 @@ private:
   }
 
   Component* content_ = nullptr;
-  MouseRouter* router_ = nullptr;
+  std::shared_ptr<WindowSession> session_;
+  MouseRouter* router_ = nullptr; // the session's, while there is one
   Backing backing_;
   float logicalWidth_ = 0.0f, logicalHeight_ = 0.0f;
   id view_ = nil;
@@ -592,7 +609,8 @@ inline void touchesCancelled(id self, SEL, id touches, id) {
 /** A touch on the shield is a touch outside the popup it holds. */
 inline void shieldTouched(id self, SEL, id, id) {
   NativeWindowUIKit* w = ownerOf(self);
-  if (w && w->grabsPointer() && w->onDismissedOutside) w->onDismissedOutside();
+  if (!w || !w->grabsPointer()) return;
+  if (const std::function<void()> dismissed = w->onDismissedOutside) dismissed();
 }
 
 inline void displayTick(id self, SEL, id) {

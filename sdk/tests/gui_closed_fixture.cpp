@@ -19,7 +19,9 @@
 // changed: shown at 320x200, it asks the host for 640x480 through
 // request_resize. It takes the size when the host accepts, as the extension
 // lets it, and records the answer as SONORE_GUI_RESIZE_ANSWER (1 or 0) and
-// any set_size() the host makes as SONORE_GUI_RESIZE_SET ("WxH").
+// any set_size() the host makes as SONORE_GUI_RESIZE_SET ("WxH"). Its scale is
+// SONORE_GUI_SCALE, and SONORE_GUI_SCALE_EARLY counts the times it was told one
+// with no editor made: CLAP has set_scale() after create().
 
 #include <clap/clap.h>
 
@@ -57,7 +59,7 @@ void bump(const char* name) {
 struct Fixture {
   clap_plugin_t plugin{};
   const clap_host_t* host = nullptr;
-  bool guiAlive = false;
+  bool guiAlive = false, made = false;
   bool resizer = false; // com.sonorie.test.gui-resize
   uint32_t width = 320, height = 200;
 };
@@ -86,6 +88,7 @@ bool guiGetPreferredApi(const clap_plugin_t*, const char** api, bool* floating) 
 }
 bool guiCreate(const clap_plugin_t* p, const char*, bool floating) {
   if (floating) return false;
+  self(p)->made = true;
   if (self(p)->resizer) return true;
   if (self(p)->guiAlive) bump("SONORE_GUI_FIXTURE_CREATE_WHILE_ALIVE");
   self(p)->guiAlive = true;
@@ -93,11 +96,18 @@ bool guiCreate(const clap_plugin_t* p, const char*, bool floating) {
   return true;
 }
 void guiDestroy(const clap_plugin_t* p) {
+  self(p)->made = false;
   if (self(p)->resizer) return;
   self(p)->guiAlive = false;
   bump("SONORE_GUI_FIXTURE_DESTROYS");
 }
-bool guiSetScale(const clap_plugin_t*, double) { return false; }
+bool guiSetScale(const clap_plugin_t* p, double scale) {
+  if (!self(p)->made) bump("SONORE_GUI_SCALE_EARLY");
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.2f", scale);
+  record("SONORE_GUI_SCALE", text);
+  return self(p)->resizer;
+}
 bool guiGetSize(const clap_plugin_t* p, uint32_t* w, uint32_t* h) {
   *w = self(p)->width;
   *h = self(p)->height;

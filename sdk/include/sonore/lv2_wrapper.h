@@ -41,6 +41,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 
 #include "audio.h"
 #include "gui.h"
@@ -148,6 +149,9 @@ struct Plugin {
 
   /** Host-connected port locations. Controls may be null until connected. */
   const float* controls[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+  /** The ports of the parameters the DSP reports (clapwrap::isReadout), which
+   *  are outputs: written after the block, never read. */
+  float* readouts[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   /** One per channel of the main bus, which is lv2Width() wide -- up to
    *  kMaxAudioChannels, not two. These were two-wide, so a quad-only effect's
    *  third and fourth channels were read through slots that did not exist. */
@@ -249,6 +253,11 @@ struct Plugin {
    *  any time, and it must get the CURRENT answer either way. */
   uint32_t uiStateSeq = 0;
   uint32_t uiStateSent = 0;
+  /** [audio-thread] The state moved in a way the host cannot know of -- a file
+   *  the worker loaded, or what consumeStateDirty() says -- and it has not been
+   *  told: a state:StateChanged owed on the notify port. */
+  bool stateChanged = false;
+  LV2_URID uridStateChanged = 0;
   /** True once a request has arrived and until it has been answered. */
   bool uiStateRequested = false;
   /** Frames run since the state was last put on the notify port. At a second
@@ -261,8 +270,9 @@ struct Plugin {
   const float* freeWheel = nullptr;
   /** Sidechain inputs; null when the host routed nothing (they are optional). */
   const float* scIn[2]{};
-  /** Silence for an unrouted sidechain, sized at activate. */
-  std::vector<float> scSilence;
+  /** The sidechain's two channels for one slice, where the host put them in
+   *  the memory of an output: see takeInputs(). Sized at activate. */
+  std::vector<float> scHeld;
   /** Aux output port locations, flattened in declaration order. */
   float* auxOut[clapwrap::kMaxAuxOutputs * clapwrap::kMaxAudioChannels]{};
   /** The atom:Sequence the host gave us to write emitted MIDI into. */
@@ -275,6 +285,9 @@ struct Plugin {
   LV2_URID uridMidiEvent = 0;
   LV2_URID uridStateBlob = 0;
   LV2_URID uridAtomChunk = 0;
+  LV2_URID uridAtomPath = 0;
+  /** The host's, for the keys of the files in a state. Not for run(). */
+  LV2_URID_Map* map = nullptr;
 };
 
 inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const char*,
@@ -296,9 +309,11 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
     else if (std::strcmp(features[i]->URI, SONORE_LV2_LOG__log) == 0)
       log = (const Lv2Log*) features[i]->data;
   }
-  if (!map) return nullptr;
+  // A rate nothing can be prepared for (see clapwrap::canPrepareFor), and
+  // LV2 says no block size here: its slices are cut to 8192 frames.
+  if (!map || !clapwrap::canPrepareFor(sampleRate, 8192)) return nullptr;
 
-  void* memory = std::malloc(sizeof(Plugin));
+  void* memory = ::sonore::detail::allocateAlignedBlock(sizeof(Plugin), alignof(Plugin));
   if (!memory) return nullptr;
   Plugin* self = new (memory) Plugin();
   self->worker = worker;
@@ -307,12 +322,15 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
   self->sampleRate = sampleRate;
   self->uridMidiEvent = map->map(map->handle, LV2_MIDI__MidiEvent);
   self->uridAtomSequence = map->map(map->handle, LV2_ATOM__Sequence);
+  self->map = map;
+  self->uridAtomPath = map->map(map->handle, LV2_ATOM__Path);
   self->uridAtomChunk = map->map(map->handle, LV2_ATOM__Chunk);
   self->uridStateBlob = map->map(map->handle, "urn:sonorie:state:blob");
   self->uridStateRequest = map->map(map->handle, "urn:sonorie:ui:stateRequest");
   self->uridStateJson = map->map(map->handle, "urn:sonorie:ui:stateJson");
   self->uridLoadFile = map->map(map->handle, "urn:sonorie:ui:loadFile");
   self->uridNotes = map->map(map->handle, "urn:sonorie:ui:notes");
+  self->uridStateChanged = map->map(map->handle, LV2_STATE__StateChanged);
   self->uridAtomObject = map->map(map->handle, LV2_ATOM__Object);
   self->uridAtomBlank = map->map(map->handle, LV2_ATOM__Blank);
   self->uridAtomFloat = map->map(map->handle, LV2_ATOM__Float);
@@ -361,7 +379,8 @@ inline void connectPort(LV2_Handle handle, uint32_t port, void* data) {
   auto* self = (Plugin*) handle;
   const uint32_t controls = (uint32_t) numControlPorts();
   if (port < controls) {
-    self->controls[port] = (const float*) data;
+    if (clapwrap::isReadout((int) port)) self->readouts[port] = (float*) data;
+    else self->controls[port] = (const float*) data;
     return;
   }
   if (midiOutPorts() && port == (uint32_t) portMidiOut()) {
@@ -490,6 +509,52 @@ inline void activate(LV2_Handle handle) {
                                   ? clapwrap::BypassState::roomFor(latency, self->sampleRate)
                                   : 0);
   if (scPorts()) self->shared.scSilence.assign(8192, 0.0f);
+  if (scPorts()) self->scHeld.assign(2 * 8192, 0.0f);
+}
+
+/**
+ * [audio-thread] One slice's input, into the output the DSP works in.
+ *
+ * LV2 lets a host give ANY input the memory of any output, where a plugin does
+ * not declare lv2:inPlaceBroken: a stereo pair crossed, a sidechain in the main
+ * output. So nothing is written before all that it may lie over is read. The
+ * sidechain first, `sc` being where it is and is put; then the main input, a
+ * frame at a time where a channel lies in another's output.
+ */
+inline void takeInputs(Plugin* self, float* const* outs, uint32_t width, uint32_t at, uint32_t n, float** sc) {
+  if (self->scIn[0] && !self->scHeld.empty()) {
+    bool shared = false;
+    for (const float* in : {self->scIn[0], self->scIn[1]}) {
+      if (!in) continue;
+      for (uint32_t c = 0; c < width; ++c) shared = shared || in == outs[c];
+      for (const float* aux : self->auxOut) shared = shared || in == aux;
+    }
+    for (uint32_t k = 0; shared && k < 2; ++k) {
+      float* held = self->scHeld.data() + k * 8192;
+      std::memcpy(held, sc[k], n * sizeof(float));
+      sc[k] = held;
+    }
+  }
+  const float* ins[clapwrap::kMaxAudioChannels];
+  bool crossed = false;
+  for (uint32_t c = 0; c < width; ++c) {
+    ins[c] = isInstrument() ? nullptr : self->audioIn[c] ? self->audioIn[c] : self->audioIn[0];
+    for (uint32_t before = 0; before < c; ++before)
+      crossed = crossed || (ins[c] && ins[c] == outs[before] && ins[before] != outs[before]);
+  }
+  if (crossed) {
+    for (uint32_t i = at; i < at + n; ++i) {
+      float frame[clapwrap::kMaxAudioChannels];
+      for (uint32_t c = 0; c < width; ++c) frame[c] = ins[c] ? ins[c][i] : 0.0f;
+      for (uint32_t c = width; c-- > 0;) outs[c][i] = frame[c]; // the first last: one that stands for another keeps it
+    }
+    return;
+  }
+  for (uint32_t c = 0; c < width; ++c) {
+    if (c > 0 && outs[c] == outs[0]) continue; // a fallback: already written
+    if (!ins[c]) std::memset(outs[c] + at, 0, n * sizeof(float));
+    else if (ins[c] != outs[c]) std::memcpy(outs[c] + at, ins[c] + at, n * sizeof(float));
+  }
 }
 
 /** Claim the MIDI output buffer for this run(): note the host's capacity and
@@ -519,11 +584,16 @@ inline void writeMidiOut(Plugin* self, uint32_t frameOffset, uint32_t frames) {
   auto* base = (uint8_t*) &seq->body;
   // One event: the body padded to eight, which is part of what the next
   // event's offset is measured from -- wrong, it does not truncate a message,
-  // it misaligns everything after it. False when the buffer is full: drop,
+  // it misaligns everything after it. False when it does not fit: drop,
   // never overrun.
-  auto put = [&](int position, const uint8_t* data, uint32_t size) {
+  //
+  // `keep` is room to leave behind. Out of room, it is the SysEx that gives
+  // way: the writer stopped at the first event that did not fit, so a SysEx
+  // early in the block took the room and every note-off after it was lost --
+  // and the notes they were for never ended.
+  auto put = [&](int position, const uint8_t* data, uint32_t size, uint32_t keep) {
     const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + ((size + 7u) & ~7u);
-    if (seq->atom.size + need > self->midiOutCapacity) return false;
+    if (seq->atom.size + need + keep > self->midiOutCapacity) return false;
     auto* ev = (LV2_Atom_Event*) (base + seq->atom.size);
     int64_t t = position < 0 ? 0 : position;
     if (t >= (int64_t) frames) t = (int64_t) frames - 1;
@@ -542,6 +612,8 @@ inline void writeMidiOut(Plugin* self, uint32_t frameOffset, uint32_t frames) {
   // change two -- not padded out to three, which a receiver using running
   // status reads as extra events.
   const MidiBuffer& out = self->shared.midiOut;
+  constexpr uint32_t kShortEvent = (uint32_t) sizeof(LV2_Atom_Event) + 8u;
+  uint32_t shortsLeft = (uint32_t) out.getNumEvents();
   const auto* e = out.begin();
   const auto* x = out.sysexBegin();
   while (e != out.end() || x != out.sysexEnd()) {
@@ -552,10 +624,11 @@ inline void writeMidiOut(Plugin* self, uint32_t frameOffset, uint32_t frames) {
       const int length = shortMessageLength(status);
       const uint8_t bytes[3] = {(uint8_t) status, (uint8_t) e->message.getRawData1(),
                                 (uint8_t) e->message.getRawData2()};
-      if (length > 0 && !put(e->samplePosition, bytes, (uint32_t) length)) break;
+      if (length > 0) put(e->samplePosition, bytes, (uint32_t) length, 0);
       ++e;
+      --shortsLeft;
     } else {
-      if (!put(x->samplePosition, out.sysexData(*x), x->length)) break;
+      put(x->samplePosition, out.sysexData(*x), x->length, shortsLeft * kShortEvent);
       ++x;
     }
   }
@@ -591,6 +664,9 @@ inline void writeUiNotify(Plugin* self) {
   seq->body.unit = 0;
   seq->body.pad = 0;
 
+  // Events are placed from the start of the whole atom: from its body member,
+  // GCC for ARM warned that they do not fit in the member.
+
   // ── Which keys are sounding ─────────────────────────────────
   //
   // The last thing an LV2 interface could not see that the others could. Sent
@@ -604,7 +680,7 @@ inline void writeUiNotify(Plugin* self) {
                                self->shared.notes.word(2), self->shared.notes.word(3)};
     const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + (uint32_t) sizeof(words);
     if (seq->atom.size + need <= capacity) {
-      auto* ev = (LV2_Atom_Event*) ((uint8_t*) &seq->body + seq->atom.size);
+      auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
       ev->time.frames = 0;
       ev->body.size = (uint32_t) sizeof(words);
       ev->body.type = self->uridNotes;
@@ -613,6 +689,25 @@ inline void writeUiNotify(Plugin* self) {
       self->notesSentLow = low;
       self->notesSentHigh = high;
       self->notesSentValid = true;
+    }
+  }
+
+  // ── The session has something to save ───────────────────────
+  //
+  // For the host and not the interface: the one way LV2 has to say it. Without
+  // it a DAW closed, unasked, on a sample picked a moment before.
+  if (self->stateChanged) {
+    LV2_Atom_Object_Body changed{};
+    changed.otype = self->uridStateChanged;
+    const uint32_t need = (uint32_t) (sizeof(LV2_Atom_Event) + sizeof(changed));
+    if (seq->atom.size + need <= capacity) {
+      auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
+      ev->time.frames = 0;
+      ev->body.size = (uint32_t) sizeof(changed);
+      ev->body.type = self->uridAtomObject;
+      std::memcpy((uint8_t*) ev + sizeof(LV2_Atom_Event), &changed, sizeof(changed));
+      seq->atom.size += need;
+      self->stateChanged = false;
     }
   }
 
@@ -627,7 +722,7 @@ inline void writeUiNotify(Plugin* self) {
   // worse than a page that is told nothing yet.
   if (seq->atom.size + need > capacity) return;
 
-  auto* ev = (LV2_Atom_Event*) ((uint8_t*) &seq->body + seq->atom.size);
+  auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
   ev->time.frames = 0;
   ev->body.size = payload;
   ev->body.type = self->uridStateJson;
@@ -683,7 +778,9 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     self->transportSpeed = speed;
     t.isPlaying = speed != 0.0;
   }
-  if (beatsPerBar > 0.0 && beatUnit >= 1.0) {
+  // Finite is not enough for a cast to int: a bar of 1e30 beats, or bar
+  // 1e30, was undefined behaviour. No meter or song is that long.
+  if (beatsPerBar > 0.0 && beatsPerBar < 1e6 && beatUnit >= 1.0 && beatUnit < 1e6) {
     t.timeSigNumerator = (int) (beatsPerBar + 0.5);
     t.timeSigDenominator = (int) (beatUnit + 0.5);
   }
@@ -696,7 +793,7 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     t.positionSeconds = frame / self->sampleRate;
     t.hasSeconds = true;
   }
-  if (bar >= 0.0 && barBeat >= 0.0) {
+  if (bar >= 0.0 && bar < 2e9 && barBeat >= 0.0) {
     const double barLength = beatsPerBar > 0.0 ? beatsPerBar : (double) t.timeSigNumerator;
     t.barNumber = (int32_t) bar;
     t.barStartBeats = bar * barLength * quarter;
@@ -712,21 +809,9 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
 /** [audio-thread] Carry the transport over `frames` at the host's speed, so
  *  the next run() starts where this one ended. */
 inline void advanceTransport(Plugin* self, uint32_t frames) {
-  TransportInfo& t = self->transport;
-  if (!t.isPlaying || !(self->sampleRate > 0.0)) return;
-  const double seconds = (double) frames / self->sampleRate * self->transportSpeed;
-  if (t.hasSeconds) t.positionSeconds += seconds;
-  if (t.hasBeats && t.hasTempo) {
-    t.positionBeats += seconds * t.tempo / 60.0;
-    const double barLength = t.beatsPerBar();
-    if (barLength > 0.0) {
-      const double bars = std::floor((t.positionBeats - t.barStartBeats) / barLength);
-      if (bars != 0.0 && std::isfinite(bars)) {
-        t.barStartBeats += bars * barLength;
-        t.barNumber += (int32_t) bars;
-      }
-    }
-  }
+  if (!(self->sampleRate > 0.0)) return;
+  transportdetail::advance(self->transport,
+                           (double) frames / self->sampleRate * self->transportSpeed);
 }
 
 /** A float as Turtle: the fewest significant digits that read back as the
@@ -819,15 +904,20 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
       }
     });
   }
-
-  for (uint32_t c = 0; c < width; ++c) {
-    if (c > 0 && chans[c] == chans[0]) continue; // a fallback: already written
-    if (isInstrument()) {
-      std::memset(chans[c], 0, sampleCount * sizeof(float));
-    } else {
-      const float* in = self->audioIn[c] ? self->audioIn[c] : self->audioIn[0];
-      if (in && in != chans[c]) std::memcpy(chans[c], in, sampleCount * sizeof(float));
-    }
+  // What the interface plays (lv2_ui.h's writeMidi): on its atom
+  // port, because the MIDI input is the host's. Read here, before the audio,
+  // so it plays in this run, at the frame the host put it on; the rest of that
+  // port is answered after it.
+  if (self->uiControlIn && self->uiControlIn->atom.type == self->uridAtomSequence) {
+    forEachAtomEvent(self->uiControlIn, [self, sampleCount](const LV2_Atom_Event* ev) {
+      if (ev->body.type != self->uridMidiEvent || ev->body.size < 2 || ev->body.size > 3) return;
+      const auto* bytes = (const uint8_t*) ev + sizeof(LV2_Atom_Event);
+      const int d2 = ev->body.size == 3 ? bytes[2] : 0;
+      if (isChannelMessage(bytes[0]) && (int) ev->body.size == shortMessageLength(bytes[0]) &&
+          bytes[1] < 128 && d2 < 128)
+        self->shared.midi.addEvent(MidiMessage(bytes[0], bytes[1], d2),
+                                   frameInRun(ev->time.frames, sampleCount));
+    });
   }
 
   // The host's timeline. A time:Position arrives when the transport jumps --
@@ -887,7 +977,8 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
       scSlice[0] = (float*) self->scIn[0] + done;
       scSlice[1] = (float*) (self->scIn[1] ? self->scIn[1] : self->scIn[0]) + done;
     }
-    AudioBlock<float> scBlock(scSlice, 2, scSlice[0] ? n : 0);
+    takeInputs(self, chans, width, done, n, scSlice);
+    AudioBlock<float> scBlock(scSlice, scSlice[0] ? 2 : 0, scSlice[0] ? n : 0);
     if (clapwrap::HasLatency<SonoreDsp>::value)
       self->shared.bypass.follow(clapwrap::dspLatency(self->shared.dsp));
     clapwrap::bypassCapture(self->shared.bypass, slice, width, n);
@@ -928,10 +1019,10 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
                        numRoles ? roles : nullptr,
                        &self->shared.expression,
                        nullptr,
-                       true,
+                       self->scIn[0] != nullptr, // LV2's way to say it: no buffer
                        self->shared.offline};
     trackNotes(self->shared.notes, ctx.midi);
-    clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock);
+    clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock, clapwrap::demoClockOf(self->shared));
     writeMidiOut(self, done, n);
     clapwrap::bypassApply(self->shared.bypass, slice, width, n);
     // NaN or infinity on any output port leaves as silence (output_guard.h),
@@ -946,6 +1037,18 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     self->shared.midi.clear(); // this slice's events are spent
     done += n;
   }
+
+  // And again now that the DSP has run: a latency behind a switch moves in
+  // process(), and a host reads the port when run() returns. Written only
+  // before it, the change reached the host a block late -- and a bounce's
+  // last block has no next one.
+  if (self->latencyOut) *self->latencyOut = (float) clapwrap::dspLatency(self->shared.dsp);
+
+  // The readings the DSP ended on. In every run, moved or not: an output port
+  // is a buffer the host may use for something else in between.
+  clapwrap::publishReadouts(&self->shared);
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i)
+    if (self->readouts[i]) *self->readouts[i] = clapwrap::shownValue(self->shared, i);
 
   // ── The interface's atom ports ────────────────────────────────
   //
@@ -967,6 +1070,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     });
   }
   self->framesSinceUiState += sampleCount;
+  if (clapwrap::dspConsumeStateDirty(self->shared.dsp)) self->stateChanged = true;
   writeUiNotify(self);
 
   // The whole run() call, not the last slice: a host that splits a block at
@@ -1071,6 +1175,7 @@ inline Lv2WorkerStatus workerResponse(LV2_Handle handle, uint32_t size, const vo
     self->uiStateJson.swap(fresh->json);
     self->uiShown = fresh->build;
     ++self->uiStateSeq;
+    self->stateChanged = true;
   }
   fresh->next = self->uiRetired.load(std::memory_order_relaxed);
   while (!self->uiRetired.compare_exchange_weak(fresh->next, fresh, std::memory_order_release,
@@ -1093,14 +1198,55 @@ inline void cleanup(LV2_Handle handle) {
     delete t;
   }
   self->~Plugin();
-  std::free(self);
+  ::sonore::detail::freeAlignedBlock(self);
 }
 
 // ── State: the same versioned SNRS blob as every other format ────────────────
 
+namespace statedetail {
+/** state:mapPath and state:freePath, as save() and restore() are given them. */
+struct PathMapping {
+  const LV2_State_Map_Path* mapPath = nullptr;
+  const LV2_State_Free_Path* freePath = nullptr;
+
+  explicit PathMapping(const LV2_Feature* const* features) {
+    for (; features && *features; ++features) {
+      if (std::strcmp((*features)->URI, LV2_STATE__mapPath) == 0)
+        mapPath = (const LV2_State_Map_Path*) (*features)->data;
+      else if (std::strcmp((*features)->URI, LV2_STATE__freePath) == 0)
+        freePath = (const LV2_State_Free_Path*) (*features)->data;
+    }
+  }
+
+  /** What the host made of a path, and the host's copy given back. */
+  std::string take(char* path) const {
+    std::string text = path ? path : "";
+    if (path && freePath && freePath->free_path) freePath->free_path(freePath->handle, path);
+#if !defined(_WIN32)
+    else std::free(path); // a host from before freePath meant it to be freed so
+#endif
+    return text;
+  }
+};
+
+/** The key of a state's `index`th file. */
+inline LV2_URID stateFileKey(const Plugin* self, size_t index) {
+  return self->map->map(self->map->handle, ("urn:sonorie:state:file:" + std::to_string(index)).c_str());
+}
+
+/** Is anything there? A host asked to map a file that is not may try to copy it. */
+inline bool pathExists(const std::string& path) {
+  if (std::FILE* f = pathio::open(path.c_str(), "rb")) {
+    std::fclose(f);
+    return true;
+  }
+  return pathio::isDirectoryAt(path.c_str());
+}
+} // namespace statedetail
+
 inline LV2_State_Status stateSave(LV2_Handle handle, LV2_State_Store_Function store,
                                   LV2_State_Handle host, uint32_t,
-                                  const LV2_Feature* const*) {
+                                  const LV2_Feature* const* features) {
   auto* self = (Plugin*) handle;
   // Not while the worker is loading a file into the DSP being saved.
   std::lock_guard<std::mutex> turn(self->mainThread);
@@ -1114,26 +1260,45 @@ inline LV2_State_Status stateSave(LV2_Handle handle, LV2_State_Store_Function st
   // rather than a stream, so the put callback appends to a buffer and we hand
   // the whole thing to store() below.
   std::vector<uint8_t> blob;
+  StateBag bag;
   const bool ok = clapwrap::saveStateBody(&self->shared,
                                           [&blob](const void* data, size_t size) -> size_t {
                                             const auto* p = (const uint8_t*) data;
                                             blob.insert(blob.end(), p, p + size);
                                             return size;
-                                          });
+                                          },
+                                          clapwrap::StateScope::Session, &bag);
   if (!ok || blob.empty()) return LV2_STATE_ERR_UNKNOWN;
+
+  // The files in it once more, each a property of its own holding what the host
+  // calls it, and so has it keep the file with the session. The blob keeps the
+  // path as it is here, for a host that maps none and a build that knew of none.
+  const statedetail::PathMapping paths(features);
+  if (paths.mapPath && paths.mapPath->abstract_path) {
+    size_t files = 0;
+    for (size_t i = 0; i < bag.size(); ++i) {
+      if (!bag.isFile(i)) continue;
+      const size_t file = files++;
+      const std::string path = bag.valueAt(i);
+      if (path.empty() || !statedetail::pathExists(path)) continue;
+      const std::string kept = paths.take(paths.mapPath->abstract_path(paths.mapPath->handle, path.c_str()));
+      if (!kept.empty())
+        store(host, statedetail::stateFileKey(self, file), kept.c_str(), kept.size() + 1, self->uridAtomPath,
+              LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
+    }
+  }
   // POD, not PORTABLE. state.h's portable values "MUST NOT depend on ...
   // endianness or alignment" and "MUST NOT contain filenames"; this is a
   // native struct dump, and the DSP's bag in it may carry an absolute path
   // (the sampler's sample). Declared portable, a host may move it between
-  // machines as if it were neither. Mapping such paths through state:mapPath
-  // needs the bag to know which entries ARE paths, which it does not yet.
+  // machines as if it were neither.
   return store(host, self->uridStateBlob, blob.data(), blob.size(), self->uridAtomChunk,
                LV2_STATE_IS_POD);
 }
 
 inline LV2_State_Status stateRestore(LV2_Handle handle, LV2_State_Retrieve_Function retrieve,
                                      LV2_State_Handle host, uint32_t,
-                                     const LV2_Feature* const*) {
+                                     const LV2_Feature* const* features) {
   auto* self = (Plugin*) handle;
   std::lock_guard<std::mutex> turn(self->mainThread);
   size_t size = 0;
@@ -1155,6 +1320,23 @@ inline LV2_State_Status stateRestore(LV2_Handle handle, LV2_State_Retrieve_Funct
         if (n) std::memcpy(dst, blob + offset, n);
         offset += n;
         return n;
+      },
+      clapwrap::StateScope::Session,
+      [&](StateBag& bag) {
+        // Where the host has each file now, which may be another machine.
+        const statedetail::PathMapping paths(features);
+        if (!paths.mapPath || !paths.mapPath->absolute_path) return;
+        size_t files = 0;
+        for (size_t i = 0; i < bag.size(); ++i) {
+          if (!bag.isFile(i)) continue;
+          size_t length = 0;
+          uint32_t kind = 0, how = 0;
+          const auto* kept = (const char*) retrieve(host, statedetail::stateFileKey(self, files++), &length, &kind, &how);
+          if (!kept || length == 0 || kind != self->uridAtomPath) continue;
+          const std::string named(kept, strnlen(kept, length));
+          const std::string path = paths.take(paths.mapPath->absolute_path(paths.mapPath->handle, named.c_str()));
+          if (!path.empty()) bag.setFile(std::string(bag.keyAt(i)).c_str(), path);
+        }
       });
   // The interface, if one is open, is now showing the previous session.
   refreshUiState(self);
@@ -1210,6 +1392,20 @@ inline const char* audioPortName(int c) {
   return (c >= 0 && c < 8) ? kNames[c] : "X";
 }
 
+/** Which loudspeaker main-bus audio port `c` is, for a bus wider than stereo,
+ *  where a host cannot tell by the ports' numbers: LV2's own 5.1 has the
+ *  centre second, and this one third. */
+inline void writeSpeaker(std::FILE* out, const char* uri, bool input, int c) {
+  static const char* const kNames[] = {"left", "right", "center", "lowFrequencyEffects", "rearLeft",
+                                       "rearRight", "centerLeft", "centerRight", "rearCenter",
+                                       "sideLeft", "sideRight"};
+  uint8_t roles[8] = {};
+  const uint32_t n = rolesFromMask(defaultChannelMask((uint32_t) lv2Width()), roles, 8);
+  if (lv2Width() <= 2 || (uint32_t) c >= n || roles[c] > kChannelSR) return;
+  std::fprintf(out, "        lv2:designation pg:%s ;\n        pg:group <%s#main_%s> ;\n", kNames[roles[c]], uri,
+               input ? "in" : "out");
+}
+
 /** Escape a string for a Turtle literal.
  *
  *  A preset called `Bass "Heavy"` would otherwise close the literal early and
@@ -1241,6 +1437,23 @@ inline void writeTurtleIri(std::FILE* out, const char* text) {
     else
       std::fputc(*p, out);
   }
+}
+
+/** A file of the bundle as a reference inside <...>: a link has no spaces in it,
+ *  and "My Plugin.so" written as it is made a bundle no host could read. */
+inline std::string turtleFileName(const char* name) {
+  std::string link;
+  for (const char* p = name; p && *p; ++p) {
+    const unsigned char c = (unsigned char) *p;
+    if (c <= 0x20 || std::strchr("<>\"{}|^`\\%#?", c)) {
+      char hex[8];
+      std::snprintf(hex, sizeof(hex), "%%%02X", (unsigned) c);
+      link += hex;
+    } else {
+      link += (char) c;
+    }
+  }
+  return link;
 }
 
 /** LV2's own unit for a parameter's unit string -- the units extension's
@@ -1376,16 +1589,21 @@ inline void writePresetsTtl(std::FILE* out, const char* uri) {
     // host leaves it wherever it was -- which is what LV2 does with any port
     // a preset omits.
     const int n = preset.numValues < kDesc.numParams ? preset.numValues : kDesc.numParams;
-    if (n <= 0) {
+    int settings = 0;
+    for (int v = 0; v < n; ++v) settings += clapwrap::isReadout(v) ? 0 : 1;
+    if (settings <= 0) {
       std::fprintf(out, "    rdfs:comment \"no values\" .\n");
       continue;
     }
     std::fprintf(out, "    lv2:port ");
+    bool firstPort = true;
     for (int v = 0; v < n; ++v) {
+      if (clapwrap::isReadout(v)) continue; // an output port: nothing to set
       char value[32];
       ttlNumber(value, sizeof(value), preset.values[v]);
       std::fprintf(out, "%s[\n        lv2:symbol \"%s\" ;\n        pset:value %s\n    ]",
-                   v == 0 ? "" : " ,\n             ", symbols[(size_t) v].c_str(), value);
+                   firstPort ? "" : " ,\n             ", symbols[(size_t) v].c_str(), value);
+      firstPort = false;
     }
     std::fprintf(out, " .\n");
   }
@@ -1437,7 +1655,10 @@ inline const char* lv2ClassFor(const PluginDescriptor& d) {
  *  stable public release, 0 or odd reads as pre-release/development to every
  *  host (and lv2lint flags it). Copying the product's semver digits verbatim
  *  would brand 1.0.1 unstable, so map monotonically onto the convention:
- *  doubling keeps ordering and keeps everything even. */
+ *  doubling keeps ordering and keeps everything even.
+ *
+ *  A million patches to a minor, because a host with two copies keeps the
+ *  higher: at a hundred, 1.0.150 was newer than 1.1.0. */
 inline void lv2VersionFromProduct(const char* version, int* outMinor, int* outMicro) {
   int maj = 0, min = 0, mic = 0;
   // Parsed by hand: sscanf is the one call in this file MSVC flags (C4996),
@@ -1450,8 +1671,9 @@ inline void lv2VersionFromProduct(const char* version, int* outMinor, int* outMi
       if (end && *end == '.') mic = (int) std::strtol(end + 1, &end, 10);
     }
   }
-  *outMinor = maj * 2;
-  *outMicro = (min * 100 + mic) * 2;
+  const auto even = [](int64_t v) { return (int) (v < 0 ? 0 : (v > 1073741823 ? 1073741823 : v)) * 2; };
+  *outMinor = even(maj);
+  *outMicro = even((int64_t) min * 1000000 + mic);
 }
 
 inline void writeTtl(std::FILE* out, const char* binaryName) {
@@ -1528,7 +1750,7 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     }
     std::fprintf(out, "    ] ;\n");
   }
-  std::fprintf(out, "    lv2:binary <%s> ;\n", binaryName);
+  std::fprintf(out, "    lv2:binary <%s> ;\n", turtleFileName(binaryName).c_str());
   std::fprintf(out, "    lv2:requiredFeature urid:map ;\n");
   // The SDK's processing contract IS hard-realtime (allocation only inside
   // prepare()), so say so -- session-restore hosts prefer plugins that do.
@@ -1555,11 +1777,11 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     separator();
     const char* symbol = paramSymbols[(size_t) i].c_str();
     std::fprintf(out,
-                 "        a lv2:InputPort , lv2:ControlPort ;\n"
+                 "        a %s , lv2:ControlPort ;\n"
                  "        lv2:index %d ;\n"
                  "        lv2:symbol \"%s\" ;\n"
                  "        lv2:name \"",
-                 i, symbol);
+                 clapwrap::isReadout(i) ? "lv2:OutputPort" : "lv2:InputPort", i, symbol);
     writeTurtleString(out, p.label);
     char def[32], lo[32], hi[32];
     ttlNumber(def, sizeof(def), p.defaultValue);
@@ -1600,22 +1822,22 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     }
     // What the port is FOR, beyond its range.
     //
-    // Only `hidden` has a standard spelling here. pprops:notOnGUI is an
-    // official LV2 extension and means exactly what it says. The other two
-    // do not exist in LV2:
+    // Two have a spelling here, in LV2's own port-props extension:
     //
-    //   automatable  Every control port in LV2 is automatable, full stop.
-    //                There is no property that says otherwise, and inventing
-    //                one from a host's private vocabulary would tie the
-    //                bundle to that host.
+    //   hidden       pprops:notOnGUI, which means exactly what it says.
+    //   automatable  false is pprops:notAutomatic, a port "not intended to be
+    //                fed with a modulation signal". A hint, but Ardour offers
+    //                no automation for a port that has it. Nothing was said,
+    //                in the belief that LV2 had no word for it.
     //   readOnly     LV2's honest equivalent is an OUTPUT control port, which
     //                is a different port with a different direction -- not a
-    //                property on this one. Changing direction would move the
-    //                parameter out of the state a host saves, so the value
-    //                stays writable here and the flag is dropped.
+    //                property on this one. One the DSP reports with readout()
+    //                is that: it is a reading, and no part of the state a host
+    //                saves. One it does not report has nothing to put out, so
+    //                it stays an ordinary control and the flag is dropped.
     //
-    // Both degrade to an ordinary control port, which is what they were
-    // before this existed.
+    if (!p.automatable && !p.readOnly)
+      std::fprintf(out, "        lv2:portProperty pprops:notAutomatic ;\n");
     if (p.hidden)
       std::fprintf(out, "        lv2:portProperty pprops:notOnGUI ;\n");
     // A HINT, which is all LV2 has. pprops:logarithmic tells a host to spread
@@ -1636,7 +1858,9 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
       if (integers && named)
         std::fprintf(out, "        lv2:portProperty lv2:integer , lv2:enumeration ;\n");
       else if (integers)
-        std::fprintf(out, "        lv2:portProperty lv2:integer ;\n");
+        // On or off, and nothing between, is a button and not a two-step knob.
+        std::fprintf(out, "        lv2:portProperty lv2:integer%s ;\n",
+                     p.stepCount == 2 && p.minValue == 0.0f && p.maxValue == 1.0f ? " , lv2:toggled" : "");
       else if (named)
         std::fprintf(out, "        lv2:portProperty lv2:enumeration ;\n");
 
@@ -1725,6 +1949,7 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
                  "        atom:bufferType atom:Sequence ;\n"
                  "        lv2:index %d ;\n"
                  "        lv2:symbol \"uiNotify\" ;\n"
+                 "        atom:supports state:StateChanged ;\n"
                  "        lv2:name \"UI Notify\" ;\n"
                  "        lv2:portProperty lv2:connectionOptional ;\n"
                  // The state goes to the interface as one JSON message, never
@@ -1815,6 +2040,7 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
                    "        lv2:symbol \"in_%s\" ;\n"
                    "        lv2:name \"In %s\" ;\n",
                    portAudioInL() + c, audioPortSymbol(c), audioPortName(c));
+      writeSpeaker(out, uri, true, c);
     }
   }
 
@@ -1838,6 +2064,7 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
                  "        lv2:symbol \"out_%s\" ;\n"
                  "        lv2:name \"Out %s\" ;\n",
                  portAudioOutL() + c, audioPortSymbol(c), audioPortName(c));
+    writeSpeaker(out, uri, false, c);
   }
 
   if (midiOutPorts()) {
@@ -1874,11 +2101,22 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
         // closed the literal early, and a bundle with one line of broken
         // Turtle is a bundle a host skips whole.
         writeTurtleString(out, label);
-        std::fprintf(out, "\" ;\n");
+        // Which of them belong together, for a host that does have buses.
+        std::fprintf(out, "\" ;\n        pg:group <%s#aux%u> ;\n", uri, (unsigned) b);
       }
     }
   }
   std::fprintf(out, "    ] .\n");
+
+  if (lv2Width() > 2) { // see writeSpeaker()
+    if (audioInPorts() > 0)
+      std::fprintf(out, "\n<%s> pg:mainInput <%s#main_in> .\n<%s#main_in>\n    a pg:InputGroup ;\n"
+                        "    lv2:name \"In\" ;\n    lv2:symbol \"main_in\" ;\n    rdfs:label \"In\" .\n",
+                   uri, uri, uri);
+    std::fprintf(out, "\n<%s> pg:mainOutput <%s#main_out> .\n<%s#main_out>\n    a pg:OutputGroup ;\n"
+                      "    lv2:name \"Out\" ;\n    lv2:symbol \"main_out\" ;\n    rdfs:label \"Out\" .\n",
+                 uri, uri, uri);
+  }
 
   // The group resources the ports referenced. A dangling pg:group would make
   // a port-group-aware host show an unnamed box.
@@ -1924,6 +2162,14 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
       std::fprintf(out, "\" .\n");
     }
   }
+  for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b) {
+    const char* name = kDesc.auxOutputs[b].name;
+    std::fprintf(out, "\n<%s#aux%u>\n    a pg:OutputGroup ;\n    lv2:name \"", uri, (unsigned) b);
+    writeTurtleString(out, name);
+    std::fprintf(out, "\" ;\n    lv2:symbol \"aux%u\" ;\n    rdfs:label \"", (unsigned) b);
+    writeTurtleString(out, name);
+    std::fprintf(out, "\" .\n");
+  }
 }
 
 inline int ttlGeneratorMain(int argc, char** argv) {
@@ -1940,6 +2186,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
 
   const char* dir = argv[1];
   const char* binary = argv[2];
+  const std::string link = turtleFileName(binary);
   char uri[256], path[1024];
   pluginUri(uri, sizeof(uri));
 
@@ -1960,7 +2207,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
                // bundle rather than the line.
                "@prefix atom: <http://lv2plug.in/ns/ext/atom#> .\n"
                "<%s>\n    a lv2:Plugin ;\n    lv2:binary <%s> ;\n    rdfs:seeAlso <plugin.ttl> .\n",
-               uri, binary);
+               uri, link.c_str());
 
   // The interface.
   //
@@ -1973,7 +2220,11 @@ inline int ttlGeneratorMain(int argc, char** argv) {
   // host that believes it opens nothing and blames the plugin.
 #if defined(SONORE_LV2_UI)
   {
+#if defined(SONORE_LV2_UI_X11)
+    const char* uiType = "ui:X11UI";
+#else
     const char* uiType = "ui:WindowsUI";
+#endif
     // portNotification is what makes a host FORWARD the notify port to the
     // interface. Without it the plugin writes atoms nobody reads: the port
     // exists, the host runs it, and the UI is simply never told. That is the
@@ -1984,13 +2235,14 @@ inline int ttlGeneratorMain(int argc, char** argv) {
                  "    ui:binary <%s> ;\n"
                  "    lv2:extensionData ui:idleInterface , ui:resize ;\n"
                  "    lv2:requiredFeature ui:idleInterface , ui:parent ;\n"
+                 "    lv2:optionalFeature ui:touch , ui:resize , <http://lv2plug.in/ns/ext/options#options> ;\n"
                  "    ui:portNotification [\n"
                  "        ui:plugin <%s> ;\n"
                  "        lv2:symbol \"uiNotify\" ;\n"
                  "        ui:protocol atom:eventTransfer\n"
                  "    ] .\n"
                  "\n<%s>\n    ui:ui <%s#ui> .\n",
-                 uri, uiType, binary, uri, uri, uri);
+                 uri, uiType, link.c_str(), uri, uri, uri);
   }
 #endif
   // Presets are announced in the MANIFEST and defined in presets.ttl. That

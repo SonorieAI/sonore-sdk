@@ -37,8 +37,11 @@
 // System headers FIRST, at global scope: their include guards then make the
 // copies inside the vendored sources no-ops, so nothing from libc ends up
 // declared inside our namespace.
+#include <assert.h>
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

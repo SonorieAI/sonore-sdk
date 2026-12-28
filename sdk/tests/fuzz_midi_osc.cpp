@@ -350,9 +350,13 @@ void umpCase(Rng& r, Assemblers& as, long caseIndex) {
         case 4: words.resize(at); break;                                                 // cut short
         default: {                                                                       // a repeat
           const size_t len = (size_t) (1 + r.below(4));
-          if (at + len <= words.size())
-            words.insert(words.begin() + (std::ptrdiff_t) at, words.begin() + (std::ptrdiff_t) at,
-                         words.begin() + (std::ptrdiff_t) (at + len));
+          // From a copy: a vector's insert from its own elements is
+          // undefined, and the checked standard library stops there.
+          if (at + len <= words.size()) {
+            const std::vector<uint32_t> again(words.begin() + (std::ptrdiff_t) at,
+                                              words.begin() + (std::ptrdiff_t) (at + len));
+            words.insert(words.begin() + (std::ptrdiff_t) at, again.begin(), again.end());
+          }
           break;
         }
       }

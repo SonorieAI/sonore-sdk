@@ -94,9 +94,10 @@ double measuredGain(F& f, double hz, double sr, int settle, int measure) {
 void testLowCorner() {
   std::printf("a corner near DC at a high rate\n");
   // A 20 Hz Butterworth lowpass at 192 kHz: the poles sit 6.5e-4 inside the
-  // unit circle. The cookbook biquad holds its coefficients in its sample
-  // type; in float they barely resolve that, and the response at the corner
-  // and in the passband shows it.
+  // unit circle. Coefficients in float barely resolve that, and the response
+  // at the corner and in the passband showed it -- so the cookbook biquad
+  // keeps its coefficients and state in double whatever its sample type, and
+  // the float form here is the proof that it does: it was 1e-5 off at DC.
   const double sr = 192000.0;
   BiquadT<double> d;
   Biquad f;
@@ -113,7 +114,7 @@ void testLowCorner() {
   }
   char what[192];
   std::snprintf(what, sizeof what, "20 Hz lowpass at 192 kHz, DC gain: double %.12f, float %.6f", yd, (double) yf);
-  check(std::fabs(yd - 1.0) < 1e-9 && std::fabs((double) yf - 1.0) > 1e-5, what);
+  check(std::fabs(yd - 1.0) < 1e-9 && std::fabs((double) yf - 1.0) < 1e-6, what);
   // And at the corner: -3.0103 dB exactly, by the design.
   d.reset();
   const double corner = 20.0 * std::log10(measuredGain<double>(d, 20.0, sr, 192000, 192000 * 4));

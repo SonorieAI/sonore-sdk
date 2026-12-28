@@ -34,14 +34,18 @@
 #include <thread>
 #include <vector>
 
+#include "audio_ring.h"
+
 namespace sonore {
 namespace standalone {
 
 class CoreAudioInput {
 public:
   /** True once since the input device died -- a USB microphone unplugged,
-   *  its driver gone. Polled by the standalone, which then closes the input
-   *  rather than keep reading a ring nothing will fill again. */
+   *  its driver gone -- or was moved to another sample rate, which AUHAL does
+   *  not convert from: every render is refused from then on. Polled by the
+   *  standalone, which then closes the input rather than keep reading a ring
+   *  nothing will fill again. */
   bool takeDeviceLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
 
   ~CoreAudioInput() { stop(); }
@@ -164,7 +168,7 @@ public:
     deviceName_ = "System default input";
     // Room for several of the largest blocks, so a reader a block behind
     // does not lose the newest one.
-    ring_.reset(maxFrames * 4 > kBlock * 8 ? maxFrames * 4 : kBlock * 8);
+    ring_.reset((maxFrames * 4 > kBlock * 8 ? maxFrames * 4 : kBlock * 8) + AudioRing::kLargestRead);
     // The cushion the WASAPI input has, for the same two clocks: two of the
     // device's IO buffers before the first read, and again after a short
     // one. Two of the LARGEST slices it was -- 8192 frames, 170 ms of
@@ -193,6 +197,9 @@ public:
     const AudioObjectPropertyAddress alive = aliveAddress();
     listening_ = device_ != kAudioObjectUnknown &&
                  AudioObjectAddPropertyListener(device_, &alive, &aliveChanged, this) == noErr;
+    const AudioObjectPropertyAddress rate = rateAddress();
+    listeningToRate_ = device_ != kAudioObjectUnknown &&
+                       AudioObjectAddPropertyListener(device_, &rate, &rateChanged, this) == noErr;
     return true;
   }
 
@@ -201,6 +208,11 @@ public:
       const AudioObjectPropertyAddress alive = aliveAddress();
       AudioObjectRemovePropertyListener(device_, &alive, &aliveChanged, this);
       listening_ = false;
+    }
+    if (listeningToRate_) {
+      const AudioObjectPropertyAddress rate = rateAddress();
+      AudioObjectRemovePropertyListener(device_, &rate, &rateChanged, this);
+      listeningToRate_ = false;
     }
     if (running_.exchange(false) && unit_) AudioOutputUnitStop(unit_);
     if (unit_) {
@@ -258,6 +270,18 @@ private:
     return (double) rate;
   }
 
+  /** On a HAL notification thread, as aliveChanged: another program, or Audio
+   *  MIDI Setup, has moved the device's rate. open() moves it too, and may be
+   *  told so late, so what counts is the rate it runs at now. */
+  static OSStatus rateChanged(AudioObjectID id, UInt32, const AudioObjectPropertyAddress*,
+                              void* client) {
+    auto* self = (CoreAudioInput*) client;
+    const double now = nominalRate(id);
+    if (now > 0.0 && std::fabs(now - self->sampleRate_) >= 1.0)
+      self->lost_.store(true, std::memory_order_release);
+    return noErr;
+  }
+
   /** True when the device runs at `rate`, after asking it to if it did not;
    *  `now` is left at the rate it runs at. The HAL applies a new rate on its
    *  own time and says so by notification. This runs on the thread opening
@@ -304,7 +328,7 @@ private:
 
   AudioUnit unit_ = nullptr;
   AudioDeviceID device_ = kAudioObjectUnknown;
-  bool listening_ = false;
+  bool listening_ = false, listeningToRate_ = false;
   std::atomic<bool> lost_{false};
   std::atomic<bool> running_{false};
   AudioRing ring_;

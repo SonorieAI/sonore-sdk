@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 285 headers, 842 public types.
+not have. 299 headers, 850 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -79,7 +79,10 @@ static const sonore::PluginDescriptor kDesc = {
 
 ```cmake
 add_subdirectory(sdk)
-sonore_add_plugin(MyPlugin SOURCES plugin.cpp)   # CLAP, VST3, AU, LV2, standalone
+# One target for each format you name; AU also wants AU_SUBTYPE and AU_MANUFACTURER.
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp
+  CLAP MyPlugin VST3 MyPluginVST3 LV2 MyPluginLV2)
+sonore_add_standalone(MyPluginApp SOURCES plugin.cpp)
 ```
 
 `npm run verify:sdk` builds the examples, runs the DSP measurements, drives the
@@ -101,6 +104,22 @@ the AAX format wrapper (AAX Native), for Pro Tools
 `sdk/include/sonore/aax_wrapper.h`
 
 Taper, Display, PrivateData, RenderContext, Effect, Gui
+
+### aligned_block.h
+
+sonore/aligned_block.h — memory for a plugin instance, aligned as its DSP
+
+`sdk/include/sonore/aligned_block.h`
+
+(no public types)
+
+### alsa_sequencer.h
+
+the ports of ALSA's MIDI sequencer, for midi_input.h and midi_output.h
+
+`sdk/include/sonore/alsa_sequencer.h`
+
+(no public types)
 
 ### analytics.h
 
@@ -131,6 +150,14 @@ the JNI an Android app's C++ uses -- the activity, its thread's
 an Apple block, built by hand, for the APIs that take one
 
 `sdk/include/sonore/apple_block.h`
+
+(no public types)
+
+### apple_channel_layout.h
+
+Core Audio's name for a set of speakers, as this SDK's roles
+
+`sdk/include/sonore/apple_channel_layout.h`
 
 (no public types)
 
@@ -396,7 +423,7 @@ the CLAP format wrapper
 
 `sdk/include/sonore/clap_wrapper.h`
 
-TakesMidi, TakesSidechain, TakesContext, TakesDouble, TakesDoubleCtx, WantsTransport, WantsHostInfo, WantsTrackInfo, WantsFile, StateHeader, HasVoiceCapacity, HasVoiceCount, HasActiveVoices, HasPitchBendRange, HasOldPitchBendRange, HasStateBag, SharedParam, SharedFlag, BypassState, Instance, HasLatency, HasGainReduction, HasStateDirty, HasTail, SliceEventsIn, SliceEventsOut, PresetProvider
+TakesMidi, TakesSidechain, TakesContext, TakesDouble, TakesDoubleCtx, DemoClock, WantsTransport, WantsHostInfo, WantsTrackInfo, WantsFile, StateHeader, HasNoteNames, HasVoiceCapacity, HasVoiceCount, HasPitchBendRange, HasOldPitchBendRange, HasStateBag, SharedParam, SharedFlag, BypassState, Instance, HasLatency, HasGainReduction, HasStateDirty, HasTail, SliceEventsIn, SliceEventsOut, PresetProvider
 
 ### clipper.h
 
@@ -430,6 +457,14 @@ convolution of any length, at zero latency, with impulse
 
 ConvolutionOptions, ConvolutionEngine, Convolution
 
+### core_midi_packets.h
+
+sonore/core_midi_packets.h — the packets of a CoreMIDI list, one at a time
+
+`sdk/include/sonore/core_midi_packets.h`
+
+(no public types)
+
 ### crossover.h
 
 a crossover into any number of bands that still sums flat
@@ -461,6 +496,14 @@ ScopedNoDenormals: turn off denormal arithmetic for the length of a block
 `sdk/include/sonore/denormals.h`
 
 ScopedNoDenormals
+
+### dialog_program.h
+
+running zenity or kdialog, for message_box.h and file_dialog.h,
+
+`sdk/include/sonore/dialog_program.h`
+
+(no public types)
 
 ### distortion.h
 
@@ -676,7 +719,7 @@ The backing store a window peer paints into, and the one place scale lives
 
 `sdk/include/sonore/gfx/backing.h`
 
-Backing
+WindowSession, Backing
 
 ### bidi.h
 
@@ -774,6 +817,14 @@ The hooks a component offers to things that are not it: listeners for its
 
 ComponentListener, MouseListener, CachedComponentImage, TextDragAndDropTarget, ComponentPaintObserver
 
+### component_surface.h
+
+What a GPU surface over a component needs whatever draws into it: where the
+
+`sdk/include/sonore/gfx/component_surface.h`
+
+(no public types)
+
 ### concertina.h
 
 Stacked sections that open and close
@@ -821,6 +872,14 @@ Blur, drop shadows, rectangle fitting, and the named colours
 `sdk/include/sonore/gfx/effects2d.h`
 
 Blur, DropShadow, RectanglePlacement
+
+### external_drag.h
+
+Dragging files and text OUT of the editor: a MIDI clip onto a track of the
+
+`sdk/include/sonore/gfx/external_drag.h`
+
+(no public types)
 
 ### file_browser.h
 
@@ -989,6 +1048,14 @@ The operating system's own message boxes, for an application: a message,
 `sdk/include/sonore/gfx/message_box.h`
 
 MessageBoxOptions, ScopedMessageBox, NativeMessageBox
+
+### metal.h
+
+Metal in a native editor on macOS: a surface over a component that a
+
+`sdk/include/sonore/gfx/metal.h`
+
+MetalFrame, MetalRenderer, MetalContext
 
 ### midi_keyboard.h
 
@@ -1222,6 +1289,14 @@ Panes the user can resize, and the bar between them
 
 StretchableLayoutManager, StretchableLayoutResizerBar
 
+### standalone_shell.h
+
+what a standalone puts round a plugin's own native editor
+
+`sdk/include/sonore/gfx/standalone_shell.h`
+
+StandaloneDevices, StandaloneShell
+
 ### stroke.h
 
 Stroking: turning a path into the outline of a pen drawn along it
@@ -1340,7 +1415,15 @@ The Windows end of accessibility: handing our component tree to UI Automation
 
 `sdk/include/sonore/gfx/uia_win32.h`
 
-ElementProvider, RootProvider
+ReaderRequest, ValueSide, RangeSide, ElementProvider, RootProvider
+
+### uri_list.h
+
+text/uri-list into file paths, and back: what a Linux desktop sends when
+
+`sdk/include/sonore/gfx/uri_list.h`
+
+(no public types)
 
 ### value_box.h
 
@@ -1436,7 +1519,7 @@ The X11 window, so the native UI is not a Windows-only thing
 
 `sdk/include/sonore/gfx/window_x11.h`
 
-XlibApi, XdndAtoms, NativeWindowX11
+XlibApi, ErrorTrap, XdndAtoms, X11DragSource, NativeWindowX11
 
 ### granular.h
 
@@ -1453,6 +1536,14 @@ a graph of hosted plugins
 `sdk/include/sonore/graph.h`
 
 PluginGraph
+
+### gtk_start.h
+
+starting GTK inside a program that is not a GTK program
+
+`sdk/include/sonore/gtk_start.h`
+
+(no public types)
 
 ### gui.h
 
@@ -1484,7 +1575,7 @@ hosting OTHER people's plugins
 
 `sdk/include/sonore/host.h`
 
-MpscQueue, PluginDescription, HostedParam, ParamIdIndex, ParamEdit, HostedPlugin, ClapPlugin, ParamQueue, ParameterChanges, OutParamQueue, OutParameterChanges, ComponentHandler2Face, ComponentHandler, PlugFrame, Steinberg_IPlugView, Steinberg_ViewRect, MemoryStream, EventList, Steinberg_Vst_Event, Vst3Plugin, HostLv2Feature, HostLv2Option, HostLv2WorkerSchedule, HostLv2WorkerInterface, HostLv2WorkRing, HostLv2UiDescriptor, HostLv2UiIdle, HostLv2UiResize, Lv2Port, Lv2Preset, Lv2Plugin, LadspaPlugin, LADSPAPluginFormat
+PluginDescription, HostedParam, EditorLoop, ParamEdit, HostedProperty, HostedPropertyValue, HostedBus, HostedPlugin, ClapPlugin, Vst3Plugin, Lv2Plugin, LadspaPlugin, LADSPAPluginFormat
 
 ### host_au.h
 
@@ -1572,7 +1663,7 @@ Sonorie licensing RUNTIME -- the platform half of license.h
 
 `sdk/include/sonore/license_runtime.h`
 
-LicFile, Gate
+LicFile, DemoClock, Gate
 
 ### limiting.h
 
@@ -1636,7 +1727,7 @@ the LV2 user interface
 
 `sdk/include/sonore/lv2_ui.h`
 
-Lv2Feature, Lv2UiDescriptor, Lv2UiIdleInterface, Lv2UiResize, UiInstance
+Lv2Feature, Lv2UiDescriptor, Lv2UiIdleInterface, Lv2UiResize, Lv2UiTouch, UiInstance, OpenUi
 
 ### lv2_wrapper.h
 
@@ -1700,7 +1791,7 @@ Standard MIDI Files
 
 `sdk/include/sonore/midi_file.h`
 
-MidiFileEvent, MidiTempoEvent, MidiTrack, MidiFileData
+MidiFileEvent, MidiTempoEvent, MidiTimeSignature, MidiFileSysex, MidiTrack, MidiFileData
 
 ### midi_input.h
 
@@ -1781,6 +1872,14 @@ the output guard: a block with NaN or infinity in it leaves as
 `sdk/include/sonore/output_guard.h`
 
 (no public types)
+
+### param_indication.h
+
+What a host says about a parameter for the editor to show on its control: a
+
+`sdk/include/sonore/param_indication.h`
+
+ParamIndication
 
 ### passive_eq.h
 
@@ -1926,6 +2025,14 @@ early reflections from a room, by the image-source method
 
 EarlyReflections
 
+### render_gate.h
+
+render_gate.h -- keeping a block and what remakes its buffers apart
+
+`sdk/include/sonore/render_gate.h`
+
+(no public types)
+
 ### resample.h
 
 rate conversion
@@ -2012,7 +2119,7 @@ the standalone application
 
 `sdk/include/sonore/standalone.h`
 
-StandaloneScratch, FileSource, TestSource, App, Options, DeviceHub
+StandaloneScratch, FileSource, TestSource, App, Options, DeviceHub, AppWindowX11
 
 ### standalone_android.h
 
@@ -2188,7 +2295,7 @@ the files a web editor's page brings with it
 
 `sdk/include/sonore/ui_assets.h`
 
-UiAsset, UiAssets
+UiAsset, UiRange, UiAssets
 
 ### ump.h
 
@@ -2292,7 +2399,7 @@ the VST3 format wrapper
 
 `sdk/include/sonore/vst3_wrapper.h`
 
-UnitInfoIface, MidiMappingIface, NoteExpressionIface, ContextRequirementsIface, InfoListenerIface, ComponentIface, ProcessorIface, ControllerIface, ViewIface, ViewScaleIface, View, Plugin, SliceEventList, SliceParamQueue, SliceParamChanges, NoteExpressionSpec, Steinberg_Vst_NoteExpressionTypeInfo, Factory
+UnitInfoIface, MidiMappingIface, NoteExpressionIface, PhysicalMappingIface, ContextRequirementsIface, InfoListenerIface, ComponentIface, ProcessorIface, ControllerIface, ViewIface, ViewScaleIface, ViewFinderIface, ViewEventIface, ViewTimerIface, View, Plugin, SliceEventList, AutomationCurve, SliceParamQueue, SliceParamChanges, NoteExpressionSpec, Steinberg_Vst_NoteExpressionTypeInfo, Factory
 
 ### wasm_abi.h
 
@@ -2300,7 +2407,7 @@ the WebAssembly ABI glue (GENERATED, never authored against)
 
 `sdk/include/sonore/wasm_abi.h`
 
-SonoreTakesMidi, SonoreTakesSidechain, SonoreKeyStore, SonoreTakesContext, SonoreWantsTransport, SonoreHasLatency, SonoreHasGainReduction, SonoreKeyPool
+SonoreTakesMidi, SonoreTakesSidechain, SonoreKeyStore, SonoreContextStore, SonoreTakesContext, SonoreWantsTransport, SonoreHasLatency, SonoreHasGainReduction, SonoreHasReadout, SonoreKeyPool
 
 ### wav.h
 
@@ -2348,7 +2455,15 @@ the Windows webview backend (Edge WebView2)
 
 `sdk/include/sonore/webview_win32.h`
 
-ComCallback, EnvHandler, ControllerHandler, SuspendHandler, MessageHandler, KeyHandler, NavigationHandler, NewWindowHandler, ResourceHandler, WebViewHost
+ComCallback, EnvHandler, ControllerHandler, SuspendHandler, MessageHandler, KeyHandler, NavigationHandler, NewWindowHandler, ProcessFailedHandler, ResourceHandler, WebViewHost
+
+### win_class.h
+
+a window class of this module's own, on Windows
+
+`sdk/include/sonore/win_class.h`
+
+(no public types)
 
 ### win_com.h
 

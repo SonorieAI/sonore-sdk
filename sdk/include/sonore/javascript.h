@@ -148,6 +148,54 @@ class JsVar;
 namespace detail {
 namespace js {
 
+/** A name's hash, with a number in it no script can know. The standard
+ *  library's is fixed, and MSVC's is FNV-1a: a script can choose names that
+ *  all fall into one bucket, and declaring 40,000 of them ran for 2.5 seconds
+ *  against a limit of one, as looking a name up is not a step it is told of. */
+struct NameHash {
+  uint64_t seed = processSeed();
+
+  size_t operator()(const std::string& s) const {
+    const char* p = s.data();
+    size_t n = s.size();
+    uint64_t h = seed ^ (uint64_t) n;
+    for (; n > 8; p += 8, n -= 8) h = mixed(h ^ load<uint64_t>(p));
+    // The last eight or fewer, without a call to copy them: this runs for
+    // every name a script reads.
+    uint64_t last = 0;
+    if (n >= 4) last = ((uint64_t) load<uint32_t>(p) << 32) | load<uint32_t>(p + n - 4);
+    else if (n) last = ((uint64_t) (uint8_t) p[0] << 16) | ((uint64_t) (uint8_t) p[n / 2] << 8) | (uint8_t) p[n - 1];
+    return (size_t) mixed(h ^ last);
+  }
+
+private:
+  static uint64_t processSeed() {
+    static const uint64_t seed = [] {
+      try {
+        std::random_device device;
+        return ((uint64_t) device() << 32) ^ device();
+      } catch (...) {
+        return (uint64_t) 0x9E3779B97F4A7C15ull; // no randomness here: a hash, and no more
+      }
+    }();
+    return seed;
+  }
+  template <typename Word>
+  static Word load(const char* p) {
+    Word word;
+    std::memcpy(&word, p, sizeof(word));
+    return word;
+  }
+  static uint64_t mixed(uint64_t h) {
+    h *= 0xFF51AFD7ED558CCDull;
+    h = (h ^ (h >> 32)) * 0xC4CEB9FE1A85EC53ull;
+    return h ^ (h >> 32);
+  }
+};
+template <typename Value>
+using NameMap = std::unordered_map<std::string, Value, NameHash>;
+using NameSet = std::unordered_set<std::string, NameHash>;
+
 class Interp;
 class ArrayObject;
 class FunctionObject;
@@ -393,7 +441,9 @@ public:
   bool looselyEquals(const JsVar& other) const;
 
   /** A deep copy of arrays and objects (shared structure and cycles are kept
-   *  as they were); functions are shared, not copied. */
+   *  as they were); functions are shared, not copied. The copy is yours and
+   *  no engine's: one with a cycle in it is never freed unless you break the
+   *  cycle before you let go of it, since no collector knows of it. */
   JsVar clone() const;
 
   // ── JSON ─────────────────────────────────────────────────────────────────
@@ -516,7 +566,7 @@ private:
   std::vector<Property> props_;
   // Built once an object has more than a handful of properties; below that a
   // linear scan is faster than hashing.
-  std::unique_ptr<std::unordered_map<std::string, uint32_t>> index_;
+  std::unique_ptr<detail::js::NameMap<uint32_t>> index_;
   std::shared_ptr<DynamicObject> proto_;
   bool explicitProto_ = false; // false: the default for the kind (Object, Array, Function)
   JsVar::Kind cellKind_ = JsVar::Kind::Object;
@@ -1465,17 +1515,37 @@ public:
     parent.reset();
     for (Binding& b : vars) Access::dropRef(b.value, out);
     vars.clear();
+    index_.reset();
     Access::dropRef(thisValue, out);
   }
   Binding* find(const std::string& name) {
+    if (index_) {
+      const auto it = index_->find(name);
+      return it == index_->end() ? nullptr : &vars[it->second];
+    }
     for (Binding& b : vars)
       if (b.name.size() == name.size() && b.name == name) return &b;
     return nullptr;
   }
+  /** A name find() does not know. Each was looked for among all those before
+   *  it, and declaring does not count as a step of the script: one megabyte
+   *  of `let`s ran for a minute past any time limit, deaf to stop(). Past a
+   *  handful they have an index, as an object's properties do. */
+  void add(const std::string& name, const JsVar& value, uint8_t flags) {
+    vars.push_back(Binding{name, value, flags});
+    if (index_) index_->emplace(name, (uint32_t) (vars.size() - 1));
+    else if (vars.size() > kUnindexed) reindex();
+  }
+  void copyVars(const Scope& from) {
+    vars = from.vars;
+    index_.reset();
+    if (vars.size() > kUnindexed) reindex();
+  }
   void recharge() {
     if (!meter) return;
     const long long now =
-        (long long) (sizeof(Scope) + 48 + vars.capacity() * (sizeof(Binding) + 16));
+        (long long) (sizeof(Scope) + 48 + vars.capacity() * (sizeof(Binding) + 16) +
+                     (index_ ? vars.size() * (sizeof(std::string) + 48) : 0));
     meter->bytes += now - charged;
     charged = now;
   }
@@ -1487,6 +1557,15 @@ public:
   bool isFunction = false; // where `var` declarations land
   std::shared_ptr<Meter> meter;
   long long charged = 0;
+
+private:
+  static constexpr size_t kUnindexed = 16;
+  void reindex() {
+    index_.reset(new NameMap<uint32_t>());
+    index_->reserve(vars.size() * 2);
+    for (size_t i = 0; i < vars.size(); ++i) index_->emplace(vars[i].name, (uint32_t) i);
+  }
+  std::unique_ptr<NameMap<uint32_t>> index_;
 };
 
 inline void FunctionObject::gcVisit(std::vector<const GcNode*>& out) const {
@@ -2003,8 +2082,10 @@ private:
 
 // ── The syntax tree ─────────────────────────────────────────────────────────
 
+// TrueLit and FalseLit: True and False alone are macros in Xlib.h, which the
+// editor brings in on Linux.
 enum class N : uint8_t {
-  Num, Str, Template, Ident, This, Null, True, False, ArrayLit, ObjectLit, Prop, Func,
+  Num, Str, Template, Ident, This, Null, TrueLit, FalseLit, ArrayLit, ObjectLit, Prop, Func,
   Member, Index, Call, New, Unary, Update, Binary, Logical, Conditional, Assign, Sequence,
   Spread, OptChain, Hole,
   VarDecl, Declarator, ExprStmt, Block, If, For, ForIn, ForOf, While, DoWhile, Break,
@@ -2155,6 +2236,8 @@ private:
   std::vector<size_t> match_; // for each '(' the index of its ')'
   size_t at_ = 0;
   std::vector<Context> ctx_;
+  /** The `var`s of each function being read that has many: see addVar(). */
+  std::unordered_map<const std::vector<std::string>*, NameSet> varsSeen_;
   int closures_ = 0;
 
   void setTokens(const std::vector<Token>& tokens) {
@@ -2251,7 +2334,15 @@ private:
 
   void addVar(const std::string& name) {
     std::vector<std::string>* names = ctx_.back().varNames;
-    if (std::find(names->begin(), names->end(), name) == names->end()) names->push_back(name);
+    if (names->size() <= 16) {
+      if (std::find(names->begin(), names->end(), name) == names->end()) names->push_back(name);
+      return;
+    }
+    // Many of them: a list searched for each is a script that takes a minute
+    // to read (Scope::add).
+    NameSet& seen = varsSeen_[names];
+    if (seen.empty()) seen.insert(names->begin(), names->end());
+    if (seen.insert(name).second) names->push_back(name);
   }
 
   /** Marks a block (or body) that declares something lexically, so that only
@@ -2612,6 +2703,7 @@ private:
     markLexical(*body);
     code.body = std::move(body);
     ctx_.pop_back();
+    varsSeen_.erase(&code.varNames);
   }
 
   bool arrowAhead() const {
@@ -3006,7 +3098,7 @@ private:
       return n;
     }
     if (w == "true" || w == "false") {
-      auto n = node(w == "true" ? N::True : N::False, t);
+      auto n = node(w == "true" ? N::TrueLit : N::FalseLit, t);
       next();
       return n;
     }
@@ -3295,6 +3387,18 @@ public:
   void ensureRoom(size_t bytes) {
     if ((long long) bytes > maxMemory || meter_->bytes.load() + (long long) bytes > maxMemory)
       memoryPressure(bytes);
+  }
+
+  /** Before `o` is given a property called `key`. Mostly the property's own
+   *  size, but the vector of them doubles when it is full, and at the ninth
+   *  an index holding every key is made. Unasked for, that one step took a
+   *  64 MB engine to 78, and an engine past its limit runs nothing: not even
+   *  the `o = null` that would have brought it back. */
+  void roomForProperty(const DynamicObject* o, const std::string& key) {
+    size_t grow = key.size() * 3 + sizeof(DynamicObject::Property) + 64;
+    if (o->props_.size() == o->props_.capacity()) grow += o->props_.capacity() * sizeof(DynamicObject::Property);
+    if (o->props_.size() == 8) grow += (size_t) o->keyBytes_ + 9 * 48;
+    ensureRoom(grow);
   }
 
   /** Before making a string of `units` bytes. */
@@ -3696,7 +3800,7 @@ public:
     }
     // Every new property is measured: Object.assign or a loop of
     // assignments adds them without a script step in between.
-    ensureRoom(key.size() * 3 + sizeof(DynamicObject::Property) + 64);
+    roomForProperty(o, key);
     o->put(key, value, DynamicObject::kEnumerable);
   }
 
@@ -3824,7 +3928,7 @@ public:
     std::vector<std::string> own = o->keysInOrder(true);
     keys.insert(keys.end(), own.begin(), own.end());
     const DynamicObject* p = protoOf(o);
-    std::unordered_set<std::string> seen;
+    NameSet seen;
     bool seenFilled = false;
     for (int guard = 0; p && guard < 100000; ++guard, p = protoOf(p)) {
       bool any = false;
@@ -3960,7 +4064,7 @@ public:
     if (code.usesArguments && !code.isArrow && !scope->find("arguments"))
       bind(*scope, "arguments", arrayOf(std::vector<JsVar>(args, args + n)));
     for (const std::string& v : code.varNames)
-      if (!scope->find(v)) scope->vars.push_back(Binding{v, JsVar(), 0});
+      if (!scope->find(v)) scope->add(v, JsVar(), 0);
     scope->recharge();
     return scope;
   }
@@ -4043,7 +4147,7 @@ public:
       b->flags = flags;
       return;
     }
-    s.vars.push_back(Binding{name, value, flags});
+    s.add(name, value, flags);
   }
 
   SONORE_JS_NOINLINE JsVar lookup(const std::string& name, Scope* s) {
@@ -4131,7 +4235,7 @@ public:
 
   ScopePtr copyScope(const ScopePtr& s) {
     ScopePtr c = newScope(s->parent);
-    c->vars = s->vars;
+    c->copyVars(*s);
     c->recharge();
     return c;
   }
@@ -4243,7 +4347,7 @@ public:
   void initialiseLexical(Scope& s, const std::string& name, const JsVar& v, bool isConst) {
     Binding* b = s.find(name);
     if (!b) {
-      s.vars.push_back(Binding{name, v, (uint8_t) (isConst ? Binding::kConst : 0)});
+      s.add(name, v, (uint8_t) (isConst ? Binding::kConst : 0));
       s.recharge();
       return;
     }
@@ -4462,8 +4566,8 @@ public:
     switch (n->kind) {
       case N::Num: return JsVar(n->num);
       case N::Str: return n->value;
-      case N::True: return JsVar(true);
-      case N::False: return JsVar(false);
+      case N::TrueLit: return JsVar(true);
+      case N::FalseLit: return JsVar(false);
       case N::Null: return JsVar(nullptr);
       case N::Hole: return JsVar();
       case N::Ident: return evalIdent(n, s);
@@ -4621,7 +4725,11 @@ public:
         at(k.get());
         const std::vector<std::string> keys = ownKeys(src);
         ensureRoom(keys.size() * (sizeof(DynamicObject::Property) + 64));
-        for (const std::string& key : keys) o->put(key, getProp(src, key), DynamicObject::kEnumerable);
+        for (const std::string& key : keys) {
+          const JsVar each = getProp(src, key);
+          roomForProperty(o.get(), key);
+          o->put(key, each, DynamicObject::kEnumerable);
+        }
         continue;
       }
       std::string key;
@@ -4636,6 +4744,7 @@ public:
       }
       JsVar v = eval(valueNode, s);
       nameFunction(v, valueNode, key);
+      roomForProperty(o.get(), key);
       o->put(key, v, DynamicObject::kEnumerable);
     }
     return result;
@@ -5080,6 +5189,7 @@ public:
                       bool top, InspectBudget& budget);
   std::string join(const JsVar& arrayValue, const std::string& separator);
   JsVar parseJson(const std::string& text);
+  JsVar reviveJson(const JsVar& holder, const std::string& key, const JsVar& value, const JsVar& reviver);
   bool stringifyJson(const JsVar& value, const JsVar& replacer, const std::string& indent,
                      std::string& out);
   double random() {
@@ -5330,7 +5440,7 @@ inline JsVar JsonReader::object(int depth) {
     ++at_;
     JsVar v = value(depth + 1);
     // Measured per property: 8 MB of {"k1":1,"k2":1,...} is a million of them.
-    if (I) I->ensureRoom(key.size() + 128); // the key, the property and its index entry
+    if (I) I->roomForProperty(o.get(), key);
     o->setProperty(key, v); // a repeated key keeps its first position, as JSON.parse does
     space();
     if (at_ < t_.size() && t_[at_] == ',') {
@@ -5544,6 +5654,39 @@ private:
     return true;
   }
 };
+
+/** JSON.parse's second argument: called for every value of the parsed text,
+ *  the innermost first, for what to put in its place; undefined leaves a
+ *  member out. An element it leaves out stays, undefined: there are no holes
+ *  in these arrays. It was accepted and never called, so a script that
+ *  converted as it parsed got the unconverted data and no word of it. */
+inline JsVar Interp::reviveJson(const JsVar& holder, const std::string& key, const JsVar& value,
+                                const JsVar& reviver) {
+  checkStack();
+  if (value.isArray()) {
+    ArrayObject* a = static_cast<ArrayObject*>(Access::obj(value));
+    const size_t n = a->elements.size();
+    for (size_t i = 0; i < n; ++i) {
+      // Read each time: the reviver is handed the array and may shorten it.
+      const JsVar element = i < a->elements.size() ? a->elements[i] : JsVar();
+      const JsVar revived = reviveJson(value, std::to_string(i), element, reviver);
+      if (i < a->elements.size() || !revived.isUndefined()) setElement(a, (uint32_t) i, revived);
+    }
+  } else if (Access::kind(value) == Kind::Object) {
+    DynamicObject* o = Access::obj(value);
+    for (const std::string& k : o->keysInOrder(true)) {
+      const DynamicObject::Property* p = o->find(k);
+      const JsVar member = p ? p->value : JsVar();
+      const JsVar revived = reviveJson(value, k, member, reviver);
+      if (revived.isUndefined())
+        o->removeProperty(k);
+      else
+        o->put(k, revived, DynamicObject::kEnumerable);
+    }
+  }
+  JsVar argv[2] = {str(key), value};
+  return call(reviver, holder, argv, 2);
+}
 
 inline bool Interp::stringifyJson(const JsVar& value, const JsVar& replacer,
                                   const std::string& indent, std::string& out) {
@@ -6069,7 +6212,11 @@ inline void Interp::installGlobalBuiltins(Interp& I) {
   // JSON.
   auto json = I.newObject();
   I.method(json, "parse", 2, [](Interp& I, const JsVar&, const Args& a) {
-    return I.parseJson(I.toText(a[0]));
+    const JsVar value = I.parseJson(I.toText(a[0]));
+    if (!a[1].isFunction()) return value;
+    const JsVar holder = Access::fromObject(I.newObject());
+    Access::obj(holder)->put("", value, DynamicObject::kEnumerable);
+    return I.reviveJson(holder, "", value, a[1]);
   });
   I.method(json, "stringify", 3, [](Interp& I, const JsVar&, const Args& a) {
     std::string indent;
@@ -6156,11 +6303,12 @@ inline void Interp::installObjectBuiltins(Interp& I) {
       for (const JsVar& e : entries) {
         if (Access::kind(e) < Kind::Array) I.throwType("Iterator value " + I.toText(e) + " is not an entry object");
         const std::string key = I.keyOf(I.getIndex(e, JsVar(0)));
-        I.ensureRoom(key.size() + sizeof(DynamicObject::Property) + 64);
-        o->setProperty(key, I.getIndex(e, JsVar(1)));
+        const JsVar v = I.getIndex(e, JsVar(1));
+        I.roomForProperty(o.get(), key);
+        o->setProperty(key, v);
       }
-    } else if (!a[0].isVoid()) {
-      I.throwType(I.toText(a[0]) + " is not iterable");
+    } else if (!a[0].isString() || Access::str(a[0])->units > 0) {
+      I.throwType(I.toText(a[0]) + (a[0].isString() ? " has no entry objects" : " is not iterable"));
     }
     return Access::fromObject(o);
   });
@@ -7361,7 +7509,7 @@ inline void DynamicObject::rebuildIndex() {
     index_.reset();
     return;
   }
-  if (!index_) index_.reset(new std::unordered_map<std::string, uint32_t>());
+  if (!index_) index_.reset(new detail::js::NameMap<uint32_t>());
   index_->clear();
   index_->reserve(props_.size());
   for (size_t i = 0; i < props_.size(); ++i) (*index_)[props_[i].key] = (uint32_t) i;
@@ -7926,8 +8074,12 @@ public:
 
   /** An engine with an empty global scope and the default limits. */
   JavascriptEngine() : interp_(new detail::js::Interp()) {}
-  /** Frees the global scope and what only it held. */
-  ~JavascriptEngine() = default;
+  /** Frees the global scope and what only it held. A native function may
+   *  destroy the engine that is calling it: the script ends there, failing
+   *  with "Interrupted", and the rest is freed once it has unwound. */
+  ~JavascriptEngine() {
+    if (interp_->running()) interp_->stopFlag.store(true);
+  }
   ///@{
   /** Not copyable: a global scope has one owner. */
   JavascriptEngine(const JavascriptEngine&) = delete;
@@ -7949,7 +8101,10 @@ public:
    *  1.7 KB of native stack in an optimised build, several times that in a
    *  debug or sanitizer build. */
   size_t maximumStackBytes = (size_t) 4 << 20;
-  /** Everything the engine's scripts have allocated and still hold. */
+  /** Everything the engine's scripts have allocated and still hold. A script
+   *  that starts with the engine full, or nearly, may go a sixteenth over it
+   *  (64 KB at least): without that room `big = null` could not run either,
+   *  and the engine would be stuck for good. */
   size_t maximumMemoryBytes = (size_t) 64 << 20;
   /** The longest string a script may make, in UTF-8 bytes. */
   size_t maximumStringLength = (size_t) 8 << 20;
@@ -8042,7 +8197,8 @@ public:
   }
 
 private:
-  std::unique_ptr<detail::js::Interp> interp_;
+  /** Shared with a run() in progress, whose script may destroy the engine. */
+  std::shared_ptr<detail::js::Interp> interp_;
 
   static std::string describeThrow(detail::js::Interp& I, const JsVar& value) {
     using detail::js::Access;
@@ -8061,12 +8217,17 @@ private:
 
   template <typename Body>
   JsVar run(Body&& body, Result* result) {
-    detail::js::Interp& I = *interp_;
+    const std::shared_ptr<detail::js::Interp> held = interp_; // `this` may go during the script
+    detail::js::Interp& I = *held;
     if (!I.running()) {
       I.timeLimit = maximumExecutionTime;
       I.maxDepth = maximumRecursionDepth > 0 ? maximumRecursionDepth : 1;
       I.maxStack = maximumStackBytes;
-      I.maxMemory = (long long) (std::min)(maximumMemoryBytes, (size_t) 1 << 62);
+      // In 64 bits: size_t's own 1 << 62 is 0 in a 32-bit build, and a limit of
+      // 0 refused every script there.
+      I.maxMemory = (long long) (std::min)((unsigned long long) maximumMemoryBytes, 1ull << 61);
+      const long long reserve = (std::max)(I.maxMemory / 16, 64ll << 10);
+      if (I.meter_->bytes.load(std::memory_order_relaxed) > I.maxMemory - reserve) I.maxMemory += reserve;
       I.maxString = maximumStringLength;
       I.maxArray = maximumArrayLength;
       I.consoleHook = consoleOutput;

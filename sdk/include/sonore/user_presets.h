@@ -137,13 +137,10 @@
 #include <unistd.h>
 #else
 #include <fcntl.h>
-#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
-#include <thread>
-extern char** environ;
+#include "dialog_program.h"
 #endif
 
 namespace sonore {
@@ -473,17 +470,20 @@ inline bool readWholeFile(const std::string& path, std::vector<uint8_t>& out, ui
   }
   uint8_t chunk[16384];
   size_t got = 0;
-  bool tooBig = false;
+  bool tooBig = false, noRoom = false;
   while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
     if ((uint64_t) out.size() + got > cap) {
       tooBig = true;
       break;
     }
-    out.insert(out.end(), chunk, chunk + got);
+    if (!pathio::ifMemoryAllows([&] { out.insert(out.end(), chunk, chunk + got); return true; })) {
+      noRoom = true;
+      break;
+    }
   }
   std::fclose(f);
-  if (tooBig) {
-    if (why) *why = "the file is larger than any preset";
+  if (tooBig || noRoom) {
+    if (why) *why = noRoom ? "there is not enough memory to read it" : "the file is larger than any preset";
     out.clear();
     return false;
   }
@@ -660,6 +660,15 @@ inline bool trashFreedesktop(const std::string& path, std::string* why) {
     const std::string info = trash + "/info/" + name + ".trashinfo";
     const int fd = ::open(info.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) continue; // taken: try the next name
+    // A file already there with no .trashinfo -- another program's, or one
+    // whose note was lost -- is still somebody's file, and the rename below
+    // would write over it.
+    struct stat already {};
+    if (::lstat((trash + "/files/" + name).c_str(), &already) == 0) {
+      ::close(fd);
+      pathio::remove(info.c_str());
+      continue;
+    }
     char date[32] = "";
     const std::time_t now = std::time(nullptr);
     struct tm local {};
@@ -819,7 +828,7 @@ inline bool decodeHead(const uint8_t* data, size_t available, uint64_t fileSize,
   if (!text("name", kMaxNameBytes, false, &m.name) || !text("author", kMaxShortTextBytes, false, &m.author) ||
       !text("comment", kMaxCommentBytes, true, &m.comment) ||
       !text("category", kMaxShortTextBytes, false, &m.category) ||
-      !text("tags", kMaxShortTextBytes * kMaxTags, true, &tags) ||
+      !text("tags", (kMaxShortTextBytes + 1) * kMaxTags, true, &tags) || // a line break after each
       !text("pluginId", kMaxShortTextBytes, false, &m.pluginId) ||
       !text("pluginVersion", kMaxShortTextBytes, false, &m.pluginVersion) ||
       !text("sdkVersion", kMaxShortTextBytes, false, &m.sdkVersion))
@@ -889,7 +898,12 @@ inline bool decodePresetFile(const uint8_t* data, size_t size, PresetFileContent
 inline bool readPresetFile(const std::string& path, PresetFileContents* out, std::string* why = nullptr) {
   std::vector<uint8_t> bytes;
   if (!detail::presets::readWholeFile(path, bytes, detail::presets::kMaxFileBytes, why)) return false;
-  return decodePresetFile(bytes.data(), bytes.size(), out, why);
+  bool whole = false;
+  if (pathio::ifMemoryAllows([&] { whole = decodePresetFile(bytes.data(), bytes.size(), out, why); return true; }))
+    return whole;
+  if (out) *out = PresetFileContents();
+  if (why) *why = "there is not enough memory to read it";
+  return false;
 }
 
 /**
@@ -934,10 +948,25 @@ inline bool readPresetMetadata(const std::string& path, PresetMetadata* out, std
   return true;
 }
 
-/** Write a preset file through a temporary and a rename. */
+/** Write a preset file through a temporary and a rename. What the reader would
+ *  not take is refused, and what is there stays: one larger than 256 MB, or
+ *  with a `state` that is not what a Sonore plugin's save path writes. Either
+ *  saved, over a preset that loaded, and then never opened again. */
 inline bool writePresetFile(const std::string& path, const PresetMetadata& meta,
                             const std::vector<uint8_t>& state, std::string* why = nullptr) {
-  if (detail::writeFileAtomically(path, encodePresetFile(meta, state))) return true;
+  // The state alone first: encoding is a copy of all of it.
+  const auto tooBig = [why] {
+    if (why) *why = "the plugin's state is too large for a preset file";
+    return false;
+  };
+  if ((uint64_t) state.size() > detail::presets::kMaxFileBytes) return tooBig();
+  if (state.size() < 12 || std::memcmp(state.data(), "SNRS", 4) != 0) {
+    if (why) *why = "it is not a Sonore plugin's state";
+    return false;
+  }
+  const std::vector<uint8_t> bytes = encodePresetFile(meta, state);
+  if ((uint64_t) bytes.size() > detail::presets::kMaxFileBytes) return tooBig();
+  if (detail::writeFileAtomically(path, bytes)) return true;
   if (why) *why = "the file could not be written (is the folder read-only, or the disk full?)";
   return false;
 }
@@ -1060,25 +1089,12 @@ inline bool showFolderInFileManager(const std::string& folder) {
   id workspace = detail::presets::objcSend<id>((id) workspaceClass, "sharedWorkspace");
   return workspace && detail::presets::objcSend<BOOL>(workspace, "openURL:", url);
 #else
-  // xdg-open, found on the PATH, with nothing of ours inherited but the
-  // standard streams -- pointed at /dev/null -- and reaped by a thread of its
-  // own so it is never left a zombie.
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
-  posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
-  posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
-  std::string program = "xdg-open", target = folder;
-  char* argv[] = {&program[0], &target[0], nullptr};
-  pid_t pid = 0;
-  const int rc = posix_spawnp(&pid, "xdg-open", &actions, nullptr, argv, environ);
-  posix_spawn_file_actions_destroy(&actions);
-  if (rc != 0) return false;
-  std::thread([pid]() {
-    int status = 0;
-    waitpid(pid, &status, 0);
-  }).detach();
-  return true;
+  // xdg-open, which stays for as long as the file manager's window does when
+  // it had to start one. It was waited for on a thread of ours: a plugin
+  // removed meanwhile was unloaded under that thread, and the host went with
+  // it once the window closed.
+  const std::string program = detail::dialogprogram::findOnPath("xdg-open");
+  return !program.empty() && detail::dialogprogram::runAside({program, folder}, false);
 #endif
 }
 
@@ -1272,8 +1288,9 @@ public:
   bool hasScanned() const { return scanned_; }
   /** The presets as of the last rescan(), by name ignoring ASCII case (ties
    *  by file name); empty before the first. Indices into it are what the
-   *  operations below take. Every operation that changes the folder rescans,
-   *  so an index or an element reference is stale after one. */
+   *  operations below take. Every operation that changes the folder, or needs
+   *  to know which names are taken, rescans, so an index or an element
+   *  reference is stale after one -- also after one that was refused. */
   const std::vector<Entry>& entries() const { return entries_; }
   /** The files with the preset extension the last rescan() did not list,
    *  each with its reason: damaged, not a preset, another plugin's. */
@@ -1421,6 +1438,10 @@ public:
    * tags; its name is ignored, and so is its plugin id when the store has
    * one (setPluginId). A store with none takes the id from `details`, and
    * refuses with no id from either: no plugin would list the preset.
+   *
+   * The folder is read first, so "in use" is as it is now: two instances of
+   * a plugin share the folder, and a name the other one saved since this
+   * list was read was given out again.
    */
   bool save(const std::string& name, const std::vector<uint8_t>& state, IfExists ifExists,
             std::string* savedPath = nullptr, std::string* why = nullptr, const PresetMetadata* details = nullptr) {
@@ -1429,7 +1450,7 @@ public:
     if (clean.empty()) return fail(why, "a preset needs a name");
     if (pluginId_.empty() && (!details || details->pluginId.empty()))
       return fail(why, "a preset needs the id of the plugin it is for");
-    if (!scanned_) rescan();
+    rescan();
     PresetMetadata meta;
     if (details) meta = *details;
     meta.factoryIndex = -1;
@@ -1462,6 +1483,7 @@ public:
     if (!ready(why) || !valid(index, why)) return false;
     const std::string clean = cleanPresetName(newName);
     if (clean.empty()) return fail(why, "a preset needs a name");
+    if (!readAgain(index, why)) return false;
     if (nameExists(clean, index)) return fail(why, "a preset called \"" + clean + "\" already exists");
     const Entry e = entries_[(size_t) index];
     PresetFileContents contents;
@@ -1498,11 +1520,12 @@ public:
 
   /** A copy of preset `index`, called "<name> copy" (or "copy (2)"...). */
   bool duplicate(int index, std::string* newPath = nullptr, std::string* why = nullptr) {
-    if (!ready(why) || !valid(index, why)) return false;
+    if (!ready(why) || !valid(index, why) || !readAgain(index, why)) return false;
     PresetFileContents contents;
     if (!readPresetFile(entries_[(size_t) index].path, &contents, why)) return false;
     PresetMetadata meta = contents.metadata;
-    meta.name = uniqueName(contents.metadata.name + " copy");
+    // The name the list shows, which one with none of its own has too.
+    meta.name = uniqueName(entries_[(size_t) index].metadata.name + " copy");
     meta.created = detail::presets::nowSeconds();
     return writeEntry(allocatePath(meta.name, std::string()), meta, contents.state, newPath, why);
   }
@@ -1523,14 +1546,32 @@ public:
       return fail(why, "a preset needs the id of the plugin it is for");
     PresetMetadata meta = contents.metadata;
     if (meta.name.empty()) meta.name = stemOf(source);
+    findFiles(contents.state, source); // the copy is in another folder, and names them where they are
+    rescan(); // the names taken now, as save() does
     meta.name = uniqueName(meta.name);
     if (meta.created == 0) meta.created = detail::presets::nowSeconds();
     meta.factoryIndex = -1;
     return writeEntry(allocatePath(meta.name, std::string()), meta, contents.state, importedPath, why);
   }
 
+  /**
+   * How to find the files a state names, from the folder its preset is in: a
+   * sampler's preset is sent with its sample beside it, and names the sample
+   * where the sender had it. Called with the state, to change in place, and
+   * the folder. The wrapper sets it; without one a state is taken as it is.
+   */
+  void setFileFinder(std::function<void(std::vector<uint8_t>& state, const std::string& folder)> finder) {
+    fileFinder_ = std::move(finder);
+  }
+  /** `state`, read from the preset at `presetPath`, with every file of it that
+   *  is not where it says, and is beside the preset, named where it is. */
+  void findFiles(std::vector<uint8_t>& state, const std::string& presetPath) const {
+    if (fileFinder_) fileFinder_(state, parentPath(presetPath));
+  }
+
   /** Read an outside file the way importFile does, without copying it: a
-   *  preset of this plugin, or a .vstpreset of it, or a refusal. */
+   *  preset of this plugin, or a .vstpreset of it, or a refusal. The state is
+   *  as the file has it: findFiles() is the caller's. */
   bool readForImport(const std::string& source, PresetFileContents* out, std::string* why = nullptr) const {
     if (out) *out = PresetFileContents();
     if (fileExtension(source) == ".vstpreset") {
@@ -1609,6 +1650,15 @@ private:
     return true;
   }
 
+  /** The folder as it is now, with `index` still on the same file. False when
+   *  that has gone. */
+  bool readAgain(int& index, std::string* why) {
+    const std::string path = entries_[(size_t) index].path;
+    rescan();
+    index = indexOfPath(path);
+    return index >= 0 || fail(why, "the preset is no longer in the folder");
+  }
+
   static std::string stemOf(const std::string& path) {
     std::string name = fileName(path);
     const std::string ext = fileExtension(name);
@@ -1656,6 +1706,7 @@ private:
     return true;
   }
 
+  std::function<void(std::vector<uint8_t>&, const std::string&)> fileFinder_;
   std::string folder_, pluginId_, pluginVersion_, author_;
   std::vector<Entry> entries_;
   std::vector<Refusal> refused_;
@@ -1710,7 +1761,9 @@ public:
     /** The name a preset bar shows. Kept for a user preset that has since
      *  left the folder. */
     std::string name;
-    /** A user preset's file name, which survives a rename of the folder. */
+    /** A user preset's file name, which survives a rename of the folder.
+     *  Empty for one loaded from outside it, which is none of the presets
+     *  in the list. */
     std::string fileName;
     /** The sound's hash when loaded or saved; compared for "modified". */
     uint64_t baseline = 0;
@@ -1888,10 +1941,12 @@ public:
   int currentIndex() const {
     if (selection_.origin == Origin::Factory)
       return selection_.factoryIndex >= 0 && selection_.factoryIndex < numFactory() ? selection_.factoryIndex : -1;
-    if (selection_.origin != Origin::User) return -1;
+    // No file name: it came from outside the folder. It was then taken for the
+    // preset of the same name in it, and Save wrote this sound over that one.
+    if (selection_.origin != Origin::User || selection_.fileName.empty()) return -1;
     ensureScanned();
-    int u = selection_.fileName.empty() ? -1 : store_.indexOfFileName(selection_.fileName);
-    if (u < 0) u = store_.indexOfName(selection_.name);
+    int u = store_.indexOfFileName(selection_.fileName);
+    if (u < 0) u = store_.indexOfName(selection_.name); // renamed since, by its file
     return u < 0 ? -1 : numFactory() + u;
   }
 
@@ -1923,6 +1978,7 @@ public:
       PresetFileContents contents;
       if (!store_.read(item.userIndex, &contents, why)) return false;
       state = std::move(contents.state);
+      store_.findFiles(state, store_.entries()[(size_t) item.userIndex].path);
       next.origin = Origin::User;
       next.name = store_.entries()[(size_t) item.userIndex].metadata.name;
       next.fileName = store_.entries()[(size_t) item.userIndex].fileName;
@@ -1943,7 +1999,9 @@ public:
    * Load a preset file from anywhere -- a host's preset browser handing over
    * a path, a file dropped on the editor. One in the user folder becomes the
    * selection by its file; a factory preset file (syncFactoryPresetFiles)
-   * becomes that factory preset.
+   * becomes that factory preset. One from anywhere else is selected by name
+   * alone: it is in no row of the list, and there is nothing of the user's
+   * for saveCurrent() to write over.
    */
   bool loadFile(const std::string& path, bool announce, std::string* why = nullptr) {
     PresetFileContents contents;
@@ -1967,8 +2025,19 @@ public:
         next.name = cleanPresetName(stem);
       }
       ensureScanned();
-      if (store_.indexOfPath(path) >= 0) next.fileName = fileName(path);
+      const std::string leaf = fileName(path);
+      bool ours = store_.indexOfPath(path) >= 0;
+      if (!ours) {
+        // A host may spell the folder another way (a link, a short name): the
+        // same file name holding the same preset is the same preset.
+        const int u = store_.indexOfFileName(leaf);
+        PresetFileContents listed;
+        ours = u >= 0 && store_.read(u, &listed) && listed.metadata.name == contents.metadata.name &&
+               listed.state == contents.state;
+      }
+      if (ours) next.fileName = leaf;
     }
+    store_.findFiles(contents.state, path);
     return apply(contents.state, next, announce, why);
   }
 
@@ -2052,13 +2121,21 @@ public:
   }
 
   /** The current sound, under the current name, as a file outside the
-   *  folder -- or a .vstpreset, by the extension asked for. */
+   *  folder -- or a .vstpreset, by the extension asked for. A preset of the
+   *  user's own keeps its author, comment, category, tags and the time it was
+   *  made. */
   bool exportCurrent(const std::string& destination, std::string* why = nullptr) const {
     std::vector<uint8_t> state;
     if (!hooks_.saveState || !hooks_.saveState(state)) return fail(why, "the plugin's state could not be read");
     PresetMetadata meta;
+    const int current = selection_.origin == Origin::User ? currentIndex() : -1;
+    if (current >= 0) meta = store_.entries()[(size_t) (current - numFactory())].metadata;
     meta.name = selection_.name.empty() ? identity_.pluginName : selection_.name;
-    meta.created = meta.modified = detail::presets::nowSeconds();
+    meta.modified = detail::presets::nowSeconds();
+    if (meta.created == 0) meta.created = meta.modified;
+    meta.factoryIndex = -1;
+    meta.pluginVersion.clear(); // this build's, and this SDK's, wrote the state
+    meta.sdkVersion.clear();
     return store_.exportTo(meta, state, destination, why);
   }
 

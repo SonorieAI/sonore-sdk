@@ -30,6 +30,8 @@
 #include "path_io.h"
 
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +39,7 @@
 #include <ctime>
 #include <random>
 #include <string>
+#include <thread>
 
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
@@ -65,6 +68,86 @@ namespace license {
 // Defined below, with the rest of the .lic plumbing.
 inline std::string licDir();
 
+/** What peekDeviceId() found at a path. */
+enum class DeviceIdFile {
+  Id,      ///< an id of 16 or more characters
+  Missing, ///< no file
+  Busy,    ///< (Windows) a file there that could not be opened just now
+  Short    ///< a file with no whole id in it: cut short by a crash
+};
+
+/** The id in the file at `path`, into `id`, and what was there.
+ *
+ *  Busy is its own answer because on Windows a file that is there can refuse
+ *  to open for a moment: while another instance replaces it, while it is
+ *  being deleted, while a virus scanner has it. That was taken as "no id
+ *  here" -- and an instance that found no id wrote its own over the one that
+ *  was there, so eight instances opening at once came out as two or three
+ *  machines (license_test failed one run in ten), and on a machine that had
+ *  activated, a scanner at the wrong moment replaced the id the licence was
+ *  bound to. */
+inline DeviceIdFile peekDeviceId(const std::string& path, std::string& id) {
+  id.clear();
+  errno = 0;
+  FILE* f = ::sonore::pathio::open(path.c_str(), "rb");
+  if (!f) {
+    if (errno == ENOENT) return DeviceIdFile::Missing;
+#if defined(_WIN32)
+    return DeviceIdFile::Busy;
+#else
+    return DeviceIdFile::Short; // unreadable for good: replaced, as before
+#endif
+  }
+  char buf[80];
+  const size_t n = std::fread(buf, 1, sizeof(buf), f);
+  std::fclose(f);
+  for (size_t i = 0; i < n; ++i)
+    if (buf[i] > ' ') id.push_back(buf[i]);
+  if (id.size() >= 16) return DeviceIdFile::Id;
+  id.clear();
+  return DeviceIdFile::Short;
+}
+
+/** peekDeviceId(), asked again while the file is Busy, for up to half a
+ *  second: it is a moment, and the id behind it is the one that counts. */
+inline DeviceIdFile settledDeviceId(const std::string& path, std::string& id) {
+  for (int tries = 0;; ++tries) {
+    const DeviceIdFile there = peekDeviceId(path, id);
+    if (there != DeviceIdFile::Busy || tries == 50) return there;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+/** The id in the file at `path`, or empty when there is none of 16 or more
+ *  characters there. */
+inline std::string readDeviceId(const std::string& path) {
+  std::string id;
+  peekDeviceId(path, id);
+  return id;
+}
+
+/** `from`, a whole file, put at `to` only if nothing is there: false when
+ *  something was (or it could not be done), and `from` is gone either way.
+ *  Never a moment in which `to` is there and not whole. */
+inline bool placeIfAbsent(const std::string& from, const std::string& to) {
+#if defined(_WIN32)
+  // Without MOVEFILE_REPLACE_EXISTING it fails if `to` exists, and in one step.
+  const bool placed = MoveFileExW(::sonore::pathio::widenPath(from.c_str()).c_str(),
+                                  ::sonore::pathio::widenPath(to.c_str()).c_str(), 0) != 0;
+#else
+  // A hard link is made only where there is no name yet, and in one step; a
+  // file system without them (FAT on a stick) is left the rename, which is
+  // the old behaviour.
+  bool placed = ::link(from.c_str(), to.c_str()) == 0;
+  if (!placed && errno != EEXIST) {
+    struct stat st {};
+    placed = ::stat(to.c_str(), &st) != 0 && ::sonore::pathio::rename(from.c_str(), to.c_str()) == 0;
+  }
+#endif
+  ::sonore::pathio::remove(from.c_str());
+  return placed;
+}
+
 /** A random id generated once and kept beside the licence, for machines whose
  *  platform id cannot be read.
  *
@@ -86,14 +169,9 @@ inline std::string persistedDeviceId() {
 #else
   const std::string path = dir + "/device-id";
 #endif
-  if (FILE* f = ::sonore::pathio::open(path.c_str(), "rb")) {
-    char buf[80];
-    const size_t n = std::fread(buf, 1, sizeof(buf), f);
-    std::fclose(f);
+  {
     std::string id;
-    for (size_t i = 0; i < n; ++i)
-      if (buf[i] > ' ') id.push_back(buf[i]);
-    if (id.size() >= 16) return id;
+    if (settledDeviceId(path, id) == DeviceIdFile::Id) return id;
   }
   // Mint one. random_device is seeded by the OS everywhere we ship; the clock
   // and an address are mixed in so a platform whose random_device is a weak
@@ -109,10 +187,33 @@ inline std::string persistedDeviceId() {
     for (int i = 15; i >= 0; --i) id.push_back(kHex[(a >> (i * 4)) & 0xF]);
     for (int i = 15; i >= 0; --i) id.push_back(kHex[(b >> (i * 4)) & 0xF]);
   }
-  if (FILE* f = ::sonore::pathio::open(path.c_str(), "wb")) {
-    std::fwrite(id.data(), 1, id.size(), f);
-    std::fclose(f);
+  // Written beside the file and put in place only where there is none: the
+  // first time a session opens with eight instances, eight of them get here
+  // at once. Each wrote its own id over the others', so they activated as
+  // eight machines -- and a reader between the open and the write read an
+  // empty file and minted a ninth. The one that is there is everybody's.
+  static std::atomic<uint32_t> minted{0};
+#if defined(_WIN32)
+  const long process = (long) _getpid();
+#else
+  const long process = (long) getpid();
+#endif
+  const std::string beside =
+      path + "." + std::to_string(process) + "-" + std::to_string(minted.fetch_add(1)) + ".tmp";
+  bool written = false;
+  if (FILE* f = ::sonore::pathio::open(beside.c_str(), "wb")) {
+    written = std::fwrite(id.data(), 1, id.size(), f) == id.size();
+    written = std::fclose(f) == 0 && written;
   }
+  if (written && placeIfAbsent(beside, path)) return id;
+  if (!written) ::sonore::pathio::remove(beside.c_str());
+  std::string theirs;
+  const DeviceIdFile there = settledDeviceId(path, theirs);
+  if (there == DeviceIdFile::Id) return theirs;
+  // Something is there that is no id (a file cut short by a crash): this one
+  // takes its place. One that has stayed Busy for half a second is left as it
+  // is: it may well hold the id a licence is bound to.
+  if (there != DeviceIdFile::Busy) ::sonore::pathio::writeWhole(path.c_str(), id.data(), id.size());
   // Returned even if it could not be written: a read-only profile then gets a
   // per-session id, which means activation will not stick -- and the user is
   // told that by `saveFailed` when the .lic write fails for the same reason,
@@ -297,7 +398,10 @@ struct LicFile {
 inline bool readLic(const std::string& productCode, LicFile* out) {
   const std::string path = licPath(productCode);
   if (path.empty() || !out) return false;
-  FILE* f = ::sonore::pathio::open(path.c_str(), "rb");
+  // Waited for when a scanner, or another instance renewing it, has it. Taken
+  // for no licence, a plugin that was paid for loaded as a demo and stayed
+  // one, gaps in the export and all, until somebody opened its editor.
+  FILE* f = ::sonore::pathio::openSettled(path.c_str());
   if (!f) return false;
   std::string all;
   char buf[1024];
@@ -326,12 +430,12 @@ inline bool readLic(const std::string& productCode, LicFile* out) {
 inline bool writeLic(const std::string& productCode, const LicFile& in) {
   const std::string path = licPath(productCode);
   if (path.empty()) return false;
-  FILE* f = ::sonore::pathio::open(path.c_str(), "wb");
-  if (!f) return false;
   const std::string body = in.token + "\n" + in.email + "\n" + in.key + "\n";
-  const size_t wrote = std::fwrite(body.data(), 1, body.size(), f);
-  std::fclose(f);
-  return wrote == body.size();
+  // Beside the old one and then in its place (pathio::writeWhole). Written
+  // over it, a renewal on a full disk emptied the file before it failed, and
+  // the activation that was working was gone; and a failure fclose reports,
+  // which is where a buffered write's is, was not looked at.
+  return ::sonore::pathio::writeWhole(path.c_str(), body.data(), body.size());
 }
 
 // ── Demo degradation ────────────────────────────────────────────────────────
@@ -350,6 +454,7 @@ inline void applyDemo(Sample* const* channels, int numChannels, int frames,
   if (!channels || numChannels <= 0 || frames <= 0 || sampleRate <= 0.0 || !phase || !rng)
     return;
   const double period = 12.0, mute = 0.6;
+  uint32_t next = *rng;
   for (int ch = 0; ch < numChannels; ++ch) {
     Sample* d = channels[ch];
     if (!d) continue;
@@ -362,8 +467,12 @@ inline void applyDemo(Sample* const* channels, int numChannels, int frames,
       const Sample hiss = (Sample) ((((float) (r >> 8) / 8388608.0f) - 1.0f) * 0.0022f);
       d[i] = d[i] * gain + hiss;
     }
+    // The next block goes on where this one ends. It used to start one step
+    // on from where this one STARTED, so each block was the last one moved by
+    // a sample: a buzz at the block rate, not a hiss.
+    if (ch == 0) next = r;
   }
-  *rng = *rng * 1664525u + 1013904223u;
+  *rng = next == *rng ? next * 1664525u + 1013904223u : next;
   *phase += (double) frames / sampleRate;
   if (*phase > 1.0e6) *phase = 0.0; // never let the accumulator lose precision
 }
@@ -387,6 +496,18 @@ enum class ActivateResult {
    *  Distinct from `invalid` on purpose: a correct key that cannot be saved
    *  must never be reported as the wrong key. */
   saveFailed,
+};
+
+/** How far into the demo one instance is: its own, because every instance
+ *  moving one shared clock on by its own block made the gap come as many
+ *  times as often, a fraction as long -- on eight tracks, 75 milliseconds
+ *  every second and a half instead of 0.6 seconds in twelve. Kept by the
+ *  wrapper's Instance and touched only on its audio thread. */
+struct DemoClock {
+  double phase = 0.0;
+  double sampleRate = 48000.0; ///< The instance's own: set at prepare().
+  uint32_t rng = 0x9e3779b9u;
+  bool started = false; ///< Joined the others yet (see Gate::demoBlock).
 };
 
 /**
@@ -425,6 +546,21 @@ class Gate {
     rng_.store(rng, std::memory_order_relaxed);
   }
 
+  /** [audio-thread] The same on an instance's own clock, which is how the
+   *  wrappers call it. Its first block starts where the others are, so they
+   *  still mute together: this is ONE product. Each hisses its own noise, or
+   *  the hiss of eight would add up to one loud one in the middle. */
+  template <typename Sample>
+  void demoBlock(Sample* const* channels, int numChannels, int frames, DemoClock& clock) {
+    if (!clock.started) {
+      clock.phase = phase_.load(std::memory_order_relaxed);
+      clock.rng += 0x6d2b79f5u * started_.fetch_add(1, std::memory_order_relaxed);
+      clock.started = true;
+    }
+    applyDemo(channels, numChannels, frames, clock.sampleRate, &clock.phase, &clock.rng);
+    phase_.store(clock.phase, std::memory_order_relaxed);
+  }
+
   /** [main-thread] Told at prepare() where a wrapper knows it. Purely the demo
    *  CADENCE: the default is a working rate, not a guess that can break
    *  anything, so a format that never calls this still degrades correctly --
@@ -443,7 +579,7 @@ class Gate {
    *  Called when an editor opens, because THIS instance may predate an
    *  activation performed in another instance -- or another host entirely --
    *  and a plugin that stays in demo mode until it is reloaded reads as a
-   *  failed activation. */
+   *  failed activation. See clapwrap::editorOpening. */
   void refresh() {
     LicFile lic;
     bool ok = false;
@@ -509,6 +645,7 @@ class Gate {
   std::atomic<double> phase_{0.0};
   std::atomic<uint32_t> rng_{0x9e3779b9u};
   std::atomic<double> rate_{48000.0};
+  std::atomic<uint32_t> started_{0};
 
   std::string product_;
   std::string publicKey_;

@@ -11,11 +11,59 @@ The promises are written down once, in the SDK's [README](../../README.md),
 section *Versions and compatibility*. What has changed, and which changes can
 affect an existing plugin's sound or a saved session, is in `sdk/CHANGELOG.md`.
 
+## Releases, `main` and `develop`
+
+A release is a tag in the repository, `v1.0.0`, with its notes on the
+[releases page](https://github.com/SonorieAI/sonore-sdk/releases). A published
+tag never changes. Build a product against one. `main` is always the newest
+release, and new work lands on `develop`.
+
+| You have | It calls itself | What it is for |
+| --- | --- | --- |
+| a tag such as `v1.2.0` | `1.2.0` | shipping |
+| a tag such as `v1.3.0-rc.1` | `1.3.0-rc.1` | trying the next release, and saying what is wrong with it |
+| `develop` | `1.3.0-dev` | working on the SDK, or needing today's fix |
+
+What moves in the number says what to expect from an update:
+
+| From | To | What changed |
+| --- | --- | --- |
+| 1.2.0 | 1.2.1 | fixes, and nothing to change in your code |
+| 1.2.1 | 1.3.0 | additions; your code still builds |
+| 1.3.0 | 2.0.0 | what was deprecated is gone |
+
+To have CMake fetch a release, name its tag (before 1.0.0 is out, `develop`):
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(sonore_sdk_source
+  GIT_REPOSITORY https://github.com/SonorieAI/sonore-sdk.git
+  GIT_TAG        v1.0.0
+  GIT_SHALLOW    TRUE
+  SOURCE_SUBDIR  sdk)
+FetchContent_MakeAvailable(sonore_sdk_source)
+
+sonore_add_clap(MyPlugin SOURCES plugin.cpp)
+```
+
+Updating is changing that one line. Before you do, read "Changes that can
+affect an existing plugin" in every section of the changelog in between.
+
+## Documentation for the version you have
+
+The documentation at [sonore.dev/docs](https://sonore.dev/docs/) is the newest
+release's. Each minor version keeps its own at an address of its own, such as
+`sonore.dev/docs/1.2/`, and `sonore.dev/docs/next/` is `develop`'s; the version
+in the page's header switches between them. Each release also carries its API
+reference as a download, to read offline.
+
 ## In code
 
 `<sonore/version.h>` says which SDK a build has: `SONORE_SDK_VERSION_MAJOR`,
 `_MINOR`, `_PATCH`, `SONORE_SDK_VERSION_STRING`, and `SONORE_SDK_VERSION`, one
-number to compare (major * 10000 + minor * 100 + patch).
+number to compare (major * 10000 + minor * 100 + patch). The string has the
+`-dev` or `-rc.1` of a build that is not a release, which
+`SONORE_SDK_VERSION_PRERELEASE` has on its own; the number does not.
 
 `audio.h` includes it, so `dsp.h`, `plugin.h` and every plugin have it.
 Anywhere else, include it yourself before testing the macros, as the example
@@ -49,9 +97,16 @@ int main() {
 
 ## What is not covered
 
-Anything in a `detail` namespace, the tests, the scripts and the feature map,
-and behaviour the documentation calls unspecified. The API reference leaves the
-`detail` namespaces out for that reason.
+Anything in a namespace whose name is or ends in `detail` (`detail`,
+`eqdetail`); the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`,
+`auv3`, `aax`, `lv2`, `lv2ui`) and `wasm_abi.h`, beyond the hooks and macros
+these guides describe; the tests, the scripts and the feature map, and behaviour
+the documentation calls unspecified. The API reference leaves the `detail`
+namespaces out for that reason.
+
+What a plugin writes for the wrappers is covered: `SONORE_NUM_PARAMS`, the
+`SONORE_UI_*` macros, the descriptor named `kDesc`, and `SonoreDsp` with the
+methods the wrappers look for in it.
 
 ## Your own plugin's versions
 

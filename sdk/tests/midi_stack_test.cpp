@@ -258,6 +258,22 @@ static void sequenceTempoMap() {
           "...with its last note where tickToSeconds puts it");
     std::remove("midi_stack_tempi.mid");
   }
+  // 700,000 notes begun on one key before the first ends: taking each from the
+  // front of a list that long took 22 seconds here.
+  {
+    const int kNotes = 700000;
+    MidiSequence seq;
+    for (int i = 0; i < kNotes; ++i) seq.addEvent(MidiMessage::noteOn(0, 60, 100), i * 1e-3);
+    for (int i = 0; i < kNotes; ++i) seq.addEvent(MidiMessage::noteOff(0, 60), 1000.0 + i * 1e-3);
+    const auto start = std::chrono::steady_clock::now();
+    seq.updateMatchedPairs();
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("  ---- %d notes on one key paired in %.3f s ----\n", kNotes, took);
+    bool first = true;
+    for (int i = 0; i < kNotes; ++i) first = first && seq[(size_t) i].pairedWith == kNotes + i;
+    check(first, "of many notes on one key, each ends with the first ending left");
+    check(took < 4.0, "...without moving all the rest up for every one");
+  }
 }
 
 static void inputQueue() {
@@ -667,6 +683,97 @@ static void liveFileCount() {
   check(finalRight, "and once closed, kept plus dropped is every event sent");
 }
 
+using Bytes = std::vector<uint8_t>;
+
+/** 0xF0, `count` data bytes from `first` on, 0xF7. */
+static Bytes dumpOf(int count, int first = 0) {
+  Bytes b{0xF0};
+  for (int i = 0; i < count; ++i) b.push_back((uint8_t) ((first + i) & 0x7F));
+  b.push_back(0xF7);
+  return b;
+}
+
+static void sysexOut() {
+  std::printf("\n-- SysEx, on its way out --\n");
+  {
+    static MidiBuffer block;
+    block.clear();
+    const Bytes late = dumpOf(1, 2), early = dumpOf(1, 1);
+    block.addEvent(MidiMessage::controlChange(0, 1, 5), 50);
+    block.addEvent(MidiMessage::controlChange(0, 1, 9), 90);
+    block.addSysex(early.data(), early.size(), 50);
+    block.addSysex(late.data(), late.size(), 70);
+    std::string order;
+    forEachInOrder(
+        block, [&](const MidiBuffer::Entry& e) { order += "c" + std::to_string(e.samplePosition); },
+        [&](const MidiBuffer::SysexEntry& e) { order += "s" + std::to_string(block.sysexData(e)[1]); });
+    check(order == "c50s1s2c90", "a block's SysEx and short messages come in time order, a tie as the formats send it");
+  }
+
+  // Into a file and back, played offline and from an audio thread.
+  const char* path = "midi_stack_sysex.mid";
+  const Bytes longer = dumpOf(300), brief = dumpOf(2);
+  for (const bool live : {false, true}) {
+    {
+      midiout::FileSink sink(path);
+      if (live) sink.startLive();
+      sink.send(MidiMessage::noteOn(0, 60, 100), 0.0);
+      const bool took = sink.sendSysex(longer.data(), longer.size(), 0.5);
+      sink.send(MidiMessage::noteOff(0, 60), 1.0);
+      const bool last = sink.sendSysex(brief.data(), brief.size(), 2.0);
+      const uint8_t broken[] = {0xF0, 1, 0x90, 0xF7};
+      const bool refused = !sink.sendSysex(brief.data(), brief.size() - 1, 2.0) &&
+                           !sink.sendSysex(brief.data(), 1, 2.0) && !sink.sendSysex(nullptr, 4, 2.0) &&
+                           !sink.sendSysex(broken, sizeof(broken), 2.0);
+      check(took && last && refused && sink.close() && sink.error().empty(),
+            live ? "live: a file takes whole messages, and only those" : "a file takes whole messages, and only those");
+    }
+    MidiFileData file;
+    const bool read = readMidiFile(path, &file) && file.tracks.size() == 1;
+    check(read && file.tracks[0].events.size() == 2 && file.tracks[0].sysex.size() == 2 &&
+              file.tracks[0].sysex[0].bytes == longer && file.tracks[0].sysex[1].bytes == brief,
+          "...and gives them back byte for byte");
+    if (read && file.tracks[0].events.size() == 2 && file.tracks[0].sysex.size() == 2)
+      check(std::fabs(file.tickToSeconds(file.tracks[0].sysex[0].tick) - 0.5) < 1e-3 &&
+                std::fabs(file.tickToSeconds(file.tracks[0].sysex[1].tick) - 2.0) < 1e-3 &&
+                std::fabs(file.tickToSeconds(file.tracks[0].events[1].tick) - 1.0) < 1e-3,
+            "...at the times they were sent, moving nothing around them");
+  }
+  std::remove(path);
+
+  // Many from a thread of their own: each arrives whole or is counted.
+  {
+    size_t accepted = 0;
+    uint64_t dropped = 0;
+    {
+      midiout::FileSink sink(path);
+      sink.startLive();
+      std::thread producer([&] {
+        for (int i = 0; i < 2000; ++i) {
+          const Bytes one = dumpOf(1 + i % 500, i);
+          if (sink.sendSysex(one.data(), one.size(), i * 1e-3)) ++accepted;
+        }
+        const Bytes tooLong = dumpOf(MidiBuffer::kSysexCapacity);
+        if (sink.sendSysex(tooLong.data(), tooLong.size(), 3.0)) accepted = 0;
+      });
+      producer.join();
+      sink.close();
+      dropped = sink.droppedEvents();
+    }
+    MidiFileData file;
+    bool whole = readMidiFile(path, &file) && file.tracks.size() == 1 && file.tracks[0].sysex.size() == accepted;
+    for (size_t i = 0; whole && i < accepted; ++i) {
+      const Bytes& b = file.tracks[0].sysex[i].bytes;
+      whole = b == dumpOf((int) b.size() - 2, b[1]);
+    }
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "from an audio thread each one is kept whole or counted (%zu kept, %llu not)",
+                  accepted, (unsigned long long) dropped);
+    check(whole && accepted > 0 && accepted + dropped == 2001, msg);
+    std::remove(path);
+  }
+}
+
 static void umpGroups() {
   std::printf("\n-- SysEx7 on two UMP groups, interleaved --\n");
   // Groups are separate cables, and their SysEx7 streams may interleave
@@ -851,6 +958,7 @@ static void winmmCutShortSysex() {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("midi_stack_test\n");
+  sysexOut();
   umpGroups();
   umpMalformedSysex7();
   umpStatusBytes();

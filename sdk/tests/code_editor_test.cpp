@@ -107,6 +107,14 @@ bool press(CodeEditorComponent& ed, int code, bool shift = false, bool ctrl = fa
   k.keyCode = code;
   k.shiftDown = shift;
   k.ctrlDown = ctrl;
+#if defined(__APPLE__)
+  // A word is Option's on a Mac.
+  if (ctrl && (code == KeyPress::Left || code == KeyPress::Right || code == KeyPress::Backspace ||
+               code == KeyPress::Delete)) {
+    k.ctrlDown = false;
+    k.altDown = true;
+  }
+#endif
   return ed.keyPressed(k);
 }
 bool chord(CodeEditorComponent& ed, char c, bool shift = false) {
@@ -857,7 +865,11 @@ void testEditorKeys() {
   std::snprintf(msg, sizeof(msg), "PageDown moves %d lines and scrolls; PageUp comes back", page);
   check(pd && at(ed, 0, 0) && ed.getFirstLineOnScreen() == 0, msg);
   press(ed, KeyPress::Down, false, true);
+#if defined(__APPLE__)
+  check(ed.getCaretPos().getLineNumber() == doc.getNumLines() - 1, "Command+Down goes to the end of the text");
+#else
   check(ed.getFirstLineOnScreen() == 1 && at(ed, 0, 0), "Ctrl+Down scrolls without moving the caret");
+#endif
 }
 
 void testEditorMouseAndInfo() {

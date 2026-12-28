@@ -20,13 +20,19 @@
 // allocation, on the audio thread.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
+#include "param_indication.h"
 #include "plugin.h"
 #include "presets.h" // the bridge lists preset names, so it needs the full type
 #include "state_bag.h" // the bridge shows the bag, so it needs the full type
@@ -176,9 +182,16 @@ public:
    *  below still exists; this one exists so a caller cannot swap them. */
   void push(const BlockLevel& level) { push(level.peak, level.rms); }
 
-  /** [audio thread] One block's peak and RMS, in linear units. */
+  /** [audio thread] One block's peak and RMS, in linear units.
+   *
+   *  tick() reads the HIGHEST peak since the last one. A screen frame is
+   *  many blocks, and with only the last of them to go by, a click in any
+   *  other never reached the meter that is there to show it. */
   void push(float peak, float rms) {
-    peak_.store(peak, std::memory_order_relaxed);
+    newest_.store(peak, std::memory_order_relaxed);
+    float highest = peak_.load(std::memory_order_relaxed);
+    while (peak > highest &&
+           !peak_.compare_exchange_weak(highest, peak, std::memory_order_relaxed)) {}
     rms_.store(rms, std::memory_order_relaxed);
   }
 
@@ -195,14 +208,24 @@ public:
     // inf, so one bad sample held the meter -- and the page's dB readout, at
     // 1.8e308 -- at the top until the editor was reopened. Held at +80 dBFS,
     // an over still reads as one, and is gone seconds after the signal is.
-    const float peakIn = peak_.load(std::memory_order_relaxed);
-    const float peak = peakIn < kPeakCeiling ? peakIn : kPeakCeiling;
+    const float newest = newest_.load(std::memory_order_relaxed);
+    const float highest = peak_.exchange(0.0f, std::memory_order_relaxed);
+    const float peak = newest < kPeakCeiling ? newest : kPeakCeiling;
+    // The highest of a gap longer than a few frames is old news by now, and
+    // has been falling: an editor shown again after ten seconds of silence
+    // does not open on the note before them.
+    const float over = highest < kPeakCeiling ? highest : kPeakCeiling;
+    const float held = dt > 0.1 ? over * (float) std::exp((0.1 - dt) / 0.6) : over;
     const float rms = rms_.load(std::memory_order_relaxed);
 
     // Peak meter: instant attack, exponential decay, the standard behaviour
     // that lets a transient show and then fall back visibly.
     const float decay = (float) std::exp(-dt / 0.6);
-    display_ = peak > display_ ? peak : display_ * decay;
+    // Never under the peak itself: falling past it and jumping back on the
+    // next tick made a steady tone flicker by half a decibel.
+    const float fallen = display_ * decay;
+    display_ = held > fallen ? held : fallen;
+    if (peak > display_) display_ = peak;
 
     // VU: a CALIBRATED analog needle: +3.0103 dB sine calibration, 0 VU at
     // -9 dBFS (below full scale and tuned to the preview's level, so a hot
@@ -298,7 +321,8 @@ private:
     }
   };
 
-  std::atomic<float> peak_{0.0f};
+  std::atomic<float> newest_{0.0f}; // the last block's peak
+  std::atomic<float> peak_{0.0f};   // the highest since tick() last read it
   std::atomic<float> rms_{0.0f};
   std::atomic<float> gr_{0.0f};
   float display_ = 0.0f;
@@ -404,7 +428,7 @@ inline bool webviewMayNavigate(const std::string& uri) {
  *
  *   sonore.name                  plugin name
  *   sonore.params                [{id,label,min,max,default,unit,step,readOnly,
- *                                  options,curve,group}]
+ *                                  options,curve,group,indication}]
  *                                readOnly: one the plugin reports (a meter);
  *                                set, begin and end ignore it. options: a
  *                                stepped control's positions by name (its
@@ -420,6 +444,8 @@ inline bool webviewMayNavigate(const std::string& uri) {
  *                                decibels (0 if the DSP does not declare
  *                                gainReduction())
  *   sonore.noteOn/noteOff        instruments with an on-screen keyboard
+ *   sonore.midi(status,d1,d2)    any channel message: a pitch or modulation
+ *                                wheel, or an MPE keyboard's
  *   'sonore:ready' event         fired once the bridge is populated
  *
  * `values`, when given, holds the plugin's parameters as they are NOW, one
@@ -468,7 +494,24 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "var n=t.tagName||'';if(n==='TEXTAREA'||n==='SELECT')return true;"
         "return n==='INPUT'&&!/^(range|checkbox|radio|button|submit|reset|image|color|file)$/i"
         ".test(t.type||'');};\n";
-  js += "var keyFwd=function(e,down){if(e.defaultPrevented||e.ctrlKey||e.altKey||e.metaKey)return;"
+  //
+  // WebKit needs none of that: it asks the page first and hands what nobody
+  // used to the view above, or to the GTK view, which sends it on. Cancelling
+  // a key here is what stopped it, so here only what must NOT go on is
+  // cancelled: every key while the page holds the keyboard, and those a text
+  // field makes nothing of -- Escape, the F keys, an arrow at the end of the
+  // text, which moved the DAW's own cursor. Tab moves the focus, and a control has its
+  // own use for the keys.
+  js += "var viaWebKit=!(window.chrome&&window.chrome.webview)&&!!(window.webkit&&"
+        "window.webkit.messageHandlers&&window.webkit.messageHandlers.sonore);\n";
+  js += "var keyKeep=function(e){if(e.defaultPrevented||e.isComposing)return;var k=e.key||'';"
+        "var t=e.target||{},at=t.selectionStart;"
+        "if(typesText(t)?/^(Escape|F[0-9]+)$/.test(k)||(at===t.selectionEnd&&"
+        "((at===0&&/^(ArrowLeft|ArrowUp|Home)$/.test(k))||"
+        "(at===(t.value||'').length&&/^(ArrowRight|ArrowDown|End)$/.test(k)))):keysPage&&k!=='Tab'&&"
+        "!/^(INPUT|BUTTON|A|SUMMARY)$/.test(t.tagName||''))e.preventDefault();};\n";
+  js += "var keyFwd=function(e,down){if(viaWebKit)return keyKeep(e);"
+        "if(e.defaultPrevented||e.ctrlKey||e.altKey||e.metaKey)return;"
         "if(typesText(e.target))return;var k=e.key||'';if(k.length!==1)return;"
         "var c=e.keyCode||(k===' '?32:k.toUpperCase().charCodeAt(0));"
         "post({type:'key',code:c|0,down:down?1:0});e.preventDefault();};\n";
@@ -581,6 +624,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
     js += (p.skew != 1.0f && p.skew > 0.0f) ? ",curve:'log'" : ",curve:'linear'";
     js += ",group:";
     js += (p.group && *p.group) ? "'" + escapeForJs(p.group) + "'" : std::string("null");
+    js += ",indication:null";
     js += "}";
   }
   js += "];\n";
@@ -664,7 +708,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   js += "function fireChange(p){var v=vals();for(var i=0;i<changeCbs.length;i++){"
         "try{changeCbs[i](v,p?p.__i:-1,p?p.value:0);}catch(e){}}}\n";
   js += "var stateSeen=false;\n";
-  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],stateCbs=[],"
+  js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],filesAsked={},filesDropped=0,stateCbs=[],indCbs=[],presetCbs=[],presetErrCbs=[],presetsAsked=false,"
         "deviceCbs=[],cpuCbs=[],specCbs=[],specOn=false,specIn=false;\n";
   // Every member is typed for a page in TypeScript by sonore.d.ts, beside this
   // header, and scripts/bridge-types.mjs fails the build when the two differ:
@@ -691,6 +735,8 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   js += "  begin:function(r){var p=P(r);if(p&&!p.readOnly)post({type:'begin',index:p.__i});},\n";
   js += "  end:function(r){var p=P(r);if(p&&!p.readOnly)post({type:'end',index:p.__i});},\n";
   js += "  on:function(cb){if(typeof cb==='function')changeCbs.push(cb);},\n";
+  // What the host says of a parameter: a hardware knob on it, its automation.
+  js += "  onIndication:function(cb){if(typeof cb==='function')indCbs.push(cb);},\n";
   js += "  onLevel:function(cb){if(typeof cb==='function')levelCbs.push(cb);},\n";
   js += "  onVU:function(cb){if(typeof cb==='function')vuCbs.push(cb);},\n";
   // Gain reduction, in positive decibels, from a DSP that declares
@@ -707,6 +753,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "post({type:'spectrum',on:1,input:specIn?1:0});}},\n";
   js += "  noteOn:function(n,v){post({type:'noteOn',note:n|0,velocity:v===undefined?100:v|0});},\n";
   js += "  noteOff:function(n){post({type:'noteOff',note:n|0});},\n";
+  js += "  midi:function(s,a,b){post({type:'midi',status:s|0,data1:a|0,data2:b|0});},\n";
   // Right-click on a control -> the HOST's menu, not ours. MIDI learn, "remove
   // automation", "show in mixer" are things only the host can offer, and a
   // plugin that swallows the right-click hides them all. Coordinates are
@@ -726,9 +773,33 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // A page with a text field turns this on while the field has focus and off
   // again when it loses it. Anything else should never call it.
   js += "  captureKeys:function(on){keysPage=!!on;keysTell();},\n";
-  js += "  chooseFile:function(purpose,mode){post({type:'file',"
-        "purpose:String(purpose||'file'),mode:String(mode||'open')});},\n";
+  //
+  // Asked twice in a second for the same thing is a double click, and is one
+  // question: the second waited behind the dialog and opened another as the
+  // first closed. An answer ends it sooner. Bounded, so that a page whose
+  // answer never came can ask again.
+  js += "  chooseFile:function(purpose,mode){purpose=String(purpose||'file');var t=performance.now();"
+        "if(t-filesAsked[purpose]<1000)return;filesAsked[purpose]=t;"
+        "post({type:'file',purpose:purpose,mode:String(mode||'open')});},\n";
   js += "  onFile:function(cb){if(typeof cb==='function')fileCbs.push(cb);},\n";
+  // The files of a drop, to the DSP. The page has the drop event and, in it,
+  // files without their paths: what is in them is a page's to read, where they
+  // are is not. So the page only says which file is for what, and the native
+  // side, which saw the same drop, adds the path. WebView2 is handed the file
+  // itself and can ask it.
+  //
+  // WebKitGTK 2.52 hands the page a drop of files with no files in it, only
+  // their type. The native side says how many there are (__dropped), which is
+  // all this needs.
+  js += "  loadDropped:function(e,purpose){var d=e&&e.dataTransfer,f=d&&d.files,l=f?f.length:0;"
+        "if(!l&&d&&d.types&&[].indexOf.call(d.types,'text/uri-list')>=0)l=filesDropped;"
+        "if(!l)return 0;e.preventDefault();"
+        "var p=Array.isArray(purpose)?purpose:[purpose],n=Math.min(l,p.length);"
+        "var w=window.chrome&&window.chrome.webview;"
+        "for(var i=0;i<n;i++){var m={type:'dropped',purpose:String(p[i]||'file'),index:i};"
+        "if(w&&w.postMessageWithAdditionalObjects)"
+        "w.postMessageWithAdditionalObjects(JSON.stringify(m),[f[i]]);else post(m);}"
+        "return n;},\n";
   // A control the bridge cannot name is index -1, which every wrapper refuses:
   // no menu. It was 0, so a misspelt label opened the menu of the FIRST
   // parameter, and MIDI learn or "clear automation" landed on a control the
@@ -761,6 +832,29 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         ":{type:'device',backend:backend,index:which|0});},\n";
   js += "  presets:presets,\n";
   js += "  loadPreset:function(i){if(i>=0&&i<presets.length)post({type:'preset',index:i|0});},\n";
+  // The user's own presets, which are files, and which one the sound is on.
+  // Read only once a page asks: the folder is on a disk, and "modified" is a
+  // hash of the whole state. Named by file and not by place in the list, which
+  // another instance of the plugin may have changed since this page saw it.
+  js += "  userPresets:[], currentPreset:{kind:'',index:-1,id:'',name:'',modified:false},\n";
+  js += "  onPresets:function(cb){if(typeof cb!=='function')return;presetCbs.push(cb);"
+        "if(!presetsAsked){presetsAsked=true;post({type:'userPreset',action:'watch'});}"
+        "else if(presetsAsked==='seen'){try{cb(api.userPresets,api.currentPreset);}catch(e){}}},\n";
+  js += "  onPresetError:function(cb){if(typeof cb==='function')presetErrCbs.push(cb);},\n";
+  js += "  loadUserPreset:function(id){post({type:'userPreset',action:'load',id:String(id)});},\n";
+  // With no name, over the preset the sound is on. An empty one is a name
+  // field left empty, and is refused: it must not save over anything.
+  js += "  saveUserPreset:function(name,replace){post(name===undefined?"
+        "{type:'userPreset',action:'save'}:"
+        "{type:'userPreset',action:'saveAs',name:String(name),flag:replace===true?1:0});},\n";
+  js += "  renameUserPreset:function(id,name){"
+        "post({type:'userPreset',action:'rename',id:String(id),name:String(name)});},\n";
+  js += "  deleteUserPreset:function(id,forever){"
+        "post({type:'userPreset',action:'delete',id:String(id),flag:forever===true?1:0});},\n";
+  js += "  duplicateUserPreset:function(id){post({type:'userPreset',action:'duplicate',id:String(id)});},\n";
+  js += "  importPreset:function(){post({type:'userPreset',action:'import'});},\n";
+  js += "  exportPreset:function(){post({type:'userPreset',action:'export'});},\n";
+  js += "  showPresetFolder:function(){post({type:'userPreset',action:'folder'});},\n";
   // Display formatting, so a UI shows the same text the host does in its own
   // generic panel. MIRRORS formatParamValue() in plugin.h: the two are one
   // rule in two languages and must be changed together.
@@ -853,6 +947,8 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // own edits, and with the same payload -- the map first, because that is
   // what a studio-written page reads, then the index and value the older
   // native shape passed, so a page written either way keeps working.
+  js += "api.__indicate=function(i,d){var p=params[i];if(!p)return;p.indication=d;"
+        "indCbs.forEach(function(cb){try{cb(i,d);}catch(e){}});};\n";
   js += "api.__update=function(i,v){var p=params[i];if(!p)return;p.value=v;fireChange(p);};\n";
   // Sent only when it CHANGES, which for a keyboard is a few times a second
   // rather than thirty -- and a page that redraws 128 keys on every tick is a
@@ -866,7 +962,14 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // leave a filename on screen for a sample that was unloaded.
   js += "api.__state=function(next){api.state=next||{};stateSeen=true;"
         "stateCbs.forEach(function(cb){try{cb(api.state);}catch(e){}});};\n";
-  js += "api.__file=function(purpose,path){"
+  // `list` null: as it was, and only the preset the sound is on has changed.
+  js += "api.__presets=function(list,current){if(list)api.userPresets=list;"
+        "api.currentPreset=current;presetsAsked='seen';"
+        "presetCbs.forEach(function(cb){try{cb(api.userPresets,current);}catch(e){}});};\n";
+  js += "api.__presetError=function(why){"
+        "presetErrCbs.forEach(function(cb){try{cb(why);}catch(e){}});};\n";
+  js += "api.__dropped=function(n){filesDropped=n|0;};\n";
+  js += "api.__file=function(purpose,path){delete filesAsked[purpose];"
         "fileCbs.forEach(function(cb){try{cb(purpose,path);}catch(e){}});};\n";
   js += "api.__devices=function(next){api.audioDevices=next||api.audioDevices;"
         "deviceCbs.forEach(function(cb){try{cb(api.audioDevices);}catch(e){}});};\n";
@@ -902,6 +1005,10 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // looks like and what a deliberately narrow 700px panel in a wide window
   // does not -- that one is a design, and designs are left alone.
   //
+  // Kept at its opening width, it has to be the page's only box that wide. A
+  // header, controls and a footer are one page in three, and with the biggest
+  // of them held still the other two went on without it.
+  //
   // Overflow is hidden because no host shows scrollbars in a plugin editor:
   // if a page ends up a few pixels over, clipping the edge of a mat is the
   // lesser wrong.
@@ -910,10 +1017,10 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "s.textContent='html,body{margin:0!important;padding:0!important;'"
         "+'overflow:hidden!important;width:100%!important;height:100%!important}';"
         "(document.head||document.documentElement).appendChild(s);"
-        "var w=document.documentElement.clientWidth,w0=w,best=null,ba=0;"
+        "var w=document.documentElement.clientWidth,w0=w,best=null,ba=0,wide=0;"
         "var ch=document.body?document.body.children:[];"
         "for(var i=0;i<ch.length;i++){var r=ch[i].getBoundingClientRect();"
-        "var a=r.width*r.height;if(a>ba){ba=a;best=ch[i];}}"
+        "var a=r.width*r.height;if(a>0&&r.width>=w*0.88)wide++;if(a>ba){ba=a;best=ch[i];}}"
         "if(best){var bw=best.getBoundingClientRect().width;"
         "if(bw>=w*0.88&&bw<=w*1.02){"
         "best.style.setProperty('box-sizing','border-box','important');"
@@ -922,7 +1029,7 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         // a user who dragged the window wider stretch the panel with it --
         // knobs drifting apart, a title lost in its own header. Filling the
         // window is the point at its own size; past that it should sit still.
-        "best.style.setProperty('max-width',w0+'px','important');"
+        "if(wide<2)best.style.setProperty('max-width',w0+'px','important');"
         "best.style.setProperty('width','100%','important');"
         "best.style.setProperty('margin','0','important');}}"
         "}catch(e){}}"
@@ -947,9 +1054,12 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
  * would put the UI thread's scheduling in the audio callback's critical path,
  * which is the classic way a plugin makes a DAW crackle.
  *
- * Overflow DROPS the newest event rather than blocking or growing. 256 slots is
- * dozens of frames of continuous knob dragging; if a host ever stalls
- * processing for that long, a stale gesture is worth less than a glitch.
+ * It never blocks and never grows. 256 slots is a few seconds of continuous
+ * knob dragging, and a host that is not draining -- a stopped transport, a
+ * suspended track -- outlasts that easily. An edit that finds the ring full
+ * takes the place of the last one waiting for the SAME parameter: it was
+ * refused, and once the host drained, the edits before it were applied over
+ * the value the user had left the knob at.
  *
  * But not every event: parameter edits stop short of the last kReserved
  * slots, which only gestures and notes may take. Those come in pairs, and
@@ -957,8 +1067,13 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
  * while a knob was turned on a host that was not draining -- a track whose
  * processing it suspended -- lost its note-off to the knob's edits and
  * sounded for ever once the host drained, and a gesture lost its end and
- * stayed open. A refused edit loses only the host's report of it: every
- * wrapper writes the parameter on the main thread as well as queueing it.
+ * stayed open. An edit of a parameter with none waiting is refused, which
+ * loses only the host's report of it: every wrapper writes the parameter on
+ * the main thread as well as queueing it.
+ *
+ * A MIDI message is one or the other: what a wheel, a finger's pressure or a
+ * continuous controller sends is treated as a parameter edit is, and what must
+ * not go missing -- notes, a pedal, a bank and program, an RPN -- as a note.
  */
 class UiEventQueue {
 public:
@@ -972,22 +1087,62 @@ public:
       GestureBegin, ///< the user took hold of parameter `index`
       GestureEnd,   ///< the user let go of parameter `index`
       NoteOn,       ///< note `index` pressed with velocity `value`
-      NoteOff       ///< note `index` released
+      NoteOff,      ///< note `index` released
+      Midi          ///< a channel message, packed by midi() and read by message()
     };
     Kind kind = Kind::ParamSet; ///< which of the above; decides what index and value mean
     int32_t index = 0; ///< param index, or MIDI note 0..127
     float value = 0.0f; ///< plain param value, or velocity 1..127
+
+    /** `m` as an event, for a channel message (note, wheel, controller,
+     *  pressure, program). False, with `out` as it was, for any other.
+     *  `index` says what moves -- status, and the note or controller number --
+     *  and `value` where to, so a later move can take an earlier one's place. */
+    static bool midi(const MidiMessage& m, Event* out) {
+      const int status = m.getRawStatus();
+      if (!isChannelMessage(status)) return false;
+      const int type = status & 0xF0, d1 = m.getRawData1() & 0x7F, d2 = m.getRawData2() & 0x7F;
+      out->kind = Kind::Midi;
+      out->index = status | (type < 0xC0 ? d1 << 8 : 0);
+      out->value = (float) (type < 0xC0 ? d2 : type == 0xE0 ? d1 | d2 << 7 : d1);
+      return true;
+    }
+    /** The message a Midi event carries. */
+    MidiMessage message() const {
+      const int status = index & 0xFF, type = status & 0xF0, v = (int) value;
+      if (type < 0xC0) return MidiMessage(status, (index >> 8) & 0x7F, v & 0x7F);
+      return MidiMessage(status, v & 0x7F, type == 0xE0 ? (v >> 7) & 0x7F : 0);
+    }
+    /** Whether a later one of the same `index` makes this one old news. */
+    bool replaceable() const {
+      if (kind != Kind::Midi) return kind == Kind::ParamSet;
+      const int status = index & 0xF0, cc = (index >> 8) & 0x7F;
+      if (status != 0xB0) return status == 0xA0 || status == 0xD0 || status == 0xE0;
+      // Not a bank select, a data entry, a pedal or switch, a parameter
+      // number or a channel mode: each of those is a step, not a position.
+      return cc != 0 && cc != 6 && cc != 32 && cc != 38 && !(cc >= 64 && cc <= 69) &&
+             !(cc >= 96 && cc <= 101) && cc < 120;
+    }
   };
 
-  /** [main thread] */
+  /** [main thread] False when the ring is full for this kind and, for a
+   *  parameter edit, none for the same parameter is waiting in it. */
   bool push(const Event& e) {
     const size_t w = write_.load(std::memory_order_relaxed);
     const size_t next = (w + 1) % kCapacity;
     const size_t used = (w + kCapacity - read_.load(std::memory_order_acquire)) % kCapacity;
-    const size_t room = e.kind == Event::Kind::ParamSet ? kCapacity - 1 - kReserved : kCapacity - 1;
-    if (used >= room) return false; // full, for this kind
+    const size_t room = e.replaceable() ? kCapacity - 1 - kReserved : kCapacity - 1;
+    if (used >= room) {
+      if (!e.replaceable()) return false;
+      const Replaced done = replaceLast(e, w, used);
+      if (done != Replaced::TooLate) return done == Replaced::Yes;
+      // The audio thread took that very slot as it was written, so it is
+      // draining. Queued as well, in the reserve if need be.
+      if (used >= kCapacity - 1) return false;
+    }
     const uint64_t serial = pushed_.load(std::memory_order_relaxed);
     slots_[w].event = e;
+    slots_[w].value.store(e.value, std::memory_order_relaxed);
     slots_[w].serial = serial;
     pushed_.store(serial + 1, std::memory_order_relaxed);
     write_.store(next, std::memory_order_release);
@@ -1001,12 +1156,17 @@ public:
     for (;;) {
       const size_t r = read_.load(std::memory_order_relaxed);
       if (r == write_.load(std::memory_order_acquire)) return false; // empty
-      const Slot slot = slots_[r];
+      const Slot& slot = slots_[r];
+      const uint64_t serial = slot.serial;
+      // Said BEFORE the value is read: see replaceLast().
+      taken_.store(serial + 1, std::memory_order_seq_cst);
+      Event event = slot.event;
+      event.value = slot.value.load(std::memory_order_seq_cst);
       read_.store((r + 1) % kCapacity, std::memory_order_release);
-      if (slot.event.kind == Event::Kind::ParamSet &&
-          slot.serial < staleBefore_.load(std::memory_order_acquire))
+      if (event.kind == Event::Kind::ParamSet &&
+          serial < staleBefore_.load(std::memory_order_acquire))
         continue;
-      *out = slot.event;
+      *out = event;
       return true;
     }
   }
@@ -1032,9 +1192,31 @@ private:
   /** An event and its place in the order of pushes, which is what
    *  supersedeParamEdits() is measured against. */
   struct Slot {
-    Event event;         ///< the event as pushed
-    uint64_t serial = 0; ///< how many pushes came before this one
+    Event event;                   ///< the event as pushed
+    std::atomic<float> value{0.0f}; ///< its value, which a later edit may replace
+    uint64_t serial = 0;           ///< how many pushes came before this one
   };
+
+  enum class Replaced { Yes, No, TooLate };
+  /**
+   * [main thread] Put `e`'s value in the last edit still waiting for its
+   * parameter, or its controller. The slot may be the one the audio thread is taking: it says
+   * which it takes and then reads the value, this writes the value and then
+   * asks which was taken, all in one total order, so either it read the new
+   * value or this hears that it may not have.
+   */
+  Replaced replaceLast(const Event& e, size_t w, size_t used) {
+    const uint64_t stale = staleBefore_.load(std::memory_order_relaxed);
+    for (size_t back = 1; back <= used; ++back) {
+      Slot& slot = slots_[(w + kCapacity - back) % kCapacity];
+      if (slot.event.kind != e.kind || slot.event.index != e.index) continue;
+      if (e.kind == Event::Kind::ParamSet && slot.serial < stale) return Replaced::No; // it will be skipped, and so would this
+      slot.value.store(e.value, std::memory_order_seq_cst);
+      return taken_.load(std::memory_order_seq_cst) <= slot.serial ? Replaced::Yes : Replaced::TooLate;
+    }
+    return Replaced::No;
+  }
+
   static constexpr size_t kCapacity = 256;
   /** Slots only gestures and notes may fill: see the class comment. */
   static constexpr size_t kReserved = 64;
@@ -1045,6 +1227,8 @@ private:
    *  a VST3 host may change the program -- a whole-set write, which
    *  supersedes -- from a thread of its own. */
   std::atomic<uint64_t> pushed_{0};
+  /** Every event with a serial below this has been taken by pop(). */
+  std::atomic<uint64_t> taken_{0};
   std::atomic<uint64_t> staleBefore_{0};
 };
 
@@ -1145,9 +1329,27 @@ inline void trackNotes(NoteState& notes, const MidiBuffer& midi) {
     if (m.isNoteOn()) notes.noteOn(m.getNoteNumber());
     else if (m.isNoteOff()) notes.noteOff(m.getNoteNumber());
     else if (m.isController() &&
-             (m.getControllerNumber() == 120 || m.getControllerNumber() == 123))
+             (m.getControllerNumber() == 120 || m.getControllerNumber() >= 123))
+      // 124 to 127, omni and mono or poly, mean all notes off as well.
       notes.allOff();
   }
+}
+
+/** What a host says of a parameter, as the page gets it; null for nothing. */
+inline std::string indicationToJs(const ParamIndication& said) {
+  if (!said.mapped && said.automation == ParamIndication::Automation::None) return "null";
+  // As a stylesheet spells it, #RRGGBBAA, or null where the host gave none.
+  const auto css = [](uint32_t argb) -> std::string {
+    if (!argb) return "null";
+    char text[16];
+    std::snprintf(text, sizeof(text), "'#%08x'", (unsigned) ((argb << 8) | (argb >> 24)));
+    return text;
+  };
+  static const char* const kAutomation[] = {"none", "present", "playing", "recording", "overriding"};
+  return std::string("{mapped:") + (said.mapped ? "true" : "false") + ",mappingColor:" + css(said.mappingColour) +
+         ",label:'" + escapeForJs(said.label.c_str()) + "',description:'" + escapeForJs(said.description.c_str()) +
+         "',automation:'" + kAutomation[(int) said.automation] + "',automationColor:" + css(said.automationColour) +
+         ",color:" + css(said.colour()) + "}";
 }
 
 /**
@@ -1216,9 +1418,22 @@ struct BridgeMessage {
     GestureEnd,   ///< the page let go of parameter `index`
     NoteOn,       ///< play `note` at `velocity` (100 when the page sent none)
     NoteOff,      ///< release `note`
+    Midi,         ///< a channel message: status in `index`, its data in `note` and `velocity` (midiEvent())
     LoadPreset,   ///< load factory preset `index`, 0-based
+    /** One of the user's own presets. `mode` says what to do: "watch" (send
+     *  the list, and every change of it), "load", "save" (over the current
+     *  one), "saveAs", "rename", "duplicate" or "delete"; or, of files the
+     *  user is asked for, "import" and "export"; or "folder", to show it.
+     *  `purpose` is the preset's file name, `text` the name to give it, and
+     *  `value` 1 to replace one of that name, or to delete it for good rather
+     *  than to the trash. */
+    UserPreset,
     ContextMenu,  ///< the host's menu for parameter `index`, at `x`, `y` (0, 0 when not sent)
-    ChooseFile,   ///< show a file dialog for `purpose`, in `mode`
+    ChooseFile,   ///< a file for `purpose`: `path` when it is known, else a dialog in `mode`
+    /** The page wants file `index` of the last drop, for `purpose`. A webview
+     *  backend answers it itself, by passing on a ChooseFile with the path
+     *  (takeDropped); a wrapper never sees one. */
+    Dropped,
     CaptureKeys,  ///< `value` 1 to keep the keyboard for the page, 0 to give it back
     SelectDevice, ///< use device `deviceName` or `index` (-1 when not sent) of `backend`
     ListDevices,  ///< the page asks, once, for the audio device lists
@@ -1245,6 +1460,10 @@ struct BridgeMessage {
   /** "open", "save" or "folder". Anything else is treated as "open", because
    *  a typo should show a file browser rather than nothing. */
   std::string mode;
+  /** The file, when there is nothing to ask the user: it was dropped on the
+   *  page. Only the native side writes it. A page cannot, and what a page
+   *  sends by this name is not read. */
+  std::string path;
   /** Which audio backend a device belongs to: "system" or "asio". Its own
    *  field rather than a reused one -- `purpose` and `mode` mean something to
    *  the file dialog, and a struct where a field means two things depending on
@@ -1262,6 +1481,126 @@ struct BridgeMessage {
   std::string deviceName;
 };
 
+/** A Dropped message with the path of the file it asked for, made the message
+ *  every wrapper already answers. False, and nothing to pass on, when there is
+ *  no such file: something else was dropped, or nothing was. */
+inline bool takeDropped(BridgeMessage& msg, std::string path) {
+  if (path.empty()) return false;
+  msg.kind = BridgeMessage::Kind::ChooseFile;
+  msg.mode = "open";
+  msg.path = std::move(path);
+  return true;
+}
+
+namespace bridgedetail {
+/**
+ * What the page is holding -- parameters it took hold of, keys it pressed --
+ * and letting go of it when the page cannot any more.
+ *
+ * A page says begin and end, noteOn and noteOff, and the second of each pair
+ * never came from one that was closed, reloaded or whose process died in
+ * between. The host went on treating the parameter as held, with its
+ * automation overridden, and the note rang with nothing on screen left to
+ * stop it. Every webview backend passes its page's messages through here.
+ */
+class PageHolds {
+public:
+  using Sink = std::function<void(const BridgeMessage&)>;
+
+  /** One message from the page, on to `sink`. Ready is a new document: what
+   *  the one before it held is let go of first. */
+  void deliver(const Sink& sink, const BridgeMessage& m) {
+    const bool held = std::find(params_.begin(), params_.end(), m.index) != params_.end();
+    switch (m.kind) {
+      case BridgeMessage::Kind::None: return;
+      case BridgeMessage::Kind::Ready: letGo(sink); break;
+      case BridgeMessage::Kind::GestureBegin:
+        // The host hears one begin for each end. One it never got an end for
+        // leaves the parameter held, and an end too many is one it did not ask
+        // for: a drag let go of here still says end when its button comes up.
+        // A page has ten fingers; the bound is for one that invents indices.
+        if (hidden_ || held || params_.size() >= 256) return;
+        params_.push_back(m.index);
+        break;
+      case BridgeMessage::Kind::GestureEnd:
+        if (!held) return;
+        params_.erase(std::remove(params_.begin(), params_.end(), m.index), params_.end());
+        break;
+      case BridgeMessage::Kind::NoteOn:
+        if (hidden_) return; // said just before it was hidden, heard just after
+        [[fallthrough]];
+      case BridgeMessage::Kind::NoteOff:
+        if (m.note >= 0 && m.note < 128) notes_.set((size_t) m.note, m.kind == BridgeMessage::Kind::NoteOn);
+        break;
+      case BridgeMessage::Kind::Midi: {
+        const int status = m.index & 0xF0;
+        if (status != 0x90 && status != 0x80) break;
+        const bool on = status == 0x90 && m.velocity > 0;
+        if (on && hidden_) return;
+        midiNotes_.set((size_t) ((m.index & 0x0F) * 128 + (m.note & 0x7F)), on);
+        break;
+      }
+      default: break;
+    }
+    if (sink) sink(m); // last: the page may have closed the editor with it
+  }
+
+  /**
+   * The page is hidden, or shown again. Hidden, it hears no button and no key
+   * come up -- on Windows it does not even run -- so what it holds is let go
+   * of, and it takes hold of nothing until it is seen.
+   */
+  void setShown(bool shown, const Sink& sink) {
+    hidden_ = !shown;
+    if (hidden_) letGo(sink);
+  }
+
+  /** The page has gone: its notes are released and its gestures ended. */
+  void letGo(const Sink& sink) {
+    const std::vector<int> params = std::move(params_);
+    const std::bitset<128> notes = notes_;
+    const std::bitset<16 * 128> midiNotes = midiNotes_;
+    params_.clear();
+    notes_.reset();
+    midiNotes_.reset();
+    if (!sink) return;
+    BridgeMessage m;
+    m.kind = BridgeMessage::Kind::NoteOff;
+    for (int n = 0; n < 128; ++n)
+      if (notes[(size_t) n]) {
+        m.note = n;
+        sink(m);
+      }
+    m.kind = BridgeMessage::Kind::Midi;
+    m.velocity = 64; // a release nobody measured
+    for (int n = 0; n < 16 * 128; ++n)
+      if (midiNotes[(size_t) n]) {
+        m.index = 0x80 | (n / 128);
+        m.note = n % 128;
+        sink(m);
+      }
+    m = BridgeMessage();
+    m.kind = BridgeMessage::Kind::GestureEnd;
+    for (int index : params) {
+      m.index = index;
+      sink(m);
+    }
+  }
+
+private:
+  std::vector<int> params_;
+  std::bitset<128> notes_;
+  std::bitset<16 * 128> midiNotes_; ///< those of its midi(), by channel
+  bool hidden_ = false;
+};
+} // namespace bridgedetail
+
+/** A page's Midi message as the event a wrapper queues. False for one that is
+ *  no channel message; parseBridgeMessage() has checked its data. */
+inline bool midiEvent(const BridgeMessage& m, UiEventQueue::Event* out) {
+  return UiEventQueue::Event::midi(MidiMessage(m.index, m.note, m.velocity), out);
+}
+
 /** Minimal JSON field readers. The bridge is the ONLY writer of these messages
  *  and its shape is fixed, so a full parser would be weight without value,
  *  but everything is still range-checked by the caller before it reaches the
@@ -1270,13 +1609,16 @@ inline bool jsonField(const std::string& src, const char* key, double* out) {
   const std::string needle = std::string("\"") + key + "\":";
   const size_t at = src.find(needle);
   if (at == std::string::npos) return false;
-  const char* start = src.c_str() + at + needle.size();
-  char* end = nullptr;
-  const double v = std::strtod(start, &end);
-  if (end == start) return false;
-  *out = v;
-  return true;
+  size_t start = at + needle.size();
+  while (start < src.size() && src[start] == ' ') ++start;
+  // Not strtod: it follows the locale the host set. Under a German one it
+  // stopped at the point, and a knob the page put at 0.73 went to 0.
+  return numtext::parse(src.c_str() + start, src.size() - start, out) > 0;
 }
+
+/** A whole number out of a message, or -1 for one no int can hold: casting
+ *  1e300 to an int is undefined, and what it gave could be a real index. */
+inline int jsonInt(double v) { return v > -2147483648.0 && v < 2147483648.0 ? (int) v : -1; }
 
 /** Four hex digits at `at`, for a \\u escape. */
 inline bool jsonHex4(const std::string& src, size_t at, unsigned* out) {
@@ -1390,19 +1732,33 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
   double d = 0.0;
   if (type == "set") {
     if (!jsonField(json, "index", &d)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     if (!jsonField(json, "value", &d)) return msg;
     msg.value = d;
     msg.kind = BridgeMessage::Kind::Set;
   } else if (type == "begin" || type == "end") {
     if (!jsonField(json, "index", &d)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     msg.kind = type == "begin" ? BridgeMessage::Kind::GestureBegin
                                : BridgeMessage::Kind::GestureEnd;
   } else if (type == "preset") {
     if (!jsonField(json, "index", &d)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     msg.kind = BridgeMessage::Kind::LoadPreset;
+  } else if (type == "userPreset") {
+    std::string action;
+    if (!jsonString(json, "action", &action)) return msg;
+    const bool onOne = action == "load" || action == "rename" || action == "duplicate" || action == "delete";
+    const bool named = action == "saveAs" || action == "rename";
+    if (!onOne && !named && action != "watch" && action != "save" && action != "import" && action != "export" &&
+        action != "folder")
+      return msg;
+    if (onOne && !jsonString(json, "id", &msg.purpose)) return msg;
+    if (named && !jsonString(json, "name", &msg.text)) return msg;
+    if (msg.purpose.size() > 4096 || msg.text.size() > 4096) return msg;
+    msg.mode = action;
+    msg.value = jsonField(json, "flag", &d) && d != 0.0 ? 1.0 : 0.0;
+    msg.kind = BridgeMessage::Kind::UserPreset;
   } else if (type == "keys") {
     double on = 0.0;
     if (!jsonField(json, "capture", &on)) return msg;
@@ -1411,7 +1767,7 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
   } else if (type == "key") {
     double down = 0.0;
     if (!jsonField(json, "code", &d) || !jsonField(json, "down", &down)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     msg.value = down;
     msg.kind = BridgeMessage::Kind::Key;
   } else if (type == "file") {
@@ -1420,14 +1776,18 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
     if (!jsonString(json, "purpose", &msg.purpose)) return msg;
     jsonString(json, "mode", &msg.mode);
     msg.kind = BridgeMessage::Kind::ChooseFile;
+  } else if (type == "dropped") {
+    if (!jsonString(json, "purpose", &msg.purpose) || !jsonField(json, "index", &d)) return msg;
+    msg.index = jsonInt(d);
+    msg.kind = BridgeMessage::Kind::Dropped;
   } else if (type == "menu") {
     if (!jsonField(json, "index", &d)) return msg;
-    msg.index = (int) d;
+    msg.index = jsonInt(d);
     // Position is optional: a page that fires this from a keyboard shortcut
     // has no cursor to report, and a menu at the window origin is better than
     // no menu.
-    if (jsonField(json, "x", &d)) msg.x = (int) d;
-    if (jsonField(json, "y", &d)) msg.y = (int) d;
+    if (jsonField(json, "x", &d)) msg.x = jsonInt(d);
+    if (jsonField(json, "y", &d)) msg.y = jsonInt(d);
     msg.kind = BridgeMessage::Kind::ContextMenu;
   } else if (type == "ready") {
     // The bridge is up in a real document. Anything evaluated before this --
@@ -1458,6 +1818,18 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
     msg.note = (int) d;
     if (jsonField(json, "velocity", &d)) msg.velocity = (int) d;
     msg.kind = type == "noteOn" ? BridgeMessage::Kind::NoteOn : BridgeMessage::Kind::NoteOff;
+  } else if (type == "midi") {
+    // Each part checked: a data byte over 127 sent on would be another status.
+    const auto byte = [&json](const char* key, int lo, int hi, int* out) {
+      double v = 0.0;
+      if (!jsonField(json, key, &v) || !(v >= lo && v <= hi)) return false;
+      *out = (int) v;
+      return true;
+    };
+    if (!byte("status", 0x80, 0xEF, &msg.index) || !byte("data1", 0, 127, &msg.note) ||
+        !byte("data2", 0, 127, &msg.velocity))
+      return msg;
+    msg.kind = BridgeMessage::Kind::Midi;
   } else if (type == "spectrum") {
     // Both fields default to "no": a page that sends neither asked for nothing.
     double on = 0.0, input = 0.0;
@@ -1483,6 +1855,9 @@ inline BridgeMessage parseBridgeMessage(const std::string& json) {
 inline std::string fallbackHtml(const PluginDescriptor& desc) {
   std::string html;
   html += "<!doctype html><html><head><meta charset='utf-8'><style>";
+  // GTK draws a menu in its own light colours unless a page says that it is a
+  // dark one: pale words on a pale ground.
+  html += ":root{color-scheme:dark}";
   html += "body{margin:0;background:#0d1014;color:#dce5ee;font:13px system-ui,sans-serif;"
           "display:flex;flex-direction:column;height:100vh}";
   html += "header{padding:14px 18px;border-bottom:1px solid #1e2733}";
@@ -1493,7 +1868,8 @@ inline std::string fallbackHtml(const PluginDescriptor& desc) {
   html += ".row label{flex:0 0 120px;color:#9fb0c3}";
   html += ".row input{flex:1}";
   html += ".row output{flex:0 0 90px;text-align:right;font-variant-numeric:tabular-nums}";
-  html += "footer{padding:8px 18px 12px;border-top:1px solid #1e2733;display:none;"
+  // Clear of the standalone's own button, in the corner.
+  html += "footer{padding:8px 56px 12px 18px;border-top:1px solid #1e2733;display:none;"
           "align-items:center;gap:10px;flex-wrap:wrap}";
   html += "footer label{color:#7d8b9c;font-size:11px;text-transform:uppercase;"
           "letter-spacing:.06em}";
@@ -1543,19 +1919,24 @@ inline std::string fallbackHtml(const PluginDescriptor& desc) {
   html += "var opts=[];";
   html += "(d.system||[]).forEach(function(n,i){opts.push({b:'system',w:i,t:n});});";
   html += "(d.asio||[]).forEach(function(n){opts.push({b:'asio',w:n,t:n+'  (ASIO)'});});";
-  // Nothing to choose between is not a picker worth drawing.
-  html += "if(opts.length<2){foot.style.display='none';return;}";
+  // Nothing to choose between is not a picker worth drawing, unless the one
+  // there is has yet to be chosen.
+  html += "if(opts.length<(d.sampleRate?2:1)){foot.style.display='none';return;}";
   html += "foot.style.display='flex';";
+  // Playing with no number is the default, which every backend lists first.
+  html += "var cur=d.current||{},at=cur.index<0?0:cur.index,playing=false;";
   html += "sel.innerHTML='';";
   html += "opts.forEach(function(o,i){var e=document.createElement('option');";
   html += "e.value=String(i);e.textContent=o.t;";
   // Which one is playing, by the same identity each backend is chosen by: an
   // index for a system device, a name for a driver.
-  html += "if(d.current&&d.current.backend===o.b&&"
-          "(o.b==='asio'?d.current.name===o.w:d.current.index===o.w))e.selected=true;";
+  html += "if(cur.backend===o.b&&(o.b==='asio'?cur.name===o.w:at===o.w))e.selected=playing=true;";
   html += "sel.appendChild(e);});";
+  // A menu shows its first entry when none is chosen, and choosing what is
+  // already shown does nothing.
+  html += "if(!playing)sel.selectedIndex=-1;";
   html += "info.textContent=d.sampleRate?(d.sampleRate+' Hz'+"
-          "(d.bufferFrames?', '+d.bufferFrames+' frames':'')):'';";
+          "(d.bufferFrames?', '+d.bufferFrames+' frames':'')):'no audio device';";
   html += "sel.onchange=function(){var o=opts[sel.value|0];";
   html += "if(o)sonore.selectAudioDevice(o.b,o.w);};";
   // The MIDI input, in the same row. A machine with no MIDI hardware -- which
@@ -1565,7 +1946,7 @@ inline std::string fallbackHtml(const PluginDescriptor& desc) {
   html += "var show=ins.length>0?'':'none';";
   html += "ml.style.display=show;ms.style.display=show;";
   html += "if(ins.length){ms.innerHTML='';";
-  html += "ins.forEach(function(n,i){var e=document.createElement('option');";
+  html += "['None'].concat(ins).forEach(function(n,k){var i=k-1,e=document.createElement('option');";
   html += "e.value=String(i);e.textContent=n;";
   html += "if(d.currentMidi===i)e.selected=true;ms.appendChild(e);});";
   html += "ms.onchange=function(){sonore.selectMidiDevice(ms.value|0);};}";

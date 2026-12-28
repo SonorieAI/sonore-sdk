@@ -52,7 +52,7 @@ method you have not seen in this SDK:
   a complete working plugin of a given kind, and `sonore-sdk:sonore_rules`
   the rules below.
 - **Without it**, read `llms-full.txt` at the SDK root for the classes and
-  structs: every one in every header (285 headers, 842
+  structs: every one in every header (299 headers, 850
   types), so a class that is not in it does not exist. Functions, methods and
   aliases of anything but a listed class are not listed there; search the
   headers for those before deciding one is missing.
@@ -137,7 +137,10 @@ static const sonore::PluginDescriptor kDesc = {
 
 ```cmake
 add_subdirectory(sdk)
-sonore_add_plugin(MyPlugin SOURCES plugin.cpp)   # CLAP, VST3, AU, LV2, standalone
+# One target for each format you name; AU also wants AU_SUBTYPE and AU_MANUFACTURER.
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp
+  CLAP MyPlugin VST3 MyPluginVST3 LV2 MyPluginLV2)
+sonore_add_standalone(MyPluginApp SOURCES plugin.cpp)
 ```
 
 ## Done means built and validated
@@ -175,6 +178,11 @@ Compiling is not finished. Before calling a plugin done:
   signed: write to audiosdk@avid.com for the signing tools, then sign every
   build with `wraptool`. A developer build of Pro Tools loads it unsigned,
   which is how to test it first.
+- The build is one that loads on other computers: the C++ runtime is inside
+  the plugin on Windows, and on a Mac it is for Apple silicon and Intel, from
+  macOS 11. Both are settings at the top of CMakeLists.txt. A plugin for Linux
+  needs the C library of the system it is built on or a newer one, so build
+  that on the oldest distribution you support.
 - Keep the version in `src/plugin.cpp` and in `CMakeLists.txt` the same.
 - Run the format owners' validators on the build: clap-validator
   (github.com/free-audio/clap-validator), pluginval

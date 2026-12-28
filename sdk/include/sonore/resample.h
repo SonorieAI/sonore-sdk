@@ -971,7 +971,9 @@ class Resampler {
 public:
   /** How many output samples `inputLength` will produce at this ratio. */
   static size_t outputLength(size_t inputLength, double ratio) {
-    if (ratio <= 0.0) return 0;
+    // Nor for a ratio that is no number, or past counting: converting those to
+    // a size is undefined, and the answer was what a caller allocated.
+    if (!(ratio > 0.0) || !((double) inputLength * ratio < 9.0e15)) return 0;
     // A hair above, relative: a ratio p/q is itself rounded, so n * ratio for
     // an n that IS a multiple of q lands a few ulps under the integer --
     // 49 * (1/49) is 0.99999... -- and floor() took the sample away. A true
@@ -980,12 +982,24 @@ public:
     return (size_t) std::floor(exact + exact * 1e-12);
   }
 
+  /** What lies before the first input sample and after the last, where part
+   *  of the kernel hangs off the input. */
+  enum class Ends {
+    /** Unknown: the weights that did meet a sample are scaled up to a whole
+     *  kernel, so a piece cut out of longer material keeps its level right
+     *  up to the cut. */
+    Rescaled,
+    /** Silence, as before and after an impulse response: the kernel keeps
+     *  its weights. */
+    Silent
+  };
+
   /**
    * `ratio` is outputRate / inputRate: 48000/44100 to bring a 44.1 kHz impulse
    * up to a 48 kHz session. Returns the number of samples written.
    */
   static size_t resample(const float* in, size_t inLength, float* out, size_t outCapacity,
-                         double ratio, int halfWidth = 16) {
+                         double ratio, int halfWidth = 16, Ends ends = Ends::Rescaled) {
     if (!in || !out || inLength == 0 || ratio <= 0.0) return 0;
     // The kernel width is a quality/cost dial, not a free variable: below 1 it
     // is meaningless, and past 64 the window is wider than any audible gain.
@@ -1013,14 +1027,16 @@ public:
       double norm = 0.0;
       for (int k = -span + 1; k <= span; ++k) {
         const long index = base + k;
-        if (index < 0 || index >= (long) inLength) continue;
+        const bool outside = index < 0 || index >= (long) inLength;
+        if (outside && ends == Ends::Rescaled) continue;
         const double distance = centre - (double) index;
         const double w = windowedSinc(distance, cutoff, halfWidth);
-        acc += (double) in[index] * w;
         norm += w;
+        if (!outside) acc += (double) in[index] * w;
       }
       // Normalising by the weights actually used keeps the gain right at the
-      // edges, where part of the kernel hangs off the end of the input.
+      // edges, where part of the kernel hangs off the end of the input; with
+      // silence out there, they were all used.
       out[o] = (float) (norm > 1e-12 ? acc / norm : 0.0);
     }
     return count;

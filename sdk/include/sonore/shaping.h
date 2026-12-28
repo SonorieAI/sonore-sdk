@@ -66,7 +66,10 @@ public:
    *  0 before prepare(). No allocation, no lock. */
   inline T operator()(T x) const {
     if (table_.empty()) return T(0.0);
-    if (x <= min_) return table_.front();
+    // Asked so that NaN is the bottom: it passed both tests, and the index
+    // below was (size_t) NaN -- undefined, and in practice a read far past
+    // the table, from one bad sample through a curve.
+    if (!(x > min_)) return table_.front();
     if (x >= max_) return table_[table_.size() - 2];
     const T pos = (x - min_) * scale_;
     const size_t index = (size_t) pos;
@@ -158,7 +161,7 @@ public:
    *  setter runs, both coefficients are 0 and the output follows the input
    *  with no smoothing. */
   void setSampleRate(T sr) {
-    sr_ = sr > T(1.0) ? sr : T(48000.0);
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setAttack(attackMs_);
     setRelease(releaseMs_);
   }
@@ -420,7 +423,10 @@ public:
   /** Sizes the ramp to 10 ms at spec.sampleRate (at least one sample) and
    *  jumps to the target, as reset() does. */
   void prepare(const ProcessSpec& spec) {
-    rampLength_ = (int) (spec.sampleRate * 0.010);
+    // A rate that is not a number, or past any int's worth of 10 ms, was
+    // cast to the int as it was, which is undefined: one sample instead.
+    const double rate = spec.sampleRate;
+    rampLength_ = rate > 0.0 && rate < 1.0e11 ? (int) (rate * 0.010) : 1;
     if (rampLength_ < 1) rampLength_ = 1;
     reset();
   }
@@ -610,20 +616,22 @@ class LogSmoothT {
 public:
   /** The rate in Hz and the time constant in milliseconds: the time to cover
    *  63% of the way to a new target, as a ratio. Below 0.01 ms is taken as
-   *  0.01. Before setup() the output jumps straight to each target. */
+   *  0.01, and a rate of 1 Hz or less, or not a number, as 48 kHz. Before
+   *  setup() the output jumps straight to each target. */
   void setup(T sampleRate, T ms = T(20.0)) {
-    a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * sampleRate));
+    const T rate = ::sonore::detail::usableSampleRate(sampleRate);
+    a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * rate));
   }
   /** Jumps to `v` with no glide. The value starts at 1 until this is called,
    *  so call it with the first value before the first next(). Values at or
    *  below 1e-6 are taken as 1e-6: this smooths positive quantities only. */
-  void snap(T v) { logZ_ = std::log(v > kFloor ? v : kFloor); }
+  void snap(T v) { logZ_ = logOf(v); }
 
   /** [audio-thread] One sample's step towards `target` (floored at 1e-6 like
    *  snap()), returning the new value. Calls log and exp once each; no
    *  allocation. */
   inline T next(T target) {
-    const T t = std::log(target > kFloor ? target : kFloor);
+    const T t = logOf(target);
     logZ_ = t + a_ * (logZ_ - t);
     return std::exp(logZ_);
   }
@@ -633,6 +641,9 @@ public:
 
 private:
   static constexpr T kFloor = T(1e-6); // log(0) is where this would explode
+  // And log(inf) is where it would stay: nothing glides back from infinity.
+  static constexpr T kMost = T(1e30);
+  static T logOf(T v) { return std::log(v > kFloor ? (v < kMost ? v : kMost) : kFloor); }
   T a_ = T(0.0), logZ_ = T(0.0);
 };
 

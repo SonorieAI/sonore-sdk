@@ -368,7 +368,10 @@ public:
   bool load(const char* path) {
     clear();
     if (!path) return false;
-    std::FILE* file = ::sonore::pathio::open(path, "rb");
+    // Waited for. Held by a scanner as a host started, it was no cache at all,
+    // and the scan that followed wrote that over it: the blacklist gone, and
+    // the plugin on it loaded again.
+    std::FILE* file = ::sonore::pathio::openSettled(path);
     if (!file) return false;
 
     std::string text;
@@ -537,7 +540,7 @@ private:
   /** The cache file's bytes as they are now; empty when there is none. */
   static std::string fileText(const char* path) {
     std::string text;
-    std::FILE* file = ::sonore::pathio::open(path, "rb");
+    std::FILE* file = ::sonore::pathio::openSettled(path);
     if (!file) return text;
     char buffer[8192];
     size_t got = 0;
@@ -623,7 +626,7 @@ private:
       if (!moved) {
         const DWORD error = GetLastError();
         if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION) break;
-        Sleep(1); // another process replacing or reading it, for an instant
+        Sleep(10); // another process replacing or reading it, for an instant
       }
     }
 #else
@@ -742,14 +745,16 @@ inline bool savePresetFile(const HostedPlugin& plugin, const PluginDescription& 
   std::vector<uint8_t> state;
   if (!plugin.saveState(state) || state.empty()) return false;
 
-  if (description.format == "VST3" && description.id.size() == 32)
-    return writeVstPreset(path, description.id, state);
+  if (description.format == "VST3" && description.id.size() == 32) {
+    // The controller's state is a chunk of its own there. This host's blob
+    // holds the two in a frame of its own, which no other host can read, and
+    // that was what the file had for the component's.
+    std::vector<uint8_t> component, controller;
+    detail::splitVst3State(state.data(), state.size(), component, controller);
+    return writeVstPreset(path, description.id, component, controller);
+  }
 
-  std::FILE* file = ::sonore::pathio::open(path, "wb");
-  if (!file) return false;
-  const size_t written = std::fwrite(state.data(), 1, state.size(), file);
-  std::fclose(file);
-  return written == state.size();
+  return ::sonore::pathio::writeWhole(path, state.data(), state.size());
 }
 
 /**
@@ -759,6 +764,9 @@ inline bool savePresetFile(const HostedPlugin& plugin, const PluginDescription& 
  * for and that is the only thing in the file that does; applying one for a
  * different plugin is how a delay ends up with a filter's numbers in it, and
  * the plugin itself cannot tell because a state blob is opaque bytes.
+ *
+ * `path` in full: a VST3 plugin is told it, and looks for the samples that
+ * were sent with the preset in the folder it is in.
  */
 inline bool loadPresetFile(HostedPlugin& plugin, const PluginDescription& description,
                            const char* path) {
@@ -768,7 +776,9 @@ inline bool loadPresetFile(HostedPlugin& plugin, const PluginDescription& descri
     Vst3PresetFile preset;
     if (!readVstPreset(path, &preset)) return false;
     if (!description.id.empty() && preset.classId != description.id) return false;
-    return plugin.loadState(preset.componentState.data(), preset.componentState.size());
+    std::vector<uint8_t> state;
+    detail::joinVst3State(std::move(preset.componentState), preset.controllerState, state);
+    return plugin.loadPresetState(state.data(), state.size(), path);
   }
 
   std::FILE* file = ::sonore::pathio::open(path, "rb");
@@ -780,7 +790,7 @@ inline bool loadPresetFile(HostedPlugin& plugin, const PluginDescription& descri
     bytes.insert(bytes.end(), buffer, buffer + got);
   std::fclose(file);
   if (bytes.empty()) return false;
-  return plugin.loadState(bytes.data(), bytes.size());
+  return plugin.loadPresetState(bytes.data(), bytes.size(), path);
 }
 
 } // namespace host

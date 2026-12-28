@@ -248,6 +248,45 @@ void testJpegRefusals() {
                   sumArea / (3.0 * areas), worstArea);
     check(blurry.ok() && blurry.bitmap.width() == 37 && sumArea / (3.0 * areas) < 2.0 && worstArea < 4.0, msg);
   }
+  {
+    // A coefficient has 13 bits to refine, so 13 refining scans of a band are
+    // all there can be. Each reads the whole picture again for a few bytes: a
+    // 160 KB file with 250 of them took 13 s at 8000 x 8000.
+    const auto withRefiningScans = [](int count) {
+      std::vector<uint8_t> f = {0xFF, 0xD8};
+      const auto segment = [&f](int marker, std::vector<uint8_t> body) {
+        const size_t n = body.size() + 2;
+        f.insert(f.end(), {0xFF, (uint8_t) marker, (uint8_t) (n >> 8), (uint8_t) n});
+        f.insert(f.end(), body.begin(), body.end());
+      };
+      const auto huffman = [&segment](uint8_t which, uint8_t symbol) { // one code, a single 0 bit
+        std::vector<uint8_t> body(18, 0);
+        body[0] = which;
+        body[1] = 1;
+        body[17] = symbol;
+        segment(0xC4, body);
+      };
+      std::vector<uint8_t> quant(65, 16);
+      quant[0] = 0;
+      segment(0xDB, quant);
+      segment(0xC2, {8, 0, 64, 0, 64, 1, 1, 0x11, 0});
+      huffman(0x00, 0x00); // no change of DC
+      huffman(0x10, 0xE0); // nothing in this block or the next 16,383
+      segment(0xDA, {1, 1, 0, 0, 0, 0x01});
+      f.insert(f.end(), 16, 0);
+      for (int i = 0; i < count; ++i) {
+        segment(0xDA, {1, 1, 0, 1, 63, 0x10});
+        f.insert(f.end(), 8, 0);
+      }
+      f.insert(f.end(), {0xFF, 0xD9});
+      return JpegDecoder::decode(f);
+    };
+    const JpegImage most = withRefiningScans(13), more = withRefiningScans(14);
+    check(most.ok() && most.warning.empty() && most.bitmap.width() == 64,
+          "a JPEG refined 13 times, as often as there are bits, decodes");
+    check(more.ok() && more.bitmap.width() == 64 && !more.warning.empty(),
+          "a fourteenth time is not read: the picture as it was, with a warning");
+  }
 }
 
 void testJpegEncoder() {
