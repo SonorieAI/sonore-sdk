@@ -1525,35 +1525,12 @@ public:
 
   /** Tells the worker to quit, then makes sure: a worker that has not gone
    *  within a second is killed. Does not call handleConnectionLost. A
-   *  sendMessageToWorker() that another thread is waiting in returns false. */
+   *  sendMessageToWorker() that another thread is waiting in returns false.
+   *  No handler is running when it returns, unless it was called from one. */
   void killWorkerProcess() {
-    std::shared_ptr<ipcdetail::KeepAliveConnection> connection;
-    std::unique_ptr<ChildProcess> child;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      connection = std::move(connection_);
-      child = std::move(child_);
-    }
-    if (!connection && !child) return; // or another caller's killing_ ended here
-    killing_ = true;
-    if (connection) {
-      // Nothing here waits for a worker that no longer reads: not the message
-      // -- a worker still well sees the pipe end if it was not sent -- and
-      // not the pinger, which may be behind a blocked sender until the pipe
-      // is closed.
-      connection->sendKill();
-      connection->disconnect(-1, false);
-      connection->stopPinging();
-      if (connection->isOwnThread()) {
-        // Called from handleConnectionLost or a message handler: this very
-        // thread is the connection's, and is still inside it. It is kept,
-        // finished, and destroyed by the next launch or the destructor.
-        std::lock_guard<std::mutex> lock(mutex_);
-        retired_.push_back(std::move(connection));
-      }
-    }
-    if (child && !child->waitForProcessToFinish(1000)) child->kill();
-    killing_ = false;
+    // Again after a handler was waited for: it may have launched another.
+    do killOne();
+    while (waitForHandlers());
   }
 
   /** Sends one message, delivered whole to the worker's
@@ -1587,6 +1564,53 @@ public:
   virtual void handleConnectionLost() {}
 
 private:
+  void killOne() {
+    std::shared_ptr<ipcdetail::KeepAliveConnection> connection;
+    std::unique_ptr<ChildProcess> child;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      connection = std::move(connection_);
+      child = std::move(child_);
+      // Called from handleConnectionLost or a message handler: this very
+      // thread is the connection's, and is still inside it. It is kept, and
+      // seen by another thread's killWorkerProcess() from now on, until that
+      // or the next launch or the destructor has waited for it.
+      if (connection && connection->isOwnThread()) retired_.push_back(connection);
+    }
+    if (!connection && !child) return; // or another caller's killing_ ended here
+    killing_ = true;
+    if (connection) {
+      // Nothing here waits for a worker that no longer reads: not the message
+      // -- a worker still well sees the pipe end if it was not sent -- and
+      // not the pinger, which may be behind a blocked sender until the pipe
+      // is closed.
+      connection->sendKill();
+      connection->disconnect(-1, false);
+      connection->stopPinging();
+    }
+    if (child && !child->waitForProcessToFinish(1000)) child->kill();
+    killing_ = false;
+  }
+
+  /** Waits for a handler that called killWorkerProcess() itself and is still
+   *  running: a subclass destroyed after its own call to that had its handler
+   *  go on in it. True if there was one. Not from a handler, which would be
+   *  waiting for itself, or for another that waits for it. */
+  bool waitForHandlers() {
+    std::vector<std::shared_ptr<ipcdetail::KeepAliveConnection>> inside;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto& c : retired_)
+        if (c->isOwnThread()) return false;
+      inside.swap(retired_);
+    }
+    for (const auto& c : inside) {
+      c->disconnect(-1, false);
+      c->stopPinging();
+    }
+    return !inside.empty();
+  }
+
   std::mutex mutex_;
   std::shared_ptr<ipcdetail::KeepAliveConnection> connection_; // shared with a send in progress
   std::vector<std::shared_ptr<ipcdetail::KeepAliveConnection>> retired_;

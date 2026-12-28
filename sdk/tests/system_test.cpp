@@ -2562,6 +2562,35 @@ void testCoordinator() {
     sleepMs(100);
   }
   {
+    // A handler that has killed the worker and works on, while the owner
+    // goes: its members were destroyed under it.
+    struct Finishing : ChildProcessCoordinator {
+      std::atomic<bool>&inside, &done, &gone, &late;
+      Finishing(std::atomic<bool>& i, std::atomic<bool>& d, std::atomic<bool>& g, std::atomic<bool>& l)
+          : inside(i), done(d), gone(g), late(l) {}
+      ~Finishing() override {
+        killWorkerProcess();
+        gone = true;
+      }
+      void handleMessageFromWorker(const std::vector<uint8_t>&) override {
+        std::atomic<bool>&d = done, &g = gone, &l = late; // the test's, whatever becomes of this
+        killWorkerProcess();
+        inside = true;
+        sleepMs(300);
+        l = g.load();
+        d = true;
+      }
+    };
+    std::atomic<bool> inside{false}, done{false}, gone{false}, late{false};
+    {
+      Finishing c(inside, done, gone, late);
+      c.launchWorkerProcess(g_self, uid, 5000, 0, {"--child", "worker", uid});
+      for (int i = 0; i < 500 && !inside; ++i) sleepMs(10);
+    }
+    for (int i = 0; i < 500 && !done; ++i) sleepMs(10);
+    check(inside && done && !late, "a handler that killed the worker itself is waited for by the destructor's kill");
+  }
+  {
     TestCoordinator c;
     const auto t0 = Clock::now();
     const bool launched = c.launchWorkerProcess(g_self, uid, 800, 0, {"--child", "sleep"});

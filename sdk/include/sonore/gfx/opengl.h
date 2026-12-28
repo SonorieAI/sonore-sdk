@@ -1009,13 +1009,15 @@ private:
       surface_->makeInactive();
       gldetail::currentContextSlot() = nullptr;
     }
+    // Anything still queued will never run; its waiters are told so. Destroyed
+    // once the lock is released: what it captured may ask for this context.
+    std::deque<std::shared_ptr<WorkItem>> dropped;
     {
       std::lock_guard<std::mutex> lock(threadLock_);
       threadRunning_ = false;
       // No GL thread now: an id a later thread may be given is not this one.
       glThreadId_ = std::thread::id();
-      // Anything still queued will never run; its waiters are told so.
-      workQueue_.clear();
+      dropped.swap(workQueue_);
     }
     workDone_.notify_all();
   }

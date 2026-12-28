@@ -7,6 +7,7 @@
 // loaded again, a file dialog cancelled, and the size of the window at a scale.
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
+#include <sonore/presets.h>
 
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,8 @@ static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"mix", "Mix", "%", 0.0f, 100.0f, 50.0f, 0},
     {"tone", "Tone", "", 0.0f, 1.0f, 0.5f, 0},
 };
+static const float kWarm[SONORE_NUM_PARAMS] = {20.0f, 0.75f};
+static const sonore::Preset kPresets[] = {{"Warm", kWarm, SONORE_NUM_PARAMS}};
 static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.lv2-page";
@@ -30,6 +33,8 @@ static sonore::PluginDescriptor describe() {
   d.vendor = "Sonorie";
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
+  d.presets = kPresets;
+  d.numPresets = 1;
   d.editorLimits.minWidth = 320;
   d.editorLimits.minHeight = 200;
   d.editorLimits.maxWidth = 1200;
@@ -151,6 +156,17 @@ int main() {
     check(ui->haveLatest[0] && ui->latest[0] == 70.0f && ui->haveLatest[1] && ui->latest[1] == 0.25f,
           "...and is given what the user made of a control, whether the host ever spoke of it or not");
     lv2ui::page::cleanup(ui);
+  }
+
+  // A knob let go of and a preset chosen before the next idle(): the edit was
+  // written after the preset, and went over it.
+  {
+    auto* ui = make();
+    say(ui, "{\"type\":\"set\",\"index\":0,\"value\":95}");
+    say(ui, "{\"type\":\"preset\",\"index\":0}");
+    lv2ui::page::cleanup(ui);
+    std::printf("       %s\n", g_told.c_str());
+    check(g_told == "0=95 0=20 1=0.75 ", "a preset chosen right after an edit is what the host is left with");
   }
 
   // The user changes their mind, which loadFile() is told too.

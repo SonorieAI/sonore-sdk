@@ -626,6 +626,7 @@ inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
       // not say our own writes back, so the page is told as well.
       float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
       if (!ui->write || !clapwrap::factoryPresetValues(kDesc, m.index, values, SONORE_NUM_PARAMS)) return;
+      drainQueue(ui); // an edit from before the preset, which otherwise went over it
       std::string js;
       for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
         if (!uiMayWrite(kDesc, i)) continue;
