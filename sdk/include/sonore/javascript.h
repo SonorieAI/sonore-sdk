@@ -2099,6 +2099,7 @@ enum NodeFlags : uint8_t {
   kHasLexical = 8,   // a block that declares let, const or a function
   kPerIteration = 16, // a loop whose closures need a binding per iteration
   kParen = 32,       // written in parentheses
+  kAlsoVar = 64,     // a function in a block that is a `var` outside it too
 };
 
 enum class Decl : uint8_t { Var, Let, Const };
@@ -2167,7 +2168,8 @@ inline Node::~Node() {
 struct Program {
   std::string source;
   std::unique_ptr<Node> root;
-  std::vector<std::string> varNames; // `var`s at the top level
+  std::vector<std::string> varNames; // `var`s and functions at the top level
+  std::vector<std::string> blockFunctions; // functions in blocks that are globals too
   bool isExpression = false;
   std::shared_ptr<Meter> meter;
   long long charged = 0;
@@ -2196,6 +2198,7 @@ public:
     auto root = node(N::Program, cur());
     while (cur().type != Tok::End) root->kids.push_back(parseStatement());
     markLexical(*root);
+    if (ctx_.back().blockFunctions) hoistBlockFunctions(*root, nullptr, prog_.blockFunctions);
     ctx_.pop_back();
     return root;
   }
@@ -2226,6 +2229,8 @@ private:
     std::vector<std::string>* varNames = nullptr;
     int loops = 0;
     int switches = 0;
+    int blocks = 0; // open now: 0 is the function's own top level
+    bool blockFunctions = false; // some block has declared a function
   };
 
   Program& prog_;
@@ -2332,8 +2337,8 @@ private:
     unexpected();
   }
 
-  void addVar(const std::string& name) {
-    std::vector<std::string>* names = ctx_.back().varNames;
+  void addVar(const std::string& name) { addName(ctx_.back().varNames, name); }
+  void addName(std::vector<std::string>* names, const std::string& name) {
     if (names->size() <= 16) {
       if (std::find(names->begin(), names->end(), name) == names->end()) names->push_back(name);
       return;
@@ -2353,6 +2358,62 @@ private:
       if ((k->kind == N::VarDecl && k->decl != Decl::Var) || k->kind == N::FuncDecl)
         block.flags |= kHasLexical;
     }
+  }
+
+  /** Which functions declared in blocks are also `var`s of the function (or
+   *  program) around them: ECMAScript's Annex B.3.3. Those a `var` of that
+   *  name could replace without an error, so not where a block around it, or
+   *  the function itself, has a let or const of the name, nor where a
+   *  parameter has it. Decided once the whole body has been read, because the
+   *  let may come after the block. */
+  void hoistBlockFunctions(Node& body, const FunctionCode* code, std::vector<std::string>& names) {
+    NameMap<int> taken;
+    if (code)
+      for (const std::string& p : code->params) ++taken[p];
+    for (const auto& k : body.kids)
+      if (isLexicalDecl(k.get()))
+        for (const auto& d : k->kids) ++taken[d->str];
+    for (const auto& k : body.kids) hoistFrom(k.get(), taken, names);
+  }
+
+  static bool isLexicalDecl(const Node* n) {
+    return n && n->kind == N::VarDecl && n->decl != Decl::Var;
+  }
+
+  /** One statement of it; `taken` counts, for every name, the scopes around
+   *  this one that declare it. */
+  void hoistFrom(Node* n, NameMap<int>& taken, std::vector<std::string>& names) {
+    if (!n) return;
+    switch (n->kind) {
+      case N::Block: case N::If: case N::For: case N::ForIn: case N::ForOf: case N::While:
+      case N::DoWhile: case N::Try: case N::Switch: case N::Case: break;
+      default: return; // an expression, or a statement with none inside
+    }
+    guard();
+    const auto declare = [&taken](const Node* k, int change) {
+      if (isLexicalDecl(k))
+        for (const auto& d : k->kids) taken[d->str] += change;
+    };
+    const auto declareAll = [&](int change) {
+      if (n->kind == N::Block)
+        for (const auto& k : n->kids) declare(k.get(), change);
+      if (n->kind == N::For || n->kind == N::ForIn || n->kind == N::ForOf) declare(n->kid(0), change);
+      if (n->kind == N::Switch) // one block, whatever case a declaration is in
+        for (size_t c = 1; c < n->kids.size(); ++c)
+          for (const auto& k : n->kids[c]->kids) declare(k.get(), change);
+    };
+    declareAll(1);
+    for (const auto& k : n->kids) {
+      if (!k || k->kind != N::FuncDecl) {
+        hoistFrom(k.get(), taken, names);
+        continue;
+      }
+      const auto found = taken.find(k->str);
+      if (found != taken.end() && found->second > 0) continue;
+      k->flags |= kAlsoVar;
+      addName(&names, k->str);
+    }
+    declareAll(-1);
   }
 
   // ── Statements ────────────────────────────────────────────────────────────
@@ -2460,11 +2521,25 @@ private:
   std::unique_ptr<Node> parseBlock() {
     auto n = node(N::Block, cur());
     expect(Tok::LBrace);
+    ++ctx_.back().blocks;
     while (cur().type != Tok::RBrace) {
       if (cur().type == Tok::End) unexpected();
       n->kids.push_back(parseStatement());
     }
+    --ctx_.back().blocks;
     next();
+    markLexical(*n);
+    return n;
+  }
+
+  /** What an `if` runs. A function there, without braces, is in a block of
+   *  its own (Annex B.3.4). */
+  std::unique_ptr<Node> parseBranch() {
+    if (!isName("function")) return parseStatement();
+    auto n = node(N::Block, cur());
+    ++ctx_.back().blocks;
+    n->kids.push_back(parseStatement());
+    --ctx_.back().blocks;
     markLexical(*n);
     return n;
   }
@@ -2504,10 +2579,10 @@ private:
     expect(Tok::LParen);
     n->kids.push_back(parseExpression(false));
     expect(Tok::RParen);
-    n->kids.push_back(parseStatement());
+    n->kids.push_back(parseBranch());
     if (isName("else")) {
       next();
-      n->kids.push_back(parseStatement());
+      n->kids.push_back(parseBranch());
     }
     return n;
   }
@@ -2591,6 +2666,7 @@ private:
     expect(Tok::RParen);
     expect(Tok::LBrace);
     ++ctx_.back().switches;
+    ++ctx_.back().blocks;
     bool sawDefault = false;
     while (cur().type != Tok::RBrace) {
       auto c = node(N::Case, cur());
@@ -2618,6 +2694,7 @@ private:
       n->kids.push_back(std::move(c));
     }
     --ctx_.back().switches;
+    --ctx_.back().blocks;
     next();
     return n;
   }
@@ -2638,10 +2715,9 @@ private:
     } else if (declaration) {
       unexpected();
     }
-    if (declaration && ctx_.size() > 0) {
-      // Annex B: a function declared in a block is also a var of the
-      // enclosing function, once its block has run.
-      addVar(code->name);
+    if (declaration) {
+      if (ctx_.back().blocks == 0) addVar(code->name);
+      else ctx_.back().blockFunctions = true; // a var too, or not: hoistBlockFunctions()
     }
     parseParams(*code);
     parseFunctionBody(*code);
@@ -2701,6 +2777,7 @@ private:
     code.sourceEnd = cur().end;
     next();
     markLexical(*body);
+    if (ctx_.back().blockFunctions) hoistBlockFunctions(*body, &code, code.varNames);
     code.body = std::move(body);
     ctx_.pop_back();
     varsSeen_.erase(&code.varNames);
@@ -4115,7 +4192,7 @@ public:
     ScopePtr scope = enterFunction(f, fnVar, thisValue, args, n);
     if (code.isExpressionBody) return eval(code.body.get(), scope);
     const Node* body = code.body.get();
-    if (body->flags & kHasLexical) declareLexical(body->kids, 0, scope, false);
+    if (body->flags & kHasLexical) declareLexical(body->kids, 0, scope);
     const Flow flow = execList(body->kids, 0, scope);
     if (flow == Flow::Return) {
       JsVar r = std::move(returnValue_);
@@ -4235,7 +4312,7 @@ public:
    *  const exist but cannot be read until their declaration runs (the
    *  temporal dead zone); functions are ready at once. */
   void declareLexical(const std::vector<std::unique_ptr<Node>>& kids, size_t from,
-                      const ScopePtr& scope, bool annexB) {
+                      const ScopePtr& scope) {
     for (size_t i = from; i < kids.size(); ++i) {
       const Node* k = kids[i].get();
       if (!k) continue;
@@ -4249,9 +4326,7 @@ public:
     for (size_t i = from; i < kids.size(); ++i) {
       const Node* k = kids[i].get();
       if (!k || k->kind != N::FuncDecl) continue;
-      JsVar fn = makeClosure(k, scope);
-      bind(*scope, k->fn->name, fn);
-      if (annexB && scope->parent) assignVariable(k->fn->name, fn, scope->parent.get());
+      bind(*scope, k->fn->name, makeClosure(k, scope));
     }
     scope->recharge();
   }
@@ -4287,6 +4362,8 @@ public:
       case N::ExprStmt: return execExpression(n, s);
       case N::VarDecl: execVarDecl(n, s); return Flow::Normal;
       case N::FuncDecl:
+        if (n->flags & kAlsoVar) copyToVar(n, s);
+        return Flow::Normal;
       case N::Empty: return Flow::Normal;
       case N::Block: return execBlock(n, s);
       case N::If: return execIf(n, s);
@@ -4305,6 +4382,19 @@ public:
     }
   }
 
+  /** A function declared in a block becomes its function's `var` too when the
+   *  declaration is reached -- past any scope between, whose names are not
+   *  that var: assigning by name overwrote a let, a const or a parameter. */
+  SONORE_JS_NOINLINE void copyToVar(const Node* n, const ScopePtr& s) {
+    const Binding* own = s->find(n->str);
+    if (!own) return;
+    const JsVar fn = own->value;
+    Scope* f = s->parent.get();
+    while (f && !f->isFunction) f = f->parent.get();
+    if (f) bind(*f, n->str, fn);
+    else if (!globalScope_->find(n->str)) assignOwn(global_.get(), n->str, fn);
+  }
+
   SONORE_JS_NOINLINE Flow execExpression(const Node* n, const ScopePtr& s) {
     JsVar v = eval(n->kind == N::ExprStmt ? n->kids[0].get() : n, s);
     if (depth_ == completionDepth_) completion_ = std::move(v);
@@ -4314,7 +4404,7 @@ public:
   SONORE_JS_NOINLINE Flow execBlock(const Node* n, const ScopePtr& s) {
     if (n->flags & kHasLexical) {
       ScopePtr inner = newScope(s);
-      declareLexical(n->kids, 0, inner, true);
+      declareLexical(n->kids, 0, inner);
       return execList(n->kids, 0, inner);
     }
     return execList(n->kids, 0, s);
@@ -4558,7 +4648,7 @@ public:
     ScopePtr scope = s;
     if (n->flags & kHasLexical) {
       scope = newScope(s);
-      for (size_t i = 1; i < n->kids.size(); ++i) declareLexical(n->kids[i]->kids, 1, scope, true);
+      for (size_t i = 1; i < n->kids.size(); ++i) declareLexical(n->kids[i]->kids, 1, scope);
     }
     size_t start = 0, fallback = 0;
     for (size_t i = 1; i < n->kids.size(); ++i) {
@@ -5155,6 +5245,9 @@ public:
     const Node* root = prog->root.get();
     for (const std::string& name : prog->varNames)
       if (!global_->find(name)) global_->put(name, JsVar(), DynamicObject::kEnumerable);
+    for (const std::string& name : prog->blockFunctions)
+      if (!global_->find(name) && !globalScope_->find(name))
+        global_->put(name, JsVar(), DynamicObject::kEnumerable);
     for (const auto& k : root->kids)
       if (k->kind == N::VarDecl && k->decl != Decl::Var)
         for (const auto& d : k->kids)

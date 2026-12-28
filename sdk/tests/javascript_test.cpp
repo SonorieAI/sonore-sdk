@@ -327,6 +327,17 @@ var asi = 1 /* inline */
 var asi2 = asi
 + 1
 asi2)~", R"~(2)~"},
+    // A function in a block is a var outside it too, once its declaration
+    // runs -- but not where a let, const or parameter of its name is in the
+    // way: it overwrote the let and the parameter, and threw at the const.
+    {R"~(let bf = 1; { function bf() {} } const bs = 2; if (true) { function bs() {} } [typeof bf, bs])~", R"~(["number",2])~"},
+    {R"~(function bp(a) { { function a() {} } return typeof a; } function bl() { { function q() {} } let q = 1; return q; } [bp(5), bl()])~", R"~(["number",1])~"},
+    {R"~(function bn() { let r = []; { let q = 1; { function q() {} } r.push(typeof q); } for (let q of [2]) { { function q() {} } r.push(typeof q); } switch (1) { case 1: let q = 3; { function q() {} } r.push(typeof q); } r.push(typeof q); return r; } bn())~", R"~(["number","number","number","undefined"])~"},
+    {R"~(function bc() { let r; try { throw 5; } catch (e) { { function e() {} } r = typeof e; } return [r, typeof e]; } bc())~", R"~(["number","function"])~"},
+    {R"~(function bh() { let r = [typeof w]; while (true) { function w() { return 8; } break; } r.push(w()); return r; } bh())~", R"~(["undefined",8])~"},
+    {R"~(var br = 1, bk = []; switch (2) { case 1: function br() {} } bk.push(typeof br); { br = 2; function br() {} } bk.push(typeof br); { function br() {} br = 3; } bk.push(typeof br); bk)~", R"~(["number","number","function"])~"},
+    {R"~(if (1) function bi() { return 5; } if (0) function bj() {} else function bj() { return 6; } [bi(), bj()])~", R"~([5,6])~"},
+    {R"~(const bg = 1; function bo() { { function bg() {} } return typeof bg; } [bo(), bg])~", R"~(["function",1])~"},
     {R"~(function noAsi() { return
   42; } noAsi())~", R"~(undefined)~"},
     {R"~(var cv = 1; if (cv) { "then"; } else { "else"; })~", R"~('then')~"},
