@@ -221,8 +221,14 @@ struct StringRep {
   std::string text;
   size_t units = 0; // length in UTF-16 code units, which is what .length says
   bool ascii = true;
+  /** Where every kStride-th unit is, for text that is not ASCII; made the
+   *  first time a unit past the first stride is asked for by its number. Each
+   *  is the byte its character starts at, twice, plus one where the unit is
+   *  the second of a pair. */
+  static constexpr size_t kStride = 128;
+  mutable std::unique_ptr<size_t[]> strides;
   std::shared_ptr<Meter> meter;
-  long long charged = 0;
+  mutable long long charged = 0;
   StringRep() = default;
   StringRep(const StringRep&) = delete;
   StringRep& operator=(const StringRep&) = delete;
@@ -766,6 +772,53 @@ inline std::shared_ptr<StringRep> makeRep(std::string text, const std::shared_pt
     meter->bytes += rep->charged;
   }
   return rep;
+}
+
+/** Units [from, to) of a string that is not ASCII, without decoding what comes
+ *  before them: s[i], charCodeAt and the rest each decoded the whole text, so
+ *  a loop over 40,000 characters with one accent among them took seconds. */
+inline std::u16string unitsBetween(const StringRep& r, size_t from, size_t to) {
+  const unsigned char* s = (const unsigned char*) r.text.data();
+  const size_t n = r.text.size();
+  std::u16string out;
+  to = (std::min)(to, r.units);
+  if (from >= to) return out;
+  if (from >= StringRep::kStride && !r.strides) {
+    const size_t count = r.units / StringRep::kStride + 1;
+    r.strides.reset(new size_t[count]);
+    for (size_t i = 0, unit = 0; i < n;) {
+      const size_t start = i;
+      const size_t width = decodeCodePoint(s, n, i) >= 0x10000 ? 2 : 1;
+      for (size_t k = 0; k < width; ++k, ++unit)
+        if (unit % StringRep::kStride == 0 && unit < r.units) r.strides[unit / StringRep::kStride] = start * 2 + k;
+    }
+    if (r.meter) {
+      const long long bytes = (long long) (count * sizeof(size_t));
+      r.charged += bytes;
+      r.meter->bytes += bytes;
+    }
+  }
+  size_t i = 0, unit = 0;
+  if (from >= StringRep::kStride) {
+    const size_t stride = r.strides[from / StringRep::kStride];
+    i = stride / 2;
+    unit = from / StringRep::kStride * StringRep::kStride - stride % 2;
+  }
+  out.reserve(to - from);
+  const auto add = [&](char16_t u) {
+    if (unit >= from && unit < to) out += u;
+    ++unit;
+  };
+  while (i < n && unit < to) {
+    const uint32_t cp = decodeCodePoint(s, n, i);
+    if (cp >= 0x10000) {
+      add((char16_t) (0xD800 + ((cp - 0x10000) >> 10)));
+      add((char16_t) (0xDC00 + ((cp - 0x10000) & 0x3FF)));
+    } else {
+      add((char16_t) cp);
+    }
+  }
+  return out;
 }
 
 /** Joins two canonical strings into canonical text: a high surrogate at the
@@ -3790,9 +3843,8 @@ public:
 
   JsVar charAt(const StringRep* r, size_t i) {
     if (r->ascii) return charCache_[(unsigned char) r->text[i] & 0x7F];
-    std::u16string u;
-    toUtf16(r->text, u);
-    return strUnits(&u[i], 1);
+    const std::u16string u = unitsBetween(*r, i, i + 1);
+    return strUnits(u.data(), u.size());
   }
 
   JsVar concat(const JsVar& a, const JsVar& b) {
@@ -6077,42 +6129,45 @@ inline size_t searchUnits(Interp& I, const C* hay, size_t n, const C* needle, si
 }
 
 /** A string seen as UTF-16 units: ASCII text is used as it is, anything else
- *  decoded once. */
+ *  decoded where it is read. */
 struct Units {
   const StringRep* rep;
-  std::u16string wide;
   bool ascii;
-  // An ASCII string widened to units, made at most once and only when it is
-  // searched against a non-ASCII one: split() searches the same string over
-  // and over, and widening (or decoding) it on every search made that
-  // quadratic.
-  mutable std::u16string widened;
-  mutable bool widenedReady = false;
-  explicit Units(const StringRep* r) : rep(r), ascii(r->ascii) {
-    if (!ascii) toUtf16(r->text, wide);
-  }
+  // The whole text as units, made at most once and only when all of it is
+  // needed: split() searches the same string over and over, and widening (or
+  // decoding) it on every search made that quadratic.
+  mutable std::u16string wide;
+  mutable bool wideReady = false;
+  explicit Units(const StringRep* r) : rep(r), ascii(r->ascii) {}
   const char16_t* data16() const {
-    if (!ascii) return wide.data();
-    if (!widenedReady) {
-      widened.reserve(rep->text.size());
-      for (unsigned char c : rep->text) widened += (char16_t) c;
-      widenedReady = true;
+    if (!wideReady) {
+      if (ascii) wide.assign(rep->text.begin(), rep->text.end());
+      else toUtf16(rep->text, wide);
+      wideReady = true;
     }
-    return widened.data();
+    return wide.data();
   }
-  size_t size() const { return ascii ? rep->text.size() : wide.size(); }
-  char16_t at(size_t i) const { return ascii ? (char16_t) (unsigned char) rep->text[i] : wide[i]; }
+  size_t size() const { return rep->units; }
+  char16_t at(size_t i) const {
+    if (ascii) return (char16_t) (unsigned char) rep->text[i];
+    return wideReady ? wide[i] : unitsBetween(*rep, i, i + 1)[0];
+  }
   JsVar slice(Interp& I, size_t from, size_t to) const {
     if (to <= from) return I.str(std::string());
     if (ascii) return I.str(rep->text.substr(from, to - from));
-    return I.strUnits(wide.data() + from, to - from);
+    if (wideReady) return I.strUnits(wide.data() + from, to - from);
+    const std::u16string u = unitsBetween(*rep, from, to);
+    return I.strUnits(u.data(), u.size());
   }
   std::u16string units() const {
-    if (!ascii) return wide;
-    std::u16string u;
-    u.reserve(rep->text.size());
-    for (unsigned char c : rep->text) u += (char16_t) c;
-    return u;
+    data16();
+    return wide;
+  }
+  /** Whether `other` is what stands at `from`. */
+  bool has(const Units& other, size_t from) const {
+    if (ascii && other.ascii) return rep->text.compare(from, other.size(), other.rep->text) == 0;
+    if (ascii) return false;
+    return unitsBetween(*rep, from, from + other.size()) == other.units();
   }
   size_t find(Interp& I, const Units& needle, size_t from) const { return search(I, needle, from, false); }
   size_t rfind(Interp& I, const Units& needle, size_t from) const { return search(I, needle, from, true); }
@@ -6122,6 +6177,28 @@ private:
     if (ascii && needle.ascii)
       return searchUnits<char>(I, rep->text.data(), rep->text.size(), needle.rep->text.data(),
                                needle.rep->text.size(), from, last);
+    const size_t npos = (size_t) -1, n = size(), m = needle.size();
+    if (!ascii && !wideReady && m > 0 && m <= n && (last || from <= n - m)) {
+      // As much of it at a time as it takes to find one, twice as much each
+      // time: a loop from comma to comma reads the text once, not once a comma.
+      size_t span = (std::max)((size_t) 1024, m);
+      if (!last) {
+        for (size_t lo = from;; lo += span, span *= 2) {
+          const std::u16string part = unitsBetween(*rep, lo, (std::min)(n, lo + span + m - 1));
+          const size_t at = searchUnits<char16_t>(I, part.data(), part.size(), needle.data16(), m, 0, false);
+          if (at != npos) return lo + at;
+          if (n - m - lo < span) return npos;
+        }
+      }
+      for (size_t hi = (std::min)(from, n - m);; span *= 2) { // hi: the last start allowed
+        const size_t lo = hi >= span ? hi - span + 1 : 0;
+        const std::u16string part = unitsBetween(*rep, lo, hi + m);
+        const size_t at = searchUnits<char16_t>(I, part.data(), part.size(), needle.data16(), m, hi - lo, true);
+        if (at != npos) return lo + at;
+        if (lo == 0) return npos;
+        hi = lo - 1;
+      }
+    }
     return searchUnits<char16_t>(I, data16(), size(), needle.data16(), needle.size(), from, last);
   }
 };
@@ -7126,20 +7203,14 @@ inline void Interp::installStringBuiltins(Interp& I) {
     const Units u(thisString(I, self, "startsWith", keep));
     const Units n(Access::str(needle));
     const size_t from = clampIndex(argInteger(I, a[1]), u.size());
-    if (from + n.size() > u.size()) return JsVar(false);
-    for (size_t i = 0; i < n.size(); ++i)
-      if (u.at(from + i) != n.at(i)) return JsVar(false);
-    return JsVar(true);
+    return JsVar(from + n.size() <= u.size() && u.has(n, from));
   });
   I.method(sp, "endsWith", 1, [](Interp& I, const JsVar& self, const Args& a) {
     JsVar keep, needle = I.toStr(a[0]);
     const Units u(thisString(I, self, "endsWith", keep));
     const Units n(Access::str(needle));
     const size_t end = a[1].isUndefined() ? u.size() : clampIndex(argInteger(I, a[1]), u.size());
-    if (n.size() > end) return JsVar(false);
-    for (size_t i = 0; i < n.size(); ++i)
-      if (u.at(end - n.size() + i) != n.at(i)) return JsVar(false);
-    return JsVar(true);
+    return JsVar(n.size() <= end && u.has(n, end - n.size()));
   });
   I.method(sp, "slice", 2, [](Interp& I, const JsVar& self, const Args& a) {
     JsVar keep;
@@ -7282,6 +7353,7 @@ inline void Interp::installStringBuiltins(Interp& I) {
     }
     JsVar sepValue = I.toStr(a[0]);
     const Units sep(Access::str(sepValue));
+    if (!u.ascii) u.data16(); // all of it is about to be read
     if (sep.size() == 0) {
       if (u.size() > I.maxArray) I.throwRange("Invalid array length");
       for (size_t i = 0; i < u.size() && out.size() < limit; ++i) {

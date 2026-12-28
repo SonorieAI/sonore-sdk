@@ -337,6 +337,11 @@ asi2)~", R"~(2)~"},
     {R"~(var fr = Object.freeze([2, 1, 3]), ft = []; for (var fm of [a => a.push(4), a => a.pop(), a => a.shift(), a => a.unshift(0), a => a.splice(0, 1), a => a.sort(), a => a.reverse(), a => a.fill(0), a => Object.assign(a, [7]), a => a.fill(0, 2, 2)]) { try { fm(fr); ft.push(0); } catch (e) { ft.push(e.name); } } [fr, ft.filter(n => n === 'TypeError').length, ft[9]])~", R"~([[2,1,3],9,0])~"},
     {R"~(function FF() {} Object.freeze(FF); FF.x = 1; FF.prototype = {y: 1}; [typeof FF.x, FF.prototype.y === undefined, new FF() instanceof FF])~", R"~(["undefined",true,true])~"},
     {R"~(var fs = Object.freeze({a: 1}), fe2 = []; for (var src of [{b: 1}, {a: 1}, {}]) { try { Object.assign(fs, src); fe2.push('ok'); } catch (e) { fe2.push(e.name); } } [fs, fe2, Object.assign({}, fs, {a: 2}), Object.freeze([1]).concat(2)])~", R"~([{"a":1},["TypeError","TypeError","ok"],{"a":2},[1,2]])~"},
+    // Text that is not ASCII read by index, on both sides of every 128th unit
+    // and through the middle of a pair.
+    {R"~(var ui = "ab\u00e9,\ud83d\ude00c".repeat(90), uh = 7; for (var i = 0; i < ui.length; i++) uh = (uh * 31 + ui.charCodeAt(i) + ui[i].length + ui.at(-1 - i).charCodeAt(0)) | 0; [ui.length, uh])~", R"~([630,1793743143])~"},
+    {R"~(var up = "\u00e9" + "\ud83d\ude00".repeat(200); [up.charCodeAt(128), up.charCodeAt(256), up.codePointAt(255), up[128] + up[129] === "\ud83d\ude00".slice(1) + "\ud83d", up.slice(127, 131) === "\ud83d\ude00\ud83d\ude00", up.slice(128, 130).length, up.substring(400, 390).length, up.charAt(401)])~", R"~([56832,56832,128512,true,true,2,10,""])~"},
+    {R"~(var us = "x".repeat(3000) + "\u20ac;" + "y".repeat(3000) + ";\u20ac"; [us.indexOf(";"), us.indexOf(";", 3002), us.indexOf("\u20ac", 3001), us.lastIndexOf(";"), us.lastIndexOf(";", 6001), us.lastIndexOf("x"), us.lastIndexOf("\u20ac", 5), us.indexOf("y".repeat(2999), 3003), us.indexOf("z"), us.startsWith("\u20ac;y", 3000), us.endsWith(";\u20ac"), us.endsWith("\u20ac;", 3002), us.indexOf("", 9999)])~", R"~([3001,6002,6003,6002,3001,2999,-1,3003,-1,true,true,true,6004])~"},
     // A function in a block is a var outside it too, once its declaration
     // runs -- but not where a let, const or parameter of its name is in the
     // way: it overwrote the let and the parameter, and threw at the const.
@@ -865,6 +870,37 @@ static void limits() {
       check(rs.wasOk() && v.toString() == "-1 false -1 1 2097152 1500000 1500000 2 200001" && took < 3,
             "worst-case indexOf, includes, lastIndexOf, split and replaceAll on 2 MB are linear and correct");
       if (!rs.wasOk() || took >= 3) std::printf("    %s in %.2f s\n", v.toString().c_str(), took);
+    }
+
+    // Reading text by index, or looking for the next comma, decoded all of it
+    // each time as soon as one character was not ASCII: a loop over 40,000
+    // took seconds, and over 100,000 met the time limit.
+    {
+      JavascriptEngine jsi;
+      jsi.maximumExecutionTime = 600; // a sanitizer build is many times slower
+      jsi.execute("var ascii = 'abc,'.repeat(50000), accented = '\xC3\xA9" "bc,'.repeat(50000);"
+                  "function walk(s) { var n = 0, i; for (i = 0; i < s.length; i++) n += s[i] === ',' ? 1 : 0;"
+                  " for (i = 0; i < s.length; i++) n += s.charCodeAt(i) === 44 ? 1 : 0;"
+                  " for (i = s.length; i-- > 0;) n += s.charAt(i) === ',' ? 1 : 0;"
+                  " for (i = 0; i < s.length; i += 4) n += s.slice(i, i + 4).length;"
+                  " for (i = s.indexOf(','); i >= 0; i = s.indexOf(',', i + 1)) n++;"
+                  " for (i = s.lastIndexOf(','); i > 3; i = s.lastIndexOf(',', i - 1)) n++;"
+                  " return n; }");
+      const size_t before = jsi.getMemoryUsage();
+      JavascriptEngine::Result ri;
+      auto t0 = std::chrono::steady_clock::now();
+      const int plain = jsi.evaluate("walk(ascii)", &ri).toInt();
+      const double tookPlain = secondsSince(t0);
+      t0 = std::chrono::steady_clock::now();
+      const int odd = jsi.evaluate("walk(accented)", &ri).toInt();
+      const double took = secondsSince(t0);
+      const size_t kept = jsi.getMemoryUsage() - before;
+      check(plain == 449999 && odd == plain && took < tookPlain * 30 + 1,
+            "200,000 characters read by index take about as long with accents as without");
+      if (took >= tookPlain * 30 + 1) std::printf("    %.2f s against %.2f s\n", took, tookPlain);
+      check(kept > 0 && kept < 40000, "and what makes them so is small, and charged");
+      jsi.execute("accented = null;");
+      check(jsi.getMemoryUsage() < before, "...and given back with the text");
     }
 
     // A replacement's $`, $' and $& each copy part of the subject, and the
