@@ -343,9 +343,9 @@ public:
   /** Whether stage `index` is bypassed; false for an index past the end. */
   bool isBypassed(size_t index) const { return index < kNumStages && away_[index].target != 0.0f; }
 
-  /** Process honouring the bypass flags. A stage that is out does not run, so
-   *  it comes back in from its reset(), where it has one: it would go on from
-   *  the sound it was taken out in. */
+  /** [audio-thread] Process honouring the bypass flags. A stage that is out
+   *  does not run, so it comes back in from its reset(), where it has one,
+   *  called here: it would go on from the sound it was taken out in. */
   void processWithBypass(AudioBlock<float>& block) {
     size_t index = 0;
     forEach([&](auto& stage) { processStage(stage, away_[index++], block); });
@@ -651,9 +651,11 @@ public:
     for (size_t i = 0; i < MaxChannels; ++i) stagedetail::prepareOne(processors_[i], mono);
   }
 
-  /** Calls reset() on all MaxChannels processors; the processor must have one. */
+  /** Calls reset() on all MaxChannels processors, where the processor has
+   *  one: a BitCrusher or a WaveFolder does not. */
   void reset() {
-    for (size_t i = 0; i < MaxChannels; ++i) processors_[i].reset();
+    if constexpr (stagedetail::HasReset<SampleProcessor>::value)
+      for (size_t i = 0; i < MaxChannels; ++i) processors_[i].reset();
   }
 
   /** [audio-thread] Runs each channel's samples through that channel's
