@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cctype>
 #include <string>
+#include <type_traits>
 
 namespace sonore {
 
@@ -411,6 +412,12 @@ public:
   static MidiMessage noteOn(int channel, int note, int velocity) {
     return MidiMessage(0x90 | (channel & 0x0f), note, velocity);
   }
+  /** Not callable with a fractional velocity. The SDK's own velocities are 0
+   *  to 1 everywhere else (getFloatVelocity(), a voice's noteOn()), and one
+   *  handed on became 0 as an int, which is a note-off. velocityFrom(v, 1)
+   *  makes this one of it. */
+  template <typename Velocity, typename std::enable_if<std::is_floating_point<Velocity>::value, int>::type = 0>
+  static MidiMessage noteOn(int, int, Velocity) = delete;
   /** A note-off (0x80) with release velocity 0. `channel` is 0 to 15, `note`
    *  0 to 127. */
   static MidiMessage noteOff(int channel, int note) {
@@ -420,6 +427,9 @@ public:
   static MidiMessage noteOff(int channel, int note, int releaseVelocity) {
     return MidiMessage(0x80 | (channel & 0x0f), note, releaseVelocity);
   }
+  /** Not callable with a fractional velocity, as noteOn() is not. */
+  template <typename Velocity, typename std::enable_if<std::is_floating_point<Velocity>::value, int>::type = 0>
+  static MidiMessage noteOff(int, int, Velocity) = delete;
   /** A velocity a plugin format gives as 0 to 1, in MIDI's 0 to 127. Held to
    *  that range and never under `least`: 1 for a note-on, where 0 is a
    *  note-off. A data byte keeps seven bits, so a note a hair over full
@@ -430,7 +440,8 @@ public:
     return v < least ? least : v;
   }
   /** A control change. `channel` is 0 to 15; `controller` and `value` are 0
-   *  to 127. Controllers 120 to 127 are the channel mode messages (all sound
+   *  to 127: a value of 0 to 1 is cut to 0, here and in the two pressures
+   *  below. Controllers 120 to 127 are the channel mode messages (all sound
    *  off, all notes off and the rest). */
   static MidiMessage controlChange(int channel, int controller, int value) {
     return MidiMessage(0xb0 | (channel & 0x0f), controller, value);
@@ -579,8 +590,8 @@ public:
     uint16_t offset = 0;
     /** The message's length in bytes, 0xF0 and 0xF7 included. */
     uint16_t length = 0;
-    /** The frame it falls on, 0-based from the start of the block. SysEx
-     *  entries keep the order they were added in, not sorted by this. */
+    /** The frame it falls on, 0-based from the start of the block. The
+     *  buffer keeps the entries in ascending order of it. */
     int samplePosition = 0;
   };
 
@@ -664,6 +675,10 @@ public:
    * have to keep state across blocks to make sense of it, which is exactly
    * the burden this SDK exists to remove.
    *
+   * Its entry goes in by frame, after any others at the same one, as
+   * addEvent()'s does: a plugin that passes the host's SysEx on and then adds
+   * its own earlier in the block still emits them in the order a host needs.
+   *
    * Returns false when it does not fit, and DROPS rather than truncating. A
    * truncated SysEx is not a smaller message; it is a different one, and it
    * parses as valid right up until it does not.
@@ -678,14 +693,16 @@ public:
     entry.samplePosition = samplePosition;
     for (size_t i = 0; i < bytes; ++i) sysexBytes_[sysexUsed_ + (int) i] = data[i];
     sysexUsed_ += (int) bytes;
-    sysex_[sysexCount_++] = entry;
+    int at = sysexCount_++;
+    for (; at > 0 && sysex_[at - 1].samplePosition > samplePosition; --at) sysex_[at] = sysex_[at - 1];
+    sysex_[at] = entry;
     return true;
   }
 
   /** How many SysEx messages the block holds, 0 to kMaxSysex. */
   int getNumSysex() const { return sysexCount_; }
-  /** The first SysEx entry, in the order they were added; pass each to
-   *  sysexData() for its bytes. */
+  /** The first SysEx entry, in frame order; pass each to sysexData() for its
+   *  bytes. */
   const SysexEntry* sysexBegin() const { return sysex_; }
   /** One past the last SysEx entry. */
   const SysexEntry* sysexEnd() const { return sysex_ + sysexCount_; }
@@ -786,8 +803,8 @@ inline void forwardSysex(const MidiBuffer& in, MidiBuffer& out) {
  * [audio-thread] One block's MIDI in time order, the short messages and the
  * SysEx together: `onShort(const MidiBuffer::Entry&)` or
  * `onSysex(const MidiBuffer::SysexEntry&)` for each. The buffer keeps the two
- * apart, each in the order it was added; at one frame the short message goes
- * first, as every plugin format sends them.
+ * apart, each in frame order; at one frame the short message goes first, as
+ * every plugin format sends them.
  */
 template <typename OnShort, typename OnSysex>
 inline void forEachInOrder(const MidiBuffer& midi, OnShort&& onShort, OnSysex&& onSysex) {
@@ -888,8 +905,8 @@ private:
 
 /**
  * Notes a host has named, one entry each: the key, the channel, the host's
- * id for the note and a frame. ProcessContext carries two of them, one each
- * way.
+ * id for the note and a frame. ProcessContext carries three of them, two in
+ * and one out.
  *
  * In, as `noteIds`: the id of each note-on in `midi`, where the format names
  * its notes (CLAP's note_id, VST3's noteId). MIDI has no field for one, so
@@ -898,6 +915,10 @@ private:
  * taken for that key and channel, so a key struck twice in one block gets
  * each strike's id, in order.
  *
+ * In too, as `chokes`: each note-off in `midi` that is a choke, by the same
+ * key, channel and frame, with the id of the one note it is for. takeAt()
+ * pairs them.
+ *
  * Out, as `endedNotes`: each note that finished sounding during the block,
  * release tail included, for the wrapper to tell the host (CLAP's NOTE_END).
  * A host that modulates per note keeps a note's modulation running until it
@@ -905,8 +926,9 @@ private:
  */
 class NoteIdBuffer {
 public:
-  /** The most notes one block holds; add() drops the newest past it: a
-   *  4096-frame block of a fast run, or All Sound Off over a big manager. */
+  /** The most notes one block holds: a 4096-frame block of a fast run, or
+   *  All Sound Off over a big manager. add() drops the newest past it;
+   *  reportEndedNotes() keeps them for the next block. */
   static constexpr int kMaxEntries = 128;
 
   /** One note: which key on which channel, the host's id, and the frame. */
@@ -953,6 +975,38 @@ public:
       return entries_[i].noteId;
     }
     return -1;
+  }
+
+  /** Whether a note of `key` on `channel` (0-based) is waiting at just this
+   *  frame: takes it, and says which one by its id (-1 for one with none).
+   *  How a note-off is found to be a choke. */
+  bool takeAt(int samplePosition, int key, int channel, int32_t* noteId) {
+    for (int i = 0; i < count_; ++i) {
+      if (taken_[i] || entries_[i].samplePosition != samplePosition || entries_[i].key != key ||
+          entries_[i].channel != channel)
+        continue;
+      taken_[i] = true;
+      if (noteId) *noteId = entries_[i].noteId;
+      return true;
+    }
+    return false;
+  }
+
+  /** Take back the notes on `key` and `channel` (0-based) that a new note
+   *  there, by the name of `noteId`, would be taken for: those with no id,
+   *  and those with the same one, which a host may use again. Their ends,
+   *  sent once it has started, would be read as its own. renderVoices()
+   *  calls it at each note-on. */
+  void dropReplaced(int key, int channel, int32_t noteId) {
+    int kept = 0;
+    for (int i = 0; i < count_; ++i) {
+      if ((entries_[i].noteId < 0 || entries_[i].noteId == noteId) && entries_[i].key == key &&
+          entries_[i].channel == channel)
+        continue;
+      entries_[kept] = entries_[i];
+      taken_[kept++] = taken_[i];
+    }
+    count_ = kept;
   }
 
   /** The first note, for a range-for over the block in frame order. */
@@ -1427,7 +1481,10 @@ struct MpeZone {
  *  brightness. The decoder tracks which notes sound on which channel, because
  *  the bend arrives with no note number attached -- that mapping IS the
  *  protocol. A channel message reaches EVERY note sounding on its channel:
- *  one under MPE, a whole chord from a plain keyboard.
+ *  one under MPE, a whole chord from a plain keyboard. A note whose key is up
+ *  but which a pedal (CC 64, CC 66) holds still sounds, and follows a plain
+ *  channel and a zone's master as before; its member channel it no longer
+ *  does, which the controller may have given to another finger by then.
  *  Pitch bend range defaults to MPE's own ±48 semitones, not a keyboard's ±2. */
 class MpeDecoder {
 public:
@@ -1499,11 +1556,12 @@ public:
    *  and a reset is not a new keyboard. No allocation. */
   void reset() {
     for (int i = 0; i < 16; ++i) {
-      for (bool& key : held_[i]) key = false;
+      for (uint8_t& key : keys_[i]) key = 0;
       bend_[i] = 8192;
       pressure_[i] = -1;
       timbre_[i] = -1;
     }
+    sustainDown_ = false;
     rpn_.reset();
     lower_ = MpeZone();
     upper_ = MpeZone();
@@ -1518,8 +1576,9 @@ public:
    * pitchBendRange() plus, in a zone, the master's at masterBendRange()),
    * channel pressure kExprPressure and CC 74 kExprBrightness, both 0 to 1.
    * Each goes out once per note it reaches -- every note held on its
-   * channel, or on a zone's master channel every note in the zone -- at the
-   * message's frame, with key and a 0-based channel filled and noteId -1.
+   * channel, or on a zone's master channel every note in the zone, by its
+   * key or by a pedal (see the class) -- at the message's frame, with key
+   * and a 0-based channel filled and noteId -1.
    * A note-on also sends whatever its channel was given before it. RPN 0
    * and the MPE Configuration Message update the bend ranges and the zones
    * as they arrive. No allocation; the wrappers call it on the audio thread
@@ -1573,21 +1632,35 @@ public:
       else if ((m.getRawStatus() & 0xf0) == 0xd0) pressure_[ch] = m.getRawData1();
       else if (m.isController() && m.getControllerNumber() == 74) timbre_[ch] = m.getControllerValue();
       if (m.isNoteOn()) {
-        held_[ch][m.getNoteNumber()] = true;
+        keys_[ch][m.getNoteNumber()] = kKeyDown;
         startNote(ch, m.getNoteNumber(), ev.samplePosition, out);
         continue;
       }
       if (m.isNoteOff()) {
-        held_[ch][m.getNoteNumber()] = false;
+        uint8_t& key = keys_[ch][m.getNoteNumber()];
+        if (!(key & kKeyDown)) continue;
+        key = sustainDown_ || (key & kKeyPinned) ? (uint8_t) (kKeyPedalled | (key & kKeyPinned)) : (uint8_t) 0;
+        bendAtOff_[ch][m.getNoteNumber()] = (uint16_t) bend_[ch];
         continue;
       }
-      if (m.isController() && (m.getControllerNumber() == 120 || m.getControllerNumber() == 123)) {
+      // The pedals, by applyPedals()'s rules: whatever the channel, down
+      // from 64.
+      if (m.isController() && m.getControllerNumber() == 64) {
+        sustain(m.getControllerValue() >= 64);
+        continue;
+      }
+      if (m.isController() && m.getControllerNumber() == 66) {
+        sostenuto(m.getControllerValue() >= 64);
+        continue;
+      }
+      if (m.isController() && (m.getControllerNumber() == 120 || m.getControllerNumber() >= 123)) {
         // All sound / all notes off -- what a host sends on stop instead of
-        // a note-off per key. On a master channel it ends the whole zone.
+        // a note-off per key -- and the mode messages, 124 to 127, which end
+        // every note too. On a master channel it ends the whole zone.
         const MpeZone* zone = lower_.isMaster(ch) ? &lower_ : (upper_.isMaster(ch) ? &upper_ : nullptr);
         for (int c = 0; c < 16; ++c)
           if (c == ch || (zone && zone->hasMember(c)))
-            for (bool& key : held_[c]) key = false;
+            for (uint8_t& key : keys_[c]) key = 0;
         continue;
       }
       if (m.isController() && m.getControllerNumber() == 121) {
@@ -1600,6 +1673,9 @@ public:
         pressure_[ch] = -1; // none: a note started after it is not pressed
         expressionFrom(MidiMessage::pitchBend(ch, 8192), ch, ev.samplePosition, out);
         expressionFrom(MidiMessage::channelPressure(ch, 0), ch, ev.samplePosition, out);
+        // And both pedals up, once the notes they held have been told.
+        sustain(false);
+        sostenuto(false);
         continue;
       }
       expressionFrom(m, ch, ev.samplePosition, out);
@@ -1607,9 +1683,33 @@ public:
   }
 
 private:
+  /** The damper pedal: up, the notes only it was holding are over. */
+  void sustain(bool down) {
+    const bool lifted = sustainDown_ && !down;
+    sustainDown_ = down;
+    if (!lifted) return;
+    for (auto& channel : keys_)
+      for (uint8_t& key : channel)
+        if (key == kKeyPedalled) key = 0;
+  }
+  /** The sostenuto pedal: down, it pins the keys that are down now; up, the
+   *  notes only it was holding are over. */
+  void sostenuto(bool down) {
+    for (auto& channel : keys_)
+      for (uint8_t& key : channel) {
+        if (down) {
+          if (key & kKeyDown) key |= kKeyPinned;
+          continue;
+        }
+        key &= (uint8_t) ~kKeyPinned;
+        if (key == kKeyPedalled && !sustainDown_) key = 0;
+      }
+  }
+
   /** The expression message `m` on 0-based channel `ch` carries, to every
    *  note it reaches: on a zone's master channel every note in the zone, on
-   *  any other channel every note held there. */
+   *  any other channel every note held there, by its key or -- on a channel
+   *  that is no finger's -- by a pedal. */
   void expressionFrom(const MidiMessage& m, int ch, int samplePosition, NoteExpressionBuffer& out) const {
     // A message on the MASTER channel belongs to every note in the zone, not
     // to one of them. This is what a controller uses for a global bend or a
@@ -1627,15 +1727,18 @@ private:
         // pressure reached every channel but the one they were played on.
         if (member != ch && !zone.hasMember(member)) continue;
         for (int key = 0; key < 128; ++key) {
-          if (!held_[member][key]) continue;
+          const uint8_t held = keys_[member][key];
+          if (!held) continue;
           g.key = (int16_t) key;
           g.channel = (int16_t) member;
           // A zone bend moves each note from where its own bend has it:
           // MPE ADDS the two. Sent as the zone's bend alone, it replaced
           // the finger's -- a note slid up twelve semitones dropped to the
           // master's one the moment the pitch wheel moved, and jumped back
-          // at the finger's next message.
-          if (g.expression == kExprTuning) g.value = tuningOf(member);
+          // at the finger's next message. A note only a pedal holds keeps the
+          // bend its finger left it at.
+          if (g.expression == kExprTuning)
+            g.value = tuningOf(member, member == ch || (held & kKeyDown) ? bend_[member] : bendAtOff_[member][key]);
           out.addEvent(g);
         }
       }
@@ -1647,7 +1750,7 @@ private:
     e.samplePosition = samplePosition;
     if (m.isPitchWheel()) {
       e.expression = kExprTuning;
-      e.value = tuningOf(ch); // its own bend, and its zone's on top
+      e.value = tuningOf(ch, bend_[ch]); // its own bend, and its zone's on top
     } else if ((m.getRawStatus() & 0xf0) == 0xd0) { // channel pressure
       e.expression = kExprPressure;
       e.value = (float) m.getRawData1() / 127.0f;
@@ -1660,17 +1763,28 @@ private:
     // Every note on the channel. One slot per channel held only the LAST
     // note-on: a plain keyboard's chord bent one note of three under the
     // wheel, and once that key was let go the wheel bent nothing at all
-    // while the other two still sounded.
+    // while the other two still sounded. And under a pedal: the wheel bent
+    // the one key still down, out of tune with the chord the pedal held.
+    const int reached = lower_.hasMember(ch) || upper_.hasMember(ch) ? kKeyDown : kKeyDown | kKeyPedalled;
     for (int key = 0; key < 128; ++key) {
-      if (!held_[ch][key]) continue;
+      if (!(keys_[ch][key] & reached)) continue;
       e.key = (int16_t) key;
       out.addEvent(e);
     }
   }
 
-  /** Which keys sound on each channel, set by note-on and cleared by
-   *  note-off. */
-  bool held_[16][128] = {};
+  /** What a key on a channel is held by: 0 for a key that is up and whose
+   *  note no pedal holds. */
+  enum : uint8_t {
+    kKeyDown = 1,     ///< the key is down
+    kKeyPedalled = 2, ///< the key is up, and a pedal holds its note
+    kKeyPinned = 4,   ///< it was down when the sostenuto pedal fell
+  };
+  uint8_t keys_[16][128] = {};
+  /** Each pedalled key's channel bend as its key came up, which is where a
+   *  finger left the note. */
+  uint16_t bendAtOff_[16][128] = {};
+  bool sustainDown_ = false;
   /** Each channel's last pitch bend, as the 14-bit value it arrived as, so
    *  a note's tuning can be told whole whichever half of it moved: a member
    *  channel's at the per-note range, plus its zone master's at the master
@@ -1697,7 +1811,7 @@ private:
     e.key = (int16_t) key;
     e.channel = (int16_t) channel;
     e.samplePosition = samplePosition;
-    const float tuning = tuningOf(channel);
+    const float tuning = tuningOf(channel, bend_[channel]);
     if (tuning != 0.0f) {
       e.expression = kExprTuning;
       e.value = tuning;
@@ -1715,12 +1829,13 @@ private:
     }
   }
 
-  /** The tuning, in semitones, of a note on `channel`: its own bend, and
-   *  the zone's from the master channel when it is a member of one. */
-  float tuningOf(int channel) const {
+  /** The tuning, in semitones, of a note on `channel` whose own bend is the
+   *  14-bit `bend`: that, and the zone's from the master channel when it is a
+   *  member of one. */
+  float tuningOf(int channel, int bend) const {
     const MpeZone* zone =
         lower_.hasMember(channel) ? &lower_ : (upper_.hasMember(channel) ? &upper_ : nullptr);
-    float semitones = ((float) bend_[channel] - 8192.0f) / 8192.0f * bendRangeFor(channel);
+    float semitones = ((float) bend - 8192.0f) / 8192.0f * bendRangeFor(channel);
     if (zone)
       semitones += ((float) bend_[zone->masterChannel] - 8192.0f) / 8192.0f * masterBendRange_;
     return semitones;
@@ -1963,6 +2078,14 @@ struct ProcessContextT {
    *  (CLAP); null where the format has none. renderVoices() hands each entry
    *  to its voice's setParamMod(). See ParamModBuffer. */
   const ParamModBuffer* paramMods = nullptr;
+  /** The note-offs in `midi` that are chokes: the host wants that note
+   *  silent now, with no release and whatever a pedal holds, as a closed
+   *  hi-hat cuts the open one (CLAP); null where the format has none. MIDI
+   *  has no message for it. renderVoices() hands each to
+   *  VoiceManager::choke(); a DSP that takes its MIDI by hand calls
+   *  applyChoke() ahead of its own note-off. A choke of every note comes as
+   *  All Sound Off (CC 120). */
+  NoteIdBuffer* chokes = nullptr;
 
   /** Is aux bus `index` being consumed? True when the host never said
    *  otherwise, which is the common case and the safe one. */

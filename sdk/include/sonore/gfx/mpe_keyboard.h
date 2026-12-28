@@ -202,8 +202,9 @@ public:
       noteOff(ch, m.getNoteNumber());
       return;
     }
-    if (m.isController() && (m.getControllerNumber() == 120 || m.getControllerNumber() == 123)) {
-      // All notes off: on a master channel it means the whole zone.
+    if (m.isController() && (m.getControllerNumber() == 120 || m.getControllerNumber() >= 123)) {
+      // All notes off, as the mode messages 124 to 127 are too: on a master
+      // channel it means the whole zone.
       for (int i = numNotes_ - 1; i >= 0; --i)
         if (notes_[i].channel == ch || (master && zoneOf(notes_[i].channel) == zoneOf(ch)))
           removeAt(i);

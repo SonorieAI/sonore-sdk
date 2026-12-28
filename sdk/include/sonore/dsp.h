@@ -2244,7 +2244,8 @@ struct VoiceHasParamModWide<V, std::void_t<decltype(std::declval<V&>().setParamM
  *                                            channel's aftertouch.
  *   void setBrightness(float 0..1)           this note's timbre (MPE CC 74).
  *   void setModWheel(float 0..1)             CC 1.
- *   void kill()                              silent now: All Sound Off.
+ *   void kill()                              silent now: All Sound Off, or a
+ *                                            host's choke of this note.
  *   void setParamMod(int param, float amount)
  *                                            a host's offset to parameter
  *                                            `param` for this note alone
@@ -2632,6 +2633,8 @@ public:
    * rather than an unimplemented feature.
    */
   void sostenutoPedal(bool down) {
+    // Mono and Legato pin the key, for the voice to take up while it plays it.
+    for (int h = 0; h < stackSize_; ++h) stack_[h].pinned = down;
     if (down) {
       for (int i = 0; i < MaxVoices; ++i)
         if (held_[i] && voices_[i].isActive()) sostenuto_[i] = true;
@@ -2664,9 +2667,9 @@ public:
     }
   }
 
-  /** Silence now, CC 120 and a host's choke: what allNotesOff() does, and a
-   *  voice with kill() is stopped outright rather than left to its release.
-   *  Through the steal fade either way, so silence arrives without a click. */
+  /** Silence now, CC 120 and a host's choke of every note: what allNotesOff()
+   *  does, and a voice with kill() is stopped outright rather than left to its
+   *  release, through the steal fade, so silence arrives without a click. */
   void allSoundOff() {
     if constexpr (detail::VoiceHasKill<VoiceType>::value) {
       for (int i = 0; i < MaxVoices; ++i)
@@ -2678,9 +2681,38 @@ public:
     allNotesOff();
   }
 
+  /** Silence one note now, a host's choke: a closed hi-hat cutting the open
+   *  one. Every voice on the key and channel, in its release or held by a
+   *  pedal too, and with a `noteId` only the one of that name (or of none).
+   *  Stopped as allSoundOff() stops all: a voice with kill() outright, any
+   *  other through its release. In Mono and Legato the line goes back to a
+   *  key still down, as when a key comes up. */
+  void choke(int note, int channel = kAnyChannel, int32_t noteId = -1) {
+    auto chosen = [&](int n, int c, int32_t id) {
+      return n == note && (channel == kAnyChannel || c == channel) && (noteId < 0 || id < 0 || id == noteId);
+    };
+    bool down = false; // in the Mono and Legato stack, empty in Poly
+    for (int h = 0; h < stackSize_; ++h)
+      if (chosen(stack_[h].note, stack_[h].channel, stack_[h].noteId)) down = true;
+    if (down) monoNoteOff(note, channel);
+    for (int i = 0; i < MaxVoices; ++i) {
+      if (!voices_[i].isActive() || !chosen(notes_[i], channels_[i], noteIds_[i])) continue;
+      held_[i] = false;
+      sostenuto_[i] = false;
+      if constexpr (detail::VoiceHasKill<VoiceType>::value) {
+        fadeOut(i);
+        voices_[i].kill();
+        pedalHeld_[i] = false;
+        released_[i] = true;
+      } else {
+        releaseSlot(i);
+      }
+    }
+  }
+
   /** The pitch wheel, in semitones, for one channel or for all of them. Voices
    *  with setPitchBend() hear it now, and a note started later on that channel
-   *  starts bent. */
+   *  (or a Legato line come to it) starts bent. */
   void pitchBend(float semitones, int channel = kAnyChannel) {
     for (int c = 0; c < 16; ++c)
       if (channel == kAnyChannel || channel == c) bend_[c] = semitones;
@@ -2699,15 +2731,46 @@ public:
   float pitchBendRange() const { return bendRange_; }
 
   /** Channel aftertouch, 0 .. 1, to the voices on that channel that have
-   *  setPressure(). */
+   *  setPressure(), and to a note started later on it: under a key pressed
+   *  and held, or an automation lane that has come to rest, no other message
+   *  comes. */
   void channelPressure(float pressure, int channel = kAnyChannel) {
     if constexpr (detail::VoiceHasPressure<VoiceType>::value) {
+      // The first press says there is aftertouch at all, none so far on the
+      // other channels. Before it a new note is told of no pressure: the
+      // voice may start at one of its own, or the DSP drive setPressure()
+      // itself. A 0 is not one: a DAW's stop sends that (CC 121).
+      for (int c = 0; c < 16; ++c) {
+        if (pressure_[c] < 0.0f && pressure > 0.0f) pressure_[c] = 0.0f;
+        if ((channel == kAnyChannel || channel == c) && pressure_[c] >= 0.0f) pressure_[c] = pressure;
+      }
       for (int i = 0; i < MaxVoices; ++i)
         if (voices_[i].isActive() && (channel == kAnyChannel || channels_[i] == channel))
           voices_[i].setPressure(pressure);
     } else {
       (void) pressure;
       (void) channel;
+    }
+  }
+
+  /**
+   * One note's expression, to the voices it addresses (forEachVoiceOf())
+   * through applyExpressionTo(): what applyExpression() calls.
+   *
+   * In Mono and Legato a held key's tuning, pressure and brightness are kept
+   * with it too, sounding or not, and the line plays with them whenever it
+   * comes to that key: going back to one is not an event the controller sends
+   * anything for.
+   */
+  void noteExpression(const NoteExpressionBuffer::Entry& e) {
+    forEachVoiceOf(e.noteId, e.key, e.channel, [&](int i) { applyExpressionTo(voices_[i], e); });
+    for (int h = 0; h < stackSize_; ++h) {
+      if (!heldAddressed(stack_[h], e.noteId, e.key, e.channel)) continue;
+      for (int k = 0; k < kHeldExprs; ++k)
+        if (e.expression == kHeldExpr[k]) {
+          stack_[h].hasExpr[k] = true;
+          stack_[h].expr[k] = e.value;
+        }
     }
   }
 
@@ -2852,11 +2915,30 @@ public:
   /** Hand every note that has finished since the last call to `f(EndedNote)`
    *  and forget them: voices whose release ran out, and notes a steal or All
    *  Sound Off cut short. A CLAP host needs to hear this (note end) to stop
-   *  modulating a voice that is gone. The last 64 are kept. */
+   *  modulating a voice that is gone.
+   *
+   *  A note with no id is known by its key, so one whose key plays again is
+   *  left out: its end would read as the end of the new note, whose own is
+   *  reported when it comes. So is one whose key plays again under the same
+   *  id, which a host may use again once it has let the note go.
+   *
+   *  At most `most` of them; the rest stay for the next call. Between calls
+   *  there is room for every voice to end twice, and never less than 64;
+   *  past that the newest are lost. */
   template <typename F>
-  void drainEndedNotes(F&& f) {
-    for (int i = 0; i < endedCount_; ++i) f(ended_[i]);
-    endedCount_ = 0;
+  void drainEndedNotes(F&& f, int most = kMaxEnded) {
+    int kept = 0;
+    for (int i = 0; i < endedCount_; ++i) {
+      EndedNote e = ended_[i];
+      if (playsAgain(e)) continue;
+      if (most > 0) {
+        --most;
+        f(e);
+      } else {
+        ended_[kept++] = e;
+      }
+    }
+    endedCount_ = kept;
   }
   /** Notes have ended since drainEndedNotes() last ran: a check cheap enough
    *  for every sample. */
@@ -2864,6 +2946,10 @@ public:
 
 private:
   void start(int slot, int note, float velocity, int channel, int32_t noteId) {
+    // The voice's last note fell silent since the last render, which is where
+    // that is noticed: a gate-style note-off, or a kill(), and this note on
+    // the same frame. Said now, before its name is gone.
+    if (sounding_[slot]) noteEnded(slot, false);
     notes_[slot] = note;
     channels_[slot] = channel;
     noteIds_[slot] = noteId;
@@ -2876,9 +2962,20 @@ private:
     sostenuto_[slot] = false;
     sounding_[slot] = true;
     voices_[slot].noteOn(note, velocity);
-    if constexpr (detail::VoiceHasPitchBend<VoiceType>::value)
-      voices_[slot].setPitchBend(channel >= 0 && channel < 16 ? bend_[channel] : 0.0f);
+    takeChannel(slot);
     if constexpr (detail::VoiceHasModWheel<VoiceType>::value) voices_[slot].setModWheel(modWheel_);
+  }
+
+  /** The wheel and the aftertouch of the voice's channel, on a note that has
+   *  just come to it. Under MPE the aftertouch is the note's expression. */
+  void takeChannel(int slot) {
+    const int channel = channels_[slot];
+    const bool known = channel >= 0 && channel < 16;
+    if constexpr (detail::VoiceHasPitchBend<VoiceType>::value)
+      voices_[slot].setPitchBend(known ? bend_[channel] : 0.0f);
+    if constexpr (detail::VoiceHasPressure<VoiceType>::value)
+      if (!mpe_ && known && pressure_[channel] >= 0.0f) voices_[slot].setPressure(pressure_[channel]);
+    (void) known;
   }
 
   struct Held; // a key held in Mono or Legato; below
@@ -2890,6 +2987,21 @@ private:
     } else {
       (void) slot;
       (void) h;
+    }
+  }
+
+  /** A held key's own bend, pressure and brightness back on the voice. After
+   *  legatoTo() (`slid`), which leaves those of the finger the line came
+   *  from, a bend or a pressure this one never sent goes to nothing under MPE.
+   *  Not a brightness, which has no neutral value; and not without MPE, where
+   *  the DSP may be driving them. */
+  void replayHeldExpression(int slot, const Held& h, bool slid) {
+    for (int k = 0; k < kHeldExprs; ++k) {
+      if (!h.hasExpr[k] && !(slid && mpe_ && kHeldExpr[k] != kExprBrightness)) continue;
+      NoteExpressionBuffer::Entry e;
+      e.expression = kHeldExpr[k];
+      e.value = h.hasExpr[k] ? h.expr[k] : 0.0f;
+      applyExpressionTo(voices_[slot], e);
     }
   }
 
@@ -2907,7 +3019,7 @@ private:
     if (!voices_[slot].isActive()) return;
     fadeOut(slot);
     sounding_[slot] = false;
-    noteEnded(slot);
+    noteEnded(slot, false);
   }
 
   /** Render the voice's next fadeLength_ samples into its tail, faded to
@@ -2961,11 +3073,14 @@ private:
                   detail::VoiceRendersBlock<VoiceType>::value;
   }
 
-  void noteEnded(int i) {
+  /** `silent`: the voice ran out, rather than being taken for another note. */
+  void noteEnded(int i, bool silent = true) {
     // In Mono and Legato a voice can fall silent under a key still down (a
     // one-shot, an envelope run out). Its note is reported now, and the key
-    // remembers that, so its coming up does not report it again.
-    if (mode_ != Mode::Poly && i == 0)
+    // remembers that, so its coming up does not report it again. A note the
+    // voice is taken from has no key down: one that matches it is the same
+    // key struck again, whose own end is still to come.
+    if (silent && mode_ != Mode::Poly && i == 0)
       for (int r = 0; r < stackSize_; ++r)
         if (stack_[r].note == notes_[0] && stack_[r].channel == channels_[0] && stack_[r].noteId == noteIds_[0])
           stack_[r].ended = true;
@@ -2975,6 +3090,22 @@ private:
     ended_[endedCount_].channel = channels_[i];
     ended_[endedCount_].noteId = noteIds_[i];
     ++endedCount_;
+  }
+
+  /** Whether the key of an ended note has a note on it again that its end
+   *  would be taken for -- any, where it had no id, else one with the same
+   *  id: one sounding, or in Mono and Legato a key down that the line is not
+   *  playing. */
+  bool playsAgain(const EndedNote& e) const {
+    for (int i = 0; i < MaxVoices; ++i)
+      if (voices_[i].isActive() && notes_[i] == e.note && channels_[i] == e.channel &&
+          noteIds_[i] != kNameReported && (e.noteId < 0 || noteIds_[i] == e.noteId))
+        return true;
+    for (int h = 0; h < stackSize_; ++h)
+      if (!stack_[h].ended && stack_[h].note == e.note && stack_[h].channel == e.channel &&
+          (e.noteId < 0 || stack_[h].noteId == e.noteId))
+        return true;
+    return false;
   }
 
   /**
@@ -3025,15 +3156,21 @@ private:
   /** How many per-note offsets a held key keeps: none for a voice that takes
    *  no modulation. */
   static constexpr int kHeldMods = detail::VoiceHasParamMod<VoiceType>::value ? 8 : 1;
+  /** The expression a held key keeps: what applyExpressionTo() hands on. */
+  static constexpr int kHeldExprs = 3;
+  static constexpr uint8_t kHeldExpr[kHeldExprs] = {kExprTuning, kExprPressure, kExprBrightness};
 
-  /** One key held in Mono or Legato, as it was struck, and the host's latest
-   *  offsets for it. */
+  /** One key held in Mono or Legato, as it was struck, and the latest offsets
+   *  and expression it was given. */
   struct Held {
     int note;                   ///< the key
     float velocity;             ///< as it was struck, 0 .. 1
     int channel;                ///< 0-based
     int32_t noteId;             ///< the host's name for the note, or -1
     bool ended;                 ///< its note already ended, the key still down
+    bool pinned;                ///< it was down when the sostenuto pedal fell
+    bool hasExpr[kHeldExprs];   ///< whether each of these was ever sent
+    float expr[kHeldExprs];     ///< and its value: kHeldExpr's, in that order
     int numMods;                ///< how many offsets are kept below
     int modParam[kHeldMods];    ///< each kept offset's parameter
     float modAmount[kHeldMods]; ///< and its amount
@@ -3127,6 +3264,12 @@ private:
   }
 
   void monoNoteOn(int note, float velocity, int channel, int32_t noteId) {
+    // A voice that fell silent under its key since the last render, noticed
+    // while the stack still has that key and not the new strike of it.
+    if (sounding_[0] && !voices_[0].isActive()) {
+      sounding_[0] = false;
+      noteEnded(0);
+    }
     // Overlapping: another key was still down when this one came. That, and
     // not the timing, is what legato means.
     const bool overlapping = stackSize_ > 0;
@@ -3178,7 +3321,8 @@ private:
     bool slid = false;
     if constexpr (detail::VoiceHasLegato<VoiceType>::value) {
       if (mode_ == Mode::Legato && overlapping && voices_[0].isActive() && !released_[0]) {
-        if (!leavingHeld) noteEnded(0); // the host's note is over, though the sound carries on
+        if (!leavingHeld) noteEnded(0, false); // the host's note is over, though the sound carries on
+        const bool sameChannel = channels_[0] == target.channel;
         notes_[0] = target.note;
         channels_[0] = target.channel;
         noteIds_[0] = name;
@@ -3186,6 +3330,7 @@ private:
         pedalHeld_[0] = false;
         sounding_[0] = true;
         voices_[0].legatoTo(target.note, target.velocity);
+        if (!sameChannel) takeChannel(0);
         slid = true;
       }
     }
@@ -3198,10 +3343,14 @@ private:
       }
       start(0, target.note, target.velocity, target.channel, name);
     }
+    // Pinned by its key, not by the voice: a key struck after the pedal fell
+    // is not, though the voice it slides was; one gone back to still is.
+    sostenuto_[0] = target.pinned;
+    replayHeldExpression(0, target, slid);
     if (!target.ended) replayHeldMods(0, target);
   }
 
-  static constexpr int kMaxEnded = 64;
+  static constexpr int kMaxEnded = 2 * MaxVoices + kMaxHeldNotes > 64 ? 2 * MaxVoices + kMaxHeldNotes : 64;
   /** The name a voice plays under when its note was reported ended while its
    *  key stayed down: not the host's any more, and never reported again. */
   static constexpr int32_t kNameReported = -2;
@@ -3237,6 +3386,8 @@ private:
   float bend_[16] = {};
   float bendRange_ = 2.0f;
   float modWheel_ = 0.0f;
+  /** Each channel's aftertouch; -1 until one arrives on any of them. */
+  float pressure_[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 
   // The steal fades: each slot's last notes, faded, playing out. Room for
   // them only where the manager can render a voice: one it cannot (the
@@ -3383,7 +3534,7 @@ inline void applyExpressionTo(VoiceType& voice, const NoteExpressionBuffer::Entr
  *  key every note on the channel. */
 template <typename VoiceManagerType>
 inline void applyExpression(VoiceManagerType& voices, const NoteExpressionBuffer::Entry& e) {
-  voices.forEachVoiceOf(e.noteId, e.key, e.channel, [&](int i) { applyExpressionTo(voices.voice(i), e); });
+  voices.noteExpression(e);
 }
 
 /**
@@ -3407,13 +3558,33 @@ inline void applyParamMod(VoiceManagerType& voices, const ParamModBuffer::Entry&
  * `samplePosition`: what a wrapper tells a host that wants to know (CLAP's
  * NOTE_END). renderVoices() does this itself; a DSP that renders its voices
  * by hand calls it once per block with `*ctx.endedNotes`, when that is not
- * null.
+ * null. What `out` has no room for waits in the manager for the next block.
  */
 template <typename VoiceManagerType>
 inline void reportEndedNotes(VoiceManagerType& voices, NoteIdBuffer& out, int samplePosition) {
-  voices.drainEndedNotes([&](const typename VoiceManagerType::EndedNote& e) {
-    out.add(samplePosition, e.note, e.channel, e.noteId);
-  });
+  voices.drainEndedNotes(
+      [&](const typename VoiceManagerType::EndedNote& e) {
+        out.add(samplePosition, e.note, e.channel, e.noteId);
+      },
+      NoteIdBuffer::kMaxEntries - out.getNumEntries());
+}
+
+/**
+ * A host's choke of one note. `event` is taken, and true returned, if it is a
+ * note-off that `chokes` (ProcessContext::chokes, null where the format has
+ * none) says is one: VoiceManager::choke(), and the note is silent now.
+ * renderVoices() does this itself; a DSP that hands its MIDI to the manager
+ * by hand calls it for each event ahead of its own note-off.
+ */
+template <typename VoiceManagerType>
+inline bool applyChoke(VoiceManagerType& voices, const MidiBuffer::Entry& event, NoteIdBuffer* chokes) {
+  const MidiMessage& m = event.getMessage();
+  int32_t noteId = -1;
+  if (!chokes || !m.isNoteOff() ||
+      !chokes->takeAt(event.samplePosition, m.getNoteNumber(), m.getChannel() - 1, &noteId))
+    return false;
+  voices.choke(m.getNoteNumber(), m.getChannel() - 1, noteId);
+  return true;
 }
 
 /**
@@ -3431,7 +3602,8 @@ inline void reportEndedNotes(VoiceManagerType& voices, NoteIdBuffer& out, int sa
  * The host's ids for the block's notes go to the voice manager with their
  * notes (ctx.noteIds), and the notes that end are reported (ctx.endedNotes):
  * a note a steal cut short at the frame of the steal, one whose release ran
- * out at the end of the stretch it ran out in.
+ * out at the end of the stretch it ran out in. A choke of one note
+ * (ctx.chokes) silences it at its frame.
  */
 template <typename VoiceManagerType>
 inline void renderVoices(VoiceManagerType& voices, ProcessContext& ctx) {
@@ -3459,7 +3631,11 @@ inline void renderVoices(VoiceManagerType& voices, ProcessContext& ctx) {
       // modulation and its end can all be addressed by that name.
       const int32_t id =
           ctx.noteIds && m.isNoteOn() ? ctx.noteIds->take(m.getNoteNumber(), m.getChannel() - 1) : -1;
-      applyMidi(voices, m, id);
+      // The end of a note earlier in the block, not yet with the host, would
+      // end the one that starts here on its key, with no id or the same one.
+      if (ctx.endedNotes && m.isNoteOn())
+        ctx.endedNotes->dropReplaced(m.getNoteNumber(), m.getChannel() - 1, id);
+      if (!applyChoke(voices, *event, ctx.chokes)) applyMidi(voices, m, id);
       ++event;
     }
     while (expr != exprEnd && (size_t) expr->samplePosition <= i) {

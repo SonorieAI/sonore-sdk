@@ -82,7 +82,7 @@ manager finds them at compile time:
 | `void setTuning(float semitones)` | this note's own bend (MPE) |
 | `void setPressure(float)`, `void setBrightness(float)` | this note's pressure and timbre, 0 to 1 |
 | `void setModWheel(float)` | CC 1, 0 to 1 |
-| `void kill()` | silence now: All Sound Off (CC 120) stops the voice outright |
+| `void kill()` | silence now: All Sound Off (CC 120) and a host's choke stop the voice outright |
 | `void setParamMod(int param, float amount)`, `void setParamModWide(int param, float amount)` | a host's offset to a parameter for this note alone, and for every note (below) |
 
 `sonore::renderVoices(voices, ctx)` is a whole instrument block. It applies every
@@ -119,6 +119,8 @@ with no new attack. Either way the manager remembers the keys held:
 
 - lifting the note that sounds returns to a key still down, which is what a
   trill needs;
+- each key's own bend, pressure and brightness are kept with it, and the line
+  plays with them when it comes back to that key;
 - `setNotePriority()` picks which held key sounds: the last pressed (the
   default), the lowest (a bass line) or the highest (a lead).
 
@@ -215,6 +217,14 @@ the CLAP wrapper sends it to the host as NOTE_END. A DSP that renders its
 voices by hand calls `sonore::reportEndedNotes(voices, *ctx.endedNotes, frame)`
 once per block, when `ctx.endedNotes` is not null.
 
+A CLAP host can also choke one note: a pad in a drum rack that cuts another,
+a closed hi-hat over the open one. That is not a release, and a sustain pedal
+does not hold it. MIDI has no message for it, so the note comes as a note-off
+in `ctx.midi` and `ctx.chokes` says that it is a choke; `renderVoices()` then
+stops the voice through its `kill()`, faded over 2 ms. A DSP that takes its
+MIDI by hand calls `sonore::applyChoke(voices, event, ctx.chokes)` for each
+event ahead of its own note-off, as the example sampler does.
+
 A DSP with a Voices control also declares `int voiceCount() const` beside
 `voiceCapacity()`, and a CLAP host is told when it moves. The example synth
 (`sdk/examples/synth/plugin.cpp`) does all of this: its Cutoff and Resonance
@@ -239,7 +249,8 @@ for you.
 Call `voices.setMpe(true)`: the wrapper has already folded the pitch wheel and
 channel pressure into each note's expression, and the voice manager then
 leaves the raw messages alone rather than bend every note twice. A keyboard
-that is not MPE still has a wheel, and it bends at two semitones, or at what the
+that is not MPE still has a wheel, which bends the notes a pedal holds along
+with the keys that are down. It bends at two semitones, or at what the
 DSP's `float pitchBendRange(const float* params) const` returns (a "Bend Range"
 control). The wrapper asks before every block, with the values that block will
 be handed. A range the keyboard announces itself (RPN 0) takes over for its
@@ -291,6 +302,7 @@ struct Voice {
   }
   void setTuning(float semitones) { bend = semitones; } // this finger's bend
   void setPressure(float p) { pressure = p; }            // and its pressure, 0..1
+  void kill() { env.reset(); }                           // silent now, no release
 };
 
 using Voices = sonore::VoiceManager<Voice, 8>;
@@ -300,7 +312,13 @@ struct SonoreDsp {
   sonore::Smooth levelSm;
 
   void prepare(const sonore::ProcessSpec& spec) {
-    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).setSampleRate((float) spec.sampleRate);
+    // Nothing from before is still sounding: a host that prepares again, or
+    // resets, sends no note-off for what was held.
+    for (int i = 0; i < voices.kNumVoices; ++i) {
+      voices.voice(i).kill();
+      voices.voice(i).setSampleRate((float) spec.sampleRate);
+    }
+    voices.allNotesOff();
     voices.setSampleRate(spec.sampleRate); // times the 2 ms steal fade
     voices.setMpe(true);                   // bend and pressure arrive per note
     levelSm.setup((float) spec.sampleRate, 15.0f);

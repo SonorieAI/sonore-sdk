@@ -438,6 +438,11 @@ struct SonoreDsp {
     for (size_t i = 0; i < n; ++i) {
       while (event != end && (size_t) event->samplePosition <= i) {
         const sonore::MidiMessage& m = event->getMessage();
+        // A pad choked by another: silent now, not a key coming up.
+        if (sonore::applyChoke(voices, *event, ctx.chokes)) {
+          ++event;
+          continue;
+        }
         // The pedals first: a damper held while the hands lift is the
         // difference between a playable instrument and one that stops dead.
         if (sonore::applyPedals(voices, m)) {

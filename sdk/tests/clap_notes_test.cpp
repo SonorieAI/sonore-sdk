@@ -24,9 +24,16 @@
 //
 // And a block longer than activate() allowed, which went to the DSP whole:
 // past the end of everything the DSP had sized to the promised maximum.
+//
+// The last part has the probe play its notes through renderVoices(), for what
+// passes between a host and an instrument's voices: a choke of one note, the
+// host's modulation, and the end of every note.
 #define SONORE_NUM_PARAMS 1
 
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <initializer_list>
 #include <vector>
 
 #include <sonore/dsp.h>
@@ -54,11 +61,66 @@ static int g_prepares = 0, g_resets = 0;
 /** Channels of a key nobody declared that the DSP could see. */
 static size_t g_undeclaredKey = 0;
 
+/** What the DSP does past recording: play its voices, send SysEx out. */
+static bool g_playVoices = false, g_sendSysex = false;
+static int g_release = 0; // of a voice, in samples; 0 stops at the note-off
+static int g_modsHanded = 0; // ProcessContext::paramMods, this block
+
+/** A steady quarter, more with modulation. */
+struct ProbeVoice {
+  bool active = false;
+  int left = -1;
+  sonore::NoteModulation<1> mods;
+  void noteOn(int, float) {
+    active = true;
+    left = -1;
+    mods.noteStarted();
+  }
+  void noteOff() {
+    if (g_release == 0) active = false;
+    else left = g_release;
+  }
+  void kill() { active = false; }
+  bool isActive() const { return active; }
+  float render() {
+    if (left > 0 && --left == 0) active = false;
+    return 0.25f + mods.offset(0);
+  }
+  void setParamMod(int param, float amount) { mods.setOwn(param, amount); }
+  void setParamModWide(int param, float amount) { mods.setWide(param, amount); }
+};
+using ProbeVoices = sonore::VoiceManager<ProbeVoice, 8>;
+static ProbeVoices::Mode g_mode = ProbeVoices::Mode::Poly;
+
 struct SonoreDsp {
-  void prepare(const sonore::ProcessSpec&) { ++g_prepares; }
-  void reset() { ++g_resets; }
+  ProbeVoices voices;
+  void silence() {
+    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).kill();
+    voices.allNotesOff();
+  }
+  void prepare(const sonore::ProcessSpec&) {
+    ++g_prepares;
+    silence();
+  }
+  void reset() {
+    ++g_resets;
+    silence();
+  }
   void setTransport(const sonore::TransportInfo& t) { g_transport = t; }
   void process(sonore::ProcessContext& ctx, const float*) {
+    if (g_playVoices) {
+      g_modsHanded = ctx.paramMods ? ctx.paramMods->getNumEvents() : 0;
+      voices.setMode(g_mode);
+      sonore::renderVoices(voices, ctx);
+      return;
+    }
+    if (g_sendSysex) {
+      // The host's own passed on, and then one of the plugin's ahead of it.
+      const uint8_t own[4] = {0xF0, 0x7D, 1, 0xF7};
+      sonore::forwardSysex(ctx.midi, ctx.midiOut);
+      ctx.midiOut.addSysex(own, sizeof(own), 3);
+      ctx.midiOut.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), 20);
+    }
     g_undeclaredKey += ctx.sidechain.getNumChannels();
     sonore::AudioBlock<float>& io = ctx.main;
     const sonore::MidiBuffer& midi = ctx.midi;
@@ -79,8 +141,9 @@ struct SonoreDsp {
 
 #include <sonore/plugin.h>
 
-static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {{"x", "X", "", 0.0f, 1.0f, 0.0f, 0}};
+static sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {{"x", "X", "", 0.0f, 1.0f, 0.0f, 0}};
 static sonore::PluginDescriptor makeDesc() {
+  kParamTable[0].modulatable = kParamTable[0].modulatablePerNote = true;
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.clapnotes";
   d.name = "Sonore CLAP Notes Probe";
@@ -91,6 +154,7 @@ static sonore::PluginDescriptor makeDesc() {
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
   d.supportsMpe = true; // so note expressions reach the DSP
+  d.producesMidi = true; // and its SysEx the host
   return d;
 }
 static const sonore::PluginDescriptor kDesc = makeDesc();
@@ -167,6 +231,291 @@ bool has(int status, int data1) {
   for (const Received& r : g_received)
     if (r.status == status && r.data1 == data1) return true;
   return false;
+}
+
+// ── A host and the voices ───────────────────────────────────────────────────
+union AnyEvent {
+  clap_event_header_t header;
+  clap_event_note_t note;
+  clap_event_midi_t midi;
+  clap_event_param_mod_t mod;
+  clap_event_midi_sysex_t sysex;
+};
+AnyEvent any(const clap_event_note_t& n) {
+  AnyEvent e;
+  std::memset(&e, 0, sizeof(e));
+  e.note = n;
+  return e;
+}
+AnyEvent damper(uint32_t time, int value) {
+  AnyEvent e;
+  std::memset(&e, 0, sizeof(e));
+  e.midi.header = {sizeof(clap_event_midi_t), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, 0};
+  e.midi.data[0] = 0xB0;
+  e.midi.data[1] = 64;
+  e.midi.data[2] = (uint8_t) value;
+  return e;
+}
+/** The plugin-wide modulation of the one parameter. */
+AnyEvent modulation(double amount) {
+  AnyEvent e;
+  std::memset(&e, 0, sizeof(e));
+  e.mod.header = {sizeof(clap_event_param_mod_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_MOD, 0};
+  e.mod.note_id = -1;
+  e.mod.port_index = e.mod.channel = e.mod.key = -1;
+  e.mod.amount = amount;
+  return e;
+}
+AnyEvent on(uint32_t time, int32_t id, int16_t key) { return any(note(CLAP_EVENT_NOTE_ON, time, id, 0, key)); }
+AnyEvent off(uint32_t time, int32_t id, int16_t key) { return any(note(CLAP_EVENT_NOTE_OFF, time, id, 0, key)); }
+AnyEvent choke(uint32_t time, int32_t id, int16_t key) { return any(note(CLAP_EVENT_NOTE_CHOKE, time, id, 0, key)); }
+
+/** What the plugin sent back: its NOTE_ENDs, and when it sent each event. */
+struct Sent {
+  std::vector<int> endedKeys;
+  std::vector<uint32_t> times;
+  int ends(int key) const {
+    int n = 0;
+    for (const int k : endedKeys) n += k == key ? 1 : 0;
+    return n;
+  }
+};
+
+/** Run a 64-frame block of these events, or flush them, and say what level it
+ *  ended on. */
+float give(const clap_plugin_t* plugin, std::vector<AnyEvent> events, Sent* sent = nullptr, bool flush = false) {
+  struct List {
+    static uint32_t size(const clap_input_events_t* l) {
+      return (uint32_t) static_cast<std::vector<AnyEvent>*>(l->ctx)->size();
+    }
+    static const clap_event_header_t* get(const clap_input_events_t* l, uint32_t i) {
+      return &(*static_cast<std::vector<AnyEvent>*>(l->ctx))[i].header;
+    }
+    static bool push(const clap_output_events_t* l, const clap_event_header_t* h) {
+      Sent* s = static_cast<Sent*>(l->ctx);
+      if (!s) return true;
+      s->times.push_back(h->time);
+      if (h->type == CLAP_EVENT_NOTE_END) s->endedKeys.push_back(reinterpret_cast<const clap_event_note_t*>(h)->key);
+      return true;
+    }
+  };
+  const clap_input_events_t in = {&events, List::size, List::get};
+  const clap_output_events_t out = {sent, List::push};
+  if (flush) {
+    static_cast<const clap_plugin_params_t*>(plugin->get_extension(plugin, CLAP_EXT_PARAMS))->flush(plugin, &in, &out);
+    return 0.0f;
+  }
+  float* channels[2] = {g_left, g_right};
+  clap_audio_buffer_t outBuf{};
+  outBuf.data32 = channels;
+  outBuf.channel_count = 2;
+  clap_process_t p{};
+  p.frames_count = 64;
+  p.steady_time = -1;
+  p.audio_outputs = &outBuf;
+  p.audio_outputs_count = 1;
+  p.in_events = &in;
+  p.out_events = &out;
+  plugin->process(plugin, &p);
+  return g_left[63];
+}
+/** `blocks` more with nothing in them. */
+float wait(const clap_plugin_t* plugin, int blocks, Sent* sent = nullptr) {
+  float level = 0.0f;
+  for (int i = 0; i < blocks; ++i) level = give(plugin, {}, sent);
+  return level;
+}
+
+void testVoicesAndHost(const clap_plugin_factory_t* factory) {
+  char line[200];
+  auto make = [&](int release, ProbeVoices::Mode mode = ProbeVoices::Mode::Poly) {
+    g_release = release;
+    g_mode = mode;
+    const clap_plugin_t* p =
+        factory->create_plugin(factory, &kHost, factory->get_plugin_descriptor(factory, 0)->id);
+    p->init(p);
+    p->activate(p, 48000.0, 1, 64);
+    p->start_processing(p);
+    return p;
+  };
+  auto drop = [](const clap_plugin_t* p) {
+    p->stop_processing(p);
+    p->deactivate(p);
+    p->destroy(p);
+  };
+  g_playVoices = true;
+
+  // A choke of one note was a note-off: an open hi-hat rang on through its
+  // release, or for as long as the pedal was down.
+  {
+    const clap_plugin_t* p = make(48000);
+    give(p, {on(0, 1, 46), on(0, 2, 36)});
+    give(p, {choke(0, 1, 46)});
+    const float held = wait(p, 3);
+    give(p, {off(0, 2, 36)}); // into its release...
+    const float tail = wait(p, 3);
+    give(p, {choke(0, 2, 36)});
+    const float cut = wait(p, 3);
+    std::snprintf(line, sizeof(line),
+                  "a choke of one note cuts it, and only it, held or in its release (%.2f, %.2f, %.2f)", held, tail, cut);
+    check(held == 0.25f && tail == 0.25f && cut == 0.0f, line);
+
+    give(p, {damper(0, 127), on(0, 3, 46)});
+    give(p, {off(0, 3, 46)});
+    const float pedalled = wait(p, 3);
+    give(p, {choke(0, 3, 46), on(0, 4, 46)}); // and the pad that did it, at once
+    const float struck = wait(p, 3);
+    give(p, {off(0, 4, 46)});
+    give(p, {choke(0, 4, 46)});
+    const float after = wait(p, 3);
+    std::snprintf(line, sizeof(line),
+                  "...whatever the pedal holds, and not a note started on the key at that frame (%.2f, %.2f, %.2f)",
+                  pedalled, struck, after);
+    check(pedalled == 0.25f && struck == 0.25f && after == 0.0f, line);
+    drop(p);
+  }
+  {
+    const clap_plugin_t* p = make(48000, ProbeVoices::Mode::Mono);
+    Sent sent;
+    give(p, {on(0, 1, 60)});
+    give(p, {on(0, 2, 64)});
+    give(p, {choke(0, 2, 64)}, &sent);
+    const float back = wait(p, 3, &sent);
+    const int first = sent.ends(64);
+    give(p, {choke(0, 1, 60)}, &sent);
+    const float cut = wait(p, 3, &sent);
+    std::snprintf(line, sizeof(line), "...and in mono the line goes back to the key still down (%.2f), then stops (%.2f)",
+                  back, cut);
+    check(back == 0.25f && first == 1 && sent.ends(60) == 1 && cut == 0.0f, line);
+    drop(p);
+  }
+
+  // A modulator taken off while no block runs. Its 0 was thrown away with
+  // what waited for a block, and every later note kept the old offset.
+  {
+    const clap_plugin_t* p = make(0);
+    // One never modulated is not queued: the zeros of a big table would leave
+    // the block no room for what the host sends in it.
+    give(p, {on(0, 9, 60)});
+    check(g_modsHanded == 0, "a parameter no host has modulated is not queued for the voices");
+    give(p, {off(0, 9, 60)});
+    give(p, {modulation(0.5), on(0, 1, 60)});
+    const float with = wait(p, 1);
+    p->stop_processing(p);
+    p->deactivate(p);
+    give(p, {modulation(0.0)}, nullptr, true);
+    p->activate(p, 48000.0, 1, 64);
+    p->start_processing(p);
+    const float activated = give(p, {on(0, 2, 60)});
+    give(p, {modulation(0.5)});
+    give(p, {modulation(0.0)}, nullptr, true);
+    p->reset(p);
+    const float reset = give(p, {on(0, 3, 60)});
+    std::snprintf(line, sizeof(line),
+                  "modulation set back to 0 before an activate or a reset is gone after it (%.2f, then %.2f and %.2f)",
+                  with, activated, reset);
+    check(with == 0.75f && activated == 0.25f && reset == 0.25f, line);
+    drop(p);
+  }
+
+  // Every note that starts ends, and the host is told: also when the voice
+  // falls silent and is given the next note at the same frame.
+  {
+    const clap_plugin_t* p = make(0);
+    Sent sent;
+    give(p, {on(0, 1, 60)}, &sent);
+    for (int i = 2; i <= 6; ++i) give(p, {off(0, i - 1, (int16_t) (58 + i)), on(0, i, (int16_t) (59 + i))}, &sent);
+    give(p, {any(note(CLAP_EVENT_NOTE_CHOKE, 0, -1, -1, -1)), on(0, 7, 72)}, &sent);
+    int once = 0;
+    for (int key = 60; key < 66; ++key) once += sent.ends(key) == 1 ? 1 : 0;
+    std::snprintf(line, sizeof(line), "NOTE_END is sent for each of six notes played back to back (%d)", once);
+    check(once == 6 && sent.endedKeys.size() == 6, line);
+    drop(p);
+  }
+
+  // A host that names no notes knows them by their key, so the end of an old
+  // one must not be sent once its key is struck again. The second half is the
+  // sequence clap/events.h gives.
+  {
+    const clap_plugin_t* p = make(100);
+    Sent sent;
+    give(p, {on(0, -1, 64)}, &sent);
+    give(p, {off(0, -1, 64), on(10, -1, 64)}, &sent);
+    const float level = wait(p, 4, &sent);
+    const int early = sent.ends(64);
+    give(p, {off(0, -1, 64)}, &sent);
+    wait(p, 4, &sent);
+    std::snprintf(line, sizeof(line), "an unnamed note struck again over its release is not ended while it plays (%d), and once after (%d)",
+                  early, sent.ends(64));
+    check(level == 0.25f && early == 0 && sent.ends(64) == 1, line);
+    drop(p);
+
+    p = make(5);
+    Sent block;
+    give(p, {on(0, -1, 16), on(0, -1, 64), off(10, -1, 16), off(10, -1, 64), on(40, -1, 64)}, &block);
+    std::snprintf(line, sizeof(line), "...nor when all of it is in one block: NOTE_END for key 16 (%d) and not 64 (%d)",
+                  block.ends(16), block.ends(64));
+    check(block.ends(16) == 1 && block.ends(64) == 0, line);
+    drop(p);
+
+    // The same for an id used again once its note was let go: at the frame of
+    // the note-off, within a block, and after a reset.
+    for (const ProbeVoices::Mode mode : {ProbeVoices::Mode::Poly, ProbeVoices::Mode::Mono}) {
+      for (const int release : {0, 100}) {
+        p = make(release, mode);
+        Sent named;
+        give(p, {on(0, 7, 60)}, &named);
+        give(p, {off(0, 7, 60), on(0, 7, 60)}, &named);
+        give(p, {off(10, 7, 60), on(30, 7, 60)}, &named);
+        wait(p, 3, &named);
+        p->reset(p);
+        give(p, {on(0, 7, 60)}, &named);
+        const float again = wait(p, 3, &named);
+        const int during = named.ends(60);
+        give(p, {any(note(CLAP_EVENT_NOTE_OFF, 0, 7, -1, -1))}, &named);
+        wait(p, 3, &named);
+        std::snprintf(line, sizeof(line),
+                      "...nor one whose id the host uses again, mode %d, release %d (%d), and once after (%d)", (int) mode,
+                      release, during, named.ends(60));
+        check(again == 0.25f && during == 0 && named.ends(60) == 1, line);
+        drop(p);
+      }
+    }
+  }
+  g_playVoices = false;
+
+  // A pad under a long run of short notes, for a DSP that reports no ends:
+  // the slot its id was kept in went to a later note, and the note-off that
+  // names it by the id alone was dropped.
+  {
+    const clap_plugin_t* p = make(0);
+    give(p, {on(0, 1000, 36)});
+    for (int i = 0; i < 100; ++i) {
+      give(p, {on(0, i, 72)});
+      give(p, {any(note(CLAP_EVENT_NOTE_OFF, 0, i, -1, -1))});
+    }
+    g_received.clear();
+    give(p, {any(note(CLAP_EVENT_NOTE_OFF, 0, 1000, -1, -1))});
+    check(has(0x80, 36), "a pad held under a hundred short notes is still ended by its id alone");
+    drop(p);
+  }
+
+  // SysEx passed on and SysEx added after it, earlier in the block.
+  {
+    const clap_plugin_t* p = make(0);
+    static const uint8_t dump[4] = {0xF0, 0x7D, 2, 0xF7};
+    AnyEvent e;
+    std::memset(&e, 0, sizeof(e));
+    e.sysex.header = {sizeof(clap_event_midi_sysex_t), 40, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI_SYSEX, 0};
+    e.sysex.buffer = dump;
+    e.sysex.size = sizeof(dump);
+    Sent sent;
+    g_sendSysex = true;
+    give(p, {e}, &sent);
+    g_sendSysex = false;
+    check(sent.times == std::vector<uint32_t>{3, 20, 40}, "a DSP's SysEx reaches the host in time order, whatever order it was added in");
+    drop(p);
+  }
 }
 } // namespace
 
@@ -475,6 +824,7 @@ int main() {
   plugin->stop_processing(plugin);
   plugin->deactivate(plugin);
   plugin->destroy(plugin);
+  testVoicesAndHost(factory);
   clap_entry.deinit();
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE CLAP NOTES PASSED\n");
