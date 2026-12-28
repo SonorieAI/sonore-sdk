@@ -352,6 +352,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/embed_ui.cmake")
   set_tests_properties(embed_ui PROPERTIES TIMEOUT 300)
+  # Two forms of process() of which only one would be called do not build.
+  add_test(NAME process_forms
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/process_forms"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/process_forms.cmake")
+  set_tests_properties(process_forms PROPERTIES TIMEOUT 600)
   # The widgets with RTTI off, which a dynamic_cast once made throw.
   add_executable(no_rtti_test tests/no_rtti_test.cpp)
   target_link_libraries(no_rtti_test PRIVATE sonore_sdk)

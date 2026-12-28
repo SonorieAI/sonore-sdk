@@ -8,6 +8,10 @@
 // SONORE_MAX_FRAMES, 2 channels, params in a flat array, MIDI through a
 // [frameOffset, status, data1, data2] × 64 inlet.
 //
+// A module linked with --no-entry runs its C++ constructors -- the DSP's own
+// among them -- in an exported _initialize(), not when it is instantiated. The
+// host calls that once, if it is there, before sonore_init().
+//
 // Keeping the export names (`sonore_*`) identical to the previous ABI is
 // deliberate: cached wasm, stored revision sources and the compiler service
 // contract all key off them, and there is no user-visible gain in renaming.
@@ -86,10 +90,10 @@ static sonore::MidiBuffer sonore_midi_events;
 // detection exists to avoid.
 //
 //   effect:      process(AudioBlock&, const float*)
-//   instrument:  process(AudioBlock&, const float*, MidiBuffer&)
+//   notes:       process(AudioBlock&, const float*, MidiBuffer&)
 //   rich:        process(ProcessContext&, const float*)   -- aux/sidechain/MPE
 /** The preview's copy of clapwrap::TakesMidi: true when SonoreDsp declares
- *  the instrument signature, `process(AudioBlock<float>&, const float*,
+ *  the MIDI-taking signature, `process(AudioBlock<float>&, const float*,
  *  MidiBuffer&)`. A copy rather than the wrapper's own because this glue is
  *  built without clap_wrapper.h; the two must detect the same shapes. */
 template <typename T, typename = void>
@@ -178,6 +182,39 @@ template <typename T>
 struct SonoreTakesContext<T, std::void_t<decltype(std::declval<T&>().process(
                                  std::declval<sonore::ProcessContext&>(),
                                  static_cast<const float*>(nullptr)))>> : std::true_type {};
+
+/** The preview's copy of clapwrap::TakesDouble, for the check below: nothing
+ *  here runs in 64 bits. */
+template <typename T, typename = void>
+struct SonoreTakesDouble : std::false_type {};
+/** The match for SonoreTakesDouble: T declares the double-block process(). */
+template <typename T>
+struct SonoreTakesDouble<T, std::void_t<decltype(std::declval<T&>().process(
+                                std::declval<sonore::AudioBlock<double>&>(),
+                                static_cast<const float*>(nullptr)))>> : std::true_type {};
+/** The preview's copy of clapwrap::TakesDoubleCtx, for the same check. */
+template <typename T, typename = void>
+struct SonoreTakesDoubleCtx : std::false_type {};
+/** The match for SonoreTakesDoubleCtx: T declares the double-context process(). */
+template <typename T>
+struct SonoreTakesDoubleCtx<T, std::void_t<decltype(std::declval<T&>().process(
+                                   std::declval<sonore::ProcessContextT<double>&>(),
+                                   static_cast<const float*>(nullptr)))>> : std::true_type {};
+
+// What the plugin will refuse, the preview refuses (clap_wrapper.h): two forms
+// of process() of which only one would be called.
+static_assert(!SonoreTakesMidi<SonoreDsp>::value || !SonoreTakesSidechain<SonoreDsp>::value ||
+                  SonoreTakesContext<SonoreDsp>::value,
+              "SonoreDsp declares process() with a MidiBuffer& and process() with a sidechain, and "
+              "only one of them would be called. For both inputs at once declare `void "
+              "process(sonore::ProcessContext&, const float* params)`: it is handed the two");
+static_assert(!SonoreTakesDouble<SonoreDsp>::value || SonoreTakesDoubleCtx<SonoreDsp>::value ||
+                  !(SonoreTakesMidi<SonoreDsp>::value || SonoreTakesSidechain<SonoreDsp>::value ||
+                    SonoreTakesContext<SonoreDsp>::value),
+              "SonoreDsp::process(AudioBlock<double>&, const float*) is handed no MIDI, no sidechain "
+              "and no aux outputs, which the float form reads, so a 64-bit host would run the plugin "
+              "without them. Declare `void process(sonore::ProcessContextT<double>&, const float* "
+              "params)` instead");
 
 // MIDI the DSP emits (context path); the preview has no MIDI-out sink, so it is
 // cleared each block and discarded. Kept in static storage so the reference the

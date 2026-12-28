@@ -68,7 +68,7 @@ const NOT_A_CAPABILITY = new Set([
   "WantsTransport", "WantsHostInfo", "WantsTrackInfo", "WantsFile", "HasVoiceCapacity",
   "HasActiveVoices", "HasStateBag", "HasLatency", "HasTail", "HasPrepare", "HasReset",
   "HasGainReduction", "HasReadout", "HasPitchBendRange", "HasOldPitchBendRange", "HasVoiceCount",
-  "SonoreTakesMidi", "SonoreTakesContext", "SonoreTakesSidechain",
+  "SonoreTakesMidi", "SonoreTakesContext", "SonoreTakesSidechain", "SonoreTakesDouble", "SonoreTakesDoubleCtx",
   "SonoreWantsTransport", "SonoreHasLatency", "SonoreHasGainReduction", "SonoreHasReadout",
 
   // ── Conditional storage ──

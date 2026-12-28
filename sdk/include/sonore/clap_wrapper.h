@@ -125,13 +125,14 @@ constexpr uint32_t kMaxAudioChannels = 8;
 constexpr uint32_t kMaxAuxOutputs = 32;
 
 // ── Does this DSP consume MIDI? ──────────────────────────────────────────────
-// Same compile-time detection the wasm ABI uses: a 3-arg process() means an
-// instrument. The dispatch lives in a template so `if constexpr` genuinely
+// Same compile-time detection the wasm ABI uses: a 3-arg process() reads the
+// notes. The dispatch lives in a template so `if constexpr` genuinely
 // discards the untaken branch: in a plain function both branches would still
 // have to type-check, which is exactly the mismatch this exists to avoid.
-/** Whether T is an instrument: true when it declares the three-argument
+/** Whether T reads MIDI: true when it declares the three-argument
  *  `process(AudioBlock<float>&, const float* params, MidiBuffer&)`. Every
- *  wrapper then gives it a MIDI input and hands it the block's events. */
+ *  wrapper then gives it a MIDI input and hands it the block's events. That
+ *  does not make it an instrument: the descriptor's isInstrument does. */
 template <typename T, typename = void>
 struct TakesMidi : std::false_type {};
 /** The match for TakesMidi: T declares the MIDI-taking process(). */
@@ -3808,6 +3809,20 @@ static_assert(HasVoiceCapacity<SonoreDsp>::value || !hookdetail::AnyVoiceCapacit
               "SonoreDsp::voiceCapacity() must be const, or no wrapper sees it");
 static_assert(HasVoiceCount<SonoreDsp>::value || !hookdetail::AnyVoiceCount<SonoreDsp>::value,
               "SonoreDsp::voiceCount() must be const, or no wrapper sees it");
+// The forms of process() are alternatives: one is called for a block, and what
+// another would have been handed is not. wasm_abi.h refuses the same two.
+static_assert(!TakesMidi<SonoreDsp>::value || !TakesSidechain<SonoreDsp>::value ||
+                  TakesContext<SonoreDsp>::value,
+              "SonoreDsp declares process() with a MidiBuffer& and process() with a sidechain, and "
+              "only one of them would be called. For both inputs at once declare `void "
+              "process(sonore::ProcessContext&, const float* params)`: it is handed the two");
+static_assert(!TakesDouble<SonoreDsp>::value || TakesDoubleCtx<SonoreDsp>::value ||
+                  !(TakesMidi<SonoreDsp>::value || TakesSidechain<SonoreDsp>::value ||
+                    TakesContext<SonoreDsp>::value),
+              "SonoreDsp::process(AudioBlock<double>&, const float*) is handed no MIDI, no sidechain "
+              "and no aux outputs, which the float form reads, so a 64-bit host would run the plugin "
+              "without them. Declare `void process(sonore::ProcessContextT<double>&, const float* "
+              "params)` instead");
 
 template <typename T>
 inline uint32_t dspTail(const T& dsp) {

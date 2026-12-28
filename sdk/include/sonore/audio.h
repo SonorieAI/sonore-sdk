@@ -1912,7 +1912,11 @@ struct ProcessContextT {
    *  is then never called. */
   AudioBlock<SampleType>& sidechain;
   /** The MIDI the host sent for this block: its events in frame order, and
-   *  its SysEx -- what the simple instrument signature is handed. */
+   *  its SysEx -- what the three-argument signature is handed. Always empty
+   *  for a plugin that never asked for a MIDI input: beside this form, that is
+   *  isInstrument or producesMidi in the descriptor, or a
+   *  `process(AudioBlock<float>&, const float*, MidiBuffer&)`, which is then
+   *  never called. */
   MidiBuffer& midi;
   /** MIDI the plugin EMITS this block, empty on entry. Add events with
    *  frame offsets exactly as they arrive on the input side; the wrapper

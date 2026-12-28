@@ -364,8 +364,25 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | `int voiceCapacity() const` | a CLAP host learns the polyphony (voice-info), for voice stacking and MPE allocation |
 | `std::string noteName(int key) const` | the host's piano roll names the keys ("Kick", "Snare"); empty for a key without a name. CLAP, and VST3 for a plugin with factory presets |
 | `process(AudioBlock<float>& io, AudioBlock<float>& sidechain, const float* p)` | a second, key input bus |
-| `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, aux outputs, MPE expression, offline flag |
+| `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, the sidechain, aux outputs, MPE expression, offline flag. Each is asked for as well (below) |
 | `process(AudioBlock<double>& io, const float* p)` | 64-bit processing where the host offers it; the toolkit's processors have double forms (`BiquadT<double>`, `DelayLine<N, double>`, `Oversampler<2, 33, double>`, ...) for a DSP written as a template |
+
+The forms of `process()` are alternatives, not additions: a block is handed to
+one of them. For more than one of MIDI, a sidechain and aux outputs, declare the
+`ProcessContext` form. It says which inputs and outputs it wants:
+
+- **MIDI in**: `isInstrument` or `producesMidi` in the descriptor. An effect that
+  only reads MIDI declares the three-argument MIDI form beside it instead, which
+  is then never called; without any of the three, `ctx.midi` is always empty.
+- **A sidechain**: the two-block form beside it, never called either.
+- **MIDI out, aux outputs, per-note expression**: `producesMidi`, `auxOutputs`
+  and `supportsMpe` in the descriptor.
+
+`process(AudioBlock<double>&, const float*)` carries none of these. A DSP that
+takes any of them runs in 64 bits through
+`process(sonore::ProcessContextT<double>& ctx, const float* p)`. The plain 64-bit
+form in such a DSP is a compile error that says so, and so are a MIDI form and a
+sidechain form with no `ProcessContext` form.
 
 **What runs where.** `process()` and `reset()` run on the audio thread:
 nothing there may allocate, lock or touch a file. `prepare()` is where
@@ -397,8 +414,11 @@ _sonore_params_ptr,_sonore_num_params,_sonore_max_frames,_sonore_channels,\
 _sonore_midi_ptr,_sonore_midi_count,_sonore_wants_midi,_sonore_latency
 ```
 
-The module is driven from an AudioWorklet: `sonore_init(sampleRate)` once,
-then per call write up to `sonore_max_frames()` (128) frames of planar float
+The module is driven from an AudioWorklet. Built with these flags it runs its
+C++ constructors in an export of its own, which nothing calls for you: after
+instantiating it, call `_initialize()` once if it is there, before anything
+else, or a table a constructor fills in stays zero. Then `sonore_init(sampleRate)`
+once, and per call write up to `sonore_max_frames()` (128) frames of planar float
 input at `sonore_in_ptr()` (channel stride 128, two channels), the parameter
 values at `sonore_params_ptr()`, any MIDI as `[frame, status, data1, data2]`
 quads at `sonore_midi_ptr()` with `sonore_midi_count(n)`, call
@@ -463,6 +483,11 @@ the DAW:
 #define SONORE_UI_HTML R"HTML(<!doctype html>...)HTML"
 #include <sonore/formats.h>
 ```
+
+Visual Studio takes no string literal over about 16 KB (error C2026). A longer
+page goes in a folder, `UI_DIR ui UI_ENTRY index.html` in the CMake call, or into
+several adjacent `R"HTML(...)HTML"` strings
+([The web editor](docs/guides/web-editor.md)).
 
 `PluginDescriptor::editor` overrides the choice (`EditorKind::Native` for a
 page you want to skip, `EditorKind::Web` for a webview without a page, which

@@ -78,7 +78,7 @@ legacy `initialize` protocol, and every tool only reads the checkout.
 | `sonore_header` | What one header is for, its public types, and the include line. |
 | `sonore_headers` | Every header with a one-line purpose. |
 | `sonore_example` | A complete working plugin, one file per call, then the local headers it includes by name: effect, instrument, sidechain, aux outputs, MIDI output, sampler, flexible channels, reverb, native editor, or the player app. |
-| `sonore_rules` | The shape of a plugin, which `process` signature makes an instrument, latency reporting, and what is forbidden on the audio thread. |
+| `sonore_rules` | The shape of a plugin, which `process` signature takes what, latency reporting, and what is forbidden on the audio thread. |
 
 "An empty result is a real answer" holds only if search never misses a name the
 headers have, so `npm run verify:mcp` checks it: every public type reads back

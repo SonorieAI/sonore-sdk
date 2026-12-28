@@ -26,6 +26,24 @@ a sidechain input when the DSP also declares the form that names one,
 `void process(sonore::AudioBlock<float>& io, sonore::AudioBlock<float>& sidechain, const float* p)`;
 with the `ProcessContext` form there, that one is never called.
 
+An instrument's `ProcessContext` form gets the notes. An effect's gets them when
+the plugin asks for a MIDI input; until it does, the host offers none and
+`ctx.midi` is always empty. There are two ways to ask:
+
+- `producesMidi` in the descriptor, for an effect that sends MIDI as well;
+- for one that only reads it, the three-argument form above declared beside the
+  `ProcessContext` form, which is then never called.
+
+A MIDI-taking effect written with the three-argument form alone has asked. As an
+Audio Unit, either kind needs `AU_TYPE aumf` (a music effect): a host sends no
+MIDI to an `aufx`.
+
+Only one form is called for a block, so the three-argument form and the sidechain
+form without a `ProcessContext` form do not compile. Nor does the plain 64-bit
+form, `process(sonore::AudioBlock<double>& io, const float* p)`, in a plugin that
+takes MIDI, a sidechain or aux outputs, as it is handed none of them: declare
+`process(sonore::ProcessContextT<double>& ctx, const float* p)`.
+
 Each event in a `sonore::MidiBuffer` carries its frame within the block
 (`samplePosition`). Apply it at that frame rather than at the block's start:
 that is what keeps an instrument tight.
