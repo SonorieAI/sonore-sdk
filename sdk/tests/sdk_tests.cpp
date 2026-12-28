@@ -2814,6 +2814,24 @@ static void testVoiceExpression() {
     rig.play({MidiMessage::noteOn(0, 64, 100), MidiMessage::noteOn(1, 67, 100)});
     check(rig.on(64).pressure == 1.0f && rig.on(67).pressure == 0.0f,
           "a note started under a channel's aftertouch starts with it, and one on another channel without");
+
+    // CC 121 is no aftertouch. A DAW sends it at every stop, and a voice that
+    // starts at a pressure of its own would play each later note at none.
+    struct Pressed : Voice {
+      void noteOn(int note, float velocity) {
+        Voice::noteOn(note, velocity);
+        pressure = velocity;
+      }
+    };
+    sonore::VoiceManager<Pressed, 4> own;
+    sonore::applyMidi(own, MidiMessage::controlChange(0, 121, 0));
+    own.noteOn(60, 0.5f);
+    const float untouched = own.voice(own.voiceForNote(60)).pressure;
+    sonore::applyMidi(own, MidiMessage::channelPressure(0, 127));
+    sonore::applyMidi(own, MidiMessage::controlChange(0, 121, 0));
+    own.noteOn(62, 0.5f);
+    check(untouched == 0.5f && own.voice(own.voiceForNote(62)).pressure == 0.0f,
+          "...and Reset All Controllers, before any aftertouch, leaves a new note the pressure it starts with");
   }
 
   // ── Sostenuto in every mode ───────────────────────────────────────

@@ -2736,12 +2736,13 @@ public:
    *  comes. */
   void channelPressure(float pressure, int channel = kAnyChannel) {
     if constexpr (detail::VoiceHasPressure<VoiceType>::value) {
-      // The first one says there is aftertouch at all, none so far on the
-      // other channels. Before it a new note is told of no pressure: the DSP
-      // may drive setPressure() itself.
+      // The first press says there is aftertouch at all, none so far on the
+      // other channels. Before it a new note is told of no pressure: the
+      // voice may start at one of its own, or the DSP drive setPressure()
+      // itself. A 0 is not one: a DAW's stop sends that (CC 121).
       for (int c = 0; c < 16; ++c) {
-        if (channel == kAnyChannel || channel == c) pressure_[c] = pressure;
-        else if (pressure_[c] < 0.0f) pressure_[c] = 0.0f;
+        if (pressure_[c] < 0.0f && pressure > 0.0f) pressure_[c] = 0.0f;
+        if ((channel == kAnyChannel || channel == c) && pressure_[c] >= 0.0f) pressure_[c] = pressure;
       }
       for (int i = 0; i < MaxVoices; ++i)
         if (voices_[i].isActive() && (channel == kAnyChannel || channels_[i] == channel))
