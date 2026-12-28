@@ -2746,6 +2746,54 @@ void testTextFields() {
     check(line.getText() == "ab", "and none where a space is not allowed");
   }
 
+  // A field that was never given a font: nothing is laid out to ask where the
+  // caret goes, and it is typed in all the same.
+  const auto withoutFont = [](auto& field, const char* what) {
+    const std::string text = "one two\nsix";
+    const int size = (int) text.size();
+    const auto pressed = [&](int from, int code, bool word = false) {
+      field.setText(text);
+      field.setInputSelection((size_t) from, (size_t) from);
+      KeyPress k;
+      k.keyCode = code;
+      k.ctrlDown = word;
+      field.keyPressed(k);
+    };
+    bool moves = true, deletes = true;
+    for (int i = 0; i <= size; ++i) {
+      const int on = (std::min)(i + 1, size), back = (std::max)(i - 1, 0);
+      pressed(i, KeyPress::Right);
+      moves = moves && field.caretPosition() == on;
+      pressed(i, KeyPress::Left);
+      moves = moves && field.caretPosition() == back;
+    }
+    check(moves, (std::string(what) + ": with no font the arrows go a character at a time").c_str());
+    if (!moves) return; // Delete would take a range that ends before it begins
+    for (int i = 0; i <= size; ++i) {
+      pressed(i, KeyPress::Delete);
+      std::string want = text;
+      if (i < size) want.erase((size_t) i, 1);
+      deletes = deletes && field.getText() == want;
+      pressed(i, KeyPress::Backspace);
+      want = text;
+      if (i > 0) want.erase((size_t) i - 1, 1);
+      deletes = deletes && field.getText() == want;
+    }
+#if !defined(__APPLE__) // where a word is Option's
+    pressed(6, KeyPress::Backspace, true);
+    deletes = deletes && field.getText() == "one o\nsix";
+#endif
+    check(deletes, (std::string(what) + ": and Delete and Backspace take one, or a word").c_str());
+  };
+  {
+    TextEditor single;
+    single.setBounds({0.0f, 0.0f, 200.0f, 24.0f});
+    withoutFont(single, "TextEditor");
+    TextArea several;
+    several.setBounds({0.0f, 0.0f, 200.0f, 100.0f});
+    withoutFont(several, "TextArea");
+  }
+
   std::printf("TextArea: selecting by words and paragraphs\n");
   TextArea notes;
   notes.setFont(g_font);
