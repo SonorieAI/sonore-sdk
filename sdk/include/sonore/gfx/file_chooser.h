@@ -101,6 +101,18 @@ inline std::vector<std::string> chooserExtensions(const std::string& wildcard) {
   return out;
 }
 
+/** `path` with `suffix` (".wav" or "wav") added unless that is its extension,
+ *  in any case. One rule for the dialog, which asks about the file it names,
+ *  and the field that is given it. */
+inline std::string chooserWithSuffix(std::string path, const std::string& suffix) {
+  if (suffix.empty() || path.empty()) return path;
+  const std::string wanted = suffix[0] == '.' ? suffix : "." + suffix;
+  std::string lowered = wanted;
+  for (char& c : lowered) c = asciiLowerChar(c);
+  if (fileExtension(path) != lowered) path += wanted;
+  return path;
+}
+
 /** A whole file, by UTF-8 path, up to a limit -- a preview never needs more
  *  than an image is allowed to be, and a 4 GB file picked by mistake must not
  *  be read to find that out. */
@@ -569,6 +581,12 @@ public:
    *  folders always are. Empty lists everything. */
   void setFileFilter(std::vector<std::string> extensions) { list_.setFileFilter(std::move(extensions)); }
 
+  /** `.wav` or `wav`: in Mode::saveFile, added to a name whose extension is not
+   *  already it, in any case -- before asking about an existing file, so the
+   *  question is about the file that is answered. Empty, the default, adds
+   *  none. */
+  void setEnforcedSuffix(std::string suffix) { suffix_ = std::move(suffix); }
+
   /** Shown beside the list and told about every file selected. Not owned. */
   void setPreviewComponent(FilePreviewComponent* preview) {
     if (preview_ && preview_->parent() == this) removeChild(preview_);
@@ -634,6 +652,8 @@ public:
     std::string path = typed.empty() ? (list_.selectionIsDirectory() ? std::string() : list_.selectedFile())
                                      : (detail::chooserIsAbsolute(typed) ? typed : joinPath(dir, typed));
     if (path.empty()) return;
+    // As typed first: the name of a folder is still that folder.
+    if (mode_ == Mode::saveFile && !isDirectory(path)) path = detail::chooserWithSuffix(path, suffix_);
     if (isDirectory(path)) {
       list_.setDirectory(path);
       filename_.setText(std::string());
@@ -773,7 +793,7 @@ private:
     router->setFocus(order[(size_t) next]);
   }
 
-  std::string title_, instructions_;
+  std::string title_, instructions_, suffix_;
   Mode mode_;
   bool warnOverwrite_;
   Button up_, ok_, cancel_;
@@ -877,10 +897,7 @@ public:
    *  fires onFileChanged if the path changed. The same path again only puts
    *  it back in the field. */
   void setCurrentFile(std::string path, bool addToRecentlyUsedList, bool notify = true) {
-    if (!suffix_.empty() && !path.empty() && !isDirectory_) {
-      std::string wanted = suffix_[0] == '.' ? suffix_ : "." + suffix_;
-      if (fileExtension(path) != asciiLowered(wanted)) path += wanted;
-    }
+    if (!isDirectory_) path = detail::chooserWithSuffix(std::move(path), suffix_);
     if (addToRecentlyUsedList && !path.empty()) addRecentlyUsedFile(path);
     if (path == current_) {
       editor_.setText(current_);
@@ -963,6 +980,7 @@ public:
       dialog_.reset(new FileChooserDialogBox(isDirectory_ ? "Choose a folder" : (isForSaving_ ? "Save as" : "Choose a file"),
                                              std::string(), mode));
       dialog_->setFileFilter(detail::chooserExtensions(wildcard_));
+      dialog_->setEnforcedSuffix(suffix_);
     }
     if (dialog_->parent() != host) host->addChild(dialog_.get());
     dialog_->show(current_.empty() ? defaultTarget_ : current_, [this](const std::string& chosen) {

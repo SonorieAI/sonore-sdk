@@ -1446,6 +1446,41 @@ void testFileComponents() {
     click(router, name.recentFilesMenu().itemBounds(1).centre());
     check(name.currentFile() == "a.wav" && name.recentlyUsedFilenames()[0] == "a.wav", "choosing one sets it and moves it up");
   }
+  // Saving, through the dialog: the extension the user left off is part of
+  // the name that is asked about. The question was about "kick", and the
+  // answer was an existing kick.wav.
+  {
+    FilenameComponent out("Export to", "", true, false, true, "*.wav", "wav");
+    root.addChild(&out);
+    out.setBounds({0.0f, 40.0f, 400.0f, 26.0f});
+    out.setDefaultBrowseTarget(drums);
+    out.browse();
+    FileChooserDialogBox* d = out.browserDialog();
+    typeText(router, "kick");
+    press(router, KeyPress::Return);
+    check(d->isAskingAQuestion() && out.currentFile().empty(), "saving as kick asks before kick.wav is replaced");
+    press(router, KeyPress::Return);
+    check(!d->isShowing() && out.currentFile() == joinPath(drums, "kick.wav"), "and Replace answers with kick.wav");
+    out.setCurrentFile("", false, false);
+    out.browse();
+    typeText(router, "KICK.WAV2");
+    press(router, KeyPress::Return);
+    check(!d->isShowing() && out.currentFile() == joinPath(drums, "KICK.WAV2.wav"), "a new name gets it without a question");
+    out.setCurrentFile("", false, false);
+    out.setDefaultBrowseTarget(base);
+    out.browse();
+    typeText(router, "Drums");
+    press(router, KeyPress::Return);
+    check(d->isShowing() && d->currentDirectory() == drums, "the name of a folder is still that folder");
+    fs::create_directories(fs::path(drums) / "takes.wav", ec);
+    typeText(router, "takes");
+    press(router, KeyPress::Return);
+    check(d->isShowing() && out.currentFile().empty(), "and a folder with the extension is not a file to save");
+    d->dismiss();
+    fs::remove(fs::path(drums) / "takes.wav", ec);
+    root.removeChild(&out);
+  }
+
   // Browse, through the dialog.
   name.setCurrentFile(joinPath(drums, "kick.wav"), false);
   click(router, centreOf(name.browseButton()));
