@@ -643,9 +643,13 @@ private:
    *  button, which acts as it comes UP, a menu's choice, a reader, the plugin's
    *  own clock. The name prompt a Save button opened had the caret, and what was
    *  typed went to the host. Only when it did move, so that a user who has gone
-   *  back to the host keeps the keyboard there. */
-  void followFocus() {
-    if (router_ && router_->focused() != syncedFocus_) syncKeyboardFocus();
+   *  back to the host keeps the keyboard there. And unless the user `acted` in
+   *  this window, not while another window is the one in use: SetFocus would
+   *  bring ours to the front of it. It is seen to when ours is in use again. */
+  void followFocus(bool acted = false) {
+    if (!router_ || router_->focused() == syncedFocus_) return;
+    if (!acted && GetActiveWindow() != GetAncestor(hwnd_, GA_ROOT)) return;
+    syncKeyboardFocus();
   }
 
   /** Repaint, drawing only what changed.
@@ -1130,6 +1134,7 @@ private:
         // again: the menu could then never be dismissed except by choosing.
         // And a menu keeps its own, for the same reason.
         if (session->open && !self->isPopup_ && GetCapture() == hwnd) ReleaseCapture();
+        if (session->open) self->followFocus(/*acted=*/true);
         return settled();
       case WM_MOUSELEAVE:
         // Consumed by the message it produced: re-armed on the next move, or
@@ -1343,6 +1348,7 @@ private:
                 [self](int x, int y) { return self->backing_.toLogical(x, y); }, shiftHeld(),
                 ctrlHeld(), altHeld())) {
           if (session->open && msg == WM_POINTERDOWN) self->syncKeyboardFocus();
+          if (session->open && msg == WM_POINTERUP) self->followFocus(/*acted=*/true);
           return settled();
         }
         break;

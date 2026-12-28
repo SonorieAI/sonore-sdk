@@ -741,6 +741,22 @@ static void testKeyboardFocusInsideAHost() {
   SendMessageW(hwnd, WM_KEYDOWN, 'R', 0);
   holdKey(VK_CONTROL, false);
   check(GetFocus() == hwnd, "and one that a shortcut puts it in");
+  // Another window of the program's is the one in use, and the clock moves the
+  // caret here: SetFocus would bring this one's host to the front.
+  click(60.0f, 70.0f);
+  HWND other = CreateWindowExW(0, L"STATIC", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, nullptr,
+                               nullptr, GetModuleHandleW(nullptr), nullptr);
+  SetFocus(other);
+  window.onTick = [&]() { window.router()->setFocus(&field); };
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == other && GetActiveWindow() == other,
+        "a caret the clock moves in a window behind takes nothing from the one in use");
+  window.onTick = nullptr;
+  SetFocus(host);
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == hwnd, "and has the keyboard once its own window is in use again");
+  DestroyWindow(other);
+  SetFocus(hwnd);
   window.close();
   check(GetFocus() == host, "as does closing in the middle of typing");
 
