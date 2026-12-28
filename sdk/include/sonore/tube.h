@@ -52,22 +52,24 @@
 // three-knob network's transfer function is derived symbolically from the
 // component values, so the knobs interact exactly as the circuit's do (the
 // mid scoop with everything at noon is the circuit's, not a shape drawn to
-// look like it), and the bilinear transform turns the cubic into a third-
-// order digital filter. The bilinear expansion here is derived from the
-// substitution rather than copied, and the unit test checks the digital
-// response against the analogue one at the pre-warped frequency, where the
-// two are equal by construction. The filter runs in DOUBLE: the network's
-// slowest pole (R2 C2, ~8 Hz) puts a z-pole at 0.999 at 48 kHz, which a
-// float transposed-direct-form section renders with a low-frequency error
-// the ear can hear as a tilt.
+// look like it). The digital filter is the bilinear transform of the same
+// circuit, run on its three capacitors' voltages rather than on the cubic's
+// coefficients: a voltage is what a turn of a pot leaves as it is. The unit
+// test checks the digital response against the analogue one at the pre-warped
+// frequency, where the two are equal by construction. The filter runs in
+// DOUBLE: the network's slowest pole (R2 C2, ~8 Hz) puts a z-pole at 0.999 at
+// 48 kHz, which float renders with a low-frequency error the ear can hear as
+// a tilt.
 //
 // Included by dsp.h.
 #pragma once
 #ifndef SONORE_DSP_H_INCLUDED
 #error "tube.h is part of dsp.h and needs what it includes first: include <sonore/dsp.h> instead."
 #endif
+#include <algorithm>
 #include <cmath>
 #include "audio.h"
+#include "tone.h"
 
 namespace sonore {
 
@@ -143,9 +145,10 @@ public:
   /** The circuit around the tube: supply (B+) in volts, plate load and
    *  cathode resistor in kΩ, the cathode floored at 0.01 kΩ. Like
    *  setTriode(), rebuilds the plate curve and the operating point only when
-   *  a value changed. After the first build a change is not a reset: the
+   *  a value changed. Once audio runs a change is not a reset: the
    *  capacitors keep their charge and the stage moves to the new operating
-   *  point through them. No allocation. */
+   *  point through them. Before that the stage starts at the new one. No
+   *  allocation. */
   void setCircuit(float supplyVolts, float plateKohm, float cathodeKohm) {
     // Koren's current comes out in AMPS with these constants, so the
     // resistors are held in ohms. The first build had them in kΩ and got a
@@ -191,6 +194,7 @@ public:
     vc_ = 0.0f;
     vk_ = vk0_;
     vg_ = 0.0f;
+    running_ = false;
   }
 
   /** One sample. `x` times the input gain is the source voltage in volts;
@@ -200,25 +204,27 @@ public:
    *  it nears conduction, and a 22-step bisection for an unbypassed
    *  cathode. A NaN or infinite input does not stick: the stage recovers. */
   inline float process(float x) {
+    running_ = true;
     const float vs = x * inputGain_.next();
     // The grid node, with the coupling capacitor's charge subtracted from
     // the source and the source impedance in series: solved for Vg.
     const float a = vs - vc_;
     const float vg = solveGrid(a);
     vg_ = vg;
-    const float vgk = vg - vk_;
-    const float ig = gridCurrent(vgk);
     // The current through the source impedance is what charges the coupling
     // capacitor: the grid leak's share and the grid's own.
     vc_ = flushDenormal(vc_ + ((a - vg) / rs_) * dtOverCin_);
+    // Unbypassed: the cathode sits at I_k R_k this instant, solved, and the
+    // plate answers to THAT voltage. Read against the last sample's, the
+    // stage's feedback came a sample late and turned into a treble boost:
+    // +6 dB at 10 kHz at 44.1 kHz, less at every higher rate.
+    if (!(ck_ > 0.0f)) vk_ = solveCathode(vg);
+    const float vgk = vg - vk_;
     const float vp = plateVolts(vgk);
-    const float ip = (supply_ - vp) / rp_;
     if (ck_ > 0.0f) {
       // Bypassed: the cathode voltage follows the mean current through R_k C_k.
-      vk_ = flushDenormal(vk_ + ((ip + ig) - vk_ / rk_) * dtOverCk_);
-    } else {
-      // Unbypassed: the cathode sits at I_k R_k this instant, solved.
-      vk_ = solveCathode(vg);
+      const float ip = (supply_ - vp) / rp_;
+      vk_ = flushDenormal(vk_ + ((ip + gridCurrent(vgk)) - vk_ / rk_) * dtOverCk_);
     }
     return blocker_.process((vp - vp0_) * norm_ * outputGain_.next());
   }
@@ -349,12 +355,13 @@ private:
     vk0_ = solveCathode(0.0f);
     vp0_ = plateVolts(-vk0_);
     updateGain();
-    // Reset on the FIRST build only. A circuit changed while it plays keeps
+    // Reset only until audio runs. A circuit changed while it plays keeps
     // its capacitors' charge and moves to the new operating point through
-    // them, as the real one does, instead of being emptied mid-note.
-    const bool first = !built_;
+    // them, as the real one does, instead of being emptied mid-note. One set
+    // before the first sample is where the stage starts: left at the default
+    // tube's bias, it played the difference as a thump of up to +8 dBFS.
     built_ = true;
-    if (first) reset();
+    if (!running_) reset();
   }
   /** The two capacitors' per-sample steps, held where the explicit update
    *  stays stable. vc += i dt / C and vk += i dt / C are forward Euler, which
@@ -403,6 +410,7 @@ private:
   float sr_ = 48000.0f, dtOverCin_ = 0.0f, dtOverCk_ = 0.0f;
   float vc_ = 0.0f, vk_ = 1.0f, vg_ = 0.0f;
   bool built_ = false;
+  bool running_ = false; // a sample has been processed since construction or reset()
   DcBlocker blocker_;
 };
 
@@ -464,27 +472,23 @@ public:
     update();
   }
   /** Clear the filter state. */
-  void reset() { z1_ = z2_ = z3_ = 0.0; }
+  void reset() { held_[0] = held_[1] = held_[2] = 0.0; }
 
   /** One sample through the third-order filter, computed in double. A
    *  result that is not finite clears the state and returns 0. No
    *  allocation. */
   inline float process(float x) {
-    // Transposed direct form II, third order, in double (see the header).
     const double in = x;
-    const double y = b0_ * in + z1_;
-    // One NaN or Inf in, and the double state held it for good: the stack was
+    const double u0 = in - held_[0], u1 = in - held_[1], u2 = in - held_[2];
+    const double y = through_ * in + out_[0] * u0 + out_[1] * u1 + out_[2] * u2;
+    // One NaN or Inf in, and the capacitors would hold it for good: the stack
     // silent -- or infinite -- until reset(). Dropped here instead.
     if (!std::isfinite(y)) {
-      z1_ = z2_ = z3_ = 0.0;
+      reset();
       return 0.0f;
     }
-    // And tiny state to zero: a decaying tail went on into the float range's
-    // subnormals, about 9,500 of them after every stop, which slowed
-    // whatever processed this output next.
-    z1_ = tiny(b1_ * in - a1_ * y + z2_);
-    z2_ = tiny(b2_ * in - a2_ * y + z3_);
-    z3_ = tiny(b3_ * in - a3_ * y);
+    for (int i = 0; i < 3; ++i)
+      held_[i] = tonedetail::endTail(held_[i] + charge_[i][0] * u0 + charge_[i][1] * u1 + charge_[i][2] * u2);
     return (float) y;
   }
 
@@ -508,11 +512,15 @@ public:
   }
 
 private:
-  static double tiny(double z) { return std::fabs(z) >= 1e-30 ? z : 0.0; }
   void update() {
     const double C1 = parts_.c1, C2 = parts_.c2, C3 = parts_.c3;
     const double R1 = parts_.r1, R2 = parts_.r2, R3 = parts_.r3, R4 = parts_.r4;
-    const double l = l_, m = m_, t = t_;
+    // The mid pot stops a ten-thousandth of its track short of the top, as a
+    // real one does (0.001 dB at most). With the bass at 0 and the mid at
+    // exactly 1 every term of b3 and a3 cancels: the cubic is a quadratic, and
+    // the bilinear transform at order 3 puts a pole exactly on z = -1, a tone
+    // at half the sample rate that never died once a knob had moved.
+    const double l = l_, m = (std::min)((double) m_, 1.0 - 1e-4), t = t_;
     // Yeh & Smith, the symbolic solution of the network.
     const double b1 = t * C1 * R1 + m * C3 * R3 + l * (C1 * R2 + C2 * R2) + (C1 * R3 + C2 * R3);
     const double b2 = t * (C1 * C2 * R1 * R4 + C1 * C3 * R1 * R4) - m * m * (C1 * C3 * R3 * R3 + C2 * C3 * R3 * R3) +
@@ -534,31 +542,42 @@ private:
     const double a3 = l * m * (C1 * C2 * C3 * R1 * R2 * R3 + C1 * C2 * C3 * R2 * R3 * R4) -
                       m * m * (C1 * C2 * C3 * R1 * R3 * R3 + C1 * C2 * C3 * R3 * R3 * R4) +
                       m * (C1 * C2 * C3 * R3 * R3 * R4 + C1 * C2 * C3 * R1 * R3 * R3 - C1 * C2 * C3 * R1 * R3 * R4) +
-                      l * C1 * C2 * C3 * R1 * R2 * R4 + l * C1 * C2 * C3 * R2 * R3 * R4 + C1 * C2 * C3 * R1 * R3 * R4;
+                      l * C1 * C2 * C3 * R1 * R2 * R4 + C1 * C2 * C3 * R1 * R3 * R4;
     sb1_ = b1; sb2_ = b2; sb3_ = b3; sa1_ = a1; sa2_ = a2; sa3_ = a3;
 
-    // Bilinear transform, s = c (1 - z^-1)/(1 + z^-1), c = 2 fs, the cubic
-    // multiplied through by (1 + z^-1)^3 and expanded:
-    //   (1-z)(1+z)^2 = 1 + z - z^2 - z^3     (1-z)^2(1+z) = 1 - z - z^2 + z^3
-    //   (1-z)^3      = 1 - 3z + 3z^2 - z^3   (1+z)^3      = 1 + 3z + 3z^2 + z^3
-    const double c = 2.0 * (double) sr_, c2 = c * c, c3 = c2 * c;
-    const double B0 = b1 * c + b2 * c2 + b3 * c3;
-    const double B1 = b1 * c - b2 * c2 - 3.0 * b3 * c3;
-    const double B2 = -b1 * c - b2 * c2 + 3.0 * b3 * c3;
-    const double B3 = -b1 * c + b2 * c2 - b3 * c3;
-    const double A0 = 1.0 + a1 * c + a2 * c2 + a3 * c3;
-    const double A1 = 3.0 + a1 * c - a2 * c2 - 3.0 * a3 * c3;
-    const double A2 = 3.0 - a1 * c - a2 * c2 + 3.0 * a3 * c3;
-    const double A3 = 1.0 - a1 * c + a2 * c2 - a3 * c3;
-    b0_ = B0 / A0; b1_ = B1 / A0; b2_ = B2 / A0; b3_ = B3 / A0;
-    a1_ = A1 / A0; a2_ = A2 / A0; a3_ = A3 / A0;
+    // The same network a capacitor at a time: what flows through the three
+    // makes the voltages across them, volts = x - Z amps, with these ohms.
+    const double bottom = l * R2 + R3, wiper = m * R3;
+    const double z11 = R1 + bottom, z12 = bottom, z13 = wiper;
+    const double z22 = R4 + bottom, z23 = R4 + wiper, z33 = R4 + wiper;
+    // A capacitor under the bilinear transform is 1 / (2 fs C) ohms in series
+    // with the voltage it holds, so the currents are those ohms added and the
+    // matrix inverted. It is symmetric.
+    const double r1 = 0.5 / ((double) sr_ * C1), r2 = 0.5 / ((double) sr_ * C2), r3 = 0.5 / ((double) sr_ * C3);
+    const double p = z11 + r1, q = z22 + r2, r = z33 + r3;
+    const double c11 = q * r - z23 * z23, c12 = z13 * z23 - z12 * r, c13 = z12 * z23 - z13 * q;
+    const double c22 = p * r - z13 * z13, c23 = z12 * z13 - p * z23, c33 = p * q - z12 * z12;
+    const double det = p * c11 + z12 * c12 + z13 * c13;
+    const double inverse[3][3] = {{c11 / det, c12 / det, c13 / det}, {c12 / det, c22 / det, c23 / det}, {c13 / det, c23 / det, c33 / det}};
+    // The output is the treble pot's wiper, over what flows to ground.
+    const double out[3] = {t * R1 + bottom, bottom, wiper}, ohms[3] = {r1, r2, r3};
+    for (int i = 0; i < 3; ++i) {
+      out_[i] = out[0] * inverse[0][i] + out[1] * inverse[1][i] + out[2] * inverse[2][i];
+      for (int k = 0; k < 3; ++k) charge_[k][i] = 2.0 * ohms[k] * inverse[k][i];
+    }
+    through_ = 0.0;
   }
 
   Components parts_{};
   float sr_ = 48000.0f, l_ = 0.5f, m_ = 0.5f, t_ = 0.5f;
   double sb1_ = 0, sb2_ = 0, sb3_ = 0, sa1_ = 0, sa2_ = 0, sa3_ = 0;
-  double b0_ = 1, b1_ = 0, b2_ = 0, b3_ = 0, a1_ = 0, a2_ = 0, a3_ = 0;
-  double z1_ = 0, z2_ = 0, z3_ = 0;
+  double through_ = 1.0; // the signal itself, until a setter has run
+  double out_[3] = {0, 0, 0}, charge_[3][3] = {};
+  // The voltage in each capacitor, half a sample on. A turn of a pot leaves
+  // it as it is, so a pot may jump while it plays: a filter of the third order
+  // remembers sums made with the coefficients of the moment, and played them
+  // out through the new ones, 10 times full scale.
+  double held_[3] = {0, 0, 0};
 };
 
 } // namespace sonore

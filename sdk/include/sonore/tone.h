@@ -34,6 +34,7 @@
 #ifndef SONORE_DSP_H_INCLUDED
 #error "tone.h is part of dsp.h and needs what it includes first: include <sonore/dsp.h> instead."
 #endif
+#include <algorithm>
 #include <cmath>
 #include "audio.h"
 
@@ -85,6 +86,12 @@ inline void bilinear(int order, const double* b, const double* a, double fs, dou
     az[j] = denAcc[j] * norm;
   }
 }
+
+/** A capacitor's state, let go once it is too small to matter. Kept, a
+ *  decaying tail went on into the float range's subnormals -- thousands of
+ *  them after every stop -- which cost nothing here and slowed whatever
+ *  processed this output next. */
+inline double endTail(double z) { return std::fabs(z) >= 1e-30 ? z : 0.0; }
 
 } // namespace tonedetail
 
@@ -210,20 +217,29 @@ public:
    *  setTreble() placed it. */
   float treblePot() const { return treble_; }
   /** Clear the filter's state; parts and pots stay. */
-  void reset() { z1_ = z2_ = z3_ = z4_ = 0.0; }
+  void reset() {
+    for (Arm* arm : {&bassIn_, &trebleIn_, &bassOut_, &trebleOut_}) arm->held = 0.0;
+  }
 
   /** [audio-thread] One sample through the network, in double.
    *  Allocation-free. A non-finite result comes out as 0, and the state drops
    *  the NaN, so the next finite input is filtered normally. */
   inline float process(float x) {
-    // Fourth-order transposed direct form II, in double.
+    // The amplifier holds the wiper at ground, so what the input's two arms
+    // take is what the output has to drive through the other two.
     const double in = x;
-    const double y = b_[0] * in + z1_;
-    z1_ = keep(b_[1] * in - a_[1] * y + z2_);
-    z2_ = keep(b_[2] * in - a_[2] * y + z3_);
-    z3_ = keep(b_[3] * in - a_[3] * y + z4_);
-    z4_ = keep(b_[4] * in - a_[4] * y);
-    return std::isfinite(y) ? (float) y : 0.0f;
+    const double y = through_ * in - (bassIn_.k * bassIn_.held + trebleIn_.k * trebleIn_.held) +
+                     (bassOut_.k * bassOut_.held + trebleOut_.k * trebleOut_.held);
+    // One NaN or infinity would stay in the capacitors for good.
+    if (!std::isfinite(y)) {
+      reset();
+      return 0.0f;
+    }
+    bassIn_.step(in);
+    trebleIn_.step(in);
+    bassOut_.step(y);
+    trebleOut_.step(y);
+    return (float) y;
   }
 
   /** |H(jw)| of the circuit in dB, from the same polynomials the digital
@@ -247,6 +263,36 @@ public:
   }
 
 private:
+  /** One of the four arms between the wiper and an end of the network, each
+   *  with one capacitor. Its state is that capacitor's voltage, which a turn
+   *  of a pot leaves as it is, so a pot may jump while it plays. One filter
+   *  of the fourth order remembers sums made with the coefficients of the
+   *  moment, and played them out through the new ones: 40 times full scale
+   *  from full bass to flat. */
+  struct Arm {
+    /** The voltage in the capacitor, half a sample on. */
+    double held = 0.0;
+    double k = 0.0;           ///< what `held` takes off the arm's current
+    double f = 0.0, e = 1.0;  ///< the next `held`: f of the arm's voltage and e of this one
+    /** `r` in series with the capacitor across `half`; g is the capacitor's
+     *  conductance at this rate, 2 fs C. Returns the arm's own. */
+    double setBass(double r, double half, double g) {
+      const double d = 1.0 / r + 1.0 / half + g;
+      k = g / (r * d);
+      f = 2.0 / (r * d);
+      e = 2.0 * g / d - 1.0;
+      return (1.0 - 1.0 / (r * d)) / r;
+    }
+    /** `r` in series with the capacitor. */
+    double setTreble(double r, double g) {
+      k = g / (1.0 + g * r);
+      f = 2.0 / (1.0 + g * r);
+      e = 1.0 - f;
+      return k;
+    }
+    void step(double volts) { held = tonedetail::endTail(f * volts + e * held); }
+  };
+
   /** The pot position at which the FILTER reads `db` at `hz`, by bisection
    *  (the other pot held where it is). On the digital response, not the
    *  analogue one: the bilinear transform squeezes the top octave toward
@@ -272,8 +318,25 @@ private:
 
   void update() {
     buildAnalog();
+    // The bilinear transform of the same circuit, a capacitor at a time.
+    const double gB = 2.0 * (double) sr_ * parts_.cBass, gT = 2.0 * (double) sr_ * parts_.cTreble;
+    const double gIn = bassIn_.setBass(parts_.rIn, bassHalf(true), gB) +
+                       trebleIn_.setTreble(parts_.rTrebleEnd + (1.0 - treble_) * parts_.rTreble, gT);
+    const double gOut = bassOut_.setBass(parts_.rFeedback, bassHalf(false), gB) +
+                        trebleOut_.setTreble(parts_.rTrebleEnd + (double) treble_ * parts_.rTreble, gT);
     // The amplifier inverts; a tone control in a plugin should not.
-    tonedetail::bilinear(4, sb_, sa_, (double) sr_, 0.0, b_, a_);
+    through_ = gIn / gOut;
+    for (Arm* arm : {&bassIn_, &trebleIn_, &bassOut_, &trebleOut_}) arm->k /= gOut;
+  }
+
+  /** Ohms of the bass pot between the wiper and its input end, or its
+   *  output's. Neither half reaches 0: a ten-thousandth of the track is left,
+   *  as a real pot leaves it (0.01 dB at the end stops). At 0 the capacitor
+   *  across that half drops out of the circuit, which the bilinear transform
+   *  turns into a pole exactly on z = -1: a turn of the knob to its stop left
+   *  a tone at half the sample rate, up to +5 dBFS, that never died. */
+  double bassHalf(bool input) const {
+    return (std::max)(input ? 1.0 - (double) bass_ : (double) bass_, 1e-4) * parts_.rBass;
   }
 
   /** |H(e^jw)| in dB of fourth-order coefficients, at `hz` and this rate. */
@@ -292,11 +355,11 @@ private:
   }
 
   void buildAnalog() {
-    const double rIn = parts_.rIn, rFb = parts_.rFeedback, rB = parts_.rBass, cB = parts_.cBass;
+    const double rIn = parts_.rIn, rFb = parts_.rFeedback, cB = parts_.cBass;
     const double rT = parts_.rTreble, cT = parts_.cTreble, rE = parts_.rTrebleEnd;
     // Pot halves. Position 1 puts the wiper at the input end: the input arm
     // is short (R_u = 0) and the feedback arm long, which is boost.
-    const double rU = (1.0 - bass_) * rB, rL = bass_ * rB;
+    const double rU = bassHalf(true), rL = bassHalf(false);
     const double rTu = (1.0 - treble_) * rT, rTl = treble_ * rT;
     // Each arm as numerator/denominator in s. Bass: 1/(R + R_half || 1/sC)
     // = (1 + s R_half C)/(R + R_half + s R R_half C). Treble: sC/(1 + sC(R_e + R_half)).
@@ -322,17 +385,8 @@ private:
   Components parts_{};
   float sr_ = 48000.0f, bass_ = 0.5f, treble_ = 0.5f;
   double sb_[5]{}, sa_[5]{};
-  double b_[5] = {1, 0, 0, 0, 0}, a_[5] = {1, 0, 0, 0, 0};
-  /** State to zero once it is too small to matter, and when it is not a
-   *  number at all: as IirSection keeps its own. Kept, a decaying tail went
-   *  on into the float range's subnormals -- about 1,200 subnormal samples
-   *  after every stop -- which cost nothing here and slowed whatever
-   *  processed this output next; and one NaN in stayed in for good. */
-  static double keep(double z) {
-    const double m = std::fabs(z);
-    return (m >= 1e-30 && m <= 1e300) ? z : 0.0;
-  }
-  double z1_ = 0, z2_ = 0, z3_ = 0, z4_ = 0;
+  Arm bassIn_, trebleIn_, bassOut_, trebleOut_;
+  double through_ = 1.0;
 };
 
 } // namespace sonore
