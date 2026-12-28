@@ -1265,6 +1265,11 @@ static void mpeKeyboard() {
   many.addEvent(MidiMessage::controlChange(0, 123, 0), 1); // all notes off on the master
   kb.processMidi(many);
   check(kb.numNotes() == 0, "all-notes-off on the master channel clears the zone");
+  many.clear();
+  many.addEvent(MidiMessage::noteOn(1, 60, 100), 0);
+  many.addEvent(MidiMessage::controlChange(1, 126, 1), 1);
+  kb.processMidi(many);
+  check(kb.numNotes() == 0, "a mode message (CC 126) ends its channel's notes, as all-notes-off does");
   root.removeChild(&kb);
 }
 

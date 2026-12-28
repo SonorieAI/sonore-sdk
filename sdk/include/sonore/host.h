@@ -2595,7 +2595,7 @@ private:
 
     if (midi && (acceptsMidi_ || notesAsClap_)) {
       const int last = frames > 0 ? (int) frames - 1 : 0;
-      int at = 0; // and never back: SysEx keeps the order it was added in
+      int at = 0; // and never back: a list of events is in time order
       const auto shortMessage = [&](const MidiBuffer::Entry& entry) {
         const MidiMessage& m = entry.getMessage();
         at = (std::max)(at, (std::min)(entry.samplePosition, last));
@@ -6605,7 +6605,7 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     // sampleOffset past numSamples. The buffer is sorted, and clamping keeps
     // it so.
     const int last = (int) frames - 1;
-    int at = 0; // and never back: SysEx keeps the order it was added in
+    int at = 0; // and never back: a list of events is in time order
     const auto stamped = [&](int position) {
       at = (std::max)(at, (std::min)(position, last));
       Steinberg_Vst_Event e{};
@@ -9586,7 +9586,7 @@ inline void Lv2Plugin::runPart(uint32_t from, uint32_t to, bool lastPart, const 
       // Inside the frames run() is given, as the CLAP side keeps them: a
       // caller's MidiBuffer can hold a position at or past the end. Sorted
       // before, so still in time order after, as a sequence must be.
-      int at = 0; // and never back: SysEx keeps the order it was added in
+      int at = 0; // and never back: a list of events is in time order
       constexpr size_t kShortEvent = sizeof(LV2_Atom_Event) + 8u;
       // The block's last part has what is past its end as well.
       const auto due = [&](int position) { return lastPart || position < (int) to; };
