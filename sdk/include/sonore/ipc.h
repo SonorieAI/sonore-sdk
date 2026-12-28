@@ -41,9 +41,11 @@
 // that spends longer than the timeout inside ONE of its handlers, which is
 // what a job that never returns looks like: its connection ends. Give a
 // timeout longer than the longest job, or run the jobs on a thread of the
-// worker's own. The coordinator's handlers may take as long as they like.
-// Each message carries a type byte in front of the caller's bytes, so pings
-// can never be confused with a message that happens to look like one.
+// worker's own. The coordinator's handlers may take longer than the timeout,
+// but nothing is read meanwhile: a worker's message that finds the pipe full
+// waits ten seconds for room, and then its connection ends. Each message
+// carries a type byte in front of the caller's bytes, so pings can never be
+// confused with a message that happens to look like one.
 //
 // NetworkServiceDiscovery sends a small text datagram (not the reference's
 // XML: there is no XML parser here to read it with, and a datagram from the
@@ -1576,7 +1578,9 @@ public:
   }
 
   /** On the connection's thread. It may take longer than the timeout; what
-   *  the worker sends meanwhile, and its end, wait until it returns. */
+   *  the worker sends meanwhile, and its end, wait until it returns. Not for
+   *  ever: once the pipe is full (some 64 KB), a send of the worker's that
+   *  finds no room for ten seconds ends the connection. */
   virtual void handleMessageFromWorker(const std::vector<uint8_t>& message) { (void) message; }
   /** On the connection's (or the watchdog's) thread: the worker exited,
    *  crashed, or stopped answering. */

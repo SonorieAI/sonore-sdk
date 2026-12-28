@@ -368,9 +368,9 @@ public:
   }
 
   /**
-   * Restore what an earlier session left unsent, then start the thread. The
-   * first batch goes out one batch period from now. False if it was already
-   * running.
+   * Restore what an earlier session, or an earlier stop in this one, left
+   * unsent, then start the thread. The first batch goes out one batch period
+   * from now. False if it was already running.
    */
   bool startAnalyticsThread() {
     std::lock_guard<std::mutex> control(controlMutex_);
