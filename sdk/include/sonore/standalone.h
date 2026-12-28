@@ -415,6 +415,8 @@ struct App {
   bool paramsInitialised = false;
   /** What the session's file holds, so an unchanged sound is not written. */
   std::vector<uint8_t> savedSession;
+  /** That file is there and could not be read: it is not written over. */
+  bool sessionUnread = false;
   /** --verify, which asks about the plugin and not about its licence: a
    *  demo's hiss is not the silence it checks for, and nothing it renders is
    *  heard or kept. Only a licensed build reads it. */
@@ -751,7 +753,7 @@ inline App*& sessionOwner() {
  *  Nothing without a session. True when the file holds it. */
 inline bool saveSession() {
   App* app = sessionOwner();
-  if (!app) return false;
+  if (!app || app->sessionUnread) return false;
   std::vector<uint8_t> blob;
   if (!clapwrap::captureStateBlob(&app->instance, blob)) return false;
   if (blob == app->savedSession) return true;
@@ -764,13 +766,14 @@ inline bool saveSession() {
  *  one ended with, or the plugin's defaults when there is none, when it is
  *  damaged, or when `fresh` asks for them. True when a sound came back. A file
  *  that is there and will not be read, because another program has it, is left
- *  as it is: the defaults, and no session to save over it. */
+ *  as it is: the defaults, and nothing is saved over it. */
 inline bool beginSession(App& app, bool fresh) {
   initialiseParams(app);
   sessionOwner() = &app;
+  app.sessionUnread = false;
   if (fresh) return false;
-  const auto unread = [] {
-    sessionOwner() = nullptr;
+  const auto unread = [&app] {
+    app.sessionUnread = true;
     std::fprintf(stderr, "[sonore] the last session is there but could not be opened (is another program using it?); "
                          "starting from the defaults, and not saving over it\n");
     return false;
@@ -794,7 +797,7 @@ inline bool beginSession(App& app, bool fresh) {
 
 /** [main-thread] The window has closed: keep the sound, and end the session. */
 inline void endSession() {
-  if (sessionOwner() && !saveSession())
+  if (sessionOwner() && !sessionOwner()->sessionUnread && !saveSession())
     std::fprintf(stderr, "[sonore] the session could not be saved\n");
   sessionOwner() = nullptr;
 }

@@ -338,6 +338,8 @@ int main() {
         auto shut = fresh();
         const bool defaults = !beginSession(*shut, false) && shut->instance.params[0] == was;
         letGo();
+        check(!held || (sessionOwner() == shut.get() && !saveSession()),
+              "a program whose session is held is still the one a log-out finishes the MIDI file of");
         endSession();
         auto after = fresh();
         const bool whole = std::filesystem::file_size(sessionPath()) == kept && beginSession(*after, false) &&
