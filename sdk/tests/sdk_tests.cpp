@@ -40772,6 +40772,25 @@ static void testEqStaysOnTarget() {
                   worst, jump);
     check(worst < 3.0 && jump < 0.3, l);
   }
+  // The far corners of what a band accepts: every design in use is finite and
+  // stable. At a tiny Q and a gain past 145 dB the matched shelf is NaN, and
+  // mixed with the others, at no weight at all, it made the band NaN.
+  {
+    int bad = 0;
+    for (Shape shape : {Shape::Bell, Shape::LowShelf, Shape::HighShelf})
+      for (float q : {0.05f, 0.08f, 0.2f, 0.7071f, 20.0f})
+        for (float hz : {10.0f, 1200.0f, 12000.0f, 19000.0f})
+          for (float gainDb : {-200.0f, -170.0f, -60.0f, 0.0f, 60.0f, 170.0f, 200.0f}) {
+            double c[5];
+            sonore::eqdetail::designCoefficients(shape, hz, q, gainDb, 44100.0f, true, c);
+            if (!(std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]) && std::fabs(c[4]) < 1.0 &&
+                  std::fabs(c[3]) < 1.0 + c[4]))
+              ++bad;
+          }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a bell or a shelf is finite and stable at any Q and any gain up to 200 dB (%d of 420 are not)", bad);
+    check(bad == 0, l);
+  }
   // Out of linear phase and into silence. The biquads stand still while the FIR
   // plays, and came back ringing with what they held when it was switched on,
   // however long ago: 0.9 of full scale.

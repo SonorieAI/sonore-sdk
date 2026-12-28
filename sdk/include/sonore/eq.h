@@ -137,7 +137,8 @@ inline bool matchedCoefficients(Shape shape, double hz, double q, double gainDb,
   const double sDc = std::sqrt(N0), sNy = std::sqrt(N0 + N1 + N2);
   const double W = 0.5 * (sDc + sNy);
   const double disc = W * W - N2 / 4.0;
-  if (disc < 0.0) return false;
+  // Written so that a NaN fails: at a tiny Q and past 145 dB the cosh above is infinite.
+  if (!(disc >= 0.0)) return false;
   const double B0 = 0.5 * (W + std::sqrt(disc));
   const double B2 = W - B0;
   const double B1 = 0.5 * (sDc - sNy);
