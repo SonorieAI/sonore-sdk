@@ -2649,6 +2649,280 @@ static void testVoiceAddressing() {
   }
 }
 
+/** What a player does with the wheel, the pressure and the pedals, through
+ *  the wrapper's own path: the MPE decoder, then renderVoices(). */
+static void testVoiceExpression() {
+  std::printf("voice manager: bend and pressure across a mono line, pedals and channels\n");
+  using sonore::MidiMessage;
+
+  // As the example synth and the guide's voice have it: a new note starts
+  // with no bend or pressure of its own, a legato one leaves both alone.
+  struct Voice {
+    bool active = false;
+    int release = -1;
+    float tuning = 0.0f, bend = 0.0f, pressure = 0.0f, brightness = 0.5f;
+    void noteOn(int, float) {
+      active = true;
+      release = -1;
+      tuning = pressure = 0.0f;
+    }
+    void legatoTo(int, float) {}
+    void noteOff() { release = 10; }
+    bool isActive() const { return active; }
+    float render() {
+      if (release > 0 && --release == 0) active = false;
+      return 0.0f;
+    }
+    void setTuning(float semitones) { tuning = semitones; }
+    void setPitchBend(float semitones) { bend = semitones; }
+    void setPressure(float p) { pressure = p; }
+    void setBrightness(float b) { brightness = b; }
+  };
+  using VM = sonore::VoiceManager<Voice, 8>;
+  struct Rig {
+    VM voices;
+    sonore::MpeDecoder decoder;
+    sonore::MidiBuffer midi, midiOut;
+    sonore::NoteExpressionBuffer expression;
+    std::vector<float> l = std::vector<float>(64), r = std::vector<float>(64);
+    bool mpe;
+    Rig(bool supportsMpe, VM::Mode mode = VM::Mode::Poly) : mpe(supportsMpe) {
+      voices.setMpe(mpe);
+      voices.setMode(mode);
+    }
+    void play(std::initializer_list<MidiMessage> messages) {
+      midi.clear();
+      expression.clear();
+      for (const MidiMessage& m : messages) midi.addEvent(m, 0);
+      if (mpe) decoder.process(midi, expression);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> block(ch, 2, 64), aux[1] = {}, sidechain(ch, 2, 0);
+      sonore::ProcessContext ctx{block, aux, 0, sidechain, midi, midiOut, nullptr, &expression};
+      sonore::renderVoices(voices, ctx);
+    }
+    /** The voice on `key`, or an idle one that would fail any check. */
+    Voice on(int key) const {
+      const int i = voices.voiceForNote(key);
+      Voice none;
+      none.tuning = none.bend = none.pressure = -99.0f;
+      return i >= 0 ? voices.voice(i) : none;
+    }
+    void lowerZone() {
+      play({MidiMessage::controlChange(0, 101, 0), MidiMessage::controlChange(0, 100, 6),
+            MidiMessage::controlChange(0, 6, 15)});
+    }
+  };
+  char line[200];
+
+  // ── A trill with the wheel held up ────────────────────────────────
+  for (const VM::Mode mode : {VM::Mode::Mono, VM::Mode::Legato}) {
+    const char* name = mode == VM::Mode::Mono ? "mono" : "legato";
+    Rig rig(true, mode);
+    rig.play({MidiMessage::noteOn(0, 60, 100)});
+    rig.play({MidiMessage::pitchBend(0, 16383), MidiMessage::channelPressure(0, 127),
+              MidiMessage::controlChange(0, 74, 127)});
+    rig.play({MidiMessage::noteOn(0, 64, 100)});
+    rig.play({MidiMessage::noteOff(0, 64)});
+    const Voice back = rig.on(60);
+    std::snprintf(line, sizeof(line), "%s: a trill back to the held key keeps the wheel and pressure (%.2f, %.2f, %.2f)",
+                  name, back.tuning, back.pressure, back.brightness);
+    check(std::fabs(back.tuning - 2.0f) < 1e-3f && back.pressure == 1.0f && back.brightness == 1.0f, line);
+
+    // Two fingers: each has its own bend, and the line takes the one of the
+    // finger it plays.
+    Rig mpe(true, mode);
+    mpe.lowerZone();
+    mpe.play({MidiMessage::noteOn(1, 60, 100)});
+    mpe.play({MidiMessage::pitchBend(1, 8192 + 2048), MidiMessage::channelPressure(1, 127)});
+    mpe.play({MidiMessage::noteOn(2, 64, 100)});
+    const Voice second = mpe.on(64);
+    mpe.play({MidiMessage::pitchBend(1, 8192 + 1024)}); // the finger under it still moves
+    const bool moved = mpe.on(64).tuning != second.tuning;
+    mpe.play({MidiMessage::noteOff(2, 64)});
+    const Voice first = mpe.on(60);
+    std::snprintf(line, sizeof(line), "%s: another finger does not play with the first one's bend (%.2f, %.2f)", name,
+                  second.tuning, second.pressure);
+    check(second.tuning == 0.0f && second.pressure == 0.0f && !moved, line);
+    std::snprintf(line, sizeof(line), "...and the first gets its own back, where it is by now (%.2f, %.2f)", first.tuning,
+                  first.pressure);
+    check(first.tuning == 6.0f && first.pressure == 1.0f, line);
+  }
+  {
+    // Without MPE the wheel and aftertouch are each channel's.
+    Rig rig(false, VM::Mode::Legato);
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::pitchBend(0, 16383), MidiMessage::channelPressure(0, 127)});
+    rig.play({MidiMessage::noteOn(1, 64, 100)});
+    const Voice other = rig.on(64);
+    rig.play({MidiMessage::noteOff(1, 64)});
+    const Voice back = rig.on(60);
+    check(other.bend == 0.0f && other.pressure == 0.0f && std::fabs(back.bend - 2.0f) < 1e-3f && back.pressure == 1.0f,
+          "legato without MPE: a slide to a key on another channel plays at that channel's wheel and pressure");
+  }
+
+  // ── The wheel under the pedals ────────────────────────────────────
+  for (const int pedal : {64, 66}) {
+    Rig rig(true);
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::noteOn(0, 64, 100), MidiMessage::controlChange(0, pedal, 127)});
+    rig.play({MidiMessage::noteOff(0, 60)});
+    rig.play({MidiMessage::pitchBend(0, 16383), MidiMessage::channelPressure(0, 127)});
+    const Voice held = rig.on(60), down = rig.on(64);
+    std::snprintf(line, sizeof(line), "a note held by CC %d follows the wheel and pressure with the keys down (%.2f, %.2f)",
+                  pedal, held.tuning, held.pressure);
+    check(std::fabs(held.tuning - 2.0f) < 1e-3f && held.tuning == down.tuning && held.pressure == 1.0f, line);
+    rig.play({MidiMessage::controlChange(0, pedal, 0), MidiMessage::pitchBend(0, 8192)});
+    bool told = false;
+    for (const auto& e : rig.expression) told = told || e.key == 60;
+    check(!told, "...until the pedal lets it go");
+  }
+  {
+    // A member channel is one finger's: once its key is up the next finger
+    // may have the channel. The zone's own wheel still moves them all.
+    Rig rig(true);
+    rig.lowerZone();
+    rig.play({MidiMessage::controlChange(0, 64, 127), MidiMessage::noteOn(1, 60, 100)});
+    rig.play({MidiMessage::pitchBend(1, 8192 + 2048)}); // +12
+    rig.play({MidiMessage::noteOff(1, 60)});
+    rig.play({MidiMessage::pitchBend(1, 8192 + 1024), MidiMessage::noteOn(1, 67, 100)}); // +6
+    const float left = rig.on(60).tuning, next = rig.on(67).tuning;
+    rig.play({MidiMessage::pitchBend(0, 0)}); // the zone's, two down
+    std::snprintf(line, sizeof(line),
+                  "a member's note under the pedal stays where its finger left it (%.2f), and bends with the zone (%.2f, %.2f)",
+                  left, rig.on(60).tuning, rig.on(67).tuning);
+    check(left == 12.0f && next == 6.0f && rig.on(60).tuning == 10.0f && rig.on(67).tuning == 4.0f, line);
+  }
+  {
+    Rig rig(true);
+    rig.play({MidiMessage::controlChange(0, 64, 127), MidiMessage::noteOn(0, 60, 100), MidiMessage::pitchBend(0, 16383)});
+    rig.play({MidiMessage::noteOff(0, 60)});
+    rig.play({MidiMessage::controlChange(0, 121, 0)});
+    bool centred = false;
+    for (const auto& e : rig.expression)
+      centred = centred || (e.key == 60 && e.expression == sonore::kExprTuning && e.value == 0.0f);
+    rig.play({MidiMessage::pitchBend(0, 0)});
+    check(centred && rig.expression.isEmpty(), "CC 121 centres a note the pedal held, and lifts the pedal");
+    rig.play({MidiMessage::noteOn(0, 62, 100)});
+    rig.play({MidiMessage::controlChange(0, 126, 1)});
+    rig.play({MidiMessage::pitchBend(0, 16383)});
+    check(rig.expression.isEmpty(), "a mode message leaves the wheel no notes to bend, as All Notes Off does");
+  }
+
+  // ── Aftertouch is the channel's ───────────────────────────────────
+  {
+    Rig rig(false);
+    rig.voices.voice(1).pressure = 0.0f;
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::channelPressure(0, 127)});
+    rig.play({MidiMessage::noteOn(0, 64, 100), MidiMessage::noteOn(1, 67, 100)});
+    check(rig.on(64).pressure == 1.0f && rig.on(67).pressure == 0.0f,
+          "a note started under a channel's aftertouch starts with it, and one on another channel without");
+  }
+
+  // ── Sostenuto in every mode ───────────────────────────────────────
+  for (const VM::Mode mode : {VM::Mode::Poly, VM::Mode::Mono, VM::Mode::Legato}) {
+    auto run = [mode](VM& voices, std::initializer_list<int> keys) { // a key down, or minus a key up
+      voices.setMode(mode);
+      for (const int k : keys) {
+        if (k == 0) voices.sostenutoPedal(true);
+        else if (k > 0) voices.noteOn(k, 1.0f);
+        else voices.noteOff(-k);
+      }
+      for (int i = 0; i < 100; ++i) voices.render();
+    };
+    VM after, before;
+    run(after, {60, 0, 64, -60, -64});
+    run(before, {60, 0, 64, -64, -60});
+    const int m = (int) mode;
+    std::snprintf(line, sizeof(line), "mode %d: a note struck after the sostenuto pedal ends with its key", m);
+    check(after.voiceForNote(64) < 0, line);
+    std::snprintf(line, sizeof(line), "mode %d: ...and the one the pedal pinned is held, played over or not", m);
+    check(before.voiceForNote(60) >= 0, line);
+    before.sostenutoPedal(false);
+    for (int i = 0; i < 100; ++i) before.render();
+    check(before.activeVoices() == 0, "...until the pedal comes up");
+  }
+}
+
+/** Every note's end reaches the host once, however many come together and
+ *  whatever the voice is given next. */
+static void testVoiceNoteEnds() {
+  std::printf("voice manager: note ends, one each\n");
+  using sonore::MidiMessage;
+  struct Voice {
+    bool active = false;
+    int release = 0, left = -1;
+    void noteOn(int, float) {
+      active = true;
+      left = -1;
+    }
+    void noteOff() {
+      if (release == 0) active = false;
+      else left = release;
+    }
+    bool isActive() const { return active; }
+    float render() {
+      if (left > 0 && --left == 0) active = false;
+      return 0.0f;
+    }
+  };
+  char line[200];
+
+  // More voices than one block's list has room for, all let go at once.
+  {
+    using Big = sonore::VoiceManager<Voice, 256>;
+    auto voices = std::make_unique<Big>();
+    for (int i = 0; i < Big::kNumVoices; ++i) voices->voice(i).release = 5;
+    voices->sustainPedal(true);
+    for (int n = 0; n < 200; ++n) voices->noteOn(n % 100, 1.0f, n / 100, 1000 + n);
+    for (int n = 0; n < 200; ++n) voices->noteOff(n % 100, n / 100);
+    std::vector<int> told(200, 0);
+    std::vector<float> l(64), r(64);
+    for (int b = 0; b < 4; ++b) {
+      sonore::MidiBuffer midi, midiOut;
+      if (b == 0) midi.addEvent(MidiMessage::controlChange(0, 64, 0), 0);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> block(ch, 2, 64), aux[1] = {}, sidechain(ch, 2, 0);
+      sonore::NoteIdBuffer ended;
+      sonore::ProcessContext ctx{block, aux, 0, sidechain, midi, midiOut};
+      ctx.endedNotes = &ended;
+      sonore::renderVoices(*voices, ctx);
+      for (const auto& e : ended)
+        if (e.noteId >= 1000 && e.noteId < 1200) ++told[(size_t) (e.noteId - 1000)];
+    }
+    const int once = (int) std::count(told.begin(), told.end(), 1);
+    std::snprintf(line, sizeof(line), "200 notes let go together are each reported ended, once (%d)", once);
+    check(voices->activeVoices() == 0 && once == 200, line);
+  }
+
+  // Mono, a host that names no notes: the end of a key struck again over its
+  // own end or release does not swallow the new strike's.
+  for (const int release : {0, 100}) {
+    using VM = sonore::VoiceManager<Voice, 1>;
+    VM voices;
+    voices.voice(0).release = release;
+    voices.setMode(VM::Mode::Mono);
+    int ends[128] = {};
+    auto render = [&](int n) {
+      for (int i = 0; i < n; ++i) voices.render();
+      voices.drainEndedNotes([&](const auto& e) { ++ends[e.note]; });
+    };
+    voices.noteOn(60, 1.0f);
+    render(10);
+    voices.noteOff(60);
+    voices.noteOn(60, 1.0f);
+    render(10);
+    const int early = ends[60];
+    voices.noteOn(64, 1.0f);
+    render(10);
+    voices.noteOff(64);
+    render(10);
+    voices.noteOff(60);
+    render(200);
+    std::snprintf(line, sizeof(line),
+                  "mono, release %d: a key struck again is not ended while it is down (%d), and is once it is up (%d, %d)",
+                  release, early, ends[60], ends[64]);
+    check(early == 0 && ends[60] == 1 && ends[64] == 1, line);
+  }
+}
+
 static void testMpeBendRangeAnnouncements() {
   std::printf("MPE decoder: which bend range an announcement sets\n");
   auto bentBy = [](sonore::MpeDecoder& mpe, int channel) {
@@ -45247,6 +45521,8 @@ int main() {
   testModMatrix();
   testNoteModulation();
   testVoiceAddressing();
+  testVoiceExpression();
+  testVoiceNoteEnds();
   testMpeBendRangeAnnouncements();
   testVoiceManagerFootprint();
   testNoteState();
