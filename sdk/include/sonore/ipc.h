@@ -170,6 +170,7 @@ public:
       closeHandles();
       return false;
     }
+    makeNonBlocking(connection_);
 #endif
     connected_ = true;
     open_ = true;
@@ -401,16 +402,15 @@ public:
       const int r = ::poll(p, 2, remaining(start, timeOutMilliseconds));
       if (r < 0 && errno == EINTR) continue;
       if (r <= 0 || (p[1].revents & POLLIN)) return done > 0 ? done : -1;
-      // MSG_DONTWAIT: the descriptor blocks, and a blocking send waits until
-      // ALL of it is in the peer's buffer, past the timeout for as long as
-      // the reader is busy. A megabyte to a reader 2 s in a handler was sent
-      // after 2 s on Linux, under a 1 s timeout. Now what fits goes, and the
-      // poll above waits for room within what is left of the timeout.
+      // The descriptor does not block: a blocking send waits until ALL of it
+      // is in the peer's buffer, past the timeout and past close() for as
+      // long as the reader is busy. What fits goes, and the poll above waits
+      // for room within what is left of the timeout. (MSG_DONTWAIT alone is
+      // not enough: macOS ignores it on a send.)
 #if defined(MSG_NOSIGNAL)
-      const ssize_t wrote =
-          ::send(connection_, data + done, (size_t) (numBytesToWrite - done), MSG_NOSIGNAL | MSG_DONTWAIT);
+      const ssize_t wrote = ::send(connection_, data + done, (size_t) (numBytesToWrite - done), MSG_NOSIGNAL);
 #else
-      const ssize_t wrote = ::send(connection_, data + done, (size_t) (numBytesToWrite - done), MSG_DONTWAIT);
+      const ssize_t wrote = ::send(connection_, data + done, (size_t) (numBytesToWrite - done), 0);
 #endif
       if (wrote < 0 && (errno == EINTR || errno == EAGAIN)) continue;
       if (wrote <= 0) {
@@ -506,6 +506,7 @@ private:
         if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) continue;
         return false;
       }
+      makeNonBlocking(client);
       // A client that connected and hung up before it was accepted has
       // nothing to say, and another process's createNewPipe() asking whether
       // this name is served is exactly that. Taken as THE client, its hang-up
@@ -655,6 +656,8 @@ private:
     std::memcpy(out.sun_path, path.c_str(), path.size() + 1);
     return true;
   }
+
+  static void makeNonBlocking(int fd) { ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
 
   static int openUnixSocket() {
 #if defined(SOCK_CLOEXEC)

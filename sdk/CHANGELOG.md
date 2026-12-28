@@ -1063,6 +1063,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - `LoudnessMeter::range()` picks the readings EBU Tech 3342 picks. It took each one place low: no difference over a programme, up to 2 LU over a clip of a few seconds.
 - `JavascriptEngine`: `JSON.parse(text, reviver)` calls the reviver. It was accepted and ignored, so a script that converted its data as it parsed got it unconverted. `Object.fromEntries()` of nothing is a TypeError, as in every engine, where it was an empty object.
 - `ChildProcess::waitForProcessToFinish()` returns with the child's output read. It returned as the child exited, and on a busy machine `getStandardOutput()` and `getStandardError()` after it were missing what was still in the pipes: 266 of 300 times with every core in use.
+- macOS: `NamedPipe::write()`, and so `sendMessage()` over a pipe, returns within its timeout when the other side has stopped reading, and `close()` and `killWorkerProcess()` end it at once. A large message to a hung worker used to wait for as long as the worker hung.
 - `ChildProcessCoordinator`: destroying one while its own handler was still running after a `killWorkerProcess()` left that handler working in a destroyed object. `killWorkerProcess()` now waits for it.
 - LV2 on Linux: a control moved in a page just before a factory preset was chosen there no longer ends up over the preset's value.
 - Linux: a web page with a folder of its own files that names no character set is read as UTF-8, as on Windows and macOS. Its accented letters came out garbled.

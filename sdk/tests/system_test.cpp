@@ -1235,7 +1235,11 @@ private:
         if (!linger(s, 100)) break;
       }
     } else if (target == "/cut-short") {
-      const std::string out = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nonly this much";
+      // Its type said: macOS holds back the head of a response without one
+      // until it has seen more of the body than comes here, and then there is
+      // an error and no response.
+      const std::string out = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\n"
+                              "Connection: close\r\n\r\nonly this much";
       s.write(out.data(), (int) out.size());
     } else if (target == "/chunked") {
       const std::string out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
