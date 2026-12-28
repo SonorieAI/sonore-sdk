@@ -1718,6 +1718,27 @@ static void testPluginList(const std::string& library) {
     for (int r = 0; r < list.numRows(); ++r) list.cellText(r, 3);
     list.refresh();
     check(withOneMore == before && chosen() == before, "and when a plugin comes or goes above it");
+    // One that will not load is taken off the list, and then named to the user.
+    PluginDescription broken = mid;
+    broken.path = (dir / "broken.lv2").string();
+    broken.id = "broken";
+    broken.name = "A plugin that will not load, by its full name";
+    reread.remember(broken.path, {broken});
+    list.refresh();
+    std::string named;
+    list.onPluginChosen = [&](const PluginDescription& d) {
+      reread.remember(d.path, {});
+      list.refresh();
+      named = d.name + " (" + d.id + ")";
+    };
+    for (int r = 0; r < list.numRows(); ++r)
+      if (list.cellText(r, 0) == broken.name) list.table().setSelectedRow(r);
+    router.setFocus(&list.table());
+    router.keyPressed(gfx::KeyPress{gfx::KeyPress::Return});
+    list.onPluginChosen = nullptr;
+    std::snprintf(msg, sizeof(msg), "one taken off the list as it is chosen is still described: %s", named.c_str());
+    check(named == broken.name + " (broken)", msg);
+    list.table().setSelectedRow(-1);
     list.table().setSelectedRow(0);
     const PluginDescription first = *list.pluginForRow(0);
     reread.removePlugin(first.path, first.id);
