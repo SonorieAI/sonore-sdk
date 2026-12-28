@@ -56,6 +56,9 @@ static void check(bool ok, const char* what) {
 static std::string g_told;
 constexpr LV2_URID kLoadFile = 7;
 
+/** What a host that says every write back at once says it to. */
+static lv2ui::Lv2UiHandle g_echoTo = nullptr;
+
 static void written(lv2ui::Lv2UiController, uint32_t port, uint32_t size, uint32_t format, const void* data) {
   char text[64] = "";
   if (format == 0 && size == sizeof(float)) {
@@ -65,6 +68,7 @@ static void written(lv2ui::Lv2UiController, uint32_t port, uint32_t size, uint32
     std::snprintf(text, sizeof(text), "[%s|%s] ", purpose, purpose + std::strlen(purpose) + 1);
   }
   g_told += text;
+  if (g_echoTo && format == 0) lv2ui::portEvent(g_echoTo, port, size, format, data);
 }
 static void touched(void*, uint32_t port, bool held) {
   g_told += std::to_string(port) + (held ? " held " : " let go ");
@@ -116,6 +120,22 @@ int main() {
     lv2ui::page::cleanup(ui);
     std::printf("       %s\n", g_told.c_str());
     check(g_told == "0 held 0=95 0 let go ", "closed before it was idled, the host has the last edit and a control let go of");
+  }
+
+  // The same through the handle a host has, one that says each write back
+  // before the write returns: the handle has to be there until the last of them.
+  {
+    auto* ui = make();
+    say(ui, "{\"type\":\"set\",\"index\":0,\"value\":95}");
+    say(ui, "{\"type\":\"set\",\"index\":1,\"value\":0.25}");
+#if defined(SONORE_LV2_UI_X11)
+    g_echoTo = new lv2ui::OpenUi{true, ui};
+#else
+    g_echoTo = ui;
+#endif
+    lv2ui::cleanup(g_echoTo);
+    g_echoTo = nullptr;
+    check(g_told == "0=95 1=0.25 ", "...and may say each of them back while it closes");
   }
 
   // The host said 50 and the user made it 70. It need not say our 70 back.

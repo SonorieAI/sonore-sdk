@@ -376,7 +376,8 @@ struct UiInstance {
   Lv2UiController controller = nullptr;
   const Lv2UiTouch* touch = nullptr;
   double scale = 1.0; ///< Device pixels in a logical one, as the host said.
-  /** What the page said, waiting to be handed to the host on the next idle().
+  /** What the page said, waiting to be handed to the host on the next idle(),
+   *  or before the page is another one or gone.
    *  The WebView delivers its messages on its own callback and the host owns
    *  the thread that may call write_function, so the two are kept apart by
    *  the same lock-free queue the other wrappers use. */
@@ -981,8 +982,10 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor* d, const char* pluginUri,
 inline void cleanup(Lv2UiHandle handle) {
   if (!handle) return;
   const OpenUi open = *(OpenUi*) handle;
-  delete (OpenUi*) handle;
+  // Deleted last: the page's last edits are written on the way out, and a host
+  // may say each of them back through this handle before the write returns.
   SONORE_LV2_EITHER(cleanup(open.ui));
+  delete (OpenUi*) handle;
 }
 
 inline void portEvent(Lv2UiHandle handle, uint32_t portIndex, uint32_t bufferSize, uint32_t format,
