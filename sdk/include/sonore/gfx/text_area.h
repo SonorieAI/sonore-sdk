@@ -506,7 +506,8 @@ public:
     }
     g.setColour(isEnabled() ? lf.text() : lf.dimText());
     for (size_t k = first; k < last; ++k)
-      if (!lineText(k).empty()) font().draw(g, lineText(k), inner.x, lineTop(k) + baselineOffset());
+      if (!lineText(k).empty())
+        font().draw(g, lineText(k), inner.x, lineTop(k) + baselineOffset(), all[k].direction);
     // The composition, underlined character by character -- it may wrap --
     // with the clause being converted heavier.
     if (composing.isActive()) {
@@ -563,6 +564,7 @@ private:
    *  where the next begins. */
   struct Line {
     size_t begin = 0, end = 0, next = 0;
+    BidiDirection direction = BidiDirection::Auto; // its paragraph's
   };
 
   Rect innerBounds() const { return localBounds().reduced(kPadding, 4.0f); }
@@ -591,7 +593,7 @@ private:
     const std::vector<uint32_t>& text = shown();
     const size_t n = text.size();
     for (const Font::WrappedLine& l : f.wrapLines(encode(text.begin(), text.end()), (std::max)(width, 1.0f)))
-      lines_.push_back({l.begin, l.end, l.next});
+      lines_.push_back({l.begin, l.end, l.next, l.direction});
     if (lines_.empty()) lines_.push_back({0, 0, 0});
     // Text that ends with a line break has an empty line after it, where the
     // caret goes.
@@ -606,7 +608,7 @@ private:
     const Line& line = lines()[k];
     if (!laidOut_[k]) {
       texts_[k] = encode(shown().begin() + (long) line.begin, shown().begin() + (long) line.end);
-      layouts_[k] = font().layoutCharacters(texts_[k]);
+      layouts_[k] = font().layoutCharacters(texts_[k], line.direction);
       laidOut_[k] = 1;
     }
     return texts_[k];
