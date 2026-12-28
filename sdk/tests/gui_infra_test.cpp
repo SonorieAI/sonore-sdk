@@ -768,6 +768,85 @@ static void testPointerInput() {
 #endif
 }
 
+// ── A component deleted by one of its mouse listeners ───────────────────────
+
+/** Deletes a component when it hears a press or a release. */
+struct Closes : MouseListener {
+  std::unique_ptr<Component>* what = nullptr;
+  bool onPress = false;
+  void mouseDown(const MouseEvent&) override {
+    if (onPress) what->reset();
+  }
+  void mouseUp(const MouseEvent&) override {
+    if (!onPress) what->reset();
+  }
+};
+
+/** Counts what it is told, and asks the component it is told about. */
+struct Asks : MouseListener {
+  int downs = 0, ups = 0;
+  float width = 0.0f;
+  void mouseDown(const MouseEvent& e) override {
+    ++downs;
+    width = e.eventComponent->bounds().w;
+  }
+  void mouseUp(const MouseEvent& e) override {
+    ++ups;
+    width = e.eventComponent->bounds().w;
+  }
+};
+
+static void testListenerDeletesComponent() {
+  section("MouseListener: one of them deletes the component");
+  for (const bool onPress : {true, false}) {
+    Component root;
+    root.setBounds({0, 0, 200, 200});
+    auto panel = std::make_unique<Component>();
+    panel->setBounds({0, 0, 50, 50});
+    root.addChild(panel.get());
+    Asks before, after;
+    Closes closes;
+    closes.what = &panel;
+    closes.onPress = onPress;
+    panel->addMouseListener(&before, false);
+    panel->addMouseListener(&closes, false);
+    root.addMouseListener(&after, true); // told after the panel's own
+    MouseRouter router(root);
+    router.mouseDown({10, 10});
+    router.mouseUp({10, 10});
+    // The listeners after it were handed the freed panel as eventComponent.
+    if (onPress)
+      check(!panel && before.downs == 1 && after.downs == 0 && after.ups == 0,
+            "deleted on the press: the listeners after are not told of a component that is gone");
+    else
+      check(!panel && before.ups == 1 && after.downs == 1 && after.width == 50.0f && after.ups == 0,
+            "deleted on the release: told of the press, not of the release");
+  }
+  // The SDK's own nested listener, in a list whose row goes on the press.
+  Component root;
+  root.setBounds({0, 0, 200, 200});
+  Viewport viewport;
+  viewport.setBounds({0, 0, 200, 200});
+  Component content;
+  content.setBounds({0, 0, 190, 2000});
+  auto row = std::make_unique<Component>();
+  row->setBounds({0, 0, 190, 40});
+  content.addChild(row.get());
+  viewport.setViewedComponent(&content);
+  root.addChild(&viewport);
+  ViewportDragScroller scroller(viewport, ViewportDragScroller::ScrollOnDragMode::all);
+  scroller.setTicksFromVBlank(false);
+  Closes closes;
+  closes.what = &row;
+  closes.onPress = true;
+  row->addMouseListener(&closes, false);
+  MouseRouter router(root);
+  router.mouseDown({100, 20});
+  router.mouseMove({100, 10});
+  router.mouseUp({100, 10});
+  check(!row && !scroller.isScrolling(), "a row deleted by its listener under a ViewportDragScroller");
+}
+
 // ── 5. MouseInactivityDetector ──────────────────────────────────────────────
 
 static void testInactivity() {
@@ -2076,6 +2155,7 @@ int main() {
   testLooks();
   testDrawable();
   testPointerInput();
+  testListenerDeletesComponent();
   testInactivity();
   testTextDrag();
   testRelative();
