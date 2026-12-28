@@ -37375,6 +37375,33 @@ static void testPhaseVocoder() {
     std::snprintf(l, sizeof(l), "a pitch corrector never given a rate still glides to its target (first step %.5f)", first);
     check(first > 0.99f && first < 1.0f, l);
   }
+
+  // High notes leave as late as low ones. A grain needs the mark a delay
+  // back, and only 32 were kept: under about 750 Hz that spans the delay, but
+  // at 1400 Hz the oldest was half way, and the note came out 18 ms before
+  // latencySamples() said.
+  {
+    double worstMs = 0.0;
+    for (float floorHz : {60.0f, 40.0f})
+      for (double hz : {440.0, 880.0, 1396.9}) {
+        auto pc = std::make_unique<sonore::PitchCorrector>();
+        pc->setRange(floorHz, 1500.0f);
+        pc->setSampleRate(48000.0f);
+        // A held note whose level steps up at a known sample.
+        const int at = 24000;
+        std::vector<float> y(36000);
+        for (int i = 0; i < (int) y.size(); ++i)
+          y[(size_t) i] = pc->process((i < at ? 0.1f : 0.5f) * (float) std::sin(2.0 * kTestPi * hz * i / 48000.0));
+        int out = 0;
+        for (int i = at; i < (int) y.size() && out == 0; ++i)
+          if (std::fabs(y[(size_t) i]) > 0.3f) out = i;
+        worstMs = std::max(worstMs, std::fabs(out - at - pc->latencySamples()) / 48.0);
+      }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a pitch corrector is latencySamples() late up to 1400 Hz, whatever its floor (worst %.1f ms off)",
+                  worstMs);
+    check(worstMs < 2.0, l);
+  }
 }
 
 // ── Spring reverb ─────────────────────────────────────────────────────────────
