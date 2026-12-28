@@ -24778,6 +24778,34 @@ static void testGfxSvgDocuments() {
         "mask=\"url(#m)\"/></svg>");
     const Bitmap m = render(masked, 10, 10);
     check(m.pixelAt(2, 5).g == 255 && m.pixelAt(7, 5).a == 0, "a mask shows what it covers");
+
+    // What is masked is the picture an element makes. Each shape was masked on
+    // its own, and the one underneath showed through the one on top.
+    const auto under = [&](const std::string& body) {
+      const Drawable d = Drawable::parse(
+          "<svg viewBox=\"0 0 10 10\"><mask id=\"m\"><rect width=\"10\" height=\"10\" fill=\"#808080\"/></mask>"
+          "<symbol id=\"s\" mask=\"url(#m)\"><rect width=\"10\" height=\"10\" fill=\"red\"/>"
+          "<rect width=\"10\" height=\"10\" fill=\"blue\"/></symbol>" + body + "</svg>");
+      return render(d, 10, 10).pixelAt(5, 5);
+    };
+    const auto halfBlue = [](PremulColour c, int alpha) {
+      return c.r == 0 && std::abs(c.b - alpha) <= 2 && std::abs(c.a - alpha) <= 2;
+    };
+    const std::string two = "<rect width=\"10\" height=\"10\" fill=\"red\"/><rect width=\"10\" height=\"10\" fill=\"blue\"/>";
+    const PremulColour grouped = under("<g mask=\"url(#m)\">" + two + "</g>");
+    std::snprintf(msg, sizeof(msg), "a half-masked group is one picture: (%d,%d,%d,%d)", grouped.r, grouped.g, grouped.b, grouped.a);
+    check(halfBlue(grouped, 128), msg);
+    check(halfBlue(under("<rect x=\"2\" y=\"2\" width=\"6\" height=\"6\" fill=\"red\" stroke=\"blue\" stroke-width=\"8\" "
+                         "mask=\"url(#m)\"/>"), 128),
+          "and so is a shape with a fill and a stroke");
+    check(halfBlue(under("<use href=\"#s\" width=\"10\" height=\"10\"/>"), 128), "and a symbol");
+    check(halfBlue(under("<g mask=\"url(#m)\" opacity=\"0.5\">" + two + "</g>"), 64) &&
+              halfBlue(under("<rect width=\"10\" height=\"10\" fill=\"blue\" mask=\"url(#m)\" opacity=\"0.5\"/>"), 64),
+          "an opacity beside the mask counts once");
+    const Drawable root = Drawable::parse(
+        "<svg viewBox=\"0 0 10 10\" mask=\"url(#m)\"><mask id=\"m\"><rect width=\"10\" height=\"10\" fill=\"#808080\"/>"
+        "</mask>" + two + "</svg>");
+    check(halfBlue(render(root, 10, 10).pixelAt(5, 5), 128), "and a mask on the root");
   }
 
   // -- The box a clip or a mask is measured in, and the space it is in --
@@ -24841,6 +24869,38 @@ static void testGfxSvgDocuments() {
     is(ink("<rect class=\"on\" width=\"60\" height=\"20\"/>"), 400, "a clip from a class");
     is(ink("<rect class=\"on off\" width=\"60\" height=\"20\"/>"), 1200, "clip-path: none over it");
     is(ink("<rect mask=\"url(#m)\" style=\"mask:none\" width=\"60\" height=\"20\"/>"), 1200, "mask: none over an attribute");
+    // A clip-path on a <clipPath>, or on what is in one, cuts it: it was not
+    // read, and what should have been cut away was drawn.
+    const auto clipped = [&](const std::string& clip) {
+      return ink("<defs>" + clip + "</defs><rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>");
+    };
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#c)\"><rect width=\"60\" height=\"10\"/></clipPath>"), 200,
+       "a clip-path on a <clipPath>");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#c)\" transform=\"translate(10)\"><rect width=\"60\" height=\"10\"/>"
+               "</clipPath>"), 100, "...which that one's transform does not move");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#half)\"><rect width=\"60\" height=\"10\"/></clipPath>"), 500,
+       "...and which is measured by the element clipped");
+    is(clipped("<clipPath id=\"b\"><rect width=\"60\" height=\"10\" clip-path=\"url(#c)\"/></clipPath>"), 200,
+       "a clip-path on the shape in one");
+    is(clipped("<clipPath id=\"b\"><rect width=\"60\" height=\"10\" clip-path=\"url(#c)\"/>"
+               "<rect y=\"50\" width=\"60\" height=\"10\"/></clipPath>"), 800, "...on one of two, which leaves the other whole");
+    is(clipped("<clipPath id=\"b\"><use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#c)\"/></clipPath>"), 400,
+       "...on a <use>, moved with it");
+    is(clipped("<rect id=\"q\" width=\"60\" height=\"20\" clip-path=\"url(#c)\"/><clipPath id=\"b\">"
+               "<use xlink:href=\"#q\" clip-path=\"url(#half)\"/></clipPath>"), 400, "...on a <use> and on its target");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#b)\"><rect width=\"60\" height=\"10\" clip-path=\"url(#b)\"/></clipPath>"),
+       600, "and one that names itself ends");
+    // "M50 50z" is a dot under a round cap, and so is a polygon of one point.
+    is(ink("<path d=\"M50 50z\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 1257, "a closed point");
+    is(ink("<polygon points=\"50,50\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 1257,
+       "a polygon of one point");
+    is(ink("<polyline points=\"50,50\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 0,
+       "a polyline of one");
+    // An em is the element's own font size, wherever it is written.
+    is(ink("<path d=\"M0 50H100\" stroke=\"#000\" stroke-width=\"1em\" font-size=\"40\"/>"), 4000, "a stroke 1em wide");
+    is(ink("<g font-size=\"40\"><rect width=\"1em\" height=\"0.5em\"/></g>"), 800, "a rect in ems");
+    is(ink("<path d=\"M0 50H100\" stroke=\"#000\" stroke-width=\"1em\" font-size=\"10\" style=\"font-size:2em\"/>"), 3200,
+       "a font-size of 2em is twice the parent's, not twice the one it overrides");
     // The root's own, in the space outside its viewBox.
     const std::string whole = "<rect width=\"100\" height=\"100\"/>";
     is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0.5\""), 5020, "opacity on the root");
@@ -24853,6 +24913,29 @@ static void testGfxSvgDocuments() {
     is(ink("<rect width=\"30\" height=\"50\"/>",
            "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#half)\""),
        5000, "...and in its width and height's units");
+  }
+
+  // -- What a property means does not depend on what was written before it --
+  {
+    const auto filled = [&](const std::string& body) {
+      const PremulColour c = render(Drawable::parse("<svg viewBox=\"0 0 10 10\">" + body + "</svg>"), 10, 10).pixelAt(5, 5);
+      return c.r == 255 && c.b == 0 ? "red" : (c.b == 255 && c.r == 0 ? "blue" : (c.a == 255 ? "black" : "other"));
+    };
+    const auto stop = [&](const std::string& gradient, const std::string& attributes, const std::string& shape) {
+      return std::string(filled("<g color=\"red\"><linearGradient id=\"g\"" + gradient + "><stop " + attributes +
+                                "/></linearGradient></g><rect width=\"10\" height=\"10\" fill=\"url(#g)\"" + shape + "/>"));
+    };
+    check(stop("", "stop-color=\"currentColor\" color=\"blue\"", "") == "blue" &&
+              stop("", "color=\"blue\" stop-color=\"currentColor\"", "") == "blue",
+          "a stop in currentColor is in its own colour, before it or after");
+    check(stop("", "stop-color=\"currentColor\"", " color=\"blue\"") == "red" &&
+              stop(" color=\"blue\"", "stop-color=\"currentColor\"", "") == "blue",
+          "and without one in its gradient's, not in that of the shape it paints");
+    const std::string box = "width=\"10\" height=\"10\"";
+    check(std::string(filled("<g fill=\"red\"><rect " + box + " fill=\"blue\" style=\"fill:inherit\"/></g>")) == "red" &&
+              std::string(filled("<g color=\"red\"><rect " + box + " fill=\"currentColor\" color=\"blue\" "
+                                 "style=\"color:inherit\"/></g>")) == "red",
+          "inherit is the parent's value, whatever it overrides");
   }
 
   // -- Colours as CSS spells them --

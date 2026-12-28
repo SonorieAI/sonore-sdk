@@ -901,6 +901,30 @@ void testSvgText() {
     check(found({3, 0}) == 0, "a width that is not one is taken as normal");
   }
   {
+    // Spacing in ems is in ems of the element's own size, before or after it.
+    const auto width = [&](const char* attributes) {
+      const Drawable d = Drawable::parse(std::string("<svg viewBox='0 0 400 60'><g font-size='10'><text y='50' "
+                                                     "font-family='Sonore Text' ") + attributes + ">a b</text></g></svg>", fonts);
+      Bitmap b(400, 60);
+      {
+        Graphics g(b);
+        d.draw(g, Rect(0.0f, 0.0f, 400.0f, 60.0f));
+      }
+      return inkBox(b).w;
+    };
+    const float letters = width("font-size='40' letter-spacing='1em'"), words = width("font-size='40' word-spacing='1em'");
+    check(letters > 100.0f && width("letter-spacing='1em' font-size='40'") == letters &&
+              width("style='letter-spacing:1em;font-size:40px'") == letters,
+          "letter-spacing in ems does not depend on where the font-size is written");
+    check(words > 60.0f && width("word-spacing='1em' font-size='40'") == words, "nor does word-spacing");
+    const Drawable d = Drawable::parse(
+        "<svg viewBox='0 0 10 10'><text font-family='Sonore Text' font-size='30' style='font-size:2em'>a</text>"
+        "<text font-family='Sonore Text' font-weight='700' style='font-weight:lighter'>b</text></svg>", fonts);
+    check(d.numTexts() == 2 && std::fabs(d.textAt(0).getFont().height() - 32.0f) < 1e-3f &&
+              d.textAt(1).getFont().typeface() == fonts.match("Sonore Text", 100).typeface,
+          "and a size in ems or a lighter weight is the parent's, not of one it overrides");
+  }
+  {
     // DrawableText on its own: in a box, justified, turned with it.
     DrawableText t;
     t.setText("Abc");
