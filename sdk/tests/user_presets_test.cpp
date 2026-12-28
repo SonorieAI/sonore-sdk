@@ -50,8 +50,11 @@
 #include <vector>
 
 #if defined(__linux__)
-#include <sys/stat.h>
 #include <sys/wait.h>
+#endif
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "temp_path.h"
@@ -573,6 +576,82 @@ void testStore(const std::string& root) {
  * list is always a little old. And what a manager takes for "the preset you
  * are on" when that came from somewhere else, because Save writes over it.
  */
+/** A file nobody else can open while this is there: held open to itself on
+ *  Windows, and one that may not be read elsewhere. */
+class Shut {
+public:
+#if defined(_WIN32)
+  explicit Shut(const std::string& path)
+      : file_(CreateFileW(pathio::widenPath(path.c_str()).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr)) {}
+  ~Shut() { CloseHandle(file_); }
+  bool works() const { return file_ != INVALID_HANDLE_VALUE; }
+#else
+  explicit Shut(const std::string& path) : path_(path) { ::chmod(path.c_str(), 0); }
+  ~Shut() { ::chmod(path_.c_str(), 0644); }
+  bool works() const { return ::access(path_.c_str(), R_OK) != 0; } // not for an administrator
+#endif
+  Shut(const Shut&) = delete;
+  Shut& operator=(const Shut&) = delete;
+
+private:
+#if defined(_WIN32)
+  HANDLE file_;
+#else
+  std::string path_;
+#endif
+};
+
+void testShutFile(const std::string& root) {
+  std::printf("a preset that cannot be read just now\n");
+  UserPresetStore store;
+  store.setFolder(joinPath(root, "shut"));
+  store.setPluginId("com.test.shut");
+  using IfExists = UserPresetStore::IfExists;
+  std::string path, why;
+  check(store.save("Bass", fakeState(1), IfExists::Fail, &path, &why), "a preset saves");
+  UserPresetStore opened; // as the plugin opens while a backup has the file
+  opened.setFolder(store.folder());
+  opened.setPluginId("com.test.shut");
+  {
+    const Shut shut(path);
+    if (!shut.works()) {
+      std::printf("  ---- run as somebody who can open anything: not checked ----\n");
+      return;
+    }
+    opened.rescan();
+    check(opened.entries().empty() && opened.refused().size() == 1, "it is refused while it cannot be opened");
+    for (const IfExists how : {IfExists::Replace, IfExists::Fail}) {
+      why.clear();
+      const bool saved = opened.save("bass", fakeState(2), how, nullptr, &why);
+      check(!saved && why.find("could not be read") != std::string::npos,
+            "and a second of its name is not saved beside it: \"" + why + "\"");
+    }
+    check(opened.save("Bass", fakeState(3), IfExists::KeepBoth) && opened.indexOfName("Bass (2)") >= 0,
+          "but to keep both, which is \"Bass (2)\"");
+  }
+  check(opened.rescan() && opened.entries().size() == 2 && opened.indexOfName("Bass") >= 0,
+        "and it is back at the next scan once it can be read");
+#if defined(_WIN32)
+  // Open to all, and its bytes refused: a lock on them, or a cloud drive that
+  // cannot fetch them.
+  const HANDLE file = CreateFileW(pathio::widenPath(path.c_str()).c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  for (const DWORD from : {0u, 30u}) {
+    const bool locked = LockFile(file, from, 0, 1 << 20, 0) != 0;
+    UserPresetStore late;
+    late.setFolder(store.folder());
+    late.setPluginId("com.test.shut");
+    late.rescan();
+    const bool refused = late.indexOfName("Bass") < 0 && late.refused().size() == 1;
+    UnlockFile(file, from, 0, 1 << 20, 0);
+    late.rescan();
+    check(locked && refused && late.indexOfName("Bass") >= 0,
+          "and so is one that opened and would not read, from byte " + std::to_string(from));
+  }
+  CloseHandle(file);
+#endif
+}
+
 void testTwoInstances(const std::string& root) {
   std::printf("two instances, one folder\n");
   const std::string folder = joinPath(root, "shared");
@@ -2081,6 +2160,7 @@ int main() {
   testFormat();
   testStore(root);
   testTwoInstances(root);
+  testShutFile(root);
   testPlugin(root);
   testStateContext();
   testVst3PresetStream();
