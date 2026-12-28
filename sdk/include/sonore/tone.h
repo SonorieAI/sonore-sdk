@@ -170,6 +170,10 @@ private:
  * asymptote reaches them. The default parts give +/-21 dB of bass at DC with
  * a 145 Hz turnover and +/-14 dB of treble at the top, which is the classic
  * hi-fi range; a different flavour is a different set of parts.
+ *
+ * The pots glide once audio runs (see Glide), the network worked out again
+ * every 16 samples of it: landed in one sample, a pot turned a little every
+ * block stepped a bass note 19 times its natural bend at each.
  */
 class Baxandall {
 public:
@@ -191,6 +195,8 @@ public:
    *  again after it, for the readings they promise. */
   void setSampleRate(float sr) {
     sr_ = ::sonore::detail::usableSampleRate(sr);
+    bassGlide_.setSampleRate(sr_ / (float) kUpdateEvery);
+    trebleGlide_.setSampleRate(sr_ / (float) kUpdateEvery);
     update();
   }
   /** Other parts: a different flavour of the same network. Nothing checks
@@ -202,31 +208,37 @@ public:
     update();
   }
   /** Pot positions, 0..1: cut, flat at 0.5, boost. */
-  void setBassPot(float p) { bass_ = clampf(p, 0.0f, 1.0f); update(); }
+  void setBassPot(float p) { bass_ = clampf(p, 0.0f, 1.0f); turn(bassGlide_, bass_); }
   /** The treble pot, 0..1 the same way. */
-  void setTreblePot(float p) { treble_ = clampf(p, 0.0f, 1.0f); update(); }
+  void setTreblePot(float p) { treble_ = clampf(p, 0.0f, 1.0f); turn(trebleGlide_, treble_); }
   /** Decibels AT 30 Hz: the pot is placed by bisection on the filter's own
    *  response, so the number on the knob is what a meter reads at the bottom
    *  of the band rather than an asymptote the shelf never quite reaches. The
    *  response is monotone in the pot, which is what makes bisection exact. */
-  void setBass(float db) { bass_ = seek(true, clampf(db, -30.0f, 30.0f), 30.0); update(); }
+  void setBass(float db) { bass_ = seek(true, clampf(db, -30.0f, 30.0f), 30.0); turn(bassGlide_, bass_); }
   /** Decibels at 15 kHz, the same way. */
-  void setTreble(float db) { treble_ = seek(false, clampf(db, -30.0f, 30.0f), 15000.0); update(); }
+  void setTreble(float db) { treble_ = seek(false, clampf(db, -30.0f, 30.0f), 15000.0); turn(trebleGlide_, treble_); }
   /** The bass pot's position, 0..1 (0.5 flat): as set, or where setBass()
    *  placed it. */
   float bassPot() const { return bass_; }
   /** The treble pot's position, 0..1 (0.5 flat): as set, or where
    *  setTreble() placed it. */
   float treblePot() const { return treble_; }
-  /** Clear the filter's state; parts and pots stay. */
+  /** Clear the filter's state and land the pots; parts and pots stay. */
   void reset() {
-    for (Arm* arm : {&bassIn_, &trebleIn_, &bassOut_, &trebleOut_}) arm->held = 0.0;
+    empty();
+    bassGlide_.snap();
+    trebleGlide_.snap();
+    counter_ = 0;
+    moving_ = true;
+    update();
   }
 
   /** [audio-thread] One sample through the network, in double.
    *  Allocation-free. A non-finite result comes out as 0, and the state drops
    *  the NaN, so the next finite input is filtered normally. */
   inline float process(float x) {
+    if (moving_ && --counter_ < 0) glide();
     // The amplifier holds the wiper at ground, so what the input's two arms
     // take is what the output has to drive through the other two.
     const double in = x;
@@ -234,7 +246,7 @@ public:
                      (bassOut_.k * bassOut_.held + trebleOut_.k * trebleOut_.held);
     // One NaN or infinity would stay in the capacitors for good.
     if (!std::isfinite(y)) {
-      reset();
+      empty();
       return 0.0f;
     }
     bassIn_.step(in);
@@ -244,8 +256,8 @@ public:
     return (float) y;
   }
 
-  /** |H(jw)| of the circuit in dB, from the same polynomials the digital
-   *  filter came from. */
+  /** |H(jw)| of the circuit in dB at the pots' settings, from the same
+   *  polynomials the digital filter comes from. */
   double analogMagnitudeDb(double hz) const {
     const double w = 2.0 * 3.14159265358979323846 * hz;
     double nr = 0.0, ni = 0.0, dr = 0.0, di = 0.0;
@@ -318,14 +330,38 @@ private:
     return (float) (0.5 * (lo + hi));
   }
 
+  static constexpr int kUpdateEvery = 16;
+  void empty() {
+    for (Arm* arm : {&bassIn_, &trebleIn_, &bassOut_, &trebleOut_}) arm->held = 0.0;
+  }
+  void turn(Glide& pot, float to) {
+    pot.set(to);
+    if (!pot.running) {
+      update();
+      return;
+    }
+    buildAnalog();
+    if (pot.now != pot.target) moving_ = true;
+  }
+  void glide() {
+    counter_ = kUpdateEvery - 1;
+    bassGlide_.next();
+    trebleGlide_.next();
+    placeArms();
+    moving_ = bassGlide_.now != bassGlide_.target || trebleGlide_.now != trebleGlide_.target;
+  }
   void update() {
     buildAnalog();
+    placeArms();
+  }
+  void placeArms() {
+    const float bass = bassGlide_.now, treble = trebleGlide_.now;
     // The bilinear transform of the same circuit, a capacitor at a time.
     const double gB = 2.0 * (double) sr_ * parts_.cBass, gT = 2.0 * (double) sr_ * parts_.cTreble;
-    const double gIn = bassIn_.setBass(parts_.rIn, bassHalf(true), gB) +
-                       trebleIn_.setTreble(parts_.rTrebleEnd + (1.0 - treble_) * parts_.rTreble, gT);
-    const double gOut = bassOut_.setBass(parts_.rFeedback, bassHalf(false), gB) +
-                        trebleOut_.setTreble(parts_.rTrebleEnd + (double) treble_ * parts_.rTreble, gT);
+    const double gIn = bassIn_.setBass(parts_.rIn, bassHalf(bass, true), gB) +
+                       trebleIn_.setTreble(parts_.rTrebleEnd + (1.0 - treble) * parts_.rTreble, gT);
+    const double gOut = bassOut_.setBass(parts_.rFeedback, bassHalf(bass, false), gB) +
+                        trebleOut_.setTreble(parts_.rTrebleEnd + (double) treble * parts_.rTreble, gT);
     // The amplifier inverts; a tone control in a plugin should not.
     through_ = gIn / gOut;
     for (Arm* arm : {&bassIn_, &trebleIn_, &bassOut_, &trebleOut_}) arm->k /= gOut;
@@ -337,8 +373,8 @@ private:
    *  across that half drops out of the circuit, which the bilinear transform
    *  turns into a pole exactly on z = -1: a turn of the knob to its stop left
    *  a tone at half the sample rate, up to +5 dBFS, that never died. */
-  double bassHalf(bool input) const {
-    return (std::max)(input ? 1.0 - (double) bass_ : (double) bass_, 1e-4) * parts_.rBass;
+  double bassHalf(float pot, bool input) const {
+    return (std::max)(input ? 1.0 - (double) pot : (double) pot, 1e-4) * parts_.rBass;
   }
 
   /** |H(e^jw)| in dB of fourth-order coefficients, at `hz` and this rate. */
@@ -361,7 +397,7 @@ private:
     const double rT = parts_.rTreble, cT = parts_.cTreble, rE = parts_.rTrebleEnd;
     // Pot halves. Position 1 puts the wiper at the input end: the input arm
     // is short (R_u = 0) and the feedback arm long, which is boost.
-    const double rU = bassHalf(true), rL = bassHalf(false);
+    const double rU = bassHalf(bass_, true), rL = bassHalf(bass_, false);
     const double rTu = (1.0 - treble_) * rT, rTl = treble_ * rT;
     // Each arm as numerator/denominator in s. Bass: 1/(R + R_half || 1/sC)
     // = (1 + s R_half C)/(R + R_half + s R R_half C). Treble: sC/(1 + sC(R_e + R_half)).
@@ -385,7 +421,10 @@ private:
   }
 
   Components parts_{};
-  float sr_ = 48000.0f, bass_ = 0.5f, treble_ = 0.5f;
+  float sr_ = 48000.0f, bass_ = 0.5f, treble_ = 0.5f; // the pots as set
+  Glide bassGlide_{0.5f, 0.5f}, trebleGlide_{0.5f, 0.5f}; // ...and on their way there
+  int counter_ = 0;     // samples to the next design while they glide
+  bool moving_ = true;  // a glide has somewhere to go, or has not begun
   double sb_[5]{}, sa_[5]{};
   Arm bassIn_, trebleIn_, bassOut_, trebleOut_;
   double through_ = 1.0;

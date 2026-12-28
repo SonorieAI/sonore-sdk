@@ -43738,6 +43738,30 @@ static void testGainControlsGlide() {
                 "(x%.2f x%.2f x%.2f x%.2f x%.2f x%.2f)", fetIn, vcaThr, vcaMake, optoMake, exThr, tsLevel);
   check(fetIn < 1.5 && vcaThr < 1.5 && vcaMake < 1.5 && optoMake < 1.5 && exThr < 1.5 && tsLevel < 1.5, l);
 
+  // A screamer's tone weighs a clipped low note against its harmonics: from
+  // one end to the other in one sample was 14 times the note's own bend.
+  {
+    double worst = 0.0;
+    for (int phase = 0; phase < 8; ++phase) {
+      ts->setLevel(0.5f);
+      ts->setTone(0.0f);
+      ts->reset();
+      double own = 0.0, atTurn = 0.0, y1 = 0.0, y2 = 0.0;
+      const int turned = 24000 + phase * 60;
+      for (int n = 0; n < 48000; ++n) {
+        if (n == turned) ts->setTone(1.0f);
+        const double y = ts->process(0.4f * (float) std::sin(2.0 * kTestPi * 100.0 * n / sr)), bend = std::fabs(y - 2.0 * y1 + y2);
+        y2 = y1;
+        y1 = y;
+        if ((n > 12000 && n < turned) || n > 40000) own = std::max(own, bend);
+        else if (n >= turned && n < turned + 9600) atTurn = std::max(atTurn, bend);
+      }
+      worst = std::max(worst, atTurn / own);
+    }
+    std::snprintf(l, sizeof(l), "a screamer's tone glides (sharpest bend x%.1f the note's own)", worst);
+    check(worst < 2.0, l);
+  }
+
   // A glide lands, in float as in double. The last steps are too small to move
   // a float: it stopped 5e-4 short of -30 dB at 48 kHz, and a compressor or a
   // passive eq whose control had moved once worked at gliding until its reset.
@@ -44367,6 +44391,41 @@ static void testTurnedWhilePlaying() {
       std::snprintf(msg, sizeof(msg), "nor %s (%.2f), and nothing goes on into the silence after it (%.1e)",
                     which == 0 ? "a Baxandall" : "a tone stack", loud, left);
       check(loud < (which == 0 ? 5.0f : 0.8f) && left < 1e-5f, msg);
+    }
+
+    // A knob drawn from one end to the other in a second, a little of it every
+    // block. The output's sharpest bend at a turn, against its sharpest between
+    // two: a control that lands in one sample ticks at every block.
+    const auto drawn = [&](const char* what, bool hits, auto process, auto turn) {
+      double at = 0.0, between = 0.0, y1 = 0.0, y2 = 0.0;
+      for (int i = 0; i < 96000; ++i) {
+        if (i >= 48000 && i % 512 == 0) turn((float) (i - 48000) / 48000.0f);
+        const double hit = std::fmod(i / 48000.0, 0.5);
+        const float x = hits ? (float) (0.5 * std::exp(-hit * 5.0) * std::sin(2.0 * kTestPi * 80.0 * i / 48000.0))
+                             : 0.4f * (float) std::sin(2.0 * kTestPi * 110.0 * i / 48000.0);
+        const double y = process(x), bend = std::fabs(y - 2.0 * y1 + y2);
+        y2 = y1;
+        y1 = y;
+        if (i < 48600 || (hits && i % 24000 < 600)) continue; // the strokes themselves
+        if (i % 512 < 3) at = std::max(at, bend);
+        else if (i % 512 > 200) between = std::max(between, bend);
+      }
+      std::snprintf(msg, sizeof(msg), "%s turned a little every block does not tick (bend x%.1f)", what, at / between);
+      check(at < 3.0 * between, msg);
+    };
+    {
+      sonore::TransientShaper attack, sustain;
+      attack.setSampleRate(48000.0f);
+      sustain.setSampleRate(48000.0f);
+      drawn("a transient shaper's attack", true, [&](float x) { return attack.process(x); }, [&](float v) { attack.setAttack(v); });
+      drawn("a transient shaper's sustain", true, [&](float x) { return sustain.process(x); }, [&](float v) { sustain.setSustain(v); });
+      sonore::Baxandall bax;
+      bax.setSampleRate(48000.0f);
+      bax.setBassPot(0.0f);
+      drawn("a Baxandall's bass", false, [&](float x) { return bax.process(x); }, [&](float v) { bax.setBassPot(v); });
+      sonore::FormantFilter vowel;
+      vowel.setSampleRate(48000.0f);
+      drawn("a formant filter's vowel", false, [&](float x) { return vowel.process(x); }, [&](float v) { vowel.setVowel(4.0f * v); });
     }
 
     // A tube's circuit is a new idle point. Before anything has played, that
