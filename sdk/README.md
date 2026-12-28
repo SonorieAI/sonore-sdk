@@ -380,9 +380,10 @@ one of them. For more than one of MIDI, a sidechain and aux outputs, declare the
 
 `process(AudioBlock<double>&, const float*)` carries none of these. A DSP that
 takes any of them runs in 64 bits through
-`process(sonore::ProcessContextT<double>& ctx, const float* p)`. The plain 64-bit
-form in such a DSP is a compile error that says so, and so are a MIDI form and a
-sidechain form with no `ProcessContext` form.
+`process(sonore::ProcessContextT<double>& ctx, const float* p)`. Without that one,
+the plain 64-bit form beside a MIDI, sidechain or `ProcessContext` form is a
+compile error that says so. So are a MIDI form and a sidechain form with no
+`ProcessContext` form.
 
 **What runs where.** `process()` and `reset()` run on the audio thread:
 nothing there may allocate, lock or touch a file. `prepare()` is where

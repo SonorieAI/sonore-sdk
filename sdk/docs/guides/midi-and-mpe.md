@@ -34,14 +34,18 @@ the plugin asks for a MIDI input; until it does, the host offers none and
 - for one that only reads it, the three-argument form above declared beside the
   `ProcessContext` form, which is then never called.
 
+The browser preview does not know the descriptor and hands the notes to every
+`ProcessContext` form, so an effect that forgot to ask gets them there and not
+in a host.
+
 A MIDI-taking effect written with the three-argument form alone has asked. As an
 Audio Unit, either kind needs `AU_TYPE aumf` (a music effect): a host sends no
 MIDI to an `aufx`.
 
 Only one form is called for a block, so the three-argument form and the sidechain
 form without a `ProcessContext` form do not compile. Nor does the plain 64-bit
-form, `process(sonore::AudioBlock<double>& io, const float* p)`, in a plugin that
-takes MIDI, a sidechain or aux outputs, as it is handed none of them: declare
+form, `process(sonore::AudioBlock<double>& io, const float* p)`, beside any of
+the three, as it is handed no MIDI, no sidechain and no aux outputs: declare
 `process(sonore::ProcessContextT<double>& ctx, const float* p)`.
 
 Each event in a `sonore::MidiBuffer` carries its frame within the block
