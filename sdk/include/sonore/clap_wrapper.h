@@ -1139,10 +1139,10 @@ struct Instance {
   /** Which key and channel each recent note_id was played on, so a note-off,
    *  a choke, an expression or a modulation that names only the id reaches
    *  that one note. A note takes its id's old slot, a free one, or past 64
-   *  the oldest, and keeps it until the host has let it go and the DSP has
-   *  reported it ended (NOTE_END): a pad held under a long run of shorter
-   *  notes keeps its name, and so does a note in its release. An id no slot
-   *  holds is ignored. */
+   *  the oldest the host has let go, and keeps it until the host has let it
+   *  go and the DSP has reported it ended (NOTE_END): a pad held under a long
+   *  run of shorter notes keeps its name, and so does a note in its release.
+   *  An id no slot holds is ignored. */
   struct NoteIdSlot {
     int32_t id = -1;
     int16_t key = -1, channel = -1;
@@ -1161,6 +1161,9 @@ struct Instance {
    *  host (NOTE_END). */
   NoteIdBuffer noteIdsIn;
   NoteIdBuffer endedNotes;
+  /** The block's note-offs that are chokes of one note, for the DSP
+   *  (ProcessContext::chokes). */
+  NoteIdBuffer chokesIn;
   /** The host's modulation: per note, for the DSP (ProcessContext::
    *  paramMods); for the whole plugin, an offset per parameter the wrapper
    *  adds to what the DSP is handed. Audio thread only. */
@@ -1777,13 +1780,19 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
         // The id's own slot if it has one -- a host may use an id again once
         // the note is released, and two slots under one id would steer an
         // event for the new note by the old note's key -- else a free one,
-        // else the oldest.
+        // else the oldest the host has let go, else the oldest. A DSP that
+        // reports no note ends never frees a slot, and the oldest alone was
+        // the pad still held: its note-off by id was then dropped.
         int pick = -1;
         for (int k = 0; k < 64 && pick < 0; ++k)
           if (inst->noteIds[k].id == e->note_id) pick = k;
         for (int k = 0; k < 64 && pick < 0; ++k) {
           const int at = (inst->noteIdNext + k) % 64;
           if (inst->noteIds[at].id < 0) pick = at;
+        }
+        for (int k = 0; k < 64 && pick < 0; ++k) {
+          const int at = (inst->noteIdNext + k) % 64;
+          if (inst->noteIds[at].released) pick = at;
         }
         if (pick < 0) pick = inst->noteIdNext;
         inst->noteIdNext = (pick + 1) % 64;
@@ -1850,6 +1859,9 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
           inst->midi.addEvent(MidiMessage::controlChange(ch, cc, 0), time);
         } else {
           inst->midi.addEvent(MidiMessage::noteOff(ch, key, MidiMessage::velocityFrom(e->velocity)), time);
+          // MIDI has no choke for one key, so the DSP is told beside it that
+          // this note-off is one: silence now, no release, no pedal.
+          if (hdr->type == CLAP_EVENT_NOTE_CHOKE) inst->chokesIn.add(time, key, ch, e->note_id);
         }
       }
       break;
@@ -1929,6 +1941,7 @@ inline void discardEvents(Instance* inst) {
   inst->midi.clear();
   inst->expression.clear();
   inst->noteIdsIn.clear();
+  inst->chokesIn.clear();
   inst->paramMods.clear();
 }
 
@@ -1963,15 +1976,19 @@ inline const float* dspParams(Instance* inst) {
 /** [audio-thread] The plugin-wide offsets of the parameters modulated per
  *  note, queued for the voices again: what was queued has just been thrown
  *  away (an activation, a reset, a block with no output), and a host does
- *  not resend a modulation that has not moved. */
+ *  not resend a modulation that has not moved. The offsets at 0 too: the
+ *  voices keep the last one they heard, and a 0 thrown away left every note
+ *  modulated. After the others, so that in a table with more of them than
+ *  the buffer holds it is a 0 that is dropped. */
 inline void requeueWideMods(Instance* inst) {
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
-    if (!kDesc.params[i].modulatablePerNote || inst->paramMod[i] == 0.0f) continue;
-    ParamModBuffer::Entry wide;
-    wide.param = i;
-    wide.amount = inst->paramMod[i];
-    inst->paramMods.addEvent(wide);
-  }
+  for (const bool zeros : {false, true})
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+      if (!kDesc.params[i].modulatablePerNote || (inst->paramMod[i] == 0.0f) != zeros) continue;
+      ParamModBuffer::Entry wide;
+      wide.param = i;
+      wide.amount = inst->paramMod[i];
+      inst->paramMods.addEvent(wide);
+    }
 }
 
 /** [audio-thread] MPE's channel-per-note MIDI into per-note expression, for a
@@ -4288,7 +4305,8 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
                                     inst->offline,
                                     &inst->noteIdsIn,
                                     &inst->endedNotes,
-                                    &inst->paramMods};
+                                    &inst->paramMods,
+                                    &inst->chokesIn};
       bypassCapture(inst->bypass, chans64, nch64, frames);
       inst->spectrumIn.push(chans64, nch64, frames); // what the DSP is about to hear
       trackNotes(inst->notes, ctx64.midi);
@@ -4366,7 +4384,8 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
                      inst->offline,
                      &inst->noteIdsIn,
                      &inst->endedNotes,
-                     &inst->paramMods};
+                     &inst->paramMods,
+                     &inst->chokesIn};
   // Stash the dry input, run the DSP, then crossfade back to the dry if the
   // host has engaged the bypass.
   //
