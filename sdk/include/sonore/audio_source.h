@@ -2029,13 +2029,20 @@ private:
       publish();
       epoch_.waitForBlocksInFlight();
     }
-    if (sourcePos_ != first) source_->setNextReadPosition(wrap_ > 0 ? first % wrap_ : first);
     AudioBlock<float> ring(ring_.channels(), (size_t) channels_, (size_t) capacity_);
-    const int slot = (int) ((first + shift_) % capacity_);
-    const int head = chunk < (capacity_ - slot) ? chunk : (capacity_ - slot);
-    source_->getNextAudioBlock(AudioSourceChannelInfo(&ring, slot, head));
-    if (head < chunk) source_->getNextAudioBlock(AudioSourceChannelInfo(&ring, 0, chunk - head));
-    sourcePos_ = last;
+    for (int done = 0; done < chunk;) {
+      // Never over the end of a pass in one read: looping switched off while
+      // the source was in it, what came after the end was silence, and it
+      // stayed here as the start of the next pass.
+      const int64_t frame = wrap_ > 0 ? (first + done) % wrap_ : first + done;
+      const int slot = (int) ((first + done + shift_) % capacity_);
+      int run = (std::min)(chunk - done, capacity_ - slot);
+      if (wrap_ > 0 && wrap_ - frame < run) run = (int) (wrap_ - frame);
+      if (sourcePos_ != frame) source_->setNextReadPosition(frame);
+      source_->getNextAudioBlock(AudioSourceChannelInfo(&ring, slot, run));
+      sourcePos_ = frame + run;
+      done += run;
+    }
     workerEnd_ = last;
     publish();
     readyCv_.notify_all();
@@ -2059,7 +2066,8 @@ private:
   std::atomic<bool> prepared_{false};
   std::atomic<uint64_t> underruns_{0};
   // The reader's own, touched only on its turn (or before it is registered).
-  int64_t workerStart_ = 0, workerEnd_ = 0, sourcePos_ = -1, lastPolled_ = 0;
+  int64_t workerStart_ = 0, workerEnd_ = 0, lastPolled_ = 0;
+  int64_t sourcePos_ = -1; // where the source reads next, in its own frames; -1 to set it
   int64_t shift_ = 0, wrap_ = 0; // Range's, as last published
   std::mutex readyMutex_;
   std::condition_variable readyCv_;

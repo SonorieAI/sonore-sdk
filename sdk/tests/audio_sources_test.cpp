@@ -1664,6 +1664,32 @@ void testTransportMoves() {
     pull();
     check(right, "and a seek afterwards goes where it says");
   }
+
+  // Looping off and on again while the source is in a read: what it gave past
+  // its end was silence, and the ring kept it as the start of the next pass.
+  {
+    struct Switched : SlowSource {
+      using SlowSource::SlowSource;
+      void getNextAudioBlock(const AudioSourceChannelInfo& info) override {
+        setLooping(false);
+        SlowSource::getNextAudioBlock(info);
+        setLooping(true);
+      }
+      bool isLooping() const override { return true; }
+    };
+    BufferingAudioSource buffered(new Switched(memoryOf(ramp, true)), thread, true, 16384, 1, true);
+    buffered.prepareToPlay(441, 44100.0);
+    Planar out(1, 441);
+    AudioBlock<float> block = out.block();
+    const AudioSourceChannelInfo info(block);
+    int wrong = 0;
+    for (int at = 0; at < 3 * N; at += 441) {
+      buffered.waitForNextAudioBlockReady(info, 5000);
+      buffered.getNextAudioBlock(info);
+      for (int i = 0; i < 441; ++i) wrong += out.ch(0)[i] != ramp[0][(size_t) ((at + i) % N)];
+    }
+    checkf(wrong == 0, "looping switched off and on during each read: three passes, %d frames wrong", wrong);
+  }
 }
 
 // ── AudioSourcePlayer ────────────────────────────────────────────────────────
