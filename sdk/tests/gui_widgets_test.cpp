@@ -727,10 +727,10 @@ void testMenuBar() {
   {
     struct Long : MenuBarModel {
       std::vector<int> chosen;
-      std::vector<std::string> getMenuBarNames() override { return {"Presets"}; }
-      PopupMenu getMenuForIndex(int, const std::string&) override {
+      std::vector<std::string> getMenuBarNames() override { return {"Presets", "File"}; }
+      PopupMenu getMenuForIndex(int index, const std::string&) override {
         PopupMenu m;
-        for (int i = 0; i < 40; ++i) m.addItem(100 + i, "Preset " + std::to_string(i));
+        for (int i = 0; i < (index == 0 ? 40 : 3); ++i) m.addItem(100 + i, "Preset " + std::to_string(i));
         return m;
       }
       void menuItemSelected(int id, int) override { chosen.push_back(id); }
@@ -762,6 +762,25 @@ void testMenuBar() {
     check(list.highlighted() == 0, "a press that moved away is a drag, even back where it began");
     r.mouseUp(back);
     check(presets.chosen == std::vector<int>({100}), "and chooses where it is let go");
+
+    // The same menu reached from the one beside it.
+    const Point file = centreOf(over, over.itemBounds(1));
+    presets.chosen.clear();
+    r.mouseMove(file);
+    r.mouseDown(file);
+    r.mouseMove({name.x + 6.0f, name.y});
+    r.mouseMove({name.x - 6.0f, name.y});
+    check(over.openMenuIndex() == 0 && list.highlighted() == -1, "a press slid along the bar opens the long menu");
+    r.mouseUp({name.x - 6.0f, name.y});
+    check(list.isOpen() && presets.chosen.empty(), "and let go on its name leaves it open");
+    press(r, KeyPress::Escape);
+    click(r, file);
+    r.mouseDown(name);
+    r.mouseMove({name.x + 1.0f, name.y});
+    r.mouseUp({name.x + 1.0f, name.y});
+    check(over.openMenuIndex() == 0 && presets.chosen.empty(), "so does a click on its name with the other one open");
+    click(r, list.itemBounds(3).centre());
+    check(presets.chosen == std::vector<int>({103}), "and the next click chooses");
   }
 
   // The keyboard: F10, walk, open, walk inside, back out.

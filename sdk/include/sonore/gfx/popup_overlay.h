@@ -31,9 +31,10 @@
 // the router captured it before the menu existed -- so the bar forwards the
 // drag and the release here (trackPointer, releasePointer). A release over
 // nothing leaves the menu open, which is what turns the same press into a
-// click-to-open. So does one where the press was made: a menu taller than the
-// room it has lies over what opened it, with an item under the pointer that
-// nobody pointed at. The owner says where that was with beginPress.
+// click-to-open. So does one on the anchor, what the menu was opened against: a
+// menu taller than the room it has lies over that, with an item under the
+// pointer that nobody pointed at. The owner says that it opens the menu from a
+// press with beginPress.
 #pragma once
 
 #include <functional>
@@ -161,6 +162,7 @@ public:
 
     const Point topLeft = owner.localToRoot({anchor.x, anchor.y});
     anchor_ = Rect(topLeft.x, topLeft.y, anchor.w, anchor.h);
+    pressStill_ = pressHeld_; // a press that slid here has yet to leave this one
     placeMenu(placement);
     if (highlightFirst) moveHighlight(+1, -1);
     setVisible(true);
@@ -182,6 +184,7 @@ public:
    *  already closed. */
   void dismiss(int id) {
     if (!isVisible()) return;
+    pressHeld_ = pressStill_ = false;
     // Asked BEFORE hiding, which takes the keyboard away from the menu.
     MouseRouter* router = routerFor(this);
     const bool hadFocus = router && router->focused() == this;
@@ -260,11 +263,13 @@ public:
    *  used it; a bar opens the neighbouring menu. */
   std::function<bool(int direction)> onSideKey;
 
-  /** The owner opens this from a press at `rootPos`, before show(). Until the
-   *  pointer has moved away from there, the press lights and chooses nothing. */
+  /** The owner opens this from a press at `rootPos`: called before show(), and
+   *  followed by releasePointer. Until the pointer has left the anchor the press
+   *  lights and chooses nothing, and so again on the anchor of a menu shown
+   *  while it is held. */
   void beginPress(Point rootPos) {
     pressAt_ = rootPos;
-    pressStill_ = true;
+    pressHeld_ = pressStill_ = true;
   }
 
   /** The owner's press, still held, moving: lights whatever is under it. */
@@ -276,12 +281,10 @@ public:
   }
 
   /** The owner's press let go. Over an item, that item is chosen; anywhere
-   *  else, or where beginPress was told the press began, the menu stays open,
-   *  which is a click-to-open. */
+   *  else, or after beginPress without having left the anchor, the menu stays
+   *  open, which is a click-to-open. */
   void releasePointer(Point rootPos) {
-    const bool click = isStillPress(rootPos);
-    pressStill_ = false;
-    if (!isOpen() || click) return;
+    if (endPress(rootPos) || !isOpen()) return;
     const int over = itemAt(rootPos);
     if (over >= 0) dismiss(menu_.itemAt(over).id);
   }
@@ -316,6 +319,7 @@ public:
 
   /** A drag over the list lights the item under the pointer. */
   void mouseDrag(const MouseEvent& e) override {
+    if (isStillPress(e.position)) return;
     if (menuBounds_.contains(e.position)) setHighlighted(itemAt(e.position));
   }
 
@@ -329,6 +333,7 @@ public:
       setHighlighted(itemAt(e.position));
       return;
     }
+    beginPress(e.position); // which the owner may open another menu from
     if (onPressOutside && onPressOutside(e.position)) return;
     dismiss(0);
   }
@@ -336,7 +341,7 @@ public:
   /** Chooses the item under the pointer when it is the lit one; any other
    *  release leaves the menu open. */
   void mouseUp(const MouseEvent& e) override {
-    if (!isOpen()) return;
+    if (endPress(e.position) || !isOpen()) return;
     const int over = itemAt(e.position);
     if (over >= 0 && over == highlighted_) dismiss(menu_.itemAt(over).id);
   }
@@ -387,12 +392,19 @@ public:
   }
 
 private:
-  /** Whether the press is still where it began, give or take a hand's shake.
-   *  Once it has left it is a drag, wherever it goes. */
+  /** Whether the press is still on the anchor, or where it began give or take a
+   *  hand's shake. Once it has left it is a drag, wherever it goes. */
   bool isStillPress(Point rootPos) {
     const float dx = rootPos.x - pressAt_.x, dy = rootPos.y - pressAt_.y;
-    if (dx * dx + dy * dy > kPressSlop * kPressSlop) pressStill_ = false;
+    if (!anchor_.contains(rootPos) && dx * dx + dy * dy > kPressSlop * kPressSlop) pressStill_ = false;
     return pressStill_;
+  }
+
+  /** The press let go: whether it was a click, which chooses nothing. */
+  bool endPress(Point rootPos) {
+    const bool click = isStillPress(rootPos);
+    pressHeld_ = pressStill_ = false;
+    return click;
   }
 
   bool isChoosable(int index) const {
@@ -492,7 +504,7 @@ private:
   int highlighted_ = -1;
   float scroll_ = 0.0f;
   Point pressAt_;
-  bool pressStill_ = false;
+  bool pressHeld_ = false, pressStill_ = false;
 };
 
 } // namespace gfx

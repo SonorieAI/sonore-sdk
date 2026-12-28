@@ -342,7 +342,7 @@ public:
   }
 
   /** Letting go of the opening press over an item chooses it, once the pointer
-   *  has moved: a click only opens. */
+   *  has left the menu's name: a click only opens. */
   void mouseUp(const MouseEvent& e) override { overlay_.releasePointer(e.rootPosition); }
 
   /** Lights the name under the pointer, unless a menu is open or the bar
