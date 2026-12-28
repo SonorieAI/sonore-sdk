@@ -2852,12 +2852,14 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
  *
  * For a format that has the host carry files, LV2: `saved` is given the bag
  * that was written, and `onBag` may change one read before the DSP has it.
+ * `settings`, when given, are the parameters' values to write, for a format
+ * where the host may have set one the DSP does not have yet: VST3.
  */
 template <typename Put>
 inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session,
-                          StateBag* saved = nullptr) {
+                          StateBag* saved = nullptr, const float* settings = nullptr) {
   float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = settingOf(*inst, i);
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = settings ? settings[i] : settingOf(*inst, i);
   StateBag bag;
   saveDspState(inst->dsp, bag);
   std::vector<uint8_t> bagBytes;

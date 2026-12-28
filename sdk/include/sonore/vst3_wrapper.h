@@ -747,6 +747,14 @@ struct Plugin {
     }
     if (left) anyHeld.store(true, std::memory_order_release);
   }
+  /** [main-thread] Parameter `id` as the host has it: what it gave the
+   *  controller, while that is held, and else `own`. */
+  float asHostHasIt(int id, float own) const {
+    const ControllerValue& c = controllerValues[id];
+    return c.held.load(std::memory_order_acquire) && shared.params[id] == c.over.load(std::memory_order_relaxed)
+               ? c.value.load(std::memory_order_relaxed)
+               : own;
+  }
   /** [any thread] A state or a preset has set everything. */
   void forgetHeld() {
     for (ControllerValue& c : controllerValues) c.held.store(false, std::memory_order_relaxed);
@@ -995,6 +1003,13 @@ SONORE_VST3_UNKNOWN(infoListener, ownerOfInfoListener)
 inline Steinberg_tresult writeState(Plugin* self, Steinberg_IBStream* stream) {
   if (!stream) return Steinberg_kInvalidArgument;
   self->settleHeld(false);
+  // What the host reads back is what it saves: a knob it moved within a second
+  // of playing a lane is still held from the DSP, and was not in the project.
+  float settings[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    const float own = clapwrap::settingOf(self->shared, i);
+    settings[i] = clapwrap::isReadout(i) ? own : self->asHostHasIt(i, own);
+  }
   // The FORMAT lives in clap_wrapper.h and is written once. This file used to
   // carry its own copy, and the two drifted: the shared one learned to reset
   // unknown parameters to their defaults, to read a v1 blob's bypass as off,
@@ -1010,7 +1025,8 @@ inline Steinberg_tresult writeState(Plugin* self, Steinberg_IBStream* stream) {
                                                              &wrote) != Steinberg_kResultOk)
                                      return 0;
                                    return wrote > 0 ? (size_t) wrote : 0;
-                                 })
+                                 },
+                                 clapwrap::StateScope::Session, nullptr, settings)
              ? Steinberg_kResultOk
              : Steinberg_kResultFalse;
 }
@@ -3095,10 +3111,9 @@ static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerGetParamNormali
     return plugin->midiCc.v[channel][cc].load(std::memory_order_relaxed);
   if (id >= (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) return 0.0;
   // What the host said last, though the DSP may still be ahead of it.
-  const Plugin::ControllerValue& given = plugin->controllerValues[id];
-  if (given.held.load(std::memory_order_acquire) && !clapwrap::isReadout((int) id))
-    return toNormalised(kDesc.params[id], given.value.load(std::memory_order_relaxed));
-  return toNormalised(kDesc.params[id], clapwrap::shownValue(plugin->shared, (int) id));
+  const float shown = clapwrap::shownValue(plugin->shared, (int) id);
+  return toNormalised(kDesc.params[id],
+                      clapwrap::isReadout((int) id) ? shown : plugin->asHostHasIt((int) id, shown));
 }
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
