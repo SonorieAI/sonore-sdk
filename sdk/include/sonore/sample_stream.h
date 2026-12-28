@@ -25,6 +25,7 @@
 // cannot keep up into a plugin that sounds broken for no stated reason.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -57,6 +58,10 @@ public:
    *  is leaving is kept until playback is this far into the next, and a seek
    *  or a pinned loop starts the window at least this far behind its frame. */
   static constexpr size_t kReachBehind = 256;
+  /** Frames kept past the end of a window pinned over a loop that ends near
+   *  it: 85 ms at 48 kHz. What a note let go plays while the worker finds out
+   *  that it has left the loop, and moves the window on. */
+  static constexpr size_t kTailFrames = 4096;
 
   /** [main] Open a WAV or AIFF at `path`, UTF-8, through AudioFileReader,
    *  and size the window for its channels: allocates. Nothing is readable
@@ -71,6 +76,8 @@ public:
     }
     channels_ = reader_.numChannels();
     buffer_.assign(kHalfFrames * 2 * (size_t) channels_, 0.0f);
+    tail_.assign(kTailFrames * (size_t) channels_, 0.0f);
+    tailFilled_.store(0, std::memory_order_seq_cst);
     resetCounters();
     state_.store(0, std::memory_order_seq_cst); // nothing readable until a seek fills it
     filled_[0].store(0, std::memory_order_relaxed);
@@ -250,6 +257,11 @@ public:
           seek(loopStart); // somewhere else entirely: a rebuild is the only way
         }
         pinned_ = true;
+        // The next half is only asked for once playback has passed the loop's
+        // end, and with the window ending right there the voice was past it
+        // first: a gap in the release of every such note.
+        const uint64_t windowEnd = this->windowBase() + kHalfFrames * 2;
+        if (loopEnd + kTailFrames > windowEnd) fillTail(windowEnd);
       }
       return;
     }
@@ -257,8 +269,11 @@ public:
 
     const uint64_t windowBase = this->windowBase();
     // Outside the window entirely: something jumped, so start again there
-    // rather than crawling forwards one half at a time.
-    if (playPosition < windowBase || playPosition >= windowBase + kHalfFrames * 2) {
+    // rather than crawling forwards one half at a time. Playing in the tail
+    // is no jump: the slide below gets there, and the tail plays meanwhile.
+    const uint64_t windowEnd = windowBase + kHalfFrames * 2;
+    const uint64_t servedTo = windowEnd + (tailStart_ == windowEnd ? tailFilled_.load(std::memory_order_relaxed) : 0);
+    if (playPosition < windowBase || playPosition >= servedTo) {
       seek(playPosition);
       return;
     }
@@ -311,7 +326,15 @@ public:
     size_t done = 0;
     while (startFrame >= windowBase && done < frames) {
       const uint64_t at = startFrame + done;
-      if (at >= windowBase + kHalfFrames * 2) break;
+      if (at >= windowBase + kHalfFrames * 2) {
+        const size_t held = tailFilled_.load(std::memory_order_seq_cst);
+        if (held == 0 || at < tailStart_ || at >= tailStart_ + held) break;
+        const size_t within = (size_t) (at - tailStart_);
+        const size_t take = (std::min)(frames - done, held - within);
+        std::memcpy(interleaved + done * channels_, tail_.data() + within * channels_, take * channels_ * sizeof(float));
+        done += take;
+        break;
+      }
       const size_t half = halfIndexFor(at);
       if (!(readable & (1u << half))) break; // being refilled
       const size_t within = (size_t) ((at - windowBase) % kHalfFrames);
@@ -377,7 +400,21 @@ private:
    */
   void retire(uint64_t windowBase, unsigned readable) {
     state_.store(pack(windowBase, readable), std::memory_order_seq_cst);
+    waitForReaders();
+  }
+  void waitForReaders() const {
     while (readers_.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
+  }
+
+  /** [worker] Read the frames from `fromFrame` into the tail: shut to readers
+   *  first and opened last, as a half is. */
+  void fillTail(uint64_t fromFrame) {
+    if (tailStart_ == fromFrame && tailFilled_.load(std::memory_order_relaxed) > 0) return;
+    tailFilled_.store(0, std::memory_order_seq_cst);
+    waitForReaders();
+    tailStart_ = fromFrame;
+    const size_t filled = fromFrame < reader_.numFrames() ? reader_.read(fromFrame, tail_.data(), kTailFrames) : 0;
+    tailFilled_.store(filled, std::memory_order_seq_cst);
   }
 
   /** The window as one word: its base in halves above the two bits that say
@@ -428,6 +465,12 @@ private:
   std::atomic<size_t> filled_[2] = {{0}, {0}};
   std::atomic<uint64_t> state_{0}; // pack(): the window's base and its readable halves
   std::atomic<uint32_t> readers_{0}; // read() calls in progress, for retire()
+  // The frames after a pinned window (kTailFrames). tailStart_ is written only
+  // while tailFilled_ is 0 and no read() is running, and read only while it is
+  // not.
+  std::vector<float> tail_;
+  uint64_t tailStart_ = 0;
+  std::atomic<size_t> tailFilled_{0};
   uint16_t channels_ = 0;
   std::atomic<bool> ready_{false};
   std::atomic<uint64_t> underruns_{0};

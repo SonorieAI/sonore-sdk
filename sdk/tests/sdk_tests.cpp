@@ -8537,6 +8537,41 @@ static void testStreamedSampler() {
     check(!streamer.isPinned(), "and past the loop the window follows playback again");
   }
 
+  // The same with the loop ending just short of the window's end, and a worker
+  // that comes by only now and then: let go near the loop's end, the voice was
+  // past the window before the worker knew it had left the loop.
+  for (uint64_t loopEnd : {(uint64_t) 98304, (uint64_t) 98100, (uint64_t) 97200}) {
+    int late = 0;
+    size_t wrong = 0;
+    for (int phase = 0; phase < 15; ++phase) {
+      SampleStreamer streamer;
+      streamer.open(kPath);
+      streamer.seek(0);
+      streamer.setLoop(40000, loopEnd);
+      float chunk[64 * 2];
+      uint64_t pos = 0;
+      bool held = true;
+      for (int k = phase; pos + 64 <= kFrames; ++k) {
+        if (k % 15 == 0) streamer.service(pos); // every 960 frames
+        const size_t n = (size_t) std::min<uint64_t>(64, held && pos < loopEnd ? loopEnd - pos : 64);
+        const size_t got = streamer.read(pos, chunk, n);
+        for (size_t i = 0; i < got * 2; ++i)
+          if (chunk[i] != source[(size_t) pos * 2 + i]) ++wrong;
+        pos += n;
+        if (held && pos == loopEnd) {
+          pos = 40000;
+          held = false; // released in the second pass
+        }
+      }
+      if (streamer.underrunFrames() != 0) ++late;
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg),
+                  "released from a loop that ends %llu frames before its window: no gap (%d of 15 had one, %zu wrong)",
+                  (unsigned long long) (98304 - loopEnd), late, wrong);
+    check(late == 0 && wrong == 0, msg);
+  }
+
   // A voice reused for a new note while its previous note is still releasing
   // must loop again. The allocator steals the same-key voice by design, and a
   // leftover releasing_ (only stop() cleared it before) made looping() return
