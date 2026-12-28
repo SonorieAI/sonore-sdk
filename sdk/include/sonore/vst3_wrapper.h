@@ -726,6 +726,12 @@ struct Plugin {
       played.store(set, std::memory_order_relaxed);
       playedMs.store(now, std::memory_order_relaxed);
     }
+    /** Nothing more is held, no block being there to play a point -- but for
+     *  what a preset has replaced: the controller may still be on its way
+     *  there, and a preset that moves the latency has the host stop. */
+    void stopped(uint64_t now) {
+      if (!replaced.load(std::memory_order_relaxed) || !playedLately(now)) playedMs.store(0, std::memory_order_relaxed);
+    }
     float asHostHasIt(float now, float own) const {
       return held.load(std::memory_order_acquire) && now == over.load(std::memory_order_relaxed)
                  ? value.load(std::memory_order_relaxed)
@@ -782,16 +788,17 @@ struct Plugin {
     c.held.store(false, std::memory_order_relaxed);
     return true;
   }
-  /** [any thread] Applies what has been held for its second; everything with
-   *  `all`, when no block is coming to play a point in, and then nothing is
-   *  held until one has. Not over a parameter something else has set since. */
+  /** [any thread] Applies what has been held for its second; with `all`, when
+   *  no block is coming to play a point in, what has not as well, and holds
+   *  no more until one has (see stopped()). Not over a parameter something
+   *  else has set since. */
   void settleHeld(bool all) {
+    const uint64_t now = nowMs();
     if (all) {
-      for (ControllerValue& c : controllerValues) c.playedMs.store(0, std::memory_order_relaxed);
-      controllerBypass.playedMs.store(0, std::memory_order_relaxed);
+      for (ControllerValue& c : controllerValues) c.stopped(now);
+      controllerBypass.stopped(now);
     }
     if (!anyHeld.exchange(false, std::memory_order_acq_rel)) return;
-    const uint64_t now = nowMs();
     bool left = false;
     const auto due = [&](const ControllerValue& c) {
       if (!c.held.load(std::memory_order_acquire)) return false;

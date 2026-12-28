@@ -476,6 +476,20 @@ int main() {
     second();
     check(is(4) == 0.75f, "...and a state the host loads");
 
+    // A preset that changes the latency has the host stop the plugin and start
+    // it again, before the controller has caught up.
+    plays(2, 0.8);
+    plays(2, 0.9);
+    plays(program, 0.0);
+    proc->lpVtbl->setProcessing(proc, 0);
+    component->lpVtbl->setActive(component, 0);
+    told(2, 0.8);
+    component->lpVtbl->setActive(component, 1);
+    proc->lpVtbl->setProcessing(proc, 1);
+    told(2, 0.9);
+    second();
+    check(is(2) == 0.25f, "...and one the host stopped the plugin after");
+
     plays(bypass, 1.0);
     plays(bypass, 0.0);
     told(bypass, 1.0);
