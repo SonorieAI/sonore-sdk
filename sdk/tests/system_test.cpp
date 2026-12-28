@@ -290,6 +290,15 @@ int runChild(const std::string& mode, const std::vector<std::string>& args, cons
     worker.cv.wait_for(lock, std::chrono::seconds(30), [&] { return worker.lost; });
     return 0;
   }
+  if (mode == "stuck-worker" && !args.empty()) {
+    // Never comes back from the first message: a job that hangs.
+    struct Stuck : ChildProcessWorker {
+      void handleMessageFromCoordinator(const std::vector<uint8_t>&) override { sleepMs(30000); }
+    } worker;
+    if (!worker.initialiseFromArguments(all, args[0], args.size() > 1 ? std::atoi(args[1].c_str()) : 0)) return 2;
+    sleepMs(30000);
+    return 0;
+  }
   if (mode == "silent-worker" && !args.empty()) {
     // Connects to the coordinator's pipe and then says nothing at all, never
     // pinging: what a hung worker looks like from the outside.
@@ -1990,6 +1999,22 @@ void testPipes() {
   const int r = server.readSome(buf, sizeof(buf), 10000);
   closer.join();
   check(r == -1 && msSince(t0) < 2000, "close() from another thread wakes a blocked read");
+#if !defined(__ANDROID__) // where a bare name in use is refused
+  {
+    // Without mustNotExist a second server of a name is not refused. On macOS
+    // and Linux it takes the name over, and the first, closing, deleted the
+    // second's socket file: open, and never to be reached again.
+    const std::string shared = "sonore-test-" + uuidToString(makeUuid());
+    NamedPipe older, newer, visitor;
+    const bool both = older.createNewPipe(shared) && newer.createNewPipe(shared);
+    older.close();
+    check(both && newer.isOpen() && visitor.openExisting(shared),
+          "a pipe that took over a name in use is still reached once the older one closes");
+    visitor.close();
+    newer.close();
+    check(!visitor.openExisting(shared), "...and not once it has closed too");
+  }
+#endif
 }
 
 void testConnections() {
@@ -2138,6 +2163,88 @@ void testConnections() {
           "stop() from createConnectionObject: the one client is served, and nobody after it");
   }
 
+  {
+    // disconnect() may be called from any thread, so from two at once: both
+    // joined the connection's thread, which ended the process on Windows and
+    // never returned on Linux. The server's stop() did the same.
+    const auto together = [](const std::function<void()>& call) {
+      std::atomic<int> ready{0};
+      const auto run = [&] {
+        ++ready;
+        while (ready.load() < 2) std::this_thread::yield();
+        call();
+      };
+      std::thread other(run);
+      run();
+      other.join();
+    };
+    bool allUp = true, onceEach = true;
+    for (int i = 0; i < 40; ++i) {
+      Collector a, b;
+      if (i % 2) {
+        const std::string pipe = "sonore-test-" + uuidToString(makeUuid());
+        allUp = a.createPipe(pipe, 1000) && b.connectToPipe(pipe, 2000) && a.waitMade(3000) && allUp;
+        together([&] { a.disconnect(); });
+        onceEach = onceEach && a.lost.load() == 1 && !a.isConnected();
+      } else {
+        allUp = b.connectToSocket("127.0.0.1", server.getBoundPort(), 2000) && b.waitMade(3000) && allUp;
+        together([&] { b.disconnect(); });
+        onceEach = onceEach && b.lost.load() == 1 && !b.isConnected();
+      }
+    }
+    check(allUp && onceEach, "disconnect() on two threads at once: both return, and connectionLost comes once");
+    bool stopped = true;
+    for (int i = 0; i < 10; ++i) {
+      EchoServer another;
+      stopped = another.beginWaitingForSocket(0) && stopped;
+      together([&] { another.stop(); });
+      stopped = stopped && another.getBoundPort() == -1;
+    }
+    check(stopped, "...and so does a connection server's stop()");
+    // One thread gives the link up as another makes it anew: what is ended is
+    // the old link or the new one, whole.
+    Collector link;
+    std::atomic<bool> done{false};
+    std::thread watchdog([&] {
+      while (!done.load()) {
+        link.disconnect();
+        std::this_thread::yield();
+      }
+    });
+    bool connected = true;
+    for (int i = 0; i < 40; ++i) connected = link.connectToSocket("127.0.0.1", server.getBoundPort(), 2000) && connected;
+    done = true;
+    watchdog.join();
+    connected = connected && link.connectToSocket("127.0.0.1", server.getBoundPort(), 2000);
+    link.sendMessage(bytesOf("still here"));
+    const auto t0 = Clock::now();
+    while (!link.isConnected() && msSince(t0) < 3000) sleepMs(5);
+    check(connected && link.sendMessage(bytesOf("still here")) && link.waitFor(1, 3000),
+          "...and a disconnect() that meets a reconnect leaves a connection that works");
+  }
+  {
+    // What sendMessage() reported sent arrives, though the sender hangs up
+    // while the receiver is still busy with the message before it. On Windows
+    // the end that had created the pipe threw it away.
+    for (int creatorSends = 1; creatorSends >= 0; --creatorSends) {
+      const std::string pipe = "sonore-test-" + uuidToString(makeUuid());
+      SlowHandler creator, opener;
+      creator.createPipe(pipe, 1000);
+      opener.connectToPipe(pipe, 2000);
+      SlowHandler &sender = creatorSends ? creator : opener, &receiver = creatorSends ? opener : creator;
+      const auto t0 = Clock::now();
+      while ((creator.made.load() == 0 || opener.made.load() == 0) && msSince(t0) < 3000) sleepMs(5);
+      sender.sendMessage(bytesOf("wait"));
+      while (receiver.count() == 0 && msSince(t0) < 3000) sleepMs(5);
+      const bool last = sender.sendMessage(bytesOf("save and quit"));
+      sender.disconnect();
+      while (receiver.lost.load() == 0 && msSince(t0) < 5000) sleepMs(5);
+      check(last && receiver.count() == 2,
+            creatorSends ? "the last message before the pipe's creator disconnects is delivered"
+                         : "...and the last before its opener does");
+    }
+  }
+
   // The same over a named pipe.
   const std::string name = "sonore-ipc-test-" + uuidToString(makeUuid());
   Collector pipeServer(true), pipeClient;
@@ -2226,8 +2333,10 @@ struct TestCoordinator : ChildProcessCoordinator {
   std::vector<std::string> received;
   int lostCount = 0;
   bool killWhenLost = false;
+  std::atomic<int> handlerTakesMs{0};
   ~TestCoordinator() override { killWorkerProcess(); }
   void handleMessageFromWorker(const std::vector<uint8_t>& message) override {
+    sleepMs(handlerTakesMs.load());
     std::lock_guard<std::mutex> lock(mutex);
     received.push_back(textOf(message));
     cv.notify_all();
@@ -2290,6 +2399,46 @@ void testCoordinator() {
     const bool lost = c.waitLost(5000);
     std::printf("    silent worker dropped after %lld ms (timeout 800)\n", msSince(t0));
     check(launched && lost && msSince(t0) < 3000, "a worker that connects and then says nothing is dropped by the watchdog");
+  }
+  {
+    // The coordinator's own handler took longer than the timeout: nothing
+    // was read meanwhile, and the worker, pinging all along, was dropped.
+    TestCoordinator c;
+    c.launchWorkerProcess(g_self, uid, 600, 0, {"--child", "worker", uid});
+    c.waitReceived(1, 3000);
+    c.handlerTakesMs = 1500;
+    c.sendMessageToWorker(bytesOf("a"));
+    const bool first = c.waitReceived(2, 5000);
+    c.handlerTakesMs = 0;
+    sleepMs(300);
+    c.sendMessageToWorker(bytesOf("b"));
+    check(first && c.waitReceived(3, 3000) && c.lostCount == 0,
+          "a coordinator whose own handler outlasts the timeout does not take the worker for hung");
+  }
+  {
+    // A job that never returns is noticed all the same.
+    TestCoordinator c;
+    const bool launched = c.launchWorkerProcess(g_self, uid, 600, 0, {"--child", "stuck-worker", uid, "600"});
+    c.sendMessageToWorker(bytesOf("job"));
+    check(launched && c.waitLost(5000), "...and a worker stuck in its handler is dropped");
+  }
+  {
+    // Cancel, while another thread is sending to a worker that hangs. The
+    // kill waited for that send, eight seconds by default.
+    TestCoordinator c;
+    c.launchWorkerProcess(g_self, uid, 6000, 0, {"--child", "stuck-worker", uid, "6000"});
+    c.sendMessageToWorker(bytesOf("job"));
+    sleepMs(200);
+    std::atomic<bool> sent{true};
+    std::thread sender([&] { sent = c.sendMessageToWorker(std::vector<uint8_t>(8u << 20)); });
+    sleepMs(200);
+    const auto t0 = Clock::now();
+    c.killWorkerProcess();
+    const long long took = msSince(t0);
+    sender.join();
+    std::printf("    killed after %lld ms\n", took);
+    check(took < 3000 && !sent.load() && c.lostCount == 0,
+          "killWorkerProcess ends a hung worker in about a second, with a send to it in progress");
   }
   {
     TestCoordinator c;

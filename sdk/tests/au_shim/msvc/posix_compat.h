@@ -71,6 +71,7 @@ extern "C" int fseeko(FILE*, off_t, int);
 extern "C" off_t ftello(FILE*);
 extern "C" char* realpath(const char*, char*);
 extern "C" int chmod(const char*, int);
+extern "C" int lstat(const char*, struct stat*);
 // <stdlib.h> on macOS and the BSDs; crypto.h's random bytes.
 #include <stddef.h>
 extern "C" void arc4random_buf(void*, size_t);
