@@ -101,6 +101,14 @@ if(rc EQUAL 0 OR EXISTS "${WORK}/bad")
   message(FATAL_ERROR "the generator took a name with a quote in it")
 endif()
 
+# An id PowerShell cut at its first dot is refused with what to type instead.
+execute_process(COMMAND "${CMAKE_COMMAND}" "-DNAME=Cut" -DID=com "-DDIR=${WORK}/cut" -P "${script}"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+string(REGEX REPLACE "[ \r\n]+" " " out "${out}")
+if(rc EQUAL 0 OR NOT out MATCHES "-DID=\"com[.]mycompany[.]myplugin\"")
+  message(FATAL_ERROR "the generator did not say how to quote an id (${rc}):\n${out}")
+endif()
+
 # The derived identity is the id's. A second product of the vendor whose name
 # starts the same way, "Glass Pad Pro", got the Audio Unit "Glass Pad" had --
 # its subtype was four letters of the name, aumu Glas Acme for both -- and
