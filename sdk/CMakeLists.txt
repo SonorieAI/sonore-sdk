@@ -978,6 +978,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(wasapi_lost_test tests/wasapi_lost_test.cpp)
     target_link_libraries(wasapi_lost_test PRIVATE sonore_sdk)
     add_test(NAME wasapi_lost COMMAND wasapi_lost_test)
+
+    # A video asks its device whether it is gone, against a stand-in for it.
+    add_executable(video_device_lost_test tests/video_device_lost_test.cpp)
+    target_link_libraries(video_device_lost_test PRIVATE sonore_sdk)
+    add_test(NAME video_device_lost COMMAND video_device_lost_test)
   endif()
 
   # What every built plugin EXPORTS, read from the binary: the entry points
@@ -2237,6 +2242,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # alone they passed every time: RUN_SERIAL keeps ctest from starting
   # anything else beside them.
   foreach(_serial audio_sources gui_infra modules editor_soak editor_reload lv2_ui_bridge wasapi_lost
+                  video_device_lost
                   licence_overlay licensed_editor webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.

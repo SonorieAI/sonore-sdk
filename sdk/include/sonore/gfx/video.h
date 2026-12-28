@@ -1589,6 +1589,15 @@ private:
       return;
     }
     if (!output_) return;
+    if (output_->takeDeviceLost()) {
+      // Unplugged, say: its thread has ended and nothing empties the ring any
+      // more. Closed here; the next pass opens what the default is now.
+      lock.unlock();
+      closeDevice();
+      lock.lock();
+      stats_.audioDeviceOpen = false;
+      return;
+    }
 
     // The gate: open while playing at 1x.
     const bool sounding = playing_ && speed_ == 1.0;
