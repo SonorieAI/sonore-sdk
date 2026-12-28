@@ -9,6 +9,26 @@
 # Nothing in here may refer to CMAKE_CURRENT_SOURCE_DIR: from a Config file
 # that is the CONSUMER's directory, and a helper that reads it would compile a
 # stranger's tree looking for our plist template.
+
+# ── An argument no helper takes ──────────────────────────────────────────────
+# cmake_parse_arguments() keeps a word it does not know to itself, so a
+# misspelt AU_MANUFACTURER built the Audio Unit under Sonorie's code, and a
+# VERSION from a variable that was never set built 1.0.0. Called right after
+# the parse, and before a helper returns for the wrong system, so that the
+# mistake is an error where the project is written and not first on a Mac.
+# (A word straight after SOURCES' files is one more file to CMake, which then
+# says it cannot find it.)
+function(_sonore_check_args HELPER TARGET)
+  if(DEFINED ARG_UNPARSED_ARGUMENTS)
+    string(REPLACE ";" " " _words "${ARG_UNPARSED_ARGUMENTS}")
+    message(FATAL_ERROR "${HELPER}(${TARGET}): does not know: ${_words}")
+  endif()
+  if(DEFINED ARG_KEYWORDS_MISSING_VALUES)
+    string(REPLACE ";" ", " _words "${ARG_KEYWORDS_MISSING_VALUES}")
+    message(FATAL_ERROR "${HELPER}(${TARGET}): no value given for ${_words}")
+  endif()
+endfunction()
+
 # ── sonore_add_clap(<target> SOURCES a.cpp [b.cpp ...]) ──────────────────────
 # A CLAP is a plain shared library with a .clap extension exporting clap_entry.
 # That is the whole format: no framework runtime, no code generation step.
@@ -95,6 +115,7 @@ endfunction()
 
 function(sonore_add_clap TARGET)
   cmake_parse_arguments(ARG "" "OBJECTS" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_clap ${TARGET})
   _sonore_module_from(${TARGET} "${ARG_SOURCES}" "${ARG_OBJECTS}" sonore_add_clap)
   target_link_libraries(${TARGET} PRIVATE sonore_sdk)
   set_target_properties(${TARGET} PROPERTIES
@@ -126,6 +147,7 @@ endfunction()
 # brings its own allocator -- and would pass while proving nothing.
 function(sonore_add_rt_test TARGET)
   cmake_parse_arguments(ARG "" "" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_rt_test ${TARGET})
   if(NOT ARG_SOURCES)
     message(FATAL_ERROR "sonore_add_rt_test(${TARGET}): SOURCES is required")
   endif()
@@ -151,6 +173,7 @@ endfunction()
 # with SONORE_BUILD_VST3 defined: one DSP, two formats, no drift.
 function(sonore_add_vst3 TARGET)
   cmake_parse_arguments(ARG "" "OBJECTS" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_vst3 ${TARGET})
   _sonore_module_from(${TARGET} "${ARG_SOURCES}" "${ARG_OBJECTS}" sonore_add_vst3)
   target_link_libraries(${TARGET} PRIVATE sonore_sdk)
   target_compile_definitions(${TARGET} PRIVATE SONORE_BUILD_VST3=1)
@@ -362,11 +385,12 @@ function(_sonore_xml_escape OUT TEXT)
 endfunction()
 
 function(sonore_add_au TARGET)
+  cmake_parse_arguments(ARG "" "SUBTYPE;MANUFACTURER;TYPE;VERSION;OBJECTS;NAME;VENDOR;BUNDLE_ID" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_au ${TARGET})
   # An AUv2 is a Mac bundle a host dlopens; iOS loads only AUv3.
   if(NOT APPLE OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
     return()
   endif()
-  cmake_parse_arguments(ARG "" "SUBTYPE;MANUFACTURER;TYPE;VERSION;OBJECTS;NAME;VENDOR;BUNDLE_ID" "SOURCES" ${ARGN})
   # The version goes into the plist twice: as the strings a person reads and
   # as the packed integer (major<<16 | minor<<8 | patch) in the
   # AudioComponents entry, which is the one the registrar CACHES BY. It was a
@@ -489,6 +513,7 @@ endfunction()
 # place of the debug one.
 function(_sonore_android_app TARGET)
   cmake_parse_arguments(ARG "" "NAME;BUNDLE_ID;VERSION" "SOURCES" ${ARGN})
+  _sonore_check_args(_sonore_android_app ${TARGET})
   set(_lib ${TARGET}Activity)
   add_library(${_lib} SHARED ${ARG_SOURCES})
   target_link_libraries(${_lib} PRIVATE sonore_sdk)
@@ -655,6 +680,7 @@ endfunction()
 # CONTAINER and is embedded in its PlugIns.
 function(_sonore_ios_app TARGET)
   cmake_parse_arguments(ARG "" "NAME;BUNDLE_ID;VERSION;MIN_IOS" "SOURCES" ${ARGN})
+  _sonore_check_args(_sonore_ios_app ${TARGET})
   if(NOT ARG_NAME)
     set(ARG_NAME "${TARGET}")
   endif()
@@ -697,7 +723,7 @@ function(_sonore_ios_app TARGET)
   endif()
 endfunction()
 
-# ── sonore_add_standalone(<target> SOURCES a.cpp [...] [NAME n] [BUNDLE_ID id] [VERSION v] [UI_DIR d [UI_ENTRY f]]) ──
+# ── sonore_add_standalone(<target> SOURCES a.cpp [...] [NAME n] [BUNDLE_ID id] [VERSION v] [MIN_IOS 15.0] [UI_DIR d [UI_ENTRY f]]) ──
 # A runnable app from the same plugin source: window + webview faceplate + OS
 # audio. Also the CI-friendly offline modes (--verify / --render out.wav),
 # which need no audio device and no display.
@@ -706,9 +732,11 @@ endfunction()
 # and plays), and the app is <target>.apk beside it: see _sonore_android_app.
 # On iOS, <target>.app is both: see _sonore_ios_app. NAME, BUNDLE_ID and
 # VERSION are the app's label, package and version there, and are not used
-# on the desktop. UI_DIR (and UI_ENTRY) is sonore_add_ui() on the app.
+# on the desktop; MIN_IOS is the oldest iOS the app installs on. UI_DIR (and
+# UI_ENTRY) is sonore_add_ui() on the app.
 function(sonore_add_standalone TARGET)
-  cmake_parse_arguments(ARG "" "NAME;BUNDLE_ID;VERSION;UI_DIR;UI_ENTRY" "SOURCES" ${ARGN})
+  cmake_parse_arguments(ARG "" "NAME;BUNDLE_ID;VERSION;MIN_IOS;UI_DIR;UI_ENTRY" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_standalone ${TARGET})
   set(_ui_args)
   if(ARG_UI_DIR)
     set(_ui_args DIR "${ARG_UI_DIR}")
@@ -721,7 +749,13 @@ function(sonore_add_standalone TARGET)
   endif()
 
   if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    _sonore_ios_app(${TARGET} ${ARGN})
+    set(_app_args)
+    foreach(_k NAME BUNDLE_ID VERSION MIN_IOS)
+      if(ARG_${_k})
+        list(APPEND _app_args ${_k} "${ARG_${_k}}")
+      endif()
+    endforeach()
+    _sonore_ios_app(${TARGET} SOURCES ${ARG_SOURCES} ${_app_args})
     if(_ui_args AND TARGET ${TARGET})
       sonore_add_ui(${TARGET} ${_ui_args})
     endif()
@@ -769,12 +803,13 @@ endfunction()
 # same source, so the metadata can never disagree with connect_port(), which
 # in a real host is a crash, not a warning.
 function(sonore_add_lv2 TARGET)
+  cmake_parse_arguments(ARG "" "OBJECTS" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_lv2 ${TARGET})
   # No LV2 host runs on Android, and its UI half is X11's: skipped, as AU is
   # skipped off Apple, so one CMakeLists builds there too.
   if(ANDROID)
     return()
   endif()
-  cmake_parse_arguments(ARG "" "OBJECTS" "SOURCES" ${ARGN})
 
   set(_bundle "$<TARGET_FILE_DIR:${TARGET}>/${TARGET}.lv2")
 
@@ -848,6 +883,7 @@ endfunction()
 # their own targets when handed UI_DIR.
 function(sonore_add_ui TARGET)
   cmake_parse_arguments(ARG "" "DIR;ENTRY" "" ${ARGN})
+  _sonore_check_args(sonore_add_ui ${TARGET})
   if(NOT TARGET ${TARGET})
     message(FATAL_ERROR "sonore_add_ui(${TARGET}): no such target")
   endif()
@@ -922,6 +958,7 @@ endfunction()
 function(sonore_add_plugin NAME)
   cmake_parse_arguments(ARG "" "CLAP;VST3;AU;AUV3;LV2;AAX;AU_SUBTYPE;AU_MANUFACTURER;AU_TYPE;AU_VENDOR;AU_NAME;AU_BUNDLE_ID;AUV3_SUBTYPE;AUV3_CONTAINER;AAX_MANUFACTURER;AAX_PRODUCT;VERSION;UI_DIR;UI_ENTRY"
                         "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_plugin ${NAME})
   if(NOT ARG_SOURCES)
     message(FATAL_ERROR "sonore_add_plugin(${NAME}): SOURCES is required")
   endif()
@@ -1099,6 +1136,8 @@ function(_sonore_aax_library)
 endfunction()
 
 function(sonore_add_aax TARGET)
+  cmake_parse_arguments(ARG "" "MANUFACTURER;PRODUCT;VERSION;BUNDLE_ID" "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_aax ${TARGET})
   if(NOT (WIN32 OR APPLE))
     message(STATUS "sonore_add_aax(${TARGET}): SKIPPED: AAX is for Pro Tools, which runs on "
                    "Windows and macOS")
@@ -1110,7 +1149,6 @@ function(sonore_add_aax TARGET)
                    "unpacked folder, the one holding Interfaces/ and Libs/")
     return()
   endif()
-  cmake_parse_arguments(ARG "" "MANUFACTURER;PRODUCT;VERSION;BUNDLE_ID" "SOURCES" ${ARGN})
   if(NOT ARG_SOURCES)
     message(FATAL_ERROR "sonore_add_aax(${TARGET}): SOURCES is required")
   endif()
@@ -1220,11 +1258,12 @@ endfunction()
 # around it; shipping to other people needs a Developer ID (macOS) or a
 # provisioning profile (iOS) instead, which this does not replace.
 function(sonore_add_auv3 TARGET)
+  cmake_parse_arguments(ARG "" "SUBTYPE;MANUFACTURER;TYPE;VERSION;NAME;VENDOR;BUNDLE_ID;CONTAINER;MIN_MACOS;MIN_IOS"
+                        "SOURCES" ${ARGN})
+  _sonore_check_args(sonore_add_auv3 ${TARGET})
   if(NOT APPLE)
     return()
   endif()
-  cmake_parse_arguments(ARG "" "SUBTYPE;MANUFACTURER;TYPE;VERSION;NAME;VENDOR;BUNDLE_ID;CONTAINER;MIN_MACOS;MIN_IOS"
-                        "SOURCES" ${ARGN})
   if(NOT ARG_SOURCES)
     message(FATAL_ERROR "sonore_add_auv3(${TARGET}): SOURCES is required -- the extension compiles the plugin "
                         "on its own, with SONORE_BUILD_AUV3")

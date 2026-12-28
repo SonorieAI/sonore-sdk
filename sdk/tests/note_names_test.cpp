@@ -43,6 +43,7 @@ static sonore::PluginDescriptor makeDesc() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.notenames";
   d.name = "Sonore Note Names Probe";
+  d.vendor = "Sonorie";
   d.description = "A kit with three names.";
   d.url = "https://sonorie.com";
   d.isInstrument = true;

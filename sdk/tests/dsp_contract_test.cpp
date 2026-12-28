@@ -38,6 +38,7 @@ static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.alignment";
   d.name = "Alignment";
+  d.vendor = "Sonorie";
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
   return d;

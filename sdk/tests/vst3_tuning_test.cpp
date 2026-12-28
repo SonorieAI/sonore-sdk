@@ -51,6 +51,7 @@ static sonore::PluginDescriptor makeDesc() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.vst3tuning";
   d.name = "Sonore VST3 Tuning Probe";
+  d.vendor = "Sonorie";
   d.description = "Records the tuning expressions it is given.";
   d.url = "https://sonorie.com";
   d.isInstrument = true;

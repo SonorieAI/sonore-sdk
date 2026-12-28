@@ -58,6 +58,7 @@ static sonore::PluginDescriptor transportFixture() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.transport";
   d.name = "Sonore Transport Fixture";
+  d.vendor = "Sonorie";
   d.description = "Plays back the transport it was given.";
   d.url = "https://sonorie.com";
   d.params = kParamTable;

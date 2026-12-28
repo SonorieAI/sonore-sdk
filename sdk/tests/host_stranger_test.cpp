@@ -182,10 +182,10 @@ int main(int argc, char** argv) {
       std::string path = argv[2];
       for (char& c : path)
         if (c == '\\' || c == '/') c = slash;
-      const auto needy = sonore::host::openLib(path.c_str());
-      const auto answer = (int (*)()) sonore::host::libSymbol(needy, "needyAnswer");
+      const auto needy = sonore::host::detail::openLib(path.c_str());
+      const auto answer = (int (*)()) sonore::host::detail::libSymbol(needy, "needyAnswer");
       check(answer && answer() == 42, "a plugin that brought a library along is loaded with it");
-      sonore::host::closeLib(needy);
+      sonore::host::detail::closeLib(needy);
     }
   }
 #endif
@@ -230,10 +230,10 @@ int main(int argc, char** argv) {
       auto loaded = there.empty() ? nullptr : sonore::host::loadPlugin(there[0]);
       check(loaded != nullptr, "is found by what its bundle says, and loads");
       if (!loaded || there[0].format != "VST3") continue;
-      const auto lib = sonore::host::openLib(inside.c_str());
-      const auto given = (int (*)()) sonore::host::libSymbol(lib, "stranger_has_bundle");
+      const auto lib = sonore::host::detail::openLib(inside.c_str());
+      const auto given = (int (*)()) sonore::host::detail::libSymbol(lib, "stranger_has_bundle");
       check(given && given() == 1, "and a VST3 is handed its bundle, to find its own files in");
-      sonore::host::closeLib(lib);
+      sonore::host::detail::closeLib(lib);
     }
 #endif
     check(sonore::host::describeFile(bundle + "/").size() == 1, "and an LV2 is");
@@ -316,10 +316,10 @@ int main(int argc, char** argv) {
     }
 
     // The LV2 one runs out of its bundle, and that copy does its own counting.
-    const auto held = sonore::host::openLib(
+    const auto held = sonore::host::detail::openLib(
         (description.format == "LV2" ? bundle + "/stranger.so" : binary).c_str());
     const auto count = [&](const char* name) {
-      return ((int (*)()) sonore::host::libSymbol(held, name))();
+      return ((int (*)()) sonore::host::detail::libSymbol(held, name))();
     };
     // Its meters, which move in every block and are nobody's edit. And its knob,
     // which it turned itself, once, and is.
@@ -438,7 +438,7 @@ int main(int argc, char** argv) {
       plugin->closeEditor();
       check(count("stranger_faces") == 0 && count("stranger_face_wrong") == 0,
             "every one made is destroyed, once, and none is used after it was lost");
-      const auto say = (void (*)(int, int, int, int)) sonore::host::libSymbol(held, "stranger_note");
+      const auto say = (void (*)(int, int, int, int)) sonore::host::detail::libSymbol(held, "stranger_note");
       const auto heard = [&] { // the keys let go of in the next block, each with its channel
         std::vector<float> l(64);
         float* pointers[1] = {l.data()};
@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
 #if !defined(_WIN32)
       std::filesystem::create_directory_symlink("..", folder / "Deep" / "round", failed);
 #endif
-      ((void (*)(const char*)) sonore::host::libSymbol(held, "stranger_presets"))(top.c_str());
+      ((void (*)(const char*)) sonore::host::detail::libSymbol(held, "stranger_presets"))(top.c_str());
       auto other = sonore::host::loadPlugin(description);
       check(other != nullptr, "it loads with presets in files");
       std::vector<std::string> names;
@@ -507,7 +507,7 @@ int main(int argc, char** argv) {
             "and they load, with a key and without");
       // Which one it is on, as its own window has it. Nobody was listening.
       if (other) {
-        const auto said = (void (*)(int)) sonore::host::libSymbol(held, "stranger_preset_said");
+        const auto said = (void (*)(int)) sonore::host::detail::libSymbol(held, "stranger_preset_said");
         check(other->currentPreset() == at("Lonely One") && other->currentPresetName() == "Lonely One",
               "it is on the one it was given");
         said(0);
@@ -545,18 +545,18 @@ int main(int argc, char** argv) {
                                  failed);
       description.path = copy;
       auto playing = sonore::host::loadPlugin(description);
-      const auto its = sonore::host::openLib(copy.c_str());
-      const auto modules = (int (*)()) sonore::host::libSymbol(its, "stranger_modules");
-      const auto restarts = (int (*)()) sonore::host::libSymbol(its, "stranger_restarts");
+      const auto its = sonore::host::detail::openLib(copy.c_str());
+      const auto modules = (int (*)()) sonore::host::detail::libSymbol(its, "stranger_modules");
+      const auto restarts = (int (*)()) sonore::host::detail::libSymbol(its, "stranger_restarts");
       check(!failed && playing && modules && sonore::host::describeFile(copy).size() == 1 &&
                 modules() == 1 && restarts && restarts() == 0,
             "nor does scanning the file it is from");
       playing.reset();
       check(modules && modules() == 0, "and it stops with the last");
-      sonore::host::closeLib(its);
+      sonore::host::detail::closeLib(its);
     }
     if (description.format != "VST3") {
-      sonore::host::closeLib(held);
+      sonore::host::detail::closeLib(held);
       continue;
     }
     check(plugin->numParameters() == 2 &&
@@ -565,7 +565,7 @@ int main(int argc, char** argv) {
     check(plugin->parameterText(0, 0.0) == "5 \xC2\xB5s\xEF\xBF\xBD",
           "and a value with its unit, half a character and all");
     std::vector<uint8_t> state;
-    const size_t head = sizeof(sonore::host::kVst3StateFrame);
+    const size_t head = sizeof(sonore::host::detail::kVst3StateFrame);
     // Behind the mark that says there are two of them, and before the other.
     check(plugin->saveState(state) && state.size() == head + 8 + 13 + 8 + 1 &&
               state[head] == 13 && state[head + 8] == 9,
@@ -609,7 +609,7 @@ int main(int argc, char** argv) {
     check(count("stranger_modules") == 0, "which its own going does");
     std::printf("  ---- %d reference(s) not given back ----\n", count("stranger_owed"));
     check(count("stranger_owed") == 0, "with every reference given back");
-    sonore::host::closeLib(held);
+    sonore::host::detail::closeLib(held);
   }
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

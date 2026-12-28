@@ -1518,7 +1518,7 @@ private:
   std::vector<uint32_t> paramUnits_;
   /** Per parameter: the names an indexed parameter's values have, if any. */
   std::vector<std::vector<std::string>> valueStrings_;
-  ParamIdIndex paramIndex_;
+  detail::ParamIdIndex paramIndex_;
   std::vector<Preset> presets_;
 
   std::mutex editLock_;

@@ -41,6 +41,7 @@ static sonore::PluginDescriptor makeDesc() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.editormidi";
   d.name = "Sonore Editor MIDI Probe";
+  d.vendor = "Sonorie";
   d.description = "Writes down the MIDI it is given.";
   d.url = "https://sonorie.com";
   d.isInstrument = true;

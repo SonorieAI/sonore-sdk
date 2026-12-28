@@ -1448,6 +1448,13 @@ static void testResampler() {
   }
 }
 
+/** Whether VoiceManager::noteOn() takes a velocity of this type. */
+template <typename Voices, typename Velocity, typename = void>
+struct StartsNote : std::false_type {};
+template <typename Voices, typename Velocity>
+struct StartsNote<Voices, Velocity, std::void_t<decltype(std::declval<Voices&>().noteOn(60, std::declval<Velocity>(), 0))>>
+    : std::true_type {};
+
 static void testVoiceManager() {
   std::printf("voices\n");
   struct TinyVoice {
@@ -1472,6 +1479,12 @@ static void testVoiceManager() {
   };
 
   sonore::VoiceManager<TinyVoice, 4> voices;
+  // MidiMessage's order, whole numbers for channel, note and velocity, does
+  // not compile; a velocity in double still does.
+  static_assert(!StartsNote<decltype(voices), int>::value && !StartsNote<decltype(voices), uint8_t>::value,
+                "a whole-number velocity is refused");
+  static_assert(StartsNote<decltype(voices), float>::value && StartsNote<decltype(voices), double>::value,
+                "a 0..1 velocity is taken");
   voices.noteOn(60, 1.0f);
   voices.noteOn(64, 1.0f);
   voices.noteOn(67, 1.0f);
@@ -5251,6 +5264,18 @@ static void testDescriptorContract() {
   sonore::PluginDescriptor d;
   d.params = good;
   d.numParams = 3;
+  // Nobody's until it says whose. The defaults were an id, a name and a vendor
+  // of Sonorie's, so a plugin that left one out was refused by nothing.
+  const auto refusedFor = [&](const char* what) {
+    const char* why = sonore::descriptorProblem(d);
+    return why && std::strcmp(why, what) == 0;
+  };
+  check(refusedFor("an empty plugin id"), "a descriptor that gives no id is refused");
+  d.id = "com.sonorie.test.contract";
+  check(refusedFor("an empty plugin name"), "...and one that gives no name");
+  d.name = "Contract";
+  check(refusedFor("an empty vendor"), "...and one that gives no vendor");
+  d.vendor = "Sonorie";
   check(sonore::descriptorProblem(d) == nullptr, "a well-formed descriptor has nothing to say");
   check(sonore::paramInfoProblem(good[1]) == nullptr, "...nor does a named stepped control");
 
@@ -15344,6 +15369,14 @@ static void testRpnGenerator() {
     inRange = inRange && out.begin()[i].message.getChannel() <= 16;
   }
   check(inRange, "out-of-range arguments are clamped, never wrapped into a valid-looking byte");
+
+  // 1-based, unlike MidiMessage's factories, and 0 is not a channel.
+  out.clear();
+  sonore::sendPitchBendRange(out, 2, 12);
+  check(out.begin()[0].message.getChannel() == 2, "channel 2 is what getChannel() calls channel 2");
+  out.clear();
+  sonore::sendPitchBendRange(out, 0, 12);
+  check(out.begin()[0].message.getChannel() == 1, "...and 0 is held to channel 1");
 }
 
 // ---------------------------------------------------------------------------
@@ -38300,7 +38333,7 @@ static void testHardwareRound() {
     fet.setRatio(sonore::FetCompressor::Ratio::Four);
     // Attack: solved, so at 20 us the first sample of a step is already held.
     auto stepGr = [&](float attackUs, int atSample) {
-      fet.setAttack(attackUs);
+      fet.setAttackMicroseconds(attackUs);
       fet.setRelease(300.0f);
       fet.reset();
       float y = 0.0f;
@@ -38318,7 +38351,7 @@ static void testHardwareRound() {
     check(std::isfinite(fast20.second) && std::fabs(fast20.second) < 1.0f, "a feedback loop with gain 3 at a one-sample attack does not limit-cycle");
     // Release ordering.
     auto releaseTo10 = [&](float ms) {
-      fet.setAttack(100.0f);
+      fet.setAttackMicroseconds(100.0f);
       fet.setRelease(ms);
       fet.reset();
       for (int i = 0; i < (int) sr; ++i) (void) fet.process(0.5f * (float) std::sin(2.0 * kTestPi * 1000.0 * i / sr));
@@ -38336,7 +38369,7 @@ static void testHardwareRound() {
     auto outputDb = [&](sonore::FetCompressor::Ratio r, double amp) {
       fet.setRatio(r);
       fet.setInput(20.0f);
-      fet.setAttack(100.0f);
+      fet.setAttackMicroseconds(100.0f);
       fet.setRelease(300.0f);
       fet.reset();
       std::vector<float> y(48000);
@@ -38377,7 +38410,7 @@ static void testHardwareRound() {
       sonore::FetCompressor hard;
       hard.setSampleRate((float) sr);
       hard.setInput(20.0f);
-      hard.setAttack(800.0f);
+      hard.setAttackMicroseconds(800.0f);
       hard.setRelease(300.0f);
       hard.setGrain(0.2f);
       hard.reset();
@@ -40117,10 +40150,10 @@ static void testLibraryRoundD() {
       shaped.enabled = true;
       shaped.hz = 1000.0f;
       shaped.q = 0.7071f;
-      shaped.shape = sonore::eqdetail::Shape::Highpass;
+      shaped.shape = sonore::DynamicEq<4>::Shape::Highpass;
       g_libDynEq.setBand(0, shaped);
       const double hpBelow = tone(100.0, 0.1, 0.0, 0.0), hpAbove = tone(8000.0, 0.1, 0.0, 0.0);
-      shaped.shape = sonore::eqdetail::Shape::Notch;
+      shaped.shape = sonore::DynamicEq<4>::Shape::Notch;
       shaped.q = 4.0f;
       g_libDynEq.setBand(0, shaped);
       const double notch = tone(1000.0, 0.1, 0.0, 0.0);
@@ -40131,7 +40164,7 @@ static void testLibraryRoundD() {
       check(notch < -30.0, "...and a notch band notches");
       // And a Q of zero, which made the matched design hand back NaN
       // coefficients as a success.
-      shaped.shape = sonore::eqdetail::Shape::Bell;
+      shaped.shape = sonore::DynamicEq<4>::Shape::Bell;
       shaped.staticGainDb = 6.0f;
       shaped.q = 0.0f;
       g_libDynEq.setBand(0, shaped);
@@ -40207,7 +40240,7 @@ static void testLibraryRoundD() {
         shelf.setSampleRate((float) rate);
         sonore::DynamicEq<1>::Band b;
         b.enabled = true;
-        b.shape = sonore::eqdetail::Shape::LowShelf;
+        b.shape = sonore::DynamicEq<1>::Shape::LowShelf;
         b.hz = 40.0f;
         b.thresholdDb = -20.0f;
         b.ratio = 4.0f;

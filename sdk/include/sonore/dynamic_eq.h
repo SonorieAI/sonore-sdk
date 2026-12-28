@@ -53,6 +53,8 @@ namespace sonore {
 template<int Bands = 4>
 class DynamicEq {
 public:
+  /** A band's response, the same enum as ParametricEq::Shape. */
+  using Shape = eqdetail::Shape;
   /** One band's settings. Frequency in Hz; static gain, threshold, knee and
    *  range in dB; attack and release in ms. The ratio applies to the Bell,
    *  LowShelf and HighShelf shapes only, and at 1 (the default) the band is
@@ -60,7 +62,7 @@ public:
    *  is louder than the threshold, an upward one lifts when it is quieter,
    *  and either way the movement stops at rangeDb. */
   struct Band {
-    eqdetail::Shape shape = eqdetail::Shape::Bell; ///< eq.h's shapes; only Bell and the shelves move
+    Shape shape = Shape::Bell;   ///< eq.h's shapes; only Bell and the shelves move
     float hz = 1000.0f;          ///< centre or corner in Hz, held to 10 Hz .. 0.45 x the rate
     float q = 1.0f;              ///< the band's Q, at least 0.05; the bell's detector uses it too
     float staticGainDb = 0.0f;   ///< the gain at rest, in dB; the dynamic gain adds to it

@@ -1171,6 +1171,10 @@ enum : int {
  * the data entry before the parameter number applies it to whatever was
  * selected last, which is how a bend range ends up on somebody else's
  * parameter.
+ *
+ * `channel` is 1..16, as in RpnMessage and MidiMessage::getChannel(), and not
+ * the 0..15 MidiMessage's own factories take: 0 is held to 1, so a 0-based
+ * channel goes out one too low on every channel but the first.
  */
 inline void sendRpn(MidiBuffer& out, int channel, int parameterNumber, int value,
                     bool isNrpn = false, bool is14Bit = false, int samplePosition = 0) {
@@ -1198,7 +1202,8 @@ inline void sendRpn(MidiBuffer& out, int channel, int parameterNumber, int value
 
 /** Announce a pitch bend range, which is RPN 0. The message an instrument
  *  sends to say how far its bend wheel travels -- and the one MpeDecoder
- *  reads on the way in. */
+ *  reads on the way in. `channel` is 1..16, as sendRpn() takes it: 1-based,
+ *  unlike MidiMessage's factories. */
 inline void sendPitchBendRange(MidiBuffer& out, int channel, int semitones, int cents = 0,
                                int samplePosition = 0) {
   const int s = semitones < 0 ? 0 : (semitones > 127 ? 127 : semitones);

@@ -8,6 +8,8 @@
 # (install_consume makes an effect from the INSTALLED script, which finds the
 # SDK with find_package instead.)
 #
+# And the helpers' refusal of an argument they do not take.
+#
 # And the two refusals: never into a folder that has something in it, and
 # never a name that would be read as syntax in the C++ or the CMake it lands in.
 #
@@ -22,6 +24,41 @@ endforeach()
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
 set(script "${SDK}/cmake/sonore_new_plugin.cmake")
+# An argument no helper takes is a configure error that names it. A misspelt
+# one was dropped, so an Audio Unit was built under Sonorie's codes and only a
+# Mac ever warned. The parse comes before any target is made and before a
+# helper skips a system, so a script is enough and the answer is the same
+# everywhere; the call without a mistake shows it is the mistake that stops it.
+function(_call_stops call expected)
+  file(WRITE "${WORK}/call.cmake" "set(SONORE_SDK_DIR \"${SDK}\")
+include(\"${SDK}/cmake/SonoreSDKHelpers.cmake\")
+${call}
+")
+  execute_process(COMMAND "${CMAKE_COMMAND}" -P "${WORK}/call.cmake"
+                  RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+  # Wrapped where CMake likes, so compared with its line breaks as spaces.
+  string(REGEX REPLACE "[ \r\n]+" " " said "${out}")
+  string(FIND "${said}" "${expected}" at)
+  if(rc EQUAL 0 OR at EQUAL -1)
+    message(FATAL_ERROR "${call} did not stop with \"${expected}\" (${rc}):\n${out}")
+  endif()
+endfunction()
+foreach(helper clap vst3 lv2 au auv3 aax standalone rt_test ui)
+  _call_stops("sonore_add_${helper}(T MISSPELT x SOURCES p.cpp)" "sonore_add_${helper}(T): does not know: MISSPELT x")
+endforeach()
+_call_stops("sonore_add_plugin(T SOURCES p.cpp CLAP T AU_MANUFACTURR Manu)"
+            "sonore_add_plugin(T): does not know: AU_MANUFACTURR Manu")
+_call_stops("sonore_add_plugin(T SOURCES p.cpp CLAP T VERSION \${NOT_SET})"
+            "sonore_add_plugin(T): no value given for VERSION")
+file(WRITE "${WORK}/call.cmake" "include(\"${SDK}/cmake/SonoreSDKHelpers.cmake\")
+sonore_add_aax(T SOURCES p.cpp MANUFACTURER Manu PRODUCT Prod VERSION 1.2.3)
+")
+execute_process(COMMAND "${CMAKE_COMMAND}" -P "${WORK}/call.cmake"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "sonore_add_aax() with every argument right failed (${rc}):\n${out}")
+endif()
+
 # In a folder whose name is not ASCII, as a user's often is (C:\Users\José):
 # the LV2 bundle step handed that path to its generator on the command line,
 # which Windows delivers in the ANSI code page, and the build failed with

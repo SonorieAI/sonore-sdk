@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 299 headers, 879 public types.
+not have. 299 headers, 850 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -79,7 +79,10 @@ static const sonore::PluginDescriptor kDesc = {
 
 ```cmake
 add_subdirectory(sdk)
-sonore_add_plugin(MyPlugin SOURCES plugin.cpp)   # CLAP, VST3, AU, LV2, standalone
+# One target for each format you name; AU also wants AU_SUBTYPE and AU_MANUFACTURER.
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp
+  CLAP MyPlugin VST3 MyPluginVST3 LV2 MyPluginLV2)
+sonore_add_standalone(MyPluginApp SOURCES plugin.cpp)
 ```
 
 `npm run verify:sdk` builds the examples, runs the DSP measurements, drives the
@@ -1572,7 +1575,7 @@ hosting OTHER people's plugins
 
 `sdk/include/sonore/host.h`
 
-MpscQueue, PendingParams, PluginDescription, HostedParam, ParamIdIndex, EditorLoop, ParamEdit, HostedProperty, HostedPropertyValue, HostedBus, HostedPlugin, ClapPlugin, ParamQueue, ParameterChanges, OutParamQueue, OutParameterChanges, UnitHandlerFace, ComponentHandler2Face, ComponentHandler, PlugFrame, Steinberg_IPlugView, Steinberg_ViewRect, MemoryStream, EventList, Steinberg_Vst_Event, Vst3Plugin, HostLv2Feature, HostLv2Log, HostLv2Option, HostLv2WorkerSchedule, HostLv2WorkerInterface, HostLv2WorkRing, HostLv2UiDescriptor, HostLv2UiIdle, HostLv2UiResize, HostLv2UiPortMap, HostLv2UiTouch, Lv2Port, Lv2Preset, Lv2Plugin, LadspaPlugin, LADSPAPluginFormat
+PluginDescription, HostedParam, EditorLoop, ParamEdit, HostedProperty, HostedPropertyValue, HostedBus, HostedPlugin, ClapPlugin, Vst3Plugin, Lv2Plugin, LadspaPlugin, LADSPAPluginFormat
 
 ### host_au.h
 

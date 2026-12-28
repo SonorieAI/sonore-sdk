@@ -118,6 +118,8 @@
 namespace sonore {
 namespace host {
 
+namespace detail {
+
 // ── Between threads ──────────────────────────────────────────────────────────
 
 /** A bounded multi-producer, single-consumer queue: Vyukov's ring, each slot
@@ -341,7 +343,6 @@ inline const char* clapExtension() { return ".clap"; }
 // instances were alive, and a plugin that keeps module-wide state without a
 // count of its own freed it under a live instance. Counted here instead, by
 // the entry's address, which is the module's.
-namespace detail {
 
 /**
  * Where each of a plugin's channels is among a caller's, which are in
@@ -716,6 +717,8 @@ struct HostedParam {
   std::string symbol;
 };
 
+namespace detail {
+
 /** A parameter's position, given the plugin's id for it.
  *
  *  Ids need not be 0..n-1, nor in declaration order, and the lookup runs once
@@ -773,6 +776,8 @@ private:
   std::vector<Slot> slots_;
   uint32_t mask_ = 0;
 };
+
+} // namespace detail
 
 // ── The loop an editor lives on, on Linux ────────────────────────────────────
 
@@ -2515,7 +2520,7 @@ private:
       detail::clapEntryRelease(entry_);
       entry_ = nullptr;
     }
-    closeLib(lib_);
+    detail::closeLib(lib_);
     lib_ = nullptr;
   }
 
@@ -2666,7 +2671,7 @@ private:
   /** Filled by whichever thread runs the plugin -- the audio thread in
    *  process(), the main thread in an idle flush -- and emptied on the main
    *  thread by drainParameterEdits(). A vector shared that way was a race. */
-  MpscQueue<ParamEdit, kMaxEdits> edits_;
+  detail::MpscQueue<ParamEdit, kMaxEdits> edits_;
   std::vector<ParamEdit> early_; ///< Out of edits_ before their time: see loadState().
   bool valuesStale_ = false;
   /** [main-thread] The track it is on, once the caller has said. */
@@ -2720,7 +2725,7 @@ private:
    *  acknowledgeLostEditor() on the main one. */
   std::atomic<bool> editorLost_{false};
 
-  LibHandle lib_ = nullptr;
+  detail::LibHandle lib_ = nullptr;
   const clap_plugin_entry_t* entry_ = nullptr;
   const clap_plugin_t* plugin_ = nullptr;
   const clap_plugin_params_t* paramsExt_ = nullptr;
@@ -2728,7 +2733,7 @@ private:
   std::string hostName_;
   PluginDescription desc_;
   std::vector<HostedParam> params_;
-  ParamIdIndex paramIndex_;
+  detail::ParamIdIndex paramIndex_;
 
   double sampleRate_ = 48000.0;
   uint32_t maxBlock_ = 0;
@@ -2790,7 +2795,7 @@ private:
   int presetAt_ = -1;
   std::string userPreset_;
 
-  PendingParams pending_;
+  detail::PendingParams pending_;
   /** Who is running the plugin: nobody, process() or a main-thread flush. */
   std::atomic<int> gate_{kGateFree};
   /** When the last block finished; zero until the first. */
@@ -3583,14 +3588,14 @@ private:
   }
 };
 
+namespace detail {
+
 /** A VST3 session blob that carries the controller's own state as well as
  *  the component's: this, then the component's length and bytes, then the
  *  controller's, lengths as 64-bit little-endian. A blob without it is the
  *  component's state alone -- what a plugin with no controller state saves,
  *  and every session saved before the controller's was kept. */
 constexpr uint8_t kVst3StateFrame[8] = {'S', 'o', 'n', 'V', 'S', 'T', '3', 1};
-
-namespace detail {
 
 /** The two states as one blob, or the component's as it is when the
  *  controller has none: nothing to frame, and the blob every host reads. */
@@ -3745,6 +3750,8 @@ inline std::string vst3BinaryPath(const std::string& given) {
   return path + "/Contents/" + arch + "/" + leaf + leafSuffix;
 #endif
 }
+
+namespace detail {
 
 inline bool sameTuid(const Steinberg_TUID a, const Steinberg_TUID b) {
   return std::memcmp(a, b, sizeof(Steinberg_TUID)) == 0;
@@ -4615,8 +4622,6 @@ inline Steinberg_Vst_IEventListVtbl* eventListVtbl() {
 // message, its attribute list or the context itself past the call that
 // handed it over, and each lives until the last reference is given back.
 
-namespace detail {
-
 /** IAttributeList: what a message carries, by name. Every value is COPIED
  *  in on set -- the sender's buffer is its own, often on its stack and
  *  reused at once -- and what a get hands back stays valid until that name
@@ -5099,9 +5104,6 @@ inline void cutVst3ConnectionProxy(Vst3ConnectionProxy*& proxy) {
   proxy = nullptr;
 }
 
-} // namespace detail
-
-class Vst3Plugin;
 /** A VST3 string -- UTF-16, up to 128 units -- as UTF-8, which is what every
  *  string a caller of this host sees is. Narrowed one unit at a time, as it
  *  was, "µs" and "Größe" came out as Latin-1 bytes: invalid UTF-8 in a
@@ -5137,6 +5139,9 @@ inline std::string utf8FromVst3(const Steinberg_char16* text, int capacity = 128
   return out;
 }
 
+} // namespace detail
+
+class Vst3Plugin;
 inline std::unique_ptr<HostedPlugin> loadVst3(const PluginDescription&);
 
 /** The VST3 side of it: a module's component and its controller, connected
@@ -5380,7 +5385,7 @@ public:
     if (controller_->lpVtbl->getParamStringByValue(controller_, id, norm, text) !=
         Steinberg_kResultOk)
       return std::string();
-    return withUnit(utf8FromVst3(text), paramUnits_[(size_t) index]);
+    return withUnit(detail::utf8FromVst3(text), paramUnits_[(size_t) index]);
   }
   /** The plugin's text for a value with the unit it names beside it, where a
    *  VST3 plugin has it: "-6.0" and "dB". Shown as it came, it was a bare
@@ -5416,7 +5421,7 @@ public:
       HostedBus bus;
       if (component_->lpVtbl->getBusInfo(component_, Steinberg_Vst_MediaTypes_kAudio, dir, i,
                                          &info) == Steinberg_kResultOk) {
-        bus.name = utf8FromVst3(info.name);
+        bus.name = detail::utf8FromVst3(info.name);
         if (info.channelCount > 0)
           bus.channels = (std::min)((uint32_t) info.channelCount, (uint32_t) kMaxBusChannels);
       }
@@ -5465,7 +5470,7 @@ public:
     // The frame goes on BEFORE attach: a plugin that wants to size itself
     // does it during attach, and a view with no frame at that moment has
     // nobody to ask.
-    frame_.lpVtbl = plugFrameVtbl();
+    frame_.lpVtbl = detail::plugFrameVtbl();
     frame_.resizeRequested = false;
     view_->lpVtbl->setFrame(view_, (Steinberg_IPlugFrame*) &frame_);
     if (applyScale) applyScaleToView();
@@ -5644,7 +5649,7 @@ private:
     uint32_t load = 0; ///< loads_ as it was sent.
   };
 
-  LibHandle lib_ = nullptr;
+  detail::LibHandle lib_ = nullptr;
   bool moduleEntered_ = false; // its exit is owed only after this
   Steinberg_IPluginFactory* factory_ = nullptr;
   /** What both halves' initialize() is given; this object's reference. */
@@ -5725,7 +5730,7 @@ private:
   bool listStale_ = false, infoChanged_ = false;
 
   /** What a listed parameter was last set to, until the next block. */
-  PendingParams pending_;
+  detail::PendingParams pending_;
   struct Mailbox {
     std::atomic<double> value{0.0};
     std::atomic<uint32_t> load{0}; ///< loads_ as its block began.
@@ -5773,7 +5778,7 @@ private:
    *  or NaN for one nobody here has moved since the plugin may have; and the
    *  newest of each for the controller, until drainParameterEdits(). As many
    *  as spans_, and nothing without room for automation. */
-  std::vector<ParamQueue::Point> movePoints_;
+  std::vector<detail::ParamQueue::Point> movePoints_;
   std::vector<double> held_;
   std::unique_ptr<Mailbox[]> heard_;
   size_t heardCount_ = 0;
@@ -5846,7 +5851,7 @@ private:
 
   PluginDescription desc_;
   std::vector<HostedParam> params_;
-  ParamIdIndex paramIndex_;
+  detail::ParamIdIndex paramIndex_;
 
   uint32_t maxBlock_ = 0, channels_ = 2;
   bool active_ = false, processing_ = false;
@@ -5893,11 +5898,11 @@ private:
     return result == Steinberg_kResultOk;
   }
 
-  ComponentHandler handler_;
+  detail::ComponentHandler handler_;
   /** The handler's edits, filled from any thread, drained on the main one. */
-  MpscQueue<ParamEdit, ComponentHandler::kMaxEdits> edits_;
+  detail::MpscQueue<ParamEdit, detail::ComponentHandler::kMaxEdits> edits_;
   double editorScale_ = 0.0; ///< What setEditorScale() was given, 0 for nothing.
-  PlugFrame frame_;
+  detail::PlugFrame frame_;
   Steinberg_IPlugView* view_ = nullptr;
   bool hasEditor_ = false;
   int64_t projectTime_ = 0;
@@ -6019,20 +6024,20 @@ private:
     }
   }
   std::vector<Steinberg_Vst_Event> events_;
-  MpscQueue<QueuedParam, kMaxQueuedParams> queued_;
-  std::vector<ParamQueue> queues_;
+  detail::MpscQueue<QueuedParam, kMaxQueuedParams> queued_;
+  std::vector<detail::ParamQueue> queues_;
   /** This block's controller messages in the order they came, each with the
    *  queue it belongs in, and then the same points gathered queue by queue. */
   struct ControllerMove {
     size_t queue = 0;
-    ParamQueue::Point point;
+    detail::ParamQueue::Point point;
   };
   std::vector<ControllerMove> controllerMoves_;
-  std::vector<ParamQueue::Point> controllerPoints_;
+  std::vector<detail::ParamQueue::Point> controllerPoints_;
   /** This block's output parameter changes, and the way they travel to
    *  drainParameterEdits(): the controller belongs to the main thread. */
-  std::vector<OutParamQueue> outQueues_;
-  MpscQueue<QueuedParam, kMaxOutChanges> outChanges_;
+  std::vector<detail::OutParamQueue> outQueues_;
+  detail::MpscQueue<QueuedParam, kMaxOutChanges> outChanges_;
   MidiBuffer produced_;
 };
 
@@ -6100,8 +6105,8 @@ inline void Vst3Plugin::unload() {
   if (factory_) factory_->lpVtbl->release(factory_);
   factory_ = nullptr;
   if (lib_) {
-    if (moduleEntered_) vst3ModuleRelease(lib_);
-    closeLib(lib_);
+    if (moduleEntered_) detail::vst3ModuleRelease(lib_);
+    detail::closeLib(lib_);
   }
   moduleEntered_ = false;
   lib_ = nullptr;
@@ -6141,7 +6146,7 @@ inline void Vst3Plugin::readGroups() {
   for (Steinberg_int32 i = 0; i < n; ++i) {
     Steinberg_Vst_UnitInfo info{};
     if (units->lpVtbl->getUnitInfo(units, i, &info) != Steinberg_kResultOk) continue;
-    groups_.push_back({info.id, info.parentUnitId, info.programListId, utf8FromVst3(info.name)});
+    groups_.push_back({info.id, info.parentUnitId, info.programListId, detail::utf8FromVst3(info.name)});
   }
   units->lpVtbl->release(units);
 }
@@ -6195,7 +6200,7 @@ inline void Vst3Plugin::readPrograms() {
       // the program before the one it names.
       Steinberg_Vst_String128 name{};
       const bool named = units->lpVtbl->getProgramName(units, list.id, i, name) == Steinberg_kResultOk;
-      presetNames_.push_back(named ? utf8FromVst3(name) : std::string());
+      presetNames_.push_back(named ? detail::utf8FromVst3(name) : std::string());
     }
   }
   units->lpVtbl->release(units);
@@ -6204,7 +6209,7 @@ inline void Vst3Plugin::readPrograms() {
 inline HostedParam Vst3Plugin::describe(const Steinberg_Vst_ParameterInfo& info) const {
   HostedParam p;
   p.id = (uint32_t) info.id;
-  p.name = utf8FromVst3(info.title);
+  p.name = detail::utf8FromVst3(info.title);
   p.module = groupPath(info.unitId);
   // VST3 parameters are normalised 0..1 on the wire; the range a user sees
   // is whatever the plugin maps that onto, so ask it.
@@ -6236,7 +6241,7 @@ inline void Vst3Plugin::refreshParameterInfo() {
     same = now.size() < params_.size() && params_[now.size()].id == (uint32_t) info.id;
     if (same) {
       now.push_back(describe(info));
-      units.push_back(utf8FromVst3(info.units));
+      units.push_back(detail::utf8FromVst3(info.units));
     }
   }
   if (same && now.size() == params_.size()) {
@@ -6304,7 +6309,7 @@ inline void Vst3Plugin::readParameters() {
     if (info.flags & Steinberg_Vst_ParameterInfo_ParameterFlags_kIsBypass)
       bypassParam_ = (int) params_.size();
     params_.push_back(describe(info));
-    paramUnits_.push_back(utf8FromVst3(info.units));
+    paramUnits_.push_back(detail::utf8FromVst3(info.units));
   }
   // The reserve above counted the hidden parameters too, and an instrument's
   // 2080 MIDI controller parameters left 217 KB of room behind the handful
@@ -6327,8 +6332,8 @@ inline void Vst3Plugin::readParameters() {
 
 inline void Vst3Plugin::takeHostChanges() {
   const auto deliver = [&](Steinberg_Vst_ParamID id, double value) {
-    ParamQueue pq;
-    pq.lpVtbl = paramQueueVtbl();
+    detail::ParamQueue pq;
+    pq.lpVtbl = detail::paramQueueVtbl();
     pq.id = id;
     pq.value = value;
     queues_.push_back(pq);
@@ -6434,8 +6439,8 @@ inline void Vst3Plugin::addMoves(uint32_t frames) {
       movePoints_.push_back({0, queues_[slot].value});
     } else {
       slot = queues_.size();
-      ParamQueue pq;
-      pq.lpVtbl = paramQueueVtbl();
+      detail::ParamQueue pq;
+      pq.lpVtbl = detail::paramQueueVtbl();
       pq.id = id;
       queues_.push_back(pq);
     }
@@ -6463,16 +6468,16 @@ inline void Vst3Plugin::addMoves(uint32_t frames) {
 }
 
 inline void Vst3Plugin::callProcessor(Steinberg_Vst_ProcessData& data) {
-  ParameterChanges changes{};
-  changes.lpVtbl = paramChangesVtbl();
+  detail::ParameterChanges changes{};
+  changes.lpVtbl = detail::paramChangesVtbl();
   changes.queues = &queues_;
   data.inputParameterChanges = (Steinberg_Vst_IParameterChanges*) &changes;
   // Room for what the plugin changed itself. Left null, a processor had no
   // way to say so: a meter published as a read-only parameter never moved,
   // and a value its DSP set stayed old in its editor.
   outQueues_.clear();
-  OutParameterChanges outChanges{};
-  outChanges.lpVtbl = outParamChangesVtbl();
+  detail::OutParameterChanges outChanges{};
+  outChanges.lpVtbl = detail::outParamChangesVtbl();
   outChanges.queues = &outQueues_;
   outChanges.index = &paramIndex_;
   outChanges.slotOf = outSlotOf_.empty() ? nullptr : outSlotOf_.data();
@@ -6484,7 +6489,7 @@ inline void Vst3Plugin::callProcessor(Steinberg_Vst_ProcessData& data) {
   processThread_.store(std::thread::id(), std::memory_order_release);
 
   bool reported = false;
-  for (const OutParamQueue& queue : outQueues_) {
+  for (const detail::OutParamQueue& queue : outQueues_) {
     if (queue.listed >= 0) outSlotOf_[(size_t) queue.listed] = -1; // ready for the next block
     if (queue.points <= 0) continue;
     if (queue.listed >= 0 && (size_t) queue.listed < outBoxCount_) {
@@ -6519,8 +6524,8 @@ inline void Vst3Plugin::flushWhileIdle() {
   context.tempo = 120.0;
   context.timeSigNumerator = 4;
   context.timeSigDenominator = 4;
-  EventList outEvents{}; // which refuses: there is no block for a note to be in
-  outEvents.lpVtbl = eventListVtbl();
+  detail::EventList outEvents{}; // which refuses: there is no block for a note to be in
+  outEvents.lpVtbl = detail::eventListVtbl();
   Steinberg_Vst_ProcessData data{};
   data.processMode = processMode_;
   data.symbolicSampleSize = Steinberg_Vst_SymbolicSampleSizes_kSample32;
@@ -6699,8 +6704,8 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       while (slot < queues_.size() && queues_[slot].id != id) ++slot;
       if (slot == queues_.size()) {
         if (queues_.size() >= queues_.capacity()) continue;
-        ParamQueue pq;
-        pq.lpVtbl = paramQueueVtbl();
+        detail::ParamQueue pq;
+        pq.lpVtbl = detail::paramQueueVtbl();
         pq.id = id;
         queues_.push_back(pq);
       }
@@ -6720,14 +6725,14 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
       controllerMoves_.push_back(move);
     }
     // Every queue's points side by side: count them out, then deal them in.
-    ParamQueue::Point* room = controllerPoints_.data();
+    detail::ParamQueue::Point* room = controllerPoints_.data();
     for (size_t slot = firstController; slot < queues_.size(); ++slot) {
       queues_[slot].points = room;
       room += queues_[slot].count;
       queues_[slot].count = 0;
     }
     for (const ControllerMove& move : controllerMoves_) {
-      ParamQueue& queue = queues_[move.queue];
+      detail::ParamQueue& queue = queues_[move.queue];
       const size_t at = (size_t) (queue.points - controllerPoints_.data()) + (size_t) queue.count++;
       controllerPoints_[at] = move.point;
     }
@@ -6747,11 +6752,11 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     }
   }
 
-  EventList inEvents{};
-  inEvents.lpVtbl = eventListVtbl();
+  detail::EventList inEvents{};
+  inEvents.lpVtbl = detail::eventListVtbl();
   inEvents.events = &events_;
-  EventList outEvents{};
-  outEvents.lpVtbl = eventListVtbl();
+  detail::EventList outEvents{};
+  outEvents.lpVtbl = detail::eventListVtbl();
   outEvents.produced = &produced_;
 
 
@@ -6847,7 +6852,7 @@ inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
   const_cast<Vst3Plugin*>(this)->settle();
   out.clear();
   std::vector<uint8_t> component;
-  MemoryStream stream(&component);
+  detail::MemoryStream stream(&component);
   if (component_->lpVtbl->getState(component_, (Steinberg_IBStream*) &stream) != Steinberg_kResultOk)
     return false;
   // And the controller's own: an editor's open tab, a zoom, anything a
@@ -6855,7 +6860,7 @@ inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
   // reopened with the sound restored and the editor at its defaults.
   std::vector<uint8_t> controller;
   if (controller_) {
-    MemoryStream controllerStream(&controller);
+    detail::MemoryStream controllerStream(&controller);
     if (controller_->lpVtbl->getState(controller_, (Steinberg_IBStream*) &controllerStream) !=
         Steinberg_kResultOk)
       controller.clear();
@@ -6872,7 +6877,7 @@ inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_
   // What the plugin said of its values until now is not news after it.
   ParamEdit said;
   while (edits_.pop(said)) early_.push_back(said);
-  MemoryStream stream(&component);
+  detail::MemoryStream stream(&component);
   stream.setAttributes(origin);
   if (component_->lpVtbl->setState(component_, (Steinberg_IBStream*) &stream) !=
       Steinberg_kResultOk)
@@ -6891,7 +6896,7 @@ inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_
   // Then its own state, after the component's, as the specification orders
   // them.
   if (controller_ && framed && !controller.empty()) {
-    MemoryStream controllerStream(&controller);
+    detail::MemoryStream controllerStream(&controller);
     controllerStream.setAttributes(origin);
     controller_->lpVtbl->setState(controller_, (Steinberg_IBStream*) &controllerStream);
   }
@@ -6930,6 +6935,8 @@ inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_
 #define SONORE_HOST_LV2_UI__scaleFactor SONORE_HOST_LV2_UI_URI "#scaleFactor"
 #define SONORE_HOST_LV2_UI__portMap SONORE_HOST_LV2_UI_URI "#portMap"
 #define SONORE_HOST_LV2_UI__touch SONORE_HOST_LV2_UI_URI "#touch"
+
+namespace detail {
 
 /** LV2_Feature: a URI and whatever the extension it names hands over. */
 struct HostLv2Feature {
@@ -7212,8 +7219,6 @@ struct Lv2Port {
   uint32_t bus = 0, channel = 0;
 };
 
-namespace detail {
-
 /** The loudspeaker an lv2:designation names, or kChannelUnknown. */
 inline uint8_t lv2Speaker(const std::string& designation) {
   static const std::string kGroups = "http://lv2plug.in/ns/ext/port-groups#";
@@ -7294,8 +7299,6 @@ private:
   std::vector<size_t> order_; // positions, by subject, each subject's in document order
 };
 
-} // namespace detail
-
 /** The symbol of an LV2 units:unit -- one of the extension's own, or a unit
  *  the bundle declares with units:symbol (else rdfs:label). Empty for none,
  *  and for the units whose number is the whole story (coef, midiNote).
@@ -7335,8 +7338,6 @@ struct Lv2Preset {
   std::string name; ///< Its rdfs:label, the name a menu shows.
   std::vector<std::pair<int, float>> values; ///< (port index, value) for each port it sets.
 };
-
-namespace detail {
 
 /**
  * Atoms between an interface's thread and the audio thread, one direction
@@ -7535,9 +7536,9 @@ public:
    *  the unit's symbol. LV2 has no call into the plugin for its own text, so
    *  this is everything there is to say. */
   std::string parameterText(int index, double value) const override {
-    const Lv2Port* port = nullptr;
+    const detail::Lv2Port* port = nullptr;
     if (index >= 0 && index < (int) params_.size())
-      for (const Lv2Port& p : ports_)
+      for (const detail::Lv2Port& p : ports_)
         if (p.index == (int) params_[(size_t) index].id) port = &p;
     char buffer[96];
     if (!port) {
@@ -7623,13 +7624,13 @@ public:
 
   bool openEditor(void* parent) override {
     if (uiHandle_ || !parent || !hasEditor()) return false;
-    uiLib_ = openLib(uiBinary_.c_str());
+    uiLib_ = detail::openLib(uiBinary_.c_str());
     if (!uiLib_) return false;
 
     auto entry =
-        (const HostLv2UiDescriptor* (*) (uint32_t)) libSymbol(uiLib_, "lv2ui_descriptor");
+        (const detail::HostLv2UiDescriptor* (*) (uint32_t)) detail::libSymbol(uiLib_, "lv2ui_descriptor");
     if (!entry) {
-      closeLib(uiLib_);
+      detail::closeLib(uiLib_);
       uiLib_ = nullptr;
       return false;
     }
@@ -7637,7 +7638,7 @@ public:
     // and taking the first would be taking whichever happened to be built
     // first -- a different plugin's face, in a bundle that ships two.
     for (uint32_t i = 0;; ++i) {
-      const HostLv2UiDescriptor* d = entry(i);
+      const detail::HostLv2UiDescriptor* d = entry(i);
       if (!d) break;
       if (d->URI && uiUri_ == d->URI) {
         uiDesc_ = d;
@@ -7645,7 +7646,7 @@ public:
       }
     }
     if (!uiDesc_ || !uiDesc_->instantiate) {
-      closeLib(uiLib_);
+      detail::closeLib(uiLib_);
       uiLib_ = nullptr;
       return false;
     }
@@ -7658,9 +7659,9 @@ public:
     map_.map = mapUri;
     unmap_.handle = this;
     unmap_.unmap = unmapUri;
-    HostLv2Feature parentFeature{SONORE_HOST_LV2_UI__parent, parent};
-    HostLv2Feature mapFeature{LV2_URID__map, &map_};
-    HostLv2Feature unmapFeature{LV2_URID__unmap, &unmap_};
+    detail::HostLv2Feature parentFeature{SONORE_HOST_LV2_UI__parent, parent};
+    detail::HostLv2Feature mapFeature{LV2_URID__map, &map_};
+    detail::HostLv2Feature unmapFeature{LV2_URID__unmap, &unmap_};
     // The plugin's own options, the rate among them: an interface built with
     // the DPF framework will not instantiate without them either. Before the
     // first prepare() the list is empty -- its first entry is the end.
@@ -7673,27 +7674,27 @@ public:
     if (uiScale_ > 0.0f)
       uiOptions_[given++] = {0, 0, mapUri(this, SONORE_HOST_LV2_UI__scaleFactor), (uint32_t) sizeof(float),
                              mapUri(this, LV2_ATOM__Float), &uiScale_};
-    uiOptions_[given] = HostLv2Option{};
-    HostLv2Feature optionsFeature{SONORE_HOST_LV2_OPTIONS__options, uiOptions_};
+    uiOptions_[given] = detail::HostLv2Option{};
+    detail::HostLv2Feature optionsFeature{SONORE_HOST_LV2_OPTIONS__options, uiOptions_};
     // ui:resize, so the interface can say the size it wants: heard here and
     // answered by editorSize(), where the widget's own size cannot be read.
     uiRequestedWidth_ = uiRequestedHeight_ = 0;
     uiResizeRequest_.handle = this;
     uiResizeRequest_.ui_resize = uiAsksForSize;
-    HostLv2Feature resizeFeature{SONORE_HOST_LV2_UI__resize, &uiResizeRequest_};
+    detail::HostLv2Feature resizeFeature{SONORE_HOST_LV2_UI__resize, &uiResizeRequest_};
     // "To indicate support, the host should pass a feature to instantiate()
     // with this URI": idleEditor() called an interface that had not been told
     // it would be, and one that looks may refuse to open.
-    HostLv2Feature idleFeature{SONORE_HOST_LV2_UI__idleInterface, nullptr};
+    detail::HostLv2Feature idleFeature{SONORE_HOST_LV2_UI__idleInterface, nullptr};
     uiPortMap_.handle = this;
     uiPortMap_.port_index = uiPortIndex;
-    HostLv2Feature portMapFeature{SONORE_HOST_LV2_UI__portMap, &uiPortMap_};
+    detail::HostLv2Feature portMapFeature{SONORE_HOST_LV2_UI__portMap, &uiPortMap_};
     // ui:touch, LV2's gesture marks: the caller got them from the other
     // formats and never from this one.
     uiTouch_.handle = this;
     uiTouch_.touch = uiTouched;
-    HostLv2Feature touchFeature{SONORE_HOST_LV2_UI__touch, &uiTouch_};
-    const HostLv2Feature* features[] = {&parentFeature,  &mapFeature,  &unmapFeature,
+    detail::HostLv2Feature touchFeature{SONORE_HOST_LV2_UI__touch, &uiTouch_};
+    const detail::HostLv2Feature* features[] = {&parentFeature,  &mapFeature,  &unmapFeature,
                                         &optionsFeature, &resizeFeature, &idleFeature,
                                         &portMapFeature, &touchFeature, nullptr};
 
@@ -7717,21 +7718,21 @@ public:
     uiHandle_ = uiDesc_->instantiate(uiDesc_, desc_.id.c_str(), (desc_.path + "/").c_str(),
                                      uiWrite, this, &uiWidget_, features);
     if (!uiHandle_) {
-      closeLib(uiLib_);
+      detail::closeLib(uiLib_);
       uiLib_ = nullptr;
       uiDesc_ = nullptr;
       return false;
     }
 
     if (uiDesc_->extension_data)
-      uiIdle_ = static_cast<const HostLv2UiIdle*>(
+      uiIdle_ = static_cast<const detail::HostLv2UiIdle*>(
           uiDesc_->extension_data(SONORE_HOST_LV2_UI__idleInterface));
 
     // The interface starts blank and the ports are not at their defaults if
     // this plugin has been played with. Sending the current value of every
     // control is what a host owes a UI it just opened -- the outputs too.
     uiEchoed_.assign(controls_.size(), 0.0f);
-    for (const Lv2Port& p : ports_)
+    for (const detail::Lv2Port& p : ports_)
       if (p.isControl && (p.isInput || p.isOutput)) sendPortToUi(p.index, true);
     // What the plugin sent while no interface listened is a closed one's
     // news; from here on its atom outputs are copied for this one.
@@ -7761,7 +7762,7 @@ public:
   bool setEditorSize(uint32_t width, uint32_t height) override {
     if (!uiHandle_ || !uiDesc_ || !uiDesc_->extension_data || width == 0 || height == 0) return false;
     const auto* resize =
-        static_cast<const HostLv2UiResize*>(uiDesc_->extension_data(SONORE_HOST_LV2_UI__resize));
+        static_cast<const detail::HostLv2UiResize*>(uiDesc_->extension_data(SONORE_HOST_LV2_UI__resize));
     if (!resize || !resize->ui_resize) return false;
 #if defined(_WIN32)
     if (uiWidget_)
@@ -7787,7 +7788,7 @@ public:
     uiWidget_ = nullptr;
     uiIdle_ = nullptr;
     uiDesc_ = nullptr;
-    if (uiLib_) closeLib(uiLib_);
+    if (uiLib_) detail::closeLib(uiLib_);
     uiLib_ = nullptr;
   }
 
@@ -7816,7 +7817,7 @@ public:
     // else the plugin reports reaches an interface that shares no memory
     // with it: only the inputs were sent, and every meter in an LV2 editor
     // stood still, the SDK's own among them.
-    for (const Lv2Port& p : ports_)
+    for (const detail::Lv2Port& p : ports_)
       if (p.isControl && (p.isInput || p.isOutput)) sendPortToUi(p.index, false);
     deliverToUi();
   }
@@ -7927,7 +7928,7 @@ private:
 
   static uint32_t uiPortIndex(void* handle, const char* symbol) {
     if (symbol)
-      for (const Lv2Port& p : static_cast<Lv2Plugin*>(handle)->ports_)
+      for (const detail::Lv2Port& p : static_cast<Lv2Plugin*>(handle)->ports_)
         if (p.symbol == symbol) return (uint32_t) p.index;
     return 0xFFFFFFFFu;
   }
@@ -7962,7 +7963,7 @@ private:
     uiDesc_->port_event(uiHandle_, (uint32_t) index, sizeof(float), 0, &value);
   }
 
-  std::vector<Lv2Preset> presets_;
+  std::vector<detail::Lv2Preset> presets_;
   int presetAt_ = -1; // the one loadPreset() gave it: no plugin says
   /** One property from the state: extension.
    *
@@ -8010,7 +8011,7 @@ private:
                              std::isfinite(number);
         if (!t.objectIsLiteral) {
           if (t.object.compare(0, folder.size(), folder) == 0) {
-            text(LV2_ATOM__Path, bundleFile(desc_.path, t.object)); // <kick.wav>, beside the TTL
+            text(LV2_ATOM__Path, detail::bundleFile(desc_.path, t.object)); // <kick.wav>, beside the TTL
           } else if (t.object.compare(0, 2, "_:") != 0 && t.object.compare(0, 5, "file:") != 0) {
             const LV2_URID id = mapUri(this, t.object.c_str());
             type = LV2_ATOM__URID;
@@ -8135,14 +8136,14 @@ private:
   }
   std::vector<ParamEdit> edits_;
   std::string uiUri_, uiBinary_;
-  LibHandle uiLib_ = nullptr;
-  const HostLv2UiDescriptor* uiDesc_ = nullptr;
-  const HostLv2UiIdle* uiIdle_ = nullptr;
+  detail::LibHandle uiLib_ = nullptr;
+  const detail::HostLv2UiDescriptor* uiDesc_ = nullptr;
+  const detail::HostLv2UiIdle* uiIdle_ = nullptr;
   /** ui:resize as a feature: the size the interface last asked for. */
-  HostLv2UiResize uiResizeRequest_{};
+  detail::HostLv2UiResize uiResizeRequest_{};
   uint32_t uiRequestedWidth_ = 0, uiRequestedHeight_ = 0;
-  HostLv2UiPortMap uiPortMap_{};
-  HostLv2UiTouch uiTouch_{};
+  detail::HostLv2UiPortMap uiPortMap_{};
+  detail::HostLv2UiTouch uiTouch_{};
   std::vector<uint32_t> uiHeld_; ///< The ports the user has hold of in the interface.
   double editorScale_ = 0.0; ///< What setEditorScale() was given, 0 for nothing.
   float uiScale_ = 0.0f;     ///< What the interface was, which reads it here.
@@ -8201,7 +8202,7 @@ private:
    *  follow the rate as well. */
   void rangesFor(double rate) {
     if (!(rate > 0.0)) return;
-    for (Lv2Port& port : ports_) {
+    for (detail::Lv2Port& port : ports_) {
       if (!port.ofRate || !port.isControl) continue;
       if (port.isInput) { // automation moved it since: that is what it was last asked to be
         float& last = asked_[(size_t) port.index];
@@ -8260,7 +8261,7 @@ private:
     const auto* atom = static_cast<const LV2_Atom*>(buffer);
     if (atom->size > bufferSize - sizeof(LV2_Atom)) return;
     bool atomInput = false;
-    for (const Lv2Port& p : ports_)
+    for (const detail::Lv2Port& p : ports_)
       if (p.index == (int) port && p.isAtom && p.isInput) atomInput = true;
     if (!atomInput) return;
     hearPatch(atom); // a file chosen in the plugin's own window
@@ -8372,7 +8373,7 @@ private:
     // The port they travel by: one that says it takes them, the plugin's
     // control port before another; else that port, if it says nothing.
     int control = -1, any = -1;
-    for (const Lv2Port& p : ports_) {
+    for (const detail::Lv2Port& p : ports_) {
       if (!p.isAtom || !p.isInput || (p.declaresSupport && !p.supportsPatch)) continue;
       if (p.designation == lv2 + "control" && (control < 0 || p.supportsPatch)) control = p.index;
       if (p.supportsPatch && any < 0) any = p.index;
@@ -8647,7 +8648,7 @@ private:
     if (handle_ && descriptor_ && descriptor_->cleanup) descriptor_->cleanup(handle_);
     handle_ = nullptr;
     descriptor_ = nullptr;
-    if (lib_) closeLib(lib_);
+    if (lib_) detail::closeLib(lib_);
     lib_ = nullptr;
   }
 
@@ -8748,7 +8749,7 @@ private:
     return nullptr;
   }
 
-  LibHandle lib_ = nullptr;
+  detail::LibHandle lib_ = nullptr;
   const LV2_Descriptor* descriptor_ = nullptr;
   LV2_Handle handle_ = nullptr;
   PluginDescription desc_;
@@ -8757,8 +8758,8 @@ private:
   bool settableSymbols(std::vector<std::string>* out) const;
   static constexpr char kStateSymbols[] = "SYMB"; // ahead of the names in a saved state
   static constexpr char kStateBypass[] = "BYPS";  // and of the bypass, after them
-  ParamIdIndex paramIndex_;
-  std::vector<Lv2Port> ports_;
+  detail::ParamIdIndex paramIndex_;
+  std::vector<detail::Lv2Port> ports_;
   std::map<std::string, LV2_URID> urids_;
   mutable std::mutex uridLock_;
 
@@ -8825,8 +8826,8 @@ private:
       std::vector<HostedBus>& all = portBuses_[input ? 0 : 1];
       all.clear();
       std::vector<std::string> groups;
-      std::vector<Lv2Port*> ports, mains;
-      for (Lv2Port& p : ports_) {
+      std::vector<detail::Lv2Port*> ports, mains;
+      for (detail::Lv2Port& p : ports_) {
         if (!p.isAudio || p.isInput != input) continue;
         ports.push_back(&p);
         if (!p.isSidechain) mains.push_back(&p);
@@ -8839,14 +8840,14 @@ private:
       const uint32_t n = mains.size() <= 8 ? (uint32_t) mains.size() : 0;
       for (uint32_t c = 0; c < n; ++c) speakers[c] = detail::lv2Speaker(mains[c]->designation);
       if (n > 1 && detail::speakerPlaces(speakers, n, at)) {
-        std::vector<Lv2Port*> placed(n);
+        std::vector<detail::Lv2Port*> placed(n);
         for (uint32_t c = 0; c < n; ++c) placed[at[c]] = mains[c];
         size_t next = 0;
-        for (Lv2Port*& p : ports)
+        for (detail::Lv2Port*& p : ports)
           if (!p->isSidechain) p = placed[next++];
       }
-      for (Lv2Port* const port : ports) {
-        Lv2Port& p = *port;
+      for (detail::Lv2Port* const port : ports) {
+        detail::Lv2Port& p = *port;
         if (all.empty()) {
           all.resize(1);
           all[0].name = "Main";
@@ -8906,8 +8907,8 @@ private:
   /** What options:options states -- the rate, the block lengths process()
    *  keeps to, the atom buffers' size -- and the values it points at. Set by
    *  prepare() before each instance, and kept for its life. */
-  HostLv2Option options_[5]{};
-  HostLv2Option uiOptions_[6]{}; ///< Those, and what only an interface is told.
+  detail::HostLv2Option options_[5]{};
+  detail::HostLv2Option uiOptions_[6]{}; ///< Those, and what only an interface is told.
   float optionRate_ = 0.0f;
   int32_t optionMaxBlock_ = 0, optionMinBlock_ = 1, optionSequenceSize_ = 0;
   std::vector<const LV2_Feature*> features_;
@@ -8916,10 +8917,10 @@ private:
    *  scheduled, the rings between it and the audio thread, and the audio
    *  thread's copy of an answer. The thread exists only for an instance
    *  with a worker interface, and stops before that instance goes. */
-  HostLv2WorkerSchedule workSchedule_{};
+  detail::HostLv2WorkerSchedule workSchedule_{};
   LV2_Feature workFeature_{};
   LV2_Feature logFeature_{};
-  HostLv2Log log_{};
+  detail::HostLv2Log log_{};
   LV2_Feature defaultStateFeature_{};
   LV2_State_Map_Path mapPath_{};
   LV2_State_Free_Path freePath_{};
@@ -8927,8 +8928,8 @@ private:
   const LV2_Feature* stateFeatures_[3] = {}; ///< For save() and restore(), from prepare() on.
   bool defaultState_ = false; // the bundle's own state is what a new plugin starts from
   LV2_URID logTypes_[3] = {}; // log:Error, log:Warning, log:Trace
-  const HostLv2WorkerInterface* workIface_ = nullptr;
-  HostLv2WorkRing workRequests_, workResponses_;
+  const detail::HostLv2WorkerInterface* workIface_ = nullptr;
+  detail::HostLv2WorkRing workRequests_, workResponses_;
   /** Where the audio thread reads an answer, and the worker a job: both
    *  sized by startWorker(), on the thread that prepares. */
   std::vector<uint8_t> workScratch_, workJob_;
@@ -9009,7 +9010,7 @@ private:
   }
   void startWorker() {
     workIface_ = descriptor_->extension_data
-                     ? static_cast<const HostLv2WorkerInterface*>(
+                     ? static_cast<const detail::HostLv2WorkerInterface*>(
                            descriptor_->extension_data(SONORE_HOST_LV2_WORKER__interface))
                      : nullptr;
     if (!workIface_ || !workIface_->work) {
@@ -9190,7 +9191,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
                  atomInt, &optionMinBlock_};
   options_[3] = {0, 0, mapUri(this, SONORE_HOST_LV2_BUF_SIZE__sequenceSize), (uint32_t) sizeof(int32_t),
                  atomInt, &optionSequenceSize_};
-  options_[4] = HostLv2Option{};
+  options_[4] = detail::HostLv2Option{};
   optionsFeature_.URI = SONORE_HOST_LV2_OPTIONS__options;
   optionsFeature_.data = options_;
   boundedFeature_.URI = SONORE_HOST_LV2_BUF_SIZE__boundedBlockLength;
@@ -9212,7 +9213,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   logTypes_[0] = mapUri(this, SONORE_HOST_LV2_LOG_URI "Error");
   logTypes_[1] = mapUri(this, SONORE_HOST_LV2_LOG_URI "Warning");
   logTypes_[2] = mapUri(this, SONORE_HOST_LV2_LOG_URI "Trace");
-  log_ = HostLv2Log{this, logPrintf, logPrint};
+  log_ = detail::HostLv2Log{this, logPrintf, logPrint};
   logFeature_.URI = SONORE_HOST_LV2_LOG_URI "log";
   logFeature_.data = &log_;
   features_.push_back(&logFeature_);
@@ -9277,7 +9278,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // More for a port that says it needs more (rsz:minimumSize), and for that
   // one alone: a notify port asks for 64 KB, and the notes go by another.
   size_t atomsEnd = 0;
-  for (const Lv2Port& p : ports_) {
+  for (const detail::Lv2Port& p : ports_) {
     if (!p.isAtom || !(p.isInput || p.isOutput)) continue;
     const size_t bytes = (std::max)(atomBytes_, p.atomBytes);
     atomSlots_.push_back({p.index, p.isInput, atomsEnd, bytes});
@@ -9300,8 +9301,8 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // input heard the signal it was meant to duck.
   int extraIns = 0, extraOuts = 0;
   layOut(channels_ > 2 ? channels_ : 2);
-  const auto isMain = [this](const Lv2Port& p) { return p.bus == 0 && p.channel < channels_; };
-  for (const Lv2Port& p : ports_)
+  const auto isMain = [this](const detail::Lv2Port& p) { return p.bus == 0 && p.channel < channels_; };
+  for (const detail::Lv2Port& p : ports_)
     if (p.isAudio && !isMain(p)) ++(p.isInput ? extraIns : extraOuts);
   spareIn_.assign((size_t) extraIns * maxBlock_, 0.0f);
   spareOut_.assign((size_t) extraOuts * maxBlock_, 0.0f);
@@ -9316,7 +9317,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // left unconnected -- null, which the spec forbids for any port not
   // declared lv2:connectionOptional and which a plugin dereferences.
   int cvIns = 0, cvOuts = 0;
-  for (const Lv2Port& p : ports_)
+  for (const detail::Lv2Port& p : ports_)
     if (p.isCv) (p.isOutput ? cvOuts : cvIns)++;
   cvIn_.assign((size_t) cvIns * maxBlock_, 0.0f);
   cvOut_.assign((size_t) cvOuts * maxBlock_, 0.0f);
@@ -9329,7 +9330,7 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   // those null, to say that nothing is connected, and a plugin that declares
   // it and reads the port all the same takes the host with it.
   int spareInSeen = 0, spareOutSeen = 0, cvInSeen = 0, cvOutSeen = 0;
-  for (Lv2Port& p : ports_) {
+  for (detail::Lv2Port& p : ports_) {
     if (p.isControl) {
       descriptor_->connect_port(handle_, (uint32_t) p.index, &controls_[(size_t) p.index]);
     } else if (p.isAudio) {
@@ -9554,7 +9555,7 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
 /** [audio-thread] Every audio port `from` samples into its buffer. LV2 lets a
  *  host connect a port again between two runs, on the audio thread. */
 inline void Lv2Plugin::connectAudio(uint32_t from) {
-  for (const Lv2Port& p : ports_)
+  for (const detail::Lv2Port& p : ports_)
     if (p.isAudio) descriptor_->connect_port(handle_, (uint32_t) p.index, p.block + from);
 }
 
@@ -9891,6 +9892,8 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
   return true;
 }
 
+namespace detail {
+
 /** A plugin's author the way lilv finds it: the foaf:name of a doap:maintainer
  *  on the plugin, else of one on the plugin's lv2:project. Empty when the
  *  bundle names nobody. */
@@ -9997,6 +10000,8 @@ inline void describeLv2Bundle(const std::string& bundlePath,
   }
 }
 
+} // namespace detail
+
 /** [main-thread] Load the LV2 plugin a scan described: `description.path`
  *  is the bundle folder and `description.id` the plugin's URI. Reads its
  *  Turtle for ports, presets and interface, and opens its binary; the
@@ -10042,7 +10047,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     if (std::find(merged.begin(), merged.end(), also) != merged.end()) continue;
     merged.push_back(also);
     std::FILE* extra =
-        ::sonore::pathio::open(bundleFile(description.path, also).c_str(), "rb");
+        ::sonore::pathio::open(detail::bundleFile(description.path, also).c_str(), "rb");
     if (!extra) continue;
     std::string more;
     while ((got = std::fread(buffer, 1, sizeof(buffer), extra)) > 0) more.append(buffer, got);
@@ -10075,7 +10080,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   std::vector<char> indexTaken(portNodes.size(), 0);
   int highest = -1;
   for (const std::string& portNode : portNodes) {
-    Lv2Port p;
+    detail::Lv2Port p;
     const std::string index = allIndex.object(portNode, lv2 + "index");
     char* end = nullptr;
     const long number = std::strtol(index.c_str(), &end, 10);
@@ -10133,7 +10138,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       const std::string value = allIndex.object(point, "http://www.w3.org/1999/02/22-rdf-syntax-ns#value");
       if (!label.empty() && !value.empty()) p.scalePoints.emplace_back((float) numtext::parseOr(value, 0.0), label);
     }
-    p.unit = lv2UnitSymbol(allIndex, allIndex.object(portNode, "http://lv2plug.in/ns/extensions/units#unit"));
+    p.unit = detail::lv2UnitSymbol(allIndex, allIndex.object(portNode, "http://lv2plug.in/ns/extensions/units#unit"));
     for (const std::string& kind : allIndex.objects(portNode, atom + "supports")) {
       p.declaresSupport = true;
       if (kind == LV2_MIDI__MidiEvent) p.supportsMidi = true;
@@ -10146,20 +10151,20 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   if (highest < 0) return nullptr; // a plugin with no ports is not one
   // By number, whatever order the file lists them in: that is which is left.
   std::sort(hosted->ports_.begin(), hosted->ports_.end(),
-            [](const Lv2Port& a, const Lv2Port& b) { return a.index < b.index; });
+            [](const detail::Lv2Port& a, const detail::Lv2Port& b) { return a.index < b.index; });
   // A plugin may name its main group. Then the others are not it.
   for (const bool input : {true, false}) {
     const std::string main =
         allIndex.object(description.id, groups + (input ? "mainInput" : "mainOutput"));
     bool named = false;
-    for (const Lv2Port& p : hosted->ports_)
+    for (const detail::Lv2Port& p : hosted->ports_)
       if (p.isAudio && p.isInput == input && !main.empty() && p.group == main) named = true;
-    for (Lv2Port& p : hosted->ports_)
+    for (detail::Lv2Port& p : hosted->ports_)
       if (named && p.isAudio && p.isInput == input && p.group != main) p.isSidechain = true;
     // And where it names none, a group other than the first port's is not it
     // either: the right channel of a mono plugin was its first extra output.
-    const Lv2Port* first = nullptr;
-    for (Lv2Port& p : hosted->ports_) {
+    const detail::Lv2Port* first = nullptr;
+    for (detail::Lv2Port& p : hosted->ports_) {
       if (!p.isAudio || p.isInput != input || p.isSidechain) continue;
       if (!first) first = &p;
       else if (!p.group.empty() && p.group != first->group) p.isSidechain = true;
@@ -10176,7 +10181,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     hosted->reported_[i].store(0.0f);
     hosted->wanted_[i].store(0.0f);
   }
-  for (const Lv2Port& p : hosted->ports_)
+  for (const detail::Lv2Port& p : hosted->ports_)
     if (p.isControl && p.isOutput && !p.isInput) hosted->outputControl_[(size_t) p.index] = 1;
 
   // The ports the host drives rather than the user -- the latency it reads,
@@ -10189,14 +10194,14 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   // among the user's parameters. A bundle that designates nothing is read
   // by symbol, as it always was.
   int latencyPort = -1, enabledPort = -1, freewheelPort = -1;
-  for (const Lv2Port& p : hosted->ports_) {
+  for (const detail::Lv2Port& p : hosted->ports_) {
     if (!p.isControl) continue;
     if (p.isOutput && latencyPort < 0 && (p.designation == lv2 + "latency" || p.reportsLatency))
       latencyPort = p.index;
     if (p.isInput && enabledPort < 0 && p.designation == lv2 + "enabled") enabledPort = p.index;
     if (p.isInput && freewheelPort < 0 && p.designation == lv2 + "freeWheeling") freewheelPort = p.index;
   }
-  for (const Lv2Port& p : hosted->ports_) {
+  for (const detail::Lv2Port& p : hosted->ports_) {
     if (!p.isControl) continue;
     if (p.isOutput && latencyPort < 0 && p.symbol == "latency") latencyPort = p.index;
     if (p.isInput && enabledPort < 0 && p.symbol == "enabled") enabledPort = p.index;
@@ -10206,7 +10211,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   hosted->enabledPort_ = enabledPort;
   hosted->freewheelPort_ = freewheelPort;
 
-  for (const Lv2Port& p : hosted->ports_) {
+  for (const detail::Lv2Port& p : hosted->ports_) {
     if (p.isControl) {
       hosted->controls_[(size_t) p.index] = p.defaultValue;
       hosted->wanted_[(size_t) p.index].store(p.defaultValue);
@@ -10235,7 +10240,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   // Its output controls -- a gain reduction, a tuner -- are parameters too:
   // the read-only kind. After the ones that can be set, whose places a saved
   // state goes by. Not the latency, which latencySamples() answers.
-  for (const Lv2Port& p : hosted->ports_) {
+  for (const detail::Lv2Port& p : hosted->ports_) {
     if (!p.isControl || !p.isOutput || p.isInput || p.index == latencyPort) continue;
     HostedParam hp;
     hp.id = (uint32_t) p.index;
@@ -10278,7 +10283,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   // that names what it supports, and MIDI is not it, is never chosen.
   auto midiPort = [&](bool input) {
     int unspoken = -1;
-    for (const Lv2Port& p : hosted->ports_) {
+    for (const detail::Lv2Port& p : hosted->ports_) {
       if (!p.isAtom || (input ? !p.isInput : (!p.isOutput || p.isInput))) continue;
       if (p.supportsMidi) return p.index;
       if (!p.declaresSupport && unspoken < 0) unspoken = p.index;
@@ -10286,7 +10291,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     return unspoken;
   };
   hosted->atomInPort_ = midiPort(true);
-  for (const Lv2Port& p : hosted->ports_)
+  for (const detail::Lv2Port& p : hosted->ports_)
     if (p.isAtom && p.isInput && p.supportsTime && hosted->timePort_ < 0) hosted->timePort_ = p.index;
   hosted->atomOutPort_ = midiPort(false);
 
@@ -10304,7 +10309,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     // Symbol -> port index, because a preset names ports the way a human
     // wrote them and the control vector is indexed by number.
     std::map<std::string, int> bySymbol;
-    for (const Lv2Port& p : hosted->ports_)
+    for (const detail::Lv2Port& p : hosted->ports_)
       if (p.isControl && p.isInput) bySymbol[p.symbol] = p.index;
 
     for (const auto& t : manifest.triples) {
@@ -10316,7 +10321,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
         if (to == description.id) applies = true;
       if (!applies) continue;
 
-      Lv2Preset preset;
+      detail::Lv2Preset preset;
       preset.uri = t.subject;
       preset.name = manifestIndex.object(t.subject, rdfs + "label");
       if (preset.name.empty()) preset.name = t.subject;
@@ -10330,14 +10335,14 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     // keeps pointing at its document.
     std::map<std::string, turtle::Document> parsed;
     std::map<std::string, detail::TripleIndex> parsedIndex;
-    for (Lv2Preset& preset : hosted->presets_) {
+    for (detail::Lv2Preset& preset : hosted->presets_) {
       std::vector<const detail::TripleIndex*> sources;
       sources.push_back(&manifestIndex);
       for (const std::string& also : manifestIndex.objects(preset.uri, rdfs + "seeAlso")) {
         auto it = parsedIndex.find(also);
         if (it == parsedIndex.end()) {
           std::FILE* extra =
-              ::sonore::pathio::open(bundleFile(description.path, also).c_str(), "rb");
+              ::sonore::pathio::open(detail::bundleFile(description.path, also).c_str(), "rb");
           if (!extra) continue;
           std::string more;
           while ((got = std::fread(buffer, 1, sizeof(buffer), extra)) > 0) more.append(buffer, got);
@@ -10382,7 +10387,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       bool rightKind = false;
       for (size_t at : allIndex.about(uiNode)) {
         const turtle::Triple& t = allIndex.at(at);
-        if (t.predicate == rdfType && t.object == nativeLv2UiType()) rightKind = true;
+        if (t.predicate == rdfType && t.object == detail::nativeLv2UiType()) rightKind = true;
       }
       if (!rightKind) continue;
       // lv2:binary, as the extension now has it, or its own ui:binary, which it
@@ -10396,7 +10401,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       std::vector<std::string> required = allIndex.objects(uiNode, lv2 + "requiredFeature");
       for (const std::string& also : allIndex.objects(uiNode, rdfs + "seeAlso")) {
         std::FILE* extra =
-            ::sonore::pathio::open(bundleFile(description.path, also).c_str(), "rb");
+            ::sonore::pathio::open(detail::bundleFile(description.path, also).c_str(), "rb");
         if (!extra) continue;
         std::string more;
         while ((got = std::fread(buffer, 1, sizeof(buffer), extra)) > 0) more.append(buffer, got);
@@ -10415,7 +10420,7 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       hosted->uiUri_ = uiNode;
       // The same treatment lv2:binary gets: the parser resolved it against
       // the bundle, and the leaf goes back on this side of the separator.
-      hosted->uiBinary_ = bundleFile(description.path, uiBinary);
+      hosted->uiBinary_ = detail::bundleFile(description.path, uiBinary);
       break;
     }
   }
@@ -10424,15 +10429,15 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
   // mapping the URI they travel under: nonzero means the queues are wanted.
   if (hosted->hasEditor()) {
     bool atoms = false;
-    for (const Lv2Port& p : hosted->ports_)
+    for (const detail::Lv2Port& p : hosted->ports_)
       if (p.isAtom) atoms = true;
     if (atoms)
       hosted->uridEventTransfer_ = Lv2Plugin::mapUri(hosted.get(), LV2_ATOM__eventTransfer);
   }
 
-  hosted->lib_ = openLib(bundleFile(description.path, binary).c_str());
+  hosted->lib_ = detail::openLib(detail::bundleFile(description.path, binary).c_str());
   if (!hosted->lib_) return nullptr;
-  auto entry = (const LV2_Descriptor* (*) (uint32_t)) libSymbol(hosted->lib_, "lv2_descriptor");
+  auto entry = (const LV2_Descriptor* (*) (uint32_t)) detail::libSymbol(hosted->lib_, "lv2_descriptor");
   if (!entry) return nullptr;
   for (uint32_t i = 0;; ++i) {
     const LV2_Descriptor* d = entry(i);
@@ -10898,7 +10903,7 @@ private:
   void unload() {
     destroyInstance();
     descriptor_ = nullptr;
-    if (lib_) closeLib(lib_);
+    if (lib_) detail::closeLib(lib_);
     lib_ = nullptr;
   }
 
@@ -10914,7 +10919,7 @@ private:
   }
 
   PluginDescription desc_;
-  LibHandle lib_ = nullptr;
+  detail::LibHandle lib_ = nullptr;
   const ladspa::Descriptor* descriptor_ = nullptr;
   ladspa::Handle handle_ = nullptr;
   bool active_ = false;
@@ -11049,9 +11054,9 @@ public:
    *  switch. Empty for a file that is not a LADSPA library. */
   static std::vector<PluginDescription> describe(const std::string& path) {
     std::vector<PluginDescription> found;
-    LibHandle lib = openLib(path.c_str());
+    detail::LibHandle lib = detail::openLib(path.c_str());
     if (!lib) return found;
-    auto entry = (ladspa::DescriptorFunction) libSymbol(lib, ladspa::kEntryPointName);
+    auto entry = (ladspa::DescriptorFunction) detail::libSymbol(lib, ladspa::kEntryPointName);
     // A library that exports a thousand plugins exists; one that claims
     // more than this is a corrupt entry point looping for ever.
     for (unsigned long i = 0; entry && i < 4096; ++i) {
@@ -11069,7 +11074,7 @@ public:
       info.features = std::string("ladspa;label=") + (d->label ? d->label : "");
       found.push_back(info);
     }
-    closeLib(lib);
+    detail::closeLib(lib);
     return found;
   }
 
@@ -11086,9 +11091,9 @@ public:
 inline std::unique_ptr<HostedPlugin> loadLadspa(const PluginDescription& description) {
   std::unique_ptr<LadspaPlugin> hosted(new LadspaPlugin());
   hosted->desc_ = description;
-  hosted->lib_ = openLib(description.path.c_str());
+  hosted->lib_ = detail::openLib(description.path.c_str());
   if (!hosted->lib_) return nullptr;
-  auto entry = (ladspa::DescriptorFunction) libSymbol(hosted->lib_, ladspa::kEntryPointName);
+  auto entry = (ladspa::DescriptorFunction) detail::libSymbol(hosted->lib_, ladspa::kEntryPointName);
   if (!entry) return nullptr;
   for (unsigned long i = 0; i < 4096; ++i) {
     const ladspa::Descriptor* d = entry(i);
@@ -11428,9 +11433,9 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
   if (isComponent) return describeAudioUnitBundle(path);
 
   if (isClap) {
-    LibHandle lib = openLib(clapBinaryPath(path).c_str());
+    detail::LibHandle lib = detail::openLib(clapBinaryPath(path).c_str());
     if (!lib) return found;
-    const auto* entry = static_cast<const clap_plugin_entry_t*>(libSymbol(lib, "clap_entry"));
+    const auto* entry = static_cast<const clap_plugin_entry_t*>(detail::libSymbol(lib, "clap_entry"));
     if (entry && detail::clapEntryAcquire(entry, path.c_str())) {
       const auto* factory =
           static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
@@ -11457,13 +11462,13 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
       }
       detail::clapEntryRelease(entry);
     }
-    closeLib(lib);
+    detail::closeLib(lib);
     return found;
   }
 
 #if defined(SONORE_HOST_VST3)
   if (isVst3) {
-    withVst3Factory(path, [&](Steinberg_IPluginFactory* factory, const Steinberg_PClassInfo& info) {
+    detail::withVst3Factory(path, [&](Steinberg_IPluginFactory* factory, const Steinberg_PClassInfo& info) {
       PluginDescription d;
       d.path = path;
       d.format = "VST3";
@@ -11504,7 +11509,7 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
 #endif
 #if defined(SONORE_HOST_LV2)
   if (isLv2) {
-    describeLv2Bundle(path, &found);
+    detail::describeLv2Bundle(path, &found);
     return found;
   }
 #endif
@@ -11545,12 +11550,12 @@ inline std::unique_ptr<HostedPlugin> loadVst3(const PluginDescription& descripti
   std::unique_ptr<Vst3Plugin> hosted(new Vst3Plugin());
   hosted->desc_ = description;
 
-  hosted->lib_ = openLib(vst3BinaryPath(description.path).c_str());
+  hosted->lib_ = detail::openLib(vst3BinaryPath(description.path).c_str());
   if (!hosted->lib_) return nullptr;
-  hosted->moduleEntered_ = vst3ModuleAcquire(hosted->lib_, description.path);
+  hosted->moduleEntered_ = detail::vst3ModuleAcquire(hosted->lib_, description.path);
   if (!hosted->moduleEntered_) return nullptr;
 
-  auto getFactory = (Steinberg_IPluginFactory * (*) ()) libSymbol(hosted->lib_,
+  auto getFactory = (Steinberg_IPluginFactory * (*) ()) detail::libSymbol(hosted->lib_,
                                                                   "GetPluginFactory");
   if (!getFactory) return nullptr;
   hosted->factory_ = getFactory();
@@ -11653,7 +11658,7 @@ inline std::unique_ptr<HostedPlugin> loadVst3(const PluginDescription& descripti
       // component's state or it will show defaults for a plugin that is not
       // at its defaults.
       std::vector<uint8_t> initial;
-      MemoryStream stream(&initial);
+      detail::MemoryStream stream(&initial);
       if (hosted->component_->lpVtbl->getState(hosted->component_,
                                                (Steinberg_IBStream*) &stream) ==
           Steinberg_kResultOk) {
@@ -11679,10 +11684,10 @@ inline std::unique_ptr<HostedPlugin> loadVst3(const PluginDescription& descripti
   // which costs nothing because an edit arriving before then simply names a
   // parameter the host has not read yet and is declined.
   if (hosted->controller_) {
-    hosted->handler_.lpVtbl = componentHandlerVtbl();
-    hosted->handler_.second.lpVtbl = componentHandler2Vtbl();
+    hosted->handler_.lpVtbl = detail::componentHandlerVtbl();
+    hosted->handler_.second.lpVtbl = detail::componentHandler2Vtbl();
     hosted->handler_.second.self = &hosted->handler_;
-    hosted->handler_.units.lpVtbl = unitHandlerVtbl();
+    hosted->handler_.units.lpVtbl = detail::unitHandlerVtbl();
     hosted->handler_.units.self = &hosted->handler_;
     hosted->handler_.edits = &hosted->edits_;
     hosted->handler_.params = &hosted->paramIndex_;
@@ -11716,11 +11721,11 @@ inline std::unique_ptr<HostedPlugin> loadPlugin(const PluginDescription& descrip
   hosted->desc_ = description;
   hosted->wireCallbacks();
 
-  hosted->lib_ = openLib(clapBinaryPath(description.path).c_str());
+  hosted->lib_ = detail::openLib(clapBinaryPath(description.path).c_str());
   if (!hosted->lib_) return nullptr;
 
   hosted->entry_ =
-      static_cast<const clap_plugin_entry_t*>(libSymbol(hosted->lib_, "clap_entry"));
+      static_cast<const clap_plugin_entry_t*>(detail::libSymbol(hosted->lib_, "clap_entry"));
   if (!hosted->entry_ || !detail::clapEntryAcquire(hosted->entry_, description.path.c_str())) {
     hosted->entry_ = nullptr; // never release an entry that failed to init
     return nullptr;

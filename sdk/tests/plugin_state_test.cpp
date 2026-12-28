@@ -152,6 +152,9 @@ static void testValueTreeState() {
   check(apvts.tableMismatch(swapped, kCount) != nullptr, "a table in another order is refused");
 
   PluginDescriptor desc;
+  desc.id = "com.sonorie.test.state";
+  desc.name = "State";
+  desc.vendor = "Sonorie";
   desc.params = t;
   desc.numParams = apvts.numParameters();
   check(descriptorProblem(desc) == nullptr, "a PluginDescriptor pointing at the table is valid");
@@ -1374,9 +1377,9 @@ static void testPluginList(const std::string& library) {
     const UINT previous = SetErrorMode(0);
     std::atomic<int> state{0}; // 0 running, 1 returned null, 2 returned a handle
     std::thread loader([&] {
-      host::LibHandle h = host::openLib(junk.c_str());
+      host::detail::LibHandle h = host::detail::openLib(junk.c_str());
       state = h ? 2 : 1;
-      if (h) host::closeLib(h);
+      if (h) host::detail::closeLib(h);
     });
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (state == 0 && std::chrono::steady_clock::now() < until)

@@ -577,17 +577,20 @@ struct AuxBusInfo {
 /** Identity + capabilities. `isInstrument` flips the note input and drops the
  *  audio input bus, as a generated instrument project must. */
 struct PluginDescriptor {
+  // id, name and vendor start empty, which descriptorProblem() refuses. They
+  // were Sonorie's own, and a plugin that forgot one passed every check and
+  // shipped under the ids of everybody else who had.
   /** Reverse-URI, unique per product, never empty. It is CLAP's plugin id as
    *  written, the seed VST3's class ids are derived from, the end of the LV2
    *  URI (`urn:sonorie:` + id) and the key preset files carry, so changing it
    *  after release orphans every saved session and preset. */
-  const char* id = "com.sonorie.plugin";
+  const char* id = "";
   /** The product name hosts list; never empty. With `vendor` it also names
    *  the preset folders. */
-  const char* name = "Sonorie Plugin";
+  const char* name = "";
   /** The maker's name, never empty: shown by hosts, the author of the factory
    *  presets, and the outer preset folder. */
-  const char* vendor = "Sonorie";
+  const char* vendor = "";
   /** Dotted "major.minor.patch", never empty. Hosts are given the text as is;
    *  LV2 gets minor and micro versions computed from the three numbers. */
   const char* version = "1.0.0";

@@ -30,6 +30,7 @@ static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.closed-in-dialog";
   d.name = "Closed";
+  d.vendor = "Sonorie";
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
   return d;

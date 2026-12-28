@@ -649,7 +649,7 @@ int main(int argc, char** argv) {
   // the plugin itself could not read back.
   {
     std::vector<uint8_t> bytes;
-    sonore::host::MemoryStream stream(&bytes);
+    sonore::host::detail::MemoryStream stream(&bytes);
     auto* s = reinterpret_cast<Steinberg_IBStream*>(&stream);
     Steinberg_int32 n = 0;
     Steinberg_int64 at = 0;

@@ -42,6 +42,7 @@ static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.contract";
   d.name = "Contract";
+  d.vendor = "Sonorie";
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
   d.presets = kPresets;

@@ -60,6 +60,7 @@ static sonore::PluginDescriptor automationFixture() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.automation";
   d.name = "Sonore Automation Fixture";
+  d.vendor = "Sonorie";
   d.description = "Plays back its own automation.";
   d.url = "https://sonorie.com";
   d.params = kParamTable;

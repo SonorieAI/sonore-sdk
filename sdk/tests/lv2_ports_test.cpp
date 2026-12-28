@@ -745,7 +745,7 @@ static void checkHostWorker(const std::string& fixtureBundle) {
   // every length from 0 to 40 bytes through 100 bytes of room, each one
   // checked whole, and one too long for the room refused.
   {
-    sonore::host::HostLv2WorkRing ring;
+    sonore::host::detail::HostLv2WorkRing ring;
     ring.allocate(100);
     std::vector<uint8_t> out(ring.capacity());
     int whole = 0, total = 0;

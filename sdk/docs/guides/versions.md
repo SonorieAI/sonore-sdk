@@ -97,9 +97,16 @@ int main() {
 
 ## What is not covered
 
-Anything in a `detail` namespace, the tests, the scripts and the feature map,
-and behaviour the documentation calls unspecified. The API reference leaves the
-`detail` namespaces out for that reason.
+Anything in a namespace whose name is or ends in `detail` (`detail`,
+`eqdetail`); the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`,
+`auv3`, `aax`, `lv2`, `lv2ui`) and `wasm_abi.h`, beyond the hooks and macros
+these guides describe; the tests, the scripts and the feature map, and behaviour
+the documentation calls unspecified. The API reference leaves the `detail`
+namespaces out for that reason.
+
+What a plugin writes for the wrappers is covered: `SONORE_NUM_PARAMS`, the
+`SONORE_UI_*` macros, the descriptor named `kDesc`, and `SonoreDsp` with the
+methods the wrappers look for in it.
 
 ## Your own plugin's versions
 

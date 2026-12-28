@@ -52,7 +52,7 @@ method you have not seen in this SDK:
   a complete working plugin of a given kind, and `sonore-sdk:sonore_rules`
   the rules below.
 - **Without it**, read `llms-full.txt` at the SDK root for the classes and
-  structs: every one in every header (299 headers, 879
+  structs: every one in every header (299 headers, 850
   types), so a class that is not in it does not exist. Functions, methods and
   aliases of anything but a listed class are not listed there; search the
   headers for those before deciding one is missing.
@@ -137,7 +137,10 @@ static const sonore::PluginDescriptor kDesc = {
 
 ```cmake
 add_subdirectory(sdk)
-sonore_add_plugin(MyPlugin SOURCES plugin.cpp)   # CLAP, VST3, AU, LV2, standalone
+# One target for each format you name; AU also wants AU_SUBTYPE and AU_MANUFACTURER.
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp
+  CLAP MyPlugin VST3 MyPluginVST3 LV2 MyPluginLV2)
+sonore_add_standalone(MyPluginApp SOURCES plugin.cpp)
 ```
 
 ## Done means built and validated

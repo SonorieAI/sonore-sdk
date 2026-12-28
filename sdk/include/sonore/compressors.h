@@ -235,7 +235,7 @@ public:
    *  No allocation. */
   void setSampleRate(float sr) {
     sr_ = ::sonore::detail::usableSampleRate(sr);
-    setAttack(attackUs_);
+    setAttackMicroseconds(attackUs_);
     setRelease(releaseMs_);
     inputGlide_.setSampleRate(sr_);
     outputGlide_.setSampleRate(sr_);
@@ -254,8 +254,9 @@ public:
     output_ = dbToGain(db);
     outputGlide_.set(output_);
   }
-  /** 20 .. 800 microseconds. */
-  void setAttack(float microseconds) {
+  /** 20 .. 800 microseconds. Named for the unit because every other
+   *  setAttack() takes milliseconds: setAttack(5) here meant 20 us. */
+  void setAttackMicroseconds(float microseconds) {
     attackUs_ = clampf(microseconds, 20.0f, 800.0f);
     attack_ = compdetail::tau(attackUs_ * 1e-6f, sr_);
   }

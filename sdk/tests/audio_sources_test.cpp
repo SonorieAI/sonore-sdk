@@ -1506,8 +1506,17 @@ struct FakeDevice {
   }
 };
 
+/** Whether AudioSourcePlayer::prepareToPlay() takes these two types. */
+template <typename A, typename B, typename = void>
+struct Prepares : std::false_type {};
+template <typename A, typename B>
+struct Prepares<A, B, std::void_t<decltype(std::declval<AudioSourcePlayer&>().prepareToPlay(std::declval<A>(), std::declval<B>()))>>
+    : std::true_type {};
+
 void testPlayer() {
   section("AudioSourcePlayer");
+  static_assert(Prepares<double, int>::value && Prepares<int, int>::value && !Prepares<int, double>::value,
+                "the rate first, and AudioSource's order refused");
   const int N = 20000;
   std::vector<std::vector<float>> ramp(2, std::vector<float>((size_t) N));
   for (int i = 0; i < N; ++i) {

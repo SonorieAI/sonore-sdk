@@ -896,9 +896,10 @@ and its version ends in `-dev`. [Versions and compatibility](docs/guides/version
 one and where its documentation is. What a number promises:
 
 - **Within 1.x, code that built keeps building.** The public API -- what is
-  in `namespace sonore` and its named sub-namespaces, outside any `detail`
-  namespace, plus the CMake helpers -- is not removed or changed in a way that
-  breaks a caller. A minor version adds; a patch fixes.
+  in `namespace sonore` and its named sub-namespaces, the CMake helpers, the
+  `SONORE_NUM_PARAMS` and `SONORE_UI_*` macros, and what a plugin supplies as
+  `kDesc` and `SonoreDsp` -- is not removed or changed in a way that breaks a
+  caller. A minor version adds; a patch fixes.
 - **Nothing is removed without a warning first.** A part of the API on its
   way out is marked `SONORE_DEPRECATED("<version>: use <replacement>")` for at
   least one minor release, keeps working while it is, and goes only in the
@@ -910,8 +911,11 @@ one and where its documentation is. What a number promises:
   lists it under "Changes that can affect an existing plugin", and a fix that
   would change a saved session's sound is a decision for the plugin, not a
   silent default.
-- **Not covered:** anything in a `detail` namespace, the tests, the scripts,
-  the feature map, and behaviour the documentation calls unspecified.
+- **Not covered:** anything in a namespace whose name is or ends in `detail`;
+  the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`, `auv3`, `aax`,
+  `lv2`, `lv2ui`) and `wasm_abi.h`, beyond the hooks and macros the
+  documentation describes; the tests, the scripts, the feature map, and
+  behaviour the documentation calls unspecified.
 
 ## Licensing
 

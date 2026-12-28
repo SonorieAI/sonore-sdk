@@ -43,6 +43,7 @@ static sonore::PluginDescriptor busEcho() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.busecho";
   d.name = "Sonore Bus Echo Fixture";
+  d.vendor = "Sonorie";
   d.description = "Its buses can be told apart.";
   d.url = "https://sonorie.com";
   d.params = kParamTable;

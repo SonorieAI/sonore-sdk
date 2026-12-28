@@ -49,6 +49,7 @@ static sonore::PluginDescriptor makeDesc() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.editorclock";
   d.name = "Sonore Editor Clock Probe";
+  d.vendor = "Sonorie";
   d.description = "Counts its editor's frames.";
   d.url = "https://sonorie.com";
   d.params = kParamTable;

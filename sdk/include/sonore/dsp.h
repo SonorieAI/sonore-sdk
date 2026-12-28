@@ -2406,7 +2406,9 @@ public:
    *
    *  `noteId` is the host's name for this note, where it has one (CLAP): kept
    *  with the voice so voiceForNoteId() finds it and drainEndedNotes() can
-   *  say when it is gone. */
+   *  say when it is gone.
+   *
+   *  `velocity` is 0..1 and `channel` 0-based. */
   void noteOn(int note, float velocity, int channel = 0, int32_t noteId = -1) {
     if (mode_ != Mode::Poly) {
       monoNoteOn(note, velocity, channel, noteId);
@@ -2437,6 +2439,11 @@ public:
     }
     start(slot, note, velocity, channel, noteId);
   }
+  /** Not callable with a whole-number velocity. MidiMessage::noteOn() takes
+   *  (channel, note, velocity), and that order here compiled and started the
+   *  channel number as a note, middle C at 60 times full velocity. */
+  template <typename Velocity, typename std::enable_if<std::is_integral<Velocity>::value, int>::type = 0>
+  void noteOn(int, Velocity, int = 0, int32_t = -1) = delete;
 
   /** The voice sounding this key on this channel, or -1.
    *

@@ -40,6 +40,7 @@ static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.midi-in";
   d.name = "MIDI In";
+  d.vendor = "Sonorie";
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
   d.isInstrument = true;

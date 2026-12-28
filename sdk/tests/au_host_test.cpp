@@ -98,6 +98,7 @@ static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.auhost";
   d.name = "AU Host";
+  d.vendor = "Sonorie";
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
   d.auxOutputs = kAuxOutputs;

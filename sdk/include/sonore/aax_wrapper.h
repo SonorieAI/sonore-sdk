@@ -1545,7 +1545,7 @@ inline AAX_Result describe(AAX_ICollection* collection) {
   if (!any) return AAX_ERROR_INVALID_ARGUMENT;
 
   check(collection->AddEffect(kDesc.id, effect));
-  check(collection->SetManufacturerName(kDesc.vendor && *kDesc.vendor ? kDesc.vendor : "Sonorie"));
+  check(collection->SetManufacturerName(kDesc.vendor && *kDesc.vendor ? kDesc.vendor : "Unknown"));
   addNames(kDesc.name, [&](const char* n) { check(collection->AddPackageName(n)); });
   check(collection->SetPackageVersion(packedVersion()));
   return err;

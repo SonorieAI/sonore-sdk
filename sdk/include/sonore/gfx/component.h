@@ -193,7 +193,11 @@ struct MouseEvent {
  */
 struct KeyPress {
   /** Named keys, chosen to be outside Unicode so they can never collide with a
-   *  real character. */
+   *  real character.
+   *
+   *  Append only: a new key goes at the end. CommandManager::saveMappings()
+   *  writes these numbers into a user's settings, so one put in the middle, or
+   *  taken out, turns every shortcut saved with a later key into another. */
   enum Code : int {
     None = 0,  ///< not a named key: the key typed a character, which is in `character`
     Backspace = 0x10000,  ///< deletes backwards; the Mac's Delete key (top right) arrives as this

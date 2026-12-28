@@ -3552,9 +3552,11 @@ public:
   const std::string& getErrorMessage() const noexcept { return error_; }
   /** The response's status, 0 when there was none. */
   int getStatusCode() const noexcept { return status_; }
+  /** Headers as (name, value) pairs, in the order they came. */
+  using HeaderList = netdetail::HeaderList;
   /** The final response's headers as name and value pairs; empty before
    *  connect(). */
-  const netdetail::HeaderList& getResponseHeaders() const noexcept { return headers_; }
+  const HeaderList& getResponseHeaders() const noexcept { return headers_; }
   /** A response header's value by name (case ignored), or empty. */
   std::string getResponseHeader(const std::string& name) const { return netdetail::findHeader(headers_, name); }
   /** Where the response came from, after redirects. */

@@ -2563,6 +2563,12 @@ public:
 
   /** The reference's form: two outputs, no inputs. */
   void prepareToPlay(double sampleRate, int blockSize) { audioDeviceAboutToStart(sampleRate, blockSize, 2, 0); }
+  /** Not callable in AudioSource::prepareToPlay()'s order, which is the other
+   *  way round: it compiled, and set a block of 48000 frames at 512 Hz. */
+  template <typename Block, typename Rate,
+            typename std::enable_if<std::is_integral<Block>::value && std::is_floating_point<Rate>::value,
+                                    int>::type = 0>
+  void prepareToPlay(Block, Rate) = delete;
 
   /** Before the first callback: the device's rate, the block size it
    *  promises, and its channel counts. */

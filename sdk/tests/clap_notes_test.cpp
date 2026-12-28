@@ -84,6 +84,7 @@ static sonore::PluginDescriptor makeDesc() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.clapnotes";
   d.name = "Sonore CLAP Notes Probe";
+  d.vendor = "Sonorie";
   d.description = "Records every MIDI message.";
   d.url = "https://sonorie.com";
   d.isInstrument = true;
