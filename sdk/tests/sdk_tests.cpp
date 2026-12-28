@@ -34966,6 +34966,28 @@ static double schroederT60(const std::vector<float>& ir, double sr) {
   return (double) ir.size() / sr;
 }
 
+/** What is left of a tail after `seconds` with a control moved all the while,
+ *  against its first half second, in dB: half a second of noise and a low note
+ *  in, then silence. A loop that gains anywhere comes out above 0. */
+template <typename Process, typename Turn>
+static double tailWhileTurned(Process process, Turn turn, double seconds) {
+  const int in = 24000, n = (int) (48000.0 * seconds);
+  uint32_t seed = 1;
+  double first = 0.0, last = 0.0;
+  for (int i = 0; i < n; ++i) {
+    turn(i);
+    seed = seed * 1664525u + 1013904223u;
+    float l = i < in ? 0.1f * ((float) (seed >> 8) / 8388608.0f - 1.0f) + 0.1f * (float) std::sin(0.00785 * i) : 0.0f;
+    float r = l;
+    process(l, r);
+    const double e = (double) l * l + (double) r * r;
+    if (i >= in && i < 2 * in) first += e;
+    if (i >= n - in) last += e;
+    if (!(e < 1e20)) return 999.0;
+  }
+  return 10.0 * std::log10((last + 1e-30) / (first + 1e-30));
+}
+
 static void testFdnReverb() {
   std::printf("fdn reverb\n");
   const double sr = 48000.0;
@@ -35409,6 +35431,37 @@ static void testFdnReverb() {
     char line[160];
     std::snprintf(line, sizeof(line), "the fdn's drift is as deep in time at 44.1 to 192 kHz (%.4f to %.4f ms)", lo, hi);
     check(hi - lo < 1e-4 && lo > 0.08, line);
+  }
+
+  // The tail dies while the size moves. Equal-power fades inside the loop
+  // held its gain above one for as long as the size moved: automation of 8 s
+  // ended at 1e14.
+  {
+    const auto tail = [&](float decay, auto sizeAt, int every) {
+      sonore::FdnReverb<8>::Parameters q;
+      q.decay = decay;
+      q.damping = 0.0f;
+      q.modulation = 0.0f;
+      q.mix = 1.0f;
+      q.size = sizeAt(0);
+      g_fdn.prepare(spec);
+      g_fdn.setParameters(q);
+      g_fdn.reset();
+      return tailWhileTurned([&](float& l, float& r) { g_fdn.process(l, r); }, [&](int i) {
+        if (i % every != 0) return;
+        q.size = sizeAt(i);
+        g_fdn.setParameters(q);
+      }, 8.0);
+    };
+    const auto ramp = [](int i) { return (float) i / 384000.0f; };
+    const double block = tail(2.0f, ramp, 512), sample = tail(2.0f, ramp, 1);
+    const double lfo = tail(2.0f, [](int i) { return 0.5f + 0.5f * (float) std::sin(0.00026 * i); }, 1);
+    const double thrown = tail(8.0f, [](int i) { return (i / 6000) & 1 ? 0.8f : 0.2f; }, 1);
+    char line[240];
+    std::snprintf(line, sizeof(line), "an fdn's tail dies while its size moves (over 8 s: ramp %.0f dB, set every sample %.0f, "
+                  "a 2 Hz LFO %.0f, thrown up and down 4 times a second at an 8 s decay %.0f)", block, sample, lfo, thrown);
+    check(block < -60.0 && sample < -60.0 && lfo < -60.0 && thrown < -10.0, line);
+    g_fdn.prepare(spec);
   }
 }
 
@@ -36782,6 +36835,59 @@ static void testStereoDelay() {
     g_r2Delay.syncTo(t, 4, sonore::NoteFlavour::Triplet);
     checkNear(g_r2Delay.delaySamples(1), 16000.0, 0.5, "a quarter triplet is 333 ms, on both channels");
   }
+
+  // ── The repeats die while the time moves ──
+  //
+  // The fade between two times is inside the loop. With equal-power gains it
+  // had up to 1.41 of the feedback, so under a tempo ramp repeats at 0.85 grew.
+  {
+    const auto tail = [&](float feedback, auto msAt, int every) {
+      Delay::Parameters p = wetOnly;
+      p.feedback = feedback;
+      p.dampingHz = 22000.0f;
+      p.timeMs = msAt(0);
+      configure(p, Delay::TimeChange::Crossfade);
+      return tailWhileTurned([&](float& l, float& r) { g_r2Delay.process(l, r); }, [&](int i) {
+        if (i % every != 0) return;
+        p.timeMs = msAt(i);
+        g_r2Delay.setParameters(p);
+      }, 10.0);
+    };
+    const auto ramp = [](int i) { return 500.0f - 250.0f * (float) i / 480000.0f; };
+    const auto thrown = [](int i) { return (i & 1) != 0 ? 300.0f : 100.0f; };
+    const double block = tail(0.85f, ramp, 512);
+    const double sample = tail(0.85f, ramp, 1);
+    const double fades = tail(0.95f, thrown, 1);
+    char line[240];
+    std::snprintf(line, sizeof(line), "a delay's repeats die while its time moves (over 10 s: ramp %.0f dB, set every sample %.0f, "
+                  "100 and 300 ms by turns every sample %.0f)", block, sample, fades);
+    check(block < -15.0 && sample < -15.0 && fades < -10.0, line);
+  }
+
+  // ── Ping-pong switched while it plays ──
+  {
+    double worst = 0.0;
+    for (int way = 0; way < 2; ++way) {
+      Delay::Parameters p = wetOnly;
+      p.feedback = 0.5f;
+      p.pingPong = way == 1;
+      configure(p, Delay::TimeChange::Crossfade);
+      const int n = 48000;
+      std::vector<float> l((size_t) n), r((size_t) n);
+      for (int i = 0; i < n; ++i) {
+        if (i == 24000) { p.pingPong = !p.pingPong; g_r2Delay.setParameters(p); }
+        float a = 0.5f * (float) std::sin(2.0 * kTestPi * 110.0 * i / sr);
+        float b = -0.5f * (float) std::sin(2.0 * kTestPi * 165.0 * i / sr);
+        g_r2Delay.process(a, b);
+        l[(size_t) i] = a;
+        r[(size_t) i] = b;
+      }
+      for (const std::vector<float>& y : {l, r}) worst = std::max(worst, r2MaxStep(r2Slice(y, 24000, 24000)));
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "ping-pong switched on or off over two notes never clicks (largest step %.4f)", worst);
+    check(worst < 0.03, line);
+  }
 }
 
 // ── Tape ──────────────────────────────────────────────────────────────────────
@@ -37176,6 +37282,55 @@ static void testTape() {
                   "the change x%.2f, x%.2f, x%.2f, x%.2f the natural one)",
                   chorusRatio, flangerRatio, wowRatio, makeupRatio);
     check(chorusRatio < 1.5 && flangerRatio < 1.5 && wowRatio < 1.5 && makeupRatio < 1.5, l);
+  }
+
+  // The 3180 us low cut brought in or taken out while a bass note plays: the
+  // standard switched, or IEC with the speed crossing 11 ips. What was on the
+  // tape had been recorded with the one equaliser and was played with the
+  // other: 10 dB over the note, or a step 99 times its own.
+  {
+    double jump = 0.0, over = 0.0, settled = 0.0;
+    struct Switch { sonore::TapeEq from, to; float ipsFrom, ipsTo; };
+    for (const Switch s : {Switch{sonore::TapeEq::IEC, sonore::TapeEq::IEC, 13.0f, 9.0f},
+                           Switch{sonore::TapeEq::IEC, sonore::TapeEq::IEC, 9.0f, 13.0f},
+                           Switch{sonore::TapeEq::NAB, sonore::TapeEq::Off, 15.0f, 15.0f},
+                           Switch{sonore::TapeEq::Off, sonore::TapeEq::NAB, 15.0f, 15.0f}}) {
+      auto tape = std::make_unique<sonore::TapeSaturator>(), there = std::make_unique<sonore::TapeSaturator>();
+      sonore::TapeSaturator::Parameters q;
+      q.driveDb = -12.0f;
+      q.eq = s.to;
+      q.speedIps = s.ipsTo;
+      there->setSampleRate(48000.0f);
+      there->setParameters(q);
+      there->reset();
+      q.eq = s.from;
+      q.speedIps = s.ipsFrom;
+      tape->setSampleRate(48000.0f);
+      tape->setParameters(q);
+      tape->reset();
+      q.eq = s.to;
+      q.speedIps = s.ipsTo;
+      double natural = 0.0, atSwitch = 0.0, before = 0.0, during = 0.0, off = 0.0, was = 0.0, bent = 0.0;
+      for (int i = 0; i < 144000; ++i) {
+        if (i >= 48000 && i % 256 == 0) tape->setParameters(q); // every block, as a plugin does
+        const float x = 0.3f * (float) std::sin(2.0 * kTestPi * 50.0 * i / 48000.0);
+        const double y = tape->process(x), want = there->process(x);
+        const double bend = std::fabs(y - 2.0 * was + bent);
+        bent = was;
+        was = y;
+        if (i >= 24000 && i < 48000) { natural = std::max(natural, bend); before = std::max(before, std::fabs(y)); }
+        if (i >= 48000 && i < 72000) { atSwitch = std::max(atSwitch, bend); during = std::max(during, std::fabs(y)); }
+        if (i >= 120000) off = std::max(off, std::fabs(y - want));
+      }
+      jump = std::max(jump, atSwitch / natural);
+      over = std::max(over, during / before);
+      settled = std::max(settled, off);
+    }
+    char l[240];
+    std::snprintf(l, sizeof(l), "a tape EQ that gains or loses its low cut under a bass note neither thumps nor steps "
+                  "(x%.2f the level, bend x%.1f the note's own), and ends as the machine set so from the start (%.1e off)",
+                  over, jump, settled);
+    check(over < 1.25 && jump < 6.0 && settled < 0.01, l);
   }
 
   // The record pre-emphasis as built, against the standard's curve. The
@@ -41133,6 +41288,33 @@ static void testLibraryRoundB() {
       check(worst > 3.0, line);
     }
 
+    // A voice that falls to a lower note. The first grain of the longer period
+    // should have begun already, and came in part-way up its window: up to 69%
+    // of the peak in one sample, in one change of four over two octaves.
+    {
+      sonore::PitchCorrector corrector;
+      corrector.setSampleRate(48000.0f);
+      corrector.reset();
+      double phase = 0.0, hz = 99.0, own = 0.0, worst = 0.0, y1 = 0.0, y2 = 0.0, x1 = 0.0, x2 = 0.0;
+      const int note = 19824;
+      for (int i = 0; i < note * 24; ++i) {
+        hz += (((i / note) & 1 ? 395.9 : 99.0) - hz) / 720.0; // legato, 15 ms from note to note
+        phase += hz / 48000.0;
+        phase -= std::floor(phase);
+        double x = 0.0;
+        for (int k = 1; k <= 6; ++k) x += 0.3 * std::sin(2.0 * kTestPi * k * phase + k) / (k * k);
+        const double y = corrector.process((float) x);
+        if (i > 48000) {
+          own = std::max(own, std::fabs(x - 2.0 * x1 + x2));
+          worst = std::max(worst, std::fabs(y - 2.0 * y1 + y2));
+        }
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+      }
+      char line[200];
+      std::snprintf(line, sizeof(line), "a corrected voice falling two octaves never clicks (sharpest bend x%.1f the voice's own)", worst / own);
+      check(worst < 3.0 * own, line);
+    }
+
     // With nothing to correct -- noise, which no pitch is detected in -- the
     // output is the input, latencySamples() later.
     {
@@ -43524,6 +43706,30 @@ static void testGainControlsGlide() {
                 "(x%.2f x%.2f x%.2f x%.2f x%.2f x%.2f)", fetIn, vcaThr, vcaMake, optoMake, exThr, tsLevel);
   check(fetIn < 1.5 && vcaThr < 1.5 && vcaMake < 1.5 && optoMake < 1.5 && exThr < 1.5 && tsLevel < 1.5, l);
 
+  // A screamer's tone weighs a clipped low note against its harmonics: from
+  // one end to the other in one sample was 14 times the note's own bend.
+  {
+    double worst = 0.0;
+    for (int phase = 0; phase < 8; ++phase) {
+      ts->setLevel(0.5f);
+      ts->setTone(0.0f);
+      ts->reset();
+      double own = 0.0, atTurn = 0.0, y1 = 0.0, y2 = 0.0;
+      const int turned = 24000 + phase * 60;
+      for (int n = 0; n < 48000; ++n) {
+        if (n == turned) ts->setTone(1.0f);
+        const double y = ts->process(0.4f * (float) std::sin(2.0 * kTestPi * 100.0 * n / sr)), bend = std::fabs(y - 2.0 * y1 + y2);
+        y2 = y1;
+        y1 = y;
+        if ((n > 12000 && n < turned) || n > 40000) own = std::max(own, bend);
+        else if (n >= turned && n < turned + 9600) atTurn = std::max(atTurn, bend);
+      }
+      worst = std::max(worst, atTurn / own);
+    }
+    std::snprintf(l, sizeof(l), "a screamer's tone glides (sharpest bend x%.1f the note's own)", worst);
+    check(worst < 2.0, l);
+  }
+
   // A glide lands, in float as in double. The last steps are too small to move
   // a float: it stopped 5e-4 short of -30 dB at 48 kHz, and a compressor or a
   // passive eq whose control had moved once worked at gliding until its reset.
@@ -44153,6 +44359,41 @@ static void testTurnedWhilePlaying() {
       std::snprintf(msg, sizeof(msg), "nor %s (%.2f), and nothing goes on into the silence after it (%.1e)",
                     which == 0 ? "a Baxandall" : "a tone stack", loud, left);
       check(loud < (which == 0 ? 5.0f : 0.8f) && left < 1e-5f, msg);
+    }
+
+    // A knob drawn from one end to the other in a second, a little of it every
+    // block. The output's sharpest bend at a turn, against its sharpest between
+    // two: a control that lands in one sample ticks at every block.
+    const auto drawn = [&](const char* what, bool hits, auto process, auto turn) {
+      double at = 0.0, between = 0.0, y1 = 0.0, y2 = 0.0;
+      for (int i = 0; i < 96000; ++i) {
+        if (i >= 48000 && i % 512 == 0) turn((float) (i - 48000) / 48000.0f);
+        const double hit = std::fmod(i / 48000.0, 0.5);
+        const float x = hits ? (float) (0.5 * std::exp(-hit * 5.0) * std::sin(2.0 * kTestPi * 80.0 * i / 48000.0))
+                             : 0.4f * (float) std::sin(2.0 * kTestPi * 110.0 * i / 48000.0);
+        const double y = process(x), bend = std::fabs(y - 2.0 * y1 + y2);
+        y2 = y1;
+        y1 = y;
+        if (i < 48600 || (hits && i % 24000 < 600)) continue; // the strokes themselves
+        if (i % 512 < 3) at = std::max(at, bend);
+        else if (i % 512 > 200) between = std::max(between, bend);
+      }
+      std::snprintf(msg, sizeof(msg), "%s turned a little every block does not tick (bend x%.1f)", what, at / between);
+      check(at < 3.0 * between, msg);
+    };
+    {
+      sonore::TransientShaper attack, sustain;
+      attack.setSampleRate(48000.0f);
+      sustain.setSampleRate(48000.0f);
+      drawn("a transient shaper's attack", true, [&](float x) { return attack.process(x); }, [&](float v) { attack.setAttack(v); });
+      drawn("a transient shaper's sustain", true, [&](float x) { return sustain.process(x); }, [&](float v) { sustain.setSustain(v); });
+      sonore::Baxandall bax;
+      bax.setSampleRate(48000.0f);
+      bax.setBassPot(0.0f);
+      drawn("a Baxandall's bass", false, [&](float x) { return bax.process(x); }, [&](float v) { bax.setBassPot(v); });
+      sonore::FormantFilter vowel;
+      vowel.setSampleRate(48000.0f);
+      drawn("a formant filter's vowel", false, [&](float x) { return vowel.process(x); }, [&](float v) { vowel.setVowel(4.0f * v); });
     }
 
     // A tube's circuit is a new idle point. Before anything has played, that

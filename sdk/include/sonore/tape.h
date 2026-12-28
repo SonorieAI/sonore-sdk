@@ -410,8 +410,11 @@ public:
    *  gap and recorded depth in microns, up to 50; wow and flutter 0..1;
    *  makeup -24..24 dB; the solver and the EQ standard. The head filter and
    *  the equalisers are redesigned only when the speed, the head or the
-   *  standard change, so passing these every block is cheap. Before the
-   *  first process() a call lands at once rather than gliding. */
+   *  standard change, so passing these every block is cheap. A change that
+   *  brings the 3180 us low cut in or takes it out -- the standard switched to
+   *  or from NAB, or IEC with the speed crossing 11 ips -- mutes the machine
+   *  for about 30 ms, as stopping the tape to flip the switch would. Before
+   *  the first process() a call lands at once rather than gliding. */
   struct Parameters {
     float driveDb = 0.0f;       ///< into the loop, -24..36 dB; 0 dB = full scale at the knee
     float width = 0.55f;        ///< hysteresis loop width 0..1 (0.55 = the paper's k)
@@ -469,6 +472,9 @@ public:
    *  on their targets, and the next setParameters() lands at once again
    *  until process() runs. No allocation. */
   void reset() {
+    if (eqPending_) eq_.design(sr_, designedEq_, designedIps_);
+    eqPending_ = false;
+    duck_ = 1.0f;
     loop_.reset();
     loop_.shaper().reset();
     loss_.reset();
@@ -492,7 +498,9 @@ public:
    *  head FIR and equalisers are redesigned only when the speed, the head
    *  geometry or the standard changed -- a CPU spike on that block, no
    *  allocation -- so calling this every block with the same values is
-   *  cheap. */
+   *  cheap. An equaliser that gains or loses its low cut goes in once the
+   *  input has been faded out and the tape has run empty; another change
+   *  before then replaces the one that is waiting. */
   void setParameters(const Parameters& p) {
     params_ = p;
     // Drive is compensated on the way out: turning it up pushes further into
@@ -521,7 +529,17 @@ public:
       designedThickness_ = thickness;
     }
     if (sr_ != designedSr_ || ips != designedIps_ || p.eq != designedEq_) {
-      eq_.design(sr_, p.eq, ips);
+      // The low cut is 20 dB on the way in and as much back on the way out.
+      // Brought in or taken out in one sample, what was between the two had
+      // been recorded with the one and was played with the other: a bass note
+      // came out 10 dB over itself, or stepped. So the tape runs empty first.
+      if (running_ && sr_ == designedSr_ &&
+          (eqPending_ || Equalisation::cutsLow(p.eq, ips) != (eq_.t1_ > 0.0))) {
+        eqPending_ = true;
+      } else {
+        eq_.design(sr_, p.eq, ips);
+        eqPending_ = false;
+      }
       designedEq_ = p.eq;
     }
     designedSr_ = sr_;
@@ -542,6 +560,7 @@ public:
    *  late by latencySamples(). No allocation and no lock. */
   inline float process(float x) {
     running_ = true;
+    if (eqPending_ || duck_ < 1.0f) x *= duck();
     // Record equalisation, then the loop at 2x -- its RK4 wants the field to
     // move a little per step -- then the head, then playback equalisation.
     float y = loop_.process(eq_.record(x));
@@ -592,7 +611,8 @@ public:
    *  closed-form curve, for checking the filter against the physics. */
   float headLossDb(float hz) const { return loss_.targetDb(hz); }
   /** The record equalisation's gain at `hz`, in dB: what the TAPE sees over
-   *  what came in. Zero with the equalisation off. */
+   *  what came in. Zero with the equalisation off. Of the equaliser that is
+   *  in: one waiting for the tape to run empty (see setParameters()) is not. */
   float recordEmphasisDb(float hz) const { return eq_.recordDb(hz); }
   /** The same, as this rate's digital sections actually realise it. */
   float recordEmphasisBuiltDb(float hz) const { return eq_.recordBuiltDb(hz); }
@@ -611,6 +631,36 @@ private:
   static constexpr int kTransportSamples = 4096;
   static constexpr float kNominalSeconds = 0.004f, kWowSeconds = 0.002f, kFlutterSeconds = 0.0003f;
   static constexpr float kDcCornerHz = 5.0f;
+  static constexpr float kDuckSeconds = 0.005f, kDuckHoldSeconds = 0.015f;
+
+  /** The input's gain around an equaliser that is waiting: down to nothing,
+   *  held there until the loop, the head and the old playback side are empty,
+   *  then the new one in and up again. The input and not the output: a loop
+   *  that starts again on a note under way keeps an offset from it, which the
+   *  playback side's 20 dB at DC makes a thump of its own. */
+  float duck() {
+    const float step = 1.0f / (kDuckSeconds * sr_);
+    if (eqPending_) {
+      if (duck_ > 0.0f) {
+        duck_ -= step;
+        if (duck_ <= 0.0f) {
+          duck_ = 0.0f;
+          duckHold_ = loop_.latencySamples() + loss_.latencySamples() + (int) (kDuckHoldSeconds * sr_);
+        }
+      } else if (--duckHold_ <= 0) {
+        eqPending_ = false;
+        eq_.design(sr_, designedEq_, designedIps_);
+        eq_.reset();
+        loop_.reset();
+        loss_.reset();
+        dcX1_ = 0.0f; // and not dcY1_, so that what is still dying away goes on doing so
+      }
+    } else {
+      duck_ += step;
+      if (duck_ > 1.0f) duck_ = 1.0f;
+    }
+    return duck_ * duck_ * (3.0f - 2.0f * duck_);
+  }
 
   /** Spacing, thickness and gap losses as one linear-phase FIR. */
   struct HeadLoss {
@@ -843,6 +893,12 @@ private:
       }
       (void) pi;
     }
+    /** Whether a standard has the 3180 us low cut at a speed. */
+    static bool cutsLow(TapeEq eq, float ips) {
+      double t1 = 0.0, t2 = 0.0;
+      if (eq != TapeEq::Off) timeConstants(eq, ips, t1, t2);
+      return t1 > 0.0;
+    }
     /** The standards' time constants, seconds, for the nearest tape speed.
      *  Zero means no term. */
     static void timeConstants(TapeEq eq, float ips, double& t1, double& t2) {
@@ -907,6 +963,12 @@ private:
   float designedSr_ = 0.0f, designedIps_ = 0.0f, designedSpacing_ = -1.0f;
   float designedGap_ = 0.0f, designedThickness_ = 0.0f;
   TapeEq designedEq_ = TapeEq::Off;
+  /** The equaliser designedEq_ and designedIps_ name is not in yet: it waits
+   *  for the tape to run empty. duck_ is where the input's fade is, 1 with
+   *  nothing waiting, and duckHold_ the samples of silence left. */
+  bool eqPending_ = false;
+  float duck_ = 1.0f;
+  int duckHold_ = 0;
   float wowPhase_ = 0.0f, flutterPhase_[2] = {0.0f, 0.0f}, noiseZ_ = 0.0f;
   float dcR_ = 0.9993f, dcX1_ = 0.0f, dcY1_ = 0.0f;
   Smooth gainSmooth_, wowSmooth_, flutterSmooth_;

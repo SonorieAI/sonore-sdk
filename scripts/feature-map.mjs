@@ -729,7 +729,7 @@ const MAP = [
   // paper's property, not the code's.
   ["dsp", "(the reference has no delay machine)",
    "delay.h: StereoDelay -- two lines, filtered feedback, ping-pong, modulation, tempo sync; " +
-   "a time change is a queued equal-power crossfade or a slew-capped glide, never a click",
+   "a time change is a queued equal-gain crossfade or a slew-capped glide, never a click",
    "class StereoDelay"],
   ["dsp", "(the reference has no hysteresis)",
    "tape.h: JilesAtherton -- the ferromagnetic loop, RK4 per sample at 2x with sub-steps, " +

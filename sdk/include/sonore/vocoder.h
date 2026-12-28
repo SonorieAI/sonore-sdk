@@ -164,6 +164,10 @@ private:
  * A, E, I, O, U and interpolates the formants between neighbours, so a knob
  * sweeps through the vowels the way a mouth does. The first formant peaks at
  * unity; the rest sit at the table's levels below it.
+ *
+ * The position glides once audio runs (see Glide), the resonances placed again
+ * every 16 samples of it: landed in one sample, a knob turned a little every
+ * block stepped the output 61 times its natural bend at each.
  */
 class FormantFilter {
 public:
@@ -181,39 +185,37 @@ public:
   void setSampleRate(float sr) {
     sr_ = ::sonore::detail::usableSampleRate(sr);
     for (auto& f : filter_) f.setSampleRate(sr_);
-    setVowel(position_);
+    position_.setSampleRate(sr_ / (float) kUpdateEvery);
+    place();
   }
   /** 0..4: A, E, I, O, U, with the fractions in between morphed. */
   void setVowel(float position) {
-    position_ = clampf(position, 0.0f, 4.0f);
-    const int a = (int) position_;
-    const int b = a < 4 ? a + 1 : 4;
-    const float t = position_ - (float) a;
-    for (int f = 0; f < kFormants; ++f) {
-      // Frequencies and bandwidths interpolate geometrically, levels in dB:
-      // a vowel halfway between two should sound halfway, not average to
-      // a formant that belongs to neither.
-      const float hz = kTable[a][f].hz * std::pow(kTable[b][f].hz / kTable[a][f].hz, t);
-      const float bw = kTable[a][f].bw * std::pow(kTable[b][f].bw / kTable[a][f].bw, t);
-      const float db = kTable[a][f].db + (kTable[b][f].db - kTable[a][f].db) * t;
-      const float q = clampf(hz / bw, 0.5f, 60.0f);
-      filter_[f].set(clampf(hz, 20.0f, sr_ * 0.45f), q);
-      gain_[f] = dbToGain(db) / q; // unity peak, then the table's level
-      centre_[f] = hz;
-    }
+    position_.set(clampf(position, 0.0f, 4.0f));
+    if (!position_.running) place();
+    else if (position_.now != position_.target) moving_ = true;
   }
   /** Exactly one vowel, unmorphed. */
   void setVowel(Vowel v) { setVowel((float) v); }
-  /** Clear the five resonators; the vowel stays. */
+  /** Clear the five resonators and land on the vowel, which stays. */
   void reset() {
     for (auto& f : filter_) f.reset();
+    position_.snap();
+    counter_ = 0;
+    moving_ = true;
+    place();
   }
-  /** Formant f's centre as installed (interpolated), for the curious. */
-  float formantHz(int f) const { return f >= 0 && f < kFormants ? centre_[f] : 0.0f; }
+  /** Formant f's centre at the position set (interpolated), for the curious. */
+  float formantHz(int f) const { return f >= 0 && f < kFormants ? between(position_.target, f).hz : 0.0f; }
 
   /** [audio-thread] One sample through the five resonances in parallel,
    *  summed. Allocation-free. */
   inline float process(float x) {
+    if (moving_ && --counter_ < 0) {
+      counter_ = kUpdateEvery - 1;
+      position_.next();
+      place();
+      moving_ = position_.now != position_.target;
+    }
     float out = 0.0f;
     for (int f = 0; f < kFormants; ++f) {
       filter_[f].process(x);
@@ -224,6 +226,7 @@ public:
 
 private:
   static constexpr int kFormants = 5;
+  static constexpr int kUpdateEvery = 16;
   /** One formant of a vowel in the table: centre in Hz, level in dB against
    *  the first formant, bandwidth in Hz. */
   struct Formant { float hz, /**< centre, Hz */ db, /**< level against the first formant, dB */ bw; /**< bandwidth, Hz */ };
@@ -235,11 +238,34 @@ private:
     {{450.0f, 0.0f, 70.0f}, {800.0f, -11.0f, 80.0f}, {2830.0f, -22.0f, 100.0f}, {3800.0f, -22.0f, 130.0f}, {4950.0f, -50.0f, 135.0f}},  // O
     {{325.0f, 0.0f, 50.0f}, {700.0f, -16.0f, 60.0f}, {2700.0f, -35.0f, 170.0f}, {3800.0f, -40.0f, 180.0f}, {4950.0f, -60.0f, 200.0f}},  // U
   };
+  /** Formant f at a position 0..4. */
+  static Formant between(float position, int f) {
+    const int a = (int) position;
+    const int b = a < 4 ? a + 1 : 4;
+    const float t = position - (float) a;
+    // Frequencies and bandwidths interpolate geometrically, levels in dB:
+    // a vowel halfway between two should sound halfway, not average to
+    // a formant that belongs to neither.
+    return {kTable[a][f].hz * std::pow(kTable[b][f].hz / kTable[a][f].hz, t),
+            kTable[a][f].db + (kTable[b][f].db - kTable[a][f].db) * t,
+            kTable[a][f].bw * std::pow(kTable[b][f].bw / kTable[a][f].bw, t)};
+  }
+  /** The five resonances put where the position is now. */
+  void place() {
+    for (int f = 0; f < kFormants; ++f) {
+      const Formant at = between(position_.now, f);
+      const float q = clampf(at.hz / at.bw, 0.5f, 60.0f);
+      filter_[f].set(clampf(at.hz, 20.0f, sr_ * 0.45f), q);
+      gain_[f] = dbToGain(at.db) / q; // unity peak, then the table's level
+    }
+  }
 
   SVF filter_[kFormants];
   float gain_[kFormants]{};
-  float centre_[kFormants]{};
-  float sr_ = 48000.0f, position_ = 0.0f;
+  float sr_ = 48000.0f;
+  Glide position_;
+  int counter_ = 0;     // samples to the next placing while it glides
+  bool moving_ = true;  // the glide has somewhere to go, or has not begun
 };
 
 } // namespace sonore

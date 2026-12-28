@@ -270,8 +270,13 @@ public:
     if (fading) {
       fade_ += fadeStep_;
       if (fade_ > 1.0f) fade_ = 1.0f;
-      gOld = std::cos(0.5f * kPi * fade_);
-      gNew = std::sin(0.5f * kPi * fade_);
+      // Gains that sum to one, eased at both ends. The blend goes round the
+      // loop again, and two heads a few samples apart read the same thing:
+      // the equal-power pair added that up to 1.41 times, so a size that kept
+      // moving held the loop's gain above one and the tail grew, to 1e14 in
+      // eight seconds of automation, where it should have died.
+      gNew = fade_ * fade_ * (3.0f - 2.0f * fade_);
+      gOld = 1.0f - gNew;
     }
     float y[Lines];
     for (int i = 0; i < Lines; ++i) {
