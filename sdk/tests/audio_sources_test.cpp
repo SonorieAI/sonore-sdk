@@ -943,6 +943,45 @@ void testMixer() {
       (void) outAndIn.release();
     }
   }
+  {
+    // Put back by the block another thread's addInputSource() waits out.
+    std::atomic<int> freed{0};
+    struct Both : AudioSource {
+      MixerAudioSource& owner;
+      AudioSource* other;
+      std::thread ui;
+      bool done = false;
+      Both(MixerAudioSource& m, AudioSource* o) : owner(m), other(o) {}
+      void prepareToPlay(int, double) override {}
+      void releaseResources() override {}
+      void getNextAudioBlock(const AudioSourceChannelInfo& info) override {
+        info.clearActiveBufferRegion();
+        if (done) return;
+        done = true;
+        owner.removeInputSource(other);
+        ui = std::thread([this] { owner.addInputSource(other, false); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50)); // it waits for this block by now
+        owner.addInputSource(other, false);
+      }
+    };
+    auto shared = std::unique_ptr<MixerAudioSource>(new MixerAudioSource());
+    shared->prepareToPlay(64, 48000.0);
+    auto* steady = new CountingSource(0.25f, &freed);
+    Both both(*shared, steady);
+    shared->addInputSource(&both, false);
+    shared->addInputSource(steady, true);
+    heard(*shared);
+    both.ui.join();
+    if (freed.load() == 0 && shared->getNumInputs() == 2 && heard(*shared) == 0.25f) {
+      shared->removeAllInputs();
+      checkf(freed.load() == 1, "an owned one put back by a block and by another thread at once: plays, still the mixer's "
+             "to delete (deleted %d times)", freed.load());
+      if (freed.load() == 0) delete steady;
+    } else {
+      check(false, "an owned one put back by a block and by another thread at once: freed, in the mix");
+      (void) shared.release();
+    }
+  }
 }
 
 // ── ToneGeneratorAudioSource ─────────────────────────────────────────────────

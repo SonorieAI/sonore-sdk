@@ -1392,18 +1392,14 @@ public:
   /** Prepared at the mixer's rate first if the mixer is prepared, so it
    *  plays correctly from its first block. Adding one already present does
    *  nothing. One that took itself out from inside a block may be added
-   *  again: it is released first, and one the mixer was to delete stays the
-   *  mixer's. */
+   *  again: it is released first. One the mixer was to delete stays the
+   *  mixer's, and can only come back before the next change of any kind:
+   *  that change deletes it. */
   void addInputSource(AudioSource* newInput, bool deleteWhenRemoved) {
     if (!newInput) return;
     std::unique_lock<std::mutex> lock(writer_);
     awaitTurn(lock);
-    for (Retired& r : retired_)
-      if (r.input.source == newInput && r.input.owned) {
-        deleteWhenRemoved = true;
-        r.input.owned = false;
-      }
-    settleRetired(lock, newInput);
+    if (settleRetired(lock, newInput, true)) deleteWhenRemoved = true;
     const List* current = list_.load(std::memory_order_relaxed);
     if (current)
       for (const Input& in : current->inputs)
@@ -1412,6 +1408,7 @@ public:
     // longer the next change's to release.
     for (size_t i = 0; i < retired_.size(); ++i)
       if (retired_[i].input.source == newInput) {
+        deleteWhenRemoved = deleteWhenRemoved || retired_[i].input.owned;
         retired_.erase(retired_.begin() + (std::ptrdiff_t) i);
         break;
       }
@@ -1433,7 +1430,7 @@ public:
     if (!input) return;
     std::unique_lock<std::mutex> lock(writer_);
     awaitTurn(lock);
-    settleRetired(lock, input);
+    settleRetired(lock, input, false);
     const List* current = list_.load(std::memory_order_relaxed);
     if (!current) return;
     std::unique_ptr<List> next(new List());
@@ -1545,15 +1542,17 @@ private:
    *  be released. Before anything else is done with it, do that: the wait
    *  and the release that swapIn() makes. The next change releasing it
    *  instead found it back in the mix, playing, or deleted by its owner.
-   *  Nothing from inside a block, which cannot wait. Called with writer_
-   *  held, returns with it held. */
-  void settleRetired(std::unique_lock<std::mutex>& lock, const AudioSource* source) {
-    if (epoch_.isInside(epoch_.blockInFlight())) return;
+   *  Nothing from inside a block, which cannot wait. With `keep` an owned
+   *  one is released but not deleted, and the answer is true: it is the
+   *  caller's now. Called with writer_ held, returns with it held. */
+  bool settleRetired(std::unique_lock<std::mutex>& lock, const AudioSource* source, bool keep) {
+    if (epoch_.isInside(epoch_.blockInFlight())) return false;
+    bool kept = false;
     for (;;) {
       bool waiting = false;
       for (const Retired& r : retired_) waiting = waiting || r.input.source == source;
-      if (!waiting) return;
-      freeRetired(lock, epoch_.blockInFlight());
+      if (!waiting) return kept;
+      if (freeRetired(lock, epoch_.blockInFlight(), keep ? source : nullptr)) kept = true;
     }
   }
 
@@ -1574,13 +1573,16 @@ private:
   }
 
   /** Wait out `block`, with writer_ released, then free everything retired
-   *  whose block is over. Not from inside a block. */
-  void freeRetired(std::unique_lock<std::mutex>& lock, uint64_t block) {
+   *  whose block is over. Not from inside a block. `keep` is released only;
+   *  true when it was one to delete. Decided after the wait and not before:
+   *  a block may put it back meanwhile, and takes it as it was handed over. */
+  bool freeRetired(std::unique_lock<std::mutex>& lock, uint64_t block, const AudioSource* keep = nullptr) {
     changing_ = true;
     lock.unlock();
     epoch_.waitUntilOver(block);
     lock.lock();
     changing_ = false;
+    bool keptOwned = false;
     size_t kept = 0;
     for (size_t i = 0; i < retired_.size(); ++i) {
       if (!epoch_.isOver(retired_[i].block)) {
@@ -1589,10 +1591,17 @@ private:
         continue;
       }
       retired_[i].list.reset();
-      if (retired_[i].input.source) finish(retired_[i].input);
+      Input& in = retired_[i].input;
+      if (!in.source) continue;
+      if (in.source == keep && in.owned) {
+        keptOwned = true;
+        in.owned = false;
+      }
+      finish(in);
     }
     retired_.erase(retired_.begin() + (std::ptrdiff_t) kept, retired_.end());
     turn_.notify_all();
+    return keptOwned;
   }
 
   /** What the reference does with a removed input: release it, and delete
