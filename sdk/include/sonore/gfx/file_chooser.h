@@ -993,8 +993,8 @@ public:
   /** Browse: onBrowse if set, otherwise a FileChooserDialogBox over the
    *  editor, in the mode this field was made for. */
   void browse() {
-    if (onBrowse) {
-      onBrowse(*this);
+    if (const std::function<void(FilenameComponent&)> ask = onBrowse) {
+      ask(*this); // a copy: the answer may be given in there, and be the end of this
       return;
     }
     Component* host = root();
@@ -1253,7 +1253,9 @@ private:
   void selectAndTell(int row) {
     detail::DeletionWatch here(this);
     list_.setSelectedRow(row);
-    if (!here.deleted && onChange) onChange();
+    if (here.deleted) return;
+    const std::function<void()> tell = onChange; // running, it may delete this
+    if (tell) tell();
   }
 
   void moveSelected(int direction) {
@@ -1262,8 +1264,9 @@ private:
   }
 
   void askForDirectory(const std::string& start, std::function<void(const std::string&)> answer) {
-    if (onBrowseForDirectory) {
-      onBrowseForDirectory(std::move(answer));
+    // A copy: the answer may be given in there, and be the end of this.
+    if (const std::function<void(std::function<void(const std::string&)>)> ask = onBrowseForDirectory) {
+      ask(std::move(answer));
       return;
     }
     Component* host = root();

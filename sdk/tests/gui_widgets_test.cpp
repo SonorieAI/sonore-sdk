@@ -2433,13 +2433,22 @@ void testFileFieldsDeleted() {
   {
     std::string loaded;
     std::unique_ptr<FilenameComponent> field(new FilenameComponent("Sample", ""));
-    field->onFileChanged = [&](const std::string& path) {
-      std::string* const out = &loaded; // the page goes, and this lambda with it
+    const std::string folder = "the page's own folder, by a name that is no short one: ";
+    field->onFileChanged = [&loaded, &field, folder](const std::string& path) {
       field.reset();
-      *out = path;
+      loaded = folder + path; // what it was given, and what it brought along
     };
     field->setCurrentFile(wanted, false);
-    check(!field && loaded == wanted, "a file field deleted by its onFileChanged, which then loads the file");
+    check(!field && loaded == folder + wanted, "a file field deleted by its onFileChanged, which then loads the file");
+    // A browse that is over before it returns, as with the system's own chooser.
+    field.reset(new FilenameComponent("Sample", ""));
+    field->onFileChanged = [&](const std::string&) { field.reset(); };
+    field->onBrowse = [&loaded, folder, wanted](FilenameComponent& f) {
+      f.setCurrentFile(wanted, false);
+      loaded = folder + "browsed";
+    };
+    field->browse();
+    check(!field && loaded == folder + "browsed", "and by the answer to its onBrowse, which then goes on");
   }
   {
     std::string loaded;
@@ -2469,10 +2478,10 @@ void testFileFieldsDeleted() {
       page->setPath(saved);
       root.addChild(page.get());
       page->setBounds({0, 0, 400, 300});
-      page->onChange = [&] {
-        ++changes;
+      page->onChange = [&, note = std::string("what the page's handler brought along")] {
         saved = page->path();
         build();
+        if (note == "what the page's handler brought along") ++changes;
       };
     };
     build();
@@ -2480,6 +2489,14 @@ void testFileFieldsDeleted() {
     router.filesDropped({a, joinPath(base, "no folder.txt"), b, a}, {50, 50});
     check(saved == std::vector<std::string>({"/first", a, b}) && page->path() == saved && changes == 1,
           "two folders dropped on a list that is rebuilt for it: both are kept, and it is told once");
+    // A chooser that is over before it returns, as the system's own may be.
+    bool wentOn = false;
+    page->onBrowseForDirectory = [&, chosen = joinPath(base, "chosen by the user")](auto answer) {
+      answer(chosen);
+      wentOn = page->path().back() == chosen;
+    };
+    click(router, centreOf(page->addButton()));
+    check(wentOn && changes == 2, "and one that is rebuilt before its chooser returns");
   }
   using Paths = FileSearchPathListComponent;
   const auto listed = [&](Paths& p, std::function<void()> kill) {
