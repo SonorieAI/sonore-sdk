@@ -1411,6 +1411,31 @@ static void testRelative() {
   check(RelativeCoordinate(printed.toString()).resolve(empty, &why) == 0.0 &&
             RelativeCoordinate(printed.toString()).toString() == printed.toString(),
         "toString parses back to the same expression");
+  // toString put parentheses round every operation, and each pair is three
+  // levels of the parser's 64: from 22 terms on it refused what it had written.
+  {
+    std::string sum = "a.right", signs = "a.right";
+    for (int i = 1; i < 200; ++i) sum += " + a.right";
+    for (int i = 0; i < 50; ++i) signs = "-" + signs;
+    const RelativeCoordinate longSum(sum), manySigns(signs);
+    check(longSum.isValid() && longSum.toString() == sum && manySigns.isValid() && manySigns.toString() == signs,
+          "a sum of 200 terms, and fifty signs in a row, are written as they were read");
+    // As long as an expression may be, with no spaces: they are not put in
+    // where that would make it too long to read.
+    std::string wide(20, 'n');
+    while (wide.size() + 21 <= 4096) wide += "+" + std::string(20, 'n');
+    const RelativeCoordinate widest(wide);
+    check(widest.isValid() && RelativeCoordinate(widest.toString()).isValid(),
+          "an expression of the greatest length is written no longer");
+    bool same = true;
+    for (const char* text : {"1 - (2 - 3)", "1 - 2 - 3", "8 / (4 / 2)", "8 / 4 / 2", "2 * (3 + 4)", "2 * 3 + 4",
+                             "-(1 + 2) * 3", "-2 * 3", "1 - -2", "-(2 * 3)", "max(1 + 2, min(4, 5) * 2) - 1",
+                             "1 + (2 + 3)"}) {
+      const RelativeCoordinate c(text);
+      same = same && c.toString() == text && RelativeCoordinate(c.toString()).resolve(empty) == c.resolve(empty);
+    }
+    check(same, "parentheses are kept where the order needs them and nowhere else");
+  }
 
   Component parent;
   parent.setBounds({0, 0, 400, 300});
@@ -1434,6 +1459,30 @@ static void testRelative() {
   check(rectIs(c.bounds(), 60, 120, 480, 20), "markers, including one defined by another");
   markers.setMarker("gutter", RelativeCoordinate(25.0));
   check(rectIs(c.bounds(), 25, 50, 550, 20), "changing a marker re-applies");
+
+  {
+    // A marker that names a sibling, and one that names that marker. Only the
+    // names in the rectangle itself were listened to, and the label stayed
+    // where the slider had ended.
+    Component row, slider, label;
+    row.setBounds({0, 0, 400, 300});
+    slider.setComponentID("slider");
+    slider.setBounds({10, 10, 100, 20});
+    row.addChild(&slider);
+    row.addChild(&label);
+    MarkerList marks, unused;
+    marks.setMarker("edge", RelativeCoordinate("slider.right"));
+    marks.setMarker("gutter", RelativeCoordinate("edge + 8"));
+    unused.setMarker("gutter", RelativeCoordinate(300.0)); // a later list: not the one that is used
+    RelativeRectangle("gutter, 0, gutter + 50, 20").applyToComponent(label, {&marks, &unused});
+    const bool placed = rectIs(label.bounds(), 118, 0, 50, 20);
+    slider.setBounds({10, 10, 200, 20});
+    check(placed && rectIs(label.bounds(), 218, 0, 50, 20),
+          "a component placed by a marker follows the sibling the marker names");
+    marks.setMarker("edge", RelativeCoordinate("gutter")); // a loop now: said, not followed
+    const RelativeCoordinatePositionerBase* p = RelativeCoordinatePositionerBase::positionerFor(label);
+    check(p && p->lastError().find("circular") != std::string::npos, "and markers that loop still end");
+  }
 
   {
     // A listener that takes the list with it, and the one after it. The list
