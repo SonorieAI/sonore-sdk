@@ -47,6 +47,7 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -71,7 +72,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <fcntl.h>
 #include <io.h>
+#include <share.h>
+#include <sys/stat.h>
 #else
 #include <fcntl.h>
 #if defined(__APPLE__)
@@ -116,6 +120,35 @@ inline std::string randomHex(int digits) {
 }
 
 inline void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+/** `path` open to read and write, made if it is not there and never cut: in
+ *  one step. Opened as a file that is there, and made when that failed, it was
+ *  emptied when another program had held it for an instant and let go between
+ *  the two. On Windows such an instant is waited for, up to half a second. */
+inline std::FILE* openOrCreate(const char* path) {
+#if defined(_WIN32)
+  const std::wstring wide = pathio::widenPath(path);
+  int fd = -1;
+  for (int waits = 0;; ++waits) {
+    const errno_t why = _wsopen_s(&fd, wide.c_str(), _O_RDWR | _O_CREAT | _O_BINARY, _SH_DENYNO, _S_IREAD | _S_IWRITE);
+    if (why == 0) break;
+    // A folder or a read-only file gives the same error, for good.
+    const DWORD attributes = GetFileAttributesW(wide.c_str());
+    const bool forGood = attributes != INVALID_FILE_ATTRIBUTES &&
+                         (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+    if (why != EACCES || forGood || waits >= 50) return nullptr;
+    sleepMs(10);
+  }
+  std::FILE* f = _fdopen(fd, "r+b");
+  if (!f) _close(fd);
+#else
+  const int fd = ::open(path, O_RDWR | O_CREAT, 0666);
+  if (fd < 0) return nullptr;
+  std::FILE* f = fdopen(fd, "r+b");
+  if (!f) ::close(fd);
+#endif
+  return f;
+}
 
 } // namespace filedetail
 
@@ -225,17 +258,15 @@ private:
 class FileOutputStream : public OutputStream {
 public:
   /** Opens the UTF-8 `path` for writing, positioned at the end of what is
-   *  there, or creates it; openedOk() says whether either worked. */
-  explicit FileOutputStream(const std::string& path) : path_(path) {
-    file_ = pathio::open(path.c_str(), "r+b"); // existing, untouched
-    if (!file_) file_ = pathio::open(path.c_str(), "w+b");
+   *  there, or creates it; openedOk() says whether either worked. On Windows
+   *  a file another program has open to itself is waited for, up to half a
+   *  second. */
+  explicit FileOutputStream(const std::string& path) : path_(path), file_(filedetail::openOrCreate(path.c_str())) {
     if (file_ && filedetail::seek(file_, 0, SEEK_END)) position_ = filedetail::tell(file_);
   }
   /** Flushes and closes the file. A failure while writing out the last
-   *  buffered bytes is not reported: call flush() first where it matters. */
-  ~FileOutputStream() override {
-    if (file_) std::fclose(file_);
-  }
+   *  buffered bytes is not reported: call close() first where it matters. */
+  ~FileOutputStream() override { close(); }
   ///@{
   /** Not copyable: the stream owns an open file. */
   FileOutputStream(const FileOutputStream&) = delete;
@@ -244,6 +275,17 @@ public:
 
   /** The path as given to the constructor. */
   const std::string& getFile() const noexcept { return path_; }
+  /** Closes the file, ahead of the destructor. True when it had opened and
+   *  every byte written to it was taken, as flush() says, and closing it
+   *  reported no error: a network share or a disk quota may refuse only then.
+   *  The stream is as one that did not open afterwards. */
+  bool close() {
+    if (!file_) return false;
+    const bool written = flush();
+    const bool closed = std::fclose(file_) == 0;
+    file_ = nullptr;
+    return written && closed;
+  }
   /** True when the file opened or was created. Writes to a stream that did
    *  not open return false. */
   bool openedOk() const noexcept { return file_ != nullptr; }
@@ -359,8 +401,8 @@ private:
  * atomic on one volume on every platform here.
  *
  * Swap only a file that was written: a full disk shows when the stream is
- * flushed, not when it is written to. Check FileOutputStream::flush(), then
- * destroy the stream, then call overwriteTargetFileWithTemporary().
+ * flushed or closed, not when it is written to. Check
+ * FileOutputStream::close(), then call overwriteTargetFileWithTemporary().
  *
  * The temporary file is deleted when this is destroyed, if it is still there.
  */

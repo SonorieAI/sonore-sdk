@@ -17,6 +17,11 @@
 
 #include "temp_path.h"
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -315,6 +320,45 @@ int main() {
       check(unchanged && !beginSession(*third, true) && third->instance.params[0] == was,
             "an unchanged sound is not written again, and --fresh starts from the defaults");
       sessionOwner() = nullptr;
+
+      // There, and another program has it: a scanner, or a backup. It was
+      // taken for none, and the defaults saved over it as the window closed.
+      {
+        const auto kept = std::filesystem::file_size(sessionPath());
+#if defined(_WIN32)
+        const HANDLE holder = CreateFileW(std::filesystem::u8path(sessionPath()).c_str(), GENERIC_READ, 0, nullptr,
+                                          OPEN_EXISTING, 0, nullptr);
+        const bool held = holder != INVALID_HANDLE_VALUE;
+        const auto letGo = [holder] { CloseHandle(holder); };
+#else
+        ::chmod(sessionPath().c_str(), 0);
+        const bool held = ::access(sessionPath().c_str(), R_OK) != 0; // not for an administrator
+        const auto letGo = [] { ::chmod(sessionPath().c_str(), 0644); };
+#endif
+        auto shut = fresh();
+        const bool defaults = !beginSession(*shut, false) && shut->instance.params[0] == was;
+        letGo();
+        endSession();
+        auto after = fresh();
+        const bool whole = std::filesystem::file_size(sessionPath()) == kept && beginSession(*after, false) &&
+                           after->instance.params[0] == left;
+        sessionOwner() = nullptr;
+        check(!held || (defaults && whole), "one that cannot be opened is not taken for none, and not saved over");
+#if defined(_WIN32)
+        // Held for a moment only.
+        const HANDLE brief = CreateFileW(std::filesystem::u8path(sessionPath()).c_str(), GENERIC_READ, 0, nullptr,
+                                         OPEN_EXISTING, 0, nullptr);
+        std::thread lets([brief] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(60));
+          CloseHandle(brief);
+        });
+        auto waited = fresh();
+        const bool came = beginSession(*waited, false) && waited->instance.params[0] == left;
+        lets.join();
+        sessionOwner() = nullptr;
+        check(came, "and held only for a moment, it is waited for");
+#endif
+      }
 
       // Half a file, as a full disk or a failing one leaves.
       std::filesystem::resize_file(sessionPath(), std::filesystem::file_size(sessionPath()) / 2);

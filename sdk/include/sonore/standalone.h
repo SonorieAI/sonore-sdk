@@ -761,18 +761,29 @@ inline bool saveSession() {
 }
 
 /** [main-thread] Begin a session, before any device opens: the sound the last
- *  one ended with, or the plugin's defaults when there is none, when it cannot
- *  be read, or when `fresh` asks for them. True when a sound came back. */
+ *  one ended with, or the plugin's defaults when there is none, when it is
+ *  damaged, or when `fresh` asks for them. True when a sound came back. A file
+ *  that is there and will not be read, because another program has it, is left
+ *  as it is: the defaults, and no session to save over it. */
 inline bool beginSession(App& app, bool fresh) {
   initialiseParams(app);
   sessionOwner() = &app;
   if (fresh) return false;
-  std::FILE* f = ::sonore::pathio::open(sessionPath().c_str(), "rb");
-  if (!f) return false;
+  const auto unread = [] {
+    sessionOwner() = nullptr;
+    std::fprintf(stderr, "[sonore] the last session is there but could not be opened (is another program using it?); "
+                         "starting from the defaults, and not saving over it\n");
+    return false;
+  };
+  bool exists = false;
+  std::FILE* f = ::sonore::pathio::openSettled(sessionPath().c_str(), &exists);
+  if (!f) return exists && unread();
   // A blob that is cut short or damaged is refused whole, with nothing applied.
   const bool loaded = clapwrap::loadStateBody(
       &app.instance, [f](void* data, size_t size) -> size_t { return std::fread(data, 1, size, f); });
+  const bool refused = std::ferror(f) != 0;
   std::fclose(f);
+  if (!loaded && refused) return unread();
   if (!loaded) {
     std::fprintf(stderr, "[sonore] the last session could not be read; starting from the defaults\n");
     return false;

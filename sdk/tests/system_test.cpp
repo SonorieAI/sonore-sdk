@@ -576,6 +576,20 @@ void testFiles(const std::string& dir) {
     check(ready && wrote && !flushed, "flush() says that a full disk did not take what write() did");
     check(!again, "...and still says so when asked again");
     check(!cut && !moved, "...and so do truncate() and setPosition(), which empty the buffer too");
+    // One that is only closed: what was still in the buffer is refused there.
+    bool closed = true;
+    {
+      FullDisk disk(full);
+      FileOutputStream out(full);
+      out.setPosition(0);
+      out.writeText(std::string(300, 'N'));
+      closed = out.close();
+    }
+    check(!closed, "...and so does close()");
+    FileOutputStream whole(joinPath(dir, "closed.json"));
+    check(whole.writeText("all of it") && whole.close() && readWholeFile(joinPath(dir, "closed.json")) == "all of it" &&
+              !whole.close() && !whole.writeText("more") && !whole.openedOk(),
+          "...which says yes for a file that was written, and leaves the stream closed");
     FileOutputStream good(joinPath(dir, "good.json"));
     check(good.writeText("all of it") && good.flush() && good.setPosition(0) && good.flush(),
           "...while a file that was written says yes");
@@ -584,6 +598,51 @@ void testFiles(const std::string& dir) {
     MemoryOutputStream memory(bytes);
     check(memory.flush(), "...and memory always does");
   }
+
+#if defined(_WIN32)
+  // Another program has the file to itself, a moment at a time. A stream that
+  // found it shut and then, making a new one, found it open, emptied it.
+  {
+    const std::string log = joinPath(dir, "take-list.txt");
+    writeWholeFile(log, "the takes so far");
+    const std::wstring wide = pathio::widenPath(log.c_str());
+    const auto hold = [&] {
+      return CreateFileW(wide.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+    const HANDLE held = hold();
+    std::thread lets([held] {
+      sleepMs(60);
+      CloseHandle(held);
+    });
+    FileOutputStream late(log);
+    lets.join();
+    check(held != INVALID_HANDLE_VALUE && late.openedOk() && late.getPosition() == 16,
+          "a file another program holds for a moment is waited for, and opened at its end");
+    late.close();
+    std::atomic<bool> stop{false};
+    std::thread holder([&] {
+      while (!stop) {
+        const HANDLE h = hold();
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+      }
+    });
+    int emptied = 0;
+    for (int i = 0; i < 300; ++i) {
+      FileOutputStream out(log);
+      if (out.openedOk() && out.getPosition() != 16) ++emptied;
+    }
+    stop = true;
+    holder.join();
+    char line[120];
+    std::snprintf(line, sizeof(line), "...and never emptied, however the two meet (%d of 300)", emptied);
+    check(emptied == 0 && readWholeFile(log) == "the takes so far", line);
+    SetFileAttributesW(wide.c_str(), FILE_ATTRIBUTE_READONLY);
+    const auto t0 = Clock::now();
+    const bool refused = FileOutputStream(log).failedToOpen() && FileOutputStream(dir).failedToOpen();
+    SetFileAttributesW(wide.c_str(), FILE_ATTRIBUTE_NORMAL);
+    check(refused && msSince(t0) < 400, "...while a read-only file, or a folder, is refused at once");
+  }
+#endif
 
   // A file that ends before the length it had when it was opened -- a drive
   // unplugged, a share gone, somebody cutting it. The loop every parser writes
