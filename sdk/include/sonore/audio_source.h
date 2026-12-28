@@ -1854,7 +1854,7 @@ public:
     const int64_t at = nextPlayPos_.load(std::memory_order_relaxed);
     wrap_ = wrapLength();
     shift_ = 0;
-    workerStart_ = workerEnd_ = wrap_ > 0 ? at % wrap_ : at;
+    kept_ = workerStart_ = workerEnd_ = wrap_ > 0 ? at % wrap_ : at;
     publish();
     sourcePos_ = -1;
     lastPolled_ = at;
@@ -1867,7 +1867,7 @@ public:
       // that the first blocks are not underruns, and not so much that
       // pressing play waits for a whole ring of disk.
       const int64_t wanted = (std::min)((int64_t) (sampleRate_ / 4.0), (int64_t) capacity_ / 2);
-      waitUntil([&](const Range& r) { return r.holds(at, wanted); }, 5000);
+      waitUntil([&](const Range& r, int64_t) { return r.keeps(at, wanted); }, 5000);
     }
   }
 
@@ -1886,7 +1886,7 @@ public:
     const int n = info.numSamples;
     const int dstChannels = info.numChannels();
     int64_t pos = nextPlayPos_.load(std::memory_order_acquire);
-    Range r{0, 0, 0, 0};
+    Range r{0, 0, 0, 0, 0};
     int served = 0;
     bool lastPass = false;
     if (prepared_.load(std::memory_order_seq_cst)) {
@@ -1895,7 +1895,7 @@ public:
       // that laps this read twice makes it lose, a couple of retries cover
       // that, and losing anyway means silence for this block, not a wait.
       for (int tries = 0; tries < 4 && !have; ++tries) have = range_.tryRead(r);
-      if (!have) r = Range{0, 0, 0, 0};
+      if (!have) r = Range{0, 0, 0, 0, 0};
       // Looping switched off, the ring has the next pass where the end should
       // be until the reader's next turn. The end is silence, as in the source.
       lastPass = r.wrap > 0 && !source_->isLooping();
@@ -1934,19 +1934,19 @@ public:
   }
 
   /** [audio thread] Whether the next `frames` frames from the play position
-   *  are in the ring. Wait-free. More than the reader ever keeps ahead counts
+   *  are in the ring, and stay until they are played. Wait-free. More than the reader ever keeps ahead counts
    *  as that much, or a block longer than promised would never be there. */
   bool holdsNext(int64_t frames) const noexcept {
     if (!source_ || !prepared_.load(std::memory_order_seq_cst)) return true;
     const int64_t kept = (std::max)((int64_t) capacity_ - kMinChunk, (int64_t) capacity_ / 2);
-    Range r{0, 0, 0, 0};
-    return range_.tryRead(r) &&
-           r.holds(nextPlayPos_.load(std::memory_order_acquire), frames < kept ? frames : kept);
+    Range r{0, 0, 0, 0, 0};
+    int64_t pos = 0;
+    return readRange(r, pos) && r.keeps(pos, frames < kept ? frames : kept);
   }
 
   /** Any thread, including the audio thread: one store. */
   void setNextReadPosition(int64_t newPosition) override {
-    nextPlayPos_.store(newPosition > 0 ? newPosition : 0, std::memory_order_release);
+    nextPlayPos_.store(newPosition > 0 ? newPosition : 0, std::memory_order_seq_cst); // see readRange()
   }
   int64_t getNextReadPosition() const override {
     const int64_t pos = nextPlayPos_.load(std::memory_order_acquire);
@@ -1975,11 +1975,10 @@ public:
     const int64_t pos = nextPlayPos_.load(std::memory_order_acquire);
     if (!isLooping() && pos > getTotalLength()) return true;
     return waitUntil(
-        [&](const Range& r) {
+        [&](const Range& r, int64_t at) {
           // And read as the source plays now: looping just switched off, the
           // ring may still hold the next pass where the end should be.
-          return r.wrap == wrapLength() &&
-                 r.holds(nextPlayPos_.load(std::memory_order_acquire), info.numSamples);
+          return r.wrap == wrapLength() && r.keeps(at, info.numSamples);
         },
         timeoutMs);
   }
@@ -1997,9 +1996,10 @@ private:
   /** The frames the ring holds, [start, end), as the reader counts them:
    *  frame f is in slot (f + shift) mod capacity. `wrap` is the source's
    *  length while it loops, and then f is its frame f mod wrap; else 0, and f
-   *  is its frame f. */
+   *  is its frame f. What the reader may drop is what is before `kept`, the
+   *  play position its turn goes by; kNoneKept while it may drop any. */
   struct Range {
-    int64_t start, end, shift, wrap;
+    int64_t start, end, shift, wrap, kept;
     /** The first of the reader's frames, from `start` on while it loops,
      *  that is the source's frame `pos`. */
     int64_t frameAt(int64_t pos) const noexcept {
@@ -2008,12 +2008,18 @@ private:
       return start + (past < 0 ? past + wrap : past);
     }
     /** Whether `count` frames from the source's frame `pos` are here in one
-     *  run. Not the same ones from a pass before: those the reader drops. */
-    bool holds(int64_t pos, int64_t count) const noexcept {
-      const int64_t f = frameAt(pos);
-      return f >= start && f + count <= end;
+     *  run, and none of them is one the reader may drop. */
+    bool keeps(int64_t pos, int64_t count) const noexcept {
+      if (kept < start || kept > end) return false;
+      int64_t f = pos;
+      if (wrap > 0) {
+        const int64_t past = (pos - kept) % wrap;
+        f = kept + (past < 0 ? past + wrap : past);
+      }
+      return f >= kept && f + count <= end;
     }
   };
+  static constexpr int64_t kNoneKept = -1;
   /** The most read in one turn: big enough to be efficient, small enough
    *  that a seek is noticed between reads. */
   static constexpr int kMaxChunk = 4096;
@@ -2031,12 +2037,24 @@ private:
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     wakeReader();
     for (;;) {
-      Range r{0, 0, 0, 0};
-      if (range_.tryRead(r) && ready(r)) return true;
+      Range r{0, 0, 0, 0, 0};
+      int64_t pos = 0;
+      if (readRange(r, pos) && ready(r, pos)) return true;
       if (std::chrono::steady_clock::now() >= deadline) return false;
       std::unique_lock<std::mutex> lock(readyMutex_);
       readyCv_.wait_for(lock, std::chrono::milliseconds(2));
     }
+  }
+
+  /** The play position, then what the ring holds: in that order, across a
+   *  full fence. The reader does it the other way round -- says what it may
+   *  drop, then looks whether the position is still the one it goes by. So
+   *  after a seek either this sees what the reader is about to drop, or the
+   *  reader sees the seek and drops nothing. */
+  bool readRange(Range& r, int64_t& pos) const noexcept {
+    pos = nextPlayPos_.load(std::memory_order_seq_cst);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return range_.tryRead(r);
   }
 
   /** [read-ahead thread] */
@@ -2079,18 +2097,35 @@ private:
     epoch_.waitForBlocksInFlight();
   }
 
-  /** [read-ahead thread] One read, if one is due. True when it read. */
+  /** [read-ahead thread] One read, if one is due. True when it read, or
+   *  when the play position moved as it began: another turn, at once. */
   bool readNextChunk() {
     const int64_t wrap = wrapLength();
-    int64_t play = nextPlayPos_.load(std::memory_order_acquire); // last: a seek after it is seen a turn late
-    if (play < 0) play = 0;
+    const int64_t seen = nextPlayPos_.load(std::memory_order_seq_cst);
+    int64_t play = seen > 0 ? seen : 0;
+    {
+      // Before anything is dropped, and then the position again. A seek seen
+      // a turn late was told its frames were there, and this turn let go of
+      // them: silence where the wait for them had just said ready.
+      const int64_t from = view().frameAt(wrap_ > 0 ? play % wrap_ : play);
+      const int64_t kept = wrap == wrap_ && from >= workerStart_ && from <= workerEnd_ ? from : kNoneKept;
+      if (kept != kept_) {
+        kept_ = kept;
+        publish();
+      }
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (nextPlayPos_.load(std::memory_order_seq_cst) != seen) return true;
+    }
     if (wrap != wrap_) changeWrap(wrap, play);
     if (wrap_ > 0) play %= wrap_;
     int64_t at = view().frameAt(play); // the play position as the ring counts
     if (at < workerStart_ || at > workerEnd_) {
-      at = workerStart_ = workerEnd_ = play;
+      at = kept_ = workerStart_ = workerEnd_ = play;
       publish();
       epoch_.waitForBlocksInFlight();
+    } else if (kept_ != at) { // looping changed, and the frames stayed
+      kept_ = at;
+      publish();
     }
     play = at;
     const int64_t limit = play + capacity_;
@@ -2128,7 +2163,7 @@ private:
     return true;
   }
 
-  Range view() const noexcept { return Range{workerStart_, workerEnd_, shift_, wrap_}; }
+  Range view() const noexcept { return Range{workerStart_, workerEnd_, shift_, wrap_, kept_}; }
   void publish() noexcept { range_.write(view()); }
 
   sourcedetail::MaybeOwned<PositionableAudioSource> source_;
@@ -2140,14 +2175,14 @@ private:
   int capacity_ = 0;
   sourcedetail::PlanarBuffer ring_;
   sourcedetail::BlockEpoch epoch_;
-  sourcedetail::SeqBox<Range> range_{Range{0, 0, 0, 0}};
+  sourcedetail::SeqBox<Range> range_{Range{0, 0, 0, 0, 0}};
   std::atomic<int64_t> nextPlayPos_{0};
   std::atomic<bool> prepared_{false};
   std::atomic<uint64_t> underruns_{0};
   // The reader's own, touched only on its turn (or before it is registered).
   int64_t workerStart_ = 0, workerEnd_ = 0, lastPolled_ = 0;
   int64_t sourcePos_ = -1; // where the source reads next, in its own frames; -1 to set it
-  int64_t shift_ = 0, wrap_ = 0; // Range's, as last published
+  int64_t shift_ = 0, wrap_ = 0, kept_ = 0; // Range's, as last published
   std::mutex readyMutex_;
   std::condition_variable readyCv_;
 };

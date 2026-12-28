@@ -2195,6 +2195,58 @@ void testLoopingNearTheEnd() {
     check(back.ch(0)[47] == 0.5f && back.ch(0)[48] == 0.1f, "and a seek afterwards plays from where it says");
   }
 
+  // "Ready" stays so. The reader, in a turn it began before the seek, let go
+  // of the frames the wait had just found: the seek opened with silence.
+  {
+    struct Gated : SlowSource {
+      using SlowSource::SlowSource;
+      std::thread::id audio;
+      std::atomic<bool> gate{false};
+      mutable std::atomic<bool> inside{false};
+      bool isLooping() const override {
+        if (gate.load() && std::this_thread::get_id() == audio) {
+          inside = true;
+          while (gate.load()) std::this_thread::yield();
+        }
+        return SlowSource::isLooping();
+      }
+    };
+    ReadAheadThread thread;
+    Gated source(memoryOf(file, true));
+    BufferingAudioSource buffered(&source, thread, false, 16384, 1, true);
+    buffered.prepareToPlay(512, 48000.0);
+    bool ready = buffered.waitForNextAudioBlockReady(AudioSourceChannelInfo(nullptr, 0, 12000), 5000);
+    pullAll(buffered, 1, 3648, 64);
+    Holder holder;
+    thread.addTimeSliceClient(&holder);
+    spinUntil([&] { return holder.holding.load(); });
+    buffered.setLooping(false);
+    pullAll(buffered, 1, 1536, 512); // past the end, the reader not knowing yet
+    source.delayMicros = 100000;     // a read takes 50 to 100 ms
+    source.gate = true;
+    std::thread audio([&] {
+      while (!source.gate.load()) std::this_thread::yield();
+      source.audio = std::this_thread::get_id();
+      pullAll(buffered, 1, 64, 64);
+    });
+    spinUntil([&] { return source.inside.load(); });
+    holder.letGo = true; // its turn starts, and waits for the block above
+    thread.removeTimeSliceClient(&holder);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::thread later([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      source.gate = false;
+    });
+    buffered.setNextReadPosition(2000);
+    ready = buffered.waitForNextAudioBlockReady(AudioSourceChannelInfo(nullptr, 0, 2096), 5000) && ready;
+    later.join();
+    audio.join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Planar back = pullAll(buffered, 1, 100, 100);
+    check(ready && back.ch(0)[0] == 0.5f && back.ch(0)[47] == 0.5f && back.ch(0)[48] == 0.1f,
+          "a seek during the reader's turn: what the wait found ready is still there to play");
+  }
+
   // The reader is told, not left to find out: naps are 20 ms while nothing
   // moves, longer than the end is away.
   struct Watched : SlowSource {

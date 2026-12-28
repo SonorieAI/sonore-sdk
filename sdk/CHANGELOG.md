@@ -664,6 +664,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - `AudioTransportSource` with read-ahead no longer clicks after a seek: it waits in silence, its position standing still, until the new place is read, then fades in.
 - `AudioTransportSource`: switching looping off after the first pass plays the current pass to its end; it used to stop at once. While looping, the position always lies inside the file.
 - `BufferingAudioSource`: switching looping while it plays no longer drops out while the buffer fills again.
+- `BufferingAudioSource`: what `waitForNextAudioBlockReady()` found ready after a seek is still there to play. The reader, in a turn begun before the seek, could let go of it, and the seek opened with a moment of silence; `AudioTransportSource`, which asks the same before it fades in, too.
 - `SampleStreamer`: a note released near the end of a loop that ends close to the streaming window's edge no longer has a gap in its release. Each streamer uses 4096 frames more memory (32 KB in stereo).
 - `FileInputStream::isExhausted()` is true once a file gives no more data, for instance because it was cut short while being read, so a loop on it ends. A folder no longer opens as a file on macOS and Linux.
 - A WAV or RF64 whose lengths were never filled in, as a recorder that crashed leaves it, opens with the audio that is in it instead of as an empty file.
