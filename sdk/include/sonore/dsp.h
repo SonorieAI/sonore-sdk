@@ -2230,6 +2230,13 @@ struct VoiceHasParamModWide : std::false_type {};
 template <typename V>
 struct VoiceHasParamModWide<V, std::void_t<decltype(std::declval<V&>().setParamModWide(0, 0.0f))>>
     : std::true_type {};
+/** Whether a voice manager handed to applyMidi() takes poly aftertouch. A
+ *  plugin's own, not a VoiceManager, may have been written without it. */
+template <typename M, typename = void>
+struct ManagerHasKeyPressure : std::false_type {};
+template <typename M>
+struct ManagerHasKeyPressure<M, std::void_t<decltype(std::declval<M&>().keyPressure(0, 0.0f, 0))>>
+    : std::true_type {};
 } // namespace detail
 
 /**
@@ -3547,8 +3554,9 @@ inline bool applyPedals(VoiceManagerType& voices, const MidiMessage& m) {
  * Everything a voice manager takes from MIDI, in one call: notes (with their
  * channel), the pedals and the panic messages, the pitch wheel at the
  * manager's bend range, channel and poly aftertouch and the mod wheel.
- * Returns true if the message was one of them; poly aftertouch is not where
- * the voice has no setPressure(), and is left for the DSP.
+ * Returns true if the message was one of them. Poly aftertouch is left for the
+ * DSP, and false returned, where the voice has no setPressure() or a voice
+ * manager of the plugin's own has no keyPressure().
  *
  * Written once here because each synth used to write it again, and each one
  * got a different part of it wrong: a note-on at velocity 0 that is really a
@@ -3595,8 +3603,9 @@ inline bool applyMidi(VoiceManagerType& voices, const MidiMessage& m, int32_t no
     voices.channelPressure((float) m.getChannelPressureValue() / 127.0f, channel);
     return true;
   }
-  if (m.isPolyPressure())
-    return voices.keyPressure(m.getNoteNumber(), (float) m.getPolyPressureValue() / 127.0f, channel);
+  if constexpr (detail::ManagerHasKeyPressure<VoiceManagerType>::value)
+    if (m.isPolyPressure())
+      return voices.keyPressure(m.getNoteNumber(), (float) m.getPolyPressureValue() / 127.0f, channel);
   return false;
 }
 

@@ -1489,10 +1489,11 @@ struct MpeZone {
  *  MPE spells per-note control as ordinary MIDI on a member channel: pitch
  *  bend is that note's tuning, channel pressure is its pressure, CC74 its
  *  brightness. An ordinary keyboard's poly aftertouch is one key's pressure
- *  too, and is decoded with them. The decoder tracks which notes sound on which channel, because
- *  the bend arrives with no note number attached -- that mapping IS the
- *  protocol. A channel message reaches EVERY note sounding on its channel:
- *  one under MPE, a whole chord from a plain keyboard. A note whose key is up
+ *  too, and is decoded with them. The decoder tracks which notes sound on
+ *  which channel, because the bend arrives with no note number attached --
+ *  that mapping IS the protocol. A channel message reaches EVERY note
+ *  sounding on its channel: one under MPE, a whole chord from a plain
+ *  keyboard. A note whose key is up
  *  but which a pedal (CC 64, CC 66) holds still sounds, and follows a plain
  *  channel and a zone's master as before; its member channel it no longer
  *  does, which the controller may have given to another finger by then.

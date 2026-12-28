@@ -2041,6 +2041,24 @@ static void testVoiceManagerForSynths() {
       deaf.noteOn(60, 1.0f);
       check(!sonore::applyMidi(deaf, sonore::MidiMessage::polyPressure(0, 60, 100)),
             "\u2026and is left for the DSP where the voice takes no pressure");
+      // A plugin's own manager, with what applyMidi() always asked of one.
+      struct OwnManager {
+        int notes = 0;
+        void noteOn(int, float, int, int32_t) { ++notes; }
+        void noteOff(int, int) {}
+        void sustainPedal(bool) {}
+        void sostenutoPedal(bool) {}
+        void allNotesOff() {}
+        void allSoundOff() {}
+        void modWheel(float) {}
+        void pitchBend(float, int) {}
+        float pitchBendRange() const { return 2.0f; }
+        void channelPressure(float, int) {}
+        bool isMpe() const { return false; }
+      } own;
+      check(sonore::applyMidi(own, sonore::MidiMessage::noteOn(0, 60, 100)) && own.notes == 1 &&
+                !sonore::applyMidi(own, sonore::MidiMessage::polyPressure(0, 60, 100)),
+            "\u2026or where a voice manager of the plugin's own does not take it");
     }
     sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 16383));
     check(sonore::applyMidi(voices, sonore::MidiMessage::controlChange(0, 121, 0)), "applyMidi takes CC 121");
