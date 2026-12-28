@@ -4913,7 +4913,7 @@ const MAP = [
    "refunded; garbage cycles are collected by trial deletion), and string " +
    "and array length checked before allocating. A script cannot catch any of " +
    "them.\n" +
-   "      Tested by sdk/tests/javascript_test.cpp: 140 scripts whose expected " +
+   "      Tested by sdk/tests/javascript_test.cpp: 164 scripts whose expected " +
    "values were each checked against node, the reference's additions, 17 " +
    "errors at their lines, native objects both ways, the limits (six endless " +
    "loops, recursion a million deep, 200,000 nested brackets, an array nested " +
