@@ -10366,6 +10366,33 @@ static void testLogRamp() {
     }
     check(ramps && steps == 240 && up.value() == 1.0f, "a ramp out of silence starts out of silence, takes its time, and arrives");
   }
+
+  // ── A long fade, and a small one ───────────────────
+  //
+  // The factor was rounded to float, and near 1 a float is a coarse thing to
+  // raise to the millionth power: 30 s from silence to 1 was at 0.92 one sample
+  // before the end and stepped the rest, a click, and 1 to 0.99 over 10 s
+  // stood still and then stepped.
+  {
+    struct Fade { double seconds; float from, to; };
+    double worst = 0.0;
+    for (const Fade& f : {Fade{30.0, 0.0f, 1.0f}, Fade{5.0, 0.0f, 1.0f}, Fade{10.0, 1.0f, 0.99f}, Fade{30.0, 1.0f, 0.5f}}) {
+      LogRamp ramp;
+      ramp.setup(48000.0f, (float) (1000.0 * f.seconds));
+      ramp.snap(f.from);
+      ramp.setTarget(f.to);
+      float last = f.from, step = 0.0f;
+      while (ramp.isRamping()) {
+        const float v = ramp.next();
+        step = std::fabs(v - last);
+        last = v;
+      }
+      worst = std::max(worst, (double) step);
+    }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a fade of many seconds arrives without a step at the end (largest last step %.2g)", worst);
+    check(worst < 1e-4, l);
+  }
 }
 
 static void testInterpolationIsNotDuplicated() {

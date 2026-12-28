@@ -287,10 +287,10 @@ public:
 
   /** Jump. For a state restore, where nothing is mid-flight to smooth. */
   void snap(T value) {
-    current_ = value;
+    current_ = (double) value;
     target_ = value;
     remaining_ = 0;
-    factor_ = T(1.0);
+    factor_ = 1.0;
   }
 
   /** Ramp from the current value to `target`, straight in dB, arriving in
@@ -301,34 +301,34 @@ public:
    *  on the last sample. For gains: the ramp works on magnitudes and keeps
    *  the current value's sign until it lands. One pow() per call. */
   void setTarget(T target) {
-    if (target == target_ && (remaining_ > 0 || current_ == target)) return;
+    if (target == target_ && (remaining_ > 0 || (T) current_ == target)) return;
     target_ = target;
     snapTo_ = target;
 
-    if (std::fabs(current_) < kFloor) current_ = target < T(0.0) ? -kFloor : kFloor;
-    const T from = magnitude(current_);
-    const T to = magnitude(target);
+    if (std::fabs(current_) < (double) kFloor) current_ = (double) (target < T(0.0) ? -kFloor : kFloor);
+    const double from = magnitude(current_);
+    const double to = magnitude((double) target);
     if (steps_ <= 0) { // nobody has said how long
-      current_ = target;
+      current_ = (double) target;
       remaining_ = 0;
-      factor_ = T(1.0);
+      factor_ = 1.0;
       return;
     }
     remaining_ = steps_;
-    factor_ = (T) std::pow((double) to / (double) from, 1.0 / (double) steps_);
+    factor_ = std::pow(to / from, 1.0 / (double) steps_);
   }
 
   /** One sample of the ramp; returns the new value. Once it has landed it
    *  returns the target, exactly, until the next setTarget(). */
   inline T next() {
-    if (remaining_ <= 0) return current_;
+    if (remaining_ <= 0) return (T) current_;
     current_ *= factor_;
-    if (--remaining_ == 0) current_ = snapTo_; // land exactly, not nearly
-    return current_;
+    if (--remaining_ == 0) current_ = (double) snapTo_; // land exactly, not nearly
+    return (T) current_;
   }
 
   /** The current value, without stepping. */
-  T value() const { return current_; }
+  T value() const { return (T) current_; }
   /** Where the ramp is going, or has arrived. */
   T target() const { return target_; }
   /** True while steps remain; false once landed, after snap(), or after a
@@ -336,12 +336,16 @@ public:
   bool isRamping() const { return remaining_ > 0; }
 
 private:
-  static T magnitude(T v) {
-    const T a = v < T(0.0) ? -v : v;
-    return a < kFloor ? kFloor : a;
+  static double magnitude(double v) {
+    const double a = v < 0.0 ? -v : v;
+    return a < (double) kFloor ? (double) kFloor : a;
   }
 
-  T current_ = T(0.0), target_ = T(0.0), snapTo_ = T(0.0), factor_ = T(1.0);
+  // In double whatever T is: a 30 s fade's factor is 1 + 1e-5 and a float
+  // holds a hundredth of that, so the ramp missed by up to 0.8 dB and landed
+  // on its target in one step, or never moved at all.
+  double current_ = 0.0, factor_ = 1.0;
+  T target_ = T(0.0), snapTo_ = T(0.0);
   int steps_ = 0, remaining_ = 0;
 };
 
