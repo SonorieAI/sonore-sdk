@@ -182,6 +182,10 @@ public:
     control.setAccessibleName(control.nameFromBinding_);
   }
 
+  /** Expired once this attachment has gone, or its control has: what a handler
+   *  holds over a call to the host, which may answer with either. */
+  std::weak_ptr<const bool> hold() const { return mine_; }
+
   /** True once, and only while the control is still wired to this attachment,
    *  which then takes its callbacks out. */
   bool release(Widget& control) {
@@ -226,6 +230,9 @@ public:
     // A read-only parameter is SHOWN here and never set: the slider is
     // disabled, and nothing below reaches the host for it (see uiMayWrite).
     slider_.setEnabled(!info_.readOnly);
+    // A drag that began on the last parameter is not one of this one: the next
+    // move would put it where the hand had taken the other.
+    slider_.abandonDrag();
     if (binding_.tookSteps()) slider_.nextStep = nullptr; // the last parameter's
     if (binding_.givesSteps())
       slider_.nextStep = [this](float value, bool up) {
@@ -244,8 +251,14 @@ public:
       if (!info_.readOnly && host_.endGesture) host_.endGesture(index_);
     };
     slider_.onValueChange = [this](float normalised) {
-      if (!info_.readOnly && host_.setParameter)
-        host_.setParameter(index_, (float) toPlainValue(info_, normalised));
+      if (!info_.readOnly && host_.setParameter) {
+        // Whoever hears of the change may take the panel away, and this with
+        // it: the call is made on a copy, and this is read only if still here.
+        const std::weak_ptr<const bool> held = binding_.hold();
+        const std::function<void(int, float)> set = host_.setParameter;
+        set(index_, (float) toPlainValue(info_, normalised));
+        if (held.expired()) return;
+      }
       showValue();
     };
     slider_.setAccessibleValueText(displayText());
@@ -262,6 +275,8 @@ public:
       slider_.onValueChange = nullptr;
       slider_.onDragStart = nullptr;
       slider_.onDragEnd = nullptr;
+      slider_.setAccessibleValueText(std::string()); // which nobody keeps true now
+      slider_.abandonDrag(); // ended below, for the host
     }
     if (open_ && host_.endGesture) host_.endGesture(index_);
   }
@@ -304,9 +319,23 @@ public:
     float plain = 0.0f;
     if (info_.readOnly) return false; // a reading, not a setting
     if (!parseParamValue(info_, typed.c_str(), &plain)) return false;
-    if (host_.beginGesture) host_.beginGesture(index_);
-    if (host_.setParameter) host_.setParameter(index_, plain);
-    if (host_.endGesture) host_.endGesture(index_);
+    // Any of the three may be the end of this, as in onValueChange. It is open
+    // meanwhile, so the destructor ends it for the host; in the middle of a
+    // drag it is part of that.
+    const std::weak_ptr<const bool> here = alive_;
+    const bool own = !open_;
+    open_ = true;
+    if (own && host_.beginGesture) host_.beginGesture(index_);
+    if (here.expired()) return true;
+    const std::function<void(int, float)> set = host_.setParameter;
+    if (set) set(index_, plain);
+    if (here.expired()) return true;
+    if (own) {
+      open_ = false;
+      if (host_.endGesture) host_.endGesture(index_);
+      if (here.expired()) return true;
+    }
+    if (binding_.hold().expired()) return true; // the slider has gone, or is another's now
     // The knob follows the number, not the other way round -- and without
     // notifying, or it would set the parameter a second time from the value it
     // was just given.
@@ -334,6 +363,7 @@ private:
   int index_;
   EditorHost host_;
   detail::ControlBinding binding_;
+  std::shared_ptr<const bool> alive_ = std::make_shared<const bool>(true);
 };
 
 /**
@@ -361,6 +391,7 @@ public:
     button_.setToggleable(true);
     button_.setAccessibleName(info_.label);
     button_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
+    button_.forgetValueName(); // the last parameter's
     button_.onToggle = [this](bool on) {
       if (info_.readOnly) {
         sync(); // back to what the plugin says
@@ -369,17 +400,27 @@ public:
       // One complete edit, opened and closed around the change -- the same
       // rule a choice follows, and for the same reason: a switch is not a drag
       // and must not leave a gesture open behind it.
-      if (host_.beginGesture) host_.beginGesture(index_);
-      if (host_.setParameter) host_.setParameter(index_, on ? info_.maxValue : info_.minValue);
-      if (host_.endGesture) host_.endGesture(index_);
-      updateLabel();
+      //
+      // On copies: a switch may swap the panel it is in, and this goes with it
+      // before the edit is over.
+      const std::weak_ptr<const bool> held = binding_.hold();
+      const EditorHost host = host_;
+      const int index = index_;
+      const float plain = on ? info_.maxValue : info_.minValue;
+      if (host.beginGesture) host.beginGesture(index);
+      if (host.setParameter) host.setParameter(index, plain);
+      if (host.endGesture) host.endGesture(index);
+      if (!held.expired()) updateLabel();
     };
     sync();
   }
 
-  /** Unhooks the button, unless another attachment has taken it over. */
+  /** Unhooks the button, unless another attachment has taken it over, and
+   *  gives it back the label it had before this wrote a value's name on it. */
   ~ButtonAttachment() {
-    if (binding_.release(button_)) button_.onToggle = nullptr;
+    if (!binding_.release(button_)) return;
+    button_.onToggle = nullptr;
+    button_.forgetValueName();
   }
 
   /** Pull the host's value -- on at or above the middle of the range -- without
@@ -400,11 +441,10 @@ private:
   void updateLabel() {
     const char* name = paramValueName(info_, button_.isToggled() ? 1 : 0);
     if (name && name[0]) {
-      button_.setLabel(name);
       // The reader hears the STATE, from the same string that is drawn. A
       // toggle announced only as pressed or not makes the user work out which
       // of two named states that means.
-      button_.setAccessibleValueText(name);
+      button_.showValueName(name);
     }
   }
 
@@ -449,13 +489,17 @@ public:
         return;
       }
       // A choice is a complete edit: opened and closed around one change,
-      // never left open the way a drag is.
-      if (host_.beginGesture) host_.beginGesture(index_);
+      // never left open the way a drag is. On copies, as a button's: given
+      // another parameter by the change, this ended the gesture of that one.
+      const EditorHost host = host_;
+      const int index = index_;
       // Where step N sits is plugin.h's rule (stepValueOf), the same one the
       // formatter, the LV2 scale points and the VST3 snap read. This list
       // used to spell it for itself.
-      if (host_.setParameter) host_.setParameter(index_, stepValueOf(info_, selected));
-      if (host_.endGesture) host_.endGesture(index_);
+      const float plain = stepValueOf(info_, selected);
+      if (host.beginGesture) host.beginGesture(index);
+      if (host.setParameter) host.setParameter(index, plain);
+      if (host.endGesture) host.endGesture(index);
     };
     sync();
   }
