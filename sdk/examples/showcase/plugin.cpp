@@ -249,6 +249,11 @@ struct SonoreDsp {
       primed = true;
     }
 
+    // What the curve gives for silence, taken off before the filters: a typed
+    // one can rest anywhere, and the blockers let that through as a thump on
+    // the first samples after every prepare().
+    const float rest = curve.lookup(0.0f);
+
     float peak = 0.0f;
     for (size_t i = 0; i < n; ++i) {
       const float drive = driveSm.next(driveTarget);
@@ -260,7 +265,7 @@ struct SonoreDsp {
       // The curve runs at four times the rate: a sharp corner in it makes
       // harmonics far above Nyquist, and at the base rate they fold back down
       // as inharmonic hash.
-      auto shaper = [&curve, drive](float x) { return curve.lookup(x * drive); };
+      auto shaper = [&curve, drive, rest](float x) { return curve.lookup(x * drive) - rest; };
       float wetL = osL.process(dryL, shaper);
       float wetR = osR.process(dryR, shaper);
       wetL = dcL.process(toneL.process(wetL));

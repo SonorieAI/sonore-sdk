@@ -1196,6 +1196,13 @@ public:
   }
   /** Clear the state, as after silence. */
   void reset() { x1_ = y1_ = T(0.0); }
+  /** Settle on an input that has always been `x`: until it changes, the output
+   *  is 0. For a curve that rests on a DC of its own, which would otherwise
+   *  come out as a thump on the first sample after reset(). */
+  void prime(T x) {
+    x1_ = x;
+    y1_ = T(0.0);
+  }
 
 private:
   T r_ = T(0.999), x1_ = T(0.0), y1_ = T(0.0);

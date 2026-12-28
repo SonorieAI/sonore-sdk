@@ -113,12 +113,24 @@ public:
   /** Tunes the output DC blocker (a 10 Hz highpass) to the rate, in Hz.
    *  Call it in prepare(), before the first process(). */
   void setSampleRate(T sr) { dc_.setSampleRate(sr); }
-  /** Clears the DC blocker's state; drive, bias and auto gain are kept. */
-  void reset() { dc_.reset(); }
+  /** Clears the DC blocker's state; drive, bias and auto gain are kept. The
+   *  next process() settles it on what the curve gives at rest, so silence in
+   *  is silence out from the first sample, whatever the bias. */
+  void reset() {
+    dc_.reset();
+    primed_ = false;
+  }
 
   /** Any callable float->float: std::tanh, a LookupTable, a lambda. */
   template <typename Shape>
   inline T process(T x, Shape&& shape) {
+    // On the first sample and not in reset(): the curve comes with it, and the
+    // bias may be set in between. Unsettled, the curve's rest point was a step
+    // into the blocker, a thump of up to -7 dBFS on silence.
+    if (!primed_) {
+      primed_ = true;
+      dc_.prime((T) shape(bias_));
+    }
     const T shaped = (T) shape(x * drive_ + bias_);
     const T out = dc_.process(shaped);
     if (!autoGain_ || drive_ <= T(1.0)) return out;
@@ -132,6 +144,7 @@ private:
   DcBlockerT<T> dc_;
   T drive_ = T(1.0), bias_ = T(0.0);
   bool autoGain_ = false;
+  bool primed_ = false; // dc_ is settled on the curve's rest point
 };
 
 /** WaveShaper in float, the form every plugin written before the templates

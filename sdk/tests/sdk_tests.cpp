@@ -7688,6 +7688,26 @@ static void testShapingAndFir() {
     check(std::fabs(mean) < 1e-3, "a biased waveshaper leaves no DC on the output");
   }
 
+  // ...nor a thump at the start. The curve rests on shape(bias) and the
+  // blocker on zero, so the first silent sample after every reset() was the
+  // whole step: -7 dBFS at a bias of 0.5, dying away over 100 ms.
+  {
+    auto curve = [](float v) { return std::tanh(v); };
+    float loudest = 0.0f;
+    for (float bias : {0.0f, 0.3f, 0.5f}) {
+      sonore::WaveShaper shaper;
+      shaper.setSampleRate(48000.0f);
+      for (int i = 0; i < 4800; ++i) shaper.process(0.5f * (float) std::sin(0.05 * i), curve);
+      shaper.reset();
+      shaper.setBias(bias); // after the reset(), and still what it starts from
+      for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(shaper.process(0.0f, curve)));
+    }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a biased waveshaper given silence is silent from the first sample after reset() (peak %.3g)",
+                  (double) loudest);
+    check(loudest == 0.0f, l);
+  }
+
   // Ballistics: attack and release really differ, and RMS is not peak.
   {
     sonore::BallisticsFilter b;
@@ -39566,6 +39586,30 @@ static void testLibraryRoundB() {
     check(aliasTanh4 < -35.0, "...and the documented 4x option holds them 35 dB down");
     check(aliasHard < -20.0, "even a full 15 kHz square holds them 20 dB down at 8x, and the header says why not more");
     check(sonore::Distortion<>::latencySamples() == 28, "...and the 8x oversampler's 28 samples are reported");
+  }
+  // A bias on silence. Every reset() let the oversampler and the DC blocker
+  // step from nothing to where the curve rests, a thump of -4 dBFS at a bias
+  // of 0.5.
+  {
+    using Dist = sonore::Distortion<>;
+    float loudest = 0.0f;
+    for (Dist::Curve curve : {Dist::Curve::Soft, Dist::Curve::Tanh, Dist::Curve::Hard, Dist::Curve::Cubic,
+                              Dist::Curve::Asymmetric, Dist::Curve::Fold})
+      for (float bias : {0.0f, 0.3f, -0.5f})
+        for (float drive : {0.0f, 24.0f}) {
+          Dist d;
+          d.setSampleRate((float) sr);
+          d.setCurve(curve);
+          d.setDrive(drive);
+          for (int i = 0; i < 2000; ++i) d.process(0.5f * (float) std::sin(0.05 * i));
+          d.reset();
+          d.setBias(bias); // after the reset(), and still what it starts from
+          for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(d.process(0.0f)));
+        }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a biased distortion given silence is silent from the first sample after reset() (peak %.3g)",
+                  (double) loudest);
+    check(loudest < 1e-5f, l);
   }
   // A band bypassed while loud, then un-bypassed once the signal had dropped
   // 40 dB: its detectors had stopped at the bypass, and the band came back

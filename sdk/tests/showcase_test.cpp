@@ -184,6 +184,26 @@ int main(int argc, char** argv) {
 
   std::printf("showcase: the DSP\n");
   {
+    // A curve need not pass through zero, and silence through one that does not
+    // is silence all the same: it opened with a thump after every prepare().
+    SonoreDsp dsp;
+    ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maximumBlockSize = 256;
+    spec.numChannels = 2;
+    dsp.setExpression("0.5 * x + 0.4");
+    dsp.prepare(spec);
+    std::vector<float> p = defaults(), in, out;
+    p[showcase::kShape] = 3.0f;
+    p[showcase::kMix] = 100.0f;
+    render(dsp, p, 4800, 0.0f, in, out);
+    float peak = 0.0f;
+    for (float v : out) peak = (std::max)(peak, std::fabs(v));
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "silence through a curve that rests at 0.4 is silence (peak %.3g)", (double) peak);
+    check(peak == 0.0f, msg);
+  }
+  {
     SonoreDsp dsp;
     ProcessSpec spec;
     spec.sampleRate = 48000.0;
