@@ -1210,6 +1210,25 @@ const LV2_Descriptor kSpeakersDescriptor = {
     cleanupSpeakers, nullptr,
 };
 
+// ── urn:sonore:test:lv2-sum ─────────────────────────────────────────────────
+
+/** Two in and two out, both outs half the sum of the ins. */
+struct Sum {
+  float* ports[4] = {};
+};
+LV2_Handle instantiateSum(const LV2_Descriptor*, double, const char*, const LV2_Feature* const*) { return new Sum(); }
+void connectSum(LV2_Handle h, uint32_t port, void* data) {
+  if (port < 4) static_cast<Sum*>(h)->ports[port] = static_cast<float*>(data);
+}
+void runSum(LV2_Handle h, uint32_t frames) {
+  float* const* p = static_cast<Sum*>(h)->ports;
+  for (uint32_t i = 0; i < frames; ++i) p[2][i] = p[3][i] = 0.5f * (p[0][i] + p[1][i]);
+}
+void cleanupSum(LV2_Handle h) { delete static_cast<Sum*>(h); }
+const LV2_Descriptor kSumDescriptor = {
+    "urn:sonore:test:lv2-sum", instantiateSum, connectSum, nullptr, runSum, nullptr, cleanupSum, nullptr,
+};
+
 } // namespace
 
 // LV2_SYMBOL_EXPORT carries the extern "C" itself.
@@ -1224,6 +1243,7 @@ LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index) {
     case 6: return &kSettingsDescriptor;
     case 7: return &kSpeakersDescriptor;
     case 8: return &kFilesDescriptor;
+    case 9: return &kSumDescriptor;
     default: return nullptr;
   }
 }
