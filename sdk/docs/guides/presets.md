@@ -78,6 +78,12 @@ Each format lists them where its hosts look:
 A web page sees them as `sonore.presets` and loads one with
 `sonore.loadPreset(i)`.
 
+In an update, append new ones to the end of the list and keep the names of the
+old. A saved session finds its preset by name, wherever in the list it is now, so
+a project still reopens on it. A host's own reference is a position: automation
+of a VST3 plugin's program, or the preset number an Audio Unit host stored,
+means another preset once the list has another order.
+
 ## The user's presets
 
 A plugin built with the SDK gets the user's own presets with nothing to write:

@@ -2914,6 +2914,22 @@ inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = St
                           &bagBytes);
 }
 
+/** Where the factory preset a session was saved on, at `index` and called
+ *  `name`, is in THIS build's list, which an update may have added to or put
+ *  in another order: at `index` still, if that is its name there, or at the
+ *  first of that name. -1 when none has it. A session that has no name for it
+ *  leaves only the index. */
+inline int factoryPresetSavedAt(int32_t index, const std::string& name) {
+  const bool listed = kDesc.presets && index >= 0 && index < kDesc.numPresets;
+  const std::string saved = cleanPresetName(name);
+  if (saved.empty()) return listed ? (int) index : -1;
+  const auto isAt = [&](int i) { return cleanPresetName(kDesc.presets[i].name) == saved; };
+  if (listed && isAt((int) index)) return (int) index;
+  for (int i = 0; kDesc.presets && i < kDesc.numPresets; ++i)
+    if (isAt(i)) return i;
+  return -1;
+}
+
 inline uint64_t presetSoundHash(const Instance* inst);
 inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag);
 
@@ -2988,9 +3004,8 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   // and silent output is the version of that bug a user notices immediately
   // and cannot explain.
 
-  int32_t selectedPreset = 0;
+  int32_t selectedPreset = 0, preset = 0;
   if (h.version >= 4) {
-    int32_t preset = 0;
     if (!readExactly(&preset, sizeof(preset))) return false;
     // Restored, and NOT applied. The parameters have just been loaded from
     // the blob and they are the truth; re-applying the preset would throw
@@ -3049,9 +3064,21 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     if (!readExactly(&baseline, sizeof(baseline))) return false;
     // An origin this build does not know is no selection at all -- shown as
     // nothing rather than as a guess.
-    if (origin == 1 && factoryIndex >= 0 && factoryIndex < kDesc.numPresets) {
-      selection.origin = PresetManager::Origin::Factory;
-      selection.factoryIndex = factoryIndex;
+    if (origin == 1) {
+      // By name, as a preset file finds its own (PresetManager::loadFile):
+      // the index is where it was in the list of the build that saved this.
+      // By index alone the bar named one preset, Next went on from another
+      // and VST3 reported that one as its program.
+      const int at = factoryPresetSavedAt(factoryIndex, name);
+      if (preset == factoryIndex) selectedPreset = at >= 0 ? at : 0;
+      if (at >= 0) {
+        selection.origin = PresetManager::Origin::Factory;
+        selection.factoryIndex = at;
+      } else if (!name.empty()) {
+        // Gone, or called something else now: its name stays on the bar, and
+        // it is in no row of the list.
+        selection.origin = PresetManager::Origin::User;
+      }
     } else if (origin == 2) {
       selection.origin = PresetManager::Origin::User;
       selection.fileName = file; // as the folder has it, which need not be a name we would give
