@@ -327,6 +327,16 @@ var asi = 1 /* inline */
 var asi2 = asi
 + 1
 asi2)~", R"~(2)~"},
+    // delete through an optional chain, which said true and deleted nothing.
+    {R"~(var od = {a: {b: 1, c: {d: 2}}, e: 3, f: [4]}; [delete od?.a?.b, delete od?.a.c.d, delete od?.['e'], delete (od?.f)?.[0], delete od?.none?.x[od.f = 5], od])~", R"~([true,true,true,true,true,{"a":{"c":{}},"f":[null]}])~"},
+    {R"~(var on = null, ocalls = 0, of = {g() { ocalls++; return {h: 1}; }}; [delete on?.x, delete on?.x.y.z, delete of?.g(), delete of.g?.().h, ocalls, of])~", R"~([true,true,true,true,2,{}])~"},
+    {R"~(var ot = []; for (var oe of ['delete on.x', 'delete on?.x.y', '({a: null}).a?.b', 'delete ({a: null})?.a.b']) { try { ot.push(eval('var on = null; ' + oe)); } catch (e) { ot.push(e.name); } } ot)~", R"~(["TypeError",true,null,"TypeError"])~"},
+    // A frozen object takes no new property, and an array is frozen too.
+    {R"~(var fo = Object.freeze({a: 1, n: {k: 1}}); fo.b = 2; fo['c'] = 3; fo.a = 4; fo.n.k = 5; [fo, delete fo.a, delete fo.zz])~", R"~([{"a":1,"n":{"k":5}},false,true])~"},
+    {R"~(var fa = Object.freeze([1, 2, 3]); fa[0] = 9; fa[7] = 9; fa.length = 0; fa.x = 1; [fa, delete fa[0], delete fa[9], fa.x === undefined, fa.length])~", R"~([[1,2,3],false,true,true,3])~"},
+    {R"~(var fr = Object.freeze([2, 1, 3]), ft = []; for (var fm of [a => a.push(4), a => a.pop(), a => a.shift(), a => a.unshift(0), a => a.splice(0, 1), a => a.sort(), a => a.reverse(), a => a.fill(0), a => Object.assign(a, [7]), a => a.fill(0, 2, 2)]) { try { fm(fr); ft.push(0); } catch (e) { ft.push(e.name); } } [fr, ft.filter(n => n === 'TypeError').length, ft[9]])~", R"~([[2,1,3],9,0])~"},
+    {R"~(function FF() {} Object.freeze(FF); FF.x = 1; FF.prototype = {y: 1}; [typeof FF.x, FF.prototype.y === undefined, new FF() instanceof FF])~", R"~(["undefined",true,true])~"},
+    {R"~(var fs = Object.freeze({a: 1}), fe2 = []; for (var src of [{b: 1}, {a: 1}, {}]) { try { Object.assign(fs, src); fe2.push('ok'); } catch (e) { fe2.push(e.name); } } [fs, fe2, Object.assign({}, fs, {a: 2}), Object.freeze([1]).concat(2)])~", R"~([{"a":1},["TypeError","TypeError","ok"],{"a":2},[1,2]])~"},
     // A function in a block is a var outside it too, once its declaration
     // runs -- but not where a let, const or parameter of its name is in the
     // way: it overwrote the let and the parameter, and threw at the const.
@@ -584,6 +594,26 @@ static void natives() {
     check(engine.execute(vars).wasOk() && engine.evaluate("m0 + m59999").toInt() == 59999 &&
               engine.getRootObject()->getProperty("m777").toInt() == 777,
           "and so for sixty thousand names in one program");
+  }
+
+  // Object.freeze is for scripts: C++ may still change what one has frozen.
+  {
+    JavascriptEngine engine;
+    const JsVar scale = engine.evaluate("var scale = Object.freeze([0, 2, 4]); scale");
+    const JsVar set = engine.evaluate("var set = Object.freeze({a: 1}); set");
+    set.getDynamicObject()->setProperty("a", 2);
+    set.getDynamicObject()->setProperty("b", 3);
+    scale.getArray()->push_back(5);
+    engine.execute("set.a = 9; set.c = 9; scale[0] = 9;");
+    check(engine.evaluate("[set, scale]").toJsonString() == R"([{"a":2,"b":3},[0,2,4,5]])",
+          "C++ changes a frozen object and a frozen array, a script does not");
+    engine.getRootObject()->setProperty("copy", scale.clone());
+    check(engine.execute("copy.push(1)").getErrorMessage() ==
+              "TypeError: Array.prototype.push called on a frozen array",
+          "clone() of a frozen array is frozen, as an object's is");
+    check(engine.evaluate("['b', 'a'].remove(1), Object.freeze(['b', 'a']).remove('c')").isUndefined() &&
+              engine.execute("Object.freeze(['b', 'a']).remove('a')").failed(),
+          "and remove says so when it has something to remove");
   }
 
   // console.log, through the hook.

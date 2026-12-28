@@ -502,7 +502,9 @@ public:
   /** The property's value, or undefined. */
   JsVar getProperty(const std::string& name) const;
   /** Sets an own property, replacing its value if it exists (and keeping
-   *  its place in the order); a new one is enumerable and goes last. */
+   *  its place in the order); a new one is enumerable and goes last. An
+   *  object a script has frozen is frozen to scripts: this still changes it,
+   *  as the other calls here do. */
   void setProperty(const std::string& name, const JsVar& value);
   /** True if there was such a property. */
   bool removeProperty(const std::string& name);
@@ -569,6 +571,7 @@ private:
   std::unique_ptr<detail::js::NameMap<uint32_t>> index_;
   std::shared_ptr<DynamicObject> proto_;
   bool explicitProto_ = false; // false: the default for the kind (Object, Array, Function)
+  bool frozen_ = false; // Object.freeze: no new properties, and an array's elements stay
   JsVar::Kind cellKind_ = JsVar::Kind::Object;
   std::shared_ptr<detail::js::Meter> meter_;
   long long charged_ = 0;
@@ -3849,7 +3852,7 @@ public:
   JsVar makePrototype(const JsVar& fn, FunctionObject* f) {
     auto proto = newObject();
     proto->put("constructor", fn, 0);
-    f->put("prototype", Access::fromObject(proto), 0);
+    f->put("prototype", Access::fromObject(proto), f->frozen_ ? DynamicObject::kReadOnly : 0);
     return Access::fromObject(proto);
   }
 
@@ -3913,11 +3916,14 @@ public:
       if (!(p->flags & DynamicObject::kReadOnly)) p->value = value;
       return;
     }
+    if (o->frozen_) return;
     // Every new property is measured: Object.assign or a loop of
     // assignments adds them without a script step in between.
     roomForProperty(o, key);
     o->put(key, value, DynamicObject::kEnumerable);
   }
+
+  static bool isFrozen(const DynamicObject* o) { return o->frozen_; }
 
   void growArray(ArrayObject* a, size_t n) {
     if (n > maxArray) throwRange("Invalid array length");
@@ -3936,6 +3942,7 @@ public:
   }
 
   void setElement(ArrayObject* a, uint32_t i, const JsVar& v) {
+    if (a->frozen_) return; // sloppy mode: quietly nothing
     if (i < a->elements.size()) {
       a->elements[i] = v;
       return;
@@ -3949,6 +3956,7 @@ public:
     const double d = toNumber(v);
     const uint32_t u = toUint32(d);
     if ((double) u != d) throwRange("Invalid array length");
+    if (a->frozen_) return;
     if (u > a->elements.size()) {
       growArray(a, u);
     } else {
@@ -4905,6 +4913,43 @@ public:
 
   JsVar typeOf(const JsVar& v) { return str(v.typeName()); }
 
+  /** delete of a property, a.b, a[b] or either at the end of a ?. chain. */
+  SONORE_JS_NOINLINE JsVar evalDelete(const Node* n, const Node* operand, const ScopePtr& s) {
+    JsVar base;
+    bool cut = false;
+    try {
+      base = eval(operand->kids[0].get(), s);
+    } catch (const ShortCircuit&) {
+      cut = true; // and no more than that here, as in execTry
+    }
+    if (cut || ((operand->flags & kOptional) && base.isVoid())) return JsVar(true);
+    std::string key;
+    JsVar keyValue;
+    if (operand->kind == N::Member) key = operand->str;
+    else keyValue = eval(operand->kids[1].get(), s);
+    at(n);
+    if (operand->kind == N::Index) key = keyOf(keyValue);
+    if (base.isVoid())
+      throwType("Cannot convert undefined or null to object");
+    if (!isObj(base)) return JsVar(true);
+    DynamicObject* o = Access::obj(base);
+    if (kind(base) == Kind::Array) {
+      uint32_t i = 0;
+      ArrayObject* a = static_cast<ArrayObject*>(o);
+      if (isIndexText(key, &i)) {
+        if (i >= a->elements.size()) return JsVar(true);
+        if (a->frozen_) return JsVar(false);
+        a->elements[i] = JsVar();
+        return JsVar(true);
+      }
+      if (key == "length") return JsVar(false);
+    }
+    if (const DynamicObject::Property* p = o->find(key))
+      if (p->flags & DynamicObject::kReadOnly) return JsVar(false);
+    o->removeProperty(key);
+    return JsVar(true);
+  }
+
   SONORE_JS_NOINLINE JsVar evalUnary(const Node* n, const ScopePtr& s) {
     const Node* operand = n->kids[0].get();
     switch (n->op) {
@@ -4919,32 +4964,9 @@ public:
         return typeOf(eval(operand, s));
       }
       case Tok::Delete: {
-        if (operand->kind == N::Member || operand->kind == N::Index) {
-          JsVar base = eval(operand->kids[0].get(), s);
-          std::string key;
-          JsVar keyValue;
-          if (operand->kind == N::Member) key = operand->str;
-          else keyValue = eval(operand->kids[1].get(), s);
-          at(n);
-          if (operand->kind == N::Index) key = keyOf(keyValue);
-          if (base.isVoid())
-            throwType("Cannot convert undefined or null to object");
-          if (!isObj(base)) return JsVar(true);
-          DynamicObject* o = Access::obj(base);
-          if (kind(base) == Kind::Array) {
-            uint32_t i = 0;
-            ArrayObject* a = static_cast<ArrayObject*>(o);
-            if (isIndexText(key, &i)) {
-              if (i < a->elements.size()) a->elements[i] = JsVar();
-              return JsVar(true);
-            }
-            if (key == "length") return JsVar(false);
-          }
-          if (const DynamicObject::Property* p = o->find(key))
-            if (p->flags & DynamicObject::kReadOnly) return JsVar(false);
-          o->removeProperty(key);
-          return JsVar(true);
-        }
+        // delete a?.b takes b off a: the chain is a node around the access.
+        const Node* target = operand->kind == N::OptChain ? operand->kid(0) : operand;
+        if (target->kind == N::Member || target->kind == N::Index) return evalDelete(n, target, s);
         if (operand->kind == N::Ident) return JsVar(false);
         eval(operand, s);
         return JsVar(true);
@@ -5826,6 +5848,7 @@ inline JsVar Interp::reviveJson(const JsVar& holder, const std::string& key, con
       const DynamicObject::Property* p = o->find(k);
       const JsVar member = p ? p->value : JsVar();
       const JsVar revived = reviveJson(value, k, member, reviver);
+      if (o->frozen_) continue; // by the reviver, whose `this` it is
       if (revived.isUndefined())
         o->removeProperty(k);
       else
@@ -6193,6 +6216,11 @@ inline ArrayObject* thisArray(Interp& I, const JsVar& self, const char* name) {
   return static_cast<ArrayObject*>(Access::obj(self));
 }
 
+/** Before a method changes `arr`: a frozen array says no, aloud. */
+inline void refuseFrozen(Interp& I, const ArrayObject* arr, const char* name) {
+  if (I.isFrozen(arr)) I.throwType(std::string("Array.prototype.") + name + " called on a frozen array");
+}
+
 /** Merge sort, because std::sort with a comparator that is not a strict weak
  *  ordering -- `() => Math.random() - 0.5` is the classic -- is undefined
  *  behaviour, which in practice means reading past the end of the array. A
@@ -6415,7 +6443,12 @@ inline void Interp::installObjectBuiltins(Interp& I) {
     if (a[0].isVoid()) I.throwType("Cannot convert undefined or null to object");
     for (int i = 1; i < a.n; ++i) {
       if (a[i].isVoid()) continue;
-      for (const std::string& k : I.ownKeys(a[i])) I.setProp(a[0], k, I.getProp(a[i], k));
+      for (const std::string& k : I.ownKeys(a[i])) {
+        const JsVar value = I.getProp(a[i], k);
+        const DynamicObject* o = Access::obj(a[0]);
+        if (o && o->frozen_) I.throwType("Cannot assign to property '" + k + "' of a frozen object");
+        I.setProp(a[0], k, value);
+      }
     }
     return a[0];
   });
@@ -6478,8 +6511,10 @@ inline void Interp::installObjectBuiltins(Interp& I) {
     return I.arrayOf(std::move(out));
   });
   I.method(objectCtor, "freeze", 1, [](Interp&, const JsVar&, const Args& a) {
-    if (Access::kind(a[0]) == Kind::Object || Access::kind(a[0]) == Kind::Function)
-      for (auto& p : Access::obj(a[0])->props_) p.flags |= DynamicObject::kReadOnly;
+    if (DynamicObject* o = Access::obj(a[0])) {
+      for (auto& p : o->props_) p.flags |= DynamicObject::kReadOnly;
+      o->frozen_ = true;
+    }
     return a[0];
   });
 
@@ -6645,11 +6680,13 @@ inline void Interp::installArrayBuiltins(Interp& I) {
   auto& ap = I.arrayProto_;
   I.method(ap, "push", 1, [](Interp& I, const JsVar& self, const Args& a) {
     ArrayObject* arr = thisArray(I, self, "push");
+    refuseFrozen(I, arr, "push");
     for (int i = 0; i < a.n; ++i) I.push(arr, a[i]);
     return JsVar((double) arr->elements.size());
   });
   I.method(ap, "pop", 0, [](Interp& I, const JsVar& self, const Args&) {
     ArrayObject* arr = thisArray(I, self, "pop");
+    refuseFrozen(I, arr, "pop");
     if (arr->elements.empty()) return JsVar();
     JsVar v = std::move(arr->elements.back());
     arr->elements.pop_back();
@@ -6657,6 +6694,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
   });
   I.method(ap, "shift", 0, [](Interp& I, const JsVar& self, const Args&) {
     ArrayObject* arr = thisArray(I, self, "shift");
+    refuseFrozen(I, arr, "shift");
     if (arr->elements.empty()) return JsVar();
     JsVar v = std::move(arr->elements.front());
     arr->elements.erase(arr->elements.begin());
@@ -6664,6 +6702,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
   });
   I.method(ap, "unshift", 1, [](Interp& I, const JsVar& self, const Args& a) {
     ArrayObject* arr = thisArray(I, self, "unshift");
+    refuseFrozen(I, arr, "unshift");
     if (arr->elements.size() + (size_t) a.n > I.maxArray) I.throwRange("Invalid array length");
     I.ensureRoom((size_t) a.n * sizeof(JsVar));
     arr->elements.insert(arr->elements.begin(), a.v, a.v + a.n);
@@ -6690,6 +6729,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     else count = clampIndex(argInteger(I, a[1]), len - start);
     const size_t inserting = a.n > 2 ? (size_t) a.n - 2 : 0;
     if (len - count + inserting > I.maxArray) I.throwRange("Invalid array length");
+    refuseFrozen(I, arr, "splice"); // here, as the arguments' own conversions may have frozen it
     auto& e = arr->elements;
     const size_t s = (std::min)(start, e.size());
     const size_t c = (std::min)(count, e.size() - s);
@@ -6726,6 +6766,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
   });
   I.method(ap, "reverse", 0, [](Interp& I, const JsVar& self, const Args&) {
     ArrayObject* arr = thisArray(I, self, "reverse");
+    if (arr->elements.size() > 1) refuseFrozen(I, arr, "reverse");
     std::reverse(arr->elements.begin(), arr->elements.end());
     return self;
   });
@@ -6767,7 +6808,10 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     // Compared first and moved after: the time limit may end the comparing,
     // and must not leave the array with moved-from elements in it.
     std::vector<bool> goes(e.size());
-    for (size_t i = 0; i < e.size(); ++i) goes[i] = I.equals(e[i], a[0]);
+    bool any = false;
+    for (size_t i = 0; i < e.size(); ++i)
+      if (I.equals(e[i], a[0])) goes[i] = any = true;
+    if (any) refuseFrozen(I, arr, "remove");
     size_t kept = 0;
     for (size_t i = 0; i < e.size(); ++i) {
       if (goes[i]) continue;
@@ -6789,6 +6833,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     const size_t len = arr->elements.size();
     const size_t from = relativeIndex(argInteger(I, a[1]), len);
     const size_t to = a[2].isUndefined() ? len : relativeIndex(argInteger(I, a[2]), len);
+    if (from < to) refuseFrozen(I, arr, "fill");
     for (size_t i = from; i < to && i < arr->elements.size(); ++i) arr->elements[i] = a[0];
     return self;
   });
@@ -6941,6 +6986,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
       defined.swap(sorted);
     }
     defined.resize(defined.size() + undefinedCount);
+    if (defined.size() > 1) refuseFrozen(I, arr, "sort"); // the comparator may have frozen it
     arr->elements.swap(defined);
     arr->touch();
     return self;
@@ -7829,6 +7875,7 @@ inline JsVar Access::cloneValue(const JsVar& root, const DynamicObject* seedSour
       for (size_t i = 0; i < from.size(); ++i) to[i] = copyOf(from[i]);
     }
     for (const auto& p : src->props_) dst->put(p.key, copyOf(p.value), p.flags);
+    dst->frozen_ = src->frozen_; // as its properties are read-only in the copy too
     dst->explicitProto_ = src->explicitProto_;
     dst->proto_ = src->proto_;
   }
