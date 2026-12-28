@@ -134,6 +134,13 @@ private:
  * The defaults follow the standard's layouts for 1, 2 and 6 channels (the 5.1
  * order being L R C LFE Ls Rs, the same one defaultChannelMask() uses) and
  * weight everything else by 1.0; setChannelWeight() overrides one.
+ *
+ * ── Threads ──
+ *
+ * One at a time: process() writes what reset() clears and what the readings
+ * below read, with no lock and no atomics. In a plugin that is the audio
+ * thread. Take the readings there and hand them to the UI through the DSP's
+ * own atomics or meters, and carry a reset button back the same way.
  */
 template <int MaxChannels = 8>
 class LoudnessMeter {
@@ -261,7 +268,8 @@ public:
   float shortTerm() const { return shortTerm_; }
 
   /** Integrated loudness over everything since reset(), gated as BS.1770
-   *  specifies. Cheap enough to call from a UI timer: it walks 800 bins. */
+   *  specifies. It walks 800 bins: cheap enough for once a block, from the
+   *  thread that calls process(). */
   float integrated() const {
     double power = 0.0;
     uint64_t count = 0;
@@ -392,6 +400,9 @@ private:
  * filter for 48 kHz; the windowed sinc is the same design at any rate). The
  * three interpolated phases and the sample itself are all compared, so this
  * can never read LOWER than the sample peak.
+ *
+ * peakDb(), peakLinear() and reset() belong to the thread that calls
+ * process(), as LoudnessMeter's do.
  */
 class TruePeakMeter {
 public:
@@ -496,6 +507,9 @@ private:
  * being summed to mono. Three exponential averages (L·R, L², R²) with one
  * time constant, so the reading settles in the stated milliseconds rather
  * than jittering per sample.
+ *
+ * value() and reset() belong to the thread that calls process(), as
+ * LoudnessMeter's do.
  */
 class CorrelationMeter {
 public:

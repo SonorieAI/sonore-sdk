@@ -987,8 +987,9 @@ private:
  * so a mono sample fed to both sides would arrive twice as loud as the
  * reference's mono path makes it. Channels past the second are left alone.
  *
- * Bypassing resets the tank on the way in and out, as the reference does, so
- * coming back from bypass does not replay a tail from before it.
+ * Bypassing crossfades to the input over 20 ms and empties the tank once it
+ * is out, so coming back from bypass, over the same 20 ms, does not replay a
+ * tail from before it. The reference cuts at the block's edge, which clicks.
  */
 class ReverbAudioSource : public AudioSource {
 public:
@@ -1010,8 +1011,9 @@ public:
     params_ = newParams;
     published_.write(params_);
   }
-  /** [any thread] Pass the input through dry. The tank is cleared on the
-   *  way in and out, so no old tail plays on return. */
+  /** [any thread] Pass the input through dry, or stop doing so: faded over
+   *  20 ms from the next block, except before the first one. The tank is
+   *  cleared once it is out, so no old tail plays on return. */
   void setBypassed(bool shouldBeBypassed) noexcept { bypass_.store(shouldBeBypassed, std::memory_order_relaxed); }
   /** [any thread] Whether it is bypassed. */
   bool isBypassed() const noexcept { return bypass_.load(std::memory_order_relaxed); }
@@ -1029,7 +1031,8 @@ public:
       reverb_->setParameters(p);
       applied_ = version;
     }
-    wasBypassed_ = bypass_.load(std::memory_order_relaxed);
+    fadeStep_ = (float) (1.0 / (0.02 * (sampleRate > 0.0 ? sampleRate : 44100.0)));
+    started_ = false;
   }
   void releaseResources() override { input_->releaseResources(); }
 
@@ -1037,28 +1040,33 @@ public:
   void getNextAudioBlock(const AudioSourceChannelInfo& info) override {
     if (!info.buffer || info.numSamples <= 0) return;
     input_->getNextAudioBlock(info);
-    const bool bypassed = bypass_.load(std::memory_order_relaxed);
-    if (bypassed != wasBypassed_) {
-      wasBypassed_ = bypassed;
-      reverb_->reset();
-    }
-    if (bypassed) return;
+    const float target = bypass_.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
+    if (!started_) amount_ = target; // nothing has been heard to fade from
+    started_ = true;
+    if (amount_ == 0.0f && target == 0.0f) return;
     Reverb::Parameters p;
     uint32_t version = 0;
     if (published_.tryRead(p, &version) && version != applied_) {
       applied_ = version;
       reverb_->setParameters(p);
     }
-    const int n = info.numSamples;
-    if (info.numChannels() >= 2) {
-      float* left = info.channel(0);
-      float* right = info.channel(1);
-      for (int i = 0; i < n; ++i) reverb_->process(left[i], right[i]);
-    } else if (info.numChannels() == 1) {
-      float* mono = info.channel(0);
-      for (int i = 0; i < n; ++i) {
-        float unused = 0.0f;
-        reverb_->process(mono[i], unused);
+    if (info.numChannels() < 1) return;
+    float* left = info.channel(0);
+    float* right = info.numChannels() >= 2 ? info.channel(1) : nullptr;
+    for (int i = 0; i < info.numSamples; ++i) {
+      const float dryLeft = left[i], dryRight = right ? right[i] : 0.0f;
+      float l = dryLeft, r = dryRight;
+      reverb_->process(l, r);
+      if (amount_ != target) {
+        amount_ = amount_ < target ? (std::min)(amount_ + fadeStep_, target) : (std::max)(amount_ - fadeStep_, target);
+        l = dryLeft + (l - dryLeft) * amount_;
+        r = dryRight + (r - dryRight) * amount_;
+      }
+      left[i] = l;
+      if (right) right[i] = r;
+      if (amount_ == 0.0f) { // out: what is left of the block is the input
+        reverb_->reset();
+        break;
       }
     }
   }
@@ -1074,7 +1082,10 @@ private:
   sourcedetail::SeqBox<Reverb::Parameters> published_;
   uint32_t applied_ = ~0u;
   std::atomic<bool> bypass_{false};
-  bool wasBypassed_ = false;
+  // The audio thread's own.
+  float amount_ = 1.0f;     // of the reverb, 0 with it bypassed
+  float fadeStep_ = 0.001f; // a sample's part of the fade between them
+  bool started_ = false;    // a block has been pulled since prepareToPlay()
 };
 
 /**
@@ -1347,7 +1358,10 @@ private:
  * block before releaseResources() is called on it, and the CALLER waits for
  * that, never the audio thread. Removing a source from inside the mixer's own
  * callback cannot wait for itself, so the old list and the source are kept
- * and freed at the next change or when the mixer goes.
+ * and freed at the next change or when the mixer goes. Adding or removing
+ * that very source counts as one, and frees it before anything else: one
+ * that comes back is not released while it plays, and one that is removed
+ * again and deleted is not kept.
  *
  * The waiting is done with the writers' lock RELEASED. A source removing
  * itself from its own callback takes that lock on the audio thread, inside
@@ -1377,15 +1391,27 @@ public:
 
   /** Prepared at the mixer's rate first if the mixer is prepared, so it
    *  plays correctly from its first block. Adding one already present does
-   *  nothing. */
+   *  nothing. One that took itself out from inside a block may be added
+   *  again: it is released first. One the mixer was to delete stays the
+   *  mixer's, and can only come back before the next change of any kind:
+   *  that change deletes it. */
   void addInputSource(AudioSource* newInput, bool deleteWhenRemoved) {
     if (!newInput) return;
     std::unique_lock<std::mutex> lock(writer_);
     awaitTurn(lock);
+    if (settleRetired(lock, newInput, true)) deleteWhenRemoved = true;
     const List* current = list_.load(std::memory_order_relaxed);
     if (current)
       for (const Input& in : current->inputs)
         if (in.source == newInput) return;
+    // Still retired only when this is a block calling: back in the mix, so no
+    // longer the next change's to release.
+    for (size_t i = 0; i < retired_.size(); ++i)
+      if (retired_[i].input.source == newInput) {
+        deleteWhenRemoved = deleteWhenRemoved || retired_[i].input.owned;
+        retired_.erase(retired_.begin() + (std::ptrdiff_t) i);
+        break;
+      }
     if (sampleRate_ > 0.0) newInput->prepareToPlay(blockSize_, sampleRate_);
     std::unique_ptr<List> next(new List());
     if (current) next->inputs = current->inputs;
@@ -1397,11 +1423,14 @@ public:
    *  added with deleteWhenRemoved. From another thread this waits out the
    *  block in flight first, so the source has finished playing when it
    *  returns; from inside the mixer's own block it is freed at the next
-   *  change instead. Not added, or null: nothing happens. */
+   *  change instead. One that took itself out that way is freed here too,
+   *  so call it before destroying a borrowed source that may have. Not
+   *  added, or null: nothing happens. */
   void removeInputSource(AudioSource* input) {
     if (!input) return;
     std::unique_lock<std::mutex> lock(writer_);
     awaitTurn(lock);
+    settleRetired(lock, input, false);
     const List* current = list_.load(std::memory_order_relaxed);
     if (!current) return;
     std::unique_ptr<List> next(new List());
@@ -1509,6 +1538,24 @@ private:
     turn_.wait(lock, [this] { return !changing_; });
   }
 
+  /** A source that took itself out from inside a block waits in retired_ to
+   *  be released. Before anything else is done with it, do that: the wait
+   *  and the release that swapIn() makes. The next change releasing it
+   *  instead found it back in the mix, playing, or deleted by its owner.
+   *  Nothing from inside a block, which cannot wait. With `keep` an owned
+   *  one is released but not deleted, and the answer is true: it is the
+   *  caller's now. Called with writer_ held, returns with it held. */
+  bool settleRetired(std::unique_lock<std::mutex>& lock, const AudioSource* source, bool keep) {
+    if (epoch_.isInside(epoch_.blockInFlight())) return false;
+    bool kept = false;
+    for (;;) {
+      bool waiting = false;
+      for (const Retired& r : retired_) waiting = waiting || r.input.source == source;
+      if (!waiting) return kept;
+      if (freeRetired(lock, epoch_.blockInFlight(), keep ? source : nullptr)) kept = true;
+    }
+  }
+
   /** Publish `next` and retire the old list and `removed`; then, unless
    *  called from inside the mixer's own block (where nothing could be freed:
    *  the snapshot being iterated right now is the old one), wait out the
@@ -1522,11 +1569,20 @@ private:
     retired_.push_back(Retired{std::move(old), Input{nullptr, false}, block});
     for (size_t i = 0; i < removedCount; ++i) retired_.push_back(Retired{nullptr, removed[i], block});
     if (epoch_.isInside(block)) return;
+    freeRetired(lock, block);
+  }
+
+  /** Wait out `block`, with writer_ released, then free everything retired
+   *  whose block is over. Not from inside a block. `keep` is released only;
+   *  true when it was one to delete. Decided after the wait and not before:
+   *  a block may put it back meanwhile, and takes it as it was handed over. */
+  bool freeRetired(std::unique_lock<std::mutex>& lock, uint64_t block, const AudioSource* keep = nullptr) {
     changing_ = true;
     lock.unlock();
     epoch_.waitUntilOver(block);
     lock.lock();
     changing_ = false;
+    bool keptOwned = false;
     size_t kept = 0;
     for (size_t i = 0; i < retired_.size(); ++i) {
       if (!epoch_.isOver(retired_[i].block)) {
@@ -1535,10 +1591,17 @@ private:
         continue;
       }
       retired_[i].list.reset();
-      if (retired_[i].input.source) finish(retired_[i].input);
+      Input& in = retired_[i].input;
+      if (!in.source) continue;
+      if (in.source == keep && in.owned) {
+        keptOwned = true;
+        in.owned = false;
+      }
+      finish(in);
     }
     retired_.erase(retired_.begin() + (std::ptrdiff_t) kept, retired_.end());
     turn_.notify_all();
+    return keptOwned;
   }
 
   /** What the reference does with a removed input: release it, and delete
@@ -1825,6 +1888,7 @@ public:
     int64_t pos = nextPlayPos_.load(std::memory_order_acquire);
     Range r{0, 0, 0, 0};
     int served = 0;
+    bool lastPass = false;
     if (prepared_.load(std::memory_order_seq_cst)) {
       bool have = false;
       // A writer mid-publish is on the other copy (see SeqBox); only one
@@ -1832,13 +1896,23 @@ public:
       // that, and losing anyway means silence for this block, not a wait.
       for (int tries = 0; tries < 4 && !have; ++tries) have = range_.tryRead(r);
       if (!have) r = Range{0, 0, 0, 0};
+      // Looping switched off, the ring has the next pass where the end should
+      // be until the reader's next turn. The end is silence, as in the source.
+      lastPass = r.wrap > 0 && !source_->isLooping();
       for (int at = 0; at < n;) {
+        if (lastPass && pos + at >= r.wrap) {
+          for (int c = 0; c < dstChannels; ++c)
+            std::memset(info.channel(c) + at, 0, (size_t) (n - at) * sizeof(float));
+          served += n - at;
+          break;
+        }
         const int64_t frame = r.frameAt(pos + at);
         const bool held = frame >= r.start && frame < r.end;
         int64_t until = n; // to the end of what is held, or of the silence before it
         if (held) until = r.end - frame;
         else if (frame < r.start) until = r.start - frame;
         else if (r.wrap > 0) until = r.start + r.wrap - frame;
+        if (lastPass) until = (std::min)(until, r.wrap - (pos + at));
         int run = until < (int64_t) (n - at) ? (int) until : n - at;
         const int slot = held ? (int) ((frame + r.shift) % capacity_) : 0;
         if (held && run > capacity_ - slot) run = capacity_ - slot;
@@ -1855,7 +1929,7 @@ public:
       info.clearActiveBufferRegion();
     }
     // A seek that landed during this block wins over the advance.
-    const int64_t next = r.wrap > 0 ? (pos + n) % r.wrap : pos + n;
+    const int64_t next = r.wrap > 0 && !lastPass ? (pos + n) % r.wrap : pos + n;
     nextPlayPos_.compare_exchange_strong(pos, next, std::memory_order_acq_rel);
   }
 
@@ -1881,8 +1955,13 @@ public:
   }
   int64_t getTotalLength() const override { return source_ ? source_->getTotalLength() : 0; }
   bool isLooping() const override { return source_ && source_->isLooping(); }
+  /** [not the audio thread] The source's own setting, and the reader's turn
+   *  now: what the ring holds past the end is not what comes next any more,
+   *  and left to its next poll the reader found out after the end had played. */
   void setLooping(bool shouldLoop) override {
-    if (source_) source_->setLooping(shouldLoop);
+    if (!source_) return;
+    source_->setLooping(shouldLoop);
+    wakeReader();
   }
 
   /**
@@ -2094,7 +2173,8 @@ private:
  *                    fade finishes on the audio thread.
  *   a seek           while playing, is carried to the audio thread and done
  *                    there: kSeekFadeSamples of fade-out at the old position,
- *                    the jump, then the fade back in. getCurrentPosition()
+ *                    across blocks if they are short, the jump, then the
+ *                    fade back in. getCurrentPosition()
  *                    reports the new position at once. With read-ahead, the
  *                    fade back in -- and the one at start() -- waits in
  *                    silence, the position standing still, until the buffer
@@ -2234,7 +2314,7 @@ public:
       // The resampler's history belongs to the audio thread, which clears it
       // before its next pull.
       chain->reading->setNextReadPosition(toSource(*chain, newPosition));
-      playPos_.store(newPosition, std::memory_order_relaxed);
+      chain->playPos.store(newPosition, std::memory_order_relaxed);
       flushPending_.store(true, std::memory_order_release);
       if (chain->buffering) chain->buffering->wakeReader();
     } else {
@@ -2261,7 +2341,8 @@ public:
   }
   void setLooping(bool shouldLoop) override {
     std::lock_guard<std::mutex> lock(control_);
-    if (Chain* chain = chain_.load(std::memory_order_relaxed)) chain->positionable->setLooping(shouldLoop);
+    // Through the read-ahead buffer, which wakes its reader.
+    if (Chain* chain = chain_.load(std::memory_order_relaxed)) chain->reading->setLooping(shouldLoop);
   }
 
   /**
@@ -2298,7 +2379,7 @@ public:
     // a slower one. Before the first prepare the count is in the source's own.
     const double after = ratio(*chain);
     if (after != before) {
-      for (std::atomic<int64_t>* count : {&playPos_, &pendingSeek_})
+      for (std::atomic<int64_t>* count : {&chain->playPos, &pendingSeek_})
         count->store((int64_t) std::llround((double) count->load(std::memory_order_relaxed) * (after / before)),
                      std::memory_order_relaxed);
     }
@@ -2339,25 +2420,33 @@ public:
     const int n = info.numSamples;
     int done = 0;
     if (seekPending_.load(std::memory_order_acquire)) {
-      // Out at the old position, then the jump, then back in below.
+      // Out at the old position, then the jump, then back in below. A block
+      // shorter than the fade takes its part of it and the next goes on:
+      // squeezed into the one block, a short one was a click.
       if (fade_ > 0.0f) {
-        const int k = n < kSeekFadeSamples ? n : kSeekFadeSamples;
-        render(*chain, info, 0, k, 0.0f, fade_ / (float) k);
-        fade_ = 0.0f;
-        done = k;
+        done = (std::min)(n, (int) std::ceil(fade_ * (float) kSeekFadeSamples));
+        render(*chain, info, 0, done, 0.0f, 1.0f / (float) kSeekFadeSamples);
       }
-      if (seekPending_.exchange(false, std::memory_order_acq_rel)) applySeek(*chain);
+      if (fade_ <= 0.0f && seekPending_.exchange(false, std::memory_order_acq_rel)) applySeek(*chain);
     }
-    if (done < n && fade_ == 0.0f && !readyToFadeIn(*chain, n - done)) {
+    // From silence, nothing is pulled before there is a fade in to pull it for:
+    // not after a stop either, or the rest of the block ran the position on past
+    // the place just seeked to, and the next start() began that much late.
+    if (done < n && fade_ == 0.0f &&
+        (state_.load(std::memory_order_acquire) != kPlaying || !readyToFadeIn(*chain, n - done))) {
       const int channels = info.numChannels();
       for (int c = 0; c < channels; ++c) std::memset(info.channel(c) + done, 0, (size_t) (n - done) * sizeof(float));
     } else if (done < n) {
       const float target = state_.load(std::memory_order_acquire) == kPlaying ? 1.0f : 0.0f;
       render(*chain, info, done, n - done, target, 1.0f / (float) kFadeSamples);
     }
+    // The end -- of the chain that is still set: one replaced during this
+    // block must not stop the next. And not while a seek waits for its fade,
+    // which is on its way somewhere else.
     const PositionableAudioSource* reading = chain->reading;
-    if (!reading->isLooping() &&
-        playPos_.load(std::memory_order_relaxed) >= toOutput(*chain, reading->getTotalLength())) {
+    if (chain_.load(std::memory_order_seq_cst) == chain && !seekPending_.load(std::memory_order_acquire) &&
+        !reading->isLooping() &&
+        chain->playPos.load(std::memory_order_relaxed) >= toOutput(*chain, reading->getTotalLength())) {
       int expected = kPlaying;
       if (state_.compare_exchange_strong(expected, kStopping, std::memory_order_acq_rel)) {
         inputStreamEOF_.store(true, std::memory_order_release);
@@ -2388,6 +2477,10 @@ private:
     AudioSource* master = nullptr;              // blocks are pulled from here
     double sourceSampleRate = 0.0;
     uint64_t serial = 0; // 1, 2, 3... in the order setSource() made them
+    // The position, in output samples. The chain's own: a block still in the
+    // chain setSource() replaced moved the new one's on, which then began a
+    // block late and stopped a block early.
+    std::atomic<int64_t> playPos{0};
   };
 
   /** A chain set down from inside its own block: freed, and released if it
@@ -2431,7 +2524,7 @@ private:
     inputStreamEOF_.store(false, std::memory_order_relaxed);
     seekPending_.store(false, std::memory_order_relaxed);
     flushPending_.store(false, std::memory_order_relaxed);
-    playPos_.store(next ? toOutput(*next, next->reading->getNextReadPosition()) : 0, std::memory_order_relaxed);
+    if (next) next->playPos.store(toOutput(*next, next->reading->getNextReadPosition()), std::memory_order_relaxed);
     return std::unique_ptr<Chain>(chain_.exchange(next.release(), std::memory_order_seq_cst));
   }
 
@@ -2526,7 +2619,7 @@ private:
     const Chain* chain = chain_.load(std::memory_order_relaxed);
     if (!chain) return 0;
     if (seekPending_.load(std::memory_order_acquire)) return pendingSeek_.load(std::memory_order_relaxed);
-    const int64_t pos = playPos_.load(std::memory_order_relaxed);
+    const int64_t pos = chain->playPos.load(std::memory_order_relaxed);
     const int64_t length = lengthLocked();
     return chain->reading->isLooping() && length > 0 ? pos % length : pos;
   }
@@ -2540,7 +2633,7 @@ private:
     const int64_t target = pendingSeek_.load(std::memory_order_relaxed);
     chain.reading->setNextReadPosition(toSource(chain, target));
     if (chain.resampler) chain.resampler->flushBuffers();
-    playPos_.store(target, std::memory_order_relaxed);
+    chain.playPos.store(target, std::memory_order_relaxed);
     passOver_ = 0.0;
   }
 
@@ -2549,8 +2642,8 @@ private:
    *  looping was switched off. A pass is rarely a whole number of output
    *  samples, so the new one began a fraction of one before its 0: carried
    *  over, or the fractions add up. */
-  void advance(const Chain& chain, int count) noexcept {
-    int64_t from = playPos_.load(std::memory_order_relaxed);
+  void advance(Chain& chain, int count) noexcept {
+    int64_t from = chain.playPos.load(std::memory_order_relaxed);
     int64_t to = from + count;
     if (chain.reading->isLooping()) {
       // A hair short, as Resampler::outputLength() is over: rounded up, a pass
@@ -2563,7 +2656,7 @@ private:
       }
     }
     // A position set meanwhile wins.
-    playPos_.compare_exchange_strong(from, to, std::memory_order_relaxed);
+    chain.playPos.compare_exchange_strong(from, to, std::memory_order_relaxed);
   }
 
   /** [audio thread] Pull `count` frames into the region at `offset`, scaling
@@ -2593,7 +2686,7 @@ private:
   std::atomic<int> state_{kStopped};
   std::atomic<bool> inputStreamEOF_{false};
   std::atomic<bool> seekPending_{false}, flushPending_{false};
-  std::atomic<int64_t> pendingSeek_{0}, playPos_{0};
+  std::atomic<int64_t> pendingSeek_{0};
   std::atomic<float> gain_{1.0f};
   double sampleRate_ = 0.0;
   int blockSize_ = 512;

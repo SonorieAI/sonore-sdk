@@ -488,6 +488,7 @@ public:
 
     std::lock_guard<std::mutex> lock(mutex_);
     sending_ = false;
+    wakeup_.notify_all(); // the thread, if it was waiting for this send
     inFlight_ = 0;
     const double now = clock_();
     if (delivered) {
@@ -704,6 +705,13 @@ private:
   void run() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopRequested_) {
+      if (sending_) {
+        // Another thread's processPendingEvents(). The next send is not due
+        // until that one is over, and its time is still the last one's, in the
+        // past: without a wait this loop spun for as long as the send took.
+        wakeup_.wait_for(lock, std::chrono::milliseconds(250));
+        continue;
+      }
       const double wait = nextAttempt_ - clock_();
       if (wait > 0.0) {
         // Re-read the clock at least four times a second rather than trusting
