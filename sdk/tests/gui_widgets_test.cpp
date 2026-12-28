@@ -1369,6 +1369,29 @@ void testMultiDocument() {
   panel.closeAllDocuments(true);
   check(panel.numDocuments() == 0 && panel.activeDocument() == nullptr, "and with nobody objecting, all go");
   render(root);
+
+  // The panel resized while a window fills it.
+  {
+    MultiDocumentPanel sized;
+    sized.setLayoutMode(MultiDocumentPanel::LayoutMode::FloatingWindows);
+    sized.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    Component one, two;
+    sized.addDocument(&one, "One");
+    sized.addDocument(&two, "Two");
+    MultiDocumentPanelWindow* w = sized.windowFor(&two);
+    const Rect floating = w->bounds(), behind = sized.windowFor(&one)->bounds();
+    w->toggleMaximised();
+    sized.setBounds({0.0f, 0.0f, 200.0f, 150.0f});
+    check(w->isMaximised() && approx(w->bounds().w, 200.0f) && approx(w->bounds().h, 150.0f) &&
+              w->closeButtonBounds().right() <= 200.0f && two.bounds().right() <= 200.0f,
+          "a maximised window follows the panel's size, its close button in reach");
+    const auto same = [](const Rect& a, const Rect& b) {
+      return approx(a.x, b.x) && approx(a.y, b.y) && approx(a.w, b.w) && approx(a.h, b.h);
+    };
+    check(same(sized.windowFor(&one)->bounds(), behind), "the others keep their own");
+    w->toggleMaximised();
+    check(same(w->bounds(), floating), "and it goes back to where it was");
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

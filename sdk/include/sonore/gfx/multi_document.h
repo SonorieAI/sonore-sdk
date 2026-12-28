@@ -458,7 +458,8 @@ public:
   // ── Component ────────────────────────────────────────────────────────────
 
   /** Re-lays the documents for the new size: the shown tab fills the area
-   *  under the strip; floating windows keep their bounds. */
+   *  under the strip, a maximised window the panel; the other floating windows
+   *  keep their bounds. */
   void resized() override { applyArrangement(); }
 
   /** Frees the closed documents and windows waiting to be freed, fills the
@@ -660,6 +661,7 @@ private:
         }
         doc.component->setVisible(true);
         doc.window->setVisible(true);
+        if (doc.window->isMaximised()) doc.window->setBounds(area); // the panel's size by definition
         doc.window->resized();
         doc.window->updateActiveState(isActive);
       } else {
