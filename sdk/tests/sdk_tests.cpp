@@ -37288,6 +37288,55 @@ static void testTape() {
     check(chorusRatio < 1.5 && flangerRatio < 1.5 && wowRatio < 1.5 && makeupRatio < 1.5, l);
   }
 
+  // The 3180 us low cut brought in or taken out while a bass note plays: the
+  // standard switched, or IEC with the speed crossing 11 ips. What was on the
+  // tape had been recorded with the one equaliser and was played with the
+  // other: 10 dB over the note, or a step 99 times its own.
+  {
+    double jump = 0.0, over = 0.0, settled = 0.0;
+    struct Switch { sonore::TapeEq from, to; float ipsFrom, ipsTo; };
+    for (const Switch s : {Switch{sonore::TapeEq::IEC, sonore::TapeEq::IEC, 13.0f, 9.0f},
+                           Switch{sonore::TapeEq::IEC, sonore::TapeEq::IEC, 9.0f, 13.0f},
+                           Switch{sonore::TapeEq::NAB, sonore::TapeEq::Off, 15.0f, 15.0f},
+                           Switch{sonore::TapeEq::Off, sonore::TapeEq::NAB, 15.0f, 15.0f}}) {
+      auto tape = std::make_unique<sonore::TapeSaturator>(), there = std::make_unique<sonore::TapeSaturator>();
+      sonore::TapeSaturator::Parameters q;
+      q.driveDb = -12.0f;
+      q.eq = s.to;
+      q.speedIps = s.ipsTo;
+      there->setSampleRate(48000.0f);
+      there->setParameters(q);
+      there->reset();
+      q.eq = s.from;
+      q.speedIps = s.ipsFrom;
+      tape->setSampleRate(48000.0f);
+      tape->setParameters(q);
+      tape->reset();
+      q.eq = s.to;
+      q.speedIps = s.ipsTo;
+      double natural = 0.0, atSwitch = 0.0, before = 0.0, during = 0.0, off = 0.0, was = 0.0, bent = 0.0;
+      for (int i = 0; i < 144000; ++i) {
+        if (i >= 48000 && i % 256 == 0) tape->setParameters(q); // every block, as a plugin does
+        const float x = 0.3f * (float) std::sin(2.0 * kTestPi * 50.0 * i / 48000.0);
+        const double y = tape->process(x), want = there->process(x);
+        const double bend = std::fabs(y - 2.0 * was + bent);
+        bent = was;
+        was = y;
+        if (i >= 24000 && i < 48000) { natural = std::max(natural, bend); before = std::max(before, std::fabs(y)); }
+        if (i >= 48000 && i < 72000) { atSwitch = std::max(atSwitch, bend); during = std::max(during, std::fabs(y)); }
+        if (i >= 120000) off = std::max(off, std::fabs(y - want));
+      }
+      jump = std::max(jump, atSwitch / natural);
+      over = std::max(over, during / before);
+      settled = std::max(settled, off);
+    }
+    char l[240];
+    std::snprintf(l, sizeof(l), "a tape EQ that gains or loses its low cut under a bass note neither thumps nor steps "
+                  "(x%.2f the level, bend x%.1f the note's own), and ends as the machine set so from the start (%.1e off)",
+                  over, jump, settled);
+    check(over < 1.25 && jump < 6.0 && settled < 0.01, l);
+  }
+
   // The record pre-emphasis as built, against the standard's curve. The
   // bilinear design, prewarped at the 3.2 kHz corner, squeezed the curve
   // above it towards Nyquist: NAB 15 ips was +4.9 dB hot at 20 kHz in a
