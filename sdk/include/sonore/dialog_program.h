@@ -1,11 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sonore SDK: running zenity or kdialog, for message_box.h and file_dialog.h,
-// notify-send for system_tray.h, and xdg-open for user_presets.h.
+// notify-send for system_tray.h, and xdg-open for user_presets.h. Also what
+// keeps the host's descriptors from every program the SDK starts, for
+// process.h and lame_encoder.h too.
 //
 // Apart from process.h because every Linux plugin includes this: ChildProcess
 // reads its output on threads, and a plugin is not linked against the threads
 // library. A dialog has one pipe to read and nothing else to do meanwhile.
 #pragma once
+
+#if !defined(_WIN32)
+#include <cstdlib>
+#include <spawn.h>
+#if !defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+#include <dirent.h>
+#include <dlfcn.h>
+#endif
+
+namespace sonore {
+namespace detail {
+
+/**
+ * Leaves a program started with posix_spawn stdin, stdout and stderr, and
+ * nothing else this process has open. Close-on-exec does that for what the
+ * SDK opened; the host's own files, sockets and locks need not be so marked,
+ * and stayed open in the child for as long as it ran.
+ *
+ * Call it after the file actions for 0, 1 and 2, and add the flag it returns
+ * to the attributes'.
+ */
+inline short keepDescriptorsFromChild(posix_spawn_file_actions_t* actions) {
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+  (void) actions;
+  return (short) POSIX_SPAWN_CLOEXEC_DEFAULT;
+#else
+  // glibc 2.34 and later: closed in the child, whatever is open by then.
+  // Looked up, so that a plugin built there still loads on an older one.
+  using CloseFrom = int (*)(posix_spawn_file_actions_t*, int);
+  static const CloseFrom closeFrom =
+      reinterpret_cast<CloseFrom>(dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addclosefrom_np"));
+  if (closeFrom && closeFrom(actions, 3) == 0) return 0;
+  // Otherwise those open now, one by one. One that another thread opens
+  // before the child starts is still inherited.
+  if (DIR* listing = opendir("/proc/self/fd")) {
+    while (const dirent* entry = readdir(listing)) {
+      const int fd = std::atoi(entry->d_name);
+      if (fd > 2) posix_spawn_file_actions_addclose(actions, fd);
+    }
+    closedir(listing);
+  }
+  return 0;
+#endif
+}
+
+} // namespace detail
+} // namespace sonore
+#endif
 
 #if !defined(_WIN32) && !defined(__APPLE__)
 #include <cerrno>
@@ -71,7 +121,7 @@ int runProcess(const std::vector<std::string>& args, Session* session, std::stri
   posix_spawn_file_actions_t actions;
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_adddup2(&actions, pipeFds[1], 1);
-  posix_spawn_file_actions_addclose(&actions, pipeFds[0]);
+  const short descriptors = keepDescriptorsFromChild(&actions);
   // A child starts with the signals this thread has blocked or ignored. With
   // SIGTERM among them, close() left the box on the screen.
   posix_spawnattr_t attributes;
@@ -82,7 +132,7 @@ int runProcess(const std::vector<std::string>& args, Session* session, std::stri
   for (int signal : {SIGTERM, SIGPIPE, SIGINT, SIGHUP, SIGCHLD}) sigaddset(&defaults, signal);
   posix_spawnattr_setsigmask(&attributes, &none);
   posix_spawnattr_setsigdefault(&attributes, &defaults);
-  posix_spawnattr_setflags(&attributes, (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
+  posix_spawnattr_setflags(&attributes, (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | descriptors));
   pid_t pid = -1;
   const int spawned = posix_spawn(&pid, args[0].c_str(), &actions, &attributes, argv.data(), environ);
   posix_spawnattr_destroy(&attributes);
@@ -142,6 +192,10 @@ inline bool runAside(const std::vector<std::string>& args, bool text = true) {
   std::vector<char*> argv;
   for (std::string& a : all) argv.push_back(&a[0]);
   argv.push_back(nullptr);
+  // The program may outlive the host, and would keep its ports and locks.
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  const short descriptors = keepDescriptorsFromChild(&actions);
   posix_spawnattr_t attributes;
   posix_spawnattr_init(&attributes);
   sigset_t none, defaults;
@@ -150,10 +204,11 @@ inline bool runAside(const std::vector<std::string>& args, bool text = true) {
   for (int signal : {SIGTERM, SIGPIPE, SIGINT, SIGHUP, SIGCHLD}) sigaddset(&defaults, signal);
   posix_spawnattr_setsigmask(&attributes, &none);
   posix_spawnattr_setsigdefault(&attributes, &defaults);
-  posix_spawnattr_setflags(&attributes, (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF));
+  posix_spawnattr_setflags(&attributes, (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | descriptors));
   pid_t pid = -1;
-  const int spawned = posix_spawn(&pid, argv[0], nullptr, &attributes, argv.data(), environ);
+  const int spawned = posix_spawn(&pid, argv[0], &actions, &attributes, argv.data(), environ);
   posix_spawnattr_destroy(&attributes);
+  posix_spawn_file_actions_destroy(&actions);
   if (spawned != 0) return false;
   int status = 0;
   while (waitpid(pid, &status, 0) < 0)

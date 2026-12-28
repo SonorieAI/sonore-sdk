@@ -35,9 +35,12 @@
 #include <io.h>
 #else
 #include <csignal>
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 
+#include <sonore/dialog_program.h>
 #include <sonore/file_types.h>
 #include <sonore/ipc.h>
 #include <sonore/net.h>
@@ -255,6 +258,18 @@ int runChild(const std::string& mode, const std::vector<std::string>& args, cons
     }
     return 0;
   }
+#if !defined(_WIN32)
+  if (mode == "descriptors") {
+    // The descriptors it was started with past stdio, to stdout or a file.
+    std::string open;
+    for (int fd = 3; fd < 1024; ++fd)
+      if (::fcntl(fd, F_GETFD) != -1) open += std::to_string(fd) + " ";
+    open = open.empty() ? "none\n" : open + "\n";
+    if (args.empty()) std::fputs(open.c_str(), stdout);
+    else writeWholeFile(args[0], open);
+    return 0;
+  }
+#endif
   if (mode == "sleep") {
     sleepMs(30000);
     return 0;
@@ -1582,6 +1597,38 @@ void testProcesses() {
     ChildProcess p;
     check(!p.start({joinPath(temporaryDirectory(), "no-such-program-here.exe")}), "a program that does not exist does not start");
   }
+#if !defined(_WIN32)
+  {
+    // A descriptor of the host's, opened without close-on-exec as a library
+    // it uses may open one: on Linux the child held it, and the port, device
+    // or lock behind it, for as long as it ran.
+    const int hosts = ::open("/dev/null", O_RDONLY);
+    ChildProcess p;
+    p.start({g_self, "--child", "descriptors"}, ChildProcess::wantStdOut);
+    const std::string open = p.readAllProcessOutput();
+    check(hosts > 2 && open == "none\n", ("a child is given none of the host's descriptors (" + open.substr(0, open.size() - 1) + ")").c_str());
+#if !defined(__APPLE__)
+    // The same for the dialog programs, and for one started aside, which may
+    // outlive the host.
+    namespace programs = sonore::detail::dialogprogram;
+    std::string dialog;
+    programs::runProcess<programs::NoSession>({g_self, "--child", "descriptors"}, nullptr, &dialog);
+    const std::string file = joinPath(temporaryDirectory(), "sonore-descriptors-" + uuidToString(makeUuid()).substr(0, 8));
+    std::string aside;
+    if (programs::runAside({g_self, "--child", "descriptors", file}, false)) {
+      const auto t0 = Clock::now();
+      while ((aside.empty() || aside.back() != '\n') && msSince(t0) < 5000) {
+        sleepMs(10);
+        if (fileExists(file)) aside = readWholeFile(file);
+      }
+    }
+    pathio::remove(file.c_str());
+    std::printf("    a dialog program was given: %s    one started aside: %s", dialog.c_str(), aside.c_str());
+    check(dialog == "none\n" && aside == "none\n", "...nor is a dialog program, nor one started aside");
+#endif
+    ::close(hosts);
+  }
+#endif
 #if defined(_WIN32)
   {
     // Found in review: a batch file is run by cmd.exe, which does not split

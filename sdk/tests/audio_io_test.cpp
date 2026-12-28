@@ -84,6 +84,7 @@
 #include <climits>
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -255,6 +256,11 @@ int fakeLame(const std::vector<std::string>& args) {
   }
   if (mode == "echo" || mode == "empty") return 0;
 #if !defined(_WIN32)
+  if (mode == "descriptors") { // how many it was started with, stdio apart
+    int extra = 0;
+    for (int fd = 3; fd < 1024; ++fd) extra += ::fcntl(fd, F_GETFD) != -1 ? 1 : 0;
+    return extra;
+  }
   if (mode == "large") { // more than the program that ran it may write
     struct rlimit all {};
     getrlimit(RLIMIT_FSIZE, &all);
@@ -885,6 +891,17 @@ void testLame() {
         if (got[i] != tricky[i])
           std::printf("       [%zu] sent <%s> got <%s>\n", i, tricky[i].c_str(), got[i].c_str());
   }
+#if !defined(_WIN32)
+  {
+    // A file the host opened without close-on-exec: it stayed open in the
+    // encoder for as long as that ran.
+    setEnv("SONORE_AUDIO_IO_FAKE_LAME", "descriptors");
+    const int hosts = ::open("/dev/null", O_RDONLY);
+    const sonore::lamedetail::ProcessResult r = sonore::lamedetail::runProcess(g_self, {}, 30.0);
+    ::close(hosts);
+    check(hosts > 2 && r.started && r.exitCode == 0, "the child is given none of the host's descriptors");
+  }
+#endif
   {
     setEnv("SONORE_AUDIO_IO_FAKE_LAME", "copy");
     const std::vector<float> sine = stereoSine(22050);
