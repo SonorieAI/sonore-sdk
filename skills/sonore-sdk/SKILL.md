@@ -52,7 +52,7 @@ method you have not seen in this SDK:
   a complete working plugin of a given kind, and `sonore-sdk:sonore_rules`
   the rules below.
 - **Without it**, read `llms-full.txt` at the SDK root for the classes and
-  structs: every one in every header (299 headers, 852
+  structs: every one in every header (300 headers, 853
   types), so a class that is not in it does not exist. Functions, methods and
   aliases of anything but a listed class are not listed there; search the
   headers for those before deciding one is missing.
@@ -127,7 +127,7 @@ static const sonore::PluginDescriptor kDesc = {
 
 - **Pick the process signature you need; the wrapper detects it at compile time.** `process(AudioBlock<float>&, const float* p)` is the plain one. A third `sonore::MidiBuffer&` adds a MIDI input; a second `AudioBlock<float>&` before `p` adds a sidechain input. Only one form is called, so for both at once, or for aux outputs, MIDI output or per-note expression, take `process(sonore::ProcessContext&, const float* p)` instead, and set `auxOutputs`, `producesMidi` or `supportsMpe` in the descriptor for the outputs and the expression. An effect using that form gets MIDI in only with `producesMidi`, or with the MidiBuffer form declared beside it (never called); the sidechain is asked for the same way, with the two-block form. 64-bit with any of these is `process(sonore::ProcessContextT<double>&, const float* p)`.
 - **An instrument is an instrument because the descriptor says so.** `isInstrument` in `kDesc` drops the audio input bus and files the plugin with the instruments; a process signature that takes MIDI does not. An Audio Unit is filed by its CMake call as well: `AU_TYPE aumu` for an instrument, `aumf` for an effect that takes MIDI, `aufx` (the default) for any other effect.
-- **Declare latency or the host cannot align you.** Anything that delays its signal (look-ahead limiter, convolver, oversampler) must define `int latencySamples() const`. A plugin that delays and reports zero silently smears every parallel path it sits in. It is detected the same way as the process signature. When it (or `tailSamples()`) follows a parameter, work it out in `prepare()` from `spec.params` (check it for null) as well as in `process()`: hosts ask before the first block.
+- **Declare latency or the host cannot align you.** Anything that delays its signal (look-ahead limiter, convolver, oversampler) must define `int latencySamples() const`. A plugin that delays and reports zero silently smears every parallel path it sits in. It is detected the same way as the process signature.
 - **prepare() is where you learn the sample rate, and the only place to allocate.** `process()` runs on the audio thread: no allocation, no locks, no file or network access, no `new`, no `std::string`. Size every buffer in `prepare()`. The rate is not fixed: a plugin that assumes 44100 or 48000 is a plugin that breaks at 96k.
 - **Rebuild filter coefficients only when a control moved.** Recomputing a biquad or a ladder every block costs more than the filter does. Keep the last value and compare, as the examples do.
 - **Big objects are members, never locals.** `FdnReverb<>` is about 1.1 MB, `StereoDelay<>` about 1.5 MB, `Convolver<256,32>` about 140 KB. Emscripten's default stack is 64 KB, so one of these as a local variable crashes the browser build while the native one looks fine.

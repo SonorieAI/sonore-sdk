@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 299 headers, 852 public types.
+not have. 300 headers, 853 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -601,6 +601,14 @@ A document that lives in a file: open, save, save as, and the questions
 `sdk/include/sonore/file_document.h`
 
 FileBasedDocument
+
+### file_lock.h
+
+one process at a time at a file that several of them write
+
+`sdk/include/sonore/file_lock.h`
+
+(no public types)
 
 ### file_types.h
 
@@ -2120,7 +2128,7 @@ the standalone application
 
 `sdk/include/sonore/standalone.h`
 
-StandaloneScratch, FileSource, TestSource, App, Options, DeviceHub, AppWindowX11
+StandaloneScratch, FileSource, TestSource, App, FileDelays, Options, DeviceHub, AppWindowX11
 
 ### standalone_android.h
 

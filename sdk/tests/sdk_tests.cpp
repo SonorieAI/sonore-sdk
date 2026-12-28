@@ -7766,7 +7766,8 @@ static void testAudioFiles() {
     // The Info frame counts three frames of the fifteen there are: ffmpeg
     // writes one like that when it encodes with Media Foundation.
     Bytes few = one;
-    const size_t info = (size_t) (std::search(few.begin(), few.end(), "Info", "Info" + 4) - few.begin());
+    const std::string mark = "Info";
+    const size_t info = (size_t) (std::search(few.begin(), few.end(), mark.begin(), mark.end()) - few.begin());
     if (info + 12 < few.size()) few[info + 11] = 3;
     sonore::WavData all;
     check(sonore::readMp3(few.data(), few.size(), &all) && all.numFrames() >= tonalMp3.numFrames() &&

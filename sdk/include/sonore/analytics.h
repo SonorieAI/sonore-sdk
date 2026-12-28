@@ -840,17 +840,15 @@ private:
   /** Deletes it, waiting as openSettled() does for one that is held. False
    *  when it is still there, or another copy of the plugin was first. */
   static bool removeSettled(const std::string& path) {
-    for (int tries = 0;; ++tries) {
+#if defined(_WIN32)
+    for (int tries = 0; tries < 50; ++tries) {
       errno = 0;
       if (pathio::remove(path.c_str()) == 0) return true;
-#if defined(_WIN32)
-      if (errno == EACCES && tries < 50) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        continue;
-      }
-#endif
-      return false;
+      if (errno != EACCES) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+#endif
+    return pathio::remove(path.c_str()) == 0;
   }
 
   const Settings settings_;

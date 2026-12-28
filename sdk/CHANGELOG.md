@@ -34,6 +34,9 @@ later major will remove. Each release has a section here, newest first, and
 - **Sound, only past what audio reaches:** one finite sample no audio has, such as 1e38 from a neighbour's bug, is forgotten: `flushDenormal` (and `flushDenormalT`, and a biquad's own state) clears anything past 1e18, 360 dB over full scale, as it already cleared NaN and infinity. It kept anything a float holds, so the reverbs' tails played at full scale for up to half a minute, a compressor's envelope held it shut for nine seconds, and a DC blocker, the circuits, the vocoder and the modal resonator were still far too loud a second later. The optical compressor's panel has a brightest level, 40 dB over full scale, so one such sample no longer charges its memory to 25 dB of reduction for seconds. No audio is near either limit.
 - **Sound:** a `LinkwitzRiley` crossover moved while audio runs glides to its new frequency, over about 5 ms in the warped frequency its sections are made of, instead of jumping there. A jump released what the sections had built near Nyquist through the new corner: 16 kHz to 40 Hz in one call put out 5 times the input on the high band at 48 kHz and 26 times at 22.05 kHz, and the splitter example's High output reached 110 under the host-call fuzzer. Set before audio runs, after `reset()` or `setSampleRate()`, it still lands at once. `MultibandSplitter` (and so `MultibandDynamics` and `DeEsser`) moves its allpasses with the glide, so the bands still sum flat while it moves. New: `LinkwitzRiley::crossover()`, the frequency it is designed at now.
 - **Sound:** `WaveShaper`'s auto gain no longer jumps as the drive passes 1 (2.4 dB with a tanh). With auto gain on and a drive above 1 the output is quieter by what the curve takes off a full-scale sample, 2.4 dB for tanh.
+- **Sound:** `FdnReverb`'s tail no longer grows while its size is automated: the fade between two sizes is inside the feedback loop, and its gains now sum to one. The wet level can dip by up to 3 dB in the middle of a large size jump.
+- **Sound:** `StereoDelay`'s repeats no longer grow while the time or the tempo is moving: the crossfade between two times is inside the feedback loop, and its gains now sum to one instead of being equal-power. The wet level can dip by up to 3 dB in the middle of a large time jump.
+- **Sound:** `TapeSaturator` no longer thumps when its EQ standard, or an IEC machine's speed across 11 ips, brings the 3180 us low cut in or takes it out while audio plays: the machine mutes for about 30 ms and comes back on the new curve.
 - **Sound:** `KarplusStrong`: a held note from about C6 up (lower with more damping) no longer leaves a constant DC offset of -30 to -20 dBFS standing for minutes after the string has died, and `isActive()` turns false. High notes at the string's longest decay are 0.1 to 1 dB quieter and die slightly sooner.
 - **Sound:** `FrequencyShifter`, `Chorus`, `Flanger`, `Phaser`, `StereoDelay` and `PlateReverb` keep very slow modulation rates: at 0.01 to 0.05 Hz they ran up to 8 % fast or slow, depending on the sample rate.
 - **Sound:** A stereo LV2 plugin on a mono track hears the track in both of its inputs. The right one was silent, so a plugin that sums its inputs was up to 6 dB too quiet there.
@@ -289,6 +292,8 @@ Numerics
 - FontMatcher prefers a family's normal-width face. A condensed or expanded face of the same weight could be chosen just because it was listed first, and SVG text in that family came out narrow. A face registered under a name of your own keeps its weight whatever its width.
 - In an SVG, letter-spacing and word-spacing in ems, currentColor on a gradient stop, and 'inherit' no longer depend on the order properties are written in. A gradient's stops take currentColor from the gradient, and an em in a stroke width or a shape's size is the element's own font size instead of always 16 px. What is in a `<clipPath>` or a `<mask>` takes its font size, and a mask's content its currentColor, from where that element stands.
 - A point closed onto itself, SVG's 'M12 12z' or moveTo() then close(), draws a dot with a round or square cap. It drew nothing. `Path::flatten()` can return a closed contour of a single point.
+- A `<mask>` or `<clipPath>` in an SVG inherits every property from where it stands, as browsers have it: a mask ignored a fill, stroke, stroke-width or fill-rule set on the root or a group, and a clip path took clip-rule and visibility from the element it clips.
+- An SVG with a very long stroke-dasharray over many shapes stops at the style limit and says so in error(): a 1 MB file could take 11 GB of memory.
 
 ### New
 
@@ -526,6 +531,7 @@ Numerics
 - `SONORE_STANDALONE_NO_MAIN` lets a test include a standalone build without its entry point.
 - Gain reduction reaches the interface. A DSP that declares `float gainReduction() const` (forwarding a dynamics class's own is one line) is read by every wrapper: the web editor gets `sonore.gr` and `sonore.onGR(cb)` in CLAP, VST3, AU, the standalone and LV2; the browser build exports `sonore_gain_reduction()` and `sonore_gain_reduction_at(h)`; and an LV2 plugin gets an output control port `meterGr`, placed after every other port so no existing index moves, and declared only by a DSP that reports one. Nothing measured from the output can stand in for it: it cannot tell compression from a gain knob. A DSP without the hook reads 0.
 - Each entry of `sonore.params` carries `options`, `curve` and `group`, as the studio's bridge does: `options` lists a stepped control's positions by name (its value, as text, where a step has none) and is null for a continuous control; `curve` is `'log'` for a skewed control and `'linear'` otherwise; `group` is the parameter's group or null. A page approved in the studio and drawing its stepped controls from `options` threw on `undefined` here.
+- `prepare()` is handed the parameter values the plugin has by then, in `ProcessSpec::params`, in every format, the standalone and the browser build. A latency or a tail that follows a control can be worked out there, so a CLAP, VST3 or Audio Unit session with another look-ahead no longer opens with the latency of the defaults. (An LV2 or AAX plugin may still be prepared with its defaults: those hosts hand over the session's values later.)
 
 ### Faster
 
@@ -1116,6 +1122,39 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - A text field may be deleted from its onTextChange while an input method is composing in it. Clicking away, a key, undo or the next composed character used the field after it was gone.
 - A list, file list or file tree may be deleted by the handler, or the preview, that it tells of a new folder or selection.
 - On Windows a knob or button that a screen reader moves to keeps the keyboard in a host's window. Its second key press went to the host.
+- Switching `StereoDelay`'s ping-pong while audio plays no longer clicks: the routing glides over 20 ms.
+- `PitchCorrector` no longer clicks when the voice drops to a lower note.
+- `TransientShaper`'s attack and sustain, `Baxandall`'s pots and `FormantFilter`'s vowel glide when turned while audio plays, instead of ticking at every block.
+- `TubeScreamer`'s tone glides like its level, so turning it on a sustained low note no longer clicks.
+- The standalone's `--render` and `--capture` no longer leave a plugin's latency at the start of the file, or cut its tail off, when the plugin works them out only as it runs.
+- Host: a parameter set just before a state is loaded no longer lands on top of it when the plugin takes longer than a block to load, in CLAP and VST3.
+- LV2: the song position and the start of the bar are right after a change of time signature, in hosts that send the beat itself.
+- LV2 on Windows built with `SONORE_GUI=OFF` no longer announces an editor that could never open; the host shows its own controls.
+- Host: a plugin named without a folder, such as `MyDelay.clap`, is found in the current folder on Linux and macOS, as it already was on Windows.
+- A session saved on a factory preset reopens on that preset after an update has added others in front of it or changed their order. Next, Previous and the VST3 program follow it.
+- The standalone no longer writes its defaults over a session it cannot read. One saved by a newer version is kept as `session.dat.newer` and taken back when that version is opened again; a damaged one is kept as `session.dat.damaged`.
+- Two hosts that scan with the same plugin cache at the same time no longer lose each other's entries, blacklisted plugins above all. PluginCache now takes a lock, in an empty file named after the cache with `.lock` added; it waits at most two seconds for it, and a host that crashed holds nobody up.
+- On Windows, AAC files at 24 kHz and below (M4A and raw ADTS) open. They were all refused as streams that change their format partway.
+- An MP3 joined from several files is read to its end, each part trimmed by its own encoder delay, and one whose Info frame counts too few frames is no longer cut there. Before, only the first part was returned, as a success.
+- On Windows, an MP3 track in an MP4 starts where it should and has its right length. Up to 12 ms was lost from its beginning, or at low rates the encoder's silence was left in.
+- On Windows, a fragmented MP4 no longer starts with the encoder's run-up of silence, and one of which only a part is in fragments is no longer cut to the other part.
+- On Windows, surround ALAC files have their channels in the right places. The centre came out of the left channel, and the others were moved as well.
+- An Ogg Vorbis file of several streams one after the other, as recordings of radio stations are, is read to its end and not only to the end of the first. One whose rate or channel count changes between them is now refused; before, its first stream was returned as if it were all.
+- Analytics events that wait for the next session are no longer lost when the file is open elsewhere at the start or the stop, or when two instances of a plugin use the same file: each adds to what is there. Where that is more than the queue holds, the oldest are dropped and counted.
+- Analytics events are no longer sent twice when the file they were kept in cannot be deleted at the start.
+- A window that closes itself in `activeWindowStatusChanged()`, as a palette or popup does when the user turns to another window, is no longer used after it was deleted.
+- A `TableListBox` deleted by its `onSelectionChange` is not touched by the second press of a double click, nor a `ScrollBar` deleted by its `onScroll` when the wheel moved it.
+- Dropping several folders on a `FileSearchPathListComponent` adds them all and calls `onChange` once. It used to call it after each, and a page that rebuilt itself there crashed or lost the other folders. The list may also be deleted by its selection callback or by `onChange`.
+- The path a `FilenameComponent` gives to `onFileChanged` stays valid while the handler runs, even if it deletes the component or clears the field first. The chosen file was read from freed memory, or lost. An `onBrowse` whose answer deletes the component may also finish.
+- Answering `onBrowseForDirectory` after the `FileSearchPathListComponent` has gone does nothing instead of crashing, and an answer to Change... replaces the folder that was asked about even if the list changed in the meantime. A handler that answers at once may finish even if the answer rebuilds the page.
+- A `FileChooserDialogBox` may be deleted by its preview while it opens or changes folder, and by a field that loses the keyboard as it closes. `show()` then returns false, and no answer is given to a page that has gone.
+- `PluginListComponent` gives `onPluginChosen` a description of its own, so a handler may take the plugin off the list or rescan it and still use what it was given.
+- `TreeView::onNeedChildren` may replace the tree, refill it or delete the view. The view went on with the node it had asked about, which was gone.
+- A drop target that deletes what is being dragged, or cancels the drag, can still read the `DragSource` it was given. A drag cancelled from `itemDragExit` no longer tells that target twice or enters the next one.
+- A TextArea with no font can be edited, as a TextEditor can: Delete wrote past the end of the text's memory, and Backspace and the arrow keys jumped to the start of the line.
+- A slider bound to an AudioProcessorValueTreeState parameter with an interval shows the value the parameter took: dragged or typed to 5.3 on whole semitones it reads 5, where it stayed at 5.3. An arrow key or a wheel notch reaches the next position, where a small one moved nothing. The same goes for a GenericEditor over editorHostFor(); an EditorHost of your own can offer it with the new `readsBack` and `nextValue`.
+- A ValueBox tells its owner of a typed value once when the handler moves the keyboard focus, to an alert or to the next control. One Return called onTextEntered twice, which could set the value in two undo steps.
+- On Windows `isActiveWindow()` is already false inside `activeWindowStatusChanged()` when another window takes over, as on macOS and Linux. A popup written to close itself there never closed.
 
 #### Found by the first CI runs on Linux and macOS
 

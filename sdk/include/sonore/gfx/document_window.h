@@ -805,6 +805,7 @@ public:
     if (hwnd_) {
       HWND gone = hwnd_;
       hwnd_ = nullptr;
+      active_ = false;
       // Cleared first, so the WM_DESTROY family reaches DefWindowProc and not
       // an object that is going.
       SetWindowLongPtrW(gone, GWLP_USERDATA, 0);
@@ -977,7 +978,10 @@ public:
     if (activate) SetForegroundWindow(hwnd_);
   }
 
-  bool isActive() const { return hwnd_ && GetActiveWindow() == hwnd_; }
+  /** As WM_ACTIVATE last said. GetActiveWindow() still names this window
+   *  while it is being told that it no longer is the one, so a popup that
+   *  asks as it is told never closed. */
+  bool isActive() const { return hwnd_ && active_; }
 
   void limitsChanged() {
     // Applied by the next WM_GETMINMAXINFO; a size already outside them is
@@ -1156,8 +1160,10 @@ private:
       case WM_ACTIVATE: {
         HWND hwnd = hwnd_;
         TopLevelWindow* owner = owner_;
+        const bool active = LOWORD(wp) != WA_INACTIVE;
+        active_ = active;
         *result = DefWindowProcW(hwnd, message, wp, lp);
-        owner->frameActiveChanged(LOWORD(wp) != WA_INACTIVE);
+        owner->frameActiveChanged(active);
         return true;
       }
 
@@ -1215,6 +1221,7 @@ private:
   HWND hwnd_ = nullptr;
   DWORD lastTopMostError_ = 0;
   bool topMost_ = false;
+  bool active_ = false;
   DWORD style_ = 0, exStyle_ = 0;
   int flags_ = 0;
   bool pendingMaximise_ = false, pendingMinimise_ = false;

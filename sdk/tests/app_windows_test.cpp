@@ -1783,7 +1783,8 @@ static void testClosesWhenLeft() {
     int& turns;
     Palette(std::unique_ptr<Palette>& m, int& t) : TopLevelWindow("Palette"), mine(m), turns(t) {}
     void activeWindowStatusChanged() override {
-      if (++turns == 2) mine.reset(); // made the active one, and then not
+      ++turns;
+      if (!isActiveWindow()) mine.reset();
     }
   };
   int turns = 0;
