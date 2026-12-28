@@ -122,6 +122,12 @@ public:
 #endif
   }
 
+  /** The editor the menu belongs to, by its window's handle(), or null. iOS
+   *  opens the menu in that editor's window and, without it, in the newest
+   *  editor's; elsewhere a menu is a window of the desktop's. A NativeEditor
+   *  says so for its popup(). */
+  void setOwner(void* handle) { owner_ = handle; }
+
   /**
    * Show `menu` with its top-left corner placed against the anchor.
    *
@@ -165,6 +171,9 @@ public:
 #if !defined(__APPLE__)
     const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, across, down,
                                           /*grabMouse=*/true, s);
+#elif defined(SONORE_IOS)
+    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, across, down,
+                                          /*grabMouse=*/true, /*scale=*/0.0f, owner_);
 #else
     const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, across, down);
 #endif
@@ -271,6 +280,7 @@ private:
   PopupMenu menu_;
   std::unique_ptr<PopupContent> content_;
   std::function<void(int)> onChosen_;
+  void* owner_ = nullptr;
   bool open_ = false;
   bool done_ = false;
 };
@@ -295,6 +305,9 @@ public:
   /** Closes the window if it is showing. */
   ~TooltipWindow() { close(); }
 
+  /** The editor it belongs to, as PopupWindow::setOwner. */
+  void setOwner(void* handle) { owner_ = handle; }
+
   /**
    * Show `content` in a frameless window at (screenX, screenY) on the desktop,
    * `width` by `height` logical units at `scale`, that takes no mouse and no
@@ -311,6 +324,10 @@ public:
     if (width <= 0 || height <= 0) return false;
 #if !defined(__APPLE__)
     if (!window_.openPopup(content, screenX, screenY, width, height, /*grabMouse=*/false, scale))
+      return false;
+#elif defined(SONORE_IOS)
+    (void) scale;
+    if (!window_.openPopup(content, screenX, screenY, width, height, /*grabMouse=*/false, /*scale=*/0.0f, owner_))
       return false;
 #else
     (void) scale;
@@ -349,6 +366,7 @@ private:
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
   PlatformWindow window_;
 #endif
+  void* owner_ = nullptr;
   bool open_ = false;
 };
 
@@ -589,6 +607,8 @@ public:
       custom_.reset();
       return false;
     }
+    popup_.setOwner(window_.handle());
+    tooltipWindow_.setOwner(window_.handle());
     if (MouseRouter* router = window_.router()) {
       router->onUnhandledKey = commandsRouterHook_;
       router->onKeyFirst = [this](const KeyPress& key) { return popup_.keyPressed(key); };
@@ -630,6 +650,8 @@ public:
     // desktop unable to click on anything.
     popup_.close();
     tooltipWindow_.close();
+    popup_.setOwner(nullptr);
+    tooltipWindow_.setOwner(nullptr);
     tooltips_.clear();
     // Then the window: its procedure paints the content, and freeing the
     // content while a WM_PAINT can still arrive is the same bug in the other

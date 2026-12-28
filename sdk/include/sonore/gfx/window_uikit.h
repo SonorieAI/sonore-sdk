@@ -47,6 +47,7 @@
 #include <objc/runtime.h>
 #include <CoreFoundation/CoreFoundation.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -191,6 +192,7 @@ public:
     const bool popup = isPopup_;
     const bool grab = grabsMouse_;
     const float popupScale = popupScale_;
+    id const owner = ownerView_;
     close();
     isPopup_ = popup;
     grabsMouse_ = grab;
@@ -216,9 +218,9 @@ public:
     if (layer) uikit::send<void>(layer, "setContentsGravity:", stringConstant("kCAGravityTopLeft", "topLeft"));
 
     if (isPopup_) {
-      // Over everything in the main editor's window, inside a shield the
-      // window's size that dismisses on a touch elsewhere.
-      id host = hostWindowView();
+      // Over everything in its editor's window, inside a shield the window's
+      // size that dismisses on a touch elsewhere.
+      id host = hostWindowView(owner);
       if (!host) {
         close();
         return false;
@@ -237,7 +239,7 @@ public:
         return false;
       }
       uikit::send<void>(parentView, "addSubview:", view_);
-      mainWindow() = this;
+      openEditors().push_back(this);
       installClipboard();
     }
     startClock();
@@ -246,11 +248,15 @@ public:
     return true;
   }
 
+  /** `owner` is the view of the editor it belongs to (that one's handle()), and
+   *  it opens over the window that is in: one process may have several editors
+   *  open, each in a window of its own. Null is the editor opened last. */
   bool openPopup(Component& content, int screenX, int screenY, int width, int height, bool grabMouse = true,
-                 float scale = 0.0f) {
+                 float scale = 0.0f, void* owner = nullptr) {
     isPopup_ = true;
     grabsMouse_ = grabMouse;
     popupScale_ = scale;
+    ownerView_ = (id) owner;
     const bool ok = open(nullptr, content, width, height, screenX, screenY);
     if (!ok) isPopup_ = false;
     return ok;
@@ -271,7 +277,8 @@ public:
       uikit::send<void>(shield_, "release");
       shield_ = nil;
     }
-    if (mainWindow() == this) mainWindow() = nullptr;
+    std::vector<NativeWindowUIKit*>& editors = openEditors();
+    editors.erase(std::remove(editors.begin(), editors.end(), this), editors.end());
     open_ = false;
     // Whoever is delivering something holds a share of it until they are back.
     session_.reset();
@@ -282,6 +289,7 @@ public:
     isPopup_ = false;
     grabsMouse_ = false;
     popupScale_ = 0.0f;
+    ownerView_ = nil;
     for (void*& t : slotTouches_) t = nullptr;
     primaryTouch_ = nullptr;
   }
@@ -379,10 +387,11 @@ private:
   friend void uikitdetail::shieldTouched(id, SEL, id, id);
   friend void uikitdetail::displayTick(id, SEL, id);
 
-  /** The main editor's window, which a popup opens over. */
-  static NativeWindowUIKit*& mainWindow() {
-    static NativeWindowUIKit* window = nullptr;
-    return window;
+  /** Every editor that is open, the newest last. iOS runs all the instances
+   *  one host has of a plugin in one process. */
+  static std::vector<NativeWindowUIKit*>& openEditors() {
+    static std::vector<NativeWindowUIKit*> editors;
+    return editors;
   }
 
   static id stringConstant(const char* symbol, const char* fallback) {
@@ -424,12 +433,14 @@ private:
     return shield; // +1
   }
 
-  /** The window the main editor is in, or its view when it is not in one. */
-  static id hostWindowView() {
-    NativeWindowUIKit* main = mainWindow();
-    if (!main || !main->view_) return nil;
-    id window = uikit::send<id>(main->view_, "window");
-    return window ? window : main->view_;
+  /** The window an editor's view is in, or the view when it is not in one.
+   *  Without an editor named, the newest open one's: it was the newest one's
+   *  for every editor, and none's once that one had closed. */
+  static id hostWindowView(id view) {
+    if (!view && !openEditors().empty()) view = openEditors().back()->view_;
+    if (!view) return nil;
+    id window = uikit::send<id>(view, "window");
+    return window ? window : view;
   }
 
   void startClock() {
@@ -577,6 +588,7 @@ private:
   bool isPopup_ = false;
   bool grabsMouse_ = false;
   float popupScale_ = 0.0f;
+  id ownerView_ = nil; // the editor a popup is for
   void* slotTouches_[10] = {};
   void* primaryTouch_ = nullptr;
   Point lastPointer_;
