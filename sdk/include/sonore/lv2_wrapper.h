@@ -16,10 +16,12 @@
 // code the first time anyone adds a parameter: generating both from one table
 // is the whole reason the descriptor exists.
 //
-// Port layout (index order is the contract, and the TTL states it):
-//   effect:      [0..P-1] control in | [P] audio in L | [P+1] in R
-//                | [P+2] out L | [P+3] out R
-//   instrument:  [0..P-1] control in | [P] atom MIDI in | [P+1] out L | [P+2] out R
+// Port layout (index order is the contract, and the TTL states it). Those in
+// brackets are only there for a plugin that has them; lv2_ports.h has the
+// functions that count them:
+//   control in 0..P-1, [enabled: effects], [latency], freewheel, [MIDI in],
+//   [audio in: effects], [sidechain in], audio out, [aux outs], [MIDI out],
+//   meter peak, meter RMS, UI control, UI notify, [time], [gain reduction]
 //
 // LV2's control ports are one float* each, connected by the host and read per
 // run(): parameters land at block granularity, which the toolkit's smoothers
@@ -1845,7 +1847,9 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     // carry our exponent, so a host draws its own idea of logarithmic rather
     // than the exact curve. That is still enormously better than linear for a
     // frequency, and the plugin's own interface has the real curve anyway.
-    if (p.skew != 1.0f && p.skew > 0.0f && p.skew < 1.0f)
+    // From above zero only: port-props has both ends of one sign, and a host
+    // takes the logarithm of the lower.
+    if (p.skew > 0.0f && p.skew < 1.0f && p.minValue > 0.0f)
       std::fprintf(out, "        lv2:portProperty pprops:logarithmic ;\n");
     if (p.stepCount > 0) {
       // integer only when every step IS a whole number: the property is a

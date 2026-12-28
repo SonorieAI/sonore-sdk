@@ -70,18 +70,6 @@ inline int latencyPorts() { return clapwrap::HasLatency<SonoreDsp>::value ? 1 : 
 //                  carries MIDI learn and "remove automation". LV2 keeps the
 //                  UI at arm's length from the host on purpose, and the price
 //                  is that a right-click has nowhere to go.
-//   State bag      NOT SENT YET, which is different from "cannot be". An LV2
-//                  UI is a separate module and reaches the plugin only
-//                  through ports -- but an ATOM port carries structured data,
-//                  and telling a UI which file is loaded is the canonical
-//                  example of what that mechanism exists for. Doing it
-//                  properly needs a notification port in one direction AND a
-//                  request port in the other, because a UI opened after the
-//                  plugin has to be able to ask; half of that protocol is
-//                  worse than none of it. Until it exists window.sonore.state
-//                  stays empty here, and a page that needs a value on every
-//                  format should put it in a PARAMETER, which crosses
-//                  everywhere including this one.
 //
 // So both stay at their defaults: empty strings and false flags. A DSP that
 // treats "no name" as a real answer -- which is what the documentation on
