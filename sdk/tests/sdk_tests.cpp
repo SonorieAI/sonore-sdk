@@ -11154,6 +11154,29 @@ static void testInterpolation() {
     const int usedInf = interp.process(std::numeric_limits<double>::infinity(), in.data(), out.data(), 32);
     check(usedInf == 32 && out[31] == 0.5f, "an infinite ratio is read as unity, inside the block it was given");
   }
+
+  // Never more input than the ceil(numOut * ratio) + 1 a caller is told to
+  // have. The step to a block's first output was taken by the call before, at
+  // ITS ratio: after a block at 4x, one at 1x read past the end of its input.
+  {
+    std::vector<float> in(1024, 0.25f), out(64);
+    Random random(7);
+    LinearInterpolator replacing, adding;
+    int over = 0, mostOver = 0;
+    for (int b = 0; b < 4000; ++b) {
+      const double ratio = std::pow(2.0, 4.0 * (double) random.nextFloat() - 2.0);
+      const int n = 1 + (int) (63.0f * random.nextFloat());
+      const int told = (int) std::ceil(n * ratio) + 1;
+      const int used = std::max(replacing.process(ratio, in.data(), out.data(), n),
+                                adding.processAdding(ratio, in.data(), out.data(), n, 0.5f));
+      if (used > told) ++over;
+      mostOver = std::max(mostOver, used - told);
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "a ratio that changes from block to block reads no more input than documented "
+                  "(%d of 4000 blocks did, by up to %d)", over, mostOver > 0 ? mostOver : 0);
+    check(over == 0, line);
+  }
 }
 
 static void testAudioInputRing() {
