@@ -497,7 +497,7 @@ private:
           const bool layer = local.opacity < 1.0f;
           Rect size;
           const Context outside = outsideRoot(root, top, size);
-          const bool bracket = beginGroup(root, outside, local, layer, 0, false, size);
+          const bool bracket = beginGroup(root, outside, local, layer, 0, false, &size);
           renderChildren(root, top, 0, false);
           if (bracket) endGroup(layer);
         }
@@ -1665,7 +1665,9 @@ private:
     /** What the root's own clip-path and mask are measured in: the space its
      *  width and height are in, outside its viewBox -- where everything else
      *  here is in the viewBox's units. A root that gives no size is taken to
-     *  be as large as its viewBox. `size` is that viewport's. */
+     *  be as large as its viewBox. `size` is that viewport's, and the box an
+     *  objectBoundingBox on the root means: a browser takes the root's own,
+     *  as CSS lays it out, not the artwork's. */
     Context outsideRoot(int root, const Context& top, Rect& size) const {
       Context outside = top;
       if (!rootSize(root, size)) size = top.viewport;
@@ -1785,10 +1787,10 @@ private:
     }
 
     /** What an element's own clip-path, mask and opacity put round what it
-     *  draws; false, and nothing to end, when it has none. `size` is a
-     *  viewport's size where the element does not give it itself. */
+     *  draws; false, and nothing to end, when it has none. `box` is what
+     *  objectBoundingBox means where it is not to be measured. */
     bool beginGroup(int node, const Context& ctx, const Local& local, bool layer, int depth, bool inMask,
-                    const Rect& size = Rect(0.0f, 0.0f, -1.0f, -1.0f)) {
+                    const Rect* box = nullptr) {
       // A clip-path naming nothing that exists clips nothing -- what browsers
       // do, though the letter of SVG 1.1 says the element is not drawn.
       const int clip = local.clipPath >= 0 && nodes_[(size_t) local.clipPath].name == "clipPath"
@@ -1796,8 +1798,8 @@ private:
       const int mask = local.mask >= 0 && nodes_[(size_t) local.mask].name == "mask" ? local.mask : -1;
       if (!layer && clip < 0 && mask < 0) return false;
       push(Op::Save);
-      if (clip >= 0) emitClip(clip, node, ctx, depth, inMask, size);
-      if (mask >= 0) emitMask(mask, node, ctx, depth, inMask, size);
+      if (clip >= 0) emitClip(clip, node, ctx, depth, inMask, box);
+      if (mask >= 0) emitMask(mask, node, ctx, depth, inMask, box);
       if (layer) {
         Op op;
         op.kind = Op::BeginLayer;
@@ -1874,9 +1876,15 @@ private:
         const Rect size = useSize(node, ctx);
         Context styled = ctx;
         const Local local = applyElement(target, styled);
-        if (local.display && local.opacity > 0.0f) {
+        Rect area;
+        Context content;
+        if (local.display && local.opacity > 0.0f && enterViewport(target, styled, size, area, content)) {
           const bool layer = local.opacity < 1.0f;
-          const bool bracket = beginGroup(target, styled, local, layer, depth + 1, inMask, size);
+          // Its own clip-path and mask are in the units its content is drawn
+          // in, inside its viewBox, as Chrome has them.
+          Rect box;
+          if (local.clipPath >= 0 || local.mask >= 0) box = contentBounds(target, content, depth + 1);
+          const bool bracket = beginGroup(target, content, local, layer, depth + 1, inMask, &box);
           renderViewport(target, styled, depth + 1, inMask, size);
           if (bracket) endGroup(layer);
         }
@@ -1914,9 +1922,8 @@ private:
     /** Where a viewport is, in the user space it stands in, and what its
      *  children inherit; false for one with no area, which draws nothing. */
     bool enterViewport(int node, const Context& outer, const Rect& size, Rect& area, Context& content) const {
-      // The x/y of a nested <svg> place it; a symbol's are its <use>'s, and
-      // the root's say nothing.
-      const bool nested = nodes_[(size_t) node].name == "svg" && nodes_[(size_t) node].parent >= 0;
+      // The x/y of a nested <svg> place it; a symbol's are its <use>'s.
+      const bool nested = nodes_[(size_t) node].name == "svg";
       const float x = nested ? lengthAttr(node, "x", Axis::X, outer.viewport) : 0.0f;
       const float y = nested ? lengthAttr(node, "y", Axis::Y, outer.viewport) : 0.0f;
       float w = size.w >= 0.0f ? size.w : lengthAttr(node, "width", Axis::X, outer.viewport, -1.0f);
@@ -2281,18 +2288,28 @@ private:
         x1 = (std::max)(x1, b.right());
         y1 = (std::max)(y1, b.bottom());
       }
+      Rect box() const { return x1 < x0 ? Rect() : Rect(x0, y0, x1 - x0, y1 - y0); }
     };
 
     /** The bounds of what an element draws, in its own user space -- what
      *  objectBoundingBox means for a group. `ctx` has the element's own
-     *  properties applied; `size` is as for renderViewport. */
-    Rect elementBounds(int node, const Context& ctx, int depth, const Rect& size) {
+     *  properties applied. */
+    Rect elementBounds(int node, const Context& ctx, int depth) {
       Context own = ctx;
       own.transform = Transform();
       Extent e;
-      boundsInto(node, own, depth, size, e);
-      if (e.x1 < e.x0) return Rect();
-      return Rect(e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0);
+      boundsInto(node, own, depth, Rect(0.0f, 0.0f, -1.0f, -1.0f), e);
+      return e.box();
+    }
+
+    /** The bounds of what a viewport's children draw, in their own space:
+     *  `content` is the context enterViewport gave for them. */
+    Rect contentBounds(int node, const Context& content, int depth) {
+      Context own = content;
+      own.transform = Transform();
+      Extent e;
+      for (int child : nodes_[(size_t) node].children) boundsOfChild(child, own, depth + 1, e);
+      return e.box();
     }
 
     /** What render() would draw of an element -- the same children, reached
@@ -2306,6 +2323,8 @@ private:
       boundsInto(node, ctx, depth, Rect(0.0f, 0.0f, -1.0f, -1.0f), e);
     }
 
+    /** `ctx` has the element's own properties applied; `size` is as for
+     *  renderViewport. */
     void boundsInto(int node, const Context& ctx, int depth, const Rect& size, Extent& e) {
       if (depth > kMaxDepth || exhausted_) return;
       const Node& n = nodes_[(size_t) node];
@@ -2351,16 +2370,17 @@ private:
       }
     }
 
-    void emitClip(int clip, int element, const Context& ctx, int depth, bool inMask, const Rect& size) {
+    void emitClip(int clip, int element, const Context& ctx, int depth, bool inMask, const Rect* box) {
       if (expanding(clip)) return;
       // The clip's coordinates: the element's user space, or its bounding
       // box when clipPathUnits says so -- and the clipPath's own transform.
       Transform base = ctx.transform;
       if (attribute(clip, "clipPathUnits") == "objectBoundingBox") {
         const std::string& elementName = nodes_[(size_t) element].name;
-        const Rect b = isShape(elementName) ? shapeBounds(element, ctx)
+        const Rect b = box                      ? *box
+                       : isShape(elementName)  ? shapeBounds(element, ctx)
                        : elementName == "text" ? textBounds(element, ctx)
-                                               : elementBounds(element, ctx, depth, size);
+                                               : elementBounds(element, ctx, depth);
         if (!(b.w > 0.0f) || !(b.h > 0.0f)) {
           pushClipPath(Path(), FillRule::NonZero); // nothing to measure: nothing shows
           return;
@@ -2450,16 +2470,16 @@ private:
       return geometryBounds(p);
     }
 
-    void emitMask(int mask, int element, const Context& ctx, int depth, bool, const Rect& size) {
+    void emitMask(int mask, int element, const Context& ctx, int depth, bool, const Rect* known) {
       if (expanding(mask)) return;
       const bool elementIsShape = isShape(nodes_[(size_t) element].name);
-      Rect box;
-      bool haveBox = false;
+      Rect box = known ? *known : Rect();
+      bool haveBox = known != nullptr;
       auto needBox = [&]() -> const Rect& {
         if (!haveBox) {
           box = elementIsShape                                    ? shapeBounds(element, ctx)
                 : nodes_[(size_t) element].name == "text" ? textBounds(element, ctx)
-                                                                  : elementBounds(element, ctx, depth, size);
+                                                                  : elementBounds(element, ctx, depth);
           haveBox = true;
         }
         return box;

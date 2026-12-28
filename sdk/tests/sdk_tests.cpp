@@ -24052,7 +24052,10 @@ static void testGfxSvgDocuments() {
           "<rect width=\"20\" height=\"20\" fill=\"white\"/></mask>"
           "<rect id=\"r\" width=\"60\" height=\"20\"/>"
           "<symbol id=\"s\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></symbol>"
-          "<symbol id=\"cut\" clip-path=\"url(#c)\"><rect width=\"60\" height=\"20\"/></symbol></defs>"
+          "<symbol id=\"cut\" clip-path=\"url(#c)\"><rect width=\"60\" height=\"20\"/></symbol>"
+          "<symbol id=\"small\" viewBox=\"0 0 100 100\" clip-path=\"url(#c)\"><rect width=\"100\" height=\"100\"/></symbol>"
+          "<symbol id=\"left\" viewBox=\"0 0 100 100\" clip-path=\"url(#half)\">"
+          "<rect x=\"20\" width=\"40\" height=\"100\"/></symbol></defs>"
           "<style>.on{clip-path:url(#c)} .off{clip-path:none} .hidden{display:none}</style>" + body + "</svg>");
       const Bitmap b = render(d, 100, 100);
       double alpha = 0.0;
@@ -24088,6 +24091,9 @@ static void testGfxSvgDocuments() {
     is(ink("<use xlink:href=\"#r\" x=\"30\" mask=\"url(#m)\"/>"), 400, "a mask on a <use> at x=30");
     is(ink("<use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#half)\"/>"), 600, "half of a <use> at x=30");
     is(ink("<use xlink:href=\"#cut\"/>"), 400, "a symbol's own clip");
+    is(ink("<use xlink:href=\"#small\" x=\"5\" y=\"5\" width=\"50\" height=\"50\"/>"), 100,
+       "...in the units of its viewBox, drawn at half the size");
+    is(ink("<use xlink:href=\"#left\" x=\"5\" y=\"5\" width=\"50\" height=\"50\"/>"), 500, "...or half of its box");
     // "none" undoes what an earlier rule set.
     is(ink("<rect class=\"on\" width=\"60\" height=\"20\"/>"), 400, "a clip from a class");
     is(ink("<rect class=\"on off\" width=\"60\" height=\"20\"/>"), 1200, "clip-path: none over it");
@@ -24099,8 +24105,11 @@ static void testGfxSvgDocuments() {
     is(ink(whole, "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#c)\""), 400,
        "a clip on the root, in its width and height's units");
     is(ink(whole, "viewBox=\"0 0 100 100\" mask=\"url(#m)\""), 400, "a mask on the root");
-    is(ink("<rect x=\"20\" width=\"60\" height=\"100\"/>", "viewBox=\"0 0 100 100\" clip-path=\"url(#half)\""), 3000,
-       "half of the root's box");
+    is(ink("<rect width=\"60\" height=\"100\"/>", "viewBox=\"0 0 100 100\" clip-path=\"url(#half)\""), 5000,
+       "half of the root, not of what is drawn in it");
+    is(ink("<rect width=\"30\" height=\"50\"/>",
+           "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#half)\""),
+       5000, "...and in its width and height's units");
   }
 
   // -- Colours as CSS spells them --

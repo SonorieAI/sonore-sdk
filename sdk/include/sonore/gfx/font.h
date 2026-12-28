@@ -871,9 +871,10 @@ public:
    * regional indicator, a skin tone or a tag -- the last three hold emoji
    * sequences together -- or an emoji, which comes from the colour face;
    * Mongolian and Phags-pa, whose letters join; and the fraction slash,
-   * U+2044, which makes a fraction of the figures round it. (Indic, Khmer and Myanmar syllables that reorder all hold a mark.) Bytes
-   * below 0x80 are looked at as bytes, so an ASCII label --
-   * most of them -- costs one pass over its bytes and nothing else.
+   * U+2044, which makes a fraction of the figures round it. (Indic, Khmer
+   * and Myanmar syllables that reorder all hold a mark.) Bytes below 0x80 are
+   * looked at as bytes, so an ASCII label -- most of them -- costs one pass
+   * over its bytes and nothing else.
    */
   static bool needsShaping(const std::string& utf8) {
     size_t i = 0;
@@ -938,11 +939,11 @@ private:
 
   /**
    * The bidirectional algorithm over the string as one paragraph -- or, in a
-   * direction that is given, as one line of one; what an embedding or a
-   * number's surroundings on the line before would add is not known -- the
-   * result cut into runs -- one level, one face, one script each -- every
-   * run shaped, and the runs put in the order they are shown. Kept: a label
-   * is drawn thirty times a second and shaped once.
+   * direction that is given, as one line of one; what the lines beside it
+   * would add, to an embedding, a number or the punctuation at its ends, is
+   * not known -- the result cut into runs -- one level, one face, one script
+   * each -- every run shaped, and the runs put in the order they are shown.
+   * Kept: a label is drawn thirty times a second and shaped once.
    */
   std::shared_ptr<const ShapedLine> shapedLine(const std::string& utf8, BidiDirection direction) const {
     ShapedLines& shaped = (*shaped_)[(size_t) direction];
