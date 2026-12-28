@@ -1176,7 +1176,7 @@ private:
       // the child takes and which is not passed down for that reason. The flag
       // is no member: that menu can close, and delete, this window.
       case WM_SYSCHAR: {
-        static HWND passing = nullptr;
+        static thread_local HWND passing = nullptr; // a UI thread each, as message_box.h
         HWND child = (HWND) owner_->peerHandle();
         if (!child || passing == hwnd_) return false;
         const HWND outer = passing;
