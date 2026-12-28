@@ -12806,6 +12806,24 @@ static void testMidiCi() {
           "a discovery reply decodes as one");
     check(parsed.destinationMuid == 0x0123456, "...addressed to whoever asked");
     check(allSevenBit(reply), "...seven-bit throughout");
+    // M2-101-UM 1.2, 5.6.1 and 5.6.2: the reply gives back the inquiry's Output
+    // Path Id, and says 0x7F where no Function Block answers.
+    check(reply[reply.size() - 3] == 0x00 && reply[reply.size() - 2] == 0x7F && parsed.functionBlock == 0x7F,
+          "...from no Function Block unless one is named");
+    const std::vector<uint8_t> asked = encodeDiscovery(identity, 5);
+    Message inquiry;
+    check(decode(asked.data(), asked.size(), &inquiry) && inquiry.outputPathId == 5,
+          "an inquiry says which output it went out of");
+    const std::vector<uint8_t> answer = encodeDiscoveryReply(identity, inquiry.sourceMuid, inquiry.outputPathId, 3);
+    check(answer.size() == reply.size() && answer[answer.size() - 3] == 5 && answer[answer.size() - 2] == 3 &&
+              decode(answer.data(), answer.size(), &parsed) && parsed.outputPathId == 5 && parsed.functionBlock == 3,
+          "...and the reply gives it back, with the Function Block that answers");
+    // A 1.1 device's message ends before both.
+    std::vector<uint8_t> older = reply;
+    older[5] = 0x01;
+    older.erase(older.end() - 3, older.end() - 1);
+    check(decode(older.data(), older.size(), &parsed) && parsed.outputPathId == 0 && parsed.functionBlock == 0x7F,
+          "a MIDI-CI 1.1 reply, which has neither, still decodes");
 
     const std::vector<uint8_t> caps = encodePropertyCapabilities(identity.muid, 0x0123456, 4);
     check(decode(caps.data(), caps.size(), &parsed) &&

@@ -123,6 +123,25 @@ static void smfLengths() {
   readWithin("midi_stack_big.mid", &ok);
   check(!ok, "a track claiming 0xFFFFFFF0 bytes of a 26-byte file is refused");
 
+  // Two patterns of format 2, the second at 60 BPM: they played at once, and
+  // the first at the second's tempo. One alone is a file like any other.
+  std::vector<uint8_t> patterns = {'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 2, 0, 2, 0x01, 0xE0};
+  const uint8_t first[] = {'M', 'T', 'r', 'k', 0, 0, 0, 13, 0x00, 0x90, 60, 100, 0x83, 0x60, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00};
+  const uint8_t second[] = {'M', 'T', 'r', 'k', 0, 0, 0, 11, 0x00, 0xFF, 0x51, 0x03, 0x0F, 0x42, 0x40, 0x00, 0xFF, 0x2F, 0x00};
+  patterns.insert(patterns.end(), first, first + sizeof(first));
+  writeBytes("midi_stack_two.mid", patterns);
+  readWithin("midi_stack_two.mid", &ok);
+  check(ok, "a format 2 file of one pattern opens");
+  patterns.insert(patterns.end(), second, second + sizeof(second));
+  writeBytes("midi_stack_two.mid", patterns);
+  readWithin("midi_stack_two.mid", &ok);
+  check(!ok, "and one of two patterns, which are not one piece, is refused");
+  patterns[9] = 1;
+  writeBytes("midi_stack_two.mid", patterns);
+  readWithin("midi_stack_two.mid", &ok);
+  check(ok, "the same two tracks as format 1 open");
+
+  std::remove("midi_stack_two.mid");
   std::remove("midi_stack_junk.mid");
   std::remove("midi_stack_hdr.mid");
   std::remove("midi_stack_big.mid");

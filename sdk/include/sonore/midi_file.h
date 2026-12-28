@@ -3,7 +3,8 @@
 //
 // The interchange format for patterns: what an arpeggiator exports, what a
 // chord generator imports, what a user drags out of a DAW and into a plugin.
-// Reading and writing SMF format 0 and 1.
+// Reading and writing SMF format 0 and 1. Format 2, several patterns that are
+// not one piece, is refused.
 //
 // Two things in this format break every naive parser, and both are handled
 // explicitly below:
@@ -81,7 +82,9 @@ struct MidiTrack {
  *
  * Plain data, and offline: reading and writing allocate and do file I/O, so
  * neither belongs on the audio thread. Times are ticks; tickToSeconds()
- * follows the tempo map. A file timed in SMPTE frames is refused, not read.
+ * follows the tempo map. A file timed in SMPTE frames is refused, not read, and
+ * so is a format 2 file of more than one pattern: they are not played together,
+ * and each has a tempo map of its own.
  */
 struct MidiFileData {
   /** Ticks per quarter note. The other SMF timing mode (SMPTE frames) is
@@ -327,13 +330,18 @@ inline bool parseFile(const std::vector<uint8_t>& data, MidiFileData* out) {
   std::stable_sort(
       out->timeSignatures.begin(), out->timeSignatures.end(),
       [](const MidiTimeSignature& a, const MidiTimeSignature& b) { return a.tick < b.tick; });
+  // Format 2's tracks are patterns of their own, not parts of one piece: read as
+  // format 1 they all played at once, at each other's tempo. A single one is
+  // what format 0 is.
+  if (readU16(data.data() + 8) >= 2 && out->tracks.size() > 1) return false;
   return !out->tracks.empty();
 }
 
 } // namespace midifile
 
 /** Read a Standard MIDI File. Returns false on anything malformed rather than
- *  producing a half-parsed sequence. */
+ *  producing a half-parsed sequence, and on what MidiFileData has no place for:
+ *  SMPTE timing, and the separate patterns of format 2. */
 inline bool readMidiFile(const char* path, MidiFileData* out) {
   if (!path || !out) return false;
   // The bound the audio readers hold: a file of any size at all was read into
