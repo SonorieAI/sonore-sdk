@@ -968,6 +968,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # windows, and come up at all past what NavigateToString takes.
     add_executable(webview_page_test tests/webview_page_test.cpp)
     target_link_libraries(webview_page_test PRIVATE sonore_sdk)
+    target_compile_definitions(webview_page_test PRIVATE
+      SONORE_WEB_EDITOR_GUIDE="${CMAKE_CURRENT_SOURCE_DIR}/docs/guides/web-editor.md")
     add_test(NAME webview_page COMMAND webview_page_test)
 
     # The page's process, and the browser's, ended under an open editor.
