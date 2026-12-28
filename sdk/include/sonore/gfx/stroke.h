@@ -24,7 +24,10 @@
 //
 // Only the OUTER side of a bend needs a join: the inner side is already
 // covered by the two segment quads overlapping. Getting that backwards draws
-// a wedge sticking into the middle of the line.
+// a wedge sticking into the middle of the line. A whole disc at a round join
+// is wrong too: a flattened curve has joints nearer to its end than half the
+// stroke's width, and their discs stuck out past the flat end of a butt cap,
+// and past both ends of every dash.
 #pragma once
 
 #include <cmath>
@@ -205,9 +208,10 @@ public:
    *  outlines. `out` is appended to, so several strokes can share one fill.
    *
    *  `reach` is how far from the path the farthest pixel that will be drawn
-   *  can be. A round join or cap wider than that covers every one of them,
-   *  as the square around it does -- and the square is four edges, where the
-   *  circle, flattened at that radius, is thousands. */
+   *  can be. A round cap wider than that covers every one of them, as the
+   *  square around it does -- and the square is four edges, where the circle,
+   *  flattened at that radius, is thousands. A round join wider than that
+   *  has straight edges for the same reason. */
   static void stroke(const std::vector<Contour>& contours, const StrokeStyle& style, Path& out,
                      float reach = std::numeric_limits<float>::infinity()) {
     const float half = style.width * 0.5f;
@@ -289,7 +293,7 @@ private:
   static void addJoin(Path& out, Point prev, Point at, Point next, float half,
                       const StrokeStyle& style, float reach) {
     if (style.join == LineJoin::Round) {
-      addDot(out, at, half, reach);
+      addRoundJoin(out, prev, at, next, half, reach);
       return;
     }
 
@@ -342,6 +346,54 @@ private:
     out.moveTo(at.x, at.y);
     out.lineTo(p0.x, p0.y);
     out.lineTo(p1.x, p1.y);
+    out.close();
+  }
+
+  /** The pie between the two segments' outer edges, through the way the
+   *  incoming one points: a path that turns straight back gets the half disc
+   *  past its turn. */
+  static void addRoundJoin(Path& out, Point prev, Point at, Point next, float half, float reach) {
+    const double ax = (double) at.x - prev.x, ay = (double) at.y - prev.y;
+    const double bx = (double) next.x - at.x, by = (double) next.y - at.y;
+    const double cross = ax * by - ay * bx;
+    const double turn = std::atan2(std::fabs(cross), ax * bx + ay * by);
+    if (!(turn > 0.0)) return; // straight through: no join needed
+
+    // From one outer offset round to the other, clockwise like everything
+    // else: which of the two comes first depends on the bend.
+    const Point n0 = normal(prev, at, half);
+    const Point n1 = normal(at, next, half);
+    const Point from = cross > 0.0 ? Point{-n0.x, -n0.y} : n1;
+    const Point to = cross > 0.0 ? Point{-n1.x, -n1.y} : n0;
+    const int pieces = turn > 1.5707963267948966 ? 2 : 1;
+    const double step = turn / pieces;
+    // A point at `angle` round from `from`, `r` half widths out.
+    const auto on = [&](double angle, double r) {
+      const double c = std::cos(angle) * r, s = std::sin(angle) * r;
+      return Point{(float) (at.x + from.x * c - from.y * s), (float) (at.y + from.y * c + from.x * s)};
+    };
+
+    out.moveTo(at.x, at.y);
+    out.lineTo(at.x + from.x, at.y + from.y);
+    if (half > reach) {
+      // The arc is past every pixel drawn, and so is a corner outside it.
+      const double r = 1.0 / std::cos(step * 0.5);
+      for (int i = 0; i < pieces; ++i) {
+        const Point corner = on(step * (i + 0.5), r);
+        out.lineTo(corner.x, corner.y);
+      }
+      out.lineTo(at.x + to.x, at.y + to.y);
+    } else {
+      // Bezier arcs of a quarter turn or less, their control points `lean`
+      // round from each end on the tangent there.
+      const double k = 4.0 / 3.0 * std::tan(step * 0.25);
+      const double lean = std::atan(k), r = std::sqrt(1.0 + k * k);
+      for (int i = 0; i < pieces; ++i) {
+        const Point c1 = on(step * i + lean, r), c2 = on(step * (i + 1) - lean, r);
+        const Point end = i + 1 < pieces ? on(step * (i + 1), 1.0) : Point{at.x + to.x, at.y + to.y};
+        out.cubicTo(c1.x, c1.y, c2.x, c2.y, end.x, end.y);
+      }
+    }
     out.close();
   }
 

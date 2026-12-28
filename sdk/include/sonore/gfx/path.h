@@ -359,7 +359,9 @@ public:
 
     auto flush = [&]() {
       // Two points is a line: no area to fill, but a real thing to STROKE.
-      if (contour.size() >= 2) out.push_back(Contour{contour, closed});
+      // So is one point that was closed -- SVG's "M12 12z" -- which a round
+      // or a square cap draws as a dot; a move alone draws nothing.
+      if (contour.size() >= 2 || (closed && !contour.empty())) out.push_back(Contour{contour, closed});
       contour.clear();
       closed = false;
     };

@@ -864,6 +864,77 @@ void testSvgText() {
           "familyNames lists the registered families");
   }
   {
+    // A family with a condensed face at the same weight draws the normal one,
+    // whichever is listed first. The condensed one is the test face with the
+    // width in its OS/2 table changed.
+    const std::vector<uint8_t> normal = readBytes(dataPath("svgtext/SonoreText-Regular.ttf"));
+    const auto widened = [&](int width) {
+      std::vector<uint8_t> bytes = normal;
+      const size_t tables = bytes.size() > 12 ? (size_t) (bytes[4] * 256 + bytes[5]) : 0;
+      for (size_t i = 0; i < tables; ++i) {
+        const size_t rec = 12 + i * 16;
+        if (std::memcmp(&bytes[rec], "OS/2", 4) != 0) continue;
+        const size_t at = ((size_t) bytes[rec + 8] << 24) | ((size_t) bytes[rec + 9] << 16) |
+                          ((size_t) bytes[rec + 10] << 8) | bytes[rec + 11];
+        bytes[at + 6] = 0;
+        bytes[at + 7] = (uint8_t) width;
+      }
+      auto face = std::make_shared<Typeface>();
+      return face->load(std::move(bytes)) ? face : nullptr;
+    };
+    // The width that is found among these, registered in this order.
+    const auto found = [&](const std::vector<int>& widths) {
+      FontMatcher m(FontMatcher::EmbeddedOnly);
+      std::vector<std::shared_ptr<Typeface>> faces;
+      for (const int w : widths) {
+        faces.push_back(widened(w));
+        m.registerTypeface(faces.back());
+      }
+      const FontMatch got = m.match("Sonore Text", 400);
+      for (size_t i = 0; i < faces.size(); ++i)
+        if (got.typeface == faces[i]) return widths[i];
+      return -1;
+    };
+    check(found({3, 5}) == 5 && found({5, 3}) == 5 && found({7, 5}) == 5,
+          "a normal face is found before a condensed or an expanded one, in any order");
+    check(found({7, 2, 4}) == 4 && found({9, 7}) == 7, "and without one the nearest, the narrower first");
+    check(found({3, 0}) == 0, "a width that is not one is taken as normal");
+    // A regular whose table says semi-condensed, beside a bold that is normal,
+    // is still the regular; one that is really condensed is not.
+    const auto regular = [&](int its, const char* family) {
+      FontMatcher m(FontMatcher::EmbeddedOnly);
+      m.registerTypeface(widened(its), family, 400);
+      m.registerTypeface(widened(5), family, 700);
+      return m.match(*family ? family : "Sonore Text", 400).weight;
+    };
+    check(regular(4, "") == 400 && regular(3, "") == 700, "a semi-condensed regular is not passed over for the bold");
+    check(regular(3, "Brand") == 400, "nor is any width under a name the plugin gave it");
+  }
+  {
+    // Spacing in ems is in ems of the element's own size, before or after it.
+    const auto width = [&](const char* attributes) {
+      const Drawable d = Drawable::parse(std::string("<svg viewBox='0 0 400 60'><g font-size='10'><text y='50' "
+                                                     "font-family='Sonore Text' ") + attributes + ">a b</text></g></svg>", fonts);
+      Bitmap b(400, 60);
+      {
+        Graphics g(b);
+        d.draw(g, Rect(0.0f, 0.0f, 400.0f, 60.0f));
+      }
+      return inkBox(b).w;
+    };
+    const float letters = width("font-size='40' letter-spacing='1em'"), words = width("font-size='40' word-spacing='1em'");
+    check(letters > 100.0f && width("letter-spacing='1em' font-size='40'") == letters &&
+              width("style='letter-spacing:1em;font-size:40px'") == letters,
+          "letter-spacing in ems does not depend on where the font-size is written");
+    check(words > 60.0f && width("word-spacing='1em' font-size='40'") == words, "nor does word-spacing");
+    const Drawable d = Drawable::parse(
+        "<svg viewBox='0 0 10 10'><text font-family='Sonore Text' font-size='30' style='font-size:2em'>a</text>"
+        "<text font-family='Sonore Text' font-weight='700' style='font-weight:lighter'>b</text></svg>", fonts);
+    check(d.numTexts() == 2 && std::fabs(d.textAt(0).getFont().height() - 32.0f) < 1e-3f &&
+              d.textAt(1).getFont().typeface() == fonts.match("Sonore Text", 100).typeface,
+          "and a size in ems or a lighter weight is the parent's, not of one it overrides");
+  }
+  {
     // DrawableText on its own: in a box, justified, turned with it.
     DrawableText t;
     t.setText("Abc");

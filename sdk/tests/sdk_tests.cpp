@@ -17539,6 +17539,98 @@ static void testGfxStroke() {
     check(seam.pixelAt(10, 20).r == 255 && seam.pixelAt(30, 20).r == 255, msg);
   }
 
+  // A round join fills the outside of the bend and nothing else. It was a
+  // whole disc at every joint, and the joints of a flattened curve lie nearer
+  // to its end than half the pen: a flat-ended arc came out rounded, 13 px too
+  // long at each end of this one, and so did every dash along a curve.
+  {
+    const auto stroked = [&](LineJoin join, const Path& p, float width, std::vector<float> dashes) {
+      Bitmap bmp(200, 200);
+      Graphics g(bmp);
+      g.setColour(white);
+      StrokeStyle s;
+      s.width = width;
+      s.join = join;
+      s.dashes = std::move(dashes);
+      g.strokePath(p, s);
+      return bmp;
+    };
+    const auto litIn = [](const Bitmap& b, int x0, int y0, int x1, int y1) {
+      int n = 0;
+      for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) n += b.pixelAt(x, y).a > 127;
+      return n;
+    };
+    Path arc; // a quarter, from 12 o'clock to 3
+    arc.addArc(Rect(40.0f, 40.0f, 120.0f, 120.0f), 0.0f, 1.5707963f);
+    const Bitmap round = stroked(LineJoin::Round, arc, 40.0f, {});
+    const Bitmap bevel = stroked(LineJoin::Bevel, arc, 40.0f, {});
+    std::snprintf(msg, sizeof(msg), "a flat-ended arc with round joins stops at its ends: %d and %d pixels past them",
+                  litIn(round, 0, 0, 99, 200), litIn(round, 0, 101, 200, 200));
+    check(litIn(round, 0, 0, 99, 200) == 0 && litIn(round, 0, 101, 200, 200) == 0, msg);
+    const int whole = litIn(round, 0, 0, 200, 200);
+    std::snprintf(msg, sizeof(msg), "and is as solid as with bevels: %d pixels, %d", whole, litIn(bevel, 0, 0, 200, 200));
+    check(std::abs(whole - litIn(bevel, 0, 0, 200, 200)) <= whole / 200, msg);
+    const int dashedRound = litIn(stroked(LineJoin::Round, arc, 40.0f, {20.0f, 15.0f}), 0, 0, 200, 200);
+    const int dashedBevel = litIn(stroked(LineJoin::Bevel, arc, 40.0f, {20.0f, 15.0f}), 0, 0, 200, 200);
+    std::snprintf(msg, sizeof(msg), "its dashes are flat too: %d pixels, %d with bevels", dashedRound, dashedBevel);
+    check(std::abs(dashedRound - dashedBevel) <= dashedBevel / 100, msg);
+
+    // A corner turning by every amount, both ways, straight back included:
+    // within half the pen of the corner on the outside, painted; beyond, not.
+    int wrong = 0;
+    for (int degrees = -180; degrees <= 180; degrees += 15) {
+      const float turn = (float) degrees * 3.14159265f / 180.0f;
+      Path bent;
+      bent.moveTo(30.0f, 100.0f);
+      bent.lineTo(100.0f, 100.0f);
+      bent.lineTo(100.0f + 70.0f * std::cos(turn), 100.0f + 70.0f * std::sin(turn));
+      const Bitmap b = stroked(LineJoin::Round, bent, 40.0f, {});
+      // Out along the middle of the bend.
+      const float out = turn * 0.5f + (degrees < 0 ? 1.5707963f : -1.5707963f);
+      if (degrees == 0) continue;
+      for (const float r : {5.0f, 18.0f, 22.0f}) {
+        const int at = b.pixelAt((int) std::floor(100.0f + r * std::cos(out)), (int) std::floor(100.0f + r * std::sin(out))).a;
+        if ((r < 20.0f) != (at > 127)) ++wrong;
+      }
+    }
+    std::snprintf(msg, sizeof(msg), "a round join is round whichever way the line turns, and however far: %d wrong", wrong);
+    check(wrong == 0, msg);
+
+    // Wider than anything drawn, where the arc has straight edges.
+    Path corner;
+    corner.moveTo(80.0f, 100.0f);
+    corner.lineTo(120.0f, 100.0f);
+    corner.lineTo(120.0f, 140.0f);
+    const Bitmap wide = stroked(LineJoin::Round, corner, 4000.0f, {});
+    std::snprintf(msg, sizeof(msg), "a 4000 px pen still starts at its flat start: %d pixels before it, %d by the corner",
+                  litIn(wide, 0, 0, 79, 100), litIn(wide, 121, 0, 200, 99));
+    check(litIn(wide, 0, 0, 79, 100) == 0 && litIn(wide, 121, 0, 200, 99) == 79 * 99, msg);
+  }
+
+  // A point closed onto itself is a dot under a round or a square cap, as a
+  // line of no length is; a move alone is nothing. The closed one was dropped
+  // before the pen saw it.
+  {
+    const auto at = [&](LineCap cap, bool close) {
+      Bitmap bmp(20, 20);
+      Graphics g(bmp);
+      g.setColour(white);
+      Path p;
+      p.moveTo(10.0f, 10.0f);
+      if (close) p.close();
+      StrokeStyle s;
+      s.width = 8.0f;
+      s.cap = cap;
+      g.strokePath(p, s);
+      return std::make_pair((int) bmp.pixelAt(10, 10).a, (int) bmp.pixelAt(6, 6).a);
+    };
+    check(at(LineCap::Round, true) == std::make_pair(255, 0), "a closed point under a round cap is a round dot");
+    check(at(LineCap::Square, true) == std::make_pair(255, 255), "...under a square cap a square one");
+    check(at(LineCap::Butt, true).first == 0 && at(LineCap::Round, false).first == 0,
+          "and a butt cap, or a move with no close, draws nothing");
+  }
+
   // Curves flatten to as many segments as the tolerance needs. Measuring a
   // cubic's control points against its chord's MIDPOINT never passed for a
   // curve whose controls sit near the thirds -- every circle and every
@@ -25036,6 +25128,34 @@ static void testGfxSvgDocuments() {
         "mask=\"url(#m)\"/></svg>");
     const Bitmap m = render(masked, 10, 10);
     check(m.pixelAt(2, 5).g == 255 && m.pixelAt(7, 5).a == 0, "a mask shows what it covers");
+
+    // What is masked is the picture an element makes. Each shape was masked on
+    // its own, and the one underneath showed through the one on top.
+    const auto under = [&](const std::string& body) {
+      const Drawable d = Drawable::parse(
+          "<svg viewBox=\"0 0 10 10\"><mask id=\"m\"><rect width=\"10\" height=\"10\" fill=\"#808080\"/></mask>"
+          "<symbol id=\"s\" mask=\"url(#m)\"><rect width=\"10\" height=\"10\" fill=\"red\"/>"
+          "<rect width=\"10\" height=\"10\" fill=\"blue\"/></symbol>" + body + "</svg>");
+      return render(d, 10, 10).pixelAt(5, 5);
+    };
+    const auto halfBlue = [](PremulColour c, int alpha) {
+      return c.r == 0 && std::abs(c.b - alpha) <= 2 && std::abs(c.a - alpha) <= 2;
+    };
+    const std::string two = "<rect width=\"10\" height=\"10\" fill=\"red\"/><rect width=\"10\" height=\"10\" fill=\"blue\"/>";
+    const PremulColour grouped = under("<g mask=\"url(#m)\">" + two + "</g>");
+    std::snprintf(msg, sizeof(msg), "a half-masked group is one picture: (%d,%d,%d,%d)", grouped.r, grouped.g, grouped.b, grouped.a);
+    check(halfBlue(grouped, 128), msg);
+    check(halfBlue(under("<rect x=\"2\" y=\"2\" width=\"6\" height=\"6\" fill=\"red\" stroke=\"blue\" stroke-width=\"8\" "
+                         "mask=\"url(#m)\"/>"), 128),
+          "and so is a shape with a fill and a stroke");
+    check(halfBlue(under("<use href=\"#s\" width=\"10\" height=\"10\"/>"), 128), "and a symbol");
+    check(halfBlue(under("<g mask=\"url(#m)\" opacity=\"0.5\">" + two + "</g>"), 64) &&
+              halfBlue(under("<rect width=\"10\" height=\"10\" fill=\"blue\" mask=\"url(#m)\" opacity=\"0.5\"/>"), 64),
+          "an opacity beside the mask counts once");
+    const Drawable root = Drawable::parse(
+        "<svg viewBox=\"0 0 10 10\" mask=\"url(#m)\"><mask id=\"m\"><rect width=\"10\" height=\"10\" fill=\"#808080\"/>"
+        "</mask>" + two + "</svg>");
+    check(halfBlue(render(root, 10, 10).pixelAt(5, 5), 128), "and a mask on the root");
   }
 
   // -- The box a clip or a mask is measured in, and the space it is in --
@@ -25099,6 +25219,45 @@ static void testGfxSvgDocuments() {
     is(ink("<rect class=\"on\" width=\"60\" height=\"20\"/>"), 400, "a clip from a class");
     is(ink("<rect class=\"on off\" width=\"60\" height=\"20\"/>"), 1200, "clip-path: none over it");
     is(ink("<rect mask=\"url(#m)\" style=\"mask:none\" width=\"60\" height=\"20\"/>"), 1200, "mask: none over an attribute");
+    // A clip-path on a <clipPath>, or on what is in one, cuts it: it was not
+    // read, and what should have been cut away was drawn.
+    const auto clipped = [&](const std::string& clip) {
+      return ink("<defs>" + clip + "</defs><rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>");
+    };
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#c)\"><rect width=\"60\" height=\"10\"/></clipPath>"), 200,
+       "a clip-path on a <clipPath>");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#c)\" transform=\"translate(10)\"><rect width=\"60\" height=\"10\"/>"
+               "</clipPath>"), 100, "...which that one's transform does not move");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#half)\"><rect width=\"60\" height=\"10\"/></clipPath>"), 500,
+       "...and which is measured by the element clipped");
+    is(clipped("<clipPath id=\"b\"><rect width=\"60\" height=\"10\" clip-path=\"url(#c)\"/></clipPath>"), 200,
+       "a clip-path on the shape in one");
+    is(clipped("<clipPath id=\"b\"><rect width=\"60\" height=\"10\" clip-path=\"url(#c)\"/>"
+               "<rect y=\"50\" width=\"60\" height=\"10\"/></clipPath>"), 800, "...on one of two, which leaves the other whole");
+    is(clipped("<clipPath id=\"b\"><use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#c)\"/></clipPath>"), 400,
+       "...on a <use>, moved with it");
+    is(clipped("<rect id=\"q\" width=\"60\" height=\"20\" clip-path=\"url(#c)\"/><clipPath id=\"b\">"
+               "<use xlink:href=\"#q\" clip-path=\"url(#half)\"/></clipPath>"), 400, "...on a <use> and on its target");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#b)\"><rect width=\"60\" height=\"10\" clip-path=\"url(#b)\"/></clipPath>"),
+       600, "and one that names itself ends");
+    // "M50 50z" is a dot under a round cap, and so is a polygon of one point.
+    is(ink("<path d=\"M50 50z\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 1257, "a closed point");
+    is(ink("<polygon points=\"50,50\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 1257,
+       "a polygon of one point");
+    is(ink("<polyline points=\"50,50\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 0,
+       "a polyline of one");
+    // An em is the element's own font size, wherever it is written.
+    is(ink("<path d=\"M0 50H100\" stroke=\"#000\" stroke-width=\"1em\" font-size=\"40\"/>"), 4000, "a stroke 1em wide");
+    is(ink("<g font-size=\"40\"><rect width=\"1em\" height=\"0.5em\"/></g>"), 800, "a rect in ems");
+    is(ink("<path d=\"M0 50H100\" stroke=\"#000\" stroke-width=\"1em\" font-size=\"10\" style=\"font-size:2em\"/>"), 3200,
+       "a font-size of 2em is twice the parent's, not twice the one it overrides");
+    // In a clip or a mask it is that of where the clip or the mask stands, not
+    // that of what refers to it.
+    is(ink("<g font-size=\"20\"><clipPath id=\"b\"><rect width=\"1em\" height=\"1em\"/></clipPath></g>"
+           "<rect width=\"100\" height=\"100\" font-size=\"40\" clip-path=\"url(#b)\"/>"), 400, "a clip in ems");
+    is(ink("<g font-size=\"20\" color=\"#fff\"><mask id=\"b\"><rect width=\"1em\" height=\"1em\" fill=\"currentColor\"/>"
+           "</mask></g><rect width=\"100\" height=\"100\" font-size=\"40\" mask=\"url(#b)\"/>"), 400,
+       "a mask in ems and currentColor");
     // The root's own, in the space outside its viewBox.
     const std::string whole = "<rect width=\"100\" height=\"100\"/>";
     is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0.5\""), 5020, "opacity on the root");
@@ -25111,6 +25270,29 @@ static void testGfxSvgDocuments() {
     is(ink("<rect width=\"30\" height=\"50\"/>",
            "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#half)\""),
        5000, "...and in its width and height's units");
+  }
+
+  // -- What a property means does not depend on what was written before it --
+  {
+    const auto filled = [&](const std::string& body) {
+      const PremulColour c = render(Drawable::parse("<svg viewBox=\"0 0 10 10\">" + body + "</svg>"), 10, 10).pixelAt(5, 5);
+      return c.r == 255 && c.b == 0 ? "red" : (c.b == 255 && c.r == 0 ? "blue" : (c.a == 255 ? "black" : "other"));
+    };
+    const auto stop = [&](const std::string& gradient, const std::string& attributes, const std::string& shape) {
+      return std::string(filled("<g color=\"red\"><linearGradient id=\"g\"" + gradient + "><stop " + attributes +
+                                "/></linearGradient></g><rect width=\"10\" height=\"10\" fill=\"url(#g)\"" + shape + "/>"));
+    };
+    check(stop("", "stop-color=\"currentColor\" color=\"blue\"", "") == "blue" &&
+              stop("", "color=\"blue\" stop-color=\"currentColor\"", "") == "blue",
+          "a stop in currentColor is in its own colour, before it or after");
+    check(stop("", "stop-color=\"currentColor\"", " color=\"blue\"") == "red" &&
+              stop(" color=\"blue\"", "stop-color=\"currentColor\"", "") == "blue",
+          "and without one in its gradient's, not in that of the shape it paints");
+    const std::string box = "width=\"10\" height=\"10\"";
+    check(std::string(filled("<g fill=\"red\"><rect " + box + " fill=\"blue\" style=\"fill:inherit\"/></g>")) == "red" &&
+              std::string(filled("<g color=\"red\"><rect " + box + " fill=\"currentColor\" color=\"blue\" "
+                                 "style=\"color:inherit\"/></g>")) == "red",
+          "inherit is the parent's value, whatever it overrides");
   }
 
   // -- Colours as CSS spells them --
@@ -44802,6 +44984,28 @@ static void testKernTables() {
   check(true, "a table cut short is read no further");
 }
 
+// Webdings, Wingdings and the like: a Windows symbol table, which holds what
+// is typed as "4" at U+F034. Nothing typed found a glyph.
+static void testSymbolFont() {
+  using namespace sonore::gfx;
+  std::printf("\n[gfx symbol fonts]\n");
+  TestFont font;
+  for (int i = 0; i < 3; ++i) font.glyphs.push_back(TestFont::shape({{0, 0}, {600, 0}, {0, 400}}));
+  const auto glyphs = [&](const std::vector<TestFont::Map>& maps) {
+    font.maps(maps);
+    Typeface face;
+    if (!face.load(font.build())) return std::string("refused");
+    std::string out;
+    for (const uint32_t c : {0x34u, 0xF034u, 0x35u, 0x134u}) out += std::to_string(face.glyphForChar(c)) + " ";
+    return out;
+  };
+  check(glyphs({{3, 0, 4, 0xF034, 1}}) == "1 1 0 0 ", "\"4\" finds a symbol font's glyph at U+F034, and only it");
+  check(glyphs({{3, 0, 12, 0xF034, 1}}) == "1 1 0 0 ", "...in the other table format too");
+  check(glyphs({{3, 0, 4, 0x34, 2}}) == "2 0 0 0 ", "one that has the character itself uses that");
+  check(glyphs({{3, 0, 4, 0xF034, 1}, {3, 1, 4, 0xF034, 2}}) == "0 2 0 0 ",
+        "and a font with a Unicode table has only what that says");
+}
+
 static void testGlyphParts() {
   using namespace sonore::gfx;
   std::printf("\n[gfx composite glyphs]\n");
@@ -47201,6 +47405,7 @@ int main() {
   testFilesOutOfOrder();
   testHeardAndMended();
   testSaidAndMeasured();
+  testSymbolFont();
   testGlyphParts();
   testKernTables();
   testGfxTextSelection();

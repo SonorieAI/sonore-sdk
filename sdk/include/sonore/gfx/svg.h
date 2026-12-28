@@ -25,11 +25,11 @@
 //     xlink:href between gradients;
 //   - stroke-width, -linecap, -linejoin, -miterlimit, -dasharray,
 //     -dashoffset; fill-rule; opacity, fill-opacity, stroke-opacity;
-//   - clip-path (clipPath with clipPathUnits and clip-rule) and mask
-//     (luminance or alpha, maskUnits, maskContentUnits), which is what Figma
-//     wraps every frame in;
-//   - group opacity, drawn as a layer, so overlaps inside the group do not
-//     show through each other;
+//   - clip-path (clipPath with clipPathUnits and clip-rule, and a clip-path
+//     on it or on what it holds) and mask (luminance or alpha, maskUnits,
+//     maskContentUnits), which is what Figma wraps every frame in;
+//   - group opacity and a mask on a group, drawn as a layer, so overlaps
+//     inside the group do not show through each other;
 //   - presentation attributes, style="", and <style> blocks with type,
 //     class and id selectors -- Illustrator's default export is all classes;
 //   - transform with matrix, translate, scale, rotate, skewX and skewY;
@@ -494,7 +494,7 @@ private:
                             out_.viewBox_.h > 0.0f ? out_.viewBox_.h : 100.0f);
         const Local local = applyElement(root, top);
         if (local.display && local.opacity > 0.0f) {
-          const bool layer = local.opacity < 1.0f;
+          const bool layer = needsLayer(local);
           Rect size;
           const Context outside = outsideRoot(root, top, size);
           const bool bracket = beginGroup(root, outside, local, layer, 0, false, &size);
@@ -1199,30 +1199,125 @@ private:
       Rect viewport;       // for percentages: the nearest viewport's size
     };
 
-    /** Reads an element's own properties onto a copy of its parent's. */
+    /** The two properties others are worked out from: what currentColor is
+     *  and what an em is. */
+    struct Base {
+      Colour color{0, 0, 0, 255};
+      float fontSize = 16.0f;
+    };
+    static bool isBase(const std::string& name) { return name == "color" || name == "font-size"; }
+
+    /** An element's own color and font-size over its parent's, which `base`
+     *  comes in as -- and which each declaration is relative to, not to one
+     *  before it that it overrides. */
+    void applyBase(int node, const Rect& viewport, Base& base) const {
+      const Base parent = base;
+      for (const Declaration* d : cascade(node)) {
+        if (!isBase(d->name)) continue;
+        if (!spendStyle(d->value.size())) break;
+        if (d->name == "color") {
+          if (d->value == "inherit") base.color = parent.color;
+          else parseColour(d->value, parent.color, base.color);
+        } else {
+          float size = 0.0f;
+          if (d->value == "inherit") base.fontSize = parent.fontSize;
+          else if (fontLength(d->value, parent.fontSize, viewport, true, size) && size >= 0.0f) base.fontSize = size;
+        }
+      }
+    }
+
+    /** The same for an element the walk did not come down through: its own,
+     *  over those of everything it stands in. Worked out once for each. */
+    const Base& baseOf(int node) const {
+      std::vector<int> up;
+      for (int n = node; n >= 0 && bases_.find(n) == bases_.end(); n = nodes_[(size_t) n].parent) up.push_back(n);
+      while (!up.empty()) {
+        const int n = up.back(), parent = nodes_[(size_t) n].parent;
+        up.pop_back();
+        Base base = parent >= 0 ? bases_[parent] : Base{};
+        applyBase(n, Rect(), base);
+        bases_[n] = base;
+      }
+      return bases_[node];
+    }
+
+    /** What a `<clipPath>` or a `<mask>` inherits of the two: from where it
+     *  stands, not from the element that refers to it. */
+    void inheritBase(int node, Style& s) const {
+      const int parent = nodes_[(size_t) node].parent;
+      const Base base = parent >= 0 ? baseOf(parent) : Base{};
+      s.color = base.color;
+      s.fontSize = base.fontSize;
+    }
+
+    /** Reads an element's own properties onto a copy of its parent's. The
+     *  color and the font size first: a letter-spacing in ems written before
+     *  the font-size is still in ems of that size. */
     Local applyElement(int node, Context& ctx) const {
       Local local;
-      for (const Declaration* d : cascade(node)) {
+      Base base;
+      base.color = ctx.style.color;
+      base.fontSize = ctx.style.fontSize;
+      applyBase(node, ctx.viewport, base);
+      ctx.style.color = base.color;
+      ctx.style.fontSize = base.fontSize;
+      // What "inherit" and a relative weight mean, whatever came before them;
+      // copied only for an element that has one.
+      const std::vector<const Declaration*>& declared = cascade(node);
+      Style parent;
+      for (const Declaration* d : declared)
+        if (d->value == "inherit" || d->name == "font-weight") {
+          parent = ctx.style;
+          break;
+        }
+      for (const Declaration* d : declared) {
+        if (isBase(d->name)) continue;
         if (!spendStyle(d->value.size())) break;
-        applyProperty(ctx, local, d->name, d->value);
+        applyProperty(ctx, local, d->name, d->value, parent);
       }
       const std::string& t = attribute(node, "transform");
       if (!t.empty() && spendStyle(t.size())) ctx.transform = parseTransform(t).then(ctx.transform);
       return local;
     }
 
+    /** `name: inherit`, for the properties a child takes from its parent
+     *  anyway: undoes an earlier declaration on the same element. */
+    static void inheritProperty(Style& s, const Style& parent, const std::string& name) {
+      if (name == "fill") s.fill = parent.fill;
+      else if (name == "stroke") s.stroke = parent.stroke;
+      else if (name == "fill-opacity") s.fillOpacity = parent.fillOpacity;
+      else if (name == "stroke-opacity") s.strokeOpacity = parent.strokeOpacity;
+      else if (name == "stroke-width") s.strokeWidth = parent.strokeWidth;
+      else if (name == "fill-rule") s.fillRule = parent.fillRule;
+      else if (name == "clip-rule") s.clipRule = parent.clipRule;
+      else if (name == "stroke-linecap") s.cap = parent.cap;
+      else if (name == "stroke-linejoin") s.join = parent.join;
+      else if (name == "stroke-miterlimit") s.miterLimit = parent.miterLimit;
+      else if (name == "stroke-dasharray") s.dashes = parent.dashes;
+      else if (name == "stroke-dashoffset") s.dashOffset = parent.dashOffset;
+      else if (name == "visibility") s.visible = parent.visible;
+      else if (name == "font-family") s.fontFamily = parent.fontFamily;
+      else if (name == "font-weight") s.fontWeight = parent.fontWeight;
+      else if (name == "font-style") s.italic = parent.italic;
+      else if (name == "text-anchor") s.anchor = parent.anchor;
+      else if (name == "letter-spacing") s.letterSpacing = parent.letterSpacing;
+      else if (name == "word-spacing") s.wordSpacing = parent.wordSpacing;
+    }
+
+    /** One declaration, other than those applyBase has read. */
     void applyProperty(Context& ctx, Local& local, const std::string& name,
-                       const std::string& value) const {
+                       const std::string& value, const Style& parent) const {
       Style& s = ctx.style;
-      if (value.empty() || value == "inherit") return;
-      if (name == "fill") parsePaint(value, s.color, s.fill);
+      if (value.empty()) return;
+      if (value == "inherit") inheritProperty(s, parent, name);
+      else if (name == "fill") parsePaint(value, s.color, s.fill);
       else if (name == "stroke") parsePaint(value, s.color, s.stroke);
       else if (name == "fill-opacity") s.fillOpacity = opacityOf(value, s.fillOpacity);
       else if (name == "stroke-opacity") s.strokeOpacity = opacityOf(value, s.strokeOpacity);
       else if (name == "opacity") local.opacity = opacityOf(value, 1.0f);
       else if (name == "stroke-width") {
         float w = 0.0f;
-        if (length(value, Axis::Other, ctx.viewport, w) && w >= 0.0f) s.strokeWidth = w;
+        if (length(value, Axis::Other, ctx.viewport, w, s.fontSize) && w >= 0.0f) s.strokeWidth = w;
       } else if (name == "fill-rule") {
         if (value == "evenodd") s.fillRule = FillRule::EvenOdd;
         else if (value == "nonzero") s.fillRule = FillRule::NonZero;
@@ -1247,7 +1342,7 @@ private:
         float total = 0.0f;
         forEachItem(value, [&](const std::string& item) {
           float v = 0.0f;
-          if (!length(item, Axis::Other, ctx.viewport, v) || v < 0.0f) valid = false;
+          if (!length(item, Axis::Other, ctx.viewport, v, s.fontSize) || v < 0.0f) valid = false;
           s.dashes.push_back(v);
           total += v;
         });
@@ -1256,10 +1351,7 @@ private:
         if (!valid || !(total > 0.0f)) s.dashes.clear();
       } else if (name == "stroke-dashoffset") {
         float v = 0.0f;
-        if (length(value, Axis::Other, ctx.viewport, v)) s.dashOffset = v;
-      } else if (name == "color") {
-        Colour c;
-        if (parseColour(value, s.color, c)) s.color = c;
+        if (length(value, Axis::Other, ctx.viewport, v, s.fontSize)) s.dashOffset = v;
       } else if (name == "visibility") {
         s.visible = !(value == "hidden" || value == "collapse");
       } else if (name == "display") {
@@ -1278,17 +1370,14 @@ private:
         local.stopOpacity = opacityOf(value, 1.0f);
       } else if (name == "font-family") {
         s.fontFamily = value;
-      } else if (name == "font-size") {
-        float size = 0.0f;
-        if (fontLength(value, s.fontSize, ctx.viewport, true, size) && size >= 0.0f) s.fontSize = size;
       } else if (name == "font-weight") {
         const std::string v = lower(trim(value));
         float w = 0.0f;
         if (v == "normal") s.fontWeight = 400;
         else if (v == "bold") s.fontWeight = 700;
         // CSS's relative weights, from the inherited one.
-        else if (v == "bolder") s.fontWeight = s.fontWeight < 350 ? 400 : (s.fontWeight < 550 ? 700 : 900);
-        else if (v == "lighter") s.fontWeight = s.fontWeight < 550 ? 100 : (s.fontWeight < 750 ? 400 : 700);
+        else if (v == "bolder") s.fontWeight = parent.fontWeight < 350 ? 400 : (parent.fontWeight < 550 ? 700 : 900);
+        else if (v == "lighter") s.fontWeight = parent.fontWeight < 550 ? 100 : (parent.fontWeight < 750 ? 400 : 700);
         else if (number(v, w) && w >= 1.0f && w <= 1000.0f) s.fontWeight = (int) (w + 0.5f);
       } else if (name == "font-style") {
         const std::string v = lower(trim(value));
@@ -1445,8 +1534,11 @@ private:
     }
 
     /** A length with its unit, in user units. A percentage is of the
-     *  viewport's width, height, or its normalised diagonal. */
-    static bool length(const std::string& text, Axis axis, const Rect& viewport, float& out) {
+     *  viewport's width, height, or its normalised diagonal; an em is
+     *  `fontSize` -- the default size where a caller has no element's to give,
+     *  as for the root's own size and a gradient's or a mask's geometry. */
+    static bool length(const std::string& text, Axis axis, const Rect& viewport, float& out,
+                       float fontSize = 16.0f) {
       size_t at = 0;
       while (at < text.size() && isSpace(text[at])) ++at;
       double v = 0.0;
@@ -1465,19 +1557,23 @@ private:
       else if (unit == "mm") scale = 96.0 / 25.4;
       else if (unit == "cm") scale = 96.0 / 2.54;
       else if (unit == "in") scale = 96.0;
-      else if (unit == "em") scale = 16.0; // the default font size: nothing here sets another
-      else if (unit == "ex") scale = 8.0;
+      else if (unit == "em") scale = fontSize;
+      else if (unit == "ex") scale = fontSize * 0.5;
       else return false;
       out = (float) (v * scale);
       return std::isfinite(out);
     }
 
     float lengthAttr(int node, const char* name, Axis axis, const Rect& viewport,
-                     float fallback = 0.0f) const {
+                     float fallback = 0.0f, float fontSize = 16.0f) const {
       float v = fallback;
       const std::string& a = attribute(node, name);
-      if (a.empty() || !length(a, axis, viewport, v)) return fallback;
+      if (a.empty() || !length(a, axis, viewport, v, fontSize)) return fallback;
       return v;
+    }
+    /** The same for an element whose own properties are applied to `ctx`. */
+    float lengthAttr(int node, const char* name, Axis axis, const Context& ctx, float fallback = 0.0f) const {
+      return lengthAttr(node, name, axis, ctx.viewport, fallback, ctx.style.fontSize);
     }
 
     /** A coordinate in a gradient or a clip's own units: in objectBoundingBox
@@ -1743,8 +1839,9 @@ private:
 
       // Opacity: folded into the paints for a shape that has only one of
       // fill and stroke -- exact, and free. Anything else is a layer, or the
-      // fill would show through its own stroke.
-      bool layer = local.opacity < 1.0f;
+      // fill would show through its own stroke. Under a mask the same: what
+      // is masked is the picture the element makes, not each piece of it.
+      bool layer = needsLayer(local);
       float folded = 1.0f;
       if (layer && isShape(n.name)) {
         const bool fills = ctx.style.fill.kind != Paint::None;
@@ -1786,16 +1883,27 @@ private:
       return -1;
     }
 
+    /** The `<mask>` an element's own mask names, or -1. */
+    int maskOf(const Local& local) const {
+      return local.mask >= 0 && nodes_[(size_t) local.mask].name == "mask" ? local.mask : -1;
+    }
+    /** The `<clipPath>` an element's own clip-path names, or -1. One naming
+     *  nothing that exists clips nothing -- what browsers do, though the
+     *  letter of SVG 1.1 says the element is not drawn. */
+    int clipOf(const Local& local) const {
+      return local.clipPath >= 0 && nodes_[(size_t) local.clipPath].name == "clipPath" ? local.clipPath : -1;
+    }
+
+    /** Whether what the element draws is one picture before it is put down:
+     *  shapes that overlap would show through each other otherwise. */
+    bool needsLayer(const Local& local) const { return local.opacity < 1.0f || maskOf(local) >= 0; }
+
     /** What an element's own clip-path, mask and opacity put round what it
      *  draws; false, and nothing to end, when it has none. `box` is what
      *  objectBoundingBox means where it is not to be measured. */
     bool beginGroup(int node, const Context& ctx, const Local& local, bool layer, int depth, bool inMask,
                     const Rect* box = nullptr) {
-      // A clip-path naming nothing that exists clips nothing -- what browsers
-      // do, though the letter of SVG 1.1 says the element is not drawn.
-      const int clip = local.clipPath >= 0 && nodes_[(size_t) local.clipPath].name == "clipPath"
-                           ? local.clipPath : -1;
-      const int mask = local.mask >= 0 && nodes_[(size_t) local.mask].name == "mask" ? local.mask : -1;
+      const int clip = clipOf(local), mask = maskOf(local);
       if (!layer && clip < 0 && mask < 0) return false;
       push(Op::Save);
       if (clip >= 0) emitClip(clip, node, ctx, depth, inMask, box);
@@ -1848,8 +1956,8 @@ private:
     /** A `<use>`'s x and y are the last step of its own transform, so its
      *  clip-path and mask move with what it draws. */
     void placeUse(int node, Context& ctx) const {
-      const float x = lengthAttr(node, "x", Axis::X, ctx.viewport);
-      const float y = lengthAttr(node, "y", Axis::Y, ctx.viewport);
+      const float x = lengthAttr(node, "x", Axis::X, ctx);
+      const float y = lengthAttr(node, "y", Axis::Y, ctx);
       ctx.transform = Transform::translation(x, y).then(ctx.transform);
     }
 
@@ -1857,8 +1965,8 @@ private:
      *  height, negative where it has none. */
     Rect useSize(int node, const Context& ctx) const {
       Rect size(0.0f, 0.0f, -1.0f, -1.0f);
-      if (hasAttribute(node, "width")) size.w = lengthAttr(node, "width", Axis::X, ctx.viewport, -1.0f);
-      if (hasAttribute(node, "height")) size.h = lengthAttr(node, "height", Axis::Y, ctx.viewport, -1.0f);
+      if (hasAttribute(node, "width")) size.w = lengthAttr(node, "width", Axis::X, ctx, -1.0f);
+      if (hasAttribute(node, "height")) size.h = lengthAttr(node, "height", Axis::Y, ctx, -1.0f);
       return size;
     }
 
@@ -1879,7 +1987,7 @@ private:
         Rect area;
         Context content;
         if (local.display && local.opacity > 0.0f && enterViewport(target, styled, size, area, content)) {
-          const bool layer = local.opacity < 1.0f;
+          const bool layer = needsLayer(local);
           // Its own clip-path and mask are in the units its content is drawn
           // in, inside its viewBox, as Chrome has them.
           Rect box;
@@ -1924,10 +2032,10 @@ private:
     bool enterViewport(int node, const Context& outer, const Rect& size, Rect& area, Context& content) const {
       // The x/y of a nested <svg> place it; a symbol's are its <use>'s.
       const bool nested = nodes_[(size_t) node].name == "svg";
-      const float x = nested ? lengthAttr(node, "x", Axis::X, outer.viewport) : 0.0f;
-      const float y = nested ? lengthAttr(node, "y", Axis::Y, outer.viewport) : 0.0f;
-      float w = size.w >= 0.0f ? size.w : lengthAttr(node, "width", Axis::X, outer.viewport, -1.0f);
-      float h = size.h >= 0.0f ? size.h : lengthAttr(node, "height", Axis::Y, outer.viewport, -1.0f);
+      const float x = nested ? lengthAttr(node, "x", Axis::X, outer) : 0.0f;
+      const float y = nested ? lengthAttr(node, "y", Axis::Y, outer) : 0.0f;
+      float w = size.w >= 0.0f ? size.w : lengthAttr(node, "width", Axis::X, outer, -1.0f);
+      float h = size.h >= 0.0f ? size.h : lengthAttr(node, "height", Axis::Y, outer, -1.0f);
       if (w < 0.0f) w = outer.viewport.w; // 100%
       if (h < 0.0f) h = outer.viewport.h;
       if (!(w > 0.0f) || !(h > 0.0f)) return false;
@@ -1959,18 +2067,18 @@ private:
     // ── Shapes ─────────────────────────────────────────────────────────────
 
     /** The shape's outline in its own user space, or empty. */
-    bool buildShape(int node, const Rect& viewport, Path& path) const {
+    bool buildShape(int node, const Context& ctx, Path& path) const {
       const std::string& name = nodes_[(size_t) node].name;
       if (name == "path") {
         parsePathData(attribute(node, "d"), path);
       } else if (name == "rect") {
-        const float x = lengthAttr(node, "x", Axis::X, viewport);
-        const float y = lengthAttr(node, "y", Axis::Y, viewport);
-        const float w = lengthAttr(node, "width", Axis::X, viewport);
-        const float h = lengthAttr(node, "height", Axis::Y, viewport);
+        const float x = lengthAttr(node, "x", Axis::X, ctx);
+        const float y = lengthAttr(node, "y", Axis::Y, ctx);
+        const float w = lengthAttr(node, "width", Axis::X, ctx);
+        const float h = lengthAttr(node, "height", Axis::Y, ctx);
         if (!(w > 0.0f) || !(h > 0.0f)) return false;
-        float rx = lengthAttr(node, "rx", Axis::X, viewport, -1.0f);
-        float ry = lengthAttr(node, "ry", Axis::Y, viewport, -1.0f);
+        float rx = lengthAttr(node, "rx", Axis::X, ctx, -1.0f);
+        float ry = lengthAttr(node, "ry", Axis::Y, ctx, -1.0f);
         // One radius given is both; neither is none; each at most half a side.
         if (rx < 0.0f && ry < 0.0f) rx = ry = 0.0f;
         else if (rx < 0.0f) rx = ry;
@@ -1980,26 +2088,27 @@ private:
         if (rx > 0.0f && ry > 0.0f) addRoundedRect(path, Rect(x, y, w, h), rx, ry);
         else path.addRect(Rect(x, y, w, h));
       } else if (name == "circle") {
-        const float cx = lengthAttr(node, "cx", Axis::X, viewport);
-        const float cy = lengthAttr(node, "cy", Axis::Y, viewport);
-        const float r = lengthAttr(node, "r", Axis::Other, viewport);
+        const float cx = lengthAttr(node, "cx", Axis::X, ctx);
+        const float cy = lengthAttr(node, "cy", Axis::Y, ctx);
+        const float r = lengthAttr(node, "r", Axis::Other, ctx);
         if (!(r > 0.0f)) return false;
         addEllipse(path, cx, cy, r, r);
       } else if (name == "ellipse") {
-        const float cx = lengthAttr(node, "cx", Axis::X, viewport);
-        const float cy = lengthAttr(node, "cy", Axis::Y, viewport);
-        float rx = lengthAttr(node, "rx", Axis::X, viewport, -1.0f);
-        float ry = lengthAttr(node, "ry", Axis::Y, viewport, -1.0f);
+        const float cx = lengthAttr(node, "cx", Axis::X, ctx);
+        const float cy = lengthAttr(node, "cy", Axis::Y, ctx);
+        float rx = lengthAttr(node, "rx", Axis::X, ctx, -1.0f);
+        float ry = lengthAttr(node, "ry", Axis::Y, ctx, -1.0f);
         if (rx < 0.0f) rx = ry; // SVG 2: auto is the other one
         if (ry < 0.0f) ry = rx;
         if (!(rx > 0.0f) || !(ry > 0.0f)) return false;
         addEllipse(path, cx, cy, rx, ry);
       } else if (name == "line") {
-        path.moveTo(lengthAttr(node, "x1", Axis::X, viewport), lengthAttr(node, "y1", Axis::Y, viewport));
-        path.lineTo(lengthAttr(node, "x2", Axis::X, viewport), lengthAttr(node, "y2", Axis::Y, viewport));
+        path.moveTo(lengthAttr(node, "x1", Axis::X, ctx), lengthAttr(node, "y1", Axis::Y, ctx));
+        path.lineTo(lengthAttr(node, "x2", Axis::X, ctx), lengthAttr(node, "y2", Axis::Y, ctx));
       } else if (name == "polyline" || name == "polygon") {
         std::vector<float> v = numbersIn(attribute(node, "points"));
-        if (v.size() < 4) return false;
+        // A polygon of one point is closed onto itself: a dot, with a cap.
+        if (v.size() < (name == "polygon" ? 2u : 4u)) return false;
         path.moveTo(v[0], v[1]);
         for (size_t i = 2; i + 1 < v.size(); i += 2) path.lineTo(v[i], v[i + 1]);
         if (name == "polygon") path.close();
@@ -2070,7 +2179,7 @@ private:
 
     void emitShape(int node, const Context& ctx, float opacity, bool inMask) {
       Path local;
-      if (!buildShape(node, ctx.viewport, local)) return;
+      if (!buildShape(node, ctx, local)) return;
       if (points_ + local.points().size() > kMaxPoints) {
         exhausted_ = true;
         return;
@@ -2199,6 +2308,7 @@ private:
       // The stops, offsets made monotonic as the spec asks: each at least the
       // one before.
       std::vector<ColourStop> stops;
+      const Base base = baseOf(stopsFrom);
       float last = 0.0f;
       for (int child : nodes_[(size_t) stopsFrom].children) {
         if (nodes_[(size_t) child].name != "stop") continue;
@@ -2206,12 +2316,11 @@ private:
         // so each stop is paid for from the style budget, every time: 60,000
         // stops filling 8,000 shapes, a 760 KB file, took 78 s and 3.7 GB.
         if (!spendStyle(0) || !spendReading(child)) return 0;
-        Context stopCtx = ctx;
-        Local local;
-        for (const Declaration* d : cascade(child)) {
-          if (!spendStyle(d->value.size())) break;
-          applyProperty(stopCtx, local, d->name, d->value);
-        }
+        // A stop inherits from its gradient, not from the shape it paints.
+        Context stopCtx;
+        stopCtx.style.color = base.color;
+        stopCtx.style.fontSize = base.fontSize;
+        const Local local = applyElement(child, stopCtx);
         float offset = 0.0f;
         const std::string& o = attribute(child, "offset");
         if (number(o, offset) && !o.empty() && trim(o).back() == '%') offset *= 0.01f;
@@ -2339,7 +2448,7 @@ private:
       }
       if (isShape(n.name)) {
         Path p;
-        if (buildShape(node, ctx.viewport, p)) e.add(geometryBounds(p.transformed(ctx.transform)));
+        if (buildShape(node, ctx, p)) e.add(geometryBounds(p.transformed(ctx.transform)));
       } else if (n.name == "text") {
         for (const TextRun& r : layoutText(node, ctx))
           if (!r.path.isEmpty()) e.add(geometryBounds(r.path.transformed(ctx.transform)));
@@ -2371,7 +2480,21 @@ private:
     }
 
     void emitClip(int clip, int element, const Context& ctx, int depth, bool inMask, const Rect* box) {
-      if (expanding(clip)) return;
+      if (depth > kMaxDepth || expanding(clip)) return;
+      active_.push_back(clip); // until its own clips are emitted: a clip that names itself ends here
+      emitClipShapes(clip, element, ctx, depth, inMask, box);
+      active_.pop_back();
+    }
+
+    void emitClipShapes(int clip, int element, const Context& ctx, int depth, bool inMask, const Rect* box) {
+      Context clipCtx = ctx;
+      inheritBase(clip, clipCtx.style); // or an em in it was one of the element clipped
+      const Local clipLocal = applyElement(clip, clipCtx);
+      // Its own clip-path cuts it down, in the units of the element it clips
+      // and without its own transform, as Chrome has it.
+      const int outer = clipOf(clipLocal);
+      if (outer >= 0 && spend(1)) emitClip(outer, element, ctx, depth + 1, inMask, box);
+
       // The clip's coordinates: the element's user space, or its bounding
       // box when clipPathUnits says so -- and the clipPath's own transform.
       Transform base = ctx.transform;
@@ -2390,25 +2513,36 @@ private:
       const std::string& ownTransform = attribute(clip, "transform");
       if (!ownTransform.empty()) base = parseTransform(ownTransform).then(base);
 
-      // Its shapes, each with its own transform and clip-rule. A <use> in a
-      // clip path may name a shape; groups are not allowed in one.
+      // Its shapes, each with its own transform, clip-rule and clip-path. A
+      // <use> in a clip path may name a shape; groups are not allowed in one.
       struct Piece {
         Path path;
         FillRule rule;
       };
-      std::vector<Piece> pieces;
-      active_.push_back(clip);
-      Context clipCtx = ctx;
-      clipCtx.transform = base;
-      const Local clipLocal = applyElement(clip, clipCtx);
+      struct ChildClip {
+        int clip, element;
+        Context ctx;
+      };
+      struct Child {
+        std::vector<Piece> pieces;    // one, or a text's runs
+        std::vector<ChildClip> clips; // its own, and a <use>'s target's
+      };
+      std::vector<Child> children;
+      size_t shapes = 0;
       clipCtx.transform = base; // the clipPath's transform is applied above, once
-      (void) clipLocal;
       for (int child : nodes_[(size_t) clip].children) {
         if (!spend(1) || !spendReading(child)) break;
         int shapeNode = child;
         Context c = clipCtx;
         Local l = applyElement(child, c);
         if (!l.display || !c.style.visible) continue;
+        Child made;
+        if (nodes_[(size_t) child].name == "use") {
+          const float x = lengthAttr(child, "x", Axis::X, c);
+          const float y = lengthAttr(child, "y", Axis::Y, c);
+          c.transform = Transform::translation(x, y).then(c.transform);
+        }
+        if (clipOf(l) >= 0) made.clips.push_back({clipOf(l), child, c});
         if (nodes_[(size_t) child].name == "text") {
           // Text clips as its glyphs: each run a piece, with the nonzero rule
           // glyphs are drawn for.
@@ -2417,56 +2551,69 @@ private:
               exhausted_ = true;
               break;
             }
-            if (run.visible) pieces.push_back({run.path.transformed(c.transform), FillRule::NonZero});
+            if (run.visible) made.pieces.push_back({run.path.transformed(c.transform), FillRule::NonZero});
           }
+          shapes += made.pieces.size();
+          if (!made.pieces.empty()) children.push_back(std::move(made));
           continue;
         }
         if (nodes_[(size_t) child].name == "use") {
           const int target = lookup(href(child));
           if (target < 0 || !isShape(nodes_[(size_t) target].name)) continue;
           if (!spendReading(target)) break;
-          const float x = lengthAttr(child, "x", Axis::X, ctx.viewport);
-          const float y = lengthAttr(child, "y", Axis::Y, ctx.viewport);
-          c.transform = Transform::translation(x, y).then(c.transform);
           l = applyElement(target, c);
           if (!l.display || !c.style.visible) continue;
+          if (clipOf(l) >= 0) made.clips.push_back({clipOf(l), target, c});
           shapeNode = target;
         }
         if (!isShape(nodes_[(size_t) shapeNode].name)) continue;
         Path p;
-        if (!buildShape(shapeNode, ctx.viewport, p)) continue;
+        if (!buildShape(shapeNode, c, p)) continue;
         if (points_ + p.points().size() > kMaxPoints) {
           exhausted_ = true;
           break;
         }
-        pieces.push_back({p.transformed(c.transform), c.style.clipRule});
+        made.pieces.push_back({p.transformed(c.transform), c.style.clipRule});
+        ++shapes;
+        children.push_back(std::move(made));
       }
-      active_.pop_back();
 
-      if (pieces.size() <= 1) {
+      const auto emitOwn = [&](const Child& child) {
+        for (const ChildClip& own : child.clips)
+          if (spend(1)) emitClip(own.clip, own.element, own.ctx, depth + 1, inMask, nullptr);
+      };
+      if (shapes <= 1) {
         // One shape is a clip Graphics does directly; none clips everything.
-        pushClipPath(pieces.empty() ? Path() : std::move(pieces[0].path),
-                     pieces.empty() ? FillRule::NonZero : pieces[0].rule);
+        if (shapes == 1) emitOwn(children[0]);
+        pushClipPath(shapes == 0 ? Path() : std::move(children[0].pieces[0].path),
+                     shapes == 0 ? FillRule::NonZero : children[0].pieces[0].rule);
         return;
       }
       // Several are their union, each with its own rule -- drawn opaque into
-      // a mask, where overlapping is simply more opaque.
+      // a mask, where overlapping is simply more opaque -- and each cut by
+      // its own clip-path first.
       push(Op::BeginMask);
-      for (Piece& piece : pieces) {
-        SvgShape shape;
-        points_ += piece.path.points().size();
-        shape.path = std::move(piece.path);
-        shape.fillRule = piece.rule;
-        out_.hidden_.push_back(std::move(shape));
-        push(Op::ClipShape, (int) out_.hidden_.size() - 1);
+      for (Child& child : children) {
+        if (!child.clips.empty()) {
+          push(Op::Save);
+          emitOwn(child);
+        }
+        for (Piece& piece : child.pieces) {
+          SvgShape shape;
+          points_ += piece.path.points().size();
+          shape.path = std::move(piece.path);
+          shape.fillRule = piece.rule;
+          out_.hidden_.push_back(std::move(shape));
+          push(Op::ClipShape, (int) out_.hidden_.size() - 1);
+        }
+        if (!child.clips.empty()) push(Op::Restore);
       }
       push(Op::EndMaskAlpha);
-      (void) inMask;
     }
 
     Rect shapeBounds(int node, const Context& ctx) const {
       Path p;
-      if (!buildShape(node, ctx.viewport, p)) return Rect();
+      if (!buildShape(node, ctx, p)) return Rect();
       return geometryBounds(p);
     }
 
@@ -2516,6 +2663,7 @@ private:
 
         Context content = ctx;
         content.style = Style{}; // a mask's content inherits from the mask, not the element
+        inheritBase(mask, content.style);
         const Local maskLocal = applyElement(mask, content);
         content.transform = ctx.transform;
         if (attribute(mask, "maskContentUnits") == "objectBoundingBox") {
@@ -3276,6 +3424,7 @@ private:
     mutable std::vector<std::vector<const Declaration*>> cascaded_; // cascade(), per node
     mutable std::vector<std::vector<Declaration>> own_; // an element's own declarations
     mutable std::vector<char> cascadeDone_;
+    mutable std::unordered_map<int, Base> bases_; // baseOf(), per node asked for
     mutable size_t styleWork_ = 0;
     mutable size_t readBytes_ = 0;
     mutable size_t measuredBytes_ = 0;
