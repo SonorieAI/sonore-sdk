@@ -212,43 +212,114 @@ inline double biquadMag2(double b0, double b1, double b2, double a1, double a2, 
   return d > 0.0 ? n / d : 0.0;
 }
 
-/** How far each of two designs strays from the analogue prototype: the worst
- *  power ratio, either way up, at a few frequencies around w0 and below 0.9 of
- *  Nyquist. Ratios rather than dB, so no logarithm in a function that runs
- *  every 16 samples while a band moves. */
-inline void worstMisses(Shape shape, double w0, double q, double gain, const double m[5],
-                        const double c[5], double& missM, double& missC) {
+/** A section turned upside down: 1/H, whose curve is the same in dB with the
+ *  sign changed. False where the result would not be stable. */
+inline bool reciprocalCoefficients(const double c[5], double r[5]) {
+  if (!(std::fabs(c[0]) > 1e-300)) return false;
+  const double g = 1.0 / c[0];
+  r[0] = g; r[1] = c[3] * g; r[2] = c[4] * g; r[3] = c[1] * g; r[4] = c[2] * g;
+  return std::fabs(r[4]) < 1.0 && std::fabs(r[3]) < 1.0 + r[4];
+}
+
+/** How far each of `count` designs strays from the analogue prototype: the
+ *  worst power ratio, either way up, at a few frequencies around w0 and below
+ *  0.9 of Nyquist. Ratios rather than dB, so no logarithm in a function that
+ *  runs every 16 samples while a band moves.
+ *
+ *  A shelf is measured at its own corners too, and wherever a design's zeros or
+ *  poles turn its curve: a dip between two fixed points went unseen, and the
+ *  worse design was the one used. */
+inline void worstMisses(Shape shape, double w0, double q, double gain, const double designs[][5], int count,
+                        double misses[]) {
   static const double kRatios[] = {0.125, 0.25, 0.5, 0.71, 1.0, 1.41, 2.0, 4.0};
   const double pi = 3.14159265358979323846;
-  missM = missC = 1.0;
-  for (double r : kRatios) {
+  for (int i = 0; i < count; ++i) misses[i] = 1.0;
+  auto measure = [&](double r) {
     const double w = r * w0;
-    if (w >= 0.9 * pi) break;
+    if (!(w < 0.9 * pi)) return;
     const double s = std::sin(0.5 * w);
     const double t = prototypeMag2(shape, r, q, gain);
-    if (!(t > 1e-12)) continue;
-    const double hm = biquadMag2(m[0], m[1], m[2], m[3], m[4], s * s);
-    const double hc = biquadMag2(c[0], c[1], c[2], c[3], c[4], s * s);
-    const double em = hm > 1e-300 ? (hm > t ? hm / t : t / hm) : 1e300;
-    const double ec = hc > 1e-300 ? (hc > t ? hc / t : t / hc) : 1e300;
-    if (em > missM) missM = em;
-    if (ec > missC) missC = ec;
+    if (!(t > 1e-12)) return;
+    for (int i = 0; i < count; ++i) {
+      const double* c = designs[i];
+      const double h = biquadMag2(c[0], c[1], c[2], c[3], c[4], s * s);
+      const double miss = h > 1e-300 ? (h > t ? h / t : t / h) : 1e300;
+      if (miss > misses[i]) misses[i] = miss;
+    }
+  };
+  for (double r : kRatios) measure(r);
+  if (shape != Shape::LowShelf && shape != Shape::HighShelf) return;
+  const double corner = std::sqrt(std::sqrt(gain));
+  measure(corner);
+  measure(1.0 / corner);
+  // The turning point of 1 + p1 z^-1 + p2 z^-2, squared, in sin²(w/2).
+  auto turn = [&](double p0, double p1, double p2) {
+    const double phi = (p0 * p1 + p1 * p2 + 4.0 * p0 * p2) / (8.0 * p0 * p2);
+    if (phi > 0.0 && phi < 1.0) measure(2.0 * std::asin(std::sqrt(phi)) / w0);
+  };
+  for (int i = 0; i < count; ++i) {
+    turn(designs[i][0], designs[i][1], designs[i][2]);
+    turn(1.0, designs[i][3], designs[i][4]);
+  }
+}
+
+/** A shelf from the three designs there are for it: the matched one, the
+ *  matched one of the opposite gain turned upside down, and the cookbook's.
+ *  High up, each is off by decibels where another is close, and which is which
+ *  changes with the gain. The closest is used; those within half a dB of it
+ *  share in it, so a gain that moves the choice moves the curve and does not
+ *  jump it. A mix of stable sections is stable: their a1 and a2 fill a
+ *  triangle. */
+inline void shelfCoefficients(Shape shape, double hz, double q, double gainDb, double fs, double c[5]) {
+  const double w0 = 2.0 * 3.14159265358979323846 * hz / fs, gain = std::pow(10.0, gainDb / 20.0);
+  double designs[3][5], opposite[5], misses[3], weights[3];
+  int count = 0;
+  if (matchedCoefficients(shape, hz, q, gainDb, fs, designs[0])) {
+    count = 1;
+    worstMisses(shape, w0, q, gain, designs, 1, misses);
+    if (misses[0] < 1.023) { // within a tenth of a dB, as most are: no need to look further
+      for (int k = 0; k < 5; ++k) c[k] = designs[0][k];
+      return;
+    }
+  }
+  const int measured = count;
+  if (matchedCoefficients(shape, hz, q, -gainDb, fs, opposite) && reciprocalCoefficients(opposite, designs[count]))
+    ++count;
+  cookbookCoefficients(shape, hz, q, gainDb, fs, designs[count++]);
+  worstMisses(shape, w0, q, gain, designs + measured, count - measured, misses + measured);
+  double least = misses[0], sum = 0.0;
+  for (int i = 1; i < count; ++i)
+    if (misses[i] < least) least = misses[i];
+  for (int i = 0; i < count; ++i) {
+    const double w = 1.0 - (misses[i] / least - 1.0) / 0.12; // 1.12 in power: half a dB
+    weights[i] = w > 0.0 ? w : 0.0;
+    sum += weights[i];
+  }
+  for (int k = 0; k < 5; ++k) {
+    c[k] = 0.0;
+    for (int i = 0; i < count; ++i) c[k] += weights[i] / sum * designs[i][k];
   }
 }
 
 /**
  * One band into one biquad: the matched design where it has a solution AND
- * is the closer of the two, the cookbook otherwise, with the frequency and Q
- * held where both stay finite.
+ * is the closest there is, another otherwise, with the frequency and Q held
+ * where all stay finite.
  *
  * A solution is not the same as a good one. The three-point fit lands
  * exactly on DC, w0 and Nyquist and can wander between them: a 15 kHz +12 dB
  * high shelf at 44.1 kHz read -5.45 dB at 8 kHz where the analogue shelf is
  * +1.1 (the cookbook: +0.2), a Q 2 shelf strayed 3 dB at 5 kHz, and a -12 dB
- * Q 2 bell at 18 kHz missed by 16 dB. For the gain shapes both designs are
+ * Q 2 bell at 18 kHz missed by 16 dB. For the gain shapes the designs are
  * measured against the prototype and the closer one is used -- which is the
- * matched design across almost all of the band, as before. ParametricEq and DynamicEq share it, so the two cannot disagree
- * about what a band IS.
+ * matched design across almost all of the band, as before. ParametricEq and
+ * DynamicEq share it, so the two cannot disagree about what a band IS.
+ *
+ * A bell's cut is its boost turned upside down, as the prototype's is. Fitted
+ * on its own, a deep high cut had its zeros a little below w0, between the
+ * frequencies it was measured at: 14 kHz Q 3 -18 dB at 48 kHz played -31 dB at
+ * 13.2 kHz where the analogue bell is -15, and a gain moved by 0.1 dB past the
+ * point where the choice changed jumped 24 dB there.
  *
  * DynamicEq used to have its own copy without the fallback, installing a
  * UNITY filter whenever matched() said no -- and matched() says no to every
@@ -266,20 +337,26 @@ inline void designCoefficients(Shape shape, float hz, float q, float gainDb, flo
   const double qq = q >= 0.05f ? (double) q : 0.05;
   if (!std::isfinite(gainDb)) gainDb = 0.0f;
   gainDb = clampf(gainDb, -200.0f, 200.0f);
-  double m[5];
-  if (useMatched && matchedCoefficients(shape, f, qq, gainDb, sr, m)) {
-    if (shape == Shape::Bell || shape == Shape::LowShelf || shape == Shape::HighShelf) {
-      double k[5];
-      cookbookCoefficients(shape, f, qq, gainDb, sr, k);
-      double missM = 1.0, missC = 1.0;
+  if (useMatched && (shape == Shape::LowShelf || shape == Shape::HighShelf)) {
+    shelfCoefficients(shape, f, qq, gainDb, sr, c);
+    return;
+  }
+  if (useMatched && shape == Shape::Bell && gainDb < 0.0f) {
+    double boost[5];
+    designCoefficients(shape, hz, q, -gainDb, sr, true, boost);
+    if (reciprocalCoefficients(boost, c)) return;
+  }
+  double d[2][5];
+  if (useMatched && matchedCoefficients(shape, f, qq, gainDb, sr, d[0])) {
+    int use = 0;
+    if (shape == Shape::Bell) {
+      cookbookCoefficients(shape, f, qq, gainDb, sr, d[1]);
+      double misses[2];
       worstMisses(shape, 2.0 * 3.14159265358979323846 * f / (double) sr, qq,
-                  std::pow(10.0, (double) gainDb / 20.0), m, k, missM, missC);
-      if (missC < missM) {
-        for (int i = 0; i < 5; ++i) c[i] = k[i];
-        return;
-      }
+                  std::pow(10.0, (double) gainDb / 20.0), d, 2, misses);
+      if (misses[1] < misses[0]) use = 1;
     }
-    for (int i = 0; i < 5; ++i) c[i] = m[i];
+    for (int i = 0; i < 5; ++i) c[i] = d[use][i];
     return;
   }
   cookbookCoefficients(shape, f, qq, gainDb, sr, c);

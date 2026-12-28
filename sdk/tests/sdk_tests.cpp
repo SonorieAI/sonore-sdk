@@ -40532,6 +40532,42 @@ static void testEqStaysOnTarget() {
   auto analogueDb = [](Shape shape, double f, double hz, double q, double gainDb) {
     return 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, f / hz, q, std::pow(10.0, gainDb / 20.0)));
   };
+  // Every tenth of a dB from -24 to +24: near the prototype at each, and never
+  // a jump from one to the next. The choice between the designs was made at
+  // eight frequencies, and a cut's misplaced zeros fell between two of them: a
+  // 14 kHz Q 3 -18 dB bell played -31 dB at 13.2 kHz where the analogue one is
+  // -15, and automated past the gain where the choice turned, it jumped 24 dB.
+  // High shelves missed by up to 12 dB and jumped 6.
+  for (Shape shape : {Shape::Bell, Shape::LowShelf, Shape::HighShelf}) {
+    constexpr int kPoints = 60;
+    double worst = 0.0, jump = 0.0;
+    for (double sr : {44100.0, 48000.0, 96000.0})
+      for (float hz : {200.0f, 3000.0f, 8000.0f, 12000.0f, 14000.0f, 18000.0f})
+        for (float q : {0.5f, 0.7071f, 1.0f, 1.42f}) {
+          double phi[kPoints], x[kPoints], last[kPoints];
+          for (int k = 0; k < kPoints; ++k) {
+            const double f = 1000.0 * std::pow(20.0, (double) k / (kPoints - 1));
+            x[k] = f / hz;
+            phi[k] = std::pow(std::sin(kTestPi * f / sr), 2.0);
+          }
+          for (int g = -240; g <= 240; ++g) {
+            double c[5];
+            sonore::eqdetail::designCoefficients(shape, hz, q, 0.1f * (float) g, (float) sr, true, c);
+            const double gain = std::pow(10.0, 0.1 * g / 20.0);
+            for (int k = 0; k < kPoints; ++k) {
+              const double h = 10.0 * std::log10(sonore::eqdetail::biquadMag2(c[0], c[1], c[2], c[3], c[4], phi[k]));
+              worst = std::max(worst, std::fabs(h - 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, x[k], q, gain))));
+              if (g > -240) jump = std::max(jump, std::fabs(h - last[k]));
+              last[k] = h;
+            }
+          }
+        }
+    char l[200];
+    std::snprintf(l, sizeof(l), "a %s swept from -24 to +24 dB stays near its prototype and never jumps (%.2f dB off at most, "
+                  "%.2f per tenth of a dB)", shape == Shape::Bell ? "bell" : shape == Shape::LowShelf ? "low shelf" : "high shelf",
+                  worst, jump);
+    check(worst < 3.0 && jump < 0.3, l);
+  }
   {
     sonore::Biquad b;
     b.setSampleRate(44100.0f);
