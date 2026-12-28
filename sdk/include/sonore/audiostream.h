@@ -227,8 +227,10 @@ private:
         if (riffSize == 0xffffffffu)
           riffSize = wavdetail::readU32(sizes) | (uint64_t) wavdetail::readU32(sizes + 4) << 32;
       }
-      if (wide && std::memcmp(chunk, "data", 4) == 0 && chunkSize == 0xffffffffu)
-        chunkSize = wideSize;
+      // In a plain WAV that is a program that streamed it and could not come
+      // back to fill the length in, and the file may be longer than it says.
+      if (std::memcmp(chunk, "data", 4) == 0 && chunkSize == 0xffffffffu)
+        chunkSize = wide ? wideSize : ~0ull;
       // Left at 0 by a recorder that never stopped: the rest of the file, and
       // not chunks to walk through.
       if (chunkSize == 0 && std::memcmp(chunk, "data", 4) == 0 &&
@@ -253,6 +255,9 @@ private:
         dataSize = chunkSize;
         haveData = true;
       }
+      // Nothing after the two is needed, and silence after them was walked
+      // through eight bytes at a time, as empty chunks.
+      if (haveFmt && dataSize > 0) break;
       pos = nextChunk(body, chunkSize, size);
       if (pos < 0) break;
     }
@@ -313,15 +318,16 @@ private:
       uint8_t chunk[8];
       if (!readAt(pos, chunk, 8)) break;
       // AIFF is big-endian throughout, including its chunk sizes.
-      uint32_t chunkSize = (uint32_t) ((chunk[4] << 24) | (chunk[5] << 16) |
-                                       (chunk[6] << 8) | chunk[7]);
+      uint64_t chunkSize = (uint32_t) chunk[4] << 24 | (uint32_t) chunk[5] << 16 |
+                           (uint32_t) chunk[6] << 8 | chunk[7];
       const int64_t body = pos + 8;
-      if (chunkSize <= 8 && std::memcmp(chunk, "SSND", 4) == 0 &&
-          wavdetail::neverFinished(formSize, (uint64_t) body + 8))
-        chunkSize = 0xffffffffu; // never filled in, as in a WAV
+      if (std::memcmp(chunk, "SSND", 4) == 0 &&
+          (chunkSize == 0xffffffffu ||
+           (chunkSize <= 8 && wavdetail::neverFinished(formSize, (uint64_t) body + 8))))
+        chunkSize = ~0ull; // never filled in, as in a WAV
       if (std::memcmp(chunk, "COMM", 4) == 0 && chunkSize >= 18) {
         uint8_t comm[32] = {0};
-        const size_t want = chunkSize < sizeof(comm) ? chunkSize : sizeof(comm);
+        const size_t want = chunkSize < sizeof(comm) ? (size_t) chunkSize : sizeof(comm);
         if (!readAt(body, comm, want)) break;
         channels_ = (uint16_t) ((comm[0] << 8) | comm[1]);
         declaredFrames = (uint64_t) ((uint32_t) comm[2] << 24 | (uint32_t) comm[3] << 16 |
@@ -342,9 +348,10 @@ private:
         const uint32_t offset = (uint32_t) ((ssnd[0] << 24) | (ssnd[1] << 16) | (ssnd[2] << 8) |
                                             ssnd[3]);
         dataOffset_ = (uint64_t) body + 8 + offset;
-        soundEnd = (uint64_t) body + chunkSize;
+        soundEnd = chunkSize == ~0ull ? chunkSize : (uint64_t) body + chunkSize;
         haveSsnd = true;
       }
+      if (haveComm && soundEnd > dataOffset_) break; // as in a WAV
       pos = nextChunk(body, chunkSize, size);
       if (pos < 0) break;
     }

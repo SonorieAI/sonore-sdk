@@ -39,12 +39,23 @@
 // doing something nobody asked for. The file is opened as a byte stream
 // (MFCreateFile), which only knows the file system.
 //
+// ── The length an M4A was encoded at ────────────────────────────────────────
+//
+// An AAC encoder puts a run-up before the sound, 1024 samples or 2112, and
+// fills its last packet, and the file says how much of each. Core Audio leaves
+// them out; Media Foundation hands them over as sound, so a loop started 23 ms
+// late on Windows alone and did not close. They are taken off here, from what
+// the container says (encodedSpanIn). A raw ADTS stream and a WMA say nothing,
+// and keep theirs.
+//
 // Offline-only, like every reader here: these allocate, block on disk and run
 // a decoder, so they belong on a loader thread, never in process().
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -90,6 +101,209 @@ inline bool fail(WavData* out, std::string* error, const char* why) {
  *  readily as ours would. */
 inline bool roomFor(const std::vector<float>& dst, size_t count, size_t maxSamples) {
   return count <= maxSamples && dst.size() <= maxSamples - count;
+}
+
+/** Where in all that an MP4's sound track decodes to the sound is that was
+ *  encoded: `length` samples from `start` on, of `whole`, at `rate`. */
+struct EncodedSpan {
+  uint64_t start = 0, length = 0, whole = 0;
+  uint32_t rate = 0;
+};
+
+inline uint32_t mp4U32(const uint8_t* p) {
+  return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | (uint32_t) p[3];
+}
+inline uint64_t mp4U64(const uint8_t* p) { return (uint64_t) mp4U32(p) << 32 | mp4U32(p + 4); }
+
+/** `visit(type, body, size)` for each of the boxes that `size` bytes hold. */
+template <typename Visit> inline void eachMp4Box(const uint8_t* p, size_t size, Visit&& visit) {
+  while (size >= 8) {
+    uint64_t length = mp4U32(p);
+    size_t head = 8;
+    if (length == 1 && size >= 16) {
+      length = mp4U64(p + 8);
+      head = 16;
+    }
+    if (length == 0) length = size; // the last one, and as long as there is
+    if (length < head || length > size) return;
+    visit(p + 4, p + head, (size_t) length - head);
+    p += length;
+    size -= (size_t) length;
+  }
+}
+
+/** iTunes's own note of the same, in files from before it wrote edit lists: a
+ *  text of hexadecimal numbers, of which the second is the run-up, the third
+ *  the filling and the fourth what is between them. */
+inline bool iTunesSpanIn(const uint8_t* moov, size_t size, EncodedSpan* span) {
+  static const char name[] = "iTunSMPB";
+  const uint8_t* const end = moov + size;
+  const uint8_t* at = std::search(moov, end, name, name + 8);
+  if (end - at < 8 + 16) return false;
+  at += 8; // and the value's box follows: its head, its type and its language
+  const uint64_t length = mp4U32(at);
+  if (length < 16 || length > (uint64_t) (end - at) || std::memcmp(at + 4, "data", 4) != 0) return false;
+  uint64_t number[4] = {};
+  const uint8_t* p = at + 16;
+  const uint8_t* const stop = at + length;
+  for (uint64_t& n : number) {
+    while (p < stop && *p == ' ') ++p;
+    int digits = 0;
+    for (; p < stop && digits < 16; ++p, ++digits) {
+      const int c = *p;
+      const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+      if (digit < 0) break;
+      n = n << 4 | (uint64_t) digit;
+    }
+    if (digits == 0) return false;
+  }
+  if (number[1] >= span->whole || number[3] == 0 || number[3] > span->whole - number[1]) return false;
+  span->start = number[1];
+  span->length = number[3];
+  return true;
+}
+
+/**
+ * Read it from the `size` bytes of an MP4's moov box. False where nothing is
+ * to be taken off: no AAC track or several sound tracks, no edit list and no
+ * iTunes note, or an edit list of more than one piece, which somebody cut and
+ * which is played whole, as it was.
+ */
+inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
+  const auto is = [](const uint8_t* type, const char* name) { return std::memcmp(type, name, 4) == 0; };
+  // mvhd and mdhd both: two times of 32 bits or 64 before it.
+  const auto timescale = [](const uint8_t* body, size_t n) {
+    const size_t at = n > 0 && body[0] == 1 ? 20 : 12;
+    return n >= at + 4 ? mp4U32(body + at) : 0u;
+  };
+  struct Track {
+    bool sound = false, aac = false;
+    uint32_t rate = 0;
+    uint64_t samples = 0, editLength = 0, editStart = 0;
+    uint32_t edits = 0, entries = 0;
+  };
+  uint32_t movieRate = 0;
+  int sounds = 0;
+  Track track; // the last sound track, which is to be the only one
+  eachMp4Box(moov, size, [&](const uint8_t* type, const uint8_t* body, size_t n) {
+    if (is(type, "mvhd")) movieRate = timescale(body, n);
+    if (!is(type, "trak")) return;
+    Track t;
+    const auto table = [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (is(what, "stsd") && bytes >= 16) t.aac = is(b + 12, "mp4a");
+      if (!is(what, "stts") || bytes < 8) return;
+      const uint64_t runs = (std::min)((uint64_t) mp4U32(b + 4), (uint64_t) (bytes - 8) / 8);
+      for (uint64_t i = 0; i < runs && t.samples < (uint64_t) 1 << 62; ++i)
+        t.samples += (uint64_t) mp4U32(b + 8 + i * 8) * mp4U32(b + 12 + i * 8);
+    };
+    const auto media = [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (is(what, "mdhd")) t.rate = timescale(b, bytes);
+      if (is(what, "hdlr") && bytes >= 12) t.sound = is(b + 8, "soun");
+      if (is(what, "minf"))
+        eachMp4Box(b, bytes, [&](const uint8_t* inner, const uint8_t* c, size_t m) {
+          if (is(inner, "stbl")) eachMp4Box(c, m, table);
+        });
+    };
+    const auto edit = [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (!is(what, "elst") || bytes < 8) return;
+      const bool wide = b[0] == 1;
+      const size_t entry = wide ? 20 : 12;
+      t.entries = mp4U32(b + 4);
+      for (uint64_t i = 0; i < t.entries && i < (bytes - 8) / entry; ++i) {
+        const uint8_t* e = b + 8 + i * entry;
+        const int64_t from = wide ? (int64_t) mp4U64(e + 8) : (int64_t) (int32_t) mp4U32(e + 4);
+        if (from < 0) continue; // silence before it, which nothing here plays
+        ++t.edits;
+        t.editStart = (uint64_t) from;
+        t.editLength = wide ? mp4U64(e) : mp4U32(e);
+      }
+    };
+    eachMp4Box(body, n, [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (is(what, "mdia")) eachMp4Box(b, bytes, media);
+      if (is(what, "edts")) eachMp4Box(b, bytes, edit);
+    });
+    if (!t.sound) return;
+    ++sounds;
+    track = t;
+  });
+  if (sounds != 1 || !track.aac || track.rate == 0 || track.samples == 0) return false;
+
+  EncodedSpan span;
+  span.whole = track.samples;
+  span.rate = track.rate;
+  if (track.entries == 0) {
+    if (!iTunesSpanIn(moov, size, &span)) return false;
+  } else {
+    if (track.edits != 1 || track.editStart >= span.whole) return false;
+    span.start = track.editStart;
+    span.length = span.whole - span.start;
+    // The edit's own length is in the movie's units, a millisecond as often as
+    // not: too coarse to cut a sound at, and used where it says less than the
+    // samples do by more than that. 0 is a length nobody filled in.
+    const double unit = movieRate > 0 ? (double) track.rate / movieRate : 0.0;
+    const double says = (double) track.editLength * unit;
+    if (says >= 1.0 && says + (unit > 1.0 ? unit : 0.0) + 0.5 < (double) span.length)
+      span.length = (uint64_t) (says + 0.5);
+  }
+  *out = span;
+  return true;
+}
+
+/** The same for the file at `path`: false for one that is not an MP4. */
+inline bool encodedSpanOf(const char* path, EncodedSpan* out) {
+  std::FILE* f = ::sonore::pathio::open(path, "rb");
+  if (!f) return false;
+  const auto seek = [f](uint64_t to) {
+#if defined(_WIN32)
+    return _fseeki64(f, (long long) to, SEEK_SET) == 0;
+#else
+    return fseeko(f, (off_t) to, SEEK_SET) == 0;
+#endif
+  };
+  bool found = false;
+  uint64_t pos = 0;
+  // A real one has a handful of these; the count keeps a made-up one of
+  // millions from being walked.
+  for (int boxes = 0; boxes < 1000; ++boxes) {
+    uint8_t head[16];
+    if (!seek(pos) || std::fread(head, 1, 8, f) != 8) break;
+    if (boxes == 0 && std::memcmp(head + 4, "ftyp", 4) != 0) break;
+    uint64_t length = mp4U32(head), headSize = 8;
+    if (length == 1) {
+      if (std::fread(head + 8, 1, 8, f) != 8) break;
+      length = mp4U64(head + 8);
+      headSize = 16;
+    }
+    if (length < headSize || length > (uint64_t) 1 << 62) break; // 0 is the rest of the file, and the last
+    if (std::memcmp(head + 4, "moov", 4) == 0) {
+      const uint64_t bytes = length - headSize;
+      std::vector<uint8_t> moov;
+      found = bytes <= (uint64_t) 64 << 20 && ::sonore::pathio::ifMemoryAllows([&] {
+        moov.resize((size_t) bytes);
+        return std::fread(moov.data(), 1, moov.size(), f) == moov.size();
+      }) && encodedSpanIn(moov.data(), moov.size(), out);
+      break;
+    }
+    pos += length;
+  }
+  std::fclose(f);
+  return found;
+}
+
+/** Leave the encoded sound of what `samples` decoded to. As it is when that is
+ *  less than the whole track: a decoder that has taken the run-up off. */
+inline void keepSpan(std::vector<float>& samples, uint32_t channels, uint32_t rate, const EncodedSpan& span) {
+  if (channels == 0 || span.rate == 0) return;
+  // HE-AAC decodes to twice the rate its track is counted in. Held to what a
+  // uint64_t has room for: the counts are the file's to say.
+  const auto scaled = [&](uint64_t n) {
+    return (uint64_t) (std::min)((double) n * rate / span.rate + 0.5, 9.0e18);
+  };
+  const uint64_t frames = samples.size() / channels;
+  const uint64_t start = scaled(span.start), end = scaled(span.start + span.length);
+  if (frames < scaled(span.whole) || end <= start || end > frames) return;
+  samples.resize((size_t) end * channels);
+  samples.erase(samples.begin(), samples.begin() + (std::ptrdiff_t) ((size_t) start * channels));
 }
 
 #if defined(_WIN32)
@@ -328,6 +542,8 @@ inline bool readMediaFoundation(const char* path, WavData* out, std::string* err
     }
     if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
   }
+  EncodedSpan span;
+  if (encodedSpanOf(path, &span)) keepSpan(dst, fmt.channels, fmt.rate, span);
   if (dst.empty()) return fail(out, error, "the file decoded to no audio");
   out->numChannels = (uint16_t) fmt.channels;
   out->sampleRate = fmt.rate;

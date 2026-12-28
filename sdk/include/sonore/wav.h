@@ -277,6 +277,9 @@ template <typename ReadAt> bool findCafAudio(uint64_t size, ReadAt&& readAt, Aud
       if (!readAt(pos, desc, sizeof(desc))) break;
       described = true;
     }
+    // Nothing after the two is needed, and silence after them was walked
+    // through twelve bytes at a time, as empty chunks.
+    if (described && out->bytes > 0) break;
     pos += length;
   }
   if (!described || !found) return refuse("the CAF file has no desc or data chunk");
@@ -508,6 +511,7 @@ inline bool readWav(const void* fileData, size_t size, WavData* out,
       data = bytes + body;
       dataSize = chunkSize;
     }
+    if (rate && dataSize > 0) break; // the sound and what it is, the first of each, as the streaming reader
     pos = body + chunkSize + (chunkSize & 1); // chunks are word-aligned
   }
 

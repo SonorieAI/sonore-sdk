@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include <sonore/graph.h>
 #include <sonore/host.h>
 
 #if defined(_WIN32)
@@ -1537,6 +1538,51 @@ static void checkSpeakers(const std::string& fixtureBundle) {
   }
 }
 
+/** A stereo plugin on a mono track. Its right input was a buffer nobody
+ *  filled, so one that sums its sides was at half its level, in this format
+ *  alone. */
+static void checkMonoTrack(const std::string& fixtureBundle) {
+  std::printf("── A stereo LV2 plugin on a mono track ──\n");
+  const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-sum", R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<urn:sonore:test:lv2-sum> a lv2:Plugin ;
+  doap:name "Sonore LV2 Sum Fixture" ;
+  lv2:binary <BINARY> ;
+  lv2:port [ a lv2:AudioPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol "l" ; lv2:name "L" ] ,
+    [ a lv2:AudioPort , lv2:InputPort ; lv2:index 1 ; lv2:symbol "r" ; lv2:name "R" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 2 ; lv2:symbol "ol" ; lv2:name "OL" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 3 ; lv2:symbol "or" ; lv2:name "OR" ] .
+)TTL");
+  const auto found = sonore::host::describeFile(bundle);
+  auto plugin = found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  std::vector<float> l(64, 0.5f), r(64, 0.25f);
+  float* ch[2] = {l.data(), r.data()};
+  sonore::AudioBlock<float> mono(ch, 1, 64), stereo(ch, 2, 64);
+  char line[200];
+  const bool ready = plugin && plugin->prepare(48000.0, 64, 1);
+  if (ready) plugin->process(mono, nullptr);
+  std::snprintf(line, sizeof(line), "prepared for one channel, it hears the track in both its inputs (%g of 0.5)",
+                (double) l[63]);
+  check(ready && l[0] == 0.5f && l[63] == 0.5f, line);
+  // Two of the caller's all the same: each its own, and nothing left of the last block.
+  std::fill(l.begin(), l.end(), 0.5f);
+  if (ready) plugin->process(stereo, nullptr);
+  check(ready && l[63] == 0.375f, "...and given two channels, hears both of them");
+  if (plugin) plugin->release();
+  plugin.reset();
+
+  sonore::host::PluginGraph graph;
+  const auto node = found.size() == 1 ? graph.addNode(sonore::host::loadPlugin(found.front())) : 0;
+  std::fill(l.begin(), l.end(), 0.5f);
+  const bool wired = found.size() == 1 && graph.connect(sonore::host::PluginGraph::kInput, node) &&
+                     graph.connect(node, sonore::host::PluginGraph::kOutput) && graph.prepare(48000.0, 64, 1);
+  if (wired) graph.process(mono);
+  check(wired && l[63] == 0.5f, "...and in a mono graph the same");
+  graph.release();
+  removeBundle(bundle);
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   if (argc < 2) {
@@ -1630,6 +1676,7 @@ int main(int argc, char** argv) {
   plugin->release();
   plugin.reset();
 
+  checkMonoTrack(argv[1]);
   checkStateAcrossVersions(argv[1]);
   checkRanges(argv[1]);
   checkSettings(argv[1]);

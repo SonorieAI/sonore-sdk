@@ -415,6 +415,8 @@ struct App {
   bool paramsInitialised = false;
   /** What the session's file holds, so an unchanged sound is not written. */
   std::vector<uint8_t> savedSession;
+  /** That file is there and could not be read: it is not written over. */
+  bool sessionUnread = false;
   /** --verify, which asks about the plugin and not about its licence: a
    *  demo's hiss is not the silence it checks for, and nothing it renders is
    *  heard or kept. Only a licensed build reads it. */
@@ -751,7 +753,7 @@ inline App*& sessionOwner() {
  *  Nothing without a session. True when the file holds it. */
 inline bool saveSession() {
   App* app = sessionOwner();
-  if (!app) return false;
+  if (!app || app->sessionUnread) return false;
   std::vector<uint8_t> blob;
   if (!clapwrap::captureStateBlob(&app->instance, blob)) return false;
   if (blob == app->savedSession) return true;
@@ -761,18 +763,30 @@ inline bool saveSession() {
 }
 
 /** [main-thread] Begin a session, before any device opens: the sound the last
- *  one ended with, or the plugin's defaults when there is none, when it cannot
- *  be read, or when `fresh` asks for them. True when a sound came back. */
+ *  one ended with, or the plugin's defaults when there is none, when it is
+ *  damaged, or when `fresh` asks for them. True when a sound came back. A file
+ *  that is there and will not be read, because another program has it, is left
+ *  as it is: the defaults, and nothing is saved over it. */
 inline bool beginSession(App& app, bool fresh) {
   initialiseParams(app);
   sessionOwner() = &app;
+  app.sessionUnread = false;
   if (fresh) return false;
-  std::FILE* f = ::sonore::pathio::open(sessionPath().c_str(), "rb");
-  if (!f) return false;
+  const auto unread = [&app] {
+    app.sessionUnread = true;
+    std::fprintf(stderr, "[sonore] the last session is there but could not be opened (is another program using it?); "
+                         "starting from the defaults, and not saving over it\n");
+    return false;
+  };
+  bool exists = false;
+  std::FILE* f = ::sonore::pathio::openSettled(sessionPath().c_str(), &exists);
+  if (!f) return exists && unread();
   // A blob that is cut short or damaged is refused whole, with nothing applied.
   const bool loaded = clapwrap::loadStateBody(
       &app.instance, [f](void* data, size_t size) -> size_t { return std::fread(data, 1, size, f); });
+  const bool refused = std::ferror(f) != 0;
   std::fclose(f);
+  if (!loaded && refused) return unread();
   if (!loaded) {
     std::fprintf(stderr, "[sonore] the last session could not be read; starting from the defaults\n");
     return false;
@@ -783,7 +797,7 @@ inline bool beginSession(App& app, bool fresh) {
 
 /** [main-thread] The window has closed: keep the sound, and end the session. */
 inline void endSession() {
-  if (sessionOwner() && !saveSession())
+  if (sessionOwner() && !sessionOwner()->sessionUnread && !saveSession())
     std::fprintf(stderr, "[sonore] the session could not be saved\n");
   sessionOwner() = nullptr;
 }
@@ -2975,20 +2989,15 @@ inline bool captureWindow(HWND hwnd, const char* path) {
   bi.biBitCount = 32;
   bi.biCompression = BI_RGB;
   std::vector<unsigned char> pixels((size_t) w * h * 4);
-  GetDIBits(mem, bmp, 0, (UINT) h, pixels.data(), (BITMAPINFO*) &bi, DIB_RGB_COLORS);
+  const bool grabbed = GetDIBits(mem, bmp, 0, (UINT) h, pixels.data(), (BITMAPINFO*) &bi, DIB_RGB_COLORS) != 0;
   BITMAPFILEHEADER fh{};
   fh.bfType = 0x4D42;
   fh.bfOffBits = sizeof(fh) + sizeof(bi);
   fh.bfSize = fh.bfOffBits + (DWORD) pixels.size();
-  std::FILE* f = ::sonore::pathio::open(path, "wb");
-  bool ok = false;
-  if (f) {
-    std::fwrite(&fh, sizeof(fh), 1, f);
-    std::fwrite(&bi, sizeof(bi), 1, f);
-    std::fwrite(pixels.data(), 1, pixels.size(), f);
-    std::fclose(f);
-    ok = true;
-  }
+  unsigned char head[sizeof(fh) + sizeof(bi)];
+  std::memcpy(head, &fh, sizeof(fh));
+  std::memcpy(head + sizeof(fh), &bi, sizeof(bi));
+  const bool ok = grabbed && ::sonore::pathio::writeWhole(path, head, sizeof(head), pixels.data(), pixels.size());
   SelectObject(mem, old);
   DeleteObject(bmp);
   DeleteDC(mem);
@@ -3813,13 +3822,10 @@ int main(int argc, char** argv) {
     // comes out is what actually runs -- not a reconstruction of it.
     std::string page = "<script>" + sonore::bridgeScript(kDesc) + "</script>";
     page += sonore::clapwrap::uiHtml();
-    FILE* f = ::sonore::pathio::open(opt.dumpUi, "wb");
-    if (!f) {
+    if (!::sonore::pathio::writeWhole(opt.dumpUi, page.data(), page.size())) {
       std::fprintf(stderr, "[sonore] could not write %s\n", opt.dumpUi);
       return 1;
     }
-    std::fwrite(page.data(), 1, page.size(), f);
-    std::fclose(f);
     std::printf("[sonore] wrote %s (%zu bytes)\n", opt.dumpUi, page.size());
     return 0;
   }

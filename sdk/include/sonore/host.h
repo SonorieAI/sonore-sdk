@@ -9534,6 +9534,14 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     else std::memset(inPtrs_[c], 0, frames * sizeof(float));
     std::memset(outPtrs_[c], 0, frames * sizeof(float));
   }
+  // And on the main inputs past the channels this was prepared for: a stereo
+  // plugin on a mono track had silence in its right one.
+  for (const detail::Lv2Port& p : ports_) {
+    if (!p.isAudio || !p.isInput || p.bus != 0 || p.channel < channels_) continue;
+    const uint32_t from = chans == 1 ? 0 : p.channel;
+    if (from < chans) std::memcpy(p.block, io.getChannelPointer(from), frames * sizeof(float));
+    else std::memset(p.block, 0, frames * sizeof(float));
+  }
 
   // Once, or in parts, each from where a parameter moves to where the next
   // does: a control port has one value for a run.

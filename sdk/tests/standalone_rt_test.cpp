@@ -17,6 +17,11 @@
 
 #include "temp_path.h"
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -316,6 +321,47 @@ int main() {
             "an unchanged sound is not written again, and --fresh starts from the defaults");
       sessionOwner() = nullptr;
 
+      // There, and another program has it: a scanner, or a backup. It was
+      // taken for none, and the defaults saved over it as the window closed.
+      {
+        const auto kept = std::filesystem::file_size(sessionPath());
+#if defined(_WIN32)
+        const HANDLE holder = CreateFileW(std::filesystem::u8path(sessionPath()).c_str(), GENERIC_READ, 0, nullptr,
+                                          OPEN_EXISTING, 0, nullptr);
+        const bool held = holder != INVALID_HANDLE_VALUE;
+        const auto letGo = [holder] { CloseHandle(holder); };
+#else
+        ::chmod(sessionPath().c_str(), 0);
+        const bool held = ::access(sessionPath().c_str(), R_OK) != 0; // not for an administrator
+        const auto letGo = [] { ::chmod(sessionPath().c_str(), 0644); };
+#endif
+        auto shut = fresh();
+        const bool defaults = !beginSession(*shut, false) && shut->instance.params[0] == was;
+        letGo();
+        check(!held || (sessionOwner() == shut.get() && !saveSession()),
+              "a program whose session is held is still the one a log-out finishes the MIDI file of");
+        endSession();
+        auto after = fresh();
+        const bool whole = std::filesystem::file_size(sessionPath()) == kept && beginSession(*after, false) &&
+                           after->instance.params[0] == left;
+        sessionOwner() = nullptr;
+        check(!held || (defaults && whole), "one that cannot be opened is not taken for none, and not saved over");
+#if defined(_WIN32)
+        // Held for a moment only.
+        const HANDLE brief = CreateFileW(std::filesystem::u8path(sessionPath()).c_str(), GENERIC_READ, 0, nullptr,
+                                         OPEN_EXISTING, 0, nullptr);
+        std::thread lets([brief] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(60));
+          CloseHandle(brief);
+        });
+        auto waited = fresh();
+        const bool came = beginSession(*waited, false) && waited->instance.params[0] == left;
+        lets.join();
+        sessionOwner() = nullptr;
+        check(came, "and held only for a moment, it is waited for");
+#endif
+      }
+
       // Half a file, as a full disk or a failing one leaves.
       std::filesystem::resize_file(sessionPath(), std::filesystem::file_size(sessionPath()) / 2);
       auto fourth = fresh();
@@ -328,6 +374,25 @@ int main() {
       check(refused && !std::filesystem::exists(sessionPath()),
             "a damaged one opens on the defaults, and a render leaves none behind");
     }
+#if defined(_WIN32)
+    // --shot, of a window nobody sees: a picture whose every byte was refused
+    // was reported as written.
+    {
+      const std::string shot = std::string(scratch) + "\\shot.bmp";
+      std::filesystem::create_directories(scratch);
+      const HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 120, 80, nullptr, nullptr,
+                                          GetModuleHandleW(nullptr), nullptr);
+      const bool wrote = window && captureWindow(window, shot.c_str());
+      const auto size = wrote ? std::filesystem::file_size(shot) : 0;
+      const HANDLE file = CreateFileA(shot.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      nullptr, OPEN_EXISTING, 0, nullptr);
+      const bool locked = LockFile(file, 0, 0, 1 << 30, 0) != 0;
+      const bool refused = window && !captureWindow(window, shot.c_str());
+      CloseHandle(file);
+      DestroyWindow(window);
+      check(size == 54u + 120u * 80u * 4u && locked && refused, "a screenshot that could not be written says so");
+    }
+#endif
     std::error_code ec;
     std::filesystem::remove_all(scratch, ec);
   }

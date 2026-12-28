@@ -906,14 +906,14 @@ inline bool readPresetFile(const std::string& path, PresetFileContents* out, std
   return false;
 }
 
-/**
- * The metadata alone, for listing a folder: the header, the metadata and the
- * first bytes of the state, never the rest. Everything a list shows is
- * checked; the checksum, which needs the whole file, is checked when the
- * preset is loaded.
- */
-inline bool readPresetMetadata(const std::string& path, PresetMetadata* out, std::string* why = nullptr) {
-  using namespace detail::presets;
+namespace detail {
+namespace presets {
+
+/** readPresetMetadata(), which also says whether it was refused for not being
+ *  read: `unread` is the file that would not open, or whose bytes would not
+ *  come. That is no word on what is in it, and it may read the next time. */
+inline bool readHead(const std::string& path, PresetMetadata* out, std::string* why, bool* unread) {
+  *unread = true;
   // One open for all of it: the header says how much metadata follows, and
   // the rest is read on from there. It was two, the second reading the file
   // again from its start, each after a stat of its own.
@@ -925,8 +925,14 @@ inline bool readPresetMetadata(const std::string& path, PresetMetadata* out, std
   }
   std::vector<uint8_t> head(kHeaderBytes);
   head.resize(std::fread(head.data(), 1, kHeaderBytes, f));
+  if (head.size() < kHeaderBytes && head.size() < total) {
+    std::fclose(f);
+    if (why) *why = "the file could not be read";
+    return false;
+  }
   if (head.size() < kHeaderBytes || total < kHeaderBytes + kTrailerBytes) {
     std::fclose(f);
+    *unread = false;
     if (why) *why = "too short to be a preset file";
     return false;
   }
@@ -936,8 +942,14 @@ inline bool readPresetMetadata(const std::string& path, PresetMetadata* out, std
     const size_t more = (size_t) metaSize + 4;
     head.resize(kHeaderBytes + more);
     head.resize(kHeaderBytes + std::fread(head.data() + kHeaderBytes, 1, more, f));
+    if (head.size() < kHeaderBytes + more && head.size() < total) {
+      std::fclose(f);
+      if (why) *why = "the file could not be read";
+      return false;
+    }
   }
   std::fclose(f);
+  *unread = false;
   uint64_t stateSize = 0;
   if (!decodeHead(head.data(), head.size(), total, out, nullptr, nullptr, &stateSize, why)) return false;
   if (stateSize < 12 || head.size() < kHeaderBytes + (size_t) metaSize + 4 ||
@@ -946,6 +958,20 @@ inline bool readPresetMetadata(const std::string& path, PresetMetadata* out, std
     return false;
   }
   return true;
+}
+
+} // namespace presets
+} // namespace detail
+
+/**
+ * The metadata alone, for listing a folder: the header, the metadata and the
+ * first bytes of the state, never the rest. Everything a list shows is
+ * checked; the checksum, which needs the whole file, is checked when the
+ * preset is loaded.
+ */
+inline bool readPresetMetadata(const std::string& path, PresetMetadata* out, std::string* why = nullptr) {
+  bool unread = false;
+  return detail::presets::readHead(path, out, why, &unread);
 }
 
 /** Write a preset file through a temporary and a rename. What the reader would
@@ -1204,7 +1230,8 @@ inline bool syncFactoryPresetFiles(const std::string& folder, const std::vector<
  * whether anything changed, which is how a preset copied in from outside --
  * by a file manager, a sync client, a friend's zip -- appears without the
  * plugin being reopened. Unchanged files are not read twice: a file is known
- * by its path, size and time, and only a new or changed one is opened.
+ * by its path, size and time, and only a new or changed one is opened -- and
+ * one that could not be read, which another program may have had to itself.
  *
  * Every operation that changes the folder rescans before returning, so the
  * list is never older than the last thing done to it. MAIN THREAD.
@@ -1293,7 +1320,8 @@ public:
    *  reference is stale after one -- also after one that was refused. */
   const std::vector<Entry>& entries() const { return entries_; }
   /** The files with the preset extension the last rescan() did not list,
-   *  each with its reason: damaged, not a preset, another plugin's. */
+   *  each with its reason: damaged, not a preset, another plugin's, or not to
+   *  be read just now, which the next rescan() tries again. */
   const std::vector<Refusal>& refused() const { return refused_; }
 
   /**
@@ -1317,7 +1345,7 @@ public:
         const auto hit = byPath.find(f.path);
         if (hit != byPath.end()) {
           const Cached& c = cache_[hit->second];
-          if (c.size == f.sizeInBytes && c.modified == f.modifiedTime) known = &c;
+          if (!c.unread && c.size == f.sizeInBytes && c.modified == f.modifiedTime) known = &c;
         }
         Cached c;
         if (known) {
@@ -1326,7 +1354,7 @@ public:
           c.path = f.path;
           c.size = f.sizeInBytes;
           c.modified = f.modifiedTime;
-          c.ok = readPresetMetadata(f.path, &c.metadata, &c.reason);
+          c.ok = detail::presets::readHead(f.path, &c.metadata, &c.reason, &c.unread);
           if (c.ok && !pluginId_.empty() && c.metadata.pluginId != pluginId_) {
             c.ok = false;
             c.reason = "it is a preset for another plugin (" + c.metadata.pluginId + ")";
@@ -1394,12 +1422,16 @@ public:
 
   /** Whether a preset other than `except` already has this name, ignoring
    *  ASCII case: two presets the user cannot tell apart in a list are one
-   *  mistake waiting to be made. */
+   *  mistake waiting to be made. A file that could not be read just now has
+   *  the name it is called by. */
   bool nameExists(const std::string& name, int except = -1) const {
     const std::string clean = cleanPresetName(name);
     for (size_t i = 0; i < entries_.size(); ++i)
       if ((int) i != except && detail::presets::equalsIgnoringAsciiCase(entries_[i].metadata.name, clean))
         return true;
+    const std::string itsFile = presetFileStem(clean) + userPresetExtension();
+    for (const Cached& c : cache_)
+      if (c.unread && detail::presets::equalsIgnoringAsciiCase(fileName(c.path), itsFile)) return true;
     return false;
   }
 
@@ -1463,7 +1495,11 @@ public:
       path = entries_[(size_t) existing].path;
       meta.created = entries_[(size_t) existing].metadata.created;
     } else {
-      if (existing >= 0) clean = uniqueName(clean);
+      // There, and not to be read just now: a second one of that name was
+      // saved beside it.
+      if (existing < 0 && ifExists != IfExists::KeepBoth && nameExists(clean))
+        return fail(why, "the preset file of that name could not be read (is it open somewhere?)");
+      clean = uniqueName(clean);
       path = allocatePath(clean, std::string());
       meta.created = detail::presets::nowSeconds();
     }
@@ -1631,6 +1667,7 @@ private:
     uint64_t size = 0;        ///< In bytes, when read; all ones forces a re-read.
     int64_t modified = 0;     ///< Last write when read, Unix seconds.
     bool ok = false;          ///< Whether it is a listable preset of this plugin.
+    bool unread = false;      ///< Refused for not being read: tried again at every scan.
     PresetMetadata metadata;  ///< Its metadata, when `ok`.
     std::string reason;       ///< Why it was refused, when not `ok`.
   };

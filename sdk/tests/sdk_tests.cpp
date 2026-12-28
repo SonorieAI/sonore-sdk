@@ -42376,6 +42376,11 @@ static void testBagText() {
   const std::string json = sonore::bagToJson(bag);
   check(json.find("blob") == std::string::npos && json.find("name") != std::string::npos,
         "and only the text reaches the page");
+  sonore::StateBag notes;
+  notes.setString("notes", "Verse: dry\nChorus: wide");
+  notes.setString("script", "x = 1;\r\n");
+  check(sonore::bagToJson(notes) == "{'notes':'Verse: dry\\nChorus: wide','script':'x = 1;\\r\\n'}",
+        "text of several lines is text, and reaches it with its line breaks");
 }
 
 // A rate of 0, or a negative one, which these setSampleRate()s took as given

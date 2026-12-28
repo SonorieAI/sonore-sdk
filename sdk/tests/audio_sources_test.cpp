@@ -24,6 +24,7 @@
 // [audio thread] bodies for them instead.
 
 #include <sonore/audio_source.h>
+#include <sonore/audiofile.h>
 #include <sonore/sample_stream.h>
 
 #include "temp_path.h"
@@ -458,6 +459,100 @@ void testReopenError() {
          "SampleStreamer: refused a missing file, then opened one; error() is \"%s\"",
          streamer.error().c_str());
   streamer.close();
+  reader.close();
+  std::remove(path);
+}
+
+/** What is after the sound in a file: another chunk of it, which is not played
+ *  after the first or in its place, by either reader. */
+void testFirstSoundOnly() {
+  section("a WAV, an AIFF and a CAF with a second sound chunk");
+  const auto bytesOf = [](const char* path) {
+    std::vector<uint8_t> bytes;
+    pathio::readWhole(path, &bytes, 1, 1 << 20);
+    return bytes;
+  };
+  const std::vector<float> samples = {0.5f, -0.25f, 0.125f, -0.5f};
+  const char* wav = sonoretest::tempPath("audio-sources-two.wav");
+  writeWav(wav, samples.data(), samples.size(), 1, 48000);
+  std::vector<uint8_t> bytes = bytesOf(wav);
+  bytes.insert(bytes.end(), {'d', 'a', 't', 'a', 4, 0, 0, 0, 0, 0, 0, 0});
+  pathio::writeWhole(wav, bytes.data(), bytes.size());
+  const char* aiff = sonoretest::tempPath("audio-sources-two.aiff");
+  writeAiff(aiff, samples.data(), samples.size(), 1, 48000, 16);
+  bytes = bytesOf(aiff);
+  bytes.insert(bytes.end(), {'S', 'S', 'N', 'D', 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1});
+  pathio::writeWhole(aiff, bytes.data(), bytes.size());
+  const char* caf = sonoretest::tempPath("audio-sources-two.caf");
+  bytes = {'c', 'a', 'f', 'f', 0, 1, 0, 0, 'd', 'e', 's', 'c', 0, 0, 0, 0, 0, 0, 0, 32,
+           0x40, 0xE7, 0x70, 0, 0, 0, 0, 0, 'l', 'p', 'c', 'm', 0, 0, 0, 0, // 48000 Hz, big-endian
+           0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 16,
+           'd', 'a', 't', 'a', 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0x40, 0, 0xE0, 0, 0x10, 0, 0xC0, 0,
+           'd', 'a', 't', 'a', 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 1, 1};
+  pathio::writeWhole(caf, bytes.data(), bytes.size());
+  for (const char* path : {wav, aiff, caf}) {
+    WavData whole;
+    AudioFileReader reader;
+    std::vector<float> parts(4, 9.0f);
+    const bool read = readAudioFile(path, &whole), opened = reader.open(path);
+    const size_t got = opened ? reader.read(0, parts.data(), 4) : 0;
+    checkf(read && got == 4 && reader.numFrames() == 4 && whole.samples == samples && parts == samples,
+           "%s: the first is the sound, read whole (%zu frames) and streamed (%zu)", path == wav ? "WAV" : path == aiff ? "AIFF" : "CAF",
+           whole.samples.size(), (size_t) reader.numFrames());
+    reader.close();
+    std::remove(path);
+  }
+}
+
+/** A file of `size` bytes that takes no room on the disk, `head` at its start
+ *  and `tail` at its end. False where the disk cannot. */
+bool writeSparse(const char* path, const std::vector<uint8_t>& head, uint64_t size, const std::vector<uint8_t>& tail) {
+#if defined(_WIN32)
+  const HANDLE f = CreateFileW(pathio::widen(path).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  DWORD n = 0;
+  LARGE_INTEGER at;
+  at.QuadPart = (LONGLONG) (size - tail.size());
+  bool ok = DeviceIoControl(f, 0x000900C4 /* FSCTL_SET_SPARSE */, nullptr, 0, nullptr, 0, &n, nullptr) != 0;
+  ok = ok && WriteFile(f, head.data(), (DWORD) head.size(), &n, nullptr) && SetFilePointerEx(f, at, nullptr, FILE_BEGIN) &&
+       WriteFile(f, tail.data(), (DWORD) tail.size(), &n, nullptr);
+  CloseHandle(f);
+  return ok;
+#else
+  std::FILE* f = std::fopen(path, "wb");
+  if (!f) return false;
+  bool ok = std::fwrite(head.data(), 1, head.size(), f) == head.size() &&
+            fseeko(f, (off_t) (size - tail.size()), SEEK_SET) == 0 && std::fwrite(tail.data(), 1, tail.size(), f) == tail.size();
+  ok = std::fclose(f) == 0 && ok;
+  return ok;
+#endif
+}
+
+/** A recording past 4 GB from a program that streams it, both lengths all
+ *  ones: it was cut at 4 GB, and the silence past there walked through as
+ *  chunks, eight bytes at a time. */
+void testStreamedPast4GB() {
+  section("a WAV streamed past 4 GB");
+  std::vector<uint8_t> head;
+  const auto text = [&](const char* t) { while (*t) head.push_back((uint8_t) *t++); };
+  const auto number = [&](uint32_t v, int bytes) { while (bytes-- > 0) head.push_back((uint8_t) v), v >>= 8; };
+  text("RIFF"), number(0xffffffffu, 4), text("WAVEfmt "), number(16, 4);
+  number(1, 2), number(2, 2), number(48000, 4), number(192000, 4), number(4, 2), number(16, 2);
+  text("data"), number(0xffffffffu, 4);
+  const uint64_t frames = ((1ull << 32) + (4u << 20)) / 4;
+  const char* path = sonoretest::tempPath("audio-sources-long.wav");
+  if (!writeSparse(path, head, head.size() + frames * 4, {0, 0x40, 0, 0xC0})) {
+    std::printf("  ---- no sparse files here: not checked ----\n");
+    std::remove(path);
+    return;
+  }
+  AudioFileReader reader;
+  float last[2] = {};
+  const bool opened = reader.open(path);
+  const size_t got = opened ? reader.read(frames - 1, last, 1) : 0;
+  checkf(opened && reader.numFrames() == frames && got == 1 && last[0] == 0.5f && last[1] == -0.5f,
+         "it is as long as the file (%llu frames of %llu), to its last one", (unsigned long long) reader.numFrames(),
+         (unsigned long long) frames);
   reader.close();
   std::remove(path);
 }
@@ -2510,6 +2605,8 @@ int main() {
   testMemorySource();
   testReaderSource();
   testReopenError();
+  testFirstSoundOnly();
+  testStreamedPast4GB();
   testRemapping();
   testIirSource();
   testReverbSource();
