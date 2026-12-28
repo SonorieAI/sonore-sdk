@@ -19,9 +19,11 @@
 // virtual earth, each arm is an admittance from its end to the wiper, the
 // arms of one side sum, and the gain is the ratio of the input side's sum to
 // the feedback side's -- a rational function of s whose numerator and
-// denominator are the two sides' polynomials multiplied out. That is what
-// update() does, in double, and the bilinear transform turns the quartic
-// into a fourth-order section (its own derivation, in tonedetail::bilinear).
+// denominator are the two sides' polynomials multiplied out. That gives the
+// response, and through the bilinear transform (its own derivation, in
+// tonedetail::bilinear) the place on a pot that reads a number of decibels.
+// The audio runs through the bilinear transform of the same four arms, each
+// with the voltage of its own capacitor for a state, in double.
 //
 // Two properties fall out of the circuit rather than being designed in, and
 // the test asks for both: with both pots centred the two sides are
