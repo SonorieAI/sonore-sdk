@@ -818,6 +818,15 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     t.barNumber = (int32_t) bar;
     t.barStartBeats = bar * barLength * quarter;
     t.positionBeats = t.barStartBeats + barBeat * quarter;
+    // Right while every bar before this one was as long as it. After a change
+    // of meter the song's own count, time:beat, says where it is. Only where
+    // the two disagree by more than a float rounds: in a steady meter the bar
+    // stays on its whole number. And not from a host that sends the beat in
+    // the bar there: no song has had more bars than beats.
+    if (beat - barBeat >= bar && std::fabs(beat * quarter - t.positionBeats) > 0.05) {
+      t.barStartBeats = (beat - barBeat) * quarter;
+      t.positionBeats = beat * quarter;
+    }
     t.hasBeats = true;
   } else if (beat >= 0.0) {
     t.positionBeats = beat * quarter;
