@@ -108,5 +108,18 @@ ok(api.P("constructor") === null,
    `constructor -> ${JSON.stringify(api.P("constructor"))}`);
 ok(api.P("toString") === null, "...nor does toString");
 
+// A label in another script is a name like any other. Only a to z and the digits
+// were kept once, so each of these normalised to nothing, nothing was a key, and
+// a name no control has moved the first of them.
+const foreign = run([["mix", "Mix"], ["time", "Time"], ["gain", "Громкость"], ["tone", "Тон"],
+  ["cut", "カットオフ"], ["dry", "ด้าน"], ["wet", "ดาน"], ["decay", "De\u0301cay"], ["none", "!!"]]
+  .map(([id, label]) => ({ id, label, value: 0 })));
+const names = { "Тон": "tone", "тон": "tone", "ГРОМКОСТЬ": "gain", "カット オフ": "cut", "ด้าน ": "dry",
+  "ดาน ": "wet", "d\u00e9cay": "decay", " MIX": "mix", "!!": "none", "1": "time" };
+for (const [asked, id] of Object.entries(names))
+  ok(foreign.P(asked)?.id === id, `"${asked}" is ${id}`, `${foreign.P(asked)?.id}`);
+for (const asked of ["Частота", "?", "", " ", null, undefined, true, "9", "-1", "1.5"])
+  ok(foreign.P(asked) === null, `${JSON.stringify(asked)} is no control`, `${foreign.P(asked)?.id}`);
+
 console.log(`\n${checks} checks, ${failures} failure(s)`);
 process.exit(failures ? 1 : 0);
