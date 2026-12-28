@@ -281,11 +281,17 @@ private:
       }
       if (mark + p > now_) mark = now_ - p; // no mark yet: the latest grain there is
       const int64_t centre = (int64_t) std::llround(nextGrain_);
-      const float scale = 3.14159265358979f / (float) p;
-      for (int k = -p; k <= p; ++k) {
+      // A longer period than the last grain was laid with -- the voice went
+      // down -- and this one should have begun already. What is left before
+      // its centre is its rise then: started part-way up the full one, it came
+      // in at up to nine tenths of its height in one sample, a click.
+      const int64_t room = centre - now_ + 1;
+      const int rise = room < 1 ? 1 : (room < (int64_t) p ? (int) room : p);
+      const float up = 3.14159265358979f / (float) rise, down = 3.14159265358979f / (float) p;
+      for (int k = -rise; k <= p; ++k) {
         const int64_t o = centre + k;
         if (o < now_) continue; // already played
-        const float w = 0.5f + 0.5f * std::cos(scale * (float) k);
+        const float w = 0.5f + 0.5f * std::cos((k < 0 ? up : down) * (float) k);
         const int64_t src = mark + k;
         const float v = src >= 0 ? in_[(size_t) src & inMask] : 0.0f;
         acc_[(size_t) o & accMask] += w * v;

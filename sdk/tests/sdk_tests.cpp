@@ -41320,6 +41320,33 @@ static void testLibraryRoundB() {
       check(worst > 3.0, line);
     }
 
+    // A voice that falls to a lower note. The first grain of the longer period
+    // should have begun already, and came in part-way up its window: up to 69%
+    // of the peak in one sample, in one change of four over two octaves.
+    {
+      sonore::PitchCorrector corrector;
+      corrector.setSampleRate(48000.0f);
+      corrector.reset();
+      double phase = 0.0, hz = 99.0, own = 0.0, worst = 0.0, y1 = 0.0, y2 = 0.0, x1 = 0.0, x2 = 0.0;
+      const int note = 19824;
+      for (int i = 0; i < note * 24; ++i) {
+        hz += (((i / note) & 1 ? 395.9 : 99.0) - hz) / 720.0; // legato, 15 ms from note to note
+        phase += hz / 48000.0;
+        phase -= std::floor(phase);
+        double x = 0.0;
+        for (int k = 1; k <= 6; ++k) x += 0.3 * std::sin(2.0 * kTestPi * k * phase + k) / (k * k);
+        const double y = corrector.process((float) x);
+        if (i > 48000) {
+          own = std::max(own, std::fabs(x - 2.0 * x1 + x2));
+          worst = std::max(worst, std::fabs(y - 2.0 * y1 + y2));
+        }
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+      }
+      char line[200];
+      std::snprintf(line, sizeof(line), "a corrected voice falling two octaves never clicks (sharpest bend x%.1f the voice's own)", worst / own);
+      check(worst < 3.0 * own, line);
+    }
+
     // With nothing to correct -- noise, which no pitch is detected in -- the
     // output is the input, latencySamples() later.
     {
