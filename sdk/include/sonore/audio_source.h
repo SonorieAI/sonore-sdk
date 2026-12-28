@@ -2318,6 +2318,7 @@ public:
     if (serial != lastSerial_) {
       lastSerial_ = serial;
       fade_ = 0.0f;
+      passOver_ = 0.0;
     }
     if (chain && flushPending_.exchange(false, std::memory_order_acq_rel) && chain->resampler)
       chain->resampler->flushBuffers();
@@ -2538,21 +2539,19 @@ private:
   /** [audio thread] Move the count on, back to 0 at the end of a pass while
    *  the source loops: run on over them, it was past the end as soon as
    *  looping was switched off. A pass is rarely a whole number of output
-   *  samples, and the fractions are counted too, or they add up. */
+   *  samples, so the new one began a fraction of one before its 0: carried
+   *  over, or the fractions add up. */
   void advance(const Chain& chain, int count) noexcept {
     int64_t from = playPos_.load(std::memory_order_relaxed);
     int64_t to = from + count;
     if (chain.reading->isLooping()) {
-      const int64_t frames = chain.reading->getTotalLength();
-      const int64_t length = toOutput(chain, frames);
-      if (length > 0 && to >= length) {
-        passOver_ += (double) (to / length) * ((double) frames * ratio(chain) - (double) length);
-        to %= length;
-        const double whole = std::floor(passOver_);
-        if (whole >= 1.0 && (double) to >= whole) {
-          to -= (int64_t) whole;
-          passOver_ -= whole;
-        }
+      // A hair short, as Resampler::outputLength() is over: rounded up, a pass
+      // that is a whole number of samples would end one late.
+      const double pass = (double) chain.reading->getTotalLength() * ratio(chain) * (1.0 - 1e-12);
+      if (pass > 0.0 && (double) to + passOver_ >= pass) {
+        const double at = std::fmod((double) to + passOver_, pass);
+        to = (int64_t) at;
+        passOver_ = at - (double) to;
       }
     }
     // A position set meanwhile wins.
@@ -2595,7 +2594,7 @@ private:
   // The audio thread's own.
   float fade_ = 0.0f;
   float lastGain_ = 1.0f;
-  double passOver_ = 0.0; // of an output sample: what whole passes left over
+  double passOver_ = 0.0; // of an output sample: how far the pass was in at its 0
   uint64_t lastSerial_ = 0;
 };
 

@@ -1516,6 +1516,21 @@ void testTransportMoves() {
     t.setSource(nullptr);
   }
 
+  // A pass of 40.27 output samples, a sample at a time: the fractions of 200
+  // of them are 54 samples, a whole pass and more.
+  {
+    std::vector<std::vector<float>> tiny(1, std::vector<float>(37, 0.5f));
+    auto source = memoryOf(tiny, true);
+    AudioTransportSource t;
+    t.setSource(source.get(), 0, nullptr, 44100.0, 1);
+    t.prepareToPlay(1, 48000.0);
+    t.start();
+    pullAll(t, 1, 8064, 1); // 200 passes are 8054.4 samples
+    checkf(std::abs((int) t.getNextReadPosition() - 9) <= 1, "200 resampled passes in blocks of 1: at sample %d of the next (want 9.6)",
+           (int) t.getNextReadPosition());
+    t.setSource(nullptr);
+  }
+
   // Looping switched off in the third pass: that pass is played to its end.
   // The count ran on over the passes, so it was past the end already.
   ReadAheadThread thread;
