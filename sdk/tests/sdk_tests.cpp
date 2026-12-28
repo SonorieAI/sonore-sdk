@@ -25258,6 +25258,31 @@ static void testGfxSvgDocuments() {
     is(ink("<g font-size=\"20\" color=\"#fff\"><mask id=\"b\"><rect width=\"1em\" height=\"1em\" fill=\"currentColor\"/>"
            "</mask></g><rect width=\"100\" height=\"100\" font-size=\"40\" mask=\"url(#b)\"/>"), 400,
        "a mask in ems and currentColor");
+    // And so it is with every property that is inherited.
+    const auto masked = [&](const std::string& mask) {
+      return ink(mask + "<rect width=\"100\" height=\"100\" fill=\"#000\" stroke=\"none\" mask=\"url(#b)\"/>");
+    };
+    is(ink("<mask id=\"b\"><rect width=\"100\" height=\"100\" fill=\"#fff\"/><rect width=\"50\" height=\"50\"/></mask>"
+           "<rect width=\"100\" height=\"100\" fill=\"#000\" mask=\"url(#b)\"/>",
+           "viewBox=\"0 0 100 100\" fill=\"none\""), 10000, "fill=\"none\" on the root, in a mask");
+    is(masked("<g stroke=\"#fff\" stroke-width=\"20\" stroke-linecap=\"square\"><mask id=\"b\"><path d=\"M20 50H80\"/>"
+              "</mask></g>"), 1600, "a mask's stroke, its width and its caps from the group it is in");
+    is(masked("<g stroke-width=\"10%\"><mask id=\"b\"><path d=\"M0 50H100\" stroke=\"#fff\"/></mask></g>"), 1000,
+       "...a width in percent of the picture");
+    is(masked("<svg width=\"100\" height=\"100\" viewBox=\"0 0 200 200\"><g stroke-width=\"10%\"><mask id=\"b\">"
+              "<path d=\"M0 50H100\" stroke=\"#fff\"/></mask></g></svg>"), 2000, "...or of the nested <svg> it is in");
+    const std::string ring = "<path d=\"M0 0H40V40H0z M10 10H30V30H10z\"/>";
+    is(masked("<g fill=\"#fff\" fill-rule=\"evenodd\"><mask id=\"b\">" + ring + "</mask></g>"), 1200,
+       "a mask's fill and fill-rule from there");
+    is(ink("<g clip-rule=\"evenodd\"><clipPath id=\"b\">" + ring + "</clipPath></g>"
+           "<rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>"), 1200, "a clip's clip-rule from there");
+    is(ink("<clipPath id=\"b\">" + ring + "</clipPath>"
+           "<rect width=\"100\" height=\"100\" clip-rule=\"evenodd\" clip-path=\"url(#b)\"/>"), 1600,
+       "...and not from what it clips");
+    is(ink("<g visibility=\"hidden\" clip-path=\"url(#c)\"><rect width=\"100\" height=\"100\" visibility=\"visible\"/></g>"),
+       400, "a hidden group with a visible shape is clipped, not emptied");
+    is(ink("<g visibility=\"hidden\"><clipPath id=\"b\"><rect width=\"20\" height=\"20\"/></clipPath></g>"
+           "<rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>"), 0, "a clip of hidden shapes shows nothing");
     // The root's own, in the space outside its viewBox.
     const std::string whole = "<rect width=\"100\" height=\"100\"/>";
     is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0.5\""), 5020, "opacity on the root");
