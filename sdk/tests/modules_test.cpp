@@ -303,6 +303,138 @@ void testRateAndBound() {
         "past maxQueuedEvents the oldest are dropped and counted");
 }
 
+/** The file at `path`, held by another program for as long as this lives: not
+ *  to be opened, or, with `reads`, only not to be deleted. */
+struct HeldFile {
+#if defined(_WIN32)
+  HANDLE handle;
+  HeldFile(const std::string& path, bool reads)
+      : handle(CreateFileW(pathio::widenPath(path.c_str()).c_str(), GENERIC_READ,
+                           reads ? FILE_SHARE_READ | FILE_SHARE_WRITE : 0, nullptr, OPEN_EXISTING, 0, nullptr)) {}
+  ~HeldFile() { CloseHandle(handle); }
+#else
+  // Nothing holds a file here, but it can be one that may not be read. One
+  // that may not be deleted is its folder's doing.
+  std::filesystem::path what;
+  std::filesystem::perms was;
+  HeldFile(const std::string& path, bool reads) : what(path) {
+    if (reads) what = what.parent_path();
+    was = std::filesystem::status(what).permissions();
+    std::filesystem::permissions(what, reads ? std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec
+                                             : std::filesystem::perms::none);
+  }
+  ~HeldFile() { std::filesystem::permissions(what, was); }
+#endif
+  HeldFile(const HeldFile&) = delete;
+  HeldFile& operator=(const HeldFile&) = delete;
+};
+
+/** More than one at the file: two copies of a plugin, or a virus scanner. */
+void testSharedEventsFile() {
+  const std::string folder = tempPath("shared");
+  std::filesystem::create_directory(std::filesystem::u8path(folder));
+  const std::string file = folder + "/events.json";
+  ThreadedAnalyticsDestination::Settings s;
+  s.unsentEventsFile = file;
+  s.batchPeriodMs = 60000;
+  s.maxQueuedEvents = 5;
+  // What the next session finds, by name.
+  const auto next = [&] {
+    std::string names;
+    for (const std::string& each : {file, file + ".tmp"}) {
+      std::string text;
+      if (std::FILE* f = pathio::open(each.c_str(), "rb")) {
+        char buf[8192];
+        text.assign(buf, std::fread(buf, 1, sizeof buf, f));
+        std::fclose(f);
+      }
+      std::deque<AnalyticsEvent> found;
+      ThreadedAnalyticsDestination::parseEvents(text, found, 100);
+      for (const AnalyticsEvent& e : found) names += e.name + " ";
+    }
+    return names;
+  };
+  const auto clean = [&] {
+    pathio::remove(file.c_str());
+    pathio::remove((file + ".tmp").c_str());
+  };
+  clean();
+  {
+    FakeSender a(s), b(s);
+    a.startAnalyticsThread();
+    b.startAnalyticsThread();
+    a.logEvent(makeEvent("a"));
+    b.logEvent(makeEvent("b"));
+    a.stopAnalyticsThread();
+    b.stopAnalyticsThread();
+    check(next() == "a b ", "two that share the file each leave their events, whichever stops last");
+  }
+  clean();
+  {
+    FakeSender a(s), b(s);
+    a.startAnalyticsThread();
+    b.startAnalyticsThread();
+    for (int i = 0; i < 4; ++i) a.logEvent(makeEvent("a" + std::to_string(i)));
+    for (int i = 0; i < 3; ++i) b.logEvent(makeEvent("b" + std::to_string(i)));
+    a.stopAnalyticsThread();
+    b.stopAnalyticsThread();
+    check(next() == "a2 a3 b0 b1 b2 " && b.counters().droppedQueueFull == 2,
+          "...up to as many as one may hold, the oldest going first");
+  }
+  clean();
+  {
+    FakeSender monday(s);
+    monday.logEvent(makeEvent("monday"));
+  }
+  {
+    FakeSender tuesday(s);
+    {
+      const HeldFile scanner(file, false);
+      tuesday.startAnalyticsThread();
+    }
+    tuesday.logEvent(makeEvent("tuesday"));
+  }
+  check(next() == "monday tuesday ", "a file that cannot be opened at the start is not taken for none");
+  {
+    FakeSender wednesday(s);
+    const HeldFile scanner(file, false);
+    wednesday.logEvent(makeEvent("wednesday"));
+    wednesday.stopAnalyticsThread();
+  }
+  check(next() == "monday tuesday wednesday ", "nor one that cannot be at the stop, and nothing is lost");
+  {
+    FakeSender thursday(s);
+    size_t queued = 0;
+    {
+      const HeldFile scanner(file, true);
+      thursday.startAnalyticsThread();
+      queued = thursday.numPendingEvents();
+    }
+    const std::string left = next();
+    const bool there = left.find("monday tuesday ") == 0;
+    check(there ? queued <= 1 : queued == 3, "events of a file that cannot be deleted are not queued as well");
+  }
+  clean();
+  {
+    // Kept under both names, more than the queue has room for.
+    int n = 0;
+    for (const std::string& each : {file, file + ".tmp"}) {
+      std::deque<AnalyticsEvent> kept;
+      for (int i = 0; i < 4; ++i) kept.push_back(makeEvent("e" + std::to_string(n++)));
+      const std::string text = ThreadedAnalyticsDestination::serialiseEvents(kept);
+      pathio::writeWhole(each.c_str(), text.data(), text.size());
+    }
+    FakeSender friday(s);
+    friday.startAnalyticsThread();
+    friday.stopAnalyticsThread();
+    check(next() == "e3 e4 e5 e6 e7 " && friday.counters().droppedQueueFull == 3,
+          "of more than the queue holds in the two files the oldest go, and are counted");
+  }
+  clean();
+  std::error_code ec;
+  std::filesystem::remove(std::filesystem::u8path(folder), ec);
+}
+
 void testPersistence() {
   std::printf("\nThreadedAnalyticsDestination: unsent events across sessions\n");
   // A non-ASCII name, as UTF-8 bytes: the file goes through path_io.h.
@@ -421,6 +553,8 @@ void testPersistence() {
     check(next.numPendingEvents() == 3, "and the next session has the events of all three stops");
   }
   pathio::remove(file.c_str());
+
+  testSharedEventsFile();
 
   // The parser, on what it must refuse and what it must keep.
   std::deque<AnalyticsEvent> out;

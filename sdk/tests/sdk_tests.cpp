@@ -7730,6 +7730,74 @@ static void testAudioFiles() {
     check(shifted > 0 && same && captured.samples.capacity() < 1000000, line);
   }
 
+  // Joined end to end, as `cat` does it, and one song after another as a
+  // recording of a radio station has them. The MP3 stopped at the count in the
+  // first Info frame and the Ogg at the end of its first stream, and both said
+  // that was all.
+  {
+    using Bytes = std::vector<uint8_t>;
+    const auto bytesOf = [&](const char* name) {
+      Bytes b;
+      sonore::lossydetail::readFile(path(name).c_str(), &b);
+      return b;
+    };
+    const auto joined = [](Bytes a, const Bytes& b) {
+      a.insert(a.end(), b.begin(), b.end());
+      return a;
+    };
+    // `file` reads as `parts` one after the other, sample for sample.
+    const auto reads = [](const Bytes& file, const std::vector<const sonore::WavData*>& parts) {
+      sonore::WavData d;
+      std::vector<float> all;
+      for (const sonore::WavData* p : parts) all.insert(all.end(), p->samples.begin(), p->samples.end());
+      return sonore::readAudioFile(file.data(), file.size(), &d) && !all.empty() && d.samples == all &&
+             d.sampleRate == parts[0]->sampleRate && d.numChannels == parts[0]->numChannels;
+    };
+    const auto refuses = [](const Bytes& file) {
+      sonore::WavData d;
+      return !sonore::readAudioFile(file.data(), file.size(), &d) && d.samples.empty();
+    };
+    const Bytes one = bytesOf("tonal.mp3"), two = bytesOf("ref.mp3");
+    Bytes tag(128, 0);
+    std::memcpy(tag.data(), "TAG", 3);
+    check(reads(joined(one, two), {&tonalMp3, &mp3}) &&
+              reads(joined(joined(joined(one, tag), two), one), {&tonalMp3, &mp3, &tonalMp3}),
+          "MP3s joined end to end are as long as they are apart, with a tag between them or none");
+    // The Info frame counts three frames of the fifteen there are: ffmpeg
+    // writes one like that when it encodes with Media Foundation.
+    Bytes few = one;
+    const size_t info = (size_t) (std::search(few.begin(), few.end(), "Info", "Info" + 4) - few.begin());
+    if (info + 12 < few.size()) few[info + 11] = 3;
+    sonore::WavData all;
+    check(sonore::readMp3(few.data(), few.size(), &all) && all.numFrames() >= tonalMp3.numFrames() &&
+              std::equal(tonalMp3.samples.begin(), tonalMp3.samples.end(), all.samples.begin()),
+          "...and one with more frames than its Info frame counts is read to its end");
+    check(refuses(joined(two, bytesOf("refmono.mp3"))), "...while a stereo one and a mono one are refused");
+
+    const Bytes song = bytesOf("ref.ogg");
+    check(reads(joined(joined(song, song), song), {&ogg, &ogg, &ogg}), "an Ogg of three songs has all three");
+    // Where the second song begins there: its first page, and after its last.
+    size_t headers = 0;
+    for (int page = 0; page < 2 && headers + 27 < song.size(); ++page) {
+      size_t length = (size_t) 27 + song[headers + 26];
+      for (size_t i = 27; i < (size_t) 27 + song[headers + 26]; ++i) length += song[headers + i];
+      headers += length;
+    }
+    check(reads(joined(song, Bytes(song.begin(), song.begin() + (std::ptrdiff_t) headers)), {&ogg}) &&
+              reads(joined(Bytes(song.begin(), song.begin() + (std::ptrdiff_t) headers), song), {&ogg}),
+          "...and one that stops before the first sound of a song has the others");
+    // Cut inside its last page, as a recorder that is stopped leaves it.
+    Bytes cut(song.begin(), song.end() - 100);
+    sonore::WavData before, both;
+    const bool read = sonore::readOgg(cut.data(), cut.size(), &before);
+    const Bytes then = joined(cut, song);
+    check(read && sonore::readOgg(then.data(), then.size(), &both) &&
+              both.numFrames() == before.numFrames() + ogg.numFrames() &&
+              std::equal(ogg.samples.begin(), ogg.samples.end(), both.samples.end() - (std::ptrdiff_t) ogg.samples.size()),
+          "...and one whose first song was cut short has the second whole");
+    check(refuses(joined(song, bytesOf("surround.ogg"))), "...while two of different rates and channels are refused");
+  }
+
   // The dispatcher has to recognise both, including MP3's two possible starts
   // (an ID3 tag or a bare frame sync).
   any = {};

@@ -28,6 +28,10 @@ the host. `sonore::host::scanDirectoryCached` keeps a
   disk, so a plugin that kills the process is blacklisted on the next run
   instead of killing it again.
 
+Several hosts may use one cache file at the same time: what one blacklists or
+forgives reaches the others. They take turns at writing it by a lock on an empty
+file beside it, `plugins.cache.lock` here, which stays there.
+
 Which files: `sonore::host::installedPluginFiles()` lists every plugin installed
 on the machine, or those of one format, `"CLAP"`, `"VST3"`, `"LV2"`, `"AU"` or
 `"LADSPA"`. It looks in the folders each format's specification names

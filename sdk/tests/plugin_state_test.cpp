@@ -15,6 +15,7 @@
 #include <sonore/host.h>
 #include <sonore/plugin_cache.h>
 #include <sonore/plugin_host_type.h>
+#include <sonore/process.h>
 #include <sonore/user_settings.h>
 #include <sonore/value_tree_state.h>
 
@@ -1989,7 +1990,115 @@ static void testPluginCache(const std::string& library) {
   }
 }
 
+/** What this program is when testTwoHosts() starts it: another host, that scans
+ *  with the same cache for as long as the file `until` is there. */
+static int scanAsAnotherHost(const char* cachePath, const char* until) {
+  sonore::host::PluginCache cache;
+  cache.load(cachePath);
+  // A long list, which takes a moment to write where the disk takes none.
+  for (int i = 0; i < 2500; ++i) cache.remember("/plugins/of/a/large/collection/" + std::to_string(i) + ".clap", {});
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  for (int i = 0; std::filesystem::exists(until) && std::chrono::steady_clock::now() < deadline; ++i) {
+    sonore::host::scanFilesCached({"/plugins/scanned" + std::to_string(i % 5) + ".clap"}, cache, cachePath);
+    std::printf("s");
+    std::fflush(stdout);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return 0;
+}
+
+/** And one that holds the lock of the cache and gets no further. */
+static int holdTheLock(const char* cachePath) {
+  const sonore::detail::FileLock lock(std::string(cachePath) + ".lock", 0);
+  std::printf(lock.isLocked() ? "h" : "n");
+  std::fflush(stdout);
+  std::this_thread::sleep_for(std::chrono::seconds(60));
+  return 0;
+}
+
+static void testTwoHosts() {
+  std::printf("\n-- two hosts that write one plugin cache at once --\n");
+  namespace fs = std::filesystem;
+  using namespace sonore::host;
+  const std::string file = (fs::path(sonoretest::tempDir()) / "shared-cache").string();
+  const std::string until = file + ".scanning";
+  const char* const cachePath = file.c_str();
+  const std::string self = currentExecutablePath();
+  const auto path = [](int i) { return "/plugins/bad" + std::to_string(i) + ".clap"; };
+  const int kPaths = 25;
+  const auto onDisk = [&] {
+    PluginCache read;
+    read.load(cachePath);
+    int n = 0;
+    for (int i = 0; i < kPaths; ++i) n += read.isBlacklisted(path(i));
+    return n;
+  };
+
+  PluginCache cache;
+  cache.save(cachePath);
+  cache.load(cachePath);
+  { std::ofstream(until) << "yes"; }
+  ChildProcess other;
+  char said = 0;
+  const bool scans = other.start({self, "--scan-with", file, until}, ChildProcess::wantStdOut) && other.readProcessOutput(&said, 1) == 1;
+  int kept = 0;
+  for (int i = 0; i < kPaths; ++i) {
+    cache.blacklistPath(path(i));
+    cache.save(cachePath);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  }
+  scanFilesCached({}, cache, cachePath);
+  const int listed = onDisk();
+  for (int i = 0; i < kPaths; ++i) kept += cache.isBlacklisted(path(i));
+  std::printf("  ---- %d of %d in the file, %d on the list ----\n", listed, kPaths, kept);
+  check(scans && listed == kPaths && kept == kPaths, "what one blacklists while the other scans stays on the list");
+  for (int i = 0; i < kPaths; ++i) {
+    cache.forgive(path(i));
+    cache.save(cachePath);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  }
+  std::error_code ec;
+  fs::remove(until, ec);
+  check(other.waitForProcessToFinish(20000) && onDisk() == 0, "and what it forgives stays off it");
+
+  // The lock is let go of with the process that had it, however that ends.
+  ChildProcess stopped;
+  bool held = stopped.start({self, "--hold-lock", file}, ChildProcess::wantStdOut) && stopped.readProcessOutput(&said, 1) == 1 && said == 'h';
+  stopped.kill();
+  stopped.waitForProcessToFinish(20000);
+  check(held && sonore::detail::FileLock(file + ".lock", 0).isLocked(),
+        "a host that is killed while it writes holds up no other");
+  // One that is stuck with it is waited for once, and not for every plugin.
+  {
+    const sonore::detail::FileLock stuck(file + ".lock", 0);
+    std::vector<std::string> many;
+    for (int i = 0; i < 20; ++i) many.push_back("/plugins/new" + std::to_string(i) + ".clap");
+    const auto start = std::chrono::steady_clock::now();
+    scanFilesCached(many, cache, cachePath);
+    const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+    check(stuck.isLocked() && took.count() < 20.0, "and one that is stuck there holds up a scan once, for a moment");
+    // Saved without the lock, and then written over by one that had read the
+    // file before that.
+    std::string before;
+    {
+      std::ifstream in(file, std::ios::binary);
+      before.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    cache.blacklistPath(path(0));
+    const bool saved = cache.save(cachePath) && onDisk() == 1;
+    { std::ofstream(file, std::ios::binary) << before; }
+    scanFilesCached({}, cache, cachePath);
+    check(saved && cache.isBlacklisted(path(0)) && onDisk() == 1,
+          "nor does what is blacklisted meanwhile come off the list when another writes over it");
+  }
+  check(fs::exists(file + ".lock") && !sonore::host::detail::isPluginFileName(file + ".lock") &&
+            !LADSPAPluginFormat::fileMightContainThisPluginType(file + ".lock"),
+        "the lock's file is none that a scan of its folder would open");
+}
+
 int main(int argc, char** argv) {
+  if (argc == 4 && std::string(argv[1]) == "--scan-with") return scanAsAnotherHost(argv[2], argv[3]);
+  if (argc == 3 && std::string(argv[1]) == "--hold-lock") return holdTheLock(argv[2]);
   std::printf("plugin_state_test\n");
   testValueTreeState();
   testStateBagLarge();
@@ -2004,6 +2113,7 @@ int main(int argc, char** argv) {
     testLadspa(argv[1]);
     testPluginList(argv[1]);
     testPluginCache(argv[1]);
+    testTwoHosts();
   }
   std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
   std::printf(g_failures == 0 ? "PLUGIN STATE TESTS PASSED\n" : "PLUGIN STATE TESTS FAILED\n");

@@ -45,8 +45,10 @@
 // fills its last packet, and the file says how much of each. Core Audio leaves
 // them out; Media Foundation hands them over as sound, so a loop started 23 ms
 // late on Windows alone and did not close. They are taken off here, from what
-// the container says (encodedSpanIn). A raw ADTS stream and a WMA say nothing,
-// and keep theirs.
+// the container says (encodedSpanIn). A fragmented file, as a recorder or a
+// streaming service writes one, says where the sound starts and not how long it
+// is, and keeps the filling. A raw ADTS stream and a WMA say nothing, and keep
+// both.
 //
 // Offline-only, like every reader here: these allocate, block on disk and run
 // a decoder, so they belong on a loader thread, never in process().
@@ -104,7 +106,9 @@ inline bool roomFor(const std::vector<float>& dst, size_t count, size_t maxSampl
 }
 
 /** Where in all that an MP4's sound track decodes to the sound is that was
- *  encoded: `length` samples from `start` on, of `whole`, at `rate`. */
+ *  encoded: `length` samples from `start` on, of `whole`, at `rate`. Everything
+ *  from `start` on where `whole` is 0, for a file that does not say how much
+ *  there is. */
 struct EncodedSpan {
   uint64_t start = 0, length = 0, whole = 0;
   uint32_t rate = 0;
@@ -163,11 +167,45 @@ inline bool iTunesSpanIn(const uint8_t* moov, size_t size, EncodedSpan* span) {
   return true;
 }
 
+/** Which codec an 'mp4a' sample entry is for, as the number its esds box has
+ *  for it, or 0 where that is not found. Looked for by name: QuickTime puts it
+ *  a box deeper, behind a longer head. */
+inline int mp4aCodecIn(const uint8_t* entry, size_t size) {
+  static const char name[] = "esds";
+  const uint8_t* const end = entry + size;
+  const uint8_t* p = std::search(entry, end, name, name + 4);
+  if (end - p < 8) return 0;
+  p += 8; // and its version and flags
+  // Each descriptor is a tag, a length of up to four bytes, and what it holds.
+  const auto enter = [&](uint8_t tag) {
+    if (p == end || *p++ != tag) return false;
+    for (int i = 0; i < 4 && p < end; ++i)
+      if ((*p++ & 0x80) == 0) break;
+    return p < end;
+  };
+  if (!enter(3) || end - p < 3) return 0;
+  const uint8_t has = p[2];
+  p += 3;
+  size_t skip = (has & 0x80) ? 2 : 0; // the stream it depends on
+  if (has & 0x40) {                   // a web address, of a length of its own
+    if ((size_t) (end - p) <= skip) return 0;
+    skip += (size_t) 1 + p[skip];
+  }
+  if (has & 0x20) skip += 2; // the stream with its clock
+  if ((size_t) (end - p) <= skip) return 0;
+  p += skip;
+  return enter(4) ? *p : 0;
+}
+
+/** What Media Foundation's MP3 decoder leaves off the front itself: its own
+ *  delay, which an MP4's edit list counts along with the encoder's. */
+constexpr uint64_t kMp3DecoderDelay = 528;
+
 /**
  * Read it from the `size` bytes of an MP4's moov box. False where nothing is
- * to be taken off: no AAC track or several sound tracks, no edit list and no
- * iTunes note, or an edit list of more than one piece, which somebody cut and
- * which is played whole, as it was.
+ * to be taken off: no AAC or MP3 track or several sound tracks, no edit list
+ * and no iTunes note, or an edit list of more than one piece, which somebody
+ * cut and which is played whole, as it was.
  */
 inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
   const auto is = [](const uint8_t* type, const char* name) { return std::memcmp(type, name, 4) == 0; };
@@ -177,20 +215,28 @@ inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
     return n >= at + 4 ? mp4U32(body + at) : 0u;
   };
   struct Track {
-    bool sound = false, aac = false;
+    bool sound = false, aac = false, mp3 = false;
     uint32_t rate = 0;
     uint64_t samples = 0, editLength = 0, editStart = 0;
     uint32_t edits = 0, entries = 0;
   };
   uint32_t movieRate = 0;
   int sounds = 0;
+  bool fragments = false;
   Track track; // the last sound track, which is to be the only one
   eachMp4Box(moov, size, [&](const uint8_t* type, const uint8_t* body, size_t n) {
     if (is(type, "mvhd")) movieRate = timescale(body, n);
+    if (is(type, "mvex")) fragments = true;
     if (!is(type, "trak")) return;
     Track t;
     const auto table = [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
-      if (is(what, "stsd") && bytes >= 16) t.aac = is(b + 12, "mp4a");
+      if (is(what, "stsd") && bytes >= 16 && is(b + 12, "mp4a")) {
+        // Not AAC alone: MP3 has the same entry, and so has whatever else
+        // MPEG-4 numbers.
+        const int codec = mp4aCodecIn(b + 8, bytes - 8);
+        t.aac = codec == 0 || codec == 0x40 || (codec >= 0x66 && codec <= 0x68);
+        t.mp3 = codec == 0x69 || codec == 0x6B;
+      }
       if (!is(what, "stts") || bytes < 8) return;
       const uint64_t runs = (std::min)((uint64_t) mp4U32(b + 4), (uint64_t) (bytes - 8) / 8);
       for (uint64_t i = 0; i < runs && t.samples < (uint64_t) 1 << 62; ++i)
@@ -226,9 +272,21 @@ inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
     ++sounds;
     track = t;
   });
-  if (sounds != 1 || !track.aac || track.rate == 0 || track.samples == 0) return false;
+  if (sounds != 1 || !(track.aac || track.mp3) || track.rate == 0) return false;
 
   EncodedSpan span;
+  if (fragments) {
+    // Most of the samples, or all, are counted in the fragments, and the
+    // table and the edit's length are of the piece that comes before them. Cut
+    // there, a recording of a minute was its first half second. The start is
+    // the track's.
+    if (!track.aac || track.edits != 1 || track.editStart == 0) return false;
+    span.start = track.editStart;
+    span.rate = track.rate;
+    *out = span;
+    return true;
+  }
+  if (track.samples == 0) return false;
   span.whole = track.samples;
   span.rate = track.rate;
   if (track.entries == 0) {
@@ -244,6 +302,11 @@ inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
     const double says = (double) track.editLength * unit;
     if (says >= 1.0 && says + (unit > 1.0 ? unit : 0.0) + 0.5 < (double) span.length)
       span.length = (uint64_t) (says + 0.5);
+  }
+  if (track.mp3) {
+    if (span.start < kMp3DecoderDelay) return false;
+    span.start -= kMp3DecoderDelay;
+    span.whole -= kMp3DecoderDelay;
   }
   *out = span;
   return true;
@@ -300,10 +363,26 @@ inline void keepSpan(std::vector<float>& samples, uint32_t channels, uint32_t ra
     return (uint64_t) (std::min)((double) n * rate / span.rate + 0.5, 9.0e18);
   };
   const uint64_t frames = samples.size() / channels;
-  const uint64_t start = scaled(span.start), end = scaled(span.start + span.length);
+  const uint64_t start = scaled(span.start);
+  const uint64_t end = span.whole == 0 ? frames : scaled(span.start + span.length);
   if (frames < scaled(span.whole) || end <= start || end > frames) return;
   samples.resize((size_t) end * channels);
   samples.erase(samples.begin(), samples.begin() + (std::ptrdiff_t) ((size_t) start * channels));
+}
+
+/** ALAC has the centre first and the LFE last, and everything else here has the
+ *  order a WAV has them in. Media Foundation's decoder hands them over as they
+ *  are; Core Audio's says which is which, and waveOrder() below asks. */
+inline void alacToWavOrder(float* interleaved, size_t frames, uint32_t channels) {
+  static const uint8_t kFrom[9][8] = {
+      {}, {}, {}, {1, 2, 0}, {1, 2, 0, 3}, {1, 2, 0, 3, 4}, {1, 2, 0, 5, 3, 4}, {1, 2, 0, 6, 3, 4, 5},
+      {3, 4, 0, 7, 5, 6, 1, 2}};
+  if (channels < 3 || channels > 8) return;
+  float was[8];
+  for (size_t f = 0; f < frames; ++f, interleaved += channels) {
+    std::memcpy(was, interleaved, (size_t) channels * sizeof(float));
+    for (uint32_t c = 0; c < channels; ++c) interleaved[c] = was[kFrom[channels][c]];
+  }
 }
 
 #if defined(_WIN32)
@@ -327,6 +406,8 @@ inline constexpr GUID kMtAudioSamplesPerSecond = {
     0x5faeeae7, 0x0290, 0x4c31, {0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba}};
 inline constexpr GUID kMtAudioBitsPerSample = {
     0xf2deb57f, 0x40fa, 0x4764, {0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69}};
+inline constexpr GUID kMtAudioChannelMask = {
+    0x55fb5765, 0x644a, 0x4caf, {0x84, 0x79, 0x93, 0x89, 0x83, 0xbb, 0x15, 0x88}};
 
 /** MF_VERSION as Windows 7 and later define it. Spelled out because mfapi.h
  *  derives it from _WIN32_WINNT, and a project that pins an older target
@@ -420,6 +501,21 @@ inline bool currentFormat(IMFSourceReader* reader, MfFormat* fmt) {
     return false;
   *fmt = f;
   return true;
+}
+
+/** Whether the stream is ALAC and comes in ALAC's own order. The decoder says
+ *  nothing of the order now; one that put them in a WAV's would say so with a
+ *  channel mask, as the AAC decoder does. */
+inline bool isInAlacOrder(IMFSourceReader* reader) {
+  const DWORD stream = (DWORD) MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+  comdetail::Ref<IMFMediaType> native, now;
+  GUID codec{};
+  UINT32 mask = 0;
+  return SUCCEEDED(reader->GetNativeMediaType(stream, 0, native.put())) && native &&
+         SUCCEEDED(native->GetGUID(kMtSubtype, &codec)) &&
+         (codec.Data1 == 0x616c6163 || codec.Data1 == 0x6c61) && // 'alac', and WAVE_FORMAT_ALAC
+         SUCCEEDED(reader->GetCurrentMediaType(stream, now.put())) && now &&
+         FAILED(now->GetUINT32(kMtAudioChannelMask, &mask));
 }
 
 /** One decoded buffer onto the end of `dst`, as floats. Only whole frames:
@@ -520,10 +616,12 @@ inline bool readMediaFoundation(const char* path, WavData* out, std::string* err
     if (flags & MF_SOURCE_READERF_ERROR) return fail(out, error, "the stream reported an error");
     if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
       // A stream that changes shape mid-file would silently corrupt the
-      // interleaving -- the same refusal readMp3 makes.
+      // interleaving -- the same refusal readMp3 makes. Before the first sample
+      // there is nothing to corrupt: of AAC at 24 kHz and below the decoder
+      // guesses twice the rate and two channels until it has seen a frame.
       MfFormat now;
-      if (!currentFormat(reader.get(), &now) || now.channels != fmt.channels ||
-          now.rate != fmt.rate)
+      if (!currentFormat(reader.get(), &now) ||
+          (!dst.empty() && (now.channels != fmt.channels || now.rate != fmt.rate)))
         return fail(out, error, "the stream changed channel count or rate partway through");
       fmt = now;
     }
@@ -542,6 +640,8 @@ inline bool readMediaFoundation(const char* path, WavData* out, std::string* err
     }
     if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
   }
+  if (fmt.channels > 2 && isInAlacOrder(reader.get()))
+    alacToWavOrder(dst.data(), dst.size() / fmt.channels, fmt.channels);
   EncodedSpan span;
   if (encodedSpanOf(path, &span)) keepSpan(dst, fmt.channels, fmt.rate, span);
   if (dst.empty()) return fail(out, error, "the file decoded to no audio");
