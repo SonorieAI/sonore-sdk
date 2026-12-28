@@ -37,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "file_lock.h"
 #include "host.h"
 #include "preset_file.h"
 #include "path_io.h"
@@ -493,7 +494,12 @@ public:
    *  so a crash mid-write leaves the previous cache whole. A scan mark of
    *  another process still in the file is kept, and so is what another
    *  process has blacklisted since this object read or wrote it; what another
-   *  has forgiven since stays forgiven. False when it could not be written. */
+   *  has forgiven since stays forgiven. False when it could not be written.
+   *
+   *  Processes that write one cache take turns, by a lock on an empty file
+   *  beside it, "<path>.lock", which stays there. One that cannot be had -- a
+   *  file system without locks, another process stopped while it held it --
+   *  does not stop a save: it is waited for once, two seconds at most. */
   bool save(const char* path) const { return writeTo(path, std::string()); }
 
   /**
@@ -520,6 +526,9 @@ private:
                                                         const char*);
 
   static constexpr const char* kVersion = "SONORE-PLUGIN-CACHE-1";
+
+  /** How long a write waits for another process's, which takes 10 ms. */
+  static constexpr int kLockTimeoutMs = 2000;
 
   static std::vector<std::string> split(const std::string& line) {
     std::vector<std::string> fields;
@@ -622,6 +631,7 @@ private:
   std::vector<std::string> stillBlacklisted(const std::string& text, const char* path) const {
     std::vector<std::string> there, kept;
     if (cleared_ || readFrom_ != path || !blacklistIn(text, &there)) return blacklist_;
+    for (const std::string& entry : there) takeOff(unwritten_, clean(entry));
     for (const std::string& entry : blacklist_) {
       const std::string written = clean(entry);
       if (lists(there, written) || !lists(blacklistRead_, written) || lists(unwritten_, written))
@@ -686,9 +696,7 @@ private:
    * that process lives, and after it has died until the plugin it names is on
    * `blacklisted`, the list written with it -- acted on, by whichever process
    * loads the cache or scans next. Not the one load() made crashedOn() of,
-   * once that has been cleared: whoever cleared it has decided. What is left
-   * is the instant between reading the file and moving the new one over it,
-   * where two writes can still cross.
+   * once that has been cleared: whoever cleared it has decided.
    */
   std::vector<std::string> marksOfOthers(const std::string& text, const std::vector<std::string>& blacklisted) const {
     std::vector<std::string> kept;
@@ -733,6 +741,12 @@ private:
    *  what such a scan -- the one every start of a host makes -- cost. */
   bool writeTo(const char* path, const std::string& scanning) const {
     if (!path) return false;
+    // Held from the read to the rename: of two writes that crossed, the second
+    // put back the file without what the first had added. A path blacklisted
+    // and saved while another host scanned was gone from the file, which the
+    // host that had put it there took for forgiven elsewhere, and opened it.
+    const ::sonore::detail::FileLock lock(std::string(path) + ".lock", lockLate_ ? 0 : kLockTimeoutMs);
+    lockLate_ = lock.opened() && !lock.isLocked();
     const std::string existing = fileText(path);
     const std::vector<std::string> own = stillBlacklisted(existing, path);
     const std::vector<std::string> others = marksOfOthers(existing, own);
@@ -770,10 +784,11 @@ private:
             clean(d.features).c_str(), d.isInstrument ? "1" : "0"});
     // What of the file is this object's own: not what was carried over, which
     // it does not have, and which would be taken for forgiven at the next write.
-    const auto written = [this, path] {
+    const auto written = [this, path, &lock] {
       blacklistRead_ = blacklist_;
       readFrom_ = path;
-      unwritten_.clear();
+      // Written without the lock, it may be gone again under another's write.
+      if (lock.isLocked()) unwritten_.clear();
       cleared_ = false;
       return true;
     };
@@ -826,11 +841,15 @@ private:
   std::vector<std::pair<std::string, FileStamp>> stamps_;
   std::string crashedOn_, crashMark_; // and the line of the file that said so
   // The blacklist in the file as this object last read or wrote it, which file
-  // that was, what has been blacklisted here since, and whether clear() is to
-  // empty the one there now. Moved on by a write, which is const.
+  // that was, what has been blacklisted here and is not known to be in it, and
+  // whether clear() is to empty the one there now. Moved on by a write, which
+  // is const.
   mutable std::vector<std::string> blacklistRead_, unwritten_;
   mutable std::string readFrom_;
   mutable bool cleared_ = false;
+  // Whether the last write waited for the lock in vain. A scan writes once for
+  // each plugin, and is not to wait each time for a process that is stuck.
+  mutable bool lockLate_ = false;
 };
 
 /**

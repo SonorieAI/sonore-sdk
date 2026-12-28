@@ -79,7 +79,6 @@
 #pragma once
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -87,11 +86,11 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "broadcaster.h"
+#include "file_lock.h"
 #include "number_text.h"
 #include "path_io.h"
 #include "state_bag.h"
@@ -106,9 +105,6 @@
 #endif
 #include <windows.h>
 #else
-#include <cerrno>
-#include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -116,6 +112,8 @@
 namespace sonore {
 namespace detail {
 namespace props {
+
+using ::sonore::detail::FileLock; // file_lock.h
 
 using Values = std::vector<std::pair<std::string, std::string>>;
 
@@ -497,97 +495,6 @@ inline std::string safeFolder(const std::string& folder) {
   flush();
   return out;
 }
-
-/**
- * An OS file lock, held for as long as this object lives.
- *
- * On "<file>.lock", not on the settings file itself: the settings file is
- * REPLACED by every save (a rename over it), and a lock on the old one would
- * guard nothing. The lock file is never deleted -- deleting a lock file is a
- * race of its own -- and an OS lock vanishes with its process.
- */
-class FileLock {
-public:
-  FileLock(const std::string& path, int timeoutMs) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-#if defined(_WIN32)
-    const std::wstring wide = pathio::widenPath(path.c_str());
-    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-    handle_ = CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr, OPEN_ALWAYS,
-                          FILE_ATTRIBUTE_NORMAL, nullptr);
-    // A read-only folder (the machine-wide one, for an ordinary user) cannot
-    // have a lock file made in it, but may have one the installer made.
-    if (handle_ == INVALID_HANDLE_VALUE)
-      handle_ = CreateFileW(wide.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (handle_ == INVALID_HANDLE_VALUE) {
-      handle_ = nullptr;
-      return;
-    }
-    for (;;) {
-      OVERLAPPED overlapped{};
-      if (LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
-                     &overlapped)) {
-        locked_ = true;
-        return;
-      }
-      if (GetLastError() != ERROR_LOCK_VIOLATION) return;
-      if (std::chrono::steady_clock::now() >= deadline) return;
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-#else
-    fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
-    if (fd_ < 0) fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd_ < 0) return;
-    for (;;) {
-      if (flock(fd_, LOCK_EX | LOCK_NB) == 0) {
-        locked_ = true;
-        return;
-      }
-      if (errno != EWOULDBLOCK && errno != EINTR) return;
-      if (std::chrono::steady_clock::now() >= deadline) return;
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-#endif
-  }
-
-  ~FileLock() {
-#if defined(_WIN32)
-    if (locked_) {
-      OVERLAPPED overlapped{};
-      UnlockFileEx(handle_, 0, 1, 0, &overlapped);
-    }
-    if (handle_) CloseHandle(handle_);
-#else
-    if (locked_) flock(fd_, LOCK_UN);
-    if (fd_ >= 0) ::close(fd_);
-#endif
-  }
-
-  /** Whether the lock FILE could be opened at all. Not being able to is a
-   *  read-only folder with no lock file in it, which a reader may proceed
-   *  without; failing to LOCK an open file means somebody else holds it. */
-  bool opened() const {
-#if defined(_WIN32)
-    return handle_ != nullptr;
-#else
-    return fd_ >= 0;
-#endif
-  }
-
-  bool isLocked() const { return locked_; }
-
-  FileLock(const FileLock&) = delete;
-  FileLock& operator=(const FileLock&) = delete;
-
-private:
-#if defined(_WIN32)
-  HANDLE handle_ = nullptr;
-#else
-  int fd_ = -1;
-#endif
-  bool locked_ = false;
-};
 
 } // namespace props
 } // namespace detail
