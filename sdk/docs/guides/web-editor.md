@@ -268,8 +268,9 @@ and macOS the arrow keys go on only when the page has nothing to do with them.
 - **Windows**: Edge WebView2. Its SDK (BSD-3-Clause) is fetched from nuget.org
   when CMake configures, and linked statically. `SONORE_WEBVIEW2_DIR` (a CMake
   or environment variable) keeps the download where it survives the build, and
-  `-DSONORE_GUI=OFF` leaves the webview out. On a machine without the Edge
-  runtime, a CLAP or VST3 opens the native editor instead.
+  `-DSONORE_GUI=OFF` leaves the webview out. Without it, or on a machine without
+  the Edge runtime, a CLAP or VST3 opens the native editor instead. An LV2 has
+  only the page there, and built without it has no interface of its own.
 - **Linux**: GTK3 and WebKitGTK, loaded at run time, newest WebKit first. The
   plugin loads on distributions with either version, and builds with no GTK
   development packages installed.

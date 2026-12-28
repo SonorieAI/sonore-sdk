@@ -554,7 +554,7 @@ Per platform:
   variable) keeps the download in a directory that outlives the build, so a
   machine that has fetched it once configures offline; without network and
   without that cache, `-DSONORE_GUI=OFF` leaves the webview out (the native
-  editor is not affected).
+  editor is not affected, and an LV2 has no interface).
 - **Linux**: GTK3 + WebKitGTK, embedded through `gtk_plug_new` (XEmbed).
   Everything is **dlopened at runtime**, newest WebKit first: `webkit2gtk-4.1`
   and `4.0` cannot coexist in one process, so linking either would make the

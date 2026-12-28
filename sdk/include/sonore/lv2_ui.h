@@ -49,7 +49,9 @@
 #include "gui.h"
 #include "plugin.h"
 
-#if defined(SONORE_HAS_WEBVIEW_BACKEND) && defined(_WIN32)
+// On Windows the page is the only interface there is, so not without WebView2
+// (SONORE_GUI=OFF): it was promised, and could never open.
+#if defined(SONORE_HAS_WEBVIEW2) && defined(_WIN32)
 #define SONORE_LV2_UI 1
 #elif defined(__linux__) && !defined(__ANDROID__) && defined(SONORE_X11_HEADERS)
 #define SONORE_LV2_UI 1

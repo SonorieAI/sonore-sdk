@@ -1380,6 +1380,14 @@ int main(int argc, char** argv) {
   }
 
 #if defined(_WIN32)
+  // A page is the only interface an LV2 has here, and there is none without
+  // WebView2. This program is built with the definitions the plugins were.
+#if defined(SONORE_HAS_WEBVIEW2)
+  const bool lv2Editor = true;
+#else
+  const bool lv2Editor = false;
+#endif
+
   // ── The plugin's own face, in a window this test owns ─────────────────
   //
   // A host that can load a plugin and not show it is half a host. CLAP hands
@@ -1403,6 +1411,9 @@ int main(int argc, char** argv) {
 
       auto plugin = sonore::host::loadPlugin(*pick);
       if (!plugin) continue;
+      if (std::string(wantFormat) == "LV2")
+        check(plugin->hasEditor() == lv2Editor, lv2Editor ? "the LV2 has an editor, a web page"
+                                                          : "built without WebView2, the LV2 promises no editor");
       if (!plugin->hasEditor()) {
         std::printf("  ---- %s: reports no editor on this platform ----\n", wantFormat);
         continue;
@@ -1510,7 +1521,7 @@ int main(int argc, char** argv) {
       DestroyWindow(parent);
       ++embedded;
     }
-    check(embedded == 3, "all three formats embed an editor");
+    check(embedded == (lv2Editor ? 3 : 2), lv2Editor ? "all three formats embed an editor" : "the other two embed one");
   }
 
   // ── A scaled display ────────────────────────────────────
@@ -1533,7 +1544,7 @@ int main(int argc, char** argv) {
     for (const auto& d : found)
       if (d.format == wantFormat && d.name.find("Saturator") != std::string::npos) pick = &d;
 
-    if (pick) {
+    if (pick && (lv2Editor || std::string(wantFormat) != "LV2")) {
       uint32_t base[2] = {0, 0};
       uint32_t doubled[2] = {0, 0};
       LONG childWidth[2] = {0, 0};
