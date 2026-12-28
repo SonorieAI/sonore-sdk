@@ -1729,6 +1729,21 @@ static void testPluginCache(const std::string& library) {
     check(scanFilesCached({gain}, open, cachePath).empty() && open.isBlacklisted(gain) && onDisk(gain),
           "a host that was open all along does not open what another one has died in");
 
+    // Named by crashedOn() as this one started, and given another chance by
+    // the user: clearCrashMark() is the answer to that mark, not to a new one.
+    fresh();
+    { std::ofstream(file, std::ios::binary) << "SONORE-PLUGIN-CACHE-1\n" << mark; }
+    PluginCache asked;
+    const bool named = asked.load(cachePath) && asked.crashedOn() == gain;
+    asked.clearCrashMark();
+    const bool opened = !scanFilesCached({gain}, asked, cachePath).empty();
+    PluginCache next;
+    check(named && opened && !asked.isBlacklisted(gain) && next.load(cachePath) && next.crashedOn().empty(),
+          "one given another chance with clearCrashMark() is opened, and its mark is gone");
+    died();
+    check(scanFilesCached({gain}, next, cachePath).empty() && next.isBlacklisted(gain),
+          "...until a host dies in it again");
+
     // Forgiven here, and then the end of the host it was forgiven in: the mark
     // is the last word.
     fresh();

@@ -288,7 +288,10 @@ public:
    *  Without this the mark outlives the blacklisting it caused: a caller that
    *  scans, forgives a plugin and scans again gets it blacklisted straight
    *  back, because the same object still remembers what the last RUN died
-   *  inside. Which makes forgive() look like it does nothing. */
+   *  inside. Which makes forgive() look like it does nothing.
+   *
+   *  Called before a scan, it is the user giving that file another chance: the
+   *  scan opens it, and the next write takes the mark out of the file. */
   void clearCrashMark() { crashedOn_.clear(); }
 
   /** Forget everything: plugins, stamps, the blacklist and the crash mark.
@@ -394,6 +397,7 @@ public:
     clear();
     cleared_ = false; // whatever the file has is to stay in it
     blacklistRead_.clear();
+    crashMark_.clear();
     readFrom_ = path ? path : "";
     if (!path) return false;
     // Waited for. Held by a scanner as a host started, it was no cache at all,
@@ -442,7 +446,10 @@ public:
         // A mark with no process id is from before ids were written, and is
         // read as it always was.
         const unsigned long pid = fields.size() >= 3 ? std::strtoul(fields[2].c_str(), nullptr, 10) : 0;
-        if (pid == 0 || pid == currentProcessId() || !processAlive(pid)) crashedOn_ = fields[1];
+        if (pid == 0 || pid == currentProcessId() || !processAlive(pid)) {
+          crashedOn_ = fields[1];
+          crashMark_ = line;
+        }
       } else if (fields[0] == "BLACKLIST" && fields.size() >= 2) {
         blacklistRead_.push_back(fields[1]);
       } else if (fields[0] == "STAMP" && fields.size() >= 4) {
@@ -678,12 +685,12 @@ private:
    * next start. Another process's mark is carried into each write while
    * that process lives, and after it has died until the plugin it names is on
    * `blacklisted`, the list written with it -- acted on, by whichever process
-   * loads the cache or scans next. What is left is the instant between
-   * reading the file and moving the new one over it, where two writes can
-   * still cross.
+   * loads the cache or scans next. Not the one load() made crashedOn() of,
+   * once that has been cleared: whoever cleared it has decided. What is left
+   * is the instant between reading the file and moving the new one over it,
+   * where two writes can still cross.
    */
-  static std::vector<std::string> marksOfOthers(const std::string& text,
-                                                const std::vector<std::string>& blacklisted) {
+  std::vector<std::string> marksOfOthers(const std::string& text, const std::vector<std::string>& blacklisted) const {
     std::vector<std::string> kept;
     for (size_t pos = 0; pos < text.size();) {
       size_t end = text.find('\n', pos);
@@ -697,6 +704,7 @@ private:
       const unsigned long pid = std::strtoul(fields[2].c_str(), nullptr, 10);
       if (pid == 0 || pid == currentProcessId()) continue; // this process's own
       if (!processAlive(pid) && lists(blacklisted, asBlacklisted(fields[1]))) continue;
+      if (crashedOn_.empty() && line == crashMark_) continue;
       kept.push_back(line);
     }
     return kept;
@@ -816,7 +824,7 @@ private:
   std::vector<PluginDescription> plugins_;
   std::vector<std::string> blacklist_;
   std::vector<std::pair<std::string, FileStamp>> stamps_;
-  std::string crashedOn_;
+  std::string crashedOn_, crashMark_; // and the line of the file that said so
   // The blacklist in the file as this object last read or wrote it, which file
   // that was, what has been blacklisted here since, and whether clear() is to
   // empty the one there now. Moved on by a write, which is const.
