@@ -1536,14 +1536,23 @@ private:
     // RGBA to BGRA, the same swap the Win32 blit does and for the same reason:
     // the rasteriser's byte order is chosen once, for the rasteriser, and each
     // platform pays for its own convention at the edge.
+    //
+    // Only the rectangle, which is all that is sent: this runs once for each
+    // that changed, and with the whole window swapped every time, eight meters
+    // cost three full repaints. The rest of the scratch buffer is old, and is
+    // written before any of it is sent.
     scratch_.resize((size_t) w * (size_t) h * 4u);
-    const uint8_t* src = bm.data();
     uint8_t* dst = scratch_.data();
-    for (size_t i = 0, n = (size_t) w * (size_t) h; i < n; ++i) {
-      dst[i * 4 + 0] = src[i * 4 + 2];
-      dst[i * 4 + 1] = src[i * 4 + 1];
-      dst[i * 4 + 2] = src[i * 4 + 0];
-      dst[i * 4 + 3] = src[i * 4 + 3];
+    for (int row = region.y; row < region.y + region.h; ++row) {
+      const size_t offset = ((size_t) row * (size_t) w + (size_t) region.x) * 4u;
+      const uint8_t* from = bm.data() + offset;
+      uint8_t* to = dst + offset;
+      for (size_t i = 0, n = (size_t) region.w; i < n; ++i) {
+        to[i * 4 + 0] = from[i * 4 + 2];
+        to[i * 4 + 1] = from[i * 4 + 1];
+        to[i * 4 + 2] = from[i * 4 + 0];
+        to[i * 4 + 3] = from[i * 4 + 3];
+      }
     }
 
     if (!image_ || image_->width != w || image_->height != h) {
@@ -2125,21 +2134,25 @@ private:
    * whole programs, and every key goes to the host. A click in a text field
    * brought a caret and no letters. Taken for more than that it would be the
    * host's shortcuts that stopped, so it goes back when the caret does.
+   *
+   * Taken once, and not again behind the back of a user who has gone to the
+   * host with the caret still here -- until they press in this window, which is
+   * `pressed`: a field clicked a second time had its caret and no letters.
    */
-  void syncKeyboardFocus() {
+  void syncKeyboardFocus(bool pressed = false) {
     if (!isOpen() || isPopup_ || !router_) return;
     const TextInputTarget* target = focusedTextInputTarget(router_);
     if (!target || target->isInputReadOnly()) {
       giveKeyboardBack();
       return;
     }
-    if (tookKeyboard_) return;
+    if (tookKeyboard_ && !pressed) return;
     const x11::XlibApi& x = x11::xlib();
     ::Window had = 0;
     int revert = 0;
     const x11::ErrorTrap trap(display_); // not on screen yet is an error here
     x.XGetInputFocus(display_, &had, &revert);
-    if (had == window_) return; // a window of our own, which the desktop gave it to
+    if (had == window_) return; // still here, or a window of our own, which the desktop gave it to
     keyboardFrom_ = had;
     tookKeyboard_ = true;
     x.XSetInputFocus(display_, window_, RevertToParent, CurrentTime);
@@ -2254,6 +2267,7 @@ private:
         // still arrives -- which is exactly what SetCapture buys on Windows.
         router.mouseDown(pointOf(b.x, b.y), clicks_, shiftHeld(b.state),
                            ctrlHeld(b.state), altHeld(b.state));
+        if (session->open) syncKeyboardFocus(/*pressed=*/true);
         settled(this, session);
         return;
       }
