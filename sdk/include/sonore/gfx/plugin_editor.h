@@ -117,6 +117,24 @@ struct EditorHost {
    * See gfx/preset_bar.h.
    */
   PresetManager* presets = nullptr;
+
+  /**
+   * Whether getParameter, called right after setParameter, gives the value the
+   * parameter took -- which need not be the one it was given: put on an
+   * interval, or changed again by whoever heard of it. A slider then shows
+   * that value. False where the host may answer a moment later, and the slider
+   * shows what it set until the next sync. editorHostFor() sets it.
+   */
+  bool readsBack = false;
+
+  /**
+   * The next value above or below `plain` that a parameter with an interval can
+   * have, in its own units: what an arrow key or a notch of the wheel has to
+   * reach. `plain` itself where there is none: past the last one, and for a
+   * parameter that takes every value. Not asked about a parameter with a
+   * stepCount, whose ParamInfo says where its steps are. May be empty.
+   */
+  std::function<float(int index, float plain, bool up)> nextValue;
 };
 
 namespace detail {
@@ -142,6 +160,12 @@ inline void unbindFromParameter(Widget& control) {
   control.setParameterIndex(-1);
   control.setHostMenu(nullptr);
   control.setMark(Colour::fromARGB(0));
+}
+
+/** Whether a slider on parameter `index` moves from value to value: one with
+ *  steps, or with an interval, which the host is asked about. */
+inline bool hasSteps(const ParamInfo& info, const EditorHost& host, int index) {
+  return info.stepCount > 1 || (host.nextValue && host.nextValue(index, info.minValue, true) > info.minValue);
 }
 
 /**
@@ -223,7 +247,7 @@ public:
    */
   SliderAttachment(Slider& slider, const ParamInfo& info, int index, EditorHost host)
       : slider_(slider), info_(info), index_(index), host_(std::move(host)),
-        binding_(slider_, host_, index_, info.stepCount > 1) {
+        binding_(slider_, host_, index_, detail::hasSteps(info, host_, index)) {
     slider_.setDefaultValue((float) toNormalisedValue(info_, info_.defaultValue));
     binding_.giveName(slider_, info_.label);
 
@@ -236,7 +260,9 @@ public:
     if (binding_.tookSteps()) slider_.nextStep = nullptr; // the last parameter's
     if (binding_.givesSteps())
       slider_.nextStep = [this](float value, bool up) {
-        const int at = stepIndexOf(info_, (float) toPlainValue(info_, value));
+        const float plain = (float) toPlainValue(info_, value);
+        if (info_.stepCount <= 1) return (float) toNormalisedValue(info_, host_.nextValue(index_, plain, up));
+        const int at = stepIndexOf(info_, plain);
         return (float) toNormalisedValue(info_, stepValueOf(info_, up ? at + 1 : at - 1));
       };
     slider_.onDragStart = [this]() {
@@ -258,6 +284,7 @@ public:
         const std::function<void(int, float)> set = host_.setParameter;
         set(index_, (float) toPlainValue(info_, normalised));
         if (held.expired()) return;
+        readBack();
       }
       showValue();
     };
@@ -340,6 +367,7 @@ public:
     // notifying, or it would set the parameter a second time from the value it
     // was just given.
     slider_.setValue((float) toNormalisedValue(info_, plain), /*notify=*/false);
+    readBack();
     showValue();
     return true;
   }
@@ -349,6 +377,13 @@ public:
   std::function<void(const std::string&)> onDisplayChanged;
 
 private:
+  /** After an edit, the slider where the parameter went: with an interval, 5.3
+   *  sets 5, and a slider left at 5.3 showed a value nobody hears. */
+  void readBack() {
+    if (host_.readsBack && host_.getParameter)
+      slider_.setValue((float) toNormalisedValue(info_, host_.getParameter(index_)), /*notify=*/false);
+  }
+
   /** The value as text, to a screen reader and to whoever listens. A reader
    *  was told the knob's own 0..1: 1 kHz was "5%". */
   void showValue() {

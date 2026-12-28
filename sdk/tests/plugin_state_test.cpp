@@ -1119,6 +1119,161 @@ static void testControlGivenAnother() {
   check(button.label() == "Mine", "a label set meanwhile stays");
 }
 
+/** A slider on a parameter that keeps its values to an interval shows the one
+ *  it kept, and a key or a notch of the wheel reaches the next. */
+static void testIntervalSliders() {
+  std::printf("\n-- sliders on a parameter with an interval --\n");
+  using State = AudioProcessorValueTreeState;
+  char msg[200];
+  UndoHistory history;
+  State::ParameterLayout layout;
+  layout.add(std::make_unique<AudioParameterFloat>("pitch", "Pitch", NormalisableRange<float>(-24.0f, 24.0f, 1.0f), 0.0f,
+                                                   RangedAudioParameter::Attributes().withLabel("st")));
+  NormalisableRange<float> skewed(20.0f, 20000.0f, 10.0f);
+  skewed.setSkewForCentre(1000.0f);
+  layout.add(std::make_unique<AudioParameterFloat>("cutoff", "Cutoff", skewed, 20.0f),
+             std::make_unique<AudioParameterFloat>("thirds", "Thirds", NormalisableRange<float>(0.0f, 10.0f, 3.0f), 0.0f),
+             std::make_unique<AudioParameterFloat>("fours", "Fours", NormalisableRange<float>(0.0f, 10.0f, 4.0f), 0.0f),
+             std::make_unique<AudioParameterFloat>("free", "Free", 0.0f, 1.0f, 0.5f));
+  State state(&history, "P", std::move(layout));
+  const auto value = [&](const char* id) { return state.getRawParameterValue(id)->load(); };
+
+  // Through both attachments: the state's own, which listens, and the SDK's
+  // over editorHostFor, which is synced on the tick.
+  for (const bool own : {true, false}) {
+    gfx::Widget root;
+    root.setBounds({0, 0, 100, 100});
+    gfx::Slider knob(gfx::Slider::Style::Rotary);
+    root.addChild(&knob);
+    knob.setBounds({0, 0, 60, 60});
+    gfx::MouseRouter router(root);
+    router.setFocus(&knob);
+    std::unique_ptr<State::SliderAttachment> listening;
+    std::unique_ptr<gfx::SliderAttachment> ticked;
+    gfx::SliderAttachment* bound = nullptr;
+    const auto bind = [&](const char* id) {
+      if (own) listening.reset(new State::SliderAttachment(state, id, knob));
+      else ticked.reset(new gfx::SliderAttachment(knob, state.getParameter(id)->info(), state.indexOf(id),
+                                                  gfx::editorHostFor(state)));
+      bound = own ? listening->binding() : ticked.get();
+    };
+    const auto press = [&](int code) {
+      gfx::KeyPress k;
+      k.keyCode = code;
+      router.keyPressed(k);
+      if (!own) bound->sync();
+    };
+    // What the slider, the readout and a screen reader give for the value.
+    const auto shows = [&](const char* id, const char* text) {
+      return approx(knob.value(), state.getParameter(id)->getValue()) && bound->displayText() == text &&
+             knob.accessibleInfo().value == text;
+    };
+    const char* name = own ? "the state's attachment" : "the SDK's";
+
+    bind("pitch");
+    state.setParameterValue(0, 0.0f);
+    bound->sync();
+    router.mouseDown({30, 30});
+    bool together = true;
+    for (int y = 29; y >= 8; --y) {
+      router.mouseMove({30, (float) y});
+      together = together && approx(knob.value(), state.getParameter("pitch")->getValue());
+    }
+    router.mouseUp({30, 8});
+    std::snprintf(msg, sizeof(msg), "%s: dragged 22 pixels, the parameter is at %g and the readout at %s", name,
+                  (double) value("pitch"), bound->displayText().c_str());
+    check(together && value("pitch") == 5.0f && shows("pitch", "5.0 st"), msg);
+    bound->setFromText("7.3");
+    std::snprintf(msg, sizeof(msg), "7.3 typed, the parameter is at %g and the readout at %s", (double) value("pitch"),
+                  bound->displayText().c_str());
+    check(value("pitch") == 7.0f && shows("pitch", "7.0 st"), msg);
+    state.setParameterValue(0, 0.0f);
+    bound->sync();
+    bool steps = true;
+    for (int i = 1; i <= 5; ++i) {
+      press(gfx::KeyPress::Up);
+      steps = steps && value("pitch") == (float) i;
+    }
+    for (int i = 4; i >= -5; --i) {
+      press(gfx::KeyPress::Down);
+      steps = steps && value("pitch") == (float) i;
+    }
+    check(steps && shows("pitch", "-5.0 st"), "each arrow key is one position, up and down");
+
+    bind("cutoff");
+    std::vector<float> went;
+    for (int code : {gfx::KeyPress::Up, gfx::KeyPress::Up, gfx::KeyPress::Down, gfx::KeyPress::Down, gfx::KeyPress::Down}) {
+      press(code);
+      went.push_back(value("cutoff"));
+    }
+    check(went == std::vector<float>({30.0f, 40.0f, 30.0f, 20.0f, 20.0f}), "on a skewed range too, where it is flattest");
+
+    // 0, 3, 6 and 9 of a range to 10, and 0, 4, 8 and its end.
+    for (const char* id : {"thirds", "fours"}) {
+      bind(id);
+      went.clear();
+      for (int i = 0; i < 5; ++i) {
+        press(gfx::KeyPress::Up);
+        went.push_back(value(id));
+      }
+      for (int i = 0; i < 4; ++i) {
+        press(gfx::KeyPress::Down);
+        went.push_back(value(id));
+      }
+      const bool thirds = id[0] == 't';
+      check(went == (thirds ? std::vector<float>({3, 6, 9, 9, 9, 6, 3, 0, 0}) : std::vector<float>({4, 8, 10, 10, 10, 8, 4, 0, 0})) &&
+                approx(knob.value(), 0.0),
+            thirds ? "an interval that ends short of the range's end stops there"
+                   : "one that comes near enough goes to the end, and back");
+    }
+
+    bind("free");
+    check(!knob.nextStep, "a parameter with no interval has no steps");
+    listening.reset();
+    ticked.reset();
+    knob.nextStep = [](float v, bool up) { return up ? v + 0.25f : v - 0.25f; };
+    bind("free");
+    press(gfx::KeyPress::Up);
+    check(value("free") == 0.75f && (bool) knob.nextStep, "and the plugin's own steps for it are kept");
+    state.setParameterValue(4, 0.5f);
+
+    // A listener has the last word.
+    struct Below : State::Listener {
+      State& state;
+      explicit Below(State& s) : state(s) {}
+      void parameterChanged(const std::string&, float v) override {
+        if (v > 3.0f) state.setParameterValue(0, 3.0f);
+      }
+    } below(state);
+    knob.nextStep = nullptr;
+    bind("pitch");
+    state.addParameterListener("pitch", &below);
+    knob.setValue(1.0f);
+    const bool turned = value("pitch") == 3.0f && shows("pitch", "3.0 st");
+    bound->setFromText("9");
+    check(turned && value("pitch") == 3.0f && shows("pitch", "3.0 st"),
+          "a value a listener changed again is shown as it was left");
+    state.removeParameterListener("pitch", &below);
+  }
+
+  // The generic editor, which is the second of the two in a row of its own.
+  state.setParameterValue(0, 0.0f);
+  gfx::GenericEditor editor(state.parameterInfos(), 1, gfx::editorHostFor(state), gfx::Font());
+  editor.setBounds({0, 0, 360, 60});
+  gfx::Slider* row = nullptr;
+  for (gfx::Component* child : editor.children())
+    if (auto* found = dynamic_cast<gfx::Slider*>(child)) row = found;
+  gfx::KeyPress up;
+  up.keyCode = gfx::KeyPress::Up;
+  for (int i = 0; row && i < 20; ++i) {
+    row->keyPressed(up);
+    state.syncFromHost();
+    editor.sync();
+  }
+  std::snprintf(msg, sizeof(msg), "20 arrow keys in the generic editor move 20 st: %g", (double) value("pitch"));
+  check(row && value("pitch") == 20.0f, msg);
+}
+
 // ── PluginHostType ──────────────────────────────────────────────────────────
 
 static void testHostType() {
@@ -1997,6 +2152,7 @@ int main(int argc, char** argv) {
   testHostsControls();
   testPanelSwappedByItsControl();
   testControlGivenAnother();
+  testIntervalSliders();
   testHostType();
   if (argc < 2) {
     check(false, "no LADSPA test library given: plugin_state_test <ladspa_gain_plugin library>");
