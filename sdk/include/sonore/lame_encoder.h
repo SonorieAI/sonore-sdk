@@ -58,6 +58,7 @@
 #include <vector>
 
 #include "audiofile.h"
+#include "dialog_program.h"
 #include "path_io.h"
 #include "wav.h"
 
@@ -220,6 +221,9 @@ inline ProcessResult runProcess(const std::string& exe, const std::vector<std::s
   posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+  posix_spawnattr_t attributes;
+  posix_spawnattr_init(&attributes);
+  posix_spawnattr_setflags(&attributes, detail::keepDescriptorsFromChild(&actions));
 #if defined(__APPLE__)
   char** env = *_NSGetEnviron();
 #else
@@ -227,9 +231,8 @@ inline ProcessResult runProcess(const std::string& exe, const std::vector<std::s
 #endif
   pid_t pid = 0;
   // posix_spawn, not posix_spawnp: the path is used as given, never searched.
-  // Descriptors the host opened without FD_CLOEXEC are still inherited here;
-  // stdio, which is what an encoder would write to, is not.
-  const int rc = posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv.data(), env);
+  const int rc = posix_spawn(&pid, exe.c_str(), &actions, &attributes, argv.data(), env);
+  posix_spawnattr_destroy(&attributes);
   posix_spawn_file_actions_destroy(&actions);
   if (rc != 0) {
     result.error = "the encoder could not be started (errno " + std::to_string(rc) + ")";

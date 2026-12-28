@@ -33,10 +33,13 @@
 // handles are restricted to exactly those three with
 // PROC_THREAD_ATTRIBUTE_HANDLE_LIST (without it, every inheritable handle in
 // the host -- some other plugin's pipe, a file it has open -- leaks into
-// the child and keeps it alive); on POSIX every descriptor is close-on-exec
-// and macOS is additionally told POSIX_SPAWN_CLOEXEC_DEFAULT. stdin is the
-// null device, never the host's. The child's signal mask and dispositions
-// are reset: a host that blocks SIGPIPE must not hand that to a converter.
+// the child and keeps it alive); macOS is told POSIX_SPAWN_CLOEXEC_DEFAULT;
+// on Linux every other descriptor is closed in the child, the host's
+// included (before glibc 2.34, and with musl, those open as the child is
+// started: one that another thread opens at that moment without O_CLOEXEC is
+// inherited still). stdin is the null device, never the host's. The child's
+// signal mask and dispositions are reset: a host that blocks SIGPIPE must not
+// hand that to a converter.
 //
 // THE CHILD DIES WITH THE OBJECT. The destructor kills a child that is still
 // running. A plugin removed from a track must not leave a process behind.
@@ -65,6 +68,7 @@
 #include <thread>
 #include <vector>
 
+#include "dialog_program.h"
 #include "file_types.h"
 #include "path_io.h"
 
@@ -615,6 +619,7 @@ private:
     else posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
     if (errPipe[1] >= 0) posix_spawn_file_actions_adddup2(&actions, errPipe[1], 2);
     else posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    const short descriptors = detail::keepDescriptorsFromChild(&actions);
 
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
@@ -625,11 +630,7 @@ private:
       sigaddset(&defaults, s);
     posix_spawnattr_setsigmask(&attributes, &noSignals);
     posix_spawnattr_setsigdefault(&attributes, &defaults);
-    short spawnFlags = (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
-    spawnFlags = (short) (spawnFlags | POSIX_SPAWN_CLOEXEC_DEFAULT);
-#endif
-    posix_spawnattr_setflags(&attributes, spawnFlags);
+    posix_spawnattr_setflags(&attributes, (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | descriptors));
 
     std::vector<char*> argv;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));

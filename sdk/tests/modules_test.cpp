@@ -346,6 +346,32 @@ void testPersistence() {
           "events are kept, after the last session's, when its file is open elsewhere");
   }
   pathio::remove(file.c_str());
+  // Stopped, started and stopped again in one session with no way out: a
+  // destination that runs while an editor is open. The second stop wrote its
+  // own events over the ones the first had saved.
+  {
+    ThreadedAnalyticsDestination::Settings s;
+    s.unsentEventsFile = file;
+    s.batchPeriodMs = 60000;
+    FakeSender d(s);
+    d.fail = true;
+    d.startAnalyticsThread();
+    d.logEvent(makeEvent("first"));
+    d.stopAnalyticsThread();
+    d.stopAnalyticsThread(); // nothing new: the file is left alone
+    check(d.counters().saved == 1 && fileExists(file), "a second stop in a row does not save the same events again");
+    d.startAnalyticsThread();
+    check(d.numPendingEvents() == 1 && d.counters().restored == 1, "a start after a stop has the events the stop saved");
+    d.logEvent(makeEvent("second"));
+    d.stopAnalyticsThread();
+    d.logEvent(makeEvent("third"));
+    d.stopAnalyticsThread(); // not started in between
+    FakeSender next(s);
+    next.fail = true;
+    next.startAnalyticsThread();
+    check(next.numPendingEvents() == 3, "and the next session has the events of all three stops");
+  }
+  pathio::remove(file.c_str());
 
   // The parser, on what it must refuse and what it must keep.
   std::deque<AnalyticsEvent> out;
