@@ -448,9 +448,16 @@ public:
    *  costs milliseconds; call from prepare() or a message thread, never from
    *  process(). The latency is latencySamples(). */
   void setLinearPhase(int taps) {
+    const bool wasLinear = linearTaps_ > 0;
     linearTaps_ = taps <= 0 ? 0 : (taps | 1);
     if (linearTaps_ > 4095) linearTaps_ = 4095;
-    if (linearTaps_ == 0) return;
+    if (linearTaps_ == 0) {
+      // The bands stood still while the kernel played: what they held when it
+      // took over is not what they play now, and came out as a burst.
+      if (wasLinear)
+        for (int i = 0; i < Bands; ++i) filter_[i].reset();
+      return;
+    }
     for (int i = 0; i < Bands; ++i) {
       snap(i);
       design(i, band_[i].hz, band_[i].gainDb, band_[i].q);

@@ -821,8 +821,13 @@ public:
   }
   /** How many modes sound, from index 0: clamped to 0..MaxModes. It is 0
    *  until set, and then the resonator is silent. Modes past it keep their
-   *  settings. */
-  void setNumModes(int n) { modes_ = n < 0 ? 0 : (n > MaxModes ? MaxModes : n); }
+   *  settings and stop ringing at once; brought back, they start silent. */
+  void setNumModes(int n) {
+    modes_ = n < 0 ? 0 : (n > MaxModes ? MaxModes : n);
+    // One past the count is not run: left standing where it was in its ring,
+    // it rang on from there out of silence.
+    for (int i = modes_; i < MaxModes; ++i) y1_[i] = y2_[i] = 0.0;
+  }
   /** Mode `index` (0-based; out of range is ignored): its frequency in Hz,
    *  held to 1 Hz .. 0.49 x the sample rate; its -60 dB time in seconds, at
    *  least 1 ms; and the peak of its impulse response, linear. Keeps the

@@ -38969,6 +38969,29 @@ static void testLibraryRoundA() {
     float last = lfo.next();
     for (int i = 1; i < 48000; ++i) { const float s = lfo.next(); if (s != last) { ++changes; last = s; } }
     checkNear(changes, 2.0, 1.0, "sample-and-hold draws one value per cycle");
+    {
+      // Notes of half a cycle, the LFO started again with each.
+      sonore::Lfo fresh, reset;
+      for (sonore::Lfo* l : {&fresh, &reset}) l->setShape(sonore::Lfo::Shape::SampleHold);
+      reset.reset();
+      const float first = fresh.next();
+      check(first != 0.0f && first == reset.next(), "...and its first is there before any reset()");
+      float before = first;
+      int same = 0;
+      for (int note = 0; note < 8; ++note) {
+        fresh.retrigger();
+        const float held = fresh.next();
+        bool steady = true;
+        for (int i = 1; i < 24000; ++i) steady = steady && fresh.next() == held;
+        if (held == before || !steady) ++same;
+        before = held;
+      }
+      check(same == 0, "...and every retrigger() draws another, held for its cycle");
+      fresh.setSeed(77);
+      reset.setSeed(77);
+      const float seeded = fresh.next();
+      check(seeded != before && seeded == reset.next(), "...and a new seed is heard at once");
+    }
     lfo.setShape(sonore::Lfo::Shape::SmoothRandom);
     lfo.reset();
     double stepMax = 0.0;
@@ -42232,6 +42255,20 @@ static void testTurnedWhilePlaying() {
     std::snprintf(msg, sizeof(msg), "a ringing mode retuned goes on ringing as loud as it was (%.2f)", rings);
     check(rings > 0.7f && rings < 1.1f, msg);
 
+    // Modes taken away and given back: what they rang with is long gone.
+    bar.reset();
+    bar.setNumModes(2);
+    bar.setMode(1, 440.0f, 5.0f, 1.0f);
+    bar.process(1.0f);
+    for (int i = 0; i < 100; ++i) bar.process(0.0f);
+    bar.setNumModes(0);
+    for (int i = 0; i < 48000; ++i) bar.process(0.0f);
+    bar.setNumModes(2);
+    rings = 0.0f;
+    for (int i = 0; i < 4800; ++i) rings = std::fmax(rings, std::fabs(bar.process(0.0f)));
+    std::snprintf(msg, sizeof(msg), "modes switched on again do not ring on from before (%.2f)", rings);
+    check(rings < 1e-6f, msg);
+
     static sonore::TapeSaturator tape;
     tape.setSampleRate(48000.0f);
     loud = turned([&](float x) { return tape.process(x); },
@@ -42257,6 +42294,49 @@ static void testTurnedWhilePlaying() {
     float heard = 0.0f;
     for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(toggled.process(0.0f)));
     check(heard < 1e-6f, "a band that is switched on does not finish what it was playing when it went off");
+
+    // Nor one left standing while linear phase did its work.
+    for (int i = 0; i < 9600; ++i) toggled.process((float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+    toggled.setLinearPhase(1024);
+    for (int i = 0; i < 48000; ++i) toggled.process(0.0f);
+    toggled.setLinearPhase(0);
+    heard = 0.0f;
+    for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(toggled.process(0.0f)));
+    std::snprintf(msg, sizeof(msg), "nor does an EQ coming back from linear phase (%.3f)", heard);
+    check(heard < 1e-6f, msg);
+
+    // The dynamic EQ's bands as those of the other one: off, then on in
+    // silence; and off while it plays is a fade, not a step.
+    {
+      sonore::DynamicEq<1> dynamic;
+      sonore::DynamicEq<1>::Band band;
+      band.enabled = true;
+      band.staticGainDb = 12.0f;
+      band.hz = 60.0f;
+      band.q = 8.0f;
+      dynamic.setSampleRate(48000.0f);
+      dynamic.setBand(0, band);
+      dynamic.reset();
+      float last = 0.0f, step = 0.0f;
+      const auto play = [&](int from, int to) {
+        for (int i = from; i < to; ++i) {
+          const float y = dynamic.process(0.25f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+          step = std::fmax(step, std::fabs(y - last));
+          last = y;
+        }
+      };
+      play(0, 9800); // to a crest
+      band.enabled = false;
+      dynamic.setBand(0, band);
+      play(9800, 14400);
+      for (int i = 0; i < 48000; ++i) dynamic.process(0.0f);
+      band.enabled = true;
+      dynamic.setBand(0, band);
+      heard = 0.0f;
+      for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(dynamic.process(0.0f)));
+      std::snprintf(msg, sizeof(msg), "a dynamic EQ band fades out (steps of %.3f) and comes back silent (%.3f)", step, heard);
+      check(step < 0.02f && heard < 1e-6f, msg);
+    }
   }
   { // Synced at a whole ratio, the slave wraps in the very sample it is reset in.
     sonore::HardSyncOscillator synced;

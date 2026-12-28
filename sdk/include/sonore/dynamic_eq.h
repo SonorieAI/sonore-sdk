@@ -73,7 +73,7 @@ public:
     float releaseMs = 80.0f;     ///< ms to 63% of the way back, at least 1
     float rangeDb = 12.0f;       ///< the dynamic movement never exceeds this; under 0, or NaN, is 0
     bool upward = false;         ///< lift when quiet instead of cut when loud
-    bool enabled = false;        ///< false: the band is skipped entirely, its filter not run
+    bool enabled = false;        ///< false: the band is not run; it fades in and out over 10 ms
   };
 
   /** The rate in Hz; one of 1 or less, or NaN, is taken as 48000. Every
@@ -84,16 +84,30 @@ public:
     for (int i = 0; i < Bands; ++i) {
       filter_[i].setSampleRate(sr_);
       det_[i].setSampleRate(sr_);
+      in_[i].setSampleRate(sr_);
       configure(i);
     }
     counter_ = 0;
   }
   /** Band `i`, 0-based; an index outside 0..Bands-1 is ignored. The filter,
-   *  detector and ballistics are redesigned at once, and the band's current
-   *  envelope and dynamic gain carry on from where they were. Allocation-free. */
+   *  detector and ballistics are redesigned at once, and a running band's
+   *  envelope and dynamic gain carry on from where they were; one that was off,
+   *  or whose gain did not move, starts from none. Once audio runs, a band
+   *  switched on or off fades over 10 ms. Allocation-free. */
   void setBand(int i, const Band& b) {
     if (i < 0 || i >= Bands) return;
+    // One that was off was not run: what it held when it went off is not what
+    // it plays when it comes back, and it came back as a burst out of silence.
+    // One still fading out is running yet.
+    const bool wasOff = in_[i].now == 0.0f;
+    if (b.enabled && wasOff) filter_[i].reset();
     band_[i] = b;
+    // The detector stands still while the band is off or static, as the filter.
+    if (wasOff || !dynamic(i)) {
+      det_[i].reset();
+      env_[i] = dynDb_[i] = 0.0f;
+    }
+    in_[i].set(b.enabled ? 1.0f : 0.0f);
     // A range under 0 (or not a number) is 0: the cap is on how far the band
     // moves, and a negative one moved it the other way by that much. At
     // -1e30 the band's gain was 1e30 dB, and the band NaN for good.
@@ -110,6 +124,7 @@ public:
       dynDb_[i] = 0.0f;
       designedDb_[i] = 1e9f;
       design(i);
+      in_[i].snap();
     }
     counter_ = 0;
   }
@@ -122,7 +137,7 @@ public:
   /** `key` feeds the detectors (sidechain); `x` is what gets equalised. */
   inline float process(float x, float key) {
     for (int i = 0; i < Bands; ++i) {
-      if (!band_[i].enabled || !dynamic(i)) continue;
+      if (!running(i) || !dynamic(i)) continue;
       const float d = std::fabs(det_[i].process(key));
       // Instant attack, band-period-aware release: the envelope's only job
       // is to hold the rectified sine still; the USER ballistics live on
@@ -133,14 +148,20 @@ public:
       counter_ = 0;
       update();
     }
-    for (int i = 0; i < Bands; ++i)
-      if (band_[i].enabled) x = filter_[i].process(x);
+    for (int i = 0; i < Bands; ++i) {
+      // In or out, or on the way: switched in one sample, a band was a click.
+      const float in = in_[i].next();
+      if (in == 1.0f) x = filter_[i].process(x);
+      else if (in != 0.0f) x += in * (filter_[i].process(x) - x);
+    }
     return x;
   }
 
 private:
   static constexpr int kUpdateEvery = 16;
 
+  /** On, or still fading out. */
+  bool running(int i) const { return band_[i].enabled || in_[i].now != 0.0f; }
   bool dynamic(int i) const {
     if (band_[i].ratio <= 1.001f) return false;
     const eqdetail::Shape s = band_[i].shape;
@@ -178,7 +199,7 @@ private:
   void update() {
     for (int i = 0; i < Bands; ++i) {
       const Band& b = band_[i];
-      if (!b.enabled || !dynamic(i)) continue;
+      if (!running(i) || !dynamic(i)) continue;
       const float levelDb = gainToDbFloor(env_[i]);
       float want;
       if (!b.upward) {
@@ -228,6 +249,7 @@ private:
   IirSection det_[Bands];    // ...and so does its detector
   float env_[Bands]{}, envRelease_[Bands]{}, att_[Bands]{}, rel_[Bands]{};
   float dynDb_[Bands]{}, designedDb_[Bands]{};
+  Glide in_[Bands]; // each band's share of the sound: 0 off, 1 on
   float sr_ = 48000.0f;
   int counter_ = 0;
 };
