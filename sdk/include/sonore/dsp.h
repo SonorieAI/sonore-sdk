@@ -2262,8 +2262,9 @@ struct VoiceHasParamModWide<V, std::void_t<decltype(std::declval<V&>().setParamM
  *                                            channel's aftertouch.
  *   void setBrightness(float 0..1)           this note's timbre (MPE CC 74).
  *   void setModWheel(float 0..1)             CC 1.
- *   void kill()                              silent now: All Sound Off, or a
- *                                            host's choke of this note.
+ *   void kill()                              silent now: All Sound Off, a
+ *                                            host's choke of this note, or
+ *                                            reset().
  *   void setParamMod(int param, float amount)
  *                                            a host's offset to parameter
  *                                            `param` for this note alone
@@ -2651,6 +2652,11 @@ public:
    * rather than an unimplemented feature.
    */
   void sostenutoPedal(bool down) {
+    // One press can be many messages: a continuous pedal sends its position
+    // all the way down, and wobbles while it is held. Only the first is the
+    // moment it fell.
+    if (down && sostenutoDown_) return;
+    sostenutoDown_ = down;
     // Mono and Legato pin the key, for the voice to take up while it plays it.
     for (int h = 0; h < stackSize_; ++h) stack_[h].pinned = down;
     if (down) {
@@ -2670,7 +2676,9 @@ public:
 
   /** Release everything, pedals included. This is what CC 123 and a panic
    *  button mean: a voice still sounding afterwards because a pedal was down
-   *  is the exact failure the user pressed the button to stop. */
+   *  is the exact failure the user pressed the button to stop. The pedals
+   *  themselves stay where the feet have them, for the notes played next;
+   *  reset() lets them up. */
   void allNotesOff() {
     // A held key the line was not playing will never sound now. The one it
     // was playing ends with its release, as any note does.
@@ -2683,6 +2691,31 @@ public:
       sostenuto_[i] = false;
       releaseSlot(i);
     }
+  }
+
+  /**
+   * Start over: what a DSP calls from its prepare() and its reset().
+   *
+   * Every voice with kill() is silent at once, any other is released, no key
+   * is down, both pedals are up and no steal is still fading out.
+   * allNotesOff() is not enough here: it leaves the pedals down, and a host
+   * that resets a plugin may never send their release. Every note played
+   * afterwards was then held for good.
+   *
+   * What a host does not send again is kept: the wheels and the aftertouch.
+   * So are the settings: mode, polyphony, bend range.
+   */
+  void reset() {
+    if constexpr (detail::VoiceHasKill<VoiceType>::value) {
+      for (int i = 0; i < MaxVoices; ++i) {
+        voices_[i].kill();
+        released_[i] = true; // there is no release left to start
+      }
+    }
+    allNotesOff();
+    sustainDown_ = false;
+    sostenutoDown_ = false;
+    for (int i = 0; i < MaxVoices; ++i) tailPos_[i] = tailLen_[i] = 0;
   }
 
   /** Silence now, CC 120 and a host's choke of every note: what allNotesOff()
@@ -3393,6 +3426,7 @@ private:
   /** Was active at the last render: how a note ending is noticed. */
   bool sounding_[MaxVoices] = {false};
   bool sustainDown_ = false;
+  bool sostenutoDown_ = false;
 
   Mode mode_ = Mode::Poly;
   NotePriority priority_ = NotePriority::Last;

@@ -94,17 +94,13 @@ static ProbeVoices::Mode g_mode = ProbeVoices::Mode::Poly;
 
 struct SonoreDsp {
   ProbeVoices voices;
-  void silence() {
-    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).kill();
-    voices.allNotesOff();
-  }
   void prepare(const sonore::ProcessSpec&) {
     ++g_prepares;
-    silence();
+    voices.reset();
   }
   void reset() {
     ++g_resets;
-    silence();
+    voices.reset();
   }
   void setTransport(const sonore::TransportInfo& t) { g_transport = t; }
   void process(sonore::ProcessContext& ctx, const float*) {

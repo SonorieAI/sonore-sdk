@@ -1551,19 +1551,31 @@ public:
     return plainRange_[channel] >= 0.0f ? plainRange_[channel] : legacyBendRange_;
   }
 
+  /** Forget the notes alone: no key is down and both pedals are up. For a
+   *  DSP that has just silenced its voices -- prepared again, or reset by the
+   *  host, which may never send the note-offs and the pedals' release. The
+   *  zones, the ranges and each channel's bend, pressure and CC 74 are kept,
+   *  since the controller that said them does not say them again. The
+   *  wrappers call it; no allocation. */
+  void forgetNotes() {
+    for (auto& channel : keys_)
+      for (uint8_t& key : channel) key = 0;
+    sustainDown_ = false;
+    sostenutoDown_ = false;
+  }
+
   /** Forget what is sounding and what the controller said: held notes, each
    *  channel's last bend, pressure and CC 74, half-sent RPNs, and both zones,
    *  which go back to inactive. The bend ranges are kept, the ones plain
    *  channels announced included: a keyboard says its range once, at power-on,
    *  and a reset is not a new keyboard. No allocation. */
   void reset() {
+    forgetNotes();
     for (int i = 0; i < 16; ++i) {
-      for (uint8_t& key : keys_[i]) key = 0;
       bend_[i] = 8192;
       pressure_[i] = -1;
       timbre_[i] = -1;
     }
-    sustainDown_ = false;
     rpn_.reset();
     lower_ = MpeZone();
     upper_ = MpeZone();
@@ -1694,9 +1706,12 @@ private:
       for (uint8_t& key : channel)
         if (key == kKeyPedalled) key = 0;
   }
-  /** The sostenuto pedal: down, it pins the keys that are down now; up, the
-   *  notes only it was holding are over. */
+  /** The sostenuto pedal: as it falls, it pins the keys that are down; up,
+   *  the notes only it was holding are over. A pedal that sends its position
+   *  says "down" many times, and only the first is the fall. */
   void sostenuto(bool down) {
+    if (down && sostenutoDown_) return;
+    sostenutoDown_ = down;
     for (auto& channel : keys_)
       for (uint8_t& key : channel) {
         if (down) {
@@ -1787,6 +1802,7 @@ private:
    *  finger left the note. */
   uint16_t bendAtOff_[16][128] = {};
   bool sustainDown_ = false;
+  bool sostenutoDown_ = false;
   /** Each channel's last pitch bend, as the 14-bit value it arrived as, so
    *  a note's tuning can be told whole whichever half of it moved: a member
    *  channel's at the per-note range, plus its zone master's at the master

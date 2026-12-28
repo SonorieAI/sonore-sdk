@@ -815,6 +815,7 @@ inline void prepare(App& app, double sampleRate, uint32_t maxBlock, bool offline
   // The DSP forgets its voices here, so no key stays lit on the page for a
   // note nothing is sounding -- as every format's prepareDsp() does.
   app.instance.notes.allOff();
+  app.instance.mpe.forgetNotes();
   app.instance.dsp.prepare(spec);
   // Each block's deadline is frames over the DEVICE's rate; unset, the load
   // meter judged everything against 48 kHz.

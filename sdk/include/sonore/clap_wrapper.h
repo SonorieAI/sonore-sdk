@@ -2296,6 +2296,7 @@ inline void prepareDsp(Instance* inst) {
   // than in each wrapper because every format prepares through this function,
   // and one that forgot would strand a note in exactly one host.
   inst->notes.allOff();
+  inst->mpe.forgetNotes();
   ProcessSpec spec;
   spec.sampleRate = inst->sampleRate;
   spec.maximumBlockSize = inst->maxFrames;
@@ -2322,6 +2323,7 @@ template <typename T>
 inline void resetDspOf(T& dsp, Instance* inst) {
   if constexpr (HasReset<T>::value) {
     inst->notes.allOff();
+    inst->mpe.forgetNotes();
     dsp.reset();
   } else {
     (void) dsp;

@@ -1698,6 +1698,42 @@ static void testVoiceStealingAndPedals() {
     for (int i = 0; i < 200; ++i) voices.render();
     check(voices.voiceForNote(36) < 0, "\u2026releasing the pedal releases what it pinned");
   }
+  // A continuous pedal sends its position all the way down. Every value past
+  // half was taken for a fresh fall, and pinned whatever was held by then.
+  {
+    using VM = sonore::VoiceManager<PlainVoice, 4>;
+    using sonore::MidiMessage;
+    for (const VM::Mode mode : {VM::Mode::Poly, VM::Mode::Mono, VM::Mode::Legato}) {
+      VM voices;
+      voices.setMode(mode);
+      auto wait = [&] { for (int i = 0; i < 200; ++i) voices.render(); };
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 36, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 70));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 36));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 72, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 127)); // the same press
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 72));
+      wait();
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "mode %d: a sostenuto pedal still travelling down does not pin a note struck since", (int) mode);
+      check(voices.voiceForNote(72) < 0, line);
+      if (mode == VM::Mode::Poly) check(voices.voiceForNote(36) >= 0, "\u2026nor let go of the one it caught");
+      // All Notes Off ends the notes, and the foot has not moved.
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 123, 0));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 74, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 100));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 74));
+      wait();
+      check(voices.voiceForNote(74) < 0, "\u2026not after All Notes Off either");
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 0));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 76, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 127));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 76));
+      wait();
+      check(voices.voiceForNote(76) >= 0, "\u2026and lifted and pressed again it pins afresh");
+    }
+  }
 
   // ── Panic ───────────────────────────────────────────
   //
@@ -1713,6 +1749,53 @@ static void testVoiceStealingAndPedals() {
     for (int i = 0; i < 200; ++i) voices.render();
     check(voices.voiceForNote(60) < 0 && voices.voiceForNote(64) < 0,
           "all-notes-off stops everything, pedal down or not");
+    check(voices.isSustainDown(), "\u2026and leaves the pedal where the foot has it");
+  }
+
+  // ── A reset ───────────────────────────────────────────
+  //
+  // allNotesOff() leaves the pedals down, so a DSP that answered a host's
+  // reset with it held every later note: the pedal's release fell in the gap.
+  {
+    struct KillVoice : PlainVoice {
+      void kill() { active_ = false; }
+    };
+    auto after = [](auto& voices, bool mono) {
+      using VM = typename std::remove_reference<decltype(voices)>::type;
+      voices.setSampleRate(48000.0);
+      if (mono) voices.setMode(VM::Mode::Mono);
+      voices.setPitchBendRange(5.0f);
+      voices.pitchBend(5.0f, 0);
+      voices.modWheel(0.5f);
+      voices.noteOn(60, 1.0f);
+      voices.sustainPedal(true);
+      voices.sostenutoPedal(true);
+      voices.noteOn(64, 1.0f); // in Mono it takes the voice, which fades out
+      voices.reset();
+    };
+    for (const bool mono : {false, true}) {
+      sonore::VoiceManager<KillVoice, 4> voices;
+      after(voices, mono);
+      check(voices.activeVoices() == 0 && voices.render() == 0.0f && !voices.isSustainDown(),
+            "reset() is silence at once, a steal's fade too, and the pedal up");
+      check(voices.pitchBendOf(0) == 5.0f && voices.modWheelValue() == 0.5f && voices.pitchBendRange() == 5.0f &&
+                (voices.mode() != decltype(voices)::Mode::Poly) == mono,
+            "\u2026with the wheels, the bend range and the mode kept");
+      voices.noteOn(67, 1.0f);
+      voices.sostenutoPedal(true); // a press of its own, not the one before
+      voices.noteOff(67);
+      for (int i = 0; i < 200; ++i) voices.render();
+      check(voices.voiceForNote(67) >= 0, "\u2026the sostenuto pedal as well: its next press is a new one");
+      voices.sostenutoPedal(false);
+      voices.noteOn(69, 1.0f);
+      voices.noteOff(69);
+      for (int i = 0; i < 200; ++i) voices.render();
+      check(voices.activeVoices() == 0, "\u2026and a note played after it ends with its key");
+    }
+    sonore::VoiceManager<PlainVoice, 4> plain; // no kill(): released
+    after(plain, false);
+    for (int i = 0; i < 200; ++i) plain.render();
+    check(plain.activeVoices() == 0 && !plain.isSustainDown(), "a voice without kill() is let go by reset()");
   }
 
   // ── The pedals arrive as controllers, decoded in one place ─────────
@@ -2788,6 +2871,27 @@ static void testVoiceExpression() {
     bool told = false;
     for (const auto& e : rig.expression) told = told || e.key == 60;
     check(!told, "...until the pedal lets it go");
+  }
+  {
+    // The decoder keeps the same pedals: a sostenuto still travelling down
+    // catches nothing new, and forgetNotes() lets everything up.
+    Rig rig(true);
+    rig.play({MidiMessage::noteOn(0, 36, 100), MidiMessage::controlChange(0, 66, 70), MidiMessage::noteOn(0, 72, 100),
+              MidiMessage::controlChange(0, 66, 127), MidiMessage::noteOff(0, 72), MidiMessage::noteOff(0, 36)});
+    rig.play({MidiMessage::pitchBend(0, 16383)});
+    bool caught = false, late = false;
+    for (const auto& e : rig.expression) caught = caught || e.key == 36, late = late || e.key == 72;
+    check(caught && !late, "a note struck after the sostenuto pedal fell does not follow the wheel once its key is up");
+    rig.play({MidiMessage::controlChange(0, 64, 127), MidiMessage::noteOn(0, 40, 100)});
+    rig.decoder.forgetNotes();
+    rig.voices.reset();
+    rig.play({MidiMessage::pitchBend(0, 8192 + 4096)});
+    check(rig.expression.isEmpty(), "forgetNotes() leaves the decoder no notes to bend");
+    rig.play({MidiMessage::noteOn(0, 41, 100)});
+    check(rig.on(41).tuning == 1.0f, "\u2026but the wheel is where it was");
+    rig.play({MidiMessage::noteOff(0, 41)});
+    rig.play({MidiMessage::pitchBend(0, 0)});
+    check(rig.expression.isEmpty(), "\u2026and the pedals are up");
   }
   {
     // A member channel is one finger's: once its key is up the next finger

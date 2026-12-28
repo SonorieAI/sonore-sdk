@@ -82,7 +82,7 @@ manager finds them at compile time:
 | `void setTuning(float semitones)` | this note's own bend (MPE) |
 | `void setPressure(float)`, `void setBrightness(float)` | this note's pressure and timbre, 0 to 1 |
 | `void setModWheel(float)` | CC 1, 0 to 1 |
-| `void kill()` | silence now: All Sound Off (CC 120) and a host's choke stop the voice outright |
+| `void kill()` | silence now: All Sound Off (CC 120), a host's choke and `reset()` stop the voice outright |
 | `void setParamMod(int param, float amount)`, `void setParamModWide(int param, float amount)` | a host's offset to a parameter for this note alone, and for every note (below) |
 
 `sonore::renderVoices(voices, ctx)` is a whole instrument block. It applies every
@@ -105,6 +105,11 @@ The MIDI goes through `sonore::applyMidi()`, which also works on its own:
 - the pedals, and All Notes Off and All Sound Off;
 - the pitch wheel, at `setPitchBendRange()` (2 semitones by default);
 - channel pressure, and the mod wheel.
+
+Call `reset()` from the DSP's `prepare()`, and from its `reset()` if it has one:
+every voice is silenced, every key and both pedals are up. `allNotesOff()` is not
+enough there. It leaves the pedals as the player has them, and a pedal whose
+release the host never sends would hold every note played afterwards.
 
 `drainEndedNotes()` reports each note that has finished sounding, release tail
 included: its key, its channel and, where `noteOn()` was given one, the host's
@@ -314,13 +319,10 @@ struct SonoreDsp {
   sonore::Smooth levelSm;
 
   void prepare(const sonore::ProcessSpec& spec) {
-    // Nothing from before is still sounding: a host that prepares again, or
-    // resets, sends no note-off for what was held.
-    for (int i = 0; i < voices.kNumVoices; ++i) {
-      voices.voice(i).kill();
-      voices.voice(i).setSampleRate((float) spec.sampleRate);
-    }
-    voices.allNotesOff();
+    // Nothing from before is still sounding, and no pedal is down: a host
+    // that prepares again, or resets, may never say that they were let go.
+    voices.reset();
+    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).setSampleRate((float) spec.sampleRate);
     voices.setSampleRate(spec.sampleRate); // times the 2 ms steal fade
     voices.setMpe(true);                   // bend and pressure arrive per note
     levelSm.setup((float) spec.sampleRate, 15.0f);
