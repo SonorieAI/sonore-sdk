@@ -32,12 +32,14 @@
 #include <sonore/gfx/menu_bar.h>
 #include <sonore/gfx/multi_document.h>
 #include <sonore/gfx/side_panel.h>
+#include <sonore/gfx/table.h>
 #include <sonore/gfx/text_area.h>
 #include <sonore/gfx/text_editor.h>
 #include <sonore/gfx/toolbar.h>
 #include <sonore/gfx/treeview.h>
 #include <sonore/gfx/truetype.h>
 #include <sonore/gfx/value_box.h>
+#include <sonore/gfx/viewport.h>
 #include <sonore/gfx/widgets2.h>
 
 #include "temp_path.h"
@@ -2240,6 +2242,75 @@ void testListsDeletedHalfway() {
             },
             [](MouseRouter& r, ListBox& l, Component&) { click(r, centreOf(l), 2); }),
         "a list deleted by the row a double click ends on");
+  check(deletedByOwnHandler<TableListBox>(
+            [](TableListBox& t, std::function<void()> kill) {
+              t.setColumns({{"Name", 200.0f}});
+              t.setNumRows(10);
+              t.onSelectionChange = [kill](int) { kill(); };
+              t.onRowChosen = [](int) {};
+            },
+            [](MouseRouter& r, TableListBox& t, Component&) { click(r, centreOf(t), 2); }),
+        "and a table by its own");
+  check(deletedByOwnHandler<ScrollBar>(
+            [](ScrollBar& s, std::function<void()> kill) {
+              s.setRange(1000.0f, 100.0f, 0.0f);
+              s.onScroll = [kill](float) { kill(); };
+            },
+            [](MouseRouter& r, ScrollBar& s, Component&) { r.mouseWheel(centreOf(s), -1.0f); }),
+        "a scroll bar deleted by its onScroll, by the wheel");
+}
+
+/** A tree whose onNeedChildren does something else than fill the node: the
+ *  drive has gone, and the whole library is read again or the page closed. */
+void testTreeReplacedWhileOpening() {
+  const Point twisty{TreeView::kTwistyWidth * 1.5f + 1.0f, 5.0f}; // of a top-level row
+  const auto folders = [](const char* name) {
+    std::unique_ptr<TreeNode> root(new TreeNode());
+    for (int i = 0; i < 3; ++i) root->addChild(name, "", true);
+    return root;
+  };
+  std::unique_ptr<TreeNode> tree = folders("Old");
+  check(deletedByOwnHandler<TreeView>(
+            [&](TreeView& v, std::function<void()> kill) {
+              v.onNeedChildren = [kill](TreeNode&) { kill(); };
+              v.setRoot(tree.get());
+            },
+            [&](MouseRouter& r, TreeView& v, Component&) { click(r, v.localToRoot(twisty)); }),
+        "a tree deleted by its onNeedChildren, as a folder is opened");
+  TreeNode lazy;
+  lazy.mightHaveChildren = true;
+  check(deletedByOwnHandler<TreeView>(
+            [](TreeView& v, std::function<void()> kill) { v.onNeedChildren = [kill](TreeNode&) { kill(); }; },
+            [&](MouseRouter&, TreeView& v, Component&) { v.setRoot(&lazy); }),
+        "and as its root is listed");
+  for (int refill = 0; refill < 2; ++refill) {
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 300, 200});
+    tree = folders("Old");
+    TreeView view;
+    root.addChild(&view);
+    view.setBounds({0, 0, 300, 200});
+    view.onNeedChildren = [&](TreeNode&) {
+      if (refill) {
+        tree->clearChildren();
+        tree->addChild("New", "", true);
+        view.rebuild();
+        return;
+      }
+      std::unique_ptr<TreeNode> next = folders("New");
+      view.setRoot(next.get());
+      tree = std::move(next); // and the old one goes
+    };
+    view.setRoot(tree.get());
+    MouseRouter router(root);
+    click(router, view.localToRoot(twisty));
+    render(root);
+    const TreeNode* const first = view.nodeAtRow(0);
+    check(view.numVisibleRows() == (refill ? 1 : 3) && first && first->text == "New" && first->mightHaveChildren,
+          refill ? "nodes replaced as one of them is opened: the new ones are shown, untouched"
+                 : "a tree replaced as a folder of it is opened: the new one is shown, untouched");
+  }
 }
 
 /** A file list told of, or previewing, what deletes it. */
@@ -2904,6 +2975,7 @@ int main() {
   testCompositionDeletes<TextEditor>("a TextEditor");
   testCompositionDeletes<TextArea>("a TextArea");
   testListsDeletedHalfway();
+  testTreeReplacedWhileOpening();
   testFileListDeleted();
   testHiddenFocus();
   testLongChoice();
