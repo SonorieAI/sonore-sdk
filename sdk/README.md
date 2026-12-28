@@ -469,8 +469,9 @@ Art for it can be SVG. `Drawable::parse` reads what Figma, Illustrator,
 Inkscape and the icon sets export -- gradients, clip paths, masks, `<use>`,
 `<style>` sheets, dashes -- once, and `draw` paints it at any size. An icon
 drawn in `currentColor` takes the colour it is drawn with, and `IconButton`
-gives it the theme's text colour. Text inside an SVG is not drawn: export it
-as outlines.
+gives it the theme's text colour. Text inside an SVG is drawn in the fonts of
+the machine it runs on: ship the font with the plugin, or export the text as
+outlines, when it must look the same everywhere.
 
 A plugin with a face of its own supplies it as an HTML document, shown in an
 OS webview (Edge WebView2 on Windows) and wired through a `window.sonore`

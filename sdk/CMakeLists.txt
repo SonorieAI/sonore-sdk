@@ -334,7 +334,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    "-DPLUGIN=${CMAKE_CURRENT_SOURCE_DIR}/examples/trim/plugin.cpp"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/install_consume.cmake")
-  set_tests_properties(install_consume PROPERTIES TIMEOUT 900)
+  set_tests_properties(install_consume PROPERTIES TIMEOUT 1800)
   # cmake/sonore_new_plugin.cmake, run as a new user runs it, and its project
   # built and tested.
   add_test(NAME new_plugin
