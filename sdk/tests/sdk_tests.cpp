@@ -35340,6 +35340,18 @@ static void testTape() {
     wideLoop.setWidth(1.0f);
     wideLoop.setHysteresis(0.0f);
     check(wideLoop.reversibility() > 0.9f, "...while a wide loop can");
+    // A glide lands on the setting, and the loop stops being worked out again
+    // every sample. At TapeSaturator's 2x and 192 kHz the float glide stalled
+    // further off than "close" allowed.
+    {
+      sonore::JilesAtherton moved, set;
+      moved.setWidth(0.2f);
+      moved.setGlide(0.02f * 384000.0f);
+      moved.setWidth(1.0f);
+      set.setWidth(1.0f);
+      for (int i = 0; i < 192000; ++i) moved.process(0.0f);
+      check(moved.coercivity() == set.coercivity(), "a hysteresis width that glides at 384 kHz lands on its setting");
+    }
     bool cornersOk = true;
     for (int w = 0; w <= 1 && cornersOk; ++w)
       for (int h = 0; h <= 1 && cornersOk; ++h) {
@@ -41682,6 +41694,26 @@ static void testGainControlsGlide() {
                 "FET input, VCA peak threshold, VCA and opto makeup, expander threshold and screamer level glide "
                 "(x%.2f x%.2f x%.2f x%.2f x%.2f x%.2f)", fetIn, vcaThr, vcaMake, optoMake, exThr, tsLevel);
   check(fetIn < 1.5 && vcaThr < 1.5 && vcaMake < 1.5 && optoMake < 1.5 && exThr < 1.5 && tsLevel < 1.5, l);
+
+  // A glide lands, in float as in double. The last steps are too small to move
+  // a float: it stopped 5e-4 short of -30 dB at 48 kHz, and a compressor or a
+  // passive eq whose control had moved once worked at gliding until its reset.
+  {
+    struct Move { float from, to; };
+    int missed = 0;
+    for (float rate : {44100.0f, 48000.0f, 192000.0f, 384000.0f})
+      for (const Move& m : {Move{-20.0f, -30.0f}, Move{-18.0f, -18.1f}, Move{0.5f, 1.0f}, Move{0.0f, 6.0f}, Move{6.0f, 0.0f}}) {
+        sonore::Glide g;
+        g.setSampleRate(rate);
+        g.set(m.from);
+        g.next();
+        g.set(m.to);
+        for (int i = 0; i < (int) (0.5f * rate); ++i) g.next();
+        if (g.now != m.to) ++missed;
+      }
+    std::snprintf(l, sizeof(l), "a glide lands exactly on its target within half a second at every rate (%d of 20 did not)", missed);
+    check(missed == 0, l);
+  }
 
   // ...and land after reset(), as before the first process(). The FET's
   // reset() left its input and output gliding, so a compressor reset and set
