@@ -782,6 +782,28 @@ void testSvgText() {
           msg);
   }
 
+  // The box of a group is its text's too: measured by its shapes alone, a
+  // masked group of nothing but text had an empty one, and drew nothing.
+  {
+    const auto ink = [&](const char* body) {
+      const Drawable d = Drawable::parse(std::string("<svg viewBox='0 0 100 100'><mask id='m'><rect width='100' "
+                                                     "height='100' fill='white'/></mask>") + body + "</svg>", fonts);
+      Bitmap b(100, 100);
+      {
+        Graphics g(b);
+        d.draw(g, Rect(0.0f, 0.0f, 100.0f, 100.0f));
+      }
+      int painted = 0;
+      for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) painted += b.pixelAt(x, y).a > 0;
+      return painted;
+    };
+    const int plain = ink("<text x='5' y='60' font-family='Sonore Text' font-size='40'>Gain</text>");
+    const int grouped =
+        ink("<g mask='url(#m)'><text x='5' y='60' font-family='Sonore Text' font-size='40'>Gain</text></g>");
+    check(plain > 200 && grouped == plain, "a masked group that holds only text shows all of it");
+  }
+
   // What the parse kept of the text, as DrawableText.
   {
     const Drawable d = Drawable::parse(readText("svgtext/basic.svg"), fonts);

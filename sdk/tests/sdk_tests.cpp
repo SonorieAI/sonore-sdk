@@ -23976,6 +23976,72 @@ static void testGfxSvgDocuments() {
     check(m.pixelAt(2, 5).g == 255 && m.pixelAt(7, 5).a == 0, "a mask shows what it covers");
   }
 
+  // -- The box a clip or a mask is measured in, and the space it is in --
+  //
+  // Every number here is what Chrome draws. `ink` is the pixels painted in a
+  // 100 by 100 picture.
+  {
+    const auto ink = [&](const std::string& body, const std::string& root = "viewBox=\"0 0 100 100\"") {
+      const Drawable d = Drawable::parse(
+          "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\" " + root + "><defs>"
+          "<clipPath id=\"c\"><rect width=\"20\" height=\"20\"/></clipPath>"
+          "<clipPath id=\"half\" clipPathUnits=\"objectBoundingBox\"><rect width=\".5\" height=\"1\"/></clipPath>"
+          "<mask id=\"all\"><rect width=\"100\" height=\"100\" fill=\"white\"/></mask>"
+          "<mask id=\"m\" maskUnits=\"userSpaceOnUse\" width=\"100\" height=\"100\">"
+          "<rect width=\"20\" height=\"20\" fill=\"white\"/></mask>"
+          "<rect id=\"r\" width=\"60\" height=\"20\"/>"
+          "<symbol id=\"s\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></symbol>"
+          "<symbol id=\"cut\" clip-path=\"url(#c)\"><rect width=\"60\" height=\"20\"/></symbol></defs>"
+          "<style>.on{clip-path:url(#c)} .off{clip-path:none} .hidden{display:none}</style>" + body + "</svg>");
+      const Bitmap b = render(d, 100, 100);
+      double alpha = 0.0;
+      for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) alpha += b.pixelAt(x, y).a / 255.0;
+      return (int) std::lround(alpha);
+    };
+    const auto is = [&](int got, int want, const char* what) {
+      std::snprintf(msg, sizeof(msg), "%s: %d (want %d)", what, got, want);
+      check(std::abs(got - want) <= want / 100, msg);
+    };
+    // The box of a group was that of the plain shapes in it: with none, empty,
+    // and nothing was drawn.
+    is(ink("<g mask=\"url(#all)\"><use xlink:href=\"#r\"/></g>"), 1200, "a masked group that holds a <use>");
+    is(ink("<use xlink:href=\"#r\" mask=\"url(#all)\"/>"), 1200, "a masked <use>");
+    is(ink("<g mask=\"url(#all)\"><rect x=\"70\" width=\"9\" height=\"9\"/><use xlink:href=\"#r\"/></g>"), 1281,
+       "a masked group of a shape and a <use>, not cut to the shape");
+    is(ink("<g clip-path=\"url(#half)\"><svg x=\"10\" y=\"10\" width=\"40\" height=\"40\" viewBox=\"0 0 10 10\">"
+           "<rect width=\"10\" height=\"10\"/></svg></g>"),
+       800, "half of a group that holds a nested <svg>");
+    is(ink("<use xlink:href=\"#s\" x=\"10\" width=\"40\" height=\"40\" clip-path=\"url(#half)\"/>"), 800,
+       "half of a <use> of a symbol");
+    is(ink("<g clip-path=\"url(#half)\"><use xlink:href=\"#r\" x=\"30\"/></g>"), 600, "half of a group of a moved <use>");
+    // What is not drawn is not measured.
+    is(ink("<g clip-path=\"url(#half)\"><rect width=\"50\" height=\"50\"/>"
+           "<rect class=\"hidden\" width=\"100\" height=\"100\"/></g>"),
+       1250, "half of a group with a shape that display: none hides");
+    is(ink("<switch clip-path=\"url(#half)\"><rect width=\"50\" height=\"50\"/>"
+           "<rect width=\"100\" height=\"100\"/></switch>"),
+       1250, "half of a <switch>, which draws only its first");
+    // A <use>'s x and y move its clip and its mask with it.
+    is(ink("<use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#c)\"/>"), 400, "a clip on a <use> at x=30");
+    is(ink("<use xlink:href=\"#r\" x=\"30\" mask=\"url(#m)\"/>"), 400, "a mask on a <use> at x=30");
+    is(ink("<use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#half)\"/>"), 600, "half of a <use> at x=30");
+    is(ink("<use xlink:href=\"#cut\"/>"), 400, "a symbol's own clip");
+    // "none" undoes what an earlier rule set.
+    is(ink("<rect class=\"on\" width=\"60\" height=\"20\"/>"), 400, "a clip from a class");
+    is(ink("<rect class=\"on off\" width=\"60\" height=\"20\"/>"), 1200, "clip-path: none over it");
+    is(ink("<rect mask=\"url(#m)\" style=\"mask:none\" width=\"60\" height=\"20\"/>"), 1200, "mask: none over an attribute");
+    // The root's own, in the space outside its viewBox.
+    const std::string whole = "<rect width=\"100\" height=\"100\"/>";
+    is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0.5\""), 5020, "opacity on the root");
+    is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0\""), 0, "...of nothing");
+    is(ink(whole, "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#c)\""), 400,
+       "a clip on the root, in its width and height's units");
+    is(ink(whole, "viewBox=\"0 0 100 100\" mask=\"url(#m)\""), 400, "a mask on the root");
+    is(ink("<rect x=\"20\" width=\"60\" height=\"100\"/>", "viewBox=\"0 0 100 100\" clip-path=\"url(#half)\""), 3000,
+       "half of the root's box");
+  }
+
   // -- Colours as CSS spells them --
   {
     Drawable d = Drawable::parse(
