@@ -550,6 +550,42 @@ static void natives() {
   check(js.evaluate("persistent + 1").toInt() == 42, "a top-level let persists to the next call");
   check(js.getRootObject()->getProperty("counter").toInt() == 3, "a global var lives on the root object");
 
+  // A script edited and run again in the same engine, its const now a function
+  // or a var: the old const hid the new one, and the run said it was fine.
+  {
+    JavascriptEngine engine;
+    engine.execute("const curve = x => x * 2; let level = 5, other = 1; const wet = 1;");
+    const bool ran = engine.execute("function curve(x) { return x * 100; } var level; var wet = 2;").wasOk();
+    check(ran && engine.callFunction("curve", {3}).toInt() == 300 && engine.evaluate("curve(3)").toInt() == 300 &&
+              engine.evaluate("[level, wet, other]").toJsonString() == "[5,2,1]",
+          "a const or let declared again as a function or a var is replaced by it");
+    check(engine.execute("const curve = x => x + 1;").wasOk() && engine.callFunction("curve", {3}).toInt() == 4,
+          "and back again");
+    engine.execute("if (true) { function curve() {} function other() {} }");
+    check(engine.callFunction("curve", {3}).toInt() == 4 && engine.evaluate("other").toInt() == 1,
+          "a function in a block does not replace an earlier program's let or const");
+    const char* evals = "let r = []; for (const code of ['var level2 = 2', 'function level2() {}', 'var fine = 3'])"
+                        " try { eval(code); r.push('ok'); } catch (e) { r.push(e.name + ': ' + e.message); }"
+                        " r.push(level2); r.join('; ')";
+    engine.execute("let level2 = 1;");
+    check(engine.evaluate(evals).toString() ==
+              "SyntaxError: Identifier 'level2' has already been declared; "
+              "SyntaxError: Identifier 'level2' has already been declared; ok; 1",
+          "eval declaring a let's name again is a SyntaxError, as in node");
+    // Many at once: each name taken out alone would move all the others.
+    std::string lets, vars;
+    for (int i = 0; i < 60000; ++i) {
+      lets += "let m" + std::to_string(i) + "=" + std::to_string(i) + ";";
+      vars += "var m" + std::to_string(i) + ";";
+    }
+    engine.maximumExecutionTime = 600;
+    engine.maximumMemoryBytes = (size_t) 256 << 20;
+    engine.execute(lets);
+    check(engine.execute(vars).wasOk() && engine.evaluate("m0 + m59999").toInt() == 59999 &&
+              engine.getRootObject()->getProperty("m777").toInt() == 777,
+          "and so for sixty thousand names in one program");
+  }
+
   // console.log, through the hook.
   std::vector<std::string> lines;
   js.consoleOutput = [&lines](const std::string& line) { lines.push_back(line); };

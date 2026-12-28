@@ -1536,6 +1536,21 @@ public:
     if (index_) index_->emplace(name, (uint32_t) (vars.size() - 1));
     else if (vars.size() > kUnindexed) reindex();
   }
+  /** Forgets these names, all in one go: one at a time, each would move
+   *  every variable after it. */
+  void remove(const std::vector<std::string>& names) {
+    std::unordered_set<const Binding*> gone;
+    for (const std::string& name : names)
+      if (const Binding* b = find(name)) gone.insert(b);
+    if (gone.empty()) return;
+    std::vector<Binding> kept;
+    kept.reserve(vars.size() - gone.size());
+    for (Binding& b : vars)
+      if (!gone.count(&b)) kept.push_back(std::move(b));
+    vars.swap(kept);
+    index_.reset();
+    if (vars.size() > kUnindexed) reindex();
+  }
   void copyVars(const Scope& from) {
     vars = from.vars;
     index_.reset();
@@ -5224,8 +5239,15 @@ public:
   }
 
   /** Runs a parsed program at global scope; its completion value is the
-   *  value of the last expression statement that ran at the top level. */
-  JsVar runProgram(const std::shared_ptr<const Program>& prog) {
+   *  value of the last expression statement that ran at the top level.
+   *
+   *  A program may declare again what an earlier one declared, as a script
+   *  edited and run again does. That includes a let or const that is now a
+   *  function or a var: those live on the global object, behind the lexical
+   *  names, so the old binding goes -- it hid the new function from the script
+   *  and from callFunction(), and the run said it had succeeded. eval() is
+   *  part of the program it is in, and has the language's error. */
+  JsVar runProgram(const std::shared_ptr<const Program>& prog, bool isEval) {
     const std::shared_ptr<const Program>* savedProgram = program_;
     const int savedCompletionDepth = completionDepth_;
     JsVar savedCompletion = std::move(completion_);
@@ -5243,6 +5265,13 @@ public:
     program_ = &prog;
     if (prog->isExpression) return eval(prog->root.get(), globalScope_);
     const Node* root = prog->root.get();
+    for (const std::string& name : prog->varNames) {
+      const Binding* earlier = globalScope_->find(name);
+      if (!earlier) continue;
+      if (isEval) throwSyntax("Identifier '" + name + "' has already been declared");
+      assignOwn(global_.get(), name, earlier->value); // a `var x;` keeps what x was
+    }
+    globalScope_->remove(prog->varNames);
     for (const std::string& name : prog->varNames)
       if (!global_->find(name)) global_->put(name, JsVar(), DynamicObject::kEnumerable);
     for (const std::string& name : prog->blockFunctions)
@@ -5265,7 +5294,7 @@ public:
 
   /** Parses and runs `code` -- for eval(), and for the engine. A syntax error
    *  becomes a SyntaxError a script can catch. */
-  JsVar evaluateCode(const std::string& code, bool tryExpression) {
+  JsVar evaluateCode(const std::string& code, bool tryExpression, bool isEval = false) {
     std::shared_ptr<Program> prog;
     std::string failure;
     try {
@@ -5277,7 +5306,7 @@ public:
     }
     if (!prog) throwSyntax(failure); // thrown outside the catch block, as in execTry
     std::shared_ptr<const Program> constProg = std::move(prog);
-    return runProgram(constProg);
+    return runProgram(constProg, isEval);
   }
 
   // ── Built-ins (defined below) ────────────────────────────────────────────
@@ -6259,7 +6288,7 @@ inline void Interp::installGlobalBuiltins(Interp& I) {
   });
   I.method(g, "eval", 1, [](Interp& I, const JsVar&, const Args& a) {
     if (!a[0].isString()) return a[0];
-    return I.evaluateCode(Access::str(a[0])->text, false);
+    return I.evaluateCode(Access::str(a[0])->text, false, true);
   });
   auto log = [](Interp& I, const JsVar&, const Args& a) {
     // One line is at most a script's longest string, whatever it shows.
@@ -8153,7 +8182,8 @@ inline JsVar JsVar::parseJson(const std::string& text, std::string* error) {
  *
  * Every entry point reports failure in a Result -- a syntax error, an
  * uncaught throw, a limit -- and never throws. Globals persist between calls:
- * what one execute() defines, the next can use.
+ * what one execute() defines, the next can use, and define again -- a const as
+ * a function too, so an edited script can simply be run again.
  *
  * The limits below are read at the start of each outermost call; change them
  * between calls, not during one.
