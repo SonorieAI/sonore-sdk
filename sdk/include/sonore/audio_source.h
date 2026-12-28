@@ -1879,6 +1879,7 @@ public:
     int64_t pos = nextPlayPos_.load(std::memory_order_acquire);
     Range r{0, 0, 0, 0};
     int served = 0;
+    bool lastPass = false;
     if (prepared_.load(std::memory_order_seq_cst)) {
       bool have = false;
       // A writer mid-publish is on the other copy (see SeqBox); only one
@@ -1886,13 +1887,23 @@ public:
       // that, and losing anyway means silence for this block, not a wait.
       for (int tries = 0; tries < 4 && !have; ++tries) have = range_.tryRead(r);
       if (!have) r = Range{0, 0, 0, 0};
+      // Looping switched off, the ring has the next pass where the end should
+      // be until the reader's next turn. The end is silence, as in the source.
+      lastPass = r.wrap > 0 && !source_->isLooping();
       for (int at = 0; at < n;) {
+        if (lastPass && pos + at >= r.wrap) {
+          for (int c = 0; c < dstChannels; ++c)
+            std::memset(info.channel(c) + at, 0, (size_t) (n - at) * sizeof(float));
+          served += n - at;
+          break;
+        }
         const int64_t frame = r.frameAt(pos + at);
         const bool held = frame >= r.start && frame < r.end;
         int64_t until = n; // to the end of what is held, or of the silence before it
         if (held) until = r.end - frame;
         else if (frame < r.start) until = r.start - frame;
         else if (r.wrap > 0) until = r.start + r.wrap - frame;
+        if (lastPass) until = (std::min)(until, r.wrap - (pos + at));
         int run = until < (int64_t) (n - at) ? (int) until : n - at;
         const int slot = held ? (int) ((frame + r.shift) % capacity_) : 0;
         if (held && run > capacity_ - slot) run = capacity_ - slot;
@@ -1909,7 +1920,7 @@ public:
       info.clearActiveBufferRegion();
     }
     // A seek that landed during this block wins over the advance.
-    const int64_t next = r.wrap > 0 ? (pos + n) % r.wrap : pos + n;
+    const int64_t next = r.wrap > 0 && !lastPass ? (pos + n) % r.wrap : pos + n;
     nextPlayPos_.compare_exchange_strong(pos, next, std::memory_order_acq_rel);
   }
 
@@ -1935,8 +1946,13 @@ public:
   }
   int64_t getTotalLength() const override { return source_ ? source_->getTotalLength() : 0; }
   bool isLooping() const override { return source_ && source_->isLooping(); }
+  /** [not the audio thread] The source's own setting, and the reader's turn
+   *  now: what the ring holds past the end is not what comes next any more,
+   *  and left to its next poll the reader found out after the end had played. */
   void setLooping(bool shouldLoop) override {
-    if (source_) source_->setLooping(shouldLoop);
+    if (!source_) return;
+    source_->setLooping(shouldLoop);
+    wakeReader();
   }
 
   /**
@@ -2148,7 +2164,8 @@ private:
  *                    fade finishes on the audio thread.
  *   a seek           while playing, is carried to the audio thread and done
  *                    there: kSeekFadeSamples of fade-out at the old position,
- *                    the jump, then the fade back in. getCurrentPosition()
+ *                    across blocks if they are short, the jump, then the
+ *                    fade back in. getCurrentPosition()
  *                    reports the new position at once. With read-ahead, the
  *                    fade back in -- and the one at start() -- waits in
  *                    silence, the position standing still, until the buffer
@@ -2288,7 +2305,7 @@ public:
       // The resampler's history belongs to the audio thread, which clears it
       // before its next pull.
       chain->reading->setNextReadPosition(toSource(*chain, newPosition));
-      playPos_.store(newPosition, std::memory_order_relaxed);
+      chain->playPos.store(newPosition, std::memory_order_relaxed);
       flushPending_.store(true, std::memory_order_release);
       if (chain->buffering) chain->buffering->wakeReader();
     } else {
@@ -2315,7 +2332,8 @@ public:
   }
   void setLooping(bool shouldLoop) override {
     std::lock_guard<std::mutex> lock(control_);
-    if (Chain* chain = chain_.load(std::memory_order_relaxed)) chain->positionable->setLooping(shouldLoop);
+    // Through the read-ahead buffer, which wakes its reader.
+    if (Chain* chain = chain_.load(std::memory_order_relaxed)) chain->reading->setLooping(shouldLoop);
   }
 
   /**
@@ -2352,7 +2370,7 @@ public:
     // a slower one. Before the first prepare the count is in the source's own.
     const double after = ratio(*chain);
     if (after != before) {
-      for (std::atomic<int64_t>* count : {&playPos_, &pendingSeek_})
+      for (std::atomic<int64_t>* count : {&chain->playPos, &pendingSeek_})
         count->store((int64_t) std::llround((double) count->load(std::memory_order_relaxed) * (after / before)),
                      std::memory_order_relaxed);
     }
@@ -2393,14 +2411,14 @@ public:
     const int n = info.numSamples;
     int done = 0;
     if (seekPending_.load(std::memory_order_acquire)) {
-      // Out at the old position, then the jump, then back in below.
+      // Out at the old position, then the jump, then back in below. A block
+      // shorter than the fade takes its part of it and the next goes on:
+      // squeezed into the one block, a short one was a click.
       if (fade_ > 0.0f) {
-        const int k = n < kSeekFadeSamples ? n : kSeekFadeSamples;
-        render(*chain, info, 0, k, 0.0f, fade_ / (float) k);
-        fade_ = 0.0f;
-        done = k;
+        done = (std::min)(n, (int) std::ceil(fade_ * (float) kSeekFadeSamples));
+        render(*chain, info, 0, done, 0.0f, 1.0f / (float) kSeekFadeSamples);
       }
-      if (seekPending_.exchange(false, std::memory_order_acq_rel)) applySeek(*chain);
+      if (fade_ <= 0.0f && seekPending_.exchange(false, std::memory_order_acq_rel)) applySeek(*chain);
     }
     if (done < n && fade_ == 0.0f && !readyToFadeIn(*chain, n - done)) {
       const int channels = info.numChannels();
@@ -2409,9 +2427,13 @@ public:
       const float target = state_.load(std::memory_order_acquire) == kPlaying ? 1.0f : 0.0f;
       render(*chain, info, done, n - done, target, 1.0f / (float) kFadeSamples);
     }
+    // The end -- of the chain that is still set: one replaced during this
+    // block must not stop the next. And not while a seek waits for its fade,
+    // which is on its way somewhere else.
     const PositionableAudioSource* reading = chain->reading;
-    if (!reading->isLooping() &&
-        playPos_.load(std::memory_order_relaxed) >= toOutput(*chain, reading->getTotalLength())) {
+    if (chain_.load(std::memory_order_seq_cst) == chain && !seekPending_.load(std::memory_order_acquire) &&
+        !reading->isLooping() &&
+        chain->playPos.load(std::memory_order_relaxed) >= toOutput(*chain, reading->getTotalLength())) {
       int expected = kPlaying;
       if (state_.compare_exchange_strong(expected, kStopping, std::memory_order_acq_rel)) {
         inputStreamEOF_.store(true, std::memory_order_release);
@@ -2442,6 +2464,10 @@ private:
     AudioSource* master = nullptr;              // blocks are pulled from here
     double sourceSampleRate = 0.0;
     uint64_t serial = 0; // 1, 2, 3... in the order setSource() made them
+    // The position, in output samples. The chain's own: a block still in the
+    // chain setSource() replaced moved the new one's on, which then began a
+    // block late and stopped a block early.
+    std::atomic<int64_t> playPos{0};
   };
 
   /** A chain set down from inside its own block: freed, and released if it
@@ -2485,7 +2511,7 @@ private:
     inputStreamEOF_.store(false, std::memory_order_relaxed);
     seekPending_.store(false, std::memory_order_relaxed);
     flushPending_.store(false, std::memory_order_relaxed);
-    playPos_.store(next ? toOutput(*next, next->reading->getNextReadPosition()) : 0, std::memory_order_relaxed);
+    if (next) next->playPos.store(toOutput(*next, next->reading->getNextReadPosition()), std::memory_order_relaxed);
     return std::unique_ptr<Chain>(chain_.exchange(next.release(), std::memory_order_seq_cst));
   }
 
@@ -2580,7 +2606,7 @@ private:
     const Chain* chain = chain_.load(std::memory_order_relaxed);
     if (!chain) return 0;
     if (seekPending_.load(std::memory_order_acquire)) return pendingSeek_.load(std::memory_order_relaxed);
-    const int64_t pos = playPos_.load(std::memory_order_relaxed);
+    const int64_t pos = chain->playPos.load(std::memory_order_relaxed);
     const int64_t length = lengthLocked();
     return chain->reading->isLooping() && length > 0 ? pos % length : pos;
   }
@@ -2594,7 +2620,7 @@ private:
     const int64_t target = pendingSeek_.load(std::memory_order_relaxed);
     chain.reading->setNextReadPosition(toSource(chain, target));
     if (chain.resampler) chain.resampler->flushBuffers();
-    playPos_.store(target, std::memory_order_relaxed);
+    chain.playPos.store(target, std::memory_order_relaxed);
     passOver_ = 0.0;
   }
 
@@ -2603,8 +2629,8 @@ private:
    *  looping was switched off. A pass is rarely a whole number of output
    *  samples, so the new one began a fraction of one before its 0: carried
    *  over, or the fractions add up. */
-  void advance(const Chain& chain, int count) noexcept {
-    int64_t from = playPos_.load(std::memory_order_relaxed);
+  void advance(Chain& chain, int count) noexcept {
+    int64_t from = chain.playPos.load(std::memory_order_relaxed);
     int64_t to = from + count;
     if (chain.reading->isLooping()) {
       // A hair short, as Resampler::outputLength() is over: rounded up, a pass
@@ -2617,7 +2643,7 @@ private:
       }
     }
     // A position set meanwhile wins.
-    playPos_.compare_exchange_strong(from, to, std::memory_order_relaxed);
+    chain.playPos.compare_exchange_strong(from, to, std::memory_order_relaxed);
   }
 
   /** [audio thread] Pull `count` frames into the region at `offset`, scaling
@@ -2647,7 +2673,7 @@ private:
   std::atomic<int> state_{kStopped};
   std::atomic<bool> inputStreamEOF_{false};
   std::atomic<bool> seekPending_{false}, flushPending_{false};
-  std::atomic<int64_t> pendingSeek_{0}, playPos_{0};
+  std::atomic<int64_t> pendingSeek_{0};
   std::atomic<float> gain_{1.0f};
   double sampleRate_ = 0.0;
   int blockSize_ = 512;
