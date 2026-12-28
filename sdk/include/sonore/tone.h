@@ -100,28 +100,59 @@ public:
     sr_ = ::sonore::detail::usableSampleRate(sr);
     low_.setSampleRate(sr_);
     high_.setSampleRate(sr_);
+    pivot_.setSampleRate(sr_ / (float) kUpdateEvery);
+    tilt_.setSampleRate(sr_ / (float) kUpdateEvery);
     update();
   }
-  /** The frequency that does not move. 1 kHz is the convention. */
-  void setPivot(float hz) { pivot_ = clampf(hz, 50.0f, 10000.0f); update(); }
+  /** The frequency that does not move. 1 kHz is the convention. Pivot and
+   *  tilt glide once audio runs (see Glide), the shelves designed again every
+   *  16 samples of it: in one sample, a turn of the tilt was a click. */
+  void setPivot(float hz) { move(pivot_, clampf(hz, 50.0f, 10000.0f)); }
   /** Total tilt in dB, end to end: the extremes move by half of this each. */
-  void setTilt(float db) { tiltDb_ = clampf(db, -24.0f, 24.0f); update(); }
-  /** Clear the two shelves' state; the settings stay. */
-  void reset() { low_.reset(); high_.reset(); }
+  void setTilt(float db) { move(tilt_, clampf(db, -24.0f, 24.0f)); }
+  /** Clear the two shelves' state and land the glides; the settings stay. */
+  void reset() {
+    low_.reset();
+    high_.reset();
+    pivot_.snap();
+    tilt_.snap();
+    counter_ = 0;
+    moving_ = true;
+    update();
+  }
 
   /** [audio-thread] One sample through the low shelf and then the high one.
    *  Allocation-free. */
-  inline float process(float x) { return high_.process(low_.process(x)); }
+  inline float process(float x) {
+    if (moving_ && --counter_ < 0) glide();
+    return high_.process(low_.process(x));
+  }
 
 private:
+  static constexpr int kUpdateEvery = 16;
+  void move(Glide& control, float to) {
+    control.set(to);
+    if (!control.running) update();
+    else if (control.now != control.target) moving_ = true;
+  }
+  void glide() {
+    counter_ = kUpdateEvery - 1;
+    pivot_.next();
+    tilt_.next();
+    update();
+    moving_ = pivot_.now != pivot_.target || tilt_.now != tilt_.target;
+  }
   void update() {
-    low_.lowShelf(pivot_, 0.7071, -tiltDb_ * 0.5);
-    high_.highShelf(pivot_, 0.7071, tiltDb_ * 0.5);
+    low_.lowShelf(pivot_.now, 0.7071, -tilt_.now * 0.5);
+    high_.highShelf(pivot_.now, 0.7071, tilt_.now * 0.5);
   }
   // Double: in float sections a 50 Hz pivot at 384 kHz moved itself by
   // 1.1 dB and the 20 Hz end by another 1.2 (see IirSection).
   IirSection low_, high_;
-  float sr_ = 48000.0f, pivot_ = 1000.0f, tiltDb_ = 0.0f;
+  float sr_ = 48000.0f;
+  Glide pivot_{1000.0f, 1000.0f}, tilt_;
+  int counter_ = 0;     // samples to the next design while they glide
+  bool moving_ = true;  // a glide has somewhere to go, or has not begun
 };
 
 /**

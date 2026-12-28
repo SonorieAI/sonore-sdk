@@ -135,7 +135,8 @@ public:
   }
 
   /** The input gain, linear (1, the default, is unity); a negative one
-   *  becomes 0. Above 1 the signal starts to fold. */
+   *  becomes 0. Above 1 the signal starts to fold. Applies on the next
+   *  sample, unsmoothed: a knob goes through a Smooth. */
   void setDrive(float gain) { drive_ = gain < 0.0f ? 0.0f : gain; }
   /** Added to the driven input before the fold, in the same full-scale units;
    *  0, the default, is a symmetric fold. Silence comes out as fold(bias), so

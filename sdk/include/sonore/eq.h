@@ -329,7 +329,7 @@ public:
     /** Centre (bell, notch, bandpass) or corner (shelves, passes) frequency in
      *  Hz, held to 10 Hz .. 0.45 of the rate when the band is designed. */
     float hz = 1000.0f, gainDb = 0.0f, q = 0.7071f; ///< Q, 0.05 at the least; 0.7071 is a Butterworth pass
-    bool enabled = false; ///< off by default; a disabled band is skipped by process() and magnitudeDb()
+    bool enabled = false; ///< off by default; a disabled band is skipped by process() and magnitudeDb(), and fades in and out over 10 ms
     /** \var gainDb
      *  Gain in dB, for the bell and the shelves; the other shapes ignore it. */
   };
@@ -352,6 +352,8 @@ public:
       hzSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
       gainSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
       qSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
+      in_[i].setSampleRate(sr_);
+      in_[i].snap();
       snap(i);
       design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
     }
@@ -370,12 +372,14 @@ public:
         band.gainDb == band_[i].gainDb && band.q == band_[i].q && band.enabled == band_[i].enabled)
       return;
     // One that was off was not run: what it was playing when it went off is not
-    // what it plays when it comes back.
-    if (band.enabled && !band_[i].enabled) filter_[i].reset();
+    // what it plays when it comes back. One still fading out is running yet.
+    if (band.enabled && in_[i].now == 0.0f) filter_[i].reset();
     band_[i] = band;
+    in_[i].set(band.enabled ? 1.0f : 0.0f);
     // 1e38 dB is infinity as a gain, and the band played it for ever.
     band_[i].gainDb = std::isfinite(band.gainDb) ? clampf(band.gainDb, -200.0f, 200.0f) : 0.0f;
     if (snapNow) {
+      in_[i].snap();
       snap(i);
       design(i, band.hz, band.gainDb, band.q);
       moving_[i] = false;
@@ -402,6 +406,7 @@ public:
         design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
         moving_[i] = false;
       }
+      in_[i].snap();
       filter_[i].reset();
     }
     counter_ = 0;
@@ -420,8 +425,13 @@ public:
         if (moving_[i]) update(i);
     }
     if (linearTaps_ > 0) return fir_.process(x);
-    for (int i = 0; i < Bands; ++i)
-      if (band_[i].enabled) x = filter_[i].process(x);
+    for (int i = 0; i < Bands; ++i) {
+      // In or out, or on the way: switched in one sample, a 12 dB band was a
+      // click 16 dB under full scale.
+      const float in = in_[i].next();
+      if (in == 1.0f) x = filter_[i].process(x);
+      else if (in != 0.0f) x += in * (filter_[i].process(x) - x);
+    }
     return x;
   }
 
@@ -528,6 +538,7 @@ private:
   Band band_[Bands];
   LogSmooth hzSmooth_[Bands];
   Smooth gainSmooth_[Bands], qSmooth_[Bands];
+  Glide in_[Bands]; // each band's share of the sound: 0 off, 1 on
   bool moving_[Bands] = {};
   FirFilter fir_;
   float kernel_[4095]{};

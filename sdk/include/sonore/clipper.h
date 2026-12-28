@@ -64,7 +64,8 @@ public:
   }
   /** The op-amp before the clipper, as a plain gain: the input sample times
    *  `g` is the voltage driving the network. 1 by default; a negative gain is
-   *  taken as 0. */
+   *  taken as 0. Applies on the next sample, unsmoothed: a knob goes through a
+   *  Smooth. */
   void setInputGain(float g) { gain_ = g < 0.0f ? 0.0f : g; }
   /** Discharges the capacitor: the output and the remembered input back to
    *  0 V. */

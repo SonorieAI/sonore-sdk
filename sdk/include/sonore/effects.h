@@ -212,6 +212,7 @@ public:
     // sounds like.
     depthSmooth_.setup(sampleRate_, kGlideMs);
     centreSmooth_.setup(sampleRate_, kGlideMs);
+    feedback_.setSampleRate(sampleRate_, T(20.0));
     for (DryWetMixerT<T>& m : mixer_) m.setSampleRate(sampleRate_);
     reset();
   }
@@ -221,6 +222,7 @@ public:
     lfo_.reset();
     depthSmooth_.snap(depthMs_);
     centreSmooth_.snap(centreMs_);
+    feedback_.snap();
     for (int c = 0; c < 2; ++c) line_[c].reset();
     for (DryWetMixerT<T>& m : mixer_) m.snap();
     running_ = false;
@@ -260,8 +262,8 @@ public:
   }
   /** Wet signal fed back into each side's line, clamped to -0.95 .. 0.95.
    *  0, the default, is a chorus; feedback on a short centre delay is a
-   *  flanger. Applies at once. */
-  void setFeedback(T fb) { feedback_ = clampT<T>(fb, -T(0.95), T(0.95)); }
+   *  flanger. Glides over 20 ms once audio runs (see Glide). */
+  void setFeedback(T fb) { feedback_.set(clampT<T>(fb, -T(0.95), T(0.95))); }
   /** 0 dry .. 1 wet, clamped, on an equal-power law; glides once audio runs
    *  (see DryWetMixer::setMix()), each side over 20 ms at the rate prepare()
    *  set. Never set, the mix is 0.5, as the reference's chorus starts, and
@@ -286,6 +288,7 @@ public:
     const T cosine = sinTurnsT(turns + T(0.25));
     const T dryL = left, dryR = right;
     const T depthMs = depthSmooth_.next(depthMs_), centreMs = centreSmooth_.next(centreMs_);
+    const T feedback = feedback_.next();
     for (int c = 0; c < 2; ++c) {
       const T mod = c == 0 ? phase : cosine;
       const T ms = centreMs + mod * depthMs * T(0.5);
@@ -305,7 +308,7 @@ public:
       //
       // readCubic() had documented exactly this and had no callers at all.
       const T wet = line_[c].readCubic(samples);
-      const T in = (c == 0 ? dryL : dryR) + wet * feedback_;
+      const T in = (c == 0 ? dryL : dryR) + wet * feedback;
       line_[c].write(flushDenormalT(in));
       if (c == 0) left = mixer_[0].process(dryL, wet);
       else right = mixer_[1].process(dryR, wet);
@@ -322,7 +325,8 @@ private:
   DryWetMixerT<T> mixer_[2]{DryWetMixerT<T>(kDefaultMix), DryWetMixerT<T>(kDefaultMix)};
   SmoothT<T> depthSmooth_, centreSmooth_;
   T sampleRate_ = T(48000.0);
-  T rate_ = T(0.6), depthMs_ = T(6.0), centreMs_ = T(14.0), feedback_ = T(0.0);
+  T rate_ = T(0.6), depthMs_ = T(6.0), centreMs_ = T(14.0);
+  GlideT<T> feedback_;
   bool running_ = false; // process() has run since prepare()
 };
 
@@ -349,6 +353,7 @@ public:
     for (int c = 0; c < 2; ++c)
       for (int s = 0; s < kStages; ++s) stage_[c][s].setSampleRate(sampleRate_);
     depthGlide_.setSampleRate(sampleRate_, T(20.0));
+    feedback_.setSampleRate(sampleRate_, T(20.0));
     for (DryWetMixerT<T>& m : mixer_) m.setSampleRate(sampleRate_);
     reset();
   }
@@ -363,6 +368,7 @@ public:
     }
     for (DryWetMixerT<T>& m : mixer_) m.snap();
     depthGlide_.snap();
+    feedback_.snap();
   }
 
   /** LFO rate in Hz (0.5 by default), held to 0 .. 100 Hz, or a 250th of
@@ -381,8 +387,8 @@ public:
    *  largest natural step. */
   void setDepth(T d) { depthGlide_.set(clampT<T>(d, T(0.0), T(1.0))); }
   /** The last stage's output fed back into the first, clamped to
-   *  -0.95 .. 0.95 (0.3 by default). Applies at once. */
-  void setFeedback(T fb) { feedback_ = clampT<T>(fb, -T(0.95), T(0.95)); }
+   *  -0.95 .. 0.95 (0.3 by default). Glides over 20 ms once audio runs. */
+  void setFeedback(T fb) { feedback_.set(clampT<T>(fb, -T(0.95), T(0.95))); }
   /** 0 dry .. 1 wet, clamped, on an equal-power law; glides once audio runs
    *  (see DryWetMixer::setMix()), each side over 20 ms at the rate prepare()
    *  set. The notches come from the mix, deepest at 0.5. Never set, the mix
@@ -412,8 +418,9 @@ public:
       stage_[0][s].sweepAllpass(at < top ? at : top, T(0.7), stage_[1][s]);
     }
     T* io[2] = {&left, &right};
+    const T feedback = feedback_.next();
     for (int c = 0; c < 2; ++c) {
-      T x = *io[c] + fbStore_[c] * feedback_;
+      T x = *io[c] + fbStore_[c] * feedback;
       for (int s = 0; s < kStages; ++s) x = stage_[c][s].process(x);
       // Finite or nothing. An Inf fed back here re-entered every sample and
       // the phaser never recovered from one bad input sample; flushDenormal
@@ -431,9 +438,9 @@ private:
   /** One mix glide per side: one shared by both stepped twice a frame. */
   DryWetMixerT<T> mixer_[2]{DryWetMixerT<T>(kDefaultMix), DryWetMixerT<T>(kDefaultMix)};
   T sampleRate_ = T(48000.0);
-  T rate_ = T(0.5), feedback_ = T(0.3);
+  T rate_ = T(0.5);
   T fbStore_[2] = {T(0.0), T(0.0)};
-  GlideT<T> depthGlide_{T(0.7), T(0.7)};
+  GlideT<T> depthGlide_{T(0.7), T(0.7)}, feedback_{T(0.3), T(0.3)};
 };
 
 /** Phaser in float, the form every plugin written before the templates

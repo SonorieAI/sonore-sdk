@@ -41708,6 +41708,86 @@ static void testGainControlsGlide() {
     std::snprintf(dl, sizeof(dl), "the phaser's depth glides (x%.2f the natural step)", depth);
     check(depth < 1.5, dl);
   }
+
+  // And the ones that still moved in one sample when every control of every
+  // effect was turned in turn: on a 110 Hz tone, whose own steps are small, at
+  // eight places of its cycle.
+  {
+    auto turned = [&](const char* what, auto make, auto process, auto turn) {
+      double worst = 0.0;
+      for (int phase = 0; phase < 8; ++phase) {
+        auto d = make();
+        const int at = 24000 + phase * 55;
+        double before = 0.0, after = 0.0, atChange = 0.0;
+        float prev = 0.0f;
+        for (int n = 0; n < 48000; ++n) {
+          if (n == at) turn(*d);
+          const float y = process(*d, 0.25f * (float) std::sin(2.0 * kTestPi * 110.0 * n / sr));
+          const double step = std::fabs(y - prev);
+          prev = y;
+          if (n > 12000 && n < at) before = std::max(before, step);
+          if (n >= at && n < at + 300) atChange = std::max(atChange, step);
+          if (n > 36000) after = std::max(after, step);
+        }
+        worst = std::max(worst, atChange / std::max(before, after));
+      }
+      char tl[200];
+      std::snprintf(tl, sizeof(tl), "%s glides (x%.2f the natural step)", what, worst);
+      check(worst < 1.5, tl);
+    };
+    const auto mono = [](auto& d, float x) { return d.process(x); };
+    const auto stereo = [](auto& d, float x) { float l = x, r = x; d.process(l, r); return l; };
+    const auto comp = [&] {
+      auto d = std::make_unique<sonore::Compressor>();
+      d->setSampleRate(sr);
+      d->setThreshold(-40.0f);
+      return d;
+    };
+    turned("the compressor's makeup", comp, mono, [](auto& d) { d.setMakeup(12.0f); });
+    turned("the compressor's threshold", comp, mono, [](auto& d) { d.setThreshold(-10.0f); });
+    turned("the compressor's ratio", comp, mono, [](auto& d) { d.setRatio(1.0f); });
+    sonore::ProcessSpec tspec{};
+    tspec.sampleRate = sr;
+    tspec.numChannels = 2;
+    turned("the chorus's feedback", [&] { auto d = std::make_unique<sonore::Chorus>(); d->prepare(tspec); return d; },
+           stereo, [](auto& d) { d.setFeedback(0.8f); });
+    turned("the flanger's feedback", [&] { auto d = std::make_unique<sonore::Flanger>(); d->prepare(tspec); return d; },
+           stereo, [](auto& d) { d.setFeedback(0.8f); });
+    turned("the phaser's feedback",
+           [&] { auto d = std::make_unique<sonore::Phaser>(); d->prepare(tspec); d->setFeedback(-0.8f); return d; }, stereo,
+           [](auto& d) { d.setFeedback(0.8f); });
+    turned("the tilt", [&] { auto d = std::make_unique<sonore::TiltEq>(); d->setSampleRate(sr); d->setTilt(12.0f); return d; },
+           mono, [](auto& d) { d.setTilt(-12.0f); });
+    turned("the passive EQ's low boost",
+           [&] { auto d = std::make_unique<sonore::PassiveEq>(); d->setSampleRate(sr); return d; }, mono,
+           [](auto& d) { d.setLowBoost(1.0f); });
+    const auto tube = [&] { auto d = std::make_unique<sonore::TubeStage>(); d->setSampleRate(sr); d->setInputGain(0.2f); return d; };
+    turned("the tube's input gain", tube, mono, [](auto& d) { d.setInputGain(2.0f); });
+    turned("the tube's output gain", tube, mono, [](auto& d) { d.setOutputGain(0.0f); });
+    turned("the vocoder's output gain",
+           [&] { auto d = std::make_unique<sonore::ChannelVocoder<>>(); d->setSampleRate(sr); return d; },
+           [](auto& d, float x) { return d.process(x, x); }, [](auto& d) { d.setOutputGain(4.0f); });
+    sonore::ParametricEq<>::Band bell;
+    bell.hz = 110.0f;
+    bell.gainDb = 12.0f;
+    bell.enabled = true;
+    const auto eq = [&](bool on) {
+      return [&, on] {
+        auto d = std::make_unique<sonore::ParametricEq<>>();
+        d->setSampleRate(sr);
+        sonore::ParametricEq<>::Band b = bell;
+        b.enabled = on;
+        d->setBand(0, b);
+        return d;
+      };
+    };
+    turned("an EQ band switched on", eq(false), mono, [&](auto& d) { d.setBand(0, bell); });
+    turned("an EQ band switched off", eq(true), mono, [&](auto& d) {
+      sonore::ParametricEq<>::Band b = bell;
+      b.enabled = false;
+      d.setBand(0, b);
+    });
+  }
 }
 
 // One infinite sample must peg the editor's meter, not latch it: inf decayed

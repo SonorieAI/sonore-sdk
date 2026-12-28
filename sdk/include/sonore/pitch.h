@@ -276,7 +276,8 @@ public:
   /** The grain length in ms, 50 by default: clamped to 5 ms up to what
    *  MaxWindow holds at this rate (8192 samples is about 170 ms at 48 kHz),
    *  and rounded to an even number of samples. The latency is half of it,
-   *  so a plugin reports latencySamples() again after a change. */
+   *  so a plugin reports latencySamples() again after a change. The read
+   *  heads jump with it, a click: a setting, not a knob to automate. */
   void setWindowMs(float ms) {
     requestedMs_ = ms;
     windowMs_ = clampf(ms, 5.0f, 1000.0f * (float) (MaxWindow - 8) / sr_);

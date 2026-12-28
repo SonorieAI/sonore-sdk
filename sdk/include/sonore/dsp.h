@@ -1486,17 +1486,20 @@ public:
     sr_ = ::sonore::detail::usableSampleRate(sr);
     env_.setSampleRate(sr_);
     env_.setTimes(attackMs_, releaseMs_);
+    threshold_.setSampleRate(sr_);
+    slope_.setSampleRate(sr_);
+    makeup_.setSampleRate(sr_);
   }
-  /** Threshold in dBFS: where the knee is centred. */
-  void setThreshold(T db) {
-    thresholdDb_ = db;
-    refreshQuiet();
-  }
+  /** Threshold in dBFS: where the knee is centred. Threshold, ratio and
+   *  makeup glide once audio runs (see Glide), as in the other compressors:
+   *  moved in one sample, each stepped the gain, a click. */
+  void setThreshold(T db) { move(threshold_, db); }
   /** Ratio, n:1 above the threshold; under 1 is taken as 1, no compression,
    *  and so is a NaN, which the old `ratio < 1` test let through: every gain
    *  above the knee came out NaN, and so did the output. There is no
-   *  infinite setting: a very large ratio is a limiter's curve. */
-  void setRatio(T ratio) { ratio_ = ratio >= T(1.0) ? ratio : T(1.0); }
+   *  infinite setting: a very large ratio is a limiter's curve. Glides as
+   *  its slope, 1/n - 1. */
+  void setRatio(T ratio) { move(slope_, ratio >= T(1.0) ? T(1.0) / ratio - T(1.0) : T(0.0)); }
   /** Knee width in dB, centred on the threshold (half below, half above);
    *  0 is a hard knee, a negative width is taken as 0, and so is one that is
    *  not a finite number: an infinite knee put NaN on every sample. */
@@ -1510,16 +1513,24 @@ public:
   /** The detector's release time constant in ms (floored at 0.01). Two
    *  exp() per call. */
   void setRelease(T ms) { releaseMs_ = ms; env_.setTimes(attackMs_, releaseMs_); }
-  /** Gain after the compression, in dB, applied to every sample. */
-  void setMakeup(T db) {
-    makeupDb_ = db;
+  /** Gain after the compression, in dB, applied to every sample. Glides once
+   *  audio runs. */
+  void setMakeup(T db) { move(makeup_, db); }
+  /** Clear the detector and the reported gain reduction, and land the glides;
+   *  the settings stay. */
+  void reset() {
+    env_.reset();
+    grDb_ = T(0.0);
+    threshold_.snap();
+    slope_.snap();
+    makeup_.snap();
+    moving_ = true;
     refreshQuiet();
   }
-  /** Clear the detector and the reported gain reduction; the settings stay. */
-  void reset() { env_.reset(); grDb_ = T(0.0); }
 
   /** Compute the gain for this sample from a (possibly external) detector input. */
   inline T computeGain(T detector) {
+    if (moving_) glide();
     const T level = env_.process(detector);
     // Below where the knee starts the reduction is exactly zero and the gain
     // is the makeup, a constant: a log and a pow every sample, for nothing,
@@ -1529,17 +1540,17 @@ public:
       return quietGain_;
     }
     const T levelDb = gainToDbT(level);
-    const T over = levelDb - thresholdDb_;
+    const T over = levelDb - threshold_.now;
     T grDb = T(0.0);
     if (kneeDb_ > T(0.0) && over > -kneeDb_ * T(0.5) && over < kneeDb_ * T(0.5)) {
       // Quadratic soft knee across the transition band.
       const T t = over + kneeDb_ * T(0.5);
-      grDb = (T(1.0) / ratio_ - T(1.0)) * (t * t) / (T(2.0) * kneeDb_);
+      grDb = slope_.now * (t * t) / (T(2.0) * kneeDb_);
     } else if (over > T(0.0)) {
-      grDb = (T(1.0) / ratio_ - T(1.0)) * over;
+      grDb = slope_.now * over;
     }
     grDb_ = grDb;
-    return dbToGainT(grDb + makeupDb_);
+    return dbToGainT(grDb + makeup_.now);
   }
   /** One sample, compressed by its own level: x times computeGain(x). For a
    *  sidechain, or one gain for linked channels, call computeGain() with the
@@ -1552,15 +1563,33 @@ public:
 
 private:
   T sr_ = T(48000.0);
-  T thresholdDb_ = -T(18.0), ratio_ = T(4.0), kneeDb_ = T(6.0);
-  T attackMs_ = T(10.0), releaseMs_ = T(100.0), makeupDb_ = T(0.0), grDb_ = T(0.0);
+  GlideT<T> threshold_{-T(18.0), -T(18.0)}, makeup_{T(0.0), T(0.0)}; // dB
+  GlideT<T> slope_{-T(0.75), -T(0.75)}; // 1/ratio - 1, at the default 4:1
+  T kneeDb_ = T(6.0);
+  T attackMs_ = T(10.0), releaseMs_ = T(100.0), grDb_ = T(0.0);
   /** The level under which the knee has not begun, a hair inside it so the
    *  shortcut never claims a sample the curve would have touched, and the
    *  gain there. */
   T quietBelow_ = T(0.0), quietGain_ = T(1.0);
   void refreshQuiet() {
-    quietBelow_ = dbToGainT(thresholdDb_ - kneeDb_ * T(0.5)) * T(0.9999);
-    quietGain_ = dbToGainT(T(0.0) + makeupDb_);
+    quietBelow_ = dbToGainT(threshold_.now - kneeDb_ * T(0.5)) * T(0.9999);
+    quietGain_ = dbToGainT(T(0.0) + makeup_.now);
+  }
+  /** A glide has somewhere to go, or has not begun. Once they have all landed
+   *  a sample costs this one test. */
+  bool moving_ = true;
+  void move(GlideT<T>& control, T to) {
+    control.set(to);
+    if (control.now != control.target) moving_ = true;
+    if (!control.running) refreshQuiet();
+  }
+  void glide() {
+    threshold_.next();
+    slope_.next();
+    makeup_.next();
+    refreshQuiet();
+    moving_ = threshold_.now != threshold_.target || slope_.now != slope_.target ||
+              makeup_.now != makeup_.target;
   }
   EnvFollowerT<T> env_;
 };

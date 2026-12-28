@@ -58,6 +58,7 @@ public:
    *  before setRange(), whose limits depend on the rate. */
   void setSampleRate(float sr) {
     sr_ = ::sonore::detail::usableSampleRate(sr);
+    gain_.setSampleRate(sr_);
     for (int b = 0; b < Bands; ++b) {
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].setSampleRate(sr_);
@@ -102,13 +103,16 @@ public:
     releaseMs_ = releaseMs;
     for (int b = 0; b < Bands; ++b) env_[b].setTimes(attackMs, releaseMs);
   }
-  /** A linear gain on the summed output, 1 by default; not clamped. One that
-   *  is not a finite number is no setting, and the last one stands. */
+  /** A linear gain on the summed output, 1 by default, held to a million
+   *  either way; glides once audio runs (see Glide). One that is not a finite
+   *  number is no setting, and the last one stands. */
   void setOutputGain(float g) {
-    if (std::isfinite(g)) gain_ = g;
+    if (std::isfinite(g)) gain_.set(clampf(g, -1e6f, 1e6f));
   }
-  /** Silence: every band's filters and envelope cleared, the settings kept. */
+  /** Silence: every band's filters and envelope cleared, the settings kept and
+   *  the output gain landed. */
   void reset() {
+    gain_.snap();
     for (int b = 0; b < Bands; ++b) {
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].reset();
@@ -141,7 +145,7 @@ public:
       const float sign = (b & 1) ? -1.0f : 1.0f;
       out += sign * car_[b][1].bp * norm_ * level;
     }
-    return out * gain_;
+    return out * gain_.next();
   }
 
 private:
@@ -149,7 +153,8 @@ private:
   EnvFollower env_[Bands];
   float centre_[Bands]{};
   float sr_ = 48000.0f, askedLowHz_ = 80.0f, askedHighHz_ = 8000.0f, attackMs_ = 5.0f, releaseMs_ = 30.0f;
-  float gain_ = 1.0f, norm_ = 1.0f;
+  Glide gain_{1.0f, 1.0f};
+  float norm_ = 1.0f;
 };
 
 // ── Formant filter ───────────────────────────────────────────────────────────
