@@ -109,8 +109,8 @@ public:
     bw_.setCutoff(clampf(p.bandwidthHz, 100.0f, sr_ * 0.45f));
     for (int c = 0; c < 2; ++c) damp_[c].setCutoff(clampf(p.dampingHz, 100.0f, sr_ * 0.45f));
     excursion_ = clampf(p.modDepth, 0.0f, 1.0f) * 8.0f * scale_;
-    incL_ = clampf(p.modRateHz, 0.01f, 5.0f) / sr_;
-    incR_ = incL_ * 1.19f;
+    incL_ = (double) clampf(p.modRateHz, 0.01f, 5.0f) / (double) sr_;
+    incR_ = incL_ * 1.19;
     mixL_.setMix(params_.mix);
     mixR_.setMix(params_.mix);
   }
@@ -134,8 +134,8 @@ public:
     din1_.reset(); din2_.reset(); din3_.reset(); din4_.reset();
     apfL_.reset(); dL1_.reset(); apfL2_.reset(); dL2_.reset();
     apfR_.reset(); dR1_.reset(); apfR2_.reset(); dR2_.reset();
-    phL_ = 0.0f;
-    phR_ = 0.25f;
+    phL_ = 0.0;
+    phR_ = 0.25;
   }
   /** The tail's length to `floorDb`, for the host's tail report: the laps, and
    *  after them the ringing of the slowest section that is always heard, the
@@ -189,8 +189,8 @@ public:
     {
       float t = v + crossR * decay;
       phL_ += incL_;
-      if (phL_ >= 1.0f) phL_ -= 1.0f;
-      t = apfMod(apfL_, tap_[T672] + excursion_ * fastmath::sinTurns(phL_), 0.70f, t);
+      if (phL_ >= 1.0) phL_ -= 1.0;
+      t = apfMod(apfL_, tap_[T672] + excursion_ * fastmath::sinTurns((float) phL_), 0.70f, t);
       const float d1 = dL1_.read(tap_[T4453]);
       dL1_.write(flushDenormal(t));
       t = damp_[0].lp(d1) * decay;
@@ -201,8 +201,8 @@ public:
     {
       float t = v + crossL * decay;
       phR_ += incR_;
-      if (phR_ >= 1.0f) phR_ -= 1.0f;
-      t = apfMod(apfR_, tap_[T908] + excursion_ * fastmath::sinTurns(phR_), 0.70f, t);
+      if (phR_ >= 1.0) phR_ -= 1.0;
+      t = apfMod(apfR_, tap_[T908] + excursion_ * fastmath::sinTurns((float) phR_), 0.70f, t);
       const float d1 = dR1_.read(tap_[T4217]);
       dR1_.write(flushDenormal(t));
       t = damp_[1].lp(d1) * decay;
@@ -282,7 +282,8 @@ private:
   Parameters params_{};
   float sr_ = 48000.0f, scale_ = 48000.0f / 29761.0f, pre_ = 480.0f;
   Glide decayGlide_{0.5f, 0.5f};
-  float excursion_ = 8.0f, incL_ = 0.0f, incR_ = 0.0f, phL_ = 0.0f, phR_ = 0.25f;
+  float excursion_ = 8.0f;
+  double incL_ = 0.0, incR_ = 0.0, phL_ = 0.0, phR_ = 0.25; // in turns; a float drifts, as in Lfo
 };
 
 } // namespace sonore

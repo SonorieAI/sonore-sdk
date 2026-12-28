@@ -293,12 +293,13 @@ public:
    *  allocation. */
   void reset() {
     for (int i = 0; i < Kernel::kPoints; ++i) history_[i] = 0.0f;
-    // ONE, not zero. At zero the first output is produced before anything has
-    // been pushed, so it reads an empty history: every kernel came out one
-    // sample later than it declared, and 256 outputs consumed 255 inputs.
-    // Starting at one means the first output pushes its input first, which is
-    // what makes zero-order hold have zero latency instead of one.
-    position_ = 1.0;
+    // The first output steps by ONE, whatever the ratio. Produced before
+    // anything has been pushed, it read an empty history: every kernel came
+    // out one sample later than it declared, and 256 outputs consumed 255
+    // inputs. Stepping by one means it pushes its input first, which is what
+    // makes zero-order hold have zero latency instead of one.
+    position_ = 0.0;
+    started_ = false;
   }
 
   /** Produce `numOut` samples, consuming from `in`. Returns how many INPUT
@@ -316,12 +317,13 @@ public:
     int used = 0;
     double position = position_;
     for (int i = 0; i < numOut; ++i) {
+      position += started_ ? speedRatio : 1.0;
+      started_ = true;
       while (position >= 1.0) {
         push(in[used++]);
         position -= 1.0;
       }
       out[i] = Kernel::at(history_, (float) position);
-      position += speedRatio;
     }
     position_ = position;
     return used;
@@ -336,12 +338,13 @@ public:
     int used = 0;
     double position = position_;
     for (int i = 0; i < numOut; ++i) {
+      position += started_ ? speedRatio : 1.0;
+      started_ = true;
       while (position >= 1.0) {
         push(in[used++]);
         position -= 1.0;
       }
       out[i] += gain * Kernel::at(history_, (float) position);
-      position += speedRatio;
     }
     position_ = position;
     return used;
@@ -364,7 +367,12 @@ private:
   }
 
   float history_[Kernel::kPoints] = {};
-  double position_ = 1.0;
+  // Where the last output was read, 0 up to 1. The step to the next one is
+  // left to the call that makes it: taken here, at the old ratio, it had the
+  // next call read up to that many inputs more than its own ratio asks for,
+  // past the end of a block of the size stated above.
+  double position_ = 0.0;
+  bool started_ = false; // there has been an output since reset()
 };
 
 /** No interpolation and no latency: for a control signal, or lo-fi on

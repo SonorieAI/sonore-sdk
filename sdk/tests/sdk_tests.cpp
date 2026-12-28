@@ -507,7 +507,7 @@ static void testOscillator() {
     lfo.setRate(2.0f);
     settle("Lfo", [&] { return lfo.next(); });
 
-    static sonore::Wavetable<> table; // 88 KB: never a local
+    static sonore::Wavetable<> table; // 144 KB: never a local
     table.buildAdditive([](int h) { return 1.0f / (float) h; });
     sonore::WavetableOscillator<> wave;
     wave.setTable(&table);
@@ -6499,18 +6499,19 @@ static void testEffects() {
   {
     struct PerChannel { // the previous phaser's process(), verbatim in substance
       sonore::Biquad stage[2][4];
-      sonore::Oscillator lfo;
+      double turns = 0.0, step = 0.0; // the sweep, in double as the phaser's
       sonore::DryWetMixer mixer;
       float fb[2] = {0.0f, 0.0f};
       void prepare(float rate) {
-        lfo.setSampleRate(rate);
-        lfo.setFreq(0.8f);
+        step = (double) 0.8f / (double) rate;
         for (auto& ch : stage)
           for (auto& st : ch) st.setSampleRate(rate);
         mixer.setMix(0.5f);
       }
       void process(float& left, float& right) {
-        const float sweep = lfo.sine() * 0.5f + 0.5f;
+        const float sweep = sonore::fastmath::sinTurns((float) turns) * 0.5f + 0.5f;
+        turns += step;
+        if (turns >= 1.0) turns -= 1.0;
         const float freq = 200.0f * std::pow(40.0f, sweep * 0.7f);
         float* io[2] = {&left, &right};
         for (int c = 0; c < 2; ++c) {
@@ -8123,6 +8124,31 @@ static void testShapingAndFir() {
     check(loudest == 0.0f, l);
   }
 
+  // Auto gain: nothing jumps as the drive leaves 1, and a full-scale sample
+  // comes out at one level whatever the drive. Divided by shape(drive) alone,
+  // everything over 1 was 1 / tanh(1) louder: a 2.4 dB step.
+  {
+    auto curve = [](float v) { return std::tanh(v); };
+    auto peak = [&](float drive, float amp) {
+      sonore::WaveShaper shaper;
+      shaper.setSampleRate(48000.0f);
+      shaper.setAutoGain(true);
+      shaper.setDrive(drive);
+      float p = 0.0f;
+      for (int i = 0; i < 9600; ++i) {
+        const float y = shaper.process(amp * (float) std::sin(2.0 * 3.14159265358979 * 1000.0 * i / 48000.0), curve);
+        if (i >= 4800) p = std::max(p, std::fabs(y));
+      }
+      return p;
+    };
+    const double step = 20.0 * std::log10(peak(1.001f, 0.01f) / peak(1.0f, 0.01f));
+    const double full = 20.0 * std::log10(peak(8.0f, 1.0f) / peak(1.0f, 1.0f));
+    char l[200];
+    std::snprintf(l, sizeof(l), "a waveshaper's auto gain is continuous as the drive leaves 1 (%.2f dB) and holds "
+                  "a full-scale level (%.2f dB at 18 dB of drive)", step, full);
+    check(std::fabs(step) < 0.05 && std::fabs(full) < 0.1, l);
+  }
+
   // Ballistics: attack and release really differ, and RMS is not peak.
   {
     sonore::BallisticsFilter b;
@@ -8195,6 +8221,53 @@ static void testShapingAndFir() {
     data[0] = 5.0f;
     chain.processWithBypass(block);
     check(data[0] == 10.0f, "...and a bypassed stage is skipped, the rest still running");
+  }
+
+  // ...and pressed while audio runs it fades: a stage taken out or put back in
+  // one sample is a step of all it does. Back in, the stage starts afresh and
+  // not from the sound it was taken out in.
+  {
+    struct Turned {
+      int resets = 0;
+      void prepare(const sonore::ProcessSpec&) {}
+      void reset() { ++resets; }
+      void process(sonore::AudioBlock<float>& b) { b.multiplyBy(-1.0f); }
+    };
+    struct NoReset { // a chain that is never reset has never needed one
+      void prepare(const sonore::ProcessSpec&) {}
+      void process(sonore::AudioBlock<float>&) {}
+    };
+    // Nor has a BitCrusher one, nor so the stage around it.
+    sonore::ProcessorChain<Turned, NoReset, sonore::SampleStage<sonore::BitCrusher, 2>> chain;
+    sonore::ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maximumBlockSize = 700;
+    spec.numChannels = 2;
+    chain.prepare(spec);
+    chain.setBypassed(2, true);
+    std::vector<float> left(700), right(700);
+    float* channels[2] = {left.data(), right.data()};
+    sonore::AudioBlock<float> block(channels, 2, 700);
+    float prev = -1.0f, most = 0.0f;
+    bool settled = true, same = true;
+    for (int b = 0; b < 90; ++b) {
+      if (b == 30) chain.setBypassed(0, true);
+      if (b == 60) chain.setBypassed(0, false);
+      std::fill(left.begin(), left.end(), 1.0f);
+      std::fill(right.begin(), right.end(), 1.0f);
+      chain.processWithBypass(block);
+      for (int i = 0; i < 700; ++i) {
+        most = std::max(most, std::fabs(left[(size_t) i] - prev));
+        prev = left[(size_t) i];
+        same = same && left[(size_t) i] == right[(size_t) i];
+      }
+      if (b == 29 || b == 89) settled = settled && prev == -1.0f;
+      if (b == 59) settled = settled && prev == 1.0f;
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "a stage bypassed while audio runs fades out and in (largest step %.4f of 2), "
+                  "and comes back from its reset() (%d)", (double) most, chain.get<0>().resets);
+    check(most < 0.01f && settled && same && chain.get<0>().resets == 1, line);
   }
 
   // FIR: the response is what matters, measured by driving real tones through.
@@ -11153,6 +11226,29 @@ static void testInterpolation() {
     interp.reset();
     const int usedInf = interp.process(std::numeric_limits<double>::infinity(), in.data(), out.data(), 32);
     check(usedInf == 32 && out[31] == 0.5f, "an infinite ratio is read as unity, inside the block it was given");
+  }
+
+  // Never more input than the ceil(numOut * ratio) + 1 a caller is told to
+  // have. The step to a block's first output was taken by the call before, at
+  // ITS ratio: after a block at 4x, one at 1x read past the end of its input.
+  {
+    std::vector<float> in(1024, 0.25f), out(64);
+    Random random(7);
+    LinearInterpolator replacing, adding;
+    int over = 0, mostOver = 0;
+    for (int b = 0; b < 4000; ++b) {
+      const double ratio = std::pow(2.0, 4.0 * (double) random.nextFloat() - 2.0);
+      const int n = 1 + (int) (63.0f * random.nextFloat());
+      const int told = (int) std::ceil(n * ratio) + 1;
+      const int used = std::max(replacing.process(ratio, in.data(), out.data(), n),
+                                adding.processAdding(ratio, in.data(), out.data(), n, 0.5f));
+      if (used > told) ++over;
+      mostOver = std::max(mostOver, used - told);
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "a ratio that changes from block to block reads no more input than documented "
+                  "(%d of 4000 blocks did, by up to %d)", over, mostOver > 0 ? mostOver : 0);
+    check(over == 0, line);
   }
 }
 
@@ -35319,6 +35415,23 @@ static void testSynthesis() {
                     "its end", (double) justBelow);
       check(std::fabs(justBelow - atZero) < 1e-3f && std::fabs(atZero - 1.0f) < 1e-3f, line);
     }
+    // The top note, G9, on the default table. Its last level kept two
+    // harmonics, and the second folded to 19 kHz at -6 dB.
+    {
+      static sonore::Wavetable<> whole;
+      whole.buildAdditive([](int h) { return 1.0f / (float) h; });
+      sonore::WavetableOscillator<> top;
+      top.setTable(&whole);
+      top.setSampleRate(44100.0f);
+      top.setFreq(12543.85f);
+      std::vector<float> g9;
+      for (int i = 0; i < 44100; ++i) g9.push_back(top.next());
+      const double folded = 20.0 * std::log10(magnitudeAt(g9, 44100.0 - 2.0 * 12543.85, 44100.0) /
+                                              magnitudeAt(g9, 12543.85, 44100.0) + 1e-12);
+      char line[160];
+      std::snprintf(line, sizeof(line), "the default table folds nothing at the top MIDI note (2nd harmonic %.1f dB)", folded);
+      check(folded < -60.0 && whole.mips() == 11, line);
+    }
     sonore::WavetableOscillator<sonore::Wavetable<2048, 10>> osc;
     osc.setTable(&g_saw);
     osc.setSampleRate((float) sr);
@@ -35653,6 +35766,31 @@ static void testSynthesis() {
                   "a voice reused after a note-off decays like a fresh one (%.1f vs %.1f dB/s)",
                   reusedRate, freshRate);
     check(std::fabs(reusedRate - freshRate) < 5.0, ksl);
+  }
+
+  // A held note's string dies away to nothing. The loop gain raised for the
+  // damping's loss at the fundamental held DC up as well, and the burst's own
+  // offset stayed: a C6 left -30 dBFS of it standing for minutes, and the
+  // voice never called itself spent.
+  {
+    double worstDc = 0.0;
+    int ringing = 0;
+    for (float hz : {880.0f, 1046.5f, 2093.0f, 4186.0f}) {
+      sonore::KarplusStrong<4096> held;
+      held.setSampleRate((float) sr);
+      held.noteOn(hz, 1.0f);
+      double sum = 0.0;
+      for (int i = 0; i < (int) (sr * 6.0); ++i) {
+        const float y = held.render();
+        if (i >= 72000 && i < 96000) sum += y;
+      }
+      worstDc = std::max(worstDc, std::fabs(sum / 24000.0));
+      if (held.isActive()) ++ringing;
+    }
+    char ksl[200];
+    std::snprintf(ksl, sizeof(ksl), "a held high string leaves no DC (%.1e at 1.5 s) and is spent within six seconds "
+                  "(%d of 4 were not)", worstDc, ringing);
+    check(worstDc < 1e-4 && ringing == 0, ksl);
   }
 
   // ── Karplus-Strong at high rates: every note down to the 20 Hz it accepts ──
@@ -36308,15 +36446,24 @@ static void testTape() {
     check(wideLoop.reversibility() > 0.9f, "...while a wide loop can");
     // A glide lands on the setting, and the loop stops being worked out again
     // every sample. At TapeSaturator's 2x and 192 kHz the float glide stalled
-    // further off than "close" allowed.
+    // further off than "close" allowed. It goes on from there in small steps,
+    // not in one.
     {
       sonore::JilesAtherton moved, set;
       moved.setWidth(0.2f);
       moved.setGlide(0.02f * 384000.0f);
       moved.setWidth(1.0f);
       set.setWidth(1.0f);
-      for (int i = 0; i < 192000; ++i) moved.process(0.0f);
+      float was = moved.coercivity(), last = 1.0f, grew = 0.0f;
+      for (int i = 0; i < 192000; ++i) {
+        moved.process(0.0f);
+        const float step = moved.coercivity() - was;
+        was = moved.coercivity();
+        grew = std::max(grew, step - last);
+        last = step;
+      }
       check(moved.coercivity() == set.coercivity(), "a hysteresis width that glides at 384 kHz lands on its setting");
+      check(grew < 1.1e-4f, "...and from no further off than the 1e-4 it calls close");
     }
     bool cornersOk = true;
     for (int w = 0; w <= 1 && cornersOk; ++w)
@@ -40010,6 +40157,103 @@ static void testLibraryRoundA() {
     }
   }
 
+  // A sweep of a hundredth of a hertz keeps its rate. The phase was a float,
+  // which rounds a step of 2e-7 of a turn: half a cycle on, the shifter and
+  // the chorus, phaser and delay sweeps were a tenth of a radian behind.
+  {
+    const double hz = 0.010657;         // 7.45 of a float's steps between a quarter and half a turn
+    const int half = 2252160;           // half a cycle of it at 48 kHz
+    sonore::FrequencyShifter shifter;
+    shifter.setSampleRate((float) sr);
+    shifter.setShift((float) -hz);
+    sonore::HilbertTransformer<12> pair;
+    pair.design(240.0 / sr);
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.numChannels = 2;
+    auto chorus = std::make_unique<sonore::Chorus>();
+    chorus->prepare(spec);
+    chorus->setRate((float) hz);
+    chorus->setCentreDelay(14.0f);
+    chorus->setDepth(6.0f);
+    chorus->setMix(1.0f);
+    auto delay = std::make_unique<sonore::StereoDelay<>>();
+    delay->prepare(spec);
+    sonore::StereoDelay<>::Parameters dp;
+    dp.timeMs = 100.0f;
+    dp.feedback = 0.0f;
+    dp.modRateHz = (float) hz;
+    dp.modDepthMs = 3.0f;
+    dp.mix = 1.0f;
+    delay->setParameters(dp);
+    auto phaser = std::make_unique<sonore::Phaser>();
+    auto phaserExact = std::make_unique<sonore::PhaserT<double>>();
+    phaser->prepare(spec);
+    phaserExact->prepare(spec);
+    phaser->setRate((float) hz);
+    phaserExact->setRate(hz);
+    double shiftOff = 0.0, chorusOff = 0.0, delayOff = 0.0, phaserOff = 0.0;
+    for (int n = 0; n < half; ++n) {
+      const float x = 0.5f * (float) std::sin(0.25 * kTestPi * (double) (n % 8));
+      float i, q;
+      pair.process(x, i, q);
+      const float shifted = shifter.process(x);
+      // A ramp through a swept delay says where it was read.
+      float cl = (float) n, cr = cl, dl = cl, dr = cl;
+      chorus->process(cl, cr);
+      delay->process(dl, dr);
+      float pl = x, pr = x;
+      phaser->process(pl, pr);
+      double el = (double) x, er = el;
+      phaserExact->process(el, er);
+      if (n < half - 8) continue;
+      const double turn = 2.0 * kTestPi * hz * (double) n / sr;
+      shiftOff = std::max(shiftOff, std::fabs((double) shifted - ((double) i * std::cos(turn) + (double) q * std::sin(turn))));
+      chorusOff = std::max(chorusOff, std::fabs((double) n - (double) cl - 672.0 - 144.0 * std::sin(turn)));
+      delayOff = std::max(delayOff, std::fabs((double) n - (double) dl - 4800.0 - 144.0 * std::sin(turn)));
+      phaserOff = std::max(phaserOff, std::fabs((double) pl - el));
+    }
+    char line[220];
+    std::snprintf(line, sizeof(line), "a sweep of 0.01 Hz is where it should be half a cycle on (shifter off by %.4f, "
+                  "chorus and delay by %.2f and %.2f samples, phaser by %.4f)", shiftOff, chorusOff, delayOff, phaserOff);
+    check(shiftOff < 0.003 && chorusOff < 1.0 && delayOff < 1.0 && phaserOff < 0.003, line);
+  }
+
+  // ...and the plate's. Half a cycle of silence at 0.01 Hz leaves its sweeps
+  // where 1/500 of the time at 5 Hz does, so the same click rings the same.
+  {
+    auto slow = std::make_unique<sonore::PlateReverb>(), fast = std::make_unique<sonore::PlateReverb>();
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.numChannels = 2;
+    sonore::PlateReverb::Parameters pp;
+    pp.mix = 1.0f;
+    auto ready = [&](sonore::PlateReverb& plate, float hz, int samples) {
+      plate.prepare(spec);
+      pp.modRateHz = hz;
+      plate.setParameters(pp);
+      for (int n = 0; n < samples; ++n) {
+        float l = 0.0f, r = 0.0f;
+        plate.process(l, r);
+      }
+      pp.modRateHz = 0.01f;
+      plate.setParameters(pp);
+    };
+    ready(*slow, 0.01f, 2400000);
+    ready(*fast, 5.0f, 4800);
+    double peak = 0.0, apart = 0.0;
+    for (int n = 0; n < 24000; ++n) {
+      float a = n == 0 ? 1.0f : 0.0f, ar = a, b = a, br = a;
+      slow->process(a, ar);
+      fast->process(b, br);
+      peak = std::max(peak, (double) std::max(std::fabs(b), std::fabs(br)));
+      apart = std::max(apart, (double) std::max(std::fabs(a - b), std::fabs(ar - br)));
+    }
+    char line[160];
+    std::snprintf(line, sizeof(line), "a plate's sweep of 0.01 Hz keeps its rate too (a click's tail off by %.5f of its peak)", apart / peak);
+    check(peak > 0.0 && apart < 0.01 * peak, line);
+  }
+
   // ── Modulation ──
   {
     sonore::Lfo lfo;
@@ -42859,6 +43103,27 @@ static void testGainControlsGlide() {
     check(missed == 0, l);
   }
 
+  // ...and gets there without a step. A float glide of a vibrato's read point
+  // stalls half a sample short of 3605 at 192 kHz, and took that half in one
+  // go: a click a sixth of a second after the knob.
+  {
+    sonore::Glide g;
+    g.setSampleRate(192000.0f, 20.0f);
+    g.set(1801.0f);
+    g.next();
+    g.set(3605.0f);
+    // The last one is the millionth of the target it lands from, 0.0036.
+    float was = g.now, last = 1e9f, grew = 0.0f;
+    for (int i = 0; i < 96000; ++i) {
+      const float step = g.next() - was;
+      was = g.now;
+      grew = std::max(grew, step - last);
+      last = step;
+    }
+    std::snprintf(l, sizeof(l), "a glide's steps only get smaller on the way in (grew by at most %.5f), and it lands", (double) grew);
+    check(grew < 0.005f && g.now == 3605.0f, l);
+  }
+
   // ...and land after reset(), as before the first process(). The FET's
   // reset() left its input and output gliding, so a compressor reset and set
   // again glided in from its old knobs where a fresh one landed: two renders
@@ -42932,6 +43197,45 @@ static void testGainControlsGlide() {
                   "VCA, expander and upward ratios, the upward largest boost and a multiband ratio glide "
                   "(x%.2f x%.2f x%.2f x%.2f x%.2f)", vcaRatio, exRatio, upRatio, upMax, mbRatio);
     check(vcaRatio < 1.5 && exRatio < 1.5 && upRatio < 1.5 && upMax < 1.5 && mbRatio < 1.5, l);
+  }
+
+  // A band's bypass and solo pressed while it plays. Both were read as they
+  // stood on every sample: a band 20 dB down stepped the output by all of it.
+  // Settled, a bypassed band is at unity and the bands a solo mutes are gone.
+  {
+    sonore::ProcessSpec mspec{};
+    mspec.sampleRate = sr;
+    mspec.numChannels = 2;
+    double worst = 0.0;
+    bool settled = true;
+    for (int way = 0; way < 2; ++way) {
+      auto mb = std::make_unique<sonore::MultibandDynamics<3>>();
+      mb->prepare(mspec);
+      sonore::MultibandDynamics<3>::BandSettings band;
+      band.thresholdDb = -30.0f;
+      band.ratio = 4.0f;
+      for (int b = 0; b < 3; ++b) mb->setBand(b, band);
+      double natural = 0.0, after = 0.0;
+      float prev = 0.0f;
+      for (int n = 0; n < 96000; ++n) {
+        // On at a crest of the tone, off half a second later.
+        if (n == 48200 || n == 72200) {
+          sonore::MultibandDynamics<3>::BandSettings pressed = band;
+          (way == 0 ? pressed.bypass : pressed.solo) = n == 48200;
+          mb->setBand(way == 0 ? 0 : 2, pressed); // the tone's own band, or the top one alone
+        }
+        float a = 0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * n / sr), c = a;
+        mb->process(a, c);
+        const double step = std::fabs(a - prev);
+        prev = a;
+        if (n >= 40000 && n < 48200) natural = std::max(natural, step);
+        if (n >= 48200) after = std::max(after, step);
+        if (n == 72100) settled = settled && (way == 0 ? mb->gainChangeDb(0) == 0.0f : std::fabs(a) < 1e-4f);
+      }
+      worst = std::max(worst, way == 0 ? after / (0.5 * 2.0 * kTestPi * 60.0 / sr) : after / natural);
+    }
+    std::snprintf(l, sizeof(l), "a multiband band's bypass and solo fade in and out (largest step x%.2f)", worst);
+    check(worst < 1.5 && settled, l);
   }
 
   // The distortion's drive, turned from clean to 40 dB on a low note: the

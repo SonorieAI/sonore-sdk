@@ -490,23 +490,6 @@ public:
     return y;
   }
 
-  /**
-   * The two branch outputs, which is what an oversampler actually wants: for
-   * upsampling they ARE the two output phases, and for downsampling averaging
-   * them is the filtered result. Splitting the work this way is what makes the
-   * polyphase form cheap: neither branch ever computes a sample that is then
-   * thrown away.
-   */
-  inline void processPhases(T x, T* phase0, T* phase1) {
-    T a = delay_;
-    delay_ = x;
-    for (int i = 0; i < branch0_; ++i) a = sections_[i].process(a);
-    T b = x;
-    for (int i = branch0_; i < kSectionsTotal; ++i) b = sections_[i].process(b);
-    *phase0 = a;
-    *phase1 = b;
-  }
-
 private:
   /** Allpass of the form (a + z⁻²)/(1 + a·z⁻²). Four state words, one multiply. */
   struct Allpass2 {
