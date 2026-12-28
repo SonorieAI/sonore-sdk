@@ -697,6 +697,48 @@ void testMenuBar() {
     check(!model.chosen.empty() && model.chosen.back() == std::make_pair(21, 2), "letting go over Zoom chooses it");
   }
 
+  // A menu with more items than there is room for under the bar lies over the
+  // bar, an item under the pointer. A click on the name chose it.
+  {
+    struct Long : MenuBarModel {
+      std::vector<int> chosen;
+      std::vector<std::string> getMenuBarNames() override { return {"Presets"}; }
+      PopupMenu getMenuForIndex(int, const std::string&) override {
+        PopupMenu m;
+        for (int i = 0; i < 40; ++i) m.addItem(100 + i, "Preset " + std::to_string(i));
+        return m;
+      }
+      void menuItemSelected(int id, int) override { chosen.push_back(id); }
+    } presets;
+    Widget small;
+    small.setFont(g_font);
+    small.setBounds({0.0f, 0.0f, 500.0f, 300.0f});
+    MenuBarComponent over(&presets);
+    small.addChild(&over);
+    over.setBounds({0.0f, 0.0f, 500.0f, MenuBarComponent::kDefaultHeight});
+    MouseRouter r(small);
+    PopupMenuOverlay& list = over.menuOverlay();
+    const Point name = centreOf(over, over.itemBounds(0));
+    r.mouseMove(name);
+    r.mouseDown(name);
+    check(list.isOpen() && list.menuBounds().contains(name), "a menu longer than the editor opens over the bar");
+    r.mouseMove({name.x + 1.0f, name.y + 2.0f});
+    check(list.highlighted() == -1, "a hand that is not quite still lights nothing");
+    r.mouseUp({name.x + 1.0f, name.y + 2.0f});
+    check(list.isOpen() && presets.chosen.empty(), "and the click only opens it");
+    click(r, list.itemBounds(3).centre());
+    check(!list.isOpen() && presets.chosen == std::vector<int>({103}), "a click in it then chooses");
+    presets.chosen.clear();
+    r.mouseMove(name);
+    r.mouseDown(name);
+    r.mouseMove(list.itemBounds(5).centre());
+    const Point back = list.itemBounds(0).centre();
+    r.mouseMove(back);
+    check(list.highlighted() == 0, "a press that moved away is a drag, even back where it began");
+    r.mouseUp(back);
+    check(presets.chosen == std::vector<int>({100}), "and chooses where it is let go");
+  }
+
   // The keyboard: F10, walk, open, walk inside, back out.
   router.setFocus(&field);
   model.activations.clear();

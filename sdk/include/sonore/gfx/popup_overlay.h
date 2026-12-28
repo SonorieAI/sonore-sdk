@@ -31,7 +31,9 @@
 // the router captured it before the menu existed -- so the bar forwards the
 // drag and the release here (trackPointer, releasePointer). A release over
 // nothing leaves the menu open, which is what turns the same press into a
-// click-to-open.
+// click-to-open. So does one where the press was made: a menu taller than the
+// room it has lies over what opened it, with an item under the pointer that
+// nobody pointed at. The owner says where that was with beginPress.
 #pragma once
 
 #include <functional>
@@ -251,18 +253,28 @@ public:
    *  used it; a bar opens the neighbouring menu. */
   std::function<bool(int direction)> onSideKey;
 
+  /** The owner opens this from a press at `rootPos`, before show(). Until the
+   *  pointer has moved away from there, the press lights and chooses nothing. */
+  void beginPress(Point rootPos) {
+    pressAt_ = rootPos;
+    pressStill_ = true;
+  }
+
   /** The owner's press, still held, moving: lights whatever is under it. */
   void trackPointer(Point rootPos) {
-    if (!isOpen()) return;
+    if (!isOpen() || isStillPress(rootPos)) return;
     const int over = itemAt(rootPos);
     if (over >= 0 || menuBounds_.contains(rootPos)) setHighlighted(over);
     else if (onMoveOutside) onMoveOutside(rootPos);
   }
 
   /** The owner's press let go. Over an item, that item is chosen; anywhere
-   *  else the menu stays open, which is a click-to-open. */
+   *  else, or where beginPress was told the press began, the menu stays open,
+   *  which is a click-to-open. */
   void releasePointer(Point rootPos) {
-    if (!isOpen()) return;
+    const bool click = isStillPress(rootPos);
+    pressStill_ = false;
+    if (!isOpen() || click) return;
     const int over = itemAt(rootPos);
     if (over >= 0) dismiss(menu_.itemAt(over).id);
   }
@@ -368,6 +380,14 @@ public:
   }
 
 private:
+  /** Whether the press is still where it began, give or take a hand's shake.
+   *  Once it has left it is a drag, wherever it goes. */
+  bool isStillPress(Point rootPos) {
+    const float dx = rootPos.x - pressAt_.x, dy = rootPos.y - pressAt_.y;
+    if (dx * dx + dy * dy > kPressSlop * kPressSlop) pressStill_ = false;
+    return pressStill_;
+  }
+
   bool isChoosable(int index) const {
     const PopupItem& item = menu_.itemAt(index);
     return !item.isSeparator && !item.isHeader && item.enabled;
@@ -454,6 +474,8 @@ private:
     clampScroll();
   }
 
+  static constexpr float kPressSlop = 4.0f;
+
   PopupMenu menu_;
   std::function<void(int)> onChosen_;
   Component* owner_ = nullptr;
@@ -462,6 +484,8 @@ private:
   Rect menuBounds_;
   int highlighted_ = -1;
   float scroll_ = 0.0f;
+  Point pressAt_;
+  bool pressStill_ = false;
 };
 
 } // namespace gfx

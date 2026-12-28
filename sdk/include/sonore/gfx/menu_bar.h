@@ -331,6 +331,7 @@ public:
       closeMenu();
       return;
     }
+    overlay_.beginPress(e.rootPosition);
     showMenu(index, false);
   }
 
@@ -340,10 +341,9 @@ public:
     if (isMenuOpen()) overlay_.trackPointer(e.rootPosition);
   }
 
-  /** Letting go of the opening press over an item chooses it. */
-  void mouseUp(const MouseEvent& e) override {
-    if (isMenuOpen()) overlay_.releasePointer(e.rootPosition);
-  }
+  /** Letting go of the opening press over an item chooses it, once the pointer
+   *  has moved: a click only opens. */
+  void mouseUp(const MouseEvent& e) override { overlay_.releasePointer(e.rootPosition); }
 
   /** Lights the name under the pointer, unless a menu is open or the bar
    *  is being driven from the keyboard. */
