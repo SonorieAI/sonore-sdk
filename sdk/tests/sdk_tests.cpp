@@ -34966,6 +34966,28 @@ static double schroederT60(const std::vector<float>& ir, double sr) {
   return (double) ir.size() / sr;
 }
 
+/** What is left of a tail after `seconds` with a control moved all the while,
+ *  against its first half second, in dB: half a second of noise and a low note
+ *  in, then silence. A loop that gains anywhere comes out above 0. */
+template <typename Process, typename Turn>
+static double tailWhileTurned(Process process, Turn turn, double seconds) {
+  const int in = 24000, n = (int) (48000.0 * seconds);
+  uint32_t seed = 1;
+  double first = 0.0, last = 0.0;
+  for (int i = 0; i < n; ++i) {
+    turn(i);
+    seed = seed * 1664525u + 1013904223u;
+    float l = i < in ? 0.1f * ((float) (seed >> 8) / 8388608.0f - 1.0f) + 0.1f * (float) std::sin(0.00785 * i) : 0.0f;
+    float r = l;
+    process(l, r);
+    const double e = (double) l * l + (double) r * r;
+    if (i >= in && i < 2 * in) first += e;
+    if (i >= n - in) last += e;
+    if (!(e < 1e20)) return 999.0;
+  }
+  return 10.0 * std::log10((last + 1e-30) / (first + 1e-30));
+}
+
 static void testFdnReverb() {
   std::printf("fdn reverb\n");
   const double sr = 48000.0;
@@ -35409,6 +35431,39 @@ static void testFdnReverb() {
     char line[160];
     std::snprintf(line, sizeof(line), "the fdn's drift is as deep in time at 44.1 to 192 kHz (%.4f to %.4f ms)", lo, hi);
     check(hi - lo < 1e-4 && lo > 0.08, line);
+  }
+
+  // The tail dies whatever the size does. Equal-power fades inside the loop
+  // held its gain above one for as long as the size moved: automation of 8 s
+  // ended at 1e14. And with fades that sum to one, a size thrown up and down
+  // in step with the lines still grew by 17 dB a second where the decay took
+  // off two.
+  {
+    const auto tail = [&](float decay, auto sizeAt, int every) {
+      sonore::FdnReverb<8>::Parameters q;
+      q.decay = decay;
+      q.damping = 0.0f;
+      q.modulation = 0.0f;
+      q.mix = 1.0f;
+      q.size = sizeAt(0);
+      g_fdn.prepare(spec);
+      g_fdn.setParameters(q);
+      g_fdn.reset();
+      return tailWhileTurned([&](float& l, float& r) { g_fdn.process(l, r); }, [&](int i) {
+        if (i % every != 0) return;
+        q.size = sizeAt(i);
+        g_fdn.setParameters(q);
+      }, 8.0);
+    };
+    const auto ramp = [](int i) { return (float) i / 384000.0f; };
+    const double block = tail(2.0f, ramp, 512), sample = tail(2.0f, ramp, 1);
+    const double lfo = tail(2.0f, [](int i) { return 0.5f + 0.5f * (float) std::sin(0.00026 * i); }, 1);
+    const double thrown = tail(30.0f, [](int i) { return i % 6469 < 3687 ? 0.029f : 0.998f; }, 1);
+    char line[240];
+    std::snprintf(line, sizeof(line), "an fdn's tail dies while its size moves (over 8 s: ramp %.0f dB, set every sample %.0f, "
+                  "a 2 Hz LFO %.0f, thrown up and down 7 times a second at a 30 s decay %.0f)", block, sample, lfo, thrown);
+    check(block < -60.0 && sample < -60.0 && lfo < -60.0 && thrown < -10.0, line);
+    g_fdn.prepare(spec);
   }
 }
 
@@ -36781,6 +36836,61 @@ static void testStereoDelay() {
     checkNear(g_r2Delay.delaySamples(0), 18000.0, 0.5, "a dotted eighth at 120 BPM is 375 ms = 18000 samples");
     g_r2Delay.syncTo(t, 4, sonore::NoteFlavour::Triplet);
     checkNear(g_r2Delay.delaySamples(1), 16000.0, 0.5, "a quarter triplet is 333 ms, on both channels");
+  }
+
+  // ── The repeats die while the time moves ──
+  //
+  // The fade between two times is inside the loop. With equal-power gains it
+  // had up to 1.41 of the feedback, so under a tempo ramp repeats at 0.85 grew.
+  // A head thrown back and forth in Glide, a whole octave each way, gained too.
+  {
+    const auto tail = [&](Delay::TimeChange mode, float feedback, auto msAt, int every) {
+      Delay::Parameters p = wetOnly;
+      p.feedback = feedback;
+      p.dampingHz = 22000.0f;
+      p.timeMs = msAt(0);
+      configure(p, mode);
+      return tailWhileTurned([&](float& l, float& r) { g_r2Delay.process(l, r); }, [&](int i) {
+        if (i % every != 0) return;
+        p.timeMs = msAt(i);
+        g_r2Delay.setParameters(p);
+      }, 10.0);
+    };
+    const auto ramp = [](int i) { return 500.0f - 250.0f * (float) i / 480000.0f; };
+    const auto thrown = [](int i) { return (i & 1) != 0 ? 300.0f : 100.0f; };
+    const double block = tail(Delay::TimeChange::Crossfade, 0.85f, ramp, 512);
+    const double sample = tail(Delay::TimeChange::Crossfade, 0.85f, ramp, 1);
+    const double fades = tail(Delay::TimeChange::Crossfade, 0.95f, thrown, 1);
+    const double glide = tail(Delay::TimeChange::Glide, 0.98f, thrown, 1);
+    char line[240];
+    std::snprintf(line, sizeof(line), "a delay's repeats die while its time moves (over 10 s: ramp %.0f dB, set every sample %.0f; "
+                  "100 and 300 ms by turns every sample: fading %.0f, gliding %.0f)", block, sample, fades, glide);
+    check(block < -15.0 && sample < -15.0 && fades < -10.0 && glide < -10.0, line);
+  }
+
+  // ── Ping-pong switched while it plays ──
+  {
+    double worst = 0.0;
+    for (int way = 0; way < 2; ++way) {
+      Delay::Parameters p = wetOnly;
+      p.feedback = 0.5f;
+      p.pingPong = way == 1;
+      configure(p, Delay::TimeChange::Crossfade);
+      const int n = 48000;
+      std::vector<float> l((size_t) n), r((size_t) n);
+      for (int i = 0; i < n; ++i) {
+        if (i == 24000) { p.pingPong = !p.pingPong; g_r2Delay.setParameters(p); }
+        float a = 0.5f * (float) std::sin(2.0 * kTestPi * 110.0 * i / sr);
+        float b = -0.5f * (float) std::sin(2.0 * kTestPi * 165.0 * i / sr);
+        g_r2Delay.process(a, b);
+        l[(size_t) i] = a;
+        r[(size_t) i] = b;
+      }
+      for (const std::vector<float>& y : {l, r}) worst = std::max(worst, r2MaxStep(r2Slice(y, 24000, 24000)));
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "ping-pong switched on or off over two notes never clicks (largest step %.4f)", worst);
+    check(worst < 0.03, line);
   }
 }
 
@@ -39187,6 +39297,34 @@ static void testSpringReverb() {
     std::snprintf(line, sizeof(line), "a near-frozen plate, fdn and spring report a tail, not a negative one (%d, %d, %d)",
                   tailPlate.tailSamples(), g_fdn.tailSamples(), g_r2Spring.tailSamples());
     check(tailPlate.tailSamples() > 0 && g_fdn.tailSamples() > 0 && g_r2Spring.tailSamples() > 0, line);
+  }
+  // The tail dies whatever is turned. The allpass sections give back what is
+  // put into them only while they stand still: the transition frequency under
+  // an LFO grew the tail by 30 dB a second, and the size thrown up and down by
+  // as much.
+  {
+    const auto tail = [&](float decay, auto turn) {
+      Spring::Parameters q;
+      q.decay = decay;
+      q.damping = 0.0f;
+      q.mix = 1.0f;
+      turn(q, 0);
+      g_r2Spring.prepare(spec);
+      g_r2Spring.setParameters(q);
+      g_r2Spring.reset();
+      return tailWhileTurned([&](float& l, float& r) { g_r2Spring.process(l, r); }, [&](int i) {
+        if (i % 64 != 0) return;
+        turn(q, i);
+        g_r2Spring.setParameters(q);
+      }, 6.0);
+    };
+    const double hz = tail(5.0f, [](Spring::Parameters& q, int i) { q.transitionHz = 4300.0f + 4000.0f * (float) std::sin(0.0383 * i); });
+    const double tension = tail(10.0f, [](Spring::Parameters& q, int i) { q.tension = 0.5f + 0.5f * (float) std::sin(0.0097 * i); });
+    const double size = tail(30.0f, [](Spring::Parameters& q, int i) { q.size = 0.29f + 0.28f * (float) std::sin(0.00233 * i); });
+    char line[240];
+    std::snprintf(line, sizeof(line), "a spring's tail dies while its controls move (over 6 s: transition %.0f dB, tension %.0f, size %.0f)",
+                  hz, tension, size);
+    check(hz < -20.0 && tension < -10.0 && size < -5.0, line);
   }
 
   // The plate is the same plate at 384 kHz: its predelay and its size are

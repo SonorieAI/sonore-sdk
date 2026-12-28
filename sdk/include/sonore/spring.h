@@ -53,7 +53,9 @@ namespace sonore {
  * at most MaxDelay samples, so a long spring at a high rate shrinks both
  * coils together; transitSamples() says what each got. setParameters() and
  * process() run on the audio thread, and a change lands at once, the decay
- * and the coil lengths unsmoothed. Report tailSamples() to the host.
+ * and the coil lengths unsmoothed. However the controls are moved the tail
+ * does not grow: a coil thrown back and forth many times a second loses
+ * more per trip while that goes on. Report tailSamples() to the host.
  */
 template <int Stages = 64, int MaxDelay = 8192>
 class SpringReverb {
@@ -86,6 +88,7 @@ public:
       wireDamp_[c].setSampleRate(sr_);
       resonance_[c].setSampleRate(sr_);
     }
+    unrest_.setSampleRate(sr_, 0.25f);
     for (DryWetMixer& m : mixer_) m.setSampleRate(sr_);
     setParameters(params_);
     reset();
@@ -94,6 +97,7 @@ public:
    *  allpass section, and lands the mix on its setting. */
   void reset() {
     for (DryWetMixer& m : mixer_) m.snap();
+    unrest_.reset();
     for (int c = 0; c < 2; ++c) {
       line_[c].reset();
       wire_[c].reset();
@@ -128,7 +132,9 @@ public:
     // that is a lowpass, applied on every trip. At 44.1 kHz and the default size
     // the right coil fell half way between and its top died in about half the
     // left one's time, and a hair of the size knob moved it.
+    const float was = transit_[0];
     transit_[0] = std::round(clampf(left, 8.0f, room));
+    unrest_.move((transit_[0] - was) / (0.05f * sr_), true);
     transit_[1] = std::round(clampf(right, 8.0f, room));
     wireTransit_[0] = std::round(clampf(transit_[0] * 0.23f, 4.0f, room));
     wireTransit_[1] = std::round(clampf(transit_[1] * 0.19f, 4.0f, room));
@@ -152,9 +158,26 @@ public:
       // in terms of what it now is. As it was, that was full scale ten times
       // over, going round the loop.
       filterdetail::BiquadCarry carry;
-      if (carry.plan({apA2_, apA1_, 1.0, apA1_, apA2_}, {a2, a1, 1.0, a1, a2}))
+      if (carry.plan({apA2_, apA1_, 1.0, apA1_, apA2_}, {a2, a1, 1.0, a1, a2})) {
+        // And never more ENERGY than it had. A section gives back what is put
+        // into it, neither more nor less, only while it stands still: turned,
+        // what it holds can come out louder than it went in, and with the
+        // sections in a loop a transition frequency under an LFO ran away, by
+        // 30 dB a second at any decay.
+        const Held held(apA1_, apA2_), holds(a1, a2);
         for (int c = 0; c < 2; ++c)
-          for (int s = 0; s < Stages; ++s) carry.apply(ap1_[c][s], ap2_[c][s]);
+          for (int s = 0; s < Stages; ++s) {
+            float &z1 = ap1_[c][s], &z2 = ap2_[c][s];
+            const double before = held.energy(z1, z2);
+            carry.apply(z1, z2);
+            const double after = holds.energy(z1, z2);
+            if (after > before) {
+              const float keep = (float) std::sqrt(before / after);
+              z1 *= keep;
+              z2 *= keep;
+            }
+          }
+      }
       apA1_ = a1;
       apA2_ = a2;
     }
@@ -224,6 +247,7 @@ public:
   inline void process(float& left, float& right) {
     const float dryL = left, dryR = right;
     const float in = (dryL + dryR) * 0.5f;
+    const float kept = unrest_.any() ? unrest_.next() : 1.0f;
     float wet[2];
     for (int c = 0; c < 2; ++c) {
       // The dispersive loop: read the coil's far end, lose some top, run
@@ -231,7 +255,7 @@ public:
       float v = line_[c].read(transit_[c]);
       v = damp_[c].lp(v);
       v = disperse(c, v);
-      line_[c].write(flushDenormal(in + v * feedback_[c]));
+      line_[c].write(flushDenormal(in + v * feedback_[c] * kept));
       // The wire path: short, bright, barely dispersed.
       const float w = wireDamp_[c].lp(wire_[c].read(wireTransit_[c]));
       wire_[c].write(flushDenormal(in * 0.5f + w * feedback_[c] * 0.6f));
@@ -258,7 +282,20 @@ public:
   }
 
 private:
+  /** What an allpass section of these coefficients will still give out, of all
+   *  that is in its two state values: the sum of the squares of its output
+   *  from here with nothing more coming in. */
+  struct Held {
+    Held(double a1, double a2)
+        : sum(0.5 / ((1.0 - a2) * (1.0 + a2 + a1))), difference(0.5 / ((1.0 - a2) * (1.0 + a2 - a1))) {}
+    double energy(double z1, double z2) const {
+      return sum * (z1 + z2) * (z1 + z2) + difference * (z1 - z2) * (z1 - z2);
+    }
+    double sum, difference;
+  };
+
   DelayLine<MaxDelay> line_[2], wire_[2];
+  dspdetail::LoopUnrest unrest_; // a size thrown back and forth
   OnePole damp_[2], wireDamp_[2];
   Biquad resonance_[2];
   float ap1_[2][Stages]{}, ap2_[2][Stages]{};

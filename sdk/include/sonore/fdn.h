@@ -76,7 +76,8 @@ public:
   /** The network's settings, set together with setParameters(); the same
    *  values again cost nothing, so a plugin can pass them every block. Size
    *  0..1 moves the mean line length from 20 to 100 ms (changed while audio
-   *  runs, it fades from the old lengths to the new over 50 ms); decay is
+   *  runs, it fades from the old lengths to the new over 50 ms; thrown back
+   *  and forth many times a second, the tail dies sooner while it is); decay is
    *  the T60 in seconds, at least 0.05; damping 0..1 closes the loop's
    *  lowpass from 20 kHz down to 1.5 kHz; pre-delay is 0..200 ms, see
    *  maxPreDelayMs(); modulation, width and mix are 0..1. */
@@ -106,6 +107,7 @@ public:
       lfoPhase_[i] = (float) i / (float) Lines;
     }
     widthGlide_.setSampleRate(sr_, 20.0f);
+    unrest_.setSampleRate(sr_, 0.5f);
     for (DryWetMixer& m : mixer_) m.setSampleRate(sr_);
     applied_ = false; // a new rate: everything below is worked out again
     setParameters(params_);
@@ -125,6 +127,7 @@ public:
       for (int i = 0; i < Lines; ++i) length_[i] = pending_[i];
     hasPending_ = false;
     fade_ = 1.0f;
+    unrest_.reset();
     widthGlide_.snap();
     for (int i = 0; i < Lines; ++i) gainGlide_[i].snap();
     for (int i = 0; i < Lines; ++i) {
@@ -270,8 +273,13 @@ public:
     if (fading) {
       fade_ += fadeStep_;
       if (fade_ > 1.0f) fade_ = 1.0f;
-      gOld = std::cos(0.5f * kPi * fade_);
-      gNew = std::sin(0.5f * kPi * fade_);
+      // Gains that sum to one, eased at both ends. The blend goes round the
+      // loop again, and two heads a few samples apart read the same thing:
+      // the equal-power pair added that up to 1.41 times, so a size that kept
+      // moving held the loop's gain above one and the tail grew, to 1e14 in
+      // eight seconds of automation, where it should have died.
+      gNew = fade_ * fade_ * (3.0f - 2.0f * fade_);
+      gOld = 1.0f - gNew;
     }
     float y[Lines];
     for (int i = 0; i < Lines; ++i) {
@@ -293,6 +301,10 @@ public:
     float m[Lines];
     for (int i = 0; i < Lines; ++i) m[i] = y[i];
     hadamard(m);
+    if (unrest_.any()) {
+      const float kept = unrest_.next();
+      for (int i = 0; i < Lines; ++i) m[i] *= kept;
+    }
 
     // Feed back, injecting the input with alternating sign so the lines do
     // not all start in phase. Damped and scaled by the line's decay gain on
@@ -381,6 +393,8 @@ private:
       length_[i] = to[i];
     }
     fade_ = 0.0f;
+    // Counted in fades: a line that comes further than one is all news.
+    unrest_.move((length_[Lines - 1] - fadeFrom_[Lines - 1]) * fadeStep_, true);
   }
 
   static bool isPrime(int n) {
@@ -418,6 +432,7 @@ private:
   float length_[Lines]{}, gain_[Lines]{};
   float lfoPhase_[Lines]{}, lfoInc_[Lines]{};
   float fadeFrom_[Lines]{}, fade_ = 1.0f, fadeStep_ = 1.0f / 2400.0f;
+  dspdetail::LoopUnrest unrest_; // a size thrown back and forth
   float pending_[Lines]{}; // a size's lengths queued behind a running fade
   bool hasPending_ = false;
   bool running_ = false;
