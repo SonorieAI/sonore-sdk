@@ -124,10 +124,14 @@ public:
       left *= room / right;
       right = room;
     }
-    transit_[0] = clampf(left, 8.0f, room);
-    transit_[1] = clampf(right, 8.0f, room);
-    wireTransit_[0] = clampf(transit_[0] * 0.23f, 4.0f, (float) (MaxDelay - 8));
-    wireTransit_[1] = clampf(transit_[1] * 0.19f, 4.0f, (float) (MaxDelay - 8));
+    // To WHOLE samples: the coils are read linearly, and between two samples
+    // that is a lowpass, applied on every trip. At 44.1 kHz and the default size
+    // the right coil fell half way between and its top died in about half the
+    // left one's time, and a hair of the size knob moved it.
+    transit_[0] = std::round(clampf(left, 8.0f, room));
+    transit_[1] = std::round(clampf(right, 8.0f, room));
+    wireTransit_[0] = std::round(clampf(transit_[0] * 0.23f, 4.0f, room));
+    wireTransit_[1] = std::round(clampf(transit_[1] * 0.19f, 4.0f, room));
     // The dispersive sections: poles at the transition frequency, radius
     // from the tension. Allpass, so the loop gain is the feedback alone.
     //
@@ -172,7 +176,7 @@ public:
     for (DryWetMixer& m : mixer_) m.setMix(clampf(p.mix, 0.0f, 1.0f));
   }
 
-  /** One coil's transit time in samples (0 = left, 1 = right). */
+  /** One coil's transit time in samples, a whole number (0 = left, 1 = right). */
   float transitSamples(int coil) const { return transit_[coil == 1 ? 1 : 0]; }
 
   /** How long the tank rings, in samples, for the host's tail report, capped

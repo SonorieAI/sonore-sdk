@@ -1856,7 +1856,9 @@ public:
   void reset() { line_.reset(); }
   /** Delay in samples, which the line holds to 1 .. MaxSamples - 2, and
    *  gain `g`, held to -0.95 .. 0.95: the nearer to +-1, the longer its
-   *  echoes ring. 100 samples and 0.5 until set. */
+   *  echoes ring. Pass a WHOLE number of samples: the read is linear, a
+   *  lowpass at a fraction, and here it is applied on every trip round the
+   *  loop. 100 samples and 0.5 until set. */
   void set(T delaySamples, T g) { d_ = delaySamples; g_ = clampT<T>(g, -T(0.95), T(0.95)); }
   /** One sample through the allpass; returns it. Flat in magnitude once
    *  settled, smeared in time. */
@@ -1881,7 +1883,8 @@ public:
   /** The loop's length in samples (the line holds it to 1 .. MaxSamples - 2),
    *  `feedback` held to 0 .. 0.98 (higher rings longer), and the corner of
    *  the lowpass in the loop, `dampingHz` at sample rate `sr`: the lower it
-   *  is, the faster the highs die. One tan() per call. */
+   *  is, the faster the highs die. Pass a WHOLE number of samples, for the
+   *  reason Allpass gives. One tan() per call. */
   void set(T delaySamples, T feedback, T dampingHz, T sr) {
     d_ = delaySamples;
     fb_ = clampT<T>(feedback, T(0.0), T(0.98));

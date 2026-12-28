@@ -37588,6 +37588,55 @@ static void testSpringReverb() {
     check(std::fabs(corr) < 0.9, "two coils of different length decorrelate the pair");
   }
 
+  // ── The coils are whole numbers of samples ──
+  //
+  // A linear read between two samples is a lowpass, and in the loop it is
+  // applied on every trip: at 44.1 kHz and the default size the right coil fell
+  // half way between and its 10 kHz died in 0.69 s against the left's 1.22.
+  {
+    bool whole = true;
+    double worst = 0.0;
+    for (float size : {0.5f, 0.50026f}) {
+      sonore::ProcessSpec cd = spec;
+      cd.sampleRate = 44100.0;
+      Spring::Parameters q = p;
+      q.decay = 3.0f;
+      q.size = size;
+      g_r2Spring.prepare(cd);
+      g_r2Spring.setParameters(q);
+      g_r2Spring.reset();
+      whole = whole && g_r2Spring.transitSamples(0) == std::floor(g_r2Spring.transitSamples(0)) &&
+              g_r2Spring.transitSamples(1) == std::floor(g_r2Spring.transitSamples(1));
+      // How far 10 kHz falls from 0.1 to 0.5 s after a click, per coil.
+      std::vector<float> y[2];
+      sonore::Biquad band[2][3]; // three deep: the lows ring four times as long
+      for (auto& chain : band)
+        for (sonore::Biquad& b : chain) {
+          b.setSampleRate(44100.0f);
+          b.bandpass(10000.0f, 6.0f);
+        }
+      for (int i = 0; i < 30870; ++i) {
+        float a = i == 0 ? 1.0f : 0.0f, b = a;
+        g_r2Spring.process(a, b);
+        for (sonore::Biquad& f : band[0]) a = f.process(a);
+        for (sonore::Biquad& f : band[1]) b = f.process(b);
+        y[0].push_back(a);
+        y[1].push_back(b);
+      }
+      double fall[2];
+      for (int c = 0; c < 2; ++c)
+        fall[c] = 20.0 * std::log10(rms(r2Slice(y[c], 4410, 8820)) / rms(r2Slice(y[c], 22050, 8820)));
+      worst = std::max(worst, std::fabs(fall[0] - fall[1]));
+    }
+    g_r2Spring.prepare(spec);
+    g_r2Spring.setParameters(p);
+    g_r2Spring.reset();
+    char line[200];
+    std::snprintf(line, sizeof(line), "at 44.1 kHz both coils are a whole number of samples long and their tops die together "
+                  "(10 kHz %.1f dB apart after 0.4 s)", worst);
+    check(whole && worst < 5.0, line);
+  }
+
   // ── Dry ──
   {
     Spring::Parameters dry = p;
