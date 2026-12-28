@@ -1531,9 +1531,9 @@ inline void snapshotParams(Instance* inst) {
  *  set when a copy is torn -- except on the very first block, which had no
  *  set to keep and took the torn copy as it was. Under load that was one
  *  block in about 800,000 in the state-race test: the first one after
- *  activation, with a state loading beside it. Every prepare takes one, on
- *  the main thread, where a state load cannot be half-way through; this is
- *  for the standalone, whose window opens before its audio does. */
+ *  activation, with a state loading beside it. prepareDsp() takes one, and the
+ *  first is on the main thread, where a state load cannot be half-way through;
+ *  this is for the phone apps, whose page opens before their audio does. */
 inline void primeParamsBlock(Instance* inst) {
   if (inst->paramsSnapped) return;
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->paramsBlock[i] = settingOf(*inst, i);
@@ -2923,7 +2923,10 @@ inline int factoryPresetSavedAt(int32_t index, const std::string& name) {
   const bool listed = kDesc.presets && index >= 0 && index < kDesc.numPresets;
   const std::string saved = cleanPresetName(name);
   if (saved.empty()) return listed ? (int) index : -1;
-  const auto isAt = [&](int i) { return cleanPresetName(kDesc.presets[i].name) == saved; };
+  const auto isAt = [&](int i) {
+    const char* listedAs = kDesc.presets[i].name; // may be null
+    return listedAs && cleanPresetName(listedAs) == saved;
+  };
   if (listed && isAt((int) index)) return (int) index;
   for (int i = 0; kDesc.presets && i < kDesc.numPresets; ++i)
     if (isAt(i)) return i;
