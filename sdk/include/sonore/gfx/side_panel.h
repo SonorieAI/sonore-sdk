@@ -63,11 +63,13 @@ public:
     if (was && localBounds().contains(e.position) && onClick) onClick();
   }
   bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled()) return false;
     if (!key.is(KeyPress::Return) && key.character != ' ') return false;
     if (onClick) onClick();
     return true;
   }
-  AccessibleInfo accessibleInfo() const override { return baseInfo(AccessibleRole::Button); }
+  AccessibleInfo accessibleInfo() const override { return buttonInfo(); }
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
 private:
   bool pressed_ = false;

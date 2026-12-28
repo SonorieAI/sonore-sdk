@@ -1052,6 +1052,77 @@ void testSidePanel() {
         "closed after that control was deleted, the keys go to nobody");
 }
 
+/** A screen reader presses what a click presses, and hears an on or off. */
+void testReaderPresses() {
+  std::printf("Buttons, for a reader\n");
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 600.0f, 300.0f});
+  int clicks = 0;
+  const auto count = [&]() { ++clicks; };
+  const auto pressable = [&](Widget& w, const char* what) {
+    clicks = 0;
+    const AccessibleInfo info = w.accessibleInfo();
+    const bool pressed = info.offers(AccessibleAction::Press) && w.performAccessibleAction(AccessibleAction::Press);
+    const int once = clicks;
+    w.setEnabled(false);
+    const bool refused = !w.accessibleInfo().offers(AccessibleAction::Press) &&
+                         !w.performAccessibleAction(AccessibleAction::Press) && clicks == once;
+    w.setEnabled(true);
+    check(pressed && once == 1 && refused, (std::string(what) + ": Press is a click, unless disabled").c_str());
+  };
+  IconButton icon;
+  icon.onClick = count;
+  pressable(icon, "an icon button");
+  icon.setToggleable(true);
+  check(icon.accessibleInfo().toggle == AccessibleToggle::Off &&
+            icon.performAccessibleAction(AccessibleAction::Press) && icon.isToggled() &&
+            icon.accessibleInfo().toggle == AccessibleToggle::On && icon.accessibleInfo().value == "on",
+        "and a toggleable one is a toggle, off and then on");
+  int menus = 0;
+  icon.onContextMenu = [&](const MouseEvent&) { ++menus; };
+  check(icon.performAccessibleAction(AccessibleAction::ShowMenu) && menus == 1, "its menu can still be asked for");
+  HyperlinkButton link;
+  link.onFollow = [&](const std::string&) { ++clicks; };
+  pressable(link, "a link");
+  ToolbarButton tool(1, "Open");
+  tool.onClick = count;
+  pressable(tool, "a toolbar button");
+  tool.setToggleable(true);
+  check(tool.accessibleInfo().toggle == AccessibleToggle::Off, "which says so when it is a toggle");
+  tool.setEditingMode(ToolbarItemComponent::EditingMode::editableOnToolbar);
+  check(!tool.accessibleInfo().offers(AccessibleAction::Press) && !tool.performAccessibleAction(AccessibleAction::Press),
+        "and is not pressed while its toolbar is being arranged");
+  sonore::gfx::detail::ToolbarOverflowButton more;
+  more.onOpen = [&](bool) { ++clicks; };
+  pressable(more, "a toolbar's overflow button");
+  sonore::gfx::detail::CloseButton close;
+  close.onClick = count;
+  pressable(close, "a close button");
+  sonore::gfx::detail::RecentFilesButton recent;
+  recent.onOpen = [&](bool) { ++clicks; };
+  pressable(recent, "a recent files button");
+
+  // What tells a link from the words around it.
+  if (g_font.typeface()) {
+    link.setText("Read the manual");
+    link.setBounds({0.0f, 0.0f, 200.0f, 30.0f});
+    root.addChild(&link);
+    const auto count2 = [&](Colour c) {
+      const Bitmap bmp = render(root);
+      int n = 0;
+      for (int y = 0; y < 30; ++y)
+        for (int x = 0; x < 200; ++x) n += sameColour(pixel(bmp, {(float) x, (float) y}), c, 12) ? 1 : 0;
+      return n;
+    };
+    const LookAndFeel& lf = link.lookAndFeel();
+    check(count2(lf.accent()) > 10 && count2(lf.text()) == 0, "a link is drawn in the accent colour before it is pointed at");
+    link.setEnabled(false);
+    check(count2(lf.accent()) == 0, "and dimmed when disabled");
+    root.removeChild(&link);
+  }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // MultiDocumentPanel
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2305,6 +2376,7 @@ int main() {
   testToolbar();
   testMenuBar();
   testSidePanel();
+  testReaderPresses();
   testMultiDocument();
   testKeyMappingEditor();
   testFileComponents();

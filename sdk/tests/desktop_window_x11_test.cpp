@@ -737,6 +737,9 @@ static void drawnBar() {
   desk.mouse(w, ButtonPress, at, Point(to.x + at.x, to.y + at.y));
   desk.mouse(w, ButtonRelease, at, Point(to.x + at.x, to.y + at.y));
   check(pumpUntil([&] { return w.closes == 1; }), "its close button");
+  check(close && close->accessibleInfo().offers(AccessibleAction::Press) &&
+            close->performAccessibleAction(AccessibleAction::Press) && pumpUntil([&] { return w.closes == 2; }),
+        "and a screen reader's press of it");
 }
 
 int main() {

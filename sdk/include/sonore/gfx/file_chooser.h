@@ -830,11 +830,13 @@ public:
     repaint();
   }
   bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled()) return false;
     if (!key.is(KeyPress::Return) && !key.is(KeyPress::Down) && key.character != ' ') return false;
     if (onOpen) onOpen(true);
     return true;
   }
-  AccessibleInfo accessibleInfo() const override { return baseInfo(AccessibleRole::Button); }
+  AccessibleInfo accessibleInfo() const override { return buttonInfo(); }
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
 private:
   bool pressed_ = false;
@@ -1020,11 +1022,6 @@ public:
   }
 
 private:
-  static std::string asciiLowered(std::string s) {
-    for (char& c : s) c = asciiLowerChar(c);
-    return s;
-  }
-
   void addUnique(std::string file, bool atFront) {
     for (size_t i = 0; i < recent_files_.size(); ++i)
       if (recent_files_[i] == file) {

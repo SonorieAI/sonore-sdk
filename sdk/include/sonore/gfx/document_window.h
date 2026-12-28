@@ -518,9 +518,13 @@ public:
     }
   }
 
-  AccessibleInfo accessibleInfo() const override {
-    AccessibleInfo info = baseInfo(AccessibleRole::Button);
-    return info;
+  AccessibleInfo accessibleInfo() const override { return buttonInfo(); }
+  /** Not by the key a button is pressed with: these take no keyboard. */
+  bool performAccessibleAction(AccessibleAction action) override {
+    if (action != AccessibleAction::Press) return Widget::performAccessibleAction(action);
+    if (!isEnabled()) return false;
+    if (onClick) onClick();
+    return true;
   }
 
   void mouseDown(const MouseEvent&) override {

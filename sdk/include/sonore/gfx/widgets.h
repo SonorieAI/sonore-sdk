@@ -197,6 +197,29 @@ protected:
     return info;
   }
 
+  /** baseInfo for a widget that is pressed like a button: with Press on offer,
+   *  and for a `toggleable` one its state. performAccessibleAction then goes to
+   *  pressForReader. */
+  AccessibleInfo buttonInfo(bool toggleable = false, bool toggled = false) const {
+    AccessibleInfo info = baseInfo(toggleable ? AccessibleRole::ToggleButton : AccessibleRole::Button);
+    if (toggleable) {
+      info.value = toggled ? "on" : "off";
+      info.toggle = toggled ? AccessibleToggle::On : AccessibleToggle::Off;
+    }
+    if (isEnabled()) info.actions |= accessibleActionBit(AccessibleAction::Press);
+    return info;
+  }
+
+  /** A reader's Press is Return, through keyPressed: the same path as a click,
+   *  once. Any other action is Widget's. */
+  bool pressForReader(AccessibleAction action) {
+    if (action != AccessibleAction::Press) return Widget::performAccessibleAction(action);
+    if (!isEnabled()) return false;
+    KeyPress key;
+    key.keyCode = KeyPress::Return;
+    return keyPressed(key);
+  }
+
   /** Draw the focus ring if this widget has the keyboard, and its mark if it
    *  has one. Called at the END of a control's paint, so they land on top of
    *  whatever the control drew. */
@@ -726,12 +749,7 @@ public:
 
   /** Press is Return, through keyPressed: the same path as a click, so a
    *  toggle toggles and onClick fires exactly once. */
-  bool performAccessibleAction(AccessibleAction action) override {
-    if (action != AccessibleAction::Press) return Widget::performAccessibleAction(action);
-    KeyPress key;
-    key.keyCode = KeyPress::Return;
-    return keyPressed(key);
-  }
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
   void paint(Graphics& g) override {
     lookAndFeel().drawButton(g, localBounds(), label_, font(), stateFor(pressed_, toggled_));
