@@ -510,7 +510,7 @@ public:
   /** Sets an own property, replacing its value if it exists (and keeping
    *  its place in the order); a new one is enumerable and goes last. An
    *  object a script has frozen is frozen to scripts: this still changes it,
-   *  as the other calls here do. */
+   *  as the other calls here do, and what it adds a script cannot change. */
   void setProperty(const std::string& name, const JsVar& value);
   /** True if there was such a property. */
   bool removeProperty(const std::string& name);
@@ -3646,6 +3646,7 @@ public:
     // that makes a million of them in one call (Object.keys of a big array)
     // must not be able to finish first and be measured after.
     ensureRoom(text.size() + sizeof(StringRep) + 48);
+    worked(text.size()); // a loop making strings of megabytes ran seconds past its limit
     return Access::fromRep(makeRep(std::move(text), meter_));
   }
   JsVar strUnits(const char16_t* units, size_t n) { return str(fromUtf16(units, n)); }
@@ -3853,6 +3854,7 @@ public:
     if (ra->text.empty()) return b;
     if (rb->text.empty()) return a;
     checkLength(ra->text.size() + rb->text.size());
+    worked(ra->text.size() + rb->text.size());
     auto rep = std::make_shared<StringRep>();
     rep->text = concatText(ra->text, rb->text);
     rep->ascii = ra->ascii && rb->ascii;
@@ -4005,10 +4007,10 @@ public:
   }
 
   void setLength(ArrayObject* a, const JsVar& v) {
+    if (a->frozen_) return; // before the value is looked at, as in setElement()
     const double d = toNumber(v);
     const uint32_t u = toUint32(d);
     if ((double) u != d) throwRange("Invalid array length");
-    if (a->frozen_) return;
     if (u > a->elements.size()) {
       growArray(a, u);
     } else {
@@ -4998,6 +5000,7 @@ public:
     }
     if (const DynamicObject::Property* p = o->find(key))
       if (p->flags & DynamicObject::kReadOnly) return JsVar(false);
+    worked(o->props_.size() * sizeof(DynamicObject::Property)); // all of them are looked over
     o->removeProperty(key);
     return JsVar(true);
   }
@@ -5320,7 +5323,8 @@ public:
    *  function or a var: those live on the global object, behind the lexical
    *  names, so the old binding goes -- it hid the new function from the script
    *  and from callFunction(), and the run said it had succeeded. eval() is
-   *  part of the program it is in, and has the language's error. */
+   *  part of the program it is in, and has the language's error; its own let
+   *  and const are gone when it returns, so the next eval() may reuse them. */
   JsVar runProgram(const std::shared_ptr<const Program>& prog, bool isEval) {
     const std::shared_ptr<const Program>* savedProgram = program_;
     const int savedCompletionDepth = completionDepth_;
@@ -5346,6 +5350,7 @@ public:
       assignOwn(global_.get(), name, earlier->value); // a `var x;` keeps what x was
     }
     globalScope_->remove(prog->varNames);
+    const ScopePtr scope = isEval && (root->flags & kHasLexical) ? newScope(globalScope_) : globalScope_;
     for (const std::string& name : prog->varNames)
       if (!global_->find(name)) global_->put(name, JsVar(), DynamicObject::kEnumerable);
     for (const std::string& name : prog->blockFunctions)
@@ -5354,15 +5359,16 @@ public:
     for (const auto& k : root->kids)
       if (k->kind == N::VarDecl && k->decl != Decl::Var)
         for (const auto& d : k->kids)
-          bind(*globalScope_, d->str, JsVar(),
+          bind(*scope, d->str, JsVar(),
                (uint8_t) (Binding::kUninitialised |
                           (k->decl == Decl::Const ? Binding::kConst : 0)));
     globalScope_->recharge();
+    if (scope != globalScope_) scope->recharge();
     for (const auto& k : root->kids)
-      if (k->kind == N::FuncDecl) assignOwn(global_.get(), k->fn->name, makeClosure(k.get(), globalScope_));
+      if (k->kind == N::FuncDecl) assignOwn(global_.get(), k->fn->name, makeClosure(k.get(), scope));
     completion_ = JsVar();
     completionDepth_ = depth_;
-    execList(root->kids, 0, globalScope_);
+    execList(root->kids, 0, scope);
     return completion_;
   }
 
@@ -6164,7 +6170,8 @@ struct Units {
     return wide;
   }
   /** Whether `other` is what stands at `from`. */
-  bool has(const Units& other, size_t from) const {
+  bool has(Interp& I, const Units& other, size_t from) const {
+    I.worked(other.rep->text.size());
     if (ascii && other.ascii) return rep->text.compare(from, other.size(), other.rep->text) == 0;
     if (ascii) return false;
     return unitsBetween(*rep, from, from + other.size()) == other.units();
@@ -6521,6 +6528,9 @@ inline void Interp::installObjectBuiltins(Interp& I) {
     for (int i = 1; i < a.n; ++i) {
       if (a[i].isVoid()) continue;
       for (const std::string& k : I.ownKeys(a[i])) {
+        // Assigning what is there already makes nothing, and a spread can
+        // name one large object a million times.
+        I.worked(sizeof(DynamicObject::Property));
         const JsVar value = I.getProp(a[i], k);
         const DynamicObject* o = Access::obj(a[0]);
         if (o && o->frozen_) I.throwType("Cannot assign to property '" + k + "' of a frozen object");
@@ -7203,14 +7213,14 @@ inline void Interp::installStringBuiltins(Interp& I) {
     const Units u(thisString(I, self, "startsWith", keep));
     const Units n(Access::str(needle));
     const size_t from = clampIndex(argInteger(I, a[1]), u.size());
-    return JsVar(from + n.size() <= u.size() && u.has(n, from));
+    return JsVar(from + n.size() <= u.size() && u.has(I, n, from));
   });
   I.method(sp, "endsWith", 1, [](Interp& I, const JsVar& self, const Args& a) {
     JsVar keep, needle = I.toStr(a[0]);
     const Units u(thisString(I, self, "endsWith", keep));
     const Units n(Access::str(needle));
     const size_t end = a[1].isUndefined() ? u.size() : clampIndex(argInteger(I, a[1]), u.size());
-    return JsVar(n.size() <= end && u.has(n, end - n.size()));
+    return JsVar(n.size() <= end && u.has(I, n, end - n.size()));
   });
   I.method(sp, "slice", 2, [](Interp& I, const JsVar& self, const Args& a) {
     JsVar keep;
@@ -7840,7 +7850,7 @@ inline void DynamicObject::setProperty(const std::string& name, const JsVar& val
     p->value = value;
     return;
   }
-  put(name, value, kEnumerable);
+  put(name, value, (uint8_t) (kEnumerable | (frozen_ ? kReadOnly : 0)));
 }
 
 inline bool DynamicObject::removeProperty(const std::string& name) {
@@ -7864,7 +7874,7 @@ inline void DynamicObject::setMethod(const std::string& name, JsVar::NativeFunct
   f->type = detail::js::FunctionObject::Type::Native;
   f->native = std::move(function);
   f->name = name;
-  put(name, JsVar(std::shared_ptr<DynamicObject>(std::move(f))), 0);
+  put(name, JsVar(std::shared_ptr<DynamicObject>(std::move(f))), (uint8_t) (frozen_ ? kReadOnly : 0));
 }
 
 inline JsVar DynamicObject::invokeMethod(const JsVar& thisObject, const std::string& name,

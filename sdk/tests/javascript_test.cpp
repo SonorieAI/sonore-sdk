@@ -333,7 +333,7 @@ asi2)~", R"~(2)~"},
     {R"~(var ot = []; for (var oe of ['delete on.x', 'delete on?.x.y', '({a: null}).a?.b', 'delete ({a: null})?.a.b']) { try { ot.push(eval('var on = null; ' + oe)); } catch (e) { ot.push(e.name); } } ot)~", R"~(["TypeError",true,null,"TypeError"])~"},
     // A frozen object takes no new property, and an array is frozen too.
     {R"~(var fo = Object.freeze({a: 1, n: {k: 1}}); fo.b = 2; fo['c'] = 3; fo.a = 4; fo.n.k = 5; [fo, delete fo.a, delete fo.zz])~", R"~([{"a":1,"n":{"k":5}},false,true])~"},
-    {R"~(var fa = Object.freeze([1, 2, 3]); fa[0] = 9; fa[7] = 9; fa.length = 0; fa.x = 1; [fa, delete fa[0], delete fa[9], fa.x === undefined, fa.length])~", R"~([[1,2,3],false,true,true,3])~"},
+    {R"~(var fa = Object.freeze([1, 2, 3]); fa[0] = 9; fa[7] = 9; fa.length = 0; fa.length = -1; fa.x = 1; [fa, delete fa[0], delete fa[9], fa.x === undefined, fa.length])~", R"~([[1,2,3],false,true,true,3])~"},
     {R"~(var fr = Object.freeze([2, 1, 3]), ft = []; for (var fm of [a => a.push(4), a => a.pop(), a => a.shift(), a => a.unshift(0), a => a.splice(0, 1), a => a.sort(), a => a.reverse(), a => a.fill(0), a => Object.assign(a, [7]), a => a.fill(0, 2, 2)]) { try { fm(fr); ft.push(0); } catch (e) { ft.push(e.name); } } [fr, ft.filter(n => n === 'TypeError').length, ft[9]])~", R"~([[2,1,3],9,0])~"},
     {R"~(function FF() {} Object.freeze(FF); FF.x = 1; FF.prototype = {y: 1}; [typeof FF.x, FF.prototype.y === undefined, new FF() instanceof FF])~", R"~(["undefined",true,true])~"},
     {R"~(var fs = Object.freeze({a: 1}), fe2 = []; for (var src of [{b: 1}, {a: 1}, {}]) { try { Object.assign(fs, src); fe2.push('ok'); } catch (e) { fe2.push(e.name); } } [fs, fe2, Object.assign({}, fs, {a: 2}), Object.freeze([1]).concat(2)])~", R"~([{"a":1},["TypeError","TypeError","ok"],{"a":2},[1,2]])~"},
@@ -587,6 +587,9 @@ static void natives() {
               "SyntaxError: Identifier 'level2' has already been declared; "
               "SyntaxError: Identifier 'level2' has already been declared; ok; 1",
           "eval declaring a let's name again is a SyntaxError, as in node");
+    check(engine.evaluate("let own = 0; eval('let once = 1; const own = 5; function peek() { return once + own; } once');"
+                          " eval('var once = 2; once') * 100 + peek() * 10 + own").toInt() == 260,
+          "eval's own let and const end with it, so another eval may use the name");
     // Many at once: each name taken out alone would move all the others.
     std::string lets, vars;
     for (int i = 0; i < 60000; ++i) {
@@ -609,8 +612,9 @@ static void natives() {
     set.getDynamicObject()->setProperty("a", 2);
     set.getDynamicObject()->setProperty("b", 3);
     scale.getArray()->push_back(5);
-    engine.execute("set.a = 9; set.c = 9; scale[0] = 9;");
-    check(engine.evaluate("[set, scale]").toJsonString() == R"([{"a":2,"b":3},[0,2,4,5]])",
+    set.getDynamicObject()->setMethod("m", [](const JsVar::NativeFunctionArgs&) { return JsVar(1); });
+    engine.execute("set.a = 9; set.b = 9; set.c = 9; set.m = 9; delete set.b; delete set.m; scale[0] = 9;");
+    check(engine.evaluate("[set, scale, set.m()]").toJsonString() == R"([{"a":2,"b":3},[0,2,4,5],1])",
           "C++ changes a frozen object and a frozen array, a script does not");
     engine.getRootObject()->setProperty("copy", scale.clone());
     check(engine.execute("copy.push(1)").getErrorMessage() ==
@@ -942,10 +946,14 @@ static void limits() {
           "var u = '\\u00e9' + p + 'b', v = '\\u00e9' + p + 'c', mixed = [];"
           "for (var i = 0; i < 100000; i++) mixed.push(i % 2 ? u : v);"
           "var o = {}; for (var i = 0; i < 100000; i++) o['k' + i] = undefined; var os = new Array(100000).fill(o);"
-          "var list = []; for (var i = 0; i < 300000; i++) list.push(i);";
+          "var list = []; for (var i = 0; i < 300000; i++) list.push(i);"
+          "var into = Object.assign({}, o);";
       const char* steps[] = {"x.flat(Infinity)", "[x].flatMap(function (y) { return y.flat(40); })", "many.indexOf(t)",
                              "many.lastIndexOf(t)", "many.includes(t)", "many.contains(t)", "many.remove(t)",
-                             "mixed.sort()", "JSON.stringify(os)", "JSON.stringify(1, list)"};
+                             "mixed.sort()", "JSON.stringify(os)", "JSON.stringify(1, list)",
+                             // ...and steps of a script that each read or make megabytes.
+                             "Object.assign(into, ...os)", "for (;;) u.slice(1)", "for (;;) u.startsWith(u)",
+                             "for (var k in o) delete o[k]"};
       JavascriptEngine jsw;
       jsw.maximumExecutionTime = 600; // a sanitizer build is many times slower
       jsw.maximumMemoryBytes = (size_t) 512 << 20;
@@ -960,7 +968,7 @@ static void limits() {
         if (rw.failed() && rw.getErrorMessage() == "Execution timed-out" && took < 3) ++ended;
         else std::printf("    %s -> %s in %.2f s\n", step, rw.getDescription().c_str(), took);
       }
-      check(made.wasOk() && ended == 10, "a built-in that works long and makes nothing ends at the time limit");
+      check(made.wasOk() && ended == 14, "a built-in that works long and makes nothing ends at the time limit");
       std::string many;
       for (int i = 0; i < 20000; ++i) many += "case t:";
       const auto t0 = std::chrono::steady_clock::now();
