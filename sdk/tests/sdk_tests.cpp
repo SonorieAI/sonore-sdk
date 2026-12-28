@@ -18598,6 +18598,62 @@ static void testGfxBidiAndShaping() {
               Font::needsShaping(arabic) && Font::needsShaping(u8"กำ") &&
               Font::needsShaping(u8"\u1100\u1161") && !Font::needsShaping(u8"한국어") && Font::needsShaping(u8"é"),
           "only text that needs it is shaped: Latin, accented or not, is drawn as before");
+    // Letters that join, but read left to right: they were drawn one by one.
+    check(Font::needsShaping(u8"\u182E\u1823") && Font::needsShaping(u8"\uA840\uA843"),
+          "...and Mongolian and Phags-pa are");
+  }
+
+  // -- A wrapped line reads the way its paragraph does --
+  //
+  // Each line was laid out as a paragraph of its own, so one that began with
+  // a Latin name in a Hebrew text read left to right between two that did not.
+  {
+    const Font font = Font(face, 20.0f).withoutFallback();
+    const std::string first = u8"אב אב", second = u8"AV אב";
+    const float width = (std::max)(font.stringWidth(first), font.stringWidth(second)) + 1.0f;
+    const auto draws = [&](auto paint) {
+      Bitmap bmp((int) width + 10, 120);
+      Graphics g(bmp);
+      g.setColour(Colour(255, 255, 255, 255));
+      paint(g, 5.0f + font.ascent());
+      return bmp;
+    };
+    const auto same = [](const Bitmap& a, const Bitmap& b) {
+      int inked = 0;
+      for (int y = 0; y < a.height(); ++y)
+        for (int x = 0; x < a.width(); ++x) {
+          if (a.pixelAt(x, y).a != b.pixelAt(x, y).a) return false;
+          if (a.pixelAt(x, y).a > 0) ++inked;
+        }
+      return inked > 100;
+    };
+    const auto wrapped = [&](const std::string& text) {
+      return draws([&](Graphics& g, float) { font.drawWrapped(g, text, Rect(5.0f, 5.0f, width, 115.0f)); });
+    };
+    // U+200F and U+200E are marks nothing draws that say which way a line reads.
+    const Bitmap hebrew = draws([&](Graphics& g, float y) {
+      font.draw(g, first, 5.0f, y);
+      font.draw(g, u8"\u200F" + second, 5.0f, y + font.lineHeight());
+    });
+    check(same(wrapped(first + " " + second), hebrew),
+          "a line of a Hebrew paragraph that begins with a Latin word still reads from the right");
+    const Bitmap latin = draws([&](Graphics& g, float y) {
+      font.draw(g, "AV", 5.0f, y);
+      font.draw(g, u8"\u200Eאב AV", 5.0f, y + font.lineHeight());
+      font.draw(g, first, 5.0f, y + 2.0f * font.lineHeight());
+    });
+    check(same(wrapped(u8"AV\u2028אב AV\n" + first), latin),
+          "...one of a Latin paragraph that begins with a Hebrew word from the left, and the next paragraph its own way");
+
+    // The caret goes where the glyphs are.
+    TextArea notes;
+    notes.setFont(font);
+    notes.setBounds({0.0f, 0.0f, width + 12.0f, 200.0f});
+    notes.setText(first + " " + second);
+    const Rect a = notes.inputCharacterBounds(6), alef = notes.inputCharacterBounds(9);
+    std::snprintf(msg, sizeof(msg), "a TextArea's second line has the name on its right: A at %.1f, alef at %.1f",
+                  a.x, alef.x);
+    check(a.y == alef.y && a.y > notes.inputCharacterBounds(0).y && a.x > alef.x, msg);
   }
 
   // -- Wrapping where a line may end, never inside a cluster --
@@ -18923,6 +18979,11 @@ static void testGfxBidiAndShaping() {
                 std::fabs(tabular.withFeature("tnum", 0).stringWidth("0123") - 172.2f) < 0.01f &&
                 tabular.features().size() == 1,
             msg);
+      // Figures round U+2044 are a fraction, as HarfBuzz makes them above:
+      // 330 + 382 + 381 units. Font drew them full size, 310 + 382 + 351.
+      std::snprintf(msg, sizeof(msg), "one half written with a fraction slash is drawn as a fraction: %.1f px",
+                    plain.stringWidth(u8"1\u20442"));
+      check(std::fabs(plain.stringWidth(u8"1\u20442") - 109.3f) < 0.01f, msg);
     }
     // A font that lists things more than once: of two liga features only
     // the first counts, a required feature applies though nobody asked for
@@ -23259,6 +23320,55 @@ static void testGfxPng() {
           "...and refuses a length above 15, or a negative count, rather than writing past its tables");
   }
 
+  // -- Image data that goes on after the image --
+  //
+  // Some encoders pad the zlib stream, or compress a row too many. Every pixel
+  // is there, and libpng and Pillow open both.
+  {
+    // A 4x4 red image, a zero byte after the stream's checksum.
+    static const uint8_t kPadded[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x47, 0x0c, 0xc4, 0x71, 0x00, 0xae, 0x93, 0x0f, 0xf1, 0x00, 0xc5, 0x65,
+        0x0e, 0xed, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    // The same with five rows in the stream for its four.
+    static const uint8_t kExtraRow[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x47, 0x0c, 0x64, 0x70, 0x00, 0x9b, 0xc1, 0x13, 0xed, 0x06, 0x13, 0xd0,
+        0x0a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    const auto allRed = [](const PngImage& image) {
+      if (!image.ok() || image.bitmap.width() != 4 || image.bitmap.height() != 4) return false;
+      for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+          const PremulColour c = image.bitmap.pixelAt(x, y);
+          if (c.r != 255 || c.g != 0 || c.b != 0 || c.a != 255) return false;
+        }
+      return true;
+    };
+    check(allRed(PngDecoder::decode(std::vector<uint8_t>(kPadded, kPadded + sizeof(kPadded)))),
+          "a PNG with a byte after its zlib stream opens");
+    check(allRed(PngDecoder::decode(std::vector<uint8_t>(kExtraRow, kExtraRow + sizeof(kExtraRow)))),
+          "a PNG with a row more than its height opens");
+
+    // "hello" stored, not compressed, with a wrong checksum and with none.
+    std::vector<uint8_t> stored = {0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, 'h', 'e',
+                                   'l',  'l',  'o',  0x06, 0x2c, 0x02, 0x15};
+    std::vector<uint8_t> out;
+    const auto text = [&] { return std::string(out.begin(), out.end()); };
+    check(Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 3) && text() == "hel" &&
+              Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 9) && text() == "hello" &&
+              !Inflater::inflateZlib(stored.data(), stored.size(), out, 3),
+          "a prefix of a stream is cut inside a block; a limit still refuses it");
+    const bool noChecksum = Inflater::inflateZlib(stored.data(), stored.size() - 1, out, 9);
+    stored.back() ^= 1;
+    check(!noChecksum && !Inflater::inflateZlib(stored.data(), stored.size(), out, 9) &&
+              !Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 5),
+          "and a stream read to its end needs its checksum, and the right one");
+  }
+
   // -- A plain RGBA image --
   {
     std::vector<uint8_t> bytes = loadFixture("rgba4.png");
@@ -24512,6 +24622,81 @@ static void testGfxSvgDocuments() {
         "mask=\"url(#m)\"/></svg>");
     const Bitmap m = render(masked, 10, 10);
     check(m.pixelAt(2, 5).g == 255 && m.pixelAt(7, 5).a == 0, "a mask shows what it covers");
+  }
+
+  // -- The box a clip or a mask is measured in, and the space it is in --
+  //
+  // Every number here is what Chrome draws. `ink` is the pixels painted in a
+  // 100 by 100 picture.
+  {
+    const auto ink = [&](const std::string& body, const std::string& root = "viewBox=\"0 0 100 100\"") {
+      const Drawable d = Drawable::parse(
+          "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\" " + root + "><defs>"
+          "<clipPath id=\"c\"><rect width=\"20\" height=\"20\"/></clipPath>"
+          "<clipPath id=\"half\" clipPathUnits=\"objectBoundingBox\"><rect width=\".5\" height=\"1\"/></clipPath>"
+          "<mask id=\"all\"><rect width=\"100\" height=\"100\" fill=\"white\"/></mask>"
+          "<mask id=\"m\" maskUnits=\"userSpaceOnUse\" width=\"100\" height=\"100\">"
+          "<rect width=\"20\" height=\"20\" fill=\"white\"/></mask>"
+          "<rect id=\"r\" width=\"60\" height=\"20\"/>"
+          "<symbol id=\"s\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></symbol>"
+          "<symbol id=\"cut\" clip-path=\"url(#c)\"><rect width=\"60\" height=\"20\"/></symbol>"
+          "<symbol id=\"small\" viewBox=\"0 0 100 100\" clip-path=\"url(#c)\"><rect width=\"100\" height=\"100\"/></symbol>"
+          "<symbol id=\"left\" viewBox=\"0 0 100 100\" clip-path=\"url(#half)\">"
+          "<rect x=\"20\" width=\"40\" height=\"100\"/></symbol></defs>"
+          "<style>.on{clip-path:url(#c)} .off{clip-path:none} .hidden{display:none}</style>" + body + "</svg>");
+      const Bitmap b = render(d, 100, 100);
+      double alpha = 0.0;
+      for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) alpha += b.pixelAt(x, y).a / 255.0;
+      return (int) std::lround(alpha);
+    };
+    const auto is = [&](int got, int want, const char* what) {
+      std::snprintf(msg, sizeof(msg), "%s: %d (want %d)", what, got, want);
+      check(std::abs(got - want) <= want / 100, msg);
+    };
+    // The box of a group was that of the plain shapes in it: with none, empty,
+    // and nothing was drawn.
+    is(ink("<g mask=\"url(#all)\"><use xlink:href=\"#r\"/></g>"), 1200, "a masked group that holds a <use>");
+    is(ink("<use xlink:href=\"#r\" mask=\"url(#all)\"/>"), 1200, "a masked <use>");
+    is(ink("<g mask=\"url(#all)\"><rect x=\"70\" width=\"9\" height=\"9\"/><use xlink:href=\"#r\"/></g>"), 1281,
+       "a masked group of a shape and a <use>, not cut to the shape");
+    is(ink("<g clip-path=\"url(#half)\"><svg x=\"10\" y=\"10\" width=\"40\" height=\"40\" viewBox=\"0 0 10 10\">"
+           "<rect width=\"10\" height=\"10\"/></svg></g>"),
+       800, "half of a group that holds a nested <svg>");
+    is(ink("<use xlink:href=\"#s\" x=\"10\" width=\"40\" height=\"40\" clip-path=\"url(#half)\"/>"), 800,
+       "half of a <use> of a symbol");
+    is(ink("<g clip-path=\"url(#half)\"><use xlink:href=\"#r\" x=\"30\"/></g>"), 600, "half of a group of a moved <use>");
+    // What is not drawn is not measured.
+    is(ink("<g clip-path=\"url(#half)\"><rect width=\"50\" height=\"50\"/>"
+           "<rect class=\"hidden\" width=\"100\" height=\"100\"/></g>"),
+       1250, "half of a group with a shape that display: none hides");
+    is(ink("<switch clip-path=\"url(#half)\"><rect width=\"50\" height=\"50\"/>"
+           "<rect width=\"100\" height=\"100\"/></switch>"),
+       1250, "half of a <switch>, which draws only its first");
+    // A <use>'s x and y move its clip and its mask with it.
+    is(ink("<use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#c)\"/>"), 400, "a clip on a <use> at x=30");
+    is(ink("<use xlink:href=\"#r\" x=\"30\" mask=\"url(#m)\"/>"), 400, "a mask on a <use> at x=30");
+    is(ink("<use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#half)\"/>"), 600, "half of a <use> at x=30");
+    is(ink("<use xlink:href=\"#cut\"/>"), 400, "a symbol's own clip");
+    is(ink("<use xlink:href=\"#small\" x=\"5\" y=\"5\" width=\"50\" height=\"50\"/>"), 100,
+       "...in the units of its viewBox, drawn at half the size");
+    is(ink("<use xlink:href=\"#left\" x=\"5\" y=\"5\" width=\"50\" height=\"50\"/>"), 500, "...or half of its box");
+    // "none" undoes what an earlier rule set.
+    is(ink("<rect class=\"on\" width=\"60\" height=\"20\"/>"), 400, "a clip from a class");
+    is(ink("<rect class=\"on off\" width=\"60\" height=\"20\"/>"), 1200, "clip-path: none over it");
+    is(ink("<rect mask=\"url(#m)\" style=\"mask:none\" width=\"60\" height=\"20\"/>"), 1200, "mask: none over an attribute");
+    // The root's own, in the space outside its viewBox.
+    const std::string whole = "<rect width=\"100\" height=\"100\"/>";
+    is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0.5\""), 5020, "opacity on the root");
+    is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0\""), 0, "...of nothing");
+    is(ink(whole, "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#c)\""), 400,
+       "a clip on the root, in its width and height's units");
+    is(ink(whole, "viewBox=\"0 0 100 100\" mask=\"url(#m)\""), 400, "a mask on the root");
+    is(ink("<rect width=\"60\" height=\"100\"/>", "viewBox=\"0 0 100 100\" clip-path=\"url(#half)\""), 5000,
+       "half of the root, not of what is drawn in it");
+    is(ink("<rect width=\"30\" height=\"50\"/>",
+           "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#half)\""),
+       5000, "...and in its width and height's units");
   }
 
   // -- Colours as CSS spells them --

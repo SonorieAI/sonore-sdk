@@ -102,7 +102,8 @@ private:
  * component hears it too: an inactivity detector watching a whole editor, a
  * viewport scrolling when its content is dragged. Listeners are told BEFORE
  * the component itself, so a listener cannot be starved by a handler that
- * destroys the component it ran on.
+ * destroys the component it ran on. A listener may destroy the component too;
+ * the listeners after it are then not told of that event.
  */
 class MouseListener {
 public:

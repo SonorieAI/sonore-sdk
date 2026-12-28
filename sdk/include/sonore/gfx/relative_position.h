@@ -137,7 +137,15 @@ public:
     return why.empty() ? v : 0.0;
   }
 
-  std::string toString() const { return print(root_); }
+  /** Text that parses back to the same tree: parentheses only where it needs
+   *  them -- one round every operation spent three of the parser's levels
+   *  each, and a sum of 22 terms was refused when it was read back -- and the
+   *  spaces left out where they would make it too long to read. */
+  std::string toString() const {
+    std::string out = print(root_, " ").text;
+    if (out.size() > kMaxLength) out = print(root_, "").text;
+    return out;
+  }
 
 private:
   struct Node {
@@ -402,22 +410,47 @@ private:
     return text;
   }
 
-  static std::string print(const Node& n) {
+  /** A node as text, and how tightly it binds: 1 for + and -, 2 for * and /,
+   *  3 for a sign, 4 for what needs no parentheses anywhere. */
+  struct Printed {
+    std::string text;
+    int precedence;
+  };
+
+  static Printed print(const Node& n, const char* space) {
+    const auto inside = [&](const Node& kid, int least) {
+      Printed p = print(kid, space);
+      return p.precedence < least ? "(" + p.text + ")" : std::move(p.text);
+    };
+    // Read from the left, so the right side keeps its parentheses at equal
+    // precedence: "a - (b - c)" is not "a - b - c".
+    const auto binary = [&](const char* op, int precedence) {
+      std::string out = inside(n.kids[0], precedence);
+      out.append(space).append(op).append(space).append(inside(n.kids[1], precedence + 1));
+      return Printed{std::move(out), precedence};
+    };
     switch (n.kind) {
-      case Node::Number: return printNumber(n.value);
-      case Node::Symbol: return n.object.empty() ? n.member : n.object + "." + n.member;
-      case Node::Negate: return "-(" + print(n.kids[0]) + ")";
-      case Node::Add: return "(" + print(n.kids[0]) + " + " + print(n.kids[1]) + ")";
-      case Node::Subtract: return "(" + print(n.kids[0]) + " - " + print(n.kids[1]) + ")";
-      case Node::Multiply: return "(" + print(n.kids[0]) + " * " + print(n.kids[1]) + ")";
-      case Node::Divide: return "(" + print(n.kids[0]) + " / " + print(n.kids[1]) + ")";
+      case Node::Number: {
+        std::string text = printNumber(n.value);
+        const int precedence = text[0] == '-' ? 3 : 4;
+        return {std::move(text), precedence};
+      }
+      case Node::Symbol: return {n.object.empty() ? n.member : n.object + "." + n.member, 4};
+      case Node::Negate: return {"-" + inside(n.kids[0], 3), 3};
+      case Node::Add: return binary("+", 1);
+      case Node::Subtract: return binary("-", 1);
+      case Node::Multiply: return binary("*", 2);
+      case Node::Divide: return binary("/", 2);
       case Node::Call: {
         std::string out = n.member + "(";
-        for (size_t i = 0; i < n.kids.size(); ++i) out += (i ? ", " : "") + print(n.kids[i]);
-        return out + ")";
+        for (size_t i = 0; i < n.kids.size(); ++i) {
+          if (i) out.append(",").append(space);
+          out += print(n.kids[i], space).text;
+        }
+        return {out + ")", 4};
       }
     }
-    return {};
+    return {std::string(), 4};
   }
 
   Node root_;
@@ -851,8 +884,8 @@ public:
 
   /**
    * Keep `component` where this rectangle says, from now on: evaluated now,
-   * and again whenever the parent, a sibling it names, or a marker in
-   * `markers` changes. Replaces any positioner the component had. The
+   * and again whenever the parent, a sibling it or one of its markers names,
+   * or a marker in `markers` changes. Replaces any positioner the component had. The
    * positioner is owned by the SDK and goes when the component does.
    */
   RelativeCoordinatePositionerBase& applyToComponent(Component& component,
@@ -1139,8 +1172,24 @@ private:
     std::vector<Component*> wanted;
     Component* parent = component_->parent();
     if (parent) wanted.push_back(parent);
-    for (const auto& sym : usedSymbols()) {
-      if (sym.first.empty() || sym.first == "parent" || sym.first == "this" || !parent) continue;
+    std::vector<std::pair<std::string, std::string>> names = usedSymbols();
+    std::vector<std::string> followed; // markers, each once: they may loop
+    for (size_t i = 0; i < names.size(); ++i) {
+      const std::pair<std::string, std::string> sym = names[i]; // a copy: `names` grows
+      if (sym.first.empty()) {
+        // A marker: what its own expression names moves this component too.
+        if (std::find(followed.begin(), followed.end(), sym.second) != followed.end()) continue;
+        followed.push_back(sym.second);
+        for (const MarkerList* list : markers_) {
+          const MarkerList::Marker* marker = list ? list->getMarker(sym.second) : nullptr;
+          if (!marker) continue;
+          const auto more = marker->position.symbols();
+          names.insert(names.end(), more.begin(), more.end());
+          break; // the first list that has it, as resolving takes it
+        }
+        continue;
+      }
+      if (sym.first == "parent" || sym.first == "this" || !parent) continue;
       if (Component* other = parent->findChildWithID(sym.first))
         if (std::find(wanted.begin(), wanted.end(), other) == wanted.end()) wanted.push_back(other);
     }

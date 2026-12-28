@@ -28,13 +28,16 @@
 //
 // ── Text that is not a glyph per character ──────────────────────────────────
 //
-// A string with right-to-left letters, combining marks or joining scripts
-// goes through the bidirectional algorithm (bidi.h) and OpenType shaping
-// (text_shaper.h): its runs ordered as they are read, each shaped with the
-// face that has its glyphs. Everything else -- most of what an interface
-// says -- is drawn a glyph per character as it always was, the same pixels.
+// A string with right-to-left letters, combining marks, joining scripts or a
+// fraction slash goes through the bidirectional algorithm (bidi.h) and
+// OpenType shaping (text_shaper.h): its runs ordered as they are read, each
+// shaped with the face that has its glyphs. Everything else -- most of what an
+// interface says -- is drawn a glyph per character as it always was, the same
+// pixels.
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -267,19 +270,25 @@ public:
    * that centres text by measuring it and then draws it with different
    * spacing gets text that is off-centre by the kerning, which looks like a
    * layout bug rather than a text one.
+   *
+   * `direction` is the base direction of the paragraph the string is in, for
+   * a string that is one line of a longer text: a line of a Hebrew paragraph
+   * that begins with a Latin word still reads from the right. wrapLines gives
+   * it. Left out, the string is a paragraph of its own and its first strong
+   * letter decides. draw, appendString and layoutCharacters take the same.
    */
-  float stringWidth(const std::string& utf8) const {
+  float stringWidth(const std::string& utf8, BidiDirection direction = BidiDirection::Auto) const {
     if (!isValid()) return 0.0f;
     float pen = 0.0f;
     // Plain text at the default design -- most labels -- is measured from
     // the typeface alone, by the walk forEachGlyph would take: no cache, so
     // no lock.
-    if (!location_ && features_.empty() && !needsShaping(utf8)) {
+    if (!location_ && !shapes(utf8, direction)) {
       walkUnshaped(utf8, 0.0f, [](const Typeface*, uint16_t, float, float, float) {}, &pen);
       return pen;
     }
     const std::lock_guard<std::mutex> hold(*cacheLock_);
-    forEachGlyph(utf8, 0.0f, [](const Typeface&, uint16_t, float, float, float) {}, &pen);
+    forEachGlyph(utf8, direction, 0.0f, [](const Typeface&, uint16_t, float, float, float) {}, &pen);
     return pen;
   }
 
@@ -287,12 +296,12 @@ public:
    * Where each character of a single line is drawn, from x = 0 as draw()
    * draws it: see CharacterLayout. The same walk drawing and measuring make,
    * so a caret and a selection land on the glyphs, in shaped and
-   * right-to-left text as in the rest.
+   * right-to-left text as in the rest. `direction` as for stringWidth.
    */
-  CharacterLayout layoutCharacters(const std::string& utf8) const {
+  CharacterLayout layoutCharacters(const std::string& utf8, BidiDirection direction = BidiDirection::Auto) const {
     CharacterLayout out;
     if (!isValid()) return out;
-    if (features_.empty() && !needsShaping(utf8)) {
+    if (!shapes(utf8, direction)) {
       auto walk = [&]() {
         walkUnshaped(
             utf8, 0.0f,
@@ -332,7 +341,7 @@ public:
     std::shared_ptr<const ShapedLine> line;
     {
       const std::lock_guard<std::mutex> hold(*cacheLock_);
-      line = shapedLine(utf8);
+      line = shapedLine(utf8, direction);
     }
     for (const ShapedLine::Glyph& g : line->glyphs) {
       const float advance = (float) g.xAdvance * (height_ / (float) g.face->unitsPerEm());
@@ -393,9 +402,10 @@ public:
    *
    * Baseline rather than top, because that is what text sits on: two runs at
    * different sizes on the same baseline line up, and the same two aligned by
-   * their tops do not.
+   * their tops do not. `direction` as for stringWidth.
    */
-  void draw(Graphics& g, const std::string& utf8, float x, float baselineY) const {
+  void draw(Graphics& g, const std::string& utf8, float x, float baselineY,
+            BidiDirection direction = BidiDirection::Auto) const {
     if (!isValid() || utf8.empty()) return;
     // Held for the whole draw: an entry found in one cache is read while the
     // next is filled, and a cache emptied under it was freed memory.
@@ -407,11 +417,11 @@ public:
     // rasterises only what the clip shows.
     const Transform& t = g.state().transform;
     if (t.b == 0.0f && t.c == 0.0f && t.a > 0.0f && t.a == t.d && height_ * t.a <= kCoverageEm) {
-      drawFromCoverage(g, utf8, x, baselineY, t);
+      drawFromCoverage(g, utf8, direction, x, baselineY, t);
       return;
     }
     Path path;
-    forEachGlyph(utf8, x, [&](const Typeface& face, uint16_t glyph, float pen, float s, float dy) {
+    forEachGlyph(utf8, direction, x, [&](const Typeface& face, uint16_t glyph, float pen, float s, float dy) {
       if (face.hasColourGlyphs() && drawColourGlyph(g, path, face, glyph, pen, baselineY + dy, s)) return;
       appendCachedGlyph(path, face, glyph, pen, baselineY + dy, s);
     });
@@ -488,25 +498,23 @@ public:
    * and its marks, or inside a conjunct. That is ugly and it is the right
    * answer: the alternative is a file path or a preset name running out of
    * its panel and over the control beside it.
+   *
+   * A line on its own no longer says which way its paragraph reads. To draw
+   * the lines of text that may be Hebrew or Arabic, use drawWrapped, or
+   * wrapLines and each line's `direction`.
    */
   std::vector<std::string> wrapText(const std::string& utf8, float maxWidth) const {
-    std::vector<std::string> lines;
-    std::vector<size_t> at; // each character's first byte, and the end
-    for (size_t i = 0; i < utf8.size();) {
-      at.push_back(i);
-      nextCodepoint(utf8, i);
-    }
-    at.push_back(utf8.size());
-    for (const WrappedLine& line : wrapLines(utf8, maxWidth))
-      lines.push_back(utf8.substr(at[line.begin], at[line.end] - at[line.begin]));
-    return lines;
+    return linesOf(utf8, wrapLines(utf8, maxWidth));
   }
 
   /** A line of wrapped text, in characters (code points): where it begins,
    *  where what it draws ends -- before the spaces and the line break it
-   *  ends with -- and where the next line begins. */
+   *  ends with -- and where the next line begins. Measure and draw it in
+   *  `direction`, which its whole paragraph decided: a line's own first letter
+   *  may be of a Latin name in a Hebrew sentence. */
   struct WrappedLine {
     size_t begin = 0, /**< its first character */ end = 0, /**< one past its last drawn */ next = 0; ///< next line's first
+    BidiDirection direction = BidiDirection::Auto; ///< its paragraph's base direction
   };
 
   /**
@@ -555,8 +563,9 @@ public:
     // edges may join or kern otherwise -- only where the estimate is within
     // a tenth of the line's width of it: a run or two a line.
     const CharacterLayout whole = layoutCharacters(utf8);
-    const bool plain = features_.empty() && !needsShaping(utf8) && whole.size() == n;
+    const bool plain = !shapes(utf8, BidiDirection::Auto) && whole.size() == n;
     const float slack = (std::max)(2.0f, maxWidth * 0.1f);
+    BidiDirection direction = BidiDirection::LeftToRight; // of the paragraph `start` is in
     struct Measure {
       const CharacterLayout* layout;
       size_t from;
@@ -577,9 +586,24 @@ public:
       const float e = estimate(m, from, to);
       if (plain || e <= maxWidth - slack) return e <= maxWidth;
       if (e > maxWidth + slack) return false;
-      return stringWidth(piece(from, to)) <= maxWidth;
+      return stringWidth(piece(from, to), direction) <= maxWidth;
     };
     const Measure all = measureOf(whole, 0);
+    // Each paragraph's direction is its first strong letter's (UAX #9, P1 to
+    // P3) and holds for all of its lines; plain text has only one.
+    std::vector<detail::bidi::Class> classes;
+    if (!plain)
+      for (const uint32_t c : text) classes.push_back(detail::bidi::classOf(c));
+    size_t paragraphEnd = 0;
+    auto enterParagraphOf = [&](size_t at) {
+      while (paragraphEnd <= at && paragraphEnd < n) {
+        const size_t from = paragraphEnd;
+        while (paragraphEnd < n && classes[paragraphEnd++] != detail::bidi::B) {
+        }
+        direction = detail::bidi::firstStrong(classes, from, paragraphEnd, false) == 1 ? BidiDirection::RightToLeft
+                                                                                      : BidiDirection::LeftToRight;
+      }
+    };
 
     size_t start = 0;
     std::vector<size_t> fitting; // the breaks the line so far may end at, in order
@@ -590,8 +614,8 @@ public:
       while (!fitting.empty()) {
         const size_t b = fitting.back();
         const size_t end = trimmed(start, b);
-        if (plain || stringWidth(piece(start, end)) <= maxWidth) {
-          lines.push_back({start, end, b});
+        if (plain || stringWidth(piece(start, end), direction) <= maxWidth) {
+          lines.push_back({start, end, b, direction});
           start = b;
           fitting.clear();
           return true;
@@ -606,6 +630,7 @@ public:
     Measure wordMeasure{&word, 0, {}};
     size_t wordFrom = 0, wordTo = 0;
     for (size_t b = 1; b <= n; ++b) {
+      if (!plain) enterParagraphOf(start);
       b = nextBreak[b];
       if (breaks[b] == LineBreak::None) break;
       const size_t end = trimmed(start, b);
@@ -622,7 +647,7 @@ public:
       }
       // Not even this word fits: as many of its clusters as do, at least one.
       if (!plain && (start < wordFrom || start >= wordTo || end != wordTo)) {
-        word = layoutCharacters(piece(start, end));
+        word = layoutCharacters(piece(start, end), direction);
         wordFrom = start;
         wordTo = end;
         wordMeasure = measureOf(word, wordFrom);
@@ -640,7 +665,7 @@ public:
         take = k - start;
       }
       if (take == 0) take = first > 0 ? first : 1;
-      lines.push_back({start, start + take, start + take});
+      lines.push_back({start, start + take, start + take, direction});
       start += take;
       fitting.clear();
       b = start;
@@ -669,29 +694,32 @@ public:
   void drawWrapped(Graphics& g, const std::string& utf8, const Rect& area,
                    Justify justify = Justify::Left) const {
     if (!isValid() || utf8.empty() || area.isEmpty()) return;
-    const std::vector<std::string> lines = wrapText(utf8, area.w);
+    const std::vector<WrappedLine> wrapped = wrapLines(utf8, area.w);
+    const std::vector<std::string> lines = linesOf(utf8, wrapped);
     const float step = lineHeight();
     float baseline = area.y + ascent();
-    for (const std::string& line : lines) {
-      const bool first = &line == &lines.front();
-      if (!first && baseline + descent() > area.bottom() + 0.5f) break;
+    for (size_t i = 0; i < lines.size(); ++i) {
+      const std::string& line = lines[i];
+      const BidiDirection direction = wrapped[i].direction;
+      if (i > 0 && baseline + descent() > area.bottom() + 0.5f) break;
       float x = area.x;
       if (justify != Justify::Left) {
-        const float w = stringWidth(line);
+        const float w = stringWidth(line, direction);
         if (justify == Justify::Centred) x = area.x + (area.w - w) * 0.5f;
         else x = area.right() - w;
       }
-      draw(g, line, x, baseline);
+      draw(g, line, x, baseline, direction);
       baseline += step;
     }
   }
 
   /** The outline of a string, for a caller that wants to stroke it, clip to
-   *  it, or transform it as one shape. */
-  void appendString(Path& out, const std::string& utf8, float x, float baselineY) const {
+   *  it, or transform it as one shape. `direction` as for stringWidth. */
+  void appendString(Path& out, const std::string& utf8, float x, float baselineY,
+                    BidiDirection direction = BidiDirection::Auto) const {
     if (!isValid()) return;
     const std::lock_guard<std::mutex> hold(*cacheLock_);
-    forEachGlyph(utf8, x, [&](const Typeface& face, uint16_t glyph, float pen, float s, float dy) {
+    forEachGlyph(utf8, direction, x, [&](const Typeface& face, uint16_t glyph, float pen, float s, float dy) {
       appendCachedGlyph(out, face, glyph, pen, baselineY + dy, s);
     });
   }
@@ -750,6 +778,26 @@ public:
   }
 
 private:
+  /** The text of each of `lines`, wrapped from `utf8`. */
+  static std::vector<std::string> linesOf(const std::string& utf8, const std::vector<WrappedLine>& lines) {
+    std::vector<size_t> at; // each character's first byte, and the end
+    for (size_t i = 0; i < utf8.size();) {
+      at.push_back(i);
+      nextCodepoint(utf8, i);
+    }
+    at.push_back(utf8.size());
+    std::vector<std::string> out;
+    for (const WrappedLine& line : lines) out.push_back(utf8.substr(at[line.begin], at[line.end] - at[line.begin]));
+    return out;
+  }
+
+  /** Whether a string in a paragraph of this direction goes through the
+   *  bidirectional algorithm and shaping. In a right-to-left one even plain
+   *  Latin does: the full stop at its end stands on its left. */
+  bool shapes(const std::string& utf8, BidiDirection direction) const {
+    return !features_.empty() || direction == BidiDirection::RightToLeft || needsShaping(utf8);
+  }
+
   /**
    * Every character's face, glyph and pen position, left to right -- the ONE
    * walk both measuring and drawing take, so the two agree to the pixel
@@ -761,9 +809,10 @@ private:
    * a kerning table knows nothing of another font's glyph ids.
    */
   template <typename Visit>
-  void forEachGlyph(const std::string& utf8, float x, Visit visit, float* end = nullptr) const {
-    if (!features_.empty() || needsShaping(utf8)) {
-      forEachShapedGlyph(utf8, x, visit, end);
+  void forEachGlyph(const std::string& utf8, BidiDirection direction, float x, Visit visit,
+                    float* end = nullptr) const {
+    if (shapes(utf8, direction)) {
+      forEachShapedGlyph(utf8, direction, x, visit, end);
       return;
     }
     walkUnshaped(
@@ -820,10 +869,12 @@ public:
    * right-to-left letter or digit, a combining mark, a joiner, a bidi
    * control, Thai or Lao SARA AM, a Hangul jamo, Malayalam's dot reph, a
    * regional indicator, a skin tone or a tag -- the last three hold emoji
-   * sequences together -- or an emoji, which comes from the colour face.
-   * (Indic, Khmer and Myanmar syllables that reorder all hold a mark.) Bytes
-   * below 0x80 are looked at as bytes, so an ASCII label --
-   * most of them -- costs one pass over its bytes and nothing else.
+   * sequences together -- or an emoji, which comes from the colour face;
+   * Mongolian and Phags-pa, whose letters join; and the fraction slash,
+   * U+2044, which makes a fraction of the figures round it. (Indic, Khmer
+   * and Myanmar syllables that reorder all hold a mark.) Bytes below 0x80 are
+   * looked at as bytes, so an ASCII label -- most of them -- costs one pass
+   * over its bytes and nothing else.
    */
   static bool needsShaping(const std::string& utf8) {
     size_t i = 0;
@@ -839,6 +890,8 @@ public:
       if ((cp & ~0x80u) == 0x0E33u || (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0xA960 && cp <= 0xA97F) ||
           (cp >= 0xD7B0 && cp <= 0xD7FF) || cp == 0x0D4E)
         return true;
+      // Read left to right, so the bidirectional classes below miss them.
+      if (cp == 0x2044 || (cp >= 0x1800 && cp <= 0x18AF) || (cp >= 0xA840 && cp <= 0xA877)) return true;
       if (detail::shaping::isRegionalIndicator(cp) || (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
           (cp >= 0xE0020 && cp <= 0xE007F) || cp == 0xFF9E || cp == 0xFF9F)
         return true;
@@ -871,8 +924,9 @@ private:
   };
 
   template <typename Visit>
-  void forEachShapedGlyph(const std::string& utf8, float x, Visit visit, float* end) const {
-    const std::shared_ptr<const ShapedLine> line = shapedLine(utf8);
+  void forEachShapedGlyph(const std::string& utf8, BidiDirection direction, float x, Visit visit,
+                          float* end) const {
+    const std::shared_ptr<const ShapedLine> line = shapedLine(utf8, direction);
     float pen = x;
     for (const ShapedLine::Glyph& g : line->glyphs) {
       const float s = height_ / (float) g.face->unitsPerEm();
@@ -884,20 +938,23 @@ private:
   }
 
   /**
-   * The bidirectional algorithm over the string as one paragraph, the
-   * result cut into runs -- one level, one face, one script each -- every
-   * run shaped, and the runs put in the order they are shown. Kept: a label
-   * is drawn thirty times a second and shaped once.
+   * The bidirectional algorithm over the string as one paragraph -- or, in a
+   * direction that is given, as one line of one; what the lines beside it
+   * would add, to an embedding, a number or the punctuation at its ends, is
+   * not known -- the result cut into runs -- one level, one face, one script
+   * each -- every run shaped, and the runs put in the order they are shown.
+   * Kept: a label is drawn thirty times a second and shaped once.
    */
-  std::shared_ptr<const ShapedLine> shapedLine(const std::string& utf8) const {
-    auto hit = shaped_->find(utf8);
-    if (hit != shaped_->end()) return hit->second;
+  std::shared_ptr<const ShapedLine> shapedLine(const std::string& utf8, BidiDirection direction) const {
+    ShapedLines& shaped = (*shaped_)[(size_t) direction];
+    auto hit = shaped.find(utf8);
+    if (hit != shaped.end()) return hit->second;
     auto line = std::make_shared<ShapedLine>();
 
     std::vector<uint32_t> text;
     for (size_t i = 0; i < utf8.size();) text.push_back(nextCodepoint(utf8, i));
     const size_t n = text.size();
-    const BidiParagraph paragraph(text.data(), n, BidiDirection::Auto);
+    const BidiParagraph paragraph(text.data(), n, direction);
     const std::vector<uint8_t> levels = paragraph.lineLevels(0, n);
 
     // Each character's face: the font's own where it has the glyph, and
@@ -1025,8 +1082,8 @@ private:
     // every frame, would grow this without end; and a long text -- a
     // TextArea's, laid out whole on every edit -- is no label to keep.
     if (utf8.size() > 1024) return line;
-    if (shaped_->size() >= 512) shaped_->clear();
-    shaped_->emplace(utf8, line);
+    if (shaped.size() >= 512) shaped.clear();
+    shaped.emplace(utf8, line);
     return line;
   }
 
@@ -1221,7 +1278,8 @@ private:
    * drawn as it comes, the coverage gathered before it painted first; a
    * glyph too big to keep is filled as its outline.
    */
-  void drawFromCoverage(Graphics& g, const std::string& utf8, float x, float baselineY, const Transform& t) const {
+  void drawFromCoverage(Graphics& g, const std::string& utf8, BidiDirection direction, float x, float baselineY,
+                        const Transform& t) const {
     const PixelRect clip = g.state().clip;
     struct Placed {
       std::shared_ptr<const GlyphCoverage> glyph;
@@ -1278,7 +1336,7 @@ private:
       g.fillCoverage(line.data(), w, h, x0, y0);
       placed.clear();
     };
-    forEachGlyph(utf8, x, [&](const Typeface& face, uint16_t glyph, float pen, float s, float dy) {
+    forEachGlyph(utf8, direction, x, [&](const Typeface& face, uint16_t glyph, float pen, float s, float dy) {
       if (face.hasColourGlyphs()) {
         flush();
         Path none;
@@ -1333,10 +1391,11 @@ private:
    *  Font of the face would contend for. */
   std::shared_ptr<std::mutex> cacheLock_ = std::make_shared<std::mutex>();
   std::shared_ptr<std::map<uint16_t, float>> advances_ = std::make_shared<std::map<uint16_t, float>>();
-  /** Shaped strings, by their text: the bidi and shaping of a label done
-   *  once, not on each of the thirty draws a second it gets. */
-  std::shared_ptr<std::map<std::string, std::shared_ptr<const ShapedLine>>> shaped_ =
-      std::make_shared<std::map<std::string, std::shared_ptr<const ShapedLine>>>();
+  /** Shaped strings, by their text, for each BidiDirection: the bidi and
+   *  shaping of a label done once, not on each of the thirty draws a second
+   *  it gets. */
+  using ShapedLines = std::map<std::string, std::shared_ptr<const ShapedLine>>;
+  std::shared_ptr<std::array<ShapedLines, 3>> shaped_ = std::make_shared<std::array<ShapedLines, 3>>();
   /** Shared between copies of the same Font, so passing one by value does not
    *  rebuild every glyph. */
   using GlyphKey = std::pair<const void*, uint16_t>;

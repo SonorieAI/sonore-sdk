@@ -493,7 +493,14 @@ private:
         top.viewport = Rect(0.0f, 0.0f, out_.viewBox_.w > 0.0f ? out_.viewBox_.w : 100.0f,
                             out_.viewBox_.h > 0.0f ? out_.viewBox_.h : 100.0f);
         const Local local = applyElement(root, top);
-        if (local.display) renderChildren(root, top, 0, false);
+        if (local.display && local.opacity > 0.0f) {
+          const bool layer = local.opacity < 1.0f;
+          Rect size;
+          const Context outside = outsideRoot(root, top, size);
+          const bool bracket = beginGroup(root, outside, local, layer, 0, false, &size);
+          renderChildren(root, top, 0, false);
+          if (bracket) endGroup(layer);
+        }
       } else {
         // No <svg> at all: a fragment of shapes, drawn rather than refused --
         // what was here before read those too.
@@ -1176,7 +1183,6 @@ private:
       float opacity = 1.0f;
       int clipPath = -1;
       int mask = -1;
-      bool clipPathNamed = false; // named, even if to nothing that exists
       bool display = true;
       bool maskAlpha = false;     // mask-type: alpha
       Colour stopColour{0, 0, 0, 255};
@@ -1259,12 +1265,9 @@ private:
       } else if (name == "display") {
         local.display = value != "none";
       } else if (name == "clip-path") {
-        if (value != "none") {
-          local.clipPathNamed = true;
-          local.clipPath = lookupUrl(value);
-        }
+        local.clipPath = lookupUrl(value); // -1 for "none", which undoes an earlier one
       } else if (name == "mask") {
-        if (value != "none") local.mask = lookupUrl(value);
+        local.mask = lookupUrl(value);
       } else if (name == "mask-type") {
         local.maskAlpha = value == "alpha";
       } else if (name == "stop-color") {
@@ -1643,13 +1646,36 @@ private:
       }
       // No viewBox: the width and height, with their units, or nothing --
       // and then the bounds of what was drawn.
+      if (rootSize(root, box)) out_.viewBox_ = box;
+    }
+
+    /** The root's width and height, with their units, when it gives both. */
+    bool rootSize(int root, Rect& out) const {
       const Rect none;
       float w = 0.0f, h = 0.0f;
       const std::string& ws = attribute(root, "width");
       const std::string& hs = attribute(root, "height");
       if (!ws.empty() && ws.find('%') == std::string::npos) length(ws, Axis::X, none, w);
       if (!hs.empty() && hs.find('%') == std::string::npos) length(hs, Axis::Y, none, h);
-      if (w > 0.0f && h > 0.0f) out_.viewBox_ = Rect(0.0f, 0.0f, w, h);
+      if (!(w > 0.0f) || !(h > 0.0f)) return false;
+      out = Rect(0.0f, 0.0f, w, h);
+      return true;
+    }
+
+    /** What the root's own clip-path and mask are measured in: the space its
+     *  width and height are in, outside its viewBox -- where everything else
+     *  here is in the viewBox's units. A root that gives no size is taken to
+     *  be as large as its viewBox. `size` is that viewport's, and the box an
+     *  objectBoundingBox on the root means: a browser takes the root's own,
+     *  as CSS lays it out, not the artwork's. */
+    Context outsideRoot(int root, const Context& top, Rect& size) const {
+      Context outside = top;
+      if (!rootSize(root, size)) size = top.viewport;
+      outside.viewport = size;
+      Transform inverse;
+      if (placementTransform(out_.viewBox_, size, out_.placement_).invert(&inverse))
+        outside.transform = inverse.then(top.transform);
+      return outside;
     }
 
     // ── Walking the tree ───────────────────────────────────────────────────
@@ -1713,11 +1739,7 @@ private:
       const Local local = applyElement(node, ctx);
       if (!local.display) return;
       if (local.opacity <= 0.0f) return;
-      // A clip-path naming nothing that exists clips nothing -- what browsers
-      // do, though the letter of SVG 1.1 says the element is not drawn.
-      const int clip = local.clipPath >= 0 && nodes_[(size_t) local.clipPath].name == "clipPath"
-                           ? local.clipPath : -1;
-      const int mask = local.mask >= 0 && nodes_[(size_t) local.mask].name == "mask" ? local.mask : -1;
+      if (n.name == "use") placeUse(node, ctx);
 
       // Opacity: folded into the paints for a shape that has only one of
       // fill and stroke -- exact, and free. Anything else is a layer, or the
@@ -1732,18 +1754,7 @@ private:
           folded = local.opacity;
         }
       }
-      const bool bracket = layer || clip >= 0 || mask >= 0;
-      if (bracket) {
-        push(Op::Save);
-        if (clip >= 0) emitClip(clip, node, ctx, depth, inMask);
-        if (mask >= 0) emitMask(mask, node, ctx, depth, inMask);
-        if (layer) {
-          Op op;
-          op.kind = Op::BeginLayer;
-          op.opacity = local.opacity;
-          out_.ops_.push_back(op);
-        }
-      }
+      const bool bracket = beginGroup(node, ctx, local, layer, depth, inMask);
 
       if (isShape(n.name)) {
         if (ctx.style.visible) emitShape(node, ctx, folded, inMask);
@@ -1756,22 +1767,51 @@ private:
       } else if (n.name == "svg") {
         renderViewport(node, ctx, depth, inMask, Rect(0.0f, 0.0f, -1.0f, -1.0f));
       } else if (n.name == "switch") {
-        for (int child : n.children) {
-          const Node& c = nodes_[(size_t) child];
-          if (c.name == "foreignObject" || !attribute(child, "requiredExtensions").empty())
-            continue;
-          if (isNeverRendered(c.name)) continue;
-          render(child, ctx, depth + 1, inMask);
-          break;
-        }
+        const int child = switchChild(node);
+        if (child >= 0) render(child, ctx, depth + 1, inMask);
       } else {
         renderChildren(node, ctx, depth, inMask);
       }
 
-      if (bracket) {
-        if (layer) push(Op::EndLayer);
-        push(Op::Restore);
+      if (bracket) endGroup(layer);
+    }
+
+    /** The one child of a `<switch>` that is drawn, or -1. */
+    int switchChild(int node) const {
+      for (int child : nodes_[(size_t) node].children) {
+        const Node& c = nodes_[(size_t) child];
+        if (c.name == "foreignObject" || !attribute(child, "requiredExtensions").empty()) continue;
+        if (!isNeverRendered(c.name)) return child;
       }
+      return -1;
+    }
+
+    /** What an element's own clip-path, mask and opacity put round what it
+     *  draws; false, and nothing to end, when it has none. `box` is what
+     *  objectBoundingBox means where it is not to be measured. */
+    bool beginGroup(int node, const Context& ctx, const Local& local, bool layer, int depth, bool inMask,
+                    const Rect* box = nullptr) {
+      // A clip-path naming nothing that exists clips nothing -- what browsers
+      // do, though the letter of SVG 1.1 says the element is not drawn.
+      const int clip = local.clipPath >= 0 && nodes_[(size_t) local.clipPath].name == "clipPath"
+                           ? local.clipPath : -1;
+      const int mask = local.mask >= 0 && nodes_[(size_t) local.mask].name == "mask" ? local.mask : -1;
+      if (!layer && clip < 0 && mask < 0) return false;
+      push(Op::Save);
+      if (clip >= 0) emitClip(clip, node, ctx, depth, inMask, box);
+      if (mask >= 0) emitMask(mask, node, ctx, depth, inMask, box);
+      if (layer) {
+        Op op;
+        op.kind = Op::BeginLayer;
+        op.opacity = local.opacity;
+        out_.ops_.push_back(op);
+      }
+      return true;
+    }
+
+    void endGroup(bool layer) {
+      if (layer) push(Op::EndLayer);
+      push(Op::Restore);
     }
 
     void renderChildren(int node, const Context& ctx, int depth, bool inMask) {
@@ -1794,46 +1834,62 @@ private:
       return std::find(active_.begin(), active_.end(), node) != active_.end();
     }
 
-    void renderUse(int node, const Context& ctx, int depth, bool inMask) {
+    /** The element a `<use>` draws, or -1 where there is none or drawing it
+     *  would never end. */
+    int useTarget(int node) const {
       const int target = lookup(href(node));
-      if (target < 0 || expanding(target) || expanding(node)) return;
+      if (target < 0 || expanding(target) || expanding(node)) return -1;
       // Nor anything that contains the <use> itself.
       for (int up = node; up >= 0; up = nodes_[(size_t) up].parent)
-        if (up == target) return;
+        if (up == target) return -1;
+      return target;
+    }
+
+    /** A `<use>`'s x and y are the last step of its own transform, so its
+     *  clip-path and mask move with what it draws. */
+    void placeUse(int node, Context& ctx) const {
+      const float x = lengthAttr(node, "x", Axis::X, ctx.viewport);
+      const float y = lengthAttr(node, "y", Axis::Y, ctx.viewport);
+      ctx.transform = Transform::translation(x, y).then(ctx.transform);
+    }
+
+    /** The viewport a `<use>` gives a symbol or an `<svg>`: its width and
+     *  height, negative where it has none. */
+    Rect useSize(int node, const Context& ctx) const {
+      Rect size(0.0f, 0.0f, -1.0f, -1.0f);
+      if (hasAttribute(node, "width")) size.w = lengthAttr(node, "width", Axis::X, ctx.viewport, -1.0f);
+      if (hasAttribute(node, "height")) size.h = lengthAttr(node, "height", Axis::Y, ctx.viewport, -1.0f);
+      return size;
+    }
+
+    /** `ctx` has the `<use>`'s own properties, and its x and y, applied. */
+    void renderUse(int node, const Context& ctx, int depth, bool inMask) {
+      const int target = useTarget(node);
+      if (target < 0) return;
       // A symbol or an <svg> is read here rather than through render().
       const std::string& targetName = nodes_[(size_t) target].name;
       if ((targetName == "symbol" || targetName == "svg") && !spendReading(target)) return;
-      Context inner = ctx;
-      const float x = lengthAttr(node, "x", Axis::X, ctx.viewport);
-      const float y = lengthAttr(node, "y", Axis::Y, ctx.viewport);
-      inner.transform = Transform::translation(x, y).then(ctx.transform);
       active_.push_back(node);
       active_.push_back(target);
-      const std::string& name = nodes_[(size_t) target].name;
-      if (name == "symbol" || name == "svg") {
+      if (targetName == "symbol" || targetName == "svg") {
         // The <use>'s width and height size the symbol's viewport.
-        Rect size(0.0f, 0.0f, -1.0f, -1.0f);
-        if (hasAttribute(node, "width")) size.w = lengthAttr(node, "width", Axis::X, ctx.viewport, -1.0f);
-        if (hasAttribute(node, "height")) size.h = lengthAttr(node, "height", Axis::Y, ctx.viewport, -1.0f);
-        Context styled = inner;
+        const Rect size = useSize(node, ctx);
+        Context styled = ctx;
         const Local local = applyElement(target, styled);
-        if (local.display && local.opacity > 0.0f) {
+        Rect area;
+        Context content;
+        if (local.display && local.opacity > 0.0f && enterViewport(target, styled, size, area, content)) {
           const bool layer = local.opacity < 1.0f;
-          if (layer) {
-            push(Op::Save);
-            Op op;
-            op.kind = Op::BeginLayer;
-            op.opacity = local.opacity;
-            out_.ops_.push_back(op);
-          }
+          // Its own clip-path and mask are in the units its content is drawn
+          // in, inside its viewBox, as Chrome has them.
+          Rect box;
+          if (local.clipPath >= 0 || local.mask >= 0) box = contentBounds(target, content, depth + 1);
+          const bool bracket = beginGroup(target, content, local, layer, depth + 1, inMask, &box);
           renderViewport(target, styled, depth + 1, inMask, size);
-          if (layer) {
-            push(Op::EndLayer);
-            push(Op::Restore);
-          }
+          if (bracket) endGroup(layer);
         }
       } else {
-        render(target, inner, depth + 1, inMask);
+        render(target, ctx, depth + 1, inMask);
       }
       active_.pop_back();
       active_.pop_back();
@@ -1845,8 +1901,27 @@ private:
      * has the element's own properties applied already; `size` is a `<use>`'s
      * width and height, negative where it gave none.
      */
-    void renderViewport(int node, const Context& ctx, int depth, bool inMask, Rect size) {
-      const Context& outer = ctx;
+    void renderViewport(int node, const Context& ctx, int depth, bool inMask, const Rect& size) {
+      Rect area;
+      Context content;
+      if (!enterViewport(node, ctx, size, area, content)) return;
+      // overflow: hidden, the default for every viewport but the root's --
+      // which the area clips.
+      const std::string& overflow = attribute(node, "overflow");
+      const bool clips = !(overflow == "visible" || overflow == "auto");
+      if (clips) {
+        push(Op::Save);
+        Path rect;
+        rect.addRect(area);
+        pushClipPath(rect.transformed(ctx.transform), FillRule::NonZero);
+      }
+      renderChildren(node, content, depth, inMask);
+      if (clips) push(Op::Restore);
+    }
+
+    /** Where a viewport is, in the user space it stands in, and what its
+     *  children inherit; false for one with no area, which draws nothing. */
+    bool enterViewport(int node, const Context& outer, const Rect& size, Rect& area, Context& content) const {
       // The x/y of a nested <svg> place it; a symbol's are its <use>'s.
       const bool nested = nodes_[(size_t) node].name == "svg";
       const float x = nested ? lengthAttr(node, "x", Axis::X, outer.viewport) : 0.0f;
@@ -1855,34 +1930,20 @@ private:
       float h = size.h >= 0.0f ? size.h : lengthAttr(node, "height", Axis::Y, outer.viewport, -1.0f);
       if (w < 0.0f) w = outer.viewport.w; // 100%
       if (h < 0.0f) h = outer.viewport.h;
-      if (!(w > 0.0f) || !(h > 0.0f)) return;
+      if (!(w > 0.0f) || !(h > 0.0f)) return false;
+      area = Rect(x, y, w, h);
 
       Rect box;
       Transform inside = Transform::translation(x, y);
       Rect viewport(0.0f, 0.0f, w, h);
       if (viewBoxOf(node, box)) {
-        inside = placementTransform(box, Rect(x, y, w, h),
-                                    parsePlacement(attribute(node, "preserveAspectRatio")));
+        inside = placementTransform(box, area, parsePlacement(attribute(node, "preserveAspectRatio")));
         viewport = Rect(0.0f, 0.0f, box.w, box.h);
       }
-      // overflow: hidden, the default for every viewport but the root's --
-      // which the area clips.
-      const std::string& overflow = attribute(node, "overflow");
-      const bool clips = !(overflow == "visible" || overflow == "auto");
-      if (clips) {
-        push(Op::Save);
-        Path rect;
-        rect.addRect(Rect(x, y, w, h));
-        pushClipPath(rect.transformed(ctx.transform), FillRule::NonZero);
-      }
-      Context content = ctx;
-      content.transform = inside.then(ctx.transform);
+      content = outer;
+      content.transform = inside.then(outer.transform);
       content.viewport = viewport;
-      for (int child : nodes_[(size_t) node].children) {
-        if (exhausted_) break;
-        render(child, content, depth + 1, inMask);
-      }
-      if (clips) push(Op::Restore);
+      return true;
     }
 
     /** A clip with one shape: Graphics clips to it directly. */
@@ -2218,17 +2279,53 @@ private:
 
     // ── Clips and masks ────────────────────────────────────────────────────
 
-    /** The bounds of what an element draws, in its own user space -- what
-     *  objectBoundingBox means for a group. */
-    Rect elementBounds(int node, const Context& ctx, int depth) const {
+    /** A box that grows to hold each one added to it. */
+    struct Extent {
       float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-      boundsInto(node, Transform(), ctx.viewport, depth, x0, y0, x1, y1);
-      if (x1 < x0) return Rect();
-      return Rect(x0, y0, x1 - x0, y1 - y0);
+      void add(const Rect& b) {
+        x0 = (std::min)(x0, b.x);
+        y0 = (std::min)(y0, b.y);
+        x1 = (std::max)(x1, b.right());
+        y1 = (std::max)(y1, b.bottom());
+      }
+      Rect box() const { return x1 < x0 ? Rect() : Rect(x0, y0, x1 - x0, y1 - y0); }
+    };
+
+    /** The bounds of what an element draws, in its own user space -- what
+     *  objectBoundingBox means for a group. `ctx` has the element's own
+     *  properties applied. */
+    Rect elementBounds(int node, const Context& ctx, int depth) {
+      Context own = ctx;
+      own.transform = Transform();
+      Extent e;
+      boundsInto(node, own, depth, Rect(0.0f, 0.0f, -1.0f, -1.0f), e);
+      return e.box();
     }
 
-    void boundsInto(int node, const Transform& t, const Rect& viewport, int depth, float& x0,
-                    float& y0, float& x1, float& y1) const {
+    /** The bounds of what a viewport's children draw, in their own space:
+     *  `content` is the context enterViewport gave for them. */
+    Rect contentBounds(int node, const Context& content, int depth) {
+      Context own = content;
+      own.transform = Transform();
+      Extent e;
+      for (int child : nodes_[(size_t) node].children) boundsOfChild(child, own, depth + 1, e);
+      return e.box();
+    }
+
+    /** What render() would draw of an element -- the same children, reached
+     *  the same way -- added to `e` by its geometry: a clip, a mask or an
+     *  opacity on it changes nothing, and display="none" leaves it out. */
+    void boundsOfChild(int node, const Context& parent, int depth, Extent& e) {
+      if (depth > kMaxDepth || exhausted_ || isNeverRendered(nodes_[(size_t) node].name)) return;
+      Context ctx = parent;
+      if (!applyElement(node, ctx).display) return;
+      if (nodes_[(size_t) node].name == "use") placeUse(node, ctx);
+      boundsInto(node, ctx, depth, Rect(0.0f, 0.0f, -1.0f, -1.0f), e);
+    }
+
+    /** `ctx` has the element's own properties applied; `size` is as for
+     *  renderViewport. */
+    void boundsInto(int node, const Context& ctx, int depth, const Rect& size, Extent& e) {
       if (depth > kMaxDepth || exhausted_) return;
       const Node& n = nodes_[(size_t) node];
       // Paid for as drawing it is, from an allowance of its own: a group
@@ -2242,31 +2339,46 @@ private:
       }
       if (isShape(n.name)) {
         Path p;
-        if (!buildShape(node, viewport, p)) return;
-        const Rect b = geometryBounds(p.transformed(t));
-        x0 = (std::min)(x0, b.x);
-        y0 = (std::min)(y0, b.y);
-        x1 = (std::max)(x1, b.right());
-        y1 = (std::max)(y1, b.bottom());
-        return;
-      }
-      if (n.name == "g" || n.name == "a" || n.name == "switch")
-        for (int child : n.children) {
-          Transform ct = t;
-          const std::string& tr = attribute(child, "transform");
-          if (!tr.empty()) ct = parseTransform(tr).then(t);
-          boundsInto(child, ct, viewport, depth + 1, x0, y0, x1, y1);
+        if (buildShape(node, ctx.viewport, p)) e.add(geometryBounds(p.transformed(ctx.transform)));
+      } else if (n.name == "text") {
+        for (const TextRun& r : layoutText(node, ctx))
+          if (!r.path.isEmpty()) e.add(geometryBounds(r.path.transformed(ctx.transform)));
+      } else if (n.name == "use") {
+        const int target = useTarget(node);
+        if (target < 0) return;
+        const std::string& targetName = nodes_[(size_t) target].name;
+        active_.push_back(node);
+        active_.push_back(target);
+        if (targetName == "symbol" || targetName == "svg") {
+          Context styled = ctx;
+          if (applyElement(target, styled).display) boundsInto(target, styled, depth + 1, useSize(node, ctx), e);
+        } else {
+          boundsOfChild(target, ctx, depth + 1, e);
         }
+        active_.pop_back();
+        active_.pop_back();
+      } else if (n.name == "svg" || n.name == "symbol") {
+        Rect area;
+        Context content;
+        if (!enterViewport(node, ctx, size, area, content)) return;
+        for (int child : n.children) boundsOfChild(child, content, depth + 1, e);
+      } else if (n.name == "switch") {
+        const int child = switchChild(node);
+        if (child >= 0) boundsOfChild(child, ctx, depth + 1, e);
+      } else if (n.name == "g" || n.name == "a") {
+        for (int child : n.children) boundsOfChild(child, ctx, depth + 1, e);
+      }
     }
 
-    void emitClip(int clip, int element, const Context& ctx, int depth, bool inMask) {
+    void emitClip(int clip, int element, const Context& ctx, int depth, bool inMask, const Rect* box) {
       if (expanding(clip)) return;
       // The clip's coordinates: the element's user space, or its bounding
       // box when clipPathUnits says so -- and the clipPath's own transform.
       Transform base = ctx.transform;
       if (attribute(clip, "clipPathUnits") == "objectBoundingBox") {
         const std::string& elementName = nodes_[(size_t) element].name;
-        const Rect b = isShape(elementName) ? shapeBounds(element, ctx)
+        const Rect b = box                      ? *box
+                       : isShape(elementName)  ? shapeBounds(element, ctx)
                        : elementName == "text" ? textBounds(element, ctx)
                                                : elementBounds(element, ctx, depth);
         if (!(b.w > 0.0f) || !(b.h > 0.0f)) {
@@ -2358,11 +2470,11 @@ private:
       return geometryBounds(p);
     }
 
-    void emitMask(int mask, int element, const Context& ctx, int depth, bool) {
+    void emitMask(int mask, int element, const Context& ctx, int depth, bool, const Rect* known) {
       if (expanding(mask)) return;
       const bool elementIsShape = isShape(nodes_[(size_t) element].name);
-      Rect box;
-      bool haveBox = false;
+      Rect box = known ? *known : Rect();
+      bool haveBox = known != nullptr;
       auto needBox = [&]() -> const Rect& {
         if (!haveBox) {
           box = elementIsShape                                    ? shapeBounds(element, ctx)

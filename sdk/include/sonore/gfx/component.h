@@ -2180,6 +2180,8 @@ private:
    * Snapshotted before any is called, and each checked against the live set
    * before its call -- a listener's handler may destroy another listener, or
    * the component; what it cannot do is make this call into freed memory.
+   * Once the component is gone the rest are not told: the event is about it,
+   * and its `eventComponent` would point at what was freed.
    * Nothing at all happens while no listener is attached anywhere.
    */
   template <typename Fn>
@@ -2191,8 +2193,11 @@ private:
       for (const auto& entry : c->mouseListeners())
         if (c == target || entry.second) told.push_back(entry.first);
     const std::vector<MouseListener*>& live = detail::liveMouseListeners();
-    for (MouseListener* l : told)
+    detail::DeletionWatch alive(target);
+    for (MouseListener* l : told) {
+      if (alive.deleted) return;
       if (std::find(live.begin(), live.end(), l) != live.end()) fn(*l);
+    }
   }
 
   void updateDragTarget(Point rootPos) {
