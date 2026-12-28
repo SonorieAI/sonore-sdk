@@ -958,6 +958,167 @@ static void testHostsControls() {
   slider.removeChild(&inside);
 }
 
+/** Every parameter's change swaps the panel the controls are in, as a plugin
+ *  that shows other controls for another mode does. The attachments were used
+ *  after: ASan reads it, and the host's gestures show it. */
+static void testPanelSwappedByItsControl() {
+  std::printf("\n-- a panel swapped by one of its own controls --\n");
+  using State = AudioProcessorValueTreeState;
+  struct Panel : gfx::Widget {
+    gfx::Button bypass{"Bypass"};
+    gfx::ComboBox mode;
+    gfx::Slider gain{gfx::Slider::Style::LinearHorizontal};
+    State::ButtonAttachment b;
+    State::ComboBoxAttachment m;
+    State::SliderAttachment g;
+    explicit Panel(State& s) : b(s, "bypass", bypass), m(s, "mode", mode), g(s, "gain", gain) {
+      addChild(&bypass);
+      addChild(&mode);
+      addChild(&gain);
+      bypass.setBounds({0, 0, 80, 24});
+      mode.setBounds({0, 30, 80, 24});
+      gain.setBounds({0, 60, 200, 24});
+    }
+  };
+  struct Editor : gfx::Widget, State::Listener {
+    State& state;
+    std::unique_ptr<Panel> panel;
+    int swaps = 0;
+    explicit Editor(State& s) : state(s) {
+      setBounds({0, 0, 300, 200});
+      build();
+      for (const char* id : {"bypass", "mode", "gain"}) state.addParameterListener(id, this);
+    }
+    ~Editor() override {
+      for (const char* id : {"bypass", "mode", "gain"}) state.removeParameterListener(id, this);
+    }
+    void build() {
+      panel = std::make_unique<Panel>(state);
+      addChild(panel.get());
+      panel->setBounds(localBounds());
+    }
+    void parameterChanged(const std::string&, float) override {
+      ++swaps;
+      panel.reset();
+      build();
+    }
+  };
+  UndoHistory undo;
+  State state(&undo, "PARAMETERS", makeLayout());
+  FakeHost host;
+  state.connectToHost(host.link());
+  for (int i = 0; i < kCount; ++i) host.values[i] = state.parameterAt(i)->rawValue().load();
+  Editor editor(state);
+  gfx::MouseRouter router(editor);
+  const auto key = [&](gfx::Component& c, int code) {
+    router.setFocus(&c);
+    gfx::KeyPress k;
+    k.keyCode = code;
+    router.keyPressed(k);
+  };
+  const auto heard = [&] {
+    std::string all;
+    for (const auto& e : host.log) all += e + " ";
+    host.log.clear();
+    return all;
+  };
+  router.mouseDown({10, 10});
+  router.mouseUp({10, 10});
+  check(editor.swaps == 1 && heard() == "B2 S2=1 E2 " && editor.panel->bypass.isToggled(),
+        "a switch clicked: one whole edit, and the new panel shows it");
+  key(editor.panel->mode, gfx::KeyPress::Down);
+  check(editor.swaps == 2 && heard() == "B3 S3=2 E3 " && editor.panel->mode.selectedIndex() == 2, "a choice stepped");
+  key(editor.panel->gain, gfx::KeyPress::Down);
+  const std::string stepped = heard();
+  check(editor.swaps == 3 && stepped.compare(0, 3, "B0 ") == 0 && stepped.compare(stepped.size() - 3, 3, "E0 ") == 0,
+        ("a slider stepped with a key: " + stepped).c_str());
+  check(editor.panel->g.binding()->setFromText("-12") && editor.swaps == 4 && heard() == "B0 S0=-12 E0 " &&
+            approx(editor.panel->gain.value(), toNormalisedValue(state.parameterAt(kGain)->info(), -12.0f)),
+        "a value typed");
+  router.mouseDown({100, 70});
+  router.mouseMove({140, 70});
+  router.mouseMove({180, 70});
+  router.mouseUp({180, 70});
+  const std::string dragged = heard();
+  int open = 0;
+  for (const char c : dragged) open += c == 'B' ? 1 : c == 'E' ? -1 : 0;
+  check(open == 0, ("a slider dragged: every edit begun is ended, " + dragged).c_str());
+  state.setParameterValue(kRes, 0.5f);
+  state.setParameterValue(kVoices, 4.0f);
+  check(state.undo() && state.getRawParameterValue("voices")->load() == 8.0f &&
+            state.getRawParameterValue("res")->load() == 0.5f,
+        "and the edits after are undo steps of their own");
+}
+
+/** What a control showed for one parameter, given another or left alone. */
+static void testControlGivenAnother() {
+  std::printf("\n-- a control given another parameter --\n");
+  static const char* const kPlaces[] = {"Pre", "Post"};
+  static const ParamInfo kParams[] = {
+      {"gain", "Gain", "dB", -60.0f, 12.0f, 0.0f, 0},
+      {"mix", "Mix", "%", 0.0f, 100.0f, 50.0f, 0},
+      {"route", "Route", "", 0.0f, 1.0f, 0.0f, 2, nullptr, kPlaces, 2},
+      {"mute", "Mute", "", 0.0f, 1.0f, 0.0f, 2},
+  };
+  float values[4] = {-60.0f, 90.0f, 1.0f, 0.0f};
+  int open[4] = {}, outside = 0;
+  gfx::EditorHost host;
+  host.getParameter = [&](int i) { return values[i]; };
+  host.setParameter = [&](int i, float v) {
+    values[i] = v;
+    outside += open[i] == 1 ? 0 : 1;
+  };
+  host.beginGesture = [&](int i) { ++open[i]; };
+  host.endGesture = [&](int i) { --open[i]; };
+  for (const bool newFirst : {false, true}) {
+    values[0] = -60.0f;
+    values[1] = 90.0f;
+    outside = 0;
+    gfx::Widget root;
+    root.setBounds({0, 0, 300, 300});
+    gfx::Slider knob(gfx::Slider::Style::Rotary);
+    root.addChild(&knob);
+    knob.setBounds({0, 0, 60, 60});
+    gfx::MouseRouter router(root);
+    auto bound = std::make_unique<gfx::SliderAttachment>(knob, kParams[0], 0, host);
+    router.mouseDown({30, 30});
+    router.mouseMove({30, 28});
+    if (!newFirst) bound.reset();
+    bound = std::make_unique<gfx::SliderAttachment>(knob, kParams[1], 1, host);
+    router.mouseMove({30, 27});
+    router.mouseUp({30, 27});
+    check(values[1] == 90.0f && outside == 0 && open[0] == 0 && open[1] == 0,
+          newFirst ? "and when the new attachment is made before the old one goes"
+                   : "a drag ends with its parameter, and the next one is left where it is");
+    router.mouseDown({30, 30});
+    router.mouseMove({30, 20});
+    router.mouseUp({30, 20});
+    check(values[1] > 90.0f && outside == 0 && open[1] == 0, "the next press drags that one");
+  }
+  {
+    gfx::Slider knob(gfx::Slider::Style::Rotary);
+    auto bound = std::make_unique<gfx::SliderAttachment>(knob, kParams[0], 0, host);
+    const bool said = knob.accessibleInfo().value.find("dB") != std::string::npos;
+    bound.reset();
+    knob.setValue(0.25f);
+    check(said && knob.accessibleInfo().value == "25%", "the text a reader was given goes with the attachment");
+  }
+
+  gfx::Button button("Mute it");
+  auto on = std::make_unique<gfx::ButtonAttachment>(button, kParams[2], 2, host);
+  check(button.label() == "Post" && button.accessibleInfo().value == "Post", "a switch shows its value's name");
+  on = std::make_unique<gfx::ButtonAttachment>(button, kParams[3], 3, host);
+  check(button.label() == "Mute it" && button.accessibleInfo().value != "Post",
+        ("given one with no names, it has its own label again: " + button.label()).c_str());
+  on = std::make_unique<gfx::ButtonAttachment>(button, kParams[2], 2, host);
+  on.reset();
+  check(button.label() == "Mute it" && button.accessibleInfo().value != "Post", "and with none at all");
+  on = std::make_unique<gfx::ButtonAttachment>(button, kParams[2], 2, host);
+  button.setLabel("Mine");
+  on.reset();
+  check(button.label() == "Mine", "a label set meanwhile stays");
+}
+
 // ── PluginHostType ──────────────────────────────────────────────────────────
 
 static void testHostType() {
@@ -1834,6 +1995,8 @@ int main(int argc, char** argv) {
   testStateBagLarge();
   testMeters();
   testHostsControls();
+  testPanelSwappedByItsControl();
+  testControlGivenAnother();
   testHostType();
   if (argc < 2) {
     check(false, "no LADSPA test library given: plugin_state_test <ladspa_gain_plugin library>");

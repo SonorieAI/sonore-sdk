@@ -1199,6 +1199,115 @@ static void testUiaActions() {
   DestroyWindow(hostWindow);
 }
 
+/** A screen reader's SetFocus on a control of a plugin in a host's window, and
+ *  what the user then does with the keys. The window took the keyboard for it
+ *  and handed it back to the host on the next tick, the control being no text
+ *  field, so the keys that work a knob never reached it. */
+static void testReaderFocusKeepsTheKeyboard() {
+  using namespace sonore;
+  using namespace sonore::gfx;
+  std::printf("\n-- a reader's focus in a host's window --\n");
+  WNDCLASSW hostClass{};
+  hostClass.lpfnWndProc = DefWindowProcW;
+  hostClass.hInstance = GetModuleHandleW(nullptr);
+  hostClass.lpszClassName = L"SonoreReaderFocusHost";
+  RegisterClassW(&hostClass);
+  HWND host = CreateWindowExW(0, L"SonoreReaderFocusHost", L"", WS_OVERLAPPEDWINDOW, 0, 0, 260, 200, nullptr, nullptr,
+                              hostClass.hInstance, nullptr);
+  Component page;
+  Slider cutoff(Slider::Style::LinearHorizontal), reso(Slider::Style::LinearHorizontal);
+  Button bypass("Bypass");
+  bypass.setToggleable(true);
+  Component* all[] = {&cutoff, &reso, &bypass};
+  const char* names[] = {"Cutoff", "Reso", "Bypass"};
+  for (int i = 0; i < 3; ++i) {
+    all[i]->setBounds({10.0f, 10.0f + (float) i * 30.0f, 200.0f, 20.0f});
+    all[i]->setAccessibleName(names[i]);
+    page.addChild(all[i]);
+  }
+  NativeWindow window;
+  if (!host || !window.open(host, page, 240, 120)) {
+    check(false, "a plugin opens in a host");
+    if (host) DestroyWindow(host);
+    return;
+  }
+  ShowWindow(host, SW_SHOWNOACTIVATE);
+  SetActiveWindow(host);
+  SetFocus(host);
+  HWND hwnd = (HWND) window.handle();
+  const auto readerFocuses = [&](const char* name) {
+    std::atomic<bool> done{false};
+    HRESULT result = E_FAIL;
+    std::thread reader([&] {
+      CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+      IUIAutomation* automation = nullptr;
+      IUIAutomationElement *root = nullptr, *control = nullptr;
+      IUIAutomationCondition* named = nullptr;
+      CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                       (void**) &automation);
+      if (automation) automation->ElementFromHandle(hwnd, &root);
+      VARIANT v;
+      v.vt = VT_BSTR;
+      v.bstrVal = uia::toBstr(name);
+      if (root) automation->CreatePropertyCondition(UIA_NamePropertyId, v, &named);
+      if (named) root->FindFirst(TreeScope_Descendants, named, &control);
+      VariantClear(&v);
+      if (control) result = control->SetFocus();
+      if (control) control->Release();
+      if (named) named->Release();
+      if (root) root->Release();
+      if (automation) automation->Release();
+      CoUninitialize();
+      done = true;
+    });
+    while (!done.load()) {
+      pump();
+      Sleep(2);
+    }
+    reader.join();
+    for (int i = 0; i < 3; ++i) SendMessageW(hwnd, WM_TIMER, 1, 0); // the window's own ticks since
+    return result;
+  };
+  // To whoever has the keyboard, as Windows sends it.
+  const auto key = [](WPARAM vk) {
+    SendMessageW(GetFocus(), WM_KEYDOWN, vk, 0);
+    SendMessageW(GetFocus(), WM_KEYUP, vk, 0);
+  };
+
+  HRESULT hr = readerFocuses("Cutoff");
+  check(SUCCEEDED(hr) && window.router()->focused() == &cutoff && GetFocus() == hwnd,
+        "a knob a reader moves to has the keyboard, and keeps it");
+  key(VK_RIGHT);
+  const float once = cutoff.value();
+  key(VK_RIGHT);
+  check(once > 0.0f && cutoff.value() > once, "each arrow key moves it");
+  key(VK_TAB);
+  check(window.router()->focused() == &reso && GetFocus() == hwnd, "Tab goes on to the next");
+  key(VK_RIGHT);
+  check(reso.value() > 0.0f, "which the keys move too");
+  const float s = window.scale();
+  const LPARAM onReso = at((int) (110 * s), (int) (50 * s));
+  SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, onReso);
+  SendMessageW(hwnd, WM_LBUTTONUP, 0, onReso);
+  check(GetFocus() == host, "a click gives the keyboard back to the host, as ever");
+
+  hr = readerFocuses("Bypass");
+  key(VK_RETURN);
+  const bool on = bypass.isToggled();
+  key(VK_RETURN);
+  check(SUCCEEDED(hr) && on && !bypass.isToggled() && GetFocus() == hwnd, "a switch hears its key each time");
+  SetFocus(host); // the user goes back to it
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  SetFocus(hwnd);
+  window.router()->setFocus(&cutoff);
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == host, "and once the user has gone back to the host, it is as if no reader had been");
+
+  window.close();
+  for (Component* c : all) page.removeChild(c);
+  DestroyWindow(host);
+}
+
 /** A press, and what Windows sends for the next one, and for a third. */
 /** Counts a press that ended off the component, which is no click. */
 struct HeldPad : Component {
@@ -2340,6 +2449,7 @@ int main() {
   }
 
   testUiaActions(); // first: its client has a setting the first one in a process decides
+  testReaderFocusKeepsTheKeyboard();
   testUiaProvider();
   testUiaEvents();
   testMenuOnAScaledDisplay();

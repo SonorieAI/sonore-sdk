@@ -493,8 +493,10 @@ public:
    *  colour opaque, which calls onChange if it was not. */
   void setFlags(int flags) {
     flags_ = flags;
+    detail::DeletionWatch alive(this); // onChange may, here and as the hex field goes
     if (!(flags_ & showAlphaChannel) && colour_.a != 255) setCurrentColour(colour_.withAlpha(255));
-    applyFlags();
+    if (!alive.deleted) applyFlags();
+    if (alive.deleted) return;
     resized();
     repaint();
   }

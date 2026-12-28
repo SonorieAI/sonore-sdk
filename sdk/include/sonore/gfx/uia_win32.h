@@ -797,6 +797,14 @@ public:
     lastValueMs_ = nowMs;
   }
 
+  /** Whether a reader gave this window the keyboard for the control it moved
+   *  to, a knob as much as a text field: the window then keeps it, and does not
+   *  hand it back to the host for want of a caret. Until the user clicks, or
+   *  goes elsewhere, which the window says with forgetReader(). On the window's
+   *  thread. */
+  bool readerHasKeyboard() const { return readerHasKeyboard_; }
+  void forgetReader() { readerHasKeyboard_ = false; }
+
   int firstTopLevel() const { return firstChildOf(-1); }
   int lastTopLevel() const { return lastChildOf(-1); }
 
@@ -843,6 +851,7 @@ private:
             const HWND has = ::GetFocus();
             if (takesFocus_ && has != hwnd_ && !(has && IsChild(hwnd_, has))) ::SetFocus(hwnd_);
             if (content_) router_->setFocus(control);
+            readerHasKeyboard_ = takesFocus_ && content_ && router_->focused() != nullptr;
             done = true;
           }
           break;
@@ -865,6 +874,7 @@ private:
   Component* content_; // the window thread's alone
   MouseRouter* router_ = nullptr; // and these
   bool takesFocus_ = false;
+  bool readerHasKeyboard_ = false;
   std::string name_;
   DWORD uiThread_;
   mutable std::mutex lock_; // over snapshot_, ids_, requests_ and open_

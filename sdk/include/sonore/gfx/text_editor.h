@@ -114,7 +114,9 @@ public:
    *  change. */
   bool setAccessibleText(const std::string& utf8) override {
     if (!isEnabled() || readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     return replaceInputRange(0, text_.size(), fromUtf8(utf8));
   }
 
@@ -320,7 +322,9 @@ public:
     const KeyPress key = detail::textFieldKey(pressed);
     // An input method consumes the keys while it composes; one that reaches
     // the field anyway commits the composition before it edits anything.
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
 
     switch (key.keyCode) {
       case KeyPress::Left:
@@ -450,7 +454,9 @@ public:
   void focusLost() override {
     // What was being composed is what the user was typing: committed, as
     // every platform's own fields do, before the value is reported.
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     // The other way a person commits a value: type it, then click elsewhere. A
     // field that only reported on Return would silently discard that. Last:
     // the handler is its owner's code, and committing a colour or a file name
@@ -464,7 +470,9 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     history_.endRun();
     const int at = indexAt(e.position.x);
     // A double click selects everything, which for a single-line field is what
@@ -623,7 +631,9 @@ private:
 
   bool stepHistory(bool back) {
     if (readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     if (!history_.step(back, text_, &caret_)) return false;
     selectionAnchor_ = caret_;
     report();

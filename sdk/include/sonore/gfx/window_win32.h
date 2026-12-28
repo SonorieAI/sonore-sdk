@@ -564,6 +564,10 @@ public:
    * buttons want keyboard focus too (for Tab), and a plugin that grabbed the
    * keyboard whenever a knob moved would swallow the host's space bar. So the
    * test is the caret: a component that has one is being typed into.
+   *
+   * A screen reader that moves the focus to a knob is the exception: its user
+   * works the knob with the keys, so the keyboard stays until a click, or until
+   * they go back to the host themselves.
    */
   void syncKeyboardFocus() {
     if (isPopup_ || !hwnd_ || !router_) return;
@@ -574,7 +578,8 @@ public:
     const HWND has = GetFocus();
     if (typing && has != hwnd_) {
       SetFocus(hwnd_);
-    } else if (!typing && has == hwnd_) {
+    } else if (!typing && has == hwnd_ &&
+               !(focused && uiaRoot_ && uiaRoot_->readerHasKeyboard())) {
       // Back to the window we live in -- the host's. A standalone's window
       // has no parent and simply keeps it.
       if (HWND parent = GetParent(hwnd_)) SetFocus(parent);
@@ -954,6 +959,7 @@ private:
           if (tick) tick();
           if (!session->open) return 0;
           self->inTick_ = false;
+          if (self->uiaRoot_ && GetFocus() != hwnd) self->uiaRoot_->forgetReader(); // the user has left
           self->followFocus();
           if (!session->open) return 0;
           // And repaint if the tick changed anything. Without this the clock
@@ -1073,7 +1079,10 @@ private:
         detail::noteWin32Mouse(PointerSample::Phase::Down, self->pointOf(lp));
         router.mouseDown(self->pointOf(lp), self->countClick(msg == WM_LBUTTONDBLCLK, lp), shiftHeld(),
                                  ctrlHeld(), altHeld());
-        if (session->open) self->syncKeyboardFocus();
+        if (session->open) {
+          if (self->uiaRoot_) self->uiaRoot_->forgetReader();
+          self->syncKeyboardFocus();
+        }
         return settled();
       }
       // ── An input method is about to compose ─────────────────────────────
@@ -1347,7 +1356,10 @@ private:
                 router, hwnd, msg, wp,
                 [self](int x, int y) { return self->backing_.toLogical(x, y); }, shiftHeld(),
                 ctrlHeld(), altHeld())) {
-          if (session->open && msg == WM_POINTERDOWN) self->syncKeyboardFocus();
+          if (session->open && msg == WM_POINTERDOWN) {
+            if (self->uiaRoot_) self->uiaRoot_->forgetReader();
+            self->syncKeyboardFocus();
+          }
           if (session->open && msg == WM_POINTERUP) self->followFocus(/*acted=*/true);
           return settled();
         }

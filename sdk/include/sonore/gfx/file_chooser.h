@@ -255,13 +255,17 @@ public:
   }
 
   /** Read a folder and show it. False, with nothing changed, for a path that
-   *  is not a readable folder. */
+   *  is not a readable folder; false too when a handler told of it deleted
+   *  this list. */
   bool setDirectory(const std::string& directory) {
     if (directory.empty() || !isDirectory(directory)) return false;
+    detail::DeletionWatch here(this);
     directory_ = directory;
     reload(std::string());
-    if (onDirectoryChanged) onDirectoryChanged(directory_);
-    return true;
+    if (here.deleted) return false;
+    const std::function<void(const std::string&)> tell = onDirectoryChanged;
+    if (tell) tell(std::string(directory_));
+    return !here.deleted;
   }
   /** The folder shown, as setDirectory was given it; empty before the first. */
   const std::string& directory() const { return directory_; }
@@ -383,9 +387,10 @@ private:
     list_.setItems(std::move(names));
     list_.setRowHeight(kRowHeight);
     list_.drawRow = [this](Graphics& g, int row, const Rect& area, bool selected) { drawEntry(g, row, area, selected); };
+    repaint();
+    // Last: whoever hears of the selection may delete this list.
     if (!keepSelected.empty()) selectFile(keepSelected);
     else selectionMoved(-1);
-    repaint();
   }
 
   void drawEntry(Graphics& g, int row, const Rect& area, bool selected) {
@@ -408,8 +413,9 @@ private:
   void selectionMoved(int row) {
     const std::string path = row >= 0 && row < (int) entries_.size() ? entries_[(size_t) row].path : std::string();
     const bool isFile = row >= 0 && row < (int) entries_.size() && !entries_[(size_t) row].isDirectory;
+    detail::DeletionWatch here(this); // a preview of the plugin's own may delete it
     if (preview_) preview_->selectedFileChanged(isFile ? path : std::string());
-    if (onSelectionChange) onSelectionChange(path);
+    if (!here.deleted && onSelectionChange) onSelectionChange(path);
   }
 
   void choose(int row) {
@@ -464,7 +470,9 @@ public:
     tree().onSelectionChange = [this, inner](TreeNode* node) {
       if (preview_) {
         const std::string path = node ? node->id : std::string();
+        detail::DeletionWatch here(this); // as in FileListComponent
         preview_->selectedFileChanged(!path.empty() && !isDirectory(path) ? path : std::string());
+        if (here.deleted) return;
       }
       if (inner) inner(node);
     };
@@ -622,8 +630,9 @@ public:
     coverParent();
     setVisible(true);
     resized();
-    if (MouseRouter* r = routerFor(this)) r->setFocus(mode_ == Mode::saveFile ? (Component*) &filename_ : &list_.list());
     repaint();
+    // Last: see AlertOverlay::show.
+    if (MouseRouter* r = routerFor(this)) r->setFocus(mode_ == Mode::saveFile ? (Component*) &filename_ : &list_.list());
     return true;
   }
 

@@ -148,8 +148,10 @@ public:
     editor_.setText(text_);
     editor_.setVisible(true);
     editor_.selectAll();
-    if (MouseRouter* r = routerFor(this)) r->setFocus(&editor_);
     repaint();
+    // Last: another box that loses the keyboard commits, and what its owner
+    // does about that may be to rebuild the editor around both.
+    if (MouseRouter* r = routerFor(this)) r->setFocus(&editor_);
   }
 
   /** Escape, or losing the ability to edit. The typed text is discarded and the

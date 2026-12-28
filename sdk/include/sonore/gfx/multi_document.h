@@ -366,12 +366,16 @@ public:
     const bool focusWasInside = router && isInside(router->focused());
     active_ = document;
     touch(document);
-    applyArrangement();
+    // What the field that loses the keyboard does about it may take the panel
+    // away, or bring another document forward, which has then been told of.
+    detail::DeletionWatch alive(this);
+    if (!applyArrangement() || active_ != document) return;
     // The keyboard follows a document brought forward from the keyboard --
     // Ctrl+Tab that left the keys in the old document would be no switch at
     // all.
     if (focusWasInside && router && !isInside(router->focused(), document))
       router->setFocus(firstFocusable(document));
+    if (alive.deleted || active_ != document) return;
     if (onActiveDocumentChanged) onActiveDocumentChanged(active_);
   }
 
@@ -458,7 +462,8 @@ public:
   // ── Component ────────────────────────────────────────────────────────────
 
   /** Re-lays the documents for the new size: the shown tab fills the area
-   *  under the strip; floating windows keep their bounds. */
+   *  under the strip, a maximised window the panel; the other floating windows
+   *  keep their bounds. */
   void resized() override { applyArrangement(); }
 
   /** Frees the closed documents and windows waiting to be freed, fills the
@@ -598,8 +603,7 @@ private:
     docs_.push_back(std::move(doc));
     active_ = document;
     touch(document);
-    applyArrangement();
-    if (onActiveDocumentChanged) onActiveDocumentChanged(active_);
+    if (applyArrangement() && active_ == document && onActiveDocumentChanged) onActiveDocumentChanged(active_);
     return true;
   }
 
@@ -625,8 +629,7 @@ private:
 
     const bool wasActive = active_ == document;
     if (wasActive) active_ = order_.empty() ? nullptr : order_.back();
-    applyArrangement();
-    repaint();
+    if (!applyArrangement()) return;
     if (wasActive && onActiveDocumentChanged) onActiveDocumentChanged(active_);
   }
 
@@ -639,8 +642,12 @@ private:
     order_.push_back(document);
   }
 
-  /** Put every document where the current arrangement says. */
-  void applyArrangement() {
+  /** Put every document where the current arrangement says. False when the
+   *  panel was deleted meanwhile: hiding a document takes the keyboard from a
+   *  field in it, which commits, and that is the plugin's code. */
+  bool applyArrangement() {
+    detail::DeletionWatch alive(this);
+    const unsigned mine = ++arranged_;
     const Arrangement a = arrangement();
     const Rect area = localBounds();
     for (auto& docPtr : docs_) {
@@ -660,6 +667,7 @@ private:
         }
         doc.component->setVisible(true);
         doc.window->setVisible(true);
+        if (doc.window->isMaximised()) doc.window->setBounds(area); // the panel's size by definition
         doc.window->resized();
         doc.window->updateActiveState(isActive);
       } else {
@@ -669,6 +677,10 @@ private:
         }
         if (doc.component->parent() != this) addChild(doc.component);
         doc.component->setVisible(isActive);
+        if (alive.deleted) return false;
+        // A document closed or brought forward from in there: everything has
+        // been put in its place by that, and docs_ is not what this walks.
+        if (mine != arranged_) return true;
         const float top = a == Arrangement::Tabs ? kTabHeight : 0.0f;
         doc.component->setBounds({0.0f, top, area.w, (std::max)(0.0f, area.h - top)});
       }
@@ -681,6 +693,7 @@ private:
         if (i >= 0 && docs_[(size_t) i]->window) docs_[(size_t) i]->window->toFront();
       }
     repaint();
+    return true;
   }
 
   bool isInside(const Component* c, const Component* within = nullptr) const {
@@ -706,6 +719,7 @@ private:
   LayoutMode mode_ = LayoutMode::MaximisedWindowsWithTabs;
   int maximum_ = 0;
   bool fullscreenWhenOne_ = false;
+  unsigned arranged_ = 0; // counts applyArrangement(), which can run inside itself
   Colour background_;
   bool hasBackground_ = false;
   int hoveredTab_ = -1;
@@ -737,7 +751,9 @@ inline void MultiDocumentPanelWindow::paint(Graphics& g) {
 }
 
 inline void MultiDocumentPanelWindow::mouseDown(const MouseEvent& e) {
+  detail::DeletionWatch alive(this); // being told of it, somebody may delete the panel
   owner_.setActiveDocument(document_);
+  if (alive.deleted) return;
   drag_ = Drag::None;
   if (e.clickCount >= 2 && titleBarBounds().contains(e.position)) {
     if (e.clickCount == 2) toggleMaximised(); // a third would undo it
@@ -752,7 +768,9 @@ inline void MultiDocumentPanelWindow::beginDrag(Drag kind, Point rootPos) {
   // A maximised window is not moved or resized: it is the panel's size by
   // definition, and a grip on it would be a control that does nothing.
   if (maximised_) return;
+  detail::DeletionWatch alive(this);
   owner_.setActiveDocument(document_);
+  if (alive.deleted) return;
   drag_ = kind;
   dragStart_ = bounds();
   dragRootStart_ = rootPos;

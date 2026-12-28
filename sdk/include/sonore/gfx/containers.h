@@ -219,7 +219,9 @@ public:
     if (!isEnabled()) return;
     const int row = rowAt(e.position);
     if (row < 0) return;
+    detail::DeletionWatch here(this); // being told of the selection may be the end of it
     setSelectedRow(row);
+    if (here.deleted) return;
     // Counted again: being told of the selection may have changed the list.
     if (e.clickCount == 2 && onRowChosen && row < numRows()) onRowChosen(row);
   }
@@ -392,7 +394,11 @@ public:
   void setCurrentTab(int index, bool notify = true) {
     if (index < 0 || index >= (int) tabs_.size() || index == current_) return;
     current_ = index;
+    // A field on the page that goes commits what was typed as it loses the
+    // keyboard, and its owner may delete this for it.
+    detail::DeletionWatch here(this);
     applyVisibility();
+    if (here.deleted) return;
     resized();
     repaint();
     if (notify && onTabChanged) onTabChanged(current_);
@@ -456,7 +462,8 @@ private:
   /** Only the current page is visible, so the others cost nothing to paint and
    *  cannot be clicked through. */
   void applyVisibility() {
-    for (size_t i = 0; i < tabs_.size(); ++i)
+    detail::DeletionWatch here(this);
+    for (size_t i = 0; !here.deleted && i < tabs_.size(); ++i)
       if (tabs_[i].page) tabs_[i].page->setVisible((int) i == current_);
   }
 

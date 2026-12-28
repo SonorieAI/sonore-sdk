@@ -173,8 +173,9 @@ public:
     coverParent();
     setVisible(true);
     resized();
-    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
     repaint();
+    // Last: the field that loses the keyboard may take this away as it commits.
+    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
   }
 
   /** The button Return presses: a 0-based index into show()'s `buttons`, or
@@ -363,8 +364,8 @@ public:
     if (content_) addChild(content_);
     setVisible(true);
     resized();
-    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
     repaint();
+    if (MouseRouter* r = routerFor(this)) r->setFocus(this); // last: see AlertOverlay
   }
 
   /** Places the bubble for the overlay's size, pointing where show() said. An
@@ -386,7 +387,9 @@ public:
    *  deleted -- then fire onDismissed. Does nothing while hidden. */
   void dismiss() {
     if (!isVisible()) return;
+    detail::DeletionWatch here(this); // a field in the content commits as it is hidden
     setVisible(false);
+    if (here.deleted) return;
     Component* const shown = content_;
     content_ = nullptr;
     if (shown) removeChild(shown);

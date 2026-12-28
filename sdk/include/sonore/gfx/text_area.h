@@ -98,7 +98,9 @@ public:
   /** A reader typing the whole value, through the paste rules. */
   bool setAccessibleText(const std::string& utf8) override {
     if (!isEnabled() || readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     return replaceInputRange(0, text_.size(), decode(utf8));
   }
 
@@ -253,7 +255,9 @@ public:
     if (!isEnabled()) return false;
     const KeyPress key = detail::textFieldKey(pressed);
     // A key that reaches the field mid-composition commits it first.
+    detail::DeletionWatch alive(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (alive.deleted) return true;
     const size_t line = caretLineIndex();
     switch (key.keyCode) {
       case KeyPress::Left:
@@ -387,7 +391,9 @@ public:
   void focusGained() override { repaint(); }
 
   void focusLost() override {
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     // The handler last, as TextEditor's is: it is the owner's code, and
     // committing a note or a description may close the panel this area is
     // in -- the repaint after it was a write into the deleted area.
@@ -399,7 +405,9 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     history_.endRun();
     bool atEnd = false;
     const int at = indexAt(e.position, &atEnd);
@@ -732,7 +740,9 @@ private:
 
   bool stepHistory(bool back) {
     if (readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     if (!history_.step(back, text_, &caret_)) return false;
     anchor_ = caret_;
     report();

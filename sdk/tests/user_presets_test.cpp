@@ -2060,6 +2060,43 @@ void testBar(const std::string& root) {
   }
   made.reset();
 
+  // A window too low for the menu, which then lies over the name: a double
+  // click on that chose Save, and wrote over the preset without a question.
+  {
+    std::string why;
+    check(m.saveAs("Double", UserPresetStore::IfExists::Replace, &why), "a preset to click on");
+    Widget low;
+    low.setBounds({0.0f, 0.0f, 480.0f, 160.0f});
+    PresetBar own(&m);
+    low.addChild(&own);
+    own.setBounds({0.0f, 0.0f, 480.0f, PresetBar::kHeight});
+    MouseRouter clicks(low);
+    const float was = p.param(showcase::kMix);
+    p.setParam(showcase::kMix, was < 50.0f ? 71.0f : 21.0f);
+    for (int i = 0; i < 20; ++i) own.tick();
+    const Point name = own.localToRoot(own.nameField().bounds().centre());
+    for (int press = 1; press <= 2; ++press) {
+      clicks.mouseMove(name);
+      clicks.mouseDown(name, press);
+      clicks.mouseUp(name);
+    }
+    check(own.menuOverlay().isOpen() && own.menuOverlay().menuBounds().contains(name) && m.isDirty(),
+          "a double click on the name opens the menu, and saves nothing");
+    own.menuOverlay().dismiss(0);
+    m.store().remove(m.store().indexOfName("Double"), UserPresetStore::Removal::Permanently, &why);
+  }
+  // An editor that rebuilds itself for a parameter the preset moved.
+  for (const bool stepped : {false, true}) {
+    auto own = std::make_unique<PresetBar>(&m);
+    own->wrapLoad = [&own](const std::string&, const std::function<bool(std::string*)>& load, std::string* why) {
+      const bool ok = load(why);
+      own.reset();
+      return ok;
+    };
+    const bool loaded = stepped ? own->step(1) : own->loadItem(1);
+    check(loaded && !own, stepped ? "a bar deleted by the preset it steps to" : "a bar deleted by the preset it loads");
+  }
+
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
   // The generic editor, in a real window, gets the bar too.
   if (NativeEditor::isAvailable()) {

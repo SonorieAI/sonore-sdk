@@ -363,6 +363,15 @@ public:
     if (notify && onValueChange) onValueChange(value_);
   }
 
+  /** End a drag in progress where it is, telling nobody: the slider has been
+   *  given something else to show, and what the hand does next is not about
+   *  that. Nothing happens until the next press. An attachment calls it. */
+  void abandonDrag() {
+    if (!dragging_) return;
+    dragging_ = false;
+    repaint();
+  }
+
   /** Where a double click puts it, normalised; 0 unless set. */
   void setDefaultValue(float normalised) { defaultValue_ = normalised; }
 
@@ -808,9 +817,31 @@ private:
     if (onClick) onClick();
   }
 
+  friend class ButtonAttachment;
+
+  /** Draw and say `name`, what the parameter calls this state, keeping the
+   *  label that was there before the first one. */
+  void showValueName(const std::string& name) {
+    if (label_ != valueName_) ownLabel_ = label_;
+    valueName_ = name;
+    setLabel(name);
+    setAccessibleValueText(name);
+  }
+  /** The parameter has gone, and its names with it. A label set since by
+   *  somebody else is theirs, and stays. */
+  void forgetValueName() {
+    if (valueName_.empty()) return;
+    if (label_ == valueName_) setLabel(ownLabel_);
+    setAccessibleValueText(std::string());
+    valueName_.clear();
+    ownLabel_.clear();
+  }
+
   std::string label_;
   bool toggleable_ = false, toggled_ = false, pressed_ = false;
   std::string stateText_;
+  // The value name an attachment last put on it, and the label under that.
+  std::string valueName_, ownLabel_;
 };
 
 /** Text. Does not take the mouse, so a click passes to whatever is behind. */

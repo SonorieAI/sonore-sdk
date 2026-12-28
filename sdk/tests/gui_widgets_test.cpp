@@ -19,9 +19,11 @@
 #include <vector>
 
 #include <sonore/commands.h>
+#include <sonore/gfx/alert.h>
 #include <sonore/gfx/audio_display.h>
 #include <sonore/gfx/bitmap.h>
 #include <sonore/gfx/colour_selector.h>
+#include <sonore/gfx/concertina.h>
 #include <sonore/gfx/containers.h>
 #include <sonore/gfx/file_chooser.h>
 #include <sonore/gfx/graphics.h>
@@ -35,6 +37,7 @@
 #include <sonore/gfx/toolbar.h>
 #include <sonore/gfx/treeview.h>
 #include <sonore/gfx/truetype.h>
+#include <sonore/gfx/value_box.h>
 #include <sonore/gfx/widgets2.h>
 
 #include "temp_path.h"
@@ -781,6 +784,20 @@ void testMenuBar() {
     check(over.openMenuIndex() == 0 && presets.chosen.empty(), "so does a click on its name with the other one open");
     click(r, list.itemBounds(3).centre());
     check(presets.chosen == std::vector<int>({103}), "and the next click chooses");
+
+    // A double click on the name is aimed at the name, though the menu lies
+    // over it by the second press. It chose the item under the pointer.
+    presets.chosen.clear();
+    r.mouseMove(name);
+    click(r, name, 1);
+    click(r, name, 2);
+    check(list.isOpen() && list.highlighted() == -1 && presets.chosen.empty(),
+          "a double click on a name opens its menu, and chooses nothing");
+    click(r, name, 3);
+    check(list.isOpen() && presets.chosen.empty(), "nor does a third");
+    const Point item = list.itemBounds(3).centre();
+    click(r, item, 2);
+    check(!list.isOpen() && presets.chosen == std::vector<int>({103}), "a quick second click off the name does");
   }
 
   // The keyboard: F10, walk, open, walk inside, back out.
@@ -1355,6 +1372,29 @@ void testMultiDocument() {
   panel.closeAllDocuments(true);
   check(panel.numDocuments() == 0 && panel.activeDocument() == nullptr, "and with nobody objecting, all go");
   render(root);
+
+  // The panel resized while a window fills it.
+  {
+    MultiDocumentPanel sized;
+    sized.setLayoutMode(MultiDocumentPanel::LayoutMode::FloatingWindows);
+    sized.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    Component one, two;
+    sized.addDocument(&one, "One");
+    sized.addDocument(&two, "Two");
+    MultiDocumentPanelWindow* w = sized.windowFor(&two);
+    const Rect floating = w->bounds(), behind = sized.windowFor(&one)->bounds();
+    w->toggleMaximised();
+    sized.setBounds({0.0f, 0.0f, 200.0f, 150.0f});
+    check(w->isMaximised() && approx(w->bounds().w, 200.0f) && approx(w->bounds().h, 150.0f) &&
+              w->closeButtonBounds().right() <= 200.0f && two.bounds().right() <= 200.0f,
+          "a maximised window follows the panel's size, its close button in reach");
+    const auto same = [](const Rect& a, const Rect& b) {
+      return approx(a.x, b.x) && approx(a.y, b.y) && approx(a.w, b.w) && approx(a.h, b.h);
+    };
+    check(same(sized.windowFor(&one)->bounds(), behind), "the others keep their own");
+    w->toggleMaximised();
+    check(same(w->bounds(), floating), "and it goes back to where it was");
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1883,6 +1923,379 @@ void testHiddenFocus() {
   check(router.focused() == &tabs, "Tab goes on to the strip, which the arrows turn the pages from");
   press(router, KeyPress::Tab);
   check(router.focused() == &knob, "and Tab goes on from the page that is showing");
+}
+
+/** A page holding a field, where the keyboard is, and a `W`. Committing the
+ *  field deletes the page, as an editor that rebuilds itself for what was typed
+ *  does; `act` makes the field lose the keyboard. True when that happened once
+ *  and the page was gone after. As above, ASan reads the rest. */
+template <typename W>
+struct FieldPage : Widget {
+  TextEditor field;
+  W widget;
+};
+template <typename W, typename Act>
+bool deletedByFieldLeft(Act act) {
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0, 0, 400, 300});
+  FieldPage<W>* page = new FieldPage<W>();
+  root.addChild(page);
+  page->setBounds({0, 0, 400, 300});
+  page->addChild(&page->field);
+  page->field.setBounds({10, 260, 80, 24});
+  page->addChild(&page->widget);
+  page->widget.setBounds({0, 0, 300, 200});
+  MouseRouter router(root);
+  int fired = 0;
+  page->field.onFocusLost = [&](const std::string&) {
+    ++fired;
+    FieldPage<W>* gone = page;
+    page = nullptr;
+    delete gone;
+  };
+  router.setFocus(&page->field);
+  act(router, *page);
+  render(root);
+  const bool ok = fired == 1 && page == nullptr;
+  delete page;
+  return ok;
+}
+
+/** What takes the keyboard to show itself, or hides what had it, runs the code
+ *  behind the field that lost it, and used itself after. */
+void testFieldLeftDeletesPage() {
+  std::printf("\n-- a field that commits as the keyboard is taken, and the page with it --\n");
+  struct Menus : MenuBarModel {
+    std::vector<std::string> getMenuBarNames() override { return {"&File", "&Edit"}; }
+    PopupMenu getMenuForIndex(int, const std::string&) override {
+      PopupMenu m;
+      m.addItem(1, "New");
+      return m;
+    }
+    void menuItemSelected(int, int) override {}
+  } model;
+  using BarPage = FieldPage<MenuBarComponent>;
+  check(deletedByFieldLeft<MenuBarComponent>([&](MouseRouter&, BarPage& p) {
+          p.widget.setModel(&model);
+          KeyPress k;
+          k.keyCode = KeyPress::F10;
+          p.widget.handleShortcutKey(k);
+        }), "a menu bar entered with F10");
+  check(deletedByFieldLeft<MenuBarComponent>([&](MouseRouter&, BarPage& p) {
+          p.widget.setModel(&model);
+          KeyPress k;
+          k.character = 'f';
+          k.altDown = true;
+          p.widget.handleShortcutKey(k);
+        }), "with Alt and a menu's letter");
+  check(deletedByFieldLeft<MenuBarComponent>([&](MouseRouter&, BarPage& p) {
+          p.widget.setModel(&model);
+          p.widget.showMenu(1);
+        }), "a menu of it opened");
+  check(deletedByFieldLeft<AlertOverlay>([](MouseRouter&, FieldPage<AlertOverlay>& p) {
+          p.widget.show("Sure?", "", {"OK"}, [](int) {});
+        }), "a question asked");
+  Component content;
+  check(deletedByFieldLeft<CallOutBox>([&](MouseRouter&, FieldPage<CallOutBox>& p) {
+          p.widget.show(&content, {10, 10, 20, 20}, 80.0f, 40.0f);
+        }), "a call-out shown");
+  check(deletedByFieldLeft<CallOutBox>([](MouseRouter& r, FieldPage<CallOutBox>& p) {
+          TextEditor& field = p.field;
+          std::function<void(const std::string&)> commit;
+          commit.swap(field.onFocusLost); // the bubble's own keyboard is not the moment
+          p.widget.show(&field, {10, 10, 20, 20}, 80.0f, 40.0f);
+          r.setFocus(&field);
+          field.onFocusLost = commit;
+          p.widget.dismiss();
+        }), "one with the field in it put away");
+  check(deletedByFieldLeft<ValueBox>([](MouseRouter&, FieldPage<ValueBox>& p) { p.widget.beginEditing(); }),
+        "a value box opened to type in");
+  {
+    const std::string folder = sonoretest::tempPath("gui_widgets_dialog");
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    check(deletedByFieldLeft<FileChooserDialogBox>([&](MouseRouter&, FieldPage<FileChooserDialogBox>& p) {
+            p.widget.show(folder, [](const std::string&) {});
+          }), "a file dialog shown");
+    std::filesystem::remove(folder, ec);
+  }
+  {
+    Button inDrawer("In here");
+    struct Drawer : SidePanel {
+      Drawer() : SidePanel("Settings", 200.0f, true) {}
+    };
+    check(deletedByFieldLeft<Drawer>([&](MouseRouter&, FieldPage<Drawer>& p) {
+            p.widget.setContent(&inDrawer);
+            p.widget.showOrHide(true, 0.0);
+          }), "a drawer opened");
+  }
+  {
+    CommandManager cm;
+    cm.registerCommand({1, "Save", "File", ""}, {Shortcut::fromCharacter('s', true)});
+    struct Keys : KeyMappingEditorComponent {
+      static CommandManager*& commands() {
+        static CommandManager* c = nullptr;
+        return c;
+      }
+      Keys() : KeyMappingEditorComponent(*commands()) {}
+    };
+    Keys::commands() = &cm;
+    check(deletedByFieldLeft<Keys>([](MouseRouter&, FieldPage<Keys>& p) { p.widget.startKeyCapture(1); }),
+          "a key asked for");
+  }
+
+  Component other;
+  check(deletedByFieldLeft<TabbedComponent>([&](MouseRouter& r, FieldPage<TabbedComponent>& p) {
+          p.widget.addTab("One", &p.field);
+          p.widget.addTab("Two", &other);
+          r.setFocus(&p.field);
+          p.widget.setCurrentTab(1);
+        }), "the tab it is on turned");
+  check(deletedByFieldLeft<ConcertinaPanel>([](MouseRouter& r, FieldPage<ConcertinaPanel>& p) {
+          p.widget.addSection("One", &p.field, 60.0f, true);
+          r.setFocus(&p.field);
+          p.widget.setSectionOpen(0, false, false);
+        }), "the section it is in closed");
+  check(deletedByFieldLeft<ConcertinaPanel>([](MouseRouter& r, FieldPage<ConcertinaPanel>& p) {
+          p.widget.addSection("One", &p.field, 60.0f, true);
+          r.setFocus(&p.field);
+          FieldPage<ConcertinaPanel>* here = &p;
+          p.widget.setSectionOpen(0, false, true, 0.0);
+          sonore::gfx::detail::DeletionWatch gone(here);
+          for (int i = 1; i < 40 && !gone.deleted; ++i) here->widget.tick(i * 0.03);
+        }), "and closed bit by bit");
+  {
+    // Not deleted but given more sections, which moves the ones being laid out.
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    ConcertinaPanel panel;
+    root.addChild(&panel);
+    panel.setBounds(root.localBounds());
+    MouseRouter router(root);
+    TextEditor field;
+    Component last;
+    panel.addSection("One", &field, 60.0f, true);
+    panel.addSection("Two", &last, 40.0f, true);
+    router.setFocus(&field);
+    field.onFocusLost = [&](const std::string&) {
+      for (int i = 0; i < 20; ++i) panel.addSection("More", nullptr, 10.0f);
+    };
+    panel.setSectionOpen(0, false, false);
+    check(panel.numSections() == 22 && !field.isVisible() && approx(last.bounds().y, 2.0f * panel.headerHeight()) &&
+              approx(last.bounds().h, 40.0f),
+          "a section that adds others as it closes");
+  }
+  check(deletedByFieldLeft<MultiDocumentPanel>([&](MouseRouter& r, FieldPage<MultiDocumentPanel>& p) {
+          p.widget.addDocument(&other, "Other");
+          p.widget.addDocument(&p.field, "Field");
+          r.setFocus(&p.field);
+          p.widget.setActiveDocument(&other);
+        }), "another document brought forward");
+  {
+    // The document hidden goes, and not the panel: closed as it commits.
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    MultiDocumentPanel panel;
+    root.addChild(&panel);
+    panel.setBounds(root.localBounds());
+    MouseRouter router(root);
+    Component a, c;
+    TextEditor b;
+    panel.addDocument(&a, "A");
+    panel.addDocument(&b, "B");
+    panel.addDocument(&c, "C");
+    panel.setActiveDocument(&b);
+    router.setFocus(&b);
+    int told = 0;
+    panel.onActiveDocumentChanged = [&](Component*) { ++told; };
+    b.onFocusLost = [&](const std::string&) { panel.closeDocument(&b, false); };
+    panel.setActiveDocument(&c);
+    check(panel.numDocuments() == 2 && panel.activeDocument() == &c && c.isVisible() && !a.isVisible() && told == 1,
+          "and a document that closes as it is left");
+  }
+  {
+    struct FieldItem : ToolbarItemComponent {
+      explicit FieldItem(TextEditor& f) : ToolbarItemComponent(1, "Field", false), field(f) { addChild(&f); }
+      bool toolbarItemSizes(float, bool, float& preferred, float& minimum, float& maximum) override {
+        preferred = minimum = maximum = 100.0f;
+        return true;
+      }
+      void paintButtonArea(Graphics&, float, float, bool, bool) override {}
+      void contentAreaChanged(const Rect&) override {}
+      TextEditor& field;
+    };
+    struct OneItem : ToolbarItemFactory {
+      TextEditor* field = nullptr;
+      void getAllToolbarItemIds(std::vector<int>& ids) override { ids = {1}; }
+      void getDefaultItemSet(std::vector<int>& ids) override { ids = {1}; }
+      std::unique_ptr<ToolbarItemComponent> createItem(int) override {
+        return std::unique_ptr<ToolbarItemComponent>(new FieldItem(*field));
+      }
+    };
+    check(deletedByFieldLeft<Toolbar>([](MouseRouter& r, FieldPage<Toolbar>& p) {
+            OneItem factory;
+            factory.field = &p.field;
+            p.widget.setBounds({0, 0, 200, 40});
+            p.widget.addItem(factory, 1);
+            r.setFocus(&p.field);
+            p.widget.setVertical(true); // 40 along it is no room for the item
+          }), "a toolbar item there is no more room for");
+    struct Wide : OneItem {
+      std::unique_ptr<ToolbarItemComponent> createItem(int) override {
+        ++made;
+        return std::unique_ptr<ToolbarItemComponent>(new FieldItem(made == 1 ? *field : spare));
+      }
+      TextEditor spare;
+      int made = 0;
+      void getDefaultItemSet(std::vector<int>& ids) override { ids = {1, 1, 1}; }
+    } wide;
+    check(deletedByFieldLeft<Toolbar>([&](MouseRouter& r, FieldPage<Toolbar>& p) {
+            wide.field = &p.field;
+            p.widget.setBounds({0, 0, 110, 40});
+            p.widget.addItem(wide, 1);
+            r.setFocus(&p.field);
+            p.widget.addDefaultItems(wide);
+          }), "one that the default items leave no room for");
+  }
+}
+
+/** What an input method was composing is typed when anything else is done to
+ *  the field. onTextChange hears of it, and may delete the field. */
+template <typename Field>
+void testCompositionDeletes(const char* name) {
+  const auto composing = [](Field& f, std::function<void()> kill) {
+    f.setText("text");
+    f.selectAll();
+    TextComposition c;
+    c.text = {0x65E5, 0x672C};
+    c.caret = 2;
+    f.setInputSelection(4, 4);
+    f.setComposition(c);
+    f.onTextChange = [kill](const std::string&) { kill(); };
+  };
+  struct Case {
+    const char* what;
+    std::function<void(MouseRouter&, Field&, Component&)> act;
+  };
+  const Case cases[] = {
+      {"as a click elsewhere takes the keyboard",
+       [&](MouseRouter& r, Field& f, Component& elsewhere) {
+         const Point away = centreOf(elsewhere);
+         r.setFocus(&f);
+         click(r, away);
+       }},
+      {"by a click in it", [](MouseRouter& r, Field& f, Component&) { click(r, centreOf(f)); }},
+      {"by a key", [](MouseRouter& r, Field& f, Component&) {
+         r.setFocus(&f);
+         press(r, KeyPress::Left);
+       }},
+      {"by undo", [](MouseRouter&, Field& f, Component&) { f.undo(); }},
+      {"by a reader's text", [](MouseRouter&, Field& f, Component&) { f.setAccessibleText("new"); }},
+  };
+  for (const Case& c : cases)
+    check(deletedByOwnHandler<Field>(composing, c.act),
+          (std::string(name) + " deleted by what it was composing, typed " + c.what).c_str());
+  // And the input method's own two calls that edit first.
+  const auto selected = [](Field& f, std::function<void()> kill) {
+    f.setText("text");
+    f.setInputSelection(0, 4);
+    f.onTextChange = [kill](const std::string&) { kill(); };
+  };
+  check(deletedByOwnHandler<Field>(selected, [](MouseRouter&, Field& f, Component&) {
+          TextInputSession::setMarkedText(f, "a", TextRange16{1, 0}, TextRange16{});
+        }), (std::string(name) + " deleted as composing begins over a selection").c_str());
+  check(deletedByOwnHandler<Field>(selected, [](MouseRouter&, Field& f, Component&) {
+          const std::vector<uint32_t> add{'a'};
+          TextInputSession::preeditDraw(f, 0, 0, &add, 1);
+        }), (std::string(name) + " deleted as a preedit begins over one").c_str());
+}
+
+/** Lists that go on after telling their owner: a toolbar emptied or filled, a
+ *  double click that lands on another row than the first. */
+void testListsDeletedHalfway() {
+  struct Three : ToolbarItemFactory {
+    void getAllToolbarItemIds(std::vector<int>& ids) override { ids = {separatorBarId, spacerId}; }
+    void getDefaultItemSet(std::vector<int>& ids) override { ids = {separatorBarId, spacerId, separatorBarId}; }
+    std::unique_ptr<ToolbarItemComponent> createItem(int) override { return nullptr; }
+  } factory;
+  const auto filled = [&](Toolbar& t, std::function<void()> kill) {
+    t.addDefaultItems(factory);
+    t.onItemsChanged = [kill] { kill(); };
+  };
+  check(deletedByOwnHandler<Toolbar>(filled, [](MouseRouter&, Toolbar& t, Component&) { t.clear(); }),
+        "a toolbar deleted as it is emptied");
+  check(deletedByOwnHandler<Toolbar>(filled, [&](MouseRouter&, Toolbar& t, Component&) { t.addDefaultItems(factory); }),
+        "and as the default items are added");
+  check(deletedByOwnHandler<Toolbar>(
+            filled, [&](MouseRouter&, Toolbar& t, Component&) { t.restoreFromString(factory, t.toString()); }),
+        "and as a saved arrangement is restored");
+  check(deletedByOwnHandler<ListBox>(
+            [](ListBox& l, std::function<void()> kill) {
+              l.setItems({"One", "Two", "Three"});
+              l.onSelectionChange = [kill](int) { kill(); };
+              l.onRowChosen = [](int) {};
+            },
+            [](MouseRouter& r, ListBox& l, Component&) { click(r, centreOf(l), 2); }),
+        "a list deleted by the row a double click ends on");
+}
+
+/** A file list told of, or previewing, what deletes it. */
+void testFileListDeleted() {
+  namespace fs = std::filesystem;
+  const std::string base = sonoretest::tempPath("gui_widgets_gone");
+  std::error_code ec;
+  fs::create_directories(fs::path(base) / "In", ec);
+  const std::string inner = joinPath(base, "In");
+  check(deletedByOwnHandler<FileListComponent>(
+            [&](FileListComponent& l, std::function<void()> kill) {
+              l.setDirectory(inner);
+              l.onDirectoryChanged = [kill](const std::string&) { kill(); };
+            },
+            [](MouseRouter& r, FileListComponent& l, Component&) {
+              r.setFocus(&l.list());
+              press(r, KeyPress::Backspace);
+            }),
+        "a file list deleted by its onDirectoryChanged");
+  check(deletedByOwnHandler<FileListComponent>(
+            [&](FileListComponent& l, std::function<void()> kill) {
+              l.setDirectory(base);
+              l.onSelectionChange = [kill](const std::string&) { kill(); };
+            },
+            [&](MouseRouter&, FileListComponent& l, Component&) { l.setDirectory(inner); }),
+        "and by its onSelectionChange, as the folder changes");
+  struct Preview : FilePreviewComponent {
+    std::function<void()> kill;
+    void selectedFileChanged(const std::string&) override {
+      if (kill) kill();
+    }
+  } preview;
+  check(deletedByOwnHandler<FileListComponent>(
+            [&](FileListComponent& l, std::function<void()> kill) {
+              l.setDirectory(base);
+              l.setPreview(&preview);
+              preview.kill = std::move(kill);
+            },
+            [](MouseRouter& r, FileListComponent& l, Component&) {
+              r.setFocus(&l.list());
+              press(r, KeyPress::Down);
+            }),
+        "and by its preview");
+  preview.kill = nullptr;
+  check(deletedByOwnHandler<FileTreeComponent>(
+            [&](FileTreeComponent& t, std::function<void()> kill) {
+              t.setDirectory(base);
+              t.setPreview(&preview);
+              preview.kill = std::move(kill);
+            },
+            [](MouseRouter& r, FileTreeComponent& t, Component&) {
+              r.setFocus(&t.tree());
+              press(r, KeyPress::Down);
+            }),
+        "and a file tree by its own");
+  fs::remove_all(base, ec);
 }
 
 void testHandlersThatDelete() {
@@ -2487,6 +2900,11 @@ int main() {
   testKeyMappingEditor();
   testFileComponents();
   testHandlersThatDelete();
+  testFieldLeftDeletesPage();
+  testCompositionDeletes<TextEditor>("a TextEditor");
+  testCompositionDeletes<TextArea>("a TextArea");
+  testListsDeletedHalfway();
+  testFileListDeleted();
   testHiddenFocus();
   testLongChoice();
   testTextFields();
