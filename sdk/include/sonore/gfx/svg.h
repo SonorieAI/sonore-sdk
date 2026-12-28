@@ -1241,6 +1241,15 @@ private:
       return bases_[node];
     }
 
+    /** What a `<clipPath>` or a `<mask>` inherits of the two: from where it
+     *  stands, not from the element that refers to it. */
+    void inheritBase(int node, Style& s) const {
+      const int parent = nodes_[(size_t) node].parent;
+      const Base base = parent >= 0 ? baseOf(parent) : Base{};
+      s.color = base.color;
+      s.fontSize = base.fontSize;
+    }
+
     /** Reads an element's own properties onto a copy of its parent's. The
      *  color and the font size first: a letter-spacing in ems written before
      *  the font-size is still in ems of that size. */
@@ -2479,6 +2488,7 @@ private:
 
     void emitClipShapes(int clip, int element, const Context& ctx, int depth, bool inMask, const Rect* box) {
       Context clipCtx = ctx;
+      inheritBase(clip, clipCtx.style); // or an em in it was one of the element clipped
       const Local clipLocal = applyElement(clip, clipCtx);
       // Its own clip-path cuts it down, in the units of the element it clips
       // and without its own transform, as Chrome has it.
@@ -2653,6 +2663,7 @@ private:
 
         Context content = ctx;
         content.style = Style{}; // a mask's content inherits from the mask, not the element
+        inheritBase(mask, content.style);
         const Local maskLocal = applyElement(mask, content);
         content.transform = ctx.transform;
         if (attribute(mask, "maskContentUnits") == "objectBoundingBox") {

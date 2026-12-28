@@ -24901,6 +24901,13 @@ static void testGfxSvgDocuments() {
     is(ink("<g font-size=\"40\"><rect width=\"1em\" height=\"0.5em\"/></g>"), 800, "a rect in ems");
     is(ink("<path d=\"M0 50H100\" stroke=\"#000\" stroke-width=\"1em\" font-size=\"10\" style=\"font-size:2em\"/>"), 3200,
        "a font-size of 2em is twice the parent's, not twice the one it overrides");
+    // In a clip or a mask it is that of where the clip or the mask stands, not
+    // that of what refers to it.
+    is(ink("<g font-size=\"20\"><clipPath id=\"b\"><rect width=\"1em\" height=\"1em\"/></clipPath></g>"
+           "<rect width=\"100\" height=\"100\" font-size=\"40\" clip-path=\"url(#b)\"/>"), 400, "a clip in ems");
+    is(ink("<g font-size=\"20\" color=\"#fff\"><mask id=\"b\"><rect width=\"1em\" height=\"1em\" fill=\"currentColor\"/>"
+           "</mask></g><rect width=\"100\" height=\"100\" font-size=\"40\" mask=\"url(#b)\"/>"), 400,
+       "a mask in ems and currentColor");
     // The root's own, in the space outside its viewBox.
     const std::string whole = "<rect width=\"100\" height=\"100\"/>";
     is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0.5\""), 5020, "opacity on the root");
