@@ -627,7 +627,7 @@ struct Parser {
 
 /** Parse a Turtle document. `baseUri` resolves relative references -- for a
  *  bundle, the directory the file lives in, with or without its last slash --
- *  until the document says @base. */
+ *  until the document names a base of its own. */
 inline bool parse(const std::string& text, const std::string& baseUri, Document* out) {
   if (!out) return false;
   out->triples.clear();
