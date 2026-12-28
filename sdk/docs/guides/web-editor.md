@@ -12,6 +12,12 @@ and `SONORE_UI_WIDTH` and `SONORE_UI_HEIGHT` as its size (700 by 420 when left
 out). A plugin with a page opens it in the webview, as long as
 `PluginDescriptor::editor` is left at `sonore::EditorKind::Auto`.
 
+Visual Studio refuses a string literal longer than about 16 KB (error C2026),
+which a real page soon is. Keep such a page as a file in a folder of its own and
+compile the folder in, with no `SONORE_UI_HTML` at all (see *A folder beside the
+page* below), or cut the string into adjacent ones, which the compiler joins:
+`R"HTML(...)HTML" R"HTML(...)HTML"`, each opened on the line the last one closed.
+
 ```cpp
 // test-run
 #define SONORE_NUM_PARAMS 2
@@ -69,12 +75,16 @@ window.addEventListener('sonore:ready', function () {
       text.textContent = sonore.format(i, v); // the host's own text
     };
     // A drag is one gesture: one automation pass, one undo step in the host.
+    // It ends when the pointer lets go, not on 'change', which never comes when
+    // the slider is back where it was: the host would go on holding it.
     input.addEventListener('pointerdown', function () { sonore.begin(i); });
     input.addEventListener('input', function () {
       sonore.set(i, sonore.fromNormalised(i, Number(input.value)));
       text.textContent = sonore.format(i);
     });
-    input.addEventListener('change', function () { sonore.end(i); });
+    ['pointerup', 'pointercancel'].forEach(function (up) {
+      input.addEventListener(up, function () { sonore.end(i); });
+    });
     label.appendChild(name); label.appendChild(input); label.appendChild(text);
     rows.appendChild(label);
     show(p.value);
@@ -224,8 +234,13 @@ What the folder holds is answered from memory with its MIME type (a module as
 JavaScript, wasm as `application/wasm`); anything else under the page's
 address is a 404. A sound or a video in the folder plays and can be sought in.
 Set its `src` and leave it at that: on macOS, calling `load()` straight after
-makes WebKit drop the sound now and then. Nothing comes from the network: a page still cannot navigate
-away, and a CDN address does not resolve inside a plugin. Hidden files
+makes WebKit drop the sound now and then.
+
+Put everything the page needs in the folder. The page and its frames cannot
+navigate away, but a script, a style, an image or a `fetch` from another address
+is not a navigation: the webview gets it from the network as any browser does. A
+library left on a CDN is missing when the user is offline, and whatever that
+server answers runs in your page, with `window.sonore` to set parameters. Hidden files
 (`.DS_Store`) stay out. The folder ends up in the binary: about 1.3 MB of
 three.js and an HDRI embeds in two seconds and compiles in one.
 

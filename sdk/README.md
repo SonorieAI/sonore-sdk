@@ -228,7 +228,7 @@ the real-time audit); run from an installed SDK
 (`<prefix>/share/SonoreSDK/cmake/`), it uses `find_package`. It never writes
 into a folder that has anything in it. The id it derives,
 `com.mycompany.myfilter`, is the plugin's identity in every saved session:
-pass `-DID=` now if that is not the one to keep, and `-DAU_SUBTYPE=` /
+pass `-DID="..."` now if that is not the one to keep, and `-DAU_SUBTYPE=` /
 `-DAU_MANUFACTURER=` for the Audio Unit's codes. Both templates pass
 clap-validator and pluginval at strictness 10 as generated, and the
 `new_plugin` and `install_consume` tests build one of each on every run.
@@ -364,8 +364,26 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | `int voiceCapacity() const` | a CLAP host learns the polyphony (voice-info), for voice stacking and MPE allocation |
 | `std::string noteName(int key) const` | the host's piano roll names the keys ("Kick", "Snare"); empty for a key without a name. CLAP, and VST3 for a plugin with factory presets |
 | `process(AudioBlock<float>& io, AudioBlock<float>& sidechain, const float* p)` | a second, key input bus |
-| `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, aux outputs, MPE expression, offline flag |
+| `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, the sidechain, aux outputs, MPE expression, offline flag. Each is asked for as well (below) |
 | `process(AudioBlock<double>& io, const float* p)` | 64-bit processing where the host offers it; the toolkit's processors have double forms (`BiquadT<double>`, `DelayLine<N, double>`, `Oversampler<2, 33, double>`, ...) for a DSP written as a template |
+
+The forms of `process()` are alternatives, not additions: a block is handed to
+one of them. For more than one of MIDI, a sidechain and aux outputs, declare the
+`ProcessContext` form. It says which inputs and outputs it wants:
+
+- **MIDI in**: `isInstrument` or `producesMidi` in the descriptor. An effect that
+  only reads MIDI declares the three-argument MIDI form beside it instead, which
+  is then never called; without any of the three, `ctx.midi` is always empty.
+- **A sidechain**: the two-block form beside it, never called either.
+- **MIDI out, aux outputs, per-note expression**: `producesMidi`, `auxOutputs`
+  and `supportsMpe` in the descriptor.
+
+`process(AudioBlock<double>&, const float*)` carries none of these. A DSP that
+takes any of them runs in 64 bits through
+`process(sonore::ProcessContextT<double>& ctx, const float* p)`. Without that one,
+the plain 64-bit form beside a MIDI, sidechain or `ProcessContext` form is a
+compile error that says so. So are a MIDI form and a sidechain form with no
+`ProcessContext` form.
 
 **What runs where.** `process()` and `reset()` run on the audio thread:
 nothing there may allocate, lock or touch a file. `prepare()` is where
@@ -397,8 +415,11 @@ _sonore_params_ptr,_sonore_num_params,_sonore_max_frames,_sonore_channels,\
 _sonore_midi_ptr,_sonore_midi_count,_sonore_wants_midi,_sonore_latency
 ```
 
-The module is driven from an AudioWorklet: `sonore_init(sampleRate)` once,
-then per call write up to `sonore_max_frames()` (128) frames of planar float
+The module is driven from an AudioWorklet. Built with these flags it runs its
+C++ constructors in an export of its own, which nothing calls for you: after
+instantiating it, call `_initialize()` once if it is there, before anything
+else, or a table a constructor fills in stays zero. Then `sonore_init(sampleRate)`
+once, and per call write up to `sonore_max_frames()` (128) frames of planar float
 input at `sonore_in_ptr()` (channel stride 128, two channels), the parameter
 values at `sonore_params_ptr()`, any MIDI as `[frame, status, data1, data2]`
 quads at `sonore_midi_ptr()` with `sonore_midi_count(n)`, call
@@ -463,6 +484,11 @@ the DAW:
 #define SONORE_UI_HTML R"HTML(<!doctype html>...)HTML"
 #include <sonore/formats.h>
 ```
+
+Visual Studio takes no string literal over about 16 KB (error C2026). A longer
+page goes in a folder, `UI_DIR ui UI_ENTRY index.html` in the CMake call, or into
+several adjacent `R"HTML(...)HTML"` strings
+([The web editor](docs/guides/web-editor.md)).
 
 `PluginDescriptor::editor` overrides the choice (`EditorKind::Native` for a
 page you want to skip, `EditorKind::Web` for a webview without a page, which
@@ -542,22 +568,33 @@ add_subdirectory(sdk)
 sonore_add_plugin(MyPlugin SOURCES plugin.cpp
   CLAP MyPlugin  VST3 MyPluginVST3  AU MyPluginAU  LV2 MyPluginLV2
   AU_TYPE aufx  AU_SUBTYPE "Mypl" AU_MANUFACTURER "Manu"
-  AU_VENDOR "My Company" AU_NAME "My Plugin" AU_BUNDLE_ID com.mycompany.myplugin
-  VERSION 1.0.0)
+  AU_VENDOR "My Company" AU_NAME "My Plugin"
+  BUNDLE_ID com.mycompany.myplugin  VERSION 1.0.0)
 
 # Or one target per format:
-sonore_add_clap(MyPlugin     SOURCES plugin.cpp)  # -> MyPlugin.clap
-sonore_add_vst3(MyPluginVST3 SOURCES plugin.cpp)  # -> MyPluginVST3.vst3 (see below)
+sonore_add_clap(MyPlugin     SOURCES plugin.cpp   # -> MyPlugin.clap
+  BUNDLE_ID com.mycompany.myplugin.clap)
+sonore_add_vst3(MyPluginVST3 SOURCES plugin.cpp   # -> MyPluginVST3.vst3 (see below)
+  BUNDLE_ID com.mycompany.myplugin.vst3)
 sonore_add_au(MyPluginAU     SOURCES plugin.cpp   # -> MyPluginAU.component (macOS)
-  TYPE aufx SUBTYPE "Mypl" MANUFACTURER "Manu" VENDOR "My Company" NAME "My Plugin")
+  TYPE aufx SUBTYPE "Mypl" MANUFACTURER "Manu" VENDOR "My Company" NAME "My Plugin"
+  BUNDLE_ID com.mycompany.myplugin)
 sonore_add_standalone(MyApp  SOURCES plugin.cpp)  # -> a runnable MyApp
 sonore_add_lv2(MyPluginLV2   SOURCES plugin.cpp)  # -> MyPluginLV2.lv2/
 ```
 
 Each helper defines the macro `formats.h` reads (`SONORE_BUILD_VST3`, ...), so
 the same `plugin.cpp` becomes whichever format the target is. `VERSION` in
-`sonore_add_plugin` reaches the Audio Unit's plist only; CLAP, VST3 and LV2
-report the descriptor's `version`, so keep the two the same.
+`sonore_add_plugin` goes into the macOS bundles' plists, and is the version of an
+Audio Unit; CLAP, VST3 and LV2 report the descriptor's `version`, so keep the two
+the same.
+
+`BUNDLE_ID` is what macOS knows a bundle by: an installer updates the bundle with
+the same one. `sonore_add_plugin` gives it to the Audio Units as it is, and to
+the CLAP, the VST3 and the AAX with `.clap`, `.vst3` and `.aax` after it
+(`AU_BUNDLE_ID` gives the Audio Units another). Left out it is
+`com.sonorie.<target>`, which every plugin with that target name shares, and
+configuring on a Mac warns.
 
 **An Audio Unit's identity is the CMake call's, not the descriptor's.** `TYPE`
 is `aufx` for an effect and `aumu` for an instrument: an instrument left at

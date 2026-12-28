@@ -3,10 +3,13 @@
 # and its self-checks from one src/plugin.cpp.
 #
 #   cmake -DNAME="My Filter" [-DTYPE=effect|instrument] [-DVENDOR="My Company"]
-#         [-DID=com.mycompany.myfilter] [-DDIR=<new folder>] [-DTARGET=MyFilter]
-#         [-DAU_SUBTYPE=Myfi] [-DAU_MANUFACTURER=Myco] [-DURL=https://...]
-#         [-DDESCRIPTION="..."] [-DSDK=<sdk folder>|installed]
+#         [-DID="com.mycompany.myfilter"] [-DDIR="<new folder>"] [-DTARGET=MyFilter]
+#         [-DAU_SUBTYPE=Myfi] [-DAU_MANUFACTURER=Myco] [-DURL="https://..."]
+#         [-DDESCRIPTION="..."] [-DSDK="<sdk folder>"|installed]
 #         -P <sdk>/cmake/sonore_new_plugin.cmake
+#
+# The quotes matter in PowerShell, which cuts a bare -DID=com.mycompany.myfilter
+# in two at its first dot.
 #
 # Only CMake is needed, which anyone building the SDK already has. Run from a
 # source checkout, the project points at that checkout (add_subdirectory); run
@@ -18,6 +21,13 @@
 cmake_minimum_required(VERSION 3.21)
 
 function(_fail what)
+  # A message may come in several strings; only the first of them was said.
+  if(ARGC GREATER 1)
+    math(EXPR last "${ARGC} - 1")
+    foreach(i RANGE 1 ${last})
+      string(APPEND what "${ARGV${i}}")
+    endforeach()
+  endif()
   message(FATAL_ERROR "sonore_new_plugin: ${what}")
 endfunction()
 
@@ -89,7 +99,8 @@ if(NOT DEFINED ID OR ID STREQUAL "")
   set(_idDerived TRUE)
 endif()
 if(NOT ID MATCHES "^[A-Za-z0-9][A-Za-z0-9_-]*([.][A-Za-z0-9_-]+)+$")
-  _fail("-DID=\"${ID}\" is not a reverse-DNS id like com.mycompany.myplugin")
+  _fail("-DID=\"${ID}\" is not a reverse-DNS id like com.mycompany.myplugin (PowerShell cuts one at "
+        "its first dot unless it is in quotes: -DID=\"com.mycompany.myplugin\")")
 endif()
 
 # The Audio Unit's manufacturer code, from the first four letters and digits

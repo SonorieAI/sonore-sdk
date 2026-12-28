@@ -1961,7 +1961,8 @@ inline std::string fallbackHtml(const PluginDescriptor& desc) {
   html += "var show=function(v){o.textContent=sonore.format(i,v);};";
   html += "show(p.value);";
   html += "s.addEventListener('pointerdown',function(){sonore.begin(i);});";
-  html += "s.addEventListener('pointerup',function(){sonore.end(i);});";
+  html += "['pointerup','pointercancel'].forEach(function(up){"
+          "s.addEventListener(up,function(){sonore.end(i);});});";
   html += "s.addEventListener('input',function(){sonore.set(i,parseFloat(s.value));"
           "show(parseFloat(s.value));});";
   // (values, index, value): the studio's order, and the bridge's. Read as

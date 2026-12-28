@@ -147,12 +147,23 @@ static const sonore::PluginDescriptor kDesc = {
 
 const RULES = [
   ["Pick the process signature you need; the wrapper detects it at compile time.",
-   "`process(AudioBlock<float>&, const float* p)` is an effect. Add a third " +
-   "`sonore::MidiBuffer&` and the plugin becomes an INSTRUMENT: note ports, no " +
-   "audio input bus. Add a second `AudioBlock<float>&` before `p` for a " +
-   "sidechain input. Take `sonore::ProcessContext&` instead when you need aux " +
-   "outputs, MIDI output or per-note expression. Writing the signature is how " +
-   "you ask; there is no flag to set."],
+   "`process(AudioBlock<float>&, const float* p)` is the plain one. A third " +
+   "`sonore::MidiBuffer&` adds a MIDI input; a second `AudioBlock<float>&` before " +
+   "`p` adds a sidechain input. Only one form is called, so for both at once, or " +
+   "for aux outputs, MIDI output or per-note expression, take " +
+   "`process(sonore::ProcessContext&, const float* p)` instead, and set " +
+   "`auxOutputs`, `producesMidi` or `supportsMpe` in the descriptor for the " +
+   "outputs and the expression. An effect using that form gets MIDI in only with " +
+   "`producesMidi`, or with the MidiBuffer form declared beside it (never " +
+   "called); the sidechain is asked for the same way, with the two-block form. " +
+   "64-bit with any of these is `process(sonore::ProcessContextT<double>&, " +
+   "const float* p)`."],
+
+  ["An instrument is an instrument because the descriptor says so.",
+   "`isInstrument` in `kDesc` drops the audio input bus and files the plugin with " +
+   "the instruments; a process signature that takes MIDI does not. An Audio Unit " +
+   "is filed by its CMake call as well: `AU_TYPE aumu` for an instrument, `aumf` " +
+   "for an effect that takes MIDI, `aufx` (the default) for any other effect."],
 
   ["Declare latency or the host cannot align you.",
    "Anything that delays its signal (look-ahead limiter, convolver, " +
@@ -192,9 +203,11 @@ const RULES = [
    "`sonore_add_ui(target DIR ui ENTRY index.html)` (or `UI_DIR` and " +
    "`UI_ENTRY` on `sonore_add_plugin`) serves the folder at the page's own " +
    "origin on every backend, so `import * as THREE from \"./three.module.js\"` and " +
-   "a loader fetching `studio.hdr` work by relative URL. Nothing loads from the " +
-   "network: a CDN address never resolves inside a plugin, and a file the folder " +
-   "lacks is a 404."],
+   "a loader fetching `studio.hdr` work by relative URL. A file the folder lacks is " +
+   "a 404. Put everything the page needs in it: a script from a CDN does load, " +
+   "fails when the user is offline, and runs with the plugin's controls in its " +
+   "hands. The page itself can be the folder's too; a page in `SONORE_UI_HTML` " +
+   "has to be cut into several adjacent raw strings past 16 KB for MSVC."],
 ];
 
 // ── Emitting ────────────────────────────────────────────────────────────────
@@ -424,7 +437,8 @@ ctest --test-dir MyFilter/build -C Release
 The plugin is \`MyFilter/src/plugin.cpp\`. \`-DTYPE=instrument\` starts an
 eight-voice synth instead of a filter. The id the generator derives
 (\`com.mycompany.myfilter\`) is the plugin's identity in every saved session:
-pass \`-DID=\` now if that is not the one to keep. To add a plugin to an
+pass \`-DID="com.mycompany.myplugin"\` now if that is not the one to keep (in
+quotes: PowerShell cuts a bare one at its first dot). To add a plugin to an
 existing CMake project instead, see Building below.
 
 ## The shape of a plugin

@@ -352,6 +352,22 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/embed_ui.cmake")
   set_tests_properties(embed_ui PROPERTIES TIMEOUT 300)
+  # What the helpers make for Android and for a Mac, read back from here.
+  add_test(NAME helper_targets
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/helper_targets"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_targets.cmake")
+  set_tests_properties(helper_targets PROPERTIES TIMEOUT 300)
+  # Two forms of process() of which only one would be called do not build.
+  add_test(NAME process_forms
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/process_forms"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/process_forms.cmake")
+  set_tests_properties(process_forms PROPERTIES TIMEOUT 600)
   # The widgets with RTTI off, which a dynamic_cast once made throw.
   add_executable(no_rtti_test tests/no_rtti_test.cpp)
   target_link_libraries(no_rtti_test PRIVATE sonore_sdk)
@@ -960,6 +976,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # windows, and come up at all past what NavigateToString takes.
     add_executable(webview_page_test tests/webview_page_test.cpp)
     target_link_libraries(webview_page_test PRIVATE sonore_sdk)
+    target_compile_definitions(webview_page_test PRIVATE
+      SONORE_WEB_EDITOR_GUIDE="${CMAKE_CURRENT_SOURCE_DIR}/docs/guides/web-editor.md")
     add_test(NAME webview_page COMMAND webview_page_test)
 
     # The page's process, and the browser's, ended under an open editor.
