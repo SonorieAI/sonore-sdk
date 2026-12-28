@@ -589,6 +589,22 @@ int main() {
     g_processor->lpVtbl->setProcessing(g_processor, 1);
     run(64);
     check(about(heard(), 0.1), "...and when the host stops playing");
+
+    // Nor for a value that comes after the stop: the editor went on showing
+    // the lane's, and a preset saved from it held that.
+    sonore::vst3::Plugin* plugin = sonore::vst3::ownerOfController(controller);
+    g_points = {{0, 0.6}};
+    run(64);
+    g_processor->lpVtbl->setProcessing(g_processor, 0);
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.2);
+    check(about(plugin->shared.params[0], 0.2f), "a value given once the host has stopped is the plugin's at once");
+    g_processor->lpVtbl->setProcessing(g_processor, 1);
+    g_points = {{0, 0.6}};
+    run(64);
+    controller->lpVtbl->setParamNormalized(controller, 0, 0.3);
+    second();
+    controller->lpVtbl->getParamNormalized(controller, 1);
+    check(about(plugin->shared.params[0], 0.3f), "...and from a host that just calls process() no more, a second later");
     controller->lpVtbl->release(controller);
   }
 

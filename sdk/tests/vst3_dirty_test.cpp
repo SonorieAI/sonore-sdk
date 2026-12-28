@@ -410,6 +410,99 @@ int main() {
     controller->lpVtbl->release(controller);
   }
 
+  // A host whose controller runs behind process(): what it says of a lane
+  // comes after the program, the preset or the state that has replaced the
+  // lane's value, and went over it. And the bypass, whose lane it pulled back.
+  {
+    Steinberg_Vst_IEditController* controller = nullptr;
+    component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);
+    controller->lpVtbl->setComponentHandler(controller, (Steinberg_Vst_IComponentHandler*) &g_handler);
+    const Steinberg_int32 floats = Steinberg_Vst_SymbolicSampleSizes_kSample32;
+    component->lpVtbl->setActive(component, 1);
+    proc->lpVtbl->setProcessing(proc, 1);
+    const Steinberg_Vst_ParamID program = sonore::vst3::kProgramParamId, bypass = sonore::vst3::kBypassParamId;
+    const auto plays = [&](Steinberg_Vst_ParamID id, double value) {
+      OneValue one(id, value, 0);
+      runBlock<float>(proc, floats, &one);
+    };
+    const auto told = [&](Steinberg_Vst_ParamID id, double value) {
+      controller->lpVtbl->setParamNormalized(controller, id, value);
+    };
+    const auto shown = [&](Steinberg_Vst_ParamID id) { return controller->lpVtbl->getParamNormalized(controller, id); };
+    const auto is = [&](int index) { return (float) plugin->shared.params[index]; };
+    const auto second = [&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+      runBlock<float>(proc, floats);
+    };
+
+    plays(2, 0.8);
+    plays(2, 0.9);
+    plays(program, 0.0);
+    told(2, 0.8);
+    told(2, 0.9);
+    const float before = is(2);
+    told(program, 0.0);
+    runBlock<float>(proc, floats);
+    check(before == 0.25f && is(2) == 0.25f && shown(2) == 0.25,
+          "a program played by a lane keeps every value of its preset when the controller is told of the other lanes");
+    plays(2, 0.9);
+    plays(program, 0.0);
+    told(program, 0.0);
+    told(2, 0.8);
+    told(2, 0.9);
+    plays(3, 0.9);
+    plays(program, 1.0);
+    told(3, 0.9); // and of this program it is never told
+    second();
+    check(is(2) == 0.75f && is(3) == 0.75f, "...in whatever order, and a second later");
+    plays(program, 0.0);
+    plays(2, 0.9);
+    told(2, 0.1);
+    told(program, 0.0);
+    check(is(2) == 0.9f, "...and a lane that goes on after it is the lane's");
+
+    plays(4, 0.9);
+    sonore::BridgeMessage pick;
+    pick.kind = sonore::BridgeMessage::Kind::LoadPreset;
+    pick.index = 1;
+    sonore::vst3::viewOnMessage(plugin, pick);
+    told(4, 0.9);
+    check(is(4) == 0.75f, "a preset picked on the plugin's own face is kept the same way");
+    std::vector<uint8_t> state;
+    sonore::clapwrap::captureStateBlob(&plugin->shared, state);
+    plays(4, 0.9);
+    sonore::vst3::applyStateBytes(plugin, state);
+    told(4, 0.9);
+    second();
+    check(is(4) == 0.75f, "...and a state the host loads");
+
+    plays(bypass, 1.0);
+    plays(bypass, 0.0);
+    told(bypass, 1.0);
+    runBlock<float>(proc, floats);
+    check(!plugin->shared.bypass.engaged && shown(bypass) == 1.0,
+          "a bypass its lane has switched off stays off when the controller is told that it is on");
+    told(bypass, 0.0);
+    second();
+    check(!plugin->shared.bypass.engaged && shown(bypass) == 0.0, "...until it has caught up");
+    plays(bypass, 0.0);
+    told(bypass, 1.0);
+    second();
+    check(plugin->shared.bypass.engaged, "...and is on after all if that was the last word");
+    plays(bypass, 1.0);
+    told(bypass, 0.0);
+    proc->lpVtbl->setProcessing(proc, 0);
+    check(!plugin->shared.bypass.engaged, "...or if the host stops playing");
+    told(bypass, 1.0);
+    const bool on = plugin->shared.bypass.engaged;
+    told(bypass, 0.0);
+    check(on && !plugin->shared.bypass.engaged, "...and stopped, it is switched at once");
+
+    component->lpVtbl->setActive(component, 0);
+    controller->lpVtbl->setComponentHandler(controller, nullptr);
+    controller->lpVtbl->release(controller);
+  }
+
   // The page's LoadPreset, in turn between the two presets on this thread,
   // while another runs blocks as an audio thread does.
   {

@@ -692,6 +692,7 @@ struct Plugin {
   // second of a point is held: the host reads it back, and the DSP keeps the
   // point's. If no other point comes the last one given was somebody's
   // choice, from a host that tells only the controller, and takes its place.
+  // The bypass is a parameter like the others here, 0 or 1.
 
   /** One parameter's: when process() last had a point for it (0: never), and
    *  what the controller has been given since. */
@@ -701,61 +702,125 @@ struct Plugin {
     std::atomic<float> value{0.0f};
     std::atomic<float> over{0.0f}; ///< what the parameter was then
     std::atomic<bool> held{false};
+    /** A state or a preset has replaced the lane's value, and what that was. */
+    std::atomic<bool> replaced{false};
+    std::atomic<float> before{0.0f};
+
+    bool playedLately(uint64_t now) const {
+      const uint64_t at = playedMs.load(std::memory_order_relaxed);
+      return at != 0 && (int64_t) (now - at) < 1000;
+    }
+    void pointPlayed(float set, uint64_t now) {
+      held.store(false, std::memory_order_relaxed);
+      replaced.store(false, std::memory_order_relaxed);
+      played.store(set, std::memory_order_relaxed);
+      playedMs.store(now, std::memory_order_relaxed);
+    }
+    void loaded(float set, uint64_t now) {
+      held.store(false, std::memory_order_relaxed);
+      if (!playedLately(now)) return;
+      if (!replaced.load(std::memory_order_relaxed)) {
+        before.store(played.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        replaced.store(true, std::memory_order_relaxed);
+      }
+      played.store(set, std::memory_order_relaxed);
+      playedMs.store(now, std::memory_order_relaxed);
+    }
+    float asHostHasIt(float now, float own) const {
+      return held.load(std::memory_order_acquire) && now == over.load(std::memory_order_relaxed)
+                 ? value.load(std::memory_order_relaxed)
+                 : own;
+    }
+    /** In one step: a point may be played while the main thread does this. */
+    template <typename T>
+    void settle(std::atomic<T>& parameter) {
+      if (!held.exchange(false, std::memory_order_acq_rel)) return;
+      T was = static_cast<T>(over.load(std::memory_order_relaxed));
+      parameter.compare_exchange_strong(was, static_cast<T>(value.load(std::memory_order_relaxed)),
+                                        std::memory_order_relaxed);
+    }
   };
   ControllerValue controllerValues[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  ControllerValue controllerBypass;
   std::atomic<bool> anyHeld{false};
 
   /** [audio-thread] process() has set parameter `id` to a point of a lane. */
   void pointPlayed(Steinberg_Vst_ParamID id, uint64_t now) {
-    controllerValues[id].held.store(false, std::memory_order_relaxed);
-    controllerValues[id].played.store(shared.params[id], std::memory_order_relaxed);
-    controllerValues[id].playedMs.store(now, std::memory_order_relaxed);
+    controllerValues[id].pointPlayed(shared.params[id], now);
   }
-  /** [main-thread] The controller is given `plain`. False when it is held. */
+  /** [main-thread] The controller is given `plain`. False when that is not for
+   *  the DSP: held, or late news of what a preset has replaced since. */
   bool takeFromController(Steinberg_Vst_ParamID id, float plain) {
+    const ParamInfo& p = kDesc.params[id];
     ControllerValue& c = controllerValues[id];
-    const uint64_t at = c.playedMs.load(std::memory_order_relaxed);
-    // Something else has set it since -- a knob of the editor's, which the
-    // host now takes back: news, at once.
-    const bool changed = shared.params[id] != c.played.load(std::memory_order_relaxed);
-    if (at == 0 || changed || nowMs() - at >= 1000) {
-      c.held.store(false, std::memory_order_relaxed);
-      return true;
+    return takeFromController(
+        c, plain, shared.params[id],
+        sameEdit(toNormalised(p, plain), toNormalised(p, c.before.load(std::memory_order_relaxed))));
+  }
+  bool takeBypassFromController(bool on) {
+    return takeFromController(controllerBypass, on ? 1.0f : 0.0f, shared.bypass.engaged ? 1.0f : 0.0f,
+                              on == (controllerBypass.before.load(std::memory_order_relaxed) != 0.0f));
+  }
+  bool takeFromController(ControllerValue& c, float plain, float now, bool isBefore) {
+    if (c.playedLately(nowMs())) {
+      // Where the lane had it when a program, a preset or a state set it.
+      // Held, it went over the preset a second later.
+      if (isBefore && c.replaced.load(std::memory_order_relaxed)) {
+        c.held.store(false, std::memory_order_relaxed);
+        return false;
+      }
+      // Not if something else has set it since -- a knob of the editor's,
+      // which the host now takes back: news, at once.
+      if (now == c.played.load(std::memory_order_relaxed)) {
+        c.value.store(plain, std::memory_order_relaxed);
+        c.over.store(now, std::memory_order_relaxed);
+        c.held.store(true, std::memory_order_release);
+        anyHeld.store(true, std::memory_order_release);
+        return false;
+      }
     }
-    c.value.store(plain, std::memory_order_relaxed);
-    c.over.store(shared.params[id], std::memory_order_relaxed);
-    c.held.store(true, std::memory_order_release);
-    anyHeld.store(true, std::memory_order_release);
-    return false;
+    c.held.store(false, std::memory_order_relaxed);
+    return true;
   }
   /** [any thread] Applies what has been held for its second; everything with
-   *  `all`, when no block is coming to play a point in. Not over a parameter
-   *  something else has set since. */
+   *  `all`, when no block is coming to play a point in, and then nothing is
+   *  held until one has. Not over a parameter something else has set since. */
   void settleHeld(bool all) {
+    if (all) {
+      for (ControllerValue& c : controllerValues) c.playedMs.store(0, std::memory_order_relaxed);
+      controllerBypass.playedMs.store(0, std::memory_order_relaxed);
+    }
     if (!anyHeld.exchange(false, std::memory_order_acq_rel)) return;
     const uint64_t now = nowMs();
     bool left = false;
-    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
-      ControllerValue& c = controllerValues[i];
-      if (!c.held.load(std::memory_order_acquire)) continue;
-      if (!all && now - c.playedMs.load(std::memory_order_relaxed) < 1000) {
-        left = true;
-        continue;
-      }
-      if (c.held.exchange(false, std::memory_order_acq_rel) && shared.params[i] == c.over.load(std::memory_order_relaxed))
-        shared.params[i] = c.value.load(std::memory_order_relaxed);
-    }
+    const auto due = [&](const ControllerValue& c) {
+      if (!c.held.load(std::memory_order_acquire)) return false;
+      if (!c.playedLately(now)) return true;
+      left = true;
+      return false;
+    };
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i)
+      if (due(controllerValues[i])) controllerValues[i].settle(shared.params[i].v);
+    if (due(controllerBypass)) controllerBypass.settle(shared.bypass.engaged.v);
     if (left) anyHeld.store(true, std::memory_order_release);
   }
   /** [main-thread] Parameter `id` as the host has it: what it gave the
    *  controller, while that is held, and else `own`. */
   float asHostHasIt(int id, float own) const {
-    const ControllerValue& c = controllerValues[id];
-    return c.held.load(std::memory_order_acquire) && shared.params[id] == c.over.load(std::memory_order_relaxed)
-               ? c.value.load(std::memory_order_relaxed)
-               : own;
+    return controllerValues[id].asHostHasIt(shared.params[id], own);
   }
-  /** [any thread] A state or a preset has set everything. */
+  bool bypassAsHostHasIt() const {
+    const float own = shared.bypass.engaged ? 1.0f : 0.0f;
+    return controllerBypass.asHostHasIt(own, own) != 0.0f;
+  }
+  /** [any thread] A state or a preset has set every parameter, and what the
+   *  controller still says of the lanes before it is old. */
+  void paramsLoaded() {
+    const uint64_t now = nowMs();
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) controllerValues[i].loaded(shared.params[i], now);
+  }
+  /** [main-thread] What the controller was given before a program it is only
+   *  now told of. */
   void forgetHeld() {
     for (ControllerValue& c : controllerValues) c.held.store(false, std::memory_order_relaxed);
   }
@@ -1010,6 +1075,7 @@ inline Steinberg_tresult writeState(Plugin* self, Steinberg_IBStream* stream) {
     const float own = clapwrap::settingOf(self->shared, i);
     settings[i] = clapwrap::isReadout(i) ? own : self->asHostHasIt(i, own);
   }
+  const bool bypassed = self->bypassAsHostHasIt();
   // The FORMAT lives in clap_wrapper.h and is written once. This file used to
   // carry its own copy, and the two drifted: the shared one learned to reset
   // unknown parameters to their defaults, to read a v1 blob's bypass as off,
@@ -1026,7 +1092,7 @@ inline Steinberg_tresult writeState(Plugin* self, Steinberg_IBStream* stream) {
                                      return 0;
                                    return wrote > 0 ? (size_t) wrote : 0;
                                  },
-                                 clapwrap::StateScope::Session, nullptr, settings)
+                                 clapwrap::StateScope::Session, nullptr, settings, &bypassed)
              ? Steinberg_kResultOk
              : Steinberg_kResultFalse;
 }
@@ -1120,7 +1186,9 @@ inline Steinberg_tresult applyStateBytes(Plugin* self, const std::vector<uint8_t
       },
       preset.empty() ? clapwrap::StateScope::Session : clapwrap::StateScope::Restore);
   if (!ok) return Steinberg_kResultFalse;
-  self->forgetHeld();
+  self->paramsLoaded();
+  if (preset.empty()) // which leaves the bypass as it is
+    self->controllerBypass.loaded(self->shared.bypass.engaged ? 1.0f : 0.0f, Plugin::nowMs());
   self->lastStateHash = stateHash(bytes);
   self->haveLastState = true;
   self->lookAtNoteNames = true;
@@ -1723,7 +1791,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS))
           for (int p = 0; p < kDesc.numParams; ++p) plugin->shared.params[p] = presetValues[p];
         plugin->programPlayed(index);
-        plugin->forgetHeld();
+        plugin->paramsLoaded();
       }
     }
     for (Steinberg_int32 i = 0; i < count; ++i) {
@@ -1770,7 +1838,10 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         continue;
       if (value != value) continue; // not a position: whatever it was stays
       if (id == kBypassParamId) {
-        if (hasBypassParam()) plugin->shared.bypass.engaged = value >= 0.5;
+        if (hasBypassParam()) {
+          plugin->shared.bypass.engaged = value >= 0.5;
+          plugin->controllerBypass.pointPlayed(value >= 0.5 ? 1.0f : 0.0f, blockMs);
+        }
       } else if (id < (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) {
         if (plugin->dropped[id] != plugin->blockNumber) {
           plugin->shared.params[id] = (float) toPlain(kDesc.params[id], value);
@@ -3063,6 +3134,7 @@ inline void notifyLatencyIfChanged(Plugin* plugin) {
  * the session, and the latency, which a preset is a likely way to move.
  */
 inline void announceOwnStateLoad(Plugin* plugin) {
+  plugin->paramsLoaded(); // first: the host reads the values back from in here
   if (plugin->handler)
     plugin->handler->lpVtbl->restartComponent(plugin->handler, Steinberg_Vst_RestartFlags_kParamValuesChanged);
   plugin->tellHostReplacedEdits();
@@ -3077,6 +3149,8 @@ inline void announceOwnStateLoad(Plugin* plugin) {
  *  editor's clock for a host that does not poll: a look-ahead turned on the
  *  plugin's own face otherwise waited for one. */
 inline void tellHostWhatMoved(Plugin* plugin) {
+  // A host that stopped calling process() has nothing else that would.
+  plugin->settleHeld(false);
   notifyLatencyIfChanged(plugin);
   if (plugin->lookAtNoteNames && plugin->handler) {
     plugin->lookAtNoteNames = false;
@@ -3105,7 +3179,7 @@ static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerGetParamNormali
     const double steps = kDesc.numPresets > 1 ? (double) (kDesc.numPresets - 1) : 1.0;
     return (double) plugin->currentProgram() / steps;
   }
-  if (id == kBypassParamId && hasBypassParam()) return plugin->shared.bypass.engaged ? 1.0 : 0.0;
+  if (id == kBypassParamId && hasBypassParam()) return plugin->bypassAsHostHasIt() ? 1.0 : 0.0;
   int channel = 0, cc = 0;
   if (midiParamSlot(id, &channel, &cc))
     return plugin->midiCc.v[channel][cc].load(std::memory_order_relaxed);
@@ -3122,7 +3196,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
   // Not a position. It chose the first preset, over everything that was set.
   if (value != value) return Steinberg_kInvalidArgument;
   if (id == kBypassParamId && hasBypassParam()) {
-    plugin->shared.bypass.engaged = value >= 0.5;
+    const bool on = value >= 0.5;
+    if (plugin->takeBypassFromController(on)) plugin->shared.bypass.engaged = on;
     return Steinberg_kResultOk;
   }
   if (hasPrograms() && id == kProgramParamId) {
@@ -3137,8 +3212,10 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
       if (!echo)
         clapwrap::writeParamsTogether(&plugin->shared, [&] {
           for (int i = 0; i < kDesc.numParams; ++i) plugin->shared.params[i] = values[i];
-          plugin->forgetHeld();
+          plugin->paramsLoaded();
         });
+      else
+        plugin->forgetHeld();
       // The editor's preset bar names what the host chose.
       if (index == (int) plugin->currentProgram())
         clapwrap::presetsOf(&plugin->shared).noteFactoryPresetApplied(index);

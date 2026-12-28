@@ -2852,12 +2852,14 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
  *
  * For a format that has the host carry files, LV2: `saved` is given the bag
  * that was written, and `onBag` may change one read before the DSP has it.
- * `settings`, when given, are the parameters' values to write, for a format
- * where the host may have set one the DSP does not have yet: VST3.
+ * `settings` and `bypassed`, when given, are the parameters' values and the
+ * bypass to write, for a format where the host may have set one the DSP does
+ * not have yet: VST3.
  */
 template <typename Put>
 inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session,
-                          StateBag* saved = nullptr, const float* settings = nullptr) {
+                          StateBag* saved = nullptr, const float* settings = nullptr,
+                          const bool* bypassed = nullptr) {
   float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = settings ? settings[i] : settingOf(*inst, i);
   StateBag bag;
@@ -2866,7 +2868,8 @@ inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = St
   bag.serialise(bagBytes);
   if (saved) *saved = bag;
   const bool session = scope == StateScope::Session;
-  return writeStateFields(put, values, (uint8_t) (session && inst->bypass.engaged ? 1 : 0),
+  const bool bypass = bypassed ? *bypassed : (bool) inst->bypass.engaged;
+  return writeStateFields(put, values, (uint8_t) (session && bypass ? 1 : 0),
                           inst->selectedPreset.load(std::memory_order_relaxed),
                           session ? (int32_t) inst->guiWidth : kNoEditorSize,
                           session ? (int32_t) inst->guiHeight : kNoEditorSize, inst->presets.selection(),
