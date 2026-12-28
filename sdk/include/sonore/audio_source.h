@@ -1347,7 +1347,10 @@ private:
  * block before releaseResources() is called on it, and the CALLER waits for
  * that, never the audio thread. Removing a source from inside the mixer's own
  * callback cannot wait for itself, so the old list and the source are kept
- * and freed at the next change or when the mixer goes.
+ * and freed at the next change or when the mixer goes. Adding or removing
+ * that very source counts as one, and frees it before anything else: one
+ * that comes back is not released while it plays, and one that is removed
+ * again and deleted is not kept.
  *
  * The waiting is done with the writers' lock RELEASED. A source removing
  * itself from its own callback takes that lock on the audio thread, inside
@@ -1377,15 +1380,30 @@ public:
 
   /** Prepared at the mixer's rate first if the mixer is prepared, so it
    *  plays correctly from its first block. Adding one already present does
-   *  nothing. */
+   *  nothing. One that took itself out from inside a block may be added
+   *  again: it is released first, and one the mixer was to delete stays the
+   *  mixer's. */
   void addInputSource(AudioSource* newInput, bool deleteWhenRemoved) {
     if (!newInput) return;
     std::unique_lock<std::mutex> lock(writer_);
     awaitTurn(lock);
+    for (Retired& r : retired_)
+      if (r.input.source == newInput && r.input.owned) {
+        deleteWhenRemoved = true;
+        r.input.owned = false;
+      }
+    settleRetired(lock, newInput);
     const List* current = list_.load(std::memory_order_relaxed);
     if (current)
       for (const Input& in : current->inputs)
         if (in.source == newInput) return;
+    // Still retired only when this is a block calling: back in the mix, so no
+    // longer the next change's to release.
+    for (size_t i = 0; i < retired_.size(); ++i)
+      if (retired_[i].input.source == newInput) {
+        retired_.erase(retired_.begin() + (std::ptrdiff_t) i);
+        break;
+      }
     if (sampleRate_ > 0.0) newInput->prepareToPlay(blockSize_, sampleRate_);
     std::unique_ptr<List> next(new List());
     if (current) next->inputs = current->inputs;
@@ -1397,11 +1415,14 @@ public:
    *  added with deleteWhenRemoved. From another thread this waits out the
    *  block in flight first, so the source has finished playing when it
    *  returns; from inside the mixer's own block it is freed at the next
-   *  change instead. Not added, or null: nothing happens. */
+   *  change instead. One that took itself out that way is freed here too,
+   *  so call it before destroying a borrowed source that may have. Not
+   *  added, or null: nothing happens. */
   void removeInputSource(AudioSource* input) {
     if (!input) return;
     std::unique_lock<std::mutex> lock(writer_);
     awaitTurn(lock);
+    settleRetired(lock, input);
     const List* current = list_.load(std::memory_order_relaxed);
     if (!current) return;
     std::unique_ptr<List> next(new List());
@@ -1509,6 +1530,22 @@ private:
     turn_.wait(lock, [this] { return !changing_; });
   }
 
+  /** A source that took itself out from inside a block waits in retired_ to
+   *  be released. Before anything else is done with it, do that: the wait
+   *  and the release that swapIn() makes. The next change releasing it
+   *  instead found it back in the mix, playing, or deleted by its owner.
+   *  Nothing from inside a block, which cannot wait. Called with writer_
+   *  held, returns with it held. */
+  void settleRetired(std::unique_lock<std::mutex>& lock, const AudioSource* source) {
+    if (epoch_.isInside(epoch_.blockInFlight())) return;
+    for (;;) {
+      bool waiting = false;
+      for (const Retired& r : retired_) waiting = waiting || r.input.source == source;
+      if (!waiting) return;
+      freeRetired(lock, epoch_.blockInFlight());
+    }
+  }
+
   /** Publish `next` and retire the old list and `removed`; then, unless
    *  called from inside the mixer's own block (where nothing could be freed:
    *  the snapshot being iterated right now is the old one), wait out the
@@ -1522,6 +1559,12 @@ private:
     retired_.push_back(Retired{std::move(old), Input{nullptr, false}, block});
     for (size_t i = 0; i < removedCount; ++i) retired_.push_back(Retired{nullptr, removed[i], block});
     if (epoch_.isInside(block)) return;
+    freeRetired(lock, block);
+  }
+
+  /** Wait out `block`, with writer_ released, then free everything retired
+   *  whose block is over. Not from inside a block. */
+  void freeRetired(std::unique_lock<std::mutex>& lock, uint64_t block) {
     changing_ = true;
     lock.unlock();
     epoch_.waitUntilOver(block);

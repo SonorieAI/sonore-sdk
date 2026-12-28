@@ -764,6 +764,139 @@ void testMixer() {
            "every one deleted (%d)",
            added.load(), deleted.load());
   }
+
+  // ── and then the same one-shot again. It was still waiting to be released,
+  // which the next change did -- with it back in the mix: a player triggered
+  // twice was silent, one its owner had taken out and deleted was called.
+  struct Shot : AudioSource {
+    MixerAudioSource& owner;
+    std::vector<float> memory; // from prepare to release, as a source has it
+    int blocksLeft = 0, released = 0;
+    int* deleted = nullptr;
+    explicit Shot(MixerAudioSource& m, int* d = nullptr) : owner(m), deleted(d) {}
+    ~Shot() override {
+      if (deleted) ++*deleted;
+    }
+    void prepareToPlay(int, double) override {
+      memory.assign(1, 0.5f);
+      blocksLeft = 1;
+    }
+    void releaseResources() override {
+      memory.clear();
+      ++released;
+    }
+    void getNextAudioBlock(const AudioSourceChannelInfo& info) override {
+      for (int c = 0; c < info.numChannels(); ++c)
+        for (int i = 0; i < info.numSamples; ++i) info.channel(c)[i] = memory.empty() ? 0.0f : memory[0];
+      if (--blocksLeft == 0) owner.removeInputSource(this);
+    }
+  };
+  Planar out(2, 64);
+  AudioBlock<float> outBlock = out.block();
+  const auto heard = [&](MixerAudioSource& m) {
+    m.getNextAudioBlock(AudioSourceChannelInfo(outBlock));
+    return out.ch(0)[63];
+  };
+  {
+    MixerAudioSource again;
+    again.prepareToPlay(64, 48000.0);
+    Shot shot(again);
+    int played = 0;
+    for (int k = 0; k < 5; ++k) {
+      again.addInputSource(&shot, false);
+      played += heard(again) == 0.5f;
+    }
+    checkf(played == 5 && shot.released == 4, "a borrowed one-shot added again each time it took itself out: heard %d of 5 "
+           "times, released %d times in between", played, shot.released);
+    again.removeInputSource(&shot);
+    const int byThen = shot.released;
+    CountingSource next(1.0f);
+    again.addInputSource(&next, false);
+    checkf(byThen == 5 && shot.released == 5, "one that took itself out, removed by its owner: finished with when that returns "
+           "(released %d times by then, %d after the next change)", byThen, shot.released);
+    again.removeAllInputs();
+  }
+  {
+    // Handed over with deleteWhenRemoved, and back before anything freed it.
+    int deleted = 0;
+    auto again = std::unique_ptr<MixerAudioSource>(new MixerAudioSource());
+    again->prepareToPlay(64, 48000.0);
+    Shot* shot = new Shot(*again, &deleted);
+    again->addInputSource(shot, true);
+    heard(*again);
+    again->addInputSource(shot, false);
+    if (deleted == 0 && heard(*again) == 0.5f) {
+      again->removeInputSource(shot);
+      check(deleted == 1, "an owned one-shot that took itself out and is added again: plays, still the mixer's to delete");
+    } else {
+      check(false, "an owned one-shot that took itself out and is added again: deleted, and in the mix");
+      (void) again.release(); // it holds a deleted source
+    }
+  }
+  {
+    // Out, in and out again without a change from outside: one release, not
+    // one for each time out. And out and in: none, it is playing.
+    struct Conductor : AudioSource {
+      MixerAudioSource& owner;
+      AudioSource* other = nullptr;
+      bool owned = false;
+      int block = 0, blocks = 0;
+      explicit Conductor(MixerAudioSource& m) : owner(m) {}
+      void prepareToPlay(int, double) override {}
+      void releaseResources() override {}
+      void getNextAudioBlock(const AudioSourceChannelInfo& info) override {
+        info.clearActiveBufferRegion();
+        if (block == blocks) return;
+        if (++block % 2 == 1) owner.removeInputSource(other);
+        else owner.addInputSource(other, owned);
+      }
+    };
+    MixerAudioSource outAndIn;
+    outAndIn.prepareToPlay(64, 48000.0);
+    Conductor conductor(outAndIn);
+    CountingSource steady(0.25f), extra(1.0f);
+    conductor.other = &steady;
+    conductor.blocks = 3;
+    outAndIn.addInputSource(&conductor, false);
+    outAndIn.addInputSource(&steady, false);
+    for (int k = 0; k < 3; ++k) heard(outAndIn);
+    outAndIn.addInputSource(&extra, false);
+    checkf(outAndIn.getNumInputs() == 2 && steady.released.load() == 1,
+           "taken out, put back and taken out by blocks: released once (%d)", steady.released.load());
+    outAndIn.removeAllInputs();
+  }
+  {
+    std::atomic<int> freed{0};
+    struct PutBack : AudioSource {
+      MixerAudioSource& owner;
+      AudioSource* other;
+      int block = 0;
+      PutBack(MixerAudioSource& m, AudioSource* o) : owner(m), other(o) {}
+      void prepareToPlay(int, double) override {}
+      void releaseResources() override {}
+      void getNextAudioBlock(const AudioSourceChannelInfo& info) override {
+        info.clearActiveBufferRegion();
+        if (++block == 1) owner.removeInputSource(other);
+        if (block == 2) owner.addInputSource(other, true);
+      }
+    };
+    auto outAndIn = std::unique_ptr<MixerAudioSource>(new MixerAudioSource());
+    outAndIn->prepareToPlay(64, 48000.0);
+    auto* steady = new CountingSource(0.25f, &freed);
+    PutBack putBack(*outAndIn, steady);
+    CountingSource extra(1.0f);
+    outAndIn->addInputSource(&putBack, false);
+    outAndIn->addInputSource(steady, true);
+    for (int k = 0; k < 2; ++k) heard(*outAndIn);
+    outAndIn->addInputSource(&extra, false);
+    if (freed.load() == 0 && steady->released.load() == 0 && heard(*outAndIn) == 1.25f) {
+      outAndIn->removeAllInputs();
+      check(freed.load() == 1, "an owned one taken out and put back by blocks: plays on over the next change, deleted once");
+    } else {
+      check(false, "an owned one taken out and put back by blocks: freed by the next change, in the mix");
+      (void) outAndIn.release();
+    }
+  }
 }
 
 // ── ToneGeneratorAudioSource ─────────────────────────────────────────────────
