@@ -1607,6 +1607,17 @@ static void testPluginList(const std::string& library) {
 
 // ── What the scan cache answers when the files under it change ───────────────
 
+/** In the environment of the process, where a library with a C runtime of its
+ *  own looks. Null takes it out. */
+static void setProcessVar(const char* name, const char* value) {
+#if defined(_WIN32)
+  SetEnvironmentVariableA(name, value);
+#else
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
 static void testPluginCache(const std::string& library) {
   std::printf("\n-- plugin cache --\n");
   namespace fs = std::filesystem;
@@ -1670,11 +1681,82 @@ static void testPluginCache(const std::string& library) {
     second.save(cachePath);
     check(!onDisk(other), "forgiven there, it is off the list in the file");
     first.save(cachePath);
-    check(onDisk(other), "until a host that still has it writes");
+    check(!onDisk(other), "and stays off it when a host that still has it writes");
+    first.blacklistPath(other);
+    first.save(cachePath);
+    check(onDisk(other), "until one blacklists it again");
     second.load(cachePath);
     second.clear();
     second.save(cachePath);
     check(!onDisk(other), "and clear() forgets the blacklist in the file too");
+  }
+
+  // Forgiven in one host while another has the old list open.
+  {
+    fresh();
+    PluginCache asker, other2;
+    asker.blacklistPath(gain);
+    asker.save(cachePath);
+    asker.load(cachePath);
+    other2.load(cachePath);
+    asker.forgive(gain);
+    const size_t listed = scanFilesCached({gain}, asker, cachePath).size();
+    scanFilesCached({}, other2, cachePath);
+    check(listed > 0 && !onDisk(gain) && !other2.isBlacklisted(gain),
+          "a plugin forgiven in one host is forgiven in another that is open");
+    check(scanFilesCached({gain}, asker, cachePath).size() == listed && !asker.isBlacklisted(gain),
+          "and the first still lists it at its next scan");
+    // Its list saved over another cache, which never had the entry.
+    const std::string elsewhere = (dir / "elsewhere").string();
+    PluginCache().save(elsewhere.c_str());
+    asker.blacklistPath(gain);
+    asker.save(cachePath);
+    asker.save(elsewhere.c_str());
+    PluginCache read;
+    check(read.load(elsewhere.c_str()) && read.isBlacklisted(gain),
+          "a list saved over another cache file goes there whole");
+  }
+
+  // A host that died in a plugin leaves its scan mark, and no more. One open
+  // all along opened the same plugin at its next scan, and died too.
+  {
+    const std::string mark = "SCANNING\t" + gain + "\t" + std::to_string(0x7FFFFFF0ul) + "\n"; // no such process
+    const auto died = [&] { std::ofstream(file, std::ios::binary | std::ios::app) << mark; };
+    fresh();
+    PluginCache open;
+    open.save(cachePath);
+    died();
+    check(scanFilesCached({gain}, open, cachePath).empty() && open.isBlacklisted(gain) && onDisk(gain),
+          "a host that was open all along does not open what another one has died in");
+
+    // Forgiven here, and then the end of the host it was forgiven in: the mark
+    // is the last word.
+    fresh();
+    PluginCache asker, open2;
+    asker.blacklistPath(gain);
+    asker.save(cachePath);
+    open2.load(cachePath);
+    asker.forgive(gain);
+    asker.save(cachePath);
+    died();
+    open2.save(cachePath);
+    check(scanFilesCached({gain}, open2, cachePath).empty() && open2.isBlacklisted(gain) && onDisk(gain),
+          "forgiven, and then the end of the host that forgave it, it is blacklisted again");
+
+    // The other host dies while this one is scanning: the first library writes
+    // its mark as it is loaded.
+    fresh();
+    PluginCache scanning;
+    scanning.save(cachePath);
+    const std::string early = (dir / ("early" + ext)).string();
+    fs::copy_file(library, early, fs::copy_options::overwrite_existing, ec);
+    setProcessVar("SONORE_LADSPA_TEST_APPEND_TO", cachePath);
+    setProcessVar("SONORE_LADSPA_TEST_APPEND", mark.c_str());
+    const std::vector<PluginDescription> found = scanFilesCached({early, gain}, scanning, cachePath);
+    setProcessVar("SONORE_LADSPA_TEST_APPEND_TO", nullptr);
+    check(!found.empty() && found.back().path == early && scanning.isBlacklisted(gain),
+          "nor one that died in it since this scan began");
+    fs::remove(early, ec);
   }
 
   // Moved to a folder of its maker's: a session has the old path.

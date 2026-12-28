@@ -22,9 +22,14 @@
 //                           library's plugins still sees two: a port that
 //                           claims to be audio AND control, which a host must
 //                           refuse rather than connect to a single float.
+//
+// Asked for its first plugin with SONORE_LADSPA_TEST_APPEND_TO set, it writes
+// SONORE_LADSPA_TEST_APPEND at the end of that file: what another host does to
+// a shared plugin cache while this library is being loaded.
 #include <sonore/ladspa_abi.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <new>
 
@@ -218,6 +223,21 @@ bool malformedWanted() {
 #endif
 }
 
+void appendAsAsked() {
+  char path[1024] = {}, text[1024] = {};
+#if defined(_WIN32)
+  GetEnvironmentVariableA("SONORE_LADSPA_TEST_APPEND_TO", path, sizeof(path));
+  GetEnvironmentVariableA("SONORE_LADSPA_TEST_APPEND", text, sizeof(text));
+#else
+  if (const char* v = std::getenv("SONORE_LADSPA_TEST_APPEND_TO")) std::snprintf(path, sizeof(path), "%s", v);
+  if (const char* v = std::getenv("SONORE_LADSPA_TEST_APPEND")) std::snprintf(text, sizeof(text), "%s", v);
+#endif
+  std::FILE* f = path[0] ? std::fopen(path, "ab") : nullptr;
+  if (!f) return;
+  std::fputs(text, f);
+  std::fclose(f);
+}
+
 const Descriptor kGain = makeGain();
 const Descriptor kStereo = makeStereo();
 const Descriptor kMalformed = makeMalformed();
@@ -225,6 +245,7 @@ const Descriptor kMalformed = makeMalformed();
 } // namespace
 
 SONORE_LADSPA_EXPORT const sonore::ladspa::Descriptor* ladspa_descriptor(unsigned long index) {
+  if (index == 0) appendAsAsked();
   if (index == 2) return malformedWanted() ? &kMalformed : nullptr;
   return index == 0 ? &kGain : (index == 1 ? &kStereo : nullptr);
 }
