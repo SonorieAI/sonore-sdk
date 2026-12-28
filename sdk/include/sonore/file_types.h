@@ -132,10 +132,13 @@ inline std::FILE* openOrCreate(const char* path) {
   for (int waits = 0;; ++waits) {
     const errno_t why = _wsopen_s(&fd, wide.c_str(), _O_RDWR | _O_CREAT | _O_BINARY, _SH_DENYNO, _S_IREAD | _S_IWRITE);
     if (why == 0) break;
-    // A folder or a read-only file gives the same error, for good.
+    // The same error, and for good, from a folder, a read-only file, and a
+    // folder no file may be made in: there is none there, asked twice in case
+    // it was held and then deleted.
     const DWORD attributes = GetFileAttributesW(wide.c_str());
-    const bool forGood = attributes != INVALID_FILE_ATTRIBUTES &&
-                         (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+    const bool forGood = attributes == INVALID_FILE_ATTRIBUTES
+                             ? GetLastError() == ERROR_FILE_NOT_FOUND && waits > 0
+                             : (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
     if (why != EACCES || forGood || waits >= 50) return nullptr;
     sleepMs(10);
   }
