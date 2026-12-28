@@ -446,8 +446,11 @@ struct SonoreDsp {
         }
         // A reused voice forgets the previous note's bend in its own noteOn,
         // now that it holds the Tune control's half of its pitch itself.
+        // With the host's name for the note, where it has one, for the
+        // expression below.
         if (m.isNoteOn())
-          voices.noteOn(m.getNoteNumber(), m.getFloatVelocity(), m.getChannel() - 1);
+          voices.noteOn(m.getNoteNumber(), m.getFloatVelocity(), m.getChannel() - 1,
+                        ctx.noteIds ? ctx.noteIds->take(m.getNoteNumber(), m.getChannel() - 1) : -1);
         else if (m.isNoteOff()) voices.noteOff(m.getNoteNumber(), m.getChannel() - 1);
         ++event;
       }
@@ -457,10 +460,11 @@ struct SonoreDsp {
       // one) and the note-on then reset the tune, so the note started in the
       // wrong place. The synth example has always done it in this order.
       while (expr != exprEnd && (size_t) expr->samplePosition <= i) {
-        if (expr->expression == sonore::kExprTuning) {
-          const int v = voices.voiceForNote(expr->key, expr->channel);
-          if (v >= 0) voices.voice(v).setBend(expr->value);
-        }
+        // By that name: a host goes on bending a note in its release, and by
+        // its key alone that bend went to a newer note on the same key.
+        if (expr->expression == sonore::kExprTuning)
+          voices.forEachVoiceOf(expr->noteId, expr->key, expr->channel,
+                                [&](int v) { voices.voice(v).setBend(expr->value); });
         ++expr;
       }
 
