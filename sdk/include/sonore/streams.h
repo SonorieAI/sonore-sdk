@@ -203,8 +203,11 @@ public:
    *  pointer. A file stream flushes and closes its file. */
   virtual ~OutputStream() = default;
 
-  /** Pushes anything buffered towards its destination. */
-  virtual void flush() = 0;
+  /** Pushes anything buffered towards its destination. False when it could
+   *  not take everything written so far -- a full disk, usually. A write()
+   *  that only reached a buffer has already answered true, so this is where
+   *  a save finds out. */
+  virtual bool flush() = 0;
   /** Moves the write position, in bytes from the start. False where the
    *  stream cannot go there; each stream says which positions it accepts. */
   virtual bool setPosition(int64_t newPosition) = 0;
@@ -421,7 +424,8 @@ public:
     position_ = 0;
   }
 
-  void flush() override {}
+  /** Always true: nothing is buffered. */
+  bool flush() override { return true; }
   /** Where the next write goes, in bytes from the start of the target. */
   int64_t getPosition() override { return (int64_t) position_; }
   /** Anywhere from 0 to the current size; false beyond it, so no gap is

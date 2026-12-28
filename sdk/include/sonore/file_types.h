@@ -139,10 +139,21 @@ class FileInputStream : public InputStream {
 public:
   /** Opens the UTF-8 `path` for reading; openedOk() says whether it
    *  opened. getTotalLength() is the size at this moment: a file that grows
-   *  while it is read keeps reporting the old size. */
+   *  while it is read keeps reporting the old size. A folder does not
+   *  open. */
   explicit FileInputStream(const std::string& path) : path_(path) {
     file_ = pathio::open(path.c_str(), "rb");
     if (!file_) return;
+#if !defined(_WIN32)
+    // fopen takes a folder here, no read of it works, and its "length" can be
+    // the largest number there is.
+    struct stat st {};
+    if (::fstat(fileno(file_), &st) == 0 && S_ISDIR(st.st_mode)) {
+      std::fclose(file_);
+      file_ = nullptr;
+      return;
+    }
+#endif
     if (filedetail::seek(file_, 0, SEEK_END)) total_ = filedetail::tell(file_);
     filedetail::seek(file_, 0, SEEK_SET);
     if (total_ < 0) total_ = 0;
@@ -166,13 +177,18 @@ public:
   bool failedToOpen() const noexcept { return file_ == nullptr; }
 
   int64_t getTotalLength() override { return total_; }
-  bool isExhausted() override { return !file_ || position_ >= total_; }
+  /** Also true once a read has come back short of the length the file had
+   *  when it was opened: the disk went away, or somebody cut the file. A
+   *  setPosition() tries again. */
+  bool isExhausted() override { return !file_ || ended_ || position_ >= total_; }
   /** In bytes from the start. setPosition() may go past the end, where
    *  reads return 0. */
   int64_t getPosition() override { return position_; }
   bool setPosition(int64_t pos) override {
     if (!file_) return false;
     if (pos < 0) pos = 0;
+    if (ended_) std::clearerr(file_);
+    ended_ = false;
     if (pos == position_) return true;
     if (!filedetail::seek(file_, pos, SEEK_SET)) return false;
     position_ = pos;
@@ -182,6 +198,7 @@ public:
     if (!file_ || !dest || maxBytesToRead <= 0) return 0;
     const size_t got = std::fread(dest, 1, (size_t) maxBytesToRead, file_);
     position_ += (int64_t) got;
+    if (got < (size_t) maxBytesToRead) ended_ = true;
     return (int) got;
   }
   void skipNextBytes(int64_t numBytesToSkip) override {
@@ -199,6 +216,7 @@ private:
   std::FILE* file_ = nullptr;
   int64_t total_ = 0;
   int64_t position_ = 0;
+  bool ended_ = false;
 };
 
 /** A file, written as a stream. An existing file is opened at its END -- see
@@ -213,7 +231,7 @@ public:
     if (file_ && filedetail::seek(file_, 0, SEEK_END)) position_ = filedetail::tell(file_);
   }
   /** Flushes and closes the file. A failure while writing out the last
-   *  buffered bytes is not reported. */
+   *  buffered bytes is not reported: call flush() first where it matters. */
   ~FileOutputStream() override {
     if (file_) std::fclose(file_);
   }
@@ -235,8 +253,7 @@ public:
    *  END, where this cuts nothing: to replace a file's contents rather than
    *  append to them, setPosition(0) first. */
   bool truncate() {
-    if (!file_) return false;
-    std::fflush(file_);
+    if (!file_ || !writeOutBuffer()) return false;
 #if defined(_WIN32)
     return _chsize_s(_fileno(file_), position_) == 0;
 #else
@@ -244,9 +261,10 @@ public:
 #endif
   }
 
-  void flush() override {
-    if (file_) std::fflush(file_);
-  }
+  /** True when the system has taken every byte written to this stream.
+   *  Once a write has failed, or its bytes could not leave the buffer, this
+   *  stays false: the file has a hole in it whatever is written later. */
+  bool flush() override { return file_ && writeOutBuffer() && !failed_; }
   /** In bytes from the start of the file. */
   int64_t getPosition() override { return position_; }
   /** Moves the write position; false when the file did not open, `pos` is
@@ -254,6 +272,8 @@ public:
    *  write there extends the file. */
   bool setPosition(int64_t pos) override {
     if (!file_ || pos < 0) return false;
+    // A seek empties the buffer too, and would lose the reason it failed.
+    if (!writeOutBuffer()) return false;
     if (!filedetail::seek(file_, pos, SEEK_SET)) return false;
     position_ = pos;
     return true;
@@ -263,13 +283,24 @@ public:
     if (!file_ || !data) return false;
     const size_t done = std::fwrite(data, 1, n, file_);
     position_ += (int64_t) done;
+    if (done != n) failed_ = true;
     return done == n;
   }
 
 private:
+  /** fwrite only fills the C library's buffer; a full disk refuses here. The
+   *  library may drop what it could not write and answer yes the next time,
+   *  so the failure is remembered. */
+  bool writeOutBuffer() {
+    if (std::fflush(file_) == 0) return true;
+    failed_ = true;
+    return false;
+  }
+
   std::string path_;
   std::FILE* file_ = nullptr;
   int64_t position_ = 0;
+  bool failed_ = false;
 };
 
 /** A file as an InputSource: reopened for each stream asked of it. */
@@ -325,6 +356,10 @@ private:
  * one was. Written beside the target and renamed over it, the target is
  * either the old file or the new one, never half of each: the rename is
  * atomic on one volume on every platform here.
+ *
+ * Swap only a file that was written: a full disk shows when the stream is
+ * flushed, not when it is written to. Check FileOutputStream::flush(), then
+ * destroy the stream, then call overwriteTargetFileWithTemporary().
  *
  * The temporary file is deleted when this is destroyed, if it is still there.
  */

@@ -2172,6 +2172,15 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
   }
 }
 
+/** Close a file of the bundle: true when all of it was written. The text is
+ *  only in the C library's buffer until here, so a full disk shows now. */
+inline bool closeWritten(std::FILE* file, const char* path) {
+  const bool written = std::ferror(file) == 0;
+  if (std::fclose(file) == 0 && written) return true;
+  std::fprintf(stderr, "cannot write %s\n", path);
+  return false;
+}
+
 inline int ttlGeneratorMain(int argc, char** argv) {
   if (argc < 3) {
     std::fprintf(stderr, "usage: %s <bundle-dir> <binary-name>\n", argv[0]);
@@ -2260,7 +2269,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
     writeTurtleString(manifest, kDesc.presets[i].name);
     std::fprintf(manifest, "\" ;\n    rdfs:seeAlso <presets.ttl> .\n");
   }
-  std::fclose(manifest);
+  if (!closeWritten(manifest, path)) return 1;
 
   if (numFactoryPresets() > 0) {
     std::snprintf(path, sizeof(path), "%s/presets.ttl", dir);
@@ -2270,7 +2279,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
       return 1;
     }
     writePresetsTtl(presets, uri);
-    std::fclose(presets);
+    if (!closeWritten(presets, path)) return 1;
   }
 
   std::snprintf(path, sizeof(path), "%s/plugin.ttl", dir);
@@ -2280,7 +2289,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
     return 1;
   }
   writeTtl(plugin, binary);
-  std::fclose(plugin);
+  if (!closeWritten(plugin, path)) return 1;
   std::printf("wrote %s/manifest.ttl and plugin.ttl for <%s>\n", dir, uri);
   return 0;
 }

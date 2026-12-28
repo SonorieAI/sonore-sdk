@@ -33,6 +33,9 @@
 #include <shellapi.h>
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <csignal>
+#include <sys/resource.h>
 #endif
 
 #include <sonore/file_types.h>
@@ -182,6 +185,45 @@ void writeWholeFile(const std::string& path, const std::string& content) {
   out.truncate();
   out.writeText(content);
 }
+
+/** While it lives, `path` takes no more than its first 64 bytes: a full disk,
+ *  as far as a stream writing there can tell. By the size a file of this
+ *  process may have, and on Windows by a lock on the bytes after those. The
+ *  limit is on stdout as well, so nothing is printed meanwhile. */
+class FullDisk {
+public:
+#if defined(_WIN32)
+  explicit FullDisk(const std::string& path)
+      : file_(CreateFileW(pathio::widenPath(path.c_str()).c_str(), GENERIC_READ | GENERIC_WRITE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr)) {
+    ready_ = LockFile(file_, 64, 0, 1 << 20, 0) != 0;
+  }
+  ~FullDisk() { CloseHandle(file_); }
+#else
+  explicit FullDisk(const std::string&) : signal_(std::signal(SIGXFSZ, SIG_IGN)) {
+    getrlimit(RLIMIT_FSIZE, &was_);
+    struct rlimit small = was_;
+    small.rlim_cur = 64;
+    ready_ = setrlimit(RLIMIT_FSIZE, &small) == 0;
+  }
+  ~FullDisk() {
+    setrlimit(RLIMIT_FSIZE, &was_);
+    std::signal(SIGXFSZ, signal_);
+  }
+#endif
+  FullDisk(const FullDisk&) = delete;
+  FullDisk& operator=(const FullDisk&) = delete;
+  bool ready() const { return ready_; }
+
+private:
+  bool ready_ = false;
+#if defined(_WIN32)
+  HANDLE file_;
+#else
+  struct rlimit was_ {};
+  void (*signal_)(int);
+#endif
+};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Child modes: this executable, relaunched
@@ -477,6 +519,77 @@ void testFiles(const std::string& dir) {
   TemporaryFile inTemp = TemporaryFile::inTemporaryDirectory(".wav");
   check(parentPath(inTemp.getFile()) == temporaryDirectory() && fileExtension(inTemp.getFile()) == ".wav",
         "TemporaryFile::inTemporaryDirectory lands in the system temp folder with the suffix");
+
+  // A full disk. The bytes of a small save are still in the C library's buffer
+  // when write() answers, and flush() said nothing: the swap put an empty file
+  // over the good one and every call had said yes.
+  {
+    const std::string full = joinPath(dir, "full.json");
+    bool ready = false, wrote = false, flushed = true, again = true, cut = true, moved = true;
+    {
+      FullDisk disk(full);
+      ready = disk.ready();
+      FileOutputStream out(full);
+      wrote = out.writeText(std::string(300, 'N'));
+      flushed = out.flush();
+      again = out.flush();
+    }
+    {
+      FullDisk disk(full);
+      FileOutputStream out(full);
+      out.setPosition(0);
+      out.writeText(std::string(300, 'N'));
+      cut = out.truncate();
+    }
+    {
+      FullDisk disk(full);
+      FileOutputStream out(full);
+      out.setPosition(0);
+      out.writeText(std::string(300, 'N'));
+      moved = out.setPosition(0);
+      moved = out.flush() || moved;
+    }
+    check(ready && wrote && !flushed, "flush() says that a full disk did not take what write() did");
+    check(!again, "...and still says so when asked again");
+    check(!cut && !moved, "...and so do truncate() and setPosition(), which empty the buffer too");
+    FileOutputStream good(joinPath(dir, "good.json"));
+    check(good.writeText("all of it") && good.flush() && good.setPosition(0) && good.flush(),
+          "...while a file that was written says yes");
+    check(!FileOutputStream(joinPath(dir, "no/such/folder")).flush(), "...and one that never opened does not");
+    std::vector<uint8_t> bytes;
+    MemoryOutputStream memory(bytes);
+    check(memory.flush(), "...and memory always does");
+  }
+
+  // A file that ends before the length it had when it was opened -- a drive
+  // unplugged, a share gone, somebody cutting it. The loop every parser writes
+  // never ended.
+  {
+    const std::string cut = joinPath(dir, "cut.txt");
+    std::string lines;
+    for (int i = 0; i < 4000; ++i) lines += "sample " + std::to_string(i) + "\n";
+    writeWholeFile(cut, lines);
+    FileInputStream reader(cut);
+    int read = 0;
+    while (!reader.isExhausted() && read < 100000) {
+      reader.readNextLine();
+      if (++read == 10) writeWholeFile(cut, "short\n");
+    }
+    check(read > 10 && read < 4000 && reader.isExhausted() && reader.getPosition() < reader.getTotalLength(),
+          "a file cut short under its reader is exhausted where it ends");
+    check(reader.setPosition(0) && !reader.isExhausted() && reader.readNextLine() == "short",
+          "...and can be read from a position again");
+    FileInputStream source(cut);
+    SubregionStream part(source, 2, -1);
+    writeWholeFile(cut, "");
+    read = 0;
+    while (!part.isExhausted() && read < 1000) {
+      part.readByte();
+      ++read;
+    }
+    check(read < 1000, "...through a SubregionStream as well");
+    check(FileInputStream(dir).failedToOpen(), "a folder does not open as a file");
+  }
 
   // MemoryMappedFile: the whole file, and a range starting at an offset that
   // is not on an allocation boundary.
@@ -1321,6 +1434,16 @@ void testHttp(const std::string& dir) {
         URL(base + "/big").downloadToFile(target, Options().withProgressCallback([](int64_t d, int64_t) { return d < 50000; }));
     check(!stopped.succeeded && readWholeFile(target).size() == (1u << 20),
           "...and a cancelled download leaves the previous file in place");
+#if !defined(_WIN32) // where the limit is one file's, and the temporary's name is not known here
+    writeWholeFile(target, "previous");
+    URL::DownloadResult full;
+    {
+      FullDisk disk(target);
+      full = URL(base + "/headers").downloadToFile(target, Options().withExtraHeader("X-Long", std::string(300, 'N')));
+    }
+    check(!full.succeeded && full.error.find("disk full") != std::string::npos && readWholeFile(target) == "previous",
+          "...and so does a small one that a full disk did not take");
+#endif
   }
   check(URL(base + "/hello").readEntireTextStream() == "Hello, world" && !URL(base + "/hello").createInputStream()->isError(),
         "readEntireTextStream and createInputStream");
