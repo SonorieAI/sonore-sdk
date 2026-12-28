@@ -179,6 +179,9 @@ public:
     clock_ = now;
     if (show == showing_ && (show ? isVisible() : true)) return;
     showing_ = show;
+    // What loses the keyboard here commits what was typed in it, and whoever
+    // hears of that may take this drawer away.
+    detail::DeletionWatch alive(this);
     if (show) {
       coverParent();
       if (!isVisible()) {
@@ -192,6 +195,7 @@ public:
         // or the drawer would remember itself as where to go back to.
         if (!isInside(router->focused())) focusBefore_ = router->focused();
         if (Component* first = firstFocusable(&body_)) router->setFocus(first);
+        if (alive.deleted) return;
       }
     }
     animator_.animateBounds(&body_, restingBounds(show), slideSeconds_, now, show ? Easing::Out : Easing::In);
@@ -204,11 +208,12 @@ public:
         Component* restore = focusBefore_;
         focusBefore_ = nullptr;
         router->setFocus(stillInTree(restore) ? restore : nullptr);
+        if (alive.deleted) return;
       }
     }
-    finishIfClosed();
     repaint();
-    if (onPanelShowHide) onPanelShowHide(show);
+    finishIfClosed();
+    if (!alive.deleted && onPanelShowHide) onPanelShowHide(show);
   }
 
   /** The state the drawer is heading for: true from the moment it starts

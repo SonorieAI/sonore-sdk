@@ -546,8 +546,7 @@ public:
     if (vertical == vertical_) return;
     vertical_ = vertical;
     overflowButton_.vertical = vertical;
-    resized();
-    repaint();
+    layOutAgain();
   }
   /** What setVertical() set. */
   bool isVertical() const { return vertical_; }
@@ -563,9 +562,7 @@ public:
     if (style == style_) return;
     style_ = style;
     for (auto& item : items_) item->setStyle(style);
-    resized();
-    repaint();
-    changed();
+    if (layOutAgain()) changed();
   }
   /** The style items are given (iconsWithText by default). */
   ToolbarItemStyle style() const { return style_; }
@@ -619,9 +616,7 @@ public:
     item->toolbar_ = nullptr;
     item->setVisible(true);
     item->setEditingMode(ToolbarItemComponent::EditingMode::normalMode);
-    resized();
-    repaint();
-    changed();
+    if (layOutAgain()) changed();
     return item;
   }
 
@@ -641,9 +636,7 @@ public:
     std::unique_ptr<ToolbarItemComponent> item = std::move(items_[(size_t) from]);
     items_.erase(items_.begin() + (long) from);
     items_.insert(items_.begin() + (long) to, std::move(item));
-    resized();
-    repaint();
-    changed();
+    if (layOutAgain()) changed();
   }
 
   /** Fired whenever the arrangement or the style changes, so an owner can
@@ -864,13 +857,21 @@ private:
     // The chevron and the mark stay above every item.
     overflowButton_.toFront();
     if (mark_.parent() == this) mark_.toFront();
-    resized();
-    repaint();
-    changed();
+    if (layOutAgain()) changed();
   }
 
   void changed() {
     if (onItemsChanged) onItemsChanged();
+  }
+
+  /** False when the toolbar has gone: an item there is no room for is hidden,
+   *  a field in it commits as it loses the keyboard, and its owner may answer
+   *  with that. */
+  bool layOutAgain() {
+    detail::DeletionWatch here(this);
+    resized();
+    if (!here.deleted) repaint();
+    return !here.deleted;
   }
 
   /**
@@ -911,10 +912,12 @@ private:
     }
 
     float at = 0.0f;
+    detail::DeletionWatch here(this);
     for (size_t i = 0; i < n; ++i) {
       ToolbarItemComponent* item = items_[i].get();
       if ((int) i >= firstHidden_) {
         item->setVisible(false);
+        if (here.deleted || n != items_.size()) return; // see layOutAgain()
         continue;
       }
       float size = pref[i];

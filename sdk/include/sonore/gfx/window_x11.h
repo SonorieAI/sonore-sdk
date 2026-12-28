@@ -2867,7 +2867,9 @@ private:
   static int preeditStartProc(::XIC, ::XPointer client, ::XPointer) {
     NativeWindowX11* self = peerOf(client);
     if (TextInputTarget* target = self ? self->preeditTarget() : nullptr) {
+      const std::shared_ptr<WindowSession> hold = self->session_; // as in preeditDrawProc
       TextInputSession::preeditStart(*target);
+      if (hold && !hold->open) return -1;
       self->preeditActive_ = true;
       self->preeditFeedback_.clear();
       self->renderIfDirty();
@@ -2914,9 +2916,15 @@ private:
     for (size_t i = 0; text && text->feedback && i < added.size() && i < text->length; ++i)
       added[i] = text->feedback[i];
     feedback.insert(feedback.begin() + (std::ptrdiff_t) from, added.begin(), added.end());
+    // Typed over a selection, it is reported as an edit, whose handler may
+    // close the window or delete the field: asked again which there is.
+    const std::shared_ptr<WindowSession> hold = self->session_;
     TextInputSession::preeditDraw(*target, first, length, hasCharacters ? &inserted : nullptr, caret);
-    self->preeditActive_ = target->composition().isActive();
-    applyClauseAndCaret(self, *target, caret);
+    if (hold && !hold->open) return;
+    target = self->preeditTarget();
+    self->preeditActive_ = target && target->composition().isActive();
+    if (target) applyClauseAndCaret(self, *target, caret);
+    else self->renderIfDirty();
   }
 
   static void applyClauseAndCaret(NativeWindowX11* self, TextInputTarget& target, size_t caret) {

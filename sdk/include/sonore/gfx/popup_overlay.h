@@ -166,8 +166,10 @@ public:
     placeMenu(placement);
     if (highlightFirst) moveHighlight(+1, -1);
     setVisible(true);
-    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
     repaint();
+    // Last: the field that loses the keyboard commits what was typed, which is
+    // its owner's code and may take the page, and this, away.
+    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
   }
 
   /** The editor changed size under an open menu: closed, with 0. What it was

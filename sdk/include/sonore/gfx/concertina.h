@@ -78,8 +78,9 @@ public:
     const int index = (int) sections_.size() - 1;
     std::vector<int> closed;
     if (open) closed = enforceLimit(index, false, 0.0);
+    detail::DeletionWatch here(this); // see resized()
     resized();
-    tellClosed(closed);
+    if (!here.deleted) tellClosed(closed);
     return index;
   }
 
@@ -116,9 +117,10 @@ public:
   void setMaximumOpen(int count) {
     maximumOpen_ = count < 0 ? 0 : count;
     const std::vector<int> closed = enforceLimit(-1, false, 0.0);
-    resized();
     repaint();
-    tellClosed(closed);
+    detail::DeletionWatch here(this); // see resized()
+    resized();
+    if (!here.deleted) tellClosed(closed);
   }
 
   /**
@@ -139,8 +141,9 @@ public:
       closed = enforceLimit(index, animated, now);
     }
     applyHeight(index, animated, now);
+    detail::DeletionWatch here(this); // see resized()
     resized();
-    if (!tellClosed(closed)) return;
+    if (here.deleted || !tellClosed(closed)) return;
     const auto told = onSectionToggled;
     if (told) told(index, open);
   }
@@ -153,9 +156,11 @@ public:
   /** Drive the transitions. Called from the editor's clock; returns whether
    *  anything moved, so a still panel costs no repaint. */
   bool tick(double now) {
+    detail::DeletionWatch here(this); // see resized()
     if (!animator_.tick(now)) return false;
-    resized();
+    if (here.deleted) return true;
     repaint();
+    resized();
     return true;
   }
 
@@ -179,6 +184,7 @@ public:
   void resized() override {
     float y = 0.0f;
     const float width = localBounds().w;
+    detail::DeletionWatch here(this);
     for (Section& section : sections_) {
       y += headerHeight_;
       if (section.content) {
@@ -188,6 +194,9 @@ public:
         // reader announcing the contents of a closed section is a reader
         // reading the whole plugin.
         section.content->setVisible(section.currentHeight > 0.5f);
+        // A field in there commits what was typed as it loses the keyboard,
+        // and whoever hears of that may delete this panel.
+        if (here.deleted) return;
       }
       y += section.currentHeight;
     }
@@ -318,8 +327,8 @@ private:
         [this, index](double value) {
           if (index >= (int) sections_.size()) return;
           sections_[(size_t) index].currentHeight = (float) value;
-          resized();
           repaint();
+          resized();
         },
         section.currentHeight, target, kOpenSeconds, now, Easing::Out);
   }

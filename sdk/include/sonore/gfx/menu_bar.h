@@ -250,10 +250,12 @@ public:
     open_ = index;
     highlight_ = index;
     setActive(true);
+    repaint();
+    // Last: it takes the keyboard from a field, which may take this bar away
+    // as it commits.
     overlay_.show(*this, menu, itemBounds(index),
                   [this, index](int id) { menuClosed(index, id); },
                   PopupMenuOverlay::Placement::Under, fromKeyboard);
-    repaint();
   }
 
   /** Close whatever is open, choosing nothing. */
@@ -300,8 +302,7 @@ public:
     if (key.altDown && !key.ctrlDown && key.isCharacter()) {
       const int index = indexForMnemonic(key.character);
       if (index < 0) return false;
-      enterKeyboardMode(index);
-      showMenu(index, true);
+      if (enterKeyboardMode(index)) showMenu(index, true);
       return true;
     }
     return false;
@@ -459,15 +460,19 @@ private:
     if (model_) model_->menuBarActivated(active);
   }
 
-  void enterKeyboardMode(int index) {
+  /** False when the bar went with the page of the field that lost the
+   *  keyboard: what it does as it commits is the plugin's. */
+  bool enterKeyboardMode(int index) {
     MouseRouter* router = routerFor(this);
     if (!keyboardActive_) focusBefore_ = router ? router->focused() : nullptr;
     keyboardActive_ = true;
     highlight_ = index;
     setWantsKeyboardFocus(true);
-    if (router) router->setFocus(this);
-    setActive(true);
     repaint();
+    detail::DeletionWatch alive(this);
+    if (router) router->setFocus(this);
+    if (!alive.deleted) setActive(true);
+    return !alive.deleted;
   }
 
   /** Back to the component that had the keyboard before F10 -- if it is still
