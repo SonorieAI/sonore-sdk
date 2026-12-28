@@ -378,12 +378,12 @@ int main() {
       std::vector<uint8_t> newer = readable;
       newer[4] = (uint8_t) (sonore::clapwrap::kStateVersion + 1);
       write(sessionPath(), newer);
-      auto before = fresh();
-      const bool opened = beginSession(*before, false);
-      before->instance.params[0] = 0.5f * (kDesc.params[0].minValue + kDesc.params[0].maxValue);
+      auto previous = fresh();
+      const bool opened = beginSession(*previous, false);
+      previous->instance.params[0] = 0.5f * (kDesc.params[0].minValue + kDesc.params[0].maxValue);
       endSession();
       const std::vector<uint8_t> its = bytesOf(sessionPath());
-      check(!opened && before->instance.params[0] != left && bytesOf(aside(".newer")) == newer && !its.empty() &&
+      check(!opened && previous->instance.params[0] != left && bytesOf(aside(".newer")) == newer && !its.empty() &&
                 its != newer,
             "a newer build's session is not written over by an older one, which keeps its own beside it");
       // Again, with one there already; and by --fresh, which did not look.
@@ -408,9 +408,17 @@ int main() {
                 !std::filesystem::exists(aside(".newer")),
             "the newer build finds its own again, and the older one's is kept");
       write(aside(".newer"), readable);
+      write(sessionPath(), std::vector<uint8_t>(64, (uint8_t) 7));
+      auto rescued = fresh();
+      const bool over = beginSession(*rescued, false) && rescued->instance.params[0] == left;
+      sessionOwner() = nullptr;
+      check(over && bytesOf(aside(".damaged")).size() == 64 && !std::filesystem::exists(aside(".older-2")),
+            "...and one that is no session at all is not called the older one's");
+      std::filesystem::remove(aside(".damaged"), gone);
+      write(aside(".newer"), readable);
       write(sessionPath(), its);
       auto later = fresh();
-      const bool stays = beginSession(*later, false) && later->instance.params[0] == before->instance.params[0];
+      const bool stays = beginSession(*later, false) && later->instance.params[0] == previous->instance.params[0];
       sessionOwner() = nullptr;
       check(stays && bytesOf(sessionPath()) == its && bytesOf(aside(".newer")) == readable,
             "...but not over a session of the same format, which was saved later");

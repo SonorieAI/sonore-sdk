@@ -806,14 +806,17 @@ inline void takeSessionBack(const std::string& path, std::vector<uint8_t>& now) 
   }
   if (newer.empty()) return;
   std::string older;
-  if (::sonore::fileExists(path) && (older = setSessionAside(path, ".older")).empty()) return;
+  const bool damaged = sessionFormat(now) == 0;
+  if (::sonore::fileExists(path) && (older = setSessionAside(path, damaged ? ".damaged" : ".older")).empty()) return;
   if (::sonore::pathio::rename(newer.c_str(), path.c_str()) != 0) {
     if (!older.empty()) ::sonore::pathio::rename(older.c_str(), path.c_str());
     return;
   }
   now.swap(found);
   if (!older.empty())
-    std::fprintf(stderr, "[sonore] an older version was used since; its session is kept as %s\n", older.c_str());
+    std::fprintf(stderr, "[sonore] %s is kept as %s\n",
+                 damaged ? "the last session could not be read, and" : "an older version was used since; its session",
+                 older.c_str());
 }
 
 /** [main-thread] Write the sound to its file if it is not what is there.
@@ -1002,8 +1005,11 @@ inline FileDelays prepareForFile(App& app, double sampleRate, uint32_t maxBlock,
     for (uint32_t c = 0; c < width; ++c) chans[c] = silence.data() + (size_t) c * maxBlock;
     AudioBlock<float> block(chans, width, maxBlock);
     inst->midi.clear();
-    // The song's tempo, which a synced delay's tail is counted from.
-    clapwrap::sendTransport(inst->dsp, app.midiFileLoaded ? app.midiIn.transportAt(0.0) : TransportInfo());
+    // The song's tempo, which a synced delay's tail is counted from. Not
+    // playing yet: a DSP that waits for the start would have had it here.
+    TransportInfo song = app.midiFileLoaded ? app.midiIn.transportAt(0.0) : TransportInfo();
+    song.isPlaying = false;
+    clapwrap::sendTransport(inst->dsp, song);
     runDspStandalone(inst->dsp, block, inst->paramsBlock, inst->midi, nullptr, 0.0, sampleRate, nullptr,
                      &app.scratch, offline);
     delays.latency = clapwrap::dspLatency(inst->dsp);
