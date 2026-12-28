@@ -617,6 +617,52 @@ void testReverbSource() {
   same = true;
   for (int i = 0; i < 1024; ++i) same = same && dry.ch(0)[i] == input[0][(size_t) i];
   check(same && bypassed.isBypassed(), "bypassed: the input untouched");
+
+  // Bypass switched while a steady level plays: from the reverb to the input
+  // and back over 20 ms (960 samples). It changed at a block's edge, a step as
+  // high as the two are apart.
+  params.mix = 1.0f;
+  for (int channels : {1, 2}) {
+    std::vector<std::vector<float>> steady((size_t) channels, std::vector<float>(200000, 0.5f));
+    std::fill(steady[0].begin() + 60000, steady[0].end(), 0.0f);
+    if (channels == 2) std::fill(steady[1].begin() + 60000, steady[1].end(), 0.0f);
+    ReverbAudioSource switched(memoryOf(steady).release(), true);
+    switched.setParameters(params);
+    switched.prepareToPlay(256, 48000.0);
+    float last = pullAll(switched, channels, 48000, 256).ch(0)[47999];
+    const float apart = std::fabs(last - 0.5f);
+    float step = 0.0f;
+    const auto pull = [&](int frames) {
+      Planar p = pullAll(switched, channels, frames, 100);
+      for (int i = 0; i < frames; ++i) {
+        step = (std::max)(step, std::fabs(p.ch(channels - 1)[i] - last));
+        last = p.ch(channels - 1)[i];
+      }
+      return p;
+    };
+    last = pullAll(switched, channels, 100, 100).ch(channels - 1)[99];
+    switched.setBypassed(true);
+    pull(500);
+    switched.setBypassed(false); // changed again half-way
+    pull(500);
+    switched.setBypassed(true);
+    pull(960);
+    same = true;
+    Planar in = pull(1000);
+    for (int i = 0; i < 1000; ++i) same = same && in.ch(0)[i] == 0.5f;
+    switched.setBypassed(false);
+    pull(2000);
+    checkf(apart > 0.1f && step < 0.01f && same,
+           "%s: bypass switched while it plays: fades between two levels %.2f apart (largest step %.4f), then the "
+           "input untouched", channels == 1 ? "mono" : "stereo", (double) apart, (double) step);
+    switched.setBypassed(true);
+    pull(10000); // into the silence at 60000
+    switched.setBypassed(false);
+    Planar after = pull(4000);
+    float old = 0.0f;
+    for (int i = 0; i < 4000; ++i) old = (std::max)(old, std::fabs(after.ch(0)[i]));
+    check(old == 0.0f, "and back on over silence: nothing of the tail from before it");
+  }
 }
 
 // ── MixerAudioSource ─────────────────────────────────────────────────────────

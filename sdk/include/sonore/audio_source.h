@@ -987,8 +987,9 @@ private:
  * so a mono sample fed to both sides would arrive twice as loud as the
  * reference's mono path makes it. Channels past the second are left alone.
  *
- * Bypassing resets the tank on the way in and out, as the reference does, so
- * coming back from bypass does not replay a tail from before it.
+ * Bypassing crossfades to the input over 20 ms and empties the tank once it
+ * is out, so coming back from bypass, over the same 20 ms, does not replay a
+ * tail from before it. The reference cuts at the block's edge, which clicks.
  */
 class ReverbAudioSource : public AudioSource {
 public:
@@ -1010,8 +1011,9 @@ public:
     params_ = newParams;
     published_.write(params_);
   }
-  /** [any thread] Pass the input through dry. The tank is cleared on the
-   *  way in and out, so no old tail plays on return. */
+  /** [any thread] Pass the input through dry, or stop doing so: faded over
+   *  20 ms from the next block, except before the first one. The tank is
+   *  cleared once it is out, so no old tail plays on return. */
   void setBypassed(bool shouldBeBypassed) noexcept { bypass_.store(shouldBeBypassed, std::memory_order_relaxed); }
   /** [any thread] Whether it is bypassed. */
   bool isBypassed() const noexcept { return bypass_.load(std::memory_order_relaxed); }
@@ -1029,7 +1031,8 @@ public:
       reverb_->setParameters(p);
       applied_ = version;
     }
-    wasBypassed_ = bypass_.load(std::memory_order_relaxed);
+    fadeStep_ = (float) (1.0 / (0.02 * (sampleRate > 0.0 ? sampleRate : 44100.0)));
+    started_ = false;
   }
   void releaseResources() override { input_->releaseResources(); }
 
@@ -1037,28 +1040,33 @@ public:
   void getNextAudioBlock(const AudioSourceChannelInfo& info) override {
     if (!info.buffer || info.numSamples <= 0) return;
     input_->getNextAudioBlock(info);
-    const bool bypassed = bypass_.load(std::memory_order_relaxed);
-    if (bypassed != wasBypassed_) {
-      wasBypassed_ = bypassed;
-      reverb_->reset();
-    }
-    if (bypassed) return;
+    const float target = bypass_.load(std::memory_order_relaxed) ? 0.0f : 1.0f;
+    if (!started_) amount_ = target; // nothing has been heard to fade from
+    started_ = true;
+    if (amount_ == 0.0f && target == 0.0f) return;
     Reverb::Parameters p;
     uint32_t version = 0;
     if (published_.tryRead(p, &version) && version != applied_) {
       applied_ = version;
       reverb_->setParameters(p);
     }
-    const int n = info.numSamples;
-    if (info.numChannels() >= 2) {
-      float* left = info.channel(0);
-      float* right = info.channel(1);
-      for (int i = 0; i < n; ++i) reverb_->process(left[i], right[i]);
-    } else if (info.numChannels() == 1) {
-      float* mono = info.channel(0);
-      for (int i = 0; i < n; ++i) {
-        float unused = 0.0f;
-        reverb_->process(mono[i], unused);
+    if (info.numChannels() < 1) return;
+    float* left = info.channel(0);
+    float* right = info.numChannels() >= 2 ? info.channel(1) : nullptr;
+    for (int i = 0; i < info.numSamples; ++i) {
+      const float dryLeft = left[i], dryRight = right ? right[i] : 0.0f;
+      float l = dryLeft, r = dryRight;
+      reverb_->process(l, r);
+      if (amount_ != target) {
+        amount_ = amount_ < target ? (std::min)(amount_ + fadeStep_, target) : (std::max)(amount_ - fadeStep_, target);
+        l = dryLeft + (l - dryLeft) * amount_;
+        r = dryRight + (r - dryRight) * amount_;
+      }
+      left[i] = l;
+      if (right) right[i] = r;
+      if (amount_ == 0.0f) { // out: what is left of the block is the input
+        reverb_->reset();
+        break;
       }
     }
   }
@@ -1074,7 +1082,10 @@ private:
   sourcedetail::SeqBox<Reverb::Parameters> published_;
   uint32_t applied_ = ~0u;
   std::atomic<bool> bypass_{false};
-  bool wasBypassed_ = false;
+  // The audio thread's own.
+  float amount_ = 1.0f;     // of the reverb, 0 with it bypassed
+  float fadeStep_ = 0.001f; // a sample's part of the fade between them
+  bool started_ = false;    // a block has been pulled since prepareToPlay()
 };
 
 /**
