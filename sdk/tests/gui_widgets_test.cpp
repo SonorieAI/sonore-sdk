@@ -2065,6 +2065,28 @@ void testFieldLeftDeletesPage() {
           sonore::gfx::detail::DeletionWatch gone(here);
           for (int i = 1; i < 40 && !gone.deleted; ++i) here->widget.tick(i * 0.03);
         }), "and closed bit by bit");
+  {
+    // Not deleted but given more sections, which moves the ones being laid out.
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    ConcertinaPanel panel;
+    root.addChild(&panel);
+    panel.setBounds(root.localBounds());
+    MouseRouter router(root);
+    TextEditor field;
+    Component last;
+    panel.addSection("One", &field, 60.0f, true);
+    panel.addSection("Two", &last, 40.0f, true);
+    router.setFocus(&field);
+    field.onFocusLost = [&](const std::string&) {
+      for (int i = 0; i < 20; ++i) panel.addSection("More", nullptr, 10.0f);
+    };
+    panel.setSectionOpen(0, false, false);
+    check(panel.numSections() == 22 && !field.isVisible() && approx(last.bounds().y, 2.0f * panel.headerHeight()) &&
+              approx(last.bounds().h, 40.0f),
+          "a section that adds others as it closes");
+  }
   check(deletedByFieldLeft<MultiDocumentPanel>([&](MouseRouter& r, FieldPage<MultiDocumentPanel>& p) {
           p.widget.addDocument(&other, "Other");
           p.widget.addDocument(&p.field, "Field");
@@ -2121,6 +2143,22 @@ void testFieldLeftDeletesPage() {
             r.setFocus(&p.field);
             p.widget.setVertical(true); // 40 along it is no room for the item
           }), "a toolbar item there is no more room for");
+    struct Wide : OneItem {
+      std::unique_ptr<ToolbarItemComponent> createItem(int) override {
+        ++made;
+        return std::unique_ptr<ToolbarItemComponent>(new FieldItem(made == 1 ? *field : spare));
+      }
+      TextEditor spare;
+      int made = 0;
+      void getDefaultItemSet(std::vector<int>& ids) override { ids = {1, 1, 1}; }
+    } wide;
+    check(deletedByFieldLeft<Toolbar>([&](MouseRouter& r, FieldPage<Toolbar>& p) {
+            wide.field = &p.field;
+            p.widget.setBounds({0, 0, 110, 40});
+            p.widget.addItem(wide, 1);
+            r.setFocus(&p.field);
+            p.widget.addDefaultItems(wide);
+          }), "one that the default items leave no room for");
   }
 }
 
@@ -2173,6 +2211,35 @@ void testCompositionDeletes(const char* name) {
           const std::vector<uint32_t> add{'a'};
           TextInputSession::preeditDraw(f, 0, 0, &add, 1);
         }), (std::string(name) + " deleted as a preedit begins over one").c_str());
+}
+
+/** Lists that go on after telling their owner: a toolbar emptied or filled, a
+ *  double click that lands on another row than the first. */
+void testListsDeletedHalfway() {
+  struct Three : ToolbarItemFactory {
+    void getAllToolbarItemIds(std::vector<int>& ids) override { ids = {separatorBarId, spacerId}; }
+    void getDefaultItemSet(std::vector<int>& ids) override { ids = {separatorBarId, spacerId, separatorBarId}; }
+    std::unique_ptr<ToolbarItemComponent> createItem(int) override { return nullptr; }
+  } factory;
+  const auto filled = [&](Toolbar& t, std::function<void()> kill) {
+    t.addDefaultItems(factory);
+    t.onItemsChanged = [kill] { kill(); };
+  };
+  check(deletedByOwnHandler<Toolbar>(filled, [](MouseRouter&, Toolbar& t, Component&) { t.clear(); }),
+        "a toolbar deleted as it is emptied");
+  check(deletedByOwnHandler<Toolbar>(filled, [&](MouseRouter&, Toolbar& t, Component&) { t.addDefaultItems(factory); }),
+        "and as the default items are added");
+  check(deletedByOwnHandler<Toolbar>(
+            filled, [&](MouseRouter&, Toolbar& t, Component&) { t.restoreFromString(factory, t.toString()); }),
+        "and as a saved arrangement is restored");
+  check(deletedByOwnHandler<ListBox>(
+            [](ListBox& l, std::function<void()> kill) {
+              l.setItems({"One", "Two", "Three"});
+              l.onSelectionChange = [kill](int) { kill(); };
+              l.onRowChosen = [](int) {};
+            },
+            [](MouseRouter& r, ListBox& l, Component&) { click(r, centreOf(l), 2); }),
+        "a list deleted by the row a double click ends on");
 }
 
 /** A file list told of, or previewing, what deletes it. */
@@ -2836,6 +2903,7 @@ int main() {
   testFieldLeftDeletesPage();
   testCompositionDeletes<TextEditor>("a TextEditor");
   testCompositionDeletes<TextArea>("a TextArea");
+  testListsDeletedHalfway();
   testFileListDeleted();
   testHiddenFocus();
   testLongChoice();

@@ -219,7 +219,9 @@ public:
     if (!isEnabled()) return;
     const int row = rowAt(e.position);
     if (row < 0) return;
+    detail::DeletionWatch here(this); // being told of the selection may be the end of it
     setSelectedRow(row);
+    if (here.deleted) return;
     // Counted again: being told of the selection may have changed the list.
     if (e.clickCount == 2 && onRowChosen && row < numRows()) onRowChosen(row);
   }

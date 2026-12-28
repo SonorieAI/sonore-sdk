@@ -601,7 +601,11 @@ public:
   void addDefaultItems(ToolbarItemFactory& factory) {
     std::vector<int> ids;
     factory.getDefaultItemSet(ids);
-    for (int id : ids) addItem(factory, id);
+    detail::DeletionWatch here(this); // see layOutAgain()
+    for (int id : ids) {
+      if (here.deleted) return;
+      addItem(factory, id);
+    }
   }
 
   /** Take an item off, destroying it. */
@@ -622,7 +626,8 @@ public:
 
   /** Remove and destroy every item; calls onItemsChanged once per item. */
   void clear() {
-    while (!items_.empty()) removeAndReturnItem((int) items_.size() - 1);
+    detail::DeletionWatch here(this); // onItemsChanged may be the end of it
+    while (!here.deleted && !items_.empty()) removeAndReturnItem((int) items_.size() - 1);
   }
 
   /** Move an item to a new place along the toolbar. */
@@ -676,8 +681,12 @@ public:
       if (id > -1000000 && id < 1000000) ids.push_back((int) id);
       p = end;
     }
+    detail::DeletionWatch here(this); // as in clear()
     clear();
-    for (int id : ids) addItem(factory, id);
+    for (int id : ids) {
+      if (here.deleted) return true;
+      addItem(factory, id);
+    }
     return true;
   }
 
@@ -1071,8 +1080,8 @@ public:
   void itemDropped(const DragSource& source, Point) override {
     dropHover_ = false;
     const int index = toolbar_.indexOfItem(source.source);
-    if (index >= 0) toolbar_.removeToolbarItem(index);
     repaint();
+    if (index >= 0) toolbar_.removeToolbarItem(index); // last: its owner hears of it
   }
 
   AccessibleInfo accessibleInfo() const override { return baseInfo(AccessibleRole::Group); }
@@ -1118,15 +1127,17 @@ public:
         if (styles_[i] == toolbar_.style()) styleBox_.setSelectedIndex((int) i, false);
       styleBox_.setAccessibleName("Toolbar style");
       styleBox_.onChange = [this](int index) {
+        DeletionWatch here(this);
         if (index >= 0 && index < (int) styles_.size()) toolbar_.setStyle(styles_[(size_t) index]);
-        palette_.resized();
+        if (!here.deleted) palette_.resized();
       };
       addChild(&styleBox_);
     }
     if (flags_ & Toolbar::showResetToDefaultsButton) {
       reset_.onClick = [this]() {
+        DeletionWatch here(this); // this goes with the toolbar
         toolbar_.clear();
-        toolbar_.addDefaultItems(factory_);
+        if (!here.deleted) toolbar_.addDefaultItems(factory_);
       };
       addChild(&reset_);
     }

@@ -185,20 +185,21 @@ public:
     float y = 0.0f;
     const float width = localBounds().w;
     detail::DeletionWatch here(this);
-    for (Section& section : sections_) {
+    // By index: that same field's owner may add a section, which moves them all.
+    for (size_t i = 0; i < sections_.size(); ++i) {
       y += headerHeight_;
-      if (section.content) {
-        section.content->setBounds({0.0f, y, width, section.currentHeight});
+      if (Component* content = sections_[i].content) {
+        content->setBounds({0.0f, y, width, sections_[i].currentHeight});
         // Hidden when it has no height at all. A zero-height component still
         // takes hit tests and still appears in the accessible tree, and a
         // reader announcing the contents of a closed section is a reader
         // reading the whole plugin.
-        section.content->setVisible(section.currentHeight > 0.5f);
+        content->setVisible(sections_[i].currentHeight > 0.5f);
         // A field in there commits what was typed as it loses the keyboard,
         // and whoever hears of that may delete this panel.
         if (here.deleted) return;
       }
-      y += section.currentHeight;
+      y += sections_[i].currentHeight;
     }
   }
 
