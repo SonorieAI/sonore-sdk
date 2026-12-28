@@ -6499,18 +6499,19 @@ static void testEffects() {
   {
     struct PerChannel { // the previous phaser's process(), verbatim in substance
       sonore::Biquad stage[2][4];
-      sonore::Oscillator lfo;
+      double turns = 0.0, step = 0.0; // the sweep, in double as the phaser's
       sonore::DryWetMixer mixer;
       float fb[2] = {0.0f, 0.0f};
       void prepare(float rate) {
-        lfo.setSampleRate(rate);
-        lfo.setFreq(0.8f);
+        step = (double) 0.8f / (double) rate;
         for (auto& ch : stage)
           for (auto& st : ch) st.setSampleRate(rate);
         mixer.setMix(0.5f);
       }
       void process(float& left, float& right) {
-        const float sweep = lfo.sine() * 0.5f + 0.5f;
+        const float sweep = sonore::fastmath::sinTurns((float) turns) * 0.5f + 0.5f;
+        turns += step;
+        if (turns >= 1.0) turns -= 1.0;
         const float freq = 200.0f * std::pow(40.0f, sweep * 0.7f);
         float* io[2] = {&left, &right};
         for (int c = 0; c < 2; ++c) {
@@ -40152,6 +40153,68 @@ static void testLibraryRoundA() {
                     "(600 Hz %.2f dB, image %.1f dB)", rate / 1000.0, up, down);
       check(std::fabs(up) < 0.2 && down < -40.0, line);
     }
+  }
+
+  // A sweep of a hundredth of a hertz keeps its rate. The phase was a float,
+  // which rounds a step of 2e-7 of a turn: half a cycle on, the shifter and
+  // the chorus, phaser and delay sweeps were a tenth of a radian behind.
+  {
+    const double hz = 0.010657;         // 7.45 of a float's steps between a quarter and half a turn
+    const int half = 2252160;           // half a cycle of it at 48 kHz
+    sonore::FrequencyShifter shifter;
+    shifter.setSampleRate((float) sr);
+    shifter.setShift((float) -hz);
+    sonore::HilbertTransformer<12> pair;
+    pair.design(240.0 / sr);
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.numChannels = 2;
+    auto chorus = std::make_unique<sonore::Chorus>();
+    chorus->prepare(spec);
+    chorus->setRate((float) hz);
+    chorus->setCentreDelay(14.0f);
+    chorus->setDepth(6.0f);
+    chorus->setMix(1.0f);
+    auto delay = std::make_unique<sonore::StereoDelay<>>();
+    delay->prepare(spec);
+    sonore::StereoDelay<>::Parameters dp;
+    dp.timeMs = 100.0f;
+    dp.feedback = 0.0f;
+    dp.modRateHz = (float) hz;
+    dp.modDepthMs = 3.0f;
+    dp.mix = 1.0f;
+    delay->setParameters(dp);
+    auto phaser = std::make_unique<sonore::Phaser>();
+    auto phaserExact = std::make_unique<sonore::PhaserT<double>>();
+    phaser->prepare(spec);
+    phaserExact->prepare(spec);
+    phaser->setRate((float) hz);
+    phaserExact->setRate(hz);
+    double shiftOff = 0.0, chorusOff = 0.0, delayOff = 0.0, phaserOff = 0.0;
+    for (int n = 0; n < half; ++n) {
+      const float x = 0.5f * (float) std::sin(0.25 * kTestPi * (double) (n % 8));
+      float i, q;
+      pair.process(x, i, q);
+      const float shifted = shifter.process(x);
+      // A ramp through a swept delay says where it was read.
+      float cl = (float) n, cr = cl, dl = cl, dr = cl;
+      chorus->process(cl, cr);
+      delay->process(dl, dr);
+      float pl = x, pr = x;
+      phaser->process(pl, pr);
+      double el = (double) x, er = el;
+      phaserExact->process(el, er);
+      if (n < half - 8) continue;
+      const double turn = 2.0 * kTestPi * hz * (double) n / sr;
+      shiftOff = std::max(shiftOff, std::fabs((double) shifted - ((double) i * std::cos(turn) + (double) q * std::sin(turn))));
+      chorusOff = std::max(chorusOff, std::fabs((double) n - (double) cl - 672.0 - 144.0 * std::sin(turn)));
+      delayOff = std::max(delayOff, std::fabs((double) n - (double) dl - 4800.0 - 144.0 * std::sin(turn)));
+      phaserOff = std::max(phaserOff, std::fabs((double) pl - el));
+    }
+    char line[220];
+    std::snprintf(line, sizeof(line), "a sweep of 0.01 Hz is where it should be half a cycle on (shifter off by %.4f, "
+                  "chorus and delay by %.2f and %.2f samples, phaser by %.4f)", shiftOff, chorusOff, delayOff, phaserOff);
+    check(shiftOff < 0.003 && chorusOff < 1.0 && delayOff < 1.0 && phaserOff < 0.003, line);
   }
 
   // ── Modulation ──

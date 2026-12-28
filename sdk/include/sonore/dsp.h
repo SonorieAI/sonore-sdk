@@ -1218,7 +1218,11 @@ using DcBlocker = DcBlockerT<float>;
 
 /** polyBLEP band-limited oscillator. The naive shapes alias badly at high notes
  *  (the aliasing gate measures exactly that), so saw/square subtract a
- *  polynomial approximation of a band-limited step at each discontinuity. */
+ *  polynomial approximation of a band-limited step at each discontinuity.
+ *
+ *  For notes. The phase is in T, and under a tenth of a hertz a float's is
+ *  some per cent off the frequency asked for: modulate with Lfo
+ *  (modulation.h), whose phase is in double. */
 template <typename T>
 class OscillatorT {
 public:

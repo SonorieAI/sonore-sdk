@@ -97,7 +97,7 @@ public:
     depthGlide_.setSampleRate(sr_, 20.0f);
     feedbackGlide_.setSampleRate(sr_, 20.0f);
     for (DryWetMixer& m : mixer_) m.setSampleRate(sr_);
-    lfoInc_ = 0.0f;
+    lfoInc_ = 0.0;
     setParameters(params_);
     reset();
   }
@@ -125,7 +125,7 @@ public:
       fadePos_[c] = 1.0f;
       hasPending_[c] = false;
     }
-    lfoPhase_ = 0.0f;
+    lfoPhase_ = 0.0;
   }
 
   /** Switched to Crossfade while a glide is still travelling, the head
@@ -177,7 +177,7 @@ public:
     // Glides once audio runs (see Glide): a depth that jumps is a read point
     // that jumps, and 0 -> 2 ms stepped the output 79 times over.
     depthGlide_.set(modDepth_);
-    lfoInc_ = clampf(p.modRateHz, 0.01f, 20.0f) / sr_;
+    lfoInc_ = (double) clampf(p.modRateHz, 0.01f, 20.0f) / (double) sr_;
     for (DryWetMixer& m : mixer_) m.setMix(clampf(p.mix, 0.0f, 1.0f));
   }
 
@@ -230,9 +230,9 @@ public:
     running_ = true;
     const float dryL = left, dryR = right;
     lfoPhase_ += lfoInc_;
-    if (lfoPhase_ >= 1.0f) lfoPhase_ -= 1.0f;
+    if (lfoPhase_ >= 1.0) lfoPhase_ -= 1.0;
     const float depth = depthGlide_.next();
-    const float wobble = depth > 0.0f ? depth * fastmath::sinTurns(lfoPhase_) : 0.0f;
+    const float wobble = depth > 0.0f ? depth * fastmath::sinTurns((float) lfoPhase_) : 0.0f;
 
     const float outL = readHead(0, wobble);
     const float outR = readHead(1, wobble);
@@ -331,7 +331,8 @@ private:
   DryWetMixer mixer_[2];
   Parameters params_{};
   TimeChange mode_ = TimeChange::Crossfade;
-  float sr_ = 48000.0f, feedback_ = 0.4f, modDepth_ = 0.0f, lfoInc_ = 0.0f, lfoPhase_ = 0.0f;
+  float sr_ = 48000.0f, feedback_ = 0.4f, modDepth_ = 0.0f;
+  double lfoInc_ = 0.0, lfoPhase_ = 0.0; // in turns; a float drifts, as in Lfo
   Glide depthGlide_, feedbackGlide_{0.4f, 0.4f};
   double glide_ = 1.0 / 4800.0;
   float target_[2] = {18000.0f, 18000.0f};
