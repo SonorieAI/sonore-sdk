@@ -234,6 +234,7 @@ struct Parser {
       if (ref[0] == '/') return path.substr(0, root) + ref;
       if (root == std::string::npos) return path + "/" + ref;
       std::string folder = path.substr(0, path.rfind('/') + 1);
+      if (ref == "." || ref == "..") ref += '/';
       for (;;) {
         if (ref.compare(0, 2, "./") == 0) {
           ref.erase(0, 2);
@@ -584,8 +585,10 @@ struct Parser {
       skipSpace();
       std::string uri;
       if (!parseUriRef(&uri)) return false;
+      // Not for <>, which is the base there was: taken for a URI, the bundle's
+      // directory gave way as a last segment, and its files were beside it.
+      if (uri != base) baseIsUri = true;
       base = uri;
-      baseIsUri = true;
       if (sparql) return true;
       skipSpace();
       if (peek() != '.') return false;

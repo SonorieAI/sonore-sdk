@@ -13298,6 +13298,10 @@ static void testTurtle() {
     check(name(amp, "#a:b") == "http://my.org/plugs/amp#a:b" && name(amp, "urn:x") == "urn:x" &&
               name("plugin.ttl", "#mono") == "/bundles/thing.lv2/plugin.ttl#mono",
           "...a colon in a fragment is no scheme, and a relative base starts from the directory");
+    check(name("", "amp.so") == "/bundles/thing.lv2/amp.so" && name("", "#mono") == "/bundles/thing.lv2/#mono",
+          "...and an empty one is the document's own, so its files are still in the bundle");
+    check(name(amp, ".") == "http://my.org/plugs/" && name(amp, "..") == "http://my.org/",
+          "...one and two dots alone are the folder and the one above it");
   }
 
   // ── The grammar's corners ─────────────────────────────────────────────────
