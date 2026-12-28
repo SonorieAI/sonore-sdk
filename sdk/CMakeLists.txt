@@ -382,6 +382,20 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(${_area}_test PRIVATE sonore_sdk Threads::Threads)
     add_test(NAME ${_area} COMMAND ${_area}_test)
   endforeach()
+  if(WIN32)
+    # A library that needs another in its folder, for DynamicLibrary: a folder of
+    # their own, or the test's would be searched and the second always found.
+    foreach(_library SonoreLibraryBeside SonoreLibraryFixture)
+      add_library(${_library} SHARED tests/library_fixture.cpp)
+      set_target_properties(${_library} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}/fixtures/library>")
+    endforeach()
+    target_compile_definitions(SonoreLibraryBeside PRIVATE SONORE_FIXTURE_BESIDE=1)
+    target_link_libraries(SonoreLibraryFixture PRIVATE SonoreLibraryBeside)
+    target_compile_definitions(system_test PRIVATE
+      SONORE_TEST_LIBRARY="$<TARGET_FILE:SonoreLibraryFixture>")
+    add_dependencies(system_test SonoreLibraryFixture)
+  endif()
   # dsp_options decodes the audio fixtures from memory against the files.
   target_compile_definitions(dsp_options_test PRIVATE SONORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   # images reads its fixtures from tests/data; code_editor shares sdk_tests'

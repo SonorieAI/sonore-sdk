@@ -985,8 +985,14 @@ public:
     close();
     if (name.empty()) return false;
 #if defined(_WIN32)
-    const bool absolute = (name.size() > 2 && name[1] == ':') || (name.size() > 1 && name[0] == '\\' && name[1] == '\\');
-    handle_ = (void*) LoadLibraryExW(pathio::widenPath(name.c_str()).c_str(), nullptr,
+    const auto slash = [](char c) { return c == '\\' || c == '/'; };
+    const bool absolute = (name.size() > 2 && name[1] == ':') || (name.size() > 1 && slash(name[0]) && slash(name[1]));
+    // The loader finds the folder to search for the dependencies by its
+    // backslashes: with a '/' before the name it opened the library and not
+    // what lies beside it.
+    std::string path = name;
+    if (absolute) std::replace(path.begin(), path.end(), '/', '\\');
+    handle_ = (void*) LoadLibraryExW(pathio::widenPath(path.c_str()).c_str(), nullptr,
                                      absolute ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
 #else
     handle_ = dlopen(name.c_str(), RTLD_LOCAL | RTLD_NOW);

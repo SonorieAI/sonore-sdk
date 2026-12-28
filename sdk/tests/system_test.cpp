@@ -1883,6 +1883,27 @@ void testProcesses() {
     check(!lib.isOpen() && moved.isOpen() && !DynamicLibrary("no-such-library-xyz").isOpen(),
           "...moves, and a missing library does not open");
   }
+#if defined(SONORE_TEST_LIBRARY)
+  {
+    // One that needs another in its own folder, which is nowhere else looked
+    // for: found beside it whichever way the slashes lean.
+    std::string back = SONORE_TEST_LIBRARY;
+    std::replace(back.begin(), back.end(), '/', '\\');
+    std::string last = back;
+    last[last.rfind('\\')] = '/';
+    std::string forward = back;
+    std::replace(forward.begin(), forward.end(), '\\', '/');
+    bool all = true;
+    for (const std::string& name : {back, forward, last}) {
+      DynamicLibrary lib(name);
+      const auto answer = (int (*)()) lib.getFunction("sonoreFixtureAnswer");
+      const bool found = answer && answer() == 42;
+      if (!found) std::printf("    not from %s\n", name.c_str());
+      all = all && found;
+    }
+    check(all, "...and one that needs another beside it opens by a path with either slash");
+  }
+#endif
 
   {
     static std::vector<int> order;
