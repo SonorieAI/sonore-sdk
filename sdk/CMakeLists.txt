@@ -761,6 +761,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set_tests_properties(linux_audio standalone_device PROPERTIES
       ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakes")
 
+    # Android's MIDI input, over stand-ins for Java and libamidi.
+    add_executable(android_midi_test tests/android_midi_test.cpp)
+    target_link_libraries(android_midi_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(android_midi_test PRIVATE tests/android_shim)
+    add_test(NAME android_midi COMMAND android_midi_test)
+
     # A plugin's window in a host's, on a real display server: they skip where
     # there is none. X11 is linked by the tests, which are the host; the SDK
     # opens it by itself.
@@ -2070,6 +2076,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(lv2_bypass_test PRIVATE sonore_sdk)
   target_include_directories(lv2_bypass_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
   add_test(NAME lv2_bypass COMMAND lv2_bypass_test)
+  # A page's half of an LV2 interface, with no window.
+  add_executable(lv2_page_test tests/lv2_page_test.cpp)
+  target_link_libraries(lv2_page_test PRIVATE sonore_sdk)
+  target_include_directories(lv2_page_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  if(UNIX)
+    target_link_libraries(lv2_page_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  add_test(NAME lv2_page COMMAND lv2_page_test)
   # Inputs a host put in the memory of outputs, which LV2 lets it.
   add_executable(lv2_shared_buffers_test tests/lv2_shared_buffers_test.cpp)
   target_link_libraries(lv2_shared_buffers_test PRIVATE sonore_sdk)

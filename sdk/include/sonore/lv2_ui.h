@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -374,7 +375,9 @@ struct UiInstance {
   Lv2UiWriteFunction write = nullptr;
   Lv2UiController controller = nullptr;
   const Lv2UiTouch* touch = nullptr;
-  /** What the page said, waiting to be handed to the host on the next idle().
+  double scale = 1.0; ///< Device pixels in a logical one, as the host said.
+  /** What the page said, waiting to be handed to the host on the next idle(),
+   *  or before the page is another one or gone.
    *  The WebView delivers its messages on its own callback and the host owns
    *  the thread that may call write_function, so the two are kept apart by
    *  the same lock-free queue the other wrappers use. */
@@ -470,7 +473,8 @@ inline void chooseFileForPage(UiInstance* ui, const BridgeMessage& m) {
   // The plugin first, then the page -- the same order the other formats use,
   // and for the same reason: a filename on screen for a sample that has not
   // been accepted yet is a lie the user acts on.
-  if (ui->write && ui->uridLoadFile && !path.empty()) {
+  // An empty path goes too: the user cancelled, which loadFile() is told.
+  if (ui->write && ui->uridLoadFile) {
     // "purpose\0path", two C strings in one blob. A struct for two strings
     // would mean agreeing on padding across a module boundary that does not
     // need it.
@@ -498,6 +502,33 @@ inline void chooseFileForPage(UiInstance* ui, const BridgeMessage& m) {
   }
 
   ui->webview.eval(fileAnswerScript(m.purpose, path));
+}
+
+/** [main-thread] What the page has said, on to the host. */
+inline void drainQueue(UiInstance* ui) {
+  UiEventQueue::Event e{};
+  while (ui->queue.pop(&e)) {
+    if (e.kind != UiEventQueue::Event::Kind::ParamSet) {
+      // ui:touch, for a host that offers it; there is no other way to say so.
+      if (e.kind == UiEventQueue::Event::Kind::GestureBegin) detail::grab(ui->touch, e.index, true);
+      if (e.kind == UiEventQueue::Event::Kind::GestureEnd) detail::grab(ui->touch, e.index, false);
+      continue;
+    }
+    if (e.index < 0 || e.index >= kDesc.numParams) continue;
+    const float value = clampToRange(kDesc.params[e.index], (float) e.value);
+    // Remembered BEFORE the write, because the host will echo it straight
+    // back and portEvent() has to recognise it as our own.
+    ui->echoed[e.index] = value;
+    ui->echoValid = true;
+    // And for a page that comes back: a host need not say our own writes back,
+    // and a reload was given the value from before them.
+    ui->latest[e.index] = value;
+    ui->haveLatest[e.index] = true;
+    // The write function is mandatory in the LV2 UI contract; the check costs
+    // nothing and turns a host that broke the contract into a UI that does
+    // not move instead of one that crashes.
+    if (ui->write) ui->write(ui->controller, (uint32_t) e.index, sizeof(float), 0, &value);
+  }
 }
 
 /** The page's bridge came up in a real document: everything it missed. On a
@@ -539,6 +570,7 @@ inline void onBridgeMessage(UiInstance* ui, const BridgeMessage& m) {
   UiEventQueue::Event e{};
   switch (m.kind) {
     case BridgeMessage::Kind::Ready:
+      drainQueue(ui); // the last page's edits, which this one is to show
       pageUp(ui);
 #if defined(SONORE_LICENSED_BUILD)
       ui->licenseUi = -1;
@@ -668,7 +700,7 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor*, const char* /*pluginUri*/
   // 576x384 as LV2, and a plugin with a larger minimum opened below it.
   uint32_t width = SONORE_UI_WIDTH, height = SONORE_UI_HEIGHT;
   clapwrap::clampEditorSize(&width, &height);
-  const double scale = detail::hostScaleFactor(features, map);
+  const double scale = ui->scale = detail::hostScaleFactor(features, map);
   width = (uint32_t) ((double) width * scale + 0.5);
   height = (uint32_t) ((double) height * scale + 0.5);
 #if defined(_WIN32)
@@ -707,6 +739,9 @@ inline void cleanup(Lv2UiHandle handle) {
   auto* ui = (UiInstance*) handle;
   if (!ui) return;
   ui->webview.destroy();
+  // What the page said last, and what it let go of as it went: no idle() comes
+  // after this, and a control still held stayed grabbed in the host.
+  drainQueue(ui);
   if (ui->dialogsOpen > 0) {
     // Called from inside the file dialog's message loop: chooseFileForPage()
     // is still on the stack below us and deletes the instance when it
@@ -751,6 +786,8 @@ inline void portEvent(Lv2UiHandle handle, uint32_t portIndex, uint32_t bufferSiz
         char call[128];
         std::snprintf(call, sizeof(call), "window.sonore.__notes(%u,%u,%u,%u);", words[0],
                       words[1], words[2], words[3]);
+        // The second-by-second repeat: the page has it, or will on ready.
+        if (ui->pendingNotes == call) return;
         ui->pendingNotes = call; // the latest, for a page that is not up yet
         if (ui->pageUp) ui->webview.eval(call);
       } else if (type == ui->uridStateJson) {
@@ -879,25 +916,7 @@ inline int idle(Lv2UiHandle handle) {
   // Nothing is pumped here on Windows. The WebView's messages are dispatched by the
   // host's own message loop -- the same loop that calls idle() -- and a
   // second loop inside a callback is how a plugin deadlocks a DAW.
-  UiEventQueue::Event e{};
-  while (ui->queue.pop(&e)) {
-    if (e.kind != UiEventQueue::Event::Kind::ParamSet) {
-      // ui:touch, for a host that offers it; there is no other way to say so.
-      if (e.kind == UiEventQueue::Event::Kind::GestureBegin) detail::grab(ui->touch, e.index, true);
-      if (e.kind == UiEventQueue::Event::Kind::GestureEnd) detail::grab(ui->touch, e.index, false);
-      continue;
-    }
-    if (e.index < 0 || e.index >= kDesc.numParams) continue;
-    const float value = clampToRange(kDesc.params[e.index], (float) e.value);
-    // Remembered BEFORE the write, because the host will echo it straight
-    // back and portEvent() has to recognise it as our own.
-    ui->echoed[e.index] = value;
-    ui->echoValid = true;
-    // The write function is mandatory in the LV2 UI contract; the check costs
-    // nothing and turns a host that broke the contract into a UI that does
-    // not move instead of one that crashes.
-    if (ui->write) ui->write(ui->controller, (uint32_t) e.index, sizeof(float), 0, &value);
-  }
+  drainQueue(ui);
 #if defined(SONORE_LICENSED_BUILD)
   if (ui->pageUp) {
     const std::string licence = clapwrap::licenceScript(ui->licenseUi);
@@ -908,9 +927,12 @@ inline int idle(Lv2UiHandle handle) {
 }
 
 inline int resized(Lv2UiHandle handle, int width, int height) {
-  uint32_t w = (uint32_t) width, h = (uint32_t) height;
+  auto* ui = (UiInstance*) handle;
+  // The host speaks device pixels, and the limits are logical ones.
+  uint32_t w = (uint32_t) ((double) (std::max)(width, 0) / ui->scale + 0.5);
+  uint32_t h = (uint32_t) ((double) (std::max)(height, 0) / ui->scale + 0.5);
   clapwrap::clampEditorSize(&w, &h);
-  ((UiInstance*) handle)->webview.setSize(w, h);
+  ui->webview.setSize(clapwrap::scaledPixels(w, ui->scale), clapwrap::scaledPixels(h, ui->scale));
   return 0;
 }
 
@@ -960,8 +982,10 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor* d, const char* pluginUri,
 inline void cleanup(Lv2UiHandle handle) {
   if (!handle) return;
   const OpenUi open = *(OpenUi*) handle;
-  delete (OpenUi*) handle;
+  // Deleted last: the page's last edits are written on the way out, and a host
+  // may say each of them back through this handle before the write returns.
   SONORE_LV2_EITHER(cleanup(open.ui));
+  delete (OpenUi*) handle;
 }
 
 inline void portEvent(Lv2UiHandle handle, uint32_t portIndex, uint32_t bufferSize, uint32_t format,

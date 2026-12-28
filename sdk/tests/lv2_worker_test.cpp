@@ -322,6 +322,14 @@ int main() {
     deliverResponses(worker, handle);
     check(told(16) == 0 && told(65536) == 1 && told(65536) == 0,
           "a file loaded is said once, when there is room to say it");
+    // A dialog that was cancelled: the DSP is told, and nothing has changed.
+    const std::vector<uint8_t> none = loadPayload("");
+    std::vector<uint8_t> cancelled = none;
+    cancelled.push_back(0); // the path's own terminator, as the interface sends it
+    worker->work(handle, respondCb, nullptr, (uint32_t) cancelled.size(), cancelled.data());
+    deliverResponses(worker, handle);
+    check(plugin->shared.dsp.file.empty() && told(65536) == 0,
+          "one that was not chosen is said to the DSP, and is nothing to save");
     state->save(handle, storeCb, nullptr, 0, nullptr);
     state->restore(handle, retrieveCb, nullptr, 0, nullptr);
     check(told(65536) == 0, "a session the host restored is not");

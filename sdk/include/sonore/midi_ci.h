@@ -117,8 +117,10 @@ inline void writeHeader(std::vector<uint8_t>& out, MessageType type, uint32_t so
   detail::write28(out, destinationMuid);
 }
 
-/** Encode a Discovery message: "who is out there, and what can you do?" */
-inline std::vector<uint8_t> encodeDiscovery(const DeviceIdentity& identity) {
+/** Encode a Discovery message: "who is out there, and what can you do?"
+ *  `outputPathId` tells the outputs of a device with several apart, 0 to 127:
+ *  a reply gives it back. */
+inline std::vector<uint8_t> encodeDiscovery(const DeviceIdentity& identity, uint8_t outputPathId = 0) {
   std::vector<uint8_t> out;
   writeHeader(out, MessageType::Discovery, identity.muid, kBroadcastMuid);
   for (int i = 0; i < 3; ++i) out.push_back((uint8_t) (identity.manufacturer[i] & 0x7f));
@@ -127,14 +129,18 @@ inline std::vector<uint8_t> encodeDiscovery(const DeviceIdentity& identity) {
   for (int i = 0; i < 4; ++i) out.push_back((uint8_t) (identity.version[i] & 0x7f));
   out.push_back((uint8_t) (identity.categories & 0x7f));
   detail::write28(out, identity.maxSysExSize);
-  out.push_back(0x00); // output path id
+  out.push_back((uint8_t) (outputPathId & 0x7f));
   out.push_back(0xF7); // SysEx end
   return out;
 }
 
-/** Encode the reply, which carries the same identity plus a function block. */
-inline std::vector<uint8_t> encodeDiscoveryReply(const DeviceIdentity& identity,
-                                                 uint32_t destinationMuid) {
+/** Encode the reply, which carries the same identity plus two bytes. The
+ *  inquiry's own Message::outputPathId has to come back in it, which is how the
+ *  asker knows which of its outputs reached us. `functionBlock` is the UMP
+ *  Function Block that answers, 0 to 31, and 0x7F where there is none, as on a
+ *  MIDI 1.0 connection. */
+inline std::vector<uint8_t> encodeDiscoveryReply(const DeviceIdentity& identity, uint32_t destinationMuid,
+                                                 uint8_t outputPathId = 0, uint8_t functionBlock = 0x7F) {
   std::vector<uint8_t> out;
   writeHeader(out, MessageType::DiscoveryReply, identity.muid, destinationMuid);
   for (int i = 0; i < 3; ++i) out.push_back((uint8_t) (identity.manufacturer[i] & 0x7f));
@@ -143,8 +149,8 @@ inline std::vector<uint8_t> encodeDiscoveryReply(const DeviceIdentity& identity,
   for (int i = 0; i < 4; ++i) out.push_back((uint8_t) (identity.version[i] & 0x7f));
   out.push_back((uint8_t) (identity.categories & 0x7f));
   detail::write28(out, identity.maxSysExSize);
-  out.push_back(0x00); // output path id
-  out.push_back(0x00); // function block
+  out.push_back((uint8_t) (outputPathId & 0x7f));
+  out.push_back((uint8_t) (functionBlock & 0x7f));
   out.push_back(0xF7);
   return out;
 }
@@ -182,6 +188,10 @@ struct Message {
   uint32_t destinationMuid = 0;        ///< Who it is for; kBroadcastMuid for everyone.
   DeviceIdentity identity;             ///< Filled for Discovery and its reply.
   std::vector<uint8_t> payload;        ///< Whatever followed the header, unparsed, F7 not included.
+  /** Of a Discovery and its reply, from MIDI-CI 1.2 on: which of the asker's
+   *  outputs it went out of. encodeDiscoveryReply() has to be handed it back. */
+  uint8_t outputPathId = 0;
+  uint8_t functionBlock = 0x7F; ///< Of a reply, from 1.2 on: who answers; 0x7F is no Function Block.
 };
 
 /**
@@ -204,6 +214,8 @@ inline bool decode(const uint8_t* data, size_t size, Message* out) {
 
   const size_t bodyEnd = size - 1; // drop the terminating F7
   out->payload.assign(data + pos, data + bodyEnd);
+  out->outputPathId = 0;
+  out->functionBlock = 0x7F;
 
   if (out->type == MessageType::Discovery || out->type == MessageType::DiscoveryReply) {
     out->identity = DeviceIdentity{};
@@ -219,6 +231,10 @@ inline bool decode(const uint8_t* data, size_t size, Message* out) {
     if (pos >= bodyEnd) return false;
     out->identity.categories = data[pos++];
     if (!detail::read28(data, bodyEnd, pos, &out->identity.maxSysExSize)) return false;
+    // Not in 1.1, whose message ends here.
+    if (out->ciVersion >= 2 && pos < bodyEnd) out->outputPathId = (uint8_t) (data[pos++] & 0x7f);
+    if (out->ciVersion >= 2 && out->type == MessageType::DiscoveryReply && pos < bodyEnd)
+      out->functionBlock = (uint8_t) (data[pos++] & 0x7f);
   }
   return true;
 }

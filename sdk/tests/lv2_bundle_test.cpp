@@ -18,7 +18,7 @@ struct SonoreDsp {
   int latencySamples() const { return 32; }
 };
 
-#define SONORE_NUM_PARAMS 9
+#define SONORE_NUM_PARAMS 13
 static sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"drive", "Drive \"hot\"", "", 0.0f, 1.0f, 0.5f, 0, "12\" Kick"},
     {"latency", "Latency", "", 0.0f, 1.0f, 0.5f, 0, "Back\\slash"},
@@ -30,9 +30,14 @@ static sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"wide", "Wide", "", 0.0f, 1234567.0f, 0.7f, 0, nullptr},
     {"on", "On", "", 0.0f, 1.0f, 1.0f, 2, nullptr},
     {"two", "Nought or five", "", 0.0f, 5.0f, 5.0f, 2, nullptr},
+    // Bent to a low centre: from above zero, from it, across it and under it.
+    {"cutoff", "Cutoff", "Hz", 20.0f, 20000.0f, 1000.0f, 0, nullptr, nullptr, 0, true, false, false, 0.25f},
+    {"glide", "Glide", "s", 0.0f, 1.0f, 0.0f, 0, nullptr, nullptr, 0, true, false, false, 0.5f},
+    {"gain", "Gain", "dB", -12.0f, 12.0f, 0.0f, 0, nullptr, nullptr, 0, true, false, false, 0.5f},
+    {"floor", "Floor", "dB", -60.0f, -6.0f, -30.0f, 0, nullptr, nullptr, 0, true, false, false, 0.5f},
 };
 static const sonore::AuxBusInfo kAuxOutputs[] = {{"The \"Dry\" one", 2}};
-static const float kValues[SONORE_NUM_PARAMS] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 1234567.0f, 1.0f, 0.0f};
+static const float kValues[SONORE_NUM_PARAMS] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 1234567.0f, 1.0f, 0.0f, 440.0f, 0.5f, 3.0f, -20.0f};
 static const sonore::Preset kPresets[] = {{"Bass \"Heavy\"", kValues, SONORE_NUM_PARAMS}};
 static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
@@ -103,7 +108,7 @@ int main() {
   std::string ofParam[SONORE_NUM_PARAMS];
   int ports = 0;
   std::string widest, wideStart;
-  std::set<int> buttons, notAutomated, notShown;
+  std::set<int> buttons, notAutomated, notShown, logarithmic;
   for (const std::string& port : plugin.objects(uri, core + "port")) {
     ++ports;
     const std::string symbol = plugin.object(port, core + "symbol");
@@ -119,6 +124,7 @@ int main() {
       if (index >= SONORE_NUM_PARAMS) continue; // the wrapper's own, which has both
       if (property == "http://lv2plug.in/ns/ext/port-props#notAutomatic") notAutomated.insert(index);
       if (property == "http://lv2plug.in/ns/ext/port-props#notOnGUI") notShown.insert(index);
+      if (property == "http://lv2plug.in/ns/ext/port-props#logarithmic") logarithmic.insert(index);
     }
     names.insert(plugin.object(plugin.object(port, group), core + "name"));
   }
@@ -134,6 +140,8 @@ int main() {
 
   check(notAutomated == std::set<int>{2} && notShown == std::set<int>{3},
         "a parameter that may not be automated says so, and a hidden one, and no other does");
+  // port-props: both ends of one sign, and it is the low end that is spread.
+  check(logarithmic == std::set<int>{9}, "a frequency is logarithmic, and a range that has no logarithm is not");
 
   int found = 0;
   for (const std::string& port : presets.objects(uri + "#preset0", core + "port"))

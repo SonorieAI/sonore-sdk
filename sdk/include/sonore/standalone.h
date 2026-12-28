@@ -1774,7 +1774,7 @@ inline void printUsage(const char* program) {
       "MIDI:\n"
       "  --midi-inputs            list the MIDI inputs (* = current)\n"
       "  --midi-input <n>         play the plugin from MIDI input n\n"
-      "  --midi-in-file <f.mid>   play a MIDI file into the plugin\n"
+      "  --midi-in-file <f.mid>   play a MIDI file into the plugin (its SysEx is left out)\n"
       "  --midi-outs              list the MIDI outputs\n"
       "  --midi-out <n>           send the plugin's own MIDI to output n\n"
       "  --midi-out-file <f.mid>  write the plugin's own MIDI to a file\n"

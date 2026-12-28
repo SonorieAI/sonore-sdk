@@ -16,10 +16,12 @@
 // code the first time anyone adds a parameter: generating both from one table
 // is the whole reason the descriptor exists.
 //
-// Port layout (index order is the contract, and the TTL states it):
-//   effect:      [0..P-1] control in | [P] audio in L | [P+1] in R
-//                | [P+2] out L | [P+3] out R
-//   instrument:  [0..P-1] control in | [P] atom MIDI in | [P+1] out L | [P+2] out R
+// Port layout (index order is the contract, and the TTL states it). Those in
+// brackets are only there for a plugin that has them; lv2_ports.h has the
+// functions that count them:
+//   control in 0..P-1, [enabled: effects], [latency], freewheel, [MIDI in],
+//   [audio in: effects], [sidechain in], audio out, [aux outs], [MIDI out],
+//   meter peak, meter RMS, UI control, UI notify, [time], [gain reduction]
 //
 // LV2's control ports are one float* each, connected by the host and read per
 // run(): parameters land at block granularity, which the toolkit's smoothers
@@ -194,6 +196,11 @@ struct Plugin {
    *  would put an eval on the interface's clock for ever. */
   uint64_t notesSentLow = 0, notesSentHigh = 0;
   bool notesSentValid = false;
+  /** An interface has asked, and is owed the keyboard as it is, moved or not. */
+  bool notesOwed = false;
+  /** Frames run since the keyboard was last put on the notify port: after a
+   *  second it is sent again, as the state is. */
+  uint64_t framesSinceNotes = 0;
   /** The host's worker thread, if it offered one. Null is legal and means
    *  this plugin cannot be handed a file -- which is better than loading one
    *  in run() and calling it a feature. */
@@ -219,6 +226,8 @@ struct Plugin {
     std::string json;
     /** Which build of the state this is: see uiBuilt. */
     uint32_t build = 0;
+    /** The user chose no file, so there is nothing new to save. */
+    bool cancelled = false;
     UiText* next = nullptr;
     /** The next in uiTexts. */
     UiText* older = nullptr;
@@ -639,7 +648,8 @@ inline void writeMidiOut(Plugin* self, uint32_t frameOffset, uint32_t frames) {
 constexpr uint32_t kUiNotifyMinimumBytes = 65536;
 
 /**
- * [audio-thread] Put the state on the notify port, if anything is owed.
+ * [audio-thread] Put the state and the keyboard on the notify port, if
+ * anything is owed.
  *
  * Owed means a UI asked, or the state moved since the last time it was sent,
  * or a second of audio has run since then. The second keeps an already-open
@@ -670,12 +680,16 @@ inline void writeUiNotify(Plugin* self) {
   // ── Which keys are sounding ─────────────────────────────────
   //
   // The last thing an LV2 interface could not see that the others could. Sent
-  // only when it CHANGED, which for a keyboard is a few times a second where
+  // when it CHANGED, which for a keyboard is a few times a second where
   // the meters move thirty -- and unlike the meters this cannot travel on a
   // control port, because a 32-bit mask does not survive a float's 24-bit
   // mantissa.
+  //
+  // And again when an interface asks, and every second, as the state is: one
+  // opened over a held chord drew its keyboard with every key up. That repeat
+  // goes AFTER the state, below, whose room it must not take.
   const uint64_t low = self->shared.notes.low(), high = self->shared.notes.high();
-  if (!self->notesSentValid || low != self->notesSentLow || high != self->notesSentHigh) {
+  const auto putNotes = [&] {
     const uint32_t words[4] = {self->shared.notes.word(0), self->shared.notes.word(1),
                                self->shared.notes.word(2), self->shared.notes.word(3)};
     const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + (uint32_t) sizeof(words);
@@ -689,8 +703,11 @@ inline void writeUiNotify(Plugin* self) {
       self->notesSentLow = low;
       self->notesSentHigh = high;
       self->notesSentValid = true;
+      self->notesOwed = false;
+      self->framesSinceNotes = 0;
     }
-  }
+  };
+  if (!self->notesSentValid || low != self->notesSentLow || high != self->notesSentHigh) putNotes();
 
   // ── The session has something to save ───────────────────────
   //
@@ -713,26 +730,26 @@ inline void writeUiNotify(Plugin* self) {
 
   const bool owed = self->uiStateRequested || self->uiStateSent != self->uiStateSeq ||
                     self->framesSinceUiState >= (uint64_t) self->sampleRate;
-  if (!owed) return;
-
   const uint32_t payload = (uint32_t) self->uiStateJson.size();
   const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + atomPad(payload);
   // Too big for the buffer the host gave: keep the debt rather than sending
   // half a message. A page that receives truncated JSON does something much
   // worse than a page that is told nothing yet.
-  if (seq->atom.size + need > capacity) return;
+  if (owed && seq->atom.size + need <= capacity) {
+    auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
+    ev->time.frames = 0;
+    ev->body.size = payload;
+    ev->body.type = self->uridStateJson;
+    if (payload)
+      std::memcpy((uint8_t*) ev + sizeof(LV2_Atom_Event), self->uiStateJson.data(), payload);
+    seq->atom.size += need;
 
-  auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
-  ev->time.frames = 0;
-  ev->body.size = payload;
-  ev->body.type = self->uridStateJson;
-  if (payload)
-    std::memcpy((uint8_t*) ev + sizeof(LV2_Atom_Event), self->uiStateJson.data(), payload);
-  seq->atom.size += need;
+    self->uiStateRequested = false;
+    self->uiStateSent = self->uiStateSeq;
+    self->framesSinceUiState = 0;
+  }
 
-  self->uiStateRequested = false;
-  self->uiStateSent = self->uiStateSeq;
-  self->framesSinceUiState = 0;
+  if (self->notesOwed || self->framesSinceNotes >= (uint64_t) self->sampleRate) putNotes();
 }
 
 /** A number out of an atom of any of the four types a host may send one in. */
@@ -1059,6 +1076,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     forEachAtomEvent(self->uiControlIn, [self](const LV2_Atom_Event* ev) {
       if (ev->body.type == self->uridStateRequest) {
         self->uiStateRequested = true;
+        self->notesOwed = true;
       } else if (ev->body.type == self->uridLoadFile && self->worker &&
                  self->worker->schedule_work) {
         // Handed straight to the host's thread. Nothing is read here, and
@@ -1070,6 +1088,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     });
   }
   self->framesSinceUiState += sampleCount;
+  self->framesSinceNotes += sampleCount;
   if (clapwrap::dspConsumeStateDirty(self->shared.dsp)) self->stateChanged = true;
   writeUiNotify(self);
 
@@ -1148,6 +1167,7 @@ inline Lv2WorkerStatus workerWork(LV2_Handle handle, Lv2WorkerRespondFunction re
   auto* fresh = new Plugin::UiText;
   fresh->json = bagToJson(bag);
   fresh->build = ++self->uiBuilt;
+  fresh->cancelled = pathCopy.empty();
   // Listed before it is handed over, so a host that never delivers it
   // leaves it to cleanup() rather than to nobody.
   fresh->older = self->uiTexts;
@@ -1175,7 +1195,9 @@ inline Lv2WorkerStatus workerResponse(LV2_Handle handle, uint32_t size, const vo
     self->uiStateJson.swap(fresh->json);
     self->uiShown = fresh->build;
     ++self->uiStateSeq;
-    self->stateChanged = true;
+    // A DSP that lets go of its file on a cancel says so itself, with
+    // consumeStateDirty().
+    if (!fresh->cancelled) self->stateChanged = true;
   }
   fresh->next = self->uiRetired.load(std::memory_order_relaxed);
   while (!self->uiRetired.compare_exchange_weak(fresh->next, fresh, std::memory_order_release,
@@ -1845,7 +1867,9 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     // carry our exponent, so a host draws its own idea of logarithmic rather
     // than the exact curve. That is still enormously better than linear for a
     // frequency, and the plugin's own interface has the real curve anyway.
-    if (p.skew != 1.0f && p.skew > 0.0f && p.skew < 1.0f)
+    // From above zero only: port-props has both ends of one sign, and a host
+    // takes the logarithm of the lower.
+    if (p.skew > 0.0f && p.skew < 1.0f && p.minValue > 0.0f)
       std::fprintf(out, "        lv2:portProperty pprops:logarithmic ;\n");
     if (p.stepCount > 0) {
       // integer only when every step IS a whole number: the property is a

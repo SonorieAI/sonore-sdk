@@ -640,7 +640,8 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // ── How a page names a parameter ─────────────────────────────────────
   //
   // By index, by id, or by label -- the same three the studio's bridge
-  // (PluginCanvas) and the render gate accept, normalised the same way.
+  // (PluginCanvas) and the render gate accept, normalised the same way for a
+  // name in Latin letters.
   //
   // This bridge took an INDEX and nothing else, and that difference shipped
   // broken plugins. A generated interface iterates `sonore.params` and asks
@@ -681,7 +682,12 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // the rest, so `byKey["constructor"]` answered with a function and `P` handed
   // it back as a parameter. A control legitimately labelled "Constructor" is
   // unlikely; one labelled "Value Of" is not.
-  js += "function norm(s){return String(s).toLowerCase().replace(/[^a-z0-9]/g,'');}\n";
+  // A letter is one of ANY script, and its marks with it. Only a to z counted
+  // once, so every Cyrillic or Japanese label came out as nothing, and nothing
+  // was a key: a name that matched no control moved the first of those. An empty
+  // key names nobody now, and only digits are an index -- null and "" were 0.
+  js += "function norm(s){return String(s).normalize('NFC').toLowerCase()"
+        ".replace(/[^\\p{L}\\p{M}\\p{N}]/gu,'');}\n";
   js += "var byKey=Object.create(null);\n";
   js += "function reindex(){byKey=Object.create(null);var i,p,a,b;"
         "for(i=0;i<params.length;i++)params[i].__i=i;"
@@ -689,13 +695,13 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "for(i=0;i<params.length;i++){p=params[i];"
         "if(byKey[p.label]===undefined)byKey[p.label]=p;}"
         "for(i=0;i<params.length;i++){p=params[i];a=norm(p.id);b=norm(p.label);"
-        "if(byKey[a]===undefined)byKey[a]=p;"
-        "if(byKey[b]===undefined)byKey[b]=p;}}\n";
+        "if(a&&byKey[a]===undefined)byKey[a]=p;"
+        "if(b&&byKey[b]===undefined)byKey[b]=p;}}\n";
   js += "reindex();\n";
   js += "function P(r){if(r&&r.__i!==undefined&&r.id!==undefined)return r;"
         "if(typeof r==='number')return params[r]||null;"
-        "var p=byKey[r];if(p)return p;p=byKey[norm(r)];if(p)return p;"
-        "var n=Number(r);return (n===n&&params[n])?params[n]:null;}\n";
+        "var p=byKey[r],n;if(p)return p;n=norm(r);if(n&&(p=byKey[n]))return p;"
+        "return /^\\d+$/.test(r)&&params[+r]||null;}\n";
   // The id -> value map the studio hands its subscribers. Built fresh on
   // every broadcast rather than kept, because a page is free to keep the
   // object it was given and a shared one would change under it.

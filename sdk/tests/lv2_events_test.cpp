@@ -174,6 +174,63 @@ int main() {
     check(receivedAt(0x80, 63) == 64 && offs == 1, line);
   }
 
+  // An interface opened over a held chord. The mask of what sounds was sent when
+  // it changed and at no other time, so that keyboard was drawn with every key
+  // up. The notify port has to be given its room again before each run.
+  {
+    const LV2_URID notes = urids("urn:sonorie:ui:notes"), json = urids("urn:sonorie:ui:stateJson");
+    auto& control = buffers[(size_t) portUiControl()];
+    auto* notify = (LV2_Atom_Sequence*) buffers[(size_t) portUiNotify()].data();
+    MidiWriter ask{urids, control};
+    // What a run puts there: "state ", and "60 " for each key of a mask, in order.
+    const auto run = [&](uint32_t frames, uint32_t room) {
+      notify->atom.size = room;
+      d->run(handle, frames);
+      std::string got;
+      forEachAtomEvent(notify, [&](const LV2_Atom_Event* ev) {
+        if (ev->body.type == json) got += "state ";
+        if (ev->body.type != notes) return;
+        uint32_t words[4];
+        std::memcpy(words, ev + 1, sizeof(words));
+        got += "keys ";
+        for (int n = 0; n < 128; ++n)
+          if ((words[n / 32] >> (n % 32)) & 1u) got += std::to_string(n) + " ";
+      });
+      midi.begin();
+      ask.begin();
+      return got;
+    };
+    const auto request = [&] {
+      auto* seq = (LV2_Atom_Sequence*) control.data();
+      auto* ev = (LV2_Atom_Event*) ((uint8_t*) &seq->body + seq->atom.size);
+      ev->body.type = urids("urn:sonorie:ui:stateRequest");
+      ev->body.size = 8;
+      seq->atom.size += (uint32_t) (sizeof(LV2_Atom_Event) + 8u);
+    };
+    const uint32_t kRoom = 65536;
+    midi.begin();
+    ask.begin();
+    run(24000, kRoom); // what is owed from before
+    midi.midi(0, 0x90, 60, 100);
+    midi.midi(0, 0x90, 64, 100);
+    check(run(64, kRoom) == "keys 60 64 " && run(64, kRoom).empty(), "a chord is told to the interface once");
+    request();
+    check(run(64, kRoom) == "state keys 60 64 ", "and to one that opens while it is held, after the state it asked for");
+    check(run(64, kRoom).empty(), "...once");
+    // A second in two halves, which is what these buffers hold.
+    check(run(24000, kRoom).empty() && run(24000, kRoom) == "state keys 60 64 ",
+          "and every second, to one the host kept the change from");
+    // Room for the state and not for both: the state goes, and the keys next.
+    const uint32_t state = (uint32_t) (sizeof(LV2_Atom_Sequence_Body) + sizeof(LV2_Atom_Event)) +
+                           atomPad((uint32_t) ((Plugin*) handle)->uiStateJson.size());
+    request();
+    const std::string tight = run(64, state), after = run(64, kRoom);
+    check(tight == "state " && after == "keys 60 64 ", "the keys never keep the state out of a buffer it just fits");
+    midi.midi(0, 0x80, 60, 0);
+    midi.midi(0, 0x80, 64, 0);
+    check(run(64, kRoom) == "keys ", "and let go of, that is told");
+  }
+
   // The numbers the bundle publishes: every float as itself. %g wrote six
   // significant digits, and a default of 0.70710678 came out as 0.707107.
   {
