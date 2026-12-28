@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sonore SDK: the Audio Unit editor.
 //
-// Compiled on macOS since 2026-09-01 (the SDK workflow builds it beside the
-// AU), but never OPENED: auval validates the unit and does not instantiate its
-// CocoaUI, and no macOS test attaches an editor yet. Treat the view as unrun
-// until a host on a Mac has shown it.
+// auval validates the unit and does not instantiate its CocoaUI, so a green
+// auval says nothing about this file. mac_host_selftest looks the view factory
+// up the way macOS does (testOwnViewFactory), and the editor has been opened
+// by hand on an Intel Mac through both of the ways a host opens one.
 //
 // An AU host asks for `kAudioUnitProperty_CocoaUI`, gets the NAME of an
 // Objective-C class, instantiates it, and calls `uiViewForAudioUnit:withSize:`
@@ -162,12 +162,16 @@ inline void viewTick(Unit* unit) {
 }
 
 /** `uiViewForAudioUnit:withSize:`, the one method AUCocoaUIBase requires. */
-inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruct size) {
+inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruct /*size*/) {
   Unit* unit = unitFromAudioUnit(audioUnit);
   if (!unit) return nullptr;
 
-  uint32_t width = size.width > 100.0 ? (uint32_t) size.width : SONORE_UI_WIDTH;
-  uint32_t height = size.height > 100.0 ? (uint32_t) size.height : SONORE_UI_HEIGHT;
+  // The plugin's own size, as in every other format. The size a host passes is
+  // a hint it has no basis for (400 x 300, or whatever its window was), and it
+  // then fits the window to the view it gets back: taken at its word, a
+  // 960-point interface opened cropped to 400.
+  uint32_t width = unit->shared.guiWidth;
+  uint32_t height = unit->shared.guiHeight;
   // Through the SAME function as every other format. This was the one size
   // path that did not go through it, so a plugin declaring a minimum was
   // honoured everywhere except here -- the class of inconsistency the shared
@@ -217,6 +221,22 @@ inline id viewForAudioUnit(id /*self*/, SEL, void* audioUnit, cocoa::CGSizeStruc
   return container;
 }
 
+/** AUCocoaUIBase, the protocol a view factory adopts. Hosts written in
+ *  Objective-C may ask conformsToProtocol: before they use the class, and a
+ *  class made at runtime conforms to nothing until it is told to. The protocol
+ *  is in the runtime only if some loaded image used it, so it is made here
+ *  when it is not. */
+inline Protocol* cocoaUiProtocol() {
+  if (Protocol* existing = objc_getProtocol("AUCocoaUIBase")) return existing;
+  Protocol* made = objc_allocateProtocol("AUCocoaUIBase");
+  if (!made) return objc_getProtocol("AUCocoaUIBase"); // another image was first
+  protocol_addMethodDescription(made, sel_registerName("interfaceVersion"), "I@:", YES, YES);
+  protocol_addMethodDescription(made, sel_registerName("uiViewForAudioUnit:withSize:"),
+                                "@@:^{ComponentInstanceRecord=[1q]}{CGSize=dd}", YES, YES);
+  objc_registerProtocol(made);
+  return made;
+}
+
 /** Register the factory class once. The name must match the string returned for
  *  kAudioUnitProperty_CocoaUI, or the host looks up a class that isn't there
  *  and silently shows its generic sliders instead. */
@@ -228,10 +248,11 @@ inline Class registerViewFactory() {
     if (!c) return (Class) nullptr;
     // Signature: id (id self, SEL _cmd, void* au, NSSize size)
     class_addMethod(c, sel_registerName("uiViewForAudioUnit:withSize:"), (IMP) viewForAudioUnit,
-                    "@@:^v{CGSize=dd}");
+                    "@@:^{ComponentInstanceRecord=[1q]}{CGSize=dd}");
     // AUCocoaUIBase also asks for an interface version.
     class_addMethod(c, sel_registerName("interfaceVersion"),
                     (IMP) +[](id, SEL) -> unsigned { return 0; }, "I@:");
+    if (Protocol* protocol = cocoaUiProtocol()) class_addProtocol(c, protocol);
     objc_registerClassPair(c);
     return c;
   }();

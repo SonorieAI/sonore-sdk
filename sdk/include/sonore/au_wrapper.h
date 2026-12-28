@@ -39,6 +39,8 @@
 #include <dlfcn.h>
 #include <AudioUnit/AudioUnit.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 
 #include <cmath>
 #include <cstdlib>
@@ -485,6 +487,28 @@ inline const char* auViewFactoryClassName() {
     std::snprintf(name, sizeof(name), "SonoreAUViewFactory_%llx",
                   (unsigned long long) (uintptr_t) (void*) &auViewFactoryClassName);
   return name;
+}
+
+/** The bundle a host is told to find the view factory in, retained; null if
+ *  the class is not registered (a build without au_view.h).
+ *
+ *  Not this plugin's own bundle. macOS's bridge from an AUv2 to a view
+ *  controller asks the bundle it is given for the class ([NSBundle classNamed:]),
+ *  and a bundle answers only with classes that belong to it. A class made at
+ *  runtime is in no image, so NSBundle files it under the MAIN bundle, the
+ *  host's. Named with our own path the bridge found no class, returned no view
+ *  controller and said nothing: an empty editor in Logic on Apple Silicon,
+ *  which opens every AU that way, while hosts that look the class up by name
+ *  alone showed it. So NSBundle is asked which bundle that is. */
+inline CFURLRef copyViewFactoryBundleUrl() {
+  id factory = (id) objc_getClass(auViewFactoryClassName());
+  id bundles = (id) objc_getClass("NSBundle");
+  if (!factory || !bundles) return nullptr;
+  id bundle = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(
+      bundles, sel_registerName("bundleForClass:"), factory);
+  id url = bundle ? reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(bundle, sel_registerName("bundleURL"))
+                  : (id) nullptr;
+  return url ? (CFURLRef) CFRetain((CFTypeRef) url) : nullptr;
 }
 
 // ── Properties ───────────────────────────────────────────────────────────────
@@ -1033,17 +1057,21 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       // The editor is an NSView factory class registered at runtime by
       // au_view.h; naming it here is what makes a host open our webview.
       // The bundle URL must be REAL (hosts CFRetain and resolve it, and a
-      // null crashes them), so it is recovered from this module's own path:
+      // null crashes them) and must be the one the class is found in: see
+      // copyViewFactoryBundleUrl. Failing that, this module's own bundle:
       // .../Foo.component/Contents/MacOS/Foo, three levels above the binary.
-      Dl_info dl{};
-      if (!dladdr((const void*) &SonoreAUFactory, &dl) || !dl.dli_fname)
-        return kAudioUnitErr_InvalidProperty;
-      CFURLRef url = CFURLCreateFromFileSystemRepresentation(
-          nullptr, (const UInt8*) dl.dli_fname, (CFIndex) std::strlen(dl.dli_fname), false);
-      for (int up = 0; url && up < 3; ++up) {
-        CFURLRef parent = CFURLCreateCopyDeletingLastPathComponent(nullptr, url);
-        CFRelease(url);
-        url = parent;
+      CFURLRef url = copyViewFactoryBundleUrl();
+      if (!url) {
+        Dl_info dl{};
+        if (!dladdr((const void*) &SonoreAUFactory, &dl) || !dl.dli_fname)
+          return kAudioUnitErr_InvalidProperty;
+        url = CFURLCreateFromFileSystemRepresentation(
+            nullptr, (const UInt8*) dl.dli_fname, (CFIndex) std::strlen(dl.dli_fname), false);
+        for (int up = 0; url && up < 3; ++up) {
+          CFURLRef parent = CFURLCreateCopyDeletingLastPathComponent(nullptr, url);
+          CFRelease(url);
+          url = parent;
+        }
       }
       if (!url) return kAudioUnitErr_InvalidProperty;
       auto* info = (AudioUnitCocoaViewInfo*) outData;

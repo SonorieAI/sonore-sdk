@@ -386,6 +386,40 @@ void testInstrument() {
   au->release();
 }
 
+/** Our own AU's view factory, looked for the way macOS's bridge to a view
+ *  controller does: [bundle classNamed:] in the bundle the unit names, then the
+ *  protocol. Logic on Apple Silicon opens every AU that way. The property named
+ *  the plugin's own bundle, which has no such class, and the editor was an empty
+ *  window there while a host that asked the runtime for the name showed it. */
+void testOwnViewFactory() {
+  std::printf("\n-- our AU's editor, as macOS looks for it --\n");
+  AudioComponentDescription want{};
+  want.componentType = 'aufx';
+  want.componentSubType = 'Sat1';
+  want.componentManufacturer = 'Sonr';
+  AudioComponent component = AudioComponentFindNext(nullptr, &want);
+  AudioUnit unit = nullptr;
+  if (!component || AudioComponentInstanceNew(component, &unit) != noErr || !unit) {
+    skip("our AU's view factory", "the saturator is not installed here");
+    return;
+  }
+  AudioUnitCocoaViewInfo info{};
+  UInt32 size = sizeof(info);
+  const OSStatus got = AudioUnitGetProperty(unit, kAudioUnitProperty_CocoaUI, kAudioUnitScope_Global, 0, &info, &size);
+  ok(got == noErr && info.mCocoaAUViewBundleLocation && info.mCocoaAUViewClass[0], "it names a bundle and a class");
+  if (got == noErr && info.mCocoaAUViewBundleLocation && info.mCocoaAUViewClass[0]) {
+    id bundle = msg<id>(cls("NSBundle"), sel_registerName("bundleWithURL:"), (id) info.mCocoaAUViewBundleLocation);
+    Class factory = bundle ? msg<Class>(bundle, sel_registerName("classNamed:"), (id) info.mCocoaAUViewClass[0])
+                           : (Class) nullptr;
+    ok(factory != nullptr, "the class is found in that bundle");
+    Protocol* protocol = objc_getProtocol("AUCocoaUIBase");
+    ok(factory && protocol && class_conformsToProtocol(factory, protocol), "and adopts AUCocoaUIBase");
+    CFRelease(info.mCocoaAUViewBundleLocation);
+    CFRelease(info.mCocoaAUViewClass[0]);
+  }
+  AudioComponentInstanceDispose(unit);
+}
+
 void testEditorAndEmbedding() {
   std::printf("\n-- editors and NSViewComponentWithParent --\n");
   id app = msg<id>(cls("NSApplication"), sel_registerName("sharedApplication"));
@@ -469,6 +503,7 @@ int main() {
   testAsyncInstantiate();
   testEffect();
   testInstrument();
+  testOwnViewFactory();
   testEditorAndEmbedding();
   if (pool) msg<void>(pool, sel_registerName("drain"));
   std::printf("\n%d failure(s)\n%s\n", failures,
