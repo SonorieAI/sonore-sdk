@@ -1064,6 +1064,7 @@ inline OSStatus applyClassInfo(Unit* unit, CFPropertyListRef plist) {
   // the get callback returns 0 (EOF) once the bag has consumed the rest, which
   // is how the serializer knows the bag ended.
   size_t offset = 0;
+  const bool bypassed = unit->shared.bypass.engaged;
   const bool loaded =
       clapwrap::loadStateBody(&unit->shared,
                               [bytes, length, &offset](void* dst, size_t want) -> size_t {
@@ -1092,6 +1093,9 @@ inline OSStatus applyClassInfo(Unit* unit, CFPropertyListRef plist) {
   unit->shared.uiEchoValid = false;
   notifyAllParametersChanged(unit);
   notifyListeners(unit, kAudioUnitProperty_PresentPreset);
+  // The state brings its bypass, and the host's own button has to follow.
+  if (!kDesc.isInstrument && bypassed != unit->shared.bypass.engaged)
+    notifyListeners(unit, kAudioUnitProperty_BypassEffect);
   return noErr;
 }
 
@@ -1197,6 +1201,10 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       // Every value has text, from ParameterStringFromValue: the same text
       // the other formats show.
       info->flags |= kAudioUnitParameterFlag_ValuesHaveStrings;
+      // Without it a host may move a parameter in the 128 steps of a MIDI
+      // control: a semitone each, over the range of a filter.
+      if (!p.readOnly && (p.stepCount == 0 || p.stepCount > 128))
+        info->flags |= kAudioUnitParameterFlag_IsHighResolution;
       // AU has display CURVES rather than an exponent: the host picks the
       // shape from a flag. Logarithmic is the one that matches a skew below
       // one, which is every frequency and time control there is. A skew

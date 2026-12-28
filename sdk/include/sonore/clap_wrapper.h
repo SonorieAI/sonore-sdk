@@ -2854,7 +2854,8 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
  * that was written, and `onBag` may change one read before the DSP has it.
  * `settings` and `bypassed`, when given, are the parameters' values and the
  * bypass to write, for a format where the host may have set one the DSP does
- * not have yet: VST3.
+ * not have yet: VST3 and AUv3. `bypassed`, when loadStateBody is given one,
+ * gets a session's bypass in place of the instance: AUv3, whose host has it.
  */
 template <typename Put>
 inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session,
@@ -2881,7 +2882,7 @@ inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& ba
 
 template <typename Get>
 inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
-                          const std::function<void(StateBag&)>& onBag = nullptr) {
+                          const std::function<void(StateBag&)>& onBag = nullptr, bool* bypassed = nullptr) {
   // A stream is allowed to return short reads, and treating one as EOF is how
   // half a session silently disappears.
   auto readExactly = [&](void* dst, size_t size) {
@@ -3064,7 +3065,8 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   inst->selectedPreset.store(selectedPreset, std::memory_order_relaxed);
   // The session's own, from a session only: see StateScope.
   if (scope == StateScope::Session) {
-    inst->bypass.engaged = bypassEngaged;
+    if (bypassed) *bypassed = bypassEngaged;
+    else inst->bypass.engaged = bypassEngaged;
     inst->guiWidth = guiWidth;
     inst->guiHeight = guiHeight;
   }
