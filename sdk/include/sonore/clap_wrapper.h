@@ -2122,7 +2122,10 @@ inline bool audioPortsGet(const clap_plugin_t* plugin, uint32_t index, bool isIn
   // are ports hosts route explicitly. clap-validator's config tests filter on
   // this flag, so a main input without it reads as "no main input" to a host.
   info->flags = (sidechain || auxOut) ? 0u : (uint32_t) CLAP_AUDIO_PORT_IS_MAIN;
-  if (supportsDouble()) info->flags |= (uint32_t) CLAP_AUDIO_PORT_SUPPORTS_64BITS;
+  // One size for every port of a block: process() runs at one precision, and
+  // a port in the other would be read as silence.
+  if (supportsDouble())
+    info->flags |= (uint32_t) (CLAP_AUDIO_PORT_SUPPORTS_64BITS | CLAP_AUDIO_PORT_REQUIRES_COMMON_SAMPLE_SIZE);
   info->port_type = width == 1   ? CLAP_PORT_MONO
                     : width == 2 ? CLAP_PORT_STEREO
                                  : CLAP_PORT_SURROUND;

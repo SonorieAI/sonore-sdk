@@ -4479,6 +4479,16 @@ int main(int argc, char** argv) {
         audioPorts && audioPorts->get(plugin, 0, false, &pi) &&
         (pi.flags & CLAP_AUDIO_PORT_SUPPORTS_64BITS) != 0;
     if (declares64) {
+      // One size for the whole block: a 32-bit input beside a 64-bit output
+      // was allowed, and read as silence.
+      bool oneSize = true;
+      for (const bool input : {true, false})
+        for (uint32_t i = 0; i < audioPorts->count(plugin, input); ++i) {
+          clap_audio_port_info_t port{};
+          oneSize = oneSize && audioPorts->get(plugin, i, input, &port) &&
+                    (port.flags & CLAP_AUDIO_PORT_REQUIRES_COMMON_SAMPLE_SIZE) != 0;
+        }
+      check(oneSize, "a plugin that takes 64 bits says its ports share one sample size");
       const clap_plugin_t* p64 = factory->create_plugin(factory, &host, desc->id);
       if (p64) {
         p64->init(p64);
