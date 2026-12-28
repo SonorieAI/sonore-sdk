@@ -30080,6 +30080,40 @@ static void testCommands() {
     // whether a size_t was >= 0, which the compiler pointed out is always so.)
     check(fewer.commandForShortcut(Shortcut::fromCharacter('Z')) == kUndo,
           "and keeps the ones it does recognise");
+
+    // The other way round: a command the file has never heard of gets its
+    // default. It had no key, and the next save made that permanent.
+    CommandManager v1;
+    v1.registerCommand({kUndo, "Undo", "Edit", ""}, {Shortcut::fromCharacter('Z')});
+    v1.registerCommand({kSave, "Save", "Presets", ""}, {Shortcut::fromCharacter('S')});
+    v1.clearShortcuts(kUndo);
+    v1.addShortcut(kSave, Shortcut::fromCharacter('B'));
+    const auto newer = [&](CommandManager& c) {
+      c.registerCommand({kUndo, "Undo", "Edit", ""}, {Shortcut::fromCharacter('Z')});
+      c.registerCommand({kSave, "Save", "Presets", ""}, {Shortcut::fromCharacter('S')});
+      c.registerCommand({901, "Compare", "Edit", ""}, {Shortcut::fromCharacter('K')});
+      c.registerCommand({902, "Bypass", "Edit", ""}, {Shortcut::fromCharacter('B')});
+    };
+    CommandManager v2;
+    newer(v2);
+    check(v2.loadMappings(v1.saveMappings()) &&
+              v2.commandForShortcut(Shortcut::fromCharacter('K')) == 901,
+          "a command added since the file was written keeps its default shortcut");
+    check(v2.shortcutsFor(kUndo).empty(), "one the user left without a key stays without");
+    check(v2.commandForShortcut(Shortcut::fromCharacter('B')) == kSave && v2.shortcutsFor(902).empty(),
+          "and a new command's default does not take a key the user gave away");
+    v2.clearShortcuts(901);
+    CommandManager again;
+    newer(again);
+    check(again.loadMappings(v2.saveMappings()) && again.shortcutsFor(901).empty(),
+          "and once saved, a new command left without a key stays without too");
+    CommandManager old;
+    newer(old);
+    check(old.loadMappings("{\"shortcuts\":[{\"command\":" + std::to_string((int) kSave) +
+                           ",\"character\":115,\"ctrl\":true}]}") &&
+              old.commandForShortcut(Shortcut::fromCharacter('S')) == kSave &&
+              old.shortcutsFor(kUndo).empty() && old.shortcutsFor(901).empty(),
+          "a file from before the ids were listed still loads, and binds only what it names");
   }
 
   // -- Through the router, in the right ORDER --
