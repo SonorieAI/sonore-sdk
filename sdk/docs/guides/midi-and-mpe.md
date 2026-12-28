@@ -82,7 +82,7 @@ manager finds them at compile time:
 | `void setTuning(float semitones)` | this note's own bend (MPE) |
 | `void setPressure(float)`, `void setBrightness(float)` | this note's pressure and timbre, 0 to 1 |
 | `void setModWheel(float)` | CC 1, 0 to 1 |
-| `void kill()` | silence now: All Sound Off (CC 120) and a host's choke stop the voice outright |
+| `void kill()` | silence now: All Sound Off (CC 120), a host's choke and `reset()` stop the voice outright |
 | `void setParamMod(int param, float amount)`, `void setParamModWide(int param, float amount)` | a host's offset to a parameter for this note alone, and for every note (below) |
 
 `sonore::renderVoices(voices, ctx)` is a whole instrument block. It applies every
@@ -104,7 +104,12 @@ The MIDI goes through `sonore::applyMidi()`, which also works on its own:
 - notes, with their channel;
 - the pedals, and All Notes Off and All Sound Off;
 - the pitch wheel, at `setPitchBendRange()` (2 semitones by default);
-- channel pressure, and the mod wheel.
+- channel pressure, poly aftertouch and the mod wheel.
+
+Call `reset()` from the DSP's `prepare()`, and from its `reset()` if it has one:
+every voice is silenced, every key and both pedals are up. `allNotesOff()` is not
+enough there. It leaves the pedals as the player has them, and a pedal whose
+release the host never sends would hold every note played afterwards.
 
 `drainEndedNotes()` reports each note that has finished sounding, release tail
 included: its key, its channel and, where `noteOn()` was given one, the host's
@@ -238,15 +243,18 @@ An MPE controller bends, presses and brightens each finger on its own. Setting
 - it declares MPE to CLAP, VST3 and Audio Unit hosts, and tells a VST3 host which
   expression each movement of a finger drives;
 - it decodes MPE's channel-per-note MIDI into expression events, in every
-  format;
+  format, and an ordinary keyboard's poly aftertouch into a pressure for its
+  key;
 - it fills `ctx.expression`.
 
 It needs the `ProcessContext` form: the simpler signatures have nowhere to put
-the expression. Each event belongs to a voice by key AND channel, since under
-MPE two fingers on the same key are two notes; `renderVoices()` matches them
-for you. A CLAP or VST3 host may go on sending expression for a note in its
-release. A DSP that matches the events itself should compare `noteId` too where
-there is one, or that expression also moves a newer note on the same key.
+the expression. `renderVoices()` finds the voice each event belongs to. An event
+with a `noteId` belongs to the note the host started with that id. One without,
+which is what MIDI is decoded into, belongs to a key AND channel, since under
+MPE two fingers on the same key are two notes. A DSP that reads the events
+itself must look at `noteId` first, as `voices.forEachVoiceOf()` does: a CLAP or
+VST3 host may go on sending expression for a note in its release, and by key and
+channel alone that also moves a newer note on the same key.
 
 Call `voices.setMpe(true)`: the wrapper has already folded the pitch wheel and
 channel pressure into each note's expression, and the voice manager then
@@ -314,13 +322,10 @@ struct SonoreDsp {
   sonore::Smooth levelSm;
 
   void prepare(const sonore::ProcessSpec& spec) {
-    // Nothing from before is still sounding: a host that prepares again, or
-    // resets, sends no note-off for what was held.
-    for (int i = 0; i < voices.kNumVoices; ++i) {
-      voices.voice(i).kill();
-      voices.voice(i).setSampleRate((float) spec.sampleRate);
-    }
-    voices.allNotesOff();
+    // Nothing from before is still sounding, and no pedal is down: a host
+    // that prepares again, or resets, may never say that they were let go.
+    voices.reset();
+    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).setSampleRate((float) spec.sampleRate);
     voices.setSampleRate(spec.sampleRate); // times the 2 ms steal fade
     voices.setMpe(true);                   // bend and pressure arrive per note
     levelSm.setup((float) spec.sampleRate, 15.0f);

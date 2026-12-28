@@ -1698,6 +1698,42 @@ static void testVoiceStealingAndPedals() {
     for (int i = 0; i < 200; ++i) voices.render();
     check(voices.voiceForNote(36) < 0, "\u2026releasing the pedal releases what it pinned");
   }
+  // A continuous pedal sends its position all the way down. Every value past
+  // half was taken for a fresh fall, and pinned whatever was held by then.
+  {
+    using VM = sonore::VoiceManager<PlainVoice, 4>;
+    using sonore::MidiMessage;
+    for (const VM::Mode mode : {VM::Mode::Poly, VM::Mode::Mono, VM::Mode::Legato}) {
+      VM voices;
+      voices.setMode(mode);
+      auto wait = [&] { for (int i = 0; i < 200; ++i) voices.render(); };
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 36, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 70));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 36));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 72, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 127)); // the same press
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 72));
+      wait();
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "mode %d: a sostenuto pedal still travelling down does not pin a note struck since", (int) mode);
+      check(voices.voiceForNote(72) < 0, line);
+      if (mode == VM::Mode::Poly) check(voices.voiceForNote(36) >= 0, "\u2026nor let go of the one it caught");
+      // All Notes Off ends the notes, and the foot has not moved.
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 123, 0));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 74, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 100));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 74));
+      wait();
+      check(voices.voiceForNote(74) < 0, "\u2026not after All Notes Off either");
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 0));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 76, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 127));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 76));
+      wait();
+      check(voices.voiceForNote(76) >= 0, "\u2026and lifted and pressed again it pins afresh");
+    }
+  }
 
   // ── Panic ───────────────────────────────────────────
   //
@@ -1713,6 +1749,53 @@ static void testVoiceStealingAndPedals() {
     for (int i = 0; i < 200; ++i) voices.render();
     check(voices.voiceForNote(60) < 0 && voices.voiceForNote(64) < 0,
           "all-notes-off stops everything, pedal down or not");
+    check(voices.isSustainDown(), "\u2026and leaves the pedal where the foot has it");
+  }
+
+  // ── A reset ───────────────────────────────────────────
+  //
+  // allNotesOff() leaves the pedals down, so a DSP that answered a host's
+  // reset with it held every later note: the pedal's release fell in the gap.
+  {
+    struct KillVoice : PlainVoice {
+      void kill() { active_ = false; }
+    };
+    auto after = [](auto& voices, bool mono) {
+      using VM = typename std::remove_reference<decltype(voices)>::type;
+      voices.setSampleRate(48000.0);
+      if (mono) voices.setMode(VM::Mode::Mono);
+      voices.setPitchBendRange(5.0f);
+      voices.pitchBend(5.0f, 0);
+      voices.modWheel(0.5f);
+      voices.noteOn(60, 1.0f);
+      voices.sustainPedal(true);
+      voices.sostenutoPedal(true);
+      voices.noteOn(64, 1.0f); // in Mono it takes the voice, which fades out
+      voices.reset();
+    };
+    for (const bool mono : {false, true}) {
+      sonore::VoiceManager<KillVoice, 4> voices;
+      after(voices, mono);
+      check(voices.activeVoices() == 0 && voices.render() == 0.0f && !voices.isSustainDown(),
+            "reset() is silence at once, a steal's fade too, and the pedal up");
+      check(voices.pitchBendOf(0) == 5.0f && voices.modWheelValue() == 0.5f && voices.pitchBendRange() == 5.0f &&
+                (voices.mode() != decltype(voices)::Mode::Poly) == mono,
+            "\u2026with the wheels, the bend range and the mode kept");
+      voices.noteOn(67, 1.0f);
+      voices.sostenutoPedal(true); // a press of its own, not the one before
+      voices.noteOff(67);
+      for (int i = 0; i < 200; ++i) voices.render();
+      check(voices.voiceForNote(67) >= 0, "\u2026the sostenuto pedal as well: its next press is a new one");
+      voices.sostenutoPedal(false);
+      voices.noteOn(69, 1.0f);
+      voices.noteOff(69);
+      for (int i = 0; i < 200; ++i) voices.render();
+      check(voices.activeVoices() == 0, "\u2026and a note played after it ends with its key");
+    }
+    sonore::VoiceManager<PlainVoice, 4> plain; // no kill(): released
+    after(plain, false);
+    for (int i = 0; i < 200; ++i) plain.render();
+    check(plain.activeVoices() == 0 && !plain.isSustainDown(), "a voice without kill() is let go by reset()");
   }
 
   // ── The pedals arrive as controllers, decoded in one place ─────────
@@ -1949,6 +2032,34 @@ static void testVoiceManagerForSynths() {
     checkNear(voices.voice(0).wheel, 1.0, 1e-6, "the mod wheel reaches the voices");
     sonore::applyMidi(voices, sonore::MidiMessage::channelPressure(0, 127));
     checkNear(voices.voice(voices.voiceForNote(64)).pressure, 1.0, 1e-6, "channel pressure reaches the voices on the channel");
+    check(sonore::applyMidi(voices, sonore::MidiMessage::polyPressure(0, 60, 0)) &&
+              voices.voice(voices.voiceForNote(60)).pressure == 0.0f &&
+              voices.voice(voices.voiceForNote(64)).pressure == 1.0f,
+          "poly aftertouch reaches the voice on its key, and no other");
+    {
+      sonore::VoiceManager<SineVoice, 2> deaf; // no setPressure()
+      deaf.noteOn(60, 1.0f);
+      check(!sonore::applyMidi(deaf, sonore::MidiMessage::polyPressure(0, 60, 100)),
+            "\u2026and is left for the DSP where the voice takes no pressure");
+      // A plugin's own manager, with what applyMidi() always asked of one.
+      struct OwnManager {
+        int notes = 0;
+        void noteOn(int, float, int, int32_t) { ++notes; }
+        void noteOff(int, int) {}
+        void sustainPedal(bool) {}
+        void sostenutoPedal(bool) {}
+        void allNotesOff() {}
+        void allSoundOff() {}
+        void modWheel(float) {}
+        void pitchBend(float, int) {}
+        float pitchBendRange() const { return 2.0f; }
+        void channelPressure(float, int) {}
+        bool isMpe() const { return false; }
+      } own;
+      check(sonore::applyMidi(own, sonore::MidiMessage::noteOn(0, 60, 100)) && own.notes == 1 &&
+                !sonore::applyMidi(own, sonore::MidiMessage::polyPressure(0, 60, 100)),
+            "\u2026or where a voice manager of the plugin's own does not take it");
+    }
     sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 16383));
     check(sonore::applyMidi(voices, sonore::MidiMessage::controlChange(0, 121, 0)), "applyMidi takes CC 121");
     const auto& reset = voices.voice(voices.voiceForNote(64));
@@ -1956,6 +2067,8 @@ static void testVoiceManagerForSynths() {
           "\u2026and centres the wheel, lets the mod wheel and pressure go");
 
     voices.setMpe(true);
+    check(!sonore::applyMidi(voices, sonore::MidiMessage::polyPressure(0, 64, 100)),
+          "under MPE poly aftertouch is left to the expression as well");
     check(!sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 0)),
           "under MPE the wheel is left to the per-note expression the wrapper made of it");
     checkNear(voices.voice(voices.voiceForNote(64)).bend, 0.0, 1e-6, "…so nothing is bent twice");
@@ -2774,6 +2887,74 @@ static void testVoiceExpression() {
           "legato without MPE: a slide to a key on another channel plays at that channel's wheel and pressure");
   }
 
+  // ── Poly aftertouch ───────────────────────────────────────────────
+  //
+  // It is a message of its own, 0xA0, and nothing read it: the keyboards that
+  // send it were deaf in every format but VST3, whose host says it otherwise.
+  for (const bool mpe : {true, false}) {
+    Rig rig(mpe);
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::noteOn(0, 64, 100), MidiMessage::noteOn(1, 60, 100)});
+    // Two in a row at one frame: the later one counts.
+    rig.play({MidiMessage::polyPressure(0, 60, 127), MidiMessage::polyPressure(0, 60, 64),
+              MidiMessage::polyPressure(0, 60, 127)});
+    const int other = rig.voices.voiceForNote(60, 1), pressed = rig.voices.voiceForNote(60, 0);
+    check(rig.voices.voice(pressed).pressure == 1.0f && rig.on(64).pressure == 0.0f &&
+              rig.voices.voice(other).pressure == 0.0f,
+          mpe ? "poly aftertouch is the pressure of its own key, decoded"
+              : "\u2026and without MPE, through applyMidi()");
+    rig.play({MidiMessage::controlChange(0, 64, 127)});
+    rig.play({MidiMessage::noteOff(0, 60), MidiMessage::polyPressure(0, 60, 0)});
+    check(rig.voices.voice(pressed).pressure == 0.0f, "\u2026also while a pedal holds the note");
+    rig.play({MidiMessage::controlChange(0, 121, 0), MidiMessage::polyPressure(0, 72, 127)});
+    bool stray = false;
+    for (const auto& e : rig.expression) stray = stray || e.key == 72;
+    check(!stray, "\u2026and there is none for a key that is not down");
+  }
+  for (const VM::Mode mode : {VM::Mode::Mono, VM::Mode::Legato})
+    for (const bool mpe : {true, false}) {
+      Rig rig(mpe, mode);
+      rig.play({MidiMessage::noteOn(0, 60, 100)});
+      rig.play({MidiMessage::polyPressure(0, 60, 127)});
+      rig.play({MidiMessage::noteOn(0, 64, 100)});
+      const float second = rig.on(64).pressure;
+      rig.play({MidiMessage::noteOff(0, 64)});
+      const float back = rig.on(60).pressure;
+      rig.play({MidiMessage::channelPressure(0, 0)});
+      rig.play({MidiMessage::noteOn(0, 64, 100)});
+      rig.play({MidiMessage::noteOff(0, 64)});
+      std::snprintf(line, sizeof(line),
+                    "%s, %s: a key's pressure is not the next one's, comes back with it (%.2f, %.2f), and gives way "
+                    "to the channel's (%.2f)",
+                    mode == VM::Mode::Mono ? "mono" : "legato", mpe ? "MPE" : "no MPE", second, back,
+                    rig.on(60).pressure);
+      check(second == 0.0f && back == 1.0f && rig.on(60).pressure == 0.0f, line);
+    }
+  {
+    Rig rig(true);
+    rig.lowerZone();
+    rig.play({MidiMessage::noteOn(1, 60, 100), MidiMessage::noteOn(0, 48, 100)});
+    rig.play({MidiMessage::polyPressure(1, 60, 127), MidiMessage::polyPressure(0, 48, 127)});
+    check(rig.on(60).pressure == 0.0f && rig.on(48).pressure == 1.0f,
+          "a zone's member channel has no poly aftertouch, its master's own notes do");
+    // A wrapper that hands over the host's exact pressure says so.
+    sonore::NoteExpressionBuffer::Entry exact;
+    exact.key = 48;
+    exact.channel = 0;
+    exact.noteId = 7;
+    exact.expression = sonore::kExprPressure;
+    exact.value = 0.501f;
+    rig.midi.clear();
+    rig.expression.clear();
+    rig.midi.addEvent(MidiMessage::polyPressure(0, 48, 64), 0);
+    rig.expression.addEvent(exact);
+    rig.decoder.hostPressed(0, 48);
+    rig.decoder.process(rig.midi, rig.expression);
+    check(rig.expression.getNumEvents() == 1 && rig.expression.begin()->value == 0.501f,
+          "a pressure the host gave as an expression is not decoded from its MIDI copy as well");
+    rig.play({MidiMessage::polyPressure(0, 48, 0)});
+    check(rig.expression.getNumEvents() == 1, "\u2026in that block alone");
+  }
+
   // ── The wheel under the pedals ────────────────────────────────────
   for (const int pedal : {64, 66}) {
     Rig rig(true);
@@ -2788,6 +2969,27 @@ static void testVoiceExpression() {
     bool told = false;
     for (const auto& e : rig.expression) told = told || e.key == 60;
     check(!told, "...until the pedal lets it go");
+  }
+  {
+    // The decoder keeps the same pedals: a sostenuto still travelling down
+    // catches nothing new, and forgetNotes() lets everything up.
+    Rig rig(true);
+    rig.play({MidiMessage::noteOn(0, 36, 100), MidiMessage::controlChange(0, 66, 70), MidiMessage::noteOn(0, 72, 100),
+              MidiMessage::controlChange(0, 66, 127), MidiMessage::noteOff(0, 72), MidiMessage::noteOff(0, 36)});
+    rig.play({MidiMessage::pitchBend(0, 16383)});
+    bool caught = false, late = false;
+    for (const auto& e : rig.expression) caught = caught || e.key == 36, late = late || e.key == 72;
+    check(caught && !late, "a note struck after the sostenuto pedal fell does not follow the wheel once its key is up");
+    rig.play({MidiMessage::controlChange(0, 64, 127), MidiMessage::noteOn(0, 40, 100)});
+    rig.decoder.forgetNotes();
+    rig.voices.reset();
+    rig.play({MidiMessage::pitchBend(0, 8192 + 4096)});
+    check(rig.expression.isEmpty(), "forgetNotes() leaves the decoder no notes to bend");
+    rig.play({MidiMessage::noteOn(0, 41, 100)});
+    check(rig.on(41).tuning == 1.0f, "\u2026but the wheel is where it was");
+    rig.play({MidiMessage::noteOff(0, 41)});
+    rig.play({MidiMessage::pitchBend(0, 0)});
+    check(rig.expression.isEmpty(), "\u2026and the pedals are up");
   }
   {
     // A member channel is one finger's: once its key is up the next finger
@@ -3012,6 +3214,58 @@ static void testMpeBendRangeAnnouncements() {
     checkNear(bentBy(mpe, 0), 2.0f, 0.01f, "the keyboard's announcement holds while the plugin's knob stays where it was");
     mpe.setLegacyBendRange(12.0f); // the player turns it
     checkNear(bentBy(mpe, 0), 12.0f, 0.01f, "…and the knob turned takes the range back: the last one set wins");
+  }
+  {
+    // Two zones, two controllers: each has ranges of its own. There was one
+    // pair for both, so announcing the upper zone put the lower one back to
+    // 48, and the upper's 12 became the lower's.
+    auto upper = [](sonore::MpeDecoder& mpe, int members) {
+      sonore::MidiBuffer midi;
+      sonore::NoteExpressionBuffer out;
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 101, 0), 0);
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 100, 6), 1);
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 6, members), 2);
+      mpe.process(midi, out);
+    };
+    sonore::MpeDecoder mpe;
+    zone(mpe, 7);
+    rpn0(mpe, 1, 24);
+    rpn0(mpe, 0, 5);
+    upper(mpe, 7);
+    checkNear(bentBy(mpe, 1), 24.0f, 0.01f, "configuring the upper zone leaves the lower one its range");
+    checkNear(bentBy(mpe, 14), 48.0f, 0.01f, "\u2026and starts at MPE's own");
+    rpn0(mpe, 14, 12);
+    checkNear(bentBy(mpe, 2), 24.0f, 0.01f, "a range said on an upper member is not the lower zone's");
+    checkNear(bentBy(mpe, 9), 12.0f, 0.01f, "\u2026but is that of every member of its own");
+    checkNear(bentBy(mpe, 0), 5.0f, 0.01f, "the lower master bends at its own range");
+    checkNear(bentBy(mpe, 15), 2.0f, 0.01f, "\u2026and the upper one at its own");
+    check(mpe.pitchBendRange() == 24.0f && mpe.masterBendRange() == 5.0f && mpe.pitchBendRange(true) == 24.0f &&
+              mpe.pitchBendRange(false) == 12.0f && mpe.masterBendRange(true) == 5.0f && mpe.masterBendRange(false) == 2.0f,
+          "the ranges are the lower zone's, or those of the zone asked for");
+    // The two bends a member has, both at its own zone's ranges.
+    {
+      sonore::MidiBuffer midi;
+      sonore::NoteExpressionBuffer out;
+      midi.addEvent(sonore::MidiMessage::pitchBend(15, 0), 0); // the upper master: 2 down
+      midi.addEvent(sonore::MidiMessage::noteOn(14, 72, 100), 1);
+      midi.addEvent(sonore::MidiMessage::pitchBend(14, 0), 2); // the finger: 12 down
+      midi.addEvent(sonore::MidiMessage::pitchBend(15, 8192), 3);
+      mpe.process(midi, out);
+      float at[4] = {};
+      for (const auto& e : out)
+        if (e.key == 72 && e.expression == sonore::kExprTuning) at[e.samplePosition] = e.value;
+      check(at[1] == -2.0f && at[2] == -14.0f && at[3] == -12.0f, "a finger and its zone's wheel add at their own ranges");
+    }
+    zone(mpe, 0);
+    check(mpe.pitchBendRange() == 12.0f && mpe.masterBendRange() == 2.0f,
+          "with the upper zone alone they are the upper's");
+    mpe.reset();
+    check(mpe.pitchBendRange(false) == 12.0f, "a reset keeps them");
+    mpe.setPitchBendRange(36.0f);
+    check(mpe.pitchBendRange(true) == 36.0f && mpe.pitchBendRange(false) == 36.0f, "setPitchBendRange() sets both zones");
+    upper(mpe, 3);
+    check(mpe.pitchBendRange(true) == 36.0f && mpe.pitchBendRange(false) == 48.0f,
+          "\u2026until one is configured, which puts its own back to 48");
   }
   {
     sonore::MpeDecoder mpe;

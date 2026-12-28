@@ -94,17 +94,13 @@ static ProbeVoices::Mode g_mode = ProbeVoices::Mode::Poly;
 
 struct SonoreDsp {
   ProbeVoices voices;
-  void silence() {
-    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).kill();
-    voices.allNotesOff();
-  }
   void prepare(const sonore::ProcessSpec&) {
     ++g_prepares;
-    silence();
+    voices.reset();
   }
   void reset() {
     ++g_resets;
-    silence();
+    voices.reset();
   }
   void setTransport(const sonore::TransportInfo& t) { g_transport = t; }
   void process(sonore::ProcessContext& ctx, const float*) {
@@ -818,6 +814,43 @@ int main() {
                   receivedAt(0x90, 70), receivedAt(0x80, 70), receivedAt(0x90, 71));
     check(receivedAt(0x90, 70) == 10 && receivedAt(0x80, 70) == 130 && receivedAt(0x90, 71) == 199,
           line);
+  }
+
+  // The decoder's keys and pedals go with a reset, by the DSP's own reset()
+  // or by its prepare(): a wheel moved afterwards bends no note from before.
+  // The wheel itself is kept, for the note played next.
+  for (const bool activate : {false, true}) {
+    auto bend = [](int value) {
+      AnyEvent e = damper(0, 0);
+      e.midi.data[0] = 0xE0;
+      e.midi.data[1] = (uint8_t) (value & 0x7F);
+      e.midi.data[2] = (uint8_t) (value >> 7);
+      return e;
+    };
+    give(plugin, {damper(0, 127), on(0, -1, 50), off(1, -1, 50), on(2, -1, 52)});
+    g_expressions.clear();
+    give(plugin, {bend(12288)});
+    const size_t before = g_expressions.size();
+    if (activate) {
+      plugin->stop_processing(plugin);
+      plugin->deactivate(plugin);
+      plugin->activate(plugin, 48000.0, 1, 64);
+      plugin->start_processing(plugin);
+    } else {
+      plugin->reset(plugin);
+    }
+    g_expressions.clear();
+    give(plugin, {bend(10240)});
+    const size_t after = g_expressions.size();
+    give(plugin, {on(0, -1, 53), off(1, -1, 53)});
+    const bool bent = g_expressions.size() == 1 && g_expressions[0].key == 53 && g_expressions[0].value == 0.5f;
+    g_expressions.clear();
+    give(plugin, {bend(8192)});
+    char line[200];
+    std::snprintf(line, sizeof(line),
+                  "%s: the wheel bends no note from before it, and no pedal is down (%zu notes before, %zu and %zu after)",
+                  activate ? "activated again" : "reset", before, after, g_expressions.size());
+    check(before >= 2 && after == 0 && bent && g_expressions.empty(), line);
   }
 
   check(g_undeclaredKey == 0, "a DSP that declares no key input sees one with no channels, not two of nothing");

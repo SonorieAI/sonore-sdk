@@ -1888,10 +1888,10 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       entry.key = e->key;
       entry.channel = e->channel;
       // A note_id names one voice, and a host may name it by that alone, key
-      // and channel left open. A DSP finds the voice by key and channel, so
-      // they come from the ids the note-ons carried, as a note-off's do:
-      // passed on as -1, the expression reached no voice at all. An id
-      // nobody played is dropped, not aimed at every note.
+      // and channel left open. A DSP finds a voice it has no id for by key and
+      // channel, so they come from the ids the note-ons carried, as a
+      // note-off's do: passed on as -1, the expression reached no voice at
+      // all. An id nobody played is dropped, not aimed at every note.
       if (e->note_id >= 0 && (e->key < 0 || e->channel < 0)) {
         const Instance::NoteIdSlot* slot = nullptr;
         for (const Instance::NoteIdSlot& s : inst->noteIds)
@@ -1905,6 +1905,7 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
         const double v = e->value > 0.0 ? (e->value < 1.0 ? e->value : 1.0) : 0.0; // NaN is 0
         inst->midi.addEvent(MidiMessage::polyPressure(entry.channel, entry.key, (int) (v * 127.0 + 0.5)),
                             time);
+        if (kDesc.supportsMpe) inst->mpe.hostPressed(entry.channel, entry.key); // the exact one is below
       }
       if (!kDesc.supportsMpe) break;
       entry.expression = (uint8_t) e->expression_id;
@@ -2296,6 +2297,7 @@ inline void prepareDsp(Instance* inst) {
   // than in each wrapper because every format prepares through this function,
   // and one that forgot would strand a note in exactly one host.
   inst->notes.allOff();
+  inst->mpe.forgetNotes();
   ProcessSpec spec;
   spec.sampleRate = inst->sampleRate;
   spec.maximumBlockSize = inst->maxFrames;
@@ -2322,6 +2324,7 @@ template <typename T>
 inline void resetDspOf(T& dsp, Instance* inst) {
   if constexpr (HasReset<T>::value) {
     inst->notes.allOff();
+    inst->mpe.forgetNotes();
     dsp.reset();
   } else {
     (void) dsp;

@@ -829,14 +829,22 @@ enum NoteExpression : uint8_t {
   kExprVibrato = 3,    ///< vibrato, 0..1
   kExprExpression = 4, ///< expression, 0..1, as CLAP defines it
   kExprBrightness = 5, ///< timbre, 0..1; what MPE's CC 74 becomes
-  kExprPressure = 6,   ///< pressure, 0..1; what MPE's channel pressure becomes
+  kExprPressure = 6,   ///< pressure, 0..1; what channel and poly aftertouch become
 };
 
 /** One block's expression events, sample-ordered like MidiBuffer.
  *
- *  A DSP correlates these with its voices by KEY plus CHANNEL: MPE guarantees
- *  one note per member channel, and CLAP hosts fill both fields even when
- *  they also carry a note id. Matching on the pair is what works everywhere. */
+ *  An event with a noteId belongs to the voice started with that id: keep
+ *  each note-on's (ProcessContext::noteIds) with its voice. Key and channel
+ *  find the note only where the event has no id, as when it was decoded from
+ *  MIDI, or the voice has none. They are not enough where both do: a CLAP or
+ *  VST3 host goes on sending a note's expression during its release, when a
+ *  newer note may hold the same key and channel, and by the pair alone the
+ *  old note's bend moves the new one. -1 in key or channel means every one.
+ *
+ *  renderVoices() (dsp.h) does all of this. A DSP that reads the events
+ *  itself finds their voices with applyExpression(), or with
+ *  VoiceManager::forEachVoiceOf(). */
 class NoteExpressionBuffer {
 public:
   /** The most expression events one block holds; see addEvent() for one more.
@@ -846,9 +854,9 @@ public:
   static constexpr int kMaxEvents = 192;
 
   /** One expression change for one note, at a frame within the block: which
-   *  note (host id, key and channel -- match on key and channel, as the class
-   *  comment says), which expression (a NoteExpression id), and the new value
-   *  in that expression's own range, which is not always 0..1. */
+   *  note (by the host's id, or by key and channel where there is none, as
+   *  the class comment says), which expression (a NoteExpression id), and the
+   *  new value in that expression's own range, which is not always 0..1. */
   struct Entry {
     int32_t noteId = -1; ///< host's note id, or -1 when the format has none
     int16_t key = -1;    ///< MIDI note number, -1 = every note
@@ -1480,24 +1488,30 @@ struct MpeZone {
  *
  *  MPE spells per-note control as ordinary MIDI on a member channel: pitch
  *  bend is that note's tuning, channel pressure is its pressure, CC74 its
- *  brightness. The decoder tracks which notes sound on which channel, because
- *  the bend arrives with no note number attached -- that mapping IS the
- *  protocol. A channel message reaches EVERY note sounding on its channel:
- *  one under MPE, a whole chord from a plain keyboard. A note whose key is up
+ *  brightness. An ordinary keyboard's poly aftertouch is one key's pressure
+ *  too, and is decoded with them. The decoder tracks which notes sound on
+ *  which channel, because the bend arrives with no note number attached --
+ *  that mapping IS the protocol. A channel message reaches EVERY note
+ *  sounding on its channel: one under MPE, a whole chord from a plain
+ *  keyboard. A note whose key is up
  *  but which a pedal (CC 64, CC 66) holds still sounds, and follows a plain
  *  channel and a zone's master as before; its member channel it no longer
  *  does, which the controller may have given to another finger by then.
  *  Pitch bend range defaults to MPE's own ±48 semitones, not a keyboard's ±2. */
 class MpeDecoder {
 public:
-  /** Override the range manually. Whatever a controller announces through
-   *  RPN 0 takes precedence from the moment it arrives -- the instrument
-   *  knows how it is configured and this does not. */
-  void setPitchBendRange(float semitones) { bendRange_ = semitones; }
+  /** Override the per-note range manually, in both zones. Whatever a
+   *  controller announces through RPN 0 takes precedence from the moment it
+   *  arrives -- the instrument knows how it is configured and this does not. */
+  void setPitchBendRange(float semitones) { memberRange_[kLower] = memberRange_[kUpper] = semitones; }
   /** The per-note (member channel) bend range in semitones: a full bend
    *  either way moves a note this far. 48 until set or announced; a zone
-   *  being configured puts it back to 48. */
-  float pitchBendRange() const { return bendRange_; }
+   *  being configured puts its own back to 48. Each zone has its own: this is
+   *  the lower zone's, or the upper's when that is the only one active. */
+  float pitchBendRange() const { return memberRange_[mainZone()]; }
+  /** One zone's per-note range, active or not: the lower's for true, the
+   *  upper's for false. */
+  float pitchBendRange(bool lowerZone) const { return memberRange_[lowerZone ? kLower : kUpper]; }
 
   /** The bend range for MIDI that is NOT MPE: a channel in no zone -- every
    *  channel, until a controller announces one -- which is what an ordinary
@@ -1537,18 +1551,39 @@ public:
    *  from a member channel's: two semitones against forty-eight, because a
    *  global bend is a pitch wheel and a per-note bend is a finger sliding
    *  across a whole keyboard. Sharing one number would make every global bend
-   *  twenty-four times too wide. */
-  float masterBendRange() const { return masterBendRange_; }
+   *  twenty-four times too wide. Each zone has its own, and this one is chosen
+   *  as pitchBendRange()'s is. */
+  float masterBendRange() const { return masterRange_[mainZone()]; }
+  /** One zone's master range, active or not: the lower's for true, the
+   *  upper's for false. */
+  float masterBendRange(bool lowerZone) const { return masterRange_[lowerZone ? kLower : kUpper]; }
 
   /** How far a full bend on 0-based `channel` moves its notes, in semitones:
-   *  the per-note range for a zone's member, the master's for its master, and
-   *  for a channel in no zone the range it announced or legacyBendRange().
+   *  its zone's per-note range for a member, its zone's master range for a
+   *  master, and for a channel in no zone the range it announced or
+   *  legacyBendRange().
    *  What process() reads that channel's pitch bend with. */
   float bendRangeFor(int channel) const {
     if (channel < 0 || channel > 15) return legacyBendRange_;
-    if (lower_.isMaster(channel) || upper_.isMaster(channel)) return masterBendRange_;
-    if (lower_.hasMember(channel) || upper_.hasMember(channel)) return bendRange_;
+    if (lower_.isMaster(channel)) return masterRange_[kLower];
+    if (upper_.isMaster(channel)) return masterRange_[kUpper];
+    if (lower_.hasMember(channel)) return memberRange_[kLower];
+    if (upper_.hasMember(channel)) return memberRange_[kUpper];
     return plainRange_[channel] >= 0.0f ? plainRange_[channel] : legacyBendRange_;
+  }
+
+  /** Forget the notes alone: no key is down and both pedals are up. For a
+   *  DSP that has just silenced its voices -- prepared again, or reset by the
+   *  host, which may never send the note-offs and the pedals' release. The
+   *  zones, the ranges and each channel's bend, pressure and CC 74 are kept,
+   *  since the controller that said them does not say them again. The
+   *  wrappers call it; no allocation. */
+  void forgetNotes() {
+    for (auto& channel : keys_)
+      for (uint8_t& key : channel) key = 0;
+    for (uint32_t& keys : hostPressed_) keys = 0;
+    sustainDown_ = false;
+    sostenutoDown_ = false;
   }
 
   /** Forget what is sounding and what the controller said: held notes, each
@@ -1557,13 +1592,12 @@ public:
    *  channels announced included: a keyboard says its range once, at power-on,
    *  and a reset is not a new keyboard. No allocation. */
   void reset() {
+    forgetNotes();
     for (int i = 0; i < 16; ++i) {
-      for (uint8_t& key : keys_[i]) key = 0;
       bend_[i] = 8192;
       pressure_[i] = -1;
       timbre_[i] = -1;
     }
-    sustainDown_ = false;
     rpn_.reset();
     lower_ = MpeZone();
     upper_ = MpeZone();
@@ -1574,14 +1608,17 @@ public:
    * which is not cleared first.
    *
    * Every message is read, none consumed: `in` is left as it was. Pitch
-   * bend becomes kExprTuning in semitones (the note's own bend at
-   * pitchBendRange() plus, in a zone, the master's at masterBendRange()),
+   * bend becomes kExprTuning in semitones (the note's own bend plus, in a
+   * zone, its master's, each at its channel's bendRangeFor()),
    * channel pressure kExprPressure and CC 74 kExprBrightness, both 0 to 1.
    * Each goes out once per note it reaches -- every note held on its
    * channel, or on a zone's master channel every note in the zone, by its
    * key or by a pedal (see the class) -- at the message's frame, with key
    * and a 0-based channel filled and noteId -1.
-   * A note-on also sends whatever its channel was given before it. RPN 0
+   * A note-on also sends whatever its channel was given before it. Poly
+   * aftertouch, which names its key, is kExprPressure for that note alone,
+   * except on a zone's member channel, where MPE has no use for it, and for a
+   * key hostPressed() has named. RPN 0
    * and the MPE Configuration Message update the bend ranges and the zones
    * as they arrive. No allocation; the wrappers call it on the audio thread
    * for a DSP whose descriptor says supportsMpe.
@@ -1604,23 +1641,24 @@ public:
                             : (float) rpn.value;
             if (semis >= 0.0f && semis <= 96.0f) {
               // Which range this sets depends on WHERE it arrived: on a master
-              // channel the zone's global bend, on a member channel the
-              // per-note one, and on a channel in no zone that channel's own,
-              // for its wheel alone. A member's 48 announced while a zone is
-              // up does not follow its channel out of the zone when the zone
-              // is turned off, and one plain channel's range is not another's.
+              // channel that zone's global bend, on a member channel that
+              // zone's per-note one, whichever member says it, and on a
+              // channel in no zone that channel's own, for its wheel alone. A
+              // member's 48 announced while a zone is up does not follow its
+              // channel out of the zone when the zone is turned off, and one
+              // plain channel's range is not another's.
               const int ch = rpn.channel - 1;
               if (lower_.isMaster(ch) || upper_.isMaster(ch)) {
-                masterBendRange_ = semis;
+                masterRange_[lower_.isMaster(ch) ? kLower : kUpper] = semis;
               } else if (lower_.hasMember(ch) || upper_.hasMember(ch)) {
-                bendRange_ = semis;
+                memberRange_[lower_.hasMember(ch) ? kLower : kUpper] = semis;
               } else if (ch >= 0 && ch < 16) {
                 plainRange_[ch] = semis;
                 // With no zone configured at all it is also what the per-note
                 // range reports: a controller that plays a note per channel
                 // without MPE's configuration message announces it this way.
                 // A zone configured later starts from 48 again.
-                if (!lower_.active && !upper_.active) bendRange_ = semis;
+                if (!lower_.active && !upper_.active) setPitchBendRange(semis);
               }
             }
           } else if (rpn.parameterNumber == kRpnMpeConfiguration) {
@@ -1680,8 +1718,24 @@ public:
         sostenuto(false);
         continue;
       }
+      if (m.isPolyPressure()) {
+        keyPressure(m, ch, ev.samplePosition, out);
+        continue;
+      }
       expressionFrom(m, ch, ev.samplePosition, out);
     }
+    for (uint32_t& keys : hostPressed_) keys = 0;
+  }
+
+  /** The host has said how hard this key (on 0-based `channel`) is pressed
+   *  as an expression of its own, and it is in the buffer process() will be
+   *  given. That process(), the next one, leaves the key's poly aftertouch in
+   *  the MIDI alone: it is the same pressure in 128 steps, and it does not
+   *  know which note of the key the host meant. For a wrapper that hands the
+   *  DSP both forms. */
+  void hostPressed(int channel, int key) {
+    if (channel < 0 || channel > 15 || key < 0 || key > 127) return;
+    hostPressed_[channel * 4 + key / 32] |= (uint32_t) 1 << (key & 31);
   }
 
 private:
@@ -1694,9 +1748,12 @@ private:
       for (uint8_t& key : channel)
         if (key == kKeyPedalled) key = 0;
   }
-  /** The sostenuto pedal: down, it pins the keys that are down now; up, the
-   *  notes only it was holding are over. */
+  /** The sostenuto pedal: as it falls, it pins the keys that are down; up,
+   *  the notes only it was holding are over. A pedal that sends its position
+   *  says "down" many times, and only the first is the fall. */
   void sostenuto(bool down) {
+    if (down && sostenutoDown_) return;
+    sostenutoDown_ = down;
     for (auto& channel : keys_)
       for (uint8_t& key : channel) {
         if (down) {
@@ -1706,6 +1763,21 @@ private:
         key &= (uint8_t) ~kKeyPinned;
         if (key == kKeyPedalled && !sustainDown_) key = 0;
       }
+  }
+
+  /** Poly aftertouch: the pressure of one key, while its note sounds. */
+  void keyPressure(const MidiMessage& m, int ch, int samplePosition, NoteExpressionBuffer& out) const {
+    const int key = m.getNoteNumber();
+    if (lower_.hasMember(ch) || upper_.hasMember(ch)) return;
+    if (!(keys_[ch][key] & (kKeyDown | kKeyPedalled))) return;
+    if ((hostPressed_[ch * 4 + key / 32] >> (key & 31)) & 1u) return;
+    NoteExpressionBuffer::Entry e;
+    e.key = (int16_t) key;
+    e.channel = (int16_t) ch;
+    e.samplePosition = samplePosition;
+    e.expression = kExprPressure;
+    e.value = (float) m.getPolyPressureValue() / 127.0f;
+    out.addEvent(e);
   }
 
   /** The expression message `m` on 0-based channel `ch` carries, to every
@@ -1722,7 +1794,7 @@ private:
       const MpeZone& zone = lower_.isMaster(ch) ? lower_ : upper_;
       NoteExpressionBuffer::Entry g;
       g.samplePosition = samplePosition;
-      if (!fillExpression(m, g, masterBendRange_)) return;
+      if (!fillExpression(m, g, bendRangeFor(ch))) return;
       for (int member = 0; member < 16; ++member) {
         // The master's own notes too: MPE lets it play them, and a plain
         // keyboard on channel 1 does while a zone is up. Its wheel and its
@@ -1786,7 +1858,11 @@ private:
   /** Each pedalled key's channel bend as its key came up, which is where a
    *  finger left the note. */
   uint16_t bendAtOff_[16][128] = {};
+  /** The keys hostPressed() named since the last process(): a bit each, 128
+   *  to a channel. */
+  uint32_t hostPressed_[16 * 4] = {};
   bool sustainDown_ = false;
+  bool sostenutoDown_ = false;
   /** Each channel's last pitch bend, as the 14-bit value it arrived as, so
    *  a note's tuning can be told whole whichever half of it moved: a member
    *  channel's at the per-note range, plus its zone master's at the master
@@ -1839,7 +1915,7 @@ private:
         lower_.hasMember(channel) ? &lower_ : (upper_.hasMember(channel) ? &upper_ : nullptr);
     float semitones = ((float) bend - 8192.0f) / 8192.0f * bendRangeFor(channel);
     if (zone)
-      semitones += ((float) bend_[zone->masterChannel] - 8192.0f) / 8192.0f * masterBendRange_;
+      semitones += ((float) bend_[zone->masterChannel] - 8192.0f) / 8192.0f * bendRangeFor(zone->masterChannel);
     return semitones;
   }
   /** Turn one message into an expression entry, or say it is not one. Shared
@@ -1896,17 +1972,26 @@ private:
     }
     // A freshly configured zone starts at MPE's own defaults, so a controller
     // that configures a zone and then bends without stating a range gets what
-    // the specification says it should.
-    bendRange_ = 48.0f;
-    masterBendRange_ = 2.0f;
+    // the specification says it should. The other zone, which may be another
+    // controller's, goes on with the ranges it was given.
+    const int which = channel == 0 ? kLower : kUpper;
+    memberRange_[which] = 48.0f;
+    masterRange_[which] = 2.0f;
   }
 
+  /** Where each zone's ranges are kept. Not in the MpeZone itself: turning a
+   *  zone off clears that, and reset() says the ranges are kept. */
+  enum { kLower = 0, kUpper = 1 };
+  /** The zone pitchBendRange() and masterBendRange() mean. */
+  int mainZone() const { return !lower_.active && upper_.active ? kUpper : kLower; }
+
   MpeZone lower_, upper_;
-  float masterBendRange_ = 2.0f;
   RpnDetector rpn_;
-  /** MPE's default, and only the default. A controller that announces its own
-   *  through RPN 0 replaces this the moment it does. */
-  float bendRange_ = 48.0f;
+  /** Each zone's per-note and master ranges. MPE's defaults, and only the
+   *  defaults: a controller that announces its own through RPN 0 replaces
+   *  them the moment it does. */
+  float memberRange_[2] = {48.0f, 48.0f};
+  float masterRange_[2] = {2.0f, 2.0f};
   /** A plain channel's range (see setLegacyBendRange), and the range each
    *  channel in no zone announced through RPN 0, -1 where it has not. */
   float legacyBendRange_ = 2.0f;

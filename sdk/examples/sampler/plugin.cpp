@@ -201,14 +201,12 @@ struct SonoreDsp {
   void prepare(const sonore::ProcessSpec& spec) {
     hostRate = spec.sampleRate;
     const float sr = (float) spec.sampleRate;
-    // Every voice silenced, as in the synth: the wrapper prepares a DSP with
-    // no reset() of its own in place of one, and a reset promises the host
-    // that no note it started is still sounding. A looped note kept was a
-    // note no note-off would ever end.
-    for (int i = 0; i < voices.kNumVoices; ++i) {
-      voices.voice(i).kill();
-      voices.voice(i).setSampleRate(sr);
-    }
+    // Every voice silenced and the pedals up, as in the synth: the wrapper
+    // prepares a DSP with no reset() of its own in place of one, and a reset
+    // promises the host that no note it started is still sounding. A looped
+    // note kept was a note no note-off would ever end.
+    voices.reset();
+    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).setSampleRate(sr);
     levelSm.setup(sr, 15.0f);
     levelArrived = false; // it lands on the control in the next block
     lastAttack = lastRelease = -1.0f;

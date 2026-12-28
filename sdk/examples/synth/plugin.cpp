@@ -340,21 +340,22 @@ struct SonoreDsp {
 
   void prepare(const sonore::ProcessSpec& spec) {
     const float sr = (float) spec.sampleRate;
-    // Every voice is silenced, not left to finish. The wrapper prepares a DSP
+    // Every voice is silenced, not left to finish, and the pedals are up
+    // (VoiceManager::reset()). The wrapper prepares a DSP
     // with no reset() of its own in place of one -- CLAP's reset(), an AU's
     // Reset -- and both promise the host that every voice is gone: it sends
     // no note-off for a note it started before, and the wrapper forgets the
     // keys it had down. Kept, a held note sounded for ever; across a change
     // of rate it sounded at the wrong pitch as well, its oscillator still
-    // stepping at the old rate's increment.
+    // stepping at the old rate's increment. And a pedal's release may never
+    // come either: left down, it held every note played after this.
+    voices.reset();
     for (int i = 0; i < voices.kNumVoices; ++i) {
-      voices.voice(i).kill();
       voices.voice(i).setSampleRate(sr);
       voices.voice(i).routing = &routing;
     }
     lastLfoRate = lastModDecay = -1.0f;
     lastLfoShape = -1;
-    voices.allNotesOff();
     voices.setSampleRate(spec.sampleRate); // the steal fade's 2 ms
     // Bend and pressure arrive per note, decoded by the wrapper (the
     // descriptor says supportsMpe): the voice manager leaves the raw wheel

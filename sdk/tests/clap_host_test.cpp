@@ -1022,6 +1022,27 @@ int main(int argc, char** argv) {
       std::snprintf(line, sizeof(line), "reset() silences a note still held, which no note-off "
                     "will ever end (peak %.4f after it)", afterReset.peak);
       check(afterReset.peak < 1e-3, line);
+
+      // With the damper down as it is reset, and its release never sent: the
+      // pedal went on holding every note played afterwards.
+      events.storage.clear();
+      events.addMidi(0xb0, 64, 127, 0);
+      events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0);
+      run(oneSecond / 4, true);
+      events.storage.clear();
+      plugin->reset(plugin);
+      events.addNote(CLAP_EVENT_NOTE_ON, 64, 1.0, 0);
+      const Result next = run(oneSecond / 4, true);
+      events.storage.clear();
+      events.addNote(CLAP_EVENT_NOTE_OFF, 64, 0.0, 0);
+      run(oneSecond * 3, true);
+      const Result ended = run(oneSecond / 4, true);
+      std::snprintf(line, sizeof(line), "...and lets the pedal up: a note played after it ends with its key "
+                    "(peak %.4f, then %.4f)", next.peak, ended.peak);
+      check(next.peak > 1e-3 && ended.peak < 1e-3, line);
+      events.storage.clear();
+      events.addMidi(0xb0, 64, 0, 0);
+      run(oneSecond, true);
     }
 
     // The first note after a reset plays at the level the Level control

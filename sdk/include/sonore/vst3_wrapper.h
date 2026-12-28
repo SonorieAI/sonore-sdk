@@ -870,9 +870,10 @@ struct Plugin {
   /** Which note each noteId belongs to.
    *
    *  VST3 identifies a note expression event by its noteId ALONE: the event
-   *  carries no key and no channel. The DSP correlates expression with its
-   *  voices by key plus channel, because that is the one pairing every format
-   *  provides, so this wrapper has to remember the association itself.
+   *  carries no key and no channel. The DSP finds the note by that id, and by
+   *  key and channel where the event or its voice has none (see
+   *  NoteExpressionBuffer), so this wrapper has to remember the association
+   *  itself.
    *
    *  Leaving it out did not look like a bug: the fields simply stayed at their
    *  defaults and every expression event addressed key 0 on channel 0, so
@@ -1951,9 +1952,11 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         // it would arrive as MIDI and be decoded there, and it never did -- so
         // every MPE controller's pressure was dropped on the floor.
         //
-        // Both forms, as every other wrapper gives them: poly aftertouch for a
-        // DSP that reads MIDI, and a pressure expression for one that plays
-        // per-note expression -- keyed by the event's own key and channel.
+        // Both forms, as the CLAP wrapper gives a pressure expression: poly
+        // aftertouch for a DSP that reads MIDI, and a pressure expression for
+        // one that plays per-note expression -- by the event's own note id,
+        // key and channel. The other formats bring poly aftertouch as MIDI,
+        // and MpeDecoder makes the expression; here it is told not to.
         const auto& pp = e.Steinberg_Vst_Event_polyPressure;
         const int ch = pp.channel < 0 ? 0 : (pp.channel > 15 ? 15 : pp.channel);
         // NaN is 0, as the CLAP wrapper has it: it was cast to an int.
@@ -1961,6 +1964,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         plugin->shared.midi.addEvent(
             MidiMessage::polyPressure(ch, pp.pitch, (int) (pressure * 127.0f + 0.5f)), offset);
         if (kDesc.supportsMpe) {
+          plugin->shared.mpe.hostPressed(ch, pp.pitch);
           NoteExpressionBuffer::Entry entry;
           entry.noteId = pp.noteId;
           entry.key = (int16_t) pp.pitch;
