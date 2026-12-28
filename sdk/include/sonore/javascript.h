@@ -7598,7 +7598,9 @@ inline JsVar DynamicObject::invokeMethod(const JsVar& thisObject, const std::str
   auto* f = static_cast<detail::js::FunctionObject*>(detail::js::Access::obj(fn));
   JsVar::NativeFunction native = f->native;
   if (!native) return JsVar();
-  return native(JsVar::NativeFunctionArgs(thisObject, args.data(), (int) args.size()));
+  const JsVar self = thisObject; // and so are these, which the caller may replace meanwhile
+  const std::vector<JsVar> given = args;
+  return native(JsVar::NativeFunctionArgs(self, given.data(), (int) given.size()));
 }
 
 inline void DynamicObject::clear() {
@@ -8150,24 +8152,31 @@ public:
                      Result* result = nullptr) {
     return run(
         [&name, &args](detail::js::Interp& I) {
+          const std::vector<JsVar> given = args; // as callFunctionObject()
           JsVar fn;
           detail::js::Binding* b = I.globalScope_->find(name);
           if (b && !(b->flags & detail::js::Binding::kUninitialised)) fn = b->value;
           else fn = I.global_->getProperty(name);
           if (!fn.isFunction()) I.throwType(name + " is not a function");
-          return I.call(fn, JsVar(), args.data(), args.size());
+          return I.call(fn, JsVar(), given.data(), given.size());
         },
         result);
   }
 
   /** Calls a function value -- a callback a script handed to a native
-   *  function, say -- with `thisObject` as `this`. */
+   *  function, say -- with `thisObject` as `this`. The callback may replace
+   *  or clear the variable it was passed in: what is called is held until it
+   *  returns. */
   JsVar callFunctionObject(const JsVar& thisObject, const JsVar& function,
                            const std::vector<JsVar>& args = {}, Result* result = nullptr) {
     return run(
         [&thisObject, &function, &args](detail::js::Interp& I) {
-          if (!function.isFunction()) I.throwType(function.toString() + " is not a function");
-          return I.call(function, thisObject, args.data(), args.size());
+          // Copies: a one-shot callback clears the plugin's own variable from
+          // inside itself, and freed the function that was running.
+          const JsVar fn = function, self = thisObject;
+          const std::vector<JsVar> given = args;
+          if (!fn.isFunction()) I.throwType(fn.toString() + " is not a function");
+          return I.call(fn, self, given.data(), given.size());
         },
         result);
   }

@@ -482,6 +482,58 @@ static void natives() {
             js.callFunctionObject(JsVar(self), stored, {7}).toString() == "got 7 via callback",
         "a script's callback is called from C++ with a chosen this");
 
+  // The callback that lets go of itself, or of what it was called with, while
+  // it runs: the plugin's variables held the last references.
+  {
+    JavascriptEngine engine;
+    JsVar callback, owner;
+    std::vector<JsVar> given;
+    std::vector<std::string> said;
+    engine.registerNativeFunction("onTick", [&](const JsVar::NativeFunctionArgs& a) {
+      callback = a[0];
+      owner = JsVar();
+      given.clear();
+      given.shrink_to_fit();
+      return JsVar();
+    });
+    engine.registerNativeFunction("say", [&said](const JsVar::NativeFunctionArgs& a) {
+      said.push_back(a[0].toString());
+      return JsVar();
+    });
+    int good = 0;
+    // The text differs each time, and nothing else keeps its syntax tree.
+    for (int i = 0; i < 20; ++i) {
+      engine.execute("onTick(function (n) { onTick(null); var after = []; for (var i = 0; i < 50; i++) after.push('" +
+                     std::to_string(i) + "' + i); say(this.tag + n + arguments[1] + after[49]); return after.length; })");
+      const auto tagged = std::make_shared<DynamicObject>();
+      tagged->setProperty("tag", "one-shot ");
+      owner = JsVar(tagged);
+      given = {JsVar(i), "a text long enough to be on the heap by itself"};
+      JavascriptEngine::Result once;
+      const JsVar answer = engine.callFunctionObject(owner, callback, given, &once);
+      if (once.wasOk() && answer.toInt() == 50 && callback.isNull() && said.size() == (size_t) i + 1 &&
+          said.back() == "one-shot " + std::to_string(i) + "a text long enough to be on the heap by itself" +
+                             std::to_string(i) + "49")
+        ++good;
+    }
+    check(good == 20, "a callback may clear the variable that holds it, and its this and arguments, while it runs");
+    given = {"kept", "also a text long enough to be on the heap by itself"};
+    engine.execute("function named(a, b) { onTick(null); return a + b + arguments.length; }");
+    check(engine.callFunction("named", given).toString() ==
+              "keptalso a text long enough to be on the heap by itself2",
+          "and callFunction's arguments may go the same way");
+    auto object = std::make_shared<DynamicObject>();
+    object->setMethod("last", [&](const JsVar::NativeFunctionArgs& a) {
+      given.clear();
+      given.shrink_to_fit();
+      return a[1];
+    });
+    given = {1, "a third text long enough to be on the heap by itself"};
+    check(object->invokeMethod(JsVar(object), "last", given).toString() ==
+              "a third text long enough to be on the heap by itself",
+          "...and invokeMethod's");
+  }
+
   // Globals and lexical bindings persist across executes.
   js.execute("let persistent = 41;");
   check(js.evaluate("persistent + 1").toInt() == 42, "a top-level let persists to the next call");
