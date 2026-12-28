@@ -99,7 +99,6 @@ public:
     // 100 ms time constant, whatever the rate.
     glide_ = 1.0 - std::exp(-1.0 / (0.1 * (double) sr_));
     depthGlide_.setSampleRate(sr_, 20.0f);
-    for (dspdetail::LoopUnrest& u : unrest_) u.setSampleRate(sr_, 0.1f);
     feedbackGlide_.setSampleRate(sr_, 20.0f);
     crossGlide_.setSampleRate(sr_, 20.0f);
     for (DryWetMixer& m : mixer_) m.setSampleRate(sr_);
@@ -121,7 +120,6 @@ public:
     crossGlide_.snap();
     for (int c = 0; c < 2; ++c) {
       line_[c].reset();
-      unrest_[c].reset();
       damp_[c].reset();
       cut_[c].reset();
       // A time queued behind a running fade is where the head was going:
@@ -249,10 +247,8 @@ public:
 
     // Loop filters: darker and cleaner on every pass.
     const float feedback = feedbackGlide_.next();
-    float fbL = cut_[0].hp(damp_[0].lp(outL)) * feedback;
-    float fbR = cut_[1].hp(damp_[1].lp(outR)) * feedback;
-    if (unrest_[0].any()) fbL *= unrest_[0].next();
-    if (unrest_[1].any()) fbR *= unrest_[1].next();
+    const float fbL = cut_[0].hp(damp_[0].lp(outL)) * feedback;
+    const float fbR = cut_[1].hp(damp_[1].lp(outR)) * feedback;
 
     const float cross = crossGlide_.next();
     if (cross >= 1.0f) {
@@ -320,8 +316,6 @@ private:
       double step = (target_[c] - current_[c]) * glide_;
       if (step > kMaxSlew) step = kMaxSlew;
       if (step < -kMaxSlew) step = -kMaxSlew;
-      // By the square of its speed: a wobble is not a throw.
-      unrest_[c].move((float) (step * std::fabs(step) / (kMaxSlew * kMaxSlew)), false);
       current_[c] += step;
       if (std::fabs(target_[c] - current_[c]) < 1e-6) current_[c] = target_[c];
       return line_[c].readCubic((float) current_[c] + wobble);
@@ -346,7 +340,6 @@ private:
   static constexpr float kMaxSlew = 0.5f; // samples of delay per sample: an octave down
 
   DelayLine<MaxSamples> line_[2];
-  dspdetail::LoopUnrest unrest_[2]; // a head thrown back and forth in Glide: the repeats die sooner
   OnePole damp_[2], cut_[2];
   /** One mix glide per side, set to the rate in prepare(). One shared by
    *  both stepped twice a frame, gliding in half its time, and was never

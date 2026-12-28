@@ -175,55 +175,6 @@ inline int heldSamples(T n, int lowest, int most) {
  *  is 10 MHz. Infinity cast to an int indexed a table at INT_MIN, and sized
  *  a buffer that never finished allocating. */
 inline float heldRate(float sr) { return sr > 1.0f ? (sr < 1e7f ? sr : 1e7f) : 48000.0f; }
-
-/**
- * What a feedback loop keeps while the length of its delay is thrown back and
- * forth.
- *
- * A delay made longer plays again what it had already played, which is energy
- * from nowhere. Once, nobody hears it. A length that jumps up and down many
- * times a second does it over and over, in step with the loop, and the tail
- * grew where it should have died: by up to 17 dB a second in the FDN, more
- * than a decay of 4 s takes off. So turning back again and again is paid for,
- * with up to a third of the loop's gain. A knob turned, a jump and a jump
- * back, a slow LFO: none of them costs anything.
- */
-class LoopUnrest {
-public:
-  /** The rate, and how long a turn is remembered: more than one in about that
-   *  time costs. */
-  void setSampleRate(float sr, float seconds) {
-    decay_ = seconds * sr > 1.0f ? 1.0f / (seconds * sr) : 1.0f;
-    ease_ = 0.016f * sr > 1.0f ? 1.0f / (0.016f * sr) : 1.0f; // eased: this is a gain in the loop
-  }
-  void reset() { came_ = turns_ = held_ = 0.0f; }
-  /** The length moves by `step`, signed: 1 is as far as a move counts. With
-   *  `add` the steps one way are summed; without, the largest of them stands. */
-  void move(float step, bool add) {
-    if (step * came_ < 0.0f) {
-      const float reach = std::fabs(came_);
-      turns_ += reach < 1.0f ? reach : 1.0f;
-      if (turns_ > 3.0f) turns_ = 3.0f;
-      came_ = 0.0f;
-    }
-    if (add) came_ += step;
-    else if (std::fabs(step) > std::fabs(came_)) came_ = step;
-  }
-  /** Whether next() has anything to say but 1. */
-  bool any() const { return turns_ > 0.0f || held_ > 0.0f; }
-  /** The gain for this sample's feedback. Once per sample while any(). */
-  float next() {
-    turns_ -= turns_ * decay_;
-    if (turns_ < 1e-3f) turns_ = 0.0f;
-    const float over = turns_ > 1.0f ? (turns_ < 2.0f ? turns_ - 1.0f : 1.0f) : 0.0f;
-    held_ += (over - held_) * ease_;
-    if (over == 0.0f && held_ < 1e-6f) held_ = 0.0f;
-    return 1.0f - held_ * (1.0f / 3.0f);
-  }
-
-private:
-  float came_ = 0.0f, turns_ = 0.0f, held_ = 0.0f, decay_ = 1.0f / 24000.0f, ease_ = 1.0f / 768.0f;
-};
 } // namespace dspdetail
 
 /**
