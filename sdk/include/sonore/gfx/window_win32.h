@@ -334,6 +334,8 @@ public:
     inTick_ = false;
     pendingHighSurrogate_ = 0;
     dropNextChar_ = false;
+    syncedFocus_ = nullptr;
+    scaleGiven_ = false;
   }
 
   /** Opened by openPopup() and not closed since. */
@@ -375,9 +377,12 @@ public:
    *
    * A host that implements the scale extension overrides whatever the monitor
    * said, because it may be compositing our view into a surface it scales
-   * itself -- its answer is about the view, ours is only about the screen.
+   * itself -- its answer is about the view, ours is only about the screen. So
+   * it holds until close(), whatever monitor the host's window is taken to:
+   * the size the host gave the view was worked out with it.
    */
   void setScale(float scale) {
+    scaleGiven_ = true;
     backing_.setScale(scale);
     render();
   }
@@ -563,6 +568,7 @@ public:
   void syncKeyboardFocus() {
     if (isPopup_ || !hwnd_ || !router_) return;
     Component* focused = router_->focused();
+    syncedFocus_ = focused;
     Rect caret;
     const bool typing = focused && focused->caretBounds(&caret);
     const HWND has = GetFocus();
@@ -633,6 +639,14 @@ public:
   }
 
 private:
+  /** syncKeyboardFocus for a focus that nothing pressed here just moved: a
+   *  button, which acts as it comes UP, a menu's choice, a reader, the plugin's
+   *  own clock. The name prompt a Save button opened had the caret, and what was
+   *  typed went to the host. Only when it did move, so that a user who has gone
+   *  back to the host keeps the keyboard there. */
+  void followFocus() {
+    if (router_ && router_->focused() != syncedFocus_) syncKeyboardFocus();
+  }
 
   /** Repaint, drawing only what changed.
    *
@@ -911,6 +925,7 @@ private:
     const std::shared_ptr<WindowSession> session = self->session_;
     MouseRouter& router = session->router;
     const auto settled = [&]() -> LRESULT {
+      if (session->open) self->followFocus();
       if (session->open) self->renderIfDirty();
       return 0;
     };
@@ -935,6 +950,8 @@ private:
           if (tick) tick();
           if (!session->open) return 0;
           self->inTick_ = false;
+          self->followFocus();
+          if (!session->open) return 0;
           // And repaint if the tick changed anything. Without this the clock
           // pulls new values into the widgets and leaves the old picture on
           // screen -- which is worse than having no clock, because the state
@@ -1018,11 +1035,17 @@ private:
       // kept its old scale until a host happened to call setScale -- blurred,
       // or twice the size, on the new screen. The window's DPI is read back
       // rather than carried: the message's own parameters are unused.
+      //
+      // Not over a scale somebody gave: a host with a zoom of its own, or one
+      // that was told a size at a scale of 1, has a window made for that, and
+      // the editor drawn at the monitor's was cut off in it.
       case 0x02E3: { // WM_DPICHANGED_AFTERPARENT
         const float scale = dpiScaleForWindow(hwnd);
-        if (scale > 0.0f && std::fabs(scale - self->backing_.scale()) > 0.001f) {
+        if (!self->scaleGiven_ && scale > 0.0f && std::fabs(scale - self->backing_.scale()) > 0.001f) {
           self->backing_.setScale(scale);
-          self->render();
+          // The same pixels are another size to the content now.
+          if (const std::function<void()> laidOut = self->onResized) laidOut();
+          if (session->open) self->render();
         }
         return 0;
       }
@@ -1373,6 +1396,8 @@ private:
 
   HWND foreground_ = nullptr;   // when the menu opened
   bool dropNextChar_ = false;   // a shortcut's, already acted on
+  Component* syncedFocus_ = nullptr; // as of the last syncKeyboardFocus; compared, never followed
+  bool scaleGiven_ = false;     // by setScale(), so not the monitor's to change
   bool trackingLeave_ = false;
   bool inTick_ = false;
   int clicks_ = 0; // in a row
