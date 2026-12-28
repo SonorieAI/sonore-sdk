@@ -25326,6 +25326,31 @@ static void testGfxSvgDocuments() {
     is(ink("<g font-size=\"20\" color=\"#fff\"><mask id=\"b\"><rect width=\"1em\" height=\"1em\" fill=\"currentColor\"/>"
            "</mask></g><rect width=\"100\" height=\"100\" font-size=\"40\" mask=\"url(#b)\"/>"), 400,
        "a mask in ems and currentColor");
+    // And so it is with every property that is inherited.
+    const auto masked = [&](const std::string& mask) {
+      return ink(mask + "<rect width=\"100\" height=\"100\" fill=\"#000\" stroke=\"none\" mask=\"url(#b)\"/>");
+    };
+    is(ink("<mask id=\"b\"><rect width=\"100\" height=\"100\" fill=\"#fff\"/><rect width=\"50\" height=\"50\"/></mask>"
+           "<rect width=\"100\" height=\"100\" fill=\"#000\" mask=\"url(#b)\"/>",
+           "viewBox=\"0 0 100 100\" fill=\"none\""), 10000, "fill=\"none\" on the root, in a mask");
+    is(masked("<g stroke=\"#fff\" stroke-width=\"20\" stroke-linecap=\"square\"><mask id=\"b\"><path d=\"M20 50H80\"/>"
+              "</mask></g>"), 1600, "a mask's stroke, its width and its caps from the group it is in");
+    is(masked("<g stroke-width=\"10%\"><mask id=\"b\"><path d=\"M0 50H100\" stroke=\"#fff\"/></mask></g>"), 1000,
+       "...a width in percent of the picture");
+    is(masked("<svg width=\"100\" height=\"100\" viewBox=\"0 0 200 200\"><g stroke-width=\"10%\"><mask id=\"b\">"
+              "<path d=\"M0 50H100\" stroke=\"#fff\"/></mask></g></svg>"), 2000, "...or of the nested <svg> it is in");
+    const std::string ring = "<path d=\"M0 0H40V40H0z M10 10H30V30H10z\"/>";
+    is(masked("<g fill=\"#fff\" fill-rule=\"evenodd\"><mask id=\"b\">" + ring + "</mask></g>"), 1200,
+       "a mask's fill and fill-rule from there");
+    is(ink("<g clip-rule=\"evenodd\"><clipPath id=\"b\">" + ring + "</clipPath></g>"
+           "<rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>"), 1200, "a clip's clip-rule from there");
+    is(ink("<clipPath id=\"b\">" + ring + "</clipPath>"
+           "<rect width=\"100\" height=\"100\" clip-rule=\"evenodd\" clip-path=\"url(#b)\"/>"), 1600,
+       "...and not from what it clips");
+    is(ink("<g visibility=\"hidden\" clip-path=\"url(#c)\"><rect width=\"100\" height=\"100\" visibility=\"visible\"/></g>"),
+       400, "a hidden group with a visible shape is clipped, not emptied");
+    is(ink("<g visibility=\"hidden\"><clipPath id=\"b\"><rect width=\"20\" height=\"20\"/></clipPath></g>"
+           "<rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>"), 0, "a clip of hidden shapes shows nothing");
     // The root's own, in the space outside its viewBox.
     const std::string whole = "<rect width=\"100\" height=\"100\"/>";
     is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0.5\""), 5020, "opacity on the root");
@@ -25503,6 +25528,21 @@ static void testGfxSvgDocuments() {
     std::snprintf(msg, sizeof(msg), "5,000 stops filling 1,000 shapes stop at %d shapes: \"%s\"", d.numShapes(),
                   d.error().c_str());
     check(d.numShapes() > 0 && d.numShapes() < 1000 && !d.error().empty(), msg);
+  }
+  {
+    // And every shape a copy of the dashes it inherits, in a mask as well,
+    // which takes them from where it stands: 100,000 dashes over 30,000
+    // shapes, a 1 MB file, took 11 GB.
+    const std::string dashed = "<g stroke-dasharray=\"" + repeated("1,", 9999) + "1\">";
+    const std::string open = "<svg viewBox=\"0 0 10 10\">", shape = "<rect width=\"5\" height=\"5\"/>";
+    const Drawable plain = Drawable::parse(open + dashed + repeated(shape.c_str(), 3000) + "</g></svg>");
+    const Drawable masked = Drawable::parse(
+        open + dashed + "<mask id=\"m\">" + shape + "</mask></g>" +
+        repeated("<rect width=\"5\" height=\"5\" mask=\"url(#m)\"/>", 3000) + "</svg>");
+    std::snprintf(msg, sizeof(msg), "10,000 dashes over 3,000 shapes stop at %d, and at %d in a mask: \"%s\"",
+                  plain.numShapes(), masked.numShapes(), masked.error().c_str());
+    check(plain.numShapes() > 0 && plain.numShapes() < 3000 && !plain.error().empty() && masked.numShapes() > 0 &&
+              masked.numShapes() < 3000 && !masked.error().empty(), msg);
   }
   {
     // An element is read again each time a <use> draws it, and each copy

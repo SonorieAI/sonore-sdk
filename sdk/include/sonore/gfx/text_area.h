@@ -701,12 +701,13 @@ private:
   }
 
   /** The next place a caret may stand: past a cluster, a hanging space or a
-   *  line break. */
+   *  line break. With no font nothing is laid out to ask, and it goes a
+   *  character at a time. */
   size_t nextStop(int index) const {
     if (index >= (int) text_.size()) return text_.size();
     const size_t k = lineOf(index);
     const Line& line = lines()[k];
-    if ((size_t) index >= line.end) return (size_t) index + 1;
+    if ((size_t) index >= line.end || layoutOf(k).size() == 0) return (size_t) index + 1;
     return (std::min)(line.begin + layoutOf(k).nextStop((size_t) index - line.begin), line.end);
   }
 
@@ -715,7 +716,7 @@ private:
     size_t k = lineOf(index);
     if ((size_t) index == lines()[k].begin) --k; // back across the line's start
     const Line& line = lines()[k];
-    if ((size_t) index > line.end) return (size_t) index - 1;
+    if ((size_t) index > line.end || layoutOf(k).size() == 0) return (size_t) index - 1;
     return line.begin + layoutOf(k).previousStop((size_t) index - line.begin);
   }
 

@@ -492,6 +492,8 @@ private:
         readRootViewport(root);
         top.viewport = Rect(0.0f, 0.0f, out_.viewBox_.w > 0.0f ? out_.viewBox_.w : 100.0f,
                             out_.viewBox_.h > 0.0f ? out_.viewBox_.h : 100.0f);
+        root_ = root;
+        rootViewport_ = top.viewport;
         const Local local = applyElement(root, top);
         if (local.display && local.opacity > 0.0f) {
           const bool layer = needsLayer(local);
@@ -1241,13 +1243,35 @@ private:
       return bases_[node];
     }
 
-    /** What a `<clipPath>` or a `<mask>` inherits of the two: from where it
-     *  stands, not from the element that refers to it. */
-    void inheritBase(int node, Style& s) const {
+    /** What a `<clipPath>` or a `<mask>` inherits: the style where it stands,
+     *  not that of the element that refers to it. Worked out once for each
+     *  element it can stand in. */
+    Style inheritedBy(int node) const {
+      std::vector<int> up;
       const int parent = nodes_[(size_t) node].parent;
-      const Base base = parent >= 0 ? baseOf(parent) : Base{};
-      s.color = base.color;
-      s.fontSize = base.fontSize;
+      for (int n = parent; n >= 0 && inside_.find(n) == inside_.end(); n = nodes_[(size_t) n].parent) up.push_back(n);
+      while (!up.empty()) {
+        const int n = up.back(), above = nodes_[(size_t) n].parent;
+        up.pop_back();
+        Context ctx;
+        ctx.viewport = rootViewport_;
+        if (above >= 0) {
+          const Context& outer = inside_[above];
+          // Kept, so a long dash list is paid for by each element that takes
+          // it over, or a small file could ask for any amount of memory.
+          if (!spendStyle(outer.style.dashes.size() * sizeof(float) + outer.style.fontFamily.size())) return Style{};
+          ctx = outer;
+        }
+        applyElement(n, ctx);
+        // What stands in a nested <svg> has percentages of that one.
+        if (n != root_ && nodes_[(size_t) n].name == "svg") {
+          Rect area;
+          Context content;
+          if (enterViewport(n, ctx, Rect(0.0f, 0.0f, -1.0f, -1.0f), area, content)) ctx.viewport = content.viewport;
+        }
+        inside_[n] = std::move(ctx);
+      }
+      return parent >= 0 ? inside_[parent].style : Style{};
     }
 
     /** Reads an element's own properties onto a copy of its parent's. The
@@ -2213,6 +2237,8 @@ private:
       shape.lineCap = s.cap;
       shape.miterLimit = s.miterLimit;
       if (!s.dashes.empty()) {
+        // A copy for every shape that inherits it, in a mask or out of one.
+        if (!spendStyle(s.dashes.size() * sizeof(float))) return;
         shape.dashes = s.dashes;
         for (float& d : shape.dashes) d *= scale;
         shape.dashOffset = s.dashOffset * scale;
@@ -2488,7 +2514,7 @@ private:
 
     void emitClipShapes(int clip, int element, const Context& ctx, int depth, bool inMask, const Rect* box) {
       Context clipCtx = ctx;
-      inheritBase(clip, clipCtx.style); // or an em in it was one of the element clipped
+      clipCtx.style = inheritedBy(clip); // or an em in it was one of the element clipped
       const Local clipLocal = applyElement(clip, clipCtx);
       // Its own clip-path cuts it down, in the units of the element it clips
       // and without its own transform, as Chrome has it.
@@ -2662,8 +2688,7 @@ private:
         pushClipPath(r.transformed(ctx.transform), FillRule::NonZero);
 
         Context content = ctx;
-        content.style = Style{}; // a mask's content inherits from the mask, not the element
-        inheritBase(mask, content.style);
+        content.style = inheritedBy(mask); // a mask's content inherits from the mask, not the element
         const Local maskLocal = applyElement(mask, content);
         content.transform = ctx.transform;
         if (attribute(mask, "maskContentUnits") == "objectBoundingBox") {
@@ -3425,6 +3450,9 @@ private:
     mutable std::vector<std::vector<Declaration>> own_; // an element's own declarations
     mutable std::vector<char> cascadeDone_;
     mutable std::unordered_map<int, Base> bases_; // baseOf(), per node asked for
+    mutable std::unordered_map<int, Context> inside_; // what children of a node inherit: inheritedBy()
+    int root_ = -1;                                   // the <svg> that is drawn, and its viewport
+    Rect rootViewport_{0.0f, 0.0f, 100.0f, 100.0f};
     mutable size_t styleWork_ = 0;
     mutable size_t readBytes_ = 0;
     mutable size_t measuredBytes_ = 0;

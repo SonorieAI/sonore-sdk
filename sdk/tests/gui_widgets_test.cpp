@@ -2992,6 +2992,54 @@ void testTextFields() {
     check(line.getText() == "ab", "and none where a space is not allowed");
   }
 
+  // A field that was never given a font: nothing is laid out to ask where the
+  // caret goes, and it is typed in all the same.
+  const auto withoutFont = [](auto& field, const char* what) {
+    const std::string text = "one two\nsix";
+    const int size = (int) text.size();
+    const auto pressed = [&](int from, int code, bool word = false) {
+      field.setText(text);
+      field.setInputSelection((size_t) from, (size_t) from);
+      KeyPress k;
+      k.keyCode = code;
+      k.ctrlDown = word;
+      field.keyPressed(k);
+    };
+    bool moves = true, deletes = true;
+    for (int i = 0; i <= size; ++i) {
+      const int on = (std::min)(i + 1, size), back = (std::max)(i - 1, 0);
+      pressed(i, KeyPress::Right);
+      moves = moves && field.caretPosition() == on;
+      pressed(i, KeyPress::Left);
+      moves = moves && field.caretPosition() == back;
+    }
+    check(moves, (std::string(what) + ": with no font the arrows go a character at a time").c_str());
+    if (!moves) return; // Delete would take a range that ends before it begins
+    for (int i = 0; i <= size; ++i) {
+      pressed(i, KeyPress::Delete);
+      std::string want = text;
+      if (i < size) want.erase((size_t) i, 1);
+      deletes = deletes && field.getText() == want;
+      pressed(i, KeyPress::Backspace);
+      want = text;
+      if (i > 0) want.erase((size_t) i - 1, 1);
+      deletes = deletes && field.getText() == want;
+    }
+#if !defined(__APPLE__) // where a word is Option's
+    pressed(6, KeyPress::Backspace, true);
+    deletes = deletes && field.getText() == "one o\nsix";
+#endif
+    check(deletes, (std::string(what) + ": and Delete and Backspace take one, or a word").c_str());
+  };
+  {
+    TextEditor single;
+    single.setBounds({0.0f, 0.0f, 200.0f, 24.0f});
+    withoutFont(single, "TextEditor");
+    TextArea several;
+    several.setBounds({0.0f, 0.0f, 200.0f, 100.0f});
+    withoutFont(several, "TextArea");
+  }
+
   std::printf("TextArea: selecting by words and paragraphs\n");
   TextArea notes;
   notes.setFont(g_font);
@@ -3035,6 +3083,41 @@ void testTextFields() {
   notes.setMaxLength(12);
   notes.replaceInputRange(0, 0, std::vector<uint32_t>(50, 'x'));
   check(notes.getText() == "xxxxab c\nd\ne", "and no more than the limit has room for");
+}
+
+/** Return, in a ValueBox whose owner takes the keyboard while it is told. */
+void testValueBoxReturn() {
+  std::printf("a value box whose handler moves the keyboard\n");
+  for (const bool accept : {false, true}) {
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0.0f, 0.0f, 300.0f, 100.0f});
+    ValueBox box;
+    Button next("Next");
+    root.addChild(&box);
+    root.addChild(&next);
+    box.setBounds({0.0f, 0.0f, 100.0f, 24.0f});
+    next.setBounds({0.0f, 40.0f, 100.0f, 24.0f});
+    MouseRouter router(root);
+    int asked = 0;
+    bool moves = true;
+    box.onTextEntered = [&](const std::string&) {
+      ++asked;
+      if (moves) router.setFocus(&next);
+      return accept;
+    };
+    const auto enter = [&] {
+      box.beginEditing();
+      type(router, 'x');
+      press(router, KeyPress::Return);
+    };
+    enter();
+    check(asked == 1 && !box.isEditing() && router.focused() == &next,
+          accept ? "taken, it is told once, and the field closes" : "refused, it is asked once, and the field closes");
+    moves = false;
+    enter();
+    check(asked == 2 && box.isEditing() == !accept, "and the next edit is one of its own");
+  }
 }
 
 /** The Mac's habits, whichever machine this is. */
@@ -3156,6 +3239,7 @@ int main() {
   testHiddenFocus();
   testLongChoice();
   testTextFields();
+  testValueBoxReturn();
   testFieldKeys();
   testPressFirst();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);

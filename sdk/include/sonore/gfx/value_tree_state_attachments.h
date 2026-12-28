@@ -61,6 +61,16 @@ inline EditorHost editorHostFor(AudioProcessorValueTreeState& state) {
   host.endGesture = [s](int index) { s->endGesture(index); };
   host.showContextMenu = [s](int index, int x, int y) { s->showHostMenu(index, x, y); };
   host.indication = [s](int index) { return s->indicationOf(index); };
+  host.readsBack = true;
+  host.nextValue = [s](int index, float plain, bool up) {
+    const RangedAudioParameter* p = s->parameterAt(index);
+    const float interval = p ? p->getNormalisableRange().interval : 0.0f;
+    if (!(interval > 0.0f)) return plain;
+    const float at = p->legalise(plain);
+    // Twice: past the end of a range the interval does not divide, the first
+    // gives that end, which may be nearer the position before it.
+    return p->legalise(p->legalise(up ? at + interval : at - interval));
+  };
   return host;
 }
 

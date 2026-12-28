@@ -196,6 +196,12 @@ private:
    *  the owner says. */
   void commit(const std::string& typed, bool focusGone) {
     if (!editing_) return;
+    if (committing_) {
+      // The owner, being told below, took the keyboard: what was typed is
+      // already with it, and asking again would set it twice.
+      focusWent_ = focusWent_ || focusGone;
+      return;
+    }
     if (!typedIn_) {
       cancel();
       return;
@@ -206,8 +212,13 @@ private:
     bool accepted = false;
     if (onTextEntered) {
       detail::DeletionWatch alive(this);
+      committing_ = true;
+      focusWent_ = false;
       accepted = onTextEntered(typed);
       if (alive.deleted) return;
+      committing_ = false;
+      if (!editing_) return; // cancelled meanwhile
+      focusGone = focusGone || focusWent_;
     }
     if (!accepted && !focusGone) {
       // Stay, and select what was typed so the next keystroke replaces it.
@@ -232,6 +243,8 @@ private:
   bool editable_ = true;
   bool editing_ = false;
   bool typedIn_ = false; // since the field came up
+  bool committing_ = false; // the owner is being told
+  bool focusWent_ = false;  // and took the keyboard
 };
 
 } // namespace gfx
