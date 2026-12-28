@@ -83,16 +83,17 @@ public:
     return isUtf8Text(entries_[index].value.data(), entries_[index].value.size());
   }
 
-  /** Text means well-formed UTF-8 with no control bytes but tab. Control
-   *  bytes alone was the old test, and a blob is rarely without a byte of
-   *  0x80 or more that starts no valid character: "m\xE7\xFB=" passed as text,
-   *  and the page's state arrived as invalid UTF-8. Overlong forms,
-   *  surrogates and anything past U+10FFFF are not text either. */
+  /** Text means well-formed UTF-8 with no control bytes but tab and
+   *  line breaks. Control bytes alone was the old test, and a blob is rarely
+   *  without a byte of 0x80 or more that starts no valid character:
+   *  "m\xE7\xFB=" passed as text, and the page's state arrived as invalid
+   *  UTF-8. Overlong forms, surrogates and anything past U+10FFFF are not text
+   *  either. */
   static bool isUtf8Text(const uint8_t* p, size_t n) {
     for (size_t i = 0; i < n;) {
       const uint8_t c = p[i];
       if (c < 0x80) {
-        if (c < 0x20 && c != '\t') return false;
+        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') return false;
         ++i;
         continue;
       }
