@@ -2985,20 +2985,15 @@ inline bool captureWindow(HWND hwnd, const char* path) {
   bi.biBitCount = 32;
   bi.biCompression = BI_RGB;
   std::vector<unsigned char> pixels((size_t) w * h * 4);
-  GetDIBits(mem, bmp, 0, (UINT) h, pixels.data(), (BITMAPINFO*) &bi, DIB_RGB_COLORS);
+  const bool grabbed = GetDIBits(mem, bmp, 0, (UINT) h, pixels.data(), (BITMAPINFO*) &bi, DIB_RGB_COLORS) != 0;
   BITMAPFILEHEADER fh{};
   fh.bfType = 0x4D42;
   fh.bfOffBits = sizeof(fh) + sizeof(bi);
   fh.bfSize = fh.bfOffBits + (DWORD) pixels.size();
-  std::FILE* f = ::sonore::pathio::open(path, "wb");
-  bool ok = false;
-  if (f) {
-    std::fwrite(&fh, sizeof(fh), 1, f);
-    std::fwrite(&bi, sizeof(bi), 1, f);
-    std::fwrite(pixels.data(), 1, pixels.size(), f);
-    std::fclose(f);
-    ok = true;
-  }
+  unsigned char head[sizeof(fh) + sizeof(bi)];
+  std::memcpy(head, &fh, sizeof(fh));
+  std::memcpy(head + sizeof(fh), &bi, sizeof(bi));
+  const bool ok = grabbed && ::sonore::pathio::writeWhole(path, head, sizeof(head), pixels.data(), pixels.size());
   SelectObject(mem, old);
   DeleteObject(bmp);
   DeleteDC(mem);
@@ -3823,13 +3818,10 @@ int main(int argc, char** argv) {
     // comes out is what actually runs -- not a reconstruction of it.
     std::string page = "<script>" + sonore::bridgeScript(kDesc) + "</script>";
     page += sonore::clapwrap::uiHtml();
-    FILE* f = ::sonore::pathio::open(opt.dumpUi, "wb");
-    if (!f) {
+    if (!::sonore::pathio::writeWhole(opt.dumpUi, page.data(), page.size())) {
       std::fprintf(stderr, "[sonore] could not write %s\n", opt.dumpUi);
       return 1;
     }
-    std::fwrite(page.data(), 1, page.size(), f);
-    std::fclose(f);
     std::printf("[sonore] wrote %s (%zu bytes)\n", opt.dumpUi, page.size());
     return 0;
   }

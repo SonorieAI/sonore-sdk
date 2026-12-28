@@ -372,6 +372,25 @@ int main() {
       check(refused && !std::filesystem::exists(sessionPath()),
             "a damaged one opens on the defaults, and a render leaves none behind");
     }
+#if defined(_WIN32)
+    // --shot, of a window nobody sees: a picture whose every byte was refused
+    // was reported as written.
+    {
+      const std::string shot = std::string(scratch) + "\\shot.bmp";
+      std::filesystem::create_directories(scratch);
+      const HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 120, 80, nullptr, nullptr,
+                                          GetModuleHandleW(nullptr), nullptr);
+      const bool wrote = window && captureWindow(window, shot.c_str());
+      const auto size = wrote ? std::filesystem::file_size(shot) : 0;
+      const HANDLE file = CreateFileA(shot.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      nullptr, OPEN_EXISTING, 0, nullptr);
+      const bool locked = LockFile(file, 0, 0, 1 << 30, 0) != 0;
+      const bool refused = window && !captureWindow(window, shot.c_str());
+      CloseHandle(file);
+      DestroyWindow(window);
+      check(size == 54u + 120u * 80u * 4u && locked && refused, "a screenshot that could not be written says so");
+    }
+#endif
     std::error_code ec;
     std::filesystem::remove_all(scratch, ec);
   }
