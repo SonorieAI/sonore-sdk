@@ -2471,7 +2471,7 @@ public:
   bool isPlaying() const { return backend_ && backend_->isPlaying(); }
 
   /** Seconds, clamped to the file. The frame there arrives on a following
-   *  update(), paused or not. */
+   *  update(), paused or not; one of an earlier seek may come before it. */
   void setPlayPosition(double seconds) {
     if (backend_) backend_->setPosition(std::isfinite(seconds) ? seconds : 0.0);
   }

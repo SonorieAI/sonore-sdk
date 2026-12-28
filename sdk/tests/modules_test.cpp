@@ -773,14 +773,37 @@ void testVideoComponent(const std::string& file) {
 #endif
 
   // Paused seeks deliver the frame there.
-  v.setPlayPosition(0.5);
-  bool arrived = false;
-  for (int i = 0; i < 500 && !arrived; ++i) {
-    arrived = v.update();
-    if (!arrived) idle(2);
-  }
-  check(arrived && middleHue(v.currentFrame()) == Hue::Green && std::fabs(v.playPosition() - 0.5) < 1e-9,
+  // The frame of an earlier seek may still come first; the one there is what
+  // stays.
+  const auto settlesAt = [&](double seconds, Hue want) {
+    v.setPlayPosition(seconds);
+    const auto from = std::chrono::steady_clock::now();
+    const auto since = [&] {
+      return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
+    };
+    int frames = 0;
+    // Long enough for a simulator on a busy machine; it ends at the frame.
+    while (since() < 8.0) {
+      if (v.update()) ++frames;
+      if (frames > 0 && middleHue(v.currentFrame()) == want) break;
+      idle(2);
+    }
+    const double took = since();
+    for (int i = 0; i < 50; ++i) {
+      v.update();
+      idle(2);
+    }
+    const Hue h = middleHue(v.currentFrame());
+    std::printf("       %s at %.6f s after %.3f s, %d frame(s)\n", hueName(h), v.playPosition(), took, frames);
+    return frames > 0 && h == want && std::fabs(v.playPosition() - seconds) < 1e-9;
+  };
+  check(settlesAt(0.5, Hue::Green),
         "a paused seek to 0.5 s shows frame 15 (green), and the position is exactly 0.5");
+  // Scrubbing: a seek whose frame nothing took, then another.
+  check(settlesAt(0.9, Hue::Blue), "...one to 0.9 s frame 27 (blue)");
+  v.setPlayPosition(0.1);
+  idle(100);
+  check(settlesAt(0.5, Hue::Green), "...and after two in a row, the second one's frame stays");
 
   v.play();
 #if defined(__APPLE__)

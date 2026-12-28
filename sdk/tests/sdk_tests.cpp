@@ -30709,7 +30709,7 @@ static void testSystemStats() {
     check(description.size() > 10 && description.size() < 300, msg);
 
     const std::string name = osName();
-    check(name == "Windows" || name == "Linux" || name == "macOS",
+    check(name == "Windows" || name == "Linux" || name == "macOS" || name == "iOS",
           "the OS is one this SDK actually targets");
     check(description.find(name) == 0, "and the description begins with it");
 
