@@ -829,7 +829,7 @@ enum NoteExpression : uint8_t {
   kExprVibrato = 3,    ///< vibrato, 0..1
   kExprExpression = 4, ///< expression, 0..1, as CLAP defines it
   kExprBrightness = 5, ///< timbre, 0..1; what MPE's CC 74 becomes
-  kExprPressure = 6,   ///< pressure, 0..1; what MPE's channel pressure becomes
+  kExprPressure = 6,   ///< pressure, 0..1; what channel and poly aftertouch become
 };
 
 /** One block's expression events, sample-ordered like MidiBuffer.
@@ -1480,7 +1480,8 @@ struct MpeZone {
  *
  *  MPE spells per-note control as ordinary MIDI on a member channel: pitch
  *  bend is that note's tuning, channel pressure is its pressure, CC74 its
- *  brightness. The decoder tracks which notes sound on which channel, because
+ *  brightness. An ordinary keyboard's poly aftertouch is one key's pressure
+ *  too, and is decoded with them. The decoder tracks which notes sound on which channel, because
  *  the bend arrives with no note number attached -- that mapping IS the
  *  protocol. A channel message reaches EVERY note sounding on its channel:
  *  one under MPE, a whole chord from a plain keyboard. A note whose key is up
@@ -1571,6 +1572,7 @@ public:
   void forgetNotes() {
     for (auto& channel : keys_)
       for (uint8_t& key : channel) key = 0;
+    for (uint32_t& keys : hostPressed_) keys = 0;
     sustainDown_ = false;
     sostenutoDown_ = false;
   }
@@ -1604,7 +1606,10 @@ public:
    * channel, or on a zone's master channel every note in the zone, by its
    * key or by a pedal (see the class) -- at the message's frame, with key
    * and a 0-based channel filled and noteId -1.
-   * A note-on also sends whatever its channel was given before it. RPN 0
+   * A note-on also sends whatever its channel was given before it. Poly
+   * aftertouch, which names its key, is kExprPressure for that note alone,
+   * except on a zone's member channel, where MPE has no use for it, and for a
+   * key hostPressed() has named. RPN 0
    * and the MPE Configuration Message update the bend ranges and the zones
    * as they arrive. No allocation; the wrappers call it on the audio thread
    * for a DSP whose descriptor says supportsMpe.
@@ -1629,10 +1634,10 @@ public:
               // Which range this sets depends on WHERE it arrived: on a master
               // channel that zone's global bend, on a member channel that
               // zone's per-note one, whichever member says it, and on a
-              // channel in no zone that channel's own,
-              // for its wheel alone. A member's 48 announced while a zone is
-              // up does not follow its channel out of the zone when the zone
-              // is turned off, and one plain channel's range is not another's.
+              // channel in no zone that channel's own, for its wheel alone. A
+              // member's 48 announced while a zone is up does not follow its
+              // channel out of the zone when the zone is turned off, and one
+              // plain channel's range is not another's.
               const int ch = rpn.channel - 1;
               if (lower_.isMaster(ch) || upper_.isMaster(ch)) {
                 masterRange_[lower_.isMaster(ch) ? kLower : kUpper] = semis;
@@ -1704,8 +1709,24 @@ public:
         sostenuto(false);
         continue;
       }
+      if (m.isPolyPressure()) {
+        keyPressure(m, ch, ev.samplePosition, out);
+        continue;
+      }
       expressionFrom(m, ch, ev.samplePosition, out);
     }
+    for (uint32_t& keys : hostPressed_) keys = 0;
+  }
+
+  /** The host has said how hard this key (on 0-based `channel`) is pressed
+   *  as an expression of its own, and it is in the buffer process() will be
+   *  given. That process(), the next one, leaves the key's poly aftertouch in
+   *  the MIDI alone: it is the same pressure in 128 steps, and it does not
+   *  know which note of the key the host meant. For a wrapper that hands the
+   *  DSP both forms. */
+  void hostPressed(int channel, int key) {
+    if (channel < 0 || channel > 15 || key < 0 || key > 127) return;
+    hostPressed_[channel * 4 + key / 32] |= (uint32_t) 1 << (key & 31);
   }
 
 private:
@@ -1733,6 +1754,21 @@ private:
         key &= (uint8_t) ~kKeyPinned;
         if (key == kKeyPedalled && !sustainDown_) key = 0;
       }
+  }
+
+  /** Poly aftertouch: the pressure of one key, while its note sounds. */
+  void keyPressure(const MidiMessage& m, int ch, int samplePosition, NoteExpressionBuffer& out) const {
+    const int key = m.getNoteNumber();
+    if (lower_.hasMember(ch) || upper_.hasMember(ch)) return;
+    if (!(keys_[ch][key] & (kKeyDown | kKeyPedalled))) return;
+    if ((hostPressed_[ch * 4 + key / 32] >> (key & 31)) & 1u) return;
+    NoteExpressionBuffer::Entry e;
+    e.key = (int16_t) key;
+    e.channel = (int16_t) ch;
+    e.samplePosition = samplePosition;
+    e.expression = kExprPressure;
+    e.value = (float) m.getPolyPressureValue() / 127.0f;
+    out.addEvent(e);
   }
 
   /** The expression message `m` on 0-based channel `ch` carries, to every
@@ -1813,6 +1849,9 @@ private:
   /** Each pedalled key's channel bend as its key came up, which is where a
    *  finger left the note. */
   uint16_t bendAtOff_[16][128] = {};
+  /** The keys hostPressed() named since the last process(): a bit each, 128
+   *  to a channel. */
+  uint32_t hostPressed_[16 * 4] = {};
   bool sustainDown_ = false;
   bool sostenutoDown_ = false;
   /** Each channel's last pitch bend, as the 14-bit value it arrived as, so

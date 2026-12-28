@@ -1905,6 +1905,7 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
         const double v = e->value > 0.0 ? (e->value < 1.0 ? e->value : 1.0) : 0.0; // NaN is 0
         inst->midi.addEvent(MidiMessage::polyPressure(entry.channel, entry.key, (int) (v * 127.0 + 0.5)),
                             time);
+        if (kDesc.supportsMpe) inst->mpe.hostPressed(entry.channel, entry.key); // the exact one is below
       }
       if (!kDesc.supportsMpe) break;
       entry.expression = (uint8_t) e->expression_id;

@@ -2258,8 +2258,8 @@ struct VoiceHasParamModWide<V, std::void_t<decltype(std::declval<V&>().setParamM
  *                                            calls, and where a glide starts.
  *   void setPitchBend(float semitones)       the channel's pitch wheel.
  *   void setTuning(float semitones)          this note's own bend (MPE).
- *   void setPressure(float 0..1)             this note's pressure, or the
- *                                            channel's aftertouch.
+ *   void setPressure(float 0..1)             this note's pressure: its own, or
+ *                                            its channel's aftertouch.
  *   void setBrightness(float 0..1)           this note's timbre (MPE CC 74).
  *   void setModWheel(float 0..1)             CC 1.
  *   void kill()                              silent now: All Sound Off, a
@@ -2795,12 +2795,45 @@ public:
         if (pressure_[c] < 0.0f && pressure > 0.0f) pressure_[c] = 0.0f;
         if ((channel == kAnyChannel || channel == c) && pressure_[c] >= 0.0f) pressure_[c] = pressure;
       }
+      // It replaces what poly aftertouch gave the keys held on the channel.
+      for (int h = 0; h < stackSize_; ++h)
+        if (stack_[h].hasExpr[kHeldPressure] && (channel == kAnyChannel || stack_[h].channel == channel))
+          stack_[h].expr[kHeldPressure] = pressure;
       for (int i = 0; i < MaxVoices; ++i)
         if (voices_[i].isActive() && (channel == kAnyChannel || channels_[i] == channel))
           voices_[i].setPressure(pressure);
     } else {
       (void) pressure;
       (void) channel;
+    }
+  }
+
+  /** Poly aftertouch, 0 .. 1: how hard one key is pressed, to the note most
+   *  recently started on it and that channel, through the voice's
+   *  setPressure(). Kept with a held key in Mono and Legato, as
+   *  noteExpression() has it. Returns false, with nothing done, for a voice
+   *  without setPressure(). */
+  bool keyPressure(int note, float pressure, int channel) {
+    if constexpr (detail::VoiceHasPressure<VoiceType>::value) {
+      // As channelPressure(): the first press says there is aftertouch, so
+      // a note started later on this one's voice is not left with it.
+      if (pressure > 0.0f) {
+        keysPressed_ = true;
+        for (float& p : pressure_)
+          if (p < 0.0f) p = 0.0f;
+      }
+      NoteExpressionBuffer::Entry e;
+      e.key = (int16_t) note;
+      e.channel = (int16_t) channel;
+      e.expression = kExprPressure;
+      e.value = pressure;
+      noteExpression(e);
+      return true;
+    } else {
+      (void) note;
+      (void) pressure;
+      (void) channel;
+      return false;
     }
   }
 
@@ -3045,13 +3078,16 @@ private:
    *  legatoTo() (`slid`), which leaves those of the finger the line came
    *  from, a bend or a pressure this one never sent goes to nothing under MPE.
    *  Not a brightness, which has no neutral value; and not without MPE, where
-   *  the DSP may be driving them. */
+   *  the DSP may be driving them -- but for a pressure once poly aftertouch
+   *  has come: the last key's own, which gives way to this one's channel's. */
   void replayHeldExpression(int slot, const Held& h, bool slid) {
     for (int k = 0; k < kHeldExprs; ++k) {
-      if (!h.hasExpr[k] && !(slid && mpe_ && kHeldExpr[k] != kExprBrightness)) continue;
+      const bool keysPress = !mpe_ && keysPressed_ && k == kHeldPressure;
+      if (!h.hasExpr[k] && !(slid && ((mpe_ && kHeldExpr[k] != kExprBrightness) || keysPress))) continue;
       NoteExpressionBuffer::Entry e;
       e.expression = kHeldExpr[k];
       e.value = h.hasExpr[k] ? h.expr[k] : 0.0f;
+      if (!h.hasExpr[k] && keysPress && h.channel >= 0 && h.channel < 16) e.value = pressure_[h.channel];
       applyExpressionTo(voices_[slot], e);
     }
   }
@@ -3210,6 +3246,7 @@ private:
   /** The expression a held key keeps: what applyExpressionTo() hands on. */
   static constexpr int kHeldExprs = 3;
   static constexpr uint8_t kHeldExpr[kHeldExprs] = {kExprTuning, kExprPressure, kExprBrightness};
+  static constexpr int kHeldPressure = 1; ///< kExprPressure's place in it
 
   /** One key held in Mono or Legato, as it was struck, and the latest offsets
    *  and expression it was given. */
@@ -3440,6 +3477,8 @@ private:
   float modWheel_ = 0.0f;
   /** Each channel's aftertouch; -1 until one arrives on any of them. */
   float pressure_[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  /** Poly aftertouch has come: a voice's pressure can be its key's own. */
+  bool keysPressed_ = false;
 
   // The steal fades: each slot's last notes, faded, playing out. Room for
   // them only where the manager can render a voice: one it cannot (the
@@ -3505,8 +3544,9 @@ inline bool applyPedals(VoiceManagerType& voices, const MidiMessage& m) {
 /**
  * Everything a voice manager takes from MIDI, in one call: notes (with their
  * channel), the pedals and the panic messages, the pitch wheel at the
- * manager's bend range, channel pressure and the mod wheel. Returns true if
- * the message was one of them.
+ * manager's bend range, channel and poly aftertouch and the mod wheel.
+ * Returns true if the message was one of them; poly aftertouch is not where
+ * the voice has no setPressure(), and is left for the DSP.
  *
  * Written once here because each synth used to write it again, and each one
  * got a different part of it wrong: a note-on at velocity 0 that is really a
@@ -3553,6 +3593,8 @@ inline bool applyMidi(VoiceManagerType& voices, const MidiMessage& m, int32_t no
     voices.channelPressure((float) m.getChannelPressureValue() / 127.0f, channel);
     return true;
   }
+  if (m.isPolyPressure())
+    return voices.keyPressure(m.getNoteNumber(), (float) m.getPolyPressureValue() / 127.0f, channel);
   return false;
 }
 

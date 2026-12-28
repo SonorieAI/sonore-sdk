@@ -2032,6 +2032,16 @@ static void testVoiceManagerForSynths() {
     checkNear(voices.voice(0).wheel, 1.0, 1e-6, "the mod wheel reaches the voices");
     sonore::applyMidi(voices, sonore::MidiMessage::channelPressure(0, 127));
     checkNear(voices.voice(voices.voiceForNote(64)).pressure, 1.0, 1e-6, "channel pressure reaches the voices on the channel");
+    check(sonore::applyMidi(voices, sonore::MidiMessage::polyPressure(0, 60, 0)) &&
+              voices.voice(voices.voiceForNote(60)).pressure == 0.0f &&
+              voices.voice(voices.voiceForNote(64)).pressure == 1.0f,
+          "poly aftertouch reaches the voice on its key, and no other");
+    {
+      sonore::VoiceManager<SineVoice, 2> deaf; // no setPressure()
+      deaf.noteOn(60, 1.0f);
+      check(!sonore::applyMidi(deaf, sonore::MidiMessage::polyPressure(0, 60, 100)),
+            "\u2026and is left for the DSP where the voice takes no pressure");
+    }
     sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 16383));
     check(sonore::applyMidi(voices, sonore::MidiMessage::controlChange(0, 121, 0)), "applyMidi takes CC 121");
     const auto& reset = voices.voice(voices.voiceForNote(64));
@@ -2039,6 +2049,8 @@ static void testVoiceManagerForSynths() {
           "\u2026and centres the wheel, lets the mod wheel and pressure go");
 
     voices.setMpe(true);
+    check(!sonore::applyMidi(voices, sonore::MidiMessage::polyPressure(0, 64, 100)),
+          "under MPE poly aftertouch is left to the expression as well");
     check(!sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 0)),
           "under MPE the wheel is left to the per-note expression the wrapper made of it");
     checkNear(voices.voice(voices.voiceForNote(64)).bend, 0.0, 1e-6, "…so nothing is bent twice");
@@ -2855,6 +2867,74 @@ static void testVoiceExpression() {
     const Voice back = rig.on(60);
     check(other.bend == 0.0f && other.pressure == 0.0f && std::fabs(back.bend - 2.0f) < 1e-3f && back.pressure == 1.0f,
           "legato without MPE: a slide to a key on another channel plays at that channel's wheel and pressure");
+  }
+
+  // ── Poly aftertouch ───────────────────────────────────────────────
+  //
+  // It is a message of its own, 0xA0, and nothing read it: the keyboards that
+  // send it were deaf in every format but VST3, whose host says it otherwise.
+  for (const bool mpe : {true, false}) {
+    Rig rig(mpe);
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::noteOn(0, 64, 100), MidiMessage::noteOn(1, 60, 100)});
+    // Two in a row at one frame: the later one counts.
+    rig.play({MidiMessage::polyPressure(0, 60, 127), MidiMessage::polyPressure(0, 60, 64),
+              MidiMessage::polyPressure(0, 60, 127)});
+    const int other = rig.voices.voiceForNote(60, 1), pressed = rig.voices.voiceForNote(60, 0);
+    check(rig.voices.voice(pressed).pressure == 1.0f && rig.on(64).pressure == 0.0f &&
+              rig.voices.voice(other).pressure == 0.0f,
+          mpe ? "poly aftertouch is the pressure of its own key, decoded"
+              : "\u2026and without MPE, through applyMidi()");
+    rig.play({MidiMessage::controlChange(0, 64, 127)});
+    rig.play({MidiMessage::noteOff(0, 60), MidiMessage::polyPressure(0, 60, 0)});
+    check(rig.voices.voice(pressed).pressure == 0.0f, "\u2026also while a pedal holds the note");
+    rig.play({MidiMessage::controlChange(0, 121, 0), MidiMessage::polyPressure(0, 72, 127)});
+    bool stray = false;
+    for (const auto& e : rig.expression) stray = stray || e.key == 72;
+    check(!stray, "\u2026and there is none for a key that is not down");
+  }
+  for (const VM::Mode mode : {VM::Mode::Mono, VM::Mode::Legato})
+    for (const bool mpe : {true, false}) {
+      Rig rig(mpe, mode);
+      rig.play({MidiMessage::noteOn(0, 60, 100)});
+      rig.play({MidiMessage::polyPressure(0, 60, 127)});
+      rig.play({MidiMessage::noteOn(0, 64, 100)});
+      const float second = rig.on(64).pressure;
+      rig.play({MidiMessage::noteOff(0, 64)});
+      const float back = rig.on(60).pressure;
+      rig.play({MidiMessage::channelPressure(0, 0)});
+      rig.play({MidiMessage::noteOn(0, 64, 100)});
+      rig.play({MidiMessage::noteOff(0, 64)});
+      std::snprintf(line, sizeof(line),
+                    "%s, %s: a key's pressure is not the next one's, comes back with it (%.2f, %.2f), and gives way "
+                    "to the channel's (%.2f)",
+                    mode == VM::Mode::Mono ? "mono" : "legato", mpe ? "MPE" : "no MPE", second, back,
+                    rig.on(60).pressure);
+      check(second == 0.0f && back == 1.0f && rig.on(60).pressure == 0.0f, line);
+    }
+  {
+    Rig rig(true);
+    rig.lowerZone();
+    rig.play({MidiMessage::noteOn(1, 60, 100), MidiMessage::noteOn(0, 48, 100)});
+    rig.play({MidiMessage::polyPressure(1, 60, 127), MidiMessage::polyPressure(0, 48, 127)});
+    check(rig.on(60).pressure == 0.0f && rig.on(48).pressure == 1.0f,
+          "a zone's member channel has no poly aftertouch, its master's own notes do");
+    // A wrapper that hands over the host's exact pressure says so.
+    sonore::NoteExpressionBuffer::Entry exact;
+    exact.key = 48;
+    exact.channel = 0;
+    exact.noteId = 7;
+    exact.expression = sonore::kExprPressure;
+    exact.value = 0.501f;
+    rig.midi.clear();
+    rig.expression.clear();
+    rig.midi.addEvent(MidiMessage::polyPressure(0, 48, 64), 0);
+    rig.expression.addEvent(exact);
+    rig.decoder.hostPressed(0, 48);
+    rig.decoder.process(rig.midi, rig.expression);
+    check(rig.expression.getNumEvents() == 1 && rig.expression.begin()->value == 0.501f,
+          "a pressure the host gave as an expression is not decoded from its MIDI copy as well");
+    rig.play({MidiMessage::polyPressure(0, 48, 0)});
+    check(rig.expression.getNumEvents() == 1, "\u2026in that block alone");
   }
 
   // ── The wheel under the pedals ────────────────────────────────────

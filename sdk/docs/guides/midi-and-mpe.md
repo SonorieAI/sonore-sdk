@@ -104,7 +104,7 @@ The MIDI goes through `sonore::applyMidi()`, which also works on its own:
 - notes, with their channel;
 - the pedals, and All Notes Off and All Sound Off;
 - the pitch wheel, at `setPitchBendRange()` (2 semitones by default);
-- channel pressure, and the mod wheel.
+- channel pressure, poly aftertouch and the mod wheel.
 
 Call `reset()` from the DSP's `prepare()`, and from its `reset()` if it has one:
 every voice is silenced, every key and both pedals are up. `allNotesOff()` is not
@@ -243,7 +243,8 @@ An MPE controller bends, presses and brightens each finger on its own. Setting
 - it declares MPE to CLAP, VST3 and Audio Unit hosts, and tells a VST3 host which
   expression each movement of a finger drives;
 - it decodes MPE's channel-per-note MIDI into expression events, in every
-  format;
+  format, and an ordinary keyboard's poly aftertouch into a pressure for its
+  key;
 - it fills `ctx.expression`.
 
 It needs the `ProcessContext` form: the simpler signatures have nowhere to put
