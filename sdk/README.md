@@ -228,7 +228,7 @@ the real-time audit); run from an installed SDK
 (`<prefix>/share/SonoreSDK/cmake/`), it uses `find_package`. It never writes
 into a folder that has anything in it. The id it derives,
 `com.mycompany.myfilter`, is the plugin's identity in every saved session:
-pass `-DID=` now if that is not the one to keep, and `-DAU_SUBTYPE=` /
+pass `-DID="..."` now if that is not the one to keep, and `-DAU_SUBTYPE=` /
 `-DAU_MANUFACTURER=` for the Audio Unit's codes. Both templates pass
 clap-validator and pluginval at strictness 10 as generated, and the
 `new_plugin` and `install_consume` tests build one of each on every run.
@@ -567,22 +567,33 @@ add_subdirectory(sdk)
 sonore_add_plugin(MyPlugin SOURCES plugin.cpp
   CLAP MyPlugin  VST3 MyPluginVST3  AU MyPluginAU  LV2 MyPluginLV2
   AU_TYPE aufx  AU_SUBTYPE "Mypl" AU_MANUFACTURER "Manu"
-  AU_VENDOR "My Company" AU_NAME "My Plugin" AU_BUNDLE_ID com.mycompany.myplugin
-  VERSION 1.0.0)
+  AU_VENDOR "My Company" AU_NAME "My Plugin"
+  BUNDLE_ID com.mycompany.myplugin  VERSION 1.0.0)
 
 # Or one target per format:
-sonore_add_clap(MyPlugin     SOURCES plugin.cpp)  # -> MyPlugin.clap
-sonore_add_vst3(MyPluginVST3 SOURCES plugin.cpp)  # -> MyPluginVST3.vst3 (see below)
+sonore_add_clap(MyPlugin     SOURCES plugin.cpp   # -> MyPlugin.clap
+  BUNDLE_ID com.mycompany.myplugin.clap)
+sonore_add_vst3(MyPluginVST3 SOURCES plugin.cpp   # -> MyPluginVST3.vst3 (see below)
+  BUNDLE_ID com.mycompany.myplugin.vst3)
 sonore_add_au(MyPluginAU     SOURCES plugin.cpp   # -> MyPluginAU.component (macOS)
-  TYPE aufx SUBTYPE "Mypl" MANUFACTURER "Manu" VENDOR "My Company" NAME "My Plugin")
+  TYPE aufx SUBTYPE "Mypl" MANUFACTURER "Manu" VENDOR "My Company" NAME "My Plugin"
+  BUNDLE_ID com.mycompany.myplugin)
 sonore_add_standalone(MyApp  SOURCES plugin.cpp)  # -> a runnable MyApp
 sonore_add_lv2(MyPluginLV2   SOURCES plugin.cpp)  # -> MyPluginLV2.lv2/
 ```
 
 Each helper defines the macro `formats.h` reads (`SONORE_BUILD_VST3`, ...), so
 the same `plugin.cpp` becomes whichever format the target is. `VERSION` in
-`sonore_add_plugin` reaches the Audio Unit's plist only; CLAP, VST3 and LV2
-report the descriptor's `version`, so keep the two the same.
+`sonore_add_plugin` goes into the macOS bundles' plists, and is the version of an
+Audio Unit; CLAP, VST3 and LV2 report the descriptor's `version`, so keep the two
+the same.
+
+`BUNDLE_ID` is what macOS knows a bundle by: an installer updates the bundle with
+the same one. `sonore_add_plugin` gives it to the Audio Units as it is, and to
+the CLAP, the VST3 and the AAX with `.clap`, `.vst3` and `.aax` after it
+(`AU_BUNDLE_ID` gives the Audio Units another). Left out it is
+`com.sonorie.<target>`, which every plugin with that target name shares, and
+configuring on a Mac warns.
 
 **An Audio Unit's identity is the CMake call's, not the descriptor's.** `TYPE`
 is `aufx` for an effect and `aumu` for an instrument: an instrument left at

@@ -183,7 +183,7 @@ builds `MyPluginApp.apk` beside the command-line program:
 
 ```
 cmake -G Ninja -S . -B build-android \
-  -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake \
+  -DCMAKE_TOOLCHAIN_FILE="<ndk>/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28
 cmake --build build-android --target MyPluginAppInstall
 ```
@@ -192,7 +192,10 @@ cmake --build build-android --target MyPluginAppInstall
 it. Packaging uses the Android SDK's own tools and a JDK -- no Gradle -- so set
 `ANDROID_HOME` and `JAVA_HOME` if they are not found; the APK is signed with
 the debug key, and a store needs yours. Android 9 (API 28) and later; MIDI from
-Android 10. The app shows the plugin's page in a WebView, or the native
+Android 10. `BUNDLE_ID` is the app's package name, where every part has to start
+with a letter and hold only letters, digits and `_`: any other id is made into
+one (`com.8dio.my-synth` becomes `com.p8dio.my_synth`), and configuring says so.
+The app shows the plugin's page in a WebView, or the native
 editor; plays through AAudio while it is in front; takes every MIDI keyboard
 plugged in; and, for an effect, the microphone, by the same rule as on iOS.
 

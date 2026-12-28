@@ -352,6 +352,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/embed_ui.cmake")
   set_tests_properties(embed_ui PROPERTIES TIMEOUT 300)
+  # What the helpers make for Android and for a Mac, read back from here.
+  add_test(NAME helper_targets
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/helper_targets"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_targets.cmake")
+  set_tests_properties(helper_targets PROPERTIES TIMEOUT 300)
   # Two forms of process() of which only one would be called do not build.
   add_test(NAME process_forms
            COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"

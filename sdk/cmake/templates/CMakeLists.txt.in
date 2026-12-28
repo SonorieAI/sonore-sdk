@@ -65,8 +65,10 @@ sonore_add_standalone(@TARGET@App SOURCES src/plugin.cpp
 # Store -- has a subtype of its own, and ships inside @TARGET@App on iOS. The
 # AAX uses the AU's codes, and builds only with Avid's AAX SDK, which Avid
 # gives to registered developers: configure with
-# -DSONORE_AAX_SDK_ROOT=<the unpacked SDK> to get it. On a phone only what a
-# phone runs is built: the AUv3 on iOS, the app alone on Android.
+# -DSONORE_AAX_SDK_ROOT=<the unpacked SDK> to get it. BUNDLE_ID is what macOS
+# knows the Audio Units by, and the other bundles with .clap, .vst3 or .aax
+# after it. On a phone only what a phone runs is built: the AUv3 on iOS, the app
+# alone on Android.
 sonore_add_plugin(@TARGET@ SOURCES src/plugin.cpp
   CLAP @TARGET@
   VST3 @TARGET@VST3
@@ -75,7 +77,7 @@ sonore_add_plugin(@TARGET@ SOURCES src/plugin.cpp
   LV2  @TARGET@LV2
   AAX  @TARGET@AAX
   AU_TYPE @AU_TYPE@  AU_SUBTYPE "@AU_SUBTYPE@"  AU_MANUFACTURER "@AU_MANUFACTURER@"
-  AU_VENDOR "@VENDOR@"  AU_NAME "@NAME@"  AU_BUNDLE_ID @ID@
+  AU_VENDOR "@VENDOR@"  AU_NAME "@NAME@"  BUNDLE_ID @ID@
   AUV3_SUBTYPE "@AUV3_SUBTYPE@"  AUV3_CONTAINER @TARGET@App
   AAX_MANUFACTURER "@AU_MANUFACTURER@"  AAX_PRODUCT "@AU_SUBTYPE@"
   VERSION ${PROJECT_VERSION})
