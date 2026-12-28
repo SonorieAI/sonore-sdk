@@ -267,6 +267,17 @@ int fakeLame(const std::vector<std::string>& args) {
   if (args.size() < 3) return 2;
   const std::vector<uint8_t> in = readBytes(args[args.size() - 2]);
   if (in.empty()) return 4;
+  if (mode == "frames" || mode == "half") {
+    // An MP3 of silence as long as the WAV (16 bits, stereo), and a frame for
+    // the encoder's delay: 128 kbps at 44.1 kHz. Or as far as half of it.
+    const size_t whole = (in.size() - 44) / 4 / 1152 + 2;
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i < (mode == "half" ? whole / 2 : whole); ++i) {
+      out.insert(out.end(), {0xFF, 0xFB, 0x90, 0x00});
+      out.insert(out.end(), 413, (uint8_t) 0);
+    }
+    return writeBytes(args[args.size() - 1], out) ? (mode == "half" ? 1 : 0) : 5;
+  }
   return writeBytes(args[args.size() - 1], in) ? 0 : 5;
 }
 
@@ -958,6 +969,22 @@ void testLame() {
     std::snprintf(line, sizeof(line), "an encoder that hangs is stopped at the timeout (%.2f s)", took);
     check(!hung && lame.lastError().find("in time") != std::string::npos && took < 10.0, line);
     check(lameTempFiles() == tempBefore, "no temporary file left behind by failure or timeout");
+#if !defined(_WIN32)
+    // In a host that ignores SIGCHLD the system collects the encoder, and what
+    // it returned is lost: every export failed after it had been made.
+    auto* const childBefore = std::signal(SIGCHLD, SIG_IGN);
+    setEnv("SONORE_AUDIO_IO_FAKE_LAME", "frames");
+    const std::vector<float> second = stereoSine(44100);
+    const bool made = lame.encode(second.data(), 44100, 2, kRate, Lame::Options(), &mp3);
+    const size_t size = mp3.size();
+    const std::string said = lame.lastError();
+    setEnv("SONORE_AUDIO_IO_FAKE_LAME", "half");
+    const bool halfMade = lame.encode(second.data(), 44100, 2, kRate, Lame::Options(), &mp3);
+    std::signal(SIGCHLD, childBefore);
+    check(made && size == 40 * 417 && said.empty(), "in a host that ignores SIGCHLD an MP3 is made all the same");
+    check(!halfMade && mp3.empty() && lame.lastError().find("before the end") != std::string::npos,
+          "...and one the encoder did not finish is refused, though nothing says how it ended");
+#endif
   }
   {
     std::vector<uint8_t> mp3;
