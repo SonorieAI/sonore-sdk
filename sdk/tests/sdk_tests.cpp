@@ -17189,6 +17189,98 @@ static void testGfxStroke() {
     check(seam.pixelAt(10, 20).r == 255 && seam.pixelAt(30, 20).r == 255, msg);
   }
 
+  // A round join fills the outside of the bend and nothing else. It was a
+  // whole disc at every joint, and the joints of a flattened curve lie nearer
+  // to its end than half the pen: a flat-ended arc came out rounded, 13 px too
+  // long at each end of this one, and so did every dash along a curve.
+  {
+    const auto stroked = [&](LineJoin join, const Path& p, float width, std::vector<float> dashes) {
+      Bitmap bmp(200, 200);
+      Graphics g(bmp);
+      g.setColour(white);
+      StrokeStyle s;
+      s.width = width;
+      s.join = join;
+      s.dashes = std::move(dashes);
+      g.strokePath(p, s);
+      return bmp;
+    };
+    const auto litIn = [](const Bitmap& b, int x0, int y0, int x1, int y1) {
+      int n = 0;
+      for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) n += b.pixelAt(x, y).a > 127;
+      return n;
+    };
+    Path arc; // a quarter, from 12 o'clock to 3
+    arc.addArc(Rect(40.0f, 40.0f, 120.0f, 120.0f), 0.0f, 1.5707963f);
+    const Bitmap round = stroked(LineJoin::Round, arc, 40.0f, {});
+    const Bitmap bevel = stroked(LineJoin::Bevel, arc, 40.0f, {});
+    std::snprintf(msg, sizeof(msg), "a flat-ended arc with round joins stops at its ends: %d and %d pixels past them",
+                  litIn(round, 0, 0, 99, 200), litIn(round, 0, 101, 200, 200));
+    check(litIn(round, 0, 0, 99, 200) == 0 && litIn(round, 0, 101, 200, 200) == 0, msg);
+    const int whole = litIn(round, 0, 0, 200, 200);
+    std::snprintf(msg, sizeof(msg), "and is as solid as with bevels: %d pixels, %d", whole, litIn(bevel, 0, 0, 200, 200));
+    check(std::abs(whole - litIn(bevel, 0, 0, 200, 200)) <= whole / 200, msg);
+    const int dashedRound = litIn(stroked(LineJoin::Round, arc, 40.0f, {20.0f, 15.0f}), 0, 0, 200, 200);
+    const int dashedBevel = litIn(stroked(LineJoin::Bevel, arc, 40.0f, {20.0f, 15.0f}), 0, 0, 200, 200);
+    std::snprintf(msg, sizeof(msg), "its dashes are flat too: %d pixels, %d with bevels", dashedRound, dashedBevel);
+    check(std::abs(dashedRound - dashedBevel) <= dashedBevel / 100, msg);
+
+    // A corner turning by every amount, both ways, straight back included:
+    // within half the pen of the corner on the outside, painted; beyond, not.
+    int wrong = 0;
+    for (int degrees = -180; degrees <= 180; degrees += 15) {
+      const float turn = (float) degrees * 3.14159265f / 180.0f;
+      Path bent;
+      bent.moveTo(30.0f, 100.0f);
+      bent.lineTo(100.0f, 100.0f);
+      bent.lineTo(100.0f + 70.0f * std::cos(turn), 100.0f + 70.0f * std::sin(turn));
+      const Bitmap b = stroked(LineJoin::Round, bent, 40.0f, {});
+      // Out along the middle of the bend.
+      const float out = turn * 0.5f + (degrees < 0 ? 1.5707963f : -1.5707963f);
+      if (degrees == 0) continue;
+      for (const float r : {5.0f, 18.0f, 22.0f}) {
+        const int at = b.pixelAt((int) std::floor(100.0f + r * std::cos(out)), (int) std::floor(100.0f + r * std::sin(out))).a;
+        if ((r < 20.0f) != (at > 127)) ++wrong;
+      }
+    }
+    std::snprintf(msg, sizeof(msg), "a round join is round whichever way the line turns, and however far: %d wrong", wrong);
+    check(wrong == 0, msg);
+
+    // Wider than anything drawn, where the arc has straight edges.
+    Path corner;
+    corner.moveTo(80.0f, 100.0f);
+    corner.lineTo(120.0f, 100.0f);
+    corner.lineTo(120.0f, 140.0f);
+    const Bitmap wide = stroked(LineJoin::Round, corner, 4000.0f, {});
+    std::snprintf(msg, sizeof(msg), "a 4000 px pen still starts at its flat start: %d pixels before it, %d by the corner",
+                  litIn(wide, 0, 0, 79, 100), litIn(wide, 121, 0, 200, 99));
+    check(litIn(wide, 0, 0, 79, 100) == 0 && litIn(wide, 121, 0, 200, 99) == 79 * 99, msg);
+  }
+
+  // A point closed onto itself is a dot under a round or a square cap, as a
+  // line of no length is; a move alone is nothing. The closed one was dropped
+  // before the pen saw it.
+  {
+    const auto at = [&](LineCap cap, bool close) {
+      Bitmap bmp(20, 20);
+      Graphics g(bmp);
+      g.setColour(white);
+      Path p;
+      p.moveTo(10.0f, 10.0f);
+      if (close) p.close();
+      StrokeStyle s;
+      s.width = 8.0f;
+      s.cap = cap;
+      g.strokePath(p, s);
+      return std::make_pair((int) bmp.pixelAt(10, 10).a, (int) bmp.pixelAt(6, 6).a);
+    };
+    check(at(LineCap::Round, true) == std::make_pair(255, 0), "a closed point under a round cap is a round dot");
+    check(at(LineCap::Square, true) == std::make_pair(255, 255), "...under a square cap a square one");
+    check(at(LineCap::Butt, true).first == 0 && at(LineCap::Round, false).first == 0,
+          "and a butt cap, or a move with no close, draws nothing");
+  }
+
   // Curves flatten to as many segments as the tolerance needs. Measuring a
   // cubic's control points against its chord's MIDPOINT never passed for a
   // curve whose controls sit near the thirds -- every circle and every
