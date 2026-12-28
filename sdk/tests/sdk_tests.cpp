@@ -8881,6 +8881,41 @@ static void testStreamedSampler() {
     check(!streamer.isPinned(), "and past the loop the window follows playback again");
   }
 
+  // The same with the loop ending just short of the window's end, and a worker
+  // that comes by only now and then: let go near the loop's end, the voice was
+  // past the window before the worker knew it had left the loop.
+  for (uint64_t loopEnd : {(uint64_t) 98304, (uint64_t) 98100, (uint64_t) 97200}) {
+    int late = 0;
+    size_t wrong = 0;
+    for (int phase = 0; phase < 15; ++phase) {
+      SampleStreamer streamer;
+      streamer.open(kPath);
+      streamer.seek(0);
+      streamer.setLoop(40000, loopEnd);
+      float chunk[64 * 2];
+      uint64_t pos = 0;
+      bool held = true;
+      for (int k = phase; pos + 64 <= kFrames; ++k) {
+        if (k % 15 == 0) streamer.service(pos); // every 960 frames
+        const size_t n = (size_t) std::min<uint64_t>(64, held && pos < loopEnd ? loopEnd - pos : 64);
+        const size_t got = streamer.read(pos, chunk, n);
+        for (size_t i = 0; i < got * 2; ++i)
+          if (chunk[i] != source[(size_t) pos * 2 + i]) ++wrong;
+        pos += n;
+        if (held && pos == loopEnd) {
+          pos = 40000;
+          held = false; // released in the second pass
+        }
+      }
+      if (streamer.underrunFrames() != 0) ++late;
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg),
+                  "released from a loop that ends %llu frames before its window: no gap (%d of 15 had one, %zu wrong)",
+                  (unsigned long long) (98304 - loopEnd), late, wrong);
+    check(late == 0 && wrong == 0, msg);
+  }
+
   // A voice reused for a new note while its previous note is still releasing
   // must loop again. The allocator steals the same-key voice by design, and a
   // leftover releasing_ (only stop() cleared it before) made looping() return
@@ -36237,6 +36272,31 @@ static void testTube() {
       if (std::fabs(dig - ana) > 0.15) matches = false;
     }
     check(matches, "the bilinear expansion is right: digital and analogue responses agree to 0.15 dB at every pre-warped frequency");
+    // With the treble full up the three capacitors are a wire from the input
+    // to the output once the frequency is high enough, wherever the other
+    // knobs are. A term too many in the cubic held it 0.6 dB down from there
+    // to 2 kHz whenever the bass was up.
+    double shorted = 0.0;
+    for (int k = 0; k < 9; ++k) {
+      ts.setBass((float) (k % 3) * 0.5f);
+      ts.setMid((float) (k / 3) * 0.5f);
+      ts.setTreble(1.0f);
+      shorted = std::max(shorted, std::fabs(ts.analogMagnitudeDb(1e8)));
+    }
+    ts.setBass(0.5f);
+    ts.setMid(0.5f);
+    ts.setTreble(0.5f);
+    checkNear(shorted, 0.0, 0.01, "treble full up, the very top passes whole, whatever the bass and mid");
+    // A capacitor of 0 is one left out of the circuit, and the rest plays on.
+    double without = 0.0;
+    for (int k = 0; k < 3; ++k) {
+      sonore::ToneStack::Components parts;
+      (k == 0 ? parts.c1 : k == 1 ? parts.c2 : parts.c3) = 0.0f;
+      ts.setComponents(parts);
+      without = std::max(without, std::fabs(levelDb(1000.0) - ts.analogMagnitudeDb((sr / kTestPi) * std::tan(kTestPi * 1000.0 / sr))));
+    }
+    ts.setComponents({});
+    checkNear(without, 0.0, 0.15, "a tone stack with any one capacitor left out still plays as its circuit");
     // The circuit's character: a mid scoop at noon, knobs that do what they say.
     const double n100 = levelDb(100.0), n700 = levelDb(700.0), n5k = levelDb(5000.0);
     std::printf("  ---- noon: 100 Hz %.1f dB, 700 Hz %.1f dB, 5 kHz %.1f dB ----\n", n100, n700, n5k);
@@ -38586,6 +38646,17 @@ static void testEmulationRound() {
     std::vector<float> bareOut(in.size());
     for (size_t i = 0; i < in.size(); ++i) bareOut[i] = bare.process(in[i]);
     checkNear(r2ToneDb(r2Slice(bareOut, 24000, 24000), 1000.0, sr, 0.01), 0.0, 0.5, "...and the unbypassed stage is normalised to unity by its own gain");
+    // Its feedback has no capacitor, so no frequency either. The bias was read
+    // a sample late, and the late feedback was less of one the higher the note.
+    for (double hz : {5000.0, 10000.0, 20000.0}) {
+      const std::vector<float> tone = r2Sine(hz, 0.01, 24000, sr);
+      std::vector<float> through(tone.size());
+      bare.reset();
+      for (size_t i = 0; i < tone.size(); ++i) through[i] = bare.process(tone[i]);
+      char flat[120];
+      std::snprintf(flat, sizeof(flat), "...at %.0f Hz as well", hz);
+      checkNear(r2ToneDb(r2Slice(through, 12000, 12000), hz, sr, 0.01), 0.0, 0.1, flat);
+    }
 
     // The coupling network and the cathode bypass do not shape the plate
     // curve, but both setters rebuilt its 2048-point table -- some 330,000
@@ -39450,6 +39521,29 @@ static void testLibraryRoundA() {
     float last = lfo.next();
     for (int i = 1; i < 48000; ++i) { const float s = lfo.next(); if (s != last) { ++changes; last = s; } }
     checkNear(changes, 2.0, 1.0, "sample-and-hold draws one value per cycle");
+    {
+      // Notes of half a cycle, the LFO started again with each.
+      sonore::Lfo fresh, reset;
+      for (sonore::Lfo* l : {&fresh, &reset}) l->setShape(sonore::Lfo::Shape::SampleHold);
+      reset.reset();
+      const float first = fresh.next();
+      check(first != 0.0f && first == reset.next(), "...and its first is there before any reset()");
+      float before = first;
+      int same = 0;
+      for (int note = 0; note < 8; ++note) {
+        fresh.retrigger();
+        const float held = fresh.next();
+        bool steady = true;
+        for (int i = 1; i < 24000; ++i) steady = steady && fresh.next() == held;
+        if (held == before || !steady) ++same;
+        before = held;
+      }
+      check(same == 0, "...and every retrigger() draws another, held for its cycle");
+      fresh.setSeed(77);
+      reset.setSeed(77);
+      const float seeded = fresh.next();
+      check(seeded != before && seeded == reset.next(), "...and a new seed is heard at once");
+    }
     lfo.setShape(sonore::Lfo::Shape::SmoothRandom);
     lfo.reset();
     double stepMax = 0.0;
@@ -42763,6 +42857,59 @@ static void testTurnedWhilePlaying() {
     std::snprintf(msg, sizeof(msg), "nor does a first-order filter, which has half as much to remember (%.2f)", loud);
     check(loud < 0.5f, msg);
 
+    // The tone networks, all their knobs at once and often to a stop. What
+    // the filter held for the old setting was a spike at the new one, and at a
+    // stop it never died away: there was a pole all but on the circle.
+    for (int which = 0; which < 2; ++which) {
+      sonore::Baxandall bax;
+      sonore::ToneStack stack;
+      bax.setSampleRate(48000.0f);
+      stack.setSampleRate(48000.0f);
+      const auto run = [&](float x) { return which == 0 ? bax.process(x) : stack.process(x); };
+      uint32_t seed = 3;
+      const auto pot = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t pick = seed >> 16;
+        return pick % 4 == 0 ? 0.0f : pick % 4 == 1 ? 1.0f : (float) (pick % 1000) / 999.0f;
+      };
+      loud = 0.0f;
+      float left = 0.0f;
+      for (int round = 0; round < 40; ++round) {
+        for (int i = 0; i < 9000; ++i) {
+          if (i % 1500 == 0) {
+            const float a = pot(), b = pot(), c = pot();
+            bax.setBassPot(a);
+            bax.setTreblePot(b);
+            stack.setBass(a);
+            stack.setMid(b);
+            stack.setTreble(c);
+          }
+          seed = seed * 1664525u + 1013904223u;
+          const float x = 0.45f * (float) std::sin(0.0104720 * i) + 0.05f * (float) (int32_t) seed / 2147483648.0f;
+          loud = std::fmax(loud, std::fabs(run(x)));
+        }
+        for (int i = 0; i < 48000; ++i) {
+          const float y = std::fabs(run(0.0f));
+          if (i >= 38400) left = std::fmax(left, y);
+        }
+      }
+      std::snprintf(msg, sizeof(msg), "nor %s (%.2f), and nothing goes on into the silence after it (%.1e)",
+                    which == 0 ? "a Baxandall" : "a tone stack", loud, left);
+      check(loud < (which == 0 ? 5.0f : 0.8f) && left < 1e-5f, msg);
+    }
+
+    // A tube's circuit is a new idle point. Before anything has played, that
+    // is where it starts, and not on the way there from the default one.
+    {
+      auto tube = std::make_unique<sonore::TubeStage>();
+      tube->setSampleRate(48000.0f);
+      tube->setCircuit(250.0f, 220.0f, 2.7f);
+      float thump = 0.0f;
+      for (int i = 0; i < 4800; ++i) thump = std::fmax(thump, std::fabs(tube->process(0.0f)));
+      std::snprintf(msg, sizeof(msg), "a tube given its circuit before it plays starts in silence (%.4f)", thump);
+      check(thump < 1e-4f, msg);
+    }
+
     sonore::LinkwitzRiley split;
     split.setSampleRate(48000.0f);
     split.setCrossover(40.0f);
@@ -42804,6 +42951,20 @@ static void testTurnedWhilePlaying() {
     std::snprintf(msg, sizeof(msg), "a ringing mode retuned goes on ringing as loud as it was (%.2f)", rings);
     check(rings > 0.7f && rings < 1.1f, msg);
 
+    // Modes taken away and given back: what they rang with is long gone.
+    bar.reset();
+    bar.setNumModes(2);
+    bar.setMode(1, 440.0f, 5.0f, 1.0f);
+    bar.process(1.0f);
+    for (int i = 0; i < 100; ++i) bar.process(0.0f);
+    bar.setNumModes(0);
+    for (int i = 0; i < 48000; ++i) bar.process(0.0f);
+    bar.setNumModes(2);
+    rings = 0.0f;
+    for (int i = 0; i < 4800; ++i) rings = std::fmax(rings, std::fabs(bar.process(0.0f)));
+    std::snprintf(msg, sizeof(msg), "modes switched on again do not ring on from before (%.2f)", rings);
+    check(rings < 1e-6f, msg);
+
     static sonore::TapeSaturator tape;
     tape.setSampleRate(48000.0f);
     loud = turned([&](float x) { return tape.process(x); },
@@ -42829,6 +42990,49 @@ static void testTurnedWhilePlaying() {
     float heard = 0.0f;
     for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(toggled.process(0.0f)));
     check(heard < 1e-6f, "a band that is switched on does not finish what it was playing when it went off");
+
+    // Nor one left standing while linear phase did its work.
+    for (int i = 0; i < 9600; ++i) toggled.process((float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+    toggled.setLinearPhase(1024);
+    for (int i = 0; i < 48000; ++i) toggled.process(0.0f);
+    toggled.setLinearPhase(0);
+    heard = 0.0f;
+    for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(toggled.process(0.0f)));
+    std::snprintf(msg, sizeof(msg), "nor does an EQ coming back from linear phase (%.3f)", heard);
+    check(heard < 1e-6f, msg);
+
+    // The dynamic EQ's bands as those of the other one: off, then on in
+    // silence; and off while it plays is a fade, not a step.
+    {
+      sonore::DynamicEq<1> dynamic;
+      sonore::DynamicEq<1>::Band band;
+      band.enabled = true;
+      band.staticGainDb = 12.0f;
+      band.hz = 60.0f;
+      band.q = 8.0f;
+      dynamic.setSampleRate(48000.0f);
+      dynamic.setBand(0, band);
+      dynamic.reset();
+      float last = 0.0f, step = 0.0f;
+      const auto play = [&](int from, int to) {
+        for (int i = from; i < to; ++i) {
+          const float y = dynamic.process(0.25f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+          step = std::fmax(step, std::fabs(y - last));
+          last = y;
+        }
+      };
+      play(0, 9800); // to a crest
+      band.enabled = false;
+      dynamic.setBand(0, band);
+      play(9800, 14400);
+      for (int i = 0; i < 48000; ++i) dynamic.process(0.0f);
+      band.enabled = true;
+      dynamic.setBand(0, band);
+      heard = 0.0f;
+      for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(dynamic.process(0.0f)));
+      std::snprintf(msg, sizeof(msg), "a dynamic EQ band fades out (steps of %.3f) and comes back silent (%.3f)", step, heard);
+      check(step < 0.02f && heard < 1e-6f, msg);
+    }
   }
   { // Synced at a whole ratio, the slave wraps in the very sample it is reset in.
     sonore::HardSyncOscillator synced;

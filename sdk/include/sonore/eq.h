@@ -531,13 +531,16 @@ public:
    *  has process() read freed memory; 0 is no exception. It changes
    *  latencySamples() as well, which the host has to be told in any case. */
   void setLinearPhase(int taps) {
-    // The biquads stood still while the FIR played. What they were playing when
-    // it was switched on is not what they play when it is switched off.
-    if (taps <= 0 && linearTaps_ > 0)
-      for (int i = 0; i < Bands; ++i) filter_[i].reset();
+    const bool wasLinear = linearTaps_ > 0;
     linearTaps_ = taps <= 0 ? 0 : (taps | 1);
     if (linearTaps_ > 4095) linearTaps_ = 4095;
-    if (linearTaps_ == 0) return;
+    if (linearTaps_ == 0) {
+      // The bands stood still while the kernel played: what they held when it
+      // took over is not what they play now, and came out as a burst.
+      if (wasLinear)
+        for (int i = 0; i < Bands; ++i) filter_[i].reset();
+      return;
+    }
     for (int i = 0; i < Bands; ++i) {
       snap(i);
       design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
