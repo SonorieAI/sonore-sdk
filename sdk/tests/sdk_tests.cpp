@@ -13277,6 +13277,56 @@ static void testTurtle() {
           "…and resolves against the directory the file came from");
   }
 
+  // A base of the document's own is a URI (RFC 3986, 5.2): its last segment
+  // gives way to a name, and a fragment is of all of it. It was taken for a
+  // directory, and a plugin named so had a URI its binary does not.
+  {
+    const auto name = [](const char* base, const char* ref) {
+      Document doc;
+      parse(std::string("@base <") + base + "> .\n<" + ref + "> <urn:p> 1 .", "/bundles/thing.lv2", &doc);
+      return doc.triples.empty() ? std::string("nothing") : doc.triples[0].subject;
+    };
+    const char* const amp = "http://my.org/plugs/amp";
+    check(name(amp, "#mono") == "http://my.org/plugs/amp#mono" && name(amp, "") == amp &&
+              name(amp, "reverb") == "http://my.org/plugs/reverb",
+          "a fragment and a name resolve against the document's own @base as a URI does");
+    check(name(amp, "/x") == "http://my.org/x" && name(amp, "?v") == "http://my.org/plugs/amp?v" &&
+              name(amp, "../x") == "http://my.org/x" && name(amp, "../../x") == "http://my.org/x" &&
+              name(amp, "./x") == "http://my.org/plugs/x" && name("http://my.org", "x") == "http://my.org/x" &&
+              name(amp, "//other.org/x") == "http://other.org/x" && name("http://my.org/plugs/", "x") == "http://my.org/plugs/x",
+          "...a path, a query, a step up and another host too");
+    check(name(amp, "#a:b") == "http://my.org/plugs/amp#a:b" && name(amp, "urn:x") == "urn:x" &&
+              name("plugin.ttl", "#mono") == "/bundles/thing.lv2/plugin.ttl#mono",
+          "...a colon in a fragment is no scheme, and a relative base starts from the directory");
+  }
+
+  // ── The grammar's corners ─────────────────────────────────────────────────
+  //
+  // Each is Turtle 1.1, and each had its whole document refused, which for a
+  // bundle is a plugin that does not appear.
+  {
+    const std::string ex = "@prefix ex: <http://example.org/> .\n";
+    const auto count = [](const std::string& text) {
+      Document doc;
+      return parse(text, "", &doc) ? (int) doc.triples.size() : -1;
+    };
+    check(count(ex + "ex:a ex:b true.\nex:c ex:d false.") == 2, "a boolean ends at the statement's full stop");
+    Document doc;
+    check(parse(ex + "@prefix true.x: <http://example.org/t/> .\nex:a ex:b true.x:y .", "", &doc) &&
+              doc.triples.size() == 1 && doc.triples[0].object == "http://example.org/t/y",
+          "...but a prefix may begin with one");
+    check(parse(ex + "ex:a ex:b _:in.\n_:in ex:c 1 .", "", &doc) && doc.triples.size() == 2 &&
+              doc.triples[0].object == "_:in" && doc.triples[1].subject == "_:in",
+          "...and so does a blank node's label");
+    check(count(ex + "ex:a ex:b 1 ;; ex:c 2 .") == 2 && count(ex + "ex:a ex:b 1 ;\n  ;\n.") == 1 &&
+              count(ex + "ex:a ex:b [ ex:c 1 ;; ] .") == 2,
+          "semicolons with nothing between them are one");
+    check(count(ex + "ex:a ;; ex:b 1 .") == -1, "...and there is none before the first");
+    check(count("\xEF\xBB\xBF" + ex + "ex:a ex:b 1 .") == 1, "a file may begin with a byte order mark");
+    check(count("# by hand\r@prefix ex: <http://example.org/> .\rex:a ex:b 1 .\r") == 1,
+          "a comment ends at a carriage return, in a file that has no line feeds");
+  }
+
   // ── \u and \U are code points, written as UTF-8 ──────────────────────────
   //
   // A tool writing ASCII-only Turtle escapes every other character, and the
