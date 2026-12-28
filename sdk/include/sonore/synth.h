@@ -684,7 +684,13 @@ private:
  * boundary. The same filter also LOSES level at the fundamental, and the
  * loop gain is raised by that loss (Jaffe & Smith's compensation) so the
  * declared decay is the measured one at every damping -- capped just under
- * unity, because a loop gain above one at DC is an oscillator.
+ * unity, because a loop gain above one is an oscillator.
+ *
+ * That raise would hold DC up as well, which the damping filter passes whole:
+ * the burst's own offset went round for minutes after a held high note had
+ * died. So a shelf far below the note takes off DC what the damping takes off
+ * the fundamental, and the offset dies with the string. On a bright or a low
+ * string that is next to nothing; its own delay and loss are in the sums above.
  *
  * MaxDelay is the longest period, so it sets the lowest note: the default
  * 16384 holds 20 Hz at every rate up to 327 kHz. It was 4096, which is 47 Hz
@@ -738,6 +744,7 @@ public:
     // or the scale would raise the first period's peak with ultrasound.
     line_.reset();
     damp_.reset();
+    dc_ = 0.0;
     const float scale = std::sqrt(sr_ / 48000.0f);
     const bool limit = sr_ > 48000.0f;
     SvfSection band[2];
@@ -768,6 +775,7 @@ public:
   void reset() {
     line_.reset();
     damp_.reset();
+    dc_ = 0.0;
     noise_.reset(); // the same pluck again, for the same note
     env_ = 0.0f;
     releasing_ = false;
@@ -778,7 +786,9 @@ public:
     const float y = line_.readCubic(delay_);
     // A release just shortens the decay: the string is damped by a hand.
     const float g = releasing_ ? gain_ * 0.995f : gain_;
-    line_.write(flushDenormal(damp_.lp(y) * g));
+    const double damped = damp_.lp(y);
+    dc_ = flushDenormalT(damped + dcPole_ * (dc_ - damped));
+    line_.write(flushDenormal((float) (damped - dcLoss_ * dc_) * g));
     // A slow follower on the output decides when the voice is spent.
     const float a = std::fabs(y);
     env_ = a > env_ ? a : flushDenormal(env_ * forget_);
@@ -789,13 +799,23 @@ private:
   void retune() {
     const float hz = hz_ > 1.0f ? hz_ : 1.0f;
     const float period = sr_ / hz;
-    // The loop filter's delay and loss at THIS fundamental, from its own
+    // The damping filter's delay and loss at THIS fundamental, from its own
     // transfer function.
-    delay_ = clampf(period - damp_.phaseDelaySamples(hz), 2.0f, (float) (MaxDelay - 4));
-    // Jot's rule again: -60 dB after `decay` seconds, per pass of `period` --
-    // divided by what the filter takes off the fundamental on each pass.
     const float loss = dbToGain(damp_.magnitudeDb(hz));
-    gain_ = std::pow(10.0f, -3.0f * period / (decay_ * sr_)) / (loss > 1e-3f ? loss : 1e-3f);
+    // The shelf that takes the same loss off DC: 1 - dcLoss * lowpass, its
+    // corner at a tenth of the note, and what it does at the fundamental. It
+    // is AHEAD there, so the line is longer by that.
+    const double w = twoPiT<double> * (double) hz / (double) sr_;
+    dcPole_ = std::exp(-0.1 * w);
+    dcLoss_ = 1.0 - (double) (loss < 1.0f ? loss : 1.0f);
+    const double re = 1.0 - dcPole_ * std::cos(w), im = dcPole_ * std::sin(w);
+    const double shelved = re - dcLoss_ * (1.0 - dcPole_);
+    const float lead = (float) ((std::atan2(im, shelved) - std::atan2(im, re)) / w);
+    const float kept = loss * (float) std::sqrt((shelved * shelved + im * im) / (re * re + im * im));
+    delay_ = clampf(period - damp_.phaseDelaySamples(hz) + lead, 2.0f, (float) (MaxDelay - 4));
+    // Jot's rule again: -60 dB after `decay` seconds, per pass of `period` --
+    // divided by what the filters take off the fundamental on each pass.
+    gain_ = std::pow(10.0f, -3.0f * period / (decay_ * sr_)) / (kept > 1e-3f ? kept : 1e-3f);
     if (gain_ > 0.99999f) gain_ = 0.99999f;
   }
 
@@ -804,6 +824,8 @@ private:
   WhiteNoise noise_;
   float sr_ = 48000.0f, hz_ = 220.0f, decay_ = 2.0f, damping_ = 0.3f;
   float delay_ = 218.0f, gain_ = 0.999f, env_ = 0.0f;
+  /** The shelf on DC: its lowpass's pole and state, and what it takes off. */
+  double dcPole_ = 0.0, dcLoss_ = 0.0, dc_ = 0.0;
   // Per sample, so by the rate: at 192 kHz a low string was taken for spent
   // between one swing and the next, a tenth of a second before it was at 48.
   float forget_ = 0.9995f;

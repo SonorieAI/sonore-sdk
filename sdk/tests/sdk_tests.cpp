@@ -35672,6 +35672,31 @@ static void testSynthesis() {
     check(std::fabs(reusedRate - freshRate) < 5.0, ksl);
   }
 
+  // A held note's string dies away to nothing. The loop gain raised for the
+  // damping's loss at the fundamental held DC up as well, and the burst's own
+  // offset stayed: a C6 left -30 dBFS of it standing for minutes, and the
+  // voice never called itself spent.
+  {
+    double worstDc = 0.0;
+    int ringing = 0;
+    for (float hz : {880.0f, 1046.5f, 2093.0f, 4186.0f}) {
+      sonore::KarplusStrong<4096> held;
+      held.setSampleRate((float) sr);
+      held.noteOn(hz, 1.0f);
+      double sum = 0.0;
+      for (int i = 0; i < (int) (sr * 6.0); ++i) {
+        const float y = held.render();
+        if (i >= 72000 && i < 96000) sum += y;
+      }
+      worstDc = std::max(worstDc, std::fabs(sum / 24000.0));
+      if (held.isActive()) ++ringing;
+    }
+    char ksl[200];
+    std::snprintf(ksl, sizeof(ksl), "a held high string leaves no DC (%.1e at 1.5 s) and is spent within six seconds "
+                  "(%d of 4 were not)", worstDc, ringing);
+    check(worstDc < 1e-4 && ringing == 0, ksl);
+  }
+
   // ── Karplus-Strong at high rates: every note down to the 20 Hz it accepts ──
   // The string is a delay line one period long, and a 4096-sample line is
   // 47 Hz at 192 kHz: an E1 asked for at 41 Hz sounded at 47, a bass note
