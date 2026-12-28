@@ -24,7 +24,10 @@
 //
 // As in the reference: the APVTS and the widget must outlive the attachment.
 // Destroying an attachment unhooks the widget's callbacks, so a widget that
-// outlives its attachment is inert rather than calling into freed memory.
+// outlives its attachment is inert rather than calling into freed memory. One
+// that has been given another attachment in the meantime is left to that one:
+// attachment.reset(new SliderAttachment(...)) moves a widget to another
+// parameter.
 #pragma once
 
 #include <memory>
@@ -124,17 +127,12 @@ public:
     state_.addParameterListener(id_, this);
   }
 
-  /** Stops listening and unhooks the slider's three callbacks. A drag still in
-   *  progress is ended here, so neither the host nor the undo history is left
+  /** Stops listening and unhooks the slider, unless another attachment has
+   *  taken it over. A drag still in progress is ended here, so neither the host nor the undo history is left
    *  inside a gesture. */
   ~SliderAttachment() override {
     state_.removeParameterListener(id_, this);
-    if (inner_) {
-      slider_.onValueChange = nullptr;
-      slider_.onDragStart = nullptr;
-      slider_.onDragEnd = nullptr;
-      gfx::detail::unbindFromParameter(slider_);
-    }
+    inner_.reset();
     // Destroyed mid-drag -- the editor closed, or rebuilt itself, with the
     // button still down. The release that would have ended the drag now
     // reaches nobody, so it is ended here: otherwise the host keeps a gesture
@@ -193,14 +191,9 @@ public:
     state_.addParameterListener(id_, this);
   }
 
-  /** Stops listening and unhooks the button's onToggle. */
-  ~ButtonAttachment() override {
-    state_.removeParameterListener(id_, this);
-    if (inner_) {
-      button_.onToggle = nullptr;
-      gfx::detail::unbindFromParameter(button_);
-    }
-  }
+  /** Stops listening and unhooks the button's onToggle, unless another
+   *  attachment has taken the button over. */
+  ~ButtonAttachment() override { state_.removeParameterListener(id_, this); }
 
   ButtonAttachment(const ButtonAttachment&) = delete;
   ButtonAttachment& operator=(const ButtonAttachment&) = delete;
@@ -248,14 +241,9 @@ public:
     state_.addParameterListener(id_, this);
   }
 
-  /** Stops listening and unhooks the box's onChange. */
-  ~ComboBoxAttachment() override {
-    state_.removeParameterListener(id_, this);
-    if (inner_) {
-      box_.onChange = nullptr;
-      gfx::detail::unbindFromParameter(box_);
-    }
-  }
+  /** Stops listening and unhooks the box's onChange, unless another
+   *  attachment has taken the box over. */
+  ~ComboBoxAttachment() override { state_.removeParameterListener(id_, this); }
 
   ComboBoxAttachment(const ComboBoxAttachment&) = delete;
   ComboBoxAttachment& operator=(const ComboBoxAttachment&) = delete;

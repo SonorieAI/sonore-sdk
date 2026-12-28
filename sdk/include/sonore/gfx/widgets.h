@@ -22,6 +22,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,10 @@ enum class WheelMode {
   Always,        ///< it always does, even inside a scrolling view
   DeferToScroll, ///< it does unless an ancestor would scroll and no drag is in progress
 };
+
+namespace detail {
+class ControlBinding; // plugin_editor.h
+}
 
 /** Shared plumbing: which LookAndFeel to draw with, and which font. */
 class Widget : public Component {
@@ -228,12 +233,17 @@ protected:
   bool hovered_ = false;
 
 private:
+  friend class detail::ControlBinding;
   LookAndFeel* laf_ = nullptr;
   Font font_;
   std::function<void(const MouseEvent&)> hostMenu_;
   Colour mark_{0, 0, 0, 0};
   bool enabled_ = true;
   WheelMode wheelMode_ = WheelMode::DeferToScroll;
+  // The parameter attachment this control is wired to now, and the name an
+  // attachment gave it, which the next one may replace.
+  std::shared_ptr<const bool> binding_;
+  std::string nameFromBinding_;
 };
 
 /**

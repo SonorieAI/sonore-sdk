@@ -19796,6 +19796,49 @@ static void testGfxParameterBinding() {
           ("...and the next one: " + said.accessibleInfo().value).c_str());
     check(mine.accessibleInfo().name == "Brightness", "a name the plugin gave it stays");
   }
+
+  // A control outlives its attachment, or is given another. The step function
+  // of the first parameter stayed in the slider, and the next arrow key called
+  // into the freed attachment.
+  {
+    Slider moved(Slider::Style::Rotary);
+    Button toggle;
+    ComboBox list;
+    EditorHost offers = host;
+    offers.showContextMenu = [](int, int, int) {};
+    const auto offersMenu = [](const Component& c) { return c.accessibleInfo().offers(AccessibleAction::ShowMenu); };
+    auto first = std::make_unique<SliderAttachment>(moved, kParams[2], 2, offers);
+    check((bool) moved.nextStep && offersMenu(moved), "a slider on a stepped parameter has its steps and the host's menu");
+    first.reset(new SliderAttachment(moved, kParams[1], 1, host));
+    check(!moved.nextStep && (bool) moved.onValueChange && !offersMenu(moved),
+          "moved to a continuous one, it keeps neither, and is wired to that one");
+    check(moved.accessibleName() == kParams[1].label && moved.parameterIndex() == 1, "and says it is that one");
+    KeyPress up;
+    up.keyCode = KeyPress::Up;
+    values[1] = 50.0f;
+    first->sync();
+    moved.keyPressed(up);
+    check(std::fabs(values[1] - 51.0f) < 0.01f, "and an arrow key moves that one");
+    auto on = std::make_unique<ButtonAttachment>(toggle, kParams[1], 1, host);
+    auto choice = std::make_unique<ComboAttachment>(list, kParams[2], 2, host);
+    first.reset();
+    on.reset();
+    choice.reset();
+    check(!moved.onValueChange && !moved.onDragStart && !moved.onDragEnd && !toggle.onToggle && !list.onChange &&
+              moved.parameterIndex() == -1,
+          "a control whose attachment is gone calls nobody");
+
+    // Its own arrangement, from before it had an attachment, is its own.
+    Slider own(Slider::Style::Rotary);
+    own.nextStep = [](float v, bool rising) { return rising ? v + 0.25f : v - 0.25f; };
+    SliderAttachment ownAttach(own, kParams[1], 1, host);
+    check((bool) own.nextStep, "steps the plugin gave a slider stay on a continuous parameter");
+
+    // Declared the wrong way round, the control goes first.
+    auto brief = std::make_unique<Slider>();
+    SliderAttachment late(*brief, kParams[1], 1, host);
+    brief.reset();
+  }
 }
 
 static void testGfxGenericEditor() {
