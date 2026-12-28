@@ -7063,6 +7063,29 @@ static void testAudioFiles() {
                   "(%zu frames at the shortest, %zu untagged)",
                   shortest, tonalMp3.numFrames());
     check(allSame, line);
+
+    // A drum hit, of fewer frames than the decoder wants to see before it
+    // believes the first: with anything behind it, it did not open at all.
+    sonore::codec::mp3dec_t walk;
+    sonore::codec::mp3dec_init(&walk);
+    size_t at = 0;
+    for (int i = 0; i < 5; ++i) {
+      sonore::codec::mp3dec_frame_info_t info{};
+      sonore::codec::mp3dec_decode_frame(&walk, bytes.data() + at, (int) (bytes.size() - at), nullptr, &info);
+      at += (size_t) info.frame_bytes;
+    }
+    std::vector<uint8_t> hit(bytes.begin(), bytes.begin() + (std::ptrdiff_t) at);
+    sonore::WavData alone, padded, bare, noise;
+    bool opens = sonore::readMp3(hit.data(), hit.size(), &alone) && alone.numFrames() > 2000;
+    hit.resize(hit.size() + 512);
+    opens = opens && sonore::readMp3(hit.data(), hit.size(), &padded) && padded.samples == alone.samples;
+    // The file has an ID3v2 tag in front, so that was with one. And without.
+    const size_t front = sonore::flacdetail::id3v2Length(hit.data(), hit.size());
+    hit.erase(hit.begin(), hit.begin() + (std::ptrdiff_t) front);
+    opens = opens && front > 0 && sonore::readMp3(hit.data(), hit.size(), &bare) && bare.samples == alone.samples;
+    check(opens, "...and so does one of five frames, with a tag in front of it or none");
+    std::fill(hit.begin() + 4, hit.end(), (uint8_t) 0);
+    check(!sonore::readMp3(hit.data(), hit.size(), &noise), "...while one header with nothing after it is no MP3");
   }
 
   sonore::WavData ogg;

@@ -1031,6 +1031,25 @@ inline size_t mp3FramesEnd(const uint8_t* data, size_t size) {
   return size;
 }
 
+/**
+ * Where the run of frames an MP3 begins with ends, or 0 when it does not begin
+ * with two. The decoder believes a first frame when ten more follow it, or
+ * when those there are reach the end of the buffer: a drum hit of less than
+ * that, with padding or a second tag behind it, had no frame it believed.
+ */
+inline size_t mp3FirstRunEnd(const uint8_t* data, size_t size) {
+  const size_t start = flacdetail::id3v2Length(data, size);
+  size_t at = start, frames = 0;
+  while (at < size && size - at >= 4 && codec::hdr_valid(data + at) &&
+         (frames == 0 || codec::hdr_compare(data + start, data + at))) {
+    const int bytes = codec::hdr_frame_bytes(data + at, 0) + codec::hdr_padding(data + at);
+    if (bytes <= 4 || (size_t) bytes > size - at) break;
+    at += (size_t) bytes;
+    ++frames;
+  }
+  return frames >= 2 ? at : 0;
+}
+
 /** Vorbis has the centre second and the LFE last, and everything else here has
  *  the order a WAV has them in, which is what a host's 5.1 or 7.1 bus has. */
 inline void vorbisToWavOrder(float* interleaved, size_t frames, int channels) {
@@ -1120,6 +1139,10 @@ inline bool readMp3(const void* fileData, size_t size, WavData* out,
           return true;
         }))
       return wavdetail::nothing(out);
+  }
+  if (first) { // not one frame: too few of them, perhaps, for what is behind them
+    const size_t end = lossydetail::mp3FirstRunEnd(bytes, size);
+    return end > 0 && end < size && readMp3(fileData, end, out, maxSamples);
   }
   if (out->numChannels > 0 && (trimStart > 0 || keep > 0)) {
     const size_t channels = out->numChannels;
