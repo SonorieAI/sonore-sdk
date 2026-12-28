@@ -2148,6 +2148,15 @@ void testTextFields() {
   testTyping<TextEditor>("TextEditor");
   testTyping<TextArea>("TextArea");
 
+  {
+    TextEditor line;
+    line.replaceInputRange(0, 0, {'a', '\r', '\n', 'b', '\r', 'c', '\n', '\n', 'd'});
+    check(line.getText() == "a b c  d", "one line: each break is a space, CR LF being one");
+    line.setAllowedCharacters("ab");
+    line.setAccessibleText("a\r\nb");
+    check(line.getText() == "ab", "and none where a space is not allowed");
+  }
+
   std::printf("TextArea: selecting by words and paragraphs\n");
   TextArea notes;
   notes.setFont(g_font);

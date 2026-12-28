@@ -26180,6 +26180,10 @@ static void testGfxClipboard() {
   std::snprintf(msg, sizeof(msg), "pasting two lines into one gives \"%s\"",
                 field.getText().c_str());
   check(field.getText() == "first second", msg);
+  field.setText("");
+  Clipboard::setText("first\r\nsecond\r\r\nthird");
+  router.keyPressed(typed('v', true));
+  check(field.getText() == "first second  third", "a Windows line break is one break, and so one space");
 
   // -- Read-only refuses to be changed but can still be copied FROM --
   {
