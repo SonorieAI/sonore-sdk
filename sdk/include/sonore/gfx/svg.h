@@ -2237,6 +2237,8 @@ private:
       shape.lineCap = s.cap;
       shape.miterLimit = s.miterLimit;
       if (!s.dashes.empty()) {
+        // A copy for every shape that inherits it, in a mask or out of one.
+        if (!spendStyle(s.dashes.size() * sizeof(float))) return;
         shape.dashes = s.dashes;
         for (float& d : shape.dashes) d *= scale;
         shape.dashOffset = s.dashOffset * scale;

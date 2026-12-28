@@ -25462,6 +25462,21 @@ static void testGfxSvgDocuments() {
     check(d.numShapes() > 0 && d.numShapes() < 1000 && !d.error().empty(), msg);
   }
   {
+    // And every shape a copy of the dashes it inherits, in a mask as well,
+    // which takes them from where it stands: 100,000 dashes over 30,000
+    // shapes, a 1 MB file, took 11 GB.
+    const std::string dashed = "<g stroke-dasharray=\"" + repeated("1,", 9999) + "1\">";
+    const std::string open = "<svg viewBox=\"0 0 10 10\">", shape = "<rect width=\"5\" height=\"5\"/>";
+    const Drawable plain = Drawable::parse(open + dashed + repeated(shape.c_str(), 3000) + "</g></svg>");
+    const Drawable masked = Drawable::parse(
+        open + dashed + "<mask id=\"m\">" + shape + "</mask></g>" +
+        repeated("<rect width=\"5\" height=\"5\" mask=\"url(#m)\"/>", 3000) + "</svg>");
+    std::snprintf(msg, sizeof(msg), "10,000 dashes over 3,000 shapes stop at %d, and at %d in a mask: \"%s\"",
+                  plain.numShapes(), masked.numShapes(), masked.error().c_str());
+    check(plain.numShapes() > 0 && plain.numShapes() < 3000 && !plain.error().empty() && masked.numShapes() > 0 &&
+              masked.numShapes() < 3000 && !masked.error().empty(), msg);
+  }
+  {
     // An element is read again each time a <use> draws it, and each copy
     // kept its own path: one path of 200,000 closes used 5,000 times, a
     // 480 KB file, took 7.5 s and 960 MB.
