@@ -3,7 +3,8 @@
 The SDK follows Semantic Versioning from 1.0.0, so a version number makes
 promises about your code and your users' sessions:
 
-- code that built keeps building within 1.x;
+- code that built keeps building within 1.x, and a web page that worked keeps
+  working;
 - nothing is removed without a deprecation first;
 - what a user saved keeps loading.
 
@@ -106,6 +107,9 @@ and macros these guides describe; the namespaces around one system's own calls
 behaviour the documentation calls unspecified. The API reference leaves the
 `detail` namespaces out for that reason.
 
+Nor any macro but the ones named below; nor the options of the standalone
+application other than `--verify`, `--render` and `--input`, and what it prints.
+
 The audio devices are in `standalone` and are covered, as a program of your own
 opens them too:
 
@@ -124,7 +128,21 @@ not named above is.
 
 What a plugin writes for the wrappers is covered: `SONORE_NUM_PARAMS`, the
 `SONORE_UI_*` macros, the descriptor named `kDesc`, and `SonoreDsp` with the
-methods the wrappers look for in it.
+methods the wrappers look for in it. So are the version and deprecation macros
+above, the other macros these guides name, and `SONORE_START_APPLICATION`,
+`SONORE_LEAK_DETECTOR` and `SONORE_TRANS`.
+
+What a web page uses is covered: the members of `window.sonore` in
+`sonore/sonore.d.ts` and the `sonore:ready` event. A minor version may add
+members, and fields to what they hand a page. Two kinds of member are not:
+
+- those that begin with two underscores, which are the host's way in;
+- `accent`, `assets`, `skins`, `skin()` and `skinFrame()`, the studio's skins,
+  which are empty in a plugin.
+
+What a script checks a plugin with is covered too: the standalone's `--verify`,
+whose exit code is 0 for a pass, `--render <file> [seconds]`, and `--input <file>`
+with either. A later `--verify` may find what this one does not.
 
 ## Your own plugin's versions
 
