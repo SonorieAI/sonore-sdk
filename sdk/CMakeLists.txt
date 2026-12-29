@@ -1274,6 +1274,16 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       "-framework CoreAudio" "-framework CoreFoundation" "-framework AppKit" "-framework WebKit" objc)
   endif()
   add_test(NAME dsp_contract COMMAND dsp_contract_test)
+  # One that throws where a host has called it, which is not to end the host.
+  add_executable(throwing_dsp_test tests/throwing_dsp_test.cpp)
+  target_link_libraries(throwing_dsp_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(throwing_dsp_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  if(APPLE)
+    target_link_libraries(throwing_dsp_test PRIVATE "-framework AudioToolbox" "-framework CoreMIDI"
+      "-framework CoreAudio" "-framework CoreFoundation" "-framework AppKit" "-framework WebKit" objc)
+  endif()
+  add_test(NAME throwing_dsp COMMAND throwing_dsp_test)
   # The crossfade every format bypasses through, pressed at any moment.
   add_executable(bypass_test tests/bypass_test.cpp)
   target_link_libraries(bypass_test PRIVATE sonore_sdk)

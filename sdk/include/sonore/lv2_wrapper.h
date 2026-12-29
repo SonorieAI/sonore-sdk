@@ -322,9 +322,8 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
   // LV2 says no block size here: its slices are cut to 8192 frames.
   if (!map || !clapwrap::canPrepareFor(sampleRate, 8192)) return nullptr;
 
-  void* memory = ::sonore::detail::allocateAlignedBlock(sizeof(Plugin), alignof(Plugin));
-  if (!memory) return nullptr;
-  Plugin* self = new (memory) Plugin();
+  Plugin* self = clapwrap::makeInBlock<Plugin>();
+  if (!self) return nullptr;
   self->worker = worker;
   self->log = log;
   if (log) self->uridLogWarning = map->map(map->handle, SONORE_LV2_LOG__Warning);
@@ -360,6 +359,23 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
   return (LV2_Handle) self;
 }
 
+/** Make the DSP ready to play, with the buffers run() needs beside it. LV2 has
+ *  no answer to give where that fails: the plugin then plays silence
+ *  (clapwrap::canRunDsp) until it is made ready again. */
+inline void makeReadyToRun(Plugin* self) {
+  clapwrap::makeReady(&self->shared, [self] {
+    clapwrap::prepareDsp(&self->shared);
+    // With room for the latency to move: LV2 has no restart (see follow()).
+    const uint32_t latency = clapwrap::dspLatency(self->shared.dsp);
+    self->shared.bypass.prepare(self->sampleRate, 8192, latency, (uint32_t) lv2Width(),
+                                clapwrap::HasLatency<SonoreDsp>::value
+                                    ? clapwrap::BypassState::roomFor(latency, self->sampleRate)
+                                    : 0);
+    if (scPorts()) self->shared.scSilence.assign(8192, 0.0f);
+    if (scPorts()) self->scHeld.assign(2 * 8192, 0.0f);
+  });
+}
+
 /** Re-run prepare() when the host starts or stops freewheeling.
  *
  *  Same reasoning as the CLAP side: a DSP taking the simple process()
@@ -381,7 +397,10 @@ inline void updateFreeWheel(Plugin* self) {
   std::unique_lock<std::mutex> turn(self->mainThread, std::try_to_lock);
   if (!turn.owns_lock()) return;
   self->shared.offline = offline;
-  clapwrap::prepareDsp(&self->shared);
+  // One whose activation failed has no buffers either, and the DSP alone made
+  // ready here played on without them.
+  if (self->shared.dspFailed) makeReadyToRun(self);
+  else clapwrap::makeReady(&self->shared, [self] { clapwrap::prepareDsp(&self->shared); });
 }
 
 inline void connectPort(LV2_Handle handle, uint32_t port, void* data) {
@@ -520,15 +539,7 @@ inline void activate(LV2_Handle handle) {
   // for one after an activation, as in every other format. Its note-on played
   // by itself there, and the host knew of no note to end.
   clapwrap::discardEvents(&self->shared);
-  clapwrap::prepareDsp(&self->shared);
-  // With room for the latency to move: LV2 has no restart (see follow()).
-  const uint32_t latency = clapwrap::dspLatency(self->shared.dsp);
-  self->shared.bypass.prepare(self->sampleRate, 8192, latency, (uint32_t) lv2Width(),
-                              clapwrap::HasLatency<SonoreDsp>::value
-                                  ? clapwrap::BypassState::roomFor(latency, self->sampleRate)
-                                  : 0);
-  if (scPorts()) self->shared.scSilence.assign(8192, 0.0f);
-  if (scPorts()) self->scHeld.assign(2 * 8192, 0.0f);
+  makeReadyToRun(self);
 }
 
 /**
@@ -1070,7 +1081,8 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
                        self->scIn[0] != nullptr, // LV2's way to say it: no buffer
                        self->shared.offline};
     trackNotes(self->shared.notes, ctx.midi);
-    clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock, clapwrap::demoClockOf(self->shared));
+    if (clapwrap::canRunDsp(&self->shared, ctx))
+      clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock, clapwrap::demoClockOf(self->shared));
     writeMidiOut(self, done, n);
     clapwrap::bypassApply(self->shared.bypass, slice, width, n);
     // NaN or infinity on any output port leaves as silence (output_guard.h),
@@ -1194,7 +1206,7 @@ inline Lv2WorkerStatus workerWork(LV2_Handle handle, Lv2WorkerRespondFunction re
   // Rebuilt HERE, where allocating is allowed, into a buffer of its own that
   // travels in the response. run() gets it by swapping two pointers.
   StateBag bag;
-  clapwrap::saveDspState(self->shared.dsp, bag);
+  if (!clapwrap::saveDspState(self->shared.dsp, bag)) return kLv2WorkerErrUnknown; // the interface keeps what it has
   auto* fresh = new Plugin::UiText;
   fresh->json = bagToJson(bag);
   fresh->build = ++self->uiBuilt;

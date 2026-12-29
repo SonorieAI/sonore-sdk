@@ -119,6 +119,43 @@ using PlatformWebView = gtk::WebViewHost;
 #define SONORE_HAS_WEBVIEW_BACKEND 1
 #endif
 
+// ── What the plugin's own code throws ────────────────────────────────────────
+//
+// A constructor or a prepare() with more to allocate than there is memory for,
+// a loadState() that sizes a vector by a number out of a damaged session: each
+// is a C++ exception, and a host calls all of it through C functions, where
+// one that gets out ends the host and the song in it. So whatever is called
+// outside process() is called through here, and the host gets the failure its
+// format has for it. Not process() itself, which may not throw.
+
+/** What `work` returns, or `refusal` when it threw. In a build without
+ *  exceptions nothing can be caught, and an error ends the program there. */
+template <typename Result, typename Work>
+inline Result unlessThrown(Result refusal, Work&& work) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+    return work();
+  } catch (...) {
+    return refusal;
+  }
+#else
+  (void) refusal;
+  return work();
+#endif
+}
+
+/** A new T, which holds the DSP, in a block of its own, for
+ *  detail::freeAlignedBlock() after its destructor. Null, with nothing left
+ *  behind, when there is no memory for it or its constructor threw. */
+template <typename T>
+inline T* makeInBlock() {
+  void* const block = ::sonore::detail::allocateAlignedBlock(sizeof(T), alignof(T));
+  if (!block) return nullptr;
+  T* const made = unlessThrown((T*) nullptr, [block] { return new (block) T(); });
+  if (!made) ::sonore::detail::freeAlignedBlock(block);
+  return made;
+}
+
 // ── Fixed capacities ─────────────────────────────────────────────────────────
 // Bounded so every per-block pointer table stays on the stack: 8 channels
 // covers 7.1, and past that the formats disagree about meaning anyway.
@@ -421,7 +458,7 @@ struct WantsHostInfo<
  *  on the main thread, and not at all by a host that never sets it. */
 template <typename T>
 inline void sendHostInfo(T& dsp, const HostInfo& info) {
-  if constexpr (WantsHostInfo<T>::value) dsp.setHostInfo(info);
+  if constexpr (WantsHostInfo<T>::value) unlessThrown(false, [&] { return (void) dsp.setHostInfo(info), true; });
   else (void) info, (void) dsp;
 }
 
@@ -439,7 +476,7 @@ struct WantsTrackInfo<
 
 template <typename T>
 inline void sendTrackInfo(T& dsp, const TrackInfo& info) {
-  if constexpr (WantsTrackInfo<T>::value) dsp.setTrackInfo(info);
+  if constexpr (WantsTrackInfo<T>::value) unlessThrown(false, [&] { return (void) dsp.setTrackInfo(info), true; });
   else (void) info, (void) dsp;
 }
 
@@ -471,7 +508,7 @@ struct WantsFile<T, std::void_t<decltype(std::declval<T&>().loadFile(
 
 template <typename T>
 inline void sendFile(T& dsp, const char* purpose, const char* path) {
-  if constexpr (WantsFile<T>::value) dsp.loadFile(purpose, path);
+  if constexpr (WantsFile<T>::value) unlessThrown(false, [&] { return (void) dsp.loadFile(purpose, path), true; });
   else (void) dsp, (void) purpose, (void) path;
 }
 
@@ -596,11 +633,13 @@ template <typename T>
 struct HasNoteNames<T, std::void_t<decltype(std::string(std::declval<const T&>().noteName(0)))>>
     : std::true_type {};
 
-/** [main-thread] A key's name, as well-formed UTF-8, or empty. */
+/** [main-thread] A key's name, as well-formed UTF-8, or empty: for one that has
+ *  none, and where the DSP threw. */
 template <typename T>
 inline std::string noteNameOf(const T& dsp, int key) {
   if constexpr (HasNoteNames<T>::value) {
-    if (key >= 0 && key < 128) return pathio::wellFormedUtf8(std::string(dsp.noteName(key)));
+    if (key >= 0 && key < 128)
+      return unlessThrown(std::string(), [&] { return pathio::wellFormedUtf8(std::string(dsp.noteName(key))); });
   } else {
     (void) dsp;
     (void) key;
@@ -705,23 +744,29 @@ template <typename T>
 struct HasStateBag<T, std::void_t<decltype(std::declval<const T&>().saveState(
                           std::declval<StateBag&>()))>> : std::true_type {};
 
+/** False, with `bag` empty, when the DSP threw. */
 template <typename T>
-inline void saveDspState(const T& dsp, StateBag& bag) {
+inline bool saveDspState(const T& dsp, StateBag& bag) {
   if constexpr (HasStateBag<T>::value) {
-    dsp.saveState(bag);
+    if (unlessThrown(false, [&] { return (void) dsp.saveState(bag), true; })) return true;
+    bag = StateBag();
+    return false;
   } else {
     (void) dsp;
     (void) bag;
+    return true;
   }
 }
 
+/** False when the DSP threw, which leaves it with whatever it had taken. */
 template <typename T>
-inline void loadDspState(T& dsp, const StateBag& bag) {
+inline bool loadDspState(T& dsp, const StateBag& bag) {
   if constexpr (HasStateBag<T>::value) {
-    dsp.loadState(bag);
+    return unlessThrown(false, [&] { return (void) dsp.loadState(bag), true; });
   } else {
     (void) dsp;
     (void) bag;
+    return true;
   }
 }
 
@@ -1219,6 +1264,10 @@ struct Instance {
 
   double sampleRate = 48000.0;
   bool activated = false;
+  /** The DSP threw as it was made ready, so it is not run, and plays silence,
+   *  until it has been: see makeReady(). A host may go on calling process()
+   *  after an activation that failed, and LV2 has no way to say that it did. */
+  SharedFlag dspFailed;
   /** Set when the DSP reports its own state moved, cleared when the host has
    *  been told. Not cleared on the audio thread, because mark_dirty is
    *  [main-thread] and dropping the flag before telling anyone is dropping a
@@ -2102,10 +2151,10 @@ inline void paramsFlush(const clap_plugin_t* plugin, const clap_input_events_t* 
   for (uint32_t i = 0; i < n; ++i) applyEvent(inst, in->get(in, i), 0);
   // A parameter written while idle can move the latency. Not announced here,
   // whatever the plugin's state: asked for, and said in activate.
-  requestRestartIfLatencyChanged(inst);
+  unlessThrown(false, [inst] { return requestRestartIfLatencyChanged(inst), true; });
   // Anything the DSP has been sitting on can be handed over now rather than
   // waiting for a process call that may not come while the transport is stopped.
-  if (dspConsumeStateDirty(inst->dsp)) inst->stateDirty = true;
+  if (unlessThrown(false, [inst] { return dspConsumeStateDirty(inst->dsp); })) inst->stateDirty = true;
   // But flush is [active ? audio-thread : main-thread], and mark_dirty is
   // [main-thread]. The first version of this assumed flush was always the main
   // thread and called mark_dirty straight through -- an audio-thread violation
@@ -2301,7 +2350,27 @@ inline bool canPrepareFor(double sampleRate, uint32_t maxFrames) {
   return sampleRate >= 1.0 && sampleRate <= 1.0e7 && maxFrames <= (1u << 22);
 }
 
-/** Re-run prepare() with the settings the host ACTUALLY negotiated.
+/** Do what makes an instance ready to play -- prepareDsp() and the buffers that
+ *  go with it -- and say whether it is: not when any of it threw. */
+template <typename Work>
+inline bool makeReady(Instance* inst, Work&& work) {
+  const bool ready = unlessThrown(false, [&] { return work(), true; });
+  inst->dspFailed = !ready;
+  return ready;
+}
+
+/** [audio-thread] Whether the DSP can be given this block. Where it could not
+ *  be made ready, the block is silence on every output. */
+template <typename Context>
+inline bool canRunDsp(const Instance* inst, Context& ctx) {
+  if (!inst->dspFailed) return true;
+  ctx.main.clear();
+  for (size_t b = 0; b < ctx.numAux; ++b) ctx.aux[b].clear();
+  return false;
+}
+
+/** Re-run prepare() with the settings the host ACTUALLY negotiated. Called
+ *  through makeReady(): what prepare() throws comes out of here.
  *
  *  Worth having for a second reason: the reset path used to build a
  *  ProcessSpec from DEFAULTS -- 128 samples, 2 channels -- whatever the
@@ -2352,7 +2421,14 @@ inline void resetDspOf(T& dsp, Instance* inst) {
     prepareDsp(inst);
   }
 }
-inline void resetDsp(Instance* inst) { resetDspOf(inst->dsp, inst); }
+/** False when the DSP threw: it is then silent until it is prepared again. */
+inline bool resetDsp(Instance* inst) {
+  // One that prepare() threw in has nothing to start over: a reset() of its
+  // own would only make it look ready, and a prepare() from here leaves out the
+  // buffers an activation makes beside it.
+  if (inst->dspFailed) return false;
+  return makeReady(inst, [inst] { resetDspOf(inst->dsp, inst); });
+}
 
 inline bool renderHasHardRealtimeRequirement(const clap_plugin_t*) {
   // False: nothing here is a proxy for a piece of hardware. Answering true
@@ -2424,7 +2500,7 @@ inline const clap_plugin_render_t kRenderExt = {renderHasHardRealtimeRequirement
 template <typename T>
 inline bool fillVoiceInfo(const T& dsp, clap_voice_info_t* info, int count = 0) {
   if constexpr (HasVoiceCapacity<T>::value) {
-    const int capacity = dsp.voiceCapacity();
+    const int capacity = unlessThrown(0, [&] { return (int) dsp.voiceCapacity(); });
     if (capacity <= 0) return false;
     info->voice_capacity = (uint32_t) capacity;
     // The voices the patch can use: a DSP with a Voices control says how many
@@ -2910,6 +2986,10 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
  * bypass to write, for a format where the host may have set one the DSP does
  * not have yet: VST3 and AUv3. `bypassed`, when loadStateBody is given one,
  * gets a session's bypass in place of the instance: AUv3, whose host has it.
+ *
+ * Either is false when the DSP's saveState() or loadState() threw, or there was
+ * no memory for what it keeps, as for a stream that would not take the bytes
+ * and a blob that is damaged.
  */
 template <typename Put>
 inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session,
@@ -2917,18 +2997,22 @@ inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = St
                           const bool* bypassed = nullptr) {
   float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = settings ? settings[i] : settingOf(*inst, i);
-  StateBag bag;
-  saveDspState(inst->dsp, bag);
-  std::vector<uint8_t> bagBytes;
-  bag.serialise(bagBytes);
-  if (saved) *saved = bag;
-  const bool session = scope == StateScope::Session;
-  const bool bypass = bypassed ? *bypassed : (bool) inst->bypass.engaged;
-  return writeStateFields(put, values, (uint8_t) (session && bypass ? 1 : 0),
-                          inst->selectedPreset.load(std::memory_order_relaxed),
-                          session ? (int32_t) inst->guiWidth : kNoEditorSize,
-                          session ? (int32_t) inst->guiHeight : kNoEditorSize, inst->presets.selection(),
-                          &bagBytes);
+  // All of it, not the DSP's part alone: a bag that holds a recording is copied
+  // twice on its way out, and may be more than there is memory for.
+  return unlessThrown(false, [&] {
+    StateBag bag;
+    if (!saveDspState(inst->dsp, bag)) return false;
+    std::vector<uint8_t> bagBytes;
+    bag.serialise(bagBytes);
+    if (saved) *saved = bag;
+    const bool session = scope == StateScope::Session;
+    const bool bypass = bypassed ? *bypassed : (bool) inst->bypass.engaged;
+    return writeStateFields(put, values, (uint8_t) (session && bypass ? 1 : 0),
+                            inst->selectedPreset.load(std::memory_order_relaxed),
+                            session ? (int32_t) inst->guiWidth : kNoEditorSize,
+                            session ? (int32_t) inst->guiHeight : kNoEditorSize, inst->presets.selection(),
+                            &bagBytes);
+  });
 }
 
 /** Where the factory preset a session was saved on, at `index` and called
@@ -2954,9 +3038,10 @@ inline uint64_t presetSoundHash(const Instance* inst);
 inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag);
 inline uint64_t wholeSoundHashOf(const std::vector<float>& values, const StateBag& bag);
 
+/** loadStateBody(), which catches what this throws while it reads. */
 template <typename Get>
-inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
-                          const std::function<void(StateBag&)>& onBag = nullptr, bool* bypassed = nullptr) {
+inline bool readStateBody(Instance* inst, Get&& get, StateScope scope,
+                          const std::function<void(StateBag&)>& onBag, bool* bypassed) {
   // A stream is allowed to return short reads, and treating one as EOF is how
   // half a session silently disappears.
   auto readExactly = [&](void* dst, size_t size) {
@@ -3145,7 +3230,13 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
       selection.origin != PresetManager::Origin::Unset &&
       (soundHashOf(written, bag) == selection.baseline || wholeSoundHashOf(written, bag) == selection.baseline);
 
-  // Nothing above touched the instance. From here on nothing can fail.
+  // Nothing above touched the instance. From here on only the DSP can fail,
+  // and what is replaced is kept for that.
+  float previous[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) previous[i] = inst->params[i];
+  const int32_t previousPreset = inst->selectedPreset.load(std::memory_order_relaxed);
+  const bool previousBypass = inst->bypass.engaged;
+  const uint32_t previousWidth = inst->guiWidth, previousHeight = inst->guiHeight;
   writeParamsTogether(inst, [&] {
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->params[i] = staged[i];
   });
@@ -3157,9 +3248,10 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     inst->guiWidth = guiWidth;
     inst->guiHeight = guiHeight;
   }
+  bool taken = true;
   if (h.version >= 3 && HasStateBag<SonoreDsp>::value) {
-    if (haveBag && onBag) onBag(bag);
-    if (haveBag) loadDspState(inst->dsp, bag);
+    if (haveBag && onBag) taken = unlessThrown(false, [&] { return onBag(bag), true; });
+    if (haveBag && taken) taken = loadDspState(inst->dsp, bag);
     inst->uiStateDirty = true; // an open editor is now showing the wrong session
   } else if (HasStateBag<SonoreDsp>::value) {
     // An older blob carries no bag, which means the DSP's own state is not
@@ -3169,7 +3261,21 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     // session goes back to its built-in sound instead of keeping a file the
     // session never mentioned.
     StateBag empty;
-    loadDspState(inst->dsp, empty);
+    taken = loadDspState(inst->dsp, empty);
+  }
+  if (!taken) {
+    // Refused, so the settings are what the host still has them as. What the
+    // DSP had taken by then is its own; an open editor is shown it.
+    writeParamsTogether(inst, [&] {
+      for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->params[i] = previous[i];
+    });
+    inst->selectedPreset.store(previousPreset, std::memory_order_relaxed);
+    if (scope == StateScope::Session && !bypassed) inst->bypass.engaged = previousBypass;
+    inst->guiWidth = previousWidth;
+    inst->guiHeight = previousHeight;
+    inst->uiStateDirty = true;
+    inst->uiEchoValid = false;
+    return false;
   }
   if (scope != StateScope::Preset) {
     // What this instance says of the sound now need not be what the session
@@ -3179,13 +3285,21 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     // changed nothing. So the session is asked by its own bytes: where they
     // match its hash, the sound was the preset's, and the baseline is this
     // instance's hash of it. Where they do not, it was modified and stays so.
-    if (unmodified) selection.baseline = presetSoundHash(inst);
+    // The session is loaded by now, whatever this throws.
+    if (unmodified)
+      selection.baseline = unlessThrown(selection.baseline, [inst] { return presetSoundHash(inst); });
     inst->presets.restoreSelection(selection);
   }
   // The page holds its own copy of the values and would keep showing the old
   // ones otherwise.
   inst->uiEchoValid = false;
   return true;
+}
+
+template <typename Get>
+inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
+                          const std::function<void(StateBag&)>& onBag = nullptr, bool* bypassed = nullptr) {
+  return unlessThrown(false, [&] { return readStateBody(inst, get, scope, onBag, bypassed); });
 }
 
 inline bool stateSaveFor(const clap_plugin_t* plugin, const clap_ostream_t* stream, StateScope scope) {
@@ -3640,6 +3754,13 @@ inline uint32_t dspLatency(const T& dsp) {
   }
 }
 
+/** [main-thread] dspLatency() as a host asks for it, outside process(): 0 when
+ *  the DSP threw. */
+template <typename T>
+inline uint32_t askLatency(const T& dsp) {
+  return unlessThrown((uint32_t) 0, [&] { return dspLatency(dsp); });
+}
+
 // ── Gain reduction ───────────────────────────────────────────────────────────
 //
 // How far the DSP is turning the signal down, for a compressor's meter.
@@ -3790,7 +3911,7 @@ inline void reportOutputGuard(Instance* inst) {
  */
 inline void announceLatency(Instance* inst) {
   if (!HasLatency<SonoreDsp>::value) return;
-  const uint32_t latency = dspLatency(inst->dsp);
+  const uint32_t latency = askLatency(inst->dsp);
   if (latency == inst->reportedLatency) return;
   inst->reportedLatency = latency;
   if (!inst->host) return;
@@ -3827,7 +3948,7 @@ inline void requestRestartIfLatencyChanged(Instance* inst) {
  *  lined the song up by, with the bypass still as late as before. */
 inline uint32_t latencyGet(const clap_plugin_t* plugin) {
   const Instance* inst = self(plugin);
-  return inst->activated && HasLatency<SonoreDsp>::value ? inst->reportedLatency : dspLatency(inst->dsp);
+  return inst->activated && HasLatency<SonoreDsp>::value ? inst->reportedLatency : askLatency(inst->dsp);
 }
 inline const clap_plugin_latency_t kLatencyExt = {latencyGet};
 
@@ -3982,6 +4103,13 @@ inline uint32_t dspTail(const T& dsp) {
   }
 }
 
+/** [main-thread] dspTail() as a host asks for it, outside process(): 0 when the
+ *  DSP threw. */
+template <typename T>
+inline uint32_t askTail(const T& dsp) {
+  return unlessThrown((uint32_t) 0, [&] { return dspTail(dsp); });
+}
+
 /**
  * Tell the host the tail changed. From the AUDIO THREAD, which is the
  * interesting part.
@@ -4019,7 +4147,7 @@ inline void announceTailIfChanged(Instance* inst) {
 }
 
 inline uint32_t tailGet(const clap_plugin_t* plugin) {
-  return dspTail(self(plugin)->dsp);
+  return askTail(self(plugin)->dsp);
 }
 inline const clap_plugin_tail_t kTailExt = {tailGet};
 
@@ -4132,12 +4260,16 @@ inline bool pluginActivate(const clap_plugin_t* plugin, double sampleRate,
   discardEvents(inst);
   forgetHostNotes(inst);
   requeueWideMods(inst);
-  prepareDsp(inst); // the one place allocation is allowed
-  inst->bypass.prepare(sampleRate, maxFrames, dspLatency(inst->dsp), inst->mainChannels);
-  if (TakesSidechain<SonoreDsp>::value) inst->scSilence.assign(maxFrames > 0 ? maxFrames : 1, 0.0f);
-  if constexpr (TakesSidechain<SonoreDsp>::value && supportsDouble()) // see numAuxOutputs()
-    inst->scSilence64.assign(maxFrames > 0 ? maxFrames : 1, 0.0);
-  prepareSpareOutput(inst);
+  inst->activated = false; // and stays so when this fails
+  if (!makeReady(inst, [&] {
+        prepareDsp(inst); // the one place allocation is allowed
+        inst->bypass.prepare(sampleRate, maxFrames, dspLatency(inst->dsp), inst->mainChannels);
+        if (TakesSidechain<SonoreDsp>::value) inst->scSilence.assign(maxFrames > 0 ? maxFrames : 1, 0.0f);
+        if constexpr (TakesSidechain<SonoreDsp>::value && supportsDouble()) // see numAuxOutputs()
+          inst->scSilence64.assign(maxFrames > 0 ? maxFrames : 1, 0.0);
+        prepareSpareOutput(inst);
+      }))
+    return false;
   // The one moment changed() may be called.
   announceLatency(inst);
   inst->activated = true;
@@ -4446,7 +4578,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
       bypassCapture(inst->bypass, chans64, nch64, frames);
       inst->spectrumIn.push(chans64, nch64, frames); // what the DSP is about to hear
       trackNotes(inst->notes, ctx64.midi);
-      runDspCtx64(inst->dsp, ctx64, blockParams, demoClockOf(*inst));
+      if (canRunDsp(inst, ctx64)) runDspCtx64(inst->dsp, ctx64, blockParams, demoClockOf(*inst));
       bypassApply(inst->bypass, chans64, nch64, frames);
       guardOutputs(inst, chans64, nch64, auxBlocks64, nAux64, frames);
       inst->spectrumOut.push(chans64, nch64, frames);
@@ -4535,7 +4667,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
   // The spectrum feeds: nothing at all until a page asks for one.
   inst->spectrumIn.push(chans, nch, frames); // what the DSP is about to hear
   trackNotes(inst->notes, ctx.midi);
-  runDspCtx(inst->dsp, ctx, blockParams, demoClockOf(*inst));
+  if (canRunDsp(inst, ctx)) runDspCtx(inst->dsp, ctx, blockParams, demoClockOf(*inst));
   bypassApply(inst->bypass, chans, nch, frames);
   guardOutputs(inst, chans, nch, auxBlocks, nAux, frames);
   inst->spectrumOut.push(chans, nch, frames); // what the host hears
@@ -5162,16 +5294,17 @@ inline std::string uiTickScript(Instance& inst) {
     // bag at all.
     if (HasStateBag<SonoreDsp>::value) {
       StateBag bag;
-      saveDspState(inst.dsp, bag);
-      js += "window.sonore.__state(";
-      js += bagToJson(bag);
-      js += ");";
+      if (saveDspState(inst.dsp, bag)) {
+        js += "window.sonore.__state(";
+        js += bagToJson(bag);
+        js += ");";
+      }
     }
   }
 
   if (inst.pagePresets) js += userPresetScript(inst);
 
-  inst.meter.pushGr(dspGainReduction(inst.dsp));
+  inst.meter.pushGr(unlessThrown(0.0f, [&] { return dspGainReduction(inst.dsp); }));
   inst.meter.tickNow(); // the time that passed: a 33 ms timer does not tick every 33 ms
   char lv[40], db[40], vu[40], gr[40], meterCall[200];
   jsNumber(lv, sizeof(lv), (double) inst.meter.level());
@@ -6140,8 +6273,11 @@ static_assert(editordetail::HasOwnEditor<SonoreDsp>::value ||
 template <typename T>
 inline gfx::NativeEditor::ContentFactory customEditorFactory(T& dsp) {
   if constexpr (editordetail::HasOwnEditor<T>::value) {
+    // One that threw is none, and the generic editor opens.
     return [&dsp](const gfx::EditorHost& host) {
-      return std::unique_ptr<gfx::AudioProcessorEditor>(dsp.createEditor(host));
+      return unlessThrown(std::unique_ptr<gfx::AudioProcessorEditor>(), [&] {
+        return std::unique_ptr<gfx::AudioProcessorEditor>(dsp.createEditor(host));
+      });
     };
   } else {
     (void) dsp;
@@ -6444,9 +6580,8 @@ inline const clap_plugin_descriptor_t* factoryGetDescriptor(const clap_plugin_fa
 inline const clap_plugin_t* factoryCreate(const clap_plugin_factory*, const clap_host_t* host,
                                           const char* pluginId) {
   if (!pluginId || std::strcmp(pluginId, kDesc.id) != 0) return nullptr;
-  void* mem = ::sonore::detail::allocateAlignedBlock(sizeof(Instance), alignof(Instance));
-  if (!mem) return nullptr;
-  Instance* inst = new (mem) Instance();
+  Instance* inst = makeInBlock<Instance>();
+  if (!inst) return nullptr;
   inst->host = host;
   // CLAP is the format that simply hands it over: the host describes itself in
   // the struct it passes in. Copied rather than kept as pointers, because

@@ -9,7 +9,7 @@
 #     the project gave.
 #   * A definition or a library put on an LV2, an Android app or a
 #     sonore_add_plugin() target did not reach every compile of its source, or
-#     none.
+#     none; and a link option not every format.
 #   * A version of two numbers, project(... VERSION 1.1), was code 1 on Android
 #     and an error on a Mac.
 #   * The web view's loader was this computer's kind, not the plugin's.
@@ -113,12 +113,14 @@ target_compile_definitions(${named} PRIVATE EDITION=1 [==[NAMED=\"a, b\"]==])
 target_include_directories(${named} PRIVATE \"\${CMAKE_CURRENT_SOURCE_DIR}/the headers\")
 target_compile_options(${named} PRIVATE -DOPTION=1)
 target_link_directories(${named} PRIVATE \"\${CMAKE_CURRENT_SOURCE_DIR}/the libraries\")
+target_link_options(${named} PRIVATE -linking=1 -Wl,-Map=one.map -Wl,-map,one.map /PDB:one.pdb)
 foreach(t ${on} ${ARGN})
   file(GENERATE OUTPUT \"\${CMAKE_BINARY_DIR}/\${t}.\$<CONFIG>.txt\" CONTENT \"
 \$<TARGET_PROPERTY:\${t},COMPILE_DEFINITIONS>
 \$<TARGET_PROPERTY:\${t},INCLUDE_DIRECTORIES>
 \$<TARGET_PROPERTY:\${t},COMPILE_OPTIONS>
 \$<TARGET_PROPERTY:\${t},LINK_DIRECTORIES>
+\$<TARGET_PROPERTY:\${t},LINK_OPTIONS>
 \$<TARGET_GENEX_EVAL:\${t},\$<TARGET_PROPERTY:\${t},LINK_LIBRARIES>>\")
 endforeach()
 ")
@@ -135,9 +137,10 @@ endforeach()
     endif()
     list(GET written 0 written)
     file(READ "${written}" has)
-    set(all "EDITION=1" "NAMED=\"a, b\"" "FROM_CORE=1" "/the headers" "-DOPTION=1" "/the libraries" "core_library")
+    set(all "EDITION=1" "NAMED=\"a, b\"" "FROM_CORE=1" "/the headers" "-DOPTION=1" "/the libraries" "core_library"
+            "-linking=1")
     if(NOT t IN_LIST on)
-      set(all "core_library")
+      set(all "core_library" "-linking=1")
     endif()
     foreach(wanted IN LISTS all)
       string(FIND "${has}" "${wanted}" at)
@@ -145,6 +148,12 @@ endforeach()
         message(FATAL_ERROR "on ${system}, after ${calls}\n${wanted} on ${named} did not reach ${t}, which has:${has}")
       endif()
     endforeach()
+    # A file the linker writes is one target's, and so is what a module exports.
+    string(REGEX MATCHALL "version-script|exported_symbols_list" exports "${has}")
+    list(LENGTH exports exports)
+    if(NOT t STREQUAL named AND (has MATCHES "one[.](map|pdb)" OR exports GREATER 1))
+      message(FATAL_ERROR "${t} was given what is ${named}'s own alone:${has}")
+    endif()
     if(t MATCHES "AAX|AUv3" AND has MATCHES "SONORE_BUILD_VST3")
       message(FATAL_ERROR "${t} is built as a VST3 too, because ${named} is one:${has}")
     endif()

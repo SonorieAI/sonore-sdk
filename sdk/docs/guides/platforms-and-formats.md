@@ -111,6 +111,21 @@ once, and for a phone, where there is no `MyPlugin` target, write
 `link_libraries(mylib)` before the `sonore_add_` calls. On Linux a static library
 that goes into a plugin has to be built with `POSITION_INDEPENDENT_CODE ON`.
 
+Compile and link options go there too, so a pair like `-fsanitize=undefined` in
+`target_compile_options` and `target_link_options` reaches every format. A link
+option that names a file to write (a map, a PDB) stays with the target it is put on.
+
+One kind of library goes somewhere else: an `INTERFACE` library that has source
+files, `target_sources(mylib INTERFACE dsp.cpp)`. CMake compiles its files again in
+every target that links it. On `MyPlugin`, or in `link_libraries()`, each of its
+functions is then in the plugin twice, and the linker stops with "multiple
+definition" (LNK2005 on Windows). Put it on the object all the formats share, and
+on the AUv3 and the AAX, which are compiled on their own, if you build them:
+
+```cmake
+target_link_libraries(MyPlugin_objects PRIVATE mylib)
+```
+
 ## AAX, for Pro Tools
 
 Pro Tools loads AAX and nothing else. The format's SDK is Avid's: they give it

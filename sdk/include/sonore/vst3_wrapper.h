@@ -1232,9 +1232,12 @@ inline Steinberg_tresult applyStateBytes(Plugin* self, const std::vector<uint8_t
 
 inline Steinberg_tresult readState(Plugin* self, Steinberg_IBStream* stream) {
   if (!stream) return Steinberg_kInvalidArgument;
-  std::vector<uint8_t> bytes;
-  readWholeStream(stream, bytes);
-  return applyStateBytes(self, bytes, presetFileOf(stream));
+  // Held whole and copied, before loadStateBody() is there to catch anything.
+  return clapwrap::unlessThrown((Steinberg_tresult) Steinberg_kResultFalse, [&] {
+    std::vector<uint8_t> bytes;
+    readWholeStream(stream, bytes);
+    return applyStateBytes(self, bytes, presetFileOf(stream));
+  });
 }
 
 // ── IComponent ───────────────────────────────────────────────────────────────
@@ -1407,32 +1410,38 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE componentSetActive(void* self,
     // Whatever was queued for a block before this activation is not for one
     // after it.
     clapwrap::discardEvents(&plugin->shared);
-    clapwrap::prepareDsp(&plugin->shared); // the one place allocation is allowed
-    plugin->noteIds.clear();
-    plugin->played = false;
-    // The host reads getLatencySamples after activating, so whatever the DSP
-    // says now is what the host already knows. Unseeded, the first parameter
-    // poll compared it with zero and sent restartComponent(kLatencyChanged)
-    // for every plugin with latency -- an engine restart per instance at
-    // project load, for nothing.
-    plugin->shared.reportedLatency = clapwrap::dspLatency(plugin->shared.dsp);
-    // Sized to the block the DSP was prepared for, which is the most process()
-    // hands it. A host that set up with no maximum got a one-sample silence
-    // here and a 128-frame DSP.
-    plugin->shared.bypass.prepare(plugin->sampleRate, plugin->shared.maxFrames,
-                                  plugin->shared.reportedLatency, plugin->shared.mainChannels,
-                                  clapwrap::HasLatency<SonoreDsp>::value
-                                      ? clapwrap::BypassState::roomFor(plugin->shared.reportedLatency,
-                                                                       plugin->sampleRate)
-                                      : 0);
-    if (clapwrap::TakesSidechain<SonoreDsp>::value) {
-      const size_t n = (size_t) plugin->shared.maxFrames;
-      plugin->shared.scSilence.assign(n, 0.0f);
-      if (clapwrap::supportsDouble()) plugin->shared.scSilence64.assign(n, 0.0);
+    const bool ready = clapwrap::makeReady(&plugin->shared, [plugin] {
+      clapwrap::prepareDsp(&plugin->shared); // the one place allocation is allowed
+      plugin->noteIds.clear();
+      plugin->played = false;
+      // The host reads getLatencySamples after activating, so whatever the DSP
+      // says now is what the host already knows. Unseeded, the first parameter
+      // poll compared it with zero and sent restartComponent(kLatencyChanged)
+      // for every plugin with latency -- an engine restart per instance at
+      // project load, for nothing.
+      plugin->shared.reportedLatency = clapwrap::dspLatency(plugin->shared.dsp);
+      // Sized to the block the DSP was prepared for, which is the most process()
+      // hands it. A host that set up with no maximum got a one-sample silence
+      // here and a 128-frame DSP.
+      plugin->shared.bypass.prepare(plugin->sampleRate, plugin->shared.maxFrames,
+                                    plugin->shared.reportedLatency, plugin->shared.mainChannels,
+                                    clapwrap::HasLatency<SonoreDsp>::value
+                                        ? clapwrap::BypassState::roomFor(plugin->shared.reportedLatency,
+                                                                         plugin->sampleRate)
+                                        : 0);
+      if (clapwrap::TakesSidechain<SonoreDsp>::value) {
+        const size_t n = (size_t) plugin->shared.maxFrames;
+        plugin->shared.scSilence.assign(n, 0.0f);
+        if (clapwrap::supportsDouble()) plugin->shared.scSilence64.assign(n, 0.0);
+      }
+      clapwrap::prepareSpareOutput(&plugin->shared);
+      // As much as sixteen full pieces send.
+      if (kDesc.producesMidi) plugin->sysexOut.assign((size_t) MidiBuffer::kSysexCapacity * 16, 0);
+    });
+    if (!ready) {
+      plugin->active = false;
+      return Steinberg_kResultFalse;
     }
-    clapwrap::prepareSpareOutput(&plugin->shared);
-    // As much as sixteen full pieces send.
-    if (kDesc.producesMidi) plugin->sysexOut.assign((size_t) MidiBuffer::kSysexCapacity * 16, 0);
   }
   return Steinberg_kResultOk;
 }
@@ -1525,7 +1534,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorCanProcessSampleSize(
 }
 
 static Steinberg_uint32 SMTG_STDMETHODCALLTYPE processorGetLatencySamples(void* self) {
-  return clapwrap::dspLatency(ownerOfProcessor(self)->shared.dsp);
+  return clapwrap::askLatency(ownerOfProcessor(self)->shared.dsp);
 }
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorSetupProcessing(
@@ -1566,7 +1575,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorSetProcessing(void* sel
 }
 
 static Steinberg_uint32 SMTG_STDMETHODCALLTYPE processorGetTailSamples(void* self) {
-  const uint32_t tail = clapwrap::dspTail(ownerOfProcessor(self)->shared.dsp);
+  const uint32_t tail = clapwrap::askTail(ownerOfProcessor(self)->shared.dsp);
   return tail >= 2147483647u ? 0xFFFFFFFFu : tail; // Vst::kInfiniteTail
 }
 
@@ -2152,7 +2161,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
       clapwrap::bypassCapture(plugin->shared.bypass, chans64, nch64, (uint32_t) frames);
       plugin->shared.spectrumIn.push(chans64, nch64, (uint32_t) frames);
       trackNotes(plugin->shared.notes, ctx64.midi);
-      clapwrap::runDspCtx64(plugin->shared.dsp, ctx64, plugin->shared.paramsBlock,
+      if (clapwrap::canRunDsp(&plugin->shared, ctx64))
+        clapwrap::runDspCtx64(plugin->shared.dsp, ctx64, plugin->shared.paramsBlock,
                               clapwrap::demoClockOf(plugin->shared));
       emitVst3Readouts(plugin, data, frames);
       emitVst3MidiOut(plugin, data, frames);
@@ -2229,7 +2239,8 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
                      nullptr, // no event for a note's end
                      nullptr}; // nor for modulating one
   trackNotes(plugin->shared.notes, ctx.midi);
-  clapwrap::runDspCtx(plugin->shared.dsp, ctx, plugin->shared.paramsBlock, clapwrap::demoClockOf(plugin->shared));
+  if (clapwrap::canRunDsp(&plugin->shared, ctx))
+    clapwrap::runDspCtx(plugin->shared.dsp, ctx, plugin->shared.paramsBlock, clapwrap::demoClockOf(plugin->shared));
 
   emitVst3Readouts(plugin, data, frames);
   emitVst3MidiOut(plugin, data, frames);
@@ -3174,7 +3185,7 @@ inline void notifyLatencyIfChanged(Plugin* plugin) {
   // condition (C4127) for a DSP with no latency, and /W4 /WX stops on it.
   if constexpr (clapwrap::HasLatency<SonoreDsp>::value) {
     if (!plugin->handler || !plugin->active) return;
-    const uint32_t latency = clapwrap::dspLatency(plugin->shared.dsp);
+    const uint32_t latency = clapwrap::askLatency(plugin->shared.dsp);
     if (latency == plugin->shared.reportedLatency) return;
     plugin->shared.reportedLatency = latency;
     plugin->handler->lpVtbl->restartComponent(plugin->handler,
@@ -3655,9 +3666,8 @@ inline Steinberg_Vst_IEditControllerVtbl& controllerVtbl() {
 }
 
 inline Plugin* createPlugin() {
-  void* memory = ::sonore::detail::allocateAlignedBlock(sizeof(Plugin), alignof(Plugin));
-  if (!memory) return nullptr;
-  Plugin* plugin = new (memory) Plugin();
+  Plugin* plugin = clapwrap::makeInBlock<Plugin>();
+  if (!plugin) return nullptr;
   plugin->component.lpVtbl = &componentVtbl();
   plugin->component.owner = plugin;
   plugin->processor.lpVtbl = &processorVtbl();

@@ -389,6 +389,13 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, the sidechain, aux outputs, MPE expression, offline flag. Each is asked for as well (below) |
 | `process(AudioBlock<double>& io, const float* p)` | 64-bit processing where the host offers it; the toolkit's processors have double forms (`BiquadT<double>`, `DelayLine<N, double>`, `Oversampler<2, 33, double>`, ...) for a DSP written as a template |
 
+A hook the host is waiting on outside `process()` may throw, and so may the
+struct's constructor and `prepare()`: when there is no memory for a table, say.
+The host is told what failed (the plugin was not created, not activated, or the
+session not saved or not loaded) and goes on; LV2 has no such answer for
+`prepare()`, and plays silence until it is prepared again. What `process()`
+throws is not caught, nor what the hooks asked around each block throw.
+
 The forms of `process()` are alternatives, not additions: a block is handed to
 one of them. For more than one of MIDI, a sidechain and aux outputs, declare the
 `ProcessContext` form. It says which inputs and outputs it wants:
@@ -615,8 +622,8 @@ the same `plugin.cpp` becomes whichever format the target is. `VERSION` in
 Audio Unit; CLAP, VST3 and LV2 report the descriptor's `version`, so keep the two
 the same.
 
-**Definitions, include folders and libraries of your own** go on the target
-that has the plugin's name, after the call that makes it:
+**Definitions, include folders, options and libraries of your own** go on the
+target that has the plugin's name, after the call that makes it:
 
 ```cmake
 target_compile_definitions(MyPlugin PRIVATE MY_EDITION=2)
@@ -632,7 +639,18 @@ standalone and `sonore_add_rt_test()` compile the source on their own and take t
 settings; what everything shares is shorter as `add_compile_definitions()`,
 `include_directories()` and `link_libraries()` before the calls, which also serves
 a phone, where there is no `MyPlugin` target. Name every source file in `SOURCES`.
-On Linux a static library needs `POSITION_INDEPENDENT_CODE ON`.
+On Linux a static library needs `POSITION_INDEPENDENT_CODE ON`. A link option that
+names a file to write (a map, a PDB) stays with the one target it is put on.
+
+An `INTERFACE` library that has source files (`target_sources(mylib INTERFACE dsp.cpp)`)
+is the exception. CMake compiles its files again in every target that links it, so
+on `MyPlugin`, or in `link_libraries()`, each function is there twice and no format
+links. Put it on the object the formats share, and on the AUv3 and the AAX, which
+have none, if you build them:
+
+```cmake
+target_link_libraries(MyPlugin_objects PRIVATE mylib)
+```
 
 `BUNDLE_ID` is what macOS knows a bundle by: an installer updates the bundle with
 the same one. `sonore_add_plugin` gives it to the Audio Units as it is, and to
