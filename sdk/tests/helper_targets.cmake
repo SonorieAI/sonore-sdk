@@ -9,7 +9,7 @@
 #     the project gave.
 #   * A definition or a library put on an LV2, an Android app or a
 #     sonore_add_plugin() target did not reach every compile of its source, or
-#     none; and a link option not every format.
+#     none; and a link option not every format, or half of one.
 #   * A version of two numbers, project(... VERSION 1.1), was code 1 on Android
 #     and an error on a Mac.
 #   * The web view's loader was this computer's kind, not the plugin's.
@@ -178,6 +178,44 @@ _settings_reach(ANDROID "sonore_add_standalone(One SOURCES plugin.cpp UI_DIR ui)
 _targets_of(UNIX "sonore_add_plugin(One SOURCES plugin.cpp CLAP One VST3 OneVST3)
 sonore_add_ui(One DIR ui ENTRY index.html)"
   "\"One_objects COMPILE_DEFINITIONS SONORE_UI_ASSETS_HEADER=.*/One_objects/\"")
+
+# ── A link option in two words is forwarded whole or not at all ──
+# The name of a map file went no further than its own target, and the -Xlinker
+# in front of it did: it took the next word of the VST3's link line, -shared.
+# What is no half of such a pair still goes to every format.
+file(WRITE "${WORK}/as.cmake" "function(_forwards name wanted)
+  sonore_add_plugin(\${name} SOURCES plugin.cpp CLAP \${name} VST3 \${name}VST3)
+  target_link_options(\${name} PRIVATE \${ARGN})
+  file(GENERATE OUTPUT \"\${CMAKE_BINARY_DIR}/\${name}.\$<CONFIG>.txt\"
+    CONTENT \"\${wanted}\n\$<FILTER:\$<TARGET_PROPERTY:\${name}VST3,LINK_OPTIONS>,EXCLUDE,VST3_exports|^-Wl.-Bsymbolic$>\")
+endfunction()
+_forwards(MapWord \"-fsanitize=undefined\" -fsanitize=undefined -Xlinker -Map=one.map)
+_forwards(ScriptWord \"\" -Xlinker --version-script=one.map)
+_forwards(SymbolicWord \"--coverage\" -Xlinker -Bsymbolic --coverage)
+_forwards(PdbWord \"\" -Xlinker /PDB:one.pdb)
+_forwards(CommaWords \"-pthread\" -Wl,-Map -Wl,one.map -pthread)
+_forwards(ListWords \"LINKER:-dead_strip\" -exported_symbols_list one.txt LINKER:-dead_strip)
+_forwards(Harmless \"-Xlinker;--as-needed;-Wl,-z;-Wl,defs\" -Xlinker --as-needed -Wl,-z -Wl,defs)
+_forwards(OneItem \"-Xlinker;--as-needed\" \"SHELL:-Xlinker -Map=one.map\" LINKER:-Map=one.map -Wl,-Map=/a/my-map -Xlinker --as-needed)
+_forwards(ForMsvc \"/OPT:REF\" /PDB:one.pdb /OPT:REF /MAP:one.map)
+")
+file(REMOVE_RECURSE "${WORK}/UNIX")
+execute_process(COMMAND ${configure} -B "${WORK}/UNIX" "-DAS=UNIX"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "the link options in two words (${rc}):\n${out}")
+endif()
+foreach(name MapWord ScriptWord SymbolicWord PdbWord CommaWords ListWords Harmless OneItem ForMsvc)
+  file(GLOB written "${WORK}/UNIX/${name}.*.txt")
+  list(GET written 0 written)
+  file(READ "${written}" is)
+  string(REGEX MATCH "^([^\n]*)\n(.*)$" is "${is}")
+  set(wanted "${CMAKE_MATCH_1}")
+  set(is "${CMAKE_MATCH_2}")
+  if(NOT is STREQUAL wanted)
+    message(FATAL_ERROR "${name}: the VST3 is linked with \"${is}\", not \"${wanted}\"")
+  endif()
+endforeach()
 
 # ── A version with fewer numbers than three ──
 file(WRITE "${WORK}/codes.cmake" "include(\"${SDK}/cmake/SonoreSDKHelpers.cmake\")

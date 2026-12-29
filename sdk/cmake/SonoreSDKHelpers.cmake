@@ -153,8 +153,18 @@ function(_sonore_same_libraries NAMED LINKED SCOPE)
   target_link_directories(${LINKED} ${SCOPE} "$<TARGET_PROPERTY:${NAMED},LINK_DIRECTORIES>")
   # Not what a module exports, which each has of its own (_sonore_plugin_exports),
   # nor the name of a file the linker writes, which they would all write.
+  set(_all "$<TARGET_PROPERTY:${NAMED},LINK_OPTIONS>")
+  set(_file "[/-]([Mm][Aa][Pp]|[Pp][Dd][Bb]|[Ii][Mm][Pp][Ll][Ii][Bb]):")
+  set(_shared "$<FILTER:${_all},EXCLUDE,version-script|exported_symbol|-Bsymbolic|-Map|-map[^-a-z]|${_file}>")
+  # The filter sees one word at a time, and such an option can be two: -Xlinker
+  # and -Map=a.map, or -exported_symbols_list and a.txt. Half of one is worse
+  # than all of it. A lone -Xlinker took the next word of the VST3's link line,
+  # -shared, and it built and did not load. So where one is in two words, only
+  # what cannot be the other half goes on.
+  set(_after_xlinker "$<AND:$<IN_LIST:-Xlinker,${_all}>,$<BOOL:$<FILTER:${_all},INCLUDE,^(--?version-script|--?(un)?exported_symbol|-Bsymbolic|--?Map|--?map[^-a-z]|${_file})>>>")
+  set(_before_value "$<BOOL:$<FILTER:${_all},INCLUDE,(^|[^-A-Za-z0-9_/.])--?(version-script|(un)?exported_symbols?(_list)?|Map|map)$>>")
   target_link_options(${LINKED} ${SCOPE}
-    "$<FILTER:$<TARGET_PROPERTY:${NAMED},LINK_OPTIONS>,EXCLUDE,version-script|exported_symbol|-Bsymbolic|-Map|-map[^-a-z]|[/-]([Mm][Aa][Pp]|[Pp][Dd][Bb]|[Ii][Mm][Pp][Ll][Ii][Bb]):>")
+    "$<IF:$<OR:${_after_xlinker},${_before_value}>,$<FILTER:${_shared},INCLUDE,^(SHELL:|LINKER:|-fsanitize|-fprofile|-fcoverage|-flto|-fuse-ld|-pthread$|--coverage$)>,${_shared}>")
 endfunction()
 
 # ── What a Mac bundle is called ──────────────────────────────────────────────

@@ -114,6 +114,9 @@ that goes into a plugin has to be built with `POSITION_INDEPENDENT_CODE ON`.
 Compile and link options go there too, so a pair like `-fsanitize=undefined` in
 `target_compile_options` and `target_link_options` reaches every format. A link
 option that names a file to write (a map, a PDB) stays with the target it is put on.
+Write an option and its value as one item, `"SHELL:-Xlinker -Map=my.map"` or
+`"LINKER:-Map=my.map"`. As two, `-Xlinker -Map=my.map`, only the options beside it
+that cannot be a part of it, such as `-fsanitize=undefined`, reach the other formats.
 
 One kind of library goes somewhere else: an `INTERFACE` library that has source
 files, `target_sources(mylib INTERFACE dsp.cpp)`. CMake compiles its files again in
