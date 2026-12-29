@@ -1021,7 +1021,14 @@ public:
   /** Clear tails, voices and filter state. With audio stopped, or from the
    *  thread that calls process() -- never beside a process() call. A format
    *  whose reset belongs to the audio thread (CLAP) applies it at the start
-   *  of the next process() call. */
+   *  of the next process() call.
+   *
+   *  LV2 and LADSPA have none. There it is the plugin's own deactivate() and
+   *  activate(): inside the next process() call that finds no saveState(),
+   *  loadState() or work of the plugin's worker under way (LV2), or here
+   *  (LADSPA). Neither format says that activate() is fit for the audio
+   *  thread, and some plugins allocate in it: a host that must not risk
+   *  that resets these with audio stopped. */
   virtual void reset() = 0;
   /** [audio-thread] One block of at most the maxBlockSize given to prepare().
    *  A longer block, or one before prepare(), is not processed: `io` is left
@@ -9137,12 +9144,14 @@ private:
   static constexpr int kGateFree = 0, kGateRunning = 1, kGateRestoring = 2;
   std::atomic<int> gate_{kGateFree};
   /** reset() was asked for: the next block that has the instance, with no
-   *  work() under way, deactivates and activates it first. */
+   *  work() or save() under way, deactivates and activates it first. */
   std::atomic<bool> resetPending_{false};
   /** A restore is waiting for the instance, or has it. */
   std::atomic<bool> restoreWanted_{false};
   /** Held by the worker around each work(), and by a restore(). */
   std::mutex workRunning_;
+  /** Held around the state extension's save(). */
+  mutable std::mutex saving_;
 
   /** [audio thread] After each run(): the answers that are ready, in the
    *  order they were given, then end_run(). */
@@ -9534,11 +9543,12 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
                                      std::memory_order_relaxed))
     return;
   // A reset asked for (reset()), now that the block has the instance: with
-  // the worker held off too, or at the next block if a work() is under way.
-  // Tried, never waited for, on this thread.
+  // the worker and a save() held off too, or at the next block if one is
+  // under way. Tried, never waited for, on this thread.
   if (resetPending_.load(std::memory_order_acquire)) {
     std::unique_lock<std::mutex> alone(workRunning_, std::try_to_lock);
-    if (alone.owns_lock()) {
+    std::unique_lock<std::mutex> unsaved(saving_, std::try_to_lock);
+    if (alone.owns_lock() && unsaved.owns_lock()) {
       resetPending_.store(false, std::memory_order_relaxed);
       if (descriptor_->deactivate) descriptor_->deactivate(handle_);
       if (descriptor_->activate) descriptor_->activate(handle_);
@@ -9763,6 +9773,9 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
   std::vector<StateProperty> properties;
   const LV2_State_Interface* state = stateInterface();
   if (state && state->save && handle_) {
+    // The extension lets it run beside a run() or a work(), but not beside
+    // the instantiation class, which a reset's activate() is in.
+    std::lock_guard<std::mutex> alone(saving_);
     state->save(handle_, storeProperty, &properties, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE,
                 stateFeatures_);
   } else if (!handle_) {

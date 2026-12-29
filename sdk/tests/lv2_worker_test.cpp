@@ -35,11 +35,15 @@
 // Heap blocks still live, counted while g_countHeap is set: what an
 // instance's life leaves behind (see the dropped-answer check at the end).
 static std::atomic<long> g_heapLive{0};
+static std::atomic<long> g_heapTaken{0}; // and every one asked for meanwhile
 static std::atomic<bool> g_countHeap{false};
 void* operator new(size_t size) {
   void* p = std::malloc(size ? size : 1);
   if (!p) throw std::bad_alloc();
-  if (g_countHeap.load(std::memory_order_relaxed)) ++g_heapLive;
+  if (g_countHeap.load(std::memory_order_relaxed)) {
+    ++g_heapLive;
+    ++g_heapTaken;
+  }
   return p;
 }
 void operator delete(void* p) noexcept {
@@ -252,6 +256,26 @@ int main() {
     deliverResponses(worker, handle);
     check(plugin->uiStateJson.find("after.wav") != std::string::npos,
           "...while a load made after it is shown when it is answered");
+  }
+
+  // ── A reset, which in LV2 is deactivate() and activate() ───────────────
+  //
+  // A host makes the two on its audio thread, between two runs. They rebuilt
+  // the interface's state each time: the DSP's saveState(), and its JSON.
+  {
+    g_countHeap = true;
+    g_heapTaken = 0;
+    d->deactivate(handle);
+    d->activate(handle);
+    const long taken = g_heapTaken.exchange(0);
+    g_countHeap = false;
+    g_heapLive = 0;
+    char line[160];
+    std::snprintf(line, sizeof(line), "a plugin deactivated and activated again allocates nothing (%ld allocations)",
+                  taken);
+    check(taken == 0, line);
+    check(plugin->uiStateJson.find("after.wav") != std::string::npos,
+          "...and its interface still shows the file it has");
   }
 
   // ── The worker loading while the host saves and restores ───────────────
