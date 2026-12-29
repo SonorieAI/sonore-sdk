@@ -42,6 +42,9 @@ static const sonore::PluginDescriptor kDesc = describe();
 
 #include <sonore/clap_wrapper.h>
 #include <sonore/standalone.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
 
 namespace sonore {
 namespace standalone {
@@ -131,6 +134,30 @@ int main() {
   }
   hub.stopAll();
   check(!audio.defaultMoved(), "and nothing open has nowhere to go");
+
+  // --play for a minute, and Ctrl+C: the end comes at once, and it is the
+  // program's own, which is when --midi-out-file is written.
+  {
+    Options opt;
+    opt.playOnly = true;
+    opt.seconds = 60.0;
+    std::thread terminal([] {
+      plays();
+#if defined(_WIN32)
+      consoleAsksToEnd(CTRL_C_EVENT); // as Windows calls it, on a thread that is not the program's
+#else
+      kill(getpid(), SIGINT);
+#endif
+    });
+    const auto start = std::chrono::steady_clock::now();
+    const int result = runInteractive(*app, opt);
+    terminal.join();
+    check(result == 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(30),
+          "asked to end while it plays, it ends by itself");
+#if defined(_WIN32)
+    check(!consoleAsksToEnd(CTRL_C_EVENT), "asked again, it is ended by Windows");
+#endif
+  }
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -9,6 +9,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <vector>
+
+#if defined(SONORE_X11_HEADERS)
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "temp_path.h"
+#endif
 
 namespace {
 int g_failures = 0;
@@ -16,10 +26,97 @@ int g_failures = 0;
   std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
   if (!ok) ++g_failures;
 }
+
+#if defined(SONORE_X11_HEADERS)
+/** The program as somebody starts it, with --midi-out-file `path`. */
+int program(const char* path) {
+  using namespace sonore::standalone;
+  static App app;
+  sonore::midiout::FileSink recording(path); // as in main(): exit() does not come by it
+  recording.startLive();
+  app.midiSink = &recording;
+  const int result = runInteractive(app, Options());
+  finishMidiOut(app);
+  return result;
+}
+
+/** The window of process `pid` that is on the screen, or none. */
+::Window windowOf(::Display* d, ::Window at, long pid) {
+  const auto& x = sonore::gfx::x11::xlib();
+  using Tree = int (*)(::Display*, ::Window, ::Window*, ::Window*, ::Window**, unsigned*);
+  static const Tree tree = (Tree) dlsym(RTLD_DEFAULT, "XQueryTree");
+  ::Atom type = 0;
+  int format = 0;
+  unsigned long count = 0, left = 0;
+  unsigned char* data = nullptr;
+  bool its = false;
+  if (x.XGetWindowProperty(d, at, x.XInternAtom(d, "_NET_WM_PID", 0), 0, 1, 0, 6 /*XA_CARDINAL*/, &type, &format,
+                           &count, &left, &data) == 0 && data) {
+    its = count == 1 && *(const long*) (const void*) data == pid;
+    x.XFree(data);
+  }
+  ::XWindowAttributes a{};
+  if (its && x.XGetWindowAttributes(d, at, &a) && a.map_state == IsViewable) return at;
+  ::Window root = 0, parent = 0, *children = nullptr, found = 0;
+  unsigned n = 0;
+  if (!tree || !tree(d, at, &root, &parent, &children, &n)) return 0;
+  for (unsigned i = 0; i < n && !found; ++i) found = windowOf(d, children[i], pid);
+  if (children) x.XFree(children);
+  return found;
+}
+
+/** The program is ended from outside while its window is up, by `signal`, or
+ *  with 0 by the X server hanging up on it: does the recording survive, and
+ *  the sound, and does it end with `code`? */
+bool keepsWhatItHas(::Display* d, int signal, int code) {
+  const auto& x = sonore::gfx::x11::xlib();
+  const std::string recording = sonoretest::tempPath("ended.mid");
+  const std::string session = sonore::standalone::sessionPath();
+  std::remove(recording.c_str());
+  std::remove(session.c_str());
+  std::fflush(stdout);
+  const pid_t child = fork();
+  if (child == 0) {
+    setenv("ALSA_CONFIG_PATH", "/dev/null", 1); // no sound card
+    setenv("JACK_NO_START_SERVER", "1", 1);
+    setenv("JACK_DEFAULT_SERVER", "sonore-test-none", 1);
+    for (const int s : {SIGINT, SIGTERM, SIGHUP}) ::signal(s, SIG_DFL);
+    execl("/proc/self/exe", "standalone", "--window", recording.c_str(), (char*) nullptr);
+    _exit(127);
+  }
+  ::Window window = 0;
+  for (int i = 0; i < 1000 && !window; ++i) {
+    usleep(10000);
+    sonore::gfx::x11::ErrorTrap trap(d); // a window can go while it is asked about
+    window = windowOf(d, RootWindow(d, x.XDefaultScreen(d)), (long) child);
+  }
+  if (signal || !window) {
+    kill(child, window ? signal : SIGKILL);
+  } else if (const auto hangUp = (int (*)(::Display*, ::XID)) dlsym(RTLD_DEFAULT, "XKillClient")) {
+    hangUp(d, window);
+    x.XFlush(d);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  sonore::MidiFileData made;
+  std::vector<uint8_t> sound;
+  const bool wrote = sonore::readMidiFile(recording.c_str(), &made);
+  const bool kept = sonore::standalone::readSession(session, sound) && !sound.empty();
+  std::printf("       %s: %s %d, the recording %s, the sound %s\n", signal ? strsignal(signal) : "the X server hangs up",
+              WIFEXITED(status) ? "exit code" : "ended by signal", WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status),
+              wrote ? "written" : "lost", kept ? "kept" : "lost");
+  return window && WIFEXITED(status) && WEXITSTATUS(status) == code && wrote && kept;
+}
+#endif
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
   using namespace sonore::standalone;
+#if defined(SONORE_X11_HEADERS)
+  if (argc == 3 && std::string(argv[1]) == "--window") return program(argv[2]); // keepsWhatItHas()
+#endif
+  (void) argc;
+  (void) argv;
   std::printf("A standalone showing the plugin's own editor\n");
 #if defined(__APPLE__)
   using sonore::cocoa::cls;
@@ -36,6 +133,9 @@ int main() {
     std::printf("SKIP: no X display\n");
     return 0;
   }
+  // Whoever runs this keeps the sound and the devices they have.
+  setenv("HOME", sonoretest::tempPath("home"), 1);
+  setenv("XDG_CONFIG_HOME", sonoretest::tempPath("config"), 1);
 #endif
 
 #if defined(__APPLE__) || defined(SONORE_X11_HEADERS)
@@ -210,6 +310,10 @@ int main() {
   msg<void>(pool, sel_registerName("drain"));
 #else
   frame.close();
+  // The whole program, ended by something other than its window.
+  check(keepsWhatItHas(display, SIGINT, 0), "Ctrl+C ends it as closing the window does");
+  check(keepsWhatItHas(display, SIGTERM, 0), "and so does the end of the login");
+  check(keepsWhatItHas(display, 0, 1), "what it has is kept when the X server goes, too");
   x.XCloseDisplay(display);
 #endif
 #if defined(__APPLE__)

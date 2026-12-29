@@ -46,6 +46,12 @@ typedef struct {
 } sigset_t;
 extern "C" int sigemptyset(sigset_t*);
 extern "C" int sigaddset(sigset_t*, int);
+struct sigaction {
+  void (*sa_handler)(int);
+  sigset_t sa_mask;
+  int sa_flags;
+};
+extern "C" int sigaction(int, const struct sigaction*, struct sigaction*);
 #define SIGHUP 1
 #define SIGQUIT 3
 #define SIGKILL 9
@@ -55,11 +61,15 @@ extern "C" int sigaddset(sigset_t*, int);
 #define SIGCHLD 20
 #define SIGUSR1 30
 #define SIGUSR2 31
+#define SA_RESTART 0x0002
+#define SA_RESETHAND 0x0004
 #define O_NONBLOCK 0x0004
 #else
 #define SIGCHLD 17
 #define SIGUSR1 10
 #define SIGUSR2 12
+#define SA_RESTART 0x10000000
+#define SA_RESETHAND ((int) 0x80000000)
 #define O_NONBLOCK 04000
 #endif
 #define F_GETFD 1

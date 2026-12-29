@@ -108,9 +108,9 @@ const NOT_A_CAPABILITY = new Set([
   // "Android app" and "iOS app" rows are made of. RemoteIo is the one unit
   // the "AudioIODevice (iOS)" row's two classes share.
   "ActivityState", "Runtime", "RemoteIo",
-  // The standalone's per-block buffers, owned by its App: the "standalone app"
-  // row is what somebody looks for.
-  "StandaloneScratch", "FileDelays",
+  // The standalone's per-block buffers, owned by its App, and what it does when
+  // the X server goes: the "standalone app" row is what somebody looks for.
+  "StandaloneScratch", "FileDelays", "DisplayLoss",
   // The CLAP and VST3 wrappers' views of one piece of a block longer than the
   // host promised -- its events, parameter queues and buses, offset to where
   // the piece starts: what the format rows are made of, nothing to look for.
