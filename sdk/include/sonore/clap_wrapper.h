@@ -5576,9 +5576,11 @@ inline bool userPresetAction(Instance* inst, const BridgeMessage& msg, std::stri
   // and one that is not in the list is no file of this plugin's.
   presets.rescan();
   int at = presets.store().indexOfFileName(msg.purpose);
-  if (at < 0) {
+  if (at < 0 || msg.purpose.find("\xEF\xBF\xBD") != std::string::npos) {
     // On Linux a file's name can be bytes that are not UTF-8, and the page has
-    // it repaired. Only when one file alone reads that way: two may.
+    // it repaired. Only when one file alone reads that way: two may, and one
+    // of them can be a copy whose name was repaired by another program.
+    at = -1;
     const auto& entries = presets.store().entries();
     for (size_t i = 0; i < entries.size(); ++i) {
       if (pathio::wellFormedUtf8(entries[i].fileName) != msg.purpose) continue;

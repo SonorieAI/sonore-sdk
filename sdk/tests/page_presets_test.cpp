@@ -300,7 +300,7 @@ static void badNames(clapwrap::Instance& inst) {
   inst.params[0] = 0.9f;
   say("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"Pad\"}");
   const std::string folder = store.folder();
-  const std::string bad = joinPath(folder, "Caf\xe9.sonorepreset"), other = joinPath(folder, "Caf\xe8.sonorepreset");
+  const std::string bad = joinPath(folder, "Caf\xe9.sonorepreset"), other = joinPath(folder, "Caf\xEF\xBF\xBD.sonorepreset");
   if (std::rename(joinPath(folder, "Pad.sonorepreset").c_str(), bad.c_str()) != 0) {
     std::printf("  ---- no such name on this disk: not exercised ----\n");
     return say("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Pad.sonorepreset\",\"flag\":1}");
