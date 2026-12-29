@@ -199,7 +199,8 @@ sidechain that is not fed for a block hears silence.
   The plugin goes on running, so this saves no processor time;
 - `setOffline()` tells every plugin in it of an export;
 - `setTransport()` tells every plugin in it, one behind a latency the time of the
-  music that reaches it.
+  music that reaches it: the turn of a loop, a change of tempo and a stop get there
+  as late as the audio does.
 
 `gfx/plugin_list.h` is the table a host shows of the plugins it knows about.
 
