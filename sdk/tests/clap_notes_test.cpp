@@ -655,12 +655,18 @@ int main() {
     runBlock(plugin);
     const int struckAgain = pressures();
     const bool named = g_expressions.size() == 1;
+    // Nor once the old note has ended too and its id is nobody's.
+    for (auto& slot : sonore::clapwrap::self(plugin)->noteIds)
+      if (slot.id == 9) slot.id = -1;
+    expressions[0].key = 67;
+    expressions[0].channel = 2;
+    const int ended = pressures();
     expressions[0].note_id = 10;
     const int its = pressures();
     std::snprintf(line, sizeof(line),
-                  "a released note's pressure is no aftertouch for the note that has its key now (%d before it, %d, and its own %d)",
-                  inRelease, struckAgain, its);
-    check(inRelease == 1 && struckAgain == 0 && named && its == 1, line);
+                  "a released note's pressure is no aftertouch for the note that has its key now (%d before it, %d, %d after it, its own %d)",
+                  inRelease, struckAgain, ended, its);
+    check(inRelease == 1 && struckAgain == 0 && ended == 0 && named && its == 1, line);
     g_events = {note(CLAP_EVENT_NOTE_OFF, 0, 10, 2, 67)};
     runBlock(plugin);
     g_events = {note(CLAP_EVENT_NOTE_OFF, 0, 9, 2, 67)};

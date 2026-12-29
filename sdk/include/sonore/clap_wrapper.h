@@ -1558,6 +1558,7 @@ inline void writeParamsTogether(Instance* inst, Write&& write) {
   std::atomic_thread_fence(std::memory_order_release);
   write();
   inst->paramsSeq.store(seq + 2, std::memory_order_release);
+  inst->presets.noteStateLoaded(); // for an editor that follows the parameters one by one
 }
 
 inline Instance* self(const clap_plugin_t* p) {
@@ -1706,17 +1707,18 @@ inline int eventTime(const clap_event_header_t* hdr, uint32_t frames) {
   return (int) (hdr->time < frames ? hdr->time : frames - 1);
 }
 
-/** Has the note the host named `id` been let go, while another holds its key
- *  down? What is still sent for it is then nothing MIDI can say: by the key
- *  alone it is the other note's. */
-inline bool keyIsAnothers(const Instance& inst, int32_t id) {
-  const Instance::NoteIdSlot* own = nullptr;
-  for (const Instance::NoteIdSlot& s : inst.noteIds)
-    if (id >= 0 && s.id == id) own = &s;
-  if (!own || !own->released) return false;
-  for (const Instance::NoteIdSlot& s : inst.noteIds)
-    if (s.id >= 0 && !s.released && s.key == own->key && s.channel == own->channel) return true;
-  return false;
+/** Has the note the host named `id` been let go, or ended, while another holds
+ *  its key down? What is still sent for it is then nothing MIDI can say: by
+ *  the key alone it is the other note's. */
+inline bool keyIsAnothers(const Instance& inst, int32_t id, int key, int channel) {
+  if (id < 0) return false;
+  bool another = false;
+  for (const Instance::NoteIdSlot& s : inst.noteIds) {
+    if (s.id < 0 || s.released) continue;
+    if (s.id == id) return false;
+    if (s.key == key && s.channel == channel) another = true;
+  }
+  return another;
 }
 
 /** Apply one event to our state. Shared by process() and flush() so a parameter
@@ -1915,7 +1917,7 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
         if (entry.channel < 0) entry.channel = slot->channel;
       }
       if (e->expression_id == CLAP_NOTE_EXPRESSION_PRESSURE && entry.key >= 0 && entry.key < 128 &&
-          entry.channel >= 0 && entry.channel < 16 && !keyIsAnothers(*inst, e->note_id)) {
+          entry.channel >= 0 && entry.channel < 16 && !keyIsAnothers(*inst, e->note_id, entry.key, entry.channel)) {
         const double v = e->value > 0.0 ? (e->value < 1.0 ? e->value : 1.0) : 0.0; // NaN is 0
         inst->midi.addEvent(MidiMessage::polyPressure(entry.channel, entry.key, (int) (v * 127.0 + 0.5)),
                             time);
@@ -3180,7 +3182,6 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     if (unmodified) selection.baseline = presetSoundHash(inst);
     inst->presets.restoreSelection(selection);
   }
-  inst->presets.noteStateLoaded(); // for an editor that follows the parameters
   // The page holds its own copy of the values and would keep showing the old
   // ones otherwise.
   inst->uiEchoValid = false;

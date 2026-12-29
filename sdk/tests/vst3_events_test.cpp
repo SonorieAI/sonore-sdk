@@ -524,10 +524,6 @@ int main() {
     if (controller) controller->lpVtbl->release(controller);
   }
 
-  // A knob turned while the host is stopped, then undone in the host, before
-  // the audio thread has taken the editor's edit: the next block applied that
-  // edit over what the host had set.
-
   // Poly pressure, by the host's id for the note. A note let go whose key was
   // struck again is not the one MIDI's aftertouch would reach.
   {
@@ -552,6 +548,10 @@ int main() {
     const std::string line = "a released note's pressure is no aftertouch for the note that has its key now (" + trail + ")";
     check(trail == "13@1 25@3 51@6 64@7", line.c_str());
   }
+
+  // A knob turned while the host is stopped, then undone in the host, before
+  // the audio thread has taken the editor's edit: the next block applied that
+  // edit over what the host had set.
   {
     Steinberg_Vst_IEditController* controller = nullptr;
     component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);

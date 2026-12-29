@@ -110,7 +110,8 @@
 // present one did not. So it is told that a whole state was loaded, by
 // HostLink::stateLoads, which gfx::hostLinkFrom() fills in: a plugin whose
 // loadState() does not call replaceState() keeps every value too. With no link,
-// or one of your own without it, call replaceState() from there.
+// or one of your own without it, call replaceState() from there. An LV2 editor
+// cannot be told: its host gives it the control ports and nothing else.
 //
 // What the host moves is not an undo step, and neither is what listeners do in
 // answer to it: automation of one parameter linked to another filled the

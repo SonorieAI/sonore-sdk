@@ -1906,8 +1906,8 @@ public:
    *  moved, and has to know that the others were restored too. Any thread. */
   uint32_t stateLoads() const { return stateLoads_.load(std::memory_order_acquire); }
   /** A whole state has just been put in place: stateLoads() goes up. For the
-   *  wrappers, whose state path does it; the manager's own loads count
-   *  themselves. Any thread. */
+   *  wrappers, which call it wherever they replace every parameter; the
+   *  manager's own loads count themselves. Any thread. */
   void noteStateLoaded() { stateLoads_.fetch_add(1, std::memory_order_release); }
 
   /** Read the folder again; true when something was added, removed or
@@ -1982,7 +1982,6 @@ public:
     selection_.name = identity_.factoryNames[(size_t) factoryIndex];
     selection_.baseline = hash();
     ++revision_;
-    noteStateLoaded();
   }
 
   /** Where the selection is in the combined list, or -1 (none, or a user

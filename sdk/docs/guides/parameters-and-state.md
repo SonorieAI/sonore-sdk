@@ -278,7 +278,8 @@ listeners answer: an editor connected with `gfx::hostLinkFrom(host)` is told
 that a state was loaded, and `replaceState()` in your `loadState()`, with what
 `copyState()` saved, does the same. If you call `dispatchPendingChanges()` with
 no host connected, or fill in a `HostLink` of your own without `stateLoads`, use
-`replaceState()`.
+`replaceState()`. An LV2 editor sees only the control ports and cannot be told:
+there a listener may still reset a value that the load left where it was.
 
 ```cpp
 // test-run
