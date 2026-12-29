@@ -4101,9 +4101,13 @@ inline int runInteractive(App& app, const Options& opt) {
   const CFRunLoopTimerRef looks = CFRunLoopTimerCreate(
       nullptr, CFAbsoluteTimeGetCurrent() + 0.1, 0.1, 0, 0,
       [](CFRunLoopTimerRef, void*) {
-        if (endAsked.exchange(false))
-          msg<void>(msg<id>(cls("NSApplication"), sel_registerName("sharedApplication")),
-                    sel_registerName("terminate:"), (id) nullptr);
+        if (!endAsked.exchange(false)) return;
+        msg<void>(msg<id>(cls("NSApplication"), sel_registerName("sharedApplication")),
+                  sel_registerName("terminate:"), (id) nullptr);
+        // It does not come back, unless AppKit refused: a sheet or a panel that
+        // waits for an answer does that. Nobody may be there to give one.
+        mac::willTerminate(nullptr, nullptr, nullptr);
+        std::exit(0);
       },
       nullptr);
   if (looks) CFRunLoopAddTimer(CFRunLoopGetMain(), looks, kCFRunLoopCommonModes);
