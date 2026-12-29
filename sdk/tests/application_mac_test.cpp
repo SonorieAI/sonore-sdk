@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Application on macOS, as real processes: Quit, the end of the session, a
-// file from the Finder, and a second launch of a single-instance application. The requests are the ones the system makes -- Apple
-// events, which the child sends itself -- and the application shows nothing.
+// file from the Finder, and a second launch of a single-instance application.
+// The requests are the ones the system makes -- Apple events, which the child
+// sends itself -- and the application shows nothing.
 //
 //   application_mac_test                      runs the tests
 //   application_mac_test --child <log> <what> [arguments]
@@ -53,12 +54,15 @@ void sendQuit(bool sessionEnds) {
 
 class ChildApp : public sonore::Application {
 public:
-  ~ChildApp() override { note("destroyed"); }
+  ~ChildApp() override {
+    if (began_) note("destroyed"); // not of one that only handed its command line over
+  }
   const std::string getApplicationName() override { return "SonoreMacAppTest"; }
   const std::string getApplicationVersion() override { return "1"; }
   // "one": ends when it hears of another. "one-saves": quits, and is long over it.
   bool moreThanOneInstanceAllowed() override { return g_what.compare(0, 3, "one") != 0; }
   void initialise(const std::string& line) override {
+    began_ = true;
     setApplicationReturnValue(7);
     id app = objc<id>(cls("NSApplication"), "sharedApplication");
     objc<BOOL>(app, "setActivationPolicy:", (long) 2); // no Dock icon, no menu bar
@@ -114,7 +118,7 @@ public:
   }
 
 private:
-  bool refused_ = false;
+  bool began_ = false, refused_ = false;
 };
 
 /** The child's log on one line, and its exit code: -1 when it had to be
@@ -208,12 +212,19 @@ int main(int argc, char** argv) {
   log = run(argv[0], "command-q", &code);
   check(log == "init asked shutdown destroyed " && code == 7, "Command-Q asks an application that set no menu");
 
-  std::remove(g_log.c_str());
-  const pid_t first = launch(argv[0], "one", "first");
-  waitFor("init:first");
-  const pid_t second = launch(argv[0], "one", "song.wav");
-  check(finish(second) == 0 && finish(first) == 7 && readLog() == "init:first\nfile:1:song.wav\nshutdown\ndestroyed\n",
-        "a second launch hands its command line to the first, is told so, and exits");
+  // The first quits over the line it takes, so its answer and its end reach the
+  // second at about the same time, in either order: more than once.
+  int alone = 0;
+  for (int i = 0; i < 6; ++i) {
+    std::remove(g_log.c_str());
+    const pid_t first = launch(argv[0], "one", "first");
+    waitFor("init:first");
+    const pid_t second = launch(argv[0], "one", "song.wav");
+    const int secondCode = finish(second), firstCode = finish(first);
+    if (secondCode == 0 && firstCode == 7 && readLog() == "init:first\nfile:1:song.wav\nshutdown\ndestroyed\n") ++alone;
+  }
+  std::printf("       %d of 6\n", alone);
+  check(alone == 6, "a second launch hands its command line to the first, is told so, and exits");
   std::remove(g_log.c_str());
   const pid_t saving = launch(argv[0], "one-saves", "first");
   waitFor("saving");

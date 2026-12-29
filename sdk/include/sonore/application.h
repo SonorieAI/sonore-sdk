@@ -259,6 +259,9 @@ inline std::string nowFirstMessage(const std::string& appName) {
  *  or to be gone. */
 constexpr int kForwardWaitMs = 30000;
 
+/** macOS: and how long, once the first is gone, for an answer still on its way. */
+constexpr int kLastAnswerMs = 500;
+
 /** The line, if `message` is a forward for `appName`. */
 inline bool parseForward(const std::string& message, const std::string& appName,
                          std::string* line) {
@@ -831,7 +834,7 @@ inline void giveQuitMenu(id nsApp, const std::string& name) {
 inline bool handOver(InstanceLock& lock, const std::string& appName, const std::string& line) {
   struct Answers : MessageManager::BroadcastListener {
     std::string taken, nowFirst;
-    bool isTaken = false, sendAgain = true;
+    bool isTaken = false, sendAgain = true, sent = false;
     void broadcastMessageReceived(const std::string& message) override {
       if (message == taken) isTaken = true;
       if (message == nowFirst) sendAgain = true;
@@ -845,10 +848,22 @@ inline bool handOver(InstanceLock& lock, const std::string& appName, const std::
   bool first = false;
   while (!answers.isTaken && std::chrono::steady_clock::now() < deadline) {
     first = lock.acquire();
-    if (first) break;
+    if (first) {
+      // One that quits over the very line it took lets the lock go before its
+      // answer is here, and both of them opened the file.
+      const auto enough = std::chrono::steady_clock::now() + std::chrono::milliseconds(kLastAnswerMs);
+      while (answers.sent && !answers.isTaken && std::chrono::steady_clock::now() < enough)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+      if (answers.isTaken) {
+        lock.release();
+        first = false;
+      }
+      break;
+    }
     if (answers.sendAgain) {
       answers.sendAgain = false;
       if (!MessageManager::broadcastMessage(forwardMessage(appName, line))) break;
+      answers.sent = true;
     }
     // The run loop alone, not AppKit's: this process shows nothing.
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
