@@ -35,6 +35,7 @@
 #include <io.h>
 #else
 #include <csignal>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -144,6 +145,7 @@ namespace {
 
 int g_failures = 0;
 int g_checks = 0;
+std::string g_self; // this program, for the children
 
 void check(bool ok, const char* what) {
   ++g_checks;
@@ -308,6 +310,28 @@ int runChild(const std::string& mode, const std::vector<std::string>& args, cons
     if (args.empty()) std::fputs(open.c_str(), stdout);
     else writeWholeFile(args[0], open);
     return 0;
+  }
+#endif
+#if defined(SONORE_TEST_CURL)
+  if (mode == "broken-pipe") {
+    // As in a host that leaves SIGPIPE alone, whatever started this did.
+    std::signal(SIGPIPE, SIG_DFL);
+    sigset_t pipeSignal, before, after;
+    sigemptyset(&pipeSignal);
+    sigaddset(&pipeSignal, SIGPIPE);
+    pthread_sigmask(SIG_UNBLOCK, &pipeSignal, nullptr);
+    pthread_sigmask(SIG_BLOCK, nullptr, &before);
+    // The stand-in has libcurl's own name, so net.h is given this one.
+    if (!dlopen(SONORE_TEST_CURL, RTLD_NOW | RTLD_LOCAL)) return 2;
+    {
+      WebInputStream s(URL("https://127.0.0.1/"), URL::InputStreamOptions().withPostData("x"));
+      if (s.connect() || s.getErrorMessage() != "stand-in: the server is gone") return 3;
+    }
+    pthread_sigmask(SIG_BLOCK, nullptr, &after);
+    return sigismember(&before, SIGPIPE) == 0 && sigismember(&after, SIGPIPE) == 0 &&
+                   std::signal(SIGPIPE, SIG_DFL) == SIG_DFL
+               ? 0
+               : 4;
   }
 #endif
   if (mode == "sleep") {
@@ -1800,6 +1824,22 @@ void testHttp(const std::string& dir) {
   server.stop();
 }
 
+#if defined(SONORE_TEST_CURL)
+/** A server that closes on an upload. An older libcurl's OpenSSL writes to it
+ *  with nothing to hold back SIGPIPE, in the transfer and once more as the
+ *  connection is closed, and the signal ends the process: the host's. */
+void testBrokenPipe() {
+  section("a connection the server closed, under a libcurl that raises SIGPIPE");
+  ChildProcess p;
+  p.start({g_self, "--child", "broken-pipe"}, 0);
+  const bool finished = p.waitForProcessToFinish(10000);
+  char line[120];
+  std::snprintf(line, sizeof(line), "the request fails, and the process and its signals are as before (exit code %d)",
+                finished ? (int) p.getExitCode() : -1);
+  check(finished && p.getExitCode() == 0, line);
+}
+#endif
+
 void testRealHttps() {
   section("one real HTTPS request (network-dependent)");
   WebInputStream s(URL("https://example.com/"), URL::InputStreamOptions().withConnectionTimeoutMs(8000));
@@ -1815,8 +1855,6 @@ void testRealHttps() {
 // ═══════════════════════════════════════════════════════════════════════════
 // Processes
 // ═══════════════════════════════════════════════════════════════════════════
-
-std::string g_self;
 
 void testProcesses() {
   section("ChildProcess, InterProcessLock, DynamicLibrary, DeletedAtShutdown");
@@ -3072,6 +3110,9 @@ int main(int argc, char** argv) {
   if (network) testMulticastDelivery();
   testHttpPipe();
   testHttp(dir);
+#if defined(SONORE_TEST_CURL)
+  testBrokenPipe();
+#endif
   testRealHttps();
   testProcesses();
   testPipes();

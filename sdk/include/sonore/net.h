@@ -111,6 +111,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -3401,7 +3402,7 @@ public:
     cancel();
     if (worker_.joinable()) worker_.join();
     const CurlApi& api = curl();
-    if (easy_) api.easyCleanup(easy_);
+    if (easy_) api.easyCleanup(easy_); // the worker's to do, if there was one
     if (headerList_) api.slistFreeAll(headerList_);
   }
 
@@ -3463,6 +3464,14 @@ public:
     headerList_ = api.slistAppend(headerList_, "Expect:");
     api.easySetopt(easy_, kCurlOptHttpHeader, headerList_);
     worker_ = std::thread([this] {
+      // NOSIGNAL has libcurl leave signals to the program, and older ones have
+      // OpenSSL write to the socket without MSG_NOSIGNAL: a server that closed
+      // early raised SIGPIPE, which ends the host. Held back on this thread
+      // alone, where a pending one goes when the thread does.
+      sigset_t pipeSignal;
+      sigemptyset(&pipeSignal);
+      sigaddset(&pipeSignal, SIGPIPE);
+      pthread_sigmask(SIG_BLOCK, &pipeSignal, nullptr);
       const int result = curl().easyPerform(easy_);
       std::string text;
       if (result == kCurleAbortedByCallback) text = "cancelled";
@@ -3471,6 +3480,9 @@ public:
       // A response with no body (a 204, a HEAD) has its head here at the end.
       if (result == kCurleOk) completeHead();
       pipe_.finish(result == kCurleOk, text);
+      // Here and not in the destructor: closing a TLS connection writes too.
+      curl().easyCleanup(easy_);
+      easy_ = nullptr;
     });
     return pipe_.waitForHead(head, error);
   }

@@ -402,6 +402,15 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_compile_definitions(system_test PRIVATE
       SONORE_TEST_LIBRARY="$<TARGET_FILE:SonoreLibraryFixture>")
     add_dependencies(system_test SonoreLibraryFixture)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # A libcurl by its own name (libcurl.so.4), in a folder nothing looks in.
+    add_library(SonoreCurlFixture SHARED tests/curl_fixture.cpp)
+    set_target_properties(SonoreCurlFixture PROPERTIES OUTPUT_NAME curl VERSION 4 SOVERSION 4
+      LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}/fixtures/curl>")
+    target_compile_definitions(system_test PRIVATE
+      SONORE_TEST_CURL="$<TARGET_FILE:SonoreCurlFixture>")
+    add_dependencies(system_test SonoreCurlFixture)
+    target_link_libraries(system_test PRIVATE ${CMAKE_DL_LIBS})
   endif()
   # dsp_options decodes the audio fixtures from memory against the files.
   target_compile_definitions(dsp_options_test PRIVATE SONORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
