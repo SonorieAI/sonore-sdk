@@ -1922,6 +1922,21 @@ static void testPluginList(const std::string& library) {
         "a cache whose last scan never finished names the file it died in");
   const std::vector<std::string> files = LADSPAPluginFormat::filesIn(dir.string());
   check(files.size() == 3, "LADSPAPluginFormat::filesIn lists the folder's three libraries");
+#if defined(_WIN32)
+  // In a folder too deep for Windows without the long-path prefix.
+  {
+    std::string deep = (fs::path(sonoretest::tempDir()) / "deep").string();
+    sonore::pathio::makeDirectory(deep.c_str());
+    while (deep.size() < 270) {
+      deep += "\\a-folder-name-long-enough-to-matter";
+      sonore::pathio::makeDirectory(deep.c_str());
+    }
+    for (const char* leaf : {"\\a.dll", "\\b.clap"})
+      if (std::FILE* f = sonore::pathio::open((deep + leaf).c_str(), "wb")) std::fclose(f);
+    check(LADSPAPluginFormat::filesIn(deep).size() == 1 && pluginFilesIn(deep).size() == 1,
+          "...and plugins in a folder of 270 characters are found");
+  }
+#endif
   const std::vector<PluginDescription> found = scanFilesCached(files, cache, cachePath.c_str());
   std::snprintf(msg, sizeof(msg), "the scan finds %d plugins and blacklists the crasher without opening it",
                 (int) found.size());

@@ -149,6 +149,27 @@ inline bool isWindowsBatchFile(const std::string& program) {
   return ext == ".bat" || ext == ".cmd";
 }
 
+#if defined(_WIN32)
+/** The program at `path` as CreateProcessW has to be given it when that is 260
+ *  characters or more, which are "not found" on the command line alone and
+ *  without the long-path prefix. Empty for a shorter path, for a bare name,
+ *  which is looked up, and where there is no such file. The program is told its
+ *  own path as it is given here, so the others are left as they were. */
+inline std::wstring longProgramPath(const std::string& path) {
+  if (path.find_first_of("/\\") == std::string::npos) return std::wstring();
+  std::wstring program = pathio::widenPath(path.c_str());
+  if (program.compare(0, 4, L"\\\\?\\") != 0) return std::wstring();
+  const auto isFile = [](const std::wstring& name) {
+    const DWORD attributes = GetFileAttributesW(name.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+  };
+  // As on a command line, ".exe" is implied.
+  if (program.find(L'.', program.rfind(L'\\')) == std::wstring::npos && isFile(program + L".exe")) program += L".exe";
+  const bool given = path.compare(0, 4, "\\\\?\\") == 0;
+  return (given || program.size() >= MAX_PATH + 4) && isFile(program) ? program : std::wstring();
+}
+#endif
+
 inline std::string windowsCommandLine(const std::vector<std::string>& arguments) {
   std::string line;
   for (size_t i = 0; i < arguments.size(); ++i) {
@@ -308,8 +329,10 @@ inline std::string currentModulePath() {
  *
  * The first argument is the program: a path, or a bare name looked up the
  * way the platform looks one up (PATH; on Windows also the system folders,
- * with ".exe" implied). See the header for what the child does and does not
- * inherit, and why the destructor kills it.
+ * with ".exe" implied). On Windows a path may be of any length, but a bare
+ * name is found only where it makes a path of less than 260 characters, and
+ * all the arguments together have room for 32,766. See the header for what the
+ * child does and does not inherit, and why the destructor kills it.
  */
 class ChildProcess {
 public:
@@ -469,7 +492,10 @@ private:
     // quoteWindowsArgument inverts -- an argument would no longer be sure to
     // stay one argument, the promise at the top of this header. A caller who
     // wants the interpreter names cmd.exe itself, and owns its quoting.
-    if (processdetail::isWindowsBatchFile(args[0])) return false;
+    const std::wstring program = processdetail::longProgramPath(args[0]);
+    if (processdetail::isWindowsBatchFile(args[0]) ||
+        processdetail::isWindowsBatchFile(pathio::narrow(program.c_str())))
+      return false;
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = nullptr;
@@ -515,7 +541,8 @@ private:
     line.push_back(L'\0'); // CreateProcessW may write into the buffer
     PROCESS_INFORMATION pi;
     std::memset(&pi, 0, sizeof(pi));
-    const BOOL ok = haveList && CreateProcessW(nullptr, &line[0], nullptr, nullptr, TRUE,
+    const BOOL ok = haveList && CreateProcessW(program.empty() ? nullptr : program.c_str(), &line[0],
+                                               nullptr, nullptr, TRUE,
                                                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT |
                                                    CREATE_UNICODE_ENVIRONMENT,
                                                nullptr, nullptr, &si.StartupInfo, &pi);
@@ -992,7 +1019,9 @@ public:
     // what lies beside it.
     std::string path = name;
     if (absolute) std::replace(path.begin(), path.end(), '/', '\\');
-    handle_ = (void*) LoadLibraryExW(pathio::widenPath(path.c_str()).c_str(), nullptr,
+    // A bare name is the loader's to find, whatever the current folder is.
+    const bool bare = path.find_first_of("/\\") == std::string::npos;
+    handle_ = (void*) LoadLibraryExW((bare ? pathio::widen(path.c_str()) : pathio::widenPath(path.c_str())).c_str(), nullptr,
                                      absolute ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
 #else
     handle_ = dlopen(name.c_str(), RTLD_LOCAL | RTLD_NOW);

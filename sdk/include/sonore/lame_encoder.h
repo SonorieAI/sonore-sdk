@@ -175,8 +175,8 @@ inline ProcessResult runProcess(const std::string& exe, const std::vector<std::s
   // lpApplicationName given, so the program is exactly that file: no search
   // of the current directory, the application's directory or PATH. The
   // command line must be writable -- CreateProcessW may modify it in place.
-  if (!CreateProcessW(program.c_str(), &line[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                      nullptr, nullptr, &startup, &info)) {
+  if (!CreateProcessW(pathio::widenPath(exe.c_str()).c_str(), &line[0], nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW, nullptr, nullptr, &startup, &info)) {
     result.error = "the encoder could not be started (Windows error " +
                    std::to_string((unsigned long) GetLastError()) + ")";
     return result;

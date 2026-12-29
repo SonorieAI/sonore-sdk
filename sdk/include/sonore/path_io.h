@@ -191,6 +191,7 @@ namespace detail {
 /** As windows.h has it, which is not included here. */
 extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableW(const wchar_t*, wchar_t*,
                                                                                  unsigned long);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentDirectoryW(unsigned long, wchar_t*);
 } // namespace detail
 #endif
 
@@ -230,13 +231,20 @@ inline std::string environment(const char* name) {
  *  sample library a few folders down a long user name is enough. The prefix
  *  turns off the API's normalising, so the path is made absolute and its
  *  separators backslashes first -- by _wfullpath, which takes long input
- *  when it is given the room, and keeps this header free of windows.h. */
+ *  when it is given the room, and keeps this header free of windows.h.
+ *
+ *  A relative path counts with the current folder before it, as Windows does:
+ *  in a folder of 245 characters not even "a.txt" opened. */
 inline std::wstring widenPath(const char* utf8) {
   std::wstring wide = widen(utf8);
-  if (wide.size() < 240 || wide.compare(0, 4, L"\\\\?\\") == 0) return wide;
+  if (wide.empty() || wide.compare(0, 4, L"\\\\?\\") == 0) return wide;
+  const auto slash = [&wide](size_t i) { return wide.size() > i && (wide[i] == L'\\' || wide[i] == L'/'); };
+  const bool absolute = (slash(0) && slash(1)) || (slash(2) && wide[1] == L':');
+  if (wide.size() + (absolute ? 0 : detail::GetCurrentDirectoryW(0, nullptr)) < 240) return wide;
   std::wstring full(32768, L'\0');
   if (!_wfullpath(&full[0], wide.c_str(), full.size())) return wide;
   full.resize(wcslen(full.c_str()));
+  if (wide.size() < 240 && full.size() < 240) return wide; // "../a.txt", or a device such as NUL
   if (full.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + full.substr(2); // a share
   if (full.size() >= 3 && full[1] == L':') return L"\\\\?\\" + full;
   return wide;
