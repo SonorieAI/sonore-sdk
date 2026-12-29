@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 300 headers, 853 public types.
+not have. 300 headers, 854 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -2128,7 +2128,7 @@ the standalone application
 
 `sdk/include/sonore/standalone.h`
 
-StandaloneScratch, FileSource, TestSource, App, FileDelays, Options, DeviceHub, AppWindowX11
+StandaloneScratch, FileSource, TestSource, App, FileDelays, Options, DeviceHub, AppWindowX11, DisplayLoss
 
 ### standalone_android.h
 
