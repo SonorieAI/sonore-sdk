@@ -1114,7 +1114,35 @@ private:
     wanted->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     hr = video_->SetCurrentMediaType(firstVideo(), nullptr, wanted.get());
     if (FAILED(hr)) return failHr("the video could not be decoded to RGB", hr);
+    steadyHevcDecoder();
     return readVideoFormat();
+  }
+
+  /**
+   * Windows' HEVC decoder works on several pictures at once, and a seek then
+   * upsets it: now and then the pictures after it came out of order, or one
+   * was missing, and after some dozens or hundreds of seeks, most readily near
+   * the end of a film, its threads waited for each other and ReadSample() for
+   * them, for good. Told that latency matters it finishes each picture before
+   * the next, and none of that happens. The pictures are the same, in the
+   * order they are shown in. It costs a sixth of its speed, a third in some
+   * films. Only for this codec: the others were not seen to do it.
+   */
+  void steadyHevcDecoder() {
+    detail::mf::Ref<IMFMediaType> native;
+    GUID codec{};
+    if (FAILED(video_->GetNativeMediaType(firstVideo(), 0, native.put())) ||
+        FAILED(native->GetGUID(MF_MT_SUBTYPE, &codec)) ||
+        (codec.Data1 != 0x43564548 && codec.Data1 != 0x53564548 && codec.Data1 != 0x35363248)) // HEVC, HEVS, H265
+      return;
+    // MF_LOW_LATENCY, which the headers have only for a program that is for
+    // Windows 8 and later.
+    const GUID lowLatency = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
+    detail::mf::Ref<IMFTransform> decoder;
+    detail::mf::Ref<IMFAttributes> attributes;
+    if (SUCCEEDED(video_->GetServiceForStream(firstVideo(), GUID_NULL, IID_PPV_ARGS(decoder.put()))) && decoder &&
+        SUCCEEDED(decoder->GetAttributes(attributes.put())) && attributes)
+      attributes->SetUINT32(lowLatency, TRUE);
   }
 
   bool readVideoFormat() {
