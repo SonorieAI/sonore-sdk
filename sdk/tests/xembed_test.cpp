@@ -290,6 +290,39 @@ static void inAnEditor() {
   editor.content.removeChild(&x);
 }
 
+/** A host may destroy its own window first and close the editor after. The
+ *  server gives the next window the same id as a rule. */
+static void hostGoesFirst() {
+  XSetErrorHandler(&ignoreErrors);
+  Client c;
+  auto first = std::make_unique<Editor>();
+  XEmbedComponent x;
+  first->content.addChild(&x);
+  x.setBounds(Rect(10.0f, 20.0f, 120.0f, 60.0f));
+  x.setParentWindow(first->window.handle());
+  const auto socket = [&] { return (::Window) x.getHostWindowID(); };
+  void* const gone = first->window.handle();
+  check(c.parentOf(socket()) == first->peer(), "a socket in an editor");
+  XDestroyWindow(first->d, first->hosts);
+  XSync(first->d, False);
+  first->window.processEvents();
+  check(!first->window.isOpen() && gfx::detail::peerScale(gone) == 0.0f,
+        "whose host destroys it: it is not one of the open windows any more");
+  first->content.removeChild(&x);
+  first.reset();
+
+  Editor next;
+  next.content.addChild(&x);
+  const float s = next.window.scale();
+  next.window.setScale(2.0f * s);
+  x.setParentWindow(next.window.handle());
+  ::XWindowAttributes a{};
+  check(c.parentOf(socket()) == next.peer() && XGetWindowAttributes(c.d, socket(), &a) &&
+            a.width == std::lround(240 * s),
+        "and there is a new one in the next editor, at that one's scale");
+  next.content.removeChild(&x);
+}
+
 static void clientDies() {
   Host h;
   XEmbedComponent x;
@@ -462,6 +495,7 @@ int main() {
   failed += run("another window", otherWindow);
   failed += run("the window closes", windowClosed);
   failed += run("a plugin's editor", inAnEditor);
+  failed += run("the editor's host goes first", hostGoesFirst);
   failed += run("the client goes away", clientDies);
   failed += run("the keyboard", typedInto);
   failed += run("a client that sizes itself", sizesItself);

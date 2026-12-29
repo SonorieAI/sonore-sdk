@@ -2211,6 +2211,9 @@ private:
         // us to close. From here isOpen() is false and everything that draws or
         // resizes does nothing; close() tidies up the rest.
         else if (event.xdestroywindow.window == window_) {
+          // Said now, while it still has its id: the next window the server
+          // makes can have the same one.
+          detail::peerClosing(handle());
           window_ = 0;
           forgetDrag();
         }
