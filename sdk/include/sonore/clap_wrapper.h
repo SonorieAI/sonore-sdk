@@ -2935,6 +2935,7 @@ inline int factoryPresetSavedAt(int32_t index, const std::string& name) {
 
 inline uint64_t presetSoundHash(const Instance* inst);
 inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag);
+inline uint64_t wholeSoundHashOf(const std::vector<float>& values, const StateBag& bag);
 
 template <typename Get>
 inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
@@ -3121,9 +3122,11 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   }
 
   // Whether the sound was the preset's when this was saved: only the blob can
-  // say, and before the DSP has its state. See below.
+  // say, and before the DSP has its state. See below. By either hash: a
+  // session from before the parameters' copies were left out has the other.
   const bool unmodified =
-      selection.origin != PresetManager::Origin::Unset && soundHashOf(written, bag) == selection.baseline;
+      selection.origin != PresetManager::Origin::Unset &&
+      (soundHashOf(written, bag) == selection.baseline || wholeSoundHashOf(written, bag) == selection.baseline);
 
   // Nothing above touched the instance. From here on nothing can fail.
   writeParamsTogether(inst, [&] {
@@ -3296,13 +3299,60 @@ inline bool captureStateBlob(const Instance* inst, std::vector<uint8_t>& out) {
   });
 }
 
+/** `bag` without the copies of our parameters an AudioProcessorValueTreeState
+ *  puts in it: copyState()'s "param.<id>", in a bag that has its "@type". And
+ *  the same in an entry that is such a bag whole, as setBytes() nests one, but
+ *  no deeper: a blob may come from anywhere. */
+inline StateBag withoutParameterCopies(const StateBag& bag, bool nested = true) {
+  const bool tree = bag.has("@type");
+  StateBag out;
+  int next = 0; // copyState() writes them in the table's order
+  for (size_t i = 0; i < bag.size(); ++i) {
+    const std::string& key = bag.keyAt(i);
+    if (tree && key.compare(0, 6, "param.") == 0) {
+      const auto isKey = [&key](int p) { return key.compare(6, std::string::npos, kDesc.params[p].id) == 0; };
+      int at = next < SONORE_NUM_PARAMS && isKey(next) ? next : 0;
+      while (at < SONORE_NUM_PARAMS && !isKey(at)) ++at;
+      if (at < SONORE_NUM_PARAMS) {
+        next = at + 1;
+        continue;
+      }
+    }
+    // copyState() writes "@type" first, which tells its bag from a sample's
+    // bytes without a try at reading them.
+    const std::vector<uint8_t>* bytes = nested ? bag.getBytes(key.c_str()) : nullptr;
+    StateBag inner;
+    size_t end = 0;
+    if (bytes && bytes->size() > 13 && std::memcmp(bytes->data() + 4, "\5\0\0\0@type", 9) == 0 &&
+        inner.deserialise(bytes->data(), bytes->size(), &end) && end == bytes->size()) {
+      std::vector<uint8_t> rest;
+      withoutParameterCopies(inner, false).serialise(rest);
+      out.setBytes(key.c_str(), rest.data(), rest.size());
+    } else {
+      out.copyEntry(key.c_str(), bag);
+    }
+  }
+  return out;
+}
+
 /**
  * [main-thread] A hash of the SOUND: the parameters and the DSP's own state,
  * not the editor size, the bypass or the selection. What "modified" is
  * judged by, so resizing the window or bypassing the track does not mark a
  * preset changed. Saved with a session, so it stays as it is.
+ *
+ * The parameters once: a DSP that saves its AudioProcessorValueTreeState has
+ * them in its bag again, and there they follow a preset only with the next
+ * block, so every factory preset read as modified a moment after it was
+ * loaded.
  */
 inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag) {
+  return wholeSoundHashOf(values, withoutParameterCopies(bag));
+}
+
+/** [main-thread] The same with whatever the bag holds: what sessions were
+ *  saved with before. A bag without a tree in it hashes the same by both. */
+inline uint64_t wholeSoundHashOf(const std::vector<float>& values, const StateBag& bag) {
   uint64_t h = 1469598103934665603ull; // FNV-1a
   auto mix = [&h](const void* data, size_t size) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
