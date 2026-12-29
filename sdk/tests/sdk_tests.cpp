@@ -9238,6 +9238,62 @@ static void testStreamedSampler() {
     return out;
   };
 
+  // ── A sample that says another channel count than its file has ────────────
+  //
+  // The streamer writes the file's frames. With a smaller count in the
+  // SampleData the voice had made its buffers too small, and wrote past them.
+  {
+    const char* widePath = tempPath("sonore-voice-wide.wav");
+    const char* thinPath = tempPath("sonore-voice-thin.wav");
+    constexpr uint32_t kLong = 40000; // past the start the voice keeps
+    std::vector<float> wide((size_t) kLong * 6), thin((size_t) kLong);
+    for (uint32_t i = 0; i < kLong; ++i) {
+      for (uint32_t c = 0; c < 6; ++c) wide[(size_t) i * 6 + c] = (float) (c + 1) * 0.1f;
+      thin[i] = 0.75f;
+    }
+    bool ok = sonore::writeWav(widePath, wide.data(), kLong, 6, 48000) &&
+              sonore::writeWav(thinPath, thin.data(), kLong, 1, 48000);
+    SampleStreamer streamer;
+    ok = ok && streamer.open(widePath);
+    streamer.seek(0);
+    SampleData data;
+    data.streamer = &streamer;
+    data.numFrames = kLong;
+    data.numChannels = 1;
+    data.looping = true;
+    data.loopStart = 20000;
+    data.loopEnd = 30000;
+    SampleVoice voice;
+    voice.setSampleRate(48000.0);
+    voice.setSample(&data);
+    const auto holds = [&](float left, float right) { // what it plays, from its start and on through the loop
+      voice.noteOn(60);
+      const std::vector<float> out = renderVoice(voice, &streamer, 36000);
+      for (size_t i = 100; i < 36000; ++i)
+        if (std::fabs(out[i * 2] - left) > 1e-3f || std::fabs(out[i * 2 + 1] - right) > 1e-3f) return false;
+      return true;
+    };
+    ok = ok && holds(0.1f, 0.1f);
+    check(ok, "a streamed sample that says one channel of a file with six plays the first, in both");
+    data.numChannels = 2;
+    voice.setSample(&data);
+    check(ok && holds(0.1f, 0.2f), "...and one that says two plays the first two");
+
+    // Another file in the same streamer, and setSample() not called for it.
+    ok = ok && streamer.open(thinPath);
+    streamer.seek(0);
+    check(ok && holds(0.75f, 0.75f), "a mono file opened after it plays in both, though the sample says two");
+    voice.setSample(&data);
+    ok = ok && streamer.open(widePath);
+    streamer.seek(0);
+    check(ok && holds(0.0f, 0.0f), "a file with more channels than the voice has room for is silent");
+    voice.setSample(&data);
+    check(ok && holds(0.1f, 0.2f), "...until setSample() makes the room");
+    streamer.close();
+    std::remove(widePath);
+    std::remove(thinPath);
+  }
+
   // ── One-shot, played back at its own pitch ────────────────────────────────
   {
     SampleData resident;

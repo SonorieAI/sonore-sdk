@@ -52,7 +52,9 @@ struct SampleData {
   /** Length in frames, one sample per channel each. */
   size_t numFrames = 0;
   /** Channels per frame, at least 1. A voice asked for a channel past the
-   *  last reads the last, so a mono sample fills a stereo output. */
+   *  last reads the last, so a mono sample fills a stereo output. Of a
+   *  streamed sample, how many of the file's to play: the frames are read as
+   *  the file has them. */
   uint16_t numChannels = 1;
   /** The recording's own rate in Hz; a voice corrects for the session's. */
   double sampleRate = 48000.0;
@@ -150,7 +152,9 @@ public:
     cacheFilled_ = 0;
     missedFrom_ = missedTo_ = 0;
     if (sample && sample->isStreamed()) {
-      const size_t channels = sample->numChannels ? sample->numChannels : 1;
+      // The file's own count, which is what the streamer writes: with fewer
+      // in the SampleData every read here went past the end of the buffer.
+      const size_t channels = fileChannels_ = sample->streamer->numChannels() ? sample->streamer->numChannels() : 1;
       cache_.assign(kCacheFrames * channels, 0.0f);
       // The first of the file, kept for good. A voice that has played past
       // the start of the window, or is in a loop further in, plays the next
@@ -205,9 +209,12 @@ public:
     // What the voice holds is of a file the streamer has since closed, or of
     // another streamer's: the note would begin with that one's sound.
     if (active_ && sample_->streamer && (sample_->streamer != heldOf_ || heldOf_->fileChanges() != heldChanges_)) {
-      headFilled_ = cacheFilled_ = 0;
+      headFilled_ = cacheFilled_ = loopPrefixFilled_ = 0;
       heldOf_ = sample_->streamer;
       heldChanges_ = heldOf_->fileChanges();
+      // One with more channels than there is room for stays silent until
+      // setSample() makes it.
+      if (heldOf_->numChannels() * kCacheFrames <= cache_.size()) fileChannels_ = heldOf_->numChannels();
     }
     updateRate();
   }
@@ -570,7 +577,8 @@ private:
    *  long as one that plays, and a slow disk became a dropout of the whole
    *  plugin. */
   inline float streamedSample(long frame, size_t channel) const {
-    const size_t channels = sample_->numChannels ? sample_->numChannels : 1;
+    const size_t channels = fileChannels_;
+    if (channel >= channels) channel = channels ? channels - 1 : 0;
 
     // The start of the file, held permanently: a new note is there before
     // the streamer's window is.
@@ -594,7 +602,9 @@ private:
       const uint64_t back = (uint64_t) (2 * kMaxReach);
       const uint64_t from = (uint64_t) frame > back ? (uint64_t) frame - back : 0;
       cacheStart_ = from;
-      cacheFilled_ = sample_->streamer->read(from, cache_.data(), kCacheFrames, false);
+      cacheFilled_ = sample_->streamer->numChannels() == channels
+                         ? sample_->streamer->read(from, cache_.data(), kCacheFrames, false)
+                         : 0;
       if ((uint64_t) frame >= from + cacheFilled_) {
         // Once a frame, and not for one the file does not have. A closed file
         // has none, and that silence is counted.
@@ -676,6 +686,7 @@ private:
   size_t headFilled_ = 0;
   const SampleStreamer* heldOf_ = nullptr; // whose file head_ and cache_ are of, and its fileChanges() then
   uint32_t heldChanges_ = 0;
+  size_t fileChannels_ = 1; // per frame of what is held, the file's own and not the SampleData's
   std::vector<float> loopPrefix_;
   uint64_t loopPrefixStart_ = 0;
   size_t loopPrefixFilled_ = 0;
