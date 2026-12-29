@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// See ../jni.h. An output that opens and says whether it runs.
+// See ../jni.h. An output that opens, or refuses to, and says whether it runs.
 #pragma once
 #include <cstdint>
 typedef int32_t aaudio_result_t;
@@ -19,6 +19,23 @@ inline int& fakeAAudioRunning() {
   static int n = 0;
   return n;
 }
+/** Whether no stream opens. */
+inline bool& fakeAAudioRefuses() {
+  static bool refuses = false;
+  return refuses;
+}
+/** Who fills the stream that was built last. */
+struct FakeAAudioFilling { AAudioStream_dataCallback call = nullptr; void* user = nullptr; };
+inline FakeAAudioFilling& fakeAAudioFilling() {
+  static FakeAAudioFilling f;
+  return f;
+}
+/** One block, which Android asks for on a thread of its own. */
+inline void fakeAAudioBlock() {
+  static float out[2 * 192];
+  if (fakeAAudioRunning() > 0 && fakeAAudioFilling().call)
+    fakeAAudioFilling().call(nullptr, fakeAAudioFilling().user, out, 192);
+}
 inline aaudio_result_t AAudio_createStreamBuilder(AAudioStreamBuilder** out) {
   *out = new AAudioStreamBuilder();
   return AAUDIO_OK;
@@ -28,12 +45,16 @@ inline aaudio_result_t AAudioStreamBuilder_delete(AAudioStreamBuilder* b) {
   return AAUDIO_OK;
 }
 inline aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder*, AAudioStream** out) {
+  if (fakeAAudioRefuses()) return -889; // AAUDIO_ERROR_UNAVAILABLE
   *out = new AAudioStream();
   return AAUDIO_OK;
 }
 inline void AAudioStreamBuilder_setChannelCount(AAudioStreamBuilder*, int32_t) {}
 inline void AAudioStreamBuilder_setContentType(AAudioStreamBuilder*, int32_t) {}
-inline void AAudioStreamBuilder_setDataCallback(AAudioStreamBuilder*, AAudioStream_dataCallback, void*) {}
+inline void AAudioStreamBuilder_setDataCallback(AAudioStreamBuilder*, AAudioStream_dataCallback call, void* user) {
+  fakeAAudioFilling().call = call;
+  fakeAAudioFilling().user = user;
+}
 inline void AAudioStreamBuilder_setDirection(AAudioStreamBuilder*, aaudio_direction_t) {}
 inline void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder*, AAudioStream_errorCallback, void*) {}
 inline void AAudioStreamBuilder_setFormat(AAudioStreamBuilder*, int32_t) {}

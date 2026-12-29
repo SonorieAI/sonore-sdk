@@ -57,9 +57,17 @@ struct TypedEditor : gfx::AudioProcessorEditor {
 static TypedEditor* g_editor = nullptr;
 static gfx::EditorHost g_host;
 
+static int g_began = 0, g_ended = 0, g_letGo = 0; // the notes the plugin was given, and "all notes off"
+
 struct SonoreDsp {
   void prepare(const ProcessSpec&) {}
-  void process(AudioBlock<float>&, const float*) {}
+  void process(AudioBlock<float>&, const float*, MidiBuffer& midi) {
+    for (const auto m : midi) {
+      g_began += m.getMessage().isNoteOn();
+      g_ended += m.getMessage().isNoteOff();
+      g_letGo += m.getMessage().isController() && m.getMessage().getControllerNumber() == 123;
+    }
+  }
   std::unique_ptr<gfx::AudioProcessorEditor> createEditor(const gfx::EditorHost& host) {
     g_host = host;
     g_editor = new TypedEditor();
@@ -293,6 +301,31 @@ static void testLeftAndOpenedAtOnce() {
   b.stop();
   b.destroy();
   check(fakeAAudioRunning() == 0, "and none once it is gone");
+}
+
+static void testPlayedIntoSilence() {
+  std::printf("-- the on-screen keys, while the output will not open --\n");
+  Activity a(1003);
+  android::run(&a.a, new standalone::AndroidApp());
+  fakeAAudioRefuses() = true;
+  a.toFront();
+  check(fakeAAudioRunning() == 0 && g_host.noteOn, "in front, and silent");
+  for (int i = 0; i < 12; ++i) {
+    g_host.noteOn(60 + i, 0.8f);
+    g_host.noteOff(60 + i);
+  }
+  fakeAAudioRefuses() = false;
+  frames(120); // asked for again about once a second
+  g_began = g_ended = g_letGo = 0;
+  fakeAAudioBlock();
+  std::printf("       the first block: %d notes, %d ends\n", g_began, g_ended);
+  check(fakeAAudioRunning() == 1 && g_began == 0 && g_ended == 0, "what was played meanwhile does not sound all at once");
+  check(g_letGo == 16, "and nothing of it is left holding");
+  g_host.noteOn(60, 0.8f);
+  fakeAAudioBlock();
+  check(g_began == 1, "what is played next is heard");
+  a.stop();
+  a.destroy();
 }
 
 static void testDensity() {
@@ -608,6 +641,7 @@ int main() {
   std::printf("-- android app --\n");
   g_java.answer = &answers;
   testLeftAndOpenedAtOnce();
+  testPlayedIntoSilence();
   testDensity();
   testKeyboard();
   testScrolledByAFinger();

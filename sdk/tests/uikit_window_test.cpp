@@ -19,7 +19,8 @@
 // scene taken away and another connected. It proves what the app does when
 // it is told those things, with scenes and without; that UIKit tells it them
 // is for a simulator. And what a call does to its sound: over, over while the
-// session still refuses, and never said to be over.
+// session still refuses, and never said to be over; and to what is played
+// while it lasts.
 //
 // And what a web page asks with alert, confirm and prompt (webview_cocoa.h), on
 // an iPhone and on a Mac: that it is asked, that the page is answered once
@@ -49,9 +50,16 @@
 #define SONORE_STANDALONE_NO_MAIN 1
 #include <sonore/audio.h>
 #define SONORE_NUM_PARAMS 1
+static int g_began = 0, g_ended = 0, g_letGo = 0; // the notes the plugin was given, and "all notes off"
 struct SonoreDsp {
   void prepare(const sonore::ProcessSpec&) {}
-  void process(sonore::AudioBlock<float>&, const float*) {}
+  void process(sonore::AudioBlock<float>&, const float*, sonore::MidiBuffer& midi) {
+    for (const auto m : midi) {
+      g_began += m.getMessage().isNoteOn();
+      g_ended += m.getMessage().isNoteOff();
+      g_letGo += m.getMessage().isController() && m.getMessage().getControllerNumber() == 123;
+    }
+  }
 };
 #include <sonore/plugin.h>
 static const sonore::ParamInfo kAppParams[1] = {{"gain", "Gain", "dB", -60.0f, 6.0f, 0.0f, 0}};
@@ -508,6 +516,80 @@ static void testInterruptions() {
   });
 }
 
+static void testPlayedDuringACall() {
+  std::printf("ios app: what is played while a call has the sound\n");
+  runTheApp(false, [](id delegate) {
+    launch(delegate);
+    sonore::standalone::App& a = *app::rt().app;
+    a.midiOpen = true; // a keyboard; the CoreMIDI there is here has none
+    const auto host = sonore::clapwrap::makeEditorHost(&a.instance);
+    // RemoteIO asks for a block, if it is running: what the plugin was given.
+    const auto block = [&] {
+      static float out[512];
+      g_began = g_ended = g_letGo = 0;
+      if (g_playing) sonore::standalone::renderInterleaved(a, out, 256, 2);
+    };
+    const auto keys = [&](int n) { // on the keyboard and on the screen
+      for (int i = 0; i < n; ++i) {
+        a.midiQueue.push(0x90, (uint8_t) (40 + i), 100);
+        a.midiQueue.push(0x80, (uint8_t) (40 + i), 0);
+        host.noteOn(60 + i, 0.8f);
+        host.noteOff(60 + i);
+      }
+    };
+    block();
+
+    interruption(true);
+    keys(10);
+    clock(4);
+    interruption(false);
+    block();
+    std::printf("       the first block: %d notes, %d ends\n", g_began, g_ended);
+    check(g_playing && g_began == 0 && g_ended == 0, "the call over, it does not sound all at once");
+    check(g_letGo == 16, "and what was held is let go of");
+    keys(1);
+    block();
+    check(g_began == 2 && g_ended == 2 && g_letGo == 0, "what is played next is heard");
+
+    // Three minutes of a keyboard saying that it is there, and a chord whose
+    // end found the queue full.
+    interruption(true);
+    for (int i = 0; i < 508; ++i) a.midiQueue.push(0xFE, 0, 0);
+    for (const int status : {0x90, 0x80})
+      for (const int note : {48, 52, 55}) a.midiQueue.push((uint8_t) status, (uint8_t) note, 100);
+    interruption(false);
+    block();
+    check(g_began == 0 && g_letGo == 16, "nor does a chord begin that would never end");
+
+    // A key that is down when the call comes, and a call nothing is played in.
+    interruption(true);
+    interruption(false);
+    block();
+    check(g_playing && g_letGo == 0, "with nothing played, nothing is let go of");
+
+    // In front again before iOS says that the call is over: it plays by then.
+    interruption(true);
+    uikit::send<void>(delegate, "applicationDidBecomeActive:", (id) nil);
+    block();
+    keys(1);
+    interruption(false);
+    block();
+    check(g_playing && g_began == 2 && g_ended == 2, "told late, what was played since is all heard");
+
+    // The session refuses, and lets it a while later.
+    interruption(true);
+    g_sessionRefuses = true;
+    interruption(false);
+    clock(2);
+    keys(10);
+    g_sessionRefuses = false;
+    clock(4);
+    block();
+    std::printf("       the first block: %d notes, %d ends\n", g_began, g_ended);
+    check(g_playing && g_began == 0 && g_ended == 0 && g_letGo == 16, "nor when it was a while before it opened");
+  });
+}
+
 static void testTheApp() {
   std::printf("ios app: launch, background, and a scene taken away\n");
   setenv("HOME", sonoretest::tempDir().c_str(), 1);
@@ -919,6 +1001,7 @@ int main() {
   setUpUIKit();
   testTheApp();
   testInterruptions();
+  testPlayedDuringACall();
   View* first = newView(objc_getClass("UIWindow"));
   View* second = newView(objc_getClass("UIWindow"));
   first->frame = second->frame = CGRect2{{0.0, 0.0}, {800.0, 600.0}};

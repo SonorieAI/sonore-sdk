@@ -136,7 +136,7 @@ private:
 
   void startSound() {
     if (running_) return;
-    dropUnplayedMidi(app_);
+    dropUnplayed(app_);
     running_ = startAudio(app_, audio_, -1, /*remember=*/false);
     if (!running_) {
       if (audio_.error() != saidWhy_) android::log("audio unavailable: %s", audio_.error().c_str());

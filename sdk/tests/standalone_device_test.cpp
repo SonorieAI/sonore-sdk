@@ -18,7 +18,10 @@
 #include <utility>
 #include <vector>
 
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static std::atomic<int> g_blocks{0}, g_notes{0}, g_letGo{0};
 
@@ -103,12 +106,87 @@ static int runs(std::vector<std::string> args) {
   return standaloneMain((int) args.size(), argv.data());
 }
 
+/** The program run with these arguments in a process of its own, and sent
+ *  `signal` once it plays: its exit code, or -1 when it did not end itself. */
+static int endedBy(int signal, std::vector<std::string> args) {
+  int said[2];
+  if (pipe(said) != 0) return -1;
+  const pid_t child = fork();
+  if (child == 0) {
+    dup2(said[1], 1);
+    close(said[0]);
+    close(said[1]);
+    for (const int s : {SIGINT, SIGTERM, SIGHUP}) ::signal(s, SIG_DFL); // whoever runs the tests may ignore one
+    args.insert(args.begin(), "standalone");
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(&a[0]);
+    argv.push_back(nullptr);
+    execv("/proc/self/exe", argv.data());
+    _exit(127);
+  }
+  close(said[1]);
+  std::string text;
+  char c = 0;
+  while (read(said[0], &c, 1) == 1) {
+    text += c;
+    if (c == '\n' && text.find("Audio output") != std::string::npos) {
+      kill(child, signal);
+      if (signal == SIGHUP) { // a terminal that closes, and then its shell
+        usleep(3000);
+        kill(child, signal);
+      }
+      text.clear();
+    }
+  }
+  close(said[0]);
+  int status = 0;
+  waitpid(child, &status, 0);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/** A program that has been asked to end and does not: whether a second Ctrl+C
+ *  is what ends it. */
+static bool secondEndsIt() {
+  int said[2];
+  if (pipe(said) != 0) return false;
+  const pid_t child = fork();
+  if (child == 0) {
+    ::signal(SIGINT, SIG_DFL);
+    sonore::standalone::endAsked = false;
+    sonore::standalone::endWhenAsked();
+    bool ok = ::write(said[1], "1", 1) == 1;
+    while (!sonore::standalone::endAsked) usleep(1000);
+    ok = ok && ::write(said[1], "2", 1) == 1;
+    for (;;) usleep(1000);
+  }
+  char c = 0;
+  const bool ready = read(said[0], &c, 1) == 1 && c == '1';
+  kill(child, SIGINT);
+  const bool lived = read(said[0], &c, 1) == 1 && c == '2';
+  kill(child, SIGINT);
+  int status = 0;
+  waitpid(child, &status, 0);
+  close(said[0]);
+  close(said[1]);
+  return ready && lived && WIFSIGNALED(status) && WTERMSIG(status) == SIGINT;
+}
+
+static void (*handlerOf(int signal))(int) {
+  struct sigaction now {};
+  ::sigaction(signal, nullptr, &now);
+  return now.sa_handler;
+}
+
 static std::string marked(const std::vector<std::string>& list, int index) {
   return index >= 0 && index < (int) list.size() ? list[(size_t) index] : std::string();
 }
 
-int main() {
+int main(int argc, char** argv) {
   using namespace sonore::standalone;
+  if (argc > 1) { // endedBy()
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    return standaloneMain(argc, argv);
+  }
   std::printf("-- the standalone and its sound card --\n");
   // The devices somebody chose here last time are not this test's business.
   char home[] = "/tmp/sonore_device_XXXXXX";
@@ -402,6 +480,29 @@ int main() {
   check(quietest > 0.2f, "and is the performance from end to end, not the plugin's wait before it");
   app.inputOpen = false;
   app.audioInput.stop();
+
+  // Ctrl+C, `kill`, the terminal closed: the recording was lost with the
+  // process, being written last.
+  {
+    check(handlerOf(SIGTERM) != &signalAsksToEnd && handlerOf(SIGINT) != &signalAsksToEnd,
+          "nothing but the program's own loop asks for the signals");
+    for (const int signal : {SIGINT, SIGTERM, SIGHUP}) {
+      const std::string file = std::string(home) + "/ended" + std::to_string(signal) + ".mid";
+      sonore::MidiFileData made;
+      const int code = endedBy(signal, {"--play", "60", "--midi-out-file", file});
+      std::printf("       %s: exit code %d\n", strsignal(signal), code);
+      check(code == 0 && sonore::readMidiFile(file.c_str(), &made), "asked to end while it plays, it writes the MIDI file");
+    }
+    check(secondEndsIt(), "a second Ctrl+C ends a program that is stuck");
+    const auto own = [](int) {};
+    ::signal(SIGHUP, SIG_IGN);
+    ::signal(SIGTERM, own);
+    endWhenAsked();
+    check(handlerOf(SIGHUP) == SIG_IGN && handlerOf(SIGTERM) == own,
+          "a signal that nohup ignores, or the plugin handles, is left alone");
+    ::signal(SIGHUP, SIG_DFL);
+    ::signal(SIGTERM, SIG_DFL);
+  }
 
   // A MIDI file that was asked for and could not be written: said, and the
   // program ended as if all had gone well.

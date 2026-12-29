@@ -30,6 +30,10 @@
 //   --test-signal         feed an effect the built-in arpeggio (see below)
 //   --help                every option: devices, ASIO, MIDI, capture, track info
 //
+// Ctrl+C, and on Linux and macOS SIGTERM and SIGHUP, end the window and --play
+// as closing the window does: the sound is kept and --midi-out-file is written.
+// A second Ctrl+C ends a program that did not heed the first.
+//
 // The offline modes need no audio device and no display, which is what makes
 // the standalone testable in CI on all three platforms.
 //
@@ -60,10 +64,12 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include <signal.h>
 #include <unistd.h>
 #endif
 
 #include <memory>
+#include <thread>
 
 #include "denormals.h"
 #include "gfx/standalone_shell.h"
@@ -1645,6 +1651,21 @@ inline void dropUnplayedMidi(App& app) {
   if (app.midiQueue.clear()) app.midiReleaseAll.store(true, std::memory_order_release);
 }
 
+/** [main-thread, with no output running] The same, and what the editor has
+ *  queued with it: the on-screen keys, all sounded at once when audio started,
+ *  and every knob edit made meanwhile, replayed oldest first: Drive dragged to
+ *  20 came back as 13.1. Not applied either: a knob, the native editor and a
+ *  preset all write the parameter as well as queueing it, so the parameters
+ *  already hold the latest values and the queue only older ones; gestures have
+ *  no host to tell. A key's end may be among them, or refused by a full queue,
+ *  so whatever is held is let go of here too. While nothing plays, this is the
+ *  queue's only reader. */
+inline void dropUnplayed(App& app) {
+  dropUnplayedMidi(app);
+  UiEventQueue::Event stale;
+  while (app.instance.uiEvents.pop(&stale)) app.midiReleaseAll.store(true, std::memory_order_release);
+}
+
 /** [main-thread] Open input `index` (-1 for whichever the platform starts
  *  with) and note which one that is, for followMidi(). */
 inline bool openMidi(App& app, int index) {
@@ -2866,21 +2887,11 @@ inline std::string standaloneBridge() {
   return bridgeScript(kDesc) + standaloneChromeScript();
 }
 
-/** With no device open, no audio thread reads the editor's events, and the
- *  first block after one opened replayed every edit made meanwhile, oldest
- *  first: Drive dragged to 20 came back as 13.1. Emptied instead, and not
- *  applied: a knob, the native editor and a preset all write the parameter as
- *  well as queueing it, so the parameters already hold the latest values and
- *  the queue only older ones; gestures have no host to tell; and notes,
- *  sounded all at once when audio started, were the other half of the bug.
- *  While nothing plays, this is the queue's only reader. The keyboard's queue
- *  is the same (dropUnplayedMidi). */
-inline void dropUnplayedEvents(Instance* inst, const DeviceHub& hub) {
-  if (hub.open) return;
-  dropUnplayedMidi(hub.app);
-  UiEventQueue::Event stale;
-  while (inst->uiEvents.pop(&stale)) {
-  }
+/** With no device open, no audio thread reads what is played and moved, and
+ *  the first block after one opened would have it all: dropUnplayed(), every
+ *  tick. */
+inline void dropUnplayedEvents(Instance*, const DeviceHub& hub) {
+  if (!hub.open) dropUnplayed(hub.app);
 }
 
 /** Whether the window shows the plugin's own native editor. A build with a
@@ -3040,6 +3051,62 @@ inline void reportPlayed(App& app, double seconds) {
     std::printf("[sonore] played %.1fs; the output guard silenced %u block%s of NaN or infinity\n",
                 seconds, (unsigned) silenced, silenced == 1 ? "" : "s");
 }
+
+#if !defined(SONORE_IOS)
+/** Asked to end from outside: Ctrl+C in the terminal, `kill`, a terminal or a
+ *  login that closes. Whatever runInteractive() waits in looks at it, and ends
+ *  as when the window is closed. The system's answer was to end the process on
+ *  the spot, and the file of --midi-out-file, which is written last, with it. */
+inline std::atomic<bool> endAsked{false};
+static_assert(std::atomic<bool>::is_always_lock_free, "a signal handler may write nothing else");
+
+#if defined(_WIN32)
+/** On a thread of the system's. */
+inline BOOL WINAPI consoleAsksToEnd(DWORD type) {
+  const bool again = endAsked.exchange(true);
+  if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT) return again ? FALSE : TRUE;
+  // The console is closed. Windows ends the process when this returns, or
+  // after some seconds: the program is to have ended by itself before.
+  Sleep(INFINITE);
+  return TRUE;
+}
+/** [main-thread] From here on Ctrl+C, and the console's closing, raise endAsked.
+ *  A second Ctrl+C ends the process, which may be stuck. */
+inline void endWhenAsked() { SetConsoleCtrlHandler(&consoleAsksToEnd, TRUE); }
+#else
+/** The signal handler: all that one may do. */
+inline void signalAsksToEnd(int) { endAsked.store(true, std::memory_order_relaxed); }
+/** [main-thread] From here on SIGINT, SIGTERM and SIGHUP raise endAsked. For
+ *  the standalone's own process only: in a host they are the host's. Ctrl+C
+ *  once, so that the second ends a program that is stuck; not the other two,
+ *  since a terminal that closes and its shell both send SIGHUP. One that is
+ *  ignored, as nohup has it, stays ignored, and one the plugin handles stays
+ *  its own. */
+inline void endWhenAsked() {
+  for (const int signal : {SIGINT, SIGTERM, SIGHUP}) {
+    struct sigaction action {};
+    if (::sigaction(signal, nullptr, &action) != 0 || action.sa_handler != SIG_DFL) continue;
+    action.sa_handler = &signalAsksToEnd;
+    action.sa_flags = signal == SIGINT ? SA_RESETHAND | SA_RESTART : SA_RESTART;
+    sigemptyset(&action.sa_mask); // a macro on a Mac
+    ::sigaction(signal, &action, nullptr);
+  }
+}
+#endif
+
+/** [main-thread] Wait while --play plays, `seconds` or until it is asked to
+ *  end. The seconds it was. */
+inline double playFor(double seconds) {
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  for (;;) {
+    const double played = std::chrono::duration<double>(Clock::now() - start).count();
+    if (played >= seconds) return seconds;
+    if (endAsked.load(std::memory_order_relaxed)) return played;
+    std::this_thread::sleep_for(std::chrono::duration<double>((std::min)(seconds - played, 0.02)));
+  }
+}
+#endif
 
 /** [main-thread] Open capture device `deviceIndex` (0 the system default) at
  *  `rate`, the DSP's, and start it feeding the effect. False, with the reason
@@ -3385,13 +3452,14 @@ inline int runInteractive(App& app, const Options& opt) {
     return succeeded > 0 ? 0 : 1;
   }
 
+  endWhenAsked();
   if (opt.playOnly) {
     if (!audioOk) return 1;
-    Sleep((DWORD) (opt.seconds * 1000.0));
+    const double played = playFor(opt.seconds);
     // Whichever one was actually opened.
     if (useAsio) asioOut.stop();
     else audio.stop();
-    reportPlayed(app, opt.seconds);
+    reportPlayed(app, played);
     return 0;
   }
   // Without audio the window still opens: seeing the UI beats a refusal.
@@ -3487,6 +3555,10 @@ inline int runInteractive(App& app, const Options& opt) {
                   opt.shotPath);
       break;
     }
+    if (endAsked.load(std::memory_order_relaxed)) {
+      exitCode = opt.shotPath ? 1 : 0; // a picture that was asked for was not taken
+      break;
+    }
     Sleep(5);
   }
 done:
@@ -3525,13 +3597,14 @@ namespace standalone {
  *  From an adb shell this program still renders and verifies offline, and
  *  plays through AAudio for --play: what a test on a device can drive. */
 inline int runInteractive(App& app, const Options& opt) {
+  endWhenAsked();
   PlatformAudio audio;
   const bool audioOk = startLiveAudio(app, audio, opt.deviceIndex);
   if (opt.playOnly) {
     if (!audioOk) return 1;
-    usleep((useconds_t) (opt.seconds * 1e6));
+    const double played = playFor(opt.seconds);
     audio.stop();
-    reportPlayed(app, opt.seconds);
+    reportPlayed(app, played);
     return 0;
   }
   audio.stop();
@@ -3547,6 +3620,7 @@ inline int runInteractive(App& app, const Options& opt) {
 #elif defined(__linux__)
 
 #include <clocale>
+#include <dlfcn.h>
 #include <poll.h>
 
 namespace sonore {
@@ -3685,7 +3759,76 @@ private:
 };
 #endif
 
+/**
+ * [main-thread] Keeps the sound and the recording of `app` when the X server
+ * goes away, with the login or by itself, for as long as this lives.
+ *
+ * Xlib does not come back from that. It calls the program's handler from inside
+ * whichever call found out, and then exit(): the file of --midi-out-file was
+ * never written, and exit() took the plugin apart with its editor still open.
+ */
+class DisplayLoss {
+public:
+  explicit DisplayLoss(App& app) {
+    mainThread() = std::this_thread::get_id();
+    owner().store(&app, std::memory_order_release);
+    gtk::onceStarted() = &watch;
+  }
+  ~DisplayLoss() {
+    gtk::onceStarted() = nullptr;
+    owner().store(nullptr, std::memory_order_release);
+  }
+  DisplayLoss(const DisplayLoss&) = delete;
+  DisplayLoss& operator=(const DisplayLoss&) = delete;
+
+  /** Once Xlib is loaded. Again by itself when GTK starts, for the page or for
+   *  a file dialog over the plugin's own editor: GTK puts a handler of its own
+   *  there that ends the process on the spot. Without Xlib there is no X server
+   *  to lose. */
+  static void watch() {
+    void* const xlib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    using Handler = int (*)(void*); // the Display, which this has no use for
+    using Set = Handler (*)(Handler);
+    if (const auto set = xlib ? (Set) dlsym(xlib, "XSetIOErrorHandler") : nullptr) set(&gone);
+  }
+
+private:
+  static std::atomic<App*>& owner() {
+    static std::atomic<App*> app{nullptr};
+    return app;
+  }
+  static std::thread::id& mainThread() {
+    static std::thread::id id;
+    return id;
+  }
+
+  static int gone(void*) {
+    static std::atomic<std::thread::id> first{std::thread::id()};
+    const std::thread::id self = std::this_thread::get_id();
+    std::thread::id by;
+    if (!first.compare_exchange_strong(by, self)) {
+      // Another thread's connection went with the same server, and that one is
+      // ending the program. Or it is this one, whose saving asked X for more.
+      while (by != self) ::pause();
+      ::_exit(1);
+    }
+    // The terminal, or what the output was piped to, may have gone with it.
+    ::signal(SIGPIPE, SIG_IGN);
+    std::fprintf(stderr, "[sonore] the display has gone\n");
+    // Whoever was calling Xlib may hold a lock that the saving waits for.
+    ::signal(SIGALRM, SIG_DFL);
+    ::alarm(10);
+    if (App* const app = owner().load(std::memory_order_acquire)) {
+      finishMidiOut(*app);
+      if (self == mainThread()) saveSession(); // the plugin is asked for it, there only
+    }
+    std::fflush(stdout);
+    ::_exit(1); // not exit(), for what that takes apart
+  }
+};
+
 inline int runInteractive(App& app, const Options& opt) {
+  endWhenAsked();
   if (!opt.playOnly && !opt.shotPath) beginSession(app, opt.fresh);
   PlatformAudio audio;
   const bool audioOk = startLiveAudio(app, audio, opt.deviceIndex);
@@ -3699,9 +3842,9 @@ inline int runInteractive(App& app, const Options& opt) {
     startLiveInput(app, opt.inputDeviceIndex, audio.sampleRate());
   if (opt.playOnly) {
     if (!audioOk) return 1;
-    usleep((useconds_t) (opt.seconds * 1e6));
+    const double played = playFor(opt.seconds);
     audio.stop();
-    reportPlayed(app, opt.seconds);
+    reportPlayed(app, played);
     return 0;
   }
 
@@ -3716,6 +3859,7 @@ inline int runInteractive(App& app, const Options& opt) {
   hub.inputIndex = app.inputOpen ? opt.inputDeviceIndex : -1;
   hub.begin(/*asked=*/opt.deviceIndex >= 0, opt.inputDeviceIndex);
   uint64_t uiTick = 0, nextDevicePoll = 0;
+  DisplayLoss displayLoss(app);
 
 #if defined(SONORE_X11_HEADERS)
   if (showsOwnEditor()) {
@@ -3725,8 +3869,9 @@ inline int runInteractive(App& app, const Options& opt) {
     AppWindowX11 frame;
     if (frame.create(kDesc.name, (int) inst->guiWidth, (int) (inst->guiHeight + shellHeight())) &&
         openShell(inst, hub, frame.handle(), uiTick, nextDevicePoll)) {
+      displayLoss.watch();
       frame.show(inst);
-      while (frame.step(inst)) {
+      while (!endAsked.load(std::memory_order_relaxed) && frame.step(inst)) {
       }
       endSession();
       closeShell(inst, hub);
@@ -3759,7 +3904,13 @@ inline int runInteractive(App& app, const Options& opt) {
                                   standaloneBridge(*inst), kDesc.id);
   a.gtk_widget_show_all(window);
 
+  // GTK's loop knows nothing of a flag, and a signal may not call GTK.
+  const unsigned looks = a.g_timeout_add(100, [](void*) {
+    if (endAsked.load(std::memory_order_relaxed)) gtk::api().gtk_main_quit();
+    return 1;
+  }, nullptr);
   a.gtk_main();
+  a.g_source_remove(looks);
   endSession();
   inst->webview.destroy();
   audio.stop();
@@ -3771,6 +3922,8 @@ inline int runInteractive(App& app, const Options& opt) {
 
 // ── macOS ────────────────────────────────────────────────────────────────────
 #elif defined(__APPLE__)
+
+#include <CoreFoundation/CFRunLoop.h>
 
 namespace sonore {
 namespace standalone {
@@ -3867,6 +4020,7 @@ inline void prepareApplication(id nsapp, const char* name) {
 } // namespace mac
 
 inline int runInteractive(App& app, const Options& opt) {
+  endWhenAsked();
   if (!opt.playOnly && !opt.shotPath) beginSession(app, opt.fresh);
   PlatformAudio audio;
   const bool audioOk = startLiveAudio(app, audio, opt.deviceIndex);
@@ -3880,9 +4034,9 @@ inline int runInteractive(App& app, const Options& opt) {
     startLiveInput(app, opt.inputDeviceIndex, audio.sampleRate());
   if (opt.playOnly) {
     if (!audioOk) return 1;
-    usleep((useconds_t) (opt.seconds * 1e6));
+    const double played = playFor(opt.seconds);
     audio.stop();
-    reportPlayed(app, opt.seconds);
+    reportPlayed(app, played);
     return 0;
   }
 
@@ -3943,6 +4097,20 @@ inline int runInteractive(App& app, const Options& opt) {
     audio.stop();
     finishMidiOut(app);
   };
+  // AppKit's loop knows nothing of a flag, and a signal may not call AppKit.
+  const CFRunLoopTimerRef looks = CFRunLoopTimerCreate(
+      nullptr, CFAbsoluteTimeGetCurrent() + 0.1, 0.1, 0, 0,
+      [](CFRunLoopTimerRef, void*) {
+        if (!endAsked.exchange(false)) return;
+        msg<void>(msg<id>(cls("NSApplication"), sel_registerName("sharedApplication")),
+                  sel_registerName("terminate:"), (id) nullptr);
+        // It does not come back, unless AppKit refused: a sheet or a panel that
+        // waits for an answer does that. Nobody may be there to give one.
+        mac::willTerminate(nullptr, nullptr, nullptr);
+        std::exit(0);
+      },
+      nullptr);
+  if (looks) CFRunLoopAddTimer(CFRunLoopGetMain(), looks, kCFRunLoopCommonModes);
   msg<void>(nsapp, sel_registerName("run"));
   mac::willTerminate(nullptr, nullptr, nullptr); // stopped some other way: the same end
   return 0;
