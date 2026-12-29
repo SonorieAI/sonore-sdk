@@ -674,6 +674,13 @@ static void testMenusEndAndFollowOn() {
   SendMessageW((HWND) popup.handle(), WM_RBUTTONDOWN, MK_RBUTTON, at(-50, -50));
   popup.tick();
   check(!popup.isOpen() && heard == std::vector<int>{0}, "and so is one right-clicked outside");
+
+  heard.clear();
+  popup.show(menu, font, 200.0f, 200.0f, 24.0f, 0.0f, 0.0f,
+             [&](int id) { heard.push_back(id); }, 1.0f);
+  SendMessageW((HWND) popup.handle(), WM_RBUTTONDBLCLK, MK_RBUTTON, at(-50, -50));
+  popup.tick();
+  check(!popup.isOpen() && heard == std::vector<int>{0}, "the second of a quick pair too");
 }
 
 // ── Whose keyboard it is ─────────────────────────────────────────────────────
@@ -1342,7 +1349,9 @@ static void testClicksInARow() {
   std::printf("\n-- clicks in a row --\n");
   struct Counter : Component {
     std::vector<int> clicks;
+    int menus = 0;
     void mouseDown(const MouseEvent& e) override { clicks.push_back(e.clickCount); }
+    void contextMenu(const MouseEvent&) override { ++menus; }
   } page;
   page.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
   NativeWindow window;
@@ -1359,6 +1368,12 @@ static void testClicksInARow() {
   check(page.clicks == std::vector<int>({1, 2, 3}), "the third is a third, though Windows sends it as a first");
   click(WM_LBUTTONDOWN, 120);
   check(page.clicks.back() == 1, "and one somewhere else is a first");
+
+  // A quick pair of right presses, as Windows sends it to a window with
+  // double clicks.
+  for (const UINT message : {WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONUP})
+    SendMessageW(hwnd, message, 0, at(20, 20));
+  check(page.menus == 2, "two quick right-clicks are two");
   window.close();
 }
 

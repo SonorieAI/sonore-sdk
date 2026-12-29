@@ -762,6 +762,43 @@ static void testPointerInput() {
     send(WM_POINTERUP, 100, g_fakeTouch[0].pointerInfo.ptPixelLocation);
     check(got, "a finger held on a component that is then destroyed is forgotten, not called");
   }
+
+  // A finger outside an open menu: Windows sends it to the window under it,
+  // not to the menu that has the mouse.
+  {
+    Component choices;
+    choices.setBounds({0, 0, 80, 60});
+    NativeWindow menu;
+    int dismissed = 0;
+    menu.onDismissedOutside = [&] {
+      ++dismissed;
+      menu.close();
+    };
+    const auto tap = [&]() {
+      g_fakeTouch[0].pointerInfo.ptPixelLocation = screenOf(30, 30);
+      g_fakeTouch[0].pointerInfo.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_DOWN;
+      send(WM_POINTERDOWN, 100, g_fakeTouch[0].pointerInfo.ptPixelLocation);
+      g_fakeTouch[0].pointerInfo.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE;
+      send(WM_POINTERUPDATE, 100, g_fakeTouch[0].pointerInfo.ptPixelLocation);
+      g_fakeTouch[0].pointerInfo.pointerFlags = POINTER_FLAG_PRIMARY | POINTER_FLAG_UP;
+      send(WM_POINTERUP, 100, g_fakeTouch[0].pointerInfo.ptPixelLocation);
+    };
+    left.downs.clear();
+    left.drags.clear();
+    left.ups.clear();
+    check(menu.openPopup(choices, -4000, -4000, 80, 60) && GetCapture() == (HWND) menu.handle(),
+          "a menu opens and holds the mouse");
+    tap();
+    check(dismissed == 1 && !menu.isOpen(), "a finger outside it dismisses it");
+    check(left.downs.empty() && left.drags.empty() && left.ups.empty(), "and touches nothing under the menu");
+    tap();
+    check(dismissed == 1 && left.downs.size() == 1 && left.ups.size() == 1, "and the next touch is an ordinary one");
+    // A tooltip does not hold the mouse, and nothing outside it closes it.
+    check(menu.openPopup(choices, -4000, -4000, 80, 60, /*grabMouse=*/false), "a tooltip opens");
+    tap();
+    check(dismissed == 1 && left.downs.size() == 2, "and a finger beside it presses what it is on");
+    menu.close();
+  }
   api = saved;
   window.close();
 #else
