@@ -63,6 +63,7 @@ struct Voice {
   sonore::ModMatrix<kNumSources, kNumDests> mod;
   const sonore::ModRouting<kRoutes>* routing = nullptr;
   float velocity = 1.0f;
+  sonore::Smooth velocitySm; // a legato note's new velocity is glided to
   float cutoff = 4000.0f;
   float resonance = 0.2f;
   float sampleRate = 48000.0f;
@@ -77,8 +78,12 @@ struct Voice {
     filter.setSampleRate(sr);
     filter.reset();
     glide.setSampleRate(sr);
+    velocitySm.setup(sr, 5.0f);
     // Advanced once per control period, so clocked at the control rate.
     lfo.setSampleRate(sr / (float) kControlRate);
+    // S&H and Drift from the start of their sequence. A note-on goes on along
+    // it, so without this the same song rendered twice was two sounds.
+    lfo.reset();
     modEnv.setSampleRate(sr / (float) kControlRate);
     modEnv.reset();
   }
@@ -132,6 +137,7 @@ struct Voice {
 
   void noteOn(int note, float vel) {
     velocity = vel;
+    velocitySm.snap(vel);
     // A voice still sounding glides to the new note (mono: "glide always");
     // a silent one has no pitch to come from.
     if (glides && env.isActive()) glide.glideTo((float) note);
@@ -167,7 +173,10 @@ struct Voice {
    *  A new note to the host, so its own modulation, as at a note-on: the
    *  voice manager brings back what the host gave a key returned to. */
   void legatoTo(int note, float vel) {
-    velocity = vel;
+    velocity = vel; // glided to in render(): the voice is sounding, and a step is a click
+    // Its own key to the matrix as well, or a route from it stays where the
+    // line's first note put it. The velocity gets there in modulate().
+    mod.setSource(kSrcKey, (float) (note - 60) / 48.0f);
     if (glides) glide.glideTo((float) note);
     else glide.jumpTo((float) note);
     if (hostMods.noteStarted()) applyFilter();
@@ -221,7 +230,7 @@ struct Voice {
     modGain += modGainStep;
     gainL += gainLStep;
     gainR += gainRStep;
-    const float s = filter.process(osc.saw()) * env.getNextSample() * velocity * modGain;
+    const float s = filter.process(osc.saw()) * env.getNextSample() * velocitySm.next(velocity) * modGain;
     left = s * gainL;
     right = s * gainR;
   }
@@ -282,6 +291,9 @@ private:
     }
     mod.setSource(kSrcLfo, lfo.next());
     mod.setSource(kSrcModEnv, modEnv.getNextSample());
+    // As far as it has glided: a legato note's own, and a route from it to the
+    // level or the pan does not bring back the step the glide took out.
+    mod.setSource(kSrcVelocity, velocitySm.value());
     mod.process(*routing);
     modPitch = mod.offset(kDstPitch);
     const float cutoffOct = mod.offset(kDstCutoff);

@@ -131,7 +131,9 @@ with no new attack. Either way the manager remembers the keys held:
 
 The glide itself is the voice's: `sonore::Portamento` moves a pitch in
 semitones, over a fixed time or at a rate per octave. `jumpTo()` the note in
-`noteOn()`, `glideTo()` it in `legatoTo()`, and read `next()` every sample.
+`noteOn()`, `glideTo()` it in `legatoTo()`, and read `next()` every sample. The
+new note's velocity is glided to as well, through a `sonore::Smooth`: the voice
+is sounding, and a level that steps is heard as a click.
 
 ## A modulation matrix
 
@@ -159,6 +161,7 @@ struct Voice {
 
   void prepare(double sampleRate) {
     lfo.setSampleRate((float) sampleRate / kEvery); // the rate next() is called at
+    lfo.reset(); // its random shapes from the start, so two bounces are the same
   }
   void noteOn(int, float velocity) {
     mod.reset();
@@ -282,6 +285,7 @@ struct Voice {
   sonore::Oscillator osc;
   sonore::ADSR env;
   sonore::Portamento glide;
+  sonore::Smooth velocitySm;
   float velocity = 1.0f, bend = 0.0f, pressure = 0.0f;
 
   void setSampleRate(float sr) {
@@ -289,6 +293,7 @@ struct Voice {
     env.setSampleRate(sr);
     glide.setSampleRate(sr);
     glide.setTime(0.08f); // 80 ms from one legato note to the next
+    velocitySm.setup(sr, 5.0f);
     sonore::ADSR::Parameters a;
     a.attack = 0.005f;
     a.decay = 0.2f;
@@ -299,6 +304,7 @@ struct Voice {
   // The four methods VoiceManager calls.
   void noteOn(int note, float vel) {
     velocity = vel;
+    velocitySm.snap(vel);
     bend = pressure = 0.0f;
     glide.jumpTo((float) note);
     osc.reset();
@@ -308,11 +314,11 @@ struct Voice {
   bool isActive() const { return env.isActive(); }
   float render() {
     osc.setFreq(440.0f * std::exp2((glide.next() + bend - 69.0f) / 12.0f));
-    return osc.saw() * env.getNextSample() * velocity * (0.6f + 0.4f * pressure);
+    return osc.saw() * env.getNextSample() * velocitySm.next(velocity) * (0.6f + 0.4f * pressure);
   }
   // Found at compile time, because they exist.
   void legatoTo(int note, float vel) { // Legato: the next note, no new attack
-    velocity = vel;
+    velocity = vel; // where render() glides to
     glide.glideTo((float) note);
   }
   void setTuning(float semitones) { bend = semitones; } // this finger's bend

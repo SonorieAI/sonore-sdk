@@ -498,9 +498,11 @@ public:
    *  head FIR and equalisers are redesigned only when the speed, the head
    *  geometry or the standard changed -- a CPU spike on that block, no
    *  allocation -- so calling this every block with the same values is
-   *  cheap. An equaliser that gains or loses its low cut goes in once the
-   *  input has been faded out and the tape has run empty; another change
-   *  before then replaces the one that is waiting. */
+   *  cheap. While the speed or the head geometry is automated, that is on
+   *  every call: at 192 kHz about the work of 128 samples of process().
+   *  An equaliser that gains or loses its low cut goes in once the input
+   *  has been faded out and the tape has run empty; another change before
+   *  then replaces the one that is waiting. */
   void setParameters(const Parameters& p) {
     params_ = p;
     // Drive is compensated on the way out: turning it up pushes further into
@@ -706,10 +708,24 @@ private:
         const double w = ((double) q + 0.5) * dw;
         mag[q] = (double) magnitude((float) (w / (2.0 * pi) * (double) sr), v, d, g, t);
       }
+      // Its cosines are all of whole multiples of dw / 2, so they come out of
+      // a table of half a turn; and the grid's upper half has the lower
+      // half's over again, negated for the odd taps. A std::cos for every
+      // tap at every point was 66,000 of them at 192 kHz: with the speed
+      // automated, a 64-frame block took twice as long as it lasts.
+      const int half = 2 * grid; // steps of dw / 2 in half a turn
+      double cosine[4 * kMaxTaps + 1];
+      for (int j = 0; j <= half; ++j) cosine[j] = std::cos((double) j * pi / (double) half);
       double sum = 0.0;
       for (int k = 0; k <= centre; ++k) {
         double acc = 0.0;
-        for (int q = 0; q < grid; ++q) acc += mag[q] * std::cos(((double) q + 0.5) * dw * (double) (k - centre));
+        const int m = centre - k;
+        const double mirror = (m & 1) != 0 ? -1.0 : 1.0;
+        for (int q = 0, at = m; q < grid / 2; ++q) { // at is (2q + 1) m, less whole turns
+          acc += (mag[q] + mirror * mag[grid - 1 - q]) * cosine[at <= half ? at : 2 * half - at];
+          at += 2 * m;
+          if (at >= 2 * half) at -= 2 * half;
+        }
         const double win = 0.5 - 0.5 * std::cos(2.0 * pi * (double) (k + 1) / (double) (count_ + 1));
         const double tap = acc * dw / pi * win;
         taps_[k] = taps_[count_ - 1 - k] = (float) tap;
@@ -862,6 +878,7 @@ private:
      *  bucket nearest `ips`; a standard with no term at that speed bypasses
      *  its sections. No allocation. */
     void design(float sr, TapeEq eq, float ips) {
+      const double fittedT2 = t2_, fittedFs = fs_;
       t1_ = t2_ = 0.0;
       if (eq != TapeEq::Off) timeConstants(eq, ips, t1_, t2_);
       const double pi = 3.14159265358979323846;
@@ -876,8 +893,12 @@ private:
       };
       fs_ = (double) sr;
       if (t2_ > 0.0) {
-        recordHf_.fitted(t2_, t2_ / kLimit, fs_, 1.0);
-        playHf_.inverseOf(recordHf_);
+        // The fit in place is still the one, while the speed moves within
+        // its bucket: the search was run again on every block of a ramp.
+        if (t2_ != fittedT2 || fs_ != fittedFs) {
+          recordHf_.fitted(t2_, t2_ / kLimit, fs_, 1.0);
+          playHf_.inverseOf(recordHf_);
+        }
       } else {
         recordHf_.bypass();
         playHf_.bypass();
