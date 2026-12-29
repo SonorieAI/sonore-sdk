@@ -468,6 +468,13 @@ void testStreams() {
   check(rest.isExhausted() && rest.read(got.data(), 10) == 0 && rest.getPosition() == rest.getTotalLength(),
         "...and a seek far past the source's end stays at the end");
 
+  // An entry whose offset, out of a cut or damaged container, is past the
+  // end: its position was negative and what remained never ran out.
+  SubregionStream past(source, (int64_t) big.size() + 153, 40);
+  check(past.getPosition() == 0 && past.getTotalLength() == 0 && past.getNumBytesRemaining() == 0 && past.isExhausted() &&
+            past.read(got.data(), 10) == 0,
+        "...and one that starts past the source's end is empty");
+
   // A second reader of the same bytes, which outlives the first.
   {
     auto first = std::make_unique<MemoryInputStream>(std::vector<uint8_t>(big.begin(), big.begin() + 5000));
