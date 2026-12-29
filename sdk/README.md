@@ -389,6 +389,13 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, the sidechain, aux outputs, MPE expression, offline flag. Each is asked for as well (below) |
 | `process(AudioBlock<double>& io, const float* p)` | 64-bit processing where the host offers it; the toolkit's processors have double forms (`BiquadT<double>`, `DelayLine<N, double>`, `Oversampler<2, 33, double>`, ...) for a DSP written as a template |
 
+A hook the host is waiting on outside `process()` may throw, and so may the
+struct's constructor and `prepare()`: when there is no memory for a table, say.
+The host is told what failed (the plugin was not created, not activated, or the
+session not loaded) and goes on; LV2 has no such answer for `prepare()`, and
+plays silence until the next activation. What `process()` throws is not caught,
+nor what the hooks asked around each block throw.
+
 The forms of `process()` are alternatives, not additions: a block is handed to
 one of them. For more than one of MIDI, a sidechain and aux outputs, declare the
 `ProcessContext` form. It says which inputs and outputs it wants:

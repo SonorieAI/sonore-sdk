@@ -258,6 +258,12 @@ state to undo one turn of a knob, with notes sounding. Return early when the
 file it names is the one you already have loaded; reading it again takes time
 and stops what is playing.
 
+A session can be damaged, so check a number out of the bag before sizing
+anything by it. If `saveState()` or `loadState()` throws, the host is told that
+the session was not saved or not loaded, and after a failed load the parameters
+are what they were. The DSP's own members are its business: build the new table
+first and swap it in at the end, and a load that fails half way changes nothing.
+
 `sonore::StateBag::has()` tells a key that was saved empty from one that was
 never saved.
 

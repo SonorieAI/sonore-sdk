@@ -727,11 +727,15 @@ inline CFMutableDictionaryRef buildState(Unit* unit) {
   std::vector<uint8_t> blob;
   // The host's bypass: the shared one follows it only as a block is rendered.
   const bool bypassed = unit->bypassed.load(std::memory_order_relaxed);
-  clapwrap::saveStateBody(&unit->shared, [&blob](const void* d, size_t n) -> size_t {
+  const bool saved = clapwrap::saveStateBody(&unit->shared, [&blob](const void* d, size_t n) -> size_t {
     const auto* p = (const uint8_t*) d;
     blob.insert(blob.end(), p, p + n);
     return n;
   }, clapwrap::StateScope::Session, nullptr, nullptr, &bypassed);
+  if (!saved) { // the DSP's saveState() threw
+    CFRelease(dict);
+    return nullptr;
+  }
   CFDataRef data = CFDataCreate(nullptr, blob.empty() ? nullptr : blob.data(), (CFIndex) blob.size());
   CFDictionarySetValue(dict, CFSTR("SonoreState"), data);
   CFRelease(data);
@@ -792,14 +796,14 @@ inline void housekeepingTick(CFRunLoopTimerRef, void* info) {
   id self = unit ? objc_loadWeak(&unit->weakSelf) : nil;
   if (!self) return;
   if (clapwrap::HasLatency<SonoreDsp>::value) {
-    const uint32_t latency = clapwrap::dspLatency(unit->shared.dsp);
+    const uint32_t latency = clapwrap::askLatency(unit->shared.dsp);
     if (latency != unit->reportedLatency) {
       unit->reportedLatency = latency;
       unit->shared.reportedLatency = latency;
       announce(self, "latency");
     }
   }
-  const uint32_t tail = clapwrap::dspTail(unit->shared.dsp);
+  const uint32_t tail = clapwrap::askTail(unit->shared.dsp);
   if (tail != unit->reportedTail) {
     unit->reportedTail = tail;
     announce(self, "tailTime");
@@ -1455,7 +1459,8 @@ inline Class audioUnitClass();
 inline id auInit(id self, SEL, AudioComponentDescription desc, uint32_t options, id* outError) {
   // The Unit first, so a getter the superclass calls while it initialises
   // finds one -- with no buses yet, which every getter here allows for.
-  auto* unit = new (std::nothrow) Unit();
+  // Null too when the DSP's constructor threw.
+  auto* unit = clapwrap::unlessThrown((Unit*) nullptr, [] { return new Unit(); });
   if (!unit) {
     setError(outError, kAudioUnitErr_FailedInitialization);
     release(self);
@@ -1625,23 +1630,30 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
   const std::vector<uint8_t> roles = busRoles(out, channels);
   unit->shared.setMainLayout(channels, roles.size() == channels ? roles.data() : nullptr);
   unit->shared.offline = send<BOOL>(self, "isRenderingOffline") != NO;
-  clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
-  unit->reportedLatency = unit->shared.reportedLatency = clapwrap::dspLatency(unit->shared.dsp);
-  unit->reportedTail = clapwrap::dspTail(unit->shared.dsp);
-  unit->shared.bypass.prepare(
-      rate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), channels,
-      clapwrap::HasLatency<SonoreDsp>::value
-          ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), rate)
-          : 0);
-  unit->outScratch.assign((size_t) channels * unit->maxFrames, 0.0f);
-  if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value)
-    if (!kDesc.isInstrument)
-      for (auto& v : unit->scScratch) v.assign(unit->maxFrames, 0.0f);
-  {
-    uint32_t flat = 0;
-    for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
-      for (uint32_t c = 0; c < clapwrap::auxBusChannels(b); ++c, ++flat)
-        unit->auxScratch[flat].assign(unit->maxFrames, 0.0f);
+  const bool ready = clapwrap::makeReady(&unit->shared, [&] {
+    clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
+    unit->reportedLatency = unit->shared.reportedLatency = clapwrap::dspLatency(unit->shared.dsp);
+    unit->reportedTail = clapwrap::dspTail(unit->shared.dsp);
+    unit->shared.bypass.prepare(
+        rate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), channels,
+        clapwrap::HasLatency<SonoreDsp>::value
+            ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), rate)
+            : 0);
+    unit->outScratch.assign((size_t) channels * unit->maxFrames, 0.0f);
+    if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value)
+      if (!kDesc.isInstrument)
+        for (auto& v : unit->scScratch) v.assign(unit->maxFrames, 0.0f);
+    {
+      uint32_t flat = 0;
+      for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
+        for (uint32_t c = 0; c < clapwrap::auxBusChannels(b); ++c, ++flat)
+          unit->auxScratch[flat].assign(unit->maxFrames, 0.0f);
+    }
+  });
+  if (!ready) {
+    sendSuper<void>(self, audioUnitBaseClass(), "deallocateRenderResources");
+    setError(outError, kAudioUnitErr_FailedInitialization);
+    return NO;
   }
   forgetBlock(unit);
   unit->shared.activated = true;
@@ -1671,12 +1683,14 @@ inline void auReset(id self, SEL) {
   if (!quiet) return;
   unit->shared.midi.clear();
   forgetBlock(unit);
-  clapwrap::resetDsp(&unit->shared);
-  unit->shared.bypass.prepare(
-      unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
-      clapwrap::HasLatency<SonoreDsp>::value
-          ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), unit->sampleRate)
-          : 0);
+  // Not ready when the DSP threw, and render says so until it is prepared again.
+  unit->prepared = clapwrap::resetDsp(&unit->shared) && clapwrap::makeReady(&unit->shared, [unit] {
+    unit->shared.bypass.prepare(
+        unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
+        clapwrap::HasLatency<SonoreDsp>::value
+            ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), unit->sampleRate)
+            : 0);
+  });
 }
 
 inline id auParameterTree(id self, SEL) {
@@ -1739,13 +1753,13 @@ inline void auSetCurrentPreset(id self, SEL, id preset) {
 inline double auLatency(id self, SEL) {
   Unit* unit = unitOf(self);
   if (!unit || unit->sampleRate <= 0.0) return 0.0;
-  return (double) clapwrap::dspLatency(unit->shared.dsp) / unit->sampleRate;
+  return (double) clapwrap::askLatency(unit->shared.dsp) / unit->sampleRate;
 }
 
 inline double auTailTime(id self, SEL) {
   Unit* unit = unitOf(self);
   if (!unit || unit->sampleRate <= 0.0) return 0.0;
-  return (double) clapwrap::dspTail(unit->shared.dsp) / unit->sampleRate;
+  return (double) clapwrap::askTail(unit->shared.dsp) / unit->sampleRate;
 }
 
 /** Pairs of input/output channel counts: N in, N out for every N the DSP

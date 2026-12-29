@@ -377,7 +377,10 @@ constexpr AAX_CTypeID kChunkId = fourCC("SNRS");
  */
 class Effect : public AAX_CEffectParameters {
 public:
-  static AAX_CEffectParameters* AAX_CALLBACK create() { return new Effect(); }
+  /** Null when the DSP's constructor threw. */
+  static AAX_CEffectParameters* AAX_CALLBACK create() {
+    return clapwrap::unlessThrown((Effect*) nullptr, [] { return new Effect(); });
+  }
 
   Effect() {
     for (int i = 0; i < SONORE_NUM_PARAMS && i < kDesc.numParams; ++i)
@@ -443,7 +446,7 @@ public:
     shared.sampleRate = rate > 0 ? (double) rate : 48000.0;
     shared.maxFrames = kMaxFrames;
     shared.setMainLayout(width >= 1 && width <= 2 ? width : 2, nullptr);
-    prepare();
+    if (!clapwrap::makeReady(&shared, [this] { prepare(); })) return AAX_ERROR_NULL_OBJECT;
     return AAX_SUCCESS;
   }
 
@@ -566,7 +569,7 @@ public:
   AAX_Result GetChunkSize(AAX_CTypeID id, uint32_t* size) const override {
     if (!size) return AAX_ERROR_NULL_ARGUMENT;
     if (id != kChunkId) return AAX_ERROR_INVALID_CHUNK_ID;
-    saveBlob(chunkOut);
+    if (!saveBlob(chunkOut)) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     *size = (uint32_t) chunkOut.size();
     return AAX_SUCCESS;
   }
@@ -574,7 +577,8 @@ public:
   AAX_Result GetChunk(AAX_CTypeID id, AAX_SPlugInChunk* chunk) const override {
     if (!chunk) return AAX_ERROR_NULL_ARGUMENT;
     if (id != kChunkId) return AAX_ERROR_INVALID_CHUNK_ID;
-    if (chunkOut.empty()) saveBlob(chunkOut); // a host that skipped GetChunkSize
+    if (chunkOut.empty() && !saveBlob(chunkOut)) // a host that skipped GetChunkSize
+      return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     chunk->fSize = (int32_t) chunkOut.size();
     chunk->fVersion = (int32_t) clapwrap::kStateVersion;
     chunk->fChunkID = kChunkId;
@@ -636,7 +640,7 @@ public:
   AAX_Result TimerWakeup() override {
     // A latency that moved -- a look-ahead set longer -- is re-compensated
     // by the host when told, with the plugin running.
-    const uint32_t latency = clapwrap::dspLatency(shared.dsp);
+    const uint32_t latency = clapwrap::askLatency(shared.dsp);
     if (latency != shared.reportedLatency && Controller()) {
       shared.reportedLatency = latency;
       Controller()->SetSignalLatency((int32_t) latency);
@@ -1002,13 +1006,16 @@ private:
         std::chrono::duration<double>(std::chrono::steady_clock::now() - blockStart).count(), frames);
   }
 
-  void saveBlob(std::vector<uint8_t>& out) const {
+  /** False, with nothing in `out`, when the DSP's saveState() threw. */
+  bool saveBlob(std::vector<uint8_t>& out) const {
     out.clear();
-    clapwrap::saveStateBody(&shared, [&](const void* data, size_t size) -> size_t {
+    const bool saved = clapwrap::saveStateBody(&shared, [&](const void* data, size_t size) -> size_t {
       const uint8_t* p = static_cast<const uint8_t*>(data);
       out.insert(out.end(), p, p + size);
       return size;
     });
+    if (!saved) out.clear();
+    return saved;
   }
 
   std::atomic<bool> prepared{false};

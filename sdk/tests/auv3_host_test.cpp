@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -23,7 +24,9 @@ struct SonoreDsp {
   float key[2] = {};
   float reading = 0.0f;
   float readout(int) const { return reading; }
+  bool throws = false;
   void prepare(const sonore::ProcessSpec& spec) {
+    if (throws) throw std::bad_alloc();
     ++prepares;
     preparedOffline = spec.offline;
     gainAtPrepare = spec.params ? spec.params[0] : -1.0f;
@@ -293,6 +296,17 @@ int main() {
   auv3::send<void>(host.unit, "setRenderingOffline:", (BOOL) NO);
   if (host.block) host.render(main, kFrames);
   check(!host.dsp().offline, "...until it is over");
+
+  // ── A prepare() that throws ──
+  auv3::send<void>(host.unit, "deallocateRenderResources");
+  host.dsp().throws = true;
+  check(!host.allocate(), "one whose prepare() throws is not allocated");
+  host.dsp().throws = false;
+  check(host.allocate() && host.render(main, 0.0) == noErr, "...and can be the next time");
+  host.dsp().throws = true;
+  auv3::send<void>(host.unit, "reset");
+  host.dsp().throws = false;
+  check(host.render(main, kFrames) != noErr, "nor does it render when a reset threw");
 
   // ── Formats a block is not rendered in ──
   auv3::send<void>(host.unit, "deallocateRenderResources");
