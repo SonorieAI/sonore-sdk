@@ -652,8 +652,8 @@ void testIirSource() {
               "then makeInactive passing the input through");
 
   // Off in the middle of a bass note, on again when it is over: the sections
-  // stood still meanwhile, and played what they held into the silence, at a
-  // quarter of full scale.
+  // stood still meanwhile, and played what they held into the silence, a
+  // burst over half of full scale.
   std::vector<std::vector<float>> bass(2, std::vector<float>(12000, 0.0f));
   for (int i = 0; i < 6000; ++i)
     bass[0][(size_t) i] = bass[1][(size_t) i] = 0.9f * (float) std::sin(2.0 * 3.14159265358979 * 60.0 * i / 48000.0);
@@ -1677,7 +1677,7 @@ void testTransport() {
          transport.getCurrentPosition());
 
   // A gain set before a source is heard is where it starts, not a ramp from the
-  // last one: at gain 0 the first block came out at half of full scale.
+  // last one: at gain 0 the first block came out near full scale.
   {
     auto first = memoryOf(dc), second = memoryOf(dc);
     AudioTransportSource silent;

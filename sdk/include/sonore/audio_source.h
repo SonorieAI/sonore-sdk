@@ -2454,7 +2454,7 @@ public:
       passOver_ = 0.0;
     }
     // Nothing is heard yet, so no gain moves: one set before the first block
-    // was ramped to from 1, and a source at gain 0 began at half of full scale.
+    // was ramped to from 1, and a source at gain 0 began at up to full level.
     if (fade_ == 0.0f) lastGain_ = gain;
     if (chain && flushPending_.exchange(false, std::memory_order_acq_rel) && chain->resampler)
       chain->resampler->flushBuffers();
