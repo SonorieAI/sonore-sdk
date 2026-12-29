@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Application on Linux, as real processes: one instance, the second
-// one's command line, the signals that end it, and what happens where the lock
-// file has nowhere to go. app_windows_test.cpp does the same on Windows.
+// one's command line -- also while the first is in a dialog or shutting down --
+// the signals that end it, and what happens where the lock file has nowhere
+// to go. app_windows_test.cpp does the same on Windows.
 //
 //   application_linux_test                       runs the tests
 //   application_linux_test --child <log> <name> [arguments]
@@ -9,12 +10,15 @@
 
 #include <csignal>
 #include <cstdio>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -36,7 +40,16 @@ public:
   const std::string getApplicationName() override { return g_name; }
   const std::string getApplicationVersion() override { return "1"; }
   bool moreThanOneInstanceAllowed() override { return false; }
-  void initialise(const std::string& line) override { note("init:" + line); }
+  void initialise(const std::string& line) override {
+    note("init:" + line);
+    if (line != "dialog") return;
+    // Busy starting, with a dialog to come: a message that runs a loop.
+    sonore::MessageManager::callAsync([]() {
+      sonore::MessageManager::getInstance()->runDispatchLoopUntil(300);
+      note("dialog closed");
+    });
+    usleep(700000);
+  }
   void anotherInstanceStarted(const std::string& line) override {
     const auto args = sonore::detail::app::splitArguments(line);
     note("another:" + std::to_string(args.size()) + ":" + (args.empty() ? "" : args[0]));
@@ -45,7 +58,13 @@ public:
       quit();
     }
   }
-  void shutdown() override { note("shutdown"); }
+  void shutdown() override {
+    if (getCommandLineParameters() == "saves") {
+      note("saving");
+      usleep(1000000);
+    }
+    note("shutdown");
+  }
 };
 
 pid_t launch(const char* self, const std::vector<std::string>& extra, const char* tmpdir = nullptr) {
@@ -75,7 +94,7 @@ int finish(pid_t pid) {
 }
 
 bool waitFor(const std::string& text) {
-  for (int i = 0; i < 400; ++i) {
+  for (int i = 0; i < 200; ++i) {
     std::stringstream all;
     all << std::ifstream(g_log).rdbuf();
     if (all.str().find(text) != std::string::npos) return true;
@@ -104,6 +123,22 @@ int main(int argc, char** argv) {
     check(a.acquire() && !b.acquire(), "one holder of the single-instance lock at a time");
     a.release();
     check(b.acquire(), "and another once it is released");
+    // Two names of two Japanese characters, two that differ in what a file
+    // name cannot hold, and two that differ far along.
+    const std::string longName(120, 'n');
+    const std::pair<std::string, std::string> names[] = {
+        {"\xE9\x9F\xB3\xE6\xBA\x90", "\xE5\x8A\xB9\xE6\x9E\x9C"}, {"My App 1", "My App_1"}, {longName + "1", longName + "2"}};
+    for (const auto& pair : names) {
+      using namespace sonore::detail::app;
+      InstanceLock one(pair.first), other(pair.second), same(pair.first);
+      sockaddr_un x, y;
+      const socklen_t xs = forwardAddress(pair.first, &x), ys = forwardAddress(pair.second, &y);
+      const std::string uid = "-" + std::to_string((long) getuid());
+      const std::string address(x.sun_path + 1, xs - offsetof(sockaddr_un, sun_path) - 1);
+      check(one.acquire() && other.acquire() && !same.acquire() && (xs != ys || std::memcmp(&x, &y, xs) != 0) &&
+                address.compare(address.size() - uid.size(), uid.size(), uid) == 0,
+            "two applications with names that are only alike have a lock and an address each");
+    }
   }
 
   const pid_t first = launch(argv[0], {"one"});
@@ -118,6 +153,30 @@ int main(int argc, char** argv) {
   check(waitFor("init:again"), "a new one starts once it has gone");
   kill(third, SIGTERM);
   check(finish(third) == 0 && waitFor("shutdown"), "SIGTERM ends it through shutdown() too");
+
+  // The second launch is waiting when the dialog's loop starts, which serves
+  // it. The loop outside must not look for it again.
+  std::remove(g_log.c_str());
+  const pid_t dialog = launch(argv[0], {"dialog"});
+  waitFor("init:dialog");
+  const pid_t impatient = launch(argv[0], {"song.wav"});
+  check(waitFor("dialog closed") && waitFor("another:1:song.wav"),
+        "a second launch is heard while the first shows a dialog");
+  kill(dialog, SIGTERM);
+  check(finish(dialog) == 0, "and the first is still alive after the dialog");
+  finish(impatient);
+
+  // A file opened while the first one is saving on its way out.
+  std::remove(g_log.c_str());
+  const pid_t saving = launch(argv[0], {"saves"});
+  waitFor("init:saves");
+  kill(saving, SIGTERM);
+  waitFor("saving");
+  const pid_t late = launch(argv[0], {"late.wav"});
+  check(waitFor("shutdown\ninit:late.wav") && finish(saving) == 0,
+        "one started during shutdown() waits for that to end, and runs itself");
+  kill(late, SIGTERM);
+  check(finish(late) == 0, "as the first of its own");
 
   std::remove(g_log.c_str());
   const pid_t lost = launch(argv[0], {"nowhere"}, "/nonexistent/folder");

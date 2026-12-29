@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Application on macOS, as real processes: Quit, the end of the session, and
-// a file from the Finder. The requests are the ones the system makes -- Apple
+// Application on macOS, as real processes: Quit, the end of the session, a
+// file from the Finder, and a second launch of a single-instance application. The requests are the ones the system makes -- Apple
 // events, which the child sends itself -- and the application shows nothing.
 //
 //   application_mac_test                      runs the tests
-//   application_mac_test --child <log> <what>
+//   application_mac_test --child <log> <what> [arguments]
 #include <sonore/application.h>
 
 #include <csignal>
@@ -56,10 +56,17 @@ public:
   ~ChildApp() override { note("destroyed"); }
   const std::string getApplicationName() override { return "SonoreMacAppTest"; }
   const std::string getApplicationVersion() override { return "1"; }
-  void initialise(const std::string&) override {
+  // "one": ends when it hears of another. "one-saves": quits, and is long over it.
+  bool moreThanOneInstanceAllowed() override { return g_what.compare(0, 3, "one") != 0; }
+  void initialise(const std::string& line) override {
     setApplicationReturnValue(7);
     id app = objc<id>(cls("NSApplication"), "sharedApplication");
     objc<BOOL>(app, "setActivationPolicy:", (long) 2); // no Dock icon, no menu bar
+    if (!moreThanOneInstanceAllowed()) {
+      note("init:" + line);
+      if (g_what == "one-saves") sonore::MessageManager::callAsync([]() { quit(); });
+      return;
+    }
     if (g_what == "file") {
       objc<BOOL>(objc<id>(app, "delegate"), "application:openFile:", app, text("/Music/My Song.wav"));
       note("init");
@@ -98,7 +105,13 @@ public:
     note("file:" + std::to_string(args.size()) + ":" + (args.empty() ? "" : args[0]));
     quit();
   }
-  void shutdown() override { note("shutdown"); }
+  void shutdown() override {
+    if (g_what == "one-saves" && getCommandLineParameters() == "first") {
+      note("saving");
+      usleep(1500000);
+    }
+    note("shutdown");
+  }
 
 private:
   bool refused_ = false;
@@ -133,13 +146,48 @@ std::string run(const char* self, const char* what, int* code) {
   return log;
 }
 
+std::string readLog() {
+  std::stringstream all;
+  all << std::ifstream(g_log).rdbuf();
+  return all.str();
+}
+
+bool waitFor(const std::string& line) {
+  for (int i = 0; i < 200; ++i) {
+    if (readLog().find(line + "\n") != std::string::npos) return true;
+    usleep(50000);
+  }
+  return false;
+}
+
+pid_t launch(const char* self, const char* what, const char* argument) {
+  std::fflush(stdout);
+  const pid_t pid = fork();
+  if (pid != 0) return pid;
+  execl(self, self, "--child", g_log.c_str(), what, argument, (char*) nullptr);
+  _exit(127);
+}
+
+/** The exit code, or -1 when it had to be stopped, after ten seconds. */
+int finish(pid_t pid) {
+  for (int i = 0; i < 200; ++i) {
+    int status = 0;
+    if (waitpid(pid, &status, WNOHANG) == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -2;
+    usleep(50000);
+  }
+  kill(pid, SIGKILL);
+  waitpid(pid, nullptr, 0);
+  return -1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
   if (argc >= 4 && std::string(argv[1]) == "--child") {
     g_log = argv[2];
     g_what = argv[3];
-    return sonore::Application::run([]() -> sonore::Application* { return new ChildApp; }, {});
+    return sonore::Application::run([]() -> sonore::Application* { return new ChildApp; },
+                                    std::vector<std::string>(argv + 4, argv + argc));
   }
   std::printf("Application, on macOS\n");
   char folder[] = "/tmp/sonore-app-test-XXXXXX";
@@ -159,6 +207,23 @@ int main(int argc, char** argv) {
         "a file from the Finder is one argument, and comes after initialise()");
   log = run(argv[0], "command-q", &code);
   check(log == "init asked shutdown destroyed " && code == 7, "Command-Q asks an application that set no menu");
+
+  std::remove(g_log.c_str());
+  const pid_t first = launch(argv[0], "one", "first");
+  waitFor("init:first");
+  const pid_t second = launch(argv[0], "one", "song.wav");
+  check(finish(second) == 0 && finish(first) == 7 && readLog() == "init:first\nfile:1:song.wav\nshutdown\ndestroyed\n",
+        "a second launch hands its command line to the first, is told so, and exits");
+  std::remove(g_log.c_str());
+  const pid_t saving = launch(argv[0], "one-saves", "first");
+  waitFor("saving");
+  const pid_t late = launch(argv[0], "one-saves", "late.wav");
+  code = finish(late);
+  finish(saving);
+  const std::string both = readLog();
+  check(code == 7 && both.find("file:") == std::string::npos &&
+            both.find("init:late.wav") != std::string::npos && both.find("shutdown") < both.find("init:late.wav"),
+        "one started during shutdown() waits for that to end, and runs itself");
   std::remove(g_log.c_str());
   rmdir(folder);
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
