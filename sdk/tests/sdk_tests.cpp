@@ -31710,6 +31710,12 @@ static void testCommands() {
           "and a named key describes itself by name");
     check(Shortcut::fromKeyCode(KeyPress::Left, true, false, true).describe() == "Ctrl+Alt+Left",
           "with its modifiers in a fixed order, so two readouts never disagree");
+    check(Shortcut::fromCharacter(0xF6, true).describe() == "Ctrl+\xC3\xB6" &&
+              Shortcut::fromCharacter(0x444, true).describe() == "Ctrl+\xD1\x84" &&
+              Shortcut::fromCharacter(0x20AC, false).describe() == "\xE2\x82\xAC" &&
+              Shortcut::fromCharacter(0x1F3B5, false).describe() == "\xF0\x9F\x8E\xB5" &&
+              Shortcut::fromCharacter(0xD800, false).describe() == "?" && Shortcut::fromCharacter(' ', true).describe() == "Ctrl+Space",
+          "a letter past ASCII is shown as itself, in UTF-8, and a space by its name");
   }
 
   // -- A key finds its command --
