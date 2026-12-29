@@ -4,13 +4,15 @@
 // The fixture counts its module entries and exits and refuses the entry on
 // request. Whatever the host does -- scan it, try to load it -- every exit
 // must answer an entry that succeeded: none after a refusal, one after each
-// acceptance.
+// acceptance. And a scan that keeps a cache asks the module again the next
+// time, when it refused or had no factory.
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
 #include <sonore/host.h>
+#include <sonore/plugin_cache.h>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -75,6 +77,10 @@ int main(int argc, char** argv) {
                   refusing ? "entry refused" : "entry accepted", entries, entries == 1 ? "y" : "ies",
                   exits, exits == 1 ? "" : "s", refusing ? 0 : entries);
     check(entries == 2 && exits == (refusing ? 0 : 2), line);
+    sonore::host::PluginCache cache;
+    (void) sonore::host::scanFilesCached({argv[1]}, cache, nullptr);
+    check(!cache.isUpToDate(argv[1]), refusing ? "...and is asked again by the next scan"
+                                               : "...and with no factory yet, is asked again by the next scan");
   }
 #if !defined(_WIN32) && !defined(__APPLE__)
   check(counter("SONORE_MODULE_FIXTURE_NULL_HANDLE") == 0,

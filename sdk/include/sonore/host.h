@@ -348,7 +348,15 @@ inline const char* clapExtension() { return ".clap"; }
 inline bool mayLoadLater(const char* path) {
   errno = 0;
   std::FILE* file = path ? ::sonore::pathio::open(path, "rb") : nullptr;
-  if (!file) return path && errno != ENOENT && errno != ENOTDIR;
+  if (!file) {
+    if (!path || errno == ENOENT || errno == ENOTDIR) return false;
+#if defined(_WIN32)
+    // A folder does not open here, and that says the same as a file held back.
+    const DWORD is = GetFileAttributesW(::sonore::pathio::widenPath(path).c_str());
+    if (is != INVALID_FILE_ATTRIBUTES && (is & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+#endif
+    return true;
+  }
   const auto read = [file](long at, unsigned char* to, size_t size) {
     return std::fseek(file, at, SEEK_SET) == 0 && std::fread(to, 1, size, file) == size;
   };

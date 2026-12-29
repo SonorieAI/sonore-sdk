@@ -2598,6 +2598,16 @@ static void testPluginCache(const std::string& library) {
     write(whole.substr(0, 512) + "!");
     check(scanFilesCached({half}, cache, cachePath).empty() && cache.plugins().size() == 2 && !cache.isUpToDate(half),
           "what was found in it before stays on the list until it does");
+
+    // A folder that is named as a plugin and is none. Windows says of it what
+    // it says of a file that may not be read.
+    const std::string folder = (dir / "folder.clap").string();
+    fs::create_directories(folder, ec);
+    { std::ofstream(fs::path(folder) / "notes.txt") << "no plugin"; }
+    check(scanFilesCached({folder}, cache, cachePath).empty() && cache.isUpToDate(folder),
+          "a folder with no plugin in it is not opened again");
+    fs::remove(fs::path(folder) / "notes.txt", ec);
+    fs::remove(folder, ec);
     fs::remove(half, ec);
     fs::remove(clap, ec);
   }
