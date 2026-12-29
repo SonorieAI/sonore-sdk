@@ -296,6 +296,40 @@ int main() {
     check(hub.changedSinceLastPush() && numbered() == wasOut, "and it is still that one when another card comes ahead of it");
   }
 
+  // The plugin's own notes, on a synth, when the output they were timed by goes.
+  {
+    struct Synth : public sonore::midiout::Sink {
+      void send(const sonore::MidiMessage& m, double seconds) override {
+        pedals += m.isController() && m.getControllerNumber() == 64 && m.getControllerValue() == 0;
+        ends += pedals > ends && m.isController() && m.getControllerNumber() == 123;
+        when = seconds;
+      }
+      bool close() override { return true; }
+      const std::string& error() const override { return none; }
+      std::string none;
+      int pedals = 0, ends = 0;
+      double when = 0.0;
+    } synth;
+    const auto refuse = (void (*)(int)) dlsym(alsa, "fake_alsa_refuse");
+    hub.select("system", 0, std::string());
+    app.midiSink = &synth;
+    check(hub.select("system", 1, std::string()) && plays() && synth.pedals == 0 && synth.ends == 0,
+          "a switch that works cuts nothing the plugin is holding on a synth");
+    refuse(1);
+    check(!hub.select("system", 0, std::string()) && synth.ends == 16, "one that is refused lets go of it");
+    check(synth.when > 0.0 && synth.when == (double) app.framesElapsed / app.sampleRate, "at the time it is");
+    refuse(0);
+    check(hub.select("system", 0, std::string()) && plays() && synth.ends == 16, "and playing again sends no more");
+    unplug(1);
+    for (int i = 0; i < 1000 && hub.open; ++i) {
+      hub.serviceDeviceLost();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    check(!hub.open && synth.ends == 32, "the last output pulled out lets go of it too");
+    unplug(0);
+    app.midiSink = nullptr;
+  }
+
   // The last output goes, and the next one that comes runs at another rate.
   {
     hub.select("system", 0, std::string());

@@ -2408,6 +2408,7 @@ struct DeviceHub {
     const std::string driver = name;
     stopAll();
     if (!startAsio(app, asioOut, driver.c_str())) { // silent, and says so
+      endMidiOutNotes();
       wantedDriver = driver;
       looked_ = 0;
       return false;
@@ -2486,6 +2487,7 @@ struct DeviceHub {
     stopAll();
     if (!startLiveAudio(app, system, reopen, /*remember=*/false)) {
       std::fprintf(stderr, "[sonore] no audio device could be opened; waiting for one\n");
+      endMidiOutNotes();
       wantsOutput = true;
       return; // silent, and the picker says so
     }
@@ -2549,6 +2551,16 @@ struct DeviceHub {
     open = false;
   }
 
+  /** [no output running] Let go of what the plugin's own notes are sounding on
+   *  the synth of --midi-out. Their ends come from a block, and with no output
+   *  there is none: the last note of an arpeggio was held for as long as the
+   *  sound card was away. Only when nothing opened -- in stopAll() it would cut
+   *  what a plugin is rightly holding across a switch that worked. */
+  void endMidiOutNotes() {
+    if (midiout::Sink* const sink = app.midiSink)
+      midiout::detail::sendAllNotesOff(*sink, (double) app.framesElapsed / app.sampleRate);
+  }
+
   /**
    * Switch to another device, live.
    *
@@ -2602,7 +2614,10 @@ struct DeviceHub {
         app.audioInput.stop();
         app.inputOpen = false;
       }
-      if (!startAsio(app, asioOut, wantName.c_str())) return false;
+      if (!startAsio(app, asioOut, wantName.c_str())) {
+        endMidiOutNotes();
+        return false;
+      }
       backend = "asio";
       index = -1;
       name = asioOut.driverName();
@@ -2612,7 +2627,10 @@ struct DeviceHub {
 #else
     (void) wantName;
 #endif
-    if (!startLiveAudio(app, system, wantIndex)) return false;
+    if (!startLiveAudio(app, system, wantIndex)) {
+      endMidiOutNotes();
+      return false;
+    }
     backend = "system";
     index = app.outputDevice;
     entry = detail::listedDevice(PlatformAudio::listDevices(), index);

@@ -329,10 +329,10 @@ namespace detail {
 /** Let go of everything, before a port is closed: the note-offs were going to
  *  come through it, and what is at the other end goes on sounding without
  *  them. winmm does this by itself. */
-inline void sendAllNotesOff(Sink& port) {
+inline void sendAllNotesOff(Sink& port, double timeSeconds = 0.0) {
   for (int channel = 0; channel < 16; ++channel) {
-    port.send(MidiMessage(0xB0 | channel, 64, 0), 0.0); // the pedal first, or they are held by it
-    port.send(MidiMessage(0xB0 | channel, 123, 0), 0.0);
+    port.send(MidiMessage(0xB0 | channel, 64, 0), timeSeconds); // the pedal first, or they are held by it
+    port.send(MidiMessage(0xB0 | channel, 123, 0), timeSeconds);
   }
 }
 } // namespace detail
