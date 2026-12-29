@@ -99,6 +99,7 @@ static const sonore::PluginDescriptor kDesc = {
 };
 
 #include <sonore/clap_wrapper.h>
+#include <sonore/gfx/value_tree_state_attachments.h>
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -196,6 +197,65 @@ static void testSavedTree(const clap_plugin_t* plugin, Keeps keeps, const std::s
   check(inst->presets.isDirty(), "...and so with anything else the tree holds");
   inst->dsp.tree.state.clear();
   g_keeps = Keeps::Nothing;
+}
+
+/** An editor that follows the parameters through a tree, with a listener that
+ *  resets one when another moves, over a DSP whose loadState() leaves the tree
+ *  alone. What is loaded has the one to be reset where it already is. */
+static void testLinkedListener(const clap_plugin_t* plugin) {
+  using namespace sonore::clapwrap;
+  struct Resets : sonore::AudioProcessorValueTreeState::Listener {
+    sonore::AudioProcessorValueTreeState* tree = nullptr;
+    void parameterChanged(const std::string&, float) override { tree->setParameterValue(1, 0.0f); }
+  } resets;
+  g_keeps = Keeps::Nothing;
+  Instance* inst = self(plugin);
+  sonore::AudioProcessorValueTreeState tree(nullptr, "EDITOR", probeLayout());
+  resets.tree = &tree;
+  tree.addParameterListener("p0", &resets);
+  inst->params[0] = g_presetValues[0];
+  inst->params[1] = g_presetValues[1];
+  std::vector<uint8_t> session;
+  check(captureStateBlob(inst, session), "a session is saved");
+  tree.connectToHost(sonore::gfx::hostLinkFrom(makeEditorHost(inst)));
+  tree.syncFromHost();
+  const auto moveOn = [&] { // p0 elsewhere, and p1 back where it was
+    inst->params[0] = 0.25f;
+    tree.syncFromHost();
+    const bool reset = inst->params[1] == 0.0f;
+    inst->params[1] = g_presetValues[1];
+    tree.syncFromHost();
+    return reset;
+  };
+  const auto kept = [&] {
+    for (int tick = 0; tick < 3; ++tick) tree.syncFromHost();
+    for (int i = 0; i < 2; ++i)
+      if (inst->params[i] != g_presetValues[i] || tree.parameterAt(i)->rawValue().load() != g_presetValues[i]) return false;
+    return true;
+  };
+  check(moveOn(), "a parameter the host moves resets another, through a listener");
+  size_t at = 0;
+  clap_istream_t stream{};
+  stream.ctx = &at;
+  static std::vector<uint8_t> bytes;
+  bytes = session;
+  stream.read = [](const clap_istream_t* s, void* to, uint64_t size) -> int64_t {
+    size_t& from = *static_cast<size_t*>(s->ctx);
+    const size_t n = (std::min)((size_t) size, bytes.size() - from);
+    if (n > 0) std::memcpy(to, bytes.data() + from, n);
+    from += n;
+    return (int64_t) n;
+  };
+  const auto* state = static_cast<const clap_plugin_state_t*>(plugin->get_extension(plugin, CLAP_EXT_STATE));
+  check(state && state->load(plugin, &stream) && kept(), "a session loaded with the editor open does not");
+  moveOn();
+  const auto* presets =
+      static_cast<const clap_plugin_preset_load_t*>(plugin->get_extension(plugin, CLAP_EXT_PRESET_LOAD));
+  check(presets->from_location(plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, "0") && kept(),
+        "nor a preset the host loads");
+  moveOn();
+  std::string why;
+  check(presetsOf(inst).load(0, &why) && kept(), "nor one from the preset bar");
 }
 
 /** What is left out is the tree's copy, and nothing that only looks like it. */
@@ -324,6 +384,7 @@ int main() {
   testSavedTree(plugin, Keeps::Tree, "a DSP that saves its parameter tree");
   testSavedTree(plugin, Keeps::NestedTree, "one that nests it in a bag of its own");
   testWhatIsLeftOut();
+  testLinkedListener(plugin);
 
   plugin->deactivate(plugin);
   plugin->destroy(plugin);

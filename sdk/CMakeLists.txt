@@ -1011,24 +1011,27 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
     add_test(NAME webview_fallback COMMAND webview_fallback_test "${SONORE_PLUGIN_DIR}")
 
-    # What a web editor's page may do on a real WebView2: stay put, open no
-    # windows, and come up at all past what NavigateToString takes.
-    add_executable(webview_page_test tests/webview_page_test.cpp)
-    target_link_libraries(webview_page_test PRIVATE sonore_sdk)
-    target_compile_definitions(webview_page_test PRIVATE
-      SONORE_WEB_EDITOR_GUIDE="${CMAKE_CURRENT_SOURCE_DIR}/docs/guides/web-editor.md")
-    add_test(NAME webview_page COMMAND webview_page_test)
+    # These want a real page, which a build without WebView2 cannot show.
+    if(SONORE_GUI)
+      # What a web editor's page may do on a real WebView2: stay put, open no
+      # windows, and come up at all past what NavigateToString takes.
+      add_executable(webview_page_test tests/webview_page_test.cpp)
+      target_link_libraries(webview_page_test PRIVATE sonore_sdk)
+      target_compile_definitions(webview_page_test PRIVATE
+        SONORE_WEB_EDITOR_GUIDE="${CMAKE_CURRENT_SOURCE_DIR}/docs/guides/web-editor.md")
+      add_test(NAME webview_page COMMAND webview_page_test)
 
-    # The page's process, and the browser's, ended under an open editor.
-    add_executable(webview_crash_test tests/webview_crash_test.cpp)
-    target_link_libraries(webview_crash_test PRIVATE sonore_sdk)
-    add_test(NAME webview_crash COMMAND webview_crash_test)
+      # The page's process, and the browser's, ended under an open editor.
+      add_executable(webview_crash_test tests/webview_crash_test.cpp)
+      target_link_libraries(webview_crash_test PRIVATE sonore_sdk)
+      add_test(NAME webview_crash COMMAND webview_crash_test)
 
-    # A licensed build that is not activated shows its activation overlay --
-    # the only place to enter a code -- on every open of its web editor.
-    add_executable(licence_overlay_test tests/licence_overlay_test.cpp)
-    target_link_libraries(licence_overlay_test PRIVATE sonore_sdk)
-    add_test(NAME licence_overlay COMMAND licence_overlay_test)
+      # A licensed build that is not activated shows its activation overlay --
+      # the only place to enter a code -- on every open of its web editor.
+      add_executable(licence_overlay_test tests/licence_overlay_test.cpp)
+      target_link_libraries(licence_overlay_test PRIVATE sonore_sdk)
+      add_test(NAME licence_overlay COMMAND licence_overlay_test)
+    endif()
 
     # A WASAPI stream whose device is unplugged reports it and stops, driven
     # through a fake client that fails the way an invalidated one does.
@@ -1115,11 +1118,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_include_directories(editor_soak_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vst3)
   if(WIN32)
     target_link_libraries(editor_soak_test PRIVATE psapi)
-    add_test(NAME editor_soak COMMAND editor_soak_test "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap" 12)
-    # A native editor and a page, each added and removed past the 64 names a
-    # window class of ours can have.
-    add_test(NAME editor_reload COMMAND editor_soak_test --reload
-             "${SONORE_PLUGIN_DIR}/SonoreTrim.clap" "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap")
+    if(SONORE_GUI) # SonoreGuiProbe is a page
+      add_test(NAME editor_soak COMMAND editor_soak_test "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap" 12)
+      # A native editor and a page, each added and removed past the 64 names a
+      # window class of ours can have.
+      add_test(NAME editor_reload COMMAND editor_soak_test --reload
+               "${SONORE_PLUGIN_DIR}/SonoreTrim.clap" "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap")
+    endif()
   endif()
 
   # Render a file through a plugin with our own host: the reference half of

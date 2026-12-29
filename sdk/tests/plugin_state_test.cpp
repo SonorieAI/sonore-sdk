@@ -987,6 +987,24 @@ static void testLoadedStateWins() {
       r.state.dispatchPendingChanges();
       check(r.holds(-20.0f, 2.0f) && r.told == both, say("and by way of the audio thread"));
     }
+    {
+      // By the tick alone, where the saved gain is the one there is already:
+      // the link says that a whole state was loaded.
+      LinkedRig r(gainFirst);
+      uint32_t loads = 7;
+      r.link.stateLoads = [&loads] { return loads; };
+      r.state.connectToHost(r.link);
+      r.state.syncFromHost();
+      r.link.loadState(r.saved(0.0f, 2.0f), nullptr);
+      ++loads;
+      r.state.syncFromHost();
+      r.state.syncFromHost();
+      check(r.holds(0.0f, 2.0f) && r.told == Told{{"mode", 2.0f}} && r.history.size() == 0,
+            say("a session whose gain is the present one keeps it, heard of on the tick"));
+      r.host[r.mode] = 1.0f;
+      r.state.syncFromHost();
+      check(r.holds(-6.0f, 1.0f), "and a mode automated after it resets the gain as ever");
+    }
     for (const float level : {-20.0f, 0.0f}) { // 0: where the gain already is
       LinkedRig r(gainFirst);
       r.link.loadState(r.saved(level, 2.0f), nullptr);

@@ -272,10 +272,14 @@ layout order, so the DSP's `p[i]` is layout entry `i`. The showcase example
 (`sdk/examples/showcase/plugin.cpp`) is built this way, and its editor binds
 widgets with the APVTS attachments.
 
-A listener may set other parameters, as a mode that resets a gain does. If yours
-do, save `copyState()` in `saveState()` and call `replaceState()` from
-`loadState()`: a session or a preset then keeps every value it was saved with,
-whatever the listeners answer.
+A listener may set other parameters, as a mode that resets a gain does. A
+session or a preset still keeps every value it was saved with, whatever the
+listeners answer: an editor connected with `gfx::hostLinkFrom(host)` is told
+that a state was loaded, and `replaceState()` in your `loadState()`, with what
+`copyState()` saved, does the same. If you call `dispatchPendingChanges()` with
+no host connected, or fill in a `HostLink` of your own without `stateLoads`, use
+`replaceState()`. An LV2 editor sees only the control ports and cannot be told:
+there a listener may still reset a value that the load left where it was.
 
 ```cpp
 // test-run

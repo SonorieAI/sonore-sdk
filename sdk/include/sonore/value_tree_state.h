@@ -106,11 +106,12 @@
 // sound. On any other, a write to a parameter the host left alone goes through
 // and reaches the host, as ever.
 //
-// On a tick the object sees only what moved. Told of a session through the
-// tick alone, it cannot tell a saved gain that equals the present one from a
-// gain the session has nothing to say of, and the mode resets it. A plugin
-// with listeners like that saves copyState() and calls replaceState() from
-// its loadState(), as a ported one does, and every value is kept.
+// On a tick the object sees only what moved, and a saved gain that equals the
+// present one did not. So it is told that a whole state was loaded, by
+// HostLink::stateLoads, which gfx::hostLinkFrom() fills in: a plugin whose
+// loadState() does not call replaceState() keeps every value too. With no link,
+// or one of your own without it, call replaceState() from there. An LV2 editor
+// cannot be told: its host gives it the control ports and nothing else.
 //
 // What the host moves is not an undo step, and neither is what listeners do in
 // answer to it: automation of one parameter linked to another filled the
@@ -798,6 +799,13 @@ public:
     /** Restore a state saveState wrote. False on failure, with the reason in
      *  `*why` when `why` is not null; the undo path passes null. */
     std::function<bool(const std::vector<uint8_t>& state, std::string* why)> loadState;
+    /** A number that is another one after each whole state the plugin has
+     *  loaded -- a session, a preset -- however it came. The next tick then
+     *  takes every parameter as the host has it, one that did not move too,
+     *  and what listeners write in answer is dropped. Optional: without it
+     *  only those that moved are known to be the host's. A wrapper's
+     *  EditorHost supplies it (gfx::hostLinkFrom). */
+    std::function<uint32_t()> stateLoads;
   };
 
   /** Widget bindings, defined in gfx/value_tree_state_attachments.h so this
@@ -1013,6 +1021,10 @@ public:
     // All of it before anybody is told: a listener answering the first change
     // must not write over one that is still to come.
     const bool linked = (bool) link_.getParameter;
+    if (const uint32_t loads = link_.stateLoads ? link_.stateLoads() : loadsSeen_; loads != loadsSeen_) {
+      loadsSeen_ = loads;
+      takeAllFromHost();
+    }
     for (size_t w = 0; w < pendingWords_; ++w) {
       const uint32_t bits = pending_[w].exchange(0, std::memory_order_acquire);
       for (size_t i = w * 32; bits != 0 && i < params_.size() && i < w * 32 + 32; ++i)
@@ -1579,6 +1591,8 @@ private:
   /** Each parameter as the host was last known to have it, for what it moves
    *  itself to be seen; no number before its first answer. */
   std::vector<float> hostHad_;
+  /** HostLink::stateLoads when last asked. */
+  uint32_t loadsSeen_ = 0;
   std::string pendingUndo_;
   std::string pendingLabel_;
 };

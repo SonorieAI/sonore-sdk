@@ -1558,6 +1558,7 @@ inline void writeParamsTogether(Instance* inst, Write&& write) {
   std::atomic_thread_fence(std::memory_order_release);
   write();
   inst->paramsSeq.store(seq + 2, std::memory_order_release);
+  inst->presets.noteStateLoaded(); // for an editor that follows the parameters one by one
 }
 
 inline Instance* self(const clap_plugin_t* p) {
@@ -1704,6 +1705,20 @@ inline const T* eventAs(const clap_event_header_t* hdr) {
 inline int eventTime(const clap_event_header_t* hdr, uint32_t frames) {
   if (frames == 0) return 0;
   return (int) (hdr->time < frames ? hdr->time : frames - 1);
+}
+
+/** Has the note the host named `id` been let go, or ended, while another holds
+ *  its key down? What is still sent for it is then nothing MIDI can say: by
+ *  the key alone it is the other note's. */
+inline bool keyIsAnothers(const Instance& inst, int32_t id, int key, int channel) {
+  if (id < 0) return false;
+  bool another = false;
+  for (const Instance::NoteIdSlot& s : inst.noteIds) {
+    if (s.id < 0 || s.released) continue;
+    if (s.id == id) return false;
+    if (s.key == key && s.channel == channel) another = true;
+  }
+  return another;
 }
 
 /** Apply one event to our state. Shared by process() and flush() so a parameter
@@ -1881,7 +1896,8 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       // a key's pressure as this expression, and it was dropped for every DSP
       // that had not declared MPE, so one reading aftertouch from its MIDI
       // heard none in this format alone; the VST3 build hands its poly
-      // pressure over in both forms. Both forms here too.
+      // pressure over in both forms. Both forms here too -- but for a note in
+      // its release whose key is another's by now, which would be given it.
       if (!kDesc.supportsMpe && e->expression_id != CLAP_NOTE_EXPRESSION_PRESSURE) break;
       NoteExpressionBuffer::Entry entry;
       entry.noteId = e->note_id;
@@ -1901,7 +1917,7 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
         if (entry.channel < 0) entry.channel = slot->channel;
       }
       if (e->expression_id == CLAP_NOTE_EXPRESSION_PRESSURE && entry.key >= 0 && entry.key < 128 &&
-          entry.channel >= 0 && entry.channel < 16) {
+          entry.channel >= 0 && entry.channel < 16 && !keyIsAnothers(*inst, e->note_id, entry.key, entry.channel)) {
         const double v = e->value > 0.0 ? (e->value < 1.0 ? e->value : 1.0) : 0.0; // NaN is 0
         inst->midi.addEvent(MidiMessage::polyPressure(entry.channel, entry.key, (int) (v * 127.0 + 0.5)),
                             time);

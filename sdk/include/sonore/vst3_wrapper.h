@@ -936,6 +936,16 @@ struct Plugin {
         if (id[i] == nid) { *k = key[i]; *ch = channel[i]; return !down || !released[i]; }
       return false;
     }
+    /** Has note `nid` been let go, while another holds its key down? What is
+     *  still sent for it is then nothing MIDI can say: by the key alone it is
+     *  the other note's. */
+    bool keyIsAnothers(Steinberg_int32 nid) const {
+      Steinberg_int16 k = 0, ch = 0;
+      if (!find(nid, &k, &ch) || find(nid, &k, &ch, /*down=*/true)) return false;
+      for (int i = 0; i < kSize; ++i)
+        if (id[i] >= 0 && !released[i] && key[i] == k && channel[i] == ch) return true;
+      return false;
+    }
   };
   NoteIdMap noteIds;
   Steinberg_Vst_IComponentHandler* handler = nullptr;
@@ -1813,8 +1823,10 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         float presetValues[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
         // Bounded by the array, not only by the descriptor: see
         // clapwrap::factoryPresetValues.
-        if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS))
+        if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS)) {
           for (int p = 0; p < kDesc.numParams; ++p) plugin->shared.params[p] = presetValues[p];
+          plugin->shared.presets.noteStateLoaded();
+        }
         plugin->programPlayed(index);
         plugin->paramsLoaded();
       }
@@ -1956,15 +1968,19 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         // aftertouch for a DSP that reads MIDI, and a pressure expression for
         // one that plays per-note expression -- by the event's own note id,
         // key and channel. The other formats bring poly aftertouch as MIDI,
-        // and MpeDecoder makes the expression; here it is told not to.
+        // and MpeDecoder makes the expression; here it is told not to. No
+        // aftertouch for a note in its release whose key is another's by now:
+        // that one would be given it.
         const auto& pp = e.Steinberg_Vst_Event_polyPressure;
         const int ch = pp.channel < 0 ? 0 : (pp.channel > 15 ? 15 : pp.channel);
         // NaN is 0, as the CLAP wrapper has it: it was cast to an int.
         const float pressure = pp.pressure > 0.0f ? (pp.pressure < 1.0f ? pp.pressure : 1.0f) : 0.0f;
-        plugin->shared.midi.addEvent(
-            MidiMessage::polyPressure(ch, pp.pitch, (int) (pressure * 127.0f + 0.5f)), offset);
+        const bool asMidi = !plugin->noteIds.keyIsAnothers(pp.noteId);
+        if (asMidi)
+          plugin->shared.midi.addEvent(
+              MidiMessage::polyPressure(ch, pp.pitch, (int) (pressure * 127.0f + 0.5f)), offset);
         if (kDesc.supportsMpe) {
-          plugin->shared.mpe.hostPressed(ch, pp.pitch);
+          if (asMidi) plugin->shared.mpe.hostPressed(ch, pp.pitch);
           NoteExpressionBuffer::Entry entry;
           entry.noteId = pp.noteId;
           entry.key = (int16_t) pp.pitch;

@@ -336,7 +336,9 @@ inline void designCoefficients(Shape shape, float hz, float q, float gainDb, flo
   // and a gain that is not one to 0 dB; a finite one held to +-200 dB. Past
   // about 6000 dB the linear gain is no double, and a NaN or infinite gain or
   // a NaN Q put NaN in every coefficient -- the band silent until set again.
-  const double qq = q >= 0.05f ? (double) q : 0.05;
+  // An infinite Q did so to a shelf at some gains, its prototype's peak having
+  // no height to measure a design by: held to 1e6, where that is finite.
+  const double qq = q >= 0.05f ? (q < 1e6f ? (double) q : 1e6) : 0.05;
   if (!std::isfinite(gainDb)) gainDb = 0.0f;
   gainDb = clampf(gainDb, -200.0f, 200.0f);
   if (useMatched && (shape == Shape::LowShelf || shape == Shape::HighShelf)) {
@@ -407,7 +409,7 @@ public:
     Shape shape = Shape::Bell; ///< the response; changing it redesigns the band without a glide
     /** Centre (bell, notch, bandpass) or corner (shelves, passes) frequency in
      *  Hz, held to 10 Hz .. 0.45 of the rate when the band is designed. */
-    float hz = 1000.0f, gainDb = 0.0f, q = 0.7071f; ///< Q, 0.05 at the least; 0.7071 is a Butterworth pass
+    float hz = 1000.0f, gainDb = 0.0f, q = 0.7071f; ///< Q, held to 0.05 .. 1e6; 0.7071 is a Butterworth pass
     bool enabled = false; ///< off by default; a disabled band is skipped by process() and magnitudeDb(), and fades in and out over 10 ms
     /** \var gainDb
      *  Gain in dB, for the bell and the shelves; the other shapes ignore it. */
