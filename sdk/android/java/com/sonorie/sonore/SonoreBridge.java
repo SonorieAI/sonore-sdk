@@ -191,7 +191,16 @@ public final class SonoreBridge {
         public boolean dispatchKeyEvent(KeyEvent event) {
             if (super.dispatchKeyEvent(event)) return true;
             if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) leave();
+                // One pressed here: the end of a press that closed something
+                // over the page comes here too, and is not for the app.
+                KeyEvent.DispatcherState keys = getKeyDispatcherState();
+                if (keys == null) return true;
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    if (event.getRepeatCount() == 0) keys.startTracking(event, this);
+                } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                    keys.handleUpEvent(event);
+                    if (event.isTracking() && !event.isCanceled()) leave();
+                }
                 return true;
             }
             // Said to be used: some keyboards' maps turn an unused Escape into Back.
