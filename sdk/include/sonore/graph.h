@@ -339,12 +339,32 @@ public:
       PluginDescription description;
     };
     std::vector<Missing> missing;
-    /** Plugins that are here and would not take the state saved for them. */
-    std::vector<NodeId> refused;
-    /** Connections to a bus the plugin of today has not got. */
-    int disconnected = 0;
+    /** A plugin that is here and would not take the state saved for it: an
+     *  older version than the session was saved with, as a rule. It is in its
+     *  place as it was loaded, and the next saveState() writes what it has
+     *  then. This is the last of what was saved for it, so keep `state`, or
+     *  ask before the session is saved over. Where the plugin will have it,
+     *  node(id)->loadState() puts it back.
+     *
+     *  An LV2 plugin is given the part of its state that is no port in
+     *  prepare() only, and is not listed for refusing that. */
+    struct Refused {
+      NodeId id = kInvalid;
+      PluginDescription description; ///< As saved, its version included.
+      std::vector<uint8_t> state;
+    };
+    std::vector<Refused> refused;
+    /** A connection left out, and out of the next saveState() too: the plugin
+     *  of today has not got the bus. As it was given to connect(). */
+    struct Connection {
+      NodeId from = kInvalid;
+      uint32_t fromBus = 0;
+      NodeId to = kInvalid;
+      uint32_t toBus = 0;
+    };
+    std::vector<Connection> disconnected;
     /** All of it came back. */
-    bool whole() const { return missing.empty() && refused.empty() && disconnected == 0; }
+    bool whole() const { return missing.empty() && refused.empty() && disconnected.empty(); }
   };
 
   /** [main-thread] The whole graph into `out`, which is cleared first: which
@@ -407,7 +427,8 @@ public:
    *
    *  False, with the graph as it was and nothing loaded, for bytes that are not
    *  a graph. A plugin that is not here, or will not have its state, is no
-   *  reason to refuse the rest: `restored` says which. */
+   *  reason to refuse the rest: `restored` says which, and has the state that
+   *  was refused. The graph keeps that no longer. */
   bool loadState(const uint8_t* data, size_t size, const Loader& load, Restored* restored = nullptr) {
     if (restored) *restored = Restored();
     // Read whole and wired up with nothing in it, before a plugin is loaded.
@@ -425,22 +446,23 @@ public:
       if (offline_) n.plugin->setOffline(true);
       if (automationRoom_ > 0) n.plugin->setAutomationRoom(automationRoom_);
       if (n.lost->hasState && !n.plugin->loadState(n.lost->state.data(), n.lost->state.size()))
-        report.refused.push_back((NodeId) i);
+        report.refused.push_back({(NodeId) i, std::move(n.lost->description), std::move(n.lost->state)});
       n.lost.reset();
     }
     // The buses besides the main ones, once there is a plugin to have them.
-    const auto open = [&](std::vector<Edge>& edges, Node* to) {
+    const auto open = [&](std::vector<Edge>& edges, NodeId id) {
+      const Node* to = id == kOutput ? nullptr : &fresh.nodes_[(size_t) id];
       for (size_t e = edges.size(); e-- > 0;) {
         Node* from = fresh.valid(edges[e].from) ? &fresh.nodes_[(size_t) edges[e].from] : nullptr;
         if ((edges[e].fromBus == 0 || !from || from->plugin->setBusActive(false, edges[e].fromBus, true)) &&
             (edges[e].toBus == 0 || !to->plugin || to->plugin->setBusActive(true, edges[e].toBus, true)))
           continue;
+        report.disconnected.push_back({edges[e].from, edges[e].fromBus, id, edges[e].toBus});
         edges.erase(edges.begin() + (ptrdiff_t) e);
-        ++report.disconnected;
       }
     };
-    for (Node& n : fresh.nodes_) open(n.sources, &n);
-    open(fresh.outputSources_, nullptr);
+    for (size_t i = 0; i < fresh.nodes_.size(); ++i) open(fresh.nodes_[i].sources, (NodeId) i);
+    open(fresh.outputSources_, kOutput);
 
     nodes_.swap(fresh.nodes_);
     outputSources_.swap(fresh.outputSources_);
@@ -618,6 +640,7 @@ public:
     };
     for (Node& n : nodes_) clear(n.sources);
     clear(outputSources_);
+    pastCount_ = 0; // nor is anything of the song before the jump on its way
     for (Node& n : nodes_) {
       if (n.plugin) n.dry->clear();
       if (n.lateNotes) n.lateNotes->clear();
@@ -686,7 +709,11 @@ public:
    *  the NEXT process() call, for every plugin in the graph, on the terms of
    *  HostedPlugin::setTransport(). One behind a plugin with latency is told
    *  the time of the music that reaches it, which is that much earlier than
-   *  the music going in. Never called, the plugins are left as they are. */
+   *  the music going in: the turn of a loop, another tempo, a stop and a
+   *  start reach it when their audio does. That is for blocks of 16 samples or
+   *  more, or of the prepared size where that is less, and 8,192 of them back;
+   *  behind more latency the song is taken to have run on evenly before that.
+   *  Never called, the plugins are left as they are. */
   void setTransport(const TransportInfo& transport) {
     transport_ = transport;
     transportdetail::complete(transport_);
@@ -700,6 +727,11 @@ private:
     TransportInfo song;
     if (hasTransport_) {
       song = transport_;
+      if (!past_.empty()) {
+        past_[pastNext_] = Past{clock_, song};
+        pastNext_ = (pastNext_ + 1) % past_.size();
+        pastCount_ = (std::min)(pastCount_ + 1, past_.size());
+      }
       transportdetail::advance(transport_, (double) frames / sampleRate_);
     }
 
@@ -746,11 +778,7 @@ private:
         notes = &in;
       }
 
-      if (hasTransport_) {
-        TransportInfo here = song;
-        if (n.latencyIn > 0) transportdetail::advance(here, -(double) n.latencyIn / sampleRate_);
-        n.plugin->setTransport(here);
-      }
+      if (hasTransport_) n.plugin->setTransport(n.latencyIn > 0 ? songBefore(n.latencyIn) : song);
       Dry& dry = *n.dry;
       const bool off = dry.wanted.load(std::memory_order_relaxed);
       // The sidechains have taken what was in the mix buffer.
@@ -788,6 +816,29 @@ private:
       if (c < channels_) std::memcpy(dst, summed[c], frames * sizeof(float));
       else std::memset(dst, 0, frames * sizeof(float));
     }
+  }
+
+  /** Where the song was at the start of a block, by clock_. */
+  struct Past {
+    uint64_t at = 0;
+    TransportInfo song;
+  };
+  /** The one `blocks` ago, 1 the block that runs. */
+  const Past& past(size_t blocks) const { return past_[(pastNext_ + past_.size() - blocks) % past_.size()]; }
+  /** Where the song was `late` samples ago, as the caller had it then. Worked
+   *  out from where it is now, it was before the loop at every turn of it.
+   *  Longer ago than is kept, the song is taken to have run on until then. */
+  TransportInfo songBefore(uint32_t late) const {
+    size_t first = 1, last = pastCount_; // the newest that is as old, or the oldest
+    while (first < last) {
+      const size_t middle = first + (last - first) / 2;
+      if (past(middle).at + late <= clock_) last = middle;
+      else first = middle + 1;
+    }
+    const Past& p = past(first);
+    TransportInfo song = p.song;
+    transportdetail::advance(song, ((double) (clock_ - p.at) - (double) late) / sampleRate_);
+    return song;
   }
 
   /** What a node gives while it is switched off, and how far it is. */
@@ -1229,6 +1280,7 @@ private:
     };
     for (Node& n : nodes_) empty(n.sources);
     empty(outputSources_);
+    pastCount_ = 0;
   }
 
   /** A delay of `from` samples made one of `to`, with what is in it. */
@@ -1406,6 +1458,18 @@ private:
     }
     fadeStep_ = (float) (1.0 / (std::max)(1.0, 0.01 * sampleRate_));
 
+    // Where the song was, as far back as the latest plugin hears it: a block
+    // each, down to kShortestBlock, and what there is of it kept.
+    uint32_t latest = 0;
+    for (const Node& n : nodes_)
+      if (n.plugin) latest = (std::max)(latest, n.latencyIn);
+    std::vector<Past> song(
+        latest > 0 ? (std::min)((size_t) latest / (std::min)(maxBlock_, kShortestBlock) + 2, kMostPast) : 0);
+    pastCount_ = (std::min)(pastCount_, song.size());
+    for (size_t i = 0; i < pastCount_; ++i) song[i] = past(pastCount_ - i);
+    pastNext_ = song.empty() ? 0 : pastCount_ % song.size();
+    past_.swap(song);
+
     // Which buses besides the main ones are used, on both sides of an edge.
     const auto need = [this](const std::vector<Edge>& edges, Node* to) {
       for (const Edge& e : edges) {
@@ -1535,6 +1599,9 @@ private:
    *  of its moves, and the rest went early. */
   static constexpr uint32_t kShortestBlock = 16;
   uint64_t clock_ = 0; // samples run since the graph was made
+  static constexpr size_t kMostPast = 8192; // a MB, over 2.7 s in blocks of 16 at 48 kHz
+  std::vector<Past> past_; // a ring, empty where no plugin is late
+  size_t pastNext_ = 0, pastCount_ = 0;
   uint64_t generation_ = 0; // which prepare() this is, 0 before the first
   /** The caller's MIDI for one slice of an over-long block. */
   MidiBuffer sliceMidi_;

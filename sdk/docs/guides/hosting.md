@@ -109,7 +109,8 @@ int main(int argc, char** argv) {
   messages of CLAP and LV2 plugins;
 - a restart: when `takeRestartRequest()` is true, call `release()`, look at `buses()`
   and the parameters again, and `prepare()`. A plugin asks for one when its latency,
-  its buses or its parameter list changes;
+  its buses or its parameter list changes. Read `latencySamples()` after every
+  `prepare()`: a plugin that has another latency from then on need not ask;
 - an export: `setOffline(true)` before `prepare()` says it is not in real time, and
   `setOffline(false)` that it plays again;
 - its track: `setTrackInfo()` with the name and colour, again whenever they change;
@@ -173,7 +174,12 @@ sidechain that is not fed for a block hears silence.
   ```
 
   `restored.missing` names the plugins that are not installed. They stay in the session,
-  settings and connections, when it is saved again;
+  settings and connections, when it is saved again. `restored.refused` has the plugins
+  that are installed and would not take their settings, as an older version than the
+  session's may not. Those settings are **not** in the session when it is saved again:
+  each entry holds them, in `state`, so keep them beside it, or ask the user before
+  saving over the file. The same goes for `restored.disconnected`, the connections to a
+  bus the installed version has not got;
 - `automate()` moves a parameter on a given sample of the next block, later by as much as
   the audio reaching that plugin is. Ask for room with `setAutomationRoom()` before
   `prepare()`, as many moves as you send one plugin before a block. Blocks may be
@@ -194,7 +200,8 @@ sidechain that is not fed for a block hears silence.
   The plugin goes on running, so this saves no processor time;
 - `setOffline()` tells every plugin in it of an export;
 - `setTransport()` tells every plugin in it, one behind a latency the time of the
-  music that reaches it.
+  music that reaches it: the turn of a loop, a change of tempo and a stop get there
+  as late as the audio does.
 
 `gfx/plugin_list.h` is the table a host shows of the plugins it knows about.
 

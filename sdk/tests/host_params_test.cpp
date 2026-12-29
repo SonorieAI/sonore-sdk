@@ -219,6 +219,7 @@ int main(int argc, char** argv) {
     std::snprintf(line, sizeof(line), "a list changed inside deactivate() is read again (%d parameters)",
                   ready ? plugin->numParameters() : -1);
     check(ready && plugin->numParameters() == 10 && plugin->parameter(6).name == "Param 3", line);
+    check(ready && !plugin->takeRestartRequest(), "...and what it says of its latency there asks for no restart");
     if (ready && plugin->prepare(48000.0, 64, 2)) {
       std::vector<float> l(64, 0.0f), r(64, 0.0f);
       float* ch[2] = {l.data(), r.data()};
@@ -230,6 +231,40 @@ int main(int argc, char** argv) {
                     "new place (%.2f, %d others moved)", plugin->parameterValue(6), others);
       check(plugin->parameterValue(6) == 0.5 && others == 0, line);
     }
+  }
+
+  // The plugin moves a value of its own and has them all read again, in the same
+  // moment as the caller sets another. The plugin has not heard that one yet, and
+  // the value from before it was handed out as an edit: the caller's knob went
+  // back, and nothing ever put it right.
+  {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == "com.sonorie.test.params.sheds") d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    const bool ready = plugin && plugin->prepare(48000.0, 64, 2);
+    std::vector<sonore::host::ParamEdit> edits;
+    if (ready) {
+      std::vector<float> l(64, 0.0f), r(64, 0.0f);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> io(ch, 2, 64);
+      plugin->setParameterValue(0, 0.25);
+      plugin->setParameterValue(2, 1.0); // its button
+      plugin->process(io, nullptr);
+      plugin->setParameterValue(0, 0.6);
+      plugin->drainParameterEdits(edits);
+      plugin->process(io, nullptr);
+      plugin->drainParameterEdits(edits);
+    }
+    double own = -1.0;
+    int stale = 0;
+    for (const auto& e : edits) {
+      if (e.index == 1) own = e.value;
+      if (e.index == 0 && e.value != 0.6) ++stale;
+    }
+    std::snprintf(line, sizeof(line), "values read again at the plugin's word have its own (%.2f), and not the "
+                  "old one of a parameter just set (%d did)", own, stale);
+    check(ready && own == 0.9 && stale == 0 && plugin->parameterValue(0) == 0.6, line);
   }
 
   // New names for the same parameters, while the plugin runs: rescan(INFO).

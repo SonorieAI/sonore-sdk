@@ -1208,8 +1208,10 @@ public:
   /** [main-thread] True once since the plugin asked to be restarted -- CLAP's
    *  request_restart or latency.changed, VST3's restartComponent with
    *  kLatencyChanged -- which is how a plugin whose latency moved gets it
-   *  applied: the host prepares it again. A format with no such request
-   *  answers false, and a graph still notices the latency itself moving. */
+   *  applied: the host prepares it again. What it says of its latency from
+   *  inside prepare() or release() is no request: latencySamples() has it
+   *  after prepare(). A format with no such request answers false, and a
+   *  graph still notices the latency itself moving. */
   virtual bool takeRestartRequest() { return false; }
   /** [main-thread] True once since the plugin said its state changed in a way
    *  no parameter shows -- a sampler loaded a file through its own browser --
@@ -2375,6 +2377,9 @@ public:
       for (size_t i = 0; i < params_.size(); ++i) {
         double value = 0.0;
         if (params_[i].readOnly) continue; // a meter is nobody's edit
+        // Set by the caller, and the plugin has not heard: it still says the
+        // one before, which put the caller's knob back for good.
+        if (pending_.peek(i, value)) continue;
         if (!paramsExt_->get_value(plugin_, (clap_id) params_[i].id, &value)) continue;
         edit.kind = ParamEdit::Kind::kValue;
         edit.index = (int) i;
@@ -3257,10 +3262,11 @@ private:
    *  so there it needs nothing. It was taken for a restart request: every
    *  plugin that announces its latency as it activates -- the SDK's own do --
    *  asked to be restarted by every prepare, the restart's own included.
-   *  Outside activate(), where the format does not allow it, it still asks. */
+   *  Said in deactivate() it is asked for after the activate() that follows.
+   *  Anywhere else, where the format does not allow it, it still asks. */
   static void hostLatencyChanged(const clap_host_t* host) {
     auto* self = host ? static_cast<ClapPlugin*>(host->host_data) : nullptr;
-    if (self && self->activating_) return;
+    if (self && (self->activating_ || self->deactivating_)) return;
     hostRequestRestart(host);
   }
   /** [thread-safe] CLAP asks every host for these: a plugin that checks where
@@ -4145,6 +4151,8 @@ struct ComponentHandler {
   /** Set when it reports kLatencyChanged, kIoChanged or kReloadComponent: it
    *  must be set up and activated again before the change applies. */
   std::atomic<bool> restartRequested{false};
+  /** Set while the owner switches the plugin on or off: see chRestartComponent(). */
+  std::atomic<bool> switching{false};
   /** Set when it reports kMidiCCAssignmentChanged: another knob was learned. */
   std::atomic<bool> midiMapStale{false};
   /** Gestures and values, for the owner's drain. A lock-free queue rather
@@ -4161,6 +4169,17 @@ struct ComponentHandler {
   /** Plain values, not normalised: the owner converts, since only it holds the
    *  controller needed to do it. Null until the plugin is fully loaded. */
   Steinberg_Vst_IEditController* controller = nullptr;
+};
+
+/** The owner is switching the plugin on or off, for as long as one lives. */
+struct SwitchingPlugin {
+  explicit SwitchingPlugin(ComponentHandler& h)
+      : handler(h), was(h.switching.exchange(true, std::memory_order_acq_rel)) {}
+  ~SwitchingPlugin() { handler.switching.store(was, std::memory_order_release); }
+  SwitchingPlugin(const SwitchingPlugin&) = delete;
+  SwitchingPlugin& operator=(const SwitchingPlugin&) = delete;
+  ComponentHandler& handler;
+  const bool was;
 };
 
 inline int chIndexOf(const ComponentHandler* h, Steinberg_Vst_ParamID id) {
@@ -4299,8 +4318,15 @@ inline Steinberg_tresult SMTG_STDMETHODCALLTYPE chRestartComponent(void* self,
     h->midiMapStale.store(true, std::memory_order_release);
   // kReloadComponent asks for the plugin to be made again from nothing. Set
   // up and activated again is what hosts commonly do for it, and this one.
-  if (flags & (Steinberg_Vst_RestartFlags_kLatencyChanged | Steinberg_Vst_RestartFlags_kIoChanged |
-               Steinberg_Vst_RestartFlags_kReloadComponent))
+  //
+  // A latency said from inside prepare() or release() needs nothing more: it
+  // is asked for after them. Taken for a request, a plugin that says it every
+  // time it is activated was restarted by every prepare, the restart's own
+  // included, for as long as it was loaded.
+  const bool latency = (flags & Steinberg_Vst_RestartFlags_kLatencyChanged) != 0 &&
+                       !h->switching.load(std::memory_order_acquire);
+  if (latency ||
+      (flags & (Steinberg_Vst_RestartFlags_kIoChanged | Steinberg_Vst_RestartFlags_kReloadComponent)))
     h->restartRequested.store(true, std::memory_order_release);
   return Steinberg_kResultOk;
 }
@@ -5181,6 +5207,7 @@ public:
 
   bool prepare(double sampleRate, uint32_t maxBlockSize, uint32_t numChannels = 2) override {
     if (!processor_ || !component_) return false;
+    const detail::SwitchingPlugin switching(handler_);
     if (active_) release();
     tellController(early_); // what the last block left: its boxes are made anew below
     // Before anything is laid out for the parameters, and while nothing runs
@@ -5281,6 +5308,7 @@ public:
   }
 
   void release() override {
+    const detail::SwitchingPlugin switching(handler_);
     lastProcessNs_.store(0, std::memory_order_relaxed); // no block to wait for
     if (processing_ && processor_) {
       processor_->lpVtbl->setProcessing(processor_, 0);
@@ -5296,8 +5324,17 @@ public:
     // VST3 has no reset(); a host cycles processing off and on, which is what
     // the spec says clears a plugin's internal state.
     if (!processor_ || !processing_) return;
+    // Not inside a process() of flushWhileIdle()'s, which the caller, on
+    // another thread, cannot see: it waits as process() does.
+    bool expected = false;
+    while (!gate_.compare_exchange_weak(expected, true, std::memory_order_acquire,
+                                        std::memory_order_relaxed)) {
+      expected = false;
+      std::this_thread::yield();
+    }
     processor_->lpVtbl->setProcessing(processor_, 0);
     processor_->lpVtbl->setProcessing(processor_, 1);
+    gate_.store(false, std::memory_order_release);
   }
 
   void process(AudioBlock<float>& io, const MidiBuffer* midi = nullptr) override;
@@ -5864,7 +5901,7 @@ private:
         .count();
   }
   static constexpr int64_t kIdleNs = 100000000;
-  /** Inside process(), on whichever thread. */
+  /** Inside process() or reset(), on whichever thread. */
   std::atomic<bool> gate_{false};
   std::atomic<int64_t> lastProcessNs_{0};
   /** Something is waiting that a flush is to deliver if no block does; and

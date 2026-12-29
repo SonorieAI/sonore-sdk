@@ -3,7 +3,9 @@
 // named for what it now drives. host_au.h listened for a new parameter LIST and
 // not for new parameter INFO, so the first names were the ones shown for good.
 // The unit is this SDK's own, opened in this process through Apple's calls, and
-// says what changed as AUBase does, to its property listeners. macOS only.
+// says what changed as AUBase does, to its property listeners. A latency it says
+// is heard the same way, and is a reason to restart it only when it is another
+// than prepare() left. macOS only.
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 
@@ -11,7 +13,9 @@
 #include <string>
 #include <vector>
 
+static int g_late = 0;
 struct SonoreDsp {
+  int latencySamples() const { return g_late; }
   void prepare(const sonore::ProcessSpec&) {}
   void process(sonore::ProcessContext&, const float*) {}
 };
@@ -88,6 +92,18 @@ int main() {
   check(plugin->prepare(48000.0, 64, 2) && plugin->takeParameterInfoChanged() &&
             plugin->parameter(0).name == "Drive",
         "and is read by the prepare() that follows");
+
+  // Many a unit says its latency each time it is initialized, and it is heard
+  // here after prepare() is over: each restart asked for the next.
+  g_late = 100;
+  const bool ready = plugin->prepare(48000.0, 64, 2);
+  plugin->takeRestartRequest();
+  say(kAudioUnitProperty_Latency);
+  check(ready && plugin->latencySamples() == 100 && !plugin->takeRestartRequest(),
+        "the latency prepare() left asks for no restart when it is said");
+  g_late = 200;
+  say(kAudioUnitProperty_Latency);
+  check(plugin->takeRestartRequest(), "another one does");
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

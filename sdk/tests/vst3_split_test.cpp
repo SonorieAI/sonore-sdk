@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 
+#include <sonore/graph.h>
 #include <sonore/host.h>
 
 static int g_checks = 0;
@@ -694,6 +695,78 @@ int main(int argc, char** argv) {
     check(readEnv("SONORE_SPLIT_CC_ELSEWHERE") == 0, line);
     learned.reset();
     clearEnv("SONORE_SPLIT_CC");
+  }
+
+  // A plugin that says its latency as it is switched on, or off. The host is
+  // about to read it, and took it for a request: every prepare asked for the
+  // next, and a graph restarted the plugin for as long as it was there.
+  {
+    float l[64] = {}, r[64] = {};
+    float* ch[2] = {l, r};
+    sonore::AudioBlock<float> io(ch, 2, 64);
+    auto own = sonore::host::loadPlugin(found.front());
+    setEnv("SONORE_SPLIT_AT_ACTIVE", std::to_string(Steinberg_Vst_RestartFlags_kLatencyChanged).c_str());
+    own->prepare(48000.0, 64, 2);
+    const bool on = own->takeRestartRequest();
+    own->release();
+    const bool off = own->takeRestartRequest();
+    // Its buses are another matter: those were settled before it.
+    setEnv("SONORE_SPLIT_AT_ACTIVE", std::to_string(Steinberg_Vst_RestartFlags_kIoChanged).c_str());
+    own->prepare(48000.0, 64, 2);
+    clearEnv("SONORE_SPLIT_AT_ACTIVE");
+    const bool buses = own->takeRestartRequest();
+    own->prepare(48000.0, 64, 2);
+    setEnv("SONORE_SPLIT_RESTART", std::to_string(Steinberg_Vst_RestartFlags_kLatencyChanged).c_str());
+    own->process(io, nullptr);
+    clearEnv("SONORE_SPLIT_RESTART");
+    const bool running = own->takeRestartRequest();
+    setEnv("SONORE_SPLIT_AT_ACTIVE", std::to_string(Steinberg_Vst_RestartFlags_kLatencyChanged).c_str());
+    clearEnv("SONORE_SPLIT_ACTIVATIONS");
+    int polls = 0;
+    {
+      sonore::host::PluginGraph graph;
+      const auto id = graph.addNode(sonore::host::loadPlugin(found.front()));
+      graph.connect(sonore::host::PluginGraph::kInput, id);
+      graph.connect(id, sonore::host::PluginGraph::kOutput);
+      graph.prepare(48000.0, 64, 2);
+      for (int i = 0; i < 20; ++i)
+        if (graph.needsPrepare() && ++polls) graph.update();
+    }
+    std::snprintf(line, sizeof(line), "a latency said while the plugin is switched on or off asks for no restart "
+                  "(%d of 20 polls of a graph did, %d activations)", polls, readEnv("SONORE_SPLIT_ACTIVATIONS"));
+    check(!off && !on && polls == 0 && readEnv("SONORE_SPLIT_ACTIVATIONS") == 1, line);
+    clearEnv("SONORE_SPLIT_AT_ACTIVE");
+    check(buses && running, "...but other buses do, and a latency that moves while it runs");
+  }
+
+  // Play pressed just after a knob was moved: reset() on the audio thread, and
+  // the main one inside the process() of no samples that delivers the knob.
+  {
+    float l[64] = {}, r[64] = {};
+    float* ch[2] = {l, r};
+    sonore::AudioBlock<float> io(ch, 2, 64);
+    auto own = sonore::host::loadPlugin(found.front());
+    own->prepare(48000.0, 64, 2);
+    own->process(io, nullptr);
+    own->setParameterValue(0, 0.25);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    setEnv("SONORE_SPLIT_SLOW_FLUSH", "80");
+    setEnv("SONORE_SPLIT_OVERLAPS", "-1");
+    std::atomic<bool> drains{false};
+    std::thread audio([&] {
+      while (!drains.load()) std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      own->reset();
+    });
+    std::vector<sonore::host::ParamEdit> none;
+    drains.store(true);
+    own->drainParameterEdits(none);
+    const int overlaps = readEnv("SONORE_SPLIT_OVERLAPS");
+    audio.join();
+    clearEnv("SONORE_SPLIT_SLOW_FLUSH");
+    std::snprintf(line, sizeof(line), "a reset waits for a process() of the host's own on another thread "
+                  "(setProcessing() called %d times inside it)", overlaps);
+    check(overlaps == 0, line);
   }
 
   // ── The controller's own state ───────────────────────────────────────────
