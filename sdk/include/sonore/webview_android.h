@@ -165,6 +165,8 @@ public:
     }
     view_ = nullptr;
     ready_ = false;
+    std::string().swap(page_);
+    deaths_ = 0;
   }
 
   bool ready() const { return ready_; }

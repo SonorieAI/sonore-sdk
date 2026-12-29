@@ -87,6 +87,7 @@ static void check(bool ok, const char* what) {
 static JNIEnv g_java;
 static int g_dpi = 420, g_barAtBottom = 0;
 static bool g_pagesOpen = false; // whether Java makes a WebView; if not, the native editor opens
+static bool g_russian = false;   // the keyboard's letters are Cyrillic
 static int g_viewsMade = 0, g_viewsDestroyed = 0;
 static std::string g_page;
 static int64_t g_owner = 0;
@@ -113,6 +114,7 @@ static bool answers(const std::string& method, const JNIEnv::Arguments& with, in
     else if (code == AKEYCODE_NUMPAD_7) *result = (meta & AMETA_NUM_LOCK_ON) ? '7' : 0;
     else if (code == 74) *result = 0xf6;                   // the key right of L
     else if (code == 70) *result = (int32_t) 0x800000b4u;  // the acute accent, which waits for a letter
+    else if (g_russian && code == AKEYCODE_A) *result = 0x444;
     else if (code >= AKEYCODE_A && code <= AKEYCODE_Z) *result = (shift ? 'A' : 'a') + (code - AKEYCODE_A);
   } else return false;
   return true;
@@ -307,6 +309,12 @@ static void testKeyboard() {
   check(typing({{AKEYCODE_A, AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON}, {AKEYCODE_A, AMETA_ALT_ON | AMETA_ALT_LEFT_ON}}) ==
             "a/ctrla/alt",
         "and a shortcut keeps its letter");
+  g_russian = true;
+  check(typing({{AKEYCODE_A, 0}, {AKEYCODE_A, AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON}}) == "<1092>a/ctrl",
+        "the Latin one, on a keyboard that types Cyrillic");
+  g_russian = false;
+  check(typing({{AKEYCODE_Q, AMETA_CTRL_ON | AMETA_ALT_ON | AMETA_ALT_RIGHT_ON}}) == "q/ctrl/alt",
+        "and Alt beside Ctrl is part of the shortcut");
   a.stop();
   a.destroy();
 }
@@ -353,6 +361,31 @@ static void testPageDies() {
   }
 }
 
+static void testPageOpenedAgain() {
+  std::printf("-- a page closed after it kept stopping, and opened again --\n");
+  std::string said;
+  Activity a(1001);
+  android::run(&a.a, new Told("A", &said));
+  a.toFront();
+  {
+    android::WebViewHost host;
+    const auto die = [&] {
+      for (const JNINativeMethod& m : g_java.natives)
+        if (std::string(m.name) == "pageGone") ((void (*)(JNIEnv*, jclass, jlong)) m.fnPtr)(&g_java, nullptr, g_owner);
+      host.tick();
+    };
+    host.create(nullptr, 100, 100, "<head></head>of its own", "", "");
+    for (int i = 0; i < 4; ++i) die();
+    const bool gaveUp = g_page.find("keeps stopping") != std::string::npos;
+    host.destroy();
+    host.create(nullptr, 100, 100, "<head></head>of its own", "", "");
+    die();
+    check(gaveUp && g_page.find("of its own") != std::string::npos, "it is loaded again when it stops, as at first");
+  }
+  a.stop();
+  a.destroy();
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("-- android app --\n");
@@ -361,6 +394,7 @@ int main() {
   testDensity();
   testKeyboard();
   testPageDies();
+  testPageOpenedAgain();
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

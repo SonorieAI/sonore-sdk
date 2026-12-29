@@ -342,8 +342,8 @@ private:
   }
 
   /** An interruption's end restarts the unit; a unit that will not, and a
-   *  media-services reset, are a lost device. On the thread that posted it, which for the session is the
-   *  main one. */
+   *  media-services reset, are a lost device. On the thread that posted it,
+   *  which for the session is the main one. */
   static void sessionNotice(CFNotificationCenterRef, void* observer, CFNotificationName name, const void*,
                             CFDictionaryRef info) {
     auto* self = static_cast<RemoteIo*>(observer);

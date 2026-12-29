@@ -669,15 +669,20 @@ inline bool AndroidSurface::handleKey(const AInputEvent* event) {
     case AKEYCODE_TAB: k.keyCode = KeyPress::Tab; break;
     case AKEYCODE_SPACE: k.character = ' '; break;
     default: {
-      // Without Ctrl and Meta, which type nothing: a shortcut has its letter.
-      // Alt may choose the character, as AltGr does, and is no modifier then.
+      // Without Ctrl and Meta, which type nothing. Alt may choose the character,
+      // as AltGr does, and is no modifier then; with Ctrl it is one.
       const int32_t altKeys = AMETA_ALT_ON | AMETA_ALT_LEFT_ON | AMETA_ALT_RIGHT_ON;
       const int32_t typing = meta & ~(AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON | AMETA_CTRL_RIGHT_ON | AMETA_META_ON |
-                                      AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON);
+                                      AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON | (k.ctrlDown ? altKeys : 0));
       const int32_t device = AInputEvent_getDeviceId(event);
-      if (androidKeyCharacter(device, code, typing, &k.character)) {
-        if (k.character) k.altDown = false;
-        else if (k.altDown) androidKeyCharacter(device, code, typing & ~altKeys, &k.character);
+      const bool asked = androidKeyCharacter(device, code, typing, &k.character);
+      if (k.character && !k.ctrlDown) k.altDown = false;
+      if ((k.ctrlDown || k.altDown) && code >= AKEYCODE_A && code <= AKEYCODE_Z) {
+        // A shortcut has the key's own letter, in lower case, by the key's code:
+        // that follows a French layout, and is Latin on a Russian one too.
+        k.character = (uint32_t) ('a' + (code - AKEYCODE_A));
+      } else if (asked) {
+        if (!k.character && k.altDown) androidKeyCharacter(device, code, typing & ~altKeys, &k.character);
         // Nothing typed goes back to the system, which may know the key as
         // another: the number pad's with Num Lock off are arrows.
         if (!k.character) return false;
