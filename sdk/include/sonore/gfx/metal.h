@@ -338,7 +338,8 @@ inline const char* overlaySource() {
  * A Metal surface attached to a component in a native editor on macOS.
  *
  * Configure it, then attachTo the component and the native window it is shown
- * in, NativeWindow::handle() or NativeEditor::handle(). detach() before the
+ * in: in a plugin's editor AudioProcessorEditor::nativeWindow(), from its
+ * editorTick(); in a window of your own its handle(). detach() before the
  * component goes away; the destructor detaches too, which covers a context
  * held as a member of the component it draws.
  *

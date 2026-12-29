@@ -570,6 +570,66 @@ static void testTheApp() {
   });
 }
 
+/** The generic editor on a phone, beside another in a window of another size. */
+CGPoint2 toWindow(id self, SEL, CGPoint2 at, id) {
+  for (View* v = static_cast<View*>(self); v; v = v->superview) at = {at.x + v->frame.origin.x, at.y + v->frame.origin.y};
+  return at;
+}
+
+void testOnAPhone() {
+  Class view = objc_getClass("UIView");
+  view->methods["convertPoint:toView:"] = (void*) &toWindow;
+  view->methods["safeAreaInsets"] = (void*) &notch;
+  View* phone = newView(objc_getClass("UIWindow"));
+  View* wide = newView(objc_getClass("UIWindow"));
+  phone->frame = CGRect2{{0.0, 0.0}, {390.0, 844.0}};
+  wide->frame = CGRect2{{0.0, 0.0}, {1000.0, 1300.0}};
+  View* place = newView(view);
+  place->frame = CGRect2{{0.0, 47.0}, {390.0, 763.0}};
+  place->superview = phone;
+
+  std::vector<sonore::ParamInfo> params(40, sonore::ParamInfo{"p", "Parameter", "", 0.0f, 1.0f, 0.5f, 0});
+  std::vector<float> values(40, 0.5f);
+  EditorHost host;
+  host.getParameter = [&](int i) { return values[(size_t) i]; };
+  host.setParameter = [&](int i, float v) { values[(size_t) i] = v; };
+  NativeEditor editor, other;
+  check(editor.open(place, params.data(), 40, host, 390, 763) && other.open(wide, params.data(), 40, host, 1000, 1300),
+        "an editor opens on a phone, and another in a larger window");
+
+  ComboBox box;
+  box.setItems({"Sine", "Saw", "Square", "Triangle", "Noise", "Off", "On"});
+  box.setBounds({150.0f, 700.0f, 200.0f, 24.0f});
+  editor.content()->onOpenComboMenu(box);
+  const auto menu = [&] { return editor.popup().isOpen() ? ((View*) editor.popup().handle())->frame : CGRect2{}; };
+  check(menu().size.height > 0.0 && menu().origin.y + menu().size.height <= 747.0,
+        "near the bottom of the phone a menu opens upwards");
+  box.setItems(std::vector<std::string>(60, "Item"));
+  editor.content()->onOpenComboMenu(box);
+  check(menu().size.height > 500.0 && menu().origin.y >= 47.0 && menu().origin.y + menu().size.height <= 810.0,
+        "and a long one stays between the notch and the home indicator");
+  editor.popup().close();
+
+  const auto finger = [&](PointerSample::Phase phase, float x, float y) {
+    PointerSample s;
+    s.phase = phase;
+    s.rootPosition = {x, y};
+    s.input.type = MouseInputSourceType::Touch;
+    s.primary = true;
+    MouseInputSources::instance().handle(*editor.window()->router(), s);
+  };
+  const auto drag = [&](float x, float from, float to) {
+    finger(PointerSample::Phase::Down, x, from);
+    for (int i = 1; i <= 10; ++i) finger(PointerSample::Phase::Move, x, from + (to - from) * (float) i / 10.0f);
+    finger(PointerSample::Phase::Up, x, to);
+    return -editor.content()->bounds().y;
+  };
+  check(drag(387.0f, 20.0f, 220.0f) > 50.0f, "a finger on the scroll bar, at the very edge, moves it");
+  drag(387.0f, 220.0f, 0.0f);
+  const float byName = drag(30.0f, 500.0f, 380.0f);
+  check(byName > 100.0f && byName < 140.0f, "and one on a name moves the rows as far as it goes");
+}
+
 int main() {
   std::printf("uikit window: two editors in one process\n");
   setUpUIKit();
@@ -614,6 +674,7 @@ int main() {
   hint.close();
   a.close();
   check(!hint.show(words, 10, 10, 80, 20), "with no editor open there is nowhere for one");
+  testOnAPhone();
 
   std::printf(g_failures == 0 ? "UIKIT WINDOW TEST PASSED\n" : "UIKIT WINDOW TEST FAILED\n");
   return g_failures == 0 ? 0 : 1;

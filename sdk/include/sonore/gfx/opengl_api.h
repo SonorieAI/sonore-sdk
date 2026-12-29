@@ -1915,27 +1915,46 @@ inline bool anyGLContextCurrent() {
  * the host process, gone. So while any surface is alive a handler is
  * installed that swallows errors on the connections this file opened and
  * passes everything else to whatever was installed before.
+ *
+ * The slot is the whole process's, and Xlib has no way to take a handler out
+ * from under another: a second plugin's, installed over ours, goes on calling
+ * ours after our last surface has closed.
  */
 struct GlxErrorTrap {
+  using Handler = int (*)(::Display*, ::XErrorEvent*);
   std::mutex lock;
   std::vector<::Display*> displays;
-  int (*previous)(::Display*, ::XErrorEvent*) = nullptr;
+  /** What was there each time ours went in, the oldest first. More than one
+   *  when ours went in again over a handler that still calls it. */
+  std::vector<Handler> previous;
   bool installed = false;
 };
 
+/** Made once and never destroyed: a handler left in another's hands may be
+ *  called while the process is exiting. */
 inline GlxErrorTrap& glxErrorTrap() {
-  static GlxErrorTrap trap;
-  return trap;
+  static GlxErrorTrap* trap = new GlxErrorTrap;
+  return *trap;
 }
 
 inline int glxErrorHandler(::Display* display, ::XErrorEvent* event) {
+  // How often this error has been through here already. Two plugins that each
+  // went in over the other call one another; every pass goes to an older
+  // handler, so the ring ends at the host's.
+  static thread_local size_t passes = 0;
   GlxErrorTrap& t = glxErrorTrap();
+  GlxErrorTrap::Handler next = nullptr;
   {
     std::lock_guard<std::mutex> lock(t.lock);
     for (::Display* d : t.displays)
       if (d == display) return 0;
+    if (passes < t.previous.size()) next = t.previous[t.previous.size() - 1 - passes];
   }
-  return t.previous ? t.previous(display, event) : 0;
+  if (!next) return 0;
+  ++passes;
+  const int result = next(display, event);
+  --passes;
+  return result;
 }
 
 class NativeSurface {
@@ -2179,7 +2198,8 @@ private:
     if (add) {
       t.displays.push_back(display_);
       if (!t.installed) {
-        t.previous = g.XSetErrorHandler(&glxErrorHandler);
+        const GlxErrorTrap::Handler was = g.XSetErrorHandler(&glxErrorHandler);
+        if (was && was != &glxErrorHandler) t.previous.push_back(was);
         t.installed = true;
       }
       return;
@@ -2193,10 +2213,19 @@ private:
       // Restored only if the handler is still OURS. Somebody who installed
       // their own on top of it is owed theirs back, not ours removed from
       // under them.
-      int (*current)(::Display*, ::XErrorEvent*) = g.XSetErrorHandler(t.previous);
-      if (current != &glxErrorHandler) g.XSetErrorHandler(current);
+      const GlxErrorTrap::Handler current =
+          g.XSetErrorHandler(t.previous.empty() ? nullptr : t.previous.back());
+      if (current == &glxErrorHandler) {
+        if (!t.previous.empty()) t.previous.pop_back();
+      } else {
+        g.XSetErrorHandler(current);
+        // Theirs calls ours, now and after this plugin is unloaded: what ours
+        // passes on to is kept, and so is the code.
+        Dl_info self{};
+        if (dladdr((void*) &glxErrorHandler, &self) && self.dli_fname)
+          (void) dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+      }
       t.installed = false;
-      t.previous = nullptr;
     }
   }
 

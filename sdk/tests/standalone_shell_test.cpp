@@ -54,6 +54,9 @@ int main() {
         "the editor keeps the size a host would give it, under the bar");
   shell.editorTick(0.033);
   check(face.ticks == 1, "...and the window's clock");
+  check(!face.nativeWindow(), "with no window it names none");
+  shell.onNativeWindow = [&shell]() -> void* { return &shell; };
+  check(face.nativeWindow() == &shell, "...and with one it is told which");
 
   Bitmap image(500, 330);
   {
