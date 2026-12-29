@@ -43000,9 +43000,14 @@ static void testEqStaysOnTarget() {
     to.gainDb = 9.0f;
     to.q = 2.0f;
     glided.setBand(0, from, true);
+    glided.process(0.0f); // running: before audio a band lands
     glided.setBand(0, to);
-    for (int i = 0; i < 48000; ++i) glided.process(0.0f); // a second: long settled
     snapped.setBand(0, to, true);
+    snapped.process(0.0f);
+    for (int i = 0; i < 48000; ++i) { // a second: long settled
+      glided.process(0.0f);
+      snapped.process(0.0f);
+    }
     Eq::Band next = to;
     next.hz = 500.0f;
     next.gainDb = -6.0f;
@@ -43017,6 +43022,59 @@ static void testEqStaysOnTarget() {
     std::snprintf(l, sizeof(l), "a settled band's next glide is the glide of a band snapped to "
                   "where it settled (largest difference %.3g)", (double) worst);
     check(worst == 0.0f, l);
+  }
+  // Where a band was before it is heard is not heard. A wrapper resets first and
+  // hands over the parameters with the first block: a 40 Hz highpass set there
+  // came down from the default 1 kHz and took the first 50 ms of a bass note
+  // away. One that was off and is switched on under a note did the same.
+  {
+    using Eq = sonore::ParametricEq<1>;
+    Eq::Band low;
+    low.enabled = true;
+    low.shape = Shape::Highpass;
+    low.hz = 40.0f;
+    auto off = low;
+    off.enabled = false;
+    const auto apart = [](Eq& a, Eq& b, int samples) {
+      float worst = 0.0f;
+      for (int i = 0; i < samples; ++i) {
+        const float x = 0.5f * (float) std::sin(2.0 * kTestPi * 100.0 * i / 48000.0);
+        worst = std::max(worst, std::fabs(a.process(x) - b.process(x)));
+      }
+      return worst;
+    };
+    Eq set, landed;
+    for (Eq* eq : {&set, &landed}) {
+      eq->setSampleRate(48000.0f);
+      eq->reset();
+      eq->setBand(0, low, eq == &landed);
+    }
+    const float first = apart(set, landed, 9600);
+    Eq fromDefault, fromThere; // both off, one already at 40 Hz
+    for (Eq* eq : {&fromDefault, &fromThere}) {
+      eq->setSampleRate(48000.0f);
+      if (eq == &fromThere) eq->setBand(0, off, true);
+    }
+    apart(fromDefault, fromThere, 9600);
+    fromDefault.setBand(0, low);
+    fromThere.setBand(0, low);
+    const float on = apart(fromDefault, fromThere, 9600);
+    Eq matchedLast, matchedFirst;
+    low.shape = Shape::HighShelf;
+    low.hz = 15000.0f;
+    low.gainDb = 12.0f;
+    for (Eq* eq : {&matchedLast, &matchedFirst}) {
+      eq->setSampleRate(48000.0f);
+      if (eq == &matchedFirst) eq->setMatched(false);
+      eq->setBand(0, low, true);
+      if (eq == &matchedLast) eq->setMatched(false);
+    }
+    const float design = apart(matchedLast, matchedFirst, 9600);
+    char l[220];
+    std::snprintf(l, sizeof(l), "an eq band set before the first sample, or switched on while a note plays, starts on its "
+                  "settings (%.3g and %.3g off), and the design chosen before it plays from it (%.3g off)",
+                  (double) first, (double) on, (double) design);
+    check(first == 0.0f && on == 0.0f && design == 0.0f, l);
   }
   auto analogueDb = [](Shape shape, double f, double hz, double q, double gainDb) {
     return 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, f / hz, q, std::pow(10.0, gainDb / 20.0)));
@@ -43115,6 +43173,7 @@ static void testEqStaysOnTarget() {
       eq->setSampleRate(384000.0f);
       band.q = 1.0f;
       eq->setBand(0, band, true);
+      eq->process(0.0f); // running: before audio a band lands
       band.q = 10.0f;
       eq->setBand(0, band, eq == &snapped);
     }
