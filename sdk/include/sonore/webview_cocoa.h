@@ -24,6 +24,11 @@
 //  - The webview is added as a subview of the host's NSView and pinned with an
 //    autoresizing mask, so a host resizing its window resizes the page without
 //    a round trip through set_size.
+//
+//  - alert(), confirm() and prompt() in a page do nothing unless the app shows
+//    them: confirm() says no without asking. So they are asked here, over the
+//    editor's window: a sheet on a Mac, an alert on an iPhone. Never a modal
+//    loop, which would hold up the host. Only the page waits.
 #pragma once
 
 #if defined(__APPLE__) || defined(SONORE_APPLE_SYNTAX_CHECK)
@@ -41,6 +46,7 @@
 #include <utility>
 #include <vector>
 
+#include "apple_block.h"
 #include "apple_platform.h"
 #include "gui.h"
 #include "path_io.h"
@@ -82,6 +88,9 @@ class WebViewHost;
 inline void handleScriptMessage(id self, SEL, id, id message);
 inline void decideNavigationPolicy(id self, SEL, id webView, id action, id decisionHandler);
 inline void pageProcessEnded(id self, SEL, id webView);
+inline void askAlert(id self, SEL, id webView, id message, id frame, id completionHandler);
+inline void askConfirm(id self, SEL, id webView, id message, id frame, id completionHandler);
+inline void askPrompt(id self, SEL, id webView, id message, id text, id frame, id completionHandler);
 inline void startSchemeTask(id self, SEL, id webView, id task);
 inline void stopSchemeTask(id self, SEL, id webView, id task);
 inline BOOL performDrop(id self, SEL, id sender);
@@ -117,6 +126,15 @@ inline Class messageHandlerClass() {
                     (IMP) decideNavigationPolicy, "v@:@@@?");
     class_addMethod(c, sel_registerName("webViewWebContentProcessDidTerminate:"),
                     (IMP) pageProcessEnded, "v@:@");
+    // And its WKUIDelegate, for what the page asks. Without the method that
+    // makes a new web view: window.open opens nothing.
+    class_addMethod(c, sel_registerName("webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:"),
+                    (IMP) askAlert, "v@:@@@@?");
+    class_addMethod(c, sel_registerName("webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:"),
+                    (IMP) askConfirm, "v@:@@@@?");
+    class_addMethod(c, sel_registerName("webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:"
+                                        "completionHandler:"),
+                    (IMP) askPrompt, "v@:@@@@@?");
     // And the view's WKURLSchemeHandler, which serves the page's folder
     // under sonore-ui:// (ui_assets.h). The protocol is declared when the
     // runtime has it, in case a WebKit ever checks conformance rather than
@@ -261,10 +279,10 @@ public:
     undo_ = msg<id>(msg<id>(cls("NSUndoManager"), sel_registerName("alloc")), sel_registerName("init"));
     object_setInstanceVariable(webview_, "sonoreUndo", undo_);
 
-    // The page stays the page (webviewMayNavigate). The delegate property is
-    // weak; handler_ is what keeps the object alive. With no UI delegate,
-    // window.open already opens nothing.
+    // The page stays the page (webviewMayNavigate). The delegate properties are
+    // weak; handler_ is what keeps the object alive.
     msg<void>(webview_, sel_registerName("setNavigationDelegate:"), handler_);
+    msg<void>(webview_, sel_registerName("setUIDelegate:"), handler_);
 
     // Fill the parent as it resizes: NSViewWidthSizable | NSViewHeightSizable.
     msg<void>(webview_, sel_registerName("setAutoresizingMask:"), (unsigned long) (2 | 16));
@@ -292,6 +310,7 @@ public:
   }
 
   void destroy() {
+    closeDialog();
     holds_.letGo(onMessage);
     holds_.setShown(true, nullptr); // the next one is, until it is hidden
     if (timer_) {
@@ -303,6 +322,7 @@ public:
     // and a handler whose owner is a destroyed WebViewHost would hand it a
     // freed object.
     if (webview_) msg<void>(webview_, sel_registerName("setNavigationDelegate:"), (id) nullptr);
+    if (webview_) msg<void>(webview_, sel_registerName("setUIDelegate:"), (id) nullptr);
     if (webview_) object_setInstanceVariable(webview_, "sonoreOwner", nullptr);
     if (webview_) object_setInstanceVariable(webview_, "sonoreUndo", nullptr);
     if (undo_) msg<void>(undo_, sel_registerName("release"));
@@ -369,6 +389,7 @@ public:
 
   void setVisible(bool visible) {
     holds_.setShown(visible, onMessage);
+    if (!visible) closeDialog();
     if (webview_) msg<void>(webview_, sel_registerName("setHidden:"), (BOOL) (visible ? NO : YES));
   }
 
@@ -386,6 +407,7 @@ public:
    * load and is told the plugin's values then. Called by the handler class.
    */
   void pageDied() {
+    closeDialog();
     holds_.letGo(onMessage);
     if (!webview_) return;
     captureKeys = false; // the page that asked is gone
@@ -418,7 +440,151 @@ public:
    *  own process, and asks for them then; each can be asked for once. */
   void filesDropped(std::vector<std::string> paths) { dropped_ = std::move(paths); }
 
+  enum class Question { Alert, Confirm, Prompt };
+
+  /** The page asks, and waits until `answer`, a block, is called. That has to
+   *  happen once and only once, whatever becomes of the dialog: WebKit throws
+   *  when it does not, and a page never told waits for ever. Called by the
+   *  handler class. */
+  void ask(Question question, const std::string& message, const std::string& text, id answer) {
+    closeDialog();
+    question_ = question;
+    answer_ = msg<id>(answer, sel_registerName("copy"));
+    if (!showDialog(message, text)) closeDialog();
+  }
+
 private:
+  using DialogBlock = detail::BlockLiteral<WebViewHost*, void (*)(void*, long)>;
+  using ActionBlock = detail::BlockLiteral<WebViewHost*, void (*)(void*, id)>;
+
+  /** The dialog, over the editor's window. False where it cannot be seen. */
+  bool showDialog(const std::string& message, const std::string& text) {
+    id window = webview_ ? msg<id>(webview_, sel_registerName("window")) : nullptr;
+    if (!window || msg<BOOL>(webview_, sel_registerName("isHidden"))) return false;
+    dialogOver_ = window;
+    return cls("NSAlert") ? showSheet(window, message, text) : showAlert(window, message, text);
+  }
+
+  /** macOS. */
+  bool showSheet(id window, const std::string& message, const std::string& text) {
+    // A second sheet would wait behind the first, and the page with it.
+    if (!msg<BOOL>(window, sel_registerName("isVisible")) || msg<id>(window, sel_registerName("attachedSheet")))
+      return false;
+    if (!detail::makeHeapBlock(sheetBlock_, &WebViewHost::sheetEnded, this)) return false;
+    dialog_ = msg<id>(msg<id>(cls("NSAlert"), sel_registerName("alloc")), sel_registerName("init"));
+    msg<void>(dialog_, sel_registerName("setMessageText:"), nsString(message));
+    msg<id>(dialog_, sel_registerName("addButtonWithTitle:"), nsString("OK"));
+    if (question_ != Question::Alert) msg<id>(dialog_, sel_registerName("addButtonWithTitle:"), nsString("Cancel"));
+    if (question_ == Question::Prompt) {
+      using NewField = id (*)(id, SEL, CGRectStruct);
+      field_ = reinterpret_cast<NewField>(objc_msgSend)(msg<id>(cls("NSTextField"), sel_registerName("alloc")),
+                                                        sel_registerName("initWithFrame:"),
+                                                        CGRectStruct{{0.0, 0.0}, {260.0, 24.0}});
+      msg<void>(field_, sel_registerName("setStringValue:"), nsString(text));
+      msg<void>(dialog_, sel_registerName("setAccessoryView:"), field_);
+      msg<void>(msg<id>(dialog_, sel_registerName("window")), sel_registerName("setInitialFirstResponder:"), field_);
+    }
+    msg<void>(dialog_, sel_registerName("beginSheetModalForWindow:completionHandler:"), window, (id) sheetBlock_);
+    return true;
+  }
+
+  /** iOS. */
+  bool showAlert(id window, const std::string& message, const std::string& text) {
+    id controllerClass = cls("UIViewController");
+    if (!controllerClass || !cls("UIAlertController")) return false;
+    // The controller the page is in, and over it whatever it shows already.
+    id over = webview_;
+    while (over && !msg<BOOL>(over, sel_registerName("isKindOfClass:"), controllerClass))
+      over = msg<id>(over, sel_registerName("nextResponder"));
+    if (!over) over = msg<id>(window, sel_registerName("rootViewController"));
+    if (!over) return false;
+    while (id next = msg<id>(over, sel_registerName("presentedViewController"))) over = next;
+    if (!detail::makeHeapBlock(okBlock_, &WebViewHost::okPressed, this) ||
+        !detail::makeHeapBlock(cancelBlock_, &WebViewHost::cancelPressed, this))
+      return false;
+    dialog_ = msg<id>(cls("UIAlertController"), sel_registerName("alertControllerWithTitle:message:preferredStyle:"),
+                      (id) nullptr, nsString(message), (long) 1);
+    msg<id>(dialog_, sel_registerName("retain"));
+    if (question_ == Question::Prompt) {
+      msg<void>(dialog_, sel_registerName("addTextFieldWithConfigurationHandler:"), (id) nullptr);
+      field_ = msg<id>(msg<id>(dialog_, sel_registerName("textFields")), sel_registerName("firstObject"));
+      msg<id>(field_, sel_registerName("retain"));
+      msg<void>(field_, sel_registerName("setText:"), nsString(text));
+    }
+    const auto button = [this](const char* title, long style, ActionBlock* pressed) {
+      msg<void>(dialog_, sel_registerName("addAction:"),
+                msg<id>(cls("UIAlertAction"), sel_registerName("actionWithTitle:style:handler:"), nsString(title),
+                        style, (id) pressed));
+    };
+    if (question_ != Question::Alert) button("Cancel", 1, cancelBlock_);
+    button("OK", 0, okBlock_);
+    msg<void>(over, sel_registerName("presentViewController:animated:completion:"), dialog_, (BOOL) YES, (id) nullptr);
+    // UIKit refuses one now and then, while another comes or goes, and says so
+    // in the log alone.
+    return msg<id>(dialog_, sel_registerName("presentingViewController")) != nullptr;
+  }
+
+  // What the dialogs call. The host is null when they are late: it took its
+  // block back.
+  static void sheetEnded(void* block, long response) {
+    WebViewHost* host = static_cast<DialogBlock*>(block)->capture;
+    if (host) host->dialogEnded(response == 1000); // NSAlertFirstButtonReturn
+  }
+  static void okPressed(void* block, id) {
+    WebViewHost* host = static_cast<ActionBlock*>(block)->capture;
+    if (host) host->dialogEnded(true);
+  }
+  static void cancelPressed(void* block, id) {
+    WebViewHost* host = static_cast<ActionBlock*>(block)->capture;
+    if (host) host->dialogEnded(false);
+  }
+
+  /** The user has answered, or nobody will. */
+  void dialogEnded(bool ok) {
+    id typed = nullptr;
+    if (field_ && ok)
+      typed = msg<id>(field_, sel_registerName(cls("NSAlert") ? "stringValue" : "text"));
+    detail::releaseHeapBlock(sheetBlock_);
+    detail::releaseHeapBlock(okBlock_);
+    detail::releaseHeapBlock(cancelBlock_);
+    id block = answer_;
+    answer_ = nullptr;
+    if (block) {
+      struct BlockHeader {
+        void* isa;
+        int flags;
+        int reserved;
+        void* invoke;
+      };
+      void* const invoke = reinterpret_cast<BlockHeader*>(block)->invoke;
+      if (question_ == Question::Alert) reinterpret_cast<void (*)(void*)>(invoke)(block);
+      else if (question_ == Question::Confirm)
+        reinterpret_cast<void (*)(void*, BOOL)>(invoke)(block, (BOOL) (ok ? YES : NO));
+      else reinterpret_cast<void (*)(void*, id)>(invoke)(block, ok ? (typed ? typed : nsString("")) : nullptr);
+      msg<void>(block, sel_registerName("release"));
+    }
+    if (field_) msg<void>(field_, sel_registerName("release"));
+    if (dialog_) msg<void>(dialog_, sel_registerName("release"));
+    field_ = dialog_ = dialogOver_ = nullptr;
+  }
+
+  /** Take down what the page asked, unanswered: the page is told no. */
+  void closeDialog() {
+    id dialog = dialog_;
+    if (dialog) msg<id>(dialog, sel_registerName("retain"));
+    dialogEnded(false); // first: what is taken down now has nobody left to tell
+    if (!dialog) return;
+    if (cls("NSAlert")) {
+      id sheet = msg<id>(dialog, sel_registerName("window"));
+      if (id over = msg<id>(sheet, sel_registerName("sheetParent")))
+        msg<void>(over, sel_registerName("endSheet:"), sheet);
+      msg<void>(sheet, sel_registerName("orderOut:"), (id) nullptr);
+    } else if (msg<id>(dialog, sel_registerName("presentingViewController"))) {
+      msg<void>(dialog, sel_registerName("dismissViewControllerAnimated:completion:"), (BOOL) NO, (id) nullptr);
+    }
+    msg<void>(dialog, sel_registerName("release"));
+  }
+
   void loadPage(const std::string& html) {
     if (pageUri_.empty()) {
       msg<void>(webview_, sel_registerName("loadHTMLString:baseURL:"), nsString(html), (id) nullptr);
@@ -450,7 +616,11 @@ private:
 
   static void invokeTimerBlock(void* block, id /*timer*/) {
     auto* self = static_cast<BlockLiteral*>(block)->host;
-    if (self && self->onTick) self->onTick();
+    if (!self) return;
+    // The window it was asked over may go without a word: the host closed it, or
+    // put the view in another one.
+    if (self->dialog_ && msg<id>(self->webview_, sel_registerName("window")) != self->dialogOver_) self->closeDialog();
+    if (self->onTick) self->onTick();
   }
 
   id makeTimerBlock() {
@@ -481,6 +651,13 @@ private:
   std::vector<std::string> dropped_; // the last drop's paths, as the page numbers them
   id handler_ = nullptr;
   id timer_ = nullptr;
+  /** What the page asks: the dialog, its text field, the window it is over
+   *  (only compared, never told anything), the block that has the answer to
+   *  it, and the dialog's own blocks. */
+  Question question_ = Question::Alert;
+  id dialog_ = nullptr, field_ = nullptr, dialogOver_ = nullptr, answer_ = nullptr;
+  DialogBlock* sheetBlock_ = nullptr;
+  ActionBlock *okBlock_ = nullptr, *cancelBlock_ = nullptr;
   /** The folder, the page kept to serve, and where it is served. */
   const UiAssets* assets_ = nullptr;
   std::string page_, pageUri_;
@@ -519,6 +696,24 @@ inline void pageProcessEnded(id self, SEL, id) {
   void* owner = nullptr;
   object_getInstanceVariable(self, "owner", &owner);
   if (owner) static_cast<WebViewHost*>(owner)->pageDied();
+}
+
+/** WKUIDelegate's three questions. A handler whose host has gone says no. */
+inline void askFor(id self, WebViewHost::Question question, id message, id text, id answer) {
+  void* owner = nullptr;
+  object_getInstanceVariable(self, "owner", &owner);
+  WebViewHost nobody;
+  WebViewHost* host = owner ? static_cast<WebViewHost*>(owner) : &nobody;
+  host->ask(question, fromNsString(message), fromNsString(text), answer);
+}
+inline void askAlert(id self, SEL, id, id message, id, id completionHandler) {
+  askFor(self, WebViewHost::Question::Alert, message, nullptr, completionHandler);
+}
+inline void askConfirm(id self, SEL, id, id message, id, id completionHandler) {
+  askFor(self, WebViewHost::Question::Confirm, message, nullptr, completionHandler);
+}
+inline void askPrompt(id self, SEL, id, id message, id text, id, id completionHandler) {
+  askFor(self, WebViewHost::Question::Prompt, message, text, completionHandler);
 }
 
 /** WKNavigationDelegate's policy method: allow only what webviewMayNavigate
