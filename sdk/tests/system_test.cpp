@@ -1245,6 +1245,8 @@ public:
     listener_.close();
   }
   int port() const { return port_; }
+  /** Lets /events send the next one. */
+  void eventRead() { ++eventsRead_; }
   std::string base() const { return "http://127.0.0.1:" + std::to_string(port_); }
   std::string lastTarget() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1345,6 +1347,16 @@ private:
         if (s.write("0123456789", 10) != 10) break;
         if (!linger(s, 100)) break;
       }
+    } else if (target == "/events") {
+      const std::string top = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 24\r\n"
+                              "Connection: close\r\n\r\n";
+      s.write(top.data(), (int) top.size());
+      for (int i = 0; i < 3; ++i) {
+        for (int waited = 0; eventsRead_.load() < i && waited < 500; ++waited)
+          if (!linger(s, 20)) return;
+        const std::string event = "event " + std::to_string(i) + "\n";
+        s.write(event.data(), (int) event.size());
+      }
     } else if (target == "/cut-short") {
       // Its type said: macOS holds back the head of a response without one
       // until it has seen more of the body than comes here, and then there is
@@ -1373,6 +1385,7 @@ private:
   std::vector<std::thread> workers_;
   std::mutex mutex_;
   std::atomic<bool> stop_{false};
+  std::atomic<int> eventsRead_{0};
   int port_ = 0;
   std::string lastTarget_;
 };
@@ -1525,6 +1538,22 @@ void testHttp(const std::string& dir) {
           "...as an Authorization header does when only the host's letter case differs");
     check(fetch(URL("http://user:pass@127.0.0.1:" + port + "/localhost-auth"), Options()).empty(),
           "...and another host is not told them");
+  }
+  {
+    // Each is sent when the one before has been read. Windows filled the
+    // caller's whole buffer first: a streamed reply came all at once at its
+    // end, and a slow download timed out with its bytes still coming.
+    WebInputStream s(URL(base + "/events"));
+    std::vector<std::string> reads;
+    char buf[4096];
+    if (s.connect())
+      while (!s.isExhausted() && reads.size() < 10) {
+        const int n = s.read(buf, (int) sizeof(buf));
+        if (n > 0) reads.emplace_back(buf, (size_t) n);
+        server.eventRead();
+      }
+    check(!s.isError() && reads.size() == 3 && reads[0] == "event 0\n" && reads[2] == "event 2\n",
+          "read() hands over what has arrived, without waiting to fill the buffer");
   }
   {
     // A connection lost part way through the body. Windows reported it as

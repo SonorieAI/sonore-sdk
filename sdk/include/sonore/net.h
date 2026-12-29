@@ -2896,6 +2896,7 @@ struct WinHttpApi {
                               uintptr_t) = nullptr;
   int(__stdcall* receiveResponse)(HInternet, void*) = nullptr;
   int(__stdcall* queryHeaders)(HInternet, unsigned long, const wchar_t*, void*, unsigned long*, unsigned long*) = nullptr;
+  int(__stdcall* queryDataAvailable)(HInternet, unsigned long*) = nullptr;
   int(__stdcall* readData)(HInternet, void*, unsigned long, unsigned long*) = nullptr;
   int(__stdcall* closeHandle)(HInternet) = nullptr;
 };
@@ -2914,10 +2915,11 @@ inline const WinHttpApi& winhttp() {
     resolveProc(m, "WinHttpSendRequest", a.sendRequest);
     resolveProc(m, "WinHttpReceiveResponse", a.receiveResponse);
     resolveProc(m, "WinHttpQueryHeaders", a.queryHeaders);
+    resolveProc(m, "WinHttpQueryDataAvailable", a.queryDataAvailable);
     resolveProc(m, "WinHttpReadData", a.readData);
     resolveProc(m, "WinHttpCloseHandle", a.closeHandle);
     a.ok = a.open && a.connect && a.openRequest && a.setTimeouts && a.setOption && a.addRequestHeaders &&
-           a.sendRequest && a.receiveResponse && a.queryHeaders && a.readData && a.closeHandle;
+           a.sendRequest && a.receiveResponse && a.queryHeaders && a.queryDataAvailable && a.readData && a.closeHandle;
     return a;
   }();
   return api;
@@ -2983,8 +2985,16 @@ public:
       cancelledError(error);
       return -1;
     }
-    unsigned long got = 0;
-    if (!winhttp().readData(request, dest, (unsigned long) maxBytes, &got)) {
+    // What is there, and no more: a synchronous WinHttpReadData waits until
+    // the whole buffer is full, so a streamed response came all at once at
+    // its end, and the timeout was on filling the buffer, not on a silence.
+    unsigned long ready = 0, got = 0;
+    if (!winhttp().queryDataAvailable(request, &ready)) {
+      fail(error);
+      return -1;
+    }
+    if (ready == 0) return 0; // the end
+    if (!winhttp().readData(request, dest, (std::min)(ready, (unsigned long) maxBytes), &got)) {
       fail(error);
       return -1;
     }
