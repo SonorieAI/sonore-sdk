@@ -48,6 +48,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 using namespace sonore;
 
@@ -305,6 +309,34 @@ static void testNestedLoop() {
   check(workerRanInside, "and a thread waiting for the message thread is not held until the loop ends");
   check(order == "(ab)", "each once");
 }
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+/** A registered descriptor is served by a nested loop while the outer one has
+ *  it down as ready: the outer must not call for it a second time, where a
+ *  plain read() would wait for ever. */
+static void testFdServedByNestedLoop() {
+  std::printf("\n-- registerFdCallback and a nested loop --\n");
+  MessageManager* mm = MessageManager::getInstance();
+  int ends[2] = {-1, -1};
+  if (pipe(ends) != 0) return check(false, "a pipe");
+  int calls = 0, empty = 0;
+  mm->registerFdCallback(ends[0], [&](int fd) {
+    pollfd p{fd, POLLIN, 0};
+    ++calls;
+    char byte = 0;
+    if (poll(&p, 1, 0) != 1 || read(fd, &byte, 1) != 1) ++empty;
+  });
+  MessageManager::callAsync([mm]() { mm->runDispatchLoopUntil(50); });
+  const char byte = 1;
+  const bool written = write(ends[1], &byte, 1) == 1;
+  mm->runDispatchLoopUntil(100);
+  mm->unregisterFdCallback(ends[0]);
+  close(ends[0]);
+  close(ends[1]);
+  std::snprintf(msg, sizeof(msg), "one byte is one call, with something to read (%d calls, %d empty)", calls, empty);
+  check(written && calls == 1 && empty == 0, msg);
+}
+#endif
 
 // ── callFunctionOnMessageThread ─────────────────────────────────────────────
 
@@ -2241,6 +2273,9 @@ int main(int argc, char** argv) {
   testFlood();
   testPumpDeadline();
   testNestedLoop();
+#if !defined(_WIN32) && !defined(__APPLE__)
+  testFdServedByNestedLoop();
+#endif
   testCallFunctionOnMessageThread();
   testLockStress();
   testLockAbort();
