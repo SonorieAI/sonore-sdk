@@ -44640,6 +44640,88 @@ static void testTurnedWhilePlaying() {
       std::snprintf(msg, sizeof(msg), "a dynamic EQ band fades out (steps of %.3f) and comes back silent (%.3f)", step, heard);
       check(step < 0.02f && heard < 1e-6f, msg);
     }
+
+    // Its gain and Q dragged, one setBand() a block, are the other EQ's drag:
+    // each call used to land in one sample, a click at every block. And a ratio
+    // turned to 1 lets go of the reduction instead of dropping it.
+    {
+      using Dynamic = sonore::DynamicEq<1>;
+      using Static = sonore::ParametricEq<1>;
+      // The sharpest bend (second difference) of a 60 Hz tone from 0.4 s on.
+      const auto bend = [](auto& eq, auto&& atBlock) {
+        double sharpest = 0.0, y1 = 0.0, y2 = 0.0;
+        for (int i = 0; i < 72000; ++i) {
+          if (i % 512 == 0) atBlock(eq, i / 48000.0);
+          const double y = eq.process(0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0 + 0.7));
+          if (i > 19200) sharpest = std::fmax(sharpest, std::fabs(y - 2.0 * y1 + y2));
+          y2 = y1;
+          y1 = y;
+        }
+        return sharpest;
+      };
+      for (bool q : {false, true}) {
+        const auto drag = [q](double t, float& gainDb, float& quality) {
+          const double way = std::min(1.0, std::max(0.0, t - 0.4));
+          gainDb = q ? 9.0f : (float) (24.0 * way - 12.0);
+          quality = q ? (float) (0.3 * std::pow(30.0, way)) : 1.0f;
+        };
+        Dynamic moved;
+        Static reference;
+        moved.setSampleRate(48000.0f);
+        reference.setSampleRate(48000.0f);
+        Dynamic::Band d;
+        d.enabled = true;
+        d.hz = 80.0f;
+        const double got = bend(moved, [&](Dynamic& eq, double t) {
+          drag(t, d.staticGainDb, d.q);
+          eq.setBand(0, d);
+        });
+        const double want = bend(reference, [&](Static& eq, double t) {
+          Static::Band s;
+          s.enabled = true;
+          s.hz = 80.0f;
+          drag(t, s.gainDb, s.q);
+          eq.setBand(0, s);
+        });
+        std::snprintf(msg, sizeof(msg), "a dynamic EQ band's %s dragged bends a bass note as ParametricEq does (%.5f, %.5f)",
+                      q ? "Q" : "gain", got, want);
+        check(got < 1.1 * want, msg);
+      }
+
+      Dynamic eq, set;
+      eq.setSampleRate(48000.0f);
+      set.setSampleRate(48000.0f);
+      Dynamic::Band d;
+      d.enabled = true;
+      d.hz = 80.0f;
+      d.ratio = 4.0f;
+      d.thresholdDb = -30.0f;
+      d.rangeDb = 18.0f;
+      float reduction = 0.0f;
+      const double released = bend(eq, [&](Dynamic& e, double t) {
+        if (t >= 1.0 && d.ratio != 1.0f) {
+          reduction = e.gainDb(0);
+          d.ratio = 1.0f;
+        }
+        e.setBand(0, d);
+      });
+      std::snprintf(msg, sizeof(msg), "a ratio turned to 1 lets go of %.1f dB in a glide (sharpest bend %.4f)", reduction, released);
+      check(reduction < -6.0f && released < 0.02, msg);
+
+      // What a glide lands on is what a band set before audio is.
+      d.hz = 1234.5f;
+      d.staticGainDb = -7.0f;
+      d.q = 3.0f;
+      eq.setBand(0, d);
+      set.setBand(0, d);
+      for (int i = 0; i < 48000; ++i) eq.process(0.0f);
+      float apart = 0.0f;
+      for (int i = 0; i < 4800; ++i) {
+        const float x = 0.5f * (float) std::sin(0.1 * i);
+        apart = std::fmax(apart, std::fabs(eq.process(x) - set.process(x)));
+      }
+      check(apart < 1e-7f, "a dynamic EQ band that has landed plays as one set there before the audio");
+    }
   }
   { // Synced at a whole ratio, the slave wraps in the very sample it is reset in.
     sonore::HardSyncOscillator synced;
