@@ -1422,6 +1422,23 @@ static void testApplicationProperties() {
             "a save makes a good one");
       check(readText(path + kept) == typo, std::string("and the one with the typo is kept, as " + std::string(kept)).c_str());
     }
+
+    // And one kept elsewhere, with a link to it here: the link stays.
+    const std::filesystem::path synced = gTempRoot / "synced", link = gTempRoot / "linked.settings";
+    std::error_code ec;
+    std::filesystem::create_directories(synced, ec);
+    std::filesystem::create_symlink(std::filesystem::path("synced") / "linked.settings", link, ec);
+    if (ec) {
+      std::printf("  SKIPPED a damaged file behind a link: this user may make no links (%s)\n", ec.message().c_str());
+    } else {
+      const std::string real = u8(synced / "linked.settings");
+      writeText(real, typo);
+      PropertiesFile file(u8(link), o);
+      file.setValue("window", "10 20");
+      check(file.save() && std::filesystem::is_symlink(link) && PropertiesFile(real, o).getValue("window") == "10 20" &&
+                readText(real + ".damaged") == typo,
+            "behind a link it is the file that is kept and made again, and the link stays");
+    }
   }
 
   // A file that is there and cannot be opened is not a first run.

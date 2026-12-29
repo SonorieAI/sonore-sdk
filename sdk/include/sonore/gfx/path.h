@@ -23,6 +23,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 #include "geometry.h"
@@ -465,7 +466,7 @@ private:
     float m = 0.0f;
     for (int i = 0; i < n; ++i) {
       const float ax = std::fabs(p[i].x), ay = std::fabs(p[i].y);
-      if (!(ax <= 3.4e38f) || !(ay <= 3.4e38f)) return HUGE_VALF;
+      if (!(ax <= 3.4e38f) || !(ay <= 3.4e38f)) return std::numeric_limits<float>::infinity();
       if (ax > m) m = ax;
       if (ay > m) m = ay;
     }
@@ -481,7 +482,7 @@ private:
     const Point hull[3] = {p0, p1, p2};
     const float noise = noiseFloor(hull, 3);
     const float reach = tol > noise ? tol : noise;
-    if (depth >= kMaxDepth || noise == HUGE_VALF || (dx * dx + dy * dy) <= reach * reach) {
+    if (depth >= kMaxDepth || noise == std::numeric_limits<float>::infinity() || (dx * dx + dy * dy) <= reach * reach) {
       out.push_back(t.apply(p2));
       return;
     }
@@ -510,7 +511,7 @@ private:
     const float noise = noiseFloor(hull, 4);
     const float fine = tol * (4.0f / 3.0f);
     const float reach = fine > noise ? fine : noise;
-    if (depth >= kMaxDepth || noise == HUGE_VALF || worst <= reach * reach) {
+    if (depth >= kMaxDepth || noise == std::numeric_limits<float>::infinity() || worst <= reach * reach) {
       out.push_back(t.apply(p3));
       return;
     }

@@ -401,7 +401,8 @@ private:
  * full disk, a host killed mid-save -- leaves a truncated preset where a good
  * one was. Written beside the target and renamed over it, the target is
  * either the old file or the new one, never half of each: the rename is
- * atomic on one volume on every platform here.
+ * atomic on one volume on every platform here. Where the target is a symbolic
+ * link, all of that happens to the file it leads to, and the link stays.
  *
  * Swap only a file that was written: a full disk shows when the stream is
  * flushed or closed, not when it is written to. Check
@@ -426,7 +427,8 @@ public:
     const std::string stem = (dot == std::string::npos || dot == 0) ? name : name.substr(0, dot);
     const std::string ext = (dot == std::string::npos || dot == 0) ? std::string() : name.substr(dot);
     const std::string prefix = (optionFlags & useHiddenFile) ? "." : "";
-    t.temp_ = uniqueName(parentPath(targetFile), prefix + stem + "_temp", ext);
+    const std::string file = pathio::fileBehindLinks(targetFile);
+    t.temp_ = uniqueName(parentPath(file.empty() ? targetFile : file), prefix + stem + "_temp", ext);
     return t;
   }
 
@@ -482,16 +484,18 @@ public:
    */
   bool overwriteTargetFileWithTemporary() const {
     if (target_.empty() || temp_.empty() || !fileExists(temp_)) return false;
+    const std::string file = pathio::fileBehindLinks(target_);
+    if (file.empty()) return false;
 #if defined(_WIN32)
     const std::wstring from = pathio::widenPath(temp_.c_str());
-    const std::wstring to = pathio::widenPath(target_.c_str());
+    const std::wstring to = pathio::widenPath(file.c_str());
     for (int attempt = 0; attempt < 5; ++attempt) {
       if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
       filedetail::sleepMs(100);
     }
     return false;
 #else
-    return ::rename(temp_.c_str(), target_.c_str()) == 0;
+    return ::rename(temp_.c_str(), file.c_str()) == 0;
 #endif
   }
 

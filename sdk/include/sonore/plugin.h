@@ -508,6 +508,13 @@ constexpr uint32_t editorMinimum(uint32_t minimum, uint32_t standard, uint32_t n
   return minimum == standard && natural >= kEditorSizeFloor && natural < minimum ? natural : minimum;
 }
 
+#if defined(_MSC_VER)
+// Given limits it knows, the optimiser warns that the ratio divided by may be 0,
+// on the far side of the test that says it is not. It warns wherever this is
+// inlined, and only a pragma around the function is heard.
+#pragma warning(push)
+#pragma warning(disable : 4723)
+#endif
 /**
  * Bring a size inside what the plugin declared. The ONE place that decides.
  *
@@ -561,6 +568,9 @@ inline void applyEditorConstraints(const EditorConstraints& limits, uint32_t nat
     *height = h;
   }
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 struct Preset; // presets.h
 

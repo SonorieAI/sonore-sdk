@@ -541,6 +541,24 @@ void testFiles(const std::string& dir) {
   }
   check(!fileExists(abandoned) && readWholeFile(target) == "new contents",
         "a TemporaryFile never swapped in is deleted, and the target keeps its last good contents");
+  {
+    // Through a link: the file behind it is replaced, and the link was.
+    const std::string kept = joinPath(dir, "kept"), link = joinPath(dir, "link.json");
+    pathio::makeDirectory(kept.c_str());
+    std::error_code ec;
+    std::filesystem::create_symlink(u8("kept/preset.json"), u8(link), ec);
+    if (ec) {
+      std::printf("  SKIPPED a target that is a link: this user may make none (%s)\n", ec.message().c_str());
+    } else {
+      writeWholeFile(joinPath(kept, "preset.json"), "old");
+      TemporaryFile temp = TemporaryFile::forTarget(link);
+      writeWholeFile(temp.getFile(), "new");
+      check(fileName(parentPath(temp.getFile())) == "kept" && temp.getTargetFile() == link &&
+                temp.overwriteTargetFileWithTemporary() && std::filesystem::is_symlink(u8(link)) &&
+                readWholeFile(joinPath(kept, "preset.json")) == "new",
+            "...and a target that is a link stays one: what it leads to is swapped");
+    }
+  }
   TemporaryFile inTemp = TemporaryFile::inTemporaryDirectory(".wav");
   check(parentPath(inTemp.getFile()) == temporaryDirectory() && fileExtension(inTemp.getFile()) == ".wav",
         "TemporaryFile::inTemporaryDirectory lands in the system temp folder with the suffix");
@@ -1817,6 +1835,49 @@ void testProcesses() {
     ChildProcess p;
     check(!p.start({joinPath(temporaryDirectory(), "no-such-program-here.exe")}), "a program that does not exist does not start");
   }
+#if defined(_WIN32)
+  {
+    // Past 259 characters CreateProcessW found no program by its command line,
+    // and in a deep folder no file by a short name.
+    const auto runs = [](const std::string& program) {
+      ChildProcess p;
+      const std::vector<std::string> args{program, "--child", "streams"};
+      return p.start(args) && p.waitForProcessToFinish(10000) && p.getExitCode() == 7 && p.getStandardOutput() == "to-out\n";
+    };
+    std::string deep = joinPath(temporaryDirectory(), "sonore-long-" + uuidToString(makeUuid()).substr(0, 8));
+    const std::string root = deep;
+    pathio::makeDirectory(deep.c_str());
+    while (deep.size() < 245) {
+      deep = joinPath(deep, std::string((std::min)((size_t) 40, 245 - deep.size()), 'd'));
+      pathio::makeDirectory(deep.c_str());
+    }
+    const std::string stem = joinPath(deep, "a-name-that-takes-it-past-what-fits"), tool = joinPath(deep, "tool.exe");
+    for (const std::string& to : {stem + ".exe", tool, stem + ".bat"})
+      CopyFileW(pathio::widenPath(g_self.c_str()).c_str(), pathio::widenPath(to.c_str()).c_str(), FALSE);
+    check((stem + ".exe").size() > 280 && runs(stem + ".exe") && runs(stem) && runs("\\\\?\\" + stem + ".exe"),
+          "a program with a path of more than 280 characters starts, and with \".exe\" implied");
+    check(!runs(stem + ".bat") && !runs(stem + "-missing.exe"), "...and a batch file there does not, nor one that is not there");
+    wchar_t before[1024] = {};
+    GetCurrentDirectoryW(1024, before);
+    if (SetCurrentDirectoryW(pathio::widen(deep.c_str()).c_str())) {
+      std::FILE* f = pathio::open("settings.dat", "wb");
+      if (f) std::fclose(f);
+      const bool made = pathio::makeDirectory("a-folder") && fileExists("a-folder") && !fileExists("nothing.dat");
+      const bool started = runs(".\\tool.exe");
+      const bool library = DynamicLibrary("winmm.dll").isOpen();
+      std::FILE* device = pathio::open("NUL", "wb");
+      if (device) std::fclose(device);
+      SetCurrentDirectoryW(before);
+      check(f && made && fileExists(joinPath(deep, "settings.dat")) && pathio::widenPath("").empty(),
+            "a short name in a folder of 245 characters is opened, made and found");
+      check(started && library && device, "...a program there starts, and a library and a device are still found by name");
+    } else {
+      check(false, "a folder of 245 characters can be the current one");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + pathio::widen(root.c_str())), ec);
+  }
+#endif
 #if !defined(_WIN32)
   {
     // A descriptor of the host's, opened without close-on-exec as a library

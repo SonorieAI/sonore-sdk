@@ -3730,7 +3730,7 @@ inline std::string vst3BinaryPath(const std::string& given) {
   // what many Linux plugins ship.
   bool isDirectory = false;
 #if defined(_WIN32)
-  const DWORD attrs = GetFileAttributesW(pathio::widen(path.c_str()).c_str());
+  const DWORD attrs = GetFileAttributesW(pathio::widenPath(path.c_str()).c_str());
   isDirectory = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 #else
   struct stat st {};
@@ -3756,9 +3756,9 @@ inline std::string vst3BinaryPath(const std::string& given) {
 #if defined(_M_ARM64) || defined(_M_ARM64EC)
   // An ARM64 process also loads an ARM64X binary, which the layout keeps in
   // a folder of its own: the one there is, when there is no plain one.
-  if (GetFileAttributesW(pathio::widen(own.c_str()).c_str()) == INVALID_FILE_ATTRIBUTES) {
+  if (GetFileAttributesW(pathio::widenPath(own.c_str()).c_str()) == INVALID_FILE_ATTRIBUTES) {
     const std::string arm64x = path + "\\Contents\\arm64x-win\\" + leaf + leafSuffix;
-    if (GetFileAttributesW(pathio::widen(arm64x.c_str()).c_str()) != INVALID_FILE_ATTRIBUTES) return arm64x;
+    if (GetFileAttributesW(pathio::widenPath(arm64x.c_str()).c_str()) != INVALID_FILE_ATTRIBUTES) return arm64x;
   }
 #endif
   return own;
@@ -11068,7 +11068,7 @@ public:
 #if defined(_WIN32)
     WIN32_FIND_DATAW fd{};
     const std::string pattern = directory + "\\*";
-    HANDLE h = FindFirstFileW(pathio::widen(pattern.c_str()).c_str(), &fd);
+    HANDLE h = FindFirstFileW(pathio::widenPath(pattern.c_str()).c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
       do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
@@ -11255,7 +11255,7 @@ inline std::vector<std::string> pluginFilesIn(const std::string& directory) {
   // which then went on to be opened as if they were UTF-8.
   WIN32_FIND_DATAW fd{};
   const std::string pattern = directory + "\\*";
-  HANDLE h = FindFirstFileW(pathio::widen(pattern.c_str()).c_str(), &fd);
+  HANDLE h = FindFirstFileW(pathio::widenPath(pattern.c_str()).c_str(), &fd);
   if (h != INVALID_HANDLE_VALUE) {
     do {
       const std::string name = pathio::narrow(fd.cFileName);

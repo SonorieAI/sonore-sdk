@@ -763,7 +763,8 @@ public:
    * what the file holds now; the rest is the file's, and values another copy
    * of the application saved meanwhile appear here too, as a change. A file
    * that has been deleted is written whole. One that does not parse is kept,
-   * renamed to "<file>.damaged".
+   * renamed to "<file>.damaged", beside the file a link leads to where the name
+   * is one.
    */
   bool save() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
@@ -804,7 +805,7 @@ public:
     std::string aside;
     if (damaged && !setAside(aside)) return false;
     if (!detail::writeFileAtomically(file_, bytes)) {
-      if (!aside.empty()) pathio::rename(aside.c_str(), file_.c_str());
+      if (!aside.empty()) pathio::rename(aside.c_str(), pathio::fileBehindLinks(file_).c_str());
       return false;
     }
     const bool news = merged != values_;
@@ -923,11 +924,14 @@ private:
     return out;
   }
 
-  /** The file as it is, out of the way under a name nothing else has. */
+  /** The file as it is, out of the way under a name nothing else has. Behind a
+   *  link it is the file that goes and not the link, which the save goes through. */
   bool setAside(std::string& aside) const {
+    const std::string file = pathio::fileBehindLinks(file_);
+    if (file.empty()) return false;
     for (int n = 1; n < 1000; ++n) {
-      aside = file_ + ".damaged" + (n == 1 ? std::string() : "-" + std::to_string(n));
-      if (!detail::props::fileIsThere(aside)) return pathio::rename(file_.c_str(), aside.c_str()) == 0;
+      aside = file + ".damaged" + (n == 1 ? std::string() : "-" + std::to_string(n));
+      if (!detail::props::fileIsThere(aside)) return pathio::rename(file.c_str(), aside.c_str()) == 0;
     }
     return false;
   }

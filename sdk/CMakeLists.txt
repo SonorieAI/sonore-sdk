@@ -382,6 +382,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(${_area}_test PRIVATE sonore_sdk Threads::Threads)
     add_test(NAME ${_area} COMMAND ${_area}_test)
   endforeach()
+  # A header must not warn in a user's build: what gcc said of these at -Wall
+  # -Wextra. The first is new in gcc 12, and says it only when it optimises.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
+    target_compile_options(gui_infra_test PRIVATE -Werror=dangling-pointer)
+    target_compile_options(app_infra_test PRIVATE -Werror=ignored-qualifiers)
+    target_compile_options(core_data_test PRIVATE -Werror=comment)
+  endif()
   if(WIN32)
     # A library that needs another in its folder, for DynamicLibrary: a folder of
     # their own, or the test's would be searched and the second always found.

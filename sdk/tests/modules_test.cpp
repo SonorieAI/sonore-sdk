@@ -1466,11 +1466,48 @@ void testVideoFromElsewhere() {
     const float l = placed ? two[4800] : 0.0f, r = placed ? two[4801] : 0.0f, m = placed ? one[2400] : 0.0f;
     std::snprintf(said, sizeof(said), "5.1 in Apple Lossless in %s: each of six in its place, and folded %.4f %.4f, %.4f",
                   mkv ? "Matroska" : "QuickTime", l, r, m);
-    // What Windows makes of the same in PCM.
+    // Each channel's share, as Windows itself folds a PCM soundtrack of six.
     check(placed && std::fabs(l - 0.4287f) < 0.002f && std::fabs(r - 0.4808f) < 0.002f && std::fabs(m - 0.4279f) < 0.002f,
           said);
     check(!film.reader.setAudioFormat(48000, 4) && !film.reader.lastError().empty(), "...and to four, which it is not, refused");
     check(film.sound(48000, 2, 0.05).size() == 2400 * 2, "...and heard again from the middle");
+  }
+
+  // Vorbis comes in a WAV's order, and Windows' decoder says of six channels
+  // that they are others: the left was in both sides, and the right hardly heard.
+  {
+    SmallFilm film("surround.webm", fromHex(mp4files::kVorbis51Webm));
+    if (!film.opened) return;
+    const double tones[6] = {500.0, 1000.0, 1500.0, 60.0, 2500.0, 3000.0};
+    // How much of channel `in`, by its tone, is in channel `out` of `channels`.
+    const auto level = [&tones](const std::vector<float>& heard, size_t channels, size_t out, size_t in) {
+      double s = 0.0, c = 0.0;
+      for (size_t i = 4800; i < 9600; ++i) {
+        const double at = 2.0 * 3.14159265358979323846 * tones[in] * (double) i / 48000.0;
+        s += heard[i * channels + out] * std::sin(at);
+        c += heard[i * channels + out] * std::cos(at);
+      }
+      return 2.0 * std::sqrt(s * s + c * c) / 4800.0 / 0.125;
+    };
+    const std::vector<float> two = film.sound(48000, 2), one = film.sound(48000, 1), six = film.sound(48000, 6);
+    if (two.empty()) {
+      std::printf("  SKIPPED Vorbis: %s\n", film.reader.lastError().c_str());
+      return;
+    }
+    const bool whole = two.size() >= 9600 * 2 && one.size() >= 9600 && six.size() >= 9600 * 6;
+    // Each channel's share, as Windows itself folds a PCM soundtrack of six.
+    const double left[6] = {0.314, 0.0, 0.222, 0.031, 0.268, 0.164}, right[6] = {0.0, 0.314, 0.222, 0.031, 0.164, 0.268};
+    bool folded = whole, mono = whole, placed = whole;
+    for (size_t in = 0; whole && in < 6; ++in) {
+      const double l = level(two, 2, 0, in), r = level(two, 2, 1, in);
+      std::printf("    %4.0f Hz: %.3f in the left, %.3f in the right\n", tones[in], l, r);
+      folded = folded && std::fabs(l - left[in]) < 0.02 && std::fabs(r - right[in]) < 0.02;
+      mono = mono && std::fabs(level(one, 1, 0, in) - (in == 3 ? 0.038 : 0.192)) < 0.02;
+      for (size_t out = 0; out < 6; ++out) placed = placed && std::fabs(level(six, 6, out, in) - (in == out ? 1.0 : 0.0)) < 0.05;
+    }
+    check(folded, "5.1 in Vorbis, folded to two: each channel on its own side");
+    check(mono && placed, "...and to one, and each of six in its place");
+    check(!film.reader.setAudioFormat(48000, 4) && !film.reader.lastError().empty(), "...and to four, which it is not, refused");
   }
 }
 #endif

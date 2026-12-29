@@ -20,6 +20,7 @@
 #include <time.h>
 #define S_ISDIR(m) (((m) & 0170000) == 0040000)
 #define S_ISREG(m) (((m) & 0170000) == 0100000)
+#define S_ISLNK(m) (((m) & 0170000) == 0120000)
 #include <fcntl.h>
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0

@@ -39,6 +39,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(_WIN32)
+struct _SECURITY_ATTRIBUTES; // windows.h's, for detail::CreateFileW below
+#endif
+
 namespace sonore {
 namespace pathio {
 
@@ -191,6 +195,7 @@ namespace detail {
 /** As windows.h has it, which is not included here. */
 extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableW(const wchar_t*, wchar_t*,
                                                                                  unsigned long);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentDirectoryW(unsigned long, wchar_t*);
 } // namespace detail
 #endif
 
@@ -230,13 +235,20 @@ inline std::string environment(const char* name) {
  *  sample library a few folders down a long user name is enough. The prefix
  *  turns off the API's normalising, so the path is made absolute and its
  *  separators backslashes first -- by _wfullpath, which takes long input
- *  when it is given the room, and keeps this header free of windows.h. */
+ *  when it is given the room, and keeps this header free of windows.h.
+ *
+ *  A relative path counts with the current folder before it, as Windows does:
+ *  in a folder of 245 characters not even "a.txt" opened. */
 inline std::wstring widenPath(const char* utf8) {
   std::wstring wide = widen(utf8);
-  if (wide.size() < 240 || wide.compare(0, 4, L"\\\\?\\") == 0) return wide;
+  if (wide.empty() || wide.compare(0, 4, L"\\\\?\\") == 0) return wide;
+  const auto slash = [&wide](size_t i) { return wide.size() > i && (wide[i] == L'\\' || wide[i] == L'/'); };
+  const bool absolute = (slash(0) && slash(1)) || (slash(2) && wide[1] == L':');
+  if (wide.size() + (absolute ? 0 : detail::GetCurrentDirectoryW(0, nullptr)) < 240) return wide;
   std::wstring full(32768, L'\0');
   if (!_wfullpath(&full[0], wide.c_str(), full.size())) return wide;
   full.resize(wcslen(full.c_str()));
+  if (wide.size() < 240 && full.size() < 240) return wide; // "../a.txt", or a device such as NUL
   if (full.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + full.substr(2); // a share
   if (full.size() >= 3 && full[1] == L':') return L"\\\\?\\" + full;
   return wide;
@@ -390,6 +402,13 @@ extern "C" __declspec(dllimport) int __stdcall MoveFileExW(const wchar_t*, const
                                                            unsigned long);
 extern "C" __declspec(dllimport) unsigned long __stdcall GetFileAttributesW(const wchar_t*);
 extern "C" __declspec(dllimport) unsigned long __stdcall GetLastError(void);
+extern "C" __declspec(dllimport) void* __stdcall CreateFileW(const wchar_t*, unsigned long, unsigned long,
+                                                             ::_SECURITY_ATTRIBUTES*, unsigned long,
+                                                             unsigned long, void*);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetFinalPathNameByHandleW(void*, wchar_t*,
+                                                                                   unsigned long,
+                                                                                   unsigned long);
+extern "C" __declspec(dllimport) int __stdcall CloseHandle(void*);
 #endif
 
 /**
@@ -427,6 +446,58 @@ inline bool writeParts(std::FILE* f, const void* head, size_t headSize, const vo
 }
 
 } // namespace detail
+
+/**
+ * The file that a save to `path` has to replace: what a symbolic link there
+ * leads to, through however many of them, and `path` itself where there is
+ * none. A rename over the link replaced that, and whoever keeps the settings in
+ * a synced or versioned folder had a plain file instead, and nothing new in the
+ * folder.
+ *
+ * A link to a file that is not there yet gives that file. Empty where the links
+ * go round in a circle or end at a folder or a device: nothing can be saved
+ * there, and the link is not to be replaced for it.
+ */
+inline std::string fileBehindLinks(const std::string& path) {
+#if defined(_WIN32)
+  const std::wstring wide = widenPath(path.c_str());
+  const unsigned long attributes = detail::GetFileAttributesW(wide.c_str());
+  if (attributes == 0xFFFFFFFFul || !(attributes & 0x400ul)) return path; // not a reparse point
+  // Windows follows the links as it opens the file, and tells the name of that.
+  // Opened for its attributes alone, which no other program is in the way of.
+  void* const none = (void*) (intptr_t) -1;
+  const auto opened = [&wide](unsigned long access, unsigned long how, unsigned long flags) {
+    return detail::CreateFileW(wide.c_str(), 0x80ul | access, 7ul /* shared for anything */, nullptr, how, flags, nullptr);
+  };
+  void* file = opened(0, 3 /* that exists */, 0);
+  if (file == none && detail::GetLastError() == 2 /* not found */) {
+    // Made to have its name, and gone again as it is closed.
+    file = opened(0x10000ul /* DELETE */, 1 /* that does not exist */, 0x04000000ul /* delete on close */);
+    if (file == none) file = opened(0, 3, 0); // another writer was quicker
+  }
+  if (file == none) return std::string();
+  std::wstring name(32768, L'\0');
+  unsigned long size = detail::GetFinalPathNameByHandleW(file, &name[0], (unsigned long) name.size(), 0);
+  if (size == 0) // on a volume without a letter: by its id
+    size = detail::GetFinalPathNameByHandleW(file, &name[0], (unsigned long) name.size(), 1);
+  detail::CloseHandle(file);
+  return size < name.size() ? narrow(name.substr(0, size).c_str()) : std::string();
+#else
+  std::string file = path;
+  for (int links = 0; links <= 40; ++links) { // as many as Linux follows
+    struct stat info {};
+    if (::lstat(file.c_str(), &info) != 0) return file;
+    if (!S_ISLNK(info.st_mode)) return links == 0 || S_ISREG(info.st_mode) ? file : std::string();
+    char target[4096];
+    const ssize_t size = ::readlink(file.c_str(), target, sizeof(target));
+    if (size <= 0 || size >= (ssize_t) sizeof(target)) return std::string();
+    // A relative one starts from the folder that the link is in.
+    const size_t folder = target[0] == '/' ? 0 : file.find_last_of('/') + 1; // npos + 1 is 0
+    file = file.substr(0, folder) + std::string(target, (size_t) size);
+  }
+  return std::string();
+#endif
+}
 
 /**
  * `head` and then `body` as the whole file at `path`: an export, over the last
