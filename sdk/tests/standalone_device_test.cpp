@@ -4,7 +4,6 @@
 // Run with LD_LIBRARY_PATH at the stand-ins in linux_audio_fakes.cpp, which is
 // what CTest does: a real card cannot be unplugged by a test.
 #define SONORE_BUILD_STANDALONE 1
-#define SONORE_STANDALONE_NO_MAIN 1
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 
@@ -56,7 +55,9 @@ static const sonore::PluginDescriptor kDesc = {
 };
 
 #include <sonore/clap_wrapper.h>
+#define main standaloneMain
 #include <sonore/standalone.h>
+#undef main
 
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
@@ -91,6 +92,15 @@ static void cards(const std::string& folder, const std::vector<std::string>& nam
   }
   write(folder + "/pcm", pcm);
   write(folder + "/cards", list);
+}
+
+/** The program run with these arguments: its exit code. */
+static int runs(std::vector<std::string> args) {
+  args.insert(args.begin(), "standalone");
+  std::vector<char*> argv;
+  for (std::string& a : args) argv.push_back(&a[0]);
+  argv.push_back(nullptr);
+  return standaloneMain((int) args.size(), argv.data());
 }
 
 static std::string marked(const std::vector<std::string>& list, int index) {
@@ -296,6 +306,24 @@ int main() {
   check(quietest > 0.2f, "and is the performance from end to end, not the plugin's wait before it");
   app.inputOpen = false;
   app.audioInput.stop();
+
+  // A MIDI file that was asked for and could not be written: said, and the
+  // program ended as if all had gone well.
+  {
+    const std::string good = std::string(home) + "/played.mid", bad = std::string(home) + "/no-such-folder/played.mid";
+    sonore::MidiFileData made;
+    check(runs({"--play", "0.05", "--midi-out-file", good}) == 0 && sonore::readMidiFile(good.c_str(), &made),
+          "--play writes the MIDI file and ends with 0");
+    check(runs({"--play", "0.05", "--midi-out-file", bad}) == 1, "and with 1 when it could not");
+    check(runs({"--capture", take, "--seconds", "0.05", "--input-device", "0", "--midi-out-file", good}) == 0 &&
+              runs({"--capture", take, "--seconds", "0.05", "--input-device", "0", "--midi-out-file", bad}) == 1,
+          "and so does --capture");
+    check(runs({"--render", take, "0.05", "--midi-out-file", good}) == 0 &&
+              runs({"--render", take, "0.05", "--midi-out-file", bad}) == 1,
+          "as --render does");
+    check(runs({"--verify", "--midi-out-file", good}) == 0 && runs({"--verify", "--midi-out-file", bad}) == 1,
+          "and --verify");
+  }
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -2948,15 +2948,17 @@ inline void waitForBlockBoundary(App& app) {
 
 /** [main-thread] End what the plugin's own notes went to: the file of
  *  --midi-out-file is written, and what a port was playing let go of. Says so
- *  when something was lost. For a program about to end, by whichever way: a
- *  Mac's quits without returning to main(), which owns the sink, and Windows
- *  shutting down does not wait for it. The device may still be running. */
-inline void finishMidiOut(App& app) {
+ *  when something was lost, and returns false when the file was not written.
+ *  For a program about to end, by whichever way: a Mac's quits without
+ *  returning to main(), which owns the sink, and Windows shutting down does
+ *  not wait for it. The device may still be running. */
+inline bool finishMidiOut(App& app) {
   midiout::Sink* const sink = app.midiSink.exchange(nullptr);
-  if (!sink) return;
+  if (!sink) return true;
   waitForBlockBoundary(app); // one that read it before then may still be sending
-  sink->close();
+  const bool written = sink->close();
   if (!sink->error().empty()) std::fprintf(stderr, "[sonore] MIDI output: %s\n", sink->error().c_str());
+  return written;
 }
 
 /** What --play says when its time is up, on the main thread: the output
@@ -4110,7 +4112,7 @@ int main(int argc, char** argv) {
     const uint64_t dropped = app.audioInput.droppedFrames();
     app.audioInput.stop();
     app.inputOpen = false;
-    finishMidiOut(app);
+    const bool midiWritten = finishMidiOut(app);
 
     const bool ok = frames > 0;
     std::printf(ok ? "[sonore] wrote %s (%.1fs)\n" : "[sonore] could not write %s\n",
@@ -4120,10 +4122,19 @@ int main(int argc, char** argv) {
     // out here rather than by listening for it.
     std::printf("[sonore] input: %llu frame(s) starved, %llu dropped\n",
                 (unsigned long long) starved, (unsigned long long) dropped);
-    return ok ? 0 : 1;
+    return ok && midiWritten ? 0 : 1;
   }
 
-  if (opt.verifyMode) return verify(app);
+  if (opt.verifyMode) {
+    const int result = verify(app);
+    // What it plays goes to a file of its own. The one that was asked for is
+    // still made, and has to say when it was not.
+    if (fileSink && !fileSink->close()) {
+      std::fprintf(stderr, "[sonore] MIDI output: %s\n", fileSink->error().c_str());
+      return 1;
+    }
+    return result;
+  }
 
   if (opt.renderPath) {
     const std::vector<float> audio = renderOffline(app, opt.seconds);
@@ -4158,8 +4169,9 @@ int main(int argc, char** argv) {
         " the built-in test tone with --test-signal.\n");
   }
   const int result = runInteractive(app, opt);
-  finishMidiOut(app); // while the sinks above are there
-  return result;
+  const bool midiWritten = finishMidiOut(app); // while the sinks above are there
+  // A script that asked for the file goes by the exit code.
+  return result == 0 && !midiWritten ? 1 : result;
 }
 #endif // !SONORE_STANDALONE_NO_MAIN
 
