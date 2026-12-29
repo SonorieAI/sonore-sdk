@@ -23,8 +23,11 @@
 //
 // The host window is the peer's own window inside the TopLevelWindow the
 // component is in (TopLevelWindow::getContentHandle). Anywhere else -- a
-// plugin editor -- setParentWindow() names it (NativeEditor::handle()), and
-// the caller ticks updateBounds() from its own clock.
+// plugin editor -- setParentWindow() (setParentView() on a Mac) names it
+// (NativeEditor::handle()), and the caller ticks updateBounds() from its own
+// clock. An editor's scale is the one its host gave it. When the editor
+// closes the native window is taken out of it, alive, and the handle
+// forgotten: name the next editor's when it opens.
 //
 // ── What is here, and what is not ──────────────────────────────────────────
 //
@@ -44,8 +47,9 @@
 //                            size, given focus and activation messages; or a
 //                            socket whose id another process embeds into.
 //                            RUN, with clients in other processes.
-//   UIViewComponent and AndroidViewComponent are not here: this SDK has no
-//   iOS or Android target to put them in.
+//   UIViewComponent and AndroidViewComponent are not here: nothing embeds a
+//   platform view in the iOS and Android peers (window_uikit.h,
+//   window_android.h).
 #pragma once
 
 #include <algorithm>
@@ -89,13 +93,13 @@ class Embedded {
 public:
   virtual ~Embedded() { unlist(); }
   virtual void updateBounds() = 0;
-  /** Once per tick of the window's. */
-  virtual void tick() { updateBounds(); }
   virtual Component& asComponent() = 0;
-  /** `host` -- a TopLevelWindow's peer window -- is about to be destroyed:
-   *  take the native window out of it if it is in it. Hidden and parked, not
-   *  released: the next updateBounds puts it into whatever window the
-   *  component is in by then, a remade frame's included. */
+  /** `host` -- a peer's window, a plugin editor's or a TopLevelWindow's --
+   *  is about to be destroyed: take the native window out of it if it is in
+   *  it. Hidden and parked, not released: the next updateBounds puts it into
+   *  whatever window the component is in by then, a remade frame's included.
+   *  And forget it as the explicit parent, or it would be put back into a
+   *  window that is gone. */
   virtual void detachFromHost(void* host) = 0;
 
   static std::vector<Embedded*>& all() {
@@ -108,7 +112,7 @@ public:
     const std::vector<Embedded*> copy = all();
     for (Embedded* e : copy) {
       if (std::find(all().begin(), all().end(), e) == all().end()) continue;
-      if (e->asComponent().root() == &root) e->tick();
+      if (e->asComponent().root() == &root) e->updateBounds();
     }
   }
 
@@ -124,7 +128,7 @@ public:
 protected:
   void list() {
     detail::tlw::addTickHook(&Embedded::syncTree);
-    detail::tlw::addDetachHook(&Embedded::detachFrom);
+    detail::addDetachHook(&Embedded::detachFrom);
     all().push_back(this);
   }
   void unlist() { all().erase(std::remove(all().begin(), all().end(), this), all().end()); }
@@ -153,12 +157,18 @@ inline Placement placementOf(Component& c, float scale) {
 }
 
 /** The window a component's native child goes into, and its scale: the
- *  explicit one if given, else the TopLevelWindow's peer. */
+ *  explicit one if given, else the TopLevelWindow's peer. An explicit one is
+ *  as a rule an editor's, whose host may have given it a scale that is not
+ *  the monitor's. */
 inline void* hostWindowFor(Component& c, void* explicitParent, float* scale) {
   *scale = 1.0f;
   if (explicitParent) {
+#if !defined(__APPLE__) // NSView frames are in points
+    const float drawnAt = detail::peerScale(explicitParent);
+    if (drawnAt > 0.0f) *scale = drawnAt;
 #if defined(_WIN32)
-    *scale = detail::tlw::frameDpiScale((HWND) explicitParent);
+    else *scale = detail::tlw::frameDpiScale((HWND) explicitParent);
+#endif
 #endif
     return explicitParent;
   }
@@ -216,7 +226,8 @@ public:
   void* getHWND() const { return hwnd_; }
 
   /** Where the HWND goes when this is not in a TopLevelWindow: a plugin
-   *  editor's window. Null returns to finding it. */
+   *  editor's window. Null returns to finding it, as does that editor
+   *  closing: the HWND is then hidden and handed back, still held. */
   void setParentWindow(void* parent) {
     explicitParent_ = parent;
     updateBounds();
@@ -270,6 +281,7 @@ private:
   /** Handed back as release() hands it back, but still held: the frame is
    *  being remade, or the window closed with this component still alive. */
   void detachFromHost(void* host) override {
+    if (explicitParent_ == host) explicitParent_ = nullptr;
     if (!hwnd_ || !lastParent_ || (void*) lastParent_ != host) return;
     unparent();
   }
@@ -549,7 +561,8 @@ public:
   void* getSiteWindow() const { return site_; }
 
   /** Where the control goes when this is not in a TopLevelWindow: a plugin
-   *  editor's window (an HWND). Null returns to finding it. Set it before
+   *  editor's window (an HWND). Null returns to finding it, as does that
+   *  editor closing, which leaves the control alive. Set it before
    *  createControl(), which fails with no window. Unlike HWNDComponent's,
    *  it moves nothing itself: updateBounds() does. */
   void setParentWindow(void* parent) { explicitParent_ = parent; }
@@ -596,6 +609,7 @@ private:
   /** The site, control and all, parked as a message-only window -- alive and
    *  in-place active, shown nowhere -- until updateBounds finds it a window. */
   void detachFromHost(void* host) override {
+    if (explicitParent_ == host) explicitParent_ = nullptr;
     if (!site_ || !host_ || (void*) host_ != host) return;
     ShowWindow(site_, SW_HIDE);
     SetParent(site_, HWND_MESSAGE);
@@ -647,7 +661,8 @@ public:
   void* getView() const { return (void*) view_; }
 
   /** Where the view goes when this is not in a TopLevelWindow: a plugin
-   *  editor's view. Null returns to finding it. One that counts from the
+   *  editor's view. Null returns to finding it, as does that editor
+   *  closing, which takes the view out of it. One that counts from the
    *  bottom moves its subviews when its height changes: call updateBounds()
    *  then. */
   void setParentView(void* parent) {
@@ -701,6 +716,7 @@ private:
    *  new peer view allocated at the same address would read as "already
    *  there" and never be given the view. */
   void detachFromHost(void* host) override {
+    if (explicitParent_ == host) explicitParent_ = nullptr;
     if (!view_ || !parent_ || (void*) parent_ != host) return;
     cocoa::msg<void>(view_, sel_registerName("removeFromSuperview"));
     parent_ = nullptr;
@@ -761,8 +777,18 @@ public:
   /** The socket's window id, for another process to embed into. Makes the
    *  socket if this component is in a window. */
   unsigned long getHostWindowID() {
-    updateBounds();
+    place();
     return (unsigned long) socket_;
+  }
+
+  /** Where the socket goes when this is not in a TopLevelWindow: a plugin
+   *  editor's window, its X window id in a pointer as NativeEditor::handle()
+   *  gives it. Null returns to finding it, as does that editor closing: the
+   *  client is then given back to the root window, still held, and goes into
+   *  the next window named here. */
+  void setParentWindow(void* parent) {
+    explicitParent_ = parent;
+    place();
   }
 
   /** Let the client go: unmapped and given back to the root window. One that
@@ -781,34 +807,18 @@ public:
     client_ = 0;
   }
 
+  /** Bring the socket into line now, and deal with what the client has sent.
+   *  Call it on the clock of an editor named with setParentWindow(). */
   void updateBounds() override {
-    float scale = 1.0f;
-    void* host = detail::embed::hostWindowFor(*this, nullptr, &scale);
-    detail::embed::Placement p = detail::embed::placementOf(*this, scale);
-    if (!host) p.visible = false;
-    scale_ = scale;
-    if (host && (::Window) (uintptr_t) host != hostWindow_) {
-      leaveHost();
-      openSocket((::Window) (uintptr_t) host);
-      last_ = detail::embed::Placement();
-      last_.visible = !p.visible;
-      if (!takeClientSize()) return; // gone, in resized()
-      p = detail::embed::placementOf(*this, scale);
-    }
-    if (!display_ || p == last_) return;
-    last_ = p;
-    const x11::ErrorTrap trap(display_);
-    const x11::XlibApi& x = x11::xlib();
-    detail::tlw::x11Frame().XMoveResizeWindow(display_, socket_, p.x, p.y,
-                                              (unsigned) (std::max)(1, p.w),
-                                              (unsigned) (std::max)(1, p.h));
-    if (p.visible) x.XMapWindow(display_, socket_);
-    else x.XUnmapWindow(display_, socket_);
-    if (client_) resizeClient();
+    detail::DeletionWatch alive(this); // the client's size calls resized()
+    place();
+    // What another request's answer brought in with it is in Xlib's queue, and
+    // the descriptor does not say so.
+    if (!alive.deleted) pump();
   }
 
-  void resized() override { updateBounds(); }
-  void paint(Graphics&) override { updateBounds(); }
+  void resized() override { place(); }
+  void paint(Graphics&) override { place(); }
 
   void focusGained() override { sendXEmbed(kFocusIn, kFocusCurrent, 0, 0); }
   void focusLost() override { sendXEmbed(kFocusOut, 0, 0, 0); }
@@ -838,11 +848,38 @@ private:
 
   Component& asComponent() override { return *this; }
 
+  void place() {
+    float scale = 1.0f;
+    void* host = detail::embed::hostWindowFor(*this, explicitParent_, &scale);
+    detail::embed::Placement p = detail::embed::placementOf(*this, scale);
+    if (!host) p.visible = false;
+    scale_ = scale;
+    if (host && (::Window) (uintptr_t) host != hostWindow_) {
+      leaveHost();
+      openSocket((::Window) (uintptr_t) host);
+      last_ = detail::embed::Placement();
+      last_.visible = !p.visible;
+      if (!takeClientSize()) return; // gone, in resized()
+      p = detail::embed::placementOf(*this, scale);
+    }
+    if (!display_ || p == last_) return;
+    last_ = p;
+    const x11::ErrorTrap trap(display_);
+    const x11::XlibApi& x = x11::xlib();
+    detail::tlw::x11Frame().XMoveResizeWindow(display_, socket_, p.x, p.y,
+                                              (unsigned) (std::max)(1, p.w),
+                                              (unsigned) (std::max)(1, p.h));
+    if (p.visible) x.XMapWindow(display_, socket_);
+    else x.XUnmapWindow(display_, socket_);
+    if (client_) resizeClient();
+  }
+
   /** The socket is a child of the peer's window, and X destroys a window's
    *  inferiors with it -- the client's window included. So the client is
    *  handed back to the root first, and embedded again when the next socket
    *  opens. */
   void detachFromHost(void* host) override {
+    if (explicitParent_ == host) explicitParent_ = nullptr;
     if (!display_ || (::Window) (uintptr_t) host != hostWindow_) return;
     leaveHost();
     last_ = detail::embed::Placement();
@@ -855,13 +892,6 @@ private:
       pendingClient_ = (unsigned long) client;
     }
     closeSocket();
-  }
-
-  /** What another request's answer brought in with it is in Xlib's queue, and
-   *  the descriptor does not say so. */
-  void tick() override {
-    updateBounds();
-    pump();
   }
 
   void resizeClient() {
@@ -1060,6 +1090,7 @@ private:
   ::Display* display_ = nullptr;
   ::Window root_ = 0, socket_ = 0, client_ = 0, hostWindow_ = 0;
   ::Atom xembed_ = 0, xembedInfo_ = 0;
+  void* explicitParent_ = nullptr;
   unsigned long pendingClient_ = 0;
   ::Window removed_ = 0;        // let go of last, by the request with this
   unsigned long removedAt_ = 0; // serial: older news of it is old news

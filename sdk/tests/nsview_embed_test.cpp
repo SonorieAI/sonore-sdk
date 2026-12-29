@@ -107,9 +107,15 @@ static void testShortcut() {
   check(press() && g_offered == 1 && page.keys == 1, "and in an editor that has no use for it");
   page.uses = true;
   check(press() && g_offered == 0 && page.keys == 1, "one the editor uses is the editor's");
+  // The editor closes with the view still in it, and its own view may outlive
+  // the closing.
+  id editorView = (id) editor.handle();
+  cocoa::msg<id>(editorView, sel("retain"));
+  editor.close();
+  check(superview(view) == nullptr, "an editor that closes lets the view in it out");
+  cocoa::msg<void>(editorView, sel("release"));
   inside.setView(nullptr);
   cocoa::msg<void>(view, sel("release"));
-  editor.close();
   page.removeChild(&inside);
   cocoa::msg<void>(window, sel("release"));
 }

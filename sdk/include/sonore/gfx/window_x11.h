@@ -1057,6 +1057,7 @@ public:
     // cannot disagree.
     backing_.setScale(openScale_);
     backing_.setDeviceSize(width, height);
+    detail::peerOpened(handle(), backing_);
 
     // Tell the desktop this window takes drops. Version 5 is what every
     // current implementation speaks; without this property no source will
@@ -1122,6 +1123,8 @@ public:
     // call into a peer that is gone the next time a server starts.
     if (display_) {
       giveKeyboardBack();
+      // Another program's window embedded in this one would go with it.
+      if (window_) detail::peerClosing(handle());
       // The host may have destroyed its window first, and ours went with it.
       // Most of what follows is then about things that are gone.
       {

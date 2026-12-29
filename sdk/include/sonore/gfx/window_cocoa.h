@@ -342,6 +342,7 @@ public:
       id centre = cocoa::msg<id>(cocoa::cls("NSNotificationCenter"),
                                  sel_registerName("defaultCenter"));
       if (centre) cocoa::msg<void>(centre, sel_registerName("removeObserver:"), view_);
+      detail::peerClosing(view_); // somebody else's view in it comes out first
     }
     if (window_) {
       cocoa::msg<void>(window_, sel_registerName("orderOut:"), (id) nullptr);
@@ -934,6 +935,7 @@ private:
 
     content_ = &content;
     openPeers().push_back(this);
+    detail::peerOpened(view_, backing_);
     session_ = std::make_shared<WindowSession>(content);
     router_ = &session_->router;
     textDrop_.reset(new TextDragDispatcher(content));
