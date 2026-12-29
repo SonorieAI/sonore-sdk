@@ -256,6 +256,11 @@ itself must look at `noteId` first, as `voices.forEachVoiceOf()` does: a CLAP or
 VST3 host may go on sending expression for a note in its release, and by key and
 channel alone that also moves a newer note on the same key.
 
+Without `supportsMpe` a DSP is given one per-note expression: pressure, as the
+poly aftertouch of the note's key in `ctx.midi`. A host's others (tuning,
+brightness, volume, pan) have no MIDI message for a single note and are left
+out; a VST3 host is not offered any.
+
 Call `voices.setMpe(true)`: the wrapper has already folded the pitch wheel and
 channel pressure into each note's expression, and the voice manager then
 leaves the raw messages alone rather than bend every note twice. A keyboard

@@ -1706,6 +1706,19 @@ inline int eventTime(const clap_event_header_t* hdr, uint32_t frames) {
   return (int) (hdr->time < frames ? hdr->time : frames - 1);
 }
 
+/** Has the note the host named `id` been let go, while another holds its key
+ *  down? What is still sent for it is then nothing MIDI can say: by the key
+ *  alone it is the other note's. */
+inline bool keyIsAnothers(const Instance& inst, int32_t id) {
+  const Instance::NoteIdSlot* own = nullptr;
+  for (const Instance::NoteIdSlot& s : inst.noteIds)
+    if (id >= 0 && s.id == id) own = &s;
+  if (!own || !own->released) return false;
+  for (const Instance::NoteIdSlot& s : inst.noteIds)
+    if (s.id >= 0 && !s.released && s.key == own->key && s.channel == own->channel) return true;
+  return false;
+}
+
 /** Apply one event to our state. Shared by process() and flush() so a parameter
  *  can never mean two different things depending on which path delivered it.
  *  `frames` is the block the event belongs to: 0 from flush. */
@@ -1881,7 +1894,8 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       // a key's pressure as this expression, and it was dropped for every DSP
       // that had not declared MPE, so one reading aftertouch from its MIDI
       // heard none in this format alone; the VST3 build hands its poly
-      // pressure over in both forms. Both forms here too.
+      // pressure over in both forms. Both forms here too -- but for a note in
+      // its release whose key is another's by now, which would be given it.
       if (!kDesc.supportsMpe && e->expression_id != CLAP_NOTE_EXPRESSION_PRESSURE) break;
       NoteExpressionBuffer::Entry entry;
       entry.noteId = e->note_id;
@@ -1901,7 +1915,7 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
         if (entry.channel < 0) entry.channel = slot->channel;
       }
       if (e->expression_id == CLAP_NOTE_EXPRESSION_PRESSURE && entry.key >= 0 && entry.key < 128 &&
-          entry.channel >= 0 && entry.channel < 16) {
+          entry.channel >= 0 && entry.channel < 16 && !keyIsAnothers(*inst, e->note_id)) {
         const double v = e->value > 0.0 ? (e->value < 1.0 ? e->value : 1.0) : 0.0; // NaN is 0
         inst->midi.addEvent(MidiMessage::polyPressure(entry.channel, entry.key, (int) (v * 127.0 + 0.5)),
                             time);

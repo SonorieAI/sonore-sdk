@@ -635,6 +635,34 @@ int main() {
                   "the expression (%zu)",
                   value, at, value2, at2, g_expressions.size());
     check(at == 5 && value == 64 && at2 == 9 && value2 == 127 && g_expressions.size() == 2, line);
+
+    // Let go, and the key struck again: what the host still sends for the
+    // old note is not the new one's, and MIDI's aftertouch has only the key.
+    g_events = {note(CLAP_EVENT_NOTE_OFF, 0, 9, 2, 67)};
+    runBlock(plugin);
+    const auto pressures = [&] {
+      g_received.clear();
+      g_expressions.clear();
+      g_offset = 0;
+      plugin->process(plugin, &p);
+      int n = 0;
+      for (const Received& r : g_received) n += r.status == 0xA2 && r.data1 == 67;
+      return n;
+    };
+    expressions.resize(1); // the one by note_id 9
+    const int inRelease = pressures();
+    g_events = {note(CLAP_EVENT_NOTE_ON, 0, 10, 2, 67)};
+    runBlock(plugin);
+    const int struckAgain = pressures();
+    const bool named = g_expressions.size() == 1;
+    expressions[0].note_id = 10;
+    const int its = pressures();
+    std::snprintf(line, sizeof(line),
+                  "a released note's pressure is no aftertouch for the note that has its key now (%d before it, %d, and its own %d)",
+                  inRelease, struckAgain, its);
+    check(inRelease == 1 && struckAgain == 0 && named && its == 1, line);
+    g_events = {note(CLAP_EVENT_NOTE_OFF, 0, 10, 2, 67)};
+    runBlock(plugin);
     g_events = {note(CLAP_EVENT_NOTE_OFF, 0, 9, 2, 67)};
     runBlock(plugin);
   }
