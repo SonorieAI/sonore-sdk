@@ -550,6 +550,21 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(sonore_include_order_${order} PRIVATE sonore_sdk)
     target_compile_definitions(sonore_include_order_${order} PRIVATE SONORE_INCLUDE_ORDER=${order})
   endforeach()
+  # And every public header, a plugin's in three formats and the application's
+  # among them, after the five words Qt's headers define as macros. Not those of
+  # one system or one build alone, which formats.h includes where they belong.
+  file(GLOB _headers RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include" CONFIGURE_DEPENDS
+       include/sonore/*.h include/sonore/gfx/*.h)
+  list(FILTER _headers EXCLUDE REGEX "_wrapper[.]h|/(au_view|wasm_abi|window_win32|standalone(_android|_ios)?)[.]h")
+  list(TRANSFORM _headers REPLACE "(.+)" "#include <\\1>")
+  string(JOIN "\n" _headers ${_headers})
+  file(CONFIGURE OUTPUT qt_keywords/every_header.h CONTENT "${_headers}\n" @ONLY)
+  add_library(sonore_qt_keywords OBJECT tests/qt_keywords.cpp)
+  target_link_libraries(sonore_qt_keywords PRIVATE sonore_sdk)
+  target_compile_definitions(sonore_qt_keywords PRIVATE
+    SONORE_BUILD_VST3=1 SONORE_BUILD_LV2=1 SONORE_BUILD_STANDALONE=1)
+  target_include_directories(sonore_qt_keywords PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/qt_keywords"
+    "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
   # And a plugin that includes none of the toolkit.
   add_library(sonore_audio_only_plugin OBJECT tests/audio_only_plugin.cpp)
   target_link_libraries(sonore_audio_only_plugin PRIVATE sonore_sdk)

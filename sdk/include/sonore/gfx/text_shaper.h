@@ -4854,7 +4854,7 @@ private:
     // Round one: decompose.
     std::vector<Item> out;
     out.reserve(items_.size());
-    auto emit = [&](const Item& from, uint32_t cp) {
+    auto append = [&](const Item& from, uint32_t cp) {
       Item it = from;
       it.codepoint = cp;
       it.ignorable = isIgnorable(cp);
@@ -4873,7 +4873,7 @@ private:
           selector = selector || isVariationSelector(items_[end].codepoint);
         if (selector) {
           for (size_t k = i; k < end; ++k) {
-            emit(items_[k], items_[k].codepoint);
+            append(items_[k], items_[k].codepoint);
             if (k + 1 >= end || !isVariationSelector(items_[k + 1].codepoint)) continue;
             if (const uint16_t g = face_.variationGlyph(items_[k].codepoint, items_[k + 1].codepoint)) {
               out.back().variant = g;
@@ -4881,7 +4881,7 @@ private:
             }
             while (k + 1 < end && isVariationSelector(items_[k + 1].codepoint)) {
               ++k;
-              emit(items_[k], items_[k].codepoint);
+              append(items_[k], items_[k].codepoint);
             }
           }
           i = end - 1;
@@ -4896,15 +4896,15 @@ private:
       const bool shortest = mode == Normalise::None || (mode == Normalise::Composed && !inCluster);
       const uint32_t u = items_[i].codepoint;
       if (shortest && hasGlyph(u)) {
-        emit(items_[i], u);
+        append(items_[i], u);
         continue;
       }
       std::vector<uint32_t> parts;
       if (decomposeInto(u, shortest, parts)) {
-        for (uint32_t cp : parts) emit(items_[i], cp);
+        for (uint32_t cp : parts) append(items_[i], cp);
         continue;
       }
-      emit(items_[i], u);
+      append(items_[i], u);
     }
     items_.swap(out);
     for (Item& it : items_) it.cc = modifiedClass(it.codepoint);

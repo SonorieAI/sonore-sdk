@@ -247,13 +247,13 @@ public:
     const double first = (double) startFrame;
     const double end = (double) (startFrame + (int64_t) numSamples);
     auto frameOf = [sampleRate](const SequenceEvent& e) { return e.time * sampleRate; };
-    auto emit = [&](const SequenceEvent& e) {
+    auto deliver = [&](const SequenceEvent& e) {
       out.addEvent(e.message, (int) ((int64_t) std::floor(frameOf(e)) - startFrame));
     };
     if (!sorted_) {
       for (const SequenceEvent& e : events_) {
         const double at = frameOf(e);
-        if (at >= first && at < end) emit(e);
+        if (at >= first && at < end) deliver(e);
       }
       return;
     }
@@ -266,7 +266,7 @@ public:
       else
         hi = mid;
     }
-    for (size_t i = lo; i < events_.size() && frameOf(events_[i]) < end; ++i) emit(events_[i]);
+    for (size_t i = lo; i < events_.size() && frameOf(events_[i]) < end; ++i) deliver(events_[i]);
   }
 
   /** Move every note by `semitones`, leaving everything else alone.
