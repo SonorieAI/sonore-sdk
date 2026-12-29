@@ -3772,15 +3772,20 @@ public:
   explicit DisplayLoss(App& app) {
     mainThread() = std::this_thread::get_id();
     owner().store(&app, std::memory_order_release);
+    gtk::onceStarted() = &watch;
   }
-  ~DisplayLoss() { owner().store(nullptr, std::memory_order_release); }
+  ~DisplayLoss() {
+    gtk::onceStarted() = nullptr;
+    owner().store(nullptr, std::memory_order_release);
+  }
   DisplayLoss(const DisplayLoss&) = delete;
   DisplayLoss& operator=(const DisplayLoss&) = delete;
 
-  /** Once Xlib is loaded, and again once GTK has started, which puts a handler
-   *  of its own there that ends the process on the spot. Without Xlib there is
-   *  no X server to lose. */
-  void watch() {
+  /** Once Xlib is loaded. Again by itself when GTK starts, for the page or for
+   *  a file dialog over the plugin's own editor: GTK puts a handler of its own
+   *  there that ends the process on the spot. Without Xlib there is no X server
+   *  to lose. */
+  static void watch() {
     void* const xlib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
     using Handler = int (*)(void*); // the Display, which this has no use for
     using Set = Handler (*)(Handler);
@@ -3807,6 +3812,8 @@ private:
       while (by != self) ::pause();
       ::_exit(1);
     }
+    // The terminal, or what the output was piped to, may have gone with it.
+    ::signal(SIGPIPE, SIG_IGN);
     std::fprintf(stderr, "[sonore] the display has gone\n");
     // Whoever was calling Xlib may hold a lock that the saving waits for.
     ::signal(SIGALRM, SIG_DFL);
@@ -3884,7 +3891,6 @@ inline int runInteractive(App& app, const Options& opt) {
     std::fprintf(stderr, "[sonore] no display\n");
     return 1;
   }
-  displayLoss.watch();
 
   gtk::GtkWidgetPtr window = a.gtk_window_new(0 /* GTK_WINDOW_TOPLEVEL */);
   a.gtk_window_set_title(window, kDesc.name);

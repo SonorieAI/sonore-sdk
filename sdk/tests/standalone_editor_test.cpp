@@ -40,6 +40,43 @@ int program(const char* path) {
   return result;
 }
 
+/** The same program after a file dialog: GTK has been started, whose own answer
+ *  to a lost X server is to end the process. The server hangs up, and whatever
+ *  read what the program prints has gone already. */
+int programAfterADialog(const char* path) {
+  using namespace sonore::standalone;
+  const auto& x = sonore::gfx::x11::xlib();
+  static App app;
+  sonore::midiout::FileSink recording(path);
+  recording.startLive();
+  app.midiSink = &recording;
+  ::Display* const own = x.ok ? x.XOpenDisplay(nullptr) : nullptr;
+  ::Display* const other = own ? x.XOpenDisplay(nullptr) : nullptr;
+  const auto hangUp = (int (*)(::Display*, ::XID)) dlsym(RTLD_DEFAULT, "XKillClient");
+  if (!other || !hangUp) return 2;
+  DisplayLoss loss(app);
+  loss.watch();
+  if (void* const gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_GLOBAL)) sonore::gtk::start(gtk, false);
+  const ::Atom something = x.XInternAtom(own, "SONORE_TEST", 0);
+  const ::Window window = x.XCreateWindow(own, RootWindow(own, x.XDefaultScreen(own)), 0, 0, 8, 8, 0, 0, InputOnly,
+                                          nullptr, 0, nullptr);
+  x.XSync(own, 0);
+  int nobody[2];
+  if (pipe(nobody) != 0) return 2;
+  dup2(nobody[1], 2);
+  close(nobody[0]);
+  close(nobody[1]);
+  ::signal(SIGPIPE, SIG_DFL); // GTK may have it ignored
+  hangUp(other, window);
+  x.XSync(other, 0);
+  for (int i = 0; i < 100; ++i) { // does not come back
+    x.XDeleteProperty(own, window, something);
+    x.XSync(own, 0);
+    usleep(10000);
+  }
+  return 2;
+}
+
 /** The window of process `pid` that is on the screen, or none. */
 ::Window windowOf(::Display* d, ::Window at, long pid) {
   const auto& x = sonore::gfx::x11::xlib();
@@ -107,6 +144,21 @@ bool keepsWhatItHas(::Display* d, int signal, int code) {
               wrote ? "written" : "lost", kept ? "kept" : "lost");
   return window && WIFEXITED(status) && WEXITSTATUS(status) == code && wrote && kept;
 }
+
+/** programAfterADialog(), run: is the recording there? */
+bool keepsItAfterADialog() {
+  const std::string recording = sonoretest::tempPath("dialog.mid");
+  std::fflush(stdout);
+  const pid_t child = fork();
+  if (child == 0) {
+    execl("/proc/self/exe", "standalone", "--dialog", recording.c_str(), (char*) nullptr);
+    _exit(127);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  sonore::MidiFileData made;
+  return WIFEXITED(status) && WEXITSTATUS(status) == 1 && sonore::readMidiFile(recording.c_str(), &made);
+}
 #endif
 } // namespace
 
@@ -114,6 +166,7 @@ int main(int argc, char** argv) {
   using namespace sonore::standalone;
 #if defined(SONORE_X11_HEADERS)
   if (argc == 3 && std::string(argv[1]) == "--window") return program(argv[2]); // keepsWhatItHas()
+  if (argc == 3 && std::string(argv[1]) == "--dialog") return programAfterADialog(argv[2]);
 #endif
   (void) argc;
   (void) argv;
@@ -133,8 +186,8 @@ int main(int argc, char** argv) {
     std::printf("SKIP: no X display\n");
     return 0;
   }
-  // Whoever runs this keeps the sound and the devices they have.
-  setenv("HOME", sonoretest::tempPath("home"), 1);
+  // Whoever runs this keeps the sound and the devices they have. Not HOME: the
+  // key to their display may be in it.
   setenv("XDG_CONFIG_HOME", sonoretest::tempPath("config"), 1);
 #endif
 
@@ -314,6 +367,7 @@ int main(int argc, char** argv) {
   check(keepsWhatItHas(display, SIGINT, 0), "Ctrl+C ends it as closing the window does");
   check(keepsWhatItHas(display, SIGTERM, 0), "and so does the end of the login");
   check(keepsWhatItHas(display, 0, 1), "what it has is kept when the X server goes, too");
+  check(keepsItAfterADialog(), "and after GTK was started for a dialog, with nobody left to read what it says");
   x.XCloseDisplay(display);
 #endif
 #if defined(__APPLE__)

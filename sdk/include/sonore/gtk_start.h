@@ -33,6 +33,15 @@ inline bool anotherGtkIsLoaded() {
          dlsym(RTLD_DEFAULT, "gtk_widget_snapshot_child") != nullptr;
 }
 
+/** [main-thread] What start() does once GTK is up, or null. GDK has by then put
+ *  an X I/O error handler of its own in place of the program's, which ends the
+ *  process on the spot when the X server goes: a program with something to save
+ *  first puts its own back here. */
+inline void (*&onceStarted())() {
+  static void (*call)() = nullptr;
+  return call;
+}
+
 /**
  * [main-thread] Start GTK, or find it started. `gtk` is the open library.
  *
@@ -63,6 +72,7 @@ inline bool start(void* gtk, bool embedding) {
       allow(embedding ? "x11" : "x11,*");
   }
   if (!init(nullptr, nullptr)) return false;
+  if (onceStarted()) onceStarted()();
 
   void* const opened = display();
   const auto isA = (int (*)(void*, unsigned long)) sym("g_type_check_instance_is_a");
