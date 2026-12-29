@@ -53,6 +53,12 @@
 // clock error (tens of ppm, a few milliseconds a minute) until the next seek
 // or play re-aligns them.
 //
+// An MP4 or a MOV says in its edit lists where in each track the film begins:
+// a frame or two in where the encoder reorders pictures, and 21 ms in for the
+// sound of most encoders. AVFoundation goes by them. Media Foundation passes
+// over the simple ones, which are most of them, so on Windows those are read
+// here and time 0 is the film's own.
+//
 // ── Platforms ───────────────────────────────────────────────────────────────
 //
 // Windows: Media Foundation. IMFSourceReader with video processing converts
@@ -93,6 +99,7 @@
 #include "../audio_ring.h"
 #include "../audio_wasapi.h"
 #include "../path_io.h"
+#include "../system_audio_format.h"
 #elif defined(__APPLE__) || defined(SONORE_APPLE_SYNTAX_CHECK)
 #include <dlfcn.h>
 #include <objc/message.h>
@@ -718,6 +725,7 @@ public:
     skipBefore_ = audioSkipBefore_ = -1.0;
     audioPending_.clear();
     audioOffset_ = 0;
+    audioSilence_ = 0;
     // The last file's soundtrack format and position went on into the next:
     // audioSampleRate() answered for a soundtrack not set up, and the next
     // file's sound started where the last one's had been sought to.
@@ -736,7 +744,8 @@ public:
   /** Seconds; 0 when the container does not say. */
   double duration() const { return duration_; }
   /** The nominal rate; 0 when the container does not say (variable-rate
-   *  recordings often do not). */
+   *  recordings often do not). On Windows a Matroska or WebM file's is held
+   *  against its first frames, and is theirs where the file has none. */
   double frameRate() const { return frameRate_; }
   /** Whether the file has a soundtrack, which readAudio can deliver. */
   bool hasAudio() const { return hasAudio_; }
@@ -771,7 +780,9 @@ public:
   /**
    * Ask for the soundtrack as 32-bit float, interleaved, at this rate and
    * channel count -- converted by the platform. 48 kHz stereo until called.
-   * False when the file has no soundtrack or the conversion is refused;
+   * False when the file has no soundtrack or the conversion is refused (on
+   * Windows, of three to eight channels of Apple Lossless to more than two but
+   * fewer than it has);
    * audioSampleRate()/audioChannels() say what is actually delivered.
    */
   bool setAudioFormat(int sampleRate, int channels) {
@@ -798,6 +809,13 @@ public:
     const size_t ch = (size_t) audioChannels_;
     size_t written = 0;
     while (written < maxFrames) {
+      if (audioSilence_ > 0) { // before the first sound of a track that comes in late
+        const size_t take = (size_t) (std::min)(audioSilence_, (uint64_t) (maxFrames - written));
+        std::fill_n(interleaved + written * ch, take * ch, 0.0f);
+        audioSilence_ -= take;
+        written += take;
+        continue;
+      }
       if (audioOffset_ < audioPending_.size()) {
         const size_t frames = (audioPending_.size() - audioOffset_) / ch;
         const size_t take = (std::min)(frames, maxFrames - written);
@@ -863,6 +881,7 @@ private:
   int audioRate_ = 0, audioChannels_ = 0;
   std::vector<float> audioPending_;
   size_t audioOffset_ = 0;
+  uint64_t audioSilence_ = 0; // frames of it, before anything of the track's
   double audioSkipBefore_ = -1.0;
   double audioPosition_ = 0.0;
 
@@ -872,6 +891,13 @@ private:
   bool comOwned_ = false, mfStarted_ = false;
   int bufferWidth_ = 0, bufferHeight_ = 0, cropX_ = 0, cropY_ = 0;
   LONG stride_ = 0;
+  bool matroska_ = false;
+  // Where the film begins in each track. Every time the reader gives is
+  // counted from the beginning of the track.
+  sysaudiodetail::TrackStart pictureStart_, soundStart_;
+  double soundBefore_ = 0.0; // seconds of the soundtrack to come before its beginning, where it is `counted`
+  UINT32 alacChannels_ = 0; // of a soundtrack to be put in order here, or 0
+  std::vector<float> alacPacket_;
 
   static DWORD firstVideo() { return (DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM; }
   static DWORD firstAudio() { return (DWORD) MF_SOURCE_READER_FIRST_AUDIO_STREAM; }
@@ -888,7 +914,14 @@ private:
     mfStarted_ = true;
 
     if (!createReader(video_, true)) return false;
+    matroska_ = isMatroska();
     if (!requestRgb32()) return false;
+    if (matroska_) frameRate_ = matroskaFrameRate();
+    std::vector<uint8_t> moov;
+    if (sysaudiodetail::readMoov(path_.c_str(), &moov))
+      sysaudiodetail::trackStartsIn(moov.data(), moov.size(), &pictureStart_, &soundStart_);
+    // What is before it is not to be seen.
+    if (pictureStart_.begin > 0.0 && !pictureStart_.counted) skipBefore_ = 0.0;
 
     PROPVARIANT value;
     PropVariantInit(&value);
@@ -901,6 +934,80 @@ private:
     detail::mf::Ref<IMFMediaType> audioType;
     hasAudio_ = SUCCEEDED(video_->GetNativeMediaType(firstAudio(), 0, audioType.put()));
     return true;
+  }
+
+  bool isMatroska() const {
+    std::FILE* f = pathio::open(path_.c_str(), "rb");
+    if (!f) return false;
+    uint8_t head[4] = {};
+    const bool read = std::fread(head, 1, sizeof(head), f) == sizeof(head);
+    std::fclose(f);
+    return read && std::memcmp(head, "\x1A\x45\xDF\xA3", 4) == 0;
+  }
+
+  /**
+   * Media Foundation halves the rate of a Matroska file that says it is
+   * progressive, and not of one that says nothing. Which of the two this is,
+   * its first packets tell, read as they are and not decoded. Without a rate
+   * in the file it is theirs, if they are evenly spaced, or 0.
+   */
+  double matroskaFrameRate() {
+    detail::mf::Ref<IMFSourceReader> packets;
+    if (!createReader(packets, true)) {
+      error_.clear(); // the film itself is open
+      return 0.0;
+    }
+    std::vector<double> times;
+    bool all = false;
+    for (int i = 0; i < 1000 && times.size() < 48 && !all; ++i) {
+      DWORD stream = 0, flags = 0;
+      LONGLONG time = 0;
+      detail::mf::Ref<IMFSample> sample;
+      if (FAILED(packets->ReadSample(firstVideo(), 0, &stream, &flags, &time, sample.put()))) break;
+      all = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+      if (sample) times.push_back((double) time / 1e7);
+    }
+    std::sort(times.begin(), times.end());
+    // They come in the order they are decoded in, up to 16 out of place: among
+    // the last of them some may be missing.
+    if (!all) times.resize(times.size() > 16 ? times.size() - 16 : 0);
+    if (times.size() < 2) return 0.0;
+    std::vector<double> gaps;
+    for (size_t i = 1; i < times.size(); ++i) gaps.push_back(times[i] - times[i - 1]);
+    std::nth_element(gaps.begin(), gaps.begin() + (std::ptrdiff_t) (gaps.size() / 2), gaps.end());
+    const double gap = gaps[gaps.size() / 2]; // the middle one, whatever frames were dropped
+    const double said = nominalFrameRate(packets.get());
+    const double ratio = gap > 0.0 && said > 0.0 ? 1.0 / (gap * said) : 0.0;
+    if (ratio > 0.9 && ratio < 1.1) return said;
+    if (ratio > 1.8 && ratio < 2.2) return said * 2.0;
+    const double step = (times.back() - times.front()) / (double) (times.size() - 1);
+    for (size_t i = 0; i < times.size(); ++i) // to the millisecond, as the file has them
+      if (std::fabs(times[i] - times[0] - step * (double) i) > 0.0015) return 0.0;
+    return step > 0.0 ? 1.0 / step : 0.0;
+  }
+
+  /** The rate the file gives, or 0. The converted type has one always: 30, or
+   *  29.97, where the file gives none. */
+  static double nominalFrameRate(IMFSourceReader* reader) {
+    detail::mf::Ref<IMFMediaType> native;
+    UINT32 num = 0, den = 0;
+    if (FAILED(reader->GetNativeMediaType(firstVideo(), 0, native.put())) ||
+        FAILED(MFGetAttributeRatio(native.get(), MF_MT_FRAME_RATE, &num, &den)) || den == 0)
+      return 0.0;
+    return (double) num / (double) den;
+  }
+
+  /** Where in its track a time of the film is. The reader refuses a place past
+   *  the film's length, though the track goes on: from there it is read on. */
+  double placeInTrack(double seconds, const sysaudiodetail::TrackStart& start) const {
+    const double place = seconds - start.at + (start.counted ? 0.0 : start.begin);
+    return seconds <= duration_ ? (std::min)(place, duration_) : place;
+  }
+
+  /** And back, of a time the reader gave. */
+  static double timeInFilm(LONGLONG time, const sysaudiodetail::TrackStart& start) {
+    if (!start.counted) time -= detail::mf::toHundredNanoseconds(start.begin);
+    return (double) (time + detail::mf::toHundredNanoseconds(start.at)) / 1e7;
   }
 
   bool createReader(detail::mf::Ref<IMFSourceReader>& reader, bool forVideo) {
@@ -972,9 +1079,7 @@ private:
         height_ = ch;
       }
     }
-    UINT32 num = 0, den = 0;
-    if (SUCCEEDED(MFGetAttributeRatio(current.get(), MF_MT_FRAME_RATE, &num, &den)) && den != 0)
-      frameRate_ = (double) num / (double) den;
+    if (!matroska_) frameRate_ = nominalFrameRate(video_.get());
     return true;
   }
 
@@ -990,17 +1095,19 @@ private:
       if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
       if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !readVideoFormat()) return false;
       if (!sample) continue; // a gap in the stream: nothing to show yet
-      const double seconds = (double) time / 1e7;
+      const double seconds = timeInFilm(time, pictureStart_);
       if (skipBefore_ >= 0.0) {
         // Half a frame of tolerance: a timestamp of 0.49999 is the frame at 0.5.
-        const double half = frameRate_ > 0.0 ? 0.5 / frameRate_ : 0.001;
-        if (seconds < skipBefore_ - half) continue;
+        // Matroska's are to the millisecond, and its rate may be a guess.
+        const double tolerance = frameRate_ > 0.0 && !matroska_ ? 0.5 / frameRate_ : 0.001;
+        if (seconds < (std::max)(skipBefore_, pictureStart_.at) - tolerance) continue;
         skipBefore_ = -1.0;
       }
       if (!detail::mf::copyRgb32Sample(sample.get(), stride_, bufferWidth_, bufferHeight_, cropX_, cropY_,
                                        width_, height_, frame))
         return fail("a decoded frame did not match its format");
-      if (timestamp) *timestamp = seconds;
+      // The one the film begins in the middle of is seen from its beginning.
+      if (timestamp) *timestamp = (std::max)(seconds, pictureStart_.at);
       return true;
     }
   }
@@ -1009,7 +1116,7 @@ private:
     PROPVARIANT position;
     PropVariantInit(&position);
     position.vt = VT_I8;
-    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(seconds);
+    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(placeInTrack(seconds, pictureStart_));
     const HRESULT hr = video_->SetCurrentPosition(GUID_NULL, position);
     if (FAILED(hr)) return failHr("seeking failed", hr);
     return true;
@@ -1017,44 +1124,80 @@ private:
 
   bool configureAudioPlatform() {
     audioReady_ = false;
-    if (!audio_ && !createReader(audio_, false)) return false;
+    if (!audio_) {
+      if (!createReader(audio_, false)) return false;
+      alacChannels_ = channelsInAlacOrder();
+    }
+    // Those are folded here: Windows takes them to be in a WAV's order, and the
+    // centre came out of the left and the front right out of both.
+    if (alacChannels_ > 0 && !sysaudiodetail::canFoldWavOrder(alacChannels_, (UINT32) wantChannels_))
+      return fail("the soundtrack could not be converted to that many channels");
+    const UINT32 asked = alacChannels_ > 0 ? alacChannels_ : (UINT32) wantChannels_;
     detail::mf::Ref<IMFMediaType> wanted;
     HRESULT hr = MFCreateMediaType(wanted.put());
     if (FAILED(hr)) return failHr("no media type", hr);
     wanted->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     wanted->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
     wanted->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT32) wantRate_);
-    wanted->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, (UINT32) wantChannels_);
+    wanted->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, asked);
     wanted->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-    wanted->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT32) wantChannels_ * 4u);
-    wanted->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT32) wantRate_ * (UINT32) wantChannels_ * 4u);
+    wanted->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, asked * 4u);
+    wanted->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT32) wantRate_ * asked * 4u);
     hr = audio_->SetCurrentMediaType(firstAudio(), nullptr, wanted.get());
     if (FAILED(hr)) return failHr("the soundtrack could not be converted to that format", hr);
-    detail::mf::Ref<IMFMediaType> current;
-    hr = audio_->GetCurrentMediaType(firstAudio(), current.put());
-    if (FAILED(hr)) return failHr("no current audio format", hr);
     UINT32 rate = 0, channels = 0;
-    current->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-    current->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
-    if (rate == 0 || channels == 0 || channels > 32) return fail("the soundtrack reports no usable format");
+    hr = currentAudioFormat(rate, channels);
+    if (FAILED(hr)) return failHr("no current audio format", hr);
+    if (rate == 0 || channels == 0 || channels > 32 || (alacChannels_ > 0 && channels != alacChannels_))
+      return fail("the soundtrack reports no usable format");
     audioRate_ = (int) rate;
-    audioChannels_ = (int) channels;
+    audioChannels_ = alacChannels_ > 0 ? wantChannels_ : (int) channels;
     audioReady_ = true;
     return seekAudioPlatform(audioPosition_);
+  }
+
+  HRESULT currentAudioFormat(UINT32& rate, UINT32& channels) {
+    detail::mf::Ref<IMFMediaType> current;
+    const HRESULT hr = audio_->GetCurrentMediaType(firstAudio(), current.put());
+    if (FAILED(hr)) return hr;
+    current->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+    current->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
+    return hr;
+  }
+
+  /** How many channels the soundtrack of a reader just made has, if it is
+   *  Apple Lossless of more than two and comes in that codec's own order, and 0
+   *  otherwise. Asked of the decoder's own format: one converted to another
+   *  rate says the order is a WAV's, and it is not. */
+  UINT32 channelsInAlacOrder() {
+    if (!sysaudiodetail::isInAlacOrder(audio_.get())) return 0; // not ALAC at all
+    detail::mf::Ref<IMFMediaType> decoded;
+    if (FAILED(MFCreateMediaType(decoded.put()))) return 0;
+    decoded->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    decoded->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+    UINT32 rate = 0, channels = 0;
+    if (FAILED(audio_->SetCurrentMediaType(firstAudio(), nullptr, decoded.get())) ||
+        FAILED(currentAudioFormat(rate, channels)) || !sysaudiodetail::isInAlacOrder(audio_.get()))
+      return 0;
+    return channels > 2 && channels <= 8 ? channels : 0;
   }
 
   bool seekAudioPlatform(double seconds) {
     PROPVARIANT position;
     PropVariantInit(&position);
     position.vt = VT_I8;
-    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(seconds);
+    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(placeInTrack(seconds, soundStart_));
     const HRESULT hr = audio_->SetCurrentPosition(GUID_NULL, position);
     if (FAILED(hr)) return failHr("seeking the soundtrack failed", hr);
-    audioSkipBefore_ = seconds;
+    audioSkipBefore_ = (std::max)(seconds, soundStart_.at);
+    soundBefore_ = soundStart_.counted ? soundStart_.begin : 0.0;
+    audioSilence_ = (uint64_t) ((audioSkipBefore_ - seconds) * (double) audioRate_ + 0.5);
     return true;
   }
 
   bool readAudioPacketPlatform(double& start) {
+    bool changed = false;
+    int asked = 0;
     for (;;) {
       DWORD stream = 0, flags = 0;
       LONGLONG time = 0;
@@ -1063,18 +1206,50 @@ private:
       if (FAILED(hr)) return failHr("decoding the soundtrack failed", hr);
       if (flags & MF_SOURCE_READERF_ERROR) return fail("decoding the soundtrack failed");
       if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
+      if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) changed = true;
       if (!sample) continue;
+      start = timeInFilm(time, soundStart_);
+      // What is before the beginning is all at time 0, and told by its length.
+      if (time <= 0) start -= soundBefore_;
+      if (changed) {
+        // Of AAC at 24 kHz and below the decoder guesses twice the rate and two
+        // channels until it has seen a frame. Where that is what was asked for,
+        // nothing converts it, and what comes is at the track's own rate and
+        // channels: twice as fast, or four times. Asked for again, now that the
+        // decoder knows, it is converted.
+        changed = false;
+        UINT32 rate = 0, channels = 0;
+        const HRESULT now = currentAudioFormat(rate, channels);
+        if (FAILED(now)) return failHr("no current audio format", now);
+        if ((int) rate != audioRate_ || (int) channels != (alacChannels_ > 0 ? (int) alacChannels_ : audioChannels_)) {
+          if (++asked > 2) return fail("the soundtrack does not keep to one format");
+          // From where this packet was to be heard from. What a later
+          // setAudioFormat() starts from is still where the last seek was to.
+          const double soughtTo = audioPosition_;
+          audioPosition_ = audioSkipBefore_ >= 0.0 ? audioSkipBefore_ : start;
+          const bool ok = configureAudioPlatform();
+          audioPosition_ = soughtTo;
+          if (!ok) return false;
+          continue;
+        }
+      }
       detail::mf::Ref<IMFMediaBuffer> buffer;
       if (FAILED(sample->ConvertToContiguousBuffer(buffer.put())) || !buffer) continue;
       BYTE* data = nullptr;
       DWORD capacity = 0, length = 0;
       if (FAILED(buffer->Lock(&data, &capacity, &length)) || !data) continue;
-      const size_t ch = (size_t) audioChannels_;
+      const size_t ch = alacChannels_ > 0 ? (size_t) alacChannels_ : (size_t) audioChannels_;
       const size_t frames = (size_t) length / (sizeof(float) * ch);
-      audioPending_.resize(frames * ch);
-      if (frames) std::memcpy(audioPending_.data(), data, frames * ch * sizeof(float));
+      std::vector<float>& to = alacChannels_ > 0 ? alacPacket_ : audioPending_;
+      to.resize(frames * ch);
+      if (frames) std::memcpy(to.data(), data, frames * ch * sizeof(float));
       buffer->Unlock();
-      start = (double) time / 1e7;
+      if (alacChannels_ > 0) {
+        sysaudiodetail::alacToWavOrder(to.data(), frames, alacChannels_);
+        audioPending_.resize(frames * (size_t) audioChannels_);
+        sysaudiodetail::foldWavOrder(to.data(), frames, alacChannels_, audioPending_.data(), (UINT32) audioChannels_);
+      }
+      soundBefore_ -= (double) frames / (double) audioRate_;
       if (frames) return true;
     }
   }
@@ -1083,6 +1258,9 @@ private:
     video_.reset();
     audio_.reset();
     audioReady_ = false;
+    alacChannels_ = 0;
+    matroska_ = false;
+    pictureStart_ = soundStart_ = sysaudiodetail::TrackStart();
     if (mfStarted_) {
       MFShutdown();
       mfStarted_ = false;

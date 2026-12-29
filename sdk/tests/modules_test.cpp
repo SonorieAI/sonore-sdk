@@ -17,6 +17,8 @@
 //               known frames, timestamps, exact seeks, the soundtrack's
 //               length and pitch. Then VideoComponent plays it at 4x on its
 //               clock and the frames it shows are read back as colours.
+//               And small files ffmpeg wrote, of kinds Windows has no encoder
+//               for: pictures out of order, low rates, Matroska, surround.
 //   CAMERA      enumeration and every refusal path. This machine has no
 //               camera, which is said in the output rather than implied by
 //               a pass: a camera that IS present is opened and must deliver
@@ -30,8 +32,10 @@
 #include <sonore/gfx/widgets.h>
 #include <sonore/gfx/widgets2.h>
 
+#include "mp4_files.h"
 #include "video_test_file.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1203,6 +1207,189 @@ void testVideoOnMac(const std::string& file) {
 
 #endif // _WIN32 or __APPLE__
 
+#if defined(_WIN32)
+std::vector<uint8_t> fromHex(const char* p) {
+  std::vector<uint8_t> out;
+  for (; *p; p += 2) {
+    const char byte[3] = {p[0], p[1], 0};
+    out.push_back((uint8_t) std::strtoul(byte, nullptr, 16));
+  }
+  return out;
+}
+
+/** Where `what` is in `bytes`, from `from` on. */
+size_t findIn(const std::vector<uint8_t>& bytes, const std::string& what, size_t from = 0) {
+  return (size_t) (std::search(bytes.begin() + (std::ptrdiff_t) from, bytes.end(), what.begin(), what.end(),
+                               [](uint8_t a, char b) { return a == (uint8_t) b; }) -
+                   bytes.begin());
+}
+
+/** A small film on disk for as long as it is wanted. */
+struct SmallFilm {
+  std::string path;
+  VideoReader reader;
+  bool opened = false;
+  SmallFilm(const char* leaf, const std::vector<uint8_t>& bytes) : path(tempPath(leaf)) {
+    pathio::writeWhole(path.c_str(), bytes.data(), bytes.size());
+    std::string why;
+    opened = reader.open(path, &why);
+    if (!opened) std::printf("  SKIPPED %s: %s\n", leaf, why.c_str());
+  }
+  ~SmallFilm() {
+    reader.close();
+    pathio::remove(path.c_str());
+  }
+  /** The soundtrack from `from` on, or nothing where this Windows has no
+   *  decoder for it. */
+  std::vector<float> sound(int rate, int channels, double from = 0.0) {
+    std::vector<float> all, chunk(777 * (size_t) channels);
+    if (!reader.hasAudio() || !reader.setAudioFormat(rate, channels)) return all;
+    reader.seekAudio(from);
+    size_t got = 0;
+    while ((got = reader.readAudio(chunk.data(), 777)) > 0)
+      all.insert(all.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) (got * (size_t) channels));
+    return all;
+  }
+};
+
+/** The time of each frame, and in `white` that of the white one. */
+std::vector<double> frameTimes(VideoReader& reader, double* white) {
+  std::vector<double> times;
+  Bitmap frame;
+  double t = 0.0;
+  *white = -1.0;
+  while (reader.readFrame(frame, &t)) {
+    times.push_back(t);
+    if (*white < 0.0 && frame.pixelAt(frame.width() / 2, frame.height() / 2).g > 200) *white = t;
+  }
+  return times;
+}
+
+/** Whether a seek to each of these times gives the frame of that time. */
+bool seeksToEach(VideoReader& reader, const std::vector<double>& times) {
+  Bitmap frame;
+  double t = -1.0;
+  for (const double to : times)
+    if (!reader.seek(to) || !reader.readFrame(frame, &t) || std::fabs(t - to) > 1e-6) return false;
+  return !times.empty();
+}
+
+void testVideoFromElsewhere() {
+  std::printf("\nVideoReader, on files Windows does not write itself\n");
+  char said[240];
+
+  // An encoder that reorders its pictures has the first one 0.08 s into the
+  // track, and the edit list says so. Media Foundation passes that over: the
+  // picture ran two frames late, and a seek gave the frame two before.
+  struct Edits {
+    const char* what;
+    double wait;      // of both tracks, in seconds
+    uint32_t picture, sound; // where each begins, in its track's units
+    size_t frames;
+    double event; // when the white picture and the click are due
+  };
+  const Edits edits[] = {{"as the encoder left it", 0.0, 1024, 1024, 12, 0.2},
+                         {"cut at 0.12 s without encoding it again", 0.0, 1024 + 1536, 1024 + 5760, 9, 0.08},
+                         {"coming in 0.2 s late", 0.2, 1024, 1024, 12, 0.4}};
+  for (const Edits& e : edits) {
+    std::vector<uint8_t> bytes = fromHex(mp4files::kReorderedMp4);
+    size_t at = 0;
+    for (const uint32_t begin : {e.picture, e.sound}) {
+      at = findIn(bytes, "elst", at) + 8;
+      std::vector<uint32_t> list = {1, 480, begin, 0x10000};
+      if (e.wait > 0.0) list = {2, (uint32_t) (e.wait * 1000.0 + 0.5), 0xffffffffu, 0x10000, 480, begin, 0x10000};
+      for (size_t i = 0; i < list.size() * 4; ++i) bytes[at + i] = (uint8_t) (list[i / 4] >> (24 - 8 * (i % 4)));
+    }
+    SmallFilm film("edits.mp4", bytes);
+    if (!film.opened) return;
+    double white = 0.0;
+    const std::vector<double> times = frameTimes(film.reader, &white);
+    const double first = times.empty() ? -1.0 : times.front();
+    std::snprintf(said, sizeof(said), "a film %s: %zu frames of %zu from %.3f s, the white one at %.3f of %.3f", e.what,
+                  times.size(), e.frames, first, white, e.event);
+    check(times.size() == e.frames && std::fabs(first - e.wait) < 1e-6 && std::fabs(white - e.event) < 1e-6, said);
+    check(seeksToEach(film.reader, times), "...and a seek to each frame gives that frame");
+    for (const double from : {0.0, 0.05}) {
+      const std::vector<float> heard = film.sound(48000, 1, from);
+      if (heard.empty()) {
+        std::printf("  SKIPPED its sound: %s\n", film.reader.lastError().c_str());
+        break;
+      }
+      size_t peak = 0;
+      for (size_t i = 0; i < heard.size(); ++i)
+        if (std::fabs(heard[i]) > std::fabs(heard[peak])) peak = i;
+      const double click = from + (double) peak / 48000.0;
+      std::snprintf(said, sizeof(said), "...and the click with it, read from %.2f s: %.4f", from, click);
+      check(std::fabs(click - e.event) < 0.001, said);
+    }
+  }
+
+  // Of AAC at 24 kHz the decoder first says 48 kHz stereo. Asked for just that,
+  // it gave what it had, unconverted: twice as fast, or in mono four times.
+  for (const bool stereo : {false, true}) {
+    SmallFilm film("lowrate.mp4", fromHex(stereo ? mp4files::kLowRateStereo : mp4files::kLowRateMono));
+    if (!film.opened) return;
+    for (const double from : {0.0, 0.25}) {
+      const std::vector<float> heard = film.sound(48000, 2, from);
+      if (heard.empty()) {
+        std::printf("  SKIPPED 24 kHz AAC: %s\n", film.reader.lastError().c_str());
+        break;
+      }
+      std::vector<float> left;
+      for (size_t i = heard.size() / 8 * 2; i < heard.size() / 8 * 6; i += 2) left.push_back(heard[i]);
+      const double seconds = (double) (heard.size() / 2) / 48000.0, pitch = pitchOf(left, 48000);
+      std::snprintf(said, sizeof(said), "500 Hz in 24 kHz %s AAC, at 48 kHz stereo from %.2f s: %.3f s at %.1f Hz",
+                    stereo ? "stereo" : "mono", from, seconds, pitch);
+      check(std::fabs(seconds - (0.5 - from)) < 0.02 && std::fabs(pitch - 500.0) < 5.0, said);
+    }
+  }
+
+  // Media Foundation halves the rate of a Matroska file that says it is
+  // progressive, and makes one up where it gives none. Half a frame of half the
+  // rate is a whole one, and a seek gave the frame before.
+  const char* const says[] = {"says it is progressive", "says nothing of that", "gives no rate"};
+  for (int kind = 0; kind < 3; ++kind) {
+    std::vector<uint8_t> bytes = fromHex(mp4files::kReorderedMkv);
+    if (kind == 1) bytes[findIn(bytes, "\x9A\x81\x02")] = 0xEC; // an element of nothing, as long
+    if (kind == 2) {
+      const size_t at = findIn(bytes, "\x23\xE3\x83\x84");
+      bytes[at] = 0xEC;
+      bytes[at + 1] = 0x86;
+    }
+    SmallFilm film("rate.mkv", bytes);
+    if (!film.opened) return;
+    double white = 0.0;
+    const std::vector<double> times = frameTimes(film.reader, &white);
+    std::snprintf(said, sizeof(said), "a Matroska file that %s: %.3f frames a second, %zu frames, the white one at %.3f",
+                  says[kind], film.reader.frameRate(), times.size(), white);
+    check(std::fabs(film.reader.frameRate() - 25.0) < 0.01 && times.size() == 12 && std::fabs(white - 0.2) < 1e-6, said);
+    check(seeksToEach(film.reader, times), "...and a seek to each frame gives that frame");
+  }
+
+  // Apple Lossless comes with the centre first and the LFE last, and was folded
+  // as if in a WAV's order. 0.125 in the left, 0.25 in the right, and so on.
+  for (const bool mkv : {false, true}) {
+    SmallFilm film(mkv ? "surround.mkv" : "surround.mov", fromHex(mkv ? mp4files::kAlac51Mkv : mp4files::kAlac51Mov));
+    if (!film.opened) return;
+    const std::vector<float> two = film.sound(48000, 2), one = film.sound(48000, 1), six = film.sound(48000, 6);
+    if (two.empty()) {
+      std::printf("  SKIPPED Apple Lossless: %s\n", film.reader.lastError().c_str());
+      break;
+    }
+    bool placed = six.size() == 4800 * 6 && one.size() == 4800 && two.size() == 4800 * 2;
+    for (size_t i = 0; placed && i < six.size(); ++i) placed = std::fabs(six[i] - 0.125f * (float) (i % 6 + 1)) < 1e-3f;
+    const float l = placed ? two[4800] : 0.0f, r = placed ? two[4801] : 0.0f, m = placed ? one[2400] : 0.0f;
+    std::snprintf(said, sizeof(said), "5.1 in Apple Lossless in %s: each of six in its place, and folded %.4f %.4f, %.4f",
+                  mkv ? "Matroska" : "QuickTime", l, r, m);
+    // What Windows makes of the same in PCM.
+    check(placed && std::fabs(l - 0.4287f) < 0.002f && std::fabs(r - 0.4808f) < 0.002f && std::fabs(m - 0.4279f) < 0.002f,
+          said);
+    check(!film.reader.setAudioFormat(48000, 4) && !film.reader.lastError().empty(), "...and to four, which it is not, refused");
+    check(film.sound(48000, 2, 0.05).size() == 2400 * 2, "...and heard again from the middle");
+  }
+}
+#endif
+
 void testVideo() {
   std::printf("\nVideo\n");
 #if defined(__APPLE__)
@@ -1235,6 +1422,7 @@ void testVideo() {
   testVideoReader(file);
   testVideoComponent(file);
   testVideoDeletedAtItsEnd(file);
+  testVideoFromElsewhere();
   pathio::remove(file.c_str());
 #else
   std::printf("  SKIPPED video decoding: there is none on this platform\n");
