@@ -38,6 +38,15 @@ find_package(Threads REQUIRED)
 
 # ── The SDK itself: header-only, so an INTERFACE target ──────────────────────
 set(SONORE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "Sonore SDK root")
+# Where the headers are installed (see "Installing" below), which whoever
+# packages the SDK may choose: the target said "include" whatever they did.
+# Only the SDK's own build installs; a project that adds this folder does not
+# get those cache entries.
+set(_sonore_installed_headers include)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  include(GNUInstallDirs)
+  set(_sonore_installed_headers "${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
 add_library(sonore_sdk INTERFACE)
 # BUILD_INTERFACE / INSTALL_INTERFACE: a source-tree path baked into an
 # exported target is a configure error at install(EXPORT), and rightly: a
@@ -46,8 +55,17 @@ add_library(sonore_sdk INTERFACE)
 target_include_directories(sonore_sdk INTERFACE
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/clap/include>"
-  "$<INSTALL_INTERFACE:include>")
+  "$<INSTALL_INTERFACE:${_sonore_installed_headers}>")
 target_compile_features(sonore_sdk INTERFACE cxx_std_17)
+
+# The headers start threads (host.h, thread_pool.h, net.h), and before glibc
+# 2.34 those are in a library of their own: on Debian 11 or RHEL 8 a program
+# that hosts plugins did not link. Empty where the C library has them. By name
+# rather than Threads::Threads, which only this folder and those below it can
+# see; and SonoreSDKConfig.cmake asks again on the consumer's system.
+if(UNIX AND NOT APPLE AND CMAKE_THREAD_LIBS_INIT)
+  target_link_libraries(sonore_sdk INTERFACE "$<BUILD_INTERFACE:${CMAKE_THREAD_LIBS_INIT}>")
+endif()
 
 # MSVC mangles UTF-8 literals without /utf-8, and sellers build with stock MSVC.
 #
@@ -155,6 +173,10 @@ if(ANDROID)
   # activity for its window, and the log for what a phone has instead of a
   # terminal. System libraries every device has from Android 9 on.
   target_link_libraries(sonore_sdk INTERFACE aaudio android log)
+  # Segments that a phone with 16 KB pages can map. NDK r28 and later link them
+  # so by themselves; r27 and older align them to 4 KB, which such a phone runs
+  # with a warning at best and Google Play no longer takes.
+  target_link_options(sonore_sdk INTERFACE "LINKER:-z,max-page-size=16384" "LINKER:-z,common-page-size=16384")
 endif()
 if(APPLE)
   # The audio and MIDI headers call CoreAudio, AudioToolbox and CoreMIDI
@@ -2387,7 +2409,6 @@ endif()
 # to use the SDK was a git checkout beside your own code, which is how the
 # build farm uses it and is not how a stranger expects a library to arrive.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)
   install(TARGETS sonore_sdk EXPORT SonoreSDKTargets)
   install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")

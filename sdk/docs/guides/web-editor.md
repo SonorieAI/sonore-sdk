@@ -215,8 +215,9 @@ With `UI_ENTRY` the page itself comes from the folder, so the source needs no
 `SONORE_UI_HTML`; the entry has to sit at the top of the folder. For a target
 made by one of the single-format helpers, call `sonore_add_ui(<target> DIR ui
 ENTRY index.html)`. The folder is read at build time, so an edited file is
-rebuilt in; a new file is picked up on the next configure, which the build
-starts by itself.
+rebuilt in; a file added or taken away is picked up on the next configure, which
+the build starts by itself. Only a file replaced by one of the same name and an
+older date is not noticed: run CMake again after that.
 
 ```html
 <script type="importmap">

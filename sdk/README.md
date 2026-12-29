@@ -615,6 +615,25 @@ the same `plugin.cpp` becomes whichever format the target is. `VERSION` in
 Audio Unit; CLAP, VST3 and LV2 report the descriptor's `version`, so keep the two
 the same.
 
+**Definitions, include folders and libraries of your own** go on the target
+that has the plugin's name, after the call that makes it:
+
+```cmake
+target_compile_definitions(MyPlugin PRIVATE MY_EDITION=2)
+target_link_libraries(MyPlugin PRIVATE mylib)
+```
+
+On the first name given to `sonore_add_plugin` they are for every format of that
+call, because the source is compiled once for all of them. For the same reason the
+CLAP, the VST3, the Audio Unit or the LV2 has to have that name, as
+`CLAP MyPlugin` does above, and a setting on another of those reaches no code (the
+AUv3 and the AAX are compiled on their own, and take their own as well). The
+standalone and `sonore_add_rt_test()` compile the source on their own and take their own
+settings; what everything shares is shorter as `add_compile_definitions()`,
+`include_directories()` and `link_libraries()` before the calls, which also serves
+a phone, where there is no `MyPlugin` target. Name every source file in `SOURCES`.
+On Linux a static library needs `POSITION_INDEPENDENT_CODE ON`.
+
 `BUNDLE_ID` is what macOS knows a bundle by: an installer updates the bundle with
 the same one. `sonore_add_plugin` gives it to the Audio Units as it is, and to
 the CLAP, the VST3 and the AAX with `.clap`, `.vst3` and `.aax` after it

@@ -67,8 +67,9 @@ endif()
 # a folder outside the ANSI code page and on a path past MAX_PATH. And with
 # what a shell reads as syntax: the steps that assemble the bundles gave it
 # their paths unquoted, and a project in "R&D" did not build. No space in
-# it, as a space alone gets a path quoted on Windows.
-set(project "${WORK}/Música(it's-R&D)/GlassPad")
+# it, as a space alone gets a path quoted on Windows. The comma cut the path of
+# the export list in two for the linker.
+set(project "${WORK}/Música,(it's-R&D)/GlassPad")
 
 execute_process(COMMAND "${CMAKE_COMMAND}" "-DNAME=Glass Pad" -DTYPE=instrument
                         "-DVENDOR=Acme Audio" "-DDIR=${project}" -P "${script}"
