@@ -464,10 +464,10 @@ inline void connectPort(LV2_Handle handle, uint32_t port, void* data) {
 /**
  * Rebuild the answer an interface gets when it asks what the plugin has.
  *
- * Called from activate() and from state restore -- both [main-thread], both
- * places where allocating a string is fine. run() only ever COPIES this, and
- * that is the whole arrangement: the expensive half happens where there is
- * time for it, and the audio thread does a memcpy.
+ * Called from the first activate() and from state restore -- both
+ * [main-thread], both places where allocating a string is fine. run() only
+ * ever COPIES this, and that is the whole arrangement: the expensive half
+ * happens where there is time for it, and the audio thread does a memcpy.
  */
 inline void refreshUiState(Plugin* self) {
   StateBag bag;
@@ -496,7 +496,9 @@ inline void freeRetiredUiText(Plugin* self) {
 inline void activate(LV2_Handle handle) {
   auto* self = (Plugin*) handle;
   std::lock_guard<std::mutex> turn(self->mainThread);
-  refreshUiState(self);
+  // Not again for a second activation: a host makes one for a reset, on its
+  // audio thread, and a restore() or a work() has kept this up to date.
+  if (self->uiShown == 0) refreshUiState(self);
   // Into the SHARED instance, and prepared through prepareDsp, because that
   // is what updateFreeWheel calls when an export starts -- and it reads these
   // three fields. They were never written here: activate built its own spec
@@ -1398,21 +1400,16 @@ inline const void* extensionData(const char* uri) {
 }
 
 inline const LV2_Descriptor* descriptor() {
-  static char uri[256];
-  static LV2_Descriptor d = {};
-  static bool ready = false;
-  if (!ready) {
-    pluginUri(uri, sizeof(uri));
-    d.URI = uri;
-    d.instantiate = instantiate;
-    d.connect_port = connectPort;
-    d.activate = activate;
-    d.run = run;
-    d.deactivate = deactivate;
-    d.cleanup = cleanup;
-    d.extension_data = extensionData;
-    ready = true;
-  }
+  struct Uri {
+    char text[256];
+  };
+  static const Uri uri = [] { // whole before any thread sees it, as below
+    Uri made = {};
+    pluginUri(made.text, sizeof(made.text));
+    return made;
+  }();
+  static const LV2_Descriptor d = {uri.text, instantiate, connectPort,  activate,
+                                   run,      deactivate,  cleanup,      extensionData};
   return &d;
 }
 

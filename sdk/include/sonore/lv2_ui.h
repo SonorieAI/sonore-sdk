@@ -25,8 +25,8 @@
 //       the native editor. Tested on an X server by lv2_x11_ui_test and
 //       web_editor_x11_test. Needs the X11 headers when the plugin is built,
 //       as the native editor does everywhere.
-//   Cocoa (ui:CocoaUI): macOS, same argument, and macOS is unverified here
-//       for the separate reason that CI cannot run at all.
+//   Cocoa (ui:CocoaUI): macOS, chosen the same way. Built in macOS CI, where
+//       no test opens it.
 //
 // SONORE_LV2_UI is the one switch. Where it is undefined the plugin builds
 // exactly as it did before this file existed and its manifest promises no
@@ -1059,12 +1059,9 @@ inline const char* uiUri() {
 
 inline const Lv2UiDescriptor* descriptor(uint32_t index) {
   if (index != 0) return nullptr;
-  static Lv2UiDescriptor d = {};
-  d.URI = uiUri();
-  d.instantiate = instantiate;
-  d.cleanup = cleanup;
-  d.port_event = portEvent;
-  d.extension_data = extensionData;
+  // Whole before any thread sees it, as the address above: every call wrote it
+  // again, under whoever had been given it.
+  static const Lv2UiDescriptor d = {uiUri(), instantiate, cleanup, portEvent, extensionData};
   return &d;
 }
 

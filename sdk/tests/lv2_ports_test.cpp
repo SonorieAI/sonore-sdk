@@ -985,7 +985,7 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
         }
       });
       setVar("SONORE_LV2_STATE_ACTIVATIONS", "0");
-      int loaded = 0;
+      int loaded = 0, resaved = 0;
       std::vector<double> waits;
       for (int i = 0; i < 40; ++i) {
         const auto start = std::chrono::steady_clock::now();
@@ -993,6 +993,10 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
         const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - start;
         waits.push_back(took.count());
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // An autosave, which the format lets run beside a run() and a work()
+        // but not beside a reset's two calls.
+        std::vector<uint8_t> again;
+        if (plugin->saveState(again)) ++resaved;
       }
       const int before = blocks.load();
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1004,10 +1008,10 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
       char line[240];
       std::snprintf(line, sizeof(line), "40 restores while the audio runs and resets (%d taken, %s seen, "
                     "%s activations), and none of them beside a run(), a work() or a reset's "
-                    "deactivate() and activate() (%s overlaps)", loaded,
+                    "deactivate() and activate(), nor these beside a save() (%s overlaps)", loaded,
                     var("SONORE_LV2_STATE_RESTORES").c_str(), var("SONORE_LV2_STATE_ACTIVATIONS").c_str(),
                     var("SONORE_LV2_STATE_OVERLAPS").c_str());
-      check(loaded == 40 && var("SONORE_LV2_STATE_RESTORES") == "40" &&
+      check(loaded == 40 && resaved == 40 && var("SONORE_LV2_STATE_RESTORES") == "40" &&
                 std::atoi(var("SONORE_LV2_STATE_ACTIVATIONS").c_str()) > 1 &&
                 var("SONORE_LV2_STATE_OVERLAPS") == "0",
             line);

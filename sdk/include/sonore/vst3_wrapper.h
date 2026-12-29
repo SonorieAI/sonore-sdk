@@ -80,13 +80,15 @@ inline void deriveUid(const char* id, const char* salt, Steinberg_TUID out) {
 }
 
 inline const Steinberg_int8* componentUid() {
-  static Steinberg_TUID uid;
-  static bool ready = false;
-  if (!ready) {
-    deriveUid(kDesc.id, "component", uid);
-    ready = true;
-  }
-  return uid;
+  struct Uid {
+    Steinberg_TUID bytes;
+  };
+  static const Uid uid = [] { // whole before any thread sees it
+    Uid made = {};
+    deriveUid(kDesc.id, "component", made.bytes);
+    return made;
+  }();
+  return uid.bytes;
 }
 
 inline bool sameUid(const Steinberg_TUID a, const Steinberg_TUID b) {

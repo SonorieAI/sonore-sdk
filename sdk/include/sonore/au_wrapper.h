@@ -416,7 +416,8 @@ struct Unit {
    *  changes. Built by hand (apple_block.h) and kept HERE, flagged global, so
    *  no copy or release the OS makes of it can free it or move its capture;
    *  the OS stops rendering an instance before Close, which destroys it.
-   *  Compiled, never run: no Mac in this loop. */
+   *  mac_host_selftest checks the property's number against Apple's headers;
+   *  no test has the OS call the block. */
   using ContextObserverInvoke = void (*)(void* block, const void* context);
   ::sonore::detail::BlockLiteral<Unit*, ContextObserverInvoke> contextObserver{};
   bool contextObserverReady = false;
@@ -717,11 +718,16 @@ constexpr AudioUnitPropertyID kSonorePropertyUnitPointer = 64901;
  *  versions would otherwise share one class whose methods live in whichever
  *  binary registered first -- see cocoa::uniqueClassName. */
 inline const char* auViewFactoryClassName() {
-  static char name[96] = {0};
-  if (!name[0])
-    std::snprintf(name, sizeof(name), "SonoreAUViewFactory_%llx",
+  struct Name {
+    char text[96];
+  };
+  static const Name name = [] { // whole before any thread sees it
+    Name made = {};
+    std::snprintf(made.text, sizeof(made.text), "SonoreAUViewFactory_%llx",
                   (unsigned long long) (uintptr_t) (void*) &auViewFactoryClassName);
-  return name;
+    return made;
+  }();
+  return name.text;
 }
 
 /** What makes the view: au_view.h, when the plugin includes it. */

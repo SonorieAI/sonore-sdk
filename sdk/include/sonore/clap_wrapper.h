@@ -6395,10 +6395,12 @@ inline const char* const* features() {
   return kDesc.isInstrument ? synth : fx;
 }
 
+/** Made whole by the first call, as the static's own initializer: every
+ *  method of the factory must be thread-safe, and a host may scan with
+ *  several. */
 inline const clap_plugin_descriptor_t* descriptor() {
-  static clap_plugin_descriptor_t d = {};
-  static bool ready = false;
-  if (!ready) {
+  static const clap_plugin_descriptor_t made = [] {
+    clap_plugin_descriptor_t d = {};
     d.clap_version = CLAP_VERSION;
     d.id = kDesc.id;
     d.name = kDesc.name;
@@ -6409,9 +6411,9 @@ inline const clap_plugin_descriptor_t* descriptor() {
     d.version = kDesc.version;
     d.description = kDesc.description;
     d.features = features();
-    ready = true;
-  }
-  return &d;
+    return d;
+  }();
+  return &made;
 }
 
 inline uint32_t factoryCount(const clap_plugin_factory*) { return 1; }
@@ -6482,18 +6484,17 @@ inline const clap_plugin_factory_t kFactory = {factoryCount, factoryGetDescripto
 // comment, category and tags as features, times -- and flags inherited from
 // the location, so a file is factory or user by where it is.
 
+/** Made whole by the first call, from any thread, as descriptor() is. */
 inline const clap_preset_discovery_provider_descriptor_t* presetProviderDescriptor() {
-  static char id[256];
-  static bool built = false;
-  if (!built) {
-    std::snprintf(id, sizeof(id), "%s.presets", kDesc.id);
-    built = true;
-  }
-  static clap_preset_discovery_provider_descriptor_t d = {};
-  d.clap_version = CLAP_VERSION;
-  d.id = id;
-  d.name = kDesc.name;
-  d.vendor = kDesc.vendor;
+  struct Id {
+    char text[256];
+  };
+  static const Id id = [] {
+    Id made = {};
+    std::snprintf(made.text, sizeof(made.text), "%s.presets", kDesc.id);
+    return made;
+  }();
+  static const clap_preset_discovery_provider_descriptor_t d = {CLAP_VERSION, id.text, kDesc.name, kDesc.vendor};
   return &d;
 }
 

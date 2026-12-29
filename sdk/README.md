@@ -921,15 +921,14 @@ it was mechanised, and the first walk (six GUI groups) found
 **36 classes with no row at all**, while the map was confidently reporting one
 gap.
 
-`verify:parity` closes that. **550 reference classes across 19 modules carry a
-decision, with none undecided.** The bar is deliberately low: a class name must
-be *decided about*, and *"out of scope, because…"* closes one as well as
-building it does. Most honestly are: `MenuBarComponent`, `SidePanel`,
-`MultiDocumentPanel`, the plugin chooser a hosting application draws for
-itself, and roughly forty core classes that the C++ standard library has done
-since C++11. (Hosting itself is built: `sonore/host.h` loads CLAP, VST3 and LV2
-plugins, scans for them, caches what it found and runs them in a graph; hosting
-an Audio Unit is a named gap.) What the check refuses is silence.
+`verify:parity` closes that: **every reference class it knows of carries a
+decision**, and it prints how many there are. The bar is deliberately low: a
+class name must be *decided about*, and *"out of scope, because…"* closes one as
+well as building it does. Closed that way are, for example, `ContentSharer` (the
+share sheet of a phone), `AndroidDocument` (Android's scoped storage) and
+`OnlineUnlockForm` (a form for typing an unlock key), and roughly forty core
+classes that the C++ standard library has done since C++11. What the check
+refuses is silence.
 
 It has already caught things the other two structurally could not:
 
@@ -938,8 +937,9 @@ It has already caught things the other two structurally could not:
   check that only compares this map against this codebase.
 - Three capabilities that existed and were **wired into nothing**: parameter
   groups, the resize grip, and the host context menu.
-- Two real gaps now named rather than unknown: the macOS `NSAccessibility`
-  bridge, and IME/composed text input.
+- Two real gaps, since built: the macOS `NSAccessibility` bridge
+  (`gfx/accessibility_mac.h`), and IME/composed text input
+  (`gfx/text_input.h`).
 
 `scripts/reference-index.mjs` holds the class names, taken from the public
 documentation index: **names only**, no source, prose, or signatures. It also

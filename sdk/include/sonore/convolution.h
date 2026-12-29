@@ -39,8 +39,16 @@
 // ten-second impulse is the whole impulse's spectrum. Here that sum is
 // spread over the block it is for: the partitions that only need OLDER
 // input are accumulated a slice at a time at each head-block boundary while
-// the block fills, and its end has only the newest partition and the two
-// transforms left.
+// the block fills. The two transforms are not done at the block's end either,
+// where every size's would meet -- all of them, on every channel, each time
+// the longest block ends: 70 times the mean callback at 32 frames. A block of
+// B samples is due B - headBlock after it ends, so each size transforms at a
+// boundary of its own within that time (Stage), and two channels, or two
+// engines in one process, do their long ones apart. With the default sizes,
+// what is left at the worst boundary is about ONE transform of 2 * maxBlock
+// points. A maxBlock of only a few headBlocks has few boundaries to share out,
+// and transforms meet again: at maxBlock == headBlock, every one of them. The
+// output is the same to the last bit wherever in that time the work is done.
 //
 // SWAPPING. An Engine is everything built from one impulse; it is made on
 // the calling thread (or a background one, loadImpulseResponseAsync), handed
@@ -85,11 +93,13 @@ namespace sonore {
 struct ConvolutionOptions {
   /** The head block, a power of two from 16 to 4096: the FIR's length in
    *  zero-latency mode, the latency otherwise. 64 costs 64 multiply-adds a
-   *  sample for the FIR and keeps every block boundary cheap. */
+   *  sample for the FIR. The longer blocks' work is shared out over the
+   *  boundaries of this one. */
   size_t headBlock = 64;
   /** The largest partition, a power of two at least headBlock (up to 65536):
    *  the tail of a long impulse is convolved in blocks this size. Larger is
-   *  cheaper per sample and costs more at each of its boundaries. */
+   *  cheaper per sample, and its one transform, which is not divided, is what
+   *  the most expensive callback costs. */
   size_t maxBlock = 8192;
   /** No latency at all (the FIR head). Off: one headBlock of latency, and a
    *  little less work. */
@@ -103,23 +113,31 @@ struct ConvolutionOptions {
 namespace convdetail {
 
 /** One uniformly partitioned segment of the impulse: `partitions` blocks of
- *  `block` samples, starting `offset` samples into it, whose output is
- *  written `offset + delay` samples after the input that made it. */
+ *  `block` samples. In the engine's plan the output of an input block is heard
+ *  from 2 * block - headBlock samples after its first sample, in zero-latency
+ *  mode and out of it, which is `block / headBlock - 1` boundaries after its
+ *  last: the time there is to compute it in. */
 class Stage {
 public:
   /** Build (allocates). `fft` is a transform of 2 * block points, shared
    *  between the channels and owned by the Engine. `slices` is how many
    *  head-block boundaries a block period has: the multiply-accumulate is
-   *  spread over that many. */
-  void build(const float* segment, size_t length, size_t block, size_t outputOffset,
-             const DynamicFft* fft, size_t slices) {
+   *  spread over that many. `turn` tells the channels that run side by side
+   *  apart: each transforms at boundaries of its own. */
+  void build(const float* segment, size_t length, size_t block, const DynamicFft* fft, size_t slices, size_t turn) {
     block_ = block;
-    offset_ = outputOffset;
+    headBlock_ = block / slices;
     fft_ = fft;
+    // Half a period after the block filled: of all the sizes, only one is
+    // half way at any boundary. The inverse one boundary after the forward,
+    // and the next channel the same two boundaries later, round the period.
+    // The latest inverse is at slices - 1, where the output is due.
+    forwardAt_ = (slices / 2 + 2 * turn) % slices;
+    inverseAt_ = forwardAt_ + (slices >= 4 ? 1 : 0);
     bins_ = block + 1;
     row_ = (bins_ + 3) / 4 * 4;
     partitions_ = (length + block - 1) / block;
-    slices_ = slices < 1 ? 1 : slices;
+    slices_ = slices;
     irRe_.assign(partitions_ * row_, 0.0f);
     irIm_.assign(partitions_ * row_, 0.0f);
     fdlRe_.assign(partitions_ * row_, 0.0f);
@@ -129,7 +147,8 @@ public:
     time_.assign(2 * block, 0.0f);
     binRe_.assign(row_, 0.0f);
     binIm_.assign(row_, 0.0f);
-    input_.assign(block, 0.0f);
+    input_.assign(2 * block, 0.0f);
+    output_.assign(3 * 2 * block, 0.0f);
     for (size_t p = 0; p < partitions_; ++p) {
       std::fill(time_.begin(), time_.end(), 0.0f);
       const size_t start = p * block;
@@ -147,8 +166,13 @@ public:
     std::fill(accRe_.begin(), accRe_.end(), 0.0f);
     std::fill(accIm_.begin(), accIm_.end(), 0.0f);
     std::fill(input_.begin(), input_.end(), 0.0f);
+    std::fill(output_.begin(), output_.end(), 0.0f);
     head_ = 0;
     fill_ = 0;
+    filling_ = 0;
+    age_ = 0;
+    outputSlot_ = 2;
+    forwardDue_ = inverseDue_ = false;
     nextPartition_ = 1;
     slice_ = 0;
   }
@@ -160,22 +184,33 @@ public:
    *  block, and never past this stage's own block end -- the engine feeds
    *  head-block chunks, and every stage's block is a whole number of them. */
   void push(const float* x, size_t n) {
-    std::copy(x, x + n, input_.begin() + (std::ptrdiff_t) fill_);
+    std::copy(x, x + n, input_.begin() + (std::ptrdiff_t) (filling_ + fill_));
     fill_ += n;
   }
 
-  /** [audio-thread] A head-block boundary at absolute input time `time`.
-   *  Finishes the block if this stage's is now full (writing its output into
-   *  `ring`), then does this period's next slice of older partitions. */
-  void boundary(uint64_t time, float* ring, size_t ringMask) {
+  /** [audio-thread] A head-block boundary: does what of the last full block's
+   *  work falls on it, and the next slice of older partitions. */
+  void boundary() {
     workThisCall_ = 0;
+    transformed_ = 0;
     if (fill_ == block_) {
+      // The next block goes to the other half: this one is read later.
       fill_ = 0;
-      completeBlock(time, ring, ringMask);
+      filling_ = filling_ == 0 ? block_ : 0;
+      age_ = 0;
+      forwardDue_ = true;
+    } else {
+      ++age_;
     }
-    // A share of the partitions that read older input, for the block now
-    // filling: every boundary of the period does one, and the last of them
-    // finishes the rest, so the block end has only partition 0 left.
+    if (forwardDue_ && age_ == forwardAt_) {
+      forwardDue_ = false;
+      inverseDue_ = true;
+      forward();
+    }
+    // A share of the partitions that read older input, for the block after
+    // the one just transformed: every boundary until its own transform does
+    // one, and the last of them finishes the rest, so only partition 0 is
+    // left for that.
     const size_t remaining = partitions_ > nextPartition_ ? partitions_ - nextPartition_ : 0;
     if (remaining > 0) {
       const size_t slicesLeft = slices_ > slice_ ? slices_ - slice_ : 1;
@@ -184,41 +219,65 @@ public:
       nextPartition_ += count;
       ++slice_;
     }
+    if (inverseDue_ && age_ == inverseAt_) {
+      inverseDue_ = false;
+      inverse();
+    }
     if (workThisCall_ > peakWork_) peakWork_ = workThisCall_;
   }
+
+  /** [audio-thread] This stage's output for the head block that starts at
+   *  input time `time`: of the newest block due by then, and of the one before
+   *  it, whose second half still sounds. */
+  const float* newerOutput(uint64_t time) const { return outputAt(time, 1, 0); }
+  const float* olderOutput(uint64_t time) const { return outputAt(time, 0, block_); }
 
   /** The most partitions multiplied in any one boundary call so far: how
    *  well the work is spread (a test reads it; nothing depends on it). */
   size_t peakPartitionsPerBoundary() const { return peakWork_; }
+  /** The points of the transforms done at the last boundary. Likewise. */
+  size_t pointsTransformed() const { return transformed_; }
 
 private:
-  void completeBlock(uint64_t time, float* ring, size_t ringMask) {
+  /** Three blocks' outputs are kept, by the block's number modulo 3: one is
+   *  written while the two before it are heard. */
+  const float* outputAt(uint64_t time, size_t blocksOn, size_t half) const {
+    const uint64_t due = time + headBlock_;
+    const size_t slot = (size_t) ((due / block_ + blocksOn) % 3);
+    return output_.data() + slot * 2 * block_ + half + (size_t) (due & (block_ - 1));
+  }
+
+  void forward() {
     // Whatever the period's slices did not reach, now.
     if (nextPartition_ < partitions_) accumulate(nextPartition_, partitions_);
     // The block's spectrum, zero-padded to 2P so the circular convolution
     // the FFT performs is the linear one, at the head of the delay line.
-    std::copy(input_.begin(), input_.end(), time_.begin());
+    const float* full = input_.data() + (filling_ == 0 ? block_ : 0);
+    std::copy(full, full + block_, time_.begin());
     std::fill(time_.begin() + (std::ptrdiff_t) block_, time_.end(), 0.0f);
     head_ = head_ == 0 ? partitions_ - 1 : head_ - 1;
     float* xr = &fdlRe_[head_ * row_];
     float* xi = &fdlIm_[head_ * row_];
     fft_->realForward(time_.data(), xr, xi);
+    transformed_ += 2 * block_;
     // ...times partition 0, onto the sum the period built.
     multiplyAccumulate(xr, xi, &irRe_[0], &irIm_[0]);
     ++workThisCall_;
+    // Aside for inverse(): the next block's sum starts empty, and reads the
+    // delay line from the block just transformed (partition 1) backwards.
     std::copy(accRe_.begin(), accRe_.begin() + (std::ptrdiff_t) bins_, binRe_.begin());
     std::copy(accIm_.begin(), accIm_.begin() + (std::ptrdiff_t) bins_, binIm_.begin());
-    fft_->realInverse(binRe_.data(), binIm_.data(), time_.data());
-    // 2P samples of output, the first of them due `offset_` after the
-    // block's first input sample: added into the ring, overlap included.
-    const uint64_t start = time - block_ + offset_;
-    for (size_t i = 0; i < 2 * block_; ++i) ring[(size_t) (start + i) & ringMask] += time_[i];
-    // The next block's sum starts empty, and reads the delay line from the
-    // block just completed (partition 1) backwards.
     std::fill(accRe_.begin(), accRe_.end(), 0.0f);
     std::fill(accIm_.begin(), accIm_.end(), 0.0f);
     nextPartition_ = 1;
     slice_ = 0;
+  }
+
+  /** 2P samples of the block's output, overlap included. */
+  void inverse() {
+    outputSlot_ = outputSlot_ == 2 ? 0 : outputSlot_ + 1;
+    fft_->realInverse(binRe_.data(), binIm_.data(), output_.data() + outputSlot_ * 2 * block_);
+    transformed_ += 2 * block_;
   }
 
   /** Partitions [from, to) against the history blocks they meet: partition
@@ -244,23 +303,27 @@ private:
     }
   }
 
-  size_t block_ = 0, offset_ = 0, bins_ = 0, row_ = 0, partitions_ = 0, slices_ = 1;
+  size_t block_ = 0, headBlock_ = 0, bins_ = 0, row_ = 0, partitions_ = 0, slices_ = 1;
   const DynamicFft* fft_ = nullptr;
-  std::vector<float> irRe_, irIm_, fdlRe_, fdlIm_, accRe_, accIm_, time_, binRe_, binIm_, input_;
+  std::vector<float> irRe_, irIm_, fdlRe_, fdlIm_, accRe_, accIm_, time_, binRe_, binIm_, input_, output_;
   size_t head_ = 0, fill_ = 0, nextPartition_ = 1, slice_ = 0;
-  size_t workThisCall_ = 0, peakWork_ = 0;
+  size_t filling_ = 0;                    // where in input_ the block now filling starts
+  size_t age_ = 0;                        // boundaries since the last block filled
+  size_t forwardAt_ = 0, inverseAt_ = 0;  // the ages its transforms are done at
+  bool forwardDue_ = false, inverseDue_ = false;
+  size_t outputSlot_ = 2;
+  size_t workThisCall_ = 0, peakWork_ = 0, transformed_ = 0;
 };
 
-/** One channel's convolution: the FIR head, the stages, and the ring their
- *  outputs are summed in. */
+/** One channel's convolution: the FIR head, the stages, and the sum of their
+ *  outputs for the head block now playing. */
 class Channel {
 public:
   void build(const float* ir, size_t length, const ConvolutionOptions& options,
-             const std::vector<std::unique_ptr<DynamicFft>>& ffts) {
+             const std::vector<std::unique_ptr<DynamicFft>>& ffts, size_t turn) {
     const size_t p0 = options.headBlock;
     zeroLatency_ = options.zeroLatency;
     head_ = p0;
-    const size_t delay = zeroLatency_ ? 0 : p0;
     // The FIR head: the first p0 taps, in the order the history is read
     // (newest first), so the sum is one dot product.
     fir_.assign(zeroLatency_ ? p0 : 0, 0.0f);
@@ -268,25 +331,21 @@ public:
     history_.assign(2 * p0, 0.0f);
     // Gardner's plan: two partitions a size, doubling, up to maxBlock.
     stages_.clear();
-    size_t offset = zeroLatency_ ? p0 : 0, block = p0, ringNeed = 4 * p0;
+    size_t offset = zeroLatency_ ? p0 : 0, block = p0;
     for (size_t index = 0; offset < length; ++index) {
       const size_t take = block >= options.maxBlock ? length - offset : (std::min)(length - offset, 2 * block);
       stages_.emplace_back();
-      stages_.back().build(ir + offset, take, block, offset + delay, ffts[index].get(), block / p0);
-      ringNeed = (std::max)(ringNeed, offset + delay + 2 * block + p0);
+      stages_.back().build(ir + offset, take, block, ffts[index].get(), block / p0, turn);
       offset += take;
       if (block < options.maxBlock) block *= 2;
     }
-    size_t ring = 1;
-    while (ring < ringNeed) ring <<= 1;
-    ring_.assign(ring, 0.0f);
-    mask_ = ring - 1;
+    tail_.assign(p0, 0.0f);
     reset();
   }
 
   void reset() {
     std::fill(history_.begin(), history_.end(), 0.0f);
-    std::fill(ring_.begin(), ring_.end(), 0.0f);
+    std::fill(tail_.begin(), tail_.end(), 0.0f);
     for (Stage& s : stages_) s.reset();
     time_ = 0;
     fill_ = 0;
@@ -309,9 +368,7 @@ public:
           history_[pos_] = history_[pos_ + head_] = x;
           y = simd::dot(fir_.data(), history_.data() + pos_, head_);
         }
-        const size_t at = (size_t) (time_ + i) & mask_;
-        y += ring_[at];
-        ring_[at] = 0.0f;
+        y += tail_[fill_ + i];
         out[done + i] = y;
       }
       time_ += chunk;
@@ -319,20 +376,47 @@ public:
       done += chunk;
       if (fill_ == head_) {
         fill_ = 0;
-        for (Stage& s : stages_) s.boundary(time_, ring_.data(), mask_);
+        for (Stage& s : stages_) s.boundary();
+        sumTail();
       }
     }
   }
 
   size_t stageCount() const { return stages_.size(); }
   const Stage& stage(size_t i) const { return stages_[i]; }
+  size_t pointsTransformed() const {
+    size_t points = 0;
+    for (const Stage& s : stages_) points += s.pointsTransformed();
+    return points;
+  }
 
 private:
+  /** What the stages play over the next head block. Added in the order the
+   *  input blocks ended, and the shorter first of two that ended together:
+   *  the order they were added in when each was computed at its end, so the
+   *  sum rounds as it did. */
+  void sumTail() {
+    std::fill(tail_.begin(), tail_.end(), 0.0f);
+    if (stages_.empty()) return;
+    size_t s = stages_.size() - 1;
+    add(stages_[s].olderOutput(time_));
+    for (; s > 0; --s) {
+      const float* longer = stages_[s].newerOutput(time_);
+      const float* shorter = stages_[s - 1].olderOutput(time_);
+      const bool together = ((time_ + head_) & stages_[s - 1].block()) == 0;
+      add(together ? shorter : longer);
+      add(together ? longer : shorter);
+    }
+    add(stages_[0].newerOutput(time_));
+  }
+  void add(const float* x) {
+    for (size_t i = 0; i < tail_.size(); ++i) tail_[i] += x[i];
+  }
+
   bool zeroLatency_ = true;
   size_t head_ = 64;
-  std::vector<float> fir_, history_, ring_;
+  std::vector<float> fir_, history_, tail_;
   std::vector<Stage> stages_;
-  size_t mask_ = 0;
   uint64_t time_ = 0;
   size_t fill_ = 0, pos_ = 0;
 };
@@ -367,7 +451,11 @@ public:
       if (block >= options_.maxBlock) break;
     }
     channels_.resize(n);
-    for (size_t c = 0; c < n; ++c) channels_[c].build(ir.channel(c), length_, options_, ffts_);
+    // Turns are taken across engines: those of a session's reverbs start
+    // together too, and so do the two of a crossfade.
+    static std::atomic<size_t> turns{0};
+    const size_t turn = turns.fetch_add(n, std::memory_order_relaxed);
+    for (size_t c = 0; c < n; ++c) channels_[c].build(ir.channel(c), length_, options_, ffts_, turn + c);
   }
 
   /** The output's latency in samples: 0 in zero-latency mode, the head
@@ -387,6 +475,13 @@ public:
   size_t stagePartitions(size_t i) const { return channels_[0].stage(i).partitions(); }
   size_t stagePeakPartitionsPerBoundary(size_t i) const {
     return channels_[0].stage(i).peakPartitionsPerBoundary();
+  }
+  /** The points of the transforms all channels did at the last head-block
+   *  boundary. For a test. */
+  size_t pointsTransformedAtBoundary() const {
+    size_t points = 0;
+    for (const convdetail::Channel& c : channels_) points += c.pointsTransformed();
+    return points;
   }
 
   /** [audio-thread] Silence everything in flight. No allocation. */

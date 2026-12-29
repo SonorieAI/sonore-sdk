@@ -716,7 +716,8 @@ const LV2_Descriptor kWorkerDescriptor = {
 // SONORE_LV2_STATE_RUNS, on cleanup, runs. It saves one property, and
 // schedules a job from every run(). Its activate() and deactivate() -- which
 // LV2 puts in the instantiation class, beside nothing else either -- count
-// as busy too, and SONORE_LV2_STATE_ACTIVATIONS counts activations.
+// as busy too, and SONORE_LV2_STATE_ACTIVATIONS counts activations. Nor may
+// they be called beside its save(), which takes a moment for that.
 
 struct StatePlugin {
   const WorkSchedule* schedule = nullptr;
@@ -725,6 +726,7 @@ struct StatePlugin {
   LV2_URID key = 0, type = 0;
   std::atomic<int> busy{0};      // inside run() or work()
   std::atomic<int> restoring{0}; // inside restore()
+  std::atomic<int> saving{0};    // inside save()
   std::atomic<int> overlaps{0};
   std::atomic<int> runs{0};
   std::atomic<int> activations{0};
@@ -783,6 +785,9 @@ LV2_State_Status saveStatePlugin(LV2_Handle h, LV2_State_Store_Function store, L
                                  uint32_t, const LV2_Feature* const*) {
   auto* p = static_cast<StatePlugin*>(h);
   const int32_t sample = 7;
+  p->saving.store(1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  p->saving.store(0);
   return store(handle, p->key, &sample, sizeof(sample), p->type,
                LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
 }
@@ -820,16 +825,16 @@ void cleanupState(LV2_Handle h) {
 }
 
 /** activate() and deactivate(): busy like run(), and an overlap if a
- *  restore() or a work() is under way -- any of them. */
+ *  restore(), a save() or a work() is under way -- any of them. */
 void instantiationClassCall(LV2_Handle h) {
   auto* p = static_cast<StatePlugin*>(h);
-  if (p->busy.fetch_add(1) != 0 || p->restoring.load()) p->overlaps.fetch_add(1);
+  if (p->busy.fetch_add(1) != 0 || p->restoring.load() || p->saving.load()) p->overlaps.fetch_add(1);
   // A spin, not a sleep: Windows sleeps a millisecond or more for any
   // request, and that is the audio thread's time here.
   const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(50);
   while (std::chrono::steady_clock::now() < until) {
   }
-  if (p->restoring.load()) p->overlaps.fetch_add(1);
+  if (p->restoring.load() || p->saving.load()) p->overlaps.fetch_add(1);
   p->busy.fetch_sub(1);
 }
 void activateState(LV2_Handle h) {

@@ -371,6 +371,24 @@ void testSpreadWork() {
                 "its %zu partitions arrive at most %zu at a boundary, not all at once", engine.stagePartitions(last),
                 peak);
   check(peak <= 2, what);
+
+  // Two stereo reverbs started together. All the transforms of all the block
+  // sizes used to be done at the end of the longest block, both channels'
+  // and both reverbs' at once: 261120 points there, and 512 at others.
+  ConvolutionEngine one(ir, 2, o), two(ir, 2, o);
+  size_t most = 0;
+  for (size_t i = 0; i < 4 * 8192; i += 64) {
+    size_t points = 0;
+    for (ConvolutionEngine* e : {&one, &two}) {
+      for (size_t c = 0; c < 2; ++c) e->process(c, x.data() + i, x.data() + i, 64);
+      points += e->pointsTransformedAtBoundary();
+    }
+    most = (std::max)(most, points);
+  }
+  std::snprintf(what, sizeof what,
+                "and never more than one 16384-point transform at a boundary: %zu points at most, for four channels",
+                most);
+  check(most >= 16384 && most < 16384 * 3 / 2, what);
 }
 
 // Where threads exist: WebAssembly without pthreads has no second thread to

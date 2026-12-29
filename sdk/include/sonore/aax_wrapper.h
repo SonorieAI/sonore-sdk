@@ -151,13 +151,15 @@ inline bool offersWidth(uint32_t channels) {
  *  the index IS a parameter's identity in every format and every saved
  *  session. "p0", "p1", ... -- well inside AAX's 31 characters. */
 inline const char* paramId(int index) {
-  static char ids[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1][12];
-  static bool ready = false;
-  if (!ready) {
-    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) std::snprintf(ids[i], sizeof(ids[i]), "p%d", i);
-    ready = true;
-  }
-  return index >= 0 && index < SONORE_NUM_PARAMS ? ids[index] : "";
+  struct Ids {
+    char text[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1][12];
+  };
+  static const Ids ids = [] { // whole before any thread sees them
+    Ids made = {};
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) std::snprintf(made.text[i], sizeof(made.text[i]), "p%d", i);
+    return made;
+  }();
+  return index >= 0 && index < SONORE_NUM_PARAMS ? ids.text[index] : "";
 }
 
 /** "p12" back to 12; -1 for anything else, the master bypass included. */
