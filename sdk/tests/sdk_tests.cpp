@@ -7774,6 +7774,24 @@ static void testAudioFiles() {
               std::equal(tonalMp3.samples.begin(), tonalMp3.samples.end(), all.samples.begin()),
           "...and one with more frames than its Info frame counts is read to its end");
     check(refuses(joined(two, bytesOf("refmono.mp3"))), "...while a stereo one and a mono one are refused");
+    // A Fraunhofer encoder's metadata frame has another mark, in another place,
+    // and was kept as a frame of silence: 26 ms before the first sound. In
+    // front of the frames here, without the Info frame and its trimming.
+    const size_t front = sonore::flacdetail::id3v2Length(one.data(), one.size());
+    const size_t length = (size_t) (sonore::codec::hdr_frame_bytes(&one[front], 0) + sonore::codec::hdr_padding(&one[front]));
+    const Bytes sound(one.begin() + (std::ptrdiff_t) (front + length), one.end());
+    sonore::WavData bare;
+    check(sonore::readMp3(sound.data(), sound.size(), &bare), "the frames of an MP3 read without their Info frame");
+    bool dropped = true;
+    for (const bool crc : {false, true}) {
+      Bytes vbri(length, 0);
+      std::copy_n(&one[front], 4, vbri.begin());
+      vbri[1] = (uint8_t) (crc ? vbri[1] & ~1 : vbri[1] | 1);
+      const uint8_t mark[] = {'V', 'B', 'R', 'I', 0, 1, 4, 0x31}; // and its version, and a delay of 1073
+      std::copy(std::begin(mark), std::end(mark), vbri.begin() + 36);
+      dropped = dropped && reads(joined(vbri, sound), {&bare});
+    }
+    check(dropped, "...and with a VBRI frame before them, the same and not a frame later");
 
     const Bytes song = bytesOf("ref.ogg");
     check(reads(joined(joined(song, song), song), {&ogg, &ogg, &ogg}), "an Ogg of three songs has all three");

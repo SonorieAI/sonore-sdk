@@ -966,6 +966,9 @@ inline bool readFile(const char* path, std::vector<uint8_t>* out) {
  * which ffmpeg writes too, as "Lavc" -- says how many samples of encoder
  * delay lead the audio and how many of padding follow it.
  *
+ * Fraunhofer's encoders put one of their own there, marked "VBRI", which is
+ * dropped all the same. Its delay is left in, as ffmpeg leaves it.
+ *
  * Returns false when the frame is ordinary audio. Otherwise `*frames` is the
  * audio frame count (0 if the tag does not say), and `*delay` / `*padding`
  * the samples to drop at either end, the decoder's own 529 included (0 when
@@ -976,6 +979,8 @@ inline bool mp3InfoTag(const uint8_t* frame, int size, uint32_t* frames, int* de
   *delay = 0;
   *padding = 0;
   if (size < 4) return false;
+  // 32 bytes after the header whatever the version, the channels or a CRC.
+  if (size >= 40 && std::memcmp(frame + 36, "VBRI", 4) == 0) return true;
   const bool mpeg1 = (frame[1] & 0x08) != 0;
   const bool mono = (frame[3] & 0xC0) == 0xC0;
   // After the header, the CRC if there is one, and the side information.

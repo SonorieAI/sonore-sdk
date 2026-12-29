@@ -665,6 +665,116 @@ void testEncodedSpan() {
     for (size_t i = 0; i < two.size(); ++i) placed = placed && two[i] == (float) (i % one.size());
   }
   check(placed, "three to eight channels of ALAC are put in a WAV's order");
+
+  // What Windows's resampler makes of a one in each channel, to two channels:
+  // read off it, in thousandths. The right is the left with the sides changed.
+  struct Fold {
+    uint32_t channels, lfe;
+    std::vector<int> left, right;
+    int mono;
+  };
+  const Fold folds[] = {{3, 9, {586, 0, 414}, {0, 586, 414}, 333},
+                        {4, 9, {414, 0, 293, 293}, {0, 414, 293, 293}, 250},
+                        {5, 9, {324, 0, 229, 277, 170}, {0, 324, 229, 170, 277}, 200},
+                        {6, 3, {314, 0, 222, 31, 268, 164}, {0, 314, 222, 31, 164, 268}, 192},
+                        {7, 3, {257, 0, 182, 26, 219, 134, 182}, {0, 257, 182, 26, 134, 219, 182}, 161},
+                        {8, 3, {223, 0, 158, 22, 190, 116, 206, 85}, {0, 223, 158, 22, 116, 190, 85, 206}, 139}};
+  bool levels = true, spread = true;
+  for (const Fold& f : folds) {
+    std::vector<float> ones((size_t) f.channels * f.channels, 0.0f);
+    for (size_t c = 0; c < f.channels; ++c) ones[c * f.channels + c] = 1.0f;
+    std::vector<float> two(f.channels * 2u), one(f.channels), more(f.channels * 9u, 5.0f);
+    foldWavOrder(ones.data(), f.channels, f.channels, two.data(), 2);
+    foldWavOrder(ones.data(), f.channels, f.channels, one.data(), 1);
+    foldWavOrder(ones.data(), f.channels, f.channels, more.data(), 9);
+    for (size_t c = 0; c < f.channels; ++c) {
+      const float mono = (float) f.mono * (c == f.lfe ? 0.0002f : 0.001f);
+      levels = levels && std::fabs(two[c * 2] - (float) f.left[c] * 0.001f) < 0.0015f &&
+               std::fabs(two[c * 2 + 1] - (float) f.right[c] * 0.001f) < 0.0015f && std::fabs(one[c] - mono) < 0.0015f;
+      for (size_t o = 0; o < 9; ++o) spread = spread && more[c * 9 + o] == (o == c ? 1.0f : 0.0f);
+    }
+  }
+  check(levels, "...and folded to two and to one at the levels Windows has");
+  check(spread, "...and to more, each stays where it is");
+  check(canFoldWavOrder(6, 2) && canFoldWavOrder(6, 1) && canFoldWavOrder(6, 6) && canFoldWavOrder(3, 8) &&
+            !canFoldWavOrder(6, 4) && !canFoldWavOrder(6, 0) && !canFoldWavOrder(9, 2),
+        "...and not to a number in between");
+}
+
+/** Where a film begins in its picture's track and in its sound's. */
+void testTrackStarts() {
+  section("where a film begins in its tracks");
+  using namespace sonore::sysaudiodetail;
+  TrackStart picture, sound;
+  const auto read = [&](const std::vector<uint8_t>& bytes) {
+    std::vector<uint8_t> moov;
+    return readMoov(writeM4a("starts.mp4", bytes).c_str(), &moov) &&
+           trackStartsIn(moov.data(), moov.size(), &picture, &sound);
+  };
+  const auto is = [](const TrackStart& s, double begin, double at, bool counted) {
+    return std::fabs(s.begin - begin) < 1e-9 && std::fabs(s.at - at) < 1e-9 && s.counted == counted;
+  };
+  // Each edit list has an empty edit of 0.2 s and a piece that begins at 1024.
+  const std::vector<uint8_t> film = fromHex(mp4files::kReorderedMp4);
+  const double pictures = 1024.0 / 12800.0, sounds = 1024.0 / 48000.0;
+  check(read(film) && is(picture, pictures, 0.2, true) && is(sound, sounds, 0.2, true), "of tracks that come in late");
+  const size_t first = findIn(film, "elst") + 4, second = first + 4 + findIn({film.begin() + (std::ptrdiff_t) first + 4, film.end()}, "elst") + 4;
+  // The list at `at` with its piece alone, and that at `from`.
+  const auto alone = [](std::vector<uint8_t>& m, size_t at, uint32_t from) {
+    put32(m, at + 4, 1);
+    put32(m, at + 8, 480);
+    put32(m, at + 12, from);
+  };
+  std::vector<uint8_t> m = film;
+  alone(m, first, 1024);
+  alone(m, second, 1024);
+  const std::vector<uint8_t> plain = m;
+  check(read(m) && is(picture, pictures, 0.0, false) && is(sound, sounds, 0.0, false), "of an encoder that reorders");
+  check(read(withFragments(m)) && is(picture, pictures, 0.0, true) && is(sound, sounds, 0.0, true),
+        "of a file in fragments, whose times have it off already");
+  alone(m, first, 1024 + 2560);
+  check(read(m) && is(picture, 0.28, 0.0, false) && is(sound, sounds, 0.0, false), "of one that was cut");
+  alone(m, first, 40000);
+  check(!read(m) && is(picture, 0.0, 0.0, false) && is(sound, 0.0, 0.0, false), "nothing where it is past the end, of either");
+  // What Media Foundation plays as it is written.
+  const auto left = [&](const std::vector<uint8_t>& bytes) {
+    return read(bytes) && is(picture, 0.0, 0.0, false) && is(sound, sounds, 0.0, false);
+  };
+  m = plain;
+  put32(m, first + 16, 0x8000);
+  bool theirs = left(m); // at half its speed
+  m = plain;
+  put32(m, first + 12, 0xffffffffu);
+  theirs = theirs && left(m); // all of it empty
+  m = plain;
+  put32(m, first + 4, 2);
+  theirs = theirs && left(m); // two pieces
+  put32(m, first + 4, 3);
+  theirs = theirs && left(m); // more than there is room for
+  check(theirs, "a list of another kind is Media Foundation's own, and the sound's is not");
+  m = film;
+  put32(m, first + 8, 480);
+  check(!read(m), "nothing where the wait is as long as the film");
+  // The two tracks made two of a kind, which do not begin alike.
+  m = plain;
+  std::memcpy(&m[findIn(m, "soun")], "vide", 4);
+  check(!read(m) && is(picture, 0.0, 0.0, false), "nothing where two of a kind differ");
+  check(!read(fromHex(mp4files::kReorderedMkv)), "and nothing of a file that is no MP4");
+  bool sane = true;
+  std::mt19937 rng(11);
+  const size_t moov = findIn(film, "moov") - 4;
+  for (int i = 0; i < 20000; ++i) {
+    m = i & 1 ? plain : film;
+    if (i % 5 == 0) m = withFragments(m);
+    m.erase(m.begin(), m.begin() + (std::ptrdiff_t) (moov + 8));
+    for (int n = 1 + (int) (rng() % 4); n > 0; --n) m[rng() % m.size()] = (uint8_t) (rng() % 3 ? rng() : 0xff);
+    if (rng() % 4 == 0) m.resize(rng() % m.size());
+    const bool told = trackStartsIn(m.data(), m.size(), &picture, &sound);
+    for (const TrackStart& s : {picture, sound})
+      sane = sane && std::isfinite(s.begin) && std::isfinite(s.at) && s.begin >= 0.0 && s.at >= 0.0 &&
+             (told || (s.begin == 0.0 && s.at == 0.0));
+  }
+  check(sane, "...nor of a damaged one, anything but a time");
 }
 
 // ── sections ────────────────────────────────────────────────────────────────
@@ -1829,6 +1939,7 @@ int realMain(const std::vector<std::string>& args) {
 
   std::printf("audio_io_test\n");
   testEncodedSpan();
+  testTrackStarts();
   testSystemDecoders(corruptIterations);
   testLame();
   testThumbnailCache();

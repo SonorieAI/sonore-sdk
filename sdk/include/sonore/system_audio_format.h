@@ -136,6 +136,25 @@ template <typename Visit> inline void eachMp4Box(const uint8_t* p, size_t size, 
   }
 }
 
+inline bool isMp4Box(const uint8_t* type, const char* name) { return std::memcmp(type, name, 4) == 0; }
+
+/** The units a second is counted in, of an mvhd or an mdhd box: two times of 32
+ *  bits or 64 before it. 0 where the box is too short to say. */
+inline uint32_t mp4Timescale(const uint8_t* body, size_t size) {
+  const size_t at = size > 0 && body[0] == 1 ? 20 : 12;
+  return size >= at + 4 ? mp4U32(body + at) : 0u;
+}
+
+/** How long a track's samples are together, of an stts box, in the track's units. */
+inline uint64_t mp4SamplesLength(const uint8_t* body, size_t size) {
+  uint64_t length = 0;
+  if (size < 8) return length;
+  const uint64_t runs = (std::min)((uint64_t) mp4U32(body + 4), (uint64_t) (size - 8) / 8);
+  for (uint64_t i = 0; i < runs && length < (uint64_t) 1 << 62; ++i)
+    length += (uint64_t) mp4U32(body + 8 + i * 8) * mp4U32(body + 12 + i * 8);
+  return length;
+}
+
 /** iTunes's own note of the same, in files from before it wrote edit lists: a
  *  text of hexadecimal numbers, of which the second is the run-up, the third
  *  the filling and the fourth what is between them. */
@@ -208,12 +227,7 @@ constexpr uint64_t kMp3DecoderDelay = 528;
  * cut and which is played whole, as it was.
  */
 inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
-  const auto is = [](const uint8_t* type, const char* name) { return std::memcmp(type, name, 4) == 0; };
-  // mvhd and mdhd both: two times of 32 bits or 64 before it.
-  const auto timescale = [](const uint8_t* body, size_t n) {
-    const size_t at = n > 0 && body[0] == 1 ? 20 : 12;
-    return n >= at + 4 ? mp4U32(body + at) : 0u;
-  };
+  const auto is = isMp4Box;
   struct Track {
     bool sound = false, aac = false, mp3 = false;
     uint32_t rate = 0;
@@ -225,7 +239,7 @@ inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
   bool fragments = false;
   Track track; // the last sound track, which is to be the only one
   eachMp4Box(moov, size, [&](const uint8_t* type, const uint8_t* body, size_t n) {
-    if (is(type, "mvhd")) movieRate = timescale(body, n);
+    if (is(type, "mvhd")) movieRate = mp4Timescale(body, n);
     if (is(type, "mvex")) fragments = true;
     if (!is(type, "trak")) return;
     Track t;
@@ -237,13 +251,10 @@ inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
         t.aac = codec == 0 || codec == 0x40 || (codec >= 0x66 && codec <= 0x68);
         t.mp3 = codec == 0x69 || codec == 0x6B;
       }
-      if (!is(what, "stts") || bytes < 8) return;
-      const uint64_t runs = (std::min)((uint64_t) mp4U32(b + 4), (uint64_t) (bytes - 8) / 8);
-      for (uint64_t i = 0; i < runs && t.samples < (uint64_t) 1 << 62; ++i)
-        t.samples += (uint64_t) mp4U32(b + 8 + i * 8) * mp4U32(b + 12 + i * 8);
+      if (is(what, "stts")) t.samples += mp4SamplesLength(b, bytes);
     };
     const auto media = [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
-      if (is(what, "mdhd")) t.rate = timescale(b, bytes);
+      if (is(what, "mdhd")) t.rate = mp4Timescale(b, bytes);
       if (is(what, "hdlr") && bytes >= 12) t.sound = is(b + 8, "soun");
       if (is(what, "minf"))
         eachMp4Box(b, bytes, [&](const uint8_t* inner, const uint8_t* c, size_t m) {
@@ -312,8 +323,112 @@ inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
   return true;
 }
 
-/** The same for the file at `path`: false for one that is not an MP4. */
-inline bool encodedSpanOf(const char* path, EncodedSpan* out) {
+/** Where in a film's track its picture or its sound begins, and when that is to
+ *  be seen or heard: `begin` seconds into what the track holds, `at` seconds
+ *  into the film. `counted` where Media Foundation's times are from `begin` on
+ *  already, with 0 for everything before it, and otherwise they are from the
+ *  first thing the track holds. */
+struct TrackStart {
+  double begin = 0.0, at = 0.0;
+  bool counted = false;
+};
+
+/**
+ * Both, from the edit lists in the `size` bytes of an MP4's moov box. An encoder
+ * that reorders its pictures has the first one a frame or two into the track, a
+ * film cut without encoding it again has what was cut off before it, and an
+ * empty edit is a track that comes in late.
+ *
+ * Only of what Media Foundation leaves undone, which was measured: it passes over
+ * a list of one piece, unless the file is in fragments, and of an empty edit with
+ * one piece after it goes by the piece and not by the wait. Any other list, of
+ * several pieces or at another speed, it plays as it is written, and that track
+ * is at 0 here.
+ *
+ * False, and both at 0, where which it is cannot be told: a list that begins past
+ * the end, and tracks of a kind that do not begin alike, of which the system has
+ * its own way to choose. One of the two put right alone would be out of step.
+ */
+inline bool trackStartsIn(const uint8_t* moov, size_t size, TrackStart* picture, TrackStart* sound) {
+  struct Track {
+    bool picture = false, sound = false, waits = false;
+    uint32_t rate = 0;
+    uint64_t samples = 0, begin = 0, wait = 0;
+  };
+  *picture = *sound = TrackStart();
+  uint32_t movieRate = 0;
+  uint64_t movieLength = 0;
+  bool fragments = false;
+  std::vector<Track> tracks;
+  eachMp4Box(moov, size, [&](const uint8_t* type, const uint8_t* body, size_t n) {
+    if (isMp4Box(type, "mvhd") && n >= 32) {
+      movieRate = mp4Timescale(body, n);
+      movieLength = body[0] == 1 ? mp4U64(body + 24) : mp4U32(body + 16);
+    }
+    if (isMp4Box(type, "mvex")) fragments = true;
+    if (!isMp4Box(type, "trak")) return;
+    Track t;
+    const auto media = [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (isMp4Box(what, "mdhd")) t.rate = mp4Timescale(b, bytes);
+      if (isMp4Box(what, "hdlr") && bytes >= 12) {
+        t.picture = isMp4Box(b + 8, "vide");
+        t.sound = isMp4Box(b + 8, "soun");
+      }
+      if (isMp4Box(what, "minf"))
+        eachMp4Box(b, bytes, [&](const uint8_t* inner, const uint8_t* c, size_t m) {
+          if (isMp4Box(inner, "stbl"))
+            eachMp4Box(c, m, [&](const uint8_t* table, const uint8_t* d, size_t k) {
+              if (isMp4Box(table, "stts")) t.samples += mp4SamplesLength(d, k);
+            });
+        });
+    };
+    const auto edit = [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (!isMp4Box(what, "elst") || bytes < 8) return;
+      const bool wide = b[0] == 1;
+      const size_t entry = wide ? 20 : 12;
+      const uint32_t entries = mp4U32(b + 4);
+      if (entries < 1 || entries > 2 || (bytes - 8) / entry < entries) return;
+      const auto from = [&](const uint8_t* e) {
+        return wide ? (int64_t) mp4U64(e + 8) : (int64_t) (int32_t) mp4U32(e + 4);
+      };
+      const uint8_t* const first = b + 8;
+      const uint8_t* const piece = first + (entries - 1) * entry;
+      if (from(piece) < 0 || mp4U32(piece + entry - 4) != 0x10000 || (entries == 2 && from(first) != -1)) return;
+      t.begin = (uint64_t) from(piece);
+      t.waits = entries == 2;
+      t.wait = !t.waits ? 0 : wide ? mp4U64(first) : mp4U32(first);
+    };
+    eachMp4Box(body, n, [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (isMp4Box(what, "mdia")) eachMp4Box(b, bytes, media);
+      if (isMp4Box(what, "edts")) eachMp4Box(b, bytes, edit);
+    });
+    if (t.picture || t.sound) tracks.push_back(t);
+  });
+  TrackStart starts[2];
+  bool seen[2] = {};
+  for (const Track& t : tracks) {
+    // A fragmented file's tables hold its first piece or nothing.
+    if (t.rate == 0 || movieRate == 0 || (!fragments && t.begin > 0 && t.begin >= t.samples) ||
+        (t.wait > 0 && t.wait >= movieLength))
+      return false;
+    TrackStart start;
+    start.begin = (double) t.begin / t.rate;
+    start.at = (double) t.wait / movieRate;
+    start.counted = fragments || t.waits;
+    TrackStart& kept = starts[t.picture ? 0 : 1];
+    bool& before = seen[t.picture ? 0 : 1];
+    if (before && (kept.begin != start.begin || kept.at != start.at || kept.counted != start.counted)) return false;
+    kept = start;
+    before = true;
+  }
+  *picture = starts[0];
+  *sound = starts[1];
+  return true;
+}
+
+/** The moov box of the file at `path`, without its head: false for one that is
+ *  not an MP4. */
+inline bool readMoov(const char* path, std::vector<uint8_t>* out) {
   std::FILE* f = ::sonore::pathio::open(path, "rb");
   if (!f) return false;
   const auto seek = [f](uint64_t to) {
@@ -340,17 +455,22 @@ inline bool encodedSpanOf(const char* path, EncodedSpan* out) {
     if (length < headSize || length > (uint64_t) 1 << 62) break; // 0 is the rest of the file, and the last
     if (std::memcmp(head + 4, "moov", 4) == 0) {
       const uint64_t bytes = length - headSize;
-      std::vector<uint8_t> moov;
       found = bytes <= (uint64_t) 64 << 20 && ::sonore::pathio::ifMemoryAllows([&] {
-        moov.resize((size_t) bytes);
-        return std::fread(moov.data(), 1, moov.size(), f) == moov.size();
-      }) && encodedSpanIn(moov.data(), moov.size(), out);
+        out->resize((size_t) bytes);
+        return std::fread(out->data(), 1, out->size(), f) == out->size();
+      });
       break;
     }
     pos += length;
   }
   std::fclose(f);
   return found;
+}
+
+/** encodedSpanIn() for the file at `path`: false for one that is not an MP4. */
+inline bool encodedSpanOf(const char* path, EncodedSpan* out) {
+  std::vector<uint8_t> moov;
+  return readMoov(path, &moov) && encodedSpanIn(moov.data(), moov.size(), out);
 }
 
 /** Leave the encoded sound of what `samples` decoded to. As it is when that is
@@ -383,6 +503,55 @@ inline void alacToWavOrder(float* interleaved, size_t frames, uint32_t channels)
     std::memcpy(was, interleaved, (size_t) channels * sizeof(float));
     for (uint32_t c = 0; c < channels; ++c) interleaved[c] = was[kFrom[channels][c]];
   }
+}
+
+/** Whether foldWavOrder() below makes so many channels of so many. */
+inline bool canFoldWavOrder(uint32_t channels, uint32_t to) {
+  return to >= channels || (to >= 1 && to <= 2 && channels <= 8);
+}
+
+/**
+ * Three to eight channels in a WAV's order, as alacToWavOrder() leaves them, to
+ * one or two at the levels Windows folds the other formats at: measured on its
+ * resampler, which does it where the decoder does not. A back or side channel is
+ * turned into its own half of the picture, the LFE is a tenth, and all of it is
+ * scaled so that it cannot clip. To as many or more, each stays where it is.
+ */
+inline void foldWavOrder(const float* in, size_t frames, uint32_t channels, float* out, uint32_t to) {
+  // Left, right, centre, LFE, back left and right, back centre, and the two
+  // between the centre and the sides.
+  static const char* const kRoles[9] = {"", "", "", "LRC", "LRCb", "LRClr", "LRCWlr", "LRCWlrb", "LRCWlrcd"};
+  if (!canFoldWavOrder(channels, to)) return;
+  float level[2][8] = {};
+  if (to < channels) {
+    double all = 0.0;
+    for (uint32_t c = 0; c < channels; ++c) {
+      double left = 1.0, right = 0.0;
+      switch (kRoles[channels][c]) {
+        case 'R': left = 0.0, right = 1.0; break;
+        case 'C':
+        case 'b': left = right = 0.7071; break;
+        case 'W': left = right = 0.1; break;
+        case 'l': left = 0.8526, right = 0.5225; break;
+        case 'r': left = 0.5225, right = 0.8526; break;
+        case 'c': left = 0.9239, right = 0.3827; break;
+        case 'd': left = 0.3827, right = 0.9239; break;
+        default: break;
+      }
+      if (to == 1) left = kRoles[channels][c] == 'W' ? 0.2 : 1.0;
+      level[0][c] = (float) left;
+      level[1][c] = (float) right;
+      all += left;
+    }
+    for (auto& side : level)
+      for (float& l : side) l = (float) (l / all);
+  }
+  for (size_t f = 0; f < frames; ++f, in += channels, out += to)
+    for (uint32_t o = 0; o < to; ++o) {
+      float sum = to >= channels && o < channels ? in[o] : 0.0f;
+      for (uint32_t c = 0; to < channels && c < channels; ++c) sum += level[o][c] * in[c];
+      out[o] = sum;
+    }
 }
 
 #if defined(_WIN32)
