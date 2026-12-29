@@ -368,8 +368,11 @@ static void folder() {
   const std::string sound = "<script>var a=new Audio();a.muted=true;a.preload='auto';"
                             "a.onerror=function(){say(-a.error.code)};a.onloadedmetadata=function(){";
   says("a sound loads", seconds, sound + "say(a.duration)};a.src='t.wav'</script>");
+  // WebKit now and then ends a jump made this early at 0, a sound from any web
+  // server too (3 in 120, macOS 15), and makes the next one. So it is asked again.
   says("and can be sought in", 15,
-       sound + "a.onseeked=function(){say(a.currentTime)};a.currentTime=15};a.src='t.wav'</script>");
+       sound + "var left=3;a.onseeked=function(){if(a.currentTime<1&&left--)setTimeout(function(){"
+               "a.currentTime=15},200);else say(a.currentTime)};a.currentTime=15};a.src='t.wav'</script>");
 }
 
 /** The pasteboard spells an accent as a character of its own. It is the same
