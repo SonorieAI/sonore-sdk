@@ -782,14 +782,16 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_test(NAME android_midi COMMAND android_midi_test)
 
     # Two iOS editors in one process, on a runtime of the test's own: the UIKit
-    # window as the iOS syntax checks read it, and run.
+    # window as the iOS syntax checks read it, and run. And the standalone app,
+    # taken through UIKit's life cycle.
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
       add_executable(uikit_window_test tests/uikit_window_test.cpp)
       target_link_libraries(uikit_window_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
       target_include_directories(uikit_window_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/au_shim")
       target_compile_options(uikit_window_test PRIVATE -U__linux__)
       target_compile_definitions(uikit_window_test PRIVATE __APPLE__=1
-        SONORE_APPLE_SYNTAX_CHECK=1 SONORE_IOS_SYNTAX_CHECK=1)
+        SONORE_APPLE_SYNTAX_CHECK=1 SONORE_IOS_SYNTAX_CHECK=1
+        SONORE_TEST_IOS_PLIST="${CMAKE_CURRENT_SOURCE_DIR}/cmake/iOS-App-Info.plist.in")
       # The window looks CoreGraphics up in the program by name.
       set_target_properties(uikit_window_test PROPERTIES ENABLE_EXPORTS ON)
       add_test(NAME uikit_window COMMAND uikit_window_test)

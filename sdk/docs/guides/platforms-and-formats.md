@@ -172,6 +172,11 @@ cmake -G Ninja -S . -B build-ios -DCMAKE_SYSTEM_NAME=iOS \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
 ```
 
+The app has UIKit's scene life cycle, which one built with the iOS 27 SDK must
+have to launch, and the `Info.plist` that is written for it declares its one
+scene. If you put an `Info.plist` of your own in its place, copy the
+`UIApplicationSceneManifest` from `sdk/cmake/iOS-App-Info.plist.in` into it.
+
 iOS 15 and later. Not yet: the software keyboard for a text field in the native
 editor, and VoiceOver.
 

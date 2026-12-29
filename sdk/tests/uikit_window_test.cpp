@@ -13,16 +13,55 @@
 // else. It proves which window a menu is put in; that UIKit shows it there is
 // for a device. x86-64 Linux only: objc_msgSend hands its arguments on
 // untouched, which takes a few lines of assembly.
+//
+// And the standalone app's life cycle (standalone_ios.h), told in the order
+// UIKit's documentation gives: launched, in front, in the background, its
+// scene taken away and another connected. It proves what the app does when
+// it is told those things, with scenes and without; that UIKit tells it them
+// is for a simulator.
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include <sonore/gfx/native_editor.h>
+
+// The app is an instrument: an effect asks for the microphone first.
+#define SONORE_BUILD_STANDALONE 1
+#define SONORE_STANDALONE_NO_MAIN 1
+#include <sonore/audio.h>
+#define SONORE_NUM_PARAMS 1
+struct SonoreDsp {
+  void prepare(const sonore::ProcessSpec&) {}
+  void process(sonore::AudioBlock<float>&, const float*) {}
+};
+#include <sonore/plugin.h>
+static const sonore::ParamInfo kAppParams[1] = {{"gain", "Gain", "dB", -60.0f, 6.0f, 0.0f, 0}};
+static const sonore::PluginDescriptor kDesc = [] {
+  sonore::PluginDescriptor d;
+  d.id = "com.sonorie.test.app";
+  d.name = "Sonore App";
+  d.vendor = "Sonorie";
+  d.params = kAppParams;
+  d.numParams = 1;
+  d.isInstrument = true;
+  return d;
+}();
+#include <sonore/formats.h>
+
+#include "temp_path.h"
 
 using namespace sonore::gfx;
 using uikit::CGPoint2;
@@ -46,6 +85,11 @@ struct View : objc_object {
   View* superview = nullptr;
   void* owner = nullptr;
   CGRect2 frame{};
+  // Of a window, its controller and its scene; of a controller, its view; of a
+  // scene's configuration, the class of its delegate.
+  View* content = nullptr;
+  id scene = nullptr;
+  Class delegateClass = nullptr;
 };
 
 std::vector<std::unique_ptr<View>> g_views; // kept to the end: release is not counted here
@@ -94,6 +138,75 @@ void setUpUIKit() {
   view->methods["removeFromSuperview"] = (void*) &viewRemove;
   view->methods["window"] = (void*) &viewWindow;
   makeClass("UIWindow", view);
+}
+
+// ── And of the rest of UIKit, for the app ──
+
+struct Insets { double top, left, bottom, right; };
+
+id self_(id self, SEL) { return self; }
+Insets notch(id, SEL) { return {47.0, 0.0, 34.0, 0.0}; }
+id sharedScreen(id, SEL) {
+  static View* screen = [] {
+    View* s = newView(objc_getClass("UIScreen"));
+    s->frame = CGRect2{{0.0, 0.0}, {390.0, 844.0}};
+    return s;
+  }();
+  return screen;
+}
+id initOnScene(id self, SEL, id scene) {
+  static_cast<View*>(self)->scene = scene;
+  static_cast<View*>(self)->frame = static_cast<View*>(scene)->frame;
+  return self;
+}
+void setScene(id self, SEL, id scene) { static_cast<View*>(self)->scene = scene; }
+id sceneOf(id self, SEL) { return static_cast<View*>(self)->scene; }
+void setContent(id self, SEL, id content) { static_cast<View*>(self)->content = static_cast<View*>(content); }
+id contentOf(id self, SEL) { return static_cast<View*>(self)->content; }
+/** On screen: the controller makes its view, and lays it out at the window's size. */
+void showOnScreen(id self, SEL) {
+  View* window = static_cast<View*>(self);
+  View* controller = window->content;
+  if (!controller) return;
+  if (!controller->content) uikit::send<void>(controller, "loadView");
+  controller->content->superview = window;
+  controller->content->frame = CGRect2{{0.0, 0.0}, window->frame.size};
+  uikit::send<void>(controller, "viewDidLayoutSubviews");
+}
+id makeConfiguration(id c, SEL, id, id) { return newView((Class) c); }
+void setDelegateClass(id self, SEL, Class c) { static_cast<View*>(self)->delegateClass = c; }
+id roleOf(id self, SEL) { return static_cast<View*>(self)->scene; }
+BOOL yes(id, SEL) { return YES; }
+
+void setUpApp() {
+  Class view = objc_getClass("UIView");
+  view->methods["safeAreaInsets"] = (void*) &notch;
+  Class window = objc_getClass("UIWindow");
+  window->methods["initWithWindowScene:"] = (void*) &initOnScene;
+  window->methods["setWindowScene:"] = (void*) &setScene;
+  window->methods["windowScene"] = (void*) &sceneOf;
+  window->methods["setRootViewController:"] = (void*) &setContent;
+  window->methods["makeKeyAndVisible"] = (void*) &showOnScreen;
+  Class responder = makeClass("UIResponder", nullptr);
+  responder->methods["alloc"] = (void*) &viewAlloc;
+  responder->methods["init"] = (void*) &self_;
+  Class controller = makeClass("UIViewController", responder);
+  controller->methods["setView:"] = (void*) &setContent;
+  controller->methods["view"] = (void*) &contentOf;
+  Class screen = makeClass("UIScreen", nullptr);
+  screen->methods["mainScreen"] = (void*) &sharedScreen;
+  screen->methods["bounds"] = (void*) &viewFrame;
+  Class scene = makeClass("UIWindowScene", nullptr);
+  scene->methods["coordinateSpace"] = (void*) &self_;
+  scene->methods["bounds"] = (void*) &viewFrame;
+  makeClass("UISceneSession", nullptr)->methods["role"] = (void*) &roleOf;
+  Class configuration = makeClass("UISceneConfiguration", nullptr);
+  configuration->methods["configurationWithName:sessionRole:"] = (void*) &makeConfiguration;
+  configuration->methods["setDelegateClass:"] = (void*) &setDelegateClass;
+  Class session = makeClass("AVAudioSession", nullptr);
+  session->methods["sharedInstance"] = (void*) &viewAlloc;
+  session->methods["setCategory:mode:options:error:"] = (void*) &yes;
+  session->methods["setActive:error:"] = (void*) &yes;
 }
 
 } // namespace
@@ -169,10 +282,99 @@ void CGImageCreate() {}
 void CGImageRelease() {}
 }
 
-CFStringRef CFStringCreateWithCString(CFAllocatorRef, const char*, CFStringEncoding) { return nullptr; }
+// A CFString is its text, as the shim's CFSTR has it.
+CFStringRef CFStringCreateWithCString(CFAllocatorRef, const char* text, CFStringEncoding) {
+  static std::deque<std::string> kept;
+  kept.emplace_back(text);
+  return CFSTR(kept.back().c_str());
+}
+Boolean CFStringGetCString(CFStringRef s, char* out, CFIndex size, CFStringEncoding) {
+  std::snprintf(out, (size_t) size, "%s", (const char*) (const void*) s);
+  return 1;
+}
+CFIndex CFStringGetLength(CFStringRef s) { return (CFIndex) std::strlen((const char*) (const void*) s); }
+CFIndex CFStringGetMaximumSizeForEncoding(CFIndex length, CFStringEncoding) { return 4 * length; }
 CFTypeRef CFAutorelease(CFTypeRef object) { return object; }
 void CFRelease(CFTypeRef) {}
 CFDataRef CFDataCreate(CFAllocatorRef, const UInt8*, CFIndex) { return nullptr; }
+
+
+// ── What the app calls beside UIKit: a RemoteIO that counts, and no keyboard ──
+
+namespace {
+bool g_infoPlistHasScenes = false; // UIApplicationSceneManifest is in the app's Info.plist
+bool g_playing = false;            // RemoteIO is running
+std::function<void(id app)> g_life; // what happens to the app after it was made
+} // namespace
+
+extern "C" {
+Method class_getInstanceMethod(Class, SEL) { return nullptr; }
+IMP method_getImplementation(Method) { return nullptr; }
+BOOL class_addProtocol(Class, Protocol*) { return YES; }
+Protocol* objc_getProtocol(const char*) { return nullptr; }
+const char* class_getName(Class c) { return c->name.c_str(); }
+int UIApplicationMain(int, char*[], void*, void* delegateName) {
+  g_life(newView(objc_getClass((const char*) delegateName)));
+  return 0;
+}
+}
+const CFRunLoopMode kCFRunLoopDefaultMode = CFSTR("kCFRunLoopDefaultMode");
+const CFRunLoopMode kCFRunLoopCommonModes = CFSTR("kCFRunLoopCommonModes");
+const CFStringRef kMIDIPropertyDisplayName = CFSTR("displayName");
+CFBundleRef CFBundleGetMainBundle() { return (CFBundleRef) (void*) &g_infoPlistHasScenes; }
+CFTypeRef CFBundleGetValueForInfoDictionaryKey(CFBundleRef, CFStringRef key) {
+  const bool scenes = std::strcmp((const char*) (const void*) key, "UIApplicationSceneManifest") == 0;
+  return scenes && g_infoPlistHasScenes ? key : nullptr;
+}
+CFTypeID CFGetTypeID(CFTypeRef) { return 0; }
+CFTypeID CFNumberGetTypeID() { return 1; }
+Boolean CFNumberGetValue(CFNumberRef, CFNumberType, void*) { return 0; }
+const void* CFDictionaryGetValue(CFDictionaryRef, const void*) { return nullptr; }
+CFNotificationCenterRef CFNotificationCenterGetLocalCenter() { return nullptr; }
+void CFNotificationCenterAddObserver(CFNotificationCenterRef, const void*, CFNotificationCallback, CFStringRef,
+                                     const void*, CFNotificationSuspensionBehavior) {}
+void CFNotificationCenterRemoveEveryObserver(CFNotificationCenterRef, const void*) {}
+CFAbsoluteTime CFAbsoluteTimeGetCurrent() { return 0.0; }
+CFRunLoopRef CFRunLoopGetMain() { return nullptr; }
+CFRunLoopRunResult CFRunLoopRunInMode(CFRunLoopMode, CFTimeInterval, Boolean) { return 0; }
+CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef, CFAbsoluteTime, CFTimeInterval, CFOptionFlags, CFIndex,
+                                       CFRunLoopTimerCallBack, CFRunLoopTimerContext*) {
+  return nullptr;
+}
+void CFRunLoopAddTimer(CFRunLoopRef, CFRunLoopTimerRef, CFRunLoopMode) {}
+AudioComponent AudioComponentFindNext(AudioComponent, const AudioComponentDescription*) {
+  return (AudioComponent) (void*) &g_playing;
+}
+OSStatus AudioComponentInstanceNew(AudioComponent, AudioComponentInstance* out) {
+  *out = (AudioComponentInstance) (void*) &g_playing;
+  return noErr;
+}
+OSStatus AudioComponentInstanceDispose(AudioComponentInstance) { return noErr; }
+OSStatus AudioUnitSetProperty(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void*, UInt32) {
+  return noErr;
+}
+OSStatus AudioUnitInitialize(AudioUnit) { return noErr; }
+OSStatus AudioUnitUninitialize(AudioUnit) { return noErr; }
+OSStatus AudioUnitRender(AudioUnit, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32, UInt32,
+                         AudioBufferList*) {
+  return noErr;
+}
+OSStatus AudioOutputUnitStart(AudioUnit) {
+  g_playing = true;
+  return noErr;
+}
+OSStatus AudioOutputUnitStop(AudioUnit) {
+  g_playing = false;
+  return noErr;
+}
+OSStatus MIDIClientCreate(CFStringRef, MIDINotifyProc, void*, MIDIClientRef*) { return -1; }
+OSStatus MIDIClientDispose(MIDIClientRef) { return noErr; }
+OSStatus MIDIInputPortCreate(MIDIClientRef, CFStringRef, MIDIReadProc, void*, MIDIPortRef*) { return -1; }
+OSStatus MIDIPortConnectSource(MIDIPortRef, MIDIEndpointRef, void*) { return -1; }
+OSStatus MIDIPortDispose(MIDIPortRef) { return noErr; }
+ItemCount MIDIGetNumberOfSources() { return 0; }
+MIDIEndpointRef MIDIGetSource(ItemCount) { return 0; }
+OSStatus MIDIObjectGetStringProperty(MIDIObjectRef, CFStringRef, CFStringRef*) { return -1; }
 
 // ── The test ─────────────────────────────────────────────────────────────────
 
@@ -184,9 +386,136 @@ static void check(bool ok, const char* what) {
 
 static id windowOf(void* view) { return view ? viewWindow((id) view, nullptr) : nullptr; }
 
+// ── The app ──────────────────────────────────────────────────────────────────
+
+namespace app = sonore::standalone::iosapp;
+
+/** The app from its first call to `life`, in a process of its own: there is one
+ *  app to a process, and it keeps what it makes. */
+static void runTheApp(bool scenesInInfoPlist, const std::function<void(id)>& life) {
+  std::fflush(stdout);
+  const pid_t child = fork();
+  if (child == 0) {
+    g_failures = 0;
+    setUpApp();
+    g_infoPlistHasScenes = scenesInInfoPlist;
+    g_life = life;
+    static sonore::standalone::App theApp;
+    sonore::standalone::Options opt;
+    opt.fresh = true;
+    app::runApp(theApp, opt);
+    std::fflush(stdout);
+    _exit(g_failures < 100 ? g_failures : 100);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  const bool ended = child > 0 && WIFEXITED(status);
+  check(ended, "the app ran to its end");
+  if (ended) g_failures += WEXITSTATUS(status);
+}
+
+static View* theWindow() { return static_cast<View*>(app::rt().window); }
+static bool editorIn(View* window) {
+  sonore::clapwrap::Instance& inst = app::rt().app->instance;
+  return window && inst.guiCreated && inst.guiIsNative && windowOf(inst.nativeEditor.handle()) == window;
+}
+/** The gain is moved: is it in the session's file, which held another before? */
+static bool keeps(float gain, const std::function<void()>& what) {
+  app::rt().app->instance.params[0] = gain;
+  what();
+  std::vector<uint8_t> file, now;
+  return sonore::standalone::readSession(sonore::standalone::sessionPath(), file) &&
+         sonore::clapwrap::captureStateBlob(&app::rt().app->instance, now) && !file.empty() && file == now;
+}
+static View* newScene(double width, double height) {
+  View* scene = newView(objc_getClass("UIWindowScene"));
+  scene->frame = CGRect2{{0.0, 0.0}, {width, height}};
+  return scene;
+}
+static void launch(id delegate) {
+  uikit::send<BOOL>(delegate, "application:didFinishLaunchingWithOptions:", (id) nil, (id) nil);
+}
+/** The delegate UIKit makes for a new scene of `role`: the class the app names. */
+static View* delegateFor(id appDelegate, const char* role) {
+  View* session = newView(objc_getClass("UISceneSession"));
+  session->scene = (id) CFSTR(role);
+  View* configuration = static_cast<View*>(uikit::send<id>(
+      appDelegate, "application:configurationForConnectingSceneSession:options:", (id) nil, (id) session, (id) nil));
+  return configuration && configuration->delegateClass ? newView(configuration->delegateClass) : nullptr;
+}
+
+static void testTheApp() {
+  std::printf("ios app: launch, background, and a scene taken away\n");
+  setenv("HOME", sonoretest::tempDir().c_str(), 1);
+  static const char* const kWindowRole = "UIWindowSceneSessionRoleApplication";
+
+  // The Info.plist sonore_add_standalone writes names the scene's delegate,
+  // and iOS keeps that name with the scene: it is one the app registers.
+  std::ifstream plistFile(SONORE_TEST_IOS_PLIST);
+  std::stringstream plist;
+  plist << plistFile.rdbuf();
+  const std::string text = plist.str();
+  check(text.find("<key>UIApplicationSceneManifest</key>") != std::string::npos &&
+            text.find(std::string("<key>") + kWindowRole + "</key>") != std::string::npos &&
+            text.find("<key>UISceneDelegateClassName</key>\n          <string>SonoreSceneDelegate</string>") !=
+                std::string::npos,
+        "the app's Info.plist declares its scene");
+
+  runTheApp(true, [](id delegate) {
+    check(objc_getClass("SonoreSceneDelegate") != nullptr, "the class it names is there when UIKit starts");
+    launch(delegate);
+    check(!theWindow() && !g_playing, "launched, it waits for its scene");
+    check(!delegateFor(delegate, "UIWindowSceneSessionRoleExternalDisplay"), "an external display is left to iOS");
+    id scenes = delegateFor(delegate, kWindowRole);
+    check(scenes && ((View*) scenes)->isa == objc_getClass("SonoreSceneDelegate"), "a new scene gets that delegate");
+    View* first = newScene(390.0, 844.0);
+    uikit::send<void>(scenes, "scene:willConnectToSession:options:", (id) first, (id) nil, (id) nil);
+    View* const window = theWindow();
+    check(window && window->scene == first && editorIn(window), "its window is the scene's, with the editor in it");
+    check(!g_playing, "and nothing sounds before it is in front");
+    uikit::send<void>(scenes, "sceneDidBecomeActive:", (id) first);
+    check(g_playing, "in front, it sounds");
+    check(keeps(-6.0f, [&] { uikit::send<void>(scenes, "sceneDidEnterBackground:", (id) first); }),
+          "in the background the sound is saved");
+    check(!g_playing, "and stops");
+    uikit::send<void>(scenes, "sceneDidBecomeActive:", (id) first);
+    check(g_playing && theWindow() == window && editorIn(window), "in front again, it sounds");
+
+    check(keeps(-12.0f, [&] { uikit::send<void>(scenes, "sceneDidDisconnect:", (id) first); }),
+          "swiped away from the front, it is saved too");
+    check(!g_playing && window && !window->scene, "is silent, and lets go of the scene");
+    View* second = newScene(844.0, 390.0);
+    id again = delegateFor(delegate, kWindowRole);
+    uikit::send<void>(again, "scene:willConnectToSession:options:", (id) second, (id) nil, (id) nil);
+    uikit::send<void>(again, "sceneDidBecomeActive:", (id) second);
+    check(g_playing && theWindow() == window && window && window->scene == second && editorIn(window),
+          "come back to in another scene, the editor is in that one");
+    check(window && window->frame.size.width == 844.0 && window->frame.size.height == 390.0, "at its size");
+    uikit::send<void>(scenes, "sceneDidDisconnect:", (id) first);
+    check(g_playing && window && window->scene == second, "a scene that goes late takes nothing from it");
+  });
+
+  // An Info.plist of the developer's own, from before scenes.
+  runTheApp(false, [](id delegate) {
+    launch(delegate);
+    View* const window = theWindow();
+    check(editorIn(window) && window && !window->scene && g_playing, "with no scene declared it is up once launched");
+    uikit::send<void>(delegate, "applicationDidBecomeActive:", (id) nil);
+    check(theWindow() == window && g_playing, "and stays so in front");
+    check(keeps(-18.0f, [&] { uikit::send<void>(delegate, "applicationDidEnterBackground:", (id) nil); }) && !g_playing,
+          "in the background it is saved and silent");
+    View* scene = newScene(390.0, 844.0);
+    uikit::send<void>((id) delegateFor(delegate, kWindowRole), "scene:willConnectToSession:options:", (id) scene,
+                      (id) nil, (id) nil);
+    check(theWindow() == window && window && window->scene == scene && editorIn(window),
+          "and where UIKit connects one all the same, the window moves to it");
+  });
+}
+
 int main() {
   std::printf("uikit window: two editors in one process\n");
   setUpUIKit();
+  testTheApp();
   View* first = newView(objc_getClass("UIWindow"));
   View* second = newView(objc_getClass("UIWindow"));
   first->frame = second->frame = CGRect2{{0.0, 0.0}, {800.0, 600.0}};

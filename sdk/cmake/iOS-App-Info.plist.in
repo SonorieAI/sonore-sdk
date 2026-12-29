@@ -11,6 +11,10 @@
   when an effect asks for the microphone; without it the app is ended the
   moment it asks. The main thread is the delegate standalone_ios.h registers
   at run time, so there is no storyboard and no nib.
+
+  UIApplicationSceneManifest: an app built with the iOS 27 SDK does not launch
+  without one. One scene, the app's window, whose delegate is the class of
+  that name standalone_ios.h registers before UIKit reads this.
   (No double hyphen anywhere in this comment: XML forbids one there.)
 -->
 <plist version="1.0">
@@ -41,6 +45,23 @@
   <true/>
   <key>MinimumOSVersion</key>
   <string>@SONORE_IOS_MIN@</string>
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key>
+    <false/>
+    <key>UISceneConfigurations</key>
+    <dict>
+      <key>UIWindowSceneSessionRoleApplication</key>
+      <array>
+        <dict>
+          <key>UISceneConfigurationName</key>
+          <string>Sonore</string>
+          <key>UISceneDelegateClassName</key>
+          <string>SonoreSceneDelegate</string>
+        </dict>
+      </array>
+    </dict>
+  </dict>
   <key>UIDeviceFamily</key>
   <array>
     <integer>1</integer>
