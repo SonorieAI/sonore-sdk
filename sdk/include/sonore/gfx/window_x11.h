@@ -1064,7 +1064,7 @@ public:
     xdnd_.intern(display_);
     {
       const unsigned long version = 5;
-      x.XChangeProperty(display_, window_, xdnd_.aware, 6 /*XA_ATOM*/, 32, 0 /*PropModeReplace*/,
+      x.XChangeProperty(display_, window_, xdnd_.aware, 4 /*XA_ATOM*/, 32, 0 /*PropModeReplace*/,
                         (const unsigned char*) &version, 1);
     }
 
