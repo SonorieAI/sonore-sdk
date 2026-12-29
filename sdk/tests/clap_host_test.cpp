@@ -2116,6 +2116,77 @@ int main(int argc, char** argv) {
       plugin->process(plugin, &process);
       events.storage.clear();
       const double tremolo = swing();
+
+      // Half a second from a reset, then the next note if there is one, over
+      // the first, and another half.
+      const int halfSecond = oneSecond / 2;
+      auto line = [&](int16_t key, double velocity, int16_t next, double nextVelocity) {
+        plugin->reset(plugin);
+        events.storage.clear();
+        events.addNote(CLAP_EVENT_NOTE_ON, key, velocity, 0);
+        std::vector<float> out;
+        for (int b = 0; b < 2 * halfSecond; ++b) {
+          if (b == halfSecond && next >= 0) events.addNote(CLAP_EVENT_NOTE_ON, next, nextVelocity, 0);
+          plugin->process(plugin, &process);
+          events.storage.clear();
+          out.insert(out.end(), outL.begin(), outL.begin() + blockSize);
+        }
+        return out;
+      };
+      // Its random shapes, S&H and Drift, on the cutoff.
+      events.addParam(ids[1], 1.0, 0);
+      events.addParam(ids[2], 60.0, 0);
+      bool repeats = true;
+      for (const double shape : {4.0, 5.0}) {
+        events.addParam(ids[4], shape, 0);
+        plugin->process(plugin, &process);
+        const std::vector<float> first = line(48, 1.0, -1, 0.0);
+        repeats = repeats && first == line(48, 1.0, -1, 0.0);
+      }
+      check(repeats, "a random LFO goes the same way each time the song is rendered from a reset");
+
+      // A legato line has the key and the velocity of the note it is on.
+      double wasMode = 0.0, wasCutoff = 0.0, wasResonance = 0.0;
+      const uint32_t mode = findParam("Mode", &wasMode), cutoff = findParam("Cutoff", &wasCutoff),
+                     resonance = findParam("Resonance", &wasResonance);
+      if (mode != UINT32_MAX && cutoff != UINT32_MAX && resonance != UINT32_MAX) {
+        const size_t half = (size_t) halfSecond * blockSize;
+        auto level = [&](const std::vector<float>& out) { // the last tenth of a second
+          double e = 0.0;
+          for (size_t i = out.size() - 4800; i < out.size(); ++i) e += (double) out[i] * out[i];
+          return std::sqrt(e / 4800.0);
+        };
+        events.addParam(mode, 2.0, 0); // Legato
+        events.addParam(cutoff, 1000.0, 0);
+        events.addParam(ids[2], 100.0, 0);
+        double most = 0.0;
+        for (const double source : {3.0, 4.0}) { // Velocity, Key
+          events.addParam(ids[0], source, 0);
+          plugin->process(plugin, &process);
+          const double alone = level(line(72, 0.9, -1, 0.0));
+          most = std::max(most, std::fabs(20.0 * std::log10(level(line(36, 0.2, 72, 0.9)) / alone)));
+        }
+        std::printf("  ---- Velocity and Key -> Cutoff: a legato C5 is at most %.2f dB from the same note alone ----\n", most);
+        check(most < 0.5, "a legato note has its own velocity and key in the matrix, and not the line's first note's");
+
+        // The routes off and the filter shut, so nothing else in it is steep.
+        events.addParam(ids[0], 0.0, 0);
+        events.addParam(cutoff, 200.0, 0);
+        events.addParam(resonance, 0.0, 0);
+        plugin->process(plugin, &process);
+        const std::vector<float> louder = line(36, 0.15, 38, 1.0);
+        auto steepest = [&](size_t from, size_t to) {
+          double step = 0.0;
+          for (size_t i = from; i < to; ++i) step = std::max(step, (double) std::fabs(louder[i] - louder[i - 1]));
+          return step;
+        };
+        const double atNote = steepest(half - 1, half + 100), itsOwn = steepest(2 * half - 4800, 2 * half);
+        std::printf("  ---- the largest step at a louder legato note is %.2f of that note's own ----\n", atNote / itsOwn);
+        check(atNote < 0.6 * itsOwn, "and its velocity is glided to: no step in the level where it starts");
+        events.addParam(mode, wasMode, 0);
+        events.addParam(cutoff, wasCutoff, 0);
+        events.addParam(resonance, wasResonance, 0);
+      }
       for (int k = 0; k < 5; ++k) events.addParam(ids[k], was[k], 0);
       plugin->process(plugin, &process);
       events.storage.clear();
