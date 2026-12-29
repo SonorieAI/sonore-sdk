@@ -97,6 +97,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1899,6 +1900,16 @@ public:
    *  a save, a rescan that found something. Cheap to poll. */
   uint64_t revision() const { return revision_; }
 
+  /** Raised each time a whole state -- a session, a preset, an undo of one --
+   *  has been put in place, by whichever way. What follows the parameters one
+   *  by one (AudioProcessorValueTreeState::syncFromHost) sees only those that
+   *  moved, and has to know that the others were restored too. Any thread. */
+  uint32_t stateLoads() const { return stateLoads_.load(std::memory_order_acquire); }
+  /** A whole state has just been put in place: stateLoads() goes up. For the
+   *  wrappers, whose state path does it; the manager's own loads count
+   *  themselves. Any thread. */
+  void noteStateLoaded() { stateLoads_.fetch_add(1, std::memory_order_release); }
+
   /** Read the folder again; true when something was added, removed or
    *  changed there. */
   bool rescan() {
@@ -1971,6 +1982,7 @@ public:
     selection_.name = identity_.factoryNames[(size_t) factoryIndex];
     selection_.baseline = hash();
     ++revision_;
+    noteStateLoaded();
   }
 
   /** Where the selection is in the combined list, or -1 (none, or a user
@@ -2183,6 +2195,7 @@ public:
   bool restoreState(const std::vector<uint8_t>& state, std::string* why = nullptr) {
     if (!hooks_.loadState) return fail(why, "this plugin cannot restore its state from here");
     const bool ok = hooks_.loadState(state, LoadScope::Restore, why);
+    if (ok) noteStateLoaded();
     ++revision_;
     return ok;
   }
@@ -2213,6 +2226,7 @@ private:
     std::string reason;
     if (!hooks_.loadState(state, LoadScope::Preset, &reason))
       return fail(why, reason.empty() ? "the plugin refused the preset's state" : reason);
+    noteStateLoaded();
     next.baseline = hash();
     selection_ = std::move(next);
     ++revision_;
@@ -2242,6 +2256,7 @@ private:
   mutable UserPresetStore store_;
   Selection selection_;
   uint64_t revision_ = 0;
+  std::atomic<uint32_t> stateLoads_{0};
   bool configured_ = false;
 };
 

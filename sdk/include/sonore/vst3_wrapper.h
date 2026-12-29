@@ -1823,8 +1823,10 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         float presetValues[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
         // Bounded by the array, not only by the descriptor: see
         // clapwrap::factoryPresetValues.
-        if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS))
+        if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS)) {
           for (int p = 0; p < kDesc.numParams; ++p) plugin->shared.params[p] = presetValues[p];
+          plugin->shared.presets.noteStateLoaded();
+        }
         plugin->programPlayed(index);
         plugin->paramsLoaded();
       }

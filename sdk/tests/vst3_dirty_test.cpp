@@ -443,6 +443,9 @@ int main() {
     const float before = is(2);
     told(program, 0.0);
     runBlock<float>(proc, floats);
+    const uint32_t loads = plugin->shared.presets.stateLoads();
+    plays(program, 0.0);
+    check(plugin->shared.presets.stateLoads() != loads, "a program played by a lane is counted as a whole state loaded");
     check(before == 0.25f && is(2) == 0.25f && shown(2) == 0.25,
           "a program played by a lane keeps every value of its preset when the controller is told of the other lanes");
     plays(2, 0.9);

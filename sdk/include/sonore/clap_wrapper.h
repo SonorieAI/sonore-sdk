@@ -3180,6 +3180,7 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     if (unmodified) selection.baseline = presetSoundHash(inst);
     inst->presets.restoreSelection(selection);
   }
+  inst->presets.noteStateLoaded(); // for an editor that follows the parameters
   // The page holds its own copy of the values and would keep showing the old
   // ones otherwise.
   inst->uiEchoValid = false;

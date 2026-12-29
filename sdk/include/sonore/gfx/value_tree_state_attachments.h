@@ -92,6 +92,7 @@ inline AudioProcessorValueTreeState::HostLink hostLinkFrom(const EditorHost& hos
     link.loadState = [presets](const std::vector<uint8_t>& state, std::string* why) {
       return presets->restoreState(state, why);
     };
+    link.stateLoads = [presets] { return presets->stateLoads(); };
   }
   return link;
 }
