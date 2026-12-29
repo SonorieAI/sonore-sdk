@@ -431,6 +431,10 @@ struct Unit {
   };
   Ramp ramps[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
 
+  /** [audio-thread] A SysEx on its way in as packets, which may take it over
+   *  several events and blocks. */
+  ump::Sysex7Assembler sysexIn;
+
   /** A block's turn with the DSP and its buffers, or that of whatever remakes
    *  them. */
   ::sonore::detail::RenderTurn turn;
@@ -894,12 +898,11 @@ inline TransportInfo readTransport(const Unit* unit) {
   return info;
 }
 
-/** `info` moved on by `frames`, for a piece that starts later in the block. */
+/** `info` moved on by `frames`, for a piece that starts later in the block: the
+ *  position, and the bar it is in by then. */
 inline void advanceTransport(TransportInfo& info, uint32_t frames, double sampleRate) {
   if (!info.isPlaying || frames == 0 || sampleRate <= 0.0) return;
-  const double seconds = (double) frames / sampleRate;
-  if (info.hasSeconds) info.positionSeconds += seconds;
-  if (info.hasBeats && info.hasTempo) info.positionBeats += seconds * info.tempo / 60.0;
+  transportdetail::advance(info, (double) frames / sampleRate);
 }
 
 /** How far into this block an event is. Before it, for a ramp that is under
@@ -923,11 +926,30 @@ inline bool isParameterEvent(const EventHeader* e) {
   return e->eventType == kEventParameter || e->eventType == kEventParameterRamp;
 }
 
+/** Is a parameter on its way somewhere at `start`, or set off within the
+ *  `granularity` frames after it? `e` is the first event not yet applied: a
+ *  ramp comes once, and the blocks after it bring nothing. */
+inline bool rampAhead(const Unit* unit, const EventHeader* e, const AudioTimeStamp* ts,
+                      uint32_t frames, uint32_t start, uint32_t granularity) {
+  for (const Unit::Ramp& ramp : unit->ramps)
+    if (ramp.on) return true;
+  for (; e && eventOffset(e, ts, frames) < start + granularity; e = e->next)
+    if (e->eventType == kEventParameterRamp &&
+        reinterpret_cast<const ParameterEvent*>(e)->rampDurationSampleFrames > 0)
+      return true;
+  return false;
+}
+
 /** Where the piece starting at `start` ends: the next parameter change at
- *  least `granularity` frames in, as clapwrap::pieceEnd cuts a CLAP block. */
-inline uint32_t pieceEnd(const EventHeader* e, const AudioTimeStamp* ts, uint32_t frames,
-                         uint32_t start, uint32_t granularity) {
+ *  least `granularity` frames in, as clapwrap::pieceEnd cuts a CLAP block. A
+ *  ramp moves its parameter at every frame, so under one that is
+ *  `granularity` frames in: followRamps() takes a whole piece to where the
+ *  ramp is at its end, and an uncut block was one step of a fade. */
+inline uint32_t pieceEnd(const Unit* unit, const EventHeader* e, const AudioTimeStamp* ts,
+                         uint32_t frames, uint32_t start, uint32_t granularity) {
   if (granularity == 0) return frames;
+  if (rampAhead(unit, e, ts, frames, start, granularity))
+    return (frames - start) / 2 >= granularity ? start + granularity : frames;
   for (; e; e = e->next) {
     if (!isParameterEvent(e)) continue;
     const uint32_t t = eventOffset(e, ts, frames);
@@ -937,6 +959,34 @@ inline uint32_t pieceEnd(const EventHeader* e, const AudioTimeStamp* ts, uint32_
     return cut >= start + granularity ? cut : frames;
   }
   return frames;
+}
+
+/** [audio-thread] One Universal MIDI Packet into the block, as the MIDI 1.0
+ *  messages it stands for: what the same message sent as bytes becomes. */
+inline void applyUmp(Unit* unit, const uint32_t* words, size_t size, int offset) {
+  MidiBuffer& midi = unit->shared.midi;
+  MidiMessage message;
+  if (unit->sysexIn.push(words, size)) {
+    midi.addSysex(unit->sysexIn.data(), unit->sysexIn.size(), offset);
+    return;
+  }
+  if (ump::messageType(words[0]) == ump::kMtMidi2ChannelVoice) {
+    // Two that are more than one MIDI 1.0 message, by the specification's own
+    // translation. ump.h narrows the rest to 7 bits, and says what that loses.
+    const int status = (int) ((words[0] >> 20) & 0x0F), channel = (int) ((words[0] >> 16) & 0x0F);
+    if (status == 0x2 || status == 0x3) { // a registered controller (RPN), or an assignable one
+      const int number = (int) (((words[0] >> 8) & 0x7F) << 7 | (words[0] & 0x7F));
+      sendRpn(midi, channel + 1, number, (int) (words[1] >> 18), status == 0x3, true, offset);
+      return;
+    }
+    if (status == 0xC && (words[0] & 1u) != 0) { // a program change that brings its bank
+      midi.addEvent(MidiMessage::controlChange(channel, 0, (int) ((words[1] >> 8) & 0x7F)), offset);
+      midi.addEvent(MidiMessage::controlChange(channel, 32, (int) (words[1] & 0x7F)), offset);
+    }
+  }
+  if (ump::toMidi1(words[0], &message) || ump::toSystem(words[0], &message) ||
+      ump::toMidi1Narrowing(words, size, &message))
+    midi.addEvent(message, offset);
 }
 
 /** [audio-thread] One render event into the block: a parameter written, a
@@ -955,14 +1005,26 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece,
           p->parameterAddress < (ParameterAddress) SONORE_NUM_PARAMS) {
         const int i = (int) p->parameterAddress;
         const float to = clampToRange(kDesc.params[i], p->value);
+        const float now = unit->shared.params[i];
         Unit::Ramp& ramp = unit->ramps[i];
+        // One that takes over from another begins where that one is by then,
+        // and not where the piece found it: a fade in shorter than the piece,
+        // with a fade out right behind it, was silence.
+        float from = now;
+        if (ramp.on && now == ramp.wrote && fromPiece > 0.0)
+          from = ramp.left <= fromPiece ? ramp.to
+                                        : (float) (ramp.at + (ramp.to - ramp.at) * (fromPiece / ramp.left));
         ramp.left = e->eventType == kEventParameterRamp
                         ? (double) p->rampDurationSampleFrames + fromPiece
                         : 0.0;
         ramp.on = ramp.left > 0.0;
         ramp.to = to;
-        if (ramp.on) ramp.at = ramp.wrote = unit->shared.params[i];
-        else unit->shared.params[i] = to;
+        if (ramp.on) {
+          ramp.at = from;
+          ramp.wrote = now;
+        } else {
+          unit->shared.params[i] = to;
+        }
       }
       return;
     }
@@ -982,8 +1044,7 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece,
       return;
     }
     case kEventMIDIEventList: {
-      // Universal MIDI Packets: a MIDI 1.0 channel-voice word as it is, a
-      // MIDI 2.0 one narrowed to 7 bits (ump.h says what that gives up).
+      // Universal MIDI Packets, back to back.
       const auto* list = &reinterpret_cast<const MidiEventListEvent*>(e)->eventList;
       const UmpPacket* packet = &list->packet[0];
       for (uint32_t n = 0; n < list->numPackets; ++n) {
@@ -991,10 +1052,7 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece,
         for (uint32_t w = 0; w < count;) {
           const int size = ump::packetWords(packet->words[w]);
           if (size <= 0 || w + (uint32_t) size > count) break;
-          MidiMessage message;
-          if (ump::toMidi1(packet->words[w], &message) ||
-              ump::toMidi1Narrowing(&packet->words[w], (size_t) size, &message))
-            unit->shared.midi.addEvent(message, (int) offsetInPiece);
+          applyUmp(unit, &packet->words[w], (size_t) size, (int) offsetInPiece);
           w += (uint32_t) size;
         }
         packet = reinterpret_cast<const UmpPacket*>(
@@ -1258,7 +1316,7 @@ inline int32_t renderMain(Unit* unit, const AudioTimeStamp* timestamp, uint32_t 
       kDesc.automationGranularity > 0 ? (uint32_t) kDesc.automationGranularity : 0u;
   const EventHeader* e = events;
   for (uint32_t start = 0; start < frames;) {
-    const uint32_t end = pieceEnd(e, timestamp, frames, start, granularity);
+    const uint32_t end = pieceEnd(unit, e, timestamp, frames, start, granularity);
     const bool last = end >= frames;
     while (e) {
       const uint32_t t = eventOffset(e, timestamp, frames);
@@ -1364,12 +1422,14 @@ inline int32_t render(void* block, AudioUnitRenderActionFlags* flags, const Audi
   return result;
 }
 
-/** What the last block left: an output not yet collected, a ramp under way. A
- *  song that starts over has the same times again, and is not that block. */
+/** What the last block left: an output not yet collected, a ramp under way, a
+ *  SysEx without its end. A song that starts over has the same times again, and
+ *  is not that block. */
 inline void forgetBlock(Unit* unit) {
   unit->auxRenderedAt = -1.0;
   unit->mainHeldFrames = 0;
   for (Unit::Ramp& ramp : unit->ramps) ramp.on = false;
+  unit->sysexIn.reset();
 }
 
 // ── Buses ────────────────────────────────────────────────────────────────────
@@ -1634,6 +1694,9 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
     clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
     unit->reportedLatency = unit->shared.reportedLatency = clapwrap::dspLatency(unit->shared.dsp);
     unit->reportedTail = clapwrap::dspTail(unit->shared.dsp);
+    // Where the host has it now: the shared one follows only as a block is
+    // rendered, and one that a document set began with a fade.
+    unit->shared.bypass.engaged = unit->bypassed.load(std::memory_order_relaxed);
     unit->shared.bypass.prepare(
         rate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), channels,
         clapwrap::HasLatency<SonoreDsp>::value
@@ -1685,6 +1748,7 @@ inline void auReset(id self, SEL) {
   forgetBlock(unit);
   // Not ready when the DSP threw, and render says so until it is prepared again.
   unit->prepared = clapwrap::resetDsp(&unit->shared) && clapwrap::makeReady(&unit->shared, [unit] {
+    unit->shared.bypass.engaged = unit->bypassed.load(std::memory_order_relaxed); // as auAllocate() does
     unit->shared.bypass.prepare(
         unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
         clapwrap::HasLatency<SonoreDsp>::value

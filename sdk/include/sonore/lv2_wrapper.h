@@ -162,6 +162,9 @@ struct Plugin {
   /** lv2:enabled port location, or null when the host never connected it
    *  (it is connectionOptional): null means enabled. */
   const float* enabled = nullptr;
+  /** Prepared, and no frame played since: the bypass is still to be put where
+   *  that port has it. */
+  bool bypassUnsettled = false;
   /** lv2:latency output, written every run(); null when never connected. */
   float* latencyOut = nullptr;
   /** The block's level, for a UI that is a separate module and can only be
@@ -371,6 +374,7 @@ inline void makeReadyToRun(Plugin* self) {
                                 clapwrap::HasLatency<SonoreDsp>::value
                                     ? clapwrap::BypassState::roomFor(latency, self->sampleRate)
                                     : 0);
+    self->bypassUnsettled = true;
     if (scPorts()) self->shared.scSilence.assign(8192, 0.0f);
     if (scPorts()) self->scHeld.assign(2 * 8192, 0.0f);
   });
@@ -916,7 +920,18 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
   // lv2:enabled reads inverted from bypass: > 0 means processing. A host that
   // never connected the (connectionOptional) port gets a plugin that is
   // simply always enabled.
-  if (!isInstrument()) self->shared.bypass.engaged = self->enabled && *self->enabled <= 0.0f;
+  if (!isInstrument()) {
+    clapwrap::BypassState& bypass = self->shared.bypass;
+    bypass.engaged = self->enabled && *self->enabled <= 0.0f;
+    // Where it stands as the plugin starts is no press of the button: one
+    // switched while it was not active faded over the first 20 ms, because
+    // activate() may not read a control port.
+    if (self->bypassUnsettled) {
+      bypass.now = bypass.engaged;
+      bypass.mix = bypass.now ? 1.0f : 0.0f;
+      self->bypassUnsettled = sampleCount == 0;
+    }
+  }
   if (self->latencyOut) *self->latencyOut = (float) clapwrap::dspLatency(self->shared.dsp);
 
   // MIDI arrives as an atom:Sequence of events with frame timestamps, walked
