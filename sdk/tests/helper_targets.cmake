@@ -10,6 +10,8 @@
 #   * A definition or a library put on an LV2, an Android app or a
 #     sonore_add_plugin() target did not reach every compile of its source, or
 #     none.
+#   * A version of two numbers, project(... VERSION 1.1), was code 1 on Android
+#     and an error on a Mac.
 #
 #   cmake -DSDK=<sdk dir> -DWORK=<scratch dir> -DGEN=<generator>
 #         [-DPLATFORM=<x64>] [-DTOOLSET=<ClangCL>] -P helper_targets.cmake
@@ -157,5 +159,30 @@ _settings_reach(ANDROID "sonore_add_standalone(One SOURCES plugin.cpp UI_DIR ui)
 _targets_of(UNIX "sonore_add_plugin(One SOURCES plugin.cpp CLAP One VST3 OneVST3)
 sonore_add_ui(One DIR ui ENTRY index.html)"
   "\"One_objects COMPILE_DEFINITIONS SONORE_UI_ASSETS_HEADER=.*/One_objects/\"")
+
+# ── A version with fewer numbers than three ──
+file(WRITE "${WORK}/codes.cmake" "include(\"${SDK}/cmake/SonoreSDKHelpers.cmake\")
+foreach(v 1.0.0=1000000 1.2.3=1002003 1.1=1001000 2=2000000 0=1 1.2.0.5=1002000 1.2.0-beta=1002000)
+  string(REPLACE \"=\" \";\" v \"\${v}\")
+  list(GET v 0 version)
+  list(GET v 1 expected)
+  _sonore_android_version_code(code \"\${version}\")
+  if(NOT code EQUAL expected)
+    message(FATAL_ERROR \"Android's code of \${version} is \${code}, not \${expected}\")
+  endif()
+endforeach()
+")
+execute_process(COMMAND "${CMAKE_COMMAND}" -P "${WORK}/codes.cmake"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+string(REGEX MATCHALL "VERSION is \"" warned "${out}")
+if(NOT rc EQUAL 0 OR NOT warned STREQUAL "VERSION is \";VERSION is \"")
+  message(FATAL_ERROR "the version codes, with a word about 1.2.0.5 and 1.2.0-beta alone (${rc}):\n${out}")
+endif()
+_targets_of(APPLE "sonore_add_au(Five SOURCES plugin.cpp SUBTYPE Five MANUFACTURER Manu VENDOR V VERSION 1.1)"
+  "\"Five BUNDLE TRUE\"")
+file(READ "${WORK}/APPLE/Five-Info.plist" plist)
+if(NOT plist MATCHES "<integer>65792</integer>" OR NOT plist MATCHES "<string>1[.]1</string>")
+  message(FATAL_ERROR "an Audio Unit of version 1.1 is not registered as that:\n${plist}")
+endif()
 message(STATUS "an Android app has its page, a Mac's bundles are their vendor's, and a setting "
                "reaches every compile of the plugin")
