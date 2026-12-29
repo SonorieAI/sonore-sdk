@@ -1110,6 +1110,7 @@ void testRendering() {
         "a line is drawn on its grid");
   check(drawnInItsCell("cafe\xCC\x81 = 1") && drawnInItsCell("re\xCC\x81sume\xCC\x81"), "after accents of their own");
   check(drawnInItsCell("a \xCC\x81" "b") && drawnInItsCell("\t\xCC\x81" "b"), "after one on a space or a tab");
+  check(drawnInItsCell("a\xE2\x80\x8D\tb"), "after a tab with a joiner before it");
   check(drawnInItsCell("1\xEF\xB8\x8F\xE2\x83\xA3 x") && drawnInItsCell("\xE2\x9D\xA4\xEF\xB8\x8F x") &&
             drawnInItsCell("\xF0\x9F\x9A\x80 x"),
         "and after a keycap, a heart and a rocket");

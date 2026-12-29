@@ -228,9 +228,9 @@ inline bool isControl(char32_t c) { return c < 0x20 || (c >= 0x7F && c < 0xA0); 
 
 /** Whether a caret may stand before character i: not before a mark or a
  *  joiner, nor after a zero-width joiner -- inside a cluster a caret has no
- *  cell to be drawn in. */
+ *  cell to be drawn in. A tab joins nothing: it has columns of its own. */
 inline bool isStop(const std::u32string& s, size_t i) {
-  if (i == 0 || i >= s.size()) return true;
+  if (i == 0 || i >= s.size() || s[i] == '\t') return true;
   return !isZeroWidth(s[i]) && s[i - 1] != 0x200D;
 }
 
