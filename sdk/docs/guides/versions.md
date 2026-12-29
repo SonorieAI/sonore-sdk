@@ -99,10 +99,28 @@ int main() {
 
 Anything in a namespace whose name is or ends in `detail` (`detail`,
 `eqdetail`); the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`,
-`auv3`, `aax`, `lv2`, `lv2ui`) and `wasm_abi.h`, beyond the hooks and macros
-these guides describe; the tests, the scripts and the feature map, and behaviour
-the documentation calls unspecified. The API reference leaves the `detail`
-namespaces out for that reason.
+`auv3`, `aax`, `lv2`, `lv2ui`, `standalone`) and `wasm_abi.h`, beyond the hooks
+and macros these guides describe; the namespaces around one system's own calls
+(`win32`, `cocoa`, `gtk`, `android`, `apple`, and in `gfx` `cocoa`, `x11`,
+`uikit`, `uia`, `nsax`); the tests, the scripts and the feature map, and
+behaviour the documentation calls unspecified. The API reference leaves the
+`detail` namespaces out for that reason.
+
+The audio devices are in `standalone` and are covered, as a program of your own
+opens them too:
+
+| System | Output | Input |
+| --- | --- | --- |
+| Windows | `WasapiOutput` | `WasapiInput` |
+| macOS | `CoreAudioOutput` | `CoreAudioInput` |
+| Linux | `LinuxOutput`, which takes JACK or ALSA; `JackOutput`, `AlsaOutput` | `AlsaInput` |
+| iOS | `IosAudioOutput` | `IosAudioInput` |
+| Android | `AAudioOutput` | `AAudioInput` |
+| any other | | `NullAudioInput`, which never opens |
+
+`PlatformAudioInput`, in `audio_input.h`, is the input of the system it is
+compiled for. An ASIO driver is `asio::AsioOutput`, covered as every namespace
+not named above is.
 
 What a plugin writes for the wrappers is covered: `SONORE_NUM_PARAMS`, the
 `SONORE_UI_*` macros, the descriptor named `kDesc`, and `SonoreDsp` with the

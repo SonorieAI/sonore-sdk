@@ -1015,9 +1015,17 @@ one and where its documentation is. What a number promises:
   silent default.
 - **Not covered:** anything in a namespace whose name is or ends in `detail`;
   the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`, `auv3`, `aax`,
-  `lv2`, `lv2ui`) and `wasm_abi.h`, beyond the hooks and macros the
-  documentation describes; the tests, the scripts, the feature map, and
+  `lv2`, `lv2ui`, `standalone`) and `wasm_abi.h`, beyond the hooks and macros
+  the documentation describes; the namespaces around one system's own calls
+  (`win32`, `cocoa`, `gtk`, `android`, `apple`, and in `gfx` `cocoa`, `x11`,
+  `uikit`, `uia`, `nsax`); the tests, the scripts, the feature map, and
   behaviour the documentation calls unspecified.
+- **Covered, though they are in `standalone`:** the audio devices a program of
+  your own opens. They are `WasapiOutput` and `WasapiInput`, `CoreAudioOutput`
+  and `CoreAudioInput`, `LinuxOutput`, `AlsaOutput`, `AlsaInput` and
+  `JackOutput`, `IosAudioOutput` and `IosAudioInput`, `AAudioOutput` and
+  `AAudioInput`, `NullAudioInput`, and `PlatformAudioInput`, the name for the
+  system's own input.
 
 ## Licensing
 
