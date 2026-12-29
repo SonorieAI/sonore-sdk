@@ -638,7 +638,10 @@ AUv3 and the AAX are compiled on their own, and take their own as well). The
 standalone and `sonore_add_rt_test()` compile the source on their own and take their own
 settings; what everything shares is shorter as `add_compile_definitions()`,
 `include_directories()` and `link_libraries()` before the calls, which also serves
-a phone, where there is no `MyPlugin` target. Name every source file in `SOURCES`.
+a phone, where there is no `MyPlugin` target. Name every source file in `SOURCES`:
+a function that nothing defines is an error of the link, on Linux too (there a
+`-Wl,-z,undefs` in the target's link options leaves it to the host, and a build
+with a sanitizer does not check).
 On Linux a static library needs `POSITION_INDEPENDENT_CODE ON`. A link option that
 names a file to write (a map, a PDB) stays with the one target it is put on.
 
