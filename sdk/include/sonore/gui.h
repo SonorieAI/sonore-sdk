@@ -1082,7 +1082,8 @@ inline std::string pageWithBridge(const std::string& html, const std::string& br
       at = html.find('>', end) + 1;
     }
   };
-  size_t into = 0, at = isAt(0, "\xEF\xBB\xBF") ? 3 : 0;
+  // Behind a byte order mark, which says what the text is only at its start.
+  size_t at = isAt(0, "\xEF\xBB\xBF") ? 3 : 0, into = at;
   for (const char* tag : {"<!doctype", "<html", "<head"}) {
     at = skipped(at);
     const size_t name = at + std::strlen(tag);

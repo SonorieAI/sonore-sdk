@@ -7024,6 +7024,7 @@ static void testBridgeParamShape() {
              "<html>|<script>var s='<head>'</script>",
              "<head>|<title>x</title>",
              "|<p>a fragment</p>",
+             "\xEF\xBB\xBF|<p>a fragment</p>",
              "|text <!doctype html><head>",
              "|<!-- never closed <head>",
              "|<!doctype html",
