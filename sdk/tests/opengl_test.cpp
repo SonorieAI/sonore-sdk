@@ -17,6 +17,10 @@
 // two hundred attach/detach cycles with the process's GDI, USER and kernel
 // handles counted.
 //
+// On X11 there is a third part: two modules with a surface each, as two OpenGL
+// plugins in one host are, and an X error of the host's own after each of them
+// has come and gone.
+//
 // The GL half runs on Windows, on X11 and on macOS (`plat` is what differs).
 // Where no context can be created -- a CI runner with no GPU driver, a remote
 // session with only the GDI 1.1 renderer, no display -- it says so and SKIPS
@@ -1266,12 +1270,85 @@ static int glTests() {
 }
 #endif
 
+#if defined(SONORE_TEST_GL_MODULE_A)
+// ── Two plugins with a surface each, in one host ────────────────────────────
+
+struct GlModule {
+  explicit GlModule(const char* path) : lib(dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
+    if (!lib) return;
+    openSurface = (bool (*)(void*)) dlsym(lib, "gl_module_open");
+    closeSurface = (void (*)()) dlsym(lib, "gl_module_close");
+  }
+  void* lib = nullptr;
+  bool (*openSurface)(void*) = nullptr;
+  void (*closeSurface)() = nullptr;
+};
+
+static int g_hostHeard = 0;
+
+/** An error on a connection of the host's: how often its handler was told. */
+static int hostError() {
+  g_hostHeard = 0;
+  ::XWindowAttributes a;
+  XGetWindowAttributes(plat::display(), 0x7654321, &a);
+  XSync(plat::display(), False);
+  return g_hostHeard;
+}
+
+static void twoModuleTests() {
+  std::printf("\n── Two OpenGL plugins in one host ──\n");
+  if (!plat::display()) {
+    std::printf("  SKIPPED -- no X display\n");
+    return;
+  }
+  GlModule a(SONORE_TEST_GL_MODULE_A), b(SONORE_TEST_GL_MODULE_B);
+  check(a.openSurface && b.openSurface, "both modules load");
+  if (!a.openSurface || !b.openSurface) return;
+  void* const windowA = plat::makeHost();
+  void* const windowB = plat::makeHost();
+  const ::XErrorHandler hosts = [](::Display*, ::XErrorEvent*) { return ++g_hostHeard; };
+  const ::XErrorHandler before = XSetErrorHandler(hosts);
+  if (!a.openSurface(windowA)) {
+    std::printf("  SKIPPED -- no OpenGL surface could be created\n");
+  } else {
+    check(b.openSurface(windowB) && hostError() == 1, "with both open, the host's error handler hears the host's errors");
+    b.closeSurface();
+    a.closeSurface();
+    check(XSetErrorHandler(hosts) == hosts, "closed the last first, they leave its handler as it was");
+    a.openSurface(windowA);
+    b.openSurface(windowB);
+    a.closeSurface();
+    check(hostError() == 1, "and with the first of them closed");
+    for (int i = 0; i < 3; ++i) {
+      a.openSurface(windowA);
+      b.closeSurface();
+      b.openSurface(windowB);
+      a.closeSurface();
+    }
+    a.openSurface(windowA);
+    check(hostError() == 1, "and after each was opened again over the other");
+    a.closeSurface();
+    dlclose(a.lib);
+    check(hostError() == 1, "and with the first one's plugin removed");
+    b.closeSurface();
+    dlclose(b.lib);
+    check(hostError() == 1, "and with both");
+  }
+  XSetErrorHandler(before);
+  plat::destroyHost(windowA);
+  plat::destroyHost(windowB);
+}
+#endif
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── OpenGL and the 3D maths ─────────────────────────────────────────\n");
   mathsTests();
 #if defined(TEST_HAS_WINDOWS)
   glTests();
+#if defined(SONORE_TEST_GL_MODULE_A)
+  twoModuleTests();
+#endif
 #else
   std::printf("\n── OpenGL ──\n  SKIPPED -- built without a window system\n");
 #endif

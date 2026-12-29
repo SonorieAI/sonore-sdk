@@ -465,6 +465,19 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       target_link_libraries(opengl_test PRIVATE ${X11_X11_LIB})
       target_include_directories(opengl_test PRIVATE ${X11_X11_INCLUDE_PATH})
       target_compile_definitions(opengl_test PRIVATE TEST_LINKS_X11=1)
+      # Two plugins' worth of it, each with statics of its own and unloadable.
+      foreach(_module A B)
+        add_library(SonoreGlModule${_module} MODULE tests/gl_module_fixture.cpp)
+        target_link_libraries(SonoreGlModule${_module} PRIVATE sonore_sdk ${CMAKE_DL_LIBS})
+        target_include_directories(SonoreGlModule${_module} PRIVATE ${X11_X11_INCLUDE_PATH})
+        set_target_properties(SonoreGlModule${_module} PROPERTIES PREFIX ""
+          CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+          LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+        _sonore_plugin_exports(SonoreGlModule${_module} gl_module_open gl_module_close)
+        target_compile_definitions(opengl_test PRIVATE
+          SONORE_TEST_GL_MODULE_${_module}="$<TARGET_FILE:SonoreGlModule${_module}>")
+        add_dependencies(opengl_test SonoreGlModule${_module})
+      endforeach()
     endif()
   endif()
   # Box2DRenderer against a Box2D the user points at: nothing is vendored.
