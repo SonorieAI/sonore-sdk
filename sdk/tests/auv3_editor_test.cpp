@@ -63,6 +63,14 @@ int main() {
   auv3::Unit* unit = auv3::unitOf(audioUnit);
   check(unit && view && unit->shared.nativeEditor.isOpen(), "the native editor opens in its view");
   if (!unit) return 1;
+  BridgeMessage keys;
+  keys.kind = BridgeMessage::Kind::CaptureKeys;
+  keys.value = 1.0;
+  auv3::editorMessage(unit, keys);
+  const bool pages = unit->shared.webview.captureKeys;
+  keys.value = 0.0;
+  auv3::editorMessage(unit, keys);
+  check(pages && !unit->shared.webview.captureKeys, "a page with a text field focused has the keyboard, and gives it back");
 
   Class watcher = objc_allocateClassPair(objc_getClass("NSObject"), "SonoreSizeWatcher", 0);
   class_addMethod(watcher, sel_registerName("observeValueForKeyPath:ofObject:change:context:"), (IMP) observed, "v@:@@@^v");

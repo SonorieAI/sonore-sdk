@@ -145,6 +145,17 @@ int main() {
   check(heardDrag(0, -12.0f), "a knob dragged on the page is heard the same way");
   check(valueOf(0) == -12.0f, "...and reads its value");
 
+  // Whose the keyboard is. Dropped, Command-V in a preset's name was the
+  // host's Paste, into the project.
+  BridgeMessage keys;
+  keys.kind = BridgeMessage::Kind::CaptureKeys;
+  keys.value = 1.0;
+  au::viewOnMessage(unit, keys);
+  const bool pages = unit->shared.webview.captureKeys;
+  keys.value = 0.0;
+  au::viewOnMessage(unit, keys);
+  check(pages && !unit->shared.webview.captureKeys, "a page with a text field focused has the keyboard, and gives it back");
+
   // Undone in the host before the unit renders again. The edit still waiting
   // for the audio thread went over what the host had set.
   AudioUnitSetParameter(handle, 0, kAudioUnitScope_Global, 0, 0.0f, 0);

@@ -1920,6 +1920,11 @@ inline void editorMessage(Unit* unit, const BridgeMessage& message) {
     case BridgeMessage::Kind::UserPreset:
       clapwrap::userPresetFromPage(&unit->shared, message);
       return;
+    case BridgeMessage::Kind::CaptureKeys:
+      // Whose the keyboard is: with it, Command-C and -V are the text field's
+      // (performPageShortcut) and not the host's menu's.
+      unit->shared.webview.captureKeys = message.value >= 0.5;
+      return;
     case BridgeMessage::Kind::Set: {
       if (message.index < 0 || message.index >= SONORE_NUM_PARAMS) return;
       const float plain = clampToRange(kDesc.params[message.index], (float) message.value);
