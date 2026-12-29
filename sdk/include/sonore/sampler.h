@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 
@@ -43,7 +44,10 @@ struct SampleData {
    *
    *  When this is set `interleaved` is not used. One streamer per PLAYING
    *  VOICE, not per sample: a streamer has one position, and two voices
-   *  playing the same file at different points would fight over it. */
+   *  playing the same file at different points would fight over it. A
+   *  stereo voice and its streamer together hold 830 KB of a 16-bit file and
+   *  960 KB of a float one, and half that in mono: 130 KB of it is the start
+   *  of the file, kept in the voice (see SampleVoice::setSample()). */
   SampleStreamer* streamer = nullptr;
   /** Length in frames, one sample per channel each. */
   size_t numFrames = 0;
@@ -131,7 +135,13 @@ public:
    *  sample is streamed, which is why this is not something to call from a
    *  note-on handler on the audio thread -- give a voice its sample when the
    *  instrument loads. The streamer has to be open(); its seek() may come
-   *  before or after, and its worker may be running. */
+   *  before or after, and its worker may be running.
+   *
+   *  What it reads, the voice keeps: the file's first 16384 frames (0.34 s at
+   *  48 kHz, 64 KB a channel), and the first of a loop's. A note starts from
+   *  them while the worker brings the streamer back from wherever the last
+   *  note left it. So call it again once the streamer has opened another
+   *  file. Frames that could not be read come from the streamer's window. */
   void setSample(const SampleData* sample) {
     sample_ = sample;
     updateRate();
@@ -141,7 +151,15 @@ public:
     if (sample && sample->isStreamed()) {
       const size_t channels = sample->numChannels ? sample->numChannels : 1;
       cache_.assign(kCacheFrames * channels, 0.0f);
-      // The first few frames of the loop, kept separately and permanently.
+      // The first of the file, kept for good. A voice that has played past
+      // the start of the window, or is in a loop further in, plays the next
+      // note from frame 0 at once, and the worker has yet to hear of it, seek
+      // there and read: every such note lost its attack, 5 to 27 ms of silence
+      // and then a click into the middle of the wave.
+      const size_t kept = (size_t) (std::min)((uint64_t) kHeadFrames, sample->streamer->numFrames());
+      std::vector<float>(kept * channels).swap(head_); // what a longer file left is let go
+      headFilled_ = sample->streamer->readFromFile(0, head_.data(), kept);
+      // And the first few of the loop, kept separately and permanently.
       //
       // At the loop boundary the interpolator wants points from BOTH sides,
       // and the far side is thousands of frames away from the rolling cache.
@@ -163,6 +181,8 @@ public:
       cache_.clear();
       loopPrefix_.clear();
       loopPrefixFilled_ = 0;
+      std::vector<float>().swap(head_);
+      headFilled_ = 0;
     }
   }
 
@@ -542,6 +562,10 @@ private:
   inline float streamedSample(long frame, size_t channel) const {
     const size_t channels = sample_->numChannels ? sample_->numChannels : 1;
 
+    // The start of the file, held permanently: a new note is there before
+    // the streamer's window is.
+    if ((uint64_t) frame < headFilled_) return head_[(size_t) frame * channels + channel];
+
     // The loop's opening frames, held permanently, because a wrapped read
     // lands there and the rolling cache is somewhere else entirely.
     if (loopPrefixFilled_ > 0 && (uint64_t) frame >= loopPrefixStart_ &&
@@ -583,6 +607,9 @@ private:
   /** Only the interpolator's reach is needed here: the most frames past the
    *  loop's end a read wraps onto, with room to spare. */
   static constexpr size_t kLoopPrefixFrames = (size_t) kMaxReach + 8;
+  /** What the worker has to bring the window back to the start for a new
+   *  note: 0.34 s at 48 kHz, and 85 ms of it two octaves up. */
+  static constexpr size_t kHeadFrames = 16384;
 
   void updateRate() {
     heldChannel_ = kNothingHeld; // every caller changes what a read returns
@@ -635,6 +662,8 @@ private:
   mutable size_t cacheFilled_ = 0;
   /** The frames the last refill came back without, until the voice moves on. */
   mutable uint64_t missedFrom_ = 0, missedTo_ = 0;
+  std::vector<float> head_; // the file's first frames, setSample() on
+  size_t headFilled_ = 0;
   std::vector<float> loopPrefix_;
   uint64_t loopPrefixStart_ = 0;
   size_t loopPrefixFilled_ = 0;

@@ -9299,19 +9299,22 @@ static void testStreamedSampler() {
     b.setSample(&streamed);
     a.noteOn(72);
     b.noteOn(72);
-    renderVoice(a, nullptr, 500);
+    // Past the start of the file, which the voice keeps: frame 18000.
+    renderVoice(a, nullptr, 9500);
+    renderVoice(b, nullptr, 9000);
+    const unsigned long long before = streamer.underrunFrames();
     double heard = 0.0;
     for (const float y : renderVoice(b, nullptr, 500)) heard += std::fabs((double) y);
     char late[170];
     std::snprintf(late, sizeof(late), "a voice whose frames are not there is silent, and 500 frames of "
-                  "that are %llu underruns", (unsigned long long) streamer.underrunFrames());
-    check(heard == 0.0 && streamer.underrunFrames() == 500, late);
+                  "that are %llu underruns", (unsigned long long) streamer.underrunFrames() - before);
+    check(heard == 0.0 && streamer.underrunFrames() == before + 500, late);
 
     // What was missing is not missing for longer than it is: the first frame
     // after the worker has caught up plays, and so does a note started again
     // before the voice had moved on.
     streamer.service((uint64_t) b.position());
-    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) && streamer.underrunFrames() == 500,
+    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) && streamer.underrunFrames() == before + 500,
           "...and it plays from the first frame after the worker has caught up");
     SampleStreamer again;
     again.open(kPath);
@@ -9319,10 +9322,11 @@ static void testStreamedSampler() {
     b.setSample(&streamed);
     a.noteOn(67);
     b.noteOn(67);
+    while (b.position() < 18000.0) b.advance();
     const float missed = b.renderChannel(0);
     again.seek(0);
     b.noteOn(67);
-    check(missed == 0.0f && renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) &&
+    check(missed == 0.0f && renderVoice(a, nullptr, 14000) == renderVoice(b, nullptr, 14000) &&
               again.underrunFrames() == 1,
           "...as does a note started again once it has");
 
@@ -9332,6 +9336,67 @@ static void testStreamedSampler() {
     b.noteOn(67);
     renderVoice(b, nullptr, 20);
     check(again.underrunFrames() == 21, "...and a voice whose file was closed is counted, not only silent");
+  }
+
+  // ── A voice used again after a long note ──────────────────────────────────
+  //
+  // The window has left the start of the file by then, or is held over a loop
+  // further in, and the worker takes a while to hear of the new note and read
+  // its way back. The note played nothing until it had, and came in with a
+  // click in the middle of the wave.
+  for (const bool looping : {false, true}) {
+    SampleData resident;
+    resident.interleaved = source.data();
+    resident.numFrames = kFrames;
+    resident.numChannels = 2;
+    resident.sampleRate = 48000.0;
+    resident.rootNote = 60;
+    resident.looping = looping;
+    resident.loopStart = 40000;
+    resident.loopEnd = 90000;
+    SampleStreamer streamer;
+    streamer.open(kPath);
+    if (looping) streamer.setLoop(resident.loopStart, resident.loopEnd);
+    SampleData streamed = resident;
+    streamed.interleaved = nullptr;
+    streamed.streamer = &streamer;
+    SampleVoice a, b;
+    a.setSampleRate(48000.0);
+    b.setSampleRate(48000.0);
+    a.setSample(&resident);
+    b.setSample(&streamed);
+    streamer.seek(0);
+    bool same = true;
+    for (const int note : {60, 72, 67}) {
+      a.noteOn(note);
+      b.noteOn(note);
+      // The worker comes by only 40 ms into the note.
+      same = same && renderVoice(a, nullptr, 2000) == renderVoice(b, nullptr, 2000);
+      streamer.service((uint64_t) b.position());
+      same = same && renderVoice(a, nullptr, 56000) == renderVoice(b, &streamer, 56000);
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg), "a streamed voice used again after a long note%s plays from its first frame (%llu underrun)",
+                  looping ? " in a loop" : "", (unsigned long long) streamer.underrunFrames());
+    check(same && streamer.underrunFrames() == 0, msg);
+
+    // Another file, shorter than what the voice keeps, then given to it anew.
+    const char* kShort = tempPath("sonore-voice-short.wav");
+    std::vector<float> other(900 * 2);
+    for (size_t i = 0; i < other.size(); ++i) other[i] = (float) i / 2000.0f;
+    check(sonore::writeWav(kShort, other.data(), 900, 2, 48000) && streamer.open(kShort), "...then a short file");
+    resident.interleaved = other.data();
+    resident.numFrames = streamed.numFrames = 900;
+    resident.looping = streamed.looping = false;
+    a.setSample(&resident);
+    b.setSample(&streamed);
+    streamer.clearLoop();
+    a.noteOn(64);
+    b.noteOn(64);
+    check(renderVoice(a, nullptr, 2000) == renderVoice(b, &streamer, 2000) && !b.isActive(),
+          "...is played to its end, and nothing of the file before it");
+    streamer.close();
+    std::remove(kShort);
   }
 
   // ── Transposed, so the read is not one frame per frame ────────────────────
