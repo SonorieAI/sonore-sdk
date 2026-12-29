@@ -1519,6 +1519,12 @@ template <typename Voices, typename Velocity>
 struct StartsNote<Voices, Velocity, std::void_t<decltype(std::declval<Voices&>().noteOn(60, std::declval<Velocity>(), 0))>>
     : std::true_type {};
 
+/** Whether a VoiceManager could start this with a key number. */
+template <typename Voice, typename = void>
+struct IsVoice : std::false_type {};
+template <typename Voice>
+struct IsVoice<Voice, std::void_t<decltype(std::declval<Voice&>().noteOn(60, 1.0f))>> : std::true_type {};
+
 /** Whether MidiMessage::noteOn() and noteOff() take a velocity of this type. */
 template <typename Velocity, typename = void>
 struct MakesNoteOn : std::false_type {};
@@ -36640,7 +36646,7 @@ static void testSynthesis() {
     ks.setSampleRate((float) sr);
     ks.setDecay(1.0f);
     ks.setDamping(0.0f);
-    ks.noteOn(220.0f, 1.0f);
+    ks.pluck(220.0f, 1.0f);
     std::vector<float> out;
     for (int i = 0; i < (int) (sr * 3.0); ++i) out.push_back(ks.render());
     check(allFinite(out), "the string is finite");
@@ -36664,12 +36670,16 @@ static void testSynthesis() {
     check(!ks.isActive(), "…after which it reports itself spent");
   }
 
-  // A voice reused after a note-off must decay like a fresh one. noteOn()
+  // It is plucked in hertz. As noteOn(hz, velocity) it was a voice to a
+  // VoiceManager, whose keys are numbers: middle C sounded at 60 Hz.
+  static_assert(!IsVoice<sonore::KarplusStrong<>>::value, "a string is not taken for a voice that knows keys");
+
+  // A voice reused after a note-off must decay like a fresh one. pluck()
   // never cleared the release flag, so every note after a voice's first
   // note-off rang with the release damping: 78 dB/s where the decay said 37.
   {
     auto decayRate = [&](sonore::KarplusStrong<4096>& ks) {
-      ks.noteOn(880.0f, 1.0f);
+      ks.pluck(880.0f, 1.0f);
       std::vector<float> out((size_t) (sr * 0.8));
       for (auto& v : out) v = ks.render();
       std::vector<float> a(out.begin() + (size_t) (sr * 0.1), out.begin() + (size_t) (sr * 0.2));
@@ -36682,7 +36692,7 @@ static void testSynthesis() {
       k->setDecay(2.0f);
       k->setDamping(0.0f);
     }
-    reused.noteOn(880.0f, 1.0f);
+    reused.pluck(880.0f, 1.0f);
     for (int i = 0; i < 4800; ++i) reused.render();
     reused.noteOff(); // the voice's first note ends with a release...
     for (int i = 0; i < 48000; ++i) reused.render();
@@ -36704,7 +36714,7 @@ static void testSynthesis() {
     for (float hz : {880.0f, 1046.5f, 2093.0f, 4186.0f}) {
       sonore::KarplusStrong<4096> held;
       held.setSampleRate((float) sr);
-      held.noteOn(hz, 1.0f);
+      held.pluck(hz, 1.0f);
       double sum = 0.0;
       for (int i = 0; i < (int) (sr * 6.0); ++i) {
         const float y = held.render();
@@ -36732,7 +36742,7 @@ static void testSynthesis() {
     string->setDamping(damping);
     const int whole = (int) std::lround(std::round(0.02 * hz) * sr / hz); // whole periods, about 20 ms
     for (int k = 0; k < 200; ++k) {
-      string->noteOn(hz, 0.8f);
+      string->pluck(hz, 0.8f);
       double sum = 0.0;
       for (int i = 0; i < 240 + whole; ++i) {
         const float y = string->render();
@@ -36761,7 +36771,7 @@ static void testSynthesis() {
     string->setSampleRate((float) rate);
     string->setDecay(4.0f);
     string->setDamping(0.0f);
-    string->noteOn((float) want, 1.0f);
+    string->pluck((float) want, 1.0f);
     std::vector<float> out((size_t) (rate * 1.5));
     for (auto& v : out) v = string->render();
     std::vector<float> body(out.begin() + (size_t) (rate * 0.25), out.end());
@@ -38736,7 +38746,7 @@ static void testMultibandSplitter() {
     velvet.setSampleRate(48000.0f);
     auto render = [&](std::vector<float>& out) {
       out.clear();
-      string->noteOn(220.0f, 0.8f);
+      string->pluck(220.0f, 0.8f);
       for (int n = 0; n < 24000; ++n) {
         const float x = 0.4f * (float) std::sin(2.0 * kTestPi * 330.0 * n / 48000.0);
         float l = x, r = x;
@@ -38927,7 +38937,7 @@ static void testMultibandSplitter() {
       double energy = 0.0, peak = 0.0;
       const int notes = 16;
       for (int k = 0; k < notes; ++k) {
-        string->noteOn(196.0f, 1.0f);
+        string->pluck(196.0f, 1.0f);
         const int from = (int) (0.02f * rate), to = (int) (0.3f * rate);
         for (int n = 0; n < to; ++n) {
           const float y = string->render();
@@ -40383,7 +40393,7 @@ static void testAuditRound() {
     for (float damping : {0.1f, 0.9f}) {
       ks.setDamping(damping);
       ks.setDecay(1.0f);
-      ks.noteOn(220.0f, 0.8f);
+      ks.pluck(220.0f, 0.8f);
       std::vector<float> y(96000);
       for (auto& v : y) v = ks.render();
       const double hz = referenceAutocorrelationHz(r2Slice(y, 4800, 24000), sr, 220.0);
@@ -47518,7 +47528,7 @@ static void testHeardAndMended() {
     string->setSampleRate(sr);
     string->setDecay(1.5f);
     string->setDamping(damping);
-    string->noteOn(hz, 0.8f);
+    string->pluck(hz, 0.8f);
     sonore::Biquad above, below;
     above.setSampleRate(sr);
     above.highpass(3000.0f, 0.7071f);
@@ -47543,7 +47553,7 @@ static void testHeardAndMended() {
     string->setDamping(1.0f);
     std::vector<double> over;
     for (int k = 0; k < 40; ++k) {
-      string->noteOn(41.0f, 0.8f);
+      string->pluck(41.0f, 0.8f);
       int i = 0;
       while (string->isActive() && i < (int) (3.0f * sr)) string->render(), ++i;
       over.push_back((double) i / sr);
