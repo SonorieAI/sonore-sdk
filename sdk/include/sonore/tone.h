@@ -216,8 +216,13 @@ public:
    *  of the band rather than an asymptote the shelf never quite reaches. The
    *  response is monotone in the pot, which is what makes bisection exact. */
   void setBass(float db) { bass_ = seek(true, clampf(db, -30.0f, 30.0f), 30.0); turn(bassGlide_, bass_); }
-  /** Decibels at 15 kHz, the same way. */
-  void setTreble(float db) { treble_ = seek(false, clampf(db, -30.0f, 30.0f), 15000.0); turn(trebleGlide_, treble_); }
+  /** Decibels at 15 kHz, or at 0.47 of the sample rate where that is lower,
+   *  the same way. At 16 kHz, 15 kHz is past Nyquist and folds to 1 kHz, where
+   *  the treble pot moves 1 dB at the most: +3 dB ran it to its end stop. */
+  void setTreble(float db) {
+    treble_ = seek(false, clampf(db, -30.0f, 30.0f), (std::min)(15000.0, 0.47 * (double) sr_));
+    turn(trebleGlide_, treble_);
+  }
   /** The bass pot's position, 0..1 (0.5 flat): as set, or where setBass()
    *  placed it. */
   float bassPot() const { return bass_; }

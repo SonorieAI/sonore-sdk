@@ -40464,6 +40464,28 @@ static void testHardwareRound() {
     checkNear(bax.analogMagnitudeDb(30.0), 6.0, 0.05, "setBass(+6) places the pot where the circuit reads +6 dB at 30 Hz");
     bax.setTreble(-4.0f);
     checkNear(bax.analogMagnitudeDb(15000.0), -4.0, 0.05, "setTreble(-4) places it where it reads -4 dB at 15 kHz");
+    // At a rate with no 15 kHz: that folded, to 1 kHz at 8 and 16 kHz, where
+    // the treble pot moves 1 dB, and any setting ran it to its end stop.
+    for (float low : {8000.0f, 11025.0f, 16000.0f, 22050.0f, 32000.0f}) {
+      const double at = std::min(15000.0, 0.47 * low);
+      double worst = 0.0;
+      for (float db : {-6.0f, 3.0f, 9.0f}) {
+        sonore::Baxandall hall;
+        hall.setSampleRate(low);
+        hall.setTreble(db);
+        hall.reset();
+        double sum = 0.0;
+        for (int i = 0; i < 8000; ++i) {
+          const float y = hall.process((float) std::sin(2.0 * kTestPi * at * i / low));
+          if (i >= 4000) sum += (double) y * y;
+        }
+        worst = std::fmax(worst, std::fabs(10.0 * std::log10(sum / 2000.0) - db));
+      }
+      char tl[160];
+      std::snprintf(tl, sizeof(tl), "at %.0f Hz setTreble() reads what it was given at %.0f Hz (%.3f dB off at most)",
+                    (double) low, at, worst);
+      check(worst < 0.05, tl);
+    }
     // Digital == analogue at the pre-warped frequency.
     bax.setBass(8.0f);
     bax.setTreble(5.0f);
