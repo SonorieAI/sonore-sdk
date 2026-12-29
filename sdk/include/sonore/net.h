@@ -1887,7 +1887,8 @@ public:
       o.httpRequestCmd = command;
       return o;
     }
-    /** A copy with one more request header. */
+    /** A copy with one more request header. A name given before is sent with
+     *  both values: this adds, it does not replace. */
     InputStreamOptions withExtraHeader(const std::string& name, const std::string& value) const {
       InputStreamOptions o = *this;
       o.extraHeaders.emplace_back(name, value);
@@ -3057,8 +3058,9 @@ private:
                                                (int) line.size()));
       if (line.empty()) // bytes that are nothing there; most are refused below
         for (const char c : text) line += (wchar_t) (unsigned char) c;
-      if (!api.addRequestHeaders(request_, line.c_str(), (unsigned long) -1,
-                                 kWinHttpAddReqAdd | kWinHttpAddReqReplace)) {
+      // ADD alone: with REPLACE the second of two Cookie lines took the first
+      // away, and an empty value was a header to remove, refused for want of one.
+      if (!api.addRequestHeaders(request_, line.c_str(), (unsigned long) -1, kWinHttpAddReqAdd)) {
         refusedHeader_ = h.first;
         return false;
       }
@@ -3285,8 +3287,15 @@ public:
     id request = nsMsg<id>(nsClass("NSMutableURLRequest"), nsSel("requestWithURL:"), nsurl);
     nsMsg<void>(request, nsSel("setHTTPMethod:"), nsStr(r.method));
     nsMsg<void>(request, nsSel("setTimeoutInterval:"), seconds);
-    for (const auto& h : r.headers)
-      nsMsg<void>(request, nsSel("setValue:forHTTPHeaderField:"), nsBytes(h.second), nsBytes(h.first));
+    // A second value for a name joins the first with a comma, as HTTP allows
+    // for every header but Cookie, which has its own separator.
+    std::string cookies;
+    for (const auto& h : r.headers) {
+      if (sameHeaderName(h.first, "Cookie")) cookies += (cookies.empty() ? "" : "; ") + h.second;
+      else nsMsg<void>(request, nsSel("addValue:forHTTPHeaderField:"), nsBytes(h.second), nsBytes(h.first));
+    }
+    if (!cookies.empty())
+      nsMsg<void>(request, nsSel("setValue:forHTTPHeaderField:"), nsBytes(cookies), nsBytes("Cookie"));
     if (r.body && !r.body->empty()) {
       id data = nsMsg<id>(nsClass("NSData"), nsSel("dataWithBytes:length:"), (const void*) r.body->data(),
                           (unsigned long) r.body->size());
@@ -3435,7 +3444,10 @@ public:
       }
       if (r.method != "POST") api.easySetopt(easy_, kCurlOptCustomRequest, method_.c_str());
     }
-    for (const auto& h : r.headers) headerList_ = api.slistAppend(headerList_, (h.first + ": " + h.second).c_str());
+    // "Name;" is libcurl's way to say an empty value; "Name: " removes one.
+    for (const auto& h : r.headers)
+      headerList_ = api.slistAppend(headerList_, (h.second.find_first_not_of(" \t") == std::string::npos
+                                                      ? h.first + ";" : h.first + ": " + h.second).c_str());
     // libcurl waits a second for "100 Continue" before a large body; servers
     // that never send one cost every upload that second.
     headerList_ = api.slistAppend(headerList_, "Expect:");

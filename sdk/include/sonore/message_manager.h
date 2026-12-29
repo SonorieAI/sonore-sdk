@@ -599,10 +599,12 @@ public:
   int wakeUpFileDescriptor() const noexcept { return wakeReadFd_; }
 
   /** Have runDispatchLoop poll another descriptor -- an X11 connection -- and
-   *  call back on the message thread when it is readable. Replaces an
-   *  existing registration for the same fd. Message thread. */
+   *  call back on the message thread when it is readable. What a loop run
+   *  inside a message has already served is not called for a second time.
+   *  Replaces an existing registration for the same fd. Message thread. */
   bool registerFdCallback(int fd, std::function<void(int fd)> callback) {
     if (fd < 0 || !callback) return false;
+    ++fdChanges_;
     for (FdCallback& existing : fdCallbacks_)
       if (existing.fd == fd) {
         existing.callback = std::move(callback);
@@ -613,6 +615,7 @@ public:
   }
 
   void unregisterFdCallback(int fd) {
+    ++fdChanges_;
     fdCallbacks_.erase(std::remove_if(fdCallbacks_.begin(), fdCallbacks_.end(),
                                       [fd](const FdCallback& c) { return c.fd == fd; }),
                        fdCallbacks_.end());
@@ -1152,6 +1155,7 @@ private:
   /** One poll of the wake-up and every registered descriptor. False when
    *  this manager was deleted by something it ran. */
   bool pollOnce(int timeoutMs, uint64_t generation) {
+    const unsigned changes = ++fdChanges_;
     std::vector<pollfd> fds;
     fds.reserve(fdCallbacks_.size() + 1);
     pollfd wake{};
@@ -1173,6 +1177,18 @@ private:
     }
     for (size_t i = 1; i < fds.size(); ++i) {
       if (fds[i].revents == 0) continue;
+      // Asked again where a message or a callback has run a loop of its own
+      // since -- a modal dialog -- which has served this one, or has changed
+      // what is registered: the number may be another descriptor's by now. An
+      // accept() or a read() with nothing left to take waited for ever. Not
+      // otherwise: an X11 connection whose events Xlib has read into its own
+      // queue meanwhile is no longer readable, and still has to be pumped.
+      if (fdChanges_ != changes) {
+        pollfd now{};
+        now.fd = fds[i].fd;
+        now.events = POLLIN;
+        if (poll(&now, 1, 0) <= 0) continue;
+      }
       // Looked up again: an earlier callback may have unregistered this one.
       std::function<void(int)> callback;
       for (const FdCallback& c : fdCallbacks_)
@@ -1189,6 +1205,7 @@ private:
   int wakeWriteFd_ = -1;
   bool eventFd_ = false;
   std::vector<FdCallback> fdCallbacks_;
+  unsigned fdChanges_ = 0; // polls begun and registrations made or ended: see pollOnce
 #endif
 
   std::atomic<bool> quitPosted_{false};

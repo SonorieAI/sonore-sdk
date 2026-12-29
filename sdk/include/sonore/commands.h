@@ -123,7 +123,7 @@ struct Shortcut {
     return typed == character && shift == key.shiftDown;
   }
 
-  /** "Ctrl+Shift+S". For a menu item, a tooltip, or a mapping editor -- a
+  /** "Ctrl+Shift+S", in UTF-8. For a menu item, a tooltip, or a mapping editor -- a
    *  shortcut nobody can see is one nobody uses. */
   std::string describe() const {
     std::string out;
@@ -157,9 +157,31 @@ struct Shortcut {
       // even though the key itself is lowercase.
       const uint32_t shown =
           (character >= 'a' && character <= 'z') ? character - 'a' + 'A' : character;
-      out += (char) (shown < 128 ? shown : '?');
+      if (shown == ' ') out += "Space"; // nothing to see otherwise
+      else appendUtf8(out, shown);
     }
     return out;
+  }
+
+private:
+  static void appendUtf8(std::string& out, uint32_t c) {
+    if (c < 0x80) {
+      out += (char) c;
+    } else if (c < 0x800) {
+      out += (char) (0xC0 | (c >> 6));
+      out += (char) (0x80 | (c & 0x3F));
+    } else if ((c >= 0xD800 && c < 0xE000) || c > 0x10FFFF) {
+      out += '?'; // no character at all
+    } else if (c < 0x10000) {
+      out += (char) (0xE0 | (c >> 12));
+      out += (char) (0x80 | ((c >> 6) & 0x3F));
+      out += (char) (0x80 | (c & 0x3F));
+    } else {
+      out += (char) (0xF0 | (c >> 18));
+      out += (char) (0x80 | ((c >> 12) & 0x3F));
+      out += (char) (0x80 | ((c >> 6) & 0x3F));
+      out += (char) (0x80 | (c & 0x3F));
+    }
   }
 };
 
