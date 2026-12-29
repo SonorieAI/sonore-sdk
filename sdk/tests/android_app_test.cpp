@@ -191,14 +191,19 @@ struct Activity {
       readInput();
       usleep(6000); // the speed of a finger is read off the clock
     }
+    fingerX = x1;
+    fingerY = y1;
   }
   void lift() {
     AInputEvent e;
     e.type = AINPUT_EVENT_TYPE_MOTION;
     e.action = AMOTION_EVENT_ACTION_UP;
+    e.x = fingerX;
+    e.y = fingerY;
     queue.events.push_back(e);
     readInput();
   }
+  float fingerX = 0.0f, fingerY = 0.0f;
   uint32_t pixel(int x, int y) const {
     return window.pixels.empty() ? 0 : window.pixels[(size_t) y * (size_t) window.width + (size_t) x];
   }
@@ -412,11 +417,12 @@ static void testPageOpenedAgain() {
 
 /** The generic editor of forty parameters, over the whole of `a`'s surface. */
 struct Generic {
-  explicit Generic(Activity& a) {
+  explicit Generic(Activity& a, const char* group = nullptr) {
     static const char* const kSteps[7] = {"Off", "LFO", "Mod Env", "Velocity", "Key", "Pressure", "Mod Wheel"};
     for (int i = 0; i < 40; ++i) {
       ParamInfo p{"p", "Parameter", "", 0.0f, 1.0f, 0.5f, 0};
       if (i % 2) p = ParamInfo{"s", "Steps", "", 0.0f, 6.0f, 0.0f, 7, nullptr, kSteps, 7};
+      p.group = group;
       params.push_back(p);
       values.push_back(p.defaultValue);
     }
@@ -472,6 +478,22 @@ static void testScrolledByAFinger() {
     a.press(at.x * g.s, at.y * g.s, at.x * g.s + 200.0f, at.y * g.s + 60.0f);
     a.lift();
     check(g.scrolled() == 0.0f && g.values[6] > 0.6f, "one on a slider moves the slider, and nothing else");
+  }
+  {
+    Generic g(a, "Filter");
+    gfx::ConcertinaPanel& sections = *g.editor.content()->sections();
+    const gfx::Point at = sections.localToRoot({60.0f, sections.headerHeight() * 0.5f});
+    a.press(at.x * g.s, at.y * g.s, at.x * g.s, at.y * g.s - 40.0f);
+    a.lift();
+    check(sections.isSectionOpen(0) && g.scrolled() > 20.0f, "one on a section's header scrolls and does not close it");
+  }
+  {
+    Generic g(a, "Filter");
+    gfx::ConcertinaPanel& sections = *g.editor.content()->sections();
+    const gfx::Point at = sections.localToRoot({60.0f, sections.headerHeight() * 0.5f});
+    a.press(at.x * g.s, at.y * g.s, at.x * g.s, at.y * g.s);
+    a.lift();
+    check(!sections.isSectionOpen(0), "which a tap does");
   }
   a.stop();
   a.destroy();
