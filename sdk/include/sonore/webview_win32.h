@@ -226,7 +226,9 @@ using ResourceHandler = ComCallback<ICoreWebView2WebResourceRequestedEventHandle
  * every plugin instance, so that is before the module can be unloaded --
  * because the hidden window runs this module's window procedure, and a
  * window outliving its code crashes at the next message. Everything here
- * happens on the main thread, as everything else in this file does.
+ * happens on the main thread, as everything else in this file does, but for
+ * the making of a WebViewHost: a CLAP host may make its instances on any
+ * thread while the main one removes others, so those are counted atomically.
  */
 namespace detail {
 class BrowserKeepAlive {
@@ -306,14 +308,16 @@ public:
     if (!s.timing) release();
   }
 
-  static void hostCreated() { ++state().liveHosts; }
+  /** [any thread] CLAP lets a host create instances on any. */
+  static void hostCreated() { state().liveHosts.fetch_add(1); }
 
   /** The last WebViewHost going means the module may be unloaded next. */
   static void hostDestroyed() {
-    State& s = state();
-    if (s.liveHosts > 0) --s.liveHosts;
-    if (s.liveHosts == 0) release();
+    if (state().liveHosts.fetch_sub(1) == 1) release();
   }
+
+  /** [any thread] How many WebViewHosts there are. */
+  static int hosts() { return state().liveHosts.load(); }
 
   /** The grace ran out, on the hidden window's timer. */
   static void expired(HWND window) {
@@ -348,7 +352,8 @@ private:
     bool pending = false, timing = false;
     bool lost = false; ///< the controller's browser process has exited
     unsigned generation = 0;
-    int openEditors = 0, liveHosts = 0;
+    int openEditors = 0;
+    std::atomic<int> liveHosts{0}; ///< a count lost would leave the window behind when the module goes
   };
   static State& state() {
     static State s;

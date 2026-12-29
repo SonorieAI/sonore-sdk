@@ -26,6 +26,7 @@
 #include <malloc.h>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 // The heap this process holds, counted by the replaced operator new: what a
@@ -530,9 +531,33 @@ static std::string guidePage() {
                                                               : text.substr(from + open.size(), to - from - open.size());
 }
 
+/** Instances made on several threads while others are removed, as a CLAP host
+ *  may. One count lost, and the window that keeps the browser was still there
+ *  when the plugin's module was gone. */
+static void testHostsOnManyThreads() {
+  using Hosts = win32::detail::BrowserKeepAlive;
+  const int before = Hosts::hosts();
+  win32::WebViewHost kept; // so that no thread but this one has the last
+  std::atomic<int> ready{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t)
+    threads.emplace_back([&ready] {
+      ++ready;
+      while (ready < 4) {
+      }
+      for (int i = 0; i < 50000; ++i) {
+        Hosts::hostCreated();
+        Hosts::hostDestroyed();
+      }
+    });
+  for (std::thread& t : threads) t.join();
+  check(Hosts::hosts() == before + 1, "instances made and removed on several threads are all counted");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a web editor's page ──\n");
+  testHostsOnManyThreads();
 
   // The runtime may be absent on a bare machine; the other GUI tests say so
   // and move on, and so does this one.
