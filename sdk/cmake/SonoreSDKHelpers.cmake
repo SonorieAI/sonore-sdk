@@ -57,6 +57,9 @@ endfunction()
 # format helper that knows. (The GNU version script does tolerate absent
 # names, but there is no reason for the two branches to mean different
 # things.) The file is per-target too: several formats share one binary dir.
+#
+# Its path goes to the linker with -Xlinker: -Wl, and CMake's LINKER: cut what
+# follows at every comma, so a project in "Plugins, 2026" did not link.
 function(_sonore_plugin_exports TARGET)
   if(NOT ARGN)
     message(FATAL_ERROR "_sonore_plugin_exports(${TARGET}): name the entry points")
@@ -68,12 +71,14 @@ function(_sonore_plugin_exports TARGET)
       string(APPEND _txt "_${_s}\n")
     endforeach()
     file(WRITE "${_list}" "${_txt}")
-    target_link_options(${TARGET} PRIVATE "-Wl,-exported_symbols_list,${_list}")
+    string(REGEX REPLACE "([\\\"])" "\\\\\\1" _list "${_list}")
+    target_link_options(${TARGET} PRIVATE "SHELL:-Xlinker -exported_symbols_list -Xlinker \"${_list}\"")
   elseif(UNIX)
     set(_map "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}_exports.map")
     string(JOIN "; " _globals ${ARGN})
     file(WRITE "${_map}" "{ global: ${_globals}; local: *; };\n")
-    target_link_options(${TARGET} PRIVATE "-Wl,--version-script=${_map}")
+    string(REGEX REPLACE "([\\\"])" "\\\\\\1" _map "${_map}")
+    target_link_options(${TARGET} PRIVATE "SHELL:-Xlinker \"--version-script=${_map}\"")
   endif()
 endfunction()
 
