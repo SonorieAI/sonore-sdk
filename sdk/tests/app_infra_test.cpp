@@ -1782,6 +1782,67 @@ static void testFileBasedDocument() {
           "and a chosen file is loaded");
   }
 
+  // Open, or Save As, with a name straight out of the recent list, which moves
+  // under it: what is told last is still the file that was opened.
+  {
+    struct Told : TestDocument {
+      std::string before, after;
+      void setLastDocumentOpened(const std::string& file) override {
+        before = file;
+        FileBasedDocument::setLastDocumentOpened(file);
+        after = file;
+      }
+    } told;
+    RecentlyOpenedFilesList list;
+    told.setRecentFilesList(&list);
+    const std::string a = u8(dir / "list a.sdoc"), b = u8(dir / "list b.sdoc"), c = u8(dir / "list c.sdoc");
+    for (const std::string& file : {c, b, a}) {
+      writeText(file, "DOC:" + file);
+      list.addFile(file);
+    }
+    const bool loaded = told.loadFrom(list.getAllFilenames()[2], true).wasOk();
+    check(loaded && told.before == c && told.after == c && told.text == c && list.getFile(0) == c,
+          "a file opened by its place in the recent list stays that file to the end");
+    const bool saved = told.saveAs(list.getAllFilenames()[2], false, false, true) == FileBasedDocument::savedOk;
+    check(saved && told.before == b && told.after == b && told.getFile() == b, "and one saved to");
+  }
+
+  // A title with a dot in it has no extension for that.
+  {
+    struct Titled : TestDocument {
+      std::string title;
+      std::string getDocumentTitle() override { return title; }
+      void chooseFileToSave(const std::string& suggested, std::function<void(std::string)> reply) override {
+        lastSuggested = suggested;
+        reply(saveAnswer.empty() ? suggested : saveAnswer);
+      }
+    };
+    RecentlyOpenedFilesList list;
+    list.addFile(u8(dir / "first.sdoc"));
+    bool named = true;
+    for (const char* title : {"Mix v1.2", "take 2026.12.26", "Mr. Smith"})
+      for (const char* number : {"", " (2)"}) {
+        Titled fresh;
+        fresh.setRecentFilesList(&list);
+        fresh.title = title;
+        const std::string expected = u8(dir / (std::string(title) + number + ".sdoc"));
+        named = named && fresh.saveAsInteractive(true) == FileBasedDocument::savedOk && fresh.lastSuggested == expected &&
+                fresh.getFile() == expected && fs::exists(fs::u8path(expected));
+      }
+    check(named, "\"Mix v1.2\" is suggested and saved as \"Mix v1.2.sdoc\", and the next beside it as \"Mix v1.2 (2).sdoc\"");
+    Titled typed;
+    typed.saveAnswer = u8(dir / "Demo v2.0"); // a chooser that adds nothing
+    check(typed.saveAsInteractive(true) == FileBasedDocument::savedOk && typed.getFile() == u8(dir / "Demo v2.0.sdoc"),
+          "a name typed with one gets the extension too");
+    // Files from before that, with no extension: still where they are.
+    const std::string old = u8(dir / "Old v1.2");
+    writeText(old, "DOC:old");
+    check(typed.loadFrom(old, true).wasOk() && typed.save(true, true) == FileBasedDocument::savedOk && typed.getFile() == old,
+          "and a file that was saved without one is still saved to where it is");
+    check(detail::docprompt::withExtension("Song.001", ".001") == "Song.001",
+          "an extension that is only digits is known by the document it belongs to");
+  }
+
   // Suggested names do not collide.
   {
     TestDocument fresh;
