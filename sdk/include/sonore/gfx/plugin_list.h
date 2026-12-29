@@ -262,12 +262,11 @@ public:
     return gone.size();
   }
 
-  /** Every plugin off the list; the blacklist is kept, as the reference's
-   *  "clear list" keeps it -- forgetting what crashed is a separate
-   *  decision. */
+  /** Every plugin off the list, and the next scan opens every file again; the
+   *  blacklist is kept, as the reference's "clear list" keeps it --
+   *  forgetting what crashed is a separate decision. */
   void clearList() {
-    const std::vector<host::PluginDescription> all = list_.plugins();
-    for (const host::PluginDescription& d : all) list_.removePlugin(d.path, d.id);
+    list_.clearPlugins();
     changed();
   }
 

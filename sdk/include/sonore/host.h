@@ -39,7 +39,9 @@
 
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -338,6 +340,35 @@ inline void closeLib(LibHandle h) {
 }
 inline const char* clapExtension() { return ".clap"; }
 #endif
+
+/** Whether a file that openLib() could not load may load another day as it is:
+ *  it is a library for a process like this one, and what it needs was missing
+ *  or the system held it back; or it could not be read. Not one that is no
+ *  library, or is of the other word size, or is not there. */
+inline bool mayLoadLater(const char* path) {
+  errno = 0;
+  std::FILE* file = path ? ::sonore::pathio::open(path, "rb") : nullptr;
+  if (!file) return path && errno != ENOENT && errno != ENOTDIR;
+  const auto read = [file](long at, unsigned char* to, size_t size) {
+    return std::fseek(file, at, SEEK_SET) == 0 && std::fread(to, 1, size, file) == size;
+  };
+  unsigned char head[5] = {};
+  bool may = read(0, head, sizeof(head));
+#if defined(_WIN32)
+  // MZ, where the PE header is, and in that 0x20b for 64 bits or 0x10b.
+  unsigned char at[4] = {}, pe[26] = {};
+  may = may && std::memcmp(head, "MZ", 2) == 0 && read(0x3c, at, sizeof(at)) && at[3] == 0 &&
+        read((long) (at[0] | at[1] << 8 | at[2] << 16), pe, sizeof(pe)) && std::memcmp(pe, "PE\0\0", 4) == 0 &&
+        pe[24] == 0x0b && pe[25] == (sizeof(void*) == 8 ? 2 : 1);
+#elif defined(__APPLE__)
+  // Mach-O of 64 bits, or one of several processors.
+  may = may && (std::memcmp(head, "\xcf\xfa\xed\xfe", 4) == 0 || std::memcmp(head, "\xca\xfe\xba", 3) == 0);
+#else
+  may = may && std::memcmp(head, "\x7f" "ELF", 4) == 0 && head[4] == (sizeof(void*) == 8 ? 2 : 1);
+#endif
+  std::fclose(file);
+  return may;
+}
 
 // ── A CLAP module's entry, initialised once ──────────────────────────────────
 //
@@ -3849,16 +3880,21 @@ inline void vst3ModuleRelease(LibHandle lib) {
 }
 
 /** Open a .vst3 and read its factory's class list without instantiating
- *  anything. Shared by the scanner and the loader so the two cannot drift. */
+ *  anything. Shared by the scanner and the loader so the two cannot drift.
+ *  False when the module did not start and may another time. */
 template <typename OnClass>
-inline void withVst3Factory(const std::string& path, OnClass&& onClass) {
-  LibHandle lib = openLib(vst3BinaryPath(path).c_str());
-  if (!lib) return;
+inline bool withVst3Factory(const std::string& path, OnClass&& onClass) {
+  const std::string binary = vst3BinaryPath(path);
+  LibHandle lib = openLib(binary.c_str());
+  if (!lib) return !mayLoadLater(binary.c_str());
   const bool entered = vst3ModuleAcquire(lib, path);
+  bool started = entered;
   if (entered) {
     auto getFactory = (Steinberg_IPluginFactory * (*) ()) libSymbol(lib, "GetPluginFactory");
     if (getFactory) {
+      started = false;
       if (Steinberg_IPluginFactory* factory = getFactory()) {
+        started = true;
         const Steinberg_int32 count = (Steinberg_int32) detail::heldCount(
             factory->lpVtbl->countClasses(factory), detail::kMaxPluginsPerFile);
         for (Steinberg_int32 i = 0; i < count; ++i) {
@@ -3876,6 +3912,7 @@ inline void withVst3Factory(const std::string& path, OnClass&& onClass) {
   }
   if (entered) vst3ModuleRelease(lib);
   closeLib(lib);
+  return started;
 }
 
 // ── The COM objects a host has to provide ────────────────────────────────────
@@ -11275,10 +11312,13 @@ public:
   /** Open one library and describe every plugin in it. Runs the library's
    *  code -- its static constructors and the entry point -- which is why a
    *  caller that scans should go through scanFilesCached and its dead man's
-   *  switch. Empty for a file that is not a LADSPA library. */
-  static std::vector<PluginDescription> describe(const std::string& path) {
+   *  switch. Empty for a file that is not a LADSPA library, and for one that
+   *  did not load; `started`, if given, is false for one that may load another
+   *  time, when what it needs is there. */
+  static std::vector<PluginDescription> describe(const std::string& path, bool* started = nullptr) {
     std::vector<PluginDescription> found;
     detail::LibHandle lib = detail::openLib(path.c_str());
+    if (started) *started = lib || !detail::mayLoadLater(path.c_str());
     if (!lib) return found;
     auto entry = (ladspa::DescriptorFunction) detail::libSymbol(lib, ladspa::kEntryPointName);
     // A library that exports a thousand plugins exists; one that claims
@@ -11637,15 +11677,15 @@ inline std::vector<std::string> installedPluginFiles(const std::string& format =
   return out;
 }
 
-/** Open ONE file and describe whatever plugins are inside it.
- *
- *  This is the dangerous call: it runs the file's own code. An empty result
- *  means the file is not a plugin this host understands, which is not an
- *  error and is not reported -- a scan that surfaces every unrelated file it
- *  walked past is a scan nobody reads. */
-inline std::vector<PluginDescription> describeFile(const std::string& given) {
+namespace detail {
+/** describeFile(), and whether the file's code could be asked. `started` is
+ *  false for a plugin that did not load, or refused to start, and may another
+ *  time without the file having changed: a library it needs is installed, the
+ *  user has allowed it. Its empty answer is then not one to keep. */
+inline std::vector<PluginDescription> describeFile(const std::string& given, bool& started) {
   const std::string path = detail::withoutTrailingSlash(given);
   std::vector<PluginDescription> found;
+  started = true;
   const bool isClap = detail::hasExtension(path, ".clap");
   const bool isVst3 = detail::hasExtension(path, ".vst3");
   const bool isLv2 = detail::hasExtension(path, ".lv2");
@@ -11657,10 +11697,15 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
   if (isComponent) return describeAudioUnitBundle(path);
 
   if (isClap) {
-    detail::LibHandle lib = detail::openLib(clapBinaryPath(path).c_str());
-    if (!lib) return found;
+    const std::string binary = clapBinaryPath(path);
+    detail::LibHandle lib = detail::openLib(binary.c_str());
+    if (!lib) {
+      started = !detail::mayLoadLater(binary.c_str());
+      return found;
+    }
     const auto* entry = static_cast<const clap_plugin_entry_t*>(detail::libSymbol(lib, "clap_entry"));
-    if (entry && detail::clapEntryAcquire(entry, path.c_str())) {
+    if (entry) started = detail::clapEntryAcquire(entry, path.c_str());
+    if (entry && started) {
       const auto* factory =
           static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
       if (factory) {
@@ -11692,7 +11737,7 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
 
 #if defined(SONORE_HOST_VST3)
   if (isVst3) {
-    detail::withVst3Factory(path, [&](Steinberg_IPluginFactory* factory, const Steinberg_PClassInfo& info) {
+    started = detail::withVst3Factory(path, [&](Steinberg_IPluginFactory* factory, const Steinberg_PClassInfo& info) {
       PluginDescription d;
       d.path = path;
       d.format = "VST3";
@@ -11742,10 +11787,22 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
   // other people's DLLs is not a LADSPA folder -- so this is reached only for
   // a file somebody chose, or one LADSPAPluginFormat::filesIn listed.
   if (LADSPAPluginFormat::fileMightContainThisPluginType(path))
-    return LADSPAPluginFormat::describe(path);
+    return LADSPAPluginFormat::describe(path, &started);
   (void) isVst3;
   (void) isLv2;
   return found;
+}
+} // namespace detail
+
+/** Open ONE file and describe whatever plugins are inside it.
+ *
+ *  This is the dangerous call: it runs the file's own code. An empty result
+ *  means the file is not a plugin this host understands, or did not load,
+ *  which is not an error and is not reported -- a scan that surfaces every
+ *  unrelated file it walked past is a scan nobody reads. */
+inline std::vector<PluginDescription> describeFile(const std::string& path) {
+  bool started = true;
+  return detail::describeFile(path, started);
 }
 
 /** Everything in a folder, loaded and described. One implementation, shared

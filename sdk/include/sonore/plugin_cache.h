@@ -236,7 +236,8 @@ inline std::vector<PluginDescription> scanFilesCached(const std::vector<std::str
  * The file format is one record per line, tab separated, with a version on
  * the first line. Not JSON and not binary: a user whose host will not start
  * because of a cache should be able to open it in a text editor and see which
- * plugin is the problem, and delete one line rather than the lot.
+ * plugin is the problem, and delete one line rather than the lot. A file whose
+ * PLUGIN lines are not all there any more is scanned again.
  */
 class PluginCache {
 public:
@@ -306,6 +307,15 @@ public:
     cleared_ = true;
   }
 
+  /** Take every plugin off the list, and forget which files were scanned, so
+   *  that the next scan opens each again: those that held no plugin too, which
+   *  removePlugin() cannot reach. What killed the host stays on the
+   *  blacklist. */
+  void clearPlugins() {
+    plugins_.clear();
+    stamps_.clear();
+  }
+
   /** What this cache already knows about a file, if it is still the same
    *  file. Empty means it has to be scanned. */
   std::vector<PluginDescription> knownFor(const std::string& given) const {
@@ -359,8 +369,7 @@ public:
     if (!removed) return false;
     // The file's other plugins stay listed. They are still in it; only the
     // claim that the file needs no rescan has been withdrawn.
-    for (size_t i = stamps_.size(); i-- > 0;)
-      if (stamps_[i].first == path) stamps_.erase(stamps_.begin() + (ptrdiff_t) i);
+    dropStamp(path);
     return true;
   }
 
@@ -371,21 +380,7 @@ public:
    *  A bundle is one file however its path is spelled: a slash after its name
    *  is dropped here and everywhere a path comes in, as describeFile() does. */
   void remember(const std::string& given, const std::vector<PluginDescription>& found) {
-    const std::string path = detail::withoutTrailingSlash(given);
-    for (size_t i = plugins_.size(); i-- > 0;)
-      if (plugins_[i].path == path) plugins_.erase(plugins_.begin() + (ptrdiff_t) i);
-    for (const PluginDescription& description : found) {
-      plugins_.push_back(description);
-      plugins_.back().path = detail::withoutTrailingSlash(description.path);
-    }
-
-    const FileStamp stamp = stampOf(path);
-    for (auto& entry : stamps_)
-      if (entry.first == path) {
-        entry.second = stamp;
-        return;
-      }
-    stamps_.push_back({path, stamp});
+    rememberAt(given, found, stampOf(detail::withoutTrailingSlash(given)));
   }
 
   /** Replace what this cache holds with the file at `path`, UTF-8. A scan
@@ -418,6 +413,7 @@ public:
     // line, it threw the whole cache away, blacklist included.
     size_t pos = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
     bool first = true;
+    std::map<std::string, std::string> counts; // the plugins each stamp says its file holds
     while (pos < text.size()) {
       size_t end = text.find('\n', pos);
       if (end == std::string::npos) end = text.size();
@@ -470,6 +466,8 @@ public:
             replaced = true;
           }
         if (!replaced) stamps_.push_back({fields[1], stamp});
+        if (fields.size() >= 5) counts[fields[1]] = fields[4];
+        else counts.erase(fields[1]); // from before they were counted
       } else if (fields[0] == "PLUGIN" && fields.size() >= 9) {
         PluginDescription description;
         description.path = fields[1];
@@ -481,6 +479,16 @@ public:
         description.features = fields[7];
         description.isInstrument = fields[8] == "1";
         plugins_.push_back(description);
+      }
+    }
+    // A file that lost a PLUGIN line, to damage or to a hand, and kept its
+    // stamp read as one that had been scanned and held no such plugin: it was
+    // hidden, and every scan agreed.
+    if (!counts.empty()) {
+      const std::map<std::string, size_t> listed = pluginsPerFile();
+      for (const auto& entry : counts) {
+        const auto found = listed.find(clean(entry.first));
+        if (entry.second != std::to_string(found != listed.end() ? found->second : 0)) dropStamp(entry.first);
       }
     }
     // Last, since these lines come first: a file written before the plugins of
@@ -526,6 +534,37 @@ public:
 private:
   friend std::vector<PluginDescription> scanFilesCached(const std::vector<std::string>&, PluginCache&,
                                                         const char*);
+
+  /** remember(), for a file that looked like `stamp` when it was opened. */
+  void rememberAt(const std::string& given, const std::vector<PluginDescription>& found, const FileStamp& stamp) {
+    const std::string path = detail::withoutTrailingSlash(given);
+    for (size_t i = plugins_.size(); i-- > 0;)
+      if (plugins_[i].path == path) plugins_.erase(plugins_.begin() + (ptrdiff_t) i);
+    for (const PluginDescription& description : found) {
+      plugins_.push_back(description);
+      plugins_.back().path = detail::withoutTrailingSlash(description.path);
+    }
+
+    for (auto& entry : stamps_)
+      if (entry.first == path) {
+        entry.second = stamp;
+        return;
+      }
+    stamps_.push_back({path, stamp});
+  }
+
+  /** The next scan opens the file again, whatever is listed from it. */
+  void dropStamp(const std::string& path) {
+    for (size_t i = stamps_.size(); i-- > 0;)
+      if (stamps_[i].first == path) stamps_.erase(stamps_.begin() + (ptrdiff_t) i);
+  }
+
+  /** How many plugins are listed from each file, by its path as written. */
+  std::map<std::string, size_t> pluginsPerFile() const {
+    std::map<std::string, size_t> counts;
+    for (const PluginDescription& d : plugins_) ++counts[clean(d.path)];
+    return counts;
+  }
 
   static constexpr const char* kVersion = "SONORE-PLUGIN-CACHE-1";
 
@@ -766,7 +805,7 @@ private:
       }
       text += '\n';
     };
-    char number[2][32];
+    char number[3][32];
     line({kVersion});
     if (!scanning.empty()) {
       std::snprintf(number[0], sizeof(number[0]), "%lu", currentProcessId());
@@ -775,15 +814,21 @@ private:
     for (const std::string& mark : others) line({mark.c_str()});
     for (const std::string& entry : own) line({"BLACKLIST", clean(entry).c_str()});
     for (const std::string& entry : blacklisted) line({"BLACKLIST", entry.c_str()});
-    for (const auto& entry : stamps_) {
-      std::snprintf(number[0], sizeof(number[0]), "%llu", (unsigned long long) entry.second.size);
-      std::snprintf(number[1], sizeof(number[1]), "%llu", (unsigned long long) entry.second.modified);
-      line({"STAMP", clean(entry.first).c_str(), number[0], number[1]});
-    }
+    // The plugins before the stamps: of a file cut short a stamp is missing
+    // then, and its file is scanned again.
     for (const PluginDescription& d : plugins_)
       line({"PLUGIN", clean(d.path).c_str(), clean(d.format).c_str(), clean(d.id).c_str(),
             clean(d.name).c_str(), clean(d.vendor).c_str(), clean(d.version).c_str(),
             clean(d.features).c_str(), d.isInstrument ? "1" : "0"});
+    const std::map<std::string, size_t> listed = pluginsPerFile();
+    for (const auto& entry : stamps_) {
+      const std::string file = clean(entry.first);
+      const auto found = listed.find(file);
+      std::snprintf(number[0], sizeof(number[0]), "%llu", (unsigned long long) entry.second.size);
+      std::snprintf(number[1], sizeof(number[1]), "%llu", (unsigned long long) entry.second.modified);
+      std::snprintf(number[2], sizeof(number[2]), "%zu", found != listed.end() ? found->second : (size_t) 0);
+      line({"STAMP", file.c_str(), number[0], number[1], number[2]});
+    }
     // What of the file is this object's own: not what was carried over, which
     // it does not have, and which would be taken for forgiven at the next write.
     const auto written = [this, path, &lock] {
@@ -861,7 +906,9 @@ private:
  *
  * The scan a host actually wants: unchanged files are not reopened, files
  * that killed a previous run are not opened at all, and a file that kills
- * THIS run leaves a mark that the next one will find.
+ * THIS run leaves a mark that the next one will find. A plugin that did not
+ * load, or refused to start, is tried again by the next scan: what it was
+ * missing may be there by then.
  *
  * `cachePath` may be null, in which case this is the plain scan with no
  * memory and no protection.
@@ -932,9 +979,19 @@ inline std::vector<PluginDescription> scanFilesCached(const std::vector<std::str
       if (cache.isBlacklisted(file)) continue;
       cache.beginScanning(cachePath, file);
     }
-    const std::vector<PluginDescription> found = describeFile(file);
-
-    cache.remember(file, found);
+    // As it is before it is opened: an update put in its place meanwhile was
+    // taken for the version just described, and never scanned.
+    const FileStamp stamp = stampOf(file);
+    bool started = true;
+    const std::vector<PluginDescription> found = detail::describeFile(file, started);
+    if (!started) {
+      // It could not be asked, for want of a library it needs, say. That comes
+      // without this file changing, so it is opened again at the next scan;
+      // what an earlier one found in it stays on the list until then.
+      cache.dropStamp(file);
+      continue;
+    }
+    cache.rememberAt(file, found, stamp);
     for (const PluginDescription& description : found) result.push_back(description);
   }
   cache.dropMoved();

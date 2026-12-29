@@ -2291,8 +2291,10 @@ static void testPluginList(const std::string& library) {
   const int crasherRow = list.numRows() - 1;
   check(list.rowIsBlacklisted(crasherRow) && list.removeRow(crasherRow) && !reread.isBlacklisted(crasher),
         "removing a blacklisted row forgives the file");
+  const bool wasKnown = reread.isUpToDate(junk);
   list.clearList();
   check(list.numRows() == 0 && reread.plugins().empty(), "clear list empties it");
+  check(wasKnown && !reread.isUpToDate(junk), "...and the next scan opens every file again, those that had none too");
 
   // Stale files: a plugin whose library has gone is found and removed.
   list.scanFor({dir.string()});
@@ -2391,6 +2393,7 @@ static void testPluginCache(const std::string& library) {
   const std::string other = (dir / ("other" + ext)).string();
   const std::string file = (dir / "cache").string();
   const char* const cachePath = file.c_str();
+  char msg[200];
   fs::copy_file(library, gain, fs::copy_options::overwrite_existing, ec);
   const auto fresh = [&] { fs::remove(file, ec); };
   const auto onDisk = [&](const std::string& path) {
@@ -2555,6 +2558,120 @@ static void testPluginCache(const std::string& library) {
           "a plugin moved to another folder is found where it is now");
     check(findPlugin(cache.plugins(), unplugged) != nullptr, "and one that is only missing stays on the list");
     fs::rename(moved, gain, ec);
+  }
+
+  // A plugin that could not start, for a reason that is not in its file.
+  {
+    fresh();
+    const std::string clap = (dir / "refuses.clap").string();
+    fs::copy_file(library, clap, fs::copy_options::overwrite_existing, ec);
+    const auto scan = [&](const std::string& path) {
+      PluginCache cache; // a host started again
+      cache.load(cachePath);
+      return scanFilesCached({path}, cache, cachePath).size();
+    };
+    setProcessVar("SONORE_LADSPA_TEST_REFUSE", "1");
+    const size_t refused = scan(clap);
+    setProcessVar("SONORE_LADSPA_TEST_REFUSE", nullptr);
+    const size_t started = scan(clap);
+    std::snprintf(msg, sizeof(msg), "a plugin that refused to start (%d found) is asked again by the next scan (%d)",
+                  (int) refused, (int) started);
+    check(refused == 0 && started == 1, msg);
+
+    // The start of a library: what is there of a half-copied one.
+    const std::string half = (dir / ("half" + ext)).string();
+    const auto write = [&](const std::string& bytes) {
+      fs::remove(half, ec); // a new file each time: macOS remembers the signature of one written over
+      std::ofstream(half, std::ios::binary) << bytes;
+    };
+    std::ifstream in(library, std::ios::binary);
+    std::string whole((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    fresh();
+    PluginCache cache;
+    write(whole.substr(0, 512));
+    const size_t none = scanFilesCached({half}, cache, cachePath).size();
+    const bool again = !cache.isUpToDate(half);
+    write(whole);
+    const size_t all = scanFilesCached({half}, cache, cachePath).size();
+    check(none == 0 && again && all == 2 && cache.isUpToDate(half), "and so is a library that does not load");
+    write(whole.substr(0, 512) + "!");
+    check(scanFilesCached({half}, cache, cachePath).empty() && cache.plugins().size() == 2 && !cache.isUpToDate(half),
+          "what was found in it before stays on the list until it does");
+    fs::remove(half, ec);
+    fs::remove(clap, ec);
+  }
+
+  // Updated while it is being scanned: the library has another put in its
+  // place as it is asked for its plugins.
+  {
+    fresh();
+    const std::string busy = (dir / ("busy" + ext)).string();
+    fs::copy_file(library, busy, fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(library, busy + ".new", fs::copy_options::overwrite_existing, ec);
+    fs::last_write_time(busy + ".new", fs::last_write_time(busy, ec) + std::chrono::hours(1), ec);
+    const FileStamp first = stampOf(busy), second = stampOf(busy + ".new");
+    PluginCache cache;
+    setProcessVar("SONORE_LADSPA_TEST_UPDATE", busy.c_str());
+    scanFilesCached({busy}, cache, cachePath);
+    setProcessVar("SONORE_LADSPA_TEST_UPDATE", nullptr);
+    check(!(first == second) && stampOf(busy) == second && !cache.isUpToDate(busy),
+          "a file replaced while it is scanned is scanned again");
+    scanFilesCached({busy}, cache, cachePath);
+    check(cache.isUpToDate(busy) && cache.plugins().size() == 2, "...once");
+    fs::remove(busy, ec);
+    fs::remove(busy + ".old", ec);
+  }
+
+  // A cache file that is not all there.
+  {
+    fresh();
+    PluginCache cache;
+    const std::string empty = (dir / ("empty" + ext)).string();
+    { std::ofstream(empty, std::ios::binary) << "no library"; }
+    const size_t found = scanFilesCached({gain, empty}, cache, cachePath).size();
+    std::ifstream in(file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    /** Read as `bytes`: the library is known whole, or is scanned again. */
+    bool known = false;
+    const auto right = [&](const std::string& bytes) {
+      { std::ofstream(file, std::ios::binary) << bytes; }
+      PluginCache read;
+      read.load(cachePath);
+      known = read.isUpToDate(gain);
+      return !known || (read.plugins().size() == found && read.plugins()[1].name == cache.plugins()[1].name);
+    };
+    check(found == 2 && right(text) && known, "a cache file that is whole knows its two plugins");
+    int hidden = 0;
+    for (size_t cut = 0; cut < text.size(); ++cut) hidden += right(text.substr(0, cut)) ? 0 : 1;
+    std::snprintf(msg, sizeof(msg), "one cut short anywhere hides none of them (%d of %d cuts do)", hidden,
+                  (int) text.size());
+    check(hidden == 0, msg);
+    bool rescanned = true;
+    size_t lines = 0;
+    for (size_t at = 0; (at = text.find("PLUGIN\t", at)) != std::string::npos; ++at, ++lines) {
+      std::string without = text;
+      without.erase(at, text.find('\n', at) + 1 - at);
+      rescanned = rescanned && right(without) && !known;
+    }
+    check(lines == 2 && rescanned, "nor does one with a plugin's line taken out");
+
+    // As a version that did not count them wrote it: the stamps first.
+    const FileStamp gainStamp = stampOf(gain), emptyStamp = stampOf(empty);
+    const auto stampLine = [](const std::string& path, const FileStamp& s) {
+      return "STAMP\t" + path + "\t" + std::to_string(s.size) + "\t" + std::to_string(s.modified) + "\n";
+    };
+    const size_t plugins = text.find("PLUGIN\t"), stamps = text.find("STAMP\t");
+    const size_t length = stamps > plugins ? stamps - plugins : std::string::npos;
+    const std::string older = "SONORE-PLUGIN-CACHE-1\n" + stampLine(gain, gainStamp) + stampLine(empty, emptyStamp) +
+                              text.substr((std::min)(plugins, text.size()), length);
+    const bool whole = right(older) && known;
+    PluginCache read;
+    read.load(cachePath);
+    check(whole && read.isUpToDate(empty) && read.plugins().size() == 2,
+          "one from before the plugins were counted still says what was scanned");
+    fs::remove(empty, ec);
   }
 
   // A bundle, named as a shell completes it.
