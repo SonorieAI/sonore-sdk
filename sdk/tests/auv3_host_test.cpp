@@ -350,11 +350,39 @@ int main() {
   ramp(4.0f, 16);
   auv3::callBlock<void>(schedule, kImmediate + 16, 4 * kFrames - 16, (uint64_t) 0, 0.0f);
   faded = true;
-  for (int b = 3; b >= 0; --b, at += kFrames) {
+  for (int b = 1; b <= 4; ++b, at += kFrames) {
     host.render(main, at);
-    faded = faded && main.all(0.25f * (float) b);
+    faded = faded && main.all(1.0f - (float) (b * kFrames - 16) / (float) (4 * kFrames - 16));
   }
-  check(faded, "a ramp that follows a short one in the same block starts where that one ends");
+  check(faded, "a ramp that follows a short one in the same block starts where and when that one ends");
+  // Set off 48 frames into a block, 192 long: it has 16 of them behind it when
+  // the block ends, and not 64 of 240. Whole blocks, and then pieces of 16
+  // frames with the ramp setting off 8 into one.
+  auv3::callBlock<void>(schedule, kImmediate + 48, (uint32_t) 192, (uint64_t) 0, 4.0f);
+  faded = true;
+  for (const float want : {16.0f, 80.0f, 144.0f, 192.0f}) {
+    host.render(main, at);
+    at += kFrames;
+    faded = faded && main.all(want / 192.0f);
+  }
+  check(faded, "a ramp that sets off late in a block has gone no further than its own frames");
+  ramp(0.0f, 0);
+  host.render(main, at);
+  at += kFrames;
+  const int whole = kDesc.automationGranularity;
+  kDesc.automationGranularity = 16;
+  auv3::callBlock<void>(schedule, kImmediate + 8, (uint32_t) 80, (uint64_t) 0, 4.0f);
+  faded = true;
+  for (int b = 0; b < 2; ++b, at += kFrames) {
+    host.render(main, at);
+    for (uint32_t i = 0; i < kFrames; ++i) {
+      const int end = (b * (int) kFrames + (int) i) / 16 * 16 + 16; // of the piece the frame is in
+      const float want = end >= 88 ? 1.0f : (float) (end - 8) / 80.0f;
+      faded = faded && std::fabs(main.left[i] - want) < 1e-5f;
+    }
+  }
+  kDesc.automationGranularity = whole;
+  check(faded, "...nor in a block split under it, where it sets off inside a piece");
   check(host.render(main, at, 0, 8) != noErr, "a buffer too small for the block is refused");
   at += kFrames;
 

@@ -426,8 +426,15 @@ struct Unit {
   struct Ramp {
     bool on = false;
     double left = 0.0; ///< frames to go, from the start of the next piece
+    double wait = 0.0; ///< and how many of those pass before it sets off
     float at = 0.0f, to = 0.0f;
     float wrote = 0.0f; ///< what it last set, on a step if it has any: its own hand
+    /** Where it is `frames` from there. */
+    float after(double frames) const {
+      if (frames <= wait) return at;
+      if (frames >= left) return to;
+      return (float) (at + (to - at) * ((frames - wait) / (left - wait)));
+    }
   };
   Ramp ramps[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
 
@@ -1011,13 +1018,15 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece,
         // and not where the piece found it: a fade in shorter than the piece,
         // with a fade out right behind it, was silence.
         float from = now;
-        if (ramp.on && now == ramp.wrote && fromPiece > 0.0)
-          from = ramp.left <= fromPiece ? ramp.to
-                                        : (float) (ramp.at + (ramp.to - ramp.at) * (fromPiece / ramp.left));
+        if (ramp.on && now == ramp.wrote && fromPiece > 0.0) from = ramp.after(fromPiece);
+        // One that sets off within the piece stays where it is until then. The
+        // frames before it were taken for part of its length: a 10 ms fade in
+        // from the end of a block was half over in that block.
+        ramp.wait = fromPiece > 0.0 ? fromPiece : 0.0;
         ramp.left = e->eventType == kEventParameterRamp
                         ? (double) p->rampDurationSampleFrames + fromPiece
                         : 0.0;
-        ramp.on = ramp.left > 0.0;
+        ramp.on = ramp.left > ramp.wait;
         ramp.to = to;
         if (ramp.on) {
           ramp.at = from;
@@ -1081,7 +1090,8 @@ inline void followRamps(Unit* unit, uint32_t len) {
       unit->shared.params[i] = ramp.to;
       continue;
     }
-    ramp.at = (float) (ramp.at + (ramp.to - ramp.at) * ((double) len / ramp.left));
+    ramp.at = ramp.after((double) len);
+    ramp.wait = ramp.wait > (double) len ? ramp.wait - (double) len : 0.0;
     ramp.left -= (double) len;
     ramp.wrote = clampToRange(kDesc.params[i], ramp.at);
     unit->shared.params[i] = ramp.wrote;
