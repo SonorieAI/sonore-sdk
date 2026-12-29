@@ -2745,7 +2745,10 @@ inline void installDeviceBridge(Instance* inst, DeviceHub& hub) {
  */
 inline std::string standaloneChromeScript() {
   std::string js;
-  js += "(function(){function build(){if(document.getElementById('sonore-host'))return;"
+  // The page's own document only, as the bridge has it: WebView2 runs this in
+  // its frames too, where the button would open lists nobody fills.
+  js += "(function(){if(window.top!==window)return;"
+        "function build(){if(document.getElementById('sonore-host'))return;"
         "var css=document.createElement('style');css.textContent="
         "'#sonore-host{position:fixed;right:10px;bottom:10px;z-index:2147483000;font:12px system-ui,sans-serif;color:#dce5ee}"
         "#sonore-host button.h{width:30px;height:30px;border-radius:15px;border:1px solid #3a4250;background:#151a21;color:#dce5ee;cursor:pointer;opacity:.75;font-size:15px;line-height:1}"
@@ -2793,7 +2796,12 @@ inline std::string standaloneChromeScript() {
   return js;
 }
 
-/** The bridge a standalone installs: the plugin's, plus the chrome above. */
+/** The bridge a standalone installs: the plugin's, with the values `inst` has
+ *  now, plus the chrome above. */
+inline std::string standaloneBridge(const Instance& inst) {
+  return clapwrap::bridgeScriptFor(inst) + standaloneChromeScript();
+}
+/** The same with every value at its default. */
 inline std::string standaloneBridge() {
   return bridgeScript(kDesc) + standaloneChromeScript();
 }
@@ -3384,7 +3392,7 @@ inline int runInteractive(App& app, const Options& opt) {
     inst->nativeEditor.setScale((float) dpiScale); // the window was sized by it
   } else if (inst->webview.create(hwnd, clapwrap::scaledPixels(inst->guiWidth, dpiScale),
                            clapwrap::scaledPixels(inst->guiHeight, dpiScale), clapwrap::uiHtml(),
-                           standaloneBridge(), kDesc.id)) {
+                           standaloneBridge(*inst), kDesc.id)) {
     inst->webview.setVisible(true);
   } else {
     // No webview -- the runtime is not installed. The plugin formats fall
@@ -3687,7 +3695,7 @@ inline int runInteractive(App& app, const Options& opt) {
 
   attachPicker(inst, hub, uiTick, nextDevicePoll);
   inst->webview.createInContainer(window, inst->guiWidth, inst->guiHeight, clapwrap::uiHtml(),
-                                  standaloneBridge(), kDesc.id);
+                                  standaloneBridge(*inst), kDesc.id);
   a.gtk_widget_show_all(window);
 
   a.gtk_main();
@@ -3861,7 +3869,7 @@ inline int runInteractive(App& app, const Options& opt) {
     limit("setContentMaxSize:", maxW, maxH);
   } else {
     inst->webview.create(content, inst->guiWidth, inst->guiHeight, clapwrap::uiHtml(),
-                         standaloneBridge(), kDesc.id);
+                         standaloneBridge(*inst), kDesc.id);
   }
 
   msg<void>(window, sel_registerName("makeKeyAndOrderFront:"), (id) nullptr);
