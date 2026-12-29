@@ -113,7 +113,7 @@ target_compile_definitions(${named} PRIVATE EDITION=1 [==[NAMED=\"a, b\"]==])
 target_include_directories(${named} PRIVATE \"\${CMAKE_CURRENT_SOURCE_DIR}/the headers\")
 target_compile_options(${named} PRIVATE -DOPTION=1)
 target_link_directories(${named} PRIVATE \"\${CMAKE_CURRENT_SOURCE_DIR}/the libraries\")
-target_link_options(${named} PRIVATE -linking=1 -Wl,-Map=one.map /PDB:one.pdb)
+target_link_options(${named} PRIVATE -linking=1 -Wl,-Map=one.map -Wl,-map,one.map /PDB:one.pdb)
 foreach(t ${on} ${ARGN})
   file(GENERATE OUTPUT \"\${CMAKE_BINARY_DIR}/\${t}.\$<CONFIG>.txt\" CONTENT \"
 \$<TARGET_PROPERTY:\${t},COMPILE_DEFINITIONS>

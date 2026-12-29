@@ -154,7 +154,7 @@ function(_sonore_same_libraries NAMED LINKED SCOPE)
   # Not what a module exports, which each has of its own (_sonore_plugin_exports),
   # nor the name of a file the linker writes, which they would all write.
   target_link_options(${LINKED} ${SCOPE}
-    "$<FILTER:$<TARGET_PROPERTY:${NAMED},LINK_OPTIONS>,EXCLUDE,version-script|exported_symbol|-Bsymbolic|-Map|[/-]([Mm][Aa][Pp]|[Pp][Dd][Bb]|[Ii][Mm][Pp][Ll][Ii][Bb]):>")
+    "$<FILTER:$<TARGET_PROPERTY:${NAMED},LINK_OPTIONS>,EXCLUDE,version-script|exported_symbol|-Bsymbolic|-Map|-map[^-a-z]|[/-]([Mm][Aa][Pp]|[Pp][Dd][Bb]|[Ii][Mm][Pp][Ll][Ii][Bb]):>")
 endfunction()
 
 # ── What a Mac bundle is called ──────────────────────────────────────────────
