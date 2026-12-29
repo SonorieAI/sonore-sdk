@@ -1134,7 +1134,7 @@ private:
     if (eventFd_) {
       const uint64_t one = 1;
       const auto wrote = write(wakeWriteFd_, &one, sizeof(one));
-      return wrote == (decltype(wrote)) sizeof(one);
+      return wrote == (ssize_t) sizeof(one);
     }
     const unsigned char one = 1;
     // A full pipe already holds a wake-up, which is all a write was for.

@@ -426,8 +426,8 @@ public:
    *  not redesign, so design again after it. */
   void setSampleRate(T sr) {
     sr_ = ::sonore::detail::usableSampleRate(sr);
-    for (int i = 0; i < kMaxSections; ++i) sections_[i].setSampleRate(sr_);
-    onePole_.setSampleRate(sr_);
+    for (int i = 0; i < kMaxSections; ++i) sections_[i].setSampleRate((float) sr_);
+    onePole_.setSampleRate((float) sr_);
   }
 
   /** Clear every section's state; the design is kept. No allocation. */
@@ -555,8 +555,8 @@ public:
    *  add, because they are in series and dB is a logarithm. */
   T magnitudeDb(T freq) const {
     T sum = gain_ > T(0.0) ? T(20.0) * std::log10(gain_) : -T(300.0);
-    if (hasOnePole_) sum += onePole_.magnitudeDb(freq);
-    for (int i = 0; i < biquads_; ++i) sum += sections_[i].magnitudeDb(freq);
+    if (hasOnePole_) sum += onePole_.magnitudeDb((float) freq);
+    for (int i = 0; i < biquads_; ++i) sum += sections_[i].magnitudeDb((float) freq);
     return sum;
   }
 

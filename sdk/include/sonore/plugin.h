@@ -516,6 +516,13 @@ constexpr uint32_t editorMinimum(uint32_t minimum, uint32_t standard, uint32_t n
  * is a pure function -- which is what lets every rule in it be a test rather
  * than something checked by resizing a window in a host and looking.
  */
+#if defined(_MSC_VER)
+// Given limits it knows, the optimiser warns that the ratio divided by may be 0,
+// on the far side of the test that says it is not. It warns wherever this is
+// inlined, and only a pragma around the function is heard.
+#pragma warning(push)
+#pragma warning(disable : 4723)
+#endif
 inline void applyEditorConstraints(const EditorConstraints& limits, uint32_t naturalWidth,
                                    uint32_t naturalHeight, uint32_t* width, uint32_t* height) {
   if (!width || !height) return;
@@ -561,6 +568,9 @@ inline void applyEditorConstraints(const EditorConstraints& limits, uint32_t nat
     *height = h;
   }
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 struct Preset; // presets.h
 
