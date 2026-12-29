@@ -136,26 +136,28 @@ public:
    *  after `ms`, 99% after 4.6 times it. Before setup() there is no lag at
    *  all: next() returns its target. */
   void setup(T sampleRate, T ms = T(8.0)) {
-    const T sr = ::sonore::detail::usableSampleRate(sampleRate);
-    a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * sr));
+    const double sr = (double) ::sonore::detail::usableSampleRate(sampleRate);
+    a_ = std::exp(-1.0 / (0.001 * (ms > T(0.01) ? (double) ms : 0.01) * sr));
   }
   /** Jump to `v` with no glide. The value starts at 0, so a control that is
    *  not snapped in prepare() or reset() sweeps up from silence. */
-  void snap(T v) { z_ = v; }
+  void snap(T v) { z_ = (double) v; }
   /** One sample's step toward `target`; returns the smoothed value. Call
    *  once per sample, with the control's current value. */
   inline T next(T target) {
     // The STORED value is flushed, not only the one returned: settling on
     // zero, the raw state decayed through the subnormal range for thousands
     // of samples, each one slow arithmetic on a thread without flush-to-zero.
-    z_ = flushDenormalT(target + a_ * (z_ - target));
-    return z_;
+    z_ = flushDenormalT((double) target + a_ * (z_ - (double) target));
+    return (T) z_;
   }
   /** The value next() last returned, or snap() set, without stepping. */
-  T value() const { return z_; }
+  T value() const { return (T) z_; }
 
 private:
-  T a_ = T(0.0), z_ = T(0.0);
+  // Double whatever T is: a float stops short of its target for good once a
+  // step is under half its last place, 3 Hz off 440 after 1 s at 192 kHz.
+  double a_ = 0.0, z_ = 0.0;
 };
 
 /** Smooth in float, the form every plugin written before the templates

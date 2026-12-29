@@ -107,7 +107,7 @@ public:
   /** How fast the correction reaches its target: 0 snaps. */
   void setRetune(float ms) {
     retuneMs_ = ms < 0.0f ? 0.0f : ms;
-    glide_ = retuneMs_ > 0.0f ? std::exp(-1.0f / (0.001f * retuneMs_ * sr_)) : 0.0f;
+    glide_ = retuneMs_ > 0.0f ? std::exp(-1.0 / (0.001 * (double) retuneMs_ * (double) sr_)) : 0.0;
   }
   /** Pitches outside this are left alone. The floor also sizes the shifter
    *  and so the latency: it takes effect at the next setSampleRate(), and
@@ -128,7 +128,7 @@ public:
     antiAlias_[0].reset();
     antiAlias_[1].reset();
     decimatePhase_ = 0;
-    ratio_ = 1.0f;
+    ratio_ = 1.0;
     target_ = 1.0f;
     detected_ = 0.0f;
     targetHz_ = 0.0f;
@@ -163,7 +163,7 @@ public:
         if (detector_.push(heard)) decide();
       }
     }
-    ratio_ = target_ + glide_ * (ratio_ - target_);
+    ratio_ = (double) target_ + glide_ * (ratio_ - (double) target_);
     return shift(x);
   }
 
@@ -177,7 +177,7 @@ public:
   /** The pitch ratio being applied on this sample: 1 is no correction. It
    *  glides to the target over the retune time, and back to 1 when the
    *  detector is not confident. */
-  float ratio() const { return ratio_; }
+  float ratio() const { return (float) ratio_; }
 
 private:
   /** Below this the corrector does not go, whatever the range says: a
@@ -299,7 +299,7 @@ private:
       }
       // Voiced, the exact period; unvoiced, the marks' own whole-sample
       // spacing, so that a ratio of one lays every grain back where it was.
-      const double step = (voiced_ ? periodExact_ : (double) p) / (double) ratio_;
+      const double step = (voiced_ ? periodExact_ : (double) p) / ratio_;
       nextGrain_ += step > 1.0 ? step : 1.0;
     }
 
@@ -320,8 +320,11 @@ private:
   Biquad antiAlias_[2];
   int decimate_ = 1, decimatePhase_ = 0;
   uint16_t mask_ = kChromatic;
-  float sr_ = 48000.0f, a4_ = 440.0f, minHz_ = 60.0f, maxHz_ = 1500.0f, retuneMs_ = 40.0f, glide_ = 0.0f;
-  float amount_ = 1.0f, ratio_ = 1.0f, target_ = 1.0f, detected_ = 0.0f, targetHz_ = 0.0f;
+  float sr_ = 48000.0f, a4_ = 440.0f, minHz_ = 60.0f, maxHz_ = 1500.0f, retuneMs_ = 40.0f;
+  float amount_ = 1.0f, target_ = 1.0f, detected_ = 0.0f, targetHz_ = 0.0f;
+  // In double, as Smooth: a float stopped short of its target for good, 10
+  // cents off with a slow retune at 192 kHz.
+  double ratio_ = 1.0, glide_ = 0.0;
 
   // The shifter: the input, the output being laid down and the windows'
   // sum over it, the marks, and where the next mark and grain go.

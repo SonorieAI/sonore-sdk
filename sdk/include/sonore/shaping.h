@@ -696,8 +696,8 @@ public:
    *  0.01, and a rate of 1 Hz or less, or not a number, as 48 kHz. Before
    *  setup() the output jumps straight to each target. */
   void setup(T sampleRate, T ms = T(20.0)) {
-    const T rate = ::sonore::detail::usableSampleRate(sampleRate);
-    a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * rate));
+    const double rate = (double) ::sonore::detail::usableSampleRate(sampleRate);
+    a_ = std::exp(-1.0 / (0.001 * (ms > T(0.01) ? (double) ms : 0.01) * rate));
   }
   /** Jumps to `v` with no glide. The value starts at 1 until this is called,
    *  so call it with the first value before the first next(). Values at or
@@ -708,20 +708,23 @@ public:
    *  snap()), returning the new value. Calls log and exp once each; no
    *  allocation. */
   inline T next(T target) {
-    const T t = logOf(target);
+    const double t = logOf(target);
     logZ_ = t + a_ * (logZ_ - t);
-    return std::exp(logZ_);
+    return (T) std::exp(logZ_);
   }
 
   /** The value after the last next() or snap(), without taking a step. */
-  T value() const { return std::exp(logZ_); }
+  T value() const { return (T) std::exp(logZ_); }
 
 private:
   static constexpr T kFloor = T(1e-6); // log(0) is where this would explode
   // And log(inf) is where it would stay: nothing glides back from infinity.
   static constexpr T kMost = T(1e30);
-  static T logOf(T v) { return std::log(v > kFloor ? (v < kMost ? v : kMost) : kFloor); }
-  T a_ = T(0.0), logZ_ = T(0.0);
+  static double logOf(T v) { return std::log((double) (v > kFloor ? (v < kMost ? v : kMost) : kFloor)); }
+  // Double whatever T is. A float stops moving once a step is under half its
+  // last place, and the slower the glide the further off that is: 500 ms at
+  // 192 kHz to 440 Hz rested 40 cents away, sharp from above, flat from below.
+  double a_ = 0.0, logZ_ = 0.0;
 };
 
 /** LogSmooth in float, the form every plugin written before the templates

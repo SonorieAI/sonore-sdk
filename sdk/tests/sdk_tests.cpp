@@ -9403,6 +9403,55 @@ static void testStreamedSampler() {
     check(late == 0 && wrong == 0, msg);
   }
 
+  // A voice holds the start of its loop whatever the window has: read from the
+  // window, it was missing for a loop further into the file, or given before
+  // the first seek(). It counted as an underrun before any note, and a loop
+  // longer than the window played silence at every wrap.
+  for (size_t loopStart : {(size_t) 8000, (size_t) 45000})
+    for (size_t length : {(size_t) 20000, (size_t) 70000})
+      for (bool seekFirst : {true, false}) {
+        SampleData resident;
+        resident.interleaved = source.data();
+        resident.numFrames = kFrames;
+        resident.numChannels = 2;
+        resident.sampleRate = 48000.0;
+        resident.rootNote = 60;
+        resident.looping = true;
+        resident.loopStart = loopStart;
+        resident.loopEnd = loopStart + length;
+
+        SampleStreamer streamer;
+        streamer.open(kPath);
+        SampleData streamed = resident;
+        streamed.interleaved = nullptr;
+        streamed.streamer = &streamer;
+        SampleVoice a, b;
+        a.setSampleRate(48000.0);
+        b.setSampleRate(48000.0);
+        a.setSample(&resident);
+        if (seekFirst) streamer.seek(0);
+        streamer.setLoop(resident.loopStart, resident.loopEnd);
+        b.setSample(&streamed);
+        if (!seekFirst) streamer.seek(0);
+        const unsigned long long before = streamer.underrunFrames();
+        a.noteOn(60);
+        b.noteOn(60);
+        size_t differing = 0;
+        for (size_t i = 0; i < resident.loopEnd + length + 1000; ++i) {
+          if ((i % 64) == 0) streamer.service((uint64_t) b.position());
+          if (a.renderChannel(0) != b.renderChannel(0)) ++differing;
+          a.advance();
+          b.advance();
+        }
+        char msg[220];
+        std::snprintf(msg, sizeof(msg),
+                      "a loop of %zu frames from %zu, the sample given %s the seek: %llu underrun before the note, "
+                      "%llu after, %zu samples differ",
+                      length, loopStart, seekFirst ? "after" : "before", before,
+                      (unsigned long long) streamer.underrunFrames(), differing);
+        check(before == 0 && streamer.underrunFrames() == 0 && differing == 0, msg);
+      }
+
   // A voice reused for a new note while its previous note is still releasing
   // must loop again. The allocator steals the same-key voice by design, and a
   // leftover releasing_ (only stop() cleared it before) made looping() return
@@ -11179,6 +11228,30 @@ static void testLogRamp() {
                 (double) ramp.value(), (double) glide.value());
     check(std::fabs(glide.value() - 2.0f) > 1e-4,
           "a log one-pole has NOT arrived in the same time, which is why both exist");
+  }
+
+  // A slow one-pole at a high rate comes to rest ON its target. Held in a
+  // float it stopped where a step was under half the last place: 500 ms at
+  // 192 kHz from 880 to 440 Hz rested at 450.2, and Smooth at 441.5.
+  {
+    LogSmooth above, below;
+    Smooth linear;
+    above.setup(192000.0f, 500.0f);
+    below.setup(192000.0f, 500.0f);
+    linear.setup(192000.0f, 500.0f);
+    above.snap(880.0f);
+    below.snap(220.0f);
+    linear.snap(880.0f);
+    for (int i = 0; i < 96000 * 16; ++i) { // sixteen time constants: 1e-7 of the way left
+      above.next(440.0f);
+      below.next(440.0f);
+      linear.next(440.0f);
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg), "a 500 ms glide at 192 kHz rests on 440 Hz: %.3f from above, %.3f from below, "
+                  "%.3f linearly", (double) above.value(), (double) below.value(), (double) linear.value());
+    check(std::fabs(above.value() - 440.0f) < 0.001f && std::fabs(below.value() - 440.0f) < 0.001f &&
+              std::fabs(linear.value() - 440.0f) < 0.001f, msg);
   }
 
   // ── Against a straight line in amplitude ──────────────────────
@@ -14449,6 +14522,29 @@ static void testRpnDetector() {
   check(!rpn.parse(cc(0, 101, 127), out), "RPN null, first half");
   check(!rpn.parse(cc(0, 100, 127), out), "…and second");
   check(!rpn.parse(cc(0, 6, 9), out), "a data entry after RPN null addresses nothing");
+
+  // The value belongs to the parameter it was sent for. An LSB that came first
+  // for the next one was joined to the last one's MSB: 100 on NRPN 1000, then
+  // 20 on 1001, read 12820.
+  rpn.reset();
+  rpn.parse(cc(0, 99, 7), out);
+  rpn.parse(cc(0, 98, 104), out);
+  check(rpn.parse(cc(0, 6, 100), out) && out.parameterNumber == 1000 && out.value == 100, "NRPN 1000 set to 100");
+  rpn.parse(cc(0, 99, 7), out);
+  rpn.parse(cc(0, 98, 105), out);
+  check(!rpn.parse(cc(0, 38, 20), out), "an LSB sent first for NRPN 1001 is not joined to NRPN 1000's MSB");
+  check(rpn.parse(cc(0, 6, 3), out) && out.parameterNumber == 1001 && out.value == 3, "...its own MSB sets it");
+  rpn.parse(cc(0, 101, 7), out);
+  rpn.parse(cc(0, 100, 105), out);
+  check(!rpn.parse(cc(0, 38, 20), out), "nor to the MSB of the NRPN with the same number as an RPN");
+  // A sender that selects before each half still sends one 14-bit value.
+  rpn.parse(cc(0, 101, 0), out);
+  rpn.parse(cc(0, 100, 0), out);
+  rpn.parse(cc(0, 6, 2), out);
+  rpn.parse(cc(0, 101, 0), out);
+  rpn.parse(cc(0, 100, 0), out);
+  check(rpn.parse(cc(0, 38, 50), out) && out.is14Bit && out.value == ((2 << 7) | 50),
+        "the same parameter selected again before the LSB keeps the MSB");
 
   // An ordinary control change is not part of any of this.
   check(!rpn.parse(cc(0, 74, 100), out), "CC 74 is a timbre control, not an RPN");
@@ -40464,6 +40560,28 @@ static void testHardwareRound() {
     checkNear(bax.analogMagnitudeDb(30.0), 6.0, 0.05, "setBass(+6) places the pot where the circuit reads +6 dB at 30 Hz");
     bax.setTreble(-4.0f);
     checkNear(bax.analogMagnitudeDb(15000.0), -4.0, 0.05, "setTreble(-4) places it where it reads -4 dB at 15 kHz");
+    // At a rate with no 15 kHz: that folded, to 1 kHz at 8 and 16 kHz, where
+    // the treble pot moves 1 dB, and any setting ran it to its end stop.
+    for (float low : {8000.0f, 11025.0f, 16000.0f, 22050.0f, 32000.0f}) {
+      const double at = std::min(15000.0, 0.47 * low);
+      double worst = 0.0;
+      for (float db : {-6.0f, 3.0f, 9.0f}) {
+        sonore::Baxandall hall;
+        hall.setSampleRate(low);
+        hall.setTreble(db);
+        hall.reset();
+        double sum = 0.0;
+        for (int i = 0; i < 8000; ++i) {
+          const float y = hall.process((float) std::sin(2.0 * kTestPi * at * i / low));
+          if (i >= 4000) sum += (double) y * y;
+        }
+        worst = std::fmax(worst, std::fabs(10.0 * std::log10(sum / 2000.0) - db));
+      }
+      char tl[160];
+      std::snprintf(tl, sizeof(tl), "at %.0f Hz setTreble() reads what it was given at %.0f Hz (%.3f dB off at most)",
+                    (double) low, at, worst);
+      check(worst < 0.05, tl);
+    }
     // Digital == analogue at the pre-warped frequency.
     bax.setBass(8.0f);
     bax.setTreble(5.0f);
@@ -41328,6 +41446,19 @@ static void testLibraryRoundB() {
     const double tuned = corrected(440.0, sonore::PitchCorrector::kChromatic, 20.0f);
     checkNear(tuned, 440.0, 0.5, "an in-tune note is left where it is");
     checkNear(g_libCorrector.ratio(), 1.0, 0.002, "...with a ratio of one");
+    // A slow retune comes home all the way: held in a float the ratio stopped
+    // where its steps were under half its last place, 1.5 cents off at 300 ms.
+    {
+      g_libCorrector.setRetune(300.0f);
+      g_libCorrector.reset();
+      for (int i = 0; i < 48000; ++i) g_libCorrector.process((float) (0.5 * std::sin(2.0 * kTestPi * 435.0 * i / sr)));
+      const double sung = 1200.0 * std::log2((double) g_libCorrector.ratio());
+      for (int i = 0; i < 288000; ++i) g_libCorrector.process(0.0f); // twenty time constants
+      const double left = 1200.0 * std::log2((double) g_libCorrector.ratio());
+      char line[160];
+      std::snprintf(line, sizeof(line), "a corrector's 300 ms retune ends on its target (%.1f cents while sung, %.4f left after)", sung, left);
+      check(sung > 15.0 && std::fabs(left) < 0.01, line);
+    }
 
     // At high rates, a low voice. The detector's 2048-sample window holds a
     // 1022-sample period: 47 Hz at 48 kHz, but 94 at 96 and 188 at 192 kHz,
@@ -44639,6 +44770,88 @@ static void testTurnedWhilePlaying() {
       for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(dynamic.process(0.0f)));
       std::snprintf(msg, sizeof(msg), "a dynamic EQ band fades out (steps of %.3f) and comes back silent (%.3f)", step, heard);
       check(step < 0.02f && heard < 1e-6f, msg);
+    }
+
+    // Its gain and Q dragged, one setBand() a block, are the other EQ's drag:
+    // each call used to land in one sample, a click at every block. And a ratio
+    // turned to 1 lets go of the reduction instead of dropping it.
+    {
+      using Dynamic = sonore::DynamicEq<1>;
+      using Static = sonore::ParametricEq<1>;
+      // The sharpest bend (second difference) of a 60 Hz tone from 0.4 s on.
+      const auto bend = [](auto& eq, auto&& atBlock) {
+        double sharpest = 0.0, y1 = 0.0, y2 = 0.0;
+        for (int i = 0; i < 72000; ++i) {
+          if (i % 512 == 0) atBlock(eq, i / 48000.0);
+          const double y = eq.process(0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0 + 0.7));
+          if (i > 19200) sharpest = std::fmax(sharpest, std::fabs(y - 2.0 * y1 + y2));
+          y2 = y1;
+          y1 = y;
+        }
+        return sharpest;
+      };
+      for (bool q : {false, true}) {
+        const auto drag = [q](double t, float& gainDb, float& quality) {
+          const double way = std::min(1.0, std::max(0.0, t - 0.4));
+          gainDb = q ? 9.0f : (float) (24.0 * way - 12.0);
+          quality = q ? (float) (0.3 * std::pow(30.0, way)) : 1.0f;
+        };
+        Dynamic moved;
+        Static reference;
+        moved.setSampleRate(48000.0f);
+        reference.setSampleRate(48000.0f);
+        Dynamic::Band d;
+        d.enabled = true;
+        d.hz = 80.0f;
+        const double got = bend(moved, [&](Dynamic& eq, double t) {
+          drag(t, d.staticGainDb, d.q);
+          eq.setBand(0, d);
+        });
+        const double want = bend(reference, [&](Static& eq, double t) {
+          Static::Band s;
+          s.enabled = true;
+          s.hz = 80.0f;
+          drag(t, s.gainDb, s.q);
+          eq.setBand(0, s);
+        });
+        std::snprintf(msg, sizeof(msg), "a dynamic EQ band's %s dragged bends a bass note as ParametricEq does (%.5f, %.5f)",
+                      q ? "Q" : "gain", got, want);
+        check(got < 1.1 * want, msg);
+      }
+
+      Dynamic eq, set;
+      eq.setSampleRate(48000.0f);
+      set.setSampleRate(48000.0f);
+      Dynamic::Band d;
+      d.enabled = true;
+      d.hz = 80.0f;
+      d.ratio = 4.0f;
+      d.thresholdDb = -30.0f;
+      d.rangeDb = 18.0f;
+      float reduction = 0.0f;
+      const double released = bend(eq, [&](Dynamic& e, double t) {
+        if (t >= 1.0 && d.ratio != 1.0f) {
+          reduction = e.gainDb(0);
+          d.ratio = 1.0f;
+        }
+        e.setBand(0, d);
+      });
+      std::snprintf(msg, sizeof(msg), "a ratio turned to 1 lets go of %.1f dB in a glide (sharpest bend %.4f)", reduction, released);
+      check(reduction < -6.0f && released < 0.02, msg);
+
+      // What a glide lands on is what a band set before audio is.
+      d.hz = 1234.5f;
+      d.staticGainDb = -7.0f;
+      d.q = 3.0f;
+      eq.setBand(0, d);
+      set.setBand(0, d);
+      for (int i = 0; i < 48000; ++i) eq.process(0.0f);
+      float apart = 0.0f;
+      for (int i = 0; i < 4800; ++i) {
+        const float x = 0.5f * (float) std::sin(0.1 * i);
+        apart = std::fmax(apart, std::fabs(eq.process(x) - set.process(x)));
+      }
+      check(apart < 1e-7f, "a dynamic EQ band that has landed plays as one set there before the audio");
     }
   }
   { // Synced at a whole ratio, the slave wraps in the very sample it is reset in.

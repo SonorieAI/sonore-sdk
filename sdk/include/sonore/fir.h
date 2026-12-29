@@ -150,10 +150,18 @@ inline void kernelFromAmplitude(size_t taps, Amplitude&& amplitude, std::vector<
  *     p_k  = sum_b W_b D_b integral cos(k w) dw,
  * every integral in closed form (products of cosines are sums of cosines).
  * Q is symmetric positive definite whenever the bands have any width, so a
- * Cholesky factorisation solves it. Unlike the windowed sinc this is OPTIMAL
- * for the error it measures: the total energy of the error across the bands,
- * which is the right measure when a little ripple everywhere matters less
- * than its sum. The transition bands are left out of the integrals: what the
+ * Cholesky factorisation solves it -- in exact arithmetic. For more taps than
+ * the bands need, about where the stopband passes -150 dB, the part of Q that
+ * only the transition bands could settle is smaller than a double's rounding,
+ * and a pivot comes out at 0 or below: the design refused 201 taps for a 4 kHz
+ * transition at 48 kHz. Then a sliver of Q's scale is added to its diagonal,
+ * as little as lets it factorise. It asks for small taps where nothing else
+ * decides, and costs the bands nothing a double could show.
+ *
+ * Unlike the windowed sinc this is OPTIMAL for the error it measures: the
+ * total energy of the error across the bands, which is the right measure when
+ * a little ripple everywhere matters less than its sum. The transition bands
+ * are left out of the integrals: what the
  * kernel does there is free, and that freedom is what it spends on the bands.
  *
  * Design time only: an (M+1)-square system, solved in O(M^3).
@@ -189,16 +197,28 @@ inline bool leastSquaresKernel(size_t taps, const DesignBand* bands, size_t coun
     }
   }
   // Cholesky: Q = L L^T, in place in the lower triangle.
-  for (size_t j = 0; j < n; ++j) {
-    double diag = q[j * n + j];
-    for (size_t k = 0; k < j; ++k) diag -= q[j * n + k] * q[j * n + k];
-    if (!(diag > 0.0)) return false;
-    diag = std::sqrt(diag);
-    q[j * n + j] = diag;
-    for (size_t i = j + 1; i < n; ++i) {
-      double v = q[i * n + j];
-      for (size_t k = 0; k < j; ++k) v -= q[i * n + k] * q[j * n + k];
-      q[i * n + j] = v / diag;
+  const auto factorise = [&] {
+    for (size_t j = 0; j < n; ++j) {
+      double diag = q[j * n + j];
+      for (size_t k = 0; k < j; ++k) diag -= q[j * n + k] * q[j * n + k];
+      if (!(diag > 0.0)) return false;
+      diag = std::sqrt(diag);
+      q[j * n + j] = diag;
+      for (size_t i = j + 1; i < n; ++i) {
+        double v = q[i * n + j];
+        for (size_t k = 0; k < j; ++k) v -= q[i * n + k] * q[j * n + k];
+        q[i * n + j] = v / diag;
+      }
+    }
+    return true;
+  };
+  // Again with the diagonal raised, ten times more each time, where rounding
+  // left Q short of positive definite. The upper triangle still holds it.
+  for (double ridge = 1e-15; !factorise(); ridge *= 10.0) {
+    if (ridge > 1e-9) return false;
+    for (size_t j = 0; j < n; ++j) {
+      q[j * n + j] = 0.5 * (s[0] + s[2 * j]) + ridge * s[0];
+      for (size_t i = j + 1; i < n; ++i) q[i * n + j] = q[j * n + i];
     }
   }
   for (size_t i = 0; i < n; ++i) { // L y = p
@@ -708,8 +728,9 @@ public:
    *
    * Returns the weighted deviation achieved (the error in a band is it divided
    * by that band's weight), or a negative number -- the filter unchanged -- when
-   * the bands are invalid or the exchange does not settle. `taps` is rounded up
-   * to odd. Design time: allocates; a few hundred taps take milliseconds.
+   * the bands are invalid or the exchange does not settle, as it does not for
+   * many more taps than the bands need. `taps` is rounded up to odd. Design
+   * time: allocates; a few hundred taps take milliseconds.
    */
   double designEquiripple(const FirBand* bands, size_t numBands, T sampleRate, size_t taps) {
     std::vector<firdetail::DesignBand> design;
