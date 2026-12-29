@@ -41446,6 +41446,19 @@ static void testLibraryRoundB() {
     const double tuned = corrected(440.0, sonore::PitchCorrector::kChromatic, 20.0f);
     checkNear(tuned, 440.0, 0.5, "an in-tune note is left where it is");
     checkNear(g_libCorrector.ratio(), 1.0, 0.002, "...with a ratio of one");
+    // A slow retune comes home all the way: held in a float the ratio stopped
+    // where its steps were under half its last place, 1.5 cents off at 300 ms.
+    {
+      g_libCorrector.setRetune(300.0f);
+      g_libCorrector.reset();
+      for (int i = 0; i < 48000; ++i) g_libCorrector.process((float) (0.5 * std::sin(2.0 * kTestPi * 435.0 * i / sr)));
+      const double sung = 1200.0 * std::log2((double) g_libCorrector.ratio());
+      for (int i = 0; i < 288000; ++i) g_libCorrector.process(0.0f); // twenty time constants
+      const double left = 1200.0 * std::log2((double) g_libCorrector.ratio());
+      char line[160];
+      std::snprintf(line, sizeof(line), "a corrector's 300 ms retune ends on its target (%.1f cents while sung, %.4f left after)", sung, left);
+      check(sung > 15.0 && std::fabs(left) < 0.01, line);
+    }
 
     // At high rates, a low voice. The detector's 2048-sample window holds a
     // 1022-sample period: 47 Hz at 48 kHz, but 94 at 96 and 188 at 192 kHz,
