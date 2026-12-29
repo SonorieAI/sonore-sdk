@@ -1010,10 +1010,12 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
           self->shared.midi.addSysex(self->runMidi.sysexData(*it), it->length,
                                      it->samplePosition - lo);
     }
-    if (clapwrap::WantsTransport<SonoreDsp>::value && done > stampedAt) {
-      TransportInfo here = stamped;
-      advanceTransport(self, here, done - stampedAt);
-      clapwrap::sendTransport(self->shared.dsp, here);
+    if (clapwrap::WantsTransport<SonoreDsp>::value) {
+      if (done > stampedAt) {
+        TransportInfo here = stamped;
+        advanceTransport(self, here, done - stampedAt);
+        clapwrap::sendTransport(self->shared.dsp, here);
+      }
     }
     float* slice[clapwrap::kMaxAudioChannels];
     for (uint32_t c = 0; c < width; ++c) slice[c] = chans[c] + done;
