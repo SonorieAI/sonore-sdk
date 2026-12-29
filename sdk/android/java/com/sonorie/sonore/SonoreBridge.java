@@ -181,9 +181,15 @@ public final class SonoreBridge {
             return ask(message, field, true, result);
         }
 
+        // A page with a beforeunload handler that loads itself again.
+        @Override
+        public boolean onJsBeforeUnload(WebView v, String url, String message, JsResult result) {
+            return ask(message, null, true, result);
+        }
+
         private boolean ask(String message, final EditText field, boolean mayRefuse, final JsResult result) {
             close();
-            if (activity.isFinishing()) {
+            if (activity.isFinishing() || activity.isDestroyed()) {
                 result.cancel();
                 return true;
             }
