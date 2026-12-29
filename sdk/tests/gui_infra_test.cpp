@@ -793,10 +793,23 @@ static void testPointerInput() {
     check(left.downs.empty() && left.drags.empty() && left.ups.empty(), "and touches nothing under the menu");
     tap();
     check(dismissed == 1 && left.downs.size() == 1 && left.ups.size() == 1, "and the next touch is an ordinary one");
+    // A pen dismisses one, and before it lifts a finger goes down as well.
+    left.downs.clear();
+    left.moves.clear();
+    g_fakeType = PT_PEN;
+    g_fakePen.pointerInfo.ptPixelLocation = screenOf(40, 50);
+    menu.openPopup(choices, -4000, -4000, 80, 60);
+    send(WM_POINTERDOWN, 7, g_fakePen.pointerInfo.ptPixelLocation);
+    tap();
+    send(WM_POINTERUPDATE, 7, g_fakePen.pointerInfo.ptPixelLocation);
+    send(WM_POINTERUP, 7, g_fakePen.pointerInfo.ptPixelLocation);
+    check(dismissed == 2 && left.downs.size() == 1 && left.downs[0].isFromTouch() && left.moves.empty(),
+          "a pen that dismissed one touches nothing until it lifts, whatever a finger does meanwhile");
+    left.downs.clear();
     // A tooltip does not hold the mouse, and nothing outside it closes it.
     check(menu.openPopup(choices, -4000, -4000, 80, 60, /*grabMouse=*/false), "a tooltip opens");
     tap();
-    check(dismissed == 1 && left.downs.size() == 2, "and a finger beside it presses what it is on");
+    check(dismissed == 2 && left.downs.size() == 1, "and a finger beside it presses what it is on");
     menu.close();
   }
   api = saved;

@@ -43,6 +43,7 @@
 #include <string>
 #include <vector>
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -337,7 +338,7 @@ public:
     inTick_ = false;
     pendingHighSurrogate_ = 0;
     dropNextChar_ = false;
-    dismissingPointer_ = -1;
+    dismissingPointers_.clear();
     syncedFocus_ = nullptr;
     scaleGiven_ = false;
   }
@@ -1361,16 +1362,17 @@ private:
         // menu's capture never tells it of one outside. Told here: it is
         // dismissed, and that touch goes nowhere else, as a click does not.
         const int pointer = (int) LOWORD(wp);
+        std::vector<int>& dismissing = self->dismissingPointers_;
+        const auto known = std::find(dismissing.begin(), dismissing.end(), pointer);
+        const bool dismisses = known != dismissing.end();
+        if (dismisses && msg != WM_POINTERUPDATE) dismissing.erase(known); // over
         if (msg == WM_POINTERDOWN) {
-          self->dismissingPointer_ = -1;
           if (NativeWindow* menu = self->menuWithTheMouse()) {
-            self->dismissingPointer_ = pointer;
+            dismissing.push_back(pointer);
             if (const std::function<void()> dismissed = menu->onDismissedOutside) dismissed();
             return 0;
           }
-        }
-        if (pointer == self->dismissingPointer_) {
-          if (msg != WM_POINTERUPDATE) self->dismissingPointer_ = -1; // over
+        } else if (dismisses) {
           return 0; // DefWindowProc would make a click of it
         }
         if (handleWin32PointerMessage(
@@ -1445,7 +1447,7 @@ private:
   }
 
   HWND foreground_ = nullptr;   // when the menu opened
-  int dismissingPointer_ = -1;  // the finger or pen that closed a menu, while it is down
+  std::vector<int> dismissingPointers_; // the fingers and pens put down to close a menu, until they lift
   bool dropNextChar_ = false;   // a shortcut's, already acted on
   Component* syncedFocus_ = nullptr; // as of the last syncKeyboardFocus; compared, never followed
   bool scaleGiven_ = false;     // by setScale(), so not the monitor's to change
