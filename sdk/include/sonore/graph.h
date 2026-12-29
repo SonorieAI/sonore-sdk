@@ -339,12 +339,32 @@ public:
       PluginDescription description;
     };
     std::vector<Missing> missing;
-    /** Plugins that are here and would not take the state saved for them. */
-    std::vector<NodeId> refused;
-    /** Connections to a bus the plugin of today has not got. */
-    int disconnected = 0;
+    /** A plugin that is here and would not take the state saved for it: an
+     *  older version than the session was saved with, as a rule. It is in its
+     *  place as it was loaded, and the next saveState() writes what it has
+     *  then. This is the last of what was saved for it, so keep `state`, or
+     *  ask before the session is saved over. Where the plugin will have it,
+     *  node(id)->loadState() puts it back.
+     *
+     *  An LV2 plugin is given the part of its state that is no port in
+     *  prepare() only, and is not listed for refusing that. */
+    struct Refused {
+      NodeId id = kInvalid;
+      PluginDescription description; ///< As saved, its version included.
+      std::vector<uint8_t> state;
+    };
+    std::vector<Refused> refused;
+    /** A connection left out, and out of the next saveState() too: the plugin
+     *  of today has not got the bus. As it was given to connect(). */
+    struct Connection {
+      NodeId from = kInvalid;
+      uint32_t fromBus = 0;
+      NodeId to = kInvalid;
+      uint32_t toBus = 0;
+    };
+    std::vector<Connection> disconnected;
     /** All of it came back. */
-    bool whole() const { return missing.empty() && refused.empty() && disconnected == 0; }
+    bool whole() const { return missing.empty() && refused.empty() && disconnected.empty(); }
   };
 
   /** [main-thread] The whole graph into `out`, which is cleared first: which
@@ -407,7 +427,8 @@ public:
    *
    *  False, with the graph as it was and nothing loaded, for bytes that are not
    *  a graph. A plugin that is not here, or will not have its state, is no
-   *  reason to refuse the rest: `restored` says which. */
+   *  reason to refuse the rest: `restored` says which, and has the state that
+   *  was refused. The graph keeps that no longer. */
   bool loadState(const uint8_t* data, size_t size, const Loader& load, Restored* restored = nullptr) {
     if (restored) *restored = Restored();
     // Read whole and wired up with nothing in it, before a plugin is loaded.
@@ -425,22 +446,23 @@ public:
       if (offline_) n.plugin->setOffline(true);
       if (automationRoom_ > 0) n.plugin->setAutomationRoom(automationRoom_);
       if (n.lost->hasState && !n.plugin->loadState(n.lost->state.data(), n.lost->state.size()))
-        report.refused.push_back((NodeId) i);
+        report.refused.push_back({(NodeId) i, std::move(n.lost->description), std::move(n.lost->state)});
       n.lost.reset();
     }
     // The buses besides the main ones, once there is a plugin to have them.
-    const auto open = [&](std::vector<Edge>& edges, Node* to) {
+    const auto open = [&](std::vector<Edge>& edges, NodeId id) {
+      const Node* to = id == kOutput ? nullptr : &fresh.nodes_[(size_t) id];
       for (size_t e = edges.size(); e-- > 0;) {
         Node* from = fresh.valid(edges[e].from) ? &fresh.nodes_[(size_t) edges[e].from] : nullptr;
         if ((edges[e].fromBus == 0 || !from || from->plugin->setBusActive(false, edges[e].fromBus, true)) &&
             (edges[e].toBus == 0 || !to->plugin || to->plugin->setBusActive(true, edges[e].toBus, true)))
           continue;
+        report.disconnected.push_back({edges[e].from, edges[e].fromBus, id, edges[e].toBus});
         edges.erase(edges.begin() + (ptrdiff_t) e);
-        ++report.disconnected;
       }
     };
-    for (Node& n : fresh.nodes_) open(n.sources, &n);
-    open(fresh.outputSources_, nullptr);
+    for (size_t i = 0; i < fresh.nodes_.size(); ++i) open(fresh.nodes_[i].sources, (NodeId) i);
+    open(fresh.outputSources_, kOutput);
 
     nodes_.swap(fresh.nodes_);
     outputSources_.swap(fresh.outputSources_);

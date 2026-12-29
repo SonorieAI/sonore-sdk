@@ -471,16 +471,23 @@ int main() {
     static_cast<KeptNode*>(s.node(end))->latency = 2000;
     s.saveState(again);
     check(other.loadState(again.data(), again.size(), load, &restored) && restored.refused.size() == 1 &&
-              restored.refused[0] == end && restored.missing.empty() && other.node(end),
+              restored.refused[0].id == end && restored.missing.empty() && other.node(end),
           "one that refuses its state is said to, and is there");
+    // The graph's next save has the plugin as it is now, so this is the last
+    // of what it had been set to.
+    const std::vector<uint8_t> kept2000 = {2000 & 255, 2000 >> 8};
+    check(restored.refused[0].state == kept2000 && restored.refused[0].description.id == "c",
+          "...with the state itself, for the application to keep");
 
     // One with fewer buses than it had.
     const PluginGraph::Loader narrow = [&](const PluginDescription& d) {
       return d.id == "b" ? std::unique_ptr<HostedPlugin>(new DelayNode(0)) : load(d);
     };
-    check(other.loadState(saved.data(), saved.size(), narrow, &restored) && restored.disconnected == 1 &&
+    check(other.loadState(saved.data(), saved.size(), narrow, &restored) && restored.disconnected.size() == 1 &&
+              restored.disconnected[0].from == first && restored.disconnected[0].fromBus == 1 &&
+              restored.disconnected[0].to == middle && restored.disconnected[0].toBus == 1 &&
               other.prepare(48000.0, 64, 2) && impulse(other, 64, 2).size() == 1,
-          "a connection to a bus that is no more is left out");
+          "a connection to a bus that is no more is left out, and it is said which");
 
     // Which plugin a session means.
     std::vector<PluginDescription> scan(3);

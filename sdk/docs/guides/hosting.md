@@ -173,7 +173,12 @@ sidechain that is not fed for a block hears silence.
   ```
 
   `restored.missing` names the plugins that are not installed. They stay in the session,
-  settings and connections, when it is saved again;
+  settings and connections, when it is saved again. `restored.refused` has the plugins
+  that are installed and would not take their settings, as an older version than the
+  session's may not. Those settings are **not** in the session when it is saved again:
+  each entry holds them, in `state`, so keep them beside it, or ask the user before
+  saving over the file. The same goes for `restored.disconnected`, the connections to a
+  bus the installed version has not got;
 - `automate()` moves a parameter on a given sample of the next block, later by as much as
   the audio reaching that plugin is. Ask for room with `setAutomationRoom()` before
   `prepare()`, as many moves as you send one plugin before a block. Blocks may be
