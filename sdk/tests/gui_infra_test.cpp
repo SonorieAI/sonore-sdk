@@ -560,6 +560,48 @@ static void testPointerInput() {
               !p.downs[0].isPressureValid() && p.downs[0].eventComponent == &p,
           "existing input is unchanged: a mouse, no pressure");
   }
+  // The system takes the finger in the middle of an internal drag.
+  {
+    struct Lifted : Component {
+      int ups = 0;
+      void mouseDrag(const MouseEvent& e) override {
+        if (MouseRouter* r = routerFor(this))
+          if (!r->isDragging()) r->startDrag("LFO 1", this, e.rootPosition);
+      }
+      void mouseUp(const MouseEvent&) override { ++ups; }
+    } lifted;
+    struct Slot : Component {
+      int exits = 0, drops = 0;
+      bool isInterestedInDrag(const DragSource&) override { return true; }
+      void itemDragExit(const DragSource&) override { ++exits; }
+      void itemDropped(const DragSource&, Point) override { ++drops; }
+    } slot;
+    Component page;
+    page.setBounds({0, 0, 200, 100});
+    lifted.setBounds({0, 0, 100, 100});
+    slot.setBounds({100, 0, 100, 100});
+    page.addChild(&lifted);
+    page.addChild(&slot);
+    MouseRouter router(page);
+    MouseInputSources& sources = MouseInputSources::instance();
+    const auto finger = [&](PointerSample::Phase phase, float x) {
+      PointerSample s;
+      s.phase = phase;
+      s.input.type = MouseInputSourceType::Touch;
+      s.rootPosition = {x, 50};
+      sources.handle(router, s);
+    };
+    for (const bool taken : {true, false}) {
+      lifted.ups = slot.exits = slot.drops = 0;
+      finger(PointerSample::Phase::Down, 20);
+      finger(PointerSample::Phase::Move, 40);
+      finger(PointerSample::Phase::Move, 150);
+      const bool over = router.dragTarget() == &slot;
+      finger(taken ? PointerSample::Phase::Cancel : PointerSample::Phase::Up, 150);
+      check(over && slot.drops == (taken ? 0 : 1) && slot.exits == 1 && lifted.ups == 1 && !router.isDragging(),
+            taken ? "a finger the system takes in mid-drag drops nothing" : "...and one that is lifted does");
+    }
+  }
 #if defined(_WIN32)
   {
     // The MOUSE's source, kept by the window from the legacy messages it hands

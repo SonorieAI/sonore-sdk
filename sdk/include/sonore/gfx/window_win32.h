@@ -1403,6 +1403,7 @@ private:
           return 0;
         }
         detail::noteWin32Mouse(PointerSample::Phase::Cancel, {-1.0f, -1.0f});
+        router.cancelDrag(); // nobody let go of it, so it is not dropped
         router.mouseUp({-1.0f, -1.0f});
         return settled();
       default:

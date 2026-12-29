@@ -563,6 +563,16 @@ public:
     if (session->open) renderIfDirty();
   }
 
+  /** The pointer is somebody else's in the middle of a press: a release
+   *  outside everything, and a drag inside the window is not dropped. */
+  void handleMouseTaken() {
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    session->router.cancelDrag();
+    session->router.mouseUp({-1.0f, -1.0f});
+    if (session->open) renderIfDirty();
+  }
+
   void handleMouseMove(Point p, bool shift, bool ctrl, bool alt) {
     lastMouse_ = p;
     const std::shared_ptr<WindowSession> session = session_;
@@ -1390,7 +1400,7 @@ inline void sonoreModifiers(id event, bool* shift, bool* ctrl, bool* alt) {
 
 /** The pointer went to a drag out of the editor, which keeps the mouse-up. */
 inline void sonoreViewEndGesture(id self) {
-  if (NativeWindowCocoa* peer = peerOfView(self)) peer->handleMouseUp({-1.0f, -1.0f}, false, false, false);
+  if (NativeWindowCocoa* peer = peerOfView(self)) peer->handleMouseTaken();
 }
 
 inline void sonoreViewMouseDown(id self, SEL, id event) {

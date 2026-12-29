@@ -1357,6 +1357,59 @@ static void testHiddenWhileHeld() {
   window.close();
 }
 
+/** Begins an internal drag on the first move, and counts how it ends. */
+struct DragFrom : Component {
+  int ups = 0;
+  void mouseDrag(const MouseEvent& e) override {
+    if (MouseRouter* r = routerFor(this))
+      if (!r->isDragging()) r->startDrag("LFO 1", this, e.rootPosition);
+  }
+  void mouseUp(const MouseEvent&) override { ++ups; }
+};
+struct DragOnto : Component {
+  int enters = 0, exits = 0, drops = 0;
+  bool isInterestedInDrag(const DragSource&) override { return true; }
+  void itemDragEnter(const DragSource&) override { ++enters; }
+  void itemDragExit(const DragSource&) override { ++exits; }
+  void itemDropped(const DragSource&, Point) override { ++drops; }
+};
+
+static void testDragThatLosesTheMouse() {
+  std::printf("\n-- a drag the mouse is taken from --\n");
+  for (const bool letGo : {true, false}) {
+    Component page;
+    DragFrom from;
+    DragOnto onto;
+    page.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
+    from.setBounds({0.0f, 0.0f, 100.0f, 80.0f});
+    onto.setBounds({100.0f, 0.0f, 100.0f, 80.0f});
+    page.addChild(&from);
+    page.addChild(&onto);
+    NativeWindow window;
+    check(window.open(nullptr, page, 200, 80), "a window opens");
+    if (!window.isOpen()) return;
+    window.setScale(1.0f);
+    HWND hwnd = (HWND) window.handle();
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at(20, 20));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, at(40, 20));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, at(150, 20));
+    const bool over = window.router()->isDragging() && onto.enters == 1;
+    if (letGo) SendMessageW(hwnd, WM_LBUTTONUP, 0, at(150, 20));
+    else ReleaseCapture(); // as a host's message box would
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "%s (drops %d, exits %d, source ups %d)",
+                  letGo ? "let go over a target, it is dropped there"
+                        : "a message box in mid-drag cancels it: nothing is dropped",
+                  onto.drops, onto.exits, from.ups);
+    check(over && onto.drops == (letGo ? 1 : 0) && onto.exits == 1 && from.ups == 1 &&
+              !window.router()->isDragging(),
+          msg);
+    window.close();
+    page.removeChild(&from);
+    page.removeChild(&onto);
+  }
+}
+
 static void testClicksInARow() {
   std::printf("\n-- clicks in a row --\n");
   struct Counter : Component {
@@ -1398,6 +1451,7 @@ int main() {
   std::printf("── native window (Win32) ──\n");
   testClicksInARow();
   testHiddenWhileHeld();
+  testDragThatLosesTheMouse();
 
   Component page;
   Slider knob(Slider::Style::Rotary);

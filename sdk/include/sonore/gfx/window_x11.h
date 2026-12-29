@@ -1784,7 +1784,8 @@ private:
     dragOut_ = std::move(source);
     dragOutFinished_ = std::move(finished);
     // From here the pointer is the drag's, and the component would wait for
-    // the button to come up.
+    // the button to come up. One inside the window is over, and not dropped.
+    session->router.cancelDrag();
     session->router.mouseUp({-1.0f, -1.0f}, false, false, false);
     return true;
   }

@@ -704,6 +704,21 @@ struct DropProgram {
   }
 };
 
+/** A drag inside the window that becomes one out of it. */
+struct ClipOutOfTheList : DragClip {
+  void mouseDrag(const MouseEvent& e) override {
+    MouseRouter* r = routerFor(this);
+    if (r && !r->isDragging() && !began) r->startDrag("clip", this, e.rootPosition);
+    else DragClip::mouseDrag(e);
+  }
+};
+struct ListRow : Component {
+  int exits = 0, drops = 0;
+  bool isInterestedInDrag(const DragSource&) override { return true; }
+  void itemDragExit(const DragSource&) override { ++exits; }
+  void itemDropped(const DragSource&, Point) override { ++drops; }
+};
+
 /**
  * The pointer is the server's own once the drag has it: it is warped, and the
  * server says so to whoever holds it. The press, the first move and the release
@@ -862,6 +877,27 @@ static void testDragOut(::Display* poster) {
     check(!clip.began && clip.calls == 0, "nor of a file that is not there");
     release();
     clip.files = {one, two};
+  }
+  {
+    // Its row in the list was under the pointer when it left.
+    ClipOutOfTheList listed;
+    listed.files = {one};
+    ListRow row;
+    listed.setBounds({10.0f, 10.0f, 60.0f, 60.0f});
+    row.setBounds({0.0f, 0.0f, 100.0f, 100.0f});
+    page.addChild(&row);
+    page.addChild(&listed);
+    postButton(poster, id, ButtonPress, Button1, 30, 30, 0, CurrentTime);
+    postMotion(poster, id, 40, 40, Button1Mask, CurrentTime);
+    postMotion(poster, id, 85, 40, Button1Mask, CurrentTime);
+    pump();
+    postMotion(poster, id, 90, 40, Button1Mask, CurrentTime);
+    pump();
+    check(listed.began && row.exits == 1 && row.drops == 0 && listed.ups == 1,
+          "a drag inside the window that goes out of it is not dropped where it was");
+    release();
+    page.removeChild(&listed);
+    page.removeChild(&row);
   }
   {
     // A program that asks for a drag's contents when there is no drag.

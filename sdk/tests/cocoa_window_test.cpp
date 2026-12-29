@@ -607,6 +607,43 @@ static void testDragOut() {
     check(source.calls == 1 && source.taken == (round != 1), "then whether it was taken, once");
     msg<void>(g_items, sel("release"));
   }
+  {
+    // One that was a drag inside the window first, over a row of its list.
+    struct Listed : ClipSource {
+      void mouseDrag(const MouseEvent& e) override {
+        MouseRouter* r = routerFor(this);
+        if (r && !r->isDragging() && !began) r->startDrag("clip", this, e.rootPosition);
+        else ClipSource::mouseDrag(e);
+      }
+    } listed;
+    struct Row : Component {
+      int exits = 0, drops = 0;
+      bool isInterestedInDrag(const DragSource&) override { return true; }
+      void itemDragExit(const DragSource&) override { ++exits; }
+      void itemDropped(const DragSource&, Point) override { ++drops; }
+    } row;
+    Component tree;
+    listed.words = "clip";
+    tree.addChild(&listed);
+    tree.addChild(&row);
+    NativeWindowCocoa peer;
+    peer.open(host.view, tree, 300, 200);
+    listed.setBounds({0, 0, 100, 200});
+    row.setBounds({100, 0, 200, 200});
+    id view = (id) peer.handle();
+    g_items = g_dragSource = nullptr;
+    msg<void>(view, sel("mouseDown:"), host.mouse(1, 50.0, 50.0, 0));
+    msg<void>(view, sel("mouseDragged:"), host.mouse(6, 150.0, 60.0, 0));
+    msg<void>(view, sel("mouseDragged:"), host.mouse(6, 160.0, 60.0, 0));
+    check(g_dragSource && row.exits == 1 && row.drops == 0 && listed.ups == 1,
+          "a drag inside the window that goes out of it is not dropped where it was");
+    if (g_dragSource)
+      msg<void>(g_dragSource, sel("draggingSession:endedAtPoint:operation:"), (id) nullptr, Point2{900.0, 500.0}, 0ul);
+    if (g_items) msg<void>(g_items, sel("release"));
+    peer.close();
+    tree.removeChild(&listed);
+    tree.removeChild(&row);
+  }
   int calls = 0;
   const auto counted = [&](bool) { ++calls; };
   check(!performExternalDragDropOfFiles({one}, counted) && !performExternalDragDropOfText("x", counted) && calls == 0,
