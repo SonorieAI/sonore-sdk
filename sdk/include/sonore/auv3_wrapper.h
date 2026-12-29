@@ -894,12 +894,11 @@ inline TransportInfo readTransport(const Unit* unit) {
   return info;
 }
 
-/** `info` moved on by `frames`, for a piece that starts later in the block. */
+/** `info` moved on by `frames`, for a piece that starts later in the block: the
+ *  position, and the bar it is in by then. */
 inline void advanceTransport(TransportInfo& info, uint32_t frames, double sampleRate) {
   if (!info.isPlaying || frames == 0 || sampleRate <= 0.0) return;
-  const double seconds = (double) frames / sampleRate;
-  if (info.hasSeconds) info.positionSeconds += seconds;
-  if (info.hasBeats && info.hasTempo) info.positionBeats += seconds * info.tempo / 60.0;
+  transportdetail::advance(info, (double) frames / sampleRate);
 }
 
 /** How far into this block an event is. Before it, for a ramp that is under
@@ -923,11 +922,30 @@ inline bool isParameterEvent(const EventHeader* e) {
   return e->eventType == kEventParameter || e->eventType == kEventParameterRamp;
 }
 
+/** Is a parameter on its way somewhere at `start`, or set off within the
+ *  `granularity` frames after it? `e` is the first event not yet applied: a
+ *  ramp comes once, and the blocks after it bring nothing. */
+inline bool rampAhead(const Unit* unit, const EventHeader* e, const AudioTimeStamp* ts,
+                      uint32_t frames, uint32_t start, uint32_t granularity) {
+  for (const Unit::Ramp& ramp : unit->ramps)
+    if (ramp.on) return true;
+  for (; e && eventOffset(e, ts, frames) < start + granularity; e = e->next)
+    if (e->eventType == kEventParameterRamp &&
+        reinterpret_cast<const ParameterEvent*>(e)->rampDurationSampleFrames > 0)
+      return true;
+  return false;
+}
+
 /** Where the piece starting at `start` ends: the next parameter change at
- *  least `granularity` frames in, as clapwrap::pieceEnd cuts a CLAP block. */
-inline uint32_t pieceEnd(const EventHeader* e, const AudioTimeStamp* ts, uint32_t frames,
-                         uint32_t start, uint32_t granularity) {
+ *  least `granularity` frames in, as clapwrap::pieceEnd cuts a CLAP block. A
+ *  ramp moves its parameter at every frame, so under one that is
+ *  `granularity` frames in: followRamps() takes a whole piece to where the
+ *  ramp is at its end, and an uncut block was one step of a fade. */
+inline uint32_t pieceEnd(const Unit* unit, const EventHeader* e, const AudioTimeStamp* ts,
+                         uint32_t frames, uint32_t start, uint32_t granularity) {
   if (granularity == 0) return frames;
+  if (rampAhead(unit, e, ts, frames, start, granularity))
+    return (frames - start) / 2 >= granularity ? start + granularity : frames;
   for (; e; e = e->next) {
     if (!isParameterEvent(e)) continue;
     const uint32_t t = eventOffset(e, ts, frames);
@@ -1258,7 +1276,7 @@ inline int32_t renderMain(Unit* unit, const AudioTimeStamp* timestamp, uint32_t 
       kDesc.automationGranularity > 0 ? (uint32_t) kDesc.automationGranularity : 0u;
   const EventHeader* e = events;
   for (uint32_t start = 0; start < frames;) {
-    const uint32_t end = pieceEnd(e, timestamp, frames, start, granularity);
+    const uint32_t end = pieceEnd(unit, e, timestamp, frames, start, granularity);
     const bool last = end >= frames;
     while (e) {
       const uint32_t t = eventOffset(e, timestamp, frames);
@@ -1634,6 +1652,9 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
     clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
     unit->reportedLatency = unit->shared.reportedLatency = clapwrap::dspLatency(unit->shared.dsp);
     unit->reportedTail = clapwrap::dspTail(unit->shared.dsp);
+    // Where the host has it now: the shared one follows only as a block is
+    // rendered, and one that a document set began with a fade.
+    unit->shared.bypass.engaged = unit->bypassed.load(std::memory_order_relaxed);
     unit->shared.bypass.prepare(
         rate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), channels,
         clapwrap::HasLatency<SonoreDsp>::value
@@ -1685,6 +1706,7 @@ inline void auReset(id self, SEL) {
   forgetBlock(unit);
   // Not ready when the DSP threw, and render says so until it is prepared again.
   unit->prepared = clapwrap::resetDsp(&unit->shared) && clapwrap::makeReady(&unit->shared, [unit] {
+    unit->shared.bypass.engaged = unit->bypassed.load(std::memory_order_relaxed); // as auAllocate() does
     unit->shared.bypass.prepare(
         unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
         clapwrap::HasLatency<SonoreDsp>::value

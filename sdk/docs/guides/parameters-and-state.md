@@ -101,15 +101,15 @@ make the step inaudible. A plugin whose controls must land on their frame, such
 as a filter sweep or a gate drawn against the grid, sets the descriptor's
 `automationGranularity` to a number of frames, 16 to 64:
 
-- where a host's automation moves a parameter inside a block, the CLAP and
-  VST3 wrappers split the block there and run `process()` once per piece;
+- where a host's automation moves a parameter inside a block, the CLAP, VST3
+  and AUv3 wrappers split the block there and run `process()` once per piece;
 - each piece runs with the values set in its first N frames, so a change lands
   up to N frames early and never late, at any buffer size;
 - splits are at least N frames apart, so automation written every sample costs
   at most one call per N frames.
 
 The DSP needs nothing for it: it is handed shorter blocks, which a host may do
-at any time anyway. AU, LV2 and AAX deliver parameters per block and ignore
+at any time anyway. AUv2, LV2 and AAX deliver parameters per block and ignore
 the setting. The example synth sets 16.
 
 ## State beyond the parameters

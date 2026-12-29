@@ -2,7 +2,8 @@
 // An AUv3 as its host drives it, where auv3_selftest.cpp has no plugin for it:
 // a second output asked for first, a key that is mono or missing, a ramp over
 // several blocks, a reset while another thread renders, the formats it cannot
-// play, a bounce, and the bypass a document was saved with. macOS only.
+// play, a bounce, the bypass a document was saved with, and a block split
+// under a ramp and at a bar line. macOS only.
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 
@@ -25,6 +26,8 @@ struct SonoreDsp {
   float reading = 0.0f;
   float readout(int) const { return reading; }
   bool throws = false;
+  sonore::TransportInfo song; // as of the last piece of a block
+  void setTransport(const sonore::TransportInfo& info) { song = info; }
   void prepare(const sonore::ProcessSpec& spec) {
     if (throws) throw std::bad_alloc();
     ++prepares;
@@ -69,7 +72,7 @@ static sonore::PluginDescriptor describe() {
   d.producesMidi = true; // an effect that takes the context is given notes if it makes them
   return d;
 }
-static const sonore::PluginDescriptor kDesc = describe();
+static sonore::PluginDescriptor kDesc = describe(); // one check asks for split blocks, the others for whole ones
 
 #include <sonore/clap_wrapper.h>
 #include <sonore/auv3_wrapper.h>
@@ -102,6 +105,32 @@ int32_t pull(void* block, AudioUnitRenderActionFlags*, const AudioTimeStamp*, ui
     for (uint32_t i = 0; i < frames; ++i)
       ((float*) in->mBuffers[c].mData)[i] = bus == 0 ? 0.25f : 0.5f + 0.25f * (float) c;
   return 0;
+}
+
+/** The song, playing in 4/4 at 120: every block starts at `beat`, in the first bar. */
+struct Song {
+  double beat = 0.0;
+};
+using ContextInvoke = BOOL (*)(void* block, double* tempo, double* numerator, long* denominator, double* beat,
+                               long* toNextBeat, double* downbeat);
+BOOL context(void* block, double* tempo, double* numerator, long* denominator, double* beat, long* toNextBeat,
+             double* downbeat) {
+  const Song* song = sonore::detail::blockCapture<Song*, ContextInvoke>(block);
+  if (tempo) *tempo = 120.0;
+  if (numerator) *numerator = 4.0;
+  if (denominator) *denominator = 4;
+  if (beat) *beat = song->beat;
+  if (toNextBeat) *toNextBeat = 0;
+  if (downbeat) *downbeat = 0.0;
+  return YES;
+}
+using MovingInvoke = BOOL (*)(void* block, unsigned long* flags, double* sample, double* start, double* end);
+BOOL moving(void*, unsigned long* flags, double* sample, double* start, double* end) {
+  if (flags) *flags = 2; // AUHostTransportStateMoving
+  if (sample) *sample = 0.0;
+  if (start) *start = 0.0;
+  if (end) *end = 0.0;
+  return YES;
 }
 
 struct Out {
@@ -332,6 +361,50 @@ int main() {
   auv3::send<void>(host.unit, "setFullStateForDocument:", document);
   check(bypassed(), "a document does");
   auv3::release(document);
+  if (gain) auv3::send<void>(gain, "setValue:", 2.0f);
+  check(host.allocate() && host.render(main, 0.0) == noErr && main.all(0.25f),
+        "...from the first frame, and not with a fade of the effect");
+  auv3::send<void>(host.unit, "setShouldBypassEffect:", (BOOL) NO);
+  auv3::send<void>(host.unit, "reset");
+  check(host.render(main, 0.0) == noErr && main.all(0.5f), "and one switched off before a reset is off after it");
+  auv3::send<void>(host.unit, "deallocateRenderResources");
+
+  // ── Blocks split where a parameter moves ──
+  Song song;
+  song.beat = 4.0 - 23.5 * 2.0 / 48000.0; // the bar line is 24 frames in, at two beats a second
+  sonore::detail::BlockLiteral<Song*, ContextInvoke> contextBlock{};
+  sonore::detail::BlockLiteral<Song*, MovingInvoke> movingBlock{};
+  sonore::detail::makeGlobalBlock(contextBlock, &context, &song);
+  sonore::detail::makeGlobalBlock(movingBlock, &moving, &song);
+  auv3::send<void>(host.unit, "setMusicalContextBlock:", (void*) &contextBlock);
+  auv3::send<void>(host.unit, "setTransportStateBlock:", (void*) &movingBlock);
+  kDesc.automationGranularity = 16;
+  schedule = host.allocate() ? auv3::send<void*>(host.unit, "scheduleParameterBlock") : nullptr;
+  if (!schedule) return 1;
+  at = 0.0;
+  ramp(0.0f, 0);
+  int blocks = host.dsp().blocks;
+  host.render(main, at);
+  at += kFrames;
+  check(main.all(0.0f) && host.dsp().blocks == blocks + 1, "a block no parameter moves in is whole");
+  ramp(4.0f, 2 * kFrames);
+  bool stepped = true;
+  blocks = host.dsp().blocks;
+  for (uint32_t b = 0; b < 2; ++b, at += kFrames) {
+    host.render(main, at);
+    for (uint32_t i = 0; i < kFrames; ++i)
+      stepped = stepped && std::fabs(main.left[i] - 0.125f * (float) ((b * kFrames + i) / 16 + 1)) < 1e-5f;
+  }
+  check(stepped && host.dsp().blocks == blocks + 8, "under a ramp it is split every 16 frames, in the next block too");
+  check(host.dsp().song.barNumber == 1 && host.dsp().song.barStartBeats == 4.0 &&
+            host.dsp().song.positionBeats > 4.0,
+        "and a piece after a bar line is told the new bar");
+  blocks = host.dsp().blocks;
+  host.render(main, at);
+  at += kFrames;
+  check(main.all(1.0f) && host.dsp().blocks == blocks + 1, "and once it is there, whole again");
+
+  kDesc.automationGranularity = 0;
 
   auv3::release(host.unit);
   auv3::send<void>(pool, "drain");
