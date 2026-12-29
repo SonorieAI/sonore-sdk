@@ -2424,9 +2424,9 @@ inline void resetDspOf(T& dsp, Instance* inst) {
 /** False when the DSP threw: it is then silent until it is prepared again. */
 inline bool resetDsp(Instance* inst) {
   // One that prepare() threw in has nothing to start over: a reset() of its
-  // own would only make it look ready.
-  if constexpr (HasReset<SonoreDsp>::value)
-    if (inst->dspFailed) return false;
+  // own would only make it look ready, and a prepare() from here leaves out the
+  // buffers an activation makes beside it.
+  if (inst->dspFailed) return false;
   return makeReady(inst, [inst] { resetDspOf(inst->dsp, inst); });
 }
 
@@ -2987,8 +2987,9 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
  * not have yet: VST3 and AUv3. `bypassed`, when loadStateBody is given one,
  * gets a session's bypass in place of the instance: AUv3, whose host has it.
  *
- * Either is false when the DSP's saveState() or loadState() threw, as for a
- * stream that would not take the bytes and a blob that is damaged.
+ * Either is false when the DSP's saveState() or loadState() threw, or there was
+ * no memory for what it keeps, as for a stream that would not take the bytes
+ * and a blob that is damaged.
  */
 template <typename Put>
 inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session,
@@ -3037,9 +3038,10 @@ inline uint64_t presetSoundHash(const Instance* inst);
 inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag);
 inline uint64_t wholeSoundHashOf(const std::vector<float>& values, const StateBag& bag);
 
+/** loadStateBody(), which catches what this throws while it reads. */
 template <typename Get>
-inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
-                          const std::function<void(StateBag&)>& onBag = nullptr, bool* bypassed = nullptr) {
+inline bool readStateBody(Instance* inst, Get&& get, StateScope scope,
+                          const std::function<void(StateBag&)>& onBag, bool* bypassed) {
   // A stream is allowed to return short reads, and treating one as EOF is how
   // half a session silently disappears.
   auto readExactly = [&](void* dst, size_t size) {
@@ -3283,13 +3285,21 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     // changed nothing. So the session is asked by its own bytes: where they
     // match its hash, the sound was the preset's, and the baseline is this
     // instance's hash of it. Where they do not, it was modified and stays so.
-    if (unmodified) selection.baseline = presetSoundHash(inst);
+    // The session is loaded by now, whatever this throws.
+    if (unmodified)
+      selection.baseline = unlessThrown(selection.baseline, [inst] { return presetSoundHash(inst); });
     inst->presets.restoreSelection(selection);
   }
   // The page holds its own copy of the values and would keep showing the old
   // ones otherwise.
   inst->uiEchoValid = false;
   return true;
+}
+
+template <typename Get>
+inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
+                          const std::function<void(StateBag&)>& onBag = nullptr, bool* bypassed = nullptr) {
+  return unlessThrown(false, [&] { return readStateBody(inst, get, scope, onBag, bypassed); });
 }
 
 inline bool stateSaveFor(const clap_plugin_t* plugin, const clap_ostream_t* stream, StateScope scope) {

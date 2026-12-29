@@ -1232,9 +1232,12 @@ inline Steinberg_tresult applyStateBytes(Plugin* self, const std::vector<uint8_t
 
 inline Steinberg_tresult readState(Plugin* self, Steinberg_IBStream* stream) {
   if (!stream) return Steinberg_kInvalidArgument;
-  std::vector<uint8_t> bytes;
-  readWholeStream(stream, bytes);
-  return applyStateBytes(self, bytes, presetFileOf(stream));
+  // Held whole and copied, before loadStateBody() is there to catch anything.
+  return clapwrap::unlessThrown((Steinberg_tresult) Steinberg_kResultFalse, [&] {
+    std::vector<uint8_t> bytes;
+    readWholeStream(stream, bytes);
+    return applyStateBytes(self, bytes, presetFileOf(stream));
+  });
 }
 
 // ── IComponent ───────────────────────────────────────────────────────────────

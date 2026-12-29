@@ -184,6 +184,10 @@ static void testClap() {
         "one whose loadState() throws says the session was not loaded, and keeps its settings");
   session.at = 0;
   check(state->load(p, &in) && gain == 0.25f, "...and loads the next");
+  gain = 0.5f;
+  const auto noMemory = [](void*, size_t) -> size_t { throw std::bad_alloc(); };
+  check(!sonore::clapwrap::loadStateBody(sonore::clapwrap::self(p), noMemory) && gain == 0.5f,
+        "a session there is no memory to read is not loaded either");
   p->destroy(p);
 }
 
@@ -307,13 +311,14 @@ static void testLv2() {
     return;
   }
   Audio audio;
-  float gain = 0.75f, freeWheel = 0.0f;
+  float gain = 0.75f, freeWheel = 0.0f, enabled = 1.0f;
   for (int c = 0; c < 2; ++c) {
     d->connect_port(h, (uint32_t) (lv2::portAudioInL() + c), audio.channels[c]);
     d->connect_port(h, (uint32_t) (lv2::portAudioOutL() + c), audio.channels[c]);
   }
   d->connect_port(h, 0, &gain);
   d->connect_port(h, (uint32_t) lv2::portFreeWheel(), &freeWheel);
+  d->connect_port(h, (uint32_t) lv2::portEnabled(), &enabled);
   const auto play = [&] {
     audio.fill(0.5f);
     d->run(h, kFrames);
@@ -324,12 +329,20 @@ static void testLv2() {
   g_blocks = 0;
   play();
   check(g_blocks == 0 && audio.all(0.0f), "one whose prepare() throws is silent");
-  activate();
-  play();
-  check(audio.all(0.75f), "...until it is activated again");
   freeWheel = 1.0f; // which prepares it for a bounce
+  play();
+  check(audio.all(0.75f), "...until a bounce prepares it");
+  enabled = 0.0f;
+  for (int i = 0; i < 20; ++i) play(); // past the 20 ms it fades over
+  check(audio.all(0.5f), "...with a dry path to be bypassed to");
+  enabled = 1.0f;
+  throwing(At::Prepared, activate);
+  activate();
+  for (int i = 0; i < 20; ++i) play();
+  check(audio.all(0.75f), "...or until it is activated again");
+  freeWheel = 0.0f;
   throwing(At::Prepared, play);
-  check(audio.all(0.0f), "...and so is one that throws as a bounce begins");
+  check(audio.all(0.0f), "...and so is one that throws as a bounce ends");
   activate();
   d->deactivate(h);
 
