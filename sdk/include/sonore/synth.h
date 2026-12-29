@@ -688,7 +688,7 @@ private:
  *
  * A period of a high note is a few dozen samples of noise, whose mean is far
  * from zero: it went round as an offset, on some plucks louder than the note,
- * and they came out as a thump. noteOn() takes it out of the burst. What
+ * and they came out as a thump. pluck() takes it out of the burst. What
  * little is left the raise would hold up as well, since the damping filter
  * passes DC whole, for minutes after a held high note had died. So a shelf far
  * below the note takes off DC what the damping takes off the fundamental, and
@@ -698,8 +698,22 @@ private:
  * MaxDelay is the longest period, so it sets the lowest note: the default
  * 16384 holds 20 Hz at every rate up to 327 kHz. It was 4096, which is 47 Hz
  * at 192 kHz -- every bass note below that sounded AT 47 Hz. A note below
- * what the line can hold is now clamped to it in noteOn, where it is visible,
+ * what the line can hold is now clamped to it in pluck(), where it is visible,
  * rather than in the delay, where it was not.
+ *
+ * It is plucked at a frequency, and so is no VoiceManager voice by itself, whose
+ * noteOn() takes a key number: as one it would play middle C, key 60, at 60 Hz.
+ * A voice holds a string:
+ *
+ *     struct PluckVoice {
+ *       sonore::KarplusStrong<> string;
+ *       void noteOn(int note, float velocity) {
+ *         string.pluck(440.0f * std::pow(2.0f, (float) (note - 69) / 12.0f), velocity);
+ *       }
+ *       void noteOff() { string.noteOff(); }
+ *       bool isActive() const { return string.isActive(); }
+ *       float render() { return string.render(); }
+ *     };
  */
 template <int MaxDelay = 16384>
 class KarplusStrong {
@@ -733,7 +747,7 @@ public:
    *  `velocity` as the linear level of the burst (0..1 is the usual range).
    *  Empties the string first, then writes one period of noise, centred on
    *  zero, into it: that much work in this call, and no allocation. */
-  void noteOn(float hz, float velocity) {
+  void pluck(float hz, float velocity) {
     hz_ = clampf(hz, lowestHz(), sr_ * 0.45f);
     retune();
     // A period of noise, scaled by velocity, is the pluck.
@@ -790,8 +804,8 @@ public:
   /** Whether a slow follower on the output is still above 1e-4 (-80 dB):
    *  false once the string has rung out, or after reset(). */
   bool isActive() const { return env_ > 1e-4f; }
-  /** Silence at once, and the noise generator restarted, so the next noteOn
-   *  of a note plucks exactly as the first did. */
+  /** Silence at once, and the noise generator restarted, so the next pluck of a
+   *  note sounds exactly as the first did. */
   void reset() {
     line_.reset();
     damp_.reset();

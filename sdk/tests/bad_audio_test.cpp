@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
   sample<Lfo>("Lfo, sample and hold", [](auto& d) { RATE; d.setRate(12); d.setShape(Lfo::Shape::SampleHold); }, [](auto& d, float) { return d.next(); });
   sample<Lfo>("Lfo, smooth random", [](auto& d) { RATE; d.setRate(12); d.setShape(Lfo::Shape::SmoothRandom); }, [](auto& d, float) { return d.next(); });
   sample<VelvetNoise>("VelvetNoise", [](auto& d) { RATE; }, [](auto& d, float) { return d.next(); });
-  sample<KarplusStrong<>>("KarplusStrong", [](auto& d) { RATE; }, [](auto& d, float) { if (!d.isActive()) d.noteOn(110, 1); return d.render(); });
+  sample<KarplusStrong<>>("KarplusStrong", [](auto& d) { RATE; }, [](auto& d, float) { if (!d.isActive()) d.pluck(110, 1); return d.render(); });
   sample<TapeSaturator>("TapeSaturator, worn", [](auto& d) { RATE; TapeSaturator::Parameters p; p.wow = p.flutter = 1; d.setParameters(p); }, MONO);
 
   // Three that a level could not catch.

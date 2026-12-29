@@ -107,9 +107,12 @@ public:
    * every bucket takes the same samples in the same order, with the same
    * arithmetic. A stereo frame's two channels are taken together, in one
    * pass over the bucket.
+   *
+   * Frames before channels, as WaveformPeaks::build() and every other call here
+   * that takes interleaved audio; build() above has them the other way round.
    */
-  void buildInterleaved(const float* interleaved, uint32_t numChannels, uint64_t numFrames,
-                        uint32_t buckets) {
+  void buildFromInterleaved(const float* interleaved, uint64_t numFrames, uint32_t numChannels,
+                            uint32_t buckets) {
     channels_ = 0;
     buckets_ = 0;
     data_.clear();

@@ -52,13 +52,13 @@ public:
   /** The linear gain from input channel `input` into output channel
    *  `output`, both 0-based; 1 is unity. An index at or past kMaxChannels is
    *  ignored. Gains outside the current size are kept but not used. */
-  void setGain(size_t output, size_t input, float gain) {
+  void setRoute(size_t input, size_t output, float gain) {
     if (output < kMaxChannels && input < kMaxChannels) gain_[output][input] = gain;
   }
 
   /** The linear gain set from `input` into `output`; 0 for an index at or
    *  past kMaxChannels. */
-  float getGain(size_t output, size_t input) const {
+  float routeGain(size_t input, size_t output) const {
     if (output >= kMaxChannels || input >= kMaxChannels) return 0.0f;
     return gain_[output][input];
   }

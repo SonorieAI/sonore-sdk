@@ -168,8 +168,8 @@ public:
     if (!thumbnails_.loadThumb(next->thumbnail, key)) {
       // Straight from the decoded samples, interleaved as they came: pulling
       // them apart into a vector per channel first was most of the cost.
-      next->thumbnail.buildInterleaved(next->data.samples.data(), next->data.numChannels,
-                                       next->data.numFrames(), 2048);
+      next->thumbnail.buildFromInterleaved(next->data.samples.data(), next->data.numFrames(),
+                                           next->data.numChannels, 2048);
       thumbnails_.storeThumb(next->thumbnail, key);
     }
 
