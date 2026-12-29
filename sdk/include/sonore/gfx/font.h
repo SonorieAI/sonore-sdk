@@ -919,6 +919,7 @@ private:
       int32_t xAdvance, xOffset, yOffset;
       uint32_t cluster; // the first character it was shaped from
       bool rtl;         // from a right-to-left run
+      bool joined;      // from a script whose letters join, as Arabic's do
     };
     std::vector<Glyph> glyphs;
   };
@@ -935,6 +936,81 @@ private:
       pen += (float) g.xAdvance * s;
     }
     if (end) *end = pen;
+  }
+
+  // ── An SVG's letter- and word-spacing ─────────────────────────────────────
+
+  friend class Drawable;
+  friend class DrawableText;
+
+  /** Pixels added after each character, and after each space besides. */
+  struct Spacing {
+    float letter = 0.0f, word = 0.0f;
+    /** After the cluster that begins with `cp`. A character nothing draws
+     *  gets none, and nor does a letter joined to the next, as Arabic's are:
+     *  the space would cut the word up. */
+    float after(uint32_t cp, bool joined) const {
+      return (joined || isInvisible(cp) ? 0.0f : letter) + (cp == ' ' || cp == 0xA0 ? word : 0.0f);
+    }
+  };
+
+  /** forEachGlyph with the spacing put in as CSS has it: between clusters, in
+   *  the order they are drawn, once the text is shaped -- so it still kerns,
+   *  joins and reads its own way round. The last cluster's is in `end`. */
+  template <typename Visit>
+  void forEachSpacedGlyph(const std::string& utf8, const Spacing& spacing, float x, Visit visit, float* end) const {
+    std::vector<uint32_t> text;
+    for (size_t i = 0; i < utf8.size();) text.push_back(nextCodepoint(utf8, i));
+    float added = 0.0f, pen = x;
+    if (!shapes(utf8, BidiDirection::Auto)) {
+      size_t i = 0;
+      walkUnshaped(
+          utf8, x,
+          [&](const Typeface* face, uint16_t glyph, float at, float s, float) {
+            if (face) visit(*face, glyph, at + added, s, 0.0f);
+            added += spacing.after(text[i++], false);
+          },
+          &pen);
+      *end = pen + added;
+      return;
+    }
+    const std::vector<uint8_t> continues = detail::shaping::clusterContinuations(text.data(), text.size());
+    const auto startOf = [&](const ShapedLine::Glyph& g) {
+      size_t c = g.cluster;
+      while (c > 0 && continues[c]) --c; // a mark from another face is a run of its own
+      return c;
+    };
+    const std::shared_ptr<const ShapedLine> line = shapedLine(utf8, BidiDirection::Auto);
+    for (size_t k = 0; k < line->glyphs.size(); ++k) {
+      const ShapedLine::Glyph& g = line->glyphs[k];
+      const float s = height_ / (float) g.face->unitsPerEm();
+      visit(*g.face, g.glyph, pen + (float) g.xOffset * s, s, -(float) g.yOffset * s);
+      pen += (float) g.xAdvance * s;
+      const size_t cluster = startOf(g);
+      if (k + 1 == line->glyphs.size() || startOf(line->glyphs[k + 1]) != cluster)
+        pen += spacing.after(text[cluster], g.joined);
+    }
+    *end = pen;
+  }
+
+  /** stringWidth and appendString, spaced. */
+  float spacedWidth(const std::string& utf8, const Spacing& spacing) const {
+    if (!isValid()) return 0.0f;
+    const std::lock_guard<std::mutex> hold(*cacheLock_);
+    float end = 0.0f;
+    forEachSpacedGlyph(utf8, spacing, 0.0f, [](const Typeface&, uint16_t, float, float, float) {}, &end);
+    return end;
+  }
+  void appendSpaced(Path& out, const std::string& utf8, const Spacing& spacing, float x, float baselineY) const {
+    if (!isValid()) return;
+    const std::lock_guard<std::mutex> hold(*cacheLock_);
+    float end = 0.0f;
+    forEachSpacedGlyph(
+        utf8, spacing, x,
+        [&](const Typeface& face, uint16_t glyph, float pen, float s, float dy) {
+          appendCachedGlyph(out, face, glyph, pen, baselineY + dy, s);
+        },
+        &end);
   }
 
   /**
@@ -1073,10 +1149,11 @@ private:
       const std::vector<int16_t>* location = face == face_.get() && location_ ? location_.get() : nullptr;
       // The caller's features, for the typeface they were chosen for.
       const auto* features = face == face_.get() && !features_.empty() ? &features_ : nullptr;
+      const bool joined = detail::shaping::joinsLikeArabic(detail::shaping::scriptTag(scripts[r.from]));
       for (const ShapedGlyph& g :
            shapeRun(*face, text.data() + r.from, r.to - r.from, (r.level & 1) != 0, location, features))
         line->glyphs.push_back({face, g.glyph, g.xAdvance, g.xOffset, g.yOffset, (uint32_t) (r.from + g.cluster),
-                                (r.level & 1) != 0});
+                                (r.level & 1) != 0, joined});
     }
     // A string a size animates through, or a caller formatting a readout
     // every frame, would grow this without end; and a long text -- a

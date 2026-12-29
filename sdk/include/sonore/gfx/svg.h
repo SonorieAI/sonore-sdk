@@ -42,6 +42,10 @@
 //     stroke and every paint above, opacity, transforms, letter- and
 //     word-spacing, xml:space; text inside a clipPath. Each run of text is
 //     also kept as a DrawableText, so what an SVG said can be read back.
+//     A run -- a span's characters, up to one with a position of its own --
+//     is shaped and put in reading order by itself, and the runs go left to
+//     right: a right-to-left sentence with a coloured word in it is not put
+//     in order across them.
 //
 // Not read, and named rather than left to be discovered: <textPath>, rotate=
 // and textLength on text, vertical text, <image>, patterns, markers, filters
@@ -223,11 +227,11 @@ public:
     if (!font_.isValid() || text_.empty()) return out;
     const float w = box_.getWidth(), h = box_.getHeight();
     if (!(w > 0.0f) || !(h > 0.0f)) return out;
-    const float width = font_.stringWidth(text_);
+    const float width = font_.spacedWidth(text_, spacing_);
     const float x = justify_ == Justify::Left ? 0.0f : (justify_ == Justify::Right ? w - width : (w - width) * 0.5f);
     const float baseline = (h - (font_.ascent() + font_.descent())) * 0.5f + font_.ascent();
     Path local;
-    font_.appendString(local, text_, x, baseline);
+    font_.appendSpaced(local, text_, spacing_, x, baseline);
     return local.transformed(box_.transformFrom(Rect(0.0f, 0.0f, w, h)));
   }
 
@@ -240,8 +244,10 @@ public:
   }
 
 private:
+  friend class Drawable;
   std::string text_;
   Font font_;
+  Font::Spacing spacing_; // an SVG's letter- and word-spacing, in the font's pixels
   Colour colour_{0, 0, 0, 255};
   Justify justify_ = Justify::Left;
   Parallelogram box_;
@@ -2735,11 +2741,10 @@ private:
     };
 
     /** A `<text>` or `<tspan>` the characters were collected from: the style
-     *  they are drawn in, and its own xml:space and visibility. */
+     *  they are drawn in, and its own xml:space. */
     struct TextSpan {
       Context ctx;
       bool preserve = false; // xml:space="preserve"
-      bool visible = true;
     };
     /** One character of a text element, with the span it came from, whether
      *  whitespace handling kept it, and any absolute (x, y) or relative
@@ -2817,10 +2822,10 @@ private:
       return out;
     }
 
-    void collectText(int node, const Context& ctx, bool preserve, bool visible, int depth, TextContent& out) {
+    void collectText(int node, const Context& ctx, bool preserve, int depth, TextContent& out) {
       if (depth > kMaxDepth) return;
       const int span = (int) out.spans.size();
-      out.spans.push_back({ctx, preserve, visible && ctx.style.visible});
+      out.spans.push_back({ctx, preserve});
       const size_t listAt = out.lists.size();
       out.lists.emplace_back();
       {
@@ -2853,7 +2858,7 @@ private:
           if (!local.display) continue;    // not drawn, and takes no room
           const std::string& space = attribute(child, "xml:space");
           collectText(child, inner, space == "preserve" ? true : (space == "default" ? false : preserve),
-                      out.spans[(size_t) span].visible, depth + 1, out);
+                      depth + 1, out);
         }
         // <textPath>, <tref> and anything else: not drawn (see the header).
       }
@@ -2861,21 +2866,28 @@ private:
     }
 
     /** The font a span draws in, matched once per parse for each family,
-     *  weight, slope and size. */
-    const std::pair<FontMatch, Font>& fontFor(const Style& s) {
+     *  weight, slope and size. `apart` for letters with space between them:
+     *  no ligature that is the design's choice rather than the script's. */
+    const std::pair<FontMatch, Font>& fontFor(const Style& s, bool apart = false) {
       const std::string key = s.fontFamily + '\x1f' + std::to_string(s.fontWeight) + (s.italic ? "i" : "n") +
-                              std::to_string(s.fontSize);
+                              (apart ? "a" : "t") + std::to_string(s.fontSize);
       auto it = fontCache_.find(key);
       if (it != fontCache_.end()) return it->second;
       const FontMatch m = fonts_.match(s.fontFamily, s.fontWeight, s.italic);
-      return fontCache_.emplace(key, std::make_pair(m, m.font(s.fontSize))).first->second;
+      Font font = m.font(s.fontSize);
+      if (apart) font = font.withFeature("liga", 0).withFeature("clig", 0);
+      return fontCache_.emplace(key, std::make_pair(m, font)).first->second;
+    }
+
+    static Font::Spacing spacingOf(const TextRun& r) {
+      return {r.ctx.style.letterSpacing, r.ctx.style.wordSpacing};
     }
 
     std::vector<TextRun> layoutText(int node, const Context& ctx) {
       std::vector<TextRun> runs;
       TextContent content;
       const std::string& space = attribute(node, "xml:space");
-      collectText(node, ctx, space == "preserve", true, 0, content);
+      collectText(node, ctx, space == "preserve", 0, content);
       std::vector<TextChar>& chars = content.chars;
       if (chars.empty()) return runs;
 
@@ -2930,17 +2942,14 @@ private:
       float penX = 0.0f, penY = 0.0f;
       std::vector<float> chunkStart, chunkEnd;
       std::vector<int> chunkAnchor;
-      bool spaced = false; // the open run is one character with spacing after it
       auto finish = [&]() {
         if (runs.empty()) return;
         TextRun& r = runs.back();
-        r.advance = r.font.stringWidth(r.text);
+        // Text that is not shaped has no ligatures to turn off, and a font
+        // with a feature set shapes everything.
+        if (r.ctx.style.letterSpacing != 0.0f && Font::needsShaping(r.text)) r.font = fontFor(r.ctx.style, true).second;
+        r.advance = r.font.spacedWidth(r.text, spacingOf(r));
         penX = r.x + r.advance;
-        if (spaced) {
-          const Style& st = r.ctx.style;
-          penX += st.letterSpacing + (r.text == " " ? st.wordSpacing : 0.0f);
-          r.advance = penX - r.x;
-        }
         chunkEnd[(size_t) r.chunk] = penX;
       };
       bool open = false;
@@ -2950,8 +2959,7 @@ private:
         const TextSpan& sp = content.spans[(size_t) c.span];
         const Style& st = sp.ctx.style;
         const bool newChunk = !open || c.hasX || c.hasY;
-        const bool spacing = st.letterSpacing != 0.0f || (st.wordSpacing != 0.0f && c.cp == ' ');
-        const bool newRun = newChunk || c.dx != 0.0f || c.dy != 0.0f || c.span != lastSpan || spaced || spacing;
+        const bool newRun = newChunk || c.dx != 0.0f || c.dy != 0.0f || c.span != lastSpan;
         if (newRun && open) finish();
         if (c.hasX) penX = c.x;
         if (c.hasY) penY = c.y;
@@ -2971,12 +2979,11 @@ private:
           r.x = penX;
           r.baseline = penY;
           r.chunk = (int) chunkStart.size() - 1;
-          r.visible = sp.visible;
+          r.visible = st.visible; // inherited, and a span may be shown in a hidden text
           runs.push_back(std::move(r));
           open = true;
         }
         appendUtf8(runs.back().text, c.cp);
-        spaced = spacing;
         lastSpan = c.span;
       }
       if (open) finish();
@@ -2986,7 +2993,7 @@ private:
         const size_t k = (size_t) r.chunk;
         const float width = chunkEnd[k] - chunkStart[k];
         r.x -= chunkAnchor[k] == 1 ? width * 0.5f : (chunkAnchor[k] == 2 ? width : 0.0f);
-        r.font.appendString(r.path, r.text, r.x, r.baseline);
+        r.font.appendSpaced(r.path, r.text, spacingOf(r), r.x, r.baseline);
       }
       return runs;
     }
@@ -3024,6 +3031,7 @@ private:
         DrawableText t;
         t.setText(r.text);
         t.setFont(r.font.withHeight(r.font.height() * scale));
+        t.spacing_ = {r.ctx.style.letterSpacing * scale, r.ctx.style.wordSpacing * scale};
         if (r.ctx.style.fill.kind == Paint::Plain)
           t.setColour(r.ctx.style.fill.colour.withMultipliedAlpha(r.ctx.style.fillOpacity));
         else if (r.ctx.style.fill.kind == Paint::Current)
