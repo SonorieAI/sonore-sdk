@@ -938,6 +938,162 @@ static void checkStateFiles(const std::string& fixtureBundle) {
   removeBundle(bundle);
 }
 
+/** URIDs inside the values of a plugin's state. A choice kept as an atom:URID
+ *  was saved as the number it had, and numbers are handed out in the order
+ *  they are asked for: a session loaded before prepare(), as a graph's is, had
+ *  another choice in it. So had the type of an atom:Vector's elements. */
+static void checkStateIds(const std::string& fixtureBundle) {
+  std::printf("── URIDs in the values of an LV2 plugin's state ──\n");
+  const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-ids", R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+<urn:sonore:test:lv2-ids> a lv2:Plugin ;
+  doap:name "Sonore LV2 Ids Fixture" ;
+  lv2:binary <BINARY> ;
+  lv2:extensionData state:interface ;
+  lv2:port [ a lv2:AudioPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol "in" ; lv2:name "In" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 1 ; lv2:symbol "out" ; lv2:name "Out" ] .
+)TTL");
+  const auto found = sonore::host::describeFile(bundle);
+  const auto load = [&] { return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr; };
+  char line[300];
+  using Bytes = std::vector<uint8_t>;
+  Bytes blob;
+  setVar("SONORE_LV2_IDS_START", "2");
+  setVar("SONORE_LV2_IDS_AHEAD", "0");
+  {
+    auto plugin = load();
+    if (!plugin || !plugin->prepare(48000.0, 64, 2) || !plugin->saveState(blob)) {
+      check(false, "a plugin with URIDs in its state loads, and saves");
+      removeBundle(bundle);
+      return;
+    }
+  }
+  setVar("SONORE_LV2_IDS_START", "0"); // from here on only a state can say which
+  /** What the plugin finds in `state`, loaded before or after prepare(), with
+   *  so many URIs mapped ahead of its own. */
+  const auto opened = [&](const Bytes& state, bool before, const char* ahead) {
+    setVar("SONORE_LV2_IDS_NOW", "nothing");
+    setVar("SONORE_LV2_IDS_AHEAD", ahead);
+    auto plugin = load();
+    const auto take = [&] { return plugin->loadState(state.data(), state.size()); };
+    if (!plugin || (before && !take()) || !plugin->prepare(48000.0, 64, 2) || (!before && !take()))
+      return std::string("refused");
+    return var("SONORE_LV2_IDS_NOW");
+  };
+  const std::string early = opened(blob, true, "0"), late = opened(blob, false, "0"),
+                    others = opened(blob, true, "9"), othersLate = opened(blob, false, "9");
+  std::snprintf(line, sizeof(line), "a choice and what is in a tuple come back, loaded before prepare() (\"%s\") and "
+                "after (\"%s\")", early.c_str(), late.c_str());
+  check(early == "2 same" && late == "2 same", line);
+  std::snprintf(line, sizeof(line), "...and where every URI has another number (\"%s\", \"%s\")", others.c_str(),
+                othersLate.c_str());
+  check(others == "2 same" && othersLate == "2 same", line);
+
+  // Saved again by a plugin that was given it and never prepared, and by one
+  // that was, over and over.
+  {
+    auto held = load();
+    Bytes again;
+    check(held && held->loadState(blob.data(), blob.size()) && held->saveState(again) &&
+              again.size() == blob.size() && opened(again, true, "5") == "2 same",
+          "saved again before there is an instance, it says the same");
+    bool steady = true;
+    for (int i = 0; i < 4; ++i) {
+      setVar("SONORE_LV2_IDS_AHEAD", i % 2 ? "3" : "11");
+      auto plugin = load();
+      steady = steady && plugin && plugin->loadState(again.data(), again.size()) &&
+               plugin->prepare(48000.0, 64, 2) && plugin->saveState(again) && again.size() == blob.size();
+    }
+    check(steady && opened(again, true, "0") == "2 same", "...and so it does after many sessions, no longer than at first");
+  }
+
+  // Through a graph.
+  {
+    using sonore::host::PluginGraph;
+    setVar("SONORE_LV2_IDS_AHEAD", "0");
+    setVar("SONORE_LV2_IDS_START", "1");
+    PluginGraph first, second;
+    first.addNode(load());
+    Bytes session;
+    const bool saved = first.prepare(48000.0, 64, 2) && first.saveState(session);
+    setVar("SONORE_LV2_IDS_START", "0");
+    setVar("SONORE_LV2_IDS_NOW", "nothing");
+    const bool back = saved &&
+                      second.loadState(session.data(), session.size(),
+                                       [&](const sonore::host::PluginDescription&) { return load(); }) &&
+                      second.prepare(48000.0, 64, 2);
+    std::snprintf(line, sizeof(line), "a graph opened again has the plugin's choice (\"%s\")",
+                  var("SONORE_LV2_IDS_NOW").c_str());
+    check(back && var("SONORE_LV2_IDS_NOW") == "1 same", line);
+  }
+
+  // The names of the ids are at the end, after what a build from before them
+  // reads. Without them it is a session from before, and opens as it did.
+  const char symbols[] = {'S', 'Y', 'M', 'B', 0, 0, 0, 0}, mark[] = {'U', 'R', 'I', 'D'};
+  const auto last = std::search(blob.begin(), blob.end(), symbols, symbols + 8);
+  const Bytes older(blob.begin(), last == blob.end() ? last : last + 8);
+  setVar("SONORE_LV2_IDS_AHEAD", "0");
+  check(blob.size() > older.size() + 4 && std::equal(mark, mark + 4, blob.begin() + (ptrdiff_t) older.size()) &&
+            opened(older, false, "0") == "2 same" && opened(older, true, "0") != "refused",
+        "a session from before the names opens as it did");
+  auto plugin = load();
+  bool refused = plugin && plugin->prepare(48000.0, 64, 2);
+  for (size_t cut = older.size() + 4; cut < blob.size(); ++cut)
+    refused = refused && !plugin->loadState(blob.data(), cut);
+  check(refused, "a session cut inside the names is refused");
+  // Damaged anywhere: taken or refused, and nothing read past its end.
+  uint32_t seed = 1;
+  size_t taken = 0;
+  for (int i = 0; plugin && i < 4000; ++i) {
+    Bytes bad = blob;
+    for (int n = 0; n <= i % 3; ++n) {
+      seed = seed * 1664525u + 1013904223u;
+      bad[(seed >> 8) % bad.size()] = (uint8_t) ((seed & 1) ? seed >> 24 : (seed >> 24) % 12);
+    }
+    taken += plugin->loadState(bad.data(), bad.size()) ? 1 : 0;
+  }
+  std::snprintf(line, sizeof(line), "4000 damaged ones are taken or refused (%d taken), and the good one after them",
+                (int) taken);
+  check(plugin && plugin->loadState(blob.data(), blob.size()) && var("SONORE_LV2_IDS_NOW") == "2 same", line);
+  // A tuple in a tuple in a tuple, a hundred thousand deep: a walk that
+  // followed it all the way would run out of stack.
+  {
+    size_t tuple = 0;
+    const std::string kind = "http://lv2plug.in/ns/ext/atom#Tuple";
+    const auto word = [](Bytes& out, uint32_t v) {
+      for (int i = 0; i < 4; ++i) out.push_back((uint8_t) (v >> (8 * i)));
+    };
+    const uint32_t deep = 100000;
+    Bytes nested;
+    word(nested, 0); // no controls
+    word(nested, 1);
+    word(nested, 9);
+    for (const char c : std::string("urn:a:key")) nested.push_back((uint8_t) c);
+    word(nested, (uint32_t) kind.size());
+    nested.insert(nested.end(), kind.begin(), kind.end());
+    word(nested, deep * 8);
+    for (uint32_t i = 1; i <= deep; ++i, ++tuple) {
+      const uint32_t header[2] = {(deep - i) * 8, 7};
+      const auto* h = reinterpret_cast<const uint8_t*>(header);
+      nested.insert(nested.end(), h, h + sizeof(header));
+    }
+    nested.insert(nested.end(), mark, mark + 4);
+    word(nested, 1);
+    word(nested, 7);
+    word(nested, (uint32_t) kind.size());
+    nested.insert(nested.end(), kind.begin(), kind.end());
+    auto fresh = load();
+    Bytes back;
+    check(fresh && fresh->loadState(nested.data(), nested.size()) && fresh->saveState(back) &&
+              back.size() >= tuple * 8,
+          "atoms nested without end are kept as they are");
+  }
+  plugin.reset();
+  removeBundle(bundle);
+}
+
 /** A state restored while the audio runs. LV2's restore() "MUST NOT be
  *  called concurrently with any other function on the same plugin
  *  instance" -- unlike CLAP's state load and VST3's setState, which a plugin
@@ -1698,6 +1854,7 @@ int main(int argc, char** argv) {
   checkHostWorker(argv[1]);
   checkRestoreAlone(argv[1]);
   checkStateFiles(argv[1]);
+  checkStateIds(argv[1]);
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE LV2 PORTS PASSED\n");

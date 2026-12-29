@@ -8833,6 +8833,7 @@ private:
   bool settableSymbols(std::vector<std::string>* out) const;
   static constexpr char kStateSymbols[] = "SYMB"; // ahead of the names in a saved state
   static constexpr char kStateBypass[] = "BYPS";  // and of the bypass, after them
+  static constexpr char kStateIds[] = "URID";     // and of what the ids in the values are of
   detail::ParamIdIndex paramIndex_;
   std::vector<detail::Lv2Port> ports_;
   std::map<std::string, LV2_URID> urids_;
@@ -9756,6 +9757,80 @@ inline bool readU32(const uint8_t* data, size_t size, size_t* pos, uint32_t* out
   return true;
 }
 
+/** The atom types with URIDs in their bodies, by their place here. */
+enum : int { kIdsNone = -1, kIdsUrid, kIdsVector, kIdsTuple, kIdsObject, kIdsBlank, kIdsResource, kIdsSequence,
+             kIdsLiteral, kIdsProperty };
+inline int idsInAtom(const std::string& uri) {
+  static const char* const kTypes[] = {LV2_ATOM__URID,     LV2_ATOM__Vector,   LV2_ATOM__Tuple,
+                                       LV2_ATOM__Object,   LV2_ATOM__Blank,    LV2_ATOM__Resource,
+                                       LV2_ATOM__Sequence, LV2_ATOM__Literal,  LV2_ATOM__Property};
+  for (int i = 0; i <= kIdsProperty; ++i)
+    if (uri == kTypes[i]) return i;
+  return kIdsNone;
+}
+
+/** Every URID in the body of an atom: `onId(uint32_t& id)` may change it, and
+ *  answers what the id is as a type, one of the above. None is 0, which says
+ *  there is no URI there. A body that ends early is walked as far as it goes:
+ *  it is a plugin's, or a session file's. */
+template <typename OnId>
+inline void forEachIdInAtom(int type, uint8_t* body, size_t size, const OnId& onId, int depth = 0) {
+  if (type == kIdsNone || depth > 32) return; // no plugin nests them so deep, and a bad file could end the stack
+  const auto idAt = [&](size_t at) {
+    uint32_t id = 0;
+    std::memcpy(&id, body + at, sizeof(id));
+    if (id == 0) return (int) kIdsNone;
+    const int is = onId(id);
+    std::memcpy(body + at, &id, sizeof(id));
+    return is;
+  };
+  // A whole atom with its header. Returns where the next one is.
+  const auto atomAt = [&](size_t at) {
+    uint32_t length = 0;
+    std::memcpy(&length, body + at, sizeof(length));
+    const int is = idAt(at + 4);
+    at += sizeof(LV2_Atom);
+    if (length > size - at) return size;
+    forEachIdInAtom(is, body + at, length, onId, depth + 1);
+    const size_t padded = ((size_t) length + 7u) & ~(size_t) 7u;
+    return padded < size - at ? at + padded : size;
+  };
+  size_t at = 0;
+  if (type == kIdsUrid) {
+    if (size >= sizeof(uint32_t)) idAt(0);
+  } else if (type == kIdsTuple) {
+    while (size - at >= sizeof(LV2_Atom)) at = atomAt(at);
+  } else if (type == kIdsProperty) {
+    if (size < sizeof(LV2_Atom_Property_Body)) return;
+    idAt(0);
+    idAt(4);
+    atomAt(8);
+  } else if (size >= 8) {
+    at = 8; // two words first, in each of the others
+    if (type == kIdsVector) {
+      uint32_t each = 0;
+      std::memcpy(&each, body, sizeof(each));
+      const int is = idAt(4);
+      if (is == kIdsNone || each == 0) return;
+      for (; size - at >= each; at += each) forEachIdInAtom(is, body + at, each, onId, depth + 1);
+    } else if (type == kIdsSequence) {
+      idAt(0); // the unit, then the padding
+      while (size - at >= sizeof(LV2_Atom_Event)) at = atomAt(at + 8);
+    } else if (type == kIdsLiteral) {
+      idAt(0);
+      idAt(4);
+    } else {
+      if (type != kIdsBlank) idAt(0); // the number of a blank node is nobody's URI
+      idAt(4);
+      while (size - at >= sizeof(LV2_Atom_Property_Body)) {
+        idAt(at);
+        idAt(at + 4);
+        at = atomAt(at + 8);
+      }
+    }
+  }
+}
+
 /** One file's triples added to a bundle-wide document, its blank nodes
  *  renamed apart from every other file's.
  *
@@ -9868,6 +9943,30 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
     out.insert(out.end(), kStateBypass, kStateBypass + 4);
     detail::appendU32(out, isBypassed() ? 1u : 0u);
   }
+  // A choice kept as an atom:URID is a number too, and so is the type of each
+  // element of an atom:Vector. The values stay as the plugin gave them, for a
+  // build that knows no more; what the numbers in them stand for goes here.
+  std::map<uint32_t, std::pair<std::string, int>> ids;
+  for (StateProperty& p : properties)
+    detail::forEachIdInAtom(detail::idsInAtom(uriFor(p.type)), p.value.data(), p.value.size(), [&](uint32_t& id) {
+      const auto added = ids.insert({id, {std::string(), (int) detail::kIdsNone}});
+      if (added.second) {
+        added.first->second.first = uriFor(id);
+        added.first->second.second = detail::idsInAtom(added.first->second.first);
+      }
+      return added.first->second.second;
+    });
+  for (auto it = ids.begin(); it != ids.end();) it = it->second.first.empty() ? ids.erase(it) : std::next(it);
+  if (!ids.empty()) {
+    out.insert(out.end(), kStateIds, kStateIds + 4);
+    detail::appendU32(out, (uint32_t) ids.size());
+    for (const auto& id : ids) {
+      const std::string& uri = id.second.first;
+      detail::appendU32(out, id.first);
+      detail::appendU32(out, (uint32_t) uri.size());
+      out.insert(out.end(), uri.begin(), uri.end());
+    }
+  }
   return true;
 }
 
@@ -9954,6 +10053,29 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     if (!detail::readU32(data, size, &pos, &bypassed) || bypassed > 1) return false;
     knowsBypass = true;
   }
+  // The ids in the values, each with the URI it was of. A session from before
+  // they were saved has none, and its values are left as they are.
+  struct SavedId {
+    std::string uri;
+    int type;
+    LV2_URID now;
+  };
+  std::map<uint32_t, SavedId> ids;
+  if (hasProperties && size - pos >= 4 && std::memcmp(data + pos, kStateIds, 4) == 0) {
+    pos += 4;
+    uint32_t named = 0;
+    if (!detail::readU32(data, size, &pos, &named)) return false;
+    for (uint32_t i = 0; i < named; ++i) {
+      uint32_t id = 0, length = 0;
+      if (!detail::readU32(data, size, &pos, &id) || !detail::readU32(data, size, &pos, &length) ||
+          length > size - pos)
+        return false;
+      std::string uri((const char*) data + pos, length);
+      pos += length;
+      const int type = detail::idsInAtom(uri);
+      if (!uri.empty()) ids.insert({id, SavedId{std::move(uri), type, 0}});
+    }
+  }
 
   presetAt_ = -1;
   detail::dropValues(edits_); // what the plugin said of them until now
@@ -9979,6 +10101,15 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     sp.key = mapUri(this, p.key.c_str());
     sp.type = p.type.empty() ? 0 : mapUri(this, p.type.c_str());
     sp.value.assign(data + p.at, data + p.at + p.length);
+    // Mapped when one is met, not all that the file names.
+    if (!ids.empty())
+      detail::forEachIdInAtom(detail::idsInAtom(p.type), sp.value.data(), sp.value.size(), [&](uint32_t& id) {
+        const auto saved = ids.find(id);
+        if (saved == ids.end()) return (int) detail::kIdsNone;
+        if (saved->second.now == 0) saved->second.now = mapUri(this, saved->second.uri.c_str());
+        id = saved->second.now;
+        return saved->second.type;
+      });
     restored.push_back(std::move(sp));
   }
   applyState(std::move(restored), /*whole=*/true);
