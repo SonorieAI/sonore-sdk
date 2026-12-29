@@ -13086,6 +13086,13 @@ static void testImpulseResponse() {
 // Folding 5.1 into stereo is not a matter of taste: ITU-R BS.775 puts centre
 // and surrounds in at -3 dB, and the single most common mistake is summing the
 // LFE into the mains. Both are checked directly.
+
+/** Whether a matrix still has the calls that took the output first. */
+template <typename Matrix, typename = void>
+struct HasMatrixCells : std::false_type {};
+template <typename Matrix>
+struct HasMatrixCells<Matrix, std::void_t<decltype(std::declval<Matrix&>().setGain(0, 0, 1.0f))>> : std::true_type {};
+
 static void testChannelMatrix() {
   using namespace sonore;
 
@@ -13101,17 +13108,17 @@ static void testChannelMatrix() {
     m.buildFromRoles(sixRoles, six, twoRoles, two);
     const float k = 0.70794578f;
 
-    check(m.getGain(0, 0) == 1.0f && m.getGain(1, 1) == 1.0f,
+    check(m.routeGain(0, 0) == 1.0f && m.routeGain(1, 1) == 1.0f,
           "front left and right pass straight through at unity");
-    check(std::fabs(m.getGain(0, 2) - k) < 1e-5f && std::fabs(m.getGain(1, 2) - k) < 1e-5f,
+    check(std::fabs(m.routeGain(2, 0) - k) < 1e-5f && std::fabs(m.routeGain(2, 1) - k) < 1e-5f,
           "centre splits across both at -3 dB, so the middle does not gain 3 dB");
-    check(std::fabs(m.getGain(0, 4) - k) < 1e-5f && m.getGain(1, 4) == 0.0f,
+    check(std::fabs(m.routeGain(4, 0) - k) < 1e-5f && m.routeGain(4, 1) == 0.0f,
           "the left surround folds LEFT only, not into both");
-    check(std::fabs(m.getGain(1, 5) - k) < 1e-5f && m.getGain(0, 5) == 0.0f,
+    check(std::fabs(m.routeGain(5, 1) - k) < 1e-5f && m.routeGain(5, 0) == 0.0f,
           "...and the right surround right only");
 
     // The one everybody gets wrong.
-    check(m.getGain(0, 3) == 0.0f && m.getGain(1, 3) == 0.0f,
+    check(m.routeGain(3, 0) == 0.0f && m.routeGain(3, 1) == 0.0f,
           "the LFE is NOT folded into the mains, which is where downmixes turn to mud");
   }
 
@@ -13119,8 +13126,8 @@ static void testChannelMatrix() {
   {
     ChannelMatrix m;
     m.buildFromRoles(oneRole, one, twoRoles, two);
-    check(std::fabs(m.getGain(0, 0) - 0.70794578f) < 1e-5f &&
-              std::fabs(m.getGain(1, 0) - 0.70794578f) < 1e-5f,
+    check(std::fabs(m.routeGain(0, 0) - 0.70794578f) < 1e-5f &&
+              std::fabs(m.routeGain(0, 1) - 0.70794578f) < 1e-5f,
           "a mono source spreads to both sides at -3 dB, not at unity into each");
   }
 
@@ -13132,15 +13139,15 @@ static void testChannelMatrix() {
     m.buildFromRoles(oneRole, one, sixRoles, six);
     char line[200];
     std::snprintf(line, sizeof(line), "a mono source into 5.1 goes to the centre alone "
-                  "(C %.3f, L %.3f, R %.3f)", m.getGain(2, 0), m.getGain(0, 0), m.getGain(1, 0));
-    check(m.getGain(2, 0) == 1.0f && m.getGain(0, 0) == 0.0f && m.getGain(1, 0) == 0.0f, line);
+                  "(C %.3f, L %.3f, R %.3f)", m.routeGain(0, 2), m.routeGain(0, 0), m.routeGain(0, 1));
+    check(m.routeGain(0, 2) == 1.0f && m.routeGain(0, 0) == 0.0f && m.routeGain(0, 1) == 0.0f, line);
   }
 
   // Stereo -> mono: both sides fold in, and neither is lost.
   {
     ChannelMatrix m;
     m.buildFromRoles(twoRoles, two, oneRole, one);
-    check(m.getGain(0, 0) > 0.0f && m.getGain(0, 1) > 0.0f,
+    check(m.routeGain(0, 0) > 0.0f && m.routeGain(1, 0) > 0.0f,
           "folding stereo to mono keeps BOTH sides");
   }
 
@@ -13178,8 +13185,8 @@ static void testChannelMatrix() {
   {
     ChannelMatrix swap;
     swap.setSize(2, 2);
-    swap.setGain(0, 1, 1.0f); // out0 = in1
-    swap.setGain(1, 0, 1.0f); // out1 = in0
+    swap.setRoute(1, 0, 1.0f); // out0 = in1
+    swap.setRoute(0, 1, 1.0f); // out1 = in0
 
     float l[2] = {1.0f, 1.0f};
     float r[2] = {2.0f, 2.0f};
@@ -13189,6 +13196,26 @@ static void testChannelMatrix() {
     swap.process(block, scratch);
     check(l[0] == 2.0f && r[0] == 1.0f,
           "a swap really swaps, rather than copying one channel over both");
+  }
+
+  // A route is input, then output, as setSize() has them. The gains were set
+  // output first, all of them size_t: "input 2 into output 0" went to a third
+  // output that is not there, and the dialogue was gone without a word.
+  {
+    static_assert(!HasMatrixCells<ChannelMatrix>::value, "the calls that took the output first are gone");
+    ChannelMatrix m;
+    m.setSize(3, 2);
+    m.setRoute(0, 0, 1.0f);
+    m.setRoute(1, 1, 1.0f);
+    m.setRoute(2, 0, 0.7f);
+    m.setRoute(2, 1, 0.6f);
+    float l[1] = {}, r[1] = {}, c[1] = {1.0f};
+    float* channels[3] = {l, r, c};
+    AudioBlock<float> block(channels, 3, 1);
+    float scratch[8];
+    m.process(block, scratch);
+    check(l[0] == 0.7f && r[0] == 0.6f, "a centre routed into left and right is heard in both");
+    check(m.routeGain(2, 1) == 0.6f && m.routeGain(1, 2) == 0.0f, "...and is read back the way it was set");
   }
 }
 
@@ -45353,7 +45380,7 @@ static void testLimitsAndSurrounds() {
     const auto straight = [&] {
       for (size_t o = 0; o < 6; ++o)
         for (size_t i = 0; i < 6; ++i)
-          if (m.getGain(o, i) != (o == i ? 1.0f : 0.0f)) return false;
+          if (m.routeGain(i, o) != (o == i ? 1.0f : 0.0f)) return false;
       return true;
     };
     m.buildFromRoles(back, 6, side, 6);
@@ -45361,12 +45388,12 @@ static void testLimitsAndSurrounds() {
     m.buildFromRoles(side, 6, back, 6);
     check(there && straight(), "5.1 is 5.1 whether its surrounds are called back or side");
     m.buildFromRoles(seven, 8, side, 6);
-    check(m.getGain(4, 6) == 1.0f && std::fabs(m.getGain(4, 4) - 0.70794578f) < 1e-5f &&
-              std::fabs(m.getGain(5, 5) - 0.70794578f) < 1e-5f && m.getGain(0, 4) == 0.0f,
+    check(m.routeGain(6, 4) == 1.0f && std::fabs(m.routeGain(4, 4) - 0.70794578f) < 1e-5f &&
+              std::fabs(m.routeGain(5, 5) - 0.70794578f) < 1e-5f && m.routeGain(4, 0) == 0.0f,
           "7.1 into 5.1 puts the back pair in the surrounds, not in the fronts");
     const uint8_t rear[1] = {kChannelBC};
     m.buildFromRoles(rear, 1, back, 6);
-    check(m.getGain(4, 0) > 0.7f && m.getGain(5, 0) > 0.7f && m.getGain(0, 0) == 0.0f,
+    check(m.routeGain(0, 4) > 0.7f && m.routeGain(0, 5) > 0.7f && m.routeGain(0, 0) == 0.0f,
           "and a back centre is between them");
   }
   {

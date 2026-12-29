@@ -160,15 +160,15 @@ int main() {
     const uint8_t to[2] = {kChannelFL, kChannelFR};
     ChannelMatrix matrix;
     matrix.buildFromRoles(from, 1, to, 2);
-    check(matrix.getGain(0, 0) > 0.5f && matrix.getGain(1, 0) > 0.5f,
+    check(matrix.routeGain(0, 0) > 0.5f && matrix.routeGain(0, 1) > 0.5f,
           "so a mono track spread to stereo comes out of both sides");
 
     const std::vector<int> tall = rolesFor(Steinberg_Vst_SpeakerArr_k51_2_TS, false);
     uint8_t eight[8] = {};
     for (size_t i = 0; i < tall.size() && i < 8; ++i) eight[i] = (uint8_t) tall[i];
     matrix.buildFromRoles(eight, 8, to, 2);
-    check(matrix.getGain(0, 6) > 0.5f && matrix.getGain(1, 6) == 0.0f &&
-              matrix.getGain(1, 7) > 0.5f && matrix.getGain(0, 7) == 0.0f,
+    check(matrix.routeGain(6, 0) > 0.5f && matrix.routeGain(6, 1) == 0.0f &&
+              matrix.routeGain(7, 1) > 0.5f && matrix.routeGain(7, 0) == 0.0f,
           "and the overhead pair folds down a side each");
 
     const uint8_t field[4] = {kChannelUnknown, kChannelUnknown, kChannelUnknown, kChannelUnknown};
@@ -176,10 +176,10 @@ int main() {
     bool straight = true;
     for (size_t o = 0; o < 4; ++o)
       for (size_t i = 0; i < 4; ++i)
-        straight = straight && matrix.getGain(o, i) == (o == i ? 1.0f : 0.0f);
+        straight = straight && matrix.routeGain(i, o) == (o == i ? 1.0f : 0.0f);
     check(straight, "channels with no name go straight through to their own places");
     matrix.buildFromRoles(field, 4, to, 2);
-    check(matrix.getGain(0, 0) == 0.0f && matrix.getGain(1, 3) == 0.0f,
+    check(matrix.routeGain(0, 0) == 0.0f && matrix.routeGain(3, 1) == 0.0f,
           "and are not guessed at when there is no such place");
   }
 
