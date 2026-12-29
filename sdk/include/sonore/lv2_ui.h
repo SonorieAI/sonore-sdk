@@ -1059,12 +1059,9 @@ inline const char* uiUri() {
 
 inline const Lv2UiDescriptor* descriptor(uint32_t index) {
   if (index != 0) return nullptr;
-  static Lv2UiDescriptor d = {};
-  d.URI = uiUri();
-  d.instantiate = instantiate;
-  d.cleanup = cleanup;
-  d.port_event = portEvent;
-  d.extension_data = extensionData;
+  // Whole before any thread sees it, as the address above: every call wrote it
+  // again, under whoever had been given it.
+  static const Lv2UiDescriptor d = {uiUri(), instantiate, cleanup, portEvent, extensionData};
   return &d;
 }
 
