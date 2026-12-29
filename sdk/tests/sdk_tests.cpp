@@ -7071,6 +7071,34 @@ static void testBridgeLocale() {
   desc.name = "Locale Probe";
   desc.params = params;
   desc.numParams = 2;
+  // Where the bridge goes in a page: never before the doctype, which a browser
+  // ignores after an element. "|" marks the place.
+  {
+    bool right = true;
+    for (const std::string wanted : {
+             "<!doctype html><html><head>|<meta charset=utf-8></head>",
+             "<!DOCTYPE HTML>\n<HTML lang=en>\n<HEAD\n profile='a>b'>|<title>x</title>",
+             "<!doctype html>|<meta charset=utf-8><body><header>x</header>",
+             "<!doctype html>|<header>x</header>",
+             "<!doctype html><html lang=\"a>b\">|<body>",
+             "\xEF\xBB\xBF \r\n<!-- <head> --><!-->\n<!doctype html><!-- <html> --> <head>|<title>x</title>",
+             "<html>|<script>var s='<head>'</script>",
+             "<head>|<title>x</title>",
+             "|<p>a fragment</p>",
+             "|text <!doctype html><head>",
+             "|<!-- never closed <head>",
+             "|<!doctype html",
+             "|",
+         }) {
+      const size_t at = wanted.find('|');
+      const std::string page = wanted.substr(0, at) + wanted.substr(at + 1);
+      const bool ok = sonore::pageWithBridge(page, "B") ==
+                      wanted.substr(0, at) + "<script>B</script>" + wanted.substr(at + 1);
+      if (!ok) std::printf("  ---- %s\n", sonore::pageWithBridge(page, "B").c_str());
+      right = right && ok;
+    }
+    check(right, "the bridge goes into a page's head, and never ahead of its doctype");
+  }
   const std::string js = sonore::bridgeScript(desc);
   // Look for the specific fractional values with a comma where their decimal
   // point belongs. Checking for "min:0," (a first attempt) false-positived on

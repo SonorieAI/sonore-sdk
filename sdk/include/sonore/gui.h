@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <type_traits>
@@ -1049,6 +1050,53 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "document.addEventListener('DOMContentLoaded',fire);else setTimeout(fire,0);\n";
   js += "})();\n";
   return js;
+}
+
+/** A page with the bridge written into it, for whoever has no call to inject a
+ *  script with. It goes after the page's own `<head>` tag, or after `<html>` or
+ *  the doctype when it leaves that out, as HTML allows. Never before the
+ *  doctype: a parser ignores one that follows an element, and lays the page
+ *  out in quirks mode, which is not how the plugin shows it. */
+inline std::string pageWithBridge(const std::string& html, const std::string& bridge) {
+  // `word` is lower case. True when it stands at `at` in any case.
+  const auto isAt = [&](size_t at, const char* word) {
+    for (; *word; ++word, ++at)
+      if (at >= html.size() || ((html[at] >= 'A' && html[at] <= 'Z') ? (char) (html[at] + 32) : html[at]) != *word)
+        return false;
+    return true;
+  };
+  const auto isSpace = [&](size_t at) { return at < html.size() && std::strchr(" \t\r\n\f", html[at]) && html[at]; };
+  // What may stand between those tags: whitespace and comments, and the XML
+  // declaration, which HTML reads as one.
+  const auto skipped = [&](size_t at) {
+    for (;;) {
+      size_t end;
+      if (isSpace(at)) {
+        ++at;
+        continue;
+      }
+      if (isAt(at, "<!--")) end = html.find("-->", at + 2); // "<!-->" is a whole one
+      else if (isAt(at, "<?")) end = html.find('>', at);
+      else return at;
+      if (end == std::string::npos) return at;
+      at = html.find('>', end) + 1;
+    }
+  };
+  size_t into = 0, at = isAt(0, "\xEF\xBB\xBF") ? 3 : 0;
+  for (const char* tag : {"<!doctype", "<html", "<head"}) {
+    at = skipped(at);
+    const size_t name = at + std::strlen(tag);
+    if (!isAt(at, tag) || !(isSpace(name) || isAt(name, ">") || isAt(name, "/"))) continue; // not <header>
+    // To the end of the tag, past any '>' in an attribute's quotes.
+    size_t end = name;
+    for (char quote = 0; end < html.size() && (quote || html[end] != '>'); ++end) {
+      if (quote) quote = html[end] == quote ? (char) 0 : quote;
+      else if (html[end] == '"' || html[end] == '\'') quote = html[end];
+    }
+    if (end >= html.size()) break;
+    into = at = end + 1;
+  }
+  return html.substr(0, into) + "<script>" + bridge + "</script>" + html.substr(into);
 }
 
 /**

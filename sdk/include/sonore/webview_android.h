@@ -149,7 +149,7 @@ public:
     height_ = height;
     int x = 0, y = 0, w = 0, h = 0;
     placement(&x, &y, &w, &h);
-    jstring page = e->NewStringUTF(withBridge(html, bridge).c_str());
+    jstring page = e->NewStringUTF(pageWithBridge(html, bridge).c_str());
     jobject view = e->CallStaticObjectMethod(bridgeClass, make, activity->clazz,
                                              (jlong) (intptr_t) this, (jlong) (intptr_t) assets_, page,
                                              x, y, w, h);
@@ -242,23 +242,6 @@ private:
     *h = (int) ((float) height_ * scale + 0.5f);
     if (surface.contentWidth() > 0 && *w > surface.contentWidth()) *w = surface.contentWidth();
     if (surface.contentHeight() > 0 && *h > surface.contentHeight()) *h = surface.contentHeight();
-  }
-
-  /** The page, with the bridge as the first thing in its head. */
-  static std::string withBridge(const std::string& html, const std::string& bridge) {
-    const std::string script = "<script>" + bridge + "</script>";
-    std::string out = html;
-    size_t at = std::string::npos;
-    for (const char* tag : {"<head>", "<HEAD>", "<head "}) {
-      at = out.find(tag);
-      if (at != std::string::npos) {
-        at = out.find('>', at);
-        break;
-      }
-    }
-    if (at != std::string::npos) out.insert(at + 1, script);
-    else out.insert(0, script);
-    return out;
   }
 
   jobject view_ = nullptr;

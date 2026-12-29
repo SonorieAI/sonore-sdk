@@ -3955,10 +3955,9 @@ int main(int argc, char** argv) {
 #endif
 
   if (opt.dumpUi) {
-    // The bridge script FIRST, as the webview injects it, then the page. What
-    // comes out is what actually runs -- not a reconstruction of it.
-    std::string page = "<script>" + sonore::bridgeScript(kDesc) + "</script>";
-    page += sonore::clapwrap::uiHtml();
+    // The bridge script ahead of the page's own, as the webview injects it, but
+    // behind the doctype: in a browser it is laid out as it is in the plugin.
+    const std::string page = sonore::pageWithBridge(sonore::clapwrap::uiHtml(), sonore::bridgeScript(kDesc));
     if (!::sonore::pathio::writeWhole(opt.dumpUi, page.data(), page.size())) {
       std::fprintf(stderr, "[sonore] could not write %s\n", opt.dumpUi);
       return 1;
