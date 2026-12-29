@@ -830,6 +830,13 @@ public:
    *  parameter table declares no groups. */
   ConcertinaPanel* sections() { return groups_.count > 0 ? &panel_ : nullptr; }
 
+  /** The slider of parameter `index`, or null for one shown as a switch or a
+   *  list. For what scrolls this editor by dragging, which must leave them
+   *  their drags. */
+  Slider* slider(int index) {
+    return index >= 0 && index < (int) rows_.size() ? rows_[(size_t) index]->slider.get() : nullptr;
+  }
+
   /** Null on an effect. Exposed so a wrapper can light keys the DSP is
    *  sounding, which is the answer to "is it even receiving MIDI". */
   MidiKeyboard* keyboard() { return keyboard_.get(); }

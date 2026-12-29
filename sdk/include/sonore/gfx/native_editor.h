@@ -69,6 +69,10 @@
 #define SONORE_HAS_NATIVE_WINDOW_BACKEND 1
 #endif
 
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+#include "animated_position.h"
+#endif
+
 namespace sonore {
 namespace gfx {
 
@@ -93,11 +97,28 @@ using PlatformWindow = NativeWindowX11;
 namespace detail {
 /** The screens as they are now, for whoever is about to place a window by
  *  them: the list was last read when a window opened, and a monitor may have
- *  come or gone since. Android and iOS open theirs inside the editor's. */
-inline void refreshDisplays() {
-#if defined(_WIN32) || (defined(__APPLE__) && !defined(SONORE_IOS)) || \
-    (defined(__linux__) && !defined(__ANDROID__) && defined(SONORE_X11_HEADERS))
+ *  come or gone since. On Android and iOS a menu is part of what the editor is
+ *  in, so that is their one screen: the app's surface, or the window of
+ *  `owner`, the editor's handle() -- less what the system draws over it. */
+inline void refreshDisplays(void* owner) {
+#if defined(__ANDROID__)
+  (void) owner;
+  const AndroidSurface& surface = AndroidSurface::instance();
+  if (surface.width() <= 0 || surface.height() <= 0) return;
+  Display screen;
+  screen.bounds = Rect(0.0f, 0.0f, (float) surface.width(), (float) surface.height());
+  screen.workArea = Rect((float) surface.insetLeft(), (float) surface.insetTop(),
+                         (float) surface.contentWidth(), (float) surface.contentHeight());
+  screen.scale = surface.densityScale();
+  screen.isMain = true;
+  Displays::set({screen});
+#elif defined(__APPLE__) && defined(SONORE_IOS)
+  PlatformWindow::refreshDisplays(owner);
+#else
+  (void) owner;
+#if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
   PlatformWindow::refreshDisplays();
+#endif
 #endif
 }
 } // namespace detail
@@ -170,7 +191,7 @@ public:
     // screen it was actually on.
     (void) screenW;
     (void) screenH;
-    detail::refreshDisplays();
+    detail::refreshDisplays(owner_);
     // One that is taller than the screen is as tall as the screen, and scrolls.
     const float room = std::floor(Displays::containing({anchorX, anchorY}).workArea.h / s);
     if (room > PopupMenu::kItemHeight * 3.0f && h > room) h = room;
@@ -513,6 +534,13 @@ public:
       viewport_->setBounds({0.0f, top, (float) width, (float) height - top - dockHeight()});
       editor_->setSize((float) width - ScrollBar::kThickness, editor_->preferredHeight());
       viewport_->setViewedComponent(editor_.get());
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      // A finger has no wheel: it scrolls by dragging what it wants moved. Not
+      // by a slider, whose drags are its own.
+      scroller_ = std::unique_ptr<ViewportDragScroller>(new ViewportDragScroller(*viewport_));
+      scroller_->setTicksFromVBlank(false); // the window's clock is one here
+      for (int i = 0; i < numParams; ++i) scroller_->setIgnoresDragsFrom(editor_->slider(i));
+#endif
       placeDock((float) width, (float) height);
     }
 
@@ -592,6 +620,10 @@ public:
           viewport_->contentResized();
         }
       }
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      if (scroller_ && scroller_->isCoasting())
+        scroller_->tick(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
       if (presetBar_) presetBar_->tick();
       updateTooltip(now);
       // The menu rides the editor's clock rather than one of its own. It is a
@@ -615,6 +647,9 @@ public:
       presetBar_.reset();
       root_.reset();
       border_.reset();
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      scroller_.reset();
+#endif
       viewport_.reset();
       keyboardDock_.reset();
       editor_.reset();
@@ -679,6 +714,9 @@ public:
     presetBar_.reset();
     root_.reset();
     border_.reset();
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    scroller_.reset();
+#endif
     viewport_.reset();
     // Before the editor, which owns the keyboard this strip holds.
     keyboardDock_.reset();
@@ -1009,7 +1047,7 @@ private:
 
     int originX = 0, originY = 0;
     desktopOriginOfWindow(&originX, &originY);
-    detail::refreshDisplays();
+    detail::refreshDisplays(window_.handle());
     // The pointer and the box are logical; the origin and the screen are
     // device pixels (Windows). Added unconverted, a tooltip at 200% landed at
     // half the pointer's distance from the editor's corner.
@@ -1154,7 +1192,14 @@ private:
     // resize cursor and then does nothing.
     border_->setDraggableEdges(false, false, limits_.resizableHorizontally,
                                limits_.resizableVertically);
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    // Nothing there is resized by an edge that cannot be seen, and a finger
+    // shows no cursor to find it by: it took hold of this one in place of the
+    // scroll bar under it.
+    border_->setVisible(false);
+#else
     border_->setVisible(limits_.resizableHorizontally || limits_.resizableVertically);
+#endif
   }
 
   std::unique_ptr<PresetBar> presetBar_;
@@ -1163,6 +1208,9 @@ private:
   /** The size the editor opened at: where a fixed axis is pinned. */
   float naturalWidth_ = 0.0f, naturalHeight_ = 0.0f;
   std::unique_ptr<Viewport> viewport_;
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+  std::unique_ptr<ViewportDragScroller> scroller_;
+#endif
   /** An instrument's keyboard, docked along the bottom; null otherwise. */
   std::unique_ptr<detail::KeyboardDock> keyboardDock_;
   PopupWindow popup_;

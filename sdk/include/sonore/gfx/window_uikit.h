@@ -60,6 +60,7 @@
 #include "backing.h"
 #include "clipboard.h"
 #include "component.h"
+#include "displays.h"
 #include "mouse_input.h"
 
 namespace sonore {
@@ -362,6 +363,25 @@ public:
     const uikit::CGRect2 b = screen ? uikit::sendRect<uikit::CGRect2>(screen, "bounds") : uikit::CGRect2{};
     if (width) *width = (int) std::lround(b.size.width);
     if (height) *height = (int) std::lround(b.size.height);
+  }
+
+  /** The one screen a menu of the editor `owner` (its handle(); null for the
+   *  one opened last) has: the window the editor is in, in points, and what of
+   *  it no bar, notch or home indicator covers. */
+  static void refreshDisplays(void* owner) {
+    id const host = hostWindowView((id) owner);
+    if (!host) return;
+    const uikit::CGRect2 b = uikit::sendRect<uikit::CGRect2>(host, "bounds");
+    if (!(b.size.width > 0.0) || !(b.size.height > 0.0)) return;
+    struct Insets { double top, left, bottom, right; }; // UIEdgeInsets
+    const Insets in = uikit::sendRect<Insets>(host, "safeAreaInsets");
+    Display screen;
+    screen.bounds = Rect(0.0f, 0.0f, (float) b.size.width, (float) b.size.height);
+    screen.workArea = Rect((float) in.left, (float) in.top, (float) (b.size.width - in.left - in.right),
+                           (float) (b.size.height - in.top - in.bottom));
+    screen.scale = (float) uikit::screenScale();
+    screen.isMain = true;
+    Displays::set({screen});
   }
 
   int connectionFd() const { return -1; }

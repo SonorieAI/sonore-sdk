@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Sonore SDK: a plugin's Android app (standalone_android.h), taken through its
 // activity's life: left and opened again at once, given another density, typed
-// into, and its web page's process ended under it.
+// into, and its web page's process ended under it. And the generic editor under
+// a finger: scrolled by one, and its menus kept on the screen there is.
 //
 // There is no Android here. The headers are compiled as an Android build reads
 // them, against tests/android_shim, whose activity, looper, window, AAudio and
@@ -171,6 +172,29 @@ struct Activity {
     e.x = x;
     e.y = y;
     queue.events.push_back(e);
+    e.action = AMOTION_EVENT_ACTION_UP;
+    queue.events.push_back(e);
+    readInput();
+  }
+  /** A finger put down at one place and moved to another, not yet lifted. */
+  void press(float x0, float y0, float x1, float y1) {
+    AInputEvent e;
+    e.type = AINPUT_EVENT_TYPE_MOTION;
+    e.x = x0;
+    e.y = y0;
+    queue.events.push_back(e);
+    e.action = AMOTION_EVENT_ACTION_MOVE;
+    for (int i = 1; i <= 10; ++i) {
+      e.x = x0 + (x1 - x0) * (float) i / 10.0f;
+      e.y = y0 + (y1 - y0) * (float) i / 10.0f;
+      queue.events.push_back(e);
+      readInput();
+      usleep(6000); // the speed of a finger is read off the clock
+    }
+  }
+  void lift() {
+    AInputEvent e;
+    e.type = AINPUT_EVENT_TYPE_MOTION;
     e.action = AMOTION_EVENT_ACTION_UP;
     queue.events.push_back(e);
     readInput();
@@ -386,6 +410,123 @@ static void testPageOpenedAgain() {
   a.destroy();
 }
 
+/** The generic editor of forty parameters, over the whole of `a`'s surface. */
+struct Generic {
+  explicit Generic(Activity& a) {
+    static const char* const kSteps[7] = {"Off", "LFO", "Mod Env", "Velocity", "Key", "Pressure", "Mod Wheel"};
+    for (int i = 0; i < 40; ++i) {
+      ParamInfo p{"p", "Parameter", "", 0.0f, 1.0f, 0.5f, 0};
+      if (i % 2) p = ParamInfo{"s", "Steps", "", 0.0f, 6.0f, 0.0f, 7, nullptr, kSteps, 7};
+      params.push_back(p);
+      values.push_back(p.defaultValue);
+    }
+    gfx::EditorHost host;
+    host.getParameter = [this](int i) { return values[(size_t) i]; };
+    host.setParameter = [this](int i, float v) { values[(size_t) i] = v; };
+    s = gfx::AndroidSurface::instance().densityScale();
+    editor.open(nullptr, params.data(), 40, host, (int) ((float) a.window.width / s), (int) ((float) a.window.height / s));
+  }
+  /** Where the rows have been scrolled to, in device pixels. */
+  float scrolled() { return -editor.content()->bounds().y * s; }
+  std::vector<ParamInfo> params;
+  std::vector<float> values;
+  gfx::NativeEditor editor;
+  float s = 1.0f;
+};
+
+static void testScrolledByAFinger() {
+  std::printf("-- the generic editor, taller than the screen, under a finger --\n");
+  std::string said;
+  Activity a(1001);
+  android::run(&a.a, new Told("A", &said));
+  a.toFront();
+  {
+    Generic g(a);
+    check(g.editor.isOpen() && g.editor.content()->bounds().h * g.s > 2400.0f, "it opens, with more rows than fit");
+    a.press(1070.0f, 100.0f, 1070.0f, 400.0f);
+    a.lift();
+    const float byBar = g.scrolled();
+    check(byBar > 100.0f, "a finger on the scroll bar, at the screen's very edge, moves it");
+    a.press(1070.0f, 500.0f, 1070.0f, 0.0f);
+    a.lift();
+    a.press(60.0f, 1500.0f, 60.0f, 1200.0f);
+    check(g.scrolled() > 250.0f && g.scrolled() < 350.0f, "one on a name moves the rows as far as it goes");
+    a.lift();
+    bool coasted = false;
+    for (int tries = 0; tries < 5 && !coasted; ++tries) { // a machine that stalls stops the finger
+      a.press(60.0f, 1500.0f, 60.0f, 1200.0f);
+      const float let = g.scrolled();
+      a.lift();
+      for (int i = 0; i < 5; ++i) {
+        usleep(10000);
+        frames(1);
+      }
+      coasted = g.scrolled() > let + 2.0f;
+    }
+    check(coasted, "and they run on when it lets go");
+  }
+  {
+    Generic g(a);
+    const gfx::Component& slider = *g.editor.content()->slider(6);
+    const gfx::Point at = slider.localToRoot(slider.localBounds().centre());
+    a.press(at.x * g.s, at.y * g.s, at.x * g.s + 200.0f, at.y * g.s + 60.0f);
+    a.lift();
+    check(g.scrolled() == 0.0f && g.values[6] > 0.6f, "one on a slider moves the slider, and nothing else");
+  }
+  a.stop();
+  a.destroy();
+}
+
+static void testMenusStayOnTheScreen() {
+  std::printf("-- its menus, on screens that are not 1920 by 1080 --\n");
+  std::string said;
+  Activity a(1001);
+  a.window.width = 1600;
+  a.window.height = 720;
+  g_dpi = 280;
+  g_barAtBottom = 48;
+  android::run(&a.a, new Told("A", &said));
+  a.toFront();
+  const auto place = [](gfx::NativeEditor& e, int* y, int* bottom) {
+    auto* menu = (gfx::NativeWindowAndroid*) e.popup().handle();
+    if (!menu) return false;
+    menu->desktopOrigin(nullptr, y);
+    *bottom = *y + (int) (menu->logicalHeight() * menu->scale());
+    return true;
+  };
+  int y = 0, bottom = 0;
+  gfx::ComboBox box;
+  box.setItems({"Off", "LFO", "Mod Env", "Velocity", "Key", "Pressure", "Mod Wheel"});
+  {
+    Generic g(a);
+    box.setBounds({150.0f, 320.0f, 200.0f, 24.0f});
+    g.editor.content()->onOpenComboMenu(box);
+    check(place(g.editor, &y, &bottom) && y >= 0 && bottom <= 320 * g.s, "near the bottom of a low one a menu opens upwards");
+    g.editor.popup().close();
+    box.setItems(std::vector<std::string>(60, "Item"));
+    g.editor.content()->onOpenComboMenu(box);
+    check(place(g.editor, &y, &bottom) && y >= 0 && bottom <= 720 - 48, "and a long one ends above the system's bar");
+    g.editor.popup().close();
+  }
+  a.stop();
+  a.window.width = 1080;
+  a.window.height = 2400;
+  g_dpi = 420;
+  g_barAtBottom = 0;
+  a.on.onConfigurationChanged(&a.a);
+  a.on.onStart(&a.a);
+  a.on.onNativeWindowCreated(&a.a, &a.window);
+  {
+    Generic g(a);
+    box.setItems({"Off", "LFO", "Mod Env"});
+    box.setBounds({150.0f, 600.0f, 200.0f, 24.0f});
+    g.editor.content()->onOpenComboMenu(box);
+    check(place(g.editor, &y, &bottom) && y >= (int) (624.0f * g.s), "on a tall one it opens downwards where there is room");
+  }
+  a.stop();
+  a.destroy();
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("-- android app --\n");
@@ -393,6 +534,8 @@ int main() {
   testLeftAndOpenedAtOnce();
   testDensity();
   testKeyboard();
+  testScrolledByAFinger();
+  testMenusStayOnTheScreen();
   testPageDies();
   testPageOpenedAgain();
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
