@@ -13,6 +13,8 @@
 #   * A version of two numbers, project(... VERSION 1.1), was code 1 on Android
 #     and an error on a Mac.
 #   * The web view's loader was this computer's kind, not the plugin's.
+#   * And what the SDK's own target brings: the threads library where the C
+#     library has no threads, and Android's 16 KB pages.
 #
 #   cmake -DSDK=<sdk dir> -DWORK=<scratch dir> -DGEN=<generator>
 #         [-DPLATFORM=<x64>] [-DTOOLSET=<ClangCL>] -P helper_targets.cmake
@@ -222,5 +224,42 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -P "${WORK}/loader.cmake"
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "the web view's loader is not the plugin's kind (${rc}):\n${out}")
 endif()
-message(STATUS "an Android app has its page, a Mac's bundles are their vendor's, and a setting "
-               "reaches every compile of the plugin")
+
+# ── What the SDK's own target brings ──
+# Added in one folder and used in the one beside it. Told that the C library
+# has no threads, as before glibc 2.34, which only a system with pthreads
+# can be; and that it is Android.
+file(WRITE "${WORK}/whole/CMakeLists.txt" "cmake_minimum_required(VERSION 3.21)
+project(Whole LANGUAGES CXX)
+set(SONORE_GUI OFF)
+if(AS_ANDROID)
+  set(WIN32 FALSE)
+  set(APPLE FALSE)
+  set(UNIX TRUE)
+  set(ANDROID TRUE)
+endif()
+add_subdirectory(framework)
+add_subdirectory(program)
+")
+file(WRITE "${WORK}/whole/framework/CMakeLists.txt" "add_subdirectory(\"${SDK}\" sdk)\n")
+file(WRITE "${WORK}/whole/program/main.cpp" "int main() {}\n")
+file(WRITE "${WORK}/whole/program/CMakeLists.txt" "add_executable(program main.cpp)
+target_link_libraries(program PRIVATE sonore_sdk)
+get_target_property(libraries sonore_sdk INTERFACE_LINK_LIBRARIES)
+get_target_property(options sonore_sdk INTERFACE_LINK_OPTIONS)
+message(STATUS \"it brings: \${libraries} \${options}\")
+")
+function(_sdk_brings name expected)
+  string(REPLACE "-S;${WORK};" "-S;${WORK}/whole;" whole "${configure}")
+  execute_process(COMMAND ${whole} -B "${WORK}/whole/${name}" ${ARGN}
+                  RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+  if(NOT rc EQUAL 0 OR NOT out MATCHES "it brings: [^\r\n]*${expected}")
+    message(FATAL_ERROR "with ${ARGN}, sonore_sdk does not bring ${expected} (${rc}):\n${out}")
+  endif()
+endfunction()
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+  _sdk_brings(threads "-l?pthread" -DCMAKE_HAVE_LIBC_PTHREAD=OFF)
+endif()
+
+message(STATUS "an Android app has its page, a Mac's bundles are their vendor's, a setting reaches "
+               "every compile of the plugin, and each system gets its own version, loader and libraries")
