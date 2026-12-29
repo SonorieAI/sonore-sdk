@@ -436,6 +436,55 @@ static void testOscillator() {
     check(std::fabs(triMean) < 0.05 && triPeak <= 1.2, tmsg);
   }
 
+  // ...and centred from the FIRST cycle, not only once settled: the integrator
+  // began at 0, where a triangle at phase 0 is at -1, and every note started
+  // with a peak of 1.77 around a mean of 0.78.
+  {
+    const auto firstCycle = [&](sonore::Oscillator& osc, double hz, double* mean, double* peak) {
+      const int cycle = (int) (sr / hz + 0.5);
+      double sum = 0.0;
+      for (int i = 0; i < cycle; ++i) {
+        const double v = osc.triangle();
+        sum += v;
+        *peak = std::fmax(*peak, std::fabs(v));
+      }
+      *mean = std::fmax(*mean, std::fabs(sum / cycle));
+    };
+    double mean = 0.0, peak = 0.0;
+    for (const double hz : {41.2, 440.0, 3520.0})
+      for (const float from : {0.0f, 0.25f, 0.6f}) {
+        sonore::Oscillator osc;
+        osc.setSampleRate((float) sr);
+        osc.setFreq((float) hz);
+        osc.reset(from);
+        firstCycle(osc, hz, &mean, &peak);
+      }
+    char tmsg[170];
+    std::snprintf(tmsg, sizeof(tmsg), "a triangle's first cycle after reset() is centred too: mean "
+                  "%.3f at worst, peak %.2f", mean, peak);
+    check(mean < 0.03 && peak <= 1.0, tmsg);
+
+    // The same for a voice that comes to the triangle from another shape: the
+    // integrator still held where the last triangle had left it.
+    mean = peak = 0.0;
+    for (int k = 0; k < 40; ++k) {
+      sonore::Oscillator osc;
+      osc.setSampleRate((float) sr);
+      osc.setFreq(300.0f);
+      for (int i = 0; i < 500; ++i) osc.triangle();
+      for (int i = 0; i < 1000 + 4 * k; ++i) osc.saw();
+      firstCycle(osc, 300.0, &mean, &peak);
+    }
+    std::snprintf(tmsg, sizeof(tmsg), "...and after a change of shape: mean %.3f at worst, peak %.2f",
+                  mean, peak);
+    check(mean < 0.03 && peak <= 1.0, tmsg);
+
+    sonore::Oscillator still;
+    still.setFreq(0.0f);
+    still.reset();
+    check(still.triangle() == 0.0f, "a triangle with no frequency yet is silent");
+  }
+
   // polyBLEP is the whole reason the aliasing gate can pass on a synth: at a
   // high note, a naive saw folds energy back into the audio band. Compare the
   // two directly at the SAME frequency by measuring a bin where an alias lands.
@@ -9197,6 +9246,66 @@ static void testStreamedSampler() {
                 frames, worst, (unsigned long long) streamer.underrunFrames());
     check(worst == 0.0, "a voice playing from disk sounds identical to one playing from memory");
     check(streamer.underrunFrames() == 0, "…without underrunning");
+  }
+
+  // ── A worker that is late ─────────────────────────────────────────────────
+  //
+  // Every tap of every channel asked for the missing frames again, a thousand
+  // at a time: the voice took seven times as long as one that plays, and the
+  // counter went up by 145,408 for each frame that was silent.
+  {
+    SampleData resident;
+    resident.interleaved = source.data();
+    resident.numFrames = kFrames;
+    resident.numChannels = 2;
+    resident.sampleRate = 48000.0;
+    resident.rootNote = 60;
+    SampleStreamer streamer;
+    streamer.open(kPath);
+    SampleData streamed = resident;
+    streamed.interleaved = nullptr;
+    streamed.streamer = &streamer;
+
+    SampleVoice a, b;
+    a.setSampleRate(48000.0);
+    b.setSampleRate(48000.0);
+    a.setSample(&resident);
+    b.setSample(&streamed);
+    a.noteOn(72);
+    b.noteOn(72);
+    renderVoice(a, nullptr, 500);
+    double heard = 0.0;
+    for (const float y : renderVoice(b, nullptr, 500)) heard += std::fabs((double) y);
+    char late[170];
+    std::snprintf(late, sizeof(late), "a voice whose frames are not there is silent, and 500 frames of "
+                  "that are %llu underruns", (unsigned long long) streamer.underrunFrames());
+    check(heard == 0.0 && streamer.underrunFrames() == 500, late);
+
+    // What was missing is not missing for longer than it is: the first frame
+    // after the worker has caught up plays, and so does a note started again
+    // before the voice had moved on.
+    streamer.service((uint64_t) b.position());
+    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) && streamer.underrunFrames() == 500,
+          "...and it plays from the first frame after the worker has caught up");
+    SampleStreamer again;
+    again.open(kPath);
+    streamed.streamer = &again;
+    b.setSample(&streamed);
+    a.noteOn(67);
+    b.noteOn(67);
+    const float missed = b.renderChannel(0);
+    again.seek(0);
+    b.noteOn(67);
+    check(missed == 0.0f && renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) &&
+              again.underrunFrames() == 1,
+          "...as does a note started again once it has");
+
+    // A closed file has no frames at all, which is not the end of the file.
+    again.close();
+    b.setSample(&streamed);
+    b.noteOn(67);
+    renderVoice(b, nullptr, 20);
+    check(again.underrunFrames() == 21, "...and a voice whose file was closed is counted, not only silent");
   }
 
   // ── Transposed, so the read is not one frame per frame ────────────────────

@@ -1510,6 +1510,52 @@ void testVideoFromElsewhere() {
     check(!film.reader.setAudioFormat(48000, 4) && !film.reader.lastError().empty(), "...and to four, which it is not, refused");
   }
 }
+
+/** Seeking about in an HEVC film. The decoder of Windows, working on several
+ *  pictures at once, had its threads wait for each other after some of the
+ *  seeks -- in this film after 37 to 234 of them -- and readFrame() waited for
+ *  them, for good. */
+void testSeeksInHevc() {
+  std::printf("\nVideoReader, seeking about in HEVC\n");
+  SmallFilm film("seeks.mp4", fromHex(mp4files::kSmallHevc));
+  if (!film.opened) return; // no decoder for it here
+  double white = 0.0;
+  const std::vector<double> times = frameTimes(film.reader, &white);
+  check(times.size() == 24, "a small HEVC film has its 24 frames");
+  constexpr int kSeeks = 600;
+  std::atomic<int> done{0};
+  int wrong = 0;
+  std::thread worker([&] {
+    detail::mf::ComScope com(COINIT_MULTITHREADED);
+    VideoReader reader;
+    if (!reader.open(film.path)) return;
+    Bitmap frame;
+    unsigned random = 12345;
+    for (; done < kSeeks; ++done) {
+      random = random * 1664525u + 1013904223u;
+      const double to = 0.96 * ((random >> 8) % 1000) / 1000.0;
+      double before = -1.0, t = 0.0;
+      reader.seek(to);
+      for (int i = 0; i < 3 && reader.readFrame(frame, &t); ++i, before = t)
+        if (t <= before || (i == 0 && std::fabs(t - to) > 0.021)) ++wrong;
+    }
+  });
+  // Still, for twenty seconds: it does not come back.
+  for (int last = 0, still = 0; done < kSeeks && still < 2000; last = done) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    still = done == last ? still + 1 : 0;
+  }
+  char said[160];
+  std::snprintf(said, sizeof(said), "...and each of %d seeks comes back (%d did)", kSeeks, done.load());
+  check(done == kSeeks, said);
+  if (done < kSeeks) {
+    std::printf("\nMODULES TESTS FAILED\n");
+    TerminateProcess(GetCurrentProcess(), 1); // Media Foundation does not end with that thread in it
+  }
+  worker.join();
+  std::snprintf(said, sizeof(said), "...with the frame of its time, and the next ones in order (%d wrong)", wrong);
+  check(wrong == 0, said);
+}
 #endif
 
 void testVideo() {
@@ -1545,6 +1591,7 @@ void testVideo() {
   testVideoComponent(file);
   testVideoDeletedAtItsEnd(file);
   testVideoFromElsewhere();
+  testSeeksInHevc();
   pathio::remove(file.c_str());
 #else
   std::printf("  SKIPPED video decoding: there is none on this platform\n");
