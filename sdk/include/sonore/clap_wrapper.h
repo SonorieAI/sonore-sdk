@@ -6195,6 +6195,9 @@ inline bool guiSetParent(const clap_plugin_t* plugin, const clap_window_t* windo
   inst->guiParentHandle = parent; // a parked editor re-attaches here on show
   inst->webviewParked = false;
   inst->guiHiddenAtMs = 0;
+  // The page in the window before this one, if any: create() leaves a webview
+  // that is up where it is, and the new window stayed empty.
+  inst->webview.destroy();
   const bool webOk = attachWebviewTo(inst, parent, w, h);
   if (webOk) return true;
 
