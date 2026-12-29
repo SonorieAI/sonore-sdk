@@ -2183,6 +2183,21 @@ int main(int argc, char** argv) {
         const double atNote = steepest(half - 1, half + 100), itsOwn = steepest(2 * half - 4800, 2 * half);
         std::printf("  ---- the largest step at a louder legato note is %.2f of that note's own ----\n", atNote / itsOwn);
         check(atNote < 0.6 * itsOwn, "and its velocity is glided to: no step in the level where it starts");
+
+        // Velocity on the level as well, a loud note and then a soft one. The
+        // same line with both loud, divided out, leaves the gain alone.
+        events.addParam(ids[0], 3.0, 0);
+        events.addParam(ids[1], 4.0, 0);
+        plugin->process(plugin, &process);
+        const std::vector<float> softer = line(36, 1.0, 38, 0.2), loud = line(36, 1.0, 38, 1.0);
+        float peak = 0.0f;
+        for (const float x : loud) peak = std::max(peak, std::fabs(x));
+        double jump = 0.0;
+        for (size_t i = half; i < half + 1000; ++i)
+          if (std::fabs(loud[i]) > 0.1f * peak && std::fabs(loud[i - 1]) > 0.1f * peak)
+            jump = std::max(jump, std::fabs((double) softer[i] / loud[i] - (double) softer[i - 1] / loud[i - 1]));
+        std::printf("  ---- Velocity -> Level: the gain moves by at most %.4f a sample at a softer legato note ----\n", jump);
+        check(jump > 0.0 && jump < 0.01, "...nor with a route from it to the level");
         events.addParam(mode, wasMode, 0);
         events.addParam(cutoff, wasCutoff, 0);
         events.addParam(resonance, wasResonance, 0);

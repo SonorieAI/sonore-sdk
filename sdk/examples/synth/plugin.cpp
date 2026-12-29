@@ -174,9 +174,8 @@ struct Voice {
    *  voice manager brings back what the host gave a key returned to. */
   void legatoTo(int note, float vel) {
     velocity = vel; // glided to in render(): the voice is sounding, and a step is a click
-    // Its own velocity and key to the matrix as well, or a route from either
-    // stays where the line's first note put it.
-    mod.setSource(kSrcVelocity, vel);
+    // Its own key to the matrix as well, or a route from it stays where the
+    // line's first note put it. The velocity gets there in modulate().
     mod.setSource(kSrcKey, (float) (note - 60) / 48.0f);
     if (glides) glide.glideTo((float) note);
     else glide.jumpTo((float) note);
@@ -292,6 +291,9 @@ private:
     }
     mod.setSource(kSrcLfo, lfo.next());
     mod.setSource(kSrcModEnv, modEnv.getNextSample());
+    // As far as it has glided: a legato note's own, and a route from it to the
+    // level or the pan does not bring back the step the glide took out.
+    mod.setSource(kSrcVelocity, velocitySm.value());
     mod.process(*routing);
     modPitch = mod.offset(kDstPitch);
     const float cutoffOct = mod.offset(kDstCutoff);
