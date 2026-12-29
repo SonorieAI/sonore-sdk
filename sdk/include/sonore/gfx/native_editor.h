@@ -123,6 +123,20 @@ inline void refreshDisplays(void* owner) {
 #endif
 #endif
 }
+
+/** Where row `row` of the list somebody was shown is in the list there is now:
+ *  the same place while nothing has changed, else the item that says the same
+ *  -- the second of two that do, if it was the second -- or -1 when that has
+ *  gone. */
+inline int rowNow(const std::vector<std::string>& shown, int row, const std::vector<std::string>& now) {
+  if (row < 0 || (size_t) row >= shown.size()) return -1;
+  if (now == shown) return row;
+  const std::string& picked = shown[(size_t) row];
+  auto before = std::count(shown.begin(), shown.begin() + row, picked);
+  for (size_t i = 0; i < now.size(); ++i)
+    if (now[i] == picked && before-- == 0) return (int) i;
+  return -1;
+}
 } // namespace detail
 
 /**
@@ -1146,9 +1160,13 @@ private:
     // The watch goes with the callback, when the menu closes.
     std::shared_ptr<detail::DeletionWatch> alive(new detail::DeletionWatch(target));
     const float s = editorScale();
+    // What the menu shows goes with it too: a box filled again meanwhile, as a
+    // list of devices is when one is unplugged, has something else at that row.
     popup_.show(std::move(menu), contentFont(), screenX, screenY,
-                box.bounds().h * s, screenW, screenH, [target, alive](int id) {
-                  if (id > 0 && !alive->deleted) target->setSelectedIndex(id - 1);
+                box.bounds().h * s, screenW, screenH, [target, alive, shown = items](int id) {
+                  if (id <= 0 || alive->deleted) return;
+                  const int row = detail::rowNow(shown, id - 1, target->items());
+                  if (row >= 0) target->setSelectedIndex(row);
                 }, s);
   }
 

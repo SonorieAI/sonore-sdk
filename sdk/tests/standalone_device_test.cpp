@@ -296,6 +296,44 @@ int main() {
     check(hub.changedSinceLastPush() && numbered() == wasOut, "and it is still that one when another card comes ahead of it");
   }
 
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  // Picked from the list the window was given, after a card in it has gone and
+  // before the list says so.
+  {
+    const std::string folder = alsadetail::cardsFolder();
+    Instance* inst = &app.instance;
+    installDeviceBridge(inst, hub);
+    const auto place = [](const std::vector<std::string>& list) {
+      for (size_t i = 0; i < list.size(); ++i)
+        if (list[i].find("Scarlett") != std::string::npos) return (int) i;
+      return -1;
+    };
+    // The page is told of all four; then one goes, and the Scarlett is clicked.
+    const auto clicked = [&](const char* backend, const std::vector<std::string>& left) {
+      cards(folder, {"HDMI", "Webcam", "Scarlett", "Vocoder"});
+      hub.select("system", 0, std::string());
+      hub.select("input", -1, std::string());
+      pushDevices(inst, hub);
+      sonore::BridgeMessage m;
+      m.kind = sonore::BridgeMessage::Kind::SelectDevice;
+      m.backend = backend;
+      m.index = place(m.backend == "input" ? PlatformAudioInput::listDevices() : PlatformAudio::listDevices());
+      cards(folder, left);
+      inst->webview.onMessage(m);
+    };
+    const auto isScarlett = [&](const std::string& name) { return place({name}) == 0; };
+    clicked("input", {"HDMI", "Scarlett", "Vocoder"});
+    check(app.inputOpen && isScarlett(app.audioInput.deviceName()), "the input that was picked is what opens");
+    clicked("system", {"HDMI", "Scarlett", "Vocoder"});
+    check(hub.open && isScarlett(hub.name), "and the output");
+    clicked("input", {"HDMI", "Webcam", "Vocoder"});
+    check(!app.inputOpen, "an input that has gone opens no other");
+    clicked("system", {"HDMI", "Webcam", "Vocoder"});
+    check(hub.open && hub.index == 0 && plays(), "nor does an output, and what was playing goes on");
+    inst->webview.onMessage = nullptr;
+  }
+#endif
+
   // The plugin's own notes, on a synth, when the output they were timed by goes.
   {
     struct Synth : public sonore::midiout::Sink {

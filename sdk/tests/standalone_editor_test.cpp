@@ -121,6 +121,64 @@ int main() {
         "the panel opens, and says nothing is playing");
 
 #if defined(SONORE_X11_HEADERS)
+  // A keyboard goes away while the list with it in is on the screen. Nothing
+  // has these numbers, so none opens: what is asked for is what is looked at.
+  {
+    const std::string file = "/tmp/sonore_editor_keys_" + std::to_string((long) getpid());
+    const std::string before = sonore::alsaseqdetail::clientsFile();
+    sonore::alsaseqdetail::clientsFile() = file;
+    const auto plug = [&](const std::vector<const char*>& names) {
+      if (std::FILE* f = std::fopen(file.c_str(), "w")) {
+        for (size_t i = 0; i < names.size(); ++i)
+          std::fprintf(f, "Client %d : \"%s\" [Kernel Legacy]\n  Port   0 : \"%s\" (RWeX) [In/Out]\n",
+                       99000 + (int) i, names[i], names[i]);
+        std::fclose(f);
+      }
+    };
+    sonore::gfx::ComboBox& box = hub.shell->midiBox();
+    const auto row = [&](const char* name) {
+      for (size_t i = 0; i < box.items().size(); ++i)
+        if (box.items()[i] == name) return (int) i;
+      return -1;
+    };
+    const auto shown = [&](const char* name, bool there) {
+      for (int i = 0; i < 20 && (row(name) >= 0) != there; ++i) wait();
+      return (row(name) >= 0) == there;
+    };
+    plug({"Pads", "Keys", "Drums"});
+    bool ok = shown("Keys", true);
+    box.onOpenMenu(box);
+    sonore::gfx::PopupWindow& menu = inst->nativeEditor.popup();
+    const int clicked = row("Keys") + 1;
+    plug({"Keys", "Drums"});
+    ok = ok && shown("Pads", false) && menu.isOpen() && menu.content();
+    if (ok) menu.content()->dismissWith(clicked);
+    wait();
+    check(ok && app.midiListed == "Keys", "a keyboard picked from an open menu is the one the menu said");
+
+    plug({"Pads", "Keys", "Drums"});
+    ok = shown("Pads", true);
+    const int at = row("Keys");
+    plug({"Keys", "Drums"}); // which the list says nothing of yet
+    app.midiListed.clear();
+    box.setSelectedIndex(at);
+    check(ok && app.midiListed == "Keys", "and so is one picked before the list has been read again");
+
+    plug({"Pads", "Keys", "Drums"});
+    ok = shown("Pads", true);
+    app.midiListed.clear();
+    const int gone = row("Pads");
+    plug({"Keys", "Drums"});
+    box.setSelectedIndex(gone);
+    check(ok && app.midiListed.empty() && row("Pads") < 0 && box.selectedText() == "None",
+          "one that has gone is no other, and the list says so");
+    stopMidi(app);
+    sonore::alsaseqdetail::clientsFile() = before;
+    std::remove(file.c_str());
+  }
+#endif
+
+#if defined(SONORE_X11_HEADERS)
   // The window manager gives the keyboard to the window; the typing goes to
   // the editor inside it.
   x.XSetInputFocus(display, window, 1 /*RevertToPointerRoot*/, CurrentTime);
