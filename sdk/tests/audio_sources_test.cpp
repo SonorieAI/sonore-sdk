@@ -2252,8 +2252,14 @@ void testLoopingNearTheEnd() {
   struct Watched : SlowSource {
     using SlowSource::SlowSource;
     mutable std::atomic<int> asked{0};
+    mutable std::atomic<int64_t> lookedAt{0}; ///< the first look since this was 0
+    static int64_t now() { return (int64_t) Clock::now().time_since_epoch().count(); }
     bool isLooping() const override {
-      if (std::this_thread::get_id() != testThread) asked.fetch_add(1);
+      if (std::this_thread::get_id() != testThread) {
+        int64_t none = 0;
+        lookedAt.compare_exchange_strong(none, now());
+        asked.fetch_add(1);
+      }
       return SlowSource::isLooping();
     }
   };
@@ -2271,14 +2277,18 @@ void testLoopingNearTheEnd() {
     std::this_thread::sleep_for(std::chrono::milliseconds(60)); // read, and napping
     double soonest = 1e9;
     for (int k = 0; k < 8; ++k) {
-      int seen = watched.asked.load();
+      const int seen = watched.asked.load();
       spinUntil([&] { return watched.asked.load() != seen; }); // it has just looked: a whole nap ahead
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
-      seen = watched.asked.load();
+      watched.lookedAt.store(0);
       const auto from = Clock::now();
       control->setLooping(k % 2 == 0);
-      spinUntil([&] { return watched.asked.load() != seen; });
-      soonest = (std::min)(soonest, microsSince(from));
+      // Asleep, and the reader says when it was: spun for, on a machine with
+      // one core to spare, the wait itself kept the reader off it for the 10 ms
+      // macOS gives a thread at a time.
+      while (watched.lookedAt.load() == 0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+      const Clock::duration took = Clock::duration(watched.lookedAt.load()) - from.time_since_epoch();
+      soonest = (std::min)(soonest, std::chrono::duration<double, std::micro>(took).count());
       std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
     checkf(soonest < 8000.0, "looping switched on %s: the reader looks at once, not at its next poll (%.1f ms)",
@@ -2473,12 +2483,17 @@ void stuckAndStop(const char* what) {
   std::_Exit(1);
 }
 
+constexpr long kEnoughHandOvers = 50;
+
 /** Run `pull` on one thread and `control` on another until each has done
- *  `enough` rounds. Neither moving for 800 ms is a deadlock: reported as
- *  `stuck`, and the run ends there. */
+ *  `enough` rounds and there were more than kEnoughHandOvers `handOvers`, or
+ *  20 s went by without: where the two take turns on one core, a tenth of a
+ *  second can pass with every block falling between a setSource() and its
+ *  start(). Neither moving for 800 ms is a deadlock: reported as `stuck`, and
+ *  the run ends there. */
 template <typename Pull, typename Control>
 void runTogether(Pull pull, Control control, long enough, std::atomic<long>& pulls, std::atomic<long>& controls,
-                 const char* stuck) {
+                 const std::atomic<long>& handOvers, const char* stuck) {
   std::atomic<bool> finished{false};
   std::thread audio([&] {
     while (!finished.load()) {
@@ -2494,7 +2509,9 @@ void runTogether(Pull pull, Control control, long enough, std::atomic<long>& pul
   });
   long lastPulls = -1, lastControls = -1;
   int still = 0;
-  while (pulls.load() < enough || controls.load() < enough) {
+  const auto from = Clock::now();
+  while (pulls.load() < enough || controls.load() < enough ||
+         (handOvers.load() <= kEnoughHandOvers && microsSince(from) < 20e6)) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     const bool moved = pulls.load() != lastPulls || controls.load() != lastControls;
     lastPulls = pulls.load();
@@ -2541,8 +2558,10 @@ void testHandOver() {
             transport.setSource(k % 3 == 0 ? &c : (k % 3 == 1 ? &a : &b));
             transport.start();
           },
-          2000, pulls, controls, "transport: a source setting the next while another thread does: deadlocked");
-      checkf(handOvers.load() > 50, "transport: %ld hand-overs from inside a block while another thread made %ld, "
+          2000, pulls, controls, handOvers,
+          "transport: a source setting the next while another thread does: deadlocked");
+      checkf(handOvers.load() > kEnoughHandOvers,
+             "transport: %ld hand-overs from inside a block while another thread made %ld, "
              "across %ld blocks, without a deadlock", handOvers.load(), controls.load(), pulls.load());
     }
     const int pulledReleased = a.pulledReleased + b.pulledReleased + c.pulledReleased;
@@ -2586,8 +2605,10 @@ void testHandOver() {
               player.setSource(k % 3 == 0 ? &c : (k % 3 == 1 ? &a : &b));
             }
           },
-          2000, pulls, controls, "player: a source setting the next while another thread does: deadlocked");
-      checkf(handOvers.load() > 50, "player: %ld hand-overs from inside the callback while another thread made %ld, "
+          2000, pulls, controls, handOvers,
+          "player: a source setting the next while another thread does: deadlocked");
+      checkf(handOvers.load() > kEnoughHandOvers,
+             "player: %ld hand-overs from inside the callback while another thread made %ld, "
              "across %ld callbacks, without a deadlock", handOvers.load(), controls.load(), pulls.load());
       player.audioDeviceStopped();
     }
