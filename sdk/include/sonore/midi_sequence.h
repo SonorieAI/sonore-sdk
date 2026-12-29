@@ -374,8 +374,11 @@ public:
    * can ask every block.
    */
   TransportInfo transportAt(double seconds) const {
+    // A moment on a change belongs to what starts there, also when its seconds
+    // come out the last bit short of the map's: a note's are summed another way.
+    const double reached = seconds + 1e-9 * (std::max)(1.0, seconds);
     const auto after =
-        std::upper_bound(map_.begin(), map_.end(), seconds,
+        std::upper_bound(map_.begin(), map_.end(), reached,
                          [](double time, const MapPoint& p) { return time < p.seconds; });
     const MapPoint p = after == map_.begin() ? MapPoint{} : *(after - 1);
 
