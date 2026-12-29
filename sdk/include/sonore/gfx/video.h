@@ -1209,8 +1209,9 @@ private:
       if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) changed = true;
       if (!sample) continue;
       start = timeInFilm(time, soundStart_);
-      // What is before the beginning is all at time 0, and told by its length.
-      if (time <= 0) start -= soundBefore_;
+      // What is before the beginning is all at time 0, or a little before it
+      // where a resampler holds some back, and told by its length alone.
+      if (time <= 0 && soundBefore_ > 0.0) start = soundStart_.at - soundBefore_;
       if (changed) {
         // Of AAC at 24 kHz and below the decoder guesses twice the rate and two
         // channels until it has seen a frame. Where that is what was asked for,
@@ -1609,6 +1610,19 @@ private:
     if (worker_.joinable()) worker_.join();
   }
 
+  /** For a seek to where no frame begins any more, as the end of the file is:
+   *  the last one, which is on screen there. Looked for further back each time,
+   *  since a soundtrack can go on after it. */
+  static bool readLastFrame(VideoReader& reader, double target, Bitmap& frame, double* time) {
+    bool got = false;
+    for (double back = 0.1; !got && back < 10.0 && reader.lastError().empty(); back *= 4.0) {
+      if (!reader.seek(target - back)) break;
+      while (reader.readFrame(frame, time)) got = true;
+      if (back >= target) break;
+    }
+    return got;
+  }
+
   void run() {
     mf::ComScope com(COINIT_MULTITHREADED);
     VideoReader reader;
@@ -1655,7 +1669,7 @@ private:
         closeGate();
         lock.unlock();
         bool got = reader.seek(target);
-        if (got) got = reader.readFrame(pending, &pendingTime);
+        if (got) got = reader.readFrame(pending, &pendingTime) || readLastFrame(reader, target, pending, &pendingTime);
         lock.lock();
         havePending = false;
         atEnd = !got;

@@ -1017,6 +1017,11 @@ void testVideoComponent(const std::string& file) {
   v.setPlayPosition(0.1);
   idle(100);
   check(settlesAt(0.5, Hue::Green), "...and after two in a row, the second one's frame stays");
+#if defined(_WIN32)
+  // No frame begins there, and the picture stayed as it was.
+  check(settlesAt(v.videoDuration(), Hue::Blue), "...and one to the very end shows the last frame");
+  check(settlesAt(0.5, Hue::Green), "...and back again");
+#endif
 
   v.play();
 #if defined(__APPLE__)
@@ -1322,6 +1327,12 @@ void testVideoFromElsewhere() {
       std::snprintf(said, sizeof(said), "...and the click with it, read from %.2f s: %.4f", from, click);
       check(std::fabs(click - e.event) < 0.001, said);
     }
+    // Through a resampler, which holds back the first of it: that was taken
+    // off twice, of a track whose times have its run-up off already.
+    const std::vector<float> all = film.sound(44100, 1), later = film.sound(44100, 1, 0.3);
+    if (all.empty()) continue;
+    std::snprintf(said, sizeof(said), "...and at another rate, %zu samples and %zu from 0.3 s on", all.size(), later.size());
+    check(std::abs((long) all.size() - 13230 - (long) later.size()) <= 8, said);
   }
 
   // Of AAC at 24 kHz the decoder first says 48 kHz stereo. Asked for just that,
