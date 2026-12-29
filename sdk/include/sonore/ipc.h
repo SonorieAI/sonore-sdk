@@ -478,14 +478,7 @@ private:
 
   /** Before looking for a client: one that has gone and left something nobody
    *  read is not it. */
-  void giveUpClientThatLeft() {
-    bool left;
-    {
-      std::lock_guard<std::mutex> state(stateMutex_);
-      left = clientLeft_;
-    }
-    if (left) broken();
-  }
+  void giveUpClientThatLeft() { broken(true); }
 
   /**
    * The other side has gone. An opener is finished. A creator goes back to
@@ -493,11 +486,13 @@ private:
    * (they see "busy") until it is told to connect again, so waiting for the
    * next read to do that left the next client knocking at a closed door.
    * Only the first to notice acts: the reader and the writer may both see it.
+   * With onlyIfItLeft, nothing unless clientLeft_ -- looked at under these
+   * locks, or it could end the next client, which the reader has let in since.
    */
-  int broken() {
+  int broken(bool onlyIfItLeft = false) {
     std::lock_guard<std::mutex> connecting(connectMutex_);
     std::lock_guard<std::mutex> state(stateMutex_);
-    if (!connected_) return -1;
+    if (!connected_ || (onlyIfItLeft && !clientLeft_)) return -1;
     connected_ = false;
     clientLeft_ = false;
     if (!server_ || cancelled_) return -1;
@@ -1622,8 +1617,11 @@ public:
     // the connection would own itself.)
     connection->onMade = [this, launch, timeout, weak = std::weak_ptr<ipcdetail::KeepAliveConnection>(connection)] {
       std::lock_guard<std::mutex> lock(launch->mutex);
+      // Before the connection is held: given up, this could be the last to let
+      // it go, and it and this function would end here, under the lock above.
+      if (launch->givenUp) return;
       const auto made = weak.lock();
-      if (launch->givenUp || !made) return;
+      if (!made) return;
       made->startPinging(timeout);
       {
         std::lock_guard<std::mutex> own(mutex_);
