@@ -103,8 +103,8 @@ target_include_directories(MyPlugin PRIVATE third_party/include)
 target_link_libraries(MyPlugin PRIVATE mylib)
 ```
 
-One of the formats has to have that name; on another format's target
-(`MyPluginVST3`) a setting reaches no code. A target made by one of the
+The CLAP, the VST3, the Audio Unit or the LV2 has to have that name; on another
+of those (`MyPluginVST3`) a setting reaches no code. A target made by one of the
 single-format helpers, and the standalone, take their own. For all of them at
 once, and for a phone, where there is no `MyPlugin` target, write
 `add_compile_definitions(MY_EDITION=2)`, `include_directories(...)` and

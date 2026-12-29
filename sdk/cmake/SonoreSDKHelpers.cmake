@@ -136,13 +136,19 @@ function(_sonore_same_settings NAMED COMPILED SCOPE)
   target_include_directories(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},INCLUDE_DIRECTORIES>")
   target_compile_options(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},COMPILE_OPTIONS>")
   target_compile_features(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},COMPILE_FEATURES>")
+  _sonore_same_libraries(${NAMED} ${COMPILED} ${SCOPE})
+endfunction()
+
+# The libraries and their folders alone, for a target that links the object and
+# compiles nothing.
+function(_sonore_same_libraries NAMED LINKED SCOPE)
   # NAMED links the object itself, which must not link itself in turn. Unlike
-  # the rest, this property is handed over with its expressions unread, and
-  # "debug a optimized b" is one.
+  # the other properties, this one is handed over with its expressions unread,
+  # and "debug a optimized b" is one.
   string(REGEX REPLACE "([.+])" "[\\1]" _objects "${NAMED}_objects")
-  target_link_libraries(${COMPILED} ${SCOPE}
+  target_link_libraries(${LINKED} ${SCOPE}
     "$<FILTER:$<TARGET_GENEX_EVAL:${NAMED},$<TARGET_PROPERTY:${NAMED},LINK_LIBRARIES>>,EXCLUDE,^${_objects}$>")
-  target_link_directories(${COMPILED} ${SCOPE} "$<TARGET_PROPERTY:${NAMED},LINK_DIRECTORIES>")
+  target_link_directories(${LINKED} ${SCOPE} "$<TARGET_PROPERTY:${NAMED},LINK_DIRECTORIES>")
 endfunction()
 
 # ── What a Mac bundle is called ──────────────────────────────────────────────
@@ -1084,8 +1090,9 @@ endfunction()
 #
 # A definition, an include folder, a compile option or a library put on <name>
 # afterwards -- target_compile_definitions(MyPlugin PRIVATE PRO=1) -- goes to
-# all of those compiles too, so <name> has to be one of the formats' targets.
-# On another format's it reaches no code: the object is every format's.
+# all of those compiles too, so <name> has to be the CLAP's, the VST3's, the
+# AU's or the LV2's target. On another of those four it reaches no code, as the
+# object is all of theirs; on the AUv3's or the AAX's it is for that one alone.
 #
 # BUNDLE_ID is who the bundles are to macOS: the Audio Units take it as it is,
 # and the CLAP, the VST3 and the AAX with .clap, .vst3 and .aax after it.
@@ -1240,6 +1247,17 @@ function(sonore_add_plugin NAME)
   if(NAME STREQUAL ARG_CLAP OR NAME STREQUAL ARG_VST3 OR NAME STREQUAL ARG_AU OR NAME STREQUAL ARG_LV2)
     _sonore_same_settings(${NAME} ${_obj} PUBLIC)
     set_property(TARGET ${NAME} APPEND PROPERTY SONORE_PAGE_ALSO_ON ${_obj})
+    # On each format itself too, not through the object alone: CMake gives an
+    # OBJECT library's code only to what links it directly, and a VST3 without
+    # it built on Linux and did not load.
+    foreach(_format ${ARG_CLAP} ${ARG_VST3} ${ARG_AU} ${ARG_LV2})
+      if(NOT _format STREQUAL NAME)
+        _sonore_same_libraries(${NAME} ${_format} PRIVATE)
+      endif()
+    endforeach()
+    if(ARG_LV2)
+      _sonore_same_libraries(${NAME} ${ARG_LV2}_ttlgen PRIVATE)
+    endif()
     foreach(_own ${ARG_AUV3} ${ARG_AAX})
       if(TARGET ${_own})
         _sonore_same_settings(${NAME} ${_own} PRIVATE)

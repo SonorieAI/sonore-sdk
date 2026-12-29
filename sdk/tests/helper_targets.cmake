@@ -102,6 +102,8 @@ endif()
 # Every name of `on` has what is put on `named` after the call, as the build
 # files are written with it; and none has what is the helpers' own: the format
 # that target is, or the header of a page made for it, which is missing here.
+# The names after `on` compile nothing, and link the library themselves: through
+# the object of the plugin alone they would miss the code of an OBJECT library.
 function(_settings_reach system calls named on)
   file(WRITE "${WORK}/as.cmake" "${calls}
 add_library(core_library INTERFACE)
@@ -111,7 +113,7 @@ target_compile_definitions(${named} PRIVATE EDITION=1 [==[NAMED=\"a, b\"]==])
 target_include_directories(${named} PRIVATE \"\${CMAKE_CURRENT_SOURCE_DIR}/the headers\")
 target_compile_options(${named} PRIVATE -DOPTION=1)
 target_link_directories(${named} PRIVATE \"\${CMAKE_CURRENT_SOURCE_DIR}/the libraries\")
-foreach(t ${on})
+foreach(t ${on} ${ARGN})
   file(GENERATE OUTPUT \"\${CMAKE_BINARY_DIR}/\${t}.\$<CONFIG>.txt\" CONTENT \"
 \$<TARGET_PROPERTY:\${t},COMPILE_DEFINITIONS>
 \$<TARGET_PROPERTY:\${t},INCLUDE_DIRECTORIES>
@@ -126,14 +128,18 @@ endforeach()
   if(NOT rc EQUAL 0)
     message(FATAL_ERROR "on ${system}, after ${calls} (${rc}):\n${out}")
   endif()
-  foreach(t IN LISTS on)
+  foreach(t IN LISTS on ARGN)
     file(GLOB written "${WORK}/${system}/${t}.*.txt")
     if(NOT written)
       message(FATAL_ERROR "nothing was written about ${t}:\n${out}")
     endif()
     list(GET written 0 written)
     file(READ "${written}" has)
-    foreach(wanted "EDITION=1" "NAMED=\"a, b\"" "FROM_CORE=1" "/the headers" "-DOPTION=1" "/the libraries" "core_library")
+    set(all "EDITION=1" "NAMED=\"a, b\"" "FROM_CORE=1" "/the headers" "-DOPTION=1" "/the libraries" "core_library")
+    if(NOT t IN_LIST on)
+      set(all "core_library")
+    endif()
+    foreach(wanted IN LISTS all)
       string(FIND "${has}" "${wanted}" at)
       if(at EQUAL -1 OR has MATCHES "[$]<")
         message(FATAL_ERROR "on ${system}, after ${calls}\n${wanted} on ${named} did not reach ${t}, which has:${has}")
@@ -149,7 +155,8 @@ endforeach()
 endfunction()
 _settings_reach(UNIX "sonore_add_lv2(One SOURCES plugin.cpp)
 sonore_add_ui(One DIR ui ENTRY index.html)" One "One;One_ttlgen")
-_settings_reach(UNIX "sonore_add_plugin(One SOURCES plugin.cpp CLAP One VST3 OneVST3 LV2 OneLV2 UI_DIR ui)" One "One_objects")
+_settings_reach(UNIX "sonore_add_plugin(One SOURCES plugin.cpp CLAP One VST3 OneVST3 LV2 OneLV2 UI_DIR ui)" One "One_objects"
+  OneVST3 OneLV2 OneLV2_ttlgen)
 _settings_reach(APPLE "sonore_add_plugin(One SOURCES plugin.cpp CLAP One AUV3 OneAUv3 BUNDLE_ID com.acme.one
   AU_SUBTYPE Oneo AU_MANUFACTURER Manu AU_VENDOR V)" One "One_objects;OneAUv3")
 # Avid's SDK is not here: files of the names the helper takes from it.
