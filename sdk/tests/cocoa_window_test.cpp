@@ -683,6 +683,25 @@ static void testPopup() {
     popup.close();
     if (round == 0) check(dismissed == 0, "and nothing is said when its owner does");
   }
+
+  // The screens have changed since the editor opened: the list is still one,
+  // far from the control and from any screen there is.
+  Display before;
+  before.bounds = before.workArea = sonore::gfx::Rect(-20000.0f, -20000.0f, 200.0f, 150.0f);
+  before.isMain = true;
+  Displays::set({before});
+  const Rect2 main = rectOf(msg<id>(msg<id>(cls("NSScreen"), sel("screens")), sel("objectAtIndex:"), 0ul), "frame");
+  const int x = (int) (main.size.width / 2.0), y = (int) (main.size.height / 2.0);
+  PopupMenu menu;
+  menu.addItem(1, "Sine");
+  PopupWindow after;
+  after.show(menu, Font(), (float) x, (float) y, 24.0f, 0.0f, 0.0f, [](int) {});
+  Rect2 frame{};
+  if (after.isOpen()) frame = rectOf(msg<id>((id) after.handle(), sel("window")), "frame");
+  const int atX = (int) frame.origin.x;
+  const int atY = (int) (main.origin.y + main.size.height - frame.origin.y - frame.size.height);
+  check(after.isOpen() && atX == x && atY == y + 24, "the first menu after the screens change opens under its control");
+  after.close();
 }
 
 static BOOL g_retina = NO;

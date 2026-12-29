@@ -620,6 +620,31 @@ static void testSectionsAndTheScrollBar() {
   check(view->isVerticalBarVisible(), "and opened again the bar is back");
 }
 
+// ── A menu after the monitors have changed ───────────────────────────────────
+
+static void testMenuAfterTheScreensChanged() {
+  std::printf("\n-- a menu after the screens changed --\n");
+  // The list as it was when the editor opened: one small screen, and the
+  // anchor is on none of it now.
+  Display before;
+  before.bounds = before.workArea = Rect(0.0f, 0.0f, 200.0f, 150.0f);
+  before.isMain = true;
+  Displays::set({before});
+  const int x = GetSystemMetrics(SM_CXSCREEN) / 2, y = GetSystemMetrics(SM_CYSCREEN) / 2;
+  PopupMenu menu;
+  menu.addItem(1, "Sine");
+  menu.addItem(2, "Saw");
+  PopupWindow popup;
+  popup.show(menu, Font(), (float) x, (float) y, 24.0f, 0.0f, 0.0f, [](int) {}, 1.0f);
+  RECT r{};
+  GetWindowRect((HWND) popup.handle(), &r);
+  char msg[160];
+  std::snprintf(msg, sizeof(msg), "the first one opens under its control, at %ld,%ld for %d,%d", r.left, r.top,
+                x, y + 24);
+  check(popup.isOpen() && r.left == x && r.top == y + 24, msg);
+  popup.close();
+}
+
 // ── A menu that opens the next, and one the mouse was taken from ─────────────
 
 static void testMenusEndAndFollowOn() {
@@ -2588,8 +2613,10 @@ int main() {
   testReaderFocusKeepsTheKeyboard();
   testUiaProvider();
   testUiaEvents();
+  testUiaFollowsTheScale();
   testMenuOnAScaledDisplay();
   testSectionsAndTheScrollBar();
+  testMenuAfterTheScreensChanged();
   testMenusEndAndFollowOn();
   testKeyboardFocusInsideAHost();
   testAltGrTypes();

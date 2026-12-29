@@ -938,6 +938,16 @@ public:
     }
   }
 
+  /** Ask the server for every monitor again, before a menu or a tooltip is
+   *  placed. On a connection of its own: neither has a window yet. */
+  static void refreshDisplays() {
+    const x11::XlibApi& x = x11::xlib();
+    ::Display* const display = x.ok ? x.XOpenDisplay(nullptr) : nullptr;
+    if (!display) return;
+    refreshDisplays(display);
+    x.XCloseDisplay(display);
+  }
+
   /** The desktop, so a menu can be placed inside it. Zeroes when closed. */
   void screenSize(int* width, int* height) const {
     *width = 0;
@@ -1083,7 +1093,7 @@ public:
     // then uninstalled the clipboard for the editor it had opened over: copy
     // and paste in the plugin went dead after the first tooltip. A text field
     // inside a popup is served by the editor's window, which outlives it.
-    refreshDisplays();
+    refreshDisplays(display_);
     if (!isPopup_) {
       clipboardWindows().push_back(this);
       activeForClipboard() = this;
@@ -1411,11 +1421,9 @@ private:
    * panel on X is a window like any other and the SDK cannot ask where it is
    * without a second protocol.
    */
-  void refreshDisplays() {
-    if (!display_) return;
-
+  static void refreshDisplays(::Display* display) {
     struct ScreenInfo {
-      short screen_number;
+      int screen_number; // as a short, every screen came out no pixels wide
       short x_org, y_org;
       short width, height;
     };
@@ -1439,9 +1447,9 @@ private:
     }
 
     std::vector<Display> found;
-    if (query && (!active || active(display_))) {
+    if (query && (!active || active(display))) {
       int count = 0;
-      ScreenInfo* screens = query(display_, &count);
+      ScreenInfo* screens = query(display, &count);
       if (screens) {
         for (int i = 0; i < count; ++i) {
           Display d;
@@ -1460,8 +1468,9 @@ private:
     if (found.empty()) {
       // No Xinerama, or a server with one screen. The X screen's own size is
       // the honest answer.
-      int w = 0, h = 0;
-      screenSize(&w, &h);
+      const x11::XlibApi& x = x11::xlib();
+      const int screen = x.XDefaultScreen(display);
+      const int w = x.XDisplayWidth(display, screen), h = x.XDisplayHeight(display, screen);
       if (w > 0 && h > 0) {
         Display d;
         d.bounds = Rect(0.0f, 0.0f, (float) w, (float) h);
@@ -1473,7 +1482,7 @@ private:
     // X has one scale for the desktop, the one this peer's windows take
     // (desktopScale): every screen gets it. It was never set, so scaleAt()
     // said 1 on a desktop at 200%.
-    const float scale = desktopScale(display_);
+    const float scale = desktopScale(display);
     for (Display& d : found) d.scale = scale;
     if (!found.empty()) Displays::set(std::move(found));
   }

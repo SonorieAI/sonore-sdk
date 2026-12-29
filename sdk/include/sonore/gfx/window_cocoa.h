@@ -1130,8 +1130,10 @@ private:
     cocoa::keepTickingInEveryMode(timer_);
   }
 
+public:
   /**
-   * Ask Cocoa for every screen.
+   * Ask Cocoa for every screen, when a window opens and before a menu or a
+   * tooltip is placed.
    *
    * The one genuinely awkward part is the Y AXIS. Cocoa's desktop origin is the
    * BOTTOM left of the primary screen and y grows upward; everything in this
@@ -1182,6 +1184,7 @@ private:
     if (!found.empty()) Displays::set(std::move(found));
   }
 
+private:
   /** POINTS, which is what a view's frame is in. See open() for why this
    *  platform is the other way round from the other two. */
   void resized(int width, int height) {

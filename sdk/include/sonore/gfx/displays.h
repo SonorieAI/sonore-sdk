@@ -74,16 +74,15 @@ struct Display {
 /**
  * Every screen, as the peers last reported them.
  *
- * A list rather than a query, because it is asked for on every popup and a
- * platform call per menu is a round trip nobody needs -- and because a build
- * with no window still has to answer something sensible.
+ * A list rather than a query, because this header has no platform to ask, and
+ * because a build with no window still has to answer something sensible.
  */
 class Displays {
 public:
-  /** Replaced wholesale by a peer when a window opens, and whenever the
-   *  arrangement changes -- somebody plugging in a monitor mid-session is a
+  /** Replaced wholesale by a peer when a window opens, and before a menu or a
+   *  tooltip is placed -- somebody plugging in a monitor mid-session is a
    *  thing that happens, and a cached list that never updated would place menus
-   *  on a screen that is no longer there. */
+   *  on a screen that is no longer there. In between it is as it was. */
   static std::vector<Display>& all() {
     static std::vector<Display> displays = {defaultDisplay()};
     return displays;

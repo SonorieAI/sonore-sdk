@@ -465,6 +465,22 @@ static void testPopupTakesTheMouse(::Display* poster) {
   popup.close();
   check(grab() == GrabSuccess, "and lets go of it");
   XUngrabPointer(poster, CurrentTime);
+
+  // The screens have changed since the editor opened: the list is still one
+  // small one, and the control is on none of it.
+  sonore::gfx::Display before;
+  before.bounds = before.workArea = Rect(0.0f, 0.0f, 200.0f, 150.0f);
+  before.isMain = true;
+  Displays::set({before});
+  const int x = DisplayWidth(poster, DefaultScreen(poster)) / 2, y = DisplayHeight(poster, DefaultScreen(poster)) / 2;
+  popup.show(menu, sonore::gfx::Font(), (float) x, (float) y, 20.0f, 0.0f, 0.0f, [](int) {});
+  XWindowAttributes at{};
+  if (popup.isOpen()) XGetWindowAttributes(poster, (Window) (uintptr_t) popup.handle(), &at);
+  char msg[160];
+  std::snprintf(msg, sizeof(msg), "the first menu after the screens change opens under its control, at %d,%d for %d,%d",
+                at.x, at.y, x, y + 20);
+  check(popup.isOpen() && at.x == x && at.y == y + 20, msg);
+  popup.close();
   XDestroyWindow(poster, pressed);
   XSync(poster, 0);
 }
