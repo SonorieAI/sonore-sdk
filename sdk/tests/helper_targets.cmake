@@ -270,12 +270,21 @@ target_link_options(OneOfTwoVST3 PRIVATE -Wl,-z,undefs)
 set_target_properties(OneOfTwo PROPERTIES EXCLUDE_FROM_ALL ON)
 _plugins(Sanitized "")
 target_link_libraries(Sanitized PRIVATE settings)
+_plugins(Traced "")
+target_compile_options(Traced PRIVATE -fsanitize-coverage=trace-pc)
 add_subdirectory(folder)
+add_subdirectory(compiler)
 ]==])
   file(WRITE "${linked}/folder/CMakeLists.txt" [==[
 sonore_add_clap(Folder SOURCES ../plugin.cpp)
 target_compile_definitions(Folder PRIVATE CALLED_AS=)
 set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-z,undefs")
+]==])
+  # As CXX="g++ -fsanitize=undefined" sets it.
+  file(WRITE "${linked}/compiler/CMakeLists.txt" [==[
+sonore_add_clap(Compiler SOURCES ../plugin.cpp)
+target_compile_definitions(Compiler PRIVATE CALLED_AS=)
+set(CMAKE_CXX_COMPILER_ARG1 "-fsanitize=undefined")
 ]==])
   execute_process(COMMAND "${CMAKE_COMMAND}" -S "${linked}" -B "${linked}/build" -G "${GEN}" "-DSDK=${SDK}"
                   RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)

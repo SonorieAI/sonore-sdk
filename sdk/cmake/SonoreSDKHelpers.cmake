@@ -95,9 +95,10 @@ endfunction()
 # alone: the BSDs leave `environ` to the program.
 #
 # Not where the project asks for the opposite (-Wl,-z,undefs), nor with a
-# sanitizer, as clang does not put its runtime in a library but in the program.
-# Either can be set after the helper ran, on the plugin, on what it links, or
-# for a folder in CMAKE_CXX_FLAGS, so this looks when the whole project is read.
+# sanitizer or its -fsanitize-coverage, as clang does not put its runtime in a
+# library but in the program. Either can be set after the helper ran, on the
+# plugin, on what it links, or for a folder in CMAKE_CXX_FLAGS, so this looks
+# when the whole project is read. CXX="clang++ -fsanitize=address" is in ARG1.
 function(_sonore_refuse_undefined TARGET)
   set(_next ${TARGET})
   set(_seen)
@@ -106,7 +107,7 @@ function(_sonore_refuse_undefined TARGET)
     list(APPEND _seen ${_t})
     get_target_property(_folder ${_t} SOURCE_DIR)
     set(_flags)
-    foreach(_v CXX_FLAGS C_FLAGS MODULE_LINKER_FLAGS)
+    foreach(_v CXX_COMPILER_ARG1 CXX_FLAGS C_FLAGS MODULE_LINKER_FLAGS)
       get_directory_property(_is DIRECTORY "${_folder}" DEFINITION CMAKE_${_v})
       string(APPEND _flags " ${_is}")
       foreach(_config IN LISTS CMAKE_BUILD_TYPE CMAKE_CONFIGURATION_TYPES)
@@ -119,7 +120,7 @@ function(_sonore_refuse_undefined TARGET)
       get_target_property(_is ${_t} ${_p})
       string(APPEND _flags " ${_is}")
     endforeach()
-    if(_flags MATCHES "-fsanitize=|undefs|unresolved-symbols")
+    if(_flags MATCHES "-fsanitize(=|-coverage=)|undefs|unresolved-symbols")
       return()
     endif()
     # Every target its libraries name, in an expression too.
