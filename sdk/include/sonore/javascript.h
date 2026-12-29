@@ -4213,7 +4213,7 @@ public:
   }
 
   /** A call's scope: `this`, the parameters (defaults and rest included),
-   *  `arguments` if the body uses it, and the body's var declarations. */
+   *  `arguments` if the function uses it, and the body's var declarations. */
   SONORE_JS_NOINLINE ScopePtr enterFunction(FunctionObject* f, const JsVar& fnVar,
                                             const JsVar& thisValue, const JsVar* args, size_t n) {
     const FunctionCode& code = *f->code;
