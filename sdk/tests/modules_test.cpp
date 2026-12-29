@@ -1279,8 +1279,64 @@ bool seeksToEach(VideoReader& reader, const std::vector<double>& times) {
   return !times.empty();
 }
 
+/** The times Media Foundation itself gives in a file, of packets as they are and
+ *  decoded, from the start and after a seek to 0.2 s. No check: versions of
+ *  Windows differ in them, and this is what tells how. */
+void printTimesGiven(const std::string& path) {
+  for (const bool picture : {true, false})
+    for (const bool decoded : {false, true}) {
+      detail::mf::Ref<IMFSourceReader> reader;
+      detail::mf::Ref<IMFAttributes> attributes;
+      const DWORD track = picture ? (DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM : (DWORD) MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+      if (FAILED(MFCreateAttributes(attributes.put(), 1))) return;
+      attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+      if (FAILED(MFCreateSourceReaderFromURL(pathio::widen(path.c_str()).c_str(), attributes.get(), reader.put()))) return;
+      reader->SetStreamSelection((DWORD) MF_SOURCE_READER_ALL_STREAMS, FALSE);
+      if (FAILED(reader->SetStreamSelection(track, TRUE))) continue;
+      detail::mf::Ref<IMFMediaType> wanted;
+      if (decoded && SUCCEEDED(MFCreateMediaType(wanted.put()))) {
+        wanted->SetGUID(MF_MT_MAJOR_TYPE, picture ? MFMediaType_Video : MFMediaType_Audio);
+        wanted->SetGUID(MF_MT_SUBTYPE, picture ? MFVideoFormat_RGB32 : MFAudioFormat_Float);
+        if (FAILED(reader->SetCurrentMediaType(track, nullptr, wanted.get()))) continue;
+      }
+      std::printf("       Windows gives the %s%s", picture ? "picture" : "sound", decoded ? ", decoded:" : ":");
+      for (const bool sought : {false, true}) {
+        PROPVARIANT to;
+        PropVariantInit(&to);
+        to.vt = VT_I8;
+        to.hVal.QuadPart = 2000000;
+        if (sought) std::printf(", from 0.2 s");
+        if (sought && FAILED(reader->SetCurrentPosition(GUID_NULL, to))) std::printf(" refused");
+        for (int i = 0, got = 0; i < 100 && got < 6; ++i) {
+          DWORD stream = 0, flags = 0;
+          LONGLONG time = 0;
+          detail::mf::Ref<IMFSample> sample;
+          if (FAILED(reader->ReadSample(track, 0, &stream, &flags, &time, sample.put())) ||
+              (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+            break;
+          if (!sample) continue;
+          std::printf(" %.4f", (double) time / 1e7);
+          ++got;
+        }
+      }
+      std::printf("\n");
+    }
+}
+
 void testVideoFromElsewhere() {
   std::printf("\nVideoReader, on files Windows does not write itself\n");
+  // Asked of the kernel: GetVersionEx says 6.2 to a program without a manifest.
+  struct { // RTL_OSVERSIONINFOW
+    ULONG size = 0, major = 0, minor = 0, build = 0, platform = 0;
+    WCHAR pack[128] = {};
+  } version;
+  version.size = sizeof(version);
+  using GetVersion = LONG(WINAPI*)(void*);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const GetVersion getVersion =
+      ntdll ? reinterpret_cast<GetVersion>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion"))) : nullptr;
+  if (getVersion) getVersion(&version);
+  std::printf("       Windows %lu.%lu.%lu\n", version.major, version.minor, version.build);
   char said[240];
 
   // An encoder that reorders its pictures has the first one 0.08 s into the
@@ -1292,10 +1348,12 @@ void testVideoFromElsewhere() {
     uint32_t picture, sound; // where each begins, in its track's units
     size_t frames;
     double event; // when the white picture and the click are due
+    size_t before; // pictures from before the beginning, which Windows 11 gives as well where a wait is
   };
-  const Edits edits[] = {{"as the encoder left it", 0.0, 1024, 1024, 12, 0.2},
-                         {"cut at 0.12 s without encoding it again", 0.0, 1024 + 1536, 1024 + 5760, 9, 0.08},
-                         {"coming in 0.2 s late", 0.2, 1024, 1024, 12, 0.4}};
+  const Edits edits[] = {{"as the encoder left it", 0.0, 1024, 1024, 12, 0.2, 0},
+                         {"cut at 0.12 s without encoding it again", 0.0, 1024 + 1536, 1024 + 5760, 9, 0.08, 0},
+                         {"coming in 0.2 s late", 0.2, 1024, 1024, 12, 0.4, 0},
+                         {"cut and coming in late", 0.2, 1024 + 1536, 1024 + 5760, 9, 0.28, 3}};
   for (const Edits& e : edits) {
     std::vector<uint8_t> bytes = fromHex(mp4files::kReorderedMp4);
     size_t at = 0;
@@ -1306,15 +1364,19 @@ void testVideoFromElsewhere() {
       for (size_t i = 0; i < list.size() * 4; ++i) bytes[at + i] = (uint8_t) (list[i / 4] >> (24 - 8 * (i % 4)));
     }
     SmallFilm film("edits.mp4", bytes);
+    std::printf("       a film %s: %.3f s\n", e.what, film.reader.duration());
+    printTimesGiven(film.path);
     if (!film.opened) return;
     double white = 0.0;
     const std::vector<double> times = frameTimes(film.reader, &white);
     const double first = times.empty() ? -1.0 : times.front();
     std::snprintf(said, sizeof(said), "a film %s: %zu frames of %zu from %.3f s, the white one at %.3f of %.3f", e.what,
                   times.size(), e.frames, first, white, e.event);
-    check(times.size() == e.frames && std::fabs(first - e.wait) < 1e-6 && std::fabs(white - e.event) < 1e-6, said);
+    check((times.size() == e.frames || times.size() == e.frames + e.before) && std::fabs(first - e.wait) < 1e-6 && std::fabs(white - e.event) < 1e-6, said);
     check(seeksToEach(film.reader, times), "...and a seek to each frame gives that frame");
-    for (const double from : {0.0, 0.05}) {
+    // The last is 0.01 s into the sound: of a track that comes in late, the
+    // packet there has the time 0, as the one before it has.
+    for (const double from : {0.0, 0.05, e.wait + 0.01}) {
       const std::vector<float> heard = film.sound(48000, 1, from);
       if (heard.empty()) {
         std::printf("  SKIPPED its sound: %s\n", film.reader.lastError().c_str());
@@ -1333,6 +1395,18 @@ void testVideoFromElsewhere() {
     if (all.empty()) continue;
     std::snprintf(said, sizeof(said), "...and at another rate, %zu samples and %zu from 0.3 s on", all.size(), later.size());
     check(std::abs((long) all.size() - 13230 - (long) later.size()) <= 8, said);
+  }
+
+  // In fragments there are no tables to hold its times against. No check of it: on
+  // Server 2022 it was not seen what it does with these.
+  {
+    SmallFilm film("fragments.mp4", fromHex(mp4files::kReorderedFragments));
+    printTimesGiven(film.path);
+    if (!film.opened) return;
+    double white = 0.0;
+    const std::vector<double> times = frameTimes(film.reader, &white);
+    std::printf("       a film in fragments: %zu frames of 12 from %.3f of 0.000 s, the white one at %.3f of 0.200\n",
+                times.size(), times.empty() ? -1.0 : times.front(), white);
   }
 
   // Of AAC at 24 kHz the decoder first says 48 kHz stereo. Asked for just that,

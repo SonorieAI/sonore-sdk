@@ -55,9 +55,11 @@
 //
 // An MP4 or a MOV says in its edit lists where in each track the film begins:
 // a frame or two in where the encoder reorders pictures, and 21 ms in for the
-// sound of most encoders. AVFoundation goes by them. Media Foundation passes
-// over the simple ones, which are most of them, so on Windows those are read
-// here and time 0 is the film's own.
+// sound of most encoders. AVFoundation goes by them. Media Foundation does not,
+// or not right, for the simple ones, which are most of them: Windows 11 26300
+// passes them over, and Server 2022 adds what it should take off. So on Windows
+// those are read here, the first packets of the file say what its times are
+// counted from, and time 0 is the film's own.
 //
 // ── Platforms ───────────────────────────────────────────────────────────────
 //
@@ -892,10 +894,16 @@ private:
   int bufferWidth_ = 0, bufferHeight_ = 0, cropX_ = 0, cropY_ = 0;
   LONG stride_ = 0;
   bool matroska_ = false;
-  // Where the film begins in each track. Every time the reader gives is
-  // counted from the beginning of the track.
+  // Where the film begins in each track, and what makes its time of a reader's.
   sysaudiodetail::TrackStart pictureStart_, soundStart_;
-  double soundBefore_ = 0.0; // seconds of the soundtrack to come before its beginning, where it is `counted`
+  double soundBefore_ = 0.0; // seconds of the soundtrack to come that the reader has no time for but 0
+  /** A seek of which nothing has come yet: how far into the track it was, by the
+   *  reader's times, and how often it may still be done again from further back. */
+  struct Sought {
+    double place = 0.0;
+    int again = 0;
+  };
+  Sought pictureSought_, soundSought_;
   UINT32 alacChannels_ = 0; // of a soundtrack to be put in order here, or 0
   std::vector<float> alacPacket_;
 
@@ -918,10 +926,11 @@ private:
     if (!requestRgb32()) return false;
     if (matroska_) frameRate_ = matroskaFrameRate();
     std::vector<uint8_t> moov;
-    if (sysaudiodetail::readMoov(path_.c_str(), &moov))
-      sysaudiodetail::trackStartsIn(moov.data(), moov.size(), &pictureStart_, &soundStart_);
+    if (sysaudiodetail::readMoov(path_.c_str(), &moov) &&
+        sysaudiodetail::trackStartsIn(moov.data(), moov.size(), &pictureStart_, &soundStart_))
+      measureShifts(moov);
     // What is before it is not to be seen.
-    if (pictureStart_.begin > 0.0 && !pictureStart_.counted) skipBefore_ = 0.0;
+    if (pictureStart_.begin > 0.0) skipBefore_ = 0.0;
 
     PROPVARIANT value;
     PropVariantInit(&value);
@@ -997,17 +1006,80 @@ private:
     return (double) num / (double) den;
   }
 
-  /** Where in its track a time of the film is. The reader refuses a place past
-   *  the film's length, though the track goes on: from there it is read on. */
+  static bool isMoved(const sysaudiodetail::TrackStart& start) { return start.begin > 0.0 || start.at > 0.0; }
+
+  /** What the reader's times are counted from, by the first packets of each
+   *  track that does not begin with the film. */
+  void measureShifts(const std::vector<uint8_t>& moov) {
+    if (!isMoved(pictureStart_) && !isMoved(soundStart_)) return;
+    detail::mf::Ref<IMFSourceReader> packets;
+    if (!createReader(packets, true)) {
+      error_.clear(); // the film itself is open
+      return;
+    }
+    // Before anything is read: one chosen later begins where the other is.
+    packets->SetStreamSelection(firstAudio(), TRUE);
+    for (const bool picture : {true, false}) {
+      sysaudiodetail::TrackStart& start = picture ? pictureStart_ : soundStart_;
+      if (!isMoved(start)) continue;
+      std::vector<sysaudiodetail::TrackPacket> first;
+      double latest = 0.0;
+      // Eight with a time of their own. Of a track cut far in, many may come
+      // before that with none, and then it is as on Windows 11.
+      for (int i = 0, own = 0; i < 256 && own < 8; ++i) {
+        DWORD stream = 0, flags = 0, bytes = 0;
+        LONGLONG time = 0;
+        detail::mf::Ref<IMFSample> sample;
+        if (FAILED(packets->ReadSample(picture ? firstVideo() : firstAudio(), 0, &stream, &flags, &time, sample.put())) ||
+            (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+          break;
+        if (!sample) continue;
+        sample->GetTotalLength(&bytes);
+        first.push_back({(double) time / 1e7, bytes});
+        if (first.back().time > latest) {
+          latest = first.back().time;
+          ++own;
+        }
+      }
+      sysaudiodetail::measureShift(moov.data(), moov.size(), picture, first, &start);
+    }
+  }
+
+  /** Where in its track a time of the film is, by the reader's times. It refuses
+   *  a place past the film's length, though the track goes on: from there it is
+   *  read on. */
   double placeInTrack(double seconds, const sysaudiodetail::TrackStart& start) const {
-    const double place = seconds - start.at + (start.counted ? 0.0 : start.begin);
-    return seconds <= duration_ ? (std::min)(place, duration_) : place;
+    const double place = seconds - start.shift;
+    return seconds - start.at <= duration_ ? (std::min)(place, duration_) : place;
   }
 
   /** And back, of a time the reader gave. */
   static double timeInFilm(LONGLONG time, const sysaudiodetail::TrackStart& start) {
-    if (!start.counted) time -= detail::mf::toHundredNanoseconds(start.begin);
-    return (double) (time + detail::mf::toHundredNanoseconds(start.at)) / 1e7;
+    const LONGLONG shift = detail::mf::toHundredNanoseconds(std::fabs(start.shift));
+    return (double) (start.shift < 0.0 ? time - shift : time + shift) / 1e7;
+  }
+
+  static HRESULT setPosition(IMFSourceReader* reader, double place) {
+    PROPVARIANT position;
+    PropVariantInit(&position);
+    position.vt = VT_I8;
+    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(place);
+    return reader->SetCurrentPosition(GUID_NULL, position);
+  }
+
+  /** What to remember of a seek to `place`. Twice more is only for a track that
+   *  does not begin with the film: a reader need not take the times it gives. */
+  static Sought soughtTo(double place, const sysaudiodetail::TrackStart& start) {
+    return {isMoved(start) ? place : 0.0, 2};
+  }
+
+  /** Go further back, after a seek that led `late` seconds past where it was to.
+   *  False where that was from the first of the track already, or often enough. */
+  static bool goBack(IMFSourceReader* reader, Sought& sought, double late) {
+    if (!(sought.place > 0.0) || sought.again == 0) return false;
+    sought.place = (std::max)(0.0, sought.place - 2.0 * late - (sought.again == 2 ? 1.0 : 10.0));
+    --sought.again;
+    return SUCCEEDED(setPosition(reader, sought.place));
   }
 
   bool createReader(detail::mf::Ref<IMFSourceReader>& reader, bool forVideo) {
@@ -1092,7 +1164,10 @@ private:
       const HRESULT hr = video_->ReadSample(firstVideo(), 0, &stream, &flags, &time, sample.put());
       if (FAILED(hr)) return failHr("decoding failed", hr);
       if (flags & MF_SOURCE_READERF_ERROR) return fail("decoding failed");
-      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
+      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+        if (goBack(video_.get(), pictureSought_, 0.0)) continue;
+        return false;
+      }
       if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !readVideoFormat()) return false;
       if (!sample) continue; // a gap in the stream: nothing to show yet
       const double seconds = timeInFilm(time, pictureStart_);
@@ -1100,7 +1175,10 @@ private:
         // Half a frame of tolerance: a timestamp of 0.49999 is the frame at 0.5.
         // Matroska's are to the millisecond, and its rate may be a guess.
         const double tolerance = frameRate_ > 0.0 && !matroska_ ? 0.5 / frameRate_ : 0.001;
-        if (seconds < (std::max)(skipBefore_, pictureStart_.at) - tolerance) continue;
+        const double target = (std::max)(skipBefore_, pictureStart_.at);
+        if (seconds > target + tolerance && goBack(video_.get(), pictureSought_, seconds - target)) continue;
+        pictureSought_ = Sought();
+        if (seconds < target - tolerance) continue;
         skipBefore_ = -1.0;
       }
       if (!detail::mf::copyRgb32Sample(sample.get(), stride_, bufferWidth_, bufferHeight_, cropX_, cropY_,
@@ -1113,12 +1191,10 @@ private:
   }
 
   bool seekVideoPlatform(double seconds) {
-    PROPVARIANT position;
-    PropVariantInit(&position);
-    position.vt = VT_I8;
-    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(placeInTrack(seconds, pictureStart_));
-    const HRESULT hr = video_->SetCurrentPosition(GUID_NULL, position);
+    const double place = placeInTrack(seconds, pictureStart_);
+    const HRESULT hr = setPosition(video_.get(), place);
     if (FAILED(hr)) return failHr("seeking failed", hr);
+    pictureSought_ = soughtTo(place, pictureStart_);
     return true;
   }
 
@@ -1183,14 +1259,12 @@ private:
   }
 
   bool seekAudioPlatform(double seconds) {
-    PROPVARIANT position;
-    PropVariantInit(&position);
-    position.vt = VT_I8;
-    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(placeInTrack(seconds, soundStart_));
-    const HRESULT hr = audio_->SetCurrentPosition(GUID_NULL, position);
+    const double place = placeInTrack(seconds, soundStart_);
+    const HRESULT hr = setPosition(audio_.get(), place);
     if (FAILED(hr)) return failHr("seeking the soundtrack failed", hr);
+    soundSought_ = soughtTo(place, soundStart_);
     audioSkipBefore_ = (std::max)(seconds, soundStart_.at);
-    soundBefore_ = soundStart_.counted ? soundStart_.begin : 0.0;
+    soundBefore_ = soundStart_.unnumbered();
     audioSilence_ = (uint64_t) ((audioSkipBefore_ - seconds) * (double) audioRate_ + 0.5);
     return true;
   }
@@ -1205,13 +1279,27 @@ private:
       const HRESULT hr = audio_->ReadSample(firstAudio(), 0, &stream, &flags, &time, sample.put());
       if (FAILED(hr)) return failHr("decoding the soundtrack failed", hr);
       if (flags & MF_SOURCE_READERF_ERROR) return fail("decoding the soundtrack failed");
-      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
+      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+        if (goBack(audio_.get(), soundSought_, 0.0)) continue;
+        return false;
+      }
       if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) changed = true;
       if (!sample) continue;
       start = timeInFilm(time, soundStart_);
-      // What is before the beginning is all at time 0, or a little before it
-      // where a resampler holds some back, and told by its length alone.
-      if (time <= 0 && soundBefore_ > 0.0) start = soundStart_.at - soundBefore_;
+      if (time <= 0 && soundBefore_ > 0.0) {
+        // What is before the reader's time 0 is all at that time, or a little
+        // before it where a resampler holds some back, and told by its length
+        // alone: so it has to be read from the first of it.
+        if (soundSought_.place > 0.0) {
+          soundSought_ = Sought();
+          if (SUCCEEDED(setPosition(audio_.get(), 0.0))) continue;
+        }
+        start = soundStart_.shift - soundBefore_;
+      }
+      if (audioSkipBefore_ >= 0.0 && start > audioSkipBefore_ + 0.001 &&
+          goBack(audio_.get(), soundSought_, start - audioSkipBefore_))
+        continue;
+      soundSought_ = Sought();
       if (changed) {
         // Of AAC at 24 kHz and below the decoder guesses twice the rate and two
         // channels until it has seen a frame. Where that is what was asked for,
@@ -1262,6 +1350,7 @@ private:
     alacChannels_ = 0;
     matroska_ = false;
     pictureStart_ = soundStart_ = sysaudiodetail::TrackStart();
+    pictureSought_ = soundSought_ = Sought();
     if (mfStarted_) {
       MFShutdown();
       mfStarted_ = false;

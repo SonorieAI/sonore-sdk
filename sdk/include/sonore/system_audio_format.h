@@ -55,6 +55,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -325,12 +326,13 @@ inline bool encodedSpanIn(const uint8_t* moov, size_t size, EncodedSpan* out) {
 
 /** Where in a film's track its picture or its sound begins, and when that is to
  *  be seen or heard: `begin` seconds into what the track holds, `at` seconds
- *  into the film. `counted` where Media Foundation's times are from `begin` on
- *  already, with 0 for everything before it, and otherwise they are from the
- *  first thing the track holds. */
+ *  into the film. `shift` is what makes the film's time of one that Media
+ *  Foundation gives. */
 struct TrackStart {
-  double begin = 0.0, at = 0.0;
-  bool counted = false;
+  double begin = 0.0, at = 0.0, shift = 0.0;
+  /** How much of the track comes before Media Foundation's time 0, and is given
+   *  that time and none of its own. */
+  double unnumbered() const { return (std::max)(0.0, shift - at + begin); }
 };
 
 /**
@@ -339,11 +341,12 @@ struct TrackStart {
  * film cut without encoding it again has what was cut off before it, and an
  * empty edit is a track that comes in late.
  *
- * Only of what Media Foundation leaves undone, which was measured: it passes over
- * a list of one piece, unless the file is in fragments, and of an empty edit with
- * one piece after it goes by the piece and not by the wait. Any other list, of
- * several pieces or at another speed, it plays as it is written, and that track
- * is at 0 here.
+ * Only of what Media Foundation leaves undone, which was measured on Windows 11
+ * 26300: it passes over a list of one piece, unless the file is in fragments, and
+ * of an empty edit with one piece after it goes by the piece and not by the wait.
+ * `shift` is by that, until measureShift() below has it from the file. Any other
+ * list, of several pieces or at another speed, it plays as it is written, and
+ * that track is at 0 here.
  *
  * False, and both at 0, where which it is cannot be told: a list that begins past
  * the end, and tracks of a kind that do not begin alike, of which the system has
@@ -414,16 +417,117 @@ inline bool trackStartsIn(const uint8_t* moov, size_t size, TrackStart* picture,
     TrackStart start;
     start.begin = (double) t.begin / t.rate;
     start.at = (double) t.wait / movieRate;
-    start.counted = fragments || t.waits;
+    start.shift = fragments || t.waits ? start.at : start.at - start.begin;
     TrackStart& kept = starts[t.picture ? 0 : 1];
     bool& before = seen[t.picture ? 0 : 1];
-    if (before && (kept.begin != start.begin || kept.at != start.at || kept.counted != start.counted)) return false;
+    if (before && (kept.begin != start.begin || kept.at != start.at || kept.shift != start.shift)) return false;
     kept = start;
     before = true;
   }
   *picture = starts[0];
   *sound = starts[1];
   return true;
+}
+
+/** A packet of a track as Media Foundation gives it, not decoded: its time in
+ *  seconds, and how many bytes it is. */
+struct TrackPacket {
+  double time = 0.0;
+  uint64_t bytes = 0;
+};
+
+/**
+ * The `shift` of a track that trackStartsIn() gave `start` for, from its first
+ * packets in the order they come in. What Media Foundation does with an edit list
+ * is not the same in every Windows: Server 2022 was seen to add the beginning of
+ * a list of one piece to the times, where Windows 11 26300 passes it over, and to
+ * go by the wait of a track that comes in late. The tables in the moov box say
+ * when each packet is to be seen or heard, so the difference is the shift.
+ *
+ * False, and `start` as it was, where the two do not differ by the same all along
+ * or there is nothing to compare: a file in fragments has no tables.
+ */
+inline bool measureShift(const uint8_t* moov, size_t size, bool picture, const std::vector<TrackPacket>& packets,
+                         TrackStart* start) {
+  // Before the beginning several can have one time, 0, which is not theirs.
+  std::vector<double> given;
+  for (const TrackPacket& p : packets) given.push_back(p.time);
+  std::sort(given.begin(), given.end());
+  const auto isItsOwn = [&](double time) {
+    const auto same = std::equal_range(given.begin(), given.end(), time);
+    return time > 0.0 && same.second - same.first == 1;
+  };
+  /** Runs of so many samples with the same number, as stts and ctts have them. */
+  struct Runs {
+    const uint8_t* next = nullptr;
+    uint64_t runs = 0; // after this one
+    uint64_t left = 0; // of this one
+    uint32_t number = 0;
+    void open(const uint8_t* body, size_t bytes) {
+      if (bytes < 8) return;
+      next = body + 8;
+      runs = (std::min)((uint64_t) mp4U32(body + 4), (uint64_t) (bytes - 8) / 8);
+    }
+    bool more() {
+      for (; left == 0 && runs > 0; --runs, next += 8) {
+        left = mp4U32(next);
+        number = mp4U32(next + 4);
+      }
+      return left > 0;
+    }
+  };
+  bool measured = false;
+  eachMp4Box(moov, size, [&](const uint8_t* type, const uint8_t* body, size_t n) {
+    if (measured || !isMp4Box(type, "trak")) return;
+    bool wanted = false;
+    uint32_t rate = 0, each = 0; // `each`: the size of a sample where all have the same
+    Runs lengths, offsets;
+    const auto table = [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (isMp4Box(what, "stts")) lengths.open(b, bytes);
+      if (isMp4Box(what, "ctts")) offsets.open(b, bytes);
+      if (isMp4Box(what, "stsz") && bytes >= 8) each = mp4U32(b + 4);
+    };
+    eachMp4Box(body, n, [&](const uint8_t* what, const uint8_t* b, size_t bytes) {
+      if (!isMp4Box(what, "mdia")) return;
+      eachMp4Box(b, bytes, [&](const uint8_t* inner, const uint8_t* c, size_t m) {
+        if (isMp4Box(inner, "mdhd")) rate = mp4Timescale(c, m);
+        if (isMp4Box(inner, "hdlr") && m >= 12) wanted = isMp4Box(c + 8, picture ? "vide" : "soun");
+        if (isMp4Box(inner, "minf"))
+          eachMp4Box(c, m, [&](const uint8_t* deeper, const uint8_t* d, size_t k) {
+            if (isMp4Box(deeper, "stbl")) eachMp4Box(d, k, table);
+          });
+      });
+    });
+    if (!wanted || rate == 0) return;
+    std::vector<double> shifts;
+    double decoded = 0.0; // the time of the sample the packet begins with, in the track's units
+    for (const TrackPacket& p : packets) {
+      if (!lengths.more()) break;
+      const double offset = offsets.more() ? (double) (int32_t) offsets.number : 0.0;
+      if (isItsOwn(p.time)) shifts.push_back((decoded + offset) / rate - start->begin + start->at - p.time);
+      // A packet is a sample, but of PCM many: there each is as long as a frame.
+      for (uint64_t left = each > 0 ? (std::max)((uint64_t) 1, p.bytes / each) : 1; left > 0 && lengths.more();) {
+        const uint64_t take = (std::min)(left, lengths.left);
+        decoded += (double) take * lengths.number;
+        lengths.left -= take;
+        for (uint64_t of = take; of > 0 && offsets.more();) {
+          const uint64_t some = (std::min)(of, offsets.left);
+          offsets.left -= some;
+          of -= some;
+        }
+        left -= take;
+      }
+    }
+    if (shifts.empty()) return;
+    std::sort(shifts.begin(), shifts.end());
+    if (shifts.back() - shifts.front() > 0.001) return;
+    // Media Foundation's times are whole tenths of a microsecond: no nearer than
+    // that, it is the one there was.
+    const double shift = shifts[shifts.size() / 2];
+    if (std::fabs(shift - start->shift) > 1e-6) start->shift = shift;
+    measured = true;
+  });
+  return measured;
 }
 
 /** The moov box of the file at `path`, without its head: false for one that is

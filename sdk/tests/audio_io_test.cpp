@@ -711,8 +711,10 @@ void testTrackStarts() {
     return readMoov(writeM4a("starts.mp4", bytes).c_str(), &moov) &&
            trackStartsIn(moov.data(), moov.size(), &picture, &sound);
   };
+  // `counted`: Windows 11's times are from `begin` on.
   const auto is = [](const TrackStart& s, double begin, double at, bool counted) {
-    return std::fabs(s.begin - begin) < 1e-9 && std::fabs(s.at - at) < 1e-9 && s.counted == counted;
+    return std::fabs(s.begin - begin) < 1e-9 && std::fabs(s.at - at) < 1e-9 &&
+           std::fabs(s.shift - (counted ? at : at - begin)) < 1e-9 && std::fabs(s.unnumbered() - (counted ? begin : 0.0)) < 1e-9;
   };
   // Each edit list has an empty edit of 0.2 s and a piece that begins at 1024.
   const std::vector<uint8_t> film = fromHex(mp4files::kReorderedMp4);
@@ -760,6 +762,61 @@ void testTrackStarts() {
   std::memcpy(&m[findIn(m, "soun")], "vide", 4);
   check(!read(m) && is(picture, 0.0, 0.0, false), "nothing where two of a kind differ");
   check(!read(fromHex(mp4files::kReorderedMkv)), "and nothing of a file that is no MP4");
+
+  // What the reader gives for the same three films, not decoded: read off
+  // Windows 11 26300, and for Server 2022 worked out from what the times came to
+  // there, 0.08 s late for the first film, 0.2 for the second and 0.2 for the third.
+  const double pictureTimes[] = {0.08, 0.2, 0.12, 0.16, 0.28, 0.24, 0.4, 0.32};
+  const auto movedBy = [&](double by, double each) { // each > 0: the sound's, so far apart
+    std::vector<TrackPacket> given;
+    for (int i = 0; i < 8; ++i) given.push_back({(std::max)(0.0, (each > 0.0 ? each * i : pictureTimes[i]) + by), 4});
+    return given;
+  };
+  std::vector<uint8_t> box;
+  const auto shifts = [&](const std::vector<uint8_t>& bytes, double pictureBy, double soundBy, double pictureShift, double soundShift) {
+    box.clear();
+    readMoov(writeM4a("starts.mp4", bytes).c_str(), &box);
+    return trackStartsIn(box.data(), box.size(), &picture, &sound) &&
+           measureShift(box.data(), box.size(), true, movedBy(pictureBy, 0.0), &picture) &&
+           measureShift(box.data(), box.size(), false, movedBy(soundBy, sounds), &sound) &&
+           std::fabs(picture.shift - pictureShift) < 1e-9 && std::fabs(sound.shift - soundShift) < 1e-9;
+  };
+  std::vector<uint8_t> cut = plain;
+  alone(cut, first, 1024 + 1536);
+  alone(cut, second, 1024 + 5760);
+  const double cutSound = 6784.0 / 48000.0;
+  check(shifts(plain, 0.0, 0.0, -pictures, -sounds) && shifts(cut, 0.0, 0.0, -0.2, -cutSound) &&
+            shifts(film, -pictures, -sounds, 0.2, 0.2) && sound.unnumbered() == sounds,
+        "what the packets' times are counted from, on Windows 11");
+  check(shifts(plain, pictures, sounds, -2.0 * pictures, -2.0 * sounds) && shifts(cut, 0.2, cutSound, -0.4, -2.0 * cutSound) &&
+            shifts(film, 0.2 - pictures, 0.2 - sounds, 0.0, 0.0) && sound.unnumbered() == 0.0,
+        "...and on Server 2022");
+  // And where that cannot be told, what it is on Windows 11.
+  readMoov(writeM4a("starts.mp4", film).c_str(), &box);
+  trackStartsIn(box.data(), box.size(), &picture, &sound);
+  std::vector<TrackPacket> given = movedBy(pictures, 0.0);
+  given[5].time += 0.002;
+  bool kept = !measureShift(box.data(), box.size(), true, given, &picture) &&
+              !measureShift(box.data(), box.size(), true, movedBy(-1.0, 0.0), &picture) && // all of it at 0
+              !measureShift(box.data(), box.size(), true, {}, &picture) && picture.shift == 0.2;
+  const std::vector<uint8_t> pieces = withFragments(film);
+  std::vector<uint8_t> none;
+  readMoov(writeM4a("starts.mp4", pieces).c_str(), &none);
+  std::memcpy(&none[findIn(none, "stts")], "free", 4); // as a fragmented file has none
+  kept = kept && !measureShift(none.data(), none.size(), true, movedBy(pictures, 0.0), &picture) && picture.shift == 0.2;
+  check(kept, "...and as on Windows 11 where the packets and the tables do not agree, or there are none");
+  // PCM, of which a packet is many samples: 1000 frames of 2 bytes, 48000 a second.
+  std::vector<uint8_t> pcm = box;
+  const size_t sizes = findIn({pcm.begin() + (std::ptrdiff_t) findIn(pcm, "soun"), pcm.end()}, "stsz") + findIn(pcm, "soun") + 8;
+  const size_t runs = findIn({pcm.begin() + (std::ptrdiff_t) findIn(pcm, "soun"), pcm.end()}, "stts") + findIn(pcm, "soun") + 8;
+  put32(pcm, sizes, 2);
+  put32(pcm, runs, 1);
+  put32(pcm, runs + 4, 24000);
+  put32(pcm, runs + 8, 1);
+  given.clear();
+  for (int i = 0; i < 8; ++i) given.push_back({1000.0 * i / 48000.0 + 0.5, 2000});
+  check(measureShift(pcm.data(), pcm.size(), false, given, &sound) && std::fabs(sound.shift - (0.2 - sounds - 0.5)) < 1e-9,
+        "...of PCM as well, of which a packet is many samples");
   bool sane = true;
   std::mt19937 rng(11);
   const size_t moov = findIn(film, "moov") - 4;
@@ -770,8 +827,10 @@ void testTrackStarts() {
     for (int n = 1 + (int) (rng() % 4); n > 0; --n) m[rng() % m.size()] = (uint8_t) (rng() % 3 ? rng() : 0xff);
     if (rng() % 4 == 0) m.resize(rng() % m.size());
     const bool told = trackStartsIn(m.data(), m.size(), &picture, &sound);
+    measureShift(m.data(), m.size(), true, movedBy(0.1, 0.0), &picture);
+    measureShift(m.data(), m.size(), false, movedBy(0.1, sounds), &sound);
     for (const TrackStart& s : {picture, sound})
-      sane = sane && std::isfinite(s.begin) && std::isfinite(s.at) && s.begin >= 0.0 && s.at >= 0.0 &&
+      sane = sane && std::isfinite(s.shift) && std::isfinite(s.begin) && std::isfinite(s.at) && s.begin >= 0.0 && s.at >= 0.0 &&
              (told || (s.begin == 0.0 && s.at == 0.0));
   }
   check(sane, "...nor of a damaged one, anything but a time");
