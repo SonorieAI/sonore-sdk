@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: Apache-2.0
+// Sonore SDK: a plugin's Android app (standalone_android.h), taken through its
+// activity's life: left and opened again at once, given another density, typed
+// into, and its web page's process ended under it.
+//
+// There is no Android here. The headers are compiled as an Android build reads
+// them, against tests/android_shim, whose activity, looper, window, AAudio and
+// Java do what the test says. It proves what the app does with what Android
+// tells it; what Android tells it, and what the Java half does (SonoreBridge),
+// is for a device: tests/android_app.cmake.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <vector>
+
+// What Android's C library has and this one does not, and what this one minds.
+static inline const char* getprogname() { return "android_app_test"; }
+#pragma GCC diagnostic ignored "-Wunused-result"
+
+#define __ANDROID__ 1
+#define SONORE_BUILD_STANDALONE 1
+#define SONORE_STANDALONE_NO_MAIN 1
+#define SONORE_NUM_PARAMS 1
+#define SONORE_UI_HTML "<!doctype html><html><head></head><body>the page</body></html>"
+#include <sonore/dsp.h>
+#include <sonore/gfx/plugin_editor.h>
+
+using namespace sonore;
+
+/** The plugin's own editor, for when there is no page: green, with a red
+ *  corner at the bottom right, and it keeps what is typed. */
+struct TypedEditor : gfx::AudioProcessorEditor {
+  TypedEditor() { setWantsKeyboardFocus(true); }
+  bool keyPressed(const gfx::KeyPress& k) override {
+    if (!k.character) return false;
+    typed += k.character < 128 ? std::string(1, (char) k.character) : "<" + std::to_string(k.character) + ">";
+    if (k.ctrlDown) typed += "/ctrl";
+    if (k.altDown) typed += "/alt";
+    return true;
+  }
+  void paint(gfx::Graphics& g) override {
+    g.fillAll(gfx::Colour::fromRGB(0x00ff00));
+    g.setColour(gfx::Colour::fromRGB(0xff0000));
+    g.fillRect({localBounds().w - 8.0f, localBounds().h - 8.0f, 8.0f, 8.0f});
+  }
+  std::string typed;
+};
+static TypedEditor* g_editor = nullptr;
+static gfx::EditorHost g_host;
+
+struct SonoreDsp {
+  void prepare(const ProcessSpec&) {}
+  void process(AudioBlock<float>&, const float*) {}
+  std::unique_ptr<gfx::AudioProcessorEditor> createEditor(const gfx::EditorHost& host) {
+    g_host = host;
+    g_editor = new TypedEditor();
+    return std::unique_ptr<gfx::AudioProcessorEditor>(g_editor);
+  }
+};
+#include <sonore/plugin.h>
+static const ParamInfo kParamTable[1] = {{"gain", "Gain", "dB", -60.0f, 6.0f, 0.0f, 0}};
+static const PluginDescriptor kDesc = [] {
+  PluginDescriptor d;
+  d.id = "com.sonorie.test.androidapp";
+  d.name = "Sonore App";
+  d.vendor = "Sonorie";
+  d.params = kParamTable;
+  d.numParams = 1;
+  d.isInstrument = true; // an effect asks for the microphone first
+  return d;
+}();
+#include <sonore/formats.h>
+
+#include "temp_path.h"
+
+static int g_checks = 0, g_failures = 0;
+static void check(bool ok, const char* what) {
+  ++g_checks;
+  if (!ok) ++g_failures;
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what);
+}
+
+// ── The phone ────────────────────────────────────────────────────────────────
+
+static JNIEnv g_java;
+static int g_dpi = 420, g_barAtBottom = 0;
+static bool g_pagesOpen = false; // whether Java makes a WebView; if not, the native editor opens
+static int g_viewsMade = 0, g_viewsDestroyed = 0;
+static std::string g_page;
+static int64_t g_owner = 0;
+
+/** What the framework and SonoreBridge answer. */
+static bool answers(const std::string& method, const JNIEnv::Arguments& with, int64_t* result) {
+  if (method == "densityDpi") *result = g_dpi;
+  else if (method == "bottom") *result = g_barAtBottom;
+  else if (method == "createWebView") {
+    if (!g_pagesOpen) *result = 0;
+    else ++g_viewsMade, g_owner = with[1], g_page = (const char*) (intptr_t) with[3];
+  } else if (method == "destroyWebView") ++g_viewsDestroyed;
+  else if (method == "get") { // KeyCharacterMap's, of a German keyboard
+    const int code = (int) with[0], meta = (int) with[1];
+    const bool shift = (meta & AMETA_SHIFT_ON) != 0, right = (meta & AMETA_ALT_RIGHT_ON) != 0;
+    const bool other = (meta & ~(AMETA_SHIFT_ON | AMETA_NUM_LOCK_ON)) != 0;
+    if (right && code == AKEYCODE_Q) *result = '@';
+    else if (other) *result = 0;
+    else if (code == AKEYCODE_MINUS) *result = shift ? '_' : '-';
+    else if (code == AKEYCODE_PERIOD) *result = shift ? ':' : '.';
+    else if (code == AKEYCODE_COMMA) *result = shift ? ';' : ',';
+    else if (code == AKEYCODE_2) *result = shift ? '"' : '2';
+    else if (code == AKEYCODE_1 || code == AKEYCODE_5) *result = '0' + (code - AKEYCODE_0);
+    else if (code == AKEYCODE_NUMPAD_7) *result = (meta & AMETA_NUM_LOCK_ON) ? '7' : 0;
+    else if (code == 74) *result = 0xf6;                   // the key right of L
+    else if (code == 70) *result = (int32_t) 0x800000b4u;  // the acute accent, which waits for a letter
+    else if (code >= AKEYCODE_A && code <= AKEYCODE_Z) *result = (shift ? 'A' : 'a') + (code - AKEYCODE_A);
+  } else return false;
+  return true;
+}
+
+/** One activity, and the news of it. */
+struct Activity {
+  JavaVM vm;
+  ANativeActivityCallbacks on;
+  ANativeActivity a;
+  ANativeWindow window{1080, 2400};
+  AInputQueue queue;
+
+  explicit Activity(int queueFd) {
+    vm.env = &g_java;
+    a.vm = &vm;
+    a.env = &g_java;
+    a.clazz = JNIEnv::some();
+    a.callbacks = &on;
+    a.internalDataPath = sonoretest::tempDir().c_str();
+    queue.fd = queueFd;
+  }
+  void toFront() {
+    on.onStart(&a);
+    on.onResume(&a);
+    on.onInputQueueCreated(&a, &queue);
+    on.onNativeWindowCreated(&a, &window);
+  }
+  /** What comes once another activity covers it, or late, once it is done with. */
+  void stop() {
+    on.onNativeWindowDestroyed(&a, &window);
+    on.onStop(&a);
+  }
+  void destroy() {
+    on.onInputQueueDestroyed(&a, &queue);
+    on.onDestroy(&a);
+  }
+  /** The events so far, read as the looper has them read. */
+  void readInput() {
+    const auto& fds = ALooper_forThread()->fds;
+    const auto found = fds.find(queue.fd);
+    if (found != fds.end()) found->second.callback(queue.fd, ALOOPER_EVENT_INPUT, found->second.data);
+  }
+  void key(int code, int meta = 0) {
+    AInputEvent e;
+    e.code = code;
+    e.meta = meta;
+    queue.events.push_back(e);
+    readInput();
+  }
+  void tap(float x, float y) {
+    AInputEvent e;
+    e.type = AINPUT_EVENT_TYPE_MOTION;
+    e.x = x;
+    e.y = y;
+    queue.events.push_back(e);
+    e.action = AMOTION_EVENT_ACTION_UP;
+    queue.events.push_back(e);
+    readInput();
+  }
+  uint32_t pixel(int x, int y) const {
+    return window.pixels.empty() ? 0 : window.pixels[(size_t) y * (size_t) window.width + (size_t) x];
+  }
+  /** The editor's last corner is the free part's: all of it is on the screen,
+   *  and it reaches the edges. */
+  bool fits(int bar = 0) const { return (pixel(1070, 2390 - bar) & 0xffffffu) == 0x0000ffu; }
+};
+
+/** The frame clock, `n` times. */
+static void frames(int n) {
+  for (int i = 0; i < n; ++i) {
+    const auto fds = ALooper_forThread()->fds;
+    const auto found = fds.find(android::state().frameTimer);
+    if (found != fds.end()) found->second.callback(found->first, ALOOPER_EVENT_INPUT, found->second.data);
+  }
+}
+
+// ── The app ──────────────────────────────────────────────────────────────────
+
+/** An app that says what it hears. */
+struct Told : android::ActivityHooks {
+  explicit Told(const char* n, std::string* to) : name(n), said(to) {}
+  ~Told() override { say("deleted"); }
+  void say(const char* what) { *said += std::string(name) + " " + what + ", "; }
+  void created(ANativeActivity*) override { say("created"); }
+  void started() override { say("started"); }
+  void stopped() override { say("stopped"); }
+  void windowReady(int, int, float) override { say("window"); }
+  void windowLost() override { say("lost"); }
+  void destroyed() override { say("destroyed"); }
+  const char* name;
+  std::string* said;
+};
+
+static void testLeftAndOpenedAtOnce() {
+  std::printf("-- left, and opened again before Android has stopped and destroyed the old activity --\n");
+  std::string said;
+  {
+    Activity a(1001), b(1002);
+    android::run(&a.a, new Told("A", &said));
+    a.toFront();
+    a.on.onPause(&a.a); // Back
+    said.clear();
+    android::run(&b.a, new Told("B", &said));
+    check(said == "A stopped, A lost, A destroyed, A deleted, B created, ", "the old app ends before the new one is made");
+    b.toFront();
+    said.clear();
+    a.stop();
+    a.on.onNativeWindowResized(&a.a, &a.window);
+    a.on.onContentRectChanged(&a.a, nullptr);
+    a.on.onConfigurationChanged(&a.a);
+    a.destroy();
+    check(said.empty() && android::state().hooks && android::state().visible, "what the old one is told late is not the new one's");
+    check(android::currentActivity() == &b.a && gfx::AndroidSurface::instance().attached() &&
+              android::state().frameTimer >= 0,
+          "which keeps its window and its clock");
+    b.key(AKEYCODE_BACK);
+    check(b.queue.events.empty() && b.queue.unhandled == 1, "and is the one whose input is read");
+    said.clear();
+    b.stop();
+    b.destroy();
+    check(said == "B lost, B stopped, B destroyed, B deleted, " && !android::state().activity,
+          "it ends as it always did");
+  }
+
+  Activity a(1001), b(1002);
+  android::run(&a.a, new standalone::AndroidApp());
+  a.toFront();
+  check(fakeAAudioRunning() == 1 && g_host.setParameter, "the plugin's app plays, with its editor open");
+  if (!g_host.setParameter) return;
+  g_host.setParameter(0, -20.0f);
+  a.on.onPause(&a.a);
+  android::run(&b.a, new standalone::AndroidApp());
+  b.toFront();
+  check(std::abs(g_host.getParameter(0) + 20.0f) < 0.01f, "opened again at once, it has the sound it was left with");
+  a.stop();
+  a.destroy();
+  frames(2);
+  check(fakeAAudioRunning() == 1, "and one output plays: the new one's");
+  g_host.setParameter(0, 0.0f);
+  b.stop();
+  b.destroy();
+  check(fakeAAudioRunning() == 0, "and none once it is gone");
+}
+
+static void testDensity() {
+  std::printf("-- the density changes under the plugin's own editor --\n");
+  Activity a(1001);
+  android::run(&a.a, new standalone::AndroidApp());
+  a.toFront();
+  frames(2);
+  check(g_editor && (int) g_editor->localBounds().w == 411 && a.fits(), "it opens over the whole screen");
+  for (const int dpi : {540, 340}) {
+    g_dpi = dpi;
+    a.on.onConfigurationChanged(&a.a);
+    frames(2);
+    const int wide = (int) (1080.0f / ((float) dpi / 160.0f));
+    check((int) g_editor->localBounds().w == wide && a.fits(),
+          dpi == 540 ? "larger: its controls grow, and all of it is on the screen"
+                     : "smaller: they shrink, and it reaches the edges");
+  }
+  // The bars have their new size later than the density is told.
+  g_barAtBottom = 100;
+  frames(31);
+  check(a.fits(100), "a bar that grows afterwards is not drawn under");
+  g_barAtBottom = 0;
+  g_dpi = 420;
+  a.stop();
+  a.destroy();
+}
+
+static void testKeyboard() {
+  std::printf("-- a hardware keyboard --\n");
+  Activity a(1001);
+  android::run(&a.a, new standalone::AndroidApp());
+  a.toFront();
+  a.tap(100.0f, 100.0f);
+  const auto typing = [&](std::initializer_list<std::pair<int, int>> keys) {
+    g_editor->typed.clear();
+    for (const auto& k : keys) a.key(k.first, k.second);
+    return g_editor->typed;
+  };
+  const std::string value = typing({{AKEYCODE_MINUS, 0}, {AKEYCODE_1, 0}, {AKEYCODE_2, 0}, {AKEYCODE_PERIOD, 0}, {AKEYCODE_5, 0}});
+  check(value == "-12.5", "-12.5 is typed whole");
+  check(typing({{AKEYCODE_NUMPAD_7, AMETA_NUM_LOCK_ON}}) == "7", "the number pad's digits are digits");
+  a.queue.unhandled = 0;
+  check(typing({{AKEYCODE_NUMPAD_7, 0}, {70, 0}}).empty() && a.queue.unhandled == 2,
+        "without Num Lock, and for an accent alone, the key goes back to the system");
+  check(typing({{AKEYCODE_2, AMETA_SHIFT_ON}, {74, 0}, {AKEYCODE_E, AMETA_SHIFT_ON}}) == "\"<246>E",
+        "Shift and the letters are the layout's");
+  check(typing({{AKEYCODE_Q, AMETA_ALT_ON | AMETA_ALT_RIGHT_ON}}) == "@", "a character AltGr chose is no shortcut");
+  check(typing({{AKEYCODE_A, AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON}, {AKEYCODE_A, AMETA_ALT_ON | AMETA_ALT_LEFT_ON}}) ==
+            "a/ctrla/alt",
+        "and a shortcut keeps its letter");
+  a.stop();
+  a.destroy();
+}
+
+static void testPageDies() {
+  std::printf("-- the web page's process is ended --\n");
+  g_pagesOpen = true;
+  Activity a(1001);
+  android::run(&a.a, new standalone::AndroidApp());
+  a.toFront();
+  check(g_viewsMade == 1 && g_page.find("the page") != std::string::npos, "the page opens");
+  const std::string first = g_page;
+  using Gone = void (*)(JNIEnv*, jclass, jlong);
+  Gone gone = nullptr;
+  for (const JNINativeMethod& m : g_java.natives)
+    if (std::string(m.name) == "pageGone") gone = (Gone) m.fnPtr;
+  check(gone != nullptr, "Java can say that its process has gone");
+  if (gone) {
+    a.stop(); // in the background, where Android ends it first
+    gone(&g_java, nullptr, g_owner);
+    check(g_viewsMade == 1, "in the background no other is made");
+    a.on.onStart(&a.a);
+    a.on.onNativeWindowCreated(&a.a, &a.window);
+    frames(4);
+    check(g_viewsMade == 2 && g_page == first, "back in front, the page is loaded again, once");
+    check(g_viewsDestroyed == 0 && fakeAAudioRunning() == 1, "and it plays");
+    gone(&g_java, nullptr, g_owner);
+    frames(1);
+    gone(&g_java, nullptr, g_owner);
+    frames(1);
+    check(g_viewsMade == 4 && g_page == first, "and again");
+    gone(&g_java, nullptr, g_owner);
+    frames(1);
+    check(g_viewsMade == 5 && g_page.find("keeps stopping") != std::string::npos,
+          "one that keeps stopping is not loaded for ever, and says so");
+    const int64_t owner = g_owner;
+    a.stop();
+    a.destroy();
+    check(g_viewsDestroyed == 1, "the app's end takes the view there is");
+    gone(&g_java, nullptr, owner);
+  } else {
+    a.stop();
+    a.destroy();
+  }
+}
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::printf("-- android app --\n");
+  g_java.answer = &answers;
+  testLeftAndOpenedAtOnce();
+  testDensity();
+  testKeyboard();
+  testPageDies();
+  std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

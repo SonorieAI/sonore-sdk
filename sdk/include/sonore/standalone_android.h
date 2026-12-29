@@ -70,8 +70,13 @@ public:
     const int w = (int) ((float) width / scale), h = (int) ((float) height / scale);
     Instance& inst = app_.instance;
     if (inst.guiCreated) {
-      if (inst.guiIsNative) inst.nativeEditor.setSize(w, h);
-      else inst.webview.setSize((uint32_t) w, (uint32_t) h);
+      if (inst.guiIsNative) {
+        // The density is a setting, and a folding phone's two screens differ.
+        if (inst.nativeEditor.scale() != scale) inst.nativeEditor.setScale(scale);
+        inst.nativeEditor.setSize(w, h);
+      } else {
+        inst.webview.setSize((uint32_t) w, (uint32_t) h);
+      }
       return;
     }
     // The page when the plugin has one and the APK can show it; the native

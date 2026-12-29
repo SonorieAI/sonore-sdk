@@ -788,6 +788,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(android_midi_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
     target_include_directories(android_midi_test PRIVATE tests/android_shim)
     add_test(NAME android_midi COMMAND android_midi_test)
+    # And the app an APK is, through its activity's life, over the same.
+    add_executable(android_app_test tests/android_app_test.cpp)
+    target_link_libraries(android_app_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(android_app_test PRIVATE tests/android_shim)
+    add_test(NAME android_app COMMAND android_app_test)
 
     # Two iOS editors in one process, on a runtime of the test's own: the UIKit
     # window as the iOS syntax checks read it, and run. And the standalone app,
