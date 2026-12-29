@@ -1691,6 +1691,15 @@ inline bool followMidi(App& app) {
     const bool lost = app.midiDevice.takeDeviceLost();
     if (!lost && now == app.midiSeen) return false;
     const bool everyOne = app.midiListed.empty();
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SONORE_APPLE_SYNTAX_CHECK)
+    // The list has other programs' ports in it, which "every keyboard" is not
+    // connected to. One that came or went had it all opened again, and the
+    // chord that was being held was cut.
+    if (!lost && everyOne && app.midiDevice.sameKeyboards()) {
+      app.midiSeen = std::move(now);
+      return true;
+    }
+#endif
     // Counted, since two keyboards of one make have one name.
     const auto there = [&](const std::vector<std::string>& list) {
       return std::count(list.begin(), list.end(), app.midiListed);
@@ -2202,6 +2211,8 @@ struct DeviceHub {
   std::string inputEntry{};
   /** The last list handed to the page, so a poll can tell new from same. */
   std::string lastPushed_{};
+  /** The lists the window was last given, which somebody picks from by row. */
+  mutable gfx::StandaloneDevices shown_{};
   /** When the sound is next written down while the window is open. */
   std::chrono::steady_clock::time_point nextSave_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
   /** The bar over the plugin's own editor while that is what the window
@@ -2399,6 +2410,7 @@ struct DeviceHub {
     const std::string driver = name;
     stopAll();
     if (!startAsio(app, asioOut, driver.c_str())) { // silent, and says so
+      endMidiOutNotes();
       wantedDriver = driver;
       looked_ = 0;
       return false;
@@ -2477,6 +2489,7 @@ struct DeviceHub {
     stopAll();
     if (!startLiveAudio(app, system, reopen, /*remember=*/false)) {
       std::fprintf(stderr, "[sonore] no audio device could be opened; waiting for one\n");
+      endMidiOutNotes();
       wantsOutput = true;
       return; // silent, and the picker says so
     }
@@ -2540,6 +2553,16 @@ struct DeviceHub {
     open = false;
   }
 
+  /** [no output running] Let go of what the plugin's own notes are sounding on
+   *  the synth of --midi-out. Their ends come from a block, and with no output
+   *  there is none: the last note of an arpeggio was held for as long as the
+   *  sound card was away. Only when nothing opened -- in stopAll() it would cut
+   *  what a plugin is rightly holding across a switch that worked. */
+  void endMidiOutNotes() {
+    if (midiout::Sink* const sink = app.midiSink)
+      midiout::detail::sendAllNotesOff(*sink, (double) app.framesElapsed / app.sampleRate);
+  }
+
   /**
    * Switch to another device, live.
    *
@@ -2593,7 +2616,10 @@ struct DeviceHub {
         app.audioInput.stop();
         app.inputOpen = false;
       }
-      if (!startAsio(app, asioOut, wantName.c_str())) return false;
+      if (!startAsio(app, asioOut, wantName.c_str())) {
+        endMidiOutNotes();
+        return false;
+      }
       backend = "asio";
       index = -1;
       name = asioOut.driverName();
@@ -2603,7 +2629,10 @@ struct DeviceHub {
 #else
     (void) wantName;
 #endif
-    if (!startLiveAudio(app, system, wantIndex)) return false;
+    if (!startLiveAudio(app, system, wantIndex)) {
+      endMidiOutNotes();
+      return false;
+    }
     backend = "system";
     index = app.outputDevice;
     entry = detail::listedDevice(PlatformAudio::listDevices(), index);
@@ -2611,6 +2640,35 @@ struct DeviceHub {
     open = true;
     followOutputRate();
     return true;
+  }
+
+  /**
+   * select(), for row `row` of the list the window shows.
+   *
+   * That list is up to a second old, and a device that came or went since has
+   * moved the ones after it: the click opened a neighbour, which for an input
+   * is a live microphone nobody chose. It is found by what the row said. One
+   * that has gone is refused, and what plays goes on. A row that was never
+   * shown is a number, as select()'s is.
+   */
+  bool selectShown(const std::string& wantBackend, int row, const std::string& wantName) {
+    const auto there = [&row](const std::vector<std::string>& shown, const std::vector<std::string>& now) {
+      if (row >= 0 && (size_t) row < shown.size()) {
+        row = gfx::detail::rowNow(shown, row, now);
+        return row >= 0;
+      }
+      return true;
+    };
+    const bool gone = (wantBackend == "system" && !there(shown_.outputs, PlatformAudio::listDevices())) ||
+                      (wantBackend == "input" && !there(shown_.inputs, PlatformAudioInput::listDevices())) ||
+                      (wantBackend == "midi" && !there(shown_.midi, midiin::Device::listDevices()));
+    if (!gone && select(wantBackend, row, wantName)) return true;
+    // The lists are shown again now, and not by the poll: what it handed over
+    // last is not what is there any more, and a device that came straight back
+    // looked to it like nothing new.
+    renumber();
+    lastPushed_.clear();
+    return false;
   }
 };
 
@@ -2654,10 +2712,12 @@ inline gfx::StandaloneDevices shellDevices(const DeviceHub& hub) {
  *  selected two switches ago is worse than one showing nothing. */
 inline void pushDevices(Instance* inst, const DeviceHub& hub) {
   if (hub.shell) {
-    hub.shell->setDevices(shellDevices(hub));
+    hub.shown_ = shellDevices(hub);
+    hub.shell->setDevices(hub.shown_);
     return;
   }
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  hub.shown_ = shellDevices(hub);
   inst->webview.eval("if(window.sonore&&window.sonore.__devices)window.sonore.__devices(" +
                      hub.json() + ");");
 #else
@@ -2713,9 +2773,9 @@ inline void installDeviceBridge(Instance* inst, DeviceHub& hub) {
       clapwrap::guiOnMessage(inst, m);
       return;
     }
-    const bool ok = hub.select(m.backend, m.index, m.deviceName);
+    const bool ok = hub.selectShown(m.backend, m.index, m.deviceName);
     if (!ok)
-      std::fprintf(stderr, "[sonore] could not switch to that device; audio is stopped\n");
+      std::fprintf(stderr, "[sonore] could not switch to that device%s\n", hub.open ? "" : "; audio is stopped");
     // Either way. A page that asked for a device it did not get must be told,
     // and the surest way is to hand it the truth about what is open now.
     pushDevices(inst, hub);
@@ -2862,26 +2922,25 @@ inline bool openShell(Instance* inst, DeviceHub& hub, void* parent, uint64_t& ui
     // Either way, as for the page: a pick that did not open must not go on
     // showing as the device in use.
     const auto pick = [inst, &hub](const char* backend, int index, const std::string& name) {
-      if (!hub.select(backend, index, name))
+      if (!hub.selectShown(backend, index, name))
         std::fprintf(stderr, "[sonore] could not switch to that device\n");
       pushDevices(inst, hub);
     };
-    shell->onOutput = [pick](int index) {
-      const std::vector<std::string> system = PlatformAudio::listDevices();
-      if (index < (int) system.size()) {
-        pick("system", index, std::string());
-        return;
-      }
 #if defined(_WIN32)
-      const auto drivers = sonore::asio::listDrivers();
-      const size_t driver = (size_t) index - system.size();
-      if (driver < drivers.size()) pick("asio", -1, drivers[driver].name);
-#endif
+    // The drivers come after the system's own outputs, and go by name.
+    shell->onOutput = [pick, &hub](int index) {
+      const std::string shown = detail::listedDevice(hub.shown_.outputs, index);
+      const std::string prefix = kAsioPrefix;
+      if (shown.compare(0, prefix.size(), prefix) == 0) pick("asio", -1, shown.substr(prefix.size()));
+      else pick("system", index, std::string());
     };
+#else
+    shell->onOutput = [pick](int index) { pick("system", index, std::string()); };
+#endif
     shell->onInput = [pick](int index) { pick("input", index, std::string()); };
     shell->onMidiInput = [pick](int index) { pick("midi", index, std::string()); };
     shell->onTestSignal = [pick](bool on) { pick("test", on ? 1 : 0, std::string()); };
-    shell->setDevices(shellDevices(hub));
+    pushDevices(inst, hub);
     return std::unique_ptr<gfx::AudioProcessorEditor>(std::move(shell));
   });
   // The window's own frame is what is dragged here, not the editor's edge.

@@ -934,6 +934,7 @@ public:
     queue_ = queue;
     const std::vector<alsaseqdetail::Port> all = alsaseqdetail::ports(alsaseqdetail::Port::plays);
     const bool chosen = index >= 0 && (size_t) index <= all.size();
+    wanted_ = pluggedIn(all);
     lib_ = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!lib_) {
       error_ = "libasound.so.2 is not installed";
@@ -977,19 +978,15 @@ public:
     } else if (chosen) {
       deviceName_ = kOwnPort;
     } else {
-      // Not other programs, whose notes may be meant for somebody else, nor
-      // the kernel's loop from one of them to the next. Of a MIDI 2.0 keyboard
-      // its port 0 alone, which is every group of it: connected to a group as
-      // well, each note arrived twice.
+      // Of a MIDI 2.0 keyboard its port 0 alone, which is every group of it:
+      // connected to a group as well, each note arrived twice.
       const auto whole = [this](const alsaseqdetail::Port& s) {
         for (const alsaseqdetail::Port& c : sources_)
           if (s.ump && c.client == s.client && c.port == 0) return true;
         return false;
       };
-      for (const alsaseqdetail::Port& s : all)
-        if (s.hardware && s.name.compare(0, 12, "Midi Through") != 0 && !whole(s) &&
-            api_.connectFrom(handle_, port, s.client, s.port) >= 0)
-          sources_.push_back(s);
+      for (const alsaseqdetail::Port& s : wanted_)
+        if (!whole(s) && api_.connectFrom(handle_, port, s.client, s.port) >= 0) sources_.push_back(s);
       deviceName_ = "every MIDI keyboard";
     }
     bytes_.assign(kLongest, 0);
@@ -1022,9 +1019,31 @@ public:
    *  it has to be opened again, even if one of the same name is there now. */
   bool takeDeviceLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
 
+  /** [main-thread] Whether the keyboards that are plugged in are still the ones
+   *  there were at open(), for one that was opened with none chosen:
+   *  listDevices() changes with every program that opens a port, too. By what
+   *  there was and not by what connected, or one that refused would have it
+   *  opened again for ever. */
+  bool sameKeyboards() const {
+    const std::vector<alsaseqdetail::Port> now = pluggedIn(alsaseqdetail::ports(alsaseqdetail::Port::plays));
+    bool same = now.size() == wanted_.size();
+    for (size_t i = 0; same && i < now.size(); ++i)
+      same = now[i].client == wanted_[i].client && now[i].port == wanted_[i].port;
+    return same;
+  }
+
   const std::string& error() const { return error_; }
 
 private:
+  /** Every keyboard. Not other programs, whose notes may be meant for somebody
+   *  else, nor the kernel's loop from one of them to the next. */
+  static std::vector<alsaseqdetail::Port> pluggedIn(const std::vector<alsaseqdetail::Port>& all) {
+    std::vector<alsaseqdetail::Port> out;
+    for (const alsaseqdetail::Port& s : all)
+      if (s.hardware && s.name.compare(0, 12, "Midi Through") != 0) out.push_back(s);
+    return out;
+  }
+
   /** Entry 0, by the name it has always had: it is what was remembered. */
   static constexpr const char* kOwnPort = "ALSA virtual rawmidi port";
   /** The longest piece a message comes in. The kernel cuts a keyboard's SysEx
@@ -1130,6 +1149,7 @@ private:
   std::vector<uint8_t> bytes_;
   std::vector<std::pair<uint16_t, StreamParser>> parsers_; // the reader's own
   std::vector<alsaseqdetail::Port> sources_; // what open() connected; not touched while the reader runs
+  std::vector<alsaseqdetail::Port> wanted_;  // the keyboards there were then
   std::string deviceName_;
   std::atomic<bool> running_{false};
   std::atomic<bool> lost_{false};

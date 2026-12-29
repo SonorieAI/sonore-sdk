@@ -183,6 +183,30 @@ int main() {
     check(followMidi(app) && app.midiOpen && !*connected() && app.midiReleaseAll.load(),
           "pulled out, what it held is released, and the next one is waited for");
 
+    // Another program's port comes and goes while a chord is held.
+    {
+      const std::string one = "Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n";
+      const std::string two = "Client  24 : \"Pads\" [Kernel Legacy]\n  Port   0 : \"Pads MIDI 1\" (RWeX) [In/Out]\n";
+      const std::string other = "Client 129 : \"Browser\" [User Legacy]\n  Port   0 : \"Browser out\" (R-e-) [Out]\n";
+      plug(one.c_str());
+      startMidi(app);
+      app.midiReleaseAll = false;
+      plug((one + other).c_str());
+      followMidi(app);
+      const bool came = app.midiReleaseAll.load();
+      plug(one.c_str());
+      followMidi(app);
+      check(!came && !app.midiReleaseAll.load() && app.midiOpen && std::string(connected()) == "20:0 ",
+            "another program that opens a port, and closes it, cuts nothing");
+      check(!followMidi(app), "and is seen once");
+      plug((one + two + other).c_str());
+      check(followMidi(app) && std::string(connected()) == "20:0 24:0 ", "a second keyboard plays too");
+      app.midiReleaseAll = false;
+      plug((two + other).c_str());
+      check(followMidi(app) && std::string(connected()) == "24:0 " && app.midiReleaseAll.load(),
+            "and one that is pulled out lets go of what it held");
+    }
+
     // In and out again faster than anybody looks: the list is as it was.
     const auto leave = (void (*)(int, int)) dlsym(alsa, "fake_seq_exit");
     const char* const keys = "Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n";
@@ -270,6 +294,78 @@ int main() {
     check(hub.open && numbered() == wasOut, "back again, it does");
     cards(folder, {"HDMI", "Laptop", "Scarlett"});
     check(hub.changedSinceLastPush() && numbered() == wasOut, "and it is still that one when another card comes ahead of it");
+  }
+
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  // Picked from the list the window was given, after a card in it has gone and
+  // before the list says so.
+  {
+    const std::string folder = alsadetail::cardsFolder();
+    Instance* inst = &app.instance;
+    installDeviceBridge(inst, hub);
+    const auto place = [](const std::vector<std::string>& list) {
+      for (size_t i = 0; i < list.size(); ++i)
+        if (list[i].find("Scarlett") != std::string::npos) return (int) i;
+      return -1;
+    };
+    // The page is told of all four; then one goes, and the Scarlett is clicked.
+    const auto clicked = [&](const char* backend, const std::vector<std::string>& left) {
+      cards(folder, {"HDMI", "Webcam", "Scarlett", "Vocoder"});
+      hub.select("system", 0, std::string());
+      hub.select("input", -1, std::string());
+      pushDevices(inst, hub);
+      sonore::BridgeMessage m;
+      m.kind = sonore::BridgeMessage::Kind::SelectDevice;
+      m.backend = backend;
+      m.index = place(m.backend == "input" ? PlatformAudioInput::listDevices() : PlatformAudio::listDevices());
+      cards(folder, left);
+      inst->webview.onMessage(m);
+    };
+    const auto isScarlett = [&](const std::string& name) { return place({name}) == 0; };
+    clicked("input", {"HDMI", "Scarlett", "Vocoder"});
+    check(app.inputOpen && isScarlett(app.audioInput.deviceName()), "the input that was picked is what opens");
+    clicked("system", {"HDMI", "Scarlett", "Vocoder"});
+    check(hub.open && isScarlett(hub.name), "and the output");
+    clicked("input", {"HDMI", "Webcam", "Vocoder"});
+    check(!app.inputOpen, "an input that has gone opens no other");
+    clicked("system", {"HDMI", "Webcam", "Vocoder"});
+    check(hub.open && hub.index == 0 && plays(), "nor does an output, and what was playing goes on");
+    inst->webview.onMessage = nullptr;
+  }
+#endif
+
+  // The plugin's own notes, on a synth, when the output they were timed by goes.
+  {
+    struct Synth : public sonore::midiout::Sink {
+      void send(const sonore::MidiMessage& m, double seconds) override {
+        pedals += m.isController() && m.getControllerNumber() == 64 && m.getControllerValue() == 0;
+        ends += pedals > ends && m.isController() && m.getControllerNumber() == 123;
+        when = seconds;
+      }
+      bool close() override { return true; }
+      const std::string& error() const override { return none; }
+      std::string none;
+      int pedals = 0, ends = 0;
+      double when = 0.0;
+    } synth;
+    const auto refuse = (void (*)(int)) dlsym(alsa, "fake_alsa_refuse");
+    hub.select("system", 0, std::string());
+    app.midiSink = &synth;
+    check(hub.select("system", 1, std::string()) && plays() && synth.pedals == 0 && synth.ends == 0,
+          "a switch that works cuts nothing the plugin is holding on a synth");
+    refuse(1);
+    check(!hub.select("system", 0, std::string()) && synth.ends == 16, "one that is refused lets go of it");
+    check(synth.when > 0.0 && synth.when == (double) app.framesElapsed / app.sampleRate, "at the time it is");
+    refuse(0);
+    check(hub.select("system", 0, std::string()) && plays() && synth.ends == 16, "and playing again sends no more");
+    unplug(1);
+    for (int i = 0; i < 1000 && hub.open; ++i) {
+      hub.serviceDeviceLost();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    check(!hub.open && synth.ends == 32, "the last output pulled out lets go of it too");
+    unplug(0);
+    app.midiSink = nullptr;
   }
 
   // The last output goes, and the next one that comes runs at another rate.

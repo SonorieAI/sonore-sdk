@@ -2040,6 +2040,55 @@ int main() {
     }
   }
 
+  // A drop-down filled again while its menu is up: a list of devices when one
+  // is unplugged. What the row said is what is chosen, not the row's number.
+  {
+    struct Page : AudioProcessorEditor {
+      ComboBox box;
+      Page() {
+        addChild(&box);
+        box.setBounds({10.0f, 10.0f, 100.0f, 24.0f});
+      }
+      ~Page() override { removeChild(&box); }
+    };
+    using Items = std::vector<std::string>;
+    const Items was = {"None", "Webcam", "Keys", "Keys", "Vocoder"};
+    const struct {
+      Items now;
+      int click, chosen;
+      const char* what;
+    } cases[] = {
+        {was, 3, 3, "a drop-down's menu chooses the row that was clicked"},
+        {{"None", "Keys", "Keys", "Vocoder", "Zither"}, 4, 3, "and what it said, when the box has been filled again"},
+        {{"None", "Keys", "Keys", "Vocoder"}, 3, 2, "the second of two that say the same"},
+        {{"None", "Webcam", "Keys", "Vocoder"}, 3, 0, "or nothing, when that one has gone"},
+        {{"Webcam", "Keys", "Keys", "Vocoder"}, 1, 0, "and it calls nobody for the one already chosen"},
+        {{}, 2, -1, "nor for a box that has been emptied"},
+    };
+    for (const auto& c : cases) {
+      NativeEditor whole;
+      Page* page = nullptr;
+      whole.setContentFactory([&](const EditorHost&) {
+        std::unique_ptr<Page> made(new Page());
+        page = made.get();
+        return std::unique_ptr<AudioProcessorEditor>(std::move(made));
+      });
+      if (!whole.open(nullptr, nullptr, 0, EditorHost(), 200, 100)) {
+        check(false, "an editor opens");
+        continue;
+      }
+      page->box.setItems(was);
+      int told = 0;
+      page->box.onChange = [&](int) { ++told; };
+      page->openComboMenu(page->box);
+      const bool up = whole.popup().isOpen() && whole.popup().content();
+      page->box.setItems(c.now);
+      if (up) whole.popup().content()->dismissWith(c.click + 1);
+      whole.popup().tick();
+      check(up && page->box.selectedIndex() == c.chosen && told == (c.chosen > 0 ? 1 : 0), c.what);
+    }
+  }
+
   // -- text/uri-list, the format XDND actually delivers --------------------
   //
   // This is where a file drop breaks silently. Every desktop sends percent-
