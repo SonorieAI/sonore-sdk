@@ -183,6 +183,30 @@ int main() {
     check(followMidi(app) && app.midiOpen && !*connected() && app.midiReleaseAll.load(),
           "pulled out, what it held is released, and the next one is waited for");
 
+    // Another program's port comes and goes while a chord is held.
+    {
+      const std::string one = "Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n";
+      const std::string two = "Client  24 : \"Pads\" [Kernel Legacy]\n  Port   0 : \"Pads MIDI 1\" (RWeX) [In/Out]\n";
+      const std::string other = "Client 129 : \"Browser\" [User Legacy]\n  Port   0 : \"Browser out\" (R-e-) [Out]\n";
+      plug(one.c_str());
+      startMidi(app);
+      app.midiReleaseAll = false;
+      plug((one + other).c_str());
+      followMidi(app);
+      const bool came = app.midiReleaseAll.load();
+      plug(one.c_str());
+      followMidi(app);
+      check(!came && !app.midiReleaseAll.load() && app.midiOpen && std::string(connected()) == "20:0 ",
+            "another program that opens a port, and closes it, cuts nothing");
+      check(!followMidi(app), "and is seen once");
+      plug((one + two + other).c_str());
+      check(followMidi(app) && std::string(connected()) == "20:0 24:0 ", "a second keyboard plays too");
+      app.midiReleaseAll = false;
+      plug((two + other).c_str());
+      check(followMidi(app) && std::string(connected()) == "24:0 " && app.midiReleaseAll.load(),
+            "and one that is pulled out lets go of what it held");
+    }
+
     // In and out again faster than anybody looks: the list is as it was.
     const auto leave = (void (*)(int, int)) dlsym(alsa, "fake_seq_exit");
     const char* const keys = "Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n";

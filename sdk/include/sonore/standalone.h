@@ -1691,6 +1691,15 @@ inline bool followMidi(App& app) {
     const bool lost = app.midiDevice.takeDeviceLost();
     if (!lost && now == app.midiSeen) return false;
     const bool everyOne = app.midiListed.empty();
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(SONORE_APPLE_SYNTAX_CHECK)
+    // The list has other programs' ports in it, which "every keyboard" is not
+    // connected to. One that came or went had it all opened again, and the
+    // chord that was being held was cut.
+    if (!lost && everyOne && app.midiDevice.sameKeyboards()) {
+      app.midiSeen = std::move(now);
+      return true;
+    }
+#endif
     // Counted, since two keyboards of one make have one name.
     const auto there = [&](const std::vector<std::string>& list) {
       return std::count(list.begin(), list.end(), app.midiListed);
