@@ -1125,7 +1125,7 @@ private:
    * the end of a film, its threads waited for each other and ReadSample() for
    * them, for good. Told that latency matters it finishes each picture before
    * the next, and none of that happens. The pictures are the same, in the
-   * order they are shown in. It costs a sixth of its speed, a third in some
+   * order they are shown in. It costs a sixth of its speed, two fifths in some
    * films. Only for this codec: the others were not seen to do it.
    */
   void steadyHevcDecoder() {
