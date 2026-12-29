@@ -1099,6 +1099,45 @@ static void testLoadedStateWins() {
     r.state.endGesture(r.mode);
     check(r.at(r.gain) == 6.0f && !r.state.canUndo(), "nor is it a step for being heard while a control is held");
   }
+
+  // The same listener by way of the controls: what it sets is refused, and a
+  // control left where it was put showed a value nobody hears.
+  {
+    using State = AudioProcessorValueTreeState;
+    State::ParameterLayout l;
+    l.add(std::make_unique<AudioParameterChoice>("mode", "Mode", std::vector<std::string>{"A", "B", "C"}, 0));
+    l.add(std::make_unique<AudioParameterFloat>("gain", "Gain", -60.0f, 12.0f, 0.0f));
+    l.add(std::make_unique<AudioParameterBool>("mute", "Mute", false));
+    l.add(std::make_unique<AudioParameterChoice>("shape", "Shape", std::vector<std::string>{"X", "Y", "Z"}, 0));
+    State s(nullptr, "S", std::move(l));
+    gfx::Slider slider;
+    gfx::Button button;
+    gfx::ComboBox combo;
+    State::SliderAttachment sa(s, "gain", slider);
+    State::ButtonAttachment ba(s, "mute", button);
+    State::ComboBoxAttachment ca(s, "shape", combo);
+    struct Sets : State::Listener {
+      std::function<void()> set;
+      void parameterChanged(const std::string&, float) override { set(); }
+    } sets;
+    sets.set = [&] {
+      slider.setValue(0.25f);
+      button.setToggled(true);
+      combo.setSelectedIndex(2);
+    };
+    s.addParameterListener("mode", &sets);
+    StateBag session;
+    session.setDouble("param.mode", 2.0);
+    s.replaceState(session);
+    check(s.parameterAt(2)->rawValue().load() == 0.0f && s.parameterAt(3)->rawValue().load() == 0.0f &&
+              approx(slider.value(), s.parameterAt(1)->getDefaultValue(), 1e-5) && !button.isToggled() &&
+              button.label() == "Off" && combo.selectedIndex() == 0,
+          "a slider, a button and a list a listener sets meanwhile go back to what was loaded");
+    s.setParameterValue(0, 1.0f);
+    check(s.parameterAt(2)->rawValue().load() == 1.0f && s.parameterAt(3)->rawValue().load() == 2.0f &&
+              button.isToggled() && combo.selectedIndex() == 2,
+          "and set their parameters when the user changes the mode");
+  }
 }
 
 // ── What the host knows of a control in a plugin's own editor ───────────────

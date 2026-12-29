@@ -121,9 +121,9 @@ struct EditorHost {
   /**
    * Whether getParameter, called right after setParameter, gives the value the
    * parameter took -- which need not be the one it was given: put on an
-   * interval, or changed again by whoever heard of it. A slider then shows
-   * that value. False where the host may answer a moment later, and the slider
-   * shows what it set until the next sync. editorHostFor() sets it.
+   * interval, changed again by whoever heard of it, or refused. The control then
+   * shows that value. False where the host may answer a moment later, and the
+   * control shows what it set until the next sync. editorHostFor() sets it.
    */
   bool readsBack = false;
 
@@ -445,7 +445,9 @@ public:
       if (host.beginGesture) host.beginGesture(index);
       if (host.setParameter) host.setParameter(index, plain);
       if (host.endGesture) host.endGesture(index);
-      if (!held.expired()) updateLabel();
+      if (held.expired()) return;
+      if (host_.readsBack) sync(); // where the parameter went, which may be nowhere
+      else updateLabel();
     };
     sync();
   }
@@ -526,6 +528,7 @@ public:
       // A choice is a complete edit: opened and closed around one change,
       // never left open the way a drag is. On copies, as a button's: given
       // another parameter by the change, this ended the gesture of that one.
+      const std::weak_ptr<const bool> held = binding_.hold();
       const EditorHost host = host_;
       const int index = index_;
       // Where step N sits is plugin.h's rule (stepValueOf), the same one the
@@ -535,6 +538,7 @@ public:
       if (host.beginGesture) host.beginGesture(index);
       if (host.setParameter) host.setParameter(index, plain);
       if (host.endGesture) host.endGesture(index);
+      if (!held.expired() && host_.readsBack) sync(); // as a button's
     };
     sync();
   }

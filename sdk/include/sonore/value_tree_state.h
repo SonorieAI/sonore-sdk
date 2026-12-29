@@ -1293,8 +1293,8 @@ private:
     group.flattenInto(out, std::string());
   }
 
-  /** [audio-thread] A value into parameter `i`, and word to the listeners
-   *  when it moved. */
+  /** [audio-thread, or syncFromHost()] A value into parameter `i`, and word to
+   *  the listeners when it moved. */
   void storeFromAudio(int i, float plain) {
     RangedAudioParameter& p = *params_[(size_t) i];
     const float legal = p.legalise(plain);
