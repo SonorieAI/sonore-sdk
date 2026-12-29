@@ -53,7 +53,10 @@ public:
    *  has somewhere to write that the audio thread is not reading. 32768 at
    *  48 kHz is 0.68 s per half, which is more scheduling slack than any
    *  desktop needs and small enough that a hundred voices is still megabytes
-   *  rather than gigabytes. */
+   *  rather than gigabytes. That is the slack playback has while it moves
+   *  forward: a jump back to a frame the window has left finds nothing until
+   *  the worker has read both halves again, which is why a SampleVoice keeps
+   *  the start of its file itself. */
   static constexpr size_t kHalfFrames = 32768;
   /** How far behind the play position a reader may still read: the half it
    *  is leaving is kept until playback is this far into the next, and a seek
@@ -80,6 +83,8 @@ public:
     tail_.assign(kTailFrames * (size_t) channels_, 0.0f);
     tailFilled_.store(0, std::memory_order_seq_cst);
     resetCounters();
+    retryIn_ = 0;
+    retryPause_ = 1;
     state_.store(0, std::memory_order_seq_cst); // nothing readable until a seek fills it
     filled_[0].store(0, std::memory_order_relaxed);
     filled_[1].store(0, std::memory_order_relaxed);
@@ -213,6 +218,9 @@ public:
    *  actually left a half, at which point it refetches that half for the far
    *  side of the window. Doing it any earlier would mean reading frames that
    *  are still being played out of.
+   *
+   *  A read that failed or came back short -- a network drive waking up -- is
+   *  tried again on a later call, for the frames it left out.
    */
   void service(uint64_t playPosition) {
     if (!reader_.isOpen()) return;
@@ -267,6 +275,8 @@ public:
         // first: a gap in the release of every such note.
         const uint64_t windowEnd = this->windowBase() + kHalfFrames * 2;
         if (loopEnd + kTailFrames > windowEnd) fillTail(windowEnd);
+      } else {
+        completeWindow(playPosition);
       }
       return;
     }
@@ -288,7 +298,10 @@ public:
     // before the position it plays. Recycled the moment playback crossed,
     // those frames were gone, and a voice read silence for its kernel's
     // reach at every half crossing.
-    if (playPosition < windowBase + kHalfFrames + kReachBehind) return;
+    if (playPosition < windowBase + kHalfFrames + kReachBehind) {
+      completeWindow(playPosition);
+      return;
+    }
 
     // Playback has crossed into the second half, so the first is finished
     // with and becomes the half AFTER the second.
@@ -427,8 +440,63 @@ private:
     tailFilled_.store(0, std::memory_order_seq_cst);
     waitForReaders();
     tailStart_ = fromFrame;
-    const size_t filled = fromFrame < reader_.numFrames() ? readFromFile(fromFrame, tail_.data(), kTailFrames) : 0;
-    tailFilled_.store(filled, std::memory_order_seq_cst);
+    topUp(tailFilled_, tail_.data(), fromFrame, kTailFrames);
+  }
+
+  /** [worker] Read what the file has from `fromFrame` on and `filled` of
+   *  `capacity` frames says is not there yet, onto the end of what is. Shuts
+   *  nothing: a read() never looks past `filled`, which moves once the frames
+   *  have landed. True when some are still missing; `got` counts what came. */
+  bool topUp(std::atomic<size_t>& filled, float* to, uint64_t fromFrame, size_t capacity, size_t* got = nullptr) {
+    const uint64_t total = reader_.numFrames();
+    if (fromFrame >= total) return false;
+    const size_t want = (size_t) (std::min)((uint64_t) capacity, total - fromFrame);
+    const size_t have = filled.load(std::memory_order_relaxed);
+    if (have >= want) return false;
+    const size_t came = readFromFile(fromFrame + have, to + have * channels_, want - have);
+    filled.store(have + came, std::memory_order_seq_cst);
+    if (got) *got += came;
+    return have + came < want;
+  }
+
+  /**
+   * [worker] With nothing to move, fetch what an earlier read did not bring.
+   *
+   * A half was taken for as long as it came back, and nothing looked again:
+   * one failed read of a file shorter than the window, which never slides
+   * past it, was silence in every note until the instrument was loaded anew.
+   *
+   * After a read that brings nothing the pause before the next doubles, in
+   * calls: a file cut short since it was opened is not read at every call for
+   * ever, and a disk that was away is back after at most as long again.
+   * Playback going back outside a loop, which is a new note, asks at once.
+   */
+  void completeWindow(uint64_t playPosition) {
+    const uint64_t base = windowBase();
+    if (base != completedBase_ || (!pinned_ && playPosition < lastPosition_)) {
+      retryIn_ = 0;
+      retryPause_ = 1;
+    }
+    completedBase_ = base;
+    lastPosition_ = playPosition;
+    if (retryIn_ > 0) {
+      --retryIn_;
+      return;
+    }
+    bool missing = false;
+    size_t got = 0;
+    for (const uint64_t from : {base, base + kHalfFrames}) {
+      const size_t half = halfIndexFor(from);
+      missing |= topUp(filled_[half], buffer_.data() + half * kHalfFrames * channels_, from, kHalfFrames, &got);
+    }
+    if (pinned_ && tailStart_ == base + kHalfFrames * 2)
+      missing |= topUp(tailFilled_, tail_.data(), tailStart_, kTailFrames, &got);
+    if (!missing || got > 0) {
+      retryPause_ = 1;
+      return;
+    }
+    retryIn_ = retryPause_;
+    retryPause_ *= 2;
   }
 
   /** The window as one word: its base in halves above the two bits that say
@@ -493,6 +561,10 @@ private:
   std::atomic<uint64_t> loopStart_{0}, loopEnd_{0};
   std::atomic<bool> fits_{false}, loopChanged_{false};
   bool pinned_ = false; // the worker's: written only in service()
+  // completeWindow()'s, and so the worker's: the calls until it reads again,
+  // the pause after that, and the window and position it last saw.
+  uint64_t retryIn_ = 0, retryPause_ = 1;
+  uint64_t completedBase_ = 0, lastPosition_ = 0;
   std::string error_;
 };
 

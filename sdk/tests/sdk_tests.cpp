@@ -20,6 +20,7 @@
 #include <sstream>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <cstdlib>
 #include <string>
@@ -9961,6 +9962,61 @@ static void testSampleStreaming() {
     check(got == 100, "a read past the end returns what the file had");
     check(streamer.underrunFrames() == 0,
           "and running out of recording is not counted as an underrun");
+  }
+
+  // ── A read that fails, and a disk that comes back ─────────────────────────
+  //
+  // The window took what a read brought and never asked for the rest, so one
+  // read that failed was silence for good in a sample shorter than the
+  // window. The file is cut short here while it is open, and then whole again.
+  {
+    const char* cutPath = tempPath("sonore-stream-cut.wav");
+    std::vector<char> bytes;
+    const auto holds = [&](size_t frames) { // the file, cut to so many of its frames
+      std::ofstream out(cutPath, std::ios::binary | std::ios::trunc);
+      out.write(bytes.data(), (std::streamsize) (bytes.size() - (110000 - frames) * 2 * sizeof(float)));
+    };
+    WavData disk;
+    bool ok = sonore::writeWav(cutPath, whole.samples.data(), 110000, 2, 48000) && readAudioFile(cutPath, &disk);
+    {
+      std::ifstream in(cutPath, std::ios::binary);
+      bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const auto served = [&](SampleStreamer& s, uint64_t from, size_t count) {
+      std::vector<float> got(count * 2);
+      const size_t n = s.read(from, got.data(), count);
+      for (size_t i = 0; i < n * 2; ++i)
+        if (got[i] != disk.samples[(size_t) from * 2 + i]) return (size_t) 0;
+      return n;
+    };
+
+    SampleStreamer streamer;
+    ok = ok && streamer.open(cutPath);
+    holds(20000);
+    streamer.seek(0);
+    for (int i = 0; i < 100; ++i) streamer.service(64 * (uint64_t) i);
+    const size_t cut = served(streamer, 0, 65536);
+    holds(110000);
+    streamer.service(0); // the next note
+    const size_t after = served(streamer, 0, 65536);
+    char msg[200];
+    std::snprintf(msg, sizeof(msg), "a read that came back short is made good by the next note "
+                  "(%zu frames in the window, then %zu)", cut, after);
+    check(ok && cut < 65536 && after == 65536, msg);
+
+    // And the frames held past a loop that ends near its window.
+    streamer.setLoop(40000, 98000);
+    streamer.service(33100); // slides: the window is now 32768 to 98304
+    holds(98304);
+    streamer.service(40000); // in the loop, with little or nothing to be had past the window
+    const size_t few = served(streamer, 98304, SampleStreamer::kTailFrames);
+    holds(110000);
+    for (int i = 1; i < 4; ++i) streamer.service(40000 + 64 * (uint64_t) i);
+    check(streamer.isPinned() && few < SampleStreamer::kTailFrames &&
+              served(streamer, 98304, SampleStreamer::kTailFrames) == SampleStreamer::kTailFrames,
+          "...and so are the frames past a loop's window");
+    streamer.close();
+    std::remove(cutPath);
   }
 
   {
