@@ -38057,6 +38057,24 @@ static void testSettingsPastTheMaths() {
         run(4800);
       }
     check(finite, "a Q, gain or range past the maths leaves the dynamic EQ finite");
+    // A shelf at an infinite Q, whose dynamic gain comes by the ones that had
+    // no finite design: a NaN sample here and there.
+    finite = true;
+    for (auto shape : {sonore::DynamicEq<4>::Shape::LowShelf, sonore::DynamicEq<4>::Shape::HighShelf}) {
+      sonore::DynamicEq<4>::Band bad = good;
+      bad.shape = shape;
+      bad.q = INFINITY;
+      eq.setBand(1, bad);
+      run(9600);
+      for (float hz = 20.0f; hz < 20000.0f; hz *= 1.3f)
+        for (float gain = -30.0f; gain <= 30.0f; gain += 2.5f) {
+          double c[5];
+          sonore::eqdetail::designCoefficients(shape, hz, INFINITY, gain, 48000.0f, true, c);
+          for (double k : c) finite = finite && std::isfinite(k);
+        }
+    }
+    eq.setBand(1, {});
+    check(finite, "...and so does an infinite Q on a shelf, at any gain");
     eq.setBand(0, good);
     double energy = 0.0;
     finite = true;
