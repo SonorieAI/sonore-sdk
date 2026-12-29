@@ -145,21 +145,6 @@ inline void addTickHook(TickHook hook) {
   if (std::find(hooks.begin(), hooks.end(), hook) == hooks.end()) hooks.push_back(hook);
 }
 
-/** Things that must take their native windows OUT of a peer's window before
- *  it is destroyed -- the embedded native views again. Destroying a window
- *  destroys its children, and a foreign HWND or an ActiveX site parented to
- *  the peer is not the peer's to destroy: a frame remade by setResizable
- *  took the caller's window with it. Called with the peer's own handle. */
-using DetachHook = void (*)(void* peerWindow);
-inline std::vector<DetachHook>& detachHooks() {
-  static std::vector<DetachHook> hooks;
-  return hooks;
-}
-inline void addDetachHook(DetachHook hook) {
-  std::vector<DetachHook>& hooks = detachHooks();
-  if (std::find(hooks.begin(), hooks.end(), hook) == hooks.end()) hooks.push_back(hook);
-}
-
 /** Round a logical size to device pixels the way Backing does. */
 inline int toDevice(float logical, float scale) { return (int) std::lround(logical * scale); }
 
@@ -2210,14 +2195,7 @@ inline void TopLevelWindow::removeFromDesktop() {
   frame_.reset();
 }
 
-inline void TopLevelWindow::closePeer() {
-  // Over a copy: a hook is free to register another.
-  if (void* content = peerHandle()) {
-    const std::vector<detail::tlw::DetachHook> hooks = detail::tlw::detachHooks();
-    for (detail::tlw::DetachHook hook : hooks) hook(content);
-  }
-  peer_.close();
-}
+inline void TopLevelWindow::closePeer() { peer_.close(); }
 
 inline bool TopLevelWindow::ensureFrame() {
   if (frame_) return true;

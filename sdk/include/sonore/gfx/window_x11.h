@@ -1057,6 +1057,7 @@ public:
     // cannot disagree.
     backing_.setScale(openScale_);
     backing_.setDeviceSize(width, height);
+    detail::peerOpened(handle(), backing_);
 
     // Tell the desktop this window takes drops. Version 5 is what every
     // current implementation speaks; without this property no source will
@@ -1064,7 +1065,7 @@ public:
     xdnd_.intern(display_);
     {
       const unsigned long version = 5;
-      x.XChangeProperty(display_, window_, xdnd_.aware, 6 /*XA_ATOM*/, 32, 0 /*PropModeReplace*/,
+      x.XChangeProperty(display_, window_, xdnd_.aware, 4 /*XA_ATOM*/, 32, 0 /*PropModeReplace*/,
                         (const unsigned char*) &version, 1);
     }
 
@@ -1122,6 +1123,8 @@ public:
     // call into a peer that is gone the next time a server starts.
     if (display_) {
       giveKeyboardBack();
+      // Another program's window embedded in this one would go with it.
+      if (window_) detail::peerClosing(handle());
       // The host may have destroyed its window first, and ours went with it.
       // Most of what follows is then about things that are gone.
       {
@@ -2208,6 +2211,9 @@ private:
         // us to close. From here isOpen() is false and everything that draws or
         // resizes does nothing; close() tidies up the rest.
         else if (event.xdestroywindow.window == window_) {
+          // Said now, while it still has its id: the next window the server
+          // makes can have the same one.
+          detail::peerClosing(handle());
           window_ = 0;
           forgetDrag();
         }

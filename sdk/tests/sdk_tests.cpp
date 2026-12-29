@@ -29237,6 +29237,43 @@ static void testGfxAccessibility() {
     check(nodes[1].info.focused, "and the focused one says that too");
   }
 
+  // -- What is scrolled out of sight is not under the pointer --
+  {
+    Component root;
+    root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    Button save("Save");
+    save.setBounds({10.0f, 5.0f, 80.0f, 24.0f});
+    root.addChild(&save);
+    Component content;
+    content.setBounds({0.0f, 0.0f, 380.0f, 1000.0f});
+    content.setAccessibilityIgnored(true);
+    Button above("Above"), below("Below");
+    above.setBounds({10.0f, 5.0f, 80.0f, 24.0f});
+    below.setBounds({10.0f, 150.0f, 80.0f, 24.0f});
+    content.addChild(&above);
+    content.addChild(&below);
+    Viewport view;
+    view.setBounds({0.0f, 40.0f, 400.0f, 260.0f});
+    view.setViewedComponent(&content);
+    root.addChild(&view);
+    view.setViewPosition(0.0f, 30.0f); // Above now lies over Save, all of it above the viewport
+
+    std::vector<AccessibleNode> nodes;
+    collectAccessible(&root, nodes);
+    const AccessibleNode *under = nullptr, *aboveNode = nullptr, *belowNode = nullptr;
+    for (const AccessibleNode& n : nodes) {
+      if (n.visibleBounds.contains({50.0f, 17.0f})) under = &n;
+      if (n.component == &above) aboveNode = &n;
+      if (n.component == &below) belowNode = &n;
+    }
+    check(under && under->component == &save && root.hitTest({50.0f, 17.0f}) == &save,
+          "the button above a scrolled viewport is what a reader finds under the pointer, and the mouse");
+    check(aboveNode && aboveNode->visibleBounds.isEmpty() && aboveNode->info.bounds.y == 15.0f &&
+              aboveNode->info.bounds.h == 24.0f && belowNode && belowNode->visibleBounds.y == 160.0f &&
+              belowNode->visibleBounds.h == 24.0f,
+          "what is scrolled out is still listed, at its own place, with nothing of it visible");
+  }
+
   // -- A knob nobody named still says something --
   {
     Slider bare;

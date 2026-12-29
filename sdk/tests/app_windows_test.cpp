@@ -1373,6 +1373,63 @@ static void testEmbedding() {
   DestroyWindow(foreign);
 
   {
+    // A plugin's editor, in a window of the host's that is never shown.
+    static const CLSID webBrowser = {0x8856F961, 0x340A, 0x11D0, {0xA9, 0x6B, 0x00, 0xC0, 0x4F, 0xD7, 0x05, 0xA2}};
+    HWND hosts = CreateWindowExW(0, L"STATIC", L"plugin host", WS_POPUP, 0, 0, 900, 700, nullptr, nullptr,
+                                 GetModuleHandleW(nullptr), nullptr);
+    HWND mine = CreateWindowExW(0, L"STATIC", L"foreign 3", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+    Widget page;
+    NativeWindow editor;
+    editor.open(hosts, page, 400, 300);
+    HWNDComponent hc;
+    page.addChild(&hc);
+    hc.setBounds(Rect(100.0f, 50.0f, 200.0f, 100.0f));
+    hc.setParentWindow(editor.handle());
+    hc.setHWND(mine);
+    ActiveXControlComponent ax;
+    page.addChild(&ax);
+    ax.setBounds(Rect(10.0f, 160.0f, 80.0f, 60.0f));
+    ax.setParentWindow(editor.handle());
+    const bool made = ax.createControl(&webBrowser);
+    HWND site = (HWND) ax.getSiteWindow();
+    const float e = 1.5f * editor.scale(); // a host's word, which is not the monitor's
+    editor.setScale(e);
+    hc.updateBounds();
+    ax.updateBounds();
+    RECT r = childRect(mine), a = site ? childRect(site) : RECT{};
+    std::snprintf(msg, sizeof(msg), "in an editor the host scaled to %.2f it is at %ld,%ld, %ld wide", e, r.left,
+                  r.top, r.right - r.left);
+    check(GetParent(mine) == (HWND) editor.handle() && r.left == std::lround(100 * e) &&
+              r.top == std::lround(50 * e) && r.right - r.left == std::lround(200 * e) &&
+              r.bottom - r.top == std::lround(100 * e),
+          msg);
+    check(made && a.top == std::lround(160 * e) && a.right - a.left == std::lround(80 * e), "and so is a control");
+    hc.resizeToFit();
+    check(std::fabs(hc.bounds().w - 200.0f) < 0.5f, "resizeToFit() goes by the same scale");
+    editor.close();
+    check(IsWindow(mine) && GetParent(mine) == nullptr && !(GetWindowLongPtrW(mine, GWL_STYLE) & WS_VISIBLE),
+          "an editor that closes hands the foreign HWND back, hidden");
+    check(made && IsWindow(site) && ax.isControlOpen(), "and leaves the control alive");
+    hc.updateBounds();
+    check(GetParent(mine) == nullptr && !(GetWindowLongPtrW(mine, GWL_STYLE) & WS_VISIBLE),
+          "which stays hidden while there is no editor");
+    editor.open(hosts, page, 400, 300);
+    hc.setParentWindow(editor.handle());
+    ax.setParentWindow(editor.handle());
+    ax.updateBounds();
+    check(GetParent(mine) == (HWND) editor.handle() && GetParent(site) == (HWND) editor.handle(),
+          "and both go into the next one");
+    ax.deleteControl();
+    hc.setHWND(nullptr);
+    page.removeChild(&ax);
+    page.removeChild(&hc);
+    editor.close();
+    DestroyWindow(mine);
+    DestroyWindow(hosts);
+  }
+
+  {
     // The WebBrowser control, which every Windows still carries.
     static const CLSID webBrowser = {0x8856F961, 0x340A, 0x11D0, {0xA9, 0x6B, 0x00, 0xC0, 0x4F, 0xD7, 0x05, 0xA2}};
     static const IID webBrowser2 = {0xD30C1661, 0xCDAF, 0x11D0, {0x8A, 0x3E, 0x00, 0xC0, 0x4F, 0xC9, 0xE2, 0x6E}};

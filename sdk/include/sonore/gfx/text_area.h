@@ -686,7 +686,8 @@ private:
       const std::vector<uint32_t>& text = shown();
       for (size_t i = line.end; i < line.next && text[i] == ' '; ++i) ++spaces;
       if (space > 0.0f) at += (std::min)(spaces, (size_t) ((x - chars.width) / space + 0.5f));
-      at = (std::min)(at, line.next - 1);
+      // Nothing follows the last line, whose spaces may be the text's end.
+      if (k + 1 < lines().size()) at = (std::min)(at, line.next - 1);
     }
     if (atEnd) *atEnd = at == line.end && softEnd(k);
     return (int) at;

@@ -1151,6 +1151,19 @@ int main() {
   check(poster != nullptr, "the test opened its own connection");
   if (!poster) return 1;
 
+  {
+    // As the specification has it, and as a source that checks asks for it.
+    Atom type = 0;
+    int format = 0;
+    unsigned long count = 0, after = 0;
+    unsigned char* data = nullptr;
+    XGetWindowProperty(poster, wid, XInternAtom(poster, "XdndAware", 0), 0, 1, 0, XA_ATOM, &type, &format, &count,
+                       &after, &data);
+    check(type == XA_ATOM && format == 32 && count == 1 && data && *(const unsigned long*) data == 5,
+          "it says it takes drops, version 5, in a property of the type XDND gives it");
+    if (data) XFree(data);
+  }
+
   auto flushAndPump = [&]() {
     XFlush(poster);
     // Several rounds: XSendEvent goes through the server, so there is a real

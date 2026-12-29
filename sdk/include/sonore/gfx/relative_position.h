@@ -40,11 +40,14 @@
 // of itself, directly or through others, fails to evaluate with the chain
 // named. Two components each positioned against the other is subtler: each
 // move notifies the other, and the pair would chase each other forever. A
-// positioner re-entered while it is still applying -- which is exactly that
-// chase -- checks whether its answer has CHANGED: if not, the layout has
-// converged and nothing is wrong (A's x from B and B's y from A is a valid
-// layout); if so, it stops, and every positioner in the loop reports
-// hasCycle().
+// positioner re-entered while it is still applying checks whether its answer
+// has CHANGED: if not, nothing is wrong and nothing is left to do. If so, it
+// may still be a valid layout -- A's x from B and B's y from A, where one
+// resize of the parent moves both edges of B at once -- so it applies again
+// once the move it is in has returned. Only when that does not settle, in
+// eight rounds for one component or 256 over all of them, does it stop:
+// every positioner in the loop reports hasCycle() and stays where it is until
+// something else sets it off.
 //
 // ── The evaluator ───────────────────────────────────────────────────────────
 //
@@ -1062,6 +1065,9 @@ public:
   /** Stops listening to its marker lists. Run by removeFrom, by a later
    *  applyToComponent on the same component, or when the component goes. */
   ~RelativeCoordinatePositionerBase() override {
+    // Its component's resized() may remove or replace it, inside its apply().
+    for (Turn& t : positioning())
+      if (t.who == this) t.who = nullptr;
     for (const MarkerList* m : markers_)
       if (m) const_cast<MarkerList*>(m)->removeListener(this);
   }
@@ -1072,37 +1078,57 @@ public:
   /** Evaluate and move the component, with the cycle check described at the
    *  top of this file. */
   void apply() {
-    std::vector<RelativeCoordinatePositionerBase*>& stack = positioning();
-    auto self = std::find(stack.begin(), stack.end(), this);
+    std::vector<Turn>& stack = positioning();
+    auto self = std::find_if(stack.begin(), stack.end(), [this](const Turn& t) { return t.who == this; });
     if (self != stack.end()) {
       std::string why;
       const Rect again = computeBounds(&why);
       const Rect now = component_->bounds();
       if (why.empty() && again.x == now.x && again.y == now.y && again.w == now.w && again.h == now.h)
         return; // converged: re-entered with nothing left to change
+      if (self->rounds < kMaxRounds && roundsLeft() > 0) {
+        self->again = true; // the apply() below goes round once more
+        return;
+      }
       for (auto it = self; it != stack.end(); ++it) {
-        (*it)->cycle_ = true;
-        (*it)->error_ = "circular dependency between positioned components";
+        if (!it->who) continue;
+        it->who->cycle_ = true;
+        it->who->cyclePass_ = pass();
+        it->who->error_ = "circular dependency between positioned components";
       }
       return;
     }
+    if (stack.empty()) {
+      ++pass();
+      roundsLeft() = kMaxRoundsInAll;
+    } else if (cyclePass_ == pass()) {
+      return; // in a loop that did not settle: going on would only chase it
+    }
     cycle_ = false;
     error_.clear();
-    std::string why;
-    const Rect bounds = computeBounds(&why);
-    if (!why.empty()) {
-      error_ = why;
+    const size_t at = stack.size();
+    stack.push_back(Turn{this});
+    for (;;) {
+      std::string why;
+      const Rect bounds = computeBounds(&why);
+      // Listening to what it depends on BEFORE moving: the move may set off
+      // the very positioner that depends back on this one, and if this one is
+      // not yet listening the loop goes round once, unseen, and stops with
+      // the two components disagreeing about where they are.
       updateDependencies();
-      return;
+      if (!why.empty()) {
+        error_ = why;
+        break;
+      }
+      stack[at].again = false;
+      component_->setBounds(bounds);
+      // `this` is gone if the move removed or replaced this positioner, so
+      // the stack is asked first.
+      if (!stack[at].who || !stack[at].again) break;
+      ++stack[at].rounds;
+      --roundsLeft();
     }
-    // Listening to what it depends on BEFORE moving: the move may set off
-    // the very positioner that depends back on this one, and if this one is
-    // not yet listening the loop goes round once, unseen, and stops with
-    // the two components disagreeing about where they are.
-    updateDependencies();
-    stack.push_back(this);
-    component_->setBounds(bounds);
-    stack.erase(std::remove(stack.begin(), stack.end(), this), stack.end());
+    stack.resize(at);
   }
 
   /** Whether the last apply stopped because positioned components kept moving
@@ -1162,9 +1188,29 @@ protected:
   }
 
 private:
-  static std::vector<RelativeCoordinatePositionerBase*>& positioning() {
-    static std::vector<RelativeCoordinatePositionerBase*> stack;
+  /** One apply() in progress. Kept here and not in the positioner, which may
+   *  be destroyed by the move it makes. */
+  struct Turn {
+    RelativeCoordinatePositionerBase* who = nullptr;
+    int rounds = 0;
+    bool again = false; // its answer changed while it was moving
+    explicit Turn(RelativeCoordinatePositionerBase* p = nullptr) : who(p) {}
+  };
+  static constexpr int kMaxRounds = 8;        // for one positioner
+  static constexpr int kMaxRoundsInAll = 256; // rounds nest, so also for the whole pass
+
+  static std::vector<Turn>& positioning() {
+    static std::vector<Turn> stack;
     return stack;
+  }
+  static int& roundsLeft() {
+    static int left = 0;
+    return left;
+  }
+  /** Counts the outermost apply()s: what one moves in turn is the same pass. */
+  static unsigned long long& pass() {
+    static unsigned long long n = 0;
+    return n;
   }
 
   void updateDependencies() {
@@ -1231,6 +1277,7 @@ private:
   std::vector<const MarkerList*> markers_;
   std::string error_;
   bool cycle_ = false;
+  unsigned long long cyclePass_ = 0; // the pass cycle_ was set in
   int applies_ = 0;
 
   friend class RelativeRectangle;

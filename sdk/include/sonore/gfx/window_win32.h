@@ -220,6 +220,7 @@ public:
       router_ = nullptr;
       return false;
     }
+    detail::peerOpened(hwnd_, backing_);
     refreshDisplays();
     // Our own window's DPI, now that there is one. Usually the parent's, and
     // when it is not -- a top-level window that landed on another monitor --
@@ -308,6 +309,8 @@ public:
       // there will paint into an object that is halfway gone.
       SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
       KillTimer(hwnd_, kTimerId);
+      // And what is embedded in it out first, or it would go with it.
+      detail::peerClosing(hwnd_);
       DestroyWindow(hwnd_);
       hwnd_ = nullptr;
     }
