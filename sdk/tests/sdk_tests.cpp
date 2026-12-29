@@ -36719,6 +36719,37 @@ static void testSynthesis() {
     check(worstDc < 1e-4 && ringing == 0, ksl);
   }
 
+  // A pluck is centred. The mean of a burst of 18 samples is far from zero and
+  // went round with it: at the top of a guitar every other pluck was a thump
+  // with an offset of -29 dBFS, the worst ones louder than their note.
+  for (float damping : {0.2f, 1.0f}) {
+    const float hz = damping < 1.0f ? 2637.0f : 440.0f;
+    std::vector<double> offsets;
+    double power = 0.0;
+    auto string = std::make_unique<sonore::KarplusStrong<>>();
+    string->setSampleRate((float) sr);
+    string->setDecay(2.0f);
+    string->setDamping(damping);
+    const int whole = (int) std::lround(std::round(0.02 * hz) * sr / hz); // whole periods, about 20 ms
+    for (int k = 0; k < 200; ++k) {
+      string->noteOn(hz, 0.8f);
+      double sum = 0.0;
+      for (int i = 0; i < 240 + whole; ++i) {
+        const float y = string->render();
+        if (i < 240) continue;
+        sum += y;
+        power += (double) y * y / (200.0 * whole);
+      }
+      offsets.push_back(std::fabs(sum / whole));
+    }
+    std::sort(offsets.begin(), offsets.end());
+    const double median = 20.0 * std::log10(offsets[100]), worst = 20.0 * std::log10(offsets[199]);
+    char ksl[200];
+    std::snprintf(ksl, sizeof(ksl), "200 plucks at %.0f Hz start centred (offset %.1f dBFS, %.1f at worst, notes %.1f)",
+                  (double) hz, median, worst, 10.0 * std::log10(power));
+    check(median < -42.0 && worst < -35.0, ksl);
+  }
+
   // ── Karplus-Strong at high rates: every note down to the 20 Hz it accepts ──
   // The string is a delay line one period long, and a 4096-sample line is
   // 47 Hz at 192 kHz: an E1 asked for at 41 Hz sounded at 47, a bass note
@@ -47421,8 +47452,7 @@ static void testHeardAndMended() {
     }
     return high - low;
   };
-  // A string: what is over 3 kHz, from 0.3 to 0.6 s, and when it is over.
-  struct Rung { double top, over; };
+  // A string: what is over 3 kHz, from 0.3 to 0.6 s.
   auto ring = [](float sr, float hz, float damping, float seconds) {
     auto string = std::make_unique<sonore::KarplusStrong<>>();
     string->setSampleRate(sr);
@@ -47434,19 +47464,34 @@ static void testHeardAndMended() {
     above.highpass(3000.0f, 0.7071f);
     below.setSampleRate(sr);
     below.lowpass(8000.0f, 0.7071f);
-    Rung out{0.0, seconds};
+    double top = 0.0;
     for (int i = 0; i < (int) (seconds * sr); ++i) {
       const float y = below.process(above.process(string->render()));
-      if (i > (int) (0.3f * sr) && i < (int) (0.6f * sr)) out.top += (double) y * y / sr;
-      if (!string->isActive()) out.over = std::fmin(out.over, (double) i / sr);
+      if (i > (int) (0.3f * sr) && i < (int) (0.6f * sr)) top += (double) y * y / sr;
     }
-    out.top = 10.0 * std::log10(out.top);
-    return out;
+    return 10.0 * std::log10(top);
   };
-  const double bright = spread([&](float sr) { return ring(sr, 220.0f, 0.0f, 0.6f).top; });
+  const double bright = spread([&](float sr) { return ring(sr, 220.0f, 0.0f, 0.6f); });
   std::snprintf(msg, sizeof(msg), "a bright string is as bright at any rate (%.1f dB)", bright);
   check(bright < 3.0, msg);
-  const double long48 = ring(48000.0f, 41.0f, 1.0f, 3.0f).over, long192 = ring(192000.0f, 41.0f, 1.0f, 3.0f).over;
+  // The middle one of forty plucks: each is another burst of noise, and rings
+  // between 1.2 and 1.45 s at either rate.
+  auto rings = [](float sr) {
+    auto string = std::make_unique<sonore::KarplusStrong<>>();
+    string->setSampleRate(sr);
+    string->setDecay(1.5f);
+    string->setDamping(1.0f);
+    std::vector<double> over;
+    for (int k = 0; k < 40; ++k) {
+      string->noteOn(41.0f, 0.8f);
+      int i = 0;
+      while (string->isActive() && i < (int) (3.0f * sr)) string->render(), ++i;
+      over.push_back((double) i / sr);
+    }
+    std::sort(over.begin(), over.end());
+    return over[20];
+  };
+  const double long48 = rings(48000.0f), long192 = rings(192000.0f);
   std::snprintf(msg, sizeof(msg), "and a low one is let ring as long at 192 kHz (%.2f and %.2f s)", long192, long48);
   check(std::fabs(long192 - long48) < 0.05, msg);
 
