@@ -1133,10 +1133,12 @@ static void testDragOut() {
   for (char& c : forward)
     if (c == '\\') c = '/';
 
+  // A desktop that gets no input has no pointer, and the system's drag waits
+  // there for a mouse or a key that never comes.
   POINT pointer{};
   const bool havePointer = GetCursorPos(&pointer) != 0;
-  if (!havePointer) std::printf("  ---- no pointer on this desktop: the system's drag runs, and finds nobody ----\n");
-  for (int round = 0; round < 3; ++round) {
+  if (!havePointer) std::printf("  ---- no pointer on this desktop: the system's drag is NOT exercised ----\n");
+  for (int round = 0; havePointer && round < 3; ++round) {
     Component tree;
     tree.setBounds({0, 0, 200, 100});
     ClipSource source;
@@ -1189,9 +1191,7 @@ static void testDragOut() {
     char msg[300];
     std::snprintf(msg, sizeof(msg), "(began %d, finished %d, taken %d, %d file(s), text \"%s\")", source.began,
                   source.calls, source.taken, (int) files.got.size(), field.received.c_str());
-    if (!havePointer) {
-      check(source.began && source.calls == 1 && !source.taken, (std::string("the drag ends ") + msg).c_str());
-    } else if (round == 0) {
+    if (round == 0) {
       check(source.began && source.calls == 1 && source.taken, (std::string("the system drags two files ") + msg).c_str());
       check(files.got.size() == 2 && files.got[0] == one && files.got[1] == two,
             "...and they arrive by their whole names, one with a note in it");
