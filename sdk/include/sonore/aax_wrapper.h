@@ -607,8 +607,15 @@ public:
     if (!ok) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     // What this instance says of the same sound need not be what the chunk
     // did: an update saves one more key, a sampler finds its file elsewhere.
-    clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + total), &chunkSound);
-    chunkPlaysAs = clapwrap::presetSoundHash(&shared);
+    // With no memory left to work that out the session is loaded all the same,
+    // and the two stay those of the chunk before.
+    clapwrap::unlessThrown(false, [&] {
+      uint64_t sound = chunkSound;
+      clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + total), &sound);
+      chunkPlaysAs = clapwrap::presetSoundHash(&shared);
+      chunkSound = sound;
+      return true;
+    });
     syncHostParams();
     return AAX_SUCCESS;
   }
@@ -623,13 +630,15 @@ public:
       return AAX_SUCCESS;
     }
     *equal = false;
+    if (chunk->fSize < 0) return AAX_SUCCESS;
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(chunk->fData);
-    uint64_t theirs = 0;
-    if (chunk->fSize < 0 ||
-        !clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + chunk->fSize), &theirs))
-      return AAX_SUCCESS;
-    const uint64_t now = clapwrap::presetSoundHash(&shared);
-    *equal = now == theirs || (theirs == chunkSound && now == chunkPlaysAs);
+    // Not equal, when there is no memory to tell.
+    *equal = clapwrap::unlessThrown(false, [&] {
+      uint64_t theirs = 0;
+      if (!clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + chunk->fSize), &theirs)) return false;
+      const uint64_t now = clapwrap::presetSoundHash(&shared);
+      return now == theirs || (theirs == chunkSound && now == chunkPlaysAs);
+    });
     return AAX_SUCCESS;
   }
 

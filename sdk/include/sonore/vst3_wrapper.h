@@ -2888,11 +2888,15 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetComponentState(
   // recognised and skipped; different ones are still applied.
   if (!stream) return Steinberg_kInvalidArgument;
   Plugin* plugin = ownerOfController(self);
-  std::vector<uint8_t> bytes;
-  readWholeStream(stream, bytes);
-  if (plugin->haveLastState && stateHash(bytes) == plugin->lastStateHash)
-    return Steinberg_kResultOk;
-  return applyStateBytes(plugin, bytes, presetFileOf(stream));
+  // Guarded as readState() is: a session too big for the memory that is left
+  // was refused there, and ended the host here.
+  return clapwrap::unlessThrown((Steinberg_tresult) Steinberg_kResultFalse, [&]() -> Steinberg_tresult {
+    std::vector<uint8_t> bytes;
+    readWholeStream(stream, bytes);
+    if (plugin->haveLastState && stateHash(bytes) == plugin->lastStateHash)
+      return Steinberg_kResultOk;
+    return applyStateBytes(plugin, bytes, presetFileOf(stream));
+  });
 }
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetState(void*, Steinberg_IBStream*) {

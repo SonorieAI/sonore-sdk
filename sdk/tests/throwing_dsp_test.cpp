@@ -289,6 +289,21 @@ static void testVst3() {
         "one whose loadState() throws says the session was not loaded, and keeps its settings");
   stream.at = 0;
   check(load() == Steinberg_kResultOk && gain == 0.25f, "...and loads the next");
+
+  // A session there is no memory for: a host hands it to both, one after the other.
+  Steinberg_Vst_IEditController* controller = nullptr;
+  component->lpVtbl->queryInterface(component, Steinberg_Vst_IEditController_iid, (void**) &controller);
+  const auto read = calls.read;
+  calls.read = [](void*, void*, Steinberg_int32, Steinberg_int32*) -> Steinberg_tresult { throw std::bad_alloc(); };
+  gain = 0.5f;
+  const auto follow = [&] { return controller->lpVtbl->setComponentState(controller, (Steinberg_IBStream*) &stream); };
+  check(load() != Steinberg_kResultOk && controller && follow() != Steinberg_kResultOk && gain == 0.5f,
+        "one there is no memory for is refused, by the component and by the controller");
+  calls.read = read;
+  sonore::vst3::ownerOfComponent(component)->haveLastState = false; // the controller has not seen this one
+  stream.at = 0;
+  check(controller && follow() == Steinberg_kResultOk && gain == 0.25f, "...and the controller loads the next");
+  if (controller) controller->lpVtbl->release(controller);
   processor->lpVtbl->release(processor);
   component->lpVtbl->release(component);
 }
