@@ -110,6 +110,36 @@ function(_sonore_module_from TARGET SOURCES OBJECTS HELPER)
   endif()
 endfunction()
 
+# ── A setting put on a target reaches its code ───────────────────────────────
+# Some targets a project names are not, or not only, where their source is
+# compiled: an LV2's metadata generator is a second compile of it, an Android
+# app another, and sonore_add_plugin()'s formats share <name>_objects. A
+# definition put on GainLV2 reached the plugin and not the generator, whose
+# TTL then numbered other ports than the binary had, and a host crashed; one
+# put on Gain compiled nothing at all. So what the project puts on NAMED --
+# definitions, include folders, compile options and features, libraries and
+# their folders, before or after this -- goes on COMPILED as well. Read when
+# the build files are written, as the project sets them after the helper ran.
+#
+# Not what these helpers put there themselves: which format it is, and the
+# page's header, which is generated for one target (see sonore_add_ui).
+# SCOPE is PUBLIC for the object that several formats link: a library its code
+# calls, each of them has to link.
+function(_sonore_same_settings NAMED COMPILED SCOPE)
+  target_compile_definitions(${COMPILED} PRIVATE
+    "$<FILTER:$<TARGET_PROPERTY:${NAMED},COMPILE_DEFINITIONS>,EXCLUDE,^SONORE_(BUILD_(VST3|AU|LV2|STANDALONE)|AU_VIEW_CLASS|UI_ASSETS_HEADER)=>")
+  target_include_directories(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},INCLUDE_DIRECTORIES>")
+  target_compile_options(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},COMPILE_OPTIONS>")
+  target_compile_features(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},COMPILE_FEATURES>")
+  # NAMED links the object itself, which must not link itself in turn. Unlike
+  # the rest, this property is handed over with its expressions unread, and
+  # "debug a optimized b" is one.
+  string(REGEX REPLACE "([.+])" "[\\1]" _objects "${NAMED}_objects")
+  target_link_libraries(${COMPILED} ${SCOPE}
+    "$<FILTER:$<TARGET_GENEX_EVAL:${NAMED},$<TARGET_PROPERTY:${NAMED},LINK_LIBRARIES>>,EXCLUDE,^${_objects}$>")
+  target_link_directories(${COMPILED} ${SCOPE} "$<TARGET_PROPERTY:${NAMED},LINK_DIRECTORIES>")
+endfunction()
+
 # ── What a Mac bundle is called ──────────────────────────────────────────────
 # Its CFBundleIdentifier and version, for a format whose plist CMake writes.
 # The identifier is the bundle's identity to macOS: an installer package looks
@@ -556,6 +586,8 @@ function(_sonore_android_app TARGET)
   target_link_libraries(${_lib} PRIVATE sonore_sdk)
   target_compile_definitions(${_lib} PRIVATE SONORE_BUILD_STANDALONE=1 SONORE_STANDALONE_NO_MAIN=1
                                              SONORE_ANDROID_ACTIVITY=1)
+  _sonore_same_settings(${TARGET} ${_lib} PRIVATE)
+  set_property(TARGET ${TARGET} APPEND PROPERTY SONORE_PAGE_ALSO_ON ${_lib})
   # lib<target>.so, the name the manifest's android.app.lib_name gives.
   set_target_properties(${_lib} PROPERTIES OUTPUT_NAME "${TARGET}")
 
@@ -887,6 +919,7 @@ function(sonore_add_lv2 TARGET)
     target_link_libraries(${TARGET}_ttlgen PRIVATE sonore_sdk)
     target_compile_definitions(${TARGET}_ttlgen PRIVATE SONORE_BUILD_LV2=1 SONORE_LV2_TTLGEN=1)
     target_include_directories(${TARGET}_ttlgen PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+    _sonore_same_settings(${TARGET} ${TARGET}_ttlgen PRIVATE)
   endif()
 
   add_custom_command(TARGET ${TARGET} POST_BUILD
@@ -968,11 +1001,19 @@ function(sonore_add_ui TARGET)
   endforeach()
   target_sources(${TARGET} PRIVATE "${_out}")
   target_compile_definitions(${TARGET} PRIVATE "SONORE_UI_ASSETS_HEADER=\"${_out}\"")
-  # A standalone is two targets on Android, and the app is the other one
-  # (_sonore_android_app): with the folder in the shell program alone, the APK
-  # opened without its page.
-  if(ANDROID AND TARGET ${TARGET}Activity)
-    sonore_add_ui(${TARGET}Activity ${ARGN})
+  # And where else the target's source is compiled. A standalone is two targets
+  # on Android, and the app is the other one (_sonore_android_app): with the
+  # folder in the shell program alone, the APK opened without its page. A
+  # sonore_add_plugin() target compiles nothing itself. One that has its page
+  # from UI_DIR keeps it.
+  get_target_property(_others ${TARGET} SONORE_PAGE_ALSO_ON)
+  if(_others)
+    foreach(_other IN LISTS _others)
+      get_target_property(_defs ${_other} COMPILE_DEFINITIONS)
+      if(NOT _defs MATCHES "SONORE_UI_ASSETS_HEADER=\"")
+        sonore_add_ui(${_other} ${ARGN})
+      endif()
+    endforeach()
   endif()
 endfunction()
 
@@ -1005,6 +1046,11 @@ endfunction()
 #
 # UI_DIR (and UI_ENTRY) is sonore_add_ui() on each of those compiles: the
 # shared object, and AUv3's and AAX's own.
+#
+# A definition, an include folder, a compile option or a library put on <name>
+# afterwards -- target_compile_definitions(MyPlugin PRIVATE PRO=1) -- goes to
+# all of those compiles too, so <name> has to be one of the formats' targets.
+# On another format's it reaches no code: the object is every format's.
 #
 # BUNDLE_ID is who the bundles are to macOS: the Audio Units take it as it is,
 # and the CLAP, the VST3 and the AAX with .clap, .vst3 and .aax after it.
@@ -1153,6 +1199,18 @@ function(sonore_add_plugin NAME)
   endif()
   if(ARG_LV2)
     sonore_add_lv2(${ARG_LV2} OBJECTS ${_obj})
+  endif()
+
+  # What the project puts on <name> is for the plugin: for every compile of it.
+  if(NAME STREQUAL ARG_CLAP OR NAME STREQUAL ARG_VST3 OR NAME STREQUAL ARG_AU OR NAME STREQUAL ARG_LV2)
+    _sonore_same_settings(${NAME} ${_obj} PUBLIC)
+    set_property(TARGET ${NAME} APPEND PROPERTY SONORE_PAGE_ALSO_ON ${_obj})
+    foreach(_own ${ARG_AUV3} ${ARG_AAX})
+      if(TARGET ${_own})
+        _sonore_same_settings(${NAME} ${_own} PRIVATE)
+        set_property(TARGET ${NAME} APPEND PROPERTY SONORE_PAGE_ALSO_ON ${_own})
+      endif()
+    endforeach()
   endif()
 endfunction()
 

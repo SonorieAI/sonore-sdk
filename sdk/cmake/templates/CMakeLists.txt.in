@@ -51,6 +51,12 @@ else()
   find_package(SonoreSDK 1.0 REQUIRED)
 endif()
 
+# Definitions, include folders and libraries of your own go here, before the
+# targets, and are then for the plugin, the app and the test alike:
+#
+#   add_compile_definitions(MY_EDITION=2)
+#   link_libraries(mylib)
+
 # The same source as an app with its own window and audio, and an offline
 # self-check that needs neither: `@TARGET@App --verify`. On iOS it is an
 # iPhone and iPad app, on Android an APK (configure with the NDK's toolchain);

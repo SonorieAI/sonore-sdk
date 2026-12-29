@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-# What the helpers put on the targets of a system this computer is not: the
-# project below only configures, told that it is Android or a Mac, and reads
-# its targets' properties back.
+# What the helpers put on the targets, those of a system this computer is not
+# too: the projects below only configure, told that they are Android or a Mac,
+# and read their targets' properties back.
 #
 #   * An Android app is two targets, and the page of UI_DIR went on the shell
 #     program alone: the APK opened without it.
 #   * A Mac's CLAP and VST3 were com.sonorie.<target>, with no version, whatever
 #     the project gave.
+#   * A definition or a library put on an LV2, an Android app or a
+#     sonore_add_plugin() target did not reach every compile of its source, or
+#     none.
 #
 #   cmake -DSDK=<sdk dir> -DWORK=<scratch dir> -DGEN=<generator>
 #         [-DPLATFORM=<x64>] [-DTOOLSET=<ClangCL>] -P helper_targets.cmake
 
+cmake_minimum_required(VERSION 3.21)
 foreach(arg SDK WORK GEN)
   if(NOT DEFINED ${arg})
     message(FATAL_ERROR "helper_targets.cmake needs -D${arg}=...")
@@ -88,4 +92,70 @@ _targets_of(APPLE "sonore_add_vst3(Four SOURCES plugin.cpp)" "\"Four ${id} ^com[
 if(NOT said MATCHES "no BUNDLE_ID given")
   message(FATAL_ERROR "a bundle under Sonorie's default identifier was made without a word:\n${said}")
 endif()
-message(STATUS "an Android app has its page, and a Mac's bundles are their vendor's")
+
+# ── A setting put on the target a project names is on every compile of it ──
+# Every name of `on` has what is put on `named` after the call, as the build
+# files are written with it; and none has what is the helpers' own: the format
+# that target is, or the header of a page made for it, which is missing here.
+function(_settings_reach system calls named on)
+  file(WRITE "${WORK}/as.cmake" "${calls}
+add_library(core_library INTERFACE)
+target_compile_definitions(core_library INTERFACE FROM_CORE=1)
+target_link_libraries(${named} PRIVATE debug core_library optimized core_library)
+target_compile_definitions(${named} PRIVATE EDITION=1 [==[NAMED=\"a, b\"]==])
+target_include_directories(${named} PRIVATE \"\${CMAKE_CURRENT_SOURCE_DIR}/the headers\")
+target_compile_options(${named} PRIVATE -DOPTION=1)
+target_link_directories(${named} PRIVATE \"\${CMAKE_CURRENT_SOURCE_DIR}/the libraries\")
+foreach(t ${on})
+  file(GENERATE OUTPUT \"\${CMAKE_BINARY_DIR}/\${t}.\$<CONFIG>.txt\" CONTENT \"
+\$<TARGET_PROPERTY:\${t},COMPILE_DEFINITIONS>
+\$<TARGET_PROPERTY:\${t},INCLUDE_DIRECTORIES>
+\$<TARGET_PROPERTY:\${t},COMPILE_OPTIONS>
+\$<TARGET_PROPERTY:\${t},LINK_DIRECTORIES>
+\$<TARGET_GENEX_EVAL:\${t},\$<TARGET_PROPERTY:\${t},LINK_LIBRARIES>>\")
+endforeach()
+")
+  file(REMOVE_RECURSE "${WORK}/${system}")
+  execute_process(COMMAND ${configure} -B "${WORK}/${system}" "-DAS=${system}"
+                  RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "on ${system}, after ${calls} (${rc}):\n${out}")
+  endif()
+  foreach(t IN LISTS on)
+    file(GLOB written "${WORK}/${system}/${t}.*.txt")
+    if(NOT written)
+      message(FATAL_ERROR "nothing was written about ${t}:\n${out}")
+    endif()
+    list(GET written 0 written)
+    file(READ "${written}" has)
+    foreach(wanted "EDITION=1" "NAMED=\"a, b\"" "FROM_CORE=1" "/the headers" "-DOPTION=1" "/the libraries" "core_library")
+      string(FIND "${has}" "${wanted}" at)
+      if(at EQUAL -1 OR has MATCHES "[$]<")
+        message(FATAL_ERROR "on ${system}, after ${calls}\n${wanted} on ${named} did not reach ${t}, which has:${has}")
+      endif()
+    endforeach()
+    if(t MATCHES "AAX|AUv3" AND has MATCHES "SONORE_BUILD_VST3")
+      message(FATAL_ERROR "${t} is built as a VST3 too, because ${named} is one:${has}")
+    endif()
+    if(has MATCHES "SONORE_UI_ASSETS_HEADER=\"[^\"]*/sonore_ui/([^\"/]*)/" AND NOT CMAKE_MATCH_1 STREQUAL t)
+      message(FATAL_ERROR "${t} includes the page made for ${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+endfunction()
+_settings_reach(UNIX "sonore_add_lv2(One SOURCES plugin.cpp)
+sonore_add_ui(One DIR ui ENTRY index.html)" One "One;One_ttlgen")
+_settings_reach(UNIX "sonore_add_plugin(One SOURCES plugin.cpp CLAP One VST3 OneVST3 LV2 OneLV2 UI_DIR ui)" One "One_objects")
+_settings_reach(APPLE "sonore_add_plugin(One SOURCES plugin.cpp CLAP One AUV3 OneAUv3 BUNDLE_ID com.acme.one
+  AU_SUBTYPE Oneo AU_MANUFACTURER Manu AU_VENDOR V)" One "One_objects;OneAUv3")
+# Avid's SDK is not here: files of the names the helper takes from it.
+foreach(f Interfaces/AAX.h Interfaces/AAX_Exports.cpp Interfaces/ACF/CACFClassFactory.cpp)
+  file(WRITE "${WORK}/aax/${f}" "")
+endforeach()
+_settings_reach(WIN32 "set(SONORE_AAX_SDK_ROOT \"${WORK}/aax\")
+sonore_add_plugin(One SOURCES plugin.cpp VST3 One AAX OneAAX AAX_MANUFACTURER Manu UI_DIR ui)" One "One_objects;OneAAX")
+_settings_reach(ANDROID "sonore_add_standalone(One SOURCES plugin.cpp UI_DIR ui)" One "One;OneActivity")
+_targets_of(UNIX "sonore_add_plugin(One SOURCES plugin.cpp CLAP One VST3 OneVST3)
+sonore_add_ui(One DIR ui ENTRY index.html)"
+  "\"One_objects COMPILE_DEFINITIONS SONORE_UI_ASSETS_HEADER=.*/One_objects/\"")
+message(STATUS "an Android app has its page, a Mac's bundles are their vendor's, and a setting "
+               "reaches every compile of the plugin")

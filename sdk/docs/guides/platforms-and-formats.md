@@ -90,6 +90,27 @@ Static libraries you link on Windows have to be built with the same runtime
 needs the C library of the system it was built on or a newer one: build on the
 oldest distribution you support.
 
+## Definitions and libraries of your own
+
+What your code needs goes on the target that has the plugin's name, the first
+one in `sonore_add_plugin`, after the call. The source is compiled once for all
+the formats, so a setting put there is in every one of them:
+
+```cmake
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp dsp.cpp CLAP MyPlugin VST3 MyPluginVST3)
+target_compile_definitions(MyPlugin PRIVATE MY_EDITION=2)
+target_include_directories(MyPlugin PRIVATE third_party/include)
+target_link_libraries(MyPlugin PRIVATE mylib)
+```
+
+One of the formats has to have that name; on another format's target
+(`MyPluginVST3`) a setting reaches no code. A target made by one of the
+single-format helpers, and the standalone, take their own. For all of them at
+once, and for a phone, where there is no `MyPlugin` target, write
+`add_compile_definitions(MY_EDITION=2)`, `include_directories(...)` and
+`link_libraries(mylib)` before the `sonore_add_` calls. On Linux a static library
+that goes into a plugin has to be built with `POSITION_INDEPENDENT_CODE ON`.
+
 ## AAX, for Pro Tools
 
 Pro Tools loads AAX and nothing else. The format's SDK is Avid's: they give it
