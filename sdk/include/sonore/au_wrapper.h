@@ -2056,10 +2056,22 @@ inline OSStatus initialize(void* self) {
   return noErr;
 }
 
+/** What the host has sent and no render has played: none of it is for a render
+ *  after a stop, where a note-on would start by itself and nothing end it.
+ *  Under the unit's turn, being the render's to read. */
+inline void discardHostMidi(Unit* unit) {
+  unit->hostMidi.clear();
+  unit->hostSysex.clear();
+  clapwrap::discardEvents(&unit->shared);
+}
+
 inline OSStatus uninitialize(void* self) {
   const ::sonore::detail::NoBlock quiet(unitOf(self)->turn);
   if (!quiet) return kAudioUnitErr_CannotDoInCurrentContext;
   unitOf(self)->initialised = false;
+  // Here and not in initialize(): a program change sent to a unit that is not
+  // initialised yet is for its first render.
+  discardHostMidi(unitOf(self));
   // A main-thread call every host makes, for a session with no editor open:
   // the output guard's report, if one is still owed.
   clapwrap::reportOutputGuard(&unitOf(self)->shared);
@@ -2070,7 +2082,7 @@ inline OSStatus reset(void* self, AudioUnitScope, AudioUnitElement) {
   auto* unit = unitOf(self);
   const ::sonore::detail::NoBlock quiet(unit->turn);
   if (!quiet) return kAudioUnitErr_CannotDoInCurrentContext;
-  unit->shared.midi.clear();
+  discardHostMidi(unit);
   forgetHeldOutputs(unit);
   setSharedSpec(unit);
   clapwrap::resetDsp(&unit->shared); // the DSP's reset() if it has one, prepare() if not
