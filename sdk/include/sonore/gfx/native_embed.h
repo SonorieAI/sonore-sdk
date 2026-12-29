@@ -784,9 +784,9 @@ public:
 
   /** Where the socket goes when this is not in a TopLevelWindow: a plugin
    *  editor's window, its X window id in a pointer as
-   *  AudioProcessorEditor::nativeWindow() gives it. Null returns to finding it, as does that editor closing: the
-   *  client is then given back to the root window, still held, and goes into
-   *  the next window named here. */
+   *  AudioProcessorEditor::nativeWindow() gives it. Null returns to finding
+   *  it, as does that editor closing: the client is then given back to the
+   *  root window, still held, and goes into the next window named here. */
   void setParentWindow(void* parent) {
     explicitParent_ = parent;
     place();

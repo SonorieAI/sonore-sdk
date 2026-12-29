@@ -1069,8 +1069,9 @@ public:
 
   /**
    * [main-thread] The window this editor is shown in, as the platform knows it:
-   * an HWND, an NSView, an X Window in a pointer. It is what
-   * OpenGLContext::attachTo, MetalContext::attachTo,
+   * an HWND, an NSView, an X Window in a pointer, a UIView on iOS. (Android has
+   * one surface and no window for each editor: only what tells them apart.) It
+   * is what OpenGLContext::attachTo, MetalContext::attachTo,
    * HWNDComponent::setParentWindow, NSViewComponent::setParentView and
    * XEmbedComponent::setParentWindow want.
    *
