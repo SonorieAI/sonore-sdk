@@ -381,6 +381,29 @@ void testLeastSquares() {
             std::fabs(amplitude(g.coefficients(), 0.0) - 1.0) < 1e-3 &&
             bandError(g.coefficients(), 7000.0, 24000.0, 0.0, 1.0) < 1e-3,
         "designLowpassLeastSquares: unity at DC, the stopband under -60 dB");
+  // More taps than the bands need. Q is then positive definite in exact
+  // arithmetic only, and a pivot that rounding took below 0 was a refusal: 201
+  // taps for a 4 kHz transition at 48 kHz, 401 for 2 kHz -- which designed at 96.
+  int refused = 0;
+  double pass = 0.0, stop = 0.0, largest = 0.0;
+  for (double rate : {48000.0, 96000.0})
+    for (double transition : {2000.0, 4000.0, 8000.0})
+      for (size_t taps : {201, 401}) {
+        FirFilter longer;
+        if (!longer.designLowpassLeastSquares(8000.0f, (float) rate, taps, (float) transition)) {
+          ++refused;
+          continue;
+        }
+        if (taps != 401) continue; // the shorter ones are no longer than some of these bands need
+        const double k = kRate / rate; // bandError() measures at kRate: the same place on the unit circle
+        pass = std::fmax(pass, bandError(longer.coefficients(), 0.0, (8000.0 - transition / 2) * k, 1.0, 1.0));
+        stop = std::fmax(stop, bandError(longer.coefficients(), (8000.0 + transition / 2) * k, 0.5 * kRate, 0.0, 1.0));
+        for (float h : longer.coefficients()) largest = std::fmax(largest, std::fabs((double) h));
+      }
+  std::printf("  ---- longer than needed: %d of 12 refused, passband within %.2g, stopband %.2g, largest tap %.2f ----\n",
+              refused, pass, stop, largest);
+  check(refused == 0, "a least-squares kernel longer than its bands need is designed, not refused");
+  check(pass < 1e-5 && stop < 1e-5 && largest < 0.5, "...and is as good a lowpass as any, with no tap run away");
   const FirBand overlapping[2] = {{0.0f, 9000.0f, 1.0f, 1.0f}, {8000.0f, 24000.0f, 0.0f, 1.0f}};
   check(!g.designLeastSquares(overlapping, 2, (float) kRate, 61) && g.numTaps() == 101,
         "overlapping bands are refused, the kernel unchanged");
