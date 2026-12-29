@@ -710,8 +710,10 @@ public:
    *  HostedPlugin::setTransport(). One behind a plugin with latency is told
    *  the time of the music that reaches it, which is that much earlier than
    *  the music going in: the turn of a loop, another tempo, a stop and a
-   *  start reach it when their audio does. Never called, the plugins are left
-   *  as they are. */
+   *  start reach it when their audio does. That is for blocks of 16 samples or
+   *  more, or of the prepared size where that is less, and 8,192 of them back;
+   *  behind more latency the song is taken to have run on evenly before that.
+   *  Never called, the plugins are left as they are. */
   void setTransport(const TransportInfo& transport) {
     transport_ = transport;
     transportdetail::complete(transport_);

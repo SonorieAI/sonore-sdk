@@ -35,9 +35,10 @@
 //
 // A seventh, com.sonorie.test.params.sheds, has 250 parameters until it is
 // deactivated, and 10 from then on, in the other order; it says so from inside
-// deactivate(), where CLAP tells a plugin to, and that its latency is another. The value of a parameter is what
-// it was last sent. Its parameter 2 is a button: pressed, it moves parameter 1
-// to 0.9 and has the host read the values again, CLAP_PARAM_RESCAN_VALUES.
+// deactivate(), where CLAP tells a plugin to, and that its latency is another.
+// The value of a parameter is what it was last sent. Its parameter 2 is a
+// button: pressed, it moves parameter 1 to 0.9 and has the host read the values
+// again, CLAP_PARAM_RESCAN_VALUES.
 
 #include <clap/clap.h>
 
