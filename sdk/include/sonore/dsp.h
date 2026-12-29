@@ -1238,8 +1238,13 @@ public:
   inline void setFreq(T hz) { inc_ = clampT<T>(hz, T(0.0), sr_ * T(0.5)) / sr_; }
   /** Restart at `phase`, in turns, 0 up to (not including) 1: 0 is the
    *  start of a cycle, the sine rising through zero and the saw at its
-   *  jump. Also clears the triangle's integrator, for a retriggered voice. */
-  void reset(T phase = T(0.0)) { phase_ = phase; tri_ = T(0.0); }
+   *  jump. The triangle starts as each of its cycles does, near -1 for
+   *  phase 0; for a start near zero, reset to 0.25. */
+  void reset(T phase = T(0.0)) {
+    phase_ = phase;
+    tri_ = T(0.0);
+    triPhase_ = -T(1.0);
+  }
 
   /** One sample of a sine, -1..1, then the phase advances. EVERY shape call
    *  advances the phase, so call one per sample: two calls run the
@@ -1281,12 +1286,22 @@ public:
    * starting at 0 it swings 0..+2, a permanent +1 offset and never a centred
    * triangle -- which puts near-unity DC into whatever filter or amp follows
    * and trips this SDK's own audio sanity gate (|DC| > 0.25). The tiny leak
-   * bleeds that constant away so the wave settles symmetrically on 0, at the
-   * cost of a droop far below the fundamental that no ear reaches. tri_ is
-   * cleared in reset() so a retriggered voice does not inherit stale state.
+   * holds the wave symmetrically on 0, at the cost of a droop far below the
+   * fundamental that no ear reaches.
+   *
+   * It takes two cycles to bleed an offset down to a third, so the integrator
+   * has to START where the wave would be. From 0 at phase 0, where a triangle
+   * is at its lowest, every note went up to 1.77 around a mean of 0.78, and
+   * was centred only some ten cycles later. So after reset(), and when a
+   * voice comes to this shape from another, it is set to the settled wave.
    */
   inline T triangle() {
+    // At 0 Hz the phase stands still, and so does this: silent until there is
+    // a frequency to start at.
+    if (inc_ <= T(0.0)) return tri_;
+    if (phase_ != triPhase_) tri_ = settledTriangle();
     const T sq = square();
+    triPhase_ = phase_;
     // Leak scaled by the increment: a fixed leak would flatten a low note and
     // barely touch a high one. This keeps the corner a constant fraction of
     // the fundamental across the range.
@@ -1315,7 +1330,19 @@ private:
     }
     return T(0.0);
   }
+  /** What the settled triangle's integrator holds before the sample at this
+   *  phase: half a sample behind it, on the curve the leak bends each side
+   *  into, which rises from -8 tanh(1/8) to its opposite in half a cycle. */
+  inline T settledTriangle() const {
+    T t = phase_ - T(0.5) * inc_;
+    t -= std::floor(t);
+    const bool falling = t >= T(0.5);
+    if (falling) t -= T(0.5);
+    const T y = T(8.0) - T(8.994824) * std::exp(-T(0.5) * t);
+    return falling ? -y : y;
+  }
   T sr_ = T(48000.0), inc_ = T(0.0), phase_ = T(0.0), tri_ = T(0.0);
+  T triPhase_ = -T(1.0); // where the last triangle() left the phase, or none
 };
 
 /** Oscillator in float, the form every plugin written before the templates
