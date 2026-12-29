@@ -14474,6 +14474,29 @@ static void testRpnDetector() {
   check(!rpn.parse(cc(0, 100, 127), out), "…and second");
   check(!rpn.parse(cc(0, 6, 9), out), "a data entry after RPN null addresses nothing");
 
+  // The value belongs to the parameter it was sent for. An LSB that came first
+  // for the next one was joined to the last one's MSB: 100 on NRPN 1000, then
+  // 20 on 1001, read 12820.
+  rpn.reset();
+  rpn.parse(cc(0, 99, 7), out);
+  rpn.parse(cc(0, 98, 104), out);
+  check(rpn.parse(cc(0, 6, 100), out) && out.parameterNumber == 1000 && out.value == 100, "NRPN 1000 set to 100");
+  rpn.parse(cc(0, 99, 7), out);
+  rpn.parse(cc(0, 98, 105), out);
+  check(!rpn.parse(cc(0, 38, 20), out), "an LSB sent first for NRPN 1001 is not joined to NRPN 1000's MSB");
+  check(rpn.parse(cc(0, 6, 3), out) && out.parameterNumber == 1001 && out.value == 3, "...its own MSB sets it");
+  rpn.parse(cc(0, 101, 7), out);
+  rpn.parse(cc(0, 100, 105), out);
+  check(!rpn.parse(cc(0, 38, 20), out), "nor to the MSB of the NRPN with the same number as an RPN");
+  // A sender that selects before each half still sends one 14-bit value.
+  rpn.parse(cc(0, 101, 0), out);
+  rpn.parse(cc(0, 100, 0), out);
+  rpn.parse(cc(0, 6, 2), out);
+  rpn.parse(cc(0, 101, 0), out);
+  rpn.parse(cc(0, 100, 0), out);
+  check(rpn.parse(cc(0, 38, 50), out) && out.is14Bit && out.value == ((2 << 7) | 50),
+        "the same parameter selected again before the LSB keeps the MSB");
+
   // An ordinary control change is not part of any of this.
   check(!rpn.parse(cc(0, 74, 100), out), "CC 74 is a timbre control, not an RPN");
   check(!rpn.parse(sonore::MidiMessage::noteOn(0, 60, 100), out), "and a note is not one either");

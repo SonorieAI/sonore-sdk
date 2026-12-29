@@ -1153,7 +1153,8 @@ struct RpnMessage {
  * The value is reported TWICE where a controller sends both halves: once when
  * the MSB arrives (7-bit, because that may be all there is) and again when the
  * LSB follows (14-bit). A caller that only wants the precise one checks
- * is14Bit; one that wants to respond immediately uses the first.
+ * is14Bit; one that wants to respond immediately uses the first. An LSB with
+ * no MSB for the selected parameter before it is not reported.
  */
 class RpnDetector {
 public:
@@ -1174,27 +1175,32 @@ public:
     const int cc = m.getControllerNumber();
     const int v = m.getControllerValue();
 
+    // The value belongs to the parameter it was sent for: left standing, its
+    // MSB was joined to the first LSB of the next one selected. The same
+    // parameter again keeps it, for a sender that selects before each half.
+    const auto select = [&](int& half, bool nrpn) {
+      if (half != v || st.isNrpn != nrpn) st.valueMsb = st.valueLsb = -1;
+      half = v;
+      st.isNrpn = nrpn;
+    };
+
     switch (cc) {
       case 101: // RPN parameter MSB
-        st.paramMsb = v;
-        st.isNrpn = false;
+        select(st.paramMsb, false);
         // 101/100 both at 127 is RPN NULL: the standard way to say "I am done
         // addressing a parameter". Without honouring it, a later stray data
         // entry lands on whatever was selected minutes ago.
         if (v == 127 && st.paramLsb == 127) st = State();
         return false;
       case 100: // RPN parameter LSB
-        st.paramLsb = v;
-        st.isNrpn = false;
+        select(st.paramLsb, false);
         if (v == 127 && st.paramMsb == 127) st = State();
         return false;
       case 99: // NRPN parameter MSB
-        st.paramMsb = v;
-        st.isNrpn = true;
+        select(st.paramMsb, true);
         return false;
       case 98: // NRPN parameter LSB
-        st.paramLsb = v;
-        st.isNrpn = true;
+        select(st.paramLsb, true);
         return false;
       case 6: // data entry MSB
         if (st.paramMsb < 0 || st.paramLsb < 0) return false;
