@@ -33,7 +33,7 @@ What moves in the number says what to expect from an update:
 | 1.2.1 | 1.3.0 | additions; your code still builds |
 | 1.3.0 | 2.0.0 | what was deprecated is gone |
 
-To have CMake fetch a release, name its tag (before 1.0.0 is out, `develop`):
+To have CMake fetch a release, name its tag:
 
 ```cmake
 include(FetchContent)

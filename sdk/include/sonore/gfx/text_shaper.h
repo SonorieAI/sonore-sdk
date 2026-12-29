@@ -78,7 +78,7 @@
 // Microsoft's list of invalid Indic clusters and its additions to the Indic
 // categories (IndicShapingInvalidCluster.txt, IndicSyllabicCategory- and
 // IndicPositionalCategory-Additional.txt), (c) Microsoft Corporation, are
-// under the MIT licence: see scripts/unicode/ms-use/COPYING.
+// under the MIT licence: see THIRD_PARTY_NOTICES.md.
 #pragma once
 
 #include <algorithm>
@@ -2479,8 +2479,9 @@ static const uint32_t kCompositions[][3] = {
 // </generated>
 
 // Unicode Character Database data, (c) Unicode, Inc., under the Unicode
-// License v3; Microsoft's invalid clusters and HarfBuzz's categories and
-// syllable grammars under the MIT license -- see THIRD_PARTY_NOTICES.md.
+// License v3; Microsoft's invalid clusters under the MIT licence; HarfBuzz's
+// categories and syllable grammars under its Old MIT one -- see
+// THIRD_PARTY_NOTICES.md.
 // <generated name="indic"> by scripts/unicode/regen.py from the UCD; do not edit
 // The Indic, Khmer and Myanmar shapers' categories and positions, as
 // HarfBuzz derives them from IndicSyllabicCategory and IndicPositionalCategory:
@@ -3004,7 +3005,7 @@ static const uint32_t kUseRanges[] = {
 };
 // </generated>
 // <generated name="syllables"> by scripts/unicode/regen.py from HarfBuzz's grammars; do not edit
-// HarfBuzz's syllable grammars (MIT, see THIRD_PARTY_NOTICES) as minimal DFAs:
+// HarfBuzz's syllable grammars (Old MIT, see THIRD_PARTY_NOTICES) as minimal DFAs:
 // a category's column, each state's syllable type (0xFF: not an end), and
 // the moves, a row per state. State 0 is dead, state 1 the start.
 // Indic: 138 states, 21 columns.

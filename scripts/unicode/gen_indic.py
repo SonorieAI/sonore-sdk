@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Writes the Indic, Khmer and Myanmar character categories of
-gfx/text_shaper.h, as HarfBuzz's gen-indic-table.py derives them (MIT; see
+gfx/text_shaper.h, as HarfBuzz's gen-indic-table.py derives them (Old MIT; see
 THIRD_PARTY_NOTICES) from the UCD's IndicSyllabicCategory.txt,
 IndicPositionalCategory.txt and Blocks.txt, found in $SONORE_UCD.
 

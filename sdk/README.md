@@ -160,8 +160,8 @@ sdk/
                       and gui_shot (photographs a built plugin's interface)
 ```
 
-Everything under `include/sonore` is our own implementation of published,
-standard DSP (RBJ's EQ cookbook coefficients, TPT/zero-delay-feedback filter
+The DSP under `include/sonore` is our own implementation of published,
+standard methods (RBJ's EQ cookbook coefficients, TPT/zero-delay-feedback filter
 topologies, polyBLEP band limiting, Schroeder reverb elements), written from the
 maths, not adapted from any framework's source.
 
@@ -1055,7 +1055,10 @@ commercial products; the patent grant travels with it.
 Everything under `include/sonore`, `examples` and `tests` is our own code,
 and its DSP is implemented from published mathematics rather than adapted from
 another framework's source, which is what makes the provenance clean enough to
-publish. `third_party/` holds five vendored pieces, each permissive: the CLAP
+publish. The exception is text: the shaping in `gfx/text_shaper.h` follows
+HarfBuzz (Old MIT), and the tables in it, `gfx/bidi.h` and `gfx/line_break.h`
+are generated from Unicode's data and Microsoft's. A plugin with a native
+editor passes those notices on. `third_party/` holds five vendored pieces, each permissive: the CLAP
 headers (MIT), the LV2 specification headers (ISC), Steinberg's VST3 C API
 header (BSD-3-Clause), minimp3 (CC0) and stb_vorbis (MIT or public domain).
 
