@@ -3732,9 +3732,14 @@ private:
       // Credentials in the URL become a Basic header, and leave the URL: no
       // backend is handed a password to log.
       if (current.hasAuthority() && !current.getUserInfo().empty() &&
-          netdetail::findHeader(request.headers, "Authorization").empty())
-        request.headers.emplace_back("Authorization",
-                                     "Basic " + netdetail::base64(URL::removeEscapeChars(current.getUserInfo())));
+          netdetail::findHeader(request.headers, "Authorization").empty()) {
+        // The colon is there without a password too (RFC 7617, section 2): a
+        // token on its own was sent as something no server accepts. An
+        // escaped one is part of the name.
+        std::string credentials = URL::removeEscapeChars(current.getUserInfo());
+        if (current.getUserInfo().find(':') == std::string::npos) credentials += ':';
+        request.headers.emplace_back("Authorization", "Basic " + netdetail::base64(credentials));
+      }
       URL bare = current;
       bare.hasUserInfo_ = false;
       bare.userInfo_.clear();

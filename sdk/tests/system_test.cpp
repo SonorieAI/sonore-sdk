@@ -1527,6 +1527,15 @@ void testHttp(const std::string& dir) {
             "Basic " + netdetail::base64("user:pa ss"),
         "credentials in the URL become a Basic Authorization header");
   {
+    // RFC 7617: the name, a colon, the password, and the colon whether there
+    // is a password or not. An escaped one belongs to the name.
+    const std::string at = "@127.0.0.1:" + std::to_string(server.port()) + "/auth";
+    check(fetch(URL("http://TOKEN" + at), Options()) == "Basic VE9LRU46" &&
+              fetch(URL("http://TOKEN:" + at), Options()) == "Basic VE9LRU46" &&
+              fetch(URL("http://a%3Ab" + at), Options()) == "Basic YTpiOg==",
+          "...and a token alone, in place of the name, has its colon");
+  }
+  {
     // An absolute Location on the same server resolves without the URL's
     // credentials, and a host in capitals was taken for another one: the
     // second request went out without them and got a 401.
