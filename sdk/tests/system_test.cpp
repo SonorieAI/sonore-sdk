@@ -541,6 +541,24 @@ void testFiles(const std::string& dir) {
   }
   check(!fileExists(abandoned) && readWholeFile(target) == "new contents",
         "a TemporaryFile never swapped in is deleted, and the target keeps its last good contents");
+  {
+    // Through a link: the file behind it is replaced, and the link was.
+    const std::string kept = joinPath(dir, "kept"), link = joinPath(dir, "link.json");
+    pathio::makeDirectory(kept.c_str());
+    std::error_code ec;
+    std::filesystem::create_symlink(u8("kept/preset.json"), u8(link), ec);
+    if (ec) {
+      std::printf("  SKIPPED a target that is a link: this user may make none (%s)\n", ec.message().c_str());
+    } else {
+      writeWholeFile(joinPath(kept, "preset.json"), "old");
+      TemporaryFile temp = TemporaryFile::forTarget(link);
+      writeWholeFile(temp.getFile(), "new");
+      check(fileName(parentPath(temp.getFile())) == "kept" && temp.getTargetFile() == link &&
+                temp.overwriteTargetFileWithTemporary() && std::filesystem::is_symlink(u8(link)) &&
+                readWholeFile(joinPath(kept, "preset.json")) == "new",
+            "...and a target that is a link stays one: what it leads to is swapped");
+    }
+  }
   TemporaryFile inTemp = TemporaryFile::inTemporaryDirectory(".wav");
   check(parentPath(inTemp.getFile()) == temporaryDirectory() && fileExtension(inTemp.getFile()) == ".wav",
         "TemporaryFile::inTemporaryDirectory lands in the system temp folder with the suffix");

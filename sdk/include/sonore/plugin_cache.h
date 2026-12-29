@@ -799,7 +799,9 @@ private:
     static std::atomic<unsigned> sequence{0};
     char suffix[64];
     std::snprintf(suffix, sizeof(suffix), ".tmp-%lu-%u", currentProcessId(), sequence.fetch_add(1));
-    const std::string temp = std::string(path) + suffix;
+    const std::string target = ::sonore::pathio::fileBehindLinks(path); // and a link stays one
+    if (target.empty()) return false;
+    const std::string temp = target + suffix;
     std::FILE* file = ::sonore::pathio::open(temp.c_str(), "wb");
     if (!file) return false;
     std::fwrite(text.data(), 1, text.size(), file);
@@ -821,7 +823,7 @@ private:
       return false;
     }
 #if defined(_WIN32)
-    const std::wstring from = pathio::widenPath(temp.c_str()), to = pathio::widenPath(path);
+    const std::wstring from = pathio::widenPath(temp.c_str()), to = pathio::widenPath(target.c_str());
     bool moved = false;
     for (int attempt = 0; attempt < 50 && !moved; ++attempt) {
       moved = MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
@@ -832,7 +834,7 @@ private:
       }
     }
 #else
-    const bool moved = std::rename(temp.c_str(), path) == 0;
+    const bool moved = std::rename(temp.c_str(), target.c_str()) == 0;
 #endif
     if (!moved) ::sonore::pathio::remove(temp.c_str());
     return moved && written();

@@ -2233,6 +2233,64 @@ static void setProcessVar(const char* name, const char* value) {
 #endif
 }
 
+/** Settings and a cache kept elsewhere, in a synced or versioned folder, with a
+ *  link to them where they are looked for. Each save put a plain file in place
+ *  of the link. */
+static void testSavedThroughLinks() {
+  std::printf("\n-- saved through a link --\n");
+  namespace fs = std::filesystem;
+  const fs::path here = fs::path(sonoretest::tempDir()) / "links", kept = here / "kept";
+  std::error_code ec;
+  fs::create_directories(kept, ec);
+  const std::vector<uint8_t> one{1, 2, 3}, two{4, 5};
+  const auto save = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+    return sonore::detail::writeFileAtomically(p.string(), bytes);
+  };
+  const auto holds = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+    std::ifstream in(p, std::ios::binary);
+    return in.good() && std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {}) == bytes;
+  };
+  const auto files = [](const fs::path& folder) {
+    std::error_code failed;
+    return (int) std::distance(fs::directory_iterator(folder, failed), fs::directory_iterator());
+  };
+  save(kept / "a.dat", one);
+  fs::create_symlink(fs::path("kept") / "a.dat", here / "a.dat", ec);
+  if (ec) {
+    std::printf("  SKIPPED: this user may make no links (%s)\n", ec.message().c_str());
+    return;
+  }
+  check(save(here / "a.dat", two) && fs::is_symlink(here / "a.dat") && holds(kept / "a.dat", two) && files(kept) == 1 &&
+            files(here) == 2,
+        "a save through a link writes the file it leads to, and nothing beside either");
+  fs::create_symlink(fs::absolute(here / "a.dat"), here / "b.dat", ec);
+  check(save(here / "b.dat", one) && fs::is_symlink(here / "b.dat") && fs::is_symlink(here / "a.dat") &&
+            holds(kept / "a.dat", one),
+        "...and through a link to a link");
+  fs::create_symlink(fs::path("kept") / "new.dat", here / "new.dat", ec);
+  check(save(here / "new.dat", two) && fs::is_symlink(here / "new.dat") && holds(kept / "new.dat", two) &&
+            files(kept) == 2,
+        "...and one to a file that is not there yet makes it");
+  fs::create_symlink(fs::path("missing") / "a.dat", here / "lost.dat", ec);
+  check(!save(here / "lost.dat", two) && fs::is_symlink(here / "lost.dat") && !fs::exists(here / "missing"),
+        "where its folder is not there, the save fails and the link stays");
+  fs::create_symlink("round2.dat", here / "round1.dat", ec);
+  fs::create_symlink("round1.dat", here / "round2.dat", ec);
+  check(!save(here / "round1.dat", two) && fs::is_symlink(here / "round1.dat") && fs::is_symlink(here / "round2.dat"),
+        "...and with two that lead to each other");
+  fs::create_symlink("kept", here / "folder.dat", ec);
+  check(!save(here / "folder.dat", two) && fs::is_symlink(here / "folder.dat"), "...and with one to a folder");
+
+  fs::create_symlink(fs::path("kept") / "plugins.cache", here / "plugins.cache", ec);
+  const std::string cachePath = (here / "plugins.cache").string();
+  sonore::host::PluginCache cache, again;
+  cache.blacklistPath("/plugins/bad.clap");
+  check(cache.save(cachePath.c_str()) && fs::is_symlink(here / "plugins.cache") &&
+            fs::is_regular_file(kept / "plugins.cache") && again.load(cachePath.c_str()) &&
+            again.isBlacklisted("/plugins/bad.clap"),
+        "a plugin cache is written through its link too");
+}
+
 static void testPluginCache(const std::string& library) {
   std::printf("\n-- plugin cache --\n");
   namespace fs = std::filesystem;
@@ -2562,6 +2620,7 @@ int main(int argc, char** argv) {
   testControlGivenAnother();
   testIntervalSliders();
   testHostType();
+  testSavedThroughLinks();
   if (argc < 2) {
     check(false, "no LADSPA test library given: plugin_state_test <ladspa_gain_plugin library>");
   } else {
