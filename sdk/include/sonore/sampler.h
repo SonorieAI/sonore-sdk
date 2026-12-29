@@ -562,8 +562,10 @@ private:
       cacheStart_ = from;
       cacheFilled_ = sample_->streamer->read(from, cache_.data(), kCacheFrames, false);
       if ((uint64_t) frame >= from + cacheFilled_) {
-        // Once a frame, and not for one the file does not have.
-        if (missedTo_ == 0 && (uint64_t) frame < sample_->streamer->numFrames())
+        // Once a frame, and not for one the file does not have. A closed file
+        // has none, and that silence is counted.
+        const SampleStreamer& file = *sample_->streamer;
+        if (missedTo_ == 0 && (!file.isOpen() || (uint64_t) frame < file.numFrames()))
           sample_->streamer->countUnderrun(1);
         missedFrom_ = from + cacheFilled_;
         missedTo_ = from + kCacheFrames;

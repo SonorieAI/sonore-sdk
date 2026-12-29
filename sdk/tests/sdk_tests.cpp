@@ -9299,6 +9299,13 @@ static void testStreamedSampler() {
     check(missed == 0.0f && renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) &&
               again.underrunFrames() == 1,
           "...as does a note started again once it has");
+
+    // A closed file has no frames at all, which is not the end of the file.
+    again.close();
+    b.setSample(&streamed);
+    b.noteOn(67);
+    renderVoice(b, nullptr, 20);
+    check(again.underrunFrames() == 21, "...and a voice whose file was closed is counted, not only silent");
   }
 
   // ── Transposed, so the read is not one frame per frame ────────────────────
