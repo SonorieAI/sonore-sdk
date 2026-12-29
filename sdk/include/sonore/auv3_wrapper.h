@@ -1005,14 +1005,26 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece,
           p->parameterAddress < (ParameterAddress) SONORE_NUM_PARAMS) {
         const int i = (int) p->parameterAddress;
         const float to = clampToRange(kDesc.params[i], p->value);
+        const float now = unit->shared.params[i];
         Unit::Ramp& ramp = unit->ramps[i];
+        // One that takes over from another begins where that one is by then,
+        // and not where the piece found it: a fade in shorter than the piece,
+        // with a fade out right behind it, was silence.
+        float from = now;
+        if (ramp.on && now == ramp.wrote && fromPiece > 0.0)
+          from = ramp.left <= fromPiece ? ramp.to
+                                        : (float) (ramp.at + (ramp.to - ramp.at) * (fromPiece / ramp.left));
         ramp.left = e->eventType == kEventParameterRamp
                         ? (double) p->rampDurationSampleFrames + fromPiece
                         : 0.0;
         ramp.on = ramp.left > 0.0;
         ramp.to = to;
-        if (ramp.on) ramp.at = ramp.wrote = unit->shared.params[i];
-        else unit->shared.params[i] = to;
+        if (ramp.on) {
+          ramp.at = from;
+          ramp.wrote = now;
+        } else {
+          unit->shared.params[i] = to;
+        }
       }
       return;
     }

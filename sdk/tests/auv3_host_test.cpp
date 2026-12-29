@@ -344,6 +344,17 @@ int main() {
   host.render(main, at);
   at += kFrames;
   check(main.all(0.25f), "and one the user interrupts is over");
+  ramp(0.0f, 0);
+  host.render(main, at);
+  at += kFrames;
+  ramp(4.0f, 16);
+  auv3::callBlock<void>(schedule, kImmediate + 16, 4 * kFrames - 16, (uint64_t) 0, 0.0f);
+  faded = true;
+  for (int b = 3; b >= 0; --b, at += kFrames) {
+    host.render(main, at);
+    faded = faded && main.all(0.25f * (float) b);
+  }
+  check(faded, "a ramp that follows a short one in the same block starts where that one ends");
   check(host.render(main, at, 0, 8) != noErr, "a buffer too small for the block is refused");
   at += kFrames;
 
