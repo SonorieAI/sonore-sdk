@@ -110,8 +110,12 @@ public:
 
   /** Frames the audio thread asked for and the worker had not fetched. Zero
    *  is the only good answer; anything else is a disk that did not keep up or
-   *  a service() that is not being called often enough. */
+   *  a service() that is not being called often enough. A SampleVoice counts
+   *  the frames of its output that had to do without some of theirs. */
   uint64_t underrunFrames() const { return underruns_.load(std::memory_order_relaxed); }
+  /** [audio] Count `frames` as missed: for a reader that asks read() for more
+   *  than it needs yet, and not to count, and so counts what it needed. */
+  void countUnderrun(uint64_t frames) { underruns_.fetch_add(frames, std::memory_order_relaxed); }
   /** How many times the window had to be rebuilt from scratch because
    *  playback jumped outside it. Normal after a seek, and a sign of thrashing
    *  if it climbs while playing straight through. */
@@ -303,16 +307,16 @@ public:
    * [audio] Copy `frames` frames from `startFrame` into `interleaved`.
    *
    *  Returns how many it could serve. A short answer means the worker has not
-   *  fetched that far, which is counted; it is never silently padded, because
-   *  a caller that gets 128 back when it asked for 128 should be able to
-   *  believe it.
+   *  fetched that far, which is counted unless `countMissing` is false; it is
+   *  never silently padded, because a caller that gets 128 back when it asked
+   *  for 128 should be able to believe it.
    *
    *  No locks, no allocation, no file access.
    */
-  size_t read(uint64_t startFrame, float* interleaved, size_t frames) {
+  size_t read(uint64_t startFrame, float* interleaved, size_t frames, bool countMissing = true) {
     if (!interleaved || frames == 0 || channels_ == 0) return 0;
     if (!ready_.load(std::memory_order_acquire)) {
-      underruns_.fetch_add(frames, std::memory_order_relaxed);
+      if (countMissing) countUnderrun(frames);
       return 0;
     }
     // Inside, as far as retire() is concerned, from before the window is
@@ -350,10 +354,10 @@ public:
     }
     readers_.fetch_sub(1, std::memory_order_release);
     if (startFrame < windowBase) {
-      underruns_.fetch_add(frames, std::memory_order_relaxed);
+      if (countMissing) countUnderrun(frames);
       return 0;
     }
-    if (done < frames) {
+    if (done < frames && countMissing) {
       // Only the shortfall that is NOT simply the end of the file. Running
       // out of recording is not a performance problem and should not read as
       // one on a counter someone is watching.
@@ -361,8 +365,7 @@ public:
       const uint64_t wanted = startFrame + frames;
       const uint64_t beyondFile = wanted > total ? wanted - total : 0;
       const uint64_t missing = frames - done;
-      if (missing > beyondFile)
-        underruns_.fetch_add(missing - beyondFile, std::memory_order_relaxed);
+      if (missing > beyondFile) countUnderrun(missing - beyondFile);
     }
     return done;
   }

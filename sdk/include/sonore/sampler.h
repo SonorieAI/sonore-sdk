@@ -137,6 +137,7 @@ public:
     updateRate();
     cacheStart_ = 0;
     cacheFilled_ = 0;
+    missedFrom_ = missedTo_ = 0;
     if (sample && sample->isStreamed()) {
       const size_t channels = sample->numChannels ? sample->numChannels : 1;
       cache_.assign(kCacheFrames * channels, 0.0f);
@@ -170,6 +171,7 @@ public:
     note_ = note;
     position_ = 0.0;
     passes_ = 0;
+    missedFrom_ = missedTo_ = 0;
     // Cleared HERE, not only in stop(). A voice is reused for a new note while
     // its previous note is still releasing -- the voice allocator steals the
     // same-key voice by design -- and a leftover releasing_ makes looping()
@@ -288,6 +290,7 @@ public:
    *  channel. */
   inline void advance() {
     heldChannel_ = kNothingHeld;
+    missedFrom_ = missedTo_ = 0; // the worker may have them by the next frame
     if (!active_ || !sample_) return;
     position_ += rate_;
 
@@ -531,7 +534,11 @@ private:
    *
    *  Never blocks. If the streamer cannot serve the frames -- the worker is
    *  behind, or nobody has called service() -- the cache stays short and this
-   *  returns silence, which the streamer has already counted as an underrun. */
+   *  returns silence, and counts one underrun for the output frame in hand.
+   *  What was missing is remembered for the rest of that frame: asked for
+   *  again by every tap of every channel, a late voice took seven times as
+   *  long as one that plays, and a slow disk became a dropout of the whole
+   *  plugin. */
   inline float streamedSample(long frame, size_t channel) const {
     const size_t channels = sample_->numChannels ? sample_->numChannels : 1;
 
@@ -549,11 +556,19 @@ private:
       // for: the read reaches backwards, and a cache that starts at the
       // requested frame -- the newest tap, when the read runs off the end --
       // refills again for the oldest tap of the very same frame.
+      if ((uint64_t) frame >= missedFrom_ && (uint64_t) frame < missedTo_) return 0.0f;
       const uint64_t back = (uint64_t) (2 * kMaxReach);
       const uint64_t from = (uint64_t) frame > back ? (uint64_t) frame - back : 0;
       cacheStart_ = from;
-      cacheFilled_ = sample_->streamer->read(from, cache_.data(), kCacheFrames);
-      if (cacheFilled_ == 0) return 0.0f;
+      cacheFilled_ = sample_->streamer->read(from, cache_.data(), kCacheFrames, false);
+      if ((uint64_t) frame >= from + cacheFilled_) {
+        // Once a frame, and not for one the file does not have.
+        if (missedTo_ == 0 && (uint64_t) frame < sample_->streamer->numFrames())
+          sample_->streamer->countUnderrun(1);
+        missedFrom_ = from + cacheFilled_;
+        missedTo_ = from + kCacheFrames;
+        return 0.0f;
+      }
     }
     const size_t at = (size_t) ((uint64_t) frame - cacheStart_);
     if (at >= cacheFilled_) return 0.0f;
@@ -616,6 +631,8 @@ private:
 
   mutable uint64_t cacheStart_ = 0;
   mutable size_t cacheFilled_ = 0;
+  /** The frames the last refill came back without, until the voice moves on. */
+  mutable uint64_t missedFrom_ = 0, missedTo_ = 0;
   std::vector<float> loopPrefix_;
   uint64_t loopPrefixStart_ = 0;
   size_t loopPrefixFilled_ = 0;
