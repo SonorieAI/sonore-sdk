@@ -42,6 +42,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace sonore;
@@ -1554,6 +1555,78 @@ static void testRelative() {
   check(pu && pv && !pu->hasCycle() && !pv->hasCycle() && rectIs(u.bounds(), 70, 10, 40, 20) &&
             rectIs(v.bounds(), 10, 40, 50, 20),
         "x from one, y from the other: converges, no cycle reported");
+
+  {
+    // The same when one move changes both what the other asked for and what
+    // it is asked: b's top comes from a, and its right edge from the parent.
+    // a was left on top of b, and said there was a cycle.
+    struct Panel : Component {
+      std::function<void()> onResized;
+      void resized() override {
+        if (auto run = std::exchange(onResized, nullptr)) run();
+      }
+    };
+    Component window, right;
+    Panel left; // the one that depends back
+    window.setBounds({0, 0, 400, 300});
+    left.setComponentID("a");
+    right.setComponentID("b");
+    window.addChild(&left);
+    window.addChild(&right);
+    const RelativeRectangle leftAt("b.right + 10, parent.height / 2, parent.width - 10, parent.height - 10");
+    leftAt.applyToComponent(left);
+    RelativeRectangle("10, a.top, parent.width / 4, a.bottom").applyToComponent(right);
+    auto settled = [&](float w, float h) {
+      const RelativeCoordinatePositionerBase* l = RelativeCoordinatePositionerBase::positionerFor(left);
+      const RelativeCoordinatePositionerBase* r = RelativeCoordinatePositionerBase::positionerFor(right);
+      return l && r && !l->hasCycle() && !r->hasCycle() && l->lastError().empty() &&
+             rectIs(right.bounds(), 10, h / 2, w / 4 - 10, h / 2 - 10) &&
+             rectIs(left.bounds(), w / 4 + 10, h / 2, w * 3 / 4 - 20, h / 2 - 10);
+    };
+    const bool before = settled(400, 300);
+    window.setBounds({0, 0, 800, 600});
+    const bool larger = settled(800, 600);
+    window.setBounds({0, 0, 400, 300});
+    check(before && larger && settled(400, 300),
+          "two panels that take different edges from each other follow the window, and back");
+
+    // resized() may replace the positioner that is moving it, or take it away.
+    left.onResized = [&] { leftAt.applyToComponent(left); };
+    window.setBounds({0, 0, 800, 600});
+    const bool replaced = settled(800, 600);
+    left.onResized = [&] { RelativeCoordinatePositionerBase::removeFrom(left); };
+    window.setBounds({0, 0, 400, 300});
+    check(replaced && !RelativeCoordinatePositionerBase::positionerFor(left) &&
+              rectIs(right.bounds(), 10, left.bounds().y, 90, left.bounds().h),
+          "a positioner replaced or removed by its component's resized() is not gone back to");
+  }
+  {
+    // Every one of nine to the right of all the others. Each path through them
+    // was followed to its end, which is a factorial of them: ten took six seconds.
+    Component row;
+    row.setBounds({0, 0, 400, 300});
+    std::vector<std::unique_ptr<Component>> all;
+    for (int i = 0; i < 9; ++i) {
+      all.push_back(std::make_unique<Component>());
+      all.back()->setComponentID("n" + std::to_string(i));
+      row.addChild(all.back().get());
+    }
+    for (int i = 0; i < 9; ++i) {
+      std::string edge = "0";
+      for (int k = 0; k < 9; ++k)
+        if (k != i) edge = "max(" + edge + ", n" + std::to_string(k) + ".left + 1)";
+      RelativeRectangle(edge + ", 0, 500, 20").applyToComponent(*all[(size_t) i]);
+    }
+    int applied = 0;
+    bool told = false;
+    for (auto& n : all) {
+      const RelativeCoordinatePositionerBase* p = RelativeCoordinatePositionerBase::positionerFor(*n);
+      applied += p ? p->applyCount() : 0;
+      told = told || (p && p->hasCycle());
+    }
+    printf("    nine that each depend on all the others: applied %d times\n", applied);
+    check(told && applied < 5000, "a loop through many components ends soon");
+  }
 
   // A name that does not exist yet starts working when it is added.
   Component p3;
