@@ -1036,6 +1036,11 @@ private:
  * keep a reference to it, as the reference's editor keeps one to its
  * processor; anything it hands the audio thread still crosses by atomics.
  *
+ * Its window opens at SONORE_UI_WIDTH x SONORE_UI_HEIGHT, which the plugin's
+ * source defines before <sonore/formats.h> (700 x 420 when it does not): a host
+ * asks for the size before there is an editor. The editor is then sized to the
+ * window, so a setSize() in its constructor matters only where there is none.
+ *
  * It is a Widget and nothing more, so it renders into a Bitmap with no window
  * at all: createEditor() with four lambdas for a host, paintTree() into a
  * Graphics, and the pixels are there to check.

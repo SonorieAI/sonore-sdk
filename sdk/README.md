@@ -527,7 +527,10 @@ several adjacent `R"HTML(...)HTML"` strings
 page you want to skip, `EditorKind::Web` for a webview without a page, which
 shows a generated panel), and `editorLimits` sets the size range. The
 standalone application shows a plugin's own native editor (`createEditor`), and
-the webview otherwise, generated panel included.
+the webview otherwise, generated panel included. A native editor, a plugin's own
+too, opens at `SONORE_UI_WIDTH` by `SONORE_UI_HEIGHT` as a page does, 700 by 420
+when they are left out: a `setSize()` in its constructor does not size the
+window ([The native editor](docs/guides/native-editor.md)).
 
 What the page gets:
 
@@ -638,7 +641,10 @@ AUv3 and the AAX are compiled on their own, and take their own as well). The
 standalone and `sonore_add_rt_test()` compile the source on their own and take their own
 settings; what everything shares is shorter as `add_compile_definitions()`,
 `include_directories()` and `link_libraries()` before the calls, which also serves
-a phone, where there is no `MyPlugin` target. Name every source file in `SOURCES`.
+a phone, where there is no `MyPlugin` target. Name every source file in `SOURCES`:
+a function that nothing defines is an error of the link, on Linux too (there a
+`-Wl,-z,undefs` in the target's link options leaves it to the host, and a build
+with a sanitizer does not check).
 On Linux a static library needs `POSITION_INDEPENDENT_CODE ON`. A link option that
 names a file to write (a map, a PDB) stays with the one target it is put on.
 
@@ -998,10 +1004,15 @@ and its version ends in `-dev`. [Versions and compatibility](docs/guides/version
 one and where its documentation is. What a number promises:
 
 - **Within 1.x, code that built keeps building.** The public API -- what is
-  in `namespace sonore` and its named sub-namespaces, the CMake helpers, the
-  `SONORE_NUM_PARAMS` and `SONORE_UI_*` macros, and what a plugin supplies as
-  `kDesc` and `SonoreDsp` -- is not removed or changed in a way that breaks a
-  caller. A minor version adds; a patch fixes.
+  in `namespace sonore` and its named sub-namespaces; the CMake helpers, and
+  the CMake variables this README and the guides name; the macros they name
+  (`SONORE_NUM_PARAMS`, `SONORE_UI_*`, the version and deprecation macros), with
+  `SONORE_START_APPLICATION`, `SONORE_LEAK_DETECTOR` and `SONORE_TRANS`; and what
+  a plugin supplies as `kDesc` and `SonoreDsp` -- is not removed or changed in a
+  way that breaks a caller. A minor version adds; a patch fixes.
+- **A page that worked keeps working.** The members of `window.sonore` in
+  `sonore/sonore.d.ts`, and the `sonore:ready` event, stay and keep their
+  meaning. A minor version may add members, and fields to what they hand a page.
 - **Nothing is removed without a warning first.** A part of the API on its
   way out is marked `SONORE_DEPRECATED("<version>: use <replacement>")` for at
   least one minor release, keeps working while it is, and goes only in the
@@ -1013,7 +1024,14 @@ one and where its documentation is. What a number promises:
   lists it under "Changes that can affect an existing plugin", and a fix that
   would change a saved session's sound is a decision for the plugin, not a
   silent default.
-- **Not covered:** anything in a namespace whose name is or ends in `detail`;
+- **A script that checks a plugin keeps running.** The standalone's `--verify`,
+  whose exit code is 0 for a pass, its `--render <file> [seconds]`, and
+  `--input <file>` with either. A later `--verify` may find what this one does
+  not.
+- **Not covered:** the standalone's other options and what it prints; members
+  of `window.sonore` that begin with two underscores, and its `accent`,
+  `assets`, `skins`, `skin()` and `skinFrame()`, which are empty here; any other
+  macro; anything in a namespace whose name is or ends in `detail`;
   the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`, `auv3`, `aax`,
   `lv2`, `lv2ui`, `standalone`) and `wasm_abi.h`, beyond the hooks and macros
   the documentation describes; the namespaces around one system's own calls

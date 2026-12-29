@@ -80,6 +80,60 @@ function(_sonore_plugin_exports TARGET)
     string(REGEX REPLACE "([\\\"])" "\\\\\\1" _map "${_map}")
     target_link_options(${TARGET} PRIVATE "SHELL:-Xlinker \"--version-script=${_map}\"")
   endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # EVAL, as a deferred call reads its variables when it runs, not here.
+    cmake_language(EVAL CODE
+      "cmake_language(DEFER DIRECTORY [[${CMAKE_SOURCE_DIR}]] CALL _sonore_refuse_undefined [[${TARGET}]])")
+  endif()
+endfunction()
+
+# ── A function that nothing defines is an error of the link ──────────────────
+# Windows and macOS refuse such a module, and GNU ld makes it: the program that
+# loads it may have the function. No host does. A source file left out of
+# SOURCES built without a word, passed the project's own ctest, which compiles
+# the source again, and gave a CLAP and a VST3 that no host loads. On Linux
+# alone: the BSDs leave `environ` to the program.
+#
+# Not where the project asks for the opposite (-Wl,-z,undefs), nor with a
+# sanitizer or its -fsanitize-coverage, as clang does not put its runtime in a
+# library but in the program. Either can be set after the helper ran, on the
+# plugin, on what it links, or for a folder in CMAKE_CXX_FLAGS, so this looks
+# when the whole project is read. CXX="clang++ -fsanitize=address" is in ARG1.
+function(_sonore_refuse_undefined TARGET)
+  set(_next ${TARGET})
+  set(_seen)
+  while(NOT _next STREQUAL "")
+    list(POP_FRONT _next _t)
+    list(APPEND _seen ${_t})
+    get_target_property(_folder ${_t} SOURCE_DIR)
+    set(_flags)
+    foreach(_v CXX_COMPILER_ARG1 CXX_FLAGS C_FLAGS MODULE_LINKER_FLAGS)
+      get_directory_property(_is DIRECTORY "${_folder}" DEFINITION CMAKE_${_v})
+      string(APPEND _flags " ${_is}")
+      foreach(_config IN LISTS CMAKE_BUILD_TYPE CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${_config}" _config)
+        get_directory_property(_is DIRECTORY "${_folder}" DEFINITION CMAKE_${_v}_${_config})
+        string(APPEND _flags " ${_is}")
+      endforeach()
+    endforeach()
+    foreach(_p COMPILE_OPTIONS LINK_OPTIONS INTERFACE_COMPILE_OPTIONS INTERFACE_LINK_OPTIONS COMPILE_FLAGS LINK_FLAGS)
+      get_target_property(_is ${_t} ${_p})
+      string(APPEND _flags " ${_is}")
+    endforeach()
+    if(_flags MATCHES "-fsanitize(=|-coverage=)|undefs|unresolved-symbols")
+      return()
+    endif()
+    # Every target its libraries name, in an expression too.
+    get_target_property(_links ${_t} LINK_LIBRARIES)
+    get_target_property(_is ${_t} INTERFACE_LINK_LIBRARIES)
+    string(REGEX MATCHALL "([A-Za-z0-9_.+-]|::)+" _links "${_links};${_is}")
+    foreach(_l IN LISTS _links)
+      if(TARGET ${_l} AND NOT _l IN_LIST _seen AND NOT _l IN_LIST _next)
+        list(APPEND _next ${_l})
+      endif()
+    endforeach()
+  endwhile()
+  target_link_options(${TARGET} PRIVATE -Wl,-z,defs)
 endfunction()
 
 # ── One compile, several bundles ─────────────────────────────────────────────
@@ -155,7 +209,7 @@ function(_sonore_same_libraries NAMED LINKED SCOPE)
   # nor the name of a file the linker writes, which they would all write.
   set(_all "$<TARGET_PROPERTY:${NAMED},LINK_OPTIONS>")
   set(_file "[/-]([Mm][Aa][Pp]|[Pp][Dd][Bb]|[Ii][Mm][Pp][Ll][Ii][Bb]):")
-  set(_shared "$<FILTER:${_all},EXCLUDE,version-script|exported_symbol|-Bsymbolic|-Map|-map[^-a-z]|${_file}>")
+  set(_shared "$<FILTER:${_all},EXCLUDE,version-script|exported_symbol|-Bsymbolic|^-Wl.-z.defs$|-Map|-map[^-a-z]|${_file}>")
   # The filter sees one word at a time, and such an option can be two: -Xlinker
   # and -Map=a.map, or -exported_symbols_list and a.txt. Half of one is worse
   # than all of it. A lone -Xlinker took the next word of the VST3's link line,

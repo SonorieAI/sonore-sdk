@@ -16,6 +16,10 @@ uses the native editor even when the plugin has a page, and
 size (`minWidth`, `minHeight`, `maxWidth`, `maxHeight`) and whether either
 direction resizes.
 
+The size it opens at is `SONORE_UI_WIDTH` by `SONORE_UI_HEIGHT`, two macros your
+source defines before `<sonore/formats.h>`: 700 by 420 when left out. That holds
+for an editor of your own too.
+
 On Linux the native editor needs the X11 development headers at build time
 (`libx11-dev` or your distribution's equivalent); a build without them uses
 the webview instead.
@@ -39,6 +43,11 @@ Declare `createEditor` in `SonoreDsp` and return a
   `editorTick()` before each repaint.
 - When the host closes the window, the editor is destroyed.
 
+A host asks for the size of the window before there is an editor, so it is
+`SONORE_UI_WIDTH` by `SONORE_UI_HEIGHT` whatever the editor says, and the editor
+is then laid out to the window (`resized()`). A `setSize()` in the constructor
+is the size where there is no window: a test, or a picture of the editor.
+
 The DSP outlives every editor it makes, so an editor may keep a reference to
 it. Anything the editor hands to the audio thread still goes through atomics.
 
@@ -59,6 +68,8 @@ loads.
 ```cpp
 // test-run
 #define SONORE_NUM_PARAMS 2
+#define SONORE_UI_WIDTH 360 // the window a host opens
+#define SONORE_UI_HEIGHT 240
 #include <sonore/dsp.h>
 #include <sonore/gfx/lookandfeel_versions.h>
 #include <sonore/gfx/plugin_editor.h>
@@ -125,7 +136,7 @@ public:
     }
     // Null where the format offers no presets: then there is no bar.
     if (presets_.manager()) addChild(&presets_);
-    setSize(360.0f, 240.0f); // the wrapper then gives it the host's size
+    setSize(SONORE_UI_WIDTH, SONORE_UI_HEIGHT); // with no window; in a host, the window's size
   }
 
   void editorTick(double) override {
@@ -254,6 +265,8 @@ it is not null:
 ```cpp
 // test-run
 #define SONORE_NUM_PARAMS 1
+#define SONORE_UI_WIDTH 320
+#define SONORE_UI_HEIGHT 240
 #include <sonore/dsp.h>
 #include <sonore/gfx/opengl.h>
 #include <sonore/gfx/plugin_editor.h>
@@ -293,7 +306,7 @@ public:
     addChild(&glow_);
     addChild(&slider_);
     gl_.setRenderer(this);
-    setSize(320.0f, 240.0f);
+    setSize(SONORE_UI_WIDTH, SONORE_UI_HEIGHT);
   }
   ~GlowEditor() override { gl_.detach(); }
 
@@ -387,8 +400,8 @@ An editor with an undo history can make each load one undo step through
 - **CLAP, VST3 and AU** open the editor inside the host's window.
 - **The standalone application** opens it under a bar
   whose Audio settings panel picks the output, the input and the MIDI keyboard
-  (`gfx/standalone_shell.h`). The editor keeps its own size and limits; the
-  window is the bar's height taller. On Linux it needs X11 (or XWayland) and
+  (`gfx/standalone_shell.h`). The editor has the size and the limits it has in a
+  host; the window is the bar's height taller. On Linux it needs X11 (or XWayland) and
   neither GTK nor WebKitGTK. A build with a licence gate shows the webview
   instead.
 - **LV2** shows the webview on Windows. On Linux it shows the webview or the

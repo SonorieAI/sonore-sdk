@@ -18,7 +18,8 @@
 //   });
 //
 // Members named with two underscores are the host's way in; a page never
-// calls them, and they are not described here.
+// calls them, and they are not described here. What is described stays within
+// 1.x, and a minor version may add to it (docs/guides/versions.md).
 
 /** One of the plugin's parameters, as the page sees it. */
 interface SonoreParam {
@@ -275,7 +276,8 @@ interface Sonore {
   onState(callback: (state: Readonly<Record<string, string>>) => void): void;
 
   /** The studio's skin API, in the shape a page written there expects. This
-   *  build serves no skins: an empty list, a null lookup, an empty style. */
+   *  build serves no skins: an empty list, a null lookup, an empty style. The
+   *  SDK's promise of compatibility leaves these five out. */
   readonly accent: string;
   readonly assets: Readonly<Record<string, string>>;
   readonly skins: ReadonlyArray<unknown>;

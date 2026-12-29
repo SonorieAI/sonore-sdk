@@ -2680,7 +2680,7 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
   // goes wrong, and there are never enough pages for the walk to cost
   // anything.
   uint32_t page_ = 0;
-  auto emit = [&](const char* section, int which, int ofGroup, const int* ids, int count) {
+  auto addPage = [&](const char* section, int which, int ofGroup, const int* ids, int count) {
     std::memset(page, 0, sizeof(*page));
     page->page_id = page_;
     if (section && section[0]) {
@@ -2712,7 +2712,7 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
             if (seen++ < sub * CLAP_REMOTE_CONTROLS_COUNT) continue;
             ids[n++] = i;
           }
-          emit(groups.names[g], sub, pagesHere, ids, n);
+          addPage(groups.names[g], sub, pagesHere, ids, n);
           return true;
         }
         ++page_;
@@ -2732,7 +2732,7 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
           if (seen++ < sub * CLAP_REMOTE_CONTROLS_COUNT) continue;
           ids[n++] = i;
         }
-        emit("", sub, extra, ids, n);
+        addPage("", sub, extra, ids, n);
         return true;
       }
       ++page_;
@@ -2753,7 +2753,7 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
     ids[n++] = i;
   }
   page_ = pageIndex;
-  emit("", (int) pageIndex, pages, ids, n);
+  addPage("", (int) pageIndex, pages, ids, n);
   return true;
 }
 

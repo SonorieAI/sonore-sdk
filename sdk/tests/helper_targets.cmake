@@ -13,6 +13,8 @@
 #   * A version of two numbers, project(... VERSION 1.1), was code 1 on Android
 #     and an error on a Mac.
 #   * The web view's loader was this computer's kind, not the plugin's.
+#   * A plugin that calls a function nobody defines was built on Linux, and no
+#     host loaded it. (These are built, and on Linux alone.)
 #   * And what the SDK's own target brings: the threads library where the C
 #     library has no threads, and Android's 16 KB pages.
 #
@@ -187,7 +189,7 @@ file(WRITE "${WORK}/as.cmake" "function(_forwards name wanted)
   sonore_add_plugin(\${name} SOURCES plugin.cpp CLAP \${name} VST3 \${name}VST3)
   target_link_options(\${name} PRIVATE \${ARGN})
   file(GENERATE OUTPUT \"\${CMAKE_BINARY_DIR}/\${name}.\$<CONFIG>.txt\"
-    CONTENT \"\${wanted}\n\$<FILTER:\$<TARGET_PROPERTY:\${name}VST3,LINK_OPTIONS>,EXCLUDE,VST3_exports|^-Wl.-Bsymbolic$>\")
+    CONTENT \"\${wanted}\n\$<FILTER:\$<TARGET_PROPERTY:\${name}VST3,LINK_OPTIONS>,EXCLUDE,VST3_exports|^-Wl.-Bsymbolic$|^-Wl.-z.defs$>\")
 endfunction()
 _forwards(MapWord \"-fsanitize=undefined\" -fsanitize=undefined -Xlinker -Map=one.map)
 _forwards(ScriptWord \"\" -Xlinker --version-script=one.map)
@@ -218,6 +220,90 @@ foreach(name MapWord ScriptWord SymbolicWord PdbWord CommaWords ListWords Prefix
     message(FATAL_ERROR "${name}: the VST3 is linked with \"${is}\", not \"${wanted}\"")
   endif()
 endforeach()
+
+# ── A function that nobody defines ──
+# Neither the CLAP nor the VST3 of a plugin that calls one links. The others
+# here have a reason to: the function is in a library, or is weak, or the
+# project leaves it to the host (-z undefs) or builds with a sanitizer, said on
+# the plugin, on what it links, or for the folder, and after the helper ran.
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+  set(linked "${WORK}/linked")
+  file(WRITE "${linked}/plugin.cpp" [==[
+extern "C" int somewhere() CALLED_AS;
+#define EXPORTED extern "C" __attribute__((visibility("default")))
+EXPORTED int clap_entry() { return somewhere ? somewhere() : 0; }
+EXPORTED void GetPluginFactory() {}
+EXPORTED void ModuleEntry() {}
+EXPORTED void ModuleExit() {}
+]==])
+  file(WRITE "${linked}/library.cpp" "extern \"C\" int somewhere() { return 1; }\n")
+  file(WRITE "${linked}/CMakeLists.txt" [==[
+cmake_minimum_required(VERSION 3.21)
+project(Linked LANGUAGES CXX)
+set(SONORE_SDK_DIR "${SDK}")
+include("${SDK}/cmake/SonoreSDKHelpers.cmake")
+add_library(sonore_sdk INTERFACE)
+add_library(library STATIC library.cpp)
+set_target_properties(library PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(to_the_host INTERFACE)
+target_link_options(to_the_host INTERFACE -Wl,-z,undefs)
+add_library(sanitized INTERFACE)
+target_compile_options(sanitized INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=undefined>")
+add_library(settings INTERFACE)
+target_link_libraries(settings INTERFACE "$<1:sanitized>")
+function(_plugins name called)
+  sonore_add_plugin(${name} SOURCES plugin.cpp CLAP ${name} VST3 ${name}VST3)
+  target_compile_definitions(${name} PRIVATE "CALLED_AS=${called}")
+endfunction()
+_plugins(Missing "")
+set_target_properties(Missing MissingVST3 PROPERTIES EXCLUDE_FROM_ALL ON)
+_plugins(Weak "__attribute__((weak))")
+_plugins(Library "")
+add_library(imported INTERFACE IMPORTED)
+target_link_libraries(Library PRIVATE imported library)
+_plugins(Host "")
+target_link_options(Host PRIVATE -Wl,-z,undefs)
+_plugins(HostsLibrary "")
+target_link_libraries(HostsLibrary PRIVATE to_the_host)
+_plugins(OneOfTwo "")
+target_link_options(OneOfTwoVST3 PRIVATE -Wl,-z,undefs)
+set_target_properties(OneOfTwo PROPERTIES EXCLUDE_FROM_ALL ON)
+_plugins(Sanitized "")
+target_link_libraries(Sanitized PRIVATE settings)
+_plugins(Traced "")
+target_compile_options(Traced PRIVATE -fsanitize-coverage=trace-pc)
+add_subdirectory(folder)
+add_subdirectory(compiler)
+]==])
+  file(WRITE "${linked}/folder/CMakeLists.txt" [==[
+sonore_add_clap(Folder SOURCES ../plugin.cpp)
+target_compile_definitions(Folder PRIVATE CALLED_AS=)
+set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-z,undefs")
+]==])
+  # As CXX="g++ -fsanitize=undefined" sets it.
+  file(WRITE "${linked}/compiler/CMakeLists.txt" [==[
+sonore_add_clap(Compiler SOURCES ../plugin.cpp)
+target_compile_definitions(Compiler PRIVATE CALLED_AS=)
+set(CMAKE_CXX_COMPILER_ARG1 "-fsanitize=undefined")
+]==])
+  execute_process(COMMAND "${CMAKE_COMMAND}" -S "${linked}" -B "${linked}/build" -G "${GEN}" "-DSDK=${SDK}"
+                  RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+  if(rc EQUAL 0)
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${linked}/build"
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+  endif()
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "a plugin that may leave a function to the host, or that lacks none, did not build (${rc}):\n${out}")
+  endif()
+  set(undefinedNote "; a function that nobody defines does not link")
+  foreach(t Missing MissingVST3 OneOfTwo)
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${linked}/build" --target ${t}
+                    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+    if(rc EQUAL 0 OR NOT out MATCHES "undefined reference to `?somewhere|undefined symbol: somewhere")
+      message(FATAL_ERROR "${t} calls a function that nobody defines, and its link said (${rc}):\n${out}")
+    endif()
+  endforeach()
+endif()
 
 # ── A version with fewer numbers than three ──
 file(WRITE "${WORK}/codes.cmake" "include(\"${SDK}/cmake/SonoreSDKHelpers.cmake\")
@@ -319,4 +405,4 @@ endif()
 _sdk_brings(android "max-page-size=16384" -DAS_ANDROID=ON)
 
 message(STATUS "an Android app has its page, a Mac's bundles are their vendor's, a setting reaches "
-               "every compile of the plugin, and each system gets its own version, loader and libraries")
+               "every compile of the plugin, and each system gets its own version, loader and libraries${undefinedNote}")

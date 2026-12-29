@@ -434,7 +434,7 @@ public:
         MidiMessage::pitchBend(channel, sentBend_), MidiMessage::controlChange(channel, 74, sentTimbre_),
         MidiMessage::channelPressure(channel, sentPressure_), MidiMessage::noteOn(channel, key, v < 1 ? 1 : v)};
     for (const MidiMessage& m : begin) {
-      emit(m);
+      sendMpe(m);
       if (here.deleted || !mouseIndexValid_) return;
     }
   }
@@ -461,7 +461,7 @@ public:
     if (bend14 != sentBend_) {
       sentBend_ = bend14;
       detail::DeletionWatch here(this);
-      emit(MidiMessage::pitchBend(mouseChannel_, bend14));
+      sendMpe(MidiMessage::pitchBend(mouseChannel_, bend14));
       if (here.deleted || !mouseIndexValid_) return;
       n = find(mouseChannel_, mouseKey_); // the owner may have fed notes in
     }
@@ -472,7 +472,7 @@ public:
       if (p != sentPressure_) {
         sentPressure_ = p;
         repaint(); // before, as the owner may delete this
-        emit(MidiMessage::channelPressure(mouseChannel_, p));
+        sendMpe(MidiMessage::channelPressure(mouseChannel_, p));
       }
     } else {
       if (n) n->timbre = 1.0f - vertical;
@@ -481,7 +481,7 @@ public:
       if (t != sentTimbre_) {
         sentTimbre_ = t;
         repaint();
-        emit(MidiMessage::controlChange(mouseChannel_, 74, t));
+        sendMpe(MidiMessage::controlChange(mouseChannel_, 74, t));
       }
     }
   }
@@ -622,7 +622,7 @@ private:
       decoder_.process(scratch_, expressions_);
     }
     for (const MidiMessage& m : said) {
-      emit(m);
+      sendMpe(m);
       if (here.deleted) return false;
     }
     return true;
@@ -634,7 +634,7 @@ private:
     const int channel = mouseChannel_, key = mouseKey_;
     noteOff(channel, key);
     if (onMpeMessage) {
-      emit(MidiMessage::noteOff(channel, key));
+      sendMpe(MidiMessage::noteOff(channel, key));
       return;
     }
     const std::function<void(int)> told = onNoteOff;
@@ -642,7 +642,7 @@ private:
   }
 
   /** To the owner, through a copy: it may delete this, callback and all. */
-  void emit(const MidiMessage& m) {
+  void sendMpe(const MidiMessage& m) {
     const std::function<void(const MidiMessage&)> told = onMpeMessage;
     if (told) told(m);
   }
