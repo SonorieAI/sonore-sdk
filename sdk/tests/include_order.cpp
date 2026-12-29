@@ -2,7 +2,9 @@
 // Nothing here is run. A header has to compile whatever came before it, and
 // that shows only with nothing before it, or with the wrong thing: Xlib.h's
 // macros, or a codec that kept the C library's names to itself. Built once for
-// each order; see CMakeLists.txt.
+// each order; see CMakeLists.txt. The one exception is Xlib.h itself, included
+// ahead of the SDK by the user: docs/guides/native-editor.md says to put it
+// after.
 #if SONORE_INCLUDE_ORDER == 1
 #include <sonore/audiofile_codecs.h> // then the standard library, which wants its own uint8_t
 #include <atomic>
