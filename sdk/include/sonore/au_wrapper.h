@@ -416,7 +416,8 @@ struct Unit {
    *  changes. Built by hand (apple_block.h) and kept HERE, flagged global, so
    *  no copy or release the OS makes of it can free it or move its capture;
    *  the OS stops rendering an instance before Close, which destroys it.
-   *  Compiled, never run: no Mac in this loop. */
+   *  mac_host_selftest checks the property's number against Apple's headers;
+   *  no test has the OS call the block. */
   using ContextObserverInvoke = void (*)(void* block, const void* context);
   ::sonore::detail::BlockLiteral<Unit*, ContextObserverInvoke> contextObserver{};
   bool contextObserverReady = false;

@@ -517,11 +517,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endif()
   if(MSVC)
     # The macOS build of a plugin (every format, the Cocoa editor, au_view.h)
-    # and of the standalone, compiled here on every build: macOS CI is not
-    # running, and the headers that choose a platform take _WIN32 first, so
-    # nothing else here reads their Mac halves. __APPLE__ defined, _WIN32
-    # undefined, Apple's declarations from tests/au_shim. Compile-only; see
-    # tests/mac_syntax_plugin.cpp for what it does and does not prove.
+    # and of the standalone, compiled here on every build, for a change to be
+    # caught before macOS CI sees it: the headers that choose a platform take
+    # _WIN32 first, so nothing else here reads their Mac halves. __APPLE__
+    # defined, _WIN32 undefined, Apple's declarations from tests/au_shim.
+    # Compile-only; see tests/mac_syntax_plugin.cpp for what it does and does
+    # not prove.
     # One target each: both define the plugin's exports, and a library made
     # of the two objects warned of the duplicates (LNK4006).
     foreach(_mac plugin standalone audio_io modules opengl app_infra app_windows mac_input mac_host showcase player auv3 auv3_host)
