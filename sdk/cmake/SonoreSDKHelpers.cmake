@@ -591,8 +591,8 @@ endfunction()
 #              Android Studio made one, else one made here
 #
 # What it needs is what an Android developer has: the SDK (found beside the
-# NDK, or ANDROID_HOME), its build-tools and a platform, and a JDK (JAVA_HOME,
-# or Android Studio's). Missing any, the library still builds and the APK
+# NDK, or ANDROID_HOME), its build-tools and a platform (API 33 or later, for
+# the Java), and a JDK (JAVA_HOME, or Android Studio's). Missing any, the library still builds and the APK
 # step says what it lacked. <target>Install puts the APK on the attached
 # device or emulator and starts it. Shipping needs your own signing key in
 # place of the debug one.
@@ -646,6 +646,11 @@ function(_sonore_android_app TARGET)
     file(GLOB _jars "${_sdk}/platforms/android-*/android.jar")
     list(SORT _jars COMPARE NATURAL ORDER DESCENDING)
     list(GET _jars 0 _androidJar)
+    string(REGEX MATCH "platforms/android-([0-9]+)" _m "${_androidJar}")
+    set(_platformLevel "${CMAKE_MATCH_1}")
+    if(_platformLevel AND _platformLevel LESS 33)
+      set(_androidJar "") # SonoreBridge.java names classes of Android 13
+    endif()
   endif()
   set(_jdkHints "$ENV{JAVA_HOME}/bin" "C:/Program Files/Android/Android Studio/jbr/bin"
                 "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin")
@@ -654,7 +659,7 @@ function(_sonore_android_app TARGET)
   find_program(SONORE_KEYTOOL keytool HINTS ${_jdkHints})
   if(NOT _sdk OR NOT _bt OR NOT _androidJar OR NOT SONORE_JAR OR NOT SONORE_KEYTOOL OR NOT SONORE_JAVAC)
     message(STATUS "sonore_add_standalone(${TARGET}): the APK is not packaged -- it needs the Android SDK "
-                   "(build-tools and a platform; set ANDROID_HOME) and a JDK (set JAVA_HOME). "
+                   "(build-tools and a platform of API 33 or later; set ANDROID_HOME) and a JDK (set JAVA_HOME). "
                    "lib${TARGET}.so is built.")
     return()
   endif()
@@ -666,8 +671,6 @@ function(_sonore_android_app TARGET)
     set(_exe ".exe")
     set(_bat ".bat")
   endif()
-  string(REGEX MATCH "android-([0-9]+)" _m "${_androidJar}")
-  set(_platformLevel "${CMAKE_MATCH_1}")
 
   # ── The manifest ──
   set(_dir "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}-apk")

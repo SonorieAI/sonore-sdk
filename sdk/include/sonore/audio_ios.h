@@ -21,9 +21,10 @@
 //    one). The input opens only when RemoteIo was opened with it, which the
 //    app does once the permission is granted.
 //  - An interruption -- a call, an alarm, Siri -- stops the unit. When it
-//    ends the session is made active again and the unit restarted. Media
-//    services being reset (rare, and drastic) is reported as a lost device,
-//    so the app reopens everything.
+//    ends the session is made active again and the unit restarted. Where that
+//    fails, and when media services are reset (rare, and drastic), a lost
+//    device is reported, so the app reopens everything. iOS need not say that
+//    one has ended: interrupted() is for an app that comes to the front.
 //
 // Written against the Objective-C runtime for the session and the C
 // AudioComponent API for the unit, like every Apple file here.
@@ -192,6 +193,8 @@ public:
   /** Configure the session and the unit; `record` enables bus 1. */
   bool open(RenderFn render, bool record) {
     close();
+    interrupted_.store(false, std::memory_order_relaxed);
+    lost_.store(false, std::memory_order_relaxed);
     error_.clear();
     render_ = std::move(render);
     record_ = record;
@@ -272,6 +275,8 @@ public:
   double sampleRate() const { return rate_; }
   const std::string& error() const { return error_; }
   bool takeLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
+  /** Stopped by the system since it was opened, and not told that it is over. */
+  bool interrupted() const { return interrupted_.load(std::memory_order_acquire); }
 
 private:
   static constexpr UInt32 kMaxFrames = 4096;
@@ -336,9 +341,9 @@ private:
     }
   }
 
-  /** An interruption's end restarts the unit; a media-services reset is a
-   *  lost device. On the thread that posted it, which for the session is the
-   *  main one. */
+  /** An interruption's end restarts the unit; a unit that will not, and a
+   *  media-services reset, are a lost device. On the thread that posted it,
+   *  which for the session is the main one. */
   static void sessionNotice(CFNotificationCenterRef, void* observer, CFNotificationName name, const void*,
                             CFDictionaryRef info) {
     auto* self = static_cast<RemoteIo*>(observer);
@@ -354,10 +359,10 @@ private:
       auto value = (CFNumberRef) CFDictionaryGetValue(info, CFSTR("AVAudioSessionInterruptionTypeKey"));
       if (value && CFGetTypeID(value) == CFNumberGetTypeID()) CFNumberGetValue(value, kCFNumberLongType, &type);
     }
-    if (type == 0 && self->unit_ && self->running_) {
-      iosaudio::configure(self->record_, nullptr);
-      AudioOutputUnitStart(self->unit_);
-    }
+    self->interrupted_.store(type != 0, std::memory_order_release);
+    if (type == 0 && self->unit_ && self->running_ &&
+        (!iosaudio::configure(self->record_, nullptr) || AudioOutputUnitStart(self->unit_) != noErr))
+      self->lost_.store(true, std::memory_order_release);
   }
 
   AudioComponentInstance unit_ = nullptr;
@@ -368,6 +373,7 @@ private:
   double rate_ = 48000.0;
   std::atomic<AudioRing*> ring_{nullptr};
   std::atomic<bool> lost_{false};
+  std::atomic<bool> interrupted_{false};
   std::vector<float> inScratch_, stereo_;
   std::string error_;
 };

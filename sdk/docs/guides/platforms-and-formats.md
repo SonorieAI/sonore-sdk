@@ -215,8 +215,9 @@ cmake --build build-android --target MyPluginAppInstall
 ```
 
 `MyPluginAppInstall` puts the APK on the attached phone or emulator and starts
-it. Packaging uses the Android SDK's own tools and a JDK -- no Gradle -- so set
-`ANDROID_HOME` and `JAVA_HOME` if they are not found; the APK is signed with
+it. Packaging uses the Android SDK's own tools, a platform of API 33 or later
+and a JDK -- no Gradle -- so set `ANDROID_HOME` and `JAVA_HOME` if they are not
+found; the APK is signed with
 the debug key, and a store needs yours. Android 9 (API 28) and later; MIDI from
 Android 10. `BUNDLE_ID` is the app's package name, where every part has to start
 with a letter and hold only letters, digits and `_`: any other id is made into

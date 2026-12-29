@@ -26,7 +26,8 @@
 // down is the PRIMARY pointer: it moves the focus and goes through the router
 // as the mouse does; the others are delivered as touches of their own
 // (MouseInputSources). A stylus is a pen with pressure, a mouse (a Chromebook,
-// a tablet with a trackpad) is a mouse with hover, buttons and a wheel.
+// a tablet with a trackpad) is a mouse with hover, buttons and a wheel. A
+// hardware keyboard types what its own layout says (KeyCharacterMap).
 //
 // ── Scale ───────────────────────────────────────────────────────────────────
 //
@@ -52,6 +53,7 @@
 #include <string>
 #include <vector>
 
+#include "../android_jni.h"
 #include "backing.h"
 #include "clipboard.h"
 #include "component.h"
@@ -613,6 +615,32 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
   }
 }
 
+/**
+ * What a key types on the keyboard it was pressed on: KeyCharacterMap.load(
+ * device).get(code, meta), which knows the layout, Shift, Caps Lock and the
+ * number pad's Num Lock. 0 for nothing, an accent waiting for its letter
+ * included. False where there is no Java to ask.
+ */
+inline bool androidKeyCharacter(int32_t device, int32_t code, int32_t meta, uint32_t* character) {
+  JNIEnv* e = android::env();
+  if (!e) return false;
+  bool asked = false;
+  jclass mapClass = e->FindClass("android/view/KeyCharacterMap");
+  jmethodID load = (!android::failed(e) && mapClass)
+                       ? e->GetStaticMethodID(mapClass, "load", "(I)Landroid/view/KeyCharacterMap;")
+                       : nullptr;
+  jobject map = (!android::failed(e) && load) ? e->CallStaticObjectMethod(mapClass, load, (jint) device) : nullptr;
+  if (!android::failed(e) && map) {
+    jmethodID get = e->GetMethodID(mapClass, "get", "(II)I");
+    const jint typed = (!android::failed(e) && get) ? e->CallIntMethod(map, get, (jint) code, (jint) meta) : 0;
+    asked = !android::failed(e) && get;
+    *character = typed > 0 ? (uint32_t) typed : 0; // an accent has COMBINING_ACCENT, the top bit
+  }
+  if (map) e->DeleteLocalRef(map);
+  if (mapClass) e->DeleteLocalRef(mapClass);
+  return asked;
+}
+
 inline bool AndroidSurface::handleKey(const AInputEvent* event) {
   // A hardware keyboard, into whichever layer has the focus: the top one.
   if (AKeyEvent_getAction(event) != AKEY_EVENT_ACTION_DOWN) return false;
@@ -640,13 +668,31 @@ inline bool AndroidSurface::handleKey(const AInputEvent* event) {
     case AKEYCODE_ESCAPE: k.keyCode = KeyPress::Escape; break;
     case AKEYCODE_TAB: k.keyCode = KeyPress::Tab; break;
     case AKEYCODE_SPACE: k.character = ' '; break;
-    default:
-      if (code >= AKEYCODE_A && code <= AKEYCODE_Z)
+    default: {
+      // Without Ctrl and Meta, which type nothing. Alt may choose the character,
+      // as AltGr does, and is no modifier then; with Ctrl it is one.
+      const int32_t altKeys = AMETA_ALT_ON | AMETA_ALT_LEFT_ON | AMETA_ALT_RIGHT_ON;
+      const int32_t typing = meta & ~(AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON | AMETA_CTRL_RIGHT_ON | AMETA_META_ON |
+                                      AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON | (k.ctrlDown ? altKeys : 0));
+      const int32_t device = AInputEvent_getDeviceId(event);
+      const bool asked = androidKeyCharacter(device, code, typing, &k.character);
+      if (k.character && !k.ctrlDown) k.altDown = false;
+      if ((k.ctrlDown || k.altDown) && code >= AKEYCODE_A && code <= AKEYCODE_Z) {
+        // A shortcut has the key's own letter, in lower case, by the key's code:
+        // that follows a French layout, and is Latin on a Russian one too.
+        k.character = (uint32_t) ('a' + (code - AKEYCODE_A));
+      } else if (asked) {
+        if (!k.character && k.altDown) androidKeyCharacter(device, code, typing & ~altKeys, &k.character);
+        // Nothing typed goes back to the system, which may know the key as
+        // another: the number pad's with Num Lock off are arrows.
+        if (!k.character) return false;
+      } else if (code >= AKEYCODE_A && code <= AKEYCODE_Z)
         k.character = (uint32_t) ((k.shiftDown ? 'A' : 'a') + (code - AKEYCODE_A));
       else if (code >= AKEYCODE_0 && code <= AKEYCODE_9)
         k.character = (uint32_t) ('0' + (code - AKEYCODE_0));
       else
         return false;
+    }
   }
   const std::shared_ptr<WindowSession> hold = layers_.back()->session();
   return hold->router.keyPressed(k);

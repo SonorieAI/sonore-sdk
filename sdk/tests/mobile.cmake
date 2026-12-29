@@ -108,6 +108,14 @@ if(ANDROID)
     UI_ENTRY index.html NAME "Sonore Folder" BUNDLE_ID com.sonorie.8-folder VERSION 1.0.0)
   add_test(NAME apk_page COMMAND "${CMAKE_COMMAND}" "-DLIB=$<TARGET_FILE:SonoreFolderAppActivity>"
            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/android_page.cmake")
+  # And the page of one that is installed and started, through Escape, the end
+  # of its process, and Back.
+  if(TARGET SonoreSaturatorAppApk)
+    add_test(NAME apk_app COMMAND "${CMAKE_COMMAND}" "-DADB=${SONORE_ADB}"
+             "-DAPK=${CMAKE_CURRENT_BINARY_DIR}/SonoreSaturatorApp.apk" -DPACKAGE=com.sonorie.saturator
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/android_app.cmake")
+    set_tests_properties(apk_app PROPERTIES RUN_SERIAL TRUE)
+  endif()
 endif()
 
 # iOS: each example's AUv3 inside its app, and the AUv3 wrapper driven in
