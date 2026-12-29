@@ -25,10 +25,11 @@
 // processor, but it is the EDITOR's model: the editor connects it to the host
 // while it is open, and the widgets, undo and the menus go through it.
 //
-// Where the editor appears: CLAP, VST3 and AU, inside the host's window. The
-// standalone build (SonoreShowcaseApp) still shows the webview's generated
-// panel -- standalone.h keeps the webview for its device pickers -- and an LV2
-// UI is the webview too. tests/showcase_test.cpp runs all of this headless.
+// Where the editor appears: CLAP, VST3, AU and AAX, inside the host's window,
+// and the standalone build, under its audio settings bar. An LV2 interface
+// cannot reach the DSP, so it shows generic controls instead: the webview's
+// panel on Windows, the native one on Linux, and the host's own on macOS.
+// tests/showcase_test.cpp runs all of this headless.
 #define SONORE_NUM_PARAMS 6
 
 #include <sonore/dsp.h>
