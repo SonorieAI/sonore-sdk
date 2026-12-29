@@ -13,6 +13,7 @@
 #include <sonore/gfx/popup.h>
 #include <sonore/gfx/text_editor.h>
 #include <sonore/gfx/tooltip.h>
+#include <sonore/gfx/viewport.h>
 #include <sonore/gfx/widgets.h>
 #include <sonore/gfx/window_win32.h>
 
@@ -2130,6 +2131,60 @@ int main() {
     root->detach();
     root->Release();
     strip.removeChild(&gamma);
+  }
+
+  // -- What is scrolled out of a viewport is not under the pointer --
+  {
+    Component page, content;
+    page.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    Button save("Save"), knob("Knob");
+    save.setBounds({10.0f, 5.0f, 80.0f, 24.0f});
+    page.addChild(&save);
+    content.setBounds({0.0f, 0.0f, 380.0f, 1000.0f});
+    knob.setBounds({10.0f, 5.0f, 80.0f, 24.0f});
+    content.addChild(&knob);
+    Viewport view;
+    view.setBounds({0.0f, 40.0f, 400.0f, 260.0f});
+    view.setViewedComponent(&content);
+    page.addChild(&view);
+    view.setViewPosition(0.0f, 40.0f); // the knob now lies over Save, clipped away
+    HWND hidden = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 400, 300, HWND_MESSAGE, nullptr,
+                                  GetModuleHandleW(nullptr), nullptr);
+    auto* root = new uia::RootProvider(hidden, &page, "scrolled");
+    root->refresh();
+    auto property = [](IRawElementProviderFragment* e, PROPERTYID id) {
+      std::wstring said;
+      IRawElementProviderSimple* simple = nullptr;
+      if (e) e->QueryInterface(__uuidof(IRawElementProviderSimple), (void**) &simple);
+      VARIANT v;
+      VariantInit(&v);
+      if (simple) simple->GetPropertyValue(id, &v);
+      if (v.vt == VT_BSTR && v.bstrVal) said = v.bstrVal;
+      if (v.vt == VT_BOOL) said = v.boolVal ? L"true" : L"false";
+      VariantClear(&v);
+      if (simple) simple->Release();
+      return said;
+    };
+    POINT point{(LONG) (50.0f * root->scale()), (LONG) (17.0f * root->scale())};
+    ClientToScreen(hidden, &point);
+    IRawElementProviderFragment* under = nullptr;
+    root->ElementProviderFromPoint(point.x, point.y, &under);
+    std::snprintf(msg, sizeof(msg), "over the button above a scrolled viewport a reader is told \"%ls\"",
+                  property(under, UIA_NamePropertyId).c_str());
+    check(property(under, UIA_NamePropertyId) == L"Save" && property(under, UIA_IsOffscreenPropertyId) == L"false",
+          msg);
+    if (under) under->Release();
+    std::wstring knobIs;
+    for (int i = 0; i < 16; ++i)
+      if (IRawElementProviderFragment* e = root->makeChild(i)) {
+        if (property(e, UIA_NamePropertyId) == L"Knob") knobIs = property(e, UIA_IsOffscreenPropertyId);
+        e->Release();
+      }
+    check(knobIs == L"true", "and the control scrolled out is still there, and said to be offscreen");
+    root->detach();
+    root->Release();
+    DestroyWindow(hidden);
+    page.removeChild(&view);
   }
 
   std::printf("\n-- popup window --\n");

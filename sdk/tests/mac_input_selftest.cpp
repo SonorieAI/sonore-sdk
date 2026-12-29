@@ -30,6 +30,7 @@
 #include <sonore/gfx/accessibility.h>
 #include <sonore/gfx/system_font.h>
 #include <sonore/gfx/text_editor.h>
+#include <sonore/gfx/viewport.h>
 #include <sonore/gfx/widgets.h>
 #include <sonore/gfx/window_cocoa.h>
 
@@ -374,6 +375,27 @@ int main(int argc, char** argv) {
     while (up && up != view) up = attribute(up, "AXParent");
     check(up == view, "and its parents lead to the view");
     check(findElement(view, "AXSlider", "Gain") == slider, "asked again, it is the same element");
+  }
+
+  if (label) {
+    // A viewport below the caption, scrolled so that the button in it would lie
+    // over the caption were it not clipped away.
+    gfx::Component content;
+    content.setBounds({0.0f, 0.0f, 180.0f, 400.0f});
+    gfx::Button scrolled("Scrolled");
+    scrolled.setBounds({0.0f, 0.0f, 120.0f, 24.0f});
+    content.addChild(&scrolled);
+    gfx::Viewport viewport;
+    viewport.setBounds({20.0f, 160.0f, 200.0f, 50.0f});
+    viewport.setViewedComponent(&content);
+    root.addChild(&viewport);
+    viewport.setViewPosition(0.0f, 40.0f);
+    const bool listed = findElement(view, "AXButton", "Scrolled") != nullptr;
+    const gfx::nsax::AxRect at = expectedFrame(view, caption.bounds());
+    const gfx::nsax::AxPoint middle{at.origin.x + at.size.width * 0.5, at.origin.y + at.size.height * 0.5};
+    check(listed && send<id>(view, sel("accessibilityHitTest:"), middle) == label,
+          "a hit test over a control finds it, not one scrolled out of the viewport below it");
+    root.removeChild(&viewport);
   }
 
   id textField = findElement(view, "AXTextField", "Name");

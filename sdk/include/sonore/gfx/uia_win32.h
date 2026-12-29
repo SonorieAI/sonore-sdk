@@ -540,8 +540,10 @@ public:
       std::lock_guard<std::mutex> guard(lock_);
       // Backwards, so the TOPMOST element at a point wins -- the snapshot is
       // in paint order and the last thing drawn is the thing the user sees.
+      // Only where it is drawn: what is scrolled out of a viewport lies over
+      // whatever is above the viewport.
       for (size_t i = snapshot_.size(); i-- > 0;) {
-        const Rect& b = snapshot_[i].info.bounds;
+        const Rect& b = snapshot_[i].visibleBounds;
         if (lx >= b.x && ly >= b.y && lx < b.right() && ly < b.bottom()) {
           hit = (int) i;
           break;
@@ -587,6 +589,13 @@ public:
   bool exists(int id) const {
     std::lock_guard<std::mutex> guard(lock_);
     return indexOfId(id) >= 0;
+  }
+
+  /** Whether none of `id` is on show: scrolled out of a viewport. */
+  bool isOffscreen(int id) const {
+    std::lock_guard<std::mutex> guard(lock_);
+    const int index = indexOfId(id);
+    return index >= 0 && snapshot_[(size_t) index].visibleBounds.isEmpty();
   }
 
   /** Where `id`'s parent is, -1 for the fragment root; false when `id` is
@@ -990,6 +999,10 @@ inline HRESULT STDMETHODCALLTYPE ElementProvider::GetPropertyValue(PROPERTYID pr
     case UIA_HasKeyboardFocusPropertyId:
       out->vt = VT_BOOL;
       out->boolVal = i.focused ? VARIANT_TRUE : VARIANT_FALSE;
+      return S_OK;
+    case UIA_IsOffscreenPropertyId:
+      out->vt = VT_BOOL;
+      out->boolVal = root_->isOffscreen(id_) ? VARIANT_TRUE : VARIANT_FALSE;
       return S_OK;
     case UIA_IsControlElementPropertyId:
     case UIA_IsContentElementPropertyId:

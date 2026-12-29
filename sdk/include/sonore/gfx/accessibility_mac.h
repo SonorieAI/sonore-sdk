@@ -251,9 +251,11 @@ public:
     Rect frame;
     if (!view_ || !viewOnScreen(view_, &frame)) return view_;
     const Point p = detail::screenPointToFlippedView(frame, {(float) onScreen.x, (float) onScreen.y});
-    // Backwards, so the TOPMOST wins -- the snapshot is in paint order.
+    // Backwards, so the TOPMOST wins -- the snapshot is in paint order. Only
+    // where it is drawn: what is scrolled out of a viewport lies over whatever
+    // is above the viewport.
     for (size_t i = nodes_.size(); i-- > 0;)
-      if (nodes_[i].info.bounds.contains(p)) return elements_[i];
+      if (nodes_[i].visibleBounds.contains(p)) return elements_[i];
     return view_;
   }
 
