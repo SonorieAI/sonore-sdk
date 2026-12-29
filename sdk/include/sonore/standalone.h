@@ -1645,6 +1645,21 @@ inline void dropUnplayedMidi(App& app) {
   if (app.midiQueue.clear()) app.midiReleaseAll.store(true, std::memory_order_release);
 }
 
+/** [main-thread, with no output running] The same, and what the editor has
+ *  queued with it: the on-screen keys, all sounded at once when audio started,
+ *  and every knob edit made meanwhile, replayed oldest first: Drive dragged to
+ *  20 came back as 13.1. Not applied either: a knob, the native editor and a
+ *  preset all write the parameter as well as queueing it, so the parameters
+ *  already hold the latest values and the queue only older ones; gestures have
+ *  no host to tell. A key's end may be among them, or refused by a full queue,
+ *  so whatever is held is let go of here too. While nothing plays, this is the
+ *  queue's only reader. */
+inline void dropUnplayed(App& app) {
+  dropUnplayedMidi(app);
+  UiEventQueue::Event stale;
+  while (app.instance.uiEvents.pop(&stale)) app.midiReleaseAll.store(true, std::memory_order_release);
+}
+
 /** [main-thread] Open input `index` (-1 for whichever the platform starts
  *  with) and note which one that is, for followMidi(). */
 inline bool openMidi(App& app, int index) {
@@ -2866,21 +2881,11 @@ inline std::string standaloneBridge() {
   return bridgeScript(kDesc) + standaloneChromeScript();
 }
 
-/** With no device open, no audio thread reads the editor's events, and the
- *  first block after one opened replayed every edit made meanwhile, oldest
- *  first: Drive dragged to 20 came back as 13.1. Emptied instead, and not
- *  applied: a knob, the native editor and a preset all write the parameter as
- *  well as queueing it, so the parameters already hold the latest values and
- *  the queue only older ones; gestures have no host to tell; and notes,
- *  sounded all at once when audio started, were the other half of the bug.
- *  While nothing plays, this is the queue's only reader. The keyboard's queue
- *  is the same (dropUnplayedMidi). */
-inline void dropUnplayedEvents(Instance* inst, const DeviceHub& hub) {
-  if (hub.open) return;
-  dropUnplayedMidi(hub.app);
-  UiEventQueue::Event stale;
-  while (inst->uiEvents.pop(&stale)) {
-  }
+/** With no device open, no audio thread reads what is played and moved, and
+ *  the first block after one opened would have it all: dropUnplayed(), every
+ *  tick. */
+inline void dropUnplayedEvents(Instance*, const DeviceHub& hub) {
+  if (!hub.open) dropUnplayed(hub.app);
 }
 
 /** Whether the window shows the plugin's own native editor. A build with a

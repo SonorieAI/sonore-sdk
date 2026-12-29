@@ -275,6 +275,11 @@ public:
   double sampleRate() const { return rate_; }
   const std::string& error() const { return error_; }
   bool takeLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
+  /** [main-thread] What to do between an interruption's end and the first
+   *  block after it, with the unit stopped: nothing has read what was played
+   *  meanwhile, and that block would have all of it at once. Kept from one
+   *  open() to the next. */
+  void setBeforeResume(std::function<void()> f) { beforeResume_ = std::move(f); }
   /** Stopped by the system since it was opened, and not told that it is over. */
   bool interrupted() const { return interrupted_.load(std::memory_order_acquire); }
 
@@ -359,14 +364,26 @@ private:
       auto value = (CFNumberRef) CFDictionaryGetValue(info, CFSTR("AVAudioSessionInterruptionTypeKey"));
       if (value && CFGetTypeID(value) == CFNumberGetTypeID()) CFNumberGetValue(value, kCFNumberLongType, &type);
     }
-    self->interrupted_.store(type != 0, std::memory_order_release);
-    if (type == 0 && self->unit_ && self->running_ &&
-        (!iosaudio::configure(self->record_, nullptr) || AudioOutputUnitStart(self->unit_) != noErr))
+    const bool was = self->interrupted_.exchange(type != 0, std::memory_order_acq_rel);
+    if (type == 0 && self->unit_ && self->running_ && !self->resume(was))
       self->lost_.store(true, std::memory_order_release);
+  }
+
+  /** The unit started again; false when it will not. `silent` is false when the
+   *  end comes late, the output opened again already: that one is playing, and
+   *  nothing of what it is given is thrown away. */
+  bool resume(bool silent) {
+    if (!iosaudio::configure(record_, nullptr)) return false;
+    if (silent && beforeResume_) {
+      AudioOutputUnitStop(unit_); // so that no block reads beside it
+      beforeResume_();
+    }
+    return AudioOutputUnitStart(unit_) == noErr;
   }
 
   AudioComponentInstance unit_ = nullptr;
   RenderFn render_;
+  std::function<void()> beforeResume_;
   bool record_ = false;
   bool running_ = false;
   bool watching_ = false;

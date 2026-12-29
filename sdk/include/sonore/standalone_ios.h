@@ -96,7 +96,7 @@ inline void updateInput();
 inline void startSound() {
   Runtime& r = rt();
   if (!r.app || r.running) return;
-  dropUnplayedMidi(*r.app);
+  dropUnplayed(*r.app);
   // Recording is opened with the output, on the one RemoteIO unit, once the
   // user has said yes.
   r.audio.setRecording(isEffect() && iosaudio::recordPermission() == iosaudio::Permission::Granted);
@@ -407,6 +407,8 @@ inline int runApp(App& app, const Options& opt) {
     return 0;
   }
   rt().app = &app;
+  // An interruption's end starts the sound again without startSound().
+  RemoteIo::instance().setBeforeResume([] { dropUnplayed(*rt().app); });
   beginSession(app, opt.fresh);
   clapwrap::primeParamsBlock(&app.instance);
   Class delegate = delegateClass();
