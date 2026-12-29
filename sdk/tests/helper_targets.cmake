@@ -12,6 +12,7 @@
 #     none.
 #   * A version of two numbers, project(... VERSION 1.1), was code 1 on Android
 #     and an error on a Mac.
+#   * The web view's loader was this computer's kind, not the plugin's.
 #
 #   cmake -DSDK=<sdk dir> -DWORK=<scratch dir> -DGEN=<generator>
 #         [-DPLATFORM=<x64>] [-DTOOLSET=<ClangCL>] -P helper_targets.cmake
@@ -183,6 +184,43 @@ _targets_of(APPLE "sonore_add_au(Five SOURCES plugin.cpp SUBTYPE Five MANUFACTUR
 file(READ "${WORK}/APPLE/Five-Info.plist" plist)
 if(NOT plist MATCHES "<integer>65792</integer>" OR NOT plist MATCHES "<string>1[.]1</string>")
   message(FATAL_ERROR "an Audio Unit of version 1.1 is not registered as that:\n${plist}")
+endif()
+
+# ── The web view's loader ──
+# The package's folders stand in for it, so that nothing is downloaded.
+set(webview "${WORK}/webview2")
+file(WRITE "${webview}/1/build/native/include/WebView2.h" "")
+foreach(arch x64 arm64 x86)
+  file(WRITE "${webview}/1/build/native/${arch}/WebView2LoaderStatic.lib" "")
+endforeach()
+# A script has no targets, so the commands that make one do nothing.
+file(WRITE "${WORK}/loader.cmake" "cmake_minimum_required(VERSION 3.21)
+set(SONORE_WEBVIEW2_VERSION 1)
+set(SONORE_WEBVIEW2_DIR \"${webview}\")
+foreach(command add_library target_include_directories target_link_libraries target_compile_definitions)
+  function(\${command})
+  endfunction()
+endforeach()
+# this computer, what the compiler says it is for, -A, the pointer's size, the loader
+foreach(line ARM64,x64,x64,8,x64 ARM64,x64,,8,x64 AMD64,ARM64,,8,arm64 AMD64,ARM64,ARM64,8,arm64
+             ARM64,ARM64,,8,arm64 AMD64,x64,x64,8,x64 AMD64,,,8,x64 ARM64,,,8,arm64
+             AMD64,ARM64EC,ARM64EC,8,x64 AMD64,X86,Win32,4,x86)
+  string(REPLACE \",\" \";\" is \"\${line}\")
+  list(GET is 0 CMAKE_SYSTEM_PROCESSOR)
+  list(GET is 1 CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+  list(GET is 2 CMAKE_GENERATOR_PLATFORM)
+  list(GET is 3 CMAKE_SIZEOF_VOID_P)
+  list(GET is 4 loader)
+  include(\"${SDK}/cmake/FetchWebView2.cmake\")
+  if(NOT _wv2_lib MATCHES \"/native/\${loader}/WebView2LoaderStatic[.]lib$\")
+    message(FATAL_ERROR \"for \${line} the loader is \${_wv2_lib}\")
+  endif()
+endforeach()
+")
+execute_process(COMMAND "${CMAKE_COMMAND}" -P "${WORK}/loader.cmake"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "the web view's loader is not the plugin's kind (${rc}):\n${out}")
 endif()
 message(STATUS "an Android app has its page, a Mac's bundles are their vendor's, and a setting "
                "reaches every compile of the plugin")
