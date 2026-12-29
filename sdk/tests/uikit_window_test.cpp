@@ -585,6 +585,7 @@ using HeapBlock = sonore::detail::BlockLiteral<void*, void (*)(void*, void*)>;
 /** The dialog that is up: an alert of UIKit's, or a sheet of AppKit's. */
 struct Shown {
   bool up = false;
+  bool attached = false; // a sheet, answered or not, until it is taken off its window
   std::string message;
   std::vector<std::string> buttons;
   std::vector<HeapBlock*> pressed; // a button's block; a sheet has one for all
@@ -668,8 +669,10 @@ id initField(id self, SEL, CGRect2) { return self; }
 void beginSheet(id, SEL, id window, id block) {
   g_shown.over = static_cast<View*>(window);
   g_shown.pressed.push_back(keep(block));
-  g_shown.up = true;
+  g_shown.up = g_shown.attached = true;
 }
+id attachedSheet(id self, SEL) { return g_shown.attached ? self : nullptr; }
+void orderOut(id, SEL, id) { g_shown.attached = false; }
 void endSheet(id, SEL, id) { // and AppKit tells the one that began it
   if (g_shown.up) g_shown.pressed[0]->invoke(g_shown.pressed[0], (void*) -1000);
   gone();
@@ -719,10 +722,12 @@ void setUpAppKit() {
   alert->methods["addButtonWithTitle:"] = (void*) &addButton;
   alert->methods["setAccessoryView:"] = (void*) &setAccessory;
   alert->methods["window"] = (void*) &self_;
+  alert->methods["orderOut:"] = (void*) &orderOut;
   alert->methods["sheetParent"] = (void*) &presenting;
   alert->methods["beginSheetModalForWindow:completionHandler:"] = (void*) &beginSheet;
   Class window = objc_getClass("UIWindow");
   window->methods["isVisible"] = (void*) &yes;
+  window->methods["attachedSheet"] = (void*) &attachedSheet;
   window->methods["endSheet:"] = (void*) &endSheet;
   Class field = makeClass("NSTextField", objc_getClass("UIView"));
   field->methods["initWithFrame:"] = (void*) &initField;
@@ -787,6 +792,7 @@ void testPage(bool mac) {
   press(kOk, mac);
   check(yes.yes(), "OK is yes");
   asks(kConfirm, no, "Delete the preset?");
+  check(g_shown.up && no.times == 0, "what it asks straight after is asked too");
   press(kCancel, mac);
   check(no.no(), "and Cancel is no");
 

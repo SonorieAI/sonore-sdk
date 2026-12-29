@@ -528,7 +528,11 @@ private:
   // block back.
   static void sheetEnded(void* block, long response) {
     WebViewHost* host = static_cast<DialogBlock*>(block)->capture;
-    if (host) host->dialogEnded(response == 1000); // NSAlertFirstButtonReturn
+    if (!host) return;
+    // Off the window before the page hears: what it asks next is another sheet,
+    // and AppKit takes this one away only after this returns.
+    msg<void>(msg<id>(host->dialog_, sel_registerName("window")), sel_registerName("orderOut:"), (id) nullptr);
+    host->dialogEnded(response == 1000); // NSAlertFirstButtonReturn
   }
   static void okPressed(void* block, id) {
     WebViewHost* host = static_cast<ActionBlock*>(block)->capture;

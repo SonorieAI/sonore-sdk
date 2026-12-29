@@ -447,6 +447,18 @@ static void questions() {
       check(!page.said.empty() && page.said[0] == (ok ? 1 : 0), ok ? "OK is yes" : "Cancel is no");
     }
   @autoreleasepool {
+    Page page("<script>addEventListener('load',function(){setTimeout(function(){"
+              "say(confirm('One?')&&confirm('Two?')?1:0)},200)})</script>",
+              bridgeOfOne());
+    for (int i = 0; i < 2; ++i)
+      if (NSWindow* sheet = sheetOf(page)) {
+        [page.window endSheet:sheet returnCode:NSAlertFirstButtonReturn];
+        until([&] { return [page.window attachedSheet] != sheet; }, 20);
+      }
+    until([&] { return !page.said.empty(); }, 20);
+    check(!page.said.empty() && page.said[0] == 1, "two asked one after the other are both asked");
+  }
+  @autoreleasepool {
     Page page(asks, bridgeOfOne());
     const bool up = sheetOf(page) != nil;
     page.view.destroy(); // WebKit throws if the page is not answered
