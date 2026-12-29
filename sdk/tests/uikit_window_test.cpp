@@ -18,7 +18,8 @@
 // UIKit's documentation gives: launched, in front, in the background, its
 // scene taken away and another connected. It proves what the app does when
 // it is told those things, with scenes and without; that UIKit tells it them
-// is for a simulator.
+// is for a simulator. And what a call does to its sound: over, over while the
+// session still refuses, and never said to be over.
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -177,6 +178,8 @@ id makeConfiguration(id c, SEL, id, id) { return newView((Class) c); }
 void setDelegateClass(id self, SEL, Class c) { static_cast<View*>(self)->delegateClass = c; }
 id roleOf(id self, SEL) { return static_cast<View*>(self)->scene; }
 BOOL yes(id, SEL) { return YES; }
+bool g_sessionRefuses = false; // somebody else has the audio session still
+BOOL activate(id, SEL) { return g_sessionRefuses ? NO : YES; }
 
 void setUpApp() {
   Class view = objc_getClass("UIView");
@@ -206,7 +209,7 @@ void setUpApp() {
   Class session = makeClass("AVAudioSession", nullptr);
   session->methods["sharedInstance"] = (void*) &viewAlloc;
   session->methods["setCategory:mode:options:error:"] = (void*) &yes;
-  session->methods["setActive:error:"] = (void*) &yes;
+  session->methods["setActive:error:"] = (void*) &activate;
 }
 
 } // namespace
@@ -304,6 +307,8 @@ CFDataRef CFDataCreate(CFAllocatorRef, const UInt8*, CFIndex) { return nullptr; 
 namespace {
 bool g_infoPlistHasScenes = false; // UIApplicationSceneManifest is in the app's Info.plist
 bool g_playing = false;            // RemoteIO is running
+CFNotificationCallback g_sessionNews = nullptr; // who hears of interruptions
+void* g_sessionListener = nullptr;
 std::function<void(id app)> g_life; // what happens to the app after it was made
 } // namespace
 
@@ -326,14 +331,21 @@ CFTypeRef CFBundleGetValueForInfoDictionaryKey(CFBundleRef, CFStringRef key) {
   const bool scenes = std::strcmp((const char*) (const void*) key, "UIApplicationSceneManifest") == 0;
   return scenes && g_infoPlistHasScenes ? key : nullptr;
 }
-CFTypeID CFGetTypeID(CFTypeRef) { return 0; }
+// The one dictionary there is, an interruption's, holds one number, its type.
+CFTypeID CFGetTypeID(CFTypeRef) { return 1; }
 CFTypeID CFNumberGetTypeID() { return 1; }
-Boolean CFNumberGetValue(CFNumberRef, CFNumberType, void*) { return 0; }
-const void* CFDictionaryGetValue(CFDictionaryRef, const void*) { return nullptr; }
-CFNotificationCenterRef CFNotificationCenterGetLocalCenter() { return nullptr; }
-void CFNotificationCenterAddObserver(CFNotificationCenterRef, const void*, CFNotificationCallback, CFStringRef,
-                                     const void*, CFNotificationSuspensionBehavior) {}
-void CFNotificationCenterRemoveEveryObserver(CFNotificationCenterRef, const void*) {}
+Boolean CFNumberGetValue(CFNumberRef number, CFNumberType, void* out) {
+  *(long*) out = *(const long*) (const void*) number;
+  return 1;
+}
+const void* CFDictionaryGetValue(CFDictionaryRef d, const void*) { return (const void*) d; }
+CFNotificationCenterRef CFNotificationCenterGetLocalCenter() { return (CFNotificationCenterRef) (void*) &g_playing; }
+void CFNotificationCenterAddObserver(CFNotificationCenterRef, const void* listener, CFNotificationCallback callback,
+                                     CFStringRef, const void*, CFNotificationSuspensionBehavior) {
+  g_sessionNews = callback;
+  g_sessionListener = const_cast<void*>(listener);
+}
+void CFNotificationCenterRemoveEveryObserver(CFNotificationCenterRef, const void*) { g_sessionNews = nullptr; }
 CFAbsoluteTime CFAbsoluteTimeGetCurrent() { return 0.0; }
 CFRunLoopRef CFRunLoopGetMain() { return nullptr; }
 CFRunLoopRunResult CFRunLoopRunInMode(CFRunLoopMode, CFTimeInterval, Boolean) { return 0; }
@@ -444,6 +456,52 @@ static View* delegateFor(id appDelegate, const char* role) {
   return configuration && configuration->delegateClass ? newView(configuration->delegateClass) : nullptr;
 }
 
+/** The session says that an interruption began, which stops RemoteIO, or ended. */
+static void interruption(bool began) {
+  static long type;
+  type = began ? 1 : 0;
+  if (began) g_playing = false;
+  if (g_sessionNews)
+    g_sessionNews(nullptr, g_sessionListener, CFSTR("AVAudioSessionInterruptionNotification"), nullptr,
+                  (CFDictionaryRef) (void*) &type);
+}
+static void clock(int ticks) {
+  for (int i = 0; i < ticks; ++i) app::clockTick(nullptr, nullptr);
+}
+
+static void testInterruptions() {
+  std::printf("ios app: a call takes the sound away\n");
+  runTheApp(false, [](id delegate) {
+    const auto toFront = [&] { uikit::send<void>(delegate, "applicationDidBecomeActive:", (id) nil); };
+    launch(delegate);
+    interruption(true);
+    clock(4);
+    check(!g_playing, "during the call it is silent");
+    interruption(false);
+    check(g_playing, "the call over, it sounds");
+
+    interruption(true);
+    g_sessionRefuses = true;
+    interruption(false);
+    clock(4);
+    check(!g_playing, "over, with the session still refusing, it is silent");
+    g_sessionRefuses = false;
+    clock(4);
+    check(g_playing, "and sounds once it does not");
+
+    interruption(true);
+    toFront();
+    check(g_playing, "nobody said that it was over: in front again, it sounds");
+    interruption(true);
+    g_sessionRefuses = true;
+    toFront();
+    check(!g_playing, "in front while the call goes on, it is silent");
+    g_sessionRefuses = false;
+    clock(4);
+    check(g_playing, "and sounds once the session lets it");
+  });
+}
+
 static void testTheApp() {
   std::printf("ios app: launch, background, and a scene taken away\n");
   setenv("HOME", sonoretest::tempDir().c_str(), 1);
@@ -516,6 +574,7 @@ int main() {
   std::printf("uikit window: two editors in one process\n");
   setUpUIKit();
   testTheApp();
+  testInterruptions();
   View* first = newView(objc_getClass("UIWindow"));
   View* second = newView(objc_getClass("UIWindow"));
   first->frame = second->frame = CGRect2{{0.0, 0.0}, {800.0, 600.0}};
