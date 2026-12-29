@@ -10,7 +10,8 @@
 //    native code, which reads it with AMidi (android_midi.h).
 //  - The plugin's page. A WebView's JavaScript reaches the app through an
 //    object with @JavascriptInterface methods; navigation is refused by a
-//    WebViewClient, which also hears that the page's process has gone. The page
+//    WebViewClient, which also hears that the page's process has gone, and
+//    alert, confirm and prompt are asked by a WebChromeClient. The page
 //    is in a window of its own -- over the activity, inside the system bars --
 //    because NativeActivity takes the activity window's surface for native
 //    drawing, and a view added to that window is never drawn
@@ -23,7 +24,9 @@
 package com.sonorie.sonore;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.media.midi.MidiDevice;
@@ -34,17 +37,24 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.ActionMode;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.JsPromptResult;
+import android.webkit.JsResult;
 import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -139,6 +149,82 @@ public final class SonoreBridge {
      *  from the folder, never from the network. */
     static final String PAGE_HOST = "appassets.sonore.local";
 
+    /** What alert(), confirm() and prompt() in the page ask. A WebView with no
+     *  one to ask tells the page no at once. The page waits for the answer; the
+     *  app and its sound do not. Not Android's own dialogs, which stay on the
+     *  screen when the page they are from has gone. */
+    static final class PageDialogs extends WebChromeClient {
+        private final Activity activity;
+        private AlertDialog open = null;
+        private JsResult asked = null;
+
+        PageDialogs(Activity activity) {
+            this.activity = activity;
+        }
+
+        @Override
+        public boolean onJsAlert(WebView v, String url, String message, JsResult result) {
+            return ask(message, null, false, result);
+        }
+
+        @Override
+        public boolean onJsConfirm(WebView v, String url, String message, JsResult result) {
+            return ask(message, null, true, result);
+        }
+
+        @Override
+        public boolean onJsPrompt(WebView v, String url, String message, String text, JsPromptResult result) {
+            EditText field = new EditText(activity);
+            field.setSingleLine();
+            field.setText(text);
+            field.selectAll();
+            return ask(message, field, true, result);
+        }
+
+        private boolean ask(String message, final EditText field, boolean mayRefuse, final JsResult result) {
+            close();
+            if (activity.isFinishing()) {
+                result.cancel();
+                return true;
+            }
+            AlertDialog.Builder dialog = new AlertDialog.Builder(activity).setMessage(message);
+            dialog.setPositiveButton(android.R.string.ok, new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface d, int which) {
+                    if (field != null) ((JsPromptResult) result).confirm(field.getText().toString());
+                    else result.confirm();
+                }
+            });
+            if (mayRefuse) dialog.setNegativeButton(android.R.string.cancel, null);
+            if (field != null) {
+                FrameLayout around = new FrameLayout(activity);
+                int side = (int) (20 * activity.getResources().getDisplayMetrics().density);
+                around.setPadding(side, 0, side, 0);
+                around.addView(field);
+                dialog.setView(around);
+            }
+            // However it goes, the page has an answer: one after OK's is ignored.
+            dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                @Override
+                public void onDismiss(DialogInterface d) {
+                    result.cancel();
+                    if (asked == result) open = null;
+                }
+            });
+            asked = result;
+            open = dialog.show();
+            return true;
+        }
+
+        /** The page goes, and what it asked with it. */
+        void close() {
+            if (open == null) return;
+            asked.cancel();
+            open.dismiss();
+            open = null;
+        }
+    }
+
     /** The page's window: a panel on the activity's. It takes the keyboard, so a
      *  text field in the page gets the soft one, and leaves a touch beside it to
      *  the activity. Back does here what it does in the activity, which does not
@@ -148,10 +234,36 @@ public final class SonoreBridge {
         private final WindowManager.LayoutParams place;
         private boolean shown = false, closed = false;
         private Object back = null;
+        private View anchor = null;
+        final PageDialogs dialogs;
+
+        // Woken without a lock screen in between, Android gives the keyboard to
+        // the activity's window and leaves it there: the page's text fields took
+        // a tap and got no soft keyboard. A window that stops and starts taking
+        // the keyboard is looked at again. The two have to reach Android apart.
+        private final ViewTreeObserver.OnWindowFocusChangeListener activityFocus =
+                new ViewTreeObserver.OnWindowFocusChangeListener() {
+            @Override
+            public void onWindowFocusChanged(boolean has) {
+                if (!has || !shown || hasWindowFocus()) return;
+                place.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                activity.getWindowManager().updateViewLayout(PageWindow.this, place);
+                removeCallbacks(takeFocus);
+                postDelayed(takeFocus, 50);
+            }
+        };
+        private final Runnable takeFocus = new Runnable() {
+            @Override
+            public void run() {
+                place.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                if (shown) activity.getWindowManager().updateViewLayout(PageWindow.this, place);
+            }
+        };
 
         PageWindow(Activity activity, int x, int y, int w, int h) {
             super(activity);
             this.activity = activity;
+            dialogs = new PageDialogs(activity);
             place = new WindowManager.LayoutParams(w, h, x, y, WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
                             | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
@@ -167,6 +279,8 @@ public final class SonoreBridge {
             place.token = anchor.getWindowToken();
             activity.getWindowManager().addView(this, place);
             shown = true;
+            this.anchor = anchor;
+            anchor.getViewTreeObserver().addOnWindowFocusChangeListener(activityFocus);
         }
 
         void moveTo(int x, int y, int w, int h) {
@@ -179,12 +293,25 @@ public final class SonoreBridge {
 
         void close() {
             closed = true;
+            dialogs.close();
+            removeCallbacks(takeFocus);
+            if (anchor != null && anchor.getViewTreeObserver().isAlive())
+                anchor.getViewTreeObserver().removeOnWindowFocusChangeListener(activityFocus);
+            anchor = null;
             if (shown) activity.getWindowManager().removeViewImmediate(this);
             shown = false;
         }
 
         void leave() {
             activity.onBackPressed();
+        }
+
+        // The toolbar over selected text (Cut, Copy, Paste) is asked for upwards,
+        // and it is an activity's window that has one. With no answer from here
+        // the page dropped the selection too.
+        @Override
+        public ActionMode startActionModeForChild(View child, ActionMode.Callback callback, int type) {
+            return ((ViewGroup) activity.getWindow().getDecorView()).startActionModeForChild(child, callback, type);
         }
 
         @Override
@@ -299,6 +426,7 @@ public final class SonoreBridge {
         window.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                                                           FrameLayout.LayoutParams.MATCH_PARENT));
         view.setTag(window);
+        view.setWebChromeClient(window.dialogs);
         final View anchor = activity.getWindow().getDecorView();
         // Posted, so the activity's window is attached and has a token.
         anchor.post(new Runnable() {
