@@ -73,6 +73,7 @@ public:
    *  refuses. With no service() or read() running. */
   bool open(const char* path) {
     error_.clear(); // about the latest open(), as the reader's is
+    changes_.fetch_add(1, std::memory_order_release);
     ready_.store(false, std::memory_order_release); // what is in the window was the last file's
     if (!reader_.open(path)) {
       error_ = reader_.error();
@@ -98,12 +99,17 @@ public:
   /** [main] Close the file; read() returns 0 from here on. With no
    *  service() running. */
   void close() {
+    changes_.fetch_add(1, std::memory_order_release);
     reader_.close();
     ready_.store(false, std::memory_order_release);
   }
 
   /** True after a successful open(), until close(). */
   bool isOpen() const { return reader_.isOpen(); }
+  /** How many times open() and close() have been called. While it stays the
+   *  same so does the file, and what a reader has kept of it -- a SampleVoice
+   *  the start -- is still this file's. */
+  uint32_t fileChanges() const { return changes_.load(std::memory_order_acquire); }
   /** Channels per frame, interleaved in what read() writes. */
   uint16_t numChannels() const { return channels_; }
   /** The file's length in frames; 0 when not open. */
@@ -463,8 +469,8 @@ private:
    * [worker] With nothing to move, fetch what an earlier read did not bring.
    *
    * A half was taken for as long as it came back, and nothing looked again:
-   * one failed read of a file shorter than the window, which never slides
-   * past it, was silence in every note until the instrument was loaded anew.
+   * after one failed read a sample too short for the window to move was
+   * silence in every note until the instrument was loaded anew.
    *
    * After a read that brings nothing the pause before the next doubles, in
    * calls: a file cut short since it was opened is not read at every call for
@@ -556,6 +562,7 @@ private:
   std::atomic<size_t> tailFilled_{0};
   uint16_t channels_ = 0;
   std::atomic<bool> ready_{false};
+  std::atomic<uint32_t> changes_{0}; // fileChanges()
   std::atomic<uint64_t> underruns_{0};
   std::atomic<uint64_t> refills_{0};
   std::atomic<uint64_t> loopStart_{0}, loopEnd_{0};

@@ -141,7 +141,8 @@ public:
    *  48 kHz, 64 KB a channel), and the first of a loop's. A note starts from
    *  them while the worker brings the streamer back from wherever the last
    *  note left it. So call it again once the streamer has opened another
-   *  file. Frames that could not be read come from the streamer's window. */
+   *  file: until then a note has only the streamer's window, as it has for
+   *  frames that could not be read. */
   void setSample(const SampleData* sample) {
     sample_ = sample;
     updateRate();
@@ -159,6 +160,8 @@ public:
       const size_t kept = (size_t) (std::min)((uint64_t) kHeadFrames, sample->streamer->numFrames());
       std::vector<float>(kept * channels).swap(head_); // what a longer file left is let go
       headFilled_ = sample->streamer->readFromFile(0, head_.data(), kept);
+      heldOf_ = sample->streamer;
+      heldChanges_ = heldOf_->fileChanges();
       // And the first few of the loop, kept separately and permanently.
       //
       // At the loop boundary the interpolator wants points from BOTH sides,
@@ -199,6 +202,13 @@ public:
     // instead of sustaining. Every re-pressed key on a looped instrument.
     releasing_ = false;
     active_ = sample_ && sample_->isValid();
+    // What the voice holds is of a file the streamer has since closed, or of
+    // another streamer's: the note would begin with that one's sound.
+    if (active_ && sample_->streamer && (sample_->streamer != heldOf_ || heldOf_->fileChanges() != heldChanges_)) {
+      headFilled_ = cacheFilled_ = 0;
+      heldOf_ = sample_->streamer;
+      heldChanges_ = heldOf_->fileChanges();
+    }
     updateRate();
   }
 
@@ -664,6 +674,8 @@ private:
   mutable uint64_t missedFrom_ = 0, missedTo_ = 0;
   std::vector<float> head_; // the file's first frames, setSample() on
   size_t headFilled_ = 0;
+  const SampleStreamer* heldOf_ = nullptr; // whose file head_ and cache_ are of, and its fileChanges() then
+  uint32_t heldChanges_ = 0;
   std::vector<float> loopPrefix_;
   uint64_t loopPrefixStart_ = 0;
   size_t loopPrefixFilled_ = 0;

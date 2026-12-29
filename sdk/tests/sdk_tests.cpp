@@ -9389,13 +9389,23 @@ static void testStreamedSampler() {
     resident.numFrames = streamed.numFrames = 900;
     resident.looping = streamed.looping = false;
     a.setSample(&resident);
-    b.setSample(&streamed);
     streamer.clearLoop();
+    // Before it is given to the voice anew: from the window, and not from the
+    // start the voice kept of the file before.
+    streamer.seek(0);
+    a.noteOn(64);
+    b.noteOn(64);
+    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500), "...plays, and not the start of the one before");
+    b.setSample(&streamed);
     a.noteOn(64);
     b.noteOn(64);
     check(renderVoice(a, nullptr, 2000) == renderVoice(b, &streamer, 2000) && !b.isActive(),
           "...is played to its end, and nothing of the file before it");
     streamer.close();
+    b.noteOn(64);
+    double after = 0.0;
+    for (const float y : renderVoice(b, nullptr, 100)) after += std::fabs((double) y);
+    check(after == 0.0, "...and once it is closed, a note is silent");
     std::remove(kShort);
   }
 
