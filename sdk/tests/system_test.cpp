@@ -35,6 +35,7 @@
 #include <io.h>
 #else
 #include <csignal>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -144,6 +145,7 @@ namespace {
 
 int g_failures = 0;
 int g_checks = 0;
+std::string g_self; // this program, for the children
 
 void check(bool ok, const char* what) {
   ++g_checks;
@@ -310,6 +312,28 @@ int runChild(const std::string& mode, const std::vector<std::string>& args, cons
     return 0;
   }
 #endif
+#if defined(SONORE_TEST_CURL)
+  if (mode == "broken-pipe") {
+    // As in a host that leaves SIGPIPE alone, whatever started this did.
+    std::signal(SIGPIPE, SIG_DFL);
+    sigset_t pipeSignal, before, after;
+    sigemptyset(&pipeSignal);
+    sigaddset(&pipeSignal, SIGPIPE);
+    pthread_sigmask(SIG_UNBLOCK, &pipeSignal, nullptr);
+    pthread_sigmask(SIG_BLOCK, nullptr, &before);
+    // The stand-in has libcurl's own name, so net.h is given this one.
+    if (!dlopen(SONORE_TEST_CURL, RTLD_NOW | RTLD_LOCAL)) return 2;
+    {
+      WebInputStream s(URL("https://127.0.0.1/"), URL::InputStreamOptions().withPostData("x"));
+      if (s.connect() || s.getErrorMessage() != "stand-in: the server is gone") return 3;
+    }
+    pthread_sigmask(SIG_BLOCK, nullptr, &after);
+    return sigismember(&before, SIGPIPE) == 0 && sigismember(&after, SIGPIPE) == 0 &&
+                   std::signal(SIGPIPE, SIG_DFL) == SIG_DFL
+               ? 0
+               : 4;
+  }
+#endif
   if (mode == "sleep") {
     sleepMs(30000);
     return 0;
@@ -467,6 +491,27 @@ void testStreams() {
   rest.setPosition(INT64_MAX);
   check(rest.isExhausted() && rest.read(got.data(), 10) == 0 && rest.getPosition() == rest.getTotalLength(),
         "...and a seek far past the source's end stays at the end");
+
+  // An entry whose offset, out of a cut or damaged container, is past the
+  // end: its position was negative and what remained never ran out.
+  SubregionStream past(source, (int64_t) big.size() + 153, 40);
+  check(past.getPosition() == 0 && past.getTotalLength() == 0 && past.getNumBytesRemaining() == 0 && past.isExhausted() &&
+            past.read(got.data(), 10) == 0,
+        "...and one that starts past the source's end is empty");
+
+  // Two entries of one container, each behind a buffer. Reading the first
+  // leaves the source before the second, which has to see that it is not at
+  // its own start.
+  {
+    SubregionStream one(source, 100, 50);
+    BufferedInputStream oneBuffered(one, 16);
+    SubregionStream two(source, 5000, 50);
+    BufferedInputStream twoBuffered(two, 16);
+    char a[4] = {}, b[4] = {};
+    check(oneBuffered.read(a, 4) == 4 && twoBuffered.read(b, 4) == 4 && std::memcmp(a, big.data() + 100, 4) == 0 &&
+              std::memcmp(b, big.data() + 5000, 4) == 0,
+          "...and two over one source each read their own bytes");
+  }
 
   // A second reader of the same bytes, which outlives the first.
   {
@@ -1238,6 +1283,8 @@ public:
     listener_.close();
   }
   int port() const { return port_; }
+  /** Lets /events send the next one. */
+  void eventRead() { ++eventsRead_; }
   std::string base() const { return "http://127.0.0.1:" + std::to_string(port_); }
   std::string lastTarget() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1338,6 +1385,16 @@ private:
         if (s.write("0123456789", 10) != 10) break;
         if (!linger(s, 100)) break;
       }
+    } else if (target == "/events") {
+      const std::string top = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 24\r\n"
+                              "Connection: close\r\n\r\n";
+      s.write(top.data(), (int) top.size());
+      for (int i = 0; i < 3; ++i) {
+        for (int waited = 0; eventsRead_.load() < i && waited < 500; ++waited)
+          if (!linger(s, 20)) return;
+        const std::string event = "event " + std::to_string(i) + "\n";
+        s.write(event.data(), (int) event.size());
+      }
     } else if (target == "/cut-short") {
       // Its type said: macOS holds back the head of a response without one
       // until it has seen more of the body than comes here, and then there is
@@ -1366,6 +1423,7 @@ private:
   std::vector<std::thread> workers_;
   std::mutex mutex_;
   std::atomic<bool> stop_{false};
+  std::atomic<int> eventsRead_{0};
   int port_ = 0;
   std::string lastTarget_;
 };
@@ -1507,6 +1565,15 @@ void testHttp(const std::string& dir) {
             "Basic " + netdetail::base64("user:pa ss"),
         "credentials in the URL become a Basic Authorization header");
   {
+    // RFC 7617: the name, a colon, the password, and the colon whether there
+    // is a password or not. An escaped one belongs to the name.
+    const std::string at = "@127.0.0.1:" + std::to_string(server.port()) + "/auth";
+    check(fetch(URL("http://TOKEN" + at), Options()) == "Basic VE9LRU46" &&
+              fetch(URL("http://TOKEN:" + at), Options()) == "Basic VE9LRU46" &&
+              fetch(URL("http://a%3Ab" + at), Options()) == "Basic YTpiOg==",
+          "...and a token alone, in place of the name, has its colon");
+  }
+  {
     // An absolute Location on the same server resolves without the URL's
     // credentials, and a host in capitals was taken for another one: the
     // second request went out without them and got a 401.
@@ -1518,6 +1585,22 @@ void testHttp(const std::string& dir) {
           "...as an Authorization header does when only the host's letter case differs");
     check(fetch(URL("http://user:pass@127.0.0.1:" + port + "/localhost-auth"), Options()).empty(),
           "...and another host is not told them");
+  }
+  {
+    // Each is sent when the one before has been read. Windows filled the
+    // caller's whole buffer first: a streamed reply came all at once at its
+    // end, and a slow download timed out with its bytes still coming.
+    WebInputStream s(URL(base + "/events"));
+    std::vector<std::string> reads;
+    char buf[4096];
+    if (s.connect())
+      while (!s.isExhausted() && reads.size() < 10) {
+        const int n = s.read(buf, (int) sizeof(buf));
+        if (n > 0) reads.emplace_back(buf, (size_t) n);
+        server.eventRead();
+      }
+    check(!s.isError() && reads.size() == 3 && reads[0] == "event 0\n" && reads[2] == "event 2\n",
+          "read() hands over what has arrived, without waiting to fill the buffer");
   }
   {
     // A connection lost part way through the body. Windows reported it as
@@ -1755,6 +1838,22 @@ void testHttp(const std::string& dir) {
   server.stop();
 }
 
+#if defined(SONORE_TEST_CURL)
+/** A server that closes on an upload. An older libcurl's OpenSSL writes to it
+ *  with nothing to hold back SIGPIPE, in the transfer and once more as the
+ *  connection is closed, and the signal ends the process: the host's. */
+void testBrokenPipe() {
+  section("a connection the server closed, under a libcurl that raises SIGPIPE");
+  ChildProcess p;
+  p.start({g_self, "--child", "broken-pipe"}, 0);
+  const bool finished = p.waitForProcessToFinish(10000);
+  char line[120];
+  std::snprintf(line, sizeof(line), "the request fails, and the process and its signals are as before (exit code %d)",
+                finished ? (int) p.getExitCode() : -1);
+  check(finished && p.getExitCode() == 0, line);
+}
+#endif
+
 void testRealHttps() {
   section("one real HTTPS request (network-dependent)");
   WebInputStream s(URL("https://example.com/"), URL::InputStreamOptions().withConnectionTimeoutMs(8000));
@@ -1770,8 +1869,6 @@ void testRealHttps() {
 // ═══════════════════════════════════════════════════════════════════════════
 // Processes
 // ═══════════════════════════════════════════════════════════════════════════
-
-std::string g_self;
 
 void testProcesses() {
   section("ChildProcess, InterProcessLock, DynamicLibrary, DeletedAtShutdown");
@@ -3027,6 +3124,9 @@ int main(int argc, char** argv) {
   if (network) testMulticastDelivery();
   testHttpPipe();
   testHttp(dir);
+#if defined(SONORE_TEST_CURL)
+  testBrokenPipe();
+#endif
   testRealHttps();
   testProcesses();
   testPipes();

@@ -111,6 +111,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -2896,6 +2897,7 @@ struct WinHttpApi {
                               uintptr_t) = nullptr;
   int(__stdcall* receiveResponse)(HInternet, void*) = nullptr;
   int(__stdcall* queryHeaders)(HInternet, unsigned long, const wchar_t*, void*, unsigned long*, unsigned long*) = nullptr;
+  int(__stdcall* queryDataAvailable)(HInternet, unsigned long*) = nullptr;
   int(__stdcall* readData)(HInternet, void*, unsigned long, unsigned long*) = nullptr;
   int(__stdcall* closeHandle)(HInternet) = nullptr;
 };
@@ -2914,10 +2916,11 @@ inline const WinHttpApi& winhttp() {
     resolveProc(m, "WinHttpSendRequest", a.sendRequest);
     resolveProc(m, "WinHttpReceiveResponse", a.receiveResponse);
     resolveProc(m, "WinHttpQueryHeaders", a.queryHeaders);
+    resolveProc(m, "WinHttpQueryDataAvailable", a.queryDataAvailable);
     resolveProc(m, "WinHttpReadData", a.readData);
     resolveProc(m, "WinHttpCloseHandle", a.closeHandle);
     a.ok = a.open && a.connect && a.openRequest && a.setTimeouts && a.setOption && a.addRequestHeaders &&
-           a.sendRequest && a.receiveResponse && a.queryHeaders && a.readData && a.closeHandle;
+           a.sendRequest && a.receiveResponse && a.queryHeaders && a.queryDataAvailable && a.readData && a.closeHandle;
     return a;
   }();
   return api;
@@ -2983,8 +2986,16 @@ public:
       cancelledError(error);
       return -1;
     }
-    unsigned long got = 0;
-    if (!winhttp().readData(request, dest, (unsigned long) maxBytes, &got)) {
+    // What is there, and no more: a synchronous WinHttpReadData waits until
+    // the whole buffer is full, so a streamed response came all at once at
+    // its end, and the timeout was on filling the buffer, not on a silence.
+    unsigned long ready = 0, got = 0;
+    if (!winhttp().queryDataAvailable(request, &ready)) {
+      fail(error);
+      return -1;
+    }
+    if (ready == 0) return 0; // the end
+    if (!winhttp().readData(request, dest, (std::min)(ready, (unsigned long) maxBytes), &got)) {
       fail(error);
       return -1;
     }
@@ -3391,7 +3402,7 @@ public:
     cancel();
     if (worker_.joinable()) worker_.join();
     const CurlApi& api = curl();
-    if (easy_) api.easyCleanup(easy_);
+    if (easy_) api.easyCleanup(easy_); // the worker's to do, if there was one
     if (headerList_) api.slistFreeAll(headerList_);
   }
 
@@ -3453,6 +3464,14 @@ public:
     headerList_ = api.slistAppend(headerList_, "Expect:");
     api.easySetopt(easy_, kCurlOptHttpHeader, headerList_);
     worker_ = std::thread([this] {
+      // NOSIGNAL has libcurl leave signals to the program, and older ones have
+      // OpenSSL write to the socket without MSG_NOSIGNAL: a server that closed
+      // early raised SIGPIPE, which ends the host. Held back on this thread
+      // alone, where a pending one goes when the thread does.
+      sigset_t pipeSignal;
+      sigemptyset(&pipeSignal);
+      sigaddset(&pipeSignal, SIGPIPE);
+      pthread_sigmask(SIG_BLOCK, &pipeSignal, nullptr);
       const int result = curl().easyPerform(easy_);
       std::string text;
       if (result == kCurleAbortedByCallback) text = "cancelled";
@@ -3461,6 +3480,9 @@ public:
       // A response with no body (a 204, a HEAD) has its head here at the end.
       if (result == kCurleOk) completeHead();
       pipe_.finish(result == kCurleOk, text);
+      // Here and not in the destructor: closing a TLS connection writes too.
+      curl().easyCleanup(easy_);
+      easy_ = nullptr;
     });
     return pipe_.waitForHead(head, error);
   }
@@ -3722,9 +3744,14 @@ private:
       // Credentials in the URL become a Basic header, and leave the URL: no
       // backend is handed a password to log.
       if (current.hasAuthority() && !current.getUserInfo().empty() &&
-          netdetail::findHeader(request.headers, "Authorization").empty())
-        request.headers.emplace_back("Authorization",
-                                     "Basic " + netdetail::base64(URL::removeEscapeChars(current.getUserInfo())));
+          netdetail::findHeader(request.headers, "Authorization").empty()) {
+        // The colon is there without a password too (RFC 7617, section 2): a
+        // token on its own was sent as something no server accepts. An
+        // escaped one is part of the name.
+        std::string credentials = URL::removeEscapeChars(current.getUserInfo());
+        if (current.getUserInfo().find(':') == std::string::npos) credentials += ':';
+        request.headers.emplace_back("Authorization", "Basic " + netdetail::base64(credentials));
+      }
       URL bare = current;
       bare.hasUserInfo_ = false;
       bare.userInfo_.clear();

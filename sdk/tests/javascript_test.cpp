@@ -171,6 +171,14 @@ static const Case kLanguage[] = {
     {R"~(Math.max(...[1, 5, 3], 2))~", R"~(5)~"},
     {R"~([..."ab", ...[1, [2]]])~", R"~(["a","b",1,[2]])~"},
     {R"~(function cnt() { return arguments.length; } cnt(1, 2, 3))~", R"~(3)~"},
+    // `arguments` in a default value, which is worked out before the body runs;
+    // a parameter of that name is the parameter.
+    {R"~(function len(n = arguments.length) { return n; } function first(a, b = arguments[0]) { return [b, arguments.length]; } [len(), len(undefined, 2), first(3)])~",
+     R"~([0,2,[3,1]])~"},
+    {R"~(function viaArrow(a, b = () => arguments[0]) { return b(); } var om = {m(a, b = arguments.length) { return b; }}; [viaArrow(1), om.m(5)])~",
+     R"~([1,1])~"},
+    {R"~(function own(a, arguments) { return arguments; } function rest(a, ...arguments) { return arguments; } function dflt(arguments = 7) { return arguments; } function v(a = arguments.length) { var arguments; return [a, arguments.length]; } [own(1, 2), rest(1, 2, 3), dflt(), v()])~",
+     R"~([2,[2,3],7,[0,0]])~"},
     {R"~(var obj = {v: 4, get() { return this.v; }}; [obj.get(), obj.get.call({v: 9})])~", R"~([4,9])~"},
     {R"~(function sum3(a, b, c) { return a + b + c; } [sum3.apply(null, [1, 2, 3]), sum3.bind(null, 10)(1, 2)])~", R"~([6,13])~"},
     {R"~(var named = function () {}; var arrow = () => 1; [named.name, arrow.name, (function (a, b) {}).length])~",
@@ -238,6 +246,13 @@ x')~"},
 q"\ABC')~"},
     {R"~(String.fromCharCode(72, 105) + "." + ["\u00e9\u00df".toUpperCase(), "\u03a9\u0416".toLowerCase()])~",
      R"~('Hi.ÉSS,ωж')~"},
+    // Every letter of modern Greek, Cyrillic and Romanian, and the sigma that ends a word.
+    {R"~(["\u03cd \u03cc \u03ac \u03ad \u03ae \u03af \u03ce \u03ca \u03cb \u0491 \u0219 \u021b".toUpperCase(), "\u038e \u038c \u0386 \u0388 \u0389 \u038a \u038f \u03aa \u03ab \u0490 \u0218 \u021a".toLowerCase()])~",
+     R"~(["Ύ Ό Ά Έ Ή Ί Ώ Ϊ Ϋ Ґ Ș Ț","ύ ό ά έ ή ί ώ ϊ ϋ ґ ș ț"])~"},
+    {R"~(var ch = 0, from = [0x218, 0x386, 0x3b1, 0x400], to = [0x21b, 0x3af, 0x3ce, 0x52f]; for (var u = 0; u < 4; u++) for (var c = from[u]; c <= to[u]; c++) ch = (ch * 31 + String.fromCharCode(c).toUpperCase().charCodeAt(0) * 7 + String.fromCharCode(c).toLowerCase().charCodeAt(0)) % 1000003; ch)~",
+     R"~(508452)~"},
+    {R"~(["\u0390\u03b0".toUpperCase().length, "\u039f\u0394\u039f\u03a3 \u03a3\u0391\u03a3. \u03a3, \u0391\u03a3'\u0391 a\u03a3".toLowerCase()])~",
+     R"~([6,"οδος σας. σ, ασ'α aς"])~"},
     {R"~(["b", "a", "C", "\u00e9", "B"].sort())~", R"~(["B","C","a","b","é"])~"},
     // Arrays.
     {R"~(var ar = [1, 2]; ar.push(3, 4); var popped = ar.pop(); [ar, popped, ar.length])~", R"~([[1,2,3],4,3])~"},
