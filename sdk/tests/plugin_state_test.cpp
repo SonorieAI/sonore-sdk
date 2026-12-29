@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -875,6 +876,267 @@ static void testMeters() {
     std::snprintf(line, sizeof(line), "undoing the drag goes back to the session that arrived (%g dB), not the one before",
                   (double) back);
     check(std::fabs(back + 10.0f) < 1e-4f && !tree.canUndo(), line);
+  }
+}
+
+// ── Listeners that write, and a state that is loaded ─────────────────────────
+
+/** Three linked parameters: a mode that starts at -6 dB, and a macro the gain
+ *  follows. The gain before the mode in the layout, or after it. */
+struct LinkedRig : AudioProcessorValueTreeState::Listener {
+  using State = AudioProcessorValueTreeState;
+  static State::ParameterLayout layout(bool gainFirst) {
+    State::ParameterLayout l;
+    if (gainFirst) l.add(std::make_unique<AudioParameterFloat>("gain", "Gain", -60.0f, 12.0f, 0.0f));
+    l.add(std::make_unique<AudioParameterChoice>("mode", "Mode", std::vector<std::string>{"A", "B", "C"}, 0));
+    if (!gainFirst) l.add(std::make_unique<AudioParameterFloat>("gain", "Gain", -60.0f, 12.0f, 0.0f));
+    l.add(std::make_unique<AudioParameterFloat>("macro", "Macro", 0.0f, 1.0f, 0.0f));
+    return l;
+  }
+  explicit LinkedRig(bool gainFirst) : state(&history, "S", layout(gainFirst)) {
+    gain = state.indexOf("gain");
+    mode = state.indexOf("mode");
+    macro = state.indexOf("macro");
+    for (const char* id : {"gain", "mode", "macro"}) state.addParameterListener(id, this);
+    link.getParameter = [this](int i) { return host[i]; };
+    link.setParameter = [this](int i, float v) { host[i] = v; };
+    link.saveState = [this](std::vector<uint8_t>& out) {
+      out.assign((const uint8_t*) host, (const uint8_t*) host + sizeof(host));
+      return true;
+    };
+    // As a wrapper restores one: the parameters, and the DSP is not asked.
+    link.loadState = [this](const std::vector<uint8_t>& bytes, std::string*) {
+      std::memcpy(host, bytes.data(), sizeof(host));
+      return true;
+    };
+  }
+  void parameterChanged(const std::string& id, float v) override {
+    told.push_back({id, v});
+    if (id == "mode") state.setParameterValue(gain, -6.0f);
+    if (id == "macro") state.setParameterValue(gain, v * 12.0f);
+    if (then) then(id);
+  }
+  float at(int i) const { return state.parameterAt(i)->rawValue().load(); }
+  /** What a session or a preset holds. */
+  std::vector<uint8_t> saved(float gainDb, float modeAt) const {
+    float v[3] = {};
+    v[gain] = gainDb;
+    v[mode] = modeAt;
+    return std::vector<uint8_t>((const uint8_t*) v, (const uint8_t*) v + sizeof(v));
+  }
+  bool holds(float gainDb, float modeAt) const {
+    return at(gain) == gainDb && host[gain] == gainDb && at(mode) == modeAt && host[mode] == modeAt;
+  }
+
+  UndoHistory history;
+  State state;
+  State::HostLink link;
+  float host[3] = {};
+  int gain = 0, mode = 0, macro = 0;
+  std::vector<std::pair<std::string, float>> told;
+  std::function<void(const std::string&)> then;
+};
+
+static void testLoadedStateWins() {
+  std::printf("\n-- a loaded state, and listeners that write --\n");
+  using Told = std::vector<std::pair<std::string, float>>;
+  for (const bool gainFirst : {true, false}) {
+    char line[200];
+    const auto say = [&line, gainFirst](const char* what) {
+      std::snprintf(line, sizeof(line), "%s (the gain %s the mode)", what, gainFirst ? "before" : "after");
+      return line;
+    };
+    const Told both = gainFirst ? Told{{"gain", -20.0f}, {"mode", 2.0f}} : Told{{"mode", 2.0f}, {"gain", -20.0f}};
+    StateBag session;
+    session.setDouble("param.gain", -20.0);
+    session.setDouble("param.mode", 2.0);
+    {
+      LinkedRig r(gainFirst);
+      r.state.connectToHost(r.link);
+      r.state.syncFromHost();
+      r.link.loadState(r.saved(-20.0f, 2.0f), nullptr); // the wrapper first, then the DSP's loadState
+      r.state.replaceState(session);
+      const bool whole = r.holds(-20.0f, 2.0f) && r.told == both;
+      r.state.syncFromHost();
+      r.state.syncFromHost();
+      check(whole && r.holds(-20.0f, 2.0f) && r.told == both,
+            say("replaceState: the saved gain, not the mode's reset, here and at the host, each told once"));
+      r.host[r.mode] = 1.0f;
+      r.state.syncFromHost();
+      check(r.holds(-6.0f, 1.0f), "and once it is in, a mode the host automates resets the gain again");
+    }
+    {
+      LinkedRig r(gainFirst); // no editor open
+      r.state.replaceState(session);
+      check(r.at(r.gain) == -20.0f && r.at(r.mode) == 2.0f && r.told == both, say("the same with nothing connected"));
+    }
+    {
+      LinkedRig r(gainFirst);
+      r.state.connectToHost(r.link);
+      r.state.syncFromHost();
+      r.link.loadState(r.saved(-20.0f, 2.0f), nullptr);
+      r.state.syncFromHost();
+      check(r.holds(-20.0f, 2.0f) && r.told == both && r.history.size() == 0, say("a session heard of on the tick"));
+    }
+    {
+      LinkedRig r(gainFirst);
+      r.state.connectToHost(r.link);
+      r.state.syncFromHost();
+      r.link.loadState(r.saved(-20.0f, 2.0f), nullptr);
+      r.state.updateFromHost(r.host, 3);
+      r.state.dispatchPendingChanges();
+      check(r.holds(-20.0f, 2.0f) && r.told == both, say("and by way of the audio thread"));
+    }
+    for (const float level : {-20.0f, 0.0f}) { // 0: where the gain already is
+      LinkedRig r(gainFirst);
+      r.link.loadState(r.saved(level, 2.0f), nullptr);
+      r.state.updateFromHost(r.host, 3);
+      r.state.connectToHost(r.link);
+      r.state.syncFromHost();
+      check(r.holds(level, 2.0f), say(level != 0.0f ? "an editor opened after the session does not change the sound"
+                                                   : "nor when the saved gain is the default"));
+    }
+    for (const float level : {-20.0f, 0.0f}) {
+      LinkedRig r(gainFirst);
+      r.state.connectToHost(r.link);
+      r.state.syncFromHost();
+      const bool done = r.state.editWholeState(
+          "Preset", [&](std::string* why) { return r.link.loadState(r.saved(level, 2.0f), why); });
+      check(done && r.holds(level, 2.0f) && r.history.size() == 1 && r.state.undo() && r.holds(0.0f, 0.0f) &&
+                r.state.redo() && r.holds(level, 2.0f),
+            say(level != 0.0f ? "a preset keeps its own gain, undone and redone too" : "and one whose gain is the present one"));
+    }
+  }
+
+  // A listener that loads another state, or asks for an undo, from its call.
+  {
+    LinkedRig r(false);
+    StateBag first, second;
+    first.setDouble("param.mode", 2.0);
+    first.setDouble("param.gain", -20.0);
+    first.setString("sample", "first");
+    second.setDouble("param.mode", 1.0);
+    second.setDouble("param.gain", -30.0);
+    second.setDouble("param.macro", 0.5);
+    second.setString("sample", "second");
+    r.state.setParameterValue(r.gain, -1.0f);
+    r.told.clear();
+    bool refused = false, loaded = false;
+    r.then = [&](const std::string&) {
+      if (loaded) return;
+      loaded = true;
+      refused = !r.state.undo();
+      r.state.replaceState(second);
+    };
+    r.state.replaceState(first);
+    check(refused && r.at(r.mode) == 1.0f && r.at(r.gain) == -30.0f && r.at(r.macro) == 0.5f &&
+              r.state.state.getString("sample") == "second" && !r.state.canUndo(),
+          "a state loaded by a listener told of another is whole, and no undo runs in between");
+    check(r.told == Told{{"mode", 2.0f}, {"mode", 1.0f}, {"gain", -30.0f}, {"macro", 0.5f}},
+          "and nobody is told afterwards of what it replaced");
+  }
+
+  // Four in a ring, each written to by the one before.
+  {
+    using State = AudioProcessorValueTreeState;
+    State::ParameterLayout l;
+    for (const char* id : {"a", "b", "c", "d"}) l.add(std::make_unique<AudioParameterFloat>(id, id, 0.0f, 100.0f, 0.0f));
+    State ring(nullptr, "R", std::move(l));
+    struct Next : State::Listener {
+      State* s = nullptr;
+      void parameterChanged(const std::string& id, float v) override {
+        const int i = s->indexOf(id);
+        s->setParameterValue((i + 1) % 4, i == 3 ? v : v + 1.0f);
+      }
+    } next;
+    next.s = &ring;
+    for (const char* id : {"a", "b", "c", "d"}) ring.addParameterListener(id, &next);
+    float host[4] = {};
+    State::HostLink link;
+    link.getParameter = [&](int i) { return host[i]; };
+    link.setParameter = [&](int i, float v) { host[i] = v; };
+    const auto are = [&](float a, float b, float c, float d) {
+      const float want[4] = {a, b, c, d};
+      bool ok = true;
+      for (int i = 0; i < 4; ++i) ok = ok && ring.parameterAt(i)->rawValue().load() == want[i] && host[i] == want[i];
+      return ok;
+    };
+    ring.connectToHost(link);
+    ring.syncFromHost();
+    const float saved[4] = {40.0f, 7.0f, 60.0f, 3.0f};
+    std::memcpy(host, saved, sizeof(host));
+    ring.syncFromHost();
+    const bool loaded = are(40.0f, 7.0f, 60.0f, 3.0f);
+    host[1] = 20.0f; // automation of one: the others follow it, and it stays where the host has it
+    ring.syncFromHost();
+    check(loaded && are(22.0f, 20.0f, 21.0f, 22.0f), "parameters linked in a ring come back as saved, and follow the one automated");
+  }
+
+  // Automation of a linked parameter is not the user's edit.
+  {
+    LinkedRig r(false);
+    r.state.connectToHost(r.link);
+    r.state.syncFromHost();
+    r.state.setParameterValue(r.mode, 2.0f);
+    r.state.setParameterValue(r.mode, 1.0f);
+    r.state.undo();
+    r.host[r.macro] = 0.01f;
+    r.state.syncFromHost();
+    const bool redoKept = r.state.canRedo();
+    for (int t = 2; t <= 100; ++t) {
+      r.host[r.macro] = (float) t / 100.0f;
+      if (t % 2) r.state.updateFromHost(r.host, 3);
+      if (t % 2) r.state.dispatchPendingChanges();
+      else r.state.syncFromHost();
+    }
+    check(redoKept && r.history.size() == 2 && r.state.canRedo() && r.history.undoLabel() == "Mode" &&
+              r.at(r.gain) == 12.0f && r.host[r.gain] == 12.0f,
+          "100 ticks of automation move the linked gain and leave undo and redo as they were");
+    check(r.state.undo() && r.at(r.mode) == 0.0f, "and undo takes back the user's edit");
+    r.state.beginGesture(r.mode);
+    r.host[r.macro] = 0.5f;
+    r.state.syncFromHost();
+    r.state.endGesture(r.mode);
+    check(r.at(r.gain) == 6.0f && !r.state.canUndo(), "nor is it a step for being heard while a control is held");
+  }
+
+  // The same listener by way of the controls: what it sets is refused, and a
+  // control left where it was put showed a value nobody hears.
+  {
+    using State = AudioProcessorValueTreeState;
+    State::ParameterLayout l;
+    l.add(std::make_unique<AudioParameterChoice>("mode", "Mode", std::vector<std::string>{"A", "B", "C"}, 0));
+    l.add(std::make_unique<AudioParameterFloat>("gain", "Gain", -60.0f, 12.0f, 0.0f));
+    l.add(std::make_unique<AudioParameterBool>("mute", "Mute", false));
+    l.add(std::make_unique<AudioParameterChoice>("shape", "Shape", std::vector<std::string>{"X", "Y", "Z"}, 0));
+    State s(nullptr, "S", std::move(l));
+    gfx::Slider slider;
+    gfx::Button button;
+    gfx::ComboBox combo;
+    State::SliderAttachment sa(s, "gain", slider);
+    State::ButtonAttachment ba(s, "mute", button);
+    State::ComboBoxAttachment ca(s, "shape", combo);
+    struct Sets : State::Listener {
+      std::function<void()> set;
+      void parameterChanged(const std::string&, float) override { set(); }
+    } sets;
+    sets.set = [&] {
+      slider.setValue(0.25f);
+      button.setToggled(true);
+      combo.setSelectedIndex(2);
+    };
+    s.addParameterListener("mode", &sets);
+    StateBag session;
+    session.setDouble("param.mode", 2.0);
+    s.replaceState(session);
+    check(s.parameterAt(2)->rawValue().load() == 0.0f && s.parameterAt(3)->rawValue().load() == 0.0f &&
+              approx(slider.value(), s.parameterAt(1)->getDefaultValue(), 1e-5) && !button.isToggled() &&
+              button.label() == "Off" && combo.selectedIndex() == 0,
+          "a slider, a button and a list a listener sets meanwhile go back to what was loaded");
+    s.setParameterValue(0, 1.0f);
+    check(s.parameterAt(2)->rawValue().load() == 1.0f && s.parameterAt(3)->rawValue().load() == 2.0f &&
+              button.isToggled() && combo.selectedIndex() == 2,
+          "and set their parameters when the user changes the mode");
   }
 }
 
@@ -2279,6 +2541,7 @@ int main(int argc, char** argv) {
   testValueTreeState();
   testStateBagLarge();
   testMeters();
+  testLoadedStateWins();
   testHostsControls();
   testPanelSwappedByItsControl();
   testControlGivenAnother();

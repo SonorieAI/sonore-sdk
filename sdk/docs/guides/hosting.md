@@ -174,7 +174,8 @@ sidechain that is not fed for a block hears silence.
   settings and connections, when it is saved again;
 - `automate()` moves a parameter on a given sample of the next block, later by as much as
   the audio reaching that plugin is. Ask for room with `setAutomationRoom()` before
-  `prepare()`:
+  `prepare()`, as many moves as you send one plugin before a block. Blocks may be
+  shorter than the prepared size, down to 16 samples:
 
   ```cpp
   graph.setAutomationRoom(256);
