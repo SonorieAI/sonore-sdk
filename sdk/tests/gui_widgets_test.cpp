@@ -3093,6 +3093,21 @@ void testTextFields() {
           "a click past the end of a text that ends in a space goes after it");
     check(typedAfterClick("hello \nbye", 0) == "hello world\nbye" && typedAfterClick("hello \n", 0) == "hello world\n",
           "and past a line with another after it, before the break");
+
+    // A space after a Hebrew word: the line goes on at its left end, where the
+    // caret is and stays. After a Latin one it goes to the right.
+    const auto caretAfter = [&](const std::string& text) {
+      notes.setText("");
+      for (size_t i = 0; i < text.size();) type(router, (char32_t) Font::nextCodepoint(text, i));
+      Rect box;
+      notes.caretBounds(&box);
+      return box.x;
+    };
+    const std::string shalom = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+    const float left = caretAfter(shalom);
+    check(caretAfter(shalom + " ") == left && caretAfter(shalom + "  ") == left &&
+              caretAfter(shalom + " abc ") == left && caretAfter("abc ") > caretAfter("abc"),
+          "a space typed after a Hebrew word leaves the caret at the line's end, on the left");
   }
 
   std::printf("TextArea: selecting by words and paragraphs\n");

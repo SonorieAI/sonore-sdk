@@ -35,10 +35,11 @@
 //    do instead.
 #pragma once
 
-#include <cstdlib>
 #include <functional>
 #include <string>
 #include <utility>
+
+#include "path_io.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -66,8 +67,8 @@ namespace detail {
 
 /** Set (to anything but "0") by tests: open() does everything but launch. */
 inline bool bluetoothMidiLaunchDisabled() {
-  const char* value = std::getenv("SONORE_BLUETOOTH_MIDI_NO_LAUNCH");
-  return value && *value && !(value[0] == '0' && value[1] == 0);
+  const std::string value = pathio::environment("SONORE_BLUETOOTH_MIDI_NO_LAUNCH");
+  return !value.empty() && value != "0";
 }
 
 /** Why there is no dialogue on Linux, and what a user does instead. A

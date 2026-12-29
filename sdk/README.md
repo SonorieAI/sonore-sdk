@@ -459,7 +459,9 @@ A plugin without a face of its own gets the **native editor**: controls for
 its parameter table, drawn by the SDK in its own window (about two megabytes,
 no browser process, on every machine). On Linux it needs the X11 development
 headers at build time (`libx11-dev` or your distribution's equivalent); a
-build without them quietly uses the webview instead.
+build without them quietly uses the webview instead. A source file that
+includes `Xlib.h` or `GL/glx.h` itself includes the SDK's headers first
+([why](docs/guides/native-editor.md)).
 
 Its text is set in the desktop's own interface face (Segoe UI, SF, DejaVu
 Sans), kerned from the font's GPOS table or its older kern table. A character

@@ -701,6 +701,57 @@ void testEditorKeys() {
   press(ed, KeyPress::Backspace);
   check(overMark && doc.getLine(1) == "x", "Right steps over a combining mark; Backspace takes the letter with it");
 
+  // Emoji: a rocket, a tick, a melting face, and a heart that is one only for
+  // the selector after it. An arrow and a digit with a selector take one.
+  const auto columns = [&](const char* text) {
+    ed.loadContent(text);
+    return ed.indexToColumn(0, doc.getLineLength(0));
+  };
+  check(columns("\xF0\x9F\x9A\x80") == 2 && columns("\xE2\x9C\x85") == 2 && columns("\xF0\x9F\xAB\xA0") == 2 &&
+            columns("\xE2\x9D\xA4\xEF\xB8\x8F") == 2 && columns("\xE2\x9D\xA4") == 1 &&
+            columns("\xE2\x86\x92") == 1 && columns("1\xEF\xB8\x8F") == 1,
+        "an emoji takes two columns, whichever block it is in");
+
+  // Words, with characters that belong to the one before them: the heart's
+  // selector, an acute on '!' and on a space.
+  const auto stops = [&](const char* text, bool forwards) {
+    ed.loadContent(text);
+    std::vector<int> at;
+    CodeDocument::Position p(doc, 0, forwards ? 0 : doc.getLineLength(0));
+    for (int k = 0; k < 20; ++k) {
+      const CodeDocument::Position next = forwards ? doc.findWordBreakAfter(p) : doc.findWordBreakBefore(p);
+      if (next == p) break;
+      p = next;
+      at.push_back(p.getIndexInLine());
+    }
+    return at;
+  };
+  using Stops = std::vector<int>;
+  const char* const love = "love \xE2\x9D\xA4\xEF\xB8\x8F you";
+  check(stops(love, false) == Stops({8, 5, 0}) && stops(love, true) == Stops({5, 8, 11}) &&
+            stops("!\xCC\x81 a", false) == Stops({3, 0}) && stops("!\xCC\x81 a", true) == Stops({3, 4}) &&
+            stops("a \xCC\x81 b", false) == Stops({4, 0}) && stops("a \xCC\x81 b", true) == Stops({4, 5}),
+        "a word move never lands between a character and what belongs to it");
+  ed.loadContent("x \xE2\x9D\xA4\xEF\xB8\x8F");
+  press(ed, KeyPress::End);
+  press(ed, KeyPress::Backspace, false, true);
+  const bool heartGone = doc.getLine(0) == "x ";
+  CodeDocument::Position from, to;
+  const auto token = [&](const char* text, int index) {
+    ed.loadContent(text);
+    doc.findTokenContaining(CodeDocument::Position(doc, 0, index), from, to);
+    return std::make_pair(from.getIndexInLine(), to.getIndexInLine());
+  };
+  const char* const between = "ab\xE2\x9D\xA4\xEF\xB8\x8F" "cd";
+  check(heartGone && token("x \xE2\x9D\xA4\xEF\xB8\x8F", 4) == std::make_pair(2, 4) &&
+            token(between, 2) == std::make_pair(0, 2) && token(between, 3) == std::make_pair(2, 4) &&
+            token(between, 4) == std::make_pair(4, 6),
+        "Ctrl+Backspace takes the whole of a heart, and a double click selects it");
+  ed.loadContent("  \xCC\x81x");
+  press(ed, KeyPress::End);
+  press(ed, KeyPress::Home);
+  check(at(ed, 0, 1), "nor does Home");
+
   // Typing, a run of it one undo step.
   ed.loadContent("");
   type(ed, "hello world");
@@ -1025,6 +1076,44 @@ void testRendering() {
   ed.paintTree(g);
   const PremulColour sel = bitmap.pixelAt((int) (x0 + cw * 5.5f), (int) (lh * 1.1f));
   check(sel.b > sel.r + 10, "the selection is drawn in the highlight colour");
+
+  // The last character of a line is drawn in the cell the caret and a click
+  // have it in, whatever comes before it: what changes in the picture when it
+  // goes is it.
+  CodeDocument text;
+  CodeEditorComponent one(text, nullptr);
+  one.setFontSize(28.0f);
+  one.setLineNumbersShown(false);
+  one.setBounds({0.0f, 0.0f, 640.0f, 80.0f});
+  const auto drawnInItsCell = [&](const std::string& before) {
+    one.loadContent(before + "|");
+    const Rect cellOf = one.getCharacterBounds(CodeDocument::Position(text, 0, text.getLineLength(0) - 1));
+    Bitmap with(640, 80), without(640, 80);
+    {
+      Graphics to(with);
+      one.paint(to);
+    }
+    one.loadContent(before);
+    {
+      Graphics to(without);
+      one.paint(to);
+    }
+    int lo = 640, hi = -1;
+    for (int y = 0; y < (int) one.getLineHeight(); ++y)
+      for (int x = 0; x < 640; ++x) {
+        const PremulColour p = with.pixelAt(x, y), q = without.pixelAt(x, y);
+        if (p.r != q.r || p.g != q.g || p.b != q.b) lo = (std::min)(lo, x), hi = (std::max)(hi, x);
+      }
+    return hi >= lo && (float) lo >= cellOf.x - 0.5f && (float) hi <= cellOf.right() + 0.5f;
+  };
+  check(drawnInItsCell("abc") && drawnInItsCell("\tab ") && drawnInItsCell("caf\xC3\xA9 = 1"),
+        "a line is drawn on its grid");
+  check(drawnInItsCell("cafe\xCC\x81 = 1") && drawnInItsCell("re\xCC\x81sume\xCC\x81"), "after accents of their own");
+  check(drawnInItsCell("a \xCC\x81" "b") && drawnInItsCell("\t\xCC\x81" "b"), "after one on a space or a tab");
+  check(drawnInItsCell("a\xE2\x80\x8D\tb"), "after a tab with a joiner before it");
+  check(drawnInItsCell("1\xEF\xB8\x8F\xE2\x83\xA3 x") && drawnInItsCell("\xE2\x9D\xA4\xEF\xB8\x8F x") &&
+            drawnInItsCell("\xF0\x9F\x9A\x80 x"),
+        "and after a keycap, a heart and a rocket");
 }
 
 void testLargeDocument() {

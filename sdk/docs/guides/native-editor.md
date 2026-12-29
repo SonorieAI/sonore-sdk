@@ -20,6 +20,14 @@ On Linux the native editor needs the X11 development headers at build time
 (`libx11-dev` or your distribution's equivalent); a build without them uses
 the webview instead.
 
+A source file that includes X11's headers itself, or one that brings them in
+such as `GL/glx.h`, includes the SDK's first: `Xlib.h` defines `None`, `Bool`
+and `KeyPress` as macros, the SDK uses them as names, and the errors point into
+`X.h`. `gfx/native_editor.h`, which `formats.h` includes, brings `Xlib.h` in
+itself and undefines those macros, so an X11 header that needs them does not
+compile after it. Code that uses one goes in a source file of its own, without
+`formats.h`; `gfx/plugin_editor.h` first is fine there.
+
 ## One of your own
 
 Declare `createEditor` in `SonoreDsp` and return a

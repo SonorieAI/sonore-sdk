@@ -935,6 +935,69 @@ void testSvgText() {
           "and a size in ems or a lighter weight is the parent's, not of one it overrides");
   }
   {
+    // Letters spaced out are still shaped text: what kerns, joins, ligates,
+    // carries a mark or reads from the right does so with the space added.
+    // Each glyph of this font is one block, and its height says which it is.
+    check(fonts.registerTypeface(loadFace("svgtext/SonoreSpacing.ttf")), "the face for spaced-out text registers");
+    struct Block {
+      float x, height; // hundredths of an em
+      bool operator==(const Block& o) const { return std::fabs(x - o.x) < 0.01f && std::fabs(height - o.height) < 0.01f; }
+    };
+    const auto parse = [&](const std::string& attributes, const std::string& text) {
+      return Drawable::parse("<svg viewBox='0 0 900 100'><text x='0' y='90' font-family='Sonore Spacing' font-size='100' " +
+                                 attributes + ">" + text + "</text></svg>",
+                             fonts);
+    };
+    const auto blocksOf = [](const Path& path) {
+      std::vector<Block> out;
+      std::vector<Contour> contours;
+      path.flatten(Transform(), contours, 0.05f);
+      for (const Contour& c : contours) {
+        float x0 = 1e9f, y0 = 1e9f;
+        for (const Point& p : c.points) x0 = (std::min)(x0, p.x), y0 = (std::min)(y0, p.y);
+        out.push_back({x0, 90.0f - y0});
+      }
+      std::sort(out.begin(), out.end(), [](const Block& a, const Block& b) { return a.x < b.x; });
+      return out;
+    };
+    const auto blocks = [&](const std::string& attributes, const std::string& text) {
+      std::vector<Block> out;
+      const Drawable d = parse(attributes, text);
+      for (int i = 0; i < d.numShapes(); ++i)
+        for (const Block& b : blocksOf(d.shapeAt(i).path)) out.push_back(b);
+      std::sort(out.begin(), out.end(), [](const Block& a, const Block& b) { return a.x < b.x; });
+      return out;
+    };
+    using Blocks = std::vector<Block>;
+    const std::string spaced = "letter-spacing='10'", alef = "\xD7\x90", bet = "\xD7\x91", gimel = "\xD7\x92",
+                      beh = "\xD8\xA8", acute = "\xCC\x81";
+    check(blocks("", "AVA") == Blocks({{10, 70}, {50, 65}, {90, 70}}) &&
+              blocks(spaced, "AVA") == Blocks({{10, 70}, {60, 65}, {110, 70}}),
+          "spaced capitals keep their kerning");
+    check(blocks(spaced, alef + bet + gimel) == Blocks({{10, 35}, {70, 40}, {130, 45}}),
+          "spaced Hebrew reads from the right");
+    const Blocks accented = blocks(spaced, "e" + acute + "V"), plain = blocks("", "e" + acute + "V");
+    check(accented.size() == 3 && plain.size() == 3 && accented[0] == plain[0] && accented[1] == plain[1] &&
+              accented[2] == Block{70, 65},
+          "an accent stays on its letter, and the two are spaced as one");
+    check(blocks("", "e" + acute + "fi").size() == 3 && blocks(spaced, "e" + acute + "fi").size() == 4,
+          "f and i do not ligate with space between them");
+    check(blocks("", beh + beh + beh) == Blocks({{10, 15}, {60, 20}, {110, 25}}) &&
+              blocks(spaced, beh + beh + beh) == blocks("", beh + beh + beh),
+          "Arabic letters stay joined, with no space let in");
+    check(blocks("word-spacing='10'", alef + " " + bet) == Blocks({{10, 40}, {100, 45}}) &&
+              blocks("word-spacing='10'", alef + "\xC2\xA0" + bet) == Blocks({{10, 40}, {100, 45}}),
+          "Hebrew words with more between them stay in order, and a no-break space is widened too");
+    check(blocks(spaced + " text-anchor='end'", "A") == Blocks({{-60, 70}}), "the last letter's space is in the width");
+    const Drawable d = parse(spaced, "AVA");
+    check(d.numTexts() == 1 && d.textAt(0).getText() == "AVA" && blocksOf(d.textAt(0).toPath()) == blocks(spaced, "AVA"),
+          "and it is one text, read back whole and drawn as spaced");
+
+    check(blocks("visibility='hidden'", "A<tspan visibility='visible'>V</tspan>") == Blocks({{70, 65}}) &&
+              blocks("", "A<tspan visibility='hidden'>V</tspan>") == Blocks({{10, 70}}),
+          "a visible tspan in a hidden text is drawn, and a hidden one in a visible text is not");
+  }
+  {
     // DrawableText on its own: in a box, justified, turned with it.
     DrawableText t;
     t.setText("Abc");
