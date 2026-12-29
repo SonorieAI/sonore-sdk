@@ -527,7 +527,10 @@ several adjacent `R"HTML(...)HTML"` strings
 page you want to skip, `EditorKind::Web` for a webview without a page, which
 shows a generated panel), and `editorLimits` sets the size range. The
 standalone application shows a plugin's own native editor (`createEditor`), and
-the webview otherwise, generated panel included.
+the webview otherwise, generated panel included. A native editor, a plugin's own
+too, opens at `SONORE_UI_WIDTH` by `SONORE_UI_HEIGHT` as a page does, 700 by 420
+when they are left out: a `setSize()` in its constructor does not size the
+window ([The native editor](docs/guides/native-editor.md)).
 
 What the page gets:
 
