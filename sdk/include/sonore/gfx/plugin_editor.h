@@ -1043,9 +1043,10 @@ private:
 class AudioProcessorEditor : public Widget {
 public:
   /**
-   * [main-thread] One UI frame (33 ms), before the repaint: follow the host --
-   * automation, a preset it loaded, its undo. `now` is seconds on the window's
-   * clock, the same one the generic editor animates by.
+   * [main-thread] One UI frame (33 ms; on a phone its screen's own, 60 or 120
+   * a second), before the repaint: follow the host -- automation, a preset it
+   * loaded, its undo. `now` is seconds on the window's clock, the same one the
+   * generic editor animates by.
    */
   virtual void editorTick(double now) { (void) now; }
 

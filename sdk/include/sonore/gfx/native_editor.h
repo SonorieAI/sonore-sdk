@@ -30,6 +30,8 @@
 // session genuinely has no Xlib -- and both name themselves differently.
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 
@@ -600,7 +602,7 @@ public:
       // that needed a time -- so when the editor's sections started animating
       // there was no clock to give them, and a second counter would have been
       // a second answer to "what time is it" drifting against the first.
-      const double now = (double) (++tickCount_) * kTickSeconds;
+      const double now = nextFrame();
       // What the plugin does in here, or on a choice from the menu, may destroy
       // all of this: a "Close" in a menu, or a host that hears of the change.
       const std::weak_ptr<char> still = life_;
@@ -882,7 +884,7 @@ public:
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
     if (!isOpen()) return;
     const std::weak_ptr<char> still = life_; // as in open(): it may close, or destroy, all of this
-    if (custom_) custom_->editorTick((double) tickCount_ * kTickSeconds);
+    if (custom_) custom_->editorTick(clock_);
     else editor_->sync();
     if (still.expired()) return;
     window_.renderIfDirty();
@@ -1012,12 +1014,30 @@ public:
 private:
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
   /**
+   * The editor's time, one frame further. A phone's peer calls once for every
+   * frame of its screen, 60 or 120 a second, so there the time that has passed
+   * is measured; counted as 33 ms each, everything moved two to four times as
+   * fast. A pause -- the screen was off -- is not made up for in one frame.
+   */
+  double nextFrame() {
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    const double at = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    clock_ += lastFrame_ > 0.0 ? (std::min)(at - lastFrame_, 0.1) : kTickSeconds;
+    lastFrame_ = at;
+#else
+    clock_ = (double) (++tickCount_) * kTickSeconds;
+#endif
+    return clock_;
+  }
+
+  /**
    * One tooltip frame.
    *
-   * The clock is counted in TICKS rather than read from a system call. The peer
-   * ticks at 33 ms, so this advances at real speed and TooltipManager stays a
-   * pure function of the time it is handed -- which is what makes every one of
-   * its rules an exact test instead of a sleep.
+   * The clock is counted in TICKS on a desktop rather than read from a system
+   * call. The peer ticks at 33 ms there, so this advances at real speed and
+   * TooltipManager stays a pure function of the time it is handed -- which is
+   * what makes every one of its rules an exact test instead of a sleep. A
+   * phone's peer ticks with its screen: see nextFrame().
    *
    * The counting now happens in onTick and the time arrives as an argument,
    * because the tooltip stopped being the only thing in a frame that needs to
@@ -1217,9 +1237,14 @@ private:
   TooltipManager tooltips_;
   TooltipWindow tooltipWindow_;
   std::unique_ptr<Label> tooltipLabel_;
-  /** What the peers tick at. Named because two things now divide by it. */
+  /** What a desktop's peers tick at. */
   static constexpr double kTickSeconds = 0.033;
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+  double lastFrame_ = 0.0;
+#else
   uint64_t tickCount_ = 0;
+#endif
+  double clock_ = 0.0;
   std::shared_ptr<char> life_ = std::make_shared<char>();
   bool hasFont_ = false;
   CommandManager commands_;

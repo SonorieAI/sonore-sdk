@@ -10,6 +10,7 @@
 // tells it; what Android tells it, and what the Java half does (SonoreBridge),
 // is for a device: tests/android_app.cmake.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -41,6 +42,8 @@ struct TypedEditor : gfx::AudioProcessorEditor {
     if (k.altDown) typed += "/alt";
     return true;
   }
+  void editorTick(double now) override { time = now; }
+  double time = 0.0;
   void mouseDown(const gfx::MouseEvent&) override { ++presses; }
   void mouseMove(const gfx::MouseEvent&) override { ++moves; }
   int presses = 0, moves = 0;
@@ -351,6 +354,27 @@ static void testKeyboard() {
   a.destroy();
 }
 
+/** The screen calls 60 or 120 times a second, not 30. */
+static void testTheEditorsClock() {
+  std::printf("-- the editor's clock --\n");
+  Activity a(1001);
+  android::run(&a.a, new standalone::AndroidApp());
+  a.toFront();
+  frames(1);
+  const auto began = std::chrono::steady_clock::now();
+  const double from = g_editor->time;
+  for (int i = 0; i < 40; ++i) {
+    usleep(5000);
+    frames(1);
+  }
+  const double real = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+  const double told = g_editor->time - from;
+  std::printf("   %.3f s passed, the editor was told %.3f\n", real, told);
+  check(told > 0.0 && told <= real * 1.05, "it goes no faster than time, however often the screen calls");
+  a.stop();
+  a.destroy();
+}
+
 static void testTooltip() {
   std::printf("-- a tooltip over the editor --\n");
   Activity a(1001);
@@ -588,6 +612,7 @@ int main() {
   testKeyboard();
   testScrolledByAFinger();
   testMenusStayOnTheScreen();
+  testTheEditorsClock();
   testTooltip();
   testPageDies();
   testPageOpenedAgain();
