@@ -2375,6 +2375,9 @@ public:
       for (size_t i = 0; i < params_.size(); ++i) {
         double value = 0.0;
         if (params_[i].readOnly) continue; // a meter is nobody's edit
+        // Set by the caller, and the plugin has not heard: it still says the
+        // one before, which put the caller's knob back for good.
+        if (pending_.peek(i, value)) continue;
         if (!paramsExt_->get_value(plugin_, (clap_id) params_[i].id, &value)) continue;
         edit.kind = ParamEdit::Kind::kValue;
         edit.index = (int) i;
@@ -3257,10 +3260,11 @@ private:
    *  so there it needs nothing. It was taken for a restart request: every
    *  plugin that announces its latency as it activates -- the SDK's own do --
    *  asked to be restarted by every prepare, the restart's own included.
-   *  Outside activate(), where the format does not allow it, it still asks. */
+   *  Said in deactivate() it is asked for after the activate() that follows.
+   *  Anywhere else, where the format does not allow it, it still asks. */
   static void hostLatencyChanged(const clap_host_t* host) {
     auto* self = host ? static_cast<ClapPlugin*>(host->host_data) : nullptr;
-    if (self && self->activating_) return;
+    if (self && (self->activating_ || self->deactivating_)) return;
     hostRequestRestart(host);
   }
   /** [thread-safe] CLAP asks every host for these: a plugin that checks where

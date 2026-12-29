@@ -35,8 +35,9 @@
 //
 // A seventh, com.sonorie.test.params.sheds, has 250 parameters until it is
 // deactivated, and 10 from then on, in the other order; it says so from inside
-// deactivate(), where CLAP tells a plugin to. The value of a parameter is what
-// it was last sent.
+// deactivate(), where CLAP tells a plugin to, and that its latency is another. The value of a parameter is what
+// it was last sent. Its parameter 2 is a button: pressed, it moves parameter 1
+// to 0.9 and has the host read the values again, CLAP_PARAM_RESCAN_VALUES.
 
 #include <clap/clap.h>
 
@@ -62,6 +63,7 @@ struct Fixture {
   uint32_t live = 0; // the parameters it has now
   bool renamed = false;
   bool shed = false;
+  bool pressed = false;
   double sent[250] = {};
 };
 
@@ -118,7 +120,18 @@ bool paramsValueToText(const clap_plugin_t* p, clap_id, double v, char* out, uin
   return true;
 }
 bool paramsTextToValue(const clap_plugin_t*, clap_id, const char*, double*) { return false; }
-void paramsFlush(const clap_plugin_t*, const clap_input_events_t*, const clap_output_events_t*) {}
+void takeValues(Fixture* f, const clap_input_events_t* in) {
+  for (uint32_t i = 0; i < in->size(in); ++i) {
+    const clap_event_header_t* h = in->get(in, i);
+    if (h->type != CLAP_EVENT_PARAM_VALUE) continue;
+    const auto* value = reinterpret_cast<const clap_event_param_value_t*>(h);
+    for (uint32_t k = 0; k < f->live; ++k)
+      if (idOf(k) == value->param_id) f->sent[k] = value->value;
+  }
+}
+void paramsFlush(const clap_plugin_t* p, const clap_input_events_t* in, const clap_output_events_t*) {
+  if (sheds(p)) takeValues(self(p), in);
+}
 const clap_plugin_params_t kParams = {paramsCount,       paramsGetInfo,     paramsGetValue,
                                       paramsValueToText, paramsTextToValue, paramsFlush};
 
@@ -163,6 +176,9 @@ void pluginDeactivate(const clap_plugin_t* p) {
   if (!sheds(p) || f->shed) return;
   f->shed = true;
   f->live = 10;
+  const auto* latency =
+      static_cast<const clap_host_latency_t*>(f->host->get_extension(f->host, CLAP_EXT_LATENCY));
+  if (latency && latency->changed) latency->changed(f->host);
   const auto* params =
       static_cast<const clap_host_params_t*>(f->host->get_extension(f->host, CLAP_EXT_PARAMS));
   if (params && params->rescan) params->rescan(f->host, CLAP_PARAM_RESCAN_ALL);
@@ -173,12 +189,12 @@ void pluginReset(const clap_plugin_t*) {}
 clap_process_status pluginProcess(const clap_plugin_t* p, const clap_process_t* process) {
   Fixture* f = self(p);
   if (sheds(p)) {
-    for (uint32_t i = 0; i < process->in_events->size(process->in_events); ++i) {
-      const clap_event_header_t* h = process->in_events->get(process->in_events, i);
-      if (h->type != CLAP_EVENT_PARAM_VALUE) continue;
-      const auto* value = reinterpret_cast<const clap_event_param_value_t*>(h);
-      for (uint32_t k = 0; k < f->live; ++k)
-        if (idOf(k) == value->param_id) f->sent[k] = value->value;
+    takeValues(f, process->in_events);
+    if (f->sent[2] != 0.0) {
+      f->sent[2] = 0.0;
+      f->sent[1] = 0.9;
+      f->pressed = true;
+      f->host->request_callback(f->host);
     }
     return CLAP_PROCESS_CONTINUE;
   }
@@ -225,10 +241,12 @@ const void* pluginGetExtension(const clap_plugin_t* p, const char* id) {
 }
 void pluginOnMainThread(const clap_plugin_t* p) {
   Fixture* f = self(p);
-  if (!renames(p) || f->renamed) return;
-  f->renamed = true;
   const auto* params =
       static_cast<const clap_host_params_t*>(f->host->get_extension(f->host, CLAP_EXT_PARAMS));
+  if (f->pressed && params && params->rescan) params->rescan(f->host, CLAP_PARAM_RESCAN_VALUES);
+  f->pressed = false;
+  if (!renames(p) || f->renamed) return;
+  f->renamed = true;
   if (params && params->rescan) params->rescan(f->host, CLAP_PARAM_RESCAN_INFO);
 }
 
