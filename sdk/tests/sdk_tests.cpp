@@ -38155,6 +38155,56 @@ static void testTape() {
     std::snprintf(l, sizeof(l), "at 192 kHz the head loss matches its closed form from 3 to 10 kHz (worst %.2f dB off)", worst);
     check(worst < 0.3, l);
   }
+
+  // The speed automated at 192 kHz, a new curve on every block. Each took a
+  // cosine for every tap at every point of its grid and a new fit of the
+  // equaliser: twelve times the 128 samples it is measured against here, and
+  // a 64-frame block was over before it was done.
+  {
+    auto tape = std::make_unique<sonore::TapeSaturator>();
+    tape->setSampleRate(192000.0f);
+    sonore::TapeSaturator::Parameters q;
+    int calls = 0;
+    float heard = 0.0f;
+    const double ratio = relativeCost(
+        [&] {
+          q.speedIps = 12.0f + 0.1f * (float) (calls++ % 60);
+          tape->setParameters(q);
+        },
+        [&] {
+          for (int n = 0; n < 128; ++n) heard += tape->process(0.3f * sonore::fastmath::sinTurns((float) n / 128.0f));
+        },
+        5.0);
+    char l[160];
+    std::snprintf(l, sizeof(l), "a tape's speed moves at 192 kHz for the cost of a short block (%.1f times 128 samples)", ratio);
+    check(std::isfinite(heard) && ratio < 5.0, l);
+  }
+
+  // The equaliser's fit is kept while the speed stays in its bucket, and is
+  // another as soon as the rate or the standard is: a machine that has been
+  // through them all is, from its first sample, one that was set so at once.
+  {
+    auto tape = std::make_unique<sonore::TapeSaturator>();
+    bool same = true;
+    for (const float sr : {48000.0f, 96000.0f, 48000.0f})
+      for (const sonore::TapeEq eq : {sonore::TapeEq::NAB, sonore::TapeEq::Off, sonore::TapeEq::NAB,
+                                      sonore::TapeEq::AES, sonore::TapeEq::IEC})
+        for (const float ips : {15.0f, 14.0f, 30.0f, 7.5f, 3.75f}) {
+          sonore::TapeSaturator::Parameters q;
+          q.eq = eq;
+          q.speedIps = ips;
+          tape->setSampleRate(sr); // with what it was set to before
+          tape->setParameters(q);
+          auto fresh = std::make_unique<sonore::TapeSaturator>();
+          fresh->setSampleRate(sr);
+          fresh->setParameters(q);
+          for (int i = 0; i < 300; ++i) {
+            const float x = 0.4f * sonore::fastmath::sinTurns((float) (i % 40) / 40.0f);
+            same = same && tape->process(x) == fresh->process(x);
+          }
+        }
+    check(same, "...and a tape set to another rate, standard or speed is one that was set so from the start");
+  }
 }
 
 // ── Tube stage and tone stack ─────────────────────────────────────────────────
