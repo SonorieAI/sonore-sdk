@@ -502,6 +502,81 @@ static void testUiaEvents() {
   DestroyWindow(hostWindow);
 }
 
+/** Where a reader is told a control is, after the host has changed the scale
+ *  under an element it has held since before. */
+static void testUiaFollowsTheScale() {
+  std::printf("\n-- accessibility, after the scale changes --\n");
+  Component page;
+  page.setAccessibilityIgnored(true);
+  Button go("Go");
+  go.setBounds({10.0f, 20.0f, 100.0f, 30.0f});
+  page.addChild(&go);
+  NativeWindow window;
+  if (!window.open(nullptr, page, 200, 100)) {
+    check(false, "a window opens");
+    page.removeChild(&go);
+    return;
+  }
+  window.setScale(1.0f);
+  HWND hwnd = (HWND) window.handle();
+  std::atomic<int> stage{0}; // 1: the element is held, 2: the scale has changed, 3: done
+  RECT before{}, after{};
+  bool client = false;
+  std::thread reader([&] {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IUIAutomation* automation = nullptr;
+    CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                     (void**) &automation);
+    IUIAutomationElement *root = nullptr, *held = nullptr;
+    IUIAutomationCondition* named = nullptr;
+    VARIANT v;
+    v.vt = VT_BSTR;
+    v.bstrVal = uia::toBstr("Go");
+    if (automation) automation->ElementFromHandle(hwnd, &root);
+    if (root) automation->CreatePropertyCondition(UIA_NamePropertyId, v, &named);
+    if (named) root->FindFirst(TreeScope_Descendants, named, &held);
+    VariantClear(&v);
+    client = held != nullptr;
+    if (held) held->get_CurrentBoundingRectangle(&before);
+    stage = 1;
+    while (stage.load() != 2) Sleep(2);
+    // The clock passes it on, within a tick; a busy machine has longer.
+    for (int i = 0; held && i < 100; ++i) {
+      held->get_CurrentBoundingRectangle(&after);
+      if (after.right - after.left != before.right - before.left) break;
+      Sleep(20);
+    }
+    if (held) held->Release();
+    if (named) named->Release();
+    if (root) root->Release();
+    if (automation) automation->Release();
+    CoUninitialize();
+    stage = 3;
+  });
+  while (stage.load() != 1) {
+    pump();
+    Sleep(1);
+  }
+  window.setScale(2.0f);
+  stage = 2;
+  while (stage.load() != 3) {
+    pump();
+    Sleep(1);
+  }
+  reader.join();
+  POINT origin{0, 0};
+  ClientToScreen(hwnd, &origin);
+  char msg[200];
+  std::snprintf(msg, sizeof(msg), "a control held through a change to 200%% is where it is drawn (%ld,%ld %ldx%ld)",
+                after.left - origin.x, after.top - origin.y, after.right - after.left, after.bottom - after.top);
+  check(client && before.right - before.left == 100, "a reader holds a control at 100%");
+  check(after.left - origin.x == 20 && after.top - origin.y == 40 && after.right - after.left == 200 &&
+            after.bottom - after.top == 60,
+        msg);
+  window.close();
+  page.removeChild(&go);
+}
+
 static void holdKey(int vk, bool down) {
   // GetKeyState is what the window asks, so a test has to make it answer.
   BYTE state[256] = {0};

@@ -983,6 +983,9 @@ private:
           // every open editor walked its tree thirty times a second for
           // nobody.
           if (self->uiaRoot_ && self->uiaAsked_ && UiaClientsAreListening()) {
+            // Whoever changed it: a reader that holds a control does not ask
+            // the window again.
+            self->uiaRoot_->setScale(self->backing_.scale());
             self->uiaRoot_->refresh();
             self->uiaRoot_->announce(GetTickCount64());
           }
