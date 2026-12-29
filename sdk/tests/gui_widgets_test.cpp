@@ -3040,6 +3040,61 @@ void testTextFields() {
     withoutFont(several, "TextArea");
   }
 
+  if (g_font.typeface()) {
+    // Typed past its right edge, a field shows its end and the caret after it.
+    // The caret was drawn on the edge itself, all of it outside.
+    struct CaretSeen : LookAndFeel {
+      Rect caret;
+      void drawTextEditorCaret(Graphics& g, const Rect& area) override {
+        caret = area;
+        LookAndFeel::drawTextEditorCaret(g, area);
+      }
+    } look;
+    Component root;
+    root.setBounds({0.0f, 0.0f, 200.0f, 40.0f});
+    MouseRouter router(root);
+    TextEditor name;
+    name.setFont(g_font);
+    name.setBounds({0.0f, 0.0f, 120.0f, 24.0f});
+    name.setLookAndFeel(&look);
+    root.addChild(&name);
+    router.setFocus(&name);
+    bool inside = true;
+    for (int typed = 0; typed < 40; ++typed) {
+      type(router, 'm');
+      look.caret = Rect();
+      render(root);
+      inside = inside && look.caret.w > 0.0f && look.caret.right() <= 120.0f - TextEditor::kPadding + 0.001f;
+    }
+    check(inside && name.scrollOffset() > 0.0f, "the caret at the end of a text longer than the field is inside it");
+    press(router, KeyPress::Home);
+    render(root);
+    check(name.scrollOffset() == 0.0f && look.caret.x == TextEditor::kPadding, "and at the start of it as well");
+  }
+
+  if (g_font.typeface()) {
+    // A click past the end of a text that ends in a space, to carry on typing.
+    Component root;
+    root.setBounds({0.0f, 0.0f, 400.0f, 200.0f});
+    MouseRouter router(root);
+    TextArea notes;
+    notes.setFont(g_font);
+    notes.setBounds({0.0f, 0.0f, 400.0f, 200.0f});
+    root.addChild(&notes);
+    const auto typedAfterClick = [&](const char* text, size_t onLineOf) {
+      notes.setText(text);
+      const Rect line = notes.inputCharacterBounds(onLineOf);
+      click(router, {390.0f, line.centre().y});
+      typeText(router, "world");
+      return notes.getText();
+    };
+    check(typedAfterClick("hello ", 0) == "hello world" && typedAfterClick("hello  ", 0) == "hello  world" &&
+              typedAfterClick("one\nhello ", 5) == "one\nhello world",
+          "a click past the end of a text that ends in a space goes after it");
+    check(typedAfterClick("hello \nbye", 0) == "hello world\nbye" && typedAfterClick("hello \n", 0) == "hello world\n",
+          "and past a line with another after it, before the break");
+  }
+
   std::printf("TextArea: selecting by words and paragraphs\n");
   TextArea notes;
   notes.setFont(g_font);

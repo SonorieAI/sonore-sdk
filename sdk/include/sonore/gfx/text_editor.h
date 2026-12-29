@@ -706,9 +706,10 @@ private:
 
   /** Keep the caret inside the visible part of a string longer than the field.
    *  Without this, typing past the right edge carries on into pixels nobody
-   *  can see and the user is typing blind. */
+   *  can see and the user is typing blind. The caret is one wide and drawn
+   *  from its x on, so it needs that much room at the right edge. */
   void scrollIntoView() {
-    const float inner = localBounds().w - kPadding * 2.0f;
+    const float inner = localBounds().w - kPadding * 2.0f - 1.0f;
     if (inner <= 0.0f) return;
     const CharacterLayout chars = layout();
     const float caretX = chars.caretX(shownCaret());
