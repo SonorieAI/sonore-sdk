@@ -276,6 +276,68 @@ static void through(const char* format, clapwrap::Instance& inst, Send&& send) {
   check(told(inst, 200).empty(), f + "a new page has to ask again");
 }
 
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+#define SONORE_TEST_BAD_NAMES 1
+// What the GTK backend gives WebKit, caught on its way: what an explicit
+// instantiation names is not subject to access.
+bool& readyOf(gtk::WebViewHost& host);
+gtk::GtkWidgetPtr& viewOf(gtk::WebViewHost& host);
+template <bool gtk::WebViewHost::*Ready, gtk::GtkWidgetPtr gtk::WebViewHost::*View>
+struct Opened {
+  friend bool& readyOf(gtk::WebViewHost& host) { return host.*Ready; }
+  friend gtk::GtkWidgetPtr& viewOf(gtk::WebViewHost& host) { return host.*View; }
+};
+template struct Opened<&gtk::WebViewHost::ready_, &gtk::WebViewHost::webview_>;
+static std::string g_script;
+static void runs(gtk::GtkWidgetPtr, const char* script, void*, void*, void*) { g_script = script; }
+
+/** A preset from a disk that names its files in another encoding. WebKit runs
+ *  nothing of a script that is not UTF-8, and the values went with the list. */
+static void badNames(clapwrap::Instance& inst) {
+  const auto say = [&](const char* json) { clapwrap::guiOnMessage(&inst, parseBridgeMessage(json)); };
+  UserPresetStore& store = clapwrap::presetsOf(&inst).store();
+  say("{\"type\":\"userPreset\",\"action\":\"watch\"}");
+  inst.params[0] = 0.9f;
+  say("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"Pad\"}");
+  const std::string folder = store.folder();
+  const std::string bad = joinPath(folder, "Caf\xe9.sonorepreset"), other = joinPath(folder, "Caf\xEF\xBF\xBD.sonorepreset");
+  if (std::rename(joinPath(folder, "Pad.sonorepreset").c_str(), bad.c_str()) != 0) {
+    std::printf("  ---- no such name on this disk: not exercised ----\n");
+    return say("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Pad.sonorepreset\",\"flag\":1}");
+  }
+  clapwrap::pageReady(&inst);
+  say("{\"type\":\"userPreset\",\"action\":\"watch\"}");
+  const std::string js = clapwrap::uiTickScript(inst);
+  gtk::WebViewHost view;
+  int widget = 0;
+  auto& call = gtk::api().webkit_web_view_run_javascript;
+  const auto real = call;
+  call = runs;
+  readyOf(view) = true;
+  viewOf(view) = (gtk::GtkWidgetPtr) &widget;
+  view.eval(js);
+  readyOf(view) = false;
+  viewOf(view) = nullptr;
+  call = real;
+  check(js != g_script && pathio::wellFormedUtf8(js) == g_script && has(g_script, "__update(") &&
+            has(g_script, "{id:'Caf\xEF\xBF\xBD.sonorepreset',"),
+        "a preset whose file's name is not UTF-8 is in a script that is, with the values beside it");
+  inst.params[0] = 0.2f;
+  say("{\"type\":\"userPreset\",\"action\":\"load\",\"id\":\"Caf\\ufffd.sonorepreset\"}");
+  check(std::fabs(inst.params[0] - 0.9f) < 1e-6f, "...and loads by the name the page has for it");
+  PresetFileContents c;
+  store.read(0, &c);
+  writePresetFile(other, c.metadata, c.state);
+  std::string why;
+  const char* remove = "{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Caf\\ufffd.sonorepreset\",\"flag\":1}";
+  check(!clapwrap::userPresetAction(&inst, parseBridgeMessage(remove), &why) && has(why, "not in the folder") && fileExists(bad) &&
+            fileExists(other),
+        "...but of two that read alike to it, neither is deleted for the other");
+  pathio::remove(other.c_str());
+  check(clapwrap::userPresetAction(&inst, parseBridgeMessage(remove), &why) && !fileExists(bad), "...and one alone is");
+}
+#endif
+
 #if defined(SONORE_LV2_UI)
 static std::vector<std::pair<uint32_t, float>> g_written;
 static void written(void*, uint32_t port, uint32_t size, uint32_t protocol, const void* data) {
@@ -320,6 +382,9 @@ int main() {
     const clap_plugin_t* p = make();
     clapwrap::Instance* inst = clapwrap::self(p);
     through("CLAP", *inst, [inst](const BridgeMessage& msg) { clapwrap::guiOnMessage(inst, msg); });
+#if defined(SONORE_TEST_BAD_NAMES)
+    badNames(*inst);
+#endif
     p->destroy(p);
   }
   {

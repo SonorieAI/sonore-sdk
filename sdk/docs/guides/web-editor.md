@@ -224,12 +224,16 @@ starts by itself.
 </script>
 <script type="module">
   import * as THREE from "three";
-  const bytes = await (await fetch("models/knob.glb")).arrayBuffer();
-  addEventListener("sonore:ready", () => { /* build the scene, bind sonore.on */ });
+  addEventListener("sonore:ready", async () => {
+    const bytes = await (await fetch("models/knob.glb")).arrayBuffer();
+    /* build the scene, bind sonore.on */
+  });
 </script>
 ```
 
-A module runs before `sonore:ready` fires, so a module can listen for it.
+A module runs before `sonore:ready` fires, so a module can listen for it, but
+only up to its first `await`: the event does not wait for the rest, and fires
+once. Add the listener before anything is awaited, or await inside it, as here.
 What the folder holds is answered from memory with its MIME type (a module as
 JavaScript, wasm as `application/wasm`); anything else under the page's
 address is a 404. A sound or a video in the folder plays and can be sought in.
@@ -256,12 +260,20 @@ WebView2 keeps them for the next open. A page should still work if
 
 A key the page does not use goes on to the DAW, so the spacebar still starts
 the transport after a click on the page. A key the page does use stays: call
-`preventDefault()` on its `keydown`. A text field keeps what is typed in it, and
+`preventDefault()` on its `keydown`. On Windows, what is pressed with Ctrl or
+Alt goes to the DAW without the page being asked, unless a text field or
+`captureKeys` has the keyboard. A text field keeps what is typed in it, and
 `sonore.captureKeys(true)` keeps everything until it is given back. Copy, paste
 and undo work in a text field on every platform. For a button that copies, select
 the text and call `document.execCommand('copy')`: `navigator.clipboard` is there
-only when the page has an address (see "Per platform" below). On Linux
-and macOS the arrow keys go on only when the page has nothing to do with them.
+only when the page has an address (see "Per platform" below).
+
+The arrow keys, Page Up, Page Down, Home and End move a focused slider or radio
+button, and the DAW does not get those. On Windows every other control passes
+them on, a list that scrolls too, unless its `keydown` keeps them; Linux and
+macOS send an arrow on only when the page has nothing to do with it. Tab and
+Enter stay in the page on Windows, and so does what is pressed in an `<iframe>`
+without Ctrl or Alt.
 
 ## Per platform
 

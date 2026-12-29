@@ -41,6 +41,7 @@
 
 #include "gtk_start.h"
 #include "gui.h"
+#include "path_io.h"
 
 namespace sonore {
 namespace gtk {
@@ -613,7 +614,7 @@ private:
     // The bridge, injected before page script, plus the message channel the
     // bridge posts to (window.webkit.messageHandlers.sonore).
     if (GObjectPtr manager = a.webkit_web_view_get_user_content_manager(webview_)) {
-      if (GObjectPtr script = a.webkit_user_script_new(bridge.c_str(), kInjectTopFrameOnly,
+      if (GObjectPtr script = a.webkit_user_script_new(pathio::wellFormedUtf8(bridge).c_str(), kInjectTopFrameOnly,
                                                        kInjectAtDocumentStart, nullptr, nullptr)) {
         a.webkit_user_content_manager_add_script(manager, script);
         a.webkit_user_script_unref(script); // the manager has its own
@@ -785,7 +786,10 @@ public:
   void eval(const std::string& js) {
     Api& a = api();
     if (js.empty() || !ready_ || !webview_ || !a.webkit_web_view_run_javascript) return;
-    a.webkit_web_view_run_javascript(webview_, js.c_str(), nullptr, nullptr, nullptr);
+    // Well-formed, or WebKit runs none of it and says nothing: one preset
+    // whose file is named in another encoding took the list, and the values
+    // sent with it, from the page.
+    a.webkit_web_view_run_javascript(webview_, pathio::wellFormedUtf8(js).c_str(), nullptr, nullptr, nullptr);
   }
 
 private:

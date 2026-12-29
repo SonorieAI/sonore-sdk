@@ -688,6 +688,10 @@ int sonore_new() {
     sonore_guard_at(h).reported.store(false, std::memory_order_relaxed);
     // And its settings are nobody's yet, not the last plugin's.
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) sonore_params_at(h)[i] = 0.0f;
+    // Nor is its key: a host with nothing routed there writes none, and the
+    // last plugin's block would duck this one for good.
+    if constexpr (sonore_pool_wants_key)
+      for (int i = 0; i < SONORE_MAX_FRAMES * SONORE_CHANNELS; ++i) sonore_key_at(h)[i] = 0.0f;
     return h;
   }
   return -1;
