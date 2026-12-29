@@ -139,6 +139,44 @@ static void inClap() {
   process.in_events = &events;
   pluginProcess(&inst.plugin, &process);
   ask(inst.dsp, "CLAP");
+  if (!kDesc.supportsMpe) return;
+
+  // A key struck again, by a host that names no notes, in a block with more
+  // expression than there is room for: its value is at its own note-on, not
+  // written over one of the note before.
+  static std::vector<clap_event_note_expression_t> steps;
+  static clap_event_note_t strikes[2];
+  static std::vector<const clap_event_header_t*> crowd;
+  press.channel = 2;
+  press.expression_id = CLAP_NOTE_EXPRESSION_TUNING;
+  for (int i = 0; i < 222; ++i) {
+    press.header.time = i / 4;
+    press.note_id = i == 0 || i == 221 ? -1 : 61;
+    press.key = i == 0 || i == 221 ? 70 : 61;
+    press.value = i / 10.0;
+    if (i == 221) press.header.time = 60;
+    steps.push_back(press);
+  }
+  for (int i = 0; i < 2; ++i) {
+    strikes[i] = note(CLAP_EVENT_NOTE_ON, 70, 1.0);
+    strikes[i].note_id = -1;
+    strikes[i].header.time = i * 60;
+  }
+  for (const auto& e : steps) {
+    if (e.key == 70) crowd.push_back(&strikes[e.header.time == 60 ? 1 : 0].header);
+    crowd.push_back(&e.header);
+  }
+  const clap_input_events_t crowded = {
+      nullptr, [](const clap_input_events_t*) -> uint32_t { return (uint32_t) crowd.size(); },
+      [](const clap_input_events_t*, uint32_t i) { return crowd[i]; }};
+  process.in_events = &crowded;
+  inst.dsp.expression.clear();
+  pluginProcess(&inst.plugin, &process);
+  float first = -1.0f, second = -1.0f;
+  for (const auto& e : inst.dsp.expression)
+    if (e.key == 70) (e.samplePosition < 60 ? first : second) = e.value;
+  check(first == 0.0f && std::fabs(second - 22.1f) < 1e-4f,
+        "CLAP: a key struck again in a crowded block has its own tuning, and the note before keeps the one it had");
 }
 
 struct EventList {

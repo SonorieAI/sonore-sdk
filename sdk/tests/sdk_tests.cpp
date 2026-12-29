@@ -2631,6 +2631,31 @@ static void testNoteModulation() {
   }
   check(count == sonore::ParamModBuffer::kMaxEvents && last == 0.75f,
         "a full modulation buffer keeps the last amount sent to an address rather than dropping it");
+
+  // A note that starts when the buffer is full of other notes' steps, and is
+  // given its amount once: it was dropped, and the note played without it.
+  buffer.clear();
+  sonore::ParamModBuffer::Entry step;
+  for (int i = 0; i < 200; ++i) {
+    step.noteId = i % 7;
+    step.amount = (float) i;
+    step.samplePosition = i * 5;
+    buffer.addEvent(step);
+  }
+  step.noteId = 50;
+  step.amount = -3.0f;
+  step.samplePosition = 990;
+  buffer.addEvent(step);
+  float amounts[8] = {};
+  int at = -1;
+  for (const auto& e : buffer) {
+    if (e.noteId == 50) at = e.samplePosition;
+    amounts[e.noteId == 50 ? 7 : e.noteId] = e.amount;
+  }
+  bool latest = at == 990 && amounts[7] == -3.0f;
+  for (int i = 193; i < 200; ++i) latest = latest && amounts[i % 7] == (float) i;
+  check(latest && buffer.getNumEvents() == sonore::ParamModBuffer::kMaxEvents,
+        "...and a new note's first amount goes in for a step of another's, which still ends on its last");
 }
 
 static void testVoiceAddressing() {
@@ -13454,6 +13479,48 @@ static void testSampler() {
     std::snprintf(line, sizeof(line), "ten fingers end a crowded block on the pressure they last sent (%.3f of 0.76 at least, %d events)",
                   low, out.getNumEvents());
     check(low > 0.75f && out.getNumEvents() == sonore::NoteExpressionBuffer::kMaxEvents, line);
+  }
+  // A note struck in such a block is told its bend once, at its note-on. It
+  // was dropped, and the note stayed out of tune with the chord for as long as
+  // it lasted. The same for a key struck again: with no id, the bend went into
+  // an entry from before the note-on, where only the note before heard it.
+  for (const bool again : {false, true}) {
+    sonore::MidiBuffer in;
+    sonore::MpeDecoder mpe;
+    sonore::NoteExpressionBuffer out;
+    for (int k = 0; k < 10; ++k) in.addEvent(sonore::MidiMessage::noteOn(0, 36 + k, 90), 0);
+    for (int i = 1; i <= 24; ++i) in.addEvent(sonore::MidiMessage::pitchBend(0, 8192 + i * 300), i * 40);
+    const int key = again ? 40 : 60, struck = 980;
+    if (again) in.addEvent(sonore::MidiMessage::noteOff(0, key), 970);
+    in.addEvent(sonore::MidiMessage::noteOn(0, key, 110), struck);
+    mpe.process(in, out);
+    const float want = 24.0f * 300.0f / 8192.0f * 2.0f;
+    float bend[128] = {}, first[128] = {};
+    for (const auto& e : out) {
+      if (e.expression != sonore::kExprTuning || (e.key == key && e.samplePosition < struck)) continue;
+      if (first[e.key] == 0.0f) first[e.key] = e.value;
+      bend[e.key] = e.value;
+    }
+    bool right = std::fabs(bend[key] - want) < 1e-4f;
+    for (int k = 36; k < 46; ++k) right = right && std::fabs(bend[k] - want) < 1e-4f && (k == key || first[k] < 0.1f);
+    check(right && out.getNumEvents() == sonore::NoteExpressionBuffer::kMaxEvents,
+          again ? "a key struck again in a crowded block starts with the wheel where it is"
+                : "a note struck in a crowded block starts with the wheel where it is, and the chord keeps its first step");
+  }
+  // Two hundred strikes of one key, a bend each: what gives way is an
+  // earlier strike's, not the last one's.
+  {
+    sonore::MidiBuffer in;
+    sonore::MpeDecoder mpe;
+    sonore::NoteExpressionBuffer out;
+    for (int i = 0; i < 200; ++i) {
+      in.addEvent(sonore::MidiMessage::pitchBend(0, 8192 + 20 * (i + 1)), i * 5);
+      in.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), i * 5);
+    }
+    mpe.process(in, out);
+    const auto& last = out.end()[-1];
+    check(last.samplePosition == 995 && std::fabs(last.value - 4000.0f / 8192.0f * 2.0f) < 1e-4f,
+          "...and so does the last of two hundred strikes of one key");
   }
 }
 

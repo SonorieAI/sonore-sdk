@@ -1924,6 +1924,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         // And beside the note-on for the DSP, which pairs them up
         // (ProcessContext::noteIds): a voice found by the host's id.
         plugin->shared.noteIdsIn.add(offset, on.pitch, on.channel < 0 ? 0 : on.channel, on.noteId);
+        if (on.noteId < 0) plugin->shared.expression.noteStarted(on.pitch, on.channel < 0 ? 0 : on.channel);
         // The note's own TUNING, in cents: how a microtonal host, or Cubase's
         // per-note expression, says "this C, a quarter tone sharp" in one
         // event. It was dropped, and every such note played at its twelve-

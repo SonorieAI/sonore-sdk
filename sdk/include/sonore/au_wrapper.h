@@ -2152,6 +2152,7 @@ inline void drainHostMidi(Unit* unit, UInt32 frames) {
     if (midi.isFull()) break;
     midi.addEvent(e->message, e->offset);
     if (e->tuning != 0.0f) {
+      unit->shared.expression.noteStarted(e->message.getNoteNumber(), e->message.getChannel() - 1);
       NoteExpressionBuffer::Entry tuned;
       tuned.key = (int16_t) e->message.getNoteNumber();
       tuned.channel = (int16_t) (e->message.getChannel() - 1);

@@ -231,6 +231,27 @@ int main() {
     mapping->lpVtbl->release(mapping);
   }
 
+  // A key struck again, by a host that names no notes, in a block with more
+  // expression than there is room for: its tuning is at its own note-on, not
+  // written over the one of the note before.
+  g_input.clear();
+  g_tunings.clear();
+  g_input.push_back(noteOn(0, 72, 3, 10.0f, -1));
+  for (int i = 0; i < 220; ++i) {
+    Steinberg_Vst_Event e{};
+    e.type = Steinberg_Vst_Event_EventTypes_kNoteExpressionValueEvent;
+    e.sampleOffset = i / 2;
+    e.Steinberg_Vst_Event_noteExpressionValue.typeId = Steinberg_Vst_NoteExpressionTypeIDs_kBrightnessTypeID;
+    e.Steinberg_Vst_Event_noteExpressionValue.noteId = 2;
+    e.Steinberg_Vst_Event_noteExpressionValue.value = i / 220.0;
+    g_input.push_back(e);
+  }
+  g_input.push_back(noteOn(120, 72, 3, 30.0f, -1));
+  proc->lpVtbl->process(proc, &data);
+  check(g_tunings.size() == 2 && g_tunings[0].sample == 0 && std::fabs(g_tunings[0].semitones - 0.1f) < 1e-6f &&
+            g_tunings[1].sample == 120 && std::fabs(g_tunings[1].semitones - 0.3f) < 1e-6f,
+        "a key struck again in a crowded block has its own tuning, and the note before keeps the one it had");
+
   proc->lpVtbl->setProcessing(proc, 0);
   component->lpVtbl->setActive(component, 0);
   proc->lpVtbl->release(proc);
