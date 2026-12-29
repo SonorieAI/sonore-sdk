@@ -330,6 +330,32 @@ int runChild(const std::string& mode, const std::vector<std::string>& args, cons
     worker.cv.wait_for(lock, std::chrono::seconds(30), [&] { return worker.lost; });
     return 0;
   }
+  if (mode == "results-worker" && !args.empty()) {
+    // Sends its results from main(), the first at once, and is done. Its exit
+    // code says how many it was told were sent.
+    ChildProcessWorker worker;
+    if (!worker.initialiseFromArguments(all, args[0], 5000)) return 50;
+    int sent = 0;
+    for (int i = 0; i < 6; ++i) sent += worker.sendMessageToCoordinator(std::vector<uint8_t>(30000, (uint8_t) i)) ? 1 : 0;
+    return sent;
+  }
+#if !defined(_WIN32)
+  if (mode == "frozen-pair") {
+    // A coordinator and its worker, in a process group of their own that the
+    // test stops and continues as one.
+    struct Counting : ChildProcessCoordinator {
+      std::atomic<int> lost{0};
+      ~Counting() override { killWorkerProcess(); }
+      void handleConnectionLost() override { ++lost; }
+    } c;
+    ::setpgid(0, 0);
+    const bool up = c.launchWorkerProcess(currentExecutablePath(), "frozen", 800, 0, {"--child", "stuck-worker", "frozen", "800"});
+    std::printf("%09d", (int) ::getpid());
+    std::fflush(stdout);
+    sleepMs(2500);
+    return up && c.lost.load() == 0 ? 0 : 1;
+  }
+#endif
   if (mode == "stuck-worker" && !args.empty()) {
     // Never comes back from the first message: a job that hangs.
     struct Stuck : ChildProcessWorker {
@@ -2237,6 +2263,55 @@ void testPipes() {
   const int r = server.readSome(buf, sizeof(buf), 10000);
   closer.join();
   check(r == -1 && msSince(t0) < 2000, "close() from another thread wakes a blocked read");
+  {
+    // A write with a timeout, while the reader waits for the first client
+    // with a longer one of its own.
+    NamedPipe waiting;
+    waiting.createNewPipe("sonore-test-" + uuidToString(makeUuid()), true);
+    int got = -2;
+    std::thread reader([&] {
+      char byte = 0;
+      got = waiting.read(&byte, 1, 2500);
+    });
+    sleepMs(200);
+    t0 = Clock::now();
+    const int wrote = waiting.write("x", 1, 100);
+    const long long took = msSince(t0);
+    // And one without a timeout is let go by close().
+    std::atomic<int> endless{0};
+    std::thread writer([&] { endless = waiting.write("x", 1, -1); });
+    sleepMs(100);
+    t0 = Clock::now();
+    waiting.close();
+    writer.join();
+    reader.join();
+    std::printf("    a 100 ms write returned after %lld ms\n", took);
+    check(wrote == -1 && took < 1500 && endless == -1 && got <= 0 && msSince(t0) < 1500,
+          "a write keeps to its own timeout while a reader waits for a client, and close() ends both");
+  }
+  {
+    // What a client sent before it went outlives a write that finds it gone.
+    const std::string left = "sonore-test-" + uuidToString(makeUuid());
+    NamedPipe host, gone, next;
+    host.createNewPipe(left, true);
+    gone.openExisting(left);
+    const bool joined = gone.write("last", 4, 1000) == 4 && host.waitForConnection(1000);
+    gone.close();
+    const bool refused = host.write("ping", 4, 1000) == -1 && !host.isConnected();
+    std::memset(buf, 0, sizeof(buf));
+    const bool kept = host.read(buf, 4, 500) == 4 && std::memcmp(buf, "last", 4) == 0;
+    check(joined && refused && kept && host.readSome(buf, sizeof(buf), 500) == -1,
+          "what a client sent before it went is still read after a write to it failed");
+    // A creator that never reads gets its next client all the same.
+    const bool again = next.openExisting(left) && next.write("last", 4, 1000) == 4 && host.waitForConnection(1000);
+    next.close();
+    const bool failed = host.write("ping", 4, 1000) == -1;
+    const bool nobody = !host.waitForConnection(50);
+    check(again && failed && nobody && client.openExisting(left) && host.write("hello", 5, 1000) == 5 &&
+              client.read(buf, 5, 1000) == 5,
+          "...and given up by the next wait for a client");
+    client.close();
+  }
 #if !defined(__ANDROID__) // where a bare name in use is refused
   {
     // Without mustNotExist a second server of a name is not refused. On macOS
@@ -2287,6 +2362,18 @@ void testConnections() {
   raw.write(garbage.data(), (int) garbage.size());
   check(victim && victim->waitLost(3000) && victim->messages.empty(),
         "a frame with the wrong magic ends the connection without delivering anything");
+
+  {
+    // Connected means connected: the first message, straight after.
+    const std::string name = "sonore-test-" + uuidToString(makeUuid());
+    Collector host, overPipe, overSocket;
+    host.createPipe(name, 2000, true);
+    const bool pipe = overPipe.connectToPipe(name, 2000) && overPipe.sendMessage(bytesOf("first"));
+    const bool socket = overSocket.connectToSocket("127.0.0.1", server.getBoundPort(), 2000) &&
+                        overSocket.sendMessage(bytesOf("first"));
+    check(pipe && host.waitFor(1, 3000) && socket && overSocket.waitFor(1, 3000),
+          "a message sent as soon as connectToPipe or connectToSocket has returned true arrives");
+  }
 
   {
     // Found in review: disconnect() took the write lock while another thread
@@ -2630,6 +2717,69 @@ void testCoordinator() {
     check(lost && took < 2000 && exited && p->getExitCode() == 3,
           "a worker that crashes is noticed at once (the pipe ends), its exit code readable");
   }
+  {
+    // The coordinator is still busy with the first results when the worker
+    // has sent the last and gone. A ping to it fails then, and must not take
+    // what is unread with it.
+    TestCoordinator c;
+    c.handlerTakesMs = 200;
+    c.launchWorkerProcess(g_self, uid, 800, 0, {"--child", "results-worker", uid});
+    const bool lost = c.waitLost(8000);
+    ChildProcess* p = c.getWorkerProcess();
+    const int sent = p && p->waitForProcessToFinish(3000) ? p->getExitCode() : -1;
+    size_t arrived = 0;
+    {
+      std::lock_guard<std::mutex> lock(c.mutex);
+      arrived = c.received.size();
+    }
+    std::printf("    %d sent, %zu arrived\n", sent, arrived);
+    check(lost && sent == 6 && arrived == 6,
+          "a worker's last results all arrive, and then its end, however slow the coordinator is with them");
+  }
+  {
+    // "ready", answered from the handler that receives it, while
+    // launchWorkerProcess() is still on its way out on a busy machine.
+    struct Answering : ChildProcessCoordinator {
+      std::atomic<int> answered{0}, refused{0};
+      ~Answering() override { killWorkerProcess(); }
+      void handleMessageFromWorker(const std::vector<uint8_t>& m) override {
+        if (textOf(m) != "hello from worker") return;
+        ++(sendMessageToWorker(bytesOf("job")) && getWorkerProcess() ? answered : refused);
+      }
+    };
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> busy;
+    for (unsigned i = 0; i < (std::max)(2u, std::thread::hardware_concurrency()); ++i)
+      busy.emplace_back([&] { while (!stop.load()) {} });
+    int answered = 0, refused = 0;
+    for (int i = 0; i < 25; ++i) {
+      Answering c;
+      c.launchWorkerProcess(g_self, uid, 10000, 0, {"--child", "worker", uid});
+      for (int k = 0; k < 3000 && !c.answered.load() && !c.refused.load(); ++k) sleepMs(1);
+      answered += c.answered.load();
+      refused += c.refused.load();
+    }
+    stop = true;
+    for (std::thread& t : busy) t.join();
+    std::printf("    %d answered, %d refused\n", answered, refused);
+    check(answered == 25 && refused == 0, "a worker's first message can be answered from the handler, every time");
+  }
+#if !defined(_WIN32)
+  {
+    // Both processes stand still for longer than the timeout and go on
+    // together, as over a laptop's sleep. Neither has hung.
+    ChildProcess pair;
+    pair.start({g_self, "--child", "frozen-pair"}, ChildProcess::wantStdOut);
+    char number[16] = {0};
+    const int group = pair.readProcessOutput(number, 9) == 9 ? std::atoi(number) : 0;
+    sleepMs(300);
+    const bool stopped = group > 1 && ::kill(-group, SIGSTOP) == 0;
+    sleepMs(1100);
+    if (stopped) ::kill(-group, SIGCONT);
+    check(stopped && pair.waitForProcessToFinish(10000) && pair.getExitCode() == 0,
+          "a worker and its coordinator that both stood still for longer than the timeout keep their connection");
+  }
+#endif
   {
     TestCoordinator c;
     const bool launched = c.launchWorkerProcess(g_self, uid, 800, 0, {"--child", "silent-worker", uid});

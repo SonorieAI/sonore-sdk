@@ -109,7 +109,9 @@ namespace sonore {
  *
  * One side creates it (createNewPipe) and waits for the other to open it
  * (openExisting). The creator serves one client at a time: when that client
- * goes, its next read or write waits for another.
+ * goes, its next read or write waits for another. What that client sent
+ * before it went is read first; a write that finds it gone leaves it to be
+ * read, and the write or waitForConnection() after that gives it up.
  *
  * read() waits until the buffer is full or the timeout passes, as the
  * reference's does; readSome() returns as soon as anything arrives, which is
@@ -173,6 +175,7 @@ public:
     makeNonBlocking(connection_);
 #endif
     connected_ = true;
+    clientLeft_ = false;
     open_ = true;
     cancelled_ = false;
     return true;
@@ -235,6 +238,7 @@ public:
       closeHandles();
       return false;
     }
+    makeNonBlocking(listener_); // accept() must not wait for a client that has gone again
     ::chmod(address.sun_path, 0600); // this user's processes only
     struct stat made {};
     if (::lstat(address.sun_path, &made) == 0) {
@@ -243,6 +247,7 @@ public:
       socketInode_ = made.st_ino;
     }
 #endif
+    clientLeft_ = false;
     open_ = true;
     cancelled_ = false;
     return true;
@@ -267,7 +272,9 @@ public:
     // Whoever is reading or writing returns now; then the handles can go.
     std::lock_guard<std::mutex> reading(readMutex_);
     std::lock_guard<std::mutex> writing(writeMutex_);
-    std::lock_guard<std::mutex> connecting(connectMutex_);
+    std::unique_lock<std::mutex> connecting(connectMutex_);
+    clientWaitChanged_.notify_all();
+    clientWaitChanged_.wait(connecting, [this] { return clientWaiters_ == 0; });
     std::lock_guard<std::mutex> state(stateMutex_);
     closeHandles();
     open_ = false;
@@ -284,7 +291,7 @@ public:
    *  until the creator goes. */
   bool isConnected() const {
     std::lock_guard<std::mutex> state(stateMutex_);
-    return open_ && connected_;
+    return open_ && connected_ && !clientLeft_;
   }
   /** The name last given to createNewPipe() or openExisting(), as given. */
   std::string getName() const {
@@ -296,6 +303,7 @@ public:
   bool waitForConnection(int timeOutMilliseconds) {
     if (!isOpen()) return false;
     if (!server_) return isConnected();
+    giveUpClientThatLeft();
     return ensureConnected(timeOutMilliseconds);
   }
 
@@ -366,6 +374,18 @@ public:
    *  none of it went: a write the reader had begun to take, then cancelled,
    *  is reported as nothing written (measured: -1, with 64 KB of it read). */
   int write(const void* sourceBuffer, int numBytesToWrite, int timeOutMilliseconds) {
+    if (server_ && numBytesToWrite > 0) giveUpClientThatLeft();
+    return write(sourceBuffer, numBytesToWrite, timeOutMilliseconds, nullptr);
+  }
+
+private:
+  friend class InterprocessConnection;
+
+  /** write(), for one with a reader on another thread when `peerGone` is
+   *  given: a write that fails because the other side has gone sets it and
+   *  touches nothing else, and the reader finds the end once it has read what
+   *  was sent before it. */
+  int write(const void* sourceBuffer, int numBytesToWrite, int timeOutMilliseconds, bool* peerGone) {
     if (numBytesToWrite <= 0) return 0;
     if (!sourceBuffer) return -1;
     const auto start = std::chrono::steady_clock::now();
@@ -383,12 +403,13 @@ public:
       DWORD wrote = 0;
       if (!WriteFile(pipe_, data + done, (DWORD) (numBytesToWrite - done), nullptr, &ov) &&
           GetLastError() != ERROR_IO_PENDING) {
-        broken();
+        writeFailed(meansPeerGone(GetLastError()), peerGone);
         return -1;
       }
       const int outcome = finish(ov, wrote, remaining(start, timeOutMilliseconds));
       if (outcome != kCompleted) {
-        if (outcome == kFailed && !isCancelled()) broken();
+        const DWORD error = GetLastError();
+        if (outcome == kFailed && !isCancelled()) writeFailed(meansPeerGone(error), peerGone);
         return done + (int) wrote > 0 ? done + (int) wrote : -1;
       }
       done += (int) wrote;
@@ -414,7 +435,7 @@ public:
 #endif
       if (wrote < 0 && (errno == EINTR || errno == EAGAIN)) continue;
       if (wrote <= 0) {
-        broken();
+        writeFailed(errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN, peerGone);
         return done > 0 ? done : -1;
       }
       done += (int) wrote;
@@ -423,7 +444,6 @@ public:
     return done;
   }
 
-private:
   static int remaining(std::chrono::steady_clock::time_point start, int timeoutMs) {
     if (timeoutMs < 0) return -1;
     const auto spent =
@@ -433,6 +453,38 @@ private:
   bool isCancelled() const {
     std::lock_guard<std::mutex> state(stateMutex_);
     return cancelled_;
+  }
+
+  /**
+   * A write that did not end in a timeout or in close(). What the other side
+   * sent before it went is still in the pipe, and broken() throws it away on
+   * a creator's end: a worker's last results, sent and then lost because a
+   * ping back to it failed first. So whoever reads here finds the end itself.
+   */
+  void writeFailed(bool gone, bool* peerGone) {
+    if (gone && peerGone) {
+      *peerGone = true;
+      return;
+    }
+    if (gone && server_) {
+      std::lock_guard<std::mutex> state(stateMutex_);
+      if (connected_ && !cancelled_ && hasUnreadInput()) {
+        clientLeft_ = true;
+        return;
+      }
+    }
+    broken();
+  }
+
+  /** Before looking for a client: one that has gone and left something nobody
+   *  read is not it. */
+  void giveUpClientThatLeft() {
+    bool left;
+    {
+      std::lock_guard<std::mutex> state(stateMutex_);
+      left = clientLeft_;
+    }
+    if (left) broken();
   }
 
   /**
@@ -447,6 +499,7 @@ private:
     std::lock_guard<std::mutex> state(stateMutex_);
     if (!connected_) return -1;
     connected_ = false;
+    clientLeft_ = false;
     if (!server_ || cancelled_) return -1;
 #if defined(_WIN32)
     DisconnectNamedPipe(pipe_);
@@ -460,46 +513,79 @@ private:
     return -1;
   }
 
+  /**
+   * Waits for a client. The reader and the writer may both be here, each with
+   * its own timeout, so connectMutex_ is not held while waiting: a write with
+   * a 100 ms timeout stood behind a reader's for as long as the reader waited.
+   * One of them waits on the system and takes the client in; the others wait
+   * for that one, and for its place when it gives up first.
+   */
   bool ensureConnected(int timeoutMs) {
-    std::lock_guard<std::mutex> connecting(connectMutex_);
-    {
-      std::lock_guard<std::mutex> state(stateMutex_);
-      if (cancelled_ || !open_) return false;
-      if (connected_) return true;
-    }
-#if defined(_WIN32)
-    if (!connectPending_ && !listen()) {
-      if (!connectPending_) return false;
-    } else if (!connectPending_) {
-      std::lock_guard<std::mutex> state(stateMutex_);
-      connected_ = true;
-      return true;
-    }
-    // Waiting for a client. On a timeout the connect stays pending -- the
-    // pipe keeps listening, and the next call carries on waiting for it.
-    HANDLE waits[2] = {connectEvent_, cancelEvent_};
-    if (WaitForMultipleObjects(2, waits, FALSE, timeoutMs < 0 ? INFINITE : (DWORD) timeoutMs) != WAIT_OBJECT_0)
-      return false;
-    DWORD ignored = 0;
-    const bool joined = GetOverlappedResult(pipe_, &connectOv_, &ignored, FALSE) != 0;
-    connectPending_ = false;
-    if (!joined) {
-      // A client that came and went before we looked: listen again.
-      DisconnectNamedPipe(pipe_);
-      listen();
-      return false;
-    }
-#else
-    pollfd p[2];
-    p[0].fd = listener_;
-    p[0].events = POLLIN;
-    p[1].fd = wake_[0];
-    p[1].events = POLLIN;
     const auto start = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> connecting(connectMutex_);
+    ++clientWaiters_; // close() waits for it to be 0 again
+    const bool joined = waitForClient(connecting, start, timeoutMs);
+    --clientWaiters_;
+    clientWaitChanged_.notify_all();
+    return joined;
+  }
+
+  bool waitForClient(std::unique_lock<std::mutex>& connecting, std::chrono::steady_clock::time_point start,
+                     int timeoutMs) {
     for (;;) {
+      {
+        std::lock_guard<std::mutex> state(stateMutex_);
+        if (cancelled_ || !open_) return false;
+        if (connected_) return true;
+      }
+      const int left = remaining(start, timeoutMs);
+      if (lookingForClient_) {
+        if (left < 0) clientWaitChanged_.wait(connecting);
+        else if (left == 0) return false;
+        else clientWaitChanged_.wait_for(connecting, std::chrono::milliseconds(left));
+        continue;
+      }
+#if defined(_WIN32)
+      if (!connectPending_ && !listen()) {
+        if (!connectPending_) return false;
+      } else if (!connectPending_) {
+        setConnected();
+        return true;
+      }
+      // On a timeout the connect stays pending -- the pipe keeps listening,
+      // and the next call carries on waiting for it.
+      HANDLE waits[2] = {connectEvent_, cancelEvent_};
+      lookingForClient_ = true;
+      connecting.unlock();
+      const DWORD r = WaitForMultipleObjects(2, waits, FALSE, left < 0 ? INFINITE : (DWORD) left);
+      connecting.lock();
+      lookingForClient_ = false;
+      if (r != WAIT_OBJECT_0) return false;
+      DWORD ignored = 0;
+      const bool joined = GetOverlappedResult(pipe_, &connectOv_, &ignored, FALSE) != 0;
+      connectPending_ = false;
+      if (!joined) {
+        // A client that came and went before we looked: listen again.
+        DisconnectNamedPipe(pipe_);
+        if (listen()) setConnected();
+        continue;
+      }
+      setConnected();
+      return true;
+#else
+      pollfd p[2];
+      p[0].fd = listener_;
+      p[0].events = POLLIN;
+      p[1].fd = wake_[0];
+      p[1].events = POLLIN;
       p[0].revents = p[1].revents = 0;
-      const int r = ::poll(p, 2, remaining(start, timeoutMs));
-      if (r < 0 && errno == EINTR) continue;
+      lookingForClient_ = true;
+      connecting.unlock();
+      const int r = ::poll(p, 2, left);
+      const bool interrupted = r < 0 && errno == EINTR;
+      connecting.lock();
+      lookingForClient_ = false;
+      if (interrupted) continue;
       if (r <= 0 || (p[1].revents & POLLIN)) return false;
       const int client = ::accept(listener_, nullptr, nullptr);
       if (client < 0) {
@@ -535,12 +621,10 @@ private:
         connection_ = client;
       }
       ::fcntl(connection_, F_SETFD, FD_CLOEXEC); // dup2 clears it
-      break;
-    }
+      connected_ = true;
+      return true;
 #endif
-    std::lock_guard<std::mutex> state(stateMutex_);
-    connected_ = true;
-    return true;
+    }
   }
 
 #if defined(_WIN32)
@@ -595,6 +679,19 @@ private:
     CancelIoEx(pipe_, &ov);
     if (GetOverlappedResult(pipe_, &ov, &transferred, TRUE)) return kCompleted;
     return r == WAIT_TIMEOUT && GetLastError() == ERROR_OPERATION_ABORTED ? kTimedOut : kFailed;
+  }
+
+  void setConnected() {
+    std::lock_guard<std::mutex> state(stateMutex_);
+    connected_ = true;
+  }
+
+  static bool meansPeerGone(DWORD error) {
+    return error == ERROR_NO_DATA || error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED;
+  }
+  bool hasUnreadInput() const {
+    DWORD unread = 0;
+    return PeekNamedPipe(pipe_, nullptr, 0, nullptr, &unread, nullptr) && unread > 0;
   }
 
   bool hasHandles() const { return pipe_ != INVALID_HANDLE_VALUE; }
@@ -655,6 +752,11 @@ private:
     if (path.size() >= sizeof(out.sun_path)) return false;
     std::memcpy(out.sun_path, path.c_str(), path.size() + 1);
     return true;
+  }
+
+  bool hasUnreadInput() const {
+    char peek = 0;
+    return ::recv(connection_, &peek, 1, MSG_PEEK | MSG_DONTWAIT) > 0;
   }
 
   static void makeNonBlocking(int fd) { ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
@@ -718,10 +820,14 @@ private:
 
   mutable std::mutex stateMutex_;
   std::mutex readMutex_, writeMutex_, connectMutex_;
+  std::condition_variable clientWaitChanged_; // with connectMutex_, as the two below
+  int clientWaiters_ = 0;                     // threads in ensureConnected()
+  bool lookingForClient_ = false;             // one of them is waiting on the system
   std::string name_;
   bool server_ = false;
   bool open_ = false;
   bool connected_ = false;
+  bool clientLeft_ = false; // connected_, to a client that has gone and left something unread
   bool cancelled_ = false;
 };
 
@@ -930,8 +1036,9 @@ public:
     connected_ = false;
   }
 
-  /** True from just before connectionMade() until the connection ends. Any
-   *  thread. */
+  /** True once connectToSocket() or connectToPipe() has returned true -- for
+   *  a created pipe, from just before connectionMade() -- until the
+   *  connection ends or a send finds the other side gone. Any thread. */
   bool isConnected() const noexcept { return connected_.load(); }
 
   /** Whether the calling thread is this connection's own (inside a callback). */
@@ -1013,7 +1120,14 @@ private:
     const int n = (int) frame.size();
     if (socket) return socket->write(frame.data(), n) == n;
     if (pipe) {
-      if (pipe->write(frame.data(), n, pipeTimeoutMs) == n) return true;
+      bool peerGone = false;
+      if (pipe->write(frame.data(), n, pipeTimeoutMs, &peerGone) == n) return true;
+      connected_ = false; // no more sends
+      // What the peer sent before it went is still to be read: the
+      // connection's thread reads it, finds the end and reports the loss.
+      // Closed here, by a ping that failed while a handler was still busy,
+      // a worker's last results were lost with every send reported good.
+      if (peerGone) return false;
       // Not the whole frame -- and not necessarily none of it: a write that
       // timed out after the peer had taken the start of it says nothing was
       // written (see NamedPipe::write). The peer then reads whatever is
@@ -1022,7 +1136,6 @@ private:
       // nobody sent. Framing cannot be repaired, so the connection ends at
       // both ends: closed, the peer sees the pipe go, and this side's thread
       // reports the loss.
-      connected_ = false;
       pipe->close();
       return false;
     }
@@ -1073,11 +1186,15 @@ private:
       std::lock_guard<std::mutex> lock(transportMutex_);
       socket_ = std::move(socket);
       pipe_ = std::move(pipe);
+      stop_ = false;
+      abandoned_ = false;
+      lostNotified_ = false;
+      madeNotified_ = false;
+      // Connected already, unless it is a created pipe: a send made as soon as
+      // connectToPipe() had returned true was refused until the new thread ran.
+      madeByCaller_ = socket_ || (pipe_ && pipe_->isConnected());
+      connected_ = madeByCaller_;
     }
-    stop_ = false;
-    abandoned_ = false;
-    lostNotified_ = false;
-    madeNotified_ = false;
     // The new thread waits until thread_ holds it. A connectionMade() that
     // disconnected at once read thread_ -- joinable()? -- while this thread
     // was still moving the new one into it: a data race, and the callback
@@ -1115,12 +1232,12 @@ private:
   void run() {
     // A created pipe has no peer yet: wait for one, stoppably.
     if (pipe_) {
-      while (!stop_.load() && !pipe_->waitForConnection(100)) {
+      while (!madeByCaller_ && !stop_.load() && !pipe_->waitForConnection(100)) {
         if (!pipe_->isOpen()) return;
       }
       if (stop_.load()) return;
     }
-    connected_ = true;
+    if (!madeByCaller_) connected_ = true; // or it is, unless a first send has failed since
     madeNotified_ = true;
     // Expired after a callback that deleted this, when nothing here may be
     // read any more -- `stop_` least of all.
@@ -1172,6 +1289,7 @@ private:
   // thread while another may be releasing it.
   std::shared_ptr<StreamingSocket> socket_;
   std::shared_ptr<NamedPipe> pipe_;
+  bool madeByCaller_ = false; // connected before thread_ started, which only reads it
   std::thread thread_;
   std::atomic<bool> assigned_{false}; // thread_ holds the running thread (see start)
   std::atomic<std::thread::id> threadId_{std::thread::id()};
@@ -1294,6 +1412,11 @@ const int kDefaultWorkerTimeoutMs = 8000;
  * The connection both halves use: a type byte in front of every message,
  * pings every quarter of the timeout, and a watchdog that drops the
  * connection when nothing -- not even a ping -- has arrived for the timeout.
+ *
+ * The silence is counted in the watchdog's own rounds, not as the time since
+ * the last message: that time runs on while the computer sleeps, and on waking
+ * the first of the two processes to look dropped a healthy other. However long
+ * this process stood still, it is one round.
  */
 class KeepAliveConnection final : public InterprocessConnection {
 public:
@@ -1381,19 +1504,22 @@ public:
 
 private:
   void ping() {
+    const int roundsPerTimeout = 4;
+    const std::chrono::milliseconds round((std::max)(10, timeoutMs_ / roundsPerTimeout));
+    int silentRounds = 0;
     std::unique_lock<std::mutex> lock(pingMutex_);
     for (;;) {
-      pingWake_.wait_for(lock, std::chrono::milliseconds((std::max)(10, timeoutMs_ / 4)), [this] { return pingStop_; });
+      pingWake_.wait_for(lock, round, [this] { return pingStop_; });
       if (pingStop_) return;
       lock.unlock();
       const uint8_t message = kPingMessage;
       sendMessage(&message, 1);
       // Read in this order: a handler that ends in between has been heard
       // from by the time it is no longer busy.
-      const auto now = std::chrono::steady_clock::now();
       const bool busy = ownHandlerMayBeSlow && inHandler_.load();
-      const auto silent = now - lastHeard();
-      if (!busy && isConnected() && silent > std::chrono::milliseconds(timeoutMs_)) {
+      if (heard_.exchange(false) || busy) silentRounds = 0;
+      else ++silentRounds;
+      if (silentRounds >= roundsPerTimeout && isConnected()) {
         // It has hung. The connection's own thread reports the loss; this
         // one must not wait for that thread, which may be waiting for it.
         abandon();
@@ -1403,12 +1529,9 @@ private:
     }
   }
 
-  void heard() { lastHeard_.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
-  std::chrono::steady_clock::time_point lastHeard() const {
-    return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(lastHeard_.load()));
-  }
+  void heard() { heard_ = true; }
 
-  std::atomic<std::chrono::steady_clock::rep> lastHeard_{0};
+  std::atomic<bool> heard_{false}; // since the watchdog last looked
   std::atomic<bool> inHandler_{false};
   std::shared_ptr<char> handlerLifetime_ = std::make_shared<char>('\0');
   int timeoutMs_ = kDefaultWorkerTimeoutMs;
@@ -1463,6 +1586,8 @@ public:
    * same time is the silence that counts as a hang, and a worker given the
    * same timeout may spend no longer than it in one handler (see
    * ChildProcessWorker::handleMessageFromCoordinator).
+   * The worker's first message may be handled before this has returned, and
+   * can be answered from there.
    * streamFlags as ChildProcess::start; 0 sends its output nowhere.
    */
   bool launchWorkerProcess(const std::string& executableToLaunch, const std::string& commandLineUniqueID,
@@ -1482,13 +1607,31 @@ public:
     const std::string pipeName = "sonore-ipc-" + uuidToString(makeUuid());
     auto connection = std::make_shared<ipcdetail::KeepAliveConnection>();
     connection->ownHandlerMayBeSlow = true;
-    std::mutex madeMutex;
-    std::condition_variable madeSignal;
-    bool made = false;
-    connection->onMade = [&] {
-      std::lock_guard<std::mutex> lock(madeMutex);
-      made = true;
-      madeSignal.notify_all();
+    // Shared with the connection's thread, which has the worker to itself as
+    // soon as it is connected.
+    struct Launch {
+      std::mutex mutex;
+      std::condition_variable signal;
+      bool made = false, givenUp = false;
+      std::unique_ptr<ChildProcess> child = std::make_unique<ChildProcess>();
+    };
+    const auto launch = std::make_shared<Launch>();
+    // All of it before the first message is read: a handler that answered the
+    // worker's "ready" while this function was still on its way out found no
+    // connection, and the worker waited for ever for its first job. (Weak, or
+    // the connection would own itself.)
+    connection->onMade = [this, launch, timeout, weak = std::weak_ptr<ipcdetail::KeepAliveConnection>(connection)] {
+      std::lock_guard<std::mutex> lock(launch->mutex);
+      const auto made = weak.lock();
+      if (launch->givenUp || !made) return;
+      made->startPinging(timeout);
+      {
+        std::lock_guard<std::mutex> own(mutex_);
+        connection_ = made;
+        child_ = std::move(launch->child);
+      }
+      launch->made = true;
+      launch->signal.notify_all();
     };
     connection->onMessage = [this](const std::vector<uint8_t>& m) { handleMessageFromWorker(m); };
     connection->onLost = [this] {
@@ -1498,32 +1641,27 @@ public:
 
     std::vector<std::string> arguments{executableToLaunch, commandLineUniqueID + ":" + pipeName};
     arguments.insert(arguments.end(), extraArguments.begin(), extraArguments.end());
-    auto child = std::make_unique<ChildProcess>();
-    if (!child->start(arguments, streamFlags)) return false;
+    {
+      std::lock_guard<std::mutex> lock(launch->mutex);
+      launch->givenUp = !launch->child->start(arguments, streamFlags);
+      if (launch->givenUp) return false;
+    }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
-    bool connected = false;
     {
-      std::unique_lock<std::mutex> lock(madeMutex);
-      while (!made && std::chrono::steady_clock::now() < deadline) {
-        madeSignal.wait_for(lock, std::chrono::milliseconds(50));
-        if (!made && !child->isRunning()) break; // it exited without connecting
+      std::unique_lock<std::mutex> lock(launch->mutex);
+      while (!launch->made && std::chrono::steady_clock::now() < deadline) {
+        launch->signal.wait_for(lock, std::chrono::milliseconds(50));
+        if (!launch->made && !launch->child->isRunning()) break; // it exited without connecting
       }
-      connected = made;
+      if (launch->made) return true;
+      launch->givenUp = true; // one that connects from here on is too late
     }
-    if (!connected) {
-      killing_ = true;
-      connection.reset();
-      child->kill();
-      killing_ = false;
-      return false;
-    }
-    connection->onMade = nullptr; // the locals it captured are going
-    connection->startPinging(timeout);
-    std::lock_guard<std::mutex> lock(mutex_);
-    connection_ = std::move(connection);
-    child_ = std::move(child);
-    return true;
+    killing_ = true;
+    connection.reset();
+    launch->child->kill();
+    killing_ = false;
+    return false;
   }
 
   /** Tells the worker to quit, then makes sure: a worker that has not gone
