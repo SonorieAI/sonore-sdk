@@ -321,14 +321,15 @@ struct SavedDrawState {
  * A GL context attached to a component in a native editor.
  *
  * Configure it (renderer, pixel format, version, threading), then attachTo the
- * component and the native window it is shown in -- the editor's own handle,
- * NativeWindow::handle() or NativeEditor::handle(). detach() before the
+ * component and the native window it is shown in: in a plugin's editor
+ * AudioProcessorEditor::nativeWindow(), from its editorTick(); in a window of
+ * your own that window's handle(). detach() before the
  * component goes away; the destructor detaches too, which covers a context
  * held as a member of the component it draws.
  *
  * On X11 there is no clock the surface can own: call tick() from the editor's
- * own tick, as the native editor's peer does for itself. Windows and macOS
- * tick the surface from a timer of its own.
+ * own editorTick(). Windows and macOS tick the surface from a timer of its
+ * own, and one more there does no harm.
  */
 class OpenGLContext {
 public:

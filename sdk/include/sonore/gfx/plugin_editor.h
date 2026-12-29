@@ -1059,6 +1059,25 @@ public:
     const int n = (int) box.items().size();
     if (n > 0) box.setSelectedIndex((box.selectedIndex() + 1) % n);
   }
+
+  /**
+   * [main-thread] The window this editor is shown in, as the platform knows it:
+   * an HWND, an NSView, an X Window in a pointer. It is what
+   * OpenGLContext::attachTo, MetalContext::attachTo,
+   * HWNDComponent::setParentWindow, NSViewComponent::setParentView and
+   * XEmbedComponent::setParentWindow want.
+   *
+   * Null in the constructor, where there is no window yet, in the destructor,
+   * where there is none any more, and with no window at all (a test, a headless
+   * render). So attach from editorTick, the first time that it is not null.
+   * What is attached needs no undoing before the window closes: each of those
+   * hears of that itself.
+   */
+  void* nativeWindow() const { return onNativeWindow ? onNativeWindow() : nullptr; }
+
+  /** Set by the window around the editor: what nativeWindow() answers. Asked
+   *  each time, since a host may take its window away with the editor in it. */
+  std::function<void*()> onNativeWindow;
 };
 
 } // namespace gfx

@@ -9,6 +9,7 @@
 // It runs offscreen -- the window is created without WS_VISIBLE -- so it does
 // not flash up during a build.
 #include <sonore/gfx/native_editor.h>
+#include <sonore/gfx/native_embed.h>
 #include <sonore/gfx/system_font.h>
 #include <sonore/gfx/popup.h>
 #include <sonore/gfx/text_editor.h>
@@ -2796,6 +2797,20 @@ int main() {
         Sleep(10);
       }
       check(made->ticks >= 3, "editorTick runs on the window's clock");
+      check(made->nativeWindow() && made->nativeWindow() == editor.handle(),
+            "it knows the window it is in, for what draws or sits there itself");
+      const HWND guest = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 20, 20, nullptr, nullptr,
+                                         GetModuleHandleW(nullptr), nullptr);
+      {
+        HWNDComponent embedded;
+        made->addChild(&embedded);
+        embedded.setBounds({150.0f, 10.0f, 40.0f, 30.0f});
+        embedded.setHWND(guest);
+        embedded.setParentWindow(made->nativeWindow());
+        check(GetParent(guest) == (HWND) editor.handle(), "...as a window embedded in it does");
+        made->removeChild(&embedded);
+      }
+      DestroyWindow(guest);
       editor.setSize(420, 260);
       check(made->bounds().w == 420.0f && made->bounds().h == 260.0f,
             "a host's resize reaches the plugin's editor");

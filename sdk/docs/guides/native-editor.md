@@ -238,6 +238,131 @@ hold peaks, show the input faint behind the output, and draw an equaliser's
 response over the top (`setCurve`). Every colour defaults to the look and
 feel's.
 
+## OpenGL, Metal and native views
+
+`sonore::gfx::OpenGLContext` (`gfx/opengl.h`: Windows, macOS, Linux) and
+`sonore::gfx::MetalContext` (`gfx/metal.h`: macOS) draw over one component of
+an editor. `HWNDComponent`, `NSViewComponent` and `XEmbedComponent`
+(`gfx/native_embed.h`) are components that hold somebody else's window. All of
+them need the window that your editor is in, and `nativeWindow()` names it: an
+`HWND`, an `NSView` or an X window, in every format and in the standalone.
+
+It is null in the editor's constructor and destructor, when there is no window,
+and in a test without one. So attach from `editorTick()`, the first time that
+it is not null:
+
+```cpp
+// test-run
+#define SONORE_NUM_PARAMS 1
+#include <sonore/dsp.h>
+#include <sonore/gfx/opengl.h>
+#include <sonore/gfx/plugin_editor.h>
+
+#include <atomic>
+#include <memory>
+
+namespace gfx = sonore::gfx;
+
+struct SonoreDsp {
+  sonore::Smooth gainSm;
+
+  void prepare(const sonore::ProcessSpec& spec) {
+    gainSm.setup((float) spec.sampleRate, 20.0f);
+    gainSm.snap(1.0f);
+  }
+
+  void process(sonore::AudioBlock<float>& io, const float* p) {
+    for (size_t i = 0; i < io.getNumSamples(); ++i) {
+      const float g = gainSm.next(p[0]);
+      for (size_t c = 0; c < io.getNumChannels(); ++c) io.getChannelPointer(c)[i] *= g;
+    }
+  }
+
+  std::unique_ptr<gfx::AudioProcessorEditor> createEditor(const gfx::EditorHost& host);
+};
+
+#include <sonore/plugin.h>
+
+static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
+    {"gain", "Gain", "", 0.0f, 1.0f, 1.0f},
+};
+
+class GlowEditor : public gfx::AudioProcessorEditor, private gfx::OpenGLRenderer {
+public:
+  explicit GlowEditor(const gfx::EditorHost& host) : gain_(slider_, kParamTable[0], 0, host) {
+    addChild(&glow_);
+    addChild(&slider_);
+    gl_.setRenderer(this);
+    setSize(320.0f, 240.0f);
+  }
+  ~GlowEditor() override { gl_.detach(); }
+
+  void editorTick(double) override {
+    gain_.sync();
+    level_ = slider_.value();
+    if (!attached_ && nativeWindow()) {
+      attached_ = true; // once: a machine with no OpenGL says no every time
+      if (!gl_.attachTo(glow_, nativeWindow())) glow_.setText(gl_.lastError());
+    }
+    gl_.triggerRepaint();
+    gl_.tick(); // the clock on Linux; Windows and macOS have their own as well
+  }
+
+  void paint(gfx::Graphics& g) override { g.fillAll(lookAndFeel().background()); }
+
+  void resized() override {
+    const gfx::Rect r = localBounds();
+    glow_.setBounds({10.0f, 10.0f, r.w - 20.0f, r.h - 60.0f});
+    slider_.setBounds({10.0f, r.h - 40.0f, r.w - 20.0f, 30.0f});
+  }
+
+private:
+  // On the context's own thread, so what they read is atomic.
+  void newOpenGLContextCreated() override {}
+  void renderOpenGL() override {
+    gfx::OpenGLHelpers::clear(gfx::Colour((uint8_t) (255.0f * level_), 60, 20));
+  }
+  void openGLContextClosing() override {}
+
+  gfx::Label glow_;
+  gfx::Slider slider_{gfx::Slider::Style::LinearHorizontal};
+  gfx::SliderAttachment gain_;
+  std::atomic<float> level_{1.0f};
+  bool attached_ = false;
+  gfx::OpenGLContext gl_;
+};
+
+inline std::unique_ptr<gfx::AudioProcessorEditor> SonoreDsp::createEditor(const gfx::EditorHost& host) {
+  return std::unique_ptr<gfx::AudioProcessorEditor>(new GlowEditor(host));
+}
+
+static const sonore::PluginDescriptor kDesc = {
+    "com.mycompany.glow", "Glow", "My Company", "1.0.0",
+    "A gain whose editor lights up with it, in OpenGL.", "",
+    false, kParamTable, SONORE_NUM_PARAMS,
+};
+
+#include <sonore/formats.h>
+```
+
+What the component paints itself, and its children, are drawn over the OpenGL
+picture; where the context could not be made, they are all there is. The
+picture lies over everything else of the editor's in that rectangle, so a panel
+that opens across it has to hide the component first.
+
+A window of somebody else's needs a line in every tick rather than one attach.
+Name the window, then bring what you embed into line with its component:
+
+```cpp
+void editorTick(double) override {
+  embedded_.setParentWindow(nativeWindow()); // NSViewComponent: setParentView()
+  embedded_.updateBounds();
+}
+```
+
+None of these has to be taken out before the window closes: an OpenGL or Metal
+context ends with it, and an embedded window is handed back.
+
 ## LookAndFeel
 
 Appearance lives in a `sonore::gfx::LookAndFeel`, separately from behaviour.

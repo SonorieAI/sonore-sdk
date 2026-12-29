@@ -482,6 +482,7 @@ public:
       if (!custom_->font().isValid()) custom_->setFont(font);
       custom_->setBounds({0.0f, 0.0f, (float) width, (float) height});
       custom_->onOpenComboMenu = [this](ComboBox& box) { openMenuFor(box); };
+      custom_->onNativeWindow = [this]() -> void* { return window_.isOpen() ? window_.handle() : nullptr; };
     } else {
       editor_ = std::unique_ptr<GenericEditor>(new GenericEditor(params, numParams, host, font));
 
