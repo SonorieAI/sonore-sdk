@@ -1036,6 +1036,75 @@ static void testLoadedStateWins() {
           "and nobody is told afterwards of what it replaced");
   }
 
+  // One that loads the file `state` names, as a sampler's does: what it reads
+  // is the state being loaded, and not the one before it.
+  {
+    LinkedRig r(false);
+    r.link.saveState = [](std::vector<uint8_t>& out) {
+      out.assign(1, 0);
+      return true;
+    };
+    r.link.loadState = [&r](const std::vector<uint8_t>&, std::string*) { // which never calls replaceState
+      r.host[r.mode] = 1.0f;
+      return true;
+    };
+    std::string read;
+    r.then = [&](const std::string& id) {
+      if (id != "mode") return;
+      read = r.state.state.getString("sample");
+      r.state.state.setString("read", read);
+    };
+    r.state.state.setString("sample", "old.wav");
+    StateBag session;
+    session.setDouble("param.mode", 1.0);
+    session.setString("sample", "kick.wav");
+    r.state.replaceState(session);
+    check(read == "kick.wav" && r.state.state.getString("read") == "kick.wav",
+          "a listener told of a session's parameter reads that session's state, and keeps what it writes there");
+    r.state.editState("Preset", [&](StateBag& s) {
+      s.setString("sample", "snare.wav");
+      r.state.setParameterValue(r.mode, 2.0f);
+    });
+    read.clear();
+    const bool undone = r.state.undo() && read == "kick.wav";
+    check(undone && r.state.redo() && read == "snare.wav", "...an undone or redone edit's too");
+    r.state.connectToHost(r.link);
+    r.host[r.mode] = 1.0f;
+    r.state.syncFromHost();
+    r.state.state.setString("sample", "kick.wav");
+    const bool loaded = r.state.editWholeState("Whole", [&](std::string*) {
+      r.host[r.mode] = 2.0f;
+      r.state.state.setString("sample", "snare.wav");
+      return true;
+    });
+    read.clear();
+    check(loaded && r.state.undo() && read == "kick.wav", "...and that of a whole state undone");
+  }
+
+  // The user drags a control while the host moves another, whose listener
+  // closes the page the drag is on: the drag ends there, and is a step.
+  for (const bool preset : {false, true}) {
+    LinkedRig r(false);
+    r.state.connectToHost(r.link);
+    r.state.syncFromHost();
+    r.state.beginGesture(r.macro);
+    r.state.setParameterValue(r.macro, 0.5f);
+    r.then = [&](const std::string& id) {
+      if (id == "mode") r.state.endGesture(r.macro);
+    };
+    if (preset) {
+      r.state.editWholeState("Preset", [&](std::string*) {
+        r.host[r.mode] = 1.0f;
+        return true;
+      });
+    } else {
+      r.host[r.mode] = 1.0f;
+      r.state.syncFromHost();
+    }
+    check(r.at(r.macro) == 0.5f && r.history.size() == 1 && r.state.undo() && r.at(r.macro) == 0.0f,
+          preset ? "...or by a preset loaded meanwhile" : "a drag ended by a listener told of the host's change undoes");
+  }
+
   // Four in a ring, each written to by the one before.
   {
     using State = AudioProcessorValueTreeState;

@@ -1039,6 +1039,8 @@ public:
     // Still held for the listeners around a call made from inside one.
     if (--answeringHost_ == 0) std::fill(hostMoved_.begin(), hostMoved_.end(), (char) 0);
     --editDepth_;
+    // A listener may have ended the user's drag, by closing the page it was on.
+    if (gestureDepth_ == 0 && editDepth_ == 0) endStep();
   }
 
   /** [message-thread] Read every parameter back from the host -- automation,
@@ -1187,6 +1189,7 @@ public:
       takeAllFromHost();
     }
     --editDepth_;
+    if (gestureDepth_ == 0 && editDepth_ == 0) endStep(); // a drag a listener ended meanwhile
     if (!done) return false;
     if (undoable) undo_->push(snapshot, label);
     return true;
@@ -1218,8 +1221,9 @@ public:
    * blob's loader does with a control added since the session was saved:
    * keeping whatever the instance had would restore a state nobody saved.
    * Values are not sent to the host, which restored its own parameters from
-   * the same session. Listeners are told once every value is in place, and
-   * what they write to a parameter in answer is dropped: the session decides.
+   * the same session. Listeners are told once every value is in place, `state`
+   * included, and what they write to a parameter in answer is dropped: the
+   * session decides.
    * The undo history starts again here, as the reference's does: undoing past
    * a session load into another session is not an edit.
    *
@@ -1430,16 +1434,9 @@ private:
       // Every parameter is the restored state's, whatever a listener says.
       std::fill(restoreSet_.begin(), restoreSet_.end(), (char) 1);
       if (!link_.loadState || !link_.loadState(*whole, nullptr)) return false;
-      const unsigned mine = applied_;
+      fillState(bag); // before anybody is told, as in applyState()
       syncFromHost();
       takeAllFromHost();
-      if (applied_ != mine) return true; // a listener loaded another
-      state.clear();
-      for (size_t i = 0; i < bag.size(); ++i) {
-        const std::string& key = bag.keyAt(i);
-        if (isReservedKey(key)) continue;
-        state.copyEntry(key.c_str(), bag);
-      }
       return true;
     }
     applyState(bag, /*toHost=*/true);
@@ -1468,8 +1465,8 @@ private:
     }
     if (only.empty()) std::fill(restoreSet_.begin(), restoreSet_.end(), (char) 1);
     else restoreSet_ = only;
-    const unsigned mine = ++applied_;
-    // All of them before anybody is told: a listener sees the whole state, and
+    // All of it before anybody is told: a listener sees the whole state -- one
+    // that loads the file `state` names is not to load the one before -- and
     // one that loads another from inside its call replaces the whole of it.
     for (int i = 0; i < numParameters(); ++i) {
       if (!only.empty() && !only[(size_t) i]) continue;
@@ -1488,13 +1485,16 @@ private:
       }
       if (changed) untold_[(size_t) i] = 1;
     }
-    tellUntold();
-    if (applied_ != mine) return; // a listener loaded another: what follows is that one's
-    // The non-parameter state, likewise: a session's always, an undo step's
+    // The non-parameter state: a session's always, an undo step's
     // only if its edit changed it. Put back wholesale, undoing a knob also
     // undid a sample the plugin had loaded since, or the tab the user had
     // moved to -- which no undo step ever recorded.
-    if (bag.has("@changed") && !bag.has("@state")) return;
+    if (!bag.has("@changed") || bag.has("@state")) fillState(bag);
+    tellUntold();
+  }
+
+  /** `state` as `bag` has it. */
+  void fillState(const StateBag& bag) {
     state.clear();
     for (size_t i = 0; i < bag.size(); ++i) {
       const std::string& key = bag.keyAt(i);
@@ -1565,8 +1565,6 @@ private:
    *  restores. */
   bool restoring_ = false;
   std::vector<char> restoreSet_;
-  /** Counts the states applied, for one to see that another took its place. */
-  unsigned applied_ = 0;
   /** Changed, and the listeners not told yet. */
   std::vector<char> untold_;
   /** The parameter listeners are being told of, or -1. */
