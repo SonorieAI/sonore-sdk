@@ -340,7 +340,7 @@ inline void sendAllNotesOff(Sink& port, double timeSeconds = 0.0) {
 #if defined(_WIN32) && !defined(SONORE_APPLE_SYNTAX_CHECK)
 
 /**
- * A MIDI output port as a Sink: winmm here, ALSA's virtual rawmidi port on
+ * A MIDI output port as a Sink: winmm here, a port in ALSA's sequencer on
  * Linux, a CoreMIDI destination on macOS, with the same calls on each.
  *
  * enumerate(), open() and close() belong to the main thread. send() and
@@ -396,8 +396,10 @@ public:
   }
 
   /** [main-thread] Close whatever was open, then open port `index`, 0-based
-   *  in enumerate()'s order (Linux has one, at 0). False, with error() saying
-   *  why, for no device, an index that is not there, or a port that refused. */
+   *  in enumerate()'s order. On Linux 0 is this program's own port alone, for
+   *  others to connect to, and the synths come after it. False, with error()
+   *  saying why, for no device, an index that is not there, or a port that
+   *  refused. */
   bool open(int index) {
     // Idempotent, as midiin's is: a second open() overwrote the handle and
     // left the first one open -- leaked, and still holding a port that a
@@ -799,8 +801,10 @@ public:
   }
 
   /** [main-thread] Close whatever was open, then open port `index`, 0-based
-   *  in enumerate()'s order (Linux has one, at 0). False, with error() saying
-   *  why, for no device, an index that is not there, or a port that refused. */
+   *  in enumerate()'s order. On Linux 0 is this program's own port alone, for
+   *  others to connect to, and the synths come after it. False, with error()
+   *  saying why, for no device, an index that is not there, or a port that
+   *  refused. */
   bool open(int index) {
     // Idempotent, as midiin's is: a second open() overwrote the handle and
     // left the first one open -- leaked, and still holding a port that a
