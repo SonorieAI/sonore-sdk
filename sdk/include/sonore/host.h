@@ -39,7 +39,9 @@
 
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -338,6 +340,43 @@ inline void closeLib(LibHandle h) {
 }
 inline const char* clapExtension() { return ".clap"; }
 #endif
+
+/** Whether a file that openLib() could not load may load another day as it is:
+ *  it is a library for a process like this one, and what it needs was missing
+ *  or the system held it back; or it could not be read. Not one that is no
+ *  library, or is of the other word size, or is not there. */
+inline bool mayLoadLater(const char* path) {
+  errno = 0;
+  std::FILE* file = path ? ::sonore::pathio::open(path, "rb") : nullptr;
+  if (!file) {
+    if (!path || errno == ENOENT || errno == ENOTDIR) return false;
+#if defined(_WIN32)
+    // A folder does not open here, and that says the same as a file held back.
+    const DWORD is = GetFileAttributesW(::sonore::pathio::widenPath(path).c_str());
+    if (is != INVALID_FILE_ATTRIBUTES && (is & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+#endif
+    return true;
+  }
+  const auto read = [file](long at, unsigned char* to, size_t size) {
+    return std::fseek(file, at, SEEK_SET) == 0 && std::fread(to, 1, size, file) == size;
+  };
+  unsigned char head[5] = {};
+  bool may = read(0, head, sizeof(head));
+#if defined(_WIN32)
+  // MZ, where the PE header is, and in that 0x20b for 64 bits or 0x10b.
+  unsigned char at[4] = {}, pe[26] = {};
+  may = may && std::memcmp(head, "MZ", 2) == 0 && read(0x3c, at, sizeof(at)) && at[3] == 0 &&
+        read((long) (at[0] | at[1] << 8 | at[2] << 16), pe, sizeof(pe)) && std::memcmp(pe, "PE\0\0", 4) == 0 &&
+        pe[24] == 0x0b && pe[25] == (sizeof(void*) == 8 ? 2 : 1);
+#elif defined(__APPLE__)
+  // Mach-O of 64 bits, or one of several processors.
+  may = may && (std::memcmp(head, "\xcf\xfa\xed\xfe", 4) == 0 || std::memcmp(head, "\xca\xfe\xba", 3) == 0);
+#else
+  may = may && std::memcmp(head, "\x7f" "ELF", 4) == 0 && head[4] == (sizeof(void*) == 8 ? 2 : 1);
+#endif
+  std::fclose(file);
+  return may;
+}
 
 // ── A CLAP module's entry, initialised once ──────────────────────────────────
 //
@@ -3849,16 +3888,21 @@ inline void vst3ModuleRelease(LibHandle lib) {
 }
 
 /** Open a .vst3 and read its factory's class list without instantiating
- *  anything. Shared by the scanner and the loader so the two cannot drift. */
+ *  anything. Shared by the scanner and the loader so the two cannot drift.
+ *  False when the module did not start and may another time. */
 template <typename OnClass>
-inline void withVst3Factory(const std::string& path, OnClass&& onClass) {
-  LibHandle lib = openLib(vst3BinaryPath(path).c_str());
-  if (!lib) return;
+inline bool withVst3Factory(const std::string& path, OnClass&& onClass) {
+  const std::string binary = vst3BinaryPath(path);
+  LibHandle lib = openLib(binary.c_str());
+  if (!lib) return !mayLoadLater(binary.c_str());
   const bool entered = vst3ModuleAcquire(lib, path);
+  bool started = entered;
   if (entered) {
     auto getFactory = (Steinberg_IPluginFactory * (*) ()) libSymbol(lib, "GetPluginFactory");
     if (getFactory) {
+      started = false;
       if (Steinberg_IPluginFactory* factory = getFactory()) {
+        started = true;
         const Steinberg_int32 count = (Steinberg_int32) detail::heldCount(
             factory->lpVtbl->countClasses(factory), detail::kMaxPluginsPerFile);
         for (Steinberg_int32 i = 0; i < count; ++i) {
@@ -3876,6 +3920,7 @@ inline void withVst3Factory(const std::string& path, OnClass&& onClass) {
   }
   if (entered) vst3ModuleRelease(lib);
   closeLib(lib);
+  return started;
 }
 
 // ── The COM objects a host has to provide ────────────────────────────────────
@@ -8833,6 +8878,7 @@ private:
   bool settableSymbols(std::vector<std::string>* out) const;
   static constexpr char kStateSymbols[] = "SYMB"; // ahead of the names in a saved state
   static constexpr char kStateBypass[] = "BYPS";  // and of the bypass, after them
+  static constexpr char kStateIds[] = "URID";     // and of what the ids in the values are of
   detail::ParamIdIndex paramIndex_;
   std::vector<detail::Lv2Port> ports_;
   std::map<std::string, LV2_URID> urids_;
@@ -9756,6 +9802,80 @@ inline bool readU32(const uint8_t* data, size_t size, size_t* pos, uint32_t* out
   return true;
 }
 
+/** The atom types with URIDs in their bodies, by their place here. */
+enum : int { kIdsNone = -1, kIdsUrid, kIdsVector, kIdsTuple, kIdsObject, kIdsBlank, kIdsResource, kIdsSequence,
+             kIdsLiteral, kIdsProperty };
+inline int idsInAtom(const std::string& uri) {
+  static const char* const kTypes[] = {LV2_ATOM__URID,     LV2_ATOM__Vector,   LV2_ATOM__Tuple,
+                                       LV2_ATOM__Object,   LV2_ATOM__Blank,    LV2_ATOM__Resource,
+                                       LV2_ATOM__Sequence, LV2_ATOM__Literal,  LV2_ATOM__Property};
+  for (int i = 0; i <= kIdsProperty; ++i)
+    if (uri == kTypes[i]) return i;
+  return kIdsNone;
+}
+
+/** Every URID in the body of an atom: `onId(uint32_t& id)` may change it, and
+ *  answers what the id is as a type, one of the above. None is 0, which says
+ *  there is no URI there. A body that ends early is walked as far as it goes:
+ *  it is a plugin's, or a session file's. */
+template <typename OnId>
+inline void forEachIdInAtom(int type, uint8_t* body, size_t size, const OnId& onId, int depth = 0) {
+  if (type == kIdsNone || depth > 32) return; // no plugin nests them so deep, and a bad file could end the stack
+  const auto idAt = [&](size_t at) {
+    uint32_t id = 0;
+    std::memcpy(&id, body + at, sizeof(id));
+    if (id == 0) return (int) kIdsNone;
+    const int is = onId(id);
+    std::memcpy(body + at, &id, sizeof(id));
+    return is;
+  };
+  // A whole atom with its header. Returns where the next one is.
+  const auto atomAt = [&](size_t at) {
+    uint32_t length = 0;
+    std::memcpy(&length, body + at, sizeof(length));
+    const int is = idAt(at + 4);
+    at += sizeof(LV2_Atom);
+    if (length > size - at) return size;
+    forEachIdInAtom(is, body + at, length, onId, depth + 1);
+    const size_t padded = ((size_t) length + 7u) & ~(size_t) 7u;
+    return padded < size - at ? at + padded : size;
+  };
+  size_t at = 0;
+  if (type == kIdsUrid) {
+    if (size >= sizeof(uint32_t)) idAt(0);
+  } else if (type == kIdsTuple) {
+    while (size - at >= sizeof(LV2_Atom)) at = atomAt(at);
+  } else if (type == kIdsProperty) {
+    if (size < sizeof(LV2_Atom_Property_Body)) return;
+    idAt(0);
+    idAt(4);
+    atomAt(8);
+  } else if (size >= 8) {
+    at = 8; // two words first, in each of the others
+    if (type == kIdsVector) {
+      uint32_t each = 0;
+      std::memcpy(&each, body, sizeof(each));
+      const int is = idAt(4);
+      if (is == kIdsNone || each == 0) return;
+      for (; size - at >= each; at += each) forEachIdInAtom(is, body + at, each, onId, depth + 1);
+    } else if (type == kIdsSequence) {
+      idAt(0); // the unit, then the padding
+      while (size - at >= sizeof(LV2_Atom_Event)) at = atomAt(at + 8);
+    } else if (type == kIdsLiteral) {
+      idAt(0);
+      idAt(4);
+    } else {
+      if (type != kIdsBlank) idAt(0); // the number of a blank node is nobody's URI
+      idAt(4);
+      while (size - at >= sizeof(LV2_Atom_Property_Body)) {
+        idAt(at);
+        idAt(at + 4);
+        at = atomAt(at + 8);
+      }
+    }
+  }
+}
+
 /** One file's triples added to a bundle-wide document, its blank nodes
  *  renamed apart from every other file's.
  *
@@ -9868,6 +9988,30 @@ inline bool Lv2Plugin::saveState(std::vector<uint8_t>& out) const {
     out.insert(out.end(), kStateBypass, kStateBypass + 4);
     detail::appendU32(out, isBypassed() ? 1u : 0u);
   }
+  // A choice kept as an atom:URID is a number too, and so is the type of each
+  // element of an atom:Vector. The values stay as the plugin gave them, for a
+  // build that knows no more; what the numbers in them stand for goes here.
+  std::map<uint32_t, std::pair<std::string, int>> ids;
+  for (StateProperty& p : properties)
+    detail::forEachIdInAtom(detail::idsInAtom(uriFor(p.type)), p.value.data(), p.value.size(), [&](uint32_t& id) {
+      const auto added = ids.insert({id, {std::string(), (int) detail::kIdsNone}});
+      if (added.second) {
+        added.first->second.first = uriFor(id);
+        added.first->second.second = detail::idsInAtom(added.first->second.first);
+      }
+      return added.first->second.second;
+    });
+  for (auto it = ids.begin(); it != ids.end();) it = it->second.first.empty() ? ids.erase(it) : std::next(it);
+  if (!ids.empty()) {
+    out.insert(out.end(), kStateIds, kStateIds + 4);
+    detail::appendU32(out, (uint32_t) ids.size());
+    for (const auto& id : ids) {
+      const std::string& uri = id.second.first;
+      detail::appendU32(out, id.first);
+      detail::appendU32(out, (uint32_t) uri.size());
+      out.insert(out.end(), uri.begin(), uri.end());
+    }
+  }
   return true;
 }
 
@@ -9954,6 +10098,29 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     if (!detail::readU32(data, size, &pos, &bypassed) || bypassed > 1) return false;
     knowsBypass = true;
   }
+  // The ids in the values, each with the URI it was of. A session from before
+  // they were saved has none, and its values are left as they are.
+  struct SavedId {
+    std::string uri;
+    int type;
+    LV2_URID now;
+  };
+  std::map<uint32_t, SavedId> ids;
+  if (hasProperties && size - pos >= 4 && std::memcmp(data + pos, kStateIds, 4) == 0) {
+    pos += 4;
+    uint32_t named = 0;
+    if (!detail::readU32(data, size, &pos, &named)) return false;
+    for (uint32_t i = 0; i < named; ++i) {
+      uint32_t id = 0, length = 0;
+      if (!detail::readU32(data, size, &pos, &id) || !detail::readU32(data, size, &pos, &length) ||
+          length > size - pos)
+        return false;
+      std::string uri((const char*) data + pos, length);
+      pos += length;
+      const int type = detail::idsInAtom(uri);
+      if (!uri.empty()) ids.insert({id, SavedId{std::move(uri), type, 0}});
+    }
+  }
 
   presetAt_ = -1;
   detail::dropValues(edits_); // what the plugin said of them until now
@@ -9979,6 +10146,15 @@ inline bool Lv2Plugin::loadState(const uint8_t* data, size_t size) {
     sp.key = mapUri(this, p.key.c_str());
     sp.type = p.type.empty() ? 0 : mapUri(this, p.type.c_str());
     sp.value.assign(data + p.at, data + p.at + p.length);
+    // Mapped when one is met, not all that the file names.
+    if (!ids.empty())
+      detail::forEachIdInAtom(detail::idsInAtom(p.type), sp.value.data(), sp.value.size(), [&](uint32_t& id) {
+        const auto saved = ids.find(id);
+        if (saved == ids.end()) return (int) detail::kIdsNone;
+        if (saved->second.now == 0) saved->second.now = mapUri(this, saved->second.uri.c_str());
+        id = saved->second.now;
+        return saved->second.type;
+      });
     restored.push_back(std::move(sp));
   }
   applyState(std::move(restored), /*whole=*/true);
@@ -11144,10 +11320,13 @@ public:
   /** Open one library and describe every plugin in it. Runs the library's
    *  code -- its static constructors and the entry point -- which is why a
    *  caller that scans should go through scanFilesCached and its dead man's
-   *  switch. Empty for a file that is not a LADSPA library. */
-  static std::vector<PluginDescription> describe(const std::string& path) {
+   *  switch. Empty for a file that is not a LADSPA library, and for one that
+   *  did not load; `started`, if given, is false for one that may load another
+   *  time, when what it needs is there. */
+  static std::vector<PluginDescription> describe(const std::string& path, bool* started = nullptr) {
     std::vector<PluginDescription> found;
     detail::LibHandle lib = detail::openLib(path.c_str());
+    if (started) *started = lib || !detail::mayLoadLater(path.c_str());
     if (!lib) return found;
     auto entry = (ladspa::DescriptorFunction) detail::libSymbol(lib, ladspa::kEntryPointName);
     // A library that exports a thousand plugins exists; one that claims
@@ -11506,15 +11685,15 @@ inline std::vector<std::string> installedPluginFiles(const std::string& format =
   return out;
 }
 
-/** Open ONE file and describe whatever plugins are inside it.
- *
- *  This is the dangerous call: it runs the file's own code. An empty result
- *  means the file is not a plugin this host understands, which is not an
- *  error and is not reported -- a scan that surfaces every unrelated file it
- *  walked past is a scan nobody reads. */
-inline std::vector<PluginDescription> describeFile(const std::string& given) {
+namespace detail {
+/** describeFile(), and whether the file's code could be asked. `started` is
+ *  false for a plugin that did not load, or refused to start, and may another
+ *  time without the file having changed: a library it needs is installed, the
+ *  user has allowed it. Its empty answer is then not one to keep. */
+inline std::vector<PluginDescription> describeFile(const std::string& given, bool& started) {
   const std::string path = detail::withoutTrailingSlash(given);
   std::vector<PluginDescription> found;
+  started = true;
   const bool isClap = detail::hasExtension(path, ".clap");
   const bool isVst3 = detail::hasExtension(path, ".vst3");
   const bool isLv2 = detail::hasExtension(path, ".lv2");
@@ -11526,10 +11705,15 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
   if (isComponent) return describeAudioUnitBundle(path);
 
   if (isClap) {
-    detail::LibHandle lib = detail::openLib(clapBinaryPath(path).c_str());
-    if (!lib) return found;
+    const std::string binary = clapBinaryPath(path);
+    detail::LibHandle lib = detail::openLib(binary.c_str());
+    if (!lib) {
+      started = !detail::mayLoadLater(binary.c_str());
+      return found;
+    }
     const auto* entry = static_cast<const clap_plugin_entry_t*>(detail::libSymbol(lib, "clap_entry"));
-    if (entry && detail::clapEntryAcquire(entry, path.c_str())) {
+    if (entry) started = detail::clapEntryAcquire(entry, path.c_str());
+    if (entry && started) {
       const auto* factory =
           static_cast<const clap_plugin_factory_t*>(entry->get_factory(CLAP_PLUGIN_FACTORY_ID));
       if (factory) {
@@ -11561,7 +11745,7 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
 
 #if defined(SONORE_HOST_VST3)
   if (isVst3) {
-    detail::withVst3Factory(path, [&](Steinberg_IPluginFactory* factory, const Steinberg_PClassInfo& info) {
+    started = detail::withVst3Factory(path, [&](Steinberg_IPluginFactory* factory, const Steinberg_PClassInfo& info) {
       PluginDescription d;
       d.path = path;
       d.format = "VST3";
@@ -11611,10 +11795,22 @@ inline std::vector<PluginDescription> describeFile(const std::string& given) {
   // other people's DLLs is not a LADSPA folder -- so this is reached only for
   // a file somebody chose, or one LADSPAPluginFormat::filesIn listed.
   if (LADSPAPluginFormat::fileMightContainThisPluginType(path))
-    return LADSPAPluginFormat::describe(path);
+    return LADSPAPluginFormat::describe(path, &started);
   (void) isVst3;
   (void) isLv2;
   return found;
+}
+} // namespace detail
+
+/** Open ONE file and describe whatever plugins are inside it.
+ *
+ *  This is the dangerous call: it runs the file's own code. An empty result
+ *  means the file is not a plugin this host understands, or did not load,
+ *  which is not an error and is not reported -- a scan that surfaces every
+ *  unrelated file it walked past is a scan nobody reads. */
+inline std::vector<PluginDescription> describeFile(const std::string& path) {
+  bool started = true;
+  return detail::describeFile(path, started);
 }
 
 /** Everything in a folder, loaded and described. One implementation, shared

@@ -536,7 +536,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # they do not get sonore_sdk's C++17, and AppleClang's default is C++98: the
   # first macOS build stopped at the first constexpr. Each asks for it itself.
   target_compile_features(ladspa_gain_plugin PRIVATE cxx_std_17)
-  target_include_directories(ladspa_gain_plugin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_include_directories(ladspa_gain_plugin PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${SONORE_SDK_DIR}/third_party/clap/include")
   add_executable(plugin_state_test tests/plugin_state_test.cpp)
   target_link_libraries(plugin_state_test PRIVATE sonore_sdk Threads::Threads)
   add_test(NAME plugin_state COMMAND plugin_state_test $<TARGET_FILE:ladspa_gain_plugin>)

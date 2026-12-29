@@ -28,6 +28,11 @@ the host. `sonore::host::scanDirectoryCached` keeps a
   disk, so a plugin that kills the process is blacklisted on the next run
   instead of killing it again.
 
+A plugin that does not load, or refuses to start, is not one that "has not
+changed": a library it needs may be installed later, or the user may allow it.
+The next scan tries it again. A file that is no library at all, or holds no
+plugin, is left alone until it changes.
+
 Several hosts may use one cache file at the same time: what one blacklists or
 forgives reaches the others. They take turns at writing it by a lock on an empty
 file beside it, `plugins.cache.lock` here, which stays there. The list of plugins
