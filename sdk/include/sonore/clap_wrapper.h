@@ -1846,6 +1846,7 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       inst->midi.addEvent(MidiMessage::noteOn(ch, e->key, MidiMessage::velocityFrom(e->velocity, 1)), time);
       // Every note-on, named or not, so the DSP pairs each with its own.
       inst->noteIdsIn.add(time, e->key, ch, e->note_id);
+      if (e->note_id < 0) inst->expression.noteStarted(e->key, ch);
       if (e->note_id >= 0) {
         // The id's own slot if it has one -- a host may use an id again once
         // the note is released, and two slots under one id would steer an

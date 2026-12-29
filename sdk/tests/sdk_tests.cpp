@@ -20,6 +20,7 @@
 #include <sstream>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <cstdlib>
 #include <string>
@@ -2631,6 +2632,31 @@ static void testNoteModulation() {
   }
   check(count == sonore::ParamModBuffer::kMaxEvents && last == 0.75f,
         "a full modulation buffer keeps the last amount sent to an address rather than dropping it");
+
+  // A note that starts when the buffer is full of other notes' steps, and is
+  // given its amount once: it was dropped, and the note played without it.
+  buffer.clear();
+  sonore::ParamModBuffer::Entry step;
+  for (int i = 0; i < 200; ++i) {
+    step.noteId = i % 7;
+    step.amount = (float) i;
+    step.samplePosition = i * 5;
+    buffer.addEvent(step);
+  }
+  step.noteId = 50;
+  step.amount = -3.0f;
+  step.samplePosition = 990;
+  buffer.addEvent(step);
+  float amounts[8] = {};
+  int at = -1;
+  for (const auto& e : buffer) {
+    if (e.noteId == 50) at = e.samplePosition;
+    amounts[e.noteId == 50 ? 7 : e.noteId] = e.amount;
+  }
+  bool latest = at == 990 && amounts[7] == -3.0f;
+  for (int i = 193; i < 200; ++i) latest = latest && amounts[i % 7] == (float) i;
+  check(latest && buffer.getNumEvents() == sonore::ParamModBuffer::kMaxEvents,
+        "...and a new note's first amount goes in for a step of another's, which still ends on its last");
 }
 
 static void testVoiceAddressing() {
@@ -9273,19 +9299,22 @@ static void testStreamedSampler() {
     b.setSample(&streamed);
     a.noteOn(72);
     b.noteOn(72);
-    renderVoice(a, nullptr, 500);
+    // Past the start of the file, which the voice keeps: frame 18000.
+    renderVoice(a, nullptr, 9500);
+    renderVoice(b, nullptr, 9000);
+    const unsigned long long before = streamer.underrunFrames();
     double heard = 0.0;
     for (const float y : renderVoice(b, nullptr, 500)) heard += std::fabs((double) y);
     char late[170];
     std::snprintf(late, sizeof(late), "a voice whose frames are not there is silent, and 500 frames of "
-                  "that are %llu underruns", (unsigned long long) streamer.underrunFrames());
-    check(heard == 0.0 && streamer.underrunFrames() == 500, late);
+                  "that are %llu underruns", (unsigned long long) streamer.underrunFrames() - before);
+    check(heard == 0.0 && streamer.underrunFrames() == before + 500, late);
 
     // What was missing is not missing for longer than it is: the first frame
     // after the worker has caught up plays, and so does a note started again
     // before the voice had moved on.
     streamer.service((uint64_t) b.position());
-    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) && streamer.underrunFrames() == 500,
+    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) && streamer.underrunFrames() == before + 500,
           "...and it plays from the first frame after the worker has caught up");
     SampleStreamer again;
     again.open(kPath);
@@ -9293,10 +9322,11 @@ static void testStreamedSampler() {
     b.setSample(&streamed);
     a.noteOn(67);
     b.noteOn(67);
+    while (b.position() < 18000.0) b.advance();
     const float missed = b.renderChannel(0);
     again.seek(0);
     b.noteOn(67);
-    check(missed == 0.0f && renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) &&
+    check(missed == 0.0f && renderVoice(a, nullptr, 14000) == renderVoice(b, nullptr, 14000) &&
               again.underrunFrames() == 1,
           "...as does a note started again once it has");
 
@@ -9306,6 +9336,77 @@ static void testStreamedSampler() {
     b.noteOn(67);
     renderVoice(b, nullptr, 20);
     check(again.underrunFrames() == 21, "...and a voice whose file was closed is counted, not only silent");
+  }
+
+  // ── A voice used again after a long note ──────────────────────────────────
+  //
+  // The window has left the start of the file by then, or is held over a loop
+  // further in, and the worker takes a while to hear of the new note and read
+  // its way back. The note played nothing until it had, and came in with a
+  // click in the middle of the wave.
+  for (const bool looping : {false, true}) {
+    SampleData resident;
+    resident.interleaved = source.data();
+    resident.numFrames = kFrames;
+    resident.numChannels = 2;
+    resident.sampleRate = 48000.0;
+    resident.rootNote = 60;
+    resident.looping = looping;
+    resident.loopStart = 40000;
+    resident.loopEnd = 90000;
+    SampleStreamer streamer;
+    streamer.open(kPath);
+    if (looping) streamer.setLoop(resident.loopStart, resident.loopEnd);
+    SampleData streamed = resident;
+    streamed.interleaved = nullptr;
+    streamed.streamer = &streamer;
+    SampleVoice a, b;
+    a.setSampleRate(48000.0);
+    b.setSampleRate(48000.0);
+    a.setSample(&resident);
+    b.setSample(&streamed);
+    streamer.seek(0);
+    bool same = true;
+    for (const int note : {60, 72, 67}) {
+      a.noteOn(note);
+      b.noteOn(note);
+      // The worker comes by only 40 ms into the note.
+      same = same && renderVoice(a, nullptr, 2000) == renderVoice(b, nullptr, 2000);
+      streamer.service((uint64_t) b.position());
+      same = same && renderVoice(a, nullptr, 56000) == renderVoice(b, &streamer, 56000);
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg), "a streamed voice used again after a long note%s plays from its first frame (%llu underrun)",
+                  looping ? " in a loop" : "", (unsigned long long) streamer.underrunFrames());
+    check(same && streamer.underrunFrames() == 0, msg);
+
+    // Another file, shorter than what the voice keeps, then given to it anew.
+    const char* kShort = tempPath("sonore-voice-short.wav");
+    std::vector<float> other(900 * 2);
+    for (size_t i = 0; i < other.size(); ++i) other[i] = (float) i / 2000.0f;
+    check(sonore::writeWav(kShort, other.data(), 900, 2, 48000) && streamer.open(kShort), "...then a short file");
+    resident.interleaved = other.data();
+    resident.numFrames = streamed.numFrames = 900;
+    resident.looping = streamed.looping = false;
+    a.setSample(&resident);
+    streamer.clearLoop();
+    // Before it is given to the voice anew: from the window, and not from the
+    // start the voice kept of the file before.
+    streamer.seek(0);
+    a.noteOn(64);
+    b.noteOn(64);
+    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500), "...plays, and not the start of the one before");
+    b.setSample(&streamed);
+    a.noteOn(64);
+    b.noteOn(64);
+    check(renderVoice(a, nullptr, 2000) == renderVoice(b, &streamer, 2000) && !b.isActive(),
+          "...is played to its end, and nothing of the file before it");
+    streamer.close();
+    b.noteOn(64);
+    double after = 0.0;
+    for (const float y : renderVoice(b, nullptr, 100)) after += std::fabs((double) y);
+    check(after == 0.0, "...and once it is closed, a note is silent");
+    std::remove(kShort);
   }
 
   // ── Transposed, so the read is not one frame per frame ────────────────────
@@ -9936,6 +10037,61 @@ static void testSampleStreaming() {
     check(got == 100, "a read past the end returns what the file had");
     check(streamer.underrunFrames() == 0,
           "and running out of recording is not counted as an underrun");
+  }
+
+  // ── A read that fails, and a disk that comes back ─────────────────────────
+  //
+  // The window took what a read brought and never asked for the rest, so one
+  // read that failed was silence for good in a sample shorter than the
+  // window. The file is cut short here while it is open, and then whole again.
+  {
+    const char* cutPath = tempPath("sonore-stream-cut.wav");
+    std::vector<char> bytes;
+    const auto holds = [&](size_t frames) { // the file, cut to so many of its frames
+      std::ofstream out(cutPath, std::ios::binary | std::ios::trunc);
+      out.write(bytes.data(), (std::streamsize) (bytes.size() - (110000 - frames) * 2 * sizeof(float)));
+    };
+    WavData disk;
+    bool ok = sonore::writeWav(cutPath, whole.samples.data(), 110000, 2, 48000) && readAudioFile(cutPath, &disk);
+    {
+      std::ifstream in(cutPath, std::ios::binary);
+      bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const auto served = [&](SampleStreamer& s, uint64_t from, size_t count) {
+      std::vector<float> got(count * 2);
+      const size_t n = s.read(from, got.data(), count);
+      for (size_t i = 0; i < n * 2; ++i)
+        if (got[i] != disk.samples[(size_t) from * 2 + i]) return (size_t) 0;
+      return n;
+    };
+
+    SampleStreamer streamer;
+    ok = ok && streamer.open(cutPath);
+    holds(20000);
+    streamer.seek(0);
+    for (int i = 0; i < 100; ++i) streamer.service(64 * (uint64_t) i);
+    const size_t cut = served(streamer, 0, 65536);
+    holds(110000);
+    streamer.service(0); // the next note
+    const size_t after = served(streamer, 0, 65536);
+    char msg[200];
+    std::snprintf(msg, sizeof(msg), "a read that came back short is made good by the next note "
+                  "(%zu frames in the window, then %zu)", cut, after);
+    check(ok && cut < 65536 && after == 65536, msg);
+
+    // And the frames held past a loop that ends near its window.
+    streamer.setLoop(40000, 98000);
+    streamer.service(33100); // slides: the window is now 32768 to 98304
+    holds(98304);
+    streamer.service(40000); // in the loop, with little or nothing to be had past the window
+    const size_t few = served(streamer, 98304, SampleStreamer::kTailFrames);
+    holds(110000);
+    for (int i = 1; i < 4; ++i) streamer.service(40000 + 64 * (uint64_t) i);
+    check(streamer.isPinned() && few < SampleStreamer::kTailFrames &&
+              served(streamer, 98304, SampleStreamer::kTailFrames) == SampleStreamer::kTailFrames,
+          "...and so are the frames past a loop's window");
+    streamer.close();
+    std::remove(cutPath);
   }
 
   {
@@ -13454,6 +13610,48 @@ static void testSampler() {
     std::snprintf(line, sizeof(line), "ten fingers end a crowded block on the pressure they last sent (%.3f of 0.76 at least, %d events)",
                   low, out.getNumEvents());
     check(low > 0.75f && out.getNumEvents() == sonore::NoteExpressionBuffer::kMaxEvents, line);
+  }
+  // A note struck in such a block is told its bend once, at its note-on. It
+  // was dropped, and the note stayed out of tune with the chord for as long as
+  // it lasted. The same for a key struck again: with no id, the bend went into
+  // an entry from before the note-on, where only the note before heard it.
+  for (const bool again : {false, true}) {
+    sonore::MidiBuffer in;
+    sonore::MpeDecoder mpe;
+    sonore::NoteExpressionBuffer out;
+    for (int k = 0; k < 10; ++k) in.addEvent(sonore::MidiMessage::noteOn(0, 36 + k, 90), 0);
+    for (int i = 1; i <= 24; ++i) in.addEvent(sonore::MidiMessage::pitchBend(0, 8192 + i * 300), i * 40);
+    const int key = again ? 40 : 60, struck = 980;
+    if (again) in.addEvent(sonore::MidiMessage::noteOff(0, key), 970);
+    in.addEvent(sonore::MidiMessage::noteOn(0, key, 110), struck);
+    mpe.process(in, out);
+    const float want = 24.0f * 300.0f / 8192.0f * 2.0f;
+    float bend[128] = {}, first[128] = {};
+    for (const auto& e : out) {
+      if (e.expression != sonore::kExprTuning || (e.key == key && e.samplePosition < struck)) continue;
+      if (first[e.key] == 0.0f) first[e.key] = e.value;
+      bend[e.key] = e.value;
+    }
+    bool right = std::fabs(bend[key] - want) < 1e-4f;
+    for (int k = 36; k < 46; ++k) right = right && std::fabs(bend[k] - want) < 1e-4f && (k == key || first[k] < 0.1f);
+    check(right && out.getNumEvents() == sonore::NoteExpressionBuffer::kMaxEvents,
+          again ? "a key struck again in a crowded block starts with the wheel where it is"
+                : "a note struck in a crowded block starts with the wheel where it is, and the chord keeps its first step");
+  }
+  // Two hundred strikes of one key, a bend each: what gives way is an
+  // earlier strike's, not the last one's.
+  {
+    sonore::MidiBuffer in;
+    sonore::MpeDecoder mpe;
+    sonore::NoteExpressionBuffer out;
+    for (int i = 0; i < 200; ++i) {
+      in.addEvent(sonore::MidiMessage::pitchBend(0, 8192 + 20 * (i + 1)), i * 5);
+      in.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), i * 5);
+    }
+    mpe.process(in, out);
+    const auto& last = out.end()[-1];
+    check(last.samplePosition == 995 && std::fabs(last.value - 4000.0f / 8192.0f * 2.0f) < 1e-4f,
+          "...and so does the last of two hundred strikes of one key");
   }
 }
 

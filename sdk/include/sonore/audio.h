@@ -838,6 +838,29 @@ inline void forEachInOrder(const MidiBuffer& midi, OnShort&& onShort, OnSysex&& 
   for (; x != midi.sysexEnd(); ++x) onSysex(*x);
 }
 
+namespace detail {
+/**
+ * Which of a full buffer's `count` events to give up for a note that has none
+ * there: a step of a value that has a later one, the latest of them. One that
+ * also has an EARLIER value goes first: the note keeps that until the next
+ * step, where it may have started with the other and would sound without. -1
+ * when no value has a later one. `same` says whether the events at two places
+ * are one note's, for one value.
+ */
+template <typename Same>
+inline int spareEvent(int count, Same same) {
+  int first = -1;
+  for (int i = count - 2; i >= 0; --i) {
+    bool later = false, earlier = false;
+    for (int j = i + 1; j < count && !later; ++j) later = same(i, j);
+    if (!later) continue;
+    for (int j = i - 1; j >= 0 && !earlier; --j) earlier = same(i, j);
+    if (earlier) return i;
+    if (first < 0) first = i;
+  }
+  return first;
+}
+} // namespace detail
 
 /** Per-NOTE expression. A keyboard sends one pitch bend for the whole
  *  instrument; an MPE controller (Osmose, LinnStrument, Seaboard) bends,
@@ -868,7 +891,7 @@ enum NoteExpression : uint8_t {
 class NoteExpressionBuffer {
 public:
   /** The most expression events one block holds; see addEvent() for one more.
-   *  Each is 20 bytes in every instance of every plugin, so a very busy block
+   *  Each is 21 bytes in every instance of every plugin, so a very busy block
    *  -- ten fingers of MPE at 500 Hz are 320 in 1024 frames -- is thinned
    *  rather than held whole. */
   static constexpr int kMaxEvents = 192;
@@ -888,7 +911,10 @@ public:
 
   /** Empty the buffer. No allocation; the wrappers clear the one they hand a
    *  DSP between blocks. */
-  void clear() { count_ = 0; }
+  void clear() {
+    count_ = 0;
+    noSpare_ = false;
+  }
   /** How many events the block holds, 0 to kMaxEvents. */
   int getNumEvents() const { return count_; }
   /** No events this block. */
@@ -897,30 +923,61 @@ public:
   /** Insert `e` keeping frame order; an event at the same frame as others
    *  goes after them. A full buffer keeps the LATEST value, as a
    *  ParamModBuffer does: `e` replaces the last entry for the same note and
-   *  expression, a little early, and is dropped only when there is none. One
-   *  whose value is not a finite number is dropped. No allocation. */
+   *  expression, a little early. With none to replace -- a note that has just
+   *  started -- it takes the place of a step of another note that a later
+   *  value follows, or of a value of a note that noteStarted() says a new
+   *  one has followed, and is dropped only when there is neither. One whose
+   *  value is not a finite number is dropped. No allocation. */
   void addEvent(const Entry& e) {
     // A value that is not a finite number is no expression, from any format:
     // a NaN tuning reached the voice as its bend, and a sampler stopped where
     // it was, holding one frame as a constant level.
     if (!std::isfinite(e.value)) return;
     if (count_ >= kMaxEvents) {
-      for (int i = count_ - 1; i >= 0; --i) {
-        Entry& was = events_[i];
-        if (was.expression == e.expression && was.noteId == e.noteId && was.key == e.key && was.channel == e.channel) {
-          was.value = e.value;
-          return;
-        }
+      int own = count_ - 1;
+      while (own >= 0 && !same(events_[own], e)) --own;
+      if (own >= 0 && newer_[own] == 0) {
+        events_[own].value = e.value;
+        return;
       }
-      return;
+      // Once no value has a later one, none gets one: not looked for again,
+      // or a block of a thousand such events would search for each.
+      int gone = noSpare_ ? -1 : detail::spareEvent(count_, [this](int a, int b) {
+        return newer_[a] == newer_[b] && same(events_[a], events_[b]);
+      });
+      if (gone < 0) {
+        noSpare_ = true;
+        // Then a value of a note that a new one on its key has followed: it is
+        // over, or nearly, and `e`'s has its life ahead of it.
+        for (gone = count_ - 1; gone >= 0 && newer_[gone] == 0;) --gone;
+      }
+      if (gone < 0) return;
+      for (--count_; gone < count_; ++gone) {
+        events_[gone] = events_[gone + 1];
+        newer_[gone] = newer_[gone + 1];
+      }
     }
     int i = count_;
     while (i > 0 && events_[i - 1].samplePosition > e.samplePosition) {
       events_[i] = events_[i - 1];
+      newer_[i] = newer_[i - 1];
       --i;
     }
     events_[i] = e;
+    newer_[i] = 0;
     ++count_;
+  }
+
+  /** A note starts on this key and channel (0-based), and nothing names it by
+   *  an id: what the buffer holds for them so far is an earlier note's. A full
+   *  buffer then puts the new note's values at their own frames, not in the
+   *  place of one from before its note-on, which would never reach it. For
+   *  who fills the buffer, before the note's first value; MpeDecoder calls it
+   *  for the notes in the MIDI. */
+  void noteStarted(int key, int channel) {
+    for (int i = 0; i < count_; ++i)
+      if (events_[i].noteId < 0 && events_[i].key == key && events_[i].channel == channel && newer_[i] < 255)
+        ++newer_[i];
   }
 
   /** The first event, for a range-for over the block in frame order. */
@@ -929,8 +986,14 @@ public:
   const Entry* end() const { return events_ + count_; }
 
 private:
+  static bool same(const Entry& a, const Entry& b) {
+    return a.expression == b.expression && a.noteId == b.noteId && a.key == b.key && a.channel == b.channel;
+  }
+
   Entry events_[kMaxEvents];
+  uint8_t newer_[kMaxEvents] = {}; // notes that have started on the event's key since: noteStarted()
   int count_ = 0;
+  bool noSpare_ = false; // full, and no value in it has a later one
 };
 
 /**
@@ -1067,8 +1130,8 @@ private:
  */
 class ParamModBuffer {
 public:
-  /** The most modulation events one block holds; addEvent() drops the
-   *  newest past it. */
+  /** The most modulation events one block holds; see addEvent() for one
+   *  more. */
   static constexpr int kMaxEvents = 128;
 
   /** One parameter's offset for one note, at a frame within the block. A
@@ -1084,7 +1147,10 @@ public:
   };
 
   /** Empty the buffer. No allocation. */
-  void clear() { count_ = 0; }
+  void clear() {
+    count_ = 0;
+    noSpare_ = false;
+  }
   /** How many events the block holds, 0 to kMaxEvents. */
   int getNumEvents() const { return count_; }
   /** No events this block. */
@@ -1092,19 +1158,26 @@ public:
 
   /** Insert `e` keeping frame order, after any others at the same frame. A
    *  full buffer keeps the LATEST amount: `e` replaces the last entry for the
-   *  same parameter and note address, a little early, and is dropped only
-   *  when there is none -- a host that modulates densely ends the block on
-   *  the value it last sent. No allocation. */
+   *  same parameter and note address, a little early -- a host that modulates
+   *  densely ends the block on the value it last sent. With none to replace,
+   *  for a note that has just started, it takes the place of a step of
+   *  another address that a later amount follows, and is dropped only when
+   *  there is no such step. No allocation. */
   void addEvent(const Entry& e) {
     if (count_ >= kMaxEvents) {
       for (int i = count_ - 1; i >= 0; --i) {
-        Entry& was = events_[i];
-        if (was.param == e.param && was.noteId == e.noteId && was.key == e.key && was.channel == e.channel) {
-          was.amount = e.amount;
-          return;
-        }
+        if (!same(events_[i], e)) continue;
+        events_[i].amount = e.amount;
+        return;
       }
-      return;
+      // Once no amount has a later one, none gets one: not looked for again,
+      // or a block of a thousand such events would search for each.
+      int gone = noSpare_ ? -1 : detail::spareEvent(count_, [this](int a, int b) { return same(events_[a], events_[b]); });
+      if (gone < 0) {
+        noSpare_ = true;
+        return;
+      }
+      for (--count_; gone < count_; ++gone) events_[gone] = events_[gone + 1];
     }
     int i = count_;
     while (i > 0 && events_[i - 1].samplePosition > e.samplePosition) {
@@ -1121,8 +1194,13 @@ public:
   const Entry* end() const { return events_ + count_; }
 
 private:
+  static bool same(const Entry& a, const Entry& b) {
+    return a.param == b.param && a.noteId == b.noteId && a.key == b.key && a.channel == b.channel;
+  }
+
   Entry events_[kMaxEvents];
   int count_ = 0;
+  bool noSpare_ = false; // full, and no amount in it has a later one
 };
 
 /** One Registered or Non-Registered Parameter, once it has been assembled. */
@@ -1911,6 +1989,7 @@ private:
    *  that starts its notes first finds the voice. A bend of nothing is the
    *  note's own default and is not sent. */
   void startNote(int channel, int key, int samplePosition, NoteExpressionBuffer& out) const {
+    out.noteStarted(key, channel);
     NoteExpressionBuffer::Entry e;
     e.key = (int16_t) key;
     e.channel = (int16_t) channel;
