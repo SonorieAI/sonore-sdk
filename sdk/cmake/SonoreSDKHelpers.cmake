@@ -122,9 +122,10 @@ endfunction()
 # definition put on GainLV2 reached the plugin and not the generator, whose
 # TTL then numbered other ports than the binary had, and a host crashed; one
 # put on Gain compiled nothing at all. So what the project puts on NAMED --
-# definitions, include folders, compile options and features, libraries and
-# their folders, before or after this -- goes on COMPILED as well. Read when
-# the build files are written, as the project sets them after the helper ran.
+# definitions, include folders, compile options and features, link options,
+# libraries and their folders, before or after this -- goes on COMPILED as well.
+# Read when the build files are written, as the project sets them after the
+# helper ran.
 #
 # Not what these helpers put there themselves: which format it is, and the
 # page's header, which is generated for one target (see sonore_add_ui).
@@ -139,8 +140,9 @@ function(_sonore_same_settings NAMED COMPILED SCOPE)
   _sonore_same_libraries(${NAMED} ${COMPILED} ${SCOPE})
 endfunction()
 
-# The libraries and their folders alone, for a target that links the object and
-# compiles nothing.
+# What the linker is given alone, for a target that links the object and compiles
+# nothing. The options too: -fsanitize=undefined is one of both, and a VST3 of
+# code compiled with it, linked without it, built on Linux and did not load.
 function(_sonore_same_libraries NAMED LINKED SCOPE)
   # NAMED links the object itself, which must not link itself in turn. Unlike
   # the other properties, this one is handed over with its expressions unread,
@@ -149,6 +151,10 @@ function(_sonore_same_libraries NAMED LINKED SCOPE)
   target_link_libraries(${LINKED} ${SCOPE}
     "$<FILTER:$<TARGET_GENEX_EVAL:${NAMED},$<TARGET_PROPERTY:${NAMED},LINK_LIBRARIES>>,EXCLUDE,^${_objects}$>")
   target_link_directories(${LINKED} ${SCOPE} "$<TARGET_PROPERTY:${NAMED},LINK_DIRECTORIES>")
+  # Not what a module exports, which each has of its own (_sonore_plugin_exports),
+  # nor the name of a file the linker writes, which they would all write.
+  target_link_options(${LINKED} ${SCOPE}
+    "$<FILTER:$<TARGET_PROPERTY:${NAMED},LINK_OPTIONS>,EXCLUDE,version-script|exported_symbol|-Bsymbolic|-Map|[/-]([Mm][Aa][Pp]|[Pp][Dd][Bb]|[Ii][Mm][Pp][Ll][Ii][Bb]):>")
 endfunction()
 
 # ── What a Mac bundle is called ──────────────────────────────────────────────
@@ -1091,11 +1097,17 @@ endfunction()
 # UI_DIR (and UI_ENTRY) is sonore_add_ui() on each of those compiles: the
 # shared object, and AUv3's and AAX's own.
 #
-# A definition, an include folder, a compile option or a library put on <name>
-# afterwards -- target_compile_definitions(MyPlugin PRIVATE PRO=1) -- goes to
+# A definition, an include folder, a compile or link option or a library put on
+# <name> afterwards -- target_compile_definitions(MyPlugin PRIVATE PRO=1) -- goes to
 # all of those compiles too, so <name> has to be the CLAP's, the VST3's, the
 # AU's or the LV2's target. On another of those four it reaches no code, as the
 # object is all of theirs; on the AUv3's or the AAX's it is for that one alone.
+#
+# The exception is an INTERFACE library that has source files. CMake compiles
+# those in every target that links the library, so on <name> its functions are
+# in the object and in each format again, and nothing links. It goes on the
+# object, <name>_objects (and on the AUv3's and the AAX's target, when there is
+# one), and not into link_libraries() before the call.
 #
 # BUNDLE_ID is who the bundles are to macOS: the Audio Units take it as it is,
 # and the CLAP, the VST3 and the AAX with .clap, .vst3 and .aax after it.

@@ -615,8 +615,8 @@ the same `plugin.cpp` becomes whichever format the target is. `VERSION` in
 Audio Unit; CLAP, VST3 and LV2 report the descriptor's `version`, so keep the two
 the same.
 
-**Definitions, include folders and libraries of your own** go on the target
-that has the plugin's name, after the call that makes it:
+**Definitions, include folders, options and libraries of your own** go on the
+target that has the plugin's name, after the call that makes it:
 
 ```cmake
 target_compile_definitions(MyPlugin PRIVATE MY_EDITION=2)
@@ -632,7 +632,18 @@ standalone and `sonore_add_rt_test()` compile the source on their own and take t
 settings; what everything shares is shorter as `add_compile_definitions()`,
 `include_directories()` and `link_libraries()` before the calls, which also serves
 a phone, where there is no `MyPlugin` target. Name every source file in `SOURCES`.
-On Linux a static library needs `POSITION_INDEPENDENT_CODE ON`.
+On Linux a static library needs `POSITION_INDEPENDENT_CODE ON`. A link option that
+names a file to write (a map, a PDB) stays with the one target it is put on.
+
+An `INTERFACE` library that has source files (`target_sources(mylib INTERFACE dsp.cpp)`)
+is the exception. CMake compiles its files again in every target that links it, so
+on `MyPlugin`, or in `link_libraries()`, each function is there twice and no format
+links. Put it on the object the formats share, and on the AUv3 and the AAX, which
+have none, if you build them:
+
+```cmake
+target_link_libraries(MyPlugin_objects PRIVATE mylib)
+```
 
 `BUNDLE_ID` is what macOS knows a bundle by: an installer updates the bundle with
 the same one. `sonore_add_plugin` gives it to the Audio Units as it is, and to
