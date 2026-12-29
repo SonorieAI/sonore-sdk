@@ -1423,16 +1423,16 @@ void testHttp(const std::string& dir) {
             echoedHeaders.find("x-other: a b") != std::string::npos && echoedHeaders.find("x-third: 3") != std::string::npos,
         "extra request headers arrive at the server");
   {
-    // Two of one name, and one with nothing in it. A backend may send the two
-    // as one line, joined as HTTP says.
+    // Two of one name, and two with nothing in them, or a blank. A backend may
+    // send the two as one line, joined as HTTP says.
     const std::string got = fetch(URL(base + "/headers"),
                                   Options().withExtraHeader("X-Two", "1").withExtraHeader("X-Two", "2")
                                       .withExtraHeader("Cookie", "a=1").withExtraHeader("Cookie", "b=2")
-                                      .withExtraHeader("X-Empty", ""),
+                                      .withExtraHeader("X-Empty", "").withExtraHeader("X-Blank", " "),
                                   &status);
     const auto has = [&got](const char* text) { return got.find(text) != std::string::npos; };
     check(status == 200 && ((has("x-two: 1\n") && has("x-two: 2\n")) || has("x-two: 1,2\n") || has("x-two: 1, 2\n")) &&
-              ((has("cookie: a=1\n") && has("cookie: b=2\n")) || has("cookie: a=1; b=2\n")) && has("x-empty: \n"),
+              ((has("cookie: a=1\n") && has("cookie: b=2\n")) || has("cookie: a=1; b=2\n")) && has("x-empty: \n") && has("x-blank: "),
           "two request headers of one name both arrive, and one with an empty value");
   }
   {

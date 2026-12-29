@@ -3446,7 +3446,8 @@ public:
     }
     // "Name;" is libcurl's way to say an empty value; "Name: " removes one.
     for (const auto& h : r.headers)
-      headerList_ = api.slistAppend(headerList_, (h.second.empty() ? h.first + ";" : h.first + ": " + h.second).c_str());
+      headerList_ = api.slistAppend(headerList_, (h.second.find_first_not_of(" \t") == std::string::npos
+                                                      ? h.first + ";" : h.first + ": " + h.second).c_str());
     // libcurl waits a second for "100 Continue" before a large body; servers
     // that never send one cost every upload that second.
     headerList_ = api.slistAppend(headerList_, "Expect:");
