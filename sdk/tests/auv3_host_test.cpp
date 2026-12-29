@@ -2,8 +2,8 @@
 // An AUv3 as its host drives it, where auv3_selftest.cpp has no plugin for it:
 // a second output asked for first, a key that is mono or missing, a ramp over
 // several blocks, a reset while another thread renders, the formats it cannot
-// play, a bounce, the bypass a document was saved with, and a block split
-// under a ramp and at a bar line. macOS only.
+// play, a bounce, the bypass a document was saved with, a block split under a
+// ramp and at a bar line, and MIDI that comes as event lists. macOS only.
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 
@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <new>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -28,6 +29,17 @@ struct SonoreDsp {
   bool throws = false;
   sonore::TransportInfo song; // as of the last piece of a block
   void setTransport(const sonore::TransportInfo& info) { song = info; }
+  std::string heard; // every message, as "frame:bytes "
+  template <class Bytes> void hear(int at, const Bytes& bytes, int count) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "%d:", at);
+    heard += text;
+    for (int i = 0; i < count; ++i) {
+      std::snprintf(text, sizeof(text), "%02X", (unsigned) bytes[i]);
+      heard += text;
+    }
+    heard += ' ';
+  }
   void prepare(const sonore::ProcessSpec& spec) {
     if (throws) throw std::bad_alloc();
     ++prepares;
@@ -41,8 +53,13 @@ struct SonoreDsp {
   void process(sonore::ProcessContext& ctx, const float* p) {
     ++blocks;
     for (float& v : room) v += 1.0f;
-    for (const auto m : ctx.midi)
+    for (const auto m : ctx.midi) {
       if (m.getMessage().isNoteOn()) note = m.getMessage().getNoteNumber();
+      const int bytes[3] = {m.getMessage().getRawStatus(), m.getMessage().getRawData1(), m.getMessage().getRawData2()};
+      hear(m.samplePosition, bytes, sonore::shortMessageLength(bytes[0]));
+    }
+    for (auto s = ctx.midi.sysexBegin(); s != ctx.midi.sysexEnd(); ++s)
+      hear(s->samplePosition, ctx.midi.sysexData(*s), (int) s->length);
     keyed = ctx.sidechainActive;
     offline = ctx.offline;
     for (size_t c = 0; c < 2; ++c) {
@@ -133,6 +150,25 @@ BOOL moving(void*, unsigned long* flags, double* sample, double* start, double* 
   return YES;
 }
 
+/** One MIDIEventList render event: a packet for each {} of words. */
+struct ListEvent {
+  std::vector<uint32_t> memory;
+  ListEvent(int64_t when, const std::vector<std::vector<uint32_t>>& packets) : memory(8 + 20 * packets.size()) {
+    auto* e = head();
+    e->eventSampleTime = when;
+    e->eventType = auv3::kEventMIDIEventList;
+    e->eventList.protocol = 2;
+    e->eventList.numPackets = (uint32_t) packets.size();
+    uint32_t* at = (uint32_t*) &e->eventList.packet[0];
+    for (const auto& words : packets) {
+      at[2] = (uint32_t) words.size(); // after its time, which is 0
+      for (size_t i = 0; i < words.size(); ++i) at[3 + i] = words[i];
+      at += 3 + words.size();
+    }
+  }
+  auv3::MidiEventListEvent* head() { return reinterpret_cast<auv3::MidiEventListEvent*>(memory.data()); }
+};
+
 struct Out {
   float left[kFrames], right[kFrames];
   bool all(float want) const {
@@ -191,6 +227,30 @@ struct Host {
     ts.mFlags = kAudioTimeStampSampleTimeValid;
     AudioUnitRenderActionFlags flags = 0;
     return auv3::callBlock<int32_t>(block, &flags, &ts, kFrames, bus, &io.list, (void*) &pullBlock);
+  }
+  /** The block at frame `when` with `events` in it, which are given to the
+   *  unit as they are: through the framework they would first be turned into
+   *  whichever protocol it settled on. What the DSP then heard. */
+  std::string renderEvents(double when, std::vector<ListEvent> events) {
+    for (size_t i = 0; i + 1 < events.size(); ++i)
+      events[i].head()->next = reinterpret_cast<const auv3::EventHeader*>(events[i + 1].head());
+    struct {
+      AudioBufferList list;
+      AudioBuffer second;
+    } io{};
+    Out out;
+    io.list.mNumberBuffers = 2;
+    float* channels[2] = {out.left, out.right};
+    for (int c = 0; c < 2; ++c) *(&io.list.mBuffers[0] + c) = {1, sizeof(out.left), channels[c]};
+    AudioTimeStamp ts{};
+    ts.mSampleTime = when;
+    ts.mFlags = kAudioTimeStampSampleTimeValid;
+    AudioUnitRenderActionFlags flags = 0;
+    dsp().heard.clear();
+    const auto* first = events.empty() ? nullptr : reinterpret_cast<const auv3::EventHeader*>(events[0].head());
+    const int32_t r = auv3::callBlock<int32_t>(auv3::send<void*>(unit, "internalRenderBlock"), &flags, &ts, kFrames,
+                                               (long) 0, &io.list, first, (void*) &pullBlock);
+    return r == noErr ? dsp().heard : "an error";
   }
   SonoreDsp& dsp() { return auv3::unitOf(unit)->shared.dsp; }
 };
@@ -404,6 +464,34 @@ int main() {
   at += kFrames;
   check(main.all(1.0f) && host.dsp().blocks == blocks + 1, "and once it is there, whole again");
 
+  // ── MIDI as event lists ──
+  const auto heard = [&](std::vector<ListEvent> events) {
+    const std::string got = host.renderEvents(at, std::move(events));
+    at += kFrames;
+    return got;
+  };
+  const auto now = [&](int frame, std::vector<std::vector<uint32_t>> packets) {
+    return ListEvent((int64_t) at + frame, packets);
+  };
+  check(heard({now(5, {{0x20903C64u, 0x10F80000u}, {0x10F20108u}})}) == "5:903C64 5:F8 5:F20108 ",
+        "a note, a clock and a song position");
+  check(heard({now(9, {{0x30047E7Fu, 0x09010000u}})}) == "9:F07E7F0901F7 ", "GM System On, a SysEx in one packet");
+  // Two of thirteen bytes, on groups 0 and 1, in turn, over three events and two blocks.
+  check(heard({now(3, {{0x30167D01u, 0x02030405u, 0x31167D11u, 0x12131415u}}), now(40, {{0x31267D16u, 0x1718191Au}})})
+            .empty(),
+        "nothing of a SysEx that is not all there");
+  check(heard({now(7, {{0x30267D06u, 0x0708090Au, 0x31311B00u, 0u}, {0x30310B00u, 0u}})}) ==
+            "7:F07D11121314157D161718191A1BF7 7:F07D01020304057D060708090A0BF7 ",
+        "and then each whole, where it ends");
+  heard({now(3, {{0x30167D01u, 0x02030405u}})});
+  auv3::send<void>(host.unit, "reset");
+  check(heard({now(3, {{0x30310B00u, 0u}})}).empty(), "one a reset cut off does not end after it");
+  check(heard({now(0, {{0x40220000u, 0x60000000u}, {0x40330102u, 0xFFFFFFFFu}})}) ==
+            "0:B26500 0:B26400 0:B20630 0:B22600 0:B36301 0:B36202 0:B3067F 0:B3267F ",
+        "a MIDI 2.0 bend range, an RPN, and an NRPN");
+  check(heard({now(0, {{0x40C10001u, 0x05000203u}, {0x40C10000u, 0x06000203u}})}) == "0:B10002 0:B12003 0:C105 0:C106 ",
+        "a program change with its bank, and one without");
+  check(heard({now(0, {{0x40603C00u, 0xC0000000u}})}).empty(), "a bend of one note is still not one of them all");
   kDesc.automationGranularity = 0;
 
   auv3::release(host.unit);

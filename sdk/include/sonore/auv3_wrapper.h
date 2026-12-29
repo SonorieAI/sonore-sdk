@@ -431,6 +431,10 @@ struct Unit {
   };
   Ramp ramps[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
 
+  /** [audio-thread] A SysEx on its way in as packets, which may take it over
+   *  several events and blocks. */
+  ump::Sysex7Assembler sysexIn;
+
   /** A block's turn with the DSP and its buffers, or that of whatever remakes
    *  them. */
   ::sonore::detail::RenderTurn turn;
@@ -957,6 +961,34 @@ inline uint32_t pieceEnd(const Unit* unit, const EventHeader* e, const AudioTime
   return frames;
 }
 
+/** [audio-thread] One Universal MIDI Packet into the block, as the MIDI 1.0
+ *  messages it stands for: what the same message sent as bytes becomes. */
+inline void applyUmp(Unit* unit, const uint32_t* words, size_t size, int offset) {
+  MidiBuffer& midi = unit->shared.midi;
+  MidiMessage message;
+  if (unit->sysexIn.push(words, size)) {
+    midi.addSysex(unit->sysexIn.data(), unit->sysexIn.size(), offset);
+    return;
+  }
+  if (ump::messageType(words[0]) == ump::kMtMidi2ChannelVoice) {
+    // Two that are more than one MIDI 1.0 message, by the specification's own
+    // translation. ump.h narrows the rest to 7 bits, and says what that loses.
+    const int status = (int) ((words[0] >> 20) & 0x0F), channel = (int) ((words[0] >> 16) & 0x0F);
+    if (status == 0x2 || status == 0x3) { // a registered controller (RPN), or an assignable one
+      const int number = (int) (((words[0] >> 8) & 0x7F) << 7 | (words[0] & 0x7F));
+      sendRpn(midi, channel + 1, number, (int) (words[1] >> 18), status == 0x3, true, offset);
+      return;
+    }
+    if (status == 0xC && (words[0] & 1u) != 0) { // a program change that brings its bank
+      midi.addEvent(MidiMessage::controlChange(channel, 0, (int) ((words[1] >> 8) & 0x7F)), offset);
+      midi.addEvent(MidiMessage::controlChange(channel, 32, (int) (words[1] & 0x7F)), offset);
+    }
+  }
+  if (ump::toMidi1(words[0], &message) || ump::toSystem(words[0], &message) ||
+      ump::toMidi1Narrowing(words, size, &message))
+    midi.addEvent(message, offset);
+}
+
 /** [audio-thread] One render event into the block: a parameter written, a
  *  MIDI message queued at its offset within the piece. `fromPiece` is where it
  *  is counted from the piece's start, before it for one already under way. */
@@ -1000,8 +1032,7 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece,
       return;
     }
     case kEventMIDIEventList: {
-      // Universal MIDI Packets: a MIDI 1.0 channel-voice word as it is, a
-      // MIDI 2.0 one narrowed to 7 bits (ump.h says what that gives up).
+      // Universal MIDI Packets, back to back.
       const auto* list = &reinterpret_cast<const MidiEventListEvent*>(e)->eventList;
       const UmpPacket* packet = &list->packet[0];
       for (uint32_t n = 0; n < list->numPackets; ++n) {
@@ -1009,10 +1040,7 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece,
         for (uint32_t w = 0; w < count;) {
           const int size = ump::packetWords(packet->words[w]);
           if (size <= 0 || w + (uint32_t) size > count) break;
-          MidiMessage message;
-          if (ump::toMidi1(packet->words[w], &message) ||
-              ump::toMidi1Narrowing(&packet->words[w], (size_t) size, &message))
-            unit->shared.midi.addEvent(message, (int) offsetInPiece);
+          applyUmp(unit, &packet->words[w], (size_t) size, (int) offsetInPiece);
           w += (uint32_t) size;
         }
         packet = reinterpret_cast<const UmpPacket*>(
@@ -1382,12 +1410,14 @@ inline int32_t render(void* block, AudioUnitRenderActionFlags* flags, const Audi
   return result;
 }
 
-/** What the last block left: an output not yet collected, a ramp under way. A
- *  song that starts over has the same times again, and is not that block. */
+/** What the last block left: an output not yet collected, a ramp under way, a
+ *  SysEx without its end. A song that starts over has the same times again, and
+ *  is not that block. */
 inline void forgetBlock(Unit* unit) {
   unit->auxRenderedAt = -1.0;
   unit->mainHeldFrames = 0;
   for (Unit::Ramp& ramp : unit->ramps) ramp.on = false;
+  unit->sysexIn.reset();
 }
 
 // ── Buses ────────────────────────────────────────────────────────────────────
