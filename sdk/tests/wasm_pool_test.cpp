@@ -170,6 +170,18 @@ int main() {
     check(dspB.atPrepare == -1.0f, "...and the next to have the slot not the last one's");
   }
 
+  // ── A slot handed out again has nobody's key ──
+  for (int h : {a, b}) {
+    writeKey(h, 0.75f);
+    sonore_delete(h);
+    const int again = sonore_new();
+    sonore_init_at(again, 48000.0f);
+    sonore_process_at(again, 128);
+    std::snprintf(line, sizeof(line), "a new plugin in slot %d with nothing on its key hears silence there (%.2f)", again,
+                  sonore_dsp_at(again).key);
+    check(again == h && sonore_dsp_at(again).key == 0.0f, line);
+  }
+
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE WASM POOL PASSED\n");
   return g_failures == 0 ? 0 : 1;
