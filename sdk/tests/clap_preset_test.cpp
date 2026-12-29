@@ -74,6 +74,12 @@ static const bool g_tableBuilt = [] {
     kParamTable[i].defaultValue = 0.0f;
     g_presetValues[i] = 0.5f + 0.001f * (float) (i % 100);
   }
+  // Longer than CLAP has room for, in characters of three bytes.
+  static std::string label = "p3 x", group = "g";
+  for (int i = 0; i < 400; ++i) group += "\xE3\x82\xB3";
+  for (int i = 0; i < 90; ++i) label += "\xE3\x82\xB3";
+  kParamTable[3].label = label.c_str();
+  for (int i = 0; i < 16; ++i) kParamTable[i].group = group.c_str();
   return true;
 }();
 
@@ -254,6 +260,22 @@ int main() {
   std::snprintf(line, sizeof(line), "get_value answers with the preset straight away, for every "
                 "parameter (%d of 300)", right);
   check(right == 300, line);
+  {
+    const auto whole = [](const char* text, size_t size) {
+      const size_t n = std::strlen(text);
+      return n + 4 >= size && n < size && sonore::StateBag::isUtf8Text((const uint8_t*) text, n);
+    };
+    clap_param_info_t info{};
+    clap_remote_controls_page_t page{};
+    check(params->get_info(plugin, 3, &info) && whole(info.name, sizeof(info.name)) &&
+              whole(info.module, sizeof(info.module)),
+          "a parameter's name and group too long for CLAP end on a whole character");
+    const auto* pages =
+        static_cast<const clap_plugin_remote_controls_t*>(plugin->get_extension(plugin, CLAP_EXT_REMOTE_CONTROLS));
+    check(pages && pages->get(plugin, 0, &page) && whole(page.section_name, sizeof(page.section_name)) &&
+              whole(page.page_name, sizeof(page.page_name)),
+          "...and so does the name of a page of controls");
+  }
   std::snprintf(line, sizeof(line), "and the host is asked to rescan the values (%d time(s))",
                 g_rescans);
   check(g_rescans >= 1, line);

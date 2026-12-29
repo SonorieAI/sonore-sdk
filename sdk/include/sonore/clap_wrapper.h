@@ -1638,11 +1638,10 @@ inline bool paramsGetInfo(const clap_plugin_t* plugin, uint32_t index, clap_para
   info->min_value = p.minValue;
   info->max_value = p.maxValue;
   info->default_value = p.defaultValue;
-  std::snprintf(info->name, sizeof(info->name), "%s", p.label);
+  copyUtf8(info->name, sizeof(info->name), p.label);
   // CLAP spells the hierarchy as a slash-separated module path; a host builds
   // its tree from it. One level is all a parameter table expresses.
-  if (p.group && p.group[0]) std::snprintf(info->module, sizeof(info->module), "%s", p.group);
-  else info->module[0] = '\0';
+  copyUtf8(info->module, sizeof(info->module), p.group);
   (void) plugin;
   return true;
 }
@@ -2138,11 +2137,11 @@ inline bool audioPortsGet(const clap_plugin_t* plugin, uint32_t index, bool isIn
   // Ids are stable and unique across directions: 0 main in, 1 main out,
   // 2 sidechain, 16+ aux outs. A host stores these in its routing.
   info->id = isInput ? (sidechain ? 2 : 0) : (auxOut ? 16 + (index - 1) : 1);
-  std::snprintf(info->name, sizeof(info->name), "%s",
-                sidechain  ? "Sidechain"
-                : auxOut   ? kDesc.auxOutputs[index - 1].name
-                : isInput  ? "Input"
-                           : "Output");
+  copyUtf8(info->name, sizeof(info->name),
+           sidechain  ? "Sidechain"
+           : auxOut   ? kDesc.auxOutputs[index - 1].name
+           : isInput  ? "Input"
+                      : "Output");
   info->channel_count = width;
   // The first port of each direction is MAIN; the sidechain and the aux outs
   // are ports hosts route explicitly. clap-validator's config tests filter on
@@ -2592,10 +2591,9 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
     std::memset(page, 0, sizeof(*page));
     page->page_id = page_;
     if (section && section[0]) {
-      std::snprintf(page->section_name, sizeof(page->section_name), "%s", section);
-      if (ofGroup > 1)
-        std::snprintf(page->page_name, sizeof(page->page_name), "%s %d", section, which + 1);
-      else std::snprintf(page->page_name, sizeof(page->page_name), "%s", section);
+      copyUtf8(page->section_name, sizeof(page->section_name), section);
+      const size_t n = copyUtf8(page->page_name, sizeof(page->page_name), section);
+      if (ofGroup > 1) std::snprintf(page->page_name + n, sizeof(page->page_name) - n, " %d", which + 1);
     } else {
       std::snprintf(page->page_name, sizeof(page->page_name), "Page %d", which + 1);
     }
@@ -2858,8 +2856,11 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
                          : selection.origin == PresetManager::Origin::User  ? 2
                                                                             : 0;
   const int32_t factoryIndex = origin == 1 ? (int32_t) selection.factoryIndex : -1;
-  const std::string name = origin ? selection.name.substr(0, kMaxStatePresetText) : std::string();
-  const std::string file = origin == 2 ? selection.fileName.substr(0, kMaxStatePresetText) : std::string();
+  const auto fitted = [](const std::string& text) {
+    return text.substr(0, utf8Cut(text.data(), text.size(), kMaxStatePresetText));
+  };
+  const std::string name = origin ? fitted(selection.name) : std::string();
+  const std::string file = origin == 2 ? fitted(selection.fileName) : std::string();
   const uint32_t nameLength = (uint32_t) name.size(), fileLength = (uint32_t) file.size();
   const uint64_t baseline = origin ? selection.baseline : 0;
   if (!write(&origin, 1) || !write(&factoryIndex, sizeof(factoryIndex)) || !write(&nameLength, 4) ||

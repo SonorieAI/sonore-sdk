@@ -5740,6 +5740,39 @@ static void testParamFormatting() {
     check(std::strcmp(a, "0.40 ms") == 0 && std::strcmp(b, "5.5 ms") == 0 && std::strcmp(c, "50 ms") == 0, l);
   }
 
+  // Into a buffer too short for it, the text ends on a whole character: "Größe"
+  // cut at 3 bytes left half an "ö", which no host can show.
+  {
+    static const char* const kSizes[] = {"Gr\xC3\xB6\xC3\x9F" "e", "Klein"};
+    const sonore::ParamInfo size = {"s", "S", "", 0.0f, 1.0f, 0.0f, 2, nullptr, kSizes, 2};
+    const sonore::ParamInfo degrees = {"d", "D", "\xC2\xB0\xE2\x84\x83", 0.0f, 90.0f, 45.0f, 0};
+    const sonore::ParamInfo steps = {"n", "N", "\xC3\xA9t\xC3\xA9", 0.0f, 12.0f, 5.0f, 13};
+    bool whole = true, prefix = true;
+    for (const sonore::ParamInfo* p : {&size, &degrees, &steps}) {
+      char all[32], cut[32];
+      sonore::formatParamValue(*p, p->defaultValue, all, sizeof(all));
+      const size_t length = std::strlen(all);
+      for (size_t capacity = 1; capacity <= length + 1; ++capacity) {
+        std::memset(cut, 'x', sizeof(cut));
+        sonore::formatParamValue(*p, p->defaultValue, cut, capacity);
+        const size_t n = std::strlen(cut);
+        whole = whole && n + 1 <= capacity && n + 4 >= capacity && cut[capacity] == 'x' &&
+                sonore::StateBag::isUtf8Text((const uint8_t*) cut, n);
+        prefix = prefix && std::strncmp(all, cut, n) == 0;
+      }
+    }
+    check(whole && prefix, "a value cut to a short buffer ends on a whole character");
+    char seven[8], five[6];
+    const sonore::ParamInfo hertz = {"h", "H", "samples", 0.0f, 90.0f, 45.0f, 0};
+    sonore::formatParamValue(hertz, 45.0f, seven, sizeof(seven));
+    check(std::strcmp(seven, "45.0 sa") == 0, "...and a plain one where the buffer ends");
+    // Not UTF-8 at all: Latin-1, and bytes that only ever continue.
+    check(sonore::copyUtf8(five, sizeof(five), "caf\xE9s noirs") == 5 && std::strcmp(five, "caf\xE9s") == 0 &&
+              sonore::utf8Cut("\x80\x80\x80\x80\x80\x80\x80\x80", 8, 6) == 6 &&
+              sonore::copyUtf8(five, sizeof(five), nullptr) == 0 && five[0] == '\0',
+          "...and so does what is not UTF-8");
+  }
+
   // Text that is a number followed by something other than the unit is not a
   // value of this control. It was read up to the number and the rest ignored.
   {

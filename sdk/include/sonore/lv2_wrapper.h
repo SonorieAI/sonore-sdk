@@ -2130,8 +2130,8 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
         separator();
         char symbol[64], label[80];
         std::snprintf(symbol, sizeof(symbol), "aux%u_%u", (unsigned) b, (unsigned) c);
-        std::snprintf(label, sizeof(label), "%s %u", kDesc.auxOutputs[b].name,
-                      (unsigned) (c + 1));
+        const size_t n = copyUtf8(label, sizeof(label), kDesc.auxOutputs[b].name);
+        std::snprintf(label + n, sizeof(label) - n, " %u", (unsigned) (c + 1));
         std::fprintf(out,
                      "        a lv2:OutputPort , lv2:AudioPort ;\n"
                      "        lv2:index %d ;\n"

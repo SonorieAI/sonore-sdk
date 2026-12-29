@@ -798,8 +798,34 @@ inline const char* descriptorProblem(const PluginDescriptor& d, int* badParam = 
   return nullptr;
 }
 
+/** How many of the first `room` bytes of `text`, which has `size`, to keep of
+ *  it: all of it when it fits, else no more than ends on a whole UTF-8
+ *  character. Names and units are the developer's and in any language, and a
+ *  host given half a character draws rubbish or refuses the text. Bytes that
+ *  are not UTF-8 are cut where the count says. */
+inline size_t utf8Cut(const char* text, size_t size, size_t room) {
+  if (size <= room) return size;
+  // The byte at `cut` is the first one dropped. A continuation byte there
+  // means the character it belongs to began before the cut.
+  const auto inside = [text](size_t at) { return ((unsigned char) text[at] & 0xC0u) == 0x80u; };
+  size_t cut = room;
+  for (int back = 0; back < 3 && cut > 0 && inside(cut); ++back) --cut;
+  return inside(cut) ? room : cut;
+}
+
+/** `text` into a field of `capacity` bytes, the terminator among them, cut as
+ *  utf8Cut() cuts. Returns how many bytes of it went in. */
+inline size_t copyUtf8(char* out, size_t capacity, const char* text) {
+  if (!out || capacity == 0) return 0;
+  const size_t n = text ? utf8Cut(text, std::strlen(text), capacity - 1) : 0;
+  if (n) std::memcpy(out, text, n);
+  out[n] = '\0';
+  return n;
+}
+
 /** Render a value the way a host should display it ("2.30 kHz", "-6.0 dB").
- *  Writes at most `capacity` bytes including the terminator. ASCII only:
+ *  Writes at most `capacity` bytes including the terminator, and never half a
+ *  character of a name or a unit. What it adds itself is ASCII only:
  *  sellers build with stock MSVC, which mangles UTF-8 literals without /utf-8. */
 inline void formatParamValue(const ParamInfo& p, float value, char* out, size_t capacity) {
   if (!out || capacity == 0) return;
@@ -813,16 +839,20 @@ inline void formatParamValue(const ParamInfo& p, float value, char* out, size_t 
   // in the same DAW said "0.0 dB". A millionth of the range is far below
   // anything a control can mean, and far above that rounding.
   if (std::fabs(v) <= (p.maxValue - p.minValue) * 1e-6f) v = 0.0f;
+  // After `written` bytes of number, in what room there is.
+  const auto addUnit = [&](int written) {
+    if (written > 0 && (size_t) written < capacity) copyUtf8(out + written, capacity - (size_t) written, p.unit);
+  };
   if (p.stepCount > 0) {
     if (const char* name = paramValueName(p, stepIndexOf(p, v))) {
-      std::snprintf(out, capacity, "%s", name);
+      copyUtf8(out, capacity, name);
       return;
     }
     // Whole-number steps print as the whole number, with the unit if there is
     // one; 0, 0.5, 1 falls through and prints like any other value.
     if (stepsAreIntegers(p)) {
       const int whole = (int) std::lround((double) v);
-      if (p.unit && p.unit[0]) std::snprintf(out, capacity, "%d %s", whole, p.unit);
+      if (p.unit && p.unit[0]) addUnit(std::snprintf(out, capacity, "%d ", whole));
       else std::snprintf(out, capacity, "%d", whole);
       return;
     }
@@ -857,7 +887,7 @@ inline void formatParamValue(const ParamInfo& p, float value, char* out, size_t 
   if (number[0] == '-' && std::strspn(number + 1, "0.") == std::strlen(number + 1))
     std::memmove(number, number + 1, std::strlen(number));
   if (p.unit && p.unit[0])
-    std::snprintf(out, capacity, "%s %s", number, p.unit);
+    addUnit(std::snprintf(out, capacity, "%s ", number));
   else
     std::snprintf(out, capacity, "%s", number);
 }

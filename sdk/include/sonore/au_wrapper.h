@@ -1170,7 +1170,7 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       const ParamInfo& p = kDesc.params[element];
       auto* info = (AudioUnitParameterInfo*) outData;
       std::memset(info, 0, sizeof(*info));
-      std::snprintf(info->name, sizeof(info->name), "%s", p.label);
+      copyUtf8(info->name, sizeof(info->name), p.label);
       info->cfNameString = newString(p.label);
       info->unit = unitFor(p);
       // A named choice is Indexed, and its names come from
