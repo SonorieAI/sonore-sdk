@@ -11181,6 +11181,30 @@ static void testLogRamp() {
           "a log one-pole has NOT arrived in the same time, which is why both exist");
   }
 
+  // A slow one-pole at a high rate comes to rest ON its target. Held in a
+  // float it stopped where a step was under half the last place: 500 ms at
+  // 192 kHz from 880 to 440 Hz rested at 450.2, and Smooth at 441.5.
+  {
+    LogSmooth above, below;
+    Smooth linear;
+    above.setup(192000.0f, 500.0f);
+    below.setup(192000.0f, 500.0f);
+    linear.setup(192000.0f, 500.0f);
+    above.snap(880.0f);
+    below.snap(220.0f);
+    linear.snap(880.0f);
+    for (int i = 0; i < 96000 * 16; ++i) { // sixteen time constants: 1e-7 of the way left
+      above.next(440.0f);
+      below.next(440.0f);
+      linear.next(440.0f);
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg), "a 500 ms glide at 192 kHz rests on 440 Hz: %.3f from above, %.3f from below, "
+                  "%.3f linearly", (double) above.value(), (double) below.value(), (double) linear.value());
+    check(std::fabs(above.value() - 440.0f) < 0.001f && std::fabs(below.value() - 440.0f) < 0.001f &&
+              std::fabs(linear.value() - 440.0f) < 0.001f, msg);
+  }
+
   // ── Against a straight line in amplitude ──────────────────────
   //
   // The audible difference, as a number. Half way through a fade from unity to

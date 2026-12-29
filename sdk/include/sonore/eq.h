@@ -605,8 +605,8 @@ private:
     const float hz = hzSmooth_[i].next(band_[i].hz);
     const float gainDb = gainSmooth_[i].next(band_[i].gainDb);
     const float q = qSmooth_[i].next(band_[i].q);
-    // Close, or as close as a float comes: at a high rate a glide to Q 10 stops
-    // moving further off than this, and the band was designed again for good.
+    // Close, or as close as a float shows: at a high rate the last of a glide to
+    // Q 10 moves by less than its last place, further off than this.
     const bool settled = std::fabs(hz - band_[i].hz) < 1e-3f * band_[i].hz &&
                          (std::fabs(gainDb - band_[i].gainDb) < 1e-3f || gainDb == gainWas) &&
                          (std::fabs(q - band_[i].q) < 1e-4f || q == qWas);
