@@ -339,7 +339,8 @@ public:
       default:
         break;
     }
-    if (key.ctrlDown) {
+    // Not with Alt as well, which types a character: as in TextEditor.
+    if (key.ctrlDown && !key.altDown) {
       switch (key.character) {
         case 'a':
         case 'A':
@@ -367,7 +368,7 @@ public:
           // With nothing of the field's own to undo, or redo, the key is the
           // editor's or the host's, as it was; after a last step back it is
           // still the field's, or one press too many undid a knob.
-          if (key.altDown || readOnly_ || !(canUndo() || canRedo())) return false;
+          if (readOnly_ || !(canUndo() || canRedo())) return false;
           const bool forward = key.shiftDown || key.character == 'y' || key.character == 'Y';
           stepHistory(!forward);
           return true;

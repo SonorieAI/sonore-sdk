@@ -813,6 +813,18 @@ static void testAltGrTypes() {
   std::snprintf(msg, sizeof(msg), "Ctrl+Alt+Q is a shortcut (%d) and only that (\"%s\")", shortcuts,
                 field.getText().c_str());
   check(shortcuts == 1 && field.getText() == "mail@", msg);
+
+  // Which types what AltGr does where nobody has such a shortcut: an accented
+  // a on the US International layout, and it was Select All.
+  window.router()->onUnhandledKey = nullptr;
+  holdKey(VK_CONTROL, true);
+  holdKey(VK_MENU, true);
+  SendMessageW(hwnd, WM_KEYDOWN, 'A', 0);
+  SendMessageW(hwnd, WM_CHAR, 0xe1, 0);
+  holdKey(VK_MENU, false);
+  holdKey(VK_CONTROL, false);
+  std::snprintf(msg, sizeof(msg), "one that is nobody's types its character (\"%s\")", field.getText().c_str());
+  check(field.getText() == "mail@\xC3\xA1" && !field.hasSelection(), msg);
   window.close();
   page.removeChild(&field);
 }
