@@ -659,12 +659,14 @@ private:
 
   /** The caret's x before character `index` on line k: on what the line
    *  draws, or past it, in its hanging spaces -- a space's width each, kept
-   *  inside the field. */
+   *  inside the field. A right-to-left line ends at the field's left edge,
+   *  with no room past it, so the caret stays there. */
   float caretXOn(size_t k, int index) const {
     const Line& line = lines()[k];
     const CharacterLayout& chars = layoutOf(k);
     const size_t at = (size_t) (std::max)(index, (int) line.begin);
     if (at <= line.end) return chars.caretX(at - line.begin);
+    if (line.direction == BidiDirection::RightToLeft) return 0.0f;
     float x = chars.width;
     const float space = spaceWidth();
     const std::vector<uint32_t>& text = shown();
