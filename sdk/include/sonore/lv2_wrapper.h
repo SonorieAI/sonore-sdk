@@ -842,12 +842,11 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
   return true;
 }
 
-/** [audio-thread] Carry the transport over `frames` at the host's speed, so
- *  the next run() starts where this one ended. */
-inline void advanceTransport(Plugin* self, uint32_t frames) {
+/** [audio-thread] Carry `transport` over `frames` at the host's speed, so the
+ *  next run(), or slice of one, starts where this one ended. */
+inline void advanceTransport(const Plugin* self, TransportInfo& transport, uint32_t frames) {
   if (!(self->sampleRate > 0.0)) return;
-  transportdetail::advance(self->transport,
-                           (double) frames / self->sampleRate * self->transportSpeed);
+  transportdetail::advance(transport, (double) frames / self->sampleRate * self->transportSpeed);
 }
 
 /** A float as Turtle: the fewest significant digits that read back as the
@@ -961,13 +960,14 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
   // carried forward here. The DSP was handed an empty one, always: no tempo,
   // no position, no play state, in every LV2 host.
   //
-  // A position describes the song AT ITS FRAME. The DSP hears of it for the
-  // whole run (a transport is block-granular in every format), but it is
-  // carried forward only from where it was stamped: carried over the whole
+  // A position describes the song AT ITS FRAME. The DSP hears of it from the
+  // start of the run (a transport is block-granular in every format), but it
+  // is carried forward only from where it was stamped: carried over the whole
   // run, a locate stamped at frame 300 left the position 300 frames ahead
   // for good.
+  TransportInfo stamped;  // what the run was told, for the slices below
+  uint32_t stampedAt = 0; // and at which of its frames that is
   if (clapwrap::WantsTransport<SonoreDsp>::value) {
-    uint32_t stampedAt = 0;
     if (self->timeIn && self->timeIn->atom.type == self->uridAtomSequence)
       forEachAtomEvent(self->timeIn, [self, sampleCount, &stampedAt](const LV2_Atom_Event* ev) {
         if (ev->body.type == self->uridAtomObject || ev->body.type == self->uridAtomBlank)
@@ -975,7 +975,8 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
             stampedAt = (uint32_t) frameInRun(ev->time.frames, sampleCount);
       });
     clapwrap::sendTransport(self->shared.dsp, self->transport);
-    advanceTransport(self, sampleCount - stampedAt);
+    stamped = self->transport;
+    advanceTransport(self, self->transport, sampleCount - stampedAt);
   }
   // Slice: prepare() promised the DSP at most 8192 frames per call, and LV2
   // hosts are allowed to exceed any expectation you didn't write down.
@@ -985,6 +986,10 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
   // at times counted from the start of the run -- so a note at frame 9000 of
   // a 12000-frame run reached a DSP rendering 8192 frames and was never
   // played, and a note-off lost that way left a note stuck.
+  //
+  // And the transport moves along: every slice was told the run's first
+  // position, and a synced plugin played the beats of the first 8192 frames
+  // again in each.
   const bool sliced = sampleCount > 8192;
   if (sliced) {
     self->runMidi.clear();
@@ -1004,6 +1009,11 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
         if (it->samplePosition >= lo && it->samplePosition < hi)
           self->shared.midi.addSysex(self->runMidi.sysexData(*it), it->length,
                                      it->samplePosition - lo);
+    }
+    if (clapwrap::WantsTransport<SonoreDsp>::value && done > stampedAt) {
+      TransportInfo here = stamped;
+      advanceTransport(self, here, done - stampedAt);
+      clapwrap::sendTransport(self->shared.dsp, here);
     }
     float* slice[clapwrap::kMaxAudioChannels];
     for (uint32_t c = 0; c < width; ++c) slice[c] = chans[c] + done;

@@ -26,6 +26,12 @@
 namespace {
 sonore::TransportInfo g_seen;
 int g_calls = 0;
+/** What each call of process() was told, and how many frames it rendered. */
+struct Slice {
+  sonore::TransportInfo transport;
+  size_t frames;
+};
+std::vector<Slice> g_slices;
 } // namespace
 
 // The context form, so the fixture can have an aux bus: its name, and the
@@ -36,7 +42,9 @@ struct SonoreDsp {
     g_seen = t;
     ++g_calls;
   }
-  void process(sonore::ProcessContext&, const float*) {}
+  void process(sonore::ProcessContext& ctx, const float*) {
+    g_slices.push_back({g_seen, ctx.main.getNumSamples()});
+  }
 };
 
 #include <sonore/plugin.h>
@@ -241,10 +249,11 @@ int main() {
 
   // ── Carried forward between positions, as a host expects ───────────────
   pos.finish(false);
+  g_slices.clear();
   d->run(handle, 24000);
   const double afterFirst = 7.5 + 256.0 / kRate * 1.5;
-  check(approx(g_seen.positionBeats, afterFirst, 1e-6) &&
-            approx(g_seen.positionSeconds, 2.0 + 256.0 / kRate, 1e-9),
+  check(approx(g_slices[0].transport.positionBeats, afterFirst, 1e-6) &&
+            approx(g_slices[0].transport.positionSeconds, 2.0 + 256.0 / kRate, 1e-9),
         "with no new position the next run starts where the last one ended");
   d->run(handle, 256);
   const double afterSecond = afterFirst + 0.5 * 1.5; // half a second at 1.5 quarters/s
@@ -356,6 +365,40 @@ int main() {
                   "a position stamped at frame 300 is carried from frame 300 (%.1f frames off)", off);
     check(std::fabs(off) < 0.01 && approx(g_seen.positionBeats, 8.0 + (512.0 - 300.0) / kRate * 2.0, 1e-9),
           line);
+  }
+
+  // ── A run longer than a slice ──────────────────────────────────────────
+  //
+  // The DSP gets at most 8192 frames at a time, and every slice was told the
+  // position of the run's start: a synced plugin played its first beats again
+  // in each. A position stamped inside such a run counts from its stamp, and
+  // the slices before it hear of it as the run's first does.
+  for (const uint32_t stamp : {0u, 10000u}) {
+    pos.f(TIME "speed", 1.0f);
+    pos.f(TIME "beatsPerMinute", 120.0f);
+    pos.f(TIME "beatsPerBar", 4.0f);
+    pos.i(TIME "beatUnit", 4);
+    pos.l(TIME "bar", 25);
+    pos.f(TIME "barBeat", 0.0f);
+    pos.l(TIME "frame", 0);
+    pos.finish(true, stamp);
+    g_slices.clear();
+    d->run(handle, 20000);
+    pos.finish(false);
+    d->run(handle, 512);
+    uint32_t at = 0;
+    double worst = 0.0;
+    for (const Slice& s : g_slices) {
+      const double into = at > stamp ? (double) (at - stamp) / kRate : 0.0;
+      worst = std::fmax(worst, std::fabs(s.transport.positionSeconds - into));
+      worst = std::fmax(worst, std::fabs(s.transport.positionBeats - (100.0 + into * 2.0)));
+      at += (uint32_t) s.frames;
+    }
+    char line[170];
+    std::snprintf(line, sizeof(line),
+                  "each slice of a long run is told its own position, one stamped at frame %u (%zu slices, "
+                  "%.6f off at worst)", stamp, g_slices.size(), worst);
+    check(g_slices.size() == 4 && at == 20512 && worst < 1e-9, line);
   }
 
   d->deactivate(handle);
