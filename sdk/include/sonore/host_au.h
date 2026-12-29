@@ -1484,12 +1484,17 @@ private:
       case kAudioUnitEvent_PropertyChange:
         switch (event->mArgument.mProperty.mPropertyID) {
           case kAudioUnitProperty_Latency:
-          case kAudioUnitProperty_ParameterList:
             // A new latency is applied by preparing again, as for the other
-            // formats; a new parameter list is read there too.
+            // formats. Not one that prepare() left: a unit that says it each
+            // time it is initialized is heard here after prepare() is over,
+            // and was restarted for it again and again.
+            if (self->prepared_ && self->latencySamples() != self->preparedLatency_)
+              self->restartRequested_.store(true);
+            break;
+          case kAudioUnitProperty_ParameterList:
+            // A new parameter list is read by preparing again too.
             self->restartRequested_.store(true);
-            if (event->mArgument.mProperty.mPropertyID == kAudioUnitProperty_ParameterList)
-              self->parametersStale_.store(true);
+            self->parametersStale_.store(true);
             break;
           case kAudioUnitProperty_ParameterInfo:
             self->infoStale_.store(true); // a name, a unit: takeParameterInfoChanged()
@@ -1564,6 +1569,7 @@ private:
   bool takesInput_ = false;
   bool initialized_ = false;
   bool prepared_ = false;
+  uint32_t preparedLatency_ = 0; // main thread: what a new one is told by
   bool saidOffline_ = false; ///< what the unit was last told of setOffline()
   std::vector<float> inStore_, outStore_;
   std::vector<float*> outPtrs_;
@@ -2005,6 +2011,7 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
   midiFailures_.store(0);
   lastRenderStatus_.store(0);
   layAutomation();
+  preparedLatency_ = latencySamples();
   prepared_ = true;
   return true;
 }

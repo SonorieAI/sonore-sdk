@@ -109,7 +109,8 @@ int main(int argc, char** argv) {
   messages of CLAP and LV2 plugins;
 - a restart: when `takeRestartRequest()` is true, call `release()`, look at `buses()`
   and the parameters again, and `prepare()`. A plugin asks for one when its latency,
-  its buses or its parameter list changes;
+  its buses or its parameter list changes. Read `latencySamples()` after every
+  `prepare()`: a plugin that has another latency from then on need not ask;
 - an export: `setOffline(true)` before `prepare()` says it is not in real time, and
   `setOffline(false)` that it plays again;
 - its track: `setTrackInfo()` with the name and colour, again whenever they change;
