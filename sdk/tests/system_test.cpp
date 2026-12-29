@@ -499,6 +499,20 @@ void testStreams() {
             past.read(got.data(), 10) == 0,
         "...and one that starts past the source's end is empty");
 
+  // Two entries of one container, each behind a buffer. Reading the first
+  // leaves the source before the second, which has to see that it is not at
+  // its own start.
+  {
+    SubregionStream one(source, 100, 50);
+    BufferedInputStream oneBuffered(one, 16);
+    SubregionStream two(source, 5000, 50);
+    BufferedInputStream twoBuffered(two, 16);
+    char a[4] = {}, b[4] = {};
+    check(oneBuffered.read(a, 4) == 4 && twoBuffered.read(b, 4) == 4 && std::memcmp(a, big.data() + 100, 4) == 0 &&
+              std::memcmp(b, big.data() + 5000, 4) == 0,
+          "...and two over one source each read their own bytes");
+  }
+
   // A second reader of the same bytes, which outlives the first.
   {
     auto first = std::make_unique<MemoryInputStream>(std::vector<uint8_t>(big.begin(), big.begin() + 5000));

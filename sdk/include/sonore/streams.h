@@ -586,11 +586,14 @@ public:
     return length_ < 0 ? available : (length_ < available ? length_ : available);
   }
   /** The source's position less the window's start: the two share one
-   *  position, so reading the source elsewhere moves this too. Never
-   *  negative: in a source that ends before the window starts, it is 0. */
+   *  position, so reading the source elsewhere moves this too, to a
+   *  negative position if that is before the window. In a source that ends
+   *  before the window starts, it is 0. */
   int64_t getPosition() override {
     const int64_t pos = source_ ? source_->getPosition() - start_ : 0;
-    return pos > 0 ? pos : 0;
+    // Only at the source's end: a reader that found 0 with the source merely
+    // elsewhere would not seek, and read what is there as the window's start.
+    return pos < 0 && source_->isExhausted() ? 0 : pos;
   }
   bool setPosition(int64_t pos) override {
     if (!source_) return false;
