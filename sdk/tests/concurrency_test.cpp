@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -94,6 +95,31 @@ int main(int argc, char** argv) {
   }
   const auto* factory =
       static_cast<const clap_plugin_factory_t*>(clap_entry.get_factory(CLAP_PLUGIN_FACTORY_ID));
+  // CLAP has every method of its two factories thread-safe, and a host that
+  // scans on several threads makes the first calls on more than one at once.
+  // Both descriptors were filled by whoever came first, behind a plain flag:
+  // the other could be handed one with no id in it yet.
+  {
+    const auto* discovery = static_cast<const clap_preset_discovery_factory_t*>(
+        clap_entry.get_factory(CLAP_PRESET_DISCOVERY_FACTORY_ID));
+    std::atomic<int> here{0}, whole{0};
+    const auto scan = [&] {
+      ++here;
+      while (here.load() < 2) {
+      }
+      const auto* d = factory->get_plugin_descriptor(factory, 0);
+      const auto* p = discovery->get_descriptor(discovery, 0);
+      if (d && d->id && d->name && d->vendor && d->features && std::strcmp(d->id, kDesc.id) == 0 && p && p->id &&
+          p->name && p->vendor && std::strcmp(p->id, (std::string(kDesc.id) + ".presets").c_str()) == 0)
+        ++whole;
+    };
+    if (factory && discovery) {
+      std::thread one(scan), two(scan);
+      one.join();
+      two.join();
+    }
+    check(whole.load() == 2, "the first calls to both factories, from two threads at once, answer both");
+  }
   const clap_plugin_descriptor_t* desc = factory ? factory->get_plugin_descriptor(factory, 0) : nullptr;
   const clap_plugin_t* plugin = desc ? factory->create_plugin(factory, &g_host, desc->id) : nullptr;
   if (!plugin || !plugin->init(plugin)) {

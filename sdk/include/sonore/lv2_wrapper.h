@@ -1400,21 +1400,16 @@ inline const void* extensionData(const char* uri) {
 }
 
 inline const LV2_Descriptor* descriptor() {
-  static char uri[256];
-  static LV2_Descriptor d = {};
-  static bool ready = false;
-  if (!ready) {
-    pluginUri(uri, sizeof(uri));
-    d.URI = uri;
-    d.instantiate = instantiate;
-    d.connect_port = connectPort;
-    d.activate = activate;
-    d.run = run;
-    d.deactivate = deactivate;
-    d.cleanup = cleanup;
-    d.extension_data = extensionData;
-    ready = true;
-  }
+  struct Uri {
+    char text[256];
+  };
+  static const Uri uri = [] { // whole before any thread sees it, as below
+    Uri made = {};
+    pluginUri(made.text, sizeof(made.text));
+    return made;
+  }();
+  static const LV2_Descriptor d = {uri.text, instantiate, connectPort,  activate,
+                                   run,      deactivate,  cleanup,      extensionData};
   return &d;
 }
 

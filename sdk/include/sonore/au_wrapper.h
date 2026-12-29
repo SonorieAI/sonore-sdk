@@ -717,11 +717,16 @@ constexpr AudioUnitPropertyID kSonorePropertyUnitPointer = 64901;
  *  versions would otherwise share one class whose methods live in whichever
  *  binary registered first -- see cocoa::uniqueClassName. */
 inline const char* auViewFactoryClassName() {
-  static char name[96] = {0};
-  if (!name[0])
-    std::snprintf(name, sizeof(name), "SonoreAUViewFactory_%llx",
+  struct Name {
+    char text[96];
+  };
+  static const Name name = [] { // whole before any thread sees it
+    Name made = {};
+    std::snprintf(made.text, sizeof(made.text), "SonoreAUViewFactory_%llx",
                   (unsigned long long) (uintptr_t) (void*) &auViewFactoryClassName);
-  return name;
+    return made;
+  }();
+  return name.text;
 }
 
 /** What makes the view: au_view.h, when the plugin includes it. */
