@@ -4226,6 +4226,10 @@ public:
       scope->thisValue = thisValue.isVoid() ? Access::fromObject(global_) : thisValue;
       if (code.isNamedExpression) bind(*scope, code.name, fnVar);
     }
+    // Before the parameters, whose default values may use it; one of the same
+    // name takes its place.
+    if (code.usesArguments && !code.isArrow)
+      bind(*scope, "arguments", arrayOf(std::vector<JsVar>(args, args + n)));
     for (size_t i = 0; i < code.params.size(); ++i) {
       JsVar value;
       if (code.hasRest && i + 1 == code.params.size()) {
@@ -4238,8 +4242,6 @@ public:
       if (value.isUndefined() && code.defaults[i]) value = eval(code.defaults[i].get(), scope);
       bind(*scope, code.params[i], value);
     }
-    if (code.usesArguments && !code.isArrow && !scope->find("arguments"))
-      bind(*scope, "arguments", arrayOf(std::vector<JsVar>(args, args + n)));
     for (const std::string& v : code.varNames)
       if (!scope->find(v)) scope->add(v, JsVar(), 0);
     scope->recharge();
@@ -6233,8 +6235,9 @@ inline size_t clampIndex(double v, size_t length) {
   return v >= (double) length ? length : (size_t) v;
 }
 
-/** Case mapping for ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic --
- *  the European alphabets. Other scripts are returned unchanged. */
+/** Case mapping for ASCII, Latin-1, Latin Extended-A and Romanian, modern
+ *  Greek and Cyrillic -- the European alphabets. Other scripts are returned
+ *  unchanged. What takes more than one letter to know is in changeCase. */
 inline uint32_t caseMap(uint32_t c, bool upper) {
   if (upper) {
     if (c >= 'a' && c <= 'z') return c - 32;
@@ -6249,10 +6252,18 @@ inline uint32_t caseMap(uint32_t c, bool upper) {
       if (c == 0x130 || c == 0x138 || c == 0x149 || c == 0x178) return c;
       return (c % 2 == 1) ? c - 1 : c;
     }
-    if (c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2) return c - 32;
+    if (c >= 0x218 && c <= 0x21B) return (c % 2 == 1) ? c - 1 : c;
+    if (c == 0x3AC) return 0x386; // the accented vowels, apart from the rest
+    if (c >= 0x3AD && c <= 0x3AF) return c - 37;
     if (c == 0x3C2) return 0x3A3;
+    if (c >= 0x3B1 && c <= 0x3CB) return c - 32;
+    if (c == 0x3CC) return 0x38C;
+    if (c == 0x3CD || c == 0x3CE) return c - 63;
     if (c >= 0x430 && c <= 0x44F) return c - 32;
     if (c >= 0x450 && c <= 0x45F) return c - 80;
+    if (c >= 0x4C1 && c <= 0x4CE) return (c % 2 == 0) ? c - 1 : c;
+    if (c == 0x4C0 || c == 0x4CF) return 0x4C0;
+    if ((c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x52F)) return (c % 2 == 1) ? c - 1 : c;
     return c;
   }
   if (c >= 'A' && c <= 'Z') return c + 32;
@@ -6265,10 +6276,32 @@ inline uint32_t caseMap(uint32_t c, bool upper) {
     if (c == 0x131 || c == 0x138 || c == 0x149 || c == 0x17F) return c;
     return (c % 2 == 0) ? c + 1 : c;
   }
-  if (c >= 0x391 && c <= 0x3A9 && c != 0x3A2) return c + 32;
+  if (c >= 0x218 && c <= 0x21B) return (c % 2 == 0) ? c + 1 : c;
+  if (c == 0x386) return 0x3AC;
+  if (c >= 0x388 && c <= 0x38A) return c + 37;
+  if (c == 0x38C) return 0x3CC;
+  if (c == 0x38E || c == 0x38F) return c + 63;
+  if (c >= 0x391 && c <= 0x3AB && c != 0x3A2) return c + 32;
   if (c >= 0x410 && c <= 0x42F) return c + 32;
   if (c >= 0x400 && c <= 0x40F) return c + 80;
+  if (c == 0x4C0 || c == 0x4CF) return 0x4CF;
+  if (c >= 0x4C1 && c <= 0x4CE) return (c % 2 == 1) ? c + 1 : c;
+  if ((c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x52F)) return (c % 2 == 0) ? c + 1 : c;
   return c;
+}
+
+/** A letter that has a case, though it may have no other. */
+inline bool isCased(uint32_t c) {
+  return caseMap(c, true) != c || caseMap(c, false) != c || c == 0xDF || c == 0x138 || c == 0x149 || c == 0x390 ||
+         c == 0x3B0;
+}
+
+/** What may stand in a word without ending it: the marks that go on a letter,
+ *  and the punctuation found inside words. */
+inline bool isCaseIgnorable(uint32_t c) {
+  return c == '\'' || c == '.' || c == ':' || c == '^' || c == '`' || c == 0xA8 || c == 0xAD || c == 0xAF ||
+         c == 0xB4 || c == 0xB7 || c == 0xB8 || (c >= 0x300 && c <= 0x36F) || (c >= 0x483 && c <= 0x489) ||
+         (c >= 0x200B && c <= 0x200F) || c == 0x2019;
 }
 
 inline std::string changeCase(const std::string& text, bool upper) {
@@ -6276,12 +6309,34 @@ inline std::string changeCase(const std::string& text, bool upper) {
   out.reserve(text.size());
   const unsigned char* s = (const unsigned char*) text.data();
   size_t i = 0;
+  uint32_t before = 0; // the last that is not ignorable
   while (i < text.size()) {
     const uint32_t cp = decodeCodePoint(s, text.size(), i);
     if (upper && cp == 0xDF) { // ß has no capital in one letter
       out += "SS";
       continue;
     }
+    if (upper && (cp == 0x390 || cp == 0x3B0)) { // nor have ΐ and ΰ, with both accents
+      appendCodePoint(out, cp == 0x390 ? 0x399 : 0x3A5);
+      appendCodePoint(out, 0x308);
+      appendCodePoint(out, 0x301);
+      continue;
+    }
+    if (!upper && cp == 0x3A3 && isCased(before)) { // Σ, which is ς at the end of a word
+      uint32_t after = 0;
+      for (size_t j = i; j < text.size();) {
+        const uint32_t next = decodeCodePoint(s, text.size(), j);
+        if (isCaseIgnorable(next)) continue;
+        after = next;
+        break;
+      }
+      if (!isCased(after)) {
+        appendCodePoint(out, 0x3C2);
+        before = cp;
+        continue;
+      }
+    }
+    if (!isCaseIgnorable(cp)) before = cp;
     appendCodePoint(out, caseMap(cp, upper));
   }
   return out;
