@@ -160,11 +160,13 @@ function(_sonore_same_libraries NAMED LINKED SCOPE)
   # and -Map=a.map, or -exported_symbols_list and a.txt. Half of one is worse
   # than all of it. A lone -Xlinker took the next word of the VST3's link line,
   # -shared, and it built and did not load. So where one is in two words, only
-  # what cannot be the other half goes on.
+  # what cannot be the other half goes on: LINKER:a.map can, LINKER:-z,now not.
   set(_after_xlinker "$<AND:$<IN_LIST:-Xlinker,${_all}>,$<BOOL:$<FILTER:${_all},INCLUDE,^(--?version-script|--?(un)?exported_symbol|-Bsymbolic|--?Map|--?map[^-a-z]|${_file})>>>")
-  set(_before_value "$<BOOL:$<FILTER:${_all},INCLUDE,(^|[^-A-Za-z0-9_/.])--?(version-script|(un)?exported_symbols?(_list)?|Map|map)$>>")
+  set(_name "(^|[^-A-Za-z0-9_/.])--?(version-script|(un)?exported_symbols?(_list)?|Map|map)$")
+  set(_before_value "$<BOOL:$<FILTER:${_all},INCLUDE,${_name}>>")
+  set(_no_half "^((SHELL:|LINKER:|LINKER:SHELL:)(-Xlinker +-|-Wl.-|-[^XW])|-fsanitize|-fprofile|-fcoverage|-flto|-fuse-ld|-pthread$|--coverage$)")
   target_link_options(${LINKED} ${SCOPE}
-    "$<IF:$<OR:${_after_xlinker},${_before_value}>,$<FILTER:${_shared},INCLUDE,^(SHELL:|LINKER:|-fsanitize|-fprofile|-fcoverage|-flto|-fuse-ld|-pthread$|--coverage$)>,${_shared}>")
+    "$<IF:$<OR:${_after_xlinker},${_before_value}>,$<FILTER:$<FILTER:${_shared},EXCLUDE,${_name}>,INCLUDE,${_no_half}>,${_shared}>")
 endfunction()
 
 # ── What a Mac bundle is called ──────────────────────────────────────────────
