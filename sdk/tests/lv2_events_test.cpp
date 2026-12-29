@@ -174,6 +174,18 @@ int main() {
     check(receivedAt(0x80, 63) == 64 && offs == 1, line);
   }
 
+  // The host stops there instead, and starts again: the note-on of a zero-frame
+  // run is not for the session after. It played by itself, and hung.
+  midi.begin();
+  midi.midi(0, 0x90, 66, 100);
+  d->run(handle, 0);
+  d->deactivate(handle);
+  d->activate(handle);
+  midi.begin();
+  g_received.clear();
+  d->run(handle, 64);
+  check(g_received.empty(), "a note-on in a zero-frame run is gone once the plugin was stopped and started");
+
   // An interface opened over a held chord. The mask of what sounds was sent when
   // it changed and at no other time, so that keyboard was drawn with every key
   // up. The notify port has to be given its room again before each run.

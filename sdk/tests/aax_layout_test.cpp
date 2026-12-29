@@ -27,12 +27,14 @@ struct SonoreDsp {
 };
 
 #define SONORE_NUM_PARAMS 1
-static const sonore::ParamInfo kParamTable[] = {{"gain", "Gain", "", 0.0f, 1.0f, 1.0f, 0}};
+static const sonore::ParamInfo kParamTable[] = {{"gain", "Gain", "\xC2\xB0", 0.0f, 1.0f, 1.0f, 0}};
 static const sonore::AuxBusInfo kAux[] = {{"Low", 1}, {"High", 2}};
 static sonore::PluginDescriptor describe() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.aaxlayout";
-  d.name = "AAX Layout Test With A Long Name";
+  // Longer than any short form, and each of them ends inside a character.
+  d.name = "\xE3\x82\xB3\xE3\x83\xBC\xE3\x83\xA9\xE3\x82\xB9\xE3\x82\xB3\xE3\x83\xBC"
+           "\xE3\x83\xA9\xE3\x82\xB9\xE3\x82\xB3\xE3\x83\xBC\xE3\x83\xA9\xE3\x82\xB9";
   d.vendor = "Sonorie";
   d.params = kParamTable;
   d.numParams = 1;
@@ -79,7 +81,12 @@ int main() {
     if (scan.collection.effects.empty()) return 1;
     const EffectSeen& effect = *scan.collection.effects[0];
     check(scan.collection.id == kDesc.id && scan.collection.manufacturer == "Sonorie", "under its id and vendor");
-    check(effect.names.size() == 5 && effect.names[4] == "AAX", "with names for narrow places");
+    check(effect.names.size() == 5 && effect.names[4] == "\xE3\x82\xB3", "with names for narrow places");
+    bool whole = true;
+    for (const std::string& name : effect.names)
+      whole = whole && sonore::StateBag::isUtf8Text((const uint8_t*) name.data(), name.size());
+    check(whole && effect.names[1].size() == 30 && effect.names[2].size() == 15 && effect.names[3].size() == 6,
+          "each ending on a whole character");
     check(effect.components.size() == 2, "as mono and as stereo");
     std::vector<AAX_CPropertyValue> ids;
     for (const Component* c : effect.components) {
@@ -96,6 +103,17 @@ int main() {
       ids.push_back(c->properties->values[(int) AAX_eProperty_PlugInID_Native]);
     }
     check(ids.size() == 2 && ids[0] != ids[1], "each width under an id of its own");
+  }
+
+  {
+    const sonore::aax::Display display(0);
+    const auto shown = [&](int32_t room) {
+      AAX_CString text;
+      display.ValueToString(1.0f, room, &text);
+      return std::string(text.Get());
+    };
+    check(shown(4) == "1.00" && shown(6) == "1.00 " && shown(7) == "1.00 \xC2\xB0" && shown(64) == shown(7),
+          "a value for a narrow readout ends on a whole character");
   }
 
   Controller controller;

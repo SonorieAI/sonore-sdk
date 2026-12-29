@@ -264,8 +264,9 @@ public:
     char text[96];
     formatParamValue(kDesc.params[index_], value, text, sizeof(text));
     // Pro Tools asks for a length when the readout is narrow (a control
-    // surface's scribble strip): cut to it rather than let it overflow.
-    if (maxChars > 0 && maxChars < (int32_t) sizeof(text)) text[maxChars] = '\0';
+    // surface's scribble strip): cut to it rather than let it overflow. Only
+    // when it is longer: past its end is whatever the memory held.
+    if (maxChars > 0) text[utf8Cut(text, std::strlen(text), (size_t) maxChars)] = '\0';
     out->Set(text);
     return true;
   }
@@ -1432,7 +1433,7 @@ private:
 // ── Description ──────────────────────────────────────────────────────────────
 
 /** Names at the lengths Pro Tools picks between for narrow places: the full
- *  name, then 31, 16, 8 and 4 characters. */
+ *  name, then 31, 16, 8 and 4 bytes, or as many as end on a whole character. */
 template <typename Add>
 inline void addNames(const char* name, Add&& add) {
   const std::string full = name && *name ? name : "Sonore Plugin";
@@ -1441,7 +1442,7 @@ inline void addNames(const char* name, Add&& add) {
   last = full;
   for (size_t length : {31u, 16u, 8u, 4u}) {
     if (full.size() <= length) continue;
-    std::string cut = full.substr(0, length);
+    std::string cut = full.substr(0, utf8Cut(full.data(), full.size(), length));
     while (!cut.empty() && cut.back() == ' ') cut.pop_back();
     if (cut.empty() || cut == last) continue;
     add(cut.c_str());

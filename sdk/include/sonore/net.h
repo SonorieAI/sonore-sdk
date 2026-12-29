@@ -2751,9 +2751,9 @@ private:
 /**
  * The hand-over between a platform that PUSHES a response (libcurl's
  * callbacks, NSURLSession's delegate) and a reader that pulls it: the head
- * once, then bytes. Bounded -- a megabyte -- so a fast server and a slow
- * reader do not buffer a whole download in memory: the producer waits for
- * room, and cancel() releases it.
+ * once, then bytes. Bounded -- a megabyte not read yet, and at most another
+ * that has been -- so a fast server and a slow reader do not buffer a whole
+ * download in memory: the producer waits for room, and cancel() releases it.
  */
 class HttpPipe {
 public:
@@ -2777,6 +2777,11 @@ public:
       const size_t take = n < room ? n : room;
       if (readPos_ > 0 && readPos_ == data_.size()) {
         data_.clear();
+        readPos_ = 0;
+      } else if (readPos_ >= kCapacity) {
+        // A reader that is always a little behind never empties it, and what
+        // it had read stayed until the end: the whole download, in memory.
+        data_.erase(data_.begin(), data_.begin() + (std::ptrdiff_t) readPos_);
         readPos_ = 0;
       }
       data_.insert(data_.end(), p, p + take);
@@ -2841,6 +2846,12 @@ public:
       return -1;
     }
     return 0;
+  }
+
+  /** How many bytes it holds, the ones already read among them. */
+  size_t held() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return data_.size();
   }
 
 private:

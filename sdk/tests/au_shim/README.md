@@ -36,8 +36,9 @@ the real check.
 One program goes further and RUNS on these declarations:
 `tests/uikit_window_test.cpp` brings the few runtime calls
 `gfx/window_uikit.h` makes, with views that know only their superview and
-their window, to check which window a menu is put in. What UIKit does with it
-is still for a device.
+their window, to check which window a menu is put in, and takes the standalone
+app (`standalone_ios.h`) through its launch, its background and its scenes.
+What UIKit does with it is still for a device.
 
 ## What this is
 

@@ -1339,6 +1339,41 @@ std::string fetch(const URL& url, const URL::InputStreamOptions& options, int* s
   return body;
 }
 
+/** What libcurl and NSURLSession hand a download over through: a reader that
+ *  is always a few bytes behind gets all of it, and the pipe does not keep it. */
+void testHttpPipe() {
+  section("a download handed to a slower reader");
+  netdetail::HttpPipe pipe;
+  const auto byteAt = [](size_t i) { return (uint8_t) ((i * 7 + i / 251) & 0xff); };
+  constexpr size_t kTotal = 16u << 20, kPiece = 60000;
+  std::vector<uint8_t> piece(kPiece), got(kPiece);
+  std::string error;
+  size_t pushed = 0, popped = 0, most = 0;
+  bool right = true;
+  const auto pop = [&](size_t wanted) {
+    const int n = pipe.pop(got.data(), (int) wanted, error);
+    for (int i = 0; i < n; ++i) right = right && got[(size_t) i] == byteAt(popped + (size_t) i);
+    popped += n > 0 ? (size_t) n : 0;
+    return n > 0;
+  };
+  while (pushed < kTotal) {
+    const size_t n = (std::min)(kPiece, kTotal - pushed);
+    for (size_t i = 0; i < n; ++i) piece[i] = byteAt(pushed + i);
+    pipe.push(piece.data(), n);
+    pushed += n;
+    most = (std::max)(most, pipe.held());
+    // Down to its last three bytes, and never to none.
+    while (pushed - popped > 3 && pop((std::min)(kPiece, pushed - popped - 3))) {}
+  }
+  pipe.finish(true, "");
+  while (pop(kPiece)) {}
+  check(right && popped == kTotal && error.empty(), "every byte arrives, in order");
+  char line[160];
+  std::snprintf(line, sizeof(line), "and it never holds more than two megabytes of the sixteen (%.2f)",
+                (double) most / (1u << 20));
+  check(most <= 2 * netdetail::HttpPipe::kCapacity, line);
+}
+
 void testHttp(const std::string& dir) {
   section("HTTP (WinHTTP / NSURLSession / libcurl) against a local server");
   TestHttpServer server;
@@ -2766,6 +2801,7 @@ int main(int argc, char** argv) {
   testUrls();
   testSockets();
   if (network) testMulticastDelivery();
+  testHttpPipe();
   testHttp(dir);
   testRealHttps();
   testProcesses();

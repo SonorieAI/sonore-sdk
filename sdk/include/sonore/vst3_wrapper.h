@@ -4634,7 +4634,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE factoryGetFactoryInfo(
     void*, Steinberg_PFactoryInfo* info) {
   if (!info) return Steinberg_kInvalidArgument;
   std::memset(info, 0, sizeof(*info));
-  std::snprintf(info->vendor, sizeof(info->vendor), "%s", kDesc.vendor);
+  copyUtf8(info->vendor, sizeof(info->vendor), kDesc.vendor);
   std::snprintf(info->url, sizeof(info->url), "%s", kDesc.url ? kDesc.url : "");
   std::snprintf(info->email, sizeof(info->email), "%s", "");
   info->flags = 0x10; // kUnicode
@@ -4650,7 +4650,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE factoryGetClassInfo(void*, Stein
   std::memcpy(info->cid, componentUid(), sizeof(Steinberg_TUID));
   info->cardinality = 0x7FFFFFFF; // kManyInstances
   std::snprintf(info->category, sizeof(info->category), "%s", audioModuleCategory());
-  std::snprintf(info->name, sizeof(info->name), "%s", kDesc.name);
+  copyUtf8(info->name, sizeof(info->name), kDesc.name);
   return Steinberg_kResultOk;
 }
 
@@ -4680,10 +4680,10 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE factoryGetClassInfo2(void*, Stei
   std::memcpy(info->cid, componentUid(), sizeof(Steinberg_TUID));
   info->cardinality = 0x7FFFFFFF;
   std::snprintf(info->category, sizeof(info->category), "%s", audioModuleCategory());
-  std::snprintf(info->name, sizeof(info->name), "%s", kDesc.name);
+  copyUtf8(info->name, sizeof(info->name), kDesc.name);
   info->classFlags = 0;
   std::snprintf(info->subCategories, sizeof(info->subCategories), "%s", subCategories());
-  std::snprintf(info->vendor, sizeof(info->vendor), "%s", kDesc.vendor);
+  copyUtf8(info->vendor, sizeof(info->vendor), kDesc.vendor);
   std::snprintf(info->version, sizeof(info->version), "%s", kDesc.version);
   std::snprintf(info->sdkVersion, sizeof(info->sdkVersion), "%s", "VST 3.7.0");
   return Steinberg_kResultOk;

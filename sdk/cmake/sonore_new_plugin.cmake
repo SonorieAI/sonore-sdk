@@ -85,6 +85,17 @@ endif()
 if(NOT _target MATCHES "^[A-Za-z][A-Za-z0-9_]*$")
   _fail("-DTARGET=\"${_target}\" is not a target name (a letter, then letters, digits, _)")
 endif()
+# CMake and its generators keep some names for themselves, in either case with
+# Visual Studio, and a project whose CLAP target took one did not configure.
+set(_reserved all all_build zero_check clean test run_tests install preinstall help
+              package package_source edit_cache rebuild_cache)
+string(TOLOWER "${_target}" _targetLower)
+if(_targetLower IN_LIST _reserved)
+  if(DEFINED TARGET AND NOT "${TARGET}" STREQUAL "")
+    _fail("-DTARGET=\"${_target}\" is a name CMake keeps for itself; pass another, like ${_target}Plugin")
+  endif()
+  set(_target "${_target}Plugin")
+endif()
 set(TARGET "${_target}") # what the templates call it
 
 # The identity: reverse-DNS, unique per product, permanent once shipped.

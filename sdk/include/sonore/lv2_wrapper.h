@@ -513,6 +513,11 @@ inline void activate(LV2_Handle handle) {
   // With the defaults, or the last run's settings: a control port is the
   // plugin's to read in run() alone, so what a restored session set comes with
   // the first one. The latency port is written again at the end of it.
+  //
+  // And with no events: what a run of no frames left for the next one is not
+  // for one after an activation, as in every other format. Its note-on played
+  // by itself there, and the host knew of no note to end.
+  clapwrap::discardEvents(&self->shared);
   clapwrap::prepareDsp(&self->shared);
   // With room for the latency to move: LV2 has no restart (see follow()).
   const uint32_t latency = clapwrap::dspLatency(self->shared.dsp);
@@ -2125,8 +2130,8 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
         separator();
         char symbol[64], label[80];
         std::snprintf(symbol, sizeof(symbol), "aux%u_%u", (unsigned) b, (unsigned) c);
-        std::snprintf(label, sizeof(label), "%s %u", kDesc.auxOutputs[b].name,
-                      (unsigned) (c + 1));
+        const size_t n = copyUtf8(label, sizeof(label), kDesc.auxOutputs[b].name);
+        std::snprintf(label + n, sizeof(label) - n, " %u", (unsigned) (c + 1));
         std::fprintf(out,
                      "        a lv2:OutputPort , lv2:AudioPort ;\n"
                      "        lv2:index %d ;\n"

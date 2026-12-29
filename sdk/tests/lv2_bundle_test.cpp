@@ -40,7 +40,12 @@ static sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"gain", "Gain", "dB", -12.0f, 12.0f, 0.0f, 0, nullptr, nullptr, 0, true, false, false, 0.5f},
     {"floor", "Floor", "dB", -60.0f, -6.0f, -30.0f, 0, nullptr, nullptr, 0, true, false, false, 0.5f},
 };
-static const sonore::AuxBusInfo kAuxOutputs[] = {{"The \"Dry\" one", 2}};
+static const sonore::AuxBusInfo kAuxOutputs[] = {
+    {"The \"Dry\" one", 2},
+    // 88 bytes, which is more than the name of one of its ports has room for.
+    {"A \xE3\x82\xB3 \xE3\x82\xB3 \xE3\x82\xB3 \xE3\x82\xB3 \xE3\x82\xB3 \xE3\x82\xB3 \xE3\x82\xB3 \xE3\x82\xB3 \xE3\x82\xB3 \xE3\x82\xB3 "
+     "\xE3\x82\xB3\xE3\x82\xB3 \xE3\x82\xB3\xE3\x82\xB3 \xE3\x82\xB3\xE3\x82\xB3 \xE3\x82\xB3\xE3\x82\xB3 \xE3\x82\xB3\xE3\x82\xB3 \xE3\x82\xB3\xE3\x82\xB3 \xE3\x82\xB3\xE3\x82\xB3",
+     2}};
 static const float kValues[SONORE_NUM_PARAMS] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 1234567.0f, 1.0f, 0.0f, 440.0f, 0.5f, 3.0f, -20.0f};
 static const sonore::Preset kPresets[] = {{"Bass \"Heavy\"", kValues, SONORE_NUM_PARAMS}};
 static sonore::PluginDescriptor describe() {
@@ -51,7 +56,7 @@ static sonore::PluginDescriptor describe() {
   d.params = kParamTable;
   d.numParams = SONORE_NUM_PARAMS;
   d.auxOutputs = kAuxOutputs;
-  d.numAuxOutputs = 1;
+  d.numAuxOutputs = 2;
   d.presets = kPresets;
   d.numPresets = 1;
   kParamTable[2].automatable = false;
@@ -100,6 +105,9 @@ int main() {
   sonore::turtle::Document plugin, presets, manifest;
   const bool read = sonore::turtle::parse(textOf(folder + "/plugin.ttl"), "", &plugin);
   check(read, "and can be read");
+  const std::string description = textOf(folder + "/plugin.ttl");
+  check(sonore::StateBag::isUtf8Text((const uint8_t*) description.data(), description.size()),
+        "a name too long for a port ends on a whole character, and the file is text throughout");
   check(sonore::turtle::parse(textOf(folder + "/manifest.ttl"), "", &manifest) &&
             sonore::turtle::parse(textOf(folder + "/presets.ttl"), "", &presets),
         "with what goes with it");

@@ -109,6 +109,26 @@ if(rc EQUAL 0 OR NOT out MATCHES "-DID=\"com[.]mycompany[.]myplugin\"")
   message(FATAL_ERROR "the generator did not say how to quote an id (${rc}):\n${out}")
 endif()
 
+# A name CMake keeps for itself. "test" was taken as the target's, and the
+# project it made did not configure. Asked for as the target, it is refused;
+# the other targets have a word after it, so only the CLAP's could clash.
+foreach(name test Install)
+  execute_process(COMMAND "${CMAKE_COMMAND}" "-DNAME=${name}" "-DDIR=${WORK}/named_${name}" -P "${script}"
+                  RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "the generator failed on a plugin called \"${name}\" (${rc}):\n${out}")
+  endif()
+  file(READ "${WORK}/named_${name}/CMakeLists.txt" made)
+  if(NOT made MATCHES "CLAP +${name}Plugin[ \r\n)]")
+    message(FATAL_ERROR "a plugin called \"${name}\" was given a target CMake reserves:\n${made}")
+  endif()
+endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -DNAME=Mine -DTARGET=clean "-DDIR=${WORK}/taken" -P "${script}"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(rc EQUAL 0 OR EXISTS "${WORK}/taken" OR NOT out MATCHES "-DTARGET=\"clean\"")
+  message(FATAL_ERROR "the generator took a target name CMake reserves (${rc}):\n${out}")
+endif()
+
 # The derived identity is the id's. A second product of the vendor whose name
 # starts the same way, "Glass Pad Pro", got the Audio Unit "Glass Pad" had --
 # its subtype was four letters of the name, aumu Glas Acme for both -- and

@@ -478,10 +478,33 @@ static void testThreads() {
   audio.join();
 }
 
+/** Notes sent and never rendered, at a stop: they are not for the next start. */
+static void testStopped() {
+  std::printf("\n-- stopped with a note waiting --\n");
+  Host host;
+  Buffers io;
+  const unsigned char dump[] = {0xF0, 1, 2, 0xF7};
+  host.initialize();
+  g_pressed = 0;
+  host.midi(0x90u, 60u, 100u, 0u);
+  MusicDeviceSysEx(host.unit, dump, sizeof(dump));
+  check(host.reset() == noErr && render(host, io, 0, 64) == noErr && g_pressed == 0,
+        "a note sent before a reset does not start after it");
+  host.midi(0x90u, 61u, 100u, 0u);
+  check(host.uninitialize() == noErr && host.initialize() == noErr && render(host, io, 64, 64) == noErr &&
+            g_pressed == 0,
+        "nor one sent before the unit was uninitialised");
+  host.uninitialize();
+  host.midi(0x90u, 62u, 100u, 0u);
+  check(host.initialize() == noErr && render(host, io, 128, 64) == noErr && g_pressed == 1 && host.dsp().note == 62,
+        "one sent before it is initialised does");
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   testNews();
   testThreads();
+  testStopped();
   std::printf("── a unit, from its factory to its close ──\n");
   {
     Host many[16]; // one is often in the right place by luck

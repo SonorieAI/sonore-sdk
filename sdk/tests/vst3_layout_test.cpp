@@ -36,8 +36,11 @@ struct SonoreDsp {
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"gain", "Gain", "dB", -60.0f, 6.0f, 0.0f, 0},
 };
+// Characters of three bytes. VST3 has 63 bytes for a name, and a letter in front
+// of thirty of them puts the end of that inside one.
+#define TEN_KANA "\xE3\x82\xB3\xE3\x83\xBC\xE3\x83\xA9\xE3\x82\xB9\xE3\x82\xB3\xE3\x83\xBC\xE3\x83\xA9\xE3\x82\xB9\xE3\x82\xB3\xE3\x83\xBC"
 static const sonore::PluginDescriptor kDesc = {
-    "com.sonorie.test.layouts", "Layouts", "Sonorie", "1.0.0",
+    "com.sonorie.test.layouts", "L" TEN_KANA TEN_KANA TEN_KANA, "S" TEN_KANA TEN_KANA TEN_KANA, "1.0.0",
     "Writes down which speaker each channel is.", "https://sonorie.com",
     false, kParamTable, SONORE_NUM_PARAMS, nullptr, 0, "utility", nullptr, nullptr,
     1, 8, // any width
@@ -73,6 +76,19 @@ int main() {
   }
   check(processor != nullptr, "the plugin is created");
   if (!processor) return 1;
+
+  {
+    Steinberg_PFactoryInfo maker{};
+    Steinberg_PClassInfo2 more{};
+    Steinberg_IPluginFactory2* second = nullptr;
+    factory->lpVtbl->getFactoryInfo(factory, &maker);
+    factory->lpVtbl->queryInterface(factory, Steinberg_IPluginFactory2_iid, (void**) &second);
+    if (second) second->lpVtbl->getClassInfo2(second, 0, &more);
+    const std::string kana = TEN_KANA TEN_KANA, name = "L" + kana, vendor = "S" + kana;
+    check(name == info.name && name == more.name && vendor == maker.vendor && vendor == more.vendor,
+          "a name too long for the factory ends on a whole character");
+    if (second) second->lpVtbl->release(second);
+  }
 
   // One block in the arrangement given, at either precision, and what it heard.
   std::vector<float> narrow(64);
