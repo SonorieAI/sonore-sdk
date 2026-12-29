@@ -424,6 +424,48 @@ static void drops() {
   }
 }
 
+/** A sheet on the page's window, which is off the screen, and made transparent
+ *  like it at once. */
+static NSWindow* sheetOf(Page& page) {
+  until([&] { return [page.window attachedSheet] != nil; }, 60);
+  NSWindow* sheet = [page.window attachedSheet];
+  [sheet setAlphaValue:0];
+  return sheet;
+}
+
+static void questions() {
+  std::printf("what a page asks\n");
+  const char* asks = "<script>addEventListener('load',function(){setTimeout(function(){"
+                     "say(confirm('Delete the preset?')?1:0)},200)})</script>";
+  for (const bool ok : {true, false})
+    @autoreleasepool {
+      Page page(asks, bridgeOfOne());
+      NSWindow* sheet = sheetOf(page);
+      check(sheet != nil && page.said.empty(), "confirm() is a sheet over the window, and the page waits");
+      if (sheet) [page.window endSheet:sheet returnCode:ok ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn];
+      until([&] { return !page.said.empty(); }, 20);
+      check(!page.said.empty() && page.said[0] == (ok ? 1 : 0), ok ? "OK is yes" : "Cancel is no");
+    }
+  @autoreleasepool {
+    Page page("<script>addEventListener('load',function(){setTimeout(function(){"
+              "say(confirm('One?')&&confirm('Two?')?1:0)},200)})</script>",
+              bridgeOfOne());
+    for (int i = 0; i < 2; ++i)
+      if (NSWindow* sheet = sheetOf(page)) {
+        [page.window endSheet:sheet returnCode:NSAlertFirstButtonReturn];
+        until([&] { return [page.window attachedSheet] != sheet; }, 20);
+      }
+    until([&] { return !page.said.empty(); }, 20);
+    check(!page.said.empty() && page.said[0] == 1, "two asked one after the other are both asked");
+  }
+  @autoreleasepool {
+    Page page(asks, bridgeOfOne());
+    const bool up = sheetOf(page) != nil;
+    page.view.destroy(); // WebKit throws if the page is not answered
+    check(up && until([&] { return [page.window attachedSheet] == nil; }, 10), "the editor closed, the sheet goes too");
+  }
+}
+
 extern "C" id objc_storeWeak(id* where, id what);
 extern "C" id objc_loadWeakRetained(id* where);
 
@@ -464,6 +506,7 @@ int main() {
     commands();
     folder();
     drops();
+    questions();
     gone(false);
     gone(true);
     std::printf("%s\n", failures ? "FAILED" : "all passed");

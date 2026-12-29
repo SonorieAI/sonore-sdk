@@ -41,6 +41,9 @@ struct TypedEditor : gfx::AudioProcessorEditor {
     if (k.altDown) typed += "/alt";
     return true;
   }
+  void mouseDown(const gfx::MouseEvent&) override { ++presses; }
+  void mouseMove(const gfx::MouseEvent&) override { ++moves; }
+  int presses = 0, moves = 0;
   void paint(gfx::Graphics& g) override {
     g.fillAll(gfx::Colour::fromRGB(0x00ff00));
     g.setColour(gfx::Colour::fromRGB(0xff0000));
@@ -348,6 +351,33 @@ static void testKeyboard() {
   a.destroy();
 }
 
+static void testTooltip() {
+  std::printf("-- a tooltip over the editor --\n");
+  Activity a(1001);
+  android::run(&a.a, new standalone::AndroidApp());
+  a.toFront();
+  a.tap(100.0f, 100.0f);
+  gfx::Label words("Gain");
+  gfx::TooltipWindow tip;
+  check(tip.show(words, 50, 50, 100, 100), "it shows where the pointer is");
+  g_editor->typed.clear();
+  g_editor->presses = g_editor->moves = 0;
+  a.key(AKEYCODE_1);
+  check(g_editor->typed == "1", "what is typed while it shows reaches the editor");
+  a.tap(100.0f, 100.0f);
+  check(g_editor->presses == 1, "and so does a click on it");
+  AInputEvent hover;
+  hover.type = AINPUT_EVENT_TYPE_MOTION;
+  hover.action = AMOTION_EVENT_ACTION_HOVER_MOVE;
+  hover.x = hover.y = 110.0f;
+  a.queue.events.push_back(hover);
+  a.readInput();
+  check(g_editor->moves == 1, "and the pointer that moves over it");
+  tip.close();
+  a.stop();
+  a.destroy();
+}
+
 static void testPageDies() {
   std::printf("-- the web page's process is ended --\n");
   g_pagesOpen = true;
@@ -558,6 +588,7 @@ int main() {
   testKeyboard();
   testScrolledByAFinger();
   testMenusStayOnTheScreen();
+  testTooltip();
   testPageDies();
   testPageOpenedAgain();
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

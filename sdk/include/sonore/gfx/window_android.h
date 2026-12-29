@@ -156,6 +156,7 @@ private:
     fullFrame_ = true;
   }
   NativeWindowAndroid* layerAt(int x, int y) const;
+  NativeWindowAndroid* keyLayer() const;
   NativeWindowAndroid* grabbingPopup() const;
   bool handleMotion(const AInputEvent* event);
   bool handleKey(const AInputEvent* event);
@@ -267,6 +268,9 @@ public:
   bool isOpen() const { return open_; }
   bool isPopup() const { return isPopup_; }
   bool grabsPointer() const { return isPopup_ && grabsMouse_; }
+  /** Not a tooltip, which is only looked at: what is under it gets the touch,
+   *  the pointer and the keys. */
+  bool takesInput() const { return !isPopup_ || grabsMouse_; }
 
   Bitmap& bitmap() { return backing_.bitmap(); }
   const Bitmap& bitmap() const { return backing_.bitmap(); }
@@ -379,7 +383,13 @@ private:
 
 inline NativeWindowAndroid* AndroidSurface::layerAt(int x, int y) const {
   for (auto it = layers_.rbegin(); it != layers_.rend(); ++it)
-    if ((*it)->contains(x, y)) return *it;
+    if ((*it)->takesInput() && (*it)->contains(x, y)) return *it;
+  return nullptr;
+}
+
+inline NativeWindowAndroid* AndroidSurface::keyLayer() const {
+  for (auto it = layers_.rbegin(); it != layers_.rend(); ++it)
+    if ((*it)->takesInput()) return *it;
   return nullptr;
 }
 
@@ -642,11 +652,13 @@ inline bool androidKeyCharacter(int32_t device, int32_t code, int32_t meta, uint
 }
 
 inline bool AndroidSurface::handleKey(const AInputEvent* event) {
-  // A hardware keyboard, into whichever layer has the focus: the top one.
+  // A hardware keyboard, into whichever layer has the focus: the top one that
+  // is not a tooltip.
   if (AKeyEvent_getAction(event) != AKEY_EVENT_ACTION_DOWN) return false;
   const int32_t code = AKeyEvent_getKeyCode(event);
   if (code == AKEYCODE_BACK) return false; // the system's: it ends the activity
-  if (layers_.empty() || !layers_.back()->router()) return false;
+  NativeWindowAndroid* layer = keyLayer();
+  if (!layer || !layer->router()) return false;
   const int32_t meta = AKeyEvent_getMetaState(event);
   KeyPress k;
   k.shiftDown = (meta & AMETA_SHIFT_ON) != 0;
@@ -694,7 +706,7 @@ inline bool AndroidSurface::handleKey(const AInputEvent* event) {
         return false;
     }
   }
-  const std::shared_ptr<WindowSession> hold = layers_.back()->session();
+  const std::shared_ptr<WindowSession> hold = layer->session();
   return hold->router.keyPressed(k);
 }
 

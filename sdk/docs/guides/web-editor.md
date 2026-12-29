@@ -130,6 +130,12 @@ Audio Units have no way to ask their host for a menu, so `contextMenu` does
 nothing there, and in an AUv3 `chooseFile` and `loadDropped` do nothing either.
 CLAP and VST3 do all of them.
 
+`alert()`, `confirm()` and `prompt()` ask in a dialog over the editor. The page
+waits for the answer; the host and the sound do not. On macOS, iOS and Android,
+one still up when the editor closes answers as Cancel does. An
+`<input type="file">` opens nothing on macOS and Android: call `chooseFile`,
+which on a phone does nothing either.
+
 ### The user's presets
 
 A preset menu of the page's own, over the files the native preset bar uses
