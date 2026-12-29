@@ -9403,6 +9403,55 @@ static void testStreamedSampler() {
     check(late == 0 && wrong == 0, msg);
   }
 
+  // A voice holds the start of its loop whatever the window has: read from the
+  // window, it was missing for a loop further into the file, or given before
+  // the first seek(). It counted as an underrun before any note, and a loop
+  // longer than the window played silence at every wrap.
+  for (size_t loopStart : {(size_t) 8000, (size_t) 45000})
+    for (size_t length : {(size_t) 20000, (size_t) 70000})
+      for (bool seekFirst : {true, false}) {
+        SampleData resident;
+        resident.interleaved = source.data();
+        resident.numFrames = kFrames;
+        resident.numChannels = 2;
+        resident.sampleRate = 48000.0;
+        resident.rootNote = 60;
+        resident.looping = true;
+        resident.loopStart = loopStart;
+        resident.loopEnd = loopStart + length;
+
+        SampleStreamer streamer;
+        streamer.open(kPath);
+        SampleData streamed = resident;
+        streamed.interleaved = nullptr;
+        streamed.streamer = &streamer;
+        SampleVoice a, b;
+        a.setSampleRate(48000.0);
+        b.setSampleRate(48000.0);
+        a.setSample(&resident);
+        if (seekFirst) streamer.seek(0);
+        streamer.setLoop(resident.loopStart, resident.loopEnd);
+        b.setSample(&streamed);
+        if (!seekFirst) streamer.seek(0);
+        const unsigned long long before = streamer.underrunFrames();
+        a.noteOn(60);
+        b.noteOn(60);
+        size_t differing = 0;
+        for (size_t i = 0; i < resident.loopEnd + length + 1000; ++i) {
+          if ((i % 64) == 0) streamer.service((uint64_t) b.position());
+          if (a.renderChannel(0) != b.renderChannel(0)) ++differing;
+          a.advance();
+          b.advance();
+        }
+        char msg[220];
+        std::snprintf(msg, sizeof(msg),
+                      "a loop of %zu frames from %zu, the sample given %s the seek: %llu underrun before the note, "
+                      "%llu after, %zu samples differ",
+                      length, loopStart, seekFirst ? "after" : "before", before,
+                      (unsigned long long) streamer.underrunFrames(), differing);
+        check(before == 0 && streamer.underrunFrames() == 0 && differing == 0, msg);
+      }
+
   // A voice reused for a new note while its previous note is still releasing
   // must loop again. The allocator steals the same-key voice by design, and a
   // leftover releasing_ (only stop() cleared it before) made looping() return

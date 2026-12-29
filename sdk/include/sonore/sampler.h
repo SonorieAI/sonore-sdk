@@ -127,9 +127,11 @@ public:
     updateRate();
   }
 
-  /** [main thread] Attach a sample. ALLOCATES when the sample is streamed,
-   *  which is why this is not something to call from a note-on handler on the
-   *  audio thread -- give a voice its sample when the instrument loads. */
+  /** [main thread] Attach a sample. ALLOCATES and reads the file when the
+   *  sample is streamed, which is why this is not something to call from a
+   *  note-on handler on the audio thread -- give a voice its sample when the
+   *  instrument loads. The streamer has to be open(); its seek() may come
+   *  before or after, and its worker may be running. */
   void setSample(const SampleData* sample) {
     sample_ = sample;
     updateRate();
@@ -148,9 +150,13 @@ public:
       loopPrefix_.assign(kLoopPrefixFrames * channels, 0.0f);
       loopPrefixFilled_ = 0;
       if (sample->looping && sample->loopEnd > sample->loopStart && sample->streamer) {
+        // From the file, not from the streamer's window: that holds what is
+        // about to play, and before the first seek() nothing. The prefix stayed
+        // empty for a loop further in, and the frames were counted as underruns
+        // before a note had played.
         loopPrefixStart_ = sample->loopStart;
         loopPrefixFilled_ =
-            sample->streamer->read(loopPrefixStart_, loopPrefix_.data(), kLoopPrefixFrames);
+            sample->streamer->readFromFile(loopPrefixStart_, loopPrefix_.data(), kLoopPrefixFrames);
       }
     } else {
       cache_.clear();

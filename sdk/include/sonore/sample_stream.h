@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -366,6 +367,16 @@ public:
     return done;
   }
 
+  /** [main or worker] Copy `frames` frames from `startFrame` straight out of
+   *  the file, wherever the window is; returns how many there were. For what a
+   *  voice keeps for good, like the start of its loop. Blocking, and not for
+   *  the audio thread: it reads the disk and waits for a service() that does.
+   *  Nothing it does counts as an underrun. */
+  size_t readFromFile(uint64_t startFrame, float* interleaved, size_t frames) {
+    std::lock_guard<std::mutex> lock(readerLock_);
+    return reader_.read(startFrame, interleaved, frames);
+  }
+
 private:
   /** Recycle the half before playback as the half after the window. The
    *  order matters: the half is shut to readers, the samples land, then the
@@ -413,7 +424,7 @@ private:
     tailFilled_.store(0, std::memory_order_seq_cst);
     waitForReaders();
     tailStart_ = fromFrame;
-    const size_t filled = fromFrame < reader_.numFrames() ? reader_.read(fromFrame, tail_.data(), kTailFrames) : 0;
+    const size_t filled = fromFrame < reader_.numFrames() ? readFromFile(fromFrame, tail_.data(), kTailFrames) : 0;
     tailFilled_.store(filled, std::memory_order_seq_cst);
   }
 
@@ -457,10 +468,11 @@ private:
 
   size_t fillHalf(size_t half, uint64_t fromFrame) {
     if (fromFrame >= reader_.numFrames()) return 0;
-    return reader_.read(fromFrame, buffer_.data() + half * kHalfFrames * channels_, kHalfFrames);
+    return readFromFile(fromFrame, buffer_.data() + half * kHalfFrames * channels_, kHalfFrames);
   }
 
   AudioFileReader reader_;
+  std::mutex readerLock_; // reader_ has one file position; read() on the audio thread never takes it
   std::vector<float> buffer_;
   std::atomic<size_t> filled_[2] = {{0}, {0}};
   std::atomic<uint64_t> state_{0}; // pack(): the window's base and its readable halves
