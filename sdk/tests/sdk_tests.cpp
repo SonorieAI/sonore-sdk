@@ -38971,6 +38971,66 @@ static void testMultibandSplitter() {
     check(worst < 1e-3, l);
   }
 
+  // The knobs of a circuit pedal turned while it runs, as another preset does.
+  // The fuzz pot carries Q2's bias, and moved in one sample put it out at
+  // +7 dBFS on silence. Under a note each of them was a step: the volume's nine
+  // times the note's own largest, the source's 4, the screamer's drive 13.
+  {
+    using sonore::FuzzFace;
+    using sonore::TubeScreamer;
+    const auto fuzz = [] {
+      auto d = std::make_unique<FuzzFace>();
+      d->setSampleRate(48000.0f);
+      d->setFuzz(0.7f);
+      d->setVolume(0.5f);
+      d->setSourceImpedance(10000.0f);
+      return d;
+    };
+    const auto screamer = [] {
+      auto d = std::make_unique<TubeScreamer>();
+      d->setSampleRate(48000.0f);
+      d->setDrive(0.0f);
+      return d;
+    };
+    double thump = 0.0;
+    for (float to : {1.0f, 0.3f}) {
+      auto d = fuzz();
+      for (int n = 0; n < 24000; ++n) d->process(0.0f);
+      d->setFuzz(to);
+      for (int n = 0; n < 24000; ++n) thump = std::max(thump, (double) std::fabs(d->process(0.0f)));
+    }
+    char l[260];
+    std::snprintf(l, sizeof(l), "a Fuzz Face's fuzz turned on silence does not thump (%.1f dBFS)", 20.0 * std::log10(thump + 1e-12));
+    check(thump < 0.1, l);
+
+    // The largest step over those of the note at the settings before and after;
+    // and where it ends up is where a pedal set there before audio is.
+    double off = 0.0;
+    const auto turned = [&](auto&& make, auto&& turn) {
+      auto moved = make(), there = make();
+      turn(*there);
+      double own = 0.0, step = 0.0, m1 = 0.0, t1 = 0.0;
+      for (int n = 0; n < 96000; ++n) {
+        const float x = 0.02f * (float) std::sin(2.0 * kTestPi * 110.0 * n / 48000.0);
+        if (n == 24000) turn(*moved);
+        const double m = moved->process(x), t = there->process(x);
+        if (n > 12000) (n < 24000 ? own : step) = std::max(n < 24000 ? own : step, std::fabs(m - m1));
+        if (n > 12000) own = std::max(own, std::fabs(t - t1));
+        if (n > 90000) off = std::max(off, std::fabs(m - t));
+        m1 = m;
+        t1 = t;
+      }
+      return step / own;
+    };
+    const double byFuzz = turned(fuzz, [](FuzzFace& d) { d.setFuzz(1.0f); });
+    const double byVolume = turned(fuzz, [](FuzzFace& d) { d.setVolume(1.0f); });
+    const double bySource = turned(fuzz, [](FuzzFace& d) { d.setSourceImpedance(1000.0f); });
+    const double byDrive = turned(screamer, [](TubeScreamer& d) { d.setDrive(1.0f); });
+    std::snprintf(l, sizeof(l), "its fuzz, volume and source, and a screamer's drive, glide under a note (steps x%.2f x%.2f x%.2f "
+                  "x%.2f of its own) and arrive (%.2g off)", byFuzz, byVolume, bySource, byDrive, off);
+    check(byFuzz < 1.5 && byVolume < 1.5 && bySource < 1.5 && byDrive < 1.5 && off < 1e-3, l);
+  }
+
   // A tube stage given its circuit and triode every block, the same each time,
   // is the same stage running on. Each call rebuilt the plate curve (3.7 ms)
   // and reset the stage: a click every block.
