@@ -154,6 +154,7 @@ struct Api {
   void* (*soup_message_headers_new)(int) = nullptr;
   void (*soup_message_headers_append)(void*, const char*, const char*) = nullptr;
   void (*webkit_settings_set_enable_webgl)(GObjectPtr, int) = nullptr;
+  void (*webkit_settings_set_default_charset)(GObjectPtr, const char*) = nullptr;
   GObjectPtr (*g_memory_input_stream_new_from_data)(const void*, long, void (*)(void*)) = nullptr;
   void (*g_object_unref)(GObjectPtr) = nullptr;
   void* (*g_error_new_literal)(unsigned, int, const char*) = nullptr;
@@ -328,6 +329,7 @@ inline Api& api() {
                         api.webkit_uri_scheme_response_set_content_type && api.soup_message_headers_get_one &&
                         api.soup_message_headers_new && api.soup_message_headers_append;
     bindOptional(wk, "webkit_settings_set_enable_webgl", &api.webkit_settings_set_enable_webgl);
+    bindOptional(wk, "webkit_settings_set_default_charset", &api.webkit_settings_set_default_charset);
     bindOptional(gio, "g_memory_input_stream_new_from_data", &api.g_memory_input_stream_new_from_data);
     bindOptional(glib, "g_error_new_literal", &api.g_error_new_literal);
     bindOptional(glib, "g_error_free", &api.g_error_free);
@@ -601,6 +603,10 @@ private:
       if (GObjectPtr settings = a.webkit_web_view_get_settings(webview_)) {
         a.webkit_settings_set_enable_developer_extras(settings, 0);
         if (a.webkit_settings_set_enable_webgl) a.webkit_settings_set_enable_webgl(settings, 1);
+        // A page is UTF-8, as the other backends say in its Content-Type. A
+        // scheme's answer has no room for that here, and one that does not
+        // say so itself was read as Latin-1.
+        if (a.webkit_settings_set_default_charset) a.webkit_settings_set_default_charset(settings, "utf-8");
       }
     }
 

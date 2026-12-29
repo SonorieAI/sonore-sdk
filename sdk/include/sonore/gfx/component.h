@@ -439,8 +439,9 @@ public:
    * Move and resize, in the parent's coordinates and logical units.
    *
    * Does nothing when the rectangle is unchanged. Otherwise the old and the new
-   * area are both repainted, resized() runs if the SIZE changed (not for a move
-   * alone), and ComponentListeners hear componentMovedOrResized. A NaN becomes
+   * area are both repainted, resized() and then the children's
+   * parentSizeChanged() run if the SIZE changed (not for a move alone), and
+   * ComponentListeners hear componentMovedOrResized. A NaN becomes
    * 0 and anything beyond 2^24 either way is clamped, so a layout that divided
    * by zero cannot produce bounds that are undefined to convert to int.
    */
@@ -473,7 +474,16 @@ public:
     // Watched across resized(), which is layout code and may delete this --
     // the listeners are told only about a component that still exists.
     detail::DeletionWatch alive(this);
-    if (sizeChanged) resized();
+    if (sizeChanged) {
+      resized();
+      // From the back, and counted again each time: one of them may take
+      // itself out.
+      for (size_t i = alive.deleted ? 0 : children_.size(); i > 0;) {
+        children_[--i]->parentSizeChanged();
+        if (alive.deleted) break;
+        i = (std::min)(i, children_.size());
+      }
+    }
     if (!alive.deleted && !componentListeners_.empty())
       notifyComponentListeners(alive, [&](ComponentListener& l) {
         l.componentMovedOrResized(*this, moved, sizeChanged);
@@ -777,6 +787,10 @@ public:
    *  where a component lays out its children. Not called for a move alone; the
    *  first setBounds that gives a size calls it. The default does nothing. */
   virtual void resized() {}
+  /** The parent's size changed: called on each of its children by its setBounds,
+   *  after its resized(). For a component that places itself -- an Overlay goes
+   *  on covering its parent this way. The default does nothing. */
+  virtual void parentSizeChanged() {}
   /** `child` is no longer inside this: taken out, moved into something else, or
    *  destroyed. By then it may be half destroyed, so it is an address to compare
    *  and nothing more. For whoever keeps one beside the list of children -- the
@@ -2180,6 +2194,8 @@ private:
    * Snapshotted before any is called, and each checked against the live set
    * before its call -- a listener's handler may destroy another listener, or
    * the component; what it cannot do is make this call into freed memory.
+   * Once the component is gone the rest are not told: the event is about it,
+   * and its `eventComponent` would point at what was freed.
    * Nothing at all happens while no listener is attached anywhere.
    */
   template <typename Fn>
@@ -2191,8 +2207,11 @@ private:
       for (const auto& entry : c->mouseListeners())
         if (c == target || entry.second) told.push_back(entry.first);
     const std::vector<MouseListener*>& live = detail::liveMouseListeners();
-    for (MouseListener* l : told)
+    detail::DeletionWatch alive(target);
+    for (MouseListener* l : told) {
+      if (alive.deleted) return;
       if (std::find(live.begin(), live.end(), l) != live.end()) fn(*l);
+    }
   }
 
   void updateDragTarget(Point rootPos) {
@@ -2209,13 +2228,19 @@ private:
         break;
       }
 
+    // They are told of a copy: what one does about it may be to cancel the drag
+    // or delete its source, and that empties drag_ while it is being read.
+    const DragSource what = drag_;
     if (target != dragTarget_) {
       detail::DeletionWatch alive(target);
-      if (dragTarget_) dragTarget_->itemDragExit(drag_);
-      dragTarget_ = alive.deleted ? nullptr : target;
-      if (dragTarget_) dragTarget_->itemDragEnter(drag_);
+      Component* const previous = dragTarget_;
+      dragTarget_ = nullptr; // first: cancelling the drag from in there would tell it twice
+      if (previous) previous->itemDragExit(what);
+      if (alive.deleted || !dragging_) return;
+      dragTarget_ = target;
+      if (dragTarget_) dragTarget_->itemDragEnter(what);
     }
-    if (dragTarget_) dragTarget_->itemDragMove(drag_, dragTarget_->rootToLocal(rootPos));
+    if (dragging_ && dragTarget_) dragTarget_->itemDragMove(what, dragTarget_->rootToLocal(rootPos));
   }
 
   /** What a point of the window is over: nothing, once the tree has gone. */

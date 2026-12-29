@@ -481,8 +481,10 @@ constexpr AudioUnitPropertyID kRenderContextObserver =
 /** Over a COPY of the list. A listener may take itself away while it is told,
  *  which moved the next one into its place: that one was passed over, and
  *  never heard of the change. One an earlier listener took away is not
- *  called. False: one of them closed the unit, and nothing of it is left. */
-inline bool notifyListeners(Unit* unit, AudioUnitPropertyID property) {
+ *  called. False: one of them closed the unit, and nothing of it is left.
+ *  `scope` and `element` are where it changed. */
+inline bool notifyListeners(Unit* unit, AudioUnitPropertyID property,
+                            AudioUnitScope scope = kAudioUnitScope_Global, AudioUnitElement element = 0) {
   const std::weak_ptr<char> life = unit->life;
   const std::vector<Unit::Listener> told = unit->listeners;
   for (const Unit::Listener& l : told) {
@@ -490,7 +492,7 @@ inline bool notifyListeners(Unit* unit, AudioUnitPropertyID property) {
     bool still = false;
     for (const Unit::Listener& now : unit->listeners)
       still = still || (now.property == l.property && now.proc == l.proc && now.userData == l.userData);
-    if (still) l.proc(l.userData, unit->hostInstance, property, kAudioUnitScope_Global, 0);
+    if (still) l.proc(l.userData, unit->hostInstance, property, scope, element);
     if (life.expired()) return false;
   }
   return true;
@@ -1062,6 +1064,7 @@ inline OSStatus applyClassInfo(Unit* unit, CFPropertyListRef plist) {
   // the get callback returns 0 (EOF) once the bag has consumed the rest, which
   // is how the serializer knows the bag ended.
   size_t offset = 0;
+  const bool bypassed = unit->shared.bypass.engaged;
   const bool loaded =
       clapwrap::loadStateBody(&unit->shared,
                               [bytes, length, &offset](void* dst, size_t want) -> size_t {
@@ -1090,6 +1093,9 @@ inline OSStatus applyClassInfo(Unit* unit, CFPropertyListRef plist) {
   unit->shared.uiEchoValid = false;
   notifyAllParametersChanged(unit);
   notifyListeners(unit, kAudioUnitProperty_PresentPreset);
+  // The state brings its bypass, and the host's own button has to follow.
+  if (!kDesc.isInstrument && bypassed != unit->shared.bypass.engaged)
+    notifyListeners(unit, kAudioUnitProperty_BypassEffect);
   return noErr;
 }
 
@@ -1164,7 +1170,7 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       const ParamInfo& p = kDesc.params[element];
       auto* info = (AudioUnitParameterInfo*) outData;
       std::memset(info, 0, sizeof(*info));
-      std::snprintf(info->name, sizeof(info->name), "%s", p.label);
+      copyUtf8(info->name, sizeof(info->name), p.label);
       info->cfNameString = newString(p.label);
       info->unit = unitFor(p);
       // A named choice is Indexed, and its names come from
@@ -1195,6 +1201,10 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       // Every value has text, from ParameterStringFromValue: the same text
       // the other formats show.
       info->flags |= kAudioUnitParameterFlag_ValuesHaveStrings;
+      // Without it a host may move a parameter in the 128 steps of a MIDI
+      // control: a semitone each, over the range of a filter.
+      if (!p.readOnly && (p.stepCount == 0 || p.stepCount > 128))
+        info->flags |= kAudioUnitParameterFlag_IsHighResolution;
       // AU has display CURVES rather than an exponent: the host picks the
       // shape from a flag. Logarithmic is the one that matches a skew below
       // one, which is every frequency and time control there is. A skew
@@ -1527,7 +1537,7 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
         unit->mainLayout.clear();
         unit->mainLayoutBytes = 0;
       }
-      notifyListeners(unit, kAudioUnitProperty_StreamFormat);
+      notifyListeners(unit, kAudioUnitProperty_StreamFormat, scope, element);
       return noErr;
     }
 
@@ -1555,7 +1565,7 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
       if (!list) // of no meaning beside a tag
         reinterpret_cast<AudioChannelLayout*>(unit->mainLayout.data())->mNumberChannelDescriptions = 0;
       unit->mainLayoutBytes = bytes;
-      notifyListeners(unit, kAudioUnitProperty_AudioChannelLayout);
+      notifyListeners(unit, kAudioUnitProperty_AudioChannelLayout, scope, element);
       return noErr;
     }
 
@@ -1571,7 +1581,7 @@ inline OSStatus setProperty(void* self, AudioUnitPropertyID property, AudioUnitS
       if (unit->initialised && *(const Float64*) inData != unit->sampleRate)
         return kAudioUnitErr_PropertyNotWritable;
       unit->sampleRate = *(const Float64*) inData;
-      notifyListeners(unit, kAudioUnitProperty_SampleRate);
+      notifyListeners(unit, kAudioUnitProperty_SampleRate, scope, element);
       return noErr;
 
     case kAudioUnitProperty_MaximumFramesPerSlice:
@@ -2046,10 +2056,22 @@ inline OSStatus initialize(void* self) {
   return noErr;
 }
 
+/** What the host has sent and no render has played: none of it is for a render
+ *  after a stop, where a note-on would start by itself and nothing end it.
+ *  Under the unit's turn, being the render's to read. */
+inline void discardHostMidi(Unit* unit) {
+  unit->hostMidi.clear();
+  unit->hostSysex.clear();
+  clapwrap::discardEvents(&unit->shared);
+}
+
 inline OSStatus uninitialize(void* self) {
   const ::sonore::detail::NoBlock quiet(unitOf(self)->turn);
   if (!quiet) return kAudioUnitErr_CannotDoInCurrentContext;
   unitOf(self)->initialised = false;
+  // Here and not in initialize(): a program change sent to a unit that is not
+  // initialised yet is for its first render.
+  discardHostMidi(unitOf(self));
   // A main-thread call every host makes, for a session with no editor open:
   // the output guard's report, if one is still owed.
   clapwrap::reportOutputGuard(&unitOf(self)->shared);
@@ -2060,7 +2082,7 @@ inline OSStatus reset(void* self, AudioUnitScope, AudioUnitElement) {
   auto* unit = unitOf(self);
   const ::sonore::detail::NoBlock quiet(unit->turn);
   if (!quiet) return kAudioUnitErr_CannotDoInCurrentContext;
-  unit->shared.midi.clear();
+  discardHostMidi(unit);
   forgetHeldOutputs(unit);
   setSharedSpec(unit);
   clapwrap::resetDsp(&unit->shared); // the DSP's reset() if it has one, prepare() if not

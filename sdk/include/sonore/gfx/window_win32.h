@@ -220,6 +220,7 @@ public:
       router_ = nullptr;
       return false;
     }
+    detail::peerOpened(hwnd_, backing_);
     refreshDisplays();
     // Our own window's DPI, now that there is one. Usually the parent's, and
     // when it is not -- a top-level window that landed on another monitor --
@@ -308,6 +309,8 @@ public:
       // there will paint into an object that is halfway gone.
       SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
       KillTimer(hwnd_, kTimerId);
+      // And what is embedded in it out first, or it would go with it.
+      detail::peerClosing(hwnd_);
       DestroyWindow(hwnd_);
       hwnd_ = nullptr;
     }
@@ -334,6 +337,8 @@ public:
     inTick_ = false;
     pendingHighSurrogate_ = 0;
     dropNextChar_ = false;
+    syncedFocus_ = nullptr;
+    scaleGiven_ = false;
   }
 
   /** Opened by openPopup() and not closed since. */
@@ -375,9 +380,12 @@ public:
    *
    * A host that implements the scale extension overrides whatever the monitor
    * said, because it may be compositing our view into a surface it scales
-   * itself -- its answer is about the view, ours is only about the screen.
+   * itself -- its answer is about the view, ours is only about the screen. So
+   * it holds until close(), whatever monitor the host's window is taken to:
+   * the size the host gave the view was worked out with it.
    */
   void setScale(float scale) {
+    scaleGiven_ = true;
     backing_.setScale(scale);
     render();
   }
@@ -559,16 +567,22 @@ public:
    * buttons want keyboard focus too (for Tab), and a plugin that grabbed the
    * keyboard whenever a knob moved would swallow the host's space bar. So the
    * test is the caret: a component that has one is being typed into.
+   *
+   * A screen reader that moves the focus to a knob is the exception: its user
+   * works the knob with the keys, so the keyboard stays until a click, or until
+   * they go back to the host themselves.
    */
   void syncKeyboardFocus() {
     if (isPopup_ || !hwnd_ || !router_) return;
     Component* focused = router_->focused();
+    syncedFocus_ = focused;
     Rect caret;
     const bool typing = focused && focused->caretBounds(&caret);
     const HWND has = GetFocus();
     if (typing && has != hwnd_) {
       SetFocus(hwnd_);
-    } else if (!typing && has == hwnd_) {
+    } else if (!typing && has == hwnd_ &&
+               !(focused && uiaRoot_ && uiaRoot_->readerHasKeyboard())) {
       // Back to the window we live in -- the host's. A standalone's window
       // has no parent and simply keeps it.
       if (HWND parent = GetParent(hwnd_)) SetFocus(parent);
@@ -633,6 +647,18 @@ public:
   }
 
 private:
+  /** syncKeyboardFocus for a focus that nothing pressed here just moved: a
+   *  button, which acts as it comes UP, a menu's choice, a reader, the plugin's
+   *  own clock. The name prompt a Save button opened had the caret, and what was
+   *  typed went to the host. Only when it did move, so that a user who has gone
+   *  back to the host keeps the keyboard there. And unless the user `acted` in
+   *  this window, not while another window is the one in use: SetFocus would
+   *  bring ours to the front of it. It is seen to when ours is in use again. */
+  void followFocus(bool acted = false) {
+    if (!router_ || router_->focused() == syncedFocus_) return;
+    if (!acted && GetActiveWindow() != GetAncestor(hwnd_, GA_ROOT)) return;
+    syncKeyboardFocus();
+  }
 
   /** Repaint, drawing only what changed.
    *
@@ -911,6 +937,7 @@ private:
     const std::shared_ptr<WindowSession> session = self->session_;
     MouseRouter& router = session->router;
     const auto settled = [&]() -> LRESULT {
+      if (session->open) self->followFocus();
       if (session->open) self->renderIfDirty();
       return 0;
     };
@@ -935,6 +962,9 @@ private:
           if (tick) tick();
           if (!session->open) return 0;
           self->inTick_ = false;
+          if (self->uiaRoot_ && GetFocus() != hwnd) self->uiaRoot_->forgetReader(); // the user has left
+          self->followFocus();
+          if (!session->open) return 0;
           // And repaint if the tick changed anything. Without this the clock
           // pulls new values into the widgets and leaves the old picture on
           // screen -- which is worse than having no clock, because the state
@@ -1018,11 +1048,17 @@ private:
       // kept its old scale until a host happened to call setScale -- blurred,
       // or twice the size, on the new screen. The window's DPI is read back
       // rather than carried: the message's own parameters are unused.
+      //
+      // Not over a scale somebody gave: a host with a zoom of its own, or one
+      // that was told a size at a scale of 1, has a window made for that, and
+      // the editor drawn at the monitor's was cut off in it.
       case 0x02E3: { // WM_DPICHANGED_AFTERPARENT
         const float scale = dpiScaleForWindow(hwnd);
-        if (scale > 0.0f && std::fabs(scale - self->backing_.scale()) > 0.001f) {
+        if (!self->scaleGiven_ && scale > 0.0f && std::fabs(scale - self->backing_.scale()) > 0.001f) {
           self->backing_.setScale(scale);
-          self->render();
+          // The same pixels are another size to the content now.
+          if (const std::function<void()> laidOut = self->onResized) laidOut();
+          if (session->open) self->render();
         }
         return 0;
       }
@@ -1046,7 +1082,10 @@ private:
         detail::noteWin32Mouse(PointerSample::Phase::Down, self->pointOf(lp));
         router.mouseDown(self->pointOf(lp), self->countClick(msg == WM_LBUTTONDBLCLK, lp), shiftHeld(),
                                  ctrlHeld(), altHeld());
-        if (session->open) self->syncKeyboardFocus();
+        if (session->open) {
+          if (self->uiaRoot_) self->uiaRoot_->forgetReader();
+          self->syncKeyboardFocus();
+        }
         return settled();
       }
       // ── An input method is about to compose ─────────────────────────────
@@ -1107,6 +1146,7 @@ private:
         // again: the menu could then never be dismissed except by choosing.
         // And a menu keeps its own, for the same reason.
         if (session->open && !self->isPopup_ && GetCapture() == hwnd) ReleaseCapture();
+        if (session->open) self->followFocus(/*acted=*/true);
         return settled();
       case WM_MOUSELEAVE:
         // Consumed by the message it produced: re-armed on the next move, or
@@ -1319,7 +1359,11 @@ private:
                 router, hwnd, msg, wp,
                 [self](int x, int y) { return self->backing_.toLogical(x, y); }, shiftHeld(),
                 ctrlHeld(), altHeld())) {
-          if (session->open && msg == WM_POINTERDOWN) self->syncKeyboardFocus();
+          if (session->open && msg == WM_POINTERDOWN) {
+            if (self->uiaRoot_) self->uiaRoot_->forgetReader();
+            self->syncKeyboardFocus();
+          }
+          if (session->open && msg == WM_POINTERUP) self->followFocus(/*acted=*/true);
           return settled();
         }
         break;
@@ -1373,6 +1417,8 @@ private:
 
   HWND foreground_ = nullptr;   // when the menu opened
   bool dropNextChar_ = false;   // a shortcut's, already acted on
+  Component* syncedFocus_ = nullptr; // as of the last syncKeyboardFocus; compared, never followed
+  bool scaleGiven_ = false;     // by setScale(), so not the monitor's to change
   bool trackingLeave_ = false;
   bool inTick_ = false;
   int clicks_ = 0; // in a row

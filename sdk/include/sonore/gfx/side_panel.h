@@ -63,11 +63,13 @@ public:
     if (was && localBounds().contains(e.position) && onClick) onClick();
   }
   bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled()) return false;
     if (!key.is(KeyPress::Return) && key.character != ' ') return false;
     if (onClick) onClick();
     return true;
   }
-  AccessibleInfo accessibleInfo() const override { return baseInfo(AccessibleRole::Button); }
+  AccessibleInfo accessibleInfo() const override { return buttonInfo(); }
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
 private:
   bool pressed_ = false;
@@ -177,6 +179,9 @@ public:
     clock_ = now;
     if (show == showing_ && (show ? isVisible() : true)) return;
     showing_ = show;
+    // What loses the keyboard here commits what was typed in it, and whoever
+    // hears of that may take this drawer away.
+    detail::DeletionWatch alive(this);
     if (show) {
       coverParent();
       if (!isVisible()) {
@@ -190,6 +195,7 @@ public:
         // or the drawer would remember itself as where to go back to.
         if (!isInside(router->focused())) focusBefore_ = router->focused();
         if (Component* first = firstFocusable(&body_)) router->setFocus(first);
+        if (alive.deleted) return;
       }
     }
     animator_.animateBounds(&body_, restingBounds(show), slideSeconds_, now, show ? Easing::Out : Easing::In);
@@ -202,11 +208,12 @@ public:
         Component* restore = focusBefore_;
         focusBefore_ = nullptr;
         router->setFocus(stillInTree(restore) ? restore : nullptr);
+        if (alive.deleted) return;
       }
     }
-    finishIfClosed();
     repaint();
-    if (onPanelShowHide) onPanelShowHide(show);
+    finishIfClosed();
+    if (!alive.deleted && onPanelShowHide) onPanelShowHide(show);
   }
 
   /** The state the drawer is heading for: true from the moment it starts
@@ -261,10 +268,11 @@ public:
 
   // ── Component ────────────────────────────────────────────────────────────
 
-  /** Puts the drawer at rest for the new size, unless it is sliding. */
+  /** Puts the drawer at rest for the new size. A slide in progress ends there:
+   *  it was on its way to where the edge used to be. */
   void resized() override {
-    if (!animator_.isAnimating()) body_.setBounds(restingBounds(showing_));
-    layoutBody();
+    placeAtRest();
+    finishIfClosed();
   }
 
   /** The dim, as dark as openFraction() says: none closed, the full dim

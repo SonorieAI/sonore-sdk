@@ -133,6 +133,7 @@ public:
     // back after it, by an undo, it went on playing live as if offline.
     if (plugin && offline_) plugin->setOffline(false);
     if (plugin) plugin->readyFor_ = 0; // it still holds the notes it was playing
+    if (plugin) plugin->graphRoom_ = 0;
     return plugin;
   }
 
@@ -156,7 +157,12 @@ public:
 
   /** [main-thread] HostedPlugin::setAutomationRoom(), for every plugin in the
    *  graph and every one added later: this many calls of automate() to each,
-   *  before each block. Holds from the next prepare() on. */
+   *  before each block. Holds from the next prepare() on.
+   *
+   *  It holds behind any latency for blocks of 16 samples or more, or of the
+   *  prepared size where that is less. The memory for what is on its way is
+   *  taken in prepare(), for 262,144 moves to one plugin at the most: 256 a
+   *  block, in blocks of 64 at 48 kHz, over more than a second of latency. */
   void setAutomationRoom(uint32_t points) {
     automationRoom_ = points < 65536u ? points : 65536u;
     for (Node& n : nodes_)
@@ -166,7 +172,9 @@ public:
    *  sample `frame` of the NEXT process() call's block. Behind a plugin that
    *  is late the move waits as long, and meets the audio it was drawn over.
    *  None is dropped by a prepare() or a reset() in between: the parameter is
-   *  there by the first block after it.
+   *  there by the first block after it. Past the room there is, see
+   *  setAutomationRoom(), the oldest on its way is not dropped either, but
+   *  goes early.
    *
    *  False for an id that has no plugin, one that will not take it (see
    *  HostedPlugin::acceptsAutomation()), a number that is none, or a graph
@@ -174,7 +182,7 @@ public:
   bool automate(NodeId id, int index, double normalised, uint32_t frame) {
     if (!prepared_ || !valid(id) || !(normalised == normalised)) return false;
     Node& n = nodes_[(size_t) id];
-    if (!n.plugin->acceptsAutomation(index)) return false;
+    if (!n.plugin->acceptsAutomation(index) || n.moves.capacity() == 0) return false;
     if (n.moves.size() >= n.moves.capacity()) { // the oldest goes early
       n.plugin->automate(n.moves.front().index, n.moves.front().value, 0);
       n.moves.erase(n.moves.begin());
@@ -1178,9 +1186,21 @@ private:
     return reached == nodes_.size();
   }
 
+  /** Room for the moves of every block that can reach into `samples` of the
+   *  song: `each` a block, however short down to kShortestBlock, and one more
+   *  at either end. */
+  size_t movesOver(uint32_t samples, uint32_t each) const {
+    const uint64_t blocks = (uint64_t) samples / (std::min)(maxBlock_, kShortestBlock) + 2;
+    return (size_t) (std::min)(each * blocks, (uint64_t) 1 << 18);
+  }
+
   bool prepareOne(HostedPlugin& plugin, double sampleRate) const {
     plugin.takeRestartRequest(); // this is it
     plugin.readyFor_ = 0;
+    // As late as the audio, the moves of several of the caller's blocks can
+    // fall into one. With room for one block's the plugin refused the rest,
+    // which were heard at the start of the next.
+    plugin.graphRoom_ = (uint32_t) movesOver(maxBlock_, plugin.movesWanted_);
     if (!plugin.prepare(sampleRate, maxBlock_, channels_)) return false;
     plugin.readyFor_ = generation_;
     return true;
@@ -1357,9 +1377,10 @@ private:
         if (moved) n.lateNotes->shift(n.midiSources.empty() ? later : -(int64_t) (kMaxLatency) * 2);
         if (!late && n.lateNotes->empty()) n.lateNotes.reset();
       }
-      // As many blocks' worth as are on their way at once, and one more.
       for (Automated& m : n.moves) m.at = n.fresh ? clock_ : shifted(m.at, later, clock_);
-      n.moves.reserve((size_t) (std::min)((uint64_t) automationRoom_ * (n.latencyIn / maxBlock_ + 2), (uint64_t) 1 << 18));
+      // The plugin's own room counts too: given some before it was added, it
+      // takes automation in a graph that was given none.
+      n.moves.reserve(movesOver(n.latencyIn, (std::max)(automationRoom_, n.plugin->movesWanted_)));
       // Made once and kept: a node whose last source is taken away has it
       // over, which is less than making it again.
       if ((late || !n.midiSources.empty()) && !n.midiIn) n.midiIn.reset(new MidiBuffer());
@@ -1509,6 +1530,10 @@ private:
   std::vector<float> inputBuffer_, mixBuffer_;
   float fadeStep_ = 1.0f; // a sample's part of setBypassed()'s fade
   uint32_t automationRoom_ = 0;
+  /** The shortest block setAutomationRoom() is good for. Counted in blocks of
+   *  the prepared size, a host sending an eighth of it had room for an eighth
+   *  of its moves, and the rest went early. */
+  static constexpr uint32_t kShortestBlock = 16;
   uint64_t clock_ = 0; // samples run since the graph was made
   uint64_t generation_ = 0; // which prepare() this is, 0 before the first
   /** The caller's MIDI for one slice of an over-long block. */

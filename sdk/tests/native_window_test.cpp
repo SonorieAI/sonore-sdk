@@ -13,6 +13,7 @@
 #include <sonore/gfx/popup.h>
 #include <sonore/gfx/text_editor.h>
 #include <sonore/gfx/tooltip.h>
+#include <sonore/gfx/viewport.h>
 #include <sonore/gfx/widgets.h>
 #include <sonore/gfx/window_win32.h>
 
@@ -694,11 +695,15 @@ static void testKeyboardFocusInsideAHost() {
   field.setBounds({10.0f, 10.0f, 200.0f, 24.0f});
   Slider knob;
   knob.setBounds({10.0f, 60.0f, 200.0f, 20.0f});
+  Button rename;
+  rename.setBounds({10.0f, 90.0f, 80.0f, 20.0f});
   page.addChild(&field);
   page.addChild(&knob);
+  page.addChild(&rename);
 
   NativeWindow window;
-  check(window.open(host, page, 240, 100), "a plugin opens in it");
+  rename.onClick = [&]() { window.router()->setFocus(&field); };
+  check(window.open(host, page, 240, 120), "a plugin opens in it");
   HWND hwnd = (HWND) window.handle();
   const float s = window.scale();
   const auto click = [&](float x, float y) {
@@ -714,12 +719,51 @@ static void testKeyboardFocusInsideAHost() {
         "and a host that is a dialog is told the keys are wanted");
   click(60.0f, 70.0f);
   check(GetFocus() == host, "and a click away gives it back");
-  click(60.0f, 20.0f);
+  // A Save button that asks for a name does it as the button comes up.
+  click(40.0f, 100.0f);
+  check(window.router()->focused() == &field && GetFocus() == hwnd,
+        "a button that puts the caret in a field brings it here too");
+  SetFocus(host);
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  SendMessageW(hwnd, WM_MOUSEMOVE, 0, at((int) (60 * s), (int) (20 * s)));
+  check(GetFocus() == host, "a user who then goes back to the host keeps it there");
+  click(60.0f, 70.0f);
+  window.onTick = [&]() { window.router()->setFocus(&field); };
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == hwnd, "a field the plugin's own clock puts the caret in has it");
+  window.onTick = nullptr;
+  click(60.0f, 70.0f);
+  check(GetFocus() == host, "until that field is left");
+  window.router()->onUnhandledKey = [&](const KeyPress&) {
+    window.router()->setFocus(&field);
+    return true;
+  };
+  holdKey(VK_CONTROL, true);
+  SendMessageW(hwnd, WM_KEYDOWN, 'R', 0);
+  holdKey(VK_CONTROL, false);
+  check(GetFocus() == hwnd, "and one that a shortcut puts it in");
+  // Another window of the program's is the one in use, and the clock moves the
+  // caret here: SetFocus would bring this one's host to the front.
+  click(60.0f, 70.0f);
+  HWND other = CreateWindowExW(0, L"STATIC", L"other", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, nullptr,
+                               nullptr, GetModuleHandleW(nullptr), nullptr);
+  SetFocus(other);
+  window.onTick = [&]() { window.router()->setFocus(&field); };
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == other && GetActiveWindow() == other,
+        "a caret the clock moves in a window behind takes nothing from the one in use");
+  window.onTick = nullptr;
+  SetFocus(host);
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == hwnd, "and has the keyboard once its own window is in use again");
+  DestroyWindow(other);
+  SetFocus(hwnd);
   window.close();
   check(GetFocus() == host, "as does closing in the middle of typing");
 
   page.removeChild(&field);
   page.removeChild(&knob);
+  page.removeChild(&rename);
   DestroyWindow(host);
 }
 
@@ -1156,6 +1200,115 @@ static void testUiaActions() {
   DestroyWindow(hostWindow);
 }
 
+/** A screen reader's SetFocus on a control of a plugin in a host's window, and
+ *  what the user then does with the keys. The window took the keyboard for it
+ *  and handed it back to the host on the next tick, the control being no text
+ *  field, so the keys that work a knob never reached it. */
+static void testReaderFocusKeepsTheKeyboard() {
+  using namespace sonore;
+  using namespace sonore::gfx;
+  std::printf("\n-- a reader's focus in a host's window --\n");
+  WNDCLASSW hostClass{};
+  hostClass.lpfnWndProc = DefWindowProcW;
+  hostClass.hInstance = GetModuleHandleW(nullptr);
+  hostClass.lpszClassName = L"SonoreReaderFocusHost";
+  RegisterClassW(&hostClass);
+  HWND host = CreateWindowExW(0, L"SonoreReaderFocusHost", L"", WS_OVERLAPPEDWINDOW, 0, 0, 260, 200, nullptr, nullptr,
+                              hostClass.hInstance, nullptr);
+  Component page;
+  Slider cutoff(Slider::Style::LinearHorizontal), reso(Slider::Style::LinearHorizontal);
+  Button bypass("Bypass");
+  bypass.setToggleable(true);
+  Component* all[] = {&cutoff, &reso, &bypass};
+  const char* names[] = {"Cutoff", "Reso", "Bypass"};
+  for (int i = 0; i < 3; ++i) {
+    all[i]->setBounds({10.0f, 10.0f + (float) i * 30.0f, 200.0f, 20.0f});
+    all[i]->setAccessibleName(names[i]);
+    page.addChild(all[i]);
+  }
+  NativeWindow window;
+  if (!host || !window.open(host, page, 240, 120)) {
+    check(false, "a plugin opens in a host");
+    if (host) DestroyWindow(host);
+    return;
+  }
+  ShowWindow(host, SW_SHOWNOACTIVATE);
+  SetActiveWindow(host);
+  SetFocus(host);
+  HWND hwnd = (HWND) window.handle();
+  const auto readerFocuses = [&](const char* name) {
+    std::atomic<bool> done{false};
+    HRESULT result = E_FAIL;
+    std::thread reader([&] {
+      CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+      IUIAutomation* automation = nullptr;
+      IUIAutomationElement *root = nullptr, *control = nullptr;
+      IUIAutomationCondition* named = nullptr;
+      CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                       (void**) &automation);
+      if (automation) automation->ElementFromHandle(hwnd, &root);
+      VARIANT v;
+      v.vt = VT_BSTR;
+      v.bstrVal = uia::toBstr(name);
+      if (root) automation->CreatePropertyCondition(UIA_NamePropertyId, v, &named);
+      if (named) root->FindFirst(TreeScope_Descendants, named, &control);
+      VariantClear(&v);
+      if (control) result = control->SetFocus();
+      if (control) control->Release();
+      if (named) named->Release();
+      if (root) root->Release();
+      if (automation) automation->Release();
+      CoUninitialize();
+      done = true;
+    });
+    while (!done.load()) {
+      pump();
+      Sleep(2);
+    }
+    reader.join();
+    for (int i = 0; i < 3; ++i) SendMessageW(hwnd, WM_TIMER, 1, 0); // the window's own ticks since
+    return result;
+  };
+  // To whoever has the keyboard, as Windows sends it.
+  const auto key = [](WPARAM vk) {
+    SendMessageW(GetFocus(), WM_KEYDOWN, vk, 0);
+    SendMessageW(GetFocus(), WM_KEYUP, vk, 0);
+  };
+
+  HRESULT hr = readerFocuses("Cutoff");
+  check(SUCCEEDED(hr) && window.router()->focused() == &cutoff && GetFocus() == hwnd,
+        "a knob a reader moves to has the keyboard, and keeps it");
+  key(VK_RIGHT);
+  const float once = cutoff.value();
+  key(VK_RIGHT);
+  check(once > 0.0f && cutoff.value() > once, "each arrow key moves it");
+  key(VK_TAB);
+  check(window.router()->focused() == &reso && GetFocus() == hwnd, "Tab goes on to the next");
+  key(VK_RIGHT);
+  check(reso.value() > 0.0f, "which the keys move too");
+  const float s = window.scale();
+  const LPARAM onReso = at((int) (110 * s), (int) (50 * s));
+  SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, onReso);
+  SendMessageW(hwnd, WM_LBUTTONUP, 0, onReso);
+  check(GetFocus() == host, "a click gives the keyboard back to the host, as ever");
+
+  hr = readerFocuses("Bypass");
+  key(VK_RETURN);
+  const bool on = bypass.isToggled();
+  key(VK_RETURN);
+  check(SUCCEEDED(hr) && on && !bypass.isToggled() && GetFocus() == hwnd, "a switch hears its key each time");
+  SetFocus(host); // the user goes back to it
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  SetFocus(hwnd);
+  window.router()->setFocus(&cutoff);
+  SendMessageW(hwnd, WM_TIMER, 1, 0);
+  check(GetFocus() == host, "and once the user has gone back to the host, it is as if no reader had been");
+
+  window.close();
+  for (Component* c : all) page.removeChild(c);
+  DestroyWindow(host);
+}
+
 /** A press, and what Windows sends for the next one, and for a third. */
 /** Counts a press that ended off the component, which is no click. */
 struct HeldPad : Component {
@@ -1492,10 +1645,9 @@ int main() {
 
       // The host window dragged to a monitor with another DPI. A CHILD window
       // never receives WM_DPICHANGED; per-monitor-aware Windows sends it
-      // WM_DPICHANGED_AFTERPARENT instead, which went unhandled, so an
-      // embedded editor kept the scale it had until a host happened to call
-      // setScale. Here the editor holds a scale that is not this window's
-      // (as after a monitor change) and is sent the message.
+      // WM_DPICHANGED_AFTERPARENT instead. A scale the host gave outlives it:
+      // the host sized its window by that scale, and an editor drawn at the
+      // monitor's was cut off in it, or filled a part of it.
       {
         typedef UINT(WINAPI * GetDpiForWindowFn)(HWND);
         HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -1505,9 +1657,26 @@ int main() {
         focusEditor.setScale(actual * 2.0f);
         SendMessageW(child, 0x02E3 /* WM_DPICHANGED_AFTERPARENT */, 0, 0);
         char line[200];
-        std::snprintf(line, sizeof(line), "an embedded editor takes its window's DPI when the parent's "
+        std::snprintf(line, sizeof(line), "an editor keeps the scale its host gave when the parent's DPI "
                       "changes (scale %.2f, window %.2f)", (double) focusEditor.scale(), (double) actual);
-        check(std::fabs(focusEditor.scale() - actual) < 0.01f, line);
+        check(std::fabs(focusEditor.scale() - actual * 2.0f) < 0.01f, line);
+
+        // Nobody gave this one a scale, and it follows the monitor. The
+        // message a top-level window gets puts its scale wrong first, as a
+        // move from another monitor leaves it.
+        Component ownPage;
+        NativeWindow own;
+        float laidOutAt = 0.0f;
+        own.onResized = [&]() { laidOutAt = own.scale(); };
+        check(own.open(hostFrame, ownPage, 200, 100), "a window with no scale but its own opens");
+        HWND ownHwnd = (HWND) own.handle();
+        SendMessageW(ownHwnd, 0x02E0 /* WM_DPICHANGED */, MAKEWPARAM(240, 240), 0);
+        const bool moved = std::fabs(own.scale() - 2.5f) < 0.01f;
+        laidOutAt = 0.0f;
+        SendMessageW(ownHwnd, 0x02E3, 0, 0);
+        check(moved && std::fabs(own.scale() - actual) < 0.01f, "and takes its window's when the parent's changes");
+        check(std::fabs(laidOutAt - actual) < 0.01f, "with its content told to lay itself out again");
+        own.close();
       }
       focusEditor.close();
     } else {
@@ -1964,6 +2133,60 @@ int main() {
     strip.removeChild(&gamma);
   }
 
+  // -- What is scrolled out of a viewport is not under the pointer --
+  {
+    Component page, content;
+    page.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    Button save("Save"), knob("Knob");
+    save.setBounds({10.0f, 5.0f, 80.0f, 24.0f});
+    page.addChild(&save);
+    content.setBounds({0.0f, 0.0f, 380.0f, 1000.0f});
+    knob.setBounds({10.0f, 5.0f, 80.0f, 24.0f});
+    content.addChild(&knob);
+    Viewport view;
+    view.setBounds({0.0f, 40.0f, 400.0f, 260.0f});
+    view.setViewedComponent(&content);
+    page.addChild(&view);
+    view.setViewPosition(0.0f, 40.0f); // the knob now lies over Save, clipped away
+    HWND hidden = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 400, 300, HWND_MESSAGE, nullptr,
+                                  GetModuleHandleW(nullptr), nullptr);
+    auto* root = new uia::RootProvider(hidden, &page, "scrolled");
+    root->refresh();
+    auto property = [](IRawElementProviderFragment* e, PROPERTYID id) {
+      std::wstring said;
+      IRawElementProviderSimple* simple = nullptr;
+      if (e) e->QueryInterface(__uuidof(IRawElementProviderSimple), (void**) &simple);
+      VARIANT v;
+      VariantInit(&v);
+      if (simple) simple->GetPropertyValue(id, &v);
+      if (v.vt == VT_BSTR && v.bstrVal) said = v.bstrVal;
+      if (v.vt == VT_BOOL) said = v.boolVal ? L"true" : L"false";
+      VariantClear(&v);
+      if (simple) simple->Release();
+      return said;
+    };
+    POINT point{(LONG) (50.0f * root->scale()), (LONG) (17.0f * root->scale())};
+    ClientToScreen(hidden, &point);
+    IRawElementProviderFragment* under = nullptr;
+    root->ElementProviderFromPoint(point.x, point.y, &under);
+    std::snprintf(msg, sizeof(msg), "over the button above a scrolled viewport a reader is told \"%ls\"",
+                  property(under, UIA_NamePropertyId).c_str());
+    check(property(under, UIA_NamePropertyId) == L"Save" && property(under, UIA_IsOffscreenPropertyId) == L"false",
+          msg);
+    if (under) under->Release();
+    std::wstring knobIs;
+    for (int i = 0; i < 16; ++i)
+      if (IRawElementProviderFragment* e = root->makeChild(i)) {
+        if (property(e, UIA_NamePropertyId) == L"Knob") knobIs = property(e, UIA_IsOffscreenPropertyId);
+        e->Release();
+      }
+    check(knobIs == L"true", "and the control scrolled out is still there, and said to be offscreen");
+    root->detach();
+    root->Release();
+    DestroyWindow(hidden);
+    page.removeChild(&view);
+  }
+
   std::printf("\n-- popup window --\n");
   {
     auto face = systemTypeface();
@@ -2281,6 +2504,7 @@ int main() {
   }
 
   testUiaActions(); // first: its client has a setting the first one in a process decides
+  testReaderFocusKeepsTheKeyboard();
   testUiaProvider();
   testUiaEvents();
   testMenuOnAScaledDisplay();

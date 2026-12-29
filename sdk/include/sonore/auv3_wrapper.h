@@ -505,6 +505,8 @@ inline uint32_t flagsFor(const ParamInfo& p) {
   if (p.skew > 0.0f && p.skew < 1.0f) flags |= kAudioUnitParameterFlag_DisplayLogarithmic;
   // A parameter the host may ramp: everything continuous. A stepped one jumps.
   if (p.stepCount == 0 && !p.readOnly) flags |= kAudioUnitParameterFlag_CanRamp;
+  // What 128 steps cannot reach (see au_wrapper.h).
+  if (!p.readOnly && (p.stepCount == 0 || p.stepCount > 128)) flags |= kAudioUnitParameterFlag_IsHighResolution;
   return flags;
 }
 
@@ -723,11 +725,13 @@ inline CFMutableDictionaryRef buildState(Unit* unit) {
     CFRelease(value);
   }
   std::vector<uint8_t> blob;
+  // The host's bypass: the shared one follows it only as a block is rendered.
+  const bool bypassed = unit->bypassed.load(std::memory_order_relaxed);
   clapwrap::saveStateBody(&unit->shared, [&blob](const void* d, size_t n) -> size_t {
     const auto* p = (const uint8_t*) d;
     blob.insert(blob.end(), p, p + n);
     return n;
-  });
+  }, clapwrap::StateScope::Session, nullptr, nullptr, &bypassed);
   CFDataRef data = CFDataCreate(nullptr, blob.empty() ? nullptr : blob.data(), (CFIndex) blob.size());
   CFDictionarySetValue(dict, CFSTR("SonoreState"), data);
   CFRelease(data);
@@ -736,8 +740,9 @@ inline CFMutableDictionaryRef buildState(Unit* unit) {
 
 /** Apply a dictionary buildState() wrote -- or AUv2's ClassInfo, which is the
  *  same layout. Another plugin's dictionary is refused before a byte of it is
- *  read, as AUv2 refuses one. */
-inline bool applyState(Unit* unit, id state) {
+ *  read, as AUv2 refuses one. `bypassed` is given the bypass it was saved
+ *  with, if it says; what the plugin does with it is the caller's. */
+inline bool applyState(Unit* unit, id state, bool* bypassed) {
   if (!state || CFGetTypeID((CFTypeRef) state) != CFDictionaryGetTypeID()) return false;
   auto dict = (CFDictionaryRef) state;
   auto matches = [dict](const char* key, OSType mine) {
@@ -764,7 +769,7 @@ inline bool applyState(Unit* unit, id state) {
     if (n) std::memcpy(dst, bytes + offset, n);
     offset += n;
     return n;
-  });
+  }, clapwrap::StateScope::Session, nullptr, bypassed);
   if (!loaded) return false;
   auto name = (CFStringRef) CFDictionaryGetValue(dict, CFSTR(kAUPresetNameKey));
   if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
@@ -1414,6 +1419,23 @@ inline std::vector<uint8_t> busRoles(id bus, uint32_t channels) {
   return apple::usualRoles(channels);
 }
 
+/** Whether a format is what a block is rendered in: floats, a buffer for each
+ *  channel. AUAudioUnit hands over the bus's own format and converts nothing:
+ *  interleaved, the DSP was given the first half of the block as one channel
+ *  of left and right in turn, and any other sample was read as a float. */
+inline bool formatIsPlanarFloat(id format) {
+  constexpr ObjcUInteger kFloat32 = 1; // AVAudioPCMFormatFloat32
+  return format && send<ObjcUInteger>(format, "commonFormat") == kFloat32 &&
+         (send<uint32_t>(format, "channelCount") <= 1 || !send<BOOL>(format, "isInterleaved"));
+}
+
+inline bool busesArePlanarFloat(id busArray) {
+  const ObjcUInteger count = busArray ? send<ObjcUInteger>(busArray, "count") : 0;
+  for (ObjcUInteger i = 0; i < count; ++i)
+    if (!formatIsPlanarFloat(send<id>(busAt(busArray, i), "format"))) return false;
+  return true;
+}
+
 inline uint32_t busChannels(id bus) {
   id format = bus ? send<id>(bus, "format") : nil;
   return format ? send<uint32_t>(format, "channelCount") : 0;
@@ -1572,6 +1594,7 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
             channels >= clapwrap::minMainChannels() && channels <= clapwrap::maxMainChannels();
   // In = out for an effect: the only configuration channelCapabilities offers.
   if (ok && !kDesc.isInstrument) ok = busChannels(busAt(unit->inputBusArray, 0)) == channels;
+  ok = ok && busesArePlanarFloat(unit->inputBusArray) && busesArePlanarFloat(unit->outputBusArray);
   if (!ok) {
     sendSuper<void>(self, audioUnitBaseClass(), "deallocateRenderResources");
     setError(outError, kAudioUnitErr_FormatNotSupported);
@@ -1601,6 +1624,7 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
   unit->shared.mainChannels = channels;
   const std::vector<uint8_t> roles = busRoles(out, channels);
   unit->shared.setMainLayout(channels, roles.size() == channels ? roles.data() : nullptr);
+  unit->shared.offline = send<BOOL>(self, "isRenderingOffline") != NO;
   clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
   unit->reportedLatency = unit->shared.reportedLatency = clapwrap::dspLatency(unit->shared.dsp);
   unit->reportedTail = clapwrap::dspTail(unit->shared.dsp);
@@ -1667,11 +1691,28 @@ inline id auFullState(id self, SEL) {
   return dict ? (id) CFAutorelease(dict) : nil;
 }
 
+/** A user preset: its sound, and the track keeps its bypass. */
 inline void auSetFullState(id self, SEL, id state) {
   Unit* unit = unitOf(self);
-  if (!unit || !applyState(unit, state)) return;
+  bool bypassed = false;
+  if (!unit || !applyState(unit, state, &bypassed)) return;
   announceAllParameters(unit);
   announce(self, "currentPreset");
+}
+
+/** A document reopened, which is that and the bypass it was saved with. It is
+ *  the dictionary fullState makes: AUAudioUnit asks for that one. */
+inline void auSetFullStateForDocument(id self, SEL, id state) {
+  Unit* unit = unitOf(self);
+  if (!unit) return;
+  const bool was = unit->bypassed.load(std::memory_order_relaxed);
+  bool bypassed = was;
+  if (!applyState(unit, state, &bypassed)) return;
+  announceAllParameters(unit);
+  announce(self, "currentPreset");
+  if (kDesc.isInstrument || bypassed == was) return;
+  unit->bypassed.store(bypassed, std::memory_order_relaxed);
+  announce(self, "shouldBypassEffect");
 }
 
 inline id auFactoryPresets(id self, SEL) {
@@ -1732,6 +1773,14 @@ inline void auSetShouldBypass(id self, SEL, BOOL bypass) {
   if (Unit* unit = unitOf(self)) unit->bypassed.store(bypass != NO, std::memory_order_relaxed);
 }
 
+/** A bounce: recorded, as AUv2's OfflineRender is. The DSP hears of it from
+ *  prepare() when the host sets it first, as it should, and else in the next
+ *  block's ctx.offline. */
+inline void auSetRenderingOffline(id self, SEL, BOOL offline) {
+  sendSuper<void>(self, audioUnitBaseClass(), "setRenderingOffline:", offline);
+  if (Unit* unit = unitOf(self)) unit->shared.offline = offline != NO;
+}
+
 inline id auMidiOutputNames(id, SEL) {
   if (!kDesc.producesMidi) return array(nullptr, 0);
   id name = string("MIDI Out");
@@ -1762,7 +1811,7 @@ inline BOOL auShouldChangeToFormat(id self, SEL, id format, id bus) {
   if (!unit || !format) return NO;
   const uint32_t channels = send<uint32_t>(format, "channelCount");
   const double rate = send<double>(format, "sampleRate");
-  if (!clapwrap::canPrepareFor(rate, 1)) return NO;
+  if (!clapwrap::canPrepareFor(rate, 1) || !formatIsPlanarFloat(format)) return NO;
   for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
     if (bus == busAt(unit->outputBusArray, b + 1)) return channels == clapwrap::auxBusChannels(b) ? YES : NO;
   if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value) {
@@ -1811,6 +1860,7 @@ inline Class audioUnitClass() {
     addOverride(c, base, "parameterTree", (IMP) auParameterTree, "@@:");
     addOverride(c, base, "fullState", (IMP) auFullState, "@@:");
     addOverride(c, base, "setFullState:", (IMP) auSetFullState, "v@:@");
+    addOverride(c, base, "setFullStateForDocument:", (IMP) auSetFullStateForDocument, "v@:@");
     addOverride(c, base, "factoryPresets", (IMP) auFactoryPresets, "@@:");
     addOverride(c, base, "currentPreset", (IMP) auCurrentPreset, "@@:");
     addOverride(c, base, "setCurrentPreset:", (IMP) auSetCurrentPreset, "v@:@");
@@ -1820,6 +1870,7 @@ inline Class audioUnitClass() {
     addOverride(c, base, "canProcessInPlace", (IMP) auCanProcessInPlace, SONORE_AUV3_BOOL "@:");
     addOverride(c, base, "shouldBypassEffect", (IMP) auShouldBypass, SONORE_AUV3_BOOL "@:");
     addOverride(c, base, "setShouldBypassEffect:", (IMP) auSetShouldBypass, "v@:" SONORE_AUV3_BOOL);
+    addOverride(c, base, "setRenderingOffline:", (IMP) auSetRenderingOffline, "v@:" SONORE_AUV3_BOOL);
     addOverride(c, base, "MIDIOutputNames", (IMP) auMidiOutputNames, "@@:");
     addOverride(c, base, "providesUserInterface", (IMP) auProvidesUserInterface, SONORE_AUV3_BOOL "@:");
     addOverride(c, base, "supportsMPE", (IMP) auSupportsMpe, SONORE_AUV3_BOOL "@:");

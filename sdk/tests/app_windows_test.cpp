@@ -260,6 +260,59 @@ static void testDocumentWindow() {
               content.keys[1].is(KeyPress::Left),
           "a character and a key sent to the frame reach the focused component");
 
+    // ── what the content has no use for, Windows sends back up to the frame ──
+    {
+      static HWND watched = nullptr;
+      static WNDPROC frameProc = nullptr, childProc = nullptr;
+      static int menusAsked = 0, sideways = 0;
+      const WNDPROC watch = [](HWND h, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (m == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU) { // not opened: it would wait for somebody
+          ++menusAsked;
+          return 0;
+        }
+        if (m == WM_MOUSEHWHEEL && h == watched) ++sideways;
+        return CallWindowProcW(h == watched ? frameProc : childProc, h, m, wp, lp);
+      };
+      watched = frame;
+      const HWND inside = (HWND) w.getContentHandle();
+      frameProc = (WNDPROC) GetWindowLongPtrW(frame, GWLP_WNDPROC);
+      childProc = (WNDPROC) GetWindowLongPtrW(inside, GWLP_WNDPROC);
+      SetWindowLongPtrW(frame, GWLP_WNDPROC, (LONG_PTR) watch);
+      SetWindowLongPtrW(inside, GWLP_WNDPROC, (LONG_PTR) watch);
+      // It went down again and up again until the stack ended.
+      SendMessageW(inside, WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+      check(sideways == 1, "a sideways wheel over the content passes the frame once");
+
+      MouseRouter* router = w.getPeer().router();
+      router->setFocus(nullptr);
+      int taken = 0;
+      router->onUnhandledKey = [&](const KeyPress& k) {
+        if (!k.altDown || k.character != 'f') return false;
+        ++taken;
+        return true;
+      };
+      BYTE keys[256], saved[256];
+      GetKeyboardState(keys);
+      std::memcpy(saved, keys, sizeof(keys));
+      keys[VK_MENU] = keys[VK_LMENU] = 0x80;
+      SetKeyboardState(keys);
+      const LPARAM alt = (LPARAM) 1 << 29;
+      const auto altWith = [&](char key, char types) {
+        SendMessageW(frame, WM_SYSKEYDOWN, (WPARAM) key, alt);
+        SendMessageW(frame, WM_SYSCHAR, (WPARAM) types, alt);
+      };
+      altWith('F', 'f');
+      check(taken == 1 && menusAsked == 0, "Alt+F, a shortcut of the program's, asks Windows for no menu");
+      altWith('G', 'g');
+      check(menusAsked == 1, "Alt+G, which is nobody's, does");
+      altWith(VK_SPACE, ' ');
+      check(menusAsked == 2, "and Alt+Space asks for the window's, once");
+      SetKeyboardState(saved);
+      router->onUnhandledKey = nullptr;
+      SetWindowLongPtrW(frame, GWLP_WNDPROC, (LONG_PTR) frameProc);
+      SetWindowLongPtrW(inside, GWLP_WNDPROC, (LONG_PTR) childProc);
+    }
+
     // ── title, always on top, alpha ──
     w.setName("Renamed window");
     wchar_t text[64] = {0};
@@ -1161,10 +1214,10 @@ static void testTray() {
     check(stats.modifies == mods + 4 && stats.failures == fails, "the balloon shown and hidden: two more");
     HWND hwnd = (HWND) tray.getNativeHandle();
     // The shell's side of a click, version 4: the event in LOWORD(lParam).
-    SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
-                 MAKELPARAM(WM_LBUTTONUP, SystemTrayIconComponent::kIconId));
-    SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
-                 MAKELPARAM(WM_LBUTTONDBLCLK, SystemTrayIconComponent::kIconId));
+    // A double click is all four of these, the last of them no click of its own.
+    for (const UINT event : {WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP})
+      SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
+                   MAKELPARAM(event, SystemTrayIconComponent::kIconId));
     SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
                  MAKELPARAM(WM_RBUTTONUP, SystemTrayIconComponent::kIconId));
     SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
@@ -1172,6 +1225,11 @@ static void testTray() {
     check(clicks == 1 && doubles == 1 && rights == 1 && balloons == 1,
           "a click, a double click, a right click and a balloon click each arrive once");
     check(tray.downs == 2 && tray.menus == 1, "and as the Component's mouseDown and contextMenu");
+    // A double click whose button comes up off the icon, then a click.
+    for (const UINT event : {WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP})
+      SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
+                   MAKELPARAM(event, SystemTrayIconComponent::kIconId));
+    check(clicks == 2 && doubles == 2, "a click after a double click let go elsewhere is a click");
     // Explorer restarting.
     SendMessageW(hwnd, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
     check(tray.isInTray() && stats.adds == adds + 2, "TaskbarCreated adds the icon again");
@@ -1313,6 +1371,63 @@ static void testEmbedding() {
     check((GetWindowLongPtrW(foreign, GWL_STYLE) & WS_VISIBLE) != 0, "and it shows");
   }
   DestroyWindow(foreign);
+
+  {
+    // A plugin's editor, in a window of the host's that is never shown.
+    static const CLSID webBrowser = {0x8856F961, 0x340A, 0x11D0, {0xA9, 0x6B, 0x00, 0xC0, 0x4F, 0xD7, 0x05, 0xA2}};
+    HWND hosts = CreateWindowExW(0, L"STATIC", L"plugin host", WS_POPUP, 0, 0, 900, 700, nullptr, nullptr,
+                                 GetModuleHandleW(nullptr), nullptr);
+    HWND mine = CreateWindowExW(0, L"STATIC", L"foreign 3", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+    Widget page;
+    NativeWindow editor;
+    editor.open(hosts, page, 400, 300);
+    HWNDComponent hc;
+    page.addChild(&hc);
+    hc.setBounds(Rect(100.0f, 50.0f, 200.0f, 100.0f));
+    hc.setParentWindow(editor.handle());
+    hc.setHWND(mine);
+    ActiveXControlComponent ax;
+    page.addChild(&ax);
+    ax.setBounds(Rect(10.0f, 160.0f, 80.0f, 60.0f));
+    ax.setParentWindow(editor.handle());
+    const bool made = ax.createControl(&webBrowser);
+    HWND site = (HWND) ax.getSiteWindow();
+    const float e = 1.5f * editor.scale(); // a host's word, which is not the monitor's
+    editor.setScale(e);
+    hc.updateBounds();
+    ax.updateBounds();
+    RECT r = childRect(mine), a = site ? childRect(site) : RECT{};
+    std::snprintf(msg, sizeof(msg), "in an editor the host scaled to %.2f it is at %ld,%ld, %ld wide", e, r.left,
+                  r.top, r.right - r.left);
+    check(GetParent(mine) == (HWND) editor.handle() && r.left == std::lround(100 * e) &&
+              r.top == std::lround(50 * e) && r.right - r.left == std::lround(200 * e) &&
+              r.bottom - r.top == std::lround(100 * e),
+          msg);
+    check(made && a.top == std::lround(160 * e) && a.right - a.left == std::lround(80 * e), "and so is a control");
+    hc.resizeToFit();
+    check(std::fabs(hc.bounds().w - 200.0f) < 0.5f, "resizeToFit() goes by the same scale");
+    editor.close();
+    check(IsWindow(mine) && GetParent(mine) == nullptr && !(GetWindowLongPtrW(mine, GWL_STYLE) & WS_VISIBLE),
+          "an editor that closes hands the foreign HWND back, hidden");
+    check(made && IsWindow(site) && ax.isControlOpen(), "and leaves the control alive");
+    hc.updateBounds();
+    check(GetParent(mine) == nullptr && !(GetWindowLongPtrW(mine, GWL_STYLE) & WS_VISIBLE),
+          "which stays hidden while there is no editor");
+    editor.open(hosts, page, 400, 300);
+    hc.setParentWindow(editor.handle());
+    ax.setParentWindow(editor.handle());
+    ax.updateBounds();
+    check(GetParent(mine) == (HWND) editor.handle() && GetParent(site) == (HWND) editor.handle(),
+          "and both go into the next one");
+    ax.deleteControl();
+    hc.setHWND(nullptr);
+    page.removeChild(&ax);
+    page.removeChild(&hc);
+    editor.close();
+    DestroyWindow(mine);
+    DestroyWindow(hosts);
+  }
 
   {
     // The WebBrowser control, which every Windows still carries.
@@ -1718,6 +1833,30 @@ static void testConsoleClose() {
 }
 
 /** What a window owns is deleted once, and not at all when somebody else has. */
+static void testClosesWhenLeft() {
+  std::printf("\n[a palette that closes itself when another window is turned to]\n");
+  struct Palette : TopLevelWindow {
+    std::unique_ptr<Palette>& mine;
+    int& turns;
+    Palette(std::unique_ptr<Palette>& m, int& t) : TopLevelWindow("Palette"), mine(m), turns(t) {}
+    void activeWindowStatusChanged() override {
+      ++turns;
+      if (!isActiveWindow()) mine.reset();
+    }
+  };
+  int turns = 0;
+  std::unique_ptr<Palette> palette;
+  palette.reset(new Palette(palette, turns));
+  palette->centreWithSize(200, 100);
+  TopLevelWindow other("Another");
+  // Neither is shown, and still the one is this thread's active window and then the other.
+  HWND frame = (HWND) palette->getWindowHandle();
+  SetActiveWindow(frame);
+  const bool was = palette && turns == 1;
+  SetActiveWindow((HWND) other.getWindowHandle());
+  check(was && turns == 2 && !palette && !IsWindow(frame), "it is closed, and not touched after");
+}
+
 static void testOwnedContent() {
   std::printf("\n[a window's own content]\n");
   int deleted = 0;
@@ -1750,6 +1889,7 @@ int main(int argc, char** argv) {
   MessageManager::getInstance();
   testDocumentWindow();
   testOwnedContent();
+  testClosesWhenLeft();
   testMessageBoxes();
   testProgressWindow();
   testSplash();

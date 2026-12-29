@@ -28,6 +28,12 @@ the host. `sonore::host::scanDirectoryCached` keeps a
   disk, so a plugin that kills the process is blacklisted on the next run
   instead of killing it again.
 
+Several hosts may use one cache file at the same time: what one blacklists or
+forgives reaches the others. They take turns at writing it by a lock on an empty
+file beside it, `plugins.cache.lock` here, which stays there. The list of plugins
+found is that of the host that saved last: files only another had scanned are
+opened again at a later scan.
+
 Which files: `sonore::host::installedPluginFiles()` lists every plugin installed
 on the machine, or those of one format, `"CLAP"`, `"VST3"`, `"LV2"`, `"AU"` or
 `"LADSPA"`. It looks in the folders each format's specification names
@@ -170,7 +176,8 @@ sidechain that is not fed for a block hears silence.
   settings and connections, when it is saved again;
 - `automate()` moves a parameter on a given sample of the next block, later by as much as
   the audio reaching that plugin is. Ask for room with `setAutomationRoom()` before
-  `prepare()`:
+  `prepare()`, as many moves as you send one plugin before a block. Blocks may be
+  shorter than the prepared size, down to 16 samples:
 
   ```cpp
   graph.setAutomationRoom(256);

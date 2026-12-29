@@ -32,9 +32,12 @@
 #include <cstring>
 #include <cwchar>
 #include <initializer_list>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "file_lock.h"
 #include "host.h"
 #include "preset_file.h"
 #include "path_io.h"
@@ -223,6 +226,10 @@ inline FileStamp stampOf(const std::string& path) {
   return stamp;
 }
 
+class PluginCache;
+inline std::vector<PluginDescription> scanFilesCached(const std::vector<std::string>& files,
+                                                      PluginCache& cache, const char* cachePath);
+
 /**
  * What previous scans found, and what they must not try again.
  *
@@ -233,7 +240,8 @@ inline FileStamp stampOf(const std::string& path) {
  */
 class PluginCache {
 public:
-  /** Everything a previous scan described. */
+  /** Everything a previous scan described, but for what is in a file on the
+   *  blacklist. */
   const std::vector<PluginDescription>& plugins() const { return plugins_; }
   /** Paths that must not be loaded, because loading one killed the host. */
   const std::vector<std::string>& blacklist() const { return blacklist_; }
@@ -247,23 +255,29 @@ public:
    *  that matched nothing, so the plugin that killed the host was loaded,
    *  and killed it, on every start. */
   bool isBlacklisted(const std::string& path) const {
-    const std::string written = clean(path);
-    for (const std::string& entry : blacklist_)
-      if (entry == path || entry == written) return true;
-    return false;
+    return lists(blacklist_, asBlacklisted(path));
   }
 
   /** Never load `path` again, until forgive(). Listed once however often
-   *  it is called; saved with the cache. */
+   *  it is called; saved with the cache.
+   *
+   *  What was known of the file goes: a version that kills the host comes
+   *  after one that did not, and left in plugins() that one's plugins were
+   *  what a session found and loaded, which was the crash again, on every
+   *  start. Its stamp too, so that a forgiven file is scanned. */
   void blacklistPath(const std::string& path) {
-    if (!isBlacklisted(path)) blacklist_.push_back(path);
+    putOnBlacklist(path);
+    const std::string written = asBlacklisted(path);
+    if (!lists(unwritten_, written)) unwritten_.push_back(written);
   }
 
   /** Take a path off the blacklist, for a user who has updated the plugin and
    *  wants to give it another chance. Returns whether it was there. */
   bool forgive(const std::string& path) {
+    const std::string written = asBlacklisted(path);
+    takeOff(unwritten_, written);
     for (size_t i = 0; i < blacklist_.size(); ++i) {
-      if (blacklist_[i] != path) continue;
+      if (clean(blacklist_[i]) != written) continue;
       blacklist_.erase(blacklist_.begin() + (ptrdiff_t) i);
       return true;
     }
@@ -275,7 +289,10 @@ public:
    *  Without this the mark outlives the blacklisting it caused: a caller that
    *  scans, forgives a plugin and scans again gets it blacklisted straight
    *  back, because the same object still remembers what the last RUN died
-   *  inside. Which makes forgive() look like it does nothing. */
+   *  inside. Which makes forgive() look like it does nothing.
+   *
+   *  Called before a scan, it is the user giving that file another chance: the
+   *  scan opens it, and the next write takes the mark out of the file. */
   void clearCrashMark() { crashedOn_.clear(); }
 
   /** Forget everything: plugins, stamps, the blacklist and the crash mark.
@@ -283,13 +300,16 @@ public:
   void clear() {
     plugins_.clear();
     blacklist_.clear();
+    unwritten_.clear();
     stamps_.clear();
     crashedOn_.clear();
+    cleared_ = true;
   }
 
   /** What this cache already knows about a file, if it is still the same
    *  file. Empty means it has to be scanned. */
-  std::vector<PluginDescription> knownFor(const std::string& path) const {
+  std::vector<PluginDescription> knownFor(const std::string& given) const {
+    const std::string path = detail::withoutTrailingSlash(given);
     const FileStamp now = stampOf(path);
     if (!now.valid()) return {};
 
@@ -307,7 +327,8 @@ public:
   /** Whether a file has been scanned before and has not changed since --
    *  including one that turned out to hold no plugins, which is exactly the
    *  case knownFor() cannot express because its answer is empty either way. */
-  bool isUpToDate(const std::string& path) const {
+  bool isUpToDate(const std::string& given) const {
+    const std::string path = detail::withoutTrailingSlash(given);
     const FileStamp now = stampOf(path);
     if (!now.valid()) return false;
     for (const auto& entry : stamps_)
@@ -327,7 +348,8 @@ public:
    *
    * Returns whether there was such a plugin.
    */
-  bool removePlugin(const std::string& path, const std::string& id) {
+  bool removePlugin(const std::string& given, const std::string& id) {
+    const std::string path = detail::withoutTrailingSlash(given);
     bool removed = false;
     for (size_t i = plugins_.size(); i-- > 0;)
       if (plugins_[i].path == path && plugins_[i].id == id) {
@@ -344,11 +366,18 @@ public:
 
   /** Record what a file turned out to contain. A file with no plugins in it
    *  is REMEMBERED as empty rather than forgotten: otherwise every scan
-   *  reopens every stray DLL in the folder for ever. */
-  void remember(const std::string& path, const std::vector<PluginDescription>& found) {
+   *  reopens every stray DLL in the folder for ever.
+   *
+   *  A bundle is one file however its path is spelled: a slash after its name
+   *  is dropped here and everywhere a path comes in, as describeFile() does. */
+  void remember(const std::string& given, const std::vector<PluginDescription>& found) {
+    const std::string path = detail::withoutTrailingSlash(given);
     for (size_t i = plugins_.size(); i-- > 0;)
       if (plugins_[i].path == path) plugins_.erase(plugins_.begin() + (ptrdiff_t) i);
-    for (const PluginDescription& description : found) plugins_.push_back(description);
+    for (const PluginDescription& description : found) {
+      plugins_.push_back(description);
+      plugins_.back().path = detail::withoutTrailingSlash(description.path);
+    }
 
     const FileStamp stamp = stampOf(path);
     for (auto& entry : stamps_)
@@ -367,6 +396,10 @@ public:
    *  next scan rebuilds it. */
   bool load(const char* path) {
     clear();
+    cleared_ = false; // whatever the file has is to stay in it
+    blacklistRead_.clear();
+    crashMark_.clear();
+    readFrom_ = path ? path : "";
     if (!path) return false;
     // Waited for. Held by a scanner as a host started, it was no cache at all,
     // and the scan that followed wrote that over it: the blacklist gone, and
@@ -398,15 +431,15 @@ public:
         // An unrecognised version is not an error to report, it is a cache to
         // throw away: the next scan rebuilds it, and refusing to start
         // because of a stale cache would be worse than the cache.
-        if (line != kVersion) {
-          clear();
-          return false;
-        }
+        if (line != kVersion) return false;
         continue;
       }
 
       std::vector<std::string> fields = split(line);
       if (fields.empty()) continue;
+      // Written with a slash after the name of a bundle by a version before
+      // this one, and looked for without it.
+      if (fields.size() >= 2) fields[1] = detail::withoutTrailingSlash(fields[1]);
       if (fields[0] == "SCANNING" && fields.size() >= 2) {
         // A mark left by ANOTHER process that is still running is a scan in
         // progress, not a crash. Taken as one, a second host process started
@@ -414,9 +447,12 @@ public:
         // A mark with no process id is from before ids were written, and is
         // read as it always was.
         const unsigned long pid = fields.size() >= 3 ? std::strtoul(fields[2].c_str(), nullptr, 10) : 0;
-        if (pid == 0 || pid == currentProcessId() || !processAlive(pid)) crashedOn_ = fields[1];
+        if (pid == 0 || pid == currentProcessId() || !processAlive(pid)) {
+          crashedOn_ = fields[1];
+          crashMark_ = line;
+        }
       } else if (fields[0] == "BLACKLIST" && fields.size() >= 2) {
-        blacklist_.push_back(fields[1]);
+        blacklistRead_.push_back(fields[1]);
       } else if (fields[0] == "STAMP" && fields.size() >= 4) {
         FileStamp stamp;
         stamp.size = (uint64_t) std::strtoull(fields[2].c_str(), nullptr, 10);
@@ -447,14 +483,25 @@ public:
         plugins_.push_back(description);
       }
     }
+    // Last, since these lines come first: a file written before the plugins of
+    // a blacklisted one were dropped has them after it.
+    for (const std::string& entry : blacklistRead_) putOnBlacklist(entry);
     return true;
   }
 
   /** Write the cache to `path`, UTF-8, with no scan mark of this process's:
    *  to a temporary file, flushed to the disk, then moved over the old one,
    *  so a crash mid-write leaves the previous cache whole. A scan mark of
-   *  another process still in the file is kept. False when it could not be
-   *  written. */
+   *  another process still in the file is kept, and so is what another
+   *  process has blacklisted since this object read or wrote it; what another
+   *  has forgiven since stays forgiven. The list of plugins found is this
+   *  object's alone: files only another process had scanned are opened again
+   *  at a later scan. False when it could not be written.
+   *
+   *  Processes that write one cache take turns, by a lock on an empty file
+   *  beside it, "<path>.lock", which stays there. One that cannot be had -- a
+   *  file system without locks, another process stopped while it held it --
+   *  does not stop a save: it is waited for once, two seconds at most. */
   bool save(const char* path) const { return writeTo(path, std::string()); }
 
   /**
@@ -477,7 +524,13 @@ public:
   bool endScanning(const char* cachePath) const { return writeTo(cachePath, std::string()); }
 
 private:
+  friend std::vector<PluginDescription> scanFilesCached(const std::vector<std::string>&, PluginCache&,
+                                                        const char*);
+
   static constexpr const char* kVersion = "SONORE-PLUGIN-CACHE-1";
+
+  /** How long a write waits for another process's, which takes 10 ms. */
+  static constexpr int kLockTimeoutMs = 2000;
 
   static std::vector<std::string> split(const std::string& line) {
     std::vector<std::string> fields;
@@ -504,6 +557,135 @@ private:
     return out;
   }
 
+  /** The one form a path on the blacklist is compared in. */
+  static std::string asBlacklisted(const std::string& path) {
+    return clean(detail::withoutTrailingSlash(path));
+  }
+
+  /** Whether `list` has the path `written`, which is in that form. */
+  static bool lists(const std::vector<std::string>& list, const std::string& written) {
+    for (const std::string& entry : list)
+      if (clean(entry) == written) return true;
+    return false;
+  }
+
+  static void takeOff(std::vector<std::string>& list, const std::string& written) {
+    for (size_t i = list.size(); i-- > 0;)
+      if (clean(list[i]) == written) list.erase(list.begin() + (ptrdiff_t) i);
+  }
+
+  /** blacklistPath() for what the cache file has: not news to be written there. */
+  void putOnBlacklist(const std::string& path) {
+    if (!isBlacklisted(path)) blacklist_.push_back(detail::withoutTrailingSlash(path));
+    const std::string written = asBlacklisted(path);
+    for (size_t i = plugins_.size(); i-- > 0;)
+      if (clean(plugins_[i].path) == written) plugins_.erase(plugins_.begin() + (ptrdiff_t) i);
+    for (size_t i = stamps_.size(); i-- > 0;)
+      if (clean(stamps_[i].first) == written) stamps_.erase(stamps_.begin() + (ptrdiff_t) i);
+  }
+
+  /** The blacklist in a cache file's `text`. False when it says nothing: an
+   *  empty file or none, or another version's, thrown away as load() does. */
+  static bool blacklistIn(const std::string& text, std::vector<std::string>* listed) {
+    bool first = true;
+    size_t pos = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+    while (pos < text.size()) {
+      size_t end = text.find('\n', pos);
+      if (end == std::string::npos) end = text.size();
+      std::string line = text.substr(pos, end - pos);
+      pos = end + 1;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty()) continue;
+      if (first && line != kVersion) return false;
+      first = false;
+      if (line.compare(0, 10, "BLACKLIST\t") == 0)
+        listed->push_back(detail::withoutTrailingSlash(split(line)[1]));
+    }
+    return !first;
+  }
+
+  /**
+   * What ANOTHER process has blacklisted in the cache file: the paths in it
+   * that were not there when this object last read or wrote it. One that was,
+   * and is not on this object's list now, was forgiven here.
+   *
+   * Every write replaces the whole file from this object's memory, so a host
+   * open since before the crash took the entry of the one that crashed out
+   * again at its next scan, and the plugin was loaded at the next start.
+   */
+  std::vector<std::string> blacklistOfOthers(const std::string& text) const {
+    std::vector<std::string> added, there;
+    if (cleared_ || !blacklistIn(text, &there)) return added;
+    for (const std::string& path : there)
+      if (!isBlacklisted(path) && !lists(blacklistRead_, path) && !lists(added, path)) added.push_back(path);
+    return added;
+  }
+
+  /**
+   * This object's blacklist without what another process has forgiven: the
+   * paths that were in the cache file at `path` when this object last read or
+   * wrote it, and are not in its `text` now.
+   *
+   * Written back by a host that still had it, a forgiven entry looked like a
+   * new crash to the host the user had forgiven it in, which dropped the
+   * plugin off its list again.
+   */
+  std::vector<std::string> stillBlacklisted(const std::string& text, const char* path) const {
+    std::vector<std::string> there, kept;
+    if (cleared_ || readFrom_ != path || !blacklistIn(text, &there)) return blacklist_;
+    for (const std::string& entry : there) takeOff(unwritten_, clean(entry));
+    for (const std::string& entry : blacklist_) {
+      const std::string written = clean(entry);
+      if (lists(there, written) || !lists(blacklistRead_, written) || lists(unwritten_, written))
+        kept.push_back(entry);
+    }
+    return kept;
+  }
+
+  /** Bring the blacklist here up to what other processes have put in the cache
+   *  file since, and taken out of it. A host open all along would otherwise
+   *  load what killed the other: one that died has left no more than its scan
+   *  mark, until somebody acts on it. */
+  void takeBlacklistOfOthers(const char* path) {
+    if (cleared_) return;
+    const std::string text = fileText(path);
+    std::vector<std::string> there;
+    if (!blacklistIn(text, &there)) return;
+    // What was forgiven first: a plugin that was, and then killed the host it
+    // was forgiven in, is back on the list by its mark.
+    blacklist_ = stillBlacklisted(text, path);
+    for (size_t i = blacklistRead_.size(); i-- > 0;)
+      if (!lists(there, clean(blacklistRead_[i]))) blacklistRead_.erase(blacklistRead_.begin() + (ptrdiff_t) i);
+    for (const std::string& mark : marksOfOthers(text, blacklist_)) {
+      const std::vector<std::string> fields = split(mark);
+      if (!processAlive(std::strtoul(fields[2].c_str(), nullptr, 10))) blacklistPath(fields[1]);
+    }
+    for (const std::string& entry : blacklistOfOthers(text)) {
+      putOnBlacklist(entry);
+      blacklistRead_.push_back(entry); // so that forgiving it takes it out
+    }
+  }
+
+  /** Drop what is listed from a file that is gone, when the same plugin is
+   *  listed from one that is there. A plugin moved to another folder was found
+   *  twice, and findPlugin() gave a session the path it had, which no longer
+   *  loads. One that is only missing stays: its drive may be unplugged.
+   *
+   *  Only what is listed twice is looked for on the disk, which is what a scan
+   *  of files that have not changed takes its time on. */
+  void dropMoved() {
+    std::map<std::pair<std::string, std::string>, std::vector<std::string>> places;
+    for (const PluginDescription& d : plugins_) places[{d.format, d.id}].push_back(d.path);
+    for (const auto& plugin : places) {
+      if (plugin.second.size() < 2) continue;
+      std::vector<std::string> gone;
+      for (const std::string& path : plugin.second)
+        if (!stampOf(path).valid()) gone.push_back(path);
+      if (gone.size() == plugin.second.size()) continue;
+      for (const std::string& path : gone) removePlugin(path, plugin.first.second);
+    }
+  }
+
   /**
    * The scan marks ANOTHER process has in the cache file now, as written.
    *
@@ -513,12 +695,12 @@ private:
    * erased the first one's mark: a plugin that killed the first process
    * while the second scanned on left no trace, and killed it again on the
    * next start. Another process's mark is carried into each write while
-   * that process lives, and after it has died until the plugin it names is
-   * blacklisted -- acted on, by whichever process loads the cache next.
-   * What is left is the instant between reading the file and moving the new
-   * one over it, where two writes can still cross.
+   * that process lives, and after it has died until the plugin it names is on
+   * `blacklisted`, the list written with it -- acted on, by whichever process
+   * loads the cache or scans next. Not the one load() made crashedOn() of,
+   * once that has been cleared: whoever cleared it has decided.
    */
-  std::vector<std::string> marksOfOthers(const std::string& text) const {
+  std::vector<std::string> marksOfOthers(const std::string& text, const std::vector<std::string>& blacklisted) const {
     std::vector<std::string> kept;
     for (size_t pos = 0; pos < text.size();) {
       size_t end = text.find('\n', pos);
@@ -531,7 +713,8 @@ private:
       if (fields.size() < 3) continue; // no process id: read as a crash, as ever
       const unsigned long pid = std::strtoul(fields[2].c_str(), nullptr, 10);
       if (pid == 0 || pid == currentProcessId()) continue; // this process's own
-      if (!processAlive(pid) && isBlacklisted(fields[1])) continue;
+      if (!processAlive(pid) && lists(blacklisted, asBlacklisted(fields[1]))) continue;
+      if (crashedOn_.empty() && line == crashMark_) continue;
       kept.push_back(line);
     }
     return kept;
@@ -560,8 +743,16 @@ private:
    *  what such a scan -- the one every start of a host makes -- cost. */
   bool writeTo(const char* path, const std::string& scanning) const {
     if (!path) return false;
+    // Held from the read to the rename: of two writes that crossed, the second
+    // put back the file without what the first had added. A path blacklisted
+    // and saved while another host scanned was gone from the file, which the
+    // host that had put it there took for forgiven elsewhere, and opened it.
+    const ::sonore::detail::FileLock lock(std::string(path) + ".lock", lockLate_ ? 0 : kLockTimeoutMs);
+    lockLate_ = lock.opened() && !lock.isLocked();
     const std::string existing = fileText(path);
-    const std::vector<std::string> others = marksOfOthers(existing);
+    const std::vector<std::string> own = stillBlacklisted(existing, path);
+    const std::vector<std::string> others = marksOfOthers(existing, own);
+    const std::vector<std::string> blacklisted = blacklistOfOthers(existing);
 
     // The bytes the printf-per-line form wrote, each %s cut at a NUL as
     // printf cuts it, so a file this writes compares equal to one it wrote.
@@ -582,7 +773,8 @@ private:
       line({"SCANNING", clean(scanning).c_str(), number[0]});
     }
     for (const std::string& mark : others) line({mark.c_str()});
-    for (const std::string& entry : blacklist_) line({"BLACKLIST", clean(entry).c_str()});
+    for (const std::string& entry : own) line({"BLACKLIST", clean(entry).c_str()});
+    for (const std::string& entry : blacklisted) line({"BLACKLIST", entry.c_str()});
     for (const auto& entry : stamps_) {
       std::snprintf(number[0], sizeof(number[0]), "%llu", (unsigned long long) entry.second.size);
       std::snprintf(number[1], sizeof(number[1]), "%llu", (unsigned long long) entry.second.modified);
@@ -592,7 +784,17 @@ private:
       line({"PLUGIN", clean(d.path).c_str(), clean(d.format).c_str(), clean(d.id).c_str(),
             clean(d.name).c_str(), clean(d.vendor).c_str(), clean(d.version).c_str(),
             clean(d.features).c_str(), d.isInstrument ? "1" : "0"});
-    if (text == existing) return true;
+    // What of the file is this object's own: not what was carried over, which
+    // it does not have, and which would be taken for forgiven at the next write.
+    const auto written = [this, path, &lock] {
+      blacklistRead_ = blacklist_;
+      readFrom_ = path;
+      // Written without the lock, it may be gone again under another's write.
+      if (lock.isLocked()) unwritten_.clear();
+      cleared_ = false;
+      return true;
+    };
+    if (text == existing) return written();
 
     static std::atomic<unsigned> sequence{0};
     char suffix[64];
@@ -633,17 +835,24 @@ private:
     const bool moved = std::rename(temp.c_str(), path) == 0;
 #endif
     if (!moved) ::sonore::pathio::remove(temp.c_str());
-    return moved;
+    return moved && written();
   }
 
   std::vector<PluginDescription> plugins_;
   std::vector<std::string> blacklist_;
   std::vector<std::pair<std::string, FileStamp>> stamps_;
-  std::string crashedOn_;
+  std::string crashedOn_, crashMark_; // and the line of the file that said so
+  // The blacklist in the file as this object last read or wrote it, which file
+  // that was, what has been blacklisted here and is not known to be in it, and
+  // whether clear() is to empty the one there now. Moved on by a write, which
+  // is const.
+  mutable std::vector<std::string> blacklistRead_, unwritten_;
+  mutable std::string readFrom_;
+  mutable bool cleared_ = false;
+  // Whether the last write waited for the lock in vain. A scan writes once for
+  // each plugin, and is not to wait each time for a process that is stuck.
+  mutable bool lockLate_ = false;
 };
-
-inline std::vector<PluginDescription> scanFilesCached(const std::vector<std::string>& files,
-                                                      PluginCache& cache, const char* cachePath);
 
 /**
  * Scan a folder, using and updating a cache.
@@ -672,6 +881,7 @@ inline std::vector<PluginDescription> scanDirectoryCached(const std::string& dir
  */
 inline std::vector<PluginDescription> scanFilesCached(const std::vector<std::string>& files,
                                                       PluginCache& cache, const char* cachePath) {
+  if (cachePath) cache.takeBlacklistOfOthers(cachePath);
   // Whatever was mid-scan when the last run ended, killed it. There is no
   // other way for that mark to survive: it is cleared on the way out of every
   // successful scan.
@@ -685,7 +895,8 @@ inline std::vector<PluginDescription> scanFilesCached(const std::vector<std::str
   }
 
   std::vector<PluginDescription> result;
-  for (const std::string& file : files) {
+  for (const std::string& given : files) {
+    const std::string file = detail::withoutTrailingSlash(given); // as describeFile() names it
     if (cache.isBlacklisted(file)) continue;
 
     // isUpToDate, not "did it find anything": a file that was scanned and
@@ -712,12 +923,19 @@ inline std::vector<PluginDescription> scanFilesCached(const std::vector<std::str
     // write the mark names a file whose code has finished; what runs there
     // is this loop's own stamping of files, as the clearing write's own
     // flush used to be.
-    if (cachePath) cache.beginScanning(cachePath, file);
+    if (cachePath) {
+      // Asked again before each file that is opened: another host scanning the
+      // same folder may have died in this one since the scan began.
+      cache.takeBlacklistOfOthers(cachePath);
+      if (cache.isBlacklisted(file)) continue;
+      cache.beginScanning(cachePath, file);
+    }
     const std::vector<PluginDescription> found = describeFile(file);
 
     cache.remember(file, found);
     for (const PluginDescription& description : found) result.push_back(description);
   }
+  cache.dropMoved();
   if (cachePath) cache.save(cachePath);
   return result;
 }

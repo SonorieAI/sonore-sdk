@@ -228,7 +228,7 @@ the real-time audit); run from an installed SDK
 (`<prefix>/share/SonoreSDK/cmake/`), it uses `find_package`. It never writes
 into a folder that has anything in it. The id it derives,
 `com.mycompany.myfilter`, is the plugin's identity in every saved session:
-pass `-DID=` now if that is not the one to keep, and `-DAU_SUBTYPE=` /
+pass `-DID="..."` now if that is not the one to keep, and `-DAU_SUBTYPE=` /
 `-DAU_MANUFACTURER=` for the Audio Unit's codes. Both templates pass
 clap-validator and pluginval at strictness 10 as generated, and the
 `new_plugin` and `install_consume` tests build one of each on every run.
@@ -331,7 +331,29 @@ channel from 0 to 15, while `getChannel()` answers 1 to 16, as MIDI is written:
 signal (a look-ahead limiter, a convolver) must declare
 `int latencySamples() const`, or the host cannot time-align it and every
 parallel mix it sits in is silently smeared. The wrapper reports it, and tells
-the host again when it changes at a new sample rate.
+the host again when it changes.
+
+A latency or a tail that follows a control, such as a look-ahead switch or a
+decay, is worked out in `prepare()` as well as in `process()`. A host opens a
+session, prepares the plugin and asks for both before it plays a sample, so
+`prepare()` is handed what the parameters are set to:
+
+```cpp
+void prepare(const sonore::ProcessSpec& spec) {
+  sampleRate = spec.sampleRate;
+  if (spec.params) setLookahead(spec.params[2]); // null in a test that gives none
+}
+void process(sonore::AudioBlock<float>& io, const float* p) {
+  setLookahead(p[2]); // it may move while the plugin runs
+  ...
+}
+int latencySamples() const { return lookaheadSamples; }
+```
+
+`spec.params` are plain values in the table's order, as in `process()`, and valid
+only during `prepare()`. An LV2 host hands a plugin its parameters with the first
+block, and Pro Tools restores a session after an AAX plugin was prepared, so in
+those two `prepare()` may still see the defaults.
 
 **Musical time** is opt-in the same way: declare `setTransport` and the wrapper
 calls it before every block, so a delay can lock to eighth notes and an LFO can
@@ -353,8 +375,8 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | Declare | and |
 | --- | --- |
 | `float readout(int index) const` | what a parameter marked `readOnly` shows: asked after every block, in its own units. Hosts and the editor follow it, nobody can write to it, and no session or preset keeps it. The ducker example has one |
-| `int latencySamples() const` | the host is told the delay, and told again when it changes |
-| `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render; `INT_MAX` for one that never ends |
+| `int latencySamples() const` | the host is told the delay, and told again when it changes. One that follows a control reads `spec.params` in `prepare()` too (above) |
+| `int tailSamples() const` | a reverb or delay is not cut off at stop or at the end of a render; `INT_MAX` for one that never ends. The same goes for one that follows a control |
 | `float gainReduction() const` | the page's `sonore.gr` / `onGR(cb)` shows it, in positive dB: forward a dynamics class's own (`return comp.gainReduction();`) and a gain-reduction meter has something to read |
 | `void reset()` | a host's "start over" calls it instead of `prepare()` (see below) |
 | `void saveState(sonore::StateBag&) const` / `void loadState(const sonore::StateBag&)` | extra state (a learned value; a file path, through `setFile()`) is saved with the session; include `<sonore/state_bag.h>` before the struct |
@@ -364,8 +386,26 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | `int voiceCapacity() const` | a CLAP host learns the polyphony (voice-info), for voice stacking and MPE allocation |
 | `std::string noteName(int key) const` | the host's piano roll names the keys ("Kick", "Snare"); empty for a key without a name. CLAP, and VST3 for a plugin with factory presets |
 | `process(AudioBlock<float>& io, AudioBlock<float>& sidechain, const float* p)` | a second, key input bus |
-| `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, aux outputs, MPE expression, offline flag |
+| `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, the sidechain, aux outputs, MPE expression, offline flag. Each is asked for as well (below) |
 | `process(AudioBlock<double>& io, const float* p)` | 64-bit processing where the host offers it; the toolkit's processors have double forms (`BiquadT<double>`, `DelayLine<N, double>`, `Oversampler<2, 33, double>`, ...) for a DSP written as a template |
+
+The forms of `process()` are alternatives, not additions: a block is handed to
+one of them. For more than one of MIDI, a sidechain and aux outputs, declare the
+`ProcessContext` form. It says which inputs and outputs it wants:
+
+- **MIDI in**: `isInstrument` or `producesMidi` in the descriptor. An effect that
+  only reads MIDI declares the three-argument MIDI form beside it instead, which
+  is then never called; without any of the three, `ctx.midi` is always empty.
+- **A sidechain**: the two-block form beside it, never called either.
+- **MIDI out, aux outputs, per-note expression**: `producesMidi`, `auxOutputs`
+  and `supportsMpe` in the descriptor.
+
+`process(AudioBlock<double>&, const float*)` carries none of these. A DSP that
+takes any of them runs in 64 bits through
+`process(sonore::ProcessContextT<double>& ctx, const float* p)`. Without that one,
+the plain 64-bit form beside a MIDI, sidechain or `ProcessContext` form is a
+compile error that says so. So are a MIDI form and a sidechain form with no
+`ProcessContext` form.
 
 **What runs where.** `process()` and `reset()` run on the audio thread:
 nothing there may allocate, lock or touch a file. `prepare()` is where
@@ -397,8 +437,12 @@ _sonore_params_ptr,_sonore_num_params,_sonore_max_frames,_sonore_channels,\
 _sonore_midi_ptr,_sonore_midi_count,_sonore_wants_midi,_sonore_latency
 ```
 
-The module is driven from an AudioWorklet: `sonore_init(sampleRate)` once,
-then per call write up to `sonore_max_frames()` (128) frames of planar float
+The module is driven from an AudioWorklet. Built with these flags it runs its
+C++ constructors in an export of its own, which nothing calls for you: after
+instantiating it, call `_initialize()` once if it is there, before anything
+else, or a table a constructor fills in stays zero. Then write the parameter
+values at `sonore_params_ptr()`, call `sonore_init(sampleRate)` once (the DSP's
+`prepare()` is handed them), and per call write up to `sonore_max_frames()` (128) frames of planar float
 input at `sonore_in_ptr()` (channel stride 128, two channels), the parameter
 values at `sonore_params_ptr()`, any MIDI as `[frame, status, data1, data2]`
 quads at `sonore_midi_ptr()` with `sonore_midi_count(n)`, call
@@ -448,8 +492,9 @@ Art for it can be SVG. `Drawable::parse` reads what Figma, Illustrator,
 Inkscape and the icon sets export -- gradients, clip paths, masks, `<use>`,
 `<style>` sheets, dashes -- once, and `draw` paints it at any size. An icon
 drawn in `currentColor` takes the colour it is drawn with, and `IconButton`
-gives it the theme's text colour. Text inside an SVG is not drawn: export it
-as outlines.
+gives it the theme's text colour. Text inside an SVG is drawn in the fonts of
+the machine it runs on: ship the font with the plugin, or export the text as
+outlines, when it must look the same everywhere.
 
 A plugin with a face of its own supplies it as an HTML document, shown in an
 OS webview (Edge WebView2 on Windows) and wired through a `window.sonore`
@@ -463,6 +508,11 @@ the DAW:
 #define SONORE_UI_HTML R"HTML(<!doctype html>...)HTML"
 #include <sonore/formats.h>
 ```
+
+Visual Studio takes no string literal over about 16 KB (error C2026). A longer
+page goes in a folder, `UI_DIR ui UI_ENTRY index.html` in the CMake call, or into
+several adjacent `R"HTML(...)HTML"` strings
+([The web editor](docs/guides/web-editor.md)).
 
 `PluginDescriptor::editor` overrides the choice (`EditorKind::Native` for a
 page you want to skip, `EditorKind::Web` for a webview without a page, which
@@ -505,7 +555,7 @@ Per platform:
   variable) keeps the download in a directory that outlives the build, so a
   machine that has fetched it once configures offline; without network and
   without that cache, `-DSONORE_GUI=OFF` leaves the webview out (the native
-  editor is not affected).
+  editor is not affected, and an LV2 has no interface).
 - **Linux**: GTK3 + WebKitGTK, embedded through `gtk_plug_new` (XEmbed).
   Everything is **dlopened at runtime**, newest WebKit first: `webkit2gtk-4.1`
   and `4.0` cannot coexist in one process, so linking either would make the
@@ -542,22 +592,33 @@ add_subdirectory(sdk)
 sonore_add_plugin(MyPlugin SOURCES plugin.cpp
   CLAP MyPlugin  VST3 MyPluginVST3  AU MyPluginAU  LV2 MyPluginLV2
   AU_TYPE aufx  AU_SUBTYPE "Mypl" AU_MANUFACTURER "Manu"
-  AU_VENDOR "My Company" AU_NAME "My Plugin" AU_BUNDLE_ID com.mycompany.myplugin
-  VERSION 1.0.0)
+  AU_VENDOR "My Company" AU_NAME "My Plugin"
+  BUNDLE_ID com.mycompany.myplugin  VERSION 1.0.0)
 
 # Or one target per format:
-sonore_add_clap(MyPlugin     SOURCES plugin.cpp)  # -> MyPlugin.clap
-sonore_add_vst3(MyPluginVST3 SOURCES plugin.cpp)  # -> MyPluginVST3.vst3 (see below)
+sonore_add_clap(MyPlugin     SOURCES plugin.cpp   # -> MyPlugin.clap
+  BUNDLE_ID com.mycompany.myplugin.clap)
+sonore_add_vst3(MyPluginVST3 SOURCES plugin.cpp   # -> MyPluginVST3.vst3 (see below)
+  BUNDLE_ID com.mycompany.myplugin.vst3)
 sonore_add_au(MyPluginAU     SOURCES plugin.cpp   # -> MyPluginAU.component (macOS)
-  TYPE aufx SUBTYPE "Mypl" MANUFACTURER "Manu" VENDOR "My Company" NAME "My Plugin")
+  TYPE aufx SUBTYPE "Mypl" MANUFACTURER "Manu" VENDOR "My Company" NAME "My Plugin"
+  BUNDLE_ID com.mycompany.myplugin)
 sonore_add_standalone(MyApp  SOURCES plugin.cpp)  # -> a runnable MyApp
 sonore_add_lv2(MyPluginLV2   SOURCES plugin.cpp)  # -> MyPluginLV2.lv2/
 ```
 
 Each helper defines the macro `formats.h` reads (`SONORE_BUILD_VST3`, ...), so
 the same `plugin.cpp` becomes whichever format the target is. `VERSION` in
-`sonore_add_plugin` reaches the Audio Unit's plist only; CLAP, VST3 and LV2
-report the descriptor's `version`, so keep the two the same.
+`sonore_add_plugin` goes into the macOS bundles' plists, and is the version of an
+Audio Unit; CLAP, VST3 and LV2 report the descriptor's `version`, so keep the two
+the same.
+
+`BUNDLE_ID` is what macOS knows a bundle by: an installer updates the bundle with
+the same one. `sonore_add_plugin` gives it to the Audio Units as it is, and to
+the CLAP, the VST3 and the AAX with `.clap`, `.vst3` and `.aax` after it
+(`AU_BUNDLE_ID` gives the Audio Units another). Left out it is
+`com.sonorie.<target>`, which every plugin with that target name shares, and
+configuring on a Mac warns.
 
 **An Audio Unit's identity is the CMake call's, not the descriptor's.** `TYPE`
 is `aufx` for an effect and `aumu` for an instrument: an instrument left at
@@ -604,7 +665,9 @@ plays a file through it (at the file's own rate, which must be the device's --
 lists them), and `--test-signal` plays a built-in source (a saw arpeggio,
 harmonically rich enough that filters and drive are audible). The sound is
 kept when the window closes and opened with the next time; `--fresh` starts from
-the plugin's defaults. `--help` lists
+the plugin's defaults. A session this build cannot read is never written over: a
+newer build's is put beside it as `session.dat.newer`, where that build finds it
+again, and a damaged one as `session.dat.damaged`. `--help` lists
 every option: devices, ASIO, MIDI ports and files, capture, and the track the
 plugin is told it is on. Instruments are played from the
 on-screen keyboard the generated page grows for them. And because an app

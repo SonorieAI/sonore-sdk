@@ -507,7 +507,7 @@ static void testOscillator() {
     lfo.setRate(2.0f);
     settle("Lfo", [&] { return lfo.next(); });
 
-    static sonore::Wavetable<> table; // 88 KB: never a local
+    static sonore::Wavetable<> table; // 144 KB: never a local
     table.buildAdditive([](int h) { return 1.0f / (float) h; });
     sonore::WavetableOscillator<> wave;
     wave.setTable(&table);
@@ -997,6 +997,21 @@ static void testOversampling() {
   check(sonore::Oversampler<3>::latencySamples() == 28, "8x latency is 28 samples");
   check(sonore::Oversampler<4>::latencySamples() == 30, "16x latency is 30 samples");
   check(sonore::Oversampler<5>::latencySamples() == 31, "32x latency is 31 samples");
+  // What the filters take off the top of the audio band, as resample.h gives
+  // it: the default's 33 taps are down 3.6 dB at 20 kHz in a 44.1 kHz session.
+  {
+    auto lossDb = [](auto os, double hz, double rate) {
+      std::vector<float> out(8820);
+      for (size_t i = 0; i < out.size(); ++i)
+        out[i] = os.process((float) std::sin(2.0 * kTestPi * hz * (double) i / rate), [](float x) { return x; });
+      return 20.0 * std::log10(magnitudeAt(std::vector<float>(out.begin() + 4410, out.end()), hz, rate));
+    };
+    checkNear(lossDb(sonore::Oversampler<1>(), 18000.0, 44100.0), -0.93, 0.05, "2x with 33 taps is down 0.9 dB at 18 kHz at 44.1");
+    checkNear(lossDb(sonore::Oversampler<1>(), 20000.0, 44100.0), -3.57, 0.05, "...and 3.6 dB at 20 kHz");
+    checkNear(lossDb(sonore::Oversampler<2>(), 20000.0, 44100.0), -3.57, 0.05, "...the same at 4x: it is the first stage's");
+    checkNear(lossDb(sonore::Oversampler<1, 65>(), 20000.0, 44100.0), -0.88, 0.05, "65 taps are down 0.9 dB there");
+    checkNear(lossDb(sonore::Oversampler<1, 129>(), 20000.0, 44100.0), 0.0, 0.05, "...and 129 are flat");
+  }
 
   // The point of the whole exercise: a hard nonlinearity on a hot high tone
   // must alias LESS as the factor rises.
@@ -1455,8 +1470,25 @@ template <typename Voices, typename Velocity>
 struct StartsNote<Voices, Velocity, std::void_t<decltype(std::declval<Voices&>().noteOn(60, std::declval<Velocity>(), 0))>>
     : std::true_type {};
 
+/** Whether MidiMessage::noteOn() and noteOff() take a velocity of this type. */
+template <typename Velocity, typename = void>
+struct MakesNoteOn : std::false_type {};
+template <typename Velocity>
+struct MakesNoteOn<Velocity, std::void_t<decltype(sonore::MidiMessage::noteOn(0, 60, std::declval<Velocity>()))>>
+    : std::true_type {};
+template <typename Velocity, typename = void>
+struct MakesNoteOff : std::false_type {};
+template <typename Velocity>
+struct MakesNoteOff<Velocity, std::void_t<decltype(sonore::MidiMessage::noteOff(0, 60, std::declval<Velocity>()))>>
+    : std::true_type {};
+
 static void testVoiceManager() {
   std::printf("voices\n");
+  // A 0..1 velocity, as the SDK has it everywhere else, was cut to 0: a
+  // note-on that let the key go.
+  check(MakesNoteOn<int>::value && !MakesNoteOn<float>::value && !MakesNoteOn<double>::value,
+        "MidiMessage::noteOn() takes a velocity of 0 to 127 and does not compile with a fractional one");
+  check(MakesNoteOff<int>::value && !MakesNoteOff<float>::value, "...nor does noteOff()");
   struct TinyVoice {
     sonore::ADSR env;
     sonore::Oscillator osc;
@@ -1666,6 +1698,42 @@ static void testVoiceStealingAndPedals() {
     for (int i = 0; i < 200; ++i) voices.render();
     check(voices.voiceForNote(36) < 0, "\u2026releasing the pedal releases what it pinned");
   }
+  // A continuous pedal sends its position all the way down. Every value past
+  // half was taken for a fresh fall, and pinned whatever was held by then.
+  {
+    using VM = sonore::VoiceManager<PlainVoice, 4>;
+    using sonore::MidiMessage;
+    for (const VM::Mode mode : {VM::Mode::Poly, VM::Mode::Mono, VM::Mode::Legato}) {
+      VM voices;
+      voices.setMode(mode);
+      auto wait = [&] { for (int i = 0; i < 200; ++i) voices.render(); };
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 36, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 70));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 36));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 72, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 127)); // the same press
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 72));
+      wait();
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "mode %d: a sostenuto pedal still travelling down does not pin a note struck since", (int) mode);
+      check(voices.voiceForNote(72) < 0, line);
+      if (mode == VM::Mode::Poly) check(voices.voiceForNote(36) >= 0, "\u2026nor let go of the one it caught");
+      // All Notes Off ends the notes, and the foot has not moved.
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 123, 0));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 74, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 100));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 74));
+      wait();
+      check(voices.voiceForNote(74) < 0, "\u2026not after All Notes Off either");
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 0));
+      sonore::applyMidi(voices, MidiMessage::noteOn(0, 76, 100));
+      sonore::applyMidi(voices, MidiMessage::controlChange(0, 66, 127));
+      sonore::applyMidi(voices, MidiMessage::noteOff(0, 76));
+      wait();
+      check(voices.voiceForNote(76) >= 0, "\u2026and lifted and pressed again it pins afresh");
+    }
+  }
 
   // ── Panic ───────────────────────────────────────────
   //
@@ -1681,6 +1749,53 @@ static void testVoiceStealingAndPedals() {
     for (int i = 0; i < 200; ++i) voices.render();
     check(voices.voiceForNote(60) < 0 && voices.voiceForNote(64) < 0,
           "all-notes-off stops everything, pedal down or not");
+    check(voices.isSustainDown(), "\u2026and leaves the pedal where the foot has it");
+  }
+
+  // ── A reset ───────────────────────────────────────────
+  //
+  // allNotesOff() leaves the pedals down, so a DSP that answered a host's
+  // reset with it held every later note: the pedal's release fell in the gap.
+  {
+    struct KillVoice : PlainVoice {
+      void kill() { active_ = false; }
+    };
+    auto after = [](auto& voices, bool mono) {
+      using VM = typename std::remove_reference<decltype(voices)>::type;
+      voices.setSampleRate(48000.0);
+      if (mono) voices.setMode(VM::Mode::Mono);
+      voices.setPitchBendRange(5.0f);
+      voices.pitchBend(5.0f, 0);
+      voices.modWheel(0.5f);
+      voices.noteOn(60, 1.0f);
+      voices.sustainPedal(true);
+      voices.sostenutoPedal(true);
+      voices.noteOn(64, 1.0f); // in Mono it takes the voice, which fades out
+      voices.reset();
+    };
+    for (const bool mono : {false, true}) {
+      sonore::VoiceManager<KillVoice, 4> voices;
+      after(voices, mono);
+      check(voices.activeVoices() == 0 && voices.render() == 0.0f && !voices.isSustainDown(),
+            "reset() is silence at once, a steal's fade too, and the pedal up");
+      check(voices.pitchBendOf(0) == 5.0f && voices.modWheelValue() == 0.5f && voices.pitchBendRange() == 5.0f &&
+                (voices.mode() != decltype(voices)::Mode::Poly) == mono,
+            "\u2026with the wheels, the bend range and the mode kept");
+      voices.noteOn(67, 1.0f);
+      voices.sostenutoPedal(true); // a press of its own, not the one before
+      voices.noteOff(67);
+      for (int i = 0; i < 200; ++i) voices.render();
+      check(voices.voiceForNote(67) >= 0, "\u2026the sostenuto pedal as well: its next press is a new one");
+      voices.sostenutoPedal(false);
+      voices.noteOn(69, 1.0f);
+      voices.noteOff(69);
+      for (int i = 0; i < 200; ++i) voices.render();
+      check(voices.activeVoices() == 0, "\u2026and a note played after it ends with its key");
+    }
+    sonore::VoiceManager<PlainVoice, 4> plain; // no kill(): released
+    after(plain, false);
+    for (int i = 0; i < 200; ++i) plain.render();
+    check(plain.activeVoices() == 0 && !plain.isSustainDown(), "a voice without kill() is let go by reset()");
   }
 
   // ── The pedals arrive as controllers, decoded in one place ─────────
@@ -1917,6 +2032,34 @@ static void testVoiceManagerForSynths() {
     checkNear(voices.voice(0).wheel, 1.0, 1e-6, "the mod wheel reaches the voices");
     sonore::applyMidi(voices, sonore::MidiMessage::channelPressure(0, 127));
     checkNear(voices.voice(voices.voiceForNote(64)).pressure, 1.0, 1e-6, "channel pressure reaches the voices on the channel");
+    check(sonore::applyMidi(voices, sonore::MidiMessage::polyPressure(0, 60, 0)) &&
+              voices.voice(voices.voiceForNote(60)).pressure == 0.0f &&
+              voices.voice(voices.voiceForNote(64)).pressure == 1.0f,
+          "poly aftertouch reaches the voice on its key, and no other");
+    {
+      sonore::VoiceManager<SineVoice, 2> deaf; // no setPressure()
+      deaf.noteOn(60, 1.0f);
+      check(!sonore::applyMidi(deaf, sonore::MidiMessage::polyPressure(0, 60, 100)),
+            "\u2026and is left for the DSP where the voice takes no pressure");
+      // A plugin's own manager, with what applyMidi() always asked of one.
+      struct OwnManager {
+        int notes = 0;
+        void noteOn(int, float, int, int32_t) { ++notes; }
+        void noteOff(int, int) {}
+        void sustainPedal(bool) {}
+        void sostenutoPedal(bool) {}
+        void allNotesOff() {}
+        void allSoundOff() {}
+        void modWheel(float) {}
+        void pitchBend(float, int) {}
+        float pitchBendRange() const { return 2.0f; }
+        void channelPressure(float, int) {}
+        bool isMpe() const { return false; }
+      } own;
+      check(sonore::applyMidi(own, sonore::MidiMessage::noteOn(0, 60, 100)) && own.notes == 1 &&
+                !sonore::applyMidi(own, sonore::MidiMessage::polyPressure(0, 60, 100)),
+            "\u2026or where a voice manager of the plugin's own does not take it");
+    }
     sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 16383));
     check(sonore::applyMidi(voices, sonore::MidiMessage::controlChange(0, 121, 0)), "applyMidi takes CC 121");
     const auto& reset = voices.voice(voices.voiceForNote(64));
@@ -1924,6 +2067,8 @@ static void testVoiceManagerForSynths() {
           "\u2026and centres the wheel, lets the mod wheel and pressure go");
 
     voices.setMpe(true);
+    check(!sonore::applyMidi(voices, sonore::MidiMessage::polyPressure(0, 64, 100)),
+          "under MPE poly aftertouch is left to the expression as well");
     check(!sonore::applyMidi(voices, sonore::MidiMessage::pitchBend(0, 0)),
           "under MPE the wheel is left to the per-note expression the wrapper made of it");
     checkNear(voices.voice(voices.voiceForNote(64)).bend, 0.0, 1e-6, "…so nothing is bent twice");
@@ -2632,6 +2777,387 @@ static void testVoiceAddressing() {
   }
 }
 
+/** What a player does with the wheel, the pressure and the pedals, through
+ *  the wrapper's own path: the MPE decoder, then renderVoices(). */
+static void testVoiceExpression() {
+  std::printf("voice manager: bend and pressure across a mono line, pedals and channels\n");
+  using sonore::MidiMessage;
+
+  // As the example synth and the guide's voice have it: a new note starts
+  // with no bend or pressure of its own, a legato one leaves both alone.
+  struct Voice {
+    bool active = false;
+    int release = -1;
+    float tuning = 0.0f, bend = 0.0f, pressure = 0.0f, brightness = 0.5f;
+    void noteOn(int, float) {
+      active = true;
+      release = -1;
+      tuning = pressure = 0.0f;
+    }
+    void legatoTo(int, float) {}
+    void noteOff() { release = 10; }
+    bool isActive() const { return active; }
+    float render() {
+      if (release > 0 && --release == 0) active = false;
+      return 0.0f;
+    }
+    void setTuning(float semitones) { tuning = semitones; }
+    void setPitchBend(float semitones) { bend = semitones; }
+    void setPressure(float p) { pressure = p; }
+    void setBrightness(float b) { brightness = b; }
+  };
+  using VM = sonore::VoiceManager<Voice, 8>;
+  struct Rig {
+    VM voices;
+    sonore::MpeDecoder decoder;
+    sonore::MidiBuffer midi, midiOut;
+    sonore::NoteExpressionBuffer expression;
+    std::vector<float> l = std::vector<float>(64), r = std::vector<float>(64);
+    bool mpe;
+    Rig(bool supportsMpe, VM::Mode mode = VM::Mode::Poly) : mpe(supportsMpe) {
+      voices.setMpe(mpe);
+      voices.setMode(mode);
+    }
+    void play(std::initializer_list<MidiMessage> messages) {
+      midi.clear();
+      expression.clear();
+      for (const MidiMessage& m : messages) midi.addEvent(m, 0);
+      if (mpe) decoder.process(midi, expression);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> block(ch, 2, 64), aux[1] = {}, sidechain(ch, 2, 0);
+      sonore::ProcessContext ctx{block, aux, 0, sidechain, midi, midiOut, nullptr, &expression};
+      sonore::renderVoices(voices, ctx);
+    }
+    /** The voice on `key`, or an idle one that would fail any check. */
+    Voice on(int key) const {
+      const int i = voices.voiceForNote(key);
+      Voice none;
+      none.tuning = none.bend = none.pressure = -99.0f;
+      return i >= 0 ? voices.voice(i) : none;
+    }
+    void lowerZone() {
+      play({MidiMessage::controlChange(0, 101, 0), MidiMessage::controlChange(0, 100, 6),
+            MidiMessage::controlChange(0, 6, 15)});
+    }
+  };
+  char line[200];
+
+  // ── A trill with the wheel held up ────────────────────────────────
+  for (const VM::Mode mode : {VM::Mode::Mono, VM::Mode::Legato}) {
+    const char* name = mode == VM::Mode::Mono ? "mono" : "legato";
+    Rig rig(true, mode);
+    rig.play({MidiMessage::noteOn(0, 60, 100)});
+    rig.play({MidiMessage::pitchBend(0, 16383), MidiMessage::channelPressure(0, 127),
+              MidiMessage::controlChange(0, 74, 127)});
+    rig.play({MidiMessage::noteOn(0, 64, 100)});
+    rig.play({MidiMessage::noteOff(0, 64)});
+    const Voice back = rig.on(60);
+    std::snprintf(line, sizeof(line), "%s: a trill back to the held key keeps the wheel and pressure (%.2f, %.2f, %.2f)",
+                  name, back.tuning, back.pressure, back.brightness);
+    check(std::fabs(back.tuning - 2.0f) < 1e-3f && back.pressure == 1.0f && back.brightness == 1.0f, line);
+
+    // Two fingers: each has its own bend, and the line takes the one of the
+    // finger it plays.
+    Rig mpe(true, mode);
+    mpe.lowerZone();
+    mpe.play({MidiMessage::noteOn(1, 60, 100)});
+    mpe.play({MidiMessage::pitchBend(1, 8192 + 2048), MidiMessage::channelPressure(1, 127)});
+    mpe.play({MidiMessage::noteOn(2, 64, 100)});
+    const Voice second = mpe.on(64);
+    mpe.play({MidiMessage::pitchBend(1, 8192 + 1024)}); // the finger under it still moves
+    const bool moved = mpe.on(64).tuning != second.tuning;
+    mpe.play({MidiMessage::noteOff(2, 64)});
+    const Voice first = mpe.on(60);
+    std::snprintf(line, sizeof(line), "%s: another finger does not play with the first one's bend (%.2f, %.2f)", name,
+                  second.tuning, second.pressure);
+    check(second.tuning == 0.0f && second.pressure == 0.0f && !moved, line);
+    std::snprintf(line, sizeof(line), "...and the first gets its own back, where it is by now (%.2f, %.2f)", first.tuning,
+                  first.pressure);
+    check(first.tuning == 6.0f && first.pressure == 1.0f, line);
+  }
+  {
+    // Without MPE the wheel and aftertouch are each channel's.
+    Rig rig(false, VM::Mode::Legato);
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::pitchBend(0, 16383), MidiMessage::channelPressure(0, 127)});
+    rig.play({MidiMessage::noteOn(1, 64, 100)});
+    const Voice other = rig.on(64);
+    rig.play({MidiMessage::noteOff(1, 64)});
+    const Voice back = rig.on(60);
+    check(other.bend == 0.0f && other.pressure == 0.0f && std::fabs(back.bend - 2.0f) < 1e-3f && back.pressure == 1.0f,
+          "legato without MPE: a slide to a key on another channel plays at that channel's wheel and pressure");
+  }
+
+  // ── Poly aftertouch ───────────────────────────────────────────────
+  //
+  // It is a message of its own, 0xA0, and nothing read it: the keyboards that
+  // send it were deaf in every format but VST3, whose host says it otherwise.
+  for (const bool mpe : {true, false}) {
+    Rig rig(mpe);
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::noteOn(0, 64, 100), MidiMessage::noteOn(1, 60, 100)});
+    // Two in a row at one frame: the later one counts.
+    rig.play({MidiMessage::polyPressure(0, 60, 127), MidiMessage::polyPressure(0, 60, 64),
+              MidiMessage::polyPressure(0, 60, 127)});
+    const int other = rig.voices.voiceForNote(60, 1), pressed = rig.voices.voiceForNote(60, 0);
+    check(rig.voices.voice(pressed).pressure == 1.0f && rig.on(64).pressure == 0.0f &&
+              rig.voices.voice(other).pressure == 0.0f,
+          mpe ? "poly aftertouch is the pressure of its own key, decoded"
+              : "\u2026and without MPE, through applyMidi()");
+    rig.play({MidiMessage::controlChange(0, 64, 127)});
+    rig.play({MidiMessage::noteOff(0, 60), MidiMessage::polyPressure(0, 60, 0)});
+    check(rig.voices.voice(pressed).pressure == 0.0f, "\u2026also while a pedal holds the note");
+    rig.play({MidiMessage::controlChange(0, 121, 0), MidiMessage::polyPressure(0, 72, 127)});
+    bool stray = false;
+    for (const auto& e : rig.expression) stray = stray || e.key == 72;
+    check(!stray, "\u2026and there is none for a key that is not down");
+  }
+  for (const VM::Mode mode : {VM::Mode::Mono, VM::Mode::Legato})
+    for (const bool mpe : {true, false}) {
+      Rig rig(mpe, mode);
+      rig.play({MidiMessage::noteOn(0, 60, 100)});
+      rig.play({MidiMessage::polyPressure(0, 60, 127)});
+      rig.play({MidiMessage::noteOn(0, 64, 100)});
+      const float second = rig.on(64).pressure;
+      rig.play({MidiMessage::noteOff(0, 64)});
+      const float back = rig.on(60).pressure;
+      rig.play({MidiMessage::channelPressure(0, 0)});
+      rig.play({MidiMessage::noteOn(0, 64, 100)});
+      rig.play({MidiMessage::noteOff(0, 64)});
+      std::snprintf(line, sizeof(line),
+                    "%s, %s: a key's pressure is not the next one's, comes back with it (%.2f, %.2f), and gives way "
+                    "to the channel's (%.2f)",
+                    mode == VM::Mode::Mono ? "mono" : "legato", mpe ? "MPE" : "no MPE", second, back,
+                    rig.on(60).pressure);
+      check(second == 0.0f && back == 1.0f && rig.on(60).pressure == 0.0f, line);
+    }
+  {
+    Rig rig(true);
+    rig.lowerZone();
+    rig.play({MidiMessage::noteOn(1, 60, 100), MidiMessage::noteOn(0, 48, 100)});
+    rig.play({MidiMessage::polyPressure(1, 60, 127), MidiMessage::polyPressure(0, 48, 127)});
+    check(rig.on(60).pressure == 0.0f && rig.on(48).pressure == 1.0f,
+          "a zone's member channel has no poly aftertouch, its master's own notes do");
+    // A wrapper that hands over the host's exact pressure says so.
+    sonore::NoteExpressionBuffer::Entry exact;
+    exact.key = 48;
+    exact.channel = 0;
+    exact.noteId = 7;
+    exact.expression = sonore::kExprPressure;
+    exact.value = 0.501f;
+    rig.midi.clear();
+    rig.expression.clear();
+    rig.midi.addEvent(MidiMessage::polyPressure(0, 48, 64), 0);
+    rig.expression.addEvent(exact);
+    rig.decoder.hostPressed(0, 48);
+    rig.decoder.process(rig.midi, rig.expression);
+    check(rig.expression.getNumEvents() == 1 && rig.expression.begin()->value == 0.501f,
+          "a pressure the host gave as an expression is not decoded from its MIDI copy as well");
+    rig.play({MidiMessage::polyPressure(0, 48, 0)});
+    check(rig.expression.getNumEvents() == 1, "\u2026in that block alone");
+  }
+
+  // ── The wheel under the pedals ────────────────────────────────────
+  for (const int pedal : {64, 66}) {
+    Rig rig(true);
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::noteOn(0, 64, 100), MidiMessage::controlChange(0, pedal, 127)});
+    rig.play({MidiMessage::noteOff(0, 60)});
+    rig.play({MidiMessage::pitchBend(0, 16383), MidiMessage::channelPressure(0, 127)});
+    const Voice held = rig.on(60), down = rig.on(64);
+    std::snprintf(line, sizeof(line), "a note held by CC %d follows the wheel and pressure with the keys down (%.2f, %.2f)",
+                  pedal, held.tuning, held.pressure);
+    check(std::fabs(held.tuning - 2.0f) < 1e-3f && held.tuning == down.tuning && held.pressure == 1.0f, line);
+    rig.play({MidiMessage::controlChange(0, pedal, 0), MidiMessage::pitchBend(0, 8192)});
+    bool told = false;
+    for (const auto& e : rig.expression) told = told || e.key == 60;
+    check(!told, "...until the pedal lets it go");
+  }
+  {
+    // The decoder keeps the same pedals: a sostenuto still travelling down
+    // catches nothing new, and forgetNotes() lets everything up.
+    Rig rig(true);
+    rig.play({MidiMessage::noteOn(0, 36, 100), MidiMessage::controlChange(0, 66, 70), MidiMessage::noteOn(0, 72, 100),
+              MidiMessage::controlChange(0, 66, 127), MidiMessage::noteOff(0, 72), MidiMessage::noteOff(0, 36)});
+    rig.play({MidiMessage::pitchBend(0, 16383)});
+    bool caught = false, late = false;
+    for (const auto& e : rig.expression) caught = caught || e.key == 36, late = late || e.key == 72;
+    check(caught && !late, "a note struck after the sostenuto pedal fell does not follow the wheel once its key is up");
+    rig.play({MidiMessage::controlChange(0, 64, 127), MidiMessage::noteOn(0, 40, 100)});
+    rig.decoder.forgetNotes();
+    rig.voices.reset();
+    rig.play({MidiMessage::pitchBend(0, 8192 + 4096)});
+    check(rig.expression.isEmpty(), "forgetNotes() leaves the decoder no notes to bend");
+    rig.play({MidiMessage::noteOn(0, 41, 100)});
+    check(rig.on(41).tuning == 1.0f, "\u2026but the wheel is where it was");
+    rig.play({MidiMessage::noteOff(0, 41)});
+    rig.play({MidiMessage::pitchBend(0, 0)});
+    check(rig.expression.isEmpty(), "\u2026and the pedals are up");
+  }
+  {
+    // A member channel is one finger's: once its key is up the next finger
+    // may have the channel. The zone's own wheel still moves them all.
+    Rig rig(true);
+    rig.lowerZone();
+    rig.play({MidiMessage::controlChange(0, 64, 127), MidiMessage::noteOn(1, 60, 100)});
+    rig.play({MidiMessage::pitchBend(1, 8192 + 2048)}); // +12
+    rig.play({MidiMessage::noteOff(1, 60)});
+    rig.play({MidiMessage::pitchBend(1, 8192 + 1024), MidiMessage::noteOn(1, 67, 100)}); // +6
+    const float left = rig.on(60).tuning, next = rig.on(67).tuning;
+    rig.play({MidiMessage::pitchBend(0, 0)}); // the zone's, two down
+    std::snprintf(line, sizeof(line),
+                  "a member's note under the pedal stays where its finger left it (%.2f), and bends with the zone (%.2f, %.2f)",
+                  left, rig.on(60).tuning, rig.on(67).tuning);
+    check(left == 12.0f && next == 6.0f && rig.on(60).tuning == 10.0f && rig.on(67).tuning == 4.0f, line);
+  }
+  {
+    Rig rig(true);
+    rig.play({MidiMessage::controlChange(0, 64, 127), MidiMessage::noteOn(0, 60, 100), MidiMessage::pitchBend(0, 16383)});
+    rig.play({MidiMessage::noteOff(0, 60)});
+    rig.play({MidiMessage::controlChange(0, 121, 0)});
+    bool centred = false;
+    for (const auto& e : rig.expression)
+      centred = centred || (e.key == 60 && e.expression == sonore::kExprTuning && e.value == 0.0f);
+    rig.play({MidiMessage::pitchBend(0, 0)});
+    check(centred && rig.expression.isEmpty(), "CC 121 centres a note the pedal held, and lifts the pedal");
+    rig.play({MidiMessage::noteOn(0, 62, 100)});
+    rig.play({MidiMessage::controlChange(0, 126, 1)});
+    rig.play({MidiMessage::pitchBend(0, 16383)});
+    check(rig.expression.isEmpty(), "a mode message leaves the wheel no notes to bend, as All Notes Off does");
+  }
+
+  // ── Aftertouch is the channel's ───────────────────────────────────
+  {
+    Rig rig(false);
+    rig.voices.voice(1).pressure = 0.0f;
+    rig.play({MidiMessage::noteOn(0, 60, 100), MidiMessage::channelPressure(0, 127)});
+    rig.play({MidiMessage::noteOn(0, 64, 100), MidiMessage::noteOn(1, 67, 100)});
+    check(rig.on(64).pressure == 1.0f && rig.on(67).pressure == 0.0f,
+          "a note started under a channel's aftertouch starts with it, and one on another channel without");
+
+    // CC 121 is no aftertouch. A DAW sends it at every stop, and a voice that
+    // starts at a pressure of its own would play each later note at none.
+    struct Pressed : Voice {
+      void noteOn(int note, float velocity) {
+        Voice::noteOn(note, velocity);
+        pressure = velocity;
+      }
+    };
+    sonore::VoiceManager<Pressed, 4> own;
+    sonore::applyMidi(own, MidiMessage::controlChange(0, 121, 0));
+    own.noteOn(60, 0.5f);
+    const float untouched = own.voice(own.voiceForNote(60)).pressure;
+    sonore::applyMidi(own, MidiMessage::channelPressure(0, 127));
+    sonore::applyMidi(own, MidiMessage::controlChange(0, 121, 0));
+    own.noteOn(62, 0.5f);
+    check(untouched == 0.5f && own.voice(own.voiceForNote(62)).pressure == 0.0f,
+          "...and Reset All Controllers, before any aftertouch, leaves a new note the pressure it starts with");
+  }
+
+  // ── Sostenuto in every mode ───────────────────────────────────────
+  for (const VM::Mode mode : {VM::Mode::Poly, VM::Mode::Mono, VM::Mode::Legato}) {
+    auto run = [mode](VM& voices, std::initializer_list<int> keys) { // a key down, or minus a key up
+      voices.setMode(mode);
+      for (const int k : keys) {
+        if (k == 0) voices.sostenutoPedal(true);
+        else if (k > 0) voices.noteOn(k, 1.0f);
+        else voices.noteOff(-k);
+      }
+      for (int i = 0; i < 100; ++i) voices.render();
+    };
+    VM after, before;
+    run(after, {60, 0, 64, -60, -64});
+    run(before, {60, 0, 64, -64, -60});
+    const int m = (int) mode;
+    std::snprintf(line, sizeof(line), "mode %d: a note struck after the sostenuto pedal ends with its key", m);
+    check(after.voiceForNote(64) < 0, line);
+    std::snprintf(line, sizeof(line), "mode %d: ...and the one the pedal pinned is held, played over or not", m);
+    check(before.voiceForNote(60) >= 0, line);
+    before.sostenutoPedal(false);
+    for (int i = 0; i < 100; ++i) before.render();
+    check(before.activeVoices() == 0, "...until the pedal comes up");
+  }
+}
+
+/** Every note's end reaches the host once, however many come together and
+ *  whatever the voice is given next. */
+static void testVoiceNoteEnds() {
+  std::printf("voice manager: note ends, one each\n");
+  using sonore::MidiMessage;
+  struct Voice {
+    bool active = false;
+    int release = 0, left = -1;
+    void noteOn(int, float) {
+      active = true;
+      left = -1;
+    }
+    void noteOff() {
+      if (release == 0) active = false;
+      else left = release;
+    }
+    bool isActive() const { return active; }
+    float render() {
+      if (left > 0 && --left == 0) active = false;
+      return 0.0f;
+    }
+  };
+  char line[200];
+
+  // More voices than one block's list has room for, all let go at once.
+  {
+    using Big = sonore::VoiceManager<Voice, 256>;
+    auto voices = std::make_unique<Big>();
+    for (int i = 0; i < Big::kNumVoices; ++i) voices->voice(i).release = 5;
+    voices->sustainPedal(true);
+    for (int n = 0; n < 200; ++n) voices->noteOn(n % 100, 1.0f, n / 100, 1000 + n);
+    for (int n = 0; n < 200; ++n) voices->noteOff(n % 100, n / 100);
+    std::vector<int> told(200, 0);
+    std::vector<float> l(64), r(64);
+    for (int b = 0; b < 4; ++b) {
+      sonore::MidiBuffer midi, midiOut;
+      if (b == 0) midi.addEvent(MidiMessage::controlChange(0, 64, 0), 0);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> block(ch, 2, 64), aux[1] = {}, sidechain(ch, 2, 0);
+      sonore::NoteIdBuffer ended;
+      sonore::ProcessContext ctx{block, aux, 0, sidechain, midi, midiOut};
+      ctx.endedNotes = &ended;
+      sonore::renderVoices(*voices, ctx);
+      for (const auto& e : ended)
+        if (e.noteId >= 1000 && e.noteId < 1200) ++told[(size_t) (e.noteId - 1000)];
+    }
+    const int once = (int) std::count(told.begin(), told.end(), 1);
+    std::snprintf(line, sizeof(line), "200 notes let go together are each reported ended, once (%d)", once);
+    check(voices->activeVoices() == 0 && once == 200, line);
+  }
+
+  // Mono, a host that names no notes: the end of a key struck again over its
+  // own end or release does not swallow the new strike's.
+  for (const int release : {0, 100}) {
+    using VM = sonore::VoiceManager<Voice, 1>;
+    VM voices;
+    voices.voice(0).release = release;
+    voices.setMode(VM::Mode::Mono);
+    int ends[128] = {};
+    auto render = [&](int n) {
+      for (int i = 0; i < n; ++i) voices.render();
+      voices.drainEndedNotes([&](const auto& e) { ++ends[e.note]; });
+    };
+    voices.noteOn(60, 1.0f);
+    render(10);
+    voices.noteOff(60);
+    voices.noteOn(60, 1.0f);
+    render(10);
+    const int early = ends[60];
+    voices.noteOn(64, 1.0f);
+    render(10);
+    voices.noteOff(64);
+    render(10);
+    voices.noteOff(60);
+    render(200);
+    std::snprintf(line, sizeof(line),
+                  "mono, release %d: a key struck again is not ended while it is down (%d), and is once it is up (%d, %d)",
+                  release, early, ends[60], ends[64]);
+    check(early == 0 && ends[60] == 1 && ends[64] == 1, line);
+  }
+}
+
 static void testMpeBendRangeAnnouncements() {
   std::printf("MPE decoder: which bend range an announcement sets\n");
   auto bentBy = [](sonore::MpeDecoder& mpe, int channel) {
@@ -2688,6 +3214,58 @@ static void testMpeBendRangeAnnouncements() {
     checkNear(bentBy(mpe, 0), 2.0f, 0.01f, "the keyboard's announcement holds while the plugin's knob stays where it was");
     mpe.setLegacyBendRange(12.0f); // the player turns it
     checkNear(bentBy(mpe, 0), 12.0f, 0.01f, "…and the knob turned takes the range back: the last one set wins");
+  }
+  {
+    // Two zones, two controllers: each has ranges of its own. There was one
+    // pair for both, so announcing the upper zone put the lower one back to
+    // 48, and the upper's 12 became the lower's.
+    auto upper = [](sonore::MpeDecoder& mpe, int members) {
+      sonore::MidiBuffer midi;
+      sonore::NoteExpressionBuffer out;
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 101, 0), 0);
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 100, 6), 1);
+      midi.addEvent(sonore::MidiMessage::controlChange(15, 6, members), 2);
+      mpe.process(midi, out);
+    };
+    sonore::MpeDecoder mpe;
+    zone(mpe, 7);
+    rpn0(mpe, 1, 24);
+    rpn0(mpe, 0, 5);
+    upper(mpe, 7);
+    checkNear(bentBy(mpe, 1), 24.0f, 0.01f, "configuring the upper zone leaves the lower one its range");
+    checkNear(bentBy(mpe, 14), 48.0f, 0.01f, "\u2026and starts at MPE's own");
+    rpn0(mpe, 14, 12);
+    checkNear(bentBy(mpe, 2), 24.0f, 0.01f, "a range said on an upper member is not the lower zone's");
+    checkNear(bentBy(mpe, 9), 12.0f, 0.01f, "\u2026but is that of every member of its own");
+    checkNear(bentBy(mpe, 0), 5.0f, 0.01f, "the lower master bends at its own range");
+    checkNear(bentBy(mpe, 15), 2.0f, 0.01f, "\u2026and the upper one at its own");
+    check(mpe.pitchBendRange() == 24.0f && mpe.masterBendRange() == 5.0f && mpe.pitchBendRange(true) == 24.0f &&
+              mpe.pitchBendRange(false) == 12.0f && mpe.masterBendRange(true) == 5.0f && mpe.masterBendRange(false) == 2.0f,
+          "the ranges are the lower zone's, or those of the zone asked for");
+    // The two bends a member has, both at its own zone's ranges.
+    {
+      sonore::MidiBuffer midi;
+      sonore::NoteExpressionBuffer out;
+      midi.addEvent(sonore::MidiMessage::pitchBend(15, 0), 0); // the upper master: 2 down
+      midi.addEvent(sonore::MidiMessage::noteOn(14, 72, 100), 1);
+      midi.addEvent(sonore::MidiMessage::pitchBend(14, 0), 2); // the finger: 12 down
+      midi.addEvent(sonore::MidiMessage::pitchBend(15, 8192), 3);
+      mpe.process(midi, out);
+      float at[4] = {};
+      for (const auto& e : out)
+        if (e.key == 72 && e.expression == sonore::kExprTuning) at[e.samplePosition] = e.value;
+      check(at[1] == -2.0f && at[2] == -14.0f && at[3] == -12.0f, "a finger and its zone's wheel add at their own ranges");
+    }
+    zone(mpe, 0);
+    check(mpe.pitchBendRange() == 12.0f && mpe.masterBendRange() == 2.0f,
+          "with the upper zone alone they are the upper's");
+    mpe.reset();
+    check(mpe.pitchBendRange(false) == 12.0f, "a reset keeps them");
+    mpe.setPitchBendRange(36.0f);
+    check(mpe.pitchBendRange(true) == 36.0f && mpe.pitchBendRange(false) == 36.0f, "setPitchBendRange() sets both zones");
+    upper(mpe, 3);
+    check(mpe.pitchBendRange(true) == 36.0f && mpe.pitchBendRange(false) == 48.0f,
+          "\u2026until one is configured, which puts its own back to 48");
   }
   {
     sonore::MpeDecoder mpe;
@@ -5162,6 +5740,39 @@ static void testParamFormatting() {
     check(std::strcmp(a, "0.40 ms") == 0 && std::strcmp(b, "5.5 ms") == 0 && std::strcmp(c, "50 ms") == 0, l);
   }
 
+  // Into a buffer too short for it, the text ends on a whole character: "Größe"
+  // cut at 3 bytes left half an "ö", which no host can show.
+  {
+    static const char* const kSizes[] = {"Gr\xC3\xB6\xC3\x9F" "e", "Klein"};
+    const sonore::ParamInfo size = {"s", "S", "", 0.0f, 1.0f, 0.0f, 2, nullptr, kSizes, 2};
+    const sonore::ParamInfo degrees = {"d", "D", "\xC2\xB0\xE2\x84\x83", 0.0f, 90.0f, 45.0f, 0};
+    const sonore::ParamInfo steps = {"n", "N", "\xC3\xA9t\xC3\xA9", 0.0f, 12.0f, 5.0f, 13};
+    bool whole = true, prefix = true;
+    for (const sonore::ParamInfo* p : {&size, &degrees, &steps}) {
+      char all[32], cut[32];
+      sonore::formatParamValue(*p, p->defaultValue, all, sizeof(all));
+      const size_t length = std::strlen(all);
+      for (size_t capacity = 1; capacity <= length + 1; ++capacity) {
+        std::memset(cut, 'x', sizeof(cut));
+        sonore::formatParamValue(*p, p->defaultValue, cut, capacity);
+        const size_t n = std::strlen(cut);
+        whole = whole && n + 1 <= capacity && n + 4 >= capacity && cut[capacity] == 'x' &&
+                sonore::StateBag::isUtf8Text((const uint8_t*) cut, n);
+        prefix = prefix && std::strncmp(all, cut, n) == 0;
+      }
+    }
+    check(whole && prefix, "a value cut to a short buffer ends on a whole character");
+    char seven[8], five[6];
+    const sonore::ParamInfo hertz = {"h", "H", "samples", 0.0f, 90.0f, 45.0f, 0};
+    sonore::formatParamValue(hertz, 45.0f, seven, sizeof(seven));
+    check(std::strcmp(seven, "45.0 sa") == 0, "...and a plain one where the buffer ends");
+    // Not UTF-8 at all: Latin-1, and bytes that only ever continue.
+    check(sonore::copyUtf8(five, sizeof(five), "caf\xE9s noirs") == 5 && std::strcmp(five, "caf\xE9s") == 0 &&
+              sonore::utf8Cut("\x80\x80\x80\x80\x80\x80\x80\x80", 8, 6) == 6 &&
+              sonore::copyUtf8(five, sizeof(five), nullptr) == 0 && five[0] == '\0',
+          "...and so does what is not UTF-8");
+  }
+
   // Text that is a number followed by something other than the unit is not a
   // value of this control. It was read up to the number and the rest ignored.
   {
@@ -6175,18 +6786,19 @@ static void testEffects() {
   {
     struct PerChannel { // the previous phaser's process(), verbatim in substance
       sonore::Biquad stage[2][4];
-      sonore::Oscillator lfo;
+      double turns = 0.0, step = 0.0; // the sweep, in double as the phaser's
       sonore::DryWetMixer mixer;
       float fb[2] = {0.0f, 0.0f};
       void prepare(float rate) {
-        lfo.setSampleRate(rate);
-        lfo.setFreq(0.8f);
+        step = (double) 0.8f / (double) rate;
         for (auto& ch : stage)
           for (auto& st : ch) st.setSampleRate(rate);
         mixer.setMix(0.5f);
       }
       void process(float& left, float& right) {
-        const float sweep = lfo.sine() * 0.5f + 0.5f;
+        const float sweep = sonore::fastmath::sinTurns((float) turns) * 0.5f + 0.5f;
+        turns += step;
+        if (turns >= 1.0) turns -= 1.0;
         const float freq = 200.0f * std::pow(40.0f, sweep * 0.7f);
         float* io[2] = {&left, &right};
         for (int c = 0; c < 2; ++c) {
@@ -6398,6 +7010,35 @@ static void testBridgeParamShape() {
   desc.name = "Shape Probe";
   desc.params = params;
   desc.numParams = 4;
+  // Where the bridge goes in a page: never before the doctype, which a browser
+  // ignores after an element. "|" marks the place.
+  {
+    bool right = true;
+    for (const std::string wanted : {
+             "<!doctype html><html><head>|<meta charset=utf-8></head>",
+             "<!DOCTYPE HTML>\n<HTML lang=en>\n<HEAD\n profile='a>b'>|<title>x</title>",
+             "<!doctype html>|<meta charset=utf-8><body><header>x</header>",
+             "<!doctype html>|<header>x</header>",
+             "<!doctype html><html lang=\"a>b\">|<body>",
+             "\xEF\xBB\xBF \r\n<!-- <head> --><!-->\n<!doctype html><!-- <html> --> <head>|<title>x</title>",
+             "<html>|<script>var s='<head>'</script>",
+             "<head>|<title>x</title>",
+             "|<p>a fragment</p>",
+             "\xEF\xBB\xBF|<p>a fragment</p>",
+             "|text <!doctype html><head>",
+             "|<!-- never closed <head>",
+             "|<!doctype html",
+             "|",
+         }) {
+      const size_t at = wanted.find('|');
+      const std::string page = wanted.substr(0, at) + wanted.substr(at + 1);
+      const bool ok = sonore::pageWithBridge(page, "B") ==
+                      wanted.substr(0, at) + "<script>B</script>" + wanted.substr(at + 1);
+      if (!ok) std::printf("  ---- %s\n", sonore::pageWithBridge(page, "B").c_str());
+      right = right && ok;
+    }
+    check(right, "the bridge goes into a page's head, and never ahead of its doctype");
+  }
   const std::string js = sonore::bridgeScript(desc);
   const auto has = [&js](const char* s) { return js.find(s) != std::string::npos; };
   check(has("options:['Lowpass','Bandpass']"), "a named stepped control's options are its names");
@@ -6495,6 +7136,69 @@ static void testBridgeLocale() {
   }
 
   std::setlocale(LC_NUMERIC, saved.c_str());
+}
+
+/** A decimal point of more than one byte: Pashto's, U+066B. Only its first was
+ *  translated, so 0.5 was saved as "0.", half a character and "5", and came
+ *  back as 0. Few systems have the locale installed; glibc's own compiler
+ *  makes it in a moment, into this run's temporary folder. */
+static void testLongDecimalPoint() {
+  std::printf("a decimal point of two bytes\n");
+#if defined(__linux__)
+  const char* const before = std::setlocale(LC_NUMERIC, nullptr);
+  const std::string saved = before ? before : "C";
+  if (!std::setlocale(LC_NUMERIC, "ps_AF.UTF-8")) {
+    const std::string folder = tempPath("locales");
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const std::string make = "localedef -i ps_AF -f UTF-8 '" + folder + "/ps_AF.UTF-8' > /dev/null 2>&1";
+    if (std::system(make.c_str()) >= 0) {
+      setenv("LOCPATH", folder.c_str(), 1);
+      std::setlocale(LC_NUMERIC, "ps_AF.UTF-8");
+      unsetenv("LOCPATH");
+    }
+  }
+  if (std::strlen(std::localeconv()->decimal_point) < 2) {
+    std::setlocale(LC_NUMERIC, saved.c_str());
+    std::printf("  ---- no such locale, and no localedef to make one: not exercised ----\n");
+    return;
+  }
+  sonore::StateBag bag;
+  bag.setDouble("gain", 0.5);
+  bag.setDouble("cut", -3.75);
+  bag.setDouble("tiny", -1.2345678901234567e-300);
+  const std::string stored = bag.getString("gain", "");
+  const bool same = bag.getDouble("gain", 9.0) == 0.5 && bag.getDouble("cut", 9.0) == -3.75 &&
+                    bag.getDouble("tiny", 9.0) == -1.2345678901234567e-300;
+  double value = 0.0;
+  const bool counted = sonore::numtext::parse("2.5 dB", 6, &value) == 3 && value == 2.5 &&
+                       sonore::numtext::parse("1.2.3", 5, &value) == 3 && value == 1.2 &&
+                       sonore::numtext::parse("7.", 2, &value) == 2 && value == 7.0;
+  // Past the buffer that a number usually fits in.
+  const std::string digits = "0." + std::string(61, '3'), more = "0." + std::string(300, '3');
+  const bool longOnes = sonore::numtext::parse(digits.c_str(), digits.size(), &value) == digits.size() &&
+                        value == 1.0 / 3.0 &&
+                        sonore::numtext::parse(more.c_str(), more.size(), &value) == more.size() && value == 1.0 / 3.0;
+  std::string error;
+  const sonore::JsonValue json = sonore::JsonValue::parse("[0.5]", &error);
+  const std::string text = sonore::JsonValue(0.5).toString();
+  char js[40];
+  sonore::jsNumber(js, sizeof(js), 20.5);
+  const float half[8] = {0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f};
+  const float* channel[1] = {half};
+  sonore::AudioThumbnail wave;
+  wave.build(channel, 1, 8, 1);
+  const std::string drawn = wave.toJson();
+  std::setlocale(LC_NUMERIC, saved.c_str());
+  check(stored == "0.5" && same, "a saved fraction is written with '.', and read back whole");
+  check(counted && longOnes, "...a number is read as far as it goes, counted in the text's own bytes");
+  check(json.size() == 1 && json.at(0).asNumber() == 0.5 && text == "0.5", "...JSON too");
+  check(std::strcmp(js, "20.5") == 0 && drawn.find("0.5") != std::string::npos &&
+            drawn.find('\xAB') == std::string::npos,
+        "...and what is sent to a page");
+#else
+  std::printf("  ---- no such locale on this system ----\n");
+#endif
 }
 
 // ── WAV round-trip ───────────────────────────────────────────────────────────
@@ -6975,10 +7679,15 @@ static void testAudioFiles() {
     const char* taggedPath = tempPath("sonore-tagged.mp3");
     bool allSame = true;
     size_t shortest = tonalMp3.numFrames();
-    for (int kind = 0; kind < 2; ++kind) {
+    // And what no list of tags has: a second ID3v1, Lyrics3, padding, a byte.
+    const char lyrics[] = "LYRICSBEGININD0000210LYR00005hello000050LYRICS200";
+    for (int kind = 0; kind < 7; ++kind) {
       std::vector<uint8_t> tagged = bytes;
       if (kind == 1) tagged.insert(tagged.end(), ape.begin(), ape.end());
-      tagged.insert(tagged.end(), id3v1.begin(), id3v1.end());
+      if (kind == 2) tagged.insert(tagged.end(), id3v1.begin(), id3v1.end());
+      if (kind == 3) tagged.insert(tagged.end(), lyrics, lyrics + sizeof(lyrics) - 1);
+      if (kind >= 4) tagged.insert(tagged.end(), kind == 4 ? 512u : (kind == 5 ? 4u : 1u), (uint8_t) 0);
+      if (kind < 4) tagged.insert(tagged.end(), id3v1.begin(), id3v1.end());
       if (std::FILE* f = std::fopen(taggedPath, "wb")) {
         std::fwrite(tagged.data(), 1, tagged.size(), f);
         std::fclose(f);
@@ -6991,10 +7700,33 @@ static void testAudioFiles() {
     std::remove(taggedPath);
     char line[200];
     std::snprintf(line, sizeof(line),
-                  "an MP3 with an ID3v1 tag, or APEv2 and ID3v1, decodes as without them "
+                  "an MP3 with tags or padding after its last frame decodes as without them "
                   "(%zu frames at the shortest, %zu untagged)",
                   shortest, tonalMp3.numFrames());
     check(allSame, line);
+
+    // A drum hit, of fewer frames than the decoder wants to see before it
+    // believes the first: with anything behind it, it did not open at all.
+    sonore::codec::mp3dec_t walk;
+    sonore::codec::mp3dec_init(&walk);
+    size_t at = 0;
+    for (int i = 0; i < 5; ++i) {
+      sonore::codec::mp3dec_frame_info_t info{};
+      sonore::codec::mp3dec_decode_frame(&walk, bytes.data() + at, (int) (bytes.size() - at), nullptr, &info);
+      at += (size_t) info.frame_bytes;
+    }
+    std::vector<uint8_t> hit(bytes.begin(), bytes.begin() + (std::ptrdiff_t) at);
+    sonore::WavData alone, padded, bare, noise;
+    bool opens = sonore::readMp3(hit.data(), hit.size(), &alone) && alone.numFrames() > 2000;
+    hit.resize(hit.size() + 512);
+    opens = opens && sonore::readMp3(hit.data(), hit.size(), &padded) && padded.samples == alone.samples;
+    // The file has an ID3v2 tag in front, so that was with one. And without.
+    const size_t front = sonore::flacdetail::id3v2Length(hit.data(), hit.size());
+    hit.erase(hit.begin(), hit.begin() + (std::ptrdiff_t) front);
+    opens = opens && front > 0 && sonore::readMp3(hit.data(), hit.size(), &bare) && bare.samples == alone.samples;
+    check(opens, "...and so does one of five frames, with a tag in front of it or none");
+    std::fill(hit.begin() + 4, hit.end(), (uint8_t) 0);
+    check(!sonore::readMp3(hit.data(), hit.size(), &noise), "...while one header with nothing after it is no MP3");
   }
 
   sonore::WavData ogg;
@@ -7058,6 +7790,93 @@ static void testAudioFiles() {
                   "audio: %s, %zu frames, %zu floats held",
                   shifted, opened ? "opened" : "refused", captured.numFrames(), captured.samples.capacity());
     check(shifted > 0 && same && captured.samples.capacity() < 1000000, line);
+  }
+
+  // Joined end to end, as `cat` does it, and one song after another as a
+  // recording of a radio station has them. The MP3 stopped at the count in the
+  // first Info frame and the Ogg at the end of its first stream, and both said
+  // that was all.
+  {
+    using Bytes = std::vector<uint8_t>;
+    const auto bytesOf = [&](const char* name) {
+      Bytes b;
+      sonore::lossydetail::readFile(path(name).c_str(), &b);
+      return b;
+    };
+    const auto joined = [](Bytes a, const Bytes& b) {
+      a.insert(a.end(), b.begin(), b.end());
+      return a;
+    };
+    // `file` reads as `parts` one after the other, sample for sample.
+    const auto reads = [](const Bytes& file, const std::vector<const sonore::WavData*>& parts) {
+      sonore::WavData d;
+      std::vector<float> all;
+      for (const sonore::WavData* p : parts) all.insert(all.end(), p->samples.begin(), p->samples.end());
+      return sonore::readAudioFile(file.data(), file.size(), &d) && !all.empty() && d.samples == all &&
+             d.sampleRate == parts[0]->sampleRate && d.numChannels == parts[0]->numChannels;
+    };
+    const auto refuses = [](const Bytes& file) {
+      sonore::WavData d;
+      return !sonore::readAudioFile(file.data(), file.size(), &d) && d.samples.empty();
+    };
+    const Bytes one = bytesOf("tonal.mp3"), two = bytesOf("ref.mp3");
+    Bytes tag(128, 0);
+    std::memcpy(tag.data(), "TAG", 3);
+    check(reads(joined(one, two), {&tonalMp3, &mp3}) &&
+              reads(joined(joined(joined(one, tag), two), one), {&tonalMp3, &mp3, &tonalMp3}),
+          "MP3s joined end to end are as long as they are apart, with a tag between them or none");
+    // The Info frame counts three frames of the fifteen there are: ffmpeg
+    // writes one like that when it encodes with Media Foundation.
+    Bytes few = one;
+    const std::string mark = "Info";
+    const size_t info = (size_t) (std::search(few.begin(), few.end(), mark.begin(), mark.end()) - few.begin());
+    if (info + 12 < few.size()) few[info + 11] = 3;
+    sonore::WavData all;
+    check(sonore::readMp3(few.data(), few.size(), &all) && all.numFrames() >= tonalMp3.numFrames() &&
+              std::equal(tonalMp3.samples.begin(), tonalMp3.samples.end(), all.samples.begin()),
+          "...and one with more frames than its Info frame counts is read to its end");
+    check(refuses(joined(two, bytesOf("refmono.mp3"))), "...while a stereo one and a mono one are refused");
+    // A Fraunhofer encoder's metadata frame has another mark, in another place,
+    // and was kept as a frame of silence: 26 ms before the first sound. In
+    // front of the frames here, without the Info frame and its trimming.
+    const size_t front = sonore::flacdetail::id3v2Length(one.data(), one.size());
+    const size_t length = (size_t) (sonore::codec::hdr_frame_bytes(&one[front], 0) + sonore::codec::hdr_padding(&one[front]));
+    const Bytes sound(one.begin() + (std::ptrdiff_t) (front + length), one.end());
+    sonore::WavData bare;
+    check(sonore::readMp3(sound.data(), sound.size(), &bare), "the frames of an MP3 read without their Info frame");
+    bool dropped = true;
+    for (const bool crc : {false, true}) {
+      Bytes vbri(length, 0);
+      std::copy_n(&one[front], 4, vbri.begin());
+      vbri[1] = (uint8_t) (crc ? vbri[1] & ~1 : vbri[1] | 1);
+      const uint8_t mark[] = {'V', 'B', 'R', 'I', 0, 1, 4, 0x31}; // and its version, and a delay of 1073
+      std::copy(std::begin(mark), std::end(mark), vbri.begin() + 36);
+      dropped = dropped && reads(joined(vbri, sound), {&bare});
+    }
+    check(dropped, "...and with a VBRI frame before them, the same and not a frame later");
+
+    const Bytes song = bytesOf("ref.ogg");
+    check(reads(joined(joined(song, song), song), {&ogg, &ogg, &ogg}), "an Ogg of three songs has all three");
+    // Where the second song begins there: its first page, and after its last.
+    size_t headers = 0;
+    for (int page = 0; page < 2 && headers + 27 < song.size(); ++page) {
+      size_t length = (size_t) 27 + song[headers + 26];
+      for (size_t i = 27; i < (size_t) 27 + song[headers + 26]; ++i) length += song[headers + i];
+      headers += length;
+    }
+    check(reads(joined(song, Bytes(song.begin(), song.begin() + (std::ptrdiff_t) headers)), {&ogg}) &&
+              reads(joined(Bytes(song.begin(), song.begin() + (std::ptrdiff_t) headers), song), {&ogg}),
+          "...and one that stops before the first sound of a song has the others");
+    // Cut inside its last page, as a recorder that is stopped leaves it.
+    Bytes cut(song.begin(), song.end() - 100);
+    sonore::WavData before, both;
+    const bool read = sonore::readOgg(cut.data(), cut.size(), &before);
+    const Bytes then = joined(cut, song);
+    check(read && sonore::readOgg(then.data(), then.size(), &both) &&
+              both.numFrames() == before.numFrames() + ogg.numFrames() &&
+              std::equal(ogg.samples.begin(), ogg.samples.end(), both.samples.end() - (std::ptrdiff_t) ogg.samples.size()),
+          "...and one whose first song was cut short has the second whole");
+    check(refuses(joined(song, bytesOf("surround.ogg"))), "...while two of different rates and channels are refused");
   }
 
   // The dispatcher has to recognise both, including MP3's two possible starts
@@ -7688,6 +8507,51 @@ static void testShapingAndFir() {
     check(std::fabs(mean) < 1e-3, "a biased waveshaper leaves no DC on the output");
   }
 
+  // ...nor a thump at the start. The curve rests on shape(bias) and the
+  // blocker on zero, so the first silent sample after every reset() was the
+  // whole step: -7 dBFS at a bias of 0.5, dying away over 100 ms.
+  {
+    auto curve = [](float v) { return std::tanh(v); };
+    float loudest = 0.0f;
+    for (float bias : {0.0f, 0.3f, 0.5f}) {
+      sonore::WaveShaper shaper;
+      shaper.setSampleRate(48000.0f);
+      for (int i = 0; i < 4800; ++i) shaper.process(0.5f * (float) std::sin(0.05 * i), curve);
+      shaper.reset();
+      shaper.setBias(bias); // after the reset(), and still what it starts from
+      for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(shaper.process(0.0f, curve)));
+    }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a biased waveshaper given silence is silent from the first sample after reset() (peak %.3g)",
+                  (double) loudest);
+    check(loudest == 0.0f, l);
+  }
+
+  // Auto gain: nothing jumps as the drive leaves 1, and a full-scale sample
+  // comes out at one level whatever the drive. Divided by shape(drive) alone,
+  // everything over 1 was 1 / tanh(1) louder: a 2.4 dB step.
+  {
+    auto curve = [](float v) { return std::tanh(v); };
+    auto peak = [&](float drive, float amp) {
+      sonore::WaveShaper shaper;
+      shaper.setSampleRate(48000.0f);
+      shaper.setAutoGain(true);
+      shaper.setDrive(drive);
+      float p = 0.0f;
+      for (int i = 0; i < 9600; ++i) {
+        const float y = shaper.process(amp * (float) std::sin(2.0 * 3.14159265358979 * 1000.0 * i / 48000.0), curve);
+        if (i >= 4800) p = std::max(p, std::fabs(y));
+      }
+      return p;
+    };
+    const double step = 20.0 * std::log10(peak(1.001f, 0.01f) / peak(1.0f, 0.01f));
+    const double full = 20.0 * std::log10(peak(8.0f, 1.0f) / peak(1.0f, 1.0f));
+    char l[200];
+    std::snprintf(l, sizeof(l), "a waveshaper's auto gain is continuous as the drive leaves 1 (%.2f dB) and holds "
+                  "a full-scale level (%.2f dB at 18 dB of drive)", step, full);
+    check(std::fabs(step) < 0.05 && std::fabs(full) < 0.1, l);
+  }
+
   // Ballistics: attack and release really differ, and RMS is not peak.
   {
     sonore::BallisticsFilter b;
@@ -7760,6 +8624,53 @@ static void testShapingAndFir() {
     data[0] = 5.0f;
     chain.processWithBypass(block);
     check(data[0] == 10.0f, "...and a bypassed stage is skipped, the rest still running");
+  }
+
+  // ...and pressed while audio runs it fades: a stage taken out or put back in
+  // one sample is a step of all it does. Back in, the stage starts afresh and
+  // not from the sound it was taken out in.
+  {
+    struct Turned {
+      int resets = 0;
+      void prepare(const sonore::ProcessSpec&) {}
+      void reset() { ++resets; }
+      void process(sonore::AudioBlock<float>& b) { b.multiplyBy(-1.0f); }
+    };
+    struct NoReset { // a chain that is never reset has never needed one
+      void prepare(const sonore::ProcessSpec&) {}
+      void process(sonore::AudioBlock<float>&) {}
+    };
+    // Nor has a BitCrusher one, nor so the stage around it.
+    sonore::ProcessorChain<Turned, NoReset, sonore::SampleStage<sonore::BitCrusher, 2>> chain;
+    sonore::ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.maximumBlockSize = 700;
+    spec.numChannels = 2;
+    chain.prepare(spec);
+    chain.setBypassed(2, true);
+    std::vector<float> left(700), right(700);
+    float* channels[2] = {left.data(), right.data()};
+    sonore::AudioBlock<float> block(channels, 2, 700);
+    float prev = -1.0f, most = 0.0f;
+    bool settled = true, same = true;
+    for (int b = 0; b < 90; ++b) {
+      if (b == 30) chain.setBypassed(0, true);
+      if (b == 60) chain.setBypassed(0, false);
+      std::fill(left.begin(), left.end(), 1.0f);
+      std::fill(right.begin(), right.end(), 1.0f);
+      chain.processWithBypass(block);
+      for (int i = 0; i < 700; ++i) {
+        most = std::max(most, std::fabs(left[(size_t) i] - prev));
+        prev = left[(size_t) i];
+        same = same && left[(size_t) i] == right[(size_t) i];
+      }
+      if (b == 29 || b == 89) settled = settled && prev == -1.0f;
+      if (b == 59) settled = settled && prev == 1.0f;
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "a stage bypassed while audio runs fades out and in (largest step %.4f of 2), "
+                  "and comes back from its reset() (%d)", (double) most, chain.get<0>().resets);
+    check(most < 0.01f && settled && same && chain.get<0>().resets == 1, line);
   }
 
   // FIR: the response is what matters, measured by driving real tones through.
@@ -8536,6 +9447,90 @@ static void testStreamedSampler() {
     check(unserved == 0 && wrong == 0 && streamer.underrunFrames() == 0, msg);
     check(!streamer.isPinned(), "and past the loop the window follows playback again");
   }
+
+  // The same with the loop ending just short of the window's end, and a worker
+  // that comes by only now and then: let go near the loop's end, the voice was
+  // past the window before the worker knew it had left the loop.
+  for (uint64_t loopEnd : {(uint64_t) 98304, (uint64_t) 98100, (uint64_t) 97200}) {
+    int late = 0;
+    size_t wrong = 0;
+    for (int phase = 0; phase < 15; ++phase) {
+      SampleStreamer streamer;
+      streamer.open(kPath);
+      streamer.seek(0);
+      streamer.setLoop(40000, loopEnd);
+      float chunk[64 * 2];
+      uint64_t pos = 0;
+      bool held = true;
+      for (int k = phase; pos + 64 <= kFrames; ++k) {
+        if (k % 15 == 0) streamer.service(pos); // every 960 frames
+        const size_t n = (size_t) std::min<uint64_t>(64, held && pos < loopEnd ? loopEnd - pos : 64);
+        const size_t got = streamer.read(pos, chunk, n);
+        for (size_t i = 0; i < got * 2; ++i)
+          if (chunk[i] != source[(size_t) pos * 2 + i]) ++wrong;
+        pos += n;
+        if (held && pos == loopEnd) {
+          pos = 40000;
+          held = false; // released in the second pass
+        }
+      }
+      if (streamer.underrunFrames() != 0) ++late;
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg),
+                  "released from a loop that ends %llu frames before its window: no gap (%d of 15 had one, %zu wrong)",
+                  (unsigned long long) (98304 - loopEnd), late, wrong);
+    check(late == 0 && wrong == 0, msg);
+  }
+
+  // A voice holds the start of its loop whatever the window has: read from the
+  // window, it was missing for a loop further into the file, or given before
+  // the first seek(). It counted as an underrun before any note, and a loop
+  // longer than the window played silence at every wrap.
+  for (size_t loopStart : {(size_t) 8000, (size_t) 45000})
+    for (size_t length : {(size_t) 20000, (size_t) 70000})
+      for (bool seekFirst : {true, false}) {
+        SampleData resident;
+        resident.interleaved = source.data();
+        resident.numFrames = kFrames;
+        resident.numChannels = 2;
+        resident.sampleRate = 48000.0;
+        resident.rootNote = 60;
+        resident.looping = true;
+        resident.loopStart = loopStart;
+        resident.loopEnd = loopStart + length;
+
+        SampleStreamer streamer;
+        streamer.open(kPath);
+        SampleData streamed = resident;
+        streamed.interleaved = nullptr;
+        streamed.streamer = &streamer;
+        SampleVoice a, b;
+        a.setSampleRate(48000.0);
+        b.setSampleRate(48000.0);
+        a.setSample(&resident);
+        if (seekFirst) streamer.seek(0);
+        streamer.setLoop(resident.loopStart, resident.loopEnd);
+        b.setSample(&streamed);
+        if (!seekFirst) streamer.seek(0);
+        const unsigned long long before = streamer.underrunFrames();
+        a.noteOn(60);
+        b.noteOn(60);
+        size_t differing = 0;
+        for (size_t i = 0; i < resident.loopEnd + length + 1000; ++i) {
+          if ((i % 64) == 0) streamer.service((uint64_t) b.position());
+          if (a.renderChannel(0) != b.renderChannel(0)) ++differing;
+          a.advance();
+          b.advance();
+        }
+        char msg[220];
+        std::snprintf(msg, sizeof(msg),
+                      "a loop of %zu frames from %zu, the sample given %s the seek: %llu underrun before the note, "
+                      "%llu after, %zu samples differ",
+                      length, loopStart, seekFirst ? "after" : "before", before,
+                      (unsigned long long) streamer.underrunFrames(), differing);
+        check(before == 0 && streamer.underrunFrames() == 0 && differing == 0, msg);
+      }
 
   // A voice reused for a new note while its previous note is still releasing
   // must loop again. The allocator steals the same-key voice by design, and a
@@ -10315,6 +11310,30 @@ static void testLogRamp() {
           "a log one-pole has NOT arrived in the same time, which is why both exist");
   }
 
+  // A slow one-pole at a high rate comes to rest ON its target. Held in a
+  // float it stopped where a step was under half the last place: 500 ms at
+  // 192 kHz from 880 to 440 Hz rested at 450.2, and Smooth at 441.5.
+  {
+    LogSmooth above, below;
+    Smooth linear;
+    above.setup(192000.0f, 500.0f);
+    below.setup(192000.0f, 500.0f);
+    linear.setup(192000.0f, 500.0f);
+    above.snap(880.0f);
+    below.snap(220.0f);
+    linear.snap(880.0f);
+    for (int i = 0; i < 96000 * 16; ++i) { // sixteen time constants: 1e-7 of the way left
+      above.next(440.0f);
+      below.next(440.0f);
+      linear.next(440.0f);
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg), "a 500 ms glide at 192 kHz rests on 440 Hz: %.3f from above, %.3f from below, "
+                  "%.3f linearly", (double) above.value(), (double) below.value(), (double) linear.value());
+    check(std::fabs(above.value() - 440.0f) < 0.001f && std::fabs(below.value() - 440.0f) < 0.001f &&
+              std::fabs(linear.value() - 440.0f) < 0.001f, msg);
+  }
+
   // ── Against a straight line in amplitude ──────────────────────
   //
   // The audible difference, as a number. Half way through a fade from unity to
@@ -10365,6 +11384,33 @@ static void testLogRamp() {
       ++steps;
     }
     check(ramps && steps == 240 && up.value() == 1.0f, "a ramp out of silence starts out of silence, takes its time, and arrives");
+  }
+
+  // ── A long fade, and a small one ───────────────────
+  //
+  // The factor was rounded to float, and near 1 a float is a coarse thing to
+  // raise to the millionth power: 30 s from silence to 1 was at 0.92 one sample
+  // before the end and stepped the rest, a click, and 1 to 0.99 over 10 s
+  // stood still and then stepped.
+  {
+    struct Fade { double seconds; float from, to; };
+    double worst = 0.0;
+    for (const Fade& f : {Fade{30.0, 0.0f, 1.0f}, Fade{5.0, 0.0f, 1.0f}, Fade{10.0, 1.0f, 0.99f}, Fade{30.0, 1.0f, 0.5f}}) {
+      LogRamp ramp;
+      ramp.setup(48000.0f, (float) (1000.0 * f.seconds));
+      ramp.snap(f.from);
+      ramp.setTarget(f.to);
+      float last = f.from, step = 0.0f;
+      while (ramp.isRamping()) {
+        const float v = ramp.next();
+        step = std::fabs(v - last);
+        last = v;
+      }
+      worst = std::max(worst, (double) step);
+    }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a fade of many seconds arrives without a step at the end (largest last step %.2g)", worst);
+    check(worst < 1e-4, l);
   }
 }
 
@@ -10656,6 +11702,29 @@ static void testInterpolation() {
     interp.reset();
     const int usedInf = interp.process(std::numeric_limits<double>::infinity(), in.data(), out.data(), 32);
     check(usedInf == 32 && out[31] == 0.5f, "an infinite ratio is read as unity, inside the block it was given");
+  }
+
+  // Never more input than the ceil(numOut * ratio) + 1 a caller is told to
+  // have. The step to a block's first output was taken by the call before, at
+  // ITS ratio: after a block at 4x, one at 1x read past the end of its input.
+  {
+    std::vector<float> in(1024, 0.25f), out(64);
+    Random random(7);
+    LinearInterpolator replacing, adding;
+    int over = 0, mostOver = 0;
+    for (int b = 0; b < 4000; ++b) {
+      const double ratio = std::pow(2.0, 4.0 * (double) random.nextFloat() - 2.0);
+      const int n = 1 + (int) (63.0f * random.nextFloat());
+      const int told = (int) std::ceil(n * ratio) + 1;
+      const int used = std::max(replacing.process(ratio, in.data(), out.data(), n),
+                                adding.processAdding(ratio, in.data(), out.data(), n, 0.5f));
+      if (used > told) ++over;
+      mostOver = std::max(mostOver, used - told);
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "a ratio that changes from block to block reads no more input than documented "
+                  "(%d of 4000 blocks did, by up to %d)", over, mostOver > 0 ? mostOver : 0);
+    check(over == 0, line);
   }
 }
 
@@ -12806,6 +13875,24 @@ static void testMidiCi() {
           "a discovery reply decodes as one");
     check(parsed.destinationMuid == 0x0123456, "...addressed to whoever asked");
     check(allSevenBit(reply), "...seven-bit throughout");
+    // M2-101-UM 1.2, 5.6.1 and 5.6.2: the reply gives back the inquiry's Output
+    // Path Id, and says 0x7F where no Function Block answers.
+    check(reply[reply.size() - 3] == 0x00 && reply[reply.size() - 2] == 0x7F && parsed.functionBlock == 0x7F,
+          "...from no Function Block unless one is named");
+    const std::vector<uint8_t> asked = encodeDiscovery(identity, 5);
+    Message inquiry;
+    check(decode(asked.data(), asked.size(), &inquiry) && inquiry.outputPathId == 5,
+          "an inquiry says which output it went out of");
+    const std::vector<uint8_t> answer = encodeDiscoveryReply(identity, inquiry.sourceMuid, inquiry.outputPathId, 3);
+    check(answer.size() == reply.size() && answer[answer.size() - 3] == 5 && answer[answer.size() - 2] == 3 &&
+              decode(answer.data(), answer.size(), &parsed) && parsed.outputPathId == 5 && parsed.functionBlock == 3,
+          "...and the reply gives it back, with the Function Block that answers");
+    // A 1.1 device's message ends before both.
+    std::vector<uint8_t> older = reply;
+    older[5] = 0x01;
+    older.erase(older.end() - 3, older.end() - 1);
+    check(decode(older.data(), older.size(), &parsed) && parsed.outputPathId == 0 && parsed.functionBlock == 0x7F,
+          "a MIDI-CI 1.1 reply, which has neither, still decodes");
 
     const std::vector<uint8_t> caps = encodePropertyCapabilities(identity.muid, 0x0123456, 4);
     check(decode(caps.data(), caps.size(), &parsed) &&
@@ -13259,6 +14346,60 @@ static void testTurtle() {
           "…and resolves against the directory the file came from");
   }
 
+  // A base of the document's own is a URI (RFC 3986, 5.2): its last segment
+  // gives way to a name, and a fragment is of all of it. It was taken for a
+  // directory, and a plugin named so had a URI its binary does not.
+  {
+    const auto name = [](const char* base, const char* ref) {
+      Document doc;
+      parse(std::string("@base <") + base + "> .\n<" + ref + "> <urn:p> 1 .", "/bundles/thing.lv2", &doc);
+      return doc.triples.empty() ? std::string("nothing") : doc.triples[0].subject;
+    };
+    const char* const amp = "http://my.org/plugs/amp";
+    check(name(amp, "#mono") == "http://my.org/plugs/amp#mono" && name(amp, "") == amp &&
+              name(amp, "reverb") == "http://my.org/plugs/reverb",
+          "a fragment and a name resolve against the document's own @base as a URI does");
+    check(name(amp, "/x") == "http://my.org/x" && name(amp, "?v") == "http://my.org/plugs/amp?v" &&
+              name(amp, "../x") == "http://my.org/x" && name(amp, "../../x") == "http://my.org/x" &&
+              name(amp, "./x") == "http://my.org/plugs/x" && name("http://my.org", "x") == "http://my.org/x" &&
+              name(amp, "//other.org/x") == "http://other.org/x" && name("http://my.org/plugs/", "x") == "http://my.org/plugs/x",
+          "...a path, a query, a step up and another host too");
+    check(name(amp, "#a:b") == "http://my.org/plugs/amp#a:b" && name(amp, "urn:x") == "urn:x" &&
+              name("plugin.ttl", "#mono") == "/bundles/thing.lv2/plugin.ttl#mono",
+          "...a colon in a fragment is no scheme, and a relative base starts from the directory");
+    check(name("", "amp.so") == "/bundles/thing.lv2/amp.so" && name("", "#mono") == "/bundles/thing.lv2/#mono",
+          "...and an empty one is the document's own, so its files are still in the bundle");
+    check(name(amp, ".") == "http://my.org/plugs/" && name(amp, "..") == "http://my.org/",
+          "...one and two dots alone are the folder and the one above it");
+  }
+
+  // ── The grammar's corners ─────────────────────────────────────────────────
+  //
+  // Each is Turtle 1.1, and each had its whole document refused, which for a
+  // bundle is a plugin that does not appear.
+  {
+    const std::string ex = "@prefix ex: <http://example.org/> .\n";
+    const auto count = [](const std::string& text) {
+      Document doc;
+      return parse(text, "", &doc) ? (int) doc.triples.size() : -1;
+    };
+    check(count(ex + "ex:a ex:b true.\nex:c ex:d false.") == 2, "a boolean ends at the statement's full stop");
+    Document doc;
+    check(parse(ex + "@prefix true.x: <http://example.org/t/> .\nex:a ex:b true.x:y .", "", &doc) &&
+              doc.triples.size() == 1 && doc.triples[0].object == "http://example.org/t/y",
+          "...but a prefix may begin with one");
+    check(parse(ex + "ex:a ex:b _:in.\n_:in ex:c 1 .", "", &doc) && doc.triples.size() == 2 &&
+              doc.triples[0].object == "_:in" && doc.triples[1].subject == "_:in",
+          "...and so does a blank node's label");
+    check(count(ex + "ex:a ex:b 1 ;; ex:c 2 .") == 2 && count(ex + "ex:a ex:b 1 ;\n  ;\n.") == 1 &&
+              count(ex + "ex:a ex:b [ ex:c 1 ;; ] .") == 2,
+          "semicolons with nothing between them are one");
+    check(count(ex + "ex:a ;; ex:b 1 .") == -1, "...and there is none before the first");
+    check(count("\xEF\xBB\xBF" + ex + "ex:a ex:b 1 .") == 1, "a file may begin with a byte order mark");
+    check(count("# by hand\r@prefix ex: <http://example.org/> .\rex:a ex:b 1 .\r") == 1,
+          "a comment ends at a carriage return, in a file that has no line feeds");
+  }
+
   // ── \u and \U are code points, written as UTF-8 ──────────────────────────
   //
   // A tool writing ASCII-only Turtle escapes every other character, and the
@@ -13461,6 +14602,29 @@ static void testRpnDetector() {
   check(!rpn.parse(cc(0, 101, 127), out), "RPN null, first half");
   check(!rpn.parse(cc(0, 100, 127), out), "…and second");
   check(!rpn.parse(cc(0, 6, 9), out), "a data entry after RPN null addresses nothing");
+
+  // The value belongs to the parameter it was sent for. An LSB that came first
+  // for the next one was joined to the last one's MSB: 100 on NRPN 1000, then
+  // 20 on 1001, read 12820.
+  rpn.reset();
+  rpn.parse(cc(0, 99, 7), out);
+  rpn.parse(cc(0, 98, 104), out);
+  check(rpn.parse(cc(0, 6, 100), out) && out.parameterNumber == 1000 && out.value == 100, "NRPN 1000 set to 100");
+  rpn.parse(cc(0, 99, 7), out);
+  rpn.parse(cc(0, 98, 105), out);
+  check(!rpn.parse(cc(0, 38, 20), out), "an LSB sent first for NRPN 1001 is not joined to NRPN 1000's MSB");
+  check(rpn.parse(cc(0, 6, 3), out) && out.parameterNumber == 1001 && out.value == 3, "...its own MSB sets it");
+  rpn.parse(cc(0, 101, 7), out);
+  rpn.parse(cc(0, 100, 105), out);
+  check(!rpn.parse(cc(0, 38, 20), out), "nor to the MSB of the NRPN with the same number as an RPN");
+  // A sender that selects before each half still sends one 14-bit value.
+  rpn.parse(cc(0, 101, 0), out);
+  rpn.parse(cc(0, 100, 0), out);
+  rpn.parse(cc(0, 6, 2), out);
+  rpn.parse(cc(0, 101, 0), out);
+  rpn.parse(cc(0, 100, 0), out);
+  check(rpn.parse(cc(0, 38, 50), out) && out.is14Bit && out.value == ((2 << 7) | 50),
+        "the same parameter selected again before the LSB keeps the MSB");
 
   // An ordinary control change is not part of any of this.
   check(!rpn.parse(cc(0, 74, 100), out), "CC 74 is a timbre control, not an RPN");
@@ -15014,6 +16178,24 @@ static void testSysexBuffer() {
   buffer.clear();
   check(buffer.getNumSysex() == 0 && buffer.sysexBytesUsed() == 0,
         "clear() releases the arena too, not just the event count");
+
+  // In frame order, like the notes: a plugin that passes the host's on and
+  // then adds its own earlier in the block. Two at one frame stay as added.
+  buffer.clear();
+  uint8_t numbered[] = {0xF0, 0x7D, 0, 0xF7};
+  const int frames[] = {40, 0, 40, 7};
+  for (int i = 0; i < 4; ++i) {
+    numbered[2] = (uint8_t) i;
+    buffer.addSysex(numbered, sizeof(numbered), frames[i]);
+  }
+  int order[4] = {-1, -1, -1, -1}, seen = 0;
+  bool sorted = true;
+  for (const auto* e = buffer.sysexBegin(); e != buffer.sysexEnd(); ++e) {
+    sorted = sorted && (e == buffer.sysexBegin() || e[-1].samplePosition <= e->samplePosition);
+    if (seen < 4) order[seen++] = buffer.sysexData(*e)[2];
+  }
+  check(sorted && order[0] == 1 && order[1] == 3 && order[2] == 0 && order[3] == 2,
+        "SysEx added out of frame order is kept in it, each entry with its own bytes");
 
   // Capacity: slots first.
   buffer.clear();
@@ -16602,6 +17784,98 @@ static void testGfxStroke() {
     check(seam.pixelAt(10, 20).r == 255 && seam.pixelAt(30, 20).r == 255, msg);
   }
 
+  // A round join fills the outside of the bend and nothing else. It was a
+  // whole disc at every joint, and the joints of a flattened curve lie nearer
+  // to its end than half the pen: a flat-ended arc came out rounded, 13 px too
+  // long at each end of this one, and so did every dash along a curve.
+  {
+    const auto stroked = [&](LineJoin join, const Path& p, float width, std::vector<float> dashes) {
+      Bitmap bmp(200, 200);
+      Graphics g(bmp);
+      g.setColour(white);
+      StrokeStyle s;
+      s.width = width;
+      s.join = join;
+      s.dashes = std::move(dashes);
+      g.strokePath(p, s);
+      return bmp;
+    };
+    const auto litIn = [](const Bitmap& b, int x0, int y0, int x1, int y1) {
+      int n = 0;
+      for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) n += b.pixelAt(x, y).a > 127;
+      return n;
+    };
+    Path arc; // a quarter, from 12 o'clock to 3
+    arc.addArc(Rect(40.0f, 40.0f, 120.0f, 120.0f), 0.0f, 1.5707963f);
+    const Bitmap round = stroked(LineJoin::Round, arc, 40.0f, {});
+    const Bitmap bevel = stroked(LineJoin::Bevel, arc, 40.0f, {});
+    std::snprintf(msg, sizeof(msg), "a flat-ended arc with round joins stops at its ends: %d and %d pixels past them",
+                  litIn(round, 0, 0, 99, 200), litIn(round, 0, 101, 200, 200));
+    check(litIn(round, 0, 0, 99, 200) == 0 && litIn(round, 0, 101, 200, 200) == 0, msg);
+    const int whole = litIn(round, 0, 0, 200, 200);
+    std::snprintf(msg, sizeof(msg), "and is as solid as with bevels: %d pixels, %d", whole, litIn(bevel, 0, 0, 200, 200));
+    check(std::abs(whole - litIn(bevel, 0, 0, 200, 200)) <= whole / 200, msg);
+    const int dashedRound = litIn(stroked(LineJoin::Round, arc, 40.0f, {20.0f, 15.0f}), 0, 0, 200, 200);
+    const int dashedBevel = litIn(stroked(LineJoin::Bevel, arc, 40.0f, {20.0f, 15.0f}), 0, 0, 200, 200);
+    std::snprintf(msg, sizeof(msg), "its dashes are flat too: %d pixels, %d with bevels", dashedRound, dashedBevel);
+    check(std::abs(dashedRound - dashedBevel) <= dashedBevel / 100, msg);
+
+    // A corner turning by every amount, both ways, straight back included:
+    // within half the pen of the corner on the outside, painted; beyond, not.
+    int wrong = 0;
+    for (int degrees = -180; degrees <= 180; degrees += 15) {
+      const float turn = (float) degrees * 3.14159265f / 180.0f;
+      Path bent;
+      bent.moveTo(30.0f, 100.0f);
+      bent.lineTo(100.0f, 100.0f);
+      bent.lineTo(100.0f + 70.0f * std::cos(turn), 100.0f + 70.0f * std::sin(turn));
+      const Bitmap b = stroked(LineJoin::Round, bent, 40.0f, {});
+      // Out along the middle of the bend.
+      const float out = turn * 0.5f + (degrees < 0 ? 1.5707963f : -1.5707963f);
+      if (degrees == 0) continue;
+      for (const float r : {5.0f, 18.0f, 22.0f}) {
+        const int at = b.pixelAt((int) std::floor(100.0f + r * std::cos(out)), (int) std::floor(100.0f + r * std::sin(out))).a;
+        if ((r < 20.0f) != (at > 127)) ++wrong;
+      }
+    }
+    std::snprintf(msg, sizeof(msg), "a round join is round whichever way the line turns, and however far: %d wrong", wrong);
+    check(wrong == 0, msg);
+
+    // Wider than anything drawn, where the arc has straight edges.
+    Path corner;
+    corner.moveTo(80.0f, 100.0f);
+    corner.lineTo(120.0f, 100.0f);
+    corner.lineTo(120.0f, 140.0f);
+    const Bitmap wide = stroked(LineJoin::Round, corner, 4000.0f, {});
+    std::snprintf(msg, sizeof(msg), "a 4000 px pen still starts at its flat start: %d pixels before it, %d by the corner",
+                  litIn(wide, 0, 0, 79, 100), litIn(wide, 121, 0, 200, 99));
+    check(litIn(wide, 0, 0, 79, 100) == 0 && litIn(wide, 121, 0, 200, 99) == 79 * 99, msg);
+  }
+
+  // A point closed onto itself is a dot under a round or a square cap, as a
+  // line of no length is; a move alone is nothing. The closed one was dropped
+  // before the pen saw it.
+  {
+    const auto at = [&](LineCap cap, bool close) {
+      Bitmap bmp(20, 20);
+      Graphics g(bmp);
+      g.setColour(white);
+      Path p;
+      p.moveTo(10.0f, 10.0f);
+      if (close) p.close();
+      StrokeStyle s;
+      s.width = 8.0f;
+      s.cap = cap;
+      g.strokePath(p, s);
+      return std::make_pair((int) bmp.pixelAt(10, 10).a, (int) bmp.pixelAt(6, 6).a);
+    };
+    check(at(LineCap::Round, true) == std::make_pair(255, 0), "a closed point under a round cap is a round dot");
+    check(at(LineCap::Square, true) == std::make_pair(255, 255), "...under a square cap a square one");
+    check(at(LineCap::Butt, true).first == 0 && at(LineCap::Round, false).first == 0,
+          "and a butt cap, or a move with no close, draws nothing");
+  }
+
   // Curves flatten to as many segments as the tolerance needs. Measuring a
   // cubic's control points against its chord's MIDPOINT never passed for a
   // curve whose controls sit near the thirds -- every circle and every
@@ -18011,6 +19285,62 @@ static void testGfxBidiAndShaping() {
               Font::needsShaping(arabic) && Font::needsShaping(u8"กำ") &&
               Font::needsShaping(u8"\u1100\u1161") && !Font::needsShaping(u8"한국어") && Font::needsShaping(u8"é"),
           "only text that needs it is shaped: Latin, accented or not, is drawn as before");
+    // Letters that join, but read left to right: they were drawn one by one.
+    check(Font::needsShaping(u8"\u182E\u1823") && Font::needsShaping(u8"\uA840\uA843"),
+          "...and Mongolian and Phags-pa are");
+  }
+
+  // -- A wrapped line reads the way its paragraph does --
+  //
+  // Each line was laid out as a paragraph of its own, so one that began with
+  // a Latin name in a Hebrew text read left to right between two that did not.
+  {
+    const Font font = Font(face, 20.0f).withoutFallback();
+    const std::string first = u8"אב אב", second = u8"AV אב";
+    const float width = (std::max)(font.stringWidth(first), font.stringWidth(second)) + 1.0f;
+    const auto draws = [&](auto paint) {
+      Bitmap bmp((int) width + 10, 120);
+      Graphics g(bmp);
+      g.setColour(Colour(255, 255, 255, 255));
+      paint(g, 5.0f + font.ascent());
+      return bmp;
+    };
+    const auto same = [](const Bitmap& a, const Bitmap& b) {
+      int inked = 0;
+      for (int y = 0; y < a.height(); ++y)
+        for (int x = 0; x < a.width(); ++x) {
+          if (a.pixelAt(x, y).a != b.pixelAt(x, y).a) return false;
+          if (a.pixelAt(x, y).a > 0) ++inked;
+        }
+      return inked > 100;
+    };
+    const auto wrapped = [&](const std::string& text) {
+      return draws([&](Graphics& g, float) { font.drawWrapped(g, text, Rect(5.0f, 5.0f, width, 115.0f)); });
+    };
+    // U+200F and U+200E are marks nothing draws that say which way a line reads.
+    const Bitmap hebrew = draws([&](Graphics& g, float y) {
+      font.draw(g, first, 5.0f, y);
+      font.draw(g, u8"\u200F" + second, 5.0f, y + font.lineHeight());
+    });
+    check(same(wrapped(first + " " + second), hebrew),
+          "a line of a Hebrew paragraph that begins with a Latin word still reads from the right");
+    const Bitmap latin = draws([&](Graphics& g, float y) {
+      font.draw(g, "AV", 5.0f, y);
+      font.draw(g, u8"\u200Eאב AV", 5.0f, y + font.lineHeight());
+      font.draw(g, first, 5.0f, y + 2.0f * font.lineHeight());
+    });
+    check(same(wrapped(u8"AV\u2028אב AV\n" + first), latin),
+          "...one of a Latin paragraph that begins with a Hebrew word from the left, and the next paragraph its own way");
+
+    // The caret goes where the glyphs are.
+    TextArea notes;
+    notes.setFont(font);
+    notes.setBounds({0.0f, 0.0f, width + 12.0f, 200.0f});
+    notes.setText(first + " " + second);
+    const Rect a = notes.inputCharacterBounds(6), alef = notes.inputCharacterBounds(9);
+    std::snprintf(msg, sizeof(msg), "a TextArea's second line has the name on its right: A at %.1f, alef at %.1f",
+                  a.x, alef.x);
+    check(a.y == alef.y && a.y > notes.inputCharacterBounds(0).y && a.x > alef.x, msg);
   }
 
   // -- Wrapping where a line may end, never inside a cluster --
@@ -18336,6 +19666,11 @@ static void testGfxBidiAndShaping() {
                 std::fabs(tabular.withFeature("tnum", 0).stringWidth("0123") - 172.2f) < 0.01f &&
                 tabular.features().size() == 1,
             msg);
+      // Figures round U+2044 are a fraction, as HarfBuzz makes them above:
+      // 330 + 382 + 381 units. Font drew them full size, 310 + 382 + 351.
+      std::snprintf(msg, sizeof(msg), "one half written with a fraction slash is drawn as a fraction: %.1f px",
+                    plain.stringWidth(u8"1\u20442"));
+      check(std::fabs(plain.stringWidth(u8"1\u20442") - 109.3f) < 0.01f, msg);
     }
     // A font that lists things more than once: of two liga features only
     // the first counts, a required feature applies though nobody asked for
@@ -19795,6 +21130,70 @@ static void testGfxParameterBinding() {
     check(said.accessibleInfo().value == saidAttach.displayText() && saidAttach.displayText() != attach.displayText(),
           ("...and the next one: " + said.accessibleInfo().value).c_str());
     check(mine.accessibleInfo().name == "Brightness", "a name the plugin gave it stays");
+  }
+
+  // A control outlives its attachment, or is given another. The step function
+  // of the first parameter stayed in the slider, and the next arrow key called
+  // into the freed attachment.
+  {
+    Slider moved(Slider::Style::Rotary);
+    Button toggle;
+    ComboBox list;
+    EditorHost offers = host;
+    offers.showContextMenu = [](int, int, int) {};
+    const auto offersMenu = [](const Component& c) { return c.accessibleInfo().offers(AccessibleAction::ShowMenu); };
+    auto first = std::make_unique<SliderAttachment>(moved, kParams[2], 2, offers);
+    check((bool) moved.nextStep && offersMenu(moved), "a slider on a stepped parameter has its steps and the host's menu");
+    first.reset(new SliderAttachment(moved, kParams[1], 1, host));
+    check(!moved.nextStep && (bool) moved.onValueChange && !offersMenu(moved),
+          "moved to a continuous one, it keeps neither, and is wired to that one");
+    check(moved.accessibleName() == kParams[1].label && moved.parameterIndex() == 1, "and says it is that one");
+    KeyPress up;
+    up.keyCode = KeyPress::Up;
+    values[1] = 50.0f;
+    first->sync();
+    moved.keyPressed(up);
+    check(std::fabs(values[1] - 51.0f) < 0.01f, "and an arrow key moves that one");
+    auto on = std::make_unique<ButtonAttachment>(toggle, kParams[1], 1, host);
+    auto choice = std::make_unique<ComboAttachment>(list, kParams[2], 2, host);
+    first.reset();
+    on.reset();
+    choice.reset();
+    check(!moved.onValueChange && !moved.onDragStart && !moved.onDragEnd && !toggle.onToggle && !list.onChange &&
+              moved.parameterIndex() == -1,
+          "a control whose attachment is gone calls nobody");
+
+    // Its own arrangement, from before it had an attachment, is its own.
+    Slider own(Slider::Style::Rotary);
+    own.nextStep = [](float v, bool rising) { return rising ? v + 0.25f : v - 0.25f; };
+    auto ownAttach = std::make_unique<SliderAttachment>(own, kParams[1], 1, host);
+    check((bool) own.nextStep, "steps the plugin gave a slider stay on a continuous parameter");
+    ownAttach.reset(new SliderAttachment(own, kParams[1], 1, host));
+    const bool kept = (bool) own.nextStep;
+    ownAttach.reset();
+    check(kept && (bool) own.nextStep, "and when that attachment is replaced or goes");
+
+    // Moved to another parameter with the button down: each parameter's begin
+    // has its end, and there is no end without one.
+    Slider held(Slider::Style::Rotary);
+    held.setBounds({0.0f, 0.0f, 40.0f, 40.0f});
+    std::string gestures;
+    EditorHost brackets = host;
+    brackets.beginGesture = [&](int i) { gestures += "b" + std::to_string(i); };
+    brackets.endGesture = [&](int i) { gestures += "e" + std::to_string(i); };
+    auto holding = std::make_unique<SliderAttachment>(held, kParams[1], 1, brackets);
+    MouseEvent press;
+    press.position = press.rootPosition = press.downPosition = {20.0f, 20.0f};
+    press.clickCount = 1;
+    held.mouseDown(press);
+    holding.reset(new SliderAttachment(held, kParams[2], 2, brackets));
+    held.mouseUp(press);
+    check(gestures == "b1e1", ("a slider moved in the middle of a drag: " + gestures).c_str());
+
+    // Declared the wrong way round, the control goes first.
+    auto brief = std::make_unique<Slider>();
+    SliderAttachment late(*brief, kParams[1], 1, host);
+    brief.reset();
   }
 }
 
@@ -22672,6 +24071,55 @@ static void testGfxPng() {
           "...and refuses a length above 15, or a negative count, rather than writing past its tables");
   }
 
+  // -- Image data that goes on after the image --
+  //
+  // Some encoders pad the zlib stream, or compress a row too many. Every pixel
+  // is there, and libpng and Pillow open both.
+  {
+    // A 4x4 red image, a zero byte after the stream's checksum.
+    static const uint8_t kPadded[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x47, 0x0c, 0xc4, 0x71, 0x00, 0xae, 0x93, 0x0f, 0xf1, 0x00, 0xc5, 0x65,
+        0x0e, 0xed, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    // The same with five rows in the stream for its four.
+    static const uint8_t kExtraRow[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0x00, 0x47, 0x0c, 0x64, 0x70, 0x00, 0x9b, 0xc1, 0x13, 0xed, 0x06, 0x13, 0xd0,
+        0x0a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+    const auto allRed = [](const PngImage& image) {
+      if (!image.ok() || image.bitmap.width() != 4 || image.bitmap.height() != 4) return false;
+      for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+          const PremulColour c = image.bitmap.pixelAt(x, y);
+          if (c.r != 255 || c.g != 0 || c.b != 0 || c.a != 255) return false;
+        }
+      return true;
+    };
+    check(allRed(PngDecoder::decode(std::vector<uint8_t>(kPadded, kPadded + sizeof(kPadded)))),
+          "a PNG with a byte after its zlib stream opens");
+    check(allRed(PngDecoder::decode(std::vector<uint8_t>(kExtraRow, kExtraRow + sizeof(kExtraRow)))),
+          "a PNG with a row more than its height opens");
+
+    // "hello" stored, not compressed, with a wrong checksum and with none.
+    std::vector<uint8_t> stored = {0x78, 0x01, 0x01, 0x05, 0x00, 0xfa, 0xff, 'h', 'e',
+                                   'l',  'l',  'o',  0x06, 0x2c, 0x02, 0x15};
+    std::vector<uint8_t> out;
+    const auto text = [&] { return std::string(out.begin(), out.end()); };
+    check(Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 3) && text() == "hel" &&
+              Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 9) && text() == "hello" &&
+              !Inflater::inflateZlib(stored.data(), stored.size(), out, 3),
+          "a prefix of a stream is cut inside a block; a limit still refuses it");
+    const bool noChecksum = Inflater::inflateZlib(stored.data(), stored.size() - 1, out, 9);
+    stored.back() ^= 1;
+    check(!noChecksum && !Inflater::inflateZlib(stored.data(), stored.size(), out, 9) &&
+              !Inflater::inflateZlibPrefix(stored.data(), stored.size(), out, 5),
+          "and a stream read to its end needs its checksum, and the right one");
+  }
+
   // -- A plain RGBA image --
   {
     std::vector<uint8_t> bytes = loadFixture("rgba4.png");
@@ -23925,6 +25373,196 @@ static void testGfxSvgDocuments() {
         "mask=\"url(#m)\"/></svg>");
     const Bitmap m = render(masked, 10, 10);
     check(m.pixelAt(2, 5).g == 255 && m.pixelAt(7, 5).a == 0, "a mask shows what it covers");
+
+    // What is masked is the picture an element makes. Each shape was masked on
+    // its own, and the one underneath showed through the one on top.
+    const auto under = [&](const std::string& body) {
+      const Drawable d = Drawable::parse(
+          "<svg viewBox=\"0 0 10 10\"><mask id=\"m\"><rect width=\"10\" height=\"10\" fill=\"#808080\"/></mask>"
+          "<symbol id=\"s\" mask=\"url(#m)\"><rect width=\"10\" height=\"10\" fill=\"red\"/>"
+          "<rect width=\"10\" height=\"10\" fill=\"blue\"/></symbol>" + body + "</svg>");
+      return render(d, 10, 10).pixelAt(5, 5);
+    };
+    const auto halfBlue = [](PremulColour c, int alpha) {
+      return c.r == 0 && std::abs(c.b - alpha) <= 2 && std::abs(c.a - alpha) <= 2;
+    };
+    const std::string two = "<rect width=\"10\" height=\"10\" fill=\"red\"/><rect width=\"10\" height=\"10\" fill=\"blue\"/>";
+    const PremulColour grouped = under("<g mask=\"url(#m)\">" + two + "</g>");
+    std::snprintf(msg, sizeof(msg), "a half-masked group is one picture: (%d,%d,%d,%d)", grouped.r, grouped.g, grouped.b, grouped.a);
+    check(halfBlue(grouped, 128), msg);
+    check(halfBlue(under("<rect x=\"2\" y=\"2\" width=\"6\" height=\"6\" fill=\"red\" stroke=\"blue\" stroke-width=\"8\" "
+                         "mask=\"url(#m)\"/>"), 128),
+          "and so is a shape with a fill and a stroke");
+    check(halfBlue(under("<use href=\"#s\" width=\"10\" height=\"10\"/>"), 128), "and a symbol");
+    check(halfBlue(under("<g mask=\"url(#m)\" opacity=\"0.5\">" + two + "</g>"), 64) &&
+              halfBlue(under("<rect width=\"10\" height=\"10\" fill=\"blue\" mask=\"url(#m)\" opacity=\"0.5\"/>"), 64),
+          "an opacity beside the mask counts once");
+    const Drawable root = Drawable::parse(
+        "<svg viewBox=\"0 0 10 10\" mask=\"url(#m)\"><mask id=\"m\"><rect width=\"10\" height=\"10\" fill=\"#808080\"/>"
+        "</mask>" + two + "</svg>");
+    check(halfBlue(render(root, 10, 10).pixelAt(5, 5), 128), "and a mask on the root");
+  }
+
+  // -- The box a clip or a mask is measured in, and the space it is in --
+  //
+  // Every number here is what Chrome draws. `ink` is the pixels painted in a
+  // 100 by 100 picture.
+  {
+    const auto ink = [&](const std::string& body, const std::string& root = "viewBox=\"0 0 100 100\"") {
+      const Drawable d = Drawable::parse(
+          "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\" " + root + "><defs>"
+          "<clipPath id=\"c\"><rect width=\"20\" height=\"20\"/></clipPath>"
+          "<clipPath id=\"half\" clipPathUnits=\"objectBoundingBox\"><rect width=\".5\" height=\"1\"/></clipPath>"
+          "<mask id=\"all\"><rect width=\"100\" height=\"100\" fill=\"white\"/></mask>"
+          "<mask id=\"m\" maskUnits=\"userSpaceOnUse\" width=\"100\" height=\"100\">"
+          "<rect width=\"20\" height=\"20\" fill=\"white\"/></mask>"
+          "<rect id=\"r\" width=\"60\" height=\"20\"/>"
+          "<symbol id=\"s\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></symbol>"
+          "<symbol id=\"cut\" clip-path=\"url(#c)\"><rect width=\"60\" height=\"20\"/></symbol>"
+          "<symbol id=\"small\" viewBox=\"0 0 100 100\" clip-path=\"url(#c)\"><rect width=\"100\" height=\"100\"/></symbol>"
+          "<symbol id=\"left\" viewBox=\"0 0 100 100\" clip-path=\"url(#half)\">"
+          "<rect x=\"20\" width=\"40\" height=\"100\"/></symbol></defs>"
+          "<style>.on{clip-path:url(#c)} .off{clip-path:none} .hidden{display:none}</style>" + body + "</svg>");
+      const Bitmap b = render(d, 100, 100);
+      double alpha = 0.0;
+      for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) alpha += b.pixelAt(x, y).a / 255.0;
+      return (int) std::lround(alpha);
+    };
+    const auto is = [&](int got, int want, const char* what) {
+      std::snprintf(msg, sizeof(msg), "%s: %d (want %d)", what, got, want);
+      check(std::abs(got - want) <= want / 100, msg);
+    };
+    // The box of a group was that of the plain shapes in it: with none, empty,
+    // and nothing was drawn.
+    is(ink("<g mask=\"url(#all)\"><use xlink:href=\"#r\"/></g>"), 1200, "a masked group that holds a <use>");
+    is(ink("<use xlink:href=\"#r\" mask=\"url(#all)\"/>"), 1200, "a masked <use>");
+    is(ink("<g mask=\"url(#all)\"><rect x=\"70\" width=\"9\" height=\"9\"/><use xlink:href=\"#r\"/></g>"), 1281,
+       "a masked group of a shape and a <use>, not cut to the shape");
+    is(ink("<g clip-path=\"url(#half)\"><svg x=\"10\" y=\"10\" width=\"40\" height=\"40\" viewBox=\"0 0 10 10\">"
+           "<rect width=\"10\" height=\"10\"/></svg></g>"),
+       800, "half of a group that holds a nested <svg>");
+    is(ink("<use xlink:href=\"#s\" x=\"10\" width=\"40\" height=\"40\" clip-path=\"url(#half)\"/>"), 800,
+       "half of a <use> of a symbol");
+    is(ink("<g clip-path=\"url(#half)\"><use xlink:href=\"#r\" x=\"30\"/></g>"), 600, "half of a group of a moved <use>");
+    // What is not drawn is not measured.
+    is(ink("<g clip-path=\"url(#half)\"><rect width=\"50\" height=\"50\"/>"
+           "<rect class=\"hidden\" width=\"100\" height=\"100\"/></g>"),
+       1250, "half of a group with a shape that display: none hides");
+    is(ink("<switch clip-path=\"url(#half)\"><rect width=\"50\" height=\"50\"/>"
+           "<rect width=\"100\" height=\"100\"/></switch>"),
+       1250, "half of a <switch>, which draws only its first");
+    // A <use>'s x and y move its clip and its mask with it.
+    is(ink("<use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#c)\"/>"), 400, "a clip on a <use> at x=30");
+    is(ink("<use xlink:href=\"#r\" x=\"30\" mask=\"url(#m)\"/>"), 400, "a mask on a <use> at x=30");
+    is(ink("<use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#half)\"/>"), 600, "half of a <use> at x=30");
+    is(ink("<use xlink:href=\"#cut\"/>"), 400, "a symbol's own clip");
+    is(ink("<use xlink:href=\"#small\" x=\"5\" y=\"5\" width=\"50\" height=\"50\"/>"), 100,
+       "...in the units of its viewBox, drawn at half the size");
+    is(ink("<use xlink:href=\"#left\" x=\"5\" y=\"5\" width=\"50\" height=\"50\"/>"), 500, "...or half of its box");
+    // "none" undoes what an earlier rule set.
+    is(ink("<rect class=\"on\" width=\"60\" height=\"20\"/>"), 400, "a clip from a class");
+    is(ink("<rect class=\"on off\" width=\"60\" height=\"20\"/>"), 1200, "clip-path: none over it");
+    is(ink("<rect mask=\"url(#m)\" style=\"mask:none\" width=\"60\" height=\"20\"/>"), 1200, "mask: none over an attribute");
+    // A clip-path on a <clipPath>, or on what is in one, cuts it: it was not
+    // read, and what should have been cut away was drawn.
+    const auto clipped = [&](const std::string& clip) {
+      return ink("<defs>" + clip + "</defs><rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>");
+    };
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#c)\"><rect width=\"60\" height=\"10\"/></clipPath>"), 200,
+       "a clip-path on a <clipPath>");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#c)\" transform=\"translate(10)\"><rect width=\"60\" height=\"10\"/>"
+               "</clipPath>"), 100, "...which that one's transform does not move");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#half)\"><rect width=\"60\" height=\"10\"/></clipPath>"), 500,
+       "...and which is measured by the element clipped");
+    is(clipped("<clipPath id=\"b\"><rect width=\"60\" height=\"10\" clip-path=\"url(#c)\"/></clipPath>"), 200,
+       "a clip-path on the shape in one");
+    is(clipped("<clipPath id=\"b\"><rect width=\"60\" height=\"10\" clip-path=\"url(#c)\"/>"
+               "<rect y=\"50\" width=\"60\" height=\"10\"/></clipPath>"), 800, "...on one of two, which leaves the other whole");
+    is(clipped("<clipPath id=\"b\"><use xlink:href=\"#r\" x=\"30\" clip-path=\"url(#c)\"/></clipPath>"), 400,
+       "...on a <use>, moved with it");
+    is(clipped("<rect id=\"q\" width=\"60\" height=\"20\" clip-path=\"url(#c)\"/><clipPath id=\"b\">"
+               "<use xlink:href=\"#q\" clip-path=\"url(#half)\"/></clipPath>"), 400, "...on a <use> and on its target");
+    is(clipped("<clipPath id=\"b\" clip-path=\"url(#b)\"><rect width=\"60\" height=\"10\" clip-path=\"url(#b)\"/></clipPath>"),
+       600, "and one that names itself ends");
+    // "M50 50z" is a dot under a round cap, and so is a polygon of one point.
+    is(ink("<path d=\"M50 50z\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 1257, "a closed point");
+    is(ink("<polygon points=\"50,50\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 1257,
+       "a polygon of one point");
+    is(ink("<polyline points=\"50,50\" stroke=\"#000\" stroke-width=\"40\" stroke-linecap=\"round\"/>"), 0,
+       "a polyline of one");
+    // An em is the element's own font size, wherever it is written.
+    is(ink("<path d=\"M0 50H100\" stroke=\"#000\" stroke-width=\"1em\" font-size=\"40\"/>"), 4000, "a stroke 1em wide");
+    is(ink("<g font-size=\"40\"><rect width=\"1em\" height=\"0.5em\"/></g>"), 800, "a rect in ems");
+    is(ink("<path d=\"M0 50H100\" stroke=\"#000\" stroke-width=\"1em\" font-size=\"10\" style=\"font-size:2em\"/>"), 3200,
+       "a font-size of 2em is twice the parent's, not twice the one it overrides");
+    // In a clip or a mask it is that of where the clip or the mask stands, not
+    // that of what refers to it.
+    is(ink("<g font-size=\"20\"><clipPath id=\"b\"><rect width=\"1em\" height=\"1em\"/></clipPath></g>"
+           "<rect width=\"100\" height=\"100\" font-size=\"40\" clip-path=\"url(#b)\"/>"), 400, "a clip in ems");
+    is(ink("<g font-size=\"20\" color=\"#fff\"><mask id=\"b\"><rect width=\"1em\" height=\"1em\" fill=\"currentColor\"/>"
+           "</mask></g><rect width=\"100\" height=\"100\" font-size=\"40\" mask=\"url(#b)\"/>"), 400,
+       "a mask in ems and currentColor");
+    // And so it is with every property that is inherited.
+    const auto masked = [&](const std::string& mask) {
+      return ink(mask + "<rect width=\"100\" height=\"100\" fill=\"#000\" stroke=\"none\" mask=\"url(#b)\"/>");
+    };
+    is(ink("<mask id=\"b\"><rect width=\"100\" height=\"100\" fill=\"#fff\"/><rect width=\"50\" height=\"50\"/></mask>"
+           "<rect width=\"100\" height=\"100\" fill=\"#000\" mask=\"url(#b)\"/>",
+           "viewBox=\"0 0 100 100\" fill=\"none\""), 10000, "fill=\"none\" on the root, in a mask");
+    is(masked("<g stroke=\"#fff\" stroke-width=\"20\" stroke-linecap=\"square\"><mask id=\"b\"><path d=\"M20 50H80\"/>"
+              "</mask></g>"), 1600, "a mask's stroke, its width and its caps from the group it is in");
+    is(masked("<g stroke-width=\"10%\"><mask id=\"b\"><path d=\"M0 50H100\" stroke=\"#fff\"/></mask></g>"), 1000,
+       "...a width in percent of the picture");
+    is(masked("<svg width=\"100\" height=\"100\" viewBox=\"0 0 200 200\"><g stroke-width=\"10%\"><mask id=\"b\">"
+              "<path d=\"M0 50H100\" stroke=\"#fff\"/></mask></g></svg>"), 2000, "...or of the nested <svg> it is in");
+    const std::string ring = "<path d=\"M0 0H40V40H0z M10 10H30V30H10z\"/>";
+    is(masked("<g fill=\"#fff\" fill-rule=\"evenodd\"><mask id=\"b\">" + ring + "</mask></g>"), 1200,
+       "a mask's fill and fill-rule from there");
+    is(ink("<g clip-rule=\"evenodd\"><clipPath id=\"b\">" + ring + "</clipPath></g>"
+           "<rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>"), 1200, "a clip's clip-rule from there");
+    is(ink("<clipPath id=\"b\">" + ring + "</clipPath>"
+           "<rect width=\"100\" height=\"100\" clip-rule=\"evenodd\" clip-path=\"url(#b)\"/>"), 1600,
+       "...and not from what it clips");
+    is(ink("<g visibility=\"hidden\" clip-path=\"url(#c)\"><rect width=\"100\" height=\"100\" visibility=\"visible\"/></g>"),
+       400, "a hidden group with a visible shape is clipped, not emptied");
+    is(ink("<g visibility=\"hidden\"><clipPath id=\"b\"><rect width=\"20\" height=\"20\"/></clipPath></g>"
+           "<rect width=\"100\" height=\"100\" clip-path=\"url(#b)\"/>"), 0, "a clip of hidden shapes shows nothing");
+    // The root's own, in the space outside its viewBox.
+    const std::string whole = "<rect width=\"100\" height=\"100\"/>";
+    is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0.5\""), 5020, "opacity on the root");
+    is(ink(whole, "viewBox=\"0 0 100 100\" opacity=\"0\""), 0, "...of nothing");
+    is(ink(whole, "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#c)\""), 400,
+       "a clip on the root, in its width and height's units");
+    is(ink(whole, "viewBox=\"0 0 100 100\" mask=\"url(#m)\""), 400, "a mask on the root");
+    is(ink("<rect width=\"60\" height=\"100\"/>", "viewBox=\"0 0 100 100\" clip-path=\"url(#half)\""), 5000,
+       "half of the root, not of what is drawn in it");
+    is(ink("<rect width=\"30\" height=\"50\"/>",
+           "viewBox=\"0 0 50 50\" width=\"100\" height=\"100\" clip-path=\"url(#half)\""),
+       5000, "...and in its width and height's units");
+  }
+
+  // -- What a property means does not depend on what was written before it --
+  {
+    const auto filled = [&](const std::string& body) {
+      const PremulColour c = render(Drawable::parse("<svg viewBox=\"0 0 10 10\">" + body + "</svg>"), 10, 10).pixelAt(5, 5);
+      return c.r == 255 && c.b == 0 ? "red" : (c.b == 255 && c.r == 0 ? "blue" : (c.a == 255 ? "black" : "other"));
+    };
+    const auto stop = [&](const std::string& gradient, const std::string& attributes, const std::string& shape) {
+      return std::string(filled("<g color=\"red\"><linearGradient id=\"g\"" + gradient + "><stop " + attributes +
+                                "/></linearGradient></g><rect width=\"10\" height=\"10\" fill=\"url(#g)\"" + shape + "/>"));
+    };
+    check(stop("", "stop-color=\"currentColor\" color=\"blue\"", "") == "blue" &&
+              stop("", "color=\"blue\" stop-color=\"currentColor\"", "") == "blue",
+          "a stop in currentColor is in its own colour, before it or after");
+    check(stop("", "stop-color=\"currentColor\"", " color=\"blue\"") == "red" &&
+              stop(" color=\"blue\"", "stop-color=\"currentColor\"", "") == "blue",
+          "and without one in its gradient's, not in that of the shape it paints");
+    const std::string box = "width=\"10\" height=\"10\"";
+    check(std::string(filled("<g fill=\"red\"><rect " + box + " fill=\"blue\" style=\"fill:inherit\"/></g>")) == "red" &&
+              std::string(filled("<g color=\"red\"><rect " + box + " fill=\"currentColor\" color=\"blue\" "
+                                 "style=\"color:inherit\"/></g>")) == "red",
+          "inherit is the parent's value, whatever it overrides");
   }
 
   // -- Colours as CSS spells them --
@@ -24067,6 +25705,21 @@ static void testGfxSvgDocuments() {
     std::snprintf(msg, sizeof(msg), "5,000 stops filling 1,000 shapes stop at %d shapes: \"%s\"", d.numShapes(),
                   d.error().c_str());
     check(d.numShapes() > 0 && d.numShapes() < 1000 && !d.error().empty(), msg);
+  }
+  {
+    // And every shape a copy of the dashes it inherits, in a mask as well,
+    // which takes them from where it stands: 100,000 dashes over 30,000
+    // shapes, a 1 MB file, took 11 GB.
+    const std::string dashed = "<g stroke-dasharray=\"" + repeated("1,", 9999) + "1\">";
+    const std::string open = "<svg viewBox=\"0 0 10 10\">", shape = "<rect width=\"5\" height=\"5\"/>";
+    const Drawable plain = Drawable::parse(open + dashed + repeated(shape.c_str(), 3000) + "</g></svg>");
+    const Drawable masked = Drawable::parse(
+        open + dashed + "<mask id=\"m\">" + shape + "</mask></g>" +
+        repeated("<rect width=\"5\" height=\"5\" mask=\"url(#m)\"/>", 3000) + "</svg>");
+    std::snprintf(msg, sizeof(msg), "10,000 dashes over 3,000 shapes stop at %d, and at %d in a mask: \"%s\"",
+                  plain.numShapes(), masked.numShapes(), masked.error().c_str());
+    check(plain.numShapes() > 0 && plain.numShapes() < 3000 && !plain.error().empty() && masked.numShapes() > 0 &&
+              masked.numShapes() < 3000 && !masked.error().empty(), msg);
   }
   {
     // An element is read again each time a <use> draws it, and each copy
@@ -26137,6 +27790,10 @@ static void testGfxClipboard() {
   std::snprintf(msg, sizeof(msg), "pasting two lines into one gives \"%s\"",
                 field.getText().c_str());
   check(field.getText() == "first second", msg);
+  field.setText("");
+  Clipboard::setText("first\r\nsecond\r\r\nthird");
+  router.keyPressed(typed('v', true));
+  check(field.getText() == "first second  third", "a Windows line break is one break, and so one space");
 
   // -- Read-only refuses to be changed but can still be copied FROM --
   {
@@ -27265,6 +28922,17 @@ static void testGfxAlert() {
     callout.show(&second, Rect(100.0f, 40.0f, 40.0f, 20.0f), 160.0f, 80.0f);
     check(first.parent() == nullptr && second.parent() == &callout,
           "showing new content in an open call-out detaches the old");
+
+    // The editor resized under it.
+    root.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
+    const Rect bubble = callout.bubbleBounds();
+    check(callout.bounds().w == 200.0f && callout.bounds().h == 80.0f && bubble.x >= 0.0f && bubble.y >= 0.0f &&
+              bubble.right() <= 200.0f && bubble.bottom() <= 80.0f && second.bounds().right() <= bubble.right() &&
+              second.bounds().bottom() <= bubble.bottom(),
+          "in an editor made smaller the bubble and its content stay inside");
+    root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    check(callout.bubbleBounds().w == 160.0f && callout.bubbleBounds().h == 80.0f && second.bounds().w == 140.0f,
+          "and in one made larger again they have the size they were given");
     callout.dismiss();
   }
 
@@ -27647,6 +29315,43 @@ static void testGfxAccessibility() {
     nodes.clear();
     collectAccessible(&root, nodes);
     check(nodes[1].info.focused, "and the focused one says that too");
+  }
+
+  // -- What is scrolled out of sight is not under the pointer --
+  {
+    Component root;
+    root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    Button save("Save");
+    save.setBounds({10.0f, 5.0f, 80.0f, 24.0f});
+    root.addChild(&save);
+    Component content;
+    content.setBounds({0.0f, 0.0f, 380.0f, 1000.0f});
+    content.setAccessibilityIgnored(true);
+    Button above("Above"), below("Below");
+    above.setBounds({10.0f, 5.0f, 80.0f, 24.0f});
+    below.setBounds({10.0f, 150.0f, 80.0f, 24.0f});
+    content.addChild(&above);
+    content.addChild(&below);
+    Viewport view;
+    view.setBounds({0.0f, 40.0f, 400.0f, 260.0f});
+    view.setViewedComponent(&content);
+    root.addChild(&view);
+    view.setViewPosition(0.0f, 30.0f); // Above now lies over Save, all of it above the viewport
+
+    std::vector<AccessibleNode> nodes;
+    collectAccessible(&root, nodes);
+    const AccessibleNode *under = nullptr, *aboveNode = nullptr, *belowNode = nullptr;
+    for (const AccessibleNode& n : nodes) {
+      if (n.visibleBounds.contains({50.0f, 17.0f})) under = &n;
+      if (n.component == &above) aboveNode = &n;
+      if (n.component == &below) belowNode = &n;
+    }
+    check(under && under->component == &save && root.hitTest({50.0f, 17.0f}) == &save,
+          "the button above a scrolled viewport is what a reader finds under the pointer, and the mouse");
+    check(aboveNode && aboveNode->visibleBounds.isEmpty() && aboveNode->info.bounds.y == 15.0f &&
+              aboveNode->info.bounds.h == 24.0f && belowNode && belowNode->visibleBounds.y == 160.0f &&
+              belowNode->visibleBounds.h == 24.0f,
+          "what is scrolled out is still listed, at its own place, with nothing of it visible");
   }
 
   // -- A knob nobody named still says something --
@@ -29439,6 +31144,57 @@ static void testThreadPool() {
     check(after.load() == 1, "and runs it");
   }
 
+  // -- What a dropped job captured is the caller's, and may use the pool --
+  //
+  // A sample freed in the background is freed by a job: dropped with another
+  // that held it, it came back to the pool under the pool's own lock, and the
+  // thread that cancelled stopped there. So on a thread that can be left.
+  for (const bool closing : {false, true})
+    for (const bool lastOwner : {false, true}) {
+      struct Told {
+        std::atomic<int> gone{0};
+        std::atomic<bool> back{false};
+      };
+      struct Captured {
+        std::shared_ptr<ThreadPool> owner; // of the pool, or nobody
+        ThreadPool& pool;
+        std::shared_ptr<Told> told;
+        ~Captured() {
+          pool.addJob([](const std::atomic<bool>&) {});
+          if (pool.numJobsOutstanding() > 0) ++told->gone;
+        }
+      };
+      auto told = std::make_shared<Told>();
+      auto pool = std::make_shared<ThreadPool>(1);
+      ThreadPool* const raw = pool.get();
+      raw->addJob([](const std::atomic<bool>& stop) {
+        while (!stop.load()) std::this_thread::yield();
+      });
+      {
+        std::shared_ptr<Captured> held(new Captured{lastOwner ? pool : nullptr, *raw, told});
+        raw->addJob([held](const std::atomic<bool>&) {});
+      }
+      if (lastOwner) pool.reset();
+      std::thread caller([raw, told, closing] {
+        if (closing) raw->close();
+        else raw->cancelPendingJobs();
+        told->back.store(true);
+      });
+      for (int k = 0; k < 5000 && !told->back.load(); ++k)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      const bool back = told->back.load();
+      std::snprintf(msg, sizeof(msg), "a dropped job's capture may use the pool%s: %s returns",
+                    lastOwner ? ", and own it" : "", closing ? "close()" : "cancelPendingJobs()");
+      check(back && told->gone.load() == 1, msg);
+      if (back) {
+        caller.join();
+        check(lastOwner || (raw->waitForAll(5000) && raw->numJobsOutstanding() == 0), "and nothing is left counted");
+      } else {
+        caller.detach();
+        if (!lastOwner) new std::shared_ptr<ThreadPool>(pool); // it is still in there
+      }
+    }
+
   // -- A throwing job does not take its worker with it --
   //
   // One bad sample loader would otherwise silently reduce the pool to nothing,
@@ -30080,6 +31836,40 @@ static void testCommands() {
     // whether a size_t was >= 0, which the compiler pointed out is always so.)
     check(fewer.commandForShortcut(Shortcut::fromCharacter('Z')) == kUndo,
           "and keeps the ones it does recognise");
+
+    // The other way round: a command the file has never heard of gets its
+    // default. It had no key, and the next save made that permanent.
+    CommandManager v1;
+    v1.registerCommand({kUndo, "Undo", "Edit", ""}, {Shortcut::fromCharacter('Z')});
+    v1.registerCommand({kSave, "Save", "Presets", ""}, {Shortcut::fromCharacter('S')});
+    v1.clearShortcuts(kUndo);
+    v1.addShortcut(kSave, Shortcut::fromCharacter('B'));
+    const auto newer = [&](CommandManager& c) {
+      c.registerCommand({kUndo, "Undo", "Edit", ""}, {Shortcut::fromCharacter('Z')});
+      c.registerCommand({kSave, "Save", "Presets", ""}, {Shortcut::fromCharacter('S')});
+      c.registerCommand({901, "Compare", "Edit", ""}, {Shortcut::fromCharacter('K')});
+      c.registerCommand({902, "Bypass", "Edit", ""}, {Shortcut::fromCharacter('B')});
+    };
+    CommandManager v2;
+    newer(v2);
+    check(v2.loadMappings(v1.saveMappings()) &&
+              v2.commandForShortcut(Shortcut::fromCharacter('K')) == 901,
+          "a command added since the file was written keeps its default shortcut");
+    check(v2.shortcutsFor(kUndo).empty(), "one the user left without a key stays without");
+    check(v2.commandForShortcut(Shortcut::fromCharacter('B')) == kSave && v2.shortcutsFor(902).empty(),
+          "and a new command's default does not take a key the user gave away");
+    v2.clearShortcuts(901);
+    CommandManager again;
+    newer(again);
+    check(again.loadMappings(v2.saveMappings()) && again.shortcutsFor(901).empty(),
+          "and once saved, a new command left without a key stays without too");
+    CommandManager old;
+    newer(old);
+    check(old.loadMappings("{\"shortcuts\":[{\"command\":" + std::to_string((int) kSave) +
+                           ",\"character\":115,\"ctrl\":true}]}") &&
+              old.commandForShortcut(Shortcut::fromCharacter('S')) == kSave &&
+              old.shortcutsFor(kUndo).empty() && old.shortcutsFor(901).empty(),
+          "a file from before the ids were listed still loads, and binds only what it names");
   }
 
   // -- Through the router, in the right ORDER --
@@ -33498,6 +35288,28 @@ static double schroederT60(const std::vector<float>& ir, double sr) {
   return (double) ir.size() / sr;
 }
 
+/** What is left of a tail after `seconds` with a control moved all the while,
+ *  against its first half second, in dB: half a second of noise and a low note
+ *  in, then silence. A loop that gains anywhere comes out above 0. */
+template <typename Process, typename Turn>
+static double tailWhileTurned(Process process, Turn turn, double seconds) {
+  const int in = 24000, n = (int) (48000.0 * seconds);
+  uint32_t seed = 1;
+  double first = 0.0, last = 0.0;
+  for (int i = 0; i < n; ++i) {
+    turn(i);
+    seed = seed * 1664525u + 1013904223u;
+    float l = i < in ? 0.1f * ((float) (seed >> 8) / 8388608.0f - 1.0f) + 0.1f * (float) std::sin(0.00785 * i) : 0.0f;
+    float r = l;
+    process(l, r);
+    const double e = (double) l * l + (double) r * r;
+    if (i >= in && i < 2 * in) first += e;
+    if (i >= n - in) last += e;
+    if (!(e < 1e20)) return 999.0;
+  }
+  return 10.0 * std::log10((last + 1e-30) / (first + 1e-30));
+}
+
 static void testFdnReverb() {
   std::printf("fdn reverb\n");
   const double sr = 48000.0;
@@ -33577,6 +35389,43 @@ static void testFdnReverb() {
     p.decay = 2.0f;
     g_fdn.setParameters(p);
     check(g_fdn.tailSamples() > 2.0 * sr, "the reported tail covers at least the declared decay");
+  }
+
+  // The two sides level at every decay, damping and size. The right read each
+  // line before its damping and its decay gain and the left after them, so a
+  // short or a dark room leaned right: +2 dB at the default settings, +9 at
+  // half a second, +18 at 0.2. The check above has the one setting where it
+  // very nearly cancelled.
+  {
+    double lowest = 1e9, highest = -1e9, brightest = 0.0;
+    for (float size : {0.2f, 0.5f, 1.0f})
+      for (float decay : {0.2f, 0.5f, 2.0f})
+        for (float damping : {0.0f, 0.3f, 0.8f}) {
+          g_fdn.prepare(spec);
+          sonore::FdnReverb<8>::Parameters p;
+          p.size = size;
+          p.decay = decay;
+          p.damping = damping;
+          p.mix = 1.0f;
+          g_fdn.setParameters(p);
+          double ll = 0.0, rr = 0.0, lTop = 0.0, rTop = 0.0;
+          float l0 = 0.0f, r0 = 0.0f;
+          for (int i = 0; i < (int) (sr * (decay + 0.2)); ++i) {
+            float a = i == 0 ? 1.0f : 0.0f, b = a;
+            g_fdn.process(a, b);
+            ll += (double) a * a; rr += (double) b * b;
+            lTop += (double) (a - l0) * (a - l0); rTop += (double) (b - r0) * (b - r0); // the top, 6 dB per octave up
+            l0 = a; r0 = b;
+          }
+          const double lean = 10.0 * std::log10(rr / ll);
+          lowest = std::min(lowest, lean);
+          highest = std::max(highest, lean);
+          brightest = std::max(brightest, std::fabs(10.0 * std::log10(rTop / lTop)));
+        }
+    char line[200];
+    std::snprintf(line, sizeof(line), "left and right of the whole response are level at every size, decay and damping "
+                  "(right %+.2f to %+.2f dB, its top within %.2f)", lowest, highest, brightest);
+    check(lowest > -0.6 && highest < 0.6 && brightest < 0.6, line);
   }
 
   // ── Width 0 is a mono tail, for the FDN and the Freeverb alike ──
@@ -33797,43 +35646,36 @@ static void testFdnReverb() {
     q.mix = 1.0f;
     q.size = 0.5f;
     g_fdn.setParameters(q);
-    double before = 0.0, after = 0.0, atChange = 0.0;
-    float prev = 0.0f;
-    std::vector<float> right(72000);
+    std::vector<float> side[2] = {std::vector<float>(72000), std::vector<float>(72000)};
     for (int n = 0; n < 72000; ++n) {
       if (n == 24000) { q.size = 0.8f; g_fdn.setParameters(q); }
       float l = 0.3f * (float) std::sin(2.0 * kTestPi * 150.0 * n / 48000.0), r = l;
       g_fdn.process(l, r);
-      right[(size_t) n] = r;
-      const double step = std::fabs(l - prev);
-      prev = l;
-      if (n > 4000 && n < 24000) before = std::max(before, step);
-      if (n >= 24000 && n < 26400) atChange = std::max(atChange, step);
-      if (n > 60000) after = std::max(after, step);
+      side[0][(size_t) n] = l;
+      side[1][(size_t) n] = r;
     }
-    const double ratio = atChange / std::max(before, after);
-    char line[160];
-    std::snprintf(line, sizeof(line), "an fdn size turned mid-signal fades to the new lines (x%.2f the natural step)", ratio);
-    check(ratio < 1.5, line);
-
-    // ...on the right too, which reads its own tap along each line. That tap
-    // jumped while the lines faded: a step 40 times the natural one. The
-    // right side's LEVEL also swells for a while as the network settles into
-    // the new lengths, so a step is measured against the tone's own step at
-    // the level it has there: per period of the 150 Hz tone, the largest step
-    // over the peak times 2 pi f / fs. A tone reads 1; a click far more.
-    double worst = 0.0;
+    // Both sides, each of which hears the ends of half the lines and the golden
+    // points of the rest: the golden points jumped while the lines faded, a
+    // step 40 times the natural one. A side's LEVEL also swells for a while
+    // as the network settles into the new lengths, so a step is measured
+    // against the tone's own step at the level it has there: per period of the
+    // 150 Hz tone, the largest step over the peak times 2 pi f / fs. A tone
+    // reads 1; a click far more.
+    double worst[2] = {};
     const double toneStep = 2.0 * kTestPi * 150.0 / 48000.0;
-    for (int w = 24000; w + 320 <= 30000; w += 160) {
-      double step = 0.0, peak = 0.0;
-      for (int n = w; n < w + 320; ++n) {
-        step = std::max(step, (double) std::fabs(right[(size_t) n] - right[(size_t) n - 1]));
-        peak = std::max(peak, (double) std::fabs(right[(size_t) n]));
+    for (int c = 0; c < 2; ++c)
+      for (int w = 24000; w + 320 <= 30000; w += 160) {
+        double step = 0.0, peak = 0.0;
+        for (int n = w; n < w + 320; ++n) {
+          step = std::max(step, (double) std::fabs(side[c][(size_t) n] - side[c][(size_t) n - 1]));
+          peak = std::max(peak, (double) std::fabs(side[c][(size_t) n]));
+        }
+        worst[c] = std::max(worst[c], step / (peak * toneStep));
       }
-      worst = std::max(worst, step / (peak * toneStep));
-    }
-    std::snprintf(line, sizeof(line), "...and so does its right tap (largest step x%.2f a tone's at that level)", worst);
-    check(worst < 1.3, line);
+    char line[200];
+    std::snprintf(line, sizeof(line), "an fdn size turned mid-signal fades to the new lines on both sides "
+                  "(largest step x%.2f and x%.2f a tone's at that level)", worst[0], worst[1]);
+    check(worst[0] < 1.3 && worst[1] < 1.3, line);
   }
 
   // ...and turned the way a knob or automation turns it, a new size every
@@ -33911,6 +35753,37 @@ static void testFdnReverb() {
     char line[160];
     std::snprintf(line, sizeof(line), "the fdn's drift is as deep in time at 44.1 to 192 kHz (%.4f to %.4f ms)", lo, hi);
     check(hi - lo < 1e-4 && lo > 0.08, line);
+  }
+
+  // The tail dies while the size moves. Equal-power fades inside the loop
+  // held its gain above one for as long as the size moved: automation of 8 s
+  // ended at 1e14.
+  {
+    const auto tail = [&](float decay, auto sizeAt, int every) {
+      sonore::FdnReverb<8>::Parameters q;
+      q.decay = decay;
+      q.damping = 0.0f;
+      q.modulation = 0.0f;
+      q.mix = 1.0f;
+      q.size = sizeAt(0);
+      g_fdn.prepare(spec);
+      g_fdn.setParameters(q);
+      g_fdn.reset();
+      return tailWhileTurned([&](float& l, float& r) { g_fdn.process(l, r); }, [&](int i) {
+        if (i % every != 0) return;
+        q.size = sizeAt(i);
+        g_fdn.setParameters(q);
+      }, 8.0);
+    };
+    const auto ramp = [](int i) { return (float) i / 384000.0f; };
+    const double block = tail(2.0f, ramp, 512), sample = tail(2.0f, ramp, 1);
+    const double lfo = tail(2.0f, [](int i) { return 0.5f + 0.5f * (float) std::sin(0.00026 * i); }, 1);
+    const double thrown = tail(8.0f, [](int i) { return (i / 6000) & 1 ? 0.8f : 0.2f; }, 1);
+    char line[240];
+    std::snprintf(line, sizeof(line), "an fdn's tail dies while its size moves (over 8 s: ramp %.0f dB, set every sample %.0f, "
+                  "a 2 Hz LFO %.0f, thrown up and down 4 times a second at an 8 s decay %.0f)", block, sample, lfo, thrown);
+    check(block < -60.0 && sample < -60.0 && lfo < -60.0 && thrown < -10.0, line);
+    g_fdn.prepare(spec);
   }
 }
 
@@ -34353,6 +36226,23 @@ static void testSynthesis() {
                     "its end", (double) justBelow);
       check(std::fabs(justBelow - atZero) < 1e-3f && std::fabs(atZero - 1.0f) < 1e-3f, line);
     }
+    // The top note, G9, on the default table. Its last level kept two
+    // harmonics, and the second folded to 19 kHz at -6 dB.
+    {
+      static sonore::Wavetable<> whole;
+      whole.buildAdditive([](int h) { return 1.0f / (float) h; });
+      sonore::WavetableOscillator<> top;
+      top.setTable(&whole);
+      top.setSampleRate(44100.0f);
+      top.setFreq(12543.85f);
+      std::vector<float> g9;
+      for (int i = 0; i < 44100; ++i) g9.push_back(top.next());
+      const double folded = 20.0 * std::log10(magnitudeAt(g9, 44100.0 - 2.0 * 12543.85, 44100.0) /
+                                              magnitudeAt(g9, 12543.85, 44100.0) + 1e-12);
+      char line[160];
+      std::snprintf(line, sizeof(line), "the default table folds nothing at the top MIDI note (2nd harmonic %.1f dB)", folded);
+      check(folded < -60.0 && whole.mips() == 11, line);
+    }
     sonore::WavetableOscillator<sonore::Wavetable<2048, 10>> osc;
     osc.setTable(&g_saw);
     osc.setSampleRate((float) sr);
@@ -34687,6 +36577,31 @@ static void testSynthesis() {
                   "a voice reused after a note-off decays like a fresh one (%.1f vs %.1f dB/s)",
                   reusedRate, freshRate);
     check(std::fabs(reusedRate - freshRate) < 5.0, ksl);
+  }
+
+  // A held note's string dies away to nothing. The loop gain raised for the
+  // damping's loss at the fundamental held DC up as well, and the burst's own
+  // offset stayed: a C6 left -30 dBFS of it standing for minutes, and the
+  // voice never called itself spent.
+  {
+    double worstDc = 0.0;
+    int ringing = 0;
+    for (float hz : {880.0f, 1046.5f, 2093.0f, 4186.0f}) {
+      sonore::KarplusStrong<4096> held;
+      held.setSampleRate((float) sr);
+      held.noteOn(hz, 1.0f);
+      double sum = 0.0;
+      for (int i = 0; i < (int) (sr * 6.0); ++i) {
+        const float y = held.render();
+        if (i >= 72000 && i < 96000) sum += y;
+      }
+      worstDc = std::max(worstDc, std::fabs(sum / 24000.0));
+      if (held.isActive()) ++ringing;
+    }
+    char ksl[200];
+    std::snprintf(ksl, sizeof(ksl), "a held high string leaves no DC (%.1e at 1.5 s) and is spent within six seconds "
+                  "(%d of 4 were not)", worstDc, ringing);
+    check(worstDc < 1e-4 && ringing == 0, ksl);
   }
 
   // ── Karplus-Strong at high rates: every note down to the 20 Hz it accepts ──
@@ -35242,6 +37157,59 @@ static void testStereoDelay() {
     g_r2Delay.syncTo(t, 4, sonore::NoteFlavour::Triplet);
     checkNear(g_r2Delay.delaySamples(1), 16000.0, 0.5, "a quarter triplet is 333 ms, on both channels");
   }
+
+  // ── The repeats die while the time moves ──
+  //
+  // The fade between two times is inside the loop. With equal-power gains it
+  // had up to 1.41 of the feedback, so under a tempo ramp repeats at 0.85 grew.
+  {
+    const auto tail = [&](float feedback, auto msAt, int every) {
+      Delay::Parameters p = wetOnly;
+      p.feedback = feedback;
+      p.dampingHz = 22000.0f;
+      p.timeMs = msAt(0);
+      configure(p, Delay::TimeChange::Crossfade);
+      return tailWhileTurned([&](float& l, float& r) { g_r2Delay.process(l, r); }, [&](int i) {
+        if (i % every != 0) return;
+        p.timeMs = msAt(i);
+        g_r2Delay.setParameters(p);
+      }, 10.0);
+    };
+    const auto ramp = [](int i) { return 500.0f - 250.0f * (float) i / 480000.0f; };
+    const auto thrown = [](int i) { return (i & 1) != 0 ? 300.0f : 100.0f; };
+    const double block = tail(0.85f, ramp, 512);
+    const double sample = tail(0.85f, ramp, 1);
+    const double fades = tail(0.95f, thrown, 1);
+    char line[240];
+    std::snprintf(line, sizeof(line), "a delay's repeats die while its time moves (over 10 s: ramp %.0f dB, set every sample %.0f, "
+                  "100 and 300 ms by turns every sample %.0f)", block, sample, fades);
+    check(block < -15.0 && sample < -15.0 && fades < -10.0, line);
+  }
+
+  // ── Ping-pong switched while it plays ──
+  {
+    double worst = 0.0;
+    for (int way = 0; way < 2; ++way) {
+      Delay::Parameters p = wetOnly;
+      p.feedback = 0.5f;
+      p.pingPong = way == 1;
+      configure(p, Delay::TimeChange::Crossfade);
+      const int n = 48000;
+      std::vector<float> l((size_t) n), r((size_t) n);
+      for (int i = 0; i < n; ++i) {
+        if (i == 24000) { p.pingPong = !p.pingPong; g_r2Delay.setParameters(p); }
+        float a = 0.5f * (float) std::sin(2.0 * kTestPi * 110.0 * i / sr);
+        float b = -0.5f * (float) std::sin(2.0 * kTestPi * 165.0 * i / sr);
+        g_r2Delay.process(a, b);
+        l[(size_t) i] = a;
+        r[(size_t) i] = b;
+      }
+      for (const std::vector<float>& y : {l, r}) worst = std::max(worst, r2MaxStep(r2Slice(y, 24000, 24000)));
+    }
+    char line[200];
+    std::snprintf(line, sizeof(line), "ping-pong switched on or off over two notes never clicks (largest step %.4f)", worst);
+    check(worst < 0.03, line);
+  }
 }
 
 // ── Tape ──────────────────────────────────────────────────────────────────────
@@ -35340,6 +37308,27 @@ static void testTape() {
     wideLoop.setWidth(1.0f);
     wideLoop.setHysteresis(0.0f);
     check(wideLoop.reversibility() > 0.9f, "...while a wide loop can");
+    // A glide lands on the setting, and the loop stops being worked out again
+    // every sample. At TapeSaturator's 2x and 192 kHz the float glide stalled
+    // further off than "close" allowed. It goes on from there in small steps,
+    // not in one.
+    {
+      sonore::JilesAtherton moved, set;
+      moved.setWidth(0.2f);
+      moved.setGlide(0.02f * 384000.0f);
+      moved.setWidth(1.0f);
+      set.setWidth(1.0f);
+      float was = moved.coercivity(), last = 1.0f, grew = 0.0f;
+      for (int i = 0; i < 192000; ++i) {
+        moved.process(0.0f);
+        const float step = moved.coercivity() - was;
+        was = moved.coercivity();
+        grew = std::max(grew, step - last);
+        last = step;
+      }
+      check(moved.coercivity() == set.coercivity(), "a hysteresis width that glides at 384 kHz lands on its setting");
+      check(grew < 1.1e-4f, "...and from no further off than the 1e-4 it calls close");
+    }
     bool cornersOk = true;
     for (int w = 0; w <= 1 && cornersOk; ++w)
       for (int h = 0; h <= 1 && cornersOk; ++h) {
@@ -35617,6 +37606,55 @@ static void testTape() {
     check(chorusRatio < 1.5 && flangerRatio < 1.5 && wowRatio < 1.5 && makeupRatio < 1.5, l);
   }
 
+  // The 3180 us low cut brought in or taken out while a bass note plays: the
+  // standard switched, or IEC with the speed crossing 11 ips. What was on the
+  // tape had been recorded with the one equaliser and was played with the
+  // other: 10 dB over the note, or a step 99 times its own.
+  {
+    double jump = 0.0, over = 0.0, settled = 0.0;
+    struct Switch { sonore::TapeEq from, to; float ipsFrom, ipsTo; };
+    for (const Switch s : {Switch{sonore::TapeEq::IEC, sonore::TapeEq::IEC, 13.0f, 9.0f},
+                           Switch{sonore::TapeEq::IEC, sonore::TapeEq::IEC, 9.0f, 13.0f},
+                           Switch{sonore::TapeEq::NAB, sonore::TapeEq::Off, 15.0f, 15.0f},
+                           Switch{sonore::TapeEq::Off, sonore::TapeEq::NAB, 15.0f, 15.0f}}) {
+      auto tape = std::make_unique<sonore::TapeSaturator>(), there = std::make_unique<sonore::TapeSaturator>();
+      sonore::TapeSaturator::Parameters q;
+      q.driveDb = -12.0f;
+      q.eq = s.to;
+      q.speedIps = s.ipsTo;
+      there->setSampleRate(48000.0f);
+      there->setParameters(q);
+      there->reset();
+      q.eq = s.from;
+      q.speedIps = s.ipsFrom;
+      tape->setSampleRate(48000.0f);
+      tape->setParameters(q);
+      tape->reset();
+      q.eq = s.to;
+      q.speedIps = s.ipsTo;
+      double natural = 0.0, atSwitch = 0.0, before = 0.0, during = 0.0, off = 0.0, was = 0.0, bent = 0.0;
+      for (int i = 0; i < 144000; ++i) {
+        if (i >= 48000 && i % 256 == 0) tape->setParameters(q); // every block, as a plugin does
+        const float x = 0.3f * (float) std::sin(2.0 * kTestPi * 50.0 * i / 48000.0);
+        const double y = tape->process(x), want = there->process(x);
+        const double bend = std::fabs(y - 2.0 * was + bent);
+        bent = was;
+        was = y;
+        if (i >= 24000 && i < 48000) { natural = std::max(natural, bend); before = std::max(before, std::fabs(y)); }
+        if (i >= 48000 && i < 72000) { atSwitch = std::max(atSwitch, bend); during = std::max(during, std::fabs(y)); }
+        if (i >= 120000) off = std::max(off, std::fabs(y - want));
+      }
+      jump = std::max(jump, atSwitch / natural);
+      over = std::max(over, during / before);
+      settled = std::max(settled, off);
+    }
+    char l[240];
+    std::snprintf(l, sizeof(l), "a tape EQ that gains or loses its low cut under a bass note neither thumps nor steps "
+                  "(x%.2f the level, bend x%.1f the note's own), and ends as the machine set so from the start (%.1e off)",
+                  over, jump, settled);
+    check(over < 1.25 && jump < 6.0 && settled < 0.01, l);
+  }
+
   // The record pre-emphasis as built, against the standard's curve. The
   // bilinear design, prewarped at the 3.2 kHz corner, squeezed the curve
   // above it towards Nyquist: NAB 15 ips was +4.9 dB hot at 20 kHz in a
@@ -35806,6 +37844,31 @@ static void testTube() {
       if (std::fabs(dig - ana) > 0.15) matches = false;
     }
     check(matches, "the bilinear expansion is right: digital and analogue responses agree to 0.15 dB at every pre-warped frequency");
+    // With the treble full up the three capacitors are a wire from the input
+    // to the output once the frequency is high enough, wherever the other
+    // knobs are. A term too many in the cubic held it 0.6 dB down from there
+    // to 2 kHz whenever the bass was up.
+    double shorted = 0.0;
+    for (int k = 0; k < 9; ++k) {
+      ts.setBass((float) (k % 3) * 0.5f);
+      ts.setMid((float) (k / 3) * 0.5f);
+      ts.setTreble(1.0f);
+      shorted = std::max(shorted, std::fabs(ts.analogMagnitudeDb(1e8)));
+    }
+    ts.setBass(0.5f);
+    ts.setMid(0.5f);
+    ts.setTreble(0.5f);
+    checkNear(shorted, 0.0, 0.01, "treble full up, the very top passes whole, whatever the bass and mid");
+    // A capacitor of 0 is one left out of the circuit, and the rest plays on.
+    double without = 0.0;
+    for (int k = 0; k < 3; ++k) {
+      sonore::ToneStack::Components parts;
+      (k == 0 ? parts.c1 : k == 1 ? parts.c2 : parts.c3) = 0.0f;
+      ts.setComponents(parts);
+      without = std::max(without, std::fabs(levelDb(1000.0) - ts.analogMagnitudeDb((sr / kTestPi) * std::tan(kTestPi * 1000.0 / sr))));
+    }
+    ts.setComponents({});
+    checkNear(without, 0.0, 0.15, "a tone stack with any one capacitor left out still plays as its circuit");
     // The circuit's character: a mid scoop at noon, knobs that do what they say.
     const double n100 = levelDb(100.0), n700 = levelDb(700.0), n5k = levelDb(5000.0);
     std::printf("  ---- noon: 100 Hz %.1f dB, 700 Hz %.1f dB, 5 kHz %.1f dB ----\n", n100, n700, n5k);
@@ -37306,6 +39369,33 @@ static void testPhaseVocoder() {
     std::snprintf(l, sizeof(l), "a pitch corrector never given a rate still glides to its target (first step %.5f)", first);
     check(first > 0.99f && first < 1.0f, l);
   }
+
+  // High notes leave as late as low ones. A grain needs the mark a delay
+  // back, and only 32 were kept: under about 750 Hz that spans the delay, but
+  // at 1400 Hz the oldest was half way, and the note came out 18 ms before
+  // latencySamples() said.
+  {
+    double worstMs = 0.0;
+    for (float floorHz : {60.0f, 40.0f})
+      for (double hz : {440.0, 880.0, 1396.9}) {
+        auto pc = std::make_unique<sonore::PitchCorrector>();
+        pc->setRange(floorHz, 1500.0f);
+        pc->setSampleRate(48000.0f);
+        // A held note whose level steps up at a known sample.
+        const int at = 24000;
+        std::vector<float> y(36000);
+        for (int i = 0; i < (int) y.size(); ++i)
+          y[(size_t) i] = pc->process((i < at ? 0.1f : 0.5f) * (float) std::sin(2.0 * kTestPi * hz * i / 48000.0));
+        int out = 0;
+        for (int i = at; i < (int) y.size() && out == 0; ++i)
+          if (std::fabs(y[(size_t) i]) > 0.3f) out = i;
+        worstMs = std::max(worstMs, std::fabs(out - at - pc->latencySamples()) / 48.0);
+      }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a pitch corrector is latencySamples() late up to 1400 Hz, whatever its floor (worst %.1f ms off)",
+                  worstMs);
+    check(worstMs < 2.0, l);
+  }
 }
 
 // ── Spring reverb ─────────────────────────────────────────────────────────────
@@ -37470,6 +39560,55 @@ static void testSpringReverb() {
     const double corr = lr / std::sqrt(ll * rr + 1e-30);
     std::printf("  ---- L/R correlation %.2f ----\n", corr);
     check(std::fabs(corr) < 0.9, "two coils of different length decorrelate the pair");
+  }
+
+  // ── The coils are whole numbers of samples ──
+  //
+  // A linear read between two samples is a lowpass, and in the loop it is
+  // applied on every trip: at 44.1 kHz and the default size the right coil fell
+  // half way between and its 10 kHz died in 0.69 s against the left's 1.22.
+  {
+    bool whole = true;
+    double worst = 0.0;
+    for (float size : {0.5f, 0.50026f}) {
+      sonore::ProcessSpec cd = spec;
+      cd.sampleRate = 44100.0;
+      Spring::Parameters q = p;
+      q.decay = 3.0f;
+      q.size = size;
+      g_r2Spring.prepare(cd);
+      g_r2Spring.setParameters(q);
+      g_r2Spring.reset();
+      whole = whole && g_r2Spring.transitSamples(0) == std::floor(g_r2Spring.transitSamples(0)) &&
+              g_r2Spring.transitSamples(1) == std::floor(g_r2Spring.transitSamples(1));
+      // How far 10 kHz falls from 0.1 to 0.5 s after a click, per coil.
+      std::vector<float> y[2];
+      sonore::Biquad band[2][3]; // three deep: the lows ring four times as long
+      for (auto& chain : band)
+        for (sonore::Biquad& b : chain) {
+          b.setSampleRate(44100.0f);
+          b.bandpass(10000.0f, 6.0f);
+        }
+      for (int i = 0; i < 30870; ++i) {
+        float a = i == 0 ? 1.0f : 0.0f, b = a;
+        g_r2Spring.process(a, b);
+        for (sonore::Biquad& f : band[0]) a = f.process(a);
+        for (sonore::Biquad& f : band[1]) b = f.process(b);
+        y[0].push_back(a);
+        y[1].push_back(b);
+      }
+      double fall[2];
+      for (int c = 0; c < 2; ++c)
+        fall[c] = 20.0 * std::log10(rms(r2Slice(y[c], 4410, 8820)) / rms(r2Slice(y[c], 22050, 8820)));
+      worst = std::max(worst, std::fabs(fall[0] - fall[1]));
+    }
+    g_r2Spring.prepare(spec);
+    g_r2Spring.setParameters(p);
+    g_r2Spring.reset();
+    char line[200];
+    std::snprintf(line, sizeof(line), "at 44.1 kHz both coils are a whole number of samples long and their tops die together "
+                  "(10 kHz %.1f dB apart after 0.4 s)", worst);
+    check(whole && worst < 5.0, line);
   }
 
   // ── Dry ──
@@ -38079,6 +40218,17 @@ static void testEmulationRound() {
     std::vector<float> bareOut(in.size());
     for (size_t i = 0; i < in.size(); ++i) bareOut[i] = bare.process(in[i]);
     checkNear(r2ToneDb(r2Slice(bareOut, 24000, 24000), 1000.0, sr, 0.01), 0.0, 0.5, "...and the unbypassed stage is normalised to unity by its own gain");
+    // Its feedback has no capacitor, so no frequency either. The bias was read
+    // a sample late, and the late feedback was less of one the higher the note.
+    for (double hz : {5000.0, 10000.0, 20000.0}) {
+      const std::vector<float> tone = r2Sine(hz, 0.01, 24000, sr);
+      std::vector<float> through(tone.size());
+      bare.reset();
+      for (size_t i = 0; i < tone.size(); ++i) through[i] = bare.process(tone[i]);
+      char flat[120];
+      std::snprintf(flat, sizeof(flat), "...at %.0f Hz as well", hz);
+      checkNear(r2ToneDb(r2Slice(through, 12000, 12000), hz, sr, 0.01), 0.0, 0.1, flat);
+    }
 
     // The coupling network and the cathode bypass do not shape the plate
     // curve, but both setters rebuilt its 2048-point table -- some 330,000
@@ -38527,6 +40677,28 @@ static void testHardwareRound() {
     checkNear(bax.analogMagnitudeDb(30.0), 6.0, 0.05, "setBass(+6) places the pot where the circuit reads +6 dB at 30 Hz");
     bax.setTreble(-4.0f);
     checkNear(bax.analogMagnitudeDb(15000.0), -4.0, 0.05, "setTreble(-4) places it where it reads -4 dB at 15 kHz");
+    // At a rate with no 15 kHz: that folded, to 1 kHz at 8 and 16 kHz, where
+    // the treble pot moves 1 dB, and any setting ran it to its end stop.
+    for (float low : {8000.0f, 11025.0f, 16000.0f, 22050.0f, 32000.0f}) {
+      const double at = std::min(15000.0, 0.47 * low);
+      double worst = 0.0;
+      for (float db : {-6.0f, 3.0f, 9.0f}) {
+        sonore::Baxandall hall;
+        hall.setSampleRate(low);
+        hall.setTreble(db);
+        hall.reset();
+        double sum = 0.0;
+        for (int i = 0; i < 8000; ++i) {
+          const float y = hall.process((float) std::sin(2.0 * kTestPi * at * i / low));
+          if (i >= 4000) sum += (double) y * y;
+        }
+        worst = std::fmax(worst, std::fabs(10.0 * std::log10(sum / 2000.0) - db));
+      }
+      char tl[160];
+      std::snprintf(tl, sizeof(tl), "at %.0f Hz setTreble() reads what it was given at %.0f Hz (%.3f dB off at most)",
+                    (double) low, at, worst);
+      check(worst < 0.05, tl);
+    }
     // Digital == analogue at the pre-warped frequency.
     bax.setBass(8.0f);
     bax.setTreble(5.0f);
@@ -38920,6 +41092,103 @@ static void testLibraryRoundA() {
     }
   }
 
+  // A sweep of a hundredth of a hertz keeps its rate. The phase was a float,
+  // which rounds a step of 2e-7 of a turn: half a cycle on, the shifter and
+  // the chorus, phaser and delay sweeps were a tenth of a radian behind.
+  {
+    const double hz = 0.010657;         // 7.45 of a float's steps between a quarter and half a turn
+    const int half = 2252160;           // half a cycle of it at 48 kHz
+    sonore::FrequencyShifter shifter;
+    shifter.setSampleRate((float) sr);
+    shifter.setShift((float) -hz);
+    sonore::HilbertTransformer<12> pair;
+    pair.design(240.0 / sr);
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.numChannels = 2;
+    auto chorus = std::make_unique<sonore::Chorus>();
+    chorus->prepare(spec);
+    chorus->setRate((float) hz);
+    chorus->setCentreDelay(14.0f);
+    chorus->setDepth(6.0f);
+    chorus->setMix(1.0f);
+    auto delay = std::make_unique<sonore::StereoDelay<>>();
+    delay->prepare(spec);
+    sonore::StereoDelay<>::Parameters dp;
+    dp.timeMs = 100.0f;
+    dp.feedback = 0.0f;
+    dp.modRateHz = (float) hz;
+    dp.modDepthMs = 3.0f;
+    dp.mix = 1.0f;
+    delay->setParameters(dp);
+    auto phaser = std::make_unique<sonore::Phaser>();
+    auto phaserExact = std::make_unique<sonore::PhaserT<double>>();
+    phaser->prepare(spec);
+    phaserExact->prepare(spec);
+    phaser->setRate((float) hz);
+    phaserExact->setRate(hz);
+    double shiftOff = 0.0, chorusOff = 0.0, delayOff = 0.0, phaserOff = 0.0;
+    for (int n = 0; n < half; ++n) {
+      const float x = 0.5f * (float) std::sin(0.25 * kTestPi * (double) (n % 8));
+      float i, q;
+      pair.process(x, i, q);
+      const float shifted = shifter.process(x);
+      // A ramp through a swept delay says where it was read.
+      float cl = (float) n, cr = cl, dl = cl, dr = cl;
+      chorus->process(cl, cr);
+      delay->process(dl, dr);
+      float pl = x, pr = x;
+      phaser->process(pl, pr);
+      double el = (double) x, er = el;
+      phaserExact->process(el, er);
+      if (n < half - 8) continue;
+      const double turn = 2.0 * kTestPi * hz * (double) n / sr;
+      shiftOff = std::max(shiftOff, std::fabs((double) shifted - ((double) i * std::cos(turn) + (double) q * std::sin(turn))));
+      chorusOff = std::max(chorusOff, std::fabs((double) n - (double) cl - 672.0 - 144.0 * std::sin(turn)));
+      delayOff = std::max(delayOff, std::fabs((double) n - (double) dl - 4800.0 - 144.0 * std::sin(turn)));
+      phaserOff = std::max(phaserOff, std::fabs((double) pl - el));
+    }
+    char line[220];
+    std::snprintf(line, sizeof(line), "a sweep of 0.01 Hz is where it should be half a cycle on (shifter off by %.4f, "
+                  "chorus and delay by %.2f and %.2f samples, phaser by %.4f)", shiftOff, chorusOff, delayOff, phaserOff);
+    check(shiftOff < 0.003 && chorusOff < 1.0 && delayOff < 1.0 && phaserOff < 0.003, line);
+  }
+
+  // ...and the plate's. Half a cycle of silence at 0.01 Hz leaves its sweeps
+  // where 1/500 of the time at 5 Hz does, so the same click rings the same.
+  {
+    auto slow = std::make_unique<sonore::PlateReverb>(), fast = std::make_unique<sonore::PlateReverb>();
+    sonore::ProcessSpec spec;
+    spec.sampleRate = sr;
+    spec.numChannels = 2;
+    sonore::PlateReverb::Parameters pp;
+    pp.mix = 1.0f;
+    auto ready = [&](sonore::PlateReverb& plate, float hz, int samples) {
+      plate.prepare(spec);
+      pp.modRateHz = hz;
+      plate.setParameters(pp);
+      for (int n = 0; n < samples; ++n) {
+        float l = 0.0f, r = 0.0f;
+        plate.process(l, r);
+      }
+      pp.modRateHz = 0.01f;
+      plate.setParameters(pp);
+    };
+    ready(*slow, 0.01f, 2400000);
+    ready(*fast, 5.0f, 4800);
+    double peak = 0.0, apart = 0.0;
+    for (int n = 0; n < 24000; ++n) {
+      float a = n == 0 ? 1.0f : 0.0f, ar = a, b = a, br = a;
+      slow->process(a, ar);
+      fast->process(b, br);
+      peak = std::max(peak, (double) std::max(std::fabs(b), std::fabs(br)));
+      apart = std::max(apart, (double) std::max(std::fabs(a - b), std::fabs(ar - br)));
+    }
+    char line[160];
+    std::snprintf(line, sizeof(line), "a plate's sweep of 0.01 Hz keeps its rate too (a click's tail off by %.5f of its peak)", apart / peak);
+    check(peak > 0.0 && apart < 0.01 * peak, line);
+  }
+
   // ── Modulation ──
   {
     sonore::Lfo lfo;
@@ -38943,6 +41212,29 @@ static void testLibraryRoundA() {
     float last = lfo.next();
     for (int i = 1; i < 48000; ++i) { const float s = lfo.next(); if (s != last) { ++changes; last = s; } }
     checkNear(changes, 2.0, 1.0, "sample-and-hold draws one value per cycle");
+    {
+      // Notes of half a cycle, the LFO started again with each.
+      sonore::Lfo fresh, reset;
+      for (sonore::Lfo* l : {&fresh, &reset}) l->setShape(sonore::Lfo::Shape::SampleHold);
+      reset.reset();
+      const float first = fresh.next();
+      check(first != 0.0f && first == reset.next(), "...and its first is there before any reset()");
+      float before = first;
+      int same = 0;
+      for (int note = 0; note < 8; ++note) {
+        fresh.retrigger();
+        const float held = fresh.next();
+        bool steady = true;
+        for (int i = 1; i < 24000; ++i) steady = steady && fresh.next() == held;
+        if (held == before || !steady) ++same;
+        before = held;
+      }
+      check(same == 0, "...and every retrigger() draws another, held for its cycle");
+      fresh.setSeed(77);
+      reset.setSeed(77);
+      const float seeded = fresh.next();
+      check(seeded != before && seeded == reset.next(), "...and a new seed is heard at once");
+    }
     lfo.setShape(sonore::Lfo::Shape::SmoothRandom);
     lfo.reset();
     double stepMax = 0.0;
@@ -39271,6 +41563,19 @@ static void testLibraryRoundB() {
     const double tuned = corrected(440.0, sonore::PitchCorrector::kChromatic, 20.0f);
     checkNear(tuned, 440.0, 0.5, "an in-tune note is left where it is");
     checkNear(g_libCorrector.ratio(), 1.0, 0.002, "...with a ratio of one");
+    // A slow retune comes home all the way: held in a float the ratio stopped
+    // where its steps were under half its last place, 1.5 cents off at 300 ms.
+    {
+      g_libCorrector.setRetune(300.0f);
+      g_libCorrector.reset();
+      for (int i = 0; i < 48000; ++i) g_libCorrector.process((float) (0.5 * std::sin(2.0 * kTestPi * 435.0 * i / sr)));
+      const double sung = 1200.0 * std::log2((double) g_libCorrector.ratio());
+      for (int i = 0; i < 288000; ++i) g_libCorrector.process(0.0f); // twenty time constants
+      const double left = 1200.0 * std::log2((double) g_libCorrector.ratio());
+      char line[160];
+      std::snprintf(line, sizeof(line), "a corrector's 300 ms retune ends on its target (%.1f cents while sung, %.4f left after)", sung, left);
+      check(sung > 15.0 && std::fabs(left) < 0.01, line);
+    }
 
     // At high rates, a low voice. The detector's 2048-sample window holds a
     // 1022-sample period: 47 Hz at 48 kHz, but 94 at 96 and 188 at 192 kHz,
@@ -39338,6 +41643,33 @@ static void testLibraryRoundB() {
                     "shifted by %.2f Hz (worst right/wrong %.1f)",
                     voice.rate / 1000.0, voice.f0, target, offset, worst);
       check(worst > 3.0, line);
+    }
+
+    // A voice that falls to a lower note. The first grain of the longer period
+    // should have begun already, and came in part-way up its window: up to 69%
+    // of the peak in one sample, in one change of four over two octaves.
+    {
+      sonore::PitchCorrector corrector;
+      corrector.setSampleRate(48000.0f);
+      corrector.reset();
+      double phase = 0.0, hz = 99.0, own = 0.0, worst = 0.0, y1 = 0.0, y2 = 0.0, x1 = 0.0, x2 = 0.0;
+      const int note = 19824;
+      for (int i = 0; i < note * 24; ++i) {
+        hz += (((i / note) & 1 ? 395.9 : 99.0) - hz) / 720.0; // legato, 15 ms from note to note
+        phase += hz / 48000.0;
+        phase -= std::floor(phase);
+        double x = 0.0;
+        for (int k = 1; k <= 6; ++k) x += 0.3 * std::sin(2.0 * kTestPi * k * phase + k) / (k * k);
+        const double y = corrector.process((float) x);
+        if (i > 48000) {
+          own = std::max(own, std::fabs(x - 2.0 * x1 + x2));
+          worst = std::max(worst, std::fabs(y - 2.0 * y1 + y2));
+        }
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+      }
+      char line[200];
+      std::snprintf(line, sizeof(line), "a corrected voice falling two octaves never clicks (sharpest bend x%.1f the voice's own)", worst / own);
+      check(worst < 3.0 * own, line);
     }
 
     // With nothing to correct -- noise, which no pitch is detected in -- the
@@ -39470,6 +41802,30 @@ static void testLibraryRoundB() {
     check(aliasTanh4 < -35.0, "...and the documented 4x option holds them 35 dB down");
     check(aliasHard < -20.0, "even a full 15 kHz square holds them 20 dB down at 8x, and the header says why not more");
     check(sonore::Distortion<>::latencySamples() == 28, "...and the 8x oversampler's 28 samples are reported");
+  }
+  // A bias on silence. Every reset() let the oversampler and the DC blocker
+  // step from nothing to where the curve rests, a thump of -4 dBFS at a bias
+  // of 0.5.
+  {
+    using Dist = sonore::Distortion<>;
+    float loudest = 0.0f;
+    for (Dist::Curve curve : {Dist::Curve::Soft, Dist::Curve::Tanh, Dist::Curve::Hard, Dist::Curve::Cubic,
+                              Dist::Curve::Asymmetric, Dist::Curve::Fold})
+      for (float bias : {0.0f, 0.3f, -0.5f})
+        for (float drive : {0.0f, 24.0f}) {
+          Dist d;
+          d.setSampleRate((float) sr);
+          d.setCurve(curve);
+          d.setDrive(drive);
+          for (int i = 0; i < 2000; ++i) d.process(0.5f * (float) std::sin(0.05 * i));
+          d.reset();
+          d.setBias(bias); // after the reset(), and still what it starts from
+          for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(d.process(0.0f)));
+        }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a biased distortion given silence is silent from the first sample after reset() (peak %.3g)",
+                  (double) loudest);
+    check(loudest < 1e-5f, l);
   }
   // A band bypassed while loud, then un-bypassed once the signal had dropped
   // 40 dB: its detectors had stopped at the bypass, and the band came back
@@ -40532,6 +42888,106 @@ static void testEqStaysOnTarget() {
   auto analogueDb = [](Shape shape, double f, double hz, double q, double gainDb) {
     return 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, f / hz, q, std::pow(10.0, gainDb / 20.0)));
   };
+  // Every tenth of a dB from -24 to +24: near the prototype at each, and never
+  // a jump from one to the next. The choice between the designs was made at
+  // eight frequencies, and a cut's misplaced zeros fell between two of them: a
+  // 14 kHz Q 3 -18 dB bell played -31 dB at 13.2 kHz where the analogue one is
+  // -15, and automated past the gain where the choice turned, it jumped 24 dB.
+  // High shelves missed by up to 12 dB and jumped 6.
+  for (Shape shape : {Shape::Bell, Shape::LowShelf, Shape::HighShelf}) {
+    constexpr int kPoints = 60;
+    double worst = 0.0, jump = 0.0;
+    for (double sr : {44100.0, 48000.0, 96000.0})
+      for (float hz : {200.0f, 3000.0f, 8000.0f, 12000.0f, 14000.0f, 18000.0f})
+        for (float q : {0.5f, 0.7071f, 1.0f, 1.42f}) {
+          double phi[kPoints], x[kPoints], last[kPoints];
+          for (int k = 0; k < kPoints; ++k) {
+            const double f = 1000.0 * std::pow(20.0, (double) k / (kPoints - 1));
+            x[k] = f / hz;
+            phi[k] = std::pow(std::sin(kTestPi * f / sr), 2.0);
+          }
+          for (int g = -240; g <= 240; ++g) {
+            double c[5];
+            sonore::eqdetail::designCoefficients(shape, hz, q, 0.1f * (float) g, (float) sr, true, c);
+            const double gain = std::pow(10.0, 0.1 * g / 20.0);
+            for (int k = 0; k < kPoints; ++k) {
+              const double h = 10.0 * std::log10(sonore::eqdetail::biquadMag2(c[0], c[1], c[2], c[3], c[4], phi[k]));
+              worst = std::max(worst, std::fabs(h - 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, x[k], q, gain))));
+              if (g > -240) jump = std::max(jump, std::fabs(h - last[k]));
+              last[k] = h;
+            }
+          }
+        }
+    char l[200];
+    std::snprintf(l, sizeof(l), "a %s swept from -24 to +24 dB stays near its prototype and never jumps (%.2f dB off at most, "
+                  "%.2f per tenth of a dB)", shape == Shape::Bell ? "bell" : shape == Shape::LowShelf ? "low shelf" : "high shelf",
+                  worst, jump);
+    check(worst < 3.0 && jump < 0.3, l);
+  }
+  // The far corners of what a band accepts: every design in use is finite and
+  // stable. At a tiny Q and a gain past 145 dB the matched shelf is NaN, and
+  // mixed with the others, at no weight at all, it made the band NaN.
+  {
+    int bad = 0;
+    for (Shape shape : {Shape::Bell, Shape::LowShelf, Shape::HighShelf})
+      for (float q : {0.05f, 0.08f, 0.2f, 0.7071f, 20.0f})
+        for (float hz : {10.0f, 1200.0f, 12000.0f, 19000.0f})
+          for (float gainDb : {-200.0f, -170.0f, -60.0f, 0.0f, 60.0f, 170.0f, 200.0f}) {
+            double c[5];
+            sonore::eqdetail::designCoefficients(shape, hz, q, gainDb, 44100.0f, true, c);
+            if (!(std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]) && std::fabs(c[4]) < 1.0 &&
+                  std::fabs(c[3]) < 1.0 + c[4]))
+              ++bad;
+          }
+    char l[160];
+    std::snprintf(l, sizeof(l), "a bell or a shelf is finite and stable at any Q and any gain up to 200 dB (%d of 420 are not)", bad);
+    check(bad == 0, l);
+  }
+  // Out of linear phase and into silence. The biquads stand still while the FIR
+  // plays, and came back ringing with what they held when it was switched on,
+  // however long ago: 0.9 of full scale.
+  {
+    auto eq = std::make_unique<sonore::ParametricEq<1>>();
+    eq->setSampleRate(48000.0f);
+    sonore::ParametricEq<1>::Band band;
+    band.enabled = true;
+    band.hz = 60.0f;
+    band.gainDb = 9.0f;
+    band.q = 2.0f;
+    eq->setBand(0, band, true);
+    auto tone = [&] {
+      for (int i = 0; i < 12000; ++i) eq->process(0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+    };
+    tone();
+    eq->setLinearPhase(511);
+    tone();
+    for (int i = 0; i < 4800; ++i) eq->process(0.0f);
+    eq->setLinearPhase(0);
+    float loudest = 0.0f;
+    for (int i = 0; i < 4800; ++i) loudest = std::max(loudest, std::fabs(eq->process(0.0f)));
+    char l[160];
+    std::snprintf(l, sizeof(l), "an eq taken out of linear phase in silence stays silent (peak %.3g)", (double) loudest);
+    check(loudest == 0.0f, l);
+  }
+  // A band lands at every rate. In float the glide to Q 10 stops 1.1e-4 short at
+  // 192 kHz, "settled" asked for 1e-4, and the band was designed again every 16
+  // samples for good. Landed, its curve is the one a snapped band has.
+  {
+    sonore::ParametricEq<1> glided, snapped;
+    sonore::ParametricEq<1>::Band band;
+    band.enabled = true;
+    band.hz = 9000.0f;
+    band.gainDb = 12.0f;
+    for (auto* eq : {&glided, &snapped}) {
+      eq->setSampleRate(384000.0f);
+      band.q = 1.0f;
+      eq->setBand(0, band, true);
+      band.q = 10.0f;
+      eq->setBand(0, band, eq == &snapped);
+    }
+    for (int i = 0; i < 384000; ++i) glided.process(0.0f);
+    check(glided.magnitudeDb(9300.0f) == snapped.magnitudeDb(9300.0f), "a band gliding to Q 10 at 384 kHz lands on it");
+  }
   {
     sonore::Biquad b;
     b.setSampleRate(44100.0f);
@@ -40641,6 +43097,11 @@ static void testBagText() {
   const std::string json = sonore::bagToJson(bag);
   check(json.find("blob") == std::string::npos && json.find("name") != std::string::npos,
         "and only the text reaches the page");
+  sonore::StateBag notes;
+  notes.setString("notes", "Verse: dry\nChorus: wide");
+  notes.setString("script", "x = 1;\r\n");
+  check(sonore::bagToJson(notes) == "{'notes':'Verse: dry\\nChorus: wide','script':'x = 1;\\r\\n'}",
+        "text of several lines is text, and reaches it with its line breaks");
 }
 
 // A rate of 0, or a negative one, which these setSampleRate()s took as given
@@ -41602,6 +44063,71 @@ static void testGainControlsGlide() {
                 "(x%.2f x%.2f x%.2f x%.2f x%.2f x%.2f)", fetIn, vcaThr, vcaMake, optoMake, exThr, tsLevel);
   check(fetIn < 1.5 && vcaThr < 1.5 && vcaMake < 1.5 && optoMake < 1.5 && exThr < 1.5 && tsLevel < 1.5, l);
 
+  // A screamer's tone weighs a clipped low note against its harmonics: from
+  // one end to the other in one sample was 14 times the note's own bend.
+  {
+    double worst = 0.0;
+    for (int phase = 0; phase < 8; ++phase) {
+      ts->setLevel(0.5f);
+      ts->setTone(0.0f);
+      ts->reset();
+      double own = 0.0, atTurn = 0.0, y1 = 0.0, y2 = 0.0;
+      const int turned = 24000 + phase * 60;
+      for (int n = 0; n < 48000; ++n) {
+        if (n == turned) ts->setTone(1.0f);
+        const double y = ts->process(0.4f * (float) std::sin(2.0 * kTestPi * 100.0 * n / sr)), bend = std::fabs(y - 2.0 * y1 + y2);
+        y2 = y1;
+        y1 = y;
+        if ((n > 12000 && n < turned) || n > 40000) own = std::max(own, bend);
+        else if (n >= turned && n < turned + 9600) atTurn = std::max(atTurn, bend);
+      }
+      worst = std::max(worst, atTurn / own);
+    }
+    std::snprintf(l, sizeof(l), "a screamer's tone glides (sharpest bend x%.1f the note's own)", worst);
+    check(worst < 2.0, l);
+  }
+
+  // A glide lands, in float as in double. The last steps are too small to move
+  // a float: it stopped 5e-4 short of -30 dB at 48 kHz, and a compressor or a
+  // passive eq whose control had moved once worked at gliding until its reset.
+  {
+    struct Move { float from, to; };
+    int missed = 0;
+    for (float rate : {44100.0f, 48000.0f, 192000.0f, 384000.0f})
+      for (const Move& m : {Move{-20.0f, -30.0f}, Move{-18.0f, -18.1f}, Move{0.5f, 1.0f}, Move{0.0f, 6.0f}, Move{6.0f, 0.0f}}) {
+        sonore::Glide g;
+        g.setSampleRate(rate);
+        g.set(m.from);
+        g.next();
+        g.set(m.to);
+        for (int i = 0; i < (int) (0.5f * rate); ++i) g.next();
+        if (g.now != m.to) ++missed;
+      }
+    std::snprintf(l, sizeof(l), "a glide lands exactly on its target within half a second at every rate (%d of 20 did not)", missed);
+    check(missed == 0, l);
+  }
+
+  // ...and gets there without a step. A float glide of a vibrato's read point
+  // stalls half a sample short of 3605 at 192 kHz, and took that half in one
+  // go: a click a sixth of a second after the knob.
+  {
+    sonore::Glide g;
+    g.setSampleRate(192000.0f, 20.0f);
+    g.set(1801.0f);
+    g.next();
+    g.set(3605.0f);
+    // The last one is the millionth of the target it lands from, 0.0036.
+    float was = g.now, last = 1e9f, grew = 0.0f;
+    for (int i = 0; i < 96000; ++i) {
+      const float step = g.next() - was;
+      was = g.now;
+      grew = std::max(grew, step - last);
+      last = step;
+    }
+    std::snprintf(l, sizeof(l), "a glide's steps only get smaller on the way in (grew by at most %.5f), and it lands", (double) grew);
+    check(grew < 0.005f && g.now == 3605.0f, l);
+  }
+
   // ...and land after reset(), as before the first process(). The FET's
   // reset() left its input and output gliding, so a compressor reset and set
   // again glided in from its old knobs where a fresh one landed: two renders
@@ -41675,6 +44201,45 @@ static void testGainControlsGlide() {
                   "VCA, expander and upward ratios, the upward largest boost and a multiband ratio glide "
                   "(x%.2f x%.2f x%.2f x%.2f x%.2f)", vcaRatio, exRatio, upRatio, upMax, mbRatio);
     check(vcaRatio < 1.5 && exRatio < 1.5 && upRatio < 1.5 && upMax < 1.5 && mbRatio < 1.5, l);
+  }
+
+  // A band's bypass and solo pressed while it plays. Both were read as they
+  // stood on every sample: a band 20 dB down stepped the output by all of it.
+  // Settled, a bypassed band is at unity and the bands a solo mutes are gone.
+  {
+    sonore::ProcessSpec mspec{};
+    mspec.sampleRate = sr;
+    mspec.numChannels = 2;
+    double worst = 0.0;
+    bool settled = true;
+    for (int way = 0; way < 2; ++way) {
+      auto mb = std::make_unique<sonore::MultibandDynamics<3>>();
+      mb->prepare(mspec);
+      sonore::MultibandDynamics<3>::BandSettings band;
+      band.thresholdDb = -30.0f;
+      band.ratio = 4.0f;
+      for (int b = 0; b < 3; ++b) mb->setBand(b, band);
+      double natural = 0.0, after = 0.0;
+      float prev = 0.0f;
+      for (int n = 0; n < 96000; ++n) {
+        // On at a crest of the tone, off half a second later.
+        if (n == 48200 || n == 72200) {
+          sonore::MultibandDynamics<3>::BandSettings pressed = band;
+          (way == 0 ? pressed.bypass : pressed.solo) = n == 48200;
+          mb->setBand(way == 0 ? 0 : 2, pressed); // the tone's own band, or the top one alone
+        }
+        float a = 0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * n / sr), c = a;
+        mb->process(a, c);
+        const double step = std::fabs(a - prev);
+        prev = a;
+        if (n >= 40000 && n < 48200) natural = std::max(natural, step);
+        if (n >= 48200) after = std::max(after, step);
+        if (n == 72100) settled = settled && (way == 0 ? mb->gainChangeDb(0) == 0.0f : std::fabs(a) < 1e-4f);
+      }
+      worst = std::max(worst, way == 0 ? after / (0.5 * 2.0 * kTestPi * 60.0 / sr) : after / natural);
+    }
+    std::snprintf(l, sizeof(l), "a multiband band's bypass and solo fade in and out (largest step x%.2f)", worst);
+    check(worst < 1.5 && settled, l);
   }
 
   // The distortion's drive, turned from clean to 40 dB on a low note: the
@@ -42112,6 +44677,94 @@ static void testTurnedWhilePlaying() {
     std::snprintf(msg, sizeof(msg), "nor does a first-order filter, which has half as much to remember (%.2f)", loud);
     check(loud < 0.5f, msg);
 
+    // The tone networks, all their knobs at once and often to a stop. What
+    // the filter held for the old setting was a spike at the new one, and at a
+    // stop it never died away: there was a pole all but on the circle.
+    for (int which = 0; which < 2; ++which) {
+      sonore::Baxandall bax;
+      sonore::ToneStack stack;
+      bax.setSampleRate(48000.0f);
+      stack.setSampleRate(48000.0f);
+      const auto run = [&](float x) { return which == 0 ? bax.process(x) : stack.process(x); };
+      uint32_t seed = 3;
+      const auto pot = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t pick = seed >> 16;
+        return pick % 4 == 0 ? 0.0f : pick % 4 == 1 ? 1.0f : (float) (pick % 1000) / 999.0f;
+      };
+      loud = 0.0f;
+      float left = 0.0f;
+      for (int round = 0; round < 40; ++round) {
+        for (int i = 0; i < 9000; ++i) {
+          if (i % 1500 == 0) {
+            const float a = pot(), b = pot(), c = pot();
+            bax.setBassPot(a);
+            bax.setTreblePot(b);
+            stack.setBass(a);
+            stack.setMid(b);
+            stack.setTreble(c);
+          }
+          seed = seed * 1664525u + 1013904223u;
+          const float x = 0.45f * (float) std::sin(0.0104720 * i) + 0.05f * (float) (int32_t) seed / 2147483648.0f;
+          loud = std::fmax(loud, std::fabs(run(x)));
+        }
+        for (int i = 0; i < 48000; ++i) {
+          const float y = std::fabs(run(0.0f));
+          if (i >= 38400) left = std::fmax(left, y);
+        }
+      }
+      std::snprintf(msg, sizeof(msg), "nor %s (%.2f), and nothing goes on into the silence after it (%.1e)",
+                    which == 0 ? "a Baxandall" : "a tone stack", loud, left);
+      check(loud < (which == 0 ? 5.0f : 0.8f) && left < 1e-5f, msg);
+    }
+
+    // A knob drawn from one end to the other in a second, a little of it every
+    // block. The output's sharpest bend at a turn, against its sharpest between
+    // two: a control that lands in one sample ticks at every block.
+    const auto drawn = [&](const char* what, bool hits, auto process, auto turn) {
+      double at = 0.0, between = 0.0, y1 = 0.0, y2 = 0.0;
+      for (int i = 0; i < 96000; ++i) {
+        if (i >= 48000 && i % 512 == 0) turn((float) (i - 48000) / 48000.0f);
+        const double hit = std::fmod(i / 48000.0, 0.5);
+        const float x = hits ? (float) (0.5 * std::exp(-hit * 5.0) * std::sin(2.0 * kTestPi * 80.0 * i / 48000.0))
+                             : 0.4f * (float) std::sin(2.0 * kTestPi * 110.0 * i / 48000.0);
+        const double y = process(x), bend = std::fabs(y - 2.0 * y1 + y2);
+        y2 = y1;
+        y1 = y;
+        if (i < 48600 || (hits && i % 24000 < 600)) continue; // the strokes themselves
+        if (i % 512 < 3) at = std::max(at, bend);
+        else if (i % 512 > 200) between = std::max(between, bend);
+      }
+      std::snprintf(msg, sizeof(msg), "%s turned a little every block does not tick (bend x%.1f)", what, at / between);
+      check(at < 3.0 * between, msg);
+    };
+    {
+      sonore::TransientShaper attack, sustain;
+      attack.setSampleRate(48000.0f);
+      sustain.setSampleRate(48000.0f);
+      drawn("a transient shaper's attack", true, [&](float x) { return attack.process(x); }, [&](float v) { attack.setAttack(v); });
+      drawn("a transient shaper's sustain", true, [&](float x) { return sustain.process(x); }, [&](float v) { sustain.setSustain(v); });
+      sonore::Baxandall bax;
+      bax.setSampleRate(48000.0f);
+      bax.setBassPot(0.0f);
+      drawn("a Baxandall's bass", false, [&](float x) { return bax.process(x); }, [&](float v) { bax.setBassPot(v); });
+      sonore::FormantFilter vowel;
+      vowel.setSampleRate(48000.0f);
+      drawn("a formant filter's vowel", false, [&](float x) { return vowel.process(x); }, [&](float v) { vowel.setVowel(4.0f * v); });
+    }
+
+    // A tube's circuit is a new idle point. Before anything has played, that
+    // is where it starts, and not on the way there from the default one.
+    {
+      auto tube = std::make_unique<sonore::TubeStage>();
+      tube->setSampleRate(48000.0f);
+      tube->setCircuit(250.0f, 220.0f, 2.7f);
+      float thump = 0.0f;
+      for (int i = 0; i < 4800; ++i) thump = std::fmax(thump, std::fabs(tube->process(0.0f)));
+      std::snprintf(msg, sizeof(msg), "a tube given its circuit before it plays starts in silence (%.4f)", thump);
+      check(thump < 1e-4f, msg);
+    }
+
     sonore::LinkwitzRiley split;
     split.setSampleRate(48000.0f);
     split.setCrossover(40.0f);
@@ -42153,6 +44806,20 @@ static void testTurnedWhilePlaying() {
     std::snprintf(msg, sizeof(msg), "a ringing mode retuned goes on ringing as loud as it was (%.2f)", rings);
     check(rings > 0.7f && rings < 1.1f, msg);
 
+    // Modes taken away and given back: what they rang with is long gone.
+    bar.reset();
+    bar.setNumModes(2);
+    bar.setMode(1, 440.0f, 5.0f, 1.0f);
+    bar.process(1.0f);
+    for (int i = 0; i < 100; ++i) bar.process(0.0f);
+    bar.setNumModes(0);
+    for (int i = 0; i < 48000; ++i) bar.process(0.0f);
+    bar.setNumModes(2);
+    rings = 0.0f;
+    for (int i = 0; i < 4800; ++i) rings = std::fmax(rings, std::fabs(bar.process(0.0f)));
+    std::snprintf(msg, sizeof(msg), "modes switched on again do not ring on from before (%.2f)", rings);
+    check(rings < 1e-6f, msg);
+
     static sonore::TapeSaturator tape;
     tape.setSampleRate(48000.0f);
     loud = turned([&](float x) { return tape.process(x); },
@@ -42178,6 +44845,131 @@ static void testTurnedWhilePlaying() {
     float heard = 0.0f;
     for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(toggled.process(0.0f)));
     check(heard < 1e-6f, "a band that is switched on does not finish what it was playing when it went off");
+
+    // Nor one left standing while linear phase did its work.
+    for (int i = 0; i < 9600; ++i) toggled.process((float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+    toggled.setLinearPhase(1024);
+    for (int i = 0; i < 48000; ++i) toggled.process(0.0f);
+    toggled.setLinearPhase(0);
+    heard = 0.0f;
+    for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(toggled.process(0.0f)));
+    std::snprintf(msg, sizeof(msg), "nor does an EQ coming back from linear phase (%.3f)", heard);
+    check(heard < 1e-6f, msg);
+
+    // The dynamic EQ's bands as those of the other one: off, then on in
+    // silence; and off while it plays is a fade, not a step.
+    {
+      sonore::DynamicEq<1> dynamic;
+      sonore::DynamicEq<1>::Band band;
+      band.enabled = true;
+      band.staticGainDb = 12.0f;
+      band.hz = 60.0f;
+      band.q = 8.0f;
+      dynamic.setSampleRate(48000.0f);
+      dynamic.setBand(0, band);
+      dynamic.reset();
+      float last = 0.0f, step = 0.0f;
+      const auto play = [&](int from, int to) {
+        for (int i = from; i < to; ++i) {
+          const float y = dynamic.process(0.25f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0));
+          step = std::fmax(step, std::fabs(y - last));
+          last = y;
+        }
+      };
+      play(0, 9800); // to a crest
+      band.enabled = false;
+      dynamic.setBand(0, band);
+      play(9800, 14400);
+      for (int i = 0; i < 48000; ++i) dynamic.process(0.0f);
+      band.enabled = true;
+      dynamic.setBand(0, band);
+      heard = 0.0f;
+      for (int i = 0; i < 4800; ++i) heard = std::fmax(heard, std::fabs(dynamic.process(0.0f)));
+      std::snprintf(msg, sizeof(msg), "a dynamic EQ band fades out (steps of %.3f) and comes back silent (%.3f)", step, heard);
+      check(step < 0.02f && heard < 1e-6f, msg);
+    }
+
+    // Its gain and Q dragged, one setBand() a block, are the other EQ's drag:
+    // each call used to land in one sample, a click at every block. And a ratio
+    // turned to 1 lets go of the reduction instead of dropping it.
+    {
+      using Dynamic = sonore::DynamicEq<1>;
+      using Static = sonore::ParametricEq<1>;
+      // The sharpest bend (second difference) of a 60 Hz tone from 0.4 s on.
+      const auto bend = [](auto& eq, auto&& atBlock) {
+        double sharpest = 0.0, y1 = 0.0, y2 = 0.0;
+        for (int i = 0; i < 72000; ++i) {
+          if (i % 512 == 0) atBlock(eq, i / 48000.0);
+          const double y = eq.process(0.5f * (float) std::sin(2.0 * kTestPi * 60.0 * i / 48000.0 + 0.7));
+          if (i > 19200) sharpest = std::fmax(sharpest, std::fabs(y - 2.0 * y1 + y2));
+          y2 = y1;
+          y1 = y;
+        }
+        return sharpest;
+      };
+      for (bool q : {false, true}) {
+        const auto drag = [q](double t, float& gainDb, float& quality) {
+          const double way = std::min(1.0, std::max(0.0, t - 0.4));
+          gainDb = q ? 9.0f : (float) (24.0 * way - 12.0);
+          quality = q ? (float) (0.3 * std::pow(30.0, way)) : 1.0f;
+        };
+        Dynamic moved;
+        Static reference;
+        moved.setSampleRate(48000.0f);
+        reference.setSampleRate(48000.0f);
+        Dynamic::Band d;
+        d.enabled = true;
+        d.hz = 80.0f;
+        const double got = bend(moved, [&](Dynamic& eq, double t) {
+          drag(t, d.staticGainDb, d.q);
+          eq.setBand(0, d);
+        });
+        const double want = bend(reference, [&](Static& eq, double t) {
+          Static::Band s;
+          s.enabled = true;
+          s.hz = 80.0f;
+          drag(t, s.gainDb, s.q);
+          eq.setBand(0, s);
+        });
+        std::snprintf(msg, sizeof(msg), "a dynamic EQ band's %s dragged bends a bass note as ParametricEq does (%.5f, %.5f)",
+                      q ? "Q" : "gain", got, want);
+        check(got < 1.1 * want, msg);
+      }
+
+      Dynamic eq, set;
+      eq.setSampleRate(48000.0f);
+      set.setSampleRate(48000.0f);
+      Dynamic::Band d;
+      d.enabled = true;
+      d.hz = 80.0f;
+      d.ratio = 4.0f;
+      d.thresholdDb = -30.0f;
+      d.rangeDb = 18.0f;
+      float reduction = 0.0f;
+      const double released = bend(eq, [&](Dynamic& e, double t) {
+        if (t >= 1.0 && d.ratio != 1.0f) {
+          reduction = e.gainDb(0);
+          d.ratio = 1.0f;
+        }
+        e.setBand(0, d);
+      });
+      std::snprintf(msg, sizeof(msg), "a ratio turned to 1 lets go of %.1f dB in a glide (sharpest bend %.4f)", reduction, released);
+      check(reduction < -6.0f && released < 0.02, msg);
+
+      // What a glide lands on is what a band set before audio is.
+      d.hz = 1234.5f;
+      d.staticGainDb = -7.0f;
+      d.q = 3.0f;
+      eq.setBand(0, d);
+      set.setBand(0, d);
+      for (int i = 0; i < 48000; ++i) eq.process(0.0f);
+      float apart = 0.0f;
+      for (int i = 0; i < 4800; ++i) {
+        const float x = 0.5f * (float) std::sin(0.1 * i);
+        apart = std::fmax(apart, std::fabs(eq.process(x) - set.process(x)));
+      }
+      check(apart < 1e-7f, "a dynamic EQ band that has landed plays as one set there before the audio");
+    }
   }
   { // Synced at a whole ratio, the slave wraps in the very sample it is reset in.
     sonore::HardSyncOscillator synced;
@@ -42484,6 +45276,95 @@ static void testSampleKinds() {
             deep("fl64", 64, {0x3f, 0xe0, 0, 0, 0, 0, 0, 0, 0xbf, 0xe0, 0, 0, 0, 0, 0, 0,
                               0x3f, 0xd0, 0, 0, 0, 0, 0, 0}),
         "and float, which is what an editor saves its own work in");
+
+  // A take nobody finished: a recorder writes its lengths when it stops, and
+  // a crash leaves them at 0. Such a WAV opened, said yes, and had no audio.
+  // Empty files that ARE finished stay empty, whatever follows the sound.
+  {
+    const auto framesOf = [&](const std::vector<uint8_t>& bytes) {
+      const std::string file = writeBytes("sonore-unfinished.wav", bytes);
+      sonore::WavData whole;
+      sonore::AudioFileReader reader;
+      const int all = sonore::readAudioFile(file.c_str(), &whole) ? (int) whole.numFrames() : -1;
+      const int parts = reader.open(file.c_str()) ? (int) reader.numFrames() : -1;
+      std::vector<float> streamed((size_t) ((std::max)(all, parts) + 1));
+      const bool same = parts != all || parts <= 0 || (reader.read(0, streamed.data(), (size_t) parts) == (size_t) parts &&
+                                       std::equal(whole.samples.begin(), whole.samples.end(), streamed.begin()));
+      reader.close();
+      std::remove(file.c_str());
+      return same ? std::make_pair(all, parts) : std::make_pair(-2, -2);
+    };
+    const auto text = [](std::vector<uint8_t>& to, const char* t) { while (*t) to.push_back((uint8_t) *t++); };
+    std::vector<uint8_t> sound;
+    for (int i = 0; i < 1000; ++i) sound.insert(sound.end(), {(uint8_t) i, (uint8_t) (i >> 3)});
+    std::vector<uint8_t> note;
+    text(note, "note");
+    put32le(note, 6);
+    text(note, "ABCDEF");
+
+    // `extra` follows the sound; `riff` of 1 means the length it really has.
+    const auto wav = [&](uint32_t riff, uint32_t length, const std::vector<uint8_t>& audio,
+                         const std::vector<uint8_t>& extra) {
+      std::vector<uint8_t> w;
+      text(w, "RIFF"); put32le(w, 0); text(w, "WAVEfmt "); put32le(w, 16);
+      w.insert(w.end(), {1, 0, 1, 0}); put32le(w, 48000); put32le(w, 96000); w.insert(w.end(), {2, 0, 16, 0});
+      text(w, "data"); put32le(w, length);
+      w.insert(w.end(), audio.begin(), audio.end());
+      w.insert(w.end(), extra.begin(), extra.end());
+      const uint32_t outer = riff == 1 ? (uint32_t) w.size() - 8 : riff;
+      for (int i = 0; i < 4; ++i) w[(size_t) (4 + i)] = (uint8_t) (outer >> (8 * i));
+      return w;
+    };
+    const std::pair<int, int> full(1000, 1000), none(0, 0);
+    check(framesOf(wav(36, 0, sound, {})) == full && framesOf(wav(0, 0, sound, {})) == full &&
+              framesOf(wav(0xffffffffu, 0, sound, {})) == full && framesOf(wav(36, 0xffffffffu, sound, {})) == full,
+          "a WAV whose length was still 0 has the audio that is in it, whole and streamed");
+    check(framesOf(wav(1, 0, {}, {})) == none && framesOf(wav(1, 0, {}, note)) == none &&
+              framesOf(wav(1, 2000, sound, note)) == full,
+          "...an empty one stays empty, and what follows the sound is no sound");
+
+    const auto wide = [&](uint32_t riff, uint32_t length, const std::vector<uint8_t>& audio,
+                          const std::vector<uint8_t>& extra) {
+      std::vector<uint8_t> w;
+      text(w, "RF64"); put32le(w, 0xffffffffu); text(w, "WAVEds64"); put32le(w, 28);
+      for (const uint32_t v : {riff, 0u, length, 0u, length / 2, 0u, 0u}) put32le(w, v);
+      text(w, "fmt "); put32le(w, 16);
+      w.insert(w.end(), {1, 0, 1, 0}); put32le(w, 48000); put32le(w, 96000); w.insert(w.end(), {2, 0, 16, 0});
+      text(w, "data"); put32le(w, 0xffffffffu);
+      w.insert(w.end(), audio.begin(), audio.end());
+      w.insert(w.end(), extra.begin(), extra.end());
+      return w;
+    };
+    check(framesOf(wide(0, 0, sound, {})) == full && framesOf(wide(72 + 14, 0, {}, note)) == none,
+          "...and an RF64 the same, by the length in its ds64");
+
+    const auto aiff = [&](uint32_t form, uint32_t length, uint32_t frames, const std::vector<uint8_t>& audio,
+                          const std::vector<uint8_t>& extra) {
+      std::vector<uint8_t> a;
+      const auto be = [&](uint32_t v) { for (int i = 3; i >= 0; --i) a.push_back((uint8_t) (v >> (8 * i))); };
+      text(a, "FORM"); be(0); text(a, "AIFFCOMM"); be(18);
+      a.insert(a.end(), {0, 1}); be(frames);
+      a.insert(a.end(), {0, 16, 0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0});
+      text(a, "SSND"); be(length); be(0); be(0);
+      a.insert(a.end(), audio.begin(), audio.end());
+      a.insert(a.end(), extra.begin(), extra.end());
+      const uint32_t outer = form == 1 ? (uint32_t) a.size() - 8 : form;
+      for (int i = 0; i < 4; ++i) a[(size_t) (4 + i)] = (uint8_t) (outer >> (24 - 8 * i));
+      return a;
+    };
+    std::vector<uint8_t> remark;
+    text(remark, "ANNO");
+    remark.insert(remark.end(), {0, 0, 7, 0xd0});
+    remark.insert(remark.end(), 2000, (uint8_t) 'x');
+    check(framesOf(aiff(0xffffffffu, 0xffffffffu, 0, sound, {})) == full &&
+              framesOf(aiff(1, 2008, 0, sound, remark)) == full,
+          "an AIFF whose count of frames was still 0 has what its sound chunk holds, streamed too");
+    check(framesOf(aiff(46, 0, 0, sound, {})) == full && framesOf(aiff(46, 8, 0, sound, {})) == full &&
+              framesOf(aiff(0, 0, 0, sound, {})) == full,
+          "...also when that chunk's length was");
+    check(framesOf(aiff(1, 8, 0, {}, remark)) == none && framesOf(aiff(1, 2008, 5000, sound, remark)) == full,
+          "...and the text after the sound is never played");
+  }
 }
 
 /** An export over the last one, which a disk with no room must not cost. */
@@ -42781,6 +45662,28 @@ static void testKernTables() {
     if (face.load(font.build())) face.kerning(4, 5);
   }
   check(true, "a table cut short is read no further");
+}
+
+// Webdings, Wingdings and the like: a Windows symbol table, which holds what
+// is typed as "4" at U+F034. Nothing typed found a glyph.
+static void testSymbolFont() {
+  using namespace sonore::gfx;
+  std::printf("\n[gfx symbol fonts]\n");
+  TestFont font;
+  for (int i = 0; i < 3; ++i) font.glyphs.push_back(TestFont::shape({{0, 0}, {600, 0}, {0, 400}}));
+  const auto glyphs = [&](const std::vector<TestFont::Map>& maps) {
+    font.maps(maps);
+    Typeface face;
+    if (!face.load(font.build())) return std::string("refused");
+    std::string out;
+    for (const uint32_t c : {0x34u, 0xF034u, 0x35u, 0x134u}) out += std::to_string(face.glyphForChar(c)) + " ";
+    return out;
+  };
+  check(glyphs({{3, 0, 4, 0xF034, 1}}) == "1 1 0 0 ", "\"4\" finds a symbol font's glyph at U+F034, and only it");
+  check(glyphs({{3, 0, 12, 0xF034, 1}}) == "1 1 0 0 ", "...in the other table format too");
+  check(glyphs({{3, 0, 4, 0x34, 2}}) == "2 0 0 0 ", "one that has the character itself uses that");
+  check(glyphs({{3, 0, 4, 0xF034, 1}, {3, 1, 4, 0xF034, 2}}) == "0 2 0 0 ",
+        "and a font with a Unicode table has only what that says");
 }
 
 static void testGlyphParts() {
@@ -44657,6 +47560,44 @@ static void testGoneWhileHeld() {
     router.mouseMove({110, 110});
     router.mouseUp({110, 110});
     check(!slot && root.children().size() == 1, "a slot that goes as it is dropped on is dropped on no more");
+    // What a slot is told of stays as it was, whatever it does about it: the
+    // page may be built anew, and what was dragged goes with it.
+    struct Listener : Component {
+      std::function<void(const DragSource&)> onEnter, onExit;
+      int enters = 0, moves = 0, exits = 0;
+      bool isInterestedInDrag(const DragSource&) override { return true; }
+      void itemDragEnter(const DragSource& s) override { ++enters; if (onEnter) onEnter(s); }
+      void itemDragMove(const DragSource&, Point) override { ++moves; }
+      void itemDragExit(const DragSource& s) override { ++exits; if (onExit) onExit(s); }
+    } left, right;
+    left.setBounds({60, 100, 40, 50});
+    right.setBounds({100, 100, 50, 50});
+    root.addChild(&left);
+    root.addChild(&right);
+    auto card = std::make_unique<Component>();
+    card->setBounds({60, 0, 50, 50});
+    root.addChild(card.get());
+    std::string read;
+    right.onEnter = [&](const DragSource& s) { card.reset(); read = s.description; };
+    router.mouseDown({70, 10});
+    router.startDrag("a preset with a name of some length", card.get(), {70, 10});
+    router.mouseMove({110, 110});
+    check(!card && read == "a preset with a name of some length" && right.moves == 0,
+          "a slot that deletes what is dragged over it can still read what it was");
+    router.mouseUp({110, 110});
+    // Cancelled by the slot it leaves, it comes to no other.
+    right.onEnter = nullptr;
+    right.enters = right.exits = 0;
+    left.onExit = [&](const DragSource&) { router.cancelDrag(); };
+    router.mouseDown({10, 10});
+    router.startDrag("a preset", &source, {10, 10});
+    router.mouseMove({70, 110});
+    router.mouseMove({110, 110});
+    check(left.enters == 1 && left.exits == 1 && right.enters == 0 && !router.dragTarget(),
+          "a drag cancelled by the slot it leaves is left once, and enters no other");
+    router.mouseUp({110, 110});
+    root.removeChild(&left);
+    root.removeChild(&right);
     for (const bool wheel : {false, true}) {
       slot = std::make_unique<Slot>();
       slot->setBounds({100, 100, 50, 50});
@@ -45161,6 +48102,7 @@ int main() {
   std::printf("Sonore SDK tests\n\n");
   testSdkVersion();
   testBridgeLocale();
+  testLongDecimalPoint();
   testBridgeParamShape();
   testMeterRecovers();
   testMeterMovement();
@@ -45181,6 +48123,7 @@ int main() {
   testFilesOutOfOrder();
   testHeardAndMended();
   testSaidAndMeasured();
+  testSymbolFont();
   testGlyphParts();
   testKernTables();
   testGfxTextSelection();
@@ -45212,6 +48155,8 @@ int main() {
   testModMatrix();
   testNoteModulation();
   testVoiceAddressing();
+  testVoiceExpression();
+  testVoiceNoteEnds();
   testMpeBendRangeAnnouncements();
   testVoiceManagerFootprint();
   testNoteState();

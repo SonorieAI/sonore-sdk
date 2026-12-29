@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -362,9 +363,68 @@ static int listenersRemoved() {
   return (ok ? 0 : 1) + (told ? 0 : 1);
 }
 
+static int g_bypassTold = 0;
+static void bypassTold(void*, AudioUnit, AudioUnitPropertyID property, AudioUnitScope, AudioUnitElement) {
+  if (property == kAudioUnitProperty_BypassEffect) ++g_bypassTold;
+}
+
+/** A preset saved from a bypassed insert, loaded on another: it brings the
+ *  bypass, and the host's button went on showing the plugin active. Returns
+ *  the failures. */
+static int bypassLoadedIsTold() {
+  using namespace sonore::au;
+  AudioComponentPlugInInterface* saved = SonoreAUFactory(nullptr);
+  AudioComponentPlugInInterface* loads = SonoreAUFactory(nullptr);
+  if (!saved || !loads) return 1;
+  saved->Open(saved, nullptr);
+  loads->Open(loads, nullptr);
+  UInt32 on = 1, size = sizeof(CFPropertyListRef);
+  setProperty(saved, kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0, &on, sizeof(on));
+  CFPropertyListRef preset = nullptr;
+  getProperty(saved, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &preset, &size);
+  addPropertyListener(loads, kAudioUnitProperty_BypassEffect, &bypassTold, nullptr);
+  const auto load = [&] {
+    g_bypassTold = 0;
+    return setProperty(loads, kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, &preset, sizeof(preset)) == noErr;
+  };
+  UInt32 now = 0;
+  size = sizeof(now);
+  bool ok = load() && getProperty(loads, kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0, &now, &size) == noErr;
+  ok = ok && now == 1 && g_bypassTold == 1;
+  const bool once = load() && g_bypassTold == 0;
+  if (preset) CFRelease(preset);
+  saved->Close(saved);
+  loads->Close(loads);
+  std::printf("  %s a preset that brings its bypass tells the host's button\n", ok ? "ok  " : "FAIL");
+  std::printf("  %s ...and one that changes nothing there does not\n", once ? "ok  " : "FAIL");
+  return (ok ? 0 : 1) + (once ? 0 : 1);
+}
+
+/** A host may give a parameter 128 steps unless it is told not to. Returns
+ *  the failures. */
+static int fineParametersSaySo() {
+  using namespace sonore::au;
+  AudioComponentPlugInInterface* plugin = SonoreAUFactory(nullptr);
+  if (!plugin) return 1;
+  plugin->Open(plugin, nullptr);
+  const auto fine = [&](AudioUnitElement parameter) {
+    AudioUnitParameterInfo info;
+    std::memset(&info, 0, sizeof(info));
+    UInt32 size = sizeof(info);
+    getProperty(plugin, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, parameter, &info, &size);
+    if (info.cfNameString) CFRelease(info.cfNameString);
+    return (info.flags & kAudioUnitParameterFlag_IsHighResolution) != 0;
+  };
+  const bool ok = fine(0) && !fine(1);
+  plugin->Close(plugin);
+  std::printf("  %s a gain asks for more than 128 steps, and a choice of three does not\n", ok ? "ok  " : "FAIL");
+  return ok ? 0 : 1;
+}
+
 int main() {
   const int failures = changesWhileInitialised() + renderNotifiesWhileRendering() +
-                       midiFromAnotherThread() + listenersRemoved();
+                       midiFromAnotherThread() + listenersRemoved() + bypassLoadedIsTold() +
+                       fineParametersSaySo();
   std::printf("%d failure(s)\n", failures);
   return failures == 0 ? 0 : 1;
 }

@@ -523,7 +523,7 @@ public:
   bool loadImpulseResponse(const ImpulseResponse& ir) {
     if (ir.length() == 0) return false;
     const uint64_t ticket = request(ir);
-    dropQueued();
+    dropQueued(ticket);
     publish(build(ir), ticket);
     return true;
   }
@@ -547,7 +547,7 @@ public:
   /** Back to no impulse: the signal passes through, crossfaded to. */
   void clearImpulseResponse() {
     const uint64_t ticket = request(ImpulseResponse());
-    dropQueued();
+    dropQueued(ticket);
     publish(new ConvolutionEngine(ImpulseResponse(), channels_, options_), ticket);
   }
 
@@ -662,14 +662,20 @@ private:
     return ++newest_;
   }
 
-  /** A background load that has not started has nothing left to do. */
-  void dropQueued() {
+  /** A background load that has not started has nothing left to do -- unless
+   *  another thread asked for it after request `ticket`: then it is the one to
+   *  stay, and dropped here neither of the two was played. */
+  void dropQueued(uint64_t ticket) {
 #if defined(SONORE_CONVOLUTION_THREADS)
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      std::lock_guard<std::mutex> newest(sourceMutex_);
+      if (ticket != newest_) return;
       hasJob_ = false;
     }
     idle_.notify_all();
+#else
+    (void) ticket;
 #endif
   }
 

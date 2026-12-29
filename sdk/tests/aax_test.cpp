@@ -15,6 +15,8 @@
 #include <vector>
 
 struct SonoreDsp {
+  sonore::TrackInfo track;
+  void setTrackInfo(const sonore::TrackInfo& t) { track = t; }
   void prepare(const sonore::ProcessSpec&) {}
   void process(sonore::AudioBlock<float>& block, const float* params) {
     for (size_t c = 0; c < block.getNumChannels(); ++c)
@@ -85,6 +87,18 @@ int main() {
   check(count == SONORE_NUM_PARAMS + 1, "every parameter and the master bypass are there");
   check(controller.latency == 0, "the latency is told");
   check(e.shared.hostInfo.name == "Pro Tools", "the host's name is read");
+
+  {
+    AAX_CString name("Lead Vox");
+    e.NotificationReceived(AAX_eNotificationEvent_TrackNameChanged, static_cast<const AAX_IString*>(&name),
+                           (uint32_t) sizeof(name));
+    const sonore::TrackInfo track = e.shared.dsp.track;
+    check(track.hasName && track.name == "Lead Vox", "the track's name is told to the DSP, and that there is one");
+    AAX_CString none("");
+    e.NotificationReceived(AAX_eNotificationEvent_TrackNameChanged, static_cast<const AAX_IString*>(&none),
+                           (uint32_t) sizeof(none));
+    check(!e.shared.dsp.track.hasName, "...or that there is none");
+  }
 
   std::printf("an edit in the plugin's window\n");
   turn(e, 1, 5000.0f);

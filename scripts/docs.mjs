@@ -131,7 +131,7 @@ const AREAS = [
     brief: "Paths, streams and folders; WAV, FLAC, MP3, Ogg and the OS's decoders; images; zip; waveforms.",
     guides: [],
     headers: [
-      "files.h", "path_io.h", "file_types.h", "streams.h", "file_dialog.h", "dialog_program.h", "wav.h", "audiofile.h",
+      "files.h", "path_io.h", "file_lock.h", "file_types.h", "streams.h", "file_dialog.h", "dialog_program.h", "wav.h", "audiofile.h",
       "audiofile_codecs.h", "audiostream.h", "flac_encode.h", "lame_encoder.h",
       "system_audio_format.h", "sample_stream.h", "record.h", "zip.h", "waveform.h", "thumbnail.h",
       "thumbnail_cache.h",

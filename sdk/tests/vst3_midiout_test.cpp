@@ -16,10 +16,12 @@
 #include <sonore/dsp.h>
 
 struct SonoreDsp {
+  uint8_t block = 0;
   void prepare(const sonore::ProcessSpec&) {}
   void process(sonore::ProcessContext& ctx, const float*) {
     using sonore::MidiMessage;
-    const uint8_t sysex[] = {0xF0, 0x7D, 0x01, 0x02, 0xF7};
+    ++block;
+    const uint8_t sysex[] = {0xF0, 0x7D, 0x01, block, 0xF7};
     ctx.midiOut.addSysex(sysex, sizeof(sysex), 0);
     ctx.midiOut.addEvent(MidiMessage(0xB0, 7, 100), 10);  // controller 7
     ctx.midiOut.addEvent(MidiMessage(0xE0, 0x11, 0x40), 20); // pitch bend
@@ -173,6 +175,28 @@ int main() {
   check(poly == 1, line);
   check(notes == 1 && sysex == 1, "the note and the SysEx arrive as before");
   check(ordered, "...and everything arrives in time order, the SysEx at 0 first");
+
+  // A block longer than was promised is played in pieces, and a host may read
+  // the bytes when process() has returned: each SysEx was the last piece's.
+  {
+    std::vector<float> longL(384), longR(384);
+    float* longOut[2] = {longL.data(), longR.data()};
+    outBus.Steinberg_Vst_AudioBusBuffers_channelBuffers32 = longOut;
+    data.numSamples = 384;
+    for (int twice = 0; twice < 2; ++twice) {
+      g_received.clear();
+      proc->lpVtbl->process(proc, &data);
+      std::vector<int> sent, at;
+      for (const Steinberg_Vst_Event& e : g_received)
+        if (e.type == Steinberg_Vst_Event_EventTypes_kDataEvent && e.Steinberg_Vst_Event_data.size == 5) {
+          sent.push_back(e.Steinberg_Vst_Event_data.bytes[3]);
+          at.push_back(e.sampleOffset);
+        }
+      const int first = twice ? 5 : 2;
+      check(sent == std::vector<int>({first, first + 1, first + 2}) && at == std::vector<int>({0, 128, 256}),
+            twice ? "...in the next block too" : "a block played in pieces: each piece's SysEx is its own when the host reads it");
+    }
+  }
 
   proc->lpVtbl->setProcessing(proc, 0);
   component->lpVtbl->setActive(component, 0);

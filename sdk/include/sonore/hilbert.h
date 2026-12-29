@@ -159,12 +159,12 @@ public:
     // A shift that is not finite is no shift: a NaN or an infinite
     // increment left the carrier's phase NaN for good.
     shiftHz_ = std::isfinite(hz) ? hz : 0.0f;
-    inc_ = shiftHz_ / sr_;
+    inc_ = (double) shiftHz_ / (double) sr_;
   }
   /** Clear the filters and the carrier's phase; the shift is kept. */
   void reset() {
     hilbert_.reset();
-    phase_ = 0.0f;
+    phase_ = 0.0;
   }
 
   /** [audio-thread] One sample in, the shifted sample out. Below the pair's
@@ -173,7 +173,8 @@ public:
   inline float process(float x) {
     float i, q;
     hilbert_.process(x, i, q);
-    const float c = fastmath::sinTurns(phase_ + 0.25f), s = fastmath::sinTurns(phase_);
+    const float at = (float) phase_;
+    const float c = fastmath::sinTurns(at + 0.25f), s = fastmath::sinTurns(at);
     phase_ += inc_;
     phase_ -= std::floor(phase_);
     // Re[(i + j q)(cos + j sin)] = i cos - q sin: the upper sideband alone.
@@ -182,7 +183,10 @@ public:
 
 private:
   HilbertTransformer<12> hilbert_;
-  float sr_ = 48000.0f, shiftHz_ = 0.0f, inc_ = 0.0f, phase_ = 0.0f;
+  float sr_ = 48000.0f, shiftHz_ = 0.0f;
+  /** In double, as Lfo's: a float's phase rounds a step of a few ten-millionths
+   *  of a turn, and a shift of 0.02 Hz at 96 kHz came out 8 % off. */
+  double inc_ = 0.0, phase_ = 0.0;
 };
 
 } // namespace sonore

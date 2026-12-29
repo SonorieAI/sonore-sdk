@@ -785,6 +785,9 @@ private:
 #endif
     const surfacedetail::Placement p = surfacedetail::placementOf(*component_, s, inPoints);
     surface_->setBounds(p.bounds);
+#if defined(__APPLE__)
+    if (s != scale_) surface_->scaleChanged();
+#endif
     const bool showing = p.bounds.visible;
     const bool changed = p.deviceWidth != deviceWidth_ || p.deviceHeight != deviceHeight_ ||
                          showing != visible_ || s != scale_;
@@ -969,7 +972,10 @@ private:
     surface_->unlockFrame();
     if (active) {
       gldetail::currentContextSlot() = this;
-      contextCreated();
+      {
+        const gldetail::ThreadPass pass;
+        contextCreated();
+      }
       auto lastFrame = std::chrono::steady_clock::now() - std::chrono::seconds(1);
       const auto minimumPeriod = std::chrono::milliseconds(4);
       for (;;) {
@@ -987,6 +993,7 @@ private:
           }
           if (stopRequested_) break;
         }
+        const gldetail::ThreadPass pass;
         runQueuedWork();
         const bool frame = repaintRequested_.exchange(false) || continuous_;
         if (frame) {
@@ -996,18 +1003,21 @@ private:
           surface_->unlockFrame();
         }
       }
+      const gldetail::ThreadPass pass;
       runQueuedWork();
       contextClosing();
       surface_->makeInactive();
       gldetail::currentContextSlot() = nullptr;
     }
+    // Anything still queued will never run; its waiters are told so. Destroyed
+    // once the lock is released: what it captured may ask for this context.
+    std::deque<std::shared_ptr<WorkItem>> dropped;
     {
       std::lock_guard<std::mutex> lock(threadLock_);
       threadRunning_ = false;
       // No GL thread now: an id a later thread may be given is not this one.
       glThreadId_ = std::thread::id();
-      // Anything still queued will never run; its waiters are told so.
-      workQueue_.clear();
+      dropped.swap(workQueue_);
     }
     workDone_.notify_all();
   }

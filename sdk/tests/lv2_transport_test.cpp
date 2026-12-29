@@ -287,6 +287,39 @@ int main() {
   check(approx(g_seen.positionBeats, 4.5) && approx(g_seen.barStartBeats, 3.0),
         "bar 1, eighth 3 of 6/8 is quarter note 4.5, in a bar that began at 3");
 
+  // ── After a change of meter ────────────────────────────────────────────
+  //
+  // Eight bars of 4/4 and then 3/4: bar 8 begins at quarter note 32, which
+  // bar times today's three beats is not. time:beat is the song's own count.
+  // It was read only when there was no bar, and the song jumped back to 24.
+  {
+    const auto send = [&](int64_t bar, float barBeat, float beat, float perBar, int32_t unit) {
+      pos.f(TIME "beatsPerBar", perBar);
+      pos.i(TIME "beatUnit", unit);
+      pos.l(TIME "bar", bar);
+      pos.f(TIME "barBeat", barBeat);
+      pos.f(TIME "beat", beat);
+      pos.finish(true);
+      d->run(handle, 16);
+    };
+    send(8, 1.0f, 33.0f, 3.0f, 4);
+    char line[200];
+    std::snprintf(line, sizeof(line), "beat 33 of the song, one into bar 8, is 33 in a bar from 32 (%.4f from %.4f)",
+                  g_seen.positionBeats, g_seen.barStartBeats);
+    check(approx(g_seen.positionBeats, 33.0) && approx(g_seen.barStartBeats, 32.0) && g_seen.barNumber == 8, line);
+    // Four bars of 4/4 before 6/8: 32 eighths, and three more.
+    send(4, 3.0f, 35.0f, 6.0f, 8);
+    check(approx(g_seen.positionBeats, 17.5) && approx(g_seen.barStartBeats, 16.0), "...counted in eighths in 6/8");
+    // A meter that never changed: exact, though the beat in the bar is a float.
+    send(1000, 0.1f, 4000.1f, 4.0f, 4);
+    check(g_seen.barStartBeats == 4000.0 && approx(g_seen.positionBeats, 4000.1, 1e-3),
+          "in a steady meter the bar begins on its whole number");
+    // A host that takes time:beat for the beat in the bar.
+    send(8, 1.0f, 1.0f, 3.0f, 4);
+    check(approx(g_seen.positionBeats, 25.0) && approx(g_seen.barStartBeats, 24.0),
+          "a beat that cannot be the song's is not taken for it");
+  }
+
   // ── Rubbish: a property claiming more than the object holds ────────────
   pos.f(TIME "beatsPerMinute", 60.0f);
   pos.finish(true);

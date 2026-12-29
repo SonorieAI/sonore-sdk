@@ -692,6 +692,7 @@ struct Plugin {
   // second of a point is held: the host reads it back, and the DSP keeps the
   // point's. If no other point comes the last one given was somebody's
   // choice, from a host that tells only the controller, and takes its place.
+  // The bypass is a parameter like the others here, 0 or 1.
 
   /** One parameter's: when process() last had a point for it (0: never), and
    *  what the controller has been given since. */
@@ -701,61 +702,132 @@ struct Plugin {
     std::atomic<float> value{0.0f};
     std::atomic<float> over{0.0f}; ///< what the parameter was then
     std::atomic<bool> held{false};
+    /** A state or a preset has replaced the lane's value, and what that was. */
+    std::atomic<bool> replaced{false};
+    std::atomic<float> before{0.0f};
+
+    bool playedLately(uint64_t now) const {
+      const uint64_t at = playedMs.load(std::memory_order_relaxed);
+      return at != 0 && (int64_t) (now - at) < 1000;
+    }
+    void pointPlayed(float set, uint64_t now) {
+      held.store(false, std::memory_order_relaxed);
+      replaced.store(false, std::memory_order_relaxed);
+      played.store(set, std::memory_order_relaxed);
+      playedMs.store(now, std::memory_order_relaxed);
+    }
+    void loaded(float set, uint64_t now) {
+      held.store(false, std::memory_order_relaxed);
+      if (!playedLately(now)) return;
+      if (!replaced.load(std::memory_order_relaxed)) {
+        before.store(played.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        replaced.store(true, std::memory_order_relaxed);
+      }
+      played.store(set, std::memory_order_relaxed);
+      playedMs.store(now, std::memory_order_relaxed);
+    }
+    /** Nothing more is held, no block being there to play a point -- but for
+     *  what a preset has replaced: the controller may still be on its way
+     *  there, and a preset that moves the latency has the host stop. */
+    void stopped(uint64_t now) {
+      if (!replaced.load(std::memory_order_relaxed) || !playedLately(now)) playedMs.store(0, std::memory_order_relaxed);
+    }
+    float asHostHasIt(float now, float own) const {
+      return held.load(std::memory_order_acquire) && now == over.load(std::memory_order_relaxed)
+                 ? value.load(std::memory_order_relaxed)
+                 : own;
+    }
+    /** In one step: a point may be played while the main thread does this. */
+    template <typename T>
+    void settle(std::atomic<T>& parameter) {
+      if (!held.exchange(false, std::memory_order_acq_rel)) return;
+      T was = static_cast<T>(over.load(std::memory_order_relaxed));
+      parameter.compare_exchange_strong(was, static_cast<T>(value.load(std::memory_order_relaxed)),
+                                        std::memory_order_relaxed);
+    }
   };
   ControllerValue controllerValues[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  ControllerValue controllerBypass;
   std::atomic<bool> anyHeld{false};
 
   /** [audio-thread] process() has set parameter `id` to a point of a lane. */
   void pointPlayed(Steinberg_Vst_ParamID id, uint64_t now) {
-    controllerValues[id].held.store(false, std::memory_order_relaxed);
-    controllerValues[id].played.store(shared.params[id], std::memory_order_relaxed);
-    controllerValues[id].playedMs.store(now, std::memory_order_relaxed);
+    controllerValues[id].pointPlayed(shared.params[id], now);
   }
-  /** [main-thread] The controller is given `plain`. False when it is held. */
+  /** [main-thread] The controller is given `plain`. False when that is not for
+   *  the DSP: held, or late news of what a preset has replaced since. */
   bool takeFromController(Steinberg_Vst_ParamID id, float plain) {
+    const ParamInfo& p = kDesc.params[id];
     ControllerValue& c = controllerValues[id];
-    const uint64_t at = c.playedMs.load(std::memory_order_relaxed);
-    // Something else has set it since -- a knob of the editor's, which the
-    // host now takes back: news, at once.
-    const bool changed = shared.params[id] != c.played.load(std::memory_order_relaxed);
-    if (at == 0 || changed || nowMs() - at >= 1000) {
-      c.held.store(false, std::memory_order_relaxed);
-      return true;
-    }
-    c.value.store(plain, std::memory_order_relaxed);
-    c.over.store(shared.params[id], std::memory_order_relaxed);
-    c.held.store(true, std::memory_order_release);
-    anyHeld.store(true, std::memory_order_release);
-    return false;
+    return takeFromController(
+        c, plain, shared.params[id],
+        sameEdit(toNormalised(p, plain), toNormalised(p, c.before.load(std::memory_order_relaxed))));
   }
-  /** [any thread] Applies what has been held for its second; everything with
-   *  `all`, when no block is coming to play a point in. Not over a parameter
-   *  something else has set since. */
-  void settleHeld(bool all) {
-    if (!anyHeld.exchange(false, std::memory_order_acq_rel)) return;
-    const uint64_t now = nowMs();
-    bool left = false;
-    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
-      ControllerValue& c = controllerValues[i];
-      if (!c.held.load(std::memory_order_acquire)) continue;
-      if (!all && now - c.playedMs.load(std::memory_order_relaxed) < 1000) {
-        left = true;
-        continue;
+  bool takeBypassFromController(bool on) {
+    return takeFromController(controllerBypass, on ? 1.0f : 0.0f, shared.bypass.engaged ? 1.0f : 0.0f,
+                              on == (controllerBypass.before.load(std::memory_order_relaxed) != 0.0f));
+  }
+  bool takeFromController(ControllerValue& c, float plain, float now, bool isBefore) {
+    if (c.playedLately(nowMs())) {
+      // Where the lane had it when a program, a preset or a state set it.
+      // Held, it went over the preset a second later.
+      if (isBefore && c.replaced.load(std::memory_order_relaxed)) {
+        c.held.store(false, std::memory_order_relaxed);
+        return false;
       }
-      if (c.held.exchange(false, std::memory_order_acq_rel) && shared.params[i] == c.over.load(std::memory_order_relaxed))
-        shared.params[i] = c.value.load(std::memory_order_relaxed);
+      // Not if something else has set it since -- a knob of the editor's,
+      // which the host now takes back: news, at once.
+      if (now == c.played.load(std::memory_order_relaxed)) {
+        c.value.store(plain, std::memory_order_relaxed);
+        c.over.store(now, std::memory_order_relaxed);
+        c.held.store(true, std::memory_order_release);
+        anyHeld.store(true, std::memory_order_release);
+        return false;
+      }
     }
+    c.held.store(false, std::memory_order_relaxed);
+    return true;
+  }
+  /** [any thread] Applies what has been held for its second; with `all`, when
+   *  no block is coming to play a point in, what has not as well, and holds
+   *  no more until one has (see stopped()). Not over a parameter something
+   *  else has set since. */
+  void settleHeld(bool all) {
+    const uint64_t now = nowMs();
+    if (all) {
+      for (ControllerValue& c : controllerValues) c.stopped(now);
+      controllerBypass.stopped(now);
+    }
+    if (!anyHeld.exchange(false, std::memory_order_acq_rel)) return;
+    bool left = false;
+    const auto due = [&](const ControllerValue& c) {
+      if (!c.held.load(std::memory_order_acquire)) return false;
+      if (!c.playedLately(now)) return true;
+      left = true;
+      return false;
+    };
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i)
+      if (due(controllerValues[i])) controllerValues[i].settle(shared.params[i].v);
+    if (due(controllerBypass)) controllerBypass.settle(shared.bypass.engaged.v);
     if (left) anyHeld.store(true, std::memory_order_release);
   }
   /** [main-thread] Parameter `id` as the host has it: what it gave the
    *  controller, while that is held, and else `own`. */
   float asHostHasIt(int id, float own) const {
-    const ControllerValue& c = controllerValues[id];
-    return c.held.load(std::memory_order_acquire) && shared.params[id] == c.over.load(std::memory_order_relaxed)
-               ? c.value.load(std::memory_order_relaxed)
-               : own;
+    return controllerValues[id].asHostHasIt(shared.params[id], own);
   }
-  /** [any thread] A state or a preset has set everything. */
+  bool bypassAsHostHasIt() const {
+    const float own = shared.bypass.engaged ? 1.0f : 0.0f;
+    return controllerBypass.asHostHasIt(own, own) != 0.0f;
+  }
+  /** [any thread] A state or a preset has set every parameter, and what the
+   *  controller still says of the lanes before it is old. */
+  void paramsLoaded() {
+    const uint64_t now = nowMs();
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) controllerValues[i].loaded(shared.params[i], now);
+  }
+  /** [main-thread] What the controller was given before a program it is only
+   *  now told of. */
   void forgetHeld() {
     for (ControllerValue& c : controllerValues) c.held.store(false, std::memory_order_relaxed);
   }
@@ -798,9 +870,10 @@ struct Plugin {
   /** Which note each noteId belongs to.
    *
    *  VST3 identifies a note expression event by its noteId ALONE: the event
-   *  carries no key and no channel. The DSP correlates expression with its
-   *  voices by key plus channel, because that is the one pairing every format
-   *  provides, so this wrapper has to remember the association itself.
+   *  carries no key and no channel. The DSP finds the note by that id, and by
+   *  key and channel where the event or its voice has none (see
+   *  NoteExpressionBuffer), so this wrapper has to remember the association
+   *  itself.
    *
    *  Leaving it out did not look like a bug: the fields simply stayed at their
    *  defaults and every expression event addressed key 0 on channel 0, so
@@ -813,25 +886,29 @@ struct Plugin {
     Steinberg_int32 id[kSize];
     Steinberg_int16 key[kSize];
     Steinberg_int16 channel[kSize];
-    uint32_t age[kSize]; // when it was struck, by a count of strikes
-    uint32_t strikes = 0;
+    /** Let go, and maybe still sounding: a host goes on bending a note in its
+     *  release, and VST3 never says that one has ended. */
+    bool released[kSize];
+    uint32_t age[kSize]; // when it was last struck or let go, by a count of both
+    uint32_t moves = 0;
     NoteIdMap() { clear(); }
     /** Every note forgotten: the host has stopped the plugin, and no note-off
      *  is coming for what was down. */
     void clear() {
-      for (int i = 0; i < kSize; ++i) { id[i] = -1; key[i] = 0; channel[i] = 0; age[i] = 0; }
-      strikes = 0;
+      for (int i = 0; i < kSize; ++i) { id[i] = -1; key[i] = 0; channel[i] = 0; released[i] = false; age[i] = 0; }
+      moves = 0;
     }
     void add(Steinberg_int32 nid, Steinberg_int16 k, Steinberg_int16 ch) {
       if (nid < 0) return; // a host that assigns no id cannot express per-note
       int freeSlot = -1, oldest = 0;
-      const uint32_t now = ++strikes;
+      const uint32_t now = ++moves;
       for (int i = 0; i < kSize; ++i) {
-        if (id[i] == nid) { key[i] = k; channel[i] = ch; age[i] = now; return; }
+        if (id[i] == nid) { key[i] = k; channel[i] = ch; released[i] = false; age[i] = now; return; }
         if (id[i] < 0 && freeSlot < 0) freeSlot = i;
-        if (now - age[i] > now - age[oldest]) oldest = i;
+        if (released[i] != released[oldest] ? released[i] : now - age[i] > now - age[oldest]) oldest = i;
       }
-      // Out of slots means 128 notes are sounding at once. Dropping the OLDEST
+      // Out of slots, the note let go longest ago makes room. With none let
+      // go, 128 are sounding at once. Dropping the OLDEST
       // rather than refusing the newest matches how voice stealing behaves:
       // the note the player just pressed is the one they are listening to.
       // It was the first slot whatever was in it, which from the 130th note
@@ -840,17 +917,23 @@ struct Plugin {
       id[slot] = nid;
       key[slot] = k;
       channel[slot] = ch;
+      released[slot] = false;
       age[slot] = now;
     }
-    void remove(Steinberg_int32 nid) {
+    void release(Steinberg_int32 nid) {
       if (nid < 0) return;
       for (int i = 0; i < kSize; ++i)
-        if (id[i] == nid) { id[i] = -1; return; }
+        if (id[i] == nid) {
+          if (!released[i]) age[i] = ++moves;
+          released[i] = true;
+          return;
+        }
     }
-    bool find(Steinberg_int32 nid, Steinberg_int16* k, Steinberg_int16* ch) const {
+    /** `down` finds only a note not let go yet. */
+    bool find(Steinberg_int32 nid, Steinberg_int16* k, Steinberg_int16* ch, bool down = false) const {
       if (nid < 0) return false;
       for (int i = 0; i < kSize; ++i)
-        if (id[i] == nid) { *k = key[i]; *ch = channel[i]; return true; }
+        if (id[i] == nid) { *k = key[i]; *ch = channel[i]; return !down || !released[i]; }
       return false;
     }
   };
@@ -863,6 +946,11 @@ struct Plugin {
 
   double sampleRate = 48000.0;
   int32_t maxBlock = 512;
+  /** [audio-thread] The SysEx a block sends when it is played in pieces, all
+   *  of it (sliceEventAdd): sized as the plugin is activated, for one that
+   *  sends MIDI. */
+  std::vector<uint8_t> sysexOut;
+  size_t sysexOutUsed = 0;
   bool active = false;
   /** Has it played anything since it was last made ready? What a stop has to
    *  forget (processorSetProcessing). */
@@ -1010,6 +1098,7 @@ inline Steinberg_tresult writeState(Plugin* self, Steinberg_IBStream* stream) {
     const float own = clapwrap::settingOf(self->shared, i);
     settings[i] = clapwrap::isReadout(i) ? own : self->asHostHasIt(i, own);
   }
+  const bool bypassed = self->bypassAsHostHasIt();
   // The FORMAT lives in clap_wrapper.h and is written once. This file used to
   // carry its own copy, and the two drifted: the shared one learned to reset
   // unknown parameters to their defaults, to read a v1 blob's bypass as off,
@@ -1026,7 +1115,7 @@ inline Steinberg_tresult writeState(Plugin* self, Steinberg_IBStream* stream) {
                                      return 0;
                                    return wrote > 0 ? (size_t) wrote : 0;
                                  },
-                                 clapwrap::StateScope::Session, nullptr, settings)
+                                 clapwrap::StateScope::Session, nullptr, settings, &bypassed)
              ? Steinberg_kResultOk
              : Steinberg_kResultFalse;
 }
@@ -1120,7 +1209,9 @@ inline Steinberg_tresult applyStateBytes(Plugin* self, const std::vector<uint8_t
       },
       preset.empty() ? clapwrap::StateScope::Session : clapwrap::StateScope::Restore);
   if (!ok) return Steinberg_kResultFalse;
-  self->forgetHeld();
+  self->paramsLoaded();
+  if (preset.empty()) // which leaves the bypass as it is
+    self->controllerBypass.loaded(self->shared.bypass.engaged ? 1.0f : 0.0f, Plugin::nowMs());
   self->lastStateHash = stateHash(bytes);
   self->haveLastState = true;
   self->lookAtNoteNames = true;
@@ -1328,6 +1419,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE componentSetActive(void* self,
       if (clapwrap::supportsDouble()) plugin->shared.scSilence64.assign(n, 0.0);
     }
     clapwrap::prepareSpareOutput(&plugin->shared);
+    // As much as sixteen full pieces send.
+    if (kDesc.producesMidi) plugin->sysexOut.assign((size_t) MidiBuffer::kSysexCapacity * 16, 0);
   }
   return Steinberg_kResultOk;
 }
@@ -1723,7 +1816,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         if (clapwrap::factoryPresetValues(kDesc, index, presetValues, SONORE_NUM_PARAMS))
           for (int p = 0; p < kDesc.numParams; ++p) plugin->shared.params[p] = presetValues[p];
         plugin->programPlayed(index);
-        plugin->forgetHeld();
+        plugin->paramsLoaded();
       }
     }
     for (Steinberg_int32 i = 0; i < count; ++i) {
@@ -1770,7 +1863,10 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         continue;
       if (value != value) continue; // not a position: whatever it was stays
       if (id == kBypassParamId) {
-        if (hasBypassParam()) plugin->shared.bypass.engaged = value >= 0.5;
+        if (hasBypassParam()) {
+          plugin->shared.bypass.engaged = value >= 0.5;
+          plugin->controllerBypass.pointPlayed(value >= 0.5 ? 1.0f : 0.0f, blockMs);
+        }
       } else if (id < (Steinberg_Vst_ParamID) SONORE_NUM_PARAMS) {
         if (plugin->dropped[id] != plugin->blockNumber) {
           plugin->shared.params[id] = (float) toPlain(kDesc.params[id], value);
@@ -1840,7 +1936,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         Steinberg_int16 key = off.pitch, channel = off.channel;
         if (key < 0 || key > 127 || channel > 15) {
           Steinberg_int16 k = 0, ch = 0;
-          if (plugin->noteIds.find(off.noteId, &k, &ch)) {
+          if (plugin->noteIds.find(off.noteId, &k, &ch, /*down=*/true)) {
             key = k;
             channel = ch;
           }
@@ -1849,16 +1945,18 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
           plugin->shared.midi.addEvent(
               MidiMessage::noteOff(channel < 0 ? 0 : channel, key, MidiMessage::velocityFrom(off.velocity)),
               offset);
-        plugin->noteIds.remove(off.noteId);
+        plugin->noteIds.release(off.noteId);
       } else if (e.type == Steinberg_Vst_Event_EventTypes_kPolyPressureEvent) {
         // Per-note pressure is a TYPED event in VST3, not raw MIDI. There was
         // no case for it -- the comment in the expression switch below said
         // it would arrive as MIDI and be decoded there, and it never did -- so
         // every MPE controller's pressure was dropped on the floor.
         //
-        // Both forms, as every other wrapper gives them: poly aftertouch for a
-        // DSP that reads MIDI, and a pressure expression for one that plays
-        // per-note expression -- keyed by the event's own key and channel.
+        // Both forms, as the CLAP wrapper gives a pressure expression: poly
+        // aftertouch for a DSP that reads MIDI, and a pressure expression for
+        // one that plays per-note expression -- by the event's own note id,
+        // key and channel. The other formats bring poly aftertouch as MIDI,
+        // and MpeDecoder makes the expression; here it is told not to.
         const auto& pp = e.Steinberg_Vst_Event_polyPressure;
         const int ch = pp.channel < 0 ? 0 : (pp.channel > 15 ? 15 : pp.channel);
         // NaN is 0, as the CLAP wrapper has it: it was cast to an int.
@@ -1866,6 +1964,7 @@ static Steinberg_tresult processVst3Block(Plugin* plugin, Steinberg_Vst_ProcessD
         plugin->shared.midi.addEvent(
             MidiMessage::polyPressure(ch, pp.pitch, (int) (pressure * 127.0f + 0.5f)), offset);
         if (kDesc.supportsMpe) {
+          plugin->shared.mpe.hostPressed(ch, pp.pitch);
           NoteExpressionBuffer::Entry entry;
           entry.noteId = pp.noteId;
           entry.key = (int16_t) pp.pitch;
@@ -2156,6 +2255,7 @@ struct SliceEventList {
   Steinberg_Vst_IEventListVtbl* lpVtbl = nullptr;
   Steinberg_Vst_IEventList* host = nullptr;
   Steinberg_int32 first = 0, count = 0, offset = 0;
+  Plugin* sender = nullptr; // of the output list
 };
 
 static Steinberg_tresult SMTG_STDMETHODCALLTYPE sliceNoInterface(void*, const Steinberg_TUID,
@@ -2182,6 +2282,17 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE sliceEventAdd(void* self, Steinb
   if (!e) return Steinberg_kInvalidArgument;
   Steinberg_Vst_Event moved = *e;
   moved.sampleOffset += s->offset;
+  // A data event is a pointer to its bytes, which a host may follow after
+  // process() has returned. The DSP's own buffer is by then the last piece's:
+  // each earlier message read as that one.
+  if (moved.type == Steinberg_Vst_Event_EventTypes_kDataEvent && s->sender) {
+    auto& d = moved.Steinberg_Vst_Event_data;
+    Plugin& p = *s->sender;
+    if (!d.bytes || d.size > p.sysexOut.size() - p.sysexOutUsed) return Steinberg_kResultFalse;
+    std::memcpy(p.sysexOut.data() + p.sysexOutUsed, d.bytes, d.size);
+    d.bytes = p.sysexOut.data() + p.sysexOutUsed;
+    p.sysexOutUsed += d.size;
+  }
   return s->host->lpVtbl->addEvent(s->host, &moved);
 }
 inline Steinberg_Vst_IEventListVtbl& sliceEventListVtbl() {
@@ -2532,6 +2643,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE processorProcess(
   inEvents.lpVtbl = outEvents.lpVtbl = &sliceEventListVtbl();
   inEvents.host = data->inputEvents;
   outEvents.host = data->outputEvents;
+  outEvents.sender = plugin;
+  plugin->sysexOutUsed = 0;
   SliceParamChanges changes;
   changes.lpVtbl = &sliceParamChangesVtbl();
   changes.queue.lpVtbl = &sliceParamQueueVtbl();
@@ -3033,12 +3146,16 @@ inline void markDirtyIfNeeded(Plugin* plugin) {
  * latency it had when the session opened, and everything running in parallel
  * with it is quietly early. Nobody hears that as "the latency is wrong"; they
  * hear a smeared mix and blame the plugin.
+ *
+ * Not before the plugin is active, when the host has yet to read it: a host
+ * lists the parameters first, and was asked for a restart by every instance
+ * as it opened the project.
  */
 inline void notifyLatencyIfChanged(Plugin* plugin) {
   // `if constexpr` on the trait: MSVC 2022 calls `!Trait || x` a constant
   // condition (C4127) for a DSP with no latency, and /W4 /WX stops on it.
   if constexpr (clapwrap::HasLatency<SonoreDsp>::value) {
-    if (!plugin->handler) return;
+    if (!plugin->handler || !plugin->active) return;
     const uint32_t latency = clapwrap::dspLatency(plugin->shared.dsp);
     if (latency == plugin->shared.reportedLatency) return;
     plugin->shared.reportedLatency = latency;
@@ -3063,6 +3180,7 @@ inline void notifyLatencyIfChanged(Plugin* plugin) {
  * the session, and the latency, which a preset is a likely way to move.
  */
 inline void announceOwnStateLoad(Plugin* plugin) {
+  plugin->paramsLoaded(); // first: the host reads the values back from in here
   if (plugin->handler)
     plugin->handler->lpVtbl->restartComponent(plugin->handler, Steinberg_Vst_RestartFlags_kParamValuesChanged);
   plugin->tellHostReplacedEdits();
@@ -3077,6 +3195,8 @@ inline void announceOwnStateLoad(Plugin* plugin) {
  *  editor's clock for a host that does not poll: a look-ahead turned on the
  *  plugin's own face otherwise waited for one. */
 inline void tellHostWhatMoved(Plugin* plugin) {
+  // A host that stopped calling process() has nothing else that would.
+  plugin->settleHeld(false);
   notifyLatencyIfChanged(plugin);
   if (plugin->lookAtNoteNames && plugin->handler) {
     plugin->lookAtNoteNames = false;
@@ -3105,7 +3225,7 @@ static Steinberg_Vst_ParamValue SMTG_STDMETHODCALLTYPE controllerGetParamNormali
     const double steps = kDesc.numPresets > 1 ? (double) (kDesc.numPresets - 1) : 1.0;
     return (double) plugin->currentProgram() / steps;
   }
-  if (id == kBypassParamId && hasBypassParam()) return plugin->shared.bypass.engaged ? 1.0 : 0.0;
+  if (id == kBypassParamId && hasBypassParam()) return plugin->bypassAsHostHasIt() ? 1.0 : 0.0;
   int channel = 0, cc = 0;
   if (midiParamSlot(id, &channel, &cc))
     return plugin->midiCc.v[channel][cc].load(std::memory_order_relaxed);
@@ -3122,7 +3242,8 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
   // Not a position. It chose the first preset, over everything that was set.
   if (value != value) return Steinberg_kInvalidArgument;
   if (id == kBypassParamId && hasBypassParam()) {
-    plugin->shared.bypass.engaged = value >= 0.5;
+    const bool on = value >= 0.5;
+    if (plugin->takeBypassFromController(on)) plugin->shared.bypass.engaged = on;
     return Steinberg_kResultOk;
   }
   if (hasPrograms() && id == kProgramParamId) {
@@ -3137,8 +3258,10 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE controllerSetParamNormalized(
       if (!echo)
         clapwrap::writeParamsTogether(&plugin->shared, [&] {
           for (int i = 0; i < kDesc.numParams; ++i) plugin->shared.params[i] = values[i];
-          plugin->forgetHeld();
+          plugin->paramsLoaded();
         });
+      else
+        plugin->forgetHeld();
       // The editor's preset bar names what the host chose.
       if (index == (int) plugin->currentProgram())
         clapwrap::presetsOf(&plugin->shared).noteFactoryPresetApplied(index);
@@ -4511,7 +4634,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE factoryGetFactoryInfo(
     void*, Steinberg_PFactoryInfo* info) {
   if (!info) return Steinberg_kInvalidArgument;
   std::memset(info, 0, sizeof(*info));
-  std::snprintf(info->vendor, sizeof(info->vendor), "%s", kDesc.vendor);
+  copyUtf8(info->vendor, sizeof(info->vendor), kDesc.vendor);
   std::snprintf(info->url, sizeof(info->url), "%s", kDesc.url ? kDesc.url : "");
   std::snprintf(info->email, sizeof(info->email), "%s", "");
   info->flags = 0x10; // kUnicode
@@ -4527,7 +4650,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE factoryGetClassInfo(void*, Stein
   std::memcpy(info->cid, componentUid(), sizeof(Steinberg_TUID));
   info->cardinality = 0x7FFFFFFF; // kManyInstances
   std::snprintf(info->category, sizeof(info->category), "%s", audioModuleCategory());
-  std::snprintf(info->name, sizeof(info->name), "%s", kDesc.name);
+  copyUtf8(info->name, sizeof(info->name), kDesc.name);
   return Steinberg_kResultOk;
 }
 
@@ -4557,10 +4680,10 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE factoryGetClassInfo2(void*, Stei
   std::memcpy(info->cid, componentUid(), sizeof(Steinberg_TUID));
   info->cardinality = 0x7FFFFFFF;
   std::snprintf(info->category, sizeof(info->category), "%s", audioModuleCategory());
-  std::snprintf(info->name, sizeof(info->name), "%s", kDesc.name);
+  copyUtf8(info->name, sizeof(info->name), kDesc.name);
   info->classFlags = 0;
   std::snprintf(info->subCategories, sizeof(info->subCategories), "%s", subCategories());
-  std::snprintf(info->vendor, sizeof(info->vendor), "%s", kDesc.vendor);
+  copyUtf8(info->vendor, sizeof(info->vendor), kDesc.vendor);
   std::snprintf(info->version, sizeof(info->version), "%s", kDesc.version);
   std::snprintf(info->sdkVersion, sizeof(info->sdkVersion), "%s", "VST 3.7.0");
   return Steinberg_kResultOk;

@@ -325,7 +325,13 @@ inline void closeLib(LibHandle h) {
 inline const char* clapExtension() { return ".clap"; }
 #else
 using LibHandle = void*;
-inline LibHandle openLib(const char* path) { return dlopen(path, RTLD_LOCAL | RTLD_NOW); }
+inline LibHandle openLib(const char* path) {
+  if (!path) return nullptr;
+  // A name with no folder in it is a system library's to dlopen(), which looks
+  // for it everywhere but here. It is a file in the current folder.
+  const std::string here = std::strchr(path, '/') ? std::string() : std::string("./") + path;
+  return dlopen(here.empty() ? path : here.c_str(), RTLD_LOCAL | RTLD_NOW);
+}
 inline void* libSymbol(LibHandle h, const char* name) { return h ? dlsym(h, name) : nullptr; }
 inline void closeLib(LibHandle h) {
   if (h) dlclose(h);
@@ -1271,7 +1277,10 @@ public:
   virtual bool saveState(std::vector<uint8_t>& out) const = 0;
   /** [main-thread] Restore what saveState() wrote, `size` bytes at `data`;
    *  nothing is kept once this returns. False for a blob the plugin or this
-   *  host rejects; LV2 and LADSPA then apply none of it. */
+   *  host rejects; LV2 and LADSPA then apply none of it. A parameter set
+   *  before this is replaced with the rest, or kept if the state is refused:
+   *  for CLAP and VST3 the plugin is given it first, which waits as
+   *  saveState() does. */
   virtual bool loadState(const uint8_t* data, size_t size) = 0;
   /** [main-thread] loadState() of what was read from the preset file `path`,
    *  a full UTF-8 path. A VST3 plugin that asks is told which file it is, and
@@ -1528,7 +1537,7 @@ protected:
   /** [main-thread, audio stopped] At the end of prepare(), with the parameter
    *  list as it will be. */
   void layAutomation() {
-    movesRoom_ = movesWanted_;
+    movesRoom_ = (std::max)(movesWanted_, graphRoom_);
     std::vector<Move>().swap(moves_);
     std::vector<Span>().swap(spans_);
     if (movesRoom_ == 0) return;
@@ -1575,6 +1584,7 @@ private:
    *  changed since that needs another: 0 for none. */
   uint64_t readyFor_ = 0;
   uint32_t movesWanted_ = 0;
+  uint32_t graphRoom_ = 0; ///< What a graph needs of it, more than was asked for: see PluginGraph::prepareOne().
   uint32_t sideMax_ = 0, sideFrames_ = 0;
 };
 
@@ -2357,6 +2367,7 @@ public:
       // missing one that did is a lane of automation that never gets written.
       for (size_t i = 0; i < params_.size(); ++i) {
         double value = 0.0;
+        if (params_[i].readOnly) continue; // a meter is nobody's edit
         if (!paramsExt_->get_value(plugin_, (clap_id) params_[i].id, &value)) continue;
         edit.kind = ParamEdit::Kind::kValue;
         edit.index = (int) i;
@@ -2416,6 +2427,10 @@ public:
     const auto* ext =
         static_cast<const clap_plugin_state_t*>(plugin_->get_extension(plugin_, CLAP_EXT_STATE));
     if (!ext || (!data && size > 0)) return false;
+    // What was set before it, first. A load takes as long as the plugin likes,
+    // and a block that ran beside it handed over what was still waiting here:
+    // the old value, on top of the state.
+    settle();
     const int presetWas = std::exchange(presetAt_, -1); // unless it says as it loads
     const std::string userPresetWas = std::exchange(userPreset_, std::string());
     struct Reader {
@@ -2440,7 +2455,7 @@ public:
       userPreset_ = userPresetWas;
       return false;
     }
-    pending_.clear(); // set before this, and it would land on top of it
+    pending_.clear(); // as with a preset, for what no block or flush would take
     detail::dropValues(early_);
     return true;
   }
@@ -2595,7 +2610,7 @@ private:
 
     if (midi && (acceptsMidi_ || notesAsClap_)) {
       const int last = frames > 0 ? (int) frames - 1 : 0;
-      int at = 0; // and never back: SysEx keeps the order it was added in
+      int at = 0; // and never back: a list of events is in time order
       const auto shortMessage = [&](const MidiBuffer::Entry& entry) {
         const MidiMessage& m = entry.getMessage();
         at = (std::max)(at, (std::min)(entry.samplePosition, last));
@@ -2856,6 +2871,7 @@ private:
                                                                  : ParamEdit::Kind::kGestureEnd;
       edit.index = self->indexOfParamId(e->param_id);
       if (edit.index < 0) return false;
+      if (self->params_[(size_t) edit.index].readOnly) return true; // as above
       return self->edits_.push(edit);
     }
 
@@ -5580,6 +5596,13 @@ public:
                        controller_->lpVtbl->normalizedParamToPlain(controller_, id, norm)});
       }
     }
+    // A meter is nobody's edit, whichever way it was told of.
+    out.erase(std::remove_if(out.begin() + (ptrdiff_t) before, out.end(),
+                             [this](const ParamEdit& e) {
+                               return e.index >= 0 && (size_t) e.index < params_.size() &&
+                                      params_[(size_t) e.index].readOnly;
+                             }),
+              out.end());
     return out.size() - before;
   }
 
@@ -6605,7 +6628,7 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     // sampleOffset past numSamples. The buffer is sorted, and clamping keeps
     // it so.
     const int last = (int) frames - 1;
-    int at = 0; // and never back: SysEx keeps the order it was added in
+    int at = 0; // and never back: a list of events is in time order
     const auto stamped = [&](int position) {
       at = (std::max)(at, (std::min)(position, last));
       Steinberg_Vst_Event e{};
@@ -6870,6 +6893,10 @@ inline bool Vst3Plugin::saveState(std::vector<uint8_t>& out) const {
 }
 
 inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_IStreamAttributes* origin) {
+  // What was set before it, first: a block that runs beside a slow setState()
+  // handed over what was still waiting, on top of the state. With no blocks
+  // there is nobody to take it, and it goes below.
+  if (processing_) settle();
   heldStale_.store(true, std::memory_order_release); // the values are the state's from here
   if (!component_ || (!data && size > 0)) return false;
   std::vector<uint8_t> component, controller;
@@ -6882,9 +6909,12 @@ inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_
   if (component_->lpVtbl->setState(component_, (Steinberg_IBStream*) &stream) !=
       Steinberg_kResultOk)
     return false;
-  // Set before this, and it would land on top of it.
+  // Set before this and not taken, it would land on top of it.
   loads_.fetch_add(1, std::memory_order_acq_rel);
   pending_.clear();
+  // Again: a block beside the load has answered the first, and kept the values
+  // of before it.
+  heldStale_.store(true, std::memory_order_release);
   detail::dropValues(early_);
   // The controller has its own copy of the values and will keep showing the
   // old ones unless it is told. A host that skips this gets a plugin that
@@ -8233,7 +8263,8 @@ private:
   std::vector<float> asked_;
   bool infoChanged_ = false;
 
-  /** [audio-thread] What want() set, into the ports. */
+  /** [audio-thread, or main-thread with audio stopped] What want() set, into
+   *  the ports. */
   void takeWanted() {
     if (!wantedMoved_.exchange(false, std::memory_order_acquire)) return;
     for (size_t i = 0; i < outputControl_.size(); ++i)
@@ -9359,6 +9390,10 @@ inline bool Lv2Plugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_
   if (!carried.empty() && state && state->restore) restoreAlone(state, &carried);
   askProperties(); // after what was set before this, which it still has to hear
 
+  // The controls as they were set, before anything reads them: the ports still
+  // had what the last block left, and the latency below was that of a lookahead
+  // the session had moved, until a block had run.
+  takeWanted();
   if (descriptor_->activate) descriptor_->activate(handle_);
   active_ = true;
 
@@ -9520,6 +9555,14 @@ inline void Lv2Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     else std::memset(inPtrs_[c], 0, frames * sizeof(float));
     std::memset(outPtrs_[c], 0, frames * sizeof(float));
   }
+  // And on the main inputs past the channels this was prepared for: a stereo
+  // plugin on a mono track had silence in its right one.
+  for (const detail::Lv2Port& p : ports_) {
+    if (!p.isAudio || !p.isInput || p.bus != 0 || p.channel < channels_) continue;
+    const uint32_t from = chans == 1 ? 0 : p.channel;
+    if (from < chans) std::memcpy(p.block, io.getChannelPointer(from), frames * sizeof(float));
+    else std::memset(p.block, 0, frames * sizeof(float));
+  }
 
   // Once, or in parts, each from where a parameter moves to where the next
   // does: a control port has one value for a run.
@@ -9586,7 +9629,7 @@ inline void Lv2Plugin::runPart(uint32_t from, uint32_t to, bool lastPart, const 
       // Inside the frames run() is given, as the CLAP side keeps them: a
       // caller's MidiBuffer can hold a position at or past the end. Sorted
       // before, so still in time order after, as a sequence must be.
-      int at = 0; // and never back: SysEx keeps the order it was added in
+      int at = 0; // and never back: a list of events is in time order
       constexpr size_t kShortEvent = sizeof(LV2_Atom_Event) + 8u;
       // The block's last part has what is past its end as well.
       const auto due = [&](int position) { return lastPart || position < (int) to; };

@@ -38,7 +38,9 @@ static void closeLib(LibHandle h) { FreeLibrary(h); }
 #else
 #include <dlfcn.h>
 using LibHandle = void*;
-static LibHandle openLib(const char* path) { return dlopen(path, RTLD_LOCAL | RTLD_NOW); }
+static LibHandle openLib(const char* path) { // a bare name is a file here, not a system library
+  return dlopen((std::strchr(path, '/') ? std::string(path) : std::string("./") + path).c_str(), RTLD_LOCAL | RTLD_NOW);
+}
 static void* symbol(LibHandle h, const char* name) { return dlsym(h, name); }
 static void closeLib(LibHandle h) { dlclose(h); }
 #endif
@@ -1022,6 +1024,27 @@ int main(int argc, char** argv) {
       std::snprintf(line, sizeof(line), "reset() silences a note still held, which no note-off "
                     "will ever end (peak %.4f after it)", afterReset.peak);
       check(afterReset.peak < 1e-3, line);
+
+      // With the damper down as it is reset, and its release never sent: the
+      // pedal went on holding every note played afterwards.
+      events.storage.clear();
+      events.addMidi(0xb0, 64, 127, 0);
+      events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0);
+      run(oneSecond / 4, true);
+      events.storage.clear();
+      plugin->reset(plugin);
+      events.addNote(CLAP_EVENT_NOTE_ON, 64, 1.0, 0);
+      const Result next = run(oneSecond / 4, true);
+      events.storage.clear();
+      events.addNote(CLAP_EVENT_NOTE_OFF, 64, 0.0, 0);
+      run(oneSecond * 3, true);
+      const Result ended = run(oneSecond / 4, true);
+      std::snprintf(line, sizeof(line), "...and lets the pedal up: a note played after it ends with its key "
+                    "(peak %.4f, then %.4f)", next.peak, ended.peak);
+      check(next.peak > 1e-3 && ended.peak < 1e-3, line);
+      events.storage.clear();
+      events.addMidi(0xb0, 64, 0, 0);
+      run(oneSecond, true);
     }
 
     // The first note after a reset plays at the level the Level control
@@ -4479,6 +4502,16 @@ int main(int argc, char** argv) {
         audioPorts && audioPorts->get(plugin, 0, false, &pi) &&
         (pi.flags & CLAP_AUDIO_PORT_SUPPORTS_64BITS) != 0;
     if (declares64) {
+      // One size for the whole block: a 32-bit input beside a 64-bit output
+      // was allowed, and read as silence.
+      bool oneSize = true;
+      for (const bool input : {true, false})
+        for (uint32_t i = 0; i < audioPorts->count(plugin, input); ++i) {
+          clap_audio_port_info_t port{};
+          oneSize = oneSize && audioPorts->get(plugin, i, input, &port) &&
+                    (port.flags & CLAP_AUDIO_PORT_REQUIRES_COMMON_SAMPLE_SIZE) != 0;
+        }
+      check(oneSize, "a plugin that takes 64 bits says its ports share one sample size");
       const clap_plugin_t* p64 = factory->create_plugin(factory, &host, desc->id);
       if (p64) {
         p64->init(p64);

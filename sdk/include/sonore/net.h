@@ -1870,7 +1870,10 @@ public:
     /** Makes an empty httpRequestCmd mean POST. withPostData() sets it;
      *  filling postData directly does not. */
     bool hasPostData = false;
-    /** Connecting, and then the longest silence while reading, in ms. */
+    /** In ms: how long connecting, sending the whole body and waiting for the
+     *  response's head may take TOGETHER, and then the longest silence while
+     *  reading. A large upload needs a larger value, enough for its slowest
+     *  user's connection: 20 MB at 4 Mbit/s take 40 s, past the default. */
     int connectionTimeoutMs = 30000;
     /** How many redirects to follow; 0 hands a 3xx back as the response. */
     int numRedirectsToFollow = 5;
@@ -2266,11 +2269,13 @@ public:
    *  redirects. */
   std::unique_ptr<WebInputStream> createInputStream() const { return createInputStream(InputStreamOptions()); }
 
-  /** The body as text (as bytes; no decoding), or empty on failure. */
+  /** The body as text (as bytes; no decoding), or empty on failure, as
+   *  readEntireBinaryStream(). */
   std::string readEntireTextStream(bool usePostCommand = false) const;
   /** The body as bytes: of whatever response arrived -- a 404's error page
-   *  included -- or empty when none did. `usePostCommand` sends an empty
-   *  POST instead of a GET. Blocks. */
+   *  included -- or empty when none did, or not all of it: part of a file is
+   *  not handed over as the file. `usePostCommand` sends an empty POST
+   *  instead of a GET. Blocks. */
   std::vector<uint8_t> readEntireBinaryStream(bool usePostCommand = false) const;
 
   /**
@@ -2746,9 +2751,9 @@ private:
 /**
  * The hand-over between a platform that PUSHES a response (libcurl's
  * callbacks, NSURLSession's delegate) and a reader that pulls it: the head
- * once, then bytes. Bounded -- a megabyte -- so a fast server and a slow
- * reader do not buffer a whole download in memory: the producer waits for
- * room, and cancel() releases it.
+ * once, then bytes. Bounded -- a megabyte not read yet, and at most another
+ * that has been -- so a fast server and a slow reader do not buffer a whole
+ * download in memory: the producer waits for room, and cancel() releases it.
  */
 class HttpPipe {
 public:
@@ -2772,6 +2777,11 @@ public:
       const size_t take = n < room ? n : room;
       if (readPos_ > 0 && readPos_ == data_.size()) {
         data_.clear();
+        readPos_ = 0;
+      } else if (readPos_ >= kCapacity) {
+        // A reader that is always a little behind never empties it, and what
+        // it had read stayed until the end: the whole download, in memory.
+        data_.erase(data_.begin(), data_.begin() + (std::ptrdiff_t) readPos_);
         readPos_ = 0;
       }
       data_.insert(data_.end(), p, p + take);
@@ -2836,6 +2846,12 @@ public:
       return -1;
     }
     return 0;
+  }
+
+  /** How many bytes it holds, the ones already read among them. */
+  size_t held() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return data_.size();
   }
 
 private:
@@ -3513,8 +3529,9 @@ inline std::unique_ptr<HttpBackend> makeHttpBackend() { return nullptr; }
  * read() back at once. A cancelled stream stays cancelled. The timeout
  * (InputStreamOptions::connectionTimeoutMs) is kept the same way, by a
  * deadline on a thread of the stream's own: the time to the response's head,
- * and then the longest silence while reading -- whatever the platform library
- * underneath would have done (see netdetail::Watchdog).
+ * sending the request's body included, and then the longest silence while
+ * reading -- whatever the platform library underneath would have done (see
+ * netdetail::Watchdog).
  *
  * Blocking, so never on the audio thread.
  */
@@ -3545,8 +3562,8 @@ public:
   }
 
   /** True once something failed: no response, a refused request, a read
-   *  error, a timeout, a cancel. An HTTP error status is not one -- see
-   *  getStatusCode(). */
+   *  error, a body that ended before its Content-Length, a timeout, a
+   *  cancel. An HTTP error status is not one -- see getStatusCode(). */
   bool isError() const { return !error_.empty(); }
   /** What failed, for a person; empty when nothing did. */
   const std::string& getErrorMessage() const noexcept { return error_; }
@@ -3628,6 +3645,11 @@ public:
     if (got <= 0) {
       finished_ = true;
       if (got < 0) error_ = error.empty() ? std::string("the connection failed") : error;
+      // WinHTTP reports a connection closed part way through the body as its
+      // end; libcurl and NSURLSession as a failure. A 204 or 304 may state a
+      // length and has no body.
+      else if (total_ >= 0 && position_ < total_ && status_ != 204 && status_ != 304)
+        error_ = "the download ended early";
       return 0;
     }
     position_ += got;
@@ -3724,7 +3746,7 @@ private:
       const std::string location = netdetail::findHeader(headers_, "Location");
       if (!isRedirect(status_) || location.empty() || hop >= options_.numRedirectsToFollow) break;
 
-      const URL next = current.resolve(location);
+      URL next = current.resolve(location);
       if (next.getScheme() != "http" && next.getScheme() != "https")
         return fail("redirected to an unsupported scheme: " + next.toString());
       if (status_ == 303 || ((status_ == 301 || status_ == 302) && method == "POST")) {
@@ -3733,12 +3755,19 @@ private:
         netdetail::removeHeader(headers, "Content-Type");
         netdetail::removeHeader(headers, "Content-Length");
       }
-      if (next.getScheme() != current.getScheme() || next.getHost() != current.getHost() ||
+      // A host's letter case is not part of it: LOCALHOST is localhost.
+      if (next.getScheme() != current.getScheme() || !netdetail::sameHeaderName(next.getHost(), current.getHost()) ||
           next.getPortOrDefault() != current.getPortOrDefault()) {
         // Another origin is not told this one's secrets.
         netdetail::removeHeader(headers, "Authorization");
         netdetail::removeHeader(headers, "Cookie");
         netdetail::removeHeader(headers, "Proxy-Authorization");
+      } else if (!next.hasUserInfo_ && current.hasUserInfo_) {
+        // The same origin, by an absolute Location, which resolves without
+        // the credentials that a relative one keeps.
+        next.userInfo_ = current.userInfo_;
+        next.hasUserInfo_ = true;
+        next.rebuild();
       }
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -3789,6 +3818,22 @@ private:
   }};
 };
 
+namespace netdetail {
+
+/** A file's length, or -1. Asked of the filesystem without opening it: a
+ *  virus scanner may have a file it just saw being written open for itself. */
+inline int64_t sizeOnDisk(const std::string& path) {
+#if defined(_WIN32)
+  struct _stat64 st {};
+  return _wstat64(pathio::widenPath(path.c_str()).c_str(), &st) == 0 ? (int64_t) st.st_size : -1;
+#else
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0 ? (int64_t) st.st_size : -1;
+#endif
+}
+
+} // namespace netdetail
+
 inline std::unique_ptr<WebInputStream> URL::createInputStream(const InputStreamOptions& options) const {
   auto stream = std::make_unique<WebInputStream>(*this, options);
   if (!stream->connect()) return nullptr;
@@ -3799,7 +3844,10 @@ inline std::vector<uint8_t> URL::readEntireBinaryStream(bool usePostCommand) con
   std::vector<uint8_t> out;
   InputStreamOptions options;
   if (usePostCommand) options = options.withPostData(std::vector<uint8_t>()).withHttpRequestCmd("POST");
-  if (auto stream = createInputStream(options)) stream->readIntoVector(out);
+  if (auto stream = createInputStream(options)) {
+    stream->readIntoVector(out);
+    if (stream->isError()) out.clear();
+  }
   return out;
 }
 
@@ -3839,7 +3887,11 @@ inline URL::DownloadResult URL::downloadToFile(const std::string& targetFile, co
       }
       result.bytesWritten += got;
     }
-    out.flush();
+    // A short download is still in the buffer: this is where a full disk says no.
+    if (!out.close()) {
+      result.error = "could not write " + temp.getFile() + " (is the disk full?)";
+      return result;
+    }
   }
   if (stream.isError()) {
     result.error = stream.getErrorMessage();
@@ -3848,6 +3900,13 @@ inline URL::DownloadResult URL::downloadToFile(const std::string& targetFile, co
   const int64_t expected = stream.getTotalLength();
   if (expected >= 0 && expected != result.bytesWritten) {
     result.error = "the download ended early";
+    return result;
+  }
+  // Counted on the disk once the file is closed: the last buffered bytes --
+  // all of a small file -- are only written then, and a full disk showed
+  // nowhere else. The good file was replaced by an empty one, and succeeded.
+  if (netdetail::sizeOnDisk(temp.getFile()) != result.bytesWritten) {
+    result.error = "could not write " + temp.getFile() + " (is the disk full?)";
     return result;
   }
   if (!temp.overwriteTargetFileWithTemporary()) {

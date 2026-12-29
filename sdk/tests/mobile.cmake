@@ -100,6 +100,15 @@ sonore_add_standalone(SonoreSynthApp SOURCES examples/synth/plugin.cpp
   NAME "Sonore Synth" BUNDLE_ID com.sonorie.synth VERSION 1.0.0)
 add_test(NAME standalone_effect COMMAND SonoreSaturatorApp --verify)
 add_test(NAME standalone_instrument COMMAND SonoreSynthApp --verify)
+if(ANDROID)
+  # One whose page is a folder, which has to be in the library the APK carries
+  # and not only in the shell program beside it. Its id is no Android package
+  # name, and the APK is packaged all the same.
+  sonore_add_standalone(SonoreFolderApp SOURCES tests/ui_folder_fixture.cpp UI_DIR tests/data/ui_folder
+    UI_ENTRY index.html NAME "Sonore Folder" BUNDLE_ID com.sonorie.8-folder VERSION 1.0.0)
+  add_test(NAME apk_page COMMAND "${CMAKE_COMMAND}" "-DLIB=$<TARGET_FILE:SonoreFolderAppActivity>"
+           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/android_page.cmake")
+endif()
 
 # iOS: each example's AUv3 inside its app, and the AUv3 wrapper driven in
 # process in the simulator by the same self-test CI's Mac runs.

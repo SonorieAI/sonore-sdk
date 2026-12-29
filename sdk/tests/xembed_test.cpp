@@ -224,6 +224,105 @@ static void windowClosed() {
   check(c.exists() && c.parentOf(c.parent()) == again.peer(), "and it goes into the next one");
 }
 
+/** A plugin's editor: a window of the host's, ours in it, and nothing running
+ *  but the editor's own clock. */
+struct Editor {
+  ::Display* d = XOpenDisplay(nullptr);
+  ::Window hosts = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 500, 400, 0, 0, 0);
+  Component content;
+  NativeWindowX11 window;
+  Editor() {
+    XMapWindow(d, hosts);
+    XSync(d, False);
+    open();
+  }
+  ~Editor() {
+    window.close();
+    XCloseDisplay(d);
+  }
+  void open() { window.open((void*) (uintptr_t) hosts, content, 400, 300); }
+  ::Window peer() { return (::Window) (uintptr_t) window.handle(); }
+};
+
+static void inAnEditor() {
+  Client c;
+  Editor editor, another;
+  XEmbedComponent x((unsigned long) c.w);
+  editor.content.addChild(&x);
+  x.setBounds(Rect(10.0f, 20.0f, 120.0f, 60.0f));
+  const auto tick = [&] {
+    editor.window.processEvents();
+    x.updateBounds();
+  };
+  tick();
+  check(c.parent() == c.root(), "in an editor, a client waits to be told which window it is");
+  x.setParentWindow(editor.window.handle());
+  tick();
+  check(c.parentOf(c.parent()) == editor.peer() && c.attributes().map_state == IsViewable,
+        "and goes into the one it is given, and shows");
+  const float s = editor.window.scale();
+  editor.window.setScale(2.0f * s); // the host's word, whatever the desktop's is
+  tick();
+  ::XWindowAttributes socket{};
+  XGetWindowAttributes(c.d, c.parent(), &socket);
+  check(socket.x == std::lround(20 * s) && socket.y == std::lround(40 * s) && socket.width == std::lround(240 * s) &&
+            c.attributes().width == std::lround(240 * s) && c.attributes().height == std::lround(120 * s),
+        "at the scale the host gave the editor");
+  c.info(0);
+  tick();
+  check(c.attributes().map_state == IsUnmapped, "what the client says is heard on the editor's clock");
+  c.info(1);
+  tick();
+
+  another.window.close();
+  check(c.exists() && c.parentOf(c.parent()) == editor.peer(), "another editor closing is nothing to it");
+  editor.window.close();
+  XSetErrorHandler(&ignoreErrors);
+  check(c.exists() && c.parent() == c.root() && c.attributes().map_state == IsUnmapped,
+        "its own closing leaves the client alive, hidden, and the root's again");
+  x.updateBounds();
+  check(c.exists() && c.parent() == c.root(), "where it stays while there is no editor");
+  editor.open();
+  x.setParentWindow(editor.window.handle());
+  tick();
+  check(c.exists() && c.parentOf(c.parent()) == editor.peer() && c.attributes().map_state == IsViewable,
+        "and it goes into the next one");
+  editor.content.removeChild(&x);
+}
+
+/** A host may destroy its own window first and close the editor after. The
+ *  server gives the next window the same id as a rule. */
+static void hostGoesFirst() {
+  XSetErrorHandler(&ignoreErrors);
+  Client c;
+  auto first = std::make_unique<Editor>();
+  XEmbedComponent x;
+  first->content.addChild(&x);
+  x.setBounds(Rect(10.0f, 20.0f, 120.0f, 60.0f));
+  x.setParentWindow(first->window.handle());
+  const auto socket = [&] { return (::Window) x.getHostWindowID(); };
+  void* const gone = first->window.handle();
+  check(c.parentOf(socket()) == first->peer(), "a socket in an editor");
+  XDestroyWindow(first->d, first->hosts);
+  XSync(first->d, False);
+  first->window.processEvents();
+  check(!first->window.isOpen() && gfx::detail::peerScale(gone) == 0.0f,
+        "whose host destroys it: it is not one of the open windows any more");
+  first->content.removeChild(&x);
+  first.reset();
+
+  Editor next;
+  next.content.addChild(&x);
+  const float s = next.window.scale();
+  next.window.setScale(2.0f * s);
+  x.setParentWindow(next.window.handle());
+  ::XWindowAttributes a{};
+  check(c.parentOf(socket()) == next.peer() && XGetWindowAttributes(c.d, socket(), &a) &&
+            a.width == std::lround(240 * s),
+        "and there is a new one in the next editor, at that one's scale");
+  next.content.removeChild(&x);
+}
+
 static void clientDies() {
   Host h;
   XEmbedComponent x;
@@ -395,6 +494,8 @@ int main() {
   failed += run("XEMBED_MAPPED", mappedByFlag);
   failed += run("another window", otherWindow);
   failed += run("the window closes", windowClosed);
+  failed += run("a plugin's editor", inAnEditor);
+  failed += run("the editor's host goes first", hostGoesFirst);
   failed += run("the client goes away", clientDies);
   failed += run("the keyboard", typedInto);
   failed += run("a client that sizes itself", sizesItself);

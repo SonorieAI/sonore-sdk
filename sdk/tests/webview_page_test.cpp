@@ -21,6 +21,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <malloc.h>
 #include <new>
 #include <string>
@@ -387,6 +389,46 @@ static void testAskedTwice() {
   DestroyWindow(parent);
 }
 
+/** A slider pressed and let go of without a move, in each of the ways a pointer
+ *  lets go: the host hears the gesture end. On 'change' it did not, as that
+ *  never comes when the value is what it was. */
+static void testSliderLetGo(const std::string& html, const char* what) {
+  // Last in the page, so that its rows are there when this listener runs.
+  const std::string touch =
+      "<script>window.addEventListener('sonore:ready',function(){var s=document.querySelector('input[type=range]');"
+      "['pointerdown','pointerup','pointerdown','pointercancel'].forEach(function(t){"
+      "s.dispatchEvent(new PointerEvent(t,{pointerId:1,bubbles:true}));});sonore.set(0,0.5);});</script>";
+  const size_t end = html.rfind("</body>");
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview slider test", WS_OVERLAPPEDWINDOW, 0, 0, 720, 460, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  std::string heard;
+  bool done = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::GestureBegin) heard += "begin ";
+    if (m.kind == BridgeMessage::Kind::GestureEnd) heard += "end ";
+    if (m.kind == BridgeMessage::Kind::Set) done = true;
+  };
+  if (end != std::string::npos &&
+      host.create(parent, 700, 420, html.substr(0, end) + touch + html.substr(end), bridgeScript(probeDescriptor()),
+                  "sonore-page-test"))
+    for (int i = 0; i < kPatience / 20 && !done; ++i) pump(20);
+  if (heard != "begin end begin end ") std::printf("  (heard: %s)\n", heard.c_str());
+  check(heard == "begin end begin end ", what);
+  host.destroy();
+  DestroyWindow(parent);
+}
+
+/** The page the web editor guide starts a reader with. */
+static std::string guidePage() {
+  std::ifstream in(SONORE_WEB_EDITOR_GUIDE, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)), {});
+  const std::string open = "#define SONORE_UI_HTML R\"HTML(";
+  const size_t from = text.find(open), to = text.find(")HTML\"", from);
+  return from == std::string::npos || to == std::string::npos ? std::string()
+                                                              : text.substr(from + open.size(), to - from - open.size());
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a web editor's page ──\n");
@@ -404,6 +446,8 @@ int main() {
   testHostScale();
   testHiddenWhileHeld();
   testAskedTwice();
+  testSliderLetGo(fallbackHtml(probeDescriptor()), "a slider of the generated panel is let go of, moved or not");
+  testSliderLetGo(guidePage(), "...and one of the guide's page");
 
   // A page that tries to leave. Cancelled, it is still there 1.5 s later to
   // say so; followed, its document would have been replaced by the error page

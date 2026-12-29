@@ -217,7 +217,8 @@ function fallback() {
     };
     input.addEventListener("pointerdown", () => sonore.begin(i));
     input.addEventListener("input", () => sonore.set(i, sonore.fromNormalised(i, Number(input.value))));
-    input.addEventListener("change", () => sonore.end(i));
+    // Not on "change", which never comes when the slider is back where it was.
+    for (const up of ["pointerup", "pointercancel"]) input.addEventListener(up, () => sonore.end(i));
     row.append(p.label, input, text);
     box.appendChild(row);
     show(sonore.get(i));

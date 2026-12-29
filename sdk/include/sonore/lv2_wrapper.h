@@ -16,10 +16,12 @@
 // code the first time anyone adds a parameter: generating both from one table
 // is the whole reason the descriptor exists.
 //
-// Port layout (index order is the contract, and the TTL states it):
-//   effect:      [0..P-1] control in | [P] audio in L | [P+1] in R
-//                | [P+2] out L | [P+3] out R
-//   instrument:  [0..P-1] control in | [P] atom MIDI in | [P+1] out L | [P+2] out R
+// Port layout (index order is the contract, and the TTL states it). Those in
+// brackets are only there for a plugin that has them; lv2_ports.h has the
+// functions that count them:
+//   control in 0..P-1, [enabled: effects], [latency], freewheel, [MIDI in],
+//   [audio in: effects], [sidechain in], audio out, [aux outs], [MIDI out],
+//   meter peak, meter RMS, UI control, UI notify, [time], [gain reduction]
 //
 // LV2's control ports are one float* each, connected by the host and read per
 // run(): parameters land at block granularity, which the toolkit's smoothers
@@ -194,6 +196,11 @@ struct Plugin {
    *  would put an eval on the interface's clock for ever. */
   uint64_t notesSentLow = 0, notesSentHigh = 0;
   bool notesSentValid = false;
+  /** An interface has asked, and is owed the keyboard as it is, moved or not. */
+  bool notesOwed = false;
+  /** Frames run since the keyboard was last put on the notify port: after a
+   *  second it is sent again, as the state is. */
+  uint64_t framesSinceNotes = 0;
   /** The host's worker thread, if it offered one. Null is legal and means
    *  this plugin cannot be handed a file -- which is better than loading one
    *  in run() and calling it a feature. */
@@ -219,6 +226,8 @@ struct Plugin {
     std::string json;
     /** Which build of the state this is: see uiBuilt. */
     uint32_t build = 0;
+    /** The user chose no file, so there is nothing new to save. */
+    bool cancelled = false;
     UiText* next = nullptr;
     /** The next in uiTexts. */
     UiText* older = nullptr;
@@ -501,6 +510,14 @@ inline void activate(LV2_Handle handle) {
   // behaviour, and run() slices anything larger.
   self->shared.maxFrames = 8192;
   self->shared.mainChannels = (uint32_t) lv2Width();
+  // With the defaults, or the last run's settings: a control port is the
+  // plugin's to read in run() alone, so what a restored session set comes with
+  // the first one. The latency port is written again at the end of it.
+  //
+  // And with no events: what a run of no frames left for the next one is not
+  // for one after an activation, as in every other format. Its note-on played
+  // by itself there, and the host knew of no note to end.
+  clapwrap::discardEvents(&self->shared);
   clapwrap::prepareDsp(&self->shared);
   // With room for the latency to move: LV2 has no restart (see follow()).
   const uint32_t latency = clapwrap::dspLatency(self->shared.dsp);
@@ -639,7 +656,8 @@ inline void writeMidiOut(Plugin* self, uint32_t frameOffset, uint32_t frames) {
 constexpr uint32_t kUiNotifyMinimumBytes = 65536;
 
 /**
- * [audio-thread] Put the state on the notify port, if anything is owed.
+ * [audio-thread] Put the state and the keyboard on the notify port, if
+ * anything is owed.
  *
  * Owed means a UI asked, or the state moved since the last time it was sent,
  * or a second of audio has run since then. The second keeps an already-open
@@ -670,12 +688,16 @@ inline void writeUiNotify(Plugin* self) {
   // ── Which keys are sounding ─────────────────────────────────
   //
   // The last thing an LV2 interface could not see that the others could. Sent
-  // only when it CHANGED, which for a keyboard is a few times a second where
+  // when it CHANGED, which for a keyboard is a few times a second where
   // the meters move thirty -- and unlike the meters this cannot travel on a
   // control port, because a 32-bit mask does not survive a float's 24-bit
   // mantissa.
+  //
+  // And again when an interface asks, and every second, as the state is: one
+  // opened over a held chord drew its keyboard with every key up. That repeat
+  // goes AFTER the state, below, whose room it must not take.
   const uint64_t low = self->shared.notes.low(), high = self->shared.notes.high();
-  if (!self->notesSentValid || low != self->notesSentLow || high != self->notesSentHigh) {
+  const auto putNotes = [&] {
     const uint32_t words[4] = {self->shared.notes.word(0), self->shared.notes.word(1),
                                self->shared.notes.word(2), self->shared.notes.word(3)};
     const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + (uint32_t) sizeof(words);
@@ -689,8 +711,11 @@ inline void writeUiNotify(Plugin* self) {
       self->notesSentLow = low;
       self->notesSentHigh = high;
       self->notesSentValid = true;
+      self->notesOwed = false;
+      self->framesSinceNotes = 0;
     }
-  }
+  };
+  if (!self->notesSentValid || low != self->notesSentLow || high != self->notesSentHigh) putNotes();
 
   // ── The session has something to save ───────────────────────
   //
@@ -713,26 +738,26 @@ inline void writeUiNotify(Plugin* self) {
 
   const bool owed = self->uiStateRequested || self->uiStateSent != self->uiStateSeq ||
                     self->framesSinceUiState >= (uint64_t) self->sampleRate;
-  if (!owed) return;
-
   const uint32_t payload = (uint32_t) self->uiStateJson.size();
   const uint32_t need = (uint32_t) sizeof(LV2_Atom_Event) + atomPad(payload);
   // Too big for the buffer the host gave: keep the debt rather than sending
   // half a message. A page that receives truncated JSON does something much
   // worse than a page that is told nothing yet.
-  if (seq->atom.size + need > capacity) return;
+  if (owed && seq->atom.size + need <= capacity) {
+    auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
+    ev->time.frames = 0;
+    ev->body.size = payload;
+    ev->body.type = self->uridStateJson;
+    if (payload)
+      std::memcpy((uint8_t*) ev + sizeof(LV2_Atom_Event), self->uiStateJson.data(), payload);
+    seq->atom.size += need;
 
-  auto* ev = (LV2_Atom_Event*) ((uint8_t*) seq + sizeof(LV2_Atom) + seq->atom.size);
-  ev->time.frames = 0;
-  ev->body.size = payload;
-  ev->body.type = self->uridStateJson;
-  if (payload)
-    std::memcpy((uint8_t*) ev + sizeof(LV2_Atom_Event), self->uiStateJson.data(), payload);
-  seq->atom.size += need;
+    self->uiStateRequested = false;
+    self->uiStateSent = self->uiStateSeq;
+    self->framesSinceUiState = 0;
+  }
 
-  self->uiStateRequested = false;
-  self->uiStateSent = self->uiStateSeq;
-  self->framesSinceUiState = 0;
+  if (self->notesOwed || self->framesSinceNotes >= (uint64_t) self->sampleRate) putNotes();
 }
 
 /** A number out of an atom of any of the four types a host may send one in. */
@@ -798,6 +823,15 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     t.barNumber = (int32_t) bar;
     t.barStartBeats = bar * barLength * quarter;
     t.positionBeats = t.barStartBeats + barBeat * quarter;
+    // Right while every bar before this one was as long as it. After a change
+    // of meter the song's own count, time:beat, says where it is. Only where
+    // the two disagree by more than a float rounds: in a steady meter the bar
+    // stays on its whole number. And not from a host that sends the beat in
+    // the bar there: no song has had more bars than beats.
+    if (beat - barBeat >= bar && std::fabs(beat * quarter - t.positionBeats) > 0.05) {
+      t.barStartBeats = (beat - barBeat) * quarter;
+      t.positionBeats = beat * quarter;
+    }
     t.hasBeats = true;
   } else if (beat >= 0.0) {
     t.positionBeats = beat * quarter;
@@ -855,17 +889,17 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
   for (uint32_t c = 0; c < width; ++c)
     chans[c] = self->audioOut[c] ? self->audioOut[c] : self->audioOut[0];
 
-  // Is the host bouncing? Checked before anything else in the block, because a
-  // change re-prepares the DSP and everything below should run against the
-  // settings it was just prepared with.
-  updateFreeWheel(self);
-
   // Controls: one float each, read at block rate and clamped: the host wrote
   // whatever its UI or automation held, and trusting it blindly is how an
   // out-of-range value reaches a filter coefficient.
   for (int i = 0; i < SONORE_NUM_PARAMS && i < kDesc.numParams; ++i)
     if (self->controls[i])
       self->shared.params[i] = clampToRange(kDesc.params[i], *self->controls[i]);
+
+  // Is the host bouncing? Checked before anything below, because a change
+  // re-prepares the DSP and the rest should run against the settings it was
+  // just prepared with -- and after the controls, which prepare() is handed.
+  updateFreeWheel(self);
 
   // lv2:enabled reads inverted from bypass: > 0 means processing. A host that
   // never connected the (connectionOptional) port gets a plugin that is
@@ -1059,6 +1093,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     forEachAtomEvent(self->uiControlIn, [self](const LV2_Atom_Event* ev) {
       if (ev->body.type == self->uridStateRequest) {
         self->uiStateRequested = true;
+        self->notesOwed = true;
       } else if (ev->body.type == self->uridLoadFile && self->worker &&
                  self->worker->schedule_work) {
         // Handed straight to the host's thread. Nothing is read here, and
@@ -1070,6 +1105,7 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
     });
   }
   self->framesSinceUiState += sampleCount;
+  self->framesSinceNotes += sampleCount;
   if (clapwrap::dspConsumeStateDirty(self->shared.dsp)) self->stateChanged = true;
   writeUiNotify(self);
 
@@ -1148,6 +1184,7 @@ inline Lv2WorkerStatus workerWork(LV2_Handle handle, Lv2WorkerRespondFunction re
   auto* fresh = new Plugin::UiText;
   fresh->json = bagToJson(bag);
   fresh->build = ++self->uiBuilt;
+  fresh->cancelled = pathCopy.empty();
   // Listed before it is handed over, so a host that never delivers it
   // leaves it to cleanup() rather than to nobody.
   fresh->older = self->uiTexts;
@@ -1175,7 +1212,9 @@ inline Lv2WorkerStatus workerResponse(LV2_Handle handle, uint32_t size, const vo
     self->uiStateJson.swap(fresh->json);
     self->uiShown = fresh->build;
     ++self->uiStateSeq;
-    self->stateChanged = true;
+    // A DSP that lets go of its file on a cancel says so itself, with
+    // consumeStateDirty().
+    if (!fresh->cancelled) self->stateChanged = true;
   }
   fresh->next = self->uiRetired.load(std::memory_order_relaxed);
   while (!self->uiRetired.compare_exchange_weak(fresh->next, fresh, std::memory_order_release,
@@ -1845,7 +1884,9 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     // carry our exponent, so a host draws its own idea of logarithmic rather
     // than the exact curve. That is still enormously better than linear for a
     // frequency, and the plugin's own interface has the real curve anyway.
-    if (p.skew != 1.0f && p.skew > 0.0f && p.skew < 1.0f)
+    // From above zero only: port-props has both ends of one sign, and a host
+    // takes the logarithm of the lower.
+    if (p.skew > 0.0f && p.skew < 1.0f && p.minValue > 0.0f)
       std::fprintf(out, "        lv2:portProperty pprops:logarithmic ;\n");
     if (p.stepCount > 0) {
       // integer only when every step IS a whole number: the property is a
@@ -2089,8 +2130,8 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
         separator();
         char symbol[64], label[80];
         std::snprintf(symbol, sizeof(symbol), "aux%u_%u", (unsigned) b, (unsigned) c);
-        std::snprintf(label, sizeof(label), "%s %u", kDesc.auxOutputs[b].name,
-                      (unsigned) (c + 1));
+        const size_t n = copyUtf8(label, sizeof(label), kDesc.auxOutputs[b].name);
+        std::snprintf(label + n, sizeof(label) - n, " %u", (unsigned) (c + 1));
         std::fprintf(out,
                      "        a lv2:OutputPort , lv2:AudioPort ;\n"
                      "        lv2:index %d ;\n"
@@ -2170,6 +2211,15 @@ inline void writeTtl(std::FILE* out, const char* binaryName) {
     writeTurtleString(out, name);
     std::fprintf(out, "\" .\n");
   }
+}
+
+/** Close a file of the bundle: true when all of it was written. The text is
+ *  only in the C library's buffer until here, so a full disk shows now. */
+inline bool closeWritten(std::FILE* file, const char* path) {
+  const bool written = std::ferror(file) == 0;
+  if (std::fclose(file) == 0 && written) return true;
+  std::fprintf(stderr, "cannot write %s\n", path);
+  return false;
 }
 
 inline int ttlGeneratorMain(int argc, char** argv) {
@@ -2260,7 +2310,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
     writeTurtleString(manifest, kDesc.presets[i].name);
     std::fprintf(manifest, "\" ;\n    rdfs:seeAlso <presets.ttl> .\n");
   }
-  std::fclose(manifest);
+  if (!closeWritten(manifest, path)) return 1;
 
   if (numFactoryPresets() > 0) {
     std::snprintf(path, sizeof(path), "%s/presets.ttl", dir);
@@ -2270,7 +2320,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
       return 1;
     }
     writePresetsTtl(presets, uri);
-    std::fclose(presets);
+    if (!closeWritten(presets, path)) return 1;
   }
 
   std::snprintf(path, sizeof(path), "%s/plugin.ttl", dir);
@@ -2280,7 +2330,7 @@ inline int ttlGeneratorMain(int argc, char** argv) {
     return 1;
   }
   writeTtl(plugin, binary);
-  std::fclose(plugin);
+  if (!closeWritten(plugin, path)) return 1;
   std::printf("wrote %s/manifest.ttl and plugin.ttl for <%s>\n", dir, uri);
   return 0;
 }

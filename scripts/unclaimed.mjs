@@ -68,7 +68,7 @@ const NOT_A_CAPABILITY = new Set([
   "WantsTransport", "WantsHostInfo", "WantsTrackInfo", "WantsFile", "HasVoiceCapacity",
   "HasActiveVoices", "HasStateBag", "HasLatency", "HasTail", "HasPrepare", "HasReset",
   "HasGainReduction", "HasReadout", "HasPitchBendRange", "HasOldPitchBendRange", "HasVoiceCount",
-  "SonoreTakesMidi", "SonoreTakesContext", "SonoreTakesSidechain",
+  "SonoreTakesMidi", "SonoreTakesContext", "SonoreTakesSidechain", "SonoreTakesDouble", "SonoreTakesDoubleCtx",
   "SonoreWantsTransport", "SonoreHasLatency", "SonoreHasGainReduction", "SonoreHasReadout",
 
   // ── Conditional storage ──
@@ -110,7 +110,7 @@ const NOT_A_CAPABILITY = new Set([
   "ActivityState", "Runtime", "RemoteIo",
   // The standalone's per-block buffers, owned by its App: the "standalone app"
   // row is what somebody looks for.
-  "StandaloneScratch",
+  "StandaloneScratch", "FileDelays",
   // The CLAP and VST3 wrappers' views of one piece of a block longer than the
   // host promised -- its events, parameter queues and buses, offset to where
   // the piece starts: what the format rows are made of, nothing to look for.

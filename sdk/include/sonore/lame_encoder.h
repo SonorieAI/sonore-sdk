@@ -57,6 +57,8 @@
 #include <utility>
 #include <vector>
 
+#include "audiofile.h"
+#include "dialog_program.h"
 #include "path_io.h"
 #include "wav.h"
 
@@ -93,6 +95,7 @@ struct ProcessResult {
   bool started = false;
   bool timedOut = false;
   int exitCode = -1; // -1 when it did not exit on its own
+  bool exitKnown = true; // false when it ended and somebody else took its answer
   std::string error;
 };
 
@@ -218,6 +221,9 @@ inline ProcessResult runProcess(const std::string& exe, const std::vector<std::s
   posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
   posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+  posix_spawnattr_t attributes;
+  posix_spawnattr_init(&attributes);
+  posix_spawnattr_setflags(&attributes, detail::keepDescriptorsFromChild(&actions));
 #if defined(__APPLE__)
   char** env = *_NSGetEnviron();
 #else
@@ -225,9 +231,8 @@ inline ProcessResult runProcess(const std::string& exe, const std::vector<std::s
 #endif
   pid_t pid = 0;
   // posix_spawn, not posix_spawnp: the path is used as given, never searched.
-  // Descriptors the host opened without FD_CLOEXEC are still inherited here;
-  // stdio, which is what an encoder would write to, is not.
-  const int rc = posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv.data(), env);
+  const int rc = posix_spawn(&pid, exe.c_str(), &actions, &attributes, argv.data(), env);
+  posix_spawnattr_destroy(&attributes);
   posix_spawn_file_actions_destroy(&actions);
   if (rc != 0) {
     result.error = "the encoder could not be started (errno " + std::to_string(rc) + ")";
@@ -244,6 +249,14 @@ inline ProcessResult runProcess(const std::string& exe, const std::vector<std::s
   for (;;) {
     const pid_t done = waitpid(pid, &status, WNOHANG);
     if (done == pid) break;
+    if (done < 0 && errno == EINTR) continue;
+    if (done < 0 && errno == ECHILD) {
+      // It has ended, and somebody else collected it: a host with SIGCHLD
+      // ignored, or one that reaps every child itself. What it returned is
+      // not ours to know.
+      result.exitKnown = false;
+      return result;
+    }
     if (done < 0) {
       result.error = "the encoder could not be waited for";
       return result;
@@ -262,6 +275,27 @@ inline ProcessResult runProcess(const std::string& exe, const std::vector<std::s
   else result.error = "the encoder was killed by a signal";
   return result;
 #endif
+}
+
+/** How long the MP3 plays, from its frames' headers alone. */
+inline double mp3Seconds(const std::vector<uint8_t>& mp3) {
+  codec::mp3dec_t decoder;
+  codec::mp3dec_init(&decoder);
+  double seconds = 0.0;
+  const uint8_t* p = mp3.data();
+  // Without the ID3v1 tag that Options' title and the rest end the file with:
+  // of less than ten frames before one, the decoder finds none.
+  const size_t frames = lossydetail::mp3FramesEnd(mp3.data(), mp3.size());
+  int left = frames < (size_t) INT32_MAX ? (int) frames : INT32_MAX;
+  while (left > 0) {
+    codec::mp3dec_frame_info_t info{};
+    const int samples = codec::mp3dec_decode_frame(&decoder, p, left, nullptr, &info);
+    if (info.frame_bytes <= 0) break;
+    if (samples > 0 && info.hz > 0) seconds += (double) samples / info.hz;
+    p += info.frame_bytes;
+    left -= info.frame_bytes;
+  }
+  return seconds;
 }
 
 /** The system's directory for temporary files, as UTF-8. */
@@ -522,10 +556,17 @@ public:
         lamedetail::runProcess(exe_, arguments(options, wav.path(), out.path()),
                                options.timeoutSeconds);
     if (!run.started || run.timedOut || !run.error.empty()) return failWith(run.error.c_str());
-    if (run.exitCode != 0)
+    if (run.exitKnown && run.exitCode != 0)
       return failWith(("the encoder failed with exit code " + std::to_string(run.exitCode)).c_str());
     if (!lamedetail::readWholeFile(out.path(), mp3) || mp3->empty())
       return failWith("the encoder finished but wrote nothing");
+    // With no exit code, only the MP3 can say whether the encoder got to the
+    // end: an encoder adds samples at both ends, so a whole one is never
+    // shorter than what went in.
+    if (!run.exitKnown && lamedetail::mp3Seconds(*mp3) < (double) numFrames / sampleRate) {
+      mp3->clear();
+      return failWith("the encoder stopped before the end");
+    }
     return true;
   }
 

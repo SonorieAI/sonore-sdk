@@ -37,13 +37,14 @@ writes into a folder that already has anything in it.
 | Option | What it does |
 | --- | --- |
 | `-DTYPE=instrument` | starts an eight-voice synth instead of a filter |
-| `-DID=com.mycompany.myplugin` | sets the plugin's id (see below) |
+| `-DID="com.mycompany.myplugin"` | sets the plugin's id (see below); in quotes, as PowerShell cuts a bare one at its first dot |
 | `-DAU_SUBTYPE=`, `-DAU_MANUFACTURER=` | set the Audio Unit's four-character codes, which the AAX uses too |
 
 **Choose the id now.** The generator prints the plugin's id, here
 `com.mycompany.myfilter`. It is how every host and every saved session
 recognises the plugin, so changing it later orphans every session that used it.
-If the derived id is not the one to keep, generate again with `-DID=`.
+If the derived id is not the one to keep, generate again with
+`-DID="..."`.
 
 The Audio Unit's codes are derived too: the manufacturer code from the vendor,
 shared by all your plugins, and the subtype from the id, so each plugin has its

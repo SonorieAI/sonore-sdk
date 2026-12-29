@@ -172,6 +172,11 @@ cmake -G Ninja -S . -B build-ios -DCMAKE_SYSTEM_NAME=iOS \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
 ```
 
+The app has UIKit's scene life cycle, which one built with the iOS 27 SDK must
+have to launch, and the `Info.plist` that is written for it declares its one
+scene. If you put an `Info.plist` of your own in its place, copy the
+`UIApplicationSceneManifest` from `sdk/cmake/iOS-App-Info.plist.in` into it.
+
 iOS 15 and later. Not yet: the software keyboard for a text field in the native
 editor, and VoiceOver.
 
@@ -183,7 +188,7 @@ builds `MyPluginApp.apk` beside the command-line program:
 
 ```
 cmake -G Ninja -S . -B build-android \
-  -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/android.toolchain.cmake \
+  -DCMAKE_TOOLCHAIN_FILE="<ndk>/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28
 cmake --build build-android --target MyPluginAppInstall
 ```
@@ -192,7 +197,10 @@ cmake --build build-android --target MyPluginAppInstall
 it. Packaging uses the Android SDK's own tools and a JDK -- no Gradle -- so set
 `ANDROID_HOME` and `JAVA_HOME` if they are not found; the APK is signed with
 the debug key, and a store needs yours. Android 9 (API 28) and later; MIDI from
-Android 10. The app shows the plugin's page in a WebView, or the native
+Android 10. `BUNDLE_ID` is the app's package name, where every part has to start
+with a letter and hold only letters, digits and `_`: any other id is made into
+one (`com.8dio.my-synth` becomes `com.p8dio.my_synth`), and configuring says so.
+The app shows the plugin's page in a WebView, or the native
 editor; plays through AAudio while it is in front; takes every MIDI keyboard
 plugged in; and, for an effect, the microphone, by the same rule as on iOS.
 

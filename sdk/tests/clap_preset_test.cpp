@@ -9,17 +9,52 @@
 // answering with the old values until something drained the queue.
 //
 // A probe with 300 parameters and one preset, compiled in so its CLAP entry
-// can be driven directly.
+// can be driven directly. Its DSP can keep its parameters in an
+// AudioProcessorValueTreeState and save that, as one ported from a framework
+// that has them there does.
 #define SONORE_NUM_PARAMS 300
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
+
+#include <memory>
 
 #include <sonore/dsp.h>
+#include <sonore/value_tree_state.h>
+
+/** What the probe's saveState hands back: nothing, the tree's copyState(), or
+ *  that nested in a bag of its own. */
+enum class Keeps { Nothing, Tree, NestedTree };
+static Keeps g_keeps = Keeps::Nothing;
+
+static sonore::AudioProcessorValueTreeState::ParameterLayout probeLayout() {
+  sonore::AudioProcessorValueTreeState::ParameterLayout layout;
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    const std::string id = "p" + std::to_string(i);
+    layout.add(std::make_unique<sonore::AudioParameterFloat>(id, id, 0.0f, 1.0f, 0.0f));
+  }
+  return layout;
+}
 
 struct SonoreDsp {
+  sonore::AudioProcessorValueTreeState tree{nullptr, "PROBE", probeLayout()};
   void prepare(const sonore::ProcessSpec&) {}
-  void process(sonore::AudioBlock<float>&, const float*) {}
+  void process(sonore::AudioBlock<float>&, const float* p) { tree.updateFromHost(p, SONORE_NUM_PARAMS); }
+  void saveState(sonore::StateBag& bag) const {
+    if (g_keeps == Keeps::Tree) bag = tree.copyState();
+    if (g_keeps != Keeps::NestedTree) return;
+    std::vector<uint8_t> bytes;
+    tree.copyState().serialise(bytes);
+    bag.setBytes("tree", bytes.data(), bytes.size());
+  }
+  void loadState(const sonore::StateBag& bag) {
+    if (g_keeps == Keeps::Tree) tree.replaceState(bag);
+    const std::vector<uint8_t>* bytes = bag.getBytes("tree");
+    sonore::StateBag nested;
+    if (bytes && nested.deserialise(bytes->data(), bytes->size())) tree.replaceState(nested);
+  }
 };
 
 #include <sonore/plugin.h>
@@ -28,7 +63,7 @@ struct SonoreDsp {
 static sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS];
 static char g_ids[SONORE_NUM_PARAMS][8];
 static float g_presetValues[SONORE_NUM_PARAMS];
-static const sonore::Preset kPresets[1] = {{"All up", g_presetValues, SONORE_NUM_PARAMS}};
+static sonore::Preset kPresets[1] = {{"All up", g_presetValues, SONORE_NUM_PARAMS}};
 static const bool g_tableBuilt = [] {
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
     std::snprintf(g_ids[i], sizeof(g_ids[i]), "p%d", i);
@@ -39,6 +74,12 @@ static const bool g_tableBuilt = [] {
     kParamTable[i].defaultValue = 0.0f;
     g_presetValues[i] = 0.5f + 0.001f * (float) (i % 100);
   }
+  // Longer than CLAP has room for, in characters of three bytes.
+  static std::string label = "p3 x", group = "g";
+  for (int i = 0; i < 400; ++i) group += "\xE3\x82\xB3";
+  for (int i = 0; i < 90; ++i) label += "\xE3\x82\xB3";
+  kParamTable[3].label = label.c_str();
+  for (int i = 0; i < 16; ++i) kParamTable[i].group = group.c_str();
   return true;
 }();
 
@@ -85,6 +126,102 @@ const clap_host_t kHost = {CLAP_VERSION_INIT, nullptr, "com.sonorie.clap-preset-
                            hostRequest,       hostRequest};
 } // namespace
 
+static void silentBlock(const clap_plugin_t* plugin) {
+  static float left[256], right[256];
+  float* channels[2] = {left, right};
+  clap_audio_buffer_t audio{};
+  audio.data32 = channels;
+  audio.channel_count = 2;
+  const clap_input_events_t in{nullptr, [](const clap_input_events_t*) { return 0u; },
+                               [](const clap_input_events_t*, uint32_t) -> const clap_event_header_t* { return nullptr; }};
+  const clap_output_events_t out{nullptr, [](const clap_output_events_t*, const clap_event_header_t*) { return true; }};
+  clap_process_t block{};
+  block.frames_count = 256;
+  block.audio_inputs = block.audio_outputs = &audio;
+  block.audio_inputs_count = block.audio_outputs_count = 1;
+  block.in_events = &in;
+  block.out_events = &out;
+  plugin->process(plugin, &block);
+}
+
+/** A DSP that saves its parameters again, in a tree: the preset it is on is
+ *  modified when the user has changed something, and not before. */
+static void testSavedTree(const clap_plugin_t* plugin, Keeps keeps, const std::string& how) {
+  using namespace sonore::clapwrap;
+  g_keeps = keeps;
+  Instance* inst = self(plugin);
+  const auto load = [&](const std::vector<uint8_t>& session) {
+    size_t at = 0;
+    const bool ok = loadStateBody(inst, [&](void* to, size_t size) -> size_t {
+      const size_t n = (std::min)(size, session.size() - at);
+      if (n > 0) std::memcpy(to, session.data() + at, n);
+      at += n;
+      return n;
+    });
+    silentBlock(plugin);
+    return ok && inst->presets.currentName() == "All up";
+  };
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->params[i] = 0.0f;
+  inst->dsp.tree.state.clear();
+  silentBlock(plugin);
+  std::string why;
+  check(inst->presets.load(0, &why) && !inst->presets.isDirty(), (how + ": a factory preset loads").c_str());
+  silentBlock(plugin);
+  check(!inst->presets.isDirty(), "...and a block later, untouched, it is not modified");
+
+  std::vector<uint8_t> session;
+  check(captureStateBlob(inst, session) && load(session) && !inst->presets.isDirty(),
+        "...nor is the session saved then");
+  // The hash a session has from before the tree's copies were left out of it:
+  // FNV-1a over the values, then the bag, which is the blob's tail.
+  const size_t bagAt = stateBagAt(session);
+  uint64_t before = 1469598103934665603ull;
+  const auto mix = [&before](const uint8_t* bytes, size_t n) {
+    for (size_t i = 0; i < n; ++i) before = (before ^ bytes[i]) * 1099511628211ull;
+  };
+  mix(session.data() + sizeof(StateHeader), 4 * (size_t) SONORE_NUM_PARAMS);
+  mix(session.data() + bagAt, session.size() - bagAt);
+  std::memcpy(session.data() + bagAt - 8, &before, 8);
+  check(load(session) && !inst->presets.isDirty(), "...nor one an earlier build saved unmodified");
+  ++before;
+  std::memcpy(session.data() + bagAt - 8, &before, 8);
+  check(load(session) && inst->presets.isDirty(), "...while one it saved modified stays so");
+
+  check(inst->presets.load(0, &why), "...the preset again");
+  inst->params[7] = 0.0f;
+  check(inst->presets.isDirty(), "...a parameter moved: modified");
+  check(inst->presets.load(0, &why), "...the preset again");
+  silentBlock(plugin);
+  inst->dsp.tree.state.setString("sample", "kick.wav");
+  check(inst->presets.isDirty(), "...and so with anything else the tree holds");
+  inst->dsp.tree.state.clear();
+  g_keeps = Keeps::Nothing;
+}
+
+/** What is left out is the tree's copy, and nothing that only looks like it. */
+static void testWhatIsLeftOut() {
+  using sonore::StateBag;
+  const std::vector<float> values(SONORE_NUM_PARAMS, 0.25f);
+  const auto same = [&](const StateBag& a, const StateBag& b) {
+    return sonore::clapwrap::soundHashOf(values, a) == sonore::clapwrap::soundHashOf(values, b);
+  };
+  const auto bagOf = [](const char* key, double value, bool tree) {
+    StateBag bag;
+    if (tree) bag.setString("@type", "PROBE");
+    bag.setDouble(key, value);
+    return bag;
+  };
+  check(same(bagOf("param.p12", 0.1, true), bagOf("param.p12", 0.9, true)), "a tree's copy of a parameter is left out");
+  check(!same(bagOf("param.p12", 0.1, false), bagOf("param.p12", 0.9, false)),
+        "a plugin's own key of that name, with no tree, counts");
+  check(!same(bagOf("param.p12x", 0.1, true), bagOf("param.p12x", 0.9, true)),
+        "and so does one that is no parameter of ours");
+  StateBag plain;
+  plain.setString("expression", "tanh(x)");
+  check(sonore::clapwrap::soundHashOf(values, plain) == sonore::clapwrap::wholeSoundHashOf(values, plain),
+        "a bag with no tree in it hashes as it always did");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a CLAP factory preset with 300 parameters ──\n");
@@ -123,9 +260,44 @@ int main() {
   std::snprintf(line, sizeof(line), "get_value answers with the preset straight away, for every "
                 "parameter (%d of 300)", right);
   check(right == 300, line);
+  {
+    const auto whole = [](const char* text, size_t size) {
+      const size_t n = std::strlen(text);
+      return n + 4 >= size && n < size && sonore::StateBag::isUtf8Text((const uint8_t*) text, n);
+    };
+    clap_param_info_t info{};
+    clap_remote_controls_page_t page{};
+    check(params->get_info(plugin, 3, &info) && whole(info.name, sizeof(info.name)) &&
+              whole(info.module, sizeof(info.module)),
+          "a parameter's name and group too long for CLAP end on a whole character");
+    const auto* pages =
+        static_cast<const clap_plugin_remote_controls_t*>(plugin->get_extension(plugin, CLAP_EXT_REMOTE_CONTROLS));
+    check(pages && pages->get(plugin, 0, &page) && whole(page.section_name, sizeof(page.section_name)) &&
+              whole(page.page_name, sizeof(page.page_name)),
+          "...and so does the name of a page of controls");
+  }
   std::snprintf(line, sizeof(line), "and the host is asked to rescan the values (%d time(s))",
                 g_rescans);
   check(g_rescans >= 1, line);
+
+  // An update may leave a preset with no name at all. The one a session was
+  // saved on is looked for by name, and a null one ended the program.
+  {
+    sonore::clapwrap::Instance* inst = sonore::clapwrap::self(plugin);
+    std::vector<uint8_t> session;
+    const bool saved = sonore::clapwrap::captureStateBlob(inst, session);
+    kPresets[0].name = nullptr;
+    size_t at = 0;
+    const bool loaded = sonore::clapwrap::loadStateBody(inst, [&](void* to, size_t size) -> size_t {
+      const size_t n = (std::min)(size, session.size() - at);
+      if (n > 0) std::memcpy(to, session.data() + at, n);
+      at += n;
+      return n;
+    });
+    kPresets[0].name = "All up";
+    check(saved && loaded && inst->presets.currentName() == "All up" && inst->presets.currentIndex() == -1,
+          "a session on a preset that has no name now opens, and is in no row of the list");
+  }
 
   // A descriptor that declares more parameters than the arrays hold -- which
   // a release build loads. applyPreset writes one value per DECLARED
@@ -148,6 +320,10 @@ int main() {
     check(sonore::clapwrap::factoryPresetValues(declared, 0, whole, 6) && whole[5] == 0.6f,
           "...and the same preset into an array that holds it is applied");
   }
+
+  testSavedTree(plugin, Keeps::Tree, "a DSP that saves its parameter tree");
+  testSavedTree(plugin, Keeps::NestedTree, "one that nests it in a bag of its own");
+  testWhatIsLeftOut();
 
   plugin->deactivate(plugin);
   plugin->destroy(plugin);

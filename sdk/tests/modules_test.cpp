@@ -17,6 +17,8 @@
 //               known frames, timestamps, exact seeks, the soundtrack's
 //               length and pitch. Then VideoComponent plays it at 4x on its
 //               clock and the frames it shows are read back as colours.
+//               And small files ffmpeg wrote, of kinds Windows has no encoder
+//               for: pictures out of order, low rates, Matroska, surround.
 //   CAMERA      enumeration and every refusal path. This machine has no
 //               camera, which is said in the output rather than implied by
 //               a pass: a camera that IS present is opened and must deliver
@@ -30,8 +32,10 @@
 #include <sonore/gfx/widgets.h>
 #include <sonore/gfx/widgets2.h>
 
+#include "mp4_files.h"
 #include "video_test_file.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -183,6 +187,55 @@ void testThreadedBatching() {
   check(d.counters().delivered == 7, "delivered is counted");
 }
 
+/** Another thread's processPendingEvents() is in a send that takes its time.
+ *  The destination's own thread has nothing to do until it returns; it asked
+ *  whether the next one was due as fast as it could for as long as that took. */
+void testThreadedWaitsForASend() {
+  std::printf("\nThreadedAnalyticsDestination: its thread while another one sends\n");
+  struct SlowSender : ThreadedAnalyticsDestination {
+    explicit SlowSender(Settings s) : ThreadedAnalyticsDestination(std::move(s)) {}
+    ~SlowSender() override { stopAnalyticsThread(); }
+    std::atomic<bool> inSend{false}, letGo{false};
+    std::atomic<int> sent{0};
+
+  protected:
+    bool logBatchedEvents(const std::vector<AnalyticsEvent>&) override {
+      inSend = true;
+      while (!letGo.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      ++sent;
+      return true;
+    }
+  };
+  ThreadedAnalyticsDestination::Settings s;
+  s.batchPeriodMs = 1000;
+  std::atomic<double> now{0.0};
+  std::atomic<long> asked{0};
+  SlowSender d(s);
+  d.setClock([&]() {
+    ++asked;
+    return now.load();
+  });
+  d.logEvent(makeEvent("first"));
+  now = 2.0;
+  std::thread window([&] { d.processPendingEvents(); });
+  while (!d.inSend.load()) std::this_thread::yield();
+  d.startAnalyticsThread();
+  now = 4.0; // the thread's first send is due, and the other one still going
+  std::this_thread::sleep_for(std::chrono::milliseconds(300)); // past its longest wait
+  asked = 0;
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const long during = asked.load();
+  char what[160];
+  std::snprintf(what, sizeof what, "it sleeps while another thread's send is on its way: asked the time %ld times in 0.3 s", during);
+  check(during < 50, what);
+  d.logEvent(makeEvent("second"));
+  d.letGo = true;
+  window.join();
+  now = 6.0;
+  for (int i = 0; i < 500 && d.sent.load() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  check(d.sent.load() == 2, "and makes the next send itself once that one is over");
+}
+
 void testThreadedRetry() {
   std::printf("\nThreadedAnalyticsDestination: retry with backoff\n");
   double now = 0.0;
@@ -252,6 +305,138 @@ void testRateAndBound() {
   for (int i = 0; i < 8; ++i) bounded.logEvent(makeEvent("q" + std::to_string(i)));
   check(bounded.numPendingEvents() == 5 && bounded.counters().droppedQueueFull == 3,
         "past maxQueuedEvents the oldest are dropped and counted");
+}
+
+/** The file at `path`, held by another program for as long as this lives: not
+ *  to be opened, or, with `reads`, only not to be deleted. */
+struct HeldFile {
+#if defined(_WIN32)
+  HANDLE handle;
+  HeldFile(const std::string& path, bool reads)
+      : handle(CreateFileW(pathio::widenPath(path.c_str()).c_str(), GENERIC_READ,
+                           reads ? FILE_SHARE_READ | FILE_SHARE_WRITE : 0, nullptr, OPEN_EXISTING, 0, nullptr)) {}
+  ~HeldFile() { CloseHandle(handle); }
+#else
+  // Nothing holds a file here, but it can be one that may not be read. One
+  // that may not be deleted is its folder's doing.
+  std::filesystem::path what;
+  std::filesystem::perms was;
+  HeldFile(const std::string& path, bool reads) : what(path) {
+    if (reads) what = what.parent_path();
+    was = std::filesystem::status(what).permissions();
+    std::filesystem::permissions(what, reads ? std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec
+                                             : std::filesystem::perms::none);
+  }
+  ~HeldFile() { std::filesystem::permissions(what, was); }
+#endif
+  HeldFile(const HeldFile&) = delete;
+  HeldFile& operator=(const HeldFile&) = delete;
+};
+
+/** More than one at the file: two copies of a plugin, or a virus scanner. */
+void testSharedEventsFile() {
+  const std::string folder = tempPath("shared");
+  std::filesystem::create_directory(std::filesystem::u8path(folder));
+  const std::string file = folder + "/events.json";
+  ThreadedAnalyticsDestination::Settings s;
+  s.unsentEventsFile = file;
+  s.batchPeriodMs = 60000;
+  s.maxQueuedEvents = 5;
+  // What the next session finds, by name.
+  const auto next = [&] {
+    std::string names;
+    for (const std::string& each : {file, file + ".tmp"}) {
+      std::string text;
+      if (std::FILE* f = pathio::open(each.c_str(), "rb")) {
+        char buf[8192];
+        text.assign(buf, std::fread(buf, 1, sizeof buf, f));
+        std::fclose(f);
+      }
+      std::deque<AnalyticsEvent> found;
+      ThreadedAnalyticsDestination::parseEvents(text, found, 100);
+      for (const AnalyticsEvent& e : found) names += e.name + " ";
+    }
+    return names;
+  };
+  const auto clean = [&] {
+    pathio::remove(file.c_str());
+    pathio::remove((file + ".tmp").c_str());
+  };
+  clean();
+  {
+    FakeSender a(s), b(s);
+    a.startAnalyticsThread();
+    b.startAnalyticsThread();
+    a.logEvent(makeEvent("a"));
+    b.logEvent(makeEvent("b"));
+    a.stopAnalyticsThread();
+    b.stopAnalyticsThread();
+    check(next() == "a b ", "two that share the file each leave their events, whichever stops last");
+  }
+  clean();
+  {
+    FakeSender a(s), b(s);
+    a.startAnalyticsThread();
+    b.startAnalyticsThread();
+    for (int i = 0; i < 4; ++i) a.logEvent(makeEvent("a" + std::to_string(i)));
+    for (int i = 0; i < 3; ++i) b.logEvent(makeEvent("b" + std::to_string(i)));
+    a.stopAnalyticsThread();
+    b.stopAnalyticsThread();
+    check(next() == "a2 a3 b0 b1 b2 " && b.counters().droppedQueueFull == 2,
+          "...up to as many as one may hold, the oldest going first");
+  }
+  clean();
+  {
+    FakeSender monday(s);
+    monday.logEvent(makeEvent("monday"));
+  }
+  {
+    FakeSender tuesday(s);
+    {
+      const HeldFile scanner(file, false);
+      tuesday.startAnalyticsThread();
+    }
+    tuesday.logEvent(makeEvent("tuesday"));
+  }
+  check(next() == "monday tuesday ", "a file that cannot be opened at the start is not taken for none");
+  {
+    FakeSender wednesday(s);
+    const HeldFile scanner(file, false);
+    wednesday.logEvent(makeEvent("wednesday"));
+    wednesday.stopAnalyticsThread();
+  }
+  check(next() == "monday tuesday wednesday ", "nor one that cannot be at the stop, and nothing is lost");
+  {
+    FakeSender thursday(s);
+    size_t queued = 0;
+    {
+      const HeldFile scanner(file, true);
+      thursday.startAnalyticsThread();
+      queued = thursday.numPendingEvents();
+    }
+    const std::string left = next();
+    const bool there = left.find("monday tuesday ") == 0;
+    check(there ? queued <= 1 : queued == 3, "events of a file that cannot be deleted are not queued as well");
+  }
+  clean();
+  {
+    // Kept under both names, more than the queue has room for.
+    int n = 0;
+    for (const std::string& each : {file, file + ".tmp"}) {
+      std::deque<AnalyticsEvent> kept;
+      for (int i = 0; i < 4; ++i) kept.push_back(makeEvent("e" + std::to_string(n++)));
+      const std::string text = ThreadedAnalyticsDestination::serialiseEvents(kept);
+      pathio::writeWhole(each.c_str(), text.data(), text.size());
+    }
+    FakeSender friday(s);
+    friday.startAnalyticsThread();
+    friday.stopAnalyticsThread();
+    check(next() == "e3 e4 e5 e6 e7 " && friday.counters().droppedQueueFull == 3,
+          "of more than the queue holds in the two files the oldest go, and are counted");
+  }
+  clean();
+  std::error_code ec;
+  std::filesystem::remove(std::filesystem::u8path(folder), ec);
 }
 
 void testPersistence() {
@@ -346,6 +531,34 @@ void testPersistence() {
           "events are kept, after the last session's, when its file is open elsewhere");
   }
   pathio::remove(file.c_str());
+  // Stopped, started and stopped again in one session with no way out: a
+  // destination that runs while an editor is open. The second stop wrote its
+  // own events over the ones the first had saved.
+  {
+    ThreadedAnalyticsDestination::Settings s;
+    s.unsentEventsFile = file;
+    s.batchPeriodMs = 60000;
+    FakeSender d(s);
+    d.fail = true;
+    d.startAnalyticsThread();
+    d.logEvent(makeEvent("first"));
+    d.stopAnalyticsThread();
+    d.stopAnalyticsThread(); // nothing new: the file is left alone
+    check(d.counters().saved == 1 && fileExists(file), "a second stop in a row does not save the same events again");
+    d.startAnalyticsThread();
+    check(d.numPendingEvents() == 1 && d.counters().restored == 1, "a start after a stop has the events the stop saved");
+    d.logEvent(makeEvent("second"));
+    d.stopAnalyticsThread();
+    d.logEvent(makeEvent("third"));
+    d.stopAnalyticsThread(); // not started in between
+    FakeSender next(s);
+    next.fail = true;
+    next.startAnalyticsThread();
+    check(next.numPendingEvents() == 3, "and the next session has the events of all three stops");
+  }
+  pathio::remove(file.c_str());
+
+  testSharedEventsFile();
 
   // The parser, on what it must refuse and what it must keep.
   std::deque<AnalyticsEvent> out;
@@ -804,6 +1017,11 @@ void testVideoComponent(const std::string& file) {
   v.setPlayPosition(0.1);
   idle(100);
   check(settlesAt(0.5, Hue::Green), "...and after two in a row, the second one's frame stays");
+#if defined(_WIN32)
+  // No frame begins there, and the picture stayed as it was.
+  check(settlesAt(v.videoDuration(), Hue::Blue), "...and one to the very end shows the last frame");
+  check(settlesAt(0.5, Hue::Green), "...and back again");
+#endif
 
   v.play();
 #if defined(__APPLE__)
@@ -994,6 +1212,269 @@ void testVideoOnMac(const std::string& file) {
 
 #endif // _WIN32 or __APPLE__
 
+#if defined(_WIN32)
+std::vector<uint8_t> fromHex(const char* p) {
+  std::vector<uint8_t> out;
+  for (; *p; p += 2) {
+    const char byte[3] = {p[0], p[1], 0};
+    out.push_back((uint8_t) std::strtoul(byte, nullptr, 16));
+  }
+  return out;
+}
+
+/** Where `what` is in `bytes`, from `from` on. */
+size_t findIn(const std::vector<uint8_t>& bytes, const std::string& what, size_t from = 0) {
+  return (size_t) (std::search(bytes.begin() + (std::ptrdiff_t) from, bytes.end(), what.begin(), what.end(),
+                               [](uint8_t a, char b) { return a == (uint8_t) b; }) -
+                   bytes.begin());
+}
+
+/** A small film on disk for as long as it is wanted. */
+struct SmallFilm {
+  std::string path;
+  VideoReader reader;
+  bool opened = false;
+  SmallFilm(const char* leaf, const std::vector<uint8_t>& bytes) : path(tempPath(leaf)) {
+    pathio::writeWhole(path.c_str(), bytes.data(), bytes.size());
+    std::string why;
+    opened = reader.open(path, &why);
+    if (!opened) std::printf("  SKIPPED %s: %s\n", leaf, why.c_str());
+  }
+  ~SmallFilm() {
+    reader.close();
+    pathio::remove(path.c_str());
+  }
+  /** The soundtrack from `from` on, or nothing where this Windows has no
+   *  decoder for it. */
+  std::vector<float> sound(int rate, int channels, double from = 0.0) {
+    std::vector<float> all, chunk(777 * (size_t) channels);
+    if (!reader.hasAudio() || !reader.setAudioFormat(rate, channels)) return all;
+    reader.seekAudio(from);
+    size_t got = 0;
+    while ((got = reader.readAudio(chunk.data(), 777)) > 0)
+      all.insert(all.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) (got * (size_t) channels));
+    return all;
+  }
+};
+
+/** The time of each frame, and in `white` that of the white one. */
+std::vector<double> frameTimes(VideoReader& reader, double* white) {
+  std::vector<double> times;
+  Bitmap frame;
+  double t = 0.0;
+  *white = -1.0;
+  while (reader.readFrame(frame, &t)) {
+    times.push_back(t);
+    if (*white < 0.0 && frame.pixelAt(frame.width() / 2, frame.height() / 2).g > 200) *white = t;
+  }
+  return times;
+}
+
+/** Whether a seek to each of these times gives the frame of that time. */
+bool seeksToEach(VideoReader& reader, const std::vector<double>& times) {
+  Bitmap frame;
+  double t = -1.0;
+  for (const double to : times)
+    if (!reader.seek(to) || !reader.readFrame(frame, &t) || std::fabs(t - to) > 1e-6) return false;
+  return !times.empty();
+}
+
+/** The times Media Foundation itself gives in a file, of packets as they are and
+ *  decoded, from the start and after a seek to 0.2 s. No check: versions of
+ *  Windows differ in them, and this is what tells how. */
+void printTimesGiven(const std::string& path) {
+  for (const bool picture : {true, false})
+    for (const bool decoded : {false, true}) {
+      detail::mf::Ref<IMFSourceReader> reader;
+      detail::mf::Ref<IMFAttributes> attributes;
+      const DWORD track = picture ? (DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM : (DWORD) MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+      if (FAILED(MFCreateAttributes(attributes.put(), 1))) return;
+      attributes->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+      if (FAILED(MFCreateSourceReaderFromURL(pathio::widen(path.c_str()).c_str(), attributes.get(), reader.put()))) return;
+      reader->SetStreamSelection((DWORD) MF_SOURCE_READER_ALL_STREAMS, FALSE);
+      if (FAILED(reader->SetStreamSelection(track, TRUE))) continue;
+      detail::mf::Ref<IMFMediaType> wanted;
+      if (decoded && SUCCEEDED(MFCreateMediaType(wanted.put()))) {
+        wanted->SetGUID(MF_MT_MAJOR_TYPE, picture ? MFMediaType_Video : MFMediaType_Audio);
+        wanted->SetGUID(MF_MT_SUBTYPE, picture ? MFVideoFormat_RGB32 : MFAudioFormat_Float);
+        if (FAILED(reader->SetCurrentMediaType(track, nullptr, wanted.get()))) continue;
+      }
+      std::printf("       Windows gives the %s%s", picture ? "picture" : "sound", decoded ? ", decoded:" : ":");
+      for (const bool sought : {false, true}) {
+        PROPVARIANT to;
+        PropVariantInit(&to);
+        to.vt = VT_I8;
+        to.hVal.QuadPart = 2000000;
+        if (sought) std::printf(", from 0.2 s");
+        if (sought && FAILED(reader->SetCurrentPosition(GUID_NULL, to))) std::printf(" refused");
+        for (int i = 0, got = 0; i < 100 && got < 6; ++i) {
+          DWORD stream = 0, flags = 0;
+          LONGLONG time = 0;
+          detail::mf::Ref<IMFSample> sample;
+          if (FAILED(reader->ReadSample(track, 0, &stream, &flags, &time, sample.put())) ||
+              (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+            break;
+          if (!sample) continue;
+          std::printf(" %.4f", (double) time / 1e7);
+          ++got;
+        }
+      }
+      std::printf("\n");
+    }
+}
+
+void testVideoFromElsewhere() {
+  std::printf("\nVideoReader, on files Windows does not write itself\n");
+  // Asked of the kernel: GetVersionEx says 6.2 to a program without a manifest.
+  struct { // RTL_OSVERSIONINFOW
+    ULONG size = 0, major = 0, minor = 0, build = 0, platform = 0;
+    WCHAR pack[128] = {};
+  } version;
+  version.size = sizeof(version);
+  using GetVersion = LONG(WINAPI*)(void*);
+  const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  const GetVersion getVersion =
+      ntdll ? reinterpret_cast<GetVersion>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion"))) : nullptr;
+  if (getVersion) getVersion(&version);
+  std::printf("       Windows %lu.%lu.%lu\n", version.major, version.minor, version.build);
+  char said[240];
+
+  // An encoder that reorders its pictures has the first one 0.08 s into the
+  // track, and the edit list says so. Media Foundation passes that over: the
+  // picture ran two frames late, and a seek gave the frame two before.
+  struct Edits {
+    const char* what;
+    double wait;      // of both tracks, in seconds
+    uint32_t picture, sound; // where each begins, in its track's units
+    size_t frames;
+    double event; // when the white picture and the click are due
+    size_t before; // pictures from before the beginning, which Windows 11 gives as well where a wait is
+  };
+  const Edits edits[] = {{"as the encoder left it", 0.0, 1024, 1024, 12, 0.2, 0},
+                         {"cut at 0.12 s without encoding it again", 0.0, 1024 + 1536, 1024 + 5760, 9, 0.08, 0},
+                         {"coming in 0.2 s late", 0.2, 1024, 1024, 12, 0.4, 0},
+                         {"cut and coming in late", 0.2, 1024 + 1536, 1024 + 5760, 9, 0.28, 3}};
+  for (const Edits& e : edits) {
+    std::vector<uint8_t> bytes = fromHex(mp4files::kReorderedMp4);
+    size_t at = 0;
+    for (const uint32_t begin : {e.picture, e.sound}) {
+      at = findIn(bytes, "elst", at) + 8;
+      std::vector<uint32_t> list = {1, 480, begin, 0x10000};
+      if (e.wait > 0.0) list = {2, (uint32_t) (e.wait * 1000.0 + 0.5), 0xffffffffu, 0x10000, 480, begin, 0x10000};
+      for (size_t i = 0; i < list.size() * 4; ++i) bytes[at + i] = (uint8_t) (list[i / 4] >> (24 - 8 * (i % 4)));
+    }
+    SmallFilm film("edits.mp4", bytes);
+    std::printf("       a film %s: %.3f s\n", e.what, film.reader.duration());
+    printTimesGiven(film.path);
+    if (!film.opened) return;
+    double white = 0.0;
+    const std::vector<double> times = frameTimes(film.reader, &white);
+    const double first = times.empty() ? -1.0 : times.front();
+    std::snprintf(said, sizeof(said), "a film %s: %zu frames of %zu from %.3f s, the white one at %.3f of %.3f", e.what,
+                  times.size(), e.frames, first, white, e.event);
+    check((times.size() == e.frames || times.size() == e.frames + e.before) && std::fabs(first - e.wait) < 1e-6 && std::fabs(white - e.event) < 1e-6, said);
+    check(seeksToEach(film.reader, times), "...and a seek to each frame gives that frame");
+    // The last is 0.01 s into the sound: of a track that comes in late, the
+    // packet there has the time 0, as the one before it has.
+    for (const double from : {0.0, 0.05, e.wait + 0.01}) {
+      const std::vector<float> heard = film.sound(48000, 1, from);
+      if (heard.empty()) {
+        std::printf("  SKIPPED its sound: %s\n", film.reader.lastError().c_str());
+        break;
+      }
+      size_t peak = 0;
+      for (size_t i = 0; i < heard.size(); ++i)
+        if (std::fabs(heard[i]) > std::fabs(heard[peak])) peak = i;
+      const double click = from + (double) peak / 48000.0;
+      std::snprintf(said, sizeof(said), "...and the click with it, read from %.2f s: %.4f", from, click);
+      check(std::fabs(click - e.event) < 0.001, said);
+    }
+    // Through a resampler, which holds back the first of it: that was taken
+    // off twice, of a track whose times have its run-up off already.
+    const std::vector<float> all = film.sound(44100, 1), later = film.sound(44100, 1, 0.3);
+    if (all.empty()) continue;
+    std::snprintf(said, sizeof(said), "...and at another rate, %zu samples and %zu from 0.3 s on", all.size(), later.size());
+    check(std::abs((long) all.size() - 13230 - (long) later.size()) <= 8, said);
+  }
+
+  // In fragments there are no tables to hold its times against. No check of it: on
+  // Server 2022 it was not seen what it does with these.
+  {
+    SmallFilm film("fragments.mp4", fromHex(mp4files::kReorderedFragments));
+    printTimesGiven(film.path);
+    if (!film.opened) return;
+    double white = 0.0;
+    const std::vector<double> times = frameTimes(film.reader, &white);
+    std::printf("       a film in fragments: %zu frames of 12 from %.3f of 0.000 s, the white one at %.3f of 0.200\n",
+                times.size(), times.empty() ? -1.0 : times.front(), white);
+  }
+
+  // Of AAC at 24 kHz the decoder first says 48 kHz stereo. Asked for just that,
+  // it gave what it had, unconverted: twice as fast, or in mono four times.
+  for (const bool stereo : {false, true}) {
+    SmallFilm film("lowrate.mp4", fromHex(stereo ? mp4files::kLowRateStereo : mp4files::kLowRateMono));
+    if (!film.opened) return;
+    for (const double from : {0.0, 0.25}) {
+      const std::vector<float> heard = film.sound(48000, 2, from);
+      if (heard.empty()) {
+        std::printf("  SKIPPED 24 kHz AAC: %s\n", film.reader.lastError().c_str());
+        break;
+      }
+      std::vector<float> left;
+      for (size_t i = heard.size() / 8 * 2; i < heard.size() / 8 * 6; i += 2) left.push_back(heard[i]);
+      const double seconds = (double) (heard.size() / 2) / 48000.0, pitch = pitchOf(left, 48000);
+      std::snprintf(said, sizeof(said), "500 Hz in 24 kHz %s AAC, at 48 kHz stereo from %.2f s: %.3f s at %.1f Hz",
+                    stereo ? "stereo" : "mono", from, seconds, pitch);
+      check(std::fabs(seconds - (0.5 - from)) < 0.02 && std::fabs(pitch - 500.0) < 5.0, said);
+    }
+  }
+
+  // Media Foundation halves the rate of a Matroska file that says it is
+  // progressive, and makes one up where it gives none. Half a frame of half the
+  // rate is a whole one, and a seek gave the frame before.
+  const char* const says[] = {"says it is progressive", "says nothing of that", "gives no rate"};
+  for (int kind = 0; kind < 3; ++kind) {
+    std::vector<uint8_t> bytes = fromHex(mp4files::kReorderedMkv);
+    if (kind == 1) bytes[findIn(bytes, "\x9A\x81\x02")] = 0xEC; // an element of nothing, as long
+    if (kind == 2) {
+      const size_t at = findIn(bytes, "\x23\xE3\x83\x84");
+      bytes[at] = 0xEC;
+      bytes[at + 1] = 0x86;
+    }
+    SmallFilm film("rate.mkv", bytes);
+    if (!film.opened) return;
+    double white = 0.0;
+    const std::vector<double> times = frameTimes(film.reader, &white);
+    std::snprintf(said, sizeof(said), "a Matroska file that %s: %.3f frames a second, %zu frames, the white one at %.3f",
+                  says[kind], film.reader.frameRate(), times.size(), white);
+    check(std::fabs(film.reader.frameRate() - 25.0) < 0.01 && times.size() == 12 && std::fabs(white - 0.2) < 1e-6, said);
+    check(seeksToEach(film.reader, times), "...and a seek to each frame gives that frame");
+  }
+
+  // Apple Lossless comes with the centre first and the LFE last, and was folded
+  // as if in a WAV's order. 0.125 in the left, 0.25 in the right, and so on.
+  for (const bool mkv : {false, true}) {
+    SmallFilm film(mkv ? "surround.mkv" : "surround.mov", fromHex(mkv ? mp4files::kAlac51Mkv : mp4files::kAlac51Mov));
+    if (!film.opened) return;
+    const std::vector<float> two = film.sound(48000, 2), one = film.sound(48000, 1), six = film.sound(48000, 6);
+    if (two.empty()) {
+      std::printf("  SKIPPED Apple Lossless: %s\n", film.reader.lastError().c_str());
+      break;
+    }
+    bool placed = six.size() == 4800 * 6 && one.size() == 4800 && two.size() == 4800 * 2;
+    for (size_t i = 0; placed && i < six.size(); ++i) placed = std::fabs(six[i] - 0.125f * (float) (i % 6 + 1)) < 1e-3f;
+    const float l = placed ? two[4800] : 0.0f, r = placed ? two[4801] : 0.0f, m = placed ? one[2400] : 0.0f;
+    std::snprintf(said, sizeof(said), "5.1 in Apple Lossless in %s: each of six in its place, and folded %.4f %.4f, %.4f",
+                  mkv ? "Matroska" : "QuickTime", l, r, m);
+    // What Windows makes of the same in PCM.
+    check(placed && std::fabs(l - 0.4287f) < 0.002f && std::fabs(r - 0.4808f) < 0.002f && std::fabs(m - 0.4279f) < 0.002f,
+          said);
+    check(!film.reader.setAudioFormat(48000, 4) && !film.reader.lastError().empty(), "...and to four, which it is not, refused");
+    check(film.sound(48000, 2, 0.05).size() == 2400 * 2, "...and heard again from the middle");
+  }
+}
+#endif
+
 void testVideo() {
   std::printf("\nVideo\n");
 #if defined(__APPLE__)
@@ -1026,6 +1507,7 @@ void testVideo() {
   testVideoReader(file);
   testVideoComponent(file);
   testVideoDeletedAtItsEnd(file);
+  testVideoFromElsewhere();
   pathio::remove(file.c_str());
 #else
   std::printf("  SKIPPED video decoding: there is none on this platform\n");
@@ -1085,6 +1567,7 @@ int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   testAnalyticsCore();
   testThreadedBatching();
+  testThreadedWaitsForASend();
   testThreadedRetry();
   testRateAndBound();
   testPersistence();

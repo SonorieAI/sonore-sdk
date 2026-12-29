@@ -145,21 +145,6 @@ inline void addTickHook(TickHook hook) {
   if (std::find(hooks.begin(), hooks.end(), hook) == hooks.end()) hooks.push_back(hook);
 }
 
-/** Things that must take their native windows OUT of a peer's window before
- *  it is destroyed -- the embedded native views again. Destroying a window
- *  destroys its children, and a foreign HWND or an ActiveX site parented to
- *  the peer is not the peer's to destroy: a frame remade by setResizable
- *  took the caller's window with it. Called with the peer's own handle. */
-using DetachHook = void (*)(void* peerWindow);
-inline std::vector<DetachHook>& detachHooks() {
-  static std::vector<DetachHook> hooks;
-  return hooks;
-}
-inline void addDetachHook(DetachHook hook) {
-  std::vector<DetachHook>& hooks = detachHooks();
-  if (std::find(hooks.begin(), hooks.end(), hook) == hooks.end()) hooks.push_back(hook);
-}
-
 /** Round a logical size to device pixels the way Backing does. */
 inline int toDevice(float logical, float scale) { return (int) std::lround(logical * scale); }
 
@@ -398,7 +383,10 @@ private:
   void frameActiveChanged(bool active) {
     if (active == active_) return;
     active_ = active;
+    // A palette or a picker closes itself when it is no longer the active one.
+    const std::weak_ptr<char> token = alive_;
     activeWindowStatusChanged();
+    if (token.expired()) return;
     repaint();
   }
   /** The constrainer, in device pixels of the client area: w and h are
@@ -518,9 +506,13 @@ public:
     }
   }
 
-  AccessibleInfo accessibleInfo() const override {
-    AccessibleInfo info = baseInfo(AccessibleRole::Button);
-    return info;
+  AccessibleInfo accessibleInfo() const override { return buttonInfo(); }
+  /** Not by the key a button is pressed with: these take no keyboard. */
+  bool performAccessibleAction(AccessibleAction action) override {
+    if (action != AccessibleAction::Press) return Widget::performAccessibleAction(action);
+    if (!isEnabled()) return false;
+    if (onClick) onClick();
+    return true;
   }
 
   void mouseDown(const MouseEvent&) override {
@@ -798,6 +790,7 @@ public:
     if (hwnd_) {
       HWND gone = hwnd_;
       hwnd_ = nullptr;
+      active_ = false;
       // Cleared first, so the WM_DESTROY family reaches DefWindowProc and not
       // an object that is going.
       SetWindowLongPtrW(gone, GWLP_USERDATA, 0);
@@ -970,7 +963,10 @@ public:
     if (activate) SetForegroundWindow(hwnd_);
   }
 
-  bool isActive() const { return hwnd_ && GetActiveWindow() == hwnd_; }
+  /** As WM_ACTIVATE last said. GetActiveWindow() still names this window
+   *  while it is being told that it no longer is the one, so a popup that
+   *  asks as it is told never closed. */
+  bool isActive() const { return hwnd_ && active_; }
 
   void limitsChanged() {
     // Applied by the next WM_GETMINMAXINFO; a size already outside them is
@@ -1149,8 +1145,10 @@ private:
       case WM_ACTIVATE: {
         HWND hwnd = hwnd_;
         TopLevelWindow* owner = owner_;
+        const bool active = LOWORD(wp) != WA_INACTIVE;
+        active_ = active;
         *result = DefWindowProcW(hwnd, message, wp, lp);
-        owner->frameActiveChanged(LOWORD(wp) != WA_INACTIVE);
+        owner->frameActiveChanged(active);
         return true;
       }
 
@@ -1162,12 +1160,29 @@ private:
       case WM_CHAR:
       case WM_SYSKEYDOWN:
       case WM_MOUSEWHEEL:
-      case WM_MOUSEHWHEEL:
         if (HWND child = (HWND) owner_->peerHandle()) {
           *result = SendMessageW(child, message, wp, lp);
           return true;
         }
         return false;
+
+      // What Alt with a letter types, which the child drops after the shortcut
+      // it was; left here, Windows looked for a menu of that letter as well.
+      // Alt+Space comes back: DefWindowProc in a child hands it to the parent.
+      // It is Windows' then, for the window menu -- passed down again it would
+      // go round until the stack ended, as WM_MOUSEHWHEEL did, which nothing in
+      // the child takes and which is not passed down for that reason. The flag
+      // is no member: that menu can close, and delete, this window.
+      case WM_SYSCHAR: {
+        static thread_local HWND passing = nullptr; // a UI thread each, as message_box.h
+        HWND child = (HWND) owner_->peerHandle();
+        if (!child || passing == hwnd_) return false;
+        const HWND outer = passing;
+        passing = hwnd_;
+        *result = SendMessageW(child, message, wp, lp);
+        passing = outer;
+        return true;
+      }
 
       case WM_ERASEBKGND:
         *result = 1;
@@ -1191,6 +1206,7 @@ private:
   HWND hwnd_ = nullptr;
   DWORD lastTopMostError_ = 0;
   bool topMost_ = false;
+  bool active_ = false;
   DWORD style_ = 0, exStyle_ = 0;
   int flags_ = 0;
   bool pendingMaximise_ = false, pendingMinimise_ = false;
@@ -2179,14 +2195,7 @@ inline void TopLevelWindow::removeFromDesktop() {
   frame_.reset();
 }
 
-inline void TopLevelWindow::closePeer() {
-  // Over a copy: a hook is free to register another.
-  if (void* content = peerHandle()) {
-    const std::vector<detail::tlw::DetachHook> hooks = detail::tlw::detachHooks();
-    for (detail::tlw::DetachHook hook : hooks) hook(content);
-  }
-  peer_.close();
-}
+inline void TopLevelWindow::closePeer() { peer_.close(); }
 
 inline bool TopLevelWindow::ensureFrame() {
   if (frame_) return true;

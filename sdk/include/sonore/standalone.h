@@ -415,6 +415,9 @@ struct App {
   bool paramsInitialised = false;
   /** What the session's file holds, so an unchanged sound is not written. */
   std::vector<uint8_t> savedSession;
+  /** That file is there, and could be neither read nor moved out of the way:
+   *  it is not written over. */
+  bool sessionUnread = false;
   /** --verify, which asks about the plugin and not about its licence: a
    *  demo's hiss is not the silence it checks for, and nothing it renders is
    *  heard or kept. Only a licensed build reads it. */
@@ -476,8 +479,9 @@ struct App {
 
   /** Where the plugin's OWN notes go, if anywhere. Null is the normal case
    *  and means the same thing it always did -- a synth has nothing to send
-   *  and an effect that does has nowhere asked for. */
-  midiout::Sink* midiSink = nullptr;
+   *  and an effect that does has nowhere asked for. The audio thread reads
+   *  it once a block; finishMidiOut() takes it away. */
+  std::atomic<midiout::Sink*> midiSink{nullptr};
   /** A performance to play into the plugin, instead of the one note the
    *  offline render invents. What turns an instrument standalone into
    *  something that can render a demo of itself. */
@@ -746,34 +750,138 @@ inline App*& sessionOwner() {
   return app;
 }
 
+/** The format of the state in `blob`, a session's bytes: 0 when it is none of
+ *  ours, or too short to say. */
+inline uint32_t sessionFormat(const std::vector<uint8_t>& blob) {
+  clapwrap::StateHeader h{};
+  if (blob.size() < sizeof(h)) return 0;
+  std::memcpy(&h, blob.data(), sizeof(h));
+  return std::memcmp(h.magic, "SNRS", 4) == 0 ? h.version : 0u;
+}
+
+/** The session at `path` into `blob`. False when there is none, or, with
+ *  `*held` true, when it is there and cannot be read. */
+inline bool readSession(const std::string& path, std::vector<uint8_t>& blob, bool* held = nullptr) {
+  blob.clear();
+  bool exists = false;
+  std::FILE* f = ::sonore::pathio::openSettled(path.c_str(), &exists);
+  if (held) *held = !f && exists;
+  if (!f) return false;
+  uint8_t chunk[4096];
+  size_t got = 0;
+  while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) blob.insert(blob.end(), chunk, chunk + got);
+  const bool failed = std::ferror(f) != 0;
+  std::fclose(f); // before anybody moves it: Windows moves no open file
+  if (held && failed) *held = true;
+  return !failed;
+}
+
+/** Moves the session at `path` out of the way, to a name nothing else has:
+ *  `path` and `why`, with a number after the first. Where it went; empty when
+ *  it is still there, and then nothing may be saved over it. */
+inline std::string setSessionAside(const std::string& path, const char* why) {
+  for (int n = 1; n < 1000; ++n) {
+    const std::string aside = path + why + (n == 1 ? std::string() : "-" + std::to_string(n));
+    if (::sonore::fileExists(aside)) continue;
+    return ::sonore::pathio::rename(path.c_str(), aside.c_str()) == 0 ? aside : std::string();
+  }
+  return std::string();
+}
+
+/** [main-thread] An update again, after an older build had set this one's
+ *  session aside to start its own: back to where it was, and that one aside.
+ *  Only one of a later format than the session there, `now`, which this build
+ *  reads: any other was put away by hand or is for a newer build still. */
+inline void takeSessionBack(const std::string& path, std::vector<uint8_t>& now) {
+  std::string newer;
+  std::vector<uint8_t> blob, found;
+  for (int n = 1; n < 1000; ++n) {
+    const std::string aside = path + ".newer" + (n == 1 ? std::string() : "-" + std::to_string(n));
+    if (!::sonore::fileExists(aside)) break;
+    if (!readSession(aside, blob) || sessionFormat(blob) <= sessionFormat(now) ||
+        sessionFormat(blob) > clapwrap::kStateVersion)
+      continue;
+    newer = aside;
+    found = blob;
+  }
+  if (newer.empty()) return;
+  std::string older;
+  const bool damaged = sessionFormat(now) == 0;
+  if (::sonore::fileExists(path) && (older = setSessionAside(path, damaged ? ".damaged" : ".older")).empty()) return;
+  if (::sonore::pathio::rename(newer.c_str(), path.c_str()) != 0) {
+    if (!older.empty()) ::sonore::pathio::rename(older.c_str(), path.c_str());
+    return;
+  }
+  now.swap(found);
+  if (!older.empty())
+    std::fprintf(stderr, "[sonore] %s is kept as %s\n",
+                 damaged ? "the last session could not be read, and" : "an older version was used since; its session",
+                 older.c_str());
+}
+
 /** [main-thread] Write the sound to its file if it is not what is there.
  *  Nothing without a session. True when the file holds it. */
 inline bool saveSession() {
   App* app = sessionOwner();
-  if (!app) return false;
+  if (!app || app->sessionUnread) return false;
   std::vector<uint8_t> blob;
   if (!clapwrap::captureStateBlob(&app->instance, blob)) return false;
   if (blob == app->savedSession) return true;
+  // Another version of the program may be running beside this one, or --fresh
+  // did not look: a session this build cannot read is not its to write over.
+  std::vector<uint8_t> there;
+  if (readSession(sessionPath(), there) && !there.empty()) {
+    const uint32_t format = sessionFormat(there);
+    if (format > clapwrap::kStateVersion && setSessionAside(sessionPath(), ".newer").empty()) return false;
+    if (format == 0 && setSessionAside(sessionPath(), ".damaged").empty()) return false;
+  }
   if (!::sonore::detail::writeFileAtomically(sessionPath(), blob)) return false;
   app->savedSession = std::move(blob);
   return true;
 }
 
 /** [main-thread] Begin a session, before any device opens: the sound the last
- *  one ended with, or the plugin's defaults when there is none, when it cannot
- *  be read, or when `fresh` asks for them. True when a sound came back. */
+ *  one ended with, or the plugin's defaults when there is none, when this
+ *  build cannot read it, or when `fresh` asks for them. True when a sound came
+ *  back. A file that is there and will not be read, because another program has
+ *  it, is left as it is: the defaults, and nothing is saved over it. One that
+ *  a newer build wrote, or that is damaged, is moved out of the way first, as
+ *  session.dat.newer or .damaged, and the newer build takes its own back. */
 inline bool beginSession(App& app, bool fresh) {
   initialiseParams(app);
   sessionOwner() = &app;
+  app.sessionUnread = false;
   if (fresh) return false;
-  std::FILE* f = ::sonore::pathio::open(sessionPath().c_str(), "rb");
-  if (!f) return false;
+  const auto unread = [&app] {
+    app.sessionUnread = true;
+    std::fprintf(stderr, "[sonore] the last session is there but could not be opened (is another program using it?); "
+                         "starting from the defaults, and not saving over it\n");
+    return false;
+  };
+  const std::string path = sessionPath();
+  std::vector<uint8_t> blob;
+  bool held = false;
+  readSession(path, blob, &held);
+  if (held) return unread();
+  takeSessionBack(path, blob);
+  if (blob.empty()) return false; // none, or a file with nothing in it to keep
   // A blob that is cut short or damaged is refused whole, with nothing applied.
-  const bool loaded = clapwrap::loadStateBody(
-      &app.instance, [f](void* data, size_t size) -> size_t { return std::fread(data, 1, size, f); });
-  std::fclose(f);
+  size_t at = 0;
+  const bool loaded = clapwrap::loadStateBody(&app.instance, [&](void* data, size_t size) -> size_t {
+    const size_t n = (std::min)(size, blob.size() - at);
+    if (n > 0) std::memcpy(data, blob.data() + at, n);
+    at += n;
+    return n;
+  });
   if (!loaded) {
-    std::fprintf(stderr, "[sonore] the last session could not be read; starting from the defaults\n");
+    // Kept, and not written over with the defaults as the window closed: an
+    // older build opened once took the newer one's sound with it.
+    const bool newer = sessionFormat(blob) > clapwrap::kStateVersion;
+    const std::string aside = setSessionAside(path, newer ? ".newer" : ".damaged");
+    app.sessionUnread = aside.empty();
+    std::fprintf(stderr, "[sonore] the last session %s; starting from the defaults%s%s\n",
+                 newer ? "was saved by a newer version" : "could not be read",
+                 aside.empty() ? ", and not saving over it" : ". It is kept as ", aside.c_str());
     return false;
   }
   clapwrap::captureStateBlob(&app.instance, app.savedSession);
@@ -782,7 +890,7 @@ inline bool beginSession(App& app, bool fresh) {
 
 /** [main-thread] The window has closed: keep the sound, and end the session. */
 inline void endSession() {
-  if (sessionOwner() && !saveSession())
+  if (sessionOwner() && !sessionOwner()->sessionUnread && !saveSession())
     std::fprintf(stderr, "[sonore] the session could not be saved\n");
   sessionOwner() = nullptr;
 }
@@ -800,16 +908,32 @@ inline void prepare(App& app, double sampleRate, uint32_t maxBlock, bool offline
   if (app.sampleRate > 0.0 && sampleRate > 0.0 && sampleRate != app.sampleRate)
     app.framesElapsed = (uint64_t) ((double) app.framesElapsed * sampleRate / app.sampleRate + 0.5);
   app.sampleRate = sampleRate;
+  // The page is told this one, and its spectrum is drawn by it. A host's
+  // activate() sets it, and there is none here: it stayed at 48 kHz, and a
+  // 1 kHz tone was drawn at 500 Hz on a device at 96.
+  app.instance.sampleRate = sampleRate;
   app.midiClock.prepare(sampleRate);
+  // Defaults on the FIRST prepare only. This also runs on every device switch
+  // and every driver reset, and writing defaults there snapped every knob back
+  // the moment somebody picked another soundcard -- or the moment an ASIO
+  // driver asked to be reopened, which the user did not do at all.
+  //
+  // Before the DSP's prepare(), which is handed them (ProcessSpec::params),
+  // and before the audio starts, so its first block has a whole set to fall
+  // back on if a preset is loading beside it.
+  initialiseParams(app);
+  clapwrap::snapshotParams(&app.instance);
   ProcessSpec spec;
   spec.sampleRate = sampleRate;
   spec.maximumBlockSize = maxBlock;
   spec.numChannels = standaloneWidth();
   spec.offline = offline;
+  spec.params = app.instance.paramsBlock;
   app.instance.offline = offline;
   // The DSP forgets its voices here, so no key stays lit on the page for a
   // note nothing is sounding -- as every format's prepareDsp() does.
   app.instance.notes.allOff();
+  app.instance.mpe.forgetNotes();
   app.instance.dsp.prepare(spec);
   // Each block's deadline is frames over the DEVICE's rate; unset, the load
   // meter judged everything against 48 kHz.
@@ -837,14 +961,6 @@ inline void prepare(App& app, double sampleRate, uint32_t maxBlock, bool offline
       std::fprintf(stderr, "[sonore] the input file plays again at %.0f Hz\n", sampleRate);
     app.fileRateMatches = matches;
   }
-  // Defaults on the FIRST prepare only. This also runs on every device switch
-  // and every driver reset, and writing defaults there snapped every knob back
-  // the moment somebody picked another soundcard -- or the moment an ASIO
-  // driver asked to be reopened, which the user did not do at all.
-  initialiseParams(app);
-  // Before the audio starts, so its first block has a whole set to fall back
-  // on if a preset is loading beside it.
-  clapwrap::primeParamsBlock(&app.instance);
 }
 
 // ── Offline rendering ────────────────────────────────────────────────────────
@@ -862,6 +978,47 @@ inline uint64_t offlineTailFrames(uint32_t tailSamples, double sampleRate) {
   return (uint64_t) tailSamples < cap ? (uint64_t) tailSamples : cap;
 }
 
+/** What a file has to be corrected for: how late the plugin is, and how long
+ *  it rings on, in samples. */
+struct FileDelays {
+  uint32_t latency = 0;
+  uint32_t tail = 0;
+};
+
+/** [main-thread, no audio running] prepare(), and the latency and the tail the
+ *  DSP will have with the settings it is going to run with.
+ *
+ *  Many a DSP works both out in process() alone, where its parameters are, and
+ *  after prepare() still answers for none: a render kept a compressor's
+ *  look-ahead at its start and cut a delay's echoes off at the last input
+ *  sample. A file cannot be told later, as a host is, so such a DSP is run
+ *  for one block of silence first, asked, and prepared afresh. Straight into
+ *  the DSP: the material, the MIDI and the meters see nothing of it. */
+inline FileDelays prepareForFile(App& app, double sampleRate, uint32_t maxBlock, bool offline = false) {
+  prepare(app, sampleRate, maxBlock, offline);
+  FileDelays delays;
+  if constexpr (clapwrap::HasLatency<SonoreDsp>::value || clapwrap::HasTail<SonoreDsp>::value) {
+    Instance* inst = &app.instance;
+    const uint32_t width = standaloneWidth();
+    std::vector<float> silence((size_t) width * maxBlock, 0.0f);
+    float* chans[8];
+    for (uint32_t c = 0; c < width; ++c) chans[c] = silence.data() + (size_t) c * maxBlock;
+    AudioBlock<float> block(chans, width, maxBlock);
+    inst->midi.clear();
+    // The song's tempo, which a synced delay's tail is counted from. Not
+    // playing yet: a DSP that waits for the start would have had it here.
+    TransportInfo song = app.midiFileLoaded ? app.midiIn.transportAt(0.0) : TransportInfo();
+    song.isPlaying = false;
+    clapwrap::sendTransport(inst->dsp, song);
+    runDspStandalone(inst->dsp, block, inst->paramsBlock, inst->midi, nullptr, 0.0, sampleRate, nullptr,
+                     &app.scratch, offline);
+    delays.latency = clapwrap::dspLatency(inst->dsp);
+    delays.tail = clapwrap::dspTail(inst->dsp);
+    prepare(app, sampleRate, maxBlock, offline);
+  }
+  return delays;
+}
+
 /** Render `seconds` offline at 48 kHz. For instruments, a short phrase is
  *  played programmatically so the render contains sound to judge. */
 inline std::vector<float> renderOffline(App& app, double seconds) {
@@ -870,7 +1027,7 @@ inline std::vector<float> renderOffline(App& app, double seconds) {
   // As a bounce: nothing waits for these blocks, and the DSP was told it was
   // monitoring, so a plugin that renders better offline rendered its
   // real-time version into the file.
-  prepare(app, kRate, kBlock, /*offline=*/true);
+  const FileDelays delays = prepareForFile(app, kRate, kBlock, /*offline=*/true);
   // A test asking for the test signal. Offline is where the arpeggio earns its
   // keep -- a render of silence measures nothing and --verify would be grading
   // an empty file -- and it is off everywhere else, so an app somebody opens
@@ -884,7 +1041,7 @@ inline std::vector<float> renderOffline(App& app, double seconds) {
     // gets to finish rather than being cut off at its note-off.
     app.framesElapsed = 0;
     total = (uint64_t) (app.midiIn.duration() * kRate) +
-            offlineTailFrames(clapwrap::dspTail(app.instance.dsp), kRate) + (uint64_t) kRate;
+            offlineTailFrames(delays.tail, kRate) + (uint64_t) kRate;
   }
   if (app.fileSource.loaded()) {
     // The material decides, plus the plugin's own tail so a reverb is not
@@ -893,7 +1050,7 @@ inline std::vector<float> renderOffline(App& app, double seconds) {
     // subtraction the program can do.
     app.fileSource.rewind();
     total = (uint64_t) app.fileSource.numFrames() +
-            offlineTailFrames(clapwrap::dspTail(app.instance.dsp), kRate);
+            offlineTailFrames(delays.tail, kRate);
   }
   std::vector<float> interleaved;
   interleaved.reserve((size_t) total * 2);
@@ -905,7 +1062,7 @@ inline std::vector<float> renderOffline(App& app, double seconds) {
   // much of the material's end: a 1000-frame ramp through a 100-sample delay
   // rendered 100 frames of silence and never its last 100 frames. Held to the
   // same 30 seconds as a tail, so an absurd report cannot run for hours.
-  const uint64_t latency = offlineTailFrames(clapwrap::dspLatency(app.instance.dsp), kRate);
+  const uint64_t latency = offlineTailFrames(delays.latency, kRate);
   const uint64_t run = total + latency;
 
   float left[kBlock], right[kBlock];
@@ -976,7 +1133,7 @@ inline uint64_t captureLive(App& app, double seconds, const char* path) {
 
   const double rate = app.audioInput.sampleRate() > 0.0 ? app.audioInput.sampleRate() : 48000.0;
   constexpr uint32_t kBlock = 128;
-  prepare(app, rate, kBlock);
+  const FileDelays delays = prepareForFile(app, rate, kBlock);
 
   WavRecorder recorder;
   if (!recorder.start(path, rate, 2)) return 0;
@@ -984,7 +1141,7 @@ inline uint64_t captureLive(App& app, double seconds, const char* path) {
   // A plugin that looks ahead puts everything out that much later: what comes
   // out before is its wait and not the performance, and the last of that is
   // still inside when the time is up. As renderOffline() does.
-  const uint64_t latency = offlineTailFrames(clapwrap::dspLatency(app.instance.dsp), rate);
+  const uint64_t latency = offlineTailFrames(delays.latency, rate);
   const uint64_t total = (uint64_t) (seconds * rate) + latency;
   float left[kBlock], right[kBlock];
   float block[kBlock * 2];
@@ -1774,7 +1931,7 @@ inline void printUsage(const char* program) {
       "MIDI:\n"
       "  --midi-inputs            list the MIDI inputs (* = current)\n"
       "  --midi-input <n>         play the plugin from MIDI input n\n"
-      "  --midi-in-file <f.mid>   play a MIDI file into the plugin\n"
+      "  --midi-in-file <f.mid>   play a MIDI file into the plugin (its SysEx is left out)\n"
       "  --midi-outs              list the MIDI outputs\n"
       "  --midi-out <n>           send the plugin's own MIDI to output n\n"
       "  --midi-out-file <f.mid>  write the plugin's own MIDI to a file\n"
@@ -2324,7 +2481,10 @@ struct DeviceHub {
       return; // silent, and the picker says so
     }
     index = app.outputDevice;
-    if (index < 0) entry.clear();
+    // Its name with it: the default went back to the remembered device when
+    // that had returned, and a number without a name marks whatever is at
+    // that place once the list has moved.
+    entry = detail::listedDevice(PlatformAudio::listDevices(), index);
     name = system.deviceName();
     open = true;
     followOutputRate();
@@ -2786,6 +2946,19 @@ inline void waitForBlockBoundary(App& app) {
   }
 }
 
+/** [main-thread] End what the plugin's own notes went to: the file of
+ *  --midi-out-file is written, and what a port was playing let go of. Says so
+ *  when something was lost. For a program about to end, by whichever way: a
+ *  Mac's quits without returning to main(), which owns the sink, and Windows
+ *  shutting down does not wait for it. The device may still be running. */
+inline void finishMidiOut(App& app) {
+  midiout::Sink* const sink = app.midiSink.exchange(nullptr);
+  if (!sink) return;
+  waitForBlockBoundary(app); // one that read it before then may still be sending
+  sink->close();
+  if (!sink->error().empty()) std::fprintf(stderr, "[sonore] MIDI output: %s\n", sink->error().c_str());
+}
+
 /** What --play says when its time is up, on the main thread: the output
  *  guard's report if the device callback owes one, and "cleanly" only when
  *  nothing had to be silenced. */
@@ -2847,7 +3020,10 @@ inline LRESULT CALLBACK appWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   // Logging out or shutting down: the program may be gone as soon as this
   // returns, and its window is never closed.
   if (msg == WM_ENDSESSION) {
-    if (wp) saveSession();
+    if (wp) {
+      saveSession();
+      if (App* app = sessionOwner()) finishMidiOut(*app);
+    }
     return 0;
   }
   // The window moved to a monitor with a different scale: Windows says where
@@ -2950,20 +3126,15 @@ inline bool captureWindow(HWND hwnd, const char* path) {
   bi.biBitCount = 32;
   bi.biCompression = BI_RGB;
   std::vector<unsigned char> pixels((size_t) w * h * 4);
-  GetDIBits(mem, bmp, 0, (UINT) h, pixels.data(), (BITMAPINFO*) &bi, DIB_RGB_COLORS);
+  const bool grabbed = GetDIBits(mem, bmp, 0, (UINT) h, pixels.data(), (BITMAPINFO*) &bi, DIB_RGB_COLORS) != 0;
   BITMAPFILEHEADER fh{};
   fh.bfType = 0x4D42;
   fh.bfOffBits = sizeof(fh) + sizeof(bi);
   fh.bfSize = fh.bfOffBits + (DWORD) pixels.size();
-  std::FILE* f = ::sonore::pathio::open(path, "wb");
-  bool ok = false;
-  if (f) {
-    std::fwrite(&fh, sizeof(fh), 1, f);
-    std::fwrite(&bi, sizeof(bi), 1, f);
-    std::fwrite(pixels.data(), 1, pixels.size(), f);
-    std::fclose(f);
-    ok = true;
-  }
+  unsigned char head[sizeof(fh) + sizeof(bi)];
+  std::memcpy(head, &fh, sizeof(fh));
+  std::memcpy(head + sizeof(fh), &bi, sizeof(bi));
+  const bool ok = grabbed && ::sonore::pathio::writeWhole(path, head, sizeof(head), pixels.data(), pixels.size());
   SelectObject(mem, old);
   DeleteObject(bmp);
   DeleteDC(mem);
@@ -3696,11 +3867,12 @@ inline int runInteractive(App& app, const Options& opt) {
   msg<void>(window, sel_registerName("makeKeyAndOrderFront:"), (id) nullptr);
   msg<void>(nsapp, sel_registerName("activateIgnoringOtherApps:"), (BOOL) YES);
   // Set before `run`, which quitting does not return from.
-  mac::atQuit() = [inst, &hub, &audio] {
+  mac::atQuit() = [&app, inst, &hub, &audio] {
     endSession();
     closeShell(inst, hub);
     inst->webview.destroy();
     audio.stop();
+    finishMidiOut(app);
   };
   msg<void>(nsapp, sel_registerName("run"));
   mac::willTerminate(nullptr, nullptr, nullptr); // stopped some other way: the same end
@@ -3783,17 +3955,13 @@ int main(int argc, char** argv) {
 #endif
 
   if (opt.dumpUi) {
-    // The bridge script FIRST, as the webview injects it, then the page. What
-    // comes out is what actually runs -- not a reconstruction of it.
-    std::string page = "<script>" + sonore::bridgeScript(kDesc) + "</script>";
-    page += sonore::clapwrap::uiHtml();
-    FILE* f = ::sonore::pathio::open(opt.dumpUi, "wb");
-    if (!f) {
+    // The bridge script ahead of the page's own, as the webview injects it, but
+    // behind the doctype: in a browser it is laid out as it is in the plugin.
+    const std::string page = sonore::pageWithBridge(sonore::clapwrap::uiHtml(), sonore::bridgeScript(kDesc));
+    if (!::sonore::pathio::writeWhole(opt.dumpUi, page.data(), page.size())) {
       std::fprintf(stderr, "[sonore] could not write %s\n", opt.dumpUi);
       return 1;
     }
-    std::fwrite(page.data(), 1, page.size(), f);
-    std::fclose(f);
     std::printf("[sonore] wrote %s (%zu bytes)\n", opt.dumpUi, page.size());
     return 0;
   }
@@ -3942,6 +4110,7 @@ int main(int argc, char** argv) {
     const uint64_t dropped = app.audioInput.droppedFrames();
     app.audioInput.stop();
     app.inputOpen = false;
+    finishMidiOut(app);
 
     const bool ok = frames > 0;
     std::printf(ok ? "[sonore] wrote %s (%.1fs)\n" : "[sonore] could not write %s\n",
@@ -3988,7 +4157,9 @@ int main(int argc, char** argv) {
         " --input-device N (list them with --inputs), --input song.wav, or hear"
         " the built-in test tone with --test-signal.\n");
   }
-  return runInteractive(app, opt);
+  const int result = runInteractive(app, opt);
+  finishMidiOut(app); // while the sinks above are there
+  return result;
 }
 #endif // !SONORE_STANDALONE_NO_MAIN
 

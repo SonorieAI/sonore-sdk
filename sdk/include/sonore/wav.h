@@ -126,6 +126,17 @@ inline int32_t aLawStep(uint8_t byte) {
   return (v & 0x80u) ? (int32_t) size : -(int32_t) size;
 }
 
+/**
+ * Whether sound that says it has no length is a take nobody finished: a
+ * recorder writes 0 and fills it in when it stops, so a crash leaves it. Told
+ * from one that really is empty by the file's own length, `outer` (what
+ * follows its first eight bytes): never filled in either, or no further than
+ * `end`, the end of what the file says it has.
+ */
+inline bool neverFinished(uint64_t outer, uint64_t end) {
+  return outer == 0xffffffffu || outer + 8 <= end;
+}
+
 /** `count` of them as floats. One that is not a number is silence: a filter it
  *  went into would never come back. */
 inline void toFloats(Sample kind, const uint8_t* in, float* out, size_t count) {
@@ -266,6 +277,9 @@ template <typename ReadAt> bool findCafAudio(uint64_t size, ReadAt&& readAt, Aud
       if (!readAt(pos, desc, sizeof(desc))) break;
       described = true;
     }
+    // Nothing after the two is needed, and silence after them was walked
+    // through twelve bytes at a time, as empty chunks.
+    if (described && out->bytes > 0) break;
     pos += length;
   }
   if (!described || !found) return refuse("the CAF file has no desc or data chunk");
@@ -454,6 +468,7 @@ inline bool readWav(const void* fileData, size_t size, WavData* out,
   const uint8_t* data = nullptr;
   uint32_t dataSize = 0;
   uint32_t wideSize = 0xffffffffu; // as long as it says, or longer than any file read here
+  uint64_t riffSize = readU32(bytes + 4);
 
   size_t pos = 12;
   while (pos + 8 <= size) {
@@ -463,8 +478,12 @@ inline bool readWav(const void* fileData, size_t size, WavData* out,
     if (wide && std::memcmp(header, "ds64", 4) == 0 && size - body >= 16 &&
         readU32(bytes + body + 12) == 0)
       wideSize = readU32(bytes + body + 8);
+    if (wide && std::memcmp(header, "ds64", 4) == 0 && size - body >= 8 && riffSize == 0xffffffffu)
+      riffSize = readU32(bytes + body) | (uint64_t) readU32(bytes + body + 4) << 32;
     if (wide && std::memcmp(header, "data", 4) == 0 && chunkSize == 0xffffffffu)
       chunkSize = wideSize;
+    if (chunkSize == 0 && std::memcmp(header, "data", 4) == 0 && neverFinished(riffSize, body))
+      chunkSize = 0xffffffffu;
     if (chunkSize > size - body) { // body <= size: the loop guard
       // A data chunk that claims more than the file holds is a take whose
       // header was never finished -- a crash, a full disk, a writer that
@@ -492,6 +511,7 @@ inline bool readWav(const void* fileData, size_t size, WavData* out,
       data = bytes + body;
       dataSize = chunkSize;
     }
+    if (rate && dataSize > 0) break; // the sound and what it is, the first of each, as the streaming reader
     pos = body + chunkSize + (chunkSize & 1); // chunks are word-aligned
   }
 

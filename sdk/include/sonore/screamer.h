@@ -11,6 +11,8 @@
 // every Tube Screamer analysis names (Yeh's thesis treats the op-amp as
 // ideal, which is what circuit.h's nullor is; the chip never rails in this
 // stage). The netlist below is that public schematic, solved whole at 4x.
+// In a 44.1 kHz session the oversampler takes 0.9 dB off at 18 kHz and 3.6 at
+// 20 (see OversamplerT).
 //
 // The TONE stage is deliberately STRUCTURAL, and says so: a single-knob
 // crossfade hinged at the same 723 Hz voicing. The tone control's real
@@ -38,7 +40,7 @@ namespace sonore {
  * One channel, per sample, a full-scale sample being one volt at the input.
  * Call setSampleRate() in prepare() and report latencySamples() to the
  * host. Drive, tone and level are 0..1. The setters and process() run on the
- * audio thread. The level glides; the drive moves a resistor. The same drive
+ * audio thread. Tone and level glide; the drive moves a resistor. The same drive
  * again costs nothing; a new one re-factorises the circuit's matrix on the
  * next sample, so set it once a block, not per sample.
  */
@@ -56,6 +58,7 @@ public:
     os_.shaper().ckt.setSampleRate((double) sr_ * (double) factor());
     tone_.setSampleRate(sr_);
     tone_.setCutoff(723.0f);
+    toneGlide_.setSampleRate(sr_);
     levelGlide_.setSampleRate(sr_);
     reset();
   }
@@ -70,8 +73,10 @@ public:
     drive_ = d;
     applyDrive();
   }
-  /** One knob, dark to bright, hinged at the stage's own 723 Hz. */
-  void setTone(float t) { toneAmt_ = clampf(t, 0.0f, 1.0f); }
+  /** One knob, dark to bright, hinged at the stage's own 723 Hz. Glides once
+   *  audio runs, as the level does: a low note clipped is mostly what this
+   *  weighs, and 0 -> 1 in one sample stepped it 14 times its natural bend. */
+  void setTone(float t) { toneGlide_.set(clampf(t, 0.0f, 1.0f)); }
   /** The volume pot, 0..1. Glides once audio runs (see Glide): in one
    *  sample 0.1 -> 1 stepped the output 17 times its largest natural step. */
   void setLevel(float level) {
@@ -79,11 +84,12 @@ public:
     levelGlide_.set(level_);
   }
   /** Silence: clears the oversampler and the tone filter, solves the
-   *  circuit's resting state against a silent input, and lands the level on
-   *  its setting. */
+   *  circuit's resting state against a silent input, and lands the tone and
+   *  the level on their settings. */
   void reset() {
     os_.reset();
     tone_.reset();
+    toneGlide_.snap();
     levelGlide_.snap();
   }
   /** The oversampling the circuit runs at: 4x. */
@@ -97,7 +103,7 @@ public:
   inline float process(float x) {
     const float y = os_.process(x);
     const float lp = tone_.lp(y);
-    return levelGlide_.next() * (lp + toneAmt_ * (y - lp));
+    return levelGlide_.next() * (lp + toneGlide_.next() * (y - lp));
   }
 
 private:
@@ -153,8 +159,8 @@ private:
   Oversampled<Core, 2> os_;
   OnePole tone_;
   int rDrive_ = -1;
-  float sr_ = 48000.0f, drive_ = 0.5f, toneAmt_ = 0.5f, level_ = 0.5f;
-  Glide levelGlide_{0.5f, 0.5f};
+  float sr_ = 48000.0f, drive_ = 0.5f, level_ = 0.5f;
+  Glide toneGlide_{0.5f, 0.5f}, levelGlide_{0.5f, 0.5f};
 };
 
 } // namespace sonore

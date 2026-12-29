@@ -934,6 +934,20 @@ public:
     font.drawIn(g, label, area, justify);
   }
 
+  /** A HyperlinkButton's words, on the left of `area`: in the accent colour,
+   *  dimmed when disabled, and underlined under the pointer. */
+  virtual void drawHyperlink(Graphics& g, const Rect& area, const std::string& label,
+                             const Font& font, const WidgetState& st) {
+    if (label.empty()) return;
+    g.setColour(st.enabled ? accent() : dimText());
+    font.drawIn(g, label, area, Justify::Left);
+    // Underlined only while hovered, which is the convention a link follows on
+    // every platform and the only thing distinguishing it from coloured text.
+    if (!st.hovered) return;
+    const float baseline = area.y + area.h * 0.5f + font.lineHeight() * 0.35f;
+    g.fillRect(Rect(area.x, baseline, font.stringWidth(label), 1.0f));
+  }
+
   /** A combo box: a body lit like a button's, `label` -- the selected item --
    *  on the left, a chevron on the right. */
   virtual void drawComboBox(Graphics& g, const Rect& area, const std::string& label,

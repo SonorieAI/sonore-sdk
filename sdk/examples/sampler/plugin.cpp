@@ -201,14 +201,12 @@ struct SonoreDsp {
   void prepare(const sonore::ProcessSpec& spec) {
     hostRate = spec.sampleRate;
     const float sr = (float) spec.sampleRate;
-    // Every voice silenced, as in the synth: the wrapper prepares a DSP with
-    // no reset() of its own in place of one, and a reset promises the host
-    // that no note it started is still sounding. A looped note kept was a
-    // note no note-off would ever end.
-    for (int i = 0; i < voices.kNumVoices; ++i) {
-      voices.voice(i).kill();
-      voices.voice(i).setSampleRate(sr);
-    }
+    // Every voice silenced and the pedals up, as in the synth: the wrapper
+    // prepares a DSP with no reset() of its own in place of one, and a reset
+    // promises the host that no note it started is still sounding. A looped
+    // note kept was a note no note-off would ever end.
+    voices.reset();
+    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).setSampleRate(sr);
     levelSm.setup(sr, 15.0f);
     levelArrived = false; // it lands on the control in the next block
     lastAttack = lastRelease = -1.0f;
@@ -438,6 +436,11 @@ struct SonoreDsp {
     for (size_t i = 0; i < n; ++i) {
       while (event != end && (size_t) event->samplePosition <= i) {
         const sonore::MidiMessage& m = event->getMessage();
+        // A pad choked by another: silent now, not a key coming up.
+        if (sonore::applyChoke(voices, *event, ctx.chokes)) {
+          ++event;
+          continue;
+        }
         // The pedals first: a damper held while the hands lift is the
         // difference between a playable instrument and one that stops dead.
         if (sonore::applyPedals(voices, m)) {
@@ -446,8 +449,11 @@ struct SonoreDsp {
         }
         // A reused voice forgets the previous note's bend in its own noteOn,
         // now that it holds the Tune control's half of its pitch itself.
+        // With the host's name for the note, where it has one, for the
+        // expression below.
         if (m.isNoteOn())
-          voices.noteOn(m.getNoteNumber(), m.getFloatVelocity(), m.getChannel() - 1);
+          voices.noteOn(m.getNoteNumber(), m.getFloatVelocity(), m.getChannel() - 1,
+                        ctx.noteIds ? ctx.noteIds->take(m.getNoteNumber(), m.getChannel() - 1) : -1);
         else if (m.isNoteOff()) voices.noteOff(m.getNoteNumber(), m.getChannel() - 1);
         ++event;
       }
@@ -457,10 +463,11 @@ struct SonoreDsp {
       // one) and the note-on then reset the tune, so the note started in the
       // wrong place. The synth example has always done it in this order.
       while (expr != exprEnd && (size_t) expr->samplePosition <= i) {
-        if (expr->expression == sonore::kExprTuning) {
-          const int v = voices.voiceForNote(expr->key, expr->channel);
-          if (v >= 0) voices.voice(v).setBend(expr->value);
-        }
+        // By that name: a host goes on bending a note in its release, and by
+        // its key alone that bend went to a newer note on the same key.
+        if (expr->expression == sonore::kExprTuning)
+          voices.forEachVoiceOf(expr->noteId, expr->key, expr->channel,
+                                [&](int v) { voices.voice(v).setBend(expr->value); });
         ++expr;
       }
 

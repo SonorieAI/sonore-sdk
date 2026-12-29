@@ -882,7 +882,7 @@ int main() {
       }
     };
     struct Quiet : DelayNode { // late, and takes no memory for it as it runs
-      Quiet() : DelayNode(100) {}
+      explicit Quiet(uint32_t late = 100) : DelayNode(late) {}
       void process(AudioBlock<float>&, const MidiBuffer*) override {}
     };
     using Heard = std::vector<std::pair<long, double>>;
@@ -922,8 +922,9 @@ int main() {
     for (size_t i = 0; each && i < 2000; ++i)
       each = knob->heard[i].first == 320 + (long) i * 16 + 100 && std::fabs(knob->heard[i].second - (double) i / 200.0) < 1e-9;
     check(each, "2000 of them, each on its sample, and no memory asked for");
-    // Smaller blocks than were prepared for, so more at once than there is
-    // room to hold: some are early, and the last still counts.
+    // Blocks shorter than the 16 samples the room is good for, so more at
+    // once than there is room to hold: some are early, and the last still
+    // counts.
     knob->heard.clear();
     AudioBlock<float> tiny(ch, 2, 4);
     for (int b = 0; b < 100; ++b) {
@@ -932,6 +933,91 @@ int main() {
     }
     run(40);
     check(!knob->heard.empty() && std::fabs(knob->heard.back().second - 10.0) < 1e-9, "more than it can hold, and it ends where it was sent");
+    // The plugin was given room of its own, and the graph none.
+    PluginGraph plain;
+    Knob* own = new Knob;
+    own->setAutomationRoom(4);
+    const auto alone = plain.addNode(std::unique_ptr<HostedPlugin>(own));
+    plain.connect(PluginGraph::kInput, alone);
+    plain.connect(alone, PluginGraph::kOutput);
+    plain.prepare(48000.0, 64, 2);
+    const bool taken = own->acceptsAutomation(0) && plain.automate(alone, 0, 0.5, 10) && plain.automate(alone, 0, 0.2, 5);
+    plain.process(io);
+    check(taken && own->heard == Heard{{5, 2.0}, {10, 5.0}},
+          "a plugin with room of its own takes it in a graph that was given none");
+  }
+
+  // ── A full room of moves for every block, whatever its size ─────────────
+  {
+    struct Knob : DelayNode {
+      HostedParam level;
+      std::vector<std::pair<long, double>> heard;
+      long t = 0;
+      Knob() : DelayNode(0) {}
+      int numParameters() const override { return 1; }
+      const HostedParam& parameter(int) const override { return level; }
+      bool prepare(double rate, uint32_t block, uint32_t channels) override {
+        const bool ready = DelayNode::prepare(rate, block, channels);
+        layAutomation();
+        return ready;
+      }
+      void process(AudioBlock<float>& io, const MidiBuffer*) override {
+        const MovesOver over{moves_};
+        for (const Move& m : moves_) heard.push_back({t + (long) m.frame, m.value});
+        t += (long) io.getNumSamples();
+      }
+    };
+    struct Late : DelayNode {
+      explicit Late(uint32_t late) : DelayNode(late) {}
+      void process(AudioBlock<float>&, const MidiBuffer*) override {}
+    };
+    const struct {
+      uint32_t prepared, block, late;
+      bool own; // the plugin's room, in a graph that was given none
+    } cases[] = {{512, 512, 1024, false}, {512, 512, 1000, false}, {64, 64, 100, false}, {512, 64, 1000, false},
+                 {512, 64, 1000, true},   {512, 16, 4096, false},  {8, 8, 100, false}};
+    for (const auto& c : cases) {
+      PluginGraph r;
+      Knob* knob = new Knob;
+      if (c.own) knob->setAutomationRoom(4);
+      else r.setAutomationRoom(4);
+      const auto ahead = r.addNode(std::unique_ptr<HostedPlugin>(new Late(c.late)));
+      const auto id = r.addNode(std::unique_ptr<HostedPlugin>(knob));
+      r.connect(PluginGraph::kInput, ahead);
+      r.connect(ahead, id);
+      r.connect(id, PluginGraph::kOutput);
+      r.prepare(48000.0, c.prepared, 2);
+      std::vector<float> l(c.block), q(c.block);
+      float* ch[2] = {l.data(), q.data()};
+      AudioBlock<float> io(ch, 2, c.block);
+      const int blocks = 400, each = 4;
+      knob->heard.reserve((size_t) blocks * each);
+      const long long made = g_blocksMade.load();
+      bool taken = true;
+      // At the end of one block and the start of the next by turns: eight in a
+      // block of the graph's, where the latency is not a number of whole ones.
+      const auto place = [&](int b, int i) { return (b % 2 ? 0 : (long) c.block - each) + i; };
+      for (int b = 0; b < blocks; ++b) {
+        for (int i = 0; i < each; ++i)
+          taken = r.automate(id, 0, (b * each + i) / 1600.0, (uint32_t) place(b, i)) && taken;
+        r.process(io);
+      }
+      for (uint32_t b = 0; b < c.late / c.block + 2; ++b) r.process(io);
+      bool right = taken && knob->heard.size() == (size_t) blocks * each && g_blocksMade.load() == made;
+      for (int k = 0; right && k < blocks * each; ++k)
+        right = knob->heard[(size_t) k].first == (long) (k / each) * (long) c.block + place(k / each, k % each) + (long) c.late &&
+                std::fabs(knob->heard[(size_t) k].second - k / 1600.0) < 1e-12;
+      char line[160];
+      std::snprintf(line, sizeof(line), "four moves a block of %u in a graph prepared for %u, %u samples late%s: each on its sample",
+                    c.block, c.prepared, c.late, c.own ? ", by the plugin's own room" : "");
+      check(right, line);
+      if (&c != &cases[0]) continue;
+      std::unique_ptr<HostedPlugin> out = r.removeNode(id);
+      out->prepare(48000.0, 512, 2);
+      int alone = 0;
+      for (uint32_t i = 0; i < 100; ++i) alone += out->automate(0, 0.5, i) ? 1 : 0;
+      check(alone == 4, "and out of the graph the plugin has the room it was given");
+    }
   }
 
   // ── Taken out during an export ──────────────────────────────────────────

@@ -35,6 +35,11 @@
 
 namespace sonore {
 
+namespace dspdetail {
+/** log2 of a power of two: 11 for 2048. */
+constexpr int octaves(size_t size) { return size < 2 ? 0 : 1 + octaves(size / 2); }
+} // namespace dspdetail
+
 // ── Wavetable ────────────────────────────────────────────────────────────────
 
 /**
@@ -51,11 +56,15 @@ namespace sonore {
  * mid-note can sound its top harmonic come and go. Half-octave steps would
  * halve that and double the memory; octaves are the usual compromise.
  *
- * SIZE: Mips x Size floats plus the FFT's tables -- 88 KB at the defaults.
+ * SIZE: Mips x Size floats plus the FFT's tables -- 144 KB at the defaults.
  * Hold one per plugin in static storage (the wasm ABI already does), never
  * one per voice and never on the stack.
+ *
+ * Mips is by default as many as Size has octaves, so the last level is the
+ * fundamental alone and no note folds. Fewer save memory, and a note above
+ * sampleRate x 2^(Mips-1) / Size then folds the last level's top harmonics.
  */
-template <size_t Size = 2048, int Mips = 10>
+template <size_t Size = 2048, int Mips = dspdetail::octaves(Size)>
 class Wavetable {
   static_assert(isPowerOfTwo(Size) && Size >= 64, "Size must be a power of two");
   static_assert(Mips >= 1, "at least one level");
@@ -108,7 +117,9 @@ public:
   bool isBuilt() const { return built_; }
 
   /** Which mip an oscillator at `phaseIncrement` cycles/sample should read:
-   *  the first whose top harmonic stays under Nyquist. */
+   *  the first whose top harmonic stays under Nyquist, or the last there is:
+   *  with fewer Mips than the default that one can still fold (see the
+   *  class). */
   static int mipFor(float phaseIncrement) {
     if (phaseIncrement <= 0.0f) return 0;
     // Highest harmonic kept by mip m is (Size/2)/2^m; alias-free needs
@@ -158,7 +169,8 @@ public:
    *  increment: call setFreq() after it. */
   void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Pitch in Hz, held to 0 .. half the sample rate (NaN reads as 0), and
-   *  the mip that keeps it alias-free. Cheap enough to call every sample. */
+   *  the mip that keeps it alias-free (see Table::mipFor()). Cheap enough to
+   *  call every sample. */
   inline void setFreq(float hz) {
     inc_ = clampf(hz, 0.0f, sr_ * 0.5f) / sr_;
     mip_ = Table::mipFor(inc_);
@@ -672,7 +684,13 @@ private:
  * boundary. The same filter also LOSES level at the fundamental, and the
  * loop gain is raised by that loss (Jaffe & Smith's compensation) so the
  * declared decay is the measured one at every damping -- capped just under
- * unity, because a loop gain above one at DC is an oscillator.
+ * unity, because a loop gain above one is an oscillator.
+ *
+ * That raise would hold DC up as well, which the damping filter passes whole:
+ * the burst's own offset went round for minutes after a held high note had
+ * died. So a shelf far below the note takes off DC what the damping takes off
+ * the fundamental, and the offset dies with the string. On a bright or a low
+ * string that is next to nothing; its own delay and loss are in the sums above.
  *
  * MaxDelay is the longest period, so it sets the lowest note: the default
  * 16384 holds 20 Hz at every rate up to 327 kHz. It was 4096, which is 47 Hz
@@ -726,6 +744,7 @@ public:
     // or the scale would raise the first period's peak with ultrasound.
     line_.reset();
     damp_.reset();
+    dc_ = 0.0;
     const float scale = std::sqrt(sr_ / 48000.0f);
     const bool limit = sr_ > 48000.0f;
     SvfSection band[2];
@@ -756,6 +775,7 @@ public:
   void reset() {
     line_.reset();
     damp_.reset();
+    dc_ = 0.0;
     noise_.reset(); // the same pluck again, for the same note
     env_ = 0.0f;
     releasing_ = false;
@@ -766,7 +786,9 @@ public:
     const float y = line_.readCubic(delay_);
     // A release just shortens the decay: the string is damped by a hand.
     const float g = releasing_ ? gain_ * 0.995f : gain_;
-    line_.write(flushDenormal(damp_.lp(y) * g));
+    const double damped = damp_.lp(y);
+    dc_ = flushDenormalT(damped + dcPole_ * (dc_ - damped));
+    line_.write(flushDenormal((float) (damped - dcLoss_ * dc_) * g));
     // A slow follower on the output decides when the voice is spent.
     const float a = std::fabs(y);
     env_ = a > env_ ? a : flushDenormal(env_ * forget_);
@@ -777,13 +799,23 @@ private:
   void retune() {
     const float hz = hz_ > 1.0f ? hz_ : 1.0f;
     const float period = sr_ / hz;
-    // The loop filter's delay and loss at THIS fundamental, from its own
+    // The damping filter's delay and loss at THIS fundamental, from its own
     // transfer function.
-    delay_ = clampf(period - damp_.phaseDelaySamples(hz), 2.0f, (float) (MaxDelay - 4));
-    // Jot's rule again: -60 dB after `decay` seconds, per pass of `period` --
-    // divided by what the filter takes off the fundamental on each pass.
     const float loss = dbToGain(damp_.magnitudeDb(hz));
-    gain_ = std::pow(10.0f, -3.0f * period / (decay_ * sr_)) / (loss > 1e-3f ? loss : 1e-3f);
+    // The shelf that takes the same loss off DC: 1 - dcLoss * lowpass, its
+    // corner at a tenth of the note, and what it does at the fundamental. It
+    // is AHEAD there, so the line is longer by that.
+    const double w = twoPiT<double> * (double) hz / (double) sr_;
+    dcPole_ = std::exp(-0.1 * w);
+    dcLoss_ = 1.0 - (double) (loss < 1.0f ? loss : 1.0f);
+    const double re = 1.0 - dcPole_ * std::cos(w), im = dcPole_ * std::sin(w);
+    const double shelved = re - dcLoss_ * (1.0 - dcPole_);
+    const float lead = (float) ((std::atan2(im, shelved) - std::atan2(im, re)) / w);
+    const float kept = loss * (float) std::sqrt((shelved * shelved + im * im) / (re * re + im * im));
+    delay_ = clampf(period - damp_.phaseDelaySamples(hz) + lead, 2.0f, (float) (MaxDelay - 4));
+    // Jot's rule again: -60 dB after `decay` seconds, per pass of `period` --
+    // divided by what the filters take off the fundamental on each pass.
+    gain_ = std::pow(10.0f, -3.0f * period / (decay_ * sr_)) / (kept > 1e-3f ? kept : 1e-3f);
     if (gain_ > 0.99999f) gain_ = 0.99999f;
   }
 
@@ -792,6 +824,8 @@ private:
   WhiteNoise noise_;
   float sr_ = 48000.0f, hz_ = 220.0f, decay_ = 2.0f, damping_ = 0.3f;
   float delay_ = 218.0f, gain_ = 0.999f, env_ = 0.0f;
+  /** The shelf on DC: its lowpass's pole and state, and what it takes off. */
+  double dcPole_ = 0.0, dcLoss_ = 0.0, dc_ = 0.0;
   // Per sample, so by the rate: at 192 kHz a low string was taken for spent
   // between one swing and the next, a tenth of a second before it was at 48.
   float forget_ = 0.9995f;
@@ -821,8 +855,13 @@ public:
   }
   /** How many modes sound, from index 0: clamped to 0..MaxModes. It is 0
    *  until set, and then the resonator is silent. Modes past it keep their
-   *  settings. */
-  void setNumModes(int n) { modes_ = n < 0 ? 0 : (n > MaxModes ? MaxModes : n); }
+   *  settings and stop ringing at once; brought back, they start silent. */
+  void setNumModes(int n) {
+    modes_ = n < 0 ? 0 : (n > MaxModes ? MaxModes : n);
+    // One past the count is not run: left standing where it was in its ring,
+    // it rang on from there out of silence.
+    for (int i = modes_; i < MaxModes; ++i) y1_[i] = y2_[i] = 0.0;
+  }
   /** Mode `index` (0-based; out of range is ignored): its frequency in Hz,
    *  held to 1 Hz .. 0.49 x the sample rate; its -60 dB time in seconds, at
    *  least 1 ms; and the peak of its impulse response, linear. Keeps the

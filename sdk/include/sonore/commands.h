@@ -382,12 +382,16 @@ public:
    *
    * Only the mappings. The COMMANDS are the plugin's own and are registered in
    * code every time it loads -- writing them out would let a stale settings
-   * file resurrect a command a later version removed.
+   * file resurrect a command a later version removed. Their ids are listed,
+   * and used for one thing: loadMappings() can tell a command the user left
+   * without a key from one that did not exist yet.
    */
   std::string saveMappings() const {
     JsonValue root = JsonValue::object();
     JsonValue list = JsonValue::array();
+    JsonValue known = JsonValue::array();
     for (const Entry& entry : entries_) {
+      known.append(JsonValue((double) entry.info.id));
       for (const Shortcut& s : entry.shortcuts) {
         JsonValue item = JsonValue::object();
         item.set("command", JsonValue((double) entry.info.id));
@@ -400,6 +404,7 @@ public:
       }
     }
     root.set("shortcuts", std::move(list));
+    root.set("commands", std::move(known));
     return root.toString();
   }
 
@@ -409,6 +414,14 @@ public:
    * A mapping naming a command that no longer exists is SKIPPED rather than
    * failing the load: a plugin that removed a command should not refuse a
    * settings file over it, which would lose every other binding the user set.
+   *
+   * A command the file has never heard of, added since it was written, gets
+   * its default shortcuts where the user has not given the key to something
+   * else. A file from before the ids were listed cannot say which those are,
+   * and leaves every command it does not name without a key.
+   *
+   * Register every command BEFORE this: one registered later has its saved
+   * shortcuts skipped as unknown, and gets its defaults.
    */
   bool loadMappings(const std::string& text) {
     std::string error;
@@ -430,6 +443,16 @@ public:
       s.ctrl = item["ctrl"].asBool(false);
       s.alt = item["alt"].asBool(false);
       if (s.isValid()) addShortcut(id, s);
+    }
+    const JsonValue& known = root["commands"];
+    if (!known.isArray()) return true;
+    std::vector<int> ids;
+    for (size_t i = 0; i < known.size(); ++i) ids.push_back(known.at(i).asInt(0));
+    for (const Entry& entry : entries_) {
+      const int id = entry.info.id;
+      if (std::find(ids.begin(), ids.end(), id) != ids.end()) continue;
+      const std::vector<Shortcut> defaults = entry.defaults;
+      for (const Shortcut& s : defaults) applyDefault(id, s);
     }
     return true;
   }

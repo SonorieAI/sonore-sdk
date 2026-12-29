@@ -46,6 +46,8 @@ namespace sonore {
  */
 class Lfo {
 public:
+  /** Sine at 1 Hz and 48 kHz, as after a reset(). */
+  Lfo() { reset(); }
   /** The wave next() follows, every one -1..1. */
   enum class Shape {
     Sine,        ///< sine from 0, rising: the default
@@ -76,14 +78,24 @@ public:
   void setShape(Shape s) { shape_ = s; }
   /** Phase offset in turns: 0.25 puts a second LFO in quadrature. */
   void setPhaseOffset(float turns) { offset_ = std::isfinite(turns) ? turns - std::floor(turns) : 0.0f; }
-  /** Seed for the two random shapes. The sequence restarts from it now, and
-   *  reset() returns to its start. */
-  void setSeed(uint64_t seed) { random_.setSeed(seed); }
-  /** Restart the cycle -- on a note-on, say. */
-  void retrigger() { phase_ = 0.0; }
+  /** Seed for the two random shapes. The sequence restarts from it now, its
+   *  first value held at once, and reset() returns to its start. */
+  void setSeed(uint64_t seed) {
+    random_.setSeed(seed);
+    held_ = random_.nextBipolar();
+    smooth_ = held_;
+  }
+  /** Restart the cycle -- on a note-on, say. A new cycle is a new value for
+   *  the random shapes, the next of the sequence: left with the last one,
+   *  notes shorter than a cycle all played the same. */
+  void retrigger() {
+    phase_ = 0.0;
+    lastTurn_ = 0;
+    held_ = random_.nextBipolar();
+  }
   /** Phase 0 and the random sequence from the start of its seed, so two
-   *  renders from a reset match. Unlike retrigger(), which keeps the
-   *  random sequence where it is. */
+   *  renders from a reset match. Unlike retrigger(), which goes on along the
+   *  random sequence. */
   void reset() {
     phase_ = 0.0;
     // From the start of the seed: drawing on, a sample-and-hold or random

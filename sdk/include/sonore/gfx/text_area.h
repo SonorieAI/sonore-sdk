@@ -98,7 +98,9 @@ public:
   /** A reader typing the whole value, through the paste rules. */
   bool setAccessibleText(const std::string& utf8) override {
     if (!isEnabled() || readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     return replaceInputRange(0, text_.size(), decode(utf8));
   }
 
@@ -253,7 +255,9 @@ public:
     if (!isEnabled()) return false;
     const KeyPress key = detail::textFieldKey(pressed);
     // A key that reaches the field mid-composition commits it first.
+    detail::DeletionWatch alive(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (alive.deleted) return true;
     const size_t line = caretLineIndex();
     switch (key.keyCode) {
       case KeyPress::Left:
@@ -387,7 +391,9 @@ public:
   void focusGained() override { repaint(); }
 
   void focusLost() override {
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     // The handler last, as TextEditor's is: it is the owner's code, and
     // committing a note or a description may close the panel this area is
     // in -- the repaint after it was a write into the deleted area.
@@ -399,7 +405,9 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     history_.endRun();
     bool atEnd = false;
     const int at = indexAt(e.position, &atEnd);
@@ -506,7 +514,8 @@ public:
     }
     g.setColour(isEnabled() ? lf.text() : lf.dimText());
     for (size_t k = first; k < last; ++k)
-      if (!lineText(k).empty()) font().draw(g, lineText(k), inner.x, lineTop(k) + baselineOffset());
+      if (!lineText(k).empty())
+        font().draw(g, lineText(k), inner.x, lineTop(k) + baselineOffset(), all[k].direction);
     // The composition, underlined character by character -- it may wrap --
     // with the clause being converted heavier.
     if (composing.isActive()) {
@@ -563,6 +572,7 @@ private:
    *  where the next begins. */
   struct Line {
     size_t begin = 0, end = 0, next = 0;
+    BidiDirection direction = BidiDirection::Auto; // its paragraph's
   };
 
   Rect innerBounds() const { return localBounds().reduced(kPadding, 4.0f); }
@@ -591,7 +601,7 @@ private:
     const std::vector<uint32_t>& text = shown();
     const size_t n = text.size();
     for (const Font::WrappedLine& l : f.wrapLines(encode(text.begin(), text.end()), (std::max)(width, 1.0f)))
-      lines_.push_back({l.begin, l.end, l.next});
+      lines_.push_back({l.begin, l.end, l.next, l.direction});
     if (lines_.empty()) lines_.push_back({0, 0, 0});
     // Text that ends with a line break has an empty line after it, where the
     // caret goes.
@@ -606,7 +616,7 @@ private:
     const Line& line = lines()[k];
     if (!laidOut_[k]) {
       texts_[k] = encode(shown().begin() + (long) line.begin, shown().begin() + (long) line.end);
-      layouts_[k] = font().layoutCharacters(texts_[k]);
+      layouts_[k] = font().layoutCharacters(texts_[k], line.direction);
       laidOut_[k] = 1;
     }
     return texts_[k];
@@ -676,7 +686,8 @@ private:
       const std::vector<uint32_t>& text = shown();
       for (size_t i = line.end; i < line.next && text[i] == ' '; ++i) ++spaces;
       if (space > 0.0f) at += (std::min)(spaces, (size_t) ((x - chars.width) / space + 0.5f));
-      at = (std::min)(at, line.next - 1);
+      // Nothing follows the last line, whose spaces may be the text's end.
+      if (k + 1 < lines().size()) at = (std::min)(at, line.next - 1);
     }
     if (atEnd) *atEnd = at == line.end && softEnd(k);
     return (int) at;
@@ -691,12 +702,13 @@ private:
   }
 
   /** The next place a caret may stand: past a cluster, a hanging space or a
-   *  line break. */
+   *  line break. With no font nothing is laid out to ask, and it goes a
+   *  character at a time. */
   size_t nextStop(int index) const {
     if (index >= (int) text_.size()) return text_.size();
     const size_t k = lineOf(index);
     const Line& line = lines()[k];
-    if ((size_t) index >= line.end) return (size_t) index + 1;
+    if ((size_t) index >= line.end || layoutOf(k).size() == 0) return (size_t) index + 1;
     return (std::min)(line.begin + layoutOf(k).nextStop((size_t) index - line.begin), line.end);
   }
 
@@ -705,7 +717,7 @@ private:
     size_t k = lineOf(index);
     if ((size_t) index == lines()[k].begin) --k; // back across the line's start
     const Line& line = lines()[k];
-    if ((size_t) index > line.end) return (size_t) index - 1;
+    if ((size_t) index > line.end || layoutOf(k).size() == 0) return (size_t) index - 1;
     return line.begin + layoutOf(k).previousStop((size_t) index - line.begin);
   }
 
@@ -730,7 +742,9 @@ private:
 
   bool stepHistory(bool back) {
     if (readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     if (!history_.step(back, text_, &caret_)) return false;
     anchor_ = caret_;
     report();

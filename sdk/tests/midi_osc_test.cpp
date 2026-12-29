@@ -1265,6 +1265,11 @@ static void mpeKeyboard() {
   many.addEvent(MidiMessage::controlChange(0, 123, 0), 1); // all notes off on the master
   kb.processMidi(many);
   check(kb.numNotes() == 0, "all-notes-off on the master channel clears the zone");
+  many.clear();
+  many.addEvent(MidiMessage::noteOn(1, 60, 100), 0);
+  many.addEvent(MidiMessage::controlChange(1, 126, 1), 1);
+  kb.processMidi(many);
+  check(kb.numNotes() == 0, "a mode message (CC 126) ends its channel's notes, as all-notes-off does");
   root.removeChild(&kb);
 }
 
@@ -1317,6 +1322,41 @@ static void mpeKeyboardAgrees() {
   kb->mouseDown(at(17.5f, 90.0f));
   check(messages == 4, "the second note announces nothing");
   kb->mouseUp(at(17.5f, 90.0f));
+
+  // Played in the upper zone while a controller has the lower one, at a range
+  // of its own.
+  {
+    MPEKeyboardComponent split;
+    split.setRange(60, 72);
+    split.setBounds({0.0f, 0.0f, 280.0f, 100.0f});
+    split.setPitchBendRange(36.0f);
+    dsp = MpeDecoder();
+    for (const MidiMessage& m :
+         {MidiMessage::controlChange(0, 101, 0), MidiMessage::controlChange(0, 100, 6), MidiMessage::controlChange(0, 6, 7),
+          MidiMessage::controlChange(1, 101, 0), MidiMessage::controlChange(1, 100, 0), MidiMessage::controlChange(1, 6, 3)}) {
+      split.processMidiMessage(m);
+      feed(m);
+    }
+    MpeZone up;
+    up.active = true;
+    up.isLowerZone = false;
+    up.masterChannel = 15;
+    up.numMemberChannels = 7;
+    split.setZone(up);
+    channel = -1;
+    split.onMpeMessage = [&](const MidiMessage& m) {
+      if (m.isNoteOn()) channel = m.getChannel() - 1;
+      feed(m);
+    };
+    split.mouseDown(at(17.5f, 90.0f));
+    split.mouseDrag(at(87.5f, 90.0f));
+    std::snprintf(msg, sizeof(msg), "a keyboard in the upper zone announces its own range, not the lower's (%.1f), and is heard as %.2f",
+                  split.pitchBendRange(), channel >= 0 ? heard[channel][60] : 0.0f);
+    check(channel > 7 && split.pitchBendRange() == 36.0f && dsp.pitchBendRange(false) == 36.0f &&
+              dsp.pitchBendRange(true) == 3.0f && std::fabs(heard[channel][60] - 4.0f) < 0.01f,
+          msg);
+    split.mouseUp(at(87.5f, 90.0f));
+  }
 
   // An ordinary keyboard: no zone, a chord on channel 1 and its wheel.
   MPEKeyboardComponent plain;

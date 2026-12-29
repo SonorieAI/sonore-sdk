@@ -45,6 +45,7 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
+#include <sonore/apple_platform.h>
 #include <sonore/audio_cd.h>
 #include <sonore/audiofile.h>
 #include <sonore/flac_encode.h>
@@ -53,6 +54,7 @@
 #include <sonore/system_volume.h>
 #include <sonore/thumbnail_cache.h>
 
+#include "mp4_files.h"
 #include "temp_path.h"
 
 #include <atomic>
@@ -84,6 +86,7 @@
 #include <climits>
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -255,6 +258,11 @@ int fakeLame(const std::vector<std::string>& args) {
   }
   if (mode == "echo" || mode == "empty") return 0;
 #if !defined(_WIN32)
+  if (mode == "descriptors") { // how many it was started with, stdio apart
+    int extra = 0;
+    for (int fd = 3; fd < 1024; ++fd) extra += ::fcntl(fd, F_GETFD) != -1 ? 1 : 0;
+    return extra;
+  }
   if (mode == "large") { // more than the program that ran it may write
     struct rlimit all {};
     getrlimit(RLIMIT_FSIZE, &all);
@@ -267,6 +275,21 @@ int fakeLame(const std::vector<std::string>& args) {
   if (args.size() < 3) return 2;
   const std::vector<uint8_t> in = readBytes(args[args.size() - 2]);
   if (in.empty()) return 4;
+  if (mode == "frames" || mode == "half") {
+    // An MP3 of silence as long as the WAV (16 bits, stereo), and a frame for
+    // the encoder's delay: 128 kbps at 44.1 kHz. Or as far as half of it.
+    const size_t whole = (in.size() - 44) / 4 / 1152 + 2;
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i < (mode == "half" ? whole / 2 : whole); ++i) {
+      out.insert(out.end(), {0xFF, 0xFB, 0x90, 0x00});
+      out.insert(out.end(), 413, (uint8_t) 0);
+    }
+    if (args[args.size() - 4] == "--tt") { // the title, in an ID3v1 tag
+      out.insert(out.end(), {'T', 'A', 'G'});
+      out.insert(out.end(), 125, (uint8_t) 0);
+    }
+    return writeBytes(args[args.size() - 1], out) ? (mode == "half" ? 1 : 0) : 5;
+  }
   return writeBytes(args[args.size() - 1], in) ? 0 : 5;
 }
 
@@ -457,6 +480,362 @@ long bestLag(const sonore::WavData& a, const sonore::WavData& b, long maxLag) {
 
 #endif
 
+// ── an M4A as ffmpeg writes one ──────────────────────────────────────────────
+
+/** 22050 mono samples at 44.1 kHz, silent but for a click at 5000: 1024 of
+ *  run-up before them and 1502 of filling after, and an edit list that says
+ *  so, its length in milliseconds. */
+const char kClickM4a[] =
+    "0000001c667479704d344120000002004d34412069736f6d69736f320000000866726565000000de6d6461740118200701182007"
+    "0118200701182007011840070118913439be6f90e5f7e7c3eff6f6f475dbeff61ff9fdfc9c465ae1ba0040aafe87ff9fc4f9820c"
+    "17aa935c4272e87fcfff3fbff35f2bdd02208690810e96f920000cec02410800012083fb4000181130b0000e31ff480001100488"
+    "438f41f6900000000c0596f249449c4aadb00000000241092083fb5d8400000001c00118e0070118200701182007011820070118"
+    "20070118200701182007011820070118200701182007011820070118200701182007011820070118200701182007011820070000"
+    "03326d6f6f760000006c6d766864000000000000000000000000000003e8000001f4000100000100000000000000000000000001"
+    "00000000000000000000000000000001000000000000000000000000000040000000000000000000000000000000000000000000"
+    "00000000000000000002000002817472616b0000005c746b68640000000300000000000000000000000100000000000001f40000"
+    "00000000000000000001010000000001000000000000000000000000000000010000000000000000000000000000400000000000"
+    "00000000000000000024656474730000001c656c73740000000000000001000001f40000040000010000000001f96d6469610000"
+    "00206d6468640000000000000000000000000000ac4400005a2255c400000000002d68646c720000000000000000736f756e0000"
+    "00000000000000000000536f756e6448616e646c657200000001a46d696e6600000010736d686400000000000000000000002464"
+    "696e660000001c6472656600000000000000010000000c75726c2000000001000001687374626c0000006a737473640000000000"
+    "0000010000005a6d703461000000000000000100000000000000000001001000000000ac44000000000036657364730000000003"
+    "808080250001000480808017401500000000005dc000000cc80580808005120856e5000680808001020000002073747473000000"
+    "0000000002000000160000040000000001000002220000001c737473630000000000000001000000010000001700000001000000"
+    "707374737a00000000000000000000001700000004000000040000000400000004000000040000007e0000000400000004000000"
+    "04000000040000000400000004000000040000000400000004000000040000000400000004000000040000000400000004000000"
+    "0400000004000000147374636f00000000000000010000002c0000001a7367706401000000726f6c6c0000000200000001ffff00"
+    "00001c7362677000000000726f6c6c0000000100000017000000010000003d75647461000000356d657461000000000000002168"
+    "646c7200000000000000006d6469726170706c00000000000000000000000008696c7374";
+constexpr size_t kClickFrames = 22050, kClickAt = 5000;
+
+std::vector<uint8_t> fromHex(const char* p) {
+  std::vector<uint8_t> out;
+  for (; *p; p += 2) {
+    const char byte[3] = {p[0], p[1], 0};
+    out.push_back((uint8_t) std::strtoul(byte, nullptr, 16));
+  }
+  return out;
+}
+
+std::vector<uint8_t> clickM4a() { return fromHex(kClickM4a); }
+
+size_t findIn(const std::vector<uint8_t>& bytes, const char* what) {
+  return (size_t) (std::search(bytes.begin(), bytes.end(), what, what + std::strlen(what)) - bytes.begin());
+}
+void put32(std::vector<uint8_t>& bytes, size_t at, uint32_t v) {
+  for (size_t i = 0; i < 4; ++i) bytes[at + i] = (uint8_t) (v >> (24 - 8 * i));
+}
+
+/** The same with no edit list, and iTunes's note in its place. */
+std::vector<uint8_t> clickWithNote(const char* numbers) {
+  std::vector<uint8_t> m = clickM4a();
+  std::memcpy(&m[findIn(m, "edts")], "free", 4);
+  std::vector<uint8_t> note(8, 0);
+  const char name[] = "iTunSMPB";
+  note.insert(note.end(), name, name + 8);
+  note.resize(note.size() + 16, 0);
+  put32(note, 16, (uint32_t) (16 + std::strlen(numbers)));
+  std::memcpy(&note[20], "data", 4);
+  note.insert(note.end(), numbers, numbers + std::strlen(numbers));
+  put32(note, 0, (uint32_t) note.size());
+  std::memcpy(&note[4], "udta", 4);
+  const size_t moov = findIn(m, "moov") - 4; // the last box of the file, so nothing after it moves
+  put32(m, moov, (uint32_t) (m.size() - moov + note.size()));
+  m.insert(m.end(), note.begin(), note.end());
+  return m;
+}
+
+/** `m` as the start of a fragmented file: an mvex box in its moov, which is the
+ *  last box there is. */
+std::vector<uint8_t> withFragments(std::vector<uint8_t> m) {
+  const size_t moov = findIn(m, "moov") - 4;
+  const uint8_t mvex[8] = {0, 0, 0, 8, 'm', 'v', 'e', 'x'};
+  m.insert(m.end(), mvex, mvex + 8);
+  put32(m, moov, (uint32_t) (m.size() - moov));
+  return m;
+}
+
+std::string writeM4a(const char* name, const std::vector<uint8_t>& bytes) {
+  const std::string path = sonoretest::tempPath(name);
+  sonore::pathio::writeWhole(path.c_str(), bytes.data(), bytes.size());
+  return path;
+}
+
+/** What an M4A says of its own length, on every system. */
+void testEncodedSpan() {
+  section("the length an M4A was encoded at");
+  using namespace sonore::sysaudiodetail;
+  const auto spanOf = [](const std::vector<uint8_t>& bytes) {
+    EncodedSpan s;
+    if (!encodedSpanOf(writeM4a("span.m4a", bytes).c_str(), &s)) s = EncodedSpan();
+    return s;
+  };
+  const auto is = [](const EncodedSpan& s, uint64_t start, uint64_t length) {
+    return s.start == start && s.length == length && s.whole == (length > 0 ? 23074u : 0u);
+  };
+  const std::vector<uint8_t> plain = clickM4a();
+  EncodedSpan s;
+  check(is(spanOf(plain), 1024, kClickFrames) && spanOf(plain).rate == 44100, "from its edit list");
+  const size_t elst = findIn(plain, "elst") + 4;
+  std::vector<uint8_t> m = plain;
+  put32(m, elst + 8, 250);
+  check(is(spanOf(m), 1024, 11025), "...one that ends sooner than the samples do");
+  put32(m, elst + 8, 0);
+  check(is(spanOf(m), 1024, kClickFrames), "...one with no length filled in");
+  put32(m, elst + 12, 0xffffffffu);
+  check(is(spanOf(m), 0, 0), "nothing from one that is all silence");
+  m = plain;
+  put32(m, elst + 12, 40000);
+  check(is(spanOf(m), 0, 0), "...or starts past the end");
+  m = plain;
+  std::memcpy(&m[findIn(m, "mp4a")], "alac", 4);
+  check(is(spanOf(m), 0, 0), "...or for a codec without a run-up");
+  check(is(spanOf(clickWithNote(" 00000000 00000840 0000003E 00000000000051A4 00000000")), 2112, 20900),
+        "from iTunes's note, where there is no edit list");
+  check(is(spanOf(clickWithNote(" 00000000 00000840 0000017A 00000000FFFF5468")), 0, 0) &&
+            is(spanOf(clickWithNote(" 00000000 000")), 0, 0) && is(spanOf(clickWithNote("")), 0, 0),
+        "...and not from one that cannot be so");
+  // The number of the codec, in the sample entry AAC shares with others.
+  const size_t codec = findIn(plain, "esds") + 21;
+  m = plain;
+  m[codec] = 0x6B;
+  s = spanOf(m);
+  check(s.start == 1024 - 528 && s.length == kClickFrames && s.whole == 23074 - 528,
+        "of MP3, less what its decoder leaves off itself");
+  put32(m, elst + 12, 500);
+  check(is(spanOf(m), 0, 0), "...and nothing where that is more than there is");
+  m = plain;
+  m[codec] = 0xDD;
+  check(is(spanOf(m), 0, 0), "nothing of a codec nobody knows the run-up of");
+  // In a fragmented file the tables hold the first piece of the sound or none
+  // of it, and the edit is as long as they are.
+  s = spanOf(withFragments(plain));
+  check(s.start == 1024 && s.length == 0 && s.whole == 0 && s.rate == 44100,
+        "of a fragmented file, where it starts and not how long it is");
+  m = plain;
+  put32(m, findIn(m, "stts") + 8, 0);
+  s = spanOf(withFragments(m));
+  check(s.start == 1024 && s.whole == 0, "...with nothing in its tables as with something");
+  check(is(spanOf(withFragments(clickWithNote(" 00000000 00000840 0000003E 00000000000051A4 00000000"))), 0, 0),
+        "...and nothing from a note that cannot be held against them");
+  // Damage of every kind, for the sanitizers: a span is inside the track or
+  // there is none.
+  bool sane = true;
+  std::mt19937 rng(7);
+  const size_t moov = findIn(plain, "moov") - 4;
+  for (int i = 0; i < 20000; ++i) {
+    m = i & 1 ? plain : clickWithNote(" 00000000 00000840 0000003E 00000000000051A4");
+    if (i % 5 == 0) m = withFragments(m);
+    if (i % 3 == 0) m[codec] = 0x6B;
+    m.erase(m.begin(), m.begin() + (std::ptrdiff_t) (moov + 8));
+    for (int n = 1 + (int) (rng() % 4); n > 0; --n) m[rng() % m.size()] = (uint8_t) (rng() % 3 ? rng() : 0xff);
+    if (rng() % 4 == 0) m.resize(rng() % m.size());
+    EncodedSpan read;
+    if (!encodedSpanIn(m.data(), m.size(), &read)) continue;
+    sane = sane && read.rate > 0 &&
+           (read.whole == 0 ? read.length == 0 && read.start > 0
+                            : read.length > 0 && read.start < read.whole && read.length <= read.whole - read.start);
+  }
+  check(sane, "...and of a damaged one, nothing past its end");
+  std::vector<float> less(1000, 1.0f);
+  s.start = 100, s.length = 850, s.whole = 1001, s.rate = 44100;
+  keepSpan(less, 1, 44100, s);
+  check(less.size() == 1000, "a decoder that has taken the run-up off already is left alone");
+  s.whole = 500, s.length = 350;
+  keepSpan(less, 1, 88200, s);
+  check(less.size() == 700, "...and one that decodes to twice the rate has it all at twice the length");
+  s.start = 50, s.length = s.whole = 0;
+  keepSpan(less, 2, 44100, s);
+  check(less.size() == 600, "...and one of no known length loses its run-up and nothing else");
+  s.start = 300;
+  keepSpan(less, 2, 44100, s);
+  check(less.size() == 600, "...if there is anything after it");
+
+  // Core Audio's names for them, which are ALAC's: C L R, C L R Cs, C L R Ls
+  // Rs, C L R Ls Rs LFE, C L R Ls Rs Cs LFE and C Lc Rc L R Ls Rs LFE. Each
+  // here by its place in a WAV's order.
+  const std::vector<std::vector<float>> alac = {{2, 0, 1}, {2, 0, 1, 3}, {2, 0, 1, 3, 4}, {2, 0, 1, 4, 5, 3},
+                                                {2, 0, 1, 4, 5, 6, 3}, {2, 6, 7, 0, 1, 4, 5, 3}};
+  bool placed = true;
+  for (const std::vector<float>& one : alac) {
+    std::vector<float> two = one;
+    two.insert(two.end(), one.begin(), one.end());
+    alacToWavOrder(two.data(), 2, (uint32_t) one.size());
+    for (size_t i = 0; i < two.size(); ++i) placed = placed && two[i] == (float) (i % one.size());
+  }
+  check(placed, "three to eight channels of ALAC are put in a WAV's order");
+
+  // What Windows's resampler makes of a one in each channel, to two channels:
+  // read off it, in thousandths. The right is the left with the sides changed.
+  struct Fold {
+    uint32_t channels, lfe;
+    std::vector<int> left, right;
+    int mono;
+  };
+  const Fold folds[] = {{3, 9, {586, 0, 414}, {0, 586, 414}, 333},
+                        {4, 9, {414, 0, 293, 293}, {0, 414, 293, 293}, 250},
+                        {5, 9, {324, 0, 229, 277, 170}, {0, 324, 229, 170, 277}, 200},
+                        {6, 3, {314, 0, 222, 31, 268, 164}, {0, 314, 222, 31, 164, 268}, 192},
+                        {7, 3, {257, 0, 182, 26, 219, 134, 182}, {0, 257, 182, 26, 134, 219, 182}, 161},
+                        {8, 3, {223, 0, 158, 22, 190, 116, 206, 85}, {0, 223, 158, 22, 116, 190, 85, 206}, 139}};
+  bool levels = true, spread = true;
+  for (const Fold& f : folds) {
+    std::vector<float> ones((size_t) f.channels * f.channels, 0.0f);
+    for (size_t c = 0; c < f.channels; ++c) ones[c * f.channels + c] = 1.0f;
+    std::vector<float> two(f.channels * 2u), one(f.channels), more(f.channels * 9u, 5.0f);
+    foldWavOrder(ones.data(), f.channels, f.channels, two.data(), 2);
+    foldWavOrder(ones.data(), f.channels, f.channels, one.data(), 1);
+    foldWavOrder(ones.data(), f.channels, f.channels, more.data(), 9);
+    for (size_t c = 0; c < f.channels; ++c) {
+      const float mono = (float) f.mono * (c == f.lfe ? 0.0002f : 0.001f);
+      levels = levels && std::fabs(two[c * 2] - (float) f.left[c] * 0.001f) < 0.0015f &&
+               std::fabs(two[c * 2 + 1] - (float) f.right[c] * 0.001f) < 0.0015f && std::fabs(one[c] - mono) < 0.0015f;
+      for (size_t o = 0; o < 9; ++o) spread = spread && more[c * 9 + o] == (o == c ? 1.0f : 0.0f);
+    }
+  }
+  check(levels, "...and folded to two and to one at the levels Windows has");
+  check(spread, "...and to more, each stays where it is");
+  check(canFoldWavOrder(6, 2) && canFoldWavOrder(6, 1) && canFoldWavOrder(6, 6) && canFoldWavOrder(3, 8) &&
+            !canFoldWavOrder(6, 4) && !canFoldWavOrder(6, 0) && !canFoldWavOrder(9, 2),
+        "...and not to a number in between");
+}
+
+/** Where a film begins in its picture's track and in its sound's. */
+void testTrackStarts() {
+  section("where a film begins in its tracks");
+  using namespace sonore::sysaudiodetail;
+  TrackStart picture, sound;
+  const auto read = [&](const std::vector<uint8_t>& bytes) {
+    std::vector<uint8_t> moov;
+    return readMoov(writeM4a("starts.mp4", bytes).c_str(), &moov) &&
+           trackStartsIn(moov.data(), moov.size(), &picture, &sound);
+  };
+  // `counted`: Windows 11's times are from `begin` on.
+  const auto is = [](const TrackStart& s, double begin, double at, bool counted) {
+    return std::fabs(s.begin - begin) < 1e-9 && std::fabs(s.at - at) < 1e-9 &&
+           std::fabs(s.shift - (counted ? at : at - begin)) < 1e-9 && std::fabs(s.unnumbered() - (counted ? begin : 0.0)) < 1e-9;
+  };
+  // Each edit list has an empty edit of 0.2 s and a piece that begins at 1024.
+  const std::vector<uint8_t> film = fromHex(mp4files::kReorderedMp4);
+  const double pictures = 1024.0 / 12800.0, sounds = 1024.0 / 48000.0;
+  check(read(film) && is(picture, pictures, 0.2, true) && is(sound, sounds, 0.2, true), "of tracks that come in late");
+  const size_t first = findIn(film, "elst") + 4, second = first + 4 + findIn({film.begin() + (std::ptrdiff_t) first + 4, film.end()}, "elst") + 4;
+  // The list at `at` with its piece alone, and that at `from`.
+  const auto alone = [](std::vector<uint8_t>& m, size_t at, uint32_t from) {
+    put32(m, at + 4, 1);
+    put32(m, at + 8, 480);
+    put32(m, at + 12, from);
+  };
+  std::vector<uint8_t> m = film;
+  alone(m, first, 1024);
+  alone(m, second, 1024);
+  const std::vector<uint8_t> plain = m;
+  check(read(m) && is(picture, pictures, 0.0, false) && is(sound, sounds, 0.0, false), "of an encoder that reorders");
+  check(read(withFragments(m)) && is(picture, pictures, 0.0, true) && is(sound, sounds, 0.0, true),
+        "of a file in fragments, whose times have it off already");
+  alone(m, first, 1024 + 2560);
+  check(read(m) && is(picture, 0.28, 0.0, false) && is(sound, sounds, 0.0, false), "of one that was cut");
+  alone(m, first, 40000);
+  check(!read(m) && is(picture, 0.0, 0.0, false) && is(sound, 0.0, 0.0, false), "nothing where it is past the end, of either");
+  // What Media Foundation plays as it is written.
+  const auto left = [&](const std::vector<uint8_t>& bytes) {
+    return read(bytes) && is(picture, 0.0, 0.0, false) && is(sound, sounds, 0.0, false);
+  };
+  m = plain;
+  put32(m, first + 16, 0x8000);
+  bool theirs = left(m); // at half its speed
+  m = plain;
+  put32(m, first + 12, 0xffffffffu);
+  theirs = theirs && left(m); // all of it empty
+  m = plain;
+  put32(m, first + 4, 2);
+  theirs = theirs && left(m); // two pieces
+  put32(m, first + 4, 3);
+  theirs = theirs && left(m); // more than there is room for
+  check(theirs, "a list of another kind is Media Foundation's own, and the sound's is not");
+  m = film;
+  put32(m, first + 8, 480);
+  check(!read(m), "nothing where the wait is as long as the film");
+  // The two tracks made two of a kind, which do not begin alike.
+  m = plain;
+  std::memcpy(&m[findIn(m, "soun")], "vide", 4);
+  check(!read(m) && is(picture, 0.0, 0.0, false), "nothing where two of a kind differ");
+  check(!read(fromHex(mp4files::kReorderedMkv)), "and nothing of a file that is no MP4");
+
+  // What the reader gives for the same three films, not decoded: read off
+  // Windows 11 26300, and for Server 2022 worked out from what the times came to
+  // there, 0.08 s late for the first film, 0.2 for the second and 0.2 for the third.
+  const double pictureTimes[] = {0.08, 0.2, 0.12, 0.16, 0.28, 0.24, 0.4, 0.32};
+  const auto movedBy = [&](double by, double each) { // each > 0: the sound's, so far apart
+    std::vector<TrackPacket> given;
+    for (int i = 0; i < 8; ++i) given.push_back({(std::max)(0.0, (each > 0.0 ? each * i : pictureTimes[i]) + by), 4});
+    return given;
+  };
+  std::vector<uint8_t> box;
+  const auto shifts = [&](const std::vector<uint8_t>& bytes, double pictureBy, double soundBy, double pictureShift, double soundShift) {
+    box.clear();
+    readMoov(writeM4a("starts.mp4", bytes).c_str(), &box);
+    return trackStartsIn(box.data(), box.size(), &picture, &sound) &&
+           measureShift(box.data(), box.size(), true, movedBy(pictureBy, 0.0), &picture) &&
+           measureShift(box.data(), box.size(), false, movedBy(soundBy, sounds), &sound) &&
+           std::fabs(picture.shift - pictureShift) < 1e-9 && std::fabs(sound.shift - soundShift) < 1e-9;
+  };
+  std::vector<uint8_t> cut = plain;
+  alone(cut, first, 1024 + 1536);
+  alone(cut, second, 1024 + 5760);
+  const double cutSound = 6784.0 / 48000.0;
+  check(shifts(plain, 0.0, 0.0, -pictures, -sounds) && shifts(cut, 0.0, 0.0, -0.2, -cutSound) &&
+            shifts(film, -pictures, -sounds, 0.2, 0.2) && sound.unnumbered() == sounds,
+        "what the packets' times are counted from, on Windows 11");
+  check(shifts(plain, pictures, sounds, -2.0 * pictures, -2.0 * sounds) && shifts(cut, 0.2, cutSound, -0.4, -2.0 * cutSound) &&
+            shifts(film, 0.2 - pictures, 0.2 - sounds, 0.0, 0.0) && sound.unnumbered() == 0.0,
+        "...and on Server 2022");
+  // And where that cannot be told, what it is on Windows 11.
+  readMoov(writeM4a("starts.mp4", film).c_str(), &box);
+  trackStartsIn(box.data(), box.size(), &picture, &sound);
+  std::vector<TrackPacket> given = movedBy(pictures, 0.0);
+  given[5].time += 0.002;
+  bool kept = !measureShift(box.data(), box.size(), true, given, &picture) &&
+              !measureShift(box.data(), box.size(), true, movedBy(-1.0, 0.0), &picture) && // all of it at 0
+              !measureShift(box.data(), box.size(), true, {}, &picture) && picture.shift == 0.2;
+  const std::vector<uint8_t> pieces = withFragments(film);
+  std::vector<uint8_t> none;
+  readMoov(writeM4a("starts.mp4", pieces).c_str(), &none);
+  std::memcpy(&none[findIn(none, "stts")], "free", 4); // as a fragmented file has none
+  kept = kept && !measureShift(none.data(), none.size(), true, movedBy(pictures, 0.0), &picture) && picture.shift == 0.2;
+  check(kept, "...and as on Windows 11 where the packets and the tables do not agree, or there are none");
+  // PCM, of which a packet is many samples: 1000 frames of 2 bytes, 48000 a second.
+  std::vector<uint8_t> pcm = box;
+  const size_t sizes = findIn({pcm.begin() + (std::ptrdiff_t) findIn(pcm, "soun"), pcm.end()}, "stsz") + findIn(pcm, "soun") + 8;
+  const size_t runs = findIn({pcm.begin() + (std::ptrdiff_t) findIn(pcm, "soun"), pcm.end()}, "stts") + findIn(pcm, "soun") + 8;
+  put32(pcm, sizes, 2);
+  put32(pcm, runs, 1);
+  put32(pcm, runs + 4, 24000);
+  put32(pcm, runs + 8, 1);
+  given.clear();
+  for (int i = 0; i < 8; ++i) given.push_back({1000.0 * i / 48000.0 + 0.5, 2000});
+  check(measureShift(pcm.data(), pcm.size(), false, given, &sound) && std::fabs(sound.shift - (0.2 - sounds - 0.5)) < 1e-9,
+        "...of PCM as well, of which a packet is many samples");
+  bool sane = true;
+  std::mt19937 rng(11);
+  const size_t moov = findIn(film, "moov") - 4;
+  for (int i = 0; i < 20000; ++i) {
+    m = i & 1 ? plain : film;
+    if (i % 5 == 0) m = withFragments(m);
+    m.erase(m.begin(), m.begin() + (std::ptrdiff_t) (moov + 8));
+    for (int n = 1 + (int) (rng() % 4); n > 0; --n) m[rng() % m.size()] = (uint8_t) (rng() % 3 ? rng() : 0xff);
+    if (rng() % 4 == 0) m.resize(rng() % m.size());
+    const bool told = trackStartsIn(m.data(), m.size(), &picture, &sound);
+    measureShift(m.data(), m.size(), true, movedBy(0.1, 0.0), &picture);
+    measureShift(m.data(), m.size(), false, movedBy(0.1, sounds), &sound);
+    for (const TrackStart& s : {picture, sound})
+      sane = sane && std::isfinite(s.shift) && std::isfinite(s.begin) && std::isfinite(s.at) && s.begin >= 0.0 && s.at >= 0.0 &&
+             (told || (s.begin == 0.0 && s.at == 0.0));
+  }
+  check(sane, "...nor of a damaged one, anything but a time");
+}
+
 // ── sections ────────────────────────────────────────────────────────────────
 
 void testSystemDecoders(int corruptIterations) {
@@ -474,6 +853,7 @@ void testSystemDecoders(int corruptIterations) {
               IsEqualGUID(kMtAudioSamplesPerSecond, MF_MT_AUDIO_SAMPLES_PER_SECOND) &&
               IsEqualGUID(kMtAudioBitsPerSample, MF_MT_AUDIO_BITS_PER_SAMPLE),
           "MF_MT_AUDIO_NUM_CHANNELS, _SAMPLES_PER_SECOND, _BITS_PER_SAMPLE");
+    check(IsEqualGUID(kMtAudioChannelMask, MF_MT_AUDIO_CHANNEL_MASK), "MF_MT_AUDIO_CHANNEL_MASK");
     check(kMfVersion == MF_VERSION, "MF_VERSION");
   }
 
@@ -507,6 +887,66 @@ void testSystemDecoders(int corruptIterations) {
   // M4A and MP3 are the formats the row promises; an encoder for them ships
   // with every desktop Windows since 8.
   check(fixtures[0].made && fixtures[2].made, "the M4A and MP3 fixtures were made");
+
+  section("Media Foundation: an M4A is as long as the sound that was encoded");
+  for (const bool note : {false, true}) {
+    const std::vector<uint8_t> bytes = note ? clickWithNote(" 00000000 00000400 0000049E 0000000000005622") : clickM4a();
+    sonore::WavData d;
+    const bool read = sonore::WindowsMediaAudioFormat::read(writeM4a("click.m4a", bytes).c_str(), &d);
+    size_t peak = 0;
+    for (size_t i = 0; i < d.samples.size(); ++i)
+      if (std::fabs(d.samples[i]) > std::fabs(d.samples[peak])) peak = i;
+    char line[160];
+    std::snprintf(line, sizeof(line), "%s: %zu samples of 22050, its click at %zu of 5000",
+                  note ? "by iTunes's note" : "by its edit list", d.numFrames(), peak);
+    check(read && d.numFrames() == kClickFrames && peak == kClickAt, line);
+  }
+
+  section("Media Foundation: files Windows does not write itself");
+  {
+    struct Small {
+      const char *what, *hex;
+      uint32_t rate;
+      int channels;
+      size_t frames, click;
+    };
+    const Small files[] = {
+        {"AAC at 16 kHz in an M4A", mp4files::kLowRateM4a, 16000, 1, 3200, 1000},
+        {"AAC at 22.05 kHz, stereo, in ADTS", mp4files::kLowRateAdts, 22050, 2, 6144, 2024},
+        {"MP3 in an MP4", mp4files::kMp3InMp4, 16000, 1, 3200, 1001},
+        {"an MP4 of which part is in fragments", mp4files::kPartlyFragmented, 44100, 1, 9216, 3000},
+    };
+    for (const Small& f : files) {
+      sonore::WavData d;
+      std::string err;
+      const bool read = sonore::WindowsMediaAudioFormat::read(writeM4a("small.m4a", fromHex(f.hex)).c_str(), &d, &err);
+      size_t peak = 0;
+      for (size_t i = 0; i < d.samples.size(); ++i)
+        if (std::fabs(d.samples[i]) > std::fabs(d.samples[peak])) peak = i;
+      peak /= (size_t) f.channels;
+      char line[240];
+      std::snprintf(line, sizeof(line), "%s: %zu frames of %zu, its click at %zu of %zu %s", f.what, d.numFrames(),
+                    f.frames, peak, f.click, err.c_str());
+      check(read && d.sampleRate == f.rate && d.numChannels == f.channels && d.numFrames() == f.frames &&
+                peak == f.click,
+            line);
+    }
+    // Two rates in one stream is the same refusal as ever.
+    std::vector<uint8_t> two = fromHex(mp4files::kLowRateAdts);
+    if (fixtures[1].made) {
+      const std::vector<uint8_t> more = readBytes(fixtures[1].path);
+      two.insert(two.end(), more.begin(), more.end());
+      sonore::WavData d;
+      check(!sonore::WindowsMediaAudioFormat::read(writeM4a("two.aac", two).c_str(), &d) && d.samples.empty(),
+            "...and a stream that changes its rate after the first sample is refused");
+    }
+    sonore::WavData d;
+    bool placed = sonore::WindowsMediaAudioFormat::read(writeM4a("alac.m4a", fromHex(mp4files::kAlac51)).c_str(), &d) &&
+                  d.numChannels == 6 && d.numFrames() == 66;
+    for (size_t i = 0; placed && i < d.samples.size(); ++i)
+      placed = std::fabs(d.samples[i] - 0.125f * (float) (i % 6 + 1)) < 1e-4f;
+    check(placed, "5.1 in ALAC: each channel in its place, as a WAV has them");
+  }
 
   section("Media Foundation: uncompressed WAV, exact");
   {
@@ -885,6 +1325,21 @@ void testLame() {
         if (got[i] != tricky[i])
           std::printf("       [%zu] sent <%s> got <%s>\n", i, tricky[i].c_str(), got[i].c_str());
   }
+#if !defined(_WIN32)
+  {
+    // A file the host opened without close-on-exec: it stayed open in the
+    // encoder for as long as that ran.
+    setEnv("SONORE_AUDIO_IO_FAKE_LAME", "descriptors");
+    const int hosts = ::open("/dev/null", O_RDONLY);
+    const sonore::lamedetail::ProcessResult r = sonore::lamedetail::runProcess(g_self, {}, 30.0);
+    ::close(hosts);
+#if defined(SONORE_IOS) // see system_test.cpp
+    std::printf("    in a simulator, with the host's at %d, the child has %d\n", hosts, r.exitCode);
+#else
+    check(hosts > 2 && r.started && r.exitCode == 0, "the child is given none of the host's descriptors");
+#endif
+  }
+#endif
   {
     setEnv("SONORE_AUDIO_IO_FAKE_LAME", "copy");
     const std::vector<float> sine = stereoSine(22050);
@@ -958,6 +1413,26 @@ void testLame() {
     std::snprintf(line, sizeof(line), "an encoder that hangs is stopped at the timeout (%.2f s)", took);
     check(!hung && lame.lastError().find("in time") != std::string::npos && took < 10.0, line);
     check(lameTempFiles() == tempBefore, "no temporary file left behind by failure or timeout");
+#if !defined(_WIN32)
+    // In a host that ignores SIGCHLD the system collects the encoder, and what
+    // it returned is lost: every export failed after it had been made.
+    auto* const childBefore = std::signal(SIGCHLD, SIG_IGN);
+    setEnv("SONORE_AUDIO_IO_FAKE_LAME", "frames");
+    const std::vector<float> second = stereoSine(44100);
+    const bool made = lame.encode(second.data(), 44100, 2, kRate, Lame::Options(), &mp3);
+    const size_t size = mp3.size();
+    const std::string said = lame.lastError();
+    Lame::Options named;
+    named.title = "Hit";
+    const bool shortMade = lame.encode(second.data(), 4410, 2, kRate, named, &mp3) && mp3.size() == 5 * 417 + 128;
+    setEnv("SONORE_AUDIO_IO_FAKE_LAME", "half");
+    const bool halfMade = lame.encode(second.data(), 44100, 2, kRate, Lame::Options(), &mp3);
+    std::signal(SIGCHLD, childBefore);
+    check(made && size == 40 * 417 && said.empty(), "in a host that ignores SIGCHLD an MP3 is made all the same");
+    check(shortMade, "...a tenth of a second with a title too");
+    check(!halfMade && mp3.empty() && lame.lastError().find("before the end") != std::string::npos,
+          "...and one the encoder did not finish is refused, though nothing says how it ended");
+#endif
   }
   {
     std::vector<uint8_t> mp3;
@@ -1522,6 +1997,8 @@ int realMain(const std::vector<std::string>& args) {
     if (args[i] == "--corrupt-iterations") corruptIterations = std::atoi(args[i + 1].c_str());
 
   std::printf("audio_io_test\n");
+  testEncodedSpan();
+  testTrackStarts();
   testSystemDecoders(corruptIterations);
   testLame();
   testThumbnailCache();

@@ -424,6 +424,7 @@ public:
     hex_.setAccessibleName("Hex");
     hex_.setMaxLength(12);
     hex_.setAllowedCharacters("0123456789abcdefABCDEF#xX");
+    hex_.onTextChange = [this](const std::string&) { hexTyped_ = true; };
     hex_.onReturn = [this](const std::string& text) { applyHex(text); };
     hex_.onFocusLost = [this](const std::string& text) { applyHex(text); };
     addChild(&hex_);
@@ -492,8 +493,10 @@ public:
    *  colour opaque, which calls onChange if it was not. */
   void setFlags(int flags) {
     flags_ = flags;
+    detail::DeletionWatch alive(this); // onChange may, here and as the hex field goes
     if (!(flags_ & showAlphaChannel) && colour_.a != 255) setCurrentColour(colour_.withAlpha(255));
-    applyFlags();
+    if (!alive.deleted) applyFlags();
+    if (alive.deleted) return;
     resized();
     repaint();
   }
@@ -651,8 +654,9 @@ private:
       channels_[i].readout.setText(text);
     }
     // Not while somebody is typing in it: replacing the text under the caret
-    // would throw away half a hex code.
-    if (!hex_.hasKeyboardFocus()) hex_.setText(hexString());
+    // would throw away half a hex code. A field that only has the keyboard
+    // follows: left behind, it put the old colour back as it lost it.
+    if (!(hexTyped_ && hex_.hasKeyboardFocus())) showHex();
     repaint();
   }
 
@@ -666,7 +670,14 @@ private:
     setCurrentColour(c);
   }
 
+  void showHex() {
+    hexTyped_ = false;
+    const std::string code = hexString();
+    if (hex_.getText() != code) hex_.setText(code);
+  }
+
   void applyHex(const std::string& text) {
+    hexTyped_ = false;
     Colour parsed;
     if (detail::selectorParseHex(text, parsed)) {
       if (!(flags_ & showAlphaChannel)) parsed.a = 255;
@@ -679,7 +690,7 @@ private:
     // Shown as the selector sees it either way: what was typed, normalised,
     // or -- for something that did not parse -- the colour that is still in
     // force, so the field never shows a code the selector is not holding.
-    hex_.setText(hexString());
+    showHex();
   }
 
   void offerSwatchMenu(int index, const MouseEvent& e) {
@@ -703,6 +714,7 @@ private:
   detail::HueStrip hue_;
   Channel channels_[4];
   TextEditor hex_;
+  bool hexTyped_ = false; // typed in since it last showed the colour
   detail::SwatchRow swatchRow_;
   std::vector<Colour> swatches_;
   PopupMenuOverlay swatchMenu_;

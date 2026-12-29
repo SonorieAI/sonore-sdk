@@ -540,8 +540,10 @@ public:
       std::lock_guard<std::mutex> guard(lock_);
       // Backwards, so the TOPMOST element at a point wins -- the snapshot is
       // in paint order and the last thing drawn is the thing the user sees.
+      // Only where it is drawn: what is scrolled out of a viewport lies over
+      // whatever is above the viewport.
       for (size_t i = snapshot_.size(); i-- > 0;) {
-        const Rect& b = snapshot_[i].info.bounds;
+        const Rect& b = snapshot_[i].visibleBounds;
         if (lx >= b.x && ly >= b.y && lx < b.right() && ly < b.bottom()) {
           hit = (int) i;
           break;
@@ -587,6 +589,13 @@ public:
   bool exists(int id) const {
     std::lock_guard<std::mutex> guard(lock_);
     return indexOfId(id) >= 0;
+  }
+
+  /** Whether none of `id` is on show: scrolled out of a viewport. */
+  bool isOffscreen(int id) const {
+    std::lock_guard<std::mutex> guard(lock_);
+    const int index = indexOfId(id);
+    return index >= 0 && snapshot_[(size_t) index].visibleBounds.isEmpty();
   }
 
   /** Where `id`'s parent is, -1 for the fragment root; false when `id` is
@@ -797,6 +806,14 @@ public:
     lastValueMs_ = nowMs;
   }
 
+  /** Whether a reader gave this window the keyboard for the control it moved
+   *  to, a knob as much as a text field: the window then keeps it, and does not
+   *  hand it back to the host for want of a caret. Until the user clicks, or
+   *  goes elsewhere, which the window says with forgetReader(). On the window's
+   *  thread. */
+  bool readerHasKeyboard() const { return readerHasKeyboard_; }
+  void forgetReader() { readerHasKeyboard_ = false; }
+
   int firstTopLevel() const { return firstChildOf(-1); }
   int lastTopLevel() const { return lastChildOf(-1); }
 
@@ -843,6 +860,7 @@ private:
             const HWND has = ::GetFocus();
             if (takesFocus_ && has != hwnd_ && !(has && IsChild(hwnd_, has))) ::SetFocus(hwnd_);
             if (content_) router_->setFocus(control);
+            readerHasKeyboard_ = takesFocus_ && content_ && router_->focused() != nullptr;
             done = true;
           }
           break;
@@ -865,6 +883,7 @@ private:
   Component* content_; // the window thread's alone
   MouseRouter* router_ = nullptr; // and these
   bool takesFocus_ = false;
+  bool readerHasKeyboard_ = false;
   std::string name_;
   DWORD uiThread_;
   mutable std::mutex lock_; // over snapshot_, ids_, requests_ and open_
@@ -980,6 +999,10 @@ inline HRESULT STDMETHODCALLTYPE ElementProvider::GetPropertyValue(PROPERTYID pr
     case UIA_HasKeyboardFocusPropertyId:
       out->vt = VT_BOOL;
       out->boolVal = i.focused ? VARIANT_TRUE : VARIANT_FALSE;
+      return S_OK;
+    case UIA_IsOffscreenPropertyId:
+      out->vt = VT_BOOL;
+      out->boolVal = root_->isOffscreen(id_) ? VARIANT_TRUE : VARIANT_FALSE;
       return S_OK;
     case UIA_IsControlElementPropertyId:
     case UIA_IsContentElementPropertyId:

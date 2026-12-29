@@ -244,6 +244,22 @@ int main() {
     check(!hub.changedSinceLastPush(), "which is said once");
     cards(folder, {"Scarlett"});
     check(hub.changedSinceLastPush() && playing() == wasOut && recording() == wasIn, "or two have gone");
+
+    // Pulled out, and back: the default is what plays, and then it again. Its
+    // number came back without its name, and named its neighbour next.
+    const auto numbered = [&] {
+      const std::vector<std::string> list = PlatformAudio::listDevices();
+      return hub.index >= 0 && (size_t) hub.index < list.size() ? list[(size_t) hub.index] : std::string();
+    };
+    cards(folder, {"Laptop"});
+    hub.reopenOutput();
+    check(hub.open && hub.index < 0 && hub.entry.empty(), "pulled out, the default plays");
+    cards(folder, {"Laptop", "Scarlett"});
+    hub.reopenOutput();
+    hub.changedSinceLastPush();
+    check(hub.open && numbered() == wasOut, "back again, it does");
+    cards(folder, {"HDMI", "Laptop", "Scarlett"});
+    check(hub.changedSinceLastPush() && numbered() == wasOut, "and it is still that one when another card comes ahead of it");
   }
 
   // The last output goes, and the next one that comes runs at another rate.

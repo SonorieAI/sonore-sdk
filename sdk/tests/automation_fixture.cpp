@@ -12,9 +12,21 @@
 #define SONORE_NUM_PARAMS 3
 
 #include <sonore/dsp.h>
+#include <sonore/state_bag.h>
+
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 struct SonoreDsp {
   float struck = 0.0f;
+  /** A state saved with the level at 9.5 takes a while to load, as a sampler's
+   *  does that reads its file. */
+  std::atomic<bool> slow{false};
+  void saveState(sonore::StateBag& bag) const { bag.setBool("slow", slow.load()); }
+  void loadState(const sonore::StateBag& bag) {
+    if (bag.getBool("slow", false)) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  }
   void prepare(const sonore::ProcessSpec&) { struck = 0.0f; }
   sonore::TransportInfo song;
   void setTransport(const sonore::TransportInfo& t) { song = t; }
@@ -36,6 +48,7 @@ struct SonoreDsp {
     sonore::forwardSysex(ctx.midi, ctx.midiOut);
   }
   void level(sonore::AudioBlock<float>& io, const float* params, const sonore::MidiBuffer& midi) {
+    slow.store(params[0] == 9.5f);
     auto e = midi.begin();
     for (size_t i = 0; i < io.getNumSamples(); ++i) {
       for (; e != midi.end() && e->samplePosition <= (int) i; ++e)

@@ -106,6 +106,31 @@ static void testMidiIn(void* alsa) {
   check(in.open(&queue, 3) && std::strcmp(connected(), "20:1 ") == 0 && in.deviceName() == names[3],
         "one that is chosen plays alone");
   check(in.open(&queue, 0) && !*connected() && in.deviceName() == names[0], "and the program's own port takes only what is connected to it");
+  // A MIDI 2.0 keyboard, as the kernel's documentation shows one: port 0 is all
+  // of it, and the ports after it are its groups.
+  if (std::FILE* f = std::fopen(file.c_str(), "w")) {
+    std::fputs("Client  20 : \"ProtoZOA\" [Kernel UMP MIDI1]\n"
+               "  UMP Endpoint: ProtoZOA\n"
+               "  UMP Block 0: ProtoZOA Main [Active]\n"
+               "    Groups: 1-1\n"
+               "  Port   0 : \"MIDI 2.0\" (RWeX) [In/Out]\n"
+               "  Port   1 : \"ProtoZOA Main\" (RWeX) [In/Out]\n"
+               "  Port   2 : \"ProtoZOA Ext IN\" (-We-) [Out]\n"
+               "  Port   3 : \"ProtoZOA Ext OUT\" (R-e-) [In]\n"
+               "Client  24 : \"Sender\" [Kernel UMP MIDI1]\n" // no port 0 to listen to: its group then
+               "  Port   0 : \"MIDI 2.0\" (-We-) [Out]\n"
+               "  Port   1 : \"Sender Main\" (R-e-) [In]\n",
+               f);
+    std::fclose(f);
+  }
+  check(in.open(&queue) && std::strcmp(connected(), "20:0 24:1 ") == 0,
+        "a MIDI 2.0 keyboard is connected to once, not again for each of its groups");
+  check(Device::listDevices().size() == 5 && in.open(&queue, 2) && std::strcmp(connected(), "20:1 ") == 0,
+        "and any of its groups can still be chosen alone");
+  if (std::FILE* f = std::fopen(file.c_str(), "w")) {
+    std::fputs(kClients, f);
+    std::fclose(f);
+  }
   in.open(&queue);
   // Two quarter frames, a song select, a tune request, a program change, and a
   // note with a second on its running status -- which a system message ends.

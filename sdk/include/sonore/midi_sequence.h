@@ -299,7 +299,10 @@ public:
   }
 
   /**
-   * Everything in a Standard MIDI File, as one timeline in seconds.
+   * The channel messages of a Standard MIDI File, as one timeline in seconds,
+   * with its tempo map and its time signatures. Its SysEx is not in it: that
+   * stays in MidiTrack::sysex, and MidiFileData::tickToSeconds() says when each
+   * one is due.
    *
    * The tracks are merged, because a plugin has one MIDI input and a file's
    * track layout is a convenience for the editor that wrote it. The tempo map

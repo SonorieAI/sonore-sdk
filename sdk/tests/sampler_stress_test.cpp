@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
   // the key: the OLD one, still releasing. The repeated note kept that
   // voice's previous bend and the dying tail took the new note's. Measured
   // as the new voice's rate over one block, in semitones of tune.
-  double restruckTune = -100.0, tunedUnderBend = -100.0;
+  double restruckTune = -100.0, tunedUnderBend = -100.0, besideTail = -100.0;
   {
     SonoreDsp probe;
     probe.prepare(spec);
@@ -172,6 +172,47 @@ int main(int argc, char** argv) {
       run(1);
       tunedUnderBend = tuneOfNewest();
     }
+
+    // The same with the host's names for the notes, which goes on bending the
+    // one in its release: the new note on that key took that bend as well.
+    probe.prepare(spec);
+    longRelease[2] = 0.0f;
+    sonore::NoteIdBuffer ids;
+    auto named = [&](int32_t id, float semitones) {
+      sonore::NoteExpressionBuffer::Entry e;
+      e.noteId = id;
+      e.key = 57;
+      e.channel = 0;
+      e.expression = sonore::kExprTuning;
+      e.value = semitones;
+      expr.addEvent(e);
+    };
+    auto play = [&](int32_t strikes) {
+      ids.clear();
+      if (strikes >= 0) {
+        midi.addEvent(sonore::MidiMessage::noteOn(0, 57, 127), 0);
+        ids.add(0, 57, 0, strikes);
+      }
+      sonore::AudioBlock<float> block(ch, 2, 256);
+      sonore::ProcessContext ctx{block, aux, 0, sc, midi, midiOut, nullptr, &expr};
+      ctx.noteIds = &ids;
+      probe.process(ctx, longRelease);
+      midi.clear();
+      expr.clear();
+    };
+    play(1);
+    for (int b = 0; b < 20; ++b) play(-1);
+    midi.addEvent(sonore::MidiMessage::noteOff(0, 57), 0);
+    play(2);
+    named(1, 7.0f);
+    play(-1);
+    newest = -1;
+    for (int v = 0; v < probe.voices.kNumVoices; ++v)
+      if (probe.voices.voice(v).isActive() &&
+          (newest < 0 || probe.voices.voice(v).player.position() <
+                             probe.voices.voice(newest).player.position()))
+        newest = v;
+    if (newest >= 0) besideTail = tuneOfNewest();
   }
 
   // ── A one-shot that ends while its key is held ───────────────────────────
@@ -331,6 +372,8 @@ int main(int argc, char** argv) {
               tunedUnderBend);
   check(std::fabs(tunedUnderBend - 5.5) < 0.05,
         "moving the Tune control keeps a sounding note's bend on top of it");
+  std::printf("  ---- the note in its release bent by +7 beside it: the new one plays %+.2f ----\n", besideTail);
+  check(std::fabs(besideTail) < 0.05, "a bend the host names for a note in its release leaves the new one on that key alone");
   std::printf("  ---- 150 ms attack, first 5 ms: first note %.4f, next note on the voice %.4f ----\n",
               firstAttackPeak, nextAttackPeak);
   check(firstAttackPeak > 0.0f && nextAttackPeak <= firstAttackPeak * 1.05f,

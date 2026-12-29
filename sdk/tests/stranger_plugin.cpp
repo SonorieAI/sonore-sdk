@@ -118,7 +118,17 @@ clap_process_status clapProcess(const clap_plugin_t*, const clap_process_t* p) {
     e.value = value;
     p->out_events->try_push(p->out_events, &e.header);
   };
+  const auto hold = [&](clap_id id, uint16_t type) {
+    clap_event_param_gesture_t e{};
+    e.header.size = sizeof(e);
+    e.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    e.header.type = type;
+    e.param_id = id;
+    p->out_events->try_push(p->out_events, &e.header);
+  };
+  hold(100, CLAP_EVENT_PARAM_GESTURE_BEGIN);
   say(100, 0.5);
+  hold(100, CLAP_EVENT_PARAM_GESTURE_END);
   if (!turned) say(101, 0.25);
   turned = true;
   for (uint32_t i = 0; i < g_noteCount; ++i) p->out_events->try_push(p->out_events, &g_notes[i].header);
@@ -289,6 +299,8 @@ bool presetLoad(const clap_plugin_t*, uint32_t kind, const char* path, const cha
     return false;
   g_presetLoaded = key ? key[0] - '0' : 100;
   if (bank) g_bank = path;
+  const auto* host = static_cast<const clap_host_params_t*>(g_clapHost->get_extension(g_clapHost, CLAP_EXT_PARAMS));
+  if (host) host->rescan(g_clapHost, CLAP_PARAM_RESCAN_VALUES);
   return true;
 }
 const clap_plugin_preset_load_t kPresetLoad = {presetLoad};
@@ -379,6 +391,7 @@ struct Controller {
   std::atomic<int> refs{0};
   Steinberg_Vst_IHostApplication* host = nullptr;
   Steinberg_Vst_IConnectionPoint* other = nullptr;
+  Steinberg_Vst_IComponentHandler* handler = nullptr; // the host's, for as long as it says
   double values[3] = {};
   char page = 'a'; // the one its editor has open, which is nobody else's business
 };
@@ -518,6 +531,13 @@ Result STRANGER_CALL eSetState(void* self, Steinberg_IBStream* stream) {
     return Steinberg_kResultFalse;
   its(self)->page = page;
   g_page = page;
+  // Any value may have moved. And it holds its own meter, as if it were a knob.
+  if (auto* h = its(self)->handler) {
+    h->lpVtbl->restartComponent(h, Steinberg_Vst_RestartFlags_kParamValuesChanged);
+    h->lpVtbl->beginEdit(h, 70);
+    h->lpVtbl->performEdit(h, 70, 0.5);
+    h->lpVtbl->endEdit(h, 70);
+  }
   return Steinberg_kResultOk;
 }
 /** Three of them: a meter, one that is hidden and is what the editor would draw
@@ -556,7 +576,10 @@ Result STRANGER_CALL eSet(void* self, Steinberg_Vst_ParamID id, double v) {
   if (id == 10) g_hidden = (int) (v * 100.0 + 0.5);
   return Steinberg_kResultOk;
 }
-Result STRANGER_CALL eHandler(void*, Steinberg_Vst_IComponentHandler*) { return Steinberg_kResultOk; }
+Result STRANGER_CALL eHandler(void* self, Steinberg_Vst_IComponentHandler* handler) {
+  its(self)->handler = handler;
+  return Steinberg_kResultOk;
+}
 Steinberg_IPlugView* STRANGER_CALL eView(void*, Steinberg_FIDString) { return nullptr; }
 
 // ── The component's own business ─────────────────────────────────────────────
@@ -721,8 +744,9 @@ Controller::Controller(const Steinberg_TUID wanted, void** obj)
 
 // ── LV2 ──────────────────────────────────────────────────────────────────────
 //
-// Twelve ports: in, key L, key R, out, extra L, extra R, a control voltage
-// nobody drives, atoms in, atoms out, a level, a meter, and a choice of three.
+// Thirteen ports: in, key L, key R, out, extra L, extra R, a control voltage
+// nobody drives, atoms in, atoms out, a level, a meter, a choice of three, and
+// how late it says it is, which is a hundred samples for each of its level.
 // host_stranger_test writes the Turtle that says so.
 //
 // What comes in as atoms goes out again, and the meter counts it. That is for
@@ -759,7 +783,7 @@ struct Lv2Note {
 };
 
 struct Lv2 {
-  void* port[12] = {};
+  void* port[13] = {};
   LV2_URID note = 0, sequence = 0, object = 0;
   int heard = 0;
   bool active = false;
@@ -851,7 +875,7 @@ const void* lv2Extension(const char* uri) {
   return std::strcmp(uri, "http://lv2plug.in/ns/ext/worker#interface") == 0 ? &face : nullptr;
 }
 void lv2Connect(LV2_Handle self, uint32_t port, void* data) {
-  if (port < 12) static_cast<Lv2*>(self)->port[port] = data;
+  if (port < 13) static_cast<Lv2*>(self)->port[port] = data;
 }
 /** False if the host has not laid the two ports out as it should. */
 bool lv2Echo(Lv2* self) {
@@ -884,6 +908,8 @@ void lv2Run(LV2_Handle self, uint32_t frames) {
   float* p[7];
   for (int i = 0; i < 7; ++i) p[i] = static_cast<float*>(static_cast<Lv2*>(self)->port[i]);
   auto* me = static_cast<Lv2*>(self);
+  const auto* level = static_cast<const float*>(me->port[9]);
+  if (auto* late = static_cast<float*>(me->port[12])) *late = level ? *level * 100.0f : 0.0f;
   bool promised = me->promised && p[6] != nullptr;
   if (me->promised && !lv2Echo(me)) promised = false;
   if (me->schedule) {

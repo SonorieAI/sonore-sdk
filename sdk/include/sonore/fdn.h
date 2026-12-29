@@ -28,10 +28,9 @@
 //   definition, and coprime lengths are what stop the tail from ringing on
 //   the pitch of a common factor. Scaled by the sample rate, so the room
 //   keeps its size -- up to MaxDelay: the longest line is at most
-//   MaxDelay / sr seconds (42 ms at 192 kHz for the default 8192), and past
+//   MaxDelay / sr seconds (170 ms at 192 kHz for the default 32768), and past
 //   that the whole spread shrinks together rather than the long lines piling
-//   up at the ceiling. A plugin that wants a full-size hall at 192 kHz asks
-//   for FdnReverb<8, 32768>.
+//   up at the ceiling.
 //
 //   Damping is a one-pole lowpass inside each line's loop, so high
 //   frequencies decay faster than low ones the way air makes them.
@@ -260,7 +259,7 @@ public:
     const float dryL = left, dryR = right;
     const float in = preDelay_.tap(preDelaySamples_, (dryL + dryR) * 0.5f);
 
-    // Read every line (with drift), damp, and scale by its decay gain.
+    // Read every line (with drift).
     running_ = true;
     if (hasPending_ && fade_ >= 1.0f) {
       hasPending_ = false;
@@ -271,8 +270,13 @@ public:
     if (fading) {
       fade_ += fadeStep_;
       if (fade_ > 1.0f) fade_ = 1.0f;
-      gOld = std::cos(0.5f * kPi * fade_);
-      gNew = std::sin(0.5f * kPi * fade_);
+      // Gains that sum to one, eased at both ends. The blend goes round the
+      // loop again, and two heads a few samples apart read the same thing:
+      // the equal-power pair added that up to 1.41 times, so a size that kept
+      // moving held the loop's gain above one and the tail grew, to 1e14 in
+      // eight seconds of automation, where it should have died.
+      gNew = fade_ * fade_ * (3.0f - 2.0f * fade_);
+      gOld = 1.0f - gNew;
     }
     float y[Lines];
     for (int i = 0; i < Lines; ++i) {
@@ -286,7 +290,7 @@ public:
         const float o = modDepth_ > 0.0f ? line_[i].readCubic(dOld) : line_[i].read(dOld);
         v = o * gOld + v * gNew;
       }
-      y[i] = damp_[i].lp(v) * gainGlide_[i].next();
+      y[i] = v;
     }
 
     // Mix through the Hadamard: every output is a +/- sum of every input,
@@ -296,10 +300,11 @@ public:
     hadamard(m);
 
     // Feed back, injecting the input with alternating sign so the lines do
-    // not all start in phase.
+    // not all start in phase. Damped and scaled by the line's decay gain on
+    // the way IN, so that every point along a line has been through both.
     for (int i = 0; i < Lines; ++i) {
       const float inject = (i & 1) ? -in : in;
-      line_[i].write(flushDenormal(m[i] + inject));
+      line_[i].write(flushDenormal(damp_[i].lp(m[i] + inject) * gainGlide_[i].next()));
     }
 
     // Two outputs that both hear EVERY line, at different points along it.
@@ -307,22 +312,26 @@ public:
     // over the lines, which decorrelated them nicely and left them 2 dB
     // apart in level: the lines are correlated through the matrix, so the
     // cross terms of two different sign patterns do not cancel the same way.
-    // Reading every line twice -- the end for one side, the golden-ratio
-    // point for the other -- gives two signals with the same statistics
-    // (equal level by symmetry) that share no samples (decorrelated by the
-    // 10-40 ms between the taps). Static reads, so linear is exact.
+    // Reading every line twice, at its end and at its golden-ratio point,
+    // gives two signals that share no samples (decorrelated by the 10-40 ms
+    // between the taps). Half the lines give their end to the left and the
+    // golden point to the right and the other half the reverse, which is what
+    // makes the level equal by symmetry: the golden point is heard earlier in
+    // the decay, so a side that had all of them was the louder one. It had
+    // the undamped, undecayed signal too, and with a short decay the right
+    // was 10 to 25 dB over the left.
     //
-    // The right tap moves with the size too, so it fades with the lines: it
+    // The golden point moves with the size too, so it fades with the lines: it
     // read only the new length, and a size change jumped its read point in
     // one sample -- 0.5 -> 0.8 stepped the right channel 40 times its
     // largest natural step while the left, faded, stayed under one.
     float wetL = 0.0f, wetR = 0.0f;
     for (int i = 0; i < Lines; ++i) {
       const float s = (i & 1) ? -1.0f : 1.0f; // the injection pattern, undone
-      wetL += s * y[i];
-      float r = line_[i].read(length_[i] * kGolden);
-      if (fading) r = line_[i].read(fadeFrom_[i] * kGolden) * gOld + r * gNew;
-      wetR += s * r;
+      float r = line_[i].read(goldenPoint(length_[i]));
+      if (fading) r = line_[i].read(goldenPoint(fadeFrom_[i])) * gOld + r * gNew;
+      if (endIsLeft(i)) { wetL += s * y[i]; wetR += s * r; }
+      else { wetL += s * r; wetR += s * y[i]; }
     }
     const float norm = 1.0f / std::sqrt((float) Lines);
     wetL *= norm;
@@ -343,7 +352,17 @@ public:
 private:
   static constexpr int kPreDelayMax = 16384; // 200 ms at 80 kHz; clamped above
   static constexpr float kMaxDriftSeconds = 4.0f / 48000.0f;
-  static constexpr float kGolden = 0.6180339887f; // where the right tap sits
+  /** Where a line's second tap sits: a whole sample, which a linear read
+   *  gives back exactly. */
+  static float goldenPoint(float length) { return std::round(length * 0.6180339887f); }
+  /** Which side hears a line's end: left, right, right, left, and the next
+   *  four the other way round, so neither has the longer lines. */
+  static bool endIsLeft(int i) {
+    i ^= i >> 4;
+    i ^= i >> 2;
+    i ^= i >> 1;
+    return (i & 1) == 0;
+  }
 
   /** In-place fast Walsh-Hadamard, normalised to be unitary. */
   static inline void hadamard(float* v) {

@@ -42,6 +42,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace sonore;
@@ -768,6 +769,85 @@ static void testPointerInput() {
 #endif
 }
 
+// ── A component deleted by one of its mouse listeners ───────────────────────
+
+/** Deletes a component when it hears a press or a release. */
+struct Closes : MouseListener {
+  std::unique_ptr<Component>* what = nullptr;
+  bool onPress = false;
+  void mouseDown(const MouseEvent&) override {
+    if (onPress) what->reset();
+  }
+  void mouseUp(const MouseEvent&) override {
+    if (!onPress) what->reset();
+  }
+};
+
+/** Counts what it is told, and asks the component it is told about. */
+struct Asks : MouseListener {
+  int downs = 0, ups = 0;
+  float width = 0.0f;
+  void mouseDown(const MouseEvent& e) override {
+    ++downs;
+    width = e.eventComponent->bounds().w;
+  }
+  void mouseUp(const MouseEvent& e) override {
+    ++ups;
+    width = e.eventComponent->bounds().w;
+  }
+};
+
+static void testListenerDeletesComponent() {
+  section("MouseListener: one of them deletes the component");
+  for (const bool onPress : {true, false}) {
+    Component root;
+    root.setBounds({0, 0, 200, 200});
+    auto panel = std::make_unique<Component>();
+    panel->setBounds({0, 0, 50, 50});
+    root.addChild(panel.get());
+    Asks before, after;
+    Closes closes;
+    closes.what = &panel;
+    closes.onPress = onPress;
+    panel->addMouseListener(&before, false);
+    panel->addMouseListener(&closes, false);
+    root.addMouseListener(&after, true); // told after the panel's own
+    MouseRouter router(root);
+    router.mouseDown({10, 10});
+    router.mouseUp({10, 10});
+    // The listeners after it were handed the freed panel as eventComponent.
+    if (onPress)
+      check(!panel && before.downs == 1 && after.downs == 0 && after.ups == 0,
+            "deleted on the press: the listeners after are not told of a component that is gone");
+    else
+      check(!panel && before.ups == 1 && after.downs == 1 && after.width == 50.0f && after.ups == 0,
+            "deleted on the release: told of the press, not of the release");
+  }
+  // The SDK's own nested listener, in a list whose row goes on the press.
+  Component root;
+  root.setBounds({0, 0, 200, 200});
+  Viewport viewport;
+  viewport.setBounds({0, 0, 200, 200});
+  Component content;
+  content.setBounds({0, 0, 190, 2000});
+  auto row = std::make_unique<Component>();
+  row->setBounds({0, 0, 190, 40});
+  content.addChild(row.get());
+  viewport.setViewedComponent(&content);
+  root.addChild(&viewport);
+  ViewportDragScroller scroller(viewport, ViewportDragScroller::ScrollOnDragMode::all);
+  scroller.setTicksFromVBlank(false);
+  Closes closes;
+  closes.what = &row;
+  closes.onPress = true;
+  row->addMouseListener(&closes, false);
+  MouseRouter router(root);
+  router.mouseDown({100, 20});
+  router.mouseMove({100, 10});
+  router.mouseUp({100, 10});
+  check(!row && !scroller.isScrolling(), "a row deleted by its listener under a ViewportDragScroller");
+}
+
 // ── 5. MouseInactivityDetector ──────────────────────────────────────────────
 
 static void testInactivity() {
@@ -1332,6 +1412,31 @@ static void testRelative() {
   check(RelativeCoordinate(printed.toString()).resolve(empty, &why) == 0.0 &&
             RelativeCoordinate(printed.toString()).toString() == printed.toString(),
         "toString parses back to the same expression");
+  // toString put parentheses round every operation, and each pair is three
+  // levels of the parser's 64: from 22 terms on it refused what it had written.
+  {
+    std::string sum = "a.right", signs = "a.right";
+    for (int i = 1; i < 200; ++i) sum += " + a.right";
+    for (int i = 0; i < 50; ++i) signs = "-" + signs;
+    const RelativeCoordinate longSum(sum), manySigns(signs);
+    check(longSum.isValid() && longSum.toString() == sum && manySigns.isValid() && manySigns.toString() == signs,
+          "a sum of 200 terms, and fifty signs in a row, are written as they were read");
+    // As long as an expression may be, with no spaces: they are not put in
+    // where that would make it too long to read.
+    std::string wide(20, 'n');
+    while (wide.size() + 21 <= 4096) wide += "+" + std::string(20, 'n');
+    const RelativeCoordinate widest(wide);
+    check(widest.isValid() && RelativeCoordinate(widest.toString()).isValid(),
+          "an expression of the greatest length is written no longer");
+    bool same = true;
+    for (const char* text : {"1 - (2 - 3)", "1 - 2 - 3", "8 / (4 / 2)", "8 / 4 / 2", "2 * (3 + 4)", "2 * 3 + 4",
+                             "-(1 + 2) * 3", "-2 * 3", "1 - -2", "-(2 * 3)", "max(1 + 2, min(4, 5) * 2) - 1",
+                             "1 + (2 + 3)"}) {
+      const RelativeCoordinate c(text);
+      same = same && c.toString() == text && RelativeCoordinate(c.toString()).resolve(empty) == c.resolve(empty);
+    }
+    check(same, "parentheses are kept where the order needs them and nowhere else");
+  }
 
   Component parent;
   parent.setBounds({0, 0, 400, 300});
@@ -1355,6 +1460,30 @@ static void testRelative() {
   check(rectIs(c.bounds(), 60, 120, 480, 20), "markers, including one defined by another");
   markers.setMarker("gutter", RelativeCoordinate(25.0));
   check(rectIs(c.bounds(), 25, 50, 550, 20), "changing a marker re-applies");
+
+  {
+    // A marker that names a sibling, and one that names that marker. Only the
+    // names in the rectangle itself were listened to, and the label stayed
+    // where the slider had ended.
+    Component row, slider, label;
+    row.setBounds({0, 0, 400, 300});
+    slider.setComponentID("slider");
+    slider.setBounds({10, 10, 100, 20});
+    row.addChild(&slider);
+    row.addChild(&label);
+    MarkerList marks, unused;
+    marks.setMarker("edge", RelativeCoordinate("slider.right"));
+    marks.setMarker("gutter", RelativeCoordinate("edge + 8"));
+    unused.setMarker("gutter", RelativeCoordinate(300.0)); // a later list: not the one that is used
+    RelativeRectangle("gutter, 0, gutter + 50, 20").applyToComponent(label, {&marks, &unused});
+    const bool placed = rectIs(label.bounds(), 118, 0, 50, 20);
+    slider.setBounds({10, 10, 200, 20});
+    check(placed && rectIs(label.bounds(), 218, 0, 50, 20),
+          "a component placed by a marker follows the sibling the marker names");
+    marks.setMarker("edge", RelativeCoordinate("gutter")); // a loop now: said, not followed
+    const RelativeCoordinatePositionerBase* p = RelativeCoordinatePositionerBase::positionerFor(label);
+    check(p && p->lastError().find("circular") != std::string::npos, "and markers that loop still end");
+  }
 
   {
     // A listener that takes the list with it, and the one after it. The list
@@ -1426,6 +1555,78 @@ static void testRelative() {
   check(pu && pv && !pu->hasCycle() && !pv->hasCycle() && rectIs(u.bounds(), 70, 10, 40, 20) &&
             rectIs(v.bounds(), 10, 40, 50, 20),
         "x from one, y from the other: converges, no cycle reported");
+
+  {
+    // The same when one move changes both what the other asked for and what
+    // it is asked: b's top comes from a, and its right edge from the parent.
+    // a was left on top of b, and said there was a cycle.
+    struct Panel : Component {
+      std::function<void()> onResized;
+      void resized() override {
+        if (auto run = std::exchange(onResized, nullptr)) run();
+      }
+    };
+    Component window, right;
+    Panel left; // the one that depends back
+    window.setBounds({0, 0, 400, 300});
+    left.setComponentID("a");
+    right.setComponentID("b");
+    window.addChild(&left);
+    window.addChild(&right);
+    const RelativeRectangle leftAt("b.right + 10, parent.height / 2, parent.width - 10, parent.height - 10");
+    leftAt.applyToComponent(left);
+    RelativeRectangle("10, a.top, parent.width / 4, a.bottom").applyToComponent(right);
+    auto settled = [&](float w, float h) {
+      const RelativeCoordinatePositionerBase* l = RelativeCoordinatePositionerBase::positionerFor(left);
+      const RelativeCoordinatePositionerBase* r = RelativeCoordinatePositionerBase::positionerFor(right);
+      return l && r && !l->hasCycle() && !r->hasCycle() && l->lastError().empty() &&
+             rectIs(right.bounds(), 10, h / 2, w / 4 - 10, h / 2 - 10) &&
+             rectIs(left.bounds(), w / 4 + 10, h / 2, w * 3 / 4 - 20, h / 2 - 10);
+    };
+    const bool before = settled(400, 300);
+    window.setBounds({0, 0, 800, 600});
+    const bool larger = settled(800, 600);
+    window.setBounds({0, 0, 400, 300});
+    check(before && larger && settled(400, 300),
+          "two panels that take different edges from each other follow the window, and back");
+
+    // resized() may replace the positioner that is moving it, or take it away.
+    left.onResized = [&] { leftAt.applyToComponent(left); };
+    window.setBounds({0, 0, 800, 600});
+    const bool replaced = settled(800, 600);
+    left.onResized = [&] { RelativeCoordinatePositionerBase::removeFrom(left); };
+    window.setBounds({0, 0, 400, 300});
+    check(replaced && !RelativeCoordinatePositionerBase::positionerFor(left) &&
+              rectIs(right.bounds(), 10, left.bounds().y, 90, left.bounds().h),
+          "a positioner replaced or removed by its component's resized() is not gone back to");
+  }
+  {
+    // Every one of nine to the right of all the others. Each path through them
+    // was followed to its end, which is a factorial of them: ten took six seconds.
+    Component row;
+    row.setBounds({0, 0, 400, 300});
+    std::vector<std::unique_ptr<Component>> all;
+    for (int i = 0; i < 9; ++i) {
+      all.push_back(std::make_unique<Component>());
+      all.back()->setComponentID("n" + std::to_string(i));
+      row.addChild(all.back().get());
+    }
+    for (int i = 0; i < 9; ++i) {
+      std::string edge = "0";
+      for (int k = 0; k < 9; ++k)
+        if (k != i) edge = "max(" + edge + ", n" + std::to_string(k) + ".left + 1)";
+      RelativeRectangle(edge + ", 0, 500, 20").applyToComponent(*all[(size_t) i]);
+    }
+    int applied = 0;
+    bool told = false;
+    for (auto& n : all) {
+      const RelativeCoordinatePositionerBase* p = RelativeCoordinatePositionerBase::positionerFor(*n);
+      applied += p ? p->applyCount() : 0;
+      told = told || (p && p->hasCycle());
+    }
+    printf("    nine that each depend on all the others: applied %d times\n", applied);
+    check(told && applied < 5000, "a loop through many components ends soon");
+  }
 
   // A name that does not exist yet starts working when it is added.
   Component p3;
@@ -2076,6 +2277,7 @@ int main() {
   testLooks();
   testDrawable();
   testPointerInput();
+  testListenerDeletesComponent();
   testInactivity();
   testTextDrag();
   testRelative();

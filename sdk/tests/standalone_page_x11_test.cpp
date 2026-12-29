@@ -190,6 +190,22 @@ int main() {
   check(becomes("innerWidth", 1000.0) && ask("panel.offsetWidth") == 700.0,
         "and is not stretched by a wider one");
 
+  // A page with files of its own is served, and an answer of ours does not say
+  // how it is written. This one does not either; every page here is UTF-8.
+  view.destroy();
+  a.gtk_widget_destroy(window);
+  window = a.gtk_window_new(0);
+  a.gtk_window_set_default_size(window, 700, 420);
+  static const unsigned char kNote[] = "x";
+  static const sonore::UiAsset kFiles[] = {{"note.txt", kNote, 1}};
+  static const sonore::UiAssets kFolder{kFiles, 1};
+  view.setAssets(&kFolder);
+  view.createInContainer(window, 700, 420, "<!doctype html><body><p id='word'>caf\xC3\xA9</p></body>",
+                         sonore::standalone::standaloneBridge(), "t");
+  a.gtk_widget_show_all(window);
+  check(becomes("word.textContent.length", 4.0) && ask("document.characterSet==='UTF-8'") == 1.0,
+        "a served page that names no character set is read as UTF-8");
+
   view.destroy();
   std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures ? 1 : 0;

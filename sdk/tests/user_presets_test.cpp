@@ -50,8 +50,11 @@
 #include <vector>
 
 #if defined(__linux__)
-#include <sys/stat.h>
 #include <sys/wait.h>
+#endif
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "temp_path.h"
@@ -566,6 +569,82 @@ void testStore(const std::string& root) {
     pathio::remove(given.c_str());
     store.rescan();
   }
+}
+
+/** A file nobody else can open while this is there: held open to itself on
+ *  Windows, and one that may not be read elsewhere. */
+class Shut {
+public:
+#if defined(_WIN32)
+  explicit Shut(const std::string& path)
+      : file_(CreateFileW(pathio::widenPath(path.c_str()).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr)) {}
+  ~Shut() { CloseHandle(file_); }
+  bool works() const { return file_ != INVALID_HANDLE_VALUE; }
+#else
+  explicit Shut(const std::string& path) : path_(path) { ::chmod(path.c_str(), 0); }
+  ~Shut() { ::chmod(path_.c_str(), 0644); }
+  bool works() const { return ::access(path_.c_str(), R_OK) != 0; } // not for an administrator
+#endif
+  Shut(const Shut&) = delete;
+  Shut& operator=(const Shut&) = delete;
+
+private:
+#if defined(_WIN32)
+  HANDLE file_;
+#else
+  std::string path_;
+#endif
+};
+
+void testShutFile(const std::string& root) {
+  std::printf("a preset that cannot be read just now\n");
+  UserPresetStore store;
+  store.setFolder(joinPath(root, "shut"));
+  store.setPluginId("com.test.shut");
+  using IfExists = UserPresetStore::IfExists;
+  std::string path, why;
+  check(store.save("Bass", fakeState(1), IfExists::Fail, &path, &why), "a preset saves");
+  UserPresetStore opened; // as the plugin opens while a backup has the file
+  opened.setFolder(store.folder());
+  opened.setPluginId("com.test.shut");
+  {
+    const Shut shut(path);
+    if (!shut.works()) {
+      std::printf("  ---- run as somebody who can open anything: not checked ----\n");
+      return;
+    }
+    opened.rescan();
+    check(opened.entries().empty() && opened.refused().size() == 1, "it is refused while it cannot be opened");
+    for (const IfExists how : {IfExists::Replace, IfExists::Fail}) {
+      why.clear();
+      const bool saved = opened.save("bass", fakeState(2), how, nullptr, &why);
+      check(!saved && why.find("could not be read") != std::string::npos,
+            "and a second of its name is not saved beside it: \"" + why + "\"");
+    }
+    check(opened.save("Bass", fakeState(3), IfExists::KeepBoth) && opened.indexOfName("Bass (2)") >= 0,
+          "but to keep both, which is \"Bass (2)\"");
+  }
+  check(opened.rescan() && opened.entries().size() == 2 && opened.indexOfName("Bass") >= 0,
+        "and it is back at the next scan once it can be read");
+#if defined(_WIN32)
+  // Open to all, and its bytes refused: a lock on them, or a cloud drive that
+  // cannot fetch them.
+  const HANDLE file = CreateFileW(pathio::widenPath(path.c_str()).c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+  for (const DWORD from : {0u, 30u}) {
+    const bool locked = LockFile(file, from, 0, 1 << 20, 0) != 0;
+    UserPresetStore late;
+    late.setFolder(store.folder());
+    late.setPluginId("com.test.shut");
+    late.rescan();
+    const bool refused = late.indexOfName("Bass") < 0 && late.refused().size() == 1;
+    UnlockFile(file, from, 0, 1 << 20, 0);
+    late.rescan();
+    check(locked && refused && late.indexOfName("Bass") >= 0,
+          "and so is one that opened and would not read, from byte " + std::to_string(from));
+  }
+  CloseHandle(file);
+#endif
 }
 
 /**
@@ -1131,6 +1210,42 @@ void testPlugin(const std::string& root) {
     m.load(0, &why);
     m.loadPrevious(&why);
     check(describeIndex(m) == "Older", "previous from the first wraps to the last");
+  }
+
+  // An update has put presets in front of the one a session was saved on, or
+  // taken it away. The session says which it was twice, by its place and by
+  // its name, and the place was believed: the bar said "Crunch", and Next and
+  // the VST3 program went by the one that is there now.
+  {
+    m.load(1, &why);
+    std::vector<uint8_t> session = p.save();
+    const size_t preset = 12 + 4 * (size_t) SONORE_NUM_PARAMS + 1, selected = preset + 4 + 8 + 1; // past the editor's size
+    int32_t was[2] = {-1, -1};
+    std::memcpy(&was[0], &session[preset], 4);
+    std::memcpy(&was[1], &session[selected], 4);
+    for (const int32_t place : {0, 9}) { // where another is now; and past the end of a shorter list
+      std::memcpy(&session[preset], &place, 4);
+      std::memcpy(&session[selected], &place, 4);
+      Plugin q;
+      const bool loaded = q.load(session);
+      const PresetManager& now = q.presets();
+      check(was[0] == 1 && was[1] == 1 && loaded && now.currentName() == "Crunch" && now.currentIndex() == 1 &&
+                q.inst->selectedPreset == 1 && !q.presets().isDirty(),
+            "a session saved on \"Crunch\" when it was number " + std::to_string(place) + " reopens on it, now number " +
+                std::to_string(now.currentIndex()));
+      check(q.presets().loadNext(&why) && now.currentName() == "Folded", "...and Next goes on from there");
+    }
+    const std::string name = "Crunch", other = "Cranky";
+    const auto at = std::search(session.begin(), session.end(), name.begin(), name.end());
+    if (at != session.end()) std::copy(other.begin(), other.end(), at);
+    Plugin q;
+    const bool loaded = q.load(session);
+    check(loaded && q.presets().currentName() == "Cranky" && q.presets().currentIndex() == -1 &&
+              q.inst->selectedPreset == 0 && !q.presets().isDirty() && !q.presets().saveCurrent(&why),
+          "one that is gone keeps its name on the bar, is in no row, and has nothing to save over");
+    Plugin r;
+    check(r.load(q.save()) && r.presets().currentName() == "Cranky" && r.presets().currentIndex() == -1,
+          "...and again from the session saved next");
   }
 
   // The selection comes back with the session.
@@ -1981,6 +2096,43 @@ void testBar(const std::string& root) {
   }
   made.reset();
 
+  // A window too low for the menu, which then lies over the name: a double
+  // click on that chose Save, and wrote over the preset without a question.
+  {
+    std::string why;
+    check(m.saveAs("Double", UserPresetStore::IfExists::Replace, &why), "a preset to click on");
+    Widget low;
+    low.setBounds({0.0f, 0.0f, 480.0f, 160.0f});
+    PresetBar own(&m);
+    low.addChild(&own);
+    own.setBounds({0.0f, 0.0f, 480.0f, PresetBar::kHeight});
+    MouseRouter clicks(low);
+    const float was = p.param(showcase::kMix);
+    p.setParam(showcase::kMix, was < 50.0f ? 71.0f : 21.0f);
+    for (int i = 0; i < 20; ++i) own.tick();
+    const Point name = own.localToRoot(own.nameField().bounds().centre());
+    for (int press = 1; press <= 2; ++press) {
+      clicks.mouseMove(name);
+      clicks.mouseDown(name, press);
+      clicks.mouseUp(name);
+    }
+    check(own.menuOverlay().isOpen() && own.menuOverlay().menuBounds().contains(name) && m.isDirty(),
+          "a double click on the name opens the menu, and saves nothing");
+    own.menuOverlay().dismiss(0);
+    m.store().remove(m.store().indexOfName("Double"), UserPresetStore::Removal::Permanently, &why);
+  }
+  // An editor that rebuilds itself for a parameter the preset moved.
+  for (const bool stepped : {false, true}) {
+    auto own = std::make_unique<PresetBar>(&m);
+    own->wrapLoad = [&own](const std::string&, const std::function<bool(std::string*)>& load, std::string* why) {
+      const bool ok = load(why);
+      own.reset();
+      return ok;
+    };
+    const bool loaded = stepped ? own->step(1) : own->loadItem(1);
+    check(loaded && !own, stepped ? "a bar deleted by the preset it steps to" : "a bar deleted by the preset it loads");
+  }
+
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
   // The generic editor, in a real window, gets the bar too.
   if (NativeEditor::isAvailable()) {
@@ -2081,6 +2233,7 @@ int main() {
   testFormat();
   testStore(root);
   testTwoInstances(root);
+  testShutFile(root);
   testPlugin(root);
   testStateContext();
   testVst3PresetStream();

@@ -19,9 +19,11 @@
 #include <vector>
 
 #include <sonore/commands.h>
+#include <sonore/gfx/alert.h>
 #include <sonore/gfx/audio_display.h>
 #include <sonore/gfx/bitmap.h>
 #include <sonore/gfx/colour_selector.h>
+#include <sonore/gfx/concertina.h>
 #include <sonore/gfx/containers.h>
 #include <sonore/gfx/file_chooser.h>
 #include <sonore/gfx/graphics.h>
@@ -30,11 +32,14 @@
 #include <sonore/gfx/menu_bar.h>
 #include <sonore/gfx/multi_document.h>
 #include <sonore/gfx/side_panel.h>
+#include <sonore/gfx/table.h>
 #include <sonore/gfx/text_area.h>
 #include <sonore/gfx/text_editor.h>
 #include <sonore/gfx/toolbar.h>
 #include <sonore/gfx/treeview.h>
 #include <sonore/gfx/truetype.h>
+#include <sonore/gfx/value_box.h>
+#include <sonore/gfx/viewport.h>
 #include <sonore/gfx/widgets2.h>
 
 #include "temp_path.h"
@@ -339,6 +344,31 @@ void testColourSelector() {
   typeText(router, "80ff0000");
   press(router, KeyPress::Return);
   check(sel.currentColour() == Colour(255, 0, 0, 0x80), "eight typed digits set the alpha too");
+
+  // The keyboard in the field and nothing typed: the wheel over a slider, or
+  // the plugin, moves the colour, and the field gave the old one back as it
+  // lost the keyboard.
+  {
+    sel.setCurrentColour(Colour(100, 50, 50), false);
+    click(router, centreOf(sel.hexEditor()));
+    router.mouseWheel(centreOf(sel.channelSlider(1)), 1.0f);
+    const Colour wheeled = sel.currentColour();
+    check(router.focused() == &sel.hexEditor() && wheeled.g > 50 && sel.hexEditor().getText() == sel.hexString(),
+          "an untouched field with the keyboard follows the colour");
+    changes = 0;
+    router.setFocus(nullptr);
+    check(sel.currentColour() == wheeled && changes == 0, "and changes nothing as it loses it");
+    router.setFocus(&sel.hexEditor());
+    sel.setCurrentColour(Colour(1, 2, 3), false);
+    press(router, KeyPress::Return);
+    check(sel.currentColour() == Colour(1, 2, 3) && changes == 0, "nor on Return after the plugin set a colour");
+    type(router, 'a', true);
+    typeText(router, "ff0010");
+    sel.setCurrentColour(Colour(4, 5, 6), false);
+    check(sel.hexEditor().getText() == "ff0010", "what is being typed is left alone");
+    router.setFocus(nullptr);
+    check(sel.currentColour() == Colour(255, 0, 16) && changes == 1, "and set as the field loses the keyboard");
+  }
 
   // Black keeps the hue it was reached from.
   sel.setHSV(0.6f, 1.0f, 1.0f, false);
@@ -697,6 +727,81 @@ void testMenuBar() {
     check(!model.chosen.empty() && model.chosen.back() == std::make_pair(21, 2), "letting go over Zoom chooses it");
   }
 
+  // A menu with more items than there is room for under the bar lies over the
+  // bar, an item under the pointer. A click on the name chose it.
+  {
+    struct Long : MenuBarModel {
+      std::vector<int> chosen;
+      std::vector<std::string> getMenuBarNames() override { return {"Presets", "File"}; }
+      PopupMenu getMenuForIndex(int index, const std::string&) override {
+        PopupMenu m;
+        for (int i = 0; i < (index == 0 ? 40 : 3); ++i) m.addItem(100 + i, "Preset " + std::to_string(i));
+        return m;
+      }
+      void menuItemSelected(int id, int) override { chosen.push_back(id); }
+    } presets;
+    Widget small;
+    small.setFont(g_font);
+    small.setBounds({0.0f, 0.0f, 500.0f, 300.0f});
+    MenuBarComponent over(&presets);
+    small.addChild(&over);
+    over.setBounds({0.0f, 0.0f, 500.0f, MenuBarComponent::kDefaultHeight});
+    MouseRouter r(small);
+    PopupMenuOverlay& list = over.menuOverlay();
+    const Point name = centreOf(over, over.itemBounds(0));
+    r.mouseMove(name);
+    r.mouseDown(name);
+    check(list.isOpen() && list.menuBounds().contains(name), "a menu longer than the editor opens over the bar");
+    r.mouseMove({name.x + 1.0f, name.y + 2.0f});
+    check(list.highlighted() == -1, "a hand that is not quite still lights nothing");
+    r.mouseUp({name.x + 1.0f, name.y + 2.0f});
+    check(list.isOpen() && presets.chosen.empty(), "and the click only opens it");
+    click(r, list.itemBounds(3).centre());
+    check(!list.isOpen() && presets.chosen == std::vector<int>({103}), "a click in it then chooses");
+    presets.chosen.clear();
+    r.mouseMove(name);
+    r.mouseDown(name);
+    r.mouseMove(list.itemBounds(5).centre());
+    const Point back = list.itemBounds(0).centre();
+    r.mouseMove(back);
+    check(list.highlighted() == 0, "a press that moved away is a drag, even back where it began");
+    r.mouseUp(back);
+    check(presets.chosen == std::vector<int>({100}), "and chooses where it is let go");
+
+    // The same menu reached from the one beside it.
+    const Point file = centreOf(over, over.itemBounds(1));
+    presets.chosen.clear();
+    r.mouseMove(file);
+    r.mouseDown(file);
+    r.mouseMove({name.x + 6.0f, name.y});
+    r.mouseMove({name.x - 6.0f, name.y});
+    check(over.openMenuIndex() == 0 && list.highlighted() == -1, "a press slid along the bar opens the long menu");
+    r.mouseUp({name.x - 6.0f, name.y});
+    check(list.isOpen() && presets.chosen.empty(), "and let go on its name leaves it open");
+    press(r, KeyPress::Escape);
+    click(r, file);
+    r.mouseDown(name);
+    r.mouseMove({name.x + 1.0f, name.y});
+    r.mouseUp({name.x + 1.0f, name.y});
+    check(over.openMenuIndex() == 0 && presets.chosen.empty(), "so does a click on its name with the other one open");
+    click(r, list.itemBounds(3).centre());
+    check(presets.chosen == std::vector<int>({103}), "and the next click chooses");
+
+    // A double click on the name is aimed at the name, though the menu lies
+    // over it by the second press. It chose the item under the pointer.
+    presets.chosen.clear();
+    r.mouseMove(name);
+    click(r, name, 1);
+    click(r, name, 2);
+    check(list.isOpen() && list.highlighted() == -1 && presets.chosen.empty(),
+          "a double click on a name opens its menu, and chooses nothing");
+    click(r, name, 3);
+    check(list.isOpen() && presets.chosen.empty(), "nor does a third");
+    const Point item = list.itemBounds(3).centre();
+    click(r, item, 2);
+    check(!list.isOpen() && presets.chosen == std::vector<int>({103}), "a quick second click off the name does");
+  }
+
   // The keyboard: F10, walk, open, walk inside, back out.
   router.setFocus(&field);
   model.activations.clear();
@@ -985,6 +1090,163 @@ void testSidePanel() {
         "closed after that control was deleted, the keys go to nobody");
 }
 
+/** What covers the editor goes on covering it when the host resizes it. The
+ *  part a resize uncovered took clicks behind the question. */
+void testResizedUnder() {
+  std::printf("An editor resized under what covers it\n");
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+  Button behind("Behind");
+  int reached = 0;
+  behind.onClick = [&]() { ++reached; };
+  root.addChild(&behind);
+  behind.setBounds({600.0f, 400.0f, 80.0f, 30.0f});
+  MouseRouter router(root);
+  const auto resize = [&](float w, float h) { root.setBounds({0.0f, 0.0f, w, h}); };
+  const auto covers = [&](const Component& c) {
+    return c.bounds().w == root.bounds().w && c.bounds().h == root.bounds().h;
+  };
+
+  {
+    AlertOverlay alert;
+    root.addChild(&alert);
+    int answer = -1;
+    alert.show("Delete?", "Really?", {"Delete", "Cancel"}, [&](int i) { answer = i; });
+    resize(800.0f, 600.0f);
+    click(router, centreOf(behind));
+    check(covers(alert) && reached == 0 && alert.isShowing(), "a question covers an editor made larger");
+    resize(200.0f, 130.0f);
+    Component* const cancel = alert.children().back();
+    check(cancel->bounds().right() <= 200.0f && cancel->bounds().bottom() <= 130.0f, "and keeps its answers inside a smaller one");
+    click(router, centreOf(*cancel));
+    check(answer == 1, "where they can be clicked");
+    resize(500.0f, 400.0f);
+    check(!covers(alert), "one that is away is left alone");
+    alert.show("Again?", "", {"OK"}, nullptr);
+    alert.setBounds({10.0f, 10.0f, 200.0f, 100.0f});
+    resize(400.0f, 300.0f);
+    check(alert.bounds().x == 10.0f && alert.bounds().w == 200.0f, "and one its owner put somewhere stays there");
+  }
+  {
+    TestMenus model;
+    MenuBarComponent bar(&model);
+    root.addChild(&bar);
+    bar.setBounds({0.0f, 0.0f, 400.0f, MenuBarComponent::kDefaultHeight});
+    click(router, centreOf(bar, bar.itemBounds(0)));
+    resize(800.0f, 600.0f);
+    check(!bar.isMenuOpen() && model.chosen.empty() && bar.highlightedIndex() == -1,
+          "an open menu closes, choosing nothing");
+    click(router, centreOf(behind));
+    check(reached == 1, "and the editor is live again");
+  }
+  {
+    SidePanel side("Settings", 200.0f, false);
+    root.addChild(&side);
+    side.showOrHide(true, 1.0);
+    side.tick(1.05);
+    resize(400.0f, 300.0f);
+    check(covers(side) && side.panelBounds().x == 200.0f && side.panelBounds().h == 300.0f && !side.isAnimating(),
+          "a drawer sliding in is at the new edge");
+    side.tick(2.0);
+    resize(800.0f, 600.0f);
+    check(covers(side) && side.panelBounds().x == 600.0f && side.isPanelShowing(), "and an open one follows it");
+    side.showOrHide(false, 3.0);
+    side.tick(3.05);
+    resize(400.0f, 300.0f);
+    check(!side.isVisible(), "one sliding out is gone");
+  }
+
+  // Children hear of it after their parent laid itself out, not for a move,
+  // and one that leaves while hearing it does not cost another its turn.
+  struct Child : Component {
+    int heard = 0;
+    bool leaves = false;
+    void parentSizeChanged() override {
+      ++heard;
+      if (leaves) parent()->removeChild(this);
+    }
+  } children[3];
+  children[1].leaves = true;
+  Component panel;
+  for (Child& c : children) panel.addChild(&c);
+  panel.setBounds({0.0f, 0.0f, 10.0f, 10.0f});
+  panel.setBounds({5.0f, 5.0f, 10.0f, 10.0f});
+  check(children[0].heard == 1 && children[1].heard == 1 && children[2].heard == 1 && panel.numChildren() == 2,
+        "each child hears once that its parent's size changed");
+}
+
+/** A screen reader presses what a click presses, and hears an on or off. */
+void testReaderPresses() {
+  std::printf("Buttons, for a reader\n");
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 600.0f, 300.0f});
+  int clicks = 0;
+  const auto count = [&]() { ++clicks; };
+  const auto pressable = [&](Widget& w, const char* what) {
+    clicks = 0;
+    const AccessibleInfo info = w.accessibleInfo();
+    const bool pressed = info.offers(AccessibleAction::Press) && w.performAccessibleAction(AccessibleAction::Press);
+    const int once = clicks;
+    w.setEnabled(false);
+    const bool refused = !w.accessibleInfo().offers(AccessibleAction::Press) &&
+                         !w.performAccessibleAction(AccessibleAction::Press) && clicks == once;
+    w.setEnabled(true);
+    check(pressed && once == 1 && refused, (std::string(what) + ": Press is a click, unless disabled").c_str());
+  };
+  IconButton icon;
+  icon.onClick = count;
+  pressable(icon, "an icon button");
+  icon.setToggleable(true);
+  check(icon.accessibleInfo().toggle == AccessibleToggle::Off &&
+            icon.performAccessibleAction(AccessibleAction::Press) && icon.isToggled() &&
+            icon.accessibleInfo().toggle == AccessibleToggle::On && icon.accessibleInfo().value == "on",
+        "and a toggleable one is a toggle, off and then on");
+  int menus = 0;
+  icon.onContextMenu = [&](const MouseEvent&) { ++menus; };
+  check(icon.performAccessibleAction(AccessibleAction::ShowMenu) && menus == 1, "its menu can still be asked for");
+  HyperlinkButton link;
+  link.onFollow = [&](const std::string&) { ++clicks; };
+  pressable(link, "a link");
+  ToolbarButton tool(1, "Open");
+  tool.onClick = count;
+  pressable(tool, "a toolbar button");
+  tool.setToggleable(true);
+  check(tool.accessibleInfo().toggle == AccessibleToggle::Off, "which says so when it is a toggle");
+  tool.setEditingMode(ToolbarItemComponent::EditingMode::editableOnToolbar);
+  check(!tool.accessibleInfo().offers(AccessibleAction::Press) && !tool.performAccessibleAction(AccessibleAction::Press),
+        "and is not pressed while its toolbar is being arranged");
+  sonore::gfx::detail::ToolbarOverflowButton more;
+  more.onOpen = [&](bool) { ++clicks; };
+  pressable(more, "a toolbar's overflow button");
+  sonore::gfx::detail::CloseButton close;
+  close.onClick = count;
+  pressable(close, "a close button");
+  sonore::gfx::detail::RecentFilesButton recent;
+  recent.onOpen = [&](bool) { ++clicks; };
+  pressable(recent, "a recent files button");
+
+  // What tells a link from the words around it.
+  if (g_font.typeface()) {
+    link.setText("Read the manual");
+    link.setBounds({0.0f, 0.0f, 200.0f, 30.0f});
+    root.addChild(&link);
+    const auto count2 = [&](Colour c) {
+      const Bitmap bmp = render(root);
+      int n = 0;
+      for (int y = 0; y < 30; ++y)
+        for (int x = 0; x < 200; ++x) n += sameColour(pixel(bmp, {(float) x, (float) y}), c, 12) ? 1 : 0;
+      return n;
+    };
+    const LookAndFeel& lf = link.lookAndFeel();
+    check(count2(lf.accent()) > 10 && count2(lf.text()) == 0, "a link is drawn in the accent colour before it is pointed at");
+    link.setEnabled(false);
+    check(count2(lf.accent()) == 0, "and dimmed when disabled");
+    root.removeChild(&link);
+  }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // MultiDocumentPanel
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1112,6 +1374,29 @@ void testMultiDocument() {
   panel.closeAllDocuments(true);
   check(panel.numDocuments() == 0 && panel.activeDocument() == nullptr, "and with nobody objecting, all go");
   render(root);
+
+  // The panel resized while a window fills it.
+  {
+    MultiDocumentPanel sized;
+    sized.setLayoutMode(MultiDocumentPanel::LayoutMode::FloatingWindows);
+    sized.setBounds({0.0f, 0.0f, 400.0f, 300.0f});
+    Component one, two;
+    sized.addDocument(&one, "One");
+    sized.addDocument(&two, "Two");
+    MultiDocumentPanelWindow* w = sized.windowFor(&two);
+    const Rect floating = w->bounds(), behind = sized.windowFor(&one)->bounds();
+    w->toggleMaximised();
+    sized.setBounds({0.0f, 0.0f, 200.0f, 150.0f});
+    check(w->isMaximised() && approx(w->bounds().w, 200.0f) && approx(w->bounds().h, 150.0f) &&
+              w->closeButtonBounds().right() <= 200.0f && two.bounds().right() <= 200.0f,
+          "a maximised window follows the panel's size, its close button in reach");
+    const auto same = [](const Rect& a, const Rect& b) {
+      return approx(a.x, b.x) && approx(a.y, b.y) && approx(a.w, b.w) && approx(a.h, b.h);
+    };
+    check(same(sized.windowFor(&one)->bounds(), behind), "the others keep their own");
+    w->toggleMaximised();
+    check(same(w->bounds(), floating), "and it goes back to where it was");
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1404,6 +1689,41 @@ void testFileComponents() {
     click(router, name.recentFilesMenu().itemBounds(1).centre());
     check(name.currentFile() == "a.wav" && name.recentlyUsedFilenames()[0] == "a.wav", "choosing one sets it and moves it up");
   }
+  // Saving, through the dialog: the extension the user left off is part of
+  // the name that is asked about. The question was about "kick", and the
+  // answer was an existing kick.wav.
+  {
+    FilenameComponent out("Export to", "", true, false, true, "*.wav", "wav");
+    root.addChild(&out);
+    out.setBounds({0.0f, 40.0f, 400.0f, 26.0f});
+    out.setDefaultBrowseTarget(drums);
+    out.browse();
+    FileChooserDialogBox* d = out.browserDialog();
+    typeText(router, "kick");
+    press(router, KeyPress::Return);
+    check(d->isAskingAQuestion() && out.currentFile().empty(), "saving as kick asks before kick.wav is replaced");
+    press(router, KeyPress::Return);
+    check(!d->isShowing() && out.currentFile() == joinPath(drums, "kick.wav"), "and Replace answers with kick.wav");
+    out.setCurrentFile("", false, false);
+    out.browse();
+    typeText(router, "KICK.WAV2");
+    press(router, KeyPress::Return);
+    check(!d->isShowing() && out.currentFile() == joinPath(drums, "KICK.WAV2.wav"), "a new name gets it without a question");
+    out.setCurrentFile("", false, false);
+    out.setDefaultBrowseTarget(base);
+    out.browse();
+    typeText(router, "Drums");
+    press(router, KeyPress::Return);
+    check(d->isShowing() && d->currentDirectory() == drums, "the name of a folder is still that folder");
+    fs::create_directories(fs::path(drums) / "takes.wav", ec);
+    typeText(router, "takes");
+    press(router, KeyPress::Return);
+    check(d->isShowing() && out.currentFile().empty(), "and a folder with the extension is not a file to save");
+    d->dismiss();
+    fs::remove(fs::path(drums) / "takes.wav", ec);
+    root.removeChild(&out);
+  }
+
   // Browse, through the dialog.
   name.setCurrentFile(joinPath(drums, "kick.wav"), false);
   click(router, centreOf(name.browseButton()));
@@ -1605,6 +1925,623 @@ void testHiddenFocus() {
   check(router.focused() == &tabs, "Tab goes on to the strip, which the arrows turn the pages from");
   press(router, KeyPress::Tab);
   check(router.focused() == &knob, "and Tab goes on from the page that is showing");
+}
+
+/** A page holding a field, where the keyboard is, and a `W`. Committing the
+ *  field deletes the page, as an editor that rebuilds itself for what was typed
+ *  does; `act` makes the field lose the keyboard. True when that happened once
+ *  and the page was gone after. As above, ASan reads the rest. */
+template <typename W>
+struct FieldPage : Widget {
+  TextEditor field;
+  W widget;
+};
+template <typename W, typename Act>
+bool deletedByFieldLeft(Act act) {
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0, 0, 400, 300});
+  FieldPage<W>* page = new FieldPage<W>();
+  root.addChild(page);
+  page->setBounds({0, 0, 400, 300});
+  page->addChild(&page->field);
+  page->field.setBounds({10, 260, 80, 24});
+  page->addChild(&page->widget);
+  page->widget.setBounds({0, 0, 300, 200});
+  MouseRouter router(root);
+  int fired = 0;
+  page->field.onFocusLost = [&](const std::string&) {
+    ++fired;
+    FieldPage<W>* gone = page;
+    page = nullptr;
+    delete gone;
+  };
+  router.setFocus(&page->field);
+  act(router, *page);
+  render(root);
+  const bool ok = fired == 1 && page == nullptr;
+  delete page;
+  return ok;
+}
+
+/** What takes the keyboard to show itself, or hides what had it, runs the code
+ *  behind the field that lost it, and used itself after. */
+void testFieldLeftDeletesPage() {
+  std::printf("\n-- a field that commits as the keyboard is taken, and the page with it --\n");
+  struct Menus : MenuBarModel {
+    std::vector<std::string> getMenuBarNames() override { return {"&File", "&Edit"}; }
+    PopupMenu getMenuForIndex(int, const std::string&) override {
+      PopupMenu m;
+      m.addItem(1, "New");
+      return m;
+    }
+    void menuItemSelected(int, int) override {}
+  } model;
+  using BarPage = FieldPage<MenuBarComponent>;
+  check(deletedByFieldLeft<MenuBarComponent>([&](MouseRouter&, BarPage& p) {
+          p.widget.setModel(&model);
+          KeyPress k;
+          k.keyCode = KeyPress::F10;
+          p.widget.handleShortcutKey(k);
+        }), "a menu bar entered with F10");
+  check(deletedByFieldLeft<MenuBarComponent>([&](MouseRouter&, BarPage& p) {
+          p.widget.setModel(&model);
+          KeyPress k;
+          k.character = 'f';
+          k.altDown = true;
+          p.widget.handleShortcutKey(k);
+        }), "with Alt and a menu's letter");
+  check(deletedByFieldLeft<MenuBarComponent>([&](MouseRouter&, BarPage& p) {
+          p.widget.setModel(&model);
+          p.widget.showMenu(1);
+        }), "a menu of it opened");
+  check(deletedByFieldLeft<AlertOverlay>([](MouseRouter&, FieldPage<AlertOverlay>& p) {
+          p.widget.show("Sure?", "", {"OK"}, [](int) {});
+        }), "a question asked");
+  Component content;
+  check(deletedByFieldLeft<CallOutBox>([&](MouseRouter&, FieldPage<CallOutBox>& p) {
+          p.widget.show(&content, {10, 10, 20, 20}, 80.0f, 40.0f);
+        }), "a call-out shown");
+  check(deletedByFieldLeft<CallOutBox>([](MouseRouter& r, FieldPage<CallOutBox>& p) {
+          TextEditor& field = p.field;
+          std::function<void(const std::string&)> commit;
+          commit.swap(field.onFocusLost); // the bubble's own keyboard is not the moment
+          p.widget.show(&field, {10, 10, 20, 20}, 80.0f, 40.0f);
+          r.setFocus(&field);
+          field.onFocusLost = commit;
+          p.widget.dismiss();
+        }), "one with the field in it put away");
+  check(deletedByFieldLeft<ValueBox>([](MouseRouter&, FieldPage<ValueBox>& p) { p.widget.beginEditing(); }),
+        "a value box opened to type in");
+  {
+    const std::string folder = sonoretest::tempPath("gui_widgets_dialog");
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    check(deletedByFieldLeft<FileChooserDialogBox>([&](MouseRouter&, FieldPage<FileChooserDialogBox>& p) {
+            p.widget.show(folder, [](const std::string&) {});
+          }), "a file dialog shown");
+    std::filesystem::remove(folder, ec);
+  }
+  {
+    Button inDrawer("In here");
+    struct Drawer : SidePanel {
+      Drawer() : SidePanel("Settings", 200.0f, true) {}
+    };
+    check(deletedByFieldLeft<Drawer>([&](MouseRouter&, FieldPage<Drawer>& p) {
+            p.widget.setContent(&inDrawer);
+            p.widget.showOrHide(true, 0.0);
+          }), "a drawer opened");
+  }
+  {
+    CommandManager cm;
+    cm.registerCommand({1, "Save", "File", ""}, {Shortcut::fromCharacter('s', true)});
+    struct Keys : KeyMappingEditorComponent {
+      static CommandManager*& commands() {
+        static CommandManager* c = nullptr;
+        return c;
+      }
+      Keys() : KeyMappingEditorComponent(*commands()) {}
+    };
+    Keys::commands() = &cm;
+    check(deletedByFieldLeft<Keys>([](MouseRouter&, FieldPage<Keys>& p) { p.widget.startKeyCapture(1); }),
+          "a key asked for");
+  }
+
+  Component other;
+  check(deletedByFieldLeft<TabbedComponent>([&](MouseRouter& r, FieldPage<TabbedComponent>& p) {
+          p.widget.addTab("One", &p.field);
+          p.widget.addTab("Two", &other);
+          r.setFocus(&p.field);
+          p.widget.setCurrentTab(1);
+        }), "the tab it is on turned");
+  check(deletedByFieldLeft<ConcertinaPanel>([](MouseRouter& r, FieldPage<ConcertinaPanel>& p) {
+          p.widget.addSection("One", &p.field, 60.0f, true);
+          r.setFocus(&p.field);
+          p.widget.setSectionOpen(0, false, false);
+        }), "the section it is in closed");
+  check(deletedByFieldLeft<ConcertinaPanel>([](MouseRouter& r, FieldPage<ConcertinaPanel>& p) {
+          p.widget.addSection("One", &p.field, 60.0f, true);
+          r.setFocus(&p.field);
+          FieldPage<ConcertinaPanel>* here = &p;
+          p.widget.setSectionOpen(0, false, true, 0.0);
+          sonore::gfx::detail::DeletionWatch gone(here);
+          for (int i = 1; i < 40 && !gone.deleted; ++i) here->widget.tick(i * 0.03);
+        }), "and closed bit by bit");
+  {
+    // Not deleted but given more sections, which moves the ones being laid out.
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    ConcertinaPanel panel;
+    root.addChild(&panel);
+    panel.setBounds(root.localBounds());
+    MouseRouter router(root);
+    TextEditor field;
+    Component last;
+    panel.addSection("One", &field, 60.0f, true);
+    panel.addSection("Two", &last, 40.0f, true);
+    router.setFocus(&field);
+    field.onFocusLost = [&](const std::string&) {
+      for (int i = 0; i < 20; ++i) panel.addSection("More", nullptr, 10.0f);
+    };
+    panel.setSectionOpen(0, false, false);
+    check(panel.numSections() == 22 && !field.isVisible() && approx(last.bounds().y, 2.0f * panel.headerHeight()) &&
+              approx(last.bounds().h, 40.0f),
+          "a section that adds others as it closes");
+  }
+  check(deletedByFieldLeft<MultiDocumentPanel>([&](MouseRouter& r, FieldPage<MultiDocumentPanel>& p) {
+          p.widget.addDocument(&other, "Other");
+          p.widget.addDocument(&p.field, "Field");
+          r.setFocus(&p.field);
+          p.widget.setActiveDocument(&other);
+        }), "another document brought forward");
+  {
+    // The document hidden goes, and not the panel: closed as it commits.
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    MultiDocumentPanel panel;
+    root.addChild(&panel);
+    panel.setBounds(root.localBounds());
+    MouseRouter router(root);
+    Component a, c;
+    TextEditor b;
+    panel.addDocument(&a, "A");
+    panel.addDocument(&b, "B");
+    panel.addDocument(&c, "C");
+    panel.setActiveDocument(&b);
+    router.setFocus(&b);
+    int told = 0;
+    panel.onActiveDocumentChanged = [&](Component*) { ++told; };
+    b.onFocusLost = [&](const std::string&) { panel.closeDocument(&b, false); };
+    panel.setActiveDocument(&c);
+    check(panel.numDocuments() == 2 && panel.activeDocument() == &c && c.isVisible() && !a.isVisible() && told == 1,
+          "and a document that closes as it is left");
+  }
+  {
+    struct FieldItem : ToolbarItemComponent {
+      explicit FieldItem(TextEditor& f) : ToolbarItemComponent(1, "Field", false), field(f) { addChild(&f); }
+      bool toolbarItemSizes(float, bool, float& preferred, float& minimum, float& maximum) override {
+        preferred = minimum = maximum = 100.0f;
+        return true;
+      }
+      void paintButtonArea(Graphics&, float, float, bool, bool) override {}
+      void contentAreaChanged(const Rect&) override {}
+      TextEditor& field;
+    };
+    struct OneItem : ToolbarItemFactory {
+      TextEditor* field = nullptr;
+      void getAllToolbarItemIds(std::vector<int>& ids) override { ids = {1}; }
+      void getDefaultItemSet(std::vector<int>& ids) override { ids = {1}; }
+      std::unique_ptr<ToolbarItemComponent> createItem(int) override {
+        return std::unique_ptr<ToolbarItemComponent>(new FieldItem(*field));
+      }
+    };
+    check(deletedByFieldLeft<Toolbar>([](MouseRouter& r, FieldPage<Toolbar>& p) {
+            OneItem factory;
+            factory.field = &p.field;
+            p.widget.setBounds({0, 0, 200, 40});
+            p.widget.addItem(factory, 1);
+            r.setFocus(&p.field);
+            p.widget.setVertical(true); // 40 along it is no room for the item
+          }), "a toolbar item there is no more room for");
+    struct Wide : OneItem {
+      std::unique_ptr<ToolbarItemComponent> createItem(int) override {
+        ++made;
+        return std::unique_ptr<ToolbarItemComponent>(new FieldItem(made == 1 ? *field : spare));
+      }
+      TextEditor spare;
+      int made = 0;
+      void getDefaultItemSet(std::vector<int>& ids) override { ids = {1, 1, 1}; }
+    } wide;
+    check(deletedByFieldLeft<Toolbar>([&](MouseRouter& r, FieldPage<Toolbar>& p) {
+            wide.field = &p.field;
+            p.widget.setBounds({0, 0, 110, 40});
+            p.widget.addItem(wide, 1);
+            r.setFocus(&p.field);
+            p.widget.addDefaultItems(wide);
+          }), "one that the default items leave no room for");
+  }
+}
+
+/** What an input method was composing is typed when anything else is done to
+ *  the field. onTextChange hears of it, and may delete the field. */
+template <typename Field>
+void testCompositionDeletes(const char* name) {
+  const auto composing = [](Field& f, std::function<void()> kill) {
+    f.setText("text");
+    f.selectAll();
+    TextComposition c;
+    c.text = {0x65E5, 0x672C};
+    c.caret = 2;
+    f.setInputSelection(4, 4);
+    f.setComposition(c);
+    f.onTextChange = [kill](const std::string&) { kill(); };
+  };
+  struct Case {
+    const char* what;
+    std::function<void(MouseRouter&, Field&, Component&)> act;
+  };
+  const Case cases[] = {
+      {"as a click elsewhere takes the keyboard",
+       [&](MouseRouter& r, Field& f, Component& elsewhere) {
+         const Point away = centreOf(elsewhere);
+         r.setFocus(&f);
+         click(r, away);
+       }},
+      {"by a click in it", [](MouseRouter& r, Field& f, Component&) { click(r, centreOf(f)); }},
+      {"by a key", [](MouseRouter& r, Field& f, Component&) {
+         r.setFocus(&f);
+         press(r, KeyPress::Left);
+       }},
+      {"by undo", [](MouseRouter&, Field& f, Component&) { f.undo(); }},
+      {"by a reader's text", [](MouseRouter&, Field& f, Component&) { f.setAccessibleText("new"); }},
+  };
+  for (const Case& c : cases)
+    check(deletedByOwnHandler<Field>(composing, c.act),
+          (std::string(name) + " deleted by what it was composing, typed " + c.what).c_str());
+  // And the input method's own two calls that edit first.
+  const auto selected = [](Field& f, std::function<void()> kill) {
+    f.setText("text");
+    f.setInputSelection(0, 4);
+    f.onTextChange = [kill](const std::string&) { kill(); };
+  };
+  check(deletedByOwnHandler<Field>(selected, [](MouseRouter&, Field& f, Component&) {
+          TextInputSession::setMarkedText(f, "a", TextRange16{1, 0}, TextRange16{});
+        }), (std::string(name) + " deleted as composing begins over a selection").c_str());
+  check(deletedByOwnHandler<Field>(selected, [](MouseRouter&, Field& f, Component&) {
+          const std::vector<uint32_t> add{'a'};
+          TextInputSession::preeditDraw(f, 0, 0, &add, 1);
+        }), (std::string(name) + " deleted as a preedit begins over one").c_str());
+}
+
+/** Lists that go on after telling their owner: a toolbar emptied or filled, a
+ *  double click that lands on another row than the first. */
+void testListsDeletedHalfway() {
+  struct Three : ToolbarItemFactory {
+    void getAllToolbarItemIds(std::vector<int>& ids) override { ids = {separatorBarId, spacerId}; }
+    void getDefaultItemSet(std::vector<int>& ids) override { ids = {separatorBarId, spacerId, separatorBarId}; }
+    std::unique_ptr<ToolbarItemComponent> createItem(int) override { return nullptr; }
+  } factory;
+  const auto filled = [&](Toolbar& t, std::function<void()> kill) {
+    t.addDefaultItems(factory);
+    t.onItemsChanged = [kill] { kill(); };
+  };
+  check(deletedByOwnHandler<Toolbar>(filled, [](MouseRouter&, Toolbar& t, Component&) { t.clear(); }),
+        "a toolbar deleted as it is emptied");
+  check(deletedByOwnHandler<Toolbar>(filled, [&](MouseRouter&, Toolbar& t, Component&) { t.addDefaultItems(factory); }),
+        "and as the default items are added");
+  check(deletedByOwnHandler<Toolbar>(
+            filled, [&](MouseRouter&, Toolbar& t, Component&) { t.restoreFromString(factory, t.toString()); }),
+        "and as a saved arrangement is restored");
+  check(deletedByOwnHandler<ListBox>(
+            [](ListBox& l, std::function<void()> kill) {
+              l.setItems({"One", "Two", "Three"});
+              l.onSelectionChange = [kill](int) { kill(); };
+              l.onRowChosen = [](int) {};
+            },
+            [](MouseRouter& r, ListBox& l, Component&) { click(r, centreOf(l), 2); }),
+        "a list deleted by the row a double click ends on");
+  check(deletedByOwnHandler<TableListBox>(
+            [](TableListBox& t, std::function<void()> kill) {
+              t.setColumns({{"Name", 200.0f}});
+              t.setNumRows(10);
+              t.onSelectionChange = [kill](int) { kill(); };
+              t.onRowChosen = [](int) {};
+            },
+            [](MouseRouter& r, TableListBox& t, Component&) { click(r, centreOf(t), 2); }),
+        "and a table by its own");
+  check(deletedByOwnHandler<ScrollBar>(
+            [](ScrollBar& s, std::function<void()> kill) {
+              s.setRange(1000.0f, 100.0f, 0.0f);
+              s.onScroll = [kill](float) { kill(); };
+            },
+            [](MouseRouter& r, ScrollBar& s, Component&) { r.mouseWheel(centreOf(s), -1.0f); }),
+        "a scroll bar deleted by its onScroll, by the wheel");
+}
+
+/** A tree whose onNeedChildren does something else than fill the node: the
+ *  drive has gone, and the whole library is read again or the page closed. */
+void testTreeReplacedWhileOpening() {
+  const Point twisty{TreeView::kTwistyWidth * 1.5f + 1.0f, 5.0f}; // of a top-level row
+  const auto folders = [](const char* name) {
+    std::unique_ptr<TreeNode> root(new TreeNode());
+    for (int i = 0; i < 3; ++i) root->addChild(name, "", true);
+    return root;
+  };
+  std::unique_ptr<TreeNode> tree = folders("Old");
+  check(deletedByOwnHandler<TreeView>(
+            [&](TreeView& v, std::function<void()> kill) {
+              v.onNeedChildren = [kill](TreeNode&) { kill(); };
+              v.setRoot(tree.get());
+            },
+            [&](MouseRouter& r, TreeView& v, Component&) { click(r, v.localToRoot(twisty)); }),
+        "a tree deleted by its onNeedChildren, as a folder is opened");
+  TreeNode lazy;
+  lazy.mightHaveChildren = true;
+  check(deletedByOwnHandler<TreeView>(
+            [](TreeView& v, std::function<void()> kill) { v.onNeedChildren = [kill](TreeNode&) { kill(); }; },
+            [&](MouseRouter&, TreeView& v, Component&) { v.setRoot(&lazy); }),
+        "and as its root is listed");
+  for (int refill = 0; refill < 2; ++refill) {
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 300, 200});
+    tree = folders("Old");
+    TreeView view;
+    root.addChild(&view);
+    view.setBounds({0, 0, 300, 200});
+    view.onNeedChildren = [&](TreeNode&) {
+      if (refill) {
+        tree->clearChildren();
+        tree->addChild("New", "", true);
+        view.rebuild();
+        return;
+      }
+      std::unique_ptr<TreeNode> next = folders("New");
+      view.setRoot(next.get());
+      tree = std::move(next); // and the old one goes
+    };
+    view.setRoot(tree.get());
+    MouseRouter router(root);
+    click(router, view.localToRoot(twisty));
+    render(root);
+    const TreeNode* const first = view.nodeAtRow(0);
+    check(view.numVisibleRows() == (refill ? 1 : 3) && first && first->text == "New" && first->mightHaveChildren,
+          refill ? "nodes replaced as one of them is opened: the new ones are shown, untouched"
+                 : "a tree replaced as a folder of it is opened: the new one is shown, untouched");
+  }
+}
+
+/** A file list told of, or previewing, what deletes it. */
+void testFileListDeleted() {
+  namespace fs = std::filesystem;
+  const std::string base = sonoretest::tempPath("gui_widgets_gone");
+  std::error_code ec;
+  fs::create_directories(fs::path(base) / "In", ec);
+  const std::string inner = joinPath(base, "In");
+  check(deletedByOwnHandler<FileListComponent>(
+            [&](FileListComponent& l, std::function<void()> kill) {
+              l.setDirectory(inner);
+              l.onDirectoryChanged = [kill](const std::string&) { kill(); };
+            },
+            [](MouseRouter& r, FileListComponent& l, Component&) {
+              r.setFocus(&l.list());
+              press(r, KeyPress::Backspace);
+            }),
+        "a file list deleted by its onDirectoryChanged");
+  check(deletedByOwnHandler<FileListComponent>(
+            [&](FileListComponent& l, std::function<void()> kill) {
+              l.setDirectory(base);
+              l.onSelectionChange = [kill](const std::string&) { kill(); };
+            },
+            [&](MouseRouter&, FileListComponent& l, Component&) { l.setDirectory(inner); }),
+        "and by its onSelectionChange, as the folder changes");
+  struct Preview : FilePreviewComponent {
+    std::function<void()> kill;
+    void selectedFileChanged(const std::string&) override {
+      if (kill) kill();
+    }
+  } preview;
+  check(deletedByOwnHandler<FileListComponent>(
+            [&](FileListComponent& l, std::function<void()> kill) {
+              l.setDirectory(base);
+              l.setPreview(&preview);
+              preview.kill = std::move(kill);
+            },
+            [](MouseRouter& r, FileListComponent& l, Component&) {
+              r.setFocus(&l.list());
+              press(r, KeyPress::Down);
+            }),
+        "and by its preview");
+  preview.kill = nullptr;
+  check(deletedByOwnHandler<FileTreeComponent>(
+            [&](FileTreeComponent& t, std::function<void()> kill) {
+              t.setDirectory(base);
+              t.setPreview(&preview);
+              preview.kill = std::move(kill);
+            },
+            [](MouseRouter& r, FileTreeComponent& t, Component&) {
+              r.setFocus(&t.tree());
+              press(r, KeyPress::Down);
+            }),
+        "and a file tree by its own");
+  preview.kill = nullptr;
+
+  // The dialog around that list, told of a folder, of a file, and of a folder typed.
+  writeFile(joinPath(base, "kick.wav"), {1, 2, 3});
+  const auto previewed = [&](FileChooserDialogBox& d) { d.setPreviewComponent(&preview); };
+  check(deletedByOwnHandler<FileChooserDialogBox>(
+            [&](FileChooserDialogBox& d, std::function<void()> kill) {
+              previewed(d);
+              preview.kill = std::move(kill);
+            },
+            [&](MouseRouter&, FileChooserDialogBox& d, Component&) {
+              check(!d.show(base, nullptr), "show() says no when the preview deleted the dialog");
+            }),
+        "a file dialog deleted by its preview, as it is shown");
+  preview.kill = nullptr;
+  int told = 0;
+  check(deletedByOwnHandler<FileChooserDialogBox>(
+            [&](FileChooserDialogBox& d, std::function<void()> kill) {
+              previewed(d);
+              told = 0;
+              preview.kill = [&told, kill] {
+                if (++told == 2) kill(); // the folder's nothing, and then the file
+              };
+            },
+            [&](MouseRouter&, FileChooserDialogBox& d, Component&) { d.show(joinPath(base, "kick.wav"), nullptr); }),
+        "and as it is shown beside a file");
+  preview.kill = nullptr;
+  check(deletedByOwnHandler<FileChooserDialogBox>(
+            [&](FileChooserDialogBox& d, std::function<void()> kill) {
+              previewed(d);
+              d.show(base, nullptr);
+              preview.kill = std::move(kill);
+            },
+            [](MouseRouter& r, FileChooserDialogBox& d, Component&) {
+              r.setFocus(&d.filenameEditor());
+              typeText(r, "In");
+              press(r, KeyPress::Return);
+            }),
+        "and as a typed folder is walked into");
+  preview.kill = nullptr;
+  for (int escape = 0; escape < 2; ++escape) {
+    int answers = 0;
+    check(deletedByOwnHandler<FileChooserDialogBox>(
+              [&](FileChooserDialogBox& d, std::function<void()> kill) {
+                d.show(base, [&answers](const std::string&) { ++answers; });
+                d.filenameEditor().onFocusLost = [kill](const std::string&) { kill(); };
+              },
+              [&](MouseRouter& r, FileChooserDialogBox& d, Component&) {
+                r.setFocus(&d.filenameEditor());
+                if (escape) press(r, KeyPress::Escape);
+                else d.dismiss();
+              }) &&
+              answers == 0,
+          escape ? "and by its field losing the keyboard on Escape, with no answer to a page that is gone"
+                 : "and by its field losing the keyboard as it is dismissed");
+  }
+  fs::remove_all(base, ec);
+}
+
+/** The file field and the folder list, whose owner saves what changed and
+ *  builds the page anew, or answers when the page has gone. */
+void testFileFieldsDeleted() {
+  namespace fs = std::filesystem;
+  const std::string wanted = "/home/someone/samples/a kick drum with a long name.wav";
+  {
+    std::string loaded;
+    std::unique_ptr<FilenameComponent> field(new FilenameComponent("Sample", ""));
+    const std::string folder = "the page's own folder, by a name that is no short one: ";
+    field->onFileChanged = [&loaded, &field, folder](const std::string& path) {
+      field.reset();
+      loaded = folder + path; // what it was given, and what it brought along
+    };
+    field->setCurrentFile(wanted, false);
+    check(!field && loaded == folder + wanted, "a file field deleted by its onFileChanged, which then loads the file");
+    // A browse that is over before it returns, as with the system's own chooser.
+    field.reset(new FilenameComponent("Sample", ""));
+    field->onFileChanged = [&](const std::string&) { field.reset(); };
+    field->onBrowse = [&loaded, folder, wanted](FilenameComponent& f) {
+      f.setCurrentFile(wanted, false);
+      loaded = folder + "browsed";
+    };
+    field->browse();
+    check(!field && loaded == folder + "browsed", "and by the answer to its onBrowse, which then goes on");
+  }
+  {
+    std::string loaded;
+    FilenameComponent field("Sample", "");
+    field.onFileChanged = [&](const std::string& path) {
+      field.setCurrentFile("", false, false);
+      loaded = path;
+    };
+    field.setCurrentFile(wanted, false);
+    check(loaded == wanted && field.currentFile().empty(), "one that clears the field first still has the path it was given");
+  }
+
+  const std::string base = sonoretest::tempPath("gui_widgets_folders");
+  std::error_code ec;
+  const std::string a = joinPath(base, "A"), b = joinPath(base, "B");
+  fs::create_directories(fs::path(a), ec);
+  fs::create_directories(fs::path(b), ec);
+  {
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    std::vector<std::string> saved{"/first"};
+    int changes = 0;
+    std::unique_ptr<FileSearchPathListComponent> page;
+    std::function<void()> build = [&] {
+      page.reset(new FileSearchPathListComponent());
+      page->setPath(saved);
+      root.addChild(page.get());
+      page->setBounds({0, 0, 400, 300});
+      page->onChange = [&, note = std::string("what the page's handler brought along")] {
+        saved = page->path();
+        build();
+        if (note == "what the page's handler brought along") ++changes;
+      };
+    };
+    build();
+    MouseRouter router(root);
+    router.filesDropped({a, joinPath(base, "no folder.txt"), b, a}, {50, 50});
+    check(saved == std::vector<std::string>({"/first", a, b}) && page->path() == saved && changes == 1,
+          "two folders dropped on a list that is rebuilt for it: both are kept, and it is told once");
+    // A chooser that is over before it returns, as the system's own may be.
+    bool wentOn = false;
+    page->onBrowseForDirectory = [&, chosen = joinPath(base, "chosen by the user")](auto answer) {
+      answer(chosen);
+      wentOn = page->path().back() == chosen;
+    };
+    click(router, centreOf(page->addButton()));
+    check(wentOn && changes == 2, "and one that is rebuilt before its chooser returns");
+  }
+  using Paths = FileSearchPathListComponent;
+  const auto listed = [&](Paths& p, std::function<void()> kill) {
+    p.setPath({"/1", "/2", "/3"});
+    p.onChange = [] { check(false, "a folder list that is gone says nothing more"); };
+    p.list().onSelectionChange = [kill](int) { kill(); };
+  };
+  check(deletedByOwnHandler<Paths>(listed, [](MouseRouter&, Paths& p, Component&) { p.addDirectory("/4"); }),
+        "a folder list deleted by its selection, as a folder is added");
+  check(deletedByOwnHandler<Paths>(listed, [](MouseRouter&, Paths& p, Component&) { p.removeDirectory(1); }),
+        "and removed");
+  check(deletedByOwnHandler<Paths>(listed, [](MouseRouter&, Paths& p, Component&) { p.moveDirectory(0, 2); }),
+        "and moved");
+  check(deletedByOwnHandler<Paths>(listed, [&](MouseRouter& r, Paths& p, Component&) { r.filesDropped({a, b}, centreOf(p.list())); }),
+        "and dropped");
+  for (int change = 0; change < 2; ++change) {
+    // The system's own chooser, still up when the editor closes.
+    std::function<void(const std::string&)> answer;
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0, 0, 400, 300});
+    MouseRouter router(root);
+    std::unique_ptr<Paths> page(new Paths());
+    root.addChild(page.get());
+    page->setBounds({0, 0, 400, 300});
+    page->setPath({"/1", "/2"});
+    page->list().setSelectedRow(0);
+    page->onBrowseForDirectory = [&](std::function<void(const std::string&)> given) { answer = std::move(given); };
+    click(router, centreOf(change ? page->changeButton() : page->addButton()));
+    if (change) {
+      page->setPath({"/2", "/3"});
+      answer("/new");
+      check(page->path() == std::vector<std::string>({"/2", "/3"}),
+            "a folder taken off the list before the chooser answers is not another one replaced");
+      page->setPath({"/0", "/2", "/1"});
+      answer("/new");
+      check(page->path() == std::vector<std::string>({"/0", "/2", "/new"}), "and one that has moved is replaced where it is");
+      page->list().setSelectedRow(0);
+      click(router, centreOf(page->changeButton()));
+    }
+    page.reset();
+    answer(a);
+    check(!page, change ? "Change... answered when the list has gone is ignored" : "and so is + answered late");
+  }
+  fs::remove_all(base, ec);
 }
 
 void testHandlersThatDelete() {
@@ -2046,6 +2983,118 @@ void testTextFields() {
   testTyping<TextEditor>("TextEditor");
   testTyping<TextArea>("TextArea");
 
+  {
+    TextEditor line;
+    line.replaceInputRange(0, 0, {'a', '\r', '\n', 'b', '\r', 'c', '\n', '\n', 'd'});
+    check(line.getText() == "a b c  d", "one line: each break is a space, CR LF being one");
+    line.setAllowedCharacters("ab");
+    line.setAccessibleText("a\r\nb");
+    check(line.getText() == "ab", "and none where a space is not allowed");
+  }
+
+  // A field that was never given a font: nothing is laid out to ask where the
+  // caret goes, and it is typed in all the same.
+  const auto withoutFont = [](auto& field, const char* what) {
+    const std::string text = "one two\nsix";
+    const int size = (int) text.size();
+    const auto pressed = [&](int from, int code, bool word = false) {
+      field.setText(text);
+      field.setInputSelection((size_t) from, (size_t) from);
+      KeyPress k;
+      k.keyCode = code;
+      k.ctrlDown = word;
+      field.keyPressed(k);
+    };
+    bool moves = true, deletes = true;
+    for (int i = 0; i <= size; ++i) {
+      const int on = (std::min)(i + 1, size), back = (std::max)(i - 1, 0);
+      pressed(i, KeyPress::Right);
+      moves = moves && field.caretPosition() == on;
+      pressed(i, KeyPress::Left);
+      moves = moves && field.caretPosition() == back;
+    }
+    check(moves, (std::string(what) + ": with no font the arrows go a character at a time").c_str());
+    if (!moves) return; // Delete would take a range that ends before it begins
+    for (int i = 0; i <= size; ++i) {
+      pressed(i, KeyPress::Delete);
+      std::string want = text;
+      if (i < size) want.erase((size_t) i, 1);
+      deletes = deletes && field.getText() == want;
+      pressed(i, KeyPress::Backspace);
+      want = text;
+      if (i > 0) want.erase((size_t) i - 1, 1);
+      deletes = deletes && field.getText() == want;
+    }
+#if !defined(__APPLE__) // where a word is Option's
+    pressed(6, KeyPress::Backspace, true);
+    deletes = deletes && field.getText() == "one o\nsix";
+#endif
+    check(deletes, (std::string(what) + ": and Delete and Backspace take one, or a word").c_str());
+  };
+  {
+    TextEditor single;
+    single.setBounds({0.0f, 0.0f, 200.0f, 24.0f});
+    withoutFont(single, "TextEditor");
+    TextArea several;
+    several.setBounds({0.0f, 0.0f, 200.0f, 100.0f});
+    withoutFont(several, "TextArea");
+  }
+
+  if (g_font.typeface()) {
+    // Typed past its right edge, a field shows its end and the caret after it.
+    // The caret was drawn on the edge itself, all of it outside.
+    struct CaretSeen : LookAndFeel {
+      Rect caret;
+      void drawTextEditorCaret(Graphics& g, const Rect& area) override {
+        caret = area;
+        LookAndFeel::drawTextEditorCaret(g, area);
+      }
+    } look;
+    Component root;
+    root.setBounds({0.0f, 0.0f, 200.0f, 40.0f});
+    MouseRouter router(root);
+    TextEditor name;
+    name.setFont(g_font);
+    name.setBounds({0.0f, 0.0f, 120.0f, 24.0f});
+    name.setLookAndFeel(&look);
+    root.addChild(&name);
+    router.setFocus(&name);
+    bool inside = true;
+    for (int typed = 0; typed < 40; ++typed) {
+      type(router, 'm');
+      look.caret = Rect();
+      render(root);
+      inside = inside && look.caret.w > 0.0f && look.caret.right() <= 120.0f - TextEditor::kPadding + 0.001f;
+    }
+    check(inside && name.scrollOffset() > 0.0f, "the caret at the end of a text longer than the field is inside it");
+    press(router, KeyPress::Home);
+    render(root);
+    check(name.scrollOffset() == 0.0f && look.caret.x == TextEditor::kPadding, "and at the start of it as well");
+  }
+
+  if (g_font.typeface()) {
+    // A click past the end of a text that ends in a space, to carry on typing.
+    Component root;
+    root.setBounds({0.0f, 0.0f, 400.0f, 200.0f});
+    MouseRouter router(root);
+    TextArea notes;
+    notes.setFont(g_font);
+    notes.setBounds({0.0f, 0.0f, 400.0f, 200.0f});
+    root.addChild(&notes);
+    const auto typedAfterClick = [&](const char* text, size_t onLineOf) {
+      notes.setText(text);
+      const Rect line = notes.inputCharacterBounds(onLineOf);
+      click(router, {390.0f, line.centre().y});
+      typeText(router, "world");
+      return notes.getText();
+    };
+    check(typedAfterClick("hello ", 0) == "hello world" && typedAfterClick("hello  ", 0) == "hello  world" &&
+              typedAfterClick("one\nhello ", 5) == "one\nhello world",
+          "a click past the end of a text that ends in a space goes after it");
+    check(typedAfterClick("hello \nbye", 0) == "hello world\nbye" && typedAfterClick("hello \n", 0) == "hello world\n",
+          "and past a line with another after it, before the break");
+  }
+
   std::printf("TextArea: selecting by words and paragraphs\n");
   TextArea notes;
   notes.setFont(g_font);
@@ -2089,6 +3138,41 @@ void testTextFields() {
   notes.setMaxLength(12);
   notes.replaceInputRange(0, 0, std::vector<uint32_t>(50, 'x'));
   check(notes.getText() == "xxxxab c\nd\ne", "and no more than the limit has room for");
+}
+
+/** Return, in a ValueBox whose owner takes the keyboard while it is told. */
+void testValueBoxReturn() {
+  std::printf("a value box whose handler moves the keyboard\n");
+  for (const bool accept : {false, true}) {
+    Widget root;
+    root.setFont(g_font);
+    root.setBounds({0.0f, 0.0f, 300.0f, 100.0f});
+    ValueBox box;
+    Button next("Next");
+    root.addChild(&box);
+    root.addChild(&next);
+    box.setBounds({0.0f, 0.0f, 100.0f, 24.0f});
+    next.setBounds({0.0f, 40.0f, 100.0f, 24.0f});
+    MouseRouter router(root);
+    int asked = 0;
+    bool moves = true;
+    box.onTextEntered = [&](const std::string&) {
+      ++asked;
+      if (moves) router.setFocus(&next);
+      return accept;
+    };
+    const auto enter = [&] {
+      box.beginEditing();
+      type(router, 'x');
+      press(router, KeyPress::Return);
+    };
+    enter();
+    check(asked == 1 && !box.isEditing() && router.focused() == &next,
+          accept ? "taken, it is told once, and the field closes" : "refused, it is asked once, and the field closes");
+    moves = false;
+    enter();
+    check(asked == 2 && box.isEditing() == !accept, "and the next edit is one of its own");
+  }
 }
 
 /** The Mac's habits, whichever machine this is. */
@@ -2194,13 +3278,23 @@ int main() {
   testToolbar();
   testMenuBar();
   testSidePanel();
+  testResizedUnder();
+  testReaderPresses();
   testMultiDocument();
   testKeyMappingEditor();
   testFileComponents();
   testHandlersThatDelete();
+  testFieldLeftDeletesPage();
+  testCompositionDeletes<TextEditor>("a TextEditor");
+  testCompositionDeletes<TextArea>("a TextArea");
+  testListsDeletedHalfway();
+  testTreeReplacedWhileOpening();
+  testFileListDeleted();
+  testFileFieldsDeleted();
   testHiddenFocus();
   testLongChoice();
   testTextFields();
+  testValueBoxReturn();
   testFieldKeys();
   testPressFirst();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);

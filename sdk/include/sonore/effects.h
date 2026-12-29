@@ -24,9 +24,10 @@ namespace sonore {
  * allpasses in series, per channel, with the right channel's delays offset so
  * the two decorrelate into a stereo field.
  *
- * The delay lengths are mutually prime primes at 44.1 kHz, the classic choice,
- * because common factors make the comb resonances line up and the tail rings on
- * a pitch instead of decaying evenly.
+ * The delay lengths are Freeverb's first four combs and first two allpasses,
+ * quoted at 44.1 kHz: spread by ear, so the comb resonances do not line up and
+ * the tail does not ring on one pitch. They are not coprime. For a network whose
+ * lengths are, see FdnReverb.
  */
 class Reverb {
 public:
@@ -161,7 +162,7 @@ public:
 private:
   static constexpr int kNumCombs = 4;
   static constexpr int kNumAllpasses = 2;
-  // Mutually prime lengths, in samples at 44.1 kHz.
+  // Freeverb's tunings, in samples at 44.1 kHz.
   static constexpr float kCombTuning[kNumCombs] = {1116.0f, 1188.0f, 1277.0f, 1356.0f};
   static constexpr float kAllpassTuning[kNumAllpasses] = {556.0f, 441.0f};
 
@@ -203,7 +204,6 @@ public:
    *  delay fits up to about 180 kHz and is about 42 ms at 192 kHz. */
   void prepare(const ProcessSpec& spec) {
     sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
-    lfo_.setSampleRate(sampleRate_);
     setRate(rate_);
     // The delay times glide. A delay that jumps is a click -- a 6 -> 12 ms
     // depth change stepped the output 33 times its largest natural step, and
@@ -219,7 +219,7 @@ public:
   /** The sweep from its start, the lines empty, the glides landed. There was
    *  no reset(), and prepare() kept the LFO's phase. */
   void reset() {
-    lfo_.reset();
+    lfoPhase_ = 0.0;
     depthSmooth_.snap(depthMs_);
     centreSmooth_.snap(centreMs_);
     feedback_.snap();
@@ -238,7 +238,7 @@ public:
   void setRate(T hz) {
     rate_ = hz;
     const T most = sampleRate_ * T(0.0625);
-    lfo_.setFreq(hz > most ? most : hz);
+    lfoInc_ = clampT<double>((double) hz, 0.0, (double) most) / (double) sampleRate_;
   }
   /** How far the delay swings, in ms peak to peak (6 by default): it moves
    *  between centre - depth/2 and centre + depth/2. Glides with a 50 ms
@@ -283,9 +283,11 @@ public:
     // notches of a flanger never coincide. (The first version used -sine for
     // the right side and called it quadrature: that is antiphase, and both
     // sides sit still at the same instant twice a cycle.)
-    const T turns = lfo_.phase();
-    const T phase = lfo_.sine();
+    const T turns = (T) lfoPhase_;
+    const T phase = sinTurnsT(turns);
     const T cosine = sinTurnsT(turns + T(0.25));
+    lfoPhase_ += lfoInc_;
+    if (lfoPhase_ >= 1.0) lfoPhase_ -= 1.0;
     const T dryL = left, dryR = right;
     const T depthMs = depthSmooth_.next(depthMs_), centreMs = centreSmooth_.next(centreMs_);
     const T feedback = feedback_.next();
@@ -320,7 +322,9 @@ private:
   static constexpr T kGlideMs = T(50.0);
   static constexpr T kDefaultMix = T(0.5);
   DelayLine<kChorusBuffer, T> line_[2];
-  OscillatorT<T> lfo_;
+  /** The sweep, in turns, and in double: at a hundredth of a hertz a float's
+   *  phase was up to 8 % off the rate. */
+  double lfoPhase_ = 0.0, lfoInc_ = 0.0;
   /** One mix glide per side: one shared by both stepped twice a frame. */
   DryWetMixerT<T> mixer_[2]{DryWetMixerT<T>(kDefaultMix), DryWetMixerT<T>(kDefaultMix)};
   SmoothT<T> depthSmooth_, centreSmooth_;
@@ -348,7 +352,6 @@ public:
    *  stereo. Allocation-free. */
   void prepare(const ProcessSpec& spec) {
     sampleRate_ = (T) ::sonore::detail::usableSampleRate(spec.sampleRate);
-    lfo_.setSampleRate(sampleRate_);
     setRate(rate_);
     for (int c = 0; c < 2; ++c)
       for (int s = 0; s < kStages; ++s) stage_[c][s].setSampleRate(sampleRate_);
@@ -361,7 +364,7 @@ public:
    *  no reset(), and prepare() kept the LFO's phase and the feedback: the
    *  same audio rendered twice differed by 1.7 dB of null. */
   void reset() {
-    lfo_.reset();
+    lfoPhase_ = 0.0;
     for (int c = 0; c < 2; ++c) {
       for (int s = 0; s < kStages; ++s) stage_[c][s].reset();
       fbStore_[c] = T(0.0);
@@ -379,7 +382,7 @@ public:
   void setRate(T hz) {
     rate_ = hz;
     const T most = sampleRate_ * T(0.004) < T(100.0) ? sampleRate_ * T(0.004) : T(100.0);
-    lfo_.setFreq(hz > most ? most : hz);
+    lfoInc_ = clampT<double>((double) hz, 0.0, (double) most) / (double) sampleRate_;
   }
   /** Glides over 20 ms once audio runs (see Glide). The depth sets where the
    *  sweep is, so in one sample it moved every stage's frequency at once --
@@ -403,7 +406,9 @@ public:
    *  200 Hz up to 200 x 40^depth Hz (8 kHz at depth 1), through four
    *  allpass stages spaced 10% apart. No allocation. */
   inline void process(T& left, T& right) {
-    const T lfo = lfo_.sine() * T(0.5) + T(0.5);   // 0..1
+    const T lfo = sinTurnsT((T) lfoPhase_) * T(0.5) + T(0.5);   // 0..1
+    lfoPhase_ += lfoInc_;
+    if (lfoPhase_ >= 1.0) lfoPhase_ -= 1.0;
     // Sweep logarithmically: linear frequency movement sounds like it slows
     // down at the top, because pitch is exponential.
     const T freq = T(200.0) * std::pow(T(40.0), lfo * depthGlide_.next());
@@ -434,7 +439,7 @@ private:
   static constexpr int kStages = 4;
   static constexpr T kDefaultMix = T(0.5);
   BiquadT<T> stage_[2][kStages];
-  OscillatorT<T> lfo_;
+  double lfoPhase_ = 0.0, lfoInc_ = 0.0; // the sweep, in double as the chorus's
   /** One mix glide per side: one shared by both stepped twice a frame. */
   DryWetMixerT<T> mixer_[2]{DryWetMixerT<T>(kDefaultMix), DryWetMixerT<T>(kDefaultMix)};
   T sampleRate_ = T(48000.0);

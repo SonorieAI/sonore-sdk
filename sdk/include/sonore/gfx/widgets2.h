@@ -267,11 +267,10 @@ public:
 
   /** A reader cannot see the picture: give it a name with setAccessibleName(). */
   AccessibleInfo accessibleInfo() const override {
-    AccessibleInfo info =
-        baseInfo(toggleable_ ? AccessibleRole::ToggleButton : AccessibleRole::Button);
-    if (toggleable_) info.value = toggled_ ? "on" : "off";
-    return info;
+    return buttonInfo(toggleable_, toggled_);
   }
+
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
   void mouseDown(const MouseEvent&) override {
     if (!isEnabled()) return;
@@ -419,18 +418,9 @@ public:
   std::function<void(const std::string&)> onFollow;
 
   void paint(Graphics& g) override {
-    LookAndFeel& lf = lookAndFeel();
-    g.setColour(lf.accent());
-    const Rect b = localBounds();
-    lf.drawLabel(g, b, text_, font(), Justify::Left, stateFor(false));
-    // Underlined only while hovered, which is the convention a link follows on
-    // every platform and the only thing distinguishing it from coloured text.
-    if (hovered_) {
-      const float width = font().stringWidth(text_);
-      const float baseline = b.y + b.h * 0.5f + font().lineHeight() * 0.35f;
-      g.setColour(lf.accent());
-      g.fillRect(Rect(b.x, baseline, width, 1.0f));
-    }
+    WidgetState st = stateFor(false);
+    st.hovered = hovered_;
+    lookAndFeel().drawHyperlink(g, localBounds(), text_, font(), st);
     paintFocusRing(g);
   }
 
@@ -457,13 +447,15 @@ public:
   }
 
   AccessibleInfo accessibleInfo() const override {
-    AccessibleInfo info = baseInfo(AccessibleRole::Button);
+    AccessibleInfo info = buttonInfo();
     if (info.name.empty()) info.name = text_;
     // The URL as the description, so a reader can say where it goes. A link
     // announced only by its text is one a user has to follow to find out.
     if (info.description.empty()) info.description = url_;
     return info;
   }
+
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
 private:
   void follow() {

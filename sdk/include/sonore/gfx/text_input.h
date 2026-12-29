@@ -100,7 +100,10 @@ struct TextComposition {
  */
 class TextInputTarget {
 public:
-  virtual ~TextInputTarget() = default;
+  /** Says so to a TextInputSession call in the middle of using it. */
+  virtual ~TextInputTarget() {
+    if (gone_) *gone_ = true;
+  }
 
   /** The committed text. */
   virtual const std::vector<uint32_t>& inputText() const = 0;
@@ -172,7 +175,10 @@ protected:
   virtual void compositionChanged() = 0;
 
 private:
+  friend class TextInputSession;
   TextComposition composition_;
+  /** What the innermost TextInputSession call here wants set when this goes. */
+  bool* gone_ = nullptr;
 };
 
 /**
@@ -569,8 +575,13 @@ public:
     size_t from = 0, to = 0;
     replacedRange(t, replacement, &from, &to);
     t.clearComposition();
-    if (from != to) t.replaceInputRange(from, to, {});
-    else t.setInputSelection(from, from);
+    if (from != to) {
+      Watch watch(t);
+      t.replaceInputRange(from, to, {});
+      if (watch.gone) return true;
+    } else {
+      t.setInputSelection(from, from);
+    }
     if (text.empty()) return true;
 
     TextComposition c;
@@ -683,12 +694,17 @@ public:
    * XIMPreeditDrawCallback: replace `length` characters of the composition at
    * `first` with `inserted` (none for a pure deletion), and put the caret at
    * `caret`. Out-of-range positions are clamped rather than trusted -- they
-   * come from another process.
+   * come from another process. Starting one over a selection removes that,
+   * and the field may be deleted on reporting it.
    */
   static void preeditDraw(TextInputTarget& t, size_t first, size_t length,
                           const std::vector<uint32_t>* inserted, size_t caret) {
     if (t.isInputReadOnly()) return;
-    if (!t.composition().isActive()) preeditStart(t);
+    if (!t.composition().isActive()) {
+      Watch watch(t);
+      preeditStart(t);
+      if (watch.gone) return;
+    }
     TextComposition c = t.composition();
     first = (std::min)(first, c.text.size());
     length = (std::min)(length, c.text.size() - first);
@@ -755,6 +771,25 @@ public:
   static void preeditDone(TextInputTarget& t) { t.clearComposition(); }
 
 private:
+  /**
+   * "Was the field destroyed while it was being edited?" An edit is reported
+   * to the field's owner, who may delete it, and a target is not a Component
+   * that a DeletionWatch could be put on. One inside another passes it on.
+   */
+  struct Watch {
+    explicit Watch(TextInputTarget& t) : target(t), outer(t.gone_) { t.gone_ = &gone; }
+    ~Watch() {
+      if (!gone) target.gone_ = outer;
+      else if (outer) *outer = true;
+    }
+    Watch(const Watch&) = delete;
+    Watch& operator=(const Watch&) = delete;
+
+    TextInputTarget& target;
+    bool* outer;
+    bool gone = false;
+  };
+
   static size_t clampIndex(size_t i, size_t n) { return i < n ? i : n; }
 
   /** Control characters are not composed text: an input method has no reason

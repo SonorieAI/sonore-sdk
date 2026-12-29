@@ -47,6 +47,7 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -71,7 +72,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <fcntl.h>
 #include <io.h>
+#include <share.h>
+#include <sys/stat.h>
 #else
 #include <fcntl.h>
 #if defined(__APPLE__)
@@ -117,6 +121,38 @@ inline std::string randomHex(int digits) {
 
 inline void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
+/** `path` open to read and write, made if it is not there and never cut: in
+ *  one step. Opened as a file that is there, and made when that failed, it was
+ *  emptied when another program had held it for an instant and let go between
+ *  the two. On Windows such an instant is waited for, up to half a second. */
+inline std::FILE* openOrCreate(const char* path) {
+#if defined(_WIN32)
+  const std::wstring wide = pathio::widenPath(path);
+  int fd = -1;
+  for (int waits = 0;; ++waits) {
+    const errno_t why = _wsopen_s(&fd, wide.c_str(), _O_RDWR | _O_CREAT | _O_BINARY, _SH_DENYNO, _S_IREAD | _S_IWRITE);
+    if (why == 0) break;
+    // The same error, and for good, from a folder, a read-only file, and a
+    // folder no file may be made in: there is none there, asked twice in case
+    // it was held and then deleted.
+    const DWORD attributes = GetFileAttributesW(wide.c_str());
+    const bool forGood = attributes == INVALID_FILE_ATTRIBUTES
+                             ? GetLastError() == ERROR_FILE_NOT_FOUND && waits > 0
+                             : (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+    if (why != EACCES || forGood || waits >= 50) return nullptr;
+    sleepMs(10);
+  }
+  std::FILE* f = _fdopen(fd, "r+b");
+  if (!f) _close(fd);
+#else
+  const int fd = ::open(path, O_RDWR | O_CREAT, 0666);
+  if (fd < 0) return nullptr;
+  std::FILE* f = fdopen(fd, "r+b");
+  if (!f) ::close(fd);
+#endif
+  return f;
+}
+
 } // namespace filedetail
 
 /** The system's folder for temporary files, without a trailing separator:
@@ -139,10 +175,21 @@ class FileInputStream : public InputStream {
 public:
   /** Opens the UTF-8 `path` for reading; openedOk() says whether it
    *  opened. getTotalLength() is the size at this moment: a file that grows
-   *  while it is read keeps reporting the old size. */
+   *  while it is read keeps reporting the old size. A folder does not
+   *  open. */
   explicit FileInputStream(const std::string& path) : path_(path) {
     file_ = pathio::open(path.c_str(), "rb");
     if (!file_) return;
+#if !defined(_WIN32)
+    // fopen takes a folder here, no read of it works, and its "length" can be
+    // the largest number there is.
+    struct stat st {};
+    if (::fstat(fileno(file_), &st) == 0 && S_ISDIR(st.st_mode)) {
+      std::fclose(file_);
+      file_ = nullptr;
+      return;
+    }
+#endif
     if (filedetail::seek(file_, 0, SEEK_END)) total_ = filedetail::tell(file_);
     filedetail::seek(file_, 0, SEEK_SET);
     if (total_ < 0) total_ = 0;
@@ -166,15 +213,21 @@ public:
   bool failedToOpen() const noexcept { return file_ == nullptr; }
 
   int64_t getTotalLength() override { return total_; }
-  bool isExhausted() override { return !file_ || position_ >= total_; }
+  /** Also true once a read has come back short of the length the file had
+   *  when it was opened: the disk went away, or somebody cut the file. A
+   *  setPosition() tries again. */
+  bool isExhausted() override { return !file_ || ended_ || position_ >= total_; }
   /** In bytes from the start. setPosition() may go past the end, where
    *  reads return 0. */
   int64_t getPosition() override { return position_; }
   bool setPosition(int64_t pos) override {
     if (!file_) return false;
     if (pos < 0) pos = 0;
-    if (pos == position_) return true;
-    if (!filedetail::seek(file_, pos, SEEK_SET)) return false;
+    // One that fails leaves the stream as it was, ended if it had: a loop that
+    // skips over what it does not know went on for ever otherwise.
+    if (pos != position_ && !filedetail::seek(file_, pos, SEEK_SET)) return false;
+    if (ended_) std::clearerr(file_);
+    ended_ = false;
     position_ = pos;
     return true;
   }
@@ -182,6 +235,7 @@ public:
     if (!file_ || !dest || maxBytesToRead <= 0) return 0;
     const size_t got = std::fread(dest, 1, (size_t) maxBytesToRead, file_);
     position_ += (int64_t) got;
+    if (got < (size_t) maxBytesToRead) ended_ = true;
     return (int) got;
   }
   void skipNextBytes(int64_t numBytesToSkip) override {
@@ -199,6 +253,7 @@ private:
   std::FILE* file_ = nullptr;
   int64_t total_ = 0;
   int64_t position_ = 0;
+  bool ended_ = false;
 };
 
 /** A file, written as a stream. An existing file is opened at its END -- see
@@ -206,17 +261,15 @@ private:
 class FileOutputStream : public OutputStream {
 public:
   /** Opens the UTF-8 `path` for writing, positioned at the end of what is
-   *  there, or creates it; openedOk() says whether either worked. */
-  explicit FileOutputStream(const std::string& path) : path_(path) {
-    file_ = pathio::open(path.c_str(), "r+b"); // existing, untouched
-    if (!file_) file_ = pathio::open(path.c_str(), "w+b");
+   *  there, or creates it; openedOk() says whether either worked. On Windows
+   *  a file another program has open to itself is waited for, up to half a
+   *  second. */
+  explicit FileOutputStream(const std::string& path) : path_(path), file_(filedetail::openOrCreate(path.c_str())) {
     if (file_ && filedetail::seek(file_, 0, SEEK_END)) position_ = filedetail::tell(file_);
   }
   /** Flushes and closes the file. A failure while writing out the last
-   *  buffered bytes is not reported. */
-  ~FileOutputStream() override {
-    if (file_) std::fclose(file_);
-  }
+   *  buffered bytes is not reported: call close() first where it matters. */
+  ~FileOutputStream() override { close(); }
   ///@{
   /** Not copyable: the stream owns an open file. */
   FileOutputStream(const FileOutputStream&) = delete;
@@ -225,6 +278,17 @@ public:
 
   /** The path as given to the constructor. */
   const std::string& getFile() const noexcept { return path_; }
+  /** Closes the file, ahead of the destructor. True when it had opened and
+   *  every byte written to it was taken, as flush() says, and closing it
+   *  reported no error: a network share or a disk quota may refuse only then.
+   *  The stream is as one that did not open afterwards. */
+  bool close() {
+    if (!file_) return false;
+    const bool written = flush();
+    const bool closed = std::fclose(file_) == 0;
+    file_ = nullptr;
+    return written && closed;
+  }
   /** True when the file opened or was created. Writes to a stream that did
    *  not open return false. */
   bool openedOk() const noexcept { return file_ != nullptr; }
@@ -235,8 +299,7 @@ public:
    *  END, where this cuts nothing: to replace a file's contents rather than
    *  append to them, setPosition(0) first. */
   bool truncate() {
-    if (!file_) return false;
-    std::fflush(file_);
+    if (!file_ || !writeOutBuffer()) return false;
 #if defined(_WIN32)
     return _chsize_s(_fileno(file_), position_) == 0;
 #else
@@ -244,9 +307,10 @@ public:
 #endif
   }
 
-  void flush() override {
-    if (file_) std::fflush(file_);
-  }
+  /** True when the system has taken every byte written to this stream.
+   *  Once a write has failed, or its bytes could not leave the buffer, this
+   *  stays false: the file has a hole in it whatever is written later. */
+  bool flush() override { return file_ && writeOutBuffer() && !failed_; }
   /** In bytes from the start of the file. */
   int64_t getPosition() override { return position_; }
   /** Moves the write position; false when the file did not open, `pos` is
@@ -254,6 +318,8 @@ public:
    *  write there extends the file. */
   bool setPosition(int64_t pos) override {
     if (!file_ || pos < 0) return false;
+    // A seek empties the buffer too, and would lose the reason it failed.
+    if (!writeOutBuffer()) return false;
     if (!filedetail::seek(file_, pos, SEEK_SET)) return false;
     position_ = pos;
     return true;
@@ -263,13 +329,24 @@ public:
     if (!file_ || !data) return false;
     const size_t done = std::fwrite(data, 1, n, file_);
     position_ += (int64_t) done;
+    if (done != n) failed_ = true;
     return done == n;
   }
 
 private:
+  /** fwrite only fills the C library's buffer; a full disk refuses here. The
+   *  library may drop what it could not write and answer yes the next time,
+   *  so the failure is remembered. */
+  bool writeOutBuffer() {
+    if (std::fflush(file_) == 0) return true;
+    failed_ = true;
+    return false;
+  }
+
   std::string path_;
   std::FILE* file_ = nullptr;
   int64_t position_ = 0;
+  bool failed_ = false;
 };
 
 /** A file as an InputSource: reopened for each stream asked of it. */
@@ -325,6 +402,10 @@ private:
  * one was. Written beside the target and renamed over it, the target is
  * either the old file or the new one, never half of each: the rename is
  * atomic on one volume on every platform here.
+ *
+ * Swap only a file that was written: a full disk shows when the stream is
+ * flushed or closed, not when it is written to. Check
+ * FileOutputStream::close(), then call overwriteTargetFileWithTemporary().
  *
  * The temporary file is deleted when this is destroyed, if it is still there.
  */

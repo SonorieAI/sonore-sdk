@@ -729,7 +729,7 @@ const MAP = [
   // paper's property, not the code's.
   ["dsp", "(the reference has no delay machine)",
    "delay.h: StereoDelay -- two lines, filtered feedback, ping-pong, modulation, tempo sync; " +
-   "a time change is a queued equal-power crossfade or a slew-capped glide, never a click",
+   "a time change is a queued equal-gain crossfade or a slew-capped glide, never a click",
    "class StereoDelay"],
   ["dsp", "(the reference has no hysteresis)",
    "tape.h: JilesAtherton -- the ferromagnetic loop, RK4 per sample at 2x with sub-steps, " +
@@ -744,8 +744,8 @@ const MAP = [
    "bias in the loop (bisection), grid conduction, unity and upright by default",
    "class TubeStage"],
   ["dsp", "(the reference has no tone stack)",
-   "ToneStack: the '59 Bassman network from Yeh & Smith's symbolic solution, bilinear into a " +
-   "third-order section in double, equal to the circuit at every pre-warped frequency",
+   "ToneStack: the '59 Bassman network from Yeh & Smith's symbolic solution, its bilinear " +
+   "transform run on the three capacitors' voltages, equal to the circuit at every pre-warped frequency",
    "class ToneStack"],
   ["dsp", "(the reference has only a two-way crossover)",
    "crossover.h: MultibandSplitter -- 2..8 bands that SUM FLAT, every band carrying the " +
@@ -3058,9 +3058,10 @@ const MAP = [
    "abs; evaluated in a RelativeScope.\n" +
    "      Cycles are detected, not looped on: a marker defined through itself " +
    "fails with the chain named (\"m1 -> m2 -> m3 -> m1\"), and a positioner " +
-   "re-entered while applying stops and flags every positioner in the loop " +
-   "(hasCycle) unless its answer has not changed -- so x from one component " +
-   "and y from the other converges and is not a cycle. The evaluator is " +
+   "re-entered while applying applies again if its answer has changed, and " +
+   "flags every positioner in the loop (hasCycle) only when that does not " +
+   "settle in a few rounds -- so x from one component and y from the other " +
+   "converges and is not a cycle. The evaluator is " +
    "detail::RelativeExpression, written here because the SDK has no general " +
    "Expression class: a bounded recursive-descent parser (length and depth " +
    "capped, numbers parsed without the C locale, non-finite ones refused) " +
@@ -3252,15 +3253,15 @@ const MAP = [
    "speaks XEmbed as the embedder: a socket window, the client reparented in " +
    "and told XEMBED_EMBEDDED_NOTIFY, activation and focus, given the keys, kept " +
    "to the socket's size -- or a socket id handed to another process to embed into. " +
-   "UIViewComponent and AndroidViewComponent are not built: this SDK has no iOS " +
-   "or Android target.\n" +
+   "UIViewComponent and AndroidViewComponent are not built: nothing embeds a " +
+   "platform view in the iOS and Android peers.\n" +
    "      RUN on Windows: a foreign HWND parented, moved, sized, hidden with an " +
    "ancestor and released; the WebBrowser control created, in-place active, " +
    "reached through IWebBrowser2, moved, mouse-disabled and deleted, and a " +
    "CLSID naming nothing failing cleanly. RUN on Linux against an X server, " +
    "with a second connection as the client: handed over and coming by itself, " +
    "shown as its _XEMBED_INFO says, typed into, taken along to another window, " +
-   "kept when the window closes, and gone at any moment. RUN on macOS: an " +
+   "kept when the window or a plugin's editor closes, and gone at any moment. RUN on macOS: an " +
    "NSView placed, hidden with an ancestor, taken along to another window, out " +
    "of one that closes, sized to fit, and in a parent of either orientation",
    "class HWNDComponent"],
@@ -4913,7 +4914,7 @@ const MAP = [
    "refunded; garbage cycles are collected by trial deletion), and string " +
    "and array length checked before allocating. A script cannot catch any of " +
    "them.\n" +
-   "      Tested by sdk/tests/javascript_test.cpp: 140 scripts whose expected " +
+   "      Tested by sdk/tests/javascript_test.cpp: 164 scripts whose expected " +
    "values were each checked against node, the reference's additions, 17 " +
    "errors at their lines, native objects both ways, the limits (six endless " +
    "loops, recursion a million deep, 200,000 nested brackets, an array nested " +

@@ -1057,6 +1057,7 @@ public:
     // cannot disagree.
     backing_.setScale(openScale_);
     backing_.setDeviceSize(width, height);
+    detail::peerOpened(handle(), backing_);
 
     // Tell the desktop this window takes drops. Version 5 is what every
     // current implementation speaks; without this property no source will
@@ -1064,7 +1065,7 @@ public:
     xdnd_.intern(display_);
     {
       const unsigned long version = 5;
-      x.XChangeProperty(display_, window_, xdnd_.aware, 6 /*XA_ATOM*/, 32, 0 /*PropModeReplace*/,
+      x.XChangeProperty(display_, window_, xdnd_.aware, 4 /*XA_ATOM*/, 32, 0 /*PropModeReplace*/,
                         (const unsigned char*) &version, 1);
     }
 
@@ -1122,6 +1123,8 @@ public:
     // call into a peer that is gone the next time a server starts.
     if (display_) {
       giveKeyboardBack();
+      // Another program's window embedded in this one would go with it.
+      if (window_) detail::peerClosing(handle());
       // The host may have destroyed its window first, and ours went with it.
       // Most of what follows is then about things that are gone.
       {
@@ -1536,14 +1539,23 @@ private:
     // RGBA to BGRA, the same swap the Win32 blit does and for the same reason:
     // the rasteriser's byte order is chosen once, for the rasteriser, and each
     // platform pays for its own convention at the edge.
+    //
+    // Only the rectangle, which is all that is sent: this runs once for each
+    // that changed, and with the whole window swapped every time, eight meters
+    // cost three full repaints. The rest of the scratch buffer is old, and is
+    // written before any of it is sent.
     scratch_.resize((size_t) w * (size_t) h * 4u);
-    const uint8_t* src = bm.data();
     uint8_t* dst = scratch_.data();
-    for (size_t i = 0, n = (size_t) w * (size_t) h; i < n; ++i) {
-      dst[i * 4 + 0] = src[i * 4 + 2];
-      dst[i * 4 + 1] = src[i * 4 + 1];
-      dst[i * 4 + 2] = src[i * 4 + 0];
-      dst[i * 4 + 3] = src[i * 4 + 3];
+    for (int row = region.y; row < region.y + region.h; ++row) {
+      const size_t offset = ((size_t) row * (size_t) w + (size_t) region.x) * 4u;
+      const uint8_t* from = bm.data() + offset;
+      uint8_t* to = dst + offset;
+      for (size_t i = 0, n = (size_t) region.w; i < n; ++i) {
+        to[i * 4 + 0] = from[i * 4 + 2];
+        to[i * 4 + 1] = from[i * 4 + 1];
+        to[i * 4 + 2] = from[i * 4 + 0];
+        to[i * 4 + 3] = from[i * 4 + 3];
+      }
     }
 
     if (!image_ || image_->width != w || image_->height != h) {
@@ -2125,21 +2137,25 @@ private:
    * whole programs, and every key goes to the host. A click in a text field
    * brought a caret and no letters. Taken for more than that it would be the
    * host's shortcuts that stopped, so it goes back when the caret does.
+   *
+   * Taken once, and not again behind the back of a user who has gone to the
+   * host with the caret still here -- until they press in this window, which is
+   * `pressed`: a field clicked a second time had its caret and no letters.
    */
-  void syncKeyboardFocus() {
+  void syncKeyboardFocus(bool pressed = false) {
     if (!isOpen() || isPopup_ || !router_) return;
     const TextInputTarget* target = focusedTextInputTarget(router_);
     if (!target || target->isInputReadOnly()) {
       giveKeyboardBack();
       return;
     }
-    if (tookKeyboard_) return;
+    if (tookKeyboard_ && !pressed) return;
     const x11::XlibApi& x = x11::xlib();
     ::Window had = 0;
     int revert = 0;
     const x11::ErrorTrap trap(display_); // not on screen yet is an error here
     x.XGetInputFocus(display_, &had, &revert);
-    if (had == window_) return; // a window of our own, which the desktop gave it to
+    if (had == window_) return; // still here, or a window of our own, which the desktop gave it to
     keyboardFrom_ = had;
     tookKeyboard_ = true;
     x.XSetInputFocus(display_, window_, RevertToParent, CurrentTime);
@@ -2195,6 +2211,9 @@ private:
         // us to close. From here isOpen() is false and everything that draws or
         // resizes does nothing; close() tidies up the rest.
         else if (event.xdestroywindow.window == window_) {
+          // Said now, while it still has its id: the next window the server
+          // makes can have the same one.
+          detail::peerClosing(handle());
           window_ = 0;
           forgetDrag();
         }
@@ -2254,6 +2273,7 @@ private:
         // still arrives -- which is exactly what SetCapture buys on Windows.
         router.mouseDown(pointOf(b.x, b.y), clicks_, shiftHeld(b.state),
                            ctrlHeld(b.state), altHeld(b.state));
+        if (session->open) syncKeyboardFocus(/*pressed=*/true);
         settled(this, session);
         return;
       }
@@ -2853,7 +2873,9 @@ private:
   static int preeditStartProc(::XIC, ::XPointer client, ::XPointer) {
     NativeWindowX11* self = peerOf(client);
     if (TextInputTarget* target = self ? self->preeditTarget() : nullptr) {
+      const std::shared_ptr<WindowSession> hold = self->session_; // as in preeditDrawProc
       TextInputSession::preeditStart(*target);
+      if (hold && !hold->open) return -1;
       self->preeditActive_ = true;
       self->preeditFeedback_.clear();
       self->renderIfDirty();
@@ -2900,9 +2922,15 @@ private:
     for (size_t i = 0; text && text->feedback && i < added.size() && i < text->length; ++i)
       added[i] = text->feedback[i];
     feedback.insert(feedback.begin() + (std::ptrdiff_t) from, added.begin(), added.end());
+    // Typed over a selection, it is reported as an edit, whose handler may
+    // close the window or delete the field: asked again which there is.
+    const std::shared_ptr<WindowSession> hold = self->session_;
     TextInputSession::preeditDraw(*target, first, length, hasCharacters ? &inserted : nullptr, caret);
-    self->preeditActive_ = target->composition().isActive();
-    applyClauseAndCaret(self, *target, caret);
+    if (hold && !hold->open) return;
+    target = self->preeditTarget();
+    self->preeditActive_ = target && target->composition().isActive();
+    if (target) applyClauseAndCaret(self, *target, caret);
+    else self->renderIfDirty();
   }
 
   static void applyClauseAndCaret(NativeWindowX11* self, TextInputTarget& target, size_t caret) {
@@ -2934,7 +2962,9 @@ private:
     self->icFocused_ = false;
     self->preeditActive_ = false;
     self->preeditFeedback_.clear();
+    const std::shared_ptr<WindowSession> hold = self->session_; // the commit may close the window
     if (TextInputTarget* target = focusedTextInputTarget(self->router_)) target->commitComposition();
+    if (hold && !hold->open) return;
     const x11::XlibApi& x = x11::xlib();
     std::string status = "the input method server went away";
     if (x.XRegisterIMInstantiateCallback &&

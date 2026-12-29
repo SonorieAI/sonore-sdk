@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -311,7 +312,12 @@ public:
     /** Zero turns the limiter off. */
     double maxEventsPerMinute = 600.0;
     /** Where unsent events wait between sessions. Empty: they are dropped at
-     *  shutdown, and nothing is written to disk at all. */
+     *  shutdown, and nothing is written to disk at all.
+     *
+     *  Several copies of a plugin may name the same file, in two hosts at once
+     *  say: what each leaves is added to what is there. One that stops at the
+     *  very instant another starts or stops can still lose its events, or have
+     *  them sent twice. */
     std::string unsentEventsFile;
   };
 
@@ -368,9 +374,9 @@ public:
   }
 
   /**
-   * Restore what an earlier session left unsent, then start the thread. The
-   * first batch goes out one batch period from now. False if it was already
-   * running.
+   * Restore what an earlier session, or an earlier stop in this one, left
+   * unsent, then start the thread. The first batch goes out one batch period
+   * from now. False if it was already running.
    */
   bool startAnalyticsThread() {
     std::lock_guard<std::mutex> control(controlMutex_);
@@ -404,10 +410,17 @@ public:
   void stopAnalyticsThread() {
     std::lock_guard<std::mutex> control(controlMutex_);
     stopThreadOnly();
+    {
+      // Nothing of its own to add: what the file holds, an earlier session's
+      // or this one's last stop, stays there untouched.
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (queue_.empty()) return;
+    }
     std::deque<AnalyticsEvent> unsent;
     // A destination that never started never read what an EARLIER session
     // left on disk. Saving over it would lose those events, so they are read
-    // first and kept, ahead of this session's.
+    // first and kept, ahead of this session's. So are those a stop of its own
+    // saved, when more were logged since and it was not started again.
     if (!restoredFromDisk_) {
       restoredFromDisk_ = true;
       restoreUnloggedEvents(unsent);
@@ -421,8 +434,12 @@ public:
         ++counters_.droppedQueueFull;
       }
     }
-    if (unsent.empty()) return; // nothing to keep, and nothing on disk this has not already read
+    if (unsent.empty()) return; // a send on another thread took the last of them
     if (saveUnloggedEvents(unsent)) {
+      // On disk and no longer in the queue: the next start reads them back.
+      // Left true, that start found nothing and the next stop wrote its own
+      // events over them.
+      restoredFromDisk_ = false;
       std::lock_guard<std::mutex> lock(mutex_);
       counters_.saved += unsent.size();
     } else {
@@ -477,6 +494,7 @@ public:
 
     std::lock_guard<std::mutex> lock(mutex_);
     sending_ = false;
+    wakeup_.notify_all(); // the thread, if it was waiting for this send
     inFlight_ = 0;
     const double now = clock_();
     if (delivered) {
@@ -620,9 +638,10 @@ protected:
    *  this is called; the batch it was sending is saved with the rest. */
   virtual void stopLoggingEvents() {}
 
-  /** Keep unsent events until the next session. The default writes
-   *  Settings::unsentEventsFile (and removes it when there is nothing to
-   *  keep). Return false if they could not be kept. */
+  /** Keep unsent events until the next start, in this session or a later
+   *  one. The default writes Settings::unsentEventsFile (and removes it when
+   *  there is nothing to keep), after the events that are in it. Return false
+   *  if they could not be kept. */
   virtual bool saveUnloggedEvents(const std::deque<AnalyticsEvent>& events) {
     const std::string& path = settings_.unsentEventsFile;
     if (path.empty()) return events.empty();
@@ -630,24 +649,54 @@ protected:
       pathio::remove(path.c_str());
       return true;
     }
-    // Written beside and swapped in, waiting out a reader on Windows. This
-    // removed the old file and renamed a .tmp over its name: with the old one
-    // open elsewhere neither worked there, and the session's events were lost.
-    const std::string text = serialiseEvents(events);
-    return pathio::writeWhole(path.c_str(), text.data(), text.size());
+    // A file that somebody else keeps open is left to them, for the other name
+    // the next start looks under.
+    const std::string candidates[2] = {path, path + ".tmp"};
+    for (const std::string& file : candidates) {
+      bool held = false;
+      std::string there;
+      readFile(file, there, &held);
+      if (held) continue;
+      // What is in it by now was never here: another copy of the plugin has
+      // stopped since this one started, or it could not be taken out. Written
+      // over, it was lost.
+      std::deque<AnalyticsEvent> all;
+      parseEvents(there, all, settings_.maxQueuedEvents);
+      all.insert(all.end(), events.begin(), events.end());
+      size_t dropped = 0;
+      for (; all.size() > settings_.maxQueuedEvents; ++dropped) all.pop_front();
+      // Written beside and swapped in, waiting out a reader on Windows. This
+      // removed the old file and renamed a .tmp over its name: with the old one
+      // open elsewhere neither worked there, and the session's events were lost.
+      const std::string text = serialiseEvents(all);
+      if (!pathio::writeWhole(file.c_str(), text.data(), text.size())) continue;
+      std::lock_guard<std::mutex> lock(mutex_);
+      counters_.droppedQueueFull += dropped;
+      return true;
+    }
+    return false;
   }
 
-  /** The default reads Settings::unsentEventsFile (or the .tmp an earlier version left in a crash)
-   *  and deletes it: events are restored once, then they are the queue's. */
+  /** The default reads Settings::unsentEventsFile (and the .tmp beside it, see
+   *  saveUnloggedEvents) and deletes it: events are restored once, then they
+   *  are the queue's. A file that cannot be read or deleted just now is left as
+   *  it is, for a later start.
+   *  Called by the first start or stop, and again by the next one after each
+   *  saveUnloggedEvents() that returned true. */
   virtual void restoreUnloggedEvents(std::deque<AnalyticsEvent>& into) {
     const std::string& path = settings_.unsentEventsFile;
     if (path.empty()) return;
     const std::string candidates[2] = {path, path + ".tmp"};
     for (const std::string& file : candidates) {
       std::string text;
-      if (!readFile(file, text)) continue;
-      parseEvents(text, into, settings_.maxQueuedEvents);
-      pathio::remove(file.c_str());
+      // The queue's once the file is gone. Read and left there, they were sent
+      // again by the next session.
+      if (!readFile(file, text) || !removeSettled(file)) continue;
+      // Each file to its own end: the two may hold more than the queue does,
+      // and what goes then is the oldest, which the caller counts.
+      std::deque<AnalyticsEvent> found;
+      parseEvents(text, found, settings_.maxQueuedEvents);
+      into.insert(into.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
     }
   }
 
@@ -691,6 +740,13 @@ private:
   void run() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stopRequested_) {
+      if (sending_) {
+        // Another thread's processPendingEvents(). The next send is not due
+        // until that one is over, and its time is still the last one's, in the
+        // past: without a wait this loop spun for as long as the send took.
+        wakeup_.wait_for(lock, std::chrono::milliseconds(250));
+        continue;
+      }
       const double wait = nextAttempt_ - clock_();
       if (wait > 0.0) {
         // Re-read the clock at least four times a second rather than trusting
@@ -763,8 +819,12 @@ private:
            parametersFromJson(v["userProperties"], e.userProperties);
   }
 
-  static bool readFile(const std::string& path, std::string& out) {
-    std::FILE* f = pathio::open(path.c_str(), "rb");
+  /** `held`: it is there, and somebody has it open and lets nobody else. A
+   *  scanner or a backup does, and that was taken for "no file". */
+  static bool readFile(const std::string& path, std::string& out, bool* held = nullptr) {
+    bool exists = false;
+    std::FILE* f = pathio::openSettled(path.c_str(), &exists);
+    if (held) *held = !f && exists;
     if (!f) return false;
     char chunk[16384];
     size_t got = 0;
@@ -775,6 +835,20 @@ private:
     }
     std::fclose(f);
     return !out.empty();
+  }
+
+  /** Deletes it, waiting as openSettled() does for one that is held. False
+   *  when it is still there, or another copy of the plugin was first. */
+  static bool removeSettled(const std::string& path) {
+#if defined(_WIN32)
+    for (int tries = 0; tries < 50; ++tries) {
+      errno = 0;
+      if (pathio::remove(path.c_str()) == 0) return true;
+      if (errno != EACCES) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+#endif
+    return pathio::remove(path.c_str()) == 0;
   }
 
   const Settings settings_;
@@ -792,8 +866,8 @@ private:
   double nextAttempt_ = 0.0;
   double retryDelaySeconds_ = 1.0;
   size_t inFlight_ = 0;
-  /** The file is read ONCE per destination, by whichever of start and stop
-   *  comes first; after that its events are in the queue. */
+  /** What is on disk is in the queue. The file is read by whichever of start
+   *  and stop comes first, and again after a stop that saved to it. */
   bool restoredFromDisk_ = false;
   bool sending_ = false;
   bool stopRequested_ = false;

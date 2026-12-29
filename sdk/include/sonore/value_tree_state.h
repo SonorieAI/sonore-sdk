@@ -91,6 +91,30 @@
 // letting the listener answer a half-restored state undid a mode switch to
 // the reset gain rather than the user's. Undo and redo are refused while an
 // edit is under way, as they are while a gesture is open.
+//
+// ── A state that is loaded wins ─────────────────────────────────────────────
+//
+// The same holds for a session and for a preset. A mode that resets a gain
+// answered the restored mode, wrote over the gain saved with it, and sent the
+// reset to the host: the session came back without its gain. So a listener's
+// write is dropped when it is to a parameter that replaceState() or
+// editWholeState() restores -- they restore every one -- or that the host
+// itself has moved since the last tick, and where two linked parameters are
+// both automated, each follows its own lane. The first tick after
+// connectToHost(), or after a state was loaded, takes over everything the host
+// has, so nothing is written then: opening the editor must not change the
+// sound. On any other, a write to a parameter the host left alone goes through
+// and reaches the host, as ever.
+//
+// On a tick the object sees only what moved. Told of a session through the
+// tick alone, it cannot tell a saved gain that equals the present one from a
+// gain the session has nothing to say of, and the mode resets it. A plugin
+// with listeners like that saves copyState() and calls replaceState() from
+// its loadState(), as a ported one does, and every value is kept.
+//
+// What the host moves is not an undo step, and neither is what listeners do in
+// answer to it: automation of one parameter linked to another filled the
+// history with steps nobody made, and the first of them threw away redo.
 #pragma once
 
 #include <algorithm>
@@ -99,6 +123,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -731,9 +756,11 @@ public:
      *  Called for an edit made here, an undo or redo, a state restore, and a
      *  change from the host once dispatchPendingChanges() or syncFromHost()
      *  delivers it; never for a value that did not change. A listener may
-     *  edit parameters -- the edit joins the step under way, and during an
-     *  undo or redo is not recorded (see the file comment) -- and may add or
-     *  remove listeners, itself included. */
+     *  edit parameters -- the edit joins the step under way, and is not
+     *  recorded when it answers an undo, a redo or the host -- and may add or
+     *  remove listeners, itself included. A write to a parameter that is
+     *  being restored, or that the host has just moved, is dropped: see the
+     *  file comment. */
     virtual void parameterChanged(const std::string& parameterID, float newValue) = 0;
     /** The host's mark for `parameterID` changed; indicationOf() has it. Heard
      *  from syncFromHost(). */
@@ -793,6 +820,9 @@ public:
     open_.assign(params_.size(), 0);
     touched_.assign(params_.size(), 0);
     restoreSet_.assign(params_.size(), 0);
+    untold_.assign(params_.size(), 0);
+    hostMoved_.assign(params_.size(), 0);
+    hostHad_.assign(params_.size(), std::numeric_limits<float>::quiet_NaN());
     pendingWords_ = (params_.size() + 31) / 32;
     pending_.reset(new std::atomic<uint32_t>[pendingWords_ > 0 ? pendingWords_ : 1]);
     for (size_t w = 0; w < (pendingWords_ > 0 ? pendingWords_ : 1); ++w)
@@ -933,8 +963,13 @@ public:
   // ── The host ─────────────────────────────────────────────────────────────
 
   /** [message-thread] From now on every edit made here reaches the real
-   *  parameter, and syncFromHost() reads it back. */
-  void connectToHost(HostLink link) { link_ = std::move(link); }
+   *  parameter, and syncFromHost() reads it back. The first syncFromHost()
+   *  takes every value as the host has it: what listeners write in answer to
+   *  that one is dropped. */
+  void connectToHost(HostLink link) {
+    link_ = std::move(link);
+    takeAllFromHost();
+  }
   /** [message-thread] Drop the link: edits stay here, nothing reaches a
    *  host, and syncFromHost() only dispatches what updateFromHost() stored. */
   void disconnectFromHost() { link_ = HostLink(); }
@@ -972,35 +1007,48 @@ public:
   }
 
   /** [message-thread] Tell listeners about everything updateFromHost()
-   *  changed since the last call. Call it on the UI tick. */
+   *  changed since the last call. Call it on the UI tick. What they edit in
+   *  answer is not recorded for undo, and undo() is refused meanwhile. */
   void dispatchPendingChanges() {
+    // All of it before anybody is told: a listener answering the first change
+    // must not write over one that is still to come.
+    const bool linked = (bool) link_.getParameter;
     for (size_t w = 0; w < pendingWords_; ++w) {
-      uint32_t bits = pending_[w].exchange(0, std::memory_order_acquire);
-      while (bits) {
-        unsigned b = 0;
-        while (!(bits & (1u << b))) ++b;
-        bits &= ~(1u << b);
-        const int i = (int) (w * 32 + b);
-        if (i < numParameters()) notify(i, params_[(size_t) i]->value_.load(std::memory_order_relaxed));
-      }
+      const uint32_t bits = pending_[w].exchange(0, std::memory_order_acquire);
+      for (size_t i = w * 32; bits != 0 && i < params_.size() && i < w * 32 + 32; ++i)
+        if (bits & (1u << (i & 31u))) {
+          untold_[i] = 1;
+          if (!linked) hostMoved_[i] = kMoved;
+        }
     }
+    // What the host moved, by its own word. The audio thread's values would
+    // not do: they carry the host's modulation, and may be a block behind.
+    for (size_t i = 0; linked && i < params_.size(); ++i) {
+      const RangedAudioParameter& p = *params_[i];
+      if (p.info_.readOnly) continue; // nobody can write it
+      const float v = p.legalise(link_.getParameter((int) i));
+      const float had = hostHad_[i];
+      // Not when it only hands back, rounded on its way, what it was sent.
+      if (v == had || (had == had && std::fabs(p.convertTo0to1(v) - p.convertTo0to1(had)) < 1.0e-6f)) continue;
+      if (hostMoved_[i] != kTaken) hostMoved_[i] = had == had ? kMoved : kTaken;
+      if (p.value_.load(std::memory_order_relaxed) == v) hostHad_[i] = v; // else it is still on its way
+    }
+    ++editDepth_;
+    ++answeringHost_;
+    tellUntold();
+    // Still held for the listeners around a call made from inside one.
+    if (--answeringHost_ == 0) std::fill(hostMoved_.begin(), hostMoved_.end(), (char) 0);
+    --editDepth_;
   }
 
   /** [message-thread] Read every parameter back from the host -- automation,
    *  a preset the host loaded -- and then dispatch what the audio side
    *  changed. The UI tick's one call. */
   void syncFromHost() {
-    if (link_.getParameter) {
-      for (int i = 0; i < numParameters(); ++i) {
-        RangedAudioParameter& p = *params_[(size_t) i];
-        // Reported here, it is newer than what the host was last told.
-        if (p.reported_.load(std::memory_order_relaxed)) continue;
-        const float v = p.legalise(link_.getParameter(i));
-        if (p.value_.load(std::memory_order_relaxed) == v) continue;
-        p.value_.store(v, std::memory_order_relaxed);
-        notify(i, v);
-      }
-    }
+    if (link_.getParameter)
+      for (int i = 0; i < numParameters(); ++i) // one reported here is newer than what the host was last told
+        if (!params_[(size_t) i]->reported_.load(std::memory_order_relaxed)) storeFromAudio(i, link_.getParameter(i));
+    dispatchPendingChanges();
     if (link_.indication) {
       marks_.resize(params_.size(), 0);
       for (int i = 0; i < numParameters(); ++i) {
@@ -1011,7 +1059,6 @@ public:
         tell(i, [&](Listener& l) { l.parameterIndicated(params_[(size_t) i]->id_); });
       }
     }
-    dispatchPendingChanges();
   }
 
   /** [message-thread] Ask the host for its menu -- MIDI learn, automation --
@@ -1032,7 +1079,9 @@ public:
    * An edit: legalised, stored, sent to the host, heard by listeners. Outside
    * a gesture it is an undo step of its own; inside one it is part of the
    * gesture's. Whatever listeners edit in answer is part of the same step.
-   * A NaN is no value and changes nothing.
+   * A NaN is no value and changes nothing, and nor does a listener's write to
+   * a parameter being restored or just moved by the host (see the file
+   * comment).
    */
   void setParameterValue(int index, float plain) {
     RangedAudioParameter* p = parameterAt(index);
@@ -1040,16 +1089,24 @@ public:
     // A listener answering an undo or redo, writing a parameter the step
     // puts back: the step decides that one (see the file comment).
     if (restoring_ && restoreSet_[(size_t) index]) return;
+    // Likewise one the host moved, but for a listener that corrects the very
+    // parameter it is told of. Of those taken over whole, none is written.
+    const char moved = hostMoved_[(size_t) index];
+    if (moved == kTaken || (moved == kMoved && index != telling_)) return;
     if (gestureDepth_ == 0 && editDepth_ == 0) beginStep(p->name_);
     ++editDepth_;
     const float v = p->legalise(plain);
     const bool changed = p->value_.load(std::memory_order_relaxed) != v;
     p->value_.store(v, std::memory_order_relaxed);
-    touched_[(size_t) index] = 1;
+    // Not the open gesture's, when it answers the host.
+    if (answeringHost_ == 0) touched_[(size_t) index] = 1;
     // Sent even when unchanged here: the raw value may be a tick behind the
     // host's, and an edit the user made must reach the host either way.
-    if (link_.setParameter) link_.setParameter(index, v);
-    if (changed) notify(index, v);
+    if (link_.setParameter) {
+      hostHad_[(size_t) index] = v;
+      link_.setParameter(index, v);
+    }
+    if (changed) notify(index);
     --editDepth_;
     if (gestureDepth_ == 0 && editDepth_ == 0) endStep();
   }
@@ -1085,7 +1142,7 @@ public:
     if (gestureDepth_ == 0 && editDepth_ == 0) beginStep(label);
     ++editDepth_;
     edit(state);
-    stateEdited_ = true;
+    if (answeringHost_ == 0) stateEdited_ = true;
     --editDepth_;
     if (gestureDepth_ == 0 && editDepth_ == 0) endStep();
   }
@@ -1105,7 +1162,9 @@ public:
    * `change` returns whether it worked, with `why` when it did not; a change
    * that failed records nothing. Without saveState and loadState in the link,
    * or with a gesture or another edit under way, the change still happens and
-   * is simply not undoable. What listeners do in answer to it is part of it.
+   * is simply not undoable. What listeners do in answer to it is part of it,
+   * except that every parameter stays where the change put it: a listener's
+   * write to one is dropped.
    */
   bool editWholeState(const std::string& label, const std::function<bool(std::string* why)>& change,
                       std::string* why = nullptr) {
@@ -1118,7 +1177,15 @@ public:
     wholeStep_ = undoable;
     const bool done = change(why);
     wholeStep_ = false;
-    if (done) syncFromHost();
+    if (done) {
+      // Every parameter is the loaded state's, whatever a listener says.
+      const bool was = restoring_;
+      restoring_ = true;
+      std::fill(restoreSet_.begin(), restoreSet_.end(), (char) 1);
+      syncFromHost();
+      restoring_ = was;
+      takeAllFromHost();
+    }
     --editDepth_;
     if (!done) return false;
     if (undoable) undo_->push(snapshot, label);
@@ -1151,8 +1218,10 @@ public:
    * blob's loader does with a control added since the session was saved:
    * keeping whatever the instance had would restore a state nobody saved.
    * Values are not sent to the host, which restored its own parameters from
-   * the same session. The undo history starts again here, as the reference's
-   * does: undoing past a session load into another session is not an edit.
+   * the same session. Listeners are told once every value is in place, and
+   * what they write to a parameter in answer is dropped: the session decides.
+   * The undo history starts again here, as the reference's does: undoing past
+   * a session load into another session is not an edit.
    *
    * Except when the load is itself an undoable step, or the undo or redo of
    * one: a DSP whose loadState is this call, as a processor ported from the
@@ -1163,7 +1232,11 @@ public:
    * more to undo.
    */
   void replaceState(const StateBag& bag) {
+    const bool was = restoring_;
+    restoring_ = true;
     applyState(bag, /*toHost=*/false);
+    restoring_ = was;
+    takeAllFromHost();
     if (undo_ && !wholeStep_ && !restoring_) {
       undo_->reset(serialised());
       // A drag under way when the session arrived ends as a step from HERE.
@@ -1184,8 +1257,8 @@ public:
   /** Step back, and tell the host: each restored value goes out inside a
    *  gesture of its own, so the host records it as an edit. Refused while a
    *  gesture is open -- undoing under a hand that is still dragging would be
-   *  undone again by the next mouse move -- and from a listener while an
-   *  edit, an undo or a redo is under way. */
+   *  undone again by the next mouse move -- and from a listener, whatever it
+   *  is told of. */
   bool undo() {
     if (!canUndo()) return false;
     // What the state is NOW is stored for redo, in the same kind as the step
@@ -1206,6 +1279,13 @@ public:
   }
 
 private:
+  /** The next tick treats every parameter as one the host moved. After a load
+   *  too: a block that began before it may hand over the old values yet, and
+   *  the listeners told of those answer them. */
+  void takeAllFromHost() {
+    std::fill(hostHad_.begin(), hostHad_.end(), std::numeric_limits<float>::quiet_NaN());
+  }
+
   /** The group's parameters into a layout, through the APVTS -- which the
    *  group befriends -- rather than from the nested layout class itself. */
   static void flattenGroup(AudioProcessorParameterGroup& group,
@@ -1213,8 +1293,8 @@ private:
     group.flattenInto(out, std::string());
   }
 
-  /** [audio-thread] A value into parameter `i`, and word to the listeners
-   *  when it moved. */
+  /** [audio-thread, or syncFromHost()] A value into parameter `i`, and word to
+   *  the listeners when it moved. */
   void storeFromAudio(int i, float plain) {
     RangedAudioParameter& p = *params_[(size_t) i];
     const float legal = p.legalise(plain);
@@ -1350,7 +1430,10 @@ private:
       // Every parameter is the restored state's, whatever a listener says.
       std::fill(restoreSet_.begin(), restoreSet_.end(), (char) 1);
       if (!link_.loadState || !link_.loadState(*whole, nullptr)) return false;
+      const unsigned mine = applied_;
       syncFromHost();
+      takeAllFromHost();
+      if (applied_ != mine) return true; // a listener loaded another
       state.clear();
       for (size_t i = 0; i < bag.size(); ++i) {
         const std::string& key = bag.keyAt(i);
@@ -1385,6 +1468,9 @@ private:
     }
     if (only.empty()) std::fill(restoreSet_.begin(), restoreSet_.end(), (char) 1);
     else restoreSet_ = only;
+    const unsigned mine = ++applied_;
+    // All of them before anybody is told: a listener sees the whole state, and
+    // one that loads another from inside its call replaces the whole of it.
     for (int i = 0; i < numParameters(); ++i) {
       if (!only.empty() && !only[(size_t) i]) continue;
       RangedAudioParameter& p = *params_[(size_t) i];
@@ -1396,11 +1482,14 @@ private:
       p.value_.store(v, std::memory_order_relaxed);
       if (toHost && changed && link_.setParameter) {
         if (link_.beginGesture) link_.beginGesture(i);
+        hostHad_[(size_t) i] = v;
         link_.setParameter(i, v);
         if (link_.endGesture) link_.endGesture(i);
       }
-      if (changed) notify(i, v);
+      if (changed) untold_[(size_t) i] = 1;
     }
+    tellUntold();
+    if (applied_ != mine) return; // a listener loaded another: what follows is that one's
     // The non-parameter state, likewise: a session's always, an undo step's
     // only if its edit changed it. Put back wholesale, undoing a knob also
     // undid a sample the plugin had loaded since, or the tab the user had
@@ -1414,12 +1503,29 @@ private:
     }
   }
 
+  /** Every change stored and not yet told, once: a listener that brings in
+   *  more from inside its call has told these as well when it returns. */
+  void tellUntold() {
+    for (size_t i = 0; i < untold_.size(); ++i) {
+      if (!untold_[i]) continue;
+      untold_[i] = 0;
+      notify((int) i);
+    }
+  }
+
+  /** The value as each listener is told it: one before it may have changed it
+   *  again, and the next must not be left with what it was. */
+  void notify(int index) {
+    const int was = telling_;
+    telling_ = index;
+    const RangedAudioParameter& p = *params_[(size_t) index];
+    tell(index, [&](Listener& l) { l.parameterChanged(p.id_, p.value_.load(std::memory_order_relaxed)); });
+    telling_ = was;
+  }
+
   /** Over a COPY of the list: a listener may remove itself, or another, from
    *  inside its own callback -- an attachment being destroyed in response to
    *  a change is the ordinary case. */
-  void notify(int index, float value) {
-    tell(index, [&](Listener& l) { l.parameterChanged(params_[(size_t) index]->id_, value); });
-  }
   template <typename Call>
   void tell(int index, const Call& call) {
     if (listeners_.empty()) return;
@@ -1455,9 +1561,24 @@ private:
   /** An undoable editWholeState's change is running: a replaceState inside
    *  it is that step, not a session that starts the history again. */
   bool wholeStep_ = false;
-  /** An undo or redo being applied, and the parameters it restores. */
+  /** An undo, a redo or a loaded state being applied, and the parameters it
+   *  restores. */
   bool restoring_ = false;
   std::vector<char> restoreSet_;
+  /** Counts the states applied, for one to see that another took its place. */
+  unsigned applied_ = 0;
+  /** Changed, and the listeners not told yet. */
+  std::vector<char> untold_;
+  /** The parameter listeners are being told of, or -1. */
+  int telling_ = -1;
+  /** Above zero while listeners are told of the host's changes, and what those
+   *  were, 0 for none: a listener does not write over them. */
+  int answeringHost_ = 0;
+  static constexpr char kMoved = 1, kTaken = 2; // the second at the first tick, see takeAllFromHost()
+  std::vector<char> hostMoved_;
+  /** Each parameter as the host was last known to have it, for what it moves
+   *  itself to be seen; no number before its first answer. */
+  std::vector<float> hostHad_;
   std::string pendingUndo_;
   std::string pendingLabel_;
 };

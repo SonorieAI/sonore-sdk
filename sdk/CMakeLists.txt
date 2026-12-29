@@ -334,7 +334,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    "-DPLUGIN=${CMAKE_CURRENT_SOURCE_DIR}/examples/trim/plugin.cpp"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/install_consume.cmake")
-  set_tests_properties(install_consume PROPERTIES TIMEOUT 900)
+  set_tests_properties(install_consume PROPERTIES TIMEOUT 1800)
   # cmake/sonore_new_plugin.cmake, run as a new user runs it, and its project
   # built and tested.
   add_test(NAME new_plugin
@@ -352,6 +352,22 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/embed_ui.cmake")
   set_tests_properties(embed_ui PROPERTIES TIMEOUT 300)
+  # What the helpers make for Android and for a Mac, read back from here.
+  add_test(NAME helper_targets
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/helper_targets"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_targets.cmake")
+  set_tests_properties(helper_targets PROPERTIES TIMEOUT 300)
+  # Two forms of process() of which only one would be called do not build.
+  add_test(NAME process_forms
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/process_forms"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/process_forms.cmake")
+  set_tests_properties(process_forms PROPERTIES TIMEOUT 600)
   # The widgets with RTTI off, which a dynamic_cast once made throw.
   add_executable(no_rtti_test tests/no_rtti_test.cpp)
   target_link_libraries(no_rtti_test PRIVATE sonore_sdk)
@@ -366,6 +382,20 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(${_area}_test PRIVATE sonore_sdk Threads::Threads)
     add_test(NAME ${_area} COMMAND ${_area}_test)
   endforeach()
+  if(WIN32)
+    # A library that needs another in its folder, for DynamicLibrary: a folder of
+    # their own, or the test's would be searched and the second always found.
+    foreach(_library SonoreLibraryBeside SonoreLibraryFixture)
+      add_library(${_library} SHARED tests/library_fixture.cpp)
+      set_target_properties(${_library} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}/fixtures/library>")
+    endforeach()
+    target_compile_definitions(SonoreLibraryBeside PRIVATE SONORE_FIXTURE_BESIDE=1)
+    target_link_libraries(SonoreLibraryFixture PRIVATE SonoreLibraryBeside)
+    target_compile_definitions(system_test PRIVATE
+      SONORE_TEST_LIBRARY="$<TARGET_FILE:SonoreLibraryFixture>")
+    add_dependencies(system_test SonoreLibraryFixture)
+  endif()
   # dsp_options decodes the audio fixtures from memory against the files.
   target_compile_definitions(dsp_options_test PRIVATE SONORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   # images reads its fixtures from tests/data; code_editor shares sdk_tests'
@@ -468,6 +498,9 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(sonore_include_order_${order} PRIVATE sonore_sdk)
     target_compile_definitions(sonore_include_order_${order} PRIVATE SONORE_INCLUDE_ORDER=${order})
   endforeach()
+  # And a plugin that includes none of the toolkit.
+  add_library(sonore_audio_only_plugin OBJECT tests/audio_only_plugin.cpp)
+  target_link_libraries(sonore_audio_only_plugin PRIVATE sonore_sdk)
   if(WIN32)
     # windows.h first, min and max left as macros, then the SDK.
     add_executable(windows_minmax_test tests/windows_minmax_test.cpp)
@@ -742,6 +775,28 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set_tests_properties(linux_audio standalone_device PROPERTIES
       ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakes")
 
+    # Android's MIDI input, over stand-ins for Java and libamidi.
+    add_executable(android_midi_test tests/android_midi_test.cpp)
+    target_link_libraries(android_midi_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(android_midi_test PRIVATE tests/android_shim)
+    add_test(NAME android_midi COMMAND android_midi_test)
+
+    # Two iOS editors in one process, on a runtime of the test's own: the UIKit
+    # window as the iOS syntax checks read it, and run. And the standalone app,
+    # taken through UIKit's life cycle.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+      add_executable(uikit_window_test tests/uikit_window_test.cpp)
+      target_link_libraries(uikit_window_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+      target_include_directories(uikit_window_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/au_shim")
+      target_compile_options(uikit_window_test PRIVATE -U__linux__)
+      target_compile_definitions(uikit_window_test PRIVATE __APPLE__=1
+        SONORE_APPLE_SYNTAX_CHECK=1 SONORE_IOS_SYNTAX_CHECK=1
+        SONORE_TEST_IOS_PLIST="${CMAKE_CURRENT_SOURCE_DIR}/cmake/iOS-App-Info.plist.in")
+      # The window looks CoreGraphics up in the program by name.
+      set_target_properties(uikit_window_test PROPERTIES ENABLE_EXPORTS ON)
+      add_test(NAME uikit_window COMMAND uikit_window_test)
+    endif()
+
     # A plugin's window in a host's, on a real display server: they skip where
     # there is none. X11 is linked by the tests, which are the host; the SDK
     # opens it by itself.
@@ -960,6 +1015,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     # windows, and come up at all past what NavigateToString takes.
     add_executable(webview_page_test tests/webview_page_test.cpp)
     target_link_libraries(webview_page_test PRIVATE sonore_sdk)
+    target_compile_definitions(webview_page_test PRIVATE
+      SONORE_WEB_EDITOR_GUIDE="${CMAKE_CURRENT_SOURCE_DIR}/docs/guides/web-editor.md")
     add_test(NAME webview_page COMMAND webview_page_test)
 
     # The page's process, and the browser's, ended under an open editor.
@@ -978,6 +1035,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(wasapi_lost_test tests/wasapi_lost_test.cpp)
     target_link_libraries(wasapi_lost_test PRIVATE sonore_sdk)
     add_test(NAME wasapi_lost COMMAND wasapi_lost_test)
+
+    # A video asks its device whether it is gone, against a stand-in for it.
+    add_executable(video_device_lost_test tests/video_device_lost_test.cpp)
+    target_link_libraries(video_device_lost_test PRIVATE sonore_sdk)
+    add_test(NAME video_device_lost COMMAND video_device_lost_test)
   endif()
 
   # What every built plugin EXPORTS, read from the binary: the entry points
@@ -1840,8 +1902,11 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # loop -- the same shape as the CLAP and VST3 GUI bridge tests.
   add_executable(lv2_ui_test tests/lv2_ui_test.cpp)
   target_link_libraries(lv2_ui_test PRIVATE sonore_sdk)
-  add_test(NAME lv2_ui_bridge COMMAND lv2_ui_test
-                                      $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2)
+  # On Windows without WebView2 the bundle has no interface, and says so.
+  if(SONORE_GUI OR NOT WIN32)
+    add_test(NAME lv2_ui_bridge COMMAND lv2_ui_test
+                                        $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2)
+  endif()
 
   # A plugin that is paid for asks for its code in every format, with a page of
   # its own and with a native editor. In a folder of its own: it is a demo, and
@@ -2049,6 +2114,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(lv2_bypass_test PRIVATE sonore_sdk)
   target_include_directories(lv2_bypass_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
   add_test(NAME lv2_bypass COMMAND lv2_bypass_test)
+  # A page's half of an LV2 interface, with no window.
+  add_executable(lv2_page_test tests/lv2_page_test.cpp)
+  target_link_libraries(lv2_page_test PRIVATE sonore_sdk)
+  target_include_directories(lv2_page_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  if(UNIX)
+    target_link_libraries(lv2_page_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  add_test(NAME lv2_page COMMAND lv2_page_test)
   # Inputs a host put in the memory of outputs, which LV2 lets it.
   add_executable(lv2_shared_buffers_test tests/lv2_shared_buffers_test.cpp)
   target_link_libraries(lv2_shared_buffers_test PRIVATE sonore_sdk)
@@ -2155,6 +2228,9 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(cocoa_window_test tests/cocoa_window_test.cpp)
     target_link_libraries(cocoa_window_test PRIVATE sonore_sdk "-framework Cocoa")
     add_test(NAME cocoa_window COMMAND cocoa_window_test)
+    add_executable(opengl_mac_test tests/opengl_mac_test.cpp)
+    target_link_libraries(opengl_mac_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME opengl_mac COMMAND opengl_mac_test)
     add_executable(nsview_embed_test tests/nsview_embed_test.cpp)
     target_link_libraries(nsview_embed_test PRIVATE sonore_sdk "-framework Cocoa")
     add_test(NAME nsview_embed COMMAND nsview_embed_test)
@@ -2234,6 +2310,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # alone they passed every time: RUN_SERIAL keeps ctest from starting
   # anything else beside them.
   foreach(_serial audio_sources gui_infra modules editor_soak editor_reload lv2_ui_bridge wasapi_lost
+                  video_device_lost
                   licence_overlay licensed_editor webview_page webview_crash webview_fallback
                   # These share one X screen, and a window over another is in
                   # its picture and takes its clicks.

@@ -971,6 +971,60 @@ static void testHiddenWhileHeld(::Display* poster) {
   window.close();
 }
 
+// What the window hands to XPutImage, and what is left of it for the next time.
+static int (*g_putImage)(::Display*, ::Drawable, ::GC, ::XImage*, int, int, int, int, unsigned, unsigned) = nullptr;
+static std::vector<PixelRect> g_sent;
+static int g_strayPixels = 0;
+static constexpr unsigned char kOldPixel = 0x5a;
+
+static int watchedPutImage(::Display* d, ::Drawable to, ::GC gc, ::XImage* image, int sx, int sy, int dx, int dy,
+                           unsigned w, unsigned h) {
+  g_sent.push_back(PixelRect{sx, sy, (int) w, (int) h});
+  for (int y = 0; y < image->height; ++y)
+    for (int x = 0; x < image->width; ++x) {
+      if (x >= sx && y >= sy && x < sx + (int) w && y < sy + (int) h) continue;
+      const char* p = image->data + (size_t) y * (size_t) image->bytes_per_line + (size_t) x * 4u;
+      for (int c = 0; c < 4; ++c) g_strayPixels += (unsigned char) p[c] != kOldPixel ? 1 : 0;
+    }
+  const int answer = g_putImage(d, to, gc, image, sx, sy, dx, dy, w, h);
+  std::memset(image->data, kOldPixel, (size_t) image->bytes_per_line * (size_t) image->height);
+  return answer;
+}
+
+/** Eight meters moving at once cost eight conversions of the whole window. */
+static void testSmallRepaints() {
+  std::printf("\n-- small rectangles --\n");
+  char msg[160];
+  Component page;
+  Slider a, b;
+  a.setBounds({10.0f, 10.0f, 12.0f, 60.0f});
+  b.setBounds({150.0f, 30.0f, 12.0f, 60.0f});
+  page.addChild(&a);
+  page.addChild(&b);
+  NativeWindowX11 window;
+  check(window.open(nullptr, page, 200, 100), "a window with two meters");
+  window.processEvents();
+  // The table is one per process and const to everybody else.
+  auto& x = const_cast<x11::XlibApi&>(x11::xlib());
+  g_putImage = x.XPutImage;
+  x.XPutImage = &watchedPutImage;
+  page.repaint();
+  window.renderIfDirty();
+  g_sent.clear();
+  g_strayPixels = 0;
+  a.repaint();
+  b.repaint();
+  window.renderIfDirty();
+  std::snprintf(msg, sizeof(msg), "both change, and are sent as %d rectangles", (int) g_sent.size());
+  check(g_sent.size() == 2, msg);
+  std::snprintf(msg, sizeof(msg), "with nothing beside them converted (%d bytes)", g_strayPixels);
+  check(g_strayPixels == 0, msg);
+  x.XPutImage = g_putImage;
+  window.close();
+  page.removeChild(&a);
+  page.removeChild(&b);
+}
+
 static void testMouseQueue(::Display* poster) {
   std::printf("\n-- a mouse that moves faster than the window paints --\n");
   char msg[200];
@@ -1097,6 +1151,19 @@ int main() {
   check(poster != nullptr, "the test opened its own connection");
   if (!poster) return 1;
 
+  {
+    // As the specification has it, and as a source that checks asks for it.
+    Atom type = 0;
+    int format = 0;
+    unsigned long count = 0, after = 0;
+    unsigned char* data = nullptr;
+    XGetWindowProperty(poster, wid, XInternAtom(poster, "XdndAware", 0), 0, 1, 0, XA_ATOM, &type, &format, &count,
+                       &after, &data);
+    check(type == XA_ATOM && format == 32 && count == 1 && data && *(const unsigned long*) data == 5,
+          "it says it takes drops, version 5, in a property of the type XDND gives it");
+    if (data) XFree(data);
+  }
+
   auto flushAndPump = [&]() {
     XFlush(poster);
     // Several rounds: XSendEvent goes through the server, so there is a real
@@ -1125,6 +1192,7 @@ int main() {
                 distinct);
   check(distinct >= 4, msg);
 
+  testSmallRepaints();
   testMouseQueue(poster);
   testHiddenWhileHeld(poster);
   testInsideASeeThroughHost(poster);
@@ -1758,9 +1826,7 @@ int main() {
     check(plugin.open((void*) (uintptr_t) hostWindow, page, 240, 100), "a plugin opens in a host");
     const Window pw = (Window) (uintptr_t) plugin.handle();
     Time t = 400000;
-    const auto focusAfterClick = [&](int x, int y) {
-      postButton(poster, pw, ButtonPress, Button1, x, y, 0, t += 1000);
-      postButton(poster, pw, ButtonRelease, Button1, x, y, Button1Mask, t += 10);
+    const auto focusNow = [&] {
       XFlush(poster);
       for (int i = 0; i < 40; ++i) {
         plugin.processEvents();
@@ -1771,11 +1837,23 @@ int main() {
       XGetInputFocus(poster, &has, &revert);
       return has;
     };
+    const auto focusAfterClick = [&](int x, int y) {
+      postButton(poster, pw, ButtonPress, Button1, x, y, 0, t += 1000);
+      postButton(poster, pw, ButtonRelease, Button1, x, y, Button1Mask, t += 10);
+      return focusNow();
+    };
     if (focusAfterClick(-1000, -1000) == hostWindow) {
       check(focusAfterClick(60, 70) == hostWindow, "a click on a slider leaves it with the host");
       check(focusAfterClick(60, 20) == pw, "a click in a text field brings it here");
       check(focusAfterClick(60, 70) == hostWindow, "a click away gives it back");
       check(focusAfterClick(60, 20) == pw, "and brings it again");
+      // The user plays from the host, the caret still in the field.
+      XSetInputFocus(poster, hostWindow, RevertToParent, CurrentTime);
+      check(focusNow() == hostWindow && plugin.router()->focused() == &field, "the host takes it, and keeps it");
+      check(focusAfterClick(60, 20) == pw, "until the next click in that same field");
+      check(focusAfterClick(60, 20) == pw, "or a second one");
+      check(focusAfterClick(60, 70) == hostWindow, "and a click away still gives it back");
+      check(focusAfterClick(60, 20) == pw, "and a field has it once more");
       plugin.close();
       Window has = 0;
       int revert = 0;

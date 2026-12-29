@@ -621,9 +621,9 @@ int main(int argc, char** argv) {
     const bool wrote = idle->saveState(saved);
     check(wrote && readEnv("SONORE_SPLIT_P100") == 654, "saved before it was ever prepared, the processor has it");
     idle->prepare(48000.0, 256, 2);
-    clearEnv("SONORE_SPLIT_P100");
     idle->setParameterValue(0, 0.111);
     bool loaded = idle->loadState(saved.data(), saved.size());
+    clearEnv("SONORE_SPLIT_P100"); // before the state it may have it, and does
     idle->process(io, nullptr);
     // The hidden one is moved by the controller as it is loaded.
     auto late = sonore::host::loadPlugin(found.front());

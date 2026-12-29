@@ -107,31 +107,47 @@ public:
    *  input units (0 = centred). The DC it leaves is removed on the way out. */
   void setBias(T bias) { bias_ = bias; }
   /** Compensate for the level the drive added, so turning drive up changes the
-   *  TONE rather than just the volume. */
+   *  TONE rather than just the volume: a full-scale sample comes out at the
+   *  level it has at a drive of 1, whatever the drive. Nothing is added at or
+   *  under 1. */
   void setAutoGain(bool on) { autoGain_ = on; }
 
   /** Tunes the output DC blocker (a 10 Hz highpass) to the rate, in Hz.
    *  Call it in prepare(), before the first process(). */
   void setSampleRate(T sr) { dc_.setSampleRate(sr); }
-  /** Clears the DC blocker's state; drive, bias and auto gain are kept. */
-  void reset() { dc_.reset(); }
+  /** Clears the DC blocker's state; drive, bias and auto gain are kept. The
+   *  next process() settles it on what the curve gives at rest, so silence in
+   *  is silence out from the first sample, whatever the bias. */
+  void reset() {
+    dc_.reset();
+    primed_ = false;
+  }
 
   /** Any callable float->float: std::tanh, a LookupTable, a lambda. */
   template <typename Shape>
   inline T process(T x, Shape&& shape) {
+    // On the first sample and not in reset(): the curve comes with it, and the
+    // bias may be set in between. Unsettled, the curve's rest point was a step
+    // into the blocker, a thump of up to -7 dBFS on silence.
+    if (!primed_) {
+      primed_ = true;
+      dc_.prime((T) shape(bias_));
+    }
     const T shaped = (T) shape(x * drive_ + bias_);
     const T out = dc_.process(shaped);
     if (!autoGain_ || drive_ <= T(1.0)) return out;
-    // The compensation is the shaped value of unity: whatever the curve does
-    // to a full-scale sample is what the output is divided by.
-    const T reference = (T) shape(drive_);
-    return reference > T(1e-6) ? out / reference : out;
+    // What the curve makes of a full-scale sample undriven, over what it makes
+    // of it driven. Over 1 instead, the level jumped by 1 / shape(1) as the
+    // drive passed 1: 2.4 dB with a tanh.
+    const T undriven = (T) shape(T(1.0)), driven = (T) shape(drive_);
+    return undriven > T(1e-6) && driven > T(1e-6) ? out * undriven / driven : out;
   }
 
 private:
   DcBlockerT<T> dc_;
   T drive_ = T(1.0), bias_ = T(0.0);
   bool autoGain_ = false;
+  bool primed_ = false; // dc_ is settled on the curve's rest point
 };
 
 /** WaveShaper in float, the form every plugin written before the templates
@@ -257,6 +273,16 @@ inline float catmullRom(float y0, float y1, float y2, float y3, float frac) {
 
 // ── Processor chain ──────────────────────────────────────────────────────────
 
+namespace stagedetail {
+
+/** Whether a stage has a reset(), which a chain that never resets need not. */
+template <typename T, typename = void>
+struct HasReset : std::false_type {};
+template <typename T>
+struct HasReset<T, decltype((void) std::declval<T&>().reset())> : std::true_type {};
+
+} // namespace stagedetail
+
 /**
  * Compile-time composition of processors, so a generated plugin can express
  * "filter into saturator into limiter" as a type rather than as five members
@@ -285,14 +311,21 @@ public:
   }
 
   /** Calls every stage's prepare(spec), in declaration order, bypassed or
-   *  not. Each stage must have one. Allocates if a stage does. */
+   *  not, and lands the bypass fades. Each stage must have one. Allocates if
+   *  a stage does. */
   void prepare(const ProcessSpec& spec) {
     forEach([&spec](auto& stage) { stage.prepare(spec); });
+    for (Glide& g : away_) {
+      g.setSampleRate((float) spec.sampleRate);
+      g.snap();
+    }
   }
 
-  /** Calls every stage's reset(), in declaration order. */
+  /** Calls every stage's reset(), in declaration order, and lands the bypass
+   *  fades. */
   void reset() {
     forEach([](auto& stage) { stage.reset(); });
+    for (Glide& g : away_) g.snap();
   }
 
   /** Each stage processes the block in place, in declaration order. */
@@ -300,23 +333,64 @@ public:
     forEach([&block](auto& stage) { stage.process(block); });
   }
 
-  /** Bypass one stage without removing it from the type. */
+  /** Bypass one stage without removing it from the type. Once
+   *  processWithBypass() has run, the stage fades out and in (a Glide, 10 ms
+   *  at the rate prepare() was given); before that, and after prepare() or
+   *  reset(), it switches at once. */
   void setBypassed(size_t index, bool bypassed) {
-    if (index < kNumStages) bypassed_[index] = bypassed;
+    if (index < kNumStages) away_[index].set(bypassed ? 1.0f : 0.0f);
   }
   /** Whether stage `index` is bypassed; false for an index past the end. */
-  bool isBypassed(size_t index) const { return index < kNumStages && bypassed_[index]; }
+  bool isBypassed(size_t index) const { return index < kNumStages && away_[index].target != 0.0f; }
 
-  /** Process honouring the bypass flags. */
+  /** [audio-thread] Process honouring the bypass flags. A stage that is out
+   *  does not run, so it comes back in from its reset(), where it has one,
+   *  called here: it would go on from the sound it was taken out in. */
   void processWithBypass(AudioBlock<float>& block) {
     size_t index = 0;
-    forEach([&](auto& stage) {
-      if (!bypassed_[index]) stage.process(block);
-      ++index;
-    });
+    forEach([&](auto& stage) { processStage(stage, away_[index++], block); });
   }
 
 private:
+  /** One stage, `away` saying how far out it is: 0 in, 1 bypassed. */
+  template <typename Stage>
+  static void processStage(Stage& stage, Glide& away, AudioBlock<float>& block) {
+    if (away.now != away.target) {
+      if constexpr (stagedetail::HasReset<Stage>::value)
+        if (away.now == 1.0f) stage.reset();
+      // Against the stage's input, a piece at a time: it works in place, and
+      // the input it has written over is kept on the stack.
+      constexpr size_t kKept = 1024;
+      float dry[kKept];
+      const size_t n = block.getNumSamples(), nch = block.getNumChannels();
+      const size_t most = nch > 0 ? kKept / nch : kKept;
+      if (most == 0) away.now = away.target; // more channels than that has room for
+      size_t at = 0;
+      while (at < n && away.now != away.target) {
+        AudioBlock<float> piece = block.getSubBlock(at, most);
+        const size_t len = piece.getNumSamples();
+        for (size_t c = 0; c < nch; ++c)
+          for (size_t i = 0; i < len; ++i) dry[c * len + i] = piece.getSample(c, i);
+        stage.process(piece);
+        for (size_t i = 0; i < len; ++i) {
+          const float out = away.next();
+          for (size_t c = 0; c < nch; ++c)
+            piece.setSample(c, i, piece.getSample(c, i) * (1.0f - out) + dry[c * len + i] * out);
+        }
+        at += len;
+      }
+      if (at > 0) {
+        if (at < n && away.now == 0.0f) {
+          AudioBlock<float> rest = block.getSubBlock(at, n - at);
+          stage.process(rest);
+        }
+        return;
+      }
+    }
+    away.next(); // audio has run: from here on a change is a movement
+    if (away.now == 0.0f) stage.process(block);
+  }
+
   template <typename Fn, size_t... I>
   void expand(Fn&& fn, std::index_sequence<I...>) {
     // The comma fold applies fn to every stage in order, at compile time.
@@ -328,7 +402,8 @@ private:
   }
 
   std::tuple<Stages...> stages_;
-  bool bypassed_[kNumStages > 0 ? kNumStages : 1] = {};
+  /** How far each stage is out: 0 in, 1 bypassed, between them fading. */
+  Glide away_[kNumStages > 0 ? kNumStages : 1];
 };
 
 /**
@@ -576,9 +651,11 @@ public:
     for (size_t i = 0; i < MaxChannels; ++i) stagedetail::prepareOne(processors_[i], mono);
   }
 
-  /** Calls reset() on all MaxChannels processors; the processor must have one. */
+  /** Calls reset() on all MaxChannels processors, where the processor has
+   *  one: a BitCrusher or a WaveFolder does not. */
   void reset() {
-    for (size_t i = 0; i < MaxChannels; ++i) processors_[i].reset();
+    if constexpr (stagedetail::HasReset<SampleProcessor>::value)
+      for (size_t i = 0; i < MaxChannels; ++i) processors_[i].reset();
   }
 
   /** [audio-thread] Runs each channel's samples through that channel's
@@ -619,8 +696,8 @@ public:
    *  0.01, and a rate of 1 Hz or less, or not a number, as 48 kHz. Before
    *  setup() the output jumps straight to each target. */
   void setup(T sampleRate, T ms = T(20.0)) {
-    const T rate = ::sonore::detail::usableSampleRate(sampleRate);
-    a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * rate));
+    const double rate = (double) ::sonore::detail::usableSampleRate(sampleRate);
+    a_ = std::exp(-1.0 / (0.001 * (ms > T(0.01) ? (double) ms : 0.01) * rate));
   }
   /** Jumps to `v` with no glide. The value starts at 1 until this is called,
    *  so call it with the first value before the first next(). Values at or
@@ -631,20 +708,23 @@ public:
    *  snap()), returning the new value. Calls log and exp once each; no
    *  allocation. */
   inline T next(T target) {
-    const T t = logOf(target);
+    const double t = logOf(target);
     logZ_ = t + a_ * (logZ_ - t);
-    return std::exp(logZ_);
+    return (T) std::exp(logZ_);
   }
 
   /** The value after the last next() or snap(), without taking a step. */
-  T value() const { return std::exp(logZ_); }
+  T value() const { return (T) std::exp(logZ_); }
 
 private:
   static constexpr T kFloor = T(1e-6); // log(0) is where this would explode
   // And log(inf) is where it would stay: nothing glides back from infinity.
   static constexpr T kMost = T(1e30);
-  static T logOf(T v) { return std::log(v > kFloor ? (v < kMost ? v : kMost) : kFloor); }
-  T a_ = T(0.0), logZ_ = T(0.0);
+  static double logOf(T v) { return std::log((double) (v > kFloor ? (v < kMost ? v : kMost) : kFloor)); }
+  // Double whatever T is. A float stops moving once a step is under half its
+  // last place, and the slower the glide the further off that is: 500 ms at
+  // 192 kHz to 440 Hz rested 40 cents away, sharp from above, flat from below.
+  double a_ = 0.0, logZ_ = 0.0;
 };
 
 /** LogSmooth in float, the form every plugin written before the templates

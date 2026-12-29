@@ -9,11 +9,11 @@
 // in the native UI, which could draw shapes and text and nothing that came out
 // of an image editor.
 //
-// ── PNG only, and 8 bits only ───────────────────────────────────────────────
+// ── What is read, and at what depth ─────────────────────────────────────────
 //
-// Not JPEG: a plugin's artwork is flat colour and hard edges, which is what PNG
-// is for and what JPEG is worst at, and a JPEG decoder is a DCT and a Huffman
-// decoder and a colour transform for a format nobody should be using here.
+// PNG is what a plugin's own artwork should be: flat colour and hard edges,
+// which JPEG is worst at. JPEG and GIF have decoders of their own (jpeg.h,
+// gif.h).
 //
 // 16-bit-per-channel PNGs are read and reduced to 8, because a Bitmap is 8 and
 // keeping the extra bits would mean carrying them nowhere. Interlaced ones are
@@ -196,7 +196,9 @@ public:
     }
 
     std::vector<uint8_t> raw;
-    if (!Inflater::inflateZlib(compressed.data(), compressed.size(), raw, (size_t) expected)) {
+    // Some encoders compress more than the rows the header describes; what is
+    // past them is not part of the picture.
+    if (!Inflater::inflateZlibPrefix(compressed.data(), compressed.size(), raw, (size_t) expected)) {
       result.error = "PNG image data could not be decompressed";
       return result;
     }

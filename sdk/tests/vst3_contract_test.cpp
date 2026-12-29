@@ -17,6 +17,7 @@ static size_t g_undeclaredKey = 0;
 
 struct SonoreDsp {
   std::vector<int> tuned; // the keys that were
+  std::vector<int> notesOff;
   int prepares = 0;
   std::vector<int> bends; // where the wheel was, 0 to 16383
   int latency = 0;
@@ -25,7 +26,8 @@ struct SonoreDsp {
   void process(sonore::ProcessContext& ctx, const float*) {
     g_undeclaredKey += ctx.sidechain.getNumChannels();
     for (const auto& e : ctx.midi)
-      if (e.message.isPitchWheel()) bends.push_back(e.message.getPitchWheelValue());
+      if (e.message.isNoteOff()) notesOff.push_back(e.message.getNoteNumber());
+      else if (e.message.isPitchWheel()) bends.push_back(e.message.getPitchWheelValue());
     if (ctx.expression)
       for (const auto& e : *ctx.expression) tuned.push_back(e.key);
   }
@@ -284,6 +286,13 @@ int main() {
   give(&second);
   check(first.refs == 1 && second.refs == 2, "...and let go for another");
 
+  // A host that lists the parameters before it has activated a plugin with
+  // latency was asked by each one for a restart, as the project opened.
+  plugin->shared.dsp.latency = 64;
+  controller->lpVtbl->getParamNormalized(controller, 0);
+  controller->lpVtbl->setParamNormalized(controller, 0, 0.0);
+  check(second.latencyRestarts == 0, "a latency the host has yet to read is no reason to restart");
+
   // 130 notes, none let go, in a map with room for 128: the last two take the
   // place of the first two. Then a whole tone up, for every one of them.
   Steinberg_Vst_ProcessSetup setup{};
@@ -292,6 +301,8 @@ int main() {
   setup.sampleRate = 48000.0;
   processor->lpVtbl->setupProcessing(processor, &setup);
   component->lpVtbl->setActive(component, 1);
+  controller->lpVtbl->getParamNormalized(controller, 0);
+  check(second.latencyRestarts == 0, "...nor one it read as it activated the plugin");
   static float memory[2][64];
   float* channels[2] = {memory[0], memory[1]};
   Steinberg_Vst_AudioBusBuffers out{};
@@ -328,6 +339,62 @@ int main() {
   const std::vector<int>& tuned = plugin->shared.dsp.tuned;
   check(tuned.size() == 128 && tuned.front() == 2 && tuned.back() == 29,
         "when more notes sound than can be told apart, the oldest is forgotten");
+
+  // A host goes on bending a note in its release: Cubase draws one, a finger
+  // slides as the key comes up. The id was forgotten with the note-off.
+  {
+    const auto off = [&](int id, int pitch) {
+      Steinberg_Vst_Event e{};
+      e.type = Steinberg_Vst_Event_EventTypes_kNoteOffEvent;
+      e.Steinberg_Vst_Event_noteOff.pitch = (Steinberg_int16) pitch;
+      e.Steinberg_Vst_Event_noteOff.noteId = id;
+      list.events.push_back(e);
+    };
+    const auto on = [&](int id, int pitch) {
+      Steinberg_Vst_Event e{};
+      e.type = Steinberg_Vst_Event_EventTypes_kNoteOnEvent;
+      e.Steinberg_Vst_Event_noteOn.pitch = (Steinberg_int16) pitch;
+      e.Steinberg_Vst_Event_noteOn.velocity = 0.5f;
+      e.Steinberg_Vst_Event_noteOn.noteId = id;
+      list.events.push_back(e);
+    };
+    const auto bent = [&](std::vector<int> ids) {
+      for (int id : ids) {
+        Steinberg_Vst_Event e{};
+        e.type = Steinberg_Vst_Event_EventTypes_kNoteExpressionValueEvent;
+        e.Steinberg_Vst_Event_noteExpressionValue.typeId = Steinberg_Vst_NoteExpressionTypeIDs_kTuningTypeID;
+        e.Steinberg_Vst_Event_noteExpressionValue.noteId = id;
+        e.Steinberg_Vst_Event_noteExpressionValue.value = 0.5;
+        list.events.push_back(e);
+      }
+      plugin->shared.dsp.tuned.clear();
+      processor->lpVtbl->process(processor, &data);
+      list.events.clear();
+      return plugin->shared.dsp.tuned;
+    };
+    list.events.clear();
+    off(1010, 10);
+    off(1020, 20);
+    check(bent({1010, 1020}) == std::vector<int>({10, 20}), "a note is bent in its release as well");
+    on(2000, 100);
+    check(bent({1010, 1020, 2000, 1002}) == std::vector<int>({20, 100, 2}),
+          "...and when there is room for no more, the one let go longest ago is forgotten first");
+    on(1020, 101);
+    on(2001, 102);
+    check(bent({1020, 2001, 1002, 1003}) == std::vector<int>({101, 102, 3}),
+          "...but not one struck again under its old name");
+    on(2002, 110);
+    processor->lpVtbl->process(processor, &data);
+    list.events.clear();
+    off(2002, -1);
+    processor->lpVtbl->process(processor, &data);
+    list.events.clear();
+    plugin->shared.dsp.notesOff.clear();
+    off(2002, -1);
+    processor->lpVtbl->process(processor, &data);
+    list.events.clear();
+    check(plugin->shared.dsp.notesOff.empty(), "...and a note is let go by its name once");
+  }
 
   // A controller is a parameter here, and a host can send one that is no number.
   {
@@ -371,7 +438,7 @@ int main() {
   // A look-ahead turned on the plugin's own face, in a host that does not poll
   // its parameters: the open editor's clock is the only main-thread call left.
   second.latencyRestarts = 0;
-  plugin->shared.dsp.latency = 64;
+  plugin->shared.dsp.latency = 128;
   vst3::viewTick(plugin);
   vst3::viewTick(plugin);
   check(second.latencyRestarts == 1, "a latency that moved is told to the host from the page's clock, once");

@@ -19,13 +19,14 @@
 // itself correct. ScopedState makes it structural: the restore happens when
 // the scope ends, including on an early return.
 //
-// ── Clipping is a rectangle, and only a rectangle ───────────────────────────
+// ── Clipping is a rectangle, and a mask where one is not enough ─────────────
 //
-// A framework clips to arbitrary regions. This clips to one PixelRect, because
-// is what a component tree actually needs -- nested rectangles -- and an
-// arbitrary clip means the rasteriser needs a coverage mask per pixel. If a
-// rounded panel ever needs its children clipped to its corners, that is the
-// point to add it, not before.
+// The clip is one PixelRect, because that is what a component tree mostly
+// needs -- nested rectangles -- and clipTo(Rect) costs nothing per pixel. A
+// rounded panel whose children must stop at its corners uses clipToPath, and
+// drawing can be the mask through beginMask and endMask: each adds a coverage
+// mask to the rectangle, a byte per pixel of its area and a multiply per
+// pixel drawn.
 #pragma once
 
 #include <memory>

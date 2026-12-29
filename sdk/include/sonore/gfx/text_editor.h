@@ -114,7 +114,9 @@ public:
    *  change. */
   bool setAccessibleText(const std::string& utf8) override {
     if (!isEnabled() || readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     return replaceInputRange(0, text_.size(), fromUtf8(utf8));
   }
 
@@ -145,7 +147,11 @@ public:
     const bool erased = end > start;
     text_.erase(text_.begin() + (long) start, text_.begin() + (long) end);
     size_t at = start;
+    uint32_t before = 0;
     for (uint32_t c : with) {
+      const bool sameBreak = c == '\n' && before == '\r'; // CR LF is one break
+      before = c;
+      if (sameBreak) continue;
       if (c == '\n' || c == '\r' || c == '\t') c = ' ';
       if (c < 0x20 || c == 0x7f || !isAllowed(c)) continue;
       if (maxLength_ > 0 && (int) text_.size() >= maxLength_) break;
@@ -267,7 +273,11 @@ public:
     // must leave the selection it would have replaced. Deleting first erased
     // a selected number when letters were pasted over it, silently.
     std::vector<uint32_t> accepted;
+    uint32_t before = 0;
     for (uint32_t c : fromUtf8(incoming)) {
+      const bool sameBreak = c == '\n' && before == '\r'; // CR LF is one break
+      before = c;
+      if (sameBreak) continue;
       // A newline becomes a space rather than being dropped: pasting two lines
       // into a one-line field should give both words, not one.
       if (c == '\n' || c == '\r' || c == '\t') c = ' ';
@@ -312,7 +322,9 @@ public:
     const KeyPress key = detail::textFieldKey(pressed);
     // An input method consumes the keys while it composes; one that reaches
     // the field anyway commits the composition before it edits anything.
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
 
     switch (key.keyCode) {
       case KeyPress::Left:
@@ -442,7 +454,9 @@ public:
   void focusLost() override {
     // What was being composed is what the user was typing: committed, as
     // every platform's own fields do, before the value is reported.
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     // The other way a person commits a value: type it, then click elsewhere. A
     // field that only reported on Return would silently discard that. Last:
     // the handler is its owner's code, and committing a colour or a file name
@@ -456,7 +470,9 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     history_.endRun();
     const int at = indexAt(e.position.x);
     // A double click selects everything, which for a single-line field is what
@@ -615,7 +631,9 @@ private:
 
   bool stepHistory(bool back) {
     if (readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     if (!history_.step(back, text_, &caret_)) return false;
     selectionAnchor_ = caret_;
     report();
@@ -688,9 +706,10 @@ private:
 
   /** Keep the caret inside the visible part of a string longer than the field.
    *  Without this, typing past the right edge carries on into pixels nobody
-   *  can see and the user is typing blind. */
+   *  can see and the user is typing blind. The caret is one wide and drawn
+   *  from its x on, so it needs that much room at the right edge. */
   void scrollIntoView() {
-    const float inner = localBounds().w - kPadding * 2.0f;
+    const float inner = localBounds().w - kPadding * 2.0f - 1.0f;
     if (inner <= 0.0f) return;
     const CharacterLayout chars = layout();
     const float caretX = chars.caretX(shownCaret());

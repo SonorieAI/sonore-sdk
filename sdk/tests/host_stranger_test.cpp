@@ -90,9 +90,10 @@ static bool writeBundle(const std::string& directory, const std::string& binary,
              {"Input", "Control", "kind",
               " ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 2 ; lv2:portProperty "
               "lv2:enumeration ; lv2:scalePoint [ rdfs:label \"Low\" ; rdf:value 0 ] , "
-              "[ rdfs:label \"Band\" ; rdf:value 1 ] , [ rdfs:label \"High\" ; rdf:value 2 ]"}};
+              "[ rdfs:label \"Band\" ; rdf:value 1 ] , [ rdfs:label \"High\" ; rdf:value 2 ]"},
+             {"Output", "Control", "late", " ; lv2:designation lv2:latency"}};
   // An atom port is atom:AtomPort, the one kind that is not the core's.
-  for (int i = 0; i < 12; ++i)
+  for (int i = 0; i < 13; ++i)
     ports += std::string(i ? " , " : "") + "[ a lv2:" + all[i].direction + "Port , " +
              (std::string(all[i].kind) == "Atom" ? "atom:" : "lv2:") + all[i].kind + "Port ; lv2:index " + std::to_string(i) + " ; lv2:symbol \"" +
              all[i].symbol + "\" ; lv2:name \"" + all[i].symbol + "\"" + all[i].also + " ]";
@@ -321,8 +322,11 @@ int main(int argc, char** argv) {
     const auto count = [&](const char* name) {
       return ((int (*)()) sonore::host::detail::libSymbol(held, name))();
     };
-    // Its meters, which move in every block and are nobody's edit. And its knob,
-    // which it turned itself, once, and is.
+    // Its meters, which move in every block and are nobody's edit, nor are they
+    // held. And its knob, which it turned itself, once, and is.
+    const auto meterIn = [&](const std::vector<sonore::host::ParamEdit>& edits) {
+      return std::any_of(edits.begin(), edits.end(), [&](const auto& e) { return plugin->parameter(e.index).readOnly; });
+    };
     if (description.format != "LV2") {
       const int meter = description.format == "CLAP" ? 0 : 1, knob = 1 - meter;
       std::vector<sonore::host::ParamEdit> edits;
@@ -332,6 +336,7 @@ int main(int argc, char** argv) {
         return e.index == knob && e.value == 0.25;
       });
       check(knobs == 1 && plugin->parameterValue(knob) == 0.25, "and the knob it turned itself, once");
+      check(!meterIn(edits), "but its meter is nobody's edit");
     }
     if (description.format == "LV2") {
       check(plugin->numParameters() == 3 && !plugin->parameter(0).readOnly && !plugin->parameter(1).readOnly &&
@@ -375,6 +380,17 @@ int main(int argc, char** argv) {
         plugin->release();
         check(count("stranger_unpaired") == 0, "and was stopped as often as it was started");
         plugin->prepare(48000.0, 64, 1);
+      }
+      // How late it is goes by its level, and a host lays a track out by it
+      // before there has been a block.
+      {
+        auto late = sonore::host::loadPlugin(description);
+        late->setParameterValue(0, 0.25);
+        const bool set = late->prepare(48000.0, 64, 1) && late->latencySamples() == 25;
+        const bool restored = late->loadState(state.data(), state.size()) && late->prepare(48000.0, 64, 1) &&
+                              late->latencySamples() == 50;
+        std::printf("  ---- %u samples late ----\n", late->latencySamples());
+        check(set && restored, "prepared, it is as late as its settings make it, and not those before");
       }
       // The blocks so far asked for something. All were asked by instances that
       // are gone, and were answered before those went.
@@ -505,6 +521,11 @@ int main(int argc, char** argv) {
                 count("stranger_preset_loaded") == 4 && at("Lonely One") >= 0 &&
                 other->loadPreset(at("Lonely One")) && count("stranger_preset_loaded") == 100,
             "and they load, with a key and without");
+      if (other) {
+        std::vector<sonore::host::ParamEdit> edits;
+        other->drainParameterEdits(edits);
+        check(!edits.empty() && !meterIn(edits), "with which its knob may have moved, and not its meter");
+      }
       // Which one it is on, as its own window has it. Nobody was listening.
       if (other) {
         const auto said = (void (*)(int)) sonore::host::detail::libSymbol(held, "stranger_preset_said");
@@ -575,6 +596,9 @@ int main(int argc, char** argv) {
       state.back() = 'q';
       check(plugin->loadState(state.data(), state.size()) && count("stranger_page") == 'q',
             "and both load, each into its own half");
+      std::vector<sonore::host::ParamEdit> edits;
+      plugin->drainParameterEdits(edits);
+      check(!edits.empty() && !meterIn(edits), "with which its knob may have moved, and not its meter");
       check(plugin->loadState(state.data() + head + 8, 13) && count("stranger_page") == 'q',
             "a session from before there were two still loads");
       bool refused = true;

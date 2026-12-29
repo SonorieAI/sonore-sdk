@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // An AUv3 as its host drives it, where auv3_selftest.cpp has no plugin for it:
 // a second output asked for first, a key that is mono or missing, a ramp over
-// several blocks, and a reset while another thread renders. macOS only.
+// several blocks, a reset while another thread renders, the formats it cannot
+// play, a bounce, and the bypass a document was saved with. macOS only.
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 
@@ -14,14 +15,18 @@
 struct SonoreDsp {
   std::vector<float> room; // as a delay line is: made again by every prepare()
   int prepares = 0;
+  float gainAtPrepare = -1.0f;
   std::atomic<int> blocks{0};
   int note = -1;
   bool keyed = false;
+  bool preparedOffline = false, offline = false;
   float key[2] = {};
   float reading = 0.0f;
   float readout(int) const { return reading; }
-  void prepare(const sonore::ProcessSpec&) {
+  void prepare(const sonore::ProcessSpec& spec) {
     ++prepares;
+    preparedOffline = spec.offline;
+    gainAtPrepare = spec.params ? spec.params[0] : -1.0f;
     room = std::vector<float>(4096 + (size_t) (prepares % 7) * 512, 0.0f);
   }
   /** Never called: this is how a DSP that takes the context says it reads a key. */
@@ -33,6 +38,7 @@ struct SonoreDsp {
     for (const auto m : ctx.midi)
       if (m.getMessage().isNoteOn()) note = m.getMessage().getNoteNumber();
     keyed = ctx.sidechainActive;
+    offline = ctx.offline;
     for (size_t c = 0; c < 2; ++c) {
       key[c] = ctx.sidechain.getChannelPointer(c)[0];
       for (size_t i = 0; i < ctx.getNumSamples(); ++i) {
@@ -121,6 +127,17 @@ struct Host {
     if (bus) auv3::send<void>(bus, "setEnabled:", (BOOL) YES);
     return ok;
   }
+  /** One of AVAudioCommonFormat's: 1 is floats, 2 doubles, 3 16-bit. */
+  bool commonFormat(const char* buses, unsigned long index, unsigned long kind, uint32_t channels, bool interleaved) {
+    id bus = auv3::busAt(auv3::send<id>(unit, buses), index);
+    id f = auv3::send<id>(auv3::send<id>(auv3::classNamed("AVAudioFormat"), "alloc"),
+                          "initWithCommonFormat:sampleRate:channels:interleaved:", kind, 48000.0, channels,
+                          (BOOL) (interleaved ? YES : NO));
+    id error = nil;
+    const BOOL ok = bus && f && auv3::send<BOOL>(bus, "setFormat:error:", f, &error);
+    auv3::release(f);
+    return ok;
+  }
   bool allocate() {
     id error = nil;
     auv3::send<void>(unit, "setMaximumFramesToRender:", kFrames);
@@ -164,14 +181,20 @@ int main() {
   check(host.unit != nil, "the unit is made");
   if (!host.unit) return 1;
   sonore::detail::makeGlobalBlock(host.pullBlock, &pull, &host.source);
+  id gain = auv3::send<id>(auv3::send<id>(host.unit, "parameterTree"), "parameterWithAddress:", (uint64_t) 0);
+  if (gain) auv3::send<void>(gain, "setValue:", 3.0f);
   check(host.format("inputBusses", 0, 2) && host.format("inputBusses", 1, 2) &&
             host.format("outputBusses", 0, 2) && host.format("outputBusses", 1, 2) && host.allocate(),
         "it takes its formats and is ready");
   if (!host.block) return 1;
+  check(host.dsp().gainAtPrepare == 3.0f, "and prepare() is handed the settings it already has");
+  if (gain) auv3::send<void>(gain, "setValue:", 2.0f);
 
   id on = auv3::send<id>(auv3::send<id>(host.unit, "parameterTree"), "parameterWithAddress:", (uint64_t) 1);
   check(on && auv3::send<uint32_t>(on, "unit") == (uint32_t) kAudioUnitParameterUnit_Boolean,
         "a switch is one");
+  const auto fine = [](id p) { return (auv3::send<uint32_t>(p, "flags") & kAudioUnitParameterFlag_IsHighResolution) != 0; };
+  check(gain && fine(gain) && !fine(on), "a gain asks for more than 128 steps, and a switch does not");
 
   double at = 0.0;
   Out main, dry;
@@ -259,6 +282,42 @@ int main() {
   if (host.block) host.render(main, 0.0);
   check(host.source.askedFor == 1 && host.dsp().key[0] == 0.5f && host.dsp().key[1] == 0.5f,
         "one channel is asked for, and the DSP has it on both sides");
+
+  // ── A bounce ──
+  check(!host.dsp().preparedOffline && !host.dsp().offline, "a performance is not called a bounce");
+  auv3::send<void>(host.unit, "deallocateRenderResources");
+  auv3::send<void>(host.unit, "setRenderingOffline:", (BOOL) YES);
+  check(host.allocate() && host.dsp().preparedOffline, "a host that says it is one is heard as the DSP is prepared");
+  if (host.block) host.render(main, 0.0);
+  check(host.dsp().offline, "...and in every block");
+  auv3::send<void>(host.unit, "setRenderingOffline:", (BOOL) NO);
+  if (host.block) host.render(main, kFrames);
+  check(!host.dsp().offline, "...until it is over");
+
+  // ── Formats a block is not rendered in ──
+  auv3::send<void>(host.unit, "deallocateRenderResources");
+  const char* const in = "inputBusses";
+  const char* const outs = "outputBusses";
+  check(!host.commonFormat(outs, 0, 1, 2, true) && !host.commonFormat(in, 0, 1, 2, true),
+        "left and right in one buffer are refused");
+  check(!host.commonFormat(outs, 1, 1, 2, true) && !host.commonFormat(in, 1, 1, 2, true),
+        "...on the other output and the key as well");
+  check(!host.commonFormat(outs, 0, 2, 2, false) && !host.commonFormat(in, 0, 3, 2, false),
+        "...and so are samples that are not floats");
+  check(host.commonFormat(outs, 0, 1, 2, false) && host.commonFormat(in, 0, 1, 2, false) &&
+            host.commonFormat(in, 1, 1, 1, true),
+        "a buffer of floats for each channel is not, nor one channel, which is that either way");
+
+  // ── The bypass a document was saved with ──
+  const auto bypassed = [&] { return auv3::send<BOOL>(host.unit, "shouldBypassEffect") != NO; };
+  auv3::send<void>(host.unit, "setShouldBypassEffect:", (BOOL) YES);
+  id document = auv3::retain(auv3::send<id>(host.unit, "fullStateForDocument"));
+  auv3::send<void>(host.unit, "setShouldBypassEffect:", (BOOL) NO);
+  auv3::send<void>(host.unit, "setFullState:", document);
+  check(document && !bypassed(), "a user preset saved while bypassed does not bypass the track");
+  auv3::send<void>(host.unit, "setFullStateForDocument:", document);
+  check(bypassed(), "a document does");
+  auv3::release(document);
 
   auv3::release(host.unit);
   auv3::send<void>(pool, "drain");

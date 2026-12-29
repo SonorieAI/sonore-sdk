@@ -29,8 +29,32 @@ if(NOT rc EQUAL 0 OR err MATCHES "ignoring")
   list(APPEND failures "'--midi-input 0 --device 0' was refused (exit ${rc}, stderr: ${err})")
 endif()
 
+# --dump-ui says so, and fails, when the page did not get there.
+if(EXISTS /dev/full)
+  execute_process(COMMAND "${APP}" --dump-ui /dev/full RESULT_VARIABLE rc OUTPUT_QUIET ERROR_VARIABLE err)
+  if(rc EQUAL 0 OR NOT err MATCHES "could not write")
+    list(APPEND failures "'--dump-ui' to a full disk was reported as written (exit ${rc}, stderr: ${err})")
+  endif()
+endif()
+
+# The page it writes begins with its doctype. The bridge went first, a browser
+# ignored the doctype after it, and the page was laid out in quirks mode.
+set(page "${CMAKE_CURRENT_BINARY_DIR}/standalone_options_page.html")
+execute_process(COMMAND "${APP}" --dump-ui "${page}" RESULT_VARIABLE rc OUTPUT_QUIET ERROR_VARIABLE err)
+if(rc EQUAL 0)
+  file(READ "${page}" written)
+  file(REMOVE "${page}")
+  string(TOLOWER "${written}" written)
+  string(FIND "${written}" "<head><script>(function" bridge)
+  if(NOT written MATCHES "^<!doctype html>" OR bridge LESS 0)
+    list(APPEND failures "'--dump-ui' did not write the doctype first and the bridge first in the head")
+  endif()
+else()
+  list(APPEND failures "'--dump-ui' failed (exit ${rc}, stderr: ${err})")
+endif()
+
 if(failures)
   string(REPLACE ";" "\n  " failures "${failures}")
   message(FATAL_ERROR "device options:\n  ${failures}")
 endif()
-message(STATUS "every malformed device index is reported, and a real one is taken")
+message(STATUS "every malformed device index is reported, a real one is taken, a full disk is reported and the page is whole")

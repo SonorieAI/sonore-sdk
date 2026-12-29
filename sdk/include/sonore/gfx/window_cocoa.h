@@ -342,6 +342,7 @@ public:
       id centre = cocoa::msg<id>(cocoa::cls("NSNotificationCenter"),
                                  sel_registerName("defaultCenter"));
       if (centre) cocoa::msg<void>(centre, sel_registerName("removeObserver:"), view_);
+      detail::peerClosing(view_); // somebody else's view in it comes out first
     }
     if (window_) {
       cocoa::msg<void>(window_, sel_registerName("orderOut:"), (id) nullptr);
@@ -784,17 +785,21 @@ public:
   }
 
   void inputSetMarkedText(const std::string& utf8, TextRange16 selected, TextRange16 replacement) {
-    if (discardingInput_) return;
+    const std::shared_ptr<WindowSession> session = session_; // the field may close the window
+    if (discardingInput_ || !session) return;
     TextInputTarget* target = textTarget();
     if (!target) return;
-    noteInputHandled(TextInputSession::setMarkedText(*target, utf8, selected, replacement));
+    const bool used = TextInputSession::setMarkedText(*target, utf8, selected, replacement);
+    if (!session->open) return;
+    noteInputHandled(used);
     renderIfDirty();
   }
 
   void inputUnmarkText() {
-    if (discardingInput_) return;
+    const std::shared_ptr<WindowSession> session = session_;
+    if (discardingInput_ || !session) return;
     if (TextInputTarget* target = textTarget()) TextInputSession::unmarkText(*target);
-    renderIfDirty();
+    if (session->open) renderIfDirty();
   }
 
   TextRange16 inputSelectedRange() const {
@@ -858,14 +863,19 @@ public:
    * first -- a click inside the composition may move its caret or pick a
    * clause -- and when it declines, the field commits what was composed and
    * the input method is told to let go, so it does not go on composing into
-   * a caret that has just moved. True when the input method took the click.
+   * a caret that has just moved. True when the input method took the click,
+   * or when committing closed the window: nothing is left to click on.
    */
   bool consumeMouseForInput(id event) {
+    const std::shared_ptr<WindowSession> session = session_;
     TextInputTarget* target = textTarget();
-    if (!target || !target->composition().isActive() || !view_) return false;
+    if (!session || !target || !target->composition().isActive() || !view_) return false;
     id context = cocoa::msg<id>(view_, sel_registerName("inputContext"));
     if (context && cocoa::msg<BOOL>(context, sel_registerName("handleEvent:"), event)) return true;
-    target->commitComposition();
+    if (!session->open) return true;
+    target = textTarget(); // the input method may have moved the focus
+    if (target) target->commitComposition();
+    if (!session->open) return true;
     discardInputMethod(context);
     renderIfDirty();
     return false;
@@ -925,6 +935,7 @@ private:
 
     content_ = &content;
     openPeers().push_back(this);
+    detail::peerOpened(view_, backing_);
     session_ = std::make_shared<WindowSession>(content);
     router_ = &session_->router;
     textDrop_.reset(new TextDragDispatcher(content));
@@ -1459,6 +1470,7 @@ inline void sonoreViewMouseExited(id self, SEL, id) {
 inline void sonoreViewScrollWheel(id self, SEL, id event) {
   NativeWindowCocoa* peer = peerOfView(self);
   if (!peer) return;
+  const std::shared_ptr<WindowSession> hold = peer->session(); // the event may close the window
   bool shift = false, ctrl = false, alt = false;
   sonoreModifiers(event, &shift, &ctrl, &alt);
   using DeltaFn = double (*)(id, SEL);
@@ -1484,10 +1496,12 @@ inline void sonoreViewScrollWheel(id self, SEL, id event) {
   while (peer->preciseScroll >= kPointsPerNotch) {
     peer->preciseScroll -= kPointsPerNotch;
     peer->handleWheel(sonorePointOf(self, event), 1.0f, shift, ctrl, alt);
+    if (!hold || !hold->open) return;
   }
   while (peer->preciseScroll <= -kPointsPerNotch) {
     peer->preciseScroll += kPointsPerNotch;
     peer->handleWheel(sonorePointOf(self, event), -1.0f, shift, ctrl, alt);
+    if (!hold || !hold->open) return;
   }
 }
 
@@ -1645,14 +1659,24 @@ inline void sonoreViewKeyDown(id self, SEL, id event) {
  * AppKit offers it down the whole window first and to the menu bar next, and
  * every host has an Edit menu: Command-C in a field of ours copied whatever the
  * host thought was selected. Offered to every view there is, so it is ours only
- * while the keyboard is.
+ * while the keyboard is. What is not ours goes on as NSView has it, to the
+ * views inside this one: an embedded view's shortcuts, or a web page's paste,
+ * were never offered.
  */
-inline BOOL sonoreViewKeyEquivalent(id self, SEL, id event) {
+inline BOOL sonoreViewKeyEquivalent(id self, SEL command, id event) {
   const unsigned long flags = cocoa::msg<unsigned long>(event, sel_registerName("modifierFlags"));
-  if ((flags & (1ul << 20)) == 0) return NO;
-  id window = cocoa::msg<id>(self, sel_registerName("window"));
-  if (!window || cocoa::msg<id>(window, sel_registerName("firstResponder")) != self) return NO;
-  return sonoreDeliverKey(self, event) ? YES : NO;
+  if ((flags & (1ul << 20)) != 0) {
+    id window = cocoa::msg<id>(self, sel_registerName("window"));
+    if (window && cocoa::msg<id>(window, sel_registerName("firstResponder")) == self) {
+      if (sonoreDeliverKey(self, event)) return YES;
+      if (!peerOfView(self)) return YES; // the key closed the editor
+    }
+  }
+  struct Super {
+    id receiver;
+    Class superClass;
+  } to{self, (Class) cocoa::cls("NSView")};
+  return reinterpret_cast<BOOL (*)(Super*, SEL, id)>(objc_msgSendSuper)(&to, command, event);
 }
 
 // ── NSTextInputClient ──────────────────────────────────────────────────────

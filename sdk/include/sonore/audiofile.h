@@ -29,8 +29,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -103,8 +105,13 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
   size_t pos = 12;
   while (pos + 8 <= size) {
     const uint8_t* hdr = data + pos;
-    const uint32_t chunkLen = readU32BE(hdr + 4);
+    uint32_t chunkLen = readU32BE(hdr + 4);
     const uint8_t* body = hdr + 8;
+    // With room for nothing but its own two fields, or not even those: a take
+    // whose lengths were still to be filled in, as in a WAV.
+    if (chunkLen <= 8 && std::memcmp(hdr, "SSND", 4) == 0 &&
+        wavdetail::neverFinished(readU32BE(data + 4), pos + 16))
+      chunkLen = 0xffffffffu;
     if (chunkLen > size - pos - 8) { // pos + 8 <= size: the loop guard
       // Sound data that claims more than the file holds: a take whose header
       // was never finished. What is there is read, as in a WAV.
@@ -130,6 +137,7 @@ inline bool readAiff(const void* fileData, size_t size, WavData* out,
       audio = body + 8 + offset;
       audioBytes = chunkLen - 8 - offset;
     }
+    if (channels > 0 && audioBytes > 0) break; // the sound and what it is: the first of each
     pos += 8 + chunkLen + (chunkLen & 1); // chunks are word-aligned
   }
 
@@ -958,6 +966,9 @@ inline bool readFile(const char* path, std::vector<uint8_t>* out) {
  * which ffmpeg writes too, as "Lavc" -- says how many samples of encoder
  * delay lead the audio and how many of padding follow it.
  *
+ * Fraunhofer's encoders put one of their own there, marked "VBRI", which is
+ * dropped all the same. Its delay is left in, as ffmpeg leaves it.
+ *
  * Returns false when the frame is ordinary audio. Otherwise `*frames` is the
  * audio frame count (0 if the tag does not say), and `*delay` / `*padding`
  * the samples to drop at either end, the decoder's own 529 included (0 when
@@ -968,6 +979,8 @@ inline bool mp3InfoTag(const uint8_t* frame, int size, uint32_t* frames, int* de
   *delay = 0;
   *padding = 0;
   if (size < 4) return false;
+  // 32 bytes after the header whatever the version, the channels or a CRC.
+  if (size >= 40 && std::memcmp(frame + 36, "VBRI", 4) == 0) return true;
   const bool mpeg1 = (frame[1] & 0x08) != 0;
   const bool mono = (frame[3] & 0xC0) == 0xC0;
   // After the header, the CRC if there is one, and the side information.
@@ -1026,6 +1039,79 @@ inline size_t mp3FramesEnd(const uint8_t* data, size_t size) {
   return size;
 }
 
+/**
+ * Where the run of frames an MP3 begins with ends, or 0 when it does not begin
+ * with two. The decoder believes a first frame when ten more follow it, or
+ * when those there are reach the end of the buffer: a drum hit of less than
+ * that, with padding or a second tag behind it, had no frame it believed.
+ */
+inline size_t mp3FirstRunEnd(const uint8_t* data, size_t size) {
+  const size_t start = flacdetail::id3v2Length(data, size);
+  size_t at = start, frames = 0;
+  while (at < size && size - at >= 4 && codec::hdr_valid(data + at) &&
+         (frames == 0 || codec::hdr_compare(data + start, data + at))) {
+    const int bytes = codec::hdr_frame_bytes(data + at, 0) + codec::hdr_padding(data + at);
+    if (bytes <= 4 || (size_t) bytes > size - at) break;
+    at += (size_t) bytes;
+    ++frames;
+  }
+  return frames >= 2 ? at : 0;
+}
+
+/** One of the streams an Ogg file is made of: `size` bytes from `at` on. */
+struct OggPiece {
+  size_t at = 0, size = 0;
+};
+
+/**
+ * The Vorbis streams that follow one another in an Ogg file: one as a rule,
+ * and one a song in a recording of a radio station, or one a file where files
+ * were joined end to end, which the format allows. Streams that begin together
+ * are one here. One with no sound in it, of which a recording got the
+ * beginning and no more, is left out where there is another.
+ */
+inline std::vector<OggPiece> oggPieces(const uint8_t* data, size_t size) {
+  std::vector<OggPiece> pieces(1);
+  bool begun = false, sound = false; // of the last of them: anything after its first page, and sound
+  const uint8_t* const end = data + size;
+  static const char kPage[] = "OggS";
+  for (size_t at = 0; size - at >= 27;) {
+    const uint8_t* const page = data + at;
+    if (std::memcmp(page, kPage, 4) != 0) break;
+    const size_t head = (size_t) 27 + page[26];
+    if (size - at < head) break;
+    size_t length = head;
+    for (size_t i = 27; i < head; ++i) length += page[i];
+    const bool first = (page[5] & 2) != 0;
+    if (first && begun && size - at >= head + 7 && std::memcmp(page + head, "\x01vorbis", 7) == 0) {
+      if (sound) {
+        pieces.back().size = at - pieces.back().at;
+        pieces.emplace_back();
+      }
+      pieces.back().at = at;
+      begun = sound = false;
+    }
+    // The next page is where this one ends, or, where a file was cut in the
+    // middle of a page before another was added to it, somewhere inside it.
+    size_t next = at + length;
+    const bool there = length <= size - at;
+    if (!there || (size - next >= 4 && std::memcmp(data + next, kPage, 4) != 0))
+      next = (size_t) (std::search(page + 4, end, kPage, kPage + 4) - data);
+    if (!first) {
+      begun = true;
+      // The position a page ends at: 0 for the headers, and all ones where no
+      // packet ends on it.
+      uint64_t position = 0;
+      for (int i = 0; i < 8; ++i) position |= (uint64_t) page[6 + i] << (8 * i);
+      sound = sound || (there && position != 0 && position != ~(uint64_t) 0);
+    }
+    at = next;
+  }
+  if (pieces.size() > 1 && !sound) pieces.pop_back();
+  else pieces.back().size = size - pieces.back().at;
+  return pieces;
+}
+
 /** Vorbis has the centre second and the LFE last, and everything else here has
  *  the order a WAV has them in, which is what a host's 5.1 or 7.1 bus has. */
 inline void vorbisToWavOrder(float* interleaved, size_t frames, int channels) {
@@ -1044,7 +1130,8 @@ inline void vorbisToWavOrder(float* interleaved, size_t frames, int channels) {
 
 /** Decode an MP3 that is already in memory: `size` bytes at `fileData`, as
  *  they would be on disk. The decoder the file reader below uses, with its
- *  encoder-delay trimming and its ceiling. */
+ *  encoder-delay trimming and its ceiling. Several joined end to end are read
+ *  one after the other, and refused where the rate or the channels change. */
 inline bool readMp3(const void* fileData, size_t size, WavData* out,
                     size_t maxSamples = kMaxDecodedSamples) {
   if (!fileData || !out) return false;
@@ -1064,28 +1151,54 @@ inline bool readMp3(const void* fileData, size_t size, WavData* out,
   // The encoder's Info frame, when there is one: decoded, it is a frame of
   // silence, and its delay and padding were never trimmed -- every MP3 from
   // LAME or ffmpeg started 2257 samples late at 44.1 kHz and ran long.
+  //
+  // One further on begins another file, joined to the first as `cat` does it.
+  // Each is trimmed by its own, so that together they are as long as apart.
   bool first = true;
-  size_t trimStart = 0, keep = 0; // in frames; keep 0 = as decoded
+  size_t begin = 0, trimStart = 0, keep = 0; // in frames; keep 0 = as decoded
+  uint64_t tagged = 0;                       // how many the Info frame counts
+  const auto trim = [&] {
+    if (out->numChannels == 0) return;
+    const size_t channels = out->numChannels;
+    const size_t decoded = out->samples.size() / channels - begin;
+    const size_t from = trimStart < decoded ? trimStart : decoded;
+    size_t frames = decoded - from;
+    // Only where the count is of all there is. More had been added after the
+    // Info frame was written, and everything past the count was left out
+    // without a word: a joined file's second half, two thirds of another.
+    if (keep > 0 && keep < frames && decoded <= tagged) frames = keep;
+    const auto at = out->samples.begin() + (std::ptrdiff_t) (begin * channels);
+    out->samples.erase(at, at + (std::ptrdiff_t) (from * channels));
+    begin += frames;
+    out->samples.resize(begin * channels);
+  };
   while (left > 0) {
+    // The last frame of the kind being read, with something after it that is
+    // not a frame -- padding, Lyrics3, a second tag -- was refused as a tag
+    // after it is above, and dropped. Shown to the decoder as the end.
+    int upTo = left;
+    if (left > 4 && decoder.header[0] == 0xff && codec::hdr_compare(decoder.header, p)) {
+      const int whole = codec::hdr_frame_bytes(p, decoder.free_format_bytes) + codec::hdr_padding(p);
+      if (whole > 4 && whole < left && (whole + 4 > left || !codec::hdr_compare(p, p + whole))) upTo = whole;
+    }
     codec::mp3dec_frame_info_t info{};
-    const int samples = codec::mp3dec_decode_frame(&decoder, p, left, frame, &info);
+    const int samples = codec::mp3dec_decode_frame(&decoder, p, upTo, frame, &info);
     if (info.frame_bytes <= 0) break; // no more syncable data
     const uint8_t* const at = p + info.frame_offset;
     const int atBytes = info.frame_bytes - info.frame_offset;
     p += info.frame_bytes;
     left -= info.frame_bytes;
     if (samples <= 0) continue; // a skipped tag or a free-format probe
-    if (first) {
-      first = false;
-      uint32_t frames = 0;
-      int delay = 0, padding = 0;
-      if (info.layer == 3 && lossydetail::mp3InfoTag(at, atBytes, &frames, &delay, &padding)) {
-        trimStart = (size_t) delay;
-        const uint64_t total = (uint64_t) frames * (uint64_t) samples;
-        if (frames > 0 && total > (uint64_t) delay + (uint64_t) padding)
-          keep = (size_t) (total - (uint64_t) delay - (uint64_t) padding);
-        continue;
-      }
+    first = false;
+    uint32_t counted = 0;
+    int delay = 0, padding = 0;
+    if (info.layer == 3 && lossydetail::mp3InfoTag(at, atBytes, &counted, &delay, &padding)) {
+      trim(); // what came before it
+      trimStart = (size_t) delay;
+      tagged = (uint64_t) counted * (uint64_t) samples;
+      const uint64_t dropped = (uint64_t) delay + (uint64_t) padding;
+      keep = tagged > dropped ? (size_t) (tagged - dropped) : 0;
+      continue;
     }
     if (out->numChannels == 0) {
       out->numChannels = (uint16_t) info.channels;
@@ -1094,7 +1207,7 @@ inline bool readMp3(const void* fileData, size_t size, WavData* out,
                (int) out->sampleRate != info.hz) {
       // A stream that changes shape mid-file would silently corrupt the
       // interleaving; refuse rather than produce nonsense.
-      return false;
+      return wavdetail::nothing(out);
     }
     const size_t count = (size_t) samples * (size_t) info.channels;
     if (out->samples.size() + count > maxSamples) {
@@ -1108,15 +1221,11 @@ inline bool readMp3(const void* fileData, size_t size, WavData* out,
         }))
       return wavdetail::nothing(out);
   }
-  if (out->numChannels > 0 && (trimStart > 0 || keep > 0)) {
-    const size_t channels = out->numChannels;
-    const size_t decoded = out->samples.size() / channels;
-    const size_t from = trimStart < decoded ? trimStart : decoded;
-    size_t frames = decoded - from;
-    if (keep > 0 && keep < frames) frames = keep;
-    out->samples.erase(out->samples.begin(), out->samples.begin() + (std::ptrdiff_t) (from * channels));
-    out->samples.resize(frames * channels);
+  if (first) { // not one frame: too few of them, perhaps, for what is behind them
+    const size_t end = lossydetail::mp3FirstRunEnd(bytes, size);
+    return end > 0 && end < size && readMp3(fileData, end, out, maxSamples);
   }
+  trim();
   return !out->samples.empty();
 }
 
@@ -1135,66 +1244,81 @@ inline bool readMp3(const char* path, WavData* out, size_t maxSamples = kMaxDeco
 }
 
 /** Decode an Ogg Vorbis file that is already in memory: `size` bytes at
- *  `fileData`, as they would be on disk. */
+ *  `fileData`, as they would be on disk. Several streams, one after the other,
+ *  are read as one, and refused where the rate or the channels change. */
 inline bool readOgg(const void* fileData, size_t size, WavData* out) {
   if (!fileData || !out) return false;
   // The bound the file reader holds before it reads a byte.
   if (size == 0 || size > (size_t) (1u << 30)) return false;
   const uint8_t* const bytes = static_cast<const uint8_t*>(fileData);
 
-  int error = 0;
-  codec::stb_vorbis* v =
-      codec::stb_vorbis_open_memory(bytes, (int) size, &error, nullptr);
-  if (!v) return false;
-
-  const codec::stb_vorbis_info info = codec::stb_vorbis_get_info(v);
-  if (info.channels <= 0) {
-    codec::stb_vorbis_close(v);
+  // The decoder stops at the end of the first stream, which was taken for the
+  // end of the file: of a recording of ten songs the first was there.
+  std::vector<lossydetail::OggPiece> pieces;
+  if (!::sonore::pathio::ifMemoryAllows([&] {
+        pieces = lossydetail::oggPieces(bytes, size);
+        return true;
+      }))
     return false;
-  }
-  const size_t channels = (size_t) info.channels;
-  out->samples.clear();
-  out->sampleRate = (uint32_t) info.sample_rate;
-  out->numChannels = (uint16_t) info.channels;
+  bool begun = false;
+  for (const lossydetail::OggPiece& piece : pieces) {
+    int error = 0;
+    codec::stb_vorbis* v =
+        codec::stb_vorbis_open_memory(bytes + piece.at, (int) piece.size, &error, nullptr);
+    if (!v) return begun ? wavdetail::nothing(out) : false;
 
-  // Decoded to the end of the stream, not to a length read off it.
-  //
-  // stb_vorbis's length is the granule position on the file's LAST page,
-  // which is where the stream says it ENDS, not how much of it there is. A
-  // stream captured from the middle of a broadcast keeps the broadcast's
-  // granules, so half a second recorded twenty minutes in claims 53 million
-  // frames. That length sized the output: such a file was zero-filled to
-  // hundreds of megabytes before its half second decoded, and refused
-  // outright past the ceiling -- a file every player opens. A crafted file
-  // claims what it likes the same way. So the length is only a hint, taken
-  // when the bytes could hold it, and the ceiling is held as the audio
-  // arrives, as readMp3 holds it.
-  const uint64_t declared = codec::stb_vorbis_stream_length_in_samples(v);
-  // Captured as these, not as `v` and `info`: a lambda in an inline function
-  // that holds a type private to this file is a warning in every file that
-  // includes it.
-  void* const decoder = v;
-  const int channelCount = info.channels;
-  const bool ok = ::sonore::pathio::ifMemoryAllows([&] {
-    // Vorbis spends at least a few hundred bits a second per channel; 64
-    // samples a byte is generous past any real encoding.
-    if (declared * channels <= kMaxDecodedSamples && declared * channels <= (uint64_t) size * 64u)
-      out->samples.reserve((size_t) (declared * channels));
-    constexpr int kChunkFrames = 4096;
-    std::vector<float> chunk((size_t) kChunkFrames * channels);
-    for (;;) {
-      // The interleaved float path, so no planar-to-interleaved pass is needed.
-      const int got = codec::stb_vorbis_get_samples_float_interleaved(
-          static_cast<codec::stb_vorbis*>(decoder), channelCount, chunk.data(), (int) chunk.size());
-      if (got <= 0) return true;
-      const size_t count = (size_t) got * channels;
-      if (out->samples.size() + count > kMaxDecodedSamples) return false;
-      out->samples.insert(out->samples.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
+    const codec::stb_vorbis_info info = codec::stb_vorbis_get_info(v);
+    if (info.channels <= 0 || (begun && ((uint32_t) info.sample_rate != out->sampleRate ||
+                                         info.channels != (int) out->numChannels))) {
+      codec::stb_vorbis_close(v);
+      return begun ? wavdetail::nothing(out) : false;
     }
-  });
-  codec::stb_vorbis_close(v);
-  if (!ok) return wavdetail::nothing(out);
-  lossydetail::vorbisToWavOrder(out->samples.data(), out->samples.size() / channels, info.channels);
+    const size_t channels = (size_t) info.channels;
+    if (!begun) out->samples.clear();
+    out->sampleRate = (uint32_t) info.sample_rate;
+    out->numChannels = (uint16_t) info.channels;
+
+    // Decoded to the end of the stream, not to a length read off it.
+    //
+    // stb_vorbis's length is the granule position on the file's LAST page,
+    // which is where the stream says it ENDS, not how much of it there is. A
+    // stream captured from the middle of a broadcast keeps the broadcast's
+    // granules, so half a second recorded twenty minutes in claims 53 million
+    // frames. That length sized the output: such a file was zero-filled to
+    // hundreds of megabytes before its half second decoded, and refused
+    // outright past the ceiling -- a file every player opens. A crafted file
+    // claims what it likes the same way. So the length is only a hint, taken
+    // when the bytes could hold it, and the ceiling is held as the audio
+    // arrives, as readMp3 holds it. Of the first stream alone: room made to
+    // measure for each of thousands copies all there is each time.
+    const uint64_t declared = begun ? 0 : codec::stb_vorbis_stream_length_in_samples(v);
+    begun = true;
+    // Captured as these, not as `v` and `info`: a lambda in an inline function
+    // that holds a type private to this file is a warning in every file that
+    // includes it.
+    void* const decoder = v;
+    const int channelCount = info.channels;
+    const bool ok = ::sonore::pathio::ifMemoryAllows([&] {
+      // Vorbis spends at least a few hundred bits a second per channel; 64
+      // samples a byte is generous past any real encoding.
+      if (declared * channels <= kMaxDecodedSamples && declared * channels <= (uint64_t) piece.size * 64u)
+        out->samples.reserve((size_t) (declared * channels));
+      constexpr int kChunkFrames = 4096;
+      std::vector<float> chunk((size_t) kChunkFrames * channels);
+      for (;;) {
+        // The interleaved float path, so no planar-to-interleaved pass is needed.
+        const int got = codec::stb_vorbis_get_samples_float_interleaved(
+            static_cast<codec::stb_vorbis*>(decoder), channelCount, chunk.data(), (int) chunk.size());
+        if (got <= 0) return true;
+        const size_t count = (size_t) got * channels;
+        if (out->samples.size() + count > kMaxDecodedSamples) return false;
+        out->samples.insert(out->samples.end(), chunk.begin(), chunk.begin() + (std::ptrdiff_t) count);
+      }
+    });
+    codec::stb_vorbis_close(v);
+    if (!ok) return wavdetail::nothing(out);
+  }
+  lossydetail::vorbisToWavOrder(out->samples.data(), out->samples.size() / out->numChannels, out->numChannels);
   return !out->samples.empty();
 }
 

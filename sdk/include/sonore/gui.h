@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <type_traits>
@@ -350,15 +351,14 @@ inline void jsNumber(char* out, size_t capacity, double v) {
   // needs. %g's six turned 1234567 into 1.23457e+06 and 12345.68 into
   // 12345.7, so a page that read a value and set it back moved the
   // parameter. Shortest first, so 0.3f still prints 0.3, not 0.300000012.
-  // Read back with strtod BEFORE the comma pass: the two follow the same
+  // Read back with strtod BEFORE the point is put right: the two follow the same
   // locale, so they agree with each other whatever it is.
   const float target = (float) v;
   for (int digits = 6; digits <= 9; ++digits) {
     std::snprintf(out, capacity, "%.*g", digits, v);
     if ((float) std::strtod(out, nullptr) == target) break;
   }
-  for (char* p = out; *p; ++p)
-    if (*p == ',') *p = '.';
+  numtext::useFullStop(out);
 }
 
 /** Escape a string for an HTML text context. The fallback page interpolates
@@ -640,7 +640,8 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // ── How a page names a parameter ─────────────────────────────────────
   //
   // By index, by id, or by label -- the same three the studio's bridge
-  // (PluginCanvas) and the render gate accept, normalised the same way.
+  // (PluginCanvas) and the render gate accept, normalised the same way for a
+  // name in Latin letters.
   //
   // This bridge took an INDEX and nothing else, and that difference shipped
   // broken plugins. A generated interface iterates `sonore.params` and asks
@@ -681,7 +682,12 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // the rest, so `byKey["constructor"]` answered with a function and `P` handed
   // it back as a parameter. A control legitimately labelled "Constructor" is
   // unlikely; one labelled "Value Of" is not.
-  js += "function norm(s){return String(s).toLowerCase().replace(/[^a-z0-9]/g,'');}\n";
+  // A letter is one of ANY script, and its marks with it. Only a to z counted
+  // once, so every Cyrillic or Japanese label came out as nothing, and nothing
+  // was a key: a name that matched no control moved the first of those. An empty
+  // key names nobody now, and only digits are an index -- null and "" were 0.
+  js += "function norm(s){return String(s).normalize('NFC').toLowerCase()"
+        ".replace(/[^\\p{L}\\p{M}\\p{N}]/gu,'');}\n";
   js += "var byKey=Object.create(null);\n";
   js += "function reindex(){byKey=Object.create(null);var i,p,a,b;"
         "for(i=0;i<params.length;i++)params[i].__i=i;"
@@ -689,13 +695,13 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "for(i=0;i<params.length;i++){p=params[i];"
         "if(byKey[p.label]===undefined)byKey[p.label]=p;}"
         "for(i=0;i<params.length;i++){p=params[i];a=norm(p.id);b=norm(p.label);"
-        "if(byKey[a]===undefined)byKey[a]=p;"
-        "if(byKey[b]===undefined)byKey[b]=p;}}\n";
+        "if(a&&byKey[a]===undefined)byKey[a]=p;"
+        "if(b&&byKey[b]===undefined)byKey[b]=p;}}\n";
   js += "reindex();\n";
   js += "function P(r){if(r&&r.__i!==undefined&&r.id!==undefined)return r;"
         "if(typeof r==='number')return params[r]||null;"
-        "var p=byKey[r];if(p)return p;p=byKey[norm(r)];if(p)return p;"
-        "var n=Number(r);return (n===n&&params[n])?params[n]:null;}\n";
+        "var p=byKey[r],n;if(p)return p;n=norm(r);if(n&&(p=byKey[n]))return p;"
+        "return /^\\d+$/.test(r)&&params[+r]||null;}\n";
   // The id -> value map the studio hands its subscribers. Built fresh on
   // every broadcast rather than kept, because a page is free to keep the
   // object it was given and a shared one would change under it.
@@ -1044,6 +1050,54 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "document.addEventListener('DOMContentLoaded',fire);else setTimeout(fire,0);\n";
   js += "})();\n";
   return js;
+}
+
+/** A page with the bridge written into it, for whoever has no call to inject a
+ *  script with. It goes after the page's own `<head>` tag, or after `<html>` or
+ *  the doctype when it leaves that out, as HTML allows. Never before the
+ *  doctype: a parser ignores one that follows an element, and lays the page
+ *  out in quirks mode, which is not how the plugin shows it. */
+inline std::string pageWithBridge(const std::string& html, const std::string& bridge) {
+  // `word` is lower case. True when it stands at `at` in any case.
+  const auto isAt = [&](size_t at, const char* word) {
+    for (; *word; ++word, ++at)
+      if (at >= html.size() || ((html[at] >= 'A' && html[at] <= 'Z') ? (char) (html[at] + 32) : html[at]) != *word)
+        return false;
+    return true;
+  };
+  const auto isSpace = [&](size_t at) { return at < html.size() && std::strchr(" \t\r\n\f", html[at]) && html[at]; };
+  // What may stand between those tags: whitespace and comments, and the XML
+  // declaration, which HTML reads as one.
+  const auto skipped = [&](size_t at) {
+    for (;;) {
+      size_t end;
+      if (isSpace(at)) {
+        ++at;
+        continue;
+      }
+      if (isAt(at, "<!--")) end = html.find("-->", at + 2); // "<!-->" is a whole one
+      else if (isAt(at, "<?")) end = html.find('>', at);
+      else return at;
+      if (end == std::string::npos) return at;
+      at = html.find('>', end) + 1;
+    }
+  };
+  // Behind a byte order mark, which says what the text is only at its start.
+  size_t at = isAt(0, "\xEF\xBB\xBF") ? 3 : 0, into = at;
+  for (const char* tag : {"<!doctype", "<html", "<head"}) {
+    at = skipped(at);
+    const size_t name = at + std::strlen(tag);
+    if (!isAt(at, tag) || !(isSpace(name) || isAt(name, ">") || isAt(name, "/"))) continue; // not <header>
+    // To the end of the tag, past any '>' in an attribute's quotes.
+    size_t end = name;
+    for (char quote = 0; end < html.size() && (quote || html[end] != '>'); ++end) {
+      if (quote) quote = html[end] == quote ? (char) 0 : quote;
+      else if (html[end] == '"' || html[end] == '\'') quote = html[end];
+    }
+    if (end >= html.size()) break;
+    into = at = end + 1;
+  }
+  return html.substr(0, into) + "<script>" + bridge + "</script>" + html.substr(into);
 }
 
 /**
@@ -1961,7 +2015,8 @@ inline std::string fallbackHtml(const PluginDescriptor& desc) {
   html += "var show=function(v){o.textContent=sonore.format(i,v);};";
   html += "show(p.value);";
   html += "s.addEventListener('pointerdown',function(){sonore.begin(i);});";
-  html += "s.addEventListener('pointerup',function(){sonore.end(i);});";
+  html += "['pointerup','pointercancel'].forEach(function(up){"
+          "s.addEventListener(up,function(){sonore.end(i);});});";
   html += "s.addEventListener('input',function(){sonore.set(i,parseFloat(s.value));"
           "show(parseFloat(s.value));});";
   // (values, index, value): the studio's order, and the bridge's. Read as

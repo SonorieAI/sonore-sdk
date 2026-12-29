@@ -564,6 +564,50 @@ void testLastAskedWins() {
   check(stayed == rounds && rebuilt == rounds, what);
   std::snprintf(what, sizeof what, "and one cleared stays cleared (%d of %d)", cleared, rounds);
   check(cleared == rounds, what);
+
+  // Two threads at once, one loading here and one in the background. Either
+  // may be the last to ask, but it is one of the two: the load made here threw
+  // away the background one asked for after it, and was then out of date
+  // itself. Told apart by length, odd in one round and even in the next.
+  Convolution conv;
+  ConvolutionOptions small;
+  small.headBlock = small.maxBlock = 16;
+  conv.setOptions(small);
+  ProcessSpec spec;
+  spec.sampleRate = 48000.0;
+  spec.numChannels = 1;
+  conv.prepare(spec);
+  ImpulseResponse here[2], behind[2];
+  for (size_t k = 0; k < 2; ++k) {
+    here[k] = asImpulse(std::vector<float>(16 + k, 1.0f));
+    behind[k] = asImpulse(std::vector<float>(14 + k, 1.0f));
+  }
+  std::atomic<int> go{0}, done{0};
+  std::thread loader([&] {
+    for (int k = 1; k <= 20000; ++k) {
+      while (go.load() < k) std::this_thread::yield();
+      if (go.load() > 20000) return;
+      conv.loadImpulseResponse(here[k & 1]);
+      done.store(k);
+    }
+  });
+  int neither = 0, k = 0;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  while (k < 20000 && std::chrono::steady_clock::now() < until) {
+    ++k;
+    ImpulseResponse next = behind[k & 1];
+    go.store(k);
+    for (int spin = 0; spin < k % 600; ++spin) (void) go.load();
+    conv.loadImpulseResponseAsync(std::move(next));
+    while (done.load() < k) std::this_thread::yield();
+    conv.waitForAsyncLoads();
+    neither += (int) (conv.tailSamples() & 1) != (k & 1);
+  }
+  go.store(20001);
+  loader.join();
+  std::snprintf(what, sizeof what, "one loaded and one asked for in the background at the same moment: one of the "
+                "two stays (%d of %d rounds kept the one before both)", neither, k);
+  check(neither == 0, what);
 }
 #endif
 

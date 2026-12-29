@@ -28,6 +28,7 @@ struct SonoreDsp {
   }
   sonore::ProcessSpec spec;
   sonore::TransportInfo song;
+  float gainAtPrepare = -1.0f;
   int prepares = 0, note = -1, noteAt = -1, channel = -1, ended = -1;
   float velocity = 0.0f, tuned = 0.0f;
   bool offline = false, keyed = false;
@@ -43,6 +44,7 @@ struct SonoreDsp {
   std::vector<float> room; // as a delay line is: made again by every prepare()
   void prepare(const sonore::ProcessSpec& s) {
     spec = s;
+    gainAtPrepare = s.params ? s.params[0] : -1.0f;
     ++prepares;
     room = std::vector<float>(4096 + (size_t) (prepares % 7) * 512, 0.0f);
   }
@@ -361,6 +363,20 @@ static void testNews() {
   check(g_told == Ids{kAudioUnitProperty_Latency} && !g_closes,
         "a host may close it on being told");
   g_told.clear();
+
+  Host other;
+  static std::vector<AudioUnitScope> scopes;
+  scopes.clear();
+  const auto where = [](void*, AudioUnit, AudioUnitPropertyID, AudioUnitScope scope, AudioUnitElement) {
+    scopes.push_back(scope);
+  };
+  AudioUnitAddPropertyListener(other.unit, kAudioUnitProperty_StreamFormat, where, nullptr);
+  AudioUnitAddPropertyListener(other.unit, kAudioUnitProperty_SampleRate, where, nullptr);
+  other.format(kIn, 0, 48000, 2);
+  other.format(kOut, 0, 48000, 2);
+  const Float64 rate = 96000.0;
+  AudioUnitSetProperty(other.unit, kAudioUnitProperty_SampleRate, kOut, 0, &rate, sizeof(rate));
+  check(scopes == std::vector<AudioUnitScope>{kIn, kOut, kOut}, "a listener is told which side changed");
 }
 
 // ── More than one thread ───────────────────────────────────────────────────
@@ -462,10 +478,33 @@ static void testThreads() {
   audio.join();
 }
 
+/** Notes sent and never rendered, at a stop: they are not for the next start. */
+static void testStopped() {
+  std::printf("\n-- stopped with a note waiting --\n");
+  Host host;
+  Buffers io;
+  const unsigned char dump[] = {0xF0, 1, 2, 0xF7};
+  host.initialize();
+  g_pressed = 0;
+  host.midi(0x90u, 60u, 100u, 0u);
+  MusicDeviceSysEx(host.unit, dump, sizeof(dump));
+  check(host.reset() == noErr && render(host, io, 0, 64) == noErr && g_pressed == 0,
+        "a note sent before a reset does not start after it");
+  host.midi(0x90u, 61u, 100u, 0u);
+  check(host.uninitialize() == noErr && host.initialize() == noErr && render(host, io, 64, 64) == noErr &&
+            g_pressed == 0,
+        "nor one sent before the unit was uninitialised");
+  host.uninitialize();
+  host.midi(0x90u, 62u, 100u, 0u);
+  check(host.initialize() == noErr && render(host, io, 128, 64) == noErr && g_pressed == 1 && host.dsp().note == 62,
+        "one sent before it is initialised does");
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   testNews();
   testThreads();
+  testStopped();
   std::printf("── a unit, from its factory to its close ──\n");
   {
     Host many[16]; // one is often in the right place by luck
@@ -475,10 +514,12 @@ int main() {
     Host host;
     Buffers io;
     check(render(host, io, 0, 64) == kAudioUnitErr_Uninitialized, "not before it is initialised");
+    host.gain(3.0f);
     check(host.format(kIn, 0, 48000, 2) == noErr && host.format(kOut, 0, 48000, 2) == noErr &&
               host.set(kAudioUnitProperty_MaximumFramesPerSlice, (UInt32) 256) == noErr &&
               host.initialize() == noErr,
           "it takes a format and a block size and initialises");
+    check(host.dsp().gainAtPrepare == 3.0f, "and prepare() is handed the settings it already has");
     check(host.dsp().spec.sampleRate == 48000 && host.dsp().spec.maximumBlockSize == 256 &&
               host.dsp().spec.numChannels == 2 && !host.dsp().spec.offline,
           "and the DSP was prepared for them");

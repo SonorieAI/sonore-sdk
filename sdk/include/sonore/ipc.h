@@ -37,7 +37,13 @@
 // process.h) with "<uniqueID>:<pipeName>" among its arguments, connects to
 // the pipe the coordinator created, and both sides ping every quarter of the
 // timeout. A worker that crashes is noticed at once (the pipe ends); one that
-// hangs is noticed when it has been silent for the timeout. Each message
+// hangs is noticed when it has been silent for the timeout. So is a worker
+// that spends longer than the timeout inside ONE of its handlers, which is
+// what a job that never returns looks like: its connection ends. Give a
+// timeout longer than the longest job, or run the jobs on a thread of the
+// worker's own. The coordinator's handlers may take longer than the timeout,
+// but nothing is read meanwhile: a worker's message that finds the pipe full
+// waits ten seconds for room, and then its connection ends. Each message
 // carries a type byte in front of the caller's bytes, so pings can never be
 // confused with a message that happens to look like one.
 //
@@ -164,6 +170,7 @@ public:
       closeHandles();
       return false;
     }
+    makeNonBlocking(connection_);
 #endif
     connected_ = true;
     open_ = true;
@@ -174,7 +181,10 @@ public:
   /**
    * Creates the pipe and starts serving it. With mustNotExist, fails if a pipe
    * of this name is already being served; otherwise a stale one (left by a
-   * process that crashed) is replaced.
+   * process that crashed) is replaced. One that is still served is not
+   * refused then: on macOS and Linux the name is taken over, and new clients
+   * reach this one; on Windows both serve it, and a client reaches either;
+   * on Android a bare name in use is refused all the same.
    */
   bool createNewPipe(const std::string& pipeName, bool mustNotExist = false) {
     close();
@@ -226,7 +236,12 @@ public:
       return false;
     }
     ::chmod(address.sun_path, 0600); // this user's processes only
-    socketFile_ = address.sun_path;
+    struct stat made {};
+    if (::lstat(address.sun_path, &made) == 0) {
+      socketFile_ = address.sun_path;
+      socketDevice_ = made.st_dev;
+      socketInode_ = made.st_ino;
+    }
 #endif
     open_ = true;
     cancelled_ = false;
@@ -387,16 +402,15 @@ public:
       const int r = ::poll(p, 2, remaining(start, timeOutMilliseconds));
       if (r < 0 && errno == EINTR) continue;
       if (r <= 0 || (p[1].revents & POLLIN)) return done > 0 ? done : -1;
-      // MSG_DONTWAIT: the descriptor blocks, and a blocking send waits until
-      // ALL of it is in the peer's buffer, past the timeout for as long as
-      // the reader is busy. A megabyte to a reader 2 s in a handler was sent
-      // after 2 s on Linux, under a 1 s timeout. Now what fits goes, and the
-      // poll above waits for room within what is left of the timeout.
+      // The descriptor does not block: a blocking send waits until ALL of it
+      // is in the peer's buffer, past the timeout and past close() for as
+      // long as the reader is busy. What fits goes, and the poll above waits
+      // for room within what is left of the timeout. (MSG_DONTWAIT alone is
+      // not enough: macOS ignores it on a send.)
 #if defined(MSG_NOSIGNAL)
-      const ssize_t wrote =
-          ::send(connection_, data + done, (size_t) (numBytesToWrite - done), MSG_NOSIGNAL | MSG_DONTWAIT);
+      const ssize_t wrote = ::send(connection_, data + done, (size_t) (numBytesToWrite - done), MSG_NOSIGNAL);
 #else
-      const ssize_t wrote = ::send(connection_, data + done, (size_t) (numBytesToWrite - done), MSG_DONTWAIT);
+      const ssize_t wrote = ::send(connection_, data + done, (size_t) (numBytesToWrite - done), 0);
 #endif
       if (wrote < 0 && (errno == EINTR || errno == EAGAIN)) continue;
       if (wrote <= 0) {
@@ -492,6 +506,7 @@ private:
         if (errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) continue;
         return false;
       }
+      makeNonBlocking(client);
       // A client that connected and hung up before it was accepted has
       // nothing to say, and another process's createNewPipe() asking whether
       // this name is served is exactly that. Taken as THE client, its hang-up
@@ -593,7 +608,8 @@ private:
         GetOverlappedResult(pipe_, &connectOv_, &ignored, TRUE);
         connectPending_ = false;
       }
-      if (server_) DisconnectNamedPipe(pipe_);
+      // Not DisconnectNamedPipe, which throws away what the client has not
+      // read yet: a last message, reported sent, never arrived.
       CloseHandle(pipe_);
     }
     pipe_ = INVALID_HANDLE_VALUE;
@@ -641,6 +657,8 @@ private:
     return true;
   }
 
+  static void makeNonBlocking(int fd) { ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
+
   static int openUnixSocket() {
 #if defined(SOCK_CLOEXEC)
     const int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -676,18 +694,26 @@ private:
   }
 
   void closeHandles() {
+    // Only the file this one made: a newer server may have taken the name
+    // over, and unlinked by name it lost its own. Before the listener is
+    // closed, while its inode cannot be anybody else's.
+    struct stat now {};
+    if (!socketFile_.empty() && ::lstat(socketFile_.c_str(), &now) == 0 && now.st_dev == socketDevice_ &&
+        now.st_ino == socketInode_)
+      ::unlink(socketFile_.c_str());
+    socketFile_.clear();
     for (int* fd : {&connection_, &listener_, &wake_[0], &wake_[1]}) {
       if (*fd >= 0) ::close(*fd);
       *fd = -1;
     }
-    if (!socketFile_.empty()) ::unlink(socketFile_.c_str());
-    socketFile_.clear();
   }
 
   int connection_ = -1;
   int listener_ = -1;
   int wake_[2] = {-1, -1};
   std::string socketFile_;
+  dev_t socketDevice_ = 0; // which file that was
+  ino_t socketInode_ = 0;
 #endif
 
   mutable std::mutex stateMutex_;
@@ -789,10 +815,10 @@ private:
  * in the subclass's destructor.
  *
  * sendMessage may be called from any thread, including from inside
- * messageReceived, and so may disconnect(). connectToSocket, connectToPipe
- * and createPipe may not: from inside a callback they return false, and a
- * client that reconnects when the link drops does it from a thread of its
- * own.
+ * messageReceived, and so may disconnect(), from several at once.
+ * connectToSocket, connectToPipe and createPipe may not: from inside a
+ * callback they return false, and a client that reconnects when the link
+ * drops does it from a thread of its own.
  *
  * A callback may delete the connection, as a server's client that is done
  * with in connectionLost() does: nothing more is delivered, and the thread
@@ -832,8 +858,7 @@ public:
     disconnect();
     auto socket = std::make_unique<StreamingSocket>();
     if (!socket->connect(hostName, portNumber, timeOutMillisecs)) return false;
-    socket_ = std::move(socket);
-    start();
+    start(std::move(socket), nullptr);
     return true;
   }
 
@@ -849,8 +874,7 @@ public:
       if (timeoutMs >= 0 && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(timeoutMs)) return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    pipe_ = std::move(pipe);
-    this->start();
+    this->start(nullptr, std::move(pipe));
     return true;
   }
 
@@ -864,45 +888,43 @@ public:
     disconnect();
     auto pipe = std::make_unique<NamedPipe>();
     if (!pipe->createNewPipe(pipeName, mustNotExist)) return false;
-    pipe_ = std::move(pipe);
     if (timeoutMs > 0) writeTimeoutMs_ = timeoutMs;
-    start();
+    start(nullptr, std::move(pipe));
     return true;
   }
 
   /** Ends the connection and waits for its thread. connectionLost() is called
-   *  (on this thread) if the connection was made and notify is true. */
+   *  (on this thread) if the connection was made and notify is true. When
+   *  several threads call it at once, one of them calls connectionLost(). */
   void disconnect(int timeoutMs = -1, bool notify = true) {
     (void) timeoutMs; // the thread notices within one poll interval
-    stop_ = true;
-    // A pipe can be closed under its reader and writer -- both return at
-    // once. A socket is not closed until its reader has stopped: a closed
-    // descriptor's number can be reused before the reader looks again.
-    if (pipe_) pipe_->close();
+    std::shared_ptr<StreamingSocket> socket;
+    std::shared_ptr<NamedPipe> pipe;
+    if (isCallbackThread()) {
+      // From inside a callback: the thread ends when the callback returns,
+      // and is joined by whoever disconnects or destroys this next.
+      stop_ = true;
+      shutTransport(socket, pipe);
+      if (notify) notifyLost();
+      return;
+    }
+    bool tellLost = false;
     {
-      // So it is shut instead, and BEFORE the connection's thread is waited
-      // for. A sender blocked on a peer that stopped reading holds
-      // writeMutex_ for as long as the peer's buffer stays full -- for ever,
-      // if it has hung -- and that sender may be the connection's own
-      // thread, replying from messageReceived: joined first, it was waited
-      // for for ever. Shut, its send fails at once and a read in progress
-      // ends, and the number stays ours until the socket is released below.
-      std::lock_guard<std::mutex> lock(transportMutex_);
-      if (socket_ && socket_->getRawSocketHandle() != -1)
-        netdetail::shutdownAndWake((netdetail::SocketHandle) socket_->getRawSocketHandle());
+      // One caller at a time: two joined the same std::thread, which ended
+      // the process on Windows and hung for ever on Linux. Not taken above,
+      // by the thread that is being waited for here.
+      std::lock_guard<std::mutex> joining(joinMutex_);
+      stop_ = true;
+      shutTransport(socket, pipe);
+      if (thread_.joinable()) thread_.join();
+      tellLost = notify && claimLost();
     }
-    if (thread_.joinable()) {
-      if (isCallbackThread()) {
-        // From inside a callback: the thread ends when the callback returns,
-        // and is joined by whoever disconnects or destroys this next.
-        if (notify) notifyLost();
-        return;
-      }
-      thread_.join();
-    }
-    if (notify && !notifyLost()) return;
+    if (tellLost && !callLost()) return;
     std::lock_guard<std::mutex> writing(writeMutex_); // no send is using them
     std::lock_guard<std::mutex> lock(transportMutex_);
+    // Another thread that disconnected too may have connected again since:
+    // that connection is not the one that ended here.
+    if (socket_ != socket || pipe_ != pipe) return;
     socket_.reset();
     pipe_.reset();
     connected_ = false;
@@ -928,31 +950,7 @@ public:
     // Held for the whole write: disconnect() takes it before it releases the
     // pipe or socket, so neither goes away under a sender.
     std::lock_guard<std::mutex> writing(writeMutex_);
-    StreamingSocket* socket;
-    NamedPipe* pipe;
-    {
-      std::lock_guard<std::mutex> lock(transportMutex_);
-      if (!connected_.load()) return false;
-      socket = socket_.get();
-      pipe = pipe_.get();
-    }
-    const int n = (int) frame.size();
-    if (socket) return socket->write(frame.data(), n) == n;
-    if (pipe) {
-      if (pipe->write(frame.data(), n, writeTimeoutMs_) == n) return true;
-      // Not the whole frame -- and not necessarily none of it: a write that
-      // timed out after the peer had taken the start of it says nothing was
-      // written (see NamedPipe::write). The peer then reads whatever is
-      // written next as the rest of the frame: the next message, and the
-      // next, each reported sent here, delivered there as one megabyte
-      // nobody sent. Framing cannot be repaired, so the connection ends at
-      // both ends: closed, the peer sees the pipe go, and this side's thread
-      // reports the loss.
-      connected_ = false;
-      pipe->close();
-      return false;
-    }
-    return false;
+    return writeFrame(frame, writeTimeoutMs_);
   }
   /** The same for a vector's bytes. */
   bool sendMessage(const std::vector<uint8_t>& message) { return sendMessage(message.data(), message.size()); }
@@ -983,13 +981,75 @@ protected:
    *  join the thread it is watching, which may be waiting on it. */
   void abandon() noexcept { abandoned_ = true; }
 
+  /** sendMessage() over a pipe for a last word before disconnect(): sent if
+   *  that can be done at once. False when another thread is sending, or when
+   *  the pipe has no room for it -- which ends the connection, as in
+   *  sendMessage(). (Over a socket it waits for room.) */
+  bool trySendMessage(const void* data, size_t size) {
+    if (size > 0xFFFFFFFFu || size > maxMessageSize_) return false;
+    const std::vector<uint8_t> frame = ipcdetail::encodeFrame(magic_, data, size);
+    std::unique_lock<std::mutex> writing(writeMutex_, std::try_to_lock);
+    return writing.owns_lock() && writeFrame(frame, 0);
+  }
+
 private:
   friend class InterprocessConnectionServer;
 
   void initialiseWithSocket(std::unique_ptr<StreamingSocket> socket) {
     disconnect();
-    socket_ = std::move(socket);
-    start();
+    start(std::move(socket), nullptr);
+  }
+
+  /** The caller holds writeMutex_. */
+  bool writeFrame(const std::vector<uint8_t>& frame, int pipeTimeoutMs) {
+    StreamingSocket* socket;
+    NamedPipe* pipe;
+    {
+      std::lock_guard<std::mutex> lock(transportMutex_);
+      if (!connected_.load()) return false;
+      socket = socket_.get();
+      pipe = pipe_.get();
+    }
+    const int n = (int) frame.size();
+    if (socket) return socket->write(frame.data(), n) == n;
+    if (pipe) {
+      if (pipe->write(frame.data(), n, pipeTimeoutMs) == n) return true;
+      // Not the whole frame -- and not necessarily none of it: a write that
+      // timed out after the peer had taken the start of it says nothing was
+      // written (see NamedPipe::write). The peer then reads whatever is
+      // written next as the rest of the frame: the next message, and the
+      // next, each reported sent here, delivered there as one megabyte
+      // nobody sent. Framing cannot be repaired, so the connection ends at
+      // both ends: closed, the peer sees the pipe go, and this side's thread
+      // reports the loss.
+      connected_ = false;
+      pipe->close();
+      return false;
+    }
+    return false;
+  }
+
+  /** Makes the connection's reader and a blocked sender return, and says
+   *  what they were using. */
+  void shutTransport(std::shared_ptr<StreamingSocket>& socket, std::shared_ptr<NamedPipe>& pipe) {
+    {
+      std::lock_guard<std::mutex> lock(transportMutex_);
+      socket = socket_;
+      pipe = pipe_;
+    }
+    // A pipe can be closed under its reader and writer -- both return at
+    // once. A socket is not closed until its reader has stopped: a closed
+    // descriptor's number can be reused before the reader looks again.
+    if (pipe) pipe->close();
+    // So it is shut instead, and BEFORE the connection's thread is waited
+    // for. A sender blocked on a peer that stopped reading holds
+    // writeMutex_ for as long as the peer's buffer stays full -- for ever,
+    // if it has hung -- and that sender may be the connection's own
+    // thread, replying from messageReceived: joined first, it was waited
+    // for for ever. Shut, its send fails at once and a read in progress
+    // ends, and the number stays ours until the socket is released.
+    if (socket && socket->getRawSocketHandle() != -1)
+      netdetail::shutdownAndWake((netdetail::SocketHandle) socket->getRawSocketHandle());
   }
 
   /** False inside a callback: on this connection's own thread, or in a
@@ -1000,13 +1060,20 @@ private:
    *  it: std::terminate. On the caller's, the reconnect started a new
    *  thread on a new socket, and the disconnect() that had called
    *  connectionLost then went on to release "its" socket -- the new one,
-   *  under the new thread. (The thread is asked about only while unjoined:
-   *  a joined thread's id may be reused.) */
+   *  under the new thread. */
   bool restartableHere() const {
-    return !(thread_.joinable() && isCallbackThread()) && losingOn_.load() != std::this_thread::get_id();
+    return !isCallbackThread() && losingOn_.load() != std::this_thread::get_id();
   }
 
-  void start() {
+  void start(std::shared_ptr<StreamingSocket> socket, std::shared_ptr<NamedPipe> pipe) {
+    // One step to a disconnect() on another thread: that one ends the whole
+    // new connection, or none of it.
+    std::lock_guard<std::mutex> joining(joinMutex_);
+    {
+      std::lock_guard<std::mutex> lock(transportMutex_);
+      socket_ = std::move(socket);
+      pipe_ = std::move(pipe);
+    }
     stop_ = false;
     abandoned_ = false;
     lostNotified_ = false;
@@ -1020,23 +1087,30 @@ private:
     thread_ = std::thread([this] {
       while (!assigned_.load(std::memory_order_acquire)) std::this_thread::yield();
       threadId_ = std::this_thread::get_id();
+      const std::weak_ptr<char> alive = lifetime_;
       run();
+      // An ended thread's id may be given to another, which is not inside a
+      // callback of this.
+      if (!alive.expired()) threadId_ = std::thread::id();
     });
     assigned_.store(true, std::memory_order_release);
   }
 
-  /** False when connectionLost() deleted this. */
-  bool notifyLost() {
+  /** The connection is over. True for the one caller that is to say so. */
+  bool claimLost() {
     connected_ = false;
-    if (madeNotified_.load() && !lostNotified_.exchange(true)) {
-      const std::weak_ptr<char> alive = lifetime_;
-      losingOn_ = std::this_thread::get_id();
-      connectionLost();
-      if (alive.expired()) return false;
-      losingOn_ = std::thread::id();
-    }
+    return madeNotified_.load() && !lostNotified_.exchange(true);
+  }
+  /** False when connectionLost() deleted this. */
+  bool callLost() {
+    const std::weak_ptr<char> alive = lifetime_;
+    losingOn_ = std::this_thread::get_id();
+    connectionLost();
+    if (alive.expired()) return false;
+    losingOn_ = std::thread::id();
     return true;
   }
+  bool notifyLost() { return !claimLost() || callLost(); }
 
   void run() {
     // A created pipe has no peer yet: wait for one, stoppably.
@@ -1093,8 +1167,11 @@ private:
   int writeTimeoutMs_ = 10000;
   mutable std::mutex transportMutex_;
   std::mutex writeMutex_;
-  std::unique_ptr<StreamingSocket> socket_;
-  std::unique_ptr<NamedPipe> pipe_;
+  std::mutex joinMutex_; // starting thread_, and waiting for it
+  // Shared with a disconnect() in progress, which closes the pipe on one
+  // thread while another may be releasing it.
+  std::shared_ptr<StreamingSocket> socket_;
+  std::shared_ptr<NamedPipe> pipe_;
   std::thread thread_;
   std::atomic<bool> assigned_{false}; // thread_ holds the running thread (see start)
   std::atomic<std::thread::id> threadId_{std::thread::id()};
@@ -1139,6 +1216,7 @@ public:
   bool beginWaitingForSocket(int portNumber, const std::string& bindAddress = std::string()) {
     if (onServerThread()) return false;
     stop();
+    std::lock_guard<std::mutex> joining(joinMutex_);
     if (!socket_.createListener(portNumber, bindAddress)) return false;
     stop_ = false;
     threadId_ = std::thread::id(); // not the last thread's, until the new one says
@@ -1156,6 +1234,7 @@ public:
         if (InterprocessConnection* connection = createConnectionObject())
           connection->initialiseWithSocket(std::move(client));
       }
+      if (!alive.expired()) threadId_ = std::thread::id(); // which another thread may be given now
     });
     assigned_.store(true, std::memory_order_release);
     return true;
@@ -1166,10 +1245,16 @@ public:
    *  there the listener closes at once, and the thread, which ends when
    *  createConnectionObject returns, is joined by the next stop() or the
    *  destructor. It joined itself, which throws, out of a thread: the
-   *  process ended in std::terminate. */
+   *  process ended in std::terminate. Any thread, and several at once. */
   void stop() {
+    if (onServerThread()) {
+      stop_ = true;
+      socket_.close();
+      return;
+    }
+    std::lock_guard<std::mutex> joining(joinMutex_); // see InterprocessConnection::disconnect()
     stop_ = true;
-    if (thread_.joinable() && !onServerThread()) thread_.join();
+    if (thread_.joinable()) thread_.join();
     socket_.close();
   }
 
@@ -1183,10 +1268,10 @@ protected:
   virtual InterprocessConnection* createConnectionObject() = 0;
 
 private:
-  /** Asked only while the thread is unjoined: a joined thread's id may be reused. */
-  bool onServerThread() const { return thread_.joinable() && threadId_.load() == std::this_thread::get_id(); }
+  bool onServerThread() const { return threadId_.load() == std::this_thread::get_id(); }
 
   StreamingSocket socket_;
+  std::mutex joinMutex_; // starting thread_, and waiting for it
   std::thread thread_;
   std::atomic<bool> assigned_{false}; // thread_ holds the running thread
   std::atomic<std::thread::id> threadId_{std::thread::id()};
@@ -1214,11 +1299,18 @@ class KeepAliveConnection final : public InterprocessConnection {
 public:
   std::function<void()> onMade, onLost, onKill;
   std::function<void(const std::vector<uint8_t>&)> onMessage;
+  /** The coordinator's end. While this end's handler runs, nothing the other
+   *  end sends is read, and that is not the other end's silence. The worker's
+   *  end counts it as silence all the same: nothing else would notice a job
+   *  that never returns. Set before connecting. */
+  bool ownHandlerMayBeSlow = false;
 
   KeepAliveConnection() : InterprocessConnection(false, kCoordinatorMagic) {}
   ~KeepAliveConnection() override {
-    stopPinging();
+    // In this order: a ping waiting behind a blocked sender returns once the
+    // pipe is closed.
     disconnect(-1, false);
+    stopPinging();
   }
 
   void startPinging(int timeoutMs) {
@@ -1229,24 +1321,11 @@ public:
       std::lock_guard<std::mutex> lock(pingMutex_);
       pingStop_ = false;
     }
+    std::lock_guard<std::mutex> joining(joinMutex_);
     pinger_ = std::thread([this] {
       pingerId_ = std::this_thread::get_id();
-      std::unique_lock<std::mutex> lock(pingMutex_);
-      for (;;) {
-        pingWake_.wait_for(lock, std::chrono::milliseconds((std::max)(10, timeoutMs_ / 4)), [this] { return pingStop_; });
-        if (pingStop_) return;
-        lock.unlock();
-        const uint8_t ping = kPingMessage;
-        sendMessage(&ping, 1);
-        const auto silent = std::chrono::steady_clock::now() - lastHeard();
-        if (isConnected() && silent > std::chrono::milliseconds(timeoutMs_)) {
-          // It has hung. The connection's own thread reports the loss; this
-          // one must not wait for that thread, which may be waiting for it.
-          abandon();
-          return;
-        }
-        lock.lock();
-      }
+      ping();
+      pingerId_ = std::thread::id(); // which another thread may be given now
     });
   }
 
@@ -1258,12 +1337,20 @@ public:
       pingStop_ = true;
     }
     pingWake_.notify_all();
-    if (pinger_.joinable() && pingerId_.load() != std::this_thread::get_id()) pinger_.join();
+    if (pingerId_.load() == std::this_thread::get_id()) return;
+    std::lock_guard<std::mutex> joining(joinMutex_); // two at once would join it twice
+    if (pinger_.joinable()) pinger_.join();
   }
 
   /** Whether the caller is one of this connection's threads -- inside a
    *  callback, where it must not be destroyed. */
   bool isOwnThread() const { return isCallbackThread() || pingerId_.load() == std::this_thread::get_id(); }
+
+  /** Asks the worker to quit, unless that would have to wait. */
+  void sendKill() {
+    const uint8_t kill = kKillMessage;
+    trySendMessage(&kill, 1);
+  }
 
   bool send(uint8_t type, const std::vector<uint8_t>& payload) {
     std::vector<uint8_t> m;
@@ -1283,18 +1370,49 @@ public:
   void messageReceived(const std::vector<uint8_t>& message) override {
     heard();
     if (message.empty()) return;
+    const std::weak_ptr<char> alive = handlerLifetime_;
+    inHandler_ = true;
     if (message[0] == kUserMessage && onMessage) onMessage(std::vector<uint8_t>(message.begin() + 1, message.end()));
     else if (message[0] == kKillMessage && onKill) onKill();
+    if (alive.expired()) return; // the handler deleted this
+    heard();
+    inHandler_ = false;
   }
 
 private:
+  void ping() {
+    std::unique_lock<std::mutex> lock(pingMutex_);
+    for (;;) {
+      pingWake_.wait_for(lock, std::chrono::milliseconds((std::max)(10, timeoutMs_ / 4)), [this] { return pingStop_; });
+      if (pingStop_) return;
+      lock.unlock();
+      const uint8_t message = kPingMessage;
+      sendMessage(&message, 1);
+      // Read in this order: a handler that ends in between has been heard
+      // from by the time it is no longer busy.
+      const auto now = std::chrono::steady_clock::now();
+      const bool busy = ownHandlerMayBeSlow && inHandler_.load();
+      const auto silent = now - lastHeard();
+      if (!busy && isConnected() && silent > std::chrono::milliseconds(timeoutMs_)) {
+        // It has hung. The connection's own thread reports the loss; this
+        // one must not wait for that thread, which may be waiting for it.
+        abandon();
+        return;
+      }
+      lock.lock();
+    }
+  }
+
   void heard() { lastHeard_.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
   std::chrono::steady_clock::time_point lastHeard() const {
     return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(lastHeard_.load()));
   }
 
   std::atomic<std::chrono::steady_clock::rep> lastHeard_{0};
+  std::atomic<bool> inHandler_{false};
+  std::shared_ptr<char> handlerLifetime_ = std::make_shared<char>('\0');
   int timeoutMs_ = kDefaultWorkerTimeoutMs;
+  std::mutex joinMutex_; // starting pinger_, and waiting for it
   std::thread pinger_;
   std::atomic<std::thread::id> pingerId_{std::thread::id()};
   std::mutex pingMutex_;
@@ -1328,8 +1446,9 @@ public:
    *  killWorkerProcess() in its own destructor, before its handlers go. */
   virtual ~ChildProcessCoordinator() {
     killWorkerProcess();
+    std::vector<std::shared_ptr<ipcdetail::KeepAliveConnection>> finished;
     std::lock_guard<std::mutex> lock(mutex_);
-    retired_.clear();
+    finished.swap(retired_); // destroyed after the lock is released
   }
   ///@{
   /** Not copyable: the worker and its connection have one owner. */
@@ -1340,7 +1459,10 @@ public:
   /**
    * Starts executableToLaunch with "<commandLineUniqueID>:<pipe>" (and any
    * extra arguments) and waits up to timeoutMs (0: eight seconds) for it to
-   * connect. False -- and no process left running -- if it does not.
+   * connect. False -- and no process left running -- if it does not. The
+   * same time is the silence that counts as a hang, and a worker given the
+   * same timeout may spend no longer than it in one handler (see
+   * ChildProcessWorker::handleMessageFromCoordinator).
    * streamFlags as ChildProcess::start; 0 sends its output nowhere.
    */
   bool launchWorkerProcess(const std::string& executableToLaunch, const std::string& commandLineUniqueID,
@@ -1349,17 +1471,17 @@ public:
     killWorkerProcess();
     {
       // Connections retired from inside their own callbacks have finished by
-      // now -- unless this is still one of their threads.
+      // now -- unless this is still one of their threads. Destroyed after the
+      // lock is released: a callback still on its way out may want it.
+      std::vector<std::shared_ptr<ipcdetail::KeepAliveConnection>> finished, kept;
       std::lock_guard<std::mutex> lock(mutex_);
-      retired_.erase(std::remove_if(retired_.begin(), retired_.end(),
-                                    [](const std::unique_ptr<ipcdetail::KeepAliveConnection>& c) {
-                                      return !c->isOwnThread();
-                                    }),
-                     retired_.end());
+      for (auto& c : retired_) (c->isOwnThread() ? kept : finished).push_back(std::move(c));
+      retired_ = std::move(kept);
     }
     const int timeout = timeoutMs > 0 ? timeoutMs : ipcdetail::kDefaultWorkerTimeoutMs;
     const std::string pipeName = "sonore-ipc-" + uuidToString(makeUuid());
-    auto connection = std::make_unique<ipcdetail::KeepAliveConnection>();
+    auto connection = std::make_shared<ipcdetail::KeepAliveConnection>();
+    connection->ownHandlerMayBeSlow = true;
     std::mutex madeMutex;
     std::condition_variable madeSignal;
     bool made = false;
@@ -1405,38 +1527,27 @@ public:
   }
 
   /** Tells the worker to quit, then makes sure: a worker that has not gone
-   *  within a second is killed. Does not call handleConnectionLost. */
+   *  within a second is killed. Does not call handleConnectionLost. A
+   *  sendMessageToWorker() that another thread is waiting in returns false.
+   *  No handler is running when it returns, unless it was called from one. */
   void killWorkerProcess() {
-    std::unique_ptr<ipcdetail::KeepAliveConnection> connection;
-    std::unique_ptr<ChildProcess> child;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      connection = std::move(connection_);
-      child = std::move(child_);
-    }
-    killing_ = true;
-    if (connection) {
-      connection->send(ipcdetail::kKillMessage, std::vector<uint8_t>());
-      connection->stopPinging();
-      connection->disconnect(-1, false);
-      if (connection->isOwnThread()) {
-        // Called from handleConnectionLost or a message handler: this very
-        // thread is the connection's, and is still inside it. It is kept,
-        // finished, and destroyed by the next launch or the destructor.
-        std::lock_guard<std::mutex> lock(mutex_);
-        retired_.push_back(std::move(connection));
-      }
-    }
-    if (child && !child->waitForProcessToFinish(1000)) child->kill();
-    killing_ = false;
+    // Again after a handler was waited for: it may have launched another.
+    do killOne();
+    while (waitForHandlers());
   }
 
   /** Sends one message, delivered whole to the worker's
    *  handleMessageFromCoordinator(). False when no worker is connected or
    *  the write failed. Any thread. */
   bool sendMessageToWorker(const std::vector<uint8_t>& message) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return connection_ && connection_->send(ipcdetail::kUserMessage, message);
+    std::shared_ptr<ipcdetail::KeepAliveConnection> connection;
+    {
+      // Not held while it writes, which takes up to the timeout when the
+      // worker has stopped reading: killWorkerProcess() needs it to end that.
+      std::lock_guard<std::mutex> lock(mutex_);
+      connection = connection_;
+    }
+    return connection && connection->send(ipcdetail::kUserMessage, message);
   }
 
   /** The worker's process: its output (if streamFlags captured it) and, once
@@ -1446,16 +1557,66 @@ public:
     return child_.get();
   }
 
-  /** On the connection's thread. */
+  /** On the connection's thread. It may take longer than the timeout; what
+   *  the worker sends meanwhile, and its end, wait until it returns. Not for
+   *  ever: once the pipe is full (some 64 KB), a send of the worker's that
+   *  finds no room for ten seconds ends the connection. */
   virtual void handleMessageFromWorker(const std::vector<uint8_t>& message) { (void) message; }
   /** On the connection's (or the watchdog's) thread: the worker exited,
    *  crashed, or stopped answering. */
   virtual void handleConnectionLost() {}
 
 private:
+  void killOne() {
+    std::shared_ptr<ipcdetail::KeepAliveConnection> connection;
+    std::unique_ptr<ChildProcess> child;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      connection = std::move(connection_);
+      child = std::move(child_);
+      // Called from handleConnectionLost or a message handler: this very
+      // thread is the connection's, and is still inside it. It is kept, and
+      // seen by another thread's killWorkerProcess() from now on, until that
+      // or the next launch or the destructor has waited for it.
+      if (connection && connection->isOwnThread()) retired_.push_back(connection);
+    }
+    if (!connection && !child) return; // or another caller's killing_ ended here
+    killing_ = true;
+    if (connection) {
+      // Nothing here waits for a worker that no longer reads: not the message
+      // -- a worker still well sees the pipe end if it was not sent -- and
+      // not the pinger, which may be behind a blocked sender until the pipe
+      // is closed.
+      connection->sendKill();
+      connection->disconnect(-1, false);
+      connection->stopPinging();
+    }
+    if (child && !child->waitForProcessToFinish(1000)) child->kill();
+    killing_ = false;
+  }
+
+  /** Waits for a handler that called killWorkerProcess() itself and is still
+   *  running: a subclass destroyed after its own call to that had its handler
+   *  go on in it. True if there was one. Not from a handler, which would be
+   *  waiting for itself, or for another that waits for it. */
+  bool waitForHandlers() {
+    std::vector<std::shared_ptr<ipcdetail::KeepAliveConnection>> inside;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto& c : retired_)
+        if (c->isOwnThread()) return false;
+      inside.swap(retired_);
+    }
+    for (const auto& c : inside) {
+      c->disconnect(-1, false);
+      c->stopPinging();
+    }
+    return !inside.empty();
+  }
+
   std::mutex mutex_;
-  std::unique_ptr<ipcdetail::KeepAliveConnection> connection_;
-  std::vector<std::unique_ptr<ipcdetail::KeepAliveConnection>> retired_;
+  std::shared_ptr<ipcdetail::KeepAliveConnection> connection_; // shared with a send in progress
+  std::vector<std::shared_ptr<ipcdetail::KeepAliveConnection>> retired_;
   std::unique_ptr<ChildProcess> child_;
   std::atomic<bool> killing_{false};
 };
@@ -1478,8 +1639,8 @@ public:
   /** Disconnects without calling handleConnectionLost(). */
   virtual ~ChildProcessWorker() {
     if (connection_) {
+      connection_->disconnect(-1, false); // first, as ~KeepAliveConnection
       connection_->stopPinging();
-      connection_->disconnect(-1, false);
     }
   }
   ///@{
@@ -1497,7 +1658,9 @@ public:
   }
   /** The same, given the arguments already split (main's argv, say). The
    *  last argument with the prefix wins; `timeoutMs` (0: eight seconds)
-   *  bounds the connection and sets the silence that counts as a hang. */
+   *  bounds the connection and sets the silence that counts as a hang: the
+   *  coordinator's, and this worker's own when one of its handlers takes
+   *  longer (see handleMessageFromCoordinator). */
   bool initialiseFromArguments(const std::vector<std::string>& arguments, const std::string& commandLineUniqueID,
                                int timeoutMs = 0) {
     const std::string prefix = commandLineUniqueID + ":";
@@ -1527,9 +1690,14 @@ public:
     return connection_ && connection_->send(ipcdetail::kUserMessage, message);
   }
 
-  /** One message from sendMessageToWorker(), on the connection's thread. */
+  /** One message from sendMessageToWorker(), on the connection's thread.
+   *  Return within the timeout: a handler that takes longer counts as hung,
+   *  since one that never returns looks the same. The connection ends, at
+   *  both ends, and the messages after it are lost. For longer jobs give both
+   *  ends a longer timeout, or run them on a thread of your own. */
   virtual void handleMessageFromCoordinator(const std::vector<uint8_t>& message) { (void) message; }
-  /** Connected to the coordinator, on the connection's thread. */
+  /** Connected to the coordinator, on the connection's thread. Return within
+   *  the timeout, as from handleMessageFromCoordinator(). */
   virtual void handleConnectionMade() {}
   /** Called once when the coordinator has gone, hung, or asked this worker
    *  to quit -- the worker should exit. On the connection's (or the

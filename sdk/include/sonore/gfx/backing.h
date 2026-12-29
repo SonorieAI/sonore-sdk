@@ -51,6 +51,7 @@
 // else.
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -349,6 +350,57 @@ private:
   size_t heldPixels_ = 0;
   bool fullRepaintNeeded_ = true;
 };
+
+namespace detail {
+
+/** The windows this module's peers have open, by their native handles: what a
+ *  component with a native window of its own (native_embed.h) asks about the
+ *  one it is put into. Looked up by handle and never read out of a window,
+ *  which may be the host's, or another plugin's built with another version. */
+struct OpenPeer {
+  void* handle;
+  const Backing* backing;
+};
+inline std::vector<OpenPeer>& openPeers() {
+  static std::vector<OpenPeer> open;
+  return open;
+}
+inline void peerOpened(void* handle, const Backing& backing) { openPeers().push_back({handle, &backing}); }
+
+/** What the window with this handle is drawn at, the host's scale included. 0
+ *  for one that is not a peer of this module's. */
+inline float peerScale(void* handle) {
+  for (const OpenPeer& p : openPeers())
+    if (p.handle == handle) return p.backing->scale();
+  return 0.0f;
+}
+
+/** Things that must take their native windows OUT of a peer's window before
+ *  it is destroyed -- the embedded native views. Destroying a window
+ *  destroys its children, and a foreign HWND or an ActiveX site parented to
+ *  the peer is not the peer's to destroy: a frame remade by setResizable
+ *  took the caller's window with it. Called with the peer's own handle. */
+using DetachHook = void (*)(void* peerWindow);
+inline std::vector<DetachHook>& detachHooks() {
+  static std::vector<DetachHook> hooks;
+  return hooks;
+}
+inline void addDetachHook(DetachHook hook) {
+  std::vector<DetachHook>& hooks = detachHooks();
+  if (std::find(hooks.begin(), hooks.end(), hook) == hooks.end()) hooks.push_back(hook);
+}
+
+/** A peer is about to destroy its window. */
+inline void peerClosing(void* handle) {
+  std::vector<OpenPeer>& open = openPeers();
+  open.erase(std::remove_if(open.begin(), open.end(), [&](const OpenPeer& p) { return p.handle == handle; }),
+             open.end());
+  // Over a copy: a hook is free to register another.
+  const std::vector<DetachHook> hooks = detachHooks();
+  for (DetachHook hook : hooks) hook(handle);
+}
+
+} // namespace detail
 
 } // namespace gfx
 } // namespace sonore
