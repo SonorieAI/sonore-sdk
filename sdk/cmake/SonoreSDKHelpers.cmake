@@ -579,7 +579,8 @@ endfunction()
 #   (zip)      the library added under lib/<abi>/, every entry STORED, by the
 #              JDK's jar -- Android wants native code and resources.arsc
 #              uncompressed so it can map them where they lie
-#   zipalign   those entries aligned to 16 KB pages (Android 15's page size)
+#   zipalign   those entries aligned to 16 KB pages (Android 15's page size),
+#              as the library's own segments are (sdk/CMakeLists.txt)
 #   apksigner  signed with the debug key: ~/.android/debug.keystore when
 #              Android Studio made one, else one made here
 #

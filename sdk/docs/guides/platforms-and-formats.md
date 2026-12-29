@@ -222,7 +222,9 @@ Android 10. `BUNDLE_ID` is the app's package name, where every part has to start
 with a letter and hold only letters, digits and `_`: any other id is made into
 one (`com.8dio.my-synth` becomes `com.p8dio.my_synth`), and configuring says so.
 `VERSION` makes the version code Android compares, 1002003 for 1.2.3 with three
-digits for each of the last two, so give every release a higher one.
+digits for each of the last two, so give every release a higher one. The library
+is linked for phones with 16 KB pages whatever the NDK; one you bring already
+built has to be as well.
 The app shows the plugin's page in a WebView, or the native
 editor; plays through AAudio while it is in front; takes every MIDI keyboard
 plugged in; and, for an effect, the microphone, by the same rule as on iOS.

@@ -260,6 +260,7 @@ endfunction()
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
   _sdk_brings(threads "-l?pthread" -DCMAKE_HAVE_LIBC_PTHREAD=OFF)
 endif()
+_sdk_brings(android "max-page-size=16384" -DAS_ANDROID=ON)
 
 message(STATUS "an Android app has its page, a Mac's bundles are their vendor's, a setting reaches "
                "every compile of the plugin, and each system gets its own version, loader and libraries")

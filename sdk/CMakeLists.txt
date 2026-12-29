@@ -173,6 +173,10 @@ if(ANDROID)
   # activity for its window, and the log for what a phone has instead of a
   # terminal. System libraries every device has from Android 9 on.
   target_link_libraries(sonore_sdk INTERFACE aaudio android log)
+  # Segments that a phone with 16 KB pages can map. NDK r28 and later link them
+  # so by themselves; r27 and older align them to 4 KB, which such a phone runs
+  # with a warning at best and Google Play no longer takes.
+  target_link_options(sonore_sdk INTERFACE "LINKER:-z,max-page-size=16384" "LINKER:-z,common-page-size=16384")
 endif()
 if(APPLE)
   # The audio and MIDI headers call CoreAudio, AudioToolbox and CoreMIDI
