@@ -3,21 +3,26 @@
 # Run in script mode at BUILD time, so editing a file in the folder rebuilds
 # the plugin with it:
 #
-#   cmake -DDIR=<folder> -DOUT=<header> [-DENTRY=index.html] -P SonoreEmbedUi.cmake
+#   cmake -DDIR=<folder> -DOUT=<header> [-DENTRY=index.html] [-DNUMBERS=ON] -P SonoreEmbedUi.cmake
 #
 # Every file becomes a string literal of hex escapes, cut into pieces of 3000
-# bytes. The size of a piece is the one thing here that is not free: MSVC
-# refuses a single literal over 16380 characters (C2026), and a piece of 3000
-# bytes is 12000 characters escaped. Adjacent pieces concatenate into one
-# array, which every compiler takes at any length; a 1.3 MB folder (three.js
-# and an HDRI) embeds in about two seconds and compiles in about one.
+# bytes. The pieces concatenate into one array, which gcc and clang take at any
+# length; a 1.3 MB folder (three.js and an HDRI) embeds in about two seconds
+# and compiles in about one.
+#
+# Not with cl.exe, which copies the whole string again for every piece it adds:
+# a file of 8 MB took it 10 GB of memory, and one of 20 MB failed (C1060). With
+# NUMBERS the file is an array of 64-bit numbers instead, of the same bytes in
+# memory on any little-endian machine, and takes it 0.3 GB for 8 MB. (3000 is
+# a multiple of 8, so only a file's last piece ends in part of a number.)
 #
 # Hidden files (.DS_Store, .gitkeep) and Thumbs.db stay out. The build runs
-# this only when a file in the folder is newer than the header, so the header
-# is always written: one left untouched would stay older than the file that
-# triggered it, and every later build would run this again. It is written
-# beside its place and moved there whole: a run that stopped half way left a
-# header newer than the folder, which the next build took for finished.
+# this only when a file in the folder, or the list of them that sonore_add_ui()
+# keeps, is newer than the header, so the header is always written: one left
+# untouched would stay older than the file that triggered it, and every later
+# build would run this again. It is written beside its place and moved there
+# whole: a run that stopped half way left a header newer than the folder, which
+# the next build took for finished.
 
 # A script run with -P inherits none of the project's policies, so it sets its
 # own. Without this line CMake 3.x reads `IN_LIST` under the OLD policy
@@ -78,14 +83,34 @@ foreach(_f IN LISTS _kept)
     set(_hasEntry TRUE)
   endif()
   file(SIZE "${DIR}/${_f}" _bytes)
-  file(APPEND "${_part}" "// ${_f}: ${_bytes} bytes\nstatic const char d${_i}[] =\n")
+  if(NUMBERS)
+    file(APPEND "${_part}" "// ${_f}: ${_bytes} bytes\nstatic const unsigned long long d${_i}[] = {\n")
+  else()
+    file(APPEND "${_part}" "// ${_f}: ${_bytes} bytes\nstatic const char d${_i}[] =\n")
+  endif()
   set(_pieces "")
   set(_held 0)
   set(_pos 0)
   while(_pos LESS _bytes)
     file(READ "${DIR}/${_f}" _piece OFFSET ${_pos} LIMIT 3000 HEX)
-    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "\\\\x\\1" _piece "${_piece}")
-    string(APPEND _pieces "    \"${_piece}\"\n")
+    if(NUMBERS)
+      # Eight bytes a number, the last of them on top; the file's own last
+      # number filled up with zeros, which its size in the table leaves out.
+      string(LENGTH "${_piece}" _over)
+      math(EXPR _over "${_over} % 16")
+      if(_over)
+        math(EXPR _over "16 - ${_over}")
+        string(REPEAT "0" ${_over} _zeros)
+        string(APPEND _piece "${_zeros}")
+      endif()
+      set(_b "([0-9a-f][0-9a-f])")
+      string(REGEX REPLACE "${_b}${_b}${_b}${_b}${_b}${_b}${_b}${_b}" "0x\\8\\7\\6\\5\\4\\3\\2\\1ull,"
+             _piece "${_piece}")
+      string(APPEND _pieces "    ${_piece}\n")
+    else()
+      string(REGEX REPLACE "([0-9a-f][0-9a-f])" "\\\\x\\1" _piece "${_piece}")
+      string(APPEND _pieces "    \"${_piece}\"\n")
+    endif()
     math(EXPR _pos "${_pos} + 3000")
     math(EXPR _held "${_held} + 1")
     if(_held EQUAL 16)
@@ -94,7 +119,12 @@ foreach(_f IN LISTS _kept)
       set(_held 0)
     endif()
   endwhile()
-  if(_bytes EQUAL 0)
+  if(NUMBERS)
+    if(_bytes EQUAL 0)
+      set(_pieces "    0ull\n")
+    endif()
+    string(APPEND _pieces "}")
+  elseif(_bytes EQUAL 0)
     set(_pieces "    \"\"\n")
   endif()
   file(APPEND "${_part}" "${_pieces};\n")

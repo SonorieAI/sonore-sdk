@@ -4,8 +4,9 @@
 # file, and one of a megabyte. A program built with it compares its table with
 # the folder, both ways and byte for byte.
 #
-# Then the three builds after the first: a file edited, a file added, and
-# nothing changed at all, which must not embed again.
+# Then the builds after the first: a file edited, a file added, one added that
+# is older than the build, one taken away, and nothing changed at all, which
+# must not embed again.
 #
 #   cmake -DSDK=<sdk dir> -DWORK=<scratch dir> -DCONFIG=<Release> -DGEN=<generator>
 #         [-DPLATFORM=<x64>] [-DTOOLSET=<ClangCL>] -P embed_ui.cmake
@@ -72,6 +73,7 @@ add_custom_target(compare COMMAND embed VERBATIM)
 add_custom_command(OUTPUT control.txt COMMAND \"\${CMAKE_COMMAND}\" -E touch control.txt
                    DEPENDS \"${SDK}/cmake/SonoreEmbedUi.cmake\" main.cpp VERBATIM)
 target_sources(embed PRIVATE control.txt)
+file(WRITE \"\${CMAKE_BINARY_DIR}/msvc.txt\" \"\${MSVC}\")
 add_dependencies(compare embed)
 ")
 
@@ -103,12 +105,25 @@ function(_later)
   endif()
 endfunction()
 _compare("the first build" 10)
+# cl.exe takes 10 GB of memory for 8 MB of string, and none over 20 MB or so.
+file(READ "${project}/build/msvc.txt" msvc)
+file(STRINGS "${header}" strings REGEX "^static const char d[0-9]+" LIMIT_COUNT 1)
+if(msvc AND strings)
+  message(FATAL_ERROR "the folder is in strings, which Visual Studio cannot compile at any size")
+endif()
 _later()
 file(APPEND "${ui}/img].png" " edited")
 _compare("a file edited" 10)
 _later()
 file(WRITE "${ui}/added [2].css" "p{}")
 _compare("a file added" 11)
+_later()
+# As a copy out of a zip has: this file's date, which is before the build's.
+file(COPY "${CMAKE_CURRENT_LIST_FILE}" DESTINATION "${ui}")
+_compare("a file older than the build added" 12)
+_later()
+file(REMOVE "${ui}/img[1].png")
+_compare("a file taken away" 11)
 _later()
 file(APPEND "${ui}/$x @z@ 100% b.txt" " edited")
 _compare("a file with a % in its name edited" 11)

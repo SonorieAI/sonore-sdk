@@ -954,10 +954,10 @@ endfunction()
 #
 # DIR is relative to the CMakeLists.txt that calls this. The folder is read
 # at BUILD time (cmake/SonoreEmbedUi.cmake), so editing a file in it rebuilds
-# the plugin; adding a file is picked up by the next configure, which the
-# build triggers itself (CONFIGURE_DEPENDS). Call it on every target that
-# opens the editor: sonore_add_plugin() and sonore_add_standalone() do it for
-# their own targets when handed UI_DIR.
+# the plugin; adding or removing a file is picked up by the next configure,
+# which the build triggers itself (CONFIGURE_DEPENDS). Call it on every target
+# that opens the editor: sonore_add_plugin() and sonore_add_standalone() do it
+# for their own targets when handed UI_DIR.
 function(sonore_add_ui TARGET)
   cmake_parse_arguments(ARG "" "DIR;ENTRY" "" ${ARGN})
   _sonore_check_args(sonore_add_ui ${TARGET})
@@ -986,10 +986,22 @@ function(sonore_add_ui TARGET)
   string(REPLACE "[" "${_open}" _found "${_found}")
   string(REPLACE "]" "${_close}" _found "${_found}")
   set(_out "${CMAKE_CURRENT_BINARY_DIR}/sonore_ui/${TARGET}/sonore_ui_assets.h")
+  # cl.exe compiles a long string in memory that grows with the square of its
+  # length: see SonoreEmbedUi.cmake.
+  set(_numbers OFF)
+  if(MSVC)
+    set(_numbers ON)
+  endif()
+  # Which files there are and how old, in a file the header depends on beside
+  # them. By the files' dates alone, one copied in with an old date (out of a
+  # zip, or by Explorer) was not newer than the header and stayed out of the
+  # plugin, and one taken out of the folder stayed in it. Written only when it
+  # is another, or every configure would embed the folder again.
+  set(_listed "${ARG_ENTRY}")
   add_custom_command(OUTPUT "${_out}"
-    COMMAND "${CMAKE_COMMAND}" "-DDIR=${_dir}" "-DOUT=${_out}" "-DENTRY=${ARG_ENTRY}"
+    COMMAND "${CMAKE_COMMAND}" "-DDIR=${_dir}" "-DOUT=${_out}" "-DENTRY=${ARG_ENTRY}" "-DNUMBERS=${_numbers}"
             -P "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
-    DEPENDS "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
+    DEPENDS "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake" "${_out}.files"
     COMMENT "Embedding the ${TARGET} interface from ${ARG_DIR}"
     VERBATIM)
   foreach(_f IN LISTS _found)
@@ -997,8 +1009,19 @@ function(sonore_add_ui TARGET)
     string(REPLACE "${_close}" "]" _f "${_f}")
     if(EXISTS "${_f}") # half of a name with a ; in it is not; the build says so
       add_custom_command(OUTPUT "${_out}" APPEND DEPENDS "${_f}")
+      file(SIZE "${_f}" _size)
+      file(TIMESTAMP "${_f}" _date "%s" UTC)
+      string(APPEND _listed "\n${_f} ${_size} ${_date}")
     endif()
   endforeach()
+  string(SHA256 _listed "${_listed}")
+  set(_was "")
+  if(EXISTS "${_out}.files")
+    file(READ "${_out}.files" _was)
+  endif()
+  if(NOT _was STREQUAL _listed)
+    file(WRITE "${_out}.files" "${_listed}")
+  endif()
   target_sources(${TARGET} PRIVATE "${_out}")
   target_compile_definitions(${TARGET} PRIVATE "SONORE_UI_ASSETS_HEADER=\"${_out}\"")
   # And where else the target's source is compiled. A standalone is two targets
