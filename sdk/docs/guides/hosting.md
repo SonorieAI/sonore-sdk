@@ -30,7 +30,9 @@ the host. `sonore::host::scanDirectoryCached` keeps a
 
 Several hosts may use one cache file at the same time: what one blacklists or
 forgives reaches the others. They take turns at writing it by a lock on an empty
-file beside it, `plugins.cache.lock` here, which stays there.
+file beside it, `plugins.cache.lock` here, which stays there. The list of plugins
+found is that of the host that saved last: files only another had scanned are
+opened again at a later scan.
 
 Which files: `sonore::host::installedPluginFiles()` lists every plugin installed
 on the machine, or those of one format, `"CLAP"`, `"VST3"`, `"LV2"`, `"AU"` or

@@ -494,7 +494,9 @@ public:
    *  so a crash mid-write leaves the previous cache whole. A scan mark of
    *  another process still in the file is kept, and so is what another
    *  process has blacklisted since this object read or wrote it; what another
-   *  has forgiven since stays forgiven. False when it could not be written.
+   *  has forgiven since stays forgiven. The list of plugins found is this
+   *  object's alone: files only another process had scanned are opened again
+   *  at a later scan. False when it could not be written.
    *
    *  Processes that write one cache take turns, by a lock on an empty file
    *  beside it, "<path>.lock", which stays there. One that cannot be had -- a
