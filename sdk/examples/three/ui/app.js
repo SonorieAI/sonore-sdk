@@ -14,7 +14,8 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 const stage = document.getElementById("stage");
 const labelLayer = document.getElementById("labels");
 
-// A module runs before 'sonore:ready' fires, so it can wait for it.
+// A module runs before 'sonore:ready' fires, up to its first await, so it can
+// wait for it: add this before awaiting anything.
 addEventListener("sonore:ready", () => {
   let renderer;
   try {

@@ -132,6 +132,8 @@ struct Outcome {
   std::vector<int> setIndices;
   /** Every captureKeys the page sent, 1 or 0, in order. */
   std::vector<int> captures;
+  /** What the page asked to be sent, and when it said it was ready. */
+  std::string asks;
   std::vector<WPARAM> hostKeys;
   int hostGot(WPARAM key) const {
     int n = 0;
@@ -182,7 +184,12 @@ static Outcome run(const std::string& html, int ms, double until,
   g_hostKeysDown.clear();
   win32::WebViewHost host;
   host.onMessage = [&out](const BridgeMessage& m) {
-    if (m.kind == BridgeMessage::Kind::Ready) ++out.readies;
+    if (m.kind == BridgeMessage::Kind::Ready) {
+      ++out.readies;
+      out.asks += "ready ";
+    }
+    if (m.kind == BridgeMessage::Kind::Spectrum) out.asks += m.index ? "spectrum+input " : "spectrum ";
+    if (m.kind == BridgeMessage::Kind::UserPreset) out.asks += m.mode + " ";
     if (m.kind == BridgeMessage::Kind::Set) {
       out.sets.push_back(m.value);
       out.setIndices.push_back(m.index);
@@ -335,6 +342,73 @@ static void testHostScale() {
   DestroyWindow(parent);
 }
 
+// The browser's own window inside an editor, and the webview's controller.
+ICoreWebView2Controller* controllerOf(win32::WebViewHost& host);
+template <ICoreWebView2Controller* win32::WebViewHost::*Member>
+struct ControllerOf {
+  friend ICoreWebView2Controller* controllerOf(win32::WebViewHost& host) { return host.*Member; }
+};
+template struct ControllerOf<&win32::WebViewHost::controller_>;
+static BOOL CALLBACK findBrowserWindow(HWND hwnd, LPARAM found) {
+  wchar_t name[64] = L"";
+  GetClassNameW(hwnd, name, 64);
+  if (std::wcscmp(name, L"Chrome_WidgetWin_1") != 0) return TRUE;
+  *(HWND*) found = hwnd;
+  return FALSE;
+}
+
+/** Keys as Windows brings them to the browser, to a page that uses one of them:
+ *  that one is the page's, the other the host's. The browser asks the program
+ *  first for a key with no character, and the page never saw one. */
+static void testKeysFromWindows() {
+  HWND parent = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"webview key test", WS_POPUP, -4000,
+                                -4000, 720, 460, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  ShowWindow(parent, SW_SHOWNOACTIVATE);
+  g_hostWindow = parent;
+  g_hostKeysDown.clear();
+  win32::WebViewHost host;
+  std::vector<int> pageHad;
+  bool ready = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::Ready) ready = true;
+    if (m.kind == BridgeMessage::Kind::CaptureKeys) host.captureKeys = m.value >= 0.5;
+    if (m.kind == BridgeMessage::Kind::Set) pageHad.push_back((int) (m.value * 1000.0 + 0.5));
+  };
+  const std::string html = page("addEventListener('keydown',function(e){sonore.set(0,e.keyCode/1000);"
+                                "if(e.key==='ArrowUp')e.preventDefault();});");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    for (int i = 0; i < kPatience / 20 && !ready; ++i) pump(20);
+    pump(300);
+    BOOL browserKeys = -1;
+    ICoreWebView2Settings* settings = nullptr;
+    ICoreWebView2Settings3* more = nullptr;
+    if (viewOf(host) && SUCCEEDED(viewOf(host)->get_Settings(&settings)) && settings) {
+      if (SUCCEEDED(settings->QueryInterface(IID_PPV_ARGS(&more))) && more) {
+        more->get_AreBrowserAcceleratorKeysEnabled(&browserKeys);
+        more->Release();
+      }
+      settings->Release();
+    }
+    check(browserKeys == FALSE, "F5, Ctrl+R and Ctrl+F are no browser's here: nothing reloads the page or opens a window over it");
+    if (ICoreWebView2Controller* c = controllerOf(host)) c->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump(200);
+    HWND browser = nullptr;
+    EnumChildWindows(parent, findBrowserWindow, (LPARAM) &browser);
+    for (int key : {VK_UP, VK_DELETE, VK_F2}) {
+      const LPARAM scan = 1 | ((LPARAM) MapVirtualKeyW((UINT) key, 0) << 16) | (key == VK_F2 ? 0 : 1 << 24);
+      PostMessageW(browser, WM_KEYDOWN, (WPARAM) key, scan);
+      PostMessageW(browser, WM_KEYUP, (WPARAM) key, scan | (LPARAM) 0xC0000000);
+    }
+    for (int i = 0; i < 250 && g_hostKeysDown.size() < 2; ++i) pump(20);
+    pump(300);
+    check(pageHad == std::vector<int>{VK_UP, VK_DELETE, VK_F2}, "an arrow, Delete and an F key are given to the page");
+    check(g_hostKeysDown == std::vector<WPARAM>{VK_DELETE, VK_F2}, "...and the host has the two the page did not use, not the arrow it did");
+  }
+  host.destroy();
+  g_hostWindow = nullptr;
+  DestroyWindow(parent);
+}
+
 /** Hidden with a key and a knob held, by a page that will not hear them come
  *  up: hidden, it does not run. */
 static void testHiddenWhileHeld() {
@@ -444,6 +518,7 @@ int main() {
 
   testDroppedFiles();
   testHostScale();
+  testKeysFromWindows();
   testHiddenWhileHeld();
   testAskedTwice();
   testSliderLetGo(fallbackHtml(probeDescriptor()), "a slider of the generated panel is let go of, moved or not");
@@ -517,6 +592,51 @@ int main() {
                   "a key it left: %d, want 1; one it took on document: %d)",
                   o.hostGot('A'), o.hostGot('B'), o.hostGot('C'));
     check(o.saw(0.8) && o.hostGot('A') == 0 && o.hostGot('B') == 1 && o.hostGot('C') == 0, line);
+  }
+
+  // A key with no character is asked about the same way. The page's arrows
+  // move its slider, Tab and Enter do what they do on any page, and what a
+  // page has no use for goes on.
+  {
+    const std::string html =
+        "<!doctype html><html><body><input id=s type=range><input id=t type=text><script>"
+        "function press(id,k,c){var e=document.getElementById(id)||document.body;"
+        "var ev=new KeyboardEvent('keydown',{key:k,keyCode:c,bubbles:true,cancelable:true});"
+        "e.dispatchEvent(ev);return ev.defaultPrevented;}"
+        "addEventListener('keydown',function(e){if(e.key==='Home')e.preventDefault();});"
+        "addEventListener('sonore:ready',function(){press('','Delete',46);press('','ArrowLeft',37);press('','Home',36);"
+        "press('s','Escape',27);press('t','F2',113);"
+        "var left=!press('s','ArrowRight',39)&&!press('s','PageUp',33)&&!press('','Tab',9)&&!press('','Enter',13)&&"
+        "!press('','Shift',16);"
+        "setTimeout(function(){sonore.set(0,left?0.9:0.1);},300);});</script></body></html>";
+    const Outcome o = run(html, kPatience, kYes, probeDescriptor(), kNo);
+    check(o.hostKeys == std::vector<WPARAM>{VK_DELETE, VK_LEFT, VK_ESCAPE},
+          "Delete, an arrow and Escape go on to the host, and not one the page took or a text field's");
+    check(o.saw(kYes), "...and the arrows of a slider, Tab and Enter are left to the browser");
+  }
+
+  // Asked for by the page's own script, before anything is ready, as the
+  // guide's samples do. A page that is ready is a new page to the plugin,
+  // which forgets what the one before it asked for, and it forgot this.
+  {
+    const Outcome o = run("<!doctype html><html><body><script>sonore.onSpectrum(function(){},{input:true});"
+                          "sonore.onPresets(function(){});"
+                          "addEventListener('sonore:ready',function(){sonore.set(0,0.35);});</script></body></html>",
+                          kPatience, 0.35);
+    const size_t ready = o.asks.find("ready ");
+    const std::string after = ready == std::string::npos ? std::string() : o.asks.substr(ready);
+    check(after == "ready spectrum+input watch ",
+          "a spectrum and presets asked for as the page loads are asked for once it is ready");
+  }
+
+  // A page that had the keyboard and is loaded again does not have it. Nothing
+  // told the plugin, and the host never got another key.
+  {
+    const Outcome o = run(page("if(performance.getEntriesByType('navigation')[0].type==='reload'){sonore.set(0,0.85);}"
+                               "else{sonore.captureKeys(true);setTimeout(function(){location.reload();},100);}"),
+                          kPatience, 0.85);
+    check(o.saw(0.85) && o.captures.size() > 1 && o.captures[o.captures.size() - 2] == 1 && o.captures.back() == 0,
+          "a page that is loaded again gives the keyboard back");
   }
 
   // A text field keeps its keys; a slider does not type. The bridge took
@@ -606,6 +726,51 @@ int main() {
     std::snprintf(line, sizeof(line),
                   "the page prints a value as the host does (%s, which the host shows as \"%s\")",
                   value, text);
+    check(o.saw(kYes), line);
+  }
+
+  // And every other value: a quarter, a half, a step, one that rounds to
+  // nothing from below. JavaScript rounds a tie away from zero and C to the
+  // even digit, so 1.25 % was 1.3 on the page and 1.2 in the host.
+  {
+    static ParamInfo params[6];
+    params[0] = probeDescriptor().params[0];
+    const auto control = [](int i, const char* unit, float lo, float hi, int steps) {
+      static const char* const ids[] = {"", "mix", "freq", "gain", "width", "eighths"};
+      params[i].id = params[i].label = ids[i];
+      params[i].unit = unit;
+      params[i].minValue = lo;
+      params[i].maxValue = hi;
+      params[i].defaultValue = lo;
+      params[i].stepCount = steps;
+    };
+    control(1, "%", 0.0f, 100.0f, 0);
+    control(2, "Hz", 20.0f, 20000.0f, 0);
+    control(3, "dB", -60.0f, 12.0f, 0);
+    control(4, "", 0.0f, 2.0f, 0);
+    control(5, "", -1.0f, 1.0f, 17);
+    PluginDescriptor desc = probeDescriptor();
+    desc.params = params;
+    desc.numParams = 6;
+    std::string table;
+    int count = 0;
+    const auto add = [&](int i, float v) {
+      char value[40], text[64];
+      jsNumber(value, sizeof(value), (double) v);
+      formatParamValue(params[i], v, text, sizeof(text));
+      table += std::string(count++ ? ",[" : "[") + std::to_string(i) + "," + value + ",'" + escapeForJs(text) + "']";
+    };
+    const float steps[] = {0.0f, 0.25f, 12.5f, 0.125f, 0.005f, 0.0625f};
+    for (int i = 1; i < 6; ++i)
+      for (int k = 0; k < 1700 && params[i].minValue + (float) k * steps[i] <= params[i].maxValue; ++k)
+        add(i, params[i].minValue + (float) k * steps[i]);
+    for (float v : {-0.0004f, -0.00049f, -0.004f, 0.155f, -0.155f, 0.05f}) add(v < 0.0f ? 3 : 4, v);
+    const Outcome o = run(page("var t=[" + table + "],bad=0;t.forEach(function(r){var s=sonore.format(r[0],r[1]);"
+                               "if(s!==r[2])bad++;});sonore.set(0,0.5);sonore.set(0,bad?bad/10000:0.9);"),
+                          kPatience, kYes, desc, 0.5);
+    char line[200];
+    std::snprintf(line, sizeof(line), "...and so for %d values of five controls (%.0f differ)", count,
+                  o.saw(kYes) || o.sets.empty() ? 0.0 : o.sets.back() * 10000.0);
     check(o.saw(kYes), line);
   }
 
