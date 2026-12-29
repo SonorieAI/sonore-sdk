@@ -690,7 +690,7 @@ private:
 class ToneGeneratorAudioSource : public AudioSource {
 public:
   /** [any thread] The peak level, linear: 0.5 to start. A change glides
-   *  across the next block. */
+   *  across the next block; before the first one it lands at once. */
   void setAmplitude(float newAmplitude) noexcept { amplitude_.store(newAmplitude, std::memory_order_relaxed); }
   /** [any thread] The level last set, linear. */
   float getAmplitude() const noexcept { return amplitude_.load(std::memory_order_relaxed); }
@@ -703,7 +703,7 @@ public:
   void prepareToPlay(int, double sampleRate) override {
     sampleRate_ = sampleRate > 0.0 ? sampleRate : 44100.0;
     phase_ = 0.0;
-    lastAmplitude_ = amplitude_.load(std::memory_order_relaxed);
+    played_ = false;
   }
   void releaseResources() override {}
 
@@ -714,6 +714,8 @@ public:
     const int channels = info.numChannels();
     const double increment = frequency_.load(std::memory_order_relaxed) / sampleRate_;
     const float target = amplitude_.load(std::memory_order_relaxed);
+    if (!played_) lastAmplitude_ = target; // a level set before the first block is not a movement
+    played_ = true;
     const float step = (target - lastAmplitude_) / (float) n;
     for (int i = 0; i < n; ++i) {
       const float level = lastAmplitude_ + step * (float) (i + 1);
@@ -731,6 +733,7 @@ private:
   double sampleRate_ = 44100.0;
   double phase_ = 0.0;
   float lastAmplitude_ = 0.5f;
+  bool played_ = false; // a block since prepareToPlay()
 };
 
 // ── Processing a source ──────────────────────────────────────────────────────
@@ -895,7 +898,8 @@ private:
  *
  * A change lands at a block boundary with the filters' state kept, which is
  * what an IIR filter whose knob moved does. makeInactive() passes the audio
- * through untouched until coefficients are set again.
+ * through untouched until coefficients are set again; the filters then start
+ * empty, as after prepareToPlay().
  */
 class IIRFilterAudioSource : public AudioSource {
 public:
@@ -942,6 +946,10 @@ public:
     uint32_t version = 0;
     if (published_.tryRead(latest, &version) && version != applied_) {
       applied_ = version;
+      // They stood still while the filter was off: what they held when it went
+      // off is not what it plays now, and came out as a burst.
+      if (latest.active && !active_)
+        for (Biquad& f : filters_) f.reset();
       active_ = latest.active;
       if (active_)
         for (Biquad& f : filters_) f.copyCoefficientsFrom(latest.design);
@@ -2330,7 +2338,8 @@ public:
     return sampleRate_ > 0.0 ? (double) lengthLocked() / sampleRate_ : 0.0;
   }
 
-  /** [any thread] Linear gain, 1 to start, ramped across the next block. */
+  /** [any thread] Linear gain, 1 to start, ramped across the next block; at
+   *  once while nothing is heard. */
   void setGain(float newGain) noexcept { gain_.store(newGain, std::memory_order_relaxed); }
   /** [any thread] The gain last set, linear. */
   float getGain() const noexcept { return gain_.load(std::memory_order_relaxed); }
@@ -2444,6 +2453,9 @@ public:
       fade_ = 0.0f;
       passOver_ = 0.0;
     }
+    // Nothing is heard yet, so no gain moves: one set before the first block
+    // was ramped to from 1, and a source at gain 0 began at half of full scale.
+    if (fade_ == 0.0f) lastGain_ = gain;
     if (chain && flushPending_.exchange(false, std::memory_order_acq_rel) && chain->resampler)
       chain->resampler->flushBuffers();
     if (!chain || state_.load(std::memory_order_acquire) == kStopped) {
@@ -2811,7 +2823,7 @@ public:
   AudioSource* getCurrentSource() const noexcept { return source_.load(std::memory_order_acquire); }
 
   /** [any thread] Linear output gain, 1 to start, ramped across the next
-   *  callback. */
+   *  callback; at once if no source played in the last one. */
   void setGain(float newGain) noexcept { gain_.store(newGain, std::memory_order_relaxed); }
   /** [any thread] The gain last set, linear. */
   float getGain() const noexcept { return gain_.load(std::memory_order_relaxed); }
@@ -2838,7 +2850,7 @@ public:
     const int widest = numOutputChannels > numInputChannels ? numOutputChannels : numInputChannels;
     scratch_.setSize(sourcedetail::clampChannels(widest), bufferSize_ < kMaxChunk ? bufferSize_ : kMaxChunk);
     if (AudioSource* source = source_.load(std::memory_order_relaxed)) source->prepareToPlay(bufferSize_, sampleRate_);
-    lastGain_ = gain_.load(std::memory_order_relaxed);
+    heard_ = false;
     ready_.store(true, std::memory_order_seq_cst);
   }
 
@@ -2877,9 +2889,11 @@ public:
     const bool ready = ready_.load(std::memory_order_seq_cst);
     if (!source || !ready) {
       for (int c = 0; c < active; ++c) std::memset(outputs[c], 0, (size_t) numSamples * sizeof(float));
-      if (ready) lastGain_ = gain; // see renderInterleaved
+      if (ready) heard_ = false; // see renderInterleaved
       return;
     }
+    if (!heard_) lastGain_ = gain;
+    heard_ = true;
     int copied = 0;
     for (int c = 0; inputChannelData && c < numInputChannels && copied < active; ++c)
       if (inputChannelData[c])
@@ -2932,9 +2946,13 @@ private:
       std::memset(output, 0, (size_t) n * (size_t) stride * sizeof(float));
       // Not while not ready: audioDeviceAboutToStart() is setting it then,
       // and both writing it was a data race.
-      if (ready) lastGain_ = gain;
+      if (ready) heard_ = false;
       return;
     }
+    // A gain set before a source was heard is not a movement: ramped to from
+    // the one before it, a player turned down to 0 began at full level.
+    if (!heard_) lastGain_ = gain;
+    heard_ = true;
     const int chunk = scratch_.numFrames();
     const int used = stride < scratch_.numChannels() ? stride : scratch_.numChannels();
     const float step = (gain - lastGain_) / (float) n;
@@ -3020,6 +3038,7 @@ private:
   int bufferSize_ = 0;
   sourcedetail::PlanarBuffer scratch_;
   float lastGain_ = 1.0f; // the audio thread's
+  bool heard_ = false;    // its too: a source played in the last callback
 };
 
 } // namespace sonore
