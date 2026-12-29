@@ -1017,7 +1017,9 @@ private:
             }
             if (msg.kind == BridgeMessage::Kind::Key) {
               // A key the page passed on: to the host, the way the
-              // accelerator handler sends the rest.
+              // accelerator handler sends the rest. Come up here, it is not
+              // still down there: Ctrl was let go of first.
+              if (msg.index > 0 && msg.index < 256 && msg.value < 0.5) tookKey_[msg.index] = false;
               if (!captureKeys && msg.index > 0 && msg.index < 256)
                 if (HWND parent = GetParent(hwnd_))
                   PostMessageW(parent, msg.value >= 0.5 ? WM_KEYDOWN : WM_KEYUP,
@@ -1084,6 +1086,7 @@ private:
 
   /** The webview and its place in the keep-alive, not the window. */
   void closeWebView() {
+    for (bool& key : tookKey_) key = false; // their releases go elsewhere
     if (controller_) {
       controller_->Close();
       controller_->Release();

@@ -375,7 +375,8 @@ static void testKeysFromWindows() {
     if (m.kind == BridgeMessage::Kind::Set) pageHad.push_back((int) (m.value * 1000.0 + 0.5));
   };
   const std::string html = page("addEventListener('keydown',function(e){sonore.set(0,e.keyCode/1000);"
-                                "if(e.key==='ArrowUp')e.preventDefault();});");
+                                "if(e.key==='ArrowUp')e.preventDefault();});"
+                                "addEventListener('keyup',function(e){if(e.keyCode===90)sonore.set(0,0.9);});");
   if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
     for (int i = 0; i < kPatience / 20 && !ready; ++i) pump(20);
     pump(300);
@@ -394,15 +395,41 @@ static void testKeysFromWindows() {
     pump(200);
     HWND browser = nullptr;
     EnumChildWindows(parent, findBrowserWindow, (LPARAM) &browser);
+    const auto send = [browser](int key, bool down) {
+      const LPARAM scan = 1 | ((LPARAM) MapVirtualKeyW((UINT) key, 0) << 16) | (key == VK_UP || key == VK_DELETE ? 1 << 24 : 0);
+      PostMessageW(browser, down ? WM_KEYDOWN : WM_KEYUP, (WPARAM) key, down ? scan : scan | (LPARAM) 0xC0000000);
+    };
     for (int key : {VK_UP, VK_DELETE, VK_F2}) {
-      const LPARAM scan = 1 | ((LPARAM) MapVirtualKeyW((UINT) key, 0) << 16) | (key == VK_F2 ? 0 : 1 << 24);
-      PostMessageW(browser, WM_KEYDOWN, (WPARAM) key, scan);
-      PostMessageW(browser, WM_KEYUP, (WPARAM) key, scan | (LPARAM) 0xC0000000);
+      send(key, true);
+      send(key, false);
     }
     for (int i = 0; i < 250 && g_hostKeysDown.size() < 2; ++i) pump(20);
     pump(300);
     check(pageHad == std::vector<int>{VK_UP, VK_DELETE, VK_F2}, "an arrow, Delete and an F key are given to the page");
     check(g_hostKeysDown == std::vector<WPARAM>{VK_DELETE, VK_F2}, "...and the host has the two the page did not use, not the arrow it did");
+    // Ctrl+Z is the host's, Ctrl let go of first. That Z is up again, and the
+    // next is the page's to the end, with Ctrl held by then or not.
+    pageHad.clear();
+    const auto ctrl = [](bool held) {
+      BYTE keys[256];
+      GetKeyboardState(keys);
+      keys[VK_CONTROL] = keys[VK_LCONTROL] = held ? 0x80 : 0;
+      SetKeyboardState(keys);
+    };
+    ctrl(true);
+    send('Z', true);
+    for (int i = 0; i < 250 && g_hostKeysDown.size() < 3; ++i) pump(20);
+    ctrl(false);
+    const bool direct = pageHad.empty() && g_hostKeysDown.back() == 'Z';
+    send('Z', false);
+    for (int i = 0; i < 250 && pageHad.empty(); ++i) pump(20);
+    send('Z', true);
+    for (int i = 0; i < 250 && pageHad.size() < 2; ++i) pump(20);
+    ctrl(true);
+    send('Z', false);
+    for (int i = 0; i < 100 && pageHad.size() < 3; ++i) pump(20);
+    ctrl(false);
+    check(direct && pageHad == std::vector<int>{900, 'Z', 900}, "a key the page saw go down comes up there, after a Ctrl+Z that was the host's");
   }
   host.destroy();
   g_hostWindow = nullptr;

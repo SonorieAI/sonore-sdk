@@ -272,7 +272,8 @@ The arrow keys, Page Up, Page Down, Home and End move a focused slider or radio
 button, and the DAW does not get those. On Windows every other control passes
 them on, a list that scrolls too, unless its `keydown` keeps them; Linux and
 macOS send an arrow on only when the page has nothing to do with it. Tab and
-Enter stay in the page on Windows.
+Enter stay in the page on Windows, and so does what is pressed in an `<iframe>`
+without Ctrl or Alt.
 
 ## Per platform
 
