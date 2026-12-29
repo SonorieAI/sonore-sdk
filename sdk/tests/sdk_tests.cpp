@@ -36719,6 +36719,37 @@ static void testSynthesis() {
     check(worstDc < 1e-4 && ringing == 0, ksl);
   }
 
+  // A pluck is centred. The mean of a burst of 18 samples is far from zero and
+  // went round with it: at the top of a guitar every other pluck was a thump
+  // with an offset of -29 dBFS, the worst ones louder than their note.
+  for (float damping : {0.2f, 1.0f}) {
+    const float hz = damping < 1.0f ? 2637.0f : 440.0f;
+    std::vector<double> offsets;
+    double power = 0.0;
+    auto string = std::make_unique<sonore::KarplusStrong<>>();
+    string->setSampleRate((float) sr);
+    string->setDecay(2.0f);
+    string->setDamping(damping);
+    const int whole = (int) std::lround(std::round(0.02 * hz) * sr / hz); // whole periods, about 20 ms
+    for (int k = 0; k < 200; ++k) {
+      string->noteOn(hz, 0.8f);
+      double sum = 0.0;
+      for (int i = 0; i < 240 + whole; ++i) {
+        const float y = string->render();
+        if (i < 240) continue;
+        sum += y;
+        power += (double) y * y / (200.0 * whole);
+      }
+      offsets.push_back(std::fabs(sum / whole));
+    }
+    std::sort(offsets.begin(), offsets.end());
+    const double median = 20.0 * std::log10(offsets[100]), worst = 20.0 * std::log10(offsets[199]);
+    char ksl[200];
+    std::snprintf(ksl, sizeof(ksl), "200 plucks at %.0f Hz start centred (offset %.1f dBFS, %.1f at worst, notes %.1f)",
+                  (double) hz, median, worst, 10.0 * std::log10(power));
+    check(median < -42.0 && worst < -35.0, ksl);
+  }
+
   // ── Karplus-Strong at high rates: every note down to the 20 Hz it accepts ──
   // The string is a delay line one period long, and a 4096-sample line is
   // 47 Hz at 192 kHz: an E1 asked for at 41 Hz sounded at 47, a bass note
@@ -38938,6 +38969,66 @@ static void testMultibandSplitter() {
     char l[160];
     std::snprintf(l, sizeof(l), "a Fuzz Face whose knobs are set after its rate starts in silence (peak %.2g)", worst);
     check(worst < 1e-3, l);
+  }
+
+  // The knobs of a circuit pedal turned while it runs, as another preset does.
+  // The fuzz pot carries Q2's bias, and moved in one sample put it out at
+  // +7 dBFS on silence. Under a note each of them was a step: the volume's nine
+  // times the note's own largest, the source's 4, the screamer's drive 13.
+  {
+    using sonore::FuzzFace;
+    using sonore::TubeScreamer;
+    const auto fuzz = [] {
+      auto d = std::make_unique<FuzzFace>();
+      d->setSampleRate(48000.0f);
+      d->setFuzz(0.7f);
+      d->setVolume(0.5f);
+      d->setSourceImpedance(10000.0f);
+      return d;
+    };
+    const auto screamer = [] {
+      auto d = std::make_unique<TubeScreamer>();
+      d->setSampleRate(48000.0f);
+      d->setDrive(0.0f);
+      return d;
+    };
+    double thump = 0.0;
+    for (float to : {1.0f, 0.3f}) {
+      auto d = fuzz();
+      for (int n = 0; n < 24000; ++n) d->process(0.0f);
+      d->setFuzz(to);
+      for (int n = 0; n < 24000; ++n) thump = std::max(thump, (double) std::fabs(d->process(0.0f)));
+    }
+    char l[260];
+    std::snprintf(l, sizeof(l), "a Fuzz Face's fuzz turned on silence does not thump (%.1f dBFS)", 20.0 * std::log10(thump + 1e-12));
+    check(thump < 0.1, l);
+
+    // The largest step over those of the note at the settings before and after;
+    // and where it ends up is where a pedal set there before audio is.
+    double off = 0.0;
+    const auto turned = [&](auto&& make, auto&& turn) {
+      auto moved = make(), there = make();
+      turn(*there);
+      double own = 0.0, step = 0.0, m1 = 0.0, t1 = 0.0;
+      for (int n = 0; n < 96000; ++n) {
+        const float x = 0.02f * (float) std::sin(2.0 * kTestPi * 110.0 * n / 48000.0);
+        if (n == 24000) turn(*moved);
+        const double m = moved->process(x), t = there->process(x);
+        if (n > 12000) (n < 24000 ? own : step) = std::max(n < 24000 ? own : step, std::fabs(m - m1));
+        if (n > 12000) own = std::max(own, std::fabs(t - t1));
+        if (n > 90000) off = std::max(off, std::fabs(m - t));
+        m1 = m;
+        t1 = t;
+      }
+      return step / own;
+    };
+    const double byFuzz = turned(fuzz, [](FuzzFace& d) { d.setFuzz(1.0f); });
+    const double byVolume = turned(fuzz, [](FuzzFace& d) { d.setVolume(1.0f); });
+    const double bySource = turned(fuzz, [](FuzzFace& d) { d.setSourceImpedance(1000.0f); });
+    const double byDrive = turned(screamer, [](TubeScreamer& d) { d.setDrive(1.0f); });
+    std::snprintf(l, sizeof(l), "its fuzz, volume and source, and a screamer's drive, glide under a note (steps x%.2f x%.2f x%.2f "
+                  "x%.2f of its own) and arrive (%.2g off)", byFuzz, byVolume, bySource, byDrive, off);
+    check(byFuzz < 1.5 && byVolume < 1.5 && bySource < 1.5 && byDrive < 1.5 && off < 1e-3, l);
   }
 
   // A tube stage given its circuit and triode every block, the same each time,
@@ -43000,9 +43091,14 @@ static void testEqStaysOnTarget() {
     to.gainDb = 9.0f;
     to.q = 2.0f;
     glided.setBand(0, from, true);
+    glided.process(0.0f); // running: before audio a band lands
     glided.setBand(0, to);
-    for (int i = 0; i < 48000; ++i) glided.process(0.0f); // a second: long settled
     snapped.setBand(0, to, true);
+    snapped.process(0.0f);
+    for (int i = 0; i < 48000; ++i) { // a second: long settled
+      glided.process(0.0f);
+      snapped.process(0.0f);
+    }
     Eq::Band next = to;
     next.hz = 500.0f;
     next.gainDb = -6.0f;
@@ -43017,6 +43113,59 @@ static void testEqStaysOnTarget() {
     std::snprintf(l, sizeof(l), "a settled band's next glide is the glide of a band snapped to "
                   "where it settled (largest difference %.3g)", (double) worst);
     check(worst == 0.0f, l);
+  }
+  // Where a band was before it is heard is not heard. A wrapper resets first and
+  // hands over the parameters with the first block: a 40 Hz highpass set there
+  // came down from the default 1 kHz and took the first 50 ms of a bass note
+  // away. One that was off and is switched on under a note did the same.
+  {
+    using Eq = sonore::ParametricEq<1>;
+    Eq::Band low;
+    low.enabled = true;
+    low.shape = Shape::Highpass;
+    low.hz = 40.0f;
+    auto off = low;
+    off.enabled = false;
+    const auto apart = [](Eq& a, Eq& b, int samples) {
+      float worst = 0.0f;
+      for (int i = 0; i < samples; ++i) {
+        const float x = 0.5f * (float) std::sin(2.0 * kTestPi * 100.0 * i / 48000.0);
+        worst = std::max(worst, std::fabs(a.process(x) - b.process(x)));
+      }
+      return worst;
+    };
+    Eq set, landed;
+    for (Eq* eq : {&set, &landed}) {
+      eq->setSampleRate(48000.0f);
+      eq->reset();
+      eq->setBand(0, low, eq == &landed);
+    }
+    const float first = apart(set, landed, 9600);
+    Eq fromDefault, fromThere; // both off, one already at 40 Hz
+    for (Eq* eq : {&fromDefault, &fromThere}) {
+      eq->setSampleRate(48000.0f);
+      if (eq == &fromThere) eq->setBand(0, off, true);
+    }
+    apart(fromDefault, fromThere, 9600);
+    fromDefault.setBand(0, low);
+    fromThere.setBand(0, low);
+    const float on = apart(fromDefault, fromThere, 9600);
+    Eq matchedLast, matchedFirst;
+    low.shape = Shape::HighShelf;
+    low.hz = 15000.0f;
+    low.gainDb = 12.0f;
+    for (Eq* eq : {&matchedLast, &matchedFirst}) {
+      eq->setSampleRate(48000.0f);
+      if (eq == &matchedFirst) eq->setMatched(false);
+      eq->setBand(0, low, true);
+      if (eq == &matchedLast) eq->setMatched(false);
+    }
+    const float design = apart(matchedLast, matchedFirst, 9600);
+    char l[220];
+    std::snprintf(l, sizeof(l), "an eq band set before the first sample, or switched on while a note plays, starts on its "
+                  "settings (%.3g and %.3g off), and the design chosen before it plays from it (%.3g off)",
+                  (double) first, (double) on, (double) design);
+    check(first == 0.0f && on == 0.0f && design == 0.0f, l);
   }
   auto analogueDb = [](Shape shape, double f, double hz, double q, double gainDb) {
     return 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, f / hz, q, std::pow(10.0, gainDb / 20.0)));
@@ -43115,6 +43264,7 @@ static void testEqStaysOnTarget() {
       eq->setSampleRate(384000.0f);
       band.q = 1.0f;
       eq->setBand(0, band, true);
+      eq->process(0.0f); // running: before audio a band lands
       band.q = 10.0f;
       eq->setBand(0, band, eq == &snapped);
     }
@@ -47362,8 +47512,7 @@ static void testHeardAndMended() {
     }
     return high - low;
   };
-  // A string: what is over 3 kHz, from 0.3 to 0.6 s, and when it is over.
-  struct Rung { double top, over; };
+  // A string: what is over 3 kHz, from 0.3 to 0.6 s.
   auto ring = [](float sr, float hz, float damping, float seconds) {
     auto string = std::make_unique<sonore::KarplusStrong<>>();
     string->setSampleRate(sr);
@@ -47375,19 +47524,34 @@ static void testHeardAndMended() {
     above.highpass(3000.0f, 0.7071f);
     below.setSampleRate(sr);
     below.lowpass(8000.0f, 0.7071f);
-    Rung out{0.0, seconds};
+    double top = 0.0;
     for (int i = 0; i < (int) (seconds * sr); ++i) {
       const float y = below.process(above.process(string->render()));
-      if (i > (int) (0.3f * sr) && i < (int) (0.6f * sr)) out.top += (double) y * y / sr;
-      if (!string->isActive()) out.over = std::fmin(out.over, (double) i / sr);
+      if (i > (int) (0.3f * sr) && i < (int) (0.6f * sr)) top += (double) y * y / sr;
     }
-    out.top = 10.0 * std::log10(out.top);
-    return out;
+    return 10.0 * std::log10(top);
   };
-  const double bright = spread([&](float sr) { return ring(sr, 220.0f, 0.0f, 0.6f).top; });
+  const double bright = spread([&](float sr) { return ring(sr, 220.0f, 0.0f, 0.6f); });
   std::snprintf(msg, sizeof(msg), "a bright string is as bright at any rate (%.1f dB)", bright);
   check(bright < 3.0, msg);
-  const double long48 = ring(48000.0f, 41.0f, 1.0f, 3.0f).over, long192 = ring(192000.0f, 41.0f, 1.0f, 3.0f).over;
+  // The middle one of forty plucks: each is another burst of noise, and rings
+  // between 1.2 and 1.45 s at either rate.
+  auto rings = [](float sr) {
+    auto string = std::make_unique<sonore::KarplusStrong<>>();
+    string->setSampleRate(sr);
+    string->setDecay(1.5f);
+    string->setDamping(1.0f);
+    std::vector<double> over;
+    for (int k = 0; k < 40; ++k) {
+      string->noteOn(41.0f, 0.8f);
+      int i = 0;
+      while (string->isActive() && i < (int) (3.0f * sr)) string->render(), ++i;
+      over.push_back((double) i / sr);
+    }
+    std::sort(over.begin(), over.end());
+    return over[20];
+  };
+  const double long48 = rings(48000.0f), long192 = rings(192000.0f);
   std::snprintf(msg, sizeof(msg), "and a low one is let ring as long at 192 kHz (%.2f and %.2f s)", long192, long48);
   check(std::fabs(long192 - long48) < 0.05, msg);
 

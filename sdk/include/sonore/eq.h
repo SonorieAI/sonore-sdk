@@ -441,8 +441,10 @@ public:
     counter_ = 0;
     if (linearTaps_ > 0) setLinearPhase(linearTaps_);
   }
-  /** Set a band. The change is smoothed in; with `snapNow` it lands at once
-   *  and the coefficients are designed here, so magnitudeDb() is current. */
+  /** Set a band. The change is smoothed in. Before audio runs, or on a band
+   *  that is off, the settings land at once; a band switched on or off while it
+   *  runs fades over 10 ms. With `snapNow` all of it lands at once. A band that
+   *  lands is designed here, so magnitudeDb() is current. */
   void setBand(int i, const Band& band, bool snapNow = false) {
     if (i < 0 || i >= Bands) return;
     // The same band again is not a movement. A plugin sets every band from
@@ -455,14 +457,18 @@ public:
     // One that was off was not run: what it was playing when it went off is not
     // what it plays when it comes back. One still fading out is running yet.
     if (band.enabled && in_[i].now == 0.0f) filter_[i].reset();
+    // Nor does it glide there from where it last stood, and neither does one set
+    // before the first sample: a 40 Hz highpass came down from the default
+    // 1 kHz, and took the first 50 ms of the bass with it.
+    const bool land = snapNow || !in_[i].running || in_[i].now == 0.0f;
     band_[i] = band;
     in_[i].set(band.enabled ? 1.0f : 0.0f);
     // 1e38 dB is infinity as a gain, and the band played it for ever.
     band_[i].gainDb = std::isfinite(band.gainDb) ? clampf(band.gainDb, -200.0f, 200.0f) : 0.0f;
-    if (snapNow) {
-      in_[i].snap();
+    if (snapNow) in_[i].snap();
+    if (land) {
       snap(i);
-      design(i, band.hz, band.gainDb, band.q);
+      design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
       moving_[i] = false;
       return;
     }
@@ -474,7 +480,14 @@ public:
   /** Vicanek's matched design (default) or the cookbook's bilinear one. */
   void setMatched(bool on) {
     matched_ = on;
-    for (int i = 0; i < Bands; ++i) moving_[i] = true;
+    for (int i = 0; i < Bands; ++i) {
+      moving_[i] = in_[i].running;
+      // Before audio runs, now: the first samples played the other design.
+      if (!moving_[i]) {
+        snap(i);
+        design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
+      }
+    }
   }
   /** Clears every band's filter state and the linear-phase FIR's history,
    *  and lands the glides on their settings, as every other effect's reset

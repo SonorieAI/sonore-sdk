@@ -552,7 +552,8 @@ private:
  *
  * Until an impulse is loaded it passes the signal through, at its latency.
  * A load builds on the calling thread and publishes wait-free; the audio
- * thread picks the new engine up at its next block and crossfades to it.
+ * thread picks the new engine up at its next block and crossfades to it. One
+ * loaded before audio has run since prepare() or reset() lands at once.
  */
 class Convolution {
 public:
@@ -600,6 +601,7 @@ public:
     delete pending_.exchange(nullptr);
     delete fading_;
     fading_ = nullptr;
+    heard_ = false;
     ImpulseResponse rated = source();
     rated.resampleTo(sampleRate_);
     delete current_;
@@ -612,7 +614,8 @@ public:
   /**
    * Load `ir` -- at whatever rate it is held at; it is resampled to the
    * prepared rate here -- build the engine on THIS thread, and hand it to the
-   * audio thread, which crossfades to it. Never call from the audio thread.
+   * audio thread, which crossfades to it (or, before audio has run, starts
+   * with it). Never call from the audio thread.
    * Returns false for an empty response (use clearImpulseResponse()).
    */
   bool loadImpulseResponse(const ImpulseResponse& ir) {
@@ -698,10 +701,15 @@ public:
   }
 
   /** [audio-thread] Silence whatever is in flight: the history of the
-   *  engine playing (and of the one fading out). */
+   *  engine playing. A crossfade in progress is over, and an impulse still
+   *  waiting to be taken lands at once. */
   void reset() {
     if (current_) current_->reset();
-    if (fading_) fading_->reset();
+    // What comes next is a new start, and the impulse before it no part of it:
+    // left fading, it was heard for up to the rest of the crossfade.
+    retire(fading_);
+    fading_ = nullptr;
+    heard_ = false;
   }
 
   /** The output's latency in samples: report it to the host. */
@@ -806,7 +814,10 @@ private:
         // The fade the engine was built with, not options_, which the
         // message thread may be changing.
         fadeLength_ = (size_t) ((double) fresh->crossfadeSeconds() * sampleRate_);
-        const bool canFade = current_ && fadeLength_ > 0 && input_.size() >= channels &&
+        // And only from something heard: before the first block there is just
+        // the passthrough prepare() installed, and a reverb loaded after it
+        // began every render with 50 ms of the dry signal.
+        const bool canFade = heard_ && current_ && fadeLength_ > 0 && input_.size() >= channels &&
                              !input_.empty() && input_[0].size() >= n;
         if (!canFade) {
           retire(current_);
@@ -819,6 +830,7 @@ private:
       }
     }
     if (!current_) return; // not prepared: leave the audio alone
+    heard_ = true;
     for (size_t c = 0; c < channels; ++c) {
       float* data = block.getChannelPointer(c) + offset;
       if (fading_) std::copy(data, data + n, input_[c].begin());
@@ -914,6 +926,7 @@ private:
   ConvolutionEngine* current_ = nullptr;
   ConvolutionEngine* fading_ = nullptr;
   size_t fadePos_ = 0, fadeLength_ = 0;
+  bool heard_ = false; // audio has run since prepare() or reset()
   RetireQueue retired_;
   ConvolutionEngine* held_[16] = {};
   std::vector<std::vector<float>> input_, faded_;

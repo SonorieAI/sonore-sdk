@@ -209,12 +209,6 @@ void testAgainstReference() {
 void testZeroLatency() {
   std::printf("zero latency\n");
   Convolution conv;
-  // No crossfade: the first impulse would otherwise fade in from the
-  // passthrough prepare() installs, which is right for a load during
-  // playback and not what this test measures.
-  ConvolutionOptions o;
-  o.crossfadeSeconds = 0.0f;
-  conv.setOptions(o);
   ProcessSpec spec;
   spec.sampleRate = 48000.0;
   spec.maximumBlockSize = 64;
@@ -238,6 +232,55 @@ void testZeroLatency() {
         "an impulse in, one sample at a time: h[0] and h[1] come out on time");
   check(std::fabs(y[2999] - 0.125f) < 1e-6f && std::fabs(y[1500]) < 1e-6f,
         "and the last tap, 2999 samples later, exactly there");
+}
+
+/** An impulse loaded before anything has played is there from the first
+ *  sample, with the default crossfade. It faded in from the passthrough
+ *  prepare() installs: 50 ms of the dry signal at the start of every render. */
+void testFirstSound() {
+  std::printf("the first sound\n");
+  const auto plays = [](Convolution& conv, float want, int blocks) {
+    float worst = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+      std::vector<float> x(64, 0.5f);
+      float* ch[1] = {x.data()};
+      AudioBlock<float> block(ch, 1, 64);
+      conv.process(block);
+      for (float v : x) worst = std::fmax(worst, std::fabs(v - want));
+    }
+    return worst;
+  };
+  ProcessSpec spec;
+  spec.sampleRate = 48000.0;
+  spec.maximumBlockSize = 64;
+  spec.numChannels = 1;
+  // Turned over, and turned over at half the level: nothing dry can hide.
+  const ImpulseResponse inverted = asImpulse(std::vector<float>(1, -1.0f)), half = asImpulse(std::vector<float>(1, -0.5f));
+  Convolution conv;
+  conv.prepare(spec);
+  conv.loadImpulseResponse(inverted);
+  const float loaded = plays(conv, -0.5f, 100);
+  Convolution waited;
+  waited.prepare(spec);
+  waited.loadImpulseResponseAsync(inverted);
+  waited.waitForAsyncLoads();
+  const float async = plays(waited, -0.5f, 100);
+  // While it plays, a load fades; a reset() in the middle of the fade ends it,
+  // and one before the load was taken lands it.
+  conv.loadImpulseResponse(half);
+  const float fading = plays(conv, -0.25f, 10);
+  conv.reset();
+  const float over = plays(conv, -0.25f, 100);
+  conv.loadImpulseResponse(inverted);
+  conv.reset();
+  const float waiting = plays(conv, -0.5f, 100);
+  char what[220];
+  std::snprintf(what, sizeof what, "an impulse loaded before the first block is there from its first sample (%.2g off, in the "
+                "background %.2g)", loaded, async);
+  check(loaded < 1e-6f && async < 1e-6f, what);
+  std::snprintf(what, sizeof what, "and after a reset() only the last one loaded is heard (%.2g and %.2g off), where one loaded "
+                "while it plays fades in (%.2g)", over, waiting, fading);
+  check(over < 1e-6f && waiting < 1e-6f && fading > 0.2f, what);
 }
 
 void testChannels() {
@@ -667,6 +710,7 @@ void testNonsense() {
 int main() {
   testAgainstReference();
   testZeroLatency();
+  testFirstSound();
   testChannels();
   testNoImpulse();
   testAllocationFree();
