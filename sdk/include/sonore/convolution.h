@@ -44,9 +44,11 @@
 // the longest block ends: 70 times the mean callback at 32 frames. A block of
 // B samples is due B - headBlock after it ends, so each size transforms at a
 // boundary of its own within that time (Stage), and two channels, or two
-// engines in one process, do their long ones apart. What is left at the worst
-// boundary is about ONE transform of 2 * maxBlock points. The output is the
-// same to the last bit wherever in that time the work is done.
+// engines in one process, do their long ones apart. With the default sizes,
+// what is left at the worst boundary is about ONE transform of 2 * maxBlock
+// points. A maxBlock of only a few headBlocks has few boundaries to share out,
+// and transforms meet again: at maxBlock == headBlock, every one of them. The
+// output is the same to the last bit wherever in that time the work is done.
 //
 // SWAPPING. An Engine is everything built from one impulse; it is made on
 // the calling thread (or a background one, loadImpulseResponseAsync), handed
