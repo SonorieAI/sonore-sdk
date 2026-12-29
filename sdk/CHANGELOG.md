@@ -42,6 +42,11 @@ later major will remove. Each release has a section here, newest first, and
 - `AudioProcessorValueTreeState`: what a `parameterChanged()` listener writes to a parameter is dropped while `replaceState()` or `editWholeState()` restores it, when the host itself moved that parameter in the same tick, and on the first tick after `connectToHost()` or a load. A plugin that adjusts parameters after a load does it after `replaceState()` returns, not from a listener.
 - A component with a native window of its own (`HWNDComponent`, `ActiveXControlComponent`, `NSViewComponent`) forgets the parent it was given when that editor closes. Name the next editor's window when it opens.
 - On Windows the frame times of an MP4 or MOV with B-frames are earlier, by 0.08 s at 25 fps: they follow the file's edit list. `VideoReader::frameRate()` is 0 where the file gives no rate and none can be measured; it was a made-up 30.
+- `AudioProcessorValueTreeState`: `replaceState()`, `undo()` and `redo()` put the non-parameter `state` back before parameter listeners are told, so a listener that loads the file named there loads the right one. What a listener writes to `state` in answer to `replaceState()` is now kept, where it was wiped before: a listener that sets a default there should not do so while a session loads.
+- Windows: a web editor's page is given the arrow keys, Delete, Backspace, Escape, Home, End and the F keys before the DAW, so `preventDefault()` keeps them and a focused slider moves with the arrows. The ones it does not use still go to the DAW, and what is pressed with Ctrl or Alt goes there directly as before. With the focus inside an iframe of the page, only what is pressed with Ctrl or Alt reaches the DAW.
+- Two single-instance applications whose names differ only in non-English letters, spaces or punctuation no longer share one lock, which kept the second from starting. The lock of an application with such a character in its name, or with a name longer than 64 characters, has a new name, so an old and a new build of it do not see each other while both are running.
+- HTTP: `withExtraHeader()` called twice with one name sends both values on Windows and macOS, as it did on Linux. It kept the last.
+- Standalone: `--play`, `--capture` and `--verify` end with exit code 1 when the file given to `--midi-out-file` could not be written, as `--render` does.
 - **Sound:** `KarplusStrong`: a held note from about C6 up (lower with more damping) no longer leaves a constant DC offset of -30 to -20 dBFS standing for minutes after the string has died, and `isActive()` turns false. High notes at the string's longest decay are 0.1 to 1 dB quieter and die slightly sooner.
 - **Sound:** `FrequencyShifter`, `Chorus`, `Flanger`, `Phaser`, `StereoDelay` and `PlateReverb` keep very slow modulation rates: at 0.01 to 0.05 Hz they ran up to 8 % fast or slow, depending on the sample rate.
 - **Sound:** A stereo LV2 plugin on a mono track hears the track in both of its inputs. The right one was silent, so a plugin that sums its inputs was up to 6 dB too quiet there.
@@ -539,6 +544,7 @@ Numerics
 - `prepare()` is handed the parameter values the plugin has by then, in `ProcessSpec::params`, in every format, the standalone and the browser build. A latency or a tail that follows a control can be worked out there, so a CLAP, VST3 or Audio Unit session with another look-ahead no longer opens with the latency of the defaults. (An LV2 or AAX plugin may still be prepared with its defaults: those hosts hand over the session's values later.)
 - `XEmbedComponent::setParentWindow()`: puts another program's X11 window into a plugin's editor, as `HWNDComponent` does on Windows.
 - `SampleStreamer::readFromFile()` reads frames from the file itself, on any thread but the audio one, whatever the window holds.
+- `AudioProcessorValueTreeState::HostLink::stateLoads` and `PresetManager::stateLoads()`: tell an editor that a whole state was loaded. The SDK's wrappers fill them in.
 
 ### Faster
 
@@ -1193,6 +1199,46 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - On Linux, files can be dropped on an editor from programs that check the type of the XdndAware property, as the XDND specification allows. It was written as a CARDINAL instead of an ATOM.
 - `--dump-ui` writes a page that a browser lays out as the plugin does: the bridge script went before the doctype, which put the browser in quirks mode. The same is fixed on Android for pages without a plain `<head>` tag, which can look different there from before.
 - The new-project tool no longer makes a project that CMake refuses to configure when the plugin is called `test`, `install`, `all` or another name CMake keeps for itself. The target gets `Plugin` added to it.
+- A worker's last results are no longer lost when it exits while the coordinator is still busy in `handleMessageFromWorker()`: everything it sent arrives first, and then `handleConnectionLost()`. The same holds for any `InterprocessConnection` over a pipe.
+- A session or preset loaded while the editor is open keeps every value, also in a plugin whose `loadState()` does not call `replaceState()`: a listener that resets one parameter when another moves could overwrite a restored value that was the same as before. A `HostLink` you fill in yourself gets this with its new optional `stateLoads`. An LV2 editor sees only the control ports and cannot be told of a load, so the limit remains there.
+- `AudioProcessorValueTreeState`: a drag that ends because a listener rebuilt the editor, while the host moved another parameter or a preset was loaded, is an undo step again.
+- `Convolution`: at the default block sizes the long FFTs of the different block sizes, channels and instances no longer run in the same callback. Several reverbs at small buffer sizes could miss the deadline about six times a second at 48 kHz. The output and the latency are exactly as before.
+- Hosting: resetting an LV2 plugin no longer waits on the audio thread for a session save, nor runs the plugin's `activate()` beside its `save()`; the reset is made at the next free block instead. LV2 plugins built with the SDK no longer rebuild and allocate their interface's state on every reset.
+- CLAP: a host that scans a plugin from several threads at once can no longer be handed a descriptor with no id or name in it yet. The same first-call race is gone from the VST3, LV2 (plugin and interface), AAX and AU wrappers.
+- CLAP and VST3: pressure a host still sends for a released note is no longer given, as poly aftertouch, to a newer note on the same key. The MPE guide says what a plugin without supportsMpe receives.
+- Browser build with `SONORE_MAX_INSTANCES` above 1: a new plugin in a reused slot starts with a silent sidechain key. It was keyed by the last block of the plugin that had the slot before, so a ducker stayed ducked.
+- `sonore.onSpectrum()` and `sonore.onPresets()` called from a page's own script, before `sonore:ready`, are answered. The plugin forgot them when the page became ready, so an analyzer stayed blank and a preset menu empty.
+- Windows: F5 or Ctrl+R in a text field no longer reloads the web editor and loses what was typed, and Ctrl+F and Ctrl+J no longer open the browser's own windows over the plugin.
+- A web page that is loaded again while a text field had the focus gives the keyboard back, so the spacebar reaches the DAW again. In Audio Units a page's text field can take the keyboard at all: Command-C, Command-V and Command-Z in one were the host's.
+- Linux: a preset file whose name is not UTF-8 no longer keeps the preset list and the parameter values from a web page, and such a preset can be loaded, renamed and deleted from the page. When two files read alike to the page, neither is touched.
+- The desktop standalone's page opens on the values of the restored session instead of drawing every control at its default first.
+- `sonore.format()` prints the same text as the host for every value: 1.25 % was "1.3 %" on the page and "1.2 %" in the host.
+- Windows standalone: a page with an iframe no longer gets a second, empty device button inside the frame.
+- A file opened while a single-instance Application is shutting down is no longer lost: the second launch waits for the first to finish and opens it itself. On Linux and macOS a second launch now waits, up to 30 seconds, until the first has taken its command line, as on Windows.
+- Linux: the message thread no longer hangs when a queued message opens a dialog while a second launch, or anything else given to `registerFdCallback()`, is waiting.
+- A worker process is no longer reported as lost after the computer has slept for longer than the timeout.
+- A message sent right after `connectToPipe()`, `connectToSocket()` or a worker's `initialiseFromCommandLine()` has returned true is sent. It was refused until the connection's own thread had started.
+- The coordinator can answer a worker's first message from `handleMessageFromWorker()`, and kill the worker from there. Now and then the answer was refused while `launchWorkerProcess()` was still returning, and the worker waited for ever.
+- `NamedPipe::write()` returns within its timeout while another thread is reading and no client has connected yet. It waited for as long as the reader did.
+- Request headers given twice under one name are both sent on Windows and macOS (only the last was), and a header whose value is empty or blank is sent; it failed the request on Windows and was left out on Linux.
+- Saving settings, presets, sessions, a plugin cache or a document through a symbolic link now replaces the file the link leads to; the link itself was replaced by a plain file. A `PropertiesFile` that does not parse is kept as "<file>.damaged" beside the file the link leads to, and the link stays.
+- On Windows, `ChildProcess` starts a program whose path is 260 characters or longer, files open by a short relative path in a deep current folder, and plugins in folders that deep are found.
+- On Windows, a 5.1 Vorbis soundtrack in WebM or Matroska is folded to stereo or mono with each channel in its place. The left was in both sides and the right was hardly heard. Asking for 3 to 5 channels of such a soundtrack is now refused with a reason.
+- On Windows, touching or tapping with a pen outside an open menu closes the menu and does nothing else. The menu used to stay open and the control under the finger was operated.
+- On Windows, every second quick right-click in the same place is no longer lost.
+- In an SVG, text with letter-spacing or word-spacing keeps its kerning, its accents and its joined Arabic letters, and Hebrew and Arabic read in the right order. It used to be laid out one character at a time. Spaced labels in a font with kerning come out slightly narrower than before, as in a browser, and `Drawable::textAt()` gives such a text as one run instead of one per character.
+- The code editor draws text with separate accents (e followed by U+0301), a keycap emoji, or a tab after a zero-width joiner in the columns the caret and the selection use. The rest of the line used to be shifted.
+- In a `TextArea`, typing a space after a Hebrew or Arabic word no longer throws the caret to the other end of the line.
+- In the code editor, emoji such as a rocket, a tick, a star or a red heart take two columns, so the next character is no longer drawn on top of them.
+- In the code editor, word moves, Ctrl+Backspace, a double click and Home no longer stop between a character and the accent or invisible selector on it. Ctrl+Backspace after a red heart deletes the heart.
+- In an SVG, a tspan with visibility="visible" inside a hidden text is drawn.
+- A shortcut on a letter such as ö, é or ф is shown as that letter in menus, tooltips and the mapping editor instead of 'Ctrl+?', and one on the space bar as 'Space'.
+- An infinite Q on a low or high shelf no longer gives NaN coefficients at some gains, which let a DynamicEq band play NaN samples. Q is held to 0.05 .. 1e6 in every EQ design.
+- The headers no longer warn at the usual flags: MSVC's C4244 for the filters and the crossover in double, C4723 for an editor's size limits and C4756 with /fp:fast, and gcc's -Wdangling-pointer, -Wmaybe-uninitialized, -Wignored-qualifiers and -Wcomment.
+- <sonore/bluetooth_midi.h> compiles in a Visual Studio project with SDL checks on, which is the default for new projects.
+- With SONORE_GUI=OFF on Windows the SDK's own tests build again: the ones that need a WebView2 page are left out.
+- The web editor guide's sample for a page with a folder waited for a file before it listened for `sonore:ready`, and so never built its scene.
+- The native editor guide says that the SDK's headers go before Xlib.h or GL/glx.h, whose macros None, Bool and KeyPress otherwise stop them from compiling.
 
 #### Found by the first CI runs on Linux and macOS
 
