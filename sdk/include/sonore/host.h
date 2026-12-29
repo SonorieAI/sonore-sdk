@@ -1537,7 +1537,7 @@ protected:
   /** [main-thread, audio stopped] At the end of prepare(), with the parameter
    *  list as it will be. */
   void layAutomation() {
-    movesRoom_ = movesWanted_;
+    movesRoom_ = (std::max)(movesWanted_, graphRoom_);
     std::vector<Move>().swap(moves_);
     std::vector<Span>().swap(spans_);
     if (movesRoom_ == 0) return;
@@ -1584,6 +1584,7 @@ private:
    *  changed since that needs another: 0 for none. */
   uint64_t readyFor_ = 0;
   uint32_t movesWanted_ = 0;
+  uint32_t graphRoom_ = 0; ///< What a graph needs of it, more than was asked for: see PluginGraph::prepareOne().
   uint32_t sideMax_ = 0, sideFrames_ = 0;
 };
 
