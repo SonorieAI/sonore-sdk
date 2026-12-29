@@ -15,6 +15,7 @@
 // still down: that press is what the system's drag goes on from. From there
 // the pointer is the system's. The component gets a mouseUp at (-1, -1), as
 // when anything else takes the pointer away, and no more of that gesture.
+// A drag inside the window that was on its way is cancelled, not dropped.
 // `finished` says whether somebody took what was dropped.
 //
 // The files have to be there already, and to stay: whoever they are dropped

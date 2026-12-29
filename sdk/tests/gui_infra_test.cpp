@@ -560,6 +560,48 @@ static void testPointerInput() {
               !p.downs[0].isPressureValid() && p.downs[0].eventComponent == &p,
           "existing input is unchanged: a mouse, no pressure");
   }
+  // The system takes the finger in the middle of an internal drag.
+  {
+    struct Lifted : Component {
+      int ups = 0;
+      void mouseDrag(const MouseEvent& e) override {
+        if (MouseRouter* r = routerFor(this))
+          if (!r->isDragging()) r->startDrag("LFO 1", this, e.rootPosition);
+      }
+      void mouseUp(const MouseEvent&) override { ++ups; }
+    } lifted;
+    struct Slot : Component {
+      int exits = 0, drops = 0;
+      bool isInterestedInDrag(const DragSource&) override { return true; }
+      void itemDragExit(const DragSource&) override { ++exits; }
+      void itemDropped(const DragSource&, Point) override { ++drops; }
+    } slot;
+    Component page;
+    page.setBounds({0, 0, 200, 100});
+    lifted.setBounds({0, 0, 100, 100});
+    slot.setBounds({100, 0, 100, 100});
+    page.addChild(&lifted);
+    page.addChild(&slot);
+    MouseRouter router(page);
+    MouseInputSources& sources = MouseInputSources::instance();
+    const auto finger = [&](PointerSample::Phase phase, float x) {
+      PointerSample s;
+      s.phase = phase;
+      s.input.type = MouseInputSourceType::Touch;
+      s.rootPosition = {x, 50};
+      sources.handle(router, s);
+    };
+    for (const bool taken : {true, false}) {
+      lifted.ups = slot.exits = slot.drops = 0;
+      finger(PointerSample::Phase::Down, 20);
+      finger(PointerSample::Phase::Move, 40);
+      finger(PointerSample::Phase::Move, 150);
+      const bool over = router.dragTarget() == &slot;
+      finger(taken ? PointerSample::Phase::Cancel : PointerSample::Phase::Up, 150);
+      check(over && slot.drops == (taken ? 0 : 1) && slot.exits == 1 && lifted.ups == 1 && !router.isDragging(),
+            taken ? "a finger the system takes in mid-drag drops nothing" : "...and one that is lifted does");
+    }
+  }
 #if defined(_WIN32)
   {
     // The MOUSE's source, kept by the window from the legacy messages it hands
@@ -1091,10 +1133,12 @@ static void testDragOut() {
   for (char& c : forward)
     if (c == '\\') c = '/';
 
+  // A desktop that gets no input has no pointer, and the system's drag waits
+  // there for a mouse or a key that never comes.
   POINT pointer{};
   const bool havePointer = GetCursorPos(&pointer) != 0;
-  if (!havePointer) std::printf("  ---- no pointer on this desktop: the system's drag runs, and finds nobody ----\n");
-  for (int round = 0; round < 3; ++round) {
+  if (!havePointer) std::printf("  ---- no pointer on this desktop: the system's drag is NOT exercised ----\n");
+  for (int round = 0; havePointer && round < 3; ++round) {
     Component tree;
     tree.setBounds({0, 0, 200, 100});
     ClipSource source;
@@ -1147,9 +1191,7 @@ static void testDragOut() {
     char msg[300];
     std::snprintf(msg, sizeof(msg), "(began %d, finished %d, taken %d, %d file(s), text \"%s\")", source.began,
                   source.calls, source.taken, (int) files.got.size(), field.received.c_str());
-    if (!havePointer) {
-      check(source.began && source.calls == 1 && !source.taken, (std::string("the drag ends ") + msg).c_str());
-    } else if (round == 0) {
+    if (round == 0) {
       check(source.began && source.calls == 1 && source.taken, (std::string("the system drags two files ") + msg).c_str());
       check(files.got.size() == 2 && files.got[0] == one && files.got[1] == two,
             "...and they arrive by their whole names, one with a note in it");

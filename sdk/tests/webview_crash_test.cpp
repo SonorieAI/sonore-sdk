@@ -283,11 +283,19 @@ int main(int argc, char** argv) {
   // The browser is every editor's: all of them go, and all come back.
   Editor two;
   check(two.open() && two.back(0), "a second editor comes up on the same browser");
-  for (int again = 0; again < 2; ++again) {
+  // A new browser can take a minute to start on a busy machine. With none
+  // there is nothing to end a second time.
+  bool both = true;
+  for (int again = 0; again < 2 && both; ++again) {
     const int first = one.arrivals, second = two.arrivals;
+    const ULONGLONG from = GetTickCount64();
     ended = endProcesses(true);
-    const bool both = one.back(first) && two.back(second);
+    const bool oneBack = one.back(first, 120000), twoBack = two.back(second, 120000);
+    both = oneBack && twoBack;
     check(ended == 1 && both, again ? "...and once more" : "when the browser ends, both editors come back");
+    if (ended != 1 || !both)
+      std::printf("       (%d browser(s) ended, the first editor back %d, the second %d, after %.1f s)\n", ended,
+                  oneBack, twoBack, (double) (GetTickCount64() - from) / 1000.0);
   }
   // One death counted once: the page's process went with the browser's.
   check(one.host.status().empty() && two.host.status().empty(), "...with nothing to report");

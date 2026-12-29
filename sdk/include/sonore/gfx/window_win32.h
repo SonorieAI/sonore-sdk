@@ -453,13 +453,13 @@ public:
     return true;
   }
 
-private:
   /**
    * Ask Windows for every monitor.
    *
-   * Refreshed when a window opens rather than once per process: somebody
-   * plugging in a monitor mid-session is a thing that happens, and a list
-   * cached at startup would place menus on a screen that is no longer there.
+   * Refreshed when a window opens and before a menu or a tooltip is placed,
+   * rather than once per process: somebody plugging in a monitor mid-session
+   * is a thing that happens, and a list cached at startup would place menus
+   * on a screen that is no longer there.
    *
    * The WORK area, not the full bounds, is what a menu is placed inside --
    * otherwise a menu near the bottom of the screen goes under the taskbar,
@@ -472,6 +472,7 @@ private:
     if (!found.empty()) Displays::set(std::move(found));
   }
 
+private:
   static BOOL CALLBACK monitorCallback(HMONITOR monitor, HDC, LPRECT, LPARAM userData) {
     MONITORINFO info{};
     info.cbSize = sizeof(info);
@@ -982,6 +983,9 @@ private:
           // every open editor walked its tree thirty times a second for
           // nobody.
           if (self->uiaRoot_ && self->uiaAsked_ && UiaClientsAreListening()) {
+            // Whoever changed it: a reader that holds a control does not ask
+            // the window again.
+            self->uiaRoot_->setScale(self->backing_.scale());
             self->uiaRoot_->refresh();
             self->uiaRoot_->announce(GetTickCount64());
           }
@@ -1403,6 +1407,7 @@ private:
           return 0;
         }
         detail::noteWin32Mouse(PointerSample::Phase::Cancel, {-1.0f, -1.0f});
+        router.cancelDrag(); // nobody let go of it, so it is not dropped
         router.mouseUp({-1.0f, -1.0f});
         return settled();
       default:

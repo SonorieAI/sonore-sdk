@@ -90,6 +90,18 @@ using PlatformWindow = NativeWindowAndroid;
 using PlatformWindow = NativeWindowX11;
 #endif
 
+namespace detail {
+/** The screens as they are now, for whoever is about to place a window by
+ *  them: the list was last read when a window opened, and a monitor may have
+ *  come or gone since. Android and iOS open theirs inside the editor's. */
+inline void refreshDisplays() {
+#if defined(_WIN32) || (defined(__APPLE__) && !defined(SONORE_IOS)) || \
+    (defined(__linux__) && !defined(__ANDROID__) && defined(SONORE_X11_HEADERS))
+  PlatformWindow::refreshDisplays();
+#endif
+}
+} // namespace detail
+
 /**
  * A popup menu with a window under it.
  *
@@ -158,6 +170,7 @@ public:
     // screen it was actually on.
     (void) screenW;
     (void) screenH;
+    detail::refreshDisplays();
     // One that is taller than the screen is as tall as the screen, and scrolls.
     const float room = std::floor(Displays::containing({anchorX, anchorY}).workArea.h / s);
     if (room > PopupMenu::kItemHeight * 3.0f && h > room) h = room;
@@ -995,6 +1008,7 @@ private:
 
     int originX = 0, originY = 0;
     desktopOriginOfWindow(&originX, &originY);
+    detail::refreshDisplays();
     // The pointer and the box are logical; the origin and the screen are
     // device pixels (Windows). Added unconverted, a tooltip at 200% landed at
     // half the pointer's distance from the editor's corner.

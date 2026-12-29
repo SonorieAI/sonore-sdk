@@ -563,6 +563,16 @@ public:
     if (session->open) renderIfDirty();
   }
 
+  /** The pointer is somebody else's in the middle of a press: a release
+   *  outside everything, and a drag inside the window is not dropped. */
+  void handleMouseTaken() {
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session) return;
+    session->router.cancelDrag();
+    session->router.mouseUp({-1.0f, -1.0f});
+    if (session->open) renderIfDirty();
+  }
+
   void handleMouseMove(Point p, bool shift, bool ctrl, bool alt) {
     lastMouse_ = p;
     const std::shared_ptr<WindowSession> session = session_;
@@ -1120,8 +1130,10 @@ private:
     cocoa::keepTickingInEveryMode(timer_);
   }
 
+public:
   /**
-   * Ask Cocoa for every screen.
+   * Ask Cocoa for every screen, when a window opens and before a menu or a
+   * tooltip is placed.
    *
    * The one genuinely awkward part is the Y AXIS. Cocoa's desktop origin is the
    * BOTTOM left of the primary screen and y grows upward; everything in this
@@ -1172,6 +1184,7 @@ private:
     if (!found.empty()) Displays::set(std::move(found));
   }
 
+private:
   /** POINTS, which is what a view's frame is in. See open() for why this
    *  platform is the other way round from the other two. */
   void resized(int width, int height) {
@@ -1390,7 +1403,7 @@ inline void sonoreModifiers(id event, bool* shift, bool* ctrl, bool* alt) {
 
 /** The pointer went to a drag out of the editor, which keeps the mouse-up. */
 inline void sonoreViewEndGesture(id self) {
-  if (NativeWindowCocoa* peer = peerOfView(self)) peer->handleMouseUp({-1.0f, -1.0f}, false, false, false);
+  if (NativeWindowCocoa* peer = peerOfView(self)) peer->handleMouseTaken();
 }
 
 inline void sonoreViewMouseDown(id self, SEL, id event) {

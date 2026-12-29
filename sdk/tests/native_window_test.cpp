@@ -502,6 +502,81 @@ static void testUiaEvents() {
   DestroyWindow(hostWindow);
 }
 
+/** Where a reader is told a control is, after the host has changed the scale
+ *  under an element it has held since before. */
+static void testUiaFollowsTheScale() {
+  std::printf("\n-- accessibility, after the scale changes --\n");
+  Component page;
+  page.setAccessibilityIgnored(true);
+  Button go("Go");
+  go.setBounds({10.0f, 20.0f, 100.0f, 30.0f});
+  page.addChild(&go);
+  NativeWindow window;
+  if (!window.open(nullptr, page, 200, 100)) {
+    check(false, "a window opens");
+    page.removeChild(&go);
+    return;
+  }
+  window.setScale(1.0f);
+  HWND hwnd = (HWND) window.handle();
+  std::atomic<int> stage{0}; // 1: the element is held, 2: the scale has changed, 3: done
+  RECT before{}, after{};
+  bool client = false;
+  std::thread reader([&] {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IUIAutomation* automation = nullptr;
+    CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                     (void**) &automation);
+    IUIAutomationElement *root = nullptr, *held = nullptr;
+    IUIAutomationCondition* named = nullptr;
+    VARIANT v;
+    v.vt = VT_BSTR;
+    v.bstrVal = uia::toBstr("Go");
+    if (automation) automation->ElementFromHandle(hwnd, &root);
+    if (root) automation->CreatePropertyCondition(UIA_NamePropertyId, v, &named);
+    if (named) root->FindFirst(TreeScope_Descendants, named, &held);
+    VariantClear(&v);
+    client = held != nullptr;
+    if (held) held->get_CurrentBoundingRectangle(&before);
+    stage = 1;
+    while (stage.load() != 2) Sleep(2);
+    // The clock passes it on, within a tick; a busy machine has longer.
+    for (int i = 0; held && i < 100; ++i) {
+      held->get_CurrentBoundingRectangle(&after);
+      if (after.right - after.left != before.right - before.left) break;
+      Sleep(20);
+    }
+    if (held) held->Release();
+    if (named) named->Release();
+    if (root) root->Release();
+    if (automation) automation->Release();
+    CoUninitialize();
+    stage = 3;
+  });
+  while (stage.load() != 1) {
+    pump();
+    Sleep(1);
+  }
+  window.setScale(2.0f);
+  stage = 2;
+  while (stage.load() != 3) {
+    pump();
+    Sleep(1);
+  }
+  reader.join();
+  POINT origin{0, 0};
+  ClientToScreen(hwnd, &origin);
+  char msg[200];
+  std::snprintf(msg, sizeof(msg), "a control held through a change to 200%% is where it is drawn (%ld,%ld %ldx%ld)",
+                after.left - origin.x, after.top - origin.y, after.right - after.left, after.bottom - after.top);
+  check(client && before.right - before.left == 100, "a reader holds a control at 100%");
+  check(after.left - origin.x == 20 && after.top - origin.y == 40 && after.right - after.left == 200 &&
+            after.bottom - after.top == 60,
+        msg);
+  window.close();
+  page.removeChild(&go);
+}
+
 static void holdKey(int vk, bool down) {
   // GetKeyState is what the window asks, so a test has to make it answer.
   BYTE state[256] = {0};
@@ -618,6 +693,31 @@ static void testSectionsAndTheScrollBar() {
   sections->setSectionOpen(1, true);
   wait();
   check(view->isVerticalBarVisible(), "and opened again the bar is back");
+}
+
+// ── A menu after the monitors have changed ───────────────────────────────────
+
+static void testMenuAfterTheScreensChanged() {
+  std::printf("\n-- a menu after the screens changed --\n");
+  // The list as it was when the editor opened: one small screen, and the
+  // anchor is on none of it now.
+  Display before;
+  before.bounds = before.workArea = Rect(0.0f, 0.0f, 200.0f, 150.0f);
+  before.isMain = true;
+  Displays::set({before});
+  const int x = GetSystemMetrics(SM_CXSCREEN) / 2, y = GetSystemMetrics(SM_CYSCREEN) / 2;
+  PopupMenu menu;
+  menu.addItem(1, "Sine");
+  menu.addItem(2, "Saw");
+  PopupWindow popup;
+  popup.show(menu, Font(), (float) x, (float) y, 24.0f, 0.0f, 0.0f, [](int) {}, 1.0f);
+  RECT r{};
+  GetWindowRect((HWND) popup.handle(), &r);
+  char msg[160];
+  std::snprintf(msg, sizeof(msg), "the first one opens under its control, at %ld,%ld for %d,%d", r.left, r.top,
+                x, y + 24);
+  check(popup.isOpen() && r.left == x && r.top == y + 24, msg);
+  popup.close();
 }
 
 // ── A menu that opens the next, and one the mouse was taken from ─────────────
@@ -813,6 +913,18 @@ static void testAltGrTypes() {
   std::snprintf(msg, sizeof(msg), "Ctrl+Alt+Q is a shortcut (%d) and only that (\"%s\")", shortcuts,
                 field.getText().c_str());
   check(shortcuts == 1 && field.getText() == "mail@", msg);
+
+  // Which types what AltGr does where nobody has such a shortcut: an accented
+  // a on the US International layout, and it was Select All.
+  window.router()->onUnhandledKey = nullptr;
+  holdKey(VK_CONTROL, true);
+  holdKey(VK_MENU, true);
+  SendMessageW(hwnd, WM_KEYDOWN, 'A', 0);
+  SendMessageW(hwnd, WM_CHAR, 0xe1, 0);
+  holdKey(VK_MENU, false);
+  holdKey(VK_CONTROL, false);
+  std::snprintf(msg, sizeof(msg), "one that is nobody's types its character (\"%s\")", field.getText().c_str());
+  check(field.getText() == "mail@\xC3\xA1" && !field.hasSelection(), msg);
   window.close();
   page.removeChild(&field);
 }
@@ -1345,6 +1457,59 @@ static void testHiddenWhileHeld() {
   window.close();
 }
 
+/** Begins an internal drag on the first move, and counts how it ends. */
+struct DragFrom : Component {
+  int ups = 0;
+  void mouseDrag(const MouseEvent& e) override {
+    if (MouseRouter* r = routerFor(this))
+      if (!r->isDragging()) r->startDrag("LFO 1", this, e.rootPosition);
+  }
+  void mouseUp(const MouseEvent&) override { ++ups; }
+};
+struct DragOnto : Component {
+  int enters = 0, exits = 0, drops = 0;
+  bool isInterestedInDrag(const DragSource&) override { return true; }
+  void itemDragEnter(const DragSource&) override { ++enters; }
+  void itemDragExit(const DragSource&) override { ++exits; }
+  void itemDropped(const DragSource&, Point) override { ++drops; }
+};
+
+static void testDragThatLosesTheMouse() {
+  std::printf("\n-- a drag the mouse is taken from --\n");
+  for (const bool letGo : {true, false}) {
+    Component page;
+    DragFrom from;
+    DragOnto onto;
+    page.setBounds({0.0f, 0.0f, 200.0f, 80.0f});
+    from.setBounds({0.0f, 0.0f, 100.0f, 80.0f});
+    onto.setBounds({100.0f, 0.0f, 100.0f, 80.0f});
+    page.addChild(&from);
+    page.addChild(&onto);
+    NativeWindow window;
+    check(window.open(nullptr, page, 200, 80), "a window opens");
+    if (!window.isOpen()) return;
+    window.setScale(1.0f);
+    HWND hwnd = (HWND) window.handle();
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, at(20, 20));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, at(40, 20));
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, at(150, 20));
+    const bool over = window.router()->isDragging() && onto.enters == 1;
+    if (letGo) SendMessageW(hwnd, WM_LBUTTONUP, 0, at(150, 20));
+    else ReleaseCapture(); // as a host's message box would
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "%s (drops %d, exits %d, source ups %d)",
+                  letGo ? "let go over a target, it is dropped there"
+                        : "a message box in mid-drag cancels it: nothing is dropped",
+                  onto.drops, onto.exits, from.ups);
+    check(over && onto.drops == (letGo ? 1 : 0) && onto.exits == 1 && from.ups == 1 &&
+              !window.router()->isDragging(),
+          msg);
+    window.close();
+    page.removeChild(&from);
+    page.removeChild(&onto);
+  }
+}
+
 static void testClicksInARow() {
   std::printf("\n-- clicks in a row --\n");
   struct Counter : Component {
@@ -1386,6 +1551,7 @@ int main() {
   std::printf("── native window (Win32) ──\n");
   testClicksInARow();
   testHiddenWhileHeld();
+  testDragThatLosesTheMouse();
 
   Component page;
   Slider knob(Slider::Style::Rotary);
@@ -2522,8 +2688,10 @@ int main() {
   testReaderFocusKeepsTheKeyboard();
   testUiaProvider();
   testUiaEvents();
+  testUiaFollowsTheScale();
   testMenuOnAScaledDisplay();
   testSectionsAndTheScrollBar();
+  testMenuAfterTheScreensChanged();
   testMenusEndAndFollowOn();
   testKeyboardFocusInsideAHost();
   testAltGrTypes();

@@ -394,8 +394,10 @@ public:
     }
 
     // Ctrl on Windows and Linux, and this SDK maps Command to the same flag on
-    // macOS, so one branch covers all three.
-    if (key.ctrlDown) {
+    // macOS, so one branch covers all three. Not with Alt as well: on many
+    // Windows layouts the left-hand pair types a character, as AltGr does --
+    // and one that was A selected everything, for the next key to replace.
+    if (key.ctrlDown && !key.altDown) {
       switch (key.character) {
         case 'a':
         case 'A':
@@ -425,7 +427,7 @@ public:
           // With nothing of the field's own to undo, or redo, the key is the
           // editor's or the host's, as it was; after a last step back it is
           // still the field's, or one press too many undid a knob.
-          if (key.altDown || readOnly_ || !(canUndo() || canRedo())) return false;
+          if (readOnly_ || !(canUndo() || canRedo())) return false;
           const bool forward = key.shiftDown || key.character == 'y' || key.character == 'Y';
           stepHistory(!forward);
           return true;

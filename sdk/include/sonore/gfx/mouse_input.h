@@ -304,8 +304,12 @@ public:
         case PointerSample::Phase::Cancel:
           // A gesture taken away -- the pen left range mid-stroke, the
           // system took the pointer -- ends like a lost capture: a release
-          // nowhere, so no control acts on where it happened to be.
-          if (src.down_) router.mouseUp({-1.0f, -1.0f});
+          // nowhere, so no control acts on where it happened to be, and a
+          // drag in flight is not dropped.
+          if (src.down_) {
+            router.cancelDrag();
+            router.mouseUp({-1.0f, -1.0f});
+          }
           break;
       }
       router.resetPointerInput();
