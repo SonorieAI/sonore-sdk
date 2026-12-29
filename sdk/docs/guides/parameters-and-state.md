@@ -272,6 +272,11 @@ layout order, so the DSP's `p[i]` is layout entry `i`. The showcase example
 (`sdk/examples/showcase/plugin.cpp`) is built this way, and its editor binds
 widgets with the APVTS attachments.
 
+A listener may set other parameters, as a mode that resets a gain does. If yours
+do, save `copyState()` in `saveState()` and call `replaceState()` from
+`loadState()`: a session or a preset then keeps every value it was saved with,
+whatever the listeners answer.
+
 ```cpp
 // test-run
 #include <sonore/value_tree_state.h>
