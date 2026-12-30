@@ -576,7 +576,11 @@ int main() {
         processBlock(app, left.data(), right.data(), 256);
       }
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // Once some of it is kept, however busy the machine: in a fixed 20 ms the
+    // thread had not always played a note yet, and the file was rightly empty.
+    const auto from = std::chrono::steady_clock::now();
+    while (sink.numEvents() == 0 && std::chrono::steady_clock::now() - from < std::chrono::seconds(20))
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
 #if defined(_WIN32)
     // Nothing to save: this test leaves no session behind.
     sonore::clapwrap::captureStateBlob(&app.instance, app.savedSession);
