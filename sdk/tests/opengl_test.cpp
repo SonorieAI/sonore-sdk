@@ -849,8 +849,6 @@ static void sceneChecks(OpenGLContext& c, const char* label) {
   }
 }
 
-/** The component's own painting, composited by the context into a
- *  framebuffer the size of the surface, over opaque blue. */
 /** Asks the window system itself, in its last call, whether there is still a
  *  surface to delete GL objects on. */
 struct AskingRenderer : CountingRenderer {
@@ -882,6 +880,8 @@ struct AskingRenderer : CountingRenderer {
   }
 };
 
+/** The component's own painting, composited by the context into a
+ *  framebuffer the size of the surface, over opaque blue. */
 static Bitmap compositeOf(OpenGLContext& context) {
   Bitmap out;
   context.executeOnGLThread(
