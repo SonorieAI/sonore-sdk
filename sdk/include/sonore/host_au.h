@@ -1592,6 +1592,7 @@ private:
   bool renderPart(AudioBlock<float>& io, uint32_t from, uint32_t to, bool lastPart, const TransportInfo* song,
                   const MidiBuffer* midi, const MidiBuffer::Entry*& note, const MidiBuffer::SysexEntry*& sysex);
   Float64 sampleTime_ = 0.0;
+  transportdetail::BeatCount beats_;
   MidiBuffer produced_;
   std::atomic<uint32_t> renderFailures_{0};
   std::atomic<uint32_t> midiFailures_{0};
@@ -2007,6 +2008,7 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
                     sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
 
   sampleTime_ = 0.0;
+  beats_ = {};
   renderFailures_.store(0);
   midiFailures_.store(0);
   lastRenderStatus_.store(0);
@@ -2096,6 +2098,11 @@ inline bool AuPlugin::renderPart(AudioBlock<float>& io, uint32_t from, uint32_t 
   if (song) {
     here = *song;
     if (from > 0) transportdetail::advance(here, (double) from / sampleRate_);
+    // The callback that gives the tempo gives a beat with it.
+    if (here.hasTempo) {
+      beats_.fill(here);
+      beats_.ran(here, (double) frames / sampleRate_);
+    }
   }
   song_ = song ? &here : nullptr;
   renderThread_.store(std::this_thread::get_id(), std::memory_order_release);

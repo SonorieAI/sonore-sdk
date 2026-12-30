@@ -846,10 +846,10 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     // of meter the song's own count, time:beat, says where it is. Only where
     // the two disagree by more than a float rounds: in a steady meter the bar
     // stays on its whole number. And not from a host that sends the beat in
-    // the bar there: no song has had more bars than beats, on either side of
-    // its start.
+    // the bar there: its bars all begin within a beat of 0. A song's bar 8 may
+    // begin on beat 6, eight bars of 3/8 before one of 3/2.
     const double barStart = beat - barBeat;
-    if (haveBeat && (bar < 0.0 ? barStart <= bar : barStart >= bar) &&
+    if (haveBeat && (bar < 0.0 ? barStart <= (std::max)(bar, -1.001) : barStart >= (std::min)(bar, 1.001)) &&
         std::fabs(beat * quarter - t.positionBeats) > 0.05) {
       t.barStartBeats = barStart * quarter;
       t.positionBeats = beat * quarter;

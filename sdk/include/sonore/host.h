@@ -6018,6 +6018,7 @@ private:
   Steinberg_IPlugView* view_ = nullptr;
   bool hasEditor_ = false;
   int64_t projectTime_ = 0;
+  transportdetail::BeatCount beats_;
   double sampleRate_ = 48000.0;
 
   std::vector<float> inStorage_, outStorage_;
@@ -6912,8 +6913,11 @@ inline void Vst3Plugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
     const double samples = std::floor(song->positionSeconds * sampleRate_ + 0.5);
     if (song->hasSeconds && samples > -9.0e18 && samples < 9.0e18)
       context.projectTimeSamples = (Steinberg_Vst_TSamples) samples;
-    context.projectTimeMusic = song->positionBeats;
-    context.barPositionMusic = song->barStartBeats;
+    TransportInfo here = *song;
+    beats_.fill(here);
+    beats_.ran(here, (double) frames / sampleRate_);
+    context.projectTimeMusic = here.positionBeats;
+    context.barPositionMusic = here.barStartBeats;
     context.cycleStartMusic = song->hasLoop ? song->loopStartBeats : 0.0;
     context.cycleEndMusic = song->hasLoop ? song->loopEndBeats : 0.0;
     context.tempo = song->tempo;
@@ -7313,9 +7317,9 @@ struct Lv2Port {
     defaultValue = hasDefault ? def : (minValue <= 0.0f && maxValue >= 0.0f ? 0.0f : minValue);
   }
   std::string name;
-  // What a value of this control is called: lv2:integer, lv2:enumeration or
-  // lv2:toggled make it stepped; scale points name values; the unit's symbol
-  // follows a number.
+  // What a value of this control is called: lv2:integer, lv2:toggled or an
+  // lv2:enumeration of whole numbers make it stepped; scale points name
+  // values; the unit's symbol follows a number.
   bool stepped = false, toggled = false;
   std::vector<std::pair<float, std::string>> scalePoints;
   std::string unit;
@@ -10398,8 +10402,10 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
     if ((p.hasDefault = !def.empty())) p.statedDefault = (float) numtext::parseOr(def, 0.0);
     if ((p.hasMin = !lo.empty())) p.statedMin = (float) numtext::parseOr(lo, 0.0);
     if ((p.hasMax = !hi.empty())) p.statedMax = (float) numtext::parseOr(hi, 0.0);
+    bool enumeration = false;
     for (const std::string& property : allIndex.objects(portNode, lv2 + "portProperty")) {
-      if (property == lv2 + "integer" || property == lv2 + "enumeration") p.stepped = true;
+      if (property == lv2 + "integer") p.stepped = true;
+      if (property == lv2 + "enumeration") enumeration = true;
       if (property == lv2 + "toggled") p.stepped = p.toggled = true;
       if (property == lv2 + "reportsLatency") p.reportsLatency = true;
       if (property == lv2 + "isSideChain") p.isSidechain = true;
@@ -10429,6 +10435,11 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       const std::string value = allIndex.object(point, "http://www.w3.org/1999/02/22-rdf-syntax-ns#value");
       if (!label.empty() && !value.empty()) p.scalePoints.emplace_back((float) numtext::parseOr(value, 0.0), label);
     }
+    // Stepped is whole numbers here, and a choice may be at any: of 0, 0.5 and
+    // 1 the middle one was rounded to another.
+    if (enumeration && std::all_of(p.scalePoints.begin(), p.scalePoints.end(),
+                                   [](const std::pair<float, std::string>& s) { return s.first == std::floor(s.first); }))
+      p.stepped = true;
     p.unit = detail::lv2UnitSymbol(allIndex, allIndex.object(portNode, "http://lv2plug.in/ns/extensions/units#unit"));
     for (const std::string& kind : allIndex.objects(portNode, atom + "supports")) {
       p.declaresSupport = true;

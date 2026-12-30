@@ -323,10 +323,16 @@ int main() {
     send(1000, 0.1f, 4000.1f, 4.0f, 4);
     check(g_seen.barStartBeats == 4000.0 && approx(g_seen.positionBeats, 4000.1, 1e-3),
           "in a steady meter the bar begins on its whole number");
+    // Eight bars of 3/8 are six halves: fewer beats than bars.
+    send(8, 0.5f, 6.5f, 3.0f, 2);
+    check(approx(g_seen.positionBeats, 13.0) && approx(g_seen.barStartBeats, 12.0) && g_seen.barNumber == 8,
+          "a song of short bars may have had fewer beats than bars");
     // A host that takes time:beat for the beat in the bar.
     send(8, 1.0f, 1.0f, 3.0f, 4);
     check(approx(g_seen.positionBeats, 25.0) && approx(g_seen.barStartBeats, 24.0),
           "a beat that cannot be the song's is not taken for it");
+    send(0, 2.7f, 2.0f, 4.0f, 4); // and for the whole ones of it
+    check(approx(g_seen.positionBeats, 2.7) && approx(g_seen.barStartBeats, 0.0), "...nor in the first bar");
   }
 
   // ── Before the song's start ────────────────────────────────────────────

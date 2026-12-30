@@ -121,6 +121,22 @@ static void ours(const PluginDescription& d) {
   check(closeTo(o[Beats], 1.5) && closeTo(o[BarStart], 0.0) && o[Bar] == 0.0f && closeTo(o[Seconds], 1.0),
         n + "and goes on into it");
 
+  // A tempo and no position, from an application with no song. AU has no way
+  // to leave the beat out, and said the song's start in every block.
+  t = TransportInfo{};
+  t.isPlaying = t.hasTempo = true;
+  t.tempo = 120.0;
+  auto live = loadPlugin(d); // never told of a song
+  if (!live || !live->prepare(kRate, kBlock, 2)) return check(false, n + "loads again");
+  live->setTransport(t);
+  for (int i = 0; i <= 100; ++i) o = run(*live);
+  if (d.format == "AU")
+    check(o[HasBeats] == 1.0f && closeTo(o[Beats], 2.0) && o[Tempo] == 120.0f,
+          n + "a tempo and no position: the beats are counted on");
+  else
+    check(o[HasBeats] == 0.0f && o[HasTempo] == 1.0f && o[Tempo] == 120.0f && o[Playing] == 1.0f,
+          n + "a tempo and no position is told as that");
+
   if (d.format != "LV2") { // which has no way to say these
     t = sixEight();
     t.isRecording = t.isLooping = t.hasLoop = true;
