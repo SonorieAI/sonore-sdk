@@ -11911,19 +11911,29 @@ static void testInterpolation() {
   // Its 513 rows of Kaiser-windowed sinc were built on the first read, and
   // the first read is the first audio block: thousands of Bessel series and
   // sin() calls, behind a static-initialisation guard, inside the callback.
-  // Constructing the interpolator now builds it. A width no other test uses,
-  // so the table is fresh here; the first block must cost a small part of
+  // Constructing the interpolator now builds it. Widths no other test uses,
+  // so each table is fresh here; the first block must cost a small part of
   // what the construction did, which it cannot if the table is still to come.
+  // The best of three: a busy machine may stop the program in any one block.
   {
     using Clock = std::chrono::steady_clock;
-    const auto t0 = Clock::now();
-    WindowedSincInterpolator<11> fresh;
-    const auto t1 = Clock::now();
-    std::vector<float> in(160, 0.25f), out(64, 0.0f);
-    fresh.process(1.5, in.data(), out.data(), 64);
-    const auto t2 = Clock::now();
-    const double constructUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
-    const double firstBlockUs = std::chrono::duration<double, std::micro>(t2 - t1).count();
+    double constructUs = 0.0, firstBlockUs = 1.0;
+    const auto time = [&](auto make) {
+      std::vector<float> in(160, 0.25f), out(64, 0.0f);
+      const auto t0 = Clock::now();
+      auto fresh = make();
+      const auto t1 = Clock::now();
+      fresh.process(1.5, in.data(), out.data(), 64);
+      const auto t2 = Clock::now();
+      const double construct = std::chrono::duration<double, std::micro>(t1 - t0).count();
+      const double block = std::chrono::duration<double, std::micro>(t2 - t1).count();
+      if (construct * firstBlockUs <= constructUs * block) return;
+      constructUs = construct;
+      firstBlockUs = block;
+    };
+    time([] { return WindowedSincInterpolator<11>(); });
+    time([] { return WindowedSincInterpolator<13>(); });
+    time([] { return WindowedSincInterpolator<14>(); });
     char line[200];
     std::snprintf(line, sizeof(line), "a windowed-sinc interpolator's first block builds no table "
                   "(construction %.0f us, first block %.1f us)", constructUs, firstBlockUs);
