@@ -1241,8 +1241,8 @@ const MAP = [
    "class NoteIdBuffer"],
   ["dsp", "sample-accurate automation",
    "plugin.h: PluginDescriptor::automationGranularity. Where a host's automation " +
-   "moves a parameter inside a block, the CLAP and VST3 wrappers split the block " +
-   "there, so a change lands within N frames of where the host drew it, at any " +
+   "moves a parameter inside a block, the CLAP, VST3 and AUv3 wrappers split the " +
+   "block there, so a change lands within N frames of where the host drew it, at any " +
    "buffer size, with splits at least N frames apart; the DSP is only handed " +
    "shorter blocks. Off by default",
    "automationGranularity"],

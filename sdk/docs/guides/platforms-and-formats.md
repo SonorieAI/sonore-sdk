@@ -90,6 +90,45 @@ Static libraries you link on Windows have to be built with the same runtime
 needs the C library of the system it was built on or a newer one: build on the
 oldest distribution you support.
 
+## Definitions and libraries of your own
+
+What your code needs goes on the target that has the plugin's name, the first
+one in `sonore_add_plugin`, after the call. The source is compiled once for all
+the formats, so a setting put there is in every one of them:
+
+```cmake
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp dsp.cpp CLAP MyPlugin VST3 MyPluginVST3)
+target_compile_definitions(MyPlugin PRIVATE MY_EDITION=2)
+target_include_directories(MyPlugin PRIVATE third_party/include)
+target_link_libraries(MyPlugin PRIVATE mylib)
+```
+
+The CLAP, the VST3, the Audio Unit or the LV2 has to have that name; on another
+of those (`MyPluginVST3`) a setting reaches no code. A target made by one of the
+single-format helpers, and the standalone, take their own. For all of them at
+once, and for a phone, where there is no `MyPlugin` target, write
+`add_compile_definitions(MY_EDITION=2)`, `include_directories(...)` and
+`link_libraries(mylib)` before the `sonore_add_` calls. On Linux a static library
+that goes into a plugin has to be built with `POSITION_INDEPENDENT_CODE ON`.
+
+Compile and link options go there too, so a pair like `-fsanitize=undefined` in
+`target_compile_options` and `target_link_options` reaches every format. A link
+option that names a file to write (a map, a PDB) stays with the target it is put on.
+Write an option and its value as one item, `"SHELL:-Xlinker -Map=my.map"` or
+`"LINKER:-Map=my.map"`. As two, `-Xlinker -Map=my.map`, only the options beside it
+that cannot be a part of it, such as `-fsanitize=undefined`, reach the other formats.
+
+One kind of library goes somewhere else: an `INTERFACE` library that has source
+files, `target_sources(mylib INTERFACE dsp.cpp)`. CMake compiles its files again in
+every target that links it. On `MyPlugin`, or in `link_libraries()`, each of its
+functions is then in the plugin twice, and the linker stops with "multiple
+definition" (LNK2005 on Windows). Put it on the object all the formats share, and
+on the AUv3 and the AAX, which are compiled on their own, if you build them:
+
+```cmake
+target_link_libraries(MyPlugin_objects PRIVATE mylib)
+```
+
 ## AAX, for Pro Tools
 
 Pro Tools loads AAX and nothing else. The format's SDK is Avid's: they give it
@@ -194,12 +233,17 @@ cmake --build build-android --target MyPluginAppInstall
 ```
 
 `MyPluginAppInstall` puts the APK on the attached phone or emulator and starts
-it. Packaging uses the Android SDK's own tools and a JDK -- no Gradle -- so set
-`ANDROID_HOME` and `JAVA_HOME` if they are not found; the APK is signed with
+it. Packaging uses the Android SDK's own tools, a platform of API 33 or later
+and a JDK -- no Gradle -- so set `ANDROID_HOME` and `JAVA_HOME` if they are not
+found; the APK is signed with
 the debug key, and a store needs yours. Android 9 (API 28) and later; MIDI from
 Android 10. `BUNDLE_ID` is the app's package name, where every part has to start
 with a letter and hold only letters, digits and `_`: any other id is made into
 one (`com.8dio.my-synth` becomes `com.p8dio.my_synth`), and configuring says so.
+`VERSION` makes the version code Android compares, 1002003 for 1.2.3 with three
+digits for each of the last two, so give every release a higher one. The library
+is linked for phones with 16 KB pages whatever the NDK; one you bring already
+built has to be as well.
 The app shows the plugin's page in a WebView, or the native
 editor; plays through AAudio while it is in front; takes every MIDI keyboard
 plugged in; and, for an effect, the microphone, by the same rule as on iOS.

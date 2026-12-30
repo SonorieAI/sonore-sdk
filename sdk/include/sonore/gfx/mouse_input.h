@@ -304,8 +304,12 @@ public:
         case PointerSample::Phase::Cancel:
           // A gesture taken away -- the pen left range mid-stroke, the
           // system took the pointer -- ends like a lost capture: a release
-          // nowhere, so no control acts on where it happened to be.
-          if (src.down_) router.mouseUp({-1.0f, -1.0f});
+          // nowhere, so no control acts on where it happened to be, and a
+          // drag in flight is not dropped.
+          if (src.down_) {
+            router.cancelDrag();
+            router.mouseUp({-1.0f, -1.0f});
+          }
           break;
       }
       router.resetPointerInput();
@@ -631,20 +635,20 @@ inline Win32PointerApi& win32PointerApi() {
  *  slot free when it went down, which is what a control comparing fingers
  *  wants -- 0, 1, 2 -- and what the reference gives. */
 inline int win32TouchSlotFor(UINT32 pointerId, bool allocate, bool release) {
-  static std::vector<UINT32> slots; // 0 = free
-  for (size_t i = 0; i < slots.size(); ++i)
-    if (slots[i] == pointerId + 1u) {
-      if (release) slots[i] = 0;
+  static std::vector<UINT32> fingers; // 0 = free
+  for (size_t i = 0; i < fingers.size(); ++i)
+    if (fingers[i] == pointerId + 1u) {
+      if (release) fingers[i] = 0;
       return (int) i;
     }
   if (!allocate) return -1;
-  for (size_t i = 0; i < slots.size(); ++i)
-    if (slots[i] == 0) {
-      slots[i] = pointerId + 1u;
+  for (size_t i = 0; i < fingers.size(); ++i)
+    if (fingers[i] == 0) {
+      fingers[i] = pointerId + 1u;
       return (int) i;
     }
-  slots.push_back(pointerId + 1u);
-  return (int) slots.size() - 1;
+  fingers.push_back(pointerId + 1u);
+  return (int) fingers.size() - 1;
 }
 
 /** A pen's report, in this SDK's units: 0..1 pressure from 0..1024, radians

@@ -416,7 +416,8 @@ struct Unit {
    *  changes. Built by hand (apple_block.h) and kept HERE, flagged global, so
    *  no copy or release the OS makes of it can free it or move its capture;
    *  the OS stops rendering an instance before Close, which destroys it.
-   *  Compiled, never run: no Mac in this loop. */
+   *  mac_host_selftest checks the property's number against Apple's headers;
+   *  no test has the OS call the block. */
   using ContextObserverInvoke = void (*)(void* block, const void* context);
   ::sonore::detail::BlockLiteral<Unit*, ContextObserverInvoke> contextObserver{};
   bool contextObserverReady = false;
@@ -435,7 +436,7 @@ struct AudioComponentPlugInInstance {
   AudioComponentPlugInInterface PlugInInterface;
   void* mConstruct;
   void* mDestruct;
-  void* mPad[2];
+  void* mPad[2]; // the first is ours: the Unit, once Open has made it
   UInt32 mInstanceStorage;
 };
 
@@ -533,13 +534,13 @@ inline void notifyAllParametersChanged(Unit* unit) {
  */
 inline void notifyHostOfChanges(Unit* unit) {
   if (clapwrap::HasLatency<SonoreDsp>::value) {
-    const uint32_t latency = clapwrap::dspLatency(unit->shared.dsp);
+    const uint32_t latency = clapwrap::askLatency(unit->shared.dsp);
     if (latency != unit->shared.reportedLatency) {
       unit->shared.reportedLatency = latency;
       if (!notifyListeners(unit, kAudioUnitProperty_Latency)) return;
     }
   }
-  const uint32_t tail = clapwrap::dspTail(unit->shared.dsp);
+  const uint32_t tail = clapwrap::askTail(unit->shared.dsp);
   if (tail != unit->reportedTail) {
     unit->reportedTail = tail;
     if (!notifyListeners(unit, kAudioUnitProperty_TailTime)) return;
@@ -717,11 +718,16 @@ constexpr AudioUnitPropertyID kSonorePropertyUnitPointer = 64901;
  *  versions would otherwise share one class whose methods live in whichever
  *  binary registered first -- see cocoa::uniqueClassName. */
 inline const char* auViewFactoryClassName() {
-  static char name[96] = {0};
-  if (!name[0])
-    std::snprintf(name, sizeof(name), "SonoreAUViewFactory_%llx",
+  struct Name {
+    char text[96];
+  };
+  static const Name name = [] { // whole before any thread sees it
+    Name made = {};
+    std::snprintf(made.text, sizeof(made.text), "SonoreAUViewFactory_%llx",
                   (unsigned long long) (uintptr_t) (void*) &auViewFactoryClassName);
-  return name;
+    return made;
+  }();
+  return name.text;
 }
 
 /** What makes the view: au_view.h, when the plugin includes it. */
@@ -983,7 +989,8 @@ inline OSStatus getPropertyInfo(void* self, AudioUnitPropertyID property, AudioU
 
 /** The plugin's state as a CFDictionary, which is what AU persists. The bytes
  *  inside are the SAME versioned `SNRS` blob the other formats write, so one
- *  product has one state format however it was loaded. */
+ *  product has one state format however it was loaded. Null when the DSP's
+ *  saveState() threw. */
 inline CFPropertyListRef buildClassInfo(Unit* unit) {
   CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
       nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -1018,11 +1025,15 @@ inline CFPropertyListRef buildClassInfo(Unit* unit) {
   // comment above claimed the SNRS blob while the code wrote neither the bag
   // nor the header. One CFData now, the same bytes CLAP/VST3/LV2 write.
   std::vector<uint8_t> blob;
-  clapwrap::saveStateBody(&unit->shared, [&blob](const void* d, size_t n) -> size_t {
+  const bool saved = clapwrap::saveStateBody(&unit->shared, [&blob](const void* d, size_t n) -> size_t {
     const auto* p = (const uint8_t*) d;
     blob.insert(blob.end(), p, p + n);
     return n;
   });
+  if (!saved) {
+    CFRelease(dict);
+    return nullptr;
+  }
   CFDataRef data = CFDataCreate(nullptr, blob.empty() ? nullptr : blob.data(),
                                 (CFIndex) blob.size());
   CFDictionarySetValue(dict, CFSTR("SonoreState"), data);
@@ -1268,7 +1279,7 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
     }
 
     case kAudioUnitProperty_Latency: {
-      const uint32_t latency = clapwrap::dspLatency(unit->shared.dsp);
+      const uint32_t latency = clapwrap::askLatency(unit->shared.dsp);
       // What the host knows now, so no listener fires to tell it again.
       unit->shared.reportedLatency = latency;
       *(Float64*) outData =
@@ -1277,7 +1288,7 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
     }
 
     case kAudioUnitProperty_TailTime: {
-      const uint32_t tail = clapwrap::dspTail(unit->shared.dsp);
+      const uint32_t tail = clapwrap::askTail(unit->shared.dsp);
       unit->reportedTail = tail; // as the latency above
       *(Float64*) outData = unit->sampleRate > 0.0 ? (Float64) tail / unit->sampleRate : 0.0;
       return noErr;
@@ -1374,7 +1385,7 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
 
     case kAudioUnitProperty_ClassInfo:
       *(CFPropertyListRef*) outData = buildClassInfo(unit);
-      return noErr;
+      return *(CFPropertyListRef*) outData ? noErr : (OSStatus) kAudioUnitErr_InvalidPropertyValue;
 
     case kSonorePropertyUnitPointer:
       *(Unit**) outData = unit;
@@ -2024,33 +2035,36 @@ inline OSStatus initialize(void* self) {
     const std::vector<uint8_t> roles = apple::rolesOfLayout(layout, bytes);
     unit->shared.setMainLayout(out, roles.size() == out ? roles.data() : nullptr);
   }
-  clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
-  unit->shared.reportedLatency = unit->seenLatency = clapwrap::dspLatency(unit->shared.dsp);
-  unit->reportedTail = unit->seenTail = clapwrap::dspTail(unit->shared.dsp);
-  unit->shared.bypass.prepare(
-      unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
-      clapwrap::HasLatency<SonoreDsp>::value
-          ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), unit->sampleRate)
-          : 0);
-  // Reserved here so render() never has to allocate for a host that passes a
-  // null-buffer AudioBufferList. As wide as the bus just settled, which is as
-  // wide as render() ever reads: it takes at most `chans` channels, and the
-  // width of an initialised unit cannot change (StreamFormat refuses it until
-  // uninitialize). It was all eight a unit could have: 128 KB of scratch at a
-  // 4096-frame slice where a stereo unit reads 32.
-  unit->outScratch.assign((size_t) unit->chans * unit->maxFrames, 0.0f);
-  // The sidechain and aux scratch too, at the largest slice: render() grew
-  // them on demand, which is a malloc on the audio thread the first time a
-  // host renders. The sidechain's only for a DSP render() pulls one for.
-  if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value) // not `&&` with it: C4127
-    if (!kDesc.isInstrument)
-      for (auto& v : unit->scScratch) v.assign(unit->maxFrames, 0.0f);
-  {
-    uint32_t flat = 0;
-    for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
-      for (uint32_t c = 0; c < clapwrap::auxBusChannels(b); ++c, ++flat)
-        unit->auxScratch[flat].assign(unit->maxFrames, 0.0f);
-  }
+  const bool ready = clapwrap::makeReady(&unit->shared, [unit] {
+    clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
+    unit->shared.reportedLatency = unit->seenLatency = clapwrap::dspLatency(unit->shared.dsp);
+    unit->reportedTail = unit->seenTail = clapwrap::dspTail(unit->shared.dsp);
+    unit->shared.bypass.prepare(
+        unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
+        clapwrap::HasLatency<SonoreDsp>::value
+            ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), unit->sampleRate)
+            : 0);
+    // Reserved here so render() never has to allocate for a host that passes a
+    // null-buffer AudioBufferList. As wide as the bus just settled, which is as
+    // wide as render() ever reads: it takes at most `chans` channels, and the
+    // width of an initialised unit cannot change (StreamFormat refuses it until
+    // uninitialize). It was all eight a unit could have: 128 KB of scratch at a
+    // 4096-frame slice where a stereo unit reads 32.
+    unit->outScratch.assign((size_t) unit->chans * unit->maxFrames, 0.0f);
+    // The sidechain and aux scratch too, at the largest slice: render() grew
+    // them on demand, which is a malloc on the audio thread the first time a
+    // host renders. The sidechain's only for a DSP render() pulls one for.
+    if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value) // not `&&` with it: C4127
+      if (!kDesc.isInstrument)
+        for (auto& v : unit->scScratch) v.assign(unit->maxFrames, 0.0f);
+    {
+      uint32_t flat = 0;
+      for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
+        for (uint32_t c = 0; c < clapwrap::auxBusChannels(b); ++c, ++flat)
+          unit->auxScratch[flat].assign(unit->maxFrames, 0.0f);
+    }
+  });
+  if (!ready) return kAudioUnitErr_FailedInitialization;
   forgetHeldOutputs(unit);
   unit->initialised = true;
   return noErr;
@@ -2085,13 +2099,17 @@ inline OSStatus reset(void* self, AudioUnitScope, AudioUnitElement) {
   discardHostMidi(unit);
   forgetHeldOutputs(unit);
   setSharedSpec(unit);
-  clapwrap::resetDsp(&unit->shared); // the DSP's reset() if it has one, prepare() if not
-  unit->shared.bypass.prepare(
-      unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
-      clapwrap::HasLatency<SonoreDsp>::value
-          ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), unit->sampleRate)
-          : 0);
-  return noErr;
+  // The DSP's reset() if it has one, prepare() if not.
+  const bool ready = clapwrap::resetDsp(&unit->shared) && clapwrap::makeReady(&unit->shared, [unit] {
+    unit->shared.bypass.prepare(
+        unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
+        clapwrap::HasLatency<SonoreDsp>::value
+            ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), unit->sampleRate)
+            : 0);
+  });
+  if (ready) return noErr;
+  unit->initialised = false; // to be initialised again before it renders
+  return kAudioUnitErr_FailedInitialization;
 }
 
 /** Apply UI edits on the audio thread. The host was already told from the main
@@ -2134,6 +2152,7 @@ inline void drainHostMidi(Unit* unit, UInt32 frames) {
     if (midi.isFull()) break;
     midi.addEvent(e->message, e->offset);
     if (e->tuning != 0.0f) {
+      unit->shared.expression.noteStarted(e->message.getNoteNumber(), e->message.getChannel() - 1);
       NoteExpressionBuffer::Entry tuned;
       tuned.key = (int16_t) e->message.getNoteNumber();
       tuned.channel = (int16_t) (e->message.getChannel() - 1);
@@ -2612,7 +2631,10 @@ inline OSStatus componentOpen(void* self, AudioUnit hostInstance) {
   // VALUE instead (an earlier version did) dereferences uninitialised memory
   // on the first call a host ever makes.
   auto* unit = unitOf(self);
-  new (unit) Unit();
+  if (!clapwrap::unlessThrown(false, [unit] { return new (unit) Unit(), true; }))
+    return kAudioUnitErr_FailedInitialization;
+  // Which Close has to know, should it be called for one that did not open.
+  ((AudioComponentPlugInInstance*) self)->mPad[0] = unit;
   // The render-context observer, for a DSP that wants its workgroup. The
   // os_workgroup calls are found here, off the render thread: dlsym takes a
   // lock, and the observer's first call is on the render thread.
@@ -2650,6 +2672,10 @@ inline OSStatus componentOpen(void* self, AudioUnit hostInstance) {
 
 inline OSStatus componentClose(void* self) {
   auto* unit = unitOf(self);
+  if (!((AudioComponentPlugInInstance*) self)->mPad[0]) { // its DSP's constructor threw: there is no Unit
+    ::sonore::detail::freeAlignedBlock(self);
+    return noErr;
+  }
   unit->news.close();
   if (unit->currentPreset.presetName) CFRelease(unit->currentPreset.presetName);
   unit->~Unit();

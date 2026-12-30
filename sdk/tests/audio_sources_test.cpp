@@ -650,6 +650,26 @@ void testIirSource() {
   }
   check(same, "bit-exact against a Biquad run by hand: lowpass, a switch to highpass with state kept, "
               "then makeInactive passing the input through");
+
+  // Off in the middle of a bass note, on again when it is over: the sections
+  // stood still meanwhile, and played what they held into the silence, a
+  // burst over half of full scale.
+  std::vector<std::vector<float>> bass(2, std::vector<float>(12000, 0.0f));
+  for (int i = 0; i < 6000; ++i)
+    bass[0][(size_t) i] = bass[1][(size_t) i] = 0.9f * (float) std::sin(2.0 * 3.14159265358979 * 60.0 * i / 48000.0);
+  IIRFilterAudioSource toggled(memoryOf(bass).release(), true);
+  lowpass.lowpass(100.0f, 0.707f);
+  toggled.setCoefficients(lowpass);
+  toggled.prepareToPlay(100, 48000.0);
+  pullAll(toggled, 2, 5000, 100);
+  toggled.makeInactive();
+  pullAll(toggled, 2, 4000, 100);
+  toggled.setCoefficients(lowpass);
+  Planar again = pullAll(toggled, 2, 2000, 100);
+  float heard = 0.0f;
+  for (int c = 0; c < 2; ++c)
+    for (int i = 0; i < 2000; ++i) heard = std::fmax(heard, std::fabs(again.ch(c)[i]));
+  checkf(heard == 0.0f, "a filter switched on again in silence is silent (peak %.3g)", (double) heard);
 }
 
 // ── ReverbAudioSource ────────────────────────────────────────────────────────
@@ -1656,6 +1676,32 @@ void testTransport() {
   checkf(std::fabs(transport.getCurrentPosition() - 512.0 / 48000.0) < 1e-12, "position %.6f s after 512 frames",
          transport.getCurrentPosition());
 
+  // A gain set before a source is heard is where it starts, not a ramp from the
+  // last one: at gain 0 the first block came out near full scale.
+  {
+    auto first = memoryOf(dc), second = memoryOf(dc);
+    AudioTransportSource silent;
+    silent.setSource(first.get());
+    silent.prepareToPlay(2048, 48000.0);
+    silent.setGain(0.0f);
+    silent.start();
+    Planar one = pullAll(silent, 2, 2048, 2048);
+    silent.setGain(1.0f);
+    pullAll(silent, 2, 4096, 2048);
+    silent.setSource(second.get()); // between two blocks that both play
+    silent.setGain(0.0f);
+    silent.start();
+    Planar two = pullAll(silent, 2, 2048, 2048);
+    float loudest[2] = {0.0f, 0.0f};
+    for (int i = 0; i < 2048; ++i) {
+      loudest[0] = std::fmax(loudest[0], std::fabs(one.ch(0)[i]));
+      loudest[1] = std::fmax(loudest[1], std::fabs(two.ch(0)[i]));
+    }
+    checkf(loudest[0] == 0.0f && loudest[1] == 0.0f, "a source started at gain 0 is silent from its first block, "
+           "the first one (peak %.3g) and the next (peak %.3g)", (double) loudest[0], (double) loudest[1]);
+    silent.setSource(nullptr);
+  }
+
   transport.setGain(0.5f);
   Planar g = pullAll(transport, 2, 512, 256);
   bool gainRamp = true;
@@ -2363,6 +2409,34 @@ void testPlayer() {
   }
   check(same, "a fake device calling render() with 480, 441, 1024, 7, 2148 frames: the source, "
               "interleaved, its two channels and four silent ones");
+
+  // Nothing played yet: a gain set now is where it starts. After the device was
+  // told about it, it was ramped to from the gain before.
+  {
+    CountingSource loud(1.0f);
+    AudioSourcePlayer quiet;
+    quiet.setSource(&loud);
+    quiet.audioDeviceAboutToStart(48000.0, 256, 2, 0);
+    quiet.setGain(0.0f);
+    std::vector<float> first(256 * 2, 9.0f), second(256 * 2, 9.0f);
+    quiet.render(first.data(), 256, 2);
+    quiet.setSource(nullptr);
+    quiet.setGain(1.0f);
+    quiet.render(second.data(), 256, 2);
+    quiet.setSource(&loud);
+    quiet.setGain(0.0f);
+    float* planar[] = {second.data(), second.data() + 256};
+    quiet.audioDeviceIOCallback(nullptr, 0, planar, 2, 256);
+    const std::vector<float> none(256 * 2, 0.0f);
+    check(first == none && second == none, "a gain set before a source is heard is there from its first sample");
+    ToneGeneratorAudioSource tone;
+    tone.prepareToPlay(256, 48000.0);
+    tone.setAmplitude(0.0f);
+    Planar toned = pullAll(tone, 2, 256, 256);
+    float peak = 0.0f;
+    for (int i = 0; i < 256; ++i) peak = std::fmax(peak, std::fabs(toned.ch(0)[i]));
+    checkf(peak == 0.0f, "...and so is a tone's level (peak %.3g)", (double) peak);
+  }
 
   // Gain ramps, the reference's formula, across a callback.
   player.setGain(0.5f);

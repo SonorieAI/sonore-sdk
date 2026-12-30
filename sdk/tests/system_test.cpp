@@ -35,6 +35,7 @@
 #include <io.h>
 #else
 #include <csignal>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -144,6 +145,7 @@ namespace {
 
 int g_failures = 0;
 int g_checks = 0;
+std::string g_self; // this program, for the children
 
 void check(bool ok, const char* what) {
   ++g_checks;
@@ -310,6 +312,28 @@ int runChild(const std::string& mode, const std::vector<std::string>& args, cons
     return 0;
   }
 #endif
+#if defined(SONORE_TEST_CURL)
+  if (mode == "broken-pipe") {
+    // As in a host that leaves SIGPIPE alone, whatever started this did.
+    std::signal(SIGPIPE, SIG_DFL);
+    sigset_t pipeSignal, before, after;
+    sigemptyset(&pipeSignal);
+    sigaddset(&pipeSignal, SIGPIPE);
+    pthread_sigmask(SIG_UNBLOCK, &pipeSignal, nullptr);
+    pthread_sigmask(SIG_BLOCK, nullptr, &before);
+    // The stand-in has libcurl's own name, so net.h is given this one.
+    if (!dlopen(SONORE_TEST_CURL, RTLD_NOW | RTLD_LOCAL)) return 2;
+    {
+      WebInputStream s(URL("https://127.0.0.1/"), URL::InputStreamOptions().withPostData("x"));
+      if (s.connect() || s.getErrorMessage() != "stand-in: the server is gone") return 3;
+    }
+    pthread_sigmask(SIG_BLOCK, nullptr, &after);
+    return sigismember(&before, SIGPIPE) == 0 && sigismember(&after, SIGPIPE) == 0 &&
+                   std::signal(SIGPIPE, SIG_DFL) == SIG_DFL
+               ? 0
+               : 4;
+  }
+#endif
   if (mode == "sleep") {
     sleepMs(30000);
     return 0;
@@ -330,6 +354,32 @@ int runChild(const std::string& mode, const std::vector<std::string>& args, cons
     worker.cv.wait_for(lock, std::chrono::seconds(30), [&] { return worker.lost; });
     return 0;
   }
+  if (mode == "results-worker" && !args.empty()) {
+    // Sends its results from main(), the first at once, and is done. Its exit
+    // code says how many it was told were sent.
+    ChildProcessWorker worker;
+    if (!worker.initialiseFromArguments(all, args[0], 5000)) return 50;
+    int sent = 0;
+    for (int i = 0; i < 6; ++i) sent += worker.sendMessageToCoordinator(std::vector<uint8_t>(30000, (uint8_t) i)) ? 1 : 0;
+    return sent;
+  }
+#if !defined(_WIN32)
+  if (mode == "frozen-pair") {
+    // A coordinator and its worker, in a process group of their own that the
+    // test stops and continues as one.
+    struct Counting : ChildProcessCoordinator {
+      std::atomic<int> lost{0};
+      ~Counting() override { killWorkerProcess(); }
+      void handleConnectionLost() override { ++lost; }
+    } c;
+    ::setpgid(0, 0);
+    const bool up = c.launchWorkerProcess(currentExecutablePath(), "frozen", 800, 0, {"--child", "stuck-worker", "frozen", "800"});
+    std::printf("%09d", (int) ::getpid());
+    std::fflush(stdout);
+    sleepMs(2500);
+    return up && c.lost.load() == 0 ? 0 : 1;
+  }
+#endif
   if (mode == "stuck-worker" && !args.empty()) {
     // Never comes back from the first message: a job that hangs.
     struct Stuck : ChildProcessWorker {
@@ -442,6 +492,27 @@ void testStreams() {
   check(rest.isExhausted() && rest.read(got.data(), 10) == 0 && rest.getPosition() == rest.getTotalLength(),
         "...and a seek far past the source's end stays at the end");
 
+  // An entry whose offset, out of a cut or damaged container, is past the
+  // end: its position was negative and what remained never ran out.
+  SubregionStream past(source, (int64_t) big.size() + 153, 40);
+  check(past.getPosition() == 0 && past.getTotalLength() == 0 && past.getNumBytesRemaining() == 0 && past.isExhausted() &&
+            past.read(got.data(), 10) == 0,
+        "...and one that starts past the source's end is empty");
+
+  // Two entries of one container, each behind a buffer. Reading the first
+  // leaves the source before the second, which has to see that it is not at
+  // its own start.
+  {
+    SubregionStream one(source, 100, 50);
+    BufferedInputStream oneBuffered(one, 16);
+    SubregionStream two(source, 5000, 50);
+    BufferedInputStream twoBuffered(two, 16);
+    char a[4] = {}, b[4] = {};
+    check(oneBuffered.read(a, 4) == 4 && twoBuffered.read(b, 4) == 4 && std::memcmp(a, big.data() + 100, 4) == 0 &&
+              std::memcmp(b, big.data() + 5000, 4) == 0,
+          "...and two over one source each read their own bytes");
+  }
+
   // A second reader of the same bytes, which outlives the first.
   {
     auto first = std::make_unique<MemoryInputStream>(std::vector<uint8_t>(big.begin(), big.begin() + 5000));
@@ -541,6 +612,24 @@ void testFiles(const std::string& dir) {
   }
   check(!fileExists(abandoned) && readWholeFile(target) == "new contents",
         "a TemporaryFile never swapped in is deleted, and the target keeps its last good contents");
+  {
+    // Through a link: the file behind it is replaced, and the link was.
+    const std::string kept = joinPath(dir, "kept"), link = joinPath(dir, "link.json");
+    pathio::makeDirectory(kept.c_str());
+    std::error_code ec;
+    std::filesystem::create_symlink(u8("kept/preset.json"), u8(link), ec);
+    if (ec) {
+      std::printf("  SKIPPED a target that is a link: this user may make none (%s)\n", ec.message().c_str());
+    } else {
+      writeWholeFile(joinPath(kept, "preset.json"), "old");
+      TemporaryFile temp = TemporaryFile::forTarget(link);
+      writeWholeFile(temp.getFile(), "new");
+      check(fileName(parentPath(temp.getFile())) == "kept" && temp.getTargetFile() == link &&
+                temp.overwriteTargetFileWithTemporary() && std::filesystem::is_symlink(u8(link)) &&
+                readWholeFile(joinPath(kept, "preset.json")) == "new",
+            "...and a target that is a link stays one: what it leads to is swapped");
+    }
+  }
   TemporaryFile inTemp = TemporaryFile::inTemporaryDirectory(".wav");
   check(parentPath(inTemp.getFile()) == temporaryDirectory() && fileExtension(inTemp.getFile()) == ".wav",
         "TemporaryFile::inTemporaryDirectory lands in the system temp folder with the suffix");
@@ -1194,6 +1283,8 @@ public:
     listener_.close();
   }
   int port() const { return port_; }
+  /** Lets /events send the next one. */
+  void eventRead() { ++eventsRead_; }
   std::string base() const { return "http://127.0.0.1:" + std::to_string(port_); }
   std::string lastTarget() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1294,6 +1385,16 @@ private:
         if (s.write("0123456789", 10) != 10) break;
         if (!linger(s, 100)) break;
       }
+    } else if (target == "/events") {
+      const std::string top = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 24\r\n"
+                              "Connection: close\r\n\r\n";
+      s.write(top.data(), (int) top.size());
+      for (int i = 0; i < 3; ++i) {
+        for (int waited = 0; eventsRead_.load() < i && waited < 500; ++waited)
+          if (!linger(s, 20)) return;
+        const std::string event = "event " + std::to_string(i) + "\n";
+        s.write(event.data(), (int) event.size());
+      }
     } else if (target == "/cut-short") {
       // Its type said: macOS holds back the head of a response without one
       // until it has seen more of the body than comes here, and then there is
@@ -1322,6 +1423,7 @@ private:
   std::vector<std::thread> workers_;
   std::mutex mutex_;
   std::atomic<bool> stop_{false};
+  std::atomic<int> eventsRead_{0};
   int port_ = 0;
   std::string lastTarget_;
 };
@@ -1397,6 +1499,19 @@ void testHttp(const std::string& dir) {
             echoedHeaders.find("x-other: a b") != std::string::npos && echoedHeaders.find("x-third: 3") != std::string::npos,
         "extra request headers arrive at the server");
   {
+    // Two of one name, and two with nothing in them, or a blank. A backend may
+    // send the two as one line, joined as HTTP says.
+    const std::string got = fetch(URL(base + "/headers"),
+                                  Options().withExtraHeader("X-Two", "1").withExtraHeader("X-Two", "2")
+                                      .withExtraHeader("Cookie", "a=1").withExtraHeader("Cookie", "b=2")
+                                      .withExtraHeader("X-Empty", "").withExtraHeader("X-Blank", " "),
+                                  &status);
+    const auto has = [&got](const char* text) { return got.find(text) != std::string::npos; };
+    check(status == 200 && ((has("x-two: 1\n") && has("x-two: 2\n")) || has("x-two: 1,2\n") || has("x-two: 1, 2\n")) &&
+              ((has("cookie: a=1\n") && has("cookie: b=2\n")) || has("cookie: a=1; b=2\n")) && has("x-empty: \n") && has("x-blank: "),
+          "two request headers of one name both arrive, and one with an empty value");
+  }
+  {
     // Windows and macOS are given strings and not bytes. One character WinHTTP
     // cannot send took every other header with it, and the request went.
     const auto arrives = [&](const std::string& value) {
@@ -1450,6 +1565,15 @@ void testHttp(const std::string& dir) {
             "Basic " + netdetail::base64("user:pa ss"),
         "credentials in the URL become a Basic Authorization header");
   {
+    // RFC 7617: the name, a colon, the password, and the colon whether there
+    // is a password or not. An escaped one belongs to the name.
+    const std::string at = "@127.0.0.1:" + std::to_string(server.port()) + "/auth";
+    check(fetch(URL("http://TOKEN" + at), Options()) == "Basic VE9LRU46" &&
+              fetch(URL("http://TOKEN:" + at), Options()) == "Basic VE9LRU46" &&
+              fetch(URL("http://a%3Ab" + at), Options()) == "Basic YTpiOg==",
+          "...and a token alone, in place of the name, has its colon");
+  }
+  {
     // An absolute Location on the same server resolves without the URL's
     // credentials, and a host in capitals was taken for another one: the
     // second request went out without them and got a 401.
@@ -1461,6 +1585,22 @@ void testHttp(const std::string& dir) {
           "...as an Authorization header does when only the host's letter case differs");
     check(fetch(URL("http://user:pass@127.0.0.1:" + port + "/localhost-auth"), Options()).empty(),
           "...and another host is not told them");
+  }
+  {
+    // Each is sent when the one before has been read. Windows filled the
+    // caller's whole buffer first: a streamed reply came all at once at its
+    // end, and a slow download timed out with its bytes still coming.
+    WebInputStream s(URL(base + "/events"));
+    std::vector<std::string> reads;
+    char buf[4096];
+    if (s.connect())
+      while (!s.isExhausted() && reads.size() < 10) {
+        const int n = s.read(buf, (int) sizeof(buf));
+        if (n > 0) reads.emplace_back(buf, (size_t) n);
+        server.eventRead();
+      }
+    check(!s.isError() && reads.size() == 3 && reads[0] == "event 0\n" && reads[2] == "event 2\n",
+          "read() hands over what has arrived, without waiting to fill the buffer");
   }
   {
     // A connection lost part way through the body. Windows reported it as
@@ -1698,6 +1838,22 @@ void testHttp(const std::string& dir) {
   server.stop();
 }
 
+#if defined(SONORE_TEST_CURL)
+/** A server that closes on an upload. An older libcurl's OpenSSL writes to it
+ *  with nothing to hold back SIGPIPE, in the transfer and once more as the
+ *  connection is closed, and the signal ends the process: the host's. */
+void testBrokenPipe() {
+  section("a connection the server closed, under a libcurl that raises SIGPIPE");
+  ChildProcess p;
+  p.start({g_self, "--child", "broken-pipe"}, 0);
+  const bool finished = p.waitForProcessToFinish(10000);
+  char line[120];
+  std::snprintf(line, sizeof(line), "the request fails, and the process and its signals are as before (exit code %d)",
+                finished ? (int) p.getExitCode() : -1);
+  check(finished && p.getExitCode() == 0, line);
+}
+#endif
+
 void testRealHttps() {
   section("one real HTTPS request (network-dependent)");
   WebInputStream s(URL("https://example.com/"), URL::InputStreamOptions().withConnectionTimeoutMs(8000));
@@ -1713,8 +1869,6 @@ void testRealHttps() {
 // ═══════════════════════════════════════════════════════════════════════════
 // Processes
 // ═══════════════════════════════════════════════════════════════════════════
-
-std::string g_self;
 
 void testProcesses() {
   section("ChildProcess, InterProcessLock, DynamicLibrary, DeletedAtShutdown");
@@ -1817,6 +1971,49 @@ void testProcesses() {
     ChildProcess p;
     check(!p.start({joinPath(temporaryDirectory(), "no-such-program-here.exe")}), "a program that does not exist does not start");
   }
+#if defined(_WIN32)
+  {
+    // Past 259 characters CreateProcessW found no program by its command line,
+    // and in a deep folder no file by a short name.
+    const auto runs = [](const std::string& program) {
+      ChildProcess p;
+      const std::vector<std::string> args{program, "--child", "streams"};
+      return p.start(args) && p.waitForProcessToFinish(10000) && p.getExitCode() == 7 && p.getStandardOutput() == "to-out\n";
+    };
+    std::string deep = joinPath(temporaryDirectory(), "sonore-long-" + uuidToString(makeUuid()).substr(0, 8));
+    const std::string root = deep;
+    pathio::makeDirectory(deep.c_str());
+    while (deep.size() < 245) {
+      deep = joinPath(deep, std::string((std::min)((size_t) 40, 245 - deep.size()), 'd'));
+      pathio::makeDirectory(deep.c_str());
+    }
+    const std::string stem = joinPath(deep, "a-name-that-takes-it-past-what-fits"), tool = joinPath(deep, "tool.exe");
+    for (const std::string& to : {stem + ".exe", tool, stem + ".bat"})
+      CopyFileW(pathio::widenPath(g_self.c_str()).c_str(), pathio::widenPath(to.c_str()).c_str(), FALSE);
+    check((stem + ".exe").size() > 280 && runs(stem + ".exe") && runs(stem) && runs("\\\\?\\" + stem + ".exe"),
+          "a program with a path of more than 280 characters starts, and with \".exe\" implied");
+    check(!runs(stem + ".bat") && !runs(stem + "-missing.exe"), "...and a batch file there does not, nor one that is not there");
+    wchar_t before[1024] = {};
+    GetCurrentDirectoryW(1024, before);
+    if (SetCurrentDirectoryW(pathio::widen(deep.c_str()).c_str())) {
+      std::FILE* f = pathio::open("settings.dat", "wb");
+      if (f) std::fclose(f);
+      const bool made = pathio::makeDirectory("a-folder") && fileExists("a-folder") && !fileExists("nothing.dat");
+      const bool started = runs(".\\tool.exe");
+      const bool library = DynamicLibrary("winmm.dll").isOpen();
+      std::FILE* device = pathio::open("NUL", "wb");
+      if (device) std::fclose(device);
+      SetCurrentDirectoryW(before);
+      check(f && made && fileExists(joinPath(deep, "settings.dat")) && pathio::widenPath("").empty(),
+            "a short name in a folder of 245 characters is opened, made and found");
+      check(started && library && device, "...a program there starts, and a library and a device are still found by name");
+    } else {
+      check(false, "a folder of 245 characters can be the current one");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + pathio::widen(root.c_str())), ec);
+  }
+#endif
 #if !defined(_WIN32)
   {
     // A descriptor of the host's, opened without close-on-exec as a library
@@ -2237,6 +2434,55 @@ void testPipes() {
   const int r = server.readSome(buf, sizeof(buf), 10000);
   closer.join();
   check(r == -1 && msSince(t0) < 2000, "close() from another thread wakes a blocked read");
+  {
+    // A write with a timeout, while the reader waits for the first client
+    // with a longer one of its own.
+    NamedPipe waiting;
+    waiting.createNewPipe("sonore-test-" + uuidToString(makeUuid()), true);
+    int got = -2;
+    std::thread reader([&] {
+      char byte = 0;
+      got = waiting.read(&byte, 1, 2500);
+    });
+    sleepMs(200);
+    t0 = Clock::now();
+    const int wrote = waiting.write("x", 1, 100);
+    const long long took = msSince(t0);
+    // And one without a timeout is let go by close().
+    std::atomic<int> endless{0};
+    std::thread writer([&] { endless = waiting.write("x", 1, -1); });
+    sleepMs(100);
+    t0 = Clock::now();
+    waiting.close();
+    writer.join();
+    reader.join();
+    std::printf("    a 100 ms write returned after %lld ms\n", took);
+    check(wrote == -1 && took < 1500 && endless == -1 && got <= 0 && msSince(t0) < 1500,
+          "a write keeps to its own timeout while a reader waits for a client, and close() ends both");
+  }
+  {
+    // What a client sent before it went outlives a write that finds it gone.
+    const std::string left = "sonore-test-" + uuidToString(makeUuid());
+    NamedPipe host, gone, next;
+    host.createNewPipe(left, true);
+    gone.openExisting(left);
+    const bool joined = gone.write("last", 4, 1000) == 4 && host.waitForConnection(1000);
+    gone.close();
+    const bool refused = host.write("ping", 4, 1000) == -1 && !host.isConnected();
+    std::memset(buf, 0, sizeof(buf));
+    const bool kept = host.read(buf, 4, 500) == 4 && std::memcmp(buf, "last", 4) == 0;
+    check(joined && refused && kept && host.readSome(buf, sizeof(buf), 500) == -1,
+          "what a client sent before it went is still read after a write to it failed");
+    // A creator that never reads gets its next client all the same.
+    const bool again = next.openExisting(left) && next.write("last", 4, 1000) == 4 && host.waitForConnection(1000);
+    next.close();
+    const bool failed = host.write("ping", 4, 1000) == -1;
+    const bool nobody = !host.waitForConnection(50);
+    check(again && failed && nobody && client.openExisting(left) && host.write("hello", 5, 1000) == 5 &&
+              client.read(buf, 5, 1000) == 5,
+          "...and given up by the next wait for a client");
+    client.close();
+  }
 #if !defined(__ANDROID__) // where a bare name in use is refused
   {
     // Without mustNotExist a second server of a name is not refused. On macOS
@@ -2287,6 +2533,18 @@ void testConnections() {
   raw.write(garbage.data(), (int) garbage.size());
   check(victim && victim->waitLost(3000) && victim->messages.empty(),
         "a frame with the wrong magic ends the connection without delivering anything");
+
+  {
+    // Connected means connected: the first message, straight after.
+    const std::string name = "sonore-test-" + uuidToString(makeUuid());
+    Collector host, overPipe, overSocket;
+    host.createPipe(name, 2000, true);
+    const bool pipe = overPipe.connectToPipe(name, 2000) && overPipe.sendMessage(bytesOf("first"));
+    const bool socket = overSocket.connectToSocket("127.0.0.1", server.getBoundPort(), 2000) &&
+                        overSocket.sendMessage(bytesOf("first"));
+    check(pipe && host.waitFor(1, 3000) && socket && overSocket.waitFor(1, 3000),
+          "a message sent as soon as connectToPipe or connectToSocket has returned true arrives");
+  }
 
   {
     // Found in review: disconnect() took the write lock while another thread
@@ -2631,6 +2889,69 @@ void testCoordinator() {
           "a worker that crashes is noticed at once (the pipe ends), its exit code readable");
   }
   {
+    // The coordinator is still busy with the first results when the worker
+    // has sent the last and gone. A ping to it fails then, and must not take
+    // what is unread with it.
+    TestCoordinator c;
+    c.handlerTakesMs = 200;
+    c.launchWorkerProcess(g_self, uid, 800, 0, {"--child", "results-worker", uid});
+    const bool lost = c.waitLost(8000);
+    ChildProcess* p = c.getWorkerProcess();
+    const int sent = p && p->waitForProcessToFinish(3000) ? p->getExitCode() : -1;
+    size_t arrived = 0;
+    {
+      std::lock_guard<std::mutex> lock(c.mutex);
+      arrived = c.received.size();
+    }
+    std::printf("    %d sent, %zu arrived\n", sent, arrived);
+    check(lost && sent == 6 && arrived == 6,
+          "a worker's last results all arrive, and then its end, however slow the coordinator is with them");
+  }
+  {
+    // "ready", answered from the handler that receives it, while
+    // launchWorkerProcess() is still on its way out on a busy machine.
+    struct Answering : ChildProcessCoordinator {
+      std::atomic<int> answered{0}, refused{0};
+      ~Answering() override { killWorkerProcess(); }
+      void handleMessageFromWorker(const std::vector<uint8_t>& m) override {
+        if (textOf(m) != "hello from worker") return;
+        ++(sendMessageToWorker(bytesOf("job")) && getWorkerProcess() ? answered : refused);
+      }
+    };
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> busy;
+    for (unsigned i = 0; i < (std::max)(2u, std::thread::hardware_concurrency()); ++i)
+      busy.emplace_back([&] { while (!stop.load()) {} });
+    int answered = 0, refused = 0;
+    for (int i = 0; i < 25; ++i) {
+      Answering c;
+      c.launchWorkerProcess(g_self, uid, 10000, 0, {"--child", "worker", uid});
+      for (int k = 0; k < 3000 && !c.answered.load() && !c.refused.load(); ++k) sleepMs(1);
+      answered += c.answered.load();
+      refused += c.refused.load();
+    }
+    stop = true;
+    for (std::thread& t : busy) t.join();
+    std::printf("    %d answered, %d refused\n", answered, refused);
+    check(answered == 25 && refused == 0, "a worker's first message can be answered from the handler, every time");
+  }
+#if !defined(_WIN32)
+  {
+    // Both processes stand still for longer than the timeout and go on
+    // together, as over a laptop's sleep. Neither has hung.
+    ChildProcess pair;
+    pair.start({g_self, "--child", "frozen-pair"}, ChildProcess::wantStdOut);
+    char number[16] = {0};
+    const int group = pair.readProcessOutput(number, 9) == 9 ? std::atoi(number) : 0;
+    sleepMs(300);
+    const bool stopped = group > 1 && ::kill(-group, SIGSTOP) == 0;
+    sleepMs(1100);
+    if (stopped) ::kill(-group, SIGCONT);
+    check(stopped && pair.waitForProcessToFinish(10000) && pair.getExitCode() == 0,
+          "a worker and its coordinator that both stood still for longer than the timeout keep their connection");
+  }
+#endif
+  {
     TestCoordinator c;
     const bool launched = c.launchWorkerProcess(g_self, uid, 800, 0, {"--child", "silent-worker", uid});
     const auto t0 = Clock::now();
@@ -2803,6 +3124,9 @@ int main(int argc, char** argv) {
   if (network) testMulticastDelivery();
   testHttpPipe();
   testHttp(dir);
+#if defined(SONORE_TEST_CURL)
+  testBrokenPipe();
+#endif
   testRealHttps();
   testProcesses();
   testPipes();

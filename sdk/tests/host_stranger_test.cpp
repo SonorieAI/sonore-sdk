@@ -45,7 +45,8 @@ static bool writeFile(const std::string& path, const std::string& text) {
  *  whole plugin. It has no buses either: which ports are the sidechain, and
  *  which outputs are not the main one, is a property on each. */
 static bool writeBundle(const std::string& directory, const std::string& binary,
-                        const std::string& more = "", const std::string& moreUi = "") {
+                        const std::string& more = "", const std::string& moreUi = "",
+                        const std::string& middle = "1") {
   std::error_code failed;
   std::filesystem::create_directories(directory, failed);
   std::filesystem::copy_file(binary, directory + "/stranger.so",
@@ -90,7 +91,7 @@ static bool writeBundle(const std::string& directory, const std::string& binary,
              {"Input", "Control", "kind",
               " ; lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 2 ; lv2:portProperty "
               "lv2:enumeration ; lv2:scalePoint [ rdfs:label \"Low\" ; rdf:value 0 ] , "
-              "[ rdfs:label \"Band\" ; rdf:value 1 ] , [ rdfs:label \"High\" ; rdf:value 2 ]"},
+              "[ rdfs:label \"Band\" ; rdf:value " + middle + " ] , [ rdfs:label \"High\" ; rdf:value 2 ]"},
              {"Output", "Control", "late", " ; lv2:designation lv2:latency"}};
   // An atom port is atom:AtomPort, the one kind that is not the core's.
   for (int i = 0; i < 13; ++i)
@@ -634,6 +635,26 @@ int main(int argc, char** argv) {
     std::printf("  ---- %d reference(s) not given back ----\n", count("stranger_owed"));
     check(count("stranger_owed") == 0, "with every reference given back");
     sonore::host::detail::closeLib(held);
+  }
+
+  // Its choices again, one of them at a half: they are at whatever numbers the
+  // plugin has them, and that one was rounded to the next.
+  {
+    const std::string halves = sonoretest::tempPath("stranger-halves.lv2");
+    const bool written = writeBundle(halves, binary, "", "", "0.5");
+    const auto there = written ? sonore::host::describeFile(halves) : std::vector<sonore::host::PluginDescription>{};
+    const auto plugin = there.empty() ? nullptr : sonore::host::loadPlugin(there[0]);
+    check(plugin && plugin->setParameterValue(1, 0.5) && plugin->parameterValue(1) == 0.5 &&
+              plugin->parameterText(1, 0.5) == "Band" && !plugin->parameter(1).stepped,
+          "a choice at 0.5 can be chosen");
+  }
+  {
+    const std::string unnamed = sonoretest::tempPath("stranger-unnamed.lv2");
+    const bool written = writeBundle(unnamed, binary, "", "", "1 ] , [ rdf:value 1.5");
+    const auto there = written ? sonore::host::describeFile(unnamed) : std::vector<sonore::host::PluginDescription>{};
+    const auto plugin = there.empty() ? nullptr : sonore::host::loadPlugin(there[0]);
+    check(plugin && plugin->setParameterValue(1, 1.5) && plugin->parameterValue(1) == 1.5,
+          "and so can one that has no name");
   }
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

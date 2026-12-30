@@ -467,13 +467,13 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "catch(e){try{window.webkit.messageHandlers.sonore.postMessage(JSON.stringify(m));}"
         "catch(e2){try{window.sonoreAndroid.post(JSON.stringify(m));}catch(e3){}}}};\n";
   // Keys the page did not use go to the HOST. A focused webview keeps every
-  // keystroke, and WebView2's AcceleratorKeyPressed -- which the Windows
-  // backend already forwards -- reports only modifier combinations, keys
-  // with no character, and Escape. The spacebar has a character, so it, and
-  // every one-letter DAW shortcut, stopped at the page: click the plugin,
-  // press play, nothing. Here the rest go on, unless the page took the key
-  // (preventDefault), a text field has it, or the page asked for the
-  // keyboard (captureKeys, which the native side checks).
+  // keystroke, and the spacebar and every one-letter DAW shortcut stopped at
+  // the page: click the plugin, press play, nothing. Here they go on, unless
+  // the page took the key (preventDefault), a text field has it, or the page
+  // asked for the keyboard (captureKeys). On WebView2 the keys with no
+  // character go the same way: the Windows backend keeps only what is pressed
+  // with Ctrl or Alt for the host. The browser needs a few of them itself:
+  // Tab, Enter, and what moves a slider or a radio button.
   //
   // The decision is the LAST listener of the event, so every one of the
   // page's has had its say. Registered on the window, it was the FIRST of the
@@ -502,7 +502,8 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // field makes nothing of -- Escape, the F keys, an arrow at the end of the
   // text, which moved the DAW's own cursor. Tab moves the focus, and a control has its
   // own use for the keys.
-  js += "var viaWebKit=!(window.chrome&&window.chrome.webview)&&!!(window.webkit&&"
+  js += "var viaEdge=!!(window.chrome&&window.chrome.webview);\n";
+  js += "var viaWebKit=!viaEdge&&!!(window.webkit&&"
         "window.webkit.messageHandlers&&window.webkit.messageHandlers.sonore);\n";
   js += "var keyKeep=function(e){if(e.defaultPrevented||e.isComposing)return;var k=e.key||'';"
         "var t=e.target||{},at=t.selectionStart;"
@@ -511,20 +512,25 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
         "(at===(t.value||'').length&&/^(ArrowRight|ArrowDown|End)$/.test(k)))):keysPage&&k!=='Tab'&&"
         "!/^(INPUT|BUTTON|A|SUMMARY)$/.test(t.tagName||''))e.preventDefault();};\n";
   js += "var keyFwd=function(e,down){if(viaWebKit)return keyKeep(e);"
-        "if(e.defaultPrevented||e.ctrlKey||e.altKey||e.metaKey)return;"
-        "if(typesText(e.target))return;var k=e.key||'';if(k.length!==1)return;"
-        "var c=e.keyCode||(k===' '?32:k.toUpperCase().charCodeAt(0));"
-        "post({type:'key',code:c|0,down:down?1:0});e.preventDefault();};\n";
+        // A key let go of with Ctrl held was perhaps pressed without it.
+        "if(e.defaultPrevented||(down&&(e.ctrlKey||e.altKey||e.metaKey)))return;"
+        "var t=(e.composedPath&&e.composedPath()[0])||e.target||{};"
+        "if(typesText(t)||keysSent===1)return;var k=e.key||'',c=e.keyCode|0;"
+        "if(k.length===1)c=c||(k===' '?32:k.toUpperCase().charCodeAt(0));"
+        "else if(!viaEdge||e.isComposing||"
+        "/^(Tab|Enter|Shift|Control|Alt|AltGraph|Meta|Dead|Process|Unidentified)$/.test(k)||"
+        "(/^(Arrow.*|Page.*|Home|End)$/.test(k)&&/^(range|radio)$/i.test(t.type||'')))return;"
+        "if(!c)return;post({type:'key',code:c,down:down?1:0});e.preventDefault();};\n";
   js += "var keyLast=function(type,fn){window.addEventListener(type,function(){"
         "window.removeEventListener(type,fn);window.addEventListener(type,fn);},true);"
         "window.addEventListener(type,fn);};\n";
   js += "keyLast('keydown',function(e){keyFwd(e,1);});\n";
   js += "keyLast('keyup',function(e){keyFwd(e,0);});\n";
   // And a text field takes the WHOLE keyboard while it has focus, whether
-  // or not the page thought to ask. The character keys above stay with it,
-  // but Delete, the arrows, Home, End, Tab and every Ctrl shortcut are the
-  // native side's, and it forwards them to the host unless the keyboard was
-  // asked for -- which only a page that knew to call captureKeys did. In any
+  // or not the page thought to ask. The keys above stay with it, but every
+  // Ctrl shortcut is the native side's, and it forwards them to the host
+  // unless the keyboard was asked for -- which only a page that knew to call
+  // captureKeys did. When Delete was the native side's too, in any
   // other text field Delete deleted the DAW's selection and Ctrl+V pasted
   // nothing; the licence overlay's activation code field is one. So the
   // keyboard is asked for while a text field has focus, or while the page
@@ -713,6 +719,14 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // generated script, and no compiler to tell you.
   js += "function fireChange(p){var v=vals();for(var i=0;i<changeCbs.length;i++){"
         "try{changeCbs[i](v,p?p.__i:-1,p?p.value:0);}catch(e){}}}\n";
+  // toFixed as C's printf has it, for format() below. A tie goes to the even
+  // digit there and away from zero in JavaScript: 1.25 % was 1.2 in the host
+  // and 1.3 on the page. It is one only when the number itself ends in that
+  // half (isInteger), not when ten times it was rounded to one. And what
+  // rounds to nothing has no sign.
+  js += "var fixed=function(v,d){var a=Math.abs(v),m=Math.pow(10,d),x=a*m;"
+        "if(Number.isInteger(a*Math.pow(2,d+1))&&x%1===0.5)a=2*Math.round(x/2)/m;"
+        "var s=a.toFixed(d);return v<0&&/[1-9]/.test(s)?'-'+s:s;};\n";
   js += "var stateSeen=false;\n";
   js += "var changeCbs=[],levelCbs=[],vuCbs=[],grCbs=[],noteCbs=[],fileCbs=[],filesAsked={},filesDropped=0,stateCbs=[],indCbs=[],presetCbs=[],presetErrCbs=[],presetsAsked=false,"
         "deviceCbs=[],cpuCbs=[],specCbs=[],specOn=false,specIn=false;\n";
@@ -867,24 +881,27 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // A stepped control: the nearest step by plugin.h's rule (min + k * size),
   // its name if it has one, else the whole number with its unit when every
   // step is whole, else the same decimals as any other value.
+  // In single precision throughout (R), as it is there: 73.9 to 173.9 is a
+  // hair under 100 wide in one and not in the other, and that is a decimal.
   js += "  format:function(r,v){var p=P(r);if(!p)return'';"
         "if(v===undefined)v=p.value;"
-        "v=Math.max(p.min,Math.min(p.max,Number(v)||0));"
-        "if(p.step>0){var sz=p.step>1?(p.max-p.min)/(p.step-1):0;"
-        "var k=sz>0?Math.floor((v-p.min)/sz+0.5):0;k=Math.max(0,Math.min(p.step-1,k));"
+        "var R=Math.fround,lo=R(p.min),hi=R(p.max),span=R(hi-lo);"
+        "v=R(Math.max(lo,Math.min(hi,Number(v)||0)));"
+        "if(p.step>0){var sz=p.step>1?R(span/(p.step-1)):0;"
+        "var k=sz>0?Math.floor(R(R(R(v-lo)/sz)+0.5)):0;k=Math.max(0,Math.min(p.step-1,k));"
         "if(p.names&&p.names[k])return p.names[k];"
-        "v=k>=p.step-1?p.max:p.min+k*sz;"
-        "var whole=Math.floor(p.min)===p.min&&(p.step<2||(sz>=1&&Math.floor(sz)===sz));"
+        "v=k<=0?lo:(k>=p.step-1?hi:R(lo+R(k*sz)));"
+        "var whole=Math.floor(lo)===lo&&(p.step<2||(sz>=1&&Math.floor(sz)===sz));"
         "if(whole)return String(Math.round(v))+(p.unit?' '+p.unit:'');}"
         // Within a millionth of the range of zero IS zero, as plugin.h has it:
         // a VST3 host hands 0 dB back as a single-precision position, and the
         // page printed -0.0000014 dB as "-0.000 dB" beside a host showing
         // "0.0 dB" -- the very case that rule was written for, left out here.
-        "if(Math.abs(v)<=(p.max-p.min)*1e-6)v=0;"
-        "if(p.unit==='Hz'&&v>=1000)return (v/1000).toFixed(2)+' kHz';"
-        "var span=p.max-p.min,d=span>=100?0:(span>=10?1:2);"
+        "if(Math.abs(v)<=R(span*R(1e-6)))v=0;"
+        "if(p.unit==='Hz'&&v>=1000)return fixed(v/1000,2)+' kHz';"
+        "var d=span>=100?0:(span>=10?1:2);"
         "var a=Math.abs(v),e=(a===0||a>=10)?0:(a>=1?1:(a>=0.1?2:3));if(e>d)d=e;"
-        "return v.toFixed(d)+(p.unit?' '+p.unit:'');},\n";
+        "return fixed(v,d)+(p.unit?' '+p.unit:'');},\n";
   js += "  level:0, db:-100, vu:0, gr:0, spectrumFrame:null, sampleRate:0,\n";
   // How much of the audio deadline this plugin is using, 0..1 and beyond.
   // A generated DSP has nobody who profiled it; the page can show what it
@@ -1044,7 +1061,16 @@ inline std::string bridgeScript(const PluginDescriptor& desc, const float* value
   // 'ready' first: the host re-sends everything it has pushed so far, because
   // a push made while the page was still loading went to the blank document
   // the navigation replaced.
+  //
+  // To the host a page that is ready is a new page, which has asked for
+  // nothing yet. So what this one asked for while it loaded -- a script that
+  // calls onSpectrum or onPresets need not wait for the event -- is asked for
+  // again, and whether it has the keyboard is said even when it does not: the
+  // page before this one, of the same editor, may have been reloaded with a
+  // text field focused, and then no key ever reached the host again.
   js += "var fire=function(){post({type:'ready'});post({type:'devices'});"
+        "if(specOn)post({type:'spectrum',on:1,input:specIn?1:0});"
+        "if(presetsAsked)post({type:'userPreset',action:'watch'});keysSent=-1;keysTell();"
         "window.dispatchEvent(new Event('sonore:ready'));};\n";
   js += "if(document.readyState==='loading')"
         "document.addEventListener('DOMContentLoaded',fire);else setTimeout(fire,0);\n";

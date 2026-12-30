@@ -30,6 +30,8 @@
 // session genuinely has no Xlib -- and both name themselves differently.
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
 
@@ -69,6 +71,10 @@
 #define SONORE_HAS_NATIVE_WINDOW_BACKEND 1
 #endif
 
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+#include "animated_position.h"
+#endif
+
 namespace sonore {
 namespace gfx {
 
@@ -89,6 +95,49 @@ using PlatformWindow = NativeWindowAndroid;
 #elif defined(__linux__) && defined(SONORE_X11_HEADERS)
 using PlatformWindow = NativeWindowX11;
 #endif
+
+namespace detail {
+/** The screens as they are now, for whoever is about to place a window by
+ *  them: the list was last read when a window opened, and a monitor may have
+ *  come or gone since. On Android and iOS a menu is part of what the editor is
+ *  in, so that is their one screen: the app's surface, or the window of
+ *  `owner`, the editor's handle() -- less what the system draws over it. */
+inline void refreshDisplays(void* owner) {
+#if defined(__ANDROID__)
+  (void) owner;
+  const AndroidSurface& surface = AndroidSurface::instance();
+  if (surface.width() <= 0 || surface.height() <= 0) return;
+  Display screen;
+  screen.bounds = Rect(0.0f, 0.0f, (float) surface.width(), (float) surface.height());
+  screen.workArea = Rect((float) surface.insetLeft(), (float) surface.insetTop(),
+                         (float) surface.contentWidth(), (float) surface.contentHeight());
+  screen.scale = surface.densityScale();
+  screen.isMain = true;
+  Displays::set({screen});
+#elif defined(__APPLE__) && defined(SONORE_IOS)
+  PlatformWindow::refreshDisplays(owner);
+#else
+  (void) owner;
+#if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
+  PlatformWindow::refreshDisplays();
+#endif
+#endif
+}
+
+/** Where row `row` of the list somebody was shown is in the list there is now:
+ *  the same place while nothing has changed, else the item that says the same
+ *  -- the second of two that do, if it was the second -- or -1 when that has
+ *  gone. */
+inline int rowNow(const std::vector<std::string>& shown, int row, const std::vector<std::string>& now) {
+  if (row < 0 || (size_t) row >= shown.size()) return -1;
+  if (now == shown) return row;
+  const std::string& picked = shown[(size_t) row];
+  auto before = std::count(shown.begin(), shown.begin() + row, picked);
+  for (size_t i = 0; i < now.size(); ++i)
+    if (now[i] == picked && before-- == 0) return (int) i;
+  return -1;
+}
+} // namespace detail
 
 /**
  * A popup menu with a window under it.
@@ -158,6 +207,7 @@ public:
     // screen it was actually on.
     (void) screenW;
     (void) screenH;
+    detail::refreshDisplays(owner_);
     // One that is taller than the screen is as tall as the screen, and scrolls.
     const float room = std::floor(Displays::containing({anchorX, anchorY}).workArea.h / s);
     if (room > PopupMenu::kItemHeight * 3.0f && h > room) h = room;
@@ -469,6 +519,7 @@ public:
       if (!custom_->font().isValid()) custom_->setFont(font);
       custom_->setBounds({0.0f, 0.0f, (float) width, (float) height});
       custom_->onOpenComboMenu = [this](ComboBox& box) { openMenuFor(box); };
+      custom_->onNativeWindow = [this]() -> void* { return window_.isOpen() ? window_.handle() : nullptr; };
     } else {
       editor_ = std::unique_ptr<GenericEditor>(new GenericEditor(params, numParams, host, font));
 
@@ -499,6 +550,13 @@ public:
       viewport_->setBounds({0.0f, top, (float) width, (float) height - top - dockHeight()});
       editor_->setSize((float) width - ScrollBar::kThickness, editor_->preferredHeight());
       viewport_->setViewedComponent(editor_.get());
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      // A finger has no wheel: it scrolls by dragging what it wants moved. Not
+      // by a slider, whose drags are its own.
+      scroller_ = std::unique_ptr<ViewportDragScroller>(new ViewportDragScroller(*viewport_));
+      scroller_->setTicksFromVBlank(false); // the window's clock is one here
+      for (int i = 0; i < numParams; ++i) scroller_->setIgnoresDragsFrom(editor_->slider(i));
+#endif
       placeDock((float) width, (float) height);
     }
 
@@ -558,7 +616,7 @@ public:
       // that needed a time -- so when the editor's sections started animating
       // there was no clock to give them, and a second counter would have been
       // a second answer to "what time is it" drifting against the first.
-      const double now = (double) (++tickCount_) * kTickSeconds;
+      const double now = nextFrame();
       // What the plugin does in here, or on a choice from the menu, may destroy
       // all of this: a "Close" in a menu, or a host that hears of the change.
       const std::weak_ptr<char> still = life_;
@@ -578,6 +636,10 @@ public:
           viewport_->contentResized();
         }
       }
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      if (scroller_ && scroller_->isCoasting())
+        scroller_->tick(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
       if (presetBar_) presetBar_->tick();
       updateTooltip(now);
       // The menu rides the editor's clock rather than one of its own. It is a
@@ -601,6 +663,9 @@ public:
       presetBar_.reset();
       root_.reset();
       border_.reset();
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      scroller_.reset();
+#endif
       viewport_.reset();
       keyboardDock_.reset();
       editor_.reset();
@@ -665,6 +730,9 @@ public:
     presetBar_.reset();
     root_.reset();
     border_.reset();
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    scroller_.reset();
+#endif
     viewport_.reset();
     // Before the editor, which owns the keyboard this strip holds.
     keyboardDock_.reset();
@@ -830,7 +898,7 @@ public:
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
     if (!isOpen()) return;
     const std::weak_ptr<char> still = life_; // as in open(): it may close, or destroy, all of this
-    if (custom_) custom_->editorTick((double) tickCount_ * kTickSeconds);
+    if (custom_) custom_->editorTick(clock_);
     else editor_->sync();
     if (still.expired()) return;
     window_.renderIfDirty();
@@ -960,12 +1028,30 @@ public:
 private:
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
   /**
+   * The editor's time, one frame further. A phone's peer calls once for every
+   * frame of its screen, 60 or 120 a second, so there the time that has passed
+   * is measured; counted as 33 ms each, everything moved two to four times as
+   * fast. A pause -- the screen was off -- is not made up for in one frame.
+   */
+  double nextFrame() {
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    const double at = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    clock_ += lastFrame_ > 0.0 ? (std::min)(at - lastFrame_, 0.1) : kTickSeconds;
+    lastFrame_ = at;
+#else
+    clock_ = (double) (++tickCount_) * kTickSeconds;
+#endif
+    return clock_;
+  }
+
+  /**
    * One tooltip frame.
    *
-   * The clock is counted in TICKS rather than read from a system call. The peer
-   * ticks at 33 ms, so this advances at real speed and TooltipManager stays a
-   * pure function of the time it is handed -- which is what makes every one of
-   * its rules an exact test instead of a sleep.
+   * The clock is counted in TICKS on a desktop rather than read from a system
+   * call. The peer ticks at 33 ms there, so this advances at real speed and
+   * TooltipManager stays a pure function of the time it is handed -- which is
+   * what makes every one of its rules an exact test instead of a sleep. A
+   * phone's peer ticks with its screen: see nextFrame().
    *
    * The counting now happens in onTick and the time arrives as an argument,
    * because the tooltip stopped being the only thing in a frame that needs to
@@ -995,6 +1081,7 @@ private:
 
     int originX = 0, originY = 0;
     desktopOriginOfWindow(&originX, &originY);
+    detail::refreshDisplays(window_.handle());
     // The pointer and the box are logical; the origin and the screen are
     // device pixels (Windows). Added unconverted, a tooltip at 200% landed at
     // half the pointer's distance from the editor's corner.
@@ -1073,9 +1160,13 @@ private:
     // The watch goes with the callback, when the menu closes.
     std::shared_ptr<detail::DeletionWatch> alive(new detail::DeletionWatch(target));
     const float s = editorScale();
+    // What the menu shows goes with it too: a box filled again meanwhile, as a
+    // list of devices is when one is unplugged, has something else at that row.
     popup_.show(std::move(menu), contentFont(), screenX, screenY,
-                box.bounds().h * s, screenW, screenH, [target, alive](int id) {
-                  if (id > 0 && !alive->deleted) target->setSelectedIndex(id - 1);
+                box.bounds().h * s, screenW, screenH, [target, alive, shown = items](int id) {
+                  if (id <= 0 || alive->deleted) return;
+                  const int row = detail::rowNow(shown, id - 1, target->items());
+                  if (row >= 0) target->setSelectedIndex(row);
                 }, s);
   }
 
@@ -1139,7 +1230,14 @@ private:
     // resize cursor and then does nothing.
     border_->setDraggableEdges(false, false, limits_.resizableHorizontally,
                                limits_.resizableVertically);
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    // Nothing there is resized by an edge that cannot be seen, and a finger
+    // shows no cursor to find it by: it took hold of this one in place of the
+    // scroll bar under it.
+    border_->setVisible(false);
+#else
     border_->setVisible(limits_.resizableHorizontally || limits_.resizableVertically);
+#endif
   }
 
   std::unique_ptr<PresetBar> presetBar_;
@@ -1148,15 +1246,23 @@ private:
   /** The size the editor opened at: where a fixed axis is pinned. */
   float naturalWidth_ = 0.0f, naturalHeight_ = 0.0f;
   std::unique_ptr<Viewport> viewport_;
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+  std::unique_ptr<ViewportDragScroller> scroller_;
+#endif
   /** An instrument's keyboard, docked along the bottom; null otherwise. */
   std::unique_ptr<detail::KeyboardDock> keyboardDock_;
   PopupWindow popup_;
   TooltipManager tooltips_;
   TooltipWindow tooltipWindow_;
   std::unique_ptr<Label> tooltipLabel_;
-  /** What the peers tick at. Named because two things now divide by it. */
+  /** What a desktop's peers tick at. */
   static constexpr double kTickSeconds = 0.033;
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+  double lastFrame_ = 0.0;
+#else
   uint64_t tickCount_ = 0;
+#endif
+  double clock_ = 0.0;
   std::shared_ptr<char> life_ = std::make_shared<char>();
   bool hasFont_ = false;
   CommandManager commands_;

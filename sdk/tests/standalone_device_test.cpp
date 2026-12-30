@@ -4,7 +4,6 @@
 // Run with LD_LIBRARY_PATH at the stand-ins in linux_audio_fakes.cpp, which is
 // what CTest does: a real card cannot be unplugged by a test.
 #define SONORE_BUILD_STANDALONE 1
-#define SONORE_STANDALONE_NO_MAIN 1
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 
@@ -19,7 +18,10 @@
 #include <utility>
 #include <vector>
 
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static std::atomic<int> g_blocks{0}, g_notes{0}, g_letGo{0};
 
@@ -56,7 +58,9 @@ static const sonore::PluginDescriptor kDesc = {
 };
 
 #include <sonore/clap_wrapper.h>
+#define main standaloneMain
 #include <sonore/standalone.h>
+#undef main
 
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
@@ -93,12 +97,96 @@ static void cards(const std::string& folder, const std::vector<std::string>& nam
   write(folder + "/cards", list);
 }
 
+/** The program run with these arguments: its exit code. */
+static int runs(std::vector<std::string> args) {
+  args.insert(args.begin(), "standalone");
+  std::vector<char*> argv;
+  for (std::string& a : args) argv.push_back(&a[0]);
+  argv.push_back(nullptr);
+  return standaloneMain((int) args.size(), argv.data());
+}
+
+/** The program run with these arguments in a process of its own, and sent
+ *  `signal` once it plays: its exit code, or -1 when it did not end itself. */
+static int endedBy(int signal, std::vector<std::string> args) {
+  int said[2];
+  if (pipe(said) != 0) return -1;
+  const pid_t child = fork();
+  if (child == 0) {
+    dup2(said[1], 1);
+    close(said[0]);
+    close(said[1]);
+    for (const int s : {SIGINT, SIGTERM, SIGHUP}) ::signal(s, SIG_DFL); // whoever runs the tests may ignore one
+    args.insert(args.begin(), "standalone");
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(&a[0]);
+    argv.push_back(nullptr);
+    execv("/proc/self/exe", argv.data());
+    _exit(127);
+  }
+  close(said[1]);
+  std::string text;
+  char c = 0;
+  while (read(said[0], &c, 1) == 1) {
+    text += c;
+    if (c == '\n' && text.find("Audio output") != std::string::npos) {
+      kill(child, signal);
+      if (signal == SIGHUP) { // a terminal that closes, and then its shell
+        usleep(3000);
+        kill(child, signal);
+      }
+      text.clear();
+    }
+  }
+  close(said[0]);
+  int status = 0;
+  waitpid(child, &status, 0);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/** A program that has been asked to end and does not: whether a second Ctrl+C
+ *  is what ends it. */
+static bool secondEndsIt() {
+  int said[2];
+  if (pipe(said) != 0) return false;
+  const pid_t child = fork();
+  if (child == 0) {
+    ::signal(SIGINT, SIG_DFL);
+    sonore::standalone::endAsked = false;
+    sonore::standalone::endWhenAsked();
+    bool ok = ::write(said[1], "1", 1) == 1;
+    while (!sonore::standalone::endAsked) usleep(1000);
+    ok = ok && ::write(said[1], "2", 1) == 1;
+    for (;;) usleep(1000);
+  }
+  char c = 0;
+  const bool ready = read(said[0], &c, 1) == 1 && c == '1';
+  kill(child, SIGINT);
+  const bool lived = read(said[0], &c, 1) == 1 && c == '2';
+  kill(child, SIGINT);
+  int status = 0;
+  waitpid(child, &status, 0);
+  close(said[0]);
+  close(said[1]);
+  return ready && lived && WIFSIGNALED(status) && WTERMSIG(status) == SIGINT;
+}
+
+static void (*handlerOf(int signal))(int) {
+  struct sigaction now {};
+  ::sigaction(signal, nullptr, &now);
+  return now.sa_handler;
+}
+
 static std::string marked(const std::vector<std::string>& list, int index) {
   return index >= 0 && index < (int) list.size() ? list[(size_t) index] : std::string();
 }
 
-int main() {
+int main(int argc, char** argv) {
   using namespace sonore::standalone;
+  if (argc > 1) { // endedBy()
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    return standaloneMain(argc, argv);
+  }
   std::printf("-- the standalone and its sound card --\n");
   // The devices somebody chose here last time are not this test's business.
   char home[] = "/tmp/sonore_device_XXXXXX";
@@ -172,6 +260,30 @@ int main() {
     plug("");
     check(followMidi(app) && app.midiOpen && !*connected() && app.midiReleaseAll.load(),
           "pulled out, what it held is released, and the next one is waited for");
+
+    // Another program's port comes and goes while a chord is held.
+    {
+      const std::string one = "Client  20 : \"Keys\" [Kernel Legacy]\n  Port   0 : \"Keys MIDI 1\" (RWeX) [In/Out]\n";
+      const std::string two = "Client  24 : \"Pads\" [Kernel Legacy]\n  Port   0 : \"Pads MIDI 1\" (RWeX) [In/Out]\n";
+      const std::string other = "Client 129 : \"Browser\" [User Legacy]\n  Port   0 : \"Browser out\" (R-e-) [Out]\n";
+      plug(one.c_str());
+      startMidi(app);
+      app.midiReleaseAll = false;
+      plug((one + other).c_str());
+      followMidi(app);
+      const bool came = app.midiReleaseAll.load();
+      plug(one.c_str());
+      followMidi(app);
+      check(!came && !app.midiReleaseAll.load() && app.midiOpen && std::string(connected()) == "20:0 ",
+            "another program that opens a port, and closes it, cuts nothing");
+      check(!followMidi(app), "and is seen once");
+      plug((one + two + other).c_str());
+      check(followMidi(app) && std::string(connected()) == "20:0 24:0 ", "a second keyboard plays too");
+      app.midiReleaseAll = false;
+      plug((two + other).c_str());
+      check(followMidi(app) && std::string(connected()) == "24:0 " && app.midiReleaseAll.load(),
+            "and one that is pulled out lets go of what it held");
+    }
 
     // In and out again faster than anybody looks: the list is as it was.
     const auto leave = (void (*)(int, int)) dlsym(alsa, "fake_seq_exit");
@@ -262,6 +374,78 @@ int main() {
     check(hub.changedSinceLastPush() && numbered() == wasOut, "and it is still that one when another card comes ahead of it");
   }
 
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  // Picked from the list the window was given, after a card in it has gone and
+  // before the list says so.
+  {
+    const std::string folder = alsadetail::cardsFolder();
+    Instance* inst = &app.instance;
+    installDeviceBridge(inst, hub);
+    const auto place = [](const std::vector<std::string>& list) {
+      for (size_t i = 0; i < list.size(); ++i)
+        if (list[i].find("Scarlett") != std::string::npos) return (int) i;
+      return -1;
+    };
+    // The page is told of all four; then one goes, and the Scarlett is clicked.
+    const auto clicked = [&](const char* backend, const std::vector<std::string>& left) {
+      cards(folder, {"HDMI", "Webcam", "Scarlett", "Vocoder"});
+      hub.select("system", 0, std::string());
+      hub.select("input", -1, std::string());
+      pushDevices(inst, hub);
+      sonore::BridgeMessage m;
+      m.kind = sonore::BridgeMessage::Kind::SelectDevice;
+      m.backend = backend;
+      m.index = place(m.backend == "input" ? PlatformAudioInput::listDevices() : PlatformAudio::listDevices());
+      cards(folder, left);
+      inst->webview.onMessage(m);
+    };
+    const auto isScarlett = [&](const std::string& name) { return place({name}) == 0; };
+    clicked("input", {"HDMI", "Scarlett", "Vocoder"});
+    check(app.inputOpen && isScarlett(app.audioInput.deviceName()), "the input that was picked is what opens");
+    clicked("system", {"HDMI", "Scarlett", "Vocoder"});
+    check(hub.open && isScarlett(hub.name), "and the output");
+    clicked("input", {"HDMI", "Webcam", "Vocoder"});
+    check(!app.inputOpen, "an input that has gone opens no other");
+    clicked("system", {"HDMI", "Webcam", "Vocoder"});
+    check(hub.open && hub.index == 0 && plays(), "nor does an output, and what was playing goes on");
+    inst->webview.onMessage = nullptr;
+  }
+#endif
+
+  // The plugin's own notes, on a synth, when the output they were timed by goes.
+  {
+    struct Synth : public sonore::midiout::Sink {
+      void send(const sonore::MidiMessage& m, double seconds) override {
+        pedals += m.isController() && m.getControllerNumber() == 64 && m.getControllerValue() == 0;
+        ends += pedals > ends && m.isController() && m.getControllerNumber() == 123;
+        when = seconds;
+      }
+      bool close() override { return true; }
+      const std::string& error() const override { return none; }
+      std::string none;
+      int pedals = 0, ends = 0;
+      double when = 0.0;
+    } synth;
+    const auto refuse = (void (*)(int)) dlsym(alsa, "fake_alsa_refuse");
+    hub.select("system", 0, std::string());
+    app.midiSink = &synth;
+    check(hub.select("system", 1, std::string()) && plays() && synth.pedals == 0 && synth.ends == 0,
+          "a switch that works cuts nothing the plugin is holding on a synth");
+    refuse(1);
+    check(!hub.select("system", 0, std::string()) && synth.ends == 16, "one that is refused lets go of it");
+    check(synth.when > 0.0 && synth.when == (double) app.framesElapsed / app.sampleRate, "at the time it is");
+    refuse(0);
+    check(hub.select("system", 0, std::string()) && plays() && synth.ends == 16, "and playing again sends no more");
+    unplug(1);
+    for (int i = 0; i < 1000 && hub.open; ++i) {
+      hub.serviceDeviceLost();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    check(!hub.open && synth.ends == 32, "the last output pulled out lets go of it too");
+    unplug(0);
+    app.midiSink = nullptr;
+  }
+
   // The last output goes, and the next one that comes runs at another rate.
   {
     hub.select("system", 0, std::string());
@@ -296,6 +480,47 @@ int main() {
   check(quietest > 0.2f, "and is the performance from end to end, not the plugin's wait before it");
   app.inputOpen = false;
   app.audioInput.stop();
+
+  // Ctrl+C, `kill`, the terminal closed: the recording was lost with the
+  // process, being written last.
+  {
+    check(handlerOf(SIGTERM) != &signalAsksToEnd && handlerOf(SIGINT) != &signalAsksToEnd,
+          "nothing but the program's own loop asks for the signals");
+    for (const int signal : {SIGINT, SIGTERM, SIGHUP}) {
+      const std::string file = std::string(home) + "/ended" + std::to_string(signal) + ".mid";
+      sonore::MidiFileData made;
+      const int code = endedBy(signal, {"--play", "60", "--midi-out-file", file});
+      std::printf("       %s: exit code %d\n", strsignal(signal), code);
+      check(code == 0 && sonore::readMidiFile(file.c_str(), &made), "asked to end while it plays, it writes the MIDI file");
+    }
+    check(secondEndsIt(), "a second Ctrl+C ends a program that is stuck");
+    const auto own = [](int) {};
+    ::signal(SIGHUP, SIG_IGN);
+    ::signal(SIGTERM, own);
+    endWhenAsked();
+    check(handlerOf(SIGHUP) == SIG_IGN && handlerOf(SIGTERM) == own,
+          "a signal that nohup ignores, or the plugin handles, is left alone");
+    ::signal(SIGHUP, SIG_DFL);
+    ::signal(SIGTERM, SIG_DFL);
+  }
+
+  // A MIDI file that was asked for and could not be written: said, and the
+  // program ended as if all had gone well.
+  {
+    const std::string good = std::string(home) + "/played.mid", bad = std::string(home) + "/no-such-folder/played.mid";
+    sonore::MidiFileData made;
+    check(runs({"--play", "0.05", "--midi-out-file", good}) == 0 && sonore::readMidiFile(good.c_str(), &made),
+          "--play writes the MIDI file and ends with 0");
+    check(runs({"--play", "0.05", "--midi-out-file", bad}) == 1, "and with 1 when it could not");
+    check(runs({"--capture", take, "--seconds", "0.05", "--input-device", "0", "--midi-out-file", good}) == 0 &&
+              runs({"--capture", take, "--seconds", "0.05", "--input-device", "0", "--midi-out-file", bad}) == 1,
+          "and so does --capture");
+    check(runs({"--render", take, "0.05", "--midi-out-file", good}) == 0 &&
+              runs({"--render", take, "0.05", "--midi-out-file", bad}) == 1,
+          "as --render does");
+    check(runs({"--verify", "--midi-out-file", good}) == 0 && runs({"--verify", "--midi-out-file", bad}) == 1,
+          "and --verify");
+  }
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

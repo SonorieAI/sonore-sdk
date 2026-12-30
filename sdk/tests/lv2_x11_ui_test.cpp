@@ -107,6 +107,12 @@ static int onResize(void*, int width, int height) {
   g_height = height;
   return 0;
 }
+static int g_tookWidth = 0, g_tookHeight = 0;
+static int onSizeTaken(void*, int width, int height) {
+  g_tookWidth = width;
+  g_tookHeight = height;
+  return 0;
+}
 
 static std::string readFile(const std::string& path) {
   std::ifstream in(path);
@@ -272,6 +278,34 @@ int main(int argc, char** argv) {
         "a host that says a pixel is two gets an interface twice the size");
   check(sized(&absurd) && g_width == oneWidth && g_height == oneHeight,
         "and one that says nonsense is not believed");
+
+  // Resized by its host to less than it can be. Any other host hears nothing
+  // of the size it took instead, as some take ui:resize for a minimum; this
+  // SDK's own offers a feature to be told by.
+  const auto* sizer = (const Resize*) ui->extension_data(UI_URI "resize");
+  Resize taken{nullptr, onSizeTaken};
+  const Feature fTaken{"urn:sonorie:ui:sizeTaken", &taken};
+  for (const bool ours : {false, true}) {
+    const Feature* offered[] = {&fParent, &fResize, &fMap, ours ? &fTaken : nullptr, nullptr};
+    handle = ui->instantiate(ui, "urn:test", argv[1], onWrite, nullptr, &widget, offered);
+    if (!handle || !sizer) {
+      check(false, "it opens to be resized");
+      break;
+    }
+    g_width = g_height = g_tookWidth = g_tookHeight = 0;
+    const bool took = sizer->resize(handle, 640, 40) == 0;
+    run(60);
+    XWindowAttributes a{};
+    XSync(d, 0);
+    XGetWindowAttributes(d, (Window) (uintptr_t) widget, &a);
+    std::printf("  ---- 640x40 is %dx%d; ui:resize %dx%d, told %dx%d ----\n", a.width, a.height, g_width,
+                g_height, g_tookWidth, g_tookHeight);
+    check(took && a.width == 640 && a.height > 40 && g_width == 0 && g_height == 0,
+          ours ? "nor does this SDK's host get a request for it" : "a host that sizes it gets no request back");
+    check(ours ? g_tookWidth == a.width && g_tookHeight == a.height : g_tookWidth == 0,
+          ours ? "but is told the size it took" : "and nothing else");
+    ui->cleanup(handle);
+  }
 
   // A host that is less than polite: no optional features, and its own window
   // destroyed while the interface is still in it.

@@ -560,6 +560,48 @@ static void testPointerInput() {
               !p.downs[0].isPressureValid() && p.downs[0].eventComponent == &p,
           "existing input is unchanged: a mouse, no pressure");
   }
+  // The system takes the finger in the middle of an internal drag.
+  {
+    struct Lifted : Component {
+      int ups = 0;
+      void mouseDrag(const MouseEvent& e) override {
+        if (MouseRouter* r = routerFor(this))
+          if (!r->isDragging()) r->startDrag("LFO 1", this, e.rootPosition);
+      }
+      void mouseUp(const MouseEvent&) override { ++ups; }
+    } lifted;
+    struct Slot : Component {
+      int exits = 0, drops = 0;
+      bool isInterestedInDrag(const DragSource&) override { return true; }
+      void itemDragExit(const DragSource&) override { ++exits; }
+      void itemDropped(const DragSource&, Point) override { ++drops; }
+    } slot;
+    Component page;
+    page.setBounds({0, 0, 200, 100});
+    lifted.setBounds({0, 0, 100, 100});
+    slot.setBounds({100, 0, 100, 100});
+    page.addChild(&lifted);
+    page.addChild(&slot);
+    MouseRouter router(page);
+    MouseInputSources& sources = MouseInputSources::instance();
+    const auto finger = [&](PointerSample::Phase phase, float x) {
+      PointerSample s;
+      s.phase = phase;
+      s.input.type = MouseInputSourceType::Touch;
+      s.rootPosition = {x, 50};
+      sources.handle(router, s);
+    };
+    for (const bool taken : {true, false}) {
+      lifted.ups = slot.exits = slot.drops = 0;
+      finger(PointerSample::Phase::Down, 20);
+      finger(PointerSample::Phase::Move, 40);
+      finger(PointerSample::Phase::Move, 150);
+      const bool over = router.dragTarget() == &slot;
+      finger(taken ? PointerSample::Phase::Cancel : PointerSample::Phase::Up, 150);
+      check(over && slot.drops == (taken ? 0 : 1) && slot.exits == 1 && lifted.ups == 1 && !router.isDragging(),
+            taken ? "a finger the system takes in mid-drag drops nothing" : "...and one that is lifted does");
+    }
+  }
 #if defined(_WIN32)
   {
     // The MOUSE's source, kept by the window from the legacy messages it hands
@@ -761,6 +803,56 @@ static void testPointerInput() {
     g_fakeTouch[0].pointerInfo.pointerFlags = POINTER_FLAG_PRIMARY | POINTER_FLAG_UP;
     send(WM_POINTERUP, 100, g_fakeTouch[0].pointerInfo.ptPixelLocation);
     check(got, "a finger held on a component that is then destroyed is forgotten, not called");
+  }
+
+  // A finger outside an open menu: Windows sends it to the window under it,
+  // not to the menu that has the mouse.
+  {
+    Component choices;
+    choices.setBounds({0, 0, 80, 60});
+    NativeWindow menu;
+    int dismissed = 0;
+    menu.onDismissedOutside = [&] {
+      ++dismissed;
+      menu.close();
+    };
+    const auto tap = [&]() {
+      g_fakeTouch[0].pointerInfo.ptPixelLocation = screenOf(30, 30);
+      g_fakeTouch[0].pointerInfo.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_DOWN;
+      send(WM_POINTERDOWN, 100, g_fakeTouch[0].pointerInfo.ptPixelLocation);
+      g_fakeTouch[0].pointerInfo.pointerFlags = POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE;
+      send(WM_POINTERUPDATE, 100, g_fakeTouch[0].pointerInfo.ptPixelLocation);
+      g_fakeTouch[0].pointerInfo.pointerFlags = POINTER_FLAG_PRIMARY | POINTER_FLAG_UP;
+      send(WM_POINTERUP, 100, g_fakeTouch[0].pointerInfo.ptPixelLocation);
+    };
+    left.downs.clear();
+    left.drags.clear();
+    left.ups.clear();
+    check(menu.openPopup(choices, -4000, -4000, 80, 60) && GetCapture() == (HWND) menu.handle(),
+          "a menu opens and holds the mouse");
+    tap();
+    check(dismissed == 1 && !menu.isOpen(), "a finger outside it dismisses it");
+    check(left.downs.empty() && left.drags.empty() && left.ups.empty(), "and touches nothing under the menu");
+    tap();
+    check(dismissed == 1 && left.downs.size() == 1 && left.ups.size() == 1, "and the next touch is an ordinary one");
+    // A pen dismisses one, and before it lifts a finger goes down as well.
+    left.downs.clear();
+    left.moves.clear();
+    g_fakeType = PT_PEN;
+    g_fakePen.pointerInfo.ptPixelLocation = screenOf(40, 50);
+    menu.openPopup(choices, -4000, -4000, 80, 60);
+    send(WM_POINTERDOWN, 7, g_fakePen.pointerInfo.ptPixelLocation);
+    tap();
+    send(WM_POINTERUPDATE, 7, g_fakePen.pointerInfo.ptPixelLocation);
+    send(WM_POINTERUP, 7, g_fakePen.pointerInfo.ptPixelLocation);
+    check(dismissed == 2 && left.downs.size() == 1 && left.downs[0].isFromTouch() && left.moves.empty(),
+          "a pen that dismissed one touches nothing until it lifts, whatever a finger does meanwhile");
+    left.downs.clear();
+    // A tooltip does not hold the mouse, and nothing outside it closes it.
+    check(menu.openPopup(choices, -4000, -4000, 80, 60, /*grabMouse=*/false), "a tooltip opens");
+    tap();
+    check(dismissed == 2 && left.downs.size() == 1, "and a finger beside it presses what it is on");
+    menu.close();
   }
   api = saved;
   window.close();
@@ -1041,10 +1133,12 @@ static void testDragOut() {
   for (char& c : forward)
     if (c == '\\') c = '/';
 
+  // A desktop that gets no input has no pointer, and the system's drag waits
+  // there for a mouse or a key that never comes.
   POINT pointer{};
   const bool havePointer = GetCursorPos(&pointer) != 0;
-  if (!havePointer) std::printf("  ---- no pointer on this desktop: the system's drag runs, and finds nobody ----\n");
-  for (int round = 0; round < 3; ++round) {
+  if (!havePointer) std::printf("  ---- no pointer on this desktop: the system's drag is NOT exercised ----\n");
+  for (int round = 0; havePointer && round < 3; ++round) {
     Component tree;
     tree.setBounds({0, 0, 200, 100});
     ClipSource source;
@@ -1097,9 +1191,7 @@ static void testDragOut() {
     char msg[300];
     std::snprintf(msg, sizeof(msg), "(began %d, finished %d, taken %d, %d file(s), text \"%s\")", source.began,
                   source.calls, source.taken, (int) files.got.size(), field.received.c_str());
-    if (!havePointer) {
-      check(source.began && source.calls == 1 && !source.taken, (std::string("the drag ends ") + msg).c_str());
-    } else if (round == 0) {
+    if (round == 0) {
       check(source.began && source.calls == 1 && source.taken, (std::string("the system drags two files ") + msg).c_str());
       check(files.got.size() == 2 && files.got[0] == one && files.got[1] == two,
             "...and they arrive by their whole names, one with a note in it");

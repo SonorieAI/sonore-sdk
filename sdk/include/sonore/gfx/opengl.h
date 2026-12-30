@@ -47,10 +47,22 @@
 //
 // Either way the three renderer callbacks arrive on ONE thread, in order:
 // newOpenGLContextCreated once, renderOpenGL per frame, openGLContextClosing
-// once -- and the closing call always happens while the surface still exists,
-// including when the HOST destroys the editor window under us (the surface
-// hears its own destruction and shuts the renderer down inside it). After
-// closing returns there are no more GL calls on that context, ever.
+// once -- and the closing call happens while the surface still exists,
+// including when the editor window is closed with the context still attached
+// (the window says so before it goes, and the renderer is shut down inside
+// that). After closing returns there are no more GL calls on that context,
+// ever.
+//
+// One case is out of reach: on X11 a HOST that destroys its own window before
+// it closes the editor takes the surface with it, and X tells nobody until
+// afterwards. The render thread then makes the closing call without a surface;
+// with the render thread off it may not come at all, and the GL objects go
+// with the context.
+//
+// The message thread waits for the render thread in all of these, and in
+// detach(). A callback that waits for the message thread in turn -- a
+// MessageManagerLock, callFunctionOnMessageThread() -- hangs both, and a flag
+// the editor's destructor raises comes too late: the window closes before it.
 //
 // ── Ownership ───────────────────────────────────────────────────────────────
 //
@@ -62,12 +74,14 @@
 // objects die with the context anyway. Release them in openGLContextClosing.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
 #include <thread>
 
+#include "backing.h"
 #include "bitmap.h"
 #include "graphics.h"
 #include "maths3d.h"
@@ -321,20 +335,21 @@ struct SavedDrawState {
  * A GL context attached to a component in a native editor.
  *
  * Configure it (renderer, pixel format, version, threading), then attachTo the
- * component and the native window it is shown in -- the editor's own handle,
- * NativeWindow::handle() or NativeEditor::handle(). detach() before the
+ * component and the native window it is shown in: in a plugin's editor
+ * AudioProcessorEditor::nativeWindow(), from its editorTick(); in a window of
+ * your own that window's handle(). detach() before the
  * component goes away; the destructor detaches too, which covers a context
  * held as a member of the component it draws.
  *
  * On X11 there is no clock the surface can own: call tick() from the editor's
- * own tick, as the native editor's peer does for itself. Windows and macOS
- * tick the surface from a timer of its own.
+ * own editorTick(). Windows and macOS tick the surface from a timer of its
+ * own, and one more there does no harm.
  */
 class OpenGLContext {
 public:
   /** Unattached, with no renderer: the default pixel format, the
    *  compatibility profile, no multisampling, a render thread, vsync. */
-  OpenGLContext() {}
+  OpenGLContext() { attached(); } // the list first, so that it outlives this
   /** Not copyable: a context is one surface and one thread. */
   OpenGLContext(const OpenGLContext&) = delete;
   /** Not copyable. */
@@ -511,6 +526,9 @@ public:
       functions_ = OpenGLFunctions();
       return false;
     }
+    nativeParent_ = nativeParent;
+    attached().push_back(this);
+    detail::addDetachHook(&OpenGLContext::windowClosing);
     followComponent();
     if (threaded_) startRenderThread();
     triggerRepaint();
@@ -519,8 +537,8 @@ public:
 
   /**
    * Stop rendering, let the renderer release its GL objects, and destroy the
-   * surface. Message thread. Safe to call twice, and safe after the host has
-   * already destroyed the window -- that case was handled when it happened.
+   * surface. Message thread. Safe to call twice, and safe after the window
+   * has closed -- that case was handled when it happened.
    * Never from the GL thread itself: it would wait for its own exit.
    */
   void detach() {
@@ -528,14 +546,8 @@ public:
       component_ = nullptr;
       return;
     }
-    {
-      // Not from the GL thread: it would wait for its own exit. The id is
-      // read under the lock the GL thread wrote it under; and renderThread_,
-      // the message thread's, is not read here at all, since this may be
-      // the GL thread asking.
-      std::lock_guard<std::mutex> lock(threadLock_);
-      if (glThreadId_ == std::this_thread::get_id()) return;
-    }
+    if (onRenderThread()) return; // it would wait for its own exit
+    attached().erase(std::remove(attached().begin(), attached().end(), this), attached().end());
     shutdownGL();
     surface_->destroy();
     surface_.reset();
@@ -773,6 +785,41 @@ private:
     bool done = false;
   };
 
+  // ── The window closing ───────────────────────────────────────────────────
+
+  /** Every context with a surface, in the order they were attached. Message
+   *  thread. */
+  static std::vector<OpenGLContext*>& attached() {
+    static std::vector<OpenGLContext*> all;
+    return all;
+  }
+
+  /** The detach hook. A window destroys its children with it, and on X11 the
+   *  surface hears of that only afterwards, with the render thread in the
+   *  middle of a frame: the contexts in it are shut down before it goes. */
+  static void windowClosing(void* window) {
+    const std::vector<OpenGLContext*> all = attached();
+    const auto stillThere = [](OpenGLContext* c) {
+      return std::find(attached().begin(), attached().end(), c) != attached().end();
+    };
+    // The newest first: one that shares another's objects goes before it.
+    for (size_t i = all.size(); i-- > 0;) {
+      OpenGLContext* const c = all[i];
+      // A renderer's closing call may detach or delete another of them.
+      if (!stillThere(c) || c->nativeParent_ != window || c->onRenderThread()) continue;
+      c->surfaceDestroyed();
+      if (stillThere(c)) c->surface_->destroy();
+    }
+  }
+
+  /** The id is read under the lock the GL thread wrote it under; and
+   *  renderThread_, the message thread's, is not read here at all, since this
+   *  may be the GL thread asking. */
+  bool onRenderThread() {
+    std::lock_guard<std::mutex> lock(threadLock_);
+    return glThreadId_ == std::this_thread::get_id();
+  }
+
   // ── Following the component ──────────────────────────────────────────────
 
   void followComponent() {
@@ -874,6 +921,7 @@ private:
     }
     gl.glViewport(0, 0, w, h);
     if (OpenGLRenderer* r = renderer_) r->renderOpenGL();
+    if (!isAttached()) return; // on the message thread it may have closed the window
     if (componentPainting_) {
       // Into the WINDOW, whatever the renderer left bound: a renderer that
       // forgot to unbind its framebuffer must not take the overlay with it.
@@ -1067,6 +1115,7 @@ private:
 
   // The surface and what it is attached to
   std::unique_ptr<gldetail::NativeSurface> surface_;
+  void* nativeParent_ = nullptr; // compared, never used: it may be gone
   Component* component_ = nullptr;
   bool surfaceGone_ = false;
   std::string error_;

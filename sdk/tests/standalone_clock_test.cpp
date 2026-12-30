@@ -287,6 +287,19 @@ int main() {
     check(on == 1 && off == 1, "a keyboard that is closed lets go of its notes");
   }
 
+  // Its page. The values of the last run are back before the window opens, and
+  // the page was handed the defaults to draw its first frame from.
+  {
+    std::unique_ptr<App> app(new App);
+    app->instance.params[0] = -12.5f;
+    const std::string js = standalone::standaloneBridge(app->instance);
+    check(js.find(",default:0,") != std::string::npos && js.find(",value:-12.5,") != std::string::npos,
+          "a page opens on the values the standalone has, not on its defaults");
+    // The rule bridgeScript() has: WebView2 runs a script in frames as well.
+    check(standalone::standaloneChromeScript().find("if(window.top!==window)return;") < 20,
+          "the device button is put in the page, and not in each of its frames");
+  }
+
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   std::printf(g_failures ? "SONORE STANDALONE CLOCK TEST FAILED\n"
                          : "SONORE STANDALONE CLOCK TEST PASSED\n");

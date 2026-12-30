@@ -206,6 +206,7 @@ inline bool toMidi1Narrowing(const uint32_t* words, size_t count, MidiMessage* o
     case 0xC0: // program change: the program is the top byte of the data word.
       // The optional bank rides in the same packet; MIDI 1.0 needs two more
       // messages for it, which one MidiMessage cannot be, so it stays behind.
+      // The AUv3 wrapper, which has a whole buffer to write to, sends them.
       *out = MidiMessage(status | channel, (int) ((value >> 24) & 0x7F), 0);
       return true;
     case 0xB0: // control change: a 32-bit value down to 7 bits
@@ -220,10 +221,12 @@ inline bool toMidi1Narrowing(const uint32_t* words, size_t count, MidiMessage* o
       return true;
     }
     default:
-      // Per-note controllers, per-note pitch, registered controllers: real
-      // MIDI 2.0 messages with no MIDI 1.0 spelling at all. Refused rather
-      // than approximated -- a per-note pitch bend flattened onto the channel
-      // would bend every note that was sounding.
+      // Per-note controllers and per-note pitch: real MIDI 2.0 messages with
+      // no MIDI 1.0 spelling at all. Refused rather than approximated -- a
+      // per-note pitch bend flattened onto the channel would bend every note
+      // that was sounding. Registered and assignable controllers have one, but
+      // it is four messages (an RPN or NRPN: sendRpn() in audio.h), which one
+      // MidiMessage cannot be.
       return false;
   }
 }

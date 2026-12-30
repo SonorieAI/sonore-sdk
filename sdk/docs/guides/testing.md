@@ -17,7 +17,10 @@ From a unit test of one filter to a DAW driving the built binary.
   counts allocations only; locks are not measured.
 
 `MyFilterApp --render out.wav 2` writes two seconds of the plugin to a WAV, for
-listening or for a comparison of your own.
+listening or for a comparison of your own. `--input in.wav` with either is what an
+effect hears, a file at 48 kHz. All three keep their meaning within 1.x, so a
+script can rely on them; the app's other options, which `--help` lists, are for
+use by hand and may change.
 
 ## Unit tests
 

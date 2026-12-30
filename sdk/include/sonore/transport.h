@@ -182,6 +182,26 @@ inline void complete(TransportInfo& t) {
     t.barNumber = barAt(t.barStartBeats, perBar);
   }
 }
+
+/** The beat a host's plugins are told where nobody said which it is and the
+ *  format has no way to leave it out: counted on at the tempo while it plays,
+ *  from the last one known. A 0 there is the song's start, in every block. */
+struct BeatCount {
+  double next = 0.0;
+  /** `t`, already complete, with this beat if it has none. */
+  void fill(TransportInfo& t) const {
+    if (t.hasBeats) return;
+    t.positionBeats = next;
+    t.barStartBeats = 0.0;
+    t.barNumber = 0;
+    t.hasBeats = true;
+    complete(t);
+  }
+  /** `t`, filled, was what `seconds` of sound began with. */
+  void ran(const TransportInfo& t, double seconds) {
+    next = t.positionBeats + (t.isPlaying ? seconds * t.tempo / 60.0 : 0.0);
+  }
+};
 } // namespace transportdetail
 
 /** A musical division. `Straight` is the plain note, `Dotted` is 1.5x,

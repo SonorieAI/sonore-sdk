@@ -830,6 +830,13 @@ public:
    *  parameter table declares no groups. */
   ConcertinaPanel* sections() { return groups_.count > 0 ? &panel_ : nullptr; }
 
+  /** The slider of parameter `index`, or null for one shown as a switch or a
+   *  list. For what scrolls this editor by dragging, which must leave them
+   *  their drags. */
+  Slider* slider(int index) {
+    return index >= 0 && index < (int) rows_.size() ? rows_[(size_t) index]->slider.get() : nullptr;
+  }
+
   /** Null on an effect. Exposed so a wrapper can light keys the DSP is
    *  sounding, which is the answer to "is it even receiving MIDI". */
   MidiKeyboard* keyboard() { return keyboard_.get(); }
@@ -1029,6 +1036,11 @@ private:
  * keep a reference to it, as the reference's editor keeps one to its
  * processor; anything it hands the audio thread still crosses by atomics.
  *
+ * Its window opens at SONORE_UI_WIDTH x SONORE_UI_HEIGHT, which the plugin's
+ * source defines before <sonore/formats.h> (700 x 420 when it does not): a host
+ * asks for the size before there is an editor. The editor is then sized to the
+ * window, so a setSize() in its constructor matters only where there is none.
+ *
  * It is a Widget and nothing more, so it renders into a Bitmap with no window
  * at all: createEditor() with four lambdas for a host, paintTree() into a
  * Graphics, and the pixels are there to check.
@@ -1036,9 +1048,10 @@ private:
 class AudioProcessorEditor : public Widget {
 public:
   /**
-   * [main-thread] One UI frame (33 ms), before the repaint: follow the host --
-   * automation, a preset it loaded, its undo. `now` is seconds on the window's
-   * clock, the same one the generic editor animates by.
+   * [main-thread] One UI frame (33 ms; on a phone its screen's own, 60 or 120
+   * a second), before the repaint: follow the host -- automation, a preset it
+   * loaded, its undo. `now` is seconds on the window's clock, the same one the
+   * generic editor animates by.
    */
   virtual void editorTick(double now) { (void) now; }
 
@@ -1059,6 +1072,26 @@ public:
     const int n = (int) box.items().size();
     if (n > 0) box.setSelectedIndex((box.selectedIndex() + 1) % n);
   }
+
+  /**
+   * [main-thread] The window this editor is shown in, as the platform knows it:
+   * an HWND, an NSView, an X Window in a pointer, a UIView on iOS. (Android has
+   * one surface and no window for each editor: only what tells them apart.) It
+   * is what OpenGLContext::attachTo, MetalContext::attachTo,
+   * HWNDComponent::setParentWindow, NSViewComponent::setParentView and
+   * XEmbedComponent::setParentWindow want.
+   *
+   * Null in the constructor, where there is no window yet, in the destructor,
+   * where there is none any more, and with no window at all (a test, a headless
+   * render). So attach from editorTick, the first time that it is not null.
+   * What is attached needs no undoing before the window closes: each of those
+   * hears of that itself.
+   */
+  void* nativeWindow() const { return onNativeWindow ? onNativeWindow() : nullptr; }
+
+  /** Set by the window around the editor: what nativeWindow() answers. Asked
+   *  each time, since a host may take its window away with the editor in it. */
+  std::function<void*()> onNativeWindow;
 };
 
 } // namespace gfx

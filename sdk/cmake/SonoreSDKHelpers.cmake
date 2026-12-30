@@ -57,6 +57,9 @@ endfunction()
 # format helper that knows. (The GNU version script does tolerate absent
 # names, but there is no reason for the two branches to mean different
 # things.) The file is per-target too: several formats share one binary dir.
+#
+# Its path goes to the linker with -Xlinker: -Wl, and CMake's LINKER: cut what
+# follows at every comma, so a project in "Plugins, 2026" did not link.
 function(_sonore_plugin_exports TARGET)
   if(NOT ARGN)
     message(FATAL_ERROR "_sonore_plugin_exports(${TARGET}): name the entry points")
@@ -68,13 +71,69 @@ function(_sonore_plugin_exports TARGET)
       string(APPEND _txt "_${_s}\n")
     endforeach()
     file(WRITE "${_list}" "${_txt}")
-    target_link_options(${TARGET} PRIVATE "-Wl,-exported_symbols_list,${_list}")
+    string(REGEX REPLACE "([\\\"])" "\\\\\\1" _list "${_list}")
+    target_link_options(${TARGET} PRIVATE "SHELL:-Xlinker -exported_symbols_list -Xlinker \"${_list}\"")
   elseif(UNIX)
     set(_map "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}_exports.map")
     string(JOIN "; " _globals ${ARGN})
     file(WRITE "${_map}" "{ global: ${_globals}; local: *; };\n")
-    target_link_options(${TARGET} PRIVATE "-Wl,--version-script=${_map}")
+    string(REGEX REPLACE "([\\\"])" "\\\\\\1" _map "${_map}")
+    target_link_options(${TARGET} PRIVATE "SHELL:-Xlinker \"--version-script=${_map}\"")
   endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # EVAL, as a deferred call reads its variables when it runs, not here.
+    cmake_language(EVAL CODE
+      "cmake_language(DEFER DIRECTORY [[${CMAKE_SOURCE_DIR}]] CALL _sonore_refuse_undefined [[${TARGET}]])")
+  endif()
+endfunction()
+
+# ── A function that nothing defines is an error of the link ──────────────────
+# Windows and macOS refuse such a module, and GNU ld makes it: the program that
+# loads it may have the function. No host does. A source file left out of
+# SOURCES built without a word, passed the project's own ctest, which compiles
+# the source again, and gave a CLAP and a VST3 that no host loads. On Linux
+# alone: the BSDs leave `environ` to the program.
+#
+# Not where the project asks for the opposite (-Wl,-z,undefs), nor with a
+# sanitizer or its -fsanitize-coverage, as clang does not put its runtime in a
+# library but in the program. Either can be set after the helper ran, on the
+# plugin, on what it links, or for a folder in CMAKE_CXX_FLAGS, so this looks
+# when the whole project is read. CXX="clang++ -fsanitize=address" is in ARG1.
+function(_sonore_refuse_undefined TARGET)
+  set(_next ${TARGET})
+  set(_seen)
+  while(NOT _next STREQUAL "")
+    list(POP_FRONT _next _t)
+    list(APPEND _seen ${_t})
+    get_target_property(_folder ${_t} SOURCE_DIR)
+    set(_flags)
+    foreach(_v CXX_COMPILER_ARG1 CXX_FLAGS C_FLAGS MODULE_LINKER_FLAGS)
+      get_directory_property(_is DIRECTORY "${_folder}" DEFINITION CMAKE_${_v})
+      string(APPEND _flags " ${_is}")
+      foreach(_config IN LISTS CMAKE_BUILD_TYPE CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${_config}" _config)
+        get_directory_property(_is DIRECTORY "${_folder}" DEFINITION CMAKE_${_v}_${_config})
+        string(APPEND _flags " ${_is}")
+      endforeach()
+    endforeach()
+    foreach(_p COMPILE_OPTIONS LINK_OPTIONS INTERFACE_COMPILE_OPTIONS INTERFACE_LINK_OPTIONS COMPILE_FLAGS LINK_FLAGS)
+      get_target_property(_is ${_t} ${_p})
+      string(APPEND _flags " ${_is}")
+    endforeach()
+    if(_flags MATCHES "-fsanitize(=|-coverage=)|undefs|unresolved-symbols")
+      return()
+    endif()
+    # Every target its libraries name, in an expression too.
+    get_target_property(_links ${_t} LINK_LIBRARIES)
+    get_target_property(_is ${_t} INTERFACE_LINK_LIBRARIES)
+    string(REGEX MATCHALL "([A-Za-z0-9_.+-]|::)+" _links "${_links};${_is}")
+    foreach(_l IN LISTS _links)
+      if(TARGET ${_l} AND NOT _l IN_LIST _seen AND NOT _l IN_LIST _next)
+        list(APPEND _next ${_l})
+      endif()
+    endforeach()
+  endwhile()
+  target_link_options(${TARGET} PRIVATE -Wl,-z,defs)
 endfunction()
 
 # ── One compile, several bundles ─────────────────────────────────────────────
@@ -108,6 +167,60 @@ function(_sonore_module_from TARGET SOURCES OBJECTS HELPER)
   else()
     message(FATAL_ERROR "${HELPER}(${TARGET}): SOURCES is required")
   endif()
+endfunction()
+
+# ── A setting put on a target reaches its code ───────────────────────────────
+# Some targets a project names are not, or not only, where their source is
+# compiled: an LV2's metadata generator is a second compile of it, an Android
+# app another, and sonore_add_plugin()'s formats share <name>_objects. A
+# definition put on GainLV2 reached the plugin and not the generator, whose
+# TTL then numbered other ports than the binary had, and a host crashed; one
+# put on Gain compiled nothing at all. So what the project puts on NAMED --
+# definitions, include folders, compile options and features, link options,
+# libraries and their folders, before or after this -- goes on COMPILED as well.
+# Read when the build files are written, as the project sets them after the
+# helper ran.
+#
+# Not what these helpers put there themselves: which format it is, and the
+# page's header, which is generated for one target (see sonore_add_ui).
+# SCOPE is PUBLIC for the object that several formats link: a library its code
+# calls, each of them has to link.
+function(_sonore_same_settings NAMED COMPILED SCOPE)
+  target_compile_definitions(${COMPILED} PRIVATE
+    "$<FILTER:$<TARGET_PROPERTY:${NAMED},COMPILE_DEFINITIONS>,EXCLUDE,^SONORE_(BUILD_(VST3|AU|LV2|STANDALONE)|AU_VIEW_CLASS|UI_ASSETS_HEADER)=>")
+  target_include_directories(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},INCLUDE_DIRECTORIES>")
+  target_compile_options(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},COMPILE_OPTIONS>")
+  target_compile_features(${COMPILED} PRIVATE "$<TARGET_PROPERTY:${NAMED},COMPILE_FEATURES>")
+  _sonore_same_libraries(${NAMED} ${COMPILED} ${SCOPE})
+endfunction()
+
+# What the linker is given alone, for a target that links the object and compiles
+# nothing. The options too: -fsanitize=undefined is one of both, and a VST3 of
+# code compiled with it, linked without it, built on Linux and did not load.
+function(_sonore_same_libraries NAMED LINKED SCOPE)
+  # NAMED links the object itself, which must not link itself in turn. Unlike
+  # the other properties, this one is handed over with its expressions unread,
+  # and "debug a optimized b" is one.
+  string(REGEX REPLACE "([.+])" "[\\1]" _objects "${NAMED}_objects")
+  target_link_libraries(${LINKED} ${SCOPE}
+    "$<FILTER:$<TARGET_GENEX_EVAL:${NAMED},$<TARGET_PROPERTY:${NAMED},LINK_LIBRARIES>>,EXCLUDE,^${_objects}$>")
+  target_link_directories(${LINKED} ${SCOPE} "$<TARGET_PROPERTY:${NAMED},LINK_DIRECTORIES>")
+  # Not what a module exports, which each has of its own (_sonore_plugin_exports),
+  # nor the name of a file the linker writes, which they would all write.
+  set(_all "$<TARGET_PROPERTY:${NAMED},LINK_OPTIONS>")
+  set(_file "[/-]([Mm][Aa][Pp]|[Pp][Dd][Bb]|[Ii][Mm][Pp][Ll][Ii][Bb]):")
+  set(_shared "$<FILTER:${_all},EXCLUDE,version-script|exported_symbol|-Bsymbolic|^-Wl.-z.defs$|-Map|-map[^-a-z]|${_file}>")
+  # The filter sees one word at a time, and such an option can be two: -Xlinker
+  # and -Map=a.map, or -exported_symbols_list and a.txt. Half of one is worse
+  # than all of it. A lone -Xlinker took the next word of the VST3's link line,
+  # -shared, and it built and did not load. So where one is in two words, only
+  # what cannot be the other half goes on: LINKER:a.map can, LINKER:-z,now not.
+  set(_after_xlinker "$<AND:$<IN_LIST:-Xlinker,${_all}>,$<BOOL:$<FILTER:${_all},INCLUDE,^(--?version-script|--?(un)?exported_symbol|-Bsymbolic|--?Map|--?map[^-a-z]|${_file})>>>")
+  set(_name "(^|[^-A-Za-z0-9_/.])--?(version-script|(un)?exported_symbols?(_list)?|Map|map)$")
+  set(_before_value "$<BOOL:$<FILTER:${_all},INCLUDE,${_name}>>")
+  set(_no_half "^((SHELL:|LINKER:|LINKER:SHELL:)(-Xlinker +-|-Wl.-|-[^XW])|-fsanitize|-fprofile|-fcoverage|-flto|-fuse-ld|-pthread$|--coverage$)")
+  target_link_options(${LINKED} ${SCOPE}
+    "$<IF:$<OR:${_after_xlinker},${_before_value}>,$<FILTER:$<FILTER:${_shared},EXCLUDE,${_name}>,INCLUDE,${_no_half}>,${_shared}>")
 endfunction()
 
 # ── What a Mac bundle is called ──────────────────────────────────────────────
@@ -347,9 +460,9 @@ endfunction()
 
 # major.minor.patch as the registrar has it: a byte each for the last two. A
 # patch of 300 carried, and made 1.0.300 newer than 1.1.0: macOS went on
-# loading the old one.
+# loading the old one. A number left out is 0, as in project(... VERSION 1.1).
 function(_sonore_au_version_int OUT VERSION)
-  string(REPLACE "." ";" _parts "${VERSION}")
+  string(REPLACE "." ";" _parts "${VERSION}.0.0")
   list(GET _parts 0 _major)
   list(GET _parts 1 _minor)
   list(GET _parts 2 _patch)
@@ -368,26 +481,32 @@ endfunction()
 # major.minor.patch as Android's versionCode, three digits each for the last
 # two. They had two, so 1.0.300 was newer than 1.1.0, which Android then
 # refused to install over it. Every code is at least what it was, so an app
-# already out can still be updated.
+# already out can still be updated. A number left out is 0: 1.1 had code 1,
+# and Android refused it over 1.0.0.
 function(_sonore_android_version_code OUT VERSION)
-  string(REPLACE "." ";" _parts "${VERSION}")
-  list(LENGTH _parts _count)
-  set(_code 1)
-  if(_count EQUAL 3)
-    list(GET _parts 0 _major)
-    list(GET _parts 1 _minor)
-    list(GET _parts 2 _patch)
-    foreach(_part _minor _patch)
-      if(${_part} GREATER 999)
-        message(WARNING "An Android version code has room here for 999 in the minor and patch numbers, "
-                        "and ${VERSION} has ${${_part}}. It is counted as 999.")
-        set(${_part} 999)
-      endif()
-    endforeach()
-    math(EXPR _code "${_major} * 1000000 + ${_minor} * 1000 + ${_patch}")
-    if(_code LESS 1)
-      set(_code 1)
+  string(REGEX MATCH "^[0-9]+([.][0-9]+)?([.][0-9]+)?" _counted "${VERSION}")
+  string(REPLACE "." ";" _parts "${_counted}.0.0")
+  list(GET _parts 0 _major)
+  list(GET _parts 1 _minor)
+  list(GET _parts 2 _patch)
+  if(_counted STREQUAL "")
+    set(_major 0)
+  endif()
+  foreach(_part _minor _patch)
+    if(${_part} GREATER 999)
+      message(WARNING "An Android version code has room here for 999 in the minor and patch numbers, "
+                      "and ${VERSION} has ${${_part}}. It is counted as 999.")
+      set(${_part} 999)
     endif()
+  endforeach()
+  math(EXPR _code "${_major} * 1000000 + ${_minor} * 1000 + ${_patch}")
+  if(_code LESS 1)
+    set(_code 1)
+  endif()
+  if(NOT _counted STREQUAL VERSION)
+    message(WARNING "VERSION is \"${VERSION}\", and only major.minor.patch in numbers counts for Android: the "
+                    "app's version code is ${_code}. Android does not install an update whose code is lower, "
+                    "and a store none whose code is not higher.")
   endif()
   set(${OUT} ${_code} PARENT_SCOPE)
 endfunction()
@@ -436,7 +555,7 @@ function(sonore_add_au TARGET)
   if(NOT ARG_VERSION)
     set(ARG_VERSION "1.0.0")
   endif()
-  if(NOT ARG_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+  if(NOT ARG_VERSION MATCHES "^[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?$")
     message(FATAL_ERROR "sonore_add_au(${TARGET}): VERSION must be major.minor.patch, got '${ARG_VERSION}'")
   endif()
   _sonore_au_version_int(SONORE_AU_VERSION_INT "${ARG_VERSION}")
@@ -538,13 +657,14 @@ endfunction()
 #   (zip)      the library added under lib/<abi>/, every entry STORED, by the
 #              JDK's jar -- Android wants native code and resources.arsc
 #              uncompressed so it can map them where they lie
-#   zipalign   those entries aligned to 16 KB pages (Android 15's page size)
+#   zipalign   those entries aligned to 16 KB pages (Android 15's page size),
+#              as the library's own segments are (sdk/CMakeLists.txt)
 #   apksigner  signed with the debug key: ~/.android/debug.keystore when
 #              Android Studio made one, else one made here
 #
 # What it needs is what an Android developer has: the SDK (found beside the
-# NDK, or ANDROID_HOME), its build-tools and a platform, and a JDK (JAVA_HOME,
-# or Android Studio's). Missing any, the library still builds and the APK
+# NDK, or ANDROID_HOME), its build-tools and a platform (API 33 or later, for
+# the Java), and a JDK (JAVA_HOME, or Android Studio's). Missing any, the library still builds and the APK
 # step says what it lacked. <target>Install puts the APK on the attached
 # device or emulator and starts it. Shipping needs your own signing key in
 # place of the debug one.
@@ -556,6 +676,8 @@ function(_sonore_android_app TARGET)
   target_link_libraries(${_lib} PRIVATE sonore_sdk)
   target_compile_definitions(${_lib} PRIVATE SONORE_BUILD_STANDALONE=1 SONORE_STANDALONE_NO_MAIN=1
                                              SONORE_ANDROID_ACTIVITY=1)
+  _sonore_same_settings(${TARGET} ${_lib} PRIVATE)
+  set_property(TARGET ${TARGET} APPEND PROPERTY SONORE_PAGE_ALSO_ON ${_lib})
   # lib<target>.so, the name the manifest's android.app.lib_name gives.
   set_target_properties(${_lib} PROPERTIES OUTPUT_NAME "${TARGET}")
 
@@ -596,6 +718,11 @@ function(_sonore_android_app TARGET)
     file(GLOB _jars "${_sdk}/platforms/android-*/android.jar")
     list(SORT _jars COMPARE NATURAL ORDER DESCENDING)
     list(GET _jars 0 _androidJar)
+    string(REGEX MATCH "platforms/android-([0-9]+)" _m "${_androidJar}")
+    set(_platformLevel "${CMAKE_MATCH_1}")
+    if(_platformLevel AND _platformLevel LESS 33)
+      set(_androidJar "") # SonoreBridge.java names classes of Android 13
+    endif()
   endif()
   set(_jdkHints "$ENV{JAVA_HOME}/bin" "C:/Program Files/Android/Android Studio/jbr/bin"
                 "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin")
@@ -604,7 +731,7 @@ function(_sonore_android_app TARGET)
   find_program(SONORE_KEYTOOL keytool HINTS ${_jdkHints})
   if(NOT _sdk OR NOT _bt OR NOT _androidJar OR NOT SONORE_JAR OR NOT SONORE_KEYTOOL OR NOT SONORE_JAVAC)
     message(STATUS "sonore_add_standalone(${TARGET}): the APK is not packaged -- it needs the Android SDK "
-                   "(build-tools and a platform; set ANDROID_HOME) and a JDK (set JAVA_HOME). "
+                   "(build-tools and a platform of API 33 or later; set ANDROID_HOME) and a JDK (set JAVA_HOME). "
                    "lib${TARGET}.so is built.")
     return()
   endif()
@@ -616,8 +743,6 @@ function(_sonore_android_app TARGET)
     set(_exe ".exe")
     set(_bat ".bat")
   endif()
-  string(REGEX MATCH "android-([0-9]+)" _m "${_androidJar}")
-  set(_platformLevel "${CMAKE_MATCH_1}")
 
   # ── The manifest ──
   set(_dir "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}-apk")
@@ -887,6 +1012,7 @@ function(sonore_add_lv2 TARGET)
     target_link_libraries(${TARGET}_ttlgen PRIVATE sonore_sdk)
     target_compile_definitions(${TARGET}_ttlgen PRIVATE SONORE_BUILD_LV2=1 SONORE_LV2_TTLGEN=1)
     target_include_directories(${TARGET}_ttlgen PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+    _sonore_same_settings(${TARGET} ${TARGET}_ttlgen PRIVATE)
   endif()
 
   add_custom_command(TARGET ${TARGET} POST_BUILD
@@ -921,10 +1047,10 @@ endfunction()
 #
 # DIR is relative to the CMakeLists.txt that calls this. The folder is read
 # at BUILD time (cmake/SonoreEmbedUi.cmake), so editing a file in it rebuilds
-# the plugin; adding a file is picked up by the next configure, which the
-# build triggers itself (CONFIGURE_DEPENDS). Call it on every target that
-# opens the editor: sonore_add_plugin() and sonore_add_standalone() do it for
-# their own targets when handed UI_DIR.
+# the plugin; adding or removing a file is picked up by the next configure,
+# which the build triggers itself (CONFIGURE_DEPENDS). Call it on every target
+# that opens the editor: sonore_add_plugin() and sonore_add_standalone() do it
+# for their own targets when handed UI_DIR.
 function(sonore_add_ui TARGET)
   cmake_parse_arguments(ARG "" "DIR;ENTRY" "" ${ARGN})
   _sonore_check_args(sonore_add_ui ${TARGET})
@@ -953,10 +1079,22 @@ function(sonore_add_ui TARGET)
   string(REPLACE "[" "${_open}" _found "${_found}")
   string(REPLACE "]" "${_close}" _found "${_found}")
   set(_out "${CMAKE_CURRENT_BINARY_DIR}/sonore_ui/${TARGET}/sonore_ui_assets.h")
+  # cl.exe compiles a long string in memory that grows with the square of its
+  # length: see SonoreEmbedUi.cmake.
+  set(_numbers OFF)
+  if(MSVC)
+    set(_numbers ON)
+  endif()
+  # Which files there are and how old, in a file the header depends on beside
+  # them. By the files' dates alone, one copied in with an old date (out of a
+  # zip, or by Explorer) was not newer than the header and stayed out of the
+  # plugin, and one taken out of the folder stayed in it. Written only when it
+  # is another, or every configure would embed the folder again.
+  set(_listed "${ARG_ENTRY}")
   add_custom_command(OUTPUT "${_out}"
-    COMMAND "${CMAKE_COMMAND}" "-DDIR=${_dir}" "-DOUT=${_out}" "-DENTRY=${ARG_ENTRY}"
+    COMMAND "${CMAKE_COMMAND}" "-DDIR=${_dir}" "-DOUT=${_out}" "-DENTRY=${ARG_ENTRY}" "-DNUMBERS=${_numbers}"
             -P "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
-    DEPENDS "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake"
+    DEPENDS "${SONORE_SDK_DIR}/cmake/SonoreEmbedUi.cmake" "${_out}.files"
     COMMENT "Embedding the ${TARGET} interface from ${ARG_DIR}"
     VERBATIM)
   foreach(_f IN LISTS _found)
@@ -964,15 +1102,34 @@ function(sonore_add_ui TARGET)
     string(REPLACE "${_close}" "]" _f "${_f}")
     if(EXISTS "${_f}") # half of a name with a ; in it is not; the build says so
       add_custom_command(OUTPUT "${_out}" APPEND DEPENDS "${_f}")
+      file(SIZE "${_f}" _size)
+      file(TIMESTAMP "${_f}" _date "%s" UTC)
+      string(APPEND _listed "\n${_f} ${_size} ${_date}")
     endif()
   endforeach()
+  string(SHA256 _listed "${_listed}")
+  set(_was "")
+  if(EXISTS "${_out}.files")
+    file(READ "${_out}.files" _was)
+  endif()
+  if(NOT _was STREQUAL _listed)
+    file(WRITE "${_out}.files" "${_listed}")
+  endif()
   target_sources(${TARGET} PRIVATE "${_out}")
   target_compile_definitions(${TARGET} PRIVATE "SONORE_UI_ASSETS_HEADER=\"${_out}\"")
-  # A standalone is two targets on Android, and the app is the other one
-  # (_sonore_android_app): with the folder in the shell program alone, the APK
-  # opened without its page.
-  if(ANDROID AND TARGET ${TARGET}Activity)
-    sonore_add_ui(${TARGET}Activity ${ARGN})
+  # And where else the target's source is compiled. A standalone is two targets
+  # on Android, and the app is the other one (_sonore_android_app): with the
+  # folder in the shell program alone, the APK opened without its page. A
+  # sonore_add_plugin() target compiles nothing itself. One that has its page
+  # from UI_DIR keeps it.
+  get_target_property(_others ${TARGET} SONORE_PAGE_ALSO_ON)
+  if(_others)
+    foreach(_other IN LISTS _others)
+      get_target_property(_defs ${_other} COMPILE_DEFINITIONS)
+      if(NOT _defs MATCHES "SONORE_UI_ASSETS_HEADER=\"")
+        sonore_add_ui(${_other} ${ARGN})
+      endif()
+    endforeach()
   endif()
 endfunction()
 
@@ -1005,6 +1162,18 @@ endfunction()
 #
 # UI_DIR (and UI_ENTRY) is sonore_add_ui() on each of those compiles: the
 # shared object, and AUv3's and AAX's own.
+#
+# A definition, an include folder, a compile or link option or a library put on
+# <name> afterwards -- target_compile_definitions(MyPlugin PRIVATE PRO=1) -- goes to
+# all of those compiles too, so <name> has to be the CLAP's, the VST3's, the
+# AU's or the LV2's target. On another of those four it reaches no code, as the
+# object is all of theirs; on the AUv3's or the AAX's it is for that one alone.
+#
+# The exception is an INTERFACE library that has source files. CMake compiles
+# those in every target that links the library, so on <name> its functions are
+# in the object and in each format again, and nothing links. It goes on the
+# object, <name>_objects (and on the AUv3's and the AAX's target, when there is
+# one), and not into link_libraries() before the call.
 #
 # BUNDLE_ID is who the bundles are to macOS: the Audio Units take it as it is,
 # and the CLAP, the VST3 and the AAX with .clap, .vst3 and .aax after it.
@@ -1153,6 +1322,29 @@ function(sonore_add_plugin NAME)
   endif()
   if(ARG_LV2)
     sonore_add_lv2(${ARG_LV2} OBJECTS ${_obj})
+  endif()
+
+  # What the project puts on <name> is for the plugin: for every compile of it.
+  if(NAME STREQUAL ARG_CLAP OR NAME STREQUAL ARG_VST3 OR NAME STREQUAL ARG_AU OR NAME STREQUAL ARG_LV2)
+    _sonore_same_settings(${NAME} ${_obj} PUBLIC)
+    set_property(TARGET ${NAME} APPEND PROPERTY SONORE_PAGE_ALSO_ON ${_obj})
+    # On each format itself too, not through the object alone: CMake gives an
+    # OBJECT library's code only to what links it directly, and a VST3 without
+    # it built on Linux and did not load.
+    foreach(_format ${ARG_CLAP} ${ARG_VST3} ${ARG_AU} ${ARG_LV2})
+      if(NOT _format STREQUAL NAME)
+        _sonore_same_libraries(${NAME} ${_format} PRIVATE)
+      endif()
+    endforeach()
+    if(ARG_LV2)
+      _sonore_same_libraries(${NAME} ${ARG_LV2}_ttlgen PRIVATE)
+    endif()
+    foreach(_own ${ARG_AUV3} ${ARG_AAX})
+      if(TARGET ${_own})
+        _sonore_same_settings(${NAME} ${_own} PRIVATE)
+        set_property(TARGET ${NAME} APPEND PROPERTY SONORE_PAGE_ALSO_ON ${_own})
+      endif()
+    endforeach()
   endif()
 endfunction()
 
@@ -1333,7 +1525,7 @@ function(sonore_add_auv3 TARGET)
   if(NOT ARG_VERSION)
     set(ARG_VERSION "1.0.0")
   endif()
-  if(NOT ARG_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+  if(NOT ARG_VERSION MATCHES "^[0-9]+(\\.[0-9]+)?(\\.[0-9]+)?$")
     message(FATAL_ERROR "sonore_add_auv3(${TARGET}): VERSION must be major.minor.patch, got '${ARG_VERSION}'")
   endif()
   _sonore_au_version_int(SONORE_AUV3_VERSION_INT "${ARG_VERSION}")

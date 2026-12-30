@@ -735,8 +735,8 @@ public:
   void setSampleRate(T sr) {
     sr_ = sr;
     for (int i = 0; i < 2; ++i) {
-      lp_[i].setSampleRate(sr);
-      hp_[i].setSampleRate(sr);
+      lp_[i].setSampleRate((float) sr);
+      hp_[i].setSampleRate((float) sr);
     }
     // The glide's step: about 5 ms to cover two thirds of the way, in steps
     // of kGlideEvery samples.

@@ -445,6 +445,18 @@ int main() {
     runBlock<float>(proc, floats);
     check(before == 0.25f && is(2) == 0.25f && shown(2) == 0.25,
           "a program played by a lane keeps every value of its preset when the controller is told of the other lanes");
+    // What an editor that follows the parameters goes by: every one replaced.
+    const auto loads = [&] { return plugin->shared.presets.stateLoads(); };
+    const uint32_t atFirst = loads();
+    plays(program, 0.0);
+    const uint32_t played = loads();
+    told(program, 0.0);
+    check(played != atFirst && loads() == played,
+          "it is counted as a whole state loaded, and not again when the controller is told of it");
+    told(program, 1.0);
+    const uint32_t chosen = loads();
+    plays(program, 0.0);
+    check(chosen != played && loads() != chosen, "...and one the host chooses there is counted");
     plays(2, 0.9);
     plays(program, 0.0);
     told(program, 0.0);

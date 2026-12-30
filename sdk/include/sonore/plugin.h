@@ -508,6 +508,13 @@ constexpr uint32_t editorMinimum(uint32_t minimum, uint32_t standard, uint32_t n
   return minimum == standard && natural >= kEditorSizeFloor && natural < minimum ? natural : minimum;
 }
 
+#if defined(_MSC_VER)
+// Given limits it knows, the optimiser warns that the ratio divided by may be 0,
+// on the far side of the test that says it is not. It warns wherever this is
+// inlined, and only a pragma around the function is heard.
+#pragma warning(push)
+#pragma warning(disable : 4723)
+#endif
 /**
  * Bring a size inside what the plugin declared. The ONE place that decides.
  *
@@ -561,6 +568,9 @@ inline void applyEditorConstraints(const EditorConstraints& limits, uint32_t nat
     *height = h;
   }
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 struct Preset; // presets.h
 
@@ -668,18 +678,18 @@ struct PluginDescriptor {
    *  smoothers make the step inaudible. For a gain or a mix that is enough.
    *
    *  N > 0: where a host's automation moves a parameter inside a block, the
-   *  CLAP and VST3 wrappers split the block there and run the DSP once per
-   *  piece, each with the values set in its first N frames. A change lands
+   *  CLAP, VST3 and AUv3 wrappers split the block there and run the DSP once
+   *  per piece, each with the values set in its first N frames. A change lands
    *  up to N frames early and never late, and splits are at least N frames
    *  apart, so a host that writes a point every sample costs one process()
-   *  call per N frames at most, and so does a VST3 host's fade, which is a
-   *  straight line between two points. What it is for: a filter sweep or a gate
-   *  drawn against the grid that has to hit the beat it was drawn on, at any
-   *  buffer size, and an offline bounce that sounds the same at 64 frames as
-   *  at 4096. 16 to 64 is the usual choice.
+   *  call per N frames at most, and so does a fade in VST3, a straight line
+   *  between two points, or in AUv3, a ramp. What it is for: a filter sweep
+   *  or a gate drawn against the grid that has to hit the beat it was drawn
+   *  on, at any buffer size, and an offline bounce that sounds the same at 64
+   *  frames as at 4096. 16 to 64 is the usual choice.
    *
    *  The DSP needs nothing for it: it is handed shorter blocks, as a host may
-   *  hand it at any time. AU, LV2 and AAX deliver parameters per block and
+   *  hand it at any time. AUv2, LV2 and AAX deliver parameters per block and
    *  ignore it. After guardOutput, so a positional descriptor written before
    *  it existed still compiles, with it off. */
   int automationGranularity = 0;

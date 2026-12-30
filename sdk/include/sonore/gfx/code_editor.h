@@ -54,10 +54,10 @@
 // ── Monospaced, on a grid ───────────────────────────────────────────────────
 //
 // Every character stands in a column -- a tab reaches the next stop, an East
-// Asian wide character takes two, a combining mark none -- and is drawn at
-// its column's x. A caret on a grid is arithmetic, and a font that is not
-// monospaced still lines up, drawn a character at a time. The price is that
-// no bidirectional reordering or Arabic joining happens: a grid of cells
+// Asian wide character or an emoji takes two, a combining mark none -- and is
+// drawn at its column's x. A caret on a grid is arithmetic, and a font that is
+// not monospaced still lines up, drawn a character at a time. The price is
+// that no bidirectional reordering or Arabic joining happens: a grid of cells
 // cannot show those, and a caret moving over the cells could not follow them.
 #pragma once
 
@@ -191,25 +191,53 @@ inline bool isZeroWidth(char32_t c) {
          (c == 0x200D || shaping::isNonspacingMark((uint32_t) c) || shaping::isIgnorable((uint32_t) c));
 }
 
-/** East Asian wide and fullwidth characters, which take two columns on a
- *  grid -- the ranges every terminal agrees on. */
+/** East Asian wide and fullwidth characters (UAX #11), which take two columns
+ *  on a grid, and with them every pictograph of the blocks that hold most of
+ *  the emoji: narrow by that table or not, the emoji face draws them wide. */
 inline bool isWide(char32_t c) {
+  static const char32_t kRanges[][2] = {
+      {0x1100, 0x115F},   {0x231A, 0x231B},   {0x2329, 0x232A},   {0x23E9, 0x23EC},   {0x23F0, 0x23F0},
+      {0x23F3, 0x23F3},   {0x25FD, 0x25FE},   {0x2614, 0x2615},   {0x2648, 0x2653},   {0x267F, 0x267F},
+      {0x2693, 0x2693},   {0x26A1, 0x26A1},   {0x26AA, 0x26AB},   {0x26BD, 0x26BE},   {0x26C4, 0x26C5},
+      {0x26CE, 0x26CE},   {0x26D4, 0x26D4},   {0x26EA, 0x26EA},   {0x26F2, 0x26F3},   {0x26F5, 0x26F5},
+      {0x26FA, 0x26FA},   {0x26FD, 0x26FD},   {0x2705, 0x2705},   {0x270A, 0x270B},   {0x2728, 0x2728},
+      {0x274C, 0x274C},   {0x274E, 0x274E},   {0x2753, 0x2755},   {0x2757, 0x2757},   {0x2795, 0x2797},
+      {0x27B0, 0x27B0},   {0x27BF, 0x27BF},   {0x2B1B, 0x2B1C},   {0x2B50, 0x2B50},   {0x2B55, 0x2B55},
+      {0x2E80, 0x303E},   {0x3041, 0x33FF},   {0x3400, 0x4DBF},   {0x4E00, 0xA4CF},   {0xA960, 0xA97C},
+      {0xAC00, 0xD7A3},   {0xF900, 0xFAFF},   {0xFE10, 0xFE19},   {0xFE30, 0xFE52},   {0xFE54, 0xFE66},
+      {0xFE68, 0xFE6B},   {0xFF00, 0xFF60},   {0xFFE0, 0xFFE6},   {0x16FE0, 0x16FE3}, {0x16FF0, 0x16FF1},
+      {0x17000, 0x187F7}, {0x18800, 0x18CD5}, {0x18D00, 0x18D08}, {0x1AFF0, 0x1AFF3}, {0x1AFF5, 0x1AFFB},
+      {0x1AFFD, 0x1AFFE}, {0x1B000, 0x1B122}, {0x1B132, 0x1B132}, {0x1B150, 0x1B152}, {0x1B155, 0x1B155},
+      {0x1B164, 0x1B167}, {0x1B170, 0x1B2FB}, {0x1F004, 0x1F004}, {0x1F0CF, 0x1F0CF}, {0x1F18E, 0x1F18E},
+      {0x1F191, 0x1F19A}, {0x1F200, 0x1F202}, {0x1F210, 0x1F23B}, {0x1F240, 0x1F248}, {0x1F250, 0x1F251},
+      {0x1F260, 0x1F265}, {0x1F300, 0x1F64F}, {0x1F680, 0x1F6C5}, {0x1F6CC, 0x1F6CC}, {0x1F6D0, 0x1F6D2},
+      {0x1F6D5, 0x1F6D7}, {0x1F6DC, 0x1F6DF}, {0x1F6EB, 0x1F6EC}, {0x1F6F4, 0x1F6FC}, {0x1F7E0, 0x1F7EB},
+      {0x1F7F0, 0x1F7F0}, {0x1F900, 0x1F9FF}, {0x1FA70, 0x1FAFF}, {0x20000, 0x2FFFD}, {0x30000, 0x3FFFD},
+  };
   if (c < 0x1100) return false;
-  return c <= 0x115F || (c >= 0x2E80 && c <= 0x303E) || (c >= 0x3041 && c <= 0x33FF) ||
-         (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xA000 && c <= 0xA4CF) ||
-         (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE4F) ||
-         (c >= 0xFF00 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x1F300 && c <= 0x1F64F) ||
-         (c >= 0x1F900 && c <= 0x1F9FF) || (c >= 0x20000 && c <= 0x2FFFD) || (c >= 0x30000 && c <= 0x3FFFD);
+  size_t lo = 0, hi = sizeof(kRanges) / sizeof(kRanges[0]);
+  while (lo < hi) { // the first range that does not end before c
+    const size_t mid = (lo + hi) / 2;
+    if (kRanges[mid][1] < c) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < sizeof(kRanges) / sizeof(kRanges[0]) && c >= kRanges[lo][0];
 }
 
 inline bool isControl(char32_t c) { return c < 0x20 || (c >= 0x7F && c < 0xA0); }
 
 /** Whether a caret may stand before character i: not before a mark or a
  *  joiner, nor after a zero-width joiner -- inside a cluster a caret has no
- *  cell to be drawn in. */
+ *  cell to be drawn in. A tab joins nothing: it has columns of its own. */
 inline bool isStop(const std::u32string& s, size_t i) {
-  if (i == 0 || i >= s.size()) return true;
+  if (i == 0 || i >= s.size() || s[i] == '\t') return true;
   return !isZeroWidth(s[i]) && s[i - 1] != 0x200D;
+}
+
+/** Where the cluster that character i is part of begins. */
+inline size_t clusterStart(const std::u32string& s, size_t i) {
+  while (!isStop(s, i)) --i;
+  return i;
 }
 
 /** The columns character i takes, at column `col`. */
@@ -217,7 +245,9 @@ inline int columnsOf(const std::u32string& s, size_t i, int col, int tab) {
   const char32_t c = s[i];
   if (c == '\t') return tab - col % tab;
   if (!isStop(s, i)) return 0;
-  return isWide(c) ? 2 : 1;
+  // A selector asks for the emoji of a character that is narrow without it: a
+  // red heart. A digit with one, as in a keycap, is a digit still.
+  return isWide(c) || (c >= 0x80 && i + 1 < s.size() && s[i + 1] == 0xFE0F) ? 2 : 1;
 }
 
 /** 0 for a space, 1 for a word character, 2 for anything else: what a word
@@ -1181,6 +1211,9 @@ public:
 
   // ── Words ────────────────────────────────────────────────────────────────
 
+  // A cluster -- a character, and the marks and joiners on it -- is of its
+  // first character's class, and no word ends inside one.
+
   /** Where a word move to the right lands: past the run of word characters
    *  or of punctuation here and the spaces after it -- or, from spaces, past
    *  them; from a line's end, onto the next line past its indent. */
@@ -1188,24 +1221,22 @@ public:
     int line = pos.line_, index = pos.index_;
     clampPosition(line, index);
     const std::u32string* t = &lines_[(size_t) line].text;
-    auto skipSpaces = [&] {
-      while ((size_t) index < t->size() && detail::code::charClass((*t)[(size_t) index]) == 0) ++index;
+    auto skip = [&](int cls) {
+      while ((size_t) index < t->size() && (!detail::code::isStop(*t, (size_t) index) ||
+                                            detail::code::charClass((*t)[(size_t) index]) == cls))
+        ++index;
     };
     if ((size_t) index >= t->size()) {
       if (line + 1 >= getNumLines()) return Position(*this, line, index);
       ++line;
       index = 0;
       t = &lines_[(size_t) line].text;
-      skipSpaces();
+      skip(0);
       return Position(*this, line, index);
     }
-    const int cls = detail::code::charClass((*t)[(size_t) index]);
-    if (cls == 0) {
-      skipSpaces();
-      return Position(*this, line, index);
-    }
-    while ((size_t) index < t->size() && sameClass((*t)[(size_t) index], cls)) ++index;
-    skipSpaces();
+    const int cls = detail::code::charClass((*t)[detail::code::clusterStart(*t, (size_t) index)]);
+    skip(cls);
+    if (cls != 0) skip(0);
     return Position(*this, line, index);
   }
 
@@ -1219,11 +1250,15 @@ public:
       return Position(*this, line - 1, getLineLength(line - 1));
     }
     const std::u32string& t = lines_[(size_t) line].text;
-    while (index > 0 && detail::code::charClass(t[(size_t) index - 1]) == 0) --index;
-    if (index > 0) {
-      const int cls = detail::code::charClass(t[(size_t) index - 1]);
-      while (index > 0 && sameClass(t[(size_t) index - 1], cls)) --index;
-    }
+    const auto skipBack = [&](int cls) {
+      while (index > 0) {
+        const size_t before = detail::code::clusterStart(t, (size_t) index - 1);
+        if (detail::code::charClass(t[before]) != cls) break;
+        index = (int) before;
+      }
+    };
+    skipBack(0);
+    if (index > 0) skipBack(detail::code::charClass(t[detail::code::clusterStart(t, (size_t) index - 1)]));
     return Position(*this, line, index);
   }
 
@@ -1237,13 +1272,13 @@ public:
       start = end = Position(*this, line, 0);
       return;
     }
+    const auto classAt = [&t](size_t i) { return detail::code::charClass(t[detail::code::clusterStart(t, i)]); };
     size_t at = (size_t) index;
-    if (at >= t.size() || (detail::code::charClass(t[at]) != 1 && at > 0 && detail::code::charClass(t[at - 1]) == 1))
-      at = at > 0 ? at - 1 : 0;
-    const int cls = detail::code::charClass(t[at]);
+    if (at >= t.size() || (classAt(at) != 1 && at > 0 && classAt(at - 1) == 1)) at = at > 0 ? at - 1 : 0;
+    const int cls = classAt(at);
     size_t a = at, b = at + 1;
-    while (a > 0 && sameClass(t[a - 1], cls)) --a;
-    while (b < t.size() && sameClass(t[b], cls)) ++b;
+    while (a > 0 && classAt(a - 1) == cls) a = detail::code::clusterStart(t, a - 1);
+    while (b < t.size() && (!detail::code::isStop(t, b) || detail::code::charClass(t[b]) == cls)) ++b;
     start = Position(*this, line, (int) a);
     end = Position(*this, line, (int) b);
   }
@@ -1356,10 +1391,6 @@ private:
     return marker == detail::code::kBreakCRLF ? LineEnding::CRLF
                                               : (marker == detail::code::kBreakCR ? LineEnding::CR : LineEnding::LF);
   }
-  static bool sameClass(char32_t c, int cls) {
-    return detail::code::charClass(c) == cls || (cls != 0 && detail::code::isZeroWidth(c));
-  }
-
   /** UTF-8 to the record's form: breaks as markers of the newline. */
   std::u32string toRaw(const std::string& utf8) const {
     std::u32string raw = detail::code::decodeText(utf8);
@@ -1756,7 +1787,7 @@ public:
 protected:
   /** For a tokeniseLine: appends `[start, end)` as a token of `type`, unless
    *  `out` is null (only the state is wanted) or the range is empty. */
-  static void emit(std::vector<Token>* out, int start, int end, int type) {
+  static void addToken(std::vector<Token>* out, int start, int end, int type) {
     if (out && end > start) out->push_back({start, end - start, type});
   }
   /** Past this character and the zero-width ones that belong to it, so an
@@ -1818,22 +1849,22 @@ public:
       case kBlockComment: {
         const int end = commentEnd(s, n, 0);
         if (end < 0) {
-          emit(out, 0, n, tokenType_comment);
+          addToken(out, 0, n, tokenType_comment);
           return kBlockComment;
         }
-        emit(out, 0, end, tokenType_comment);
+        addToken(out, 0, end, tokenType_comment);
         i = end;
         break;
       }
       case kLineComment:
-        emit(out, 0, n, tokenType_comment);
+        addToken(out, 0, n, tokenType_comment);
         return continued ? kLineComment : kNormal;
       case kString: {
         const char32_t quote = (state & kSingleQuote) ? '\'' : '"';
         const int from = (state & kEscapePending) ? (std::min)(1, n) : 0;
         bool closed = false;
         const int end = quoted(s, n, from, quote, &closed);
-        emit(out, 0, (std::min)(end, n), tokenType_string);
+        addToken(out, 0, (std::min)(end, n), tokenType_string);
         if (!closed) return stringState(quote, continued, end == n);
         i = end;
         break;
@@ -1841,17 +1872,17 @@ public:
       case kRawString: {
         const int end = rawEnd(s, n, 0, state >> 4);
         if (end < 0) {
-          emit(out, 0, n, tokenType_string);
+          addToken(out, 0, n, tokenType_string);
           return state;
         }
-        emit(out, 0, end, tokenType_string);
+        addToken(out, 0, end, tokenType_string);
         i = end;
         break;
       }
       case kDirective: {
         directive = true;
         const int end = directiveEnd(s, n, 0);
-        emit(out, 0, end, tokenType_preprocessor);
+        addToken(out, 0, end, tokenType_preprocessor);
         if (end >= n) return continued ? kDirective : kNormal;
         i = end;
         break;
@@ -1875,7 +1906,7 @@ public:
         while (end < n && ((detail::code::asciiKind(s[end]) & 4) || (s[end] >= 0x80 && detail::code::isIdentifierBody(s[end])) ||
                            s[end] == '$'))
           ++end;
-        if (out) emit(out, i, end, isReservedKeyword(s + i, end - i) ? tokenType_keyword : tokenType_identifier);
+        if (out) addToken(out, i, end, isReservedKeyword(s + i, end - i) ? tokenType_keyword : tokenType_identifier);
         i = end;
         continue;
       }
@@ -1885,23 +1916,23 @@ public:
       }
       const char32_t next = i + 1 < n ? s[i + 1] : 0;
       if (c == '/' && next == '/') {
-        emit(out, i, n, tokenType_comment);
+        addToken(out, i, n, tokenType_comment);
         return continued ? kLineComment : kNormal;
       }
       if (c == '/' && next == '*') {
         const int end = commentEnd(s, n, i + 2);
         if (end < 0) {
-          emit(out, i, n, tokenType_comment);
+          addToken(out, i, n, tokenType_comment);
           return kBlockComment;
         }
-        emit(out, i, end, tokenType_comment);
+        addToken(out, i, end, tokenType_comment);
         i = end;
         continue;
       }
       if (c == '#') {
         directive = true;
         const int end = directiveEnd(s, n, i);
-        emit(out, i, end, tokenType_preprocessor);
+        addToken(out, i, end, tokenType_preprocessor);
         if (end >= n) return continued ? kDirective : kNormal;
         i = end;
         continue;
@@ -1909,7 +1940,7 @@ public:
       if (c == '"' || c == '\'') {
         bool closed = false;
         const int end = quoted(s, n, i + 1, c, &closed);
-        emit(out, i, (std::min)(end, n), tokenType_string);
+        addToken(out, i, (std::min)(end, n), tokenType_string);
         if (!closed) return stringState(c, continued, end == n);
         i = end;
         continue;
@@ -1917,7 +1948,7 @@ public:
       if (detail::code::isDigit(c) || (c == '.' && detail::code::isDigit(next))) {
         int type = tokenType_integer;
         const int end = number(s, n, i, &type);
-        emit(out, i, end, type);
+        addToken(out, i, end, type);
         i = end;
         continue;
       }
@@ -1934,10 +1965,10 @@ public:
               const uint32_t hash = detail::code::delimiterHash(s + end + 1, open - (end + 1));
               const int close = rawEnd(s, n, open + 1, hash);
               if (close < 0) {
-                emit(out, i, n, tokenType_string);
+                addToken(out, i, n, tokenType_string);
                 return kRawString | (hash << 4);
               }
-              emit(out, i, close, tokenType_string);
+              addToken(out, i, close, tokenType_string);
               i = close;
               continue;
             }
@@ -1947,40 +1978,40 @@ public:
           if (!raw || s[end] == '"') {
             bool closed = false;
             const int stop = quoted(s, n, end + 1, s[end], &closed);
-            emit(out, i, (std::min)(stop, n), tokenType_string);
+            addToken(out, i, (std::min)(stop, n), tokenType_string);
             if (!closed) return stringState(s[end], continued, stop == n);
             i = stop;
             continue;
           }
         }
-        if (out) emit(out, i, end, isReservedKeyword(s + i, end - i) ? tokenType_keyword : tokenType_identifier);
+        if (out) addToken(out, i, end, isReservedKeyword(s + i, end - i) ? tokenType_keyword : tokenType_identifier);
         i = end;
         continue;
       }
       switch (c) {
         case '(': case ')': case '[': case ']': case '{': case '}':
-          emit(out, i, i + 1, tokenType_bracket);
+          addToken(out, i, i + 1, tokenType_bracket);
           ++i;
           continue;
         case ',': case ';':
-          emit(out, i, i + 1, tokenType_punctuation);
+          addToken(out, i, i + 1, tokenType_punctuation);
           ++i;
           continue;
         case ':': {
           const int len = next == ':' ? 2 : 1;
-          emit(out, i, i + len, tokenType_punctuation);
+          addToken(out, i, i + len, tokenType_punctuation);
           i += len;
           continue;
         }
         case '.': {
           if (next == '.' && i + 2 < n && s[i + 2] == '.') {
-            emit(out, i, i + 3, tokenType_punctuation);
+            addToken(out, i, i + 3, tokenType_punctuation);
             i += 3;
           } else if (next == '*') {
-            emit(out, i, i + 2, tokenType_operator);
+            addToken(out, i, i + 2, tokenType_operator);
             i += 2;
           } else {
-            emit(out, i, i + 1, tokenType_punctuation);
+            addToken(out, i, i + 1, tokenType_punctuation);
             ++i;
           }
           continue;
@@ -1988,7 +2019,7 @@ public:
         case '\\':
           // A line splice, at the end of a line; anywhere else, nothing the
           // language has.
-          emit(out, i, i + 1, i == n - 1 ? tokenType_punctuation : tokenType_error);
+          addToken(out, i, i + 1, i == n - 1 ? tokenType_punctuation : tokenType_error);
           ++i;
           continue;
         default:
@@ -1996,12 +2027,12 @@ public:
       }
       const int op = operatorLength(s, n, i);
       if (op > 0) {
-        emit(out, i, i + op, tokenType_operator);
+        addToken(out, i, i + op, tokenType_operator);
         i += op;
         continue;
       }
       const int end = clusterEnd(s, n, i);
-      emit(out, i, end, tokenType_error);
+      addToken(out, i, end, tokenType_error);
       i = end;
     }
     return (directive && continued) ? kDirective : kNormal;
@@ -2226,10 +2257,10 @@ public:
         const int type = (state & 15u) == kLongComment ? tokenType_comment : tokenType_string;
         const int end = longClose(s, n, 0, state >> 4);
         if (end < 0) {
-          emit(out, 0, n, type);
+          addToken(out, 0, n, type);
           return state;
         }
-        emit(out, 0, end, type);
+        addToken(out, 0, end, type);
         i = end;
         break;
       }
@@ -2239,12 +2270,12 @@ public:
         if (state & kSkipping)
           while (from < n && detail::code::isSpace(s[from])) ++from;
         if ((state & kSkipping) && from == n) {
-          emit(out, 0, n, tokenType_string);
+          addToken(out, 0, n, tokenType_string);
           return state; // \z goes on skipping across blank lines
         }
         uint32_t carried = kNormal;
         const int end = shortString(s, n, from, quote, &carried);
-        emit(out, 0, end, tokenType_string);
+        addToken(out, 0, end, tokenType_string);
         if (carried != kNormal) return carried;
         i = end; // closed -- or unfinished, and ended with the line
         break;
@@ -2265,14 +2296,14 @@ public:
         if (level >= 0) {
           const int end = longClose(s, n, i + 4 + level, (uint32_t) level);
           if (end < 0) {
-            emit(out, i, n, tokenType_comment);
+            addToken(out, i, n, tokenType_comment);
             return kLongComment | ((uint32_t) level << 4);
           }
-          emit(out, i, end, tokenType_comment);
+          addToken(out, i, end, tokenType_comment);
           i = end;
           continue;
         }
-        emit(out, i, n, tokenType_comment);
+        addToken(out, i, n, tokenType_comment);
         return kNormal;
       }
       if (c == '[') {
@@ -2280,10 +2311,10 @@ public:
         if (level >= 0) {
           const int end = longClose(s, n, i + 2 + level, (uint32_t) level);
           if (end < 0) {
-            emit(out, i, n, tokenType_string);
+            addToken(out, i, n, tokenType_string);
             return kLongString | ((uint32_t) level << 4);
           }
-          emit(out, i, end, tokenType_string);
+          addToken(out, i, end, tokenType_string);
           i = end;
           continue;
         }
@@ -2291,7 +2322,7 @@ public:
       if (c == '"' || c == '\'') {
         uint32_t carried = kNormal;
         const int end = shortString(s, n, i + 1, c, &carried);
-        emit(out, i, end, tokenType_string);
+        addToken(out, i, end, tokenType_string);
         if (carried != kNormal) return carried;
         i = end;
         continue;
@@ -2299,36 +2330,36 @@ public:
       if (detail::code::isDigit(c) || (c == '.' && detail::code::isDigit(next))) {
         int type = tokenType_integer;
         const int end = number(s, n, i, &type);
-        emit(out, i, end, type);
+        addToken(out, i, end, type);
         i = end;
         continue;
       }
       if (detail::code::isIdentifierStart(c)) {
         int end = i + 1;
         while (end < n && detail::code::isIdentifierBody(s[end])) ++end;
-        if (out) emit(out, i, end, isReservedKeyword(s + i, end - i) ? tokenType_keyword : tokenType_identifier);
+        if (out) addToken(out, i, end, isReservedKeyword(s + i, end - i) ? tokenType_keyword : tokenType_identifier);
         i = end;
         continue;
       }
       switch (c) {
         case '(': case ')': case '[': case ']': case '{': case '}':
-          emit(out, i, i + 1, tokenType_bracket);
+          addToken(out, i, i + 1, tokenType_bracket);
           ++i;
           continue;
         case ',': case ';':
-          emit(out, i, i + 1, tokenType_punctuation);
+          addToken(out, i, i + 1, tokenType_punctuation);
           ++i;
           continue;
         case ':': {
           const int len = next == ':' ? 2 : 1;
-          emit(out, i, i + len, tokenType_punctuation);
+          addToken(out, i, i + len, tokenType_punctuation);
           i += len;
           continue;
         }
         case '.': {
           int len = 1;
           while (len < 3 && i + len < n && s[i + len] == '.') ++len;
-          emit(out, i, i + len, len == 1 ? tokenType_punctuation : tokenType_operator);
+          addToken(out, i, i + len, len == 1 ? tokenType_punctuation : tokenType_operator);
           i += len;
           continue;
         }
@@ -2337,12 +2368,12 @@ public:
       }
       const int op = operatorLength(s, n, i);
       if (op > 0) {
-        emit(out, i, i + op, tokenType_operator);
+        addToken(out, i, i + op, tokenType_operator);
         i += op;
         continue;
       }
       const int end = clusterEnd(s, n, i);
-      emit(out, i, end, tokenType_error);
+      addToken(out, i, end, tokenType_error);
       i = end;
     }
     return kNormal;
@@ -2501,10 +2532,10 @@ public:
         const int type = kind == kComment ? tokenType_comment : (kind == kCData ? tokenType_string : tokenType_preprocessor);
         const int end = findText(s, n, 0, close);
         if (end < 0) {
-          emit(out, 0, n, type);
+          addToken(out, 0, n, type);
           return kind;
         }
-        emit(out, 0, end, type);
+        addToken(out, 0, end, type);
         i = end;
         kind = kContent;
         break;
@@ -2513,10 +2544,10 @@ public:
         uint32_t depth = state >> 4;
         const int end = declarationEnd(s, n, 0, &depth);
         if (end < 0) {
-          emit(out, 0, n, tokenType_preprocessor);
+          addToken(out, 0, n, tokenType_preprocessor);
           return kDeclaration | (depth << 4);
         }
-        emit(out, 0, end, tokenType_preprocessor);
+        addToken(out, 0, end, tokenType_preprocessor);
         i = end;
         kind = kContent;
         break;
@@ -2527,10 +2558,10 @@ public:
         int end = 0;
         while (end < n && s[end] != quote) ++end;
         if (end >= n) {
-          emit(out, 0, n, tokenType_string);
+          addToken(out, 0, n, tokenType_string);
           return kind;
         }
-        emit(out, 0, end + 1, tokenType_string);
+        addToken(out, 0, end + 1, tokenType_string);
         i = end + 1;
         kind = kTag;
         break;
@@ -2550,33 +2581,33 @@ public:
       }
       if (kind == kTag) {
         if (c == '>') {
-          emit(out, i, i + 1, tokenType_keyword);
+          addToken(out, i, i + 1, tokenType_keyword);
           ++i;
           kind = kContent;
         } else if (c == '/' && i + 1 < n && s[i + 1] == '>') {
-          emit(out, i, i + 2, tokenType_keyword);
+          addToken(out, i, i + 2, tokenType_keyword);
           i += 2;
           kind = kContent;
         } else if (c == '=') {
-          emit(out, i, i + 1, tokenType_operator);
+          addToken(out, i, i + 1, tokenType_operator);
           ++i;
         } else if (c == '"' || c == '\'') {
           int end = i + 1;
           while (end < n && s[end] != c) ++end;
           if (end >= n) {
-            emit(out, i, n, tokenType_string);
+            addToken(out, i, n, tokenType_string);
             return c == '"' ? kValueDouble : kValueSingle;
           }
-          emit(out, i, end + 1, tokenType_string);
+          addToken(out, i, end + 1, tokenType_string);
           i = end + 1;
         } else if (isNameStart(c)) {
           int end = i + 1;
           while (end < n && isNameChar(s[end])) ++end;
-          emit(out, i, end, tokenType_identifier);
+          addToken(out, i, end, tokenType_identifier);
           i = end;
         } else {
           const int end = clusterEnd(s, n, i);
-          emit(out, i, end, tokenType_error);
+          addToken(out, i, end, tokenType_error);
           i = end;
         }
         continue;
@@ -2586,46 +2617,46 @@ public:
         if (startsWith(s, n, i, "<!--")) {
           const int end = findText(s, n, i + 4, "-->");
           if (end < 0) {
-            emit(out, i, n, tokenType_comment);
+            addToken(out, i, n, tokenType_comment);
             return kComment;
           }
-          emit(out, i, end, tokenType_comment);
+          addToken(out, i, end, tokenType_comment);
           i = end;
         } else if (startsWith(s, n, i, "<![CDATA[")) {
           const int end = findText(s, n, i + 9, "]]>");
           if (end < 0) {
-            emit(out, i, n, tokenType_string);
+            addToken(out, i, n, tokenType_string);
             return kCData;
           }
-          emit(out, i, end, tokenType_string);
+          addToken(out, i, end, tokenType_string);
           i = end;
         } else if (startsWith(s, n, i, "<?")) {
           const int end = findText(s, n, i + 2, "?>");
           if (end < 0) {
-            emit(out, i, n, tokenType_preprocessor);
+            addToken(out, i, n, tokenType_preprocessor);
             return kInstruction;
           }
-          emit(out, i, end, tokenType_preprocessor);
+          addToken(out, i, end, tokenType_preprocessor);
           i = end;
         } else if (startsWith(s, n, i, "<!")) {
           uint32_t depth = 0;
           const int end = declarationEnd(s, n, i + 2, &depth);
           if (end < 0) {
-            emit(out, i, n, tokenType_preprocessor);
+            addToken(out, i, n, tokenType_preprocessor);
             return kDeclaration | (depth << 4);
           }
-          emit(out, i, end, tokenType_preprocessor);
+          addToken(out, i, end, tokenType_preprocessor);
           i = end;
         } else {
           int j = i + 1;
           if (j < n && s[j] == '/') ++j;
           if (j < n && isNameStart(s[j])) {
             while (j < n && isNameChar(s[j])) ++j;
-            emit(out, i, j, tokenType_keyword);
+            addToken(out, i, j, tokenType_keyword);
             i = j;
             kind = kTag;
           } else {
-            emit(out, i, i + 1, tokenType_error); // a bare '<' is not XML
+            addToken(out, i, i + 1, tokenType_error); // a bare '<' is not XML
             ++i;
           }
         }
@@ -2634,7 +2665,7 @@ public:
       // Text, a word at a time.
       int end = i + 1;
       while (end < n && s[end] != '<' && !detail::code::isSpace(s[end])) ++end;
-      emit(out, i, end, tokenType_identifier);
+      addToken(out, i, end, tokenType_identifier);
       i = end;
     }
     return kind;
@@ -2897,6 +2928,7 @@ public:
     const std::u32string& t = document_.getLineCodePoints(line);
     int first = 0;
     while (first < (int) t.size() && (t[(size_t) first] == ' ' || t[(size_t) first] == '\t')) ++first;
+    first = (int) detail::code::clusterStart(t, (size_t) first); // a mark may stand on the last space
     moveCaretTo(CodeDocument::Position(document_, line, caret_.getIndexInLine() == first ? 0 : first), selecting);
   }
   /** To after the last character of the caret's line (End). */
@@ -4073,16 +4105,18 @@ private:
       if (c == '\t') {
         flush();
         col += tabSize_ - col % tabSize_;
-        ++i;
+        for (++i; !detail::code::isStop(s, i);) ++i;
         continue;
       }
-      if (c == ' ') {
+      // A character with a mark on it is a cluster, whatever it is.
+      const bool alone = detail::code::isStop(s, i + 1);
+      if (c == ' ' && alone) {
         flush();
         ++col;
         ++i;
         continue;
       }
-      if (monospaced_ && c > 0x20 && c < 0x7F) {
+      if (monospaced_ && alone && c > 0x20 && c < 0x7F) {
         if (col + 1 < firstColumn) {
           ++col;
           ++i;
@@ -4101,7 +4135,7 @@ private:
       flush();
       size_t end = i + 1;
       while (end < s.size() && !detail::code::isStop(s, end)) ++end;
-      const int width = detail::code::isWide(c) ? 2 : 1;
+      const int width = detail::code::columnsOf(s, i, col, tabSize_);
       if (col + width >= firstColumn) {
         const float x = originX + (float) col * cw;
         g.setColour(colour);

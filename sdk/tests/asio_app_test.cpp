@@ -211,10 +211,25 @@ int main() {
     check(hub.serviceDriverReset() && talks.opened == 2 && hub.sampleRate() == 44100.0 && talks.plays(0.1f, 0.2f),
           "another rate is a change, and it is rebuilt at that");
 
+    // What the plugin is holding on a synth: its end comes from a block.
+    struct Synth : midiout::Sink {
+      void send(const MidiMessage& m, double) override {
+        ends += m.isController() && m.getControllerNumber() == 123;
+      }
+      bool close() override { return true; }
+      const std::string& error() const override { return none; }
+      std::string none;
+      int ends = 0;
+    } synth;
+    app->midiSink = &synth;
+    talks.callbacks->asioMessage(asio::kAsioResetRequest, 0, nullptr, nullptr);
+    check(hub.serviceDriverReset() && synth.ends == 0, "...which cuts nothing the plugin holds on a synth");
+
     // Switched off, its driver asks to be reopened and does not open.
     talks.callbacks->asioMessage(asio::kAsioResetRequest, 0, nullptr, nullptr);
     asio::g_plugged = nullptr;
     hub.serviceDriverReset();
+    check(!hub.open && synth.ends == 16, "and one that does not come back lets go of it");
     int found = 0;
     for (int poll = 0; poll < 35; ++poll) found += hub.serviceNoOutput();
     check(!hub.open && found == 0, "an interface switched off is silent");
@@ -226,11 +241,14 @@ int main() {
     talks.callbacks->asioMessage(asio::kAsioResetRequest, 0, nullptr, nullptr);
     asio::g_plugged = nullptr;
     hub.serviceDriverReset();
+    synth.ends = 0;
     hub.select("asio", -1, "Another");
+    check(synth.ends == 16, "as one that was picked and is not there does");
     asio::g_plugged = &talks;
     for (int poll = 0; poll < 35; ++poll) found += hub.serviceNoOutput();
     check(!hub.open && found == 0, "...unless something else was chosen meanwhile");
     hub.stopAll();
+    app->midiSink = nullptr;
   }
   {
     // A driver that will not start gives everything back at once.

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Writes the Universal Shaping Engine's character categories for
-gfx/text_shaper.h, by HarfBuzz's gen-use-table.py rules (MIT; see
+gfx/text_shaper.h, by HarfBuzz's gen-use-table.py rules (Old MIT; see
 THIRD_PARTY_NOTICES), from the UCD in $SONORE_UCD -- IndicSyllabicCategory,
 IndicPositionalCategory, ArabicShaping, DerivedCoreProperties, Blocks and
 Scripts, with Python's unicodedata for the general categories -- and

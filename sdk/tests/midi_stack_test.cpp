@@ -241,6 +241,48 @@ static void sequenceTempoMap() {
     for (size_t i = 0; same && i < want.size(); ++i) same = seq[i].time == want[i];
     check(same, "every event's time is exactly the one tickToSeconds gives");
   }
+  // transportAt() at a note that is ON a change. The note's time and the map's
+  // are the same moment summed two ways, and where the note's was the last bit
+  // earlier it was told the tempo and the signature of the section before.
+  {
+    const int sigs[5][2] = {{4, 4}, {3, 4}, {6, 8}, {7, 8}, {5, 4}};
+    int starts = 0, wrongStart = 0, wrongBefore = 0;
+    for (int song = 0; song < 500; ++song) {
+      MidiFileData file;
+      file.ticksPerQuarter = song % 2 ? 480 : 960;
+      file.tracks.resize(1);
+      uint32_t tick = 0;
+      for (int s = 0; s < 6; ++s) {
+        const int at = song * 6 + s;
+        const int* sig = sigs[(at * 3 + song) % 5];
+        // Whole BPM, as a file stores them: in whole microseconds a quarter.
+        file.tempoChanges.push_back({tick, 6e7 / std::round(6e7 / (70 + at * 37 % 110))});
+        file.timeSignatures.push_back({tick, sig[0], sig[1]});
+        // The tick before, which is the old section's, and the first beat.
+        if (tick) file.tracks[0].events.push_back({tick - 1, MidiMessage::noteOff(0, 60)});
+        file.tracks[0].events.push_back({tick, MidiMessage::noteOn(0, 60, 100)});
+        tick += (uint32_t) ((4 + at * 7 % 13) * file.ticksPerQuarter * 4 * sig[0] / sig[1]);
+      }
+      const MidiSequence seq = MidiSequence::fromMidiFile(file);
+      for (size_t s = 1; s < 6; ++s) {
+        auto isAt = [&](const TransportInfo& t, size_t section) {
+          return t.tempo == file.tempoChanges[section].bpm &&
+                 t.timeSigNumerator == file.timeSignatures[section].numerator &&
+                 t.timeSigDenominator == file.timeSignatures[section].denominator;
+        };
+        ++starts;
+        const TransportInfo start = seq.transportAt(seq[s * 2].time);
+        if (!isAt(start, s) || start.positionBeats != start.barStartBeats) ++wrongStart;
+        if (!isAt(seq.transportAt(seq[s * 2 - 1].time), s - 1)) ++wrongBefore;
+      }
+    }
+    char msg[160];
+    std::snprintf(msg, sizeof(msg),
+                  "a note on the first beat of a section is in its tempo and signature (%d of %d not)",
+                  wrongStart, starts);
+    check(wrongStart == 0, msg);
+    check(wrongBefore == 0, "...and the tick before it still in the last one's");
+  }
   // A file of 100,000 tempo changes and 100,000 notes, 1.1 MB: walking the
   // whole map for every event took 13 seconds here to open it.
   {

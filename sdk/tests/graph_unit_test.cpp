@@ -471,16 +471,23 @@ int main() {
     static_cast<KeptNode*>(s.node(end))->latency = 2000;
     s.saveState(again);
     check(other.loadState(again.data(), again.size(), load, &restored) && restored.refused.size() == 1 &&
-              restored.refused[0] == end && restored.missing.empty() && other.node(end),
+              restored.refused[0].id == end && restored.missing.empty() && other.node(end),
           "one that refuses its state is said to, and is there");
+    // The graph's next save has the plugin as it is now, so this is the last
+    // of what it had been set to.
+    const std::vector<uint8_t> kept2000 = {2000 & 255, 2000 >> 8};
+    check(restored.refused[0].state == kept2000 && restored.refused[0].description.id == "c",
+          "...with the state itself, for the application to keep");
 
     // One with fewer buses than it had.
     const PluginGraph::Loader narrow = [&](const PluginDescription& d) {
       return d.id == "b" ? std::unique_ptr<HostedPlugin>(new DelayNode(0)) : load(d);
     };
-    check(other.loadState(saved.data(), saved.size(), narrow, &restored) && restored.disconnected == 1 &&
+    check(other.loadState(saved.data(), saved.size(), narrow, &restored) && restored.disconnected.size() == 1 &&
+              restored.disconnected[0].from == first && restored.disconnected[0].fromBus == 1 &&
+              restored.disconnected[0].to == middle && restored.disconnected[0].toBus == 1 &&
               other.prepare(48000.0, 64, 2) && impulse(other, 64, 2).size() == 1,
-          "a connection to a bus that is no more is left out");
+          "a connection to a bus that is no more is left out, and it is said which");
 
     // Which plugin a session means.
     std::vector<PluginDescription> scan(3);
@@ -858,6 +865,104 @@ int main() {
       }
       check(log->notes.size() == 6400 && inOrder && std::all_of(down.begin(), down.end(), [](int d) { return d == 0; }),
             "6400 notes on their way at once, and none is lost or left on");
+    }
+  }
+
+  // ── The song as late as the audio it was told with ──────────────────────
+  //
+  // Worked out from where the song is now, the time told to a plugin behind a
+  // latency was before the loop at each turn of it, with the loop's end still
+  // coming in, and at another tempo than the music after a change of it.
+  {
+    /** What it is told of the song, beside the first sample it is given. */
+    struct SongNode : DelayNode {
+      std::vector<std::pair<long, TransportInfo>> told;
+      SongNode() : DelayNode(0) {}
+      void process(AudioBlock<float>& io, const MidiBuffer*) override {
+        if (const TransportInfo* now = takeTransport((uint32_t) io.getNumSamples(), 48000.0))
+          told.push_back({(long) io.getSample(0, 0), *now});
+      }
+    };
+    static constexpr long kFrames = 64;
+    // Each of these for a block, by its number.
+    const auto beats = [](TransportInfo& t, long b) { // one beat, over and over
+      t.hasTempo = t.hasBeats = t.hasLoop = t.isLooping = true;
+      t.loopStartBeats = 8.0;
+      t.loopEndBeats = 9.0;
+      t.positionBeats = 8.0 + std::fmod((double) (b * kFrames) / 24000.0, 1.0);
+    };
+    const auto seconds = [](TransportInfo& t, long b) { // nothing but seconds
+      t.hasSeconds = true;
+      t.positionSeconds = 4.0 + std::fmod((double) (b * kFrames) / 48000.0, 0.5);
+    };
+    const auto bars = [](TransportInfo& t, long b) { // the same beat, in other bars
+      t.hasTempo = t.hasBeats = true;
+      t.positionBeats = (double) (b * kFrames) / 24000.0;
+      if (b / 100 % 2) t.timeSigNumerator = 3;
+    };
+    const auto ramp = [](TransportInfo& t, long b) { // faster with every block
+      t.hasTempo = t.hasBeats = true;
+      t.tempo = 100.0 + 0.1 * (double) b;
+      double at = 0.0;
+      for (long i = 0; i < b; ++i) at += (100.0 + 0.1 * (double) i) / 60.0 * (double) kFrames / 48000.0;
+      t.positionBeats = at;
+    };
+    const auto stops = [](TransportInfo& t, long b) { // and starts, elsewhere
+      t.hasTempo = t.hasSeconds = true;
+      t.isPlaying = b / 70 % 2 == 0;
+      t.isRecording = t.isPlaying && b / 140 % 2 == 0;
+      t.positionSeconds = (double) (b / 70) * 10.0 + (t.isPlaying ? (double) (b % 70 * kFrames) / 48000.0 : 0.0);
+    };
+    const struct {
+      const char* what;
+      std::function<void(TransportInfo&, long)> song;
+    } songs[] = {{"a loop", beats}, {"a jump, in seconds alone", seconds}, {"another signature", bars},
+                 {"a tempo that moves", ramp}, {"a stop and a start", stops}};
+    for (const auto& s : songs) {
+      PluginGraph r;
+      SongNode* song = new SongNode;
+      DelayNode* ahead = new DelayNode(1000);
+      const auto first = r.addNode(std::unique_ptr<HostedPlugin>(ahead));
+      const auto last = r.addNode(std::unique_ptr<HostedPlugin>(song));
+      r.connect(PluginGraph::kInput, first);
+      r.connect(first, last);
+      r.connect(last, PluginGraph::kOutput);
+      r.prepare(48000.0, (uint32_t) kFrames, 2);
+      std::vector<TransportInfo> given;
+      for (long b = 0; b < 1000; ++b) {
+        // Later while it plays, and made to forget: a jump the caller resets for.
+        if (b == 400) ahead->latency = 1500, ahead->restart = true, r.update();
+        if (b == 700) r.reset(), ahead->lines.assign(2, std::deque<float>(1500, 0.0f));
+        TransportInfo t;
+        t.isPlaying = true;
+        s.song(t, b);
+        transportdetail::complete(t);
+        given.push_back(t);
+        r.setTransport(t);
+        float l[kFrames], q[kFrames];
+        for (long i = 0; i < kFrames; ++i) l[i] = q[i] = (float) (b * kFrames + i + 1); // each its number
+        float* ch[2] = {l, q};
+        AudioBlock<float> io(ch, 2, (size_t) kFrames);
+        r.process(io);
+      }
+      int wrong = 0, heard = 0;
+      for (const auto& e : song->told) {
+        if (e.first == 0) continue; // nothing has come through yet
+        ++heard;
+        TransportInfo t = given[(size_t) ((e.first - 1) / kFrames)];
+        transportdetail::advance(t, (double) ((e.first - 1) % kFrames) / 48000.0);
+        const TransportInfo& is = e.second;
+        const auto same = [](double a, double b) { return std::fabs(a - b) < 1e-6; };
+        if (is.isPlaying != t.isPlaying || is.isRecording != t.isRecording || is.tempo != t.tempo ||
+            is.timeSigNumerator != t.timeSigNumerator || is.barNumber != t.barNumber ||
+            !same(is.positionBeats, t.positionBeats) || !same(is.positionSeconds, t.positionSeconds) ||
+            !same(is.barStartBeats, t.barStartBeats))
+          ++wrong;
+      }
+      char line[200];
+      std::snprintf(line, sizeof(line), "%s is told to a plugin behind a latency with the audio it goes with "
+                    "(%d of %d blocks were told another time)", s.what, wrong, heard);
+      check(heard > 900 && wrong == 0, line);
     }
   }
 

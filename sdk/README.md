@@ -160,8 +160,8 @@ sdk/
                       and gui_shot (photographs a built plugin's interface)
 ```
 
-Everything under `include/sonore` is our own implementation of published,
-standard DSP (RBJ's EQ cookbook coefficients, TPT/zero-delay-feedback filter
+The DSP under `include/sonore` is our own implementation of published,
+standard methods (RBJ's EQ cookbook coefficients, TPT/zero-delay-feedback filter
 topologies, polyBLEP band limiting, Schroeder reverb elements), written from the
 maths, not adapted from any framework's source.
 
@@ -389,6 +389,13 @@ non-const `latencySamples()`, `tailSamples()`, `saveState()`, `readout()` or
 | `process(sonore::ProcessContext& ctx, const float* p)` | everything at once: MIDI in and out, the sidechain, aux outputs, MPE expression, offline flag. Each is asked for as well (below) |
 | `process(AudioBlock<double>& io, const float* p)` | 64-bit processing where the host offers it; the toolkit's processors have double forms (`BiquadT<double>`, `DelayLine<N, double>`, `Oversampler<2, 33, double>`, ...) for a DSP written as a template |
 
+A hook the host is waiting on outside `process()` may throw, and so may the
+struct's constructor and `prepare()`: when there is no memory for a table, say.
+The host is told what failed (the plugin was not created, not activated, or the
+session not saved or not loaded) and goes on; LV2 has no such answer for
+`prepare()`, and plays silence until it is prepared again. What `process()`
+throws is not caught, nor what the hooks asked around each block throw.
+
 The forms of `process()` are alternatives, not additions: a block is handed to
 one of them. For more than one of MIDI, a sidechain and aux outputs, declare the
 `ProcessContext` form. It says which inputs and outputs it wants:
@@ -459,7 +466,9 @@ A plugin without a face of its own gets the **native editor**: controls for
 its parameter table, drawn by the SDK in its own window (about two megabytes,
 no browser process, on every machine). On Linux it needs the X11 development
 headers at build time (`libx11-dev` or your distribution's equivalent); a
-build without them quietly uses the webview instead.
+build without them quietly uses the webview instead. A source file that
+includes `Xlib.h` or `GL/glx.h` itself includes the SDK's headers first
+([why](docs/guides/native-editor.md)).
 
 Its text is set in the desktop's own interface face (Segoe UI, SF, DejaVu
 Sans), kerned from the font's GPOS table or its older kern table. A character
@@ -518,7 +527,10 @@ several adjacent `R"HTML(...)HTML"` strings
 page you want to skip, `EditorKind::Web` for a webview without a page, which
 shows a generated panel), and `editorLimits` sets the size range. The
 standalone application shows a plugin's own native editor (`createEditor`), and
-the webview otherwise, generated panel included.
+the webview otherwise, generated panel included. A native editor, a plugin's own
+too, opens at `SONORE_UI_WIDTH` by `SONORE_UI_HEIGHT` as a page does, 700 by 420
+when they are left out: a `setSize()` in its constructor does not size the
+window ([The native editor](docs/guides/native-editor.md)).
 
 What the page gets:
 
@@ -612,6 +624,39 @@ the same `plugin.cpp` becomes whichever format the target is. `VERSION` in
 `sonore_add_plugin` goes into the macOS bundles' plists, and is the version of an
 Audio Unit; CLAP, VST3 and LV2 report the descriptor's `version`, so keep the two
 the same.
+
+**Definitions, include folders, options and libraries of your own** go on the
+target that has the plugin's name, after the call that makes it:
+
+```cmake
+target_compile_definitions(MyPlugin PRIVATE MY_EDITION=2)
+target_link_libraries(MyPlugin PRIVATE mylib)
+```
+
+On the first name given to `sonore_add_plugin` they are for every format of that
+call, because the source is compiled once for all of them. For the same reason the
+CLAP, the VST3, the Audio Unit or the LV2 has to have that name, as
+`CLAP MyPlugin` does above, and a setting on another of those reaches no code (the
+AUv3 and the AAX are compiled on their own, and take their own as well). The
+standalone and `sonore_add_rt_test()` compile the source on their own and take their own
+settings; what everything shares is shorter as `add_compile_definitions()`,
+`include_directories()` and `link_libraries()` before the calls, which also serves
+a phone, where there is no `MyPlugin` target. Name every source file in `SOURCES`:
+a function that nothing defines is an error of the link, on Linux too (there a
+`-Wl,-z,undefs` in the target's link options leaves it to the host, and a build
+with a sanitizer does not check).
+On Linux a static library needs `POSITION_INDEPENDENT_CODE ON`. A link option that
+names a file to write (a map, a PDB) stays with the one target it is put on.
+
+An `INTERFACE` library that has source files (`target_sources(mylib INTERFACE dsp.cpp)`)
+is the exception. CMake compiles its files again in every target that links it, so
+on `MyPlugin`, or in `link_libraries()`, each function is there twice and no format
+links. Put it on the object the formats share, and on the AUv3 and the AAX, which
+have none, if you build them:
+
+```cmake
+target_link_libraries(MyPlugin_objects PRIVATE mylib)
+```
 
 `BUNDLE_ID` is what macOS knows a bundle by: an installer updates the bundle with
 the same one. `sonore_add_plugin` gives it to the Audio Units as it is, and to
@@ -921,15 +966,14 @@ it was mechanised, and the first walk (six GUI groups) found
 **36 classes with no row at all**, while the map was confidently reporting one
 gap.
 
-`verify:parity` closes that. **550 reference classes across 19 modules carry a
-decision, with none undecided.** The bar is deliberately low: a class name must
-be *decided about*, and *"out of scope, because…"* closes one as well as
-building it does. Most honestly are: `MenuBarComponent`, `SidePanel`,
-`MultiDocumentPanel`, the plugin chooser a hosting application draws for
-itself, and roughly forty core classes that the C++ standard library has done
-since C++11. (Hosting itself is built: `sonore/host.h` loads CLAP, VST3 and LV2
-plugins, scans for them, caches what it found and runs them in a graph; hosting
-an Audio Unit is a named gap.) What the check refuses is silence.
+`verify:parity` closes that: **every reference class it knows of carries a
+decision**, and it prints how many there are. The bar is deliberately low: a
+class name must be *decided about*, and *"out of scope, because…"* closes one as
+well as building it does. Closed that way are, for example, `ContentSharer` (the
+share sheet of a phone), `AndroidDocument` (Android's scoped storage) and
+`OnlineUnlockForm` (a form for typing an unlock key), and roughly forty core
+classes that the C++ standard library has done since C++11. What the check
+refuses is silence.
 
 It has already caught things the other two structurally could not:
 
@@ -938,8 +982,9 @@ It has already caught things the other two structurally could not:
   check that only compares this map against this codebase.
 - Three capabilities that existed and were **wired into nothing**: parameter
   groups, the resize grip, and the host context menu.
-- Two real gaps now named rather than unknown: the macOS `NSAccessibility`
-  bridge, and IME/composed text input.
+- Two real gaps, since built: the macOS `NSAccessibility` bridge
+  (`gfx/accessibility_mac.h`), and IME/composed text input
+  (`gfx/text_input.h`).
 
 `scripts/reference-index.mjs` holds the class names, taken from the public
 documentation index: **names only**, no source, prose, or signatures. It also
@@ -959,10 +1004,15 @@ and its version ends in `-dev`. [Versions and compatibility](docs/guides/version
 one and where its documentation is. What a number promises:
 
 - **Within 1.x, code that built keeps building.** The public API -- what is
-  in `namespace sonore` and its named sub-namespaces, the CMake helpers, the
-  `SONORE_NUM_PARAMS` and `SONORE_UI_*` macros, and what a plugin supplies as
-  `kDesc` and `SonoreDsp` -- is not removed or changed in a way that breaks a
-  caller. A minor version adds; a patch fixes.
+  in `namespace sonore` and its named sub-namespaces; the CMake helpers, and
+  the CMake variables this README and the guides name; the macros they name
+  (`SONORE_NUM_PARAMS`, `SONORE_UI_*`, the version and deprecation macros), with
+  `SONORE_START_APPLICATION`, `SONORE_LEAK_DETECTOR` and `SONORE_TRANS`; and what
+  a plugin supplies as `kDesc` and `SonoreDsp` -- is not removed or changed in a
+  way that breaks a caller. A minor version adds; a patch fixes.
+- **A page that worked keeps working.** The members of `window.sonore` in
+  `sonore/sonore.d.ts`, and the `sonore:ready` event, stay and keep their
+  meaning. A minor version may add members, and fields to what they hand a page.
 - **Nothing is removed without a warning first.** A part of the API on its
   way out is marked `SONORE_DEPRECATED("<version>: use <replacement>")` for at
   least one minor release, keeps working while it is, and goes only in the
@@ -974,11 +1024,26 @@ one and where its documentation is. What a number promises:
   lists it under "Changes that can affect an existing plugin", and a fix that
   would change a saved session's sound is a decision for the plugin, not a
   silent default.
-- **Not covered:** anything in a namespace whose name is or ends in `detail`;
+- **A script that checks a plugin keeps running.** The standalone's `--verify`,
+  whose exit code is 0 for a pass, its `--render <file> [seconds]`, and
+  `--input <file>` with either. A later `--verify` may find what this one does
+  not.
+- **Not covered:** the standalone's other options and what it prints; members
+  of `window.sonore` that begin with two underscores, and its `accent`,
+  `assets`, `skins`, `skin()` and `skinFrame()`, which are empty here; any other
+  macro; anything in a namespace whose name is or ends in `detail`;
   the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`, `auv3`, `aax`,
-  `lv2`, `lv2ui`) and `wasm_abi.h`, beyond the hooks and macros the
-  documentation describes; the tests, the scripts, the feature map, and
+  `lv2`, `lv2ui`, `standalone`) and `wasm_abi.h`, beyond the hooks and macros
+  the documentation describes; the namespaces around one system's own calls
+  (`win32`, `cocoa`, `gtk`, `android`, `apple`, and in `gfx` `cocoa`, `x11`,
+  `uikit`, `uia`, `nsax`); the tests, the scripts, the feature map, and
   behaviour the documentation calls unspecified.
+- **Covered, though they are in `standalone`:** the audio devices a program of
+  your own opens. They are `WasapiOutput` and `WasapiInput`, `CoreAudioOutput`
+  and `CoreAudioInput`, `LinuxOutput`, `AlsaOutput`, `AlsaInput` and
+  `JackOutput`, `IosAudioOutput` and `IosAudioInput`, `AAudioOutput` and
+  `AAudioInput`, `NullAudioInput`, and `PlatformAudioInput`, the name for the
+  system's own input.
 
 ## Licensing
 
@@ -990,7 +1055,10 @@ commercial products; the patent grant travels with it.
 Everything under `include/sonore`, `examples` and `tests` is our own code,
 and its DSP is implemented from published mathematics rather than adapted from
 another framework's source, which is what makes the provenance clean enough to
-publish. `third_party/` holds five vendored pieces, each permissive: the CLAP
+publish. The exception is text: the shaping in `gfx/text_shaper.h` follows
+HarfBuzz (Old MIT), and the tables in it, `gfx/bidi.h` and `gfx/line_break.h`
+are generated from Unicode's data and Microsoft's. A plugin with a native
+editor passes those notices on. `third_party/` holds five vendored pieces, each permissive: the CLAP
 headers (MIT), the LV2 specification headers (ISC), Steinberg's VST3 C API
 header (BSD-3-Clause), minimp3 (CC0) and stb_vorbis (MIT or public domain).
 

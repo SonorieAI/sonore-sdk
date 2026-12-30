@@ -16,9 +16,21 @@ uses the native editor even when the plugin has a page, and
 size (`minWidth`, `minHeight`, `maxWidth`, `maxHeight`) and whether either
 direction resizes.
 
+The size it opens at is `SONORE_UI_WIDTH` by `SONORE_UI_HEIGHT`, two macros your
+source defines before `<sonore/formats.h>`: 700 by 420 when left out. That holds
+for an editor of your own too.
+
 On Linux the native editor needs the X11 development headers at build time
 (`libx11-dev` or your distribution's equivalent); a build without them uses
 the webview instead.
+
+A source file that includes X11's headers itself, or one that brings them in
+such as `GL/glx.h`, includes the SDK's first: `Xlib.h` defines `None`, `Bool`
+and `KeyPress` as macros, the SDK uses them as names, and the errors point into
+`X.h`. `gfx/native_editor.h`, which `formats.h` includes, brings `Xlib.h` in
+itself and undefines those macros, so an X11 header that needs them does not
+compile after it. Code that uses one goes in a source file of its own, without
+`formats.h`; `gfx/plugin_editor.h` first is fine there.
 
 ## One of your own
 
@@ -30,6 +42,11 @@ Declare `createEditor` in `SonoreDsp` and return a
 - The window that holds the editor runs a 33 ms clock, and calls
   `editorTick()` before each repaint.
 - When the host closes the window, the editor is destroyed.
+
+A host asks for the size of the window before there is an editor, so it is
+`SONORE_UI_WIDTH` by `SONORE_UI_HEIGHT` whatever the editor says, and the editor
+is then laid out to the window (`resized()`). A `setSize()` in the constructor
+is the size where there is no window: a test, or a picture of the editor.
 
 The DSP outlives every editor it makes, so an editor may keep a reference to
 it. Anything the editor hands to the audio thread still goes through atomics.
@@ -51,6 +68,8 @@ loads.
 ```cpp
 // test-run
 #define SONORE_NUM_PARAMS 2
+#define SONORE_UI_WIDTH 360 // the window a host opens
+#define SONORE_UI_HEIGHT 240
 #include <sonore/dsp.h>
 #include <sonore/gfx/lookandfeel_versions.h>
 #include <sonore/gfx/plugin_editor.h>
@@ -117,7 +136,7 @@ public:
     }
     // Null where the format offers no presets: then there is no bar.
     if (presets_.manager()) addChild(&presets_);
-    setSize(360.0f, 240.0f); // the wrapper then gives it the host's size
+    setSize(SONORE_UI_WIDTH, SONORE_UI_HEIGHT); // with no window; in a host, the window's size
   }
 
   void editorTick(double) override {
@@ -230,6 +249,133 @@ hold peaks, show the input faint behind the output, and draw an equaliser's
 response over the top (`setCurve`). Every colour defaults to the look and
 feel's.
 
+## OpenGL, Metal and native views
+
+`sonore::gfx::OpenGLContext` (`gfx/opengl.h`: Windows, macOS, Linux) and
+`sonore::gfx::MetalContext` (`gfx/metal.h`: macOS) draw over one component of
+an editor. `HWNDComponent`, `NSViewComponent` and `XEmbedComponent`
+(`gfx/native_embed.h`) are components that hold somebody else's window. All of
+them need the window that your editor is in, and `nativeWindow()` names it: an
+`HWND`, an `NSView` or an X window, in every format and in the standalone.
+
+It is null in the editor's constructor and destructor, when there is no window,
+and in a test without one. So attach from `editorTick()`, the first time that
+it is not null:
+
+```cpp
+// test-run
+#define SONORE_NUM_PARAMS 1
+#define SONORE_UI_WIDTH 320
+#define SONORE_UI_HEIGHT 240
+#include <sonore/dsp.h>
+#include <sonore/gfx/opengl.h>
+#include <sonore/gfx/plugin_editor.h>
+
+#include <atomic>
+#include <memory>
+
+namespace gfx = sonore::gfx;
+
+struct SonoreDsp {
+  sonore::Smooth gainSm;
+
+  void prepare(const sonore::ProcessSpec& spec) {
+    gainSm.setup((float) spec.sampleRate, 20.0f);
+    gainSm.snap(1.0f);
+  }
+
+  void process(sonore::AudioBlock<float>& io, const float* p) {
+    for (size_t i = 0; i < io.getNumSamples(); ++i) {
+      const float g = gainSm.next(p[0]);
+      for (size_t c = 0; c < io.getNumChannels(); ++c) io.getChannelPointer(c)[i] *= g;
+    }
+  }
+
+  std::unique_ptr<gfx::AudioProcessorEditor> createEditor(const gfx::EditorHost& host);
+};
+
+#include <sonore/plugin.h>
+
+static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
+    {"gain", "Gain", "", 0.0f, 1.0f, 1.0f},
+};
+
+class GlowEditor : public gfx::AudioProcessorEditor, private gfx::OpenGLRenderer {
+public:
+  explicit GlowEditor(const gfx::EditorHost& host) : gain_(slider_, kParamTable[0], 0, host) {
+    addChild(&glow_);
+    addChild(&slider_);
+    gl_.setRenderer(this);
+    setSize(SONORE_UI_WIDTH, SONORE_UI_HEIGHT);
+  }
+  ~GlowEditor() override { gl_.detach(); }
+
+  void editorTick(double) override {
+    gain_.sync();
+    level_ = slider_.value();
+    if (!attached_ && nativeWindow()) {
+      attached_ = true; // once: a machine with no OpenGL says no every time
+      if (!gl_.attachTo(glow_, nativeWindow())) glow_.setText(gl_.lastError());
+    }
+    gl_.triggerRepaint();
+    gl_.tick(); // the clock on Linux; Windows and macOS have their own as well
+  }
+
+  void paint(gfx::Graphics& g) override { g.fillAll(lookAndFeel().background()); }
+
+  void resized() override {
+    const gfx::Rect r = localBounds();
+    glow_.setBounds({10.0f, 10.0f, r.w - 20.0f, r.h - 60.0f});
+    slider_.setBounds({10.0f, r.h - 40.0f, r.w - 20.0f, 30.0f});
+  }
+
+private:
+  // On the context's own thread, so what they read is atomic.
+  void newOpenGLContextCreated() override {}
+  void renderOpenGL() override {
+    gfx::OpenGLHelpers::clear(gfx::Colour((uint8_t) (255.0f * level_), 60, 20));
+  }
+  void openGLContextClosing() override {}
+
+  gfx::Label glow_;
+  gfx::Slider slider_{gfx::Slider::Style::LinearHorizontal};
+  gfx::SliderAttachment gain_;
+  std::atomic<float> level_{1.0f};
+  bool attached_ = false;
+  gfx::OpenGLContext gl_;
+};
+
+inline std::unique_ptr<gfx::AudioProcessorEditor> SonoreDsp::createEditor(const gfx::EditorHost& host) {
+  return std::unique_ptr<gfx::AudioProcessorEditor>(new GlowEditor(host));
+}
+
+static const sonore::PluginDescriptor kDesc = {
+    "com.mycompany.glow", "Glow", "My Company", "1.0.0",
+    "A gain whose editor lights up with it, in OpenGL.", "",
+    false, kParamTable, SONORE_NUM_PARAMS,
+};
+
+#include <sonore/formats.h>
+```
+
+What the component paints itself, and its children, are drawn over the OpenGL
+picture; where the context could not be made, they are all there is. The
+picture lies over everything else of the editor's in that rectangle, so a panel
+that opens across it has to hide the component first.
+
+A window of somebody else's needs a line in every tick rather than one attach.
+Name the window, then bring what you embed into line with its component:
+
+```cpp
+void editorTick(double) override {
+  embedded_.setParentWindow(nativeWindow()); // NSViewComponent: setParentView()
+  embedded_.updateBounds();
+}
+```
+
+None of these has to be taken out before the window closes: an OpenGL or Metal
+context ends with it, and an embedded window is handed back.
+
 ## LookAndFeel
 
 Appearance lives in a `sonore::gfx::LookAndFeel`, separately from behaviour.
@@ -254,8 +400,8 @@ An editor with an undo history can make each load one undo step through
 - **CLAP, VST3 and AU** open the editor inside the host's window.
 - **The standalone application** opens it under a bar
   whose Audio settings panel picks the output, the input and the MIDI keyboard
-  (`gfx/standalone_shell.h`). The editor keeps its own size and limits; the
-  window is the bar's height taller. On Linux it needs X11 (or XWayland) and
+  (`gfx/standalone_shell.h`). The editor has the size and the limits it has in a
+  host; the window is the bar's height taller. On Linux it needs X11 (or XWayland) and
   neither GTK nor WebKitGTK. A build with a licence gate shows the webview
   instead.
 - **LV2** shows the webview on Windows. On Linux it shows the webview or the

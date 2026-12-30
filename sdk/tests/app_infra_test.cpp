@@ -48,6 +48,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 using namespace sonore;
 
@@ -305,6 +309,34 @@ static void testNestedLoop() {
   check(workerRanInside, "and a thread waiting for the message thread is not held until the loop ends");
   check(order == "(ab)", "each once");
 }
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+/** A registered descriptor is served by a nested loop while the outer one has
+ *  it down as ready: the outer must not call for it a second time, where a
+ *  plain read() would wait for ever. */
+static void testFdServedByNestedLoop() {
+  std::printf("\n-- registerFdCallback and a nested loop --\n");
+  MessageManager* mm = MessageManager::getInstance();
+  int ends[2] = {-1, -1};
+  if (pipe(ends) != 0) return check(false, "a pipe");
+  int calls = 0, empty = 0;
+  mm->registerFdCallback(ends[0], [&](int fd) {
+    pollfd p{fd, POLLIN, 0};
+    ++calls;
+    char byte = 0;
+    if (poll(&p, 1, 0) != 1 || read(fd, &byte, 1) != 1) ++empty;
+  });
+  MessageManager::callAsync([mm]() { mm->runDispatchLoopUntil(50); });
+  const char byte = 1;
+  const bool written = write(ends[1], &byte, 1) == 1;
+  mm->runDispatchLoopUntil(100);
+  mm->unregisterFdCallback(ends[0]);
+  close(ends[0]);
+  close(ends[1]);
+  std::snprintf(msg, sizeof(msg), "one byte is one call, with something to read (%d calls, %d empty)", calls, empty);
+  check(written && calls == 1 && empty == 0, msg);
+}
+#endif
 
 // ── callFunctionOnMessageThread ─────────────────────────────────────────────
 
@@ -1422,6 +1454,23 @@ static void testApplicationProperties() {
             "a save makes a good one");
       check(readText(path + kept) == typo, std::string("and the one with the typo is kept, as " + std::string(kept)).c_str());
     }
+
+    // And one kept elsewhere, with a link to it here: the link stays.
+    const std::filesystem::path synced = gTempRoot / "synced", link = gTempRoot / "linked.settings";
+    std::error_code ec;
+    std::filesystem::create_directories(synced, ec);
+    std::filesystem::create_symlink(std::filesystem::path("synced") / "linked.settings", link, ec);
+    if (ec) {
+      std::printf("  SKIPPED a damaged file behind a link: this user may make no links (%s)\n", ec.message().c_str());
+    } else {
+      const std::string real = u8(synced / "linked.settings");
+      writeText(real, typo);
+      PropertiesFile file(u8(link), o);
+      file.setValue("window", "10 20");
+      check(file.save() && std::filesystem::is_symlink(link) && PropertiesFile(real, o).getValue("window") == "10 20" &&
+                readText(real + ".damaged") == typo,
+            "behind a link it is the file that is kept and made again, and the link stays");
+    }
   }
 
   // A file that is there and cannot be opened is not a first run.
@@ -1731,6 +1780,67 @@ static void testFileBasedDocument() {
     reader.openAnswer = second;
     check(reader.loadFromUserSpecifiedFile(true).wasOk() && reader.getFile() == second,
           "and a chosen file is loaded");
+  }
+
+  // Open, or Save As, with a name straight out of the recent list, which moves
+  // under it: what is told last is still the file that was opened.
+  {
+    struct Told : TestDocument {
+      std::string before, after;
+      void setLastDocumentOpened(const std::string& file) override {
+        before = file;
+        FileBasedDocument::setLastDocumentOpened(file);
+        after = file;
+      }
+    } told;
+    RecentlyOpenedFilesList list;
+    told.setRecentFilesList(&list);
+    const std::string a = u8(dir / "list a.sdoc"), b = u8(dir / "list b.sdoc"), c = u8(dir / "list c.sdoc");
+    for (const std::string& file : {c, b, a}) {
+      writeText(file, "DOC:" + file);
+      list.addFile(file);
+    }
+    const bool loaded = told.loadFrom(list.getAllFilenames()[2], true).wasOk();
+    check(loaded && told.before == c && told.after == c && told.text == c && list.getFile(0) == c,
+          "a file opened by its place in the recent list stays that file to the end");
+    const bool saved = told.saveAs(list.getAllFilenames()[2], false, false, true) == FileBasedDocument::savedOk;
+    check(saved && told.before == b && told.after == b && told.getFile() == b, "and one saved to");
+  }
+
+  // A title with a dot in it has no extension for that.
+  {
+    struct Titled : TestDocument {
+      std::string title;
+      std::string getDocumentTitle() override { return title; }
+      void chooseFileToSave(const std::string& suggested, std::function<void(std::string)> reply) override {
+        lastSuggested = suggested;
+        reply(saveAnswer.empty() ? suggested : saveAnswer);
+      }
+    };
+    RecentlyOpenedFilesList list;
+    list.addFile(u8(dir / "first.sdoc"));
+    bool named = true;
+    for (const char* title : {"Mix v1.2", "take 2026.12.26", "Mr. Smith"})
+      for (const char* number : {"", " (2)"}) {
+        Titled fresh;
+        fresh.setRecentFilesList(&list);
+        fresh.title = title;
+        const std::string expected = u8(dir / (std::string(title) + number + ".sdoc"));
+        named = named && fresh.saveAsInteractive(true) == FileBasedDocument::savedOk && fresh.lastSuggested == expected &&
+                fresh.getFile() == expected && fs::exists(fs::u8path(expected));
+      }
+    check(named, "\"Mix v1.2\" is suggested and saved as \"Mix v1.2.sdoc\", and the next beside it as \"Mix v1.2 (2).sdoc\"");
+    Titled typed;
+    typed.saveAnswer = u8(dir / "Demo v2.0"); // a chooser that adds nothing
+    check(typed.saveAsInteractive(true) == FileBasedDocument::savedOk && typed.getFile() == u8(dir / "Demo v2.0.sdoc"),
+          "a name typed with one gets the extension too");
+    // Files from before that, with no extension: still where they are.
+    const std::string old = u8(dir / "Old v1.2");
+    writeText(old, "DOC:old");
+    check(typed.loadFrom(old, true).wasOk() && typed.save(true, true) == FileBasedDocument::savedOk && typed.getFile() == old,
+          "and a file that was saved without one is still saved to where it is");
+    check(detail::docprompt::withExtension("Song.001", ".001") == "Song.001",
+          "an extension that is only digits is known by the document it belongs to");
   }
 
   // Suggested names do not collide.
@@ -2241,6 +2351,9 @@ int main(int argc, char** argv) {
   testFlood();
   testPumpDeadline();
   testNestedLoop();
+#if !defined(_WIN32) && !defined(__APPLE__)
+  testFdServedByNestedLoop();
+#endif
   testCallFunctionOnMessageThread();
   testLockStress();
   testLockAbort();

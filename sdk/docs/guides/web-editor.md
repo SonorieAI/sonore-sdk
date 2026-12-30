@@ -130,6 +130,12 @@ Audio Units have no way to ask their host for a menu, so `contextMenu` does
 nothing there, and in an AUv3 `chooseFile` and `loadDropped` do nothing either.
 CLAP and VST3 do all of them.
 
+`alert()`, `confirm()` and `prompt()` ask in a dialog over the editor. The page
+waits for the answer; the host and the sound do not. On macOS, iOS and Android,
+one still up when the editor closes answers as Cancel does. An
+`<input type="file">` opens nothing on macOS and Android: call `chooseFile`,
+which on a phone does nothing either.
+
 ### The user's presets
 
 A preset menu of the page's own, over the files the native preset bar uses
@@ -215,8 +221,9 @@ With `UI_ENTRY` the page itself comes from the folder, so the source needs no
 `SONORE_UI_HTML`; the entry has to sit at the top of the folder. For a target
 made by one of the single-format helpers, call `sonore_add_ui(<target> DIR ui
 ENTRY index.html)`. The folder is read at build time, so an edited file is
-rebuilt in; a new file is picked up on the next configure, which the build
-starts by itself.
+rebuilt in; a file added or taken away is picked up on the next configure, which
+the build starts by itself. Only a file replaced by one of the same name and an
+older date is not noticed: run CMake again after that.
 
 ```html
 <script type="importmap">
@@ -224,12 +231,16 @@ starts by itself.
 </script>
 <script type="module">
   import * as THREE from "three";
-  const bytes = await (await fetch("models/knob.glb")).arrayBuffer();
-  addEventListener("sonore:ready", () => { /* build the scene, bind sonore.on */ });
+  addEventListener("sonore:ready", async () => {
+    const bytes = await (await fetch("models/knob.glb")).arrayBuffer();
+    /* build the scene, bind sonore.on */
+  });
 </script>
 ```
 
-A module runs before `sonore:ready` fires, so a module can listen for it.
+A module runs before `sonore:ready` fires, so a module can listen for it, but
+only up to its first `await`: the event does not wait for the rest, and fires
+once. Add the listener before anything is awaited, or await inside it, as here.
 What the folder holds is answered from memory with its MIME type (a module as
 JavaScript, wasm as `application/wasm`); anything else under the page's
 address is a 404. A sound or a video in the folder plays and can be sought in.
@@ -256,12 +267,20 @@ WebView2 keeps them for the next open. A page should still work if
 
 A key the page does not use goes on to the DAW, so the spacebar still starts
 the transport after a click on the page. A key the page does use stays: call
-`preventDefault()` on its `keydown`. A text field keeps what is typed in it, and
+`preventDefault()` on its `keydown`. On Windows, what is pressed with Ctrl or
+Alt goes to the DAW without the page being asked, unless a text field or
+`captureKeys` has the keyboard. A text field keeps what is typed in it, and
 `sonore.captureKeys(true)` keeps everything until it is given back. Copy, paste
 and undo work in a text field on every platform. For a button that copies, select
 the text and call `document.execCommand('copy')`: `navigator.clipboard` is there
-only when the page has an address (see "Per platform" below). On Linux
-and macOS the arrow keys go on only when the page has nothing to do with them.
+only when the page has an address (see "Per platform" below).
+
+The arrow keys, Page Up, Page Down, Home and End move a focused slider or radio
+button, and the DAW does not get those. On Windows every other control passes
+them on, a list that scrolls too, unless its `keydown` keeps them; Linux and
+macOS send an arrow on only when the page has nothing to do with it. Tab and
+Enter stay in the page on Windows, and so does what is pressed in an `<iframe>`
+without Ctrl or Alt.
 
 ## Per platform
 

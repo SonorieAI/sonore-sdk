@@ -26,6 +26,12 @@
 namespace {
 sonore::TransportInfo g_seen;
 int g_calls = 0;
+/** What each call of process() was told, and how many frames it rendered. */
+struct Slice {
+  sonore::TransportInfo transport;
+  size_t frames;
+};
+std::vector<Slice> g_slices;
 } // namespace
 
 // The context form, so the fixture can have an aux bus: its name, and the
@@ -36,7 +42,9 @@ struct SonoreDsp {
     g_seen = t;
     ++g_calls;
   }
-  void process(sonore::ProcessContext&, const float*) {}
+  void process(sonore::ProcessContext& ctx, const float*) {
+    g_slices.push_back({g_seen, ctx.main.getNumSamples()});
+  }
 };
 
 #include <sonore/plugin.h>
@@ -241,10 +249,11 @@ int main() {
 
   // ── Carried forward between positions, as a host expects ───────────────
   pos.finish(false);
+  g_slices.clear();
   d->run(handle, 24000);
   const double afterFirst = 7.5 + 256.0 / kRate * 1.5;
-  check(approx(g_seen.positionBeats, afterFirst, 1e-6) &&
-            approx(g_seen.positionSeconds, 2.0 + 256.0 / kRate, 1e-9),
+  check(approx(g_slices[0].transport.positionBeats, afterFirst, 1e-6) &&
+            approx(g_slices[0].transport.positionSeconds, 2.0 + 256.0 / kRate, 1e-9),
         "with no new position the next run starts where the last one ended");
   d->run(handle, 256);
   const double afterSecond = afterFirst + 0.5 * 1.5; // half a second at 1.5 quarters/s
@@ -314,13 +323,86 @@ int main() {
     send(1000, 0.1f, 4000.1f, 4.0f, 4);
     check(g_seen.barStartBeats == 4000.0 && approx(g_seen.positionBeats, 4000.1, 1e-3),
           "in a steady meter the bar begins on its whole number");
+    // Eight bars of 3/8 are six halves: fewer beats than bars.
+    send(8, 0.5f, 6.5f, 3.0f, 2);
+    check(approx(g_seen.positionBeats, 13.0) && approx(g_seen.barStartBeats, 12.0) && g_seen.barNumber == 8,
+          "a song of short bars may have had fewer beats than bars");
     // A host that takes time:beat for the beat in the bar.
     send(8, 1.0f, 1.0f, 3.0f, 4);
     check(approx(g_seen.positionBeats, 25.0) && approx(g_seen.barStartBeats, 24.0),
           "a beat that cannot be the song's is not taken for it");
+    send(0, 2.7f, 2.0f, 4.0f, 4); // and for the whole ones of it
+    check(approx(g_seen.positionBeats, 2.7) && approx(g_seen.barStartBeats, 0.0), "...nor in the first bar");
+  }
+
+  // ── Before the song's start ────────────────────────────────────────────
+  //
+  // A count-in, or what a graph tells a plugin behind a latency as the song
+  // starts. Every position below zero was taken for one that was not sent, so
+  // the plugin ran on from wherever it had been.
+  {
+    pos.f(TIME "speed", 1.0f);
+    pos.f(TIME "beatsPerMinute", 120.0f);
+    pos.f(TIME "beatsPerBar", 4.0f);
+    pos.i(TIME "beatUnit", 4);
+    pos.l(TIME "bar", -2);
+    pos.f(TIME "barBeat", 1.0f);
+    pos.f(TIME "beat", -7.0f);
+    pos.l(TIME "frame", -168000);
+    pos.finish(true);
+    d->run(handle, 48000);
+    char line[200];
+    std::snprintf(line, sizeof(line), "two bars before the song is there (%.4f in bar %d from %.4f, %.4f s)",
+                  g_slices.back().transport.positionBeats, (int) g_seen.barNumber, g_seen.barStartBeats,
+                  g_seen.positionSeconds);
+    pos.finish(false);
+    d->run(handle, 16); // a second on: two beats
+    check(g_seen.barNumber == -2 && approx(g_seen.barStartBeats, -8.0) && approx(g_seen.positionBeats, -5.0) &&
+              approx(g_seen.positionSeconds, -2.5),
+          line);
+    for (int i = 0; i < 3; ++i) d->run(handle, 48000);
+    d->run(handle, 16);
+    check(g_seen.barNumber == 0 && approx(g_seen.barStartBeats, 0.0) && approx(g_seen.positionBeats, 1.0, 1e-2),
+          "...and carried from there into the song's first bar");
+
+    // The beat alone, and the frame alone.
+    pos.f(TIME "speed", 0.0f);
+    pos.f(TIME "beat", -1.0f);
+    pos.finish(true);
+    d->run(handle, 16);
+    check(approx(g_seen.positionBeats, -1.0), "a beat before the song, sent by itself, is taken");
+    pos.l(TIME "frame", -1);
+    pos.finish(true);
+    d->run(handle, 16);
+    check(approx(g_seen.positionSeconds, -1.0 / kRate, 1e-9), "and so is the frame just before it");
+
+    // The song's own count, and the beat in the bar in its place.
+    const auto send = [&](int64_t bar, float barBeat, float beat) {
+      pos.f(TIME "beatsPerBar", 3.0f);
+      pos.l(TIME "bar", bar);
+      pos.f(TIME "barBeat", barBeat);
+      pos.f(TIME "beat", beat);
+      pos.finish(true);
+      d->run(handle, 16);
+    };
+    send(-2, 1.0f, -7.0f);
+    check(approx(g_seen.positionBeats, -7.0) && approx(g_seen.barStartBeats, -8.0),
+          "there too, after a change of meter, time:beat says where it is");
+    send(-8, 0.5f, -5.5f); // eight bars that are shorter than a beat
+    check(approx(g_seen.positionBeats, -5.5) && approx(g_seen.barStartBeats, -6.0),
+          "...of fewer beats than bars as well");
+    send(-2, 1.0f, 1.0f);
+    check(approx(g_seen.positionBeats, -5.0) && approx(g_seen.barStartBeats, -6.0),
+          "and a beat that cannot be the song's is not taken for it");
+    send(-3, 2.0f, 0.0f); // from a host that has no beat below 0
+    check(approx(g_seen.positionBeats, -7.0) && approx(g_seen.barStartBeats, -9.0), "...nor is a 0");
   }
 
   // ── Rubbish: a property claiming more than the object holds ────────────
+  pos.f(TIME "speed", 1.0f);
+  pos.f(TIME "beatsPerMinute", 90.0f);
+  pos.finish(true);
+  d->run(handle, 16);
   pos.f(TIME "beatsPerMinute", 60.0f);
   pos.finish(true);
   {
@@ -356,6 +438,40 @@ int main() {
                   "a position stamped at frame 300 is carried from frame 300 (%.1f frames off)", off);
     check(std::fabs(off) < 0.01 && approx(g_seen.positionBeats, 8.0 + (512.0 - 300.0) / kRate * 2.0, 1e-9),
           line);
+  }
+
+  // ── A run longer than a slice ──────────────────────────────────────────
+  //
+  // The DSP gets at most 8192 frames at a time, and every slice was told the
+  // position of the run's start: a synced plugin played its first beats again
+  // in each. A position stamped inside such a run counts from its stamp, and
+  // the slices before it hear of it as the run's first does.
+  for (const uint32_t stamp : {0u, 10000u}) {
+    pos.f(TIME "speed", 1.0f);
+    pos.f(TIME "beatsPerMinute", 120.0f);
+    pos.f(TIME "beatsPerBar", 4.0f);
+    pos.i(TIME "beatUnit", 4);
+    pos.l(TIME "bar", 25);
+    pos.f(TIME "barBeat", 0.0f);
+    pos.l(TIME "frame", 0);
+    pos.finish(true, stamp);
+    g_slices.clear();
+    d->run(handle, 20000);
+    pos.finish(false);
+    d->run(handle, 512);
+    uint32_t at = 0;
+    double worst = 0.0;
+    for (const Slice& s : g_slices) {
+      const double into = at > stamp ? (double) (at - stamp) / kRate : 0.0;
+      worst = std::fmax(worst, std::fabs(s.transport.positionSeconds - into));
+      worst = std::fmax(worst, std::fabs(s.transport.positionBeats - (100.0 + into * 2.0)));
+      at += (uint32_t) s.frames;
+    }
+    char line[170];
+    std::snprintf(line, sizeof(line),
+                  "each slice of a long run is told its own position, one stamped at frame %u (%zu slices, "
+                  "%.6f off at worst)", stamp, g_slices.size(), worst);
+    check(g_slices.size() == 4 && at == 20512 && worst < 1e-9, line);
   }
 
   d->deactivate(handle);

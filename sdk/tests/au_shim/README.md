@@ -38,6 +38,8 @@ One program goes further and RUNS on these declarations:
 `gfx/window_uikit.h` makes, with views that know only their superview and
 their window, to check which window a menu is put in, and takes the standalone
 app (`standalone_ios.h`) through its launch, its background and its scenes.
+It also asks what a web page asks (`webview_cocoa.h`: alert, confirm, prompt),
+with the dialogs of both systems, and answers.
 What UIKit does with it is still for a device.
 
 ## What this is

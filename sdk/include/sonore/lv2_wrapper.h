@@ -34,6 +34,7 @@
 #include <lv2/state/state.h>
 #include <lv2/urid/urid.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -162,6 +163,9 @@ struct Plugin {
   /** lv2:enabled port location, or null when the host never connected it
    *  (it is connectionOptional): null means enabled. */
   const float* enabled = nullptr;
+  /** Prepared, and no frame played since: the bypass is still to be put where
+   *  that port has it. */
+  bool bypassUnsettled = false;
   /** lv2:latency output, written every run(); null when never connected. */
   float* latencyOut = nullptr;
   /** The block's level, for a UI that is a separate module and can only be
@@ -322,9 +326,8 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
   // LV2 says no block size here: its slices are cut to 8192 frames.
   if (!map || !clapwrap::canPrepareFor(sampleRate, 8192)) return nullptr;
 
-  void* memory = ::sonore::detail::allocateAlignedBlock(sizeof(Plugin), alignof(Plugin));
-  if (!memory) return nullptr;
-  Plugin* self = new (memory) Plugin();
+  Plugin* self = clapwrap::makeInBlock<Plugin>();
+  if (!self) return nullptr;
   self->worker = worker;
   self->log = log;
   if (log) self->uridLogWarning = map->map(map->handle, SONORE_LV2_LOG__Warning);
@@ -360,6 +363,24 @@ inline LV2_Handle instantiate(const LV2_Descriptor*, double sampleRate, const ch
   return (LV2_Handle) self;
 }
 
+/** Make the DSP ready to play, with the buffers run() needs beside it. LV2 has
+ *  no answer to give where that fails: the plugin then plays silence
+ *  (clapwrap::canRunDsp) until it is made ready again. */
+inline void makeReadyToRun(Plugin* self) {
+  clapwrap::makeReady(&self->shared, [self] {
+    clapwrap::prepareDsp(&self->shared);
+    // With room for the latency to move: LV2 has no restart (see follow()).
+    const uint32_t latency = clapwrap::dspLatency(self->shared.dsp);
+    self->shared.bypass.prepare(self->sampleRate, 8192, latency, (uint32_t) lv2Width(),
+                                clapwrap::HasLatency<SonoreDsp>::value
+                                    ? clapwrap::BypassState::roomFor(latency, self->sampleRate)
+                                    : 0);
+    self->bypassUnsettled = true;
+    if (scPorts()) self->shared.scSilence.assign(8192, 0.0f);
+    if (scPorts()) self->scHeld.assign(2 * 8192, 0.0f);
+  });
+}
+
 /** Re-run prepare() when the host starts or stops freewheeling.
  *
  *  Same reasoning as the CLAP side: a DSP taking the simple process()
@@ -381,7 +402,10 @@ inline void updateFreeWheel(Plugin* self) {
   std::unique_lock<std::mutex> turn(self->mainThread, std::try_to_lock);
   if (!turn.owns_lock()) return;
   self->shared.offline = offline;
-  clapwrap::prepareDsp(&self->shared);
+  // One whose activation failed has no buffers either, and the DSP alone made
+  // ready here played on without them.
+  if (self->shared.dspFailed) makeReadyToRun(self);
+  else clapwrap::makeReady(&self->shared, [self] { clapwrap::prepareDsp(&self->shared); });
 }
 
 inline void connectPort(LV2_Handle handle, uint32_t port, void* data) {
@@ -464,10 +488,10 @@ inline void connectPort(LV2_Handle handle, uint32_t port, void* data) {
 /**
  * Rebuild the answer an interface gets when it asks what the plugin has.
  *
- * Called from activate() and from state restore -- both [main-thread], both
- * places where allocating a string is fine. run() only ever COPIES this, and
- * that is the whole arrangement: the expensive half happens where there is
- * time for it, and the audio thread does a memcpy.
+ * Called from the first activate() and from state restore -- both
+ * [main-thread], both places where allocating a string is fine. run() only
+ * ever COPIES this, and that is the whole arrangement: the expensive half
+ * happens where there is time for it, and the audio thread does a memcpy.
  */
 inline void refreshUiState(Plugin* self) {
   StateBag bag;
@@ -496,7 +520,9 @@ inline void freeRetiredUiText(Plugin* self) {
 inline void activate(LV2_Handle handle) {
   auto* self = (Plugin*) handle;
   std::lock_guard<std::mutex> turn(self->mainThread);
-  refreshUiState(self);
+  // Not again for a second activation: a host makes one for a reset, on its
+  // audio thread, and a restore() or a work() has kept this up to date.
+  if (self->uiShown == 0) refreshUiState(self);
   // Into the SHARED instance, and prepared through prepareDsp, because that
   // is what updateFreeWheel calls when an export starts -- and it reads these
   // three fields. They were never written here: activate built its own spec
@@ -518,15 +544,7 @@ inline void activate(LV2_Handle handle) {
   // for one after an activation, as in every other format. Its note-on played
   // by itself there, and the host knew of no note to end.
   clapwrap::discardEvents(&self->shared);
-  clapwrap::prepareDsp(&self->shared);
-  // With room for the latency to move: LV2 has no restart (see follow()).
-  const uint32_t latency = clapwrap::dspLatency(self->shared.dsp);
-  self->shared.bypass.prepare(self->sampleRate, 8192, latency, (uint32_t) lv2Width(),
-                              clapwrap::HasLatency<SonoreDsp>::value
-                                  ? clapwrap::BypassState::roomFor(latency, self->sampleRate)
-                                  : 0);
-  if (scPorts()) self->shared.scSilence.assign(8192, 0.0f);
-  if (scPorts()) self->scHeld.assign(2 * 8192, 0.0f);
+  makeReadyToRun(self);
 }
 
 /**
@@ -783,19 +801,21 @@ inline bool atomNumber(const Plugin* self, const LV2_Atom* a, double* out) {
 inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
   if (obj->size < sizeof(LV2_Atom_Object_Body)) return false;
   if (((const LV2_Atom_Object_Body*) (obj + 1))->otype != self->uridTimePosition) return false;
-  double bpm = -1.0, barBeat = -1.0, beat = -1.0, beatsPerBar = -1.0, beatUnit = -1.0;
-  double frame = -1.0, bar = -1.0, speed = 0.0;
-  bool haveSpeed = false;
+  double bpm = -1.0, barBeat = -1.0, beatsPerBar = -1.0, beatUnit = -1.0;
+  // These four may be below zero: a count-in, or a plugin behind a latency as
+  // the song starts, is before the song. Whether one came is kept beside it.
+  double frame = 0.0, bar = 0.0, beat = 0.0, speed = 0.0;
+  bool haveFrame = false, haveBar = false, haveBeat = false, haveSpeed = false;
   forEachAtomProperty(obj, [&](const LV2_Atom_Property_Body* p) {
     double v = 0.0;
     if (!atomNumber(self, &p->value, &v)) return;
     if (p->key == self->uridTimeBeatsPerMinute) bpm = v;
     else if (p->key == self->uridTimeBarBeat) barBeat = v;
-    else if (p->key == self->uridTimeBeat) beat = v;
+    else if (p->key == self->uridTimeBeat) beat = v, haveBeat = true;
     else if (p->key == self->uridTimeBeatsPerBar) beatsPerBar = v;
     else if (p->key == self->uridTimeBeatUnit) beatUnit = v;
-    else if (p->key == self->uridTimeFrame) frame = v;
-    else if (p->key == self->uridTimeBar) bar = v;
+    else if (p->key == self->uridTimeFrame) frame = v, haveFrame = true;
+    else if (p->key == self->uridTimeBar) bar = v, haveBar = true;
     else if (p->key == self->uridTimeSpeed) speed = v, haveSpeed = true;
   });
   TransportInfo& t = self->transport;
@@ -814,11 +834,11 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     t.tempo = bpm * quarter;
     t.hasTempo = true;
   }
-  if (frame >= 0.0 && self->sampleRate > 0.0) {
+  if (haveFrame && self->sampleRate > 0.0) {
     t.positionSeconds = frame / self->sampleRate;
     t.hasSeconds = true;
   }
-  if (bar >= 0.0 && bar < 2e9 && barBeat >= 0.0) {
+  if (haveBar && bar > -2e9 && bar < 2e9 && barBeat >= 0.0) {
     const double barLength = beatsPerBar > 0.0 ? beatsPerBar : (double) t.timeSigNumerator;
     t.barNumber = (int32_t) bar;
     t.barStartBeats = bar * barLength * quarter;
@@ -827,25 +847,29 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     // of meter the song's own count, time:beat, says where it is. Only where
     // the two disagree by more than a float rounds: in a steady meter the bar
     // stays on its whole number. And not from a host that sends the beat in
-    // the bar there: no song has had more bars than beats.
-    if (beat - barBeat >= bar && std::fabs(beat * quarter - t.positionBeats) > 0.05) {
-      t.barStartBeats = (beat - barBeat) * quarter;
+    // the bar there: its bars all begin within a beat of 0. A song's bar 8 may
+    // begin on beat 6, eight bars of 3/8 before one of 3/2. Before the song's
+    // start its beat is below zero too, and one in the bar never is.
+    const double barStart = beat - barBeat;
+    if (haveBeat &&
+        (bar < 0.0 ? beat < 0.0 && barStart <= (std::max)(bar, -1.001) : barStart >= (std::min)(bar, 1.001)) &&
+        std::fabs(beat * quarter - t.positionBeats) > 0.05) {
+      t.barStartBeats = barStart * quarter;
       t.positionBeats = beat * quarter;
     }
     t.hasBeats = true;
-  } else if (beat >= 0.0) {
+  } else if (haveBeat) {
     t.positionBeats = beat * quarter;
     t.hasBeats = true;
   }
   return true;
 }
 
-/** [audio-thread] Carry the transport over `frames` at the host's speed, so
- *  the next run() starts where this one ended. */
-inline void advanceTransport(Plugin* self, uint32_t frames) {
+/** [audio-thread] Carry `transport` over `frames` at the host's speed, so the
+ *  next run(), or slice of one, starts where this one ended. */
+inline void advanceTransport(const Plugin* self, TransportInfo& transport, uint32_t frames) {
   if (!(self->sampleRate > 0.0)) return;
-  transportdetail::advance(self->transport,
-                           (double) frames / self->sampleRate * self->transportSpeed);
+  transportdetail::advance(transport, (double) frames / self->sampleRate * self->transportSpeed);
 }
 
 /** A float as Turtle: the fewest significant digits that read back as the
@@ -904,7 +928,18 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
   // lv2:enabled reads inverted from bypass: > 0 means processing. A host that
   // never connected the (connectionOptional) port gets a plugin that is
   // simply always enabled.
-  if (!isInstrument()) self->shared.bypass.engaged = self->enabled && *self->enabled <= 0.0f;
+  if (!isInstrument()) {
+    clapwrap::BypassState& bypass = self->shared.bypass;
+    bypass.engaged = self->enabled && *self->enabled <= 0.0f;
+    // Where it stands as the plugin starts is no press of the button: one
+    // switched while it was not active faded over the first 20 ms, because
+    // activate() may not read a control port.
+    if (self->bypassUnsettled) {
+      bypass.now = bypass.engaged;
+      bypass.mix = bypass.now ? 1.0f : 0.0f;
+      self->bypassUnsettled = sampleCount == 0;
+    }
+  }
   if (self->latencyOut) *self->latencyOut = (float) clapwrap::dspLatency(self->shared.dsp);
 
   // MIDI arrives as an atom:Sequence of events with frame timestamps, walked
@@ -959,13 +994,14 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
   // carried forward here. The DSP was handed an empty one, always: no tempo,
   // no position, no play state, in every LV2 host.
   //
-  // A position describes the song AT ITS FRAME. The DSP hears of it for the
-  // whole run (a transport is block-granular in every format), but it is
-  // carried forward only from where it was stamped: carried over the whole
+  // A position describes the song AT ITS FRAME. The DSP hears of it from the
+  // start of the run (a transport is block-granular in every format), but it
+  // is carried forward only from where it was stamped: carried over the whole
   // run, a locate stamped at frame 300 left the position 300 frames ahead
   // for good.
+  TransportInfo stamped;  // what the run was told, for the slices below
+  uint32_t stampedAt = 0; // and at which of its frames that is
   if (clapwrap::WantsTransport<SonoreDsp>::value) {
-    uint32_t stampedAt = 0;
     if (self->timeIn && self->timeIn->atom.type == self->uridAtomSequence)
       forEachAtomEvent(self->timeIn, [self, sampleCount, &stampedAt](const LV2_Atom_Event* ev) {
         if (ev->body.type == self->uridAtomObject || ev->body.type == self->uridAtomBlank)
@@ -973,7 +1009,8 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
             stampedAt = (uint32_t) frameInRun(ev->time.frames, sampleCount);
       });
     clapwrap::sendTransport(self->shared.dsp, self->transport);
-    advanceTransport(self, sampleCount - stampedAt);
+    stamped = self->transport;
+    advanceTransport(self, self->transport, sampleCount - stampedAt);
   }
   // Slice: prepare() promised the DSP at most 8192 frames per call, and LV2
   // hosts are allowed to exceed any expectation you didn't write down.
@@ -983,6 +1020,10 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
   // at times counted from the start of the run -- so a note at frame 9000 of
   // a 12000-frame run reached a DSP rendering 8192 frames and was never
   // played, and a note-off lost that way left a note stuck.
+  //
+  // And the transport moves along: every slice was told the run's first
+  // position, and a synced plugin played the beats of the first 8192 frames
+  // again in each.
   const bool sliced = sampleCount > 8192;
   if (sliced) {
     self->runMidi.clear();
@@ -1002,6 +1043,13 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
         if (it->samplePosition >= lo && it->samplePosition < hi)
           self->shared.midi.addSysex(self->runMidi.sysexData(*it), it->length,
                                      it->samplePosition - lo);
+    }
+    if (clapwrap::WantsTransport<SonoreDsp>::value) {
+      if (done > stampedAt) {
+        TransportInfo here = stamped;
+        advanceTransport(self, here, done - stampedAt);
+        clapwrap::sendTransport(self->shared.dsp, here);
+      }
     }
     float* slice[clapwrap::kMaxAudioChannels];
     for (uint32_t c = 0; c < width; ++c) slice[c] = chans[c] + done;
@@ -1056,7 +1104,8 @@ inline void run(LV2_Handle handle, uint32_t sampleCount) {
                        self->scIn[0] != nullptr, // LV2's way to say it: no buffer
                        self->shared.offline};
     trackNotes(self->shared.notes, ctx.midi);
-    clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock, clapwrap::demoClockOf(self->shared));
+    if (clapwrap::canRunDsp(&self->shared, ctx))
+      clapwrap::runDspCtx(self->shared.dsp, ctx, self->shared.paramsBlock, clapwrap::demoClockOf(self->shared));
     writeMidiOut(self, done, n);
     clapwrap::bypassApply(self->shared.bypass, slice, width, n);
     // NaN or infinity on any output port leaves as silence (output_guard.h),
@@ -1180,7 +1229,7 @@ inline Lv2WorkerStatus workerWork(LV2_Handle handle, Lv2WorkerRespondFunction re
   // Rebuilt HERE, where allocating is allowed, into a buffer of its own that
   // travels in the response. run() gets it by swapping two pointers.
   StateBag bag;
-  clapwrap::saveDspState(self->shared.dsp, bag);
+  if (!clapwrap::saveDspState(self->shared.dsp, bag)) return kLv2WorkerErrUnknown; // the interface keeps what it has
   auto* fresh = new Plugin::UiText;
   fresh->json = bagToJson(bag);
   fresh->build = ++self->uiBuilt;
@@ -1398,21 +1447,16 @@ inline const void* extensionData(const char* uri) {
 }
 
 inline const LV2_Descriptor* descriptor() {
-  static char uri[256];
-  static LV2_Descriptor d = {};
-  static bool ready = false;
-  if (!ready) {
-    pluginUri(uri, sizeof(uri));
-    d.URI = uri;
-    d.instantiate = instantiate;
-    d.connect_port = connectPort;
-    d.activate = activate;
-    d.run = run;
-    d.deactivate = deactivate;
-    d.cleanup = cleanup;
-    d.extension_data = extensionData;
-    ready = true;
-  }
+  struct Uri {
+    char text[256];
+  };
+  static const Uri uri = [] { // whole before any thread sees it, as below
+    Uri made = {};
+    pluginUri(made.text, sizeof(made.text));
+    return made;
+  }();
+  static const LV2_Descriptor d = {uri.text, instantiate, connectPort,  activate,
+                                   run,      deactivate,  cleanup,      extensionData};
   return &d;
 }
 

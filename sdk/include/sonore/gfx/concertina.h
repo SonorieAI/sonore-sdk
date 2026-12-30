@@ -231,10 +231,24 @@ public:
   }
 
   void mouseDown(const MouseEvent& e) override {
+    touchedSection_ = -1;
     if (!isEnabled()) return;
     const int index = headerAt(e.position.y);
     if (index < 0) return;
     focusedSection_ = index;
+    // A finger or a pen may be about to scroll what this is in: it has tapped
+    // the header if it is still on it when it lifts.
+    if (e.sourceType != MouseInputSourceType::Mouse) {
+      touchedSection_ = index;
+      return;
+    }
+    setSectionOpen(index, !sections_[(size_t) index].open, true, clockForInput_);
+  }
+
+  void mouseUp(const MouseEvent& e) override {
+    const int index = touchedSection_;
+    touchedSection_ = -1;
+    if (index < 0 || !isEnabled() || !localBounds().contains(e.position) || headerAt(e.position.y) != index) return;
     setSectionOpen(index, !sections_[(size_t) index].open, true, clockForInput_);
   }
 
@@ -405,6 +419,8 @@ private:
   float headerHeight_ = 24.0f;
   int maximumOpen_ = 0;
   int focusedSection_ = -1;
+  /** The header a finger or a pen went down on, until it lifts; else -1. */
+  int touchedSection_ = -1;
   long openCounter_ = 0;
   double clockForInput_ = 0.0;
 };

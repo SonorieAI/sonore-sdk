@@ -101,15 +101,15 @@ make the step inaudible. A plugin whose controls must land on their frame, such
 as a filter sweep or a gate drawn against the grid, sets the descriptor's
 `automationGranularity` to a number of frames, 16 to 64:
 
-- where a host's automation moves a parameter inside a block, the CLAP and
-  VST3 wrappers split the block there and run `process()` once per piece;
+- where a host's automation moves a parameter inside a block, the CLAP, VST3
+  and AUv3 wrappers split the block there and run `process()` once per piece;
 - each piece runs with the values set in its first N frames, so a change lands
   up to N frames early and never late, at any buffer size;
 - splits are at least N frames apart, so automation written every sample costs
   at most one call per N frames.
 
 The DSP needs nothing for it: it is handed shorter blocks, which a host may do
-at any time anyway. AU, LV2 and AAX deliver parameters per block and ignore
+at any time anyway. AUv2, LV2 and AAX deliver parameters per block and ignore
 the setting. The example synth sets 16.
 
 ## State beyond the parameters
@@ -258,6 +258,12 @@ state to undo one turn of a knob, with notes sounding. Return early when the
 file it names is the one you already have loaded; reading it again takes time
 and stops what is playing.
 
+A session can be damaged, so check a number out of the bag before sizing
+anything by it. If `saveState()` or `loadState()` throws, the host is told that
+the session was not saved or not loaded, and after a failed load the parameters
+are what they were. The DSP's own members are its business: build the new table
+first and swap it in at the end, and a load that fails half way changes nothing.
+
 `sonore::StateBag::has()` tells a key that was saved empty from one that was
 never saved.
 
@@ -272,10 +278,14 @@ layout order, so the DSP's `p[i]` is layout entry `i`. The showcase example
 (`sdk/examples/showcase/plugin.cpp`) is built this way, and its editor binds
 widgets with the APVTS attachments.
 
-A listener may set other parameters, as a mode that resets a gain does. If yours
-do, save `copyState()` in `saveState()` and call `replaceState()` from
-`loadState()`: a session or a preset then keeps every value it was saved with,
-whatever the listeners answer.
+A listener may set other parameters, as a mode that resets a gain does. A
+session or a preset still keeps every value it was saved with, whatever the
+listeners answer: an editor connected with `gfx::hostLinkFrom(host)` is told
+that a state was loaded, and `replaceState()` in your `loadState()`, with what
+`copyState()` saved, does the same. If you call `dispatchPendingChanges()` with
+no host connected, or fill in a `HostLink` of your own without `stateLoads`, use
+`replaceState()`. An LV2 editor sees only the control ports and cannot be told:
+there a listener may still reset a value that the load left where it was.
 
 ```cpp
 // test-run

@@ -478,7 +478,7 @@ private:
     if (!cached) portColumns(ainv, localCol, localK);
     const double (*col)[kDim] = cached ? colCache_ : localCol;
     const double (*k)[MaxPorts] = cached ? kCache_ : localK;
-    double p0[MaxPorts];
+    double p0[MaxPorts] = {}; // set below as far as it is read, which gcc does not see
     double ab[kDim];
     for (int i = 0; i < kDim; ++i) {
       double s = 0.0;

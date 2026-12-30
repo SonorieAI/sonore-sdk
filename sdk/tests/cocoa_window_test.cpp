@@ -607,6 +607,43 @@ static void testDragOut() {
     check(source.calls == 1 && source.taken == (round != 1), "then whether it was taken, once");
     msg<void>(g_items, sel("release"));
   }
+  {
+    // One that was a drag inside the window first, over a row of its list.
+    struct Listed : ClipSource {
+      void mouseDrag(const MouseEvent& e) override {
+        MouseRouter* r = routerFor(this);
+        if (r && !r->isDragging() && !began) r->startDrag("clip", this, e.rootPosition);
+        else ClipSource::mouseDrag(e);
+      }
+    } listed;
+    struct Row : Component {
+      int exits = 0, drops = 0;
+      bool isInterestedInDrag(const DragSource&) override { return true; }
+      void itemDragExit(const DragSource&) override { ++exits; }
+      void itemDropped(const DragSource&, Point) override { ++drops; }
+    } row;
+    Component tree;
+    listed.words = "clip";
+    tree.addChild(&listed);
+    tree.addChild(&row);
+    NativeWindowCocoa peer;
+    peer.open(host.view, tree, 300, 200);
+    listed.setBounds({0, 0, 100, 200});
+    row.setBounds({100, 0, 200, 200});
+    id view = (id) peer.handle();
+    g_items = g_dragSource = nullptr;
+    msg<void>(view, sel("mouseDown:"), host.mouse(1, 50.0, 50.0, 0));
+    msg<void>(view, sel("mouseDragged:"), host.mouse(6, 150.0, 60.0, 0));
+    msg<void>(view, sel("mouseDragged:"), host.mouse(6, 160.0, 60.0, 0));
+    check(g_dragSource && row.exits == 1 && row.drops == 0 && listed.ups == 1,
+          "a drag inside the window that goes out of it is not dropped where it was");
+    if (g_dragSource)
+      msg<void>(g_dragSource, sel("draggingSession:endedAtPoint:operation:"), (id) nullptr, Point2{900.0, 500.0}, 0ul);
+    if (g_items) msg<void>(g_items, sel("release"));
+    peer.close();
+    tree.removeChild(&listed);
+    tree.removeChild(&row);
+  }
   int calls = 0;
   const auto counted = [&](bool) { ++calls; };
   check(!performExternalDragDropOfFiles({one}, counted) && !performExternalDragDropOfText("x", counted) && calls == 0,
@@ -646,6 +683,25 @@ static void testPopup() {
     popup.close();
     if (round == 0) check(dismissed == 0, "and nothing is said when its owner does");
   }
+
+  // The screens have changed since the editor opened: the list is still one,
+  // far from the control and from any screen there is.
+  Display before;
+  before.bounds = before.workArea = sonore::gfx::Rect(-20000.0f, -20000.0f, 200.0f, 150.0f);
+  before.isMain = true;
+  Displays::set({before});
+  const Rect2 main = rectOf(msg<id>(msg<id>(cls("NSScreen"), sel("screens")), sel("objectAtIndex:"), 0ul), "frame");
+  const int x = (int) (main.size.width / 2.0), y = (int) (main.size.height / 2.0);
+  PopupMenu menu;
+  menu.addItem(1, "Sine");
+  PopupWindow after;
+  after.show(menu, Font(), (float) x, (float) y, 24.0f, 0.0f, 0.0f, [](int) {});
+  Rect2 frame{};
+  if (after.isOpen()) frame = rectOf(msg<id>((id) after.handle(), sel("window")), "frame");
+  const int atX = (int) frame.origin.x;
+  const int atY = (int) (main.origin.y + main.size.height - frame.origin.y - frame.size.height);
+  check(after.isOpen() && atX == x && atY == y + 24, "the first menu after the screens change opens under its control");
+  after.close();
 }
 
 static BOOL g_retina = NO;

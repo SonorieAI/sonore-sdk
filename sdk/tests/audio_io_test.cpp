@@ -53,6 +53,7 @@
 #include <sonore/system_audio_format.h>
 #include <sonore/system_volume.h>
 #include <sonore/thumbnail_cache.h>
+#include <sonore/waveform.h>
 
 #include "mp4_files.h"
 #include "temp_path.h"
@@ -69,6 +70,8 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -107,6 +110,14 @@ void section(const char* name) {
   std::printf("\n── %s ──\n", name);
   std::fflush(stdout);
 }
+
+/** Whether a thumbnail still has the call that took channels before frames. */
+template <typename Thumbnail, typename = void>
+struct TakesChannelsFirst : std::false_type {};
+template <typename Thumbnail>
+struct TakesChannelsFirst<
+    Thumbnail, std::void_t<decltype(std::declval<Thumbnail&>().buildInterleaved((const float*) nullptr, 2u, 100u, 10u))>>
+    : std::true_type {};
 
 std::string g_self; // this executable, which doubles as the fake encoder
 
@@ -1591,7 +1602,7 @@ void testThumbnailCache() {
 
   section("AudioThumbnail: built from interleaved audio, as from planar");
   {
-    // buildInterleaved takes a decoded file's samples as they come. Its
+    // buildFromInterleaved takes a decoded file's samples as they come. Its
     // buckets must be build()'s on the channels pulled apart, to the bit:
     // the same samples in the same order, NaN, infinities, -0.0 and more
     // buckets than frames included, in mono, stereo and three channels.
@@ -1620,7 +1631,7 @@ void testThumbnailCache() {
           for (auto& p : planar) pointers.push_back(p.data());
           AudioThumbnail a, b;
           a.build(pointers.data(), channels, frames, buckets);
-          b.buildInterleaved(interleaved.data(), channels, frames, buckets);
+          b.buildFromInterleaved(interleaved.data(), frames, channels, buckets);
           std::vector<uint8_t> x, y;
           a.saveTo(x);
           b.saveTo(y);
@@ -1628,11 +1639,24 @@ void testThumbnailCache() {
           if (x == y && a == b && b.numBuckets() == a.numBuckets()) ++same;
         }
     char line[128];
-    std::snprintf(line, sizeof(line), "buildInterleaved == build, byte for byte, in %d of %d cases", same, cases);
+    std::snprintf(line, sizeof(line), "buildFromInterleaved == build, byte for byte, in %d of %d cases", same, cases);
     check(same == cases, line);
     AudioThumbnail empty = thumbOf(220.0, 10);
-    empty.buildInterleaved(nullptr, 2, 100, 10);
+    empty.buildFromInterleaved(nullptr, 100, 2, 10);
     check(empty.empty() && empty.numBuckets() == 0, "no samples: an empty thumbnail, as build gives");
+
+    // The counts in WaveformPeaks' order. They were the other way round, and
+    // its arguments made a picture of 1000 channels, two buckets each. The old
+    // name is gone with the old order, so that no call changes its meaning.
+    static_assert(!TakesChannelsFirst<AudioThumbnail>::value, "buildInterleaved is gone");
+    const std::vector<float> stereo(1000 * 2, 0.25f);
+    sonore::WaveformPeaks peaks;
+    AudioThumbnail thumb;
+    peaks.build(stereo.data(), 1000, 2, 80);
+    thumb.buildFromInterleaved(stereo.data(), 1000, 2, 80);
+    check(peaks.numChannels() == 2 && peaks.numBuckets() == 80 && thumb.numChannels() == 2 &&
+              thumb.numBuckets() == 80,
+          "the arguments of WaveformPeaks::build() make the same picture");
   }
 
   section("AudioThumbnailCache: a byte budget, least recently used out first");

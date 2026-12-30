@@ -20,6 +20,7 @@
 #include <sstream>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <cstdlib>
 #include <string>
@@ -434,6 +435,55 @@ static void testOscillator() {
     std::snprintf(tmsg, sizeof(tmsg), "Oscillator::triangle is centred: mean %.3f (was ~+0.83 "
                   "with the DC bug), peak %.2f", triMean, triPeak);
     check(std::fabs(triMean) < 0.05 && triPeak <= 1.2, tmsg);
+  }
+
+  // ...and centred from the FIRST cycle, not only once settled: the integrator
+  // began at 0, where a triangle at phase 0 is at -1, and every note started
+  // with a peak of 1.77 around a mean of 0.78.
+  {
+    const auto firstCycle = [&](sonore::Oscillator& osc, double hz, double* mean, double* peak) {
+      const int cycle = (int) (sr / hz + 0.5);
+      double sum = 0.0;
+      for (int i = 0; i < cycle; ++i) {
+        const double v = osc.triangle();
+        sum += v;
+        *peak = std::fmax(*peak, std::fabs(v));
+      }
+      *mean = std::fmax(*mean, std::fabs(sum / cycle));
+    };
+    double mean = 0.0, peak = 0.0;
+    for (const double hz : {41.2, 440.0, 3520.0})
+      for (const float from : {0.0f, 0.25f, 0.6f}) {
+        sonore::Oscillator osc;
+        osc.setSampleRate((float) sr);
+        osc.setFreq((float) hz);
+        osc.reset(from);
+        firstCycle(osc, hz, &mean, &peak);
+      }
+    char tmsg[170];
+    std::snprintf(tmsg, sizeof(tmsg), "a triangle's first cycle after reset() is centred too: mean "
+                  "%.3f at worst, peak %.2f", mean, peak);
+    check(mean < 0.03 && peak <= 1.0, tmsg);
+
+    // The same for a voice that comes to the triangle from another shape: the
+    // integrator still held where the last triangle had left it.
+    mean = peak = 0.0;
+    for (int k = 0; k < 40; ++k) {
+      sonore::Oscillator osc;
+      osc.setSampleRate((float) sr);
+      osc.setFreq(300.0f);
+      for (int i = 0; i < 500; ++i) osc.triangle();
+      for (int i = 0; i < 1000 + 4 * k; ++i) osc.saw();
+      firstCycle(osc, 300.0, &mean, &peak);
+    }
+    std::snprintf(tmsg, sizeof(tmsg), "...and after a change of shape: mean %.3f at worst, peak %.2f",
+                  mean, peak);
+    check(mean < 0.03 && peak <= 1.0, tmsg);
+
+    sonore::Oscillator still;
+    still.setFreq(0.0f);
+    still.reset();
+    check(still.triangle() == 0.0f, "a triangle with no frequency yet is silent");
   }
 
   // polyBLEP is the whole reason the aliasing gate can pass on a synth: at a
@@ -1469,6 +1519,12 @@ struct StartsNote : std::false_type {};
 template <typename Voices, typename Velocity>
 struct StartsNote<Voices, Velocity, std::void_t<decltype(std::declval<Voices&>().noteOn(60, std::declval<Velocity>(), 0))>>
     : std::true_type {};
+
+/** Whether a VoiceManager could start this with a key number. */
+template <typename Voice, typename = void>
+struct IsVoice : std::false_type {};
+template <typename Voice>
+struct IsVoice<Voice, std::void_t<decltype(std::declval<Voice&>().noteOn(60, 1.0f))>> : std::true_type {};
 
 /** Whether MidiMessage::noteOn() and noteOff() take a velocity of this type. */
 template <typename Velocity, typename = void>
@@ -2582,6 +2638,31 @@ static void testNoteModulation() {
   }
   check(count == sonore::ParamModBuffer::kMaxEvents && last == 0.75f,
         "a full modulation buffer keeps the last amount sent to an address rather than dropping it");
+
+  // A note that starts when the buffer is full of other notes' steps, and is
+  // given its amount once: it was dropped, and the note played without it.
+  buffer.clear();
+  sonore::ParamModBuffer::Entry step;
+  for (int i = 0; i < 200; ++i) {
+    step.noteId = i % 7;
+    step.amount = (float) i;
+    step.samplePosition = i * 5;
+    buffer.addEvent(step);
+  }
+  step.noteId = 50;
+  step.amount = -3.0f;
+  step.samplePosition = 990;
+  buffer.addEvent(step);
+  float amounts[8] = {};
+  int at = -1;
+  for (const auto& e : buffer) {
+    if (e.noteId == 50) at = e.samplePosition;
+    amounts[e.noteId == 50 ? 7 : e.noteId] = e.amount;
+  }
+  bool latest = at == 990 && amounts[7] == -3.0f;
+  for (int i = 193; i < 200; ++i) latest = latest && amounts[i % 7] == (float) i;
+  check(latest && buffer.getNumEvents() == sonore::ParamModBuffer::kMaxEvents,
+        "...and a new note's first amount goes in for a step of another's, which still ends on its last");
 }
 
 static void testVoiceAddressing() {
@@ -9157,6 +9238,62 @@ static void testStreamedSampler() {
     return out;
   };
 
+  // ── A sample that says another channel count than its file has ────────────
+  //
+  // The streamer writes the file's frames. With a smaller count in the
+  // SampleData the voice had made its buffers too small, and wrote past them.
+  {
+    const char* widePath = tempPath("sonore-voice-wide.wav");
+    const char* thinPath = tempPath("sonore-voice-thin.wav");
+    constexpr uint32_t kLong = 40000; // past the start the voice keeps
+    std::vector<float> wide((size_t) kLong * 6), thin((size_t) kLong);
+    for (uint32_t i = 0; i < kLong; ++i) {
+      for (uint32_t c = 0; c < 6; ++c) wide[(size_t) i * 6 + c] = (float) (c + 1) * 0.1f;
+      thin[i] = 0.75f;
+    }
+    bool ok = sonore::writeWav(widePath, wide.data(), kLong, 6, 48000) &&
+              sonore::writeWav(thinPath, thin.data(), kLong, 1, 48000);
+    SampleStreamer streamer;
+    ok = ok && streamer.open(widePath);
+    streamer.seek(0);
+    SampleData data;
+    data.streamer = &streamer;
+    data.numFrames = kLong;
+    data.numChannels = 1;
+    data.looping = true;
+    data.loopStart = 20000;
+    data.loopEnd = 30000;
+    SampleVoice voice;
+    voice.setSampleRate(48000.0);
+    voice.setSample(&data);
+    const auto holds = [&](float left, float right) { // what it plays, from its start and on through the loop
+      voice.noteOn(60);
+      const std::vector<float> out = renderVoice(voice, &streamer, 36000);
+      for (size_t i = 100; i < 36000; ++i)
+        if (std::fabs(out[i * 2] - left) > 1e-3f || std::fabs(out[i * 2 + 1] - right) > 1e-3f) return false;
+      return true;
+    };
+    ok = ok && holds(0.1f, 0.1f);
+    check(ok, "a streamed sample that says one channel of a file with six plays the first, in both");
+    data.numChannels = 2;
+    voice.setSample(&data);
+    check(ok && holds(0.1f, 0.2f), "...and one that says two plays the first two");
+
+    // Another file in the same streamer, and setSample() not called for it.
+    ok = ok && streamer.open(thinPath);
+    streamer.seek(0);
+    check(ok && holds(0.75f, 0.75f), "a mono file opened after it plays in both, though the sample says two");
+    voice.setSample(&data);
+    ok = ok && streamer.open(widePath);
+    streamer.seek(0);
+    check(ok && holds(0.0f, 0.0f), "a file with more channels than the voice has room for is silent");
+    voice.setSample(&data);
+    check(ok && holds(0.1f, 0.2f), "...until setSample() makes the room");
+    streamer.close();
+    std::remove(widePath);
+    std::remove(thinPath);
+  }
+
   // ── One-shot, played back at its own pitch ────────────────────────────────
   {
     SampleData resident;
@@ -9197,6 +9334,141 @@ static void testStreamedSampler() {
                 frames, worst, (unsigned long long) streamer.underrunFrames());
     check(worst == 0.0, "a voice playing from disk sounds identical to one playing from memory");
     check(streamer.underrunFrames() == 0, "…without underrunning");
+  }
+
+  // ── A worker that is late ─────────────────────────────────────────────────
+  //
+  // Every tap of every channel asked for the missing frames again, a thousand
+  // at a time: the voice took seven times as long as one that plays, and the
+  // counter went up by 145,408 for each frame that was silent.
+  {
+    SampleData resident;
+    resident.interleaved = source.data();
+    resident.numFrames = kFrames;
+    resident.numChannels = 2;
+    resident.sampleRate = 48000.0;
+    resident.rootNote = 60;
+    SampleStreamer streamer;
+    streamer.open(kPath);
+    SampleData streamed = resident;
+    streamed.interleaved = nullptr;
+    streamed.streamer = &streamer;
+
+    SampleVoice a, b;
+    a.setSampleRate(48000.0);
+    b.setSampleRate(48000.0);
+    a.setSample(&resident);
+    b.setSample(&streamed);
+    a.noteOn(72);
+    b.noteOn(72);
+    // Past the start of the file, which the voice keeps: frame 18000.
+    renderVoice(a, nullptr, 9500);
+    renderVoice(b, nullptr, 9000);
+    const unsigned long long before = streamer.underrunFrames();
+    double heard = 0.0;
+    for (const float y : renderVoice(b, nullptr, 500)) heard += std::fabs((double) y);
+    char late[170];
+    std::snprintf(late, sizeof(late), "a voice whose frames are not there is silent, and 500 frames of "
+                  "that are %llu underruns", (unsigned long long) streamer.underrunFrames() - before);
+    check(heard == 0.0 && streamer.underrunFrames() == before + 500, late);
+
+    // What was missing is not missing for longer than it is: the first frame
+    // after the worker has caught up plays, and so does a note started again
+    // before the voice had moved on.
+    streamer.service((uint64_t) b.position());
+    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500) && streamer.underrunFrames() == before + 500,
+          "...and it plays from the first frame after the worker has caught up");
+    SampleStreamer again;
+    again.open(kPath);
+    streamed.streamer = &again;
+    b.setSample(&streamed);
+    a.noteOn(67);
+    b.noteOn(67);
+    while (b.position() < 18000.0) b.advance();
+    const float missed = b.renderChannel(0);
+    again.seek(0);
+    b.noteOn(67);
+    check(missed == 0.0f && renderVoice(a, nullptr, 14000) == renderVoice(b, nullptr, 14000) &&
+              again.underrunFrames() == 1,
+          "...as does a note started again once it has");
+
+    // A closed file has no frames at all, which is not the end of the file.
+    again.close();
+    b.setSample(&streamed);
+    b.noteOn(67);
+    renderVoice(b, nullptr, 20);
+    check(again.underrunFrames() == 21, "...and a voice whose file was closed is counted, not only silent");
+  }
+
+  // ── A voice used again after a long note ──────────────────────────────────
+  //
+  // The window has left the start of the file by then, or is held over a loop
+  // further in, and the worker takes a while to hear of the new note and read
+  // its way back. The note played nothing until it had, and came in with a
+  // click in the middle of the wave.
+  for (const bool looping : {false, true}) {
+    SampleData resident;
+    resident.interleaved = source.data();
+    resident.numFrames = kFrames;
+    resident.numChannels = 2;
+    resident.sampleRate = 48000.0;
+    resident.rootNote = 60;
+    resident.looping = looping;
+    resident.loopStart = 40000;
+    resident.loopEnd = 90000;
+    SampleStreamer streamer;
+    streamer.open(kPath);
+    if (looping) streamer.setLoop(resident.loopStart, resident.loopEnd);
+    SampleData streamed = resident;
+    streamed.interleaved = nullptr;
+    streamed.streamer = &streamer;
+    SampleVoice a, b;
+    a.setSampleRate(48000.0);
+    b.setSampleRate(48000.0);
+    a.setSample(&resident);
+    b.setSample(&streamed);
+    streamer.seek(0);
+    bool same = true;
+    for (const int note : {60, 72, 67}) {
+      a.noteOn(note);
+      b.noteOn(note);
+      // The worker comes by only 40 ms into the note.
+      same = same && renderVoice(a, nullptr, 2000) == renderVoice(b, nullptr, 2000);
+      streamer.service((uint64_t) b.position());
+      same = same && renderVoice(a, nullptr, 56000) == renderVoice(b, &streamer, 56000);
+    }
+    char msg[180];
+    std::snprintf(msg, sizeof(msg), "a streamed voice used again after a long note%s plays from its first frame (%llu underrun)",
+                  looping ? " in a loop" : "", (unsigned long long) streamer.underrunFrames());
+    check(same && streamer.underrunFrames() == 0, msg);
+
+    // Another file, shorter than what the voice keeps, then given to it anew.
+    const char* kShort = tempPath("sonore-voice-short.wav");
+    std::vector<float> other(900 * 2);
+    for (size_t i = 0; i < other.size(); ++i) other[i] = (float) i / 2000.0f;
+    check(sonore::writeWav(kShort, other.data(), 900, 2, 48000) && streamer.open(kShort), "...then a short file");
+    resident.interleaved = other.data();
+    resident.numFrames = streamed.numFrames = 900;
+    resident.looping = streamed.looping = false;
+    a.setSample(&resident);
+    streamer.clearLoop();
+    // Before it is given to the voice anew: from the window, and not from the
+    // start the voice kept of the file before.
+    streamer.seek(0);
+    a.noteOn(64);
+    b.noteOn(64);
+    check(renderVoice(a, nullptr, 500) == renderVoice(b, nullptr, 500), "...plays, and not the start of the one before");
+    b.setSample(&streamed);
+    a.noteOn(64);
+    b.noteOn(64);
+    check(renderVoice(a, nullptr, 2000) == renderVoice(b, &streamer, 2000) && !b.isActive(),
+          "...is played to its end, and nothing of the file before it");
+    streamer.close();
+    b.noteOn(64);
+    double after = 0.0;
+    for (const float y : renderVoice(b, nullptr, 100)) after += std::fabs((double) y);
+    check(after == 0.0, "...and once it is closed, a note is silent");
+    std::remove(kShort);
   }
 
   // ── Transposed, so the read is not one frame per frame ────────────────────
@@ -9827,6 +10099,61 @@ static void testSampleStreaming() {
     check(got == 100, "a read past the end returns what the file had");
     check(streamer.underrunFrames() == 0,
           "and running out of recording is not counted as an underrun");
+  }
+
+  // ── A read that fails, and a disk that comes back ─────────────────────────
+  //
+  // The window took what a read brought and never asked for the rest, so one
+  // read that failed was silence for good in a sample shorter than the
+  // window. The file is cut short here while it is open, and then whole again.
+  {
+    const char* cutPath = tempPath("sonore-stream-cut.wav");
+    std::vector<char> bytes;
+    const auto holds = [&](size_t frames) { // the file, cut to so many of its frames
+      std::ofstream out(cutPath, std::ios::binary | std::ios::trunc);
+      out.write(bytes.data(), (std::streamsize) (bytes.size() - (110000 - frames) * 2 * sizeof(float)));
+    };
+    WavData disk;
+    bool ok = sonore::writeWav(cutPath, whole.samples.data(), 110000, 2, 48000) && readAudioFile(cutPath, &disk);
+    {
+      std::ifstream in(cutPath, std::ios::binary);
+      bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const auto served = [&](SampleStreamer& s, uint64_t from, size_t count) {
+      std::vector<float> got(count * 2);
+      const size_t n = s.read(from, got.data(), count);
+      for (size_t i = 0; i < n * 2; ++i)
+        if (got[i] != disk.samples[(size_t) from * 2 + i]) return (size_t) 0;
+      return n;
+    };
+
+    SampleStreamer streamer;
+    ok = ok && streamer.open(cutPath);
+    holds(20000);
+    streamer.seek(0);
+    for (int i = 0; i < 100; ++i) streamer.service(64 * (uint64_t) i);
+    const size_t cut = served(streamer, 0, 65536);
+    holds(110000);
+    streamer.service(0); // the next note
+    const size_t after = served(streamer, 0, 65536);
+    char msg[200];
+    std::snprintf(msg, sizeof(msg), "a read that came back short is made good by the next note "
+                  "(%zu frames in the window, then %zu)", cut, after);
+    check(ok && cut < 65536 && after == 65536, msg);
+
+    // And the frames held past a loop that ends near its window.
+    streamer.setLoop(40000, 98000);
+    streamer.service(33100); // slides: the window is now 32768 to 98304
+    holds(98304);
+    streamer.service(40000); // in the loop, with little or nothing to be had past the window
+    const size_t few = served(streamer, 98304, SampleStreamer::kTailFrames);
+    holds(110000);
+    for (int i = 1; i < 4; ++i) streamer.service(40000 + 64 * (uint64_t) i);
+    check(streamer.isPinned() && few < SampleStreamer::kTailFrames &&
+              served(streamer, 98304, SampleStreamer::kTailFrames) == SampleStreamer::kTailFrames,
+          "...and so are the frames past a loop's window");
+    streamer.close();
+    std::remove(cutPath);
   }
 
   {
@@ -11584,19 +11911,29 @@ static void testInterpolation() {
   // Its 513 rows of Kaiser-windowed sinc were built on the first read, and
   // the first read is the first audio block: thousands of Bessel series and
   // sin() calls, behind a static-initialisation guard, inside the callback.
-  // Constructing the interpolator now builds it. A width no other test uses,
-  // so the table is fresh here; the first block must cost a small part of
+  // Constructing the interpolator now builds it. Widths no other test uses,
+  // so each table is fresh here; the first block must cost a small part of
   // what the construction did, which it cannot if the table is still to come.
+  // The best of three: a busy machine may stop the program in any one block.
   {
     using Clock = std::chrono::steady_clock;
-    const auto t0 = Clock::now();
-    WindowedSincInterpolator<11> fresh;
-    const auto t1 = Clock::now();
-    std::vector<float> in(160, 0.25f), out(64, 0.0f);
-    fresh.process(1.5, in.data(), out.data(), 64);
-    const auto t2 = Clock::now();
-    const double constructUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
-    const double firstBlockUs = std::chrono::duration<double, std::micro>(t2 - t1).count();
+    double constructUs = 0.0, firstBlockUs = 1.0;
+    const auto time = [&](auto make) {
+      std::vector<float> in(160, 0.25f), out(64, 0.0f);
+      const auto t0 = Clock::now();
+      auto fresh = make();
+      const auto t1 = Clock::now();
+      fresh.process(1.5, in.data(), out.data(), 64);
+      const auto t2 = Clock::now();
+      const double construct = std::chrono::duration<double, std::micro>(t1 - t0).count();
+      const double block = std::chrono::duration<double, std::micro>(t2 - t1).count();
+      if (construct * firstBlockUs <= constructUs * block) return;
+      constructUs = construct;
+      firstBlockUs = block;
+    };
+    time([] { return WindowedSincInterpolator<11>(); });
+    time([] { return WindowedSincInterpolator<13>(); });
+    time([] { return WindowedSincInterpolator<14>(); });
     char line[200];
     std::snprintf(line, sizeof(line), "a windowed-sinc interpolator's first block builds no table "
                   "(construction %.0f us, first block %.1f us)", constructUs, firstBlockUs);
@@ -12971,6 +13308,13 @@ static void testImpulseResponse() {
 // Folding 5.1 into stereo is not a matter of taste: ITU-R BS.775 puts centre
 // and surrounds in at -3 dB, and the single most common mistake is summing the
 // LFE into the mains. Both are checked directly.
+
+/** Whether a matrix still has the calls that took the output first. */
+template <typename Matrix, typename = void>
+struct HasMatrixCells : std::false_type {};
+template <typename Matrix>
+struct HasMatrixCells<Matrix, std::void_t<decltype(std::declval<Matrix&>().setGain(0, 0, 1.0f))>> : std::true_type {};
+
 static void testChannelMatrix() {
   using namespace sonore;
 
@@ -12986,17 +13330,17 @@ static void testChannelMatrix() {
     m.buildFromRoles(sixRoles, six, twoRoles, two);
     const float k = 0.70794578f;
 
-    check(m.getGain(0, 0) == 1.0f && m.getGain(1, 1) == 1.0f,
+    check(m.routeGain(0, 0) == 1.0f && m.routeGain(1, 1) == 1.0f,
           "front left and right pass straight through at unity");
-    check(std::fabs(m.getGain(0, 2) - k) < 1e-5f && std::fabs(m.getGain(1, 2) - k) < 1e-5f,
+    check(std::fabs(m.routeGain(2, 0) - k) < 1e-5f && std::fabs(m.routeGain(2, 1) - k) < 1e-5f,
           "centre splits across both at -3 dB, so the middle does not gain 3 dB");
-    check(std::fabs(m.getGain(0, 4) - k) < 1e-5f && m.getGain(1, 4) == 0.0f,
+    check(std::fabs(m.routeGain(4, 0) - k) < 1e-5f && m.routeGain(4, 1) == 0.0f,
           "the left surround folds LEFT only, not into both");
-    check(std::fabs(m.getGain(1, 5) - k) < 1e-5f && m.getGain(0, 5) == 0.0f,
+    check(std::fabs(m.routeGain(5, 1) - k) < 1e-5f && m.routeGain(5, 0) == 0.0f,
           "...and the right surround right only");
 
     // The one everybody gets wrong.
-    check(m.getGain(0, 3) == 0.0f && m.getGain(1, 3) == 0.0f,
+    check(m.routeGain(3, 0) == 0.0f && m.routeGain(3, 1) == 0.0f,
           "the LFE is NOT folded into the mains, which is where downmixes turn to mud");
   }
 
@@ -13004,8 +13348,8 @@ static void testChannelMatrix() {
   {
     ChannelMatrix m;
     m.buildFromRoles(oneRole, one, twoRoles, two);
-    check(std::fabs(m.getGain(0, 0) - 0.70794578f) < 1e-5f &&
-              std::fabs(m.getGain(1, 0) - 0.70794578f) < 1e-5f,
+    check(std::fabs(m.routeGain(0, 0) - 0.70794578f) < 1e-5f &&
+              std::fabs(m.routeGain(0, 1) - 0.70794578f) < 1e-5f,
           "a mono source spreads to both sides at -3 dB, not at unity into each");
   }
 
@@ -13017,15 +13361,15 @@ static void testChannelMatrix() {
     m.buildFromRoles(oneRole, one, sixRoles, six);
     char line[200];
     std::snprintf(line, sizeof(line), "a mono source into 5.1 goes to the centre alone "
-                  "(C %.3f, L %.3f, R %.3f)", m.getGain(2, 0), m.getGain(0, 0), m.getGain(1, 0));
-    check(m.getGain(2, 0) == 1.0f && m.getGain(0, 0) == 0.0f && m.getGain(1, 0) == 0.0f, line);
+                  "(C %.3f, L %.3f, R %.3f)", m.routeGain(0, 2), m.routeGain(0, 0), m.routeGain(0, 1));
+    check(m.routeGain(0, 2) == 1.0f && m.routeGain(0, 0) == 0.0f && m.routeGain(0, 1) == 0.0f, line);
   }
 
   // Stereo -> mono: both sides fold in, and neither is lost.
   {
     ChannelMatrix m;
     m.buildFromRoles(twoRoles, two, oneRole, one);
-    check(m.getGain(0, 0) > 0.0f && m.getGain(0, 1) > 0.0f,
+    check(m.routeGain(0, 0) > 0.0f && m.routeGain(1, 0) > 0.0f,
           "folding stereo to mono keeps BOTH sides");
   }
 
@@ -13063,8 +13407,8 @@ static void testChannelMatrix() {
   {
     ChannelMatrix swap;
     swap.setSize(2, 2);
-    swap.setGain(0, 1, 1.0f); // out0 = in1
-    swap.setGain(1, 0, 1.0f); // out1 = in0
+    swap.setRoute(1, 0, 1.0f); // out0 = in1
+    swap.setRoute(0, 1, 1.0f); // out1 = in0
 
     float l[2] = {1.0f, 1.0f};
     float r[2] = {2.0f, 2.0f};
@@ -13074,6 +13418,26 @@ static void testChannelMatrix() {
     swap.process(block, scratch);
     check(l[0] == 2.0f && r[0] == 1.0f,
           "a swap really swaps, rather than copying one channel over both");
+  }
+
+  // A route is input, then output, as setSize() has them. The gains were set
+  // output first, all of them size_t: "input 2 into output 0" went to a third
+  // output that is not there, and the dialogue was gone without a word.
+  {
+    static_assert(!HasMatrixCells<ChannelMatrix>::value, "the calls that took the output first are gone");
+    ChannelMatrix m;
+    m.setSize(3, 2);
+    m.setRoute(0, 0, 1.0f);
+    m.setRoute(1, 1, 1.0f);
+    m.setRoute(2, 0, 0.7f);
+    m.setRoute(2, 1, 0.6f);
+    float l[1] = {}, r[1] = {}, c[1] = {1.0f};
+    float* channels[3] = {l, r, c};
+    AudioBlock<float> block(channels, 3, 1);
+    float scratch[8];
+    m.process(block, scratch);
+    check(l[0] == 0.7f && r[0] == 0.6f, "a centre routed into left and right is heard in both");
+    check(m.routeGain(2, 1) == 0.6f && m.routeGain(1, 2) == 0.0f, "...and is read back the way it was set");
   }
 }
 
@@ -13345,6 +13709,48 @@ static void testSampler() {
     std::snprintf(line, sizeof(line), "ten fingers end a crowded block on the pressure they last sent (%.3f of 0.76 at least, %d events)",
                   low, out.getNumEvents());
     check(low > 0.75f && out.getNumEvents() == sonore::NoteExpressionBuffer::kMaxEvents, line);
+  }
+  // A note struck in such a block is told its bend once, at its note-on. It
+  // was dropped, and the note stayed out of tune with the chord for as long as
+  // it lasted. The same for a key struck again: with no id, the bend went into
+  // an entry from before the note-on, where only the note before heard it.
+  for (const bool again : {false, true}) {
+    sonore::MidiBuffer in;
+    sonore::MpeDecoder mpe;
+    sonore::NoteExpressionBuffer out;
+    for (int k = 0; k < 10; ++k) in.addEvent(sonore::MidiMessage::noteOn(0, 36 + k, 90), 0);
+    for (int i = 1; i <= 24; ++i) in.addEvent(sonore::MidiMessage::pitchBend(0, 8192 + i * 300), i * 40);
+    const int key = again ? 40 : 60, struck = 980;
+    if (again) in.addEvent(sonore::MidiMessage::noteOff(0, key), 970);
+    in.addEvent(sonore::MidiMessage::noteOn(0, key, 110), struck);
+    mpe.process(in, out);
+    const float want = 24.0f * 300.0f / 8192.0f * 2.0f;
+    float bend[128] = {}, first[128] = {};
+    for (const auto& e : out) {
+      if (e.expression != sonore::kExprTuning || (e.key == key && e.samplePosition < struck)) continue;
+      if (first[e.key] == 0.0f) first[e.key] = e.value;
+      bend[e.key] = e.value;
+    }
+    bool right = std::fabs(bend[key] - want) < 1e-4f;
+    for (int k = 36; k < 46; ++k) right = right && std::fabs(bend[k] - want) < 1e-4f && (k == key || first[k] < 0.1f);
+    check(right && out.getNumEvents() == sonore::NoteExpressionBuffer::kMaxEvents,
+          again ? "a key struck again in a crowded block starts with the wheel where it is"
+                : "a note struck in a crowded block starts with the wheel where it is, and the chord keeps its first step");
+  }
+  // Two hundred strikes of one key, a bend each: what gives way is an
+  // earlier strike's, not the last one's.
+  {
+    sonore::MidiBuffer in;
+    sonore::MpeDecoder mpe;
+    sonore::NoteExpressionBuffer out;
+    for (int i = 0; i < 200; ++i) {
+      in.addEvent(sonore::MidiMessage::pitchBend(0, 8192 + 20 * (i + 1)), i * 5);
+      in.addEvent(sonore::MidiMessage::noteOn(0, 60, 100), i * 5);
+    }
+    mpe.process(in, out);
+    const auto& last = out.end()[-1];
+    check(last.samplePosition == 995 && std::fabs(last.value - 4000.0f / 8192.0f * 2.0f) < 1e-4f,
+          "...and so does the last of two hundred strikes of one key");
   }
 }
 
@@ -31710,6 +32116,12 @@ static void testCommands() {
           "and a named key describes itself by name");
     check(Shortcut::fromKeyCode(KeyPress::Left, true, false, true).describe() == "Ctrl+Alt+Left",
           "with its modifiers in a fixed order, so two readouts never disagree");
+    check(Shortcut::fromCharacter(0xF6, true).describe() == "Ctrl+\xC3\xB6" &&
+              Shortcut::fromCharacter(0x444, true).describe() == "Ctrl+\xD1\x84" &&
+              Shortcut::fromCharacter(0x20AC, false).describe() == "\xE2\x82\xAC" &&
+              Shortcut::fromCharacter(0x1F3B5, false).describe() == "\xF0\x9F\x8E\xB5" &&
+              Shortcut::fromCharacter(0xD800, false).describe() == "?" && Shortcut::fromCharacter(' ', true).describe() == "Ctrl+Space",
+          "a letter past ASCII is shown as itself, in UTF-8, and a space by its name");
   }
 
   // -- A key finds its command --
@@ -36525,7 +36937,7 @@ static void testSynthesis() {
     ks.setSampleRate((float) sr);
     ks.setDecay(1.0f);
     ks.setDamping(0.0f);
-    ks.noteOn(220.0f, 1.0f);
+    ks.pluck(220.0f, 1.0f);
     std::vector<float> out;
     for (int i = 0; i < (int) (sr * 3.0); ++i) out.push_back(ks.render());
     check(allFinite(out), "the string is finite");
@@ -36549,12 +36961,16 @@ static void testSynthesis() {
     check(!ks.isActive(), "…after which it reports itself spent");
   }
 
-  // A voice reused after a note-off must decay like a fresh one. noteOn()
+  // It is plucked in hertz. As noteOn(hz, velocity) it was a voice to a
+  // VoiceManager, whose keys are numbers: middle C sounded at 60 Hz.
+  static_assert(!IsVoice<sonore::KarplusStrong<>>::value, "a string is not taken for a voice that knows keys");
+
+  // A voice reused after a note-off must decay like a fresh one. pluck()
   // never cleared the release flag, so every note after a voice's first
   // note-off rang with the release damping: 78 dB/s where the decay said 37.
   {
     auto decayRate = [&](sonore::KarplusStrong<4096>& ks) {
-      ks.noteOn(880.0f, 1.0f);
+      ks.pluck(880.0f, 1.0f);
       std::vector<float> out((size_t) (sr * 0.8));
       for (auto& v : out) v = ks.render();
       std::vector<float> a(out.begin() + (size_t) (sr * 0.1), out.begin() + (size_t) (sr * 0.2));
@@ -36567,7 +36983,7 @@ static void testSynthesis() {
       k->setDecay(2.0f);
       k->setDamping(0.0f);
     }
-    reused.noteOn(880.0f, 1.0f);
+    reused.pluck(880.0f, 1.0f);
     for (int i = 0; i < 4800; ++i) reused.render();
     reused.noteOff(); // the voice's first note ends with a release...
     for (int i = 0; i < 48000; ++i) reused.render();
@@ -36589,7 +37005,7 @@ static void testSynthesis() {
     for (float hz : {880.0f, 1046.5f, 2093.0f, 4186.0f}) {
       sonore::KarplusStrong<4096> held;
       held.setSampleRate((float) sr);
-      held.noteOn(hz, 1.0f);
+      held.pluck(hz, 1.0f);
       double sum = 0.0;
       for (int i = 0; i < (int) (sr * 6.0); ++i) {
         const float y = held.render();
@@ -36604,6 +37020,37 @@ static void testSynthesis() {
     check(worstDc < 1e-4 && ringing == 0, ksl);
   }
 
+  // A pluck is centred. The mean of a burst of 18 samples is far from zero and
+  // went round with it: at the top of a guitar every other pluck was a thump
+  // with an offset of -29 dBFS, the worst ones louder than their note.
+  for (float damping : {0.2f, 1.0f}) {
+    const float hz = damping < 1.0f ? 2637.0f : 440.0f;
+    std::vector<double> offsets;
+    double power = 0.0;
+    auto string = std::make_unique<sonore::KarplusStrong<>>();
+    string->setSampleRate((float) sr);
+    string->setDecay(2.0f);
+    string->setDamping(damping);
+    const int whole = (int) std::lround(std::round(0.02 * hz) * sr / hz); // whole periods, about 20 ms
+    for (int k = 0; k < 200; ++k) {
+      string->pluck(hz, 0.8f);
+      double sum = 0.0;
+      for (int i = 0; i < 240 + whole; ++i) {
+        const float y = string->render();
+        if (i < 240) continue;
+        sum += y;
+        power += (double) y * y / (200.0 * whole);
+      }
+      offsets.push_back(std::fabs(sum / whole));
+    }
+    std::sort(offsets.begin(), offsets.end());
+    const double median = 20.0 * std::log10(offsets[100]), worst = 20.0 * std::log10(offsets[199]);
+    char ksl[200];
+    std::snprintf(ksl, sizeof(ksl), "200 plucks at %.0f Hz start centred (offset %.1f dBFS, %.1f at worst, notes %.1f)",
+                  (double) hz, median, worst, 10.0 * std::log10(power));
+    check(median < -42.0 && worst < -35.0, ksl);
+  }
+
   // ── Karplus-Strong at high rates: every note down to the 20 Hz it accepts ──
   // The string is a delay line one period long, and a 4096-sample line is
   // 47 Hz at 192 kHz: an E1 asked for at 41 Hz sounded at 47, a bass note
@@ -36615,7 +37062,7 @@ static void testSynthesis() {
     string->setSampleRate((float) rate);
     string->setDecay(4.0f);
     string->setDamping(0.0f);
-    string->noteOn((float) want, 1.0f);
+    string->pluck((float) want, 1.0f);
     std::vector<float> out((size_t) (rate * 1.5));
     for (auto& v : out) v = string->render();
     std::vector<float> body(out.begin() + (size_t) (rate * 0.25), out.end());
@@ -37718,6 +38165,56 @@ static void testTape() {
     std::snprintf(l, sizeof(l), "at 192 kHz the head loss matches its closed form from 3 to 10 kHz (worst %.2f dB off)", worst);
     check(worst < 0.3, l);
   }
+
+  // The speed automated at 192 kHz, a new curve on every block. Each took a
+  // cosine for every tap at every point of its grid and a new fit of the
+  // equaliser: twelve times the 128 samples it is measured against here, and
+  // a 64-frame block was over before it was done.
+  {
+    auto tape = std::make_unique<sonore::TapeSaturator>();
+    tape->setSampleRate(192000.0f);
+    sonore::TapeSaturator::Parameters q;
+    int calls = 0;
+    float heard = 0.0f;
+    const double ratio = relativeCost(
+        [&] {
+          q.speedIps = 12.0f + 0.1f * (float) (calls++ % 60);
+          tape->setParameters(q);
+        },
+        [&] {
+          for (int n = 0; n < 128; ++n) heard += tape->process(0.3f * sonore::fastmath::sinTurns((float) n / 128.0f));
+        },
+        5.0);
+    char l[160];
+    std::snprintf(l, sizeof(l), "a tape's speed moves at 192 kHz for the cost of a short block (%.1f times 128 samples)", ratio);
+    check(std::isfinite(heard) && ratio < 5.0, l);
+  }
+
+  // The equaliser's fit is kept while the speed stays in its bucket, and is
+  // another as soon as the rate or the standard is: a machine that has been
+  // through them all is, from its first sample, one that was set so at once.
+  {
+    auto tape = std::make_unique<sonore::TapeSaturator>();
+    bool same = true;
+    for (const float sr : {48000.0f, 96000.0f, 48000.0f})
+      for (const sonore::TapeEq eq : {sonore::TapeEq::NAB, sonore::TapeEq::Off, sonore::TapeEq::NAB,
+                                      sonore::TapeEq::AES, sonore::TapeEq::IEC})
+        for (const float ips : {15.0f, 14.0f, 30.0f, 7.5f, 3.75f}) {
+          sonore::TapeSaturator::Parameters q;
+          q.eq = eq;
+          q.speedIps = ips;
+          tape->setSampleRate(sr); // with what it was set to before
+          tape->setParameters(q);
+          auto fresh = std::make_unique<sonore::TapeSaturator>();
+          fresh->setSampleRate(sr);
+          fresh->setParameters(q);
+          for (int i = 0; i < 300; ++i) {
+            const float x = 0.4f * sonore::fastmath::sinTurns((float) (i % 40) / 40.0f);
+            same = same && tape->process(x) == fresh->process(x);
+          }
+        }
+    check(same, "...and a tape set to another rate, standard or speed is one that was set so from the start");
+  }
 }
 
 // ── Tube stage and tone stack ─────────────────────────────────────────────────
@@ -38057,6 +38554,24 @@ static void testSettingsPastTheMaths() {
         run(4800);
       }
     check(finite, "a Q, gain or range past the maths leaves the dynamic EQ finite");
+    // A shelf at an infinite Q, whose dynamic gain comes by the ones that had
+    // no finite design: a NaN sample here and there.
+    finite = true;
+    for (auto shape : {sonore::DynamicEq<4>::Shape::LowShelf, sonore::DynamicEq<4>::Shape::HighShelf}) {
+      sonore::DynamicEq<4>::Band bad = good;
+      bad.shape = shape;
+      bad.q = INFINITY;
+      eq.setBand(1, bad);
+      run(9600);
+      for (float hz = 20.0f; hz < 20000.0f; hz *= 1.3f)
+        for (float gain = -30.0f; gain <= 30.0f; gain += 2.5f) {
+          double c[5];
+          sonore::eqdetail::designCoefficients(shape, hz, INFINITY, gain, 48000.0f, true, c);
+          for (double k : c) finite = finite && std::isfinite(k);
+        }
+    }
+    eq.setBand(1, {});
+    check(finite, "...and so does an infinite Q on a shelf, at any gain");
     eq.setBand(0, good);
     double energy = 0.0;
     finite = true;
@@ -38572,7 +39087,7 @@ static void testMultibandSplitter() {
     velvet.setSampleRate(48000.0f);
     auto render = [&](std::vector<float>& out) {
       out.clear();
-      string->noteOn(220.0f, 0.8f);
+      string->pluck(220.0f, 0.8f);
       for (int n = 0; n < 24000; ++n) {
         const float x = 0.4f * (float) std::sin(2.0 * kTestPi * 330.0 * n / 48000.0);
         float l = x, r = x;
@@ -38763,7 +39278,7 @@ static void testMultibandSplitter() {
       double energy = 0.0, peak = 0.0;
       const int notes = 16;
       for (int k = 0; k < notes; ++k) {
-        string->noteOn(196.0f, 1.0f);
+        string->pluck(196.0f, 1.0f);
         const int from = (int) (0.02f * rate), to = (int) (0.3f * rate);
         for (int n = 0; n < to; ++n) {
           const float y = string->render();
@@ -38805,6 +39320,66 @@ static void testMultibandSplitter() {
     char l[160];
     std::snprintf(l, sizeof(l), "a Fuzz Face whose knobs are set after its rate starts in silence (peak %.2g)", worst);
     check(worst < 1e-3, l);
+  }
+
+  // The knobs of a circuit pedal turned while it runs, as another preset does.
+  // The fuzz pot carries Q2's bias, and moved in one sample put it out at
+  // +7 dBFS on silence. Under a note each of them was a step: the volume's nine
+  // times the note's own largest, the source's 4, the screamer's drive 13.
+  {
+    using sonore::FuzzFace;
+    using sonore::TubeScreamer;
+    const auto fuzz = [] {
+      auto d = std::make_unique<FuzzFace>();
+      d->setSampleRate(48000.0f);
+      d->setFuzz(0.7f);
+      d->setVolume(0.5f);
+      d->setSourceImpedance(10000.0f);
+      return d;
+    };
+    const auto screamer = [] {
+      auto d = std::make_unique<TubeScreamer>();
+      d->setSampleRate(48000.0f);
+      d->setDrive(0.0f);
+      return d;
+    };
+    double thump = 0.0;
+    for (float to : {1.0f, 0.3f}) {
+      auto d = fuzz();
+      for (int n = 0; n < 24000; ++n) d->process(0.0f);
+      d->setFuzz(to);
+      for (int n = 0; n < 24000; ++n) thump = std::max(thump, (double) std::fabs(d->process(0.0f)));
+    }
+    char l[260];
+    std::snprintf(l, sizeof(l), "a Fuzz Face's fuzz turned on silence does not thump (%.1f dBFS)", 20.0 * std::log10(thump + 1e-12));
+    check(thump < 0.1, l);
+
+    // The largest step over those of the note at the settings before and after;
+    // and where it ends up is where a pedal set there before audio is.
+    double off = 0.0;
+    const auto turned = [&](auto&& make, auto&& turn) {
+      auto moved = make(), there = make();
+      turn(*there);
+      double own = 0.0, step = 0.0, m1 = 0.0, t1 = 0.0;
+      for (int n = 0; n < 96000; ++n) {
+        const float x = 0.02f * (float) std::sin(2.0 * kTestPi * 110.0 * n / 48000.0);
+        if (n == 24000) turn(*moved);
+        const double m = moved->process(x), t = there->process(x);
+        if (n > 12000) (n < 24000 ? own : step) = std::max(n < 24000 ? own : step, std::fabs(m - m1));
+        if (n > 12000) own = std::max(own, std::fabs(t - t1));
+        if (n > 90000) off = std::max(off, std::fabs(m - t));
+        m1 = m;
+        t1 = t;
+      }
+      return step / own;
+    };
+    const double byFuzz = turned(fuzz, [](FuzzFace& d) { d.setFuzz(1.0f); });
+    const double byVolume = turned(fuzz, [](FuzzFace& d) { d.setVolume(1.0f); });
+    const double bySource = turned(fuzz, [](FuzzFace& d) { d.setSourceImpedance(1000.0f); });
+    const double byDrive = turned(screamer, [](TubeScreamer& d) { d.setDrive(1.0f); });
+    std::snprintf(l, sizeof(l), "its fuzz, volume and source, and a screamer's drive, glide under a note (steps x%.2f x%.2f x%.2f "
+                  "x%.2f of its own) and arrive (%.2g off)", byFuzz, byVolume, bySource, byDrive, off);
+    check(byFuzz < 1.5 && byVolume < 1.5 && bySource < 1.5 && byDrive < 1.5 && off < 1e-3, l);
   }
 
   // A tube stage given its circuit and triode every block, the same each time,
@@ -40159,7 +40734,7 @@ static void testAuditRound() {
     for (float damping : {0.1f, 0.9f}) {
       ks.setDamping(damping);
       ks.setDecay(1.0f);
-      ks.noteOn(220.0f, 0.8f);
+      ks.pluck(220.0f, 0.8f);
       std::vector<float> y(96000);
       for (auto& v : y) v = ks.render();
       const double hz = referenceAutocorrelationHz(r2Slice(y, 4800, 24000), sr, 220.0);
@@ -42867,9 +43442,14 @@ static void testEqStaysOnTarget() {
     to.gainDb = 9.0f;
     to.q = 2.0f;
     glided.setBand(0, from, true);
+    glided.process(0.0f); // running: before audio a band lands
     glided.setBand(0, to);
-    for (int i = 0; i < 48000; ++i) glided.process(0.0f); // a second: long settled
     snapped.setBand(0, to, true);
+    snapped.process(0.0f);
+    for (int i = 0; i < 48000; ++i) { // a second: long settled
+      glided.process(0.0f);
+      snapped.process(0.0f);
+    }
     Eq::Band next = to;
     next.hz = 500.0f;
     next.gainDb = -6.0f;
@@ -42884,6 +43464,59 @@ static void testEqStaysOnTarget() {
     std::snprintf(l, sizeof(l), "a settled band's next glide is the glide of a band snapped to "
                   "where it settled (largest difference %.3g)", (double) worst);
     check(worst == 0.0f, l);
+  }
+  // Where a band was before it is heard is not heard. A wrapper resets first and
+  // hands over the parameters with the first block: a 40 Hz highpass set there
+  // came down from the default 1 kHz and took the first 50 ms of a bass note
+  // away. One that was off and is switched on under a note did the same.
+  {
+    using Eq = sonore::ParametricEq<1>;
+    Eq::Band low;
+    low.enabled = true;
+    low.shape = Shape::Highpass;
+    low.hz = 40.0f;
+    auto off = low;
+    off.enabled = false;
+    const auto apart = [](Eq& a, Eq& b, int samples) {
+      float worst = 0.0f;
+      for (int i = 0; i < samples; ++i) {
+        const float x = 0.5f * (float) std::sin(2.0 * kTestPi * 100.0 * i / 48000.0);
+        worst = std::max(worst, std::fabs(a.process(x) - b.process(x)));
+      }
+      return worst;
+    };
+    Eq set, landed;
+    for (Eq* eq : {&set, &landed}) {
+      eq->setSampleRate(48000.0f);
+      eq->reset();
+      eq->setBand(0, low, eq == &landed);
+    }
+    const float first = apart(set, landed, 9600);
+    Eq fromDefault, fromThere; // both off, one already at 40 Hz
+    for (Eq* eq : {&fromDefault, &fromThere}) {
+      eq->setSampleRate(48000.0f);
+      if (eq == &fromThere) eq->setBand(0, off, true);
+    }
+    apart(fromDefault, fromThere, 9600);
+    fromDefault.setBand(0, low);
+    fromThere.setBand(0, low);
+    const float on = apart(fromDefault, fromThere, 9600);
+    Eq matchedLast, matchedFirst;
+    low.shape = Shape::HighShelf;
+    low.hz = 15000.0f;
+    low.gainDb = 12.0f;
+    for (Eq* eq : {&matchedLast, &matchedFirst}) {
+      eq->setSampleRate(48000.0f);
+      if (eq == &matchedFirst) eq->setMatched(false);
+      eq->setBand(0, low, true);
+      if (eq == &matchedLast) eq->setMatched(false);
+    }
+    const float design = apart(matchedLast, matchedFirst, 9600);
+    char l[220];
+    std::snprintf(l, sizeof(l), "an eq band set before the first sample, or switched on while a note plays, starts on its "
+                  "settings (%.3g and %.3g off), and the design chosen before it plays from it (%.3g off)",
+                  (double) first, (double) on, (double) design);
+    check(first == 0.0f && on == 0.0f && design == 0.0f, l);
   }
   auto analogueDb = [](Shape shape, double f, double hz, double q, double gainDb) {
     return 10.0 * std::log10(sonore::eqdetail::prototypeMag2(shape, f / hz, q, std::pow(10.0, gainDb / 20.0)));
@@ -42982,6 +43615,7 @@ static void testEqStaysOnTarget() {
       eq->setSampleRate(384000.0f);
       band.q = 1.0f;
       eq->setBand(0, band, true);
+      eq->process(0.0f); // running: before audio a band lands
       band.q = 10.0f;
       eq->setBand(0, band, eq == &snapped);
     }
@@ -45060,7 +45694,7 @@ static void testLimitsAndSurrounds() {
     const auto straight = [&] {
       for (size_t o = 0; o < 6; ++o)
         for (size_t i = 0; i < 6; ++i)
-          if (m.getGain(o, i) != (o == i ? 1.0f : 0.0f)) return false;
+          if (m.routeGain(i, o) != (o == i ? 1.0f : 0.0f)) return false;
       return true;
     };
     m.buildFromRoles(back, 6, side, 6);
@@ -45068,12 +45702,12 @@ static void testLimitsAndSurrounds() {
     m.buildFromRoles(side, 6, back, 6);
     check(there && straight(), "5.1 is 5.1 whether its surrounds are called back or side");
     m.buildFromRoles(seven, 8, side, 6);
-    check(m.getGain(4, 6) == 1.0f && std::fabs(m.getGain(4, 4) - 0.70794578f) < 1e-5f &&
-              std::fabs(m.getGain(5, 5) - 0.70794578f) < 1e-5f && m.getGain(0, 4) == 0.0f,
+    check(m.routeGain(6, 4) == 1.0f && std::fabs(m.routeGain(4, 4) - 0.70794578f) < 1e-5f &&
+              std::fabs(m.routeGain(5, 5) - 0.70794578f) < 1e-5f && m.routeGain(4, 0) == 0.0f,
           "7.1 into 5.1 puts the back pair in the surrounds, not in the fronts");
     const uint8_t rear[1] = {kChannelBC};
     m.buildFromRoles(rear, 1, back, 6);
-    check(m.getGain(4, 0) > 0.7f && m.getGain(5, 0) > 0.7f && m.getGain(0, 0) == 0.0f,
+    check(m.routeGain(0, 4) > 0.7f && m.routeGain(0, 5) > 0.7f && m.routeGain(0, 0) == 0.0f,
           "and a back centre is between them");
   }
   {
@@ -47229,32 +47863,46 @@ static void testHeardAndMended() {
     }
     return high - low;
   };
-  // A string: what is over 3 kHz, from 0.3 to 0.6 s, and when it is over.
-  struct Rung { double top, over; };
+  // A string: what is over 3 kHz, from 0.3 to 0.6 s.
   auto ring = [](float sr, float hz, float damping, float seconds) {
     auto string = std::make_unique<sonore::KarplusStrong<>>();
     string->setSampleRate(sr);
     string->setDecay(1.5f);
     string->setDamping(damping);
-    string->noteOn(hz, 0.8f);
+    string->pluck(hz, 0.8f);
     sonore::Biquad above, below;
     above.setSampleRate(sr);
     above.highpass(3000.0f, 0.7071f);
     below.setSampleRate(sr);
     below.lowpass(8000.0f, 0.7071f);
-    Rung out{0.0, seconds};
+    double top = 0.0;
     for (int i = 0; i < (int) (seconds * sr); ++i) {
       const float y = below.process(above.process(string->render()));
-      if (i > (int) (0.3f * sr) && i < (int) (0.6f * sr)) out.top += (double) y * y / sr;
-      if (!string->isActive()) out.over = std::fmin(out.over, (double) i / sr);
+      if (i > (int) (0.3f * sr) && i < (int) (0.6f * sr)) top += (double) y * y / sr;
     }
-    out.top = 10.0 * std::log10(out.top);
-    return out;
+    return 10.0 * std::log10(top);
   };
-  const double bright = spread([&](float sr) { return ring(sr, 220.0f, 0.0f, 0.6f).top; });
+  const double bright = spread([&](float sr) { return ring(sr, 220.0f, 0.0f, 0.6f); });
   std::snprintf(msg, sizeof(msg), "a bright string is as bright at any rate (%.1f dB)", bright);
   check(bright < 3.0, msg);
-  const double long48 = ring(48000.0f, 41.0f, 1.0f, 3.0f).over, long192 = ring(192000.0f, 41.0f, 1.0f, 3.0f).over;
+  // The middle one of forty plucks: each is another burst of noise, and rings
+  // between 1.2 and 1.45 s at either rate.
+  auto rings = [](float sr) {
+    auto string = std::make_unique<sonore::KarplusStrong<>>();
+    string->setSampleRate(sr);
+    string->setDecay(1.5f);
+    string->setDamping(1.0f);
+    std::vector<double> over;
+    for (int k = 0; k < 40; ++k) {
+      string->pluck(41.0f, 0.8f);
+      int i = 0;
+      while (string->isActive() && i < (int) (3.0f * sr)) string->render(), ++i;
+      over.push_back((double) i / sr);
+    }
+    std::sort(over.begin(), over.end());
+    return over[20];
+  };
+  const double long48 = rings(48000.0f), long192 = rings(192000.0f);
   std::snprintf(msg, sizeof(msg), "and a low one is let ring as long at 192 kHz (%.2f and %.2f s)", long192, long48);
   check(std::fabs(long192 - long48) < 0.05, msg);
 

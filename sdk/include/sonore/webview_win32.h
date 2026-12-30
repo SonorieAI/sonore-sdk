@@ -226,7 +226,9 @@ using ResourceHandler = ComCallback<ICoreWebView2WebResourceRequestedEventHandle
  * every plugin instance, so that is before the module can be unloaded --
  * because the hidden window runs this module's window procedure, and a
  * window outliving its code crashes at the next message. Everything here
- * happens on the main thread, as everything else in this file does.
+ * happens on the main thread, as everything else in this file does, but for
+ * the making of a WebViewHost: a CLAP host may make its instances on any
+ * thread while the main one removes others, so those are counted atomically.
  */
 namespace detail {
 class BrowserKeepAlive {
@@ -306,14 +308,16 @@ public:
     if (!s.timing) release();
   }
 
-  static void hostCreated() { ++state().liveHosts; }
+  /** [any thread] CLAP lets a host create instances on any. */
+  static void hostCreated() { state().liveHosts.fetch_add(1); }
 
   /** The last WebViewHost going means the module may be unloaded next. */
   static void hostDestroyed() {
-    State& s = state();
-    if (s.liveHosts > 0) --s.liveHosts;
-    if (s.liveHosts == 0) release();
+    if (state().liveHosts.fetch_sub(1) == 1) release();
   }
+
+  /** [any thread] How many WebViewHosts there are. */
+  static int hosts() { return state().liveHosts.load(); }
 
   /** The grace ran out, on the hidden window's timer. */
   static void expired(HWND window) {
@@ -348,7 +352,8 @@ private:
     bool pending = false, timing = false;
     bool lost = false; ///< the controller's browser process has exited
     unsigned generation = 0;
-    int openEditors = 0, liveHosts = 0;
+    int openEditors = 0;
+    std::atomic<int> liveHosts{0}; ///< a count lost would leave the window behind when the module goes
   };
   static State& state() {
     static State s;
@@ -562,10 +567,15 @@ public:
   /**
    * Hand the host back the keys the page does not want.
    *
-   * WebView2 raises AcceleratorKeyPressed for exactly the keys this is about
-   * -- space, tab, escape, function and arrow keys -- BEFORE the page sees
-   * them. Marking one handled stops the browser acting on it, and reposting
-   * it to the window above ours puts it where a DAW's key bindings live.
+   * WebView2 raises AcceleratorKeyPressed for what is pressed with Ctrl or
+   * Alt and for keys with no character -- escape, delete, function and arrow
+   * keys -- BEFORE the page sees them. Marking one handled stops the browser
+   * acting on it, and reposting it to the window above ours puts it where a
+   * DAW's key bindings live.
+   *
+   * Only with Ctrl or Alt down. Another key is the page's to use first, and
+   * the bridge hands on the ones it did not: taken here, a page's keydown
+   * never came, and the arrows meant for its knob moved the DAW's cursor.
    *
    * Only when the page has not asked for the keyboard. A page editing text
    * needs its space bar, and the two cannot both be true at once.
@@ -583,6 +593,11 @@ public:
           args->get_VirtualKey(&key);
           const bool down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
                             kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+          if (key >= 256) return S_OK;
+          // What went down to the host comes up there, Ctrl let go of or not.
+          const bool ours = down ? GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 : tookKey_[key];
+          tookKey_[key] = down && ours;
+          if (!ours) return S_OK;
           args->put_Handled(TRUE);
           // To the window ABOVE the plugin's, which is the host's. Posting
           // rather than sending: this is inside the webview's own event
@@ -980,6 +995,16 @@ private:
       settings->put_IsZoomControlEnabled(FALSE);
       settings->put_AreHostObjectsAllowed(FALSE);
       settings->put_IsWebMessageEnabled(TRUE);
+      // Nor F5, Ctrl+R, Ctrl+F, Ctrl+P or Ctrl+J, which the browser took for
+      // itself while a text field had the keyboard: the page was loaded again
+      // and what had been typed was gone, or a window of Edge's opened. Copy,
+      // paste and undo are not among them. A runtime from before 2021 has no
+      // such setting.
+      ICoreWebView2Settings3* keys = nullptr;
+      if (SUCCEEDED(settings->QueryInterface(IID_PPV_ARGS(&keys))) && keys) {
+        keys->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+        keys->Release();
+      }
       settings->Release();
     }
 
@@ -997,7 +1022,9 @@ private:
             }
             if (msg.kind == BridgeMessage::Kind::Key) {
               // A key the page passed on: to the host, the way the
-              // accelerator handler sends the rest.
+              // accelerator handler sends the rest. Come up here, it is not
+              // still down there: Ctrl was let go of first.
+              if (msg.index > 0 && msg.index < 256 && msg.value < 0.5) tookKey_[msg.index] = false;
               if (!captureKeys && msg.index > 0 && msg.index < 256)
                 if (HWND parent = GetParent(hwnd_))
                   PostMessageW(parent, msg.value >= 0.5 ? WM_KEYDOWN : WM_KEYUP,
@@ -1064,6 +1091,7 @@ private:
 
   /** The webview and its place in the keep-alive, not the window. */
   void closeWebView() {
+    for (bool& key : tookKey_) key = false; // their releases go elsewhere
     if (controller_) {
       controller_->Close();
       controller_->Release();
@@ -1238,6 +1266,8 @@ private:
 
   ICoreWebView2Controller* controller_ = nullptr;
   ICoreWebView2* webview_ = nullptr;
+  /** Keys installKeyForwarding() told the host went down. */
+  bool tookKey_[256] = {};
   /** Whether BrowserKeepAlive counts this editor as open. */
   bool keepAliveCounted_ = false;
   /** Deaths in a row, when the last one was, and one that waits for the

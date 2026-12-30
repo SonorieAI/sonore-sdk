@@ -783,8 +783,8 @@ public:
    * Ask for the soundtrack as 32-bit float, interleaved, at this rate and
    * channel count -- converted by the platform. 48 kHz stereo until called.
    * False when the file has no soundtrack or the conversion is refused (on
-   * Windows, of three to eight channels of Apple Lossless to more than two but
-   * fewer than it has);
+   * Windows, of three to eight channels of Apple Lossless, or six of Vorbis, to
+   * more than two but fewer than it has);
    * audioSampleRate()/audioChannels() say what is actually delivered.
    */
   bool setAudioFormat(int sampleRate, int channels) {
@@ -904,8 +904,9 @@ private:
     int again = 0;
   };
   Sought pictureSought_, soundSought_;
-  UINT32 alacChannels_ = 0; // of a soundtrack to be put in order here, or 0
-  std::vector<float> alacPacket_;
+  UINT32 foldedChannels_ = 0; // of a soundtrack to be folded here, or 0
+  bool alacOrder_ = false;    // which is to be put in a WAV's order first
+  std::vector<float> foldedPacket_;
 
   static DWORD firstVideo() { return (DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM; }
   static DWORD firstAudio() { return (DWORD) MF_SOURCE_READER_FIRST_AUDIO_STREAM; }
@@ -1113,7 +1114,35 @@ private:
     wanted->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     hr = video_->SetCurrentMediaType(firstVideo(), nullptr, wanted.get());
     if (FAILED(hr)) return failHr("the video could not be decoded to RGB", hr);
+    steadyHevcDecoder();
     return readVideoFormat();
+  }
+
+  /**
+   * Windows' HEVC decoder works on several pictures at once, and a seek then
+   * upsets it: now and then the pictures after it came out of order, or one
+   * was missing, and after some dozens or hundreds of seeks, most readily near
+   * the end of a film, its threads waited for each other and ReadSample() for
+   * them, for good. Told that latency matters it finishes each picture before
+   * the next, and none of that happens. The pictures are the same, in the
+   * order they are shown in. It costs a sixth of its speed, two fifths in some
+   * films. Only for this codec: the others were not seen to do it.
+   */
+  void steadyHevcDecoder() {
+    detail::mf::Ref<IMFMediaType> native;
+    GUID codec{};
+    if (FAILED(video_->GetNativeMediaType(firstVideo(), 0, native.put())) ||
+        FAILED(native->GetGUID(MF_MT_SUBTYPE, &codec)) ||
+        (codec.Data1 != 0x43564548 && codec.Data1 != 0x53564548 && codec.Data1 != 0x35363248)) // HEVC, HEVS, H265
+      return;
+    // MF_LOW_LATENCY, which the headers have only for a program that is for
+    // Windows 8 and later.
+    const GUID lowLatency = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
+    detail::mf::Ref<IMFTransform> decoder;
+    detail::mf::Ref<IMFAttributes> attributes;
+    if (SUCCEEDED(video_->GetServiceForStream(firstVideo(), GUID_NULL, IID_PPV_ARGS(decoder.put()))) && decoder &&
+        SUCCEEDED(decoder->GetAttributes(attributes.put())) && attributes)
+      attributes->SetUINT32(lowLatency, TRUE);
   }
 
   bool readVideoFormat() {
@@ -1202,13 +1231,13 @@ private:
     audioReady_ = false;
     if (!audio_) {
       if (!createReader(audio_, false)) return false;
-      alacChannels_ = channelsInAlacOrder();
+      foldedChannels_ = channelsToFold();
     }
-    // Those are folded here: Windows takes them to be in a WAV's order, and the
-    // centre came out of the left and the front right out of both.
-    if (alacChannels_ > 0 && !sysaudiodetail::canFoldWavOrder(alacChannels_, (UINT32) wantChannels_))
+    // Those are folded here: Windows takes them for other channels than they
+    // are, and the centre came out of the left and the front right out of both.
+    if (foldedChannels_ > 0 && !sysaudiodetail::canFoldWavOrder(foldedChannels_, (UINT32) wantChannels_))
       return fail("the soundtrack could not be converted to that many channels");
-    const UINT32 asked = alacChannels_ > 0 ? alacChannels_ : (UINT32) wantChannels_;
+    const UINT32 asked = foldedChannels_ > 0 ? foldedChannels_ : (UINT32) wantChannels_;
     detail::mf::Ref<IMFMediaType> wanted;
     HRESULT hr = MFCreateMediaType(wanted.put());
     if (FAILED(hr)) return failHr("no media type", hr);
@@ -1224,10 +1253,10 @@ private:
     UINT32 rate = 0, channels = 0;
     hr = currentAudioFormat(rate, channels);
     if (FAILED(hr)) return failHr("no current audio format", hr);
-    if (rate == 0 || channels == 0 || channels > 32 || (alacChannels_ > 0 && channels != alacChannels_))
+    if (rate == 0 || channels == 0 || channels > 32 || (foldedChannels_ > 0 && channels != foldedChannels_))
       return fail("the soundtrack reports no usable format");
     audioRate_ = (int) rate;
-    audioChannels_ = alacChannels_ > 0 ? wantChannels_ : (int) channels;
+    audioChannels_ = foldedChannels_ > 0 ? wantChannels_ : (int) channels;
     audioReady_ = true;
     return seekAudioPlatform(audioPosition_);
   }
@@ -1241,21 +1270,29 @@ private:
     return hr;
   }
 
-  /** How many channels the soundtrack of a reader just made has, if it is
-   *  Apple Lossless of more than two and comes in that codec's own order, and 0
-   *  otherwise. Asked of the decoder's own format: one converted to another
-   *  rate says the order is a WAV's, and it is not. */
-  UINT32 channelsInAlacOrder() {
-    if (!sysaudiodetail::isInAlacOrder(audio_.get())) return 0; // not ALAC at all
-    detail::mf::Ref<IMFMediaType> decoded;
+  /** How many channels the soundtrack of a reader just made has, if Windows
+   *  would fold them wrongly, and 0 otherwise. That is Apple Lossless of more
+   *  than two that comes in that codec's own order, and Vorbis of six: those
+   *  come in a WAV's order, but the decoder says that they are the centre, the
+   *  LFE, the two beside the centre and the sides (0x6CC). Asked of the
+   *  decoder's own format: one converted to another rate says the order is a
+   *  WAV's, and it is not. */
+  UINT32 channelsToFold() {
+    alacOrder_ = sysaudiodetail::isInAlacOrder(audio_.get());
+    detail::mf::Ref<IMFMediaType> native, decoded, now;
+    GUID codec{};
+    if (!alacOrder_ && (FAILED(audio_->GetNativeMediaType(firstAudio(), 0, native.put())) ||
+                        FAILED(native->GetGUID(MF_MT_SUBTYPE, &codec)) || codec.Data1 != 0x8D2FD10B)) // Vorbis
+      return 0;
     if (FAILED(MFCreateMediaType(decoded.put()))) return 0;
     decoded->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     decoded->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
-    UINT32 rate = 0, channels = 0;
+    UINT32 rate = 0, channels = 0, mask = 0;
     if (FAILED(audio_->SetCurrentMediaType(firstAudio(), nullptr, decoded.get())) ||
-        FAILED(currentAudioFormat(rate, channels)) || !sysaudiodetail::isInAlacOrder(audio_.get()))
+        FAILED(currentAudioFormat(rate, channels)) || FAILED(audio_->GetCurrentMediaType(firstAudio(), now.put())))
       return 0;
-    return channels > 2 && channels <= 8 ? channels : 0;
+    if (alacOrder_) return sysaudiodetail::isInAlacOrder(audio_.get()) && channels > 2 && channels <= 8 ? channels : 0;
+    return SUCCEEDED(now->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask)) && mask == 0x6CC && channels == 6 ? channels : 0;
   }
 
   bool seekAudioPlatform(double seconds) {
@@ -1310,7 +1347,7 @@ private:
         UINT32 rate = 0, channels = 0;
         const HRESULT now = currentAudioFormat(rate, channels);
         if (FAILED(now)) return failHr("no current audio format", now);
-        if ((int) rate != audioRate_ || (int) channels != (alacChannels_ > 0 ? (int) alacChannels_ : audioChannels_)) {
+        if ((int) rate != audioRate_ || (int) channels != (foldedChannels_ > 0 ? (int) foldedChannels_ : audioChannels_)) {
           if (++asked > 2) return fail("the soundtrack does not keep to one format");
           // From where this packet was to be heard from. What a later
           // setAudioFormat() starts from is still where the last seek was to.
@@ -1327,16 +1364,16 @@ private:
       BYTE* data = nullptr;
       DWORD capacity = 0, length = 0;
       if (FAILED(buffer->Lock(&data, &capacity, &length)) || !data) continue;
-      const size_t ch = alacChannels_ > 0 ? (size_t) alacChannels_ : (size_t) audioChannels_;
+      const size_t ch = foldedChannels_ > 0 ? (size_t) foldedChannels_ : (size_t) audioChannels_;
       const size_t frames = (size_t) length / (sizeof(float) * ch);
-      std::vector<float>& to = alacChannels_ > 0 ? alacPacket_ : audioPending_;
+      std::vector<float>& to = foldedChannels_ > 0 ? foldedPacket_ : audioPending_;
       to.resize(frames * ch);
       if (frames) std::memcpy(to.data(), data, frames * ch * sizeof(float));
       buffer->Unlock();
-      if (alacChannels_ > 0) {
-        sysaudiodetail::alacToWavOrder(to.data(), frames, alacChannels_);
+      if (foldedChannels_ > 0) {
+        if (alacOrder_) sysaudiodetail::alacToWavOrder(to.data(), frames, foldedChannels_);
         audioPending_.resize(frames * (size_t) audioChannels_);
-        sysaudiodetail::foldWavOrder(to.data(), frames, alacChannels_, audioPending_.data(), (UINT32) audioChannels_);
+        sysaudiodetail::foldWavOrder(to.data(), frames, foldedChannels_, audioPending_.data(), (UINT32) audioChannels_);
       }
       soundBefore_ -= (double) frames / (double) audioRate_;
       if (frames) return true;
@@ -1347,7 +1384,7 @@ private:
     video_.reset();
     audio_.reset();
     audioReady_ = false;
-    alacChannels_ = 0;
+    foldedChannels_ = 0;
     matroska_ = false;
     pictureStart_ = soundStart_ = sysaudiodetail::TrackStart();
     pictureSought_ = soundSought_ = Sought();

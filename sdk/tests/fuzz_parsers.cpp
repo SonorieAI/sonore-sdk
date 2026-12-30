@@ -5,7 +5,8 @@
 // sample streamer's window and a waveform built from the file), JSON, OSC,
 // the state bag, base64, the Turtle a host reads from every
 // LV2 bundle on the machine, the atom sequences an LV2 host hands a plugin
-// every block, the VST3 preset file and the plugin cache.
+// every block, the values in a hosted LV2 plugin's saved state, the VST3
+// preset file and the plugin cache.
 //
 // A parser is given a REFERENCE input and then thousands of mutations of it:
 // every truncation, random byte flips, runs of the bytes that break size
@@ -384,6 +385,19 @@ std::vector<uint8_t> seedCache() {
                  "STAMP\t/x/a.clap\t1234\t5678\n"
                  "PLUGIN\t/x/a.clap\tclap\tcom.x.a\tA\tX\t1.0.0\taudio-effect\t0\n"
                  "PLUGIN\t/x/b.vst3\tvst3\tcom.x.b\tB \"q\"\tX\t2.0\tinstrument\t1\n");
+}
+
+/** The body of an atom:Tuple with a vector, an object and a sequence in it,
+ *  as an LV2 plugin's state has them. A type is its place in the host's list,
+ *  counted from one: 1 is an atom:URID, 2 a vector, 4 an object, 7 a
+ *  sequence, 8 a literal. The first byte is that of the whole. */
+std::vector<uint8_t> seedAtomIds() {
+  std::vector<uint8_t> out = {3};
+  for (const uint32_t v : {16u, 2u, 4u, 1u, 21u, 22u,                                // two ids
+                           40u, 4u, 21u, 22u, 23u, 0u, 9u, 8u, 24u, 25u, 0x78u, 0u, // an object, a literal in it
+                           0u, 0u, 40u, 7u, 26u, 0u, 5u, 0u, 4u, 1u, 27u, 0u, 6u, 0u, 0u, 1u})
+    for (int i = 0; i < 4; ++i) out.push_back((uint8_t) (v >> (8 * i)));
+  return out;
 }
 
 // An atom:Sequence as a host fills one in: the header, then events of one,
@@ -805,6 +819,23 @@ void runOnce(const std::string& target, const std::vector<uint8_t>& b) {
         for (uint32_t i = 0; i < p->value.size; ++i) g_sink += value[i];
       });
     });
+  } else if (target == "lv2ids") {
+    // Every id is read and written back, so a place outside the body is a
+    // sanitizer's report. No atom is inside more than so many others.
+    if (n < 1) return;
+    std::vector<uint8_t> body(d + 1, d + n);
+    size_t ids = 0;
+    sonore::host::detail::forEachIdInAtom((int) d[0] % 10 - 1, body.data(), body.size(), [&](uint32_t& id) {
+      ++ids;
+      const int type = (int) (id % 10u) - 1;
+      id += 10;
+      return type;
+    });
+    if (ids > (body.size() / 4 + 1) * 40) {
+      std::fprintf(stderr, "  %zu ids in %zu bytes\n", ids, body.size());
+      std::abort();
+    }
+    g_sink += (long) ids;
   } else if (target == "midi") {
     // A MIDI cable's bytes through the one parser every byte-stream backend
     // shares, and each SysEx it completes asked whether it is MIDI-CI and
@@ -1107,6 +1138,7 @@ int main(int argc, char** argv) {
   // Frames that keep and restore what is under them, passes, palettes, a full code table.
   for (const char* name : {"anim_keep", "anim_pillow", "interlaced", "local_tables", "lzw_deferred"})
     fromFile("gif", (std::string("images/") + name + ".gif").c_str());
+  jobs.push_back({"lv2ids", "seed", seedAtomIds()});
 
   std::printf("Sonore SDK parser fuzz: %zu iterations per phase\n", iterations);
   size_t total = 0;

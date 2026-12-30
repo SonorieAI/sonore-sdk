@@ -39,10 +39,16 @@
 // process(), which the controller counts: that must never arrive. And with
 // SONORE_SPLIT_REFUSE_INIT or SONORE_SPLIT_REFUSE_CTRL_INIT a half refuses
 // initialize(), and counts any terminate() it is then sent anyway.
+//
+// With SONORE_SPLIT_AT_ACTIVE set it calls restartComponent() with those flags
+// from inside every setActive(), and counts its activations. With
+// SONORE_SPLIT_SLOW_FLUSH set a process() of no samples takes that many
+// milliseconds, and counts the calls of setProcessing() that came meanwhile.
 
 #include <vst3_c_api.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -281,7 +287,6 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE cActivateBus(void*, Steinberg_Vst_Media
                                                       Steinberg_int32, Steinberg_TBool) {
   return Steinberg_kResultOk;
 }
-Steinberg_tresult SMTG_STDMETHODCALLTYPE okBool(void*, Steinberg_TBool) { return Steinberg_kResultOk; }
 Steinberg_tresult SMTG_STDMETHODCALLTYPE okStream(void*, struct Steinberg_IBStream*) {
   return Steinberg_kResultOk;
 }
@@ -330,6 +335,10 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE cTerminate(void* p) {
  *  else still holds. */
 Steinberg_tresult SMTG_STDMETHODCALLTYPE cSetActive(void* p, Steinberg_TBool state) {
   Processor* self = proc<CFace>(p);
+  if (const int flags = readEnv("SONORE_SPLIT_AT_ACTIVE")) {
+    if (state) writeEnv("SONORE_SPLIT_ACTIVATIONS", readEnv("SONORE_SPLIT_ACTIVATIONS") + 1);
+    if (Steinberg_Vst_IComponentHandler* handler = g_handler.load()) handler->lpVtbl->restartComponent(handler, flags);
+  }
   if (state && self->hello && self->peer) {
     writeEnv("SONORE_SPLIT_HELLO_SENT", self->peer->lpVtbl->notify(self->peer, self->hello) == Steinberg_kResultOk);
     writeEnv("SONORE_SPLIT_HELLO_LEFT", (int) self->hello->lpVtbl->release(self->hello));
@@ -367,8 +376,22 @@ Steinberg_uint32 SMTG_STDMETHODCALLTYPE zero(void*) { return 0; }
 Steinberg_tresult SMTG_STDMETHODCALLTYPE aSetup(void*, struct Steinberg_Vst_ProcessSetup*) {
   return Steinberg_kResultOk;
 }
+/** Inside a slow process(), and the calls of setProcessing() that found it so. */
+std::atomic<bool> g_busy{false};
+std::atomic<int> g_overlaps{0};
+Steinberg_tresult SMTG_STDMETHODCALLTYPE aSetProcessing(void*, Steinberg_TBool) {
+  if (g_busy.load()) g_overlaps.fetch_add(1);
+  return Steinberg_kResultOk;
+}
 Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_ProcessData* data) {
   if (!data) return Steinberg_kResultOk;
+  if (const int ms = data->numSamples == 0 ? readEnv("SONORE_SPLIT_SLOW_FLUSH") : 0) {
+    g_overlaps.store(0);
+    g_busy.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    g_busy.store(false);
+    writeEnv("SONORE_SPLIT_OVERLAPS", g_overlaps.load());
+  }
   if (data->numSamples == 0) {
     writeEnv("SONORE_SPLIT_FLUSHES", readEnv("SONORE_SPLIT_FLUSHES") + 1);
     if (data->numInputs || data->numOutputs || data->inputs || data->outputs)
@@ -472,7 +495,7 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
 }
 Steinberg_Vst_IAudioProcessorVtbl kAudioVtbl = {
     aQuery, aAddRef, aRelease, aSetArrangements, aGetArrangement, aCanProcess,
-    zero,   aSetup,  okBool,   aProcess,         zero,
+    zero,   aSetup,  aSetProcessing, aProcess,   zero,
 };
 
 Steinberg_tresult SMTG_STDMETHODCALLTYPE pQuery(void* p, const Steinberg_TUID iid, void** o) {

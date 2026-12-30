@@ -151,13 +151,15 @@ inline bool offersWidth(uint32_t channels) {
  *  the index IS a parameter's identity in every format and every saved
  *  session. "p0", "p1", ... -- well inside AAX's 31 characters. */
 inline const char* paramId(int index) {
-  static char ids[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1][12];
-  static bool ready = false;
-  if (!ready) {
-    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) std::snprintf(ids[i], sizeof(ids[i]), "p%d", i);
-    ready = true;
-  }
-  return index >= 0 && index < SONORE_NUM_PARAMS ? ids[index] : "";
+  struct Ids {
+    char text[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1][12];
+  };
+  static const Ids ids = [] { // whole before any thread sees them
+    Ids made = {};
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) std::snprintf(made.text[i], sizeof(made.text[i]), "p%d", i);
+    return made;
+  }();
+  return index >= 0 && index < SONORE_NUM_PARAMS ? ids.text[index] : "";
 }
 
 /** "p12" back to 12; -1 for anything else, the master bypass included. */
@@ -375,7 +377,10 @@ constexpr AAX_CTypeID kChunkId = fourCC("SNRS");
  */
 class Effect : public AAX_CEffectParameters {
 public:
-  static AAX_CEffectParameters* AAX_CALLBACK create() { return new Effect(); }
+  /** Null when the DSP's constructor threw. */
+  static AAX_CEffectParameters* AAX_CALLBACK create() {
+    return clapwrap::unlessThrown((Effect*) nullptr, [] { return new Effect(); });
+  }
 
   Effect() {
     for (int i = 0; i < SONORE_NUM_PARAMS && i < kDesc.numParams; ++i)
@@ -441,7 +446,7 @@ public:
     shared.sampleRate = rate > 0 ? (double) rate : 48000.0;
     shared.maxFrames = kMaxFrames;
     shared.setMainLayout(width >= 1 && width <= 2 ? width : 2, nullptr);
-    prepare();
+    if (!clapwrap::makeReady(&shared, [this] { prepare(); })) return AAX_ERROR_NULL_OBJECT;
     return AAX_SUCCESS;
   }
 
@@ -564,7 +569,7 @@ public:
   AAX_Result GetChunkSize(AAX_CTypeID id, uint32_t* size) const override {
     if (!size) return AAX_ERROR_NULL_ARGUMENT;
     if (id != kChunkId) return AAX_ERROR_INVALID_CHUNK_ID;
-    saveBlob(chunkOut);
+    if (!saveBlob(chunkOut)) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     *size = (uint32_t) chunkOut.size();
     return AAX_SUCCESS;
   }
@@ -572,7 +577,8 @@ public:
   AAX_Result GetChunk(AAX_CTypeID id, AAX_SPlugInChunk* chunk) const override {
     if (!chunk) return AAX_ERROR_NULL_ARGUMENT;
     if (id != kChunkId) return AAX_ERROR_INVALID_CHUNK_ID;
-    if (chunkOut.empty()) saveBlob(chunkOut); // a host that skipped GetChunkSize
+    if (chunkOut.empty() && !saveBlob(chunkOut)) // a host that skipped GetChunkSize
+      return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     chunk->fSize = (int32_t) chunkOut.size();
     chunk->fVersion = (int32_t) clapwrap::kStateVersion;
     chunk->fChunkID = kChunkId;
@@ -601,8 +607,15 @@ public:
     if (!ok) return AAX_ERROR_INCORRECT_CHUNK_SIZE;
     // What this instance says of the same sound need not be what the chunk
     // did: an update saves one more key, a sampler finds its file elsewhere.
-    clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + total), &chunkSound);
-    chunkPlaysAs = clapwrap::presetSoundHash(&shared);
+    // With no memory left to work that out the session is loaded all the same,
+    // and the two stay those of the chunk before.
+    clapwrap::unlessThrown(false, [&] {
+      uint64_t sound = chunkSound;
+      clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + total), &sound);
+      chunkPlaysAs = clapwrap::presetSoundHash(&shared);
+      chunkSound = sound;
+      return true;
+    });
     syncHostParams();
     return AAX_SUCCESS;
   }
@@ -617,13 +630,15 @@ public:
       return AAX_SUCCESS;
     }
     *equal = false;
+    if (chunk->fSize < 0) return AAX_SUCCESS;
     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(chunk->fData);
-    uint64_t theirs = 0;
-    if (chunk->fSize < 0 ||
-        !clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + chunk->fSize), &theirs))
-      return AAX_SUCCESS;
-    const uint64_t now = clapwrap::presetSoundHash(&shared);
-    *equal = now == theirs || (theirs == chunkSound && now == chunkPlaysAs);
+    // Not equal, when there is no memory to tell.
+    *equal = clapwrap::unlessThrown(false, [&] {
+      uint64_t theirs = 0;
+      if (!clapwrap::stateSoundHash(std::vector<uint8_t>(bytes, bytes + chunk->fSize), &theirs)) return false;
+      const uint64_t now = clapwrap::presetSoundHash(&shared);
+      return now == theirs || (theirs == chunkSound && now == chunkPlaysAs);
+    });
     return AAX_SUCCESS;
   }
 
@@ -634,7 +649,7 @@ public:
   AAX_Result TimerWakeup() override {
     // A latency that moved -- a look-ahead set longer -- is re-compensated
     // by the host when told, with the plugin running.
-    const uint32_t latency = clapwrap::dspLatency(shared.dsp);
+    const uint32_t latency = clapwrap::askLatency(shared.dsp);
     if (latency != shared.reportedLatency && Controller()) {
       shared.reportedLatency = latency;
       Controller()->SetSignalLatency((int32_t) latency);
@@ -1000,13 +1015,16 @@ private:
         std::chrono::duration<double>(std::chrono::steady_clock::now() - blockStart).count(), frames);
   }
 
-  void saveBlob(std::vector<uint8_t>& out) const {
+  /** False, with nothing in `out`, when the DSP's saveState() threw. */
+  bool saveBlob(std::vector<uint8_t>& out) const {
     out.clear();
-    clapwrap::saveStateBody(&shared, [&](const void* data, size_t size) -> size_t {
+    const bool saved = clapwrap::saveStateBody(&shared, [&](const void* data, size_t size) -> size_t {
       const uint8_t* p = static_cast<const uint8_t*>(data);
       out.insert(out.end(), p, p + size);
       return size;
     });
+    if (!saved) out.clear();
+    return saved;
   }
 
   std::atomic<bool> prepared{false};

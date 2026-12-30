@@ -18,7 +18,14 @@
 // UIKit's documentation gives: launched, in front, in the background, its
 // scene taken away and another connected. It proves what the app does when
 // it is told those things, with scenes and without; that UIKit tells it them
-// is for a simulator.
+// is for a simulator. And what a call does to its sound: over, over while the
+// session still refuses, and never said to be over; and to what is played
+// while it lasts.
+//
+// And what a web page asks with alert, confirm and prompt (webview_cocoa.h), on
+// an iPhone and on a Mac: that it is asked, that the page is answered once
+// whatever becomes of the dialog, and that nothing stays up when the editor
+// goes. How it looks is for the two of them.
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,9 +50,16 @@
 #define SONORE_STANDALONE_NO_MAIN 1
 #include <sonore/audio.h>
 #define SONORE_NUM_PARAMS 1
+static int g_began = 0, g_ended = 0, g_letGo = 0; // the notes the plugin was given, and "all notes off"
 struct SonoreDsp {
   void prepare(const sonore::ProcessSpec&) {}
-  void process(sonore::AudioBlock<float>&, const float*) {}
+  void process(sonore::AudioBlock<float>&, const float*, sonore::MidiBuffer& midi) {
+    for (const auto m : midi) {
+      g_began += m.getMessage().isNoteOn();
+      g_ended += m.getMessage().isNoteOff();
+      g_letGo += m.getMessage().isController() && m.getMessage().getControllerNumber() == 123;
+    }
+  }
 };
 #include <sonore/plugin.h>
 static const sonore::ParamInfo kAppParams[1] = {{"gain", "Gain", "dB", -60.0f, 6.0f, 0.0f, 0}};
@@ -90,6 +104,7 @@ struct View : objc_object {
   View* content = nullptr;
   id scene = nullptr;
   Class delegateClass = nullptr;
+  std::string text;
 };
 
 std::vector<std::unique_ptr<View>> g_views; // kept to the end: release is not counted here
@@ -177,6 +192,8 @@ id makeConfiguration(id c, SEL, id, id) { return newView((Class) c); }
 void setDelegateClass(id self, SEL, Class c) { static_cast<View*>(self)->delegateClass = c; }
 id roleOf(id self, SEL) { return static_cast<View*>(self)->scene; }
 BOOL yes(id, SEL) { return YES; }
+bool g_sessionRefuses = false; // somebody else has the audio session still
+BOOL activate(id, SEL) { return g_sessionRefuses ? NO : YES; }
 
 void setUpApp() {
   Class view = objc_getClass("UIView");
@@ -206,7 +223,7 @@ void setUpApp() {
   Class session = makeClass("AVAudioSession", nullptr);
   session->methods["sharedInstance"] = (void*) &viewAlloc;
   session->methods["setCategory:mode:options:error:"] = (void*) &yes;
-  session->methods["setActive:error:"] = (void*) &yes;
+  session->methods["setActive:error:"] = (void*) &activate;
 }
 
 } // namespace
@@ -304,6 +321,8 @@ CFDataRef CFDataCreate(CFAllocatorRef, const UInt8*, CFIndex) { return nullptr; 
 namespace {
 bool g_infoPlistHasScenes = false; // UIApplicationSceneManifest is in the app's Info.plist
 bool g_playing = false;            // RemoteIO is running
+CFNotificationCallback g_sessionNews = nullptr; // who hears of interruptions
+void* g_sessionListener = nullptr;
 std::function<void(id app)> g_life; // what happens to the app after it was made
 } // namespace
 
@@ -326,14 +345,21 @@ CFTypeRef CFBundleGetValueForInfoDictionaryKey(CFBundleRef, CFStringRef key) {
   const bool scenes = std::strcmp((const char*) (const void*) key, "UIApplicationSceneManifest") == 0;
   return scenes && g_infoPlistHasScenes ? key : nullptr;
 }
-CFTypeID CFGetTypeID(CFTypeRef) { return 0; }
+// The one dictionary there is, an interruption's, holds one number, its type.
+CFTypeID CFGetTypeID(CFTypeRef) { return 1; }
 CFTypeID CFNumberGetTypeID() { return 1; }
-Boolean CFNumberGetValue(CFNumberRef, CFNumberType, void*) { return 0; }
-const void* CFDictionaryGetValue(CFDictionaryRef, const void*) { return nullptr; }
-CFNotificationCenterRef CFNotificationCenterGetLocalCenter() { return nullptr; }
-void CFNotificationCenterAddObserver(CFNotificationCenterRef, const void*, CFNotificationCallback, CFStringRef,
-                                     const void*, CFNotificationSuspensionBehavior) {}
-void CFNotificationCenterRemoveEveryObserver(CFNotificationCenterRef, const void*) {}
+Boolean CFNumberGetValue(CFNumberRef number, CFNumberType, void* out) {
+  *(long*) out = *(const long*) (const void*) number;
+  return 1;
+}
+const void* CFDictionaryGetValue(CFDictionaryRef d, const void*) { return (const void*) d; }
+CFNotificationCenterRef CFNotificationCenterGetLocalCenter() { return (CFNotificationCenterRef) (void*) &g_playing; }
+void CFNotificationCenterAddObserver(CFNotificationCenterRef, const void* listener, CFNotificationCallback callback,
+                                     CFStringRef, const void*, CFNotificationSuspensionBehavior) {
+  g_sessionNews = callback;
+  g_sessionListener = const_cast<void*>(listener);
+}
+void CFNotificationCenterRemoveEveryObserver(CFNotificationCenterRef, const void*) { g_sessionNews = nullptr; }
 CFAbsoluteTime CFAbsoluteTimeGetCurrent() { return 0.0; }
 CFRunLoopRef CFRunLoopGetMain() { return nullptr; }
 CFRunLoopRunResult CFRunLoopRunInMode(CFRunLoopMode, CFTimeInterval, Boolean) { return 0; }
@@ -444,6 +470,126 @@ static View* delegateFor(id appDelegate, const char* role) {
   return configuration && configuration->delegateClass ? newView(configuration->delegateClass) : nullptr;
 }
 
+/** The session says that an interruption began, which stops RemoteIO, or ended. */
+static void interruption(bool began) {
+  static long type;
+  type = began ? 1 : 0;
+  if (began) g_playing = false;
+  if (g_sessionNews)
+    g_sessionNews(nullptr, g_sessionListener, CFSTR("AVAudioSessionInterruptionNotification"), nullptr,
+                  (CFDictionaryRef) (void*) &type);
+}
+static void clock(int ticks) {
+  for (int i = 0; i < ticks; ++i) app::clockTick(nullptr, nullptr);
+}
+
+static void testInterruptions() {
+  std::printf("ios app: a call takes the sound away\n");
+  runTheApp(false, [](id delegate) {
+    const auto toFront = [&] { uikit::send<void>(delegate, "applicationDidBecomeActive:", (id) nil); };
+    launch(delegate);
+    interruption(true);
+    clock(4);
+    check(!g_playing, "during the call it is silent");
+    interruption(false);
+    check(g_playing, "the call over, it sounds");
+
+    interruption(true);
+    g_sessionRefuses = true;
+    interruption(false);
+    clock(4);
+    check(!g_playing, "over, with the session still refusing, it is silent");
+    g_sessionRefuses = false;
+    clock(4);
+    check(g_playing, "and sounds once it does not");
+
+    interruption(true);
+    toFront();
+    check(g_playing, "nobody said that it was over: in front again, it sounds");
+    interruption(true);
+    g_sessionRefuses = true;
+    toFront();
+    check(!g_playing, "in front while the call goes on, it is silent");
+    g_sessionRefuses = false;
+    clock(4);
+    check(g_playing, "and sounds once the session lets it");
+  });
+}
+
+static void testPlayedDuringACall() {
+  std::printf("ios app: what is played while a call has the sound\n");
+  runTheApp(false, [](id delegate) {
+    launch(delegate);
+    sonore::standalone::App& a = *app::rt().app;
+    a.midiOpen = true; // a keyboard; the CoreMIDI there is here has none
+    const auto host = sonore::clapwrap::makeEditorHost(&a.instance);
+    // RemoteIO asks for a block, if it is running: what the plugin was given.
+    const auto block = [&] {
+      static float out[512];
+      g_began = g_ended = g_letGo = 0;
+      if (g_playing) sonore::standalone::renderInterleaved(a, out, 256, 2);
+    };
+    const auto keys = [&](int n) { // on the keyboard and on the screen
+      for (int i = 0; i < n; ++i) {
+        a.midiQueue.push(0x90, (uint8_t) (40 + i), 100);
+        a.midiQueue.push(0x80, (uint8_t) (40 + i), 0);
+        host.noteOn(60 + i, 0.8f);
+        host.noteOff(60 + i);
+      }
+    };
+    block();
+
+    interruption(true);
+    keys(10);
+    clock(4);
+    interruption(false);
+    block();
+    std::printf("       the first block: %d notes, %d ends\n", g_began, g_ended);
+    check(g_playing && g_began == 0 && g_ended == 0, "the call over, it does not sound all at once");
+    check(g_letGo == 16, "and what was held is let go of");
+    keys(1);
+    block();
+    check(g_began == 2 && g_ended == 2 && g_letGo == 0, "what is played next is heard");
+
+    // Three minutes of a keyboard saying that it is there, and a chord whose
+    // end found the queue full.
+    interruption(true);
+    for (int i = 0; i < 508; ++i) a.midiQueue.push(0xFE, 0, 0);
+    for (const int status : {0x90, 0x80})
+      for (const int note : {48, 52, 55}) a.midiQueue.push((uint8_t) status, (uint8_t) note, 100);
+    interruption(false);
+    block();
+    check(g_began == 0 && g_letGo == 16, "nor does a chord begin that would never end");
+
+    // A key that is down when the call comes, and a call nothing is played in.
+    interruption(true);
+    interruption(false);
+    block();
+    check(g_playing && g_letGo == 0, "with nothing played, nothing is let go of");
+
+    // In front again before iOS says that the call is over: it plays by then.
+    interruption(true);
+    uikit::send<void>(delegate, "applicationDidBecomeActive:", (id) nil);
+    block();
+    keys(1);
+    interruption(false);
+    block();
+    check(g_playing && g_began == 2 && g_ended == 2, "told late, what was played since is all heard");
+
+    // The session refuses, and lets it a while later.
+    interruption(true);
+    g_sessionRefuses = true;
+    interruption(false);
+    clock(2);
+    keys(10);
+    g_sessionRefuses = false;
+    clock(4);
+    block();
+    std::printf("       the first block: %d notes, %d ends\n", g_began, g_ended);
+    check(g_playing && g_began == 0 && g_ended == 0 && g_letGo == 16, "nor when it was a while before it opened");
+  });
+}
+
 static void testTheApp() {
   std::printf("ios app: launch, background, and a scene taken away\n");
   setenv("HOME", sonoretest::tempDir().c_str(), 1);
@@ -512,10 +658,350 @@ static void testTheApp() {
   });
 }
 
+/** The generic editor on a phone, beside another in a window of another size. */
+CGPoint2 toWindow(id self, SEL, CGPoint2 at, id) {
+  for (View* v = static_cast<View*>(self); v; v = v->superview) at = {at.x + v->frame.origin.x, at.y + v->frame.origin.y};
+  return at;
+}
+
+void testOnAPhone() {
+  Class view = objc_getClass("UIView");
+  view->methods["convertPoint:toView:"] = (void*) &toWindow;
+  view->methods["safeAreaInsets"] = (void*) &notch;
+  View* phone = newView(objc_getClass("UIWindow"));
+  View* wide = newView(objc_getClass("UIWindow"));
+  phone->frame = CGRect2{{0.0, 0.0}, {390.0, 844.0}};
+  wide->frame = CGRect2{{0.0, 0.0}, {1000.0, 1300.0}};
+  View* place = newView(view);
+  place->frame = CGRect2{{0.0, 47.0}, {390.0, 763.0}};
+  place->superview = phone;
+
+  std::vector<sonore::ParamInfo> params(40, sonore::ParamInfo{"p", "Parameter", "", 0.0f, 1.0f, 0.5f, 0});
+  std::vector<float> values(40, 0.5f);
+  EditorHost host;
+  host.getParameter = [&](int i) { return values[(size_t) i]; };
+  host.setParameter = [&](int i, float v) { values[(size_t) i] = v; };
+  NativeEditor editor, other;
+  check(editor.open(place, params.data(), 40, host, 390, 763) && other.open(wide, params.data(), 40, host, 1000, 1300),
+        "an editor opens on a phone, and another in a larger window");
+
+  ComboBox box;
+  box.setItems({"Sine", "Saw", "Square", "Triangle", "Noise", "Off", "On"});
+  box.setBounds({150.0f, 700.0f, 200.0f, 24.0f});
+  editor.content()->onOpenComboMenu(box);
+  const auto menu = [&] { return editor.popup().isOpen() ? ((View*) editor.popup().handle())->frame : CGRect2{}; };
+  check(menu().size.height > 0.0 && menu().origin.y + menu().size.height <= 747.0,
+        "near the bottom of the phone a menu opens upwards");
+  box.setItems(std::vector<std::string>(60, "Item"));
+  editor.content()->onOpenComboMenu(box);
+  check(menu().size.height > 500.0 && menu().origin.y >= 47.0 && menu().origin.y + menu().size.height <= 810.0,
+        "and a long one stays between the notch and the home indicator");
+  editor.popup().close();
+
+  const auto finger = [&](PointerSample::Phase phase, float x, float y) {
+    PointerSample s;
+    s.phase = phase;
+    s.rootPosition = {x, y};
+    s.input.type = MouseInputSourceType::Touch;
+    s.primary = true;
+    MouseInputSources::instance().handle(*editor.window()->router(), s);
+  };
+  const auto drag = [&](float x, float from, float to) {
+    finger(PointerSample::Phase::Down, x, from);
+    for (int i = 1; i <= 10; ++i) finger(PointerSample::Phase::Move, x, from + (to - from) * (float) i / 10.0f);
+    finger(PointerSample::Phase::Up, x, to);
+    return -editor.content()->bounds().y;
+  };
+  check(drag(387.0f, 20.0f, 220.0f) > 50.0f, "a finger on the scroll bar, at the very edge, moves it");
+  drag(387.0f, 220.0f, 0.0f);
+  const float byName = drag(30.0f, 500.0f, 380.0f);
+  check(byName > 100.0f && byName < 140.0f, "and one on a name moves the rows as far as it goes");
+}
+
+// ── What a page asks ─────────────────────────────────────────────────────────
+
+namespace pagetest {
+
+using HeapBlock = sonore::detail::BlockLiteral<void*, void (*)(void*, void*)>;
+
+/** The dialog that is up: an alert of UIKit's, or a sheet of AppKit's. */
+struct Shown {
+  bool up = false;
+  bool attached = false; // a sheet, answered or not, until it is taken off its window
+  std::string message;
+  std::vector<std::string> buttons;
+  std::vector<HeapBlock*> pressed; // a button's block; a sheet has one for all
+  View* field = nullptr;
+  View* over = nullptr;
+};
+Shown g_shown;
+bool g_uikitRefuses = false;
+HeapBlock* g_clock = nullptr;
+
+/** As the frameworks do: a copy of a block is a reference to it. */
+HeapBlock* keep(void* block) {
+  static_cast<HeapBlock*>(block)->flags += sonore::detail::kBlockOneReference;
+  return static_cast<HeapBlock*>(block);
+}
+void gone() {
+  for (HeapBlock* b : g_shown.pressed) sonore::detail::blockReleaseFunction()(b);
+  g_shown.pressed.clear();
+  g_shown.up = false;
+}
+
+const char* textOf(id self, SEL) { return static_cast<View*>(self)->text.c_str(); }
+id newText(id, SEL, const char* text) {
+  View* v = newView(objc_getClass("NSString"));
+  v->text = text;
+  return v;
+}
+void setText(id self, SEL, id text) { static_cast<View*>(self)->text = static_cast<View*>(text)->text; }
+id contentText(id self, SEL) { return newText(nullptr, nullptr, static_cast<View*>(self)->text.c_str()); }
+BOOL isKind(id self, SEL, Class wanted) {
+  for (Class c = self->isa; c; c = c->parent)
+    if (c == wanted) return YES;
+  return NO;
+}
+id superviewOf(id self, SEL) {
+  View* v = static_cast<View*>(self);
+  return v->content ? v->content : v->superview; // a controller's view has it as its content
+}
+id initWeb(id self, SEL, CGRect2, id) { return self; }
+id newTimer(id, SEL, double, BOOL, id block) {
+  g_clock = reinterpret_cast<HeapBlock*>(block);
+  return newView(objc_getClass("NSObject"));
+}
+
+id newAlert(id c, SEL, id, id message, long) {
+  g_shown = Shown();
+  g_shown.message = static_cast<View*>(message)->text;
+  return newView((Class) c);
+}
+void addField(id, SEL, id) { g_shown.field = newView(objc_getClass("UITextField")); }
+id fields(id, SEL) { return g_shown.field; }
+id newAction(id c, SEL, id title, long, id block) {
+  View* action = newView((Class) c);
+  action->text = static_cast<View*>(title)->text;
+  action->owner = keep(block);
+  return action;
+}
+void addAction(id, SEL, id action) {
+  g_shown.buttons.push_back(static_cast<View*>(action)->text);
+  g_shown.pressed.push_back(static_cast<HeapBlock*>(static_cast<View*>(action)->owner));
+}
+void present(id self, SEL, id, BOOL, id) {
+  if (g_uikitRefuses) return;
+  g_shown.over = static_cast<View*>(self);
+  g_shown.up = true;
+}
+id presenting(id, SEL) { return g_shown.up ? g_shown.over : nullptr; }
+void dismiss(id, SEL, BOOL, id) { gone(); }
+
+id newSheet(id self, SEL) {
+  g_shown = Shown();
+  return self;
+}
+void setMessage(id, SEL, id message) { g_shown.message = static_cast<View*>(message)->text; }
+id addButton(id, SEL, id title) {
+  g_shown.buttons.push_back(static_cast<View*>(title)->text);
+  return nullptr;
+}
+void setAccessory(id, SEL, id field) { g_shown.field = static_cast<View*>(field); }
+id initField(id self, SEL, CGRect2) { return self; }
+void beginSheet(id, SEL, id window, id block) {
+  g_shown.over = static_cast<View*>(window);
+  g_shown.pressed.push_back(keep(block));
+  g_shown.up = g_shown.attached = true;
+}
+id attachedSheet(id self, SEL) { return g_shown.attached ? self : nullptr; }
+void orderOut(id, SEL, id) { g_shown.attached = false; }
+void endSheet(id, SEL, id) { // and AppKit tells the one that began it
+  if (g_shown.up) g_shown.pressed[0]->invoke(g_shown.pressed[0], (void*) -1000);
+  gone();
+}
+
+void setUpWebKit() {
+  Class object = makeClass("NSObject", nullptr);
+  object->methods["alloc"] = (void*) &viewAlloc;
+  object->methods["init"] = (void*) &self_;
+  Class string = makeClass("NSString", object);
+  string->methods["stringWithUTF8String:"] = (void*) &newText;
+  string->methods["UTF8String"] = (void*) &textOf;
+  makeClass("WKWebViewConfiguration", object);
+  makeClass("WKUserContentController", object);
+  makeClass("WKUserScript", object);
+  makeClass("NSTimer", object)->methods["scheduledTimerWithTimeInterval:repeats:block:"] = (void*) &newTimer;
+  Class view = objc_getClass("UIView");
+  view->methods["nextResponder"] = (void*) &superviewOf;
+  view->methods["isKindOfClass:"] = (void*) &isKind;
+  Class web = makeClass("WKWebView", view);
+  web->methods["initWithFrame:configuration:"] = (void*) &initWeb;
+  web->methods["setUIDelegate:"] = (void*) &setScene;
+  makeClass("NSBlock", object)->methods["copy"] = (void*) &self_;
+
+  Class controller = makeClass("UIViewController", object);
+  controller->methods["isKindOfClass:"] = (void*) &isKind;
+  controller->methods["presentViewController:animated:completion:"] = (void*) &present;
+  Class alert = makeClass("UIAlertController", controller);
+  alert->methods["alertControllerWithTitle:message:preferredStyle:"] = (void*) &newAlert;
+  alert->methods["addTextFieldWithConfigurationHandler:"] = (void*) &addField;
+  alert->methods["textFields"] = (void*) &fields;
+  alert->methods["addAction:"] = (void*) &addAction;
+  alert->methods["presentingViewController"] = (void*) &presenting;
+  alert->methods["dismissViewControllerAnimated:completion:"] = (void*) &dismiss;
+  makeClass("UIAlertAction", object)->methods["actionWithTitle:style:handler:"] = (void*) &newAction;
+  Class field = makeClass("UITextField", view);
+  field->methods["firstObject"] = (void*) &self_;
+  field->methods["setText:"] = (void*) &setText;
+  field->methods["text"] = (void*) &contentText;
+}
+
+/** AppKit, where there was UIKit. */
+void setUpAppKit() {
+  Class alert = makeClass("NSAlert", objc_getClass("NSObject"));
+  alert->methods["init"] = (void*) &newSheet;
+  alert->methods["setMessageText:"] = (void*) &setMessage;
+  alert->methods["addButtonWithTitle:"] = (void*) &addButton;
+  alert->methods["setAccessoryView:"] = (void*) &setAccessory;
+  alert->methods["window"] = (void*) &self_;
+  alert->methods["orderOut:"] = (void*) &orderOut;
+  alert->methods["sheetParent"] = (void*) &presenting;
+  alert->methods["beginSheetModalForWindow:completionHandler:"] = (void*) &beginSheet;
+  Class window = objc_getClass("UIWindow");
+  window->methods["isVisible"] = (void*) &yes;
+  window->methods["attachedSheet"] = (void*) &attachedSheet;
+  window->methods["endSheet:"] = (void*) &endSheet;
+  Class field = makeClass("NSTextField", objc_getClass("UIView"));
+  field->methods["initWithFrame:"] = (void*) &initField;
+  field->methods["setStringValue:"] = (void*) &setText;
+  field->methods["stringValue"] = (void*) &contentText;
+}
+
+/** The block WebKit has the answer in. */
+struct Answer {
+  Class isa = objc_getClass("NSBlock");
+  int flags = 0, reserved = 0;
+  void (*invoke)(Answer*, uintptr_t) = [](Answer* self, uintptr_t with) {
+    ++self->times;
+    self->with = with;
+  };
+  int times = 0;
+  uintptr_t with = 0;
+  bool yes() const { return times == 1 && (with & 0xff) == 1; }
+  bool no() const { return times == 1 && (with & 0xff) == 0; }
+  std::string text() const { return times == 1 && with ? reinterpret_cast<View*>(with)->text : "nothing"; }
+};
+
+void press(size_t button, bool mac) {
+  if (!g_shown.up || g_shown.pressed.empty()) return;
+  g_shown.up = false; // it goes, and then says which
+  if (mac) g_shown.pressed[0]->invoke(g_shown.pressed[0], (void*) (1000 + button));
+  else if (button < g_shown.pressed.size()) g_shown.pressed[button]->invoke(g_shown.pressed[button], nullptr);
+  gone();
+}
+
+void testPage(bool mac) {
+  std::printf(mac ? "a page asks something, on a Mac\n" : "a page asks something, on an iPhone\n");
+  if (mac) setUpAppKit();
+  View* window = newView(objc_getClass("UIWindow"));
+  View* hostView = newView(objc_getClass("UIView"));
+  View* controller = newView(objc_getClass("UIViewController"));
+  hostView->superview = window;
+  hostView->content = controller;
+  sonore::cocoa::WebViewHost page;
+  int ticks = 0;
+  page.onTick = [&] { ++ticks; };
+  const auto open = [&] { return page.create(hostView, 400, 200, "<p>hi", "", "com.sonorie.test.page"); };
+  check(open(), "a page opens");
+  const auto asks = [&](const char* what, Answer& answer, const char* message, const char* text = nullptr) {
+    id web = (id) page.handle();
+    id delegate = static_cast<View*>(web)->scene;
+    if (text)
+      uikit::send<void>(delegate, what, web, newText(nullptr, nullptr, message), newText(nullptr, nullptr, text),
+                        (id) nil, (id) (void*) &answer);
+    else uikit::send<void>(delegate, what, web, newText(nullptr, nullptr, message), (id) nil, (id) (void*) &answer);
+  };
+  const char* kAlert = "webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:";
+  const char* kConfirm = "webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:";
+  const char* kPrompt = "webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:";
+  const size_t kOk = mac ? 0 : 1, kCancel = mac ? 1 : 0; // UIKit's Cancel is on the left
+
+  Answer yes, no;
+  asks(kConfirm, yes, "Delete the preset?");
+  check(g_shown.up && g_shown.message == "Delete the preset?" && g_shown.buttons.size() == 2 &&
+            g_shown.over == (mac ? window : controller) && yes.times == 0,
+        "confirm() asks over the editor, and the page waits");
+  press(kOk, mac);
+  check(yes.yes(), "OK is yes");
+  asks(kConfirm, no, "Delete the preset?");
+  check(g_shown.up && no.times == 0, "what it asks straight after is asked too");
+  press(kCancel, mac);
+  check(no.no(), "and Cancel is no");
+
+  Answer told, named, unnamed;
+  asks(kAlert, told, "Saved");
+  check(g_shown.up && g_shown.buttons.size() == 1 && told.times == 0, "alert() has one button");
+  press(0, mac);
+  check(told.times == 1, "and lets the page go on");
+  asks(kPrompt, named, "Name?", "Lead");
+  check(g_shown.up && g_shown.field && g_shown.field->text == "Lead", "prompt() has a field with what the page put there");
+  if (g_shown.field) g_shown.field->text = "Bass";
+  press(kOk, mac);
+  check(named.text() == "Bass", "and gives what was typed");
+  asks(kPrompt, unnamed, "Name?", "Lead");
+  press(kCancel, mac);
+  check(unnamed.times == 1 && unnamed.with == 0, "or nothing");
+
+  Answer closed, hidden, dead, moved, late;
+  asks(kConfirm, closed, "Delete the preset?");
+  page.destroy();
+  check(closed.no() && !g_shown.up, "the editor closed, the dialog is gone and the page was told no");
+  open();
+  asks(kConfirm, hidden, "Delete the preset?");
+  page.setVisible(false);
+  check(hidden.no() && !g_shown.up, "hidden, the same");
+  page.setVisible(true);
+  asks(kConfirm, dead, "Delete the preset?");
+  page.pageDied();
+  check(dead.no() && !g_shown.up, "and when the page's process ends");
+  asks(kConfirm, moved, "Delete the preset?");
+  g_clock->invoke(g_clock, nullptr);
+  check(ticks == 1 && moved.times == 0 && g_shown.up, "the editor's clock goes on under it");
+  hostView->superview = nullptr;
+  g_clock->invoke(g_clock, nullptr);
+  check(moved.no() && !g_shown.up, "the window gone from under it, it is gone too");
+  asks(kConfirm, late, "Delete the preset?");
+  check(late.no() && !g_shown.up, "with no window there is nowhere to ask: no, at once");
+  hostView->superview = window;
+  if (!mac) {
+    Answer refused;
+    g_uikitRefuses = true;
+    asks(kConfirm, refused, "Delete the preset?");
+    g_uikitRefuses = false;
+    gone();
+    check(refused.no(), "and so where UIKit will not show it");
+  }
+}
+
+} // namespace pagetest
+
+extern "C" {
+// What apple_block.h finds in the C library by name.
+void* _NSConcreteGlobalBlock[32];
+void* _NSConcreteMallocBlock[32];
+void _Block_release(const void* block) {
+  auto* b = static_cast<pagetest::HeapBlock*>(const_cast<void*>(block));
+  b->flags -= sonore::detail::kBlockOneReference;
+  if ((b->flags & 0xfffe) == 0) std::free(b);
+}
+}
+
 int main() {
   std::printf("uikit window: two editors in one process\n");
   setUpUIKit();
   testTheApp();
+  testInterruptions();
+  testPlayedDuringACall();
   View* first = newView(objc_getClass("UIWindow"));
   View* second = newView(objc_getClass("UIWindow"));
   first->frame = second->frame = CGRect2{{0.0, 0.0}, {800.0, 600.0}};
@@ -555,6 +1041,11 @@ int main() {
   hint.close();
   a.close();
   check(!hint.show(words, 10, 10, 80, 20), "with no editor open there is nowhere for one");
+  testOnAPhone();
+
+  pagetest::setUpWebKit();
+  pagetest::testPage(false);
+  pagetest::testPage(true);
 
   std::printf(g_failures == 0 ? "UIKIT WINDOW TEST PASSED\n" : "UIKIT WINDOW TEST FAILED\n");
   return g_failures == 0 ? 0 : 1;

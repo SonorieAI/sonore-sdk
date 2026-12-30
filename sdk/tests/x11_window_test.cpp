@@ -465,6 +465,22 @@ static void testPopupTakesTheMouse(::Display* poster) {
   popup.close();
   check(grab() == GrabSuccess, "and lets go of it");
   XUngrabPointer(poster, CurrentTime);
+
+  // The screens have changed since the editor opened: the list is still one
+  // small one, and the control is on none of it.
+  sonore::gfx::Display before;
+  before.bounds = before.workArea = Rect(0.0f, 0.0f, 200.0f, 150.0f);
+  before.isMain = true;
+  Displays::set({before});
+  const int x = DisplayWidth(poster, DefaultScreen(poster)) / 2, y = DisplayHeight(poster, DefaultScreen(poster)) / 2;
+  popup.show(menu, sonore::gfx::Font(), (float) x, (float) y, 20.0f, 0.0f, 0.0f, [](int) {});
+  XWindowAttributes at{};
+  if (popup.isOpen()) XGetWindowAttributes(poster, (Window) (uintptr_t) popup.handle(), &at);
+  char msg[160];
+  std::snprintf(msg, sizeof(msg), "the first menu after the screens change opens under its control, at %d,%d for %d,%d",
+                at.x, at.y, x, y + 20);
+  check(popup.isOpen() && at.x == x && at.y == y + 20, msg);
+  popup.close();
   XDestroyWindow(poster, pressed);
   XSync(poster, 0);
 }
@@ -704,6 +720,21 @@ struct DropProgram {
   }
 };
 
+/** A drag inside the window that becomes one out of it. */
+struct ClipOutOfTheList : DragClip {
+  void mouseDrag(const MouseEvent& e) override {
+    MouseRouter* r = routerFor(this);
+    if (r && !r->isDragging() && !began) r->startDrag("clip", this, e.rootPosition);
+    else DragClip::mouseDrag(e);
+  }
+};
+struct ListRow : Component {
+  int exits = 0, drops = 0;
+  bool isInterestedInDrag(const DragSource&) override { return true; }
+  void itemDragExit(const DragSource&) override { ++exits; }
+  void itemDropped(const DragSource&, Point) override { ++drops; }
+};
+
 /**
  * The pointer is the server's own once the drag has it: it is warped, and the
  * server says so to whoever holds it. The press, the first move and the release
@@ -862,6 +893,27 @@ static void testDragOut(::Display* poster) {
     check(!clip.began && clip.calls == 0, "nor of a file that is not there");
     release();
     clip.files = {one, two};
+  }
+  {
+    // Its row in the list was under the pointer when it left.
+    ClipOutOfTheList listed;
+    listed.files = {one};
+    ListRow row;
+    listed.setBounds({10.0f, 10.0f, 60.0f, 60.0f});
+    row.setBounds({0.0f, 0.0f, 100.0f, 100.0f});
+    page.addChild(&row);
+    page.addChild(&listed);
+    postButton(poster, id, ButtonPress, Button1, 30, 30, 0, CurrentTime);
+    postMotion(poster, id, 40, 40, Button1Mask, CurrentTime);
+    postMotion(poster, id, 85, 40, Button1Mask, CurrentTime);
+    pump();
+    postMotion(poster, id, 90, 40, Button1Mask, CurrentTime);
+    pump();
+    check(listed.began && row.exits == 1 && row.drops == 0 && listed.ups == 1,
+          "a drag inside the window that goes out of it is not dropped where it was");
+    release();
+    page.removeChild(&listed);
+    page.removeChild(&row);
   }
   {
     // A program that asks for a drag's contents when there is no drag.
@@ -1985,6 +2037,55 @@ int main() {
       }
       check(menuUp && !whole && clocks > 0,
             byKey ? "and with the keyboard" : "a choice in an editor's menu may destroy the editor");
+    }
+  }
+
+  // A drop-down filled again while its menu is up: a list of devices when one
+  // is unplugged. What the row said is what is chosen, not the row's number.
+  {
+    struct Page : AudioProcessorEditor {
+      ComboBox box;
+      Page() {
+        addChild(&box);
+        box.setBounds({10.0f, 10.0f, 100.0f, 24.0f});
+      }
+      ~Page() override { removeChild(&box); }
+    };
+    using Items = std::vector<std::string>;
+    const Items was = {"None", "Webcam", "Keys", "Keys", "Vocoder"};
+    const struct {
+      Items now;
+      int click, chosen;
+      const char* what;
+    } cases[] = {
+        {was, 3, 3, "a drop-down's menu chooses the row that was clicked"},
+        {{"None", "Keys", "Keys", "Vocoder", "Zither"}, 4, 3, "and what it said, when the box has been filled again"},
+        {{"None", "Keys", "Keys", "Vocoder"}, 3, 2, "the second of two that say the same"},
+        {{"None", "Webcam", "Keys", "Vocoder"}, 3, 0, "or nothing, when that one has gone"},
+        {{"Webcam", "Keys", "Keys", "Vocoder"}, 1, 0, "and it calls nobody for the one already chosen"},
+        {{}, 2, -1, "nor for a box that has been emptied"},
+    };
+    for (const auto& c : cases) {
+      NativeEditor whole;
+      Page* page = nullptr;
+      whole.setContentFactory([&](const EditorHost&) {
+        std::unique_ptr<Page> made(new Page());
+        page = made.get();
+        return std::unique_ptr<AudioProcessorEditor>(std::move(made));
+      });
+      if (!whole.open(nullptr, nullptr, 0, EditorHost(), 200, 100)) {
+        check(false, "an editor opens");
+        continue;
+      }
+      page->box.setItems(was);
+      int told = 0;
+      page->box.onChange = [&](int) { ++told; };
+      page->openComboMenu(page->box);
+      const bool up = whole.popup().isOpen() && whole.popup().content();
+      page->box.setItems(c.now);
+      if (up) whole.popup().content()->dismissWith(c.click + 1);
+      whole.popup().tick();
+      check(up && page->box.selectedIndex() == c.chosen && told == (c.chosen > 0 ? 1 : 0), c.what);
     }
   }
 

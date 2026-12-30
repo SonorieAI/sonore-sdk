@@ -54,6 +54,7 @@ public:
       : editor_(std::move(editor)), panel_(takesAudio) {
     if (editor_) {
       editor_->onOpenComboMenu = [this](ComboBox& box) { openComboMenu(box); };
+      editor_->onNativeWindow = [this] { return nativeWindow(); };
       addChild(editor_.get());
     }
     settings_.setToggleable(true);

@@ -15,8 +15,8 @@
 //  - macOS: CoreAudioKit's CABTLEMIDIWindowController (10.11 and later), shown
 //    MODELESSLY -- the host keeps running, and a modal loop inside a plugin is
 //    a loop the host is not running. A device connected there appears in
-//    CoreMIDI, which is what MidiInput reads on a Mac. COMPILED against the
-//    shim in tests/au_shim, never run: no Mac in this loop.
+//    CoreMIDI, which is what MidiInput reads on a Mac. mac_input_selftest runs
+//    on a Mac and opens the window when it is given --bluetooth.
 //
 //  - Windows: Settings > Bluetooth & devices (the ms-settings:bluetooth page),
 //    opened with ShellExecuteW. RUN here, up to the launch (the tests set
@@ -35,10 +35,11 @@
 //    do instead.
 #pragma once
 
-#include <cstdlib>
 #include <functional>
 #include <string>
 #include <utility>
+
+#include "path_io.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -66,8 +67,8 @@ namespace detail {
 
 /** Set (to anything but "0") by tests: open() does everything but launch. */
 inline bool bluetoothMidiLaunchDisabled() {
-  const char* value = std::getenv("SONORE_BLUETOOTH_MIDI_NO_LAUNCH");
-  return value && *value && !(value[0] == '0' && value[1] == 0);
+  const std::string value = pathio::environment("SONORE_BLUETOOTH_MIDI_NO_LAUNCH");
+  return !value.empty() && value != "0";
 }
 
 /** Why there is no dialogue on Linux, and what a user does instead. A

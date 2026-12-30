@@ -23,7 +23,8 @@
 //    whose on-screen keyboard a finger plays.
 //  - Sound runs while the app is in front. RemoteIO under the app's
 //    AVAudioSession (audio_ios.h); an interruption -- a call -- stops it and
-//    its end restarts it.
+//    its end restarts it, or the app coming to the front where iOS never said
+//    that it had ended.
 //  - An effect hears the microphone once the user allows it, and only while
 //    the sound goes to headphones or an interface: through the speaker the
 //    microphone would hear the effect and howl. The permission is asked for
@@ -95,7 +96,7 @@ inline void updateInput();
 inline void startSound() {
   Runtime& r = rt();
   if (!r.app || r.running) return;
-  dropUnplayedMidi(*r.app);
+  dropUnplayed(*r.app);
   // Recording is opened with the output, on the one RemoteIO unit, once the
   // user has said yes.
   r.audio.setRecording(isEffect() && iosaudio::recordPermission() == iosaudio::Permission::Granted);
@@ -286,6 +287,9 @@ inline void showWindow(id scene) {
 inline void didBecomeActive(id, SEL, id) {
   if (!rt().window) showWindow(nil);
   rt().inFront = true;
+  // Interrupted, and iOS need not say when that is over: the output is opened
+  // again, or it would stay silent until the app had been in the background.
+  if (RemoteIo::instance().interrupted()) stopSound();
   startSound();
 }
 /** The sound is kept here: an app in the background is ended without a word. */
@@ -403,6 +407,8 @@ inline int runApp(App& app, const Options& opt) {
     return 0;
   }
   rt().app = &app;
+  // An interruption's end starts the sound again without startSound().
+  RemoteIo::instance().setBeforeResume([] { dropUnplayed(*rt().app); });
   beginSession(app, opt.fresh);
   clapwrap::primeParamsBlock(&app.instance);
   Class delegate = delegateClass();

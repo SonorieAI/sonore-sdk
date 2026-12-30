@@ -2,13 +2,16 @@
 // An AUv3 as its host drives it, where auv3_selftest.cpp has no plugin for it:
 // a second output asked for first, a key that is mono or missing, a ramp over
 // several blocks, a reset while another thread renders, the formats it cannot
-// play, a bounce, and the bypass a document was saved with. macOS only.
+// play, a bounce, the bypass a document was saved with, a block split under a
+// ramp and at a bar line, and MIDI that comes as event lists. macOS only.
 #include <sonore/dsp.h>
 #include <sonore/plugin.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <new>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -23,7 +26,22 @@ struct SonoreDsp {
   float key[2] = {};
   float reading = 0.0f;
   float readout(int) const { return reading; }
+  bool throws = false;
+  sonore::TransportInfo song; // as of the last piece of a block
+  void setTransport(const sonore::TransportInfo& info) { song = info; }
+  std::string heard; // every message, as "frame:bytes "
+  template <class Bytes> void hear(int at, const Bytes& bytes, int count) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "%d:", at);
+    heard += text;
+    for (int i = 0; i < count; ++i) {
+      std::snprintf(text, sizeof(text), "%02X", (unsigned) bytes[i]);
+      heard += text;
+    }
+    heard += ' ';
+  }
   void prepare(const sonore::ProcessSpec& spec) {
+    if (throws) throw std::bad_alloc();
     ++prepares;
     preparedOffline = spec.offline;
     gainAtPrepare = spec.params ? spec.params[0] : -1.0f;
@@ -35,8 +53,13 @@ struct SonoreDsp {
   void process(sonore::ProcessContext& ctx, const float* p) {
     ++blocks;
     for (float& v : room) v += 1.0f;
-    for (const auto m : ctx.midi)
+    for (const auto m : ctx.midi) {
       if (m.getMessage().isNoteOn()) note = m.getMessage().getNoteNumber();
+      const int bytes[3] = {m.getMessage().getRawStatus(), m.getMessage().getRawData1(), m.getMessage().getRawData2()};
+      hear(m.samplePosition, bytes, sonore::shortMessageLength(bytes[0]));
+    }
+    for (auto s = ctx.midi.sysexBegin(); s != ctx.midi.sysexEnd(); ++s)
+      hear(s->samplePosition, ctx.midi.sysexData(*s), (int) s->length);
     keyed = ctx.sidechainActive;
     offline = ctx.offline;
     for (size_t c = 0; c < 2; ++c) {
@@ -66,7 +89,7 @@ static sonore::PluginDescriptor describe() {
   d.producesMidi = true; // an effect that takes the context is given notes if it makes them
   return d;
 }
-static const sonore::PluginDescriptor kDesc = describe();
+static sonore::PluginDescriptor kDesc = describe(); // one check asks for split blocks, the others for whole ones
 
 #include <sonore/clap_wrapper.h>
 #include <sonore/auv3_wrapper.h>
@@ -100,6 +123,51 @@ int32_t pull(void* block, AudioUnitRenderActionFlags*, const AudioTimeStamp*, ui
       ((float*) in->mBuffers[c].mData)[i] = bus == 0 ? 0.25f : 0.5f + 0.25f * (float) c;
   return 0;
 }
+
+/** The song, playing in 4/4 at 120: every block starts at `beat`, in the first bar. */
+struct Song {
+  double beat = 0.0;
+};
+using ContextInvoke = BOOL (*)(void* block, double* tempo, double* numerator, long* denominator, double* beat,
+                               long* toNextBeat, double* downbeat);
+BOOL context(void* block, double* tempo, double* numerator, long* denominator, double* beat, long* toNextBeat,
+             double* downbeat) {
+  const Song* song = sonore::detail::blockCapture<Song*, ContextInvoke>(block);
+  if (tempo) *tempo = 120.0;
+  if (numerator) *numerator = 4.0;
+  if (denominator) *denominator = 4;
+  if (beat) *beat = song->beat;
+  if (toNextBeat) *toNextBeat = 0;
+  if (downbeat) *downbeat = 0.0;
+  return YES;
+}
+using MovingInvoke = BOOL (*)(void* block, unsigned long* flags, double* sample, double* start, double* end);
+BOOL moving(void*, unsigned long* flags, double* sample, double* start, double* end) {
+  if (flags) *flags = 2; // AUHostTransportStateMoving
+  if (sample) *sample = 0.0;
+  if (start) *start = 0.0;
+  if (end) *end = 0.0;
+  return YES;
+}
+
+/** One MIDIEventList render event: a packet for each {} of words. */
+struct ListEvent {
+  std::vector<uint32_t> memory;
+  ListEvent(int64_t when, const std::vector<std::vector<uint32_t>>& packets) : memory(8 + 20 * packets.size()) {
+    auto* e = head();
+    e->eventSampleTime = when;
+    e->eventType = auv3::kEventMIDIEventList;
+    e->eventList.protocol = 2;
+    e->eventList.numPackets = (uint32_t) packets.size();
+    uint32_t* at = (uint32_t*) &e->eventList.packet[0];
+    for (const auto& words : packets) {
+      at[2] = (uint32_t) words.size(); // after its time, which is 0
+      for (size_t i = 0; i < words.size(); ++i) at[3 + i] = words[i];
+      at += 3 + words.size();
+    }
+  }
+  auv3::MidiEventListEvent* head() { return reinterpret_cast<auv3::MidiEventListEvent*>(memory.data()); }
+};
 
 struct Out {
   float left[kFrames], right[kFrames];
@@ -159,6 +227,30 @@ struct Host {
     ts.mFlags = kAudioTimeStampSampleTimeValid;
     AudioUnitRenderActionFlags flags = 0;
     return auv3::callBlock<int32_t>(block, &flags, &ts, kFrames, bus, &io.list, (void*) &pullBlock);
+  }
+  /** The block at frame `when` with `events` in it, which are given to the
+   *  unit as they are: through the framework they would first be turned into
+   *  whichever protocol it settled on. What the DSP then heard. */
+  std::string renderEvents(double when, std::vector<ListEvent> events) {
+    for (size_t i = 0; i + 1 < events.size(); ++i)
+      events[i].head()->next = reinterpret_cast<const auv3::EventHeader*>(events[i + 1].head());
+    struct {
+      AudioBufferList list;
+      AudioBuffer second;
+    } io{};
+    Out out;
+    io.list.mNumberBuffers = 2;
+    float* channels[2] = {out.left, out.right};
+    for (int c = 0; c < 2; ++c) *(&io.list.mBuffers[0] + c) = {1, sizeof(out.left), channels[c]};
+    AudioTimeStamp ts{};
+    ts.mSampleTime = when;
+    ts.mFlags = kAudioTimeStampSampleTimeValid;
+    AudioUnitRenderActionFlags flags = 0;
+    dsp().heard.clear();
+    const auto* first = events.empty() ? nullptr : reinterpret_cast<const auv3::EventHeader*>(events[0].head());
+    const int32_t r = auv3::callBlock<int32_t>(auv3::send<void*>(unit, "internalRenderBlock"), &flags, &ts, kFrames,
+                                               (long) 0, &io.list, first, (void*) &pullBlock);
+    return r == noErr ? dsp().heard : "an error";
   }
   SonoreDsp& dsp() { return auv3::unitOf(unit)->shared.dsp; }
 };
@@ -252,6 +344,45 @@ int main() {
   host.render(main, at);
   at += kFrames;
   check(main.all(0.25f), "and one the user interrupts is over");
+  ramp(0.0f, 0);
+  host.render(main, at);
+  at += kFrames;
+  ramp(4.0f, 16);
+  auv3::callBlock<void>(schedule, kImmediate + 16, 4 * kFrames - 16, (uint64_t) 0, 0.0f);
+  faded = true;
+  for (int b = 1; b <= 4; ++b, at += kFrames) {
+    host.render(main, at);
+    faded = faded && main.all(1.0f - (float) (b * kFrames - 16) / (float) (4 * kFrames - 16));
+  }
+  check(faded, "a ramp that follows a short one in the same block starts where and when that one ends");
+  // Set off 48 frames into a block, 192 long: it has 16 of them behind it when
+  // the block ends, and not 64 of 240. Whole blocks, and then pieces of 16
+  // frames with the ramp setting off 8 into one.
+  auv3::callBlock<void>(schedule, kImmediate + 48, (uint32_t) 192, (uint64_t) 0, 4.0f);
+  faded = true;
+  for (const float want : {16.0f, 80.0f, 144.0f, 192.0f}) {
+    host.render(main, at);
+    at += kFrames;
+    faded = faded && main.all(want / 192.0f);
+  }
+  check(faded, "a ramp that sets off late in a block has gone no further than its own frames");
+  ramp(0.0f, 0);
+  host.render(main, at);
+  at += kFrames;
+  const int whole = kDesc.automationGranularity;
+  kDesc.automationGranularity = 16;
+  auv3::callBlock<void>(schedule, kImmediate + 8, (uint32_t) 80, (uint64_t) 0, 4.0f);
+  faded = true;
+  for (int b = 0; b < 2; ++b, at += kFrames) {
+    host.render(main, at);
+    for (uint32_t i = 0; i < kFrames; ++i) {
+      const int end = (b * (int) kFrames + (int) i) / 16 * 16 + 16; // of the piece the frame is in
+      const float want = end >= 88 ? 1.0f : (float) (end - 8) / 80.0f;
+      faded = faded && std::fabs(main.left[i] - want) < 1e-5f;
+    }
+  }
+  kDesc.automationGranularity = whole;
+  check(faded, "...nor in a block split under it, where it sets off inside a piece");
   check(host.render(main, at, 0, 8) != noErr, "a buffer too small for the block is refused");
   at += kFrames;
 
@@ -294,6 +425,17 @@ int main() {
   if (host.block) host.render(main, kFrames);
   check(!host.dsp().offline, "...until it is over");
 
+  // ── A prepare() that throws ──
+  auv3::send<void>(host.unit, "deallocateRenderResources");
+  host.dsp().throws = true;
+  check(!host.allocate(), "one whose prepare() throws is not allocated");
+  host.dsp().throws = false;
+  check(host.allocate() && host.render(main, 0.0) == noErr, "...and can be the next time");
+  host.dsp().throws = true;
+  auv3::send<void>(host.unit, "reset");
+  host.dsp().throws = false;
+  check(host.render(main, kFrames) != noErr, "nor does it render when a reset threw");
+
   // ── Formats a block is not rendered in ──
   auv3::send<void>(host.unit, "deallocateRenderResources");
   const char* const in = "inputBusses";
@@ -318,6 +460,78 @@ int main() {
   auv3::send<void>(host.unit, "setFullStateForDocument:", document);
   check(bypassed(), "a document does");
   auv3::release(document);
+  if (gain) auv3::send<void>(gain, "setValue:", 2.0f);
+  check(host.allocate() && host.render(main, 0.0) == noErr && main.all(0.25f),
+        "...from the first frame, and not with a fade of the effect");
+  auv3::send<void>(host.unit, "setShouldBypassEffect:", (BOOL) NO);
+  auv3::send<void>(host.unit, "reset");
+  check(host.render(main, 0.0) == noErr && main.all(0.5f), "and one switched off before a reset is off after it");
+  auv3::send<void>(host.unit, "deallocateRenderResources");
+
+  // ── Blocks split where a parameter moves ──
+  Song song;
+  song.beat = 4.0 - 23.5 * 2.0 / 48000.0; // the bar line is 24 frames in, at two beats a second
+  sonore::detail::BlockLiteral<Song*, ContextInvoke> contextBlock{};
+  sonore::detail::BlockLiteral<Song*, MovingInvoke> movingBlock{};
+  sonore::detail::makeGlobalBlock(contextBlock, &context, &song);
+  sonore::detail::makeGlobalBlock(movingBlock, &moving, &song);
+  auv3::send<void>(host.unit, "setMusicalContextBlock:", (void*) &contextBlock);
+  auv3::send<void>(host.unit, "setTransportStateBlock:", (void*) &movingBlock);
+  kDesc.automationGranularity = 16;
+  schedule = host.allocate() ? auv3::send<void*>(host.unit, "scheduleParameterBlock") : nullptr;
+  if (!schedule) return 1;
+  at = 0.0;
+  ramp(0.0f, 0);
+  int blocks = host.dsp().blocks;
+  host.render(main, at);
+  at += kFrames;
+  check(main.all(0.0f) && host.dsp().blocks == blocks + 1, "a block no parameter moves in is whole");
+  ramp(4.0f, 2 * kFrames);
+  bool stepped = true;
+  blocks = host.dsp().blocks;
+  for (uint32_t b = 0; b < 2; ++b, at += kFrames) {
+    host.render(main, at);
+    for (uint32_t i = 0; i < kFrames; ++i)
+      stepped = stepped && std::fabs(main.left[i] - 0.125f * (float) ((b * kFrames + i) / 16 + 1)) < 1e-5f;
+  }
+  check(stepped && host.dsp().blocks == blocks + 8, "under a ramp it is split every 16 frames, in the next block too");
+  check(host.dsp().song.barNumber == 1 && host.dsp().song.barStartBeats == 4.0 &&
+            host.dsp().song.positionBeats > 4.0,
+        "and a piece after a bar line is told the new bar");
+  blocks = host.dsp().blocks;
+  host.render(main, at);
+  at += kFrames;
+  check(main.all(1.0f) && host.dsp().blocks == blocks + 1, "and once it is there, whole again");
+
+  // ── MIDI as event lists ──
+  const auto heard = [&](std::vector<ListEvent> events) {
+    const std::string got = host.renderEvents(at, std::move(events));
+    at += kFrames;
+    return got;
+  };
+  const auto now = [&](int frame, std::vector<std::vector<uint32_t>> packets) {
+    return ListEvent((int64_t) at + frame, packets);
+  };
+  check(heard({now(5, {{0x20903C64u, 0x10F80000u}, {0x10F20108u}})}) == "5:903C64 5:F8 5:F20108 ",
+        "a note, a clock and a song position");
+  check(heard({now(9, {{0x30047E7Fu, 0x09010000u}})}) == "9:F07E7F0901F7 ", "GM System On, a SysEx in one packet");
+  // Two of thirteen bytes, on groups 0 and 1, in turn, over three events and two blocks.
+  check(heard({now(3, {{0x30167D01u, 0x02030405u, 0x31167D11u, 0x12131415u}}), now(40, {{0x31267D16u, 0x1718191Au}})})
+            .empty(),
+        "nothing of a SysEx that is not all there");
+  check(heard({now(7, {{0x30267D06u, 0x0708090Au, 0x31311B00u, 0u}, {0x30310B00u, 0u}})}) ==
+            "7:F07D11121314157D161718191A1BF7 7:F07D01020304057D060708090A0BF7 ",
+        "and then each whole, where it ends");
+  heard({now(3, {{0x30167D01u, 0x02030405u}})});
+  auv3::send<void>(host.unit, "reset");
+  check(heard({now(3, {{0x30310B00u, 0u}})}).empty(), "one a reset cut off does not end after it");
+  check(heard({now(0, {{0x40220000u, 0x60000000u}, {0x40330102u, 0xFFFFFFFFu}})}) ==
+            "0:B26500 0:B26400 0:B20630 0:B22600 0:B36301 0:B36202 0:B3067F 0:B3267F ",
+        "a MIDI 2.0 bend range, an RPN, and an NRPN");
+  check(heard({now(0, {{0x40C10001u, 0x05000203u}, {0x40C10000u, 0x06000203u}})}) == "0:B10002 0:B12003 0:C105 0:C106 ",
+        "a program change with its bank, and one without");
+  check(heard({now(0, {{0x40603C00u, 0xC0000000u}})}).empty(), "a bend of one note is still not one of them all");
+  kDesc.automationGranularity = 0;
 
   auv3::release(host.unit);
   auv3::send<void>(pool, "drain");

@@ -283,5 +283,5 @@ later. Every plugin Sonorie generates is built on Sonore.
   face of its own.
 - [Testing your plugin](testing.md): the validators a host vendor runs first.
 - [Platforms and formats](platforms-and-formats.md): what runs where.
-- [Writing plugins with a coding agent](../../README.md#writing-plugins-with-a-coding-agent),
+- [Writing plugins with a coding agent](https://github.com/SonorieAI/sonore-sdk/blob/main/README.md#writing-plugins-with-a-coding-agent),
   in the README: `llms.txt`, and what each MCP tool answers.

@@ -23,9 +23,10 @@
 //
 // The host window is the peer's own window inside the TopLevelWindow the
 // component is in (TopLevelWindow::getContentHandle). Anywhere else -- a
-// plugin editor -- setParentWindow() (setParentView() on a Mac) names it
-// (NativeEditor::handle()), and the caller ticks updateBounds() from its own
-// clock. An editor's scale is the one its host gave it. When the editor
+// plugin editor -- setParentWindow() (setParentView() on a Mac) names it, and
+// the caller ticks updateBounds() from its own clock: in an
+// AudioProcessorEditor, setParentWindow(nativeWindow()) and updateBounds() in
+// editorTick(). An editor's scale is the one its host gave it. When the editor
 // closes the native window is taken out of it, alive, and the handle
 // forgotten: name the next editor's when it opens.
 //
@@ -782,10 +783,10 @@ public:
   }
 
   /** Where the socket goes when this is not in a TopLevelWindow: a plugin
-   *  editor's window, its X window id in a pointer as NativeEditor::handle()
-   *  gives it. Null returns to finding it, as does that editor closing: the
-   *  client is then given back to the root window, still held, and goes into
-   *  the next window named here. */
+   *  editor's window, its X window id in a pointer as
+   *  AudioProcessorEditor::nativeWindow() gives it. Null returns to finding
+   *  it, as does that editor closing: the client is then given back to the
+   *  root window, still held, and goes into the next window named here. */
   void setParentWindow(void* parent) {
     explicitParent_ = parent;
     place();

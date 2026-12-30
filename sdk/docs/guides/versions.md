@@ -3,7 +3,8 @@
 The SDK follows Semantic Versioning from 1.0.0, so a version number makes
 promises about your code and your users' sessions:
 
-- code that built keeps building within 1.x;
+- code that built keeps building within 1.x, and a web page that worked keeps
+  working;
 - nothing is removed without a deprecation first;
 - what a user saved keeps loading.
 
@@ -32,7 +33,7 @@ What moves in the number says what to expect from an update:
 | 1.2.1 | 1.3.0 | additions; your code still builds |
 | 1.3.0 | 2.0.0 | what was deprecated is gone |
 
-To have CMake fetch a release, name its tag (before 1.0.0 is out, `develop`):
+To have CMake fetch a release, name its tag:
 
 ```cmake
 include(FetchContent)
@@ -99,14 +100,49 @@ int main() {
 
 Anything in a namespace whose name is or ends in `detail` (`detail`,
 `eqdetail`); the format wrappers' own namespaces (`clapwrap`, `vst3`, `au`,
-`auv3`, `aax`, `lv2`, `lv2ui`) and `wasm_abi.h`, beyond the hooks and macros
-these guides describe; the tests, the scripts and the feature map, and behaviour
-the documentation calls unspecified. The API reference leaves the `detail`
-namespaces out for that reason.
+`auv3`, `aax`, `lv2`, `lv2ui`, `standalone`) and `wasm_abi.h`, beyond the hooks
+and macros these guides describe; the namespaces around one system's own calls
+(`win32`, `cocoa`, `gtk`, `android`, `apple`, and in `gfx` `cocoa`, `x11`,
+`uikit`, `uia`, `nsax`); the tests, the scripts and the feature map, and
+behaviour the documentation calls unspecified. The API reference leaves the
+`detail` namespaces out for that reason.
+
+Nor any macro but the ones named below; nor the options of the standalone
+application other than `--verify`, `--render` and `--input`, and what it prints.
+
+The audio devices are in `standalone` and are covered, as a program of your own
+opens them too:
+
+| System | Output | Input |
+| --- | --- | --- |
+| Windows | `WasapiOutput` | `WasapiInput` |
+| macOS | `CoreAudioOutput` | `CoreAudioInput` |
+| Linux | `LinuxOutput`, which takes JACK or ALSA; `JackOutput`, `AlsaOutput` | `AlsaInput` |
+| iOS | `IosAudioOutput` | `IosAudioInput` |
+| Android | `AAudioOutput` | `AAudioInput` |
+| any other | | `NullAudioInput`, which never opens |
+
+`PlatformAudioInput`, in `audio_input.h`, is the input of the system it is
+compiled for. An ASIO driver is `asio::AsioOutput`, covered as every namespace
+not named above is.
 
 What a plugin writes for the wrappers is covered: `SONORE_NUM_PARAMS`, the
 `SONORE_UI_*` macros, the descriptor named `kDesc`, and `SonoreDsp` with the
-methods the wrappers look for in it.
+methods the wrappers look for in it. So are the version and deprecation macros
+above, the other macros these guides name, and `SONORE_START_APPLICATION`,
+`SONORE_LEAK_DETECTOR` and `SONORE_TRANS`.
+
+What a web page uses is covered: the members of `window.sonore` in
+`sonore/sonore.d.ts` and the `sonore:ready` event. A minor version may add
+members, and fields to what they hand a page. Two kinds of member are not:
+
+- those that begin with two underscores, which are the host's way in;
+- `accent`, `assets`, `skins`, `skin()` and `skinFrame()`, the studio's skins,
+  which are empty in a plugin.
+
+What a script checks a plugin with is covered too: the standalone's `--verify`,
+whose exit code is 0 for a pass, `--render <file> [seconds]`, and `--input <file>`
+with either. A later `--verify` may find what this one does not.
 
 ## Your own plugin's versions
 

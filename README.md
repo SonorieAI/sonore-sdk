@@ -171,7 +171,8 @@ commercial products; the patent grant and its termination clause come with it.
 Two files are worth reading before you ship something built with this:
 
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md): the vendored headers
-  (CLAP, LV2, VST3 C API, minimp3, stb_vorbis) and their licences, plus the
+  (CLAP, LV2, VST3 C API, minimp3, stb_vorbis) and their licences, the notices
+  of HarfBuzz, Unicode and Microsoft that the native editor's text needs, plus the
   format obligations no software licence can grant you: AAX requires Avid's
   approval and a PACE signature on every build, Steinberg's terms govern the
   VST name and logo, and VST2 is deliberately impossible.

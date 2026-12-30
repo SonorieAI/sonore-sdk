@@ -1685,6 +1685,12 @@ static void testApplication() {
     a.release();
     check(b.acquire(), "and can once it is released (the mutex went with the last handle)");
     b.release();
+    // Two names of two Japanese characters, and two that differ in what a
+    // lock's name does not keep.
+    appd::InstanceLock c(lockName + "\xE9\x9F\xB3\xE6\xBA\x90"), d(lockName + "\xE5\x8A\xB9\xE6\x9E\x9C"),
+        e(lockName + " 1"), f(lockName + "_1");
+    check(c.acquire() && d.acquire() && e.acquire() && f.acquire(),
+          "two applications with names that are only alike have a lock each");
   }
 
   const std::string name = "SonoreAppTest-" + std::to_string((unsigned long) GetCurrentProcessId());
@@ -1802,6 +1808,40 @@ static void testForwardToBusyInstance() {
   fs::remove(marker, ec);
 }
 
+/** A file opened while the first instance is saving on its way out: that one
+ *  takes no more command lines, and the second one runs once it has gone. */
+static void testForwardToEndingInstance() {
+  std::printf("\n-- Application: a second launch while the first shuts down --\n");
+  const std::string name = "SonoreAppEnding-" + std::to_string((unsigned long) GetCurrentProcessId());
+  const fs::path marker = fs::temp_directory_path() / (name + ".log");
+  std::error_code ec;
+  fs::remove(marker, ec);
+  const std::wstring m = marker.wstring();
+  const std::wstring n = msgboxd::widen(name);
+  const std::wstring sessionTitle = L"SonoreApplication:" + n;
+  const auto endSession = [&]() {
+    DWORD_PTR agreed = 0;
+    if (HWND session = FindWindowW(nullptr, sessionTitle.c_str()))
+      SendMessageTimeoutW(session, WM_QUERYENDSESSION, 0, 0, SMTO_ABORTIFHUNG, 5000, &agreed);
+  };
+
+  PROCESS_INFORMATION first = launchChild(L"--app-child \"" + m + L"\" " + n + L" busy-end");
+  check(waitForText(marker.string(), "init:"), "the first instance starts");
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  endSession();
+  PROCESS_INFORMATION second = launchChild(L"--app-child \"" + m + L"\" " + n + L" late.wav");
+  const auto start = Clock::now();
+  check(waitForText(marker.string(), "late.wav", 8000) && msSince(start) < 8000, "the file is opened, soon after");
+  const std::string log = readFile(marker.string());
+  check(log.find("another:") == std::string::npos && log.find("init:", log.find("shutdown")) != std::string::npos,
+        "by the second instance, once the first has shut down");
+  check(finish(first, 15000) == 7, "which ended as usual");
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  endSession();
+  check(finish(second, 40000) == 7, "and so does the second");
+  fs::remove(marker, ec);
+}
+
 /** Closing an application's console: Windows sends CTRL_CLOSE_EVENT and
  *  ends the process as soon as the handler returns. */
 static void testConsoleClose() {
@@ -1897,6 +1937,7 @@ int main(int argc, char** argv) {
   testEmbedding();
   testApplication();
   testForwardToBusyInstance();
+  testForwardToEndingInstance();
   testConsoleClose();
   MessageManager::deleteInstance();
 

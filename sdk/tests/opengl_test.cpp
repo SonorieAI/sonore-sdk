@@ -13,9 +13,13 @@
 // a custom fragment shader, the component's own software painting composited
 // over GL content, a core profile, a shared context, multisampling, the
 // renderer callbacks' order and thread, the surface following its component,
-// the host destroying the editor window under a running render thread, and
-// two hundred attach/detach cycles with the process's GDI, USER and kernel
-// handles counted.
+// the editor window closing under running render threads and in the middle of
+// a frame, and two hundred attach/detach cycles with the process's GDI, USER
+// and kernel handles counted.
+//
+// On X11 there is a third part: two modules with a surface each, as two OpenGL
+// plugins in one host are, and an X error of the host's own after each of them
+// has come and gone.
 //
 // The GL half runs on Windows, on X11 and on macOS (`plat` is what differs).
 // Where no context can be created -- a CI runner with no GPU driver, a remote
@@ -28,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -844,6 +849,37 @@ static void sceneChecks(OpenGLContext& c, const char* label) {
   }
 }
 
+/** Asks the window system itself, in its last call, whether there is still a
+ *  surface to delete GL objects on. */
+struct AskingRenderer : CountingRenderer {
+  explicit AskingRenderer(OpenGLContext& c) : context(c) {}
+  OpenGLContext& context;
+  std::atomic<bool> hadSurface{false};
+  void* surface = nullptr;
+  std::function<void()> duringFrame;
+
+  void renderOpenGL() override {
+    CountingRenderer::renderOpenGL();
+    if (duringFrame) duringFrame();
+  }
+  void openGLContextClosing() override {
+    CountingRenderer::openGLContextClosing();
+    hadSurface = context.isActive() && plat::exists(surface);
+  }
+  bool attach(Component& view, void* parent) {
+    context.setRenderer(this);
+    context.setContinuousRepainting(true);
+    const bool ok = context.attachTo(view, parent);
+    surface = context.nativeSurfaceHandle();
+    return ok;
+  }
+  /** Shut down with the window, in order, before the surface went. */
+  bool closedInTime() const {
+    return closed == 1 && outOfOrder == 0 && hadSurface && closedOn.load() == createdOn.load() &&
+           !context.isAttached() && !plat::exists(surface);
+  }
+};
+
 /** The component's own painting, composited by the context into a
  *  framebuffer the size of the surface, over opaque blue. */
 static Bitmap compositeOf(OpenGLContext& context) {
@@ -1161,9 +1197,6 @@ static int glTests() {
       const plat::Pool pool;
       doomedWindow.close();
     }
-#if !defined(_WIN32)
-    pump(50); // the word of it comes with the next tick
-#endif
     check(rd.closed == 1 && rd.closedOn.load() == rd.createdOn.load(),
           "destroying the editor window closes the renderer inside the destruction, on its thread");
     check(!doomed.isAttached() && !plat::exists(doomedSurface), "the context knows its surface is gone");
@@ -1173,6 +1206,84 @@ static int glTests() {
     check(!doomed.executeOnGLThread([](OpenGLContext&) {}, true), "work for a dead context is refused");
     doomed.detach();
     check(rd.closed == 1 && rd.outOfOrder == 0, "a detach afterwards closes nothing twice");
+  }
+
+  // ── Two editors, one of them with three contexts, closing under them ──
+  {
+    Background rootA, rootB;
+    Overlay one, two, three, other;
+    for (Overlay* v : {&one, &two, &three}) rootA.addChild(v);
+    rootB.addChild(&other);
+    one.setBounds(Rect(0, 0, 40, 30));
+    two.setBounds(Rect(45, 0, 40, 30));
+    three.setBounds(Rect(0, 40, 40, 30));
+    other.setBounds(Rect(5, 5, 50, 40));
+    NativeWindow windowA, windowB;
+    const plat::Pumped pumpA(windowA), pumpB(windowB);
+    OpenGLContext first, onMessageThread, elsewhere;
+    std::unique_ptr<OpenGLContext> doomed(new OpenGLContext());
+    AskingRenderer r1(first), r2(onMessageThread), r3(elsewhere);
+    struct Deletes : CountingRenderer {
+      std::unique_ptr<OpenGLContext>* what = nullptr;
+      void openGLContextClosing() override {
+        CountingRenderer::openGLContextClosing();
+        what->reset();
+      }
+    } deletes;
+    onMessageThread.setRenderThreadEnabled(false);
+    bool attached = false;
+    {
+      const plat::Pool pool;
+      plat::openWindow(windowA, rootA, 120, 90);
+      plat::openWindow(windowB, rootB, 120, 90);
+      // The first one is in the other window before, which must not matter.
+      attached = first.attachTo(other, windowB.handle());
+      first.detach();
+      attached = attached && r1.attach(one, windowA.handle()) && r2.attach(two, windowA.handle()) &&
+                 r3.attach(other, windowB.handle());
+    }
+    check(attached, "contexts in two windows, one of them moved from the other");
+    const plat::Pumped pump1(first), pump2(onMessageThread), pump3(elsewhere);
+    check(waitUntil([&]() { return r1.rendered > 2 && r2.rendered > 2 && r3.rendered > 2; }, 3000),
+          "...all drawing");
+    // Refused on that thread, and the context is still one to shut down.
+    first.executeOnGLThread([](OpenGLContext& c) { c.detach(); }, true);
+    // Attached last, so closed first; and its renderer deletes another then.
+    OpenGLContext last;
+    last.setRenderThreadEnabled(false);
+    last.setRenderer(&deletes);
+    deletes.what = &doomed;
+    CountingRenderer idle;
+    doomed->setRenderer(&idle);
+    check(doomed->attachTo(three, windowA.handle()) && last.attachTo(three, windowA.handle()),
+          "...and two more, one of which deletes the other as it closes");
+    {
+      const plat::Pool pool;
+      windowA.close();
+    }
+    check(r1.closedInTime() && r2.closedInTime(),
+          "a window that closes shuts its contexts down while their surfaces still exist");
+    check(deletes.closed == 1 && !doomed && idle.closed == idle.created,
+          "a context deleted by another's closing call is closed once");
+    const int drawn = r3.rendered;
+    check(elsewhere.isAttached() && r3.closed == 0 && waitUntil([&]() { return r3.rendered > drawn + 2; }, 2000),
+          "the other window's goes on drawing");
+    // From inside a frame, on the message thread, by a context that outlives it.
+    elsewhere.detach();
+    onMessageThread.detach();
+    AskingRenderer r4(onMessageThread);
+    const bool again = r4.attach(other, windowB.handle());
+    r4.duringFrame = [&]() { windowB.close(); };
+    {
+      const plat::Pool pool;
+      waitUntil([&]() { return r4.closed > 0; }, 2000);
+    }
+    check(again && r4.closedInTime() && r4.rendered == 1 && !windowB.isOpen(),
+          "a renderer that closes the window in a frame gets its closing call there, and no more frames");
+    pump(30);
+    first.detach();
+    onMessageThread.detach();
+    check(r1.closed == 1 && r4.closed == 1, "detaching afterwards closes nothing twice");
   }
 
   // ── OpenGLAppComponent ──
@@ -1266,12 +1377,85 @@ static int glTests() {
 }
 #endif
 
+#if defined(SONORE_TEST_GL_MODULE_A)
+// ── Two plugins with a surface each, in one host ────────────────────────────
+
+struct GlModule {
+  explicit GlModule(const char* path) : lib(dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
+    if (!lib) return;
+    openSurface = (bool (*)(void*)) dlsym(lib, "gl_module_open");
+    closeSurface = (void (*)()) dlsym(lib, "gl_module_close");
+  }
+  void* lib = nullptr;
+  bool (*openSurface)(void*) = nullptr;
+  void (*closeSurface)() = nullptr;
+};
+
+static int g_hostHeard = 0;
+
+/** An error on a connection of the host's: how often its handler was told. */
+static int hostError() {
+  g_hostHeard = 0;
+  ::XWindowAttributes a;
+  XGetWindowAttributes(plat::display(), 0x7654321, &a);
+  XSync(plat::display(), False);
+  return g_hostHeard;
+}
+
+static void twoModuleTests() {
+  std::printf("\n── Two OpenGL plugins in one host ──\n");
+  if (!plat::display()) {
+    std::printf("  SKIPPED -- no X display\n");
+    return;
+  }
+  GlModule a(SONORE_TEST_GL_MODULE_A), b(SONORE_TEST_GL_MODULE_B);
+  check(a.openSurface && b.openSurface, "both modules load");
+  if (!a.openSurface || !b.openSurface) return;
+  void* const windowA = plat::makeHost();
+  void* const windowB = plat::makeHost();
+  const ::XErrorHandler hosts = [](::Display*, ::XErrorEvent*) { return ++g_hostHeard; };
+  const ::XErrorHandler before = XSetErrorHandler(hosts);
+  if (!a.openSurface(windowA)) {
+    std::printf("  SKIPPED -- no OpenGL surface could be created\n");
+  } else {
+    check(b.openSurface(windowB) && hostError() == 1, "with both open, the host's error handler hears the host's errors");
+    b.closeSurface();
+    a.closeSurface();
+    check(XSetErrorHandler(hosts) == hosts, "closed the last first, they leave its handler as it was");
+    a.openSurface(windowA);
+    b.openSurface(windowB);
+    a.closeSurface();
+    check(hostError() == 1, "and with the first of them closed");
+    for (int i = 0; i < 3; ++i) {
+      a.openSurface(windowA);
+      b.closeSurface();
+      b.openSurface(windowB);
+      a.closeSurface();
+    }
+    a.openSurface(windowA);
+    check(hostError() == 1, "and after each was opened again over the other");
+    a.closeSurface();
+    dlclose(a.lib);
+    check(hostError() == 1, "and with the first one's plugin removed");
+    b.closeSurface();
+    dlclose(b.lib);
+    check(hostError() == 1, "and with both");
+  }
+  XSetErrorHandler(before);
+  plat::destroyHost(windowA);
+  plat::destroyHost(windowB);
+}
+#endif
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── OpenGL and the 3D maths ─────────────────────────────────────────\n");
   mathsTests();
 #if defined(TEST_HAS_WINDOWS)
   glTests();
+#if defined(SONORE_TEST_GL_MODULE_A)
+  twoModuleTests();
+#endif
 #else
   std::printf("\n── OpenGL ──\n  SKIPPED -- built without a window system\n");
 #endif

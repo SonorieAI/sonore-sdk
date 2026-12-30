@@ -3093,6 +3093,21 @@ void testTextFields() {
           "a click past the end of a text that ends in a space goes after it");
     check(typedAfterClick("hello \nbye", 0) == "hello world\nbye" && typedAfterClick("hello \n", 0) == "hello world\n",
           "and past a line with another after it, before the break");
+
+    // A space after a Hebrew word: the line goes on at its left end, where the
+    // caret is and stays. After a Latin one it goes to the right.
+    const auto caretAfter = [&](const std::string& text) {
+      notes.setText("");
+      for (size_t i = 0; i < text.size();) type(router, (char32_t) Font::nextCodepoint(text, i));
+      Rect box;
+      notes.caretBounds(&box);
+      return box.x;
+    };
+    const std::string shalom = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+    const float left = caretAfter(shalom);
+    check(caretAfter(shalom + " ") == left && caretAfter(shalom + "  ") == left &&
+              caretAfter(shalom + " abc ") == left && caretAfter("abc ") > caretAfter("abc"),
+          "a space typed after a Hebrew word leaves the caret at the line's end, on the left");
   }
 
   std::printf("TextArea: selecting by words and paragraphs\n");
@@ -3173,6 +3188,47 @@ void testValueBoxReturn() {
     enter();
     check(asked == 2 && box.isEditing() == !accept, "and the next edit is one of its own");
   }
+}
+
+/** Ctrl+Alt with a letter is not Ctrl with it: on many Windows layouts that is
+ *  how a character is typed, and it is somebody else's shortcut elsewhere. */
+void testCtrlAltInAField() {
+  std::printf("Ctrl, Alt and a letter in a text field\n");
+  Widget root;
+  root.setFont(g_font);
+  root.setBounds({0.0f, 0.0f, 300.0f, 200.0f});
+  TextEditor line;
+  TextArea area;
+  root.addChild(&line);
+  root.addChild(&area);
+  line.setBounds({0.0f, 0.0f, 200.0f, 24.0f});
+  area.setBounds({0.0f, 40.0f, 200.0f, 100.0f});
+  MouseRouter router(root);
+  int elsewhere = 0;
+  router.onUnhandledKey = [&](const KeyPress& k) {
+    if (k.ctrlDown && k.altDown) ++elsewhere;
+    return true;
+  };
+  Clipboard::setText("kept");
+  const auto tryAll = [&](auto& field, const char* what) {
+    field.setText("Pad 1");
+    router.setFocus(&field);
+    elsewhere = 0;
+    type(router, 'a', true, false, true);
+    const bool selected = field.hasSelection();
+    field.selectAll();
+    for (const char c : {'c', 'x', 'v'}) type(router, (uint32_t) c, true, false, true);
+    std::string clip;
+    Clipboard::getText(&clip);
+    check(!selected && field.getText() == "Pad 1" && clip == "kept" && elsewhere == 4, what);
+  };
+  tryAll(line, "a TextEditor leaves Ctrl+Alt+A, C, X and V to whoever has them");
+  tryAll(area, "and so does a TextArea");
+  type(router, 'a', true);
+  type(router, 'x', true);
+  std::string clip;
+  Clipboard::getText(&clip);
+  check(area.getText().empty() && clip == "Pad 1", "Ctrl+A and Ctrl+X are its own still");
 }
 
 /** The Mac's habits, whichever machine this is. */
@@ -3296,6 +3352,7 @@ int main() {
   testTextFields();
   testValueBoxReturn();
   testFieldKeys();
+  testCtrlAltInAField();
   testPressFirst();
   std::printf("%d checks, %d failed\n", g_checks, g_failures);
   std::printf(g_failures == 0 ? "GUI WIDGETS TESTS PASSED\n" : "GUI WIDGETS TESTS FAILED\n");

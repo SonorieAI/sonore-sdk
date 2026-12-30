@@ -148,11 +148,17 @@ constexpr size_t kMaxUserSettingsBytes = (size_t) 4 * 1024 * 1024;
  * crash or a power cut leaves the PREVIOUS contents rather than half of the
  * new ones. Shared by UserSettings and PropertiesFile (application_properties.h),
  * which is why it is here rather than inside one of them.
+ *
+ * Where `path` is a symbolic link, the file it leads to is the one replaced,
+ * and the link stays (pathio::fileBehindLinks). False, and the link stays too,
+ * where that file cannot be written: its folder is missing or read-only.
  */
 inline bool writeFileAtomically(const std::string& path, const std::vector<uint8_t>& bytes) {
   if (path.empty()) return false;
   const size_t cut = path.find_last_of("/\\");
   if (cut != std::string::npos && !ensureDirectory(path.substr(0, cut))) return false;
+  const std::string file = pathio::fileBehindLinks(path);
+  if (file.empty()) return false;
 
   // A temporary of this writer's own. One shared name was truncated by
   // every other writer mid-save -- a second instance of the plugin, or a
@@ -168,7 +174,7 @@ inline bool writeFileAtomically(const std::string& path, const std::vector<uint8
 #endif
   char suffix[64];
   std::snprintf(suffix, sizeof(suffix), ".tmp-%lu-%u", pid, sequence.fetch_add(1));
-  const std::string temp = path + suffix;
+  const std::string temp = file + suffix;
   std::FILE* f = ::sonore::pathio::open(temp.c_str(), "wb");
   if (!f) return false;
   // Every step's answer counts, not only fwrite's. A settings file is a few
@@ -204,7 +210,7 @@ inline bool writeFileAtomically(const std::string& path, const std::vector<uint8
   // Another writer's replace, or a reader with the file open, holds the
   // target for an instant; that is a sharing violation, not a failure, and
   // it is waited out for a moment rather than reported as a lost save.
-  const std::wstring from = pathio::widenPath(temp.c_str()), to = pathio::widenPath(path.c_str());
+  const std::wstring from = pathio::widenPath(temp.c_str()), to = pathio::widenPath(file.c_str());
   bool moved = false;
   for (int attempt = 0; attempt < 50 && !moved; ++attempt) {
     moved = MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
@@ -219,7 +225,7 @@ inline bool writeFileAtomically(const std::string& path, const std::vector<uint8
     return false;
   }
 #else
-  if (pathio::rename(temp.c_str(), path.c_str()) != 0) {
+  if (pathio::rename(temp.c_str(), file.c_str()) != 0) {
     pathio::remove(temp.c_str());
     return false;
   }

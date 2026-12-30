@@ -69,9 +69,20 @@
 // in SONORE_LV2_FILES_START, and records the one it restores in
 // SONORE_LV2_FILES_NOW and what became of "kits/kick.wav" in _BESIDE.
 //
+// An eleventh, urn:sonore:test:lv2-ids, keeps URIDs in its state: a choice as
+// an atom:URID, of the three it knows, and one of every kind of atom that has
+// them inside. An instance starts with the choice in SONORE_LV2_IDS_START, and
+// maps as many URIs of no use as SONORE_LV2_IDS_AHEAD before its own. What it
+// restores is in SONORE_LV2_IDS_NOW: the choice, or -1 for a number that is
+// none of the three, and whether the rest is what it would save.
+//
 // With SONORE_LV2_UI_TOUCH set, the lv2-atoms interface looks for its ports by
 // name and the user has hold of "mode": taken, moved to 1, let go, and taken
 // again. It records in SONORE_LV2_UI_FEATURES what it was given.
+//
+// It can be resized, up to 800x600: past that it says the size it takes
+// through ui:resize, from inside the host's call, as an interface that is not
+// this SDK's may. It refuses to be 13 wide.
 
 #include <lv2/atom/atom.h>
 #include <lv2/core/lv2.h>
@@ -86,6 +97,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <thread>
 #include <vector>
@@ -343,10 +355,24 @@ struct UiTouch {
   void (*touch)(void*, uint32_t, bool);
 };
 
+struct UiResize {
+  void* handle;
+  int (*ui_resize)(void*, int, int);
+};
+const UiResize* g_uiResize = nullptr;
+
 void* uiInstantiate(const UiDescriptor*, const char*, const char*,
                     void (*write)(void*, uint32_t, uint32_t, uint32_t, const void*), void* controller,
                     void** widget, const LV2_Feature* const* features) {
-  if (widget) *widget = nullptr; // nothing drawn, nothing to embed
+  // Nothing drawn, nothing to embed, unless it is to be resized: a host takes
+  // one with no widget for one with no size.
+  static int face = 0;
+  if (widget) *widget = readVar("SONORE_LV2_UI_SIZED") ? &face : nullptr;
+  g_uiResize = nullptr;
+  for (int i = 0; features && features[i]; ++i)
+    if (std::strcmp(features[i]->URI, "http://lv2plug.in/ns/extensions/ui#resize") == 0)
+      g_uiResize = static_cast<const UiResize*>(features[i]->data);
+  if (readVar("SONORE_LV2_UI_SIZED") && g_uiResize) g_uiResize->ui_resize(g_uiResize->handle, 400, 300);
   if (readVar("SONORE_LV2_UI_TOUCH")) {
     const UiPortMap* ports = nullptr;
     const UiTouch* touch = nullptr;
@@ -383,7 +409,16 @@ void uiPortEvent(void*, uint32_t port, uint32_t size, uint32_t format, const voi
   std::snprintf(text, sizeof(text), "%d", (int) (*static_cast<const float*>(buffer) * 1000.0f + 0.5f));
   setVar(name, text);
 }
-const void* uiExtension(const char*) { return nullptr; }
+int uiResized(void*, int width, int height) {
+  if (width == 13) return 1;
+  if ((width > 800 || height > 600) && g_uiResize)
+    g_uiResize->ui_resize(g_uiResize->handle, width > 800 ? 800 : width, height > 600 ? 600 : height);
+  return 0;
+}
+const UiResize kUiResize = {nullptr, uiResized};
+const void* uiExtension(const char* uri) {
+  return std::strcmp(uri, "http://lv2plug.in/ns/extensions/ui#resize") == 0 ? &kUiResize : nullptr;
+}
 
 const UiDescriptor kUiDescriptor = {"urn:sonore:test:lv2-atoms#ui", uiInstantiate, uiCleanup,
                                     uiPortEvent, uiExtension};
@@ -716,7 +751,8 @@ const LV2_Descriptor kWorkerDescriptor = {
 // SONORE_LV2_STATE_RUNS, on cleanup, runs. It saves one property, and
 // schedules a job from every run(). Its activate() and deactivate() -- which
 // LV2 puts in the instantiation class, beside nothing else either -- count
-// as busy too, and SONORE_LV2_STATE_ACTIVATIONS counts activations.
+// as busy too, and SONORE_LV2_STATE_ACTIVATIONS counts activations. Nor may
+// they be called beside its save(), which takes a moment for that.
 
 struct StatePlugin {
   const WorkSchedule* schedule = nullptr;
@@ -725,6 +761,7 @@ struct StatePlugin {
   LV2_URID key = 0, type = 0;
   std::atomic<int> busy{0};      // inside run() or work()
   std::atomic<int> restoring{0}; // inside restore()
+  std::atomic<int> saving{0};    // inside save()
   std::atomic<int> overlaps{0};
   std::atomic<int> runs{0};
   std::atomic<int> activations{0};
@@ -783,6 +820,9 @@ LV2_State_Status saveStatePlugin(LV2_Handle h, LV2_State_Store_Function store, L
                                  uint32_t, const LV2_Feature* const*) {
   auto* p = static_cast<StatePlugin*>(h);
   const int32_t sample = 7;
+  p->saving.store(1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  p->saving.store(0);
   return store(handle, p->key, &sample, sizeof(sample), p->type,
                LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
 }
@@ -820,16 +860,16 @@ void cleanupState(LV2_Handle h) {
 }
 
 /** activate() and deactivate(): busy like run(), and an overlap if a
- *  restore() or a work() is under way -- any of them. */
+ *  restore(), a save() or a work() is under way -- any of them. */
 void instantiationClassCall(LV2_Handle h) {
   auto* p = static_cast<StatePlugin*>(h);
-  if (p->busy.fetch_add(1) != 0 || p->restoring.load()) p->overlaps.fetch_add(1);
+  if (p->busy.fetch_add(1) != 0 || p->restoring.load() || p->saving.load()) p->overlaps.fetch_add(1);
   // A spin, not a sleep: Windows sleeps a millisecond or more for any
   // request, and that is the audio thread's time here.
   const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(50);
   while (std::chrono::steady_clock::now() < until) {
   }
-  if (p->restoring.load()) p->overlaps.fetch_add(1);
+  if (p->restoring.load() || p->saving.load()) p->overlaps.fetch_add(1);
   p->busy.fetch_sub(1);
 }
 void activateState(LV2_Handle h) {
@@ -1229,6 +1269,115 @@ const LV2_Descriptor kSumDescriptor = {
     "urn:sonore:test:lv2-sum", instantiateSum, connectSum, nullptr, runSum, nullptr, cleanupSum, nullptr,
 };
 
+// ── urn:sonore:test:lv2-ids ─────────────────────────────────────────────────
+
+struct Ids {
+  LV2_URID choices[3] = {};
+  LV2_URID choiceKey = 0, allKey = 0, urid = 0, vector = 0, tuple = 0, object = 0, blank = 0, sequence = 0,
+           literal = 0, string = 0, single = 0, beats = 0;
+  int choice = 0;
+};
+using Bytes = std::vector<uint8_t>;
+void putWords(Bytes& out, std::initializer_list<uint32_t> words) {
+  for (const uint32_t w : words) {
+    const auto* at = reinterpret_cast<const uint8_t*>(&w);
+    out.insert(out.end(), at, at + sizeof(w));
+  }
+}
+/** An atom with its header, padded to 8. */
+void putAtom(Bytes& out, LV2_URID type, const Bytes& body) {
+  putWords(out, {(uint32_t) body.size(), type});
+  out.insert(out.end(), body.begin(), body.end());
+  out.resize((out.size() + 7u) & ~(size_t) 7u);
+}
+/** The body of an atom:Tuple with the rest in it. */
+Bytes everyKind(const Ids& p) {
+  const LV2_URID a = p.choices[0], b = p.choices[1], c = p.choices[2];
+  const auto words = [](std::initializer_list<uint32_t> w) {
+    Bytes out;
+    putWords(out, w);
+    return out;
+  };
+  Bytes literal = words({a, b});
+  literal.push_back('x');
+  Bytes object = words({a, b, c, a}); // its id and type, then a key and a context
+  putAtom(object, p.literal, literal);
+  putWords(object, {b, 0});
+  putAtom(object, p.urid, words({c}));
+  Bytes sequence = words({p.beats, 0, 0, 0}); // the unit and the padding, then a time
+  putAtom(sequence, p.object, object);
+  putWords(sequence, {1, 2}); // a time that looks like two of them
+  putAtom(sequence, p.urid, words({b}));
+  Bytes out;
+  putAtom(out, p.string, {'n', 'o', 0});
+  putAtom(out, p.vector, words({4, p.urid, c, a, b}));
+  putAtom(out, p.vector, words({4, p.single, 1, 2})); // numbers, whatever else they could be
+  putAtom(out, p.object, object);
+  putAtom(out, p.blank, words({1, c, a, 0, 4, p.urid, b})); // the first is the number of the node
+  putAtom(out, p.sequence, sequence);
+  return out;
+}
+LV2_Handle instantiateIds(const LV2_Descriptor*, double, const char*, const LV2_Feature* const* features) {
+  const LV2_URID_Map* map = findMap(features);
+  if (!map) return nullptr;
+  const auto id = [map](const char* uri) { return map->map(map->handle, uri); };
+  for (int i = 0; i < readVar("SONORE_LV2_IDS_AHEAD"); ++i) id(("urn:sonore:test:lv2-ids:" + std::to_string(i)).c_str());
+  auto* p = new Ids();
+  p->choices[0] = id("urn:sonore:test:lv2-ids#sine");
+  p->choices[1] = id("urn:sonore:test:lv2-ids#saw");
+  p->choices[2] = id("urn:sonore:test:lv2-ids#square");
+  p->urid = id(LV2_ATOM__URID);
+  p->vector = id(LV2_ATOM__Vector);
+  p->tuple = id(LV2_ATOM__Tuple);
+  p->object = id(LV2_ATOM__Object);
+  p->blank = id(LV2_ATOM__Blank);
+  p->sequence = id(LV2_ATOM__Sequence);
+  p->literal = id(LV2_ATOM__Literal);
+  p->string = id(LV2_ATOM__String);
+  p->single = id(LV2_ATOM__Float);
+  p->beats = id(LV2_ATOM__beatTime);
+  p->choiceKey = id("urn:sonore:test:lv2-ids#choice");
+  p->allKey = id("urn:sonore:test:lv2-ids#all");
+  p->choice = (std::max)(0, (std::min)(2, readVar("SONORE_LV2_IDS_START")));
+  return p;
+}
+LV2_State_Status saveIds(LV2_Handle h, LV2_State_Store_Function store, LV2_State_Handle handle, uint32_t,
+                         const LV2_Feature* const*) {
+  auto* p = static_cast<Ids*>(h);
+  const Bytes all = everyKind(*p);
+  store(handle, p->choiceKey, &p->choices[p->choice], sizeof(LV2_URID), p->urid,
+        LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
+  return store(handle, p->allKey, all.data(), all.size(), p->tuple, LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE);
+}
+LV2_State_Status restoreIds(LV2_Handle h, LV2_State_Retrieve_Function retrieve, LV2_State_Handle handle, uint32_t,
+                            const LV2_Feature* const*) {
+  auto* p = static_cast<Ids*>(h);
+  size_t size = 0;
+  uint32_t type = 0, flags = 0;
+  int choice = -1;
+  const void* value = retrieve(handle, p->choiceKey, &size, &type, &flags);
+  LV2_URID id = 0;
+  if (value && type == p->urid && size == sizeof(id)) std::memcpy(&id, value, sizeof(id));
+  for (int i = 0; i < 3; ++i)
+    if (id == p->choices[i]) choice = i;
+  if (choice >= 0) p->choice = choice;
+  const Bytes all = everyKind(*p);
+  value = retrieve(handle, p->allKey, &size, &type, &flags);
+  const bool same = value && type == p->tuple && size == all.size() && std::memcmp(value, all.data(), size) == 0;
+  setVar("SONORE_LV2_IDS_NOW", (std::to_string(choice) + (same ? " same" : " other")).c_str());
+  return LV2_STATE_SUCCESS;
+}
+const LV2_State_Interface kIdsState = {saveIds, restoreIds};
+const void* idsExtension(const char* uri) {
+  return std::strcmp(uri, LV2_STATE__interface) == 0 ? &kIdsState : nullptr;
+}
+void cleanupIds(LV2_Handle h) { delete static_cast<Ids*>(h); }
+void connectIds(LV2_Handle, uint32_t, void*) {}
+void runIds(LV2_Handle, uint32_t) {}
+const LV2_Descriptor kIdsDescriptor = {
+    "urn:sonore:test:lv2-ids", instantiateIds, connectIds, nullptr, runIds, nullptr, cleanupIds, idsExtension,
+};
+
 } // namespace
 
 // LV2_SYMBOL_EXPORT carries the extern "C" itself.
@@ -1244,6 +1393,7 @@ LV2_SYMBOL_EXPORT const LV2_Descriptor* lv2_descriptor(uint32_t index) {
     case 7: return &kSpeakersDescriptor;
     case 8: return &kFilesDescriptor;
     case 9: return &kSumDescriptor;
+    case 10: return &kIdsDescriptor;
     default: return nullptr;
   }
 }

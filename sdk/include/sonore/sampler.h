@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 
@@ -43,12 +44,17 @@ struct SampleData {
    *
    *  When this is set `interleaved` is not used. One streamer per PLAYING
    *  VOICE, not per sample: a streamer has one position, and two voices
-   *  playing the same file at different points would fight over it. */
+   *  playing the same file at different points would fight over it. A
+   *  stereo voice and its streamer together hold 830 KB of a 16-bit file and
+   *  960 KB of a float one, and half that in mono: 130 KB of it is the start
+   *  of the file, kept in the voice (see SampleVoice::setSample()). */
   SampleStreamer* streamer = nullptr;
   /** Length in frames, one sample per channel each. */
   size_t numFrames = 0;
   /** Channels per frame, at least 1. A voice asked for a channel past the
-   *  last reads the last, so a mono sample fills a stereo output. */
+   *  last reads the last, so a mono sample fills a stereo output. Of a
+   *  streamed sample, how many of the file's to play: the frames are read as
+   *  the file has them. */
   uint16_t numChannels = 1;
   /** The recording's own rate in Hz; a voice corrects for the session's. */
   double sampleRate = 48000.0;
@@ -96,17 +102,26 @@ public:
    *  (+24 semitones, or a file at four times the session's rate). Past that
    *  the kernel stops widening and what is above folds, as the cubic read's
    *  does: a 4.5 kHz partial transposed +30 comes back at full level. 36 taps
-   *  a frame per channel at or below the file's own pitch, up to 144 two
-   *  octaves up: 1.6 to 1.8 times the cubic read's cost.
+   *  a frame per channel while the file is read no faster than the session
+   *  runs, up to 144 two octaves above that.
    *
-   *  Cubic is the Catmull-Rom read this used to be, a quarter of the cost and
-   *  no band limit: a 44.1 kHz file in a 48 kHz session imaged a 10 kHz tone
-   *  at 13.9 kHz only 26 dB down, drooped 15 kHz by 1.65 dB, and a file
-   *  played faster than the session folded everything past its Nyquist back
-   *  in. For a voice count where that cost matters more than the sound. */
+   *  What it costs depends on that speed. Read no faster than the session, 3
+   *  to 6 times the cubic read. Read faster -- a note above the root, or a
+   *  96 kHz file in a 48 kHz session at its own pitch -- 12 to 21 times just
+   *  above it, 19 to 37 an octave up and 34 to 70 two octaves up (64 voices,
+   *  mono and stereo, gcc and MSVC). 64 stereo voices an octave up took half
+   *  of one desktop core, two octaves up all of it.
+   *
+   *  Cubic is the Catmull-Rom read this used to be, a third to a sixth of the
+   *  cost where the file is read no faster than the session and far less
+   *  above it, and no band limit: a 44.1 kHz file in a 48 kHz session imaged
+   *  a 10 kHz tone at 13.9 kHz only 26 dB down, drooped 15 kHz by 1.65 dB,
+   *  and a file played faster than the session folded everything past its
+   *  Nyquist back in. For a voice count where that cost matters more than the
+   *  sound: many voices above their root above all. */
   enum class Interpolation {
     Sinc, ///< band-limited Kaiser-windowed sinc, the default
-    Cubic ///< Catmull-Rom: a quarter of the cost, no band limit
+    Cubic ///< Catmull-Rom: a third of the cost or far less, no band limit
   };
   /** Which read renderChannel() uses, from its next call. Cheap; fine while
    *  the voice plays. */
@@ -131,16 +146,36 @@ public:
    *  sample is streamed, which is why this is not something to call from a
    *  note-on handler on the audio thread -- give a voice its sample when the
    *  instrument loads. The streamer has to be open(); its seek() may come
-   *  before or after, and its worker may be running. */
+   *  before or after, and its worker may be running.
+   *
+   *  What it reads, the voice keeps: the file's first 16384 frames (0.34 s at
+   *  48 kHz, 64 KB a channel), and the first of a loop's. A note starts from
+   *  them while the worker brings the streamer back from wherever the last
+   *  note left it. So call it again once the streamer has opened another
+   *  file: until then a note has only the streamer's window, as it has for
+   *  frames that could not be read. */
   void setSample(const SampleData* sample) {
     sample_ = sample;
     updateRate();
     cacheStart_ = 0;
     cacheFilled_ = 0;
+    missedFrom_ = missedTo_ = 0;
     if (sample && sample->isStreamed()) {
-      const size_t channels = sample->numChannels ? sample->numChannels : 1;
+      // The file's own count, which is what the streamer writes: with fewer
+      // in the SampleData every read here went past the end of the buffer.
+      const size_t channels = fileChannels_ = sample->streamer->numChannels() ? sample->streamer->numChannels() : 1;
       cache_.assign(kCacheFrames * channels, 0.0f);
-      // The first few frames of the loop, kept separately and permanently.
+      // The first of the file, kept for good. A voice that has played past
+      // the start of the window, or is in a loop further in, plays the next
+      // note from frame 0 at once, and the worker has yet to hear of it, seek
+      // there and read: every such note lost its attack, 5 to 27 ms of silence
+      // and then a click into the middle of the wave.
+      const size_t kept = (size_t) (std::min)((uint64_t) kHeadFrames, sample->streamer->numFrames());
+      std::vector<float>(kept * channels).swap(head_); // what a longer file left is let go
+      headFilled_ = sample->streamer->readFromFile(0, head_.data(), kept);
+      heldOf_ = sample->streamer;
+      heldChanges_ = heldOf_->fileChanges();
+      // And the first few of the loop, kept separately and permanently.
       //
       // At the loop boundary the interpolator wants points from BOTH sides,
       // and the far side is thousands of frames away from the rolling cache.
@@ -162,6 +197,8 @@ public:
       cache_.clear();
       loopPrefix_.clear();
       loopPrefixFilled_ = 0;
+      std::vector<float>().swap(head_);
+      headFilled_ = 0;
     }
   }
 
@@ -170,6 +207,7 @@ public:
     note_ = note;
     position_ = 0.0;
     passes_ = 0;
+    missedFrom_ = missedTo_ = 0;
     // Cleared HERE, not only in stop(). A voice is reused for a new note while
     // its previous note is still releasing -- the voice allocator steals the
     // same-key voice by design -- and a leftover releasing_ makes looping()
@@ -177,6 +215,16 @@ public:
     // instead of sustaining. Every re-pressed key on a looped instrument.
     releasing_ = false;
     active_ = sample_ && sample_->isValid();
+    // What the voice holds is of a file the streamer has since closed, or of
+    // another streamer's: the note would begin with that one's sound.
+    if (active_ && sample_->streamer && (sample_->streamer != heldOf_ || heldOf_->fileChanges() != heldChanges_)) {
+      headFilled_ = cacheFilled_ = loopPrefixFilled_ = 0;
+      heldOf_ = sample_->streamer;
+      heldChanges_ = heldOf_->fileChanges();
+      // One with more channels than there is room for stays silent until
+      // setSample() makes it.
+      if (heldOf_->numChannels() * kCacheFrames <= cache_.size()) fileChannels_ = heldOf_->numChannels();
+    }
     updateRate();
   }
 
@@ -288,6 +336,7 @@ public:
    *  channel. */
   inline void advance() {
     heldChannel_ = kNothingHeld;
+    missedFrom_ = missedTo_ = 0; // the worker may have them by the next frame
     if (!active_ || !sample_) return;
     position_ += rate_;
 
@@ -358,12 +407,13 @@ private:
     return table.g[i] + t * (table.g[i + 1] - table.g[i]);
   }
 
-  /** At or below the file's own rate the cutoff is fixed, so the weights
-   *  depend on the fraction alone: worked out once for 256 fractions, each
-   *  normalised, and blended between neighbours. Computed per frame they
-   *  cost seven times the cubic read; from the table, four lanes at a time,
-   *  64 voices take 1.6 times the cubic read's time in mono and 1.8 in
-   *  stereo. */
+  /** While the file is read no faster than the session runs the cutoff is
+   *  fixed, so the weights depend on the fraction alone: worked out once for
+   *  256 fractions, each normalised, and blended between neighbours. Computed
+   *  per frame they made this 13 to 19 times the cubic read's cost; from the
+   *  table, four lanes at a time, it is 3 to 6 times. Faster than that the
+   *  cutoff follows the rate and they are computed per frame:
+   *  Interpolation::Sinc has the figures. */
   static constexpr int kPhases = 256;
   static constexpr long kFixedBefore = (long) (kHalfWidth / kCutoff); // taps before floor(pos)
   static constexpr int kFixedTaps = 2 * (int) kFixedBefore + 2;
@@ -531,9 +581,18 @@ private:
    *
    *  Never blocks. If the streamer cannot serve the frames -- the worker is
    *  behind, or nobody has called service() -- the cache stays short and this
-   *  returns silence, which the streamer has already counted as an underrun. */
+   *  returns silence, and counts one underrun for the output frame in hand.
+   *  What was missing is remembered for the rest of that frame: asked for
+   *  again by every tap of every channel, a late voice took seven times as
+   *  long as one that plays, and a slow disk became a dropout of the whole
+   *  plugin. */
   inline float streamedSample(long frame, size_t channel) const {
-    const size_t channels = sample_->numChannels ? sample_->numChannels : 1;
+    const size_t channels = fileChannels_;
+    if (channel >= channels) channel = channels ? channels - 1 : 0;
+
+    // The start of the file, held permanently: a new note is there before
+    // the streamer's window is.
+    if ((uint64_t) frame < headFilled_) return head_[(size_t) frame * channels + channel];
 
     // The loop's opening frames, held permanently, because a wrapped read
     // lands there and the rolling cache is somewhere else entirely.
@@ -549,11 +608,23 @@ private:
       // for: the read reaches backwards, and a cache that starts at the
       // requested frame -- the newest tap, when the read runs off the end --
       // refills again for the oldest tap of the very same frame.
+      if ((uint64_t) frame >= missedFrom_ && (uint64_t) frame < missedTo_) return 0.0f;
       const uint64_t back = (uint64_t) (2 * kMaxReach);
       const uint64_t from = (uint64_t) frame > back ? (uint64_t) frame - back : 0;
       cacheStart_ = from;
-      cacheFilled_ = sample_->streamer->read(from, cache_.data(), kCacheFrames);
-      if (cacheFilled_ == 0) return 0.0f;
+      cacheFilled_ = sample_->streamer->numChannels() == channels
+                         ? sample_->streamer->read(from, cache_.data(), kCacheFrames, false)
+                         : 0;
+      if ((uint64_t) frame >= from + cacheFilled_) {
+        // Once a frame, and not for one the file does not have. A closed file
+        // has none, and that silence is counted.
+        const SampleStreamer& file = *sample_->streamer;
+        if (missedTo_ == 0 && (!file.isOpen() || (uint64_t) frame < file.numFrames()))
+          sample_->streamer->countUnderrun(1);
+        missedFrom_ = from + cacheFilled_;
+        missedTo_ = from + kCacheFrames;
+        return 0.0f;
+      }
     }
     const size_t at = (size_t) ((uint64_t) frame - cacheStart_);
     if (at >= cacheFilled_) return 0.0f;
@@ -566,6 +637,9 @@ private:
   /** Only the interpolator's reach is needed here: the most frames past the
    *  loop's end a read wraps onto, with room to spare. */
   static constexpr size_t kLoopPrefixFrames = (size_t) kMaxReach + 8;
+  /** What the worker has to bring the window back to the start for a new
+   *  note: 0.34 s at 48 kHz, and 85 ms of it two octaves up. */
+  static constexpr size_t kHeadFrames = 16384;
 
   void updateRate() {
     heldChannel_ = kNothingHeld; // every caller changes what a read returns
@@ -616,6 +690,13 @@ private:
 
   mutable uint64_t cacheStart_ = 0;
   mutable size_t cacheFilled_ = 0;
+  /** The frames the last refill came back without, until the voice moves on. */
+  mutable uint64_t missedFrom_ = 0, missedTo_ = 0;
+  std::vector<float> head_; // the file's first frames, setSample() on
+  size_t headFilled_ = 0;
+  const SampleStreamer* heldOf_ = nullptr; // whose file head_ and cache_ are of, and its fileChanges() then
+  uint32_t heldChanges_ = 0;
+  size_t fileChannels_ = 1; // per frame of what is held, the file's own and not the SampleData's
   std::vector<float> loopPrefix_;
   uint64_t loopPrefixStart_ = 0;
   size_t loopPrefixFilled_ = 0;

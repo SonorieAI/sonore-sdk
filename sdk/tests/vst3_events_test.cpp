@@ -524,6 +524,31 @@ int main() {
     if (controller) controller->lpVtbl->release(controller);
   }
 
+  // Poly pressure, by the host's id for the note. A note let go whose key was
+  // struck again is not the one MIDI's aftertouch would reach.
+  {
+    const auto named = [](Steinberg_Vst_Event e, bool on, int id) {
+      (on ? e.Steinberg_Vst_Event_noteOn.noteId : e.Steinberg_Vst_Event_noteOff.noteId) = id;
+      return e;
+    };
+    const auto press = [](int offset, int id, float pressure) {
+      Steinberg_Vst_Event e{};
+      e.type = Steinberg_Vst_Event_EventTypes_kPolyPressureEvent;
+      e.sampleOffset = offset;
+      e.Steinberg_Vst_Event_polyPressure.pitch = 72;
+      e.Steinberg_Vst_Event_polyPressure.pressure = pressure;
+      e.Steinberg_Vst_Event_polyPressure.noteId = id;
+      return e;
+    };
+    g_input = {named(noteEvent(true, 0, 72), true, 5), press(1, 5, 0.1f), named(noteEvent(false, 2, 72), false, 5),
+               press(3, 5, 0.2f), named(noteEvent(true, 4, 72), true, 6), press(5, 5, 0.3f), press(6, 6, 0.4f),
+               press(7, -1, 0.5f), named(noteEvent(false, 8, 72), false, 6)};
+    run(64);
+    const std::string trail = controllerTrail(0xA0, 72);
+    const std::string line = "a released note's pressure is no aftertouch for the note that has its key now (" + trail + ")";
+    check(trail == "13@1 25@3 51@6 64@7", line.c_str());
+  }
+
   // A knob turned while the host is stopped, then undone in the host, before
   // the audio thread has taken the editor's edit: the next block applied that
   // edit over what the host had set.

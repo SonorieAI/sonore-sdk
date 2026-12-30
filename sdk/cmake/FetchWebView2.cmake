@@ -46,9 +46,21 @@ set(_wv2_zip "${_wv2_root}/webview2.zip")
 set(_wv2_url
     "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/${SONORE_WEBVIEW2_VERSION}")
 
-# The loader is per-architecture; pick the one matching this build.
+# The loader is per-architecture; pick the one matching this build. By what the
+# compiler targets, as _sonore_vst3_arch() does: CMAKE_SYSTEM_PROCESSOR is this
+# computer's, and an x64 plugin built on an ARM64 PC got the ARM64 loader and
+# did not link. ARM64EC links x64 objects, and the package has no loader of its
+# own for it, so it takes the x64 one.
+set(_wv2_target "${CMAKE_SYSTEM_PROCESSOR}")
+foreach(_wv2_var CMAKE_CXX_COMPILER_ARCHITECTURE_ID MSVC_CXX_ARCHITECTURE_ID CMAKE_GENERATOR_PLATFORM)
+  if(NOT "${${_wv2_var}}" STREQUAL "")
+    set(_wv2_target "${${_wv2_var}}")
+    break()
+  endif()
+endforeach()
+string(TOLOWER "${_wv2_target}" _wv2_target)
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "[Aa][Rr][Mm]64" OR CMAKE_GENERATOR_PLATFORM MATCHES "ARM64")
+  if(_wv2_target MATCHES "^(arm64|aarch64)$")
     set(_wv2_arch "arm64")
   else()
     set(_wv2_arch "x64")

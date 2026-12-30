@@ -987,6 +987,24 @@ static void testLoadedStateWins() {
       r.state.dispatchPendingChanges();
       check(r.holds(-20.0f, 2.0f) && r.told == both, say("and by way of the audio thread"));
     }
+    {
+      // By the tick alone, where the saved gain is the one there is already:
+      // the link says that a whole state was loaded.
+      LinkedRig r(gainFirst);
+      uint32_t loads = 7;
+      r.link.stateLoads = [&loads] { return loads; };
+      r.state.connectToHost(r.link);
+      r.state.syncFromHost();
+      r.link.loadState(r.saved(0.0f, 2.0f), nullptr);
+      ++loads;
+      r.state.syncFromHost();
+      r.state.syncFromHost();
+      check(r.holds(0.0f, 2.0f) && r.told == Told{{"mode", 2.0f}} && r.history.size() == 0,
+            say("a session whose gain is the present one keeps it, heard of on the tick"));
+      r.host[r.mode] = 1.0f;
+      r.state.syncFromHost();
+      check(r.holds(-6.0f, 1.0f), "and a mode automated after it resets the gain as ever");
+    }
     for (const float level : {-20.0f, 0.0f}) { // 0: where the gain already is
       LinkedRig r(gainFirst);
       r.link.loadState(r.saved(level, 2.0f), nullptr);
@@ -1034,6 +1052,75 @@ static void testLoadedStateWins() {
           "a state loaded by a listener told of another is whole, and no undo runs in between");
     check(r.told == Told{{"mode", 2.0f}, {"mode", 1.0f}, {"gain", -30.0f}, {"macro", 0.5f}},
           "and nobody is told afterwards of what it replaced");
+  }
+
+  // One that loads the file `state` names, as a sampler's does: what it reads
+  // is the state being loaded, and not the one before it.
+  {
+    LinkedRig r(false);
+    r.link.saveState = [](std::vector<uint8_t>& out) {
+      out.assign(1, 0);
+      return true;
+    };
+    r.link.loadState = [&r](const std::vector<uint8_t>&, std::string*) { // which never calls replaceState
+      r.host[r.mode] = 1.0f;
+      return true;
+    };
+    std::string read;
+    r.then = [&](const std::string& id) {
+      if (id != "mode") return;
+      read = r.state.state.getString("sample");
+      r.state.state.setString("read", read);
+    };
+    r.state.state.setString("sample", "old.wav");
+    StateBag session;
+    session.setDouble("param.mode", 1.0);
+    session.setString("sample", "kick.wav");
+    r.state.replaceState(session);
+    check(read == "kick.wav" && r.state.state.getString("read") == "kick.wav",
+          "a listener told of a session's parameter reads that session's state, and keeps what it writes there");
+    r.state.editState("Preset", [&](StateBag& s) {
+      s.setString("sample", "snare.wav");
+      r.state.setParameterValue(r.mode, 2.0f);
+    });
+    read.clear();
+    const bool undone = r.state.undo() && read == "kick.wav";
+    check(undone && r.state.redo() && read == "snare.wav", "...an undone or redone edit's too");
+    r.state.connectToHost(r.link);
+    r.host[r.mode] = 1.0f;
+    r.state.syncFromHost();
+    r.state.state.setString("sample", "kick.wav");
+    const bool loaded = r.state.editWholeState("Whole", [&](std::string*) {
+      r.host[r.mode] = 2.0f;
+      r.state.state.setString("sample", "snare.wav");
+      return true;
+    });
+    read.clear();
+    check(loaded && r.state.undo() && read == "kick.wav", "...and that of a whole state undone");
+  }
+
+  // The user drags a control while the host moves another, whose listener
+  // closes the page the drag is on: the drag ends there, and is a step.
+  for (const bool preset : {false, true}) {
+    LinkedRig r(false);
+    r.state.connectToHost(r.link);
+    r.state.syncFromHost();
+    r.state.beginGesture(r.macro);
+    r.state.setParameterValue(r.macro, 0.5f);
+    r.then = [&](const std::string& id) {
+      if (id == "mode") r.state.endGesture(r.macro);
+    };
+    if (preset) {
+      r.state.editWholeState("Preset", [&](std::string*) {
+        r.host[r.mode] = 1.0f;
+        return true;
+      });
+    } else {
+      r.host[r.mode] = 1.0f;
+      r.state.syncFromHost();
+    }
+    check(r.at(r.macro) == 0.5f && r.history.size() == 1 && r.state.undo() && r.at(r.macro) == 0.0f,
+          preset ? "...or by a preset loaded meanwhile" : "a drag ended by a listener told of the host's change undoes");
   }
 
   // Four in a ring, each written to by the one before.
@@ -1922,6 +2009,21 @@ static void testPluginList(const std::string& library) {
         "a cache whose last scan never finished names the file it died in");
   const std::vector<std::string> files = LADSPAPluginFormat::filesIn(dir.string());
   check(files.size() == 3, "LADSPAPluginFormat::filesIn lists the folder's three libraries");
+#if defined(_WIN32)
+  // In a folder too deep for Windows without the long-path prefix.
+  {
+    std::string deep = (fs::path(sonoretest::tempDir()) / "deep").string();
+    sonore::pathio::makeDirectory(deep.c_str());
+    while (deep.size() < 270) {
+      deep += "\\a-folder-name-long-enough-to-matter";
+      sonore::pathio::makeDirectory(deep.c_str());
+    }
+    for (const char* leaf : {"\\a.dll", "\\b.clap"})
+      if (std::FILE* f = sonore::pathio::open((deep + leaf).c_str(), "wb")) std::fclose(f);
+    check(LADSPAPluginFormat::filesIn(deep).size() == 1 && pluginFilesIn(deep).size() == 1,
+          "...and plugins in a folder of 270 characters are found");
+  }
+#endif
   const std::vector<PluginDescription> found = scanFilesCached(files, cache, cachePath.c_str());
   std::snprintf(msg, sizeof(msg), "the scan finds %d plugins and blacklists the crasher without opening it",
                 (int) found.size());
@@ -2189,8 +2291,10 @@ static void testPluginList(const std::string& library) {
   const int crasherRow = list.numRows() - 1;
   check(list.rowIsBlacklisted(crasherRow) && list.removeRow(crasherRow) && !reread.isBlacklisted(crasher),
         "removing a blacklisted row forgives the file");
+  const bool wasKnown = reread.isUpToDate(junk);
   list.clearList();
   check(list.numRows() == 0 && reread.plugins().empty(), "clear list empties it");
+  check(wasKnown && !reread.isUpToDate(junk), "...and the next scan opens every file again, those that had none too");
 
   // Stale files: a plugin whose library has gone is found and removed.
   list.scanFor({dir.string()});
@@ -2218,6 +2322,64 @@ static void setProcessVar(const char* name, const char* value) {
 #endif
 }
 
+/** Settings and a cache kept elsewhere, in a synced or versioned folder, with a
+ *  link to them where they are looked for. Each save put a plain file in place
+ *  of the link. */
+static void testSavedThroughLinks() {
+  std::printf("\n-- saved through a link --\n");
+  namespace fs = std::filesystem;
+  const fs::path here = fs::path(sonoretest::tempDir()) / "links", kept = here / "kept";
+  std::error_code ec;
+  fs::create_directories(kept, ec);
+  const std::vector<uint8_t> one{1, 2, 3}, two{4, 5};
+  const auto save = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+    return sonore::detail::writeFileAtomically(p.string(), bytes);
+  };
+  const auto holds = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+    std::ifstream in(p, std::ios::binary);
+    return in.good() && std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {}) == bytes;
+  };
+  const auto files = [](const fs::path& folder) {
+    std::error_code failed;
+    return (int) std::distance(fs::directory_iterator(folder, failed), fs::directory_iterator());
+  };
+  save(kept / "a.dat", one);
+  fs::create_symlink(fs::path("kept") / "a.dat", here / "a.dat", ec);
+  if (ec) {
+    std::printf("  SKIPPED: this user may make no links (%s)\n", ec.message().c_str());
+    return;
+  }
+  check(save(here / "a.dat", two) && fs::is_symlink(here / "a.dat") && holds(kept / "a.dat", two) && files(kept) == 1 &&
+            files(here) == 2,
+        "a save through a link writes the file it leads to, and nothing beside either");
+  fs::create_symlink(fs::absolute(here / "a.dat"), here / "b.dat", ec);
+  check(save(here / "b.dat", one) && fs::is_symlink(here / "b.dat") && fs::is_symlink(here / "a.dat") &&
+            holds(kept / "a.dat", one),
+        "...and through a link to a link");
+  fs::create_symlink(fs::path("kept") / "new.dat", here / "new.dat", ec);
+  check(save(here / "new.dat", two) && fs::is_symlink(here / "new.dat") && holds(kept / "new.dat", two) &&
+            files(kept) == 2,
+        "...and one to a file that is not there yet makes it");
+  fs::create_symlink(fs::path("missing") / "a.dat", here / "lost.dat", ec);
+  check(!save(here / "lost.dat", two) && fs::is_symlink(here / "lost.dat") && !fs::exists(here / "missing"),
+        "where its folder is not there, the save fails and the link stays");
+  fs::create_symlink("round2.dat", here / "round1.dat", ec);
+  fs::create_symlink("round1.dat", here / "round2.dat", ec);
+  check(!save(here / "round1.dat", two) && fs::is_symlink(here / "round1.dat") && fs::is_symlink(here / "round2.dat"),
+        "...and with two that lead to each other");
+  fs::create_symlink("kept", here / "folder.dat", ec);
+  check(!save(here / "folder.dat", two) && fs::is_symlink(here / "folder.dat"), "...and with one to a folder");
+
+  fs::create_symlink(fs::path("kept") / "plugins.cache", here / "plugins.cache", ec);
+  const std::string cachePath = (here / "plugins.cache").string();
+  sonore::host::PluginCache cache, again;
+  cache.blacklistPath("/plugins/bad.clap");
+  check(cache.save(cachePath.c_str()) && fs::is_symlink(here / "plugins.cache") &&
+            fs::is_regular_file(kept / "plugins.cache") && again.load(cachePath.c_str()) &&
+            again.isBlacklisted("/plugins/bad.clap"),
+        "a plugin cache is written through its link too");
+}
+
 static void testPluginCache(const std::string& library) {
   std::printf("\n-- plugin cache --\n");
   namespace fs = std::filesystem;
@@ -2231,6 +2393,7 @@ static void testPluginCache(const std::string& library) {
   const std::string other = (dir / ("other" + ext)).string();
   const std::string file = (dir / "cache").string();
   const char* const cachePath = file.c_str();
+  char msg[200];
   fs::copy_file(library, gain, fs::copy_options::overwrite_existing, ec);
   const auto fresh = [&] { fs::remove(file, ec); };
   const auto onDisk = [&](const std::string& path) {
@@ -2397,6 +2560,130 @@ static void testPluginCache(const std::string& library) {
     fs::rename(moved, gain, ec);
   }
 
+  // A plugin that could not start, for a reason that is not in its file.
+  {
+    fresh();
+    const std::string clap = (dir / "refuses.clap").string();
+    fs::copy_file(library, clap, fs::copy_options::overwrite_existing, ec);
+    const auto scan = [&](const std::string& path) {
+      PluginCache cache; // a host started again
+      cache.load(cachePath);
+      return scanFilesCached({path}, cache, cachePath).size();
+    };
+    setProcessVar("SONORE_LADSPA_TEST_REFUSE", "1");
+    const size_t refused = scan(clap);
+    setProcessVar("SONORE_LADSPA_TEST_REFUSE", nullptr);
+    const size_t started = scan(clap);
+    std::snprintf(msg, sizeof(msg), "a plugin that refused to start (%d found) is asked again by the next scan (%d)",
+                  (int) refused, (int) started);
+    check(refused == 0 && started == 1, msg);
+
+    // The start of a library: what is there of a half-copied one.
+    const std::string half = (dir / ("half" + ext)).string();
+    const auto write = [&](const std::string& bytes) {
+      fs::remove(half, ec); // a new file each time: macOS remembers the signature of one written over
+      std::ofstream(half, std::ios::binary) << bytes;
+    };
+    std::ifstream in(library, std::ios::binary);
+    std::string whole((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    fresh();
+    PluginCache cache;
+    write(whole.substr(0, 512));
+    const size_t none = scanFilesCached({half}, cache, cachePath).size();
+    const bool again = !cache.isUpToDate(half);
+    write(whole);
+    const size_t all = scanFilesCached({half}, cache, cachePath).size();
+    check(none == 0 && again && all == 2 && cache.isUpToDate(half), "and so is a library that does not load");
+    write(whole.substr(0, 512) + "!");
+    check(scanFilesCached({half}, cache, cachePath).empty() && cache.plugins().size() == 2 && !cache.isUpToDate(half),
+          "what was found in it before stays on the list until it does");
+
+    // A folder that is named as a plugin and is none. Windows says of it what
+    // it says of a file that may not be read.
+    const std::string folder = (dir / "folder.clap").string();
+    fs::create_directories(folder, ec);
+    { std::ofstream(fs::path(folder) / "notes.txt") << "no plugin"; }
+    check(scanFilesCached({folder}, cache, cachePath).empty() && cache.isUpToDate(folder),
+          "a folder with no plugin in it is not opened again");
+    fs::remove(fs::path(folder) / "notes.txt", ec);
+    fs::remove(folder, ec);
+    fs::remove(half, ec);
+    fs::remove(clap, ec);
+  }
+
+  // Updated while it is being scanned: the library has another put in its
+  // place as it is asked for its plugins.
+  {
+    fresh();
+    const std::string busy = (dir / ("busy" + ext)).string();
+    fs::copy_file(library, busy, fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(library, busy + ".new", fs::copy_options::overwrite_existing, ec);
+    fs::last_write_time(busy + ".new", fs::last_write_time(busy, ec) + std::chrono::hours(1), ec);
+    const FileStamp first = stampOf(busy), second = stampOf(busy + ".new");
+    PluginCache cache;
+    setProcessVar("SONORE_LADSPA_TEST_UPDATE", busy.c_str());
+    scanFilesCached({busy}, cache, cachePath);
+    setProcessVar("SONORE_LADSPA_TEST_UPDATE", nullptr);
+    check(!(first == second) && stampOf(busy) == second && !cache.isUpToDate(busy),
+          "a file replaced while it is scanned is scanned again");
+    scanFilesCached({busy}, cache, cachePath);
+    check(cache.isUpToDate(busy) && cache.plugins().size() == 2, "...once");
+    fs::remove(busy, ec);
+    fs::remove(busy + ".old", ec);
+  }
+
+  // A cache file that is not all there.
+  {
+    fresh();
+    PluginCache cache;
+    const std::string empty = (dir / ("empty" + ext)).string();
+    { std::ofstream(empty, std::ios::binary) << "no library"; }
+    const size_t found = scanFilesCached({gain, empty}, cache, cachePath).size();
+    std::ifstream in(file, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    /** Read as `bytes`: the library is known whole, or is scanned again. */
+    bool known = false;
+    const auto right = [&](const std::string& bytes) {
+      { std::ofstream(file, std::ios::binary) << bytes; }
+      PluginCache read;
+      read.load(cachePath);
+      known = read.isUpToDate(gain);
+      return !known || (read.plugins().size() == found && read.plugins()[1].name == cache.plugins()[1].name);
+    };
+    check(found == 2 && right(text) && known, "a cache file that is whole knows its two plugins");
+    int hidden = 0;
+    for (size_t cut = 0; cut < text.size(); ++cut) hidden += right(text.substr(0, cut)) ? 0 : 1;
+    std::snprintf(msg, sizeof(msg), "one cut short anywhere hides none of them (%d of %d cuts do)", hidden,
+                  (int) text.size());
+    check(hidden == 0, msg);
+    bool rescanned = true;
+    size_t lines = 0;
+    for (size_t at = 0; (at = text.find("PLUGIN\t", at)) != std::string::npos; ++at, ++lines) {
+      std::string without = text;
+      without.erase(at, text.find('\n', at) + 1 - at);
+      rescanned = rescanned && right(without) && !known;
+    }
+    check(lines == 2 && rescanned, "nor does one with a plugin's line taken out");
+
+    // As a version that did not count them wrote it: the stamps first.
+    const FileStamp gainStamp = stampOf(gain), emptyStamp = stampOf(empty);
+    const auto stampLine = [](const std::string& path, const FileStamp& s) {
+      return "STAMP\t" + path + "\t" + std::to_string(s.size) + "\t" + std::to_string(s.modified) + "\n";
+    };
+    const size_t plugins = text.find("PLUGIN\t"), stamps = text.find("STAMP\t");
+    const size_t length = stamps > plugins ? stamps - plugins : std::string::npos;
+    const std::string older = "SONORE-PLUGIN-CACHE-1\n" + stampLine(gain, gainStamp) + stampLine(empty, emptyStamp) +
+                              text.substr((std::min)(plugins, text.size()), length);
+    const bool whole = right(older) && known;
+    PluginCache read;
+    read.load(cachePath);
+    check(whole && read.isUpToDate(empty) && read.plugins().size() == 2,
+          "one from before the plugins were counted still says what was scanned");
+    fs::remove(empty, ec);
+  }
+
   // A bundle, named as a shell completes it.
   {
     const std::string bundle = (dir / "one.lv2").string();
@@ -2547,6 +2834,7 @@ int main(int argc, char** argv) {
   testControlGivenAnother();
   testIntervalSliders();
   testHostType();
+  testSavedThroughLinks();
   if (argc < 2) {
     check(false, "no LADSPA test library given: plugin_state_test <ladspa_gain_plugin library>");
   } else {

@@ -1466,12 +1466,95 @@ void testVideoFromElsewhere() {
     const float l = placed ? two[4800] : 0.0f, r = placed ? two[4801] : 0.0f, m = placed ? one[2400] : 0.0f;
     std::snprintf(said, sizeof(said), "5.1 in Apple Lossless in %s: each of six in its place, and folded %.4f %.4f, %.4f",
                   mkv ? "Matroska" : "QuickTime", l, r, m);
-    // What Windows makes of the same in PCM.
+    // Each channel's share, as Windows itself folds a PCM soundtrack of six.
     check(placed && std::fabs(l - 0.4287f) < 0.002f && std::fabs(r - 0.4808f) < 0.002f && std::fabs(m - 0.4279f) < 0.002f,
           said);
     check(!film.reader.setAudioFormat(48000, 4) && !film.reader.lastError().empty(), "...and to four, which it is not, refused");
     check(film.sound(48000, 2, 0.05).size() == 2400 * 2, "...and heard again from the middle");
   }
+
+  // Vorbis comes in a WAV's order, and Windows' decoder says of six channels
+  // that they are others: the left was in both sides, and the right hardly heard.
+  {
+    SmallFilm film("surround.webm", fromHex(mp4files::kVorbis51Webm));
+    if (!film.opened) return;
+    const double tones[6] = {500.0, 1000.0, 1500.0, 60.0, 2500.0, 3000.0};
+    // How much of channel `in`, by its tone, is in channel `out` of `channels`.
+    const auto level = [&tones](const std::vector<float>& heard, size_t channels, size_t out, size_t in) {
+      double s = 0.0, c = 0.0;
+      for (size_t i = 4800; i < 9600; ++i) {
+        const double at = 2.0 * 3.14159265358979323846 * tones[in] * (double) i / 48000.0;
+        s += heard[i * channels + out] * std::sin(at);
+        c += heard[i * channels + out] * std::cos(at);
+      }
+      return 2.0 * std::sqrt(s * s + c * c) / 4800.0 / 0.125;
+    };
+    const std::vector<float> two = film.sound(48000, 2), one = film.sound(48000, 1), six = film.sound(48000, 6);
+    if (two.empty()) {
+      std::printf("  SKIPPED Vorbis: %s\n", film.reader.lastError().c_str());
+      return;
+    }
+    const bool whole = two.size() >= 9600 * 2 && one.size() >= 9600 && six.size() >= 9600 * 6;
+    // Each channel's share, as Windows itself folds a PCM soundtrack of six.
+    const double left[6] = {0.314, 0.0, 0.222, 0.031, 0.268, 0.164}, right[6] = {0.0, 0.314, 0.222, 0.031, 0.164, 0.268};
+    bool folded = whole, mono = whole, placed = whole;
+    for (size_t in = 0; whole && in < 6; ++in) {
+      const double l = level(two, 2, 0, in), r = level(two, 2, 1, in);
+      std::printf("    %4.0f Hz: %.3f in the left, %.3f in the right\n", tones[in], l, r);
+      folded = folded && std::fabs(l - left[in]) < 0.02 && std::fabs(r - right[in]) < 0.02;
+      mono = mono && std::fabs(level(one, 1, 0, in) - (in == 3 ? 0.038 : 0.192)) < 0.02;
+      for (size_t out = 0; out < 6; ++out) placed = placed && std::fabs(level(six, 6, out, in) - (in == out ? 1.0 : 0.0)) < 0.05;
+    }
+    check(folded, "5.1 in Vorbis, folded to two: each channel on its own side");
+    check(mono && placed, "...and to one, and each of six in its place");
+    check(!film.reader.setAudioFormat(48000, 4) && !film.reader.lastError().empty(), "...and to four, which it is not, refused");
+  }
+}
+
+/** Seeking about in an HEVC film. The decoder of Windows, working on several
+ *  pictures at once, had its threads wait for each other after some of the
+ *  seeks -- in this film after 37 to 234 of them -- and readFrame() waited for
+ *  them, for good. */
+void testSeeksInHevc() {
+  std::printf("\nVideoReader, seeking about in HEVC\n");
+  SmallFilm film("seeks.mp4", fromHex(mp4files::kSmallHevc));
+  if (!film.opened) return; // no decoder for it here
+  double white = 0.0;
+  const std::vector<double> times = frameTimes(film.reader, &white);
+  check(times.size() == 24, "a small HEVC film has its 24 frames");
+  constexpr int kSeeks = 600;
+  std::atomic<int> done{0};
+  int wrong = 0;
+  std::thread worker([&] {
+    detail::mf::ComScope com(COINIT_MULTITHREADED);
+    VideoReader reader;
+    if (!reader.open(film.path)) return;
+    Bitmap frame;
+    unsigned random = 12345;
+    for (; done < kSeeks; ++done) {
+      random = random * 1664525u + 1013904223u;
+      const double to = 0.96 * ((random >> 8) % 1000) / 1000.0;
+      double before = -1.0, t = 0.0;
+      reader.seek(to);
+      for (int i = 0; i < 3 && reader.readFrame(frame, &t); ++i, before = t)
+        if (t <= before || (i == 0 && std::fabs(t - to) > 0.021)) ++wrong;
+    }
+  });
+  // Still, for twenty seconds: it does not come back.
+  for (int last = 0, still = 0; done < kSeeks && still < 2000; last = done) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    still = done == last ? still + 1 : 0;
+  }
+  char said[160];
+  std::snprintf(said, sizeof(said), "...and each of %d seeks comes back (%d did)", kSeeks, done.load());
+  check(done == kSeeks, said);
+  if (done < kSeeks) {
+    std::printf("\nMODULES TESTS FAILED\n");
+    TerminateProcess(GetCurrentProcess(), 1); // Media Foundation does not end with that thread in it
+  }
+  worker.join();
+  std::snprintf(said, sizeof(said), "...with the frame of its time, and the next ones in order (%d wrong)", wrong);
+  check(wrong == 0, said);
 }
 #endif
 
@@ -1508,6 +1591,7 @@ void testVideo() {
   testVideoComponent(file);
   testVideoDeletedAtItsEnd(file);
   testVideoFromElsewhere();
+  testSeeksInHevc();
   pathio::remove(file.c_str());
 #else
   std::printf("  SKIPPED video decoding: there is none on this platform\n");

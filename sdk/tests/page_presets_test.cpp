@@ -125,14 +125,13 @@ static std::string told(clapwrap::Instance& inst, int ticks = 1) {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND) && (defined(_WIN32) || defined(__APPLE__) || defined(SONORE_TEST_X11))
 #define SONORE_TEST_PAGES 1
 #if defined(_WIN32)
-static HWND g_window = nullptr;
 static const char* openWindow(clap_window_t* window) {
-  g_window = CreateWindowExW(0, L"STATIC", L"page presets test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
   window->api = CLAP_WINDOW_API_WIN32;
-  window->win32 = g_window;
+  window->win32 = CreateWindowExW(0, L"STATIC", L"page presets test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
   return nullptr;
 }
-static void closeWindow() { DestroyWindow(g_window); }
+static void closeWindow(const clap_window_t& window) { DestroyWindow((HWND) window.win32); }
+static bool hasEditor(const clap_window_t& window) { return GetWindow((HWND) window.win32, GW_CHILD) != nullptr; }
 static void turn(clapwrap::Instance&) {
   MSG msg;
   while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -147,36 +146,44 @@ static R tell(id to, const char* what, A... args) {
   return reinterpret_cast<R (*)(id, SEL, A...)>(objc_msgSend)(to, sel_registerName(what), args...);
 }
 struct Frame { double x, y, w, h; };
-static id g_window = nullptr;
 static const char* openWindow(clap_window_t* window) {
   tell<id>((id) objc_getClass("NSApplication"), "sharedApplication");
-  g_window = tell<id, Frame, unsigned long, unsigned long, BOOL>(
+  id made = tell<id, Frame, unsigned long, unsigned long, BOOL>(
       tell<id>((id) objc_getClass("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
       Frame{100, 100, 760, 520}, 1ul, 2ul, NO);
-  tell<void, BOOL>(g_window, "setReleasedWhenClosed:", NO);
+  tell<void, BOOL>(made, "setReleasedWhenClosed:", NO);
   window->api = CLAP_WINDOW_API_COCOA;
-  window->cocoa = (void*) tell<id>(g_window, "contentView");
+  window->cocoa = (void*) tell<id>(made, "contentView");
   return nullptr;
 }
-static void closeWindow() { tell<void>(g_window, "release"); }
+static void closeWindow(const clap_window_t& window) { tell<void>(tell<id>((id) window.cocoa, "window"), "release"); }
+static bool hasEditor(const clap_window_t& window) {
+  return tell<unsigned long>(tell<id>((id) window.cocoa, "subviews"), "count") > 0;
+}
 static void turn(clapwrap::Instance&) { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, false); }
 #else
 static ::Display* g_display = nullptr;
-static ::Window g_window = 0;
 static const char* openWindow(clap_window_t* window) {
   if (!dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY) && !dlopen("libwebkit2gtk-4.0.so.37", RTLD_LAZY)) return "no WebKitGTK here";
-  g_display = XOpenDisplay(nullptr);
+  if (!g_display) g_display = XOpenDisplay(nullptr);
   if (!g_display) return "no display";
-  g_window = XCreateSimpleWindow(g_display, DefaultRootWindow(g_display), 0, 0, 760, 520, 0, 0, 0);
-  XMapWindow(g_display, g_window);
-  XSync(g_display, 0);
   window->api = CLAP_WINDOW_API_X11;
-  window->x11 = g_window;
+  window->x11 = XCreateSimpleWindow(g_display, DefaultRootWindow(g_display), 0, 0, 760, 520, 0, 0, 0);
+  XMapWindow(g_display, window->x11);
+  XSync(g_display, 0);
   return nullptr;
 }
-static void closeWindow() {
-  XDestroyWindow(g_display, g_window);
-  XCloseDisplay(g_display);
+static void closeWindow(const clap_window_t& window) {
+  XDestroyWindow(g_display, window.x11);
+  XSync(g_display, 0);
+}
+static bool hasEditor(const clap_window_t& window) {
+  ::Window root = 0, up = 0, *children = nullptr;
+  unsigned count = 0;
+  XSync(g_display, 0);
+  XQueryTree(g_display, window.x11, &root, &up, &children, &count);
+  if (children) XFree(children);
+  return count > 0;
 }
 /** This host has no timers to give, so it runs GTK, as such a one has to. */
 static void turn(clapwrap::Instance& inst) {
@@ -276,6 +283,68 @@ static void through(const char* format, clapwrap::Instance& inst, Send&& send) {
   check(told(inst, 200).empty(), f + "a new page has to ask again");
 }
 
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+#define SONORE_TEST_BAD_NAMES 1
+// What the GTK backend gives WebKit, caught on its way: what an explicit
+// instantiation names is not subject to access.
+bool& readyOf(gtk::WebViewHost& host);
+gtk::GtkWidgetPtr& viewOf(gtk::WebViewHost& host);
+template <bool gtk::WebViewHost::*Ready, gtk::GtkWidgetPtr gtk::WebViewHost::*View>
+struct Opened {
+  friend bool& readyOf(gtk::WebViewHost& host) { return host.*Ready; }
+  friend gtk::GtkWidgetPtr& viewOf(gtk::WebViewHost& host) { return host.*View; }
+};
+template struct Opened<&gtk::WebViewHost::ready_, &gtk::WebViewHost::webview_>;
+static std::string g_script;
+static void runs(gtk::GtkWidgetPtr, const char* script, void*, void*, void*) { g_script = script; }
+
+/** A preset from a disk that names its files in another encoding. WebKit runs
+ *  nothing of a script that is not UTF-8, and the values went with the list. */
+static void badNames(clapwrap::Instance& inst) {
+  const auto say = [&](const char* json) { clapwrap::guiOnMessage(&inst, parseBridgeMessage(json)); };
+  UserPresetStore& store = clapwrap::presetsOf(&inst).store();
+  say("{\"type\":\"userPreset\",\"action\":\"watch\"}");
+  inst.params[0] = 0.9f;
+  say("{\"type\":\"userPreset\",\"action\":\"saveAs\",\"name\":\"Pad\"}");
+  const std::string folder = store.folder();
+  const std::string bad = joinPath(folder, "Caf\xe9.sonorepreset"), other = joinPath(folder, "Caf\xEF\xBF\xBD.sonorepreset");
+  if (std::rename(joinPath(folder, "Pad.sonorepreset").c_str(), bad.c_str()) != 0) {
+    std::printf("  ---- no such name on this disk: not exercised ----\n");
+    return say("{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Pad.sonorepreset\",\"flag\":1}");
+  }
+  clapwrap::pageReady(&inst);
+  say("{\"type\":\"userPreset\",\"action\":\"watch\"}");
+  const std::string js = clapwrap::uiTickScript(inst);
+  gtk::WebViewHost view;
+  int widget = 0;
+  auto& call = gtk::api().webkit_web_view_run_javascript;
+  const auto real = call;
+  call = runs;
+  readyOf(view) = true;
+  viewOf(view) = (gtk::GtkWidgetPtr) &widget;
+  view.eval(js);
+  readyOf(view) = false;
+  viewOf(view) = nullptr;
+  call = real;
+  check(js != g_script && pathio::wellFormedUtf8(js) == g_script && has(g_script, "__update(") &&
+            has(g_script, "{id:'Caf\xEF\xBF\xBD.sonorepreset',"),
+        "a preset whose file's name is not UTF-8 is in a script that is, with the values beside it");
+  inst.params[0] = 0.2f;
+  say("{\"type\":\"userPreset\",\"action\":\"load\",\"id\":\"Caf\\ufffd.sonorepreset\"}");
+  check(std::fabs(inst.params[0] - 0.9f) < 1e-6f, "...and loads by the name the page has for it");
+  PresetFileContents c;
+  store.read(0, &c);
+  writePresetFile(other, c.metadata, c.state);
+  std::string why;
+  const char* remove = "{\"type\":\"userPreset\",\"action\":\"delete\",\"id\":\"Caf\\ufffd.sonorepreset\",\"flag\":1}";
+  check(!clapwrap::userPresetAction(&inst, parseBridgeMessage(remove), &why) && has(why, "not in the folder") && fileExists(bad) &&
+            fileExists(other),
+        "...but of two that read alike to it, neither is deleted for the other");
+  pathio::remove(other.c_str());
+  check(clapwrap::userPresetAction(&inst, parseBridgeMessage(remove), &why) && !fileExists(bad), "...and one alone is");
+}
+#endif
+
 #if defined(SONORE_LV2_UI)
 static std::vector<std::pair<uint32_t, float>> g_written;
 static void written(void*, uint32_t port, uint32_t size, uint32_t protocol, const void* data) {
@@ -320,6 +389,9 @@ int main() {
     const clap_plugin_t* p = make();
     clapwrap::Instance* inst = clapwrap::self(p);
     through("CLAP", *inst, [inst](const BridgeMessage& msg) { clapwrap::guiOnMessage(inst, msg); });
+#if defined(SONORE_TEST_BAD_NAMES)
+    badNames(*inst);
+#endif
     p->destroy(p);
   }
   {
@@ -360,8 +432,10 @@ int main() {
 #if defined(SONORE_TEST_PAGES)
   {
     std::printf("a real page\n");
-    clap_window_t window{};
-    if (const char* why = openWindow(&window)) {
+    clap_window_t first{}, window{};
+    const char* why = openWindow(&first);
+    if (!why) why = openWindow(&window);
+    if (why) {
       std::printf("  ---- %s: not exercised ----\n", why);
     } else {
       const clap_plugin_t* p = make();
@@ -369,7 +443,12 @@ int main() {
       FileDialog::standIn() = pick; // no dialog opens here
       g_pick = joinPath(root, "from the page.sonorepreset");
       const auto* gui = static_cast<const clap_plugin_gui_t*>(p->get_extension(p, CLAP_EXT_GUI));
-      const bool open = gui && gui->create(p, window.api, false) && gui->set_parent(p, &window) && gui->show(p);
+      // Docked by its host somewhere else before the page is up: the second
+      // set_parent() answered yes and left the editor in the first window.
+      bool open = gui && gui->create(p, first.api, false) && gui->set_parent(p, &first) && gui->show(p);
+      const bool wasThere = open && hasEditor(first);
+      open = open && gui->set_parent(p, &window) && gui->show(p);
+      check(wasThere && open && hasEditor(window) && !hasEditor(first), "an editor given to another window moves there");
       const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
       while (open && std::chrono::steady_clock::now() < until && inst->params[1] < 98.0f) turn(*inst);
       const float reached = inst->params[1];
@@ -380,7 +459,8 @@ int main() {
         check(reached > 98.0f, "it saves, is refused a name, renames, loads, goes to a factory preset, deletes, exports, imports and duplicates (step " + std::to_string((int) reached) + ")");
       if (gui) gui->destroy(p);
       p->destroy(p);
-      closeWindow();
+      closeWindow(window);
+      closeWindow(first);
     }
   }
 #endif

@@ -43,6 +43,7 @@
 #include <string>
 #include <vector>
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -135,7 +136,7 @@ public:
     return true;
   }
 
-  /** A popup opened with `grabMouse` saw a left press outside its content.
+  /** A popup opened with `grabMouse` saw a press outside its content.
    *  The popup stays open: the owner closes it, usually from here. */
   std::function<void()> onDismissedOutside;
 
@@ -337,6 +338,7 @@ public:
     inTick_ = false;
     pendingHighSurrogate_ = 0;
     dropNextChar_ = false;
+    dismissingPointers_.clear();
     syncedFocus_ = nullptr;
     scaleGiven_ = false;
   }
@@ -451,13 +453,13 @@ public:
     return true;
   }
 
-private:
   /**
    * Ask Windows for every monitor.
    *
-   * Refreshed when a window opens rather than once per process: somebody
-   * plugging in a monitor mid-session is a thing that happens, and a list
-   * cached at startup would place menus on a screen that is no longer there.
+   * Refreshed when a window opens and before a menu or a tooltip is placed,
+   * rather than once per process: somebody plugging in a monitor mid-session
+   * is a thing that happens, and a list cached at startup would place menus
+   * on a screen that is no longer there.
    *
    * The WORK area, not the full bounds, is what a menu is placed inside --
    * otherwise a menu near the bottom of the screen goes under the taskbar,
@@ -470,6 +472,7 @@ private:
     if (!found.empty()) Displays::set(std::move(found));
   }
 
+private:
   static BOOL CALLBACK monitorCallback(HMONITOR monitor, HDC, LPRECT, LPARAM userData) {
     MONITORINFO info{};
     info.cbSize = sizeof(info);
@@ -980,6 +983,9 @@ private:
           // every open editor walked its tree thirty times a second for
           // nobody.
           if (self->uiaRoot_ && self->uiaAsked_ && UiaClientsAreListening()) {
+            // Whoever changed it: a reader that holds a control does not ask
+            // the window again.
+            self->uiaRoot_->setScale(self->backing_.scale());
             self->uiaRoot_->refresh();
             self->uiaRoot_->announce(GetTickCount64());
           }
@@ -1106,7 +1112,8 @@ private:
         self->placeCompositionWindow();
         break; // NOT return: DefWindowProc does the rest
       }
-      case WM_RBUTTONDOWN: {
+      case WM_RBUTTONDOWN:
+      case WM_RBUTTONDBLCLK: { // the second press of a quick pair
         // No SetCapture: a right-click starts no gesture, so there is nothing
         // to follow the pointer for. Taking capture here would mean holding it
         // until a WM_RBUTTONUP that a host's own menu may swallow, and a window
@@ -1354,7 +1361,24 @@ private:
       case WM_POINTERUPDATE:
       case WM_POINTERUP:
       case WM_POINTERLEAVE:
-      case WM_POINTERCAPTURECHANGED:
+      case WM_POINTERCAPTURECHANGED: {
+        // A finger is sent to the window under it whoever has the mouse, so a
+        // menu's capture never tells it of one outside. Told here: it is
+        // dismissed, and that touch goes nowhere else, as a click does not.
+        const int pointer = (int) LOWORD(wp);
+        std::vector<int>& dismissing = self->dismissingPointers_;
+        const auto known = std::find(dismissing.begin(), dismissing.end(), pointer);
+        const bool dismisses = known != dismissing.end();
+        if (dismisses && msg != WM_POINTERUPDATE) dismissing.erase(known); // over
+        if (msg == WM_POINTERDOWN) {
+          if (NativeWindow* menu = self->menuWithTheMouse()) {
+            dismissing.push_back(pointer);
+            if (const std::function<void()> dismissed = menu->onDismissedOutside) dismissed();
+            return 0;
+          }
+        } else if (dismisses) {
+          return 0; // DefWindowProc would make a click of it
+        }
         if (handleWin32PointerMessage(
                 router, hwnd, msg, wp,
                 [self](int x, int y) { return self->backing_.toLogical(x, y); }, shiftHeld(),
@@ -1367,6 +1391,7 @@ private:
           return settled();
         }
         break;
+      }
 #endif
       case WM_CAPTURECHANGED:
         // Something took capture away -- a modal dialog, Alt-Tab. The gesture
@@ -1382,6 +1407,7 @@ private:
           return 0;
         }
         detail::noteWin32Mouse(PointerSample::Phase::Cancel, {-1.0f, -1.0f});
+        router.cancelDrag(); // nobody let go of it, so it is not dropped
         router.mouseUp({-1.0f, -1.0f});
         return settled();
       default:
@@ -1415,7 +1441,18 @@ private:
            (GetCapture() != hwnd_ || GetForegroundWindow() != foreground_);
   }
 
+  /** The menu, another of this module's windows, that holds the mouse; null
+   *  when none does or this window is one itself. */
+  NativeWindow* menuWithTheMouse() const {
+    if (isPopup_ && grabsMouse_) return nullptr;
+    const HWND holder = GetCapture();
+    if (!holder || (ATOM) GetClassLongPtrW(holder, GCW_ATOM) != registerClass()) return nullptr;
+    auto* menu = (NativeWindow*) GetWindowLongPtrW(holder, GWLP_USERDATA);
+    return menu && menu->isPopup_ && menu->grabsMouse_ ? menu : nullptr;
+  }
+
   HWND foreground_ = nullptr;   // when the menu opened
+  std::vector<int> dismissingPointers_; // the fingers and pens put down to close a menu, until they lift
   bool dropNextChar_ = false;   // a shortcut's, already acted on
   Component* syncedFocus_ = nullptr; // as of the last syncKeyboardFocus; compared, never followed
   bool scaleGiven_ = false;     // by setScale(), so not the monitor's to change

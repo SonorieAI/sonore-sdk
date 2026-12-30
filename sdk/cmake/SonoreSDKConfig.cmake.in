@@ -40,6 +40,16 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   endif()
 endif()
 
+# The threads the headers start, where this system's C library does not have
+# them (glibc before 2.34; see the SDK's CMakeLists).
+if(UNIX AND NOT APPLE)
+  find_package(Threads QUIET)
+  if(CMAKE_THREAD_LIBS_INIT)
+    set_property(TARGET SonoreSDK::sonore_sdk APPEND PROPERTY
+                 INTERFACE_LINK_LIBRARIES "${CMAKE_THREAD_LIBS_INIT}")
+  endif()
+endif()
+
 # WebView2 is not in the export set on purpose (see the SDK's CMakeLists):
 # fetch it into this build, exactly as the SDK does into its own -- and, as
 # there, not with -DSONORE_GUI=OFF, which this file ignored, so an offline
