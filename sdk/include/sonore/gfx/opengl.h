@@ -805,7 +805,7 @@ private:
     // The newest first: one that shares another's objects goes before it.
     for (size_t i = all.size(); i-- > 0;) {
       OpenGLContext* const c = all[i];
-      // A renderer's closing call may detach or delete any of them.
+      // A renderer's closing call may detach or delete another of them.
       if (!stillThere(c) || c->nativeParent_ != window || c->onRenderThread()) continue;
       c->surfaceDestroyed();
       if (stillThere(c)) c->surface_->destroy();
