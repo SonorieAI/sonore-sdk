@@ -772,6 +772,7 @@ Measured against the previous build on one machine (MSVC /O2, SSE2), each bit-id
 - macOS: OpenGL follows a window to a screen of another scale (it kept the first screen's pixels), and what a renderer autoreleases goes with the frame, where it stayed for as long as the editor was open.
 - macOS: Command-Q quits an `Application` that sets no menu of its own.
 - macOS: two plugins built with different versions of this SDK can use the camera in one host. They shared one Objective-C class.
+- The example Audio Units are listed under their own names, "Sonore Synth" and not "SonoreSynthAU".
 - Audio Unit: a listener for the stream format, the channel layout or the sample rate is told the scope and the element that changed, not always the global one.
 - A new project's plugins load on computers other than the one they were built on. With CMake's defaults they needed the Visual C++ Redistributable on Windows, and on a Mac the version of macOS and the processor of the Mac that built them. The project `sonore_new_plugin.cmake` writes now puts the C++ runtime inside the plugin, and builds for Apple silicon and Intel from macOS 11. An existing project needs the three lines in the platforms guide.
 - CLAP and VST3: a bus the host has switched off no longer takes the host down. Such a bus still arrives with its channel count and an array of null channels, and a plugin with extra outputs, or the wrapper itself, wrote to them. The extra outputs play on while the main one is off, and an input without buffers is silence instead of what the host's output buffer held.

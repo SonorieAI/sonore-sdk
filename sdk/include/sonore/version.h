@@ -17,9 +17,9 @@
 #define SONORE_SDK_VERSION_PATCH 0
 /** "" in a release. "dev" on the way to one, which is what a copy of `develop`
  *  is, and "alpha.1", "beta.1" or "rc.1" in a release to try. */
-#define SONORE_SDK_VERSION_PRERELEASE "rc.2"
+#define SONORE_SDK_VERSION_PRERELEASE "dev"
 /** The whole of it: "1.0.0", "1.0.0-rc.1", "1.0.0-dev". */
-#define SONORE_SDK_VERSION_STRING "1.0.0-rc.2"
+#define SONORE_SDK_VERSION_STRING "1.0.0-dev"
 /** One number to compare: major * 10000 + minor * 100 + patch. A pre-release
  *  has the number of the release it leads to. */
 #define SONORE_SDK_VERSION \
