@@ -366,6 +366,26 @@ static void checkEditorHearsOutputs(const std::string& fixtureBundle) {
       std::snprintf(line, sizeof(line), "...and its gestures reach the caller: %s, and closed while held, %s",
                     during.c_str(), after.c_str());
       check(during == "(v)(" && after == ")", line);
+
+#if !defined(_WIN32) // where a host reads a window's size, and this one has none
+      // An interface that takes another size than the one asked for, and says
+      // so from inside the call: the answer was written over with the request.
+      setVar("SONORE_LV2_UI_SIZED", "1");
+      uint32_t w = 0, h = 0;
+      const bool sized = plugin->openEditor(&parent) && plugin->editorSize(w, h) && w == 400 && h == 300;
+      const bool took = plugin->setEditorSize(500, 350) && plugin->editorSize(w, h);
+      check(sized && took && w == 500 && h == 350, "an interface opens at its size and takes another");
+      const bool nearest = plugin->setEditorSize(1000, 500) && plugin->editorSize(w, h);
+      std::snprintf(line, sizeof(line), "asked for 1000x500, one that says 800x500 is that (%ux%u)", w, h);
+      check(nearest && w == 800 && h == 500, line);
+      const bool refused = !plugin->setEditorSize(13, 13) && plugin->editorSize(w, h);
+      check(refused && w == 800 && h == 500, "...and one that refuses stays as it was");
+      plugin->closeEditor();
+      const bool kept = plugin->openEditor(&parent) && plugin->editorSize(w, h);
+      check(kept && w == 800 && h == 500, "...also closed and opened again");
+      plugin->closeEditor();
+      clearVar("SONORE_LV2_UI_SIZED");
+#endif
       plugin->release();
     }
   }

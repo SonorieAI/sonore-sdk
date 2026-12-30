@@ -7054,6 +7054,9 @@ inline bool Vst3Plugin::restore(const uint8_t* data, size_t size, Steinberg_Vst_
 #define SONORE_HOST_LV2_UI__scaleFactor SONORE_HOST_LV2_UI_URI "#scaleFactor"
 #define SONORE_HOST_LV2_UI__portMap SONORE_HOST_LV2_UI_URI "#portMap"
 #define SONORE_HOST_LV2_UI__touch SONORE_HOST_LV2_UI_URI "#touch"
+// Not LV2's but this SDK's, as lv2_ui.h spells it: an interface resized by its
+// host says the size it took, where that is not the one it was given.
+#define SONORE_HOST_LV2_UI__sizeTaken "urn:sonorie:ui:sizeTaken"
 
 namespace detail {
 
@@ -7801,6 +7804,9 @@ public:
     uiResizeRequest_.handle = this;
     uiResizeRequest_.ui_resize = uiAsksForSize;
     detail::HostLv2Feature resizeFeature{SONORE_HOST_LV2_UI__resize, &uiResizeRequest_};
+    uiSizeTaken_.handle = this;
+    uiSizeTaken_.ui_resize = uiTookSize;
+    detail::HostLv2Feature sizeTakenFeature{SONORE_HOST_LV2_UI__sizeTaken, &uiSizeTaken_};
     // "To indicate support, the host should pass a feature to instantiate()
     // with this URI": idleEditor() called an interface that had not been told
     // it would be, and one that looks may refuse to open.
@@ -7815,7 +7821,7 @@ public:
     detail::HostLv2Feature touchFeature{SONORE_HOST_LV2_UI__touch, &uiTouch_};
     const detail::HostLv2Feature* features[] = {&parentFeature,  &mapFeature,  &unmapFeature,
                                         &optionsFeature, &resizeFeature, &idleFeature,
-                                        &portMapFeature, &touchFeature, nullptr};
+                                        &portMapFeature, &touchFeature, &sizeTakenFeature, nullptr};
 
     // The queues the interface and the audio thread pass atoms through, made
     // at the first open and kept until the plugin goes, never remade, so
@@ -7888,10 +7894,17 @@ public:
       SetWindowPos((HWND) uiWidget_, nullptr, 0, 0, (int) width, (int) height,
                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 #endif
-    if (resize->ui_resize(uiHandle_, (int) width, (int) height) != 0) return false;
+    // Before the call: an interface that takes another size says so from inside
+    // it, by our sizeTaken feature or by ui:resize, and that is the one to keep.
+    const uint32_t wasWidth = uiRequestedWidth_, wasHeight = uiRequestedHeight_;
     uiRequestedWidth_ = width;
     uiRequestedHeight_ = height;
-    return true;
+    if (resize->ui_resize(uiHandle_, (int) width, (int) height) == 0) return true;
+    if (uiRequestedWidth_ == width && uiRequestedHeight_ == height) { // refused, and named no other
+      uiRequestedWidth_ = wasWidth;
+      uiRequestedHeight_ = wasHeight;
+    }
+    return false;
   }
 
   void closeEditor() override {
@@ -7959,8 +7972,8 @@ public:
     return width > 0 && height > 0;
 #else
     // The widget is a GtkWidget* or an NSView* and asking it its size means
-    // linking the toolkit it belongs to. What the interface asked for, or was
-    // given, through ui:resize is the size there is to answer.
+    // linking the toolkit it belongs to. What the interface asked for, was
+    // given, or said it took instead is the size there is to answer.
     if (uiRequestedWidth_ == 0 || uiRequestedHeight_ == 0) return false;
     width = uiRequestedWidth_;
     height = uiRequestedHeight_;
@@ -8260,6 +8273,7 @@ private:
   const detail::HostLv2UiIdle* uiIdle_ = nullptr;
   /** ui:resize as a feature: the size the interface last asked for. */
   detail::HostLv2UiResize uiResizeRequest_{};
+  detail::HostLv2UiResize uiSizeTaken_{}; ///< Of the same shape, and only heard.
   uint32_t uiRequestedWidth_ = 0, uiRequestedHeight_ = 0;
   detail::HostLv2UiPortMap uiPortMap_{};
   detail::HostLv2UiTouch uiTouch_{};
@@ -8282,6 +8296,14 @@ private:
       SetWindowPos((HWND) self->uiWidget_, nullptr, 0, 0, width, height,
                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 #endif
+    return 0;
+  }
+  /** The size an interface of this SDK's has taken: its window is that already. */
+  static int uiTookSize(void* handle, int width, int height) {
+    auto* self = static_cast<Lv2Plugin*>(handle);
+    if (!self || width <= 0 || height <= 0) return 1;
+    self->uiRequestedWidth_ = (uint32_t) width;
+    self->uiRequestedHeight_ = (uint32_t) height;
     return 0;
   }
   void* uiHandle_ = nullptr;
