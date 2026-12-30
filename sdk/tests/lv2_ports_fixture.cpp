@@ -79,6 +79,10 @@
 // With SONORE_LV2_UI_TOUCH set, the lv2-atoms interface looks for its ports by
 // name and the user has hold of "mode": taken, moved to 1, let go, and taken
 // again. It records in SONORE_LV2_UI_FEATURES what it was given.
+//
+// It can be resized, up to 800x600: past that it says the size it takes
+// through ui:resize, from inside the host's call, as an interface that is not
+// this SDK's may. It refuses to be 13 wide.
 
 #include <lv2/atom/atom.h>
 #include <lv2/core/lv2.h>
@@ -351,10 +355,24 @@ struct UiTouch {
   void (*touch)(void*, uint32_t, bool);
 };
 
+struct UiResize {
+  void* handle;
+  int (*ui_resize)(void*, int, int);
+};
+const UiResize* g_uiResize = nullptr;
+
 void* uiInstantiate(const UiDescriptor*, const char*, const char*,
                     void (*write)(void*, uint32_t, uint32_t, uint32_t, const void*), void* controller,
                     void** widget, const LV2_Feature* const* features) {
-  if (widget) *widget = nullptr; // nothing drawn, nothing to embed
+  // Nothing drawn, nothing to embed, unless it is to be resized: a host takes
+  // one with no widget for one with no size.
+  static int face = 0;
+  if (widget) *widget = readVar("SONORE_LV2_UI_SIZED") ? &face : nullptr;
+  g_uiResize = nullptr;
+  for (int i = 0; features && features[i]; ++i)
+    if (std::strcmp(features[i]->URI, "http://lv2plug.in/ns/extensions/ui#resize") == 0)
+      g_uiResize = static_cast<const UiResize*>(features[i]->data);
+  if (readVar("SONORE_LV2_UI_SIZED") && g_uiResize) g_uiResize->ui_resize(g_uiResize->handle, 400, 300);
   if (readVar("SONORE_LV2_UI_TOUCH")) {
     const UiPortMap* ports = nullptr;
     const UiTouch* touch = nullptr;
@@ -391,7 +409,16 @@ void uiPortEvent(void*, uint32_t port, uint32_t size, uint32_t format, const voi
   std::snprintf(text, sizeof(text), "%d", (int) (*static_cast<const float*>(buffer) * 1000.0f + 0.5f));
   setVar(name, text);
 }
-const void* uiExtension(const char*) { return nullptr; }
+int uiResized(void*, int width, int height) {
+  if (width == 13) return 1;
+  if ((width > 800 || height > 600) && g_uiResize)
+    g_uiResize->ui_resize(g_uiResize->handle, width > 800 ? 800 : width, height > 600 ? 600 : height);
+  return 0;
+}
+const UiResize kUiResize = {nullptr, uiResized};
+const void* uiExtension(const char* uri) {
+  return std::strcmp(uri, "http://lv2plug.in/ns/extensions/ui#resize") == 0 ? &kUiResize : nullptr;
+}
 
 const UiDescriptor kUiDescriptor = {"urn:sonore:test:lv2-atoms#ui", uiInstantiate, uiCleanup,
                                     uiPortEvent, uiExtension};

@@ -329,7 +329,69 @@ int main() {
           "a beat that cannot be the song's is not taken for it");
   }
 
+  // ── Before the song's start ────────────────────────────────────────────
+  //
+  // A count-in, or what a graph tells a plugin behind a latency as the song
+  // starts. Every position below zero was taken for one that was not sent, so
+  // the plugin ran on from wherever it had been.
+  {
+    pos.f(TIME "speed", 1.0f);
+    pos.f(TIME "beatsPerMinute", 120.0f);
+    pos.f(TIME "beatsPerBar", 4.0f);
+    pos.i(TIME "beatUnit", 4);
+    pos.l(TIME "bar", -2);
+    pos.f(TIME "barBeat", 1.0f);
+    pos.f(TIME "beat", -7.0f);
+    pos.l(TIME "frame", -168000);
+    pos.finish(true);
+    d->run(handle, 48000);
+    char line[200];
+    std::snprintf(line, sizeof(line), "two bars before the song is there (%.4f in bar %d from %.4f, %.4f s)",
+                  g_slices.back().transport.positionBeats, (int) g_seen.barNumber, g_seen.barStartBeats,
+                  g_seen.positionSeconds);
+    pos.finish(false);
+    d->run(handle, 16); // a second on: two beats
+    check(g_seen.barNumber == -2 && approx(g_seen.barStartBeats, -8.0) && approx(g_seen.positionBeats, -5.0) &&
+              approx(g_seen.positionSeconds, -2.5),
+          line);
+    for (int i = 0; i < 3; ++i) d->run(handle, 48000);
+    d->run(handle, 16);
+    check(g_seen.barNumber == 0 && approx(g_seen.barStartBeats, 0.0) && approx(g_seen.positionBeats, 1.0, 1e-2),
+          "...and carried from there into the song's first bar");
+
+    // The beat alone, and the frame alone.
+    pos.f(TIME "speed", 0.0f);
+    pos.f(TIME "beat", -1.0f);
+    pos.finish(true);
+    d->run(handle, 16);
+    check(approx(g_seen.positionBeats, -1.0), "a beat before the song, sent by itself, is taken");
+    pos.l(TIME "frame", -1);
+    pos.finish(true);
+    d->run(handle, 16);
+    check(approx(g_seen.positionSeconds, -1.0 / kRate, 1e-9), "and so is the frame just before it");
+
+    // The song's own count, and the beat in the bar in its place.
+    const auto send = [&](int64_t bar, float barBeat, float beat) {
+      pos.f(TIME "beatsPerBar", 3.0f);
+      pos.l(TIME "bar", bar);
+      pos.f(TIME "barBeat", barBeat);
+      pos.f(TIME "beat", beat);
+      pos.finish(true);
+      d->run(handle, 16);
+    };
+    send(-2, 1.0f, -7.0f);
+    check(approx(g_seen.positionBeats, -7.0) && approx(g_seen.barStartBeats, -8.0),
+          "there too, after a change of meter, time:beat says where it is");
+    send(-2, 1.0f, 1.0f);
+    check(approx(g_seen.positionBeats, -5.0) && approx(g_seen.barStartBeats, -6.0),
+          "and a beat that cannot be the song's is not taken for it");
+  }
+
   // ── Rubbish: a property claiming more than the object holds ────────────
+  pos.f(TIME "speed", 1.0f);
+  pos.f(TIME "beatsPerMinute", 90.0f);
+  pos.finish(true);
+  d->run(handle, 16);
   pos.f(TIME "beatsPerMinute", 60.0f);
   pos.finish(true);
   {

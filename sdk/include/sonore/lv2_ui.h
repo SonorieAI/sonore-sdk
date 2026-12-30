@@ -75,6 +75,11 @@ namespace lv2ui {
 #define SONORE_LV2_UI__idleInterface SONORE_LV2_UI_URI "#idleInterface"
 #define SONORE_LV2_UI__resize SONORE_LV2_UI_URI "#resize"
 #define SONORE_LV2_UI__touch SONORE_LV2_UI_URI "#touch"
+// Not LV2's but this SDK's, offered by the host in host.h and of ui:resize's
+// shape: told the size taken where a resize asked for another. Not told through
+// ui:resize, which some hosts take for the smallest the interface can be: a
+// window dragged wider could then not be made smaller again.
+#define SONORE_LV2_UI__sizeTaken "urn:sonorie:ui:sizeTaken"
 
 using Lv2UiWidget = void*;
 using Lv2UiHandle = void*;
@@ -186,6 +191,12 @@ inline bool requestSize(const Lv2UiResize* resize, int width, int height) {
   return resize && resize->ui_resize && resize->ui_resize(resize->handle, width, height) == 0;
 }
 
+/** [main-thread] After a resize by the host: the size taken, in device pixels,
+ *  if it is not the one it gave and it is a host that offers to hear of it. */
+inline void saySizeTaken(const Lv2UiResize* told, int gaveWidth, int gaveHeight, int width, int height) {
+  if (width != gaveWidth || height != gaveHeight) requestSize(told, width, height);
+}
+
 /** ui:touch, for a control that is a port. */
 inline void grab(const Lv2UiTouch* touch, int index, bool grabbed) {
   if (touch && touch->touch && index >= 0 && index < kDesc.numParams)
@@ -239,6 +250,7 @@ struct UiInstance {
   Lv2UiWriteFunction write = nullptr;
   Lv2UiController controller = nullptr;
   const Lv2UiTouch* touch = nullptr;
+  const Lv2UiResize* sizeTaken = nullptr;
   LV2_URID uridEventTransfer = 0;
   LV2_URID uridMidiEvent = 0;
   gfx::NativeEditor editor;
@@ -284,6 +296,7 @@ inline Lv2UiHandle instantiate(Lv2UiWriteFunction writeFunction, Lv2UiController
   ui->write = writeFunction;
   ui->controller = controller;
   ui->touch = (const Lv2UiTouch*) detail::featureData(features, SONORE_LV2_UI__touch);
+  ui->sizeTaken = (const Lv2UiResize*) detail::featureData(features, SONORE_LV2_UI__sizeTaken);
   auto* const map = (LV2_URID_Map*) detail::featureData(features, LV2_URID__map);
   if (map && map->map) {
     ui->uridEventTransfer = map->map(map->handle, LV2_ATOM__eventTransfer);
@@ -347,6 +360,8 @@ inline int resized(Lv2UiHandle handle, int width, int height) {
   uint32_t w = (uint32_t) ((float) width / scale + 0.5f), h = (uint32_t) ((float) height / scale + 0.5f);
   clapwrap::clampEditorSize(&w, &h);
   ui->editor.setSize((int) w, (int) h);
+  detail::saySizeTaken(ui->sizeTaken, width, height, (int) ((float) w * scale + 0.5f),
+                       (int) ((float) h * scale + 0.5f));
   return 0;
 }
 
@@ -377,6 +392,7 @@ struct UiInstance {
   Lv2UiWriteFunction write = nullptr;
   Lv2UiController controller = nullptr;
   const Lv2UiTouch* touch = nullptr;
+  const Lv2UiResize* sizeTaken = nullptr;
   double scale = 1.0; ///< Device pixels in a logical one, as the host said.
   /** What the page said, waiting to be handed to the host on the next idle(),
    *  or before the page is another one or gone.
@@ -678,6 +694,7 @@ inline Lv2UiHandle instantiate(const Lv2UiDescriptor*, const char* /*pluginUri*/
   ui->write = writeFunction;
   ui->controller = controller;
   ui->touch = (const Lv2UiTouch*) detail::featureData(features, SONORE_LV2_UI__touch);
+  ui->sizeTaken = (const Lv2UiResize*) detail::featureData(features, SONORE_LV2_UI__sizeTaken);
   if (map && map->map) {
     ui->uridAtomSequence = map->map(map->handle, LV2_ATOM__Sequence);
     ui->uridEventTransfer = map->map(map->handle, LV2_ATOM__eventTransfer);
@@ -935,7 +952,10 @@ inline int resized(Lv2UiHandle handle, int width, int height) {
   uint32_t w = (uint32_t) ((double) (std::max)(width, 0) / ui->scale + 0.5);
   uint32_t h = (uint32_t) ((double) (std::max)(height, 0) / ui->scale + 0.5);
   clapwrap::clampEditorSize(&w, &h);
-  ui->webview.setSize(clapwrap::scaledPixels(w, ui->scale), clapwrap::scaledPixels(h, ui->scale));
+  w = clapwrap::scaledPixels(w, ui->scale);
+  h = clapwrap::scaledPixels(h, ui->scale);
+  ui->webview.setSize(w, h);
+  detail::saySizeTaken(ui->sizeTaken, width, height, (int) w, (int) h);
   return 0;
 }
 

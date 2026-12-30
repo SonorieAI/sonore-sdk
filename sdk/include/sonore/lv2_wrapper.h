@@ -800,19 +800,21 @@ inline bool atomNumber(const Plugin* self, const LV2_Atom* a, double* out) {
 inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
   if (obj->size < sizeof(LV2_Atom_Object_Body)) return false;
   if (((const LV2_Atom_Object_Body*) (obj + 1))->otype != self->uridTimePosition) return false;
-  double bpm = -1.0, barBeat = -1.0, beat = -1.0, beatsPerBar = -1.0, beatUnit = -1.0;
-  double frame = -1.0, bar = -1.0, speed = 0.0;
-  bool haveSpeed = false;
+  double bpm = -1.0, barBeat = -1.0, beatsPerBar = -1.0, beatUnit = -1.0;
+  // These four may be below zero: a count-in, or a plugin behind a latency as
+  // the song starts, is before the song. Whether one came is kept beside it.
+  double frame = 0.0, bar = 0.0, beat = 0.0, speed = 0.0;
+  bool haveFrame = false, haveBar = false, haveBeat = false, haveSpeed = false;
   forEachAtomProperty(obj, [&](const LV2_Atom_Property_Body* p) {
     double v = 0.0;
     if (!atomNumber(self, &p->value, &v)) return;
     if (p->key == self->uridTimeBeatsPerMinute) bpm = v;
     else if (p->key == self->uridTimeBarBeat) barBeat = v;
-    else if (p->key == self->uridTimeBeat) beat = v;
+    else if (p->key == self->uridTimeBeat) beat = v, haveBeat = true;
     else if (p->key == self->uridTimeBeatsPerBar) beatsPerBar = v;
     else if (p->key == self->uridTimeBeatUnit) beatUnit = v;
-    else if (p->key == self->uridTimeFrame) frame = v;
-    else if (p->key == self->uridTimeBar) bar = v;
+    else if (p->key == self->uridTimeFrame) frame = v, haveFrame = true;
+    else if (p->key == self->uridTimeBar) bar = v, haveBar = true;
     else if (p->key == self->uridTimeSpeed) speed = v, haveSpeed = true;
   });
   TransportInfo& t = self->transport;
@@ -831,11 +833,11 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     t.tempo = bpm * quarter;
     t.hasTempo = true;
   }
-  if (frame >= 0.0 && self->sampleRate > 0.0) {
+  if (haveFrame && self->sampleRate > 0.0) {
     t.positionSeconds = frame / self->sampleRate;
     t.hasSeconds = true;
   }
-  if (bar >= 0.0 && bar < 2e9 && barBeat >= 0.0) {
+  if (haveBar && bar > -2e9 && bar < 2e9 && barBeat >= 0.0) {
     const double barLength = beatsPerBar > 0.0 ? beatsPerBar : (double) t.timeSigNumerator;
     t.barNumber = (int32_t) bar;
     t.barStartBeats = bar * barLength * quarter;
@@ -844,13 +846,16 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     // of meter the song's own count, time:beat, says where it is. Only where
     // the two disagree by more than a float rounds: in a steady meter the bar
     // stays on its whole number. And not from a host that sends the beat in
-    // the bar there: no song has had more bars than beats.
-    if (beat - barBeat >= bar && std::fabs(beat * quarter - t.positionBeats) > 0.05) {
-      t.barStartBeats = (beat - barBeat) * quarter;
+    // the bar there: no song has had more bars than beats, on either side of
+    // its start.
+    const double barStart = beat - barBeat;
+    if (haveBeat && (bar < 0.0 ? barStart <= bar : barStart >= bar) &&
+        std::fabs(beat * quarter - t.positionBeats) > 0.05) {
+      t.barStartBeats = barStart * quarter;
       t.positionBeats = beat * quarter;
     }
     t.hasBeats = true;
-  } else if (beat >= 0.0) {
+  } else if (haveBeat) {
     t.positionBeats = beat * quarter;
     t.hasBeats = true;
   }

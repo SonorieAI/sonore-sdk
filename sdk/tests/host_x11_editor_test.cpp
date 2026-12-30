@@ -181,6 +181,14 @@ int main(int argc, char** argv) {
         idle(*plugin, 100);
         plugin->editorSize(width, height);
         check(took && width == wantW && height == wantH && drawn(), "made larger by its host, it is");
+        // Lower than the plugin lets it be, which takes the nearest it does.
+        // An LV2 host cannot ask the window: it said 40, of one 200 high.
+        const bool nearest = plugin->setEditorSize(wantW, 40);
+        idle(*plugin, 100);
+        plugin->editorSize(width, height);
+        std::printf("  ---- asked for %ux40, it is %ux%u ----\n", wantW, width, height);
+        check(nearest && width == wantW && height > 40 && drawn(),
+              "asked for less than it can be, it says the size it took");
         keptW = width;
         keptH = height;
       }
