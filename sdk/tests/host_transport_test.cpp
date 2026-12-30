@@ -104,6 +104,23 @@ static void ours(const PluginDescription& d) {
   check(o[Playing] == 0.0f && closeTo(o[Beats], 1.0) && closeTo(o[Seconds], 0.5),
         n + "stopped, it stays where it is");
 
+  // Two bars of count-in, from standing still in the middle of the song.
+  t.positionBeats = 200.0;
+  t.positionSeconds = 400.0 / 3.0;
+  p->setTransport(t);
+  run(*p);
+  t.isPlaying = true;
+  t.positionBeats = -6.0;
+  t.positionSeconds = -4.0;
+  p->setTransport(t);
+  o = run(*p);
+  check(o[HasBeats] == 1.0f && closeTo(o[Beats], -6.0) && closeTo(o[BarStart], -6.0) && o[Bar] == -2.0f &&
+            closeTo(o[Seconds], -4.0),
+        n + "played from before the song, it is there");
+  for (int i = 0; i < 500; ++i) o = run(*p);
+  check(closeTo(o[Beats], 1.5) && closeTo(o[BarStart], 0.0) && o[Bar] == 0.0f && closeTo(o[Seconds], 1.0),
+        n + "and goes on into it");
+
   if (d.format != "LV2") { // which has no way to say these
     t = sixEight();
     t.isRecording = t.isLooping = t.hasLoop = true;
@@ -238,6 +255,25 @@ static void inGraph(const PluginDescription& d) {
   o = run(g, 4 * kBlock); // sliced
   check(closeTo(o[Beats], 7.5, 1e-3) && closeTo(o[3 * kBlock + Beats], 7.545, 1e-3),
         n + "each slice of a long block has its own position");
+
+  // Played from its first beat, and never before: the music that reaches the
+  // second is from before the song, until the latency has gone by.
+  PluginGraph fresh;
+  const PluginGraph::NodeId first = fresh.addNode(loadPlugin(d));
+  const PluginGraph::NodeId second = fresh.addNode(loadPlugin(d));
+  fresh.connect(PluginGraph::kInput, first);
+  fresh.connect(first, second);
+  fresh.connect(second, PluginGraph::kOutput);
+  if (!fresh.prepare(kRate, kBlock, 2)) return check(false, n + "prepares again");
+  TransportInfo t = sixEight();
+  t.positionBeats = t.positionSeconds = 0.0;
+  fresh.setTransport(t);
+  o = run(fresh);
+  check(o[HasBeats] == 1.0f && o[HasSeconds] == 1.0f && closeTo(o[Beats], -0.015, 1e-3) && o[Bar] == -1.0f,
+        n + "from the song's first beat, one behind a latency starts just before it");
+  for (int i = 0; i < 100; ++i) o = run(fresh);
+  check(o[HasBeats] == 1.0f && closeTo(o[Beats], 1.485, 1e-3) && closeTo(o[Seconds], 0.99, 1e-3) && o[Bar] == 0.0f,
+        n + "and knows where it is a second later");
 }
 
 int main(int argc, char** argv) {
