@@ -136,6 +136,18 @@ static void ours(const PluginDescription& d) {
   else
     check(o[HasBeats] == 0.0f && o[HasTempo] == 1.0f && o[Tempo] == 120.0f && o[Playing] == 1.0f,
           n + "a tempo and no position is told as that");
+  if (d.format == "AU") { // and from a position that came with no tempo
+    t.hasTempo = false;
+    t.hasBeats = true;
+    t.positionBeats = 40.0;
+    live->setTransport(t);
+    run(*live);
+    t.hasTempo = true;
+    t.hasBeats = false;
+    live->setTransport(t);
+    o = run(*live);
+    check(closeTo(o[Beats], 40.02), n + "...from the last position there was");
+  }
 
   if (d.format != "LV2") { // which has no way to say these
     t = sixEight();

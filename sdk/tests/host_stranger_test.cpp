@@ -648,6 +648,14 @@ int main(int argc, char** argv) {
               plugin->parameterText(1, 0.5) == "Band" && !plugin->parameter(1).stepped,
           "a choice at 0.5 can be chosen");
   }
+  {
+    const std::string unnamed = sonoretest::tempPath("stranger-unnamed.lv2");
+    const bool written = writeBundle(unnamed, binary, "", "", "1 ] , [ rdf:value 1.5");
+    const auto there = written ? sonore::host::describeFile(unnamed) : std::vector<sonore::host::PluginDescription>{};
+    const auto plugin = there.empty() ? nullptr : sonore::host::loadPlugin(there[0]);
+    check(plugin && plugin->setParameterValue(1, 1.5) && plugin->parameterValue(1) == 1.5,
+          "and so can one that has no name");
+  }
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE HOST STRANGER PASSED\n");

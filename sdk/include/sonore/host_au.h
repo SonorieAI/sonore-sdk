@@ -2098,8 +2098,9 @@ inline bool AuPlugin::renderPart(AudioBlock<float>& io, uint32_t from, uint32_t 
   if (song) {
     here = *song;
     if (from > 0) transportdetail::advance(here, (double) from / sampleRate_);
-    // The callback that gives the tempo gives a beat with it.
-    if (here.hasTempo) {
+    // The callback that gives the tempo gives a beat with it. With neither
+    // it gives nothing, and there is no beat to count from.
+    if (here.hasTempo || here.hasBeats) {
       beats_.fill(here);
       beats_.ran(here, (double) frames / sampleRate_);
     }

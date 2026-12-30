@@ -1129,8 +1129,9 @@ public:
 
   /** [audio-thread, or with audio stopped] Where the song is at the start of
    *  the NEXT process() call: tempo, position, signature, loop. Each format is
-   *  told in its own way, and only of what the flags say is known. LADSPA has
-   *  no way to be told.
+   *  told in its own way, and only of what the flags say is known. An Audio
+   *  Unit cannot be told a tempo without a beat: with no `hasBeats` it hears
+   *  the beats counted on while it plays. LADSPA has no way to be told.
    *
    *  Call it before every block. A block with no call of its own carries on
    *  from the last one at that tempo, so a song that neither jumps nor changes
@@ -10430,16 +10431,18 @@ inline std::unique_ptr<HostedPlugin> loadLv2(const PluginDescription& descriptio
       p.groupName = allIndex.object(p.group, lv2 + "name");
       if (p.groupName.empty()) p.groupName = allIndex.object(p.group, rdfs + "label");
     }
+    bool whole = true;
     for (const std::string& point : allIndex.objects(portNode, lv2 + "scalePoint")) {
       const std::string label = allIndex.object(point, rdfs + "label");
       const std::string value = allIndex.object(point, "http://www.w3.org/1999/02/22-rdf-syntax-ns#value");
-      if (!label.empty() && !value.empty()) p.scalePoints.emplace_back((float) numtext::parseOr(value, 0.0), label);
+      if (value.empty()) continue;
+      const float at = (float) numtext::parseOr(value, 0.0);
+      if (at != std::floor(at)) whole = false; // with a label or without
+      if (!label.empty()) p.scalePoints.emplace_back(at, label);
     }
     // Stepped is whole numbers here, and a choice may be at any: of 0, 0.5 and
     // 1 the middle one was rounded to another.
-    if (enumeration && std::all_of(p.scalePoints.begin(), p.scalePoints.end(),
-                                   [](const std::pair<float, std::string>& s) { return s.first == std::floor(s.first); }))
-      p.stepped = true;
+    if (enumeration && whole) p.stepped = true;
     p.unit = detail::lv2UnitSymbol(allIndex, allIndex.object(portNode, "http://lv2plug.in/ns/extensions/units#unit"));
     for (const std::string& kind : allIndex.objects(portNode, atom + "supports")) {
       p.declaresSupport = true;

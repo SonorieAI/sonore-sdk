@@ -388,9 +388,14 @@ int main() {
     send(-2, 1.0f, -7.0f);
     check(approx(g_seen.positionBeats, -7.0) && approx(g_seen.barStartBeats, -8.0),
           "there too, after a change of meter, time:beat says where it is");
+    send(-8, 0.5f, -5.5f); // eight bars that are shorter than a beat
+    check(approx(g_seen.positionBeats, -5.5) && approx(g_seen.barStartBeats, -6.0),
+          "...of fewer beats than bars as well");
     send(-2, 1.0f, 1.0f);
     check(approx(g_seen.positionBeats, -5.0) && approx(g_seen.barStartBeats, -6.0),
           "and a beat that cannot be the song's is not taken for it");
+    send(-3, 2.0f, 0.0f); // from a host that has no beat below 0
+    check(approx(g_seen.positionBeats, -7.0) && approx(g_seen.barStartBeats, -9.0), "...nor is a 0");
   }
 
   // ── Rubbish: a property claiming more than the object holds ────────────

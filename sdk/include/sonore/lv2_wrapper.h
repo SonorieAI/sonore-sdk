@@ -34,6 +34,7 @@
 #include <lv2/state/state.h>
 #include <lv2/urid/urid.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -847,9 +848,11 @@ inline bool readTimePosition(Plugin* self, const LV2_Atom* obj) {
     // the two disagree by more than a float rounds: in a steady meter the bar
     // stays on its whole number. And not from a host that sends the beat in
     // the bar there: its bars all begin within a beat of 0. A song's bar 8 may
-    // begin on beat 6, eight bars of 3/8 before one of 3/2.
+    // begin on beat 6, eight bars of 3/8 before one of 3/2. Before the song's
+    // start its beat is below zero too, and one in the bar never is.
     const double barStart = beat - barBeat;
-    if (haveBeat && (bar < 0.0 ? barStart <= (std::max)(bar, -1.001) : barStart >= (std::min)(bar, 1.001)) &&
+    if (haveBeat &&
+        (bar < 0.0 ? beat < 0.0 && barStart <= (std::max)(bar, -1.001) : barStart >= (std::min)(bar, 1.001)) &&
         std::fabs(beat * quarter - t.positionBeats) > 0.05) {
       t.barStartBeats = barStart * quarter;
       t.positionBeats = beat * quarter;
