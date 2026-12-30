@@ -102,17 +102,26 @@ public:
    *  (+24 semitones, or a file at four times the session's rate). Past that
    *  the kernel stops widening and what is above folds, as the cubic read's
    *  does: a 4.5 kHz partial transposed +30 comes back at full level. 36 taps
-   *  a frame per channel at or below the file's own pitch, up to 144 two
-   *  octaves up: 1.6 to 1.8 times the cubic read's cost.
+   *  a frame per channel while the file is read no faster than the session
+   *  runs, up to 144 two octaves above that.
    *
-   *  Cubic is the Catmull-Rom read this used to be, a quarter of the cost and
-   *  no band limit: a 44.1 kHz file in a 48 kHz session imaged a 10 kHz tone
-   *  at 13.9 kHz only 26 dB down, drooped 15 kHz by 1.65 dB, and a file
-   *  played faster than the session folded everything past its Nyquist back
-   *  in. For a voice count where that cost matters more than the sound. */
+   *  What it costs depends on that speed. Read no faster than the session, 3
+   *  to 6 times the cubic read. Read faster -- a note above the root, or a
+   *  96 kHz file in a 48 kHz session at its own pitch -- 12 to 21 times just
+   *  above it, 19 to 37 an octave up and 34 to 70 two octaves up (64 voices,
+   *  mono and stereo, gcc and MSVC). 64 stereo voices an octave up took half
+   *  of one desktop core, two octaves up all of it.
+   *
+   *  Cubic is the Catmull-Rom read this used to be, a third to a sixth of the
+   *  cost where the file is read no faster than the session and far less
+   *  above it, and no band limit: a 44.1 kHz file in a 48 kHz session imaged
+   *  a 10 kHz tone at 13.9 kHz only 26 dB down, drooped 15 kHz by 1.65 dB,
+   *  and a file played faster than the session folded everything past its
+   *  Nyquist back in. For a voice count where that cost matters more than the
+   *  sound: many voices above their root above all. */
   enum class Interpolation {
     Sinc, ///< band-limited Kaiser-windowed sinc, the default
-    Cubic ///< Catmull-Rom: a quarter of the cost, no band limit
+    Cubic ///< Catmull-Rom: a third of the cost or far less, no band limit
   };
   /** Which read renderChannel() uses, from its next call. Cheap; fine while
    *  the voice plays. */
@@ -398,12 +407,13 @@ private:
     return table.g[i] + t * (table.g[i + 1] - table.g[i]);
   }
 
-  /** At or below the file's own rate the cutoff is fixed, so the weights
-   *  depend on the fraction alone: worked out once for 256 fractions, each
-   *  normalised, and blended between neighbours. Computed per frame they
-   *  cost seven times the cubic read; from the table, four lanes at a time,
-   *  64 voices take 1.6 times the cubic read's time in mono and 1.8 in
-   *  stereo. */
+  /** While the file is read no faster than the session runs the cutoff is
+   *  fixed, so the weights depend on the fraction alone: worked out once for
+   *  256 fractions, each normalised, and blended between neighbours. Computed
+   *  per frame they made this 13 to 19 times the cubic read's cost; from the
+   *  table, four lanes at a time, it is 3 to 6 times. Faster than that the
+   *  cutoff follows the rate and they are computed per frame:
+   *  Interpolation::Sinc has the figures. */
   static constexpr int kPhases = 256;
   static constexpr long kFixedBefore = (long) (kHalfWidth / kCutoff); // taps before floor(pos)
   static constexpr int kFixedTaps = 2 * (int) kFixedBefore + 2;
