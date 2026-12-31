@@ -2238,6 +2238,7 @@ private:
       case ButtonPress: {
         pointerOnDesktop_ = Point((float) event.xbutton.x_root, (float) event.xbutton.y_root);
         const ::XButtonEvent& b = event.xbutton;
+        lastMouse_ = pointOf(b.x, b.y); // a press may come before any move
         if (b.button == Button4 || b.button == Button5) {
           // X delivers a wheel as a button press. Button4 is up.
           router.mouseWheel(pointOf(b.x, b.y), b.button == Button4 ? 1.0f : -1.0f,

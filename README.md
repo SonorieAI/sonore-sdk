@@ -144,13 +144,19 @@ Without the `skills` CLI, copy `skills/sonore-sdk` into `~/.claude/skills/`
 
 Windows and Linux are built and tested continuously: unit tests and our own
 host tests, with clap-validator and pluginval (strictness 5, advisory) run on
-CI over the saturator and the synth. The VST3s have also been exercised in a
-real DAW (REAPER, 2026-08-23). macOS is built and tested by CI too: the same
-unit and host tests, plus Apple's `auval` over six of the nine example Audio
-Units with zero warnings (since 2026-09-01). The same suite also passes on a
+CI over the saturator and the synth. macOS is built and tested by CI too: the same
+unit and host tests, plus Apple's `auval` over the nine example Audio Units
+with zero warnings. The same suite also passes on a
 real Mac, an Intel MacBook on macOS 15 (since 2026-12): CoreAudio on its own
 output device, CoreMIDI through virtual ports, plugins hosted as Audio Units,
 and the Cocoa, WKWebView, OpenGL and Metal windows.
+
+The example plugins have also been tested inside three DAWs (2026-12), with
+their editors open:
+
+- **Logic Pro 11** (macOS): Audio Units
+- **REAPER 7** (macOS): Audio Units, VST3, CLAP and LV2
+- **FL Studio 2025** (Windows): VST3 and CLAP
 
 ## Getting help
 

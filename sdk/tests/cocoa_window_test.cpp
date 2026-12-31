@@ -230,6 +230,8 @@ static void testHiddenWhileHeld() {
   peer.open(host.view, page, 300, 200);
   id view = (id) peer.handle();
   msg<void>(view, sel("mouseDown:"), host.mouse(1, 30.0, 190.0));
+  check(std::fabs(peer.lastMousePosition().x - 30.0f) < 1.0f && std::fabs(peer.lastMousePosition().y - 10.0f) < 1.0f,
+        "a press with no move before it says where the pointer is");
   peer.setVisible(false);
   check(page.downs == 1 && page.ups == 1 && !page.inside, "the press is over, and is not a click");
   peer.setVisible(true);

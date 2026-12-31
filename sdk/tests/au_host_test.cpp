@@ -860,8 +860,8 @@ int main() {
       check(unitOfParam(1) == kAudioUnitParameterUnit_Indexed &&
                 unitOfParam(2) == kAudioUnitParameterUnit_Boolean &&
                 unitOfParam(3) == kAudioUnitParameterUnit_Generic &&
-                unitOfParam(4) == kAudioUnitParameterUnit_Hertz,
-            "a choice, a switch, a two-four-six-eight and a frequency are what they are");
+                unitOfParam(4) == kAudioUnitParameterUnit_Generic,
+            "a choice, a switch and a two-four-six-eight are what they are, and a frequency's Hz is in its text alone");
 
       auto names = host.get<CFArrayRef>(kAudioUnitProperty_ParameterValueStrings, kGlobal, 1);
       const auto choice = [&](CFIndex i) {

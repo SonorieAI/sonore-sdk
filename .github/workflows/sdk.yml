@@ -274,6 +274,9 @@ jobs:
           auval -v aufx Trm1 Sonr
           auval -v aufx Spl1 Sonr
           auval -v aumu Arp1 Sonr
+          auval -v aumu Smp1 Sonr
+          auval -v aufx Rvb1 Sonr
+          auval -v aufx Shw1 Sonr
           # The same three plugins as AUv3 app extensions, across the process
           # boundary the in-process self-test (ctest's auv3_*) cannot reach.
           auval -v aufx Sat3 Sonr
