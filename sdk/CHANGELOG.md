@@ -7,6 +7,8 @@ later major will remove. Each release has a section here, newest first, and
 
 ## Unreleased
 
+## 1.0.0 (2026-12-31)
+
 ### Highlights
 
 - One C++17 source file builds a CLAP, a VST3, an Audio Unit (v2 and v3), an LV2, an AAX with Avid's SDK, a standalone application and a browser build, on Windows, macOS, Linux, iOS and Android.
