@@ -67,6 +67,23 @@ struct Inside {
   }
   ~Inside() { g_inside.fetch_sub(1); }
 };
+
+std::atomic<int> g_loads{0};  // rounds the worker has done
+std::atomic<int> g_beside{0}; // and the thread beside it
+
+/** One round of one of the two, and then the wait for the other's: they
+ *  start the next one together, so every round is a meeting. Each used to go
+ *  round as fast as it could, and a Linux mutex is not fair: whoever let go
+ *  of the turn had it again before the other woke. On CI's machines the 150
+ *  loads took minutes, and once more than ten. */
+template <class F>
+void oneRound(std::atomic<int>& mine, const std::atomic<int>& other,
+              const std::atomic<bool>& done, F&& round) {
+  const int before = other.load(); // from before the round, or both could wait
+  round();
+  ++mine;
+  while (other.load() == before && !done.load()) std::this_thread::yield();
+}
 } // namespace
 
 struct SonoreDsp {
@@ -286,14 +303,19 @@ int main() {
     std::atomic<bool> done{false};
     constexpr int kLoads = 150;
     std::thread host([&] {
-      while (!done.load()) {
-        state->save(handle, storeCb, nullptr, 0, nullptr);
-        state->restore(handle, retrieveCb, nullptr, 0, nullptr);
-      }
+      for (int i = 0; !done.load(); ++i)
+        oneRound(g_beside, g_loads, done, [&] {
+          // Each of the two is the one to meet the load every other round.
+          if (i & 1) state->restore(handle, retrieveCb, nullptr, 0, nullptr);
+          state->save(handle, storeCb, nullptr, 0, nullptr);
+          if (!(i & 1)) state->restore(handle, retrieveCb, nullptr, 0, nullptr);
+        });
     });
     for (int i = 0; i < kLoads; ++i) {
       const std::vector<uint8_t> payload = loadPayload("loop" + std::to_string(i) + ".wav");
-      worker->work(handle, respondCb, nullptr, (uint32_t) payload.size(), payload.data());
+      oneRound(g_loads, g_beside, done, [&] {
+        worker->work(handle, respondCb, nullptr, (uint32_t) payload.size(), payload.data());
+      });
     }
     done.store(true);
     host.join();
@@ -383,16 +405,19 @@ int main() {
     std::atomic<bool> done{false};
     std::atomic<int> flips{0};
     std::thread audio([&] {
-      while (!done.load()) {
-        freeWheel = freeWheel >= 0.5f ? 0.0f : 1.0f;
-        d->run(handle, kFrames);
-        ++flips;
-      }
+      while (!done.load())
+        oneRound(g_beside, g_loads, done, [&] {
+          freeWheel = freeWheel >= 0.5f ? 0.0f : 1.0f;
+          d->run(handle, kFrames);
+          ++flips;
+        });
     });
     constexpr int kLoads = 150;
     for (int i = 0; i < kLoads; ++i) {
       const std::vector<uint8_t> payload = loadPayload("wheel" + std::to_string(i) + ".wav");
-      worker->work(handle, respondCb, nullptr, (uint32_t) payload.size(), payload.data());
+      oneRound(g_loads, g_beside, done, [&] {
+        worker->work(handle, respondCb, nullptr, (uint32_t) payload.size(), payload.data());
+      });
     }
     done.store(true);
     audio.join();
