@@ -221,12 +221,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   sonore_add_plugin(SonoreSaturator SOURCES examples/saturator/plugin.cpp
     CLAP SonoreSaturator VST3 SonoreSaturatorVST3 AU SonoreSaturatorAU LV2 SonoreSaturatorLV2
     AAX SonoreSaturatorAAX AUV3 SonoreSaturatorAUv3
-    AU_SUBTYPE "Sat1" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie" AUV3_SUBTYPE "Sat3"
+    AU_NAME "Sonore Saturator" AU_SUBTYPE "Sat1" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie" AUV3_SUBTYPE "Sat3"
     AAX_MANUFACTURER "Sonr" AAX_PRODUCT "Sat1")
   sonore_add_plugin(SonoreSynth SOURCES examples/synth/plugin.cpp
     CLAP SonoreSynth VST3 SonoreSynthVST3 AU SonoreSynthAU LV2 SonoreSynthLV2
     AAX SonoreSynthAAX AUV3 SonoreSynthAUv3
-    AU_SUBTYPE "Syn1" AU_TYPE "aumu" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie" AUV3_SUBTYPE "Syn3"
+    AU_NAME "Sonore Synth" AU_SUBTYPE "Syn1" AU_TYPE "aumu" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie" AUV3_SUBTYPE "Syn3"
     AAX_MANUFACTURER "Sonr" AAX_PRODUCT "Syn1")
   sonore_add_clap(SonoreDucker SOURCES examples/ducker/plugin.cpp)
   sonore_add_clap(SonoreTrim SOURCES examples/trim/plugin.cpp)
@@ -259,7 +259,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   sonore_add_plugin(SonoreShowcase SOURCES examples/showcase/plugin.cpp
     CLAP SonoreShowcase VST3 SonoreShowcaseVST3 AU SonoreShowcaseAU LV2 SonoreShowcaseLV2
     AAX SonoreShowcaseAAX
-    AU_SUBTYPE "Shw1" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie"
+    AU_NAME "Sonore Showcase" AU_SUBTYPE "Shw1" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie"
     AAX_MANUFACTURER "Sonr" AAX_PRODUCT "Shw1")
   # The AAX paths the three above do not reach: the key input, MIDI out, and
   # aux output stems. Only with the SDK, so a build without it says "skipped"
@@ -1433,14 +1433,14 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   sonore_add_vst3(SonoreReverbVST3 SOURCES examples/reverb/plugin.cpp)
 
   # macOS only; built and auval-validated by the SDK workflow on a Mac.
-  sonore_add_au(SonoreDuckerAU SUBTYPE "Duk1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/ducker/plugin.cpp)
-  sonore_add_au(SonoreTrimAU SUBTYPE "Trm1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/trim/plugin.cpp)
-  sonore_add_au(SonoreSplitterAU SUBTYPE "Spl1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/splitter/plugin.cpp)
-  sonore_add_au(SonoreArpAU SUBTYPE "Arp1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu" SOURCES examples/arp/plugin.cpp)
-  sonore_add_au(SonoreSamplerAU SUBTYPE "Smp1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu" SOURCES examples/sampler/plugin.cpp)
-  sonore_add_au(SonoreReverbAU SUBTYPE "Rvb1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aufx" SOURCES examples/reverb/plugin.cpp)
+  sonore_add_au(SonoreDuckerAU NAME "Sonore Ducker" SUBTYPE "Duk1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/ducker/plugin.cpp)
+  sonore_add_au(SonoreTrimAU NAME "Sonore Trim" SUBTYPE "Trm1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/trim/plugin.cpp)
+  sonore_add_au(SonoreSplitterAU NAME "Sonore Splitter" SUBTYPE "Spl1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/splitter/plugin.cpp)
+  sonore_add_au(SonoreArpAU NAME "Sonore Arp" SUBTYPE "Arp1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu" SOURCES examples/arp/plugin.cpp)
+  sonore_add_au(SonoreSamplerAU NAME "Sonore Sampler" SUBTYPE "Smp1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu" SOURCES examples/sampler/plugin.cpp)
+  sonore_add_au(SonoreReverbAU NAME "Sonore Reverb" SUBTYPE "Rvb1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aufx" SOURCES examples/reverb/plugin.cpp)
   # The note effect as an AUv3: MIDI in, MIDI out through the host's block.
-  sonore_add_auv3(SonoreArpAUv3 SUBTYPE "Arp3" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu"
+  sonore_add_auv3(SonoreArpAUv3 NAME "Sonore Arp" SUBTYPE "Arp3" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu"
     SOURCES examples/arp/plugin.cpp)
   # The AUv3 wrapper driven in process as a host drives it (tests/
   # auv3_selftest.cpp): an effect, an instrument and a note effect. auval

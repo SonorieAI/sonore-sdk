@@ -25,8 +25,8 @@
 //       the native editor. Tested on an X server by lv2_x11_ui_test and
 //       web_editor_x11_test. Needs the X11 headers when the plugin is built,
 //       as the native editor does everywhere.
-//   Cocoa (ui:CocoaUI): macOS, chosen the same way. Built in macOS CI, where
-//       no test opens it.
+//   macOS: none. An LV2 host there shows its own controls, and the Audio
+//       Unit, the CLAP and the VST3 carry the editor.
 //
 // SONORE_LV2_UI is the one switch. Where it is undefined the plugin builds
 // exactly as it did before this file existed and its manifest promises no
